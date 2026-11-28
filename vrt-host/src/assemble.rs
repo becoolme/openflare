@@ -822,9 +822,20 @@ impl Assembler {
         let socket_dir = gen_dir.join("sock");
         vrt_securefs::ensure_secure_dir(&socket_dir).map_err(AssembleError::Io)?;
 
+        // Two workers in one tenant may share an artifact digest (same
+        // code deployed twice). `match_bundles` fails closed on a digest
+        // appearing twice in the bundle list — correctly, since a duplicate
+        // there means a corrupted envelope — so fetch and pass each digest
+        // once. Before this dedupe, deploying identical code to a second
+        // worker wedged every render for the whole tenant: each assemble
+        // re-failed on duplicateBundle and no change (hostnames, vars,
+        // new workers) ever materialized.
         let mut bundles = Vec::with_capacity(tenant.workers.len());
+        let mut seen_digests = std::collections::HashSet::new();
         for worker in &tenant.workers {
-            bundles.push(self.fetch_bundle(&worker.active_version.artifact_digest)?);
+            if seen_digests.insert(worker.active_version.artifact_digest.as_str()) {
+                bundles.push(self.fetch_bundle(&worker.active_version.artifact_digest)?);
+            }
         }
 
         // T17/F1: vars/secrets come from the provider's FRESH load —
