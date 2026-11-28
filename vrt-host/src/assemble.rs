@@ -837,6 +837,13 @@ impl Assembler {
                 bundles.push(self.fetch_bundle(&worker.active_version.artifact_digest)?);
             }
         }
+        // Embed materialization resolves bundles through this digest
+        // index — never positionally. With a shared digest the deduped
+        // list is shorter than `tenant.workers`, and the old positional
+        // `bundles[worker_idx]` indexed out of bounds (or worse, read
+        // the wrong worker's modules before the dedupe existed).
+        let bundle_by_digest: std::collections::HashMap<&str, &vrt_config::VersionBundle> =
+            bundles.iter().map(|b| (b.digest(), b)).collect();
 
         // T17/F1: vars/secrets come from the provider's FRESH load —
         // the startup snapshot is never consulted at render time.
@@ -1033,7 +1040,14 @@ impl Assembler {
                         .iter()
                         .position(|w| &w.worker_id == worker_id)
                         .ok_or(AssembleError::Artifact(ArtifactError::Missing))?;
-                    let module = bundles[worker_idx]
+                    let module = bundle_by_digest
+                        .get(
+                            tenant.workers[worker_idx]
+                                .active_version
+                                .artifact_digest
+                                .as_str(),
+                        )
+                        .ok_or(AssembleError::Artifact(ArtifactError::Missing))?
                         .manifest()
                         .modules
                         .iter()
