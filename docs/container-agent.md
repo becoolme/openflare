@@ -1,0 +1,608 @@
+# Container agent Docker API surface inventory
+
+Status: M1.1 inventory only; no container support is implemented yet.
+
+Source of truth: the pinned workerd fork `vrt-20261125-31ed629`
+(upstream workerd `1.20261123.1` plus the fork's vrt patches), especially
+`src/workerd/server/docker-api.capnp`, `src/workerd/server/container-client.c++`,
+`src/workerd/server/container-client.h`, and
+`src/workerd/server/factory/worker-factory-actor.c++`.
+
+This document is the compatibility contract for `vrt-container-agent`. It lists
+every Docker daemon endpoint the pinned workerd client can call, what the client
+expects from it, whether the operation is idempotent, and where the agent must
+authenticate, rewrite, or reject the request in a multi-tenant deployment.
+
+## 1. Boundary and trust model
+
+workerd's `containerEngine.localDocker` client speaks unversioned Docker HTTP
+endpoints over `socketPath`. There is no API version negotiation, authentication
+header, TLS, or tenant identity field in the Docker request itself. Requests use
+paths such as `/containers/create`, not `/v1.xx/containers/create`.
+
+Therefore the agent's trust boundary cannot be the Docker payload:
+
+- Identity must come from a per-tenant unix socket, unix peer credentials, or an
+  authenticated handshake established before the first Docker request.
+- The fixed container names and the `dev.workerd.session` label are useful
+  metadata for adoption and cleanup, but they are not proof of identity.
+- Docker API input is platform-generated, not direct tenant input. Some fields
+  are still tenant-influenced (image reference, command, environment, exec
+  command, labels at the workerd RPC layer), so the agent must validate them as
+  untrusted input.
+- The agent is not a general Docker daemon. It only has to preserve the wire
+  behavior enumerated here. Any other Docker endpoint should fail closed.
+
+The upstream local-docker topology is a pair of containers per Durable Object
+container instance:
+
+1. an infrastructure sidecar named `<containerName>-proxy`, using the
+   configured egress interceptor image; and
+2. the application container named `<containerName>`, with
+   `HostConfig.NetworkMode = "container:<sidecarName>"` so it shares the
+   sidecar's network namespace.
+
+`containerName` is derived in workerd as
+`workerd-[<sessionId>-]<uniqueKey>-<actorId>` and then URI-component-encoded
+once by `ContainerClient` before being used in Docker name query parameters and
+path segments. As part of HTTP request parsing the agent must percent-decode
+exactly once and use the decoded byte string as the object key; mixing raw-wire
+and decoded forms would create aliasing and cross-object authorization bugs.
+
+## 2. High-level operation sequences
+
+This table maps workerd container operations to the Docker-side sequence. It is
+the useful mental model for implementing a transparent proxy before adding
+policy.
+
+| workerd operation | Docker-side sequence |
+| --- | --- |
+| `status()` / adoption after workerd restart | inspect app -> if running, inspect sidecar -> start local egress listener -> `PUT /egress` with only the listener port -> `GET /ca` |
+| cold `start()` | optional snapshot/image checks -> inspect bridge network -> delete old sidecar -> create sidecar -> start sidecar -> inspect sidecar -> `PUT /egress` retry loop -> `GET /ca` -> refresh `PUT /egress` -> create app -> optional CA injection through archive write -> start app |
+| `start()` with directory snapshots | inspect each source snapshot volume -> create clone volume -> create/start/wait/delete copy-helper container -> mount clone volume into app create request |
+| `monitor()` | long-poll `POST /containers/<name>/wait`; expect a JSON `StatusCode` |
+| `destroy()` | force-delete app container and wait for removal if needed; delete clone volumes; keep sidecar warm for reuse |
+| `ContainerClient` destruction / shutdown | remove app -> delete clone volumes -> remove sidecar; all best effort and cancellation-aware |
+| `signal(signo)` | `POST /containers/<name>/kill?signal=<name>`; 409 is accepted as already stopped |
+| `exec()` | create exec -> start exec with TCP upgrade -> poll exec inspect for pid/exit state; process kill uses a detached helper exec inside the same container |
+| `resize()` | `POST /exec/<id>/resize?h=<rows>&w=<cols>` |
+| `snapshotDirectory()` | read directory tar from app -> create snapshot volume -> create temp volume container -> write tar into it -> delete temp container |
+| `snapshotContainer()` | `POST /commit` -> inspect resulting image size; delete image only if the operation fails before success is returned |
+| `setEgressHttp/Https/Tcp()` | local workerd mapping update plus sidecar `PUT /egress`; HTTPS may also inject the sidecar CA into the app filesystem |
+| `setInactivityTimeout()` | no immediate Docker API call; it only retains the `ContainerClient` for the requested duration, so any later container deletion is an indirect client-lifetime side effect rather than a wire-visible timeout directive |
+| `setLabels()` | no Docker API call; labels are held in workerd memory only |
+| `getTcpPort()` | no Docker API call; it uses the sidecar ingress host port learned by inspection |
+| `listenTcp()` | unimplemented in the Docker backend |
+
+A transparent proxy that wants byte-for-byte M0 compatibility must preserve the
+ordering-visible state transitions and status codes, not just implement isolated
+endpoints. For example, sidecar startup is not complete until the sidecar
+inspection exposes a host port and `PUT /egress` succeeds.
+
+## 3. Docker endpoint inventory
+
+JSON bodies are produced with Cap'n Proto's `JsonCodec` in its default
+`NON_NULL` mode. Primitive scalar fields are therefore serialized even when
+they equal their schema default, while pointer-like fields (text, lists,
+structs, and raw JSON values) appear only after the client initializes them.
+Consequently the wire body can contain default-valued keys not listed below
+(for example false booleans, zero resource fields, or `StopTimeout: 10`).
+Those defaults are codec noise, not independent tenant intent; policy decisions
+should key on the semantically initialized fields described for each endpoint.
+JSON member names are the Docker-style names assigned with `$Json.name` in
+`docker-api.capnp`.
+
+Legend for the injection column:
+
+- **auth**: authorize the object against the authenticated tenant/session scope.
+- **rewrite**: the agent may alter the request before forwarding or may
+  synthesize a compatible response.
+- **reject**: fail closed for input outside the enumerated workerd-generated
+  shape.
+
+### 3.1 Networks
+
+#### `GET /networks/bridge`
+
+- **Semantics**: inspect Docker's default bridge. workerd parses
+  `IPAM.Config[0].Gateway` and `.Subnet` to choose the egress listener address
+  and to pass `--docker-gateway-cidr` to the sidecar. It scans all IPAM entries
+  for a subnet containing `:` to infer daemon IPv6 support.
+- **Expected response**: 200 with `IPAM.Config[]`; non-200 fails bridge lookup,
+  while IPv6 detection degrades to `false`.
+- **Idempotency**: read-only and idempotent.
+- **Agent injection**: **auth + rewrite**. Do not leak real host topology into
+  tenant-visible behavior. The returned gateway/subnet must be consistent with
+  the sidecar network implementation, even if the agent synthesizes a logical
+  per-tenant bridge instead of using Docker's `bridge` network.
+
+### 3.2 Container lifecycle
+
+#### `POST /containers/create?name=<name>` - application container
+
+- **Semantics**: create the application container. The body is a Docker
+  `ContainerCreateRequest` with:
+  - `Image` set to the effective image after workerd's built-in alias rewrite;
+  - `Labels` containing only `dev.workerd.session` when a session is configured;
+  - `Cmd` populated from the workerd RPC `entrypoint` parameter (despite the
+    field name, the client writes it to Docker `Cmd`);
+  - `Env` containing tenant-selected entries plus workerd's default
+    `CLOUDFLARE_*` placeholder variables;
+  - `HostConfig.RestartPolicy.Name = "on-failure"`;
+  - `HostConfig.NetworkMode = "container:<sidecarName>"`;
+  - optional `HostConfig.PidMode = "host"` when the
+    `containers_pid_namespace` compatibility flag is not enabled;
+  - optional snapshot clone mounts (`Type="volume"`, `NoCopy=true`); and
+  - optional configured privileges in `CapAdd`, `Devices`, and `SecurityOpt`.
+- **Expected status**: 201. 404 means the image is missing. On 409 workerd
+  force-deletes the conflicting app container and retries creation up to three
+  times before surfacing `Container already exists`.
+- **Idempotency**: not idempotent. Name collision is a conflict, and workerd's
+  retry loop is a compensating action rather than a safe replay.
+- **Agent injection**: **auth + rewrite + reject**. This is the primary policy
+  point: enforce object ownership, image digest policy, runtime class, resource
+  limits, private PID namespace, network policy, snapshot mount ownership, and
+  sidecar pairing. Reject tenant-controlled privileged host access. The upstream
+  privileges fields (`CapAdd`, `Devices`, `SecurityOpt`) and `PidMode="host"`
+  must never survive as tenant-controllable input.
+
+#### `POST /containers/create?name=<name>-proxy` - network sidecar
+
+- **Semantics**: create the egress/network sidecar. workerd sets the interceptor
+  image, fixed command flags (`--http-egress-port`, `--http-ingress-address
+  0.0.0.0:39001`, `--docker-gateway-cidr`, `--dns-enabled`, `--tls-intercept`,
+  and optionally `--disable-ipv6`), exposes `39001/tcp`, and uses host config
+  `PublishAllPorts=true`, `NetworkMode="bridge"`, DNS `1.1.1.1`/`8.8.8.8`,
+  `host.docker.internal:host-gateway`, and `CapAdd=["NET_ADMIN"]`.
+- **Expected status**: 201; 409 is treated as success because the desired
+  sidecar already exists or raced creation.
+- **Idempotency**: logically idempotent by fixed name at the workerd layer, but
+  the Docker operation itself still returns 409 on replay.
+- **Agent injection**: **auth + rewrite**. NET_ADMIN is acceptable only because
+  this is agent-controlled infrastructure, never because it appears in a user
+  image or tenant input. `PublishAllPorts` normally publishes on host interfaces;
+  production must rewrite this to loopback-only exposure, an agent-internal
+  listener, or another non-host data path while still returning the inspection
+  shape workerd expects.
+
+#### `POST /containers/create` - unnamed helper containers
+
+- **Semantics**: creates short-lived infrastructure helpers used for snapshot
+  volume copy or for writing a snapshot tar into a volume. They use the
+  interceptor image, session labels, and `HostConfig.Binds` such as
+  `<sourceVolume>:/src:ro` plus `<cloneVolume>:/dst`. Snapshot-copy helpers set
+  `Entrypoint=["/bin/cp"]` and `Cmd=["-a", "/src/.", "/dst/"]`; tar-write
+  helpers bind one volume at `/mnt`. Copy helpers are started and waited on;
+  tar-write helpers are never started, yet the client still PUTs the archive
+  into that created container. No `name` query parameter is supplied; Docker
+  assigns an ID.
+- **Expected status**: 201 with `Id` in the response body.
+- **Idempotency**: not idempotent; every call creates a new helper. Callers
+  compensate with force deletion.
+- **Agent injection**: **auth + rewrite + reject**. Helpers are internal control
+  operations. Bind mounts must reference only agent-owned volumes; arbitrary
+  host paths or tenant-supplied bind specifications are invalid. The agent may
+  replace this implementation with an internal copy mechanism only if all
+  externally visible statuses and cleanup behavior remain compatible.
+
+#### `GET /containers/<id-or-name>/json`
+
+- **Semantics**: inspect the app or sidecar. For the app, workerd parses
+  `State.Status` (`running` and `restarting` both mean alive) and
+  `Config.Image`. For the sidecar it additionally parses
+  `NetworkSettings.Ports["39001/tcp"][0].HostPort`.
+- **Expected status**: 200; 404 means absent and is a normal negative result.
+- **Idempotency**: read-only and idempotent.
+- **Agent injection**: **auth + rewrite**. Never allow cross-tenant inspection
+  by guessing a name or helper ID. Responses may be synthesized, but the exact
+  fields above must remain type-correct. If the ingress data path is rewritten,
+  the reported host port must still be the port workerd can actually dial.
+
+#### `POST /containers/<id-or-name>/start`
+
+- **Semantics**: start app, sidecar, or copy-helper container. The client sends
+  an empty body for named containers and helpers.
+- **Expected status**: app: 204 only; 304 becomes the user-visible error
+  `Container already started`. Sidecar: 204 or 304. Copy helper: 204.
+- **Idempotency**: semantically repeatable but not status-idempotent: Docker
+  uses 304 for an already-started object, and the three call sites treat that
+  status differently.
+- **Agent injection**: **auth + rewrite**. Re-check admission at start time, not
+  only at create time: image digest drift, runtime availability, quota, lease
+  state, and policy revocation must fail closed. Preserve the distinct status
+  behavior because workerd depends on it.
+
+#### `POST /containers/<id-or-name>/stop`
+
+- **Semantics**: defined in `ContainerClient::stopContainer()` but currently not
+  called anywhere in the client.
+- **Expected status** if used: 204 or 304.
+- **Idempotency**: idempotent enough for replay; 304 means already stopped.
+- **Agent injection**: **auth**. Implement for completeness, but it is not part
+  of the active M0/M1 compatibility path. Agent-initiated reaping may use an
+  internal control path instead.
+
+#### `POST /containers/<id-or-name>/kill?signal=<signalName>`
+
+- **Semantics**: signal the app's root process. workerd converts numeric signals
+  1-31 to canonical names and maps unknown values to `SIGKILL`; the JS layer
+  accepts numbers up to 64.
+- **Expected status**: 204; 409 is accepted as a no-op when the container is not
+  running.
+- **Idempotency**: repeating the same signal is generally safe but not globally
+  idempotent because signal delivery can have application-visible effects.
+- **Agent injection**: **auth + reject**. Scope strictly to the authenticated
+  app's main container. Do not allow this endpoint to target the sidecar,
+  helpers, another tenant, or host processes. Signal semantics must not become a
+  confused-deputy path for platform shutdown.
+
+#### `DELETE /containers/<id-or-name>?force=true`
+
+- **Semantics**: force-remove app, sidecar, or helper containers. The normal
+  `removeContainer()` helper accepts 204 (removed), 404 (already absent), and
+  409 (removal already in progress). Temp-helper deletion accepts only 204/404.
+- **Follow-up**: after 204/409, normal removal waits with
+  `POST /containers/<name>/wait?condition=removed`; 200 or 404 is success.
+- **Idempotency**: effectively idempotent because 404 is success, but a
+  concurrent create can make replay ordering significant.
+- **Agent injection**: **auth + rewrite**. Enforce ownership and lifecycle. The
+  agent may cascade implementation resources, but must preserve the visible
+  independent app/sidecar deletion behavior. Deleting the app must not imply
+  deleting long-lived snapshot volumes.
+
+#### `POST /containers/<id-or-name>/wait`
+
+- **Semantics**: `monitor()` waits for the app container and parses
+  `StatusCode` from the response. No explicit `condition` parameter is sent.
+- **Variants**: copy helpers use `?condition=not-running`; removal uses
+  `?condition=removed`.
+- **Expected status**: 200 with `StatusCode`; for removal waits, 404 is also
+  accepted. Copy helpers require exit status zero.
+- **Idempotency**: read-ish long polling; repeating after completion is safe,
+  but concurrent waiters must all observe the same terminal state.
+- **Agent injection**: **auth**. This is a long-lived connection: bound the
+  number of waiters per tenant, propagate cancellation, and do not let one
+  tenant exhaust agent connections. The terminal exit code must be accurate
+  because `monitor()` and snapshot copy correctness depend on it.
+
+### 3.3 Container filesystem archive
+
+#### `GET /containers/<name>/archive?path=<path>`
+
+- **Semantics**: read a tar archive from the app container for
+  `snapshotDirectory()`. workerd appends `/.` to the directory so tar entries
+  are relative to the directory contents rather than wrapped in the directory
+  name. The response is binary tar, capped by the client at 1 GiB.
+- **Expected status**: 200; 404 maps to the user-facing "directory not found"
+  error.
+- **Idempotency**: read-only, but not a consistent snapshot unless the agent or
+  runtime provides additional filesystem consistency.
+- **Agent injection**: **auth + reject**. Validate path encoding and tar size,
+  prevent symlink/path escape behavior, and account for disk/network bandwidth.
+  Snapshot bytes can contain secrets; access is authorized only for the owning
+  tenant's running app container.
+
+#### `PUT /containers/<id-or-name>/archive?path=<path>`
+
+- **Semantics**: write a tar archive into a container filesystem. Two active
+  uses exist: injecting the sidecar CA into the app at `/etc` as
+  `cloudflare/certs/cloudflare-containers-ca.crt`, and writing snapshot tar
+  bytes into a temp helper mounted at `/mnt`. Content-Type is
+  `application/x-tar`.
+- **Expected status**: 200.
+- **Idempotency**: writing identical bytes is often repeatable, but Docker tar
+  extraction semantics make this a mutation, not a safe generic replay.
+- **Agent injection**: **auth + rewrite + reject**. Accept only the narrow
+  workerd-generated control shapes unless a broader API is explicitly designed.
+  Validate tar entries for traversal, links, device nodes, ownership, size, and
+  overwrite behavior before extraction. Never expose this as arbitrary tenant
+  filesystem write outside the owning container.
+
+### 3.4 Exec
+
+#### `POST /containers/<name>/exec`
+
+- **Semantics**: create an exec instance in the running app container. Normal
+  execs attach stdin/stdout/stderr, set `Tty` when requested, wrap the user
+  command in `/bin/sh -c 'echo $$ > /tmp/.workerd-exec-<token>.pid; exec "$@"'
+  sh ...`, and may carry env, working directory, and user. Detached helper execs
+  use attach flags false and are used to signal the recorded process PID.
+- **Expected status**: 201 with `Id`.
+- **Idempotency**: not idempotent; every call creates a new process.
+- **Agent injection**: **auth + rewrite + reject**. This is arbitrary command
+  execution inside the tenant container. It must never target sidecars/helpers
+  or cross tenant boundaries. Enforce concurrency, process, environment length,
+  working directory, and user policy. The wrapper PID-file behavior is part of
+  compatibility because process kill depends on it.
+
+#### `POST /exec/<id>/start`
+
+- **Semantics**: starts an exec. Interactive execs use `Detach=false` and an
+  explicit HTTP upgrade (`Connection: Upgrade`, `Upgrade: tcp`); success is
+  exactly 101, after which the same bidirectional stream carries stdin and
+  output. When a PTY has explicit initial dimensions, the JSON body carries
+  `ConsoleSize` as `[rows, cols]`; a zero dimension means Docker's default.
+  Non-TTY output uses Docker's 8-byte multiplexed frames (stream 1 for stdout,
+  2 for stderr); PTY output is one raw merged stream. Helper execs use
+  `Detach=true`, no upgrade, and expect plain 200.
+- **Expected status**: 101 for interactive; 200 for detached helpers.
+- **Idempotency**: not idempotent. Starting the same exec twice must remain an
+  error consistent with Docker behavior.
+- **Agent injection**: **auth + rewrite**. The exec ID must be scoped to the
+  owning tenant and container. Preserve half-close behavior, backpressure,
+  cancellation, and frame boundaries. Do not buffer unbounded output in the
+  agent; stream it or apply an explicit documented limit.
+
+#### `GET /exec/<id>/json`
+
+- **Semantics**: inspect exec state. workerd parses `Running`, `Pid`, and
+  `ExitCode` (a non-number `ExitCode` is treated as zero). It polls this after
+  stream close because Docker state can lag behind EOF.
+- **Expected status**: 200.
+- **Idempotency**: read-only and idempotent.
+- **Agent injection**: **auth + rewrite**. Return accurate terminal state within
+  the client's bounded retry window (20 attempts at 50 ms in the wait path). A
+  permanently lagging implementation causes user-visible exec failures.
+
+#### `POST /exec/<id>/resize?h=<rows>&w=<cols>`
+
+- **Semantics**: resize a PTY exec. Rows are `h`, columns are `w`; both are
+  non-zero `UInt16` values at the RPC layer.
+- **Expected status**: 200 or 201.
+- **Idempotency**: setting identical dimensions is harmless, but it is still a
+  mutation of terminal state.
+- **Agent injection**: **auth + reject**. Validate ownership, PTY mode, and
+  dimension bounds. Resize is fire-and-forget from JS, so abuse protection must
+  not depend on the client observing errors.
+
+### 3.5 Volumes and snapshots
+
+#### `POST /volumes/create`
+
+- **Semantics**: create snapshot and snapshot-clone volumes. workerd sets `Name`
+  and labels `dev.workerd.snapshot-created-at` plus optional
+  `dev.workerd.session`. Snapshot volumes use `workerd-snap-<uuid>`; clone
+  volumes use `workerd-snap-clone-<uuid>`.
+- **Expected status**: 201 for a new volume or 200 for an existing one.
+- **Idempotency**: intended to be idempotent by name, but the agent must detect
+  same-name/different-owner or different-config collisions rather than blindly
+  adopting them.
+- **Agent injection**: **auth + rewrite + reject**. Names are predictable and
+  must not be a cross-tenant capability. Bind ownership to the authenticated
+  tenant independently of labels. Enforce volume count/size quotas and preserve
+  the distinction that snapshot volumes outlive sessions while clone volumes do
+  not.
+
+#### `GET /volumes/<name>`
+
+- **Semantics**: existence check for a source snapshot volume before restoring a
+  directory snapshot. The response body is not parsed.
+- **Expected status**: 200; anything else becomes snapshot-not-found/failure.
+- **Idempotency**: read-only and idempotent.
+- **Agent injection**: **auth**. This is a critical restore authorization point:
+  a tenant must not restore another tenant's snapshot by UUID guessing. Return
+  the same status class as nonexistence rather than leaking existence through a
+  distinct unauthorized response.
+
+#### `GET /volumes?filters=<urlencoded-json>`
+
+- **Semantics**: best-effort stale snapshot volume scan, scheduled at most once
+  per workerd process. The encoded filter is shaped like
+  `{"name":["workerd-snap-"]}`. The response parser reads `Volumes[].Name` and
+  `Volumes[].Labels`, then warns when `dev.workerd.snapshot-created-at` is at
+  least 30 days old.
+- **Expected status**: 200. Non-200 is ignored by design.
+- **Idempotency**: read-only and idempotent.
+- **Agent injection**: **auth + rewrite**. Return only volumes in the caller's
+  scope. This scan is observability, not a correctness dependency; the agent's
+  own inventory and garbage collection must not rely on workerd running it.
+
+#### `DELETE /volumes/<name>`
+
+- **Semantics**: delete clone volumes during destroy/shutdown/failure cleanup
+  and delete partially created snapshot volumes after a failed snapshot.
+- **Expected status**: 204 or 404. Some best-effort cleanup paths only warn on
+  other statuses.
+- **Idempotency**: idempotent because 404 is success.
+- **Agent injection**: **auth + rewrite**. Enforce ownership and reference
+  counts. Deletion must not race an active clone/restore or remove a snapshot
+  still referenced by a tenant-visible snapshot handle.
+
+### 3.6 Images and commit
+
+#### `GET /images/<image-ref>/json`
+
+- **Semantics**: three uses: check whether a pinned system alias image exists,
+  validate that a full-container snapshot image exists before restore, and read
+  `Size` after committing a container snapshot.
+- **Expected status**: 200. For the system-image preflight, 404 triggers a pull;
+  other statuses fail.
+- **Idempotency**: read-only and idempotent.
+- **Agent injection**: **auth + rewrite**. Scope snapshot images by tenant. For
+  ordinary application images this endpoint is part of supply-chain validation:
+  local existence must not imply the image is allowed, and platform policy may
+  require immutable digest references.
+
+#### `POST /images/create?fromImage=<image-ref>`
+
+- **Semantics**: pulls a missing built-in system alias image. In the pinned
+  client this path applies only to images produced by
+  `cloudflare/debian-trixie` alias resolution, not to arbitrary tenant images.
+  The client expects 200 and then re-inspects the image; it does not parse the
+  pull progress body.
+- **Idempotency**: operationally repeatable, but it consumes network and disk.
+  Concurrent pulls need singleflight or equivalent deduplication.
+- **Agent injection**: **auth + rewrite + reject**. Do not let this become an
+  arbitrary internet pull primitive. Restrict refs, registries, digests, size,
+  and concurrency. In production the intended source is the platform supply
+  chain/cache, not a tenant-selected external registry.
+
+#### `POST /commit?container=<name>&pause=true&repo=<image-ref>`
+
+- **Semantics**: commit the running app container as image
+  `workerd-container-snap-<uuid>` for `snapshotContainer()`. The empty request
+  body is required by the client helper. The response body is not parsed.
+- **Expected status**: 201.
+- **Idempotency**: not idempotent; each snapshot has a fresh UUID/image ref.
+- **Agent injection**: **auth + rewrite**. Snapshots may contain secrets and
+  large writable-layer bytes. Enforce ownership, quota, retention, encryption at
+  rest if required, and image-store isolation. `pause=true` consistency
+  semantics must either be honored or explicitly documented as weaker.
+
+#### `DELETE /images/<image-ref>?noprune=true`
+
+- **Semantics**: cleanup for a committed snapshot image only when the snapshot
+  operation fails before returning success. There is no active tenant-visible
+  snapshot delete RPC in the pinned client.
+- **Expected status**: 200 or 404.
+- **Idempotency**: idempotent because 404 is success.
+- **Agent injection**: **auth + rewrite**. Use ownership and reference counting.
+  Since successful snapshots have no upstream delete path, the agent needs its
+  own metadata/GC design rather than treating this endpoint as lifecycle
+  management.
+
+## 4. Response-shape minimums
+
+The pinned decoder only consumes the following fields. A compatible agent may
+implement a much smaller response model than Docker as long as these exact JSON
+names and types are present when semantically required:
+
+| Response | Fields workerd consumes |
+| --- | --- |
+| container create | `Id` (unnamed helpers); named creates only need status |
+| container inspect | `State.Status`, `Config.Image`; for sidecar also `NetworkSettings.Ports["39001/tcp"][0].HostPort` |
+| wait | `StatusCode` |
+| network inspect | `IPAM.Config[].Gateway`, `IPAM.Config[].Subnet` |
+| image inspect | `Size` (only for committed snapshot size; other paths often need only status) |
+| exec create | `Id` |
+| exec inspect | `Running`, `Pid`, `ExitCode` |
+| volume list | `Volumes[].Name`, `Volumes[].Labels` |
+
+All normal JSON response bodies are capped by the client at 16 MiB. Streamed
+response headers are capped at 64 KiB. Snapshot tar reads are capped at 1 GiB.
+These are client-side caps, not a substitute for agent-side bounds.
+
+## 5. Sidecar companion surface (not Docker API)
+
+`getTcpPort()` and egress do not terminate at the Docker daemon. They depend on
+the proxy-everything sidecar's own HTTP surface, reached through the host port
+published for sidecar port 39001. A transparent agent has to reproduce or
+deliberately replace this companion surface even though it is outside
+`docker-api.capnp`.
+
+### `GET http://127.0.0.1:<sidecar-host-port>/ca`
+
+- **Semantics**: fetch the PEM CA certificate used for HTTPS interception.
+  workerd expects 200 and stores the body for injection into the app container.
+- **Idempotency**: read-only while the sidecar identity is stable.
+- **Agent injection**: scope and lifetime must match the owning container pair.
+  Returning a shared or incorrect CA breaks TLS interception and can weaken the
+  security model; a missing CA must fail closed for HTTPS interception.
+
+### `PUT http://127.0.0.1:<sidecar-host-port>/egress`
+
+- **Semantics**: update sidecar egress configuration. Two bodies occur:
+  `{ "port": <egressListenerPort> }` during reconnect/adoption, and the fuller
+  `{ "port": ..., "dns": { "allowHostnames": [...] }, "internet": { "enabled":
+  bool } }` during startup and egress mapping updates.
+- **Expected status**: any 2xx. Startup uses this endpoint as the sidecar ready
+  probe, with up to 10 attempts, 200 ms apart, each bounded by 2 s.
+- **Idempotency**: intended to be an atomic, idempotent configuration replace;
+  workerd relies on a second refresh push being harmless.
+- **Agent injection**: this is the egress policy enforcement point. The agent
+  must validate scope, atomically replace config, fail closed on partial
+  application, and expose enough observability to distinguish sidecar not-ready
+  from policy rejection.
+
+### CONNECT ingress through the sidecar
+
+- **Semantics**: `getTcpPort(port)` creates a raw tunnel by connecting to
+  `127.0.0.1:<sidecar-host-port>` and issuing HTTP CONNECT for
+  `127.0.0.1:<container-port>` with `X-Dst-Addr` set to the same destination.
+  Because the app shares the sidecar network namespace, `127.0.0.1` is correct
+  for the application listener.
+- **Expected status**: 400 means the container is not listening on the port and
+  is mapped to a specific JS error; other non-2xx statuses are generic proxy
+  failures; 2xx means the tunnel is established.
+- **Idempotency**: each CONNECT is a new stream, not an idempotent operation.
+- **Agent injection**: this is the data plane. The agent must scope it to the
+  owning tenant/container pair, avoid host-port exposure, enforce connection
+  limits/timeouts, and preserve streaming and half-close behavior.
+
+## 6. Wire-visible gaps and non-goals
+
+These semantics exist above the Docker client (or in `docker-api.capnp`) but do
+not arrive as useful Docker API input. They must be carried by the vrt control
+plane/shim or explicitly designed later; the agent cannot infer them by
+inspecting Docker traffic.
+
+1. **Tenant identity and authorization**: not in the payload. `sessionId` is a
+   local-dev adoption label, not a tenant credential.
+2. **Instance shape**: `StartParams.instance` (named or custom vCPU/memory/disk)
+   is accepted by `io/container.capnp`, but the pinned Docker client never reads
+   it. Docker `HostConfig` CPU/memory/disk fields therefore stay unset.
+3. **Hard timeout**: `hardTimeoutMs` is likewise accepted at the RPC layer but
+   never implemented by the Docker client.
+4. **Inactivity timeout**: `setInactivityTimeout()` performs no Docker call.
+   The duration is invisible to the agent. Reaping needs an out-of-band control
+   signal or shim heartbeat.
+5. **User labels**: start labels and `setLabels()` are stored in workerd memory
+   for `inspect()`; they are not Docker labels. The only Docker label normally
+   emitted is `dev.workerd.session`.
+6. **DO placement lease / migration ownership**: absent from the wire. Lease
+   invalidation and migration-triggered destruction must come from vrt-host or
+   the control plane.
+7. **`listenTcp()`**: present in the RPC interface but unimplemented in the
+   Docker backend.
+8. **Container stats/logs**: no Docker stats or logs endpoint is used, so usage
+   metering cannot be derived from this surface without an agent-side collector.
+9. **Network creation**: `NetworkCreateRequest/Response` exist in
+   `docker-api.capnp` but no `/networks/create` call exists in the pinned
+   client.
+10. **Unused schema types**: `ContainerCommitResponse`, the nested `Command`
+    types, `EndpointSettings`, `GraphDriverData`, `MountPoint`, and several
+    HostConfig resource/device types are schema-only or not consumed by the
+    pinned client. They must not be mistaken for active compatibility surface.
+
+## 7. Multi-tenant policy matrix
+
+| Surface | Upstream local-docker behavior | Required agent behavior |
+| --- | --- | --- |
+| identity | fixed names + optional session label | authenticate per socket/peer/handshake; names and labels are metadata only |
+| image reference | local Docker image ref; only system alias auto-pulls | immutable digest policy, registry allowlist, cache provenance, fail closed on missing/invalid image |
+| runtime | Docker default runtime | force the configured isolation runtime; fail closed when unavailable |
+| app privileges | config can pass `CapAdd`, `Devices`, `SecurityOpt`; old compat can use host PID namespace | reject tenant-controlled privilege escalation; always private PID namespace; only agent-controlled sidecar may receive NET_ADMIN |
+| network | app shares sidecar netns; sidecar uses bridge and published host port | per-tenant network isolation, no cross-tenant reachability, loopback-only or agent-internal ingress, no accidental host exposure |
+| mounts | snapshot clone volumes and infra helper binds | only agent-owned volumes; no host path binds; validate ownership and lifecycle |
+| resources | no CPU/memory/disk limits on the wire | enforce out-of-band instance shape or a strict default clamp; meter actual usage independently |
+| archive | broad Docker filesystem read/write primitives | narrow to workerd control shapes, validate tar and enforce size/bandwidth limits |
+| exec | arbitrary process in the tenant container | allow only the owning app container, cap concurrency/processes, preserve streaming semantics |
+| snapshots | local Docker volumes/images with predictable names | tenant-scoped metadata, quotas, reference counting, restore authorization, explicit retention/GC |
+| egress | proxy-everything config pushed by workerd | atomic policy application, deny by default, observable partial failure, no bypass through direct network access |
+
+## 8. M1 implementation consequences
+
+For the M1 transparent-proxy milestone, the proxy must at minimum pass through
+or emulate every active endpoint in section 3 and the companion surface in
+section 5. Pure byte forwarding is enough only for the single-tenant M0
+compatibility proof; it is not a production security boundary.
+
+Before M1 policy injection can be considered correct, the agent needs typed
+inventory/state for these object relationships:
+
+- tenant/session -> app container -> sidecar container;
+- app container -> exec IDs and active streams;
+- snapshot volume -> clone volume -> mounted app container;
+- snapshot image -> owning tenant; and
+- sidecar ingress endpoint -> owning container pair.
+
+The fixed names and labels help adoption, but the authoritative mapping must be
+agent-owned and tenant-scoped. All lifecycle transitions need compare-and-swap
+or equivalent serialization because workerd can restart, adopt existing objects,
+cancel cleanup, and race a new client with an old deletion.
+
+## Changelog
+
+- 2026-11-28: initial M1.1 inventory from pinned workerd `vrt-20261125-31ed629`;
+  enumerated active Docker endpoints, sidecar companion surface, idempotency,
+  response-shape minimums, wire-visible gaps, and multi-tenant injection policy.
