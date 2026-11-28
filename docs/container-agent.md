@@ -540,7 +540,9 @@ inspecting Docker traffic.
    local-dev adoption label, not a tenant credential.
 2. **Instance shape**: `StartParams.instance` (named or custom vCPU/memory/disk)
    is accepted by `io/container.capnp`, but the pinned Docker client never reads
-   it. Docker `HostConfig` CPU/memory/disk fields therefore stay unset.
+   it. Docker `HostConfig` CPU/memory/disk fields therefore carry only
+   codec-default zero values, which Docker treats as unset, rather than the
+   requested shape.
 3. **Hard timeout**: `hardTimeoutMs` is likewise accepted at the RPC layer but
    never implemented by the Docker client.
 4. **Inactivity timeout**: `setInactivityTimeout()` performs no Docker call.
@@ -574,7 +576,7 @@ inspecting Docker traffic.
 | app privileges | config can pass `CapAdd`, `Devices`, `SecurityOpt`; old compat can use host PID namespace | reject tenant-controlled privilege escalation; always private PID namespace; only agent-controlled sidecar may receive NET_ADMIN |
 | network | app shares sidecar netns; sidecar uses bridge and published host port | per-tenant network isolation, no cross-tenant reachability, loopback-only or agent-internal ingress, no accidental host exposure |
 | mounts | snapshot clone volumes and infra helper binds | only agent-owned volumes; no host path binds; validate ownership and lifecycle |
-| resources | no CPU/memory/disk limits on the wire | enforce out-of-band instance shape or a strict default clamp; meter actual usage independently |
+| resources | only codec-default zero CPU/memory/disk values; no effective shape on the wire | enforce out-of-band instance shape or a strict default clamp; meter actual usage independently |
 | archive | broad Docker filesystem read/write primitives | narrow to workerd control shapes, validate tar and enforce size/bandwidth limits |
 | exec | arbitrary process in the tenant container | allow only the owning app container, cap concurrency/processes, preserve streaming semantics |
 | snapshots | local Docker volumes/images with predictable names | tenant-scoped metadata, quotas, reference counting, restore authorization, explicit retention/GC |
