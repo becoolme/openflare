@@ -937,6 +937,13 @@ pub async fn translate_plane_bindings(
     let d1_cfg = object_entries(bindings.get("d1"));
     let queue_cfg = object_entries(bindings.get("queue"));
     let service_cfg = object_entries(bindings.get("service"));
+    let analytics_cfg = match bindings.get("analyticsEngine") {
+        None | Some(serde_json::Value::Null) => Vec::new(),
+        Some(serde_json::Value::Object(map)) => {
+            map.iter().map(|(k, v)| (k.as_str(), v)).collect::<Vec<_>>()
+        }
+        _ => return Err("[bindings].analyticsEngine must be a binding-to-dataset object".into()),
+    };
     for (key, label) in [
         ("k2", "K2 streams"),
         ("sendEmail", "send-email bindings"),
@@ -1143,6 +1150,26 @@ pub async fn translate_plane_bindings(
                 .map_err(|_| "service props canonical JSON is not UTF-8")?);
         }
         push(binding)?;
+    }
+    for (name, dataset) in analytics_cfg {
+        let dataset = dataset.as_str().ok_or_else(|| {
+            format!("[bindings].analyticsEngine.{name} must be a dataset-name string")
+        })?;
+        if dataset.is_empty()
+            || dataset.len() > 256
+            || !dataset
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        {
+            return Err(format!(
+                "analytics engine binding {name} dataset must match [A-Za-z0-9_]{{1,256}}"
+            ));
+        }
+        push(serde_json::json!({
+            "name": name,
+            "type": "ANALYTICS_ENGINE",
+            "resourceId": dataset,
+        }))?;
     }
     for (key, label, ty, resource_id) in [
         ("workerLoaders", "worker loader", "WORKER_LOADER", "loader"),
@@ -1712,6 +1739,41 @@ mod tests {
                 serde_json::json!({"name":"UNSAFE","type":"UNSAFE_EVAL","resourceId":"unsafe-eval"}),
             ]
         );
+    }
+
+    #[tokio::test]
+    async fn analytics_engine_translation_validates_dataset_without_io() {
+        let profile = PlaneProfile {
+            url: "http://127.0.0.1:9".into(),
+            token: token(),
+            cell_id: None,
+            team_id: None,
+        };
+        let client = PlaneClient::new(&profile).unwrap();
+        let out = translate_plane_bindings(
+            &client,
+            "local",
+            "local",
+            &serde_json::json!({"analyticsEngine": {"AE": "weather"}}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            out,
+            vec![serde_json::json!({"name":"AE","type":"ANALYTICS_ENGINE","resourceId":"weather"})]
+        );
+        for value in [
+            serde_json::json!({"analyticsEngine": ["AE"]}),
+            serde_json::json!({"analyticsEngine": {"AE": 42}}),
+            serde_json::json!({"analyticsEngine": {"AE": "bad-set"}}),
+        ] {
+            assert!(
+                translate_plane_bindings(&client, "local", "local", &value)
+                    .await
+                    .is_err(),
+                "{value}"
+            );
+        }
     }
 
     #[tokio::test]
