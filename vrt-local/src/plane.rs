@@ -6,6 +6,7 @@
 //! for loopback targets (the local all-in-one case). Remote targets
 //! must use HTTPS or an SSH/TLS tunnel exposed on loopback.
 
+use crate::project_cfg::valid_email;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -937,6 +938,13 @@ pub async fn translate_plane_bindings(
     let d1_cfg = object_entries(bindings.get("d1"));
     let queue_cfg = object_entries(bindings.get("queue"));
     let service_cfg = object_entries(bindings.get("service"));
+    let send_email_cfg = match bindings.get("sendEmail") {
+        None | Some(serde_json::Value::Null) => Vec::new(),
+        Some(serde_json::Value::Object(map)) => {
+            map.iter().map(|(k, v)| (k.as_str(), v)).collect::<Vec<_>>()
+        }
+        _ => return Err("[bindings].sendEmail must be a binding-to-config object".into()),
+    };
     let ratelimit_cfg = match bindings.get("ratelimit") {
         None | Some(serde_json::Value::Null) => Vec::new(),
         Some(serde_json::Value::Object(map)) => {
@@ -953,7 +961,6 @@ pub async fn translate_plane_bindings(
     };
     for (key, label) in [
         ("k2", "K2 streams"),
-        ("sendEmail", "send-email bindings"),
         ("secretsStore", "secrets-store bindings"),
         ("pg", "PostgreSQL bindings"),
         ("hyperdrive", "Hyperdrive bindings"),
@@ -1156,6 +1163,70 @@ pub async fn translate_plane_bindings(
                 .map_err(|_| "service props canonical JSON is not UTF-8")?);
         }
         push(binding)?;
+    }
+    for (name, config) in send_email_cfg {
+        let object = config.as_object().ok_or_else(|| {
+            format!("[bindings].sendEmail.{name} must be a config object")
+        })?;
+        for key in object.keys() {
+            if !matches!(
+                key.as_str(),
+                "destinationAddress" | "allowedDestinationAddresses" | "allowedSenderAddresses"
+            ) {
+                return Err(format!("send-email binding {name} has unknown field '{key}'"));
+            }
+        }
+        let destination = match object.get("destinationAddress") {
+            None | Some(serde_json::Value::Null) => None,
+            Some(serde_json::Value::String(value)) => Some(value.clone()),
+            _ => return Err(format!("send-email binding {name}.destinationAddress must be a string")),
+        };
+        let list = |key: &str| -> Result<Vec<String>, String> {
+            match object.get(key) {
+                None | Some(serde_json::Value::Null) => Ok(Vec::new()),
+                Some(serde_json::Value::Array(values)) => values
+                    .iter()
+                    .map(|value| {
+                        value
+                            .as_str()
+                            .map(str::to_owned)
+                            .ok_or_else(|| format!("send-email binding {name}.{key} entries must be strings"))
+                    })
+                    .collect(),
+                _ => Err(format!("send-email binding {name}.{key} must be an array")),
+            }
+        };
+        let allowed_destinations = list("allowedDestinationAddresses")?;
+        let allowed_senders = list("allowedSenderAddresses")?;
+        if destination.is_some() && !allowed_destinations.is_empty() {
+            return Err(format!(
+                "send-email binding {name} cannot set both destinationAddress and allowedDestinationAddresses"
+            ));
+        }
+        for address in destination
+            .iter()
+            .chain(allowed_destinations.iter())
+            .chain(allowed_senders.iter())
+        {
+            if !valid_email(address) {
+                return Err(format!("send-email binding {name} has an invalid email address"));
+            }
+        }
+        let mut out = serde_json::json!({
+            "name": name,
+            "type": "SEND_EMAIL",
+            "resourceId": name,
+        });
+        if let Some(value) = destination {
+            out["destinationAddress"] = serde_json::Value::String(value);
+        }
+        if !allowed_destinations.is_empty() {
+            out["allowedDestinationAddresses"] = serde_json::json!(allowed_destinations);
+        }
+        if !allowed_senders.is_empty() {
+            out["allowedSenderAddresses"] = serde_json::json!(allowed_senders);
+        }
+        push(out)?;
     }
     for (name, config) in ratelimit_cfg {
         let object = config.as_object().ok_or_else(|| {
@@ -1788,6 +1859,51 @@ mod tests {
                 serde_json::json!({"name":"UNSAFE","type":"UNSAFE_EVAL","resourceId":"unsafe-eval"}),
             ]
         );
+    }
+
+    #[tokio::test]
+    async fn send_email_translation_validates_restrictions_without_io() {
+        let profile = PlaneProfile {
+            url: "http://127.0.0.1:9".into(),
+            token: token(),
+            cell_id: None,
+            team_id: None,
+        };
+        let client = PlaneClient::new(&profile).unwrap();
+        let out = translate_plane_bindings(
+            &client,
+            "local",
+            "local",
+            &serde_json::json!({"sendEmail": {"EMAIL": {
+                "destinationAddress":"to@example.com",
+                "allowedSenderAddresses":["from@example.com"]
+            }}}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            out,
+            vec![serde_json::json!({
+                "name":"EMAIL",
+                "type":"SEND_EMAIL",
+                "resourceId":"EMAIL",
+                "destinationAddress":"to@example.com",
+                "allowedSenderAddresses":["from@example.com"]
+            })]
+        );
+        for value in [
+            serde_json::json!({"sendEmail": {"EMAIL": {"destinationAddress":"bad"}}}),
+            serde_json::json!({"sendEmail": {"EMAIL": {"destinationAddress":"to@example.com","allowedDestinationAddresses":["x@example.com"]}}}),
+            serde_json::json!({"sendEmail": {"EMAIL": {"allowedSenderAddresses":"from@example.com"}}}),
+            serde_json::json!({"sendEmail": {"EMAIL": {"extra":true}}}),
+        ] {
+            assert!(
+                translate_plane_bindings(&client, "local", "local", &value)
+                    .await
+                    .is_err(),
+                "{value}"
+            );
+        }
     }
 
     #[tokio::test]
