@@ -682,10 +682,14 @@ after every container start/adoption, even when tenant code never calls
 ownership connection and refreshes the backstop baseline; when it closes, the
 last baseline ages out and the bounded backstop applies. `/wait?condition=removed`
 cleanup probes, proxy-sidecar waits, malformed names, and other Docker control
-traffic do not count. This does not replace workerd's `setInactivityTimeout`
-semantics; it only prevents the resource-hygiene backstop from killing containers
-that remain under active workerd management. Signed activity claims remain a
-separate optional control-plane channel, not the source of this ownership truth.
+traffic do not count. Ownership is released when the client side of that
+monitor connection reaches EOF, independently of whether Docker promptly
+cancels or closes the upstream `/wait` response; otherwise a dead workerd could
+remain artificially owned forever behind a hung upstream wait. This does not
+replace workerd's `setInactivityTimeout` semantics; it only prevents the
+resource-hygiene backstop from killing containers that remain under active
+workerd management. Signed activity claims remain a separate optional
+control-plane channel, not the source of this ownership truth.
 
 When `AgentConfig::reaper` / the CLI reaper flags are enabled, the agent opens
 a second private unix socket (`0600`) for shim control traffic:
@@ -842,6 +846,14 @@ the host Docker socket; the egress interceptor image must be digest-pinned; and
 session per tenant. A tenant declaring containers with missing or partial runtime
 configuration fails closed before a generation is written.
 
+Default-policy `maxInstances` admission is enforced at the application
+`/containers/create` boundary before the request reaches upstream Docker. A
+quota denial is deliberately reported as HTTP 429, not Docker's 409: the pinned
+workerd client treats create 409 as a same-name conflict, force-deletes that
+container, and retries, while quota denial must be non-destructive and fail
+closed. Legitimate Docker-generated 409 name conflicts still pass through
+unchanged and keep workerd's existing conflict-compensation semantics.
+
 Current boundary: render/control-plane wiring now includes the vrt-host writer
 for per-tenant descriptors and activity secrets (below), and standalone
 `of deploy`/`of check` parse wrangler/native `[[containers]]` into the same
@@ -993,6 +1005,17 @@ control-plane container deploys fail closed instead of rendering an inert
 declaration on a host without its data plane.
 
 ## Changelog
+- 2026-12-01: fixed monitor ownership lifetime after live acceptance showed
+  orphaned containers surviving abrupt workerd loss. The proxy now drops the
+  ownership guard when the workerd/client side of the monitor connection reaches
+  EOF instead of waiting for Docker's upstream `/wait` response to finish;
+  upstream-half-close behavior still proxies response bytes while they remain
+  meaningful. A regression test covers a hung upstream wait.
+- 2026-12-01: corrected local quota denial semantics from Docker 409 to HTTP
+  429. Docker create 409 is explicitly reserved for workerd's same-name
+  conflict compensation (delete/retry); using it for admission failure could
+  destroy an existing same-name application container. The 429 response is not
+  retried by that path and remains fail closed.
 - 2026-12-01: implement descriptor schema `vrt-container-tenant/v3` and local
   default-policy `maxInstances` admission. vrt-host projects quotas by
   server-minted DO `uniqueKey` plus governed image digest; the agent recognizes

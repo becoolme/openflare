@@ -85,8 +85,15 @@ valid containers topology.
 `e2e-containers.sh` is the executable acceptance gate. It builds the stack,
 deploys `examples/standalone-container` (digest-pinned nginx), verifies the
 unchanged CF-style `startAndWaitForPort`/`getTcpPort(80).fetch` path, and
-asserts exactly one app+sidecar pair for the invocation's isolated tenant
-session. It also verifies the ownership-aware reaper end to end: the tenant
+asserts exactly one initial app+sidecar pair for the invocation's isolated tenant
+session. With the example's `max_instances = 1`, it then verifies that a second
+Durable Object actor is rejected before its application container reaches
+Docker, that destroying the first application releases the cell-local quota,
+and that the second actor can subsequently start. Because workerd intentionally
+keeps per-actor network sidecars warm after failed or destroyed application
+starts, later assertions follow the sidecar actually joined by the active
+application rather than assuming those warm sidecars cannot exist. It also
+verifies the ownership-aware reaper end to end: the tenant
 descriptor must enable `reaper`, the managed pair must survive past the
 short development backstop timeout while workerd's automatic monitor wait is
 open, and an abrupt SIGKILL of vrt-host must cause the orphaned pair to be
