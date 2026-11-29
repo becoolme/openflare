@@ -15,6 +15,8 @@ const namespaces = new Map()
 const kvOps = new Map()
 const buckets = new Map()
 const r2Ops = new Map()
+const databases = new Map()
+const d1Ops = new Map()
 const requests = []
 const secretPuts = []
 const deployBodies = []
@@ -94,6 +96,72 @@ const server = http.createServer((req, res) => {
       }
       if (!parts[7] && req.method === 'DELETE') {
         namespaces.delete(nsId)
+        return json(res, 200, { deleted: true })
+      }
+    }
+    if (parts[3] === 'local' && parts[4] === 'd1' && parts[5] === 'databases') {
+      const dbId = parts[6] ? decodeURIComponent(parts[6]) : null
+      if (!dbId && req.method === 'GET') {
+        const team = u.searchParams.get('teamId')
+        return json(res, 200, { databases: [...databases.values()].filter((x) => !team || x.team_id === team).map((x) => ({ database_id: x.database_id, name: x.name, team_id: x.team_id })) })
+      }
+      if (!dbId && req.method === 'POST') {
+        const database = { database_id: 'bbbbbbbbbbbbbbbbbbbbbbbbbb', name: b.name, team_id: b.teamId }
+        databases.set(database.database_id, database)
+        return json(res, 201, { database })
+      }
+      const db = databases.get(dbId)
+      if (!db) return json(res, 404, 'D1 database not found')
+      const action = parts[7]
+      if ((action === 'query' || action === 'migrations' || action === 'promote') && req.method === 'POST') {
+        const kind = action === 'query' ? 'EXECUTE' : action === 'migrations' ? 'MIGRATIONS_APPLY' : 'PROMOTE'
+        let result
+        if (kind === 'EXECUTE') {
+          result = { results: [{ success: true, results: [], meta: { changes: b.sql.startsWith('insert') ? 1 : 0 } }] }
+        } else if (kind === 'MIGRATIONS_APPLY') {
+          result = { applied: (b.migrations ?? []).map((x) => x.name) }
+        } else {
+          result = { success: true, promoted: true, epoch: (b.expectedEpoch ?? 1) + 1 }
+        }
+        const opId = `d1-op-${d1Ops.size + 1}`
+        const marker = kind === 'EXECUTE' ? b.sql : kind === 'MIGRATIONS_APPLY' ? (b.migrations?.[0]?.name ?? '') : (b.reason ?? '')
+        const status = marker.includes('force-fail') ? 'FAILED' : marker.includes('force-pending') ? 'PENDING' : 'DONE'
+        d1Ops.set(opId, {
+          id: opId,
+          kind,
+          payload: b,
+          status,
+          result: status === 'DONE' ? result : null,
+          error: status === 'FAILED' ? 'forced failure' : null,
+        })
+        return json(res, 202, { opId, channel: 'd1' })
+      }
+      if (action === 'promotions' && req.method === 'GET') {
+        return json(res, 200, {
+          writer: { epoch: 2, addr: null, lsn: 42, updatedAt: '2026-01-01T00:00:00.000Z' },
+          promotions: [...d1Ops.values()].filter((x) => x.kind === 'PROMOTE'),
+        })
+      }
+      if (action === 'stats' && req.method === 'GET') {
+        return json(res, 200, {
+          databaseId: dbId,
+          ops: d1Ops.size,
+          pendingOps: [...d1Ops.values()].filter((x) => x.status === 'PENDING').length,
+          failedOps: [...d1Ops.values()].filter((x) => x.status === 'FAILED').length,
+          lastOpAt: null,
+          pendingMigrations: 0,
+          sizeBytes: 4096,
+          pageCount: 1,
+          pageSize: 4096,
+          tableCount: 1,
+          tables: ['t'],
+          indexCount: 0,
+          userVersion: 1,
+          sampledAt: '2026-01-01T00:00:00.000Z',
+        })
+      }
+      if (!action && req.method === 'DELETE') {
+        databases.delete(dbId)
         return json(res, 200, { deleted: true })
       }
     }
@@ -182,7 +250,7 @@ const server = http.createServer((req, res) => {
     }
     if (parts[3] === 'local' && parts[4] === 'ops' && req.method === 'GET') {
       const opId = decodeURIComponent(parts[5] ?? '')
-      const op = kvOps.get(opId) ?? r2Ops.get(opId)
+      const op = kvOps.get(opId) ?? r2Ops.get(opId) ?? d1Ops.get(opId)
       if (!op) return json(res, 404, 'Op not found')
       return json(res, 200, { channel: 'cell', op })
     }
@@ -256,6 +324,9 @@ try {
   writeFileSync(join(tmp, 'secrets'), 'API_REF=super-secret-value\nDIRECT=other-secret\n')
   writeFileSync(join(tmp, 'kv-file.txt'), 'file-value\n')
   writeFileSync(join(tmp, 'r2-binary.bin'), Buffer.from([0, 1, 2, 255]))
+  writeFileSync(join(tmp, 'query.sql'), 'select 1')
+  writeFileSync(join(tmp, '001.sql'), 'create table t (id integer primary key)')
+  writeFileSync(join(tmp, 'migrations.json'), JSON.stringify([{ name: '002_json', sql: 'insert into t values (1)' }]))
   mkdirSync(join(tmp, 'missing'))
   writeFileSync(join(tmp, 'missing', 'main.js'), 'export default {}\n')
   writeFileSync(join(tmp, 'missing', 'vrt.toml'), 'name="e2e-missing"\nmainModule="main.js"\ncompatibilityDate="2024-09-25"\n\n[secrets]\nAPI_KEY="API_REF"\n')
@@ -367,6 +438,46 @@ try {
   assert.match(await runErr(['r2', 'object', 'get', 'hello.txt', '--bucket', 'e2e-bucket', '--file', join(tmp, 'r2-binary.bin'), '--profile', 'e2e']), /--file is only valid for r2 object put/)
   assert.equal(r2Ops.size, r2OpsBeforeValidation)
   assert.equal(JSON.parse(await run(['r2', 'bucket', 'delete', 'e2e-bucket', '--profile', 'e2e'])).deleted, true)
+
+  const createdDb = JSON.parse(await run(['d1', 'create', 'cli-db', '--profile', 'e2e'])).database
+  assert.equal(createdDb.name, 'cli-db')
+  assert.equal(JSON.parse(await run(['d1', 'list', '--profile', 'e2e'])).databases.length, 1)
+  const query = JSON.parse(await run(['d1', 'query', 'cli-db', '--sql', 'insert into t values (?)', '--params', '["x"]', '--profile', 'e2e']))
+  assert.equal(query.results[0].success, true)
+  assert.equal(query.results[0].meta.changes, 1)
+  const queryFile = JSON.parse(await run(['d1', 'query', '--database-id', createdDb.database_id, '--file', join(tmp, 'query.sql'), '--profile', 'e2e']))
+  assert.equal(queryFile.results[0].success, true)
+  const applied = JSON.parse(await run(['d1', 'migrations', 'apply', 'cli-db', '--migration', `001_init=${join(tmp, '001.sql')}`, '--profile', 'e2e']))
+  assert.deepEqual(applied.applied, ['001_init'])
+  const appliedJson = JSON.parse(await run(['d1', 'migrations', 'apply', '--database-id', createdDb.database_id, '--file', join(tmp, 'migrations.json'), '--profile', 'e2e']))
+  assert.deepEqual(appliedJson.applied, ['002_json'])
+  const generation = 'gen-0123456789abcdef-0123456789abcdef.sqlite'
+  const promoted = JSON.parse(await run(['d1', 'promote', 'cli-db', '--expected-epoch', '1', '--expected-lsn', '41', '--generation', generation, '--writer-addr', 'http://127.0.0.1:8092', '--reason', 'e2e', '--profile', 'e2e']))
+  assert.equal(promoted.promoted, true)
+  const promotions = JSON.parse(await run(['d1', 'promotions', 'cli-db', '--profile', 'e2e']))
+  assert.equal(promotions.writer.epoch, 2)
+  assert.equal(promotions.promotions.length, 1)
+  const stats = JSON.parse(await run(['d1', 'stats', '--database-id', createdDb.database_id, '--profile', 'e2e']))
+  assert.equal(stats.databaseId, createdDb.database_id)
+  assert.equal(stats.tableCount, 1)
+  const executeOps = [...d1Ops.values()].filter((x) => x.kind === 'EXECUTE')
+  assert.deepEqual(executeOps.find((x) => x.payload.sql.startsWith('insert'))?.payload.params, ['x'])
+  assert.equal(executeOps.find((x) => x.payload.sql === 'select 1')?.payload.params, undefined)
+  const promoteOp = [...d1Ops.values()].find((x) => x.kind === 'PROMOTE')
+  assert.equal(promoteOp?.payload.expectedEpoch, 1)
+  assert.equal(promoteOp?.payload.expectedLsn, 41)
+  assert.equal(promoteOp?.payload.generation, generation)
+  assert.match(await runErr(['d1', 'query', 'cli-db', '--sql', 'force-fail', '--profile', 'e2e']), /d1 EXECUTE op d1-op-\d+ FAILED: forced failure/)
+  assert.match(await runErr(['d1', 'query', 'cli-db', '--sql', 'force-pending', '--profile', 'e2e']), /still PENDING/)
+  const d1OpsBeforeValidation = d1Ops.size
+  assert.match(await runErr(['d1', 'query', 'cli-db', '--sql', 'select 1', '--params', '{}', '--profile', 'e2e']), /--params must be a JSON array/)
+  assert.match(await runErr(['d1', 'promote', 'cli-db', '--expected-epoch', '1', '--profile', 'e2e']), /must be supplied together/)
+  assert.match(await runErr(['d1', 'promote', 'cli-db', '--generation', 'gen-xyz', '--profile', 'e2e']), /--generation must be/)
+  assert.match(await runErr(['d1', 'promote', 'cli-db', '--expected-epoch', '9007199254740992', '--expected-lsn', '1', '--profile', 'e2e']), /JSON safe integers/)
+  assert.match(await runErr(['d1', 'migrations', 'apply', 'cli-db', '--profile', 'e2e'], '[{"name":"x","sql":"select 1"},{"name":"x","sql":"select 2"}]'), /duplicate d1 migration name/)
+  assert.match(await runErr(['d1', 'query', 'cli-db', 'extra', '--sql', 'select 1', '--profile', 'e2e']), /usage: of d1 query\|migrations apply\|promote\|promotions\|stats/)
+  assert.equal(d1Ops.size, d1OpsBeforeValidation)
+  assert.equal(JSON.parse(await run(['d1', 'delete', 'cli-db', '--profile', 'e2e'])).deleted, true)
 
   const missing = await runErr(['deploy', '--profile', 'e2e', join(tmp, 'missing')])
   assert.match(missing, /secret binding 'API_KEY' has no control-plane value/)

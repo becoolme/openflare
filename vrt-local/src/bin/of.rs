@@ -48,11 +48,18 @@ USAGE:
   (all kv key commands accept [--wait-ms <n>] [--profile <name>])
   of r2 bucket list|create|delete [args] [--profile <name>]
   of r2 object list --bucket <name> [--prefix <p>] [--cursor <c>] [--limit <n>] [--delimiter <d>]
-  of r2 object head|get <key> --bucket <name> [--output <f|->]
+  of r2 object head <key> --bucket <name>
+  of r2 object get <key> --bucket <name> [--output <f|->]
   of r2 object put <key> [body] --bucket <name> [--file <f|->] [--content-type <type>] [--metadata <json>]
   of r2 object delete <key> [key...] --bucket <name>
   (all r2 object commands accept [--wait-ms <n>] [--profile <name>])
   of d1 list|create|delete [args] [--profile <name>]
+  of d1 query (<name|database-id> | --database-id <id>) [--sql <sql>|--file <f|->] [--params <json-array>]
+  of d1 migrations apply (<name|database-id> | --database-id <id>) [--file <json|->] [--migration <name=path>]...
+  of d1 promote (<name|database-id> | --database-id <id>) [--expected-epoch <n> --expected-lsn <n>]
+               [--generation <gen-hex.sqlite>] [--writer-addr <url>] [--reason <text>]
+  of d1 promotions|stats (<name|database-id> | --database-id <id>)
+  (d1 query/migrations/promote accept [--wait-ms <n>] [--profile <name>])
   of queues list|create|delete [args] [--profile <name>]
   of check [--env <name>] [--var K:V]… [--tag <t>] [--config-sandbox node|worker] <worker_dir>
   of build [--env <name>] [--var K:V]… [--tag <t>] [--config-sandbox node|worker] <worker_dir>
@@ -1643,6 +1650,20 @@ async fn scoped_cell_op(
         .or_else(|| submitted.get("id"))
         .and_then(|v| v.as_str())
         .ok_or("plane response has no op id")?;
+    wait_plane_op(client, cell, op_id, wait_ms, label, kind).await
+}
+
+/// Wait for one already-submitted plane op through the unified lookup.
+/// The caller owns the submit endpoint shape; this helper owns the terminal
+/// status semantics shared by D1, KV, R2 and workflow-style async ops.
+async fn wait_plane_op(
+    client: &vrt_local::plane::PlaneClient,
+    cell: &str,
+    op_id: &str,
+    wait_ms: u64,
+    label: &str,
+    kind: &str,
+) -> Result<serde_json::Value, String> {
     let op_seg = vrt_local::plane::id_segment(op_id)?;
     let found = client
         .get(&format!("/api/v1/cells/{cell}/ops/{op_seg}?waitMs={wait_ms}"))
@@ -2131,9 +2152,338 @@ async fn cmd_r2_object(args: &[String], pos: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+fn valid_d1_database_id(value: &str) -> Result<(), String> {
+    if value.len() == 26 && value.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit()) {
+        Ok(())
+    } else {
+        Err("d1 database id must be the server-minted 26-character lowercase id".into())
+    }
+}
+
+async fn d1_database_id(
+    args: &[String],
+    pos: &[String],
+    pos_index: usize,
+    client: &vrt_local::plane::PlaneClient,
+    base: &str,
+    team: &str,
+) -> Result<String, String> {
+    let positional_id = pos.get(pos_index);
+    let explicit = arg(args, "--database-id");
+    match (positional_id, explicit) {
+        (Some(_), Some(_)) => Err("use either the positional database or --database-id, not both".into()),
+        (None, None) => Err("d1 command requires <name|database-id> or --database-id <id>".into()),
+        (None, Some(id)) => {
+            valid_d1_database_id(id)?;
+            Ok(id.to_string())
+        }
+        (Some(wanted), None) => {
+            let list = resource_list(client, &format!("{base}?teamId={team}")).await?;
+            vrt_local::plane::resolve_named_resource(&list, "databases", "database_id", "name", wanted)
+        }
+    }
+}
+
+async fn d1_scoped_op(
+    client: &vrt_local::plane::PlaneClient,
+    cell: &str,
+    database_id: &str,
+    operation: &str,
+    body: serde_json::Value,
+    wait_ms: u64,
+    kind: &str,
+) -> Result<serde_json::Value, String> {
+    let db = vrt_local::plane::id_segment(database_id)?;
+    let submitted = client
+        .post(
+            &format!("/api/v1/cells/{cell}/d1/databases/{db}/{operation}"),
+            body,
+        )
+        .await?;
+    let op_id = submitted
+        .get("opId")
+        .or_else(|| submitted.get("id"))
+        .and_then(|v| v.as_str())
+        .ok_or("plane response has no op id")?;
+    wait_plane_op(client, cell, op_id, wait_ms, "d1", kind).await
+}
+
+fn d1_sql_input(args: &[String]) -> Result<String, String> {
+    let inline = arg(args, "--sql");
+    let file = arg(args, "--file");
+    let sql = match (inline, file) {
+        (Some(_), Some(_)) => return Err("use either --sql or --file, not both".into()),
+        (Some(sql), None) => sql.to_string(),
+        (None, Some("-")) | (None, None) => {
+            let mut sql = String::new();
+            std::io::stdin()
+                .read_to_string(&mut sql)
+                .map_err(|e| format!("read d1 sql from stdin: {e}"))?;
+            sql
+        }
+        (None, Some(path)) => std::fs::read_to_string(path)
+            .map_err(|e| format!("read d1 sql file '{path}': {e}"))?,
+    };
+    if sql.is_empty() || sql.len() > 100 * 1024 {
+        return Err("d1 sql must be 1 byte to 100 KiB".into());
+    }
+    Ok(sql)
+}
+
+fn d1_params_payload(args: &[String]) -> Result<Option<serde_json::Value>, String> {
+    let Some(raw) = arg(args, "--params") else {
+        return Ok(None);
+    };
+    let params: serde_json::Value = serde_json::from_str(raw)
+        .map_err(|e| format!("--params must be a JSON array: {e}"))?;
+    let values = params.as_array().ok_or("--params must be a JSON array")?;
+    if values.len() > 100 {
+        return Err("--params accepts at most 100 values".into());
+    }
+    Ok(Some(params))
+}
+
+fn repeated_flag<'a>(args: &'a [String], flag: &str) -> Result<Vec<&'a str>, String> {
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        let token = args[i].as_str();
+        if token == flag {
+            let value = args
+                .get(i + 1)
+                .map(String::as_str)
+                .filter(|v| !v.starts_with("--"))
+                .ok_or_else(|| format!("{flag} requires a value"))?;
+            out.push(value);
+            i += 2;
+            continue;
+        }
+        if let Some(value) = token.strip_prefix(&format!("{flag}=")) {
+            if value.is_empty() {
+                return Err(format!("{flag} requires a value"));
+            }
+            out.push(value);
+        }
+        i += 1;
+    }
+    Ok(out)
+}
+
+fn validate_d1_migration(value: &serde_json::Value) -> Result<(String, String), String> {
+    let object = value
+        .as_object()
+        .ok_or("each d1 migration must be an object with name and sql")?;
+    if object.keys().any(|k| k != "name" && k != "sql") {
+        return Err("each d1 migration may only contain name and sql".into());
+    }
+    let name = object
+        .get("name")
+        .and_then(|v| v.as_str())
+        .ok_or("d1 migration name must be a string")?;
+    let sql = object
+        .get("sql")
+        .and_then(|v| v.as_str())
+        .ok_or("d1 migration sql must be a string")?;
+    if name.is_empty() || name.len() > 200 {
+        return Err("d1 migration name must be 1-200 bytes".into());
+    }
+    if sql.is_empty() || sql.len() > 262_144 {
+        return Err("d1 migration sql must be 1 byte to 256 KiB".into());
+    }
+    Ok((name.to_string(), sql.to_string()))
+}
+
+fn validate_d1_migrations(values: Vec<serde_json::Value>) -> Result<Vec<serde_json::Value>, String> {
+    if values.is_empty() || values.len() > 512 {
+        return Err("d1 migrations apply accepts 1-512 migrations".into());
+    }
+    let mut seen = std::collections::BTreeSet::new();
+    let mut out = Vec::with_capacity(values.len());
+    for value in values {
+        let (name, sql) = validate_d1_migration(&value)?;
+        if !seen.insert(name.clone()) {
+            return Err(format!("duplicate d1 migration name '{name}'"));
+        }
+        out.push(serde_json::json!({"name": name, "sql": sql}));
+    }
+    Ok(out)
+}
+
+fn d1_migrations_input(args: &[String]) -> Result<Vec<serde_json::Value>, String> {
+    let file = arg(args, "--file");
+    let entries = repeated_flag(args, "--migration")?;
+    if file.is_some() && !entries.is_empty() {
+        return Err("use either --file or repeated --migration, not both".into());
+    }
+    if let Some(specs) = (!entries.is_empty()).then_some(entries) {
+        let mut values = Vec::with_capacity(specs.len());
+        for spec in specs {
+            let (name, path) = spec
+                .split_once('=')
+                .ok_or("--migration must use <name=path>")?;
+            if name.is_empty() || path.is_empty() {
+                return Err("--migration must use non-empty <name=path>".into());
+            }
+            let sql = if path == "-" {
+                let mut sql = String::new();
+                std::io::stdin()
+                    .read_to_string(&mut sql)
+                    .map_err(|e| format!("read d1 migration '{name}' from stdin: {e}"))?;
+                sql
+            } else {
+                std::fs::read_to_string(path)
+                    .map_err(|e| format!("read d1 migration file '{path}': {e}"))?
+            };
+            values.push(serde_json::json!({"name": name, "sql": sql}));
+        }
+        return validate_d1_migrations(values);
+    }
+    let raw = match file {
+        Some("-") | None => {
+            let mut raw = String::new();
+            std::io::stdin()
+                .read_to_string(&mut raw)
+                .map_err(|e| format!("read d1 migrations JSON from stdin: {e}"))?;
+            raw
+        }
+        Some(path) => std::fs::read_to_string(path)
+            .map_err(|e| format!("read d1 migrations file '{path}': {e}"))?,
+    };
+    let parsed: serde_json::Value = serde_json::from_str(&raw)
+        .map_err(|e| format!("d1 migrations input must be a JSON array: {e}"))?;
+    let values = parsed
+        .as_array()
+        .ok_or("d1 migrations input must be a JSON array")?
+        .clone();
+    validate_d1_migrations(values)
+}
+
+fn d1_promote_payload(args: &[String]) -> Result<serde_json::Value, String> {
+    let epoch = num_flag::<u64>(args, "--expected-epoch")?;
+    let lsn = num_flag::<u64>(args, "--expected-lsn")?;
+    if epoch.is_some() != lsn.is_some() {
+        return Err("--expected-epoch and --expected-lsn must be supplied together".into());
+    }
+    let mut payload = serde_json::json!({});
+    if let (Some(epoch), Some(lsn)) = (epoch, lsn) {
+        if epoch == 0 || lsn == 0 {
+            return Err("--expected-epoch and --expected-lsn must be at least 1".into());
+        }
+        if epoch > 9_007_199_254_740_991 || lsn > 9_007_199_254_740_991 {
+            return Err("--expected-epoch and --expected-lsn must be JSON safe integers".into());
+        }
+        payload["expectedEpoch"] = serde_json::json!(epoch);
+        payload["expectedLsn"] = serde_json::json!(lsn);
+    }
+    if let Some(generation) = arg(args, "--generation") {
+        let ok = generation.len() == 44
+            && generation.starts_with("gen-")
+            && generation.ends_with(".sqlite")
+            && generation.as_bytes()[20] == b'-'
+            && generation[4..20].bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+            && generation[21..37].bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase());
+        if !ok {
+            return Err("--generation must be gen-<16 lowercase hex>-<16 lowercase hex>.sqlite".into());
+        }
+        payload["generation"] = serde_json::json!(generation);
+    }
+    if let Some(addr) = arg(args, "--writer-addr") {
+        let ok = !addr.is_empty()
+            && addr.len() <= 256
+            && !addr.ends_with('/')
+            && !addr.chars().any(char::is_whitespace)
+            && (addr.starts_with("http://") || addr.starts_with("https://"));
+        if !ok {
+            return Err("--writer-addr must be an http(s) URL without whitespace or trailing slash".into());
+        }
+        payload["writerAddr"] = serde_json::json!(addr);
+    }
+    if let Some(reason) = arg(args, "--reason") {
+        if reason.is_empty() || reason.len() > 200 {
+            return Err("--reason must be 1-200 bytes".into());
+        }
+        payload["reason"] = serde_json::json!(reason);
+    }
+    Ok(payload)
+}
+
+fn validate_d1_arity(args: &[String], pos: &[String], action: &str) -> Result<(), String> {
+    let database_position = usize::from(arg(args, "--database-id").is_none());
+    let ok = match action {
+        "query" => pos.len() == 1 + database_position,
+        "promote" | "promotions" | "stats" => pos.len() == 1 + database_position,
+        "migrations" => {
+            pos.len() == 2 + database_position && pos.get(1).is_some_and(|v| v == "apply")
+        }
+        _ => false,
+    };
+    if ok {
+        Ok(())
+    } else {
+        Err("usage: of d1 query|migrations apply|promote|promotions|stats <name|database-id> [args]".into())
+    }
+}
+
+async fn cmd_d1_data(args: &[String], pos: &[String]) -> Result<(), String> {
+    let action = pos.first().map(String::as_str).unwrap_or("");
+    validate_d1_arity(args, pos, action)?;
+    let (client, cell, team) = plane_context(args).await?;
+    let base = format!("/api/v1/cells/{cell}/d1/databases");
+    let db_pos = if action == "migrations" { 2 } else { 1 };
+    let database_id = d1_database_id(args, pos, db_pos, &client, &base, &team).await?;
+    let db_seg = vrt_local::plane::id_segment(&database_id)?;
+    match action {
+        "query" => {
+            let sql = d1_sql_input(args)?;
+            let mut body = serde_json::json!({"sql": sql});
+            if let Some(params) = d1_params_payload(args)? {
+                body["params"] = params;
+            }
+            let wait_ms = cell_op_wait_ms(args)?;
+            print_json(
+                &d1_scoped_op(&client, &cell, &database_id, "query", body, wait_ms, "EXECUTE").await?,
+            );
+        }
+        "migrations" => {
+            let migrations = d1_migrations_input(args)?;
+            let wait_ms = cell_op_wait_ms(args)?;
+            print_json(
+                &d1_scoped_op(
+                    &client,
+                    &cell,
+                    &database_id,
+                    "migrations",
+                    serde_json::json!({"migrations": migrations}),
+                    wait_ms,
+                    "MIGRATIONS_APPLY",
+                )
+                .await?,
+            );
+        }
+        "promote" => {
+            let body = d1_promote_payload(args)?;
+            let wait_ms = cell_op_wait_ms(args)?;
+            print_json(
+                &d1_scoped_op(&client, &cell, &database_id, "promote", body, wait_ms, "PROMOTE").await?,
+            );
+        }
+        "promotions" => {
+            print_json(&client.get(&format!("{base}/{db_seg}/promotions")).await?);
+        }
+        "stats" => {
+            print_json(&client.get(&format!("{base}/{db_seg}/stats")).await?);
+        }
+        _ => unreachable!("d1 arity validation rejects unknown actions"),
+    }
+    Ok(())
+}
+
 async fn cmd_d1(args: &[String]) -> Result<(), String> {
     let pos = positional(args);
     let action = pos.first().map(String::as_str).unwrap_or("");
+    if matches!(action, "query" | "migrations" | "promote" | "promotions" | "stats") {
+        return cmd_d1_data(args, &pos).await;
+    }
     let (client, cell, team) = plane_context(args).await?;
     let base = format!("/api/v1/cells/{cell}/d1/databases");
     match action {
@@ -2153,7 +2503,7 @@ async fn cmd_d1(args: &[String]) -> Result<(), String> {
             let id = vrt_local::plane::resolve_named_resource(&list, "databases", "database_id", "name", wanted)?;
             print_json(&client.delete(&format!("{base}/{id}")).await?);
         }
-        _ => return Err("usage: of d1 list|create|delete [args]".into()),
+        _ => return Err("usage: of d1 list|create|delete|query|migrations apply|promote|promotions|stats [args]".into()),
     }
     Ok(())
 }
