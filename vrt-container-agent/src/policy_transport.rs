@@ -55,6 +55,15 @@ pub async fn proxy_with_policy(
         return Ok((0, 0));
     }
 
+    // Images are node-local shared state prepared by the supervisor before the
+    // tenant socket exists. Tenant-initiated pull/load/build/tag/push/delete or
+    // prune would bypass credential authority, cross-tenant availability, and
+    // disk accounting, so the entire mutation surface is outside the tenant API.
+    if image_mutation_api_path(&head.method, &head.path) {
+        write_simple_error(&mut client, 403, "Docker image mutation is not allowed").await?;
+        return Ok((0, 0));
+    }
+
     let Some(create_name) = create_name_from_path(&head.path) else {
         upstream.write_all(&head.raw).await?;
         // An application may open one long-lived monitor RPC after a
@@ -618,7 +627,7 @@ fn create_name_from_path(path: &str) -> Option<Option<String>> {
     Some(None)
 }
 
-fn network_api_path(path: &str) -> bool {
+fn versionless_api_segments(path: &str) -> Vec<&str> {
     let path_only = path.split_once('?').map_or(path, |(path, _)| path);
     let mut segments: Vec<&str> = path_only
         .split('/')
@@ -633,19 +642,15 @@ fn network_api_path(path: &str) -> bool {
     }) {
         segments.remove(0);
     }
-    segments.first().is_some_and(|first| *first == "networks")
+    segments
 }
 
-fn monitor_wait_name(path: &str) -> Option<String> {
-    let (path_only, query) = path.split_once('?').unwrap_or((path, ""));
-    // Cleanup uses `/wait?condition=removed` and is control-plane deletion
-    // evidence, not ownership. Only the exact bare monitor wait qualifies.
-    if !query.is_empty() {
-        return None;
-    }
-    let mut segments: Vec<&str> = path_only
+fn versionless_api_decoded_segments(path: &str) -> Vec<String> {
+    let path_only = path.split_once('?').map_or(path, |(path, _)| path);
+    let mut segments: Vec<String> = path_only
         .split('/')
         .filter(|part| !part.is_empty())
+        .map(percent_decode_once)
         .collect();
     if segments.first().is_some_and(|first| {
         first.starts_with('v')
@@ -656,6 +661,42 @@ fn monitor_wait_name(path: &str) -> Option<String> {
     }) {
         segments.remove(0);
     }
+    segments
+}
+
+fn network_api_path(path: &str) -> bool {
+    versionless_api_decoded_segments(path)
+        .first()
+        .is_some_and(|first| first == "networks")
+}
+
+fn image_mutation_api_path(method: &str, path: &str) -> bool {
+    let segments = versionless_api_decoded_segments(path);
+    let segments: Vec<&str> = segments.iter().map(String::as_str).collect();
+    match method {
+        "POST" => {
+            segments == ["images", "create"]
+                || segments == ["images", "load"]
+                || segments == ["images", "prune"]
+                || segments == ["build"]
+                || segments == ["commit"]
+                || (segments.len() == 3
+                    && segments[0] == "images"
+                    && matches!(segments[2], "push" | "tag"))
+        }
+        "DELETE" => segments.len() >= 2 && segments[0] == "images",
+        _ => false,
+    }
+}
+
+fn monitor_wait_name(path: &str) -> Option<String> {
+    let (path_only, query) = path.split_once('?').unwrap_or((path, ""));
+    // Cleanup uses `/wait?condition=removed` and is control-plane deletion
+    // evidence, not ownership. Only the exact bare monitor wait qualifies.
+    if !query.is_empty() {
+        return None;
+    }
+    let segments = versionless_api_segments(path_only);
     if segments.len() != 3 || segments[0] != "containers" || segments[2] != "wait" {
         return None;
     }
@@ -771,10 +812,42 @@ mod tests {
     #[test]
     fn network_api_path_recognizes_versioned_network_endpoints() {
         assert!(network_api_path("/networks/create"));
+        assert!(network_api_path("/%6eetworks/create"));
+        assert!(network_api_path("/v%31.43/networks/create"));
         assert!(network_api_path("/v1.43/networks/br-0123456789ab/connect"));
         assert!(network_api_path("/networks/bridge"));
         assert!(!network_api_path("/containers/create"));
         assert!(!network_api_path("/volumes/create"));
+    }
+
+    #[test]
+    fn image_mutation_path_recognizes_shared_image_store_writes() {
+        for (method, path) in [
+            ("POST", "/images/create?fromImage=registry.example/app"),
+            ("POST", "/%69mages/create?fromImage=registry.example/app"),
+            (
+                "POST",
+                "/v%31.43/images/create?fromImage=registry.example/app",
+            ),
+            ("POST", "/v1.43/images/load"),
+            ("POST", "/images/prune"),
+            ("POST", "/v1.43/build?t=x"),
+            ("POST", "/commit?container=app"),
+            ("POST", "/images/registry.example%2Fapp/push"),
+            ("POST", "/v1.43/images/registry.example%2Fapp/tag"),
+            ("DELETE", "/images/registry.example%2Fapp"),
+            ("DELETE", "/v1.43/images/sha256:abc?force=true"),
+        ] {
+            assert!(image_mutation_api_path(method, path), "{method} {path}");
+        }
+        for (method, path) in [
+            ("GET", "/images/json"),
+            ("GET", "/v1.43/images/registry.example%2Fapp/json"),
+            ("POST", "/containers/create"),
+            ("DELETE", "/containers/app"),
+        ] {
+            assert!(!image_mutation_api_path(method, path), "{method} {path}");
+        }
     }
 
     #[test]
@@ -999,6 +1072,47 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn image_mutation_is_rejected_before_reaching_upstream() {
+        let ownership = OwnershipTracker::default();
+        let (agent_client, mut client) = UnixStream::pair().unwrap();
+        let (agent_upstream, mut upstream) = UnixStream::pair().unwrap();
+        let task = tokio::spawn(async move {
+            proxy_with_policy(
+                agent_client,
+                agent_upstream,
+                &policy(),
+                &ownership,
+                PathBuf::from("/nonexistent-docker.sock"),
+                Duration::from_millis(10),
+            )
+            .await
+        });
+        client
+            .write_all(
+                b"POST /v1.43/images/create?fromImage=registry.example/private HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\n\r\n",
+            )
+            .await
+            .unwrap();
+        let mut response = Vec::new();
+        while client.read_buf(&mut response).await.unwrap() > 0 {}
+        let response = String::from_utf8(response).unwrap();
+        assert!(response.starts_with("HTTP/1.1 403 Forbidden\r\n"));
+        assert!(response.contains("Docker image mutation is not allowed"));
+        let mut byte = [0u8; 1];
+        match tokio::time::timeout(Duration::from_millis(30), upstream.read(&mut byte)).await {
+            Err(_) => {}
+            Ok(Ok(0)) => {}
+            Ok(Ok(read)) => panic!("image mutation forwarded {read} byte(s) upstream"),
+            Ok(Err(error)) => panic!("upstream probe failed: {error}"),
+        }
+        tokio::time::timeout(Duration::from_secs(1), task)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+    }
+
+    #[tokio::test]
     async fn network_mutation_is_rejected_before_reaching_upstream() {
         let ownership = OwnershipTracker::default();
         let (agent_client, mut client) = UnixStream::pair().unwrap();
@@ -1039,15 +1153,17 @@ mod tests {
         let (agent_upstream, mut upstream) = UnixStream::pair().unwrap();
         let task = tokio::spawn({
             let ownership = ownership.clone();
-            async move { proxy_with_policy(
-                agent_client,
-                agent_upstream,
-                &policy(),
-                &ownership,
-                PathBuf::from("/nonexistent-docker.sock"),
-                Duration::from_millis(10),
-            )
-            .await }
+            async move {
+                proxy_with_policy(
+                    agent_client,
+                    agent_upstream,
+                    &policy(),
+                    &ownership,
+                    PathBuf::from("/nonexistent-docker.sock"),
+                    Duration::from_millis(10),
+                )
+                .await
+            }
         });
         client
             .write_all(
@@ -1084,15 +1200,17 @@ mod tests {
         let (agent_upstream, mut upstream) = UnixStream::pair().unwrap();
         let task = tokio::spawn({
             let ownership = ownership.clone();
-            async move { proxy_with_policy(
-                agent_client,
-                agent_upstream,
-                &policy(),
-                &ownership,
-                PathBuf::from("/nonexistent-docker.sock"),
-                Duration::from_millis(10),
-            )
-            .await }
+            async move {
+                proxy_with_policy(
+                    agent_client,
+                    agent_upstream,
+                    &policy(),
+                    &ownership,
+                    PathBuf::from("/nonexistent-docker.sock"),
+                    Duration::from_millis(10),
+                )
+                .await
+            }
         });
         client
             .write_all(

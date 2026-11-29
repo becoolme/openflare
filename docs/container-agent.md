@@ -622,10 +622,12 @@ Policy enforcement is explicit (`AgentConfig::policy` / CLI `--enforce-policy`)
 because unauthenticated local development and the initial compatibility proof
 must remain distinguishable from a hardened deployment.
 
-When enabled, the agent interprets only the request head and bounded
-`/containers/create` JSON body. All other bytes, responses, upgrade streams,
- trailing input, and non-create request bodies remain opaque forwarded bytes.
-The implementation deliberately does not become a general HTTP proxy:
+When enabled, the agent interprets the request head and bounded
+`/containers/create` JSON body. Request heads are also classified for network
+and shared-image-store mutation denial before any byte reaches upstream. All
+other bytes, responses, upgrade streams, trailing input, and non-create request
+bodies remain opaque forwarded bytes. The implementation deliberately does not
+become a general HTTP proxy:
 
 - fixed-length and chunked create bodies are bounded (default 1 MiB decoded);
 - conflicting or duplicate body-framing headers fail closed;
@@ -633,6 +635,12 @@ The implementation deliberately does not become a general HTTP proxy:
   original wire framing byte-for-byte;
 - policy rejections return a JSON Docker-style error with status 403 and are
   logged by reason without logging tenant request bodies;
+- tenant-initiated image mutation is outside the tenant API: image pull/import,
+  load, build, commit, tag, push, delete, and prune endpoints are rejected
+  before upstream because images are node-local shared state prepared only by
+  the supervisor. Endpoint classification strips an optional API-version prefix
+  and percent-decodes each structural segment once, matching the Docker
+  server's decoded routing surface rather than raw-byte aliases;
 - malformed or oversized framing fails the connection rather than falling back
   to uninspected forwarding.
 
@@ -1068,6 +1076,14 @@ control-plane container deploys fail closed instead of rendering an inert
 declaration on a host without its data plane.
 
 ## Changelog
+- 2026-12-01: close tenant-initiated shared image mutation at the Docker
+  proxy. Pull/import (`/images/create`), load, build, commit, tag, push,
+  delete, and prune are rejected before upstream on exact decoded endpoint
+  classification; read-only image inspection remains available. This prevents
+  tenants from bypassing supervisor credential authority, corrupting the shared
+  node image store, or using unmeasured image writes as a disk-consumption
+  channel. Encoded structural path aliases are decoded once for classification
+  while monitor ownership remains exact raw-name authority.
 - 2026-12-01: fixed monitor ownership lifetime after live acceptance showed
   orphaned containers surviving abrupt workerd loss. The proxy now drops the
   ownership guard when the workerd/client side of the monitor connection reaches
@@ -1097,9 +1113,8 @@ declaration on a host without its data plane.
   used solely as upstream preparation-pull `X-Registry-Auth`, and fingerprinted
   by content hash for rotation-driven rekeying. Crash restart now preserves
   reaper control secrets instead of consuming them. Control-plane/vrt-host
-  credential distribution, tenant-owned registry credential APIs, readiness
-  feedback, and pull-policy interception for tenant-invoked `/images/create`
-  remain unimplemented.
+  credential distribution, tenant-owned registry credential APIs, and readiness
+  feedback remain unimplemented.
 - 2026-12-01: implement descriptor schema `vrt-container-tenant/v4` image
   reference projection. `imageDigests` remains the enforcement key, while the
   new exact `imageReferences` map preserves registry/repository identity needed
