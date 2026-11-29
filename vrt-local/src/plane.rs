@@ -1774,6 +1774,16 @@ pub async fn translate_plane_bindings(
     Ok(out)
 }
 
+/// Plane version tags share the JavaScript/zod `.max(128)` length
+/// semantics, which count UTF-16 code units rather than bytes or Unicode
+/// scalar values.
+pub fn validate_plane_version_tag(tag: &str) -> Result<(), String> {
+    if tag.encode_utf16().count() > 128 {
+        return Err("--tag must be at most 128 UTF-16 code units".into());
+    }
+    Ok(())
+}
+
 fn valid_plane_worker_name(name: &str) -> bool {
     !name.is_empty()
         && name.len() <= 63
@@ -2726,6 +2736,14 @@ mod tests {
         )))
         .unwrap_err()
         .contains("rules are invalid"));
+    }
+
+    #[test]
+    fn plane_version_tag_uses_utf16_units() {
+        assert!(validate_plane_version_tag(&"x".repeat(128)).is_ok());
+        assert!(validate_plane_version_tag(&"x".repeat(129)).is_err());
+        assert!(validate_plane_version_tag(&"😀".repeat(64)).is_ok());
+        assert!(validate_plane_version_tag(&"😀".repeat(65)).is_err());
     }
 
     #[test]

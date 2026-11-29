@@ -145,7 +145,10 @@ resolving queue and dead-letter queue names or ids through the plane, validating
 batch/retry/concurrency bounds before submission, and treating the deployed
 config as authoritative for the consumer set. `[version_metadata]` /
 `[bindings].versionMetadata` is also translated into the plane version record;
-the runtime object is synthesized by the control plane. `[observability]` is
+the runtime object is synthesized by the control plane. `of deploy --tag`
+carries a non-empty user tag (at most 128 UTF-16 code units) on the version;
+absent or empty tags are untagged and omitted from the wire for compatibility
+with older planes. `[observability]` is
 version-scoped and passed through with its normalized sampling gates. `[quotas]`
 (and wrangler `[limits]`) is default-filled, bounds-checked, and carried on the
 version record. `tailConsumers` and `streamingTailConsumers` resolve same-team

@@ -3387,8 +3387,8 @@ async fn cmd_deploy_plane(
     if preview {
         return Err("control-plane deploy does not support --preview yet".into());
     }
-    if overrides.tag.is_some() {
-        return Err("control-plane deploy does not support --tag yet".into());
+    if let Some(tag) = &overrides.tag {
+        vrt_local::plane::validate_plane_version_tag(tag)?;
     }
     let g = vrt_local::worker_pkg::gather_dir_for_env_preview_sandbox(
         Path::new(dir),
@@ -3618,6 +3618,9 @@ async fn cmd_deploy_plane(
         "activate": true,
         "publish": true,
     });
+    if let Some(tag) = overrides.tag.as_deref().filter(|tag| !tag.is_empty()) {
+        body["tag"] = serde_json::json!(tag);
+    }
     if !quotas.is_null() {
         body["quotas"] = quotas;
     }
