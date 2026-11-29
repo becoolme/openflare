@@ -41,6 +41,11 @@ USAGE:
   of whoami [--profile <name>]
   of delete [--profile <name>] --worker <name>                 (control plane)
   of kv namespace list|create|delete [args] [--profile <name>]
+  of kv key list (--namespace-id <id> | --namespace <title|id>) [--prefix <p>] [--cursor <c>] [--limit <n>]
+  of kv key get|delete <key> (--namespace-id <id> | --namespace <title|id>)
+  of kv key put <key> [value] (--namespace-id <id> | --namespace <title|id>) [--path <f|->]
+                                  [--expiration <unix-s>] [--expiration-ttl <s>] [--metadata <json>]
+  (all kv key commands accept [--wait-ms <n>] [--profile <name>])
   of r2 bucket list|create|delete [args] [--profile <name>]
   of d1 list|create|delete [args] [--profile <name>]
   of queues list|create|delete [args] [--profile <name>]
@@ -1533,8 +1538,11 @@ async fn resource_list(
 
 async fn cmd_kv(args: &[String]) -> Result<(), String> {
     let pos = positional(args);
+    if pos.first().is_some_and(|v| v == "key") {
+        return cmd_kv_key(args, &pos).await;
+    }
     if pos.first().is_some_and(|v| v != "namespace" && v != "namespaces") {
-        return Err("usage: of kv namespace list|create|delete [args]".into());
+        return Err("usage: of kv namespace list|create|delete [args] | of kv key list|get|put|delete [args]".into());
     }
     let action = pos.get(1).map(String::as_str).unwrap_or("");
     let (client, cell, team) = plane_context(args).await?;
@@ -1558,7 +1566,249 @@ async fn cmd_kv(args: &[String]) -> Result<(), String> {
             let id = vrt_local::plane::resolve_named_resource(&list, "namespaces", "namespace_id", "title", wanted)?;
             print_json(&client.delete(&format!("{base}/{id}")).await?);
         }
-        _ => return Err("usage: of kv namespace list|create|delete [args]".into()),
+        _ => return Err("usage: of kv namespace list|create|delete [args] | of kv key list|get|put|delete [args]".into()),
+    }
+    Ok(())
+}
+
+fn validate_kv_key(key: &str) -> Result<(), String> {
+    if key.is_empty() || key == "." || key == ".." {
+        return Err("kv key must be non-empty and not '.' or '..'".into());
+    }
+    if key.len() > 512 {
+        return Err("kv key must be at most 512 bytes".into());
+    }
+    Ok(())
+}
+
+fn kv_wait_ms(args: &[String]) -> Result<u64, String> {
+    let wait = num_flag::<u64>(args, "--wait-ms")?.unwrap_or(10_000);
+    if wait > 30_000 {
+        return Err("--wait-ms must be at most 30000 (the plane's long-poll limit)".into());
+    }
+    Ok(wait)
+}
+
+async fn kv_namespace_id(
+    args: &[String],
+    client: &vrt_local::plane::PlaneClient,
+    base: &str,
+    team: &str,
+) -> Result<String, String> {
+    let by_id = arg(args, "--namespace-id");
+    let by_name = arg(args, "--namespace");
+    match (by_id, by_name) {
+        (Some(_), Some(_)) => Err("use exactly one of --namespace-id or --namespace".into()),
+        (None, None) => Err("kv key commands require --namespace-id <id> or --namespace <title|id>".into()),
+        (Some(id), None) => {
+            if id.is_empty() || id.len() > 256 {
+                Err("kv namespace id must be 1-256 characters".into())
+            } else {
+                Ok(id.to_string())
+            }
+        }
+        (None, Some(wanted)) => {
+            let list = resource_list(client, &format!("{base}?teamId={team}")).await?;
+            vrt_local::plane::resolve_named_resource(&list, "namespaces", "namespace_id", "title", wanted)
+        }
+    }
+}
+
+/// Submit one namespace-scoped KV op and use the plane's bounded unified
+/// op lookup to wait for a terminal cell result. The op is asynchronous:
+/// a timeout means the outcome is unknown, not that a write was rolled
+/// back, so the error deliberately includes the op id and status.
+async fn kv_cell_op(
+    client: &vrt_local::plane::PlaneClient,
+    cell: &str,
+    namespace_id: &str,
+    kind: &str,
+    payload: serde_json::Value,
+    wait_ms: u64,
+) -> Result<serde_json::Value, String> {
+    let ns = vrt_local::plane::id_segment(namespace_id)?;
+    let submitted = client
+        .post(
+            &format!("/api/v1/cells/{cell}/kv/namespaces/{ns}/ops"),
+            serde_json::json!({"kind": kind, "payload": payload}),
+        )
+        .await?;
+    let op_id = submitted
+        .get("opId")
+        .or_else(|| submitted.get("id"))
+        .and_then(|v| v.as_str())
+        .ok_or("plane response has no op id")?;
+    let op_seg = vrt_local::plane::id_segment(op_id)?;
+    let found = client
+        .get(&format!("/api/v1/cells/{cell}/ops/{op_seg}?waitMs={wait_ms}"))
+        .await?;
+    let op = found.get("op").ok_or("plane op response has no op object")?;
+    let status = op
+        .get("status")
+        .and_then(|v| v.as_str())
+        .unwrap_or("UNKNOWN");
+    match status {
+        "DONE" => Ok(op.get("result").cloned().unwrap_or(serde_json::Value::Null)),
+        "FAILED" | "EXPIRED" => {
+            let detail = op
+                .get("error")
+                .and_then(|v| v.as_str())
+                .unwrap_or("no error detail");
+            Err(format!("kv {kind} op {op_id} {status}: {detail}"))
+        }
+        "PENDING" => Err(format!(
+            "kv {kind} op {op_id} is still PENDING after {wait_ms}ms; the cell may be offline or lack a KV backend (the operation may still complete later)"
+        )),
+        other => Err(format!("kv {kind} op {op_id} returned unknown status {other}")),
+    }
+}
+
+fn kv_put_value(args: &[String], pos: &[String]) -> Result<String, String> {
+    let inline = pos.get(3);
+    let path = arg(args, "--path");
+    let value = match (inline, path) {
+        (Some(_), Some(_)) => return Err("use either an inline value or --path, not both".into()),
+        (Some(value), None) => value.clone(),
+        (None, Some("-")) | (None, None) => {
+            let mut value = String::new();
+            std::io::stdin()
+                .read_to_string(&mut value)
+                .map_err(|e| format!("read kv value from stdin: {e}"))?;
+            value
+        }
+        (None, Some(path)) => std::fs::read_to_string(path)
+            .map_err(|e| format!("read kv value file '{path}': {e}"))?,
+    };
+    if value.len() > 1024 * 1024 {
+        return Err("kv value must be at most 1 MiB for control-plane ops".into());
+    }
+    Ok(value)
+}
+
+fn kv_put_payload(args: &[String], key: &str, value: String) -> Result<serde_json::Value, String> {
+    validate_kv_key(key)?;
+    let expiration = num_flag::<u64>(args, "--expiration")?;
+    let expiration_ttl = num_flag::<u64>(args, "--expiration-ttl")?;
+    if expiration.is_some() && expiration_ttl.is_some() {
+        return Err("use either --expiration or --expiration-ttl, not both".into());
+    }
+    if let Some(ttl) = expiration_ttl {
+        if ttl < 60 {
+            return Err("--expiration-ttl must be at least 60 seconds".into());
+        }
+    }
+    if let Some(at) = expiration {
+        let minimum = chrono::Utc::now().timestamp().max(0) as u64 + 60;
+        if at < minimum {
+            return Err("--expiration must be at least 60 seconds in the future".into());
+        }
+    }
+    let mut payload = serde_json::json!({"key": key, "value": value});
+    if let Some(at) = expiration {
+        payload["expiration"] = serde_json::json!(at);
+    }
+    if let Some(ttl) = expiration_ttl {
+        payload["expirationTtl"] = serde_json::json!(ttl);
+    }
+    if let Some(raw) = arg(args, "--metadata") {
+        let metadata: serde_json::Value = serde_json::from_str(raw)
+            .map_err(|e| format!("--metadata must be a JSON object: {e}"))?;
+        if !metadata.is_object() {
+            return Err("--metadata must be a JSON object".into());
+        }
+        if serde_json::to_vec(&metadata).map_err(|e| e.to_string())?.len() > 1024 {
+            return Err("--metadata must be at most 1024 bytes when serialized".into());
+        }
+        payload["metadata"] = metadata;
+    }
+    Ok(payload)
+}
+
+fn validate_kv_key_arity(action: &str, len: usize) -> Result<(), String> {
+    let ok = match action {
+        "get" | "delete" | "rm" => len == 3,
+        "put" => (3..=4).contains(&len),
+        "list" | "ls" => len == 2,
+        _ => false,
+    };
+    if ok {
+        Ok(())
+    } else {
+        Err("usage: of kv key list|get|put|delete [args]".into())
+    }
+}
+
+async fn cmd_kv_key(args: &[String], pos: &[String]) -> Result<(), String> {
+    let action = pos.get(1).map(String::as_str).unwrap_or("");
+    validate_kv_key_arity(action, pos.len())?;
+    let (client, cell, team) = plane_context(args).await?;
+    let base = format!("/api/v1/cells/{cell}/kv/namespaces");
+    let namespace_id = kv_namespace_id(args, &client, &base, &team).await?;
+    let wait_ms = kv_wait_ms(args)?;
+    match action {
+        "get" => {
+            let key = pos.get(2).expect("len checked");
+            validate_kv_key(key)?;
+            print_json(
+                &kv_cell_op(
+                    &client,
+                    &cell,
+                    &namespace_id,
+                    "KV_GET",
+                    serde_json::json!({"key": key}),
+                    wait_ms,
+                )
+                .await?,
+            );
+        }
+        "put" => {
+            let key = pos.get(2).expect("len checked");
+            let value = kv_put_value(args, pos)?;
+            let payload = kv_put_payload(args, key, value)?;
+            print_json(
+                &kv_cell_op(&client, &cell, &namespace_id, "KV_PUT", payload, wait_ms).await?,
+            );
+        }
+        "delete" | "rm" => {
+            let key = pos.get(2).expect("len checked");
+            validate_kv_key(key)?;
+            print_json(
+                &kv_cell_op(
+                    &client,
+                    &cell,
+                    &namespace_id,
+                    "KV_DELETE",
+                    serde_json::json!({"key": key}),
+                    wait_ms,
+                )
+                .await?,
+            );
+        }
+        "list" | "ls" => {
+            let mut payload = serde_json::json!({});
+            if let Some(prefix) = arg(args, "--prefix") {
+                if prefix.len() > 512 {
+                    return Err("--prefix must be at most 512 bytes".into());
+                }
+                payload["prefix"] = serde_json::json!(prefix);
+            }
+            if let Some(cursor) = arg(args, "--cursor") {
+                if cursor.len() > 512 {
+                    return Err("--cursor must be at most 512 bytes".into());
+                }
+                payload["cursor"] = serde_json::json!(cursor);
+            }
+            if let Some(limit) = num_flag::<u16>(args, "--limit")? {
+                if limit == 0 || limit > 1000 {
+                    return Err("--limit must be 1-1000".into());
+                }
+                payload["limit"] = serde_json::json!(limit);
+            }
+            print_json(
+                &kv_cell_op(&client, &cell, &namespace_id, "KV_LIST", payload, wait_ms).await?,
+            );
+        }
+        _ => return Err("usage: of kv key list|get|put|delete [args]".into()),
     }
     Ok(())
 }

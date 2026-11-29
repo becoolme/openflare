@@ -11,6 +11,8 @@ import assert from 'node:assert/strict'
 
 const token = 'e2e-token-0123456789abcdef0123456789abcdef0123456789abcdef'
 const workers = new Map()
+const namespaces = new Map()
+const kvOps = new Map()
 const requests = []
 const secretPuts = []
 const deployBodies = []
@@ -41,6 +43,62 @@ const server = http.createServer((req, res) => {
       const w = { name: b.name, team: b.teamId, secrets: new Map(), hostnames: [], versions: [], activeVersionId: null }
       workers.set(wid(b.teamId, b.name), w)
       return json(res, 201, { worker: { name: b.name, activeVersionId: null } })
+    }
+    if (parts[3] === 'local' && parts[4] === 'kv' && parts[5] === 'namespaces') {
+      const nsId = parts[6] ? decodeURIComponent(parts[6]) : null
+      if (!nsId && req.method === 'GET') {
+        const team = u.searchParams.get('teamId')
+        return json(res, 200, { namespaces: [...namespaces.values()].filter((n) => !team || n.team_id === team).map((n) => ({ namespace_id: n.namespace_id, title: n.title, team_id: n.team_id })) })
+      }
+      if (!nsId && req.method === 'POST') {
+        const namespace = { namespace_id: 'aaaaaaaaaaaaaaaaaaaaaaaaaa', title: b.title, team_id: b.teamId, data: new Map() }
+        namespaces.set(namespace.namespace_id, namespace)
+        return json(res, 201, { namespace: { namespace_id: namespace.namespace_id, title: namespace.title, team_id: namespace.team_id } })
+      }
+      const ns = namespaces.get(nsId)
+      if (!ns) return json(res, 404, 'KV namespace not found')
+      if (parts[7] === 'ops' && req.method === 'POST') {
+        const payload = b.payload ?? {}
+        let result
+        if (b.kind === 'KV_PUT') {
+          ns.data.set(payload.key, { value: payload.value, metadata: payload.metadata })
+          result = { stored: true }
+        } else if (b.kind === 'KV_GET') {
+          const entry = ns.data.get(payload.key)
+          result = entry
+            ? { found: true, value: entry.value, valueBase64: Buffer.from(entry.value, 'utf8').toString('base64'), ...(entry.metadata ? { metadata: entry.metadata } : {}) }
+            : { found: false }
+        } else if (b.kind === 'KV_DELETE') {
+          ns.data.delete(payload.key)
+          result = { deleted: true }
+        } else if (b.kind === 'KV_LIST') {
+          const limit = payload.limit ?? 1000
+          const keys = [...ns.data.keys()].filter((k) => !payload.prefix || k.startsWith(payload.prefix)).sort().slice(0, limit)
+          result = { keys: keys.map((name) => ({ name })), complete: true, cursor: null }
+        } else {
+          return json(res, 400, 'unsupported kv op')
+        }
+        const opId = `kv-op-${kvOps.size + 1}`
+        const status = payload.key === 'force-fail' ? 'FAILED' : payload.key === 'force-pending' ? 'PENDING' : 'DONE'
+        kvOps.set(opId, {
+          id: opId,
+          kind: b.kind,
+          payload,
+          status,
+          result: status === 'DONE' ? result : null,
+          error: status === 'FAILED' ? 'forced failure' : null,
+        })
+        return json(res, 202, { opId, channel: 'cell' })
+      }
+      if (!parts[7] && req.method === 'DELETE') {
+        namespaces.delete(nsId)
+        return json(res, 200, { deleted: true })
+      }
+    }
+    if (parts[3] === 'local' && parts[4] === 'ops' && req.method === 'GET') {
+      const op = kvOps.get(decodeURIComponent(parts[5] ?? ''))
+      if (!op) return json(res, 404, 'Op not found')
+      return json(res, 200, { channel: 'cell', op })
     }
     if (parts.includes('workers')) {
       const w = workerOf(parts)
@@ -110,6 +168,7 @@ try {
   writeFileSync(join(tmp, 'w', 'main.js'), 'export default { async fetch() { return new Response("ok") } }\n')
   writeFileSync(join(tmp, 'w', 'vrt.toml'), 'name="e2e"\nmainModule="main.js"\ncompatibilityDate="2024-09-25"\n\n[secrets]\nAPI_KEY="API_REF"\n')
   writeFileSync(join(tmp, 'secrets'), 'API_REF=super-secret-value\nDIRECT=other-secret\n')
+  writeFileSync(join(tmp, 'kv-file.txt'), 'file-value\n')
   mkdirSync(join(tmp, 'missing'))
   writeFileSync(join(tmp, 'missing', 'main.js'), 'export default {}\n')
   writeFileSync(join(tmp, 'missing', 'vrt.toml'), 'name="e2e-missing"\nmainModule="main.js"\ncompatibilityDate="2024-09-25"\n\n[secrets]\nAPI_KEY="API_REF"\n')
@@ -140,6 +199,46 @@ try {
   assert.equal(JSON.parse(await run(['logs', '--profile', 'e2e', '--worker', 'e2e'])).logs[0].workerId, 'e2e:e2e')
   assert.equal(JSON.parse(await run(['status', '--profile', 'e2e', '--name', 'e2e'])).worker.activeVersionId, versions[0].versionId)
   assert.equal(JSON.parse(await run(['delete', '--profile', 'e2e', '--worker', 'e2e'])).deleted, true)
+
+  const createdNs = JSON.parse(await run(['kv', 'namespace', 'create', 'cache', '--profile', 'e2e'])).namespace
+  assert.equal(createdNs.title, 'cache')
+  assert.equal(JSON.parse(await run(['kv', 'namespace', 'list', '--profile', 'e2e'])).namespaces.length, 1)
+  assert.equal(
+    JSON.parse(await run(['kv', 'key', 'put', 'alpha', 'value-one', '--namespace', 'cache', '--profile', 'e2e', '--expiration-ttl', '60', '--metadata', '{"purpose":"e2e"}'])).stored,
+    true
+  )
+  const got = JSON.parse(await run(['kv', 'key', 'get', 'alpha', '--namespace', 'cache', '--profile', 'e2e']))
+  assert.equal(got.found, true)
+  assert.equal(got.value, 'value-one')
+  assert.deepEqual(got.metadata, { purpose: 'e2e' })
+  assert.equal(
+    JSON.parse(await run(['kv', 'key', 'put', 'beta', '--namespace-id', createdNs.namespace_id, '--profile', 'e2e'], 'stdin-value')).stored,
+    true
+  )
+  const listed = JSON.parse(await run(['kv', 'key', 'list', '--namespace-id', createdNs.namespace_id, '--prefix', 'a', '--limit', '10', '--profile', 'e2e']))
+  assert.deepEqual(listed.keys, [{ name: 'alpha' }])
+  assert.equal(JSON.parse(await run(['kv', 'key', 'delete', 'alpha', '--namespace', 'cache', '--profile', 'e2e'])).deleted, true)
+  assert.equal(JSON.parse(await run(['kv', 'key', 'get', 'alpha', '--namespace', 'cache', '--profile', 'e2e'])).found, false)
+  assert.equal(
+    JSON.parse(await run(['kv', 'key', 'put', 'gamma', '--namespace', 'cache', '--path', join(tmp, 'kv-file.txt'), '--profile', 'e2e'])).stored,
+    true
+  )
+  const putOps = [...kvOps.values()].filter((x) => x.kind === 'KV_PUT')
+  assert.equal(putOps.find((x) => x.payload.key === 'alpha')?.payload.expirationTtl, 60)
+  assert.equal(putOps.find((x) => x.payload.key === 'alpha')?.payload.value, 'value-one')
+  assert.equal(putOps.find((x) => x.payload.key === 'beta')?.payload.value, 'stdin-value')
+  assert.equal(putOps.find((x) => x.payload.key === 'gamma')?.payload.value, 'file-value\n')
+  assert.match(await runErr(['kv', 'key', 'get', 'force-fail', '--namespace', 'cache', '--profile', 'e2e']), /kv KV_GET op kv-op-\d+ FAILED: forced failure/)
+  assert.match(await runErr(['kv', 'key', 'get', 'force-pending', '--namespace', 'cache', '--profile', 'e2e']), /still PENDING/)
+  const opsBeforeValidation = kvOps.size
+  assert.match(await runErr(['kv', 'key', 'get', 'alpha', '--profile', 'e2e']), /require --namespace-id/)
+  assert.match(await runErr(['kv', 'key', 'put', 'alpha', 'x', '--namespace', 'cache', '--expiration', '9999999999', '--expiration-ttl', '60', '--profile', 'e2e']), /either --expiration or --expiration-ttl/)
+  assert.match(await runErr(['kv', 'key', 'put', 'alpha', 'x', '--namespace', 'cache', '--metadata', '[]', '--profile', 'e2e']), /--metadata must be a JSON object/)
+  assert.match(await runErr(['kv', 'key', 'get', '.', '--namespace', 'cache', '--profile', 'e2e']), /kv key must be non-empty/)
+  assert.match(await runErr(['kv', 'key', 'put', 'alpha', 'x', 'extra', '--namespace', 'cache', '--profile', 'e2e']), /usage: of kv key list\|get\|put\|delete/)
+  assert.equal(kvOps.size, opsBeforeValidation)
+  assert.equal(JSON.parse(await run(['kv', 'namespace', 'delete', 'cache', '--profile', 'e2e'])).deleted, true)
+
   const missing = await runErr(['deploy', '--profile', 'e2e', join(tmp, 'missing')])
   assert.match(missing, /secret binding 'API_KEY' has no control-plane value/)
   assert.equal(workers.has('e2e:e2e-missing'), false)

@@ -27,6 +27,12 @@ of hostnames add|rm|ls [--profile <p>] --worker <name> [hostname]   (control pla
 of delete [--profile <p>] --worker <name>                 (control plane)
 of status [--profile <p>] --worker <name>                 (control plane)
 of logs [--profile <p>] --worker <name> [--limit <n>]   (control plane)
+of kv namespace list|create|delete [args] [--profile <name>]
+of kv key list (--namespace-id <id> | --namespace <title|id>) [--prefix <p>] [--cursor <c>] [--limit <n>] [--wait-ms <n>]
+of kv key get|delete <key> (--namespace-id <id> | --namespace <title|id>) [--wait-ms <n>]
+of kv key put <key> [value] (--namespace-id <id> | --namespace <title|id>) [--path <f|->]
+                             [--expiration <unix-s>] [--expiration-ttl <s>] [--metadata <json>]
+                             [--wait-ms <n>] [--profile <name>]
 of secret put --root <dir> <secret_ref>        (standalone; value on stdin)
 of secret rm  --root <dir> <secret_ref>
 of secret ls  --root <dir>
@@ -61,6 +67,19 @@ Control-plane `status --worker` returns the plane worker detail document, includ
 Control-plane `delete` deletes the worker through the plane and publishes the cell so traffic stops converging to it. The plane rejects deletion when the worker is still referenced as a tail consumer, workflow target, or Durable Object transfer source.
 
 Control-plane `logs` returns the bounded plane log snapshot for one worker; `--follow`, `--since`, and `--level` are not supported yet because the plane exposes query snapshots rather than a streaming tail API.
+
+Control-plane KV key operations are synchronous CLI views over asynchronous
+plane cell ops. `put` accepts an inline value, `--path <file>`, `--path -`, or
+stdin when neither is present; stdin and file input are preserved exactly and
+must be UTF-8. Control-plane ops are limited to 1 MiB values even though the
+runtime binding path supports larger values. Output is the terminal op result
+as JSON. A `get` result includes the plane's UTF-8 `value` view and the
+lossless `valueBase64` field. `--namespace` resolves a unique title or id and
+fails closed on ambiguity; `--namespace-id` uses the server-minted id directly.
+The CLI waits up to `--wait-ms` (default 10000, maximum 30000). A timeout means
+the op outcome is unknown and a write may still complete later; it is never
+reported as success. `expirationTtl` must be at least 60 seconds and is
+mutually exclusive with absolute `expiration`.
 
 Control-plane `versions list` prints the plane's version records as JSON.
 `rollback` activates an existing version through the plane and publishes the

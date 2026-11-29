@@ -70,6 +70,30 @@ config.
 - There is no Cloudflare-style hot read replica / edge cache; every op
   hits the configured backend.
 
+## Control-plane CLI data operations
+
+Against a control-plane profile, namespace metadata commands remain available
+as `of kv namespace list|create|delete`. Namespace data operations are:
+
+```text
+of kv key list (--namespace-id <id> | --namespace <title|id>) [--prefix <p>] [--cursor <c>] [--limit <n>] [--wait-ms <n>]
+of kv key get|delete <key> (--namespace-id <id> | --namespace <title|id>) [--wait-ms <n>]
+of kv key put <key> [value] (--namespace-id <id> | --namespace <title|id>) [--path <f|->]
+                             [--expiration <unix-s>] [--expiration-ttl <s>] [--metadata <json>]
+```
+
+`--namespace` accepts a unique title or the server-minted id and fails closed
+when the title is ambiguous. Data operations are asynchronous cell ops in the
+plane; the CLI waits for a terminal result (`--wait-ms`, default 10000, maximum
+30000) and prints that result as JSON. If the wait times out, the outcome is
+unknown and a write may still complete later.
+
+Values are UTF-8 text at the plane API boundary. Inline values are convenient
+for small public data; use `--path` or stdin for large or sensitive values.
+Stdin/file input is preserved exactly. The control-plane op channel accepts at
+most 1 MiB per value, lower than the 25 MiB runtime-binding ceiling. Bulk data
+operations are not exposed through `of` yet.
+
 ## Unsupported keys and error shape
 
 Any `kv_namespaces[]` key other than `binding`, `id`, `preview_id` and
