@@ -937,6 +937,13 @@ pub async fn translate_plane_bindings(
     let d1_cfg = object_entries(bindings.get("d1"));
     let queue_cfg = object_entries(bindings.get("queue"));
     let service_cfg = object_entries(bindings.get("service"));
+    let ratelimit_cfg = match bindings.get("ratelimit") {
+        None | Some(serde_json::Value::Null) => Vec::new(),
+        Some(serde_json::Value::Object(map)) => {
+            map.iter().map(|(k, v)| (k.as_str(), v)).collect::<Vec<_>>()
+        }
+        _ => return Err("[bindings].ratelimit must be a binding-to-config object".into()),
+    };
     let analytics_cfg = match bindings.get("analyticsEngine") {
         None | Some(serde_json::Value::Null) => Vec::new(),
         Some(serde_json::Value::Object(map)) => {
@@ -950,7 +957,6 @@ pub async fn translate_plane_bindings(
         ("secretsStore", "secrets-store bindings"),
         ("pg", "PostgreSQL bindings"),
         ("hyperdrive", "Hyperdrive bindings"),
-        ("ratelimit", "rate-limit bindings"),
         ("assets", "asset bindings"),
         ("vectorize", "Vectorize bindings"),
         ("flagship", "Flagship bindings"),
@@ -1150,6 +1156,49 @@ pub async fn translate_plane_bindings(
                 .map_err(|_| "service props canonical JSON is not UTF-8")?);
         }
         push(binding)?;
+    }
+    for (name, config) in ratelimit_cfg {
+        let object = config.as_object().ok_or_else(|| {
+            format!("[bindings].ratelimit.{name} must be a config object")
+        })?;
+        for key in object.keys() {
+            if !matches!(key.as_str(), "namespaceId" | "limit" | "period") {
+                return Err(format!("rate-limit binding {name} has unknown field '{key}'"));
+            }
+        }
+        let namespace_id = object
+            .get("namespaceId")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| format!("rate-limit binding {name}.namespaceId must be a string"))?;
+        if namespace_id.is_empty()
+            || namespace_id.len() > 32
+            || !namespace_id.bytes().all(|b| b.is_ascii_digit())
+        {
+            return Err(format!(
+                "rate-limit binding {name}.namespaceId must be 1..32 decimal digits"
+            ));
+        }
+        let limit = object
+            .get("limit")
+            .and_then(|v| v.as_u64())
+            .ok_or_else(|| format!("rate-limit binding {name}.limit must be an integer"))?;
+        if !(1..=1_000_000).contains(&limit) {
+            return Err(format!(
+                "rate-limit binding {name}.limit must be within 1..=1000000"
+            ));
+        }
+        let period = object
+            .get("period")
+            .and_then(|v| v.as_u64())
+            .ok_or_else(|| format!("rate-limit binding {name}.period must be an integer"))?;
+        if period != 10 && period != 60 {
+            return Err(format!("rate-limit binding {name}.period must be 10 or 60"));
+        }
+        push(serde_json::json!({
+            "name": name,
+            "type": "RATELIMIT",
+            "resourceId": format!("{namespace_id}:{limit}:{period}"),
+        }))?;
     }
     for (name, dataset) in analytics_cfg {
         let dataset = dataset.as_str().ok_or_else(|| {
@@ -1739,6 +1788,42 @@ mod tests {
                 serde_json::json!({"name":"UNSAFE","type":"UNSAFE_EVAL","resourceId":"unsafe-eval"}),
             ]
         );
+    }
+
+    #[tokio::test]
+    async fn ratelimit_translation_validates_encoded_resource_without_io() {
+        let profile = PlaneProfile {
+            url: "http://127.0.0.1:9".into(),
+            token: token(),
+            cell_id: None,
+            team_id: None,
+        };
+        let client = PlaneClient::new(&profile).unwrap();
+        let out = translate_plane_bindings(
+            &client,
+            "local",
+            "local",
+            &serde_json::json!({"ratelimit": {"RL": {"namespaceId":"1001","limit":1500,"period":60}}}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            out,
+            vec![serde_json::json!({"name":"RL","type":"RATELIMIT","resourceId":"1001:1500:60"})]
+        );
+        for value in [
+            serde_json::json!({"ratelimit": {"RL": {"namespaceId":"abc","limit":1,"period":60}}}),
+            serde_json::json!({"ratelimit": {"RL": {"namespaceId":"1","limit":0,"period":60}}}),
+            serde_json::json!({"ratelimit": {"RL": {"namespaceId":"1","limit":1,"period":30}}}),
+            serde_json::json!({"ratelimit": {"RL": {"namespaceId":"1","limit":1,"period":60,"extra":true}}}),
+        ] {
+            assert!(
+                translate_plane_bindings(&client, "local", "local", &value)
+                    .await
+                    .is_err(),
+                "{value}"
+            );
+        }
     }
 
     #[tokio::test]
