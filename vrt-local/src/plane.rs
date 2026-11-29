@@ -1259,11 +1259,17 @@ pub async fn translate_plane_bindings(
         }
         _ => return Err("[bindings].analyticsEngine must be a binding-to-dataset object".into()),
     };
+    let assets_cfg = match bindings.get("assets") {
+        None | Some(serde_json::Value::Null) => Vec::new(),
+        Some(serde_json::Value::Object(map)) => {
+            map.iter().map(|(k, v)| (k.as_str(), v)).collect::<Vec<_>>()
+        }
+        _ => return Err("[bindings].assets must be a binding-to-manifest-digest object".into()),
+    };
     for (key, label) in [
         ("k2", "K2 streams"),
         ("pg", "PostgreSQL bindings"),
         ("hyperdrive", "Hyperdrive bindings"),
-        ("assets", "asset bindings"),
     ] {
         if bindings.get(key).is_some_and(non_empty_config) {
             return Err(format!(
@@ -1746,6 +1752,27 @@ pub async fn translate_plane_bindings(
             "name": name,
             "type": "ANALYTICS_ENGINE",
             "resourceId": dataset,
+        }))?;
+    }
+    for (name, digest) in assets_cfg {
+        let digest = digest.as_str().ok_or_else(|| {
+            format!("[bindings].assets.{name} must be a lowercase hex sha256 manifest digest")
+        })?;
+        if digest.len() != 64
+            || !digest
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        {
+            return Err(format!(
+                "asset binding {name} manifest digest must be 64 lowercase hex characters"
+            ));
+        }
+        push(serde_json::json!({
+            "name": name,
+            "type": "ASSETS",
+            "resourceId": digest,
+            "permissionRead": true,
+            "permissionWrite": false,
         }))?;
     }
     for (key, label, ty, resource_id) in [
@@ -2326,6 +2353,49 @@ mod tests {
                 serde_json::json!({"name":"UNSAFE","type":"UNSAFE_EVAL","resourceId":"unsafe-eval"}),
             ]
         );
+    }
+
+    #[tokio::test]
+    async fn precomputed_assets_translation_is_read_only_and_fail_closed() {
+        let profile = PlaneProfile {
+            url: "http://127.0.0.1:9".into(),
+            token: token(),
+            cell_id: None,
+            team_id: None,
+        };
+        let client = PlaneClient::new(&profile).unwrap();
+        let digest = "a".repeat(64);
+        let out = translate_plane_bindings(
+            &client,
+            "local",
+            "local",
+            &serde_json::json!({"assets": {"PRECOMPUTED": digest}}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            out,
+            vec![serde_json::json!({
+                "name":"PRECOMPUTED",
+                "type":"ASSETS",
+                "resourceId":digest,
+                "permissionRead":true,
+                "permissionWrite":false,
+            })]
+        );
+        for value in [
+            serde_json::json!({"assets": {"A": "A".repeat(64)}}),
+            serde_json::json!({"assets": {"A": "abc"}}),
+            serde_json::json!({"assets": {"A": {"digest": "a".repeat(64)}}}),
+            serde_json::json!({"assets": ["a".repeat(64)]}),
+        ] {
+            assert!(
+                translate_plane_bindings(&client, "local", "local", &value)
+                    .await
+                    .is_err(),
+                "{value}"
+            );
+        }
     }
 
     #[test]
