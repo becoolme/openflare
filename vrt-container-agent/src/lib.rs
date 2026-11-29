@@ -40,6 +40,7 @@ use tokio::task::JoinSet;
 mod control_api;
 mod control_auth;
 mod docker_control;
+mod firewall;
 mod lease;
 mod policy;
 mod policy_transport;
@@ -51,6 +52,7 @@ pub use control_auth::{
     MAX_CLAIM_FUTURE_MS,
 };
 pub use docker_control::DockerControl;
+pub use firewall::{network_interface_name, HostFirewall};
 pub use lease::{
     build_lease_watcher, LeaseStoreArgs, LeaseStoreConfig, LeaseWatchConfig, S3LeaseConfig,
 };

@@ -28,7 +28,8 @@ pub async fn proxy_with_policy(
         None => return Ok((0, 0)),
     };
 
-    let head = if head.method == "GET" && head.path == "/networks/bridge" {
+    let bridge_probe = head.method == "GET" && head.path == "/networks/bridge";
+    let head = if bridge_probe {
         match &policy.tenant_network {
             Some(network) => rewrite_request_target(head, &format!("/networks/{network}"))?,
             None => head,
@@ -37,9 +38,18 @@ pub async fn proxy_with_policy(
         head
     };
 
+    // workerd needs only its hard-coded bridge inspect probe, which was
+    // rewritten above. Network mutation is never tenant business: ownership
+    // labels are predictable and therefore cannot be the authority that keeps
+    // one tenant from pre-creating or altering another tenant's bridge.
+    if network_api_path(&head.path) && !bridge_probe {
+        write_simple_error(&mut client, 403, "Docker network management is not allowed").await?;
+        return Ok((0, 0));
+    }
+
     let Some(create_name) = create_name_from_path(&head.path) else {
         upstream.write_all(&head.raw).await?;
-        // workerd automatically opens one long-lived monitor RPC after every
+        // An application may open one long-lived monitor RPC after a
         // successful start/adoption. Ownership of that exact connection is a
         // truthful lifecycle signal; `/wait?condition=removed` cleanup probes
         // and malformed/alias names are deliberately not ownership.
@@ -398,6 +408,24 @@ fn create_name_from_path(path: &str) -> Option<Option<String>> {
     Some(None)
 }
 
+fn network_api_path(path: &str) -> bool {
+    let path_only = path.split_once('?').map_or(path, |(path, _)| path);
+    let mut segments: Vec<&str> = path_only
+        .split('/')
+        .filter(|part| !part.is_empty())
+        .collect();
+    if segments.first().is_some_and(|first| {
+        first.starts_with('v')
+            && first.len() > 1
+            && first[1..]
+                .bytes()
+                .all(|byte| byte.is_ascii_digit() || byte == b'.')
+    }) {
+        segments.remove(0);
+    }
+    segments.first().is_some_and(|first| *first == "networks")
+}
+
 fn monitor_wait_name(path: &str) -> Option<String> {
     let (path_only, query) = path.split_once('?').unwrap_or((path, ""));
     // Cleanup uses `/wait?condition=removed` and is control-plane deletion
@@ -528,6 +556,15 @@ mod tests {
     }
 
     #[test]
+    fn network_api_path_recognizes_versioned_network_endpoints() {
+        assert!(network_api_path("/networks/create"));
+        assert!(network_api_path("/v1.43/networks/br-0123456789ab/connect"));
+        assert!(network_api_path("/networks/bridge"));
+        assert!(!network_api_path("/containers/create"));
+        assert!(!network_api_path("/volumes/create"));
+    }
+
+    #[test]
     fn monitor_wait_name_accepts_only_exact_app_monitor_paths() {
         assert_eq!(
             monitor_wait_name("/containers/workerd-session-class-abc/wait"),
@@ -567,6 +604,32 @@ mod tests {
         assert!(text.starts_with(&format!("GET /networks/{network} HTTP/1.1\r\n")));
         assert!(text.contains("X-Test: keep"));
         assert!(text.ends_with("trailing"));
+    }
+
+    #[tokio::test]
+    async fn network_mutation_is_rejected_before_reaching_upstream() {
+        let ownership = OwnershipTracker::default();
+        let (agent_client, mut client) = UnixStream::pair().unwrap();
+        let (agent_upstream, _upstream) = UnixStream::pair().unwrap();
+        let task = tokio::spawn(async move {
+            proxy_with_policy(agent_client, agent_upstream, &policy(), &ownership).await
+        });
+        client
+            .write_all(
+                b"POST /networks/create HTTP/1.1\r\nHost: localhost\r\nContent-Length: 2\r\n\r\n{}",
+            )
+            .await
+            .unwrap();
+        let mut response = Vec::new();
+        while client.read_buf(&mut response).await.unwrap() > 0 {}
+        let response = String::from_utf8(response).unwrap();
+        assert!(response.starts_with("HTTP/1.1 403 Forbidden\r\n"));
+        assert!(response.contains("Docker network management is not allowed"));
+        tokio::time::timeout(Duration::from_secs(1), task)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
     }
 
     #[tokio::test]

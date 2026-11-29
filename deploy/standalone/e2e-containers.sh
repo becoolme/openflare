@@ -16,6 +16,8 @@ PROJECT="vrt-containers-e2e-$$"
 TENANT="${VRT_TENANT:-e2e$$}"
 export VRT_TENANT="$TENANT"
 TENANT_SESSION="vrt-$(printf '%s' "$TENANT" | shasum -a 256 | awk '{print $1}')"
+PEER_TENANT="${TENANT}peer"
+PEER_SESSION="vrt-$(printf '%s' "$PEER_TENANT" | shasum -a 256 | awk '{print $1}')"
 PORT="${VRT_PORT:-18089}"
 # Keep the ownership-backstop assertions bounded in development while still
 # requiring multiple sweeps beyond expiry. These are compose inputs, so export
@@ -25,6 +27,7 @@ export VRT_REAPER_SWEEP_INTERVAL_MS="${VRT_REAPER_SWEEP_INTERVAL_MS:-1000}"
 BASE_URL="http://127.0.0.1:${PORT}"
 INTERCEPTOR="${VRT_CONTAINER_INTERCEPTOR_IMAGE:-cloudflare/proxy-everything@sha256:2ad982cde47939c10567677746361c7d5cccd029c75a4ab109860e2323bc7608}"
 APP_IMAGE="${VRT_CONTAINER_APP_IMAGE:-nginx@sha256:7fc0fb4af7bf006aeb31aea88069976060f8f0a0a86b667126742cc17f4e31ae}"
+SOCAT_IMAGE="${VRT_CONTAINER_SOCAT_IMAGE:-alpine/socat:1.8.0.3}"
 
 case "${WORKERD_SOURCE:-}" in
   file) : "${WORKERD_SHA256:?WORKERD_SHA256 required when WORKERD_SOURCE=file}" ;;
@@ -50,6 +53,7 @@ cleanup() {
     echo "--- docker session containers ---" >&2
     docker ps -a --filter label=dev.workerd.session >&2 || true
   fi
+  docker rm -f "$PROJECT-peer-probe" >/dev/null 2>&1 || true
   "${DC[@]}" down -v >/dev/null 2>&1 || true
   local ids
   ids="$(docker ps -aq --filter "label=dev.workerd.session=$TENANT_SESSION" 2>/dev/null || true)"
@@ -61,6 +65,17 @@ cleanup() {
 trap cleanup EXIT
 
 step() { echo "== $*"; }
+
+wait_firewall_rule_absent() {
+  local interface="$1"
+  for _ in $(seq 1 30); do
+    if ! "${DC[@]}" exec -T vrt-container-agent /usr/sbin/iptables -S DOCKER-USER 2>/dev/null | grep -Fq -- "$interface"; then
+      return 0
+    fi
+    sleep 1
+  done
+  return 1
+}
 
 # Remove containers abandoned by a previous crashed invocation of THIS
 # tenant before starting; normal cleanup below removes them on every exit.
@@ -77,6 +92,7 @@ step "pull digest-pinned container images"
 # happened to remain in the developer's Docker cache.
 docker pull "$INTERCEPTOR" >/dev/null
 docker pull "$APP_IMAGE" >/dev/null
+docker pull "$SOCAT_IMAGE" >/dev/null
 
 step "compose up --wait (project $PROJECT)"
 if [ "${VRT_USE_EXISTING_IMAGE:-0}" = "1" ]; then
@@ -181,9 +197,49 @@ network_mode="$(docker inspect -f '{{.HostConfig.NetworkMode}}' "$proxy_id")"
 }
 network_session="$(docker network inspect "$SESSION" -f '{{index .Labels "dev.workerd.session"}}' 2>/dev/null || true)"
 network_owner="$(docker network inspect "$SESSION" -f '{{index .Labels "vrt.container-agent.network"}}' 2>/dev/null || true)"
+session_network_id="$(docker network inspect "$SESSION" -f '{{.Id}}')"
+session_interface="br-${session_network_id:0:12}"
 [ "$network_session" = "$SESSION" ] || { echo "tenant bridge session label mismatch" >&2; exit 1; }
 [ "$network_owner" = "tenant" ] || { echo "tenant bridge ownership label mismatch" >&2; exit 1; }
 echo "tenantBridge=$SESSION"
+
+step "assert cross-tenant east-west traffic is blocked"
+app_digest="${APP_IMAGE##*@}"
+peer_json="$(printf '{"schema":"vrt-container-tenant/v1","tenantId":"%s","imageDigests":["%s"],"reaper":false}' "$PEER_TENANT" "$app_digest")"
+"${DC[@]}" exec -T vrt sh -c "printf '%s' '$peer_json' > '/data/container-agent/descriptors/$PEER_TENANT.json' && chmod 600 '/data/container-agent/descriptors/$PEER_TENANT.json'"
+peer_network_ready=0
+for _ in $(seq 1 30); do
+  if docker network inspect "$PEER_SESSION" >/dev/null 2>&1; then
+    peer_network_ready=1
+    break
+  fi
+  sleep 1
+done
+[ "$peer_network_ready" = 1 ] || { echo "peer tenant bridge was not provisioned" >&2; exit 1; }
+peer_network_id="$(docker network inspect "$PEER_SESSION" -f '{{.Id}}')"
+peer_interface="br-${peer_network_id:0:12}"
+peer_gateway="$(docker network inspect "$PEER_SESSION" -f '{{(index .IPAM.Config 0).Gateway}}')"
+peer_host="$(docker run --rm --entrypoint sh --network "$PEER_SESSION" "$SOCAT_IMAGE"   -c "if timeout 3 socat -T1 - tcp:$peer_gateway:$PORT </dev/null >/dev/null 2>&1; then echo connected; fi" 2>/dev/null || true)"
+[ "$peer_host" = "connected" ] || { echo "peer network could not reach the host gateway control" >&2; exit 1; }
+proxy_ip="$(docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' "$proxy_id")"
+cross="$(docker run --rm --entrypoint sh --network "$PEER_SESSION" "$SOCAT_IMAGE"   -c "if timeout 3 socat -T1 - tcp:$proxy_ip:80 </dev/null >/dev/null 2>&1; then echo connected; fi" 2>/dev/null || true)"
+[ "$cross" != "connected" ] || { echo "cross-tenant network traffic reached the app netns" >&2; exit 1; }
+host_control="$(docker run --rm --entrypoint sh --network host "$SOCAT_IMAGE"   -c "if timeout 3 socat -T1 - tcp:$proxy_ip:80 </dev/null >/dev/null 2>&1; then echo connected; fi" 2>/dev/null || true)"
+[ "$host_control" = "connected" ] || { echo "host-originated network control failed" >&2; exit 1; }
+echo "crossTenant=blocked peerHostOrigin=ok hostOrigin=ok"
+# Remove the peer descriptor before the later ownership test so its scoped
+# network lifecycle is also exercised while the supervisor is healthy.
+"${DC[@]}" exec -T vrt sh -c "rm -f '/data/container-agent/descriptors/$PEER_TENANT.json'"
+peer_network_deleted=0
+for _ in $(seq 1 30); do
+  if ! docker network inspect "$PEER_SESSION" >/dev/null 2>&1; then
+    peer_network_deleted=1
+    break
+  fi
+  sleep 1
+done
+[ "$peer_network_deleted" = 1 ] || { echo "peer tenant bridge was not reclaimed" >&2; exit 1; }
+wait_firewall_rule_absent "$peer_interface" || { echo "peer tenant firewall rule was not reclaimed" >&2; exit 1; }
 
 step "assert descriptor enables ownership-aware reaper"
 descriptor="$(${DC[@]} exec -T vrt sh -c 'cat /data/container-agent/descriptors/*.json' 2>/dev/null || true)"
@@ -229,5 +285,6 @@ for _ in $(seq 1 30); do
   sleep 1
 done
 [ "$network_deleted" = 1 ] || { echo "tenant bridge network was not reclaimed after descriptor removal" >&2; exit 1; }
+wait_firewall_rule_absent "$session_interface" || { echo "tenant firewall rule was not reclaimed" >&2; exit 1; }
 
 step "containers e2e passed"

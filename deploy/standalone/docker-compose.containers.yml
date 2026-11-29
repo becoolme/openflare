@@ -55,6 +55,14 @@ services:
   vrt-container-agent:
     image: vrt-standalone:${VRT_IMAGE_TAG:-local}
     pull_policy: never
+    # Host firewall reconciliation is the enforcement point for tenant bridge
+    # isolation. The agent must therefore evaluate iptables in the host network
+    # namespace; NET_ADMIN is scoped to this infrastructure service, never to
+    # tenant containers. This is intentionally narrower than privileged mode,
+    # and the agent already exclusively owns the real Docker socket.
+    network_mode: host
+    cap_add:
+      - NET_ADMIN
     user: "${VRT_UID:-10001}:${VRT_GID:-10001}"
     # Docker socket access without running as uid 0. Orbstack/Desktop exposes
     # the socket as root:root 0660; on Linux set VRT_DOCKER_SOCKET_GID to the
