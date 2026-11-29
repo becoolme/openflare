@@ -135,8 +135,21 @@ pub fn enforce_create_policy(
     let image_digest = enforce_image_digest(object, config)?;
     let host_config = ensure_host_config(object)?;
     reject_case_insensitive_duplicates(host_config)?;
+    let sidecar_shape = is_workerd_sidecar_shape(host_config, name);
     enforce_dangerous_host_config(host_config, name, config, &image_digest)?;
     enforce_resources(host_config, config)?;
+    if sidecar_shape {
+        remove_ci(host_config, "PublishAllPorts");
+        let mut binding = Map::new();
+        binding.insert("HostIp".to_string(), Value::String("127.0.0.1".to_string()));
+        binding.insert("HostPort".to_string(), Value::String(String::new()));
+        let mut bindings = Map::new();
+        bindings.insert(
+            "39001/tcp".to_string(),
+            Value::Array(vec![Value::Object(binding)]),
+        );
+        set_ci(host_config, "PortBindings", Value::Object(bindings));
+    }
     set_ci(
         host_config,
         "Runtime",
@@ -516,6 +529,15 @@ mod tests {
         let rewritten = enforce_create_policy(&accepted, Some("app-proxy"), &policy()).unwrap();
         let json: Value = serde_json::from_slice(&rewritten).unwrap();
         assert_eq!(json["HostConfig"]["Runtime"], "runsc");
+        assert!(json["HostConfig"].get("PublishAllPorts").is_none());
+        assert_eq!(
+            json["HostConfig"]["PortBindings"]["39001/tcp"][0]["HostIp"],
+            "127.0.0.1"
+        );
+        assert_eq!(
+            json["HostConfig"]["PortBindings"]["39001/tcp"][0]["HostPort"],
+            ""
+        );
 
         // A tenant image may mimic the outer sidecar shape, but without the
         // platform image digest it never receives NET_ADMIN.
@@ -556,5 +578,15 @@ mod tests {
         )
         .with_platform_sidecar_digests(sidecar);
         assert!(policy.validate().is_err());
+    }
+
+    #[test]
+    fn non_empty_host_port_bindings_are_still_rejected_before_rewrite() {
+        let sidecar = create(
+            &digest('f'),
+            r#"{"NetworkMode":"bridge","PublishAllPorts":true,"CapAdd":["NET_ADMIN"],"PortBindings":{"39001/tcp":[{"HostIp":"0.0.0.0","HostPort":"39001"}]}}"#,
+        );
+        let error = enforce_create_policy(&sidecar, Some("app-proxy"), &policy()).unwrap_err();
+        assert!(error.reason.contains("host port bindings"));
     }
 }
