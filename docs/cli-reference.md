@@ -39,6 +39,11 @@ of r2 object head <key> --bucket <name> [--wait-ms <n>]
 of r2 object get <key> --bucket <name> [--output <f|->] [--wait-ms <n>]
 of r2 object put <key> [body] --bucket <name> [--file <f|->] [--content-type <type>] [--metadata <json>] [--wait-ms <n>]
 of r2 object delete <key> [key...] --bucket <name> [--wait-ms <n>]
+of d1 query (<name|database-id> | --database-id <id>) [--sql <sql>|--file <f|->] [--params <json-array>]
+of d1 migrations apply (<name|database-id> | --database-id <id>) [--file <json|->] [--migration <name=path>]...
+of d1 promote (<name|database-id> | --database-id <id>) [--expected-epoch <n> --expected-lsn <n>]
+             [--generation <gen-hex.sqlite>] [--writer-addr <url>] [--reason <text>]
+of d1 promotions|stats (<name|database-id> | --database-id <id>)
 of secret put --root <dir> <secret_ref>        (standalone; value on stdin)
 of secret rm  --root <dir> <secret_ref>
 of secret ls  --root <dir>
@@ -98,6 +103,15 @@ plus the plane's UTF-8 `body` view. With `--output <path>` the exact bytes are
 written atomically with mode 0600 and the body fields are omitted from the JSON;
 `--output -` writes only the raw bytes to stdout. `delete` accepts up to 1000
 keys in one command.
+
+Control-plane D1 `query`, `migrations apply`, and `promote` are asynchronous
+ops with the same bounded `--wait-ms` semantics. Query SQL comes from `--sql`,
+`--file`, or stdin and is limited to 100 KiB; `--params` is a JSON array with
+at most 100 values. Migrations accept either a JSON array file/stdin or
+repeated `--migration <name=path>` entries, at most 512 migrations; names are
+deduplicated and each SQL body is limited to 256 KiB. `promote` requires
+`--expected-epoch` and `--expected-lsn` together when either is supplied.
+`promotions` and `stats` are direct read APIs and do not submit ops.
 
 Control-plane `versions list` prints the plane's version records as JSON.
 `rollback` activates an existing version through the plane and publishes the
