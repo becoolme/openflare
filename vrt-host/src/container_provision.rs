@@ -360,8 +360,8 @@ pub fn container_tenant_resources(
 mod tests {
     use super::*;
     use snapshot_protocol::compute_desired::{
-        ContainerDesired, ContainerNamedImageDesired, TenantDesired, VersionDesired, WorkerDesired,
-        WorkerQuotas,
+        ContainerDesired, ContainerInstanceDesired, ContainerNamedImageDesired, TenantDesired,
+        VersionDesired, WorkerDesired, WorkerQuotas,
     };
 
     fn digest(ch: char) -> String {
@@ -449,7 +449,11 @@ mod tests {
         let with_container = desired(vec![ContainerDesired {
             class_name: "A".into(),
             scheduling_policy: ContainerSchedulingPolicy::Default,
-            instance: None,
+            instance: Some(ContainerInstanceDesired {
+                vcpu_micros: 500_000,
+                memory_mib: 4_096,
+                disk_mb: 8_000,
+            }),
             image_name: Some(format!("registry.example/app@{}", digest('a'))),
             named_images: vec![],
         }]);
@@ -477,6 +481,11 @@ mod tests {
             .collect();
         assert!(digests.contains(&digest('a').as_str()));
         assert!(digests.contains(&digest('f').as_str()));
+        assert_eq!(
+            descriptor["imageResources"][digest('a')],
+            serde_json::json!({"vcpuMicros": 500000, "memoryMib": 4096, "diskMb": 8000})
+        );
+        assert!(descriptor["imageResources"].get(digest('f')).is_none());
         let secret = std::fs::read(&secret_path).unwrap();
         assert_eq!(secret.len(), 64);
         assert!(secret.iter().all(|b| b.is_ascii_hexdigit()));

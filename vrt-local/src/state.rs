@@ -900,6 +900,7 @@ mod tests {
             class_name: "Counter".into(),
             scheduling_policy:
                 snapshot_protocol::compute_desired::ContainerSchedulingPolicy::Default,
+            instance: None,
             image_name: Some(format!("registry.example/nginx@sha256:{}", "a".repeat(64))),
             named_images: Vec::new(),
         }];

@@ -2670,7 +2670,8 @@ pub fn normalize_wrangler_config(cfg: &Value, file: &str) -> Result<Value, Proje
             }
             "containers" => {
                 // Strict container subset: registry references must already be
-                // digest-pinned at pack time. Build contexts/vars, sizing,
+                // digest-pinned at pack time. Default-policy static sizing is
+                // normalized here; build contexts/vars, max-instance policy,
                 // rollout and mutable operational semantics are meaningful CF
                 // intent but have no truthful runtime implementation yet, so
                 // they fail closed here rather than being silently dropped.
@@ -2680,9 +2681,12 @@ pub fn normalize_wrangler_config(cfg: &Value, file: &str) -> Result<Value, Proje
                     let field = format!("containers[{i}]");
                     for k in e.keys() {
                         match k.as_str() {
-                            "class_name" | "scheduling_policy" | "image" | "images" => {}
-                            "name"
+                            "class_name"
+                            | "scheduling_policy"
+                            | "image"
                             | "instance_type"
+                            | "images" => {}
+                            "name"
                             | "max_instances"
                             | "image_build_context"
                             | "image_vars"
@@ -2718,6 +2722,83 @@ pub fn normalize_wrangler_config(cfg: &Value, file: &str) -> Result<Value, Proje
                     }
                     if let Some(image) = opt_str(e.get("image"), &format!("{field}.image"))? {
                         c.insert("image".into(), Value::from(image));
+                    }
+                    if let Some(instance_type) = e.get("instance_type") {
+                        let instance_field = format!("{field}.instance_type");
+                        match instance_type {
+                            Value::String(name) => {
+                                if ![
+                                    "lite", "dev", "basic", "standard", "standard-1",
+                                    "standard-2", "standard-3", "standard-4",
+                                ]
+                                .contains(&name.as_str())
+                                {
+                                    return Err(invalid(&instance_field, "unknown instance type"));
+                                }
+                                c.insert("instanceType".into(), Value::from(name.clone()));
+                            }
+                            Value::Object(custom) => {
+                                for key in custom.keys() {
+                                    if !["vcpu", "memory_mib", "disk_mb"].contains(&key.as_str()) {
+                                        return Err(unsupported(
+                                            &format!("{instance_field}.{key}"),
+                                            None,
+                                        ));
+                                    }
+                                }
+                                let vcpu = custom
+                                    .get("vcpu")
+                                    .and_then(Value::as_f64)
+                                    .filter(|value| value.is_finite())
+                                    .ok_or_else(|| {
+                                        invalid(
+                                            &format!("{instance_field}.vcpu"),
+                                            "must be a finite number",
+                                        )
+                                    })?;
+                                let memory_mib = custom
+                                    .get("memory_mib")
+                                    .and_then(Value::as_u64)
+                                    .ok_or_else(|| {
+                                        invalid(
+                                            &format!("{instance_field}.memory_mib"),
+                                            "must be an integer",
+                                        )
+                                    })?;
+                                let disk_mb = custom
+                                    .get("disk_mb")
+                                    .and_then(Value::as_u64)
+                                    .ok_or_else(|| {
+                                        invalid(
+                                            &format!("{instance_field}.disk_mb"),
+                                            "must be an integer",
+                                        )
+                                    })?;
+                                if !(0.0625..=4.0).contains(&vcpu)
+                                    || !(256..=12_288).contains(&memory_mib)
+                                    || !(2_000..=20_000).contains(&disk_mb)
+                                {
+                                    return Err(invalid(
+                                        &instance_field,
+                                        "outside platform bounds (max standard-4)",
+                                    ));
+                                }
+                                c.insert(
+                                    "instanceType".into(),
+                                    serde_json::json!({
+                                        "vcpu": vcpu,
+                                        "memoryMib": memory_mib,
+                                        "diskMb": disk_mb,
+                                    }),
+                                );
+                            }
+                            _ => {
+                                return Err(invalid(
+                                    &instance_field,
+                                    "must be a named type or a table",
+                                ));
+                            }
+                        }
                     }
                     if let Some(images) = e.get("images") {
                         let table = images
@@ -4252,7 +4333,8 @@ mod tests {
             "compatibility_date": "2025-01-01",
             "containers": [{
                 "class_name": "Counter",
-                "image": "registry.example/nginx@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+                "image": "registry.example/nginx@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                "instance_type": "dev"
             }, {
                 "class_name": "Actor",
                 "scheduling_policy": "durable_object",
@@ -4264,6 +4346,7 @@ mod tests {
         let out = normalize_wrangler_config(&cfg, "wrangler.toml").unwrap();
         let containers = out["containers"].as_array().unwrap();
         assert_eq!(containers[0]["className"], "Counter");
+        assert_eq!(containers[0]["instanceType"], "dev");
         assert!(containers[0]["schedulingPolicy"].is_null());
         assert_eq!(containers[1]["schedulingPolicy"], "durable_object");
         assert_eq!(
@@ -4273,10 +4356,47 @@ mod tests {
     }
 
     #[test]
-    fn container_build_and_sizing_fields_fail_closed() {
+    fn container_custom_instance_type_normalizes_to_camel_case() {
+        let cfg = serde_json::json!({
+            "name": "w",
+            "main": "index.mjs",
+            "compatibility_date": "2025-01-01",
+            "containers": [{
+                "class_name": "Counter",
+                "image": "registry.example/nginx@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                "instance_type": {"vcpu": 0.125, "memory_mib": 512, "disk_mb": 3000}
+            }]
+        });
+        let out = normalize_wrangler_config(&cfg, "wrangler.toml").unwrap();
+        assert_eq!(
+            out["containers"][0]["instanceType"],
+            serde_json::json!({"vcpu": 0.125, "memoryMib": 512, "diskMb": 3000})
+        );
+
+        for instance_type in [
+            serde_json::json!({"vcpu": 5, "memory_mib": 512, "disk_mb": 3000}),
+            serde_json::json!({"vcpu": 1, "memory_mib": 128, "disk_mb": 3000}),
+            serde_json::json!({"vcpu": 1, "memory_mib": 512, "disk_mb": 1000}),
+            serde_json::json!({"vcpu": 1, "memory_mib": 512, "disk_mb": 3000, "extra": true}),
+        ] {
+            let cfg = serde_json::json!({
+                "name": "w",
+                "main": "index.mjs",
+                "compatibility_date": "2025-01-01",
+                "containers": [{
+                    "class_name": "Counter",
+                    "image": "registry.example/nginx@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                    "instance_type": instance_type
+                }]
+            });
+            assert!(normalize_wrangler_config(&cfg, "wrangler.toml").is_err());
+        }
+    }
+
+    #[test]
+    fn container_build_and_unsupported_fields_fail_closed() {
         for extra in [
             serde_json::json!({"image_build_context": "."}),
-            serde_json::json!({"instance_type": "dev"}),
             serde_json::json!({"max_instances": 2}),
             serde_json::json!({"name": "app"}),
         ] {
