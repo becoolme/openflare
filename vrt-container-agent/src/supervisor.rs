@@ -593,7 +593,7 @@ impl Supervisor {
                 .image_references
                 .get(digest)
                 .ok_or_else(|| "imageCredentials key missing image reference".to_string())?;
-            let expected_registry = crate::docker_control::normalized_image_registry(reference)
+            let expected_registry = vrt_config::normalized_image_registry(reference)
                 .ok_or_else(|| "credential-scoped image reference is invalid".to_string())?;
             let path = dir.join(vrt_securefs::segment_encode(credential_ref));
             let meta = std::fs::metadata(&path)
