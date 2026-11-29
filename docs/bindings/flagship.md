@@ -59,6 +59,33 @@ Native `vrt.toml` equivalent:
 FLAGS = "checkout"
 ```
 
+### Control-plane app management
+
+`of flagship` manages the same team-level plane store:
+
+```text
+of flagship list
+of flagship get <app-id>
+of flagship put <app-id> <config-file|->
+of flagship delete <app-id>
+of flagship publish
+```
+
+The `put` input is one app config object (`{ "flags": { ... } }`, optionally
+`accountTag`/`appId`), not the whole multi-app `flagship.json` wrapper. If
+`appId` is present it must match the command argument. The CLI validates the
+full flag model before writing; `put` and `delete` then publish the cell so
+the change becomes active without requiring a worker redeploy. Publishing is
+cell-wide and non-atomic with the store write: if publish fails after a
+successful write, the error says so and `of flagship publish` is the explicit
+recovery path. Repeating `put` is idempotent; repeating `delete` after a
+publish failure may report not-found, so use `publish` for recovery.
+
+The plane currently requires the team to have at least one worker on the cell
+before an app can be written directly. Control-plane deploy already creates
+the worker row before syncing an explicit `flagship.json`, so deploy-driven
+sync does not have that bootstrap limitation.
+
 ## Using it
 
 ```js

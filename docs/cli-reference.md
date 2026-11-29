@@ -177,7 +177,10 @@ the default `npm test` path.
 Control-plane Flagship deploys translate `[[flagship]]` bindings and upsert
 apps explicitly present in `flagship.json` into the plane app store. Bound
 apps absent from that file must already exist plane-side; deploy never
-synthesizes over hosted apps or deletes unreferenced apps. See
+synthesizes over hosted apps or deletes unreferenced apps. `of flagship
+list|get|put|delete` manages those team-level apps and publishes successful
+writes; `of flagship publish` is the explicit recovery path if publication
+fails after a store mutation. See
 [Flagship](bindings/flagship.md#control-plane-deploy).
 
 Control-plane deploy preserves wrangler typed `[vars]`: strings remain plane
