@@ -603,8 +603,60 @@ agent-owned and tenant-scoped. All lifecycle transitions need compare-and-swap
 or equivalent serialization because workerd can restart, adopt existing objects,
 cancel cleanup, and race a new client with an old deletion.
 
+## 9. M1.3 policy-enforcement implementation
+
+`vrt-container-agent` keeps M1.2 transparent byte forwarding as the default.
+Policy enforcement is explicit (`AgentConfig::policy` / CLI `--enforce-policy`)
+because unauthenticated local development and the initial compatibility proof
+must remain distinguishable from a hardened deployment.
+
+When enabled, the agent interprets only the request head and bounded
+`/containers/create` JSON body. All other bytes, responses, upgrade streams,
+ trailing input, and non-create request bodies remain opaque forwarded bytes.
+The implementation deliberately does not become a general HTTP proxy:
+
+- fixed-length and chunked create bodies are bounded (default 1 MiB decoded);
+- conflicting or duplicate body-framing headers fail closed;
+- rewritten creates use `Content-Length`; unchanged creates retain their
+  original wire framing byte-for-byte;
+- policy rejections return a JSON Docker-style error with status 403 and are
+  logged by reason without logging tenant request bodies;
+- malformed or oversized framing fails the connection rather than falling back
+  to uninspected forwarding.
+
+The enforced create policy is fail closed:
+
+- `Image` must be an immutable `sha256:<64 lowercase hex>` reference whose
+  digest is in the configured exact-match allowlist;
+- `HostConfig.Runtime` is always rewritten to the configured runtime
+  (normally `runsc`);
+- `Privileged`, host/shared namespace modes (`PidMode`, `UsernsMode`,
+  `IpcMode`, `UTSMode`, `CgroupnsMode`), host network mode, tenant-controlled
+  `CapAdd`, `SecurityOpt`, devices, host port bindings, and host path bind
+  mounts are rejected;
+- case-insensitive duplicate JSON keys are rejected because Docker's Go JSON
+  decoder does not treat differently-cased keys as distinct safe fields;
+- `NetworkMode=container:<target>` is accepted only when `<target>` is the
+  paired `<name>-proxy` sidecar implied by the create name;
+- `NanoCpus` and `Memory` values above the configured clamp are rejected;
+  absent/zero values are rewritten to that strict clamp because the pinned
+  client cannot distinguish tenant intent from codec-default zero;
+- relative/host-pinning CPU controls (`CpuShares`, quotas, periods, and CPU
+  sets) are stripped so `NanoCpus` is the single CPU control at this layer.
+
+Transitional limitation: workerd's proxy-everything sidecar legitimately needs
+`NET_ADMIN`. Until M2 supplies authenticated tenant/infrastructure identity,
+the policy may allow that single capability only for the recognizable
+`<name>-proxy` + bridge + publish-all-ports shape. This is a compatibility
+heuristic, not an authorization decision; it must be removed or replaced when
+signed identity injection lands.
+
 ## Changelog
 
+- 2026-11-29: documented the M1.3 explicit policy-enforcement layer, including
+  bounded create-body inspection, immutable digest allowlist, forced runtime,
+  dangerous HostConfig rejection, resource clamps, transparent-mode boundary,
+  and the transitional sidecar NET_ADMIN shape heuristic.
 - 2026-11-28: initial M1.1 inventory from pinned workerd `vrt-20261125-31ed629`;
   enumerated active Docker endpoints, sidecar companion surface, idempotency,
   response-shape minimums, wire-visible gaps, and multi-tenant injection policy.

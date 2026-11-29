@@ -1,10 +1,11 @@
 //! `vrt-container-agent` command-line entrypoint.
 
+use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::Duration;
 
-use vrt_container_agent::{run, AgentConfig};
+use vrt_container_agent::{run, AgentConfig, PolicyConfig};
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().collect();
@@ -60,6 +61,11 @@ fn parse_args(args: &[String]) -> Result<ParseOutcome, String> {
     let mut max_connections = 256usize;
     let mut connect_timeout_ms = 2_000u64;
     let mut shutdown_timeout_ms = 5_000u64;
+    let mut enforce_policy = false;
+    let mut policy_runtime = "runsc".to_string();
+    let mut policy_digests = BTreeSet::new();
+    let mut policy_nano_cpus = 1_000_000_000u64;
+    let mut policy_memory_bytes = 256u64 * 1024 * 1024;
 
     let mut i = 1;
     while i < args.len() {
@@ -89,6 +95,21 @@ fn parse_args(args: &[String]) -> Result<ParseOutcome, String> {
                     .parse()
                     .map_err(|_| "--shutdown-timeout-ms must be a positive integer".to_string())?;
             }
+            "--enforce-policy" => enforce_policy = true,
+            "--policy-runtime" => policy_runtime = value(flag)?,
+            "--policy-allowed-digest" => {
+                policy_digests.insert(value(flag)?);
+            }
+            "--policy-nano-cpus" => {
+                policy_nano_cpus = value(flag)?
+                    .parse()
+                    .map_err(|_| "--policy-nano-cpus must be a positive integer".to_string())?;
+            }
+            "--policy-memory-bytes" => {
+                policy_memory_bytes = value(flag)?
+                    .parse()
+                    .map_err(|_| "--policy-memory-bytes must be a positive integer".to_string())?;
+            }
             other => return Err(format!("unknown argument: {other}")),
         }
         i += 1;
@@ -100,6 +121,14 @@ fn parse_args(args: &[String]) -> Result<ParseOutcome, String> {
     config.max_connections = max_connections;
     config.upstream_connect_timeout = Duration::from_millis(connect_timeout_ms);
     config.shutdown_timeout = Duration::from_millis(shutdown_timeout_ms);
+    if enforce_policy {
+        config.policy = Some(PolicyConfig::new(
+            policy_runtime,
+            policy_digests,
+            policy_nano_cpus,
+            policy_memory_bytes,
+        ));
+    }
     config.validate().map_err(|error| error.to_string())?;
     Ok(ParseOutcome::Run(config))
 }
@@ -110,6 +139,16 @@ fn print_usage() {
          options:\n\
            --max-connections <n>       maximum concurrent proxied connections (default 256)\n\
            --connect-timeout-ms <n>    upstream unix connect timeout (default 2000)\n\
-           --shutdown-timeout-ms <n>   active stream shutdown grace (default 5000)"
+           --shutdown-timeout-ms <n>   active stream shutdown grace (default 5000)
+\
+           --enforce-policy             enable M1.3 container-create policy enforcement
+\
+           --policy-runtime <name>      forced Docker runtime (default runsc)
+\
+           --policy-allowed-digest <d>  allowed sha256:<64 hex> digest; repeatable, required with policy
+\
+           --policy-nano-cpus <n>       CPU clamp, NanoCpus units (default 1000000000)
+\
+           --policy-memory-bytes <n>    memory clamp in bytes (default 268435456)"
     );
 }

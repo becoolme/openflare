@@ -36,6 +36,11 @@ use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio::task::JoinSet;
 
+mod policy;
+mod policy_transport;
+
+pub use policy::{PolicyConfig, PolicyError};
+
 /// Runtime configuration for the transparent proxy.
 #[derive(Clone, Debug)]
 pub struct AgentConfig {
@@ -52,6 +57,9 @@ pub struct AgentConfig {
     pub shutdown_timeout: Duration,
     /// Filesystem mode of the workerd-facing socket. Defaults to `0600`.
     pub socket_mode: u32,
+    /// Optional M1.3 create-policy enforcement. `None` preserves the M1.2
+    /// transparent byte-for-byte proxy behavior.
+    pub policy: Option<PolicyConfig>,
 }
 
 impl AgentConfig {
@@ -63,6 +71,7 @@ impl AgentConfig {
             upstream_connect_timeout: Duration::from_secs(2),
             shutdown_timeout: Duration::from_secs(5),
             socket_mode: 0o600,
+            policy: None,
         }
     }
 
@@ -101,6 +110,11 @@ impl AgentConfig {
             return Err(AgentError::InvalidConfig(
                 "socket mode must be an octal permission bits value".to_string(),
             ));
+        }
+        if let Some(policy) = &self.policy {
+            policy.validate().map_err(|error| {
+                AgentError::InvalidConfig(format!("invalid policy: {}", error.reason))
+            })?;
         }
         Ok(())
     }
@@ -164,8 +178,9 @@ where
                         };
                         let upstream = config.upstream_path.clone();
                         let timeout = config.upstream_connect_timeout;
+                        let policy = config.policy.clone();
                         tasks.spawn(async move {
-                            handle_connection(client, upstream, timeout, permit).await;
+                            handle_connection(client, upstream, timeout, permit, policy).await;
                         });
                     }
                     Err(error) => {
@@ -241,8 +256,11 @@ async fn handle_connection(
     upstream_path: PathBuf,
     connect_timeout: Duration,
     _permit: OwnedSemaphorePermit,
+    policy: Option<PolicyConfig>,
 ) {
-    match proxy_connection(client, &upstream_path, connect_timeout).await {
+    match proxy_connection_with_policy(client, &upstream_path, connect_timeout, policy.as_ref())
+        .await
+    {
         Ok((client_to_upstream, upstream_to_client)) => {
             tracing::debug!(
                 client_to_upstream_bytes = client_to_upstream,
@@ -265,9 +283,19 @@ async fn handle_connection(
 /// is public so tests and the future policy pipeline can exercise the stream
 /// semantics independently from listener lifecycle code.
 pub async fn proxy_connection(
+    client: UnixStream,
+    upstream_path: &Path,
+    connect_timeout: Duration,
+) -> io::Result<(u64, u64)> {
+    proxy_connection_with_policy(client, upstream_path, connect_timeout, None).await
+}
+
+/// Proxy one connection, optionally enforcing the M1.3 container-create policy.
+pub async fn proxy_connection_with_policy(
     mut client: UnixStream,
     upstream_path: &Path,
     connect_timeout: Duration,
+    policy: Option<&PolicyConfig>,
 ) -> io::Result<(u64, u64)> {
     let connect = UnixStream::connect(upstream_path);
     let mut upstream = match tokio::time::timeout(connect_timeout, connect).await {
@@ -279,7 +307,11 @@ pub async fn proxy_connection(
             ));
         }
     };
-    copy_bidirectional(&mut client, &mut upstream).await
+    if let Some(policy) = policy {
+        policy_transport::proxy_with_policy(client, upstream, policy).await
+    } else {
+        copy_bidirectional(&mut client, &mut upstream).await
+    }
 }
 
 fn is_expected_disconnect(error: &io::Error) -> bool {
