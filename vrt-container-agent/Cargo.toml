@@ -1,0 +1,22 @@
+[package]
+name = "vrt-container-agent"
+version = "0.1.0"
+edition = "2021"
+description = "Docker API compatibility agent for workerd containers (M1 transparent unix-socket proxy)"
+license = "MIT"
+default-run = "vrt-container-agent"
+
+[dependencies]
+thiserror = "2"
+tokio = { version = "1", features = ["io-util", "macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
+vrt-securefs = { path = "../vrt-securefs" }
+
+[[bin]]
+name = "vrt-container-agent"
+path = "src/bin/vrt-container-agent.rs"
+
+[dev-dependencies]
+tempfile = "3"
+tokio = { version = "1", features = ["full"] }

@@ -2515,6 +2515,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "vrt-container-agent"
+version = "0.1.0"
+dependencies = [
+ "tempfile",
+ "thiserror",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+ "vrt-securefs",
+]
+
+[[package]]
 name = "vrt-host"
 version = "0.1.0"
 dependencies = [
