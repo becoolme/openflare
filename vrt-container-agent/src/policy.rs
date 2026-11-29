@@ -5,9 +5,15 @@
 //! names and unknown fields. Unknown fields are preserved; known dangerous
 //! fields are rejected or rewritten below.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde_json::{Map, Value};
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ImageResourceCeiling {
+    pub nano_cpus: u64,
+    pub memory_bytes: u64,
+}
 
 #[derive(Clone, Debug)]
 pub struct PolicyConfig {
@@ -19,6 +25,9 @@ pub struct PolicyConfig {
     pub nano_cpus: u64,
     /// Memory limit in bytes.
     pub memory_bytes: u64,
+    /// Per-image ceilings derived from signed worker declarations. Missing
+    /// entries (notably the platform sidecar) use the supervisor-wide clamp.
+    pub image_resource_ceilings: BTreeMap<String, ImageResourceCeiling>,
     /// Maximum create JSON body accepted for inspection.
     pub max_create_body_bytes: usize,
     /// Exact digests of platform-owned egress-interceptor images. NET_ADMIN is
@@ -46,6 +55,7 @@ impl PolicyConfig {
             nano_cpus,
             memory_bytes,
             max_create_body_bytes: 1024 * 1024,
+            image_resource_ceilings: BTreeMap::new(),
             platform_sidecar_image_digests: BTreeSet::new(),
             tenant_network: None,
         }
@@ -62,6 +72,14 @@ impl PolicyConfig {
     /// the supervisor unioning tenant and platform digests).
     pub fn with_platform_sidecar_digests(mut self, digests: BTreeSet<String>) -> Self {
         self.platform_sidecar_image_digests = digests;
+        self
+    }
+
+    pub fn with_image_resource_ceilings(
+        mut self,
+        ceilings: BTreeMap<String, ImageResourceCeiling>,
+    ) -> Self {
+        self.image_resource_ceilings = ceilings;
         self
     }
 
@@ -85,6 +103,28 @@ impl PolicyConfig {
             return Err(PolicyError::invalid_config(
                 "resource clamps must be greater than zero",
             ));
+        }
+        if self.image_resource_ceilings.len() > 1024 {
+            return Err(PolicyError::invalid_config(
+                "too many image resource ceilings",
+            ));
+        }
+        for (digest, ceiling) in &self.image_resource_ceilings {
+            if !valid_sha256_digest(digest) {
+                return Err(PolicyError::invalid_config(
+                    "image resource ceiling keys must be sha256:<64 lowercase hex>",
+                ));
+            }
+            if ceiling.nano_cpus == 0 || ceiling.memory_bytes == 0 {
+                return Err(PolicyError::invalid_config(
+                    "image resource ceilings must be greater than zero",
+                ));
+            }
+            if !self.allowed_image_digests.contains(digest) {
+                return Err(PolicyError::invalid_config(
+                    "image resource ceiling keys must be in the create allowlist",
+                ));
+            }
         }
         for digest in &self.platform_sidecar_image_digests {
             if !valid_sha256_digest(digest) {
@@ -155,7 +195,7 @@ pub fn enforce_create_policy(
     reject_case_insensitive_duplicates(host_config)?;
     let sidecar_shape = is_workerd_sidecar_shape(host_config, name);
     enforce_dangerous_host_config(host_config, name, config, &image_digest)?;
-    enforce_resources(host_config, config)?;
+    enforce_resources(host_config, config, &image_digest)?;
     if sidecar_shape {
         remove_ci(host_config, "PublishAllPorts");
         let mut binding = Map::new();
@@ -373,9 +413,18 @@ fn enforce_string_list_field(
 fn enforce_resources(
     host_config: &mut Map<String, Value>,
     config: &PolicyConfig,
+    image_digest: &str,
 ) -> Result<(), PolicyError> {
-    enforce_numeric_clamp(host_config, "NanoCpus", config.nano_cpus)?;
-    enforce_numeric_clamp(host_config, "Memory", config.memory_bytes)?;
+    let ceiling = config
+        .image_resource_ceilings
+        .get(image_digest)
+        .copied()
+        .unwrap_or(ImageResourceCeiling {
+            nano_cpus: config.nano_cpus,
+            memory_bytes: config.memory_bytes,
+        });
+    enforce_numeric_clamp(host_config, "NanoCpus", ceiling.nano_cpus)?;
+    enforce_numeric_clamp(host_config, "Memory", ceiling.memory_bytes)?;
     // Relative or host-pinning CPU controls are deliberately not tenant
     // controls. NanoCpus is the single hard CPU clamp at this layer.
     for field in [
@@ -548,6 +597,33 @@ mod tests {
             "{{\"Image\":\"registry.example/image@{image_digest}\",\"HostConfig\":{host_config}}}"
         )
         .into_bytes()
+    }
+
+    #[test]
+    fn per_image_resource_ceiling_tightens_create_resources() {
+        let mut ceilings = BTreeMap::new();
+        ceilings.insert(
+            digest('a'),
+            ImageResourceCeiling {
+                nano_cpus: 62_500_000,
+                memory_bytes: 256 * 1024 * 1024,
+            },
+        );
+        let policy = policy().with_image_resource_ceilings(ceilings);
+        let rewritten = enforce_create_policy(&create(&digest('a'), "{}"), None, &policy).unwrap();
+        let json: Value = serde_json::from_slice(&rewritten).unwrap();
+        assert_eq!(json["HostConfig"]["NanoCpus"], 62_500_000);
+        assert_eq!(json["HostConfig"]["Memory"], 256 * 1024 * 1024);
+
+        let escalated = create(&digest('a'), "{}");
+        let mut value: Value = serde_json::from_slice(&escalated).unwrap();
+        value["HostConfig"]
+            .as_object_mut()
+            .unwrap()
+            .insert("NanoCpus".into(), Value::from(1_000_000_000u64));
+        let error =
+            enforce_create_policy(&serde_json::to_vec(&value).unwrap(), None, &policy).unwrap_err();
+        assert!(error.reason.contains("exceeds"));
     }
 
     #[test]

@@ -14,9 +14,11 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use serde_json::json;
-use snapshot_protocol::compute_desired::{ComputeDesired, ContainerSchedulingPolicy};
+use snapshot_protocol::compute_desired::{
+    ComputeDesired, ContainerInstanceDesired, ContainerSchedulingPolicy,
+};
 
-pub const CONTAINER_TENANT_DESCRIPTOR_SCHEMA: &str = "vrt-container-tenant/v1";
+pub const CONTAINER_TENANT_DESCRIPTOR_SCHEMA: &str = "vrt-container-tenant/v2";
 
 #[derive(Clone, Debug)]
 pub struct ContainerProvisioner {
@@ -83,6 +85,7 @@ impl ContainerProvisioner {
         vrt_securefs::ensure_secure_dir(&self.descriptor_dir)?;
         vrt_securefs::ensure_secure_dir(&self.secret_dir)?;
         let tenants = container_tenant_digests(desired).map_err(io::Error::other)?;
+        let tenant_resources = container_tenant_resources(desired).map_err(io::Error::other)?;
 
         let lease_holder_path = self.descriptor_dir.join("lease-holder");
         if let Some(holder) = &self.lease_holder {
@@ -102,10 +105,12 @@ impl ContainerProvisioner {
             wanted_descriptor_names.insert(format!("{encoded}.json"));
             wanted_secret_names.insert(encoded.clone());
             self.ensure_secret(&encoded)?;
+            let resources = tenant_resources.get(tenant).cloned().unwrap_or_default();
             let body = json!({
                 "schema": CONTAINER_TENANT_DESCRIPTOR_SCHEMA,
                 "tenantId": tenant,
                 "imageDigests": digests,
+                "imageResources": resources,
                 // workerd opens an automatic long-lived monitor wait after
                 // every start/adoption. The agent uses that exact connection
                 // as lifecycle ownership evidence, so the backstop can be
@@ -265,6 +270,92 @@ pub fn container_tenant_digests(
     Ok(out)
 }
 
+pub const CONTAINER_INSTANCE_LITE: ContainerInstanceDesired = ContainerInstanceDesired {
+    vcpu_micros: 62_500,
+    memory_mib: 256,
+    disk_mb: 2_000,
+};
+
+fn merge_instance_max(
+    into: &mut BTreeMap<String, serde_json::Value>,
+    digest: String,
+    instance: ContainerInstanceDesired,
+) {
+    let entry = into.entry(digest).or_insert_with(|| {
+        json!({
+            "vcpuMicros": 0,
+            "memoryMib": 0,
+            "diskMb": 0,
+        })
+    });
+    let object = entry.as_object_mut().expect("resource object");
+    object.insert(
+        "vcpuMicros".into(),
+        json!(object
+            .get("vcpuMicros")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0)
+            .max(instance.vcpu_micros as u64)),
+    );
+    object.insert(
+        "memoryMib".into(),
+        json!(object
+            .get("memoryMib")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0)
+            .max(instance.memory_mib as u64)),
+    );
+    object.insert(
+        "diskMb".into(),
+        json!(object
+            .get("diskMb")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0)
+            .max(instance.disk_mb as u64)),
+    );
+}
+
+/// Tenant -> digest-keyed static instance ceilings. Only the default
+/// scheduling policy has version-scoped static sizing. `durable_object`
+/// runtime-selected `start({instance})` does not reach the local Docker wire
+/// yet, so those images intentionally receive no per-image entry here and
+/// remain bounded by the supervisor-wide clamp.
+pub fn container_tenant_resources(
+    desired: &ComputeDesired,
+) -> Result<BTreeMap<String, BTreeMap<String, serde_json::Value>>, String> {
+    let mut out: BTreeMap<String, BTreeMap<String, serde_json::Value>> = BTreeMap::new();
+    for tenant in &desired.tenants {
+        for worker in &tenant.workers {
+            for container in &worker.containers {
+                if container.scheduling_policy != ContainerSchedulingPolicy::Default {
+                    continue;
+                }
+                let image = container
+                    .image_name
+                    .as_deref()
+                    .ok_or_else(|| "default container missing imageName".to_string())?;
+                if !vrt_config::valid_digest_image_reference(image) {
+                    return Err("signed container image reference failed digest validation".into());
+                }
+                let digest = image
+                    .rsplit_once('@')
+                    .map(|(_, digest)| digest.to_string())
+                    .ok_or_else(|| "signed container image reference missing digest".to_string())?;
+                let instance = container.instance.unwrap_or(CONTAINER_INSTANCE_LITE);
+                if !instance.valid() {
+                    return Err("signed container instance outside platform bounds".into());
+                }
+                merge_instance_max(
+                    out.entry(tenant.tenant_id.clone()).or_default(),
+                    digest,
+                    instance,
+                );
+            }
+        }
+    }
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -325,12 +416,14 @@ mod tests {
             ContainerDesired {
                 class_name: "A".into(),
                 scheduling_policy: ContainerSchedulingPolicy::Default,
+                instance: None,
                 image_name: Some(format!("registry.example/app@{}", digest('a'))),
                 named_images: vec![],
             },
             ContainerDesired {
                 class_name: "B".into(),
                 scheduling_policy: ContainerSchedulingPolicy::DurableObject,
+                instance: None,
                 image_name: None,
                 named_images: vec![ContainerNamedImageDesired {
                     name: "img".into(),
@@ -356,6 +449,7 @@ mod tests {
         let with_container = desired(vec![ContainerDesired {
             class_name: "A".into(),
             scheduling_policy: ContainerSchedulingPolicy::Default,
+            instance: None,
             image_name: Some(format!("registry.example/app@{}", digest('a'))),
             named_images: vec![],
         }]);
@@ -401,6 +495,7 @@ mod tests {
         let with_container = desired(vec![ContainerDesired {
             class_name: "A".into(),
             scheduling_policy: ContainerSchedulingPolicy::Default,
+            instance: None,
             image_name: Some(format!("registry.example/app@{}", digest('a'))),
             named_images: vec![],
         }]);

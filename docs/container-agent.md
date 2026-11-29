@@ -992,6 +992,16 @@ control-plane container deploys fail closed instead of rendering an inert
 declaration on a host without its data plane.
 
 ## Changelog
+- 2026-12-01: define descriptor schema `vrt-container-tenant/v2`. vrt-host now
+  projects signed default-policy instance ceilings as digest-keyed
+  `imageResources` (`vcpuMicros`, `memoryMib`, `diskMb`); the agent enforces the
+  CPU/memory portion at Docker create. `diskMb` remains declared metering
+  intent, not an enforcement claim, because Docker/local overlay filesystems do
+  not provide a portable per-container disk quota boundary. If the same digest
+  is used by multiple declarations, vrt-host conservatively projects the
+  per-resource maximum; runtime-selected durable-object `start({instance})`
+  remains unsupported/fail-closed because the upstream Docker wire does not
+  carry it.
 
 - 2026-11-29: recorded the container `enableInternet` trust-boundary finding: workerd's upstream Docker backend stores the tenant-controlled start option in `ContainerClient` and, when no explicit egress mapping matches, `passThroughConnection()` uses the factory/root `kj::Network` to dial the destination directly. That path is not the tenant worker's `globalOutbound`/`vrt-egress` service-binding path, so host/NP controls can still bound ports and IP ranges but cannot enforce the tenant hostname-level egress policy. The current default remains fail closed only because `enableInternet` defaults false; a tenant can nevertheless pass `enableInternet:true` at runtime. Closing M3.3 therefore requires a pinned workerd fork/runtime boundary that rejects or disables tenant-controlled passthrough (or an equivalent runtime-enforced redirect), plus acceptance that an explicit true start fails closed. Docker-agent rewrites, sidecar configuration, and host firewall rules alone cannot close this gap.
 - 2026-11-29: implemented host forward-path tenant network isolation: after proving that cross-bridge traffic is source-NATed and therefore indistinguishable inside the destination netns, the supervisor now reconciles exact owned `DOCKER-USER` DROP rules for each agent-owned bridge (`-o br+` and `-o docker0`), inserts rules before exposing a tenant socket, retries reconciliation every scan, removes owned rules only after the corresponding bridge disappears, and fail-closed quarantines exact session containers plus tenant agents when active firewall reconciliation cannot be verified. The proxy also rejects every Docker network API other than workerd’s exact bridge inspect probe so tenants cannot forge or alter supposedly ownership-labelled bridges. The standalone agent runs in the host network namespace with scoped NET_ADMIN; the runtime image installs iptables and uses a file capability so the non-root agent can reconcile firewall rules without privileged mode or a permissive root fallback. Direct peer-tenant negative connectivity, peer-to-host and host-origin positive controls, and network lifecycle assertions are wired into the standalone e2e. The same acceptance exposed that workerd does not automatically open monitor RPCs, so the example now starts `container.monitor()` explicitly; applications that never monitor do not receive monitor-based reaper protection.

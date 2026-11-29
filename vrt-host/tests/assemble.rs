@@ -442,6 +442,7 @@ fn capnp_container_agent_paths_are_derived_per_tenant() {
     w.containers = vec![ContainerDesired {
         class_name: "Counter".into(),
         scheduling_policy: ContainerSchedulingPolicy::Default,
+        instance: None,
         image_name: Some(format!(
             "registry.example.com/vrt/app@sha256:{}",
             "c".repeat(64)

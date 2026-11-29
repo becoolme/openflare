@@ -1892,6 +1892,7 @@ pub fn assemble(
                 containers.push(ContainerDesired {
                     class_name: c.class_name.clone(),
                     scheduling_policy: ContainerSchedulingPolicy::Default,
+                    instance: None,
                     image_name: Some(image.to_string()),
                     named_images: Vec::new(),
                 });
@@ -1924,6 +1925,7 @@ pub fn assemble(
                 containers.push(ContainerDesired {
                     class_name: c.class_name.clone(),
                     scheduling_policy: ContainerSchedulingPolicy::DurableObject,
+                    instance: None,
                     image_name: None,
                     named_images,
                 });

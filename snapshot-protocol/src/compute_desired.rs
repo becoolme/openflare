@@ -1025,6 +1025,31 @@ pub struct DoClassDesired {
     pub from_worker_id: Option<String>,
 }
 
+/// Version-scoped container instance resource ceiling. The control plane
+/// resolves CF instance-type names/aliases before publication; the signed wire
+/// carries only explicit resources so runtime enforcement does not depend on
+/// alias tables. `diskMb` is part of the declared CF shape, but current Docker
+/// enforcement covers CPU/memory only (see container-agent docs).
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ContainerInstanceDesired {
+    /// vCPU allocation in micro-cores: 1/16 vCPU is 62_500; maximum 4 vCPU.
+    /// Integer representation keeps the signed canonical form exact and total.
+    pub vcpu_micros: u32,
+    /// Memory allocation in MiB, 256..=12288.
+    pub memory_mib: u32,
+    /// Disk allocation in MB, 2000..=20000.
+    pub disk_mb: u32,
+}
+
+impl ContainerInstanceDesired {
+    pub fn valid(&self) -> bool {
+        (62_500..=4_000_000).contains(&self.vcpu_micros)
+            && (256..=12_288).contains(&self.memory_mib)
+            && (2_000..=20_000).contains(&self.disk_mb)
+    }
+}
+
 /// M2.2: one container-enabled Durable Object class declaration.
 ///
 /// The signed wire carries only runtime-ready, immutable image references —
@@ -1043,6 +1068,11 @@ pub struct ContainerDesired {
     /// CF scheduling policy. `default` carries one application-wide
     /// image; `durable_object` leaves startup image selection to DO code.
     pub scheduling_policy: ContainerSchedulingPolicy,
+    /// Static default-policy instance ceiling. Absent means the CF default
+    /// (`lite`); durable-object runtime-selected instances are not yet
+    /// representable/enforced by the Docker backend.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instance: Option<ContainerInstanceDesired>,
     /// Default-policy immutable image reference (`...@sha256:<64 hex>`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub image_name: Option<String>,
@@ -2404,10 +2434,18 @@ impl WorkerDesired {
                     if !container.named_images.is_empty() {
                         return Err(DesiredError::Identifier("containers.namedImages"));
                     }
+                    if let Some(instance) = container.instance {
+                        if !instance.valid() {
+                            return Err(DesiredError::Identifier("containers.instance"));
+                        }
+                    }
                 }
                 ContainerSchedulingPolicy::DurableObject => {
                     if container.image_name.is_some() {
                         return Err(DesiredError::Identifier("containers.imageName"));
+                    }
+                    if container.instance.is_some() {
+                        return Err(DesiredError::Identifier("containers.instance"));
                     }
                     if container.named_images.len() > MAX_CONTAINER_NAMED_IMAGES {
                         return Err(DesiredError::Capacity("containers.namedImages"));
