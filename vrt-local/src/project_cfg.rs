@@ -3772,6 +3772,7 @@ fn wrangler_config_to_worker_toml(config: &Value) -> Result<WorkerToml, ProjectC
         let mut unsafe_evals = Vec::new();
         let mut images = Vec::new();
         let mut browser = Vec::new();
+        let mut analytics_engine = Map::new();
         let mut flagship = Map::new();
         let mut k2 = Map::new();
         let mut send_email = Map::new();
@@ -3937,6 +3938,13 @@ fn wrangler_config_to_worker_toml(config: &Value) -> Result<WorkerToml, ProjectC
                     // are tenant-scoped via props, no resource reference.
                     browser.push(Value::from(name));
                 }
+                "analyticsEngine" => {
+                    // `[[analytics_engine_datasets]]` — binding name to
+                    // logical dataset. The dataset is validated during
+                    // normalization and again by desired-state validation.
+                    let dataset = b.get("dataset").and_then(|v| v.as_str()).unwrap_or(name);
+                    analytics_engine.insert(name.into(), Value::from(dataset));
+                }
                 "vectorize" => {
                     // `{type:"vectorize", index_name, dimensions,
                     // metric}` → `[bindings].vectorize.<name>`; the
@@ -4028,6 +4036,9 @@ fn wrangler_config_to_worker_toml(config: &Value) -> Result<WorkerToml, ProjectC
         }
         if !browser.is_empty() {
             bind.insert("browser".into(), Value::Array(browser));
+        }
+        if !analytics_engine.is_empty() {
+            bind.insert("analyticsEngine".into(), Value::Object(analytics_engine));
         }
         if !bind.is_empty() {
             wire.insert("bindings".into(), Value::Object(bind));
@@ -5235,6 +5246,35 @@ console.log("after the payload");
         // Not an array of tables.
         let dir = wrangler_loader_body("worker_loaders=\"L\"\n");
         assert!(load_worker_meta(dir.path()).is_err());
+    }
+
+    #[test]
+    fn analytics_engine_datasets_into_pack_shape() {
+        let dir = wrangler_loader_body(
+            "[[analytics_engine_datasets]]\nbinding=\"WEATHER\"\n\n[[analytics_engine_datasets]]\nbinding=\"METRICS\"\ndataset=\"metrics_dataset\"\n",
+        );
+        let (meta, _) = load_worker_meta(dir.path()).unwrap();
+        let analytics = meta.bindings.unwrap().analytics_engine;
+        assert_eq!(
+            analytics.get("WEATHER").map(String::as_str),
+            Some("WEATHER")
+        );
+        assert_eq!(
+            analytics.get("METRICS").map(String::as_str),
+            Some("metrics_dataset")
+        );
+    }
+
+    #[test]
+    fn analytics_engine_datasets_fail_closed() {
+        for toml in [
+            "[[analytics_engine_datasets]]\nbinding=\"AE\"\ndataset=\"bad-set\"\n",
+            "[[analytics_engine_datasets]]\nbinding=\"AE\"\nversion=2\n",
+            "[[analytics_engine_datasets]]\ndataset=\"weather\"\n",
+        ] {
+            let dir = wrangler_loader_body(toml);
+            assert!(load_worker_meta(dir.path()).is_err(), "{toml}");
+        }
     }
 
     #[test]

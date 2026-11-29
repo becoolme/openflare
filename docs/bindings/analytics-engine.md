@@ -20,6 +20,23 @@ dataset = "weather"   # optional — defaults to the binding name (CF behavior)
 `dataset` must match `[A-Za-z0-9_]{1,256}` — it is emitted as a workerd
 service name, an `--external-addr` token and a storage path segment.
 
+## Control-plane deploy
+
+`of deploy` against a control plane translates the normalized binding to a
+plane `ANALYTICS_ENGINE` record whose `resourceId` is the logical dataset. The
+CLI validates the dataset charset before submission and does not provision or
+mutate dataset storage; ingest remains owned by the cell's per-tenant AE
+service. If the target cell does not advertise the `analyticsEngine`
+capability, the plane rejects the version at admission rather than rendering a
+half-wired worker.
+
+Native `vrt.toml` equivalent:
+
+```toml
+[bindings.analyticsEngine]
+WEATHER = "weather"
+```
+
 ## Using it
 
 ```js

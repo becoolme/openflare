@@ -321,6 +321,12 @@ pub(crate) struct BindingsToml {
     /// binding points at no resource (images precedent).
     #[serde(default)]
     pub(crate) browser: Vec<String>,
+    /// CF `[[analytics_engine_datasets]]` — `binding name -> dataset`.
+    /// The dataset is a logical namespace/path segment, not a provisioned
+    /// resource id; control-plane deploy passes it through as the plane
+    /// resourceId after charset validation.
+    #[serde(default)]
+    pub(crate) analytics_engine: BTreeMap<String, String>,
 }
 
 /// `[bindings].vectorize.<name>` normalized shape — mirrors CF
@@ -1612,6 +1618,14 @@ pub fn assemble(
                 },
             ));
         }
+        for (binding, dataset) in &b.analytics_engine {
+            bindings.push(BindingDesired::AnalyticsEngine(
+                snapshot_protocol::compute_desired::AnalyticsEngineBinding {
+                    name: binding.clone(),
+                    dataset: dataset.clone(),
+                },
+            ));
+        }
     }
     for b in &overrides.bindings {
         // P1: standalone PG is declared via `[bindings].pg` / `[[pg]]`
@@ -2493,6 +2507,9 @@ pub fn summarize(g: &Gathered, overrides: &DeployOverrides) -> Result<DeploySumm
         }
         for name in &b.browser {
             bindings.push(format!("browser:{name}"));
+        }
+        for name in b.analytics_engine.keys() {
+            bindings.push(format!("analyticsEngine:{name}"));
         }
         for name in b.pg.keys() {
             bindings.push(format!("pg:{name}"));

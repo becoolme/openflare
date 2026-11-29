@@ -3104,7 +3104,7 @@ async fn cmd_deploy_plane(
                         bindings.iter().any(|binding| {
                             !matches!(
                                 binding.get("type").and_then(|v| v.as_str()),
-                                Some("KV") | Some("R2") | Some("D1") | Some("QUEUE") | Some("SERVICE") | Some("ASSETS")
+                                Some("KV") | Some("R2") | Some("D1") | Some("QUEUE") | Some("SERVICE") | Some("ASSETS") | Some("WORKER_LOADER") | Some("UNSAFE_EVAL") | Some("IMAGES") | Some("BROWSER") | Some("ANALYTICS_ENGINE")
                             )
                         })
                     });
