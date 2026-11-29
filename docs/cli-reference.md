@@ -167,8 +167,9 @@ manifest before version submission, then carry the `ASSETS` binding and
 supported assets-first / run-worker-first routing on the version. The plane
 limits are stricter than standalone packing (8192 files, 8 MiB per object,
 1 MiB manifest, 512 MiB team quota). Canonical `assets.basePath` mounts are
-carried as version-scoped `assetsBasePath`; precomputed `[bindings].assets`
-digests are rejected rather than approximated;
+carried as version-scoped `assetsBasePath`. Precomputed `[bindings].assets`
+digests are read-only references to same-team uploaded manifests; they cannot
+be combined with assets-first routing because that routing is version-scoped;
 see [static assets](bindings/static-assets.md#control-plane-deploy). Binding
 families the CLI cannot translate are rejected before submission — they are
 never silently dropped.
