@@ -818,8 +818,15 @@ Remaining boundary: this commits the verifier/protocol side. vrt-host shim
 issuance, secret provisioning/rotation, agent lifecycle, and replacement of the
 sidecar `NET_ADMIN` shape heuristic are still pending.
 
+Cell capability rollout is deliberately explicit: the cell controller has a
+`containers` ACK bit, defaulting false and enabled only after the per-tenant
+agent socket runtime triple is provisioned. A false/absent bit makes
+control-plane container deploys fail closed instead of rendering an inert
+declaration on a host without its data plane.
+
 ## Changelog
 
+- 2026-11-29: documented the explicit `containers` cell capability bit: default false, operator-enabled only after per-tenant agent provisioning, so container deploys fail closed on unprovisioned cells.
 - 2026-11-29: documented M2.3 authenticated activity claims: exact-body HMAC, typed tenant/worker/class/container identity, canonical container binding, bounded replay expiry, 0600 secret loading, and the remaining shim provisioning boundary.
 - 2026-11-29: documented the M2.2 typed render protocol, per-tenant agent socket/session derivation, digest-only image invariant, and platform-owned empty container privileges.
 - 2026-11-29: documented M1.5 placement-lease-linked reclamation: read-only

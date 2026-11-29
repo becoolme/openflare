@@ -107,6 +107,12 @@ pub struct ProdConfig {
     /// non-default quota (409, fail closed).
     #[serde(default)]
     pub quotas: bool,
+    /// Containers capability (ACK bit `containers`). Default false: enable
+    /// only after the control plane knows the key and the node agent/socket
+    /// runtime triple is provisioned; otherwise deploys fail closed instead
+    /// of rendering an inert container declaration.
+    #[serde(default)]
+    pub containers: bool,
     /// Periodic cell report (pod metrics + D1/queue stats + Workflow/DO
     /// instance listings). Absent → enabled with defaults when pods or
     /// `[d1sql]` are configured; `enabled = false` opts out.

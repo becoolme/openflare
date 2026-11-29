@@ -162,6 +162,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         // Workers Cache serving (`cache` worker field) renders with
         // this generation -- unconditionally on (same reasoning).
         cache: true,
+        // Container-enabled DO declarations render only when the operator
+        // explicitly provisions/enables the per-tenant agent runtime.
+        containers: config.containers,
         // `[observability]` worker fields render with this
         // generation -- unconditionally on (same reasoning).
         observability: true,
@@ -391,10 +394,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
                     loop {
                         tick.tick().await;
-                        match auto
-                            .tick(&*deps, std::time::Instant::now())
-                            .await
-                        {
+                        match auto.tick(&*deps, std::time::Instant::now()).await {
                             cell_controller::d1_auto::AutoOutcome::Healthy => {}
                             outcome => tracing::warn!(
                                 db = %db_for_task,
@@ -605,7 +605,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             (Ok(src), Ok(sink)) => {
                 let ids = src.pod_ids();
                 tokio::spawn(async move {
-                    let mut shipper = cell_controller::logs::LogShipper::new(src, sink, ids, tick_every);
+                    let mut shipper =
+                        cell_controller::logs::LogShipper::new(src, sink, ids, tick_every);
                     let mut tick = tokio::time::interval(tick_every);
                     loop {
                         tick.tick().await;
@@ -656,7 +657,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         let start = end - tick_every.as_millis() as i64;
                         let r = shipper.tick(start, end).await;
                         if r.pushed {
-                            tracing::debug!(entries = r.entries, scraped = r.scraped, "usage meter batch pushed");
+                            tracing::debug!(
+                                entries = r.entries,
+                                scraped = r.scraped,
+                                "usage meter batch pushed"
+                            );
                         } else if r.scrape_failed > 0 {
                             tracing::debug!(failed = r.scrape_failed, "usage meter scrape failed");
                         }
