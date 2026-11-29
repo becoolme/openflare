@@ -945,12 +945,8 @@ pub async fn translate_plane_bindings(
         ("hyperdrive", "Hyperdrive bindings"),
         ("ratelimit", "rate-limit bindings"),
         ("assets", "asset bindings"),
-        ("workerLoaders", "worker loaders"),
-        ("unsafeEvals", "unsafe-eval bindings"),
-        ("images", "images bindings"),
         ("vectorize", "Vectorize bindings"),
         ("flagship", "Flagship bindings"),
-        ("browser", "browser bindings"),
     ] {
         if bindings.get(key).is_some_and(non_empty_config) {
             return Err(format!(
@@ -1147,6 +1143,33 @@ pub async fn translate_plane_bindings(
                 .map_err(|_| "service props canonical JSON is not UTF-8")?);
         }
         push(binding)?;
+    }
+    for (key, label, ty, resource_id) in [
+        ("workerLoaders", "worker loader", "WORKER_LOADER", "loader"),
+        ("unsafeEvals", "unsafe-eval", "UNSAFE_EVAL", "unsafe-eval"),
+        ("images", "images", "IMAGES", "images"),
+        ("browser", "browser", "BROWSER", "browser"),
+    ] {
+        let Some(value) = bindings.get(key) else {
+            continue;
+        };
+        if value.is_null() {
+            continue;
+        }
+        let rows = value
+            .as_array()
+            .ok_or_else(|| format!("[bindings].{key} must be an array of binding names"))?;
+        for (index, row) in rows.iter().enumerate() {
+            let name = row.as_str().ok_or_else(|| {
+                format!("[bindings].{key}[{index}] must be a binding-name string")
+            })?;
+            validate_binding_name(name).map_err(|e| format!("{label} binding {name}: {e}"))?;
+            push(serde_json::json!({
+                "name": name,
+                "type": ty,
+                "resourceId": resource_id,
+            }))?;
+        }
     }
     if out.len() > 64 {
         return Err("control-plane deploy accepts at most 64 resource bindings".into());
@@ -1659,6 +1682,63 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn translate_capability_bindings_without_resource_io() {
+        let profile = PlaneProfile {
+            url: "http://127.0.0.1:9".into(),
+            token: token(),
+            cell_id: None,
+            team_id: None,
+        };
+        let client = PlaneClient::new(&profile).unwrap();
+        let out = translate_plane_bindings(
+            &client,
+            "local",
+            "local",
+            &serde_json::json!({
+                "workerLoaders": ["LOADER"],
+                "unsafeEvals": ["UNSAFE"],
+                "images": ["IMAGES"],
+                "browser": ["BROWSER"]
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            out,
+            vec![
+                serde_json::json!({"name":"BROWSER","type":"BROWSER","resourceId":"browser"}),
+                serde_json::json!({"name":"IMAGES","type":"IMAGES","resourceId":"images"}),
+                serde_json::json!({"name":"LOADER","type":"WORKER_LOADER","resourceId":"loader"}),
+                serde_json::json!({"name":"UNSAFE","type":"UNSAFE_EVAL","resourceId":"unsafe-eval"}),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn capability_bindings_reject_malformed_shapes_before_io() {
+        let profile = PlaneProfile {
+            url: "http://127.0.0.1:9".into(),
+            token: token(),
+            cell_id: None,
+            team_id: None,
+        };
+        let client = PlaneClient::new(&profile).unwrap();
+        for value in [
+            serde_json::json!({"workerLoaders": {"LOADER": true}}),
+            serde_json::json!({"unsafeEvals": [42]}),
+            serde_json::json!({"images": ["1BAD"]}),
+            serde_json::json!({"browser": ["BROWSER"], "workerLoaders": ["BROWSER"]}),
+        ] {
+            assert!(
+                translate_plane_bindings(&client, "local", "local", &value)
+                    .await
+                    .is_err(),
+                "{value}"
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn translate_bindings_rejects_unsupported_before_io() {
         let profile = PlaneProfile {
             url: "http://127.0.0.1:9".into(),
@@ -1671,11 +1751,11 @@ mod tests {
             &client,
             "local",
             "local",
-            &serde_json::json!({"workerLoaders": ["LOADER"]}),
+            &serde_json::json!({"k2": {"STREAM":"stream"}}),
         )
         .await
         .unwrap_err();
-        assert!(err.contains("worker loaders"));
+        assert!(err.contains("K2 streams"));
     }
 
     #[test]

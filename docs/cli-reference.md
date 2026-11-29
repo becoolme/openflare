@@ -150,7 +150,11 @@ version record. `tailConsumers` and `streamingTailConsumers` resolve same-team
 target worker names through the plane, reject missing/duplicate/self targets,
 and forbid one worker from occupying both channels. Service bindings resolve
 same-team target worker names through the plane, support named entrypoints, and
-serialize `props` as bounded canonical JSON text. Directory-backed `[assets]` /
+serialize `props` as bounded canonical JSON text. Runtime-only capability
+bindings are also translated: `workerLoaders` uses the plane `loader` sentinel,
+`unsafeEvals` uses `unsafe-eval`, and `images` / `browser` use their canonical
+facade sentinels. Binding names are validated and deduplicated across all
+families before submission. Directory-backed `[assets]` /
 wrangler `assets` deploys upload verified content-addressed objects and the
 manifest before version submission, then carry the `ASSETS` binding and
 supported assets-first / run-worker-first routing on the version. The plane
