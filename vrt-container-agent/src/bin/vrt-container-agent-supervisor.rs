@@ -224,6 +224,7 @@ fn parse_args(args: &[String]) -> Result<ParseOutcome, String> {
         reaper_sweep_interval: Duration::from_millis(reaper_sweep_interval_ms),
         reaper_stop_grace_seconds,
         lease_watch,
+        provision_tenant_networks: true,
     };
     config.validate()?;
     Ok(ParseOutcome::Run(Box::new(config)))

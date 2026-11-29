@@ -29,6 +29,26 @@ pub struct ContainerSummary {
     pub session_label: Option<String>,
 }
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct NetworkSummary {
+    pub id: String,
+    pub name: String,
+    pub session_label: Option<String>,
+    pub tenant_network_label: Option<String>,
+}
+
+impl NetworkSummary {
+    /// Exact shape owned by this agent. Both labels must match, and the network
+    /// name must itself be the canonical workerd-session network name. This is
+    /// deliberately stricter than presence of the tenant label: cleanup must
+    /// never adopt or delete a same-label object whose provenance is ambiguous.
+    pub fn exact_owned_shape(&self) -> bool {
+        self.tenant_network_label.as_deref() == Some("tenant")
+            && self.session_label.as_deref() == Some(self.name.as_str())
+            && crate::policy::valid_session_network_name(&self.name)
+    }
+}
+
 impl ContainerSummary {
     pub fn primary_name(&self) -> Option<String> {
         self.names
@@ -131,6 +151,178 @@ impl DockerControl {
         Ok(out)
     }
 
+    /// List Docker networks carrying the agent's tenant-network label. Docker
+    /// label filters are not trusted as an authorization boundary; exact label
+    /// and name shape are re-checked client-side before cleanup uses an entry.
+    pub async fn list_tenant_networks(&mut self) -> io::Result<Vec<NetworkSummary>> {
+        let filters = "{\"label\":[\"vrt.container-agent.network=tenant\"]}";
+        let path = format!("/networks?filters={}", percent_encode(filters.as_bytes()));
+        let (status, body) = self.request("GET", &path).await?;
+        if status != 200 {
+            return Err(io::Error::other(format!(
+                "Docker network list returned status {status}"
+            )));
+        }
+        let value: serde_json::Value = serde_json::from_slice(&body).map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "Docker network list was not JSON",
+            )
+        })?;
+        let array = value.as_array().ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "Docker network list was not an array",
+            )
+        })?;
+        let mut out = Vec::new();
+        for item in array {
+            let object = item.as_object().ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "Docker network entry was not an object",
+                )
+            })?;
+            let id = object
+                .get("Id")
+                .and_then(serde_json::Value::as_str)
+                .ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "Docker network Id was not a string",
+                    )
+                })?
+                .to_string();
+            let name = object
+                .get("Name")
+                .and_then(serde_json::Value::as_str)
+                .ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "Docker network Name was not a string",
+                    )
+                })?
+                .to_string();
+            let labels = object.get("Labels").and_then(serde_json::Value::as_object);
+            let tenant_network_label = labels
+                .and_then(|labels| labels.get("vrt.container-agent.network"))
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_string);
+            if tenant_network_label.as_deref() != Some("tenant") {
+                continue;
+            }
+            let session_label = labels
+                .and_then(|labels| labels.get("dev.workerd.session"))
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_string);
+            out.push(NetworkSummary {
+                id,
+                name,
+                session_label,
+                tenant_network_label,
+            });
+        }
+        Ok(out)
+    }
+
+    /// Remove a network by immutable Docker ID rather than by name. If a stale
+    /// network is deleted and recreated between list and delete, the new object
+    /// receives a different ID and must not be removed by this cleanup pass.
+    pub async fn remove_network(&mut self, id: &str) -> io::Result<()> {
+        let path = format!("/networks/{}", percent_encode(id.as_bytes()));
+        let (status, _body) = self.request("DELETE", &path).await?;
+        if matches!(status, 204 | 404) {
+            return Ok(());
+        }
+        Err(io::Error::other(format!(
+            "Docker tenant network delete returned status {status}"
+        )))
+    }
+
+    /// Ensure the per-session bridge network exists and is owned by this
+    /// agent. Network names are derived from the workerd session, never from
+    /// tenant-controlled input; an existing same-name network without the exact
+    /// ownership labels is a configuration/attack error, not something to adopt.
+    pub async fn ensure_tenant_network(&mut self, name: &str, session_id: &str) -> io::Result<()> {
+        if self.inspect_network(name).await?.is_some() {
+            return self.validate_tenant_network(name, session_id).await;
+        }
+        let body = serde_json::json!({
+            "Name": name,
+            "Driver": "bridge",
+            "Internal": false,
+            "EnableIPv6": false,
+            "CheckDuplicate": true,
+            "Labels": {
+                "dev.workerd.session": session_id,
+                "vrt.container-agent.network": "tenant"
+            }
+        });
+        let path = "/networks/create".to_string();
+        let (status, response) = self
+            .request_with_body("POST", &path, body.to_string().as_bytes())
+            .await?;
+        if status == 409 {
+            return self.validate_tenant_network(name, session_id).await;
+        }
+        if status != 201 && status != 200 {
+            return Err(io::Error::other(format!(
+                "Docker tenant network create returned status {status}: {}",
+                String::from_utf8_lossy(&response)
+            )));
+        }
+        self.validate_tenant_network(name, session_id).await
+    }
+
+    async fn validate_tenant_network(&mut self, name: &str, session_id: &str) -> io::Result<()> {
+        let network = self
+            .inspect_network(name)
+            .await?
+            .ok_or_else(|| io::Error::other("Docker tenant network missing after create"))?;
+        let driver = network.get("Driver").and_then(serde_json::Value::as_str);
+        let labels = network.get("Labels").and_then(serde_json::Value::as_object);
+        let owned = labels
+            .and_then(|labels| labels.get("vrt.container-agent.network"))
+            .and_then(serde_json::Value::as_str)
+            == Some("tenant")
+            && labels
+                .and_then(|labels| labels.get("dev.workerd.session"))
+                .and_then(serde_json::Value::as_str)
+                == Some(session_id);
+        if driver != Some("bridge") || !owned {
+            return Err(io::Error::other(
+                "same-name Docker network exists without exact tenant ownership shape",
+            ));
+        }
+        Ok(())
+    }
+
+    async fn inspect_network(&mut self, name: &str) -> io::Result<Option<serde_json::Value>> {
+        let path = format!("/networks/{}", percent_encode(name.as_bytes()));
+        let (status, body) = self.request("GET", &path).await?;
+        if status == 404 {
+            return Ok(None);
+        }
+        if status != 200 {
+            return Err(io::Error::other(format!(
+                "Docker network inspect returned status {status}"
+            )));
+        }
+        let value: serde_json::Value = serde_json::from_slice(&body).map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "Docker network inspect was not JSON",
+            )
+        })?;
+        if value.get("Name").and_then(serde_json::Value::as_str) != Some(name) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "Docker network inspect name mismatch",
+            ));
+        }
+        Ok(Some(value))
+    }
+
     /// Stop a container. 204 means stopped, 304 means it was already stopped,
     /// and 404 means the object is gone; all three satisfy the reaper's desired
     /// postcondition. Other statuses are ambiguous and therefore errors.
@@ -149,6 +341,15 @@ impl DockerControl {
     }
 
     async fn request(&mut self, method: &str, path: &str) -> io::Result<(u16, Vec<u8>)> {
+        self.request_with_body(method, path, &[]).await
+    }
+
+    async fn request_with_body(
+        &mut self,
+        method: &str,
+        path: &str,
+        body: &[u8],
+    ) -> io::Result<(u16, Vec<u8>)> {
         let connect = UnixStream::connect(&self.upstream_path);
         let mut stream = match tokio::time::timeout(self.connect_timeout, connect).await {
             Ok(result) => result?,
@@ -159,10 +360,17 @@ impl DockerControl {
                 ));
             }
         };
+        let content_type = if body.is_empty() {
+            ""
+        } else {
+            "\r\nContent-Type: application/json"
+        };
         let request = format!(
-            "{method} {path} HTTP/1.1\r\nHost: docker\r\nUser-Agent: vrt-container-agent\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"
+            "{method} {path} HTTP/1.1\r\nHost: docker\r\nUser-Agent: vrt-container-agent\r\nConnection: close\r\nContent-Length: {}{content_type}\r\n\r\n",
+            body.len()
         );
         stream.write_all(request.as_bytes()).await?;
+        stream.write_all(body).await?;
         let mut wire = Vec::new();
         let mut limited = stream.take((MAX_CONTROL_RESPONSE_BYTES + 1) as u64);
         tokio::time::timeout(self.request_timeout, limited.read_to_end(&mut wire))
@@ -347,6 +555,24 @@ mod tests {
         let wire =
             b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n";
         assert!(parse_response(wire).is_err());
+    }
+
+    #[test]
+    fn exact_owned_network_shape_requires_canonical_session_and_labels() {
+        let name = format!("vrt-{}", "a".repeat(64));
+        let owned = |session: Option<&str>, marker: Option<&str>, network_name: &str| {
+            NetworkSummary {
+                id: "network-id".to_string(),
+                name: network_name.to_string(),
+                session_label: session.map(str::to_string),
+                tenant_network_label: marker.map(str::to_string),
+            }
+            .exact_owned_shape()
+        };
+        assert!(owned(Some(&name), Some("tenant"), &name));
+        assert!(!owned(Some("other"), Some("tenant"), &name));
+        assert!(!owned(Some(&name), Some("other"), &name));
+        assert!(!owned(Some("bridge"), Some("tenant"), "bridge"));
     }
 
     #[test]

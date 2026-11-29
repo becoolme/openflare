@@ -163,10 +163,15 @@ Legend for the injection column:
   image or tenant input. The agent removes workerd's `PublishAllPorts` and
   replaces it with an explicit `39001/tcp` binding on `127.0.0.1` with an empty
   `HostPort`; Docker therefore allocates an ephemeral loopback-only host port
-  whose inspect shape remains exactly what workerd parses. This is the first
-  production ingress boundary, not complete zero-host-port isolation: workerd's
-  pinned client still dials a host loopback port, so the long-term agent-internal
-  data path remains open.
+  whose inspect shape remains exactly what workerd parses. The supervisor also
+  pre-creates a session-scoped bridge network labelled with the exact workerd
+  session and agent ownership. The agent rewrites the sidecar onto that network
+  and maps workerd's hard-coded `GET /networks/bridge` probe to it, preserving
+  the response shape while giving workerd the scoped network's real gateway and
+  subnet for its egress listener and sidecar configuration. This is the first
+  production ingress/network boundary, not complete zero-host-port isolation:
+  workerd's pinned client still dials a host loopback port, so the long-term
+  agent-internal data path remains open.
 
 #### `POST /containers/create` - unnamed helper containers
 
@@ -577,7 +582,7 @@ inspecting Docker traffic.
 | image reference | local Docker image ref; only system alias auto-pulls | immutable digest policy, registry allowlist, cache provenance, fail closed on missing/invalid image |
 | runtime | Docker default runtime | force the configured isolation runtime; fail closed when unavailable |
 | app privileges | config can pass `CapAdd`, `Devices`, `SecurityOpt`; old compat can use host PID namespace | reject tenant-controlled privilege escalation; always private PID namespace; only agent-controlled sidecar may receive NET_ADMIN |
-| network | app shares sidecar netns; sidecar uses bridge, with 39001 published only on host loopback | per-tenant network isolation, no cross-tenant reachability, agent-internal ingress or strict zero-host-port exposure |
+| network | app shares sidecar netns; sidecar uses a session-scoped agent-owned bridge, with 39001 published only on host loopback | prove/enforce direct cross-tenant reachability denial, agent-internal ingress or strict zero-host-port exposure |
 | mounts | snapshot clone volumes and infra helper binds | only agent-owned volumes; no host path binds; validate ownership and lifecycle |
 | resources | only codec-default zero CPU/memory/disk values; no effective shape on the wire | enforce out-of-band instance shape or a strict default clamp; meter actual usage independently |
 | archive | broad Docker filesystem read/write primitives | narrow to workerd control shapes, validate tar and enforce size/bandwidth limits |
@@ -988,6 +993,7 @@ declaration on a host without its data plane.
 
 ## Changelog
 
+- 2026-11-29: documented session-scoped tenant bridge provisioning: the supervisor creates a labelled per-session bridge network before starting a tenant agent, the create policy moves workerd sidecars from the default bridge onto that network, and the transport rewrites workerd's exact `/networks/bridge` inspect probe to the scoped network so gateway/subnet-dependent egress setup remains truthful. Same-name networks without exact ownership labels fail closed. Reconcile also scans agent-labelled networks and deletes only exact canonical session-shaped networks that are no longer desired, using immutable Docker network IDs to avoid delete/recreate races; in-use deletes are retried by later scans. Direct cross-tenant reachability acceptance remains open.
 - 2026-11-29: documented loopback-only sidecar ingress rewriting: the create policy now removes workerd `PublishAllPorts` for the platform sidecar shape and substitutes an explicit ephemeral `127.0.0.1` binding for `39001/tcp`, preserving the inspect contract while preventing ingress publication on non-loopback host interfaces. Tenant-supplied non-empty PortBindings remain rejected before rewriting. Per-tenant bridge isolation and a true agent-internal ingress path remain open.
 - 2026-11-29: documented the explicit runsc/runc boundary: production accepts only runsc, runc requires `--allow-runc-dev`, other runtime names fail closed, and the standalone overlay carries the development acknowledgement explicitly rather than making runc an accidental default.
 - 2026-11-29: documented S3/shared placement lease projection: fs and S3-compatible backends now share the same read-only typed object-store watcher, truncation/malformed-record fail-closed behavior, endpoint/credential validation, CLI backend mutual exclusion, and a mock-S3 wire regression. Control-plane deployment projection and read-only bucket credentials remain operator/control-plane responsibilities.

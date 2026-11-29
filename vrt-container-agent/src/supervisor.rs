@@ -53,6 +53,10 @@ pub struct SupervisorConfig {
     pub reaper_sweep_interval: Duration,
     pub reaper_stop_grace_seconds: u64,
     pub lease_watch: Option<crate::LeaseWatchConfig>,
+    /// Whether reconcile pre-creates and validates the scoped bridge network.
+    /// Production must enable this; unit reconciliation tests disable it because
+    /// they intentionally use a nonexistent upstream Docker socket.
+    pub provision_tenant_networks: bool,
 }
 
 impl SupervisorConfig {
@@ -87,7 +91,10 @@ impl SupervisorConfig {
         }
         if self.policy_runtime != "runsc" && !(self.policy_runtime == "runc" && self.allow_runc_dev)
         {
-            return Err("policy runtime must be runsc; runc requires explicit dev acknowledgement".to_string());
+            return Err(
+                "policy runtime must be runsc; runc requires explicit dev acknowledgement"
+                    .to_string(),
+            );
         }
         if self.policy_nano_cpus == 0 || self.policy_memory_bytes == 0 {
             return Err("resource clamps must be greater than zero".to_string());
@@ -301,13 +308,19 @@ impl Supervisor {
 
         let mut allowed = provision.image_digests.clone();
         allowed.extend(self.config.platform_image_digests.iter().cloned());
-        let policy = PolicyConfig::new(
+        let session_id = vrt_config::session_id_for_tenant(&provision.tenant_id);
+        let base_policy = PolicyConfig::new(
             self.config.policy_runtime.clone(),
             allowed,
             self.config.policy_nano_cpus,
             self.config.policy_memory_bytes,
         )
         .with_platform_sidecar_digests(self.config.platform_image_digests.clone());
+        let policy = if self.config.provision_tenant_networks {
+            base_policy.with_tenant_network(session_id.clone())
+        } else {
+            base_policy
+        };
         policy.validate().map_err(|error| error.reason)?;
 
         let mut config = AgentConfig::new(listen_path, self.config.upstream_path.clone());
@@ -336,7 +349,7 @@ impl Supervisor {
             };
             config.reaper = Some(ReaperConfig {
                 control,
-                session_id: vrt_config::session_id_for_tenant(&provision.tenant_id),
+                session_id,
                 sweep_interval: self.config.reaper_sweep_interval,
                 stop_grace_seconds: self.config.reaper_stop_grace_seconds,
                 lease_watch: self.config.lease_watch.clone(),
@@ -451,9 +464,49 @@ impl Supervisor {
             }
         }
 
+        if self.config.provision_tenant_networks {
+            let desired_sessions: BTreeSet<String> = desired
+                .keys()
+                .map(|tenant| vrt_config::session_id_for_tenant(tenant))
+                .collect();
+            let mut docker = crate::DockerControl::new(
+                self.config.upstream_path.clone(),
+                self.config.upstream_connect_timeout,
+            );
+            match docker.list_tenant_networks().await {
+                Ok(networks) => {
+                    for network in networks {
+                        if !network.exact_owned_shape() || desired_sessions.contains(&network.name)
+                        {
+                            continue;
+                        }
+                        if let Err(error) = docker.remove_network(&network.id).await {
+                            tracing::warn!(network = %network.name, error = %error, "stale container tenant network delete failed");
+                        } else {
+                            tracing::info!(network = %network.name, "stale container tenant network deleted");
+                        }
+                    }
+                }
+                Err(error) => {
+                    tracing::warn!(error = %error, "container tenant network cleanup scan failed");
+                }
+            }
+        }
+
         for provision in desired.values() {
             if self.tenants.contains_key(&provision.tenant_id) {
                 continue;
+            }
+            let session_id = vrt_config::session_id_for_tenant(&provision.tenant_id);
+            let mut docker = crate::DockerControl::new(
+                self.config.upstream_path.clone(),
+                self.config.upstream_connect_timeout,
+            );
+            if self.config.provision_tenant_networks {
+                if let Err(error) = docker.ensure_tenant_network(&session_id, &session_id).await {
+                    tracing::warn!(tenant = %provision.tenant_id, error = %error, "container tenant network provisioning failed");
+                    continue;
+                }
             }
             self.start_tenant(provision, secrets.remove(&provision.tenant_id).flatten());
         }
@@ -473,6 +526,20 @@ impl Supervisor {
                 if let Some(provision) = desired.get(&tenant) {
                     if provision.fingerprint() == fingerprint {
                         tracing::warn!(tenant = %tenant, "container tenant agent exited; restarting");
+                        if self.config.provision_tenant_networks {
+                            let session_id =
+                                vrt_config::session_id_for_tenant(&provision.tenant_id);
+                            let mut docker = crate::DockerControl::new(
+                                self.config.upstream_path.clone(),
+                                self.config.upstream_connect_timeout,
+                            );
+                            if let Err(error) =
+                                docker.ensure_tenant_network(&session_id, &session_id).await
+                            {
+                                tracing::warn!(tenant = %tenant, error = %error, "container tenant network reprovisioning failed");
+                                continue;
+                            }
+                        }
                         self.start_tenant(
                             provision,
                             secrets.remove(&provision.tenant_id).flatten(),
@@ -591,6 +658,7 @@ mod tests {
             reaper_sweep_interval: Duration::from_millis(100),
             reaper_stop_grace_seconds: 1,
             lease_watch: None,
+            provision_tenant_networks: false,
         }
     }
 

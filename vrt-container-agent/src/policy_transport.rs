@@ -28,6 +28,15 @@ pub async fn proxy_with_policy(
         None => return Ok((0, 0)),
     };
 
+    let head = if head.method == "GET" && head.path == "/networks/bridge" {
+        match &policy.tenant_network {
+            Some(network) => rewrite_request_target(head, &format!("/networks/{network}"))?,
+            None => head,
+        }
+    } else {
+        head
+    };
+
     let Some(create_name) = create_name_from_path(&head.path) else {
         upstream.write_all(&head.raw).await?;
         // workerd automatically opens one long-lived monitor RPC after every
@@ -71,6 +80,32 @@ struct RequestHead {
     headers: Vec<(String, String)>,
     head_len: usize,
     raw: Vec<u8>,
+}
+
+/// Rewrite only the request target in the first HTTP line, preserving the
+/// original header bytes and any already-read trailing bytes exactly. This is
+/// used for workerd's hard-coded `/networks/bridge` probe; the response shape
+/// remains Docker's own network inspect response for the scoped tenant network.
+fn rewrite_request_target(mut head: RequestHead, target: &str) -> io::Result<RequestHead> {
+    let line_end = find_crlf(&head.raw, 0)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "unterminated request line"))?;
+    let line = &head.raw[..line_end];
+    let first_space = line
+        .iter()
+        .position(|byte| *byte == b' ')
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "malformed request line"))?;
+    let second_space = line[first_space + 1..]
+        .iter()
+        .position(|byte| *byte == b' ')
+        .map(|pos| first_space + 1 + pos)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "malformed request target"))?;
+    let mut raw = Vec::with_capacity(head.raw.len() + target.len());
+    raw.extend_from_slice(&head.raw[..first_space + 1]);
+    raw.extend_from_slice(target.as_bytes());
+    raw.extend_from_slice(&head.raw[second_space..]);
+    head.path = target.to_string();
+    head.raw = raw;
+    Ok(head)
 }
 
 struct FramedCreateRequest {
@@ -363,7 +398,6 @@ fn create_name_from_path(path: &str) -> Option<Option<String>> {
     Some(None)
 }
 
-
 fn monitor_wait_name(path: &str) -> Option<String> {
     let (path_only, query) = path.split_once('?').unwrap_or((path, ""));
     // Cleanup uses `/wait?condition=removed` and is control-plane deletion
@@ -371,7 +405,10 @@ fn monitor_wait_name(path: &str) -> Option<String> {
     if !query.is_empty() {
         return None;
     }
-    let mut segments: Vec<&str> = path_only.split('/').filter(|part| !part.is_empty()).collect();
+    let mut segments: Vec<&str> = path_only
+        .split('/')
+        .filter(|part| !part.is_empty())
+        .collect();
     if segments.first().is_some_and(|first| {
         first.starts_with('v')
             && first.len() > 1
@@ -475,7 +512,6 @@ async fn write_simple_error(client: &mut UnixStream, status: u16, reason: &str) 
     client.write_all(response.as_bytes()).await
 }
 
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -501,11 +537,36 @@ mod tests {
             monitor_wait_name("/v1.43/containers/workerd-session-class-abc/wait"),
             Some("workerd-session-class-abc".to_string())
         );
-        assert_eq!(monitor_wait_name("/containers/app/wait?condition=removed"), None);
+        assert_eq!(
+            monitor_wait_name("/containers/app/wait?condition=removed"),
+            None
+        );
         assert_eq!(monitor_wait_name("/containers/app-proxy/wait"), None);
         assert_eq!(monitor_wait_name("/containers/bad%2Fname/wait"), None);
         assert_eq!(monitor_wait_name("/containers/%61pp/wait"), None);
         assert_eq!(monitor_wait_name("/containers/app"), None);
+    }
+
+    #[test]
+    fn bridge_network_target_rewrite_preserves_bytes_after_target() {
+        let raw = b"GET /networks/bridge HTTP/1.1\r\nHost: docker\r\nX-Test: keep\r\n\r\ntrailing";
+        let head = RequestHead {
+            method: "GET".to_string(),
+            path: "/networks/bridge".to_string(),
+            version: 1,
+            headers: vec![
+                ("Host".to_string(), "docker".to_string()),
+                ("X-Test".to_string(), "keep".to_string()),
+            ],
+            head_len: raw.len() - 8,
+            raw: raw.to_vec(),
+        };
+        let network = format!("vrt-{}", "a".repeat(64));
+        let rewritten = rewrite_request_target(head, &format!("/networks/{network}")).unwrap();
+        let text = String::from_utf8(rewritten.raw).unwrap();
+        assert!(text.starts_with(&format!("GET /networks/{network} HTTP/1.1\r\n")));
+        assert!(text.contains("X-Test: keep"));
+        assert!(text.ends_with("trailing"));
     }
 
     #[tokio::test]
@@ -515,9 +576,7 @@ mod tests {
         let (agent_upstream, mut upstream) = UnixStream::pair().unwrap();
         let task = tokio::spawn({
             let ownership = ownership.clone();
-            async move {
-                proxy_with_policy(agent_client, agent_upstream, &policy(), &ownership).await
-            }
+            async move { proxy_with_policy(agent_client, agent_upstream, &policy(), &ownership).await }
         });
         client
             .write_all(b"POST /containers/app/wait HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\n\r\n")
