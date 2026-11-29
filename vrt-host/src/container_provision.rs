@@ -1,0 +1,393 @@
+//! Signed-state driven container-agent tenant provisioning.
+//!
+//! vrt-host is the writer side of the `vrt-container-tenant/v1` contract. It
+//! derives the exact immutable image digest set from the verified desired
+//! state and provisions the per-tenant control secret used by the authenticated
+//! activity channel. Both directories are dedicated to this contract and must
+//! be owned by the same runtime user as the agent supervisor.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::io;
+use std::io::Read;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use serde_json::json;
+use snapshot_protocol::compute_desired::{ComputeDesired, ContainerSchedulingPolicy};
+
+pub const CONTAINER_TENANT_DESCRIPTOR_SCHEMA: &str = "vrt-container-tenant/v1";
+
+#[derive(Clone, Debug)]
+pub struct ContainerProvisioner {
+    pub descriptor_dir: PathBuf,
+    pub secret_dir: PathBuf,
+    platform_image_digest: Option<String>,
+    deprovision_grace: Duration,
+    retire_since: Arc<Mutex<BTreeMap<String, Instant>>>,
+}
+
+impl ContainerProvisioner {
+    pub fn new(descriptor_dir: PathBuf, secret_dir: PathBuf) -> Self {
+        Self {
+            descriptor_dir,
+            secret_dir,
+            platform_image_digest: None,
+            deprovision_grace: Duration::from_secs(90),
+            retire_since: Arc::new(Mutex::new(BTreeMap::new())),
+        }
+    }
+
+    /// Add the platform-owned egress interceptor image to every tenant's
+    /// create-policy allowlist. The image must already be digest pinned.
+    pub fn with_platform_image(mut self, image: &str) -> Result<Self, String> {
+        if !vrt_config::valid_digest_image_reference(image) {
+            return Err("container egress interceptor image must be digest pinned".into());
+        }
+        self.platform_image_digest = image.rsplit_once('@').map(|(_, digest)| digest.to_string());
+        Ok(self)
+    }
+
+    /// Override the deprovision grace. Production passes the host's workerd
+    /// drain budget so workerd shutdown cleanup can still reach the agent;
+    /// tests use zero for immediate cleanup.
+    pub fn with_deprovision_grace(mut self, grace: Duration) -> Self {
+        self.deprovision_grace = grace;
+        self
+    }
+
+    /// Reconcile descriptors and secrets to the verified complete desired set.
+    /// Missing secrets are generated; malformed existing secrets fail closed
+    /// rather than being overwritten. Removing the last container declaration
+    /// deprovisions that tenant's descriptor and secret from these dedicated
+    /// directories.
+    pub fn reconcile(&self, desired: &ComputeDesired) -> io::Result<Vec<String>> {
+        vrt_securefs::ensure_secure_dir(&self.descriptor_dir)?;
+        vrt_securefs::ensure_secure_dir(&self.secret_dir)?;
+        let tenants = container_tenant_digests(desired).map_err(io::Error::other)?;
+
+        let mut wanted_descriptor_names = BTreeSet::new();
+        let mut wanted_secret_names = BTreeSet::new();
+        for (tenant, digests) in &tenants {
+            let mut digests = digests.clone();
+            if let Some(platform) = &self.platform_image_digest {
+                digests.insert(platform.clone());
+            }
+            let encoded = vrt_securefs::segment_encode(tenant);
+            wanted_descriptor_names.insert(format!("{encoded}.json"));
+            wanted_secret_names.insert(encoded.clone());
+            self.ensure_secret(&encoded)?;
+            let body = json!({
+                "schema": CONTAINER_TENANT_DESCRIPTOR_SCHEMA,
+                "tenantId": tenant,
+                "imageDigests": digests,
+                // The workerd ContainerClient owns CF inactivity semantics. Do
+                // not enable the independent reaper until a truthful activity
+                // source exists; unsigned/time-only claims would otherwise
+                // stop still-active containers. Lease-linked reclamation is
+                // wired separately when that boundary is implemented.
+                "reaper": false,
+            });
+            let bytes = serde_json::to_vec(&body)
+                .map_err(|error| io::Error::other(format!("descriptor encode: {error}")))?;
+            vrt_securefs::atomic_write(
+                &self.descriptor_dir.join(format!("{encoded}.json")),
+                &bytes,
+                0o600,
+            )?;
+        }
+
+        let now = Instant::now();
+        let mut retire_since = self
+            .retire_since
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        for encoded in wanted_secret_names.iter() {
+            retire_since.remove(encoded);
+        }
+        let mut stale_present = BTreeSet::new();
+        for entry in std::fs::read_dir(&self.descriptor_dir)? {
+            let entry = entry?;
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if !name.ends_with(".json") || wanted_descriptor_names.contains(&name) {
+                continue;
+            }
+            let encoded = name.trim_end_matches(".json");
+            // Foreign files in this dedicated directory are misconfiguration;
+            // remove them without giving them a tenant lifecycle grace.
+            if vrt_securefs::segment_decode(encoded).is_none() {
+                std::fs::remove_file(entry.path())?;
+                continue;
+            }
+            if self.retirement_expired(&mut retire_since, encoded, now) {
+                std::fs::remove_file(entry.path())?;
+            } else {
+                stale_present.insert(encoded.to_string());
+            }
+        }
+        for entry in std::fs::read_dir(&self.secret_dir)? {
+            let entry = entry?;
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if wanted_secret_names.contains(&name) {
+                continue;
+            }
+            // Only remove names that decode as tenant segments. Foreign files
+            // are left untouched and surface as operational misconfiguration.
+            if vrt_securefs::segment_decode(&name).is_none() {
+                continue;
+            }
+            if self.retirement_expired(&mut retire_since, &name, now) {
+                std::fs::remove_file(entry.path())?;
+            } else {
+                stale_present.insert(name);
+            }
+        }
+        retire_since.retain(|encoded, _| stale_present.contains(encoded));
+        Ok(tenants.keys().cloned().collect())
+    }
+
+    fn retirement_expired(
+        &self,
+        retire_since: &mut BTreeMap<String, Instant>,
+        encoded_tenant: &str,
+        now: Instant,
+    ) -> bool {
+        if self.deprovision_grace.is_zero() {
+            return true;
+        }
+        match retire_since.get(encoded_tenant) {
+            Some(since) if now.duration_since(*since) >= self.deprovision_grace => true,
+            Some(_) => false,
+            None => {
+                retire_since.insert(encoded_tenant.to_string(), now);
+                false
+            }
+        }
+    }
+
+    fn ensure_secret(&self, encoded_tenant: &str) -> io::Result<()> {
+        let path = self.secret_dir.join(encoded_tenant);
+        if path.exists() {
+            vrt_securefs::load_service_secret(&path, vrt_securefs::SecretPurpose::ServiceHmac)?;
+            return Ok(());
+        }
+        let mut random = [0u8; 32];
+        std::fs::File::open("/dev/urandom")
+            .and_then(|mut file| file.read_exact(&mut random))
+            .map_err(|error| {
+                io::Error::new(
+                    error.kind(),
+                    format!("container control secret entropy unavailable: {error}"),
+                )
+            })?;
+        vrt_securefs::atomic_write(&path, hex::encode(random).as_bytes(), 0o600)
+    }
+}
+
+pub fn desired_has_containers(desired: &ComputeDesired) -> bool {
+    desired
+        .tenants
+        .iter()
+        .flat_map(|tenant| &tenant.workers)
+        .any(|worker| !worker.containers.is_empty())
+}
+
+/// Tenant -> exact sha256 digest set authorized by signed worker declarations.
+/// The full image reference is already validated by snapshot decode; extraction
+/// still validates fail-closed because this set becomes an enforcement input.
+pub fn container_tenant_digests(
+    desired: &ComputeDesired,
+) -> Result<BTreeMap<String, BTreeSet<String>>, String> {
+    let mut out: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    for tenant in &desired.tenants {
+        for worker in &tenant.workers {
+            for container in &worker.containers {
+                let mut images = Vec::new();
+                match container.scheduling_policy {
+                    ContainerSchedulingPolicy::Default => {
+                        if let Some(image) = &container.image_name {
+                            images.push(image.as_str());
+                        }
+                    }
+                    ContainerSchedulingPolicy::DurableObject => {
+                        images.extend(
+                            container
+                                .named_images
+                                .iter()
+                                .map(|image| image.image.as_str()),
+                        );
+                    }
+                }
+                for image in images {
+                    if !vrt_config::valid_digest_image_reference(image) {
+                        return Err(
+                            "signed container image reference failed digest validation".into()
+                        );
+                    }
+                    let digest = image
+                        .rsplit_once('@')
+                        .map(|(_, digest)| digest.to_string())
+                        .ok_or_else(|| {
+                            "signed container image reference missing digest".to_string()
+                        })?;
+                    out.entry(tenant.tenant_id.clone())
+                        .or_default()
+                        .insert(digest);
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use snapshot_protocol::compute_desired::{
+        ContainerDesired, ContainerNamedImageDesired, TenantDesired, VersionDesired, WorkerDesired,
+        WorkerQuotas,
+    };
+
+    fn digest(ch: char) -> String {
+        format!("sha256:{}", ch.to_string().repeat(64))
+    }
+
+    fn worker(containers: Vec<ContainerDesired>) -> WorkerDesired {
+        WorkerDesired {
+            cache: None,
+            containers,
+            worker_id: "w".into(),
+            name: "w".into(),
+            active_version: VersionDesired {
+                version_id: "v".into(),
+                artifact_digest: "0".repeat(64),
+                compatibility_date: "2024-01-01".into(),
+                compatibility_flags: vec![],
+                tag: String::new(),
+                created_at: String::new(),
+            },
+            bindings: vec![],
+            routes: vec![],
+            crons: vec![],
+            queue_consumers: vec![],
+            durable_object_classes: vec![],
+            workflows: vec![],
+            tail_consumers: vec![],
+            streaming_tail_consumers: vec![],
+            observability: None,
+            quotas: WorkerQuotas::platform_default(),
+            preview: None,
+        }
+    }
+
+    fn desired(containers: Vec<ContainerDesired>) -> ComputeDesired {
+        ComputeDesired {
+            schema_version: 1,
+            cell_id: "cell".into(),
+            revision: 1,
+            tenants: vec![TenantDesired {
+                tenant_id: "tenant:alpha".into(),
+                workers: vec![worker(containers)],
+                flagship_apps: vec![],
+            }],
+            deletions: vec![],
+        }
+    }
+
+    #[test]
+    fn digest_extraction_unions_default_and_named_images() {
+        let desired = desired(vec![
+            ContainerDesired {
+                class_name: "A".into(),
+                scheduling_policy: ContainerSchedulingPolicy::Default,
+                image_name: Some(format!("registry.example/app@{}", digest('a'))),
+                named_images: vec![],
+            },
+            ContainerDesired {
+                class_name: "B".into(),
+                scheduling_policy: ContainerSchedulingPolicy::DurableObject,
+                image_name: None,
+                named_images: vec![ContainerNamedImageDesired {
+                    name: "img".into(),
+                    image: format!("registry.example/app@{}", digest('b')),
+                }],
+            },
+        ]);
+        let tenants = container_tenant_digests(&desired).unwrap();
+        let digests = &tenants["tenant:alpha"];
+        assert!(digests.contains(&digest('a')));
+        assert!(digests.contains(&digest('b')));
+    }
+
+    #[test]
+    fn reconcile_generates_descriptor_secret_and_deprovisions() {
+        let root = vrt_securefs::ShortRoot::new("vrt-cprov").unwrap();
+        let provisioner = ContainerProvisioner::new(root.path().join("d"), root.path().join("s"))
+            .with_platform_image(&format!("registry.example/sidecar@{}", digest('f')))
+            .unwrap()
+            .with_deprovision_grace(Duration::ZERO);
+        let with_container = desired(vec![ContainerDesired {
+            class_name: "A".into(),
+            scheduling_policy: ContainerSchedulingPolicy::Default,
+            image_name: Some(format!("registry.example/app@{}", digest('a'))),
+            named_images: vec![],
+        }]);
+        assert_eq!(
+            provisioner.reconcile(&with_container).unwrap(),
+            vec!["tenant:alpha".to_string()]
+        );
+        let encoded = vrt_securefs::segment_encode("tenant:alpha");
+        let descriptor_path = provisioner.descriptor_dir.join(format!("{encoded}.json"));
+        let secret_path = provisioner.secret_dir.join(&encoded);
+        assert!(descriptor_path.exists());
+        assert!(secret_path.exists());
+        let descriptor: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&descriptor_path).unwrap()).unwrap();
+        assert_eq!(descriptor["reaper"], false);
+        let digests: Vec<&str> = descriptor["imageDigests"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|value| value.as_str().unwrap())
+            .collect();
+        assert!(digests.contains(&digest('a').as_str()));
+        assert!(digests.contains(&digest('f').as_str()));
+        let secret = std::fs::read(&secret_path).unwrap();
+        assert_eq!(secret.len(), 64);
+        assert!(secret.iter().all(|b| b.is_ascii_hexdigit()));
+
+        let empty = desired(vec![]);
+        assert!(provisioner.reconcile(&empty).unwrap().is_empty());
+        assert!(!descriptor_path.exists());
+        assert!(!secret_path.exists());
+    }
+
+    #[test]
+    fn deprovision_waits_for_the_workerd_shutdown_grace() {
+        let root = vrt_securefs::ShortRoot::new("vrt-cprov-grace").unwrap();
+        let provisioner = ContainerProvisioner::new(root.path().join("d"), root.path().join("s"))
+            .with_deprovision_grace(Duration::from_millis(5));
+        let with_container = desired(vec![ContainerDesired {
+            class_name: "A".into(),
+            scheduling_policy: ContainerSchedulingPolicy::Default,
+            image_name: Some(format!("registry.example/app@{}", digest('a'))),
+            named_images: vec![],
+        }]);
+        provisioner.reconcile(&with_container).unwrap();
+        let encoded = vrt_securefs::segment_encode("tenant:alpha");
+        let descriptor_path = provisioner.descriptor_dir.join(format!("{encoded}.json"));
+        let secret_path = provisioner.secret_dir.join(&encoded);
+
+        let empty = desired(vec![]);
+        provisioner.reconcile(&empty).unwrap();
+        assert!(
+            descriptor_path.exists(),
+            "first stale scan only marks retirement"
+        );
+        assert!(secret_path.exists());
+        std::thread::sleep(Duration::from_millis(10));
+        provisioner.reconcile(&empty).unwrap();
+        assert!(!descriptor_path.exists());
+        assert!(!secret_path.exists());
+    }
+}

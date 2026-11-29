@@ -1,6 +1,6 @@
 # Container agent Docker API surface inventory
 
-Status: M1 complete locally; M2.2 render protocol implemented. User-facing wrangler deploys and agent lifecycle wiring remain pending.
+Status: M1 complete locally; M2.2 render protocol and the vrt-host descriptor/secret writer are implemented. User-facing wrangler deploys, supervisor deployment, truthful activity reporting, and end-to-end validation remain pending.
 
 Source of truth: the pinned workerd fork `vrt-20261125-31ed629`
 (upstream workerd `1.20261123.1` plus the fork's vrt patches), especially
@@ -783,10 +783,12 @@ the host Docker socket; the egress interceptor image must be digest-pinned; and
 session per tenant. A tenant declaring containers with missing or partial runtime
 configuration fails closed before a generation is written.
 
-Current boundary: this is render/control-plane wiring only. The host does not yet
-spawn per-tenant agents, signed activity identity is still pending, and the image
-build/pinning supply chain is a later M2/M4 item. `containers` therefore remains
-unsupported as a user-facing wrangler deploy key until those pieces land.
+Current boundary: render/control-plane wiring now includes the vrt-host writer
+for per-tenant descriptors and activity secrets (below), but vrt-host does not
+spawn the supervisor itself, truthful activity reporting is still pending, and
+the image build/pinning supply chain is a later M2/M4 item. `containers`
+therefore remains unsupported as a user-facing wrangler deploy key until those
+pieces land.
 
 ## M2.3 authenticated activity claims
 
@@ -867,9 +869,37 @@ requires the descriptor writer, secret writer, control reporter, and supervisor
 to share the runtime user or an explicitly provisioned equivalent; cross-user
 secret distribution is not yet implemented.
 
-The supervisor is only the lifecycle/provisioning primitive. vrt-host still
-must generate descriptors and secrets from signed tenant state, and the
-production activity reporter remains a separate open item.
+vrt-host is the writer side of this contract. On every verified, assignment-
+filtered snapshot convergence it extracts the tenant digest union from signed
+`workers[].containers` declarations, writes the tenant descriptor, and generates
+any missing per-tenant activity HMAC secret as 32 bytes of `/dev/urandom`
+entropy encoded as 64 lowercase hex characters in an owner-only `0600` file.
+Existing secrets are revalidated with the shared service-secret rules and never
+silently overwritten. Provisioning failure blocks snapshot adoption before
+rendering, because a container-enabled worker must never start without its
+enforcement authority.
+
+Removal is deliberately not immediate. A descriptor/secret that leaves the
+signed desired set is first marked stale and removed only after the host's
+workerd drain budget (`drainTimeoutMs + waitUntilGraceMs + killGraceMs + 5s`).
+This keeps the agent reachable while workerd generations drain and issue their
+own container cleanup; immediate removal would strand containers precisely when
+workerd was still responsible for deleting them. Reappearance in the signed set
+cancels retirement.
+
+The host currently emits `"reaper": false`. The independent inactivity reaper
+must not infer truth from unsigned or absent activity reports: doing so could
+stop containers while their Durable Object is still active. Lease-linked and
+inactivity reclamation therefore remain disabled in this platform wiring until
+a truthful activity/lease boundary is connected, even though the agent-side
+mechanisms are implemented and tested. Secret files are still provisioned now
+so the authenticated control channel can be activated without changing the
+distribution contract.
+
+vrt-host does not spawn `vrt-container-agent-supervisor`; deployment must run
+it as a co-located platform component with the same runtime user and the three
+dedicated directories. The production activity reporter remains a separate open
+item.
 
 Cell capability rollout is deliberately explicit: the cell controller has a
 `containers` ACK bit, defaulting false and enabled only after the per-tenant
@@ -879,6 +909,7 @@ declaration on a host without its data plane.
 
 ## Changelog
 
+- 2026-11-29: documented vrt-host descriptor/secret generation from verified assigned state, fail-closed snapshot adoption, drain-budgeted deprovisioning, and why platform wiring emits `reaper=false` until truthful activity reporting exists.
 - 2026-11-29: documented dynamic per-tenant agent provisioning: typed digest-authorizing descriptors, derived sockets/secrets/session, uid-isolation ownership handoff, digest/secret rekeying, fail-closed deprovisioning, and the remaining vrt-host descriptor generation boundary.
 - 2026-11-29: documented the explicit `containers` cell capability bit: default false, operator-enabled only after per-tenant agent provisioning, so container deploys fail closed on unprovisioned cells.
 - 2026-11-29: documented M2.3 authenticated activity claims: exact-body HMAC, typed tenant/worker/class/container identity, canonical container binding, bounded replay expiry, 0600 secret loading, and the remaining shim provisioning boundary.
