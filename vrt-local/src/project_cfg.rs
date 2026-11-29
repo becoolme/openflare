@@ -2668,6 +2668,100 @@ pub fn normalize_wrangler_config(cfg: &Value, file: &str) -> Result<Value, Proje
                     out.insert("queueConsumers".into(), Value::Array(consumers));
                 }
             }
+            "containers" => {
+                // Strict container subset: registry references must already be
+                // digest-pinned at pack time. Build contexts/vars, sizing,
+                // rollout and mutable operational semantics are meaningful CF
+                // intent but have no truthful runtime implementation yet, so
+                // they fail closed here rather than being silently dropped.
+                let entries = table_list(value, "containers")?;
+                let mut arr = Vec::new();
+                for (i, e) in entries.iter().enumerate() {
+                    let field = format!("containers[{i}]");
+                    for k in e.keys() {
+                        match k.as_str() {
+                            "class_name" | "scheduling_policy" | "image" | "images" => {}
+                            "name"
+                            | "instance_type"
+                            | "max_instances"
+                            | "image_build_context"
+                            | "image_vars"
+                            | "rollout"
+                            | "constraints"
+                            | "ssh" => {
+                                return Err(unsupported(
+                                    &format!("{field}.{k}"),
+                                    Some("container build/sizing/rollout is not implemented"),
+                                ));
+                            }
+                            _ => return Err(unsupported(&format!("{field}.{k}"), None)),
+                        }
+                    }
+                    let mut c = Map::new();
+                    c.insert(
+                        "className".into(),
+                        Value::from(req_str(
+                            e.get("class_name").unwrap_or(&Value::Null),
+                            &format!("{field}.class_name"),
+                        )?),
+                    );
+                    if let Some(policy) =
+                        opt_str(e.get("scheduling_policy"), &format!("{field}.scheduling_policy"))?
+                    {
+                        if policy != "default" && policy != "durable_object" {
+                            return Err(invalid(
+                                &format!("{field}.scheduling_policy"),
+                                "must be default or durable_object",
+                            ));
+                        }
+                        c.insert("schedulingPolicy".into(), Value::from(policy));
+                    }
+                    if let Some(image) = opt_str(e.get("image"), &format!("{field}.image"))? {
+                        c.insert("image".into(), Value::from(image));
+                    }
+                    if let Some(images) = e.get("images") {
+                        let table = images
+                            .as_object()
+                            .ok_or_else(|| invalid(&format!("{field}.images"), "must be a table"))?;
+                        let mut out_images = Map::new();
+                        for (name, raw) in table {
+                            let image_field = format!("{field}.images.{name}");
+                            let rec = raw
+                                .as_object()
+                                .ok_or_else(|| invalid(&image_field, "must be a table"))?;
+                            for key in rec.keys() {
+                                match key.as_str() {
+                                    "image" => {}
+                                    "dockerfile" | "build_context" | "build_vars" => {
+                                        return Err(unsupported(
+                                            &format!("{image_field}.{key}"),
+                                            Some("container build/pinning is not implemented"),
+                                        ));
+                                    }
+                                    _ => {
+                                        return Err(unsupported(
+                                            &format!("{image_field}.{key}"),
+                                            None,
+                                        ));
+                                    }
+                                }
+                            }
+                            out_images.insert(
+                                name.clone(),
+                                Value::from(req_str(
+                                    rec.get("image").unwrap_or(&Value::Null),
+                                    &format!("{image_field}.image"),
+                                )?),
+                            );
+                        }
+                        c.insert("images".into(), Value::Object(out_images));
+                    }
+                    arr.push(Value::Object(c));
+                }
+                if !arr.is_empty() {
+                    out.insert("containers".into(), Value::Array(arr));
+                }
+            }
             "durable_objects" => {
                 // P3c-1: `durable_objects.bindings[]` →
                 // `durableObjectBindings` (camelCase normalization; allowlist aligned with
@@ -3705,6 +3799,9 @@ fn wrangler_config_to_worker_toml(config: &Value) -> Result<WorkerToml, ProjectC
     if let Some(v) = obj.get("durableObjectMigrations") {
         wire.insert("durableObjectMigrations".into(), v.clone());
     }
+    if let Some(v) = obj.get("containers") {
+        wire.insert("containers".into(), v.clone());
+    }
     if let Some(v) = obj.get("workflows") {
         wire.insert("workflows".into(), v.clone());
     }
@@ -3736,6 +3833,7 @@ fn wrangler_config_to_worker_toml(config: &Value) -> Result<WorkerToml, ProjectC
         "streamingTailConsumers",
         "durableObjectBindings",
         "durableObjectMigrations",
+        "containers",
         "workflows",
         "tailConsumers",
         "quotas",
@@ -4142,6 +4240,61 @@ mod tests {
                     );
                 }
             }
+        }
+    }
+
+
+    #[test]
+    fn containers_normalize_to_strict_camel_case_shape() {
+        let cfg = serde_json::json!({
+            "name": "w",
+            "main": "index.mjs",
+            "compatibility_date": "2025-01-01",
+            "containers": [{
+                "class_name": "Counter",
+                "image": "registry.example/nginx@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+            }, {
+                "class_name": "Actor",
+                "scheduling_policy": "durable_object",
+                "images": {
+                    "web": {"image": "registry.example/web@sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}
+                }
+            }]
+        });
+        let out = normalize_wrangler_config(&cfg, "wrangler.toml").unwrap();
+        let containers = out["containers"].as_array().unwrap();
+        assert_eq!(containers[0]["className"], "Counter");
+        assert!(containers[0]["schedulingPolicy"].is_null());
+        assert_eq!(containers[1]["schedulingPolicy"], "durable_object");
+        assert_eq!(
+            containers[1]["images"]["web"],
+            "registry.example/web@sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+        );
+    }
+
+    #[test]
+    fn container_build_and_sizing_fields_fail_closed() {
+        for extra in [
+            serde_json::json!({"image_build_context": "."}),
+            serde_json::json!({"instance_type": "dev"}),
+            serde_json::json!({"max_instances": 2}),
+            serde_json::json!({"name": "app"}),
+        ] {
+            let mut container = serde_json::json!({
+                "class_name": "Counter",
+                "image": "registry.example/nginx@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+            });
+            container
+                .as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            let cfg = serde_json::json!({
+                "name": "w",
+                "main": "index.mjs",
+                "compatibility_date": "2025-01-01",
+                "containers": [container]
+            });
+            assert!(normalize_wrangler_config(&cfg, "wrangler.toml").is_err());
         }
     }
 
