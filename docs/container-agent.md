@@ -809,11 +809,17 @@ session per tenant. A tenant declaring containers with missing or partial runtim
 configuration fails closed before a generation is written.
 
 Current boundary: render/control-plane wiring now includes the vrt-host writer
-for per-tenant descriptors and activity secrets (below), but vrt-host does not
-spawn the supervisor itself, truthful activity reporting is still pending, and
-the image build/pinning supply chain is a later M2/M4 item. `containers`
-therefore remains unsupported as a user-facing wrangler deploy key until those
-pieces land.
+for per-tenant descriptors and activity secrets (below), and standalone
+`of deploy`/`of check` parse wrangler/native `[[containers]]` into the same
+signed-wire shape. That deploy path is deliberately narrow: only same-worker
+SQLite Durable Object classes with a same-worker binding, immutable
+digest-pinned registry references, `default` image declarations, and
+`durable_object` named-image declarations are accepted. Dockerfile sources,
+mutable tags, application names, instance sizing, max-instance policy,
+rollout/constraints/SSH, and unknown fields fail closed. vrt-host still does
+not spawn the supervisor itself, truthful activity reporting is still pending,
+and the image build/pinning supply chain is a later M2/M4 item, so this is a
+deploy-producer slice rather than a completed end-to-end containers feature.
 
 ## M2.3 authenticated activity claims
 
@@ -950,6 +956,7 @@ declaration on a host without its data plane.
 
 ## Changelog
 
+- 2026-11-29: documented the standalone strict `[[containers]]` deploy producer: wrangler/native parsing, digest-only images, same-worker SQLite DO/binding validation, rollback-preserving version state, check projection, and explicit fail-closed exclusions for build/sizing/rollout semantics.
 - 2026-11-29: documented standalone containers compose wiring: the image carries the supervisor, `of init --enable-containers` renders the host triple/image config, only the supervisor sees the real Docker socket, and lease watching consumes the dynamic holder file; runc is explicitly a local-development exception, with runsc still required for production.
 - 2026-11-29: documented decoupled lease/inactivity reclamation: lease-only mode needs no control secret, dynamic vrt-host holder identities are distributed through `<descriptorDir>/lease-holder` and re-read every sweep, and `reaper=false` now means only the inactivity backstop is disabled while lease enforcement remains independently deployable.
 - 2026-11-29: documented platform-digest-bound sidecar NET_ADMIN authorization: tenant digests cannot mimic the sidecar shape, named applications cannot adopt the platform interceptor image, unnamed workerd control helpers remain compatible, and Docker HTTP still requires deployment-level prevention of direct tenant socket access.

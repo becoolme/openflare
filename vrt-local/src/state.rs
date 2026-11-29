@@ -379,7 +379,7 @@ impl LocalState {
             tail_consumers: pkg.tail_consumers.clone(),
             observability: pkg.observability.clone(),
             durable_object_classes: pkg.durable_object_classes.clone(),
-            containers: Vec::new(),
+            containers: pkg.containers.clone(),
             workflows: pkg.workflows.clone(),
             tag: pkg.tag.clone(),
             created_at_unix_ms: chrono::Utc::now().timestamp_millis().max(0) as u64,
@@ -894,6 +894,16 @@ mod tests {
             max_concurrency: None,
         }];
         assert_ne!(base_id, LocalState::version_id(&queues), "queue consumers");
+
+        let mut containers = pkg();
+        containers.containers = vec![snapshot_protocol::compute_desired::ContainerDesired {
+            class_name: "Counter".into(),
+            scheduling_policy:
+                snapshot_protocol::compute_desired::ContainerSchedulingPolicy::Default,
+            image_name: Some(format!("registry.example/nginx@sha256:{}", "a".repeat(64))),
+            named_images: Vec::new(),
+        }];
+        assert_ne!(base_id, LocalState::version_id(&containers), "containers");
 
         // And identity is a pure function of the record (no clock).
         assert_eq!(base_id, LocalState::version_id(&pkg()));
