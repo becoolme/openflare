@@ -4055,8 +4055,16 @@ fn wrangler_config_to_worker_toml(config: &Value) -> Result<WorkerToml, ProjectC
             ));
         }
     }
-    serde_json::from_value::<WorkerToml>(Value::Object(wire))
-        .map_err(|e| invalid_code("VRT_CONFIG_INVALID", "config", &e.to_string()))
+    let mut meta = serde_json::from_value::<WorkerToml>(Value::Object(wire))
+        .map_err(|e| invalid_code("VRT_CONFIG_INVALID", "config", &e.to_string()))?;
+    if let Some(Value::Object(vars)) = obj.get("vars") {
+        for (key, value) in vars {
+            if !value.is_string() {
+                meta.json_vars.insert(key.clone(), value.clone());
+            }
+        }
+    }
+    Ok(meta)
 }
 
 #[cfg(test)]
@@ -4335,6 +4343,8 @@ mod tests {
         );
         assert_eq!(meta.main_module, "m.js");
         assert_eq!(meta.vars.get("N").map(String::as_str), Some("42"));
+        assert_eq!(meta.json_vars.get("N"), Some(&serde_json::json!(42)));
+        assert!(!meta.json_vars.contains_key("A"));
     }
 
     #[test]
@@ -5245,6 +5255,17 @@ console.log("after the payload");
         assert!(load_worker_meta(dir.path()).is_err());
         // Not an array of tables.
         let dir = wrangler_loader_body("worker_loaders=\"L\"\n");
+        assert!(load_worker_meta(dir.path()).is_err());
+    }
+
+    #[test]
+    fn native_vrt_toml_cannot_author_control_plane_json_vars() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(
+            dir.path().join("vrt.toml"),
+            "name=\"w\"\nmainModule=\"m.js\"\ncompatibilityDate=\"2025-01-01\"\njsonVars={N=42}\n",
+        )
+        .unwrap();
         assert!(load_worker_meta(dir.path()).is_err());
     }
 

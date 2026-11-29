@@ -2936,9 +2936,21 @@ async fn cmd_deploy_plane(
     modules.sort_by(|a, b| a["name"].as_str().cmp(&b["name"].as_str()));
 
     let mut vars = serde_json::Map::new();
+    let typed_vars = meta.get("jsonVars").and_then(|v| v.as_object());
     if let Some(obj) = meta.get("vars").and_then(|v| v.as_object()) {
         for (k, v) in obj {
-            vars.insert(k.clone(), v.clone());
+            let value = typed_vars
+                .and_then(|typed| typed.get(k))
+                .cloned()
+                .unwrap_or_else(|| v.clone());
+            if !value.is_string() {
+                let encoded = serde_json::to_vec(&value)
+                    .map_err(|_| format!("vars.{k} cannot be encoded as JSON"))?;
+                if encoded.len() > 16 * 1024 {
+                    return Err(format!("vars.{k} exceeds the plane 16 KiB JSON binding limit"));
+                }
+            }
+            vars.insert(k.clone(), value);
         }
     }
     for (k, v) in &overrides.vars {
@@ -3108,12 +3120,7 @@ async fn cmd_deploy_plane(
                             )
                         })
                     });
-                unsupported_binding
-                    || version
-                        .get("jsonVars")
-                        .and_then(|v| v.as_object())
-                        .is_some_and(|o| !o.is_empty())
-                    || version.get("cache").is_some_and(|v| !v.is_null())
+                unsupported_binding || version.get("cache").is_some_and(|v| !v.is_null())
             });
             if rich_active_version {
                 return Err(

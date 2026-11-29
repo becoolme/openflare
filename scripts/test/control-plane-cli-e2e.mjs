@@ -342,7 +342,18 @@ const server = http.createServer((req, res) => {
       }
       if (tail[0] === 'deploy-source' && req.method === 'POST') {
         deployBodies.push(b)
-        const v = { versionId: b.versionId, bundleSha256: 'e2e-digest', status: 'ACTIVE' }
+        const jsonVars = {}
+        for (const [key, value] of Object.entries(b.vars ?? {})) {
+          if (typeof value !== 'string') jsonVars[key] = value
+        }
+        const v = {
+          versionId: b.versionId,
+          bundleSha256: 'e2e-digest',
+          status: 'ACTIVE',
+          bindings: b.bindings ?? [],
+          jsonVars: Object.keys(jsonVars).length > 0 ? jsonVars : null,
+          cache: null,
+        }
         if (!w.versions.some((x) => x.versionId === v.versionId)) w.versions.unshift(v)
         w.activeVersionId = v.versionId
         return json(res, 200, { version: v, bundleDigest: 'e2e-digest', activated: true, revision: ++revision })
@@ -415,6 +426,24 @@ try {
   writeFileSync(join(tmp, 'assetsw', 'public', 'index.html'), '<h1>asset</h1>\n')
   writeFileSync(join(tmp, 'assetsw', 'public', 'app.js'), 'console.log("asset")\n')
   writeFileSync(join(tmp, 'assetsw', 'vrt.toml'), 'name="assets-worker"\nmainModule="main.js"\ncompatibilityDate="2024-09-25"\n\n[assets]\ndir="public"\nbinding="ASSETS"\nassetsFirst=true\nrunWorkerFirst=["/api/*","!/assets/*"]\nhtmlHandling="none"\nnotFoundHandling="404-page"\n')
+  mkdirSync(join(tmp, 'typedvars'))
+  writeFileSync(join(tmp, 'typedvars', 'main.js'), 'export default {}\n')
+  writeFileSync(join(tmp, 'typedvars', 'wrangler.json'), JSON.stringify({
+    name: 'typed-vars',
+    main: 'main.js',
+    compatibility_date: '2024-09-25',
+    no_bundle: true,
+    vars: { STR: 'x', NUM: 42, OBJ: { nested: true }, ARR: [1, 'x'], NIL: null },
+  }))
+  mkdirSync(join(tmp, 'typedvars-bad'))
+  writeFileSync(join(tmp, 'typedvars-bad', 'main.js'), 'export default {}\n')
+  writeFileSync(join(tmp, 'typedvars-bad', 'wrangler.json'), JSON.stringify({
+    name: 'typed-vars-bad',
+    main: 'main.js',
+    compatibility_date: '2024-09-25',
+    no_bundle: true,
+    vars: { TOO_BIG: { payload: 'x'.repeat(17 * 1024) } },
+  }))
   mkdirSync(join(tmp, 'qc-bad'))
   writeFileSync(join(tmp, 'qc-bad', 'main.js'), 'export default {}\n')
   mkdirSync(join(tmp, 'missing'))
@@ -644,6 +673,12 @@ try {
     { name: 'SVC', type: 'SERVICE', resourceId: 'e2e:tail-target' },
     { name: 'UNSAFE', type: 'UNSAFE_EVAL', resourceId: 'unsafe-eval' },
   ])
+  await run(['deploy', '--profile', 'e2e', join(tmp, 'typedvars')])
+  assert.deepEqual(deployBodies.at(-1).vars, { STR: 'x', NUM: 42, OBJ: { nested: true }, ARR: [1, 'x'], NIL: null })
+  await run(['deploy', '--profile', 'e2e', '--var', 'NUM:override', join(tmp, 'typedvars')])
+  assert.deepEqual(deployBodies.at(-1).vars, { STR: 'x', NUM: 'override', OBJ: { nested: true }, ARR: [1, 'x'], NIL: null })
+  assert.match(await runErr(['deploy', '--profile', 'e2e', join(tmp, 'typedvars-bad')]), /exceeds the plane 16 KiB JSON binding limit/)
+  assert.equal(workers.has('e2e:typed-vars-bad'), false)
   writeFileSync(join(tmp, 'qc-bad', 'vrt.toml'), 'name="qc-bad-worker"\nmainModule="main.js"\ncompatibilityDate="2024-09-25"\n\n[[queueConsumers]]\nqueue="cli-queue"\ndeadLetterQueue="cli-queue"\n')
   assert.match(await runErr(['deploy', '--profile', 'e2e', join(tmp, 'qc-bad')]), /deadLetterQueue must differ/)
   assert.equal(workers.has('e2e:qc-bad-worker'), false)
