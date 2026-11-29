@@ -2887,16 +2887,12 @@ async fn cmd_deploy_plane(
         println!("{}", serde_json::to_string_pretty(&s).unwrap_or_default());
         return Ok(());
     }
-    if g.pending_assets.is_some() {
-        return Err("control-plane asset deploy is not implemented yet".into());
-    }
     let meta = serde_json::to_value(&g.meta).map_err(|e| e.to_string())?;
     for (field, label) in [
         ("hostnames", "custom hostnames"),
         ("durableObjectBindings", "durable object bindings"),
         ("durableObjectMigrations", "durable object migrations"),
         ("workflows", "workflows"),
-        ("assets", "assets"),
     ] {
         if meta.get(field).is_some_and(vrt_local::plane::non_empty_config) {
             return Err(format!(
@@ -2966,7 +2962,7 @@ async fn cmd_deploy_plane(
         .and_then(|v| v.as_str())
         .ok_or("mainModule missing after config normalization")?;
     let client = vrt_local::plane::PlaneClient::new(profile)?;
-    let bindings = vrt_local::plane::translate_plane_bindings(
+    let mut bindings = vrt_local::plane::translate_plane_bindings(
         &client,
         cell,
         team,
@@ -3002,6 +2998,52 @@ async fn cmd_deploy_plane(
         .cloned()
         .unwrap_or(serde_json::Value::Null);
     vrt_local::plane::validate_plane_quotas(&quotas)?;
+    let assets_config = vrt_local::plane::plane_assets_config(meta.get("assets"))?;
+    if let Some(pending) = &g.pending_assets {
+        vrt_local::plane::validate_plane_assets_payload(pending)?;
+    }
+    if let Some(assets) = &assets_config {
+        let pending = g
+            .pending_assets
+            .as_ref()
+            .ok_or("internal error: assets config without scanned asset content")?;
+        if bindings.iter().any(|b| {
+            b.get("name").and_then(|v| v.as_str()) == Some(assets.binding.as_str())
+        }) {
+            return Err(format!("binding name '{}' is declared more than once", assets.binding));
+        }
+        if bindings.len() >= 64 {
+            return Err("control-plane deploy accepts at most 64 resource bindings".into());
+        }
+        bindings.push(serde_json::json!({
+            "name": assets.binding,
+            "type": "ASSETS",
+            "resourceId": pending.manifest_digest,
+        }));
+    }
+    {
+        let mut env_names = std::collections::BTreeSet::new();
+        for key in vars.keys() {
+            env_names.insert(key.clone());
+        }
+        for key in secret_uploads.keys().chain(required_secret_keys.iter()) {
+            env_names.insert(key.clone());
+        }
+        if let Some(version_metadata) = &version_metadata {
+            if !env_names.insert(version_metadata.clone()) {
+                return Err("versionMetadata binding conflicts with another env binding".into());
+            }
+        }
+        for binding in &bindings {
+            let name = binding
+                .get("name")
+                .and_then(|v| v.as_str())
+                .ok_or("internal error: binding without name")?;
+            if !env_names.insert(name.to_string()) {
+                return Err(format!("binding name '{name}' conflicts with another env binding"));
+            }
+        }
+    }
     let mut body = serde_json::json!({
         "versionId": fresh_version_id()?,
         "mainModule": main_module,
@@ -3020,6 +3062,14 @@ async fn cmd_deploy_plane(
     });
     if !quotas.is_null() {
         body["quotas"] = quotas;
+    }
+    if let Some(assets) = &assets_config {
+        if let Some(routing) = assets.routing {
+            body["assetsRouting"] = serde_json::json!(routing);
+        }
+        if !assets.run_worker_first.is_empty() {
+            body["assetsRunWorkerFirst"] = serde_json::json!(assets.run_worker_first);
+        }
     }
     // deploy-source treats an absent `vars` key as "inherit current rows".
     // Use that safer behavior for a worker whose config declares no vars;
@@ -3054,21 +3104,16 @@ async fn cmd_deploy_plane(
                         bindings.iter().any(|binding| {
                             !matches!(
                                 binding.get("type").and_then(|v| v.as_str()),
-                                Some("KV") | Some("R2") | Some("D1") | Some("QUEUE")
+                                Some("KV") | Some("R2") | Some("D1") | Some("QUEUE") | Some("SERVICE") | Some("ASSETS")
                             )
                         })
                     });
                 unsupported_binding
                     || version
-                        .get("assetsRunWorkerFirst")
-                        .and_then(|v| v.as_array())
-                        .is_some_and(|a| !a.is_empty())
-                    || version
                         .get("jsonVars")
                         .and_then(|v| v.as_object())
                         .is_some_and(|o| !o.is_empty())
                     || version.get("cache").is_some_and(|v| !v.is_null())
-                    || version.get("assetsRouting").is_some_and(|v| !v.is_null())
             });
             if rich_active_version {
                 return Err(
@@ -3113,6 +3158,41 @@ async fn cmd_deploy_plane(
             }),
         )
         .await?;
+    let asset_object_count = g.pending_assets.as_ref().map(|pending| {
+        pending
+            .objects
+            .iter()
+            .map(|(digest, _)| digest)
+            .collect::<std::collections::BTreeSet<_>>()
+            .len()
+    });
+    if let Some(pending) = &g.pending_assets {
+        let mut objects = std::collections::BTreeMap::new();
+        for (digest, bytes) in &pending.objects {
+            objects.insert(digest.clone(), bytes);
+        }
+        for (digest, bytes) in objects {
+            client
+                .put_bytes(
+                    &format!(
+                        "/api/v1/cells/{cell}/teams/{team}/assets/objects/{digest}"
+                    ),
+                    bytes,
+                    "application/octet-stream",
+                )
+                .await?;
+        }
+        client
+            .put_bytes(
+                &format!(
+                    "/api/v1/cells/{cell}/teams/{team}/assets/manifests/{}",
+                    pending.manifest_digest
+                ),
+                &pending.manifest_bytes,
+                "application/json",
+            )
+            .await?;
+    }
     if !secret_uploads.is_empty() {
         let secret_base = format!(
             "/api/v1/cells/{cell}/teams/{team}/workers/{name}/secrets"
@@ -3144,6 +3224,8 @@ async fn cmd_deploy_plane(
             "activated": deployed.get("activated"),
             "revision": deployed.get("revision"),
             "secretsUploaded": secret_uploads.len(),
+            "assetManifest": g.pending_assets.as_ref().map(|p| p.manifest_digest.clone()),
+            "assetObjects": asset_object_count,
         }))
         .unwrap_or_default()
     );
