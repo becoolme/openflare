@@ -313,6 +313,29 @@ impl PlaneClient {
         self.request(reqwest::Method::PUT, path, Some(body)).await
     }
 
+    pub async fn put_bytes(
+        &self,
+        path: &str,
+        bytes: &[u8],
+        content_type: &str,
+    ) -> Result<serde_json::Value, String> {
+        if !path.starts_with("/api/v1/") {
+            return Err("internal error: plane client path must stay under /api/v1/".into());
+        }
+        let url = format!("{}{path}", self.base);
+        let res = self
+            .http
+            .request(reqwest::Method::PUT, &url)
+            .bearer_auth(&self.token)
+            .header("accept", "application/json")
+            .header(reqwest::header::CONTENT_TYPE, content_type)
+            .body(bytes.to_vec())
+            .send()
+            .await
+            .map_err(|e| format!("plane request failed: {e}"))?;
+        parse_plane_response(res).await
+    }
+
     pub async fn delete(&self, path: &str) -> Result<serde_json::Value, String> {
         self.request(reqwest::Method::DELETE, path, None).await
     }
@@ -339,32 +362,35 @@ impl PlaneClient {
             .send()
             .await
             .map_err(|e| format!("plane request failed: {e}"))?;
-        let status = res.status();
-        let text = res
-            .text()
-            .await
-            .map_err(|e| format!("read plane response: {e}"))?;
-        let json: serde_json::Value =
-            serde_json::from_str(&text).unwrap_or(serde_json::Value::Null);
-        if status.is_success() {
-            return Ok(json.get("data").cloned().unwrap_or(json));
-        }
-        let code = json
-            .get("error")
-            .and_then(|e| e.get("code"))
-            .and_then(|v| v.as_str());
-        let message = json
-            .get("error")
-            .and_then(|e| e.get("message"))
-            .and_then(|v| v.as_str())
-            .unwrap_or(if text.is_empty() {
-                "empty error response"
-            } else {
-                text.as_str()
-            });
-        let suffix = code.map(|c| format!(" [{c}]")).unwrap_or_default();
-        Err(format!("plane API HTTP {status}{suffix}: {message}"))
+        parse_plane_response(res).await
     }
+}
+
+async fn parse_plane_response(res: reqwest::Response) -> Result<serde_json::Value, String> {
+    let status = res.status();
+    let text = res
+        .text()
+        .await
+        .map_err(|e| format!("read plane response: {e}"))?;
+    let json: serde_json::Value = serde_json::from_str(&text).unwrap_or(serde_json::Value::Null);
+    if status.is_success() {
+        return Ok(json.get("data").cloned().unwrap_or(json));
+    }
+    let code = json
+        .get("error")
+        .and_then(|e| e.get("code"))
+        .and_then(|v| v.as_str());
+    let message = json
+        .get("error")
+        .and_then(|e| e.get("message"))
+        .and_then(|v| v.as_str())
+        .unwrap_or(if text.is_empty() {
+            "empty error response"
+        } else {
+            text.as_str()
+        });
+    let suffix = code.map(|c| format!(" [{c}]")).unwrap_or_default();
+    Err(format!("plane API HTTP {status}{suffix}: {message}"))
 }
 
 pub fn id_segment(raw: &str) -> Result<String, String> {
@@ -502,6 +528,301 @@ pub fn validate_binding_name(name: &str) -> Result<(), String> {
             "binding name '{name}' must be a valid env identifier"
         ))
     }
+}
+
+#[derive(Debug)]
+pub struct PlaneAssetsConfig {
+    pub binding: String,
+    pub routing: Option<&'static str>,
+    pub run_worker_first: Vec<String>,
+}
+
+/// Translate the normalized top-level `[assets]` declaration into the plane's
+/// version-scoped routing fields. `basePath` is intentionally rejected because
+/// the current plane version schema cannot carry it; accepting it would change
+/// request routing silently.
+pub fn plane_assets_config(
+    value: Option<&serde_json::Value>,
+) -> Result<Option<PlaneAssetsConfig>, String> {
+    let Some(value) = value else { return Ok(None) };
+    if value.is_null() {
+        return Ok(None);
+    }
+    let object = value.as_object().ok_or("assets must be an object")?;
+    for key in object.keys() {
+        if !matches!(
+            key.as_str(),
+            "dir"
+                | "binding"
+                | "htmlHandling"
+                | "notFoundHandling"
+                | "assetsFirst"
+                | "runWorkerFirst"
+                | "basePath"
+        ) {
+            return Err(format!("assets has unknown field '{key}'"));
+        }
+    }
+    if !object
+        .get("dir")
+        .and_then(|v| v.as_str())
+        .is_some_and(|v| !v.is_empty())
+    {
+        return Err("assets.dir must be a non-empty string".into());
+    }
+    let binding = object
+        .get("binding")
+        .and_then(|v| v.as_str())
+        .ok_or("assets.binding must be a binding-name string")?;
+    validate_binding_name(binding)?;
+    for (key, allowed) in [
+        (
+            "htmlHandling",
+            [
+                "auto-trailing-slash",
+                "force-trailing-slash",
+                "drop-trailing-slash",
+                "none",
+            ]
+            .as_slice(),
+        ),
+        (
+            "notFoundHandling",
+            ["none", "404-page", "single-page-application"].as_slice(),
+        ),
+    ] {
+        match object.get(key) {
+            None | Some(serde_json::Value::Null) => {}
+            Some(serde_json::Value::String(value)) if allowed.contains(&value.as_str()) => {}
+            _ => return Err(format!("assets.{key} is invalid")),
+        }
+    }
+    match object.get("basePath") {
+        None | Some(serde_json::Value::Null) => {}
+        Some(serde_json::Value::String(base)) if base == "/" => {}
+        _ => {
+            return Err("control-plane deploy does not support assets.basePath yet; refusing to change asset routing silently".into())
+        }
+    }
+    let assets_first = object
+        .get("assetsFirst")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let mut routing = assets_first.then_some("ASSETS_FIRST");
+    let mut rules = Vec::new();
+    match object.get("runWorkerFirst") {
+        None | Some(serde_json::Value::Null) | Some(serde_json::Value::Bool(false)) => {}
+        Some(serde_json::Value::Bool(true)) => {
+            if !assets_first {
+                return Err("assets.runWorkerFirst requires assetsFirst = true".into());
+            }
+            routing = Some("WORKER_FIRST");
+        }
+        Some(serde_json::Value::Array(values)) => {
+            if !assets_first {
+                return Err("assets.runWorkerFirst requires assetsFirst = true".into());
+            }
+            for value in values {
+                let rule = value
+                    .as_str()
+                    .ok_or("assets.runWorkerFirst rules must be strings")?;
+                rules.push(rule.to_string());
+            }
+            if !snapshot_protocol::compute_desired::valid_run_worker_first_rules(&rules) {
+                return Err("assets.runWorkerFirst rules are invalid".into());
+            }
+        }
+        _ => return Err("assets.runWorkerFirst must be a boolean or string array".into()),
+    }
+    Ok(Some(PlaneAssetsConfig {
+        binding: binding.to_string(),
+        routing,
+        run_worker_first: rules,
+    }))
+}
+
+fn decode_plane_asset_path(value: &str) -> Option<String> {
+    let input = value.as_bytes();
+    let mut out = Vec::with_capacity(input.len());
+    let mut i = 0;
+    while i < input.len() {
+        if input[i] != b'%' {
+            out.push(input[i]);
+            i += 1;
+            continue;
+        }
+        if i + 2 >= input.len() {
+            return None;
+        }
+        let digits = &input[i + 1..i + 3];
+        if !digits.iter().all(|b| b.is_ascii_hexdigit()) {
+            return None;
+        }
+        let hex = std::str::from_utf8(digits).ok()?;
+        out.push(u8::from_str_radix(hex, 16).ok()?);
+        i += 3;
+    }
+    String::from_utf8(out).ok()
+}
+
+/// Mirror the plane's manifest path validation. This is stricter than the
+/// local scan in one important way: the plane validates the
+/// `decodeURIComponent` form, so a literal filename such as `%2e%2e` must be
+/// rejected before upload rather than after all objects are written.
+fn valid_plane_asset_path(value: &str) -> bool {
+    if value.is_empty() || value.encode_utf16().count() > 2048 || !value.starts_with('/') {
+        return false;
+    }
+    let Some(decoded) = decode_plane_asset_path(value) else {
+        return false;
+    };
+    if decoded.contains('\\') || decoded.as_bytes().contains(&0) {
+        return false;
+    }
+    let segments: Vec<&str> = decoded.split('/').collect();
+    segments.first() == Some(&"")
+        && segments[1..]
+            .iter()
+            .all(|segment| !segment.is_empty() && *segment != "." && *segment != "..")
+}
+
+/// Enforce the plane asset ingress limits before uploading. Standalone asset
+/// limits are intentionally broader; the control plane currently accepts at
+/// most 8 MiB per object, 8192 files per manifest, and a 1 MiB manifest body.
+pub fn validate_plane_assets_payload(
+    pending: &crate::worker_pkg::PendingAssets,
+) -> Result<(), String> {
+    const OBJECT_MAX: u64 = 8 * 1024 * 1024;
+    const FILES_MAX: usize = 8192;
+    const MANIFEST_MAX: usize = 1024 * 1024;
+    const TOTAL_MAX: u64 = 512 * 1024 * 1024;
+    if pending.manifest_bytes.len() > MANIFEST_MAX {
+        return Err("asset manifest exceeds the plane 1 MiB ingress limit".into());
+    }
+    use sha2::Digest;
+    if hex::encode(sha2::Sha256::digest(&pending.manifest_bytes)) != pending.manifest_digest {
+        return Err("internal error: asset manifest digest does not match its bytes".into());
+    }
+    let manifest: serde_json::Value = serde_json::from_slice(&pending.manifest_bytes)
+        .map_err(|_| "asset manifest is not valid JSON")?;
+    let object = manifest
+        .as_object()
+        .ok_or("asset manifest must be an object")?;
+    for key in object.keys() {
+        if !matches!(
+            key.as_str(),
+            "schemaVersion" | "htmlHandling" | "notFoundHandling" | "files"
+        ) {
+            return Err(format!("asset manifest has unknown field '{key}'"));
+        }
+    }
+    if object.get("schemaVersion") != Some(&serde_json::json!(1)) {
+        return Err("asset manifest schemaVersion must be 1".into());
+    }
+    for (key, allowed) in [
+        (
+            "htmlHandling",
+            [
+                "auto-trailing-slash",
+                "force-trailing-slash",
+                "drop-trailing-slash",
+                "none",
+            ]
+            .as_slice(),
+        ),
+        (
+            "notFoundHandling",
+            ["none", "404-page", "single-page-application"].as_slice(),
+        ),
+    ] {
+        match object.get(key) {
+            None => {}
+            Some(serde_json::Value::String(value)) if allowed.contains(&value.as_str()) => {}
+            _ => return Err(format!("asset manifest {key} is invalid")),
+        }
+    }
+    let files = object
+        .get("files")
+        .and_then(|v| v.as_array())
+        .ok_or("asset manifest has no files array")?;
+    if files.len() > FILES_MAX {
+        return Err(format!(
+            "asset manifest exceeds the plane {FILES_MAX}-file limit"
+        ));
+    }
+    let mut total = 0_u64;
+    let mut referenced = std::collections::BTreeSet::new();
+    for file in files {
+        let file = file
+            .as_object()
+            .ok_or("asset manifest file must be an object")?;
+        for key in file.keys() {
+            if !matches!(key.as_str(), "path" | "sha256" | "size" | "mime") {
+                return Err(format!("asset manifest file has unknown field '{key}'"));
+            }
+        }
+        let path = file
+            .get("path")
+            .and_then(|v| v.as_str())
+            .ok_or("asset manifest file has an invalid path")?;
+        if !valid_plane_asset_path(path) {
+            return Err(format!("asset path '{path}' is invalid for the plane"));
+        }
+        let digest = file
+            .get("sha256")
+            .and_then(|v| v.as_str())
+            .ok_or("asset manifest file has an invalid digest")?;
+        if digest.len() != 64
+            || !digest
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        {
+            return Err("asset manifest file digest must be lowercase sha256 hex".into());
+        }
+        let size = file
+            .get("size")
+            .and_then(|v| v.as_u64())
+            .ok_or("asset manifest file has an invalid size")?;
+        if size > OBJECT_MAX {
+            return Err("asset file exceeds the plane 8 MiB object limit".into());
+        }
+        let mime = file
+            .get("mime")
+            .and_then(|v| v.as_str())
+            .ok_or("asset manifest file has an invalid MIME type")?;
+        if mime.is_empty() || mime.len() > 128 || !mime.bytes().all(|b| (0x20..=0x7e).contains(&b))
+        {
+            return Err("asset manifest file MIME type is invalid for the plane".into());
+        }
+        total = total
+            .checked_add(size)
+            .ok_or("asset manifest size overflow")?;
+        referenced.insert(digest.to_string());
+    }
+    if total > TOTAL_MAX {
+        return Err("assets exceed the plane 512 MiB team quota".into());
+    }
+    let mut shipped = std::collections::BTreeSet::new();
+    for (digest, bytes) in &pending.objects {
+        if digest.len() != 64
+            || !digest
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        {
+            return Err("asset object digest must be lowercase sha256 hex".into());
+        }
+        if bytes.len() as u64 > OBJECT_MAX {
+            return Err("asset object exceeds the plane 8 MiB object limit".into());
+        }
+        if hex::encode(sha2::Sha256::digest(bytes)) != *digest {
+            return Err("internal error: asset object digest does not match its bytes".into());
+        }
+        shipped.insert(digest.clone());
+    }
+    if referenced != shipped {
+        return Err("internal error: asset objects do not exactly match the manifest".into());
+    }
+    Ok(())
 }
 
 /// Validate normalized quotas before submitting them to the plane. The shape
@@ -822,9 +1143,8 @@ pub async fn translate_plane_bindings(
                 ));
             }
             let canonical = vrt_config::canonical::canonical_bytes(props);
-            binding["props"] = serde_json::json!(
-                String::from_utf8(canonical).map_err(|_| "service props canonical JSON is not UTF-8")?
-            );
+            binding["props"] = serde_json::json!(String::from_utf8(canonical)
+                .map_err(|_| "service props canonical JSON is not UTF-8")?);
         }
         push(binding)?;
     }
@@ -1434,5 +1754,114 @@ mod tests {
         assert!(validate_hostname_input("bad/host").is_err());
         assert!(validate_hostname_input("bad host").is_err());
         assert!(validate_hostname_input("").is_err());
+    }
+
+    fn assets_value(run_worker_first: serde_json::Value, assets_first: bool) -> serde_json::Value {
+        serde_json::json!({
+            "dir": "public",
+            "binding": "ASSETS",
+            "assetsFirst": assets_first,
+            "runWorkerFirst": run_worker_first,
+        })
+    }
+
+    #[test]
+    fn plane_assets_config_maps_routing_modes() {
+        let default = plane_assets_config(Some(&assets_value(serde_json::Value::Null, false)))
+            .unwrap()
+            .unwrap();
+        assert_eq!(default.routing, None);
+        assert!(default.run_worker_first.is_empty());
+
+        let assets_first = plane_assets_config(Some(&assets_value(serde_json::Value::Null, true)))
+            .unwrap()
+            .unwrap();
+        assert_eq!(assets_first.routing, Some("ASSETS_FIRST"));
+
+        let worker_first = plane_assets_config(Some(&assets_value(serde_json::json!(true), true)))
+            .unwrap()
+            .unwrap();
+        assert_eq!(worker_first.routing, Some("WORKER_FIRST"));
+
+        let rules = plane_assets_config(Some(&assets_value(
+            serde_json::json!(["/api/*", "!/api/static/*"]),
+            true,
+        )))
+        .unwrap()
+        .unwrap();
+        assert_eq!(rules.routing, Some("ASSETS_FIRST"));
+        assert_eq!(rules.run_worker_first, vec!["/api/*", "!/api/static/*"]);
+
+        let explicit_false =
+            plane_assets_config(Some(&assets_value(serde_json::json!(false), true)))
+                .unwrap()
+                .unwrap();
+        assert_eq!(explicit_false.routing, Some("ASSETS_FIRST"));
+    }
+
+    #[test]
+    fn plane_assets_config_rejects_unsupported_or_invalid_shapes() {
+        let base = assets_value(serde_json::Value::Null, true);
+        let mut base_path = base.clone();
+        base_path["basePath"] = serde_json::json!("/blog/");
+        assert!(plane_assets_config(Some(&base_path))
+            .unwrap_err()
+            .contains("basePath"));
+
+        let mut root_base = base.clone();
+        root_base["basePath"] = serde_json::json!("/");
+        assert!(plane_assets_config(Some(&root_base)).is_ok());
+
+        assert!(
+            plane_assets_config(Some(&assets_value(serde_json::json!(true), false)))
+                .unwrap_err()
+                .contains("requires assetsFirst")
+        );
+        assert!(
+            plane_assets_config(Some(&assets_value(serde_json::json!([]), true)))
+                .unwrap_err()
+                .contains("rules are invalid")
+        );
+        assert!(plane_assets_config(Some(&assets_value(
+            serde_json::json!(["!/only-negative"]),
+            true,
+        )))
+        .unwrap_err()
+        .contains("rules are invalid"));
+    }
+
+    #[test]
+    fn plane_asset_path_validation_matches_decoded_plane_rules() {
+        assert!(valid_plane_asset_path("/index.html"));
+        assert!(valid_plane_asset_path("/dir/file%20name.txt"));
+        assert!(!valid_plane_asset_path("/%2e%2e/secret"));
+        assert!(!valid_plane_asset_path("/bad%+1x"));
+        assert!(!valid_plane_asset_path("/bad%"));
+        assert!(!valid_plane_asset_path("relative"));
+    }
+
+    #[test]
+    fn plane_assets_payload_enforces_plane_limits() {
+        use sha2::Digest;
+        let object_digest = "a".repeat(64);
+        let manifest = serde_json::json!({
+            "schemaVersion": 1,
+            "files": [{
+                "path": "/big.bin",
+                "sha256": object_digest,
+                "size": (8 * 1024 * 1024 + 1),
+                "mime": "application/octet-stream"
+            }]
+        });
+        let manifest_bytes = serde_json::to_vec(&manifest).unwrap();
+        let manifest_digest = hex::encode(sha2::Sha256::digest(&manifest_bytes));
+        let pending = crate::worker_pkg::PendingAssets {
+            manifest_bytes,
+            manifest_digest,
+            objects: vec![("a".repeat(64), vec![0; 8])],
+        };
+        assert!(validate_plane_assets_payload(&pending)
+            .unwrap_err()
+            .contains("8 MiB"));
     }
 }
