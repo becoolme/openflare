@@ -21,10 +21,12 @@ pub struct PolicyConfig {
     pub memory_bytes: u64,
     /// Maximum create JSON body accepted for inspection.
     pub max_create_body_bytes: usize,
-    /// Transitional M1 compatibility: permit NET_ADMIN only on a shape that
-    /// matches workerd's proxy-everything sidecar. M2 authenticated identity
-    /// must replace this shape heuristic.
-    pub allow_sidecar_net_admin: bool,
+    /// Exact digests of platform-owned egress-interceptor images. NET_ADMIN is
+    /// never authorized by request shape alone: the create must also use one of
+    /// these digests. Tenant image authority and platform sidecar authority
+    /// therefore remain distinct even though both are admitted at the Docker
+    /// create boundary.
+    pub platform_sidecar_image_digests: BTreeSet<String>,
 }
 
 impl PolicyConfig {
@@ -40,8 +42,16 @@ impl PolicyConfig {
             nano_cpus,
             memory_bytes,
             max_create_body_bytes: 1024 * 1024,
-            allow_sidecar_net_admin: true,
+            platform_sidecar_image_digests: BTreeSet::new(),
         }
+    }
+
+    /// Bind NET_ADMIN authorization to the platform-owned sidecar image set.
+    /// The digests must also be present in the create allowlist (normally by
+    /// the supervisor unioning tenant and platform digests).
+    pub fn with_platform_sidecar_digests(mut self, digests: BTreeSet<String>) -> Self {
+        self.platform_sidecar_image_digests = digests;
+        self
     }
 
     pub fn validate(&self) -> Result<(), PolicyError> {
@@ -64,6 +74,18 @@ impl PolicyConfig {
             return Err(PolicyError::invalid_config(
                 "resource clamps must be greater than zero",
             ));
+        }
+        for digest in &self.platform_sidecar_image_digests {
+            if !valid_sha256_digest(digest) {
+                return Err(PolicyError::invalid_config(
+                    "platform sidecar digests must be sha256:<64 lowercase hex>",
+                ));
+            }
+            if !self.allowed_image_digests.contains(digest) {
+                return Err(PolicyError::invalid_config(
+                    "platform sidecar digests must be in the create allowlist",
+                ));
+            }
         }
         if self.max_create_body_bytes == 0 {
             return Err(PolicyError::invalid_config(
@@ -110,10 +132,10 @@ pub fn enforce_create_policy(
         .ok_or_else(|| PolicyError::rejected("container create body must be a JSON object"))?;
     reject_case_insensitive_duplicates(object)?;
 
-    enforce_image_digest(object, config)?;
+    let image_digest = enforce_image_digest(object, config)?;
     let host_config = ensure_host_config(object)?;
     reject_case_insensitive_duplicates(host_config)?;
-    enforce_dangerous_host_config(host_config, name, config)?;
+    enforce_dangerous_host_config(host_config, name, config, &image_digest)?;
     enforce_resources(host_config, config)?;
     set_ci(
         host_config,
@@ -128,7 +150,7 @@ pub fn enforce_create_policy(
 fn enforce_image_digest(
     object: &mut Map<String, Value>,
     config: &PolicyConfig,
-) -> Result<(), PolicyError> {
+) -> Result<String, PolicyError> {
     let image = get_ci(object, "Image")
         .and_then(Value::as_str)
         .ok_or_else(|| PolicyError::rejected("container create Image must be a string"))?;
@@ -148,7 +170,7 @@ fn enforce_image_digest(
             "container image digest is not in the agent allowlist",
         ));
     }
-    Ok(())
+    Ok(digest.to_string())
 }
 
 fn ensure_host_config(
@@ -168,6 +190,7 @@ fn enforce_dangerous_host_config(
     host_config: &mut Map<String, Value>,
     name: Option<&str>,
     config: &PolicyConfig,
+    image_digest: &str,
 ) -> Result<(), PolicyError> {
     if bool_field(host_config, "Privileged") {
         return Err(PolicyError::rejected("privileged containers are forbidden"));
@@ -228,14 +251,25 @@ fn enforce_dangerous_host_config(
     }
 
     let sidecar_shape = is_workerd_sidecar_shape(host_config, name);
+    let platform_sidecar_image = config.platform_sidecar_image_digests.contains(image_digest);
+    // The platform interceptor image is infrastructure, not tenant runtime
+    // input. Named application containers must never adopt it merely because
+    // the supervisor's create allowlist includes it for workerd's sidecar.
+    // Unnamed snapshot/copy helpers are exempt: workerd intentionally uses the
+    // same image for those short-lived control operations, without NET_ADMIN.
+    if platform_sidecar_image && name.is_some() && !sidecar_shape {
+        return Err(PolicyError::rejected(
+            "platform sidecar images may not be used as named application containers",
+        ));
+    }
     enforce_string_list_field(host_config, "CapAdd", |values| {
         if values.is_empty() {
             return Ok(());
         }
-        if config.allow_sidecar_net_admin
-            && values.len() == 1
+        if values.len() == 1
             && values[0].eq_ignore_ascii_case("NET_ADMIN")
             && sidecar_shape
+            && platform_sidecar_image
         {
             return Ok(());
         }
@@ -441,5 +475,86 @@ fn remove_ci(object: &mut Map<String, Value>, field: &str) {
         .collect::<Vec<_>>();
     for key in keys {
         object.remove(&key);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn digest(byte: char) -> String {
+        format!("sha256:{}", byte.to_string().repeat(64))
+    }
+
+    fn policy() -> PolicyConfig {
+        let mut allowed = BTreeSet::new();
+        allowed.insert(digest('a'));
+        allowed.insert(digest('f'));
+        let mut sidecar = BTreeSet::new();
+        sidecar.insert(digest('f'));
+        PolicyConfig::new(
+            "runsc".to_string(),
+            allowed,
+            1_000_000_000,
+            256 * 1024 * 1024,
+        )
+        .with_platform_sidecar_digests(sidecar)
+    }
+
+    fn create(image_digest: &str, host_config: &str) -> Vec<u8> {
+        format!(
+            "{{\"Image\":\"registry.example/image@{image_digest}\",\"HostConfig\":{host_config}}}"
+        )
+        .into_bytes()
+    }
+
+    #[test]
+    fn net_admin_requires_platform_sidecar_digest_and_shape() {
+        let host_config =
+            "{\"NetworkMode\":\"bridge\",\"PublishAllPorts\":true,\"CapAdd\":[\"NET_ADMIN\"]}";
+        let accepted = create(&digest('f'), host_config);
+        let rewritten = enforce_create_policy(&accepted, Some("app-proxy"), &policy()).unwrap();
+        let json: Value = serde_json::from_slice(&rewritten).unwrap();
+        assert_eq!(json["HostConfig"]["Runtime"], "runsc");
+
+        // A tenant image may mimic the outer sidecar shape, but without the
+        // platform image digest it never receives NET_ADMIN.
+        let tenant_spoof = create(&digest('a'), host_config);
+        let error = enforce_create_policy(&tenant_spoof, Some("app-proxy"), &policy()).unwrap_err();
+        assert!(error.reason.contains("tenant-controlled CapAdd"));
+    }
+
+    #[test]
+    fn platform_image_cannot_be_adopted_as_named_application() {
+        let app = create(
+            &digest('f'),
+            "{\"NetworkMode\":\"container:app-proxy\",\"CapAdd\":[]}",
+        );
+        let error = enforce_create_policy(&app, Some("app"), &policy()).unwrap_err();
+        assert!(error.reason.contains("platform sidecar images"));
+    }
+
+    #[test]
+    fn unnamed_platform_control_helpers_remain_compatible() {
+        // workerd uses the interceptor image for unnamed snapshot copy/tar
+        // helpers. They receive no NET_ADMIN and are not application containers.
+        let helper = create(&digest('f'), "{\"NetworkMode\":\"bridge\"}");
+        enforce_create_policy(&helper, None, &policy()).unwrap();
+    }
+
+    #[test]
+    fn sidecar_digest_must_be_inside_create_allowlist() {
+        let mut allowed = BTreeSet::new();
+        allowed.insert(digest('a'));
+        let mut sidecar = BTreeSet::new();
+        sidecar.insert(digest('f'));
+        let policy = PolicyConfig::new(
+            "runsc".to_string(),
+            allowed,
+            1_000_000_000,
+            256 * 1024 * 1024,
+        )
+        .with_platform_sidecar_digests(sidecar);
+        assert!(policy.validate().is_err());
     }
 }

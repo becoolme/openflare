@@ -644,12 +644,21 @@ The enforced create policy is fail closed:
 - relative/host-pinning CPU controls (`CpuShares`, quotas, periods, and CPU
   sets) are stripped so `NanoCpus` is the single CPU control at this layer.
 
-Transitional limitation: workerd's proxy-everything sidecar legitimately needs
-`NET_ADMIN`. Until M2 supplies authenticated tenant/infrastructure identity,
-the policy may allow that single capability only for the recognizable
-`<name>-proxy` + bridge + publish-all-ports shape. This is a compatibility
-heuristic, not an authorization decision; it must be removed or replaced when
-signed identity injection lands.
+Sidecar capability rule: workerd's proxy-everything sidecar legitimately needs
+`NET_ADMIN`, but request shape alone is not the authorization input. The policy
+allows that single capability only when all independent facts match: the object
+is the canonical `<name>-proxy` sidecar, the host config has workerd's
+bridge/publish-all-ports sidecar shape, and the image digest is explicitly
+configured as a platform-owned sidecar digest. A tenant image digest that
+mimics the shape is rejected, and a platform sidecar image may not be adopted
+as a named application container. Unnamed snapshot/copy helpers may still use
+the platform image because workerd relies on that compatibility shape and does
+not grant them NET_ADMIN.
+
+This is still not a cryptographic operation identity inside Docker HTTP: the
+deployment must ensure tenant code cannot open the per-tenant socket outside
+workerd's sandboxed container API. Within that boundary, however, NET_ADMIN is
+no longer authorized by shape heuristic alone.
 
 ## 10. M1.4 inactivity-reaper implementation
 
@@ -816,9 +825,10 @@ together with the reaper socket/session flags; partial configuration fails
 startup. Secret rotation is applied by restarting the affected tenant agent;
 the dynamic supervisor detects content changes and performs that restart.
 
-Remaining boundary: this commits the verifier/protocol side. vrt-host shim
-issuance, secret provisioning/rotation, agent lifecycle, and replacement of the
-sidecar `NET_ADMIN` shape heuristic are still pending.
+Remaining boundary: this commits the verifier/protocol side. Production use of
+the activity channel, secret rotation orchestration, and supervisor deployment
+are still pending. The sidecar NET_ADMIN rule is now bound to platform image
+digests rather than shape alone.
 
 ## Dynamic per-tenant provisioning
 
@@ -909,6 +919,7 @@ declaration on a host without its data plane.
 
 ## Changelog
 
+- 2026-11-29: documented platform-digest-bound sidecar NET_ADMIN authorization: tenant digests cannot mimic the sidecar shape, named applications cannot adopt the platform interceptor image, unnamed workerd control helpers remain compatible, and Docker HTTP still requires deployment-level prevention of direct tenant socket access.
 - 2026-11-29: documented vrt-host descriptor/secret generation from verified assigned state, fail-closed snapshot adoption, drain-budgeted deprovisioning, and why platform wiring emits `reaper=false` until truthful activity reporting exists.
 - 2026-11-29: documented dynamic per-tenant agent provisioning: typed digest-authorizing descriptors, derived sockets/secrets/session, uid-isolation ownership handoff, digest/secret rekeying, fail-closed deprovisioning, and the remaining vrt-host descriptor generation boundary.
 - 2026-11-29: documented the explicit `containers` cell capability bit: default false, operator-enabled only after per-tenant agent provisioning, so container deploys fail closed on unprovisioned cells.

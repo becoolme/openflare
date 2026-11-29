@@ -297,7 +297,8 @@ impl Supervisor {
             allowed,
             self.config.policy_nano_cpus,
             self.config.policy_memory_bytes,
-        );
+        )
+        .with_platform_sidecar_digests(self.config.platform_image_digests.clone());
         policy.validate().map_err(|error| error.reason)?;
 
         let mut config = AgentConfig::new(listen_path, self.config.upstream_path.clone());
