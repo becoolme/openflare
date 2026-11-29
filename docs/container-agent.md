@@ -1,6 +1,6 @@
 # Container agent Docker API surface inventory
 
-Status: M1 complete locally; M2 render, signed version wiring, per-tenant provisioning, standalone strict deploys, and digest-pinned end-to-end validation are implemented. Production runsc/network isolation, image build/pinning supply chain, S3 lease projection, sizing/quotas/metering, and control-plane rollout remain pending.
+Status: M1 complete locally; M2 render, signed version wiring, per-tenant provisioning, standalone strict deploys, and digest-pinned end-to-end validation are implemented. Production runsc/network isolation, image build/pinning supply chain, sizing/quotas/metering, and control-plane rollout remain pending.
 
 Source of truth: the pinned workerd fork `vrt-20261125-31ed629`
 (upstream workerd `1.20261123.1` plus the fork's vrt patches), especially
@@ -749,9 +749,11 @@ moves to another cell, the old cell must destroy the container pair even if
 tenant traffic recently kept it active. The agent therefore supports a second,
 independent enforcement path scoped by the same exact workerd session label.
 
-The initial implementation reads the vrt-host placement object-store fs backend
-(`do/<uniqueKey>/placement`) read-only. It never writes or consensus-mutates a
-lease. A container group is allowed only when all of the following hold:
+The implementation reads the vrt-host placement object-store key surface
+(`do/<uniqueKey>/placement`) read-only through the shared typed `ObjectStore`
+interface. Both the fs backend and S3-compatible backends use the same lease
+projection. The watcher never writes or consensus-mutates a lease. A container
+group is allowed only when all of the following hold:
 
 - the app container name matches `workerd-<session>-<uniqueKey>-<actorId>`;
 - `<uniqueKey>` is matched against the known lease-key set by longest prefix,
@@ -773,7 +775,15 @@ retried observably.
 CLI shape:
 
 ```text
---lease-store-fs-root <path>       # required for lease watching
+--lease-store-fs-root <path>       # fs backend, or use the s3 flags below
+--lease-store-s3-endpoint <url>    # S3 endpoint (https, loopback, or k8s service http)
+--lease-store-s3-region <region>
+--lease-store-s3-bucket <bucket>
+--lease-store-s3-access-key-file <path>   # owner-only 0600 credential file
+--lease-store-s3-secret-key-file <path>   # owner-only 0600 credential file
+--lease-store-s3-timeout-ms <n>           # default 5000
+--lease-store-s3-retries <n>              # default 2
+--lease-store-s3-prefix <prefix>          # optional shared-bucket prefix
 --lease-holder-id <id>             # static identity, tests/dev only
 --lease-holder-id-file <path>      # production dynamic identity file
 --lease-clock-skew-margin-ms <n>   # default 5000
@@ -794,10 +804,14 @@ mode missing activity reports are not treated as inactivity evidence. When both
 planes are configured they remain separate enforcement paths; lease loss stops a
 group even if it was recently active.
 
-Current boundary: only the fs object-store backend is wired into the agent.
-S3/shared-backend configuration must be projected through the same read-only
-LeaseWatcher interface when the control plane deployment wiring lands; the
-watcher must remain unable to mutate placement state.
+Exactly one backend (`--lease-store-fs-root` or the complete `--lease-store-s3-*`
+set) may be configured. S3 endpoints use the same endpoint policy as vrt-host:
+HTTPS, loopback HTTP for development, or an in-cluster Service HTTP endpoint;
+credentials are loaded only from owner-only `0600` files. The deployment should
+issue credentials whose bucket policy is read-only for the agent even though the
+agent implementation itself never writes. Control-plane rendering/projection of
+these flags is still part of the separate production rollout work; the standalone
+overlay continues to use the fs backend.
 
 ## M2.2 render topology
 
@@ -946,8 +960,10 @@ vrt-host does not spawn `vrt-container-agent-supervisor`; deployment must run
 it as a co-located platform component with the same runtime user and the three
 dedicated directories. For fs placement backends the deployment should pass the
 same placement root to `--lease-store-fs-root` and the descriptor-dir holder
-file to `--lease-holder-id-file`. The production activity reporter and the S3
-lease projection remain separate open items.
+file to `--lease-holder-id-file`. For S3 placement backends it should project
+the endpoint/bucket/region/prefix and read-only credential files through the
+`--lease-store-s3-*` flags instead. Control-plane rollout for that projection
+remains open.
 
 The standalone compose overlay `deploy/standalone/docker-compose.containers.yml`
 is the reference development wiring. `of init --enable-containers` renders the
@@ -968,6 +984,7 @@ declaration on a host without its data plane.
 
 ## Changelog
 
+- 2026-11-29: documented S3/shared placement lease projection: fs and S3-compatible backends now share the same read-only typed object-store watcher, truncation/malformed-record fail-closed behavior, endpoint/credential validation, CLI backend mutual exclusion, and a mock-S3 wire regression. Control-plane deployment projection and read-only bucket credentials remain operator/control-plane responsibilities.
 - 2026-11-29: documented the first clean standalone containers acceptance: digest-pinned nginx deployed through `of deploy`, workerd `startAndWaitForPort`/`getTcpPort(80).fetch` returned the nginx body through the per-tenant agent and egress sidecar, exactly one app+sidecar pair existed in the invocation-isolated session, and the preflight isolated variant was fixed to rewrite the container Docker endpoint without corrupting capnp. The deploy producer now also rejects compatibility configurations that would request the legacy host PID namespace; containers require `containers_pid_namespace` semantics (date `2026-04-01` or explicit enable, without the disable flag).
 - 2026-11-29: documented the standalone deploy-preflight container projection fix: the workerd load check now derives the same per-tenant agent socket/session and carries the digest-pinned interceptor image from `vrt-host.toml`, while partial container runtime wiring fails closed before publish.
 - 2026-11-29: documented the standalone strict `[[containers]]` deploy producer: wrangler/native parsing, digest-only images, same-worker SQLite DO/binding validation, rollback-preserving version state, check projection, and explicit fail-closed exclusions for build/sizing/rollout semantics.

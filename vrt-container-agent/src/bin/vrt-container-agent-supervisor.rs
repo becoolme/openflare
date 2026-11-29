@@ -6,7 +6,7 @@ use std::process::ExitCode;
 use std::time::Duration;
 
 use vrt_container_agent::supervisor::{run_supervisor, SupervisorConfig};
-use vrt_container_agent::LeaseWatchConfig;
+use vrt_container_agent::LeaseStoreArgs;
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().collect();
@@ -76,7 +76,7 @@ fn parse_args(args: &[String]) -> Result<ParseOutcome, String> {
     let mut reaper_inactivity_timeout_ms = 300_000u64;
     let mut reaper_sweep_interval_ms = 5_000u64;
     let mut reaper_stop_grace_seconds = 10u64;
-    let mut lease_store_fs_root: Option<PathBuf> = None;
+    let mut lease_store_args = LeaseStoreArgs::new();
     let mut lease_holder_id: Option<String> = None;
     let mut lease_holder_id_file: Option<PathBuf> = None;
     let mut lease_clock_skew_margin_ms = 5_000u64;
@@ -90,6 +90,10 @@ fn parse_args(args: &[String]) -> Result<ParseOutcome, String> {
                 .cloned()
                 .ok_or_else(|| format!("{name} requires a value"))
         };
+        if lease_store_args.consume(flag, &mut value)? {
+            i += 1;
+            continue;
+        }
         match flag {
             "--help" | "-h" => return Ok(ParseOutcome::Help),
             "--tenant-config-dir" => tenant_config_dir = Some(PathBuf::from(value(flag)?)),
@@ -164,7 +168,6 @@ fn parse_args(args: &[String]) -> Result<ParseOutcome, String> {
                     "--reaper-stop-grace-seconds must be a positive integer".to_string()
                 })?;
             }
-            "--lease-store-fs-root" => lease_store_fs_root = Some(PathBuf::from(value(flag)?)),
             "--lease-holder-id" => lease_holder_id = Some(value(flag)?),
             "--lease-holder-id-file" => {
                 lease_holder_id_file = Some(PathBuf::from(value(flag)?));
@@ -179,27 +182,11 @@ fn parse_args(args: &[String]) -> Result<ParseOutcome, String> {
         i += 1;
     }
 
-    let lease_watch = match (lease_store_fs_root, lease_holder_id, lease_holder_id_file) {
-        (Some(fs_root), Some(holder_id), None) => Some(LeaseWatchConfig {
-            fs_root,
-            holder_id,
-            holder_id_file: None,
-            clock_skew_margin_ms: lease_clock_skew_margin_ms,
-        }),
-        (Some(fs_root), None, Some(holder_id_file)) => Some(LeaseWatchConfig {
-            fs_root,
-            holder_id: String::new(),
-            holder_id_file: Some(holder_id_file),
-            clock_skew_margin_ms: lease_clock_skew_margin_ms,
-        }),
-        (None, None, None) => None,
-        _ => {
-            return Err(
-                "--lease-store-fs-root plus exactly one of --lease-holder-id or --lease-holder-id-file is required"
-                    .to_string(),
-            );
-        }
-    };
+    let lease_watch = lease_store_args.build_config(
+        lease_holder_id,
+        lease_holder_id_file,
+        lease_clock_skew_margin_ms,
+    )?;
 
     let isolation = match (isolation_uid_base, isolation_uid_span) {
         (Some(base), Some(span)) => Some((base, span)),
@@ -275,6 +262,14 @@ fn print_usage() {
            --reaper-sweep-interval-ms <n>        reaper sweep interval (default 5000)\n\
            --reaper-stop-grace-seconds <n>       Docker stop SIGTERM grace (default 10)\n\
            --lease-store-fs-root <path>          placement object-store fs root; requires holder id\n\
+           --lease-store-s3-endpoint <url>       placement S3 endpoint; requires region/bucket/key files\n\
+           --lease-store-s3-region <region>      placement S3 signing region\n\
+           --lease-store-s3-bucket <bucket>      placement S3 bucket\n\
+           --lease-store-s3-access-key-file <p>  owner-only 0600 access-key file\n\
+           --lease-store-s3-secret-key-file <p>  owner-only 0600 secret-key file\n\
+           --lease-store-s3-timeout-ms <n>       placement S3 request timeout (default 5000)\n\
+           --lease-store-s3-retries <n>          placement S3 idempotent retries (default 2)\n\
+           --lease-store-s3-prefix <prefix>      optional object key prefix\n\
            --lease-holder-id <id>                this host placement holder identity\n\
            --lease-clock-skew-margin-ms <n>      placement clock-skew margin (default 5000)"
     );

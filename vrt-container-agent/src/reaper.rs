@@ -540,7 +540,9 @@ mod tests {
 
     fn lease_config() -> LeaseWatchConfig {
         LeaseWatchConfig {
-            fs_root: PathBuf::from("/tmp/leases"),
+            store: crate::LeaseStoreConfig::Fs {
+                root: PathBuf::from("/tmp/leases"),
+            },
             holder_id: "local".to_string(),
             holder_id_file: None,
             clock_skew_margin_ms: 100,
