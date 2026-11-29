@@ -63,8 +63,13 @@ pub async fn proxy_with_policy(
         // and malformed/alias names are deliberately not ownership.
         if head.method == "POST" {
             if let Some(container_name) = monitor_wait_name(&head.path) {
-                let _guard = ownership.acquire(&container_name);
-                return copy_bidirectional(&mut client, &mut upstream).await;
+                return copy_monitor_bidirectional(
+                    &mut client,
+                    &mut upstream,
+                    ownership,
+                    &container_name,
+                )
+                .await;
             }
         }
         return copy_bidirectional(&mut client, &mut upstream).await;
@@ -127,9 +132,17 @@ pub async fn proxy_with_policy(
             })
             .count();
         if active >= quota.max_instances as usize {
+            // Do not use Docker's 409 here: workerd interprets create 409 as a
+            // same-name conflict, deletes that container, and retries. A quota
+            // denial must never trigger the conflict-compensation path.
+            tracing::warn!(
+                active,
+                max_instances = quota.max_instances,
+                "container concurrency quota exceeded"
+            );
             write_simple_error(
                 &mut client,
-                409,
+                429,
                 "container concurrency quota exceeded for this application",
             )
             .await?;
@@ -165,6 +178,39 @@ struct RequestHead {
     headers: Vec<(String, String)>,
     head_len: usize,
     raw: Vec<u8>,
+}
+
+/// Copy a monitor wait connection while making ownership follow the client
+/// side of the connection, not Docker's willingness to cancel the upstream
+/// `/wait` response. `copy_bidirectional` only returns after both directions
+/// finish; if workerd dies but Docker keeps the wait open, retaining the guard
+/// for the whole copy would suppress the inactivity backstop forever.
+async fn copy_monitor_bidirectional(
+    client: &mut UnixStream,
+    upstream: &mut UnixStream,
+    ownership: &OwnershipTracker,
+    container_name: &str,
+) -> io::Result<(u64, u64)> {
+    let (mut client_read, mut client_write) = client.split();
+    let (mut upstream_read, mut upstream_write) = upstream.split();
+    let client_to_upstream = async {
+        let _guard = ownership.acquire(container_name);
+        let copied = tokio::io::copy(&mut client_read, &mut upstream_write).await;
+        let shutdown = upstream_write.shutdown().await;
+        (copied, shutdown)
+    };
+    let upstream_to_client = async {
+        let copied = tokio::io::copy(&mut upstream_read, &mut client_write).await;
+        let shutdown = client_write.shutdown().await;
+        (copied, shutdown)
+    };
+    let ((client_copied, client_shutdown), (upstream_copied, upstream_shutdown)) =
+        tokio::join!(client_to_upstream, upstream_to_client);
+    let client_copied = client_copied?;
+    client_shutdown?;
+    let upstream_copied = upstream_copied?;
+    upstream_shutdown?;
+    Ok((client_copied, upstream_copied))
 }
 
 fn quota_key_for_create(
@@ -692,6 +738,7 @@ async fn write_simple_error(client: &mut UnixStream, status: u16, reason: &str) 
         403 => "Forbidden",
         413 => "Payload Too Large",
         409 => "Conflict",
+        429 => "Too Many Requests",
         431 => "Request Header Fields Too Large",
         503 => "Service Unavailable",
         _ => "Internal Server Error",
@@ -889,7 +936,7 @@ mod tests {
         let mut response = Vec::new();
         while client.read_buf(&mut response).await.unwrap() > 0 {}
         let response = String::from_utf8(response).unwrap();
-        assert!(response.starts_with("HTTP/1.1 409"));
+        assert!(response.starts_with("HTTP/1.1 429"));
         assert!(response.contains("concurrency quota exceeded"));
         let mut byte = [0u8; 1];
         match tokio::time::timeout(Duration::from_millis(30), upstream.read(&mut byte)).await {
@@ -1003,7 +1050,9 @@ mod tests {
             .await }
         });
         client
-            .write_all(b"POST /containers/app/wait HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\n\r\n")
+            .write_all(
+                b"POST /containers/app/wait HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\n\r\n",
+            )
             .await
             .unwrap();
         let mut head = Vec::new();
@@ -1026,5 +1075,60 @@ mod tests {
             .unwrap()
             .unwrap();
         assert!(!ownership.is_owned("app"));
+    }
+
+    #[tokio::test]
+    async fn monitor_ownership_drops_on_client_eof_even_if_upstream_wait_stays_open() {
+        let ownership = OwnershipTracker::default();
+        let (agent_client, mut client) = UnixStream::pair().unwrap();
+        let (agent_upstream, mut upstream) = UnixStream::pair().unwrap();
+        let task = tokio::spawn({
+            let ownership = ownership.clone();
+            async move { proxy_with_policy(
+                agent_client,
+                agent_upstream,
+                &policy(),
+                &ownership,
+                PathBuf::from("/nonexistent-docker.sock"),
+                Duration::from_millis(10),
+            )
+            .await }
+        });
+        client
+            .write_all(
+                b"POST /containers/app/wait HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\n\r\n",
+            )
+            .await
+            .unwrap();
+        let mut head = Vec::new();
+        while !head.windows(4).any(|window| window == b"\r\n\r\n") {
+            assert!(upstream.read_buf(&mut head).await.unwrap() > 0);
+        }
+        for _ in 0..100 {
+            if ownership.is_owned("app") {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(ownership.is_owned("app"));
+
+        client.shutdown().await.unwrap();
+        for _ in 0..100 {
+            if !ownership.is_owned("app") {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(
+            !ownership.is_owned("app"),
+            "ownership must follow client EOF even while upstream Docker wait remains open"
+        );
+
+        drop(upstream);
+        tokio::time::timeout(Duration::from_secs(1), task)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
     }
 }

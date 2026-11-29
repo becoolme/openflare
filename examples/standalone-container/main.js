@@ -20,7 +20,24 @@ async function startAndWaitForPort(container, port, timeoutMs = 15000) {
 }
 
 export class ContainerActor extends DurableObject {
-  async fetch() {
+  async fetch(request) {
+    const url = new URL(request.url);
+    if (url.searchParams.get("action") === "destroy") {
+      await this.ctx.container.destroy();
+      return Response.json({ destroyed: true });
+    }
+    if (url.searchParams.get("action") === "start-and-monitor") {
+      this.ctx.container.start();
+      try {
+        await this.ctx.container.monitor();
+        return Response.json({ rejected: false });
+      } catch (error) {
+        return Response.json({
+          rejected: true,
+          message: error instanceof Error ? error.message : String(error),
+        });
+      }
+    }
     const response = await startAndWaitForPort(this.ctx.container, 80);
     if (!this.monitorStarted) {
       this.monitorStarted = true;
@@ -36,7 +53,8 @@ export class ContainerActor extends DurableObject {
 
 export default {
   async fetch(request, env) {
-    const stub = env.CONTAINER_ACTOR.get(env.CONTAINER_ACTOR.idFromName("one"));
+    const actor = new URL(request.url).searchParams.get("actor") ?? "one";
+    const stub = env.CONTAINER_ACTOR.get(env.CONTAINER_ACTOR.idFromName(actor));
     return stub.fetch(request);
   },
 };

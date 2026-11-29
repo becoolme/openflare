@@ -66,6 +66,18 @@ trap cleanup EXIT
 
 step() { echo "== $*"; }
 
+session_names() {
+  docker ps --filter "label=dev.workerd.session=$SESSION" --format '{{.Names}}' 2>/dev/null || true
+}
+
+session_app_count() {
+  session_names | grep -v -- '-proxy$' | grep -c . || true
+}
+
+session_proxy_count() {
+  session_names | grep -- '-proxy$' | grep -c . || true
+}
+
 wait_firewall_rule_absent() {
   local interface="$1"
   for _ in $(seq 1 30); do
@@ -146,6 +158,13 @@ for _ in $(seq 1 60); do
 done
 [ "$converged" = 1 ] || { echo "host never converged" >&2; exit 1; }
 
+step "assert tenant descriptor projects maxInstances=1"
+descriptor="$(${DC[@]} exec -T vrt sh -c 'cat /data/container-agent/descriptors/*.json' 2>/dev/null || true)"
+printf '%s' "$descriptor" | grep -q '"maxInstances":1' || {
+  echo "tenant descriptor did not project maxInstances=1" >&2
+  exit 1
+}
+
 step "startAndWaitForPort fetch through container"
 body=""
 for _ in $(seq 1 45); do
@@ -165,18 +184,88 @@ step "assert app + sidecar pair exists under this invocation's session"
 # for this invocation's unique tenant and was computed before compose startup.
 SESSION="$TENANT_SESSION"
 count="$(docker ps -q --filter "label=dev.workerd.session=$SESSION" | wc -l | tr -d ' ')"
+app_count="$(session_app_count)"
+proxy_count="$(session_proxy_count)"
 [ "$count" -eq 2 ] || { echo "expected exactly one app + sidecar pair, got $count container(s)" >&2; exit 1; }
+[ "$app_count" -eq 1 ] || { echo "expected exactly one initial application container, got $app_count" >&2; exit 1; }
+[ "$proxy_count" -eq 1 ] || { echo "expected exactly one initial sidecar container, got $proxy_count" >&2; exit 1; }
 echo "session=$SESSION containers=$count appImage=$APP_IMAGE"
 
-step "assert sidecar ingress is loopback-only"
-proxy_id=""
+step "assert maxInstances=1 rejects a second application instance"
+quota_body="$(curl -sS --max-time 12 -H 'Host: container.vrt.local' \
+  "$BASE_URL/?actor=two&action=start-and-monitor" 2>/dev/null || true)"
+printf 'quota response: %s\n' "$quota_body"
+printf '%s' "$quota_body" | grep -q '"rejected":true' || {
+  echo "second actor start was not rejected by the maxInstances admission boundary" >&2
+  exit 1
+}
+# The worker-visible monitor error is deliberately generic. Prove the live
+# rejection was the quota admission path rather than an unrelated fail-closed
+# transport/descriptor error before treating this as acceptance evidence.
+quota_log=""
+for _ in $(seq 1 20); do
+  quota_log="$(${DC[@]} logs --no-color vrt-container-agent 2>/dev/null || true)"
+  if printf '%s' "$quota_log" | grep -q 'container concurrency quota exceeded'; then
+    break
+  fi
+  sleep 1
+done
+printf '%s' "$quota_log" | grep -q 'container concurrency quota exceeded' || {
+  echo "agent did not record a quota-exceeded rejection" >&2
+  exit 1
+}
+# workerd creates the per-actor network sidecar before the application and
+# deliberately keeps that sidecar warm after a failed start. The quota boundary
+# is therefore asserted on application containers, not total session objects.
+app_count="$(session_app_count)"
+[ "$app_count" -eq 1 ] || { echo "rejected second actor still created application container(s); appCount=$app_count" >&2; exit 1; }
+
+step "assert destroying the first application releases the quota"
+destroy_body="$(curl -sS --max-time 8 -H 'Host: container.vrt.local' \
+  "$BASE_URL/?actor=one&action=destroy" 2>/dev/null || true)"
+printf 'destroy response: %s\n' "$destroy_body"
+printf '%s' "$destroy_body" | grep -q '"destroyed":true' || { echo "first actor destroy failed" >&2; exit 1; }
+released=0
+for _ in $(seq 1 30); do
+  names="$(docker ps --filter "label=dev.workerd.session=$SESSION" --format '{{.Names}}' 2>/dev/null || true)"
+  if ! printf '%s\n' "$names" | grep -v -- '-proxy$' | grep -q .; then
+    released=1
+    break
+  fi
+  sleep 1
+done
+[ "$released" = 1 ] || { echo "first application container did not leave an active state" >&2; exit 1; }
+quota_retry=""
+for _ in $(seq 1 45); do
+  quota_retry="$(curl -sS --max-time 5 -H 'Host: container.vrt.local' "$BASE_URL/?actor=two" 2>/dev/null || true)"
+  if printf '%s' "$quota_retry" | grep -q '"status":200' && printf '%s' "$quota_retry" | grep -q '"nginx":true'; then
+    break
+  fi
+  sleep 1
+done
+printf 'quota retry response: %s\n' "$quota_retry"
+printf '%s' "$quota_retry" | grep -q '"status":200' || { echo "second actor did not start after quota release" >&2; exit 1; }
+app_count="$(session_app_count)"
+[ "$app_count" -eq 1 ] || { echo "expected exactly one replacement application after quota release, got $app_count" >&2; exit 1; }
+app_id=""
 for id in $(docker ps -q --filter "label=dev.workerd.session=$SESSION"); do
   name="$(docker inspect -f '{{.Name}}' "$id" 2>/dev/null || true)"
   case "$name" in
-    *-proxy) proxy_id="$id"; break ;;
+    *-proxy) ;;
+    *) app_id="$id"; break ;;
   esac
 done
-[ -n "$proxy_id" ] || { echo "sidecar container missing" >&2; exit 1; }
+[ -n "$app_id" ] || { echo "replacement application container missing after quota release" >&2; exit 1; }
+app_network_mode="$(docker inspect -f '{{.HostConfig.NetworkMode}}' "$app_id")"
+case "$app_network_mode" in
+  container:*) proxy_ref="${app_network_mode#container:}" ;;
+  *) echo "replacement application is not joined to a sidecar netns: $app_network_mode" >&2; exit 1 ;;
+esac
+proxy_id="$(docker inspect -f '{{.Id}}' "$proxy_ref" 2>/dev/null || true)"
+[ -n "$proxy_id" ] || { echo "active sidecar container missing for replacement application" >&2; exit 1; }
+echo "maxInstances=rejected-and-released"
+
+step "assert sidecar ingress is loopback-only"
 [ "$(docker inspect -f '{{.HostConfig.PublishAllPorts}}' "$proxy_id")" = "false" ] || {
   echo "sidecar still uses PublishAllPorts" >&2
   exit 1
@@ -205,7 +294,7 @@ echo "tenantBridge=$SESSION"
 
 step "assert cross-tenant east-west traffic is blocked"
 app_digest="${APP_IMAGE##*@}"
-peer_json="$(printf '{"schema":"vrt-container-tenant/v1","tenantId":"%s","imageDigests":["%s"],"reaper":false}' "$PEER_TENANT" "$app_digest")"
+peer_json="$(printf '{"schema":"vrt-container-tenant/v3","tenantId":"%s","imageDigests":["%s"],"imageResources":{},"containerQuotas":{},"reaper":false}' "$PEER_TENANT" "$app_digest")"
 "${DC[@]}" exec -T vrt sh -c "printf '%s' '$peer_json' > '/data/container-agent/descriptors/$PEER_TENANT.json' && chmod 600 '/data/container-agent/descriptors/$PEER_TENANT.json'"
 peer_network_ready=0
 for _ in $(seq 1 30); do
@@ -272,8 +361,16 @@ wait_seconds=$(( timeout_ms / 1000 + sweep_ms / 1000 + 2 ))
 # The script's development default is five seconds; an operator override
 # intentionally lengthens this wait so the assertion remains honest.
 sleep "$wait_seconds"
-count="$(docker ps -q --filter "label=dev.workerd.session=$SESSION" | wc -l | tr -d ' ')"
-[ "$count" -eq 2 ] || { echo "ownership-aware reaper changed the managed container pair; count=$count" >&2; exit 1; }
+app_count="$(session_app_count)"
+[ "$app_count" -eq 1 ] || { echo "ownership-aware reaper changed the managed application; appCount=$app_count" >&2; exit 1; }
+[ "$(docker inspect -f '{{.State.Running}}' "$app_id" 2>/dev/null || true)" = "true" ] || {
+  echo "ownership-aware reaper stopped the managed application" >&2
+  exit 1
+}
+[ "$(docker inspect -f '{{.State.Running}}' "$proxy_id" 2>/dev/null || true)" = "true" ] || {
+  echo "ownership-aware reaper stopped the managed sidecar" >&2
+  exit 1
+}
 
 step "abrupt workerd loss is reclaimed by ownership backstop"
 # Disable restart first: otherwise Docker restarts vrt-host and workerd may
