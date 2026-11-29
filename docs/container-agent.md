@@ -160,10 +160,13 @@ Legend for the injection column:
   the Docker operation itself still returns 409 on replay.
 - **Agent injection**: **auth + rewrite**. NET_ADMIN is acceptable only because
   this is agent-controlled infrastructure, never because it appears in a user
-  image or tenant input. `PublishAllPorts` normally publishes on host interfaces;
-  production must rewrite this to loopback-only exposure, an agent-internal
-  listener, or another non-host data path while still returning the inspection
-  shape workerd expects.
+  image or tenant input. The agent removes workerd's `PublishAllPorts` and
+  replaces it with an explicit `39001/tcp` binding on `127.0.0.1` with an empty
+  `HostPort`; Docker therefore allocates an ephemeral loopback-only host port
+  whose inspect shape remains exactly what workerd parses. This is the first
+  production ingress boundary, not complete zero-host-port isolation: workerd's
+  pinned client still dials a host loopback port, so the long-term agent-internal
+  data path remains open.
 
 #### `POST /containers/create` - unnamed helper containers
 
@@ -574,7 +577,7 @@ inspecting Docker traffic.
 | image reference | local Docker image ref; only system alias auto-pulls | immutable digest policy, registry allowlist, cache provenance, fail closed on missing/invalid image |
 | runtime | Docker default runtime | force the configured isolation runtime; fail closed when unavailable |
 | app privileges | config can pass `CapAdd`, `Devices`, `SecurityOpt`; old compat can use host PID namespace | reject tenant-controlled privilege escalation; always private PID namespace; only agent-controlled sidecar may receive NET_ADMIN |
-| network | app shares sidecar netns; sidecar uses bridge and published host port | per-tenant network isolation, no cross-tenant reachability, loopback-only or agent-internal ingress, no accidental host exposure |
+| network | app shares sidecar netns; sidecar uses bridge, with 39001 published only on host loopback | per-tenant network isolation, no cross-tenant reachability, agent-internal ingress or strict zero-host-port exposure |
 | mounts | snapshot clone volumes and infra helper binds | only agent-owned volumes; no host path binds; validate ownership and lifecycle |
 | resources | only codec-default zero CPU/memory/disk values; no effective shape on the wire | enforce out-of-band instance shape or a strict default clamp; meter actual usage independently |
 | archive | broad Docker filesystem read/write primitives | narrow to workerd control shapes, validate tar and enforce size/bandwidth limits |
@@ -985,6 +988,7 @@ declaration on a host without its data plane.
 
 ## Changelog
 
+- 2026-11-29: documented loopback-only sidecar ingress rewriting: the create policy now removes workerd `PublishAllPorts` for the platform sidecar shape and substitutes an explicit ephemeral `127.0.0.1` binding for `39001/tcp`, preserving the inspect contract while preventing ingress publication on non-loopback host interfaces. Tenant-supplied non-empty PortBindings remain rejected before rewriting. Per-tenant bridge isolation and a true agent-internal ingress path remain open.
 - 2026-11-29: documented the explicit runsc/runc boundary: production accepts only runsc, runc requires `--allow-runc-dev`, other runtime names fail closed, and the standalone overlay carries the development acknowledgement explicitly rather than making runc an accidental default.
 - 2026-11-29: documented S3/shared placement lease projection: fs and S3-compatible backends now share the same read-only typed object-store watcher, truncation/malformed-record fail-closed behavior, endpoint/credential validation, CLI backend mutual exclusion, and a mock-S3 wire regression. Control-plane deployment projection and read-only bucket credentials remain operator/control-plane responsibilities.
 - 2026-11-29: documented the first clean standalone containers acceptance: digest-pinned nginx deployed through `of deploy`, workerd `startAndWaitForPort`/`getTcpPort(80).fetch` returned the nginx body through the per-tenant agent and egress sidecar, exactly one app+sidecar pair existed in the invocation-isolated session, and the preflight isolated variant was fixed to rewrite the container Docker endpoint without corrupting capnp. The deploy producer now also rejects compatibility configurations that would request the legacy host PID namespace; containers require `containers_pid_namespace` semantics (date `2026-04-01` or explicit enable, without the disable flag).
