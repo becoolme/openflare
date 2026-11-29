@@ -39,6 +39,7 @@ USAGE:
   of logout [--profile <name>]
   of profiles
   of whoami [--profile <name>]
+  of delete [--profile <name>] --worker <name>                 (control plane)
   of kv namespace list|create|delete [args] [--profile <name>]
   of r2 bucket list|create|delete [args] [--profile <name>]
   of d1 list|create|delete [args] [--profile <name>]
@@ -241,6 +242,7 @@ async fn run(args: Vec<String>) -> Result<(), String> {
         "d1" => cmd_d1(&args[1..]).await,
         "queues" => cmd_queues(&args[1..]).await,
         "deploy" => cmd_deploy(&args[1..]).await,
+        "delete" => cmd_delete_plane(&args[1..]).await,
         "check" | "build" => cmd_check(&args[1..]),
         "logs" => cmd_logs(&args[1..]).await,
         "doctor" => cmd_doctor(&args[1..]),
@@ -2242,6 +2244,15 @@ async fn cmd_dev(args: &[String]) -> Result<(), String> {
     println!("control: {}", s.control_base);
     println!("tip: add `.vrt/` to .gitignore");
     session.wait().await.map_err(|e| e.to_string())
+}
+
+async fn cmd_delete_plane(args: &[String]) -> Result<(), String> {
+    if !positional(args).is_empty() {
+        return Err("of delete uses --worker <name> and takes no positional arguments".into());
+    }
+    let (client, base) = plane_worker_base(args).await?;
+    print_json(&client.delete(&base).await?);
+    Ok(())
 }
 
 async fn cmd_logs_plane(args: &[String]) -> Result<(), String> {

@@ -24,6 +24,7 @@ of hostnames add --root <dir> <worker> <hostname>
 of hostnames rm  --root <dir> <worker> <hostname>
 of hostnames ls  --root <dir> <worker>
 of hostnames add|rm|ls [--profile <p>] --worker <name> [hostname]   (control plane)
+of delete [--profile <p>] --worker <name>                 (control plane)
 of logs [--profile <p>] --worker <name> [--limit <n>]   (control plane)
 of secret put --root <dir> <secret_ref>        (standalone; value on stdin)
 of secret rm  --root <dir> <secret_ref>
@@ -53,6 +54,8 @@ of wfop --root <dir> --worker <name|id> --workflow <name> --op <create|get|actio
 ```
 
 
+
+Control-plane `delete` deletes the worker through the plane and publishes the cell so traffic stops converging to it. The plane rejects deletion when the worker is still referenced as a tail consumer, workflow target, or Durable Object transfer source.
 
 Control-plane `logs` returns the bounded plane log snapshot for one worker; `--follow`, `--since`, and `--level` are not supported yet because the plane exposes query snapshots rather than a streaming tail API.
 
