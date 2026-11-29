@@ -29,6 +29,7 @@ test('control-plane CLI contract e2e is wired into local and CI gates', () => {
     'd1 query',
     'QUEUE_SEND',
     'queueConsumers',
+    'versionMetadata',
     'hostnames',
     'rollback',
   ]) {

@@ -504,6 +504,21 @@ pub fn validate_binding_name(name: &str) -> Result<(), String> {
     }
 }
 
+/// Extract the normalized `[version_metadata]` binding name. Unlike KV/R2/D1,
+/// this is not a resource binding in the plane's `bindings` array: the plane
+/// stores the env binding name in the version record and synthesizes the
+/// runtime `{id, tag, timestamp}` object at render time.
+pub fn plane_version_metadata(bindings: &serde_json::Value) -> Result<Option<String>, String> {
+    match bindings.get("versionMetadata") {
+        None | Some(serde_json::Value::Null) => Ok(None),
+        Some(serde_json::Value::String(name)) => {
+            validate_binding_name(name)?;
+            Ok(Some(name.clone()))
+        }
+        _ => Err("versionMetadata must be a binding-name string".into()),
+    }
+}
+
 /// Translate the user-facing resource names in `[bindings]` into the
 /// plane's server-minted ids. KV/D1/queue accepts either the display name
 /// or the id (ids win), while R2's wire resource id is the bucket name.
@@ -519,16 +534,15 @@ pub async fn translate_plane_bindings(
     let queue_cfg = object_entries(bindings.get("queue"));
     for (key, label) in [
         ("k2", "K2 streams"),
-        ("send_email", "send-email bindings"),
-        ("secrets_store", "secrets-store bindings"),
-        ("version_metadata", "version metadata"),
+        ("sendEmail", "send-email bindings"),
+        ("secretsStore", "secrets-store bindings"),
         ("pg", "PostgreSQL bindings"),
         ("hyperdrive", "Hyperdrive bindings"),
         ("ratelimit", "rate-limit bindings"),
         ("service", "service bindings"),
         ("assets", "asset bindings"),
-        ("worker_loaders", "worker loaders"),
-        ("unsafe_evals", "unsafe-eval bindings"),
+        ("workerLoaders", "worker loaders"),
+        ("unsafeEvals", "unsafe-eval bindings"),
         ("images", "images bindings"),
         ("vectorize", "Vectorize bindings"),
         ("flagship", "Flagship bindings"),

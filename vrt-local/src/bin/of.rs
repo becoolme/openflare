@@ -2984,6 +2984,9 @@ async fn cmd_deploy_plane(
         meta.get("queueConsumers"),
     )
     .await?;
+    let version_metadata = vrt_local::plane::plane_version_metadata(
+        meta.get("bindings").unwrap_or(&serde_json::Value::Null),
+    )?;
     let mut body = serde_json::json!({
         "versionId": fresh_version_id()?,
         "mainModule": main_module,
@@ -2992,6 +2995,7 @@ async fn cmd_deploy_plane(
         "compatibilityFlags": meta.get("compatibilityFlags").cloned().unwrap_or_else(|| serde_json::json!([])),
         "crons": meta.get("crons").cloned().unwrap_or_else(|| serde_json::json!([])),
         "queueConsumers": queue_consumers,
+        "versionMetadata": version_metadata,
         "bindings": bindings,
         "activate": true,
         "publish": true,
@@ -3050,7 +3054,6 @@ async fn cmd_deploy_plane(
                         .get("jsonVars")
                         .and_then(|v| v.as_object())
                         .is_some_and(|o| !o.is_empty())
-                    || version.get("versionMetadata").is_some_and(|v| !v.is_null())
                     || version.get("observability").is_some_and(|v| !v.is_null())
                     || version.get("cache").is_some_and(|v| !v.is_null())
                     || version.get("assetsRouting").is_some_and(|v| !v.is_null())
