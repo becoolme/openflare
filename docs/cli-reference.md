@@ -174,6 +174,12 @@ login/deploy/hostname/status/versions/logs/delete through the real CLI, and
 asserts the worker's actual ingress response. It is intentionally not part of
 the default `npm test` path.
 
+Control-plane Secrets Store deploys bind existing team-level plane rows by
+`storeId`/`secretName`; values never enter the version body or CLI output.
+`of secrets-store list|put|delete|publish` manages those rows, with secret
+values read only from stdin and successful mutations published explicitly.
+See [Secrets Store](bindings/secrets-store.md#control-plane-deploy-and-secret-management).
+
 Control-plane Vectorize deploys resolve `index_name` to existing
 server-minted plane indexes and fail closed on missing or immutable-spec
 mismatches. `of vectorize list|create|delete` manages those indexes; delete
