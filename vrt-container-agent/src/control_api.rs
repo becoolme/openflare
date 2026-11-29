@@ -2,8 +2,8 @@
 //!
 //! This is intentionally not part of the Docker API socket: workerd must not
 //! be able to mint activity for itself merely by speaking Docker protocol. The
-//! socket is filesystem-protected today; M2 identity injection replaces peer
-//! filesystem trust with authenticated tenant/infrastructure identity.
+//! control socket requires an HMAC-signed activity claim. Filesystem
+//! permissions are defense in depth only, not the authorization boundary.
 
 use std::io;
 use std::time::Duration;
@@ -13,7 +13,9 @@ use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::watch;
 use tokio::task::JoinSet;
 
-use crate::reaper::{valid_activity_base, ActivityTracker};
+use crate::control_auth::{verify_activity_claim, ControlAuthConfig, ControlAuthError};
+use crate::lease::now_unix_ms;
+use crate::reaper::ActivityTracker;
 
 const MAX_HEAD_BYTES: usize = 16 * 1024;
 const IO_TIMEOUT: Duration = Duration::from_secs(3);
@@ -23,6 +25,8 @@ pub async fn serve_control(
     listener: UnixListener,
     tracker: ActivityTracker,
     max_body_bytes: usize,
+    auth: ControlAuthConfig,
+    session_id: String,
     mut shutdown: watch::Receiver<bool>,
 ) {
     let mut tasks = JoinSet::new();
@@ -41,8 +45,13 @@ pub async fn serve_control(
                             continue;
                         }
                         let tracker = tracker.clone();
+                        let auth = auth.clone();
+                        let session_id = session_id.clone();
                         tasks.spawn(async move {
-                            if let Err(error) = handle_connection(stream, tracker, max_body_bytes).await {
+                            if let Err(error) =
+                                handle_connection(stream, tracker, max_body_bytes, auth, session_id)
+                                    .await
+                            {
                                 tracing::debug!(error = %error, "control connection failed");
                             }
                         });
@@ -79,6 +88,8 @@ async fn handle_connection(
     mut stream: UnixStream,
     tracker: ActivityTracker,
     max_body_bytes: usize,
+    auth: ControlAuthConfig,
+    session_id: String,
 ) -> io::Result<()> {
     let (head, head_len, initial) = read_head(&mut stream).await?;
     let mut headers = [httparse::EMPTY_HEADER; 32];
@@ -138,18 +149,40 @@ async fn handle_connection(
     }
     body.truncate(content_length);
 
-    let value: serde_json::Value = match serde_json::from_slice(&body) {
-        Ok(value) => value,
-        Err(_) => return write_json(&mut stream, 400, "{\"error\":\"invalid JSON\"}").await,
+    let signatures = request
+        .headers
+        .iter()
+        .filter(|header| header.name.eq_ignore_ascii_case("x-vrt-activity-sha256"))
+        .map(|header| header.value)
+        .collect::<Vec<_>>();
+    if signatures.len() != 1 {
+        return write_json(
+            &mut stream,
+            401,
+            "{\"error\":\"invalid activity signature\"}",
+        )
+        .await;
+    }
+    let claim = match verify_activity_claim(&body, signatures[0], &auth, &session_id, now_unix_ms())
+    {
+        Ok(claim) => claim,
+        Err(ControlAuthError::BadSignatureEncoding | ControlAuthError::BadSignature) => {
+            return write_json(
+                &mut stream,
+                401,
+                "{\"error\":\"invalid activity signature\"}",
+            )
+            .await;
+        }
+        Err(_) => {
+            return write_json(&mut stream, 400, "{\"error\":\"invalid activity claim\"}").await;
+        }
     };
-    let container = value
-        .as_object()
-        .and_then(|object| object.get("container"))
-        .and_then(serde_json::Value::as_str);
-    let Some(container) = container.filter(|name| valid_activity_base(name)) else {
-        return write_json(&mut stream, 400, "{\"error\":\"invalid container\"}").await;
-    };
-    tracker.record(container);
+
+    // The signed claim only proves the infrastructure control plane asserted
+    // activity for this exact container. Receipt time remains the sole activity
+    // timestamp; client time is used only for bounded claim expiry.
+    tracker.record(&claim.container);
     write_json(&mut stream, 200, "{\"ok\":true}").await
 }
 
@@ -188,6 +221,7 @@ async fn write_json(stream: &mut UnixStream, status: u16, body: &str) -> io::Res
     let text = match status {
         200 => "OK",
         400 => "Bad Request",
+        401 => "Unauthorized",
         404 => "Not Found",
         413 => "Payload Too Large",
         _ => "Internal Server Error",
@@ -203,7 +237,56 @@ async fn write_json(stream: &mut UnixStream, status: u16, body: &str) -> io::Res
 #[cfg(test)]
 mod tests {
     use super::*;
+    use hmac::{Hmac, Mac};
+    use sha2::Sha256;
     use tokio::net::UnixStream;
+    use vrt_securefs::{parse_service_secret, SecretPurpose, ServiceSecret};
+
+    const TENANT: &str = "tenant:test";
+    const SESSION: &str = "session-test";
+    const UNIQUE: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const ACTOR: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+
+    fn secret() -> ServiceSecret {
+        parse_service_secret(
+            b"0123456789abcdef0123456789abcdef",
+            SecretPurpose::ServiceHmac,
+        )
+        .unwrap()
+    }
+
+    fn auth() -> ControlAuthConfig {
+        ControlAuthConfig {
+            tenant_id: TENANT.into(),
+            secret: secret(),
+        }
+    }
+
+    fn sign(secret: &ServiceSecret, body: &[u8]) -> String {
+        let mut mac = <Hmac<Sha256> as Mac>::new_from_slice(secret.as_bytes()).unwrap();
+        mac.update(body);
+        hex::encode(mac.finalize().into_bytes())
+    }
+
+    fn claim_body(container: &str, expires_ms: u64) -> Vec<u8> {
+        format!(
+            "{{\"schemaVersion\":1,\"tenantId\":\"{TENANT}\",\"workerId\":\"w-test\",\"className\":\"Counter\",\"uniqueKey\":\"{UNIQUE}\",\"actorId\":\"{ACTOR}\",\"container\":\"{container}\",\"expiresAtUnixMs\":{expires_ms}}}"
+        )
+        .into_bytes()
+    }
+
+    fn request(body: &[u8], signature: Option<String>) -> Vec<u8> {
+        let sig = signature
+            .map(|sig| format!("X-Vrt-Activity-Sha256: {sig}\r\n"))
+            .unwrap_or_default();
+        let mut wire = format!(
+            "POST /v1/activity HTTP/1.1\r\nHost: control\r\nContent-Length: {}\r\n{sig}\r\n",
+            body.len()
+        )
+        .into_bytes();
+        wire.extend_from_slice(body);
+        wire
+    }
 
     async fn control_roundtrip(request: &[u8]) -> (ActivityTracker, Vec<u8>) {
         let dir = tempfile::tempdir().unwrap();
@@ -213,7 +296,7 @@ mod tests {
         let server_tracker = tracker.clone();
         let server = tokio::spawn(async move {
             let (stream, _) = listener.accept().await.unwrap();
-            handle_connection(stream, server_tracker, 4096)
+            handle_connection(stream, server_tracker, 4096, auth(), SESSION.to_string())
                 .await
                 .unwrap();
         });
@@ -226,29 +309,40 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn valid_activity_is_recorded() {
-        let body = b"{\"container\":\"workerd-session-object\"}";
-        let request = format!(
-            "POST /v1/activity HTTP/1.1\r\nHost: control\r\nContent-Length: {}\r\n\r\n",
-            body.len()
-        );
-        let mut wire = request.into_bytes();
-        wire.extend_from_slice(body);
-        let (tracker, response) = control_roundtrip(&wire).await;
+    async fn signed_valid_activity_is_recorded() {
+        let container = format!("workerd-{SESSION}-{UNIQUE}-{ACTOR}");
+        let body = claim_body(&container, crate::lease::now_unix_ms() + 10_000);
+        let sig = sign(&secret(), &body);
+        let (tracker, response) = control_roundtrip(&request(&body, Some(sig))).await;
         assert!(String::from_utf8_lossy(&response).starts_with("HTTP/1.1 200"));
         assert_eq!(tracker.len(), 1);
     }
 
     #[tokio::test]
-    async fn proxy_suffix_and_encoded_aliases_are_rejected() {
-        for name in ["workerd-session-object-proxy", "encoded%2Fobject"] {
-            let body = format!("{{\"container\":\"{name}\"}}");
-            let request = format!(
-                "POST /v1/activity HTTP/1.1\r\nHost: control\r\nContent-Length: {}\r\n\r\n{}",
-                body.len(),
-                body
-            );
-            let (tracker, response) = control_roundtrip(request.as_bytes()).await;
+    async fn missing_or_bad_signature_is_unauthorized() {
+        let container = format!("workerd-{SESSION}-{UNIQUE}-{ACTOR}");
+        let body = claim_body(&container, crate::lease::now_unix_ms() + 10_000);
+        let (tracker, response) = control_roundtrip(&request(&body, None)).await;
+        assert!(String::from_utf8_lossy(&response).starts_with("HTTP/1.1 401"));
+        assert_eq!(tracker.len(), 0);
+
+        let (tracker, response) = control_roundtrip(&request(&body, Some("00".repeat(32)))).await;
+        assert!(String::from_utf8_lossy(&response).starts_with("HTTP/1.1 401"));
+        assert_eq!(tracker.len(), 0);
+    }
+
+    #[tokio::test]
+    async fn proxy_suffix_and_encoded_actor_aliases_are_rejected() {
+        for actor in ["object-proxy", "encoded%2Fobject"] {
+            let unique = UNIQUE;
+            let container = format!("workerd-{SESSION}-{unique}-{actor}");
+            let body = format!(
+                "{{\"schemaVersion\":1,\"tenantId\":\"{TENANT}\",\"workerId\":\"w-test\",\"className\":\"Counter\",\"uniqueKey\":\"{unique}\",\"actorId\":\"{actor}\",\"container\":\"{container}\",\"expiresAtUnixMs\":{}}}",
+                crate::lease::now_unix_ms() + 10_000
+            )
+            .into_bytes();
+            let sig = sign(&secret(), &body);
+            let (tracker, response) = control_roundtrip(&request(&body, Some(sig))).await;
             assert!(String::from_utf8_lossy(&response).starts_with("HTTP/1.1 400"));
             assert_eq!(tracker.len(), 0);
         }

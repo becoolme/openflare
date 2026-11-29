@@ -13,6 +13,7 @@ use std::time::{Duration, Instant};
 
 use tokio::sync::watch;
 
+use crate::control_auth::ControlAuthConfig;
 use crate::docker_control::{ContainerSummary, DockerControl};
 use crate::lease::{now_unix_ms, LeaseWatchConfig, LeaseWatcher};
 
@@ -27,6 +28,10 @@ pub struct ReaperConfig {
     /// Docker stop timeout (`?t=`). Docker sends SIGKILL after this grace.
     pub stop_grace_seconds: u64,
     pub max_control_body_bytes: usize,
+    /// Authenticated identity/channel configuration for shim activity claims.
+    /// Mandatory: the control socket is never an unauthenticated filesystem-trust
+    /// interface outside tests.
+    pub control_auth: ControlAuthConfig,
     /// Optional second reclamation path: stop groups whose DO placement lease
     /// is missing, expired, or held by another cell.
     pub lease_watch: Option<LeaseWatchConfig>,
@@ -52,6 +57,7 @@ impl ReaperConfig {
         if self.max_control_body_bytes == 0 {
             return Err("reaper control body limit must be greater than zero".to_string());
         }
+        self.control_auth.validate()?;
         if let Some(lease_watch) = &self.lease_watch {
             lease_watch.validate()?;
         }
@@ -453,6 +459,17 @@ mod tests {
         }
     }
 
+    fn test_control_auth() -> ControlAuthConfig {
+        ControlAuthConfig {
+            tenant_id: "tenant:test".to_string(),
+            secret: vrt_securefs::parse_service_secret(
+                b"0123456789abcdef0123456789abcdef",
+                vrt_securefs::SecretPurpose::ServiceHmac,
+            )
+            .unwrap(),
+        }
+    }
+
     fn config(timeout_ms: u64) -> ReaperConfig {
         ReaperConfig {
             control_listen_path: PathBuf::from("/tmp/control.sock"),
@@ -461,6 +478,7 @@ mod tests {
             sweep_interval: Duration::from_millis(10),
             stop_grace_seconds: 1,
             max_control_body_bytes: 1024,
+            control_auth: test_control_auth(),
             lease_watch: None,
         }
     }

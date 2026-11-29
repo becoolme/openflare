@@ -788,8 +788,39 @@ spawn per-tenant agents, signed activity identity is still pending, and the imag
 build/pinning supply chain is a later M2/M4 item. `containers` therefore remains
 unsupported as a user-facing wrangler deploy key until those pieces land.
 
+## M2.3 authenticated activity claims
+
+The reaper control socket no longer treats filesystem reachability as proof of
+infrastructure identity. `POST /v1/activity` requires exactly one
+`X-Vrt-Activity-Sha256` header containing lowercase-hex HMAC-SHA256 over the
+exact bounded request body. The body is a typed schema-v1 claim with
+`tenantId`, `workerId`, `className`, `uniqueKey`, `actorId`, `container`, and
+`expiresAtUnixMs`.
+
+Verification order is deliberate: signature first, JSON second, typed identity
+third. The tenant must exactly match the per-tenant agent configuration; the
+container must canonicalize to
+`workerd-<session>-<uniqueKey>-<actorId>`; proxy-suffixed and encoded-alias
+object identities fail closed. Claim expiry is bounded to 30 seconds in the
+future, so a captured claim cannot indefinitely refresh activity. Expiry is a
+replay bound only — receipt time at the agent remains the sole last-active
+timestamp.
+
+The HMAC secret is loaded with the shared `vrt_securefs::load_service_secret`
+rules: regular file, owner-only `0600`, correct owner, bounded size, printable
+non-space ASCII, minimum 32 bytes, no known placeholder or repeated-byte key.
+CLI wiring requires `--control-tenant-id` and `--control-auth-secret-file`
+together with the reaper socket/session flags; partial configuration fails
+startup. Secret rotation currently requires agent restart and must be
+orchestrated by the host.
+
+Remaining boundary: this commits the verifier/protocol side. vrt-host shim
+issuance, secret provisioning/rotation, agent lifecycle, and replacement of the
+sidecar `NET_ADMIN` shape heuristic are still pending.
+
 ## Changelog
 
+- 2026-11-29: documented M2.3 authenticated activity claims: exact-body HMAC, typed tenant/worker/class/container identity, canonical container binding, bounded replay expiry, 0600 secret loading, and the remaining shim provisioning boundary.
 - 2026-11-29: documented the M2.2 typed render protocol, per-tenant agent socket/session derivation, digest-only image invariant, and platform-owned empty container privileges.
 - 2026-11-29: documented M1.5 placement-lease-linked reclamation: read-only
   fs lease watching, longest-prefix uniqueKey/actorId mapping, local holder and

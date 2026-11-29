@@ -5,7 +5,9 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::Duration;
 
-use vrt_container_agent::{run, AgentConfig, LeaseWatchConfig, PolicyConfig, ReaperConfig};
+use vrt_container_agent::{
+    run, AgentConfig, ControlAuthConfig, LeaseWatchConfig, PolicyConfig, ReaperConfig,
+};
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().collect();
@@ -68,6 +70,8 @@ fn parse_args(args: &[String]) -> Result<ParseOutcome, String> {
     let mut policy_memory_bytes = 256u64 * 1024 * 1024;
     let mut reaper_session_id: Option<String> = None;
     let mut reaper_control_socket: Option<PathBuf> = None;
+    let mut control_tenant_id: Option<String> = None;
+    let mut control_auth_secret_file: Option<PathBuf> = None;
     let mut reaper_inactivity_timeout_ms = 300_000u64;
     let mut reaper_sweep_interval_ms = 5_000u64;
     let mut reaper_stop_grace_seconds = 10u64;
@@ -122,6 +126,10 @@ fn parse_args(args: &[String]) -> Result<ParseOutcome, String> {
             "--reaper-control-socket" => {
                 reaper_control_socket = Some(PathBuf::from(value(flag)?));
             }
+            "--control-tenant-id" => control_tenant_id = Some(value(flag)?),
+            "--control-auth-secret-file" => {
+                control_auth_secret_file = Some(PathBuf::from(value(flag)?));
+            }
             "--reaper-inactivity-timeout-ms" => {
                 reaper_inactivity_timeout_ms = value(flag)?.parse().map_err(|_| {
                     "--reaper-inactivity-timeout-ms must be a positive integer".to_string()
@@ -163,8 +171,18 @@ fn parse_args(args: &[String]) -> Result<ParseOutcome, String> {
             policy_memory_bytes,
         ));
     }
-    match (reaper_session_id, reaper_control_socket) {
-        (Some(session_id), Some(control_listen_path)) => {
+    match (
+        reaper_session_id,
+        reaper_control_socket,
+        control_tenant_id,
+        control_auth_secret_file,
+    ) {
+        (Some(session_id), Some(control_listen_path), Some(tenant_id), Some(secret_path)) => {
+            let secret = vrt_securefs::load_service_secret(
+                &secret_path,
+                vrt_securefs::SecretPurpose::ServiceHmac,
+            )
+            .map_err(|error| format!("control auth secret file: {error}"))?;
             config.reaper = Some(ReaperConfig {
                 control_listen_path,
                 session_id,
@@ -172,13 +190,14 @@ fn parse_args(args: &[String]) -> Result<ParseOutcome, String> {
                 sweep_interval: Duration::from_millis(reaper_sweep_interval_ms),
                 stop_grace_seconds: reaper_stop_grace_seconds,
                 max_control_body_bytes: 4096,
+                control_auth: ControlAuthConfig { tenant_id, secret },
                 lease_watch: None,
             });
         }
-        (None, None) => {}
+        (None, None, None, None) => {}
         _ => {
             return Err(
-                "--reaper-session-id and --reaper-control-socket must be provided together"
+                "--reaper-session-id, --reaper-control-socket, --control-tenant-id and --control-auth-secret-file must be provided together"
                     .to_string(),
             );
         }
