@@ -106,12 +106,12 @@ impl ContainerProvisioner {
                 "schema": CONTAINER_TENANT_DESCRIPTOR_SCHEMA,
                 "tenantId": tenant,
                 "imageDigests": digests,
-                // The workerd ContainerClient owns CF inactivity semantics. Do
-                // not enable the independent reaper until a truthful activity
-                // source exists; unsigned/time-only claims would otherwise
-                // stop still-active containers. Lease-linked reclamation is
-                // wired separately when that boundary is implemented.
-                "reaper": false,
+                // workerd opens an automatic long-lived monitor wait after
+                // every start/adoption. The agent uses that exact connection
+                // as lifecycle ownership evidence, so the backstop can be
+                // enabled without inferring activity from Docker control
+                // traffic or unsigned time-only claims.
+                "reaper": true,
             });
             let bytes = serde_json::to_vec(&body)
                 .map_err(|error| io::Error::other(format!("descriptor encode: {error}")))?;
@@ -374,7 +374,7 @@ mod tests {
         );
         let descriptor: serde_json::Value =
             serde_json::from_slice(&std::fs::read(&descriptor_path).unwrap()).unwrap();
-        assert_eq!(descriptor["reaper"], false);
+        assert_eq!(descriptor["reaper"], true);
         let digests: Vec<&str> = descriptor["imageDigests"]
             .as_array()
             .unwrap()
