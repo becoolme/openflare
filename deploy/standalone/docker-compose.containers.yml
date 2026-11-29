@@ -16,6 +16,18 @@
 # Production wiring must use runsc or fail closed.
 
 services:
+
+  # Containers REQUIRE host networking in this development overlay. workerd
+  # discovers the sidecar's Docker-published ingress port but dials it as
+  # 127.0.0.1:<port>; that is only truthful when vrt-host/workerd share the
+  # Docker host network namespace. The base bridge topology cannot represent
+  # that upstream assumption. This is intentionally local-development wiring:
+  # production vrt-host already runs on the host network. Compose port
+  # publishing is therefore disabled here and the ingress remains port 8080.
+  vrt-host:
+    network_mode: host
+    ports: !reset []
+
   vrt-init:
     command:
       - init
@@ -28,7 +40,7 @@ services:
       - --workerd
       - /usr/local/bin/workerd
       - --ingress-listen
-      - 0.0.0.0:8080
+      - 0.0.0.0:${VRT_PORT:-8080}
       - --metrics-listen
       - 0.0.0.0:9494
       - --provider-metrics-listen

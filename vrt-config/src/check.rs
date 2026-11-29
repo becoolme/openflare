@@ -214,6 +214,7 @@ pub fn isolated_variant(text: &str, scratch: &Path) -> Result<String, std::io::E
     let scratch = scratch.canonicalize()?;
     let scratch = scratch.as_path();
     let text = loopback_socket_variant(text);
+    let text = container_socket_variant(&text);
     let out = rewrite_disks_to(&text, scratch)?;
     const MARK: &str = "disk = (path = \"";
     // Format-drift guard: if the emit ever stops matching
@@ -242,6 +243,29 @@ pub fn isolated_variant(text: &str, scratch: &Path) -> Result<String, std::io::E
         ));
     }
     Ok(out)
+}
+
+/// The container engine's Docker endpoint is not a listener socket, but it is
+/// still a live host resource. workerd does not connect to it during a pure
+/// config load, yet the twin must not retain a path that could reach the
+/// per-tenant agent if that upstream behavior ever changes. Replace the
+/// emit-confined `socketPath = "unix:..."` value with the same intentionally
+/// unresolvable designator workerd's own unit tests use.
+fn container_socket_variant(text: &str) -> String {
+    const MARK: &str = "socketPath = \"unix:";
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(i) = rest.find(MARK) {
+        out.push_str(&rest[..i]);
+        let inner = &rest[i..];
+        let Some(e) = inner.find("\",") else {
+            break;
+        };
+        out.push_str("socketPath = \"docker-addr\"");
+        rest = &inner[e + 1..];
+    }
+    out.push_str(rest);
+    out
 }
 
 /// Shared `disk = (path = "\u{2026}")` rewriter — every disk service path is
@@ -719,6 +743,20 @@ mod tests {
         assert!(scratch.join("disk-0").is_dir() && scratch.join("disk-1").is_dir());
         // localDisk still names the disk SERVICE — unchanged.
         assert!(out.contains("localDisk = \"ds\""));
+    }
+
+    #[test]
+    fn isolated_variant_scrubs_container_engine_endpoint() {
+        let dir = tmpdir("iso-container");
+        let scratch = dir.join("scratch");
+        let text = SAMPLE.replace(
+            "    ( name = \"bb\", external = (http = ()) ),\n",
+            "    ( name = \"bb\", external = (http = ()) ),\n    ( name = \"wc\", worker = ( containerEngine = (localDocker = (socketPath = \"unix:/data/container-agent/sockets/local.sock\", containerEgressInterceptorImage = \"example/proxy@sha256:abc\", sessionId = \"vrt-local\")) ) ),\n",
+        );
+        let out = isolated_variant(&text, &scratch).unwrap();
+        assert!(!out.contains("/data/container-agent"), "{out}");
+        assert!(out.contains("socketPath = \"docker-addr\", containerEgressInterceptorImage"), "{out}");
+        assert!(!out.contains("docker-addr\"\""), "{out}");
     }
 
     const PREWARM_SAMPLE: &str = "const config :Workerd.Config = (\n  services = [\n    ( name = \"w1\", worker = (\n        durableObjectStorage = (localDisk = \"ds\"),\n    ) ),\n    ( name = \"ds\", disk = (path = \"/live/do-store/w_abc\", writable = true) ),\n  ],\n  sockets = [\n    ( name = \"sock-w1\", address = \"unix:gen9/sock/w1.sock\", http = (), service = \"w1\" ),\n    ( name = \"vrt-waituntil\", address = \"unix:gen9/sock/vrt-waituntil.sock\", http = (), service = \"vrt-wu-probe\" ),\n    ( name = \"vrt-switch\", address = \"unix:gen9/sock/vrt-sw.sock\", http = (), service = \"vrt-wu-probe\" ),\n  ],\n);\n";

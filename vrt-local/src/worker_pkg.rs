@@ -1826,6 +1826,26 @@ pub fn assemble(
     if meta.containers.len() > 32 {
         return Err(LocalError::Worker("too many containers"));
     }
+    // CF's legacy default shares the host PID namespace. The platform agent
+    // correctly refuses that Docker create shape, so a container deployment
+    // must opt into the isolated PID-namespace semantics at deploy time
+    // rather than fail later inside startAndWaitForPort.
+    if !meta.containers.is_empty() {
+        let pid_isolated = (meta.compatibility_date.as_str() >= "2026-04-01"
+            || meta
+                .compatibility_flags
+                .iter()
+                .any(|flag| flag == "containers_pid_namespace"))
+            && !meta
+                .compatibility_flags
+                .iter()
+                .any(|flag| flag == "no_containers_pid_namespace");
+        if !pid_isolated {
+            return Err(LocalError::Worker(
+                "containers require containers_pid_namespace compatibility",
+            ));
+        }
+    }
     let mut seen_container_classes = std::collections::BTreeSet::new();
     for c in &meta.containers {
         valid_do_name(&c.class_name)?;
@@ -3337,7 +3357,7 @@ mod module_rules_tests {
 
 
     fn container_meta(image: &str) -> WorkerToml {
-        meta(&format!(
+        let mut meta = meta(&format!(
             r#"[[durableObjectMigrations]]
 newSqliteClasses = ["Counter"]
 [[durableObjectBindings]]
@@ -3347,7 +3367,9 @@ className = "Counter"
 className = "Counter"
 image = "{image}"
 "#
-        ))
+        ));
+        meta.compatibility_flags = vec!["containers_pid_namespace".to_string()];
+        meta
     }
 
     fn assemble_container(meta: WorkerToml) -> Result<PackedWorker, LocalError> {
@@ -3425,6 +3447,36 @@ image = "registry.example/nginx@sha256:{}"
 
 
     #[test]
+    fn containers_reject_legacy_host_pid_namespace_semantics() {
+        let digest = format!("registry.example/nginx@sha256:{}", "a".repeat(64));
+        let legacy = meta(&format!(
+            r#"[[durableObjectMigrations]]
+newSqliteClasses = ["Counter"]
+[[durableObjectBindings]]
+name = "COUNTER"
+className = "Counter"
+[[containers]]
+className = "Counter"
+image = "{digest}"
+"#
+        ));
+        let err = match assemble_container(legacy) {
+            Ok(_) => panic!("legacy host pid namespace must fail"),
+            Err(error) => error.to_string(),
+        };
+        assert!(err.contains("containers_pid_namespace"), "{err}");
+
+        let mut dated = container_meta(&digest);
+        dated.compatibility_flags.clear();
+        dated.compatibility_date = "2026-04-01".to_string();
+        assert!(assemble_container(dated).is_ok());
+
+        let mut disabled = container_meta(&digest);
+        disabled.compatibility_flags = vec!["no_containers_pid_namespace".to_string()];
+        assert!(assemble_container(disabled).is_err());
+    }
+
+    #[test]
     fn containers_reject_duplicate_non_sqlite_cross_script_and_bad_policy() {
         let image = format!("registry.example/nginx@sha256:{}", "a".repeat(64));
 
@@ -3498,7 +3550,7 @@ image = "{image}"
             format!(
                 r#"name = "svc"
 main = "index.mjs"
-compatibility_date = "2025-01-01"
+compatibility_date = "2026-04-01"
 no_bundle = true
 
 [durable_objects]
@@ -3542,6 +3594,8 @@ schedulingPolicy = "durable_object"
 web = "registry.example/web@sha256:{digest}"
 "#
         ));
+        let mut m = m;
+        m.compatibility_flags = vec!["containers_pid_namespace".to_string()];
         let packed = assemble_container(m).unwrap();
         assert_eq!(packed.containers[0].named_images.len(), 1);
         assert_eq!(packed.containers[0].named_images[0].name, "web");

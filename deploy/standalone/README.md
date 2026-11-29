@@ -57,7 +57,12 @@ live on one device, so this quick-start stack passes
 into the standalone stack without exposing the real Docker socket to workerd:
 
 ```sh
-VRT_CONTAINER_INTERCEPTOR_IMAGE=example/proxy@sha256:<64 hex> VRT_CONTAINER_INTERCEPTOR_DIGEST=sha256:<64 hex> WORKERD_SOURCE=file WORKERD_SHA256=$WORKERD_SHA256 docker compose   -f deploy/standalone/docker-compose.yml   -f deploy/standalone/docker-compose.containers.yml   up --build
+VRT_CONTAINER_INTERCEPTOR_IMAGE=example/proxy@sha256:<64 hex> \
+WORKERD_SOURCE=file WORKERD_SHA256=$WORKERD_SHA256 \
+docker compose \
+  -f deploy/standalone/docker-compose.yml \
+  -f deploy/standalone/docker-compose.containers.yml \
+  up --build
 ```
 
 The overlay makes `of init` render the three container-agent directories plus
@@ -67,6 +72,24 @@ workerd see only derived per-tenant agent sockets in the shared `/data` volume.
 The supervisor reads vrt-host's dynamic placement holder from
 `/data/container-agent/descriptors/lease-holder` and watches the fs placement
 root `/data/objstore/do` for lease-linked reclamation.
+
+The overlay also puts `vrt-host` on Docker host networking. This is not a
+cosmetic simplification: workerd discovers the sidecar's published ingress port
+but dials it as `127.0.0.1:<port>`, so workerd must share the Docker host
+network namespace for `getTcpPort()` to be truthful. Compose port publishing is
+disabled in the overlay and the ingress binds directly on `VRT_PORT` (default
+8080; the e2e uses 18089 to avoid collisions). Production already runs vrt-host
+on the host network; do not treat the bridge-network base compose topology as a
+valid containers topology.
+
+`e2e-containers.sh` is the executable acceptance gate. It builds the stack,
+deploys `examples/standalone-container` (digest-pinned nginx), verifies the
+unchanged CF-style `startAndWaitForPort`/`getTcpPort(80).fetch` path, and
+asserts exactly one app+sidecar pair for the invocation's isolated tenant
+session. Container workers must enable the `containers_pid_namespace`
+compatibility semantics (compatibility date `2026-04-01` or newer, or the
+explicit enable flag); the legacy host PID namespace shape is rejected at
+deploy time because the agent must never allow it.
 
 This is development wiring, not production isolation: the default container
 runtime is `runc` because Docker Desktop/Orbstack does not install `runsc`.
