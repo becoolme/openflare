@@ -174,6 +174,14 @@ login/deploy/hostname/status/versions/logs/delete through the real CLI, and
 asserts the worker's actual ingress response. It is intentionally not part of
 the default `npm test` path.
 
+Control-plane deploy preserves wrangler typed `[vars]`: strings remain plane
+worker vars, while numbers, booleans, nulls, arrays and objects are submitted
+as typed JSON values and become version-scoped `jsonVars` plane-side. Each
+non-string value is limited to 16 KiB when JSON-encoded. `--var` overrides
+remain string values, matching their CLI input shape. Standalone deploys keep
+the legacy compatibility behavior of JSON-encoding non-string vars into text
+bindings.
+
 Control-plane `versions list` prints the plane's version records as JSON.
 `rollback` activates an existing version through the plane and publishes the
 cell; it does not create a new version. Control-plane `hostnames` reads the
