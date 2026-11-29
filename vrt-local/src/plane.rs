@@ -924,6 +924,32 @@ pub fn plane_version_metadata(bindings: &serde_json::Value) -> Result<Option<Str
     }
 }
 
+fn valid_plane_secrets_store_identifier(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 100
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-'))
+}
+
+/// Validate one Secrets Store target and derive its plane resource ref.
+pub fn plane_secrets_store_target(
+    store_id: &str,
+    secret_name: &str,
+) -> Result<String, String> {
+    if !valid_plane_secrets_store_identifier(store_id) {
+        return Err("Secrets Store storeId must match [A-Za-z0-9_.-]{1,100}".into());
+    }
+    if !valid_plane_secrets_store_identifier(secret_name) {
+        return Err("Secrets Store secretName must match [A-Za-z0-9_.-]{1,100}".into());
+    }
+    let secret_ref = format!("secrets-store:{store_id}:{secret_name}");
+    if secret_ref.len() > 256 {
+        return Err("Secrets Store secretRef exceeds 256 characters".into());
+    }
+    Ok(secret_ref)
+}
+
 /// Plane Flagship app ids are stricter than standalone's generic identifier
 /// rule because they render into wrapped-binding names plane-side.
 pub fn valid_plane_flagship_app_id(app_id: &str) -> bool {
@@ -1045,6 +1071,13 @@ pub async fn translate_plane_bindings(
     let d1_cfg = object_entries(bindings.get("d1"));
     let queue_cfg = object_entries(bindings.get("queue"));
     let service_cfg = object_entries(bindings.get("service"));
+    let secrets_store_cfg = match bindings.get("secretsStore") {
+        None | Some(serde_json::Value::Null) => Vec::new(),
+        Some(serde_json::Value::Object(map)) => {
+            map.iter().map(|(k, v)| (k.as_str(), v)).collect::<Vec<_>>()
+        }
+        _ => return Err("[bindings].secretsStore must be a binding-to-config object".into()),
+    };
     let vectorize_cfg = match bindings.get("vectorize") {
         None | Some(serde_json::Value::Null) => Vec::new(),
         Some(serde_json::Value::Object(map)) => {
@@ -1076,7 +1109,6 @@ pub async fn translate_plane_bindings(
     };
     for (key, label) in [
         ("k2", "K2 streams"),
-        ("secretsStore", "secrets-store bindings"),
         ("pg", "PostgreSQL bindings"),
         ("hyperdrive", "Hyperdrive bindings"),
         ("assets", "asset bindings"),
@@ -1121,6 +1153,17 @@ pub async fn translate_plane_bindings(
         Some(
             client
                 .get(&format!("/api/v1/cells/{cell}/queues?teamId={team}"))
+                .await?,
+        )
+    };
+    let secrets_store_list = if secrets_store_cfg.is_empty() {
+        None
+    } else {
+        Some(
+            client
+                .get(&format!(
+                    "/api/v1/cells/{cell}/teams/{team}/secrets-store"
+                ))
                 .await?,
         )
     };
@@ -1287,6 +1330,52 @@ pub async fn translate_plane_bindings(
                 .map_err(|_| "service props canonical JSON is not UTF-8")?);
         }
         push(binding)?;
+    }
+    for (name, config) in secrets_store_cfg {
+        let object = config.as_object().ok_or_else(|| {
+            format!("[bindings].secretsStore.{name} must be a config object")
+        })?;
+        for key in object.keys() {
+            if !matches!(key.as_str(), "storeId" | "secretName") {
+                return Err(format!("secrets-store binding {name} has unknown field '{key}'"));
+            }
+        }
+        let store_id = match object.get("storeId") {
+            None | Some(serde_json::Value::Null) => "default",
+            Some(serde_json::Value::String(value)) => value.as_str(),
+            _ => return Err(format!("secrets-store binding {name}.storeId must be a string")),
+        };
+        let secret_name = object
+            .get("secretName")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| format!("secrets-store binding {name}.secretName must be a string"))?;
+        let secret_ref = plane_secrets_store_target(store_id, secret_name)
+            .map_err(|e| format!("secrets-store binding {name}: {e}"))?;
+        let list = secrets_store_list
+            .as_ref()
+            .expect("secrets-store list loaded when bindings exist");
+        let rows = list
+            .get("secrets")
+            .and_then(|v| v.as_array())
+            .ok_or("plane response has no secrets list")?;
+        let exists = rows.iter().any(|row| {
+            (row.get("store_id").or_else(|| row.get("storeId")).and_then(|v| v.as_str())
+                == Some(store_id))
+                && (row.get("secret_name").or_else(|| row.get("secretName")).and_then(|v| v.as_str())
+                    == Some(secret_name))
+        });
+        if !exists {
+            return Err(format!(
+                "secrets-store binding {name}: secret '{store_id}/{secret_name}' not found; create it with `of secrets-store put`"
+            ));
+        }
+        push(serde_json::json!({
+            "name": name,
+            "type": "SECRETS_STORE",
+            "resourceId": secret_ref,
+            "storeId": store_id,
+            "secretName": secret_name,
+        }))?;
     }
     for (name, config) in vectorize_cfg {
         let object = config.as_object().ok_or_else(|| {
@@ -2075,6 +2164,30 @@ mod tests {
                 serde_json::json!({"name":"UNSAFE","type":"UNSAFE_EVAL","resourceId":"unsafe-eval"}),
             ]
         );
+    }
+
+    #[tokio::test]
+    async fn secrets_store_translation_validates_shape_without_io() {
+        let profile = PlaneProfile {
+            url: "http://127.0.0.1:9".into(),
+            token: token(),
+            cell_id: None,
+            team_id: None,
+        };
+        let client = PlaneClient::new(&profile).unwrap();
+        for value in [
+            serde_json::json!({"secretsStore": {"S": {"storeId":"bad/store","secretName":"x"}}}),
+            serde_json::json!({"secretsStore": {"S": {"secretName":"bad/name"}}}),
+            serde_json::json!({"secretsStore": {"S": {"storeId":"default","secretName":"x","extra":true}}}),
+            serde_json::json!({"secretsStore": {"S": "default/x"}}),
+        ] {
+            assert!(
+                translate_plane_bindings(&client, "local", "local", &value)
+                    .await
+                    .is_err(),
+                "{value}"
+            );
+        }
     }
 
     #[tokio::test]
