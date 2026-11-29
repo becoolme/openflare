@@ -909,9 +909,14 @@ agent runtime per tenant. The descriptor is deliberately small and typed:
 
 ```json
 {
-  "schema": "vrt-container-tenant/v1",
+  "schema": "vrt-container-tenant/v4",
   "tenantId": "tenant:alpha",
   "imageDigests": ["sha256:<64 lowercase hex>"],
+  "imageReferences": {
+    "sha256:<64 lowercase hex>": "registry.example/app@sha256:<64 lowercase hex>"
+  },
+  "imageResources": {},
+  "containerQuotas": {},
   "reaper": true
 }
 ```
@@ -931,7 +936,13 @@ state's authorization input to the Docker create boundary: tenant-controlled
 `start({image})` values may resolve only to those exact immutable digests, plus
 explicit platform digests such as the egress interceptor. This list is required
 because workerd accepts arbitrary image strings under the `durable_object`
-scheduling policy.
+scheduling policy. `imageReferences` must exactly cover `imageDigests` and map
+each digest to the signed immutable repository reference; it carries no registry
+credential. It is the future image-preparation input because a bare digest does
+not identify which registry/repository can serve the manifest. Multiple signed
+uses of one digest are allowed only through the exact same reference; different
+repositories for the same digest are ambiguous registry/credential authority
+and fail closed.
 
 Provisioning is fail closed. Malformed descriptors, descriptor/file-name
 mismatch, invalid digest shape, capacity overflow, invalid or missing control
@@ -1019,6 +1030,11 @@ declaration on a host without its data plane.
   conflict compensation (delete/retry); using it for admission failure could
   destroy an existing same-name application container. The 429 response is not
   retried by that path and remains fail closed.
+- 2026-12-01: implement descriptor schema `vrt-container-tenant/v4` image
+  reference projection. `imageDigests` remains the enforcement key, while the
+  new exact `imageReferences` map preserves registry/repository identity needed
+  for future authenticated image preparation. Conflicting repositories for one
+  digest fail closed; no pull or registry credential brokering is implemented yet.
 - 2026-12-01: implement descriptor schema `vrt-container-tenant/v3` and local
   default-policy `maxInstances` admission. vrt-host projects quotas by
   server-minted DO `uniqueKey` plus governed image digest; the agent recognizes
