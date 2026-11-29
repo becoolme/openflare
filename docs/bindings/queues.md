@@ -130,6 +130,35 @@ standalone `of serve` loop (1 s cadence).
   maximum" instead); the standalone dispatcher runs on a fixed 1 s tick
   inside `of serve`.
 
+## Control-plane CLI operations
+
+Against a control-plane profile, metadata commands are
+`of queues list|create|delete`. Data/operations commands are:
+
+```text
+of queues update <name|queue-id> --delivery-delay-seconds <n>
+of queues send <name|queue-id> [body] [--file <f|->] [--content-type text|json|bytes] [--delay-secs <n>]
+of queues stats <name|queue-id>
+```
+
+A positional queue is resolved as a unique team-scoped name or id. `send` is
+an asynchronous `QUEUE_SEND` cell op; the CLI waits up to `--wait-ms` (default
+10000, maximum 30000) and prints only the terminal result. The plane currently
+accepts UTF-8 string bodies even for `contentType=bytes`; the CLI therefore
+rejects non-UTF-8 input instead of corrupting binary data. JSON content is
+validated client-side. `update` and `stats` are direct APIs, not ops.
+
+Control-plane `of deploy` also translates `queues.consumers` /
+`[[queueConsumers]]` into the plane version schema. Queue and dead-letter queue
+references may use a unique team-scoped display name or server-minted id; the
+CLI resolves them before submission and fails closed on missing or ambiguous
+resources. `deadLetterQueue` must differ from `queue`, duplicate consumers are
+rejected, and consumer numeric bounds match the plane schema (`maxBatchSize`
+1–100, `maxBatchTimeoutMs` whole seconds up to 60000, `maxRetries` 0–100,
+`retryDelaySeconds` 0–86400, `maxConcurrency` 1–1000). Deploying a config with
+no consumers is authoritative and removes the worker's previous consumers, just
+like other version-scoped config.
+
 ## Unsupported keys and error shape
 
 - `queues` may only contain `producers` and `consumers` — anything else
@@ -154,3 +183,8 @@ standalone `of serve` loop (1 s cadence).
   — provider wire and end-to-end tests.
 - `vrt-sql/tests/queue_tests.rs` — queue backend tests.
 - `vrt-host/tests/delivery_e2e.rs` — dispatch/delivery end-to-end tests.
+
+## Changelog
+
+- 2026-11-29: Documented control-plane queue update, send, stats, asynchronous send semantics, and the UTF-8 body boundary.
+- 2026-11-29: Documented control-plane deploy translation for queue consumers, including id resolution, DLQ validation, numeric bounds, and authoritative removal semantics.

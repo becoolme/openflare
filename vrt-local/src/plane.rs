@@ -297,6 +297,14 @@ impl PlaneClient {
         self.request(reqwest::Method::POST, path, Some(body)).await
     }
 
+    pub async fn patch(
+        &self,
+        path: &str,
+        body: serde_json::Value,
+    ) -> Result<serde_json::Value, String> {
+        self.request(reqwest::Method::PATCH, path, Some(body)).await
+    }
+
     pub async fn put(
         &self,
         path: &str,
@@ -367,6 +375,88 @@ pub fn id_segment(raw: &str) -> Result<String, String> {
     Ok(encoded)
 }
 
+fn insert_secret_upload(
+    uploads: &mut BTreeMap<String, String>,
+    key: &str,
+    value: &str,
+) -> Result<(), String> {
+    if value.is_empty() {
+        return Err(format!("secret '{key}' has an empty value"));
+    }
+    if let Some(existing) = uploads.get(key) {
+        if existing != value {
+            return Err(format!(
+                "secret inputs map conflicting values to binding '{key}'"
+            ));
+        }
+    } else {
+        uploads.insert(key.to_string(), value.to_string());
+    }
+    Ok(())
+}
+
+/// Plan the control-plane worker-secret writes for a deploy. OpenFlare's
+/// standalone `[secrets]` table maps binding names to local secret refs,
+/// while the control plane stores one encrypted value per worker binding
+/// key and synthesizes the runtime binding from that key. A secrets-file
+/// entry consumed as a configured ref is therefore written under the
+/// binding name; every other entry is treated as a direct control-plane
+/// binding key, matching wrangler's mental model.
+pub fn secret_upload_plan(
+    configured: Option<&serde_json::Value>,
+    values: &std::collections::BTreeMap<String, String>,
+) -> Result<std::collections::BTreeMap<String, String>, String> {
+    let mut uploads = BTreeMap::new();
+    let mut consumed_refs = std::collections::BTreeSet::new();
+    if let Some(map) = configured.and_then(|v| v.as_object()) {
+        for (binding, raw_ref) in map {
+            validate_binding_name(binding)?;
+            let secret_ref = raw_ref
+                .as_str()
+                .ok_or("[secrets] values must be secret-ref strings")?;
+            if secret_ref.is_empty() {
+                return Err(format!(
+                    "secret binding '{binding}' has an empty secret ref"
+                ));
+            }
+            if let Some(value) = values.get(secret_ref) {
+                consumed_refs.insert(secret_ref.to_string());
+                insert_secret_upload(&mut uploads, binding, value)?;
+            }
+        }
+    }
+    for (key, value) in values {
+        if consumed_refs.contains(key) {
+            continue;
+        }
+        validate_binding_name(key).map_err(|e| {
+            format!(
+                "unreferenced secrets-file key '{key}' is not a valid control-plane binding key ({e}); \
+                 either use binding-name keys or reference the key from [secrets]"
+            )
+        })?;
+        insert_secret_upload(&mut uploads, key, value)?;
+    }
+    Ok(uploads)
+}
+
+/// Validate a hostname before putting it in a path segment. The plane
+/// performs the authoritative DNS-shape validation; this client-side guard
+/// rejects empty values, whitespace, slashes, and overlong input early.
+pub fn validate_hostname_input(hostname: &str) -> Result<(), String> {
+    let ok = !hostname.is_empty()
+        && hostname.len() <= 253
+        && hostname.is_ascii()
+        && hostname
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-');
+    if ok {
+        Ok(())
+    } else {
+        Err("hostname must be 1-253 ASCII letters, digits, dots, or hyphens".into())
+    }
+}
+
 pub fn non_empty_config(value: &serde_json::Value) -> bool {
     match value {
         serde_json::Value::Null => false,
@@ -398,7 +488,7 @@ fn object_entries(value: Option<&serde_json::Value>) -> Vec<(&str, &serde_json::
         .unwrap_or_default()
 }
 
-fn validate_binding_name(name: &str) -> Result<(), String> {
+pub fn validate_binding_name(name: &str) -> Result<(), String> {
     let mut bytes = name.bytes();
     let ok = matches!(bytes.next(), Some(b) if b.is_ascii_alphabetic() || b == b'_' || b == b'$')
         && name.len() <= 64
@@ -411,6 +501,104 @@ fn validate_binding_name(name: &str) -> Result<(), String> {
         Err(format!(
             "binding name '{name}' must be a valid env identifier"
         ))
+    }
+}
+
+/// Validate normalized quotas before submitting them to the plane. The shape
+/// is already default-filled by config deserialization; this guard owns the
+/// control-plane client-side bounds instead of relying on a server 400.
+pub fn validate_plane_quotas(value: &serde_json::Value) -> Result<(), String> {
+    use snapshot_protocol::compute_desired::{
+        MAX_CPU_MS, MAX_MEMORY_MB, MAX_OUTBOUND_CONNECTIONS, MAX_SUBREQUESTS, MIN_CPU_MS,
+        MIN_MEMORY_MB,
+    };
+    if value.is_null() {
+        return Ok(());
+    }
+    let object = value.as_object().ok_or("quotas must be an object")?;
+    for key in object.keys() {
+        if !matches!(
+            key.as_str(),
+            "cpuMs" | "memoryMb" | "subrequests" | "outboundConnections"
+        ) {
+            return Err(format!("quotas has unknown field '{key}'"));
+        }
+    }
+    let get = |key: &str| {
+        object
+            .get(key)
+            .and_then(|v| v.as_u64())
+            .ok_or_else(|| format!("quotas.{key} must be an integer"))
+    };
+    let cpu = get("cpuMs")?;
+    if !(u64::from(MIN_CPU_MS)..=u64::from(MAX_CPU_MS)).contains(&cpu) {
+        return Err(format!(
+            "quotas.cpuMs must be within {MIN_CPU_MS}..={MAX_CPU_MS}"
+        ));
+    }
+    let memory = get("memoryMb")?;
+    if !(u64::from(MIN_MEMORY_MB)..=u64::from(MAX_MEMORY_MB)).contains(&memory) {
+        return Err(format!(
+            "quotas.memoryMb must be within {MIN_MEMORY_MB}..={MAX_MEMORY_MB}"
+        ));
+    }
+    if get("subrequests")? > u64::from(MAX_SUBREQUESTS) {
+        return Err(format!(
+            "quotas.subrequests must be at most {MAX_SUBREQUESTS}"
+        ));
+    }
+    if get("outboundConnections")? > u64::from(MAX_OUTBOUND_CONNECTIONS) {
+        return Err(format!(
+            "quotas.outboundConnections must be at most {MAX_OUTBOUND_CONNECTIONS}"
+        ));
+    }
+    Ok(())
+}
+
+/// Validate the normalized observability document before submitting it as a
+/// control-plane version field. Wrangler normalization enforces these bounds,
+/// but native `vrt.toml` can author the typed shape directly and control-plane
+/// deploy does not pass through standalone snapshot validation.
+pub fn validate_plane_observability(value: &serde_json::Value) -> Result<(), String> {
+    if value.is_null() {
+        return Ok(());
+    }
+    let object = value.as_object().ok_or("observability must be an object")?;
+    for key in object.keys() {
+        if !matches!(
+            key.as_str(),
+            "enabled" | "logsEnabled" | "headSamplingRatePpm" | "invocationLogs"
+        ) {
+            return Err(format!("observability has unknown field '{key}'"));
+        }
+    }
+    for key in ["enabled", "logsEnabled", "invocationLogs"] {
+        if !object.get(key).is_some_and(|v| v.is_boolean()) {
+            return Err(format!("observability.{key} must be a boolean"));
+        }
+    }
+    let ppm = object
+        .get("headSamplingRatePpm")
+        .and_then(|v| v.as_u64())
+        .ok_or("observability.headSamplingRatePpm must be an integer")?;
+    if ppm > 1_000_000 {
+        return Err("observability.headSamplingRatePpm must be at most 1000000".into());
+    }
+    Ok(())
+}
+
+/// Extract the normalized `[version_metadata]` binding name. Unlike KV/R2/D1,
+/// this is not a resource binding in the plane's `bindings` array: the plane
+/// stores the env binding name in the version record and synthesizes the
+/// runtime `{id, tag, timestamp}` object at render time.
+pub fn plane_version_metadata(bindings: &serde_json::Value) -> Result<Option<String>, String> {
+    match bindings.get("versionMetadata") {
+        None | Some(serde_json::Value::Null) => Ok(None),
+        Some(serde_json::Value::String(name)) => {
+            validate_binding_name(name)?;
+            Ok(Some(name.clone()))
+        }
+        _ => Err("versionMetadata must be a binding-name string".into()),
     }
 }
 
@@ -429,16 +617,15 @@ pub async fn translate_plane_bindings(
     let queue_cfg = object_entries(bindings.get("queue"));
     for (key, label) in [
         ("k2", "K2 streams"),
-        ("send_email", "send-email bindings"),
-        ("secrets_store", "secrets-store bindings"),
-        ("version_metadata", "version metadata"),
+        ("sendEmail", "send-email bindings"),
+        ("secretsStore", "secrets-store bindings"),
         ("pg", "PostgreSQL bindings"),
         ("hyperdrive", "Hyperdrive bindings"),
         ("ratelimit", "rate-limit bindings"),
         ("service", "service bindings"),
         ("assets", "asset bindings"),
-        ("worker_loaders", "worker loaders"),
-        ("unsafe_evals", "unsafe-eval bindings"),
+        ("workerLoaders", "worker loaders"),
+        ("unsafeEvals", "unsafe-eval bindings"),
         ("images", "images bindings"),
         ("vectorize", "Vectorize bindings"),
         ("flagship", "Flagship bindings"),
@@ -573,6 +760,275 @@ pub async fn translate_plane_bindings(
         push(binding)?;
     }
     out.sort_by(|a, b| a["name"].as_str().cmp(&b["name"].as_str()));
+    Ok(out)
+}
+
+fn valid_plane_worker_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 63
+        && name
+            .bytes()
+            .next()
+            .is_some_and(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+}
+
+/// Resolve normalized tail-consumer entries (`{service = "worker-name"}`) to
+/// control-plane worker ids. The plane's worker id is deterministic
+/// (`team:name`), but the target is still fetched first so a typo cannot create
+/// a dangling trace consumer.
+pub async fn translate_plane_tail_consumers(
+    client: &PlaneClient,
+    cell: &str,
+    team: &str,
+    current_worker: &str,
+    value: Option<&serde_json::Value>,
+    label: &str,
+) -> Result<Vec<String>, String> {
+    let Some(value) = value else {
+        return Ok(Vec::new());
+    };
+    if value.is_null() {
+        return Ok(Vec::new());
+    }
+    let rows = value
+        .as_array()
+        .ok_or_else(|| format!("{label} must be an array"))?;
+    if rows.len() > 16 {
+        return Err(format!("{label} accepts at most 16 entries"));
+    }
+    let mut out = Vec::with_capacity(rows.len());
+    let mut seen = std::collections::BTreeSet::new();
+    for (index, row) in rows.iter().enumerate() {
+        let object = row
+            .as_object()
+            .ok_or_else(|| format!("{label}[{index}] must be an object"))?;
+        for key in object.keys() {
+            if key != "service" {
+                return Err(format!("{label}[{index}] has unknown field '{key}'"));
+            }
+        }
+        let service = object
+            .get("service")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| format!("{label}[{index}].service must be a worker name"))?;
+        if !valid_plane_worker_name(service) {
+            return Err(format!(
+                "{label}[{index}].service is not a valid control-plane worker name"
+            ));
+        }
+        if service == current_worker {
+            return Err(format!(
+                "{label}[{index}] cannot target the deploying worker itself"
+            ));
+        }
+        let path = format!("/api/v1/cells/{cell}/teams/{team}/workers/{service}");
+        if let Err(err) = client.get(&path).await {
+            if err.contains("HTTP 404") {
+                return Err(format!(
+                    "{label}[{index}] target worker '{service}' not found"
+                ));
+            }
+            return Err(err);
+        }
+        let id = format!("{team}:{service}");
+        if !seen.insert(id.clone()) {
+            return Err(format!(
+                "{label}[{index}] duplicates target worker '{service}'"
+            ));
+        }
+        out.push(id);
+    }
+    Ok(out)
+}
+
+fn queue_row_identity(row: &serde_json::Value) -> Option<(String, String)> {
+    let id = row_string(row, "queue_id", "queueId")?;
+    let name = row.get("name").and_then(|v| v.as_str())?;
+    Some((id.to_string(), name.to_string()))
+}
+
+fn resolve_queue_row(list: &serde_json::Value, wanted: &str) -> Result<(String, String), String> {
+    let rows = list
+        .get("queues")
+        .and_then(|v| v.as_array())
+        .ok_or("plane response has no queues list")?;
+    let mut by_name = Vec::new();
+    for row in rows {
+        let Some((id, name)) = queue_row_identity(row) else {
+            continue;
+        };
+        if id == wanted {
+            return Ok((id, name));
+        }
+        if name == wanted {
+            by_name.push((id, name));
+        }
+    }
+    match by_name.as_slice() {
+        [(id, name)] => Ok((id.clone(), name.clone())),
+        [] => Err(format!("queue '{wanted}' not found")),
+        _ => Err(format!("queue name '{wanted}' is ambiguous; use its id")),
+    }
+}
+
+fn queue_consumer_u64(
+    object: &serde_json::Map<String, serde_json::Value>,
+    key: &str,
+    index: usize,
+    maximum: u64,
+) -> Result<Option<u64>, String> {
+    let Some(value) = object.get(key) else {
+        return Ok(None);
+    };
+    if value.is_null() {
+        return Ok(None);
+    }
+    let number = value
+        .as_u64()
+        .ok_or_else(|| format!("queueConsumers[{index}].{key} must be an integer"))?;
+    if number > maximum {
+        return Err(format!(
+            "queueConsumers[{index}].{key} must be at most {maximum}"
+        ));
+    }
+    Ok(Some(number))
+}
+
+/// Translate normalized `queueConsumers` config into the plane's version
+/// schema. Standalone derives queue ids locally; the control plane owns
+/// server-minted queue ids, so display names are resolved through the plane
+/// and ambiguous names fail closed before the worker is created or replaced.
+pub async fn translate_plane_queue_consumers(
+    client: &PlaneClient,
+    cell: &str,
+    team: &str,
+    value: Option<&serde_json::Value>,
+) -> Result<Vec<serde_json::Value>, String> {
+    let Some(value) = value else {
+        return Ok(Vec::new());
+    };
+    if value.is_null() {
+        return Ok(Vec::new());
+    }
+    let rows = value.as_array().ok_or("queueConsumers must be an array")?;
+    if rows.len() > 100 {
+        return Err("queueConsumers accepts at most 100 entries".into());
+    }
+    if rows.is_empty() {
+        return Ok(Vec::new());
+    }
+    let list = client
+        .get(&format!("/api/v1/cells/{cell}/queues?teamId={team}"))
+        .await?;
+    let mut out = Vec::with_capacity(rows.len());
+    let mut seen = std::collections::BTreeSet::new();
+    for (index, row) in rows.iter().enumerate() {
+        let object = row
+            .as_object()
+            .ok_or_else(|| format!("queueConsumers[{index}] must be an object"))?;
+        for key in object.keys() {
+            if !matches!(
+                key.as_str(),
+                "queue"
+                    | "deadLetterQueue"
+                    | "maxBatchSize"
+                    | "maxBatchTimeoutMs"
+                    | "maxRetries"
+                    | "retryDelaySeconds"
+                    | "maxConcurrency"
+            ) {
+                return Err(format!("queueConsumers[{index}] has unknown field '{key}'"));
+            }
+        }
+        let wanted = object
+            .get("queue")
+            .and_then(|v| v.as_str())
+            .filter(|v| !v.is_empty())
+            .ok_or_else(|| format!("queueConsumers[{index}].queue must be a non-empty string"))?;
+        let (queue_id, queue_name) = resolve_queue_row(&list, wanted).map_err(|e| {
+            format!("queueConsumers[{index}]: {e}; create it with `of queues create`")
+        })?;
+        if !seen.insert(queue_id.clone()) {
+            return Err(format!(
+                "queueConsumers[{index}] duplicates queue '{queue_name}'"
+            ));
+        }
+        let dead_letter = match object.get("deadLetterQueue") {
+            None | Some(serde_json::Value::Null) => None,
+            Some(value) => Some(value.as_str().filter(|v| !v.is_empty()).ok_or_else(|| {
+                format!("queueConsumers[{index}].deadLetterQueue must be a non-empty string")
+            })?),
+        };
+        let dead_letter = dead_letter
+            .map(|wanted| {
+                resolve_queue_row(&list, wanted)
+                    .map_err(|e| format!("queueConsumers[{index}].deadLetterQueue: {e}"))
+            })
+            .transpose()?;
+        if let Some((dead_id, _)) = &dead_letter {
+            if dead_id == &queue_id {
+                return Err(format!(
+                    "queueConsumers[{index}] deadLetterQueue must differ from queue"
+                ));
+            }
+        }
+        let max_batch_size = queue_consumer_u64(object, "maxBatchSize", index, 100)?
+            .map(|v| {
+                if v == 0 {
+                    Err(format!(
+                        "queueConsumers[{index}].maxBatchSize must be at least 1"
+                    ))
+                } else {
+                    Ok(v)
+                }
+            })
+            .transpose()?;
+        let max_batch_timeout_ms = queue_consumer_u64(object, "maxBatchTimeoutMs", index, 60_000)?;
+        if max_batch_timeout_ms.is_some_and(|v| v % 1000 != 0) {
+            return Err(format!(
+                "queueConsumers[{index}].maxBatchTimeoutMs must be whole seconds"
+            ));
+        }
+        let max_retries = queue_consumer_u64(object, "maxRetries", index, 100)?;
+        let retry_delay_seconds = queue_consumer_u64(object, "retryDelaySeconds", index, 86_400)?;
+        let max_concurrency = queue_consumer_u64(object, "maxConcurrency", index, 1000)?
+            .map(|v| {
+                if v == 0 {
+                    Err(format!(
+                        "queueConsumers[{index}].maxConcurrency must be at least 1"
+                    ))
+                } else {
+                    Ok(v)
+                }
+            })
+            .transpose()?;
+        let mut translated = serde_json::json!({
+            "queueId": queue_id,
+            "queueName": queue_name,
+        });
+        if let Some((dead_id, _)) = dead_letter {
+            translated["deadLetterQueueId"] = serde_json::json!(dead_id);
+        }
+        if let Some(v) = max_batch_size {
+            translated["maxBatchSize"] = serde_json::json!(v);
+        }
+        if let Some(v) = max_batch_timeout_ms {
+            translated["maxBatchTimeoutMs"] = serde_json::json!(v);
+        }
+        if let Some(v) = max_retries {
+            translated["maxRetries"] = serde_json::json!(v);
+        }
+        if let Some(v) = retry_delay_seconds {
+            translated["retryDelaySeconds"] = serde_json::json!(v);
+        }
+        if let Some(v) = max_concurrency {
+            translated["maxConcurrency"] = serde_json::json!(v);
+        }
+        out.push(translated);
+    }
     Ok(out)
 }
 
@@ -852,5 +1308,59 @@ mod tests {
         let (name, profile) = resolve_profile(&loaded, None).unwrap();
         assert_eq!(name, "local");
         assert_eq!(profile.cell_id.as_deref(), Some("local"));
+    }
+
+    #[test]
+    fn secret_upload_plan_maps_refs_and_direct_keys() {
+        let configured = serde_json::json!({
+            "GREETING_SECRET": "greeting-secret",
+            "SHARED_A": "shared-ref",
+            "SHARED_B": "shared-ref"
+        });
+        let values = std::collections::BTreeMap::from([
+            ("greeting-secret".to_string(), "greeting-value".to_string()),
+            ("shared-ref".to_string(), "shared-value".to_string()),
+            ("DIRECT_KEY".to_string(), "direct-value".to_string()),
+        ]);
+        let out = secret_upload_plan(Some(&configured), &values).unwrap();
+        assert_eq!(
+            out.get("GREETING_SECRET"),
+            Some(&"greeting-value".to_string())
+        );
+        assert_eq!(out.get("SHARED_A"), Some(&"shared-value".to_string()));
+        assert_eq!(out.get("SHARED_B"), Some(&"shared-value".to_string()));
+        assert_eq!(out.get("DIRECT_KEY"), Some(&"direct-value".to_string()));
+        assert!(!out.contains_key("greeting-secret"));
+        assert!(!out.contains_key("shared-ref"));
+    }
+
+    #[test]
+    fn secret_upload_plan_rejects_conflicting_values_without_printing_them() {
+        let configured = serde_json::json!({"API_KEY": "API_REF"});
+        let values = std::collections::BTreeMap::from([
+            ("API_REF".to_string(), "first-value".to_string()),
+            ("API_KEY".to_string(), "second-value".to_string()),
+        ]);
+        let err = secret_upload_plan(Some(&configured), &values).unwrap_err();
+        assert!(err.contains("conflicting values"));
+        assert!(!err.contains("first-value"));
+        assert!(!err.contains("second-value"));
+    }
+
+    #[test]
+    fn secret_upload_plan_rejects_unreferenced_non_binding_keys() {
+        let values = std::collections::BTreeMap::from([(
+            "local-ref-with-dash".to_string(),
+            "value".to_string(),
+        )]);
+        let err = secret_upload_plan(None, &values).unwrap_err();
+        assert!(err.contains("unreferenced secrets-file key"));
+    }
+    #[test]
+    fn hostname_input_validation() {
+        assert!(validate_hostname_input("api.example.com").is_ok());
+        assert!(validate_hostname_input("bad/host").is_err());
+        assert!(validate_hostname_input("bad host").is_err());
+        assert!(validate_hostname_input("").is_err());
     }
 }
