@@ -22,6 +22,8 @@ const queues = new Map()
 const queueOps = new Map()
 const assetObjects = new Map()
 const assetManifests = new Map()
+let assetObjectUploads = 0
+let assetManifestUploads = 0
 const flagshipApps = new Map()
 const flagshipPuts = []
 const publishCauses = []
@@ -73,6 +75,7 @@ const server = http.createServer((req, res) => {
       const actual = createHash('sha256').update(rawBody).digest('hex')
       if (actual !== digest) return json(res, 400, 'digest mismatch')
       if (kind === 'objects') {
+        assetObjectUploads += 1
         assetObjects.set(digest, Buffer.from(rawBody))
         return json(res, 201, { digest, bytes: rawBody.length })
       }
@@ -82,6 +85,7 @@ const server = http.createServer((req, res) => {
         for (const file of manifest.files ?? []) {
           if (!assetObjects.has(file.sha256)) return json(res, 400, `missing object ${file.sha256}`)
         }
+        assetManifestUploads += 1
         assetManifests.set(digest, Buffer.from(rawBody))
         return json(res, 201, { digest, files: manifest.files.length })
       }
@@ -448,6 +452,11 @@ const server = http.createServer((req, res) => {
       }
       if (tail[0] === 'deploy-source' && req.method === 'POST') {
         deployBodies.push(b)
+        for (const binding of b.bindings ?? []) {
+          if (binding.type === 'ASSETS' && !assetManifests.has(binding.resourceId)) {
+            return json(res, 400, 'Asset manifest is not uploaded')
+          }
+        }
         const jsonVars = {}
         for (const [key, value] of Object.entries(b.vars ?? {})) {
           if (typeof value !== 'string') jsonVars[key] = value
@@ -618,6 +627,17 @@ try {
   writeFileSync(join(tmp, 'assetsw', 'public', 'index.html'), '<h1>asset</h1>\n')
   writeFileSync(join(tmp, 'assetsw', 'public', 'app.js'), 'console.log("asset")\n')
   writeFileSync(join(tmp, 'assetsw', 'vrt.toml'), 'name="assets-worker"\nmainModule="main.js"\ncompatibilityDate="2024-09-25"\n\n[assets]\ndir="public"\nbinding="ASSETS"\nassetsFirst=true\nbasePath="/blog/"\nrunWorkerFirst=["/api/*","!/assets/*"]\nhtmlHandling="none"\nnotFoundHandling="404-page"\n')
+  mkdirSync(join(tmp, 'assetpre'))
+  writeFileSync(join(tmp, 'assetpre', 'main.js'), 'export default {}\n')
+  writeFileSync(join(tmp, 'assetpre', 'vrt.toml'), `name="asset-pre-worker"\nmainModule="main.js"\ncompatibilityDate="2024-09-25"\n\n[bindings.assets]\nPRECOMPUTED="${'d'.repeat(64)}"\n`)
+  mkdirSync(join(tmp, 'assetmissing'))
+  writeFileSync(join(tmp, 'assetmissing', 'main.js'), 'export default {}\n')
+  writeFileSync(join(tmp, 'assetmissing', 'vrt.toml'), `name="asset-missing-worker"\nmainModule="main.js"\ncompatibilityDate="2024-09-25"\n\n[bindings.assets]\nMISSING="${'e'.repeat(64)}"\n`)
+  mkdirSync(join(tmp, 'assetcombo'))
+  mkdirSync(join(tmp, 'assetcombo', 'public'))
+  writeFileSync(join(tmp, 'assetcombo', 'main.js'), 'export default {}\n')
+  writeFileSync(join(tmp, 'assetcombo', 'public', 'index.html'), 'combo\n')
+  writeFileSync(join(tmp, 'assetcombo', 'vrt.toml'), `name="asset-combo-worker"\nmainModule="main.js"\ncompatibilityDate="2024-09-25"\n\n[assets]\ndir="public"\nbinding="ASSETS"\nassetsFirst=true\n\n[bindings.assets]\nPRECOMPUTED="${'d'.repeat(64)}"\n`)
   mkdirSync(join(tmp, 'typedvars'))
   writeFileSync(join(tmp, 'typedvars', 'main.js'), 'export default {}\n')
   writeFileSync(join(tmp, 'typedvars', 'wrangler.json'), JSON.stringify({
@@ -1033,12 +1053,36 @@ try {
   assert.deepEqual(assetsBody.assetsRunWorkerFirst, ['/api/*', '!/assets/*'])
   assert.equal(assetsBody.assetsBasePath, '/blog/')
   assert.equal(assetManifests.has(assetsDeploy.assetManifest), true)
+  assert.equal(assetsBinding.permissionRead, true)
+  assert.equal(assetsBinding.permissionWrite, false)
   const uploadedManifest = JSON.parse(assetManifests.get(assetsDeploy.assetManifest).toString('utf8'))
   assert.deepEqual(uploadedManifest.files.map((x) => x.path), ['/app.js', '/index.html'])
   for (const file of uploadedManifest.files) {
     assert.equal(assetObjects.has(file.sha256), true)
     assert.equal(assetObjects.get(file.sha256).length, file.size)
   }
+  writeFileSync(join(tmp, 'assetpre', 'vrt.toml'), `name="asset-pre-worker"\nmainModule="main.js"\ncompatibilityDate="2024-09-25"\n\n[bindings.assets]\nPRECOMPUTED="${assetsDeploy.assetManifest}"\n`)
+  const assetObjectUploadsBeforePrecomputed = assetObjectUploads
+  const assetManifestUploadsBeforePrecomputed = assetManifestUploads
+  await run(['deploy', '--profile', 'e2e', join(tmp, 'assetpre')])
+  assert.equal(assetObjectUploads, assetObjectUploadsBeforePrecomputed)
+  assert.equal(assetManifestUploads, assetManifestUploadsBeforePrecomputed)
+  const precomputedBinding = deployBodies.at(-1).bindings.find((x) => x.name === 'PRECOMPUTED')
+  assert.deepEqual(precomputedBinding, {
+    name: 'PRECOMPUTED',
+    type: 'ASSETS',
+    resourceId: assetsDeploy.assetManifest,
+    permissionRead: true,
+    permissionWrite: false,
+  })
+  const deployBodiesBeforeMissingAsset = deployBodies.length
+  assert.match(await runErr(['deploy', '--profile', 'e2e', join(tmp, 'assetmissing')]), /Asset manifest is not uploaded/)
+  assert.equal(deployBodies.length, deployBodiesBeforeMissingAsset + 1)
+  assert.equal(workers.get('e2e:asset-missing-worker').versions.length, 0)
+  assert.equal(JSON.parse(await run(['delete', '--profile', 'e2e', '--worker', 'asset-missing-worker'])).deleted, true)
+  assert.match(await runErr(['deploy', '--profile', 'e2e', join(tmp, 'assetcombo')]), /cannot combine precomputed asset bindings/)
+  assert.equal(workers.has('e2e:asset-combo-worker'), false)
+  assert.equal(JSON.parse(await run(['delete', '--profile', 'e2e', '--worker', 'asset-pre-worker'])).deleted, true)
   assert.equal(JSON.parse(await run(['delete', '--profile', 'e2e', '--worker', 'assets-worker'])).deleted, true)
   assert.equal(JSON.parse(await run(['delete', '--profile', 'e2e', '--worker', 'qc-worker'])).deleted, true)
   assert.equal(JSON.parse(await run(['delete', '--profile', 'e2e', '--worker', 'tail-target'])).deleted, true)

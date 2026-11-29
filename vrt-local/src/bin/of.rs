@@ -3569,7 +3569,21 @@ async fn cmd_deploy_plane(
             "name": assets.binding,
             "type": "ASSETS",
             "resourceId": pending.manifest_digest,
+            "permissionRead": true,
+            "permissionWrite": false,
         }));
+    }
+    if assets_config.as_ref().is_some_and(|assets| assets.routing.is_some())
+        && bindings
+            .iter()
+            .filter(|binding| binding.get("type").and_then(|v| v.as_str()) == Some("ASSETS"))
+            .count()
+            > 1
+    {
+        return Err(
+            "control-plane deploy cannot combine precomputed asset bindings with assetsFirst/runWorkerFirst routing yet; deploy them without routing or use a single directory assets binding"
+                .into(),
+        );
     }
     let mut env_names = std::collections::BTreeSet::new();
     {
