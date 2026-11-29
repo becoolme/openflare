@@ -165,6 +165,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         // Container-enabled DO declarations render only when the operator
         // explicitly provisions/enables the per-tenant agent runtime.
         containers: config.containers,
+        // Container instance ceilings ship in the same runtime generation as
+        // descriptor schema v2, but remain bounded by the same operator opt-in:
+        // without the provisioned agent path there is no enforcement point.
+        container_instance_types: config.containers,
         // `[observability]` worker fields render with this
         // generation -- unconditionally on (same reasoning).
         observability: true,

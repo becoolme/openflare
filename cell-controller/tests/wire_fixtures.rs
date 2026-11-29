@@ -189,6 +189,7 @@ fn desired_ack_fixture() {
             quotas: true,
             analytics_engine: true,
             containers: true,
+            container_instance_types: true,
             unsafe_eval: true,
             observability: true,
             streaming_tail_consumers: true,
