@@ -343,7 +343,9 @@ async fn placement_holder_migration_stops_container_pair() {
         &[],
         60_000,
         Some(LeaseWatchConfig {
-            fs_root: lease_root.clone(),
+            store: vrt_container_agent::LeaseStoreConfig::Fs {
+                root: lease_root.clone(),
+            },
             holder_id: "local".to_string(),
             holder_id_file: None,
             clock_skew_margin_ms: 100,

@@ -51,7 +51,9 @@ pub use control_auth::{
     MAX_CLAIM_FUTURE_MS,
 };
 pub use docker_control::DockerControl;
-pub use lease::{FsLeaseWatcher, LeaseWatchConfig};
+pub use lease::{
+    build_lease_watcher, LeaseStoreArgs, LeaseStoreConfig, LeaseWatchConfig, S3LeaseConfig,
+};
 pub use policy::{PolicyConfig, PolicyError};
 pub use reaper::{ActivityTracker, OwnershipTracker, ReaperConfig, ReaperControlConfig};
 
@@ -236,8 +238,7 @@ where
         let mut reaper = reaper::Reaper::new(docker, reaper_config.clone(), activity.clone())
             .with_ownership(ownership.clone());
         if let Some(lease_config) = &reaper_config.lease_watch {
-            let watcher = lease::FsLeaseWatcher::new(lease_config)?;
-            reaper = reaper.with_lease_watcher(Box::new(watcher));
+            reaper = reaper.with_lease_watcher(build_lease_watcher(lease_config)?);
         }
         tasks.spawn(reaper::run_reaper(reaper, shutdown_rx.clone()));
         if let Some(control) = reaper_config.control.clone() {

@@ -644,7 +644,9 @@ mod tests {
         let root = vrt_securefs::ShortRoot::new("vrt-agent-lease-cfg").unwrap();
         let mut config = test_config(root.path());
         config.lease_watch = Some(crate::LeaseWatchConfig {
-            fs_root: root.path().join("leases"),
+            store: crate::LeaseStoreConfig::Fs {
+                root: root.path().join("leases"),
+            },
             holder_id: "cell-a".to_string(),
             holder_id_file: None,
             clock_skew_margin_ms: 5_000,
