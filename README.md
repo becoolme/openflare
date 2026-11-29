@@ -123,11 +123,17 @@ Prebuilt binaries for linux-x64/arm64 and macOS x64/arm64 are on the
 (`of-v*` tags; per-binary sha256 in `manifest.json`):
 
 ```sh
-curl -fLO https://github.com/becoolme/openflare/releases/latest/download/of-macos-arm64
-shasum -a256 of-macos-arm64   # compare against manifest.json
-install -m0755 of-macos-arm64 /usr/local/bin/of
+curl -fsSL https://raw.githubusercontent.com/becoolme/openflare/main/scripts/install-of.sh -o install-of.sh
+sh install-of.sh            # latest of-v* release; or pass an explicit tag: sh install-of.sh of-vX.Y.Z
 of --version
 ```
+
+The installer detects linux-x64/arm64 and macOS x64/arm64, downloads the
+matching asset plus its `.sha256`, refuses checksum mismatches or non-executing
+binaries, and installs to `/usr/local/bin/of` (override with `OF_PREFIX`).
+Manual install is also possible: download the platform asset from a specific
+`of-v*` release, compare it with the asset's `.sha256` or `manifest.json`, then
+`install -m0755 <asset> /usr/local/bin/of`.
 
 Or build from source (Rust stable):
 
