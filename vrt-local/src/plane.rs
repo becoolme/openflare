@@ -297,6 +297,14 @@ impl PlaneClient {
         self.request(reqwest::Method::POST, path, Some(body)).await
     }
 
+    pub async fn patch(
+        &self,
+        path: &str,
+        body: serde_json::Value,
+    ) -> Result<serde_json::Value, String> {
+        self.request(reqwest::Method::PATCH, path, Some(body)).await
+    }
+
     pub async fn put(
         &self,
         path: &str,

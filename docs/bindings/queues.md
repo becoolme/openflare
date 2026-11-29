@@ -130,6 +130,24 @@ standalone `of serve` loop (1 s cadence).
   maximum" instead); the standalone dispatcher runs on a fixed 1 s tick
   inside `of serve`.
 
+## Control-plane CLI operations
+
+Against a control-plane profile, metadata commands are
+`of queues list|create|delete`. Data/operations commands are:
+
+```text
+of queues update <name|queue-id> --delivery-delay-seconds <n>
+of queues send <name|queue-id> [body] [--file <f|->] [--content-type text|json|bytes] [--delay-secs <n>]
+of queues stats <name|queue-id>
+```
+
+A positional queue is resolved as a unique team-scoped name or id. `send` is
+an asynchronous `QUEUE_SEND` cell op; the CLI waits up to `--wait-ms` (default
+10000, maximum 30000) and prints only the terminal result. The plane currently
+accepts UTF-8 string bodies even for `contentType=bytes`; the CLI therefore
+rejects non-UTF-8 input instead of corrupting binary data. JSON content is
+validated client-side. `update` and `stats` are direct APIs, not ops.
+
 ## Unsupported keys and error shape
 
 - `queues` may only contain `producers` and `consumers` — anything else
@@ -154,3 +172,7 @@ standalone `of serve` loop (1 s cadence).
   — provider wire and end-to-end tests.
 - `vrt-sql/tests/queue_tests.rs` — queue backend tests.
 - `vrt-host/tests/delivery_e2e.rs` — dispatch/delivery end-to-end tests.
+
+## Changelog
+
+- 2026-11-29: Documented control-plane queue update, send, stats, asynchronous send semantics, and the UTF-8 body boundary.
