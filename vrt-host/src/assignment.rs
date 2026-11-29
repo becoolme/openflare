@@ -179,6 +179,7 @@ mod tests {
     fn worker(id: &str, preview: Option<PreviewDesired>) -> WorkerDesired {
         WorkerDesired {
             cache: None,
+            containers: vec![],
             worker_id: id.into(),
             name: id.replace('.', "-"),
             active_version: VersionDesired {
