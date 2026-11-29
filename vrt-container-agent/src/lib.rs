@@ -56,7 +56,7 @@ pub use firewall::{network_interface_name, HostFirewall};
 pub use lease::{
     build_lease_watcher, LeaseStoreArgs, LeaseStoreConfig, LeaseWatchConfig, S3LeaseConfig,
 };
-pub use policy::{PolicyConfig, PolicyError};
+pub use policy::{ImageResourceCeiling, PolicyConfig, PolicyError};
 pub use reaper::{ActivityTracker, OwnershipTracker, ReaperConfig, ReaperControlConfig};
 
 /// Runtime configuration for the transparent proxy.

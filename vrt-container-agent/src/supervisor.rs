@@ -19,10 +19,11 @@ use tokio::sync::watch;
 use tokio::task::JoinHandle;
 
 use crate::{
-    serve, AgentConfig, ControlAuthConfig, PolicyConfig, ReaperConfig, ReaperControlConfig,
+    serve, AgentConfig, ControlAuthConfig, ImageResourceCeiling, PolicyConfig, ReaperConfig,
+    ReaperControlConfig,
 };
 
-pub const TENANT_DESCRIPTOR_SCHEMA: &str = "vrt-container-tenant/v1";
+pub const TENANT_DESCRIPTOR_SCHEMA: &str = "vrt-container-tenant/v2";
 pub const MAX_TENANT_DESCRIPTOR_BYTES: usize = 64 * 1024;
 pub const MAX_TENANT_IMAGE_DIGESTS: usize = 1024;
 
@@ -117,6 +118,7 @@ impl SupervisorConfig {
 pub struct TenantProvision {
     pub tenant_id: String,
     pub image_digests: BTreeSet<String>,
+    pub image_resource_ceilings: BTreeMap<String, ImageResourceCeiling>,
     pub reaper: bool,
 }
 
@@ -134,6 +136,14 @@ impl TenantProvision {
         if !self.image_digests.iter().all(|d| valid_sha256_digest(d)) {
             return Err("imageDigests must be sha256:<64 lowercase hex>".to_string());
         }
+        if self.image_resource_ceilings.len() > self.image_digests.len() {
+            return Err("too many imageResources entries".to_string());
+        }
+        for digest in self.image_resource_ceilings.keys() {
+            if !self.image_digests.contains(digest) {
+                return Err("imageResources keys must be authorized imageDigests".to_string());
+            }
+        }
         Ok(())
     }
 
@@ -146,6 +156,14 @@ impl TenantProvision {
             material.push('\u{1}');
             material.push_str(digest);
         }
+        for (digest, ceiling) in &self.image_resource_ceilings {
+            material.push('\u{2}');
+            material.push_str(digest);
+            material.push('\u{3}');
+            material.push_str(&ceiling.nano_cpus.to_string());
+            material.push('\u{3}');
+            material.push_str(&ceiling.memory_bytes.to_string());
+        }
         material
     }
 }
@@ -156,7 +174,37 @@ struct TenantDescriptorWire {
     schema: String,
     tenant_id: String,
     image_digests: BTreeSet<String>,
+    image_resources: BTreeMap<String, ImageResourceWire>,
     reaper: bool,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct ImageResourceWire {
+    vcpu_micros: u64,
+    memory_mib: u64,
+    disk_mb: u64,
+}
+
+impl ImageResourceWire {
+    fn ceiling(&self) -> Result<ImageResourceCeiling, String> {
+        if !(62_500..=4_000_000).contains(&self.vcpu_micros)
+            || !(256..=12_288).contains(&self.memory_mib)
+            || !(2_000..=20_000).contains(&self.disk_mb)
+        {
+            return Err("imageResources values outside the platform instance bounds".to_string());
+        }
+        Ok(ImageResourceCeiling {
+            nano_cpus: self
+                .vcpu_micros
+                .checked_mul(1_000)
+                .ok_or_else(|| "imageResources vcpu overflow".to_string())?,
+            memory_bytes: self
+                .memory_mib
+                .checked_mul(1024 * 1024)
+                .ok_or_else(|| "imageResources memory overflow".to_string())?,
+        })
+    }
 }
 
 #[derive(Debug)]
@@ -178,9 +226,14 @@ pub fn parse_tenant_descriptor(bytes: &[u8], file_name: &str) -> Result<TenantPr
     if file_name != expected_name {
         return Err("descriptor file name does not match tenantId".to_string());
     }
+    let mut image_resource_ceilings = BTreeMap::new();
+    for (digest, resource) in wire.image_resources {
+        image_resource_ceilings.insert(digest, resource.ceiling()?);
+    }
     let provision = TenantProvision {
         tenant_id: wire.tenant_id,
         image_digests: wire.image_digests,
+        image_resource_ceilings,
         reaper: wire.reaper,
     };
     provision.validate()?;
@@ -320,7 +373,8 @@ impl Supervisor {
             self.config.policy_nano_cpus,
             self.config.policy_memory_bytes,
         )
-        .with_platform_sidecar_digests(self.config.platform_image_digests.clone());
+        .with_platform_sidecar_digests(self.config.platform_image_digests.clone())
+        .with_image_resource_ceilings(provision.image_resource_ceilings.clone());
         let policy = if self.config.provision_tenant_networks {
             base_policy.with_tenant_network(session_id.clone())
         } else {
@@ -702,9 +756,43 @@ mod tests {
             "schema": TENANT_DESCRIPTOR_SCHEMA,
             "tenantId": tenant,
             "imageDigests": digests,
+            "imageResources": {},
             "reaper": reaper,
         }))
         .unwrap()
+    }
+
+    #[test]
+    fn descriptor_parses_bounded_image_resource_ceilings() {
+        let digest = format!("sha256:{}", "a".repeat(64));
+        let body = serde_json::to_vec(&serde_json::json!({
+            "schema": TENANT_DESCRIPTOR_SCHEMA,
+            "tenantId": "tenant:alpha",
+            "imageDigests": [digest.clone()],
+            "imageResources": {
+                digest.clone(): {"vcpuMicros": 62500, "memoryMib": 256, "diskMb": 2000}
+            },
+            "reaper": true,
+        }))
+        .unwrap();
+        let parsed = parse_tenant_descriptor(&body, "tenant%3Aalpha.json").unwrap();
+        let ceiling = parsed.image_resource_ceilings[&digest];
+        assert_eq!(ceiling.nano_cpus, 62_500_000);
+        assert_eq!(ceiling.memory_bytes, 256 * 1024 * 1024);
+
+        let bad = serde_json::to_vec(&serde_json::json!({
+            "schema": TENANT_DESCRIPTOR_SCHEMA,
+            "tenantId": "tenant:alpha",
+            "imageDigests": [digest.clone()],
+            "imageResources": {
+                digest.clone(): {"vcpuMicros": 1, "memoryMib": 256, "diskMb": 2000}
+            },
+            "reaper": true,
+        }))
+        .unwrap();
+        assert!(parse_tenant_descriptor(&bad, "tenant%3Aalpha.json")
+            .unwrap_err()
+            .contains("outside the platform instance bounds"));
     }
 
     #[test]
@@ -842,6 +930,7 @@ mod tests {
         let provision = TenantProvision {
             tenant_id: "tenant:alpha".to_string(),
             image_digests: BTreeSet::from([digest]),
+            image_resource_ceilings: BTreeMap::new(),
             reaper: false,
         };
 
