@@ -46,6 +46,7 @@ systemCompatFlags = []
 quotas = true
 secretsFile = "__VRT_ROOT__/secrets/secrets.json"         # maintained by vrt-local secret put (0600)
 varsFile = "__VRT_ROOT__/vars/vars.json"                  # maintained by vrt-local deploy (0600)
+__VRT_CONTAINER_RENDER_CONFIG__
 # T17/F1: both files are re-read + permission-checked on every converge -- secret/var changes
 # take effect without a restart; a read failure -> render-inputs-unavailable, and the old generation keeps serving.
 
