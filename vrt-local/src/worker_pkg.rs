@@ -99,6 +99,11 @@ pub struct WorkerToml {
     pub(crate) base_dir: Option<String>,
     #[serde(default)]
     pub(crate) vars: BTreeMap<String, String>,
+    /// Control-plane-only typed var sidecar populated by wrangler normalization.
+    /// Native `vrt.toml` cannot author it (`skip_deserializing`); the legacy
+    /// stringified `vars` map remains the standalone compatibility shape.
+    #[serde(default, skip_deserializing, skip_serializing_if = "BTreeMap::is_empty")]
+    pub(crate) json_vars: BTreeMap<String, serde_json::Value>,
     #[serde(default)]
     pub(crate) secrets: BTreeMap<String, String>,
     #[serde(default)]
