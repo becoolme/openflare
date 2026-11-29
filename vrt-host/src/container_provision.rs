@@ -23,6 +23,7 @@ pub struct ContainerProvisioner {
     pub descriptor_dir: PathBuf,
     pub secret_dir: PathBuf,
     platform_image_digest: Option<String>,
+    lease_holder: Option<String>,
     deprovision_grace: Duration,
     retire_since: Arc<Mutex<BTreeMap<String, Instant>>>,
 }
@@ -33,6 +34,7 @@ impl ContainerProvisioner {
             descriptor_dir,
             secret_dir,
             platform_image_digest: None,
+            lease_holder: None,
             deprovision_grace: Duration::from_secs(90),
             retire_since: Arc::new(Mutex::new(BTreeMap::new())),
         }
@@ -45,6 +47,22 @@ impl ContainerProvisioner {
             return Err("container egress interceptor image must be digest pinned".into());
         }
         self.platform_image_digest = image.rsplit_once('@').map(|(_, digest)| digest.to_string());
+        Ok(self)
+    }
+
+    /// Publish the current object-store placement holder for the co-located
+    /// agent supervisor. The holder is process-generation unique, so it must
+    /// be rewritten on every host start rather than copied into static config.
+    pub fn with_lease_holder(mut self, holder: &str) -> Result<Self, String> {
+        if holder.is_empty()
+            || holder.len() > 255
+            || holder.bytes().any(|byte| {
+                !(byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'.' | b'-' | b':'))
+            })
+        {
+            return Err("placement holder identity contains forbidden characters".into());
+        }
+        self.lease_holder = Some(holder.to_string());
         Ok(self)
     }
 
@@ -65,6 +83,13 @@ impl ContainerProvisioner {
         vrt_securefs::ensure_secure_dir(&self.descriptor_dir)?;
         vrt_securefs::ensure_secure_dir(&self.secret_dir)?;
         let tenants = container_tenant_digests(desired).map_err(io::Error::other)?;
+
+        let lease_holder_path = self.descriptor_dir.join("lease-holder");
+        if let Some(holder) = &self.lease_holder {
+            vrt_securefs::atomic_write(&lease_holder_path, holder.as_bytes(), 0o600)?;
+        } else if lease_holder_path.exists() {
+            std::fs::remove_file(&lease_holder_path)?;
+        }
 
         let mut wanted_descriptor_names = BTreeSet::new();
         let mut wanted_secret_names = BTreeSet::new();
@@ -325,6 +350,8 @@ mod tests {
         let provisioner = ContainerProvisioner::new(root.path().join("d"), root.path().join("s"))
             .with_platform_image(&format!("registry.example/sidecar@{}", digest('f')))
             .unwrap()
+            .with_lease_holder("cell:pod:1:abc")
+            .unwrap()
             .with_deprovision_grace(Duration::ZERO);
         let with_container = desired(vec![ContainerDesired {
             class_name: "A".into(),
@@ -341,6 +368,10 @@ mod tests {
         let secret_path = provisioner.secret_dir.join(&encoded);
         assert!(descriptor_path.exists());
         assert!(secret_path.exists());
+        assert_eq!(
+            std::fs::read(provisioner.descriptor_dir.join("lease-holder")).unwrap(),
+            b"cell:pod:1:abc"
+        );
         let descriptor: serde_json::Value =
             serde_json::from_slice(&std::fs::read(&descriptor_path).unwrap()).unwrap();
         assert_eq!(descriptor["reaper"], false);

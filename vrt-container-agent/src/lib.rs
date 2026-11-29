@@ -53,7 +53,7 @@ pub use control_auth::{
 pub use docker_control::DockerControl;
 pub use lease::{FsLeaseWatcher, LeaseWatchConfig};
 pub use policy::{PolicyConfig, PolicyError};
-pub use reaper::{ActivityTracker, ReaperConfig};
+pub use reaper::{ActivityTracker, ReaperConfig, ReaperControlConfig};
 
 /// Runtime configuration for the transparent proxy.
 #[derive(Clone, Debug)]
@@ -140,13 +140,15 @@ impl AgentConfig {
         }
         if let Some(reaper) = &self.reaper {
             reaper.validate().map_err(AgentError::InvalidConfig)?;
-            if reaper.control_listen_path == self.listen_path
-                || reaper.control_listen_path == self.upstream_path
-            {
-                return Err(AgentError::InvalidConfig(
-                    "reaper control socket path must differ from listen and upstream paths"
-                        .to_string(),
-                ));
+            if let Some(control) = &reaper.control {
+                if control.listen_path == self.listen_path
+                    || control.listen_path == self.upstream_path
+                {
+                    return Err(AgentError::InvalidConfig(
+                        "reaper control socket path must differ from listen and upstream paths"
+                            .to_string(),
+                    ));
+                }
             }
         }
         Ok(())
@@ -225,14 +227,6 @@ where
     let _shutdown_broadcast = BroadcastShutdownOnDrop(shutdown_tx);
 
     if let Some(reaper_config) = config.reaper.clone() {
-        vrt_securefs::remove_stale_socket(&reaper_config.control_listen_path)?;
-        let control_std =
-            vrt_securefs::bind_unix_private(&reaper_config.control_listen_path, 0o600)?;
-        socket_cleanups.push(SocketCleanupOnDrop(
-            reaper_config.control_listen_path.clone(),
-        ));
-        control_std.set_nonblocking(true)?;
-        let control_listener = UnixListener::from_std(control_std)?;
         let activity = ActivityTracker::default();
         let docker = DockerControl::new(
             config.upstream_path.clone(),
@@ -244,19 +238,31 @@ where
             reaper = reaper.with_lease_watcher(Box::new(watcher));
         }
         tasks.spawn(reaper::run_reaper(reaper, shutdown_rx.clone()));
-        tasks.spawn(control_api::serve_control(
-            control_listener,
-            activity,
-            reaper_config.max_control_body_bytes,
-            reaper_config.control_auth.clone(),
-            reaper_config.session_id.clone(),
-            shutdown_rx.clone(),
-        ));
-        tracing::info!(
-            control = %reaper_config.control_listen_path.display(),
-            session = %reaper_config.session_id,
-            "container reaper enabled"
-        );
+        if let Some(control) = reaper_config.control.clone() {
+            vrt_securefs::remove_stale_socket(&control.listen_path)?;
+            let control_std = vrt_securefs::bind_unix_private(&control.listen_path, 0o600)?;
+            socket_cleanups.push(SocketCleanupOnDrop(control.listen_path.clone()));
+            control_std.set_nonblocking(true)?;
+            let control_listener = UnixListener::from_std(control_std)?;
+            tasks.spawn(control_api::serve_control(
+                control_listener,
+                activity,
+                control.max_body_bytes,
+                control.auth,
+                reaper_config.session_id.clone(),
+                shutdown_rx.clone(),
+            ));
+            tracing::info!(
+                control = %control.listen_path.display(),
+                session = %reaper_config.session_id,
+                "container activity reaper enabled"
+            );
+        } else {
+            tracing::info!(
+                session = %reaper_config.session_id,
+                "container lease reaper enabled without activity control plane"
+            );
+        }
     }
 
     tokio::pin!(shutdown);

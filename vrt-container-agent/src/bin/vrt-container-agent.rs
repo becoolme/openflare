@@ -7,6 +7,7 @@ use std::time::Duration;
 
 use vrt_container_agent::{
     run, AgentConfig, ControlAuthConfig, LeaseWatchConfig, PolicyConfig, ReaperConfig,
+    ReaperControlConfig,
 };
 
 fn main() -> ExitCode {
@@ -78,6 +79,7 @@ fn parse_args(args: &[String]) -> Result<ParseOutcome, String> {
     let mut reaper_stop_grace_seconds = 10u64;
     let mut lease_store_fs_root: Option<PathBuf> = None;
     let mut lease_holder_id: Option<String> = None;
+    let mut lease_holder_id_file: Option<PathBuf> = None;
     let mut lease_clock_skew_margin_ms = 5_000u64;
 
     let mut i = 1;
@@ -151,6 +153,9 @@ fn parse_args(args: &[String]) -> Result<ParseOutcome, String> {
             }
             "--lease-store-fs-root" => lease_store_fs_root = Some(PathBuf::from(value(flag)?)),
             "--lease-holder-id" => lease_holder_id = Some(value(flag)?),
+            "--lease-holder-id-file" => {
+                lease_holder_id_file = Some(PathBuf::from(value(flag)?));
+            }
             "--lease-clock-skew-margin-ms" => {
                 lease_clock_skew_margin_ms = value(flag)?.parse().map_err(|_| {
                     "--lease-clock-skew-margin-ms must be a positive integer".to_string()
@@ -178,54 +183,68 @@ fn parse_args(args: &[String]) -> Result<ParseOutcome, String> {
             .with_platform_sidecar_digests(policy_sidecar_digests),
         );
     }
-    match (
-        reaper_session_id,
+    let control = match (
         reaper_control_socket,
         control_tenant_id,
         control_auth_secret_file,
     ) {
-        (Some(session_id), Some(control_listen_path), Some(tenant_id), Some(secret_path)) => {
+        (Some(listen_path), Some(tenant_id), Some(secret_path)) => {
             let secret = vrt_securefs::load_service_secret(
                 &secret_path,
                 vrt_securefs::SecretPurpose::ServiceHmac,
             )
             .map_err(|error| format!("control auth secret file: {error}"))?;
-            config.reaper = Some(ReaperConfig {
-                control_listen_path,
-                session_id,
+            Some(ReaperControlConfig {
+                listen_path,
                 inactivity_timeout: Duration::from_millis(reaper_inactivity_timeout_ms),
-                sweep_interval: Duration::from_millis(reaper_sweep_interval_ms),
-                stop_grace_seconds: reaper_stop_grace_seconds,
-                max_control_body_bytes: 4096,
-                control_auth: ControlAuthConfig { tenant_id, secret },
-                lease_watch: None,
-            });
+                max_body_bytes: 4096,
+                auth: ControlAuthConfig { tenant_id, secret },
+            })
         }
-        (None, None, None, None) => {}
+        (None, None, None) => None,
         _ => {
             return Err(
-                "--reaper-session-id, --reaper-control-socket, --control-tenant-id and --control-auth-secret-file must be provided together"
+                "--reaper-control-socket, --control-tenant-id and --control-auth-secret-file must be provided together"
                     .to_string(),
             );
         }
-    }
-    match (lease_store_fs_root, lease_holder_id) {
-        (Some(fs_root), Some(holder_id)) => {
-            let Some(reaper) = &mut config.reaper else {
-                return Err("lease watching requires the reaper to be enabled".to_string());
-            };
-            reaper.lease_watch = Some(LeaseWatchConfig {
-                fs_root,
-                holder_id,
-                clock_skew_margin_ms: lease_clock_skew_margin_ms,
-            });
-        }
-        (None, None) => {}
+    };
+    let lease_watch = match (lease_store_fs_root, lease_holder_id, lease_holder_id_file) {
+        (Some(fs_root), Some(holder_id), None) => Some(LeaseWatchConfig {
+            fs_root,
+            holder_id,
+            holder_id_file: None,
+            clock_skew_margin_ms: lease_clock_skew_margin_ms,
+        }),
+        (Some(fs_root), None, Some(holder_id_file)) => Some(LeaseWatchConfig {
+            fs_root,
+            holder_id: String::new(),
+            holder_id_file: Some(holder_id_file),
+            clock_skew_margin_ms: lease_clock_skew_margin_ms,
+        }),
+        (None, None, None) => None,
         _ => {
             return Err(
-                "--lease-store-fs-root and --lease-holder-id must be provided together".to_string(),
+                "--lease-store-fs-root plus exactly one of --lease-holder-id or --lease-holder-id-file is required"
+                    .to_string(),
             );
         }
+    };
+    if control.is_some() || lease_watch.is_some() {
+        let Some(session_id) = reaper_session_id else {
+            return Err(
+                "--reaper-session-id is required for activity or lease reclamation".to_string(),
+            );
+        };
+        config.reaper = Some(ReaperConfig {
+            control,
+            session_id,
+            sweep_interval: Duration::from_millis(reaper_sweep_interval_ms),
+            stop_grace_seconds: reaper_stop_grace_seconds,
+            lease_watch,
+        });
+    } else if reaper_session_id.is_some() {
+        return Err("--reaper-session-id requires activity control or lease watching".to_string());
     }
     config.validate().map_err(|error| error.to_string())?;
     Ok(ParseOutcome::Run(Box::new(config)))

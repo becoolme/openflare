@@ -7,6 +7,7 @@
 
 use std::collections::BTreeMap;
 use std::io;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -17,8 +18,14 @@ use vrt_objstore::{FsStore, ObjectStore};
 pub struct LeaseWatchConfig {
     /// Filesystem object-store root used by vrt-host `[placement.fs]`.
     pub fs_root: PathBuf,
-    /// This host/cell's placement holder identity.
+    /// This host/cell's placement holder identity for static tests/dev wiring.
+    /// Production normally uses `holder_id_file` because vrt-host mints a
+    /// unique process holder on every startup.
     pub holder_id: String,
+    /// Optional owner-only file containing the current holder identity. The
+    /// file is re-read on every sweep so a vrt-host restart cannot leave the
+    /// agent pinned to a dead holder generation.
+    pub holder_id_file: Option<PathBuf>,
     /// Same clock-skew margin semantics as vrt-host placement.
     pub clock_skew_margin_ms: u64,
 }
@@ -28,18 +35,78 @@ impl LeaseWatchConfig {
         if !self.fs_root.is_absolute() {
             return Err("lease fs root must be absolute".to_string());
         }
-        if self.holder_id.is_empty() || self.holder_id.len() > 255 {
-            return Err("lease holder id must be 1..=255 bytes".to_string());
-        }
-        if self
-            .holder_id
-            .bytes()
-            .any(|byte| !(byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'.' | b'-')))
-        {
-            return Err("lease holder id contains forbidden characters".to_string());
+        match (&self.holder_id_file, self.holder_id.is_empty()) {
+            (Some(path), true) => {
+                if !path.is_absolute() {
+                    return Err("lease holder id file must be absolute".to_string());
+                }
+            }
+            (None, false) => validate_holder_id(&self.holder_id)
+                .map_err(|error| format!("lease holder id {error}"))?,
+            _ => {
+                return Err(
+                    "exactly one of lease holder id or lease holder id file is required"
+                        .to_string(),
+                );
+            }
         }
         Ok(())
     }
+
+    /// Resolve the current local holder identity. File-backed identities are
+    /// read every sweep; a missing/loose/malformed file is an error so lease
+    /// evaluation fails closed rather than treating every record as foreign or
+    /// local by guesswork.
+    pub fn holder_identity(&self) -> io::Result<String> {
+        let Some(path) = &self.holder_id_file else {
+            return Ok(self.holder_id.clone());
+        };
+        // symlink_metadata rejects symlink substitution rather than following a
+        // same-owner target; this file is an integrity input, not merely data.
+        let meta = std::fs::symlink_metadata(path)?;
+        if !meta.is_file()
+            || meta.uid() != unsafe { libc::geteuid() }
+            || meta.permissions().mode() & 0o777 != 0o600
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "lease holder id file must be an owner-only 0600 regular file",
+            ));
+        }
+        let bytes = std::fs::read(path)?;
+        if bytes.is_empty() || bytes.len() > 258 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "lease holder id file length is invalid",
+            ));
+        }
+        let mut text = std::str::from_utf8(&bytes).map_err(|_| {
+            io::Error::new(io::ErrorKind::InvalidData, "lease holder id must be utf-8")
+        })?;
+        if let Some(stripped) = text.strip_suffix('\n') {
+            text = stripped;
+        }
+        validate_holder_id(text).map_err(|error| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("lease holder id file {error}"),
+            )
+        })?;
+        Ok(text.to_string())
+    }
+}
+
+fn validate_holder_id(holder_id: &str) -> Result<(), &'static str> {
+    if holder_id.is_empty() || holder_id.len() > 255 {
+        return Err("must be 1..=255 bytes");
+    }
+    if holder_id
+        .bytes()
+        .any(|byte| !(byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'.' | b'-' | b':')))
+    {
+        return Err("contains forbidden characters");
+    }
+    Ok(())
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -275,6 +342,41 @@ mod tests {
             1_000,
             100,
         ));
+    }
+
+    #[test]
+    fn holder_identity_file_accepts_process_generation_shape_and_rereads() {
+        let root = vrt_securefs::ShortRoot::new("vrt-holder-file").unwrap();
+        let path = root.path().join("lease-holder");
+        vrt_securefs::atomic_write(&path, b"cell-a:pod-0:12:abc\n", 0o600).unwrap();
+        let config = LeaseWatchConfig {
+            fs_root: root.path().join("leases"),
+            holder_id: String::new(),
+            holder_id_file: Some(path.clone()),
+            clock_skew_margin_ms: 5_000,
+        };
+        config.validate().unwrap();
+        assert_eq!(config.holder_identity().unwrap(), "cell-a:pod-0:12:abc");
+
+        vrt_securefs::atomic_write(&path, b"cell-a:pod-0:13:def", 0o600).unwrap();
+        assert_eq!(config.holder_identity().unwrap(), "cell-a:pod-0:13:def");
+    }
+
+    #[test]
+    fn holder_identity_file_rejects_loose_mode_and_malformed_identity() {
+        let root = vrt_securefs::ShortRoot::new("vrt-holder-loose").unwrap();
+        let path = root.path().join("lease-holder");
+        vrt_securefs::atomic_write(&path, b"cell-a:pod-0:12:abc", 0o644).unwrap();
+        let config = LeaseWatchConfig {
+            fs_root: root.path().join("leases"),
+            holder_id: String::new(),
+            holder_id_file: Some(path.clone()),
+            clock_skew_margin_ms: 5_000,
+        };
+        assert!(config.holder_identity().is_err());
+
+        vrt_securefs::atomic_write(&path, b"cell a", 0o600).unwrap();
+        assert!(config.holder_identity().is_err());
     }
 
     #[test]

@@ -18,7 +18,9 @@ use sha2::{Digest, Sha256};
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
 
-use crate::{serve, AgentConfig, ControlAuthConfig, PolicyConfig, ReaperConfig};
+use crate::{
+    serve, AgentConfig, ControlAuthConfig, PolicyConfig, ReaperConfig, ReaperControlConfig,
+};
 
 pub const TENANT_DESCRIPTOR_SCHEMA: &str = "vrt-container-tenant/v1";
 pub const MAX_TENANT_DESCRIPTOR_BYTES: usize = 64 * 1024;
@@ -310,18 +312,26 @@ impl Supervisor {
             (uid, uid)
         });
         config.policy = Some(policy);
-        if provision.reaper {
+        if provision.reaper || self.config.lease_watch.is_some() {
+            let control = if provision.reaper {
+                Some(ReaperControlConfig {
+                    listen_path: control_listen_path,
+                    inactivity_timeout: self.config.reaper_inactivity_timeout,
+                    max_body_bytes: 4096,
+                    auth: ControlAuthConfig {
+                        tenant_id: provision.tenant_id.clone(),
+                        secret: secret
+                            .ok_or_else(|| "reaper requires a control secret".to_string())?,
+                    },
+                })
+            } else {
+                None
+            };
             config.reaper = Some(ReaperConfig {
-                control_listen_path,
+                control,
                 session_id: vrt_config::session_id_for_tenant(&provision.tenant_id),
-                inactivity_timeout: self.config.reaper_inactivity_timeout,
                 sweep_interval: self.config.reaper_sweep_interval,
                 stop_grace_seconds: self.config.reaper_stop_grace_seconds,
-                max_control_body_bytes: 4096,
-                control_auth: ControlAuthConfig {
-                    tenant_id: provision.tenant_id.clone(),
-                    secret: secret.ok_or_else(|| "reaper requires a control secret".to_string())?,
-                },
                 lease_watch: self.config.lease_watch.clone(),
             });
         }
@@ -627,6 +637,30 @@ mod tests {
             !socket.exists(),
             "deprovisioning must remove the tenant socket"
         );
+    }
+
+    #[test]
+    fn lease_watch_enables_reaper_without_control_secret() {
+        let root = vrt_securefs::ShortRoot::new("vrt-agent-lease-cfg").unwrap();
+        let mut config = test_config(root.path());
+        config.lease_watch = Some(crate::LeaseWatchConfig {
+            fs_root: root.path().join("leases"),
+            holder_id: "cell-a".to_string(),
+            holder_id_file: None,
+            clock_skew_margin_ms: 5_000,
+        });
+        let supervisor = Supervisor::new(config).unwrap();
+        let digest = format!("sha256:{}", "d".repeat(64));
+        let provision = TenantProvision {
+            tenant_id: "tenant:alpha".to_string(),
+            image_digests: BTreeSet::from([digest]),
+            reaper: false,
+        };
+
+        let agent = supervisor.agent_config(&provision, None).unwrap();
+        let reaper = agent.reaper.expect("lease watch must enable reaper");
+        assert!(reaper.control.is_none());
+        assert!(reaper.lease_watch.is_some());
     }
 
     #[tokio::test]
