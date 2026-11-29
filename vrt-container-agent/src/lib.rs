@@ -33,13 +33,18 @@ use std::time::Duration;
 use thiserror::Error;
 use tokio::io::copy_bidirectional;
 use tokio::net::{UnixListener, UnixStream};
-use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use tokio::sync::{watch, OwnedSemaphorePermit, Semaphore};
 use tokio::task::JoinSet;
 
+mod control_api;
+mod docker_control;
 mod policy;
 mod policy_transport;
+mod reaper;
 
+pub use docker_control::DockerControl;
 pub use policy::{PolicyConfig, PolicyError};
+pub use reaper::{ActivityTracker, ReaperConfig};
 
 /// Runtime configuration for the transparent proxy.
 #[derive(Clone, Debug)]
@@ -60,6 +65,8 @@ pub struct AgentConfig {
     /// Optional M1.3 create-policy enforcement. `None` preserves the M1.2
     /// transparent byte-for-byte proxy behavior.
     pub policy: Option<PolicyConfig>,
+    /// Optional M1.4 inactivity reaper and shim control API.
+    pub reaper: Option<ReaperConfig>,
 }
 
 impl AgentConfig {
@@ -72,6 +79,7 @@ impl AgentConfig {
             shutdown_timeout: Duration::from_secs(5),
             socket_mode: 0o600,
             policy: None,
+            reaper: None,
         }
     }
 
@@ -116,6 +124,17 @@ impl AgentConfig {
                 AgentError::InvalidConfig(format!("invalid policy: {}", error.reason))
             })?;
         }
+        if let Some(reaper) = &self.reaper {
+            reaper.validate().map_err(AgentError::InvalidConfig)?;
+            if reaper.control_listen_path == self.listen_path
+                || reaper.control_listen_path == self.upstream_path
+            {
+                return Err(AgentError::InvalidConfig(
+                    "reaper control socket path must differ from listen and upstream paths"
+                        .to_string(),
+                ));
+            }
+        }
         Ok(())
     }
 }
@@ -129,6 +148,14 @@ pub enum AgentError {
 }
 
 pub type Result<T> = std::result::Result<T, AgentError>;
+
+struct BroadcastShutdownOnDrop(watch::Sender<bool>);
+
+impl Drop for BroadcastShutdownOnDrop {
+    fn drop(&mut self) {
+        let _ = self.0.send(true);
+    }
+}
 
 /// Serve until `shutdown` resolves. The future is intentionally injected so
 /// integration tests can stop the listener without sending process signals.
@@ -151,6 +178,35 @@ where
 
     let semaphore = Arc::new(Semaphore::new(config.max_connections));
     let mut tasks = JoinSet::new();
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let _shutdown_broadcast = BroadcastShutdownOnDrop(shutdown_tx);
+
+    if let Some(reaper_config) = config.reaper.clone() {
+        vrt_securefs::remove_stale_socket(&reaper_config.control_listen_path)?;
+        let control_std =
+            vrt_securefs::bind_unix_private(&reaper_config.control_listen_path, 0o600)?;
+        control_std.set_nonblocking(true)?;
+        let control_listener = UnixListener::from_std(control_std)?;
+        let activity = ActivityTracker::default();
+        let docker = DockerControl::new(
+            config.upstream_path.clone(),
+            config.upstream_connect_timeout,
+        );
+        let reaper = reaper::Reaper::new(docker, reaper_config.clone(), activity.clone());
+        tasks.spawn(reaper::run_reaper(reaper, shutdown_rx.clone()));
+        tasks.spawn(control_api::serve_control(
+            control_listener,
+            activity,
+            reaper_config.max_control_body_bytes,
+            shutdown_rx.clone(),
+        ));
+        tracing::info!(
+            control = %reaper_config.control_listen_path.display(),
+            session = %reaper_config.session_id,
+            "container reaper enabled"
+        );
+    }
+
     tokio::pin!(shutdown);
 
     loop {
@@ -197,6 +253,10 @@ where
         }
     }
 
+    // Notify long-lived control/reaper tasks before waiting on the JoinSet.
+    // Keeping the guard alive until the end of the function would deadlock:
+    // those tasks wait for this broadcast while serve waits for those tasks.
+    drop(_shutdown_broadcast);
     drop(listener);
     let wait_for_tasks = async {
         while let Some(result) = tasks.join_next().await {
