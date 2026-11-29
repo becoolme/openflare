@@ -49,6 +49,7 @@ pub mod layout;
 mod lock;
 pub mod logtail;
 pub mod mgmt;
+pub mod plane;
 mod oplog;
 mod preflight;
 pub mod preview;

@@ -19,7 +19,7 @@ use vrt_local::{InitParams, LocalError, VrtLocal};
 const DEV_ALLOW_SAME_DEVICE_DURABILITY: &str = "--dev-allow-same-device-durability";
 
 const USAGE: &str = "\
-of — standalone Vibeploy Workers runtime control plane
+of — Vibeploy Workers runtime CLI (standalone roots and remote control planes)
 
 USAGE:
   of init --root <dir> --cell <id> --tenant <id> [--mode capnp|stub]
@@ -33,7 +33,18 @@ USAGE:
            [--facade-dist <dir>]
   of deploy --root <dir> [--env <name>] [--secrets-file <f|->] [--var K:V]… [--name <n>] [--tag <t>] [--preview] [--config-sandbox node|worker] [--dry-run] <worker_dir>
   of deploy --url <http://host:port> --token-file <p> [same options] <worker_dir>
+  of deploy [--profile <name>] [same options] <worker_dir>   (control-plane profile)
+  of login [--url <http://127.0.0.1:8787|https://plane>] [--profile <name>]
+           [--token-file <p>] [--cell <id>] [--team <id>]      (token file or stdin)
+  of logout [--profile <name>]
+  of profiles
+  of whoami [--profile <name>]
+  of kv namespace list|create|delete [args] [--profile <name>]
+  of r2 bucket list|create|delete [args] [--profile <name>]
+  of d1 list|create|delete [args] [--profile <name>]
+  of queues list|create|delete [args] [--profile <name>]
   of check [--env <name>] [--var K:V]… [--tag <t>] [--config-sandbox node|worker] <worker_dir>
+  of build [--env <name>] [--var K:V]… [--tag <t>] [--config-sandbox node|worker] <worker_dir>
   of promote --root <dir> [--worker <name|workerId>] <version_id>
   of logs --root <dir> <worker> [--follow] [--since <dur>] [--level <lvl>] [--json]
   of doctor [--root <dir>] [--env <name>] [--json] [--strict]
@@ -86,10 +97,17 @@ async fn main() -> ExitCode {
 }
 
 fn arg<'a>(args: &'a [String], name: &str) -> Option<&'a str> {
-    args.iter()
+    if let Some(value) = args
+        .iter()
         .position(|a| a == name)
         .and_then(|i| args.get(i + 1))
         .map(String::as_str)
+    {
+        return Some(value);
+    }
+    let prefix = format!("{name}=");
+    args.iter()
+        .find_map(|a| a.strip_prefix(prefix.as_str()))
 }
 
 /// Numeric `--flag <n>` / `--flag=<n>` value, typed and parse-checked.
@@ -207,8 +225,16 @@ async fn run(args: Vec<String>) -> Result<(), String> {
         "init" => cmd_init(&args[1..]),
         "serve" => cmd_serve(&args[1..]).await,
         "dev" => cmd_dev(&args[1..]).await,
-        "deploy" => cmd_deploy(&args[1..]),
-        "check" => cmd_check(&args[1..]),
+        "login" => cmd_login(&args[1..]).await,
+        "logout" => cmd_logout(&args[1..]),
+        "profiles" => cmd_profiles(&args[1..]),
+        "whoami" => cmd_whoami(&args[1..]).await,
+        "kv" => cmd_kv(&args[1..]).await,
+        "r2" => cmd_r2(&args[1..]).await,
+        "d1" => cmd_d1(&args[1..]).await,
+        "queues" => cmd_queues(&args[1..]).await,
+        "deploy" => cmd_deploy(&args[1..]).await,
+        "check" | "build" => cmd_check(&args[1..]),
         "logs" => cmd_logs(&args[1..]),
         "doctor" => cmd_doctor(&args[1..]),
         "rollback" => {
@@ -1261,13 +1287,602 @@ fn cmd_check(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+fn plane_config_path() -> Result<PathBuf, String> {
+    vrt_local::plane::config_path()
+}
+
+fn load_plane_config() -> Result<vrt_local::plane::PlaneConfig, String> {
+    vrt_local::plane::load_config(&plane_config_path()?)
+}
+
+fn selected_plane_profile(args: &[String]) -> Result<(String, vrt_local::plane::PlaneProfile), String> {
+    let cfg = load_plane_config()?;
+    let (name, profile) = vrt_local::plane::resolve_profile(&cfg, arg(args, "--profile"))?;
+    Ok((name, profile.clone()))
+}
+
+fn read_plane_token(args: &[String]) -> Result<String, String> {
+    use std::os::unix::fs::PermissionsExt;
+    let raw = if let Some(path) = arg(args, "--token-file") {
+        let meta = std::fs::metadata(path).map_err(|e| format!("stat token file: {e}"))?;
+        let mode = meta.permissions().mode() & 0o777;
+        if mode != 0o600 {
+            return Err(format!("token file must be mode 0600 (got {mode:03o})"));
+        }
+        std::fs::read_to_string(path).map_err(|e| format!("read token file: {e}"))?
+    } else {
+        let mut s = String::new();
+        std::io::stdin()
+            .read_to_string(&mut s)
+            .map_err(|e| format!("read token stdin: {e}"))?;
+        s
+    };
+    let token = raw.trim().to_string();
+    vrt_local::plane::validate_token(&token)?;
+    Ok(token)
+}
+
+fn json_ids(data: &serde_json::Value, list_key: &str, id_key: &str) -> Vec<String> {
+    data.get(list_key)
+        .and_then(|v| v.as_array())
+        .map(|rows| {
+            rows.iter()
+                .filter_map(|row| row.get(id_key).and_then(|v| v.as_str()).map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// `of login` stores one plane credential profile. The token is verified
+/// before it is written; cells are never created implicitly (they are
+/// infrastructure), while a missing selected team is created explicitly so
+/// a fresh local all-in-one has a usable account namespace.
+async fn cmd_login(args: &[String]) -> Result<(), String> {
+    if !positional(args).is_empty() {
+        return Err("of login takes no positional arguments".into());
+    }
+    let profile_name = arg(args, "--profile").unwrap_or("default");
+    vrt_local::plane::validate_profile_name(profile_name)?;
+    let raw_url = arg(args, "--url")
+        .map(str::to_string)
+        .or_else(|| std::env::var("OF_PLANE_URL").ok())
+        .unwrap_or_else(|| "http://127.0.0.1:8787".to_string());
+    let url = vrt_local::plane::validate_plane_url(&raw_url)?;
+    let token = read_plane_token(args)?;
+    let mut profile = vrt_local::plane::PlaneProfile {
+        url,
+        token,
+        cell_id: None,
+        team_id: None,
+    };
+    let client = vrt_local::plane::PlaneClient::new(&profile)?;
+    let cells = client.get("/api/v1/cells").await?;
+    let cell_ids = json_ids(&cells, "cells", "cellId");
+    let requested_cell = arg(args, "--cell");
+    let cell = if let Some(cell) = requested_cell {
+        if !cell_ids.iter().any(|id| id == cell) {
+            return Err(format!("cell '{cell}' does not exist on the target plane"));
+        }
+        cell.to_string()
+    } else if cell_ids.len() == 1 {
+        cell_ids[0].clone()
+    } else {
+        return Err(format!(
+            "target plane has {} cells; pass --cell <id>",
+            cell_ids.len()
+        ));
+    };
+    profile.cell_id = Some(cell.clone());
+
+    let teams = client.get("/api/v1/teams").await?;
+    let team_ids = json_ids(&teams, "teams", "teamId");
+    let requested_team = arg(args, "--team");
+    let mut created_team = false;
+    let team = if let Some(team) = requested_team {
+        if !team_ids.iter().any(|id| id == team) {
+            client
+                .post(
+                    "/api/v1/teams",
+                    serde_json::json!({"teamId": team, "name": team}),
+                )
+                .await?;
+            created_team = true;
+        }
+        team.to_string()
+    } else if team_ids.len() == 1 {
+        team_ids[0].clone()
+    } else if team_ids.is_empty() {
+        client
+            .post(
+                "/api/v1/teams",
+                serde_json::json!({"teamId": "local", "name": "Local"}),
+            )
+            .await?;
+        created_team = true;
+        "local".to_string()
+    } else {
+        return Err(format!(
+            "target plane has {} teams; pass --team <id>",
+            team_ids.len()
+        ));
+    };
+    profile.team_id = Some(team.clone());
+
+    let path = plane_config_path()?;
+    let _lock = vrt_local::plane::lock_config(&path)?;
+    let mut cfg = load_plane_config()?;
+    vrt_local::plane::upsert_profile(&mut cfg, profile_name, profile.clone())?;
+    cfg.current_profile = Some(profile_name.to_string());
+    vrt_local::plane::save_config(&path, &cfg)?;
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&serde_json::json!({
+            "profile": profile_name,
+            "url": profile.url,
+            "cellId": cell,
+            "teamId": team,
+            "createdTeam": created_team,
+            "config": path,
+        }))
+        .unwrap_or_default()
+    );
+    Ok(())
+}
+
+fn cmd_logout(args: &[String]) -> Result<(), String> {
+    let cfg_path = plane_config_path()?;
+    let _lock = vrt_local::plane::lock_config(&cfg_path)?;
+    let mut cfg = load_plane_config()?;
+    let (name, _) = vrt_local::plane::resolve_profile(&cfg, arg(args, "--profile"))?;
+    if !vrt_local::plane::remove_profile(&mut cfg, &name)? {
+        return Err(format!("profile '{name}' does not exist"));
+    }
+    vrt_local::plane::save_config(&cfg_path, &cfg)?;
+    println!("logged out profile '{name}'");
+    Ok(())
+}
+
+fn cmd_profiles(args: &[String]) -> Result<(), String> {
+    if !positional(args).is_empty() {
+        return Err("of profiles takes no positional arguments".into());
+    }
+    let cfg = load_plane_config()?;
+    for (name, profile) in &cfg.profiles {
+        let cur = if cfg.current_profile.as_deref() == Some(name) { "*" } else { " " };
+        println!(
+            "{cur} {name}\t{}\tcell={}\tteam={}",
+            profile.url,
+            profile.cell_id.as_deref().unwrap_or("-"),
+            profile.team_id.as_deref().unwrap_or("-")
+        );
+    }
+    Ok(())
+}
+
+async fn cmd_whoami(args: &[String]) -> Result<(), String> {
+    let (name, profile) = selected_plane_profile(args)?;
+    let client = vrt_local::plane::PlaneClient::new(&profile)?;
+    let cells = client.get("/api/v1/cells").await?;
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&serde_json::json!({
+            "profile": name,
+            "url": profile.url,
+            "cellId": profile.cell_id,
+            "teamId": profile.team_id,
+            "reachable": true,
+            "cells": json_ids(&cells, "cells", "cellId"),
+        }))
+        .unwrap_or_default()
+    );
+    Ok(())
+}
+
+async fn plane_context(
+    args: &[String],
+) -> Result<(vrt_local::plane::PlaneClient, String, String), String> {
+    let (_, profile) = selected_plane_profile(args)?;
+    let cell = profile
+        .cell_id
+        .clone()
+        .ok_or("selected profile has no cellId; run `of login` again")?;
+    let team = profile
+        .team_id
+        .clone()
+        .ok_or("selected profile has no teamId; run `of login` again")?;
+    valid_plane_id("cell id", &cell)?;
+    valid_plane_id("team id", &team)?;
+    let client = vrt_local::plane::PlaneClient::new(&profile)?;
+    Ok((client, cell, team))
+}
+
+fn print_json(value: &serde_json::Value) {
+    println!("{}", serde_json::to_string_pretty(value).unwrap_or_default());
+}
+
+async fn resource_list(
+    client: &vrt_local::plane::PlaneClient,
+    path: &str,
+) -> Result<serde_json::Value, String> {
+    client.get(path).await
+}
+
+async fn cmd_kv(args: &[String]) -> Result<(), String> {
+    let pos = positional(args);
+    if pos.first().is_some_and(|v| v != "namespace" && v != "namespaces") {
+        return Err("usage: of kv namespace list|create|delete [args]".into());
+    }
+    let action = pos.get(1).map(String::as_str).unwrap_or("");
+    let (client, cell, team) = plane_context(args).await?;
+    let base = format!("/api/v1/cells/{cell}/kv/namespaces");
+    match action {
+        "list" | "ls" => print_json(&resource_list(&client, &format!("{base}?teamId={team}")).await?),
+        "create" => {
+            let title = pos.get(2).ok_or("usage: of kv namespace create <title>")?;
+            if title.is_empty() || title.len() > 63 {
+                return Err("kv namespace title must be 1-63 characters".into());
+            }
+            print_json(
+                &client
+                    .post(&base, serde_json::json!({"teamId": team, "title": title}))
+                    .await?,
+            );
+        }
+        "delete" | "rm" => {
+            let wanted = pos.get(2).ok_or("usage: of kv namespace delete <title|namespace-id>")?;
+            let list = resource_list(&client, &format!("{base}?teamId={team}")).await?;
+            let id = vrt_local::plane::resolve_named_resource(&list, "namespaces", "namespace_id", "title", wanted)?;
+            print_json(&client.delete(&format!("{base}/{id}")).await?);
+        }
+        _ => return Err("usage: of kv namespace list|create|delete [args]".into()),
+    }
+    Ok(())
+}
+
+async fn cmd_r2(args: &[String]) -> Result<(), String> {
+    let pos = positional(args);
+    if pos.first().is_some_and(|v| v != "bucket" && v != "buckets") {
+        return Err("usage: of r2 bucket list|create|delete [args]".into());
+    }
+    let action = pos.get(1).map(String::as_str).unwrap_or("");
+    let (client, cell, team) = plane_context(args).await?;
+    let base = format!("/api/v1/cells/{cell}/r2/buckets");
+    match action {
+        "list" | "ls" => print_json(&resource_list(&client, &format!("{base}?teamId={team}")).await?),
+        "create" => {
+            let name = pos.get(2).ok_or("usage: of r2 bucket create <name>")?;
+            valid_plane_id("r2 bucket name", name)?;
+            print_json(
+                &client
+                    .post(&base, serde_json::json!({"teamId": team, "bucketName": name}))
+                    .await?,
+            );
+        }
+        "delete" | "rm" => {
+            let name = pos.get(2).ok_or("usage: of r2 bucket delete <name>")?;
+            print_json(&client.delete(&format!("{base}/{name}")).await?);
+        }
+        _ => return Err("usage: of r2 bucket list|create|delete [args]".into()),
+    }
+    Ok(())
+}
+
+async fn cmd_d1(args: &[String]) -> Result<(), String> {
+    let pos = positional(args);
+    let action = pos.first().map(String::as_str).unwrap_or("");
+    let (client, cell, team) = plane_context(args).await?;
+    let base = format!("/api/v1/cells/{cell}/d1/databases");
+    match action {
+        "list" | "ls" => print_json(&resource_list(&client, &format!("{base}?teamId={team}")).await?),
+        "create" => {
+            let name = pos.get(1).ok_or("usage: of d1 create <name>")?;
+            valid_plane_id("d1 database name", name)?;
+            print_json(
+                &client
+                    .post(&base, serde_json::json!({"teamId": team, "name": name}))
+                    .await?,
+            );
+        }
+        "delete" | "rm" => {
+            let wanted = pos.get(1).ok_or("usage: of d1 delete <name|database-id>")?;
+            let list = resource_list(&client, &format!("{base}?teamId={team}")).await?;
+            let id = vrt_local::plane::resolve_named_resource(&list, "databases", "database_id", "name", wanted)?;
+            print_json(&client.delete(&format!("{base}/{id}")).await?);
+        }
+        _ => return Err("usage: of d1 list|create|delete [args]".into()),
+    }
+    Ok(())
+}
+
+async fn cmd_queues(args: &[String]) -> Result<(), String> {
+    let pos = positional(args);
+    let action = pos.first().map(String::as_str).unwrap_or("");
+    let (client, cell, team) = plane_context(args).await?;
+    let base = format!("/api/v1/cells/{cell}/queues");
+    match action {
+        "list" | "ls" => print_json(&resource_list(&client, &format!("{base}?teamId={team}")).await?),
+        "create" => {
+            let name = pos.get(1).ok_or("usage: of queues create <name>")?;
+            valid_plane_id("queue name", name)?;
+            print_json(
+                &client
+                    .post(&base, serde_json::json!({"teamId": team, "name": name}))
+                    .await?,
+            );
+        }
+        "delete" | "rm" => {
+            let wanted = pos.get(1).ok_or("usage: of queues delete <name|queue-id>")?;
+            let list = resource_list(&client, &format!("{base}?teamId={team}")).await?;
+            let id = vrt_local::plane::resolve_named_resource(&list, "queues", "queue_id", "name", wanted)?;
+            print_json(&client.delete(&format!("{base}/{id}")).await?);
+        }
+        _ => return Err("usage: of queues list|create|delete [args]".into()),
+    }
+    Ok(())
+}
+
+fn valid_plane_id(kind: &str, value: &str) -> Result<(), String> {
+    let ok = !value.is_empty()
+        && value.len() <= 63
+        && value.bytes().next().is_some_and(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+        && value.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+        && !value.ends_with('-');
+    if ok {
+        Ok(())
+    } else {
+        Err(format!("{kind} '{value}' must match the plane id shape [a-z0-9][a-z0-9-]{{0,62}}"))
+    }
+}
+
+fn fresh_version_id() -> Result<String, String> {
+    use ring::rand::{SecureRandom, SystemRandom};
+    let mut bytes = [0u8; 8];
+    SystemRandom::new()
+        .fill(&mut bytes)
+        .map_err(|_| "system randomness unavailable".to_string())?;
+    Ok(format!(
+        "of-{}-{}",
+        chrono::Utc::now().timestamp_millis(),
+        hex::encode(bytes)
+    ))
+}
+
+/// Minimal control-plane deploy path. The client still performs the wrangler
+/// normalization/bundling pipeline (`gather_dir...`), then uploads runnable
+/// JavaScript module sources for the plane's canonical server-side bundle.
+/// Features that need resource-id translation or asset upload are rejected
+/// explicitly rather than silently dropped.
+async fn cmd_deploy_plane(
+    _args: &[String],
+    dir: &str,
+    preview: bool,
+    overrides: &vrt_local::worker_pkg::DeployOverrides,
+    secrets: &std::collections::BTreeMap<String, String>,
+    dry_run: bool,
+    profile: &vrt_local::plane::PlaneProfile,
+) -> Result<(), String> {
+    if preview {
+        return Err("control-plane deploy does not support --preview yet".into());
+    }
+    if !secrets.is_empty() {
+        return Err("control-plane secret upload is not implemented yet; deploy without --secrets-file".into());
+    }
+    if overrides.tag.is_some() {
+        return Err("control-plane deploy does not support --tag yet".into());
+    }
+    let g = vrt_local::worker_pkg::gather_dir_for_env_preview_sandbox(
+        Path::new(dir),
+        overrides.env_name.as_deref(),
+        preview,
+        overrides.config_sandbox,
+    )
+    .map_err(|e| e.to_string())?;
+    if dry_run {
+        let s = vrt_local::worker_pkg::summarize(&g, overrides).map_err(|e| e.to_string())?;
+        println!("{}", serde_json::to_string_pretty(&s).unwrap_or_default());
+        return Ok(());
+    }
+    if g.pending_assets.is_some() {
+        return Err("control-plane asset deploy is not implemented yet".into());
+    }
+    let meta = serde_json::to_value(&g.meta).map_err(|e| e.to_string())?;
+    for (field, label) in [
+        ("secrets", "secret bindings"),
+        ("hostnames", "custom hostnames"),
+        ("queueConsumers", "queue consumers"),
+        ("durableObjectBindings", "durable object bindings"),
+        ("durableObjectMigrations", "durable object migrations"),
+        ("workflows", "workflows"),
+        ("tailConsumers", "tail consumers"),
+        ("streamingTailConsumers", "streaming tail consumers"),
+        ("observability", "observability settings"),
+        ("quotas", "custom quotas"),
+        ("assets", "assets"),
+    ] {
+        if meta.get(field).is_some_and(vrt_local::plane::non_empty_config) {
+            return Err(format!(
+                "control-plane deploy does not translate {label} yet; refusing to drop them silently"
+            ));
+        }
+    }
+    let name = overrides
+        .name
+        .clone()
+        .or_else(|| meta.get("name").and_then(|v| v.as_str()).map(str::to_string))
+        .ok_or("worker name missing after config normalization")?;
+    valid_plane_id("worker name", &name)?;
+    let cell = profile
+        .cell_id
+        .as_deref()
+        .ok_or("selected profile has no cellId; run `of login` again")?;
+    let team = profile
+        .team_id
+        .as_deref()
+        .ok_or("selected profile has no teamId; run `of login` again")?;
+    valid_plane_id("cell id", cell)?;
+    valid_plane_id("team id", team)?;
+
+    let empty_map = serde_json::Map::new();
+    let explicit_modules = meta
+        .get("modules")
+        .and_then(|v| v.as_object())
+        .unwrap_or(&empty_map);
+    let mut modules = Vec::new();
+    for (path, bytes) in &g.files {
+        let explicit = explicit_modules.get(path).and_then(|v| v.as_str());
+        let ty = vrt_local::plane::module_type_for(path, explicit)?;
+        if bytes.is_empty() {
+            return Err(format!("module '{path}' is empty; the plane requires non-empty source text"));
+        }
+        let text = String::from_utf8(bytes.clone())
+            .map_err(|_| format!("module '{path}' is not valid UTF-8"))?;
+        modules.push(serde_json::json!({"name": path, "type": ty, "text": text}));
+    }
+    modules.sort_by(|a, b| a["name"].as_str().cmp(&b["name"].as_str()));
+
+    let mut vars = serde_json::Map::new();
+    if let Some(obj) = meta.get("vars").and_then(|v| v.as_object()) {
+        for (k, v) in obj {
+            vars.insert(k.clone(), v.clone());
+        }
+    }
+    for (k, v) in &overrides.vars {
+        vars.insert(k.clone(), serde_json::Value::String(v.clone()));
+    }
+    let main_module = meta
+        .get("mainModule")
+        .and_then(|v| v.as_str())
+        .ok_or("mainModule missing after config normalization")?;
+    let client = vrt_local::plane::PlaneClient::new(profile)?;
+    let bindings = vrt_local::plane::translate_plane_bindings(
+        &client,
+        cell,
+        team,
+        meta.get("bindings").unwrap_or(&serde_json::Value::Null),
+    )
+    .await?;
+    let mut body = serde_json::json!({
+        "versionId": fresh_version_id()?,
+        "mainModule": main_module,
+        "modules": modules,
+        "compatibilityDate": meta.get("compatibilityDate").cloned().unwrap_or_else(|| serde_json::json!("2025-01-01")),
+        "compatibilityFlags": meta.get("compatibilityFlags").cloned().unwrap_or_else(|| serde_json::json!([])),
+        "crons": meta.get("crons").cloned().unwrap_or_else(|| serde_json::json!([])),
+        "bindings": bindings,
+        "activate": true,
+        "publish": true,
+    });
+    // deploy-source treats an absent `vars` key as "inherit current rows".
+    // Use that safer behavior for a worker whose config declares no vars;
+    // once vars are declared the config is authoritative for the whole set.
+    if !vars.is_empty() {
+        body["vars"] = serde_json::Value::Object(vars);
+    }
+    let worker_path = format!("/api/v1/cells/{cell}/teams/{team}/workers/{name}");
+    match client.get(&worker_path).await {
+        Ok(existing) => {
+            let active_id = existing
+                .get("worker")
+                .and_then(|w| w.get("activeVersionId"))
+                .and_then(|v| v.as_str());
+            let active_version = active_id.and_then(|id| {
+                existing
+                    .get("versions")
+                    .and_then(|v| v.as_array())
+                    .and_then(|versions| {
+                        versions
+                            .iter()
+                            .find(|v| v.get("versionId").and_then(|x| x.as_str()) == Some(id))
+                    })
+            });
+            let rich_active_version = active_version.is_some_and(|version| {
+                let unsupported_binding = version
+                    .get("bindings")
+                    .and_then(|v| v.as_array())
+                    .is_some_and(|bindings| {
+                        bindings.iter().any(|binding| {
+                            !matches!(
+                                binding.get("type").and_then(|v| v.as_str()),
+                                Some("KV") | Some("R2") | Some("D1") | Some("QUEUE")
+                            )
+                        })
+                    });
+                unsupported_binding
+                    || version
+                        .get("queueConsumers")
+                        .and_then(|v| v.as_array())
+                        .is_some_and(|a| !a.is_empty())
+                    || version
+                        .get("tailConsumers")
+                        .and_then(|v| v.as_array())
+                        .is_some_and(|a| !a.is_empty())
+                    || version
+                        .get("streamingTailConsumers")
+                        .and_then(|v| v.as_array())
+                        .is_some_and(|a| !a.is_empty())
+                    || version
+                        .get("assetsRunWorkerFirst")
+                        .and_then(|v| v.as_array())
+                        .is_some_and(|a| !a.is_empty())
+                    || version
+                        .get("jsonVars")
+                        .and_then(|v| v.as_object())
+                        .is_some_and(|o| !o.is_empty())
+                    || version.get("versionMetadata").is_some_and(|v| !v.is_null())
+                    || version.get("observability").is_some_and(|v| !v.is_null())
+                    || version.get("cache").is_some_and(|v| !v.is_null())
+                    || version.get("assetsRouting").is_some_and(|v| !v.is_null())
+            });
+            if rich_active_version {
+                return Err(
+                    "existing worker has control-plane features this CLI cannot reproduce yet; refusing to replace them"
+                        .into(),
+                );
+            }
+        }
+        Err(err) if err.contains("HTTP 404") => {}
+        Err(err) => return Err(err),
+    }
+    client
+        .post(
+            &format!("/api/v1/cells/{cell}/workers"),
+            serde_json::json!({
+                "teamId": team,
+                "name": name,
+                "entrypoint": main_module,
+                "compatibilityDate": body["compatibilityDate"],
+            }),
+        )
+        .await?;
+    let deployed = client
+        .post(
+            &format!("/api/v1/cells/{cell}/teams/{team}/workers/{name}/deploy-source"),
+            body,
+        )
+        .await?;
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&serde_json::json!({
+            "worker": name,
+            "cellId": cell,
+            "teamId": team,
+            "versionId": deployed.get("version").and_then(|v| v.get("versionId")),
+            "bundleDigest": deployed.get("bundleDigest"),
+            "activated": deployed.get("activated"),
+            "revision": deployed.get("revision"),
+        }))
+        .unwrap_or_default()
+    );
+    Ok(())
+}
+
 /// `of deploy` — two modes:
 ///   local   `of deploy --root <dir> <worker_dir>` (unchanged)
 ///   remote  `of deploy --url <http://host:port> --token-file <p>
 ///            [--secrets-file <path|->] [--var KEY:VALUE]…
 ///            [--name <n>] [--dry-run] <worker_dir>`
 /// Secrets never appear in argv, logs, or error text.
-fn cmd_deploy(args: &[String]) -> Result<(), String> {
+async fn cmd_deploy(args: &[String]) -> Result<(), String> {
     use vrt_local::worker_pkg::{DeployOverrides, DeployUpload, UploadAssets};
     let pos = positional(args);
     let dir = pos.first().ok_or("worker_dir required")?.clone();
@@ -1355,6 +1970,12 @@ fn cmd_deploy(args: &[String]) -> Result<(), String> {
         }
         println!("{text}");
         return Ok(());
+    }
+
+    // ---- control-plane profile mode: `of deploy` without --root/--url
+    if arg(args, "--root").is_none() {
+        let (_, profile) = selected_plane_profile(args)?;
+        return cmd_deploy_plane(args, &dir, preview, &overrides, &secrets, dry_run, &profile).await;
     }
 
     // ---- local mode (unchanged semantics + the new options)
