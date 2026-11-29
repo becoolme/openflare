@@ -723,8 +723,53 @@ Transitional limitations that must be resolved in later milestones:
   DO inactivity by the last facade/container activity report. Exact DO
   hibernation signals require vrt-host integration.
 
+## 11. M1.5 placement-lease-linked reclamation
+
+Inactivity expiry is not sufficient for migration: when a DO placement lease
+moves to another cell, the old cell must destroy the container pair even if
+tenant traffic recently kept it active. The agent therefore supports a second,
+independent enforcement path scoped by the same exact workerd session label.
+
+The initial implementation reads the vrt-host placement object-store fs backend
+(`do/<uniqueKey>/placement`) read-only. It never writes or consensus-mutates a
+lease. A container group is allowed only when all of the following hold:
+
+- the app container name matches `workerd-<session>-<uniqueKey>-<actorId>`;
+- `<uniqueKey>` is matched against the known lease-key set by longest prefix,
+  because uniqueKey may itself contain hyphens;
+- `<actorId>` is exactly 64 hexadecimal characters;
+- the placement record holder equals the configured local holder identity;
+- the lease is still within `expires_at_ms + clock_skew_margin`.
+
+Missing records, foreign holders, expired leases, malformed mappings, truncated
+lease listings, and object-store read failures all fail closed: the running
+session-scoped container group is stopped. This is deliberately conservative;
+an unverifiable lease is not evidence of ownership.
+
+The watcher uses JavaScript/workerd URI-component encoding when comparing class
+keys with Docker object names. Stop enforcement reuses the reaper's ID-based
+Docker stop path, so both app and paired sidecar are stopped and failures are
+retried observably.
+
+CLI shape:
+
+```text
+--lease-store-fs-root <path>       # requires reaper mode
+--lease-holder-id <id>
+--lease-clock-skew-margin-ms <n>   # default 5000
+```
+
+Current boundary: only the fs object-store backend is wired into the agent.
+S3/shared-backend configuration must be projected through the same read-only
+LeaseWatcher interface when the control plane deployment wiring lands; the
+watcher must remain unable to mutate placement state.
+
 ## Changelog
 
+- 2026-11-29: documented M1.5 placement-lease-linked reclamation: read-only
+  fs lease watching, longest-prefix uniqueKey/actorId mapping, local holder and
+  expiry checks, fail-closed store/mapping behavior, and the remaining
+  shared-backend wiring boundary.
 - 2026-11-29: documented the M1.4 inactivity reaper: out-of-band shim
   activity control socket, exact session-label enforcement scope, startup
   fail-closed quarantine, app/sidecar pair stop, ID-based stop targeting,

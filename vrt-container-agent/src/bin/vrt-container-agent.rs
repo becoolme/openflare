@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::Duration;
 
-use vrt_container_agent::{run, AgentConfig, PolicyConfig, ReaperConfig};
+use vrt_container_agent::{run, AgentConfig, LeaseWatchConfig, PolicyConfig, ReaperConfig};
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().collect();
@@ -71,6 +71,9 @@ fn parse_args(args: &[String]) -> Result<ParseOutcome, String> {
     let mut reaper_inactivity_timeout_ms = 300_000u64;
     let mut reaper_sweep_interval_ms = 5_000u64;
     let mut reaper_stop_grace_seconds = 10u64;
+    let mut lease_store_fs_root: Option<PathBuf> = None;
+    let mut lease_holder_id: Option<String> = None;
+    let mut lease_clock_skew_margin_ms = 5_000u64;
 
     let mut i = 1;
     while i < args.len() {
@@ -134,6 +137,13 @@ fn parse_args(args: &[String]) -> Result<ParseOutcome, String> {
                     "--reaper-stop-grace-seconds must be a positive integer".to_string()
                 })?;
             }
+            "--lease-store-fs-root" => lease_store_fs_root = Some(PathBuf::from(value(flag)?)),
+            "--lease-holder-id" => lease_holder_id = Some(value(flag)?),
+            "--lease-clock-skew-margin-ms" => {
+                lease_clock_skew_margin_ms = value(flag)?.parse().map_err(|_| {
+                    "--lease-clock-skew-margin-ms must be a positive integer".to_string()
+                })?;
+            }
             other => return Err(format!("unknown argument: {other}")),
         }
         i += 1;
@@ -162,6 +172,7 @@ fn parse_args(args: &[String]) -> Result<ParseOutcome, String> {
                 sweep_interval: Duration::from_millis(reaper_sweep_interval_ms),
                 stop_grace_seconds: reaper_stop_grace_seconds,
                 max_control_body_bytes: 4096,
+                lease_watch: None,
             });
         }
         (None, None) => {}
@@ -169,6 +180,24 @@ fn parse_args(args: &[String]) -> Result<ParseOutcome, String> {
             return Err(
                 "--reaper-session-id and --reaper-control-socket must be provided together"
                     .to_string(),
+            );
+        }
+    }
+    match (lease_store_fs_root, lease_holder_id) {
+        (Some(fs_root), Some(holder_id)) => {
+            let Some(reaper) = &mut config.reaper else {
+                return Err("lease watching requires the reaper to be enabled".to_string());
+            };
+            reaper.lease_watch = Some(LeaseWatchConfig {
+                fs_root,
+                holder_id,
+                clock_skew_margin_ms: lease_clock_skew_margin_ms,
+            });
+        }
+        (None, None) => {}
+        _ => {
+            return Err(
+                "--lease-store-fs-root and --lease-holder-id must be provided together".to_string(),
             );
         }
     }
@@ -192,6 +221,9 @@ fn print_usage() {
            --reaper-control-socket <path>        shim activity control socket; required with reaper\n\
            --reaper-inactivity-timeout-ms <n>    container inactivity timeout (default 300000)\n\
            --reaper-sweep-interval-ms <n>        reaper sweep interval (default 5000)\n\
-           --reaper-stop-grace-seconds <n>       Docker stop SIGTERM grace (default 10)"
+           --reaper-stop-grace-seconds <n>       Docker stop SIGTERM grace (default 10)\n\
+           --lease-store-fs-root <path>          placement object-store fs root; requires holder id\n\
+           --lease-holder-id <id>                this host placement holder identity\n\
+           --lease-clock-skew-margin-ms <n>      placement clock-skew margin (default 5000)"
     );
 }

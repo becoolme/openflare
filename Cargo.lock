@@ -2518,13 +2518,16 @@ dependencies = [
 name = "vrt-container-agent"
 version = "0.1.0"
 dependencies = [
+ "async-trait",
  "httparse",
+ "serde",
  "serde_json",
  "tempfile",
  "thiserror",
  "tokio",
  "tracing",
  "tracing-subscriber",
+ "vrt-objstore",
  "vrt-securefs",
 ]
 

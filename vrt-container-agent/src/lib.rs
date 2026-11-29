@@ -38,11 +38,13 @@ use tokio::task::JoinSet;
 
 mod control_api;
 mod docker_control;
+mod lease;
 mod policy;
 mod policy_transport;
 mod reaper;
 
 pub use docker_control::DockerControl;
+pub use lease::{FsLeaseWatcher, LeaseWatchConfig};
 pub use policy::{PolicyConfig, PolicyError};
 pub use reaper::{ActivityTracker, ReaperConfig};
 
@@ -192,7 +194,11 @@ where
             config.upstream_path.clone(),
             config.upstream_connect_timeout,
         );
-        let reaper = reaper::Reaper::new(docker, reaper_config.clone(), activity.clone());
+        let mut reaper = reaper::Reaper::new(docker, reaper_config.clone(), activity.clone());
+        if let Some(lease_config) = &reaper_config.lease_watch {
+            let watcher = lease::FsLeaseWatcher::new(lease_config)?;
+            reaper = reaper.with_lease_watcher(Box::new(watcher));
+        }
         tasks.spawn(reaper::run_reaper(reaper, shutdown_rx.clone()));
         tasks.spawn(control_api::serve_control(
             control_listener,

@@ -9,7 +9,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
-use vrt_container_agent::{serve, AgentConfig, AgentError, ReaperConfig};
+use vrt_container_agent::{serve, AgentConfig, AgentError, LeaseWatchConfig, ReaperConfig};
 
 const SESSION: &str = "test-session";
 
@@ -49,6 +49,14 @@ struct ReaperHarness {
 
 impl ReaperHarness {
     async fn start(initial_running: &[&str], timeout_ms: u64) -> Self {
+        Self::start_with_lease(initial_running, timeout_ms, None).await
+    }
+
+    async fn start_with_lease(
+        initial_running: &[&str],
+        timeout_ms: u64,
+        lease_watch: Option<LeaseWatchConfig>,
+    ) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let listen_path = dir.path().join("agent.sock");
         let control_path = dir.path().join("control.sock");
@@ -78,6 +86,7 @@ impl ReaperHarness {
             sweep_interval: Duration::from_millis(20),
             stop_grace_seconds: 1,
             max_control_body_bytes: 1024,
+            lease_watch,
         });
         let server = tokio::spawn(async move {
             serve(config, async move {
@@ -258,6 +267,50 @@ async fn startup_fail_closed_stops_unknown_running_generation() {
         harness.state.stop_calls().len(),
         "stopped startup generation must not be reaped repeatedly"
     );
+    harness.stop().await;
+}
+
+fn write_lease(root: &Path, class: &str, holder: &str) {
+    let dir = root.join("do").join(class);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("placement"),
+        format!(
+            "{{\"v\":1,\"epoch\":1,\"holder\":\"{holder}\",\"expires_at_ms\":{}}}",
+            u64::MAX / 2
+        ),
+    )
+    .unwrap();
+}
+
+#[tokio::test]
+async fn placement_holder_migration_stops_container_pair() {
+    let lease_dir = tempfile::tempdir().unwrap();
+    let lease_root = lease_dir.path().join("objstore");
+    write_lease(&lease_root, "class", "local");
+    let harness = ReaperHarness::start_with_lease(
+        &[],
+        60_000,
+        Some(LeaseWatchConfig {
+            fs_root: lease_root.clone(),
+            holder_id: "local".to_string(),
+            clock_skew_margin_ms: 100,
+        }),
+    )
+    .await;
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    let actor = "a".repeat(64);
+    let base = format!("workerd-{SESSION}-class-{actor}");
+    harness.state.insert_running(&base);
+    harness.state.insert_running(&format!("{base}-proxy"));
+    tokio::time::sleep(Duration::from_millis(70)).await;
+    assert!(harness.state.stop_calls().is_empty());
+
+    write_lease(&lease_root, "class", "remote");
+    wait_for_stop_count(&harness.state, 2).await;
+    let calls = harness.state.stop_calls();
+    assert!(calls.contains(&base));
+    assert!(calls.contains(&format!("{base}-proxy")));
     harness.stop().await;
 }
 
