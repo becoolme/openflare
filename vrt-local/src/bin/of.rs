@@ -52,9 +52,12 @@ USAGE:
   of hostnames add --root <dir> <worker> <hostname>
   of hostnames rm  --root <dir> <worker> <hostname>
   of hostnames ls  --root <dir> <worker>
-  of secret put --root <dir> <secret_ref>        (value on stdin)
+  of secret put --root <dir> <secret_ref>        (standalone; value on stdin)
   of secret rm  --root <dir> <secret_ref>
   of secret ls  --root <dir>
+  of secret put [--profile <p>] --worker <name> <KEY>   (control plane; value on stdin)
+  of secret rm  [--profile <p>] --worker <name> <KEY>
+  of secret ls  [--profile <p>] --worker <name>
   of status  --root <dir>
   of versions --root <dir> <worker>
   of versions list --root <dir> <worker>
@@ -1664,9 +1667,6 @@ async fn cmd_deploy_plane(
     if preview {
         return Err("control-plane deploy does not support --preview yet".into());
     }
-    if !secrets.is_empty() {
-        return Err("control-plane secret upload is not implemented yet; deploy without --secrets-file".into());
-    }
     if overrides.tag.is_some() {
         return Err("control-plane deploy does not support --tag yet".into());
     }
@@ -1687,7 +1687,6 @@ async fn cmd_deploy_plane(
     }
     let meta = serde_json::to_value(&g.meta).map_err(|e| e.to_string())?;
     for (field, label) in [
-        ("secrets", "secret bindings"),
         ("hostnames", "custom hostnames"),
         ("queueConsumers", "queue consumers"),
         ("durableObjectBindings", "durable object bindings"),
@@ -1749,6 +1748,19 @@ async fn cmd_deploy_plane(
     for (k, v) in &overrides.vars {
         vars.insert(k.clone(), serde_json::Value::String(v.clone()));
     }
+    let secret_uploads = vrt_local::plane::secret_upload_plan(meta.get("secrets"), secrets)?;
+    let required_secret_keys: Vec<String> = meta
+        .get("secrets")
+        .and_then(|v| v.as_object())
+        .map(|obj| obj.keys().cloned().collect())
+        .unwrap_or_default();
+    for key in secret_uploads.keys().chain(required_secret_keys.iter()) {
+        if vars.contains_key(key) {
+            return Err(format!(
+                "secret binding '{key}' conflicts with a vars binding in this deploy"
+            ));
+        }
+    }
     let main_module = meta
         .get("mainModule")
         .and_then(|v| v.as_str())
@@ -1779,8 +1791,10 @@ async fn cmd_deploy_plane(
         body["vars"] = serde_json::Value::Object(vars);
     }
     let worker_path = format!("/api/v1/cells/{cell}/teams/{team}/workers/{name}");
+    let mut worker_exists = false;
     match client.get(&worker_path).await {
         Ok(existing) => {
+            worker_exists = true;
             let active_id = existing
                 .get("worker")
                 .and_then(|w| w.get("activeVersionId"))
@@ -1843,6 +1857,28 @@ async fn cmd_deploy_plane(
         Err(err) if err.contains("HTTP 404") => {}
         Err(err) => return Err(err),
     }
+    if !required_secret_keys.is_empty() {
+        let mut available: std::collections::BTreeSet<String> =
+            secret_uploads.keys().cloned().collect();
+        if worker_exists {
+            let secret_base = format!(
+                "/api/v1/cells/{cell}/teams/{team}/workers/{name}/secrets"
+            );
+            let existing = client.get(&secret_base).await?;
+            if let Some(keys) = existing.get("keys").and_then(|v| v.as_array()) {
+                for key in keys.iter().filter_map(|v| v.as_str()) {
+                    available.insert(key.to_string());
+                }
+            }
+        }
+        for key in &required_secret_keys {
+            if !available.contains(key) {
+                return Err(format!(
+                    "secret binding '{key}' has no control-plane value; provide its ref in --secrets-file or run `of secret put --worker {name} {key}` first"
+                ));
+            }
+        }
+    }
     client
         .post(
             &format!("/api/v1/cells/{cell}/workers"),
@@ -1854,6 +1890,20 @@ async fn cmd_deploy_plane(
             }),
         )
         .await?;
+    if !secret_uploads.is_empty() {
+        let secret_base = format!(
+            "/api/v1/cells/{cell}/teams/{team}/workers/{name}/secrets"
+        );
+        for (key, value) in &secret_uploads {
+            let segment = vrt_local::plane::id_segment(key)?;
+            client
+                .put(
+                    &format!("{secret_base}/{segment}"),
+                    serde_json::json!({"value": value}),
+                )
+                .await?;
+        }
+    }
     let deployed = client
         .post(
             &format!("/api/v1/cells/{cell}/teams/{team}/workers/{name}/deploy-source"),
@@ -1870,6 +1920,7 @@ async fn cmd_deploy_plane(
             "bundleDigest": deployed.get("bundleDigest"),
             "activated": deployed.get("activated"),
             "revision": deployed.get("revision"),
+            "secretsUploaded": secret_uploads.len(),
         }))
         .unwrap_or_default()
     );
@@ -2219,15 +2270,82 @@ async fn cmd_hostnames(args: &[String]) -> Result<(), String> {
     }
 }
 
+fn plane_secret_worker(args: &[String]) -> Result<String, String> {
+    let worker = arg(args, "--worker")
+        .or_else(|| arg(args, "--name"))
+        .ok_or("control-plane secret commands require --worker <name> (or --name <name>)")?;
+    valid_plane_id("worker name", worker)?;
+    Ok(worker.to_string())
+}
+
+fn plane_secret_key(args: &[String]) -> Result<String, String> {
+    let pos = positional(args);
+    if pos.len() != 1 {
+        return Err("exactly one secret KEY positional argument is required".into());
+    }
+    let key = &pos[0];
+    vrt_local::plane::validate_binding_name(key)?;
+    Ok(key.clone())
+}
+
+async fn cmd_secret_plane(args: &[String], sub: &str) -> Result<(), String> {
+    let worker = plane_secret_worker(args)?;
+    let (client, cell, team) = plane_context(args).await?;
+    let base = format!(
+        "/api/v1/cells/{cell}/teams/{team}/workers/{}/secrets",
+        vrt_local::plane::id_segment(&worker)?
+    );
+    match sub {
+        "put" => {
+            let key = plane_secret_key(args)?;
+            // Value on stdin only — never argv (shell history / ps).
+            let mut value = String::new();
+            std::io::stdin()
+                .read_to_string(&mut value)
+                .map_err(|e| e.to_string())?;
+            let value = value.trim_end_matches(['\n', '\r']).to_string();
+            if value.is_empty() {
+                return Err("empty secret value on stdin".into());
+            }
+            let out = client
+                .put(
+                    &format!("{base}/{}", vrt_local::plane::id_segment(&key)?),
+                    serde_json::json!({"value": value}),
+                )
+                .await?;
+            print_json(&out);
+        }
+        "rm" => {
+            let key = plane_secret_key(args)?;
+            let out = client
+                .delete(&format!("{base}/{}", vrt_local::plane::id_segment(&key)?))
+                .await?;
+            print_json(&out);
+        }
+        "ls" => {
+            if !positional(args).is_empty() {
+                return Err("of secret ls takes no positional arguments in control-plane mode".into());
+            }
+            print_json(&client.get(&base).await?);
+        }
+        _ => return Err("secret put|rm|ls".into()),
+    }
+    Ok(())
+}
+
 async fn cmd_secret(args: &[String]) -> Result<(), String> {
     let sub = args
         .first()
         .map(String::as_str)
         .ok_or("put|rm|ls required")?;
-    let root = root_of(&args[1..])?;
+    let rest = &args[1..];
+    if arg(rest, "--root").is_none() {
+        return cmd_secret_plane(rest, sub).await;
+    }
+    let root = root_of(rest)?;
     match sub {
         "put" => {
-            let pos = positional(&args[1..]);
+            let pos = positional(rest);
             let secret_ref = pos.first().ok_or("secret_ref required")?.clone();
             // Value on stdin only — never argv (shell history / ps).
             let mut value = String::new();
@@ -2246,7 +2364,7 @@ async fn cmd_secret(args: &[String]) -> Result<(), String> {
             Ok(())
         }
         "rm" => {
-            let pos = positional(&args[1..]);
+            let pos = positional(rest);
             let secret_ref = pos.first().ok_or("secret_ref required")?.clone();
             direct(&root, |l| {
                 let st = l.status()?;

@@ -45,9 +45,24 @@ GREETING_SECRET = "greeting-secret"   # secretRef; value via:
 
 ## Backends
 
-Secret values live in `secrets/secrets.json` (mode `0600`,
-`vrt-local/src/layout.rs`), managed by `of secret put|ls|rm`. `put`
-reads the value from stdin only — never argv.
+In standalone mode, secret values live in `secrets/secrets.json` (mode
+`0600`, `vrt-local/src/layout.rs`), managed by `of secret put|ls|rm` with
+`--root`. `put` reads the value from stdin only — never argv.
+
+Against a control-plane profile, `of secret put|ls|rm --worker <name>`
+manages per-worker secret binding keys through the plane API. The plane
+stores values encrypted at rest, exposes only keys in list/detail responses,
+and synthesizes `secret` desired bindings for those keys. Secret writes and
+deletes publish configuration revisions; runtime convergence is asynchronous.
+
+Control-plane deploys also accept `--secrets-file` (`.dev.vars` syntax).
+Keys are uploaded as secret binding names directly, except that a key exactly
+matching a configured `[secrets]` secretRef is uploaded under that binding's
+name. Because the dotenv parser only accepts `[A-Za-z_][A-Za-z0-9_]*` keys,
+a secretRef outside that grammar cannot be supplied through `--secrets-file`;
+use `of secret put` for it instead. Values never appear in CLI output, argv, bundle content, or version
+metadata. Deploy fails closed if a declared `[secrets]` binding has no value
+in either the upload input or the existing control-plane worker secrets.
 
 ## Known differences from Cloudflare
 
@@ -56,8 +71,9 @@ reads the value from stdin only — never argv.
   JSON-encodes them into text bindings, so `env.NUM` is `"42"` not
   `42` — read with `JSON.parse` or coercion
   (`vrt-local/src/project_cfg.rs` standalone var conversion).
-- There is no `wrangler secret` CLI and no secret value in the wrangler
-  file — only `secretRef` names plus `of secret put`.
+- There is still no secret value in the wrangler file. Standalone uses
+  `secretRef` names plus `of secret put`; control-plane mode manages secret
+  binding keys directly with `of secret put|rm|ls --worker`.
 - `keep_vars` is accepted at top level but ignored (deploys always carry
   their own `vars`).
 - `.dev.vars` is not read.

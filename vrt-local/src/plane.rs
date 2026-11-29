@@ -367,6 +367,71 @@ pub fn id_segment(raw: &str) -> Result<String, String> {
     Ok(encoded)
 }
 
+fn insert_secret_upload(
+    uploads: &mut BTreeMap<String, String>,
+    key: &str,
+    value: &str,
+) -> Result<(), String> {
+    if value.is_empty() {
+        return Err(format!("secret '{key}' has an empty value"));
+    }
+    if let Some(existing) = uploads.get(key) {
+        if existing != value {
+            return Err(format!(
+                "secret inputs map conflicting values to binding '{key}'"
+            ));
+        }
+    } else {
+        uploads.insert(key.to_string(), value.to_string());
+    }
+    Ok(())
+}
+
+/// Plan the control-plane worker-secret writes for a deploy. OpenFlare's
+/// standalone `[secrets]` table maps binding names to local secret refs,
+/// while the control plane stores one encrypted value per worker binding
+/// key and synthesizes the runtime binding from that key. A secrets-file
+/// entry consumed as a configured ref is therefore written under the
+/// binding name; every other entry is treated as a direct control-plane
+/// binding key, matching wrangler's mental model.
+pub fn secret_upload_plan(
+    configured: Option<&serde_json::Value>,
+    values: &std::collections::BTreeMap<String, String>,
+) -> Result<std::collections::BTreeMap<String, String>, String> {
+    let mut uploads = BTreeMap::new();
+    let mut consumed_refs = std::collections::BTreeSet::new();
+    if let Some(map) = configured.and_then(|v| v.as_object()) {
+        for (binding, raw_ref) in map {
+            validate_binding_name(binding)?;
+            let secret_ref = raw_ref
+                .as_str()
+                .ok_or("[secrets] values must be secret-ref strings")?;
+            if secret_ref.is_empty() {
+                return Err(format!(
+                    "secret binding '{binding}' has an empty secret ref"
+                ));
+            }
+            if let Some(value) = values.get(secret_ref) {
+                consumed_refs.insert(secret_ref.to_string());
+                insert_secret_upload(&mut uploads, binding, value)?;
+            }
+        }
+    }
+    for (key, value) in values {
+        if consumed_refs.contains(key) {
+            continue;
+        }
+        validate_binding_name(key).map_err(|e| {
+            format!(
+                "unreferenced secrets-file key '{key}' is not a valid control-plane binding key ({e}); \
+                 either use binding-name keys or reference the key from [secrets]"
+            )
+        })?;
+        insert_secret_upload(&mut uploads, key, value)?;
+    }
+    Ok(uploads)
+}
+
 pub fn non_empty_config(value: &serde_json::Value) -> bool {
     match value {
         serde_json::Value::Null => false,
@@ -398,7 +463,7 @@ fn object_entries(value: Option<&serde_json::Value>) -> Vec<(&str, &serde_json::
         .unwrap_or_default()
 }
 
-fn validate_binding_name(name: &str) -> Result<(), String> {
+pub fn validate_binding_name(name: &str) -> Result<(), String> {
     let mut bytes = name.bytes();
     let ok = matches!(bytes.next(), Some(b) if b.is_ascii_alphabetic() || b == b'_' || b == b'$')
         && name.len() <= 64
@@ -852,5 +917,52 @@ mod tests {
         let (name, profile) = resolve_profile(&loaded, None).unwrap();
         assert_eq!(name, "local");
         assert_eq!(profile.cell_id.as_deref(), Some("local"));
+    }
+
+    #[test]
+    fn secret_upload_plan_maps_refs_and_direct_keys() {
+        let configured = serde_json::json!({
+            "GREETING_SECRET": "greeting-secret",
+            "SHARED_A": "shared-ref",
+            "SHARED_B": "shared-ref"
+        });
+        let values = std::collections::BTreeMap::from([
+            ("greeting-secret".to_string(), "greeting-value".to_string()),
+            ("shared-ref".to_string(), "shared-value".to_string()),
+            ("DIRECT_KEY".to_string(), "direct-value".to_string()),
+        ]);
+        let out = secret_upload_plan(Some(&configured), &values).unwrap();
+        assert_eq!(
+            out.get("GREETING_SECRET"),
+            Some(&"greeting-value".to_string())
+        );
+        assert_eq!(out.get("SHARED_A"), Some(&"shared-value".to_string()));
+        assert_eq!(out.get("SHARED_B"), Some(&"shared-value".to_string()));
+        assert_eq!(out.get("DIRECT_KEY"), Some(&"direct-value".to_string()));
+        assert!(!out.contains_key("greeting-secret"));
+        assert!(!out.contains_key("shared-ref"));
+    }
+
+    #[test]
+    fn secret_upload_plan_rejects_conflicting_values_without_printing_them() {
+        let configured = serde_json::json!({"API_KEY": "API_REF"});
+        let values = std::collections::BTreeMap::from([
+            ("API_REF".to_string(), "first-value".to_string()),
+            ("API_KEY".to_string(), "second-value".to_string()),
+        ]);
+        let err = secret_upload_plan(Some(&configured), &values).unwrap_err();
+        assert!(err.contains("conflicting values"));
+        assert!(!err.contains("first-value"));
+        assert!(!err.contains("second-value"));
+    }
+
+    #[test]
+    fn secret_upload_plan_rejects_unreferenced_non_binding_keys() {
+        let values = std::collections::BTreeMap::from([(
+            "local-ref-with-dash".to_string(),
+            "value".to_string(),
+        )]);
+        let err = secret_upload_plan(None, &values).unwrap_err();
+        assert!(err.contains("unreferenced secrets-file key"));
     }
 }
