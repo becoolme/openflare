@@ -49,7 +49,7 @@ host/provider configuration, not per-binding provider plug-ins.
 | [K2](k2.md) | Partial | `[[k2]] {binding, stream}` / `[bindings.k2.*]` → a `wrapped` binding over `cloudflare-internal:k2` reaching `facade-k2` → vrt-sql stream produce. `send()` is non-throwing (`{success}`/`{error:{code,retryable}}`); streamId is server-derived. Produce only — no consume method. |
 | [Version metadata](version-metadata.md) | Drop-in | `[version_metadata] {binding}` / `[bindings].versionMetadata` → a `json` binding `{id, tag, timestamp}` for the worker's active version; `id`/`timestamp` from the version record, `tag` from `of deploy --tag`. |
 | [Browser](browser.md) | Partial | `[browser] {binding}` → a service binding to `facade-browser` (CF `/v1/*` protocol: `puppeteer.launch`/`connect`, sessions/history/limits) over the vendored kitesurf wasm engine — navigation, eval, screenshot, PDF work; it is not Chromium (no GPU/media/fingerprints/service workers). |
-| `mtls_certificates`, `pipelines`, `dispatch_namespaces`, `containers`, `wasm_modules`, `text_blobs`, `data_blobs`, `placement.mode` | Unsupported | Same typed deploy error — the key names the field, e.g. `[VRT_CONFIG_UNSUPPORTED_FIELD] ai is not supported by the VRT runtime`. |
+| `mtls_certificates`, `pipelines`, `dispatch_namespaces`, `containers` (internal runtime render path only; user deploys still fail closed), `wasm_modules`, `text_blobs`, `data_blobs`, `placement.mode` | Unsupported | Same typed deploy error — the key names the field, e.g. `[VRT_CONFIG_UNSUPPORTED_FIELD] ai is not supported by the VRT runtime`. |
 
 The definitive list of accepted wrangler keys lives in
 [`docs/wrangler-config.md`](../wrangler-config.md); the platform-level

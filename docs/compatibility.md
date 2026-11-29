@@ -171,7 +171,7 @@ Notable Cloudflare features with no OpenFlare counterpart: Workers AI
 (`ai`), AI Search (`ai_search`,
 `ai_search_namespaces`), Pipelines, dispatch namespaces
 (`dispatch_namespaces`), `mtls_certificates`,
-`containers`, and the legacy
+`containers` (runtime render plumbing exists; wrangler-facing support remains closed pending agent lifecycle, identity, and image supply-chain wiring), and the legacy
 `wasm_modules`/`text_blobs`/`data_blobs` upload keys (their modern
 replacement — `rules` module typing with `Text`/`Data`/`CompiledWasm`
 + full-tree module discovery — is supported).

@@ -418,6 +418,7 @@ pub fn worker(worker_id: &str, hostname: &str, digest: &str) -> WorkerDesired {
         queue_consumers: vec![],
         observability: None,
         durable_object_classes: vec![],
+        containers: vec![],
         workflows: vec![],
         tail_consumers: vec![],
         streaming_tail_consumers: vec![],
