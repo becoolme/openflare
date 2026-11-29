@@ -88,7 +88,9 @@ unchanged CF-style `startAndWaitForPort`/`getTcpPort(80).fetch` path, and
 asserts exactly one initial app+sidecar pair for the invocation's isolated tenant
 session. With the example's `max_instances = 1`, it then verifies that a second
 Durable Object actor is rejected before its application container reaches
-Docker, that destroying the first application releases the cell-local quota,
+Docker, that the original application container identity survives that rejection
+(so quota denial did not enter workerd's destructive same-name 409 retry path),
+that destroying the first application releases the cell-local quota,
 and that the second actor can subsequently start. Because workerd intentionally
 keeps per-actor network sidecars warm after failed or destroyed application
 starts, later assertions follow the sidecar actually joined by the active

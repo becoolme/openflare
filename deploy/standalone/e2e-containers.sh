@@ -56,10 +56,7 @@ cleanup() {
   docker rm -f "$PROJECT-peer-probe" >/dev/null 2>&1 || true
   "${DC[@]}" down -v >/dev/null 2>&1 || true
   local ids
-  ids="$(docker ps -aq --filter "label=dev.workerd.session=$TENANT_SESSION" 2>/dev/null || true)"
-  if [ -n "$ids" ]; then
-    echo "$ids" | xargs docker rm -f >/dev/null 2>&1 || true
-  fi
+  remove_session_containers "$TENANT_SESSION"
   exit "$rc"
 }
 trap cleanup EXIT
@@ -78,6 +75,20 @@ session_proxy_count() {
   session_names | grep -- '-proxy$' | grep -c . || true
 }
 
+remove_session_containers() {
+  local session="$1" pass ids id
+  # Application containers join their sidecar network namespace. Depending on
+  # Docker's listing order, removing the sidecar first can fail even with -f.
+  # Two best-effort passes make cleanup converge without depending on ordering.
+  for pass in 1 2; do
+    ids="$(docker ps -aq --filter "label=dev.workerd.session=$session" 2>/dev/null || true)"
+    [ -n "$ids" ] || return 0
+    for id in $ids; do
+      docker rm -f "$id" >/dev/null 2>&1 || true
+    done
+  done
+}
+
 wait_firewall_rule_absent() {
   local interface="$1"
   for _ in $(seq 1 30); do
@@ -91,10 +102,7 @@ wait_firewall_rule_absent() {
 
 # Remove containers abandoned by a previous crashed invocation of THIS
 # tenant before starting; normal cleanup below removes them on every exit.
-ids="$(docker ps -aq --filter "label=dev.workerd.session=$TENANT_SESSION" 2>/dev/null || true)"
-if [ -n "$ids" ]; then
-  echo "$ids" | xargs docker rm -f >/dev/null 2>&1 || true
-fi
+remove_session_containers "$TENANT_SESSION"
 
 step "pull digest-pinned container images"
 # workerd deliberately does not pull ordinary tenant image references; the
@@ -159,7 +167,17 @@ done
 [ "$converged" = 1 ] || { echo "host never converged" >&2; exit 1; }
 
 step "assert tenant descriptor projects maxInstances=1"
-descriptor="$(${DC[@]} exec -T vrt sh -c 'cat /data/container-agent/descriptors/*.json' 2>/dev/null || true)"
+# /readyz only proves the host process is healthy; the tenant generation and
+# descriptor write converge asynchronously. Poll the descriptor itself so this
+# assertion cannot race the first install.
+descriptor=""
+for _ in $(seq 1 30); do
+  descriptor="$(${DC[@]} exec -T vrt sh -c 'cat /data/container-agent/descriptors/*.json' 2>/dev/null || true)"
+  if printf '%s' "$descriptor" | grep -q '"maxInstances":1'; then
+    break
+  fi
+  sleep 1
+done
 printf '%s' "$descriptor" | grep -q '"maxInstances":1' || {
   echo "tenant descriptor did not project maxInstances=1" >&2
   exit 1
@@ -190,6 +208,15 @@ proxy_count="$(session_proxy_count)"
 [ "$app_count" -eq 1 ] || { echo "expected exactly one initial application container, got $app_count" >&2; exit 1; }
 [ "$proxy_count" -eq 1 ] || { echo "expected exactly one initial sidecar container, got $proxy_count" >&2; exit 1; }
 echo "session=$SESSION containers=$count appImage=$APP_IMAGE"
+initial_app_id=""
+for id in $(docker ps -q --filter "label=dev.workerd.session=$SESSION"); do
+  name="$(docker inspect -f '{{.Name}}' "$id" 2>/dev/null || true)"
+  case "$name" in
+    *-proxy) ;;
+    *) initial_app_id="$id"; break ;;
+  esac
+done
+[ -n "$initial_app_id" ] || { echo "initial application container missing" >&2; exit 1; }
 
 step "assert maxInstances=1 rejects a second application instance"
 quota_body="$(curl -sS --max-time 12 -H 'Host: container.vrt.local' \
@@ -219,6 +246,14 @@ printf '%s' "$quota_log" | grep -q 'container concurrency quota exceeded' || {
 # is therefore asserted on application containers, not total session objects.
 app_count="$(session_app_count)"
 [ "$app_count" -eq 1 ] || { echo "rejected second actor still created application container(s); appCount=$app_count" >&2; exit 1; }
+# Quota denial must be non-destructive. In particular it must not use Docker
+# create 409, because workerd treats that status as a same-name conflict and
+# force-deletes the existing container before retrying. Counting one app is
+# insufficient; prove the survivor is the original instance.
+[ "$(docker inspect -f '{{.State.Running}}' "$initial_app_id" 2>/dev/null || true)" = "true" ] || {
+  echo "quota rejection destroyed or replaced the original application container" >&2
+  exit 1
+}
 
 step "assert destroying the first application releases the quota"
 destroy_body="$(curl -sS --max-time 8 -H 'Host: container.vrt.local' \

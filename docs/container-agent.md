@@ -852,7 +852,10 @@ quota denial is deliberately reported as HTTP 429, not Docker's 409: the pinned
 workerd client treats create 409 as a same-name conflict, force-deletes that
 container, and retries, while quota denial must be non-destructive and fail
 closed. Legitimate Docker-generated 409 name conflicts still pass through
-unchanged and keep workerd's existing conflict-compensation semantics.
+unchanged and keep workerd's existing conflict-compensation semantics. The
+standalone live acceptance captures the original application container id before
+triggering quota denial and requires that exact instance to remain running,
+rather than inferring non-destruction merely from the surviving container count.
 
 Current boundary: render/control-plane wiring now includes the vrt-host writer
 for per-tenant descriptors and activity secrets (below), and standalone
