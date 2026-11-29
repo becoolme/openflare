@@ -3116,7 +3116,7 @@ async fn cmd_deploy_plane(
                         bindings.iter().any(|binding| {
                             !matches!(
                                 binding.get("type").and_then(|v| v.as_str()),
-                                Some("KV") | Some("R2") | Some("D1") | Some("QUEUE") | Some("SERVICE") | Some("ASSETS") | Some("WORKER_LOADER") | Some("UNSAFE_EVAL") | Some("IMAGES") | Some("BROWSER") | Some("ANALYTICS_ENGINE") | Some("RATELIMIT") | Some("SEND_EMAIL")
+                                Some("KV") | Some("R2") | Some("D1") | Some("QUEUE") | Some("SERVICE") | Some("ASSETS") | Some("WORKER_LOADER") | Some("UNSAFE_EVAL") | Some("IMAGES") | Some("BROWSER") | Some("ANALYTICS_ENGINE") | Some("RATELIMIT") | Some("SEND_EMAIL") | Some("FLAGSHIP")
                             )
                         })
                     });
@@ -3154,6 +3154,43 @@ async fn cmd_deploy_plane(
             }
         }
     }
+    let flagship_bindings = vrt_local::plane::plane_flagship_binding_apps(
+        meta.get("bindings").unwrap_or(&serde_json::Value::Null),
+    )?;
+    let local_flagship_ids: std::collections::BTreeSet<String> = g
+        .flagship_apps
+        .as_ref()
+        .map(|apps| {
+            apps.iter()
+                .map(|app| app.app_id.clone())
+                .collect::<std::collections::BTreeSet<_>>()
+        })
+        .unwrap_or_default();
+    for app_id in &local_flagship_ids {
+        if !vrt_local::plane::valid_plane_flagship_app_id(app_id) {
+            return Err(format!(
+                "flagship app '{app_id}' does not match the plane app-id charset"
+            ));
+        }
+    }
+    if !flagship_bindings.is_empty() {
+        let required: std::collections::BTreeSet<String> =
+            flagship_bindings.values().cloned().collect();
+        let missing = vrt_local::plane::missing_plane_flagship_apps(
+            &client,
+            cell,
+            team,
+            &required,
+            &local_flagship_ids,
+        )
+        .await?;
+        if !missing.is_empty() {
+            return Err(format!(
+                "Flagship app '{}' is not declared in the control-plane app store; create it first or provide it in flagship.json",
+                missing.join("', '")
+            ));
+        }
+    }
     client
         .post(
             &format!("/api/v1/cells/{cell}/workers"),
@@ -3165,6 +3202,11 @@ async fn cmd_deploy_plane(
             }),
         )
         .await?;
+    let flagship_apps_synced = if let Some(apps) = &g.flagship_apps {
+        vrt_local::plane::upsert_plane_flagship_apps(&client, cell, team, apps).await?
+    } else {
+        0
+    };
     let asset_object_count = g.pending_assets.as_ref().map(|pending| {
         pending
             .objects
@@ -3231,6 +3273,7 @@ async fn cmd_deploy_plane(
             "activated": deployed.get("activated"),
             "revision": deployed.get("revision"),
             "secretsUploaded": secret_uploads.len(),
+            "flagshipAppsSynced": flagship_apps_synced,
             "assetManifest": g.pending_assets.as_ref().map(|p| p.manifest_digest.clone()),
             "assetObjects": asset_object_count,
         }))
