@@ -36,6 +36,11 @@ use crate::retry::RetryPlan;
 #[derive(Debug, Deserialize)]
 pub struct RenderInputsPayload {
     pub fingerprint: String,
+    /// Host-only worker-container registry credentials keyed by
+    /// credentialRef. Kept top-level so tenant maps remain isolate-scoped;
+    /// written to a separate artifact by `write_render_inputs`.
+    #[serde(rename = "containerRegistry", default)]
+    pub container_registry: std::collections::BTreeMap<String, ContainerRegistryCredential>,
     #[serde(default)]
     pub tenants: std::collections::BTreeMap<String, TenantInputs>,
 }
@@ -53,6 +58,24 @@ pub struct TenantInputs {
     pub pg: std::collections::BTreeMap<String, PgCredential>,
     #[serde(default)]
     pub unavailable: Vec<String>,
+}
+
+/// Host-only registry credential plus the repository scope the host may
+/// authorize it for. The runtime credential file consumed by the container
+/// agent carries only schema/registry/username/password; the prefix/revision
+/// metadata stays in this distribution artifact for descriptor authorization
+/// and rotation evidence.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ContainerRegistryCredential {
+    pub schema: String,
+    pub registry: String,
+    pub username: String,
+    pub password: String,
+    #[serde(rename = "repositoryPrefix")]
+    pub repository_prefix: String,
+    #[serde(rename = "credentialRevision")]
+    pub credential_revision: u64,
 }
 
 /// P1: one PG credential payload — trusted-side only (token is the
@@ -117,6 +140,29 @@ impl RenderInputsPayload {
                 }
                 if v.len() > MAX_VALUE_LEN {
                     return Err("value too large".into());
+                }
+            }
+        }
+        for (credential_ref, credential) in &self.container_registry {
+            if credential_ref.is_empty()
+                || credential_ref.len() > 128
+                || !credential_ref.bytes().all(|byte| {
+                    byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'.' | b'-' | b':')
+                })
+            {
+                return Err("container registry credential ref invalid".into());
+            }
+            if credential.schema != "vrt-container-registry-credential/v1" {
+                return Err("container registry credential schema mismatch".into());
+            }
+            for (value, max) in [
+                (&credential.registry, 253usize),
+                (&credential.username, 256usize),
+                (&credential.password, 1024usize),
+                (&credential.repository_prefix, 256usize),
+            ] {
+                if value.is_empty() || value.len() > max || value.chars().any(char::is_control) {
+                    return Err("container registry credential field outside bounds".into());
                 }
             }
         }
@@ -282,6 +328,11 @@ impl HttpRenderInputsSource {
 
 /// The single combined file the host reads (B4).
 pub const RENDER_INPUTS_FILE: &str = "render-inputs.json";
+/// Host-only worker-container registry credential artifact. This file is
+/// consumed by vrt-host/descriptor provisioning only; it is never part of
+/// the isolate-facing render-inputs document.
+pub const CONTAINER_REGISTRY_CREDENTIALS_FILE: &str = "container-registry-credentials.json";
+
 /// P1: provider-facing PG credentials file — `{tenantId: {credentialRef:
 /// {token, endpoint, tenantSlug, credentialVersion, readOnly}}}`, 0600,
 /// atomically replaced (same rules as render-inputs.json).
@@ -340,8 +391,7 @@ pub fn write_render_inputs(dir: &Path, payload: &RenderInputsPayload) -> Result<
             pg.insert(
                 team.clone(),
                 serde_json::Value::Object(
-                    t.pg
-                        .iter()
+                    t.pg.iter()
                         .map(|(k, v)| {
                             let mut cred = serde_json::json!({
                                 "token": v.token,
@@ -372,10 +422,37 @@ pub fn write_render_inputs(dir: &Path, payload: &RenderInputsPayload) -> Result<
     let pg_doc = serde_json::json!({ "tenants": pg });
     vrt_securefs::atomic_write(
         &dir.join(PG_CREDENTIALS_FILE),
-        serde_json::to_string(&pg_doc).unwrap_or_default().as_bytes(),
+        serde_json::to_string(&pg_doc)
+            .unwrap_or_default()
+            .as_bytes(),
         0o600,
     )
-    .map_err(|e| format!("{PG_CREDENTIALS_FILE}: {e}"))
+    .map_err(|e| format!("{PG_CREDENTIALS_FILE}: {e}"))?;
+
+    let registry_credentials = serde_json::Map::from_iter(payload.container_registry.iter().map(
+        |(credential_ref, credential)| {
+            (
+                credential_ref.clone(),
+                serde_json::json!({
+                    "schema": credential.schema,
+                    "registry": credential.registry,
+                    "username": credential.username,
+                    "password": credential.password,
+                    "repositoryPrefix": credential.repository_prefix,
+                    "credentialRevision": credential.credential_revision,
+                }),
+            )
+        },
+    ));
+    let registry_doc = serde_json::json!({ "credentials": registry_credentials });
+    vrt_securefs::atomic_write(
+        &dir.join(CONTAINER_REGISTRY_CREDENTIALS_FILE),
+        serde_json::to_string(&registry_doc)
+            .unwrap_or_default()
+            .as_bytes(),
+        0o600,
+    )
+    .map_err(|e| format!("{CONTAINER_REGISTRY_CREDENTIALS_FILE}: {e}"))
 }
 
 /// Default render-inputs dir under the host work dir (the config maps
@@ -542,10 +619,9 @@ mod tests {
         )
         .unwrap();
         write_render_inputs(&dir, &p).unwrap();
-        let doc: serde_json::Value = serde_json::from_str(
-            &std::fs::read_to_string(dir.join(PG_CREDENTIALS_FILE)).unwrap(),
-        )
-        .unwrap();
+        let doc: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(dir.join(PG_CREDENTIALS_FILE)).unwrap())
+                .unwrap();
         // available tenant lands with full payload
         let cred = &doc["tenants"]["good"]["vrtpgcred:t-1"];
         assert_eq!(cred["token"], "jwt");
@@ -556,10 +632,9 @@ mod tests {
         // unavailable tenant loses the whole pg map (B5 parity)
         assert!(doc["tenants"].get("bad").is_none());
         // credentials never enter the isolate-facing render file
-        let ri: serde_json::Value = serde_json::from_str(
-            &std::fs::read_to_string(dir.join(RENDER_INPUTS_FILE)).unwrap(),
-        )
-        .unwrap();
+        let ri: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(dir.join(RENDER_INPUTS_FILE)).unwrap())
+                .unwrap();
         assert!(!ri.to_string().contains("jwt"));
         #[cfg(unix)]
         {
@@ -590,17 +665,19 @@ mod tests {
         )
         .unwrap();
         write_render_inputs(&dir, &p).unwrap();
-        let doc: serde_json::Value = serde_json::from_str(
-            &std::fs::read_to_string(dir.join(PG_CREDENTIALS_FILE)).unwrap(),
-        )
-        .unwrap();
+        let doc: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(dir.join(PG_CREDENTIALS_FILE)).unwrap())
+                .unwrap();
         let tcp = &doc["tenants"]["t"]["vrtdbcred:db-1"]["tcp"];
         assert_eq!(tcp["host"], "c-rw.ns.svc.cluster.local");
         assert_eq!(tcp["port"], 5432);
         assert_eq!(tcp["user"], "app");
         assert_eq!(tcp["password"], "pw-xyz");
         assert_eq!(tcp["database"], "app");
-        assert_eq!(doc["tenants"]["t"]["vrtdbcred:db-1"]["credentialVersion"], 7);
+        assert_eq!(
+            doc["tenants"]["t"]["vrtdbcred:db-1"]["credentialVersion"],
+            7
+        );
         // a ref without tcp carries no tcp key; the block marker survives
         assert!(doc["tenants"]["t"]["vrtpgcred:t-1"].get("tcp").is_none());
         assert_eq!(
@@ -621,5 +698,79 @@ mod tests {
                "tcp":{"host":"h","port":5432,"user":"u","password":"p","database":"d","sslmode":"require"}}}}}}"#,
         );
         assert!(r.is_err());
+    }
+
+    #[test]
+    fn container_registry_credentials_landed_in_separate_0600_file() {
+        let dir = tmp("registrycred");
+        let p: RenderInputsPayload = serde_json::from_str(
+            r#"{"fingerprint":"fp","containerRegistry":{"platform-registry-credential":{
+               "schema":"vrt-container-registry-credential/v1","registry":"ghcr.io",
+               "username":"builder","password":"registry-secret",
+               "repositoryPrefix":"vibeploy/vrt-containers/","credentialRevision":7}},
+               "tenants":{"t":{"vars":{},"secrets":{}}}}"#,
+        )
+        .unwrap();
+        p.validate().unwrap();
+        write_render_inputs(&dir, &p).unwrap();
+        let doc: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(dir.join(CONTAINER_REGISTRY_CREDENTIALS_FILE)).unwrap(),
+        )
+        .unwrap();
+        let credential = &doc["credentials"]["platform-registry-credential"];
+        assert_eq!(credential["registry"], "ghcr.io");
+        assert_eq!(credential["password"], "registry-secret");
+        assert_eq!(credential["repositoryPrefix"], "vibeploy/vrt-containers/");
+        assert_eq!(credential["credentialRevision"], 7);
+        let ri = std::fs::read_to_string(dir.join(RENDER_INPUTS_FILE)).unwrap();
+        assert!(!ri.contains("registry-secret"));
+        assert!(!ri.contains("containerRegistry"));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                std::fs::metadata(dir.join(CONTAINER_REGISTRY_CREDENTIALS_FILE))
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o777,
+                0o600
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn container_registry_absent_writes_empty_artifact_and_validation_fails_closed() {
+        let dir = tmp("registryempty");
+        write_render_inputs(&dir, &payload()).unwrap();
+        let doc: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(dir.join(CONTAINER_REGISTRY_CREDENTIALS_FILE)).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(doc["credentials"], serde_json::json!({}));
+
+        let bad_schema: RenderInputsPayload = serde_json::from_str(
+            r#"{"fingerprint":"fp","containerRegistry":{"platform-registry-credential":{
+               "schema":"wrong","registry":"ghcr.io","username":"u","password":"p",
+               "repositoryPrefix":"vibeploy/vrt-containers/","credentialRevision":1}},"tenants":{}}"#,
+        )
+        .unwrap();
+        assert!(bad_schema.validate().is_err());
+        let bad_ref: RenderInputsPayload = serde_json::from_str(
+            r#"{"fingerprint":"fp","containerRegistry":{"bad/ref":{
+               "schema":"vrt-container-registry-credential/v1","registry":"ghcr.io",
+               "username":"u","password":"p","repositoryPrefix":"x/","credentialRevision":1}},"tenants":{}}"#,
+        )
+        .unwrap();
+        assert!(bad_ref.validate().is_err());
+        let unknown: Result<RenderInputsPayload, _> = serde_json::from_str(
+            r#"{"fingerprint":"fp","containerRegistry":{"platform-registry-credential":{
+               "schema":"vrt-container-registry-credential/v1","registry":"ghcr.io",
+               "username":"u","password":"p","repositoryPrefix":"x/","credentialRevision":1,
+               "extra":true}},"tenants":{}}"#,
+        );
+        assert!(unknown.is_err());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

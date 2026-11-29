@@ -979,9 +979,13 @@ descriptor reference without a configured credential directory fail closed.
 On one node, all tenants using the same immutable reference must use the same
 credential authority (or all use none); mixed anonymous/credentialed or
 different credentialRef uses fail closed because the shared image store and
-singleflight cannot distinguish them. vrt-host/control-plane distribution of
-these files is not yet implemented; this is the agent-local broker primitive
-only.
+singleflight cannot distinguish them. cell-controller can now materialize the
+control plane's host-only `containerRegistry` render-inputs projection into
+`container-registry-credentials.json` (0600, atomic, separate from the
+isolate-facing render-inputs file), preserving `repositoryPrefix` and
+`credentialRevision` as distribution metadata. vrt-host consumption of that
+artifact, scoped descriptor `imageCredentials` generation, and final
+supervisor credential-directory wiring are not yet implemented.
 
 Before binding the workerd-facing socket, each tenant agent task prepares every
 distinct signed `imageReferences` value through the upstream Docker daemon:
@@ -1095,6 +1099,16 @@ declaration on a host without its data plane.
   conflict compensation (delete/retry); using it for admission failure could
   destroy an existing same-name application container. The 429 response is not
   retried by that path and remains fail closed.
+- 2026-12-01: implement cell-controller host-only registry credential
+  artifact distribution. The render-inputs payload may carry a top-level
+  `containerRegistry` map keyed by bounded credentialRef; cell-controller
+  validates the typed credential shape and atomically writes it to
+  `container-registry-credentials.json` as owner-only `0600`. The artifact
+  preserves `repositoryPrefix`/`credentialRevision` for host-side scoped
+  authorization while remaining separate from isolate-facing
+  `render-inputs.json`; absent credentials produce an empty map. vrt-host
+  consumption, descriptor `imageCredentials` generation, and supervisor
+  wiring remain open.
 - 2026-12-01: implement descriptor-driven unauthenticated image preparation.
   Tenant agent tasks now inspect/pull every signed immutable `imageReferences`
   value before binding the workerd-facing socket, verify post-pull local
