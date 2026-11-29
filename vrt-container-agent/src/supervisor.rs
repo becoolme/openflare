@@ -1,0 +1,691 @@
+//! Dynamic per-tenant container-agent provisioning.
+//!
+//! One node-local supervisor owns every tenant-facing Docker API socket. A
+//! tenant descriptor is the control plane's narrow provisioning contract: it
+//! names the tenant and the exact image digests the signed desired state
+//! authorizes that tenant to run. Paths and the workerd session are derived
+//! here with the same helpers used by vrt-host; descriptors never carry paths,
+//! sessions, secrets, or Docker privileges.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::io;
+use std::os::unix::fs::MetadataExt;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use serde::Deserialize;
+use sha2::{Digest, Sha256};
+use tokio::sync::watch;
+use tokio::task::JoinHandle;
+
+use crate::{serve, AgentConfig, ControlAuthConfig, PolicyConfig, ReaperConfig};
+
+pub const TENANT_DESCRIPTOR_SCHEMA: &str = "vrt-container-tenant/v1";
+pub const MAX_TENANT_DESCRIPTOR_BYTES: usize = 64 * 1024;
+pub const MAX_TENANT_IMAGE_DIGESTS: usize = 1024;
+
+#[derive(Clone, Debug)]
+pub struct SupervisorConfig {
+    pub tenant_config_dir: PathBuf,
+    pub socket_dir: PathBuf,
+    pub control_socket_dir: PathBuf,
+    pub secret_dir: PathBuf,
+    pub upstream_path: PathBuf,
+    /// Optional per-tenant uid isolation range shared with vrt-host.
+    /// `(base, span)`; gid equals uid. The workerd-facing socket is chowned
+    /// to exactly that tenant identity and the socket root is 0711.
+    pub isolation: Option<(u32, u32)>,
+    pub scan_interval: Duration,
+    pub max_tenants: usize,
+    pub max_connections_per_tenant: usize,
+    pub upstream_connect_timeout: Duration,
+    pub shutdown_timeout: Duration,
+    pub policy_runtime: String,
+    pub platform_image_digests: BTreeSet<String>,
+    pub policy_nano_cpus: u64,
+    pub policy_memory_bytes: u64,
+    pub reaper_inactivity_timeout: Duration,
+    pub reaper_sweep_interval: Duration,
+    pub reaper_stop_grace_seconds: u64,
+    pub lease_watch: Option<crate::LeaseWatchConfig>,
+}
+
+impl SupervisorConfig {
+    pub fn validate(&self) -> Result<(), String> {
+        for (name, path) in [
+            ("tenant config dir", &self.tenant_config_dir),
+            ("socket dir", &self.socket_dir),
+            ("control socket dir", &self.control_socket_dir),
+            ("secret dir", &self.secret_dir),
+            ("upstream", &self.upstream_path),
+        ] {
+            if !path.is_absolute() {
+                return Err(format!("{name} must be absolute"));
+            }
+        }
+        if self.scan_interval < Duration::from_millis(100)
+            || self.scan_interval > Duration::from_secs(30)
+        {
+            return Err("scan interval must be in 100ms..=30s".to_string());
+        }
+        if self.max_tenants == 0 || self.max_tenants > 4096 {
+            return Err("max tenants must be in 1..=4096".to_string());
+        }
+        if self.max_connections_per_tenant == 0 {
+            return Err("max connections per tenant must be greater than zero".to_string());
+        }
+        if self.isolation.is_some_and(|(_, span)| span == 0) {
+            return Err("isolation uid span must be greater than zero".to_string());
+        }
+        if self.policy_runtime.trim().is_empty() {
+            return Err("policy runtime must not be empty".to_string());
+        }
+        if self.policy_nano_cpus == 0 || self.policy_memory_bytes == 0 {
+            return Err("resource clamps must be greater than zero".to_string());
+        }
+        for digest in &self.platform_image_digests {
+            if !valid_sha256_digest(digest) {
+                return Err("platform image digests must be sha256:<64 lowercase hex>".to_string());
+            }
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct TenantProvision {
+    pub tenant_id: String,
+    pub image_digests: BTreeSet<String>,
+    pub reaper: bool,
+}
+
+impl TenantProvision {
+    fn validate(&self) -> Result<(), String> {
+        if !valid_tenant_id(&self.tenant_id) {
+            return Err("tenantId contains forbidden characters".to_string());
+        }
+        if self.image_digests.is_empty() {
+            return Err("imageDigests must not be empty".to_string());
+        }
+        if self.image_digests.len() > MAX_TENANT_IMAGE_DIGESTS {
+            return Err("too many imageDigests".to_string());
+        }
+        if !self.image_digests.iter().all(|d| valid_sha256_digest(d)) {
+            return Err("imageDigests must be sha256:<64 lowercase hex>".to_string());
+        }
+        Ok(())
+    }
+
+    fn fingerprint(&self) -> String {
+        // Canonical enough for reconciliation: ids are exact and digests are
+        // BTreeSet-ordered lowercase hex. This is not a wire signature.
+        let mut material = self.tenant_id.clone();
+        material.push(if self.reaper { '\u{1}' } else { '\u{0}' });
+        for digest in &self.image_digests {
+            material.push('\u{1}');
+            material.push_str(digest);
+        }
+        material
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct TenantDescriptorWire {
+    schema: String,
+    tenant_id: String,
+    image_digests: BTreeSet<String>,
+    reaper: bool,
+}
+
+#[derive(Debug)]
+pub struct ScanReport {
+    pub desired: BTreeMap<String, TenantProvision>,
+    pub invalid: Vec<String>,
+}
+
+pub fn parse_tenant_descriptor(bytes: &[u8], file_name: &str) -> Result<TenantProvision, String> {
+    if bytes.len() > MAX_TENANT_DESCRIPTOR_BYTES {
+        return Err("descriptor exceeds 64KiB".to_string());
+    }
+    let wire: TenantDescriptorWire = serde_json::from_slice(bytes)
+        .map_err(|error| format!("invalid descriptor json: {error}"))?;
+    if wire.schema != TENANT_DESCRIPTOR_SCHEMA {
+        return Err("descriptor schema mismatch".to_string());
+    }
+    let expected_name = format!("{}.json", vrt_securefs::segment_encode(&wire.tenant_id));
+    if file_name != expected_name {
+        return Err("descriptor file name does not match tenantId".to_string());
+    }
+    let provision = TenantProvision {
+        tenant_id: wire.tenant_id,
+        image_digests: wire.image_digests,
+        reaper: wire.reaper,
+    };
+    provision.validate()?;
+    Ok(provision)
+}
+
+/// Scan the descriptor directory synchronously. The directory is small,
+/// root-owned, and polled; avoiding fsnotify keeps identity decisions ordered
+/// by explicit scans and makes partial-write behavior deterministic.
+pub fn scan_tenant_descriptors(dir: &Path, max_tenants: usize) -> io::Result<ScanReport> {
+    let mut desired = BTreeMap::new();
+    let mut invalid = Vec::new();
+    let entries = std::fs::read_dir(dir)?;
+    let mut count = 0usize;
+    for entry in entries {
+        let entry = entry?;
+        count += 1;
+        if count > max_tenants.saturating_mul(4).max(64) {
+            invalid.push("descriptor directory entry capacity exceeded".to_string());
+            break;
+        }
+        let file_name = entry.file_name().to_string_lossy().into_owned();
+        if !file_name.ends_with(".json") {
+            continue;
+        }
+        let path = entry.path();
+        let meta = match std::fs::metadata(&path) {
+            Ok(meta) => meta,
+            Err(error) => {
+                invalid.push(format!("{file_name}: metadata: {error}"));
+                continue;
+            }
+        };
+        if !meta.is_file()
+            || meta.uid() != unsafe { libc::geteuid() }
+            || meta.mode() & 0o777 != 0o600
+        {
+            invalid.push(format!(
+                "{file_name}: descriptor must be owner-only regular file"
+            ));
+            continue;
+        }
+        let bytes = match std::fs::read(&path) {
+            Ok(bytes) => bytes,
+            Err(error) => {
+                invalid.push(format!("{file_name}: read: {error}"));
+                continue;
+            }
+        };
+        match parse_tenant_descriptor(&bytes, &file_name) {
+            Ok(provision) => {
+                if desired
+                    .insert(provision.tenant_id.clone(), provision)
+                    .is_some()
+                {
+                    invalid.push(format!("{file_name}: duplicate tenant descriptor"));
+                }
+            }
+            Err(error) => invalid.push(format!("{file_name}: {error}")),
+        }
+    }
+    if desired.len() > max_tenants {
+        invalid.push("tenant capacity exceeded".to_string());
+        desired.clear();
+    }
+    Ok(ScanReport { desired, invalid })
+}
+
+struct TenantRuntime {
+    fingerprint: String,
+    shutdown: watch::Sender<bool>,
+    task: JoinHandle<crate::Result<()>>,
+}
+
+pub struct Supervisor {
+    config: SupervisorConfig,
+    tenants: BTreeMap<String, TenantRuntime>,
+}
+
+impl Supervisor {
+    pub fn new(config: SupervisorConfig) -> Result<Self, String> {
+        config.validate()?;
+        Ok(Self {
+            config,
+            tenants: BTreeMap::new(),
+        })
+    }
+
+    fn control_secret(
+        &self,
+        provision: &TenantProvision,
+    ) -> Result<Option<(vrt_securefs::ServiceSecret, String)>, String> {
+        if !provision.reaper {
+            return Ok(None);
+        }
+        let secret_path = self
+            .config
+            .secret_dir
+            .join(vrt_securefs::segment_encode(&provision.tenant_id));
+        let secret = vrt_securefs::load_service_secret(
+            &secret_path,
+            vrt_securefs::SecretPurpose::ServiceHmac,
+        )
+        .map_err(|error| format!("control secret {}: {error}", secret_path.display()))?;
+        let fingerprint = hex::encode(Sha256::digest(secret.as_bytes()));
+        Ok(Some((secret, fingerprint)))
+    }
+
+    fn runtime_fingerprint(
+        provision: &TenantProvision,
+        secret_fingerprint: Option<&str>,
+    ) -> String {
+        let mut out = provision.fingerprint();
+        out.push('\u{2}');
+        out.push_str(secret_fingerprint.unwrap_or("-"));
+        out
+    }
+
+    fn agent_config(
+        &self,
+        provision: &TenantProvision,
+        secret: Option<vrt_securefs::ServiceSecret>,
+    ) -> Result<AgentConfig, String> {
+        let listen_path = vrt_securefs::socket_path(&self.config.socket_dir, &provision.tenant_id);
+        vrt_securefs::check_socket_path_len(&listen_path).map_err(|error| error.to_string())?;
+        let control_listen_path =
+            vrt_securefs::socket_path(&self.config.control_socket_dir, &provision.tenant_id);
+        vrt_securefs::check_socket_path_len(&control_listen_path)
+            .map_err(|error| error.to_string())?;
+
+        let mut allowed = provision.image_digests.clone();
+        allowed.extend(self.config.platform_image_digests.iter().cloned());
+        let policy = PolicyConfig::new(
+            self.config.policy_runtime.clone(),
+            allowed,
+            self.config.policy_nano_cpus,
+            self.config.policy_memory_bytes,
+        );
+        policy.validate().map_err(|error| error.reason)?;
+
+        let mut config = AgentConfig::new(listen_path, self.config.upstream_path.clone());
+        config.max_connections = self.config.max_connections_per_tenant;
+        config.upstream_connect_timeout = self.config.upstream_connect_timeout;
+        config.shutdown_timeout = self.config.shutdown_timeout;
+        config.socket_owner = self.config.isolation.map(|(base, span)| {
+            let uid = vrt_securefs::tenant_uid(base, span, &provision.tenant_id);
+            (uid, uid)
+        });
+        config.policy = Some(policy);
+        if provision.reaper {
+            config.reaper = Some(ReaperConfig {
+                control_listen_path,
+                session_id: vrt_config::session_id_for_tenant(&provision.tenant_id),
+                inactivity_timeout: self.config.reaper_inactivity_timeout,
+                sweep_interval: self.config.reaper_sweep_interval,
+                stop_grace_seconds: self.config.reaper_stop_grace_seconds,
+                max_control_body_bytes: 4096,
+                control_auth: ControlAuthConfig {
+                    tenant_id: provision.tenant_id.clone(),
+                    secret: secret.ok_or_else(|| "reaper requires a control secret".to_string())?,
+                },
+                lease_watch: self.config.lease_watch.clone(),
+            });
+        }
+        config.validate().map_err(|error| error.to_string())?;
+        Ok(config)
+    }
+
+    fn start_tenant(
+        &mut self,
+        provision: &TenantProvision,
+        secret: Option<(vrt_securefs::ServiceSecret, String)>,
+    ) {
+        let secret_fingerprint = secret.as_ref().map(|(_, fingerprint)| fingerprint.clone());
+        let config = match self.agent_config(provision, secret.map(|(secret, _)| secret)) {
+            Ok(config) => config,
+            Err(error) => {
+                tracing::warn!(tenant = %provision.tenant_id, error = %error, "container tenant provisioning rejected");
+                return;
+            }
+        };
+        let (shutdown, mut rx) = watch::channel(false);
+        let task = tokio::spawn(async move {
+            serve(config, async move {
+                let _ = rx.changed().await;
+            })
+            .await
+        });
+        tracing::info!(tenant = %provision.tenant_id, "container tenant agent started");
+        self.tenants.insert(
+            provision.tenant_id.clone(),
+            TenantRuntime {
+                fingerprint: Self::runtime_fingerprint(provision, secret_fingerprint.as_deref()),
+                shutdown,
+                task,
+            },
+        );
+    }
+
+    async fn stop_tenant(runtime: TenantRuntime, shutdown_timeout: Duration) {
+        let _ = runtime.shutdown.send(true);
+        let mut task = runtime.task;
+        let bound = shutdown_timeout.saturating_add(Duration::from_secs(2));
+        if tokio::time::timeout(bound, &mut task).await.is_err() {
+            tracing::warn!("container tenant agent did not stop within shutdown bound; aborting");
+            task.abort();
+            let _ = task.await;
+        }
+    }
+
+    /// One reconciliation step. Exposed for tests; invalid descriptors remove
+    /// the affected runtime only when the file can be bound to that tenant by
+    /// name. Capacity failure clears the whole desired set and therefore stops
+    /// every tenant rather than guessing a subset.
+    pub async fn reconcile_once(&mut self) -> io::Result<()> {
+        vrt_securefs::ensure_secure_dir(&self.config.tenant_config_dir)?;
+        vrt_securefs::ensure_socket_dir(&self.config.socket_dir, self.config.isolation.is_some())?;
+        vrt_securefs::ensure_secure_dir(&self.config.control_socket_dir)?;
+        vrt_securefs::validate_secure_dir(&self.config.secret_dir)?;
+        let report =
+            scan_tenant_descriptors(&self.config.tenant_config_dir, self.config.max_tenants)?;
+        for invalid in &report.invalid {
+            tracing::warn!(reason = %invalid, "invalid container tenant descriptor");
+        }
+
+        let mut desired = report.desired;
+        if let Some((base, span)) = self.config.isolation {
+            let ids: Vec<String> = desired.keys().cloned().collect();
+            for tenant in vrt_securefs::colliding_tenants(base, span, &ids) {
+                tracing::warn!(tenant = %tenant, "container tenant uid collision; refusing provisioning");
+                desired.remove(&tenant);
+            }
+        }
+        let mut secrets: BTreeMap<String, Option<(vrt_securefs::ServiceSecret, String)>> =
+            BTreeMap::new();
+        let mut invalid_secret_tenants = Vec::new();
+        for (tenant, provision) in &desired {
+            match self.control_secret(provision) {
+                Ok(secret) => {
+                    secrets.insert(tenant.clone(), secret);
+                }
+                Err(error) => {
+                    tracing::warn!(tenant = %tenant, error = %error, "container tenant control secret invalid");
+                    invalid_secret_tenants.push(tenant.clone());
+                }
+            }
+        }
+        for tenant in invalid_secret_tenants {
+            desired.remove(&tenant);
+            secrets.remove(&tenant);
+        }
+
+        let stale: Vec<String> = self
+            .tenants
+            .keys()
+            .filter(|tenant| {
+                desired.get(*tenant).is_none_or(|provision| {
+                    let secret_fingerprint = secrets.get(*tenant).and_then(|secret| {
+                        secret.as_ref().map(|(_, fingerprint)| fingerprint.as_str())
+                    });
+                    Self::runtime_fingerprint(provision, secret_fingerprint)
+                        != self.tenants[*tenant].fingerprint
+                })
+            })
+            .cloned()
+            .collect();
+        for tenant in stale {
+            if let Some(runtime) = self.tenants.remove(&tenant) {
+                tracing::info!(tenant = %tenant, "container tenant agent stopping");
+                Self::stop_tenant(runtime, self.config.shutdown_timeout).await;
+            }
+        }
+
+        for provision in desired.values() {
+            if self.tenants.contains_key(&provision.tenant_id) {
+                continue;
+            }
+            self.start_tenant(provision, secrets.remove(&provision.tenant_id).flatten());
+        }
+
+        // A crashed tenant task must not silently disappear. Restart it after
+        // one scan interval using its last provision fingerprint; repeated
+        // failures remain visible in logs and bounded by the scan cadence.
+        let crashed: Vec<String> = self
+            .tenants
+            .iter()
+            .filter_map(|(tenant, runtime)| runtime.task.is_finished().then_some(tenant.clone()))
+            .collect();
+        for tenant in crashed {
+            if let Some(runtime) = self.tenants.remove(&tenant) {
+                let fingerprint = runtime.fingerprint.clone();
+                Self::stop_tenant(runtime, self.config.shutdown_timeout).await;
+                if let Some(provision) = desired.get(&tenant) {
+                    if provision.fingerprint() == fingerprint {
+                        tracing::warn!(tenant = %tenant, "container tenant agent exited; restarting");
+                        self.start_tenant(
+                            provision,
+                            secrets.remove(&provision.tenant_id).flatten(),
+                        );
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub async fn shutdown(mut self) {
+        let shutdown_timeout = self.config.shutdown_timeout;
+        let tenants = std::mem::take(&mut self.tenants);
+        for (_, runtime) in tenants {
+            Self::stop_tenant(runtime, shutdown_timeout).await;
+        }
+    }
+}
+
+pub async fn run_supervisor<F>(config: SupervisorConfig, shutdown: F) -> crate::Result<()>
+where
+    F: std::future::Future<Output = ()> + Send,
+{
+    let mut supervisor =
+        Supervisor::new(config.clone()).map_err(crate::AgentError::InvalidConfig)?;
+    tokio::pin!(shutdown);
+    loop {
+        if let Err(error) = supervisor.reconcile_once().await {
+            tracing::error!(error = %error, "container agent supervisor reconcile failed");
+        }
+        tokio::select! {
+            _ = &mut shutdown => break,
+            _ = tokio::time::sleep(config.scan_interval) => {}
+        }
+    }
+    supervisor.shutdown().await;
+    Ok(())
+}
+
+fn valid_sha256_digest(value: &str) -> bool {
+    value.len() == 71
+        && value.starts_with("sha256:")
+        && value[7..]
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+}
+
+fn valid_tenant_id(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 256
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'.' | b'-' | b':'))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn descriptor(tenant: &str, digests: &[&str], reaper: bool) -> Vec<u8> {
+        serde_json::to_vec(&serde_json::json!({
+            "schema": TENANT_DESCRIPTOR_SCHEMA,
+            "tenantId": tenant,
+            "imageDigests": digests,
+            "reaper": reaper,
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn descriptor_requires_name_identity_and_digest_shape() {
+        let digest = format!("sha256:{}", "a".repeat(64));
+        let parsed = parse_tenant_descriptor(
+            &descriptor("tenant:alpha", &[&digest], true),
+            "tenant%3Aalpha.json",
+        )
+        .unwrap();
+        assert_eq!(parsed.tenant_id, "tenant:alpha");
+        assert!(parsed.reaper);
+
+        for (body, name) in [
+            (descriptor("tenant:alpha", &[&digest], true), "other.json"),
+            (
+                descriptor("tenant:alpha", &["sha256:ABC"], true),
+                "tenant%3Aalpha.json",
+            ),
+            (
+                descriptor("tenant alpha", &[&digest], true),
+                "tenant%20alpha.json",
+            ),
+        ] {
+            assert!(parse_tenant_descriptor(&body, name).is_err());
+        }
+    }
+
+    fn test_config(root: &Path) -> SupervisorConfig {
+        SupervisorConfig {
+            tenant_config_dir: root.join("tenants"),
+            socket_dir: root.join("sock"),
+            control_socket_dir: root.join("control"),
+            secret_dir: root.join("secret"),
+            upstream_path: root.join("docker.sock"),
+            isolation: None,
+            scan_interval: Duration::from_millis(100),
+            max_tenants: 8,
+            max_connections_per_tenant: 8,
+            upstream_connect_timeout: Duration::from_millis(100),
+            shutdown_timeout: Duration::from_millis(100),
+            policy_runtime: "runsc".to_string(),
+            platform_image_digests: BTreeSet::new(),
+            policy_nano_cpus: 100_000_000,
+            policy_memory_bytes: 32 * 1024 * 1024,
+            reaper_inactivity_timeout: Duration::from_secs(60),
+            reaper_sweep_interval: Duration::from_millis(100),
+            reaper_stop_grace_seconds: 1,
+            lease_watch: None,
+        }
+    }
+
+    async fn wait_path_exists(path: &Path, expected: bool) {
+        for _ in 0..100 {
+            if path.exists() == expected {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("path {} did not become {expected}", path.display());
+    }
+
+    #[tokio::test]
+    async fn reconcile_starts_rekeys_and_deprovisions_tenant() {
+        let root = vrt_securefs::ShortRoot::new("vrt-agent-sup").unwrap();
+        let config = test_config(root.path());
+        vrt_securefs::ensure_secure_dir(&config.tenant_config_dir).unwrap();
+        vrt_securefs::ensure_secure_dir(&config.secret_dir).unwrap();
+        let digest1 = format!("sha256:{}", "a".repeat(64));
+        let digest2 = format!("sha256:{}", "c".repeat(64));
+        let tenant_file = config.tenant_config_dir.join("tenant%3Aalpha.json");
+        vrt_securefs::atomic_write(
+            &tenant_file,
+            &descriptor("tenant:alpha", &[&digest1], false),
+            0o600,
+        )
+        .unwrap();
+
+        let mut supervisor = Supervisor::new(config.clone()).unwrap();
+        supervisor.reconcile_once().await.unwrap();
+        let socket = vrt_securefs::socket_path(&config.socket_dir, "tenant:alpha");
+        wait_path_exists(&socket, true).await;
+        assert_eq!(supervisor.tenants.len(), 1);
+        let first = supervisor.tenants["tenant:alpha"].fingerprint.clone();
+
+        vrt_securefs::atomic_write(
+            &tenant_file,
+            &descriptor("tenant:alpha", &[&digest2], false),
+            0o600,
+        )
+        .unwrap();
+        supervisor.reconcile_once().await.unwrap();
+        wait_path_exists(&socket, true).await;
+        let second = supervisor.tenants["tenant:alpha"].fingerprint.clone();
+        assert_ne!(first, second, "digest changes must rekey the agent");
+
+        std::fs::remove_file(&tenant_file).unwrap();
+        supervisor.reconcile_once().await.unwrap();
+        assert!(supervisor.tenants.is_empty());
+        assert!(
+            !socket.exists(),
+            "deprovisioning must remove the tenant socket"
+        );
+    }
+
+    #[tokio::test]
+    async fn control_secret_rotation_rekeys_and_missing_secret_fails_closed() {
+        let root = vrt_securefs::ShortRoot::new("vrt-agent-rot").unwrap();
+        let config = test_config(root.path());
+        vrt_securefs::ensure_secure_dir(&config.tenant_config_dir).unwrap();
+        vrt_securefs::ensure_secure_dir(&config.secret_dir).unwrap();
+        let digest = format!("sha256:{}", "b".repeat(64));
+        let tenant_file = config.tenant_config_dir.join("tenant%3Aalpha.json");
+        vrt_securefs::atomic_write(
+            &tenant_file,
+            &descriptor("tenant:alpha", &[&digest], true),
+            0o600,
+        )
+        .unwrap();
+        let secret_file = config.secret_dir.join("tenant%3Aalpha");
+        vrt_securefs::atomic_write(&secret_file, b"0123456789abcdef0123456789abcdef", 0o600)
+            .unwrap();
+
+        let mut supervisor = Supervisor::new(config.clone()).unwrap();
+        supervisor.reconcile_once().await.unwrap();
+        assert_eq!(supervisor.tenants.len(), 1);
+        let first = supervisor.tenants["tenant:alpha"].fingerprint.clone();
+        wait_path_exists(
+            &vrt_securefs::socket_path(&config.control_socket_dir, "tenant:alpha"),
+            true,
+        )
+        .await;
+
+        vrt_securefs::atomic_write(&secret_file, b"fedcba9876543210fedcba9876543210", 0o600)
+            .unwrap();
+        supervisor.reconcile_once().await.unwrap();
+        let second = supervisor.tenants["tenant:alpha"].fingerprint.clone();
+        assert_ne!(first, second, "secret rotation must rekey the agent");
+
+        std::fs::remove_file(&secret_file).unwrap();
+        supervisor.reconcile_once().await.unwrap();
+        assert!(
+            supervisor.tenants.is_empty(),
+            "missing control secret must stop the tenant fail-closed"
+        );
+    }
+
+    #[test]
+    fn scan_rejects_loose_or_mismatched_files() {
+        let root = vrt_securefs::ShortRoot::new("vrt-agent-scan").unwrap();
+        let dir = root.path().join("tenants");
+        vrt_securefs::ensure_secure_dir(&dir).unwrap();
+        let digest = format!("sha256:{}", "b".repeat(64));
+        let path = dir.join("tenant%3Aalpha.json");
+        vrt_securefs::atomic_write(&path, &descriptor("tenant:alpha", &[&digest], true), 0o600)
+            .unwrap();
+        let report = scan_tenant_descriptors(&dir, 8).unwrap();
+        assert_eq!(report.desired.len(), 1);
+        assert!(report.invalid.is_empty());
+
+        std::fs::write(dir.join("bad.json"), b"{}").unwrap();
+        let report = scan_tenant_descriptors(&dir, 8).unwrap();
+        assert_eq!(report.desired.len(), 1);
+        assert_eq!(report.invalid.len(), 1);
+    }
+}

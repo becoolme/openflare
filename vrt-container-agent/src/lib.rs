@@ -26,6 +26,7 @@
 
 use std::future::Future;
 use std::io;
+use std::os::unix::fs::FileTypeExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -43,6 +44,7 @@ mod lease;
 mod policy;
 mod policy_transport;
 mod reaper;
+pub mod supervisor;
 
 pub use control_auth::{
     encode_activity_claim, sign_activity_claim, ActivityIdentity, ControlAuthConfig,
@@ -69,6 +71,10 @@ pub struct AgentConfig {
     pub shutdown_timeout: Duration,
     /// Filesystem mode of the workerd-facing socket. Defaults to `0600`.
     pub socket_mode: u32,
+    /// Optional per-tenant socket owner `(uid, gid)` under uid isolation.
+    /// The agent must have the privilege to chown; failure aborts startup
+    /// rather than exposing a socket the tenant cannot reach.
+    pub socket_owner: Option<(u32, u32)>,
     /// Optional M1.3 create-policy enforcement. `None` preserves the M1.2
     /// transparent byte-for-byte proxy behavior.
     pub policy: Option<PolicyConfig>,
@@ -85,6 +91,7 @@ impl AgentConfig {
             upstream_connect_timeout: Duration::from_secs(2),
             shutdown_timeout: Duration::from_secs(5),
             socket_mode: 0o600,
+            socket_owner: None,
             policy: None,
             reaper: None,
         }
@@ -164,6 +171,23 @@ impl Drop for BroadcastShutdownOnDrop {
     }
 }
 
+struct SocketCleanupOnDrop(PathBuf);
+
+impl Drop for SocketCleanupOnDrop {
+    fn drop(&mut self) {
+        // The parent directory is owner-writable only, so the path cannot be
+        // replaced by another local principal while the listener is live.
+        // Remove only filesystem sockets; anything else is left for the
+        // startup safety check to refuse.
+        if std::fs::symlink_metadata(&self.0)
+            .map(|meta| meta.file_type().is_socket())
+            .unwrap_or(false)
+        {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+}
+
 /// Serve until `shutdown` resolves. The future is intentionally injected so
 /// integration tests can stop the listener without sending process signals.
 pub async fn serve<F>(config: AgentConfig, shutdown: F) -> Result<()>
@@ -173,6 +197,18 @@ where
     config.validate()?;
     vrt_securefs::remove_stale_socket(&config.listen_path)?;
     let std_listener = vrt_securefs::bind_unix_private(&config.listen_path, config.socket_mode)?;
+    let mut socket_cleanups = vec![SocketCleanupOnDrop(config.listen_path.clone())];
+    if let Some((uid, gid)) = config.socket_owner {
+        let cpath = std::ffi::CString::new(config.listen_path.as_os_str().as_encoded_bytes())
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "socket path contains NUL"))?;
+        // SAFETY: path is a valid NUL-terminated CString; uid/gid are plain
+        // integers and the result is checked before exposing the listener.
+        if unsafe { libc::chown(cpath.as_ptr(), uid, gid) } != 0 {
+            let error = io::Error::last_os_error();
+            let _ = std::fs::remove_file(&config.listen_path);
+            return Err(error.into());
+        }
+    }
     std_listener.set_nonblocking(true)?;
     let listener = UnixListener::from_std(std_listener)?;
 
@@ -192,6 +228,9 @@ where
         vrt_securefs::remove_stale_socket(&reaper_config.control_listen_path)?;
         let control_std =
             vrt_securefs::bind_unix_private(&reaper_config.control_listen_path, 0o600)?;
+        socket_cleanups.push(SocketCleanupOnDrop(
+            reaper_config.control_listen_path.clone(),
+        ));
         control_std.set_nonblocking(true)?;
         let control_listener = UnixListener::from_std(control_std)?;
         let activity = ActivityTracker::default();

@@ -811,12 +811,65 @@ rules: regular file, owner-only `0600`, correct owner, bounded size, printable
 non-space ASCII, minimum 32 bytes, no known placeholder or repeated-byte key.
 CLI wiring requires `--control-tenant-id` and `--control-auth-secret-file`
 together with the reaper socket/session flags; partial configuration fails
-startup. Secret rotation currently requires agent restart and must be
-orchestrated by the host.
+startup. Secret rotation is applied by restarting the affected tenant agent;
+the dynamic supervisor detects content changes and performs that restart.
 
 Remaining boundary: this commits the verifier/protocol side. vrt-host shim
 issuance, secret provisioning/rotation, agent lifecycle, and replacement of the
 sidecar `NET_ADMIN` shape heuristic are still pending.
+
+## Dynamic per-tenant provisioning
+
+`vrt-container-agent-supervisor` is the node-local lifecycle owner for tenant
+agents. It polls a host-owned descriptor directory and starts one independent
+agent runtime per tenant. The descriptor is deliberately small and typed:
+
+```json
+{
+  "schema": "vrt-container-tenant/v1",
+  "tenantId": "tenant:alpha",
+  "imageDigests": ["sha256:<64 lowercase hex>"],
+  "reaper": true
+}
+```
+
+The file name must be `<segment_encode(tenantId)>.json`, must be a regular
+owner-only `0600` file, and must be owned by the supervisor runtime user. The
+supervisor derives all security-sensitive paths itself:
+
+- workerd-facing Docker API socket: `<socketDir>/<seg(tenant)>.sock`
+- control socket: `<controlSocketDir>/<seg(tenant)>.sock`
+- HMAC secret: `<secretDir>/<seg(tenant)>`
+- workerd session: `vrt_config::session_id_for_tenant(tenantId)`
+
+Descriptors therefore cannot choose arbitrary paths, sessions, secrets,
+runtimes, privileges, or resource limits. `imageDigests` is the signed desired
+state's authorization input to the Docker create boundary: tenant-controlled
+`start({image})` values may resolve only to those exact immutable digests, plus
+explicit platform digests such as the egress interceptor. This list is required
+because workerd accepts arbitrary image strings under the `durable_object`
+scheduling policy.
+
+Provisioning is fail closed. Malformed descriptors, descriptor/file-name
+mismatch, invalid digest shape, capacity overflow, invalid or missing control
+secrets, and per-tenant uid collisions remove or refuse the affected tenant
+instead of keeping a stale authority boundary. Descriptor digest changes and
+control-secret content rotation rekey the tenant agent. Descriptor removal
+stops it and removes both sockets. Tenant tasks that exit are restarted on the
+bounded scan cadence; a hung shutdown is aborted after the configured grace.
+
+When vrt-host per-tenant uid isolation is enabled, the supervisor must be
+configured with the same uid base/span. The workerd-facing socket root is
+`0711` (traversable but not listable), and each socket is chowned to exactly
+that tenant's derived uid/gid while remaining mode `0600`. Control sockets and
+secret/descriptor directories stay owner-only. The current contract therefore
+requires the descriptor writer, secret writer, control reporter, and supervisor
+to share the runtime user or an explicitly provisioned equivalent; cross-user
+secret distribution is not yet implemented.
+
+The supervisor is only the lifecycle/provisioning primitive. vrt-host still
+must generate descriptors and secrets from signed tenant state, and the
+production activity reporter remains a separate open item.
 
 Cell capability rollout is deliberately explicit: the cell controller has a
 `containers` ACK bit, defaulting false and enabled only after the per-tenant
@@ -826,6 +879,7 @@ declaration on a host without its data plane.
 
 ## Changelog
 
+- 2026-11-29: documented dynamic per-tenant agent provisioning: typed digest-authorizing descriptors, derived sockets/secrets/session, uid-isolation ownership handoff, digest/secret rekeying, fail-closed deprovisioning, and the remaining vrt-host descriptor generation boundary.
 - 2026-11-29: documented the explicit `containers` cell capability bit: default false, operator-enabled only after per-tenant agent provisioning, so container deploys fail closed on unprovisioned cells.
 - 2026-11-29: documented M2.3 authenticated activity claims: exact-body HMAC, typed tenant/worker/class/container identity, canonical container binding, bounded replay expiry, 0600 secret loading, and the remaining shim provisioning boundary.
 - 2026-11-29: documented the M2.2 typed render protocol, per-tenant agent socket/session derivation, digest-only image invariant, and platform-owned empty container privileges.
