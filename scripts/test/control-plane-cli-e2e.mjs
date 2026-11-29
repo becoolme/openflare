@@ -24,6 +24,7 @@ const assetObjects = new Map()
 const assetManifests = new Map()
 const flagshipApps = new Map()
 const flagshipPuts = []
+const publishCauses = []
 const requests = []
 const secretPuts = []
 const deployBodies = []
@@ -330,6 +331,10 @@ const server = http.createServer((req, res) => {
       if (!op) return json(res, 404, 'Op not found')
       return json(res, 200, { channel: 'cell', op })
     }
+    if (req.method === 'POST' && u.pathname === '/api/v1/cells/local/publish') {
+      publishCauses.push(b.cause)
+      return json(res, 201, { revision: ++revision })
+    }
     if (parts[3] === 'local' && parts[4] === 'teams' && parts[6] === 'flagship' && parts[7] === 'apps') {
       const team = parts[5]
       if (!parts[8] && req.method === 'GET') {
@@ -346,6 +351,12 @@ const server = http.createServer((req, res) => {
         flagshipApps.set(`${team}:${appId}`, b.config)
         flagshipPuts.push({ appId, config: b.config })
         return json(res, 201, { appId })
+      }
+      if (req.method === 'DELETE') {
+        const referenced = [...workers.values()].some((w) => w.versions.some((v) => (v.bindings ?? []).some((binding) => binding.type === 'FLAGSHIP' && binding.resourceId === appId)))
+        if (referenced) return json(res, 409, 'Flagship app is referenced by a version')
+        if (!flagshipApps.delete(`${team}:${appId}`)) return json(res, 404, 'Flagship app not found')
+        return json(res, 200, { deleted: true })
       }
     }
     if (parts.includes('workers')) {
@@ -684,6 +695,31 @@ try {
   assert.equal(flagshipPuts.at(-1).appId, 'checkout')
   assert.equal(flagshipPuts.at(-1).config.appId, 'checkout')
   assert.equal(flagshipPuts.at(-1).config.flags.newCheckout.defaultVariant, 'off')
+  assert.ok(JSON.parse(await run(['flagship', 'list', '--profile', 'e2e'])).apps.some((app) => app.appId === 'checkout'))
+  assert.equal(JSON.parse(await run(['flagship', 'publish', '--profile', 'e2e'])).published, true)
+  writeFileSync(join(tmp, 'flagship-checkout.json'), JSON.stringify({
+    flags: {
+      newCheckout: {
+        type: 'boolean',
+        enabled: true,
+        variants: { on: true, off: false },
+        defaultVariant: 'on',
+      },
+    },
+  }))
+  const flagshipPut = JSON.parse(await run(['flagship', 'put', 'checkout', join(tmp, 'flagship-checkout.json'), '--profile', 'e2e']))
+  assert.equal(flagshipPut.published, true)
+  assert.equal(typeof flagshipPut.revision, 'number')
+  assert.ok(publishCauses.includes('FLAGSHIP'))
+  assert.equal(JSON.parse(await run(['flagship', 'get', 'checkout', '--profile', 'e2e'])).config.flags.newCheckout.defaultVariant, 'on')
+  const putsBeforeInvalid = flagshipPuts.length
+  writeFileSync(join(tmp, 'flagship-invalid.json'), JSON.stringify({ flags: {}, extra: true }))
+  assert.match(await runErr(['flagship', 'put', 'scratch', join(tmp, 'flagship-invalid.json'), '--profile', 'e2e']), /invalid Flagship config/)
+  assert.equal(flagshipPuts.length, putsBeforeInvalid)
+  writeFileSync(join(tmp, 'flagship-scratch.json'), JSON.stringify({ flags: { empty: { type: 'boolean', enabled: true, variants: { on: true }, defaultVariant: 'on' } } }))
+  JSON.parse(await run(['flagship', 'put', 'scratch', join(tmp, 'flagship-scratch.json'), '--profile', 'e2e']))
+  assert.equal(JSON.parse(await run(['flagship', 'delete', 'scratch', '--profile', 'e2e'])).deleted, true)
+  assert.match(await runErr(['flagship', 'delete', 'checkout', '--profile', 'e2e']), /referenced by a version/)
   const qcBody = deployBodies.at(-1)
   assert.deepEqual(qcBody.queueConsumers, [{
     queueId: createdQueue.queue_id,
