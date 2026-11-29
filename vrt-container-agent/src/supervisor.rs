@@ -11,11 +11,12 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex as StdMutex, Weak};
 use std::time::Duration;
 
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
-use tokio::sync::watch;
+use tokio::sync::{watch, Mutex as TokioMutex, Semaphore};
 use tokio::task::JoinHandle;
 
 use crate::{
@@ -63,6 +64,14 @@ pub struct SupervisorConfig {
     /// provisioning; unit tests disable it because they do not run in the host
     /// network namespace or carry NET_ADMIN.
     pub enforce_tenant_network_isolation: bool,
+    /// Whether tenant images must be present locally before the workerd-facing
+    /// socket is bound. Production must keep this enabled; unit tests disable
+    /// it when their upstream socket intentionally does not implement images.
+    pub prepare_images: bool,
+    /// Total bound for one image pull attempt, including registry streaming.
+    pub image_pull_timeout: Duration,
+    /// Node-local bound on concurrent tenant image pulls.
+    pub max_concurrent_image_pulls: usize,
 }
 
 impl SupervisorConfig {
@@ -109,6 +118,15 @@ impl SupervisorConfig {
             if !valid_sha256_digest(digest) {
                 return Err("platform image digests must be sha256:<64 lowercase hex>".to_string());
             }
+        }
+        if self.prepare_images
+            && (self.image_pull_timeout < Duration::from_secs(1)
+                || self.image_pull_timeout > Duration::from_secs(60 * 60))
+        {
+            return Err("image pull timeout must be in 1s..=1h".to_string());
+        }
+        if self.max_concurrent_image_pulls == 0 || self.max_concurrent_image_pulls > 32 {
+            return Err("max concurrent image pulls must be in 1..=32".to_string());
         }
         Ok(())
     }
@@ -380,17 +398,55 @@ struct TenantRuntime {
     task: JoinHandle<crate::Result<()>>,
 }
 
+/// Node-local singleflight state for image pulls. Waiting tasks hold a strong
+/// lock reference; entries become weakly dead once no task can still wait on
+/// them and are swept during reconcile. This avoids duplicate network/disk
+/// pulls without turning the lock table into an unbounded strong-reference
+/// cache of every digest ever seen.
+#[derive(Clone, Default)]
+struct ImagePullCoordinator {
+    locks: Arc<StdMutex<BTreeMap<String, Weak<TokioMutex<()>>>>>,
+}
+
+impl ImagePullCoordinator {
+    fn lock_for(&self, reference: &str) -> Arc<TokioMutex<()>> {
+        let mut locks = self
+            .locks
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(existing) = locks.get(reference).and_then(Weak::upgrade) {
+            return existing;
+        }
+        let lock = Arc::new(TokioMutex::new(()));
+        locks.insert(reference.to_string(), Arc::downgrade(&lock));
+        lock
+    }
+
+    fn sweep(&self) {
+        let mut locks = self
+            .locks
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        locks.retain(|_, lock| lock.strong_count() > 0);
+    }
+}
+
 pub struct Supervisor {
     config: SupervisorConfig,
     tenants: BTreeMap<String, TenantRuntime>,
+    image_pull_permits: Arc<Semaphore>,
+    image_pull_coordinator: ImagePullCoordinator,
 }
 
 impl Supervisor {
     pub fn new(config: SupervisorConfig) -> Result<Self, String> {
         config.validate()?;
+        let image_pull_permits = Arc::new(Semaphore::new(config.max_concurrent_image_pulls));
         Ok(Self {
             config,
             tenants: BTreeMap::new(),
+            image_pull_permits,
+            image_pull_coordinator: ImagePullCoordinator::default(),
         })
     }
 
@@ -508,7 +564,30 @@ impl Supervisor {
             }
         };
         let (shutdown, mut rx) = watch::channel(false);
+        let prepare_images = self.config.prepare_images;
+        let image_references: BTreeSet<String> =
+            provision.image_references.values().cloned().collect();
+        let upstream_path = self.config.upstream_path.clone();
+        let connect_timeout = self.config.upstream_connect_timeout;
+        let pull_timeout = self.config.image_pull_timeout;
+        let pull_permits = self.image_pull_permits.clone();
+        let pull_coordinator = self.image_pull_coordinator.clone();
+        let tenant_id = provision.tenant_id.clone();
         let task = tokio::spawn(async move {
+            if prepare_images {
+                for reference in image_references {
+                    let pull_lock = pull_coordinator.lock_for(&reference);
+                    let _pull_guard = pull_lock.lock().await;
+                    let _permit =
+                        pull_permits.clone().acquire_owned().await.map_err(|_| {
+                            io::Error::other("container image pull semaphore closed")
+                        })?;
+                    let mut docker =
+                        crate::DockerControl::new(upstream_path.clone(), connect_timeout);
+                    docker.ensure_image(&reference, pull_timeout).await?;
+                }
+                tracing::info!(tenant = %tenant_id, "container tenant images prepared");
+            }
             serve(config, async move {
                 let _ = rx.changed().await;
             })
@@ -615,6 +694,7 @@ impl Supervisor {
     /// name. Capacity failure clears the whole desired set and therefore stops
     /// every tenant rather than guessing a subset.
     pub async fn reconcile_once(&mut self) -> io::Result<()> {
+        self.image_pull_coordinator.sweep();
         vrt_securefs::ensure_secure_dir(&self.config.tenant_config_dir)?;
         vrt_securefs::ensure_socket_dir(&self.config.socket_dir, self.config.isolation.is_some())?;
         vrt_securefs::ensure_secure_dir(&self.config.control_socket_dir)?;
@@ -754,24 +834,22 @@ impl Supervisor {
             .collect();
         for tenant in crashed {
             if let Some(runtime) = self.tenants.remove(&tenant) {
-                let fingerprint = runtime.fingerprint.clone();
                 Self::stop_tenant(runtime, self.config.shutdown_timeout).await;
                 if let Some(provision) = desired.get(&tenant) {
-                    if provision.fingerprint() == fingerprint {
-                        tracing::warn!(tenant = %tenant, "container tenant agent exited; restarting");
-                        if self.config.provision_tenant_networks {
-                            if let Err(error) =
-                                self.prepare_tenant_network(&provision.tenant_id).await
-                            {
-                                tracing::warn!(tenant = %tenant, error = %error, "container tenant network reprovisioning failed");
-                                continue;
-                            }
+                    // The stale scan above has already proven that this runtime
+                    // still matches the current descriptor/secret fingerprint.
+                    // Comparing only the provision fingerprint here would never
+                    // match the stored runtime fingerprint, which also carries
+                    // the control-secret fingerprint suffix.
+                    tracing::warn!(tenant = %tenant, "container tenant agent exited; restarting");
+                    if self.config.provision_tenant_networks {
+                        if let Err(error) = self.prepare_tenant_network(&provision.tenant_id).await
+                        {
+                            tracing::warn!(tenant = %tenant, error = %error, "container tenant network reprovisioning failed");
+                            continue;
                         }
-                        self.start_tenant(
-                            provision,
-                            secrets.remove(&provision.tenant_id).flatten(),
-                        );
                     }
+                    self.start_tenant(provision, secrets.remove(&provision.tenant_id).flatten());
                 }
             }
         }
@@ -940,6 +1018,9 @@ mod tests {
             lease_watch: None,
             provision_tenant_networks: false,
             enforce_tenant_network_isolation: false,
+            prepare_images: false,
+            image_pull_timeout: Duration::from_secs(5),
+            max_concurrent_image_pulls: 2,
         }
     }
 
@@ -1038,6 +1119,142 @@ mod tests {
         let reaper = agent.reaper.expect("lease watch must enable reaper");
         assert!(reaper.control.is_none());
         assert!(reaper.lease_watch.is_some());
+    }
+
+    #[test]
+    fn image_pull_singleflight_reuses_live_locks_and_sweeps_dead_entries() {
+        let coordinator = ImagePullCoordinator::default();
+        let first = coordinator.lock_for("registry.example/app@sha256:a");
+        let second = coordinator.lock_for("registry.example/app@sha256:a");
+        assert!(Arc::ptr_eq(&first, &second));
+        coordinator.sweep();
+        assert!(Arc::ptr_eq(
+            &first,
+            &coordinator.lock_for("registry.example/app@sha256:a")
+        ));
+        drop(first);
+        drop(second);
+        coordinator.sweep();
+        assert!(
+            coordinator.locks.lock().unwrap().is_empty(),
+            "dead weak pull-lock entries must be swept"
+        );
+    }
+
+    #[tokio::test]
+    async fn image_preparation_gates_socket_exposure_until_exact_digest_is_local() {
+        let root = vrt_securefs::ShortRoot::new("vrt-agent-prep").unwrap();
+        let mut config = test_config(root.path());
+        config.prepare_images = true;
+        config.image_pull_timeout = Duration::from_secs(2);
+        let docker_socket = root.path().join("docker.sock");
+        config.upstream_path = docker_socket.clone();
+        vrt_securefs::ensure_secure_dir(&config.tenant_config_dir).unwrap();
+        vrt_securefs::ensure_secure_dir(&config.secret_dir).unwrap();
+
+        let digest = format!("sha256:{}", "e".repeat(64));
+        let reference = format!("registry.example/app@{digest}");
+        let tenant_file = config.tenant_config_dir.join("tenant%3Aalpha.json");
+        vrt_securefs::atomic_write(
+            &tenant_file,
+            &descriptor("tenant:alpha", &[&digest], false),
+            0o600,
+        )
+        .unwrap();
+
+        let listener = tokio::net::UnixListener::bind(&docker_socket).unwrap();
+        let (post_seen_tx, mut post_seen_rx) = tokio::sync::mpsc::channel(1);
+        let (release_pull_tx, release_pull_rx) = tokio::sync::oneshot::channel::<()>();
+        let server = tokio::spawn(async move {
+            let mut release_pull_rx = release_pull_rx;
+            for index in 0..3 {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut head = Vec::new();
+                let mut byte = [0u8; 1];
+                while !head.ends_with(b"\r\n\r\n") {
+                    tokio::io::AsyncReadExt::read_exact(&mut stream, &mut byte)
+                        .await
+                        .unwrap();
+                    head.push(byte[0]);
+                }
+                let response = match index {
+                    0 => b"HTTP/1.1 404 Not Found\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}".to_vec(),
+                    1 => {
+                        let _ = post_seen_tx.send(()).await;
+                        let _ = (&mut release_pull_rx).await;
+                        b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n0\r\n\r\n".to_vec()
+                    }
+                    _ => {
+                        let body = serde_json::json!({"RepoDigests": [reference]}).to_string();
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        )
+                        .into_bytes()
+                    }
+                };
+                tokio::io::AsyncWriteExt::write_all(&mut stream, &response)
+                    .await
+                    .unwrap();
+                tokio::io::AsyncWriteExt::shutdown(&mut stream)
+                    .await
+                    .unwrap();
+            }
+        });
+
+        let mut supervisor = Supervisor::new(config.clone()).unwrap();
+        supervisor.reconcile_once().await.unwrap();
+        tokio::time::timeout(Duration::from_secs(1), post_seen_rx.recv())
+            .await
+            .expect("image pull request was not started")
+            .unwrap();
+        let socket = vrt_securefs::socket_path(&config.socket_dir, "tenant:alpha");
+        assert!(
+            !socket.exists(),
+            "tenant socket must not exist before image preparation completes"
+        );
+        let _ = release_pull_tx.send(());
+        wait_path_exists(&socket, true).await;
+        server.await.unwrap();
+        supervisor.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn crashed_tenant_agent_restarts_while_descriptor_is_current() {
+        let root = vrt_securefs::ShortRoot::new("vrt-agent-restart").unwrap();
+        let config = test_config(root.path());
+        vrt_securefs::ensure_secure_dir(&config.tenant_config_dir).unwrap();
+        vrt_securefs::ensure_secure_dir(&config.secret_dir).unwrap();
+        let digest = format!("sha256:{}", "f".repeat(64));
+        let tenant_file = config.tenant_config_dir.join("tenant%3Aalpha.json");
+        vrt_securefs::atomic_write(
+            &tenant_file,
+            &descriptor("tenant:alpha", &[&digest], false),
+            0o600,
+        )
+        .unwrap();
+
+        let mut supervisor = Supervisor::new(config.clone()).unwrap();
+        supervisor.reconcile_once().await.unwrap();
+        assert_eq!(supervisor.tenants.len(), 1);
+        supervisor.tenants["tenant:alpha"].task.abort();
+        for _ in 0..100 {
+            if supervisor.tenants["tenant:alpha"].task.is_finished() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(supervisor.tenants["tenant:alpha"].task.is_finished());
+
+        supervisor.reconcile_once().await.unwrap();
+        assert_eq!(
+            supervisor.tenants.len(),
+            1,
+            "current crashed tenant agent must be restarted"
+        );
+        let socket = vrt_securefs::socket_path(&config.socket_dir, "tenant:alpha");
+        wait_path_exists(&socket, true).await;
+        supervisor.shutdown().await;
     }
 
     #[tokio::test]
