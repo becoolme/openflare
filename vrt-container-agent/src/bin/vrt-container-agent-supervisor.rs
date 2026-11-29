@@ -70,6 +70,7 @@ fn parse_args(args: &[String]) -> Result<ParseOutcome, String> {
     let mut connect_timeout_ms = 2_000u64;
     let mut shutdown_timeout_ms = 5_000u64;
     let mut policy_runtime = "runsc".to_string();
+    let mut allow_runc_dev = false;
     let mut platform_digests = BTreeSet::new();
     let mut policy_nano_cpus = 1_000_000_000u64;
     let mut policy_memory_bytes = 256u64 * 1024 * 1024;
@@ -140,6 +141,7 @@ fn parse_args(args: &[String]) -> Result<ParseOutcome, String> {
                     .map_err(|_| "--shutdown-timeout-ms must be a positive integer".to_string())?;
             }
             "--policy-runtime" => policy_runtime = value(flag)?,
+            "--allow-runc-dev" => allow_runc_dev = true,
             "--platform-allowed-digest" => {
                 platform_digests.insert(value(flag)?);
             }
@@ -214,6 +216,7 @@ fn parse_args(args: &[String]) -> Result<ParseOutcome, String> {
         upstream_connect_timeout: Duration::from_millis(connect_timeout_ms),
         shutdown_timeout: Duration::from_millis(shutdown_timeout_ms),
         policy_runtime,
+        allow_runc_dev,
         platform_image_digests: platform_digests,
         policy_nano_cpus,
         policy_memory_bytes,
@@ -255,6 +258,7 @@ fn print_usage() {
            --connect-timeout-ms <n>              upstream unix connect timeout (default 2000)\n\
            --shutdown-timeout-ms <n>             tenant shutdown grace (default 5000)\n\
            --policy-runtime <name>               forced Docker runtime (default runsc)\n\
+           --allow-runc-dev                    explicit local-development acknowledgement for runc\n\
            --platform-allowed-digest <d>         platform/sidecar sha256 digest; repeatable\n\
            --policy-nano-cpus <n>                CPU clamp, NanoCpus units (default 1000000000)\n\
            --policy-memory-bytes <n>             memory clamp in bytes (default 268435456)\n\

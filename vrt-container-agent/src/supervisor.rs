@@ -43,6 +43,9 @@ pub struct SupervisorConfig {
     pub upstream_connect_timeout: Duration,
     pub shutdown_timeout: Duration,
     pub policy_runtime: String,
+    /// Explicit local-development acknowledgement for Docker's default `runc`.
+    /// Production supervisors must use `runsc`; every other runtime fails closed.
+    pub allow_runc_dev: bool,
     pub platform_image_digests: BTreeSet<String>,
     pub policy_nano_cpus: u64,
     pub policy_memory_bytes: u64,
@@ -81,6 +84,10 @@ impl SupervisorConfig {
         }
         if self.policy_runtime.trim().is_empty() {
             return Err("policy runtime must not be empty".to_string());
+        }
+        if self.policy_runtime != "runsc" && !(self.policy_runtime == "runc" && self.allow_runc_dev)
+        {
+            return Err("policy runtime must be runsc; runc requires explicit dev acknowledgement".to_string());
         }
         if self.policy_nano_cpus == 0 || self.policy_memory_bytes == 0 {
             return Err("resource clamps must be greater than zero".to_string());
@@ -576,6 +583,7 @@ mod tests {
             upstream_connect_timeout: Duration::from_millis(100),
             shutdown_timeout: Duration::from_millis(100),
             policy_runtime: "runsc".to_string(),
+            allow_runc_dev: false,
             platform_image_digests: BTreeSet::new(),
             policy_nano_cpus: 100_000_000,
             policy_memory_bytes: 32 * 1024 * 1024,
@@ -637,6 +645,18 @@ mod tests {
             !socket.exists(),
             "deprovisioning must remove the tenant socket"
         );
+    }
+
+    #[test]
+    fn runc_requires_explicit_dev_acknowledgement() {
+        let root = vrt_securefs::ShortRoot::new("vrt-agent-runtime").unwrap();
+        let mut config = test_config(root.path());
+        config.policy_runtime = "runc".to_string();
+        assert!(config.validate().is_err());
+        config.allow_runc_dev = true;
+        config.validate().unwrap();
+        config.policy_runtime = "runc-debug".to_string();
+        assert!(config.validate().is_err());
     }
 
     #[test]

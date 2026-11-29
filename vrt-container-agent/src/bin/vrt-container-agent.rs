@@ -66,6 +66,7 @@ fn parse_args(args: &[String]) -> Result<ParseOutcome, String> {
     let mut shutdown_timeout_ms = 5_000u64;
     let mut enforce_policy = false;
     let mut policy_runtime = "runsc".to_string();
+    let mut allow_runc_dev = false;
     let mut policy_digests = BTreeSet::new();
     let mut policy_sidecar_digests = BTreeSet::new();
     let mut policy_nano_cpus = 1_000_000_000u64;
@@ -116,6 +117,7 @@ fn parse_args(args: &[String]) -> Result<ParseOutcome, String> {
             }
             "--enforce-policy" => enforce_policy = true,
             "--policy-runtime" => policy_runtime = value(flag)?,
+            "--allow-runc-dev" => allow_runc_dev = true,
             "--policy-allowed-digest" => {
                 policy_digests.insert(value(flag)?);
             }
@@ -169,6 +171,9 @@ fn parse_args(args: &[String]) -> Result<ParseOutcome, String> {
         i += 1;
     }
 
+    if policy_runtime != "runsc" && !(policy_runtime == "runc" && allow_runc_dev) {
+        return Err("policy runtime must be runsc; runc requires --allow-runc-dev".to_string());
+    }
     let listen = listen.ok_or_else(|| "--listen is required".to_string())?;
     let upstream = upstream.ok_or_else(|| "--upstream is required".to_string())?;
     let mut config = AgentConfig::new(listen, upstream);
@@ -246,6 +251,7 @@ fn print_usage() {
            --shutdown-timeout-ms <n>             active stream shutdown grace (default 5000)\n\
            --enforce-policy                      enable M1.3 container-create policy enforcement\n\
            --policy-runtime <name>               forced Docker runtime (default runsc)\n\
+           --allow-runc-dev                    explicit local-development acknowledgement for runc\n\
            --policy-allowed-digest <d>           allowed sha256:<64 hex> digest; repeatable, required with policy\n\
            --policy-nano-cpus <n>                CPU clamp, NanoCpus units (default 1000000000)\n\
            --policy-memory-bytes <n>             memory clamp in bytes (default 268435456)\n\
