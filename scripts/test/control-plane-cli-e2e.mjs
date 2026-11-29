@@ -115,7 +115,8 @@ const server = http.createServer((req, res) => {
         return json(res, 200, { queues: [...queues.values()].filter((x) => !team || x.team_id === team).map((x) => ({ queue_id: x.queue_id, name: x.name, team_id: x.team_id, delivery_delay_seconds: x.delivery_delay_seconds })) })
       }
       if (!queueId && req.method === 'POST') {
-        const queue = { queue_id: 'cccccccccccccccccccccccccc', name: b.name, team_id: b.teamId, delivery_delay_seconds: b.deliveryDelaySeconds ?? null }
+        const prefix = String.fromCharCode(99 + queues.size)
+        const queue = { queue_id: prefix.repeat(26), name: b.name, team_id: b.teamId, delivery_delay_seconds: b.deliveryDelaySeconds ?? null }
         queues.set(queue.queue_id, queue)
         return json(res, 201, { queue })
       }
@@ -375,6 +376,11 @@ try {
   writeFileSync(join(tmp, 'query.sql'), 'select 1')
   writeFileSync(join(tmp, '001.sql'), 'create table t (id integer primary key)')
   writeFileSync(join(tmp, 'migrations.json'), JSON.stringify([{ name: '002_json', sql: 'insert into t values (1)' }]))
+  mkdirSync(join(tmp, 'qc'))
+  writeFileSync(join(tmp, 'qc', 'main.js'), 'export default { async fetch() { return new Response("ok") }, async queue() {} }\n')
+  writeFileSync(join(tmp, 'qc', 'vrt.toml'), 'name="qc-worker"\nmainModule="main.js"\ncompatibilityDate="2024-09-25"\n\n[[queueConsumers]]\nqueue="cli-queue"\ndeadLetterQueue="cli-dlq"\nmaxBatchSize=5\nmaxBatchTimeoutMs=1000\nmaxRetries=2\nretryDelaySeconds=3\nmaxConcurrency=4\n')
+  mkdirSync(join(tmp, 'qc-bad'))
+  writeFileSync(join(tmp, 'qc-bad', 'main.js'), 'export default {}\n')
   mkdirSync(join(tmp, 'missing'))
   writeFileSync(join(tmp, 'missing', 'main.js'), 'export default {}\n')
   writeFileSync(join(tmp, 'missing', 'vrt.toml'), 'name="e2e-missing"\nmainModule="main.js"\ncompatibilityDate="2024-09-25"\n\n[secrets]\nAPI_KEY="API_REF"\n')
@@ -550,6 +556,8 @@ try {
 
   const createdQueue = JSON.parse(await run(['queues', 'create', 'cli-queue', '--profile', 'e2e'])).queue
   assert.equal(createdQueue.name, 'cli-queue')
+  const createdDlq = JSON.parse(await run(['queues', 'create', 'cli-dlq', '--profile', 'e2e'])).queue
+  assert.equal(createdDlq.name, 'cli-dlq')
   const updatedQueue = JSON.parse(await run(['queues', 'update', 'cli-queue', '--delivery-delay-seconds', '7', '--profile', 'e2e'])).queue
   assert.equal(updatedQueue.delivery_delay_seconds, 7)
   assert.equal(JSON.parse(await run(['queues', 'send', 'cli-queue', 'hello-queue', '--content-type', 'text', '--delay-secs', '3', '--profile', 'e2e'])).sent, 1)
@@ -569,7 +577,32 @@ try {
   assert.match(await runErr(['queues', 'update', 'cli-queue', '--delivery-delay-seconds', '86401', '--profile', 'e2e']), /0-86400/)
   assert.match(await runErr(['queues', 'send', 'cli-queue', 'x', 'extra', '--profile', 'e2e']), /usage: of queues update\|send\|stats/)
   assert.equal(queueOps.size, queueOpsBeforeValidation)
+
+  const qcDeploy = JSON.parse(await run(['deploy', '--profile', 'e2e', join(tmp, 'qc')]))
+  assert.equal(qcDeploy.worker, 'qc-worker')
+  const qcBody = deployBodies.at(-1)
+  assert.deepEqual(qcBody.queueConsumers, [{
+    queueId: createdQueue.queue_id,
+    queueName: 'cli-queue',
+    deadLetterQueueId: createdDlq.queue_id,
+    maxBatchSize: 5,
+    maxBatchTimeoutMs: 1000,
+    maxRetries: 2,
+    retryDelaySeconds: 3,
+    maxConcurrency: 4,
+  }])
+  writeFileSync(join(tmp, 'qc-bad', 'vrt.toml'), 'name="qc-bad-worker"\nmainModule="main.js"\ncompatibilityDate="2024-09-25"\n\n[[queueConsumers]]\nqueue="cli-queue"\ndeadLetterQueue="cli-queue"\n')
+  assert.match(await runErr(['deploy', '--profile', 'e2e', join(tmp, 'qc-bad')]), /deadLetterQueue must differ/)
+  assert.equal(workers.has('e2e:qc-bad-worker'), false)
+  writeFileSync(join(tmp, 'qc-bad', 'vrt.toml'), 'name="qc-bad-worker"\nmainModule="main.js"\ncompatibilityDate="2024-09-25"\n\n[[queueConsumers]]\nqueue="cli-queue"\nmaxBatchTimeoutMs=1500\n')
+  assert.match(await runErr(['deploy', '--profile', 'e2e', join(tmp, 'qc-bad')]), /maxBatchTimeoutMs must be whole seconds/)
+  assert.equal(workers.has('e2e:qc-bad-worker'), false)
+  writeFileSync(join(tmp, 'qc-bad', 'vrt.toml'), 'name="qc-bad-worker"\nmainModule="main.js"\ncompatibilityDate="2024-09-25"\n\n[[queueConsumers]]\nqueue="missing-queue"\n')
+  assert.match(await runErr(['deploy', '--profile', 'e2e', join(tmp, 'qc-bad')]), /queue 'missing-queue' not found/)
+  assert.equal(workers.has('e2e:qc-bad-worker'), false)
+  assert.equal(JSON.parse(await run(['delete', '--profile', 'e2e', '--worker', 'qc-worker'])).deleted, true)
   assert.equal(JSON.parse(await run(['queues', 'delete', 'cli-queue', '--profile', 'e2e'])).deleted, true)
+  assert.equal(JSON.parse(await run(['queues', 'delete', 'cli-dlq', '--profile', 'e2e'])).deleted, true)
 
   const missing = await runErr(['deploy', '--profile', 'e2e', join(tmp, 'missing')])
   assert.match(missing, /secret binding 'API_KEY' has no control-plane value/)
