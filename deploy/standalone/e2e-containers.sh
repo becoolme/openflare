@@ -173,6 +173,18 @@ case "$host_port" in
 esac
 echo "sidecarIngress=127.0.0.1:$host_port"
 
+step "assert sidecar uses the scoped tenant bridge"
+network_mode="$(docker inspect -f '{{.HostConfig.NetworkMode}}' "$proxy_id")"
+[ "$network_mode" = "$SESSION" ] || {
+  echo "sidecar network mode is $network_mode, expected $SESSION" >&2
+  exit 1
+}
+network_session="$(docker network inspect "$SESSION" -f '{{index .Labels "dev.workerd.session"}}' 2>/dev/null || true)"
+network_owner="$(docker network inspect "$SESSION" -f '{{index .Labels "vrt.container-agent.network"}}' 2>/dev/null || true)"
+[ "$network_session" = "$SESSION" ] || { echo "tenant bridge session label mismatch" >&2; exit 1; }
+[ "$network_owner" = "tenant" ] || { echo "tenant bridge ownership label mismatch" >&2; exit 1; }
+echo "tenantBridge=$SESSION"
+
 step "assert descriptor enables ownership-aware reaper"
 descriptor="$(${DC[@]} exec -T vrt sh -c 'cat /data/container-agent/descriptors/*.json' 2>/dev/null || true)"
 printf '%s' "$descriptor" | grep -q '"reaper":true' || { echo "tenant descriptor did not enable reaper" >&2; exit 1; }
@@ -203,5 +215,19 @@ for _ in $(seq 1 30); do
   sleep 1
 done
 [ "$reclaimed" = 1 ] || { echo "orphaned container pair was not reclaimed after abrupt workerd loss" >&2; exit 1; }
+
+step "tenant removal reclaims the scoped bridge"
+# vrt-host is intentionally dead here, so removing its descriptor projects the
+# tenant removal case without the control plane immediately recreating it.
+"${DC[@]}" exec -T vrt sh -c 'rm -f /data/container-agent/descriptors/*.json'
+network_deleted=0
+for _ in $(seq 1 30); do
+  if ! docker network inspect "$SESSION" >/dev/null 2>&1; then
+    network_deleted=1
+    break
+  fi
+  sleep 1
+done
+[ "$network_deleted" = 1 ] || { echo "tenant bridge network was not reclaimed after descriptor removal" >&2; exit 1; }
 
 step "containers e2e passed"

@@ -27,6 +27,10 @@ pub struct PolicyConfig {
     /// therefore remain distinct even though both are admitted at the Docker
     /// create boundary.
     pub platform_sidecar_image_digests: BTreeSet<String>,
+    /// Agent-owned bridge network into which the platform sidecar is rewritten.
+    /// workerd still asks for the default bridge; this value must be derived
+    /// from the workerd session by the supervisor and is never tenant input.
+    pub tenant_network: Option<String>,
 }
 
 impl PolicyConfig {
@@ -43,7 +47,14 @@ impl PolicyConfig {
             memory_bytes,
             max_create_body_bytes: 1024 * 1024,
             platform_sidecar_image_digests: BTreeSet::new(),
+            tenant_network: None,
         }
+    }
+
+    /// Bind the sidecar network rewrite to a supervisor-derived network name.
+    pub fn with_tenant_network(mut self, network: String) -> Self {
+        self.tenant_network = Some(network);
+        self
     }
 
     /// Bind NET_ADMIN authorization to the platform-owned sidecar image set.
@@ -91,6 +102,13 @@ impl PolicyConfig {
             return Err(PolicyError::invalid_config(
                 "max create body bytes must be greater than zero",
             ));
+        }
+        if let Some(network) = &self.tenant_network {
+            if !valid_session_network_name(network) {
+                return Err(PolicyError::invalid_config(
+                    "tenant network must be a supervisor-derived workerd session name",
+                ));
+            }
         }
         Ok(())
     }
@@ -149,6 +167,9 @@ pub fn enforce_create_policy(
             Value::Array(vec![Value::Object(binding)]),
         );
         set_ci(host_config, "PortBindings", Value::Object(bindings));
+        if let Some(network) = &config.tenant_network {
+            set_ci(host_config, "NetworkMode", Value::String(network.clone()));
+        }
     }
     set_ci(
         host_config,
@@ -438,6 +459,14 @@ fn reject_case_insensitive_duplicates(object: &Map<String, Value>) -> Result<(),
     Ok(())
 }
 
+pub(crate) fn valid_session_network_name(value: &str) -> bool {
+    value.len() == 68
+        && value.starts_with("vrt-")
+        && value[4..]
+            .bytes()
+            .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
+}
+
 fn valid_sha256_digest(digest: &str) -> bool {
     let Some(hex) = digest.strip_prefix("sha256:") else {
         return false;
@@ -539,6 +568,16 @@ mod tests {
             ""
         );
 
+        let network = format!("vrt-{}", "1".repeat(64));
+        let networked = enforce_create_policy(
+            &accepted,
+            Some("app-proxy"),
+            &policy().with_tenant_network(network.clone()),
+        )
+        .unwrap();
+        let json: Value = serde_json::from_slice(&networked).unwrap();
+        assert_eq!(json["HostConfig"]["NetworkMode"], network);
+
         // A tenant image may mimic the outer sidecar shape, but without the
         // platform image digest it never receives NET_ADMIN.
         let tenant_spoof = create(&digest('a'), host_config);
@@ -578,6 +617,18 @@ mod tests {
         )
         .with_platform_sidecar_digests(sidecar);
         assert!(policy.validate().is_err());
+    }
+
+    #[test]
+    fn tenant_network_must_be_session_derived() {
+        assert!(policy()
+            .with_tenant_network("bridge".to_string())
+            .validate()
+            .is_err());
+        assert!(policy()
+            .with_tenant_network(format!("vrt-{}", "a".repeat(64)))
+            .validate()
+            .is_ok());
     }
 
     #[test]
