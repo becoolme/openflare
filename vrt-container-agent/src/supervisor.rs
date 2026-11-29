@@ -23,7 +23,7 @@ use crate::{
     PolicyConfig, ReaperConfig, ReaperControlConfig,
 };
 
-pub const TENANT_DESCRIPTOR_SCHEMA: &str = "vrt-container-tenant/v3";
+pub const TENANT_DESCRIPTOR_SCHEMA: &str = "vrt-container-tenant/v4";
 pub const MAX_TENANT_DESCRIPTOR_BYTES: usize = 64 * 1024;
 pub const MAX_TENANT_IMAGE_DIGESTS: usize = 1024;
 
@@ -118,6 +118,7 @@ impl SupervisorConfig {
 pub struct TenantProvision {
     pub tenant_id: String,
     pub image_digests: BTreeSet<String>,
+    pub image_references: BTreeMap<String, String>,
     pub image_resource_ceilings: BTreeMap<String, ImageResourceCeiling>,
     pub container_instance_quotas: BTreeMap<String, ContainerInstanceQuota>,
     pub reaper: bool,
@@ -136,6 +137,20 @@ impl TenantProvision {
         }
         if !self.image_digests.iter().all(|d| valid_sha256_digest(d)) {
             return Err("imageDigests must be sha256:<64 lowercase hex>".to_string());
+        }
+        if self.image_references.len() != self.image_digests.len() {
+            return Err("imageReferences must exactly cover imageDigests".to_string());
+        }
+        for (digest, reference) in &self.image_references {
+            if !self.image_digests.contains(digest)
+                || !vrt_config::valid_digest_image_reference(reference)
+                || reference.rsplit_once('@').map(|(_, suffix)| suffix) != Some(digest.as_str())
+            {
+                return Err(
+                    "imageReferences must map authorized digests to exact immutable references"
+                        .to_string(),
+                );
+            }
         }
         if self.image_resource_ceilings.len() > self.image_digests.len() {
             return Err("too many imageResources entries".to_string());
@@ -175,6 +190,12 @@ impl TenantProvision {
             material.push('\u{1}');
             material.push_str(digest);
         }
+        for (digest, reference) in &self.image_references {
+            material.push('\u{5}');
+            material.push_str(digest);
+            material.push('\u{3}');
+            material.push_str(reference);
+        }
         for (digest, ceiling) in &self.image_resource_ceilings {
             material.push('\u{2}');
             material.push_str(digest);
@@ -201,6 +222,7 @@ struct TenantDescriptorWire {
     schema: String,
     tenant_id: String,
     image_digests: BTreeSet<String>,
+    image_references: BTreeMap<String, String>,
     image_resources: BTreeMap<String, ImageResourceWire>,
     container_quotas: BTreeMap<String, ContainerQuotaWire>,
     reaper: bool,
@@ -281,6 +303,7 @@ pub fn parse_tenant_descriptor(bytes: &[u8], file_name: &str) -> Result<TenantPr
     let provision = TenantProvision {
         tenant_id: wire.tenant_id,
         image_digests: wire.image_digests,
+        image_references: wire.image_references,
         image_resource_ceilings,
         container_instance_quotas,
         reaper: wire.reaper,
@@ -805,10 +828,20 @@ mod tests {
     use super::*;
 
     fn descriptor(tenant: &str, digests: &[&str], reaper: bool) -> Vec<u8> {
+        let references: serde_json::Map<String, serde_json::Value> = digests
+            .iter()
+            .map(|digest| {
+                (
+                    digest.to_string(),
+                    serde_json::json!(format!("registry.example/app@{digest}")),
+                )
+            })
+            .collect();
         serde_json::to_vec(&serde_json::json!({
             "schema": TENANT_DESCRIPTOR_SCHEMA,
             "tenantId": tenant,
             "imageDigests": digests,
+            "imageReferences": references,
             "imageResources": {},
             "containerQuotas": {},
             "reaper": reaper,
@@ -823,6 +856,9 @@ mod tests {
             "schema": TENANT_DESCRIPTOR_SCHEMA,
             "tenantId": "tenant:alpha",
             "imageDigests": [digest.clone()],
+            "imageReferences": {
+                digest.clone(): format!("registry.example/app@{digest}")
+            },
             "containerQuotas": {},
             "imageResources": {
                 digest.clone(): {"vcpuMicros": 62500, "memoryMib": 256, "diskMb": 2000}
@@ -839,6 +875,9 @@ mod tests {
             "schema": TENANT_DESCRIPTOR_SCHEMA,
             "tenantId": "tenant:alpha",
             "imageDigests": [digest.clone()],
+            "imageReferences": {
+                digest.clone(): format!("registry.example/app@{digest}")
+            },
             "containerQuotas": {},
             "imageResources": {
                 digest.clone(): {"vcpuMicros": 1, "memoryMib": 256, "diskMb": 2000}
@@ -985,7 +1024,11 @@ mod tests {
         let digest = format!("sha256:{}", "d".repeat(64));
         let provision = TenantProvision {
             tenant_id: "tenant:alpha".to_string(),
-            image_digests: BTreeSet::from([digest]),
+            image_digests: BTreeSet::from([digest.clone()]),
+            image_references: BTreeMap::from([(
+                digest.clone(),
+                format!("registry.example/app@{digest}"),
+            )]),
             image_resource_ceilings: BTreeMap::new(),
             container_instance_quotas: BTreeMap::new(),
             reaper: false,

@@ -329,7 +329,7 @@ echo "tenantBridge=$SESSION"
 
 step "assert cross-tenant east-west traffic is blocked"
 app_digest="${APP_IMAGE##*@}"
-peer_json="$(printf '{"schema":"vrt-container-tenant/v3","tenantId":"%s","imageDigests":["%s"],"imageResources":{},"containerQuotas":{},"reaper":false}' "$PEER_TENANT" "$app_digest")"
+peer_json="$(printf '{"schema":"vrt-container-tenant/v4","tenantId":"%s","imageDigests":["%s"],"imageReferences":{"%s":"%s"},"imageResources":{},"containerQuotas":{},"reaper":false}' "$PEER_TENANT" "$app_digest" "$app_digest" "$APP_IMAGE")"
 "${DC[@]}" exec -T vrt sh -c "printf '%s' '$peer_json' > '/data/container-agent/descriptors/$PEER_TENANT.json' && chmod 600 '/data/container-agent/descriptors/$PEER_TENANT.json'"
 peer_network_ready=0
 for _ in $(seq 1 30); do

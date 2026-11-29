@@ -18,13 +18,13 @@ use snapshot_protocol::compute_desired::{
     ComputeDesired, ContainerInstanceDesired, ContainerSchedulingPolicy,
 };
 
-pub const CONTAINER_TENANT_DESCRIPTOR_SCHEMA: &str = "vrt-container-tenant/v3";
+pub const CONTAINER_TENANT_DESCRIPTOR_SCHEMA: &str = "vrt-container-tenant/v4";
 
 #[derive(Clone, Debug)]
 pub struct ContainerProvisioner {
     pub descriptor_dir: PathBuf,
     pub secret_dir: PathBuf,
-    platform_image_digest: Option<String>,
+    platform_image: Option<(String, String)>,
     lease_holder: Option<String>,
     deprovision_grace: Duration,
     retire_since: Arc<Mutex<BTreeMap<String, Instant>>>,
@@ -35,7 +35,7 @@ impl ContainerProvisioner {
         Self {
             descriptor_dir,
             secret_dir,
-            platform_image_digest: None,
+            platform_image: None,
             lease_holder: None,
             deprovision_grace: Duration::from_secs(90),
             retire_since: Arc::new(Mutex::new(BTreeMap::new())),
@@ -48,7 +48,9 @@ impl ContainerProvisioner {
         if !vrt_config::valid_digest_image_reference(image) {
             return Err("container egress interceptor image must be digest pinned".into());
         }
-        self.platform_image_digest = image.rsplit_once('@').map(|(_, digest)| digest.to_string());
+        self.platform_image = image
+            .rsplit_once('@')
+            .map(|(_, digest)| (digest.to_string(), image.to_string()));
         Ok(self)
     }
 
@@ -84,7 +86,8 @@ impl ContainerProvisioner {
     pub fn reconcile(&self, desired: &ComputeDesired) -> io::Result<Vec<String>> {
         vrt_securefs::ensure_secure_dir(&self.descriptor_dir)?;
         vrt_securefs::ensure_secure_dir(&self.secret_dir)?;
-        let tenants = container_tenant_digests(desired).map_err(io::Error::other)?;
+        let tenant_references =
+            container_tenant_image_references(desired).map_err(io::Error::other)?;
         let tenant_resources = container_tenant_resources(desired).map_err(io::Error::other)?;
         let tenant_quotas = container_tenant_quotas(desired).map_err(io::Error::other)?;
 
@@ -97,10 +100,20 @@ impl ContainerProvisioner {
 
         let mut wanted_descriptor_names = BTreeSet::new();
         let mut wanted_secret_names = BTreeSet::new();
-        for (tenant, digests) in &tenants {
-            let mut digests = digests.clone();
-            if let Some(platform) = &self.platform_image_digest {
-                digests.insert(platform.clone());
+        for (tenant, references) in &tenant_references {
+            let mut image_references = references.clone();
+            let mut digests: BTreeSet<String> = references.keys().cloned().collect();
+            if let Some((platform_digest, platform_reference)) = &self.platform_image {
+                digests.insert(platform_digest.clone());
+                if let Some(existing) = image_references.get(platform_digest) {
+                    if existing != platform_reference {
+                        return Err(io::Error::other(
+                            "platform sidecar image repository conflicts with tenant image digest",
+                        ));
+                    }
+                } else {
+                    image_references.insert(platform_digest.clone(), platform_reference.clone());
+                }
             }
             let encoded = vrt_securefs::segment_encode(tenant);
             wanted_descriptor_names.insert(format!("{encoded}.json"));
@@ -112,6 +125,7 @@ impl ContainerProvisioner {
                 "schema": CONTAINER_TENANT_DESCRIPTOR_SCHEMA,
                 "tenantId": tenant,
                 "imageDigests": digests,
+                "imageReferences": image_references,
                 "imageResources": resources,
                 "containerQuotas": quotas,
                 // workerd opens an automatic long-lived monitor wait after
@@ -176,7 +190,7 @@ impl ContainerProvisioner {
             }
         }
         retire_since.retain(|encoded, _| stale_present.contains(encoded));
-        Ok(tenants.keys().cloned().collect())
+        Ok(tenant_references.keys().cloned().collect())
     }
 
     fn retirement_expired(
@@ -225,13 +239,16 @@ pub fn desired_has_containers(desired: &ComputeDesired) -> bool {
         .any(|worker| !worker.containers.is_empty())
 }
 
-/// Tenant -> exact sha256 digest set authorized by signed worker declarations.
-/// The full image reference is already validated by snapshot decode; extraction
-/// still validates fail-closed because this set becomes an enforcement input.
-pub fn container_tenant_digests(
+/// Tenant -> digest-keyed exact immutable image references authorized by
+/// signed worker declarations. The full reference is already validated by
+/// snapshot decode; extraction still validates fail-closed because it becomes
+/// both an enforcement and future image-preparation input. The same digest may
+/// repeat through the exact same reference, but two different repositories for
+/// one digest are ambiguous registry/credential authority and fail closed.
+pub fn container_tenant_image_references(
     desired: &ComputeDesired,
-) -> Result<BTreeMap<String, BTreeSet<String>>, String> {
-    let mut out: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+) -> Result<BTreeMap<String, BTreeMap<String, String>>, String> {
+    let mut out: BTreeMap<String, BTreeMap<String, String>> = BTreeMap::new();
     for tenant in &desired.tenants {
         for worker in &tenant.workers {
             for container in &worker.containers {
@@ -263,14 +280,32 @@ pub fn container_tenant_digests(
                         .ok_or_else(|| {
                             "signed container image reference missing digest".to_string()
                         })?;
-                    out.entry(tenant.tenant_id.clone())
-                        .or_default()
-                        .insert(digest);
+                    let references = out.entry(tenant.tenant_id.clone()).or_default();
+                    if let Some(existing) = references.get(&digest) {
+                        if existing != image {
+                            return Err(
+                                "conflicting image repositories for one container image digest"
+                                    .into(),
+                            );
+                        }
+                    } else {
+                        references.insert(digest, image.to_string());
+                    }
                 }
             }
         }
     }
     Ok(out)
+}
+
+/// Tenant -> exact sha256 digest set authorized by signed worker declarations.
+pub fn container_tenant_digests(
+    desired: &ComputeDesired,
+) -> Result<BTreeMap<String, BTreeSet<String>>, String> {
+    Ok(container_tenant_image_references(desired)?
+        .into_iter()
+        .map(|(tenant, references)| (tenant, references.keys().cloned().collect()))
+        .collect())
 }
 
 pub const CONTAINER_INSTANCE_LITE: ContainerInstanceDesired = ContainerInstanceDesired {
@@ -509,6 +544,34 @@ mod tests {
     }
 
     #[test]
+    fn image_reference_projection_rejects_ambiguous_digest_repositories() {
+        let desired = desired(vec![
+            ContainerDesired {
+                class_name: "A".into(),
+                scheduling_policy: ContainerSchedulingPolicy::Default,
+                instance: None,
+                max_instances: None,
+                image_name: Some(format!("registry-one.example/app@{}", digest('a'))),
+                named_images: vec![],
+            },
+            ContainerDesired {
+                class_name: "B".into(),
+                scheduling_policy: ContainerSchedulingPolicy::DurableObject,
+                instance: None,
+                max_instances: None,
+                image_name: None,
+                named_images: vec![ContainerNamedImageDesired {
+                    name: "img".into(),
+                    image: format!("registry-two.example/app@{}", digest('a')),
+                }],
+            },
+        ]);
+        assert!(container_tenant_image_references(&desired)
+            .unwrap_err()
+            .contains("conflicting image repositories"));
+    }
+
+    #[test]
     fn reconcile_generates_descriptor_secret_and_deprovisions() {
         let root = vrt_securefs::ShortRoot::new("vrt-cprov").unwrap();
         let provisioner = ContainerProvisioner::new(root.path().join("d"), root.path().join("s"))
@@ -553,6 +616,14 @@ mod tests {
             .collect();
         assert!(digests.contains(&digest('a').as_str()));
         assert!(digests.contains(&digest('f').as_str()));
+        assert_eq!(
+            descriptor["imageReferences"][digest('a')],
+            serde_json::json!(format!("registry.example/app@{}", digest('a')))
+        );
+        assert_eq!(
+            descriptor["imageReferences"][digest('f')],
+            serde_json::json!(format!("registry.example/sidecar@{}", digest('f')))
+        );
         assert_eq!(
             descriptor["imageResources"][digest('a')],
             serde_json::json!({"vcpuMicros": 500000, "memoryMib": 4096, "diskMb": 8000})
