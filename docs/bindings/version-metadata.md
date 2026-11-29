@@ -74,6 +74,16 @@ export default {
 - `tag` and `createdAt` are bounded (`activeVersion.tag` /
   `activeVersion.createdAt` ≤ the identifier bound at validation).
 
+## Control-plane deploy
+
+`of deploy --tag <tag>` sends a non-empty tag on the deploy-source version.
+The plane stores it immutably with the version and includes it in the runtime
+configuration fingerprint: identical source with a different tag is a
+different version. Empty or absent tags are untagged and are omitted from the
+wire so older planes can still accept ordinary deploys. Control-plane tags
+are limited to 128 UTF-16 code units. Rollback reactivates the target
+version's own stored tag.
+
 ## Where it runs
 
 In-worker — a `json` binding on the tenant worker itself, no service
