@@ -903,6 +903,7 @@ mod tests {
             instance: None,
             max_instances: None,
             image_name: Some(format!("registry.example/nginx@sha256:{}", "a".repeat(64))),
+            image_credential_ref: None,
             named_images: Vec::new(),
         }];
         assert_ne!(base_id, LocalState::version_id(&containers), "containers");

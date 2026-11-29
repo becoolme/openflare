@@ -448,6 +448,7 @@ fn capnp_container_agent_paths_are_derived_per_tenant() {
             "registry.example.com/vrt/app@sha256:{}",
             "c".repeat(64)
         )),
+        image_credential_ref: None,
         named_images: vec![],
     }];
     let spec = assembler.assemble(&tenant("ta", vec![w]), 7, 3).unwrap();
