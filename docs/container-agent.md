@@ -913,11 +913,14 @@ agent runtime per tenant. The descriptor is deliberately small and typed:
 
 ```json
 {
-  "schema": "vrt-container-tenant/v4",
+  "schema": "vrt-container-tenant/v5",
   "tenantId": "tenant:alpha",
   "imageDigests": ["sha256:<64 lowercase hex>"],
   "imageReferences": {
     "sha256:<64 lowercase hex>": "registry.example/app@sha256:<64 lowercase hex>"
+  },
+  "imageCredentials": {
+    "sha256:<64 lowercase hex>": "platform-registry"
   },
   "imageResources": {},
   "containerQuotas": {},
@@ -942,11 +945,35 @@ explicit platform digests such as the egress interceptor. This list is required
 because workerd accepts arbitrary image strings under the `durable_object`
 scheduling policy. `imageReferences` must exactly cover `imageDigests` and map
 each digest to the signed immutable repository reference; it carries no registry
-credential. It is the future image-preparation input because a bare digest does
+credential material. It is the image-preparation input because a bare digest does
 not identify which registry/repository can serve the manifest. Multiple signed
 uses of one digest are allowed only through the exact same reference; different
 repositories for the same digest are ambiguous registry/credential authority
 and fail closed.
+
+Optional `imageCredentials` is a digest → `credentialRef` authorization map,
+not a secret store. Keys must be authorized `imageDigests`; values are bounded
+opaque references resolved only by the supervisor in a dedicated owner-only
+registry credential directory (`--registry-credential-dir`). Each credential
+file is typed `vrt-container-registry-credential/v1` JSON (`registry`,
+`username`, `password`), regular owner-only `0600`, at most 4 KiB, and its
+`registry` must exactly match the Docker-normalized registry identity of the
+authorized image reference. The supervisor converts it in memory to Docker's
+`X-Registry-Auth` (base64url-encoded auth JSON whose `serveraddress` is the
+protocol-less normalized registry host) only for the upstream preparation pull
+of that exact digest. Authenticated pull error details are redacted because
+registry-controlled responses may echo request material. The auth value is
+never written into the descriptor, tenant config, workerd environment, logs,
+or the tenant-facing Docker proxy. Credential content hashes join the runtime
+fingerprint, so rotation restarts/retries preparation while raw credential
+bytes do not. Absent files, loose permissions, schema/registry mismatch, or a
+descriptor reference without a configured credential directory fail closed.
+On one node, all tenants using the same immutable reference must use the same
+credential authority (or all use none); mixed anonymous/credentialed or
+different credentialRef uses fail closed because the shared image store and
+singleflight cannot distinguish them. vrt-host/control-plane distribution of
+these files is not yet implemented; this is the agent-local broker primitive
+only.
 
 Before binding the workerd-facing socket, each tenant agent task prepares every
 distinct signed `imageReferences` value through the upstream Docker daemon:
@@ -960,10 +987,11 @@ shorthand is normalized only for identity comparison (`nginx`,
 `library/nginx`, and `docker.io/library/nginx` are equivalent); the original
 signed reference remains the pull input. Pull failure or missing post-pull
 proof terminates the tenant task before socket exposure, and the existing
-scan-cadence crash restart retries while the descriptor remains current. This
-is currently an unauthenticated public-registry preparation primitive only:
-private registry credential brokering, control-plane readiness feedback,
-image-size/disk accounting, and platform-cache air-gap support remain open.
+scan-cadence crash restart retries while the descriptor remains current.
+Preparation can use the explicitly authorized brokered credential described
+above; otherwise it remains an anonymous public-registry pull. Control-plane
+credential distribution, control-plane readiness feedback, image-size/disk
+accounting, and platform-cache air-gap support remain open.
 
 Provisioning is fail closed. Malformed descriptors, descriptor/file-name
 mismatch, invalid digest shape, capacity overflow, invalid or missing control
@@ -1062,6 +1090,16 @@ declaration on a host without its data plane.
   current. Private registry credentials, control-plane readiness feedback,
   image-size/disk accounting, and platform-cache air-gap support are still not
   implemented.
+- 2026-12-01: implement descriptor schema `vrt-container-tenant/v5` and the
+  agent-local registry credential broker primitive. `imageCredentials` maps an
+  authorized digest only to a bounded credentialRef; typed owner-only credential
+  files are validated against the image's exact Docker-normalized registry,
+  used solely as upstream preparation-pull `X-Registry-Auth`, and fingerprinted
+  by content hash for rotation-driven rekeying. Crash restart now preserves
+  reaper control secrets instead of consuming them. Control-plane/vrt-host
+  credential distribution, tenant-owned registry credential APIs, readiness
+  feedback, and pull-policy interception for tenant-invoked `/images/create`
+  remain unimplemented.
 - 2026-12-01: implement descriptor schema `vrt-container-tenant/v4` image
   reference projection. `imageDigests` remains the enforcement key, while the
   new exact `imageReferences` map preserves registry/repository identity needed

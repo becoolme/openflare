@@ -9,11 +9,12 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
-use std::os::unix::fs::MetadataExt;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex as StdMutex, Weak};
 use std::time::Duration;
 
+use base64::{engine::general_purpose::URL_SAFE as B64URL, Engine as _};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use tokio::sync::{watch, Mutex as TokioMutex, Semaphore};
@@ -24,7 +25,7 @@ use crate::{
     PolicyConfig, ReaperConfig, ReaperControlConfig,
 };
 
-pub const TENANT_DESCRIPTOR_SCHEMA: &str = "vrt-container-tenant/v4";
+pub const TENANT_DESCRIPTOR_SCHEMA: &str = "vrt-container-tenant/v5";
 pub const MAX_TENANT_DESCRIPTOR_BYTES: usize = 64 * 1024;
 pub const MAX_TENANT_IMAGE_DIGESTS: usize = 1024;
 
@@ -34,6 +35,10 @@ pub struct SupervisorConfig {
     pub socket_dir: PathBuf,
     pub control_socket_dir: PathBuf,
     pub secret_dir: PathBuf,
+    /// Optional node-local registry credential directory. Files are owned by
+    /// the supervisor runtime user, `0600`, and keyed by credentialRef. They
+    /// are host-only input to image preparation, never tenant-visible config.
+    pub registry_credential_dir: Option<PathBuf>,
     pub upstream_path: PathBuf,
     /// Optional per-tenant uid isolation range shared with vrt-host.
     /// `(base, span)`; gid equals uid. The workerd-facing socket is chowned
@@ -87,6 +92,13 @@ impl SupervisorConfig {
                 return Err(format!("{name} must be absolute"));
             }
         }
+        if self
+            .registry_credential_dir
+            .as_ref()
+            .is_some_and(|path| !path.is_absolute())
+        {
+            return Err("registry credential dir must be absolute".to_string());
+        }
         if self.scan_interval < Duration::from_millis(100)
             || self.scan_interval > Duration::from_secs(30)
         {
@@ -137,6 +149,7 @@ pub struct TenantProvision {
     pub tenant_id: String,
     pub image_digests: BTreeSet<String>,
     pub image_references: BTreeMap<String, String>,
+    pub image_credentials: BTreeMap<String, String>,
     pub image_resource_ceilings: BTreeMap<String, ImageResourceCeiling>,
     pub container_instance_quotas: BTreeMap<String, ContainerInstanceQuota>,
     pub reaper: bool,
@@ -168,6 +181,17 @@ impl TenantProvision {
                     "imageReferences must map authorized digests to exact immutable references"
                         .to_string(),
                 );
+            }
+        }
+        if self.image_credentials.len() > self.image_digests.len() {
+            return Err("too many imageCredentials entries".to_string());
+        }
+        for (digest, credential_ref) in &self.image_credentials {
+            if !self.image_digests.contains(digest) {
+                return Err("imageCredentials keys must be authorized imageDigests".to_string());
+            }
+            if !valid_credential_ref(credential_ref) {
+                return Err("imageCredentials values must be bounded credential refs".to_string());
             }
         }
         if self.image_resource_ceilings.len() > self.image_digests.len() {
@@ -214,6 +238,12 @@ impl TenantProvision {
             material.push('\u{3}');
             material.push_str(reference);
         }
+        for (digest, credential_ref) in &self.image_credentials {
+            material.push('\u{6}');
+            material.push_str(digest);
+            material.push('\u{3}');
+            material.push_str(credential_ref);
+        }
         for (digest, ceiling) in &self.image_resource_ceilings {
             material.push('\u{2}');
             material.push_str(digest);
@@ -241,9 +271,25 @@ struct TenantDescriptorWire {
     tenant_id: String,
     image_digests: BTreeSet<String>,
     image_references: BTreeMap<String, String>,
+    #[serde(default)]
+    image_credentials: BTreeMap<String, String>,
     image_resources: BTreeMap<String, ImageResourceWire>,
     container_quotas: BTreeMap<String, ContainerQuotaWire>,
     reaper: bool,
+}
+
+const REGISTRY_CREDENTIAL_SCHEMA: &str = "vrt-container-registry-credential/v1";
+const MAX_REGISTRY_CREDENTIAL_BYTES: u64 = 4096;
+
+/// Host-only registry credential file. This type intentionally has no Debug
+/// implementation: password material must never be formatted into logs.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct RegistryCredentialWire {
+    schema: String,
+    registry: String,
+    username: String,
+    password: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -280,6 +326,40 @@ impl ImageResourceWire {
                 .ok_or_else(|| "imageResources memory overflow".to_string())?,
         })
     }
+}
+
+/// References are node-local shared image-store inputs. The same immutable
+/// reference must have the same credential authority in every tenant that uses
+/// it; otherwise a singleflight wait or an already-present local image could
+/// blur credentialed and anonymous preparation semantics. Conflicts fail closed
+/// for every affected tenant rather than picking a winner.
+fn image_credential_conflicts(
+    desired: &BTreeMap<String, TenantProvision>,
+) -> BTreeMap<String, String> {
+    let mut uses: BTreeMap<&str, Vec<(&str, Option<&str>)>> = BTreeMap::new();
+    for (tenant, provision) in desired {
+        for (digest, reference) in &provision.image_references {
+            let credential = provision.image_credentials.get(digest).map(String::as_str);
+            uses.entry(reference.as_str())
+                .or_default()
+                .push((tenant.as_str(), credential));
+        }
+    }
+
+    let mut conflicts = BTreeMap::new();
+    for (reference, users) in uses {
+        let authorities: BTreeSet<Option<&str>> =
+            users.iter().map(|(_, credential)| *credential).collect();
+        if authorities.len() > 1 {
+            for (tenant, _) in users {
+                conflicts.insert(
+                    tenant.to_string(),
+                    format!("conflicting registry credential authority for {reference}"),
+                );
+            }
+        }
+    }
+    conflicts
 }
 
 #[derive(Debug)]
@@ -322,6 +402,7 @@ pub fn parse_tenant_descriptor(bytes: &[u8], file_name: &str) -> Result<TenantPr
         tenant_id: wire.tenant_id,
         image_digests: wire.image_digests,
         image_references: wire.image_references,
+        image_credentials: wire.image_credentials,
         image_resource_ceilings,
         container_instance_quotas,
         reaper: wire.reaper,
@@ -473,11 +554,97 @@ impl Supervisor {
     fn runtime_fingerprint(
         provision: &TenantProvision,
         secret_fingerprint: Option<&str>,
+        registry_credential_fingerprint: &str,
     ) -> String {
         let mut out = provision.fingerprint();
         out.push('\u{2}');
         out.push_str(secret_fingerprint.unwrap_or("-"));
+        out.push('\u{7}');
+        out.push_str(registry_credential_fingerprint);
         out
+    }
+
+    /// Load only the credential refs explicitly authorized by this tenant's
+    /// descriptor. The returned map is digest → Docker `X-Registry-Auth`
+    /// header value. The fingerprint is over refs plus content hashes, never
+    /// raw credential material, so rotation can rekey the tenant task without
+    /// exposing secrets in memory diagnostics.
+    fn registry_credentials(
+        &self,
+        provision: &TenantProvision,
+    ) -> Result<(BTreeMap<String, String>, String), String> {
+        if provision.image_credentials.is_empty() {
+            return Ok((BTreeMap::new(), "-".to_string()));
+        }
+        let dir = self
+            .config
+            .registry_credential_dir
+            .as_ref()
+            .ok_or_else(|| {
+                "imageCredentials require a registry credential directory".to_string()
+            })?;
+        vrt_securefs::validate_secure_dir(dir).map_err(|_| {
+            "registry credential directory is not a secure owner-only directory".to_string()
+        })?;
+        let mut headers = BTreeMap::new();
+        let mut fingerprint_material = String::new();
+        for (digest, credential_ref) in &provision.image_credentials {
+            let reference = provision
+                .image_references
+                .get(digest)
+                .ok_or_else(|| "imageCredentials key missing image reference".to_string())?;
+            let expected_registry = crate::docker_control::normalized_image_registry(reference)
+                .ok_or_else(|| "credential-scoped image reference is invalid".to_string())?;
+            let path = dir.join(vrt_securefs::segment_encode(credential_ref));
+            let meta = std::fs::metadata(&path)
+                .map_err(|_| "registry credential file is unreadable".to_string())?;
+            if !meta.is_file() {
+                return Err("registry credential path is not a regular file".to_string());
+            }
+            if meta.uid() != unsafe { libc::geteuid() }
+                || meta.permissions().mode() & 0o777 != 0o600
+            {
+                return Err("registry credential file must be owner-only 0600".to_string());
+            }
+            if meta.len() == 0 || meta.len() > MAX_REGISTRY_CREDENTIAL_BYTES {
+                return Err("registry credential file outside bounded size".to_string());
+            }
+            let bytes = std::fs::read(&path)
+                .map_err(|_| "registry credential file is unreadable".to_string())?;
+            let wire: RegistryCredentialWire = serde_json::from_slice(&bytes)
+                .map_err(|_| "registry credential file is not valid typed JSON".to_string())?;
+            if wire.schema != REGISTRY_CREDENTIAL_SCHEMA {
+                return Err("registry credential schema mismatch".to_string());
+            }
+            if wire.registry != expected_registry {
+                return Err(
+                    "registry credential registry does not match the authorized image".to_string(),
+                );
+            }
+            for (value, max) in [(&wire.username, 256), (&wire.password, 1024)] {
+                if value.is_empty() || value.len() > max || value.chars().any(char::is_control) {
+                    return Err("registry credential username/password outside bounds".to_string());
+                }
+            }
+            fingerprint_material.push_str(digest);
+            fingerprint_material.push('\u{1}');
+            fingerprint_material.push_str(credential_ref);
+            fingerprint_material.push('\u{1}');
+            fingerprint_material.push_str(&hex::encode(Sha256::digest(&bytes)));
+            fingerprint_material.push('\u{2}');
+            let auth_json = serde_json::json!({
+                "username": wire.username,
+                "password": wire.password,
+                "serveraddress": expected_registry,
+            });
+            let auth_json = serde_json::to_vec(&auth_json)
+                .map_err(|_| "registry credential auth encoding failed".to_string())?;
+            headers.insert(digest.clone(), B64URL.encode(auth_json));
+        }
+        Ok((
+            headers,
+            hex::encode(Sha256::digest(fingerprint_material.as_bytes())),
+        ))
     }
 
     fn agent_config(
@@ -554,8 +721,11 @@ impl Supervisor {
         &mut self,
         provision: &TenantProvision,
         secret: Option<(vrt_securefs::ServiceSecret, String)>,
+        registry_credentials: (BTreeMap<String, String>, String),
     ) {
         let secret_fingerprint = secret.as_ref().map(|(_, fingerprint)| fingerprint.clone());
+        let registry_credential_fingerprint = registry_credentials.1.clone();
+        let registry_auth_headers = registry_credentials.0;
         let config = match self.agent_config(provision, secret.map(|(secret, _)| secret)) {
             Ok(config) => config,
             Err(error) => {
@@ -565,8 +735,16 @@ impl Supervisor {
         };
         let (shutdown, mut rx) = watch::channel(false);
         let prepare_images = self.config.prepare_images;
-        let image_references: BTreeSet<String> =
-            provision.image_references.values().cloned().collect();
+        let image_pulls: BTreeMap<String, Option<String>> = provision
+            .image_references
+            .iter()
+            .map(|(digest, reference)| {
+                (
+                    reference.clone(),
+                    registry_auth_headers.get(digest).cloned(),
+                )
+            })
+            .collect();
         let upstream_path = self.config.upstream_path.clone();
         let connect_timeout = self.config.upstream_connect_timeout;
         let pull_timeout = self.config.image_pull_timeout;
@@ -575,7 +753,7 @@ impl Supervisor {
         let tenant_id = provision.tenant_id.clone();
         let task = tokio::spawn(async move {
             if prepare_images {
-                for reference in image_references {
+                for (reference, registry_auth) in image_pulls {
                     let pull_lock = pull_coordinator.lock_for(&reference);
                     let _pull_guard = pull_lock.lock().await;
                     let _permit =
@@ -584,7 +762,9 @@ impl Supervisor {
                         })?;
                     let mut docker =
                         crate::DockerControl::new(upstream_path.clone(), connect_timeout);
-                    docker.ensure_image(&reference, pull_timeout).await?;
+                    docker
+                        .ensure_image(&reference, pull_timeout, registry_auth.as_deref())
+                        .await?;
                 }
                 tracing::info!(tenant = %tenant_id, "container tenant images prepared");
             }
@@ -597,7 +777,11 @@ impl Supervisor {
         self.tenants.insert(
             provision.tenant_id.clone(),
             TenantRuntime {
-                fingerprint: Self::runtime_fingerprint(provision, secret_fingerprint.as_deref()),
+                fingerprint: Self::runtime_fingerprint(
+                    provision,
+                    secret_fingerprint.as_deref(),
+                    &registry_credential_fingerprint,
+                ),
                 shutdown,
                 task,
             },
@@ -713,6 +897,11 @@ impl Supervisor {
                 desired.remove(&tenant);
             }
         }
+        for (tenant, reason) in image_credential_conflicts(&desired) {
+            tracing::warn!(tenant = %tenant, reason = %reason, "container tenant registry credential authority conflict");
+            desired.remove(&tenant);
+        }
+
         let mut secrets: BTreeMap<String, Option<(vrt_securefs::ServiceSecret, String)>> =
             BTreeMap::new();
         let mut invalid_secret_tenants = Vec::new();
@@ -732,6 +921,26 @@ impl Supervisor {
             secrets.remove(&tenant);
         }
 
+        let mut registry_credentials: BTreeMap<String, (BTreeMap<String, String>, String)> =
+            BTreeMap::new();
+        let mut invalid_credential_tenants = Vec::new();
+        for (tenant, provision) in &desired {
+            match self.registry_credentials(provision) {
+                Ok(credentials) => {
+                    registry_credentials.insert(tenant.clone(), credentials);
+                }
+                Err(error) => {
+                    tracing::warn!(tenant = %tenant, error = %error, "container tenant registry credential invalid");
+                    invalid_credential_tenants.push(tenant.clone());
+                }
+            }
+        }
+        for tenant in invalid_credential_tenants {
+            desired.remove(&tenant);
+            secrets.remove(&tenant);
+            registry_credentials.remove(&tenant);
+        }
+
         let stale: Vec<String> = self
             .tenants
             .keys()
@@ -740,8 +949,15 @@ impl Supervisor {
                     let secret_fingerprint = secrets.get(*tenant).and_then(|secret| {
                         secret.as_ref().map(|(_, fingerprint)| fingerprint.as_str())
                     });
-                    Self::runtime_fingerprint(provision, secret_fingerprint)
-                        != self.tenants[*tenant].fingerprint
+                    let registry_credential_fingerprint = registry_credentials
+                        .get(*tenant)
+                        .map(|(_, fingerprint)| fingerprint.as_str())
+                        .unwrap_or("-");
+                    Self::runtime_fingerprint(
+                        provision,
+                        secret_fingerprint,
+                        registry_credential_fingerprint,
+                    ) != self.tenants[*tenant].fingerprint
                 })
             })
             .cloned()
@@ -821,7 +1037,14 @@ impl Supervisor {
                     continue;
                 }
             }
-            self.start_tenant(provision, secrets.remove(&provision.tenant_id).flatten());
+            self.start_tenant(
+                provision,
+                secrets.get(&provision.tenant_id).cloned().flatten(),
+                registry_credentials
+                    .get(&provision.tenant_id)
+                    .cloned()
+                    .unwrap_or_else(|| (BTreeMap::new(), "-".to_string())),
+            );
         }
 
         // A crashed tenant task must not silently disappear. Restart it after
@@ -849,7 +1072,14 @@ impl Supervisor {
                             continue;
                         }
                     }
-                    self.start_tenant(provision, secrets.remove(&provision.tenant_id).flatten());
+                    self.start_tenant(
+                        provision,
+                        secrets.get(&provision.tenant_id).cloned().flatten(),
+                        registry_credentials
+                            .get(&provision.tenant_id)
+                            .cloned()
+                            .unwrap_or_else(|| (BTreeMap::new(), "-".to_string())),
+                    );
                 }
             }
         }
@@ -891,6 +1121,14 @@ fn valid_sha256_digest(value: &str) -> bool {
         && value[7..]
             .bytes()
             .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+}
+
+fn valid_credential_ref(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 128
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'.' | b'-' | b':'))
 }
 
 fn valid_tenant_id(value: &str) -> bool {
@@ -994,12 +1232,176 @@ mod tests {
         }
     }
 
+    #[test]
+    fn descriptor_validates_image_credential_references() {
+        let digest = format!("sha256:{}", "a".repeat(64));
+        let reference = format!("registry.example/app@{digest}");
+        let body = serde_json::to_vec(&serde_json::json!({
+            "schema": TENANT_DESCRIPTOR_SCHEMA,
+            "tenantId": "tenant:alpha",
+            "imageDigests": [digest.clone()],
+            "imageReferences": {digest.clone(): reference},
+            "imageCredentials": {digest.clone(): "platform-registry"},
+            "imageResources": {},
+            "containerQuotas": {},
+            "reaper": false,
+        }))
+        .unwrap();
+        let parsed = parse_tenant_descriptor(&body, "tenant%3Aalpha.json").unwrap();
+        assert_eq!(
+            parsed.image_credentials.get(&digest).map(String::as_str),
+            Some("platform-registry")
+        );
+
+        for credentials in [
+            serde_json::json!({"sha256:unknown": "platform-registry"}),
+            serde_json::json!({digest.clone(): "bad/ref"}),
+        ] {
+            let bad = serde_json::to_vec(&serde_json::json!({
+                "schema": TENANT_DESCRIPTOR_SCHEMA,
+                "tenantId": "tenant:alpha",
+                "imageDigests": [digest.clone()],
+                "imageReferences": {digest.clone(): format!("registry.example/app@{digest}")},
+                "imageCredentials": credentials,
+                "imageResources": {},
+                "containerQuotas": {},
+                "reaper": false,
+            }))
+            .unwrap();
+            assert!(parse_tenant_descriptor(&bad, "tenant%3Aalpha.json").is_err());
+        }
+    }
+
+    fn write_test_credential(root: &Path, registry: &str, password: &str) {
+        let dir = root.join("registry-credentials");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let body = serde_json::json!({
+            "schema": "vrt-container-registry-credential/v1",
+            "registry": registry,
+            "username": "builder",
+            "password": password,
+        });
+        let path = dir.join("platform-registry");
+        std::fs::write(&path, serde_json::to_vec(&body).unwrap()).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
+
+    fn credential_provision(digest: &str) -> TenantProvision {
+        TenantProvision {
+            tenant_id: "tenant:alpha".to_string(),
+            image_digests: BTreeSet::from([digest.to_string()]),
+            image_references: BTreeMap::from([(
+                digest.to_string(),
+                format!("registry.example/app@{digest}"),
+            )]),
+            image_credentials: BTreeMap::from([(
+                digest.to_string(),
+                "platform-registry".to_string(),
+            )]),
+            image_resource_ceilings: BTreeMap::new(),
+            container_instance_quotas: BTreeMap::new(),
+            reaper: false,
+        }
+    }
+
+    #[test]
+    fn registry_credentials_are_scoped_to_the_authorized_registry() {
+        let root = vrt_securefs::ShortRoot::new("vrt-agent-regcred").unwrap();
+        write_test_credential(root.path(), "registry.example", "ÿ");
+        let config = test_config(root.path());
+        let supervisor = Supervisor::new(config).unwrap();
+        let digest = format!("sha256:{}", "a".repeat(64));
+        let provision = credential_provision(&digest);
+        let (headers, fingerprint) = supervisor.registry_credentials(&provision).unwrap();
+        let encoded = headers.get(&digest).expect("credential header");
+        assert!(!encoded.contains('+') && !encoded.contains('/'));
+        let decoded: serde_json::Value =
+            serde_json::from_slice(&B64URL.decode(encoded).unwrap()).unwrap();
+        assert_eq!(decoded["username"], "builder");
+        assert_eq!(decoded["password"], "ÿ");
+        assert_eq!(decoded["serveraddress"], "registry.example");
+        assert_ne!(fingerprint, "-");
+
+        write_test_credential(root.path(), "registry.example", "token-two");
+        let (_, rotated) = supervisor.registry_credentials(&provision).unwrap();
+        assert_ne!(fingerprint, rotated);
+
+        write_test_credential(root.path(), "other.registry.example", "token-two");
+        let error = supervisor.registry_credentials(&provision).unwrap_err();
+        assert!(error.contains("does not match"));
+        assert!(!error.contains("token-two"));
+    }
+
+    #[test]
+    fn registry_credentials_fail_closed_on_file_mode_and_missing_directory() {
+        let root = vrt_securefs::ShortRoot::new("vrt-agent-regcred-mode").unwrap();
+        write_test_credential(root.path(), "registry.example", "token-one");
+        let path = root.path().join("registry-credentials/platform-registry");
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let config = test_config(root.path());
+        let supervisor = Supervisor::new(config).unwrap();
+        let digest = format!("sha256:{}", "a".repeat(64));
+        let provision = credential_provision(&digest);
+        assert!(supervisor.registry_credentials(&provision).is_err());
+
+        let mut without_dir = test_config(root.path());
+        without_dir.registry_credential_dir = None;
+        let supervisor = Supervisor::new(without_dir).unwrap();
+        assert!(supervisor.registry_credentials(&provision).is_err());
+        let mut public_provision = provision.clone();
+        public_provision.image_credentials.clear();
+        let (headers, fingerprint) = supervisor.registry_credentials(&public_provision).unwrap();
+        assert!(headers.is_empty());
+        assert_eq!(fingerprint, "-");
+    }
+
+    #[test]
+    fn shared_image_reference_requires_consistent_credential_authority() {
+        let digest = format!("sha256:{}", "a".repeat(64));
+        let reference = format!("registry.example/app@{digest}");
+        let base = |tenant: &str, credential: Option<&str>| TenantProvision {
+            tenant_id: tenant.to_string(),
+            image_digests: BTreeSet::from([digest.clone()]),
+            image_references: BTreeMap::from([(digest.clone(), reference.clone())]),
+            image_credentials: credential
+                .map(|value| BTreeMap::from([(digest.clone(), value.to_string())]))
+                .unwrap_or_default(),
+            image_resource_ceilings: BTreeMap::new(),
+            container_instance_quotas: BTreeMap::new(),
+            reaper: false,
+        };
+        let desired = BTreeMap::from([
+            (
+                "tenant:a".to_string(),
+                base("tenant:a", Some("platform-registry")),
+            ),
+            ("tenant:b".to_string(), base("tenant:b", None)),
+        ]);
+        let conflicts = image_credential_conflicts(&desired);
+        assert!(conflicts.contains_key("tenant:a"));
+        assert!(conflicts.contains_key("tenant:b"));
+
+        let consistent = BTreeMap::from([
+            (
+                "tenant:a".to_string(),
+                base("tenant:a", Some("platform-registry")),
+            ),
+            (
+                "tenant:b".to_string(),
+                base("tenant:b", Some("platform-registry")),
+            ),
+        ]);
+        assert!(image_credential_conflicts(&consistent).is_empty());
+    }
+
     fn test_config(root: &Path) -> SupervisorConfig {
         SupervisorConfig {
             tenant_config_dir: root.join("tenants"),
             socket_dir: root.join("sock"),
             control_socket_dir: root.join("control"),
             secret_dir: root.join("secret"),
+            registry_credential_dir: Some(root.join("registry-credentials")),
             upstream_path: root.join("docker.sock"),
             isolation: None,
             scan_interval: Duration::from_millis(100),
@@ -1110,6 +1512,7 @@ mod tests {
                 digest.clone(),
                 format!("registry.example/app@{digest}"),
             )]),
+            image_credentials: BTreeMap::new(),
             image_resource_ceilings: BTreeMap::new(),
             container_instance_quotas: BTreeMap::new(),
             reaper: false,
@@ -1229,7 +1632,13 @@ mod tests {
         let tenant_file = config.tenant_config_dir.join("tenant%3Aalpha.json");
         vrt_securefs::atomic_write(
             &tenant_file,
-            &descriptor("tenant:alpha", &[&digest], false),
+            &descriptor("tenant:alpha", &[&digest], true),
+            0o600,
+        )
+        .unwrap();
+        vrt_securefs::atomic_write(
+            &config.secret_dir.join("tenant%3Aalpha"),
+            b"0123456789abcdef0123456789abcdef",
             0o600,
         )
         .unwrap();
@@ -1254,6 +1663,43 @@ mod tests {
         );
         let socket = vrt_securefs::socket_path(&config.socket_dir, "tenant:alpha");
         wait_path_exists(&socket, true).await;
+        supervisor.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn registry_credential_rotation_rekeys_tenant_agent() {
+        let root = vrt_securefs::ShortRoot::new("vrt-agent-regcred-rekey").unwrap();
+        let config = test_config(root.path());
+        vrt_securefs::ensure_secure_dir(&config.tenant_config_dir).unwrap();
+        vrt_securefs::ensure_secure_dir(&config.secret_dir).unwrap();
+        write_test_credential(root.path(), "registry.example", "token-one");
+        let digest = format!("sha256:{}", "c".repeat(64));
+        let body = serde_json::to_vec(&serde_json::json!({
+            "schema": TENANT_DESCRIPTOR_SCHEMA,
+            "tenantId": "tenant:alpha",
+            "imageDigests": [digest.clone()],
+            "imageReferences": {digest.clone(): format!("registry.example/app@{digest}")},
+            "imageCredentials": {digest.clone(): "platform-registry"},
+            "imageResources": {},
+            "containerQuotas": {},
+            "reaper": false,
+        }))
+        .unwrap();
+        let tenant_file = config.tenant_config_dir.join("tenant%3Aalpha.json");
+        vrt_securefs::atomic_write(&tenant_file, &body, 0o600).unwrap();
+
+        let mut supervisor = Supervisor::new(config.clone()).unwrap();
+        supervisor.reconcile_once().await.unwrap();
+        assert_eq!(supervisor.tenants.len(), 1);
+        let first = supervisor.tenants["tenant:alpha"].fingerprint.clone();
+
+        write_test_credential(root.path(), "registry.example", "token-two");
+        supervisor.reconcile_once().await.unwrap();
+        let second = supervisor.tenants["tenant:alpha"].fingerprint.clone();
+        assert_ne!(
+            first, second,
+            "credential rotation must rekey the tenant agent"
+        );
         supervisor.shutdown().await;
     }
 

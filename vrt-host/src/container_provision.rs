@@ -18,7 +18,7 @@ use snapshot_protocol::compute_desired::{
     ComputeDesired, ContainerInstanceDesired, ContainerSchedulingPolicy,
 };
 
-pub const CONTAINER_TENANT_DESCRIPTOR_SCHEMA: &str = "vrt-container-tenant/v4";
+pub const CONTAINER_TENANT_DESCRIPTOR_SCHEMA: &str = "vrt-container-tenant/v5";
 
 #[derive(Clone, Debug)]
 pub struct ContainerProvisioner {

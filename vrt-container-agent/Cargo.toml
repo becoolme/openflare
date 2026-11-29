@@ -8,6 +8,7 @@ default-run = "vrt-container-agent"
 
 [dependencies]
 async-trait = "0.1"
+base64 = "0.22"
 httparse = "1"
 sha2 = "0.10"
 hmac = "0.12"

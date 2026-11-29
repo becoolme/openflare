@@ -349,6 +349,7 @@ impl DockerControl {
         &mut self,
         reference: &str,
         pull_timeout: Duration,
+        registry_auth: Option<&str>,
     ) -> io::Result<()> {
         if !vrt_config::valid_digest_image_reference(reference) {
             return Err(io::Error::new(
@@ -359,7 +360,8 @@ impl DockerControl {
         if self.image_present(reference).await? {
             return Ok(());
         }
-        self.pull_image(reference, pull_timeout).await?;
+        self.pull_image(reference, pull_timeout, registry_auth)
+            .await?;
         if self.image_present(reference).await? {
             return Ok(());
         }
@@ -414,19 +416,33 @@ impl DockerControl {
     /// buffered, while error bodies remain bounded and decoded for diagnostics.
     /// The caller must still inspect the image afterwards because Docker can
     /// report some pull failures inside the progress stream.
-    async fn pull_image(&mut self, reference: &str, timeout: Duration) -> io::Result<()> {
+    async fn pull_image(
+        &mut self,
+        reference: &str,
+        timeout: Duration,
+        registry_auth: Option<&str>,
+    ) -> io::Result<()> {
         let path = format!(
             "/images/create?fromImage={}&quiet=1",
             percent_encode(reference.as_bytes())
         );
-        let (status, body) = self.request_streaming("POST", &path, &[], timeout).await?;
+        let (status, body) = self
+            .request_streaming("POST", &path, &[], timeout, registry_auth)
+            .await?;
         if status != 200 {
-            let detail = String::from_utf8_lossy(&body);
-            let detail = detail.trim();
-            let detail = if detail.len() > 512 {
-                &detail[..512]
+            // A registry/Docker error body is untrusted and may echo request
+            // material. Authenticated pulls therefore redact detail entirely;
+            // anonymous pulls retain only bounded diagnostics.
+            let detail = if registry_auth.is_some() {
+                "<redacted authenticated pull error>".to_string()
             } else {
-                detail
+                let detail = String::from_utf8_lossy(&body);
+                let detail = detail.trim();
+                if detail.len() > 512 {
+                    detail[..512].to_string()
+                } else {
+                    detail.to_string()
+                }
             };
             return Err(io::Error::other(format!(
                 "Docker image pull returned status {status}: {detail}"
@@ -445,6 +461,7 @@ impl DockerControl {
         path: &str,
         body: &[u8],
         timeout: Duration,
+        registry_auth: Option<&str>,
     ) -> io::Result<(u16, Vec<u8>)> {
         let connect = UnixStream::connect(&self.upstream_path);
         let mut stream = match tokio::time::timeout(self.connect_timeout, connect).await {
@@ -462,8 +479,11 @@ impl DockerControl {
             } else {
                 "\r\nContent-Type: application/json"
             };
+            let auth_header = registry_auth
+                .map(|value| format!("\r\nX-Registry-Auth: {value}"))
+                .unwrap_or_default();
             let request = format!(
-                "{method} {path} HTTP/1.1\r\nHost: docker\r\nUser-Agent: vrt-container-agent\r\nConnection: close\r\nContent-Length: {}{content_type}\r\n\r\n",
+                "{method} {path} HTTP/1.1\r\nHost: docker\r\nUser-Agent: vrt-container-agent\r\nConnection: close\r\nContent-Length: {}{content_type}{auth_header}\r\n\r\n",
                 body.len()
             );
             stream.write_all(request.as_bytes()).await?;
@@ -789,6 +809,15 @@ fn normalized_image_identity(reference: &str) -> Option<(String, &str)> {
     Some((format!("{registry}/{path}"), digest))
 }
 
+/// Docker-normalized registry identity (`host[:port]`) for an immutable
+/// image reference. This helper is for credential-scope checks only and never
+/// implies pull authorization.
+pub(crate) fn normalized_image_registry(reference: &str) -> Option<String> {
+    let (repository, _) = normalized_image_identity(reference)?;
+    let (registry, _) = repository.split_once('/')?;
+    Some(registry.to_string())
+}
+
 fn percent_encode(input: &[u8]) -> String {
     let mut out = String::new();
     for byte in input {
@@ -849,7 +878,7 @@ mod tests {
 
         let mut docker = DockerControl::new(socket, Duration::from_millis(100));
         docker
-            .ensure_image(&reference, Duration::from_secs(1))
+            .ensure_image(&reference, Duration::from_secs(1), None)
             .await
             .unwrap();
         let request = server.await.unwrap();
@@ -885,7 +914,7 @@ mod tests {
 
         let mut docker = DockerControl::new(socket, Duration::from_millis(100));
         docker
-            .ensure_image(&reference, Duration::from_secs(1))
+            .ensure_image(&reference, Duration::from_secs(1), None)
             .await
             .unwrap();
         let requests = server.await.unwrap();
@@ -893,6 +922,41 @@ mod tests {
             "POST /images/create?fromImage={}&quiet=1 ",
             percent_encode(reference.as_bytes())
         )));
+    }
+
+    #[tokio::test]
+    async fn registry_auth_is_sent_only_on_the_brokered_pull_request() {
+        let root = tempfile::tempdir().unwrap();
+        let socket = root.path().join("docker.sock");
+        let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+        let reference = image_reference();
+        let response_reference = reference.clone();
+        let server = tokio::spawn(async move {
+            let mut requests = Vec::new();
+            for index in 0..3 {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                requests.push(read_request_head(&mut stream).await);
+                let response = match index {
+                    0 => fixed_response(404, "{}"),
+                    1 => b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n0\r\n\r\n"
+                    .to_vec(),
+                    _ => fixed_response(200, &inspect_body(&response_reference)),
+                };
+                stream.write_all(&response).await.unwrap();
+                stream.shutdown().await.unwrap();
+            }
+            requests
+        });
+
+        let mut docker = DockerControl::new(socket, Duration::from_millis(100));
+        docker
+            .ensure_image(&reference, Duration::from_secs(1), Some("dGVzdA=="))
+            .await
+            .unwrap();
+        let requests = server.await.unwrap();
+        assert!(!requests[0].contains("X-Registry-Auth"));
+        assert!(requests[1].contains("\r\nX-Registry-Auth: dGVzdA==\r\n"));
+        assert!(!requests[2].contains("X-Registry-Auth"));
     }
 
     #[tokio::test]
@@ -916,10 +980,40 @@ mod tests {
 
         let mut docker = DockerControl::new(socket, Duration::from_millis(100));
         let error = docker
-            .ensure_image(&image_reference(), Duration::from_secs(1))
+            .ensure_image(&image_reference(), Duration::from_secs(1), None)
             .await
             .unwrap_err();
         assert!(error.to_string().contains("status 500"));
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn authenticated_pull_error_redacts_registry_controlled_detail() {
+        let root = tempfile::tempdir().unwrap();
+        let socket = root.path().join("docker.sock");
+        let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+        let server = tokio::spawn(async move {
+            for index in 0..2 {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let _ = read_request_head(&mut stream).await;
+                let response = if index == 0 {
+                    fixed_response(404, "{}")
+                } else {
+                    fixed_response(500, "echoed-secret-material")
+                };
+                stream.write_all(&response).await.unwrap();
+                stream.shutdown().await.unwrap();
+            }
+        });
+
+        let mut docker = DockerControl::new(socket, Duration::from_millis(100));
+        let error = docker
+            .ensure_image(&image_reference(), Duration::from_secs(1), Some("dGVzdA=="))
+            .await
+            .unwrap_err();
+        let text = error.to_string();
+        assert!(text.contains("redacted authenticated pull error"));
+        assert!(!text.contains("echoed-secret-material"));
         server.await.unwrap();
     }
 
@@ -945,7 +1039,7 @@ mod tests {
 
         let mut docker = DockerControl::new(socket, Duration::from_millis(100));
         let error = docker
-            .ensure_image(&image_reference(), Duration::from_secs(1))
+            .ensure_image(&image_reference(), Duration::from_secs(1), None)
             .await
             .unwrap_err();
         assert!(error.to_string().contains("exact digest reference"));
