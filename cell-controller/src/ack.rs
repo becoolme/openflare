@@ -210,6 +210,12 @@ pub struct AckCapabilities {
     /// Omitted while false (rolling upgrade).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub unsafe_eval: bool,
+    /// Container-enabled DO declarations (`WorkerDesired.containers`)
+    /// render on this cell generation. Opt-in at the controller: the bit is
+    /// meaningful only after the per-tenant agent socket runtime triple is
+    /// provisioned, and absent/false makes container deploys fail closed.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub containers: bool,
     /// `observability` per-worker settings (CF `[observability]`) —
     /// collection gates + head sampling applied by the rendered
     /// `vrt-tail` collector. A pre-observability cell rejects the
