@@ -45,7 +45,8 @@ USAGE:
   of kv key get|delete <key> (--namespace-id <id> | --namespace <title|id>)
   of kv key put <key> [value] (--namespace-id <id> | --namespace <title|id>) [--path <f|->]
                                   [--expiration <unix-s>] [--expiration-ttl <s>] [--metadata <json>]
-  (all kv key commands accept [--wait-ms <n>] [--profile <name>])
+  of kv bulk put|delete [json-file|-] (--namespace-id <id> | --namespace <title|id>)
+  (all kv key/bulk commands accept [--wait-ms <n>] [--profile <name>])
   of r2 bucket list|create|delete [args] [--profile <name>]
   of r2 object list --bucket <name> [--prefix <p>] [--cursor <c>] [--limit <n>] [--delimiter <d>]
   of r2 object head <key> --bucket <name>
@@ -1556,8 +1557,11 @@ async fn cmd_kv(args: &[String]) -> Result<(), String> {
     if pos.first().is_some_and(|v| v == "key") {
         return cmd_kv_key(args, &pos).await;
     }
+    if pos.first().is_some_and(|v| v == "bulk") {
+        return cmd_kv_bulk(args, &pos).await;
+    }
     if pos.first().is_some_and(|v| v != "namespace" && v != "namespaces") {
-        return Err("usage: of kv namespace list|create|delete [args] | of kv key list|get|put|delete [args]".into());
+        return Err("usage: of kv namespace list|create|delete [args] | of kv key list|get|put|delete [args] | of kv bulk put|delete [args]".into());
     }
     let action = pos.get(1).map(String::as_str).unwrap_or("");
     let (client, cell, team) = plane_context(args).await?;
@@ -1581,7 +1585,7 @@ async fn cmd_kv(args: &[String]) -> Result<(), String> {
             let id = vrt_local::plane::resolve_named_resource(&list, "namespaces", "namespace_id", "title", wanted)?;
             print_json(&client.delete(&format!("{base}/{id}")).await?);
         }
-        _ => return Err("usage: of kv namespace list|create|delete [args] | of kv key list|get|put|delete [args]".into()),
+        _ => return Err("usage: of kv namespace list|create|delete [args] | of kv key list|get|put|delete [args] | of kv bulk put|delete [args]".into()),
     }
     Ok(())
 }
@@ -1629,6 +1633,11 @@ async fn kv_namespace_id(
     }
 }
 
+/// Current plane admin API JSON request cap (`MAX_JSON` in the plane).
+/// Some cell-side budgets are intentionally larger, but requests above this
+/// serialized size cannot cross the existing plane ingress boundary.
+const PLANE_JSON_BODY_MAX_BYTES: usize = 1024 * 1024;
+
 /// Submit one resource-scoped op and use the plane's bounded unified op
 /// lookup to wait for a terminal cell result. The op is asynchronous: a
 /// timeout means the outcome is unknown, not that a write was rolled back,
@@ -1642,10 +1651,19 @@ async fn scoped_cell_op(
     wait_ms: u64,
     label: &str,
 ) -> Result<serde_json::Value, String> {
+    let body = serde_json::json!({"kind": kind, "payload": payload});
+    let body_len = serde_json::to_vec(&body)
+        .map_err(|e| format!("serialize {label} {kind} op request: {e}"))?
+        .len();
+    if body_len > PLANE_JSON_BODY_MAX_BYTES {
+        return Err(format!(
+            "{label} {kind} op request is {body_len} bytes; plane JSON body limit is {PLANE_JSON_BODY_MAX_BYTES} bytes"
+        ));
+    }
     let submitted = client
         .post(
             &format!("/api/v1/cells/{cell}/{scope_path}/ops"),
-            serde_json::json!({"kind": kind, "payload": payload}),
+            body,
         )
         .await?;
     let op_id = submitted
@@ -1807,6 +1825,165 @@ fn validate_kv_key_arity(action: &str, len: usize) -> Result<(), String> {
     } else {
         Err("usage: of kv key list|get|put|delete [args]".into())
     }
+}
+
+fn kv_bulk_input(pos: &[String]) -> Result<String, String> {
+    if !(2..=3).contains(&pos.len()) {
+        return Err("usage: of kv bulk put|delete [json-file|-] [namespace args]".into());
+    }
+    let raw = match pos.get(2).map(String::as_str) {
+        None | Some("-") => {
+            let mut raw = String::new();
+            std::io::stdin()
+                .read_to_string(&mut raw)
+                .map_err(|e| format!("read kv bulk JSON from stdin: {e}"))?;
+            raw
+        }
+        Some(path) => std::fs::read_to_string(path)
+            .map_err(|e| format!("read kv bulk JSON file '{path}': {e}"))?,
+    };
+    if raw.is_empty() {
+        return Err("kv bulk input must be a non-empty JSON array".into());
+    }
+    Ok(raw)
+}
+
+fn kv_bulk_json_array(raw: &str, action: &str) -> Result<Vec<serde_json::Value>, String> {
+    let parsed: serde_json::Value = serde_json::from_str(raw)
+        .map_err(|e| format!("kv bulk {action} input must be a JSON array: {e}"))?;
+    let values = parsed
+        .as_array()
+        .ok_or_else(|| format!("kv bulk {action} input must be a JSON array"))?
+        .clone();
+    if values.is_empty() || values.len() > 1000 {
+        return Err(format!("kv bulk {action} accepts 1-1000 entries"));
+    }
+    Ok(values)
+}
+
+fn validate_kv_entry_options(
+    entry: &serde_json::Map<String, serde_json::Value>,
+    index: usize,
+) -> Result<(), String> {
+    let expiration = entry.get("expiration");
+    let ttl = entry.get("expirationTtl");
+    if expiration.is_some() && ttl.is_some() {
+        return Err(format!("entries[{index}] uses both expiration and expirationTtl"));
+    }
+    if let Some(v) = expiration {
+        let at = v.as_u64().ok_or_else(|| format!("entries[{index}].expiration must be an integer"))?;
+        if at > 9_007_199_254_740_991 {
+            return Err(format!("entries[{index}].expiration must be a JSON safe integer"));
+        }
+        let minimum = chrono::Utc::now().timestamp().max(0) as u64 + 60;
+        if at < minimum {
+            return Err(format!("entries[{index}].expiration must be at least 60 seconds in the future"));
+        }
+    }
+    if let Some(v) = ttl {
+        let ttl = v.as_u64().ok_or_else(|| format!("entries[{index}].expirationTtl must be an integer"))?;
+        if ttl > 9_007_199_254_740_991 {
+            return Err(format!("entries[{index}].expirationTtl must be a JSON safe integer"));
+        }
+        if ttl < 60 {
+            return Err(format!("entries[{index}].expirationTtl must be at least 60 seconds"));
+        }
+    }
+    if let Some(metadata) = entry.get("metadata") {
+        if !metadata.is_object() {
+            return Err(format!("entries[{index}].metadata must be a JSON object"));
+        }
+        if serde_json::to_vec(metadata).map_err(|e| e.to_string())?.len() > 1024 {
+            return Err(format!("entries[{index}].metadata must be at most 1024 bytes"));
+        }
+    }
+    Ok(())
+}
+
+fn kv_bulk_put_payload(raw: &str) -> Result<serde_json::Value, String> {
+    let values = kv_bulk_json_array(raw, "put")?;
+    let mut entries = Vec::with_capacity(values.len());
+    let mut seen = std::collections::BTreeSet::new();
+    let mut total = 0usize;
+    for (index, value) in values.into_iter().enumerate() {
+        let object = value
+            .as_object()
+            .ok_or_else(|| format!("entries[{index}] must be an object"))?;
+        for key in object.keys() {
+            if !matches!(key.as_str(), "key" | "value" | "expiration" | "expirationTtl" | "metadata") {
+                return Err(format!("entries[{index}] has unknown field '{key}'"));
+            }
+        }
+        let key = object
+            .get("key")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| format!("entries[{index}].key must be a string"))?;
+        validate_kv_key(key).map_err(|e| format!("entries[{index}]: {e}"))?;
+        if !seen.insert(key.to_string()) {
+            return Err(format!("duplicate kv bulk key '{key}'"));
+        }
+        let value = object
+            .get("value")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| format!("entries[{index}].value must be a string"))?;
+        if value.len() > 1024 * 1024 {
+            return Err(format!("entries[{index}].value must be at most 1 MiB"));
+        }
+        total += value.len();
+        if total > 8 * 1024 * 1024 {
+            return Err("kv bulk put aggregate values must be at most 8 MiB".into());
+        }
+        validate_kv_entry_options(object, index)?;
+        entries.push(serde_json::Value::Object(object.clone()));
+    }
+    Ok(serde_json::json!({"entries": entries}))
+}
+
+fn kv_bulk_delete_payload(raw: &str) -> Result<serde_json::Value, String> {
+    let values = kv_bulk_json_array(raw, "delete")?;
+    let mut keys = Vec::with_capacity(values.len());
+    let mut seen = std::collections::BTreeSet::new();
+    for (index, value) in values.into_iter().enumerate() {
+        let key = if let Some(key) = value.as_str() {
+            key
+        } else if let Some(object) = value.as_object() {
+            if object.len() != 1 {
+                return Err(format!("entries[{index}] object may only contain key"));
+            }
+            object
+                .get("key")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| format!("entries[{index}].key must be a string"))?
+        } else {
+            return Err(format!("entries[{index}] must be a key string or object with key"));
+        };
+        validate_kv_key(key).map_err(|e| format!("entries[{index}]: {e}"))?;
+        if !seen.insert(key.to_string()) {
+            return Err(format!("duplicate kv bulk key '{key}'"));
+        }
+        keys.push(serde_json::json!(key));
+    }
+    Ok(serde_json::json!({"keys": keys}))
+}
+
+async fn cmd_kv_bulk(args: &[String], pos: &[String]) -> Result<(), String> {
+    let action = pos.get(1).map(String::as_str).unwrap_or("");
+    if !matches!(action, "put" | "delete" | "rm") {
+        return Err("usage: of kv bulk put|delete [json-file|-] [namespace args]".into());
+    }
+    let raw = kv_bulk_input(pos)?;
+    let payload = if action == "put" {
+        kv_bulk_put_payload(&raw)?
+    } else {
+        kv_bulk_delete_payload(&raw)?
+    };
+    let (client, cell, team) = plane_context(args).await?;
+    let base = format!("/api/v1/cells/{cell}/kv/namespaces");
+    let namespace_id = kv_namespace_id(args, &client, &base, &team).await?;
+    let wait_ms = cell_op_wait_ms(args)?;
+    let kind = if action == "put" { "KV_BULK_PUT" } else { "KV_BULK_DELETE" };
+    print_json(&kv_cell_op(&client, &cell, &namespace_id, kind, payload, wait_ms).await?);
+    Ok(())
 }
 
 async fn cmd_kv_key(args: &[String], pos: &[String]) -> Result<(), String> {
