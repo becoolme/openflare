@@ -617,7 +617,7 @@ try {
   writeFileSync(join(tmp, 'assetsw', 'main.js'), 'export default { async fetch() { return new Response("worker") } }\n')
   writeFileSync(join(tmp, 'assetsw', 'public', 'index.html'), '<h1>asset</h1>\n')
   writeFileSync(join(tmp, 'assetsw', 'public', 'app.js'), 'console.log("asset")\n')
-  writeFileSync(join(tmp, 'assetsw', 'vrt.toml'), 'name="assets-worker"\nmainModule="main.js"\ncompatibilityDate="2024-09-25"\n\n[assets]\ndir="public"\nbinding="ASSETS"\nassetsFirst=true\nrunWorkerFirst=["/api/*","!/assets/*"]\nhtmlHandling="none"\nnotFoundHandling="404-page"\n')
+  writeFileSync(join(tmp, 'assetsw', 'vrt.toml'), 'name="assets-worker"\nmainModule="main.js"\ncompatibilityDate="2024-09-25"\n\n[assets]\ndir="public"\nbinding="ASSETS"\nassetsFirst=true\nbasePath="/blog/"\nrunWorkerFirst=["/api/*","!/assets/*"]\nhtmlHandling="none"\nnotFoundHandling="404-page"\n')
   mkdirSync(join(tmp, 'typedvars'))
   writeFileSync(join(tmp, 'typedvars', 'main.js'), 'export default {}\n')
   writeFileSync(join(tmp, 'typedvars', 'wrangler.json'), JSON.stringify({
@@ -1031,6 +1031,7 @@ try {
   assert.equal(assetsBinding.resourceId, assetsDeploy.assetManifest)
   assert.equal(assetsBody.assetsRouting, 'ASSETS_FIRST')
   assert.deepEqual(assetsBody.assetsRunWorkerFirst, ['/api/*', '!/assets/*'])
+  assert.equal(assetsBody.assetsBasePath, '/blog/')
   assert.equal(assetManifests.has(assetsDeploy.assetManifest), true)
   const uploadedManifest = JSON.parse(assetManifests.get(assetsDeploy.assetManifest).toString('utf8'))
   assert.deepEqual(uploadedManifest.files.map((x) => x.path), ['/app.js', '/index.html'])
@@ -1038,11 +1039,6 @@ try {
     assert.equal(assetObjects.has(file.sha256), true)
     assert.equal(assetObjects.get(file.sha256).length, file.size)
   }
-  mkdirSync(join(tmp, 'qc-bad', 'public'), { recursive: true })
-  writeFileSync(join(tmp, 'qc-bad', 'public', 'index.html'), 'bad base\n')
-  writeFileSync(join(tmp, 'qc-bad', 'vrt.toml'), 'name="qc-bad-worker"\nmainModule="main.js"\ncompatibilityDate="2024-09-25"\n\n[assets]\ndir="public"\nbasePath="/blog/"\n')
-  assert.match(await runErr(['deploy', '--profile', 'e2e', join(tmp, 'qc-bad')]), /assets.basePath/)
-  assert.equal(workers.has('e2e:qc-bad-worker'), false)
   assert.equal(JSON.parse(await run(['delete', '--profile', 'e2e', '--worker', 'assets-worker'])).deleted, true)
   assert.equal(JSON.parse(await run(['delete', '--profile', 'e2e', '--worker', 'qc-worker'])).deleted, true)
   assert.equal(JSON.parse(await run(['delete', '--profile', 'e2e', '--worker', 'tail-target'])).deleted, true)

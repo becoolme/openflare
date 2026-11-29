@@ -99,11 +99,13 @@ decodes it as `..`).
 `runWorkerFirst = true` maps to worker-first invocation ahead of assets;
 rule lists are validated with the same limits as the standalone snapshot and
 passed through. `runWorkerFirst = false` is the default assets-first behavior.
-`basePath` other than the default `/` is not representable in the current
-plane version schema, so control-plane deploy rejects it rather than changing
-routing silently. Precomputed `[bindings].assets` manifest digests are also
-rejected: the CLI cannot prove that the referenced manifest and objects exist
-in the plane asset store.
+`basePath` is normalized by the CLI to canonical `/` or `/seg/…/` form and
+carried as the version-scoped `assetsBasePath`; the default `/` is omitted
+from the wire for compatibility with older planes. Because the mount is
+router behavior, a non-root `basePath` requires `assetsFirst = true` on
+control-plane deploy. Precomputed
+`[bindings].assets` manifest digests are rejected: the CLI cannot prove that
+the referenced manifest and objects exist in the plane asset store.
 
 Asset writes are ordered objects → manifest → version. If a later step fails,
 earlier content-addressed rows may remain temporarily; the plane retention
