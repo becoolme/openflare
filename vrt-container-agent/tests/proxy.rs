@@ -1,3 +1,4 @@
+use std::collections::BTreeSet;
 use std::future::pending;
 use std::io;
 use std::os::unix::fs::PermissionsExt;
@@ -10,7 +11,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
-use vrt_container_agent::{proxy_connection, serve, AgentConfig, AgentError};
+use vrt_container_agent::{proxy_connection, serve, AgentConfig, AgentError, PolicyConfig};
 
 struct Harness {
     _dir: TempDir,
@@ -22,16 +23,21 @@ struct Harness {
 
 impl Harness {
     async fn start(max_connections: usize) -> Self {
+        Self::start_with_policy(max_connections, None).await
+    }
+
+    async fn start_with_policy(max_connections: usize, policy: Option<PolicyConfig>) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let listen_path = dir.path().join("agent.sock");
         let upstream_path = dir.path().join("docker.sock");
         let upstream_listener = Arc::new(UnixListener::bind(&upstream_path).unwrap());
-        Self::start_with_paths(
+        Self::start_with_paths_policy(
             dir,
             listen_path,
             upstream_path,
             upstream_listener,
             max_connections,
+            policy,
         )
         .await
     }
@@ -43,9 +49,29 @@ impl Harness {
         upstream_listener: Arc<UnixListener>,
         max_connections: usize,
     ) -> Self {
+        Self::start_with_paths_policy(
+            dir,
+            listen_path,
+            upstream_path,
+            upstream_listener,
+            max_connections,
+            None,
+        )
+        .await
+    }
+
+    async fn start_with_paths_policy(
+        dir: TempDir,
+        listen_path: PathBuf,
+        upstream_path: PathBuf,
+        upstream_listener: Arc<UnixListener>,
+        max_connections: usize,
+        policy: Option<PolicyConfig>,
+    ) -> Self {
         let (shutdown, shutdown_rx) = oneshot::channel();
         let mut config = AgentConfig::new(listen_path.clone(), upstream_path);
         config.max_connections = max_connections;
+        config.policy = policy;
         let server = tokio::spawn(async move {
             serve(config, async move {
                 let _ = shutdown_rx.await;
@@ -293,4 +319,172 @@ fn config_validation_fails_closed() {
         zero_connections.validate(),
         Err(AgentError::InvalidConfig(_))
     ));
+}
+
+fn test_policy() -> PolicyConfig {
+    let mut digests = BTreeSet::new();
+    digests.insert(format!("sha256:{}", "a".repeat(64)));
+    PolicyConfig::new(
+        "runsc".to_string(),
+        digests,
+        1_000_000_000,
+        256 * 1024 * 1024,
+    )
+}
+
+fn fixed_create_request(body: &str) -> Vec<u8> {
+    format!(
+        "POST /containers/create?name=app HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+        body.len(),
+        body
+    )
+    .into_bytes()
+}
+
+async fn read_upstream_request(stream: &mut UnixStream) -> Vec<u8> {
+    let mut data = Vec::new();
+    let mut byte = [0u8; 1];
+    while !data.windows(4).any(|window| window == b"\r\n\r\n") {
+        stream.read_exact(&mut byte).await.unwrap();
+        data.push(byte[0]);
+    }
+    let (header_len, content_length) = {
+        let text = String::from_utf8_lossy(&data);
+        let content_length = text
+            .split("\r\n")
+            .find_map(|line| {
+                let (name, value) = line.split_once(':')?;
+                name.eq_ignore_ascii_case("content-length")
+                    .then(|| value.trim().parse::<usize>().unwrap())
+            })
+            .unwrap();
+        (text.len(), content_length)
+    };
+    while data.len() < header_len + content_length {
+        stream.read_exact(&mut byte).await.unwrap();
+        data.push(byte[0]);
+    }
+    data
+}
+
+#[tokio::test]
+async fn policy_rewrites_chunked_create_and_preserves_response() {
+    let harness = Harness::start_with_policy(8, Some(test_policy())).await;
+    let body = format!(
+        "{{\"Image\":\"registry.example/app@sha256:{}\",\"HostConfig\":{{\"NetworkMode\":\"container:app-proxy\",\"NanoCpus\":0,\"Memory\":0}}}}",
+        "a".repeat(64)
+    );
+    let request = format!(
+        "POST /containers/create?name=app HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n{:x}\r\n{}\r\n0\r\n\r\n",
+        body.len(),
+        body
+    );
+    let response =
+        b"HTTP/1.1 201 Created\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{}";
+
+    let upstream_listener = harness.upstream_listener.clone();
+    let upstream_task = tokio::spawn(async move {
+        let (mut upstream, _) = upstream_listener.accept().await.unwrap();
+        let wire = read_upstream_request(&mut upstream).await;
+        let wire_text = String::from_utf8_lossy(&wire);
+        assert!(!wire_text.contains("Transfer-Encoding"));
+        assert!(wire_text.contains("Content-Length"));
+        let json_start = wire
+            .windows(4)
+            .position(|window| window == b"\r\n\r\n")
+            .unwrap()
+            + 4;
+        let json: serde_json::Value = serde_json::from_slice(&wire[json_start..]).unwrap();
+        assert_eq!(json["HostConfig"]["Runtime"], "runsc");
+        assert_eq!(json["HostConfig"]["NanoCpus"], 1_000_000_000u64);
+        assert_eq!(json["HostConfig"]["Memory"], 256 * 1024 * 1024u64);
+        upstream.write_all(response).await.unwrap();
+    });
+
+    let mut client = UnixStream::connect(&harness.listen_path).await.unwrap();
+    client.write_all(request.as_bytes()).await.unwrap();
+    let mut got_response = vec![0u8; response.len()];
+    client.read_exact(&mut got_response).await.unwrap();
+    assert_eq!(got_response, response);
+    drop(client);
+    upstream_task.await.unwrap();
+    harness.stop().await;
+}
+
+#[tokio::test]
+async fn policy_rejects_privileged_digest_mismatch_and_overlimit_create() {
+    let harness = Harness::start_with_policy(8, Some(test_policy())).await;
+    let allowed = format!(
+        "{{\"Image\":\"registry.example/app@sha256:{}\",\"HostConfig\":{{\"Privileged\":true}}}}",
+        "a".repeat(64)
+    );
+    let wrong_digest = format!(
+        "{{\"Image\":\"registry.example/app@sha256:{}\",\"HostConfig\":{{}}}}",
+        "b".repeat(64)
+    );
+    let overlimit = format!(
+        "{{\"Image\":\"registry.example/app@sha256:{}\",\"HostConfig\":{{\"Memory\":{}}}}}",
+        "a".repeat(64),
+        512 * 1024 * 1024u64
+    );
+
+    for (body, expected) in [
+        (allowed, "privileged containers are forbidden"),
+        (wrong_digest, "not in the agent allowlist"),
+        (overlimit, "exceeds the agent resource clamp"),
+    ] {
+        let mut client = UnixStream::connect(&harness.listen_path).await.unwrap();
+        client
+            .write_all(&fixed_create_request(&body))
+            .await
+            .unwrap();
+        let mut response = Vec::new();
+        client.read_to_end(&mut response).await.unwrap();
+        let response = String::from_utf8_lossy(&response);
+        assert!(response.starts_with("HTTP/1.1 403 Forbidden"), "{response}");
+        assert!(response.contains(expected), "{response}");
+    }
+    harness.stop().await;
+}
+
+#[tokio::test]
+async fn policy_rejects_case_confusion_and_dangerous_hostconfig_shapes() {
+    let harness = Harness::start_with_policy(8, Some(test_policy())).await;
+    let image = format!("registry.example/app@sha256:{}", "a".repeat(64));
+    let cases = [
+        (
+            format!("{{\"Image\":\"{image}\",\"HostConfig\":{{\"privileged\":false,\"Privileged\":true}}}}"),
+            "duplicate JSON object keys",
+        ),
+        (
+            format!("{{\"Image\":\"{image}\",\"HostConfig\":{{\"PidMode\":\"host\"}}}}"),
+            "host or shared namespace field",
+        ),
+        (
+            format!("{{\"Image\":\"{image}\",\"HostConfig\":{{\"CapAdd\":[\"SYS_ADMIN\"]}}}}"),
+            "tenant-controlled CapAdd",
+        ),
+        (
+            format!("{{\"Image\":\"{image}\",\"HostConfig\":{{\"Binds\":[\"/etc:/host:ro\"]}}}}"),
+            "host path bind mounts",
+        ),
+        (
+            format!("{{\"Image\":\"{image}\",\"HostConfig\":{{\"NetworkMode\":\"container:victim-proxy\"}}}}"),
+            "paired workerd sidecar",
+        ),
+    ];
+
+    for (body, expected) in cases {
+        let mut client = UnixStream::connect(&harness.listen_path).await.unwrap();
+        client
+            .write_all(&fixed_create_request(&body))
+            .await
+            .unwrap();
+        let mut response = Vec::new();
+        client.read_to_end(&mut response).await.unwrap();
+        let response = String::from_utf8_lossy(&response);
+        assert!(response.starts_with("HTTP/1.1 403 Forbidden"), "{response}");
+        assert!(response.contains(expected), "{response}");
+    }
+    harness.stop().await;
 }
