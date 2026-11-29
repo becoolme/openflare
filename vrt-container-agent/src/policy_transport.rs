@@ -385,6 +385,13 @@ fn monitor_wait_name(path: &str) -> Option<String> {
         return None;
     }
     let decoded = percent_decode_once(segments[1]);
+    // Ownership must be the exact workerd canonical object identity. Even when
+    // percent-decoding happens to produce a valid name (`%61pp` -> `app`), the
+    // encoded spelling is an alias workerd does not use for these canonical
+    // characters and must not create a second ownership authority.
+    if decoded != segments[1] {
+        return None;
+    }
     valid_activity_base(&decoded).then_some(decoded)
 }
 
@@ -497,6 +504,7 @@ mod tests {
         assert_eq!(monitor_wait_name("/containers/app/wait?condition=removed"), None);
         assert_eq!(monitor_wait_name("/containers/app-proxy/wait"), None);
         assert_eq!(monitor_wait_name("/containers/bad%2Fname/wait"), None);
+        assert_eq!(monitor_wait_name("/containers/%61pp/wait"), None);
         assert_eq!(monitor_wait_name("/containers/app"), None);
     }
 

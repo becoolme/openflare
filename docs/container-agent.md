@@ -1,6 +1,6 @@
 # Container agent Docker API surface inventory
 
-Status: M1 complete locally; M2.2 render protocol and the vrt-host descriptor/secret writer are implemented. User-facing wrangler deploys, supervisor deployment, truthful activity reporting, and end-to-end validation remain pending.
+Status: M1 complete locally; M2 render, signed version wiring, per-tenant provisioning, standalone strict deploys, and digest-pinned end-to-end validation are implemented. Production runsc/network isolation, image build/pinning supply chain, S3 lease projection, sizing/quotas/metering, and control-plane rollout remain pending.
 
 Source of truth: the pinned workerd fork `vrt-20261125-31ed629`
 (upstream workerd `1.20261123.1` plus the fork's vrt patches), especially
