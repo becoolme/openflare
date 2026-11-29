@@ -103,9 +103,11 @@ USAGE:
   of worker-id --root <dir> <name|workerId>      (print workerId, one line)
   of do-key    --root <dir> <name|workerId> <className>  (print class uniqueKey)
   of workflows --root <dir> <name|workerId>      (print declared workflows JSON)
+  of workflows list|upsert|delete [args] [--profile <name>]            (control plane)
   of wfop --root <dir> --worker <name|id> --workflow <name> --op <create|get|action|delete|sendEvent>
             [--instance <id>] [--action <pause|resume|restart|terminate>]
             [--params <json>] [--event-type <t>] [--payload <json>] [--tenant <id>]
+  of wfop [--profile <p>] --worker <name> --workflow <name> --op <create|get|action|delete|sendEvent>  (control plane)
 ";
 
 #[tokio::main]
@@ -469,6 +471,10 @@ async fn run(args: Vec<String>) -> Result<(), String> {
             Ok(())
         }
         "workflows" => {
+            let action = args.get(1).map(String::as_str).unwrap_or("");
+            if matches!(action, "list" | "ls" | "upsert" | "create" | "delete" | "rm") {
+                return cmd_workflows_plane(&args[1..]).await;
+            }
             let root = root_of(&args[1..])?;
             let pos = positional(&args[1..]);
             let worker = pos
@@ -482,7 +488,13 @@ async fn run(args: Vec<String>) -> Result<(), String> {
             );
             Ok(())
         }
-        "wfop" => cmd_wfop(&args[1..]),
+        "wfop" => {
+            if arg(&args[1..], "--root").is_some() {
+                cmd_wfop(&args[1..])
+            } else {
+                cmd_wfop_plane(&args[1..]).await
+            }
+        }
         "renew" => {
             let root = root_of(&args[1..])?;
             let r = direct(&root, |l| l.renew())?;
@@ -653,6 +665,112 @@ fn cmd_queue_metrics(root: &Path, queue_id: &str) -> Result<(), String> {
         ));
     }
     println!("{body}");
+    Ok(())
+}
+
+async fn cmd_wfop_plane(args: &[String]) -> Result<(), String> {
+    let worker = arg(args, "--worker").ok_or("--worker required")?;
+    valid_plane_id("worker name", worker)?;
+    let workflow = arg(args, "--workflow").ok_or("--workflow required")?;
+    if !vrt_local::plane::valid_plane_workflow_name(workflow) {
+        return Err("workflow name must match [A-Za-z0-9_-]{1,64}".into());
+    }
+    let op = arg(args, "--op").ok_or("--op required")?;
+    let kind = match op {
+        "create" => "WF_CREATE",
+        "get" => "WF_GET",
+        "action" => "WF_ACTION",
+        "delete" => "WF_DELETE",
+        "sendEvent" => "WF_EVENT",
+        _ => return Err("--op must be create|get|action|delete|sendEvent".into()),
+    };
+    let instance = arg(args, "--instance");
+    if let Some(id) = instance {
+        if id.is_empty() || id.len() > 256 {
+            return Err("--instance must be 1-256 characters".into());
+        }
+    }
+    let action = arg(args, "--action");
+    if let Some(value) = action {
+        if !matches!(value, "pause" | "resume" | "restart" | "terminate") {
+            return Err("--action must be pause|resume|restart|terminate".into());
+        }
+    }
+    let event_type = arg(args, "--event-type");
+    if let Some(value) = event_type {
+        if value.is_empty() || value.len() > 128 {
+            return Err("--event-type must be 1-128 characters".into());
+        }
+    }
+    let has_params = arg(args, "--params").is_some();
+    let has_payload = arg(args, "--payload").is_some();
+    match op {
+        "create" => {
+            if action.is_some() || event_type.is_some() || has_payload {
+                return Err("create accepts only optional --instance and --params".into());
+            }
+        }
+        "get" | "delete" => {
+            if instance.is_none() {
+                return Err(format!("{op} requires --instance <id>"));
+            }
+            if action.is_some() || event_type.is_some() || has_params || has_payload {
+                return Err(format!("{op} accepts only --instance"));
+            }
+        }
+        "action" => {
+            if instance.is_none() || action.is_none() {
+                return Err("action requires --instance <id> and --action <pause|resume|restart|terminate>".into());
+            }
+            if event_type.is_some() || has_params || has_payload {
+                return Err("action accepts only --instance and --action".into());
+            }
+        }
+        "sendEvent" => {
+            if instance.is_none() || event_type.is_none() {
+                return Err("sendEvent requires --instance <id> and --event-type <type>".into());
+            }
+            if action.is_some() || has_params {
+                return Err("sendEvent accepts only --instance, --event-type and --payload".into());
+            }
+        }
+        _ => unreachable!("validated workflow op"),
+    }
+
+    let mut body = serde_json::json!({ "kind": kind });
+    if let Some(id) = instance {
+        body["instanceId"] = serde_json::json!(id);
+    }
+    if let Some(value) = action {
+        body["action"] = serde_json::json!(value);
+    }
+    if let Some(value) = event_type {
+        body["eventType"] = serde_json::json!(value);
+    }
+    if let Some(raw) = arg(args, "--params") {
+        body["params"] = serde_json::from_str(raw).map_err(|e| format!("--params json: {e}"))?;
+    }
+    if let Some(raw) = arg(args, "--payload") {
+        body["payload"] = serde_json::from_str(raw).map_err(|e| format!("--payload json: {e}"))?;
+    }
+
+    let (client, cell, team) = plane_context(args).await?;
+    let worker_segment = vrt_local::plane::id_segment(worker)?;
+    let workflow_segment = vrt_local::plane::id_segment(workflow)?;
+    let submitted = client
+        .post(
+            &format!(
+                "/api/v1/cells/{cell}/teams/{team}/workers/{worker_segment}/workflows/{workflow_segment}/ops"
+            ),
+            body,
+        )
+        .await?;
+    let op_id = submitted
+        .get("opId")
+        .and_then(|v| v.as_str())
+        .ok_or("plane response has no op id")?;
+    let wait_ms = cell_op_wait_ms(args)?;
+    print_json(&wait_plane_op(&client, &cell, op_id, wait_ms, "workflows", kind).await?);
     Ok(())
 }
 
@@ -2905,6 +3023,71 @@ async fn cmd_secrets_store(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+async fn cmd_workflows_plane(args: &[String]) -> Result<(), String> {
+    let pos = positional(args);
+    let action = pos.first().map(String::as_str).unwrap_or("");
+    let arity_ok = match action {
+        "list" | "ls" => pos.len() == 1,
+        "upsert" | "create" | "delete" | "rm" => pos.len() == 2,
+        _ => false,
+    };
+    if !arity_ok {
+        return Err("usage: of workflows list --worker <worker>|upsert <workflow> --worker <worker> --class-name <class> --binding <env>|delete <workflow> --worker <worker> [--profile <name>]".into());
+    }
+    let worker = arg(args, "--worker").ok_or("of workflows requires --worker <name>")?;
+    valid_plane_id("worker name", worker)?;
+    let (client, cell, team) = plane_context(args).await?;
+    let worker_segment = vrt_local::plane::id_segment(worker)?;
+    let base = format!("/api/v1/cells/{cell}/teams/{team}/workers/{worker_segment}/workflows");
+    match action {
+        "list" | "ls" => print_json(&client.get(&base).await?),
+        "upsert" | "create" => {
+            let workflow = pos.get(1).expect("arity checked");
+            if !vrt_local::plane::valid_plane_workflow_name(workflow) {
+                return Err("workflow name must match [A-Za-z0-9_-]{1,64}".into());
+            }
+            let class_name = arg(args, "--class-name").ok_or("workflow upsert requires --class-name <class>")?;
+            vrt_local::plane::validate_binding_name(class_name)?;
+            let binding = arg(args, "--binding").ok_or("workflow upsert requires --binding <env>")?;
+            vrt_local::plane::validate_binding_name(binding)?;
+            let limits_steps = num_flag::<u32>(args, "--limits-steps")?;
+            if let Some(steps) = limits_steps {
+                if !(1..=100_000).contains(&steps) {
+                    return Err("--limits-steps must be within 1..=100000".into());
+                }
+            }
+            let script_name = arg(args, "--script-name");
+            if let Some(script) = script_name {
+                valid_plane_id("scriptName worker", script)?;
+            }
+            let mut body = serde_json::json!({
+                "name": workflow,
+                "className": class_name,
+                "binding": binding,
+            });
+            if let Some(steps) = limits_steps {
+                body["limitsSteps"] = serde_json::json!(steps);
+            }
+            if let Some(script) = script_name {
+                if script != worker {
+                    body["scriptName"] = serde_json::json!(script);
+                }
+            }
+            print_json(&client.post(&base, body).await?);
+        }
+        "delete" | "rm" => {
+            let workflow = pos.get(1).expect("arity checked");
+            if !vrt_local::plane::valid_plane_workflow_name(workflow) {
+                return Err("workflow name must match [A-Za-z0-9_-]{1,64}".into());
+            }
+            let segment = vrt_local::plane::id_segment(workflow)?;
+            print_json(&client.delete(&format!("{base}/{segment}")).await?);
+        }
+        _ => unreachable!("workflow arity validation rejects unknown actions"),
+    }
+    Ok(())
+}
+
 fn valid_vectorize_index_name(name: &str) -> bool {
     !name.is_empty()
         && name.len() <= 64
@@ -3224,7 +3407,6 @@ async fn cmd_deploy_plane(
         ("hostnames", "custom hostnames"),
         ("durableObjectBindings", "durable object bindings"),
         ("durableObjectMigrations", "durable object migrations"),
-        ("workflows", "workflows"),
     ] {
         if meta.get(field).is_some_and(vrt_local::plane::non_empty_config) {
             return Err(format!(
@@ -3266,6 +3448,30 @@ async fn cmd_deploy_plane(
         modules.push(serde_json::json!({"name": path, "type": ty, "text": text}));
     }
     modules.sort_by(|a, b| a["name"].as_str().cmp(&b["name"].as_str()));
+    let workflow_declarations = vrt_local::plane::plane_workflow_declarations(
+        meta.get("workflows"),
+    )?;
+    if !workflow_declarations.is_empty() {
+        let esm_sources = modules
+            .iter()
+            .filter(|module| module.get("type").and_then(|v| v.as_str()) == Some("esModule"))
+            .filter_map(|module| module.get("text").and_then(|v| v.as_str()))
+            .collect::<Vec<_>>()
+            .join("\n");
+        for declaration in &workflow_declarations {
+            if declaration
+                .script_name
+                .as_deref()
+                .is_none_or(|script| script == name)
+            {
+                vrt_local::worker_pkg::validate_workflow_entrypoint_class(
+                    &esm_sources,
+                    &declaration.class_name,
+                )
+                .map_err(|e| format!("workflow '{}': {e}", declaration.name))?;
+            }
+        }
+    }
 
     let mut vars = serde_json::Map::new();
     let typed_vars = meta.get("jsonVars").and_then(|v| v.as_object());
@@ -3365,8 +3571,8 @@ async fn cmd_deploy_plane(
             "resourceId": pending.manifest_digest,
         }));
     }
+    let mut env_names = std::collections::BTreeSet::new();
     {
-        let mut env_names = std::collections::BTreeSet::new();
         for key in vars.keys() {
             env_names.insert(key.clone());
         }
@@ -3385,6 +3591,14 @@ async fn cmd_deploy_plane(
                 .ok_or("internal error: binding without name")?;
             if !env_names.insert(name.to_string()) {
                 return Err(format!("binding name '{name}' conflicts with another env binding"));
+            }
+        }
+        for workflow in &workflow_declarations {
+            if !env_names.insert(workflow.binding.clone()) {
+                return Err(format!(
+                    "workflow binding '{}' conflicts with another env binding",
+                    workflow.binding
+                ));
             }
         }
     }
@@ -3460,6 +3674,34 @@ async fn cmd_deploy_plane(
                         .into(),
                 );
             }
+            // Workflow declarations are mutable plane rows outside the
+            // version body. Check rows that will survive this deploy
+            // before any mutation so a stale declaration cannot fail
+            // activation after assets/secrets were already changed.
+            let declared_workflows: std::collections::BTreeSet<&str> = workflow_declarations
+                .iter()
+                .map(|workflow| workflow.name.as_str())
+                .collect();
+            let existing_workflows = client
+                .get(&format!(
+                    "/api/v1/cells/{cell}/teams/{team}/workers/{name}/workflows"
+                ))
+                .await?;
+            if let Some(rows) = existing_workflows.get("workflows").and_then(|v| v.as_array()) {
+                for row in rows {
+                    let row_name = row.get("name").and_then(|v| v.as_str()).unwrap_or("");
+                    if declared_workflows.contains(row_name) {
+                        continue;
+                    }
+                    if let Some(binding) = row.get("binding").and_then(|v| v.as_str()) {
+                        if env_names.contains(binding) {
+                            return Err(format!(
+                                "existing workflow declaration '{row_name}' uses binding '{binding}', which conflicts with the new version env bindings; remove it with `of workflows delete` or change the config before deploying"
+                            ));
+                        }
+                    }
+                }
+            }
         }
         Err(err) if err.contains("HTTP 404") => {}
         Err(err) => return Err(err),
@@ -3523,6 +3765,36 @@ async fn cmd_deploy_plane(
             ));
         }
     }
+    let mut script_targets = std::collections::BTreeSet::new();
+    for declaration in &workflow_declarations {
+        if let Some(script) = &declaration.script_name {
+            if script != &name {
+                script_targets.insert(script.as_str());
+            }
+        }
+    }
+    for target in script_targets {
+        let target_detail = client
+            .get(&format!("/api/v1/cells/{cell}/teams/{team}/workers/{target}"))
+            .await
+            .map_err(|e| {
+                format!("workflow scriptName worker '{target}' is not an active control-plane worker: {e}")
+            })?;
+        let active = target_detail
+            .get("worker")
+            .is_some_and(|worker| {
+                worker.get("status").and_then(|v| v.as_str()) == Some("ACTIVE")
+                    && worker
+                        .get("activeVersionId")
+                        .and_then(|v| v.as_str())
+                        .is_some()
+            });
+        if !active {
+            return Err(format!(
+                "workflow scriptName worker '{target}' must be an ACTIVE control-plane worker with an active version before it can define a workflow"
+            ));
+        }
+    }
     client
         .post(
             &format!("/api/v1/cells/{cell}/workers"),
@@ -3534,6 +3806,14 @@ async fn cmd_deploy_plane(
             }),
         )
         .await?;
+    let workflows_synced = vrt_local::plane::upsert_plane_workflows(
+        &client,
+        cell,
+        team,
+        &name,
+        &workflow_declarations,
+    )
+    .await?;
     let flagship_apps_synced = if let Some(apps) = &g.flagship_apps {
         vrt_local::plane::upsert_plane_flagship_apps(&client, cell, team, apps).await?
     } else {
@@ -3606,6 +3886,7 @@ async fn cmd_deploy_plane(
             "revision": deployed.get("revision"),
             "secretsUploaded": secret_uploads.len(),
             "flagshipAppsSynced": flagship_apps_synced,
+            "workflowsSynced": workflows_synced,
             "assetManifest": g.pending_assets.as_ref().map(|p| p.manifest_digest.clone()),
             "assetObjects": asset_object_count,
         }))
