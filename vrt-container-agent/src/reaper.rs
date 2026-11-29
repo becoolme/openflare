@@ -104,6 +104,59 @@ impl DockerReaperControl for DockerControl {
     }
 }
 
+/// Tracks live workerd `/containers/<app>/wait` monitor connections. workerd
+/// starts that RPC automatically after every container start, including the
+/// adoption path, so the open connection is a truthful ownership signal: a
+/// workerd ContainerClient is still managing the container. It is not Docker
+/// control traffic inference and it is not a claim about tenant dataplane use.
+#[derive(Clone, Default)]
+pub struct OwnershipTracker {
+    inner: Arc<Mutex<HashMap<String, usize>>>,
+}
+
+impl OwnershipTracker {
+    pub fn acquire(&self, base_name: &str) -> OwnershipGuard {
+        {
+            let mut inner = self.inner.lock().expect("ownership tracker poisoned");
+            *inner.entry(base_name.to_string()).or_insert(0) += 1;
+        }
+        OwnershipGuard {
+            tracker: self.clone(),
+            base_name: base_name.to_string(),
+        }
+    }
+
+    pub fn is_owned(&self, base_name: &str) -> bool {
+        self.inner
+            .lock()
+            .expect("ownership tracker poisoned")
+            .get(base_name)
+            .is_some_and(|count| *count > 0)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn len(&self) -> usize {
+        self.inner.lock().expect("ownership tracker poisoned").len()
+    }
+}
+
+pub struct OwnershipGuard {
+    tracker: OwnershipTracker,
+    base_name: String,
+}
+
+impl Drop for OwnershipGuard {
+    fn drop(&mut self) {
+        let mut inner = self.tracker.inner.lock().expect("ownership tracker poisoned");
+        if let Some(count) = inner.get_mut(&self.base_name) {
+            *count -= 1;
+            if *count == 0 {
+                inner.remove(&self.base_name);
+            }
+        }
+    }
+}
+
 #[derive(Clone, Default)]
 pub struct ActivityTracker {
     inner: Arc<Mutex<HashMap<String, Instant>>>,
@@ -140,6 +193,7 @@ pub struct Reaper<D> {
     docker: D,
     config: ReaperConfig,
     activity: ActivityTracker,
+    ownership: OwnershipTracker,
     baselines: HashMap<String, Instant>,
     startup_quarantine: HashSet<String>,
     startup_swept: bool,
@@ -152,6 +206,7 @@ impl<D: DockerReaperControl> Reaper<D> {
             docker,
             config,
             activity,
+            ownership: OwnershipTracker::default(),
             baselines: HashMap::new(),
             startup_quarantine: HashSet::new(),
             startup_swept: false,
@@ -161,6 +216,11 @@ impl<D: DockerReaperControl> Reaper<D> {
 
     pub fn with_lease_watcher(mut self, watcher: Box<dyn LeaseWatcher>) -> Self {
         self.lease_watcher = Some(watcher);
+        self
+    }
+
+    pub fn with_ownership(mut self, ownership: OwnershipTracker) -> Self {
+        self.ownership = ownership;
         self
     }
 
@@ -293,6 +353,14 @@ impl<D: DockerReaperControl> Reaper<D> {
             }
 
             if let Some(timeout) = inactivity_timeout {
+                // An open monitor wait connection means workerd still owns the
+                // container lifecycle. Refresh the baseline for as long as that
+                // connection exists; when it closes, the last refresh ages out
+                // and the bounded backstop applies. This is deliberately not a
+                // substitute for workerd's setInactivityTimeout semantics.
+                if self.ownership.is_owned(&base) {
+                    self.baselines.insert(base.clone(), now);
+                }
                 let baseline = self.baselines.entry(base.clone()).or_insert(now);
                 if now.duration_since(*baseline) >= timeout {
                     tracing::info!(
@@ -745,6 +813,45 @@ mod tests {
         );
         assert_eq!(reaper.sweep().await.unwrap().stopped, 0);
         assert!(!reaper.baselines.contains_key("not-created-yet"));
+    }
+
+    #[tokio::test]
+    async fn live_monitor_ownership_refreshes_backstop_baseline() {
+        let docker = FakeDocker::new(Vec::new());
+        let ownership = OwnershipTracker::default();
+        let mut reaper = Reaper::new(docker, config(1_000), ActivityTracker::default())
+            .with_ownership(ownership.clone());
+        reaper.initialize().await.unwrap();
+        reaper.docker.containers = vec![container("app", "running")];
+        let guard = ownership.acquire("app");
+
+        assert_eq!(reaper.sweep().await.unwrap().stopped, 0);
+        reaper
+            .baselines
+            .insert("app".to_string(), Instant::now() - Duration::from_secs(2));
+        assert_eq!(reaper.sweep().await.unwrap().stopped, 0);
+        assert!(reaper.docker.stop_calls.is_empty());
+
+        drop(guard);
+        reaper
+            .baselines
+            .insert("app".to_string(), Instant::now() - Duration::from_secs(2));
+        let expired = reaper.sweep().await.unwrap();
+        assert_eq!(expired.stopped, 1);
+        assert_eq!(reaper.docker.stop_calls, vec!["id-app"]);
+    }
+
+    #[test]
+    fn ownership_guard_counts_duplicate_monitor_connections() {
+        let tracker = OwnershipTracker::default();
+        let first = tracker.acquire("app");
+        let second = tracker.acquire("app");
+        assert!(tracker.is_owned("app"));
+        drop(first);
+        assert!(tracker.is_owned("app"));
+        drop(second);
+        assert!(!tracker.is_owned("app"));
+        assert_eq!(tracker.len(), 0);
     }
 
     #[test]

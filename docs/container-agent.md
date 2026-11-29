@@ -662,11 +662,21 @@ no longer authorized by shape heuristic alone.
 
 ## 10. M1.4 inactivity-reaper implementation
 
-The reaper deliberately does **not** infer activity from Docker API traffic.
-Docker lifecycle calls are control-plane operations: a workerd restart,
-adoption probe, image check, or cleanup retry is not tenant dataplane activity.
-Because `setInactivityTimeout()` never reaches the Docker wire, activity must
-arrive out of band from the vrt-host/container shim that observes facade calls.
+The reaper deliberately does **not** infer tenant activity from ordinary
+Docker API traffic. Docker lifecycle calls are control-plane operations: a
+workerd restart, adoption probe, image check, or cleanup retry is not tenant
+dataplane activity. The truthful production signal is narrower: workerd
+automatically opens one long-lived `POST /containers/<app>/wait` monitor RPC
+after every container start/adoption, even when tenant code never calls
+`monitor()`. While that exact connection is open, a live workerd
+`ContainerClient` still owns the container lifecycle. The agent tracks that
+ownership connection and refreshes the backstop baseline; when it closes, the
+last baseline ages out and the bounded backstop applies. `/wait?condition=removed`
+cleanup probes, proxy-sidecar waits, malformed names, and other Docker control
+traffic do not count. This does not replace workerd's `setInactivityTimeout`
+semantics; it only prevents the resource-hygiene backstop from killing containers
+that remain under active workerd management. Signed activity claims remain a
+separate optional control-plane channel, not the source of this ownership truth.
 
 When `AgentConfig::reaper` / the CLI reaper flags are enabled, the agent opens
 a second private unix socket (`0600`) for shim control traffic:
@@ -919,16 +929,18 @@ own container cleanup; immediate removal would strand containers precisely when
 workerd was still responsible for deleting them. Reappearance in the signed set
 cancels retirement.
 
-The host currently emits `"reaper": false`. This disables only the authenticated
-inactivity backstop: the inactivity reaper must not infer truth from unsigned or
-absent activity reports, because doing so could stop containers while their
-Durable Object is still active. It does not disable lease-linked reclamation.
-When the supervisor is configured with `--lease-store-fs-root` and
-`--lease-holder-id-file <descriptorDir>/lease-holder`, each tenant agent runs in
-lease-only reaper mode even without a control secret; loss or unverifiability of
-the local placement lease still fails closed and stops the session container
-pair. Secret files are still provisioned now so the authenticated control
-channel can be activated without changing the distribution contract.
+The host now emits `"reaper": true`. This enables the bounded inactivity
+backstop because the agent has a truthful ownership signal: workerd's automatic
+long-lived monitor wait connection. The backstop still does not implement CF
+inactivity semantics and does not treat container process activity, ordinary
+Docker control traffic, or absent activity claims as tenant activity. Lease-linked
+reclamation remains an independent enforcement path when the supervisor is
+configured with `--lease-store-fs-root` and `--lease-holder-id-file
+<descriptorDir>/lease-holder`. Secret files are still provisioned for the
+signed control channel, but the ownership backstop does not depend on a production
+activity reporter. Secret rotation remains the content-rekey mechanism: replacing
+a valid secret restarts that tenant agent, and because restart recovery is
+fail-closed that restart can stop the tenant's existing container generation.
 
 vrt-host does not spawn `vrt-container-agent-supervisor`; deployment must run
 it as a co-located platform component with the same runtime user and the three
@@ -945,8 +957,8 @@ and workerd see only derived per-tenant sockets. The overlay defaults to `runc`
 because local Docker Desktop/Orbstack lacks runsc; that is an explicit development
 exception, not the production isolation posture. Secret rotation remains the
 already implemented content-rekey mechanism: replacing a valid secret file causes
-the supervisor to restart that tenant agent, but no control-plane rotation
-trigger exists yet because the production activity reporter is still absent.
+the supervisor to restart that tenant agent. No independent control-plane
+rotation trigger exists yet.
 
 Cell capability rollout is deliberately explicit: the cell controller has a
 `containers` ACK bit, defaulting false and enabled only after the per-tenant

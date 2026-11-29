@@ -53,7 +53,7 @@ pub use control_auth::{
 pub use docker_control::DockerControl;
 pub use lease::{FsLeaseWatcher, LeaseWatchConfig};
 pub use policy::{PolicyConfig, PolicyError};
-pub use reaper::{ActivityTracker, ReaperConfig, ReaperControlConfig};
+pub use reaper::{ActivityTracker, OwnershipTracker, ReaperConfig, ReaperControlConfig};
 
 /// Runtime configuration for the transparent proxy.
 #[derive(Clone, Debug)]
@@ -226,13 +226,15 @@ where
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
     let _shutdown_broadcast = BroadcastShutdownOnDrop(shutdown_tx);
 
+    let ownership = OwnershipTracker::default();
     if let Some(reaper_config) = config.reaper.clone() {
         let activity = ActivityTracker::default();
         let docker = DockerControl::new(
             config.upstream_path.clone(),
             config.upstream_connect_timeout,
         );
-        let mut reaper = reaper::Reaper::new(docker, reaper_config.clone(), activity.clone());
+        let mut reaper = reaper::Reaper::new(docker, reaper_config.clone(), activity.clone())
+            .with_ownership(ownership.clone());
         if let Some(lease_config) = &reaper_config.lease_watch {
             let watcher = lease::FsLeaseWatcher::new(lease_config)?;
             reaper = reaper.with_lease_watcher(Box::new(watcher));
@@ -293,8 +295,10 @@ where
                         let upstream = config.upstream_path.clone();
                         let timeout = config.upstream_connect_timeout;
                         let policy = config.policy.clone();
+                        let ownership = ownership.clone();
                         tasks.spawn(async move {
-                            handle_connection(client, upstream, timeout, permit, policy).await;
+                            handle_connection(client, upstream, timeout, permit, policy, ownership)
+                                .await;
                         });
                     }
                     Err(error) => {
@@ -375,9 +379,16 @@ async fn handle_connection(
     connect_timeout: Duration,
     _permit: OwnedSemaphorePermit,
     policy: Option<PolicyConfig>,
+    ownership: OwnershipTracker,
 ) {
-    match proxy_connection_with_policy(client, &upstream_path, connect_timeout, policy.as_ref())
-        .await
+    match proxy_connection_with_policy_and_ownership(
+        client,
+        &upstream_path,
+        connect_timeout,
+        policy.as_ref(),
+        ownership,
+    )
+    .await
     {
         Ok((client_to_upstream, upstream_to_client)) => {
             tracing::debug!(
@@ -410,10 +421,30 @@ pub async fn proxy_connection(
 
 /// Proxy one connection, optionally enforcing the M1.3 container-create policy.
 pub async fn proxy_connection_with_policy(
+    client: UnixStream,
+    upstream_path: &Path,
+    connect_timeout: Duration,
+    policy: Option<&PolicyConfig>,
+) -> io::Result<(u64, u64)> {
+    proxy_connection_with_policy_and_ownership(
+        client,
+        upstream_path,
+        connect_timeout,
+        policy,
+        OwnershipTracker::default(),
+    )
+    .await
+}
+
+/// Proxy one connection and report exact workerd monitor ownership while the
+/// connection is live. This helper is internal because the tracker is part of
+/// the agent/reaper trust boundary, not a general-purpose observer API.
+async fn proxy_connection_with_policy_and_ownership(
     mut client: UnixStream,
     upstream_path: &Path,
     connect_timeout: Duration,
     policy: Option<&PolicyConfig>,
+    ownership: OwnershipTracker,
 ) -> io::Result<(u64, u64)> {
     let connect = UnixStream::connect(upstream_path);
     let mut upstream = match tokio::time::timeout(connect_timeout, connect).await {
@@ -426,7 +457,7 @@ pub async fn proxy_connection_with_policy(
         }
     };
     if let Some(policy) = policy {
-        policy_transport::proxy_with_policy(client, upstream, policy).await
+        policy_transport::proxy_with_policy(client, upstream, policy, &ownership).await
     } else {
         copy_bidirectional(&mut client, &mut upstream).await
     }

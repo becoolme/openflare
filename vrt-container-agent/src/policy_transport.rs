@@ -12,6 +12,7 @@ use tokio::io::{copy_bidirectional, AsyncReadExt, AsyncWriteExt};
 use tokio::net::UnixStream;
 
 use crate::policy::{enforce_create_policy, PolicyConfig, PolicyError};
+use crate::reaper::{valid_activity_base, OwnershipTracker};
 
 const MAX_HEAD_BYTES: usize = 64 * 1024;
 const READ_TIMEOUT: Duration = Duration::from_secs(5);
@@ -20,6 +21,7 @@ pub async fn proxy_with_policy(
     mut client: UnixStream,
     mut upstream: UnixStream,
     policy: &PolicyConfig,
+    ownership: &OwnershipTracker,
 ) -> io::Result<(u64, u64)> {
     let head = match read_request_head(&mut client).await? {
         Some(head) => head,
@@ -28,6 +30,16 @@ pub async fn proxy_with_policy(
 
     let Some(create_name) = create_name_from_path(&head.path) else {
         upstream.write_all(&head.raw).await?;
+        // workerd automatically opens one long-lived monitor RPC after every
+        // successful start/adoption. Ownership of that exact connection is a
+        // truthful lifecycle signal; `/wait?condition=removed` cleanup probes
+        // and malformed/alias names are deliberately not ownership.
+        if head.method == "POST" {
+            if let Some(container_name) = monitor_wait_name(&head.path) {
+                let _guard = ownership.acquire(&container_name);
+                return copy_bidirectional(&mut client, &mut upstream).await;
+            }
+        }
         return copy_bidirectional(&mut client, &mut upstream).await;
     };
 
@@ -351,6 +363,31 @@ fn create_name_from_path(path: &str) -> Option<Option<String>> {
     Some(None)
 }
 
+
+fn monitor_wait_name(path: &str) -> Option<String> {
+    let (path_only, query) = path.split_once('?').unwrap_or((path, ""));
+    // Cleanup uses `/wait?condition=removed` and is control-plane deletion
+    // evidence, not ownership. Only the exact bare monitor wait qualifies.
+    if !query.is_empty() {
+        return None;
+    }
+    let mut segments: Vec<&str> = path_only.split('/').filter(|part| !part.is_empty()).collect();
+    if segments.first().is_some_and(|first| {
+        first.starts_with('v')
+            && first.len() > 1
+            && first[1..]
+                .bytes()
+                .all(|byte| byte.is_ascii_digit() || byte == b'.')
+    }) {
+        segments.remove(0);
+    }
+    if segments.len() != 3 || segments[0] != "containers" || segments[2] != "wait" {
+        return None;
+    }
+    let decoded = percent_decode_once(segments[1]);
+    valid_activity_base(&decoded).then_some(decoded)
+}
+
 fn percent_decode_once(input: &str) -> String {
     let input = input.as_bytes();
     let mut out = Vec::with_capacity(input.len());
@@ -429,4 +466,74 @@ async fn write_simple_error(client: &mut UnixStream, status: u16, reason: &str) 
         body
     );
     client.write_all(response.as_bytes()).await
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::reaper::OwnershipTracker;
+    use std::collections::BTreeSet;
+
+    fn policy() -> PolicyConfig {
+        PolicyConfig::new(
+            "runsc".to_string(),
+            BTreeSet::from(["sha256:".to_string() + &"a".repeat(64)]),
+            1_000_000_000,
+            256 * 1024 * 1024,
+        )
+    }
+
+    #[test]
+    fn monitor_wait_name_accepts_only_exact_app_monitor_paths() {
+        assert_eq!(
+            monitor_wait_name("/containers/workerd-session-class-abc/wait"),
+            Some("workerd-session-class-abc".to_string())
+        );
+        assert_eq!(
+            monitor_wait_name("/v1.43/containers/workerd-session-class-abc/wait"),
+            Some("workerd-session-class-abc".to_string())
+        );
+        assert_eq!(monitor_wait_name("/containers/app/wait?condition=removed"), None);
+        assert_eq!(monitor_wait_name("/containers/app-proxy/wait"), None);
+        assert_eq!(monitor_wait_name("/containers/bad%2Fname/wait"), None);
+        assert_eq!(monitor_wait_name("/containers/app"), None);
+    }
+
+    #[tokio::test]
+    async fn monitor_connection_is_owned_only_while_proxied_connection_is_live() {
+        let ownership = OwnershipTracker::default();
+        let (agent_client, mut client) = UnixStream::pair().unwrap();
+        let (agent_upstream, mut upstream) = UnixStream::pair().unwrap();
+        let task = tokio::spawn({
+            let ownership = ownership.clone();
+            async move {
+                proxy_with_policy(agent_client, agent_upstream, &policy(), &ownership).await
+            }
+        });
+        client
+            .write_all(b"POST /containers/app/wait HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\n\r\n")
+            .await
+            .unwrap();
+        let mut head = Vec::new();
+        while !head.windows(4).any(|window| window == b"\r\n\r\n") {
+            assert!(upstream.read_buf(&mut head).await.unwrap() > 0);
+        }
+        for _ in 0..100 {
+            if ownership.is_owned("app") {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(ownership.is_owned("app"));
+
+        client.shutdown().await.unwrap();
+        drop(upstream);
+        tokio::time::timeout(Duration::from_secs(1), task)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert!(!ownership.is_owned("app"));
+    }
 }
