@@ -2898,7 +2898,6 @@ async fn cmd_deploy_plane(
         ("workflows", "workflows"),
         ("tailConsumers", "tail consumers"),
         ("streamingTailConsumers", "streaming tail consumers"),
-        ("observability", "observability settings"),
         ("quotas", "custom quotas"),
         ("assets", "assets"),
     ] {
@@ -2987,6 +2986,11 @@ async fn cmd_deploy_plane(
     let version_metadata = vrt_local::plane::plane_version_metadata(
         meta.get("bindings").unwrap_or(&serde_json::Value::Null),
     )?;
+    let observability = meta
+        .get("observability")
+        .cloned()
+        .unwrap_or(serde_json::Value::Null);
+    vrt_local::plane::validate_plane_observability(&observability)?;
     let mut body = serde_json::json!({
         "versionId": fresh_version_id()?,
         "mainModule": main_module,
@@ -2996,6 +3000,7 @@ async fn cmd_deploy_plane(
         "crons": meta.get("crons").cloned().unwrap_or_else(|| serde_json::json!([])),
         "queueConsumers": queue_consumers,
         "versionMetadata": version_metadata,
+        "observability": observability,
         "bindings": bindings,
         "activate": true,
         "publish": true,
@@ -3054,7 +3059,6 @@ async fn cmd_deploy_plane(
                         .get("jsonVars")
                         .and_then(|v| v.as_object())
                         .is_some_and(|o| !o.is_empty())
-                    || version.get("observability").is_some_and(|v| !v.is_null())
                     || version.get("cache").is_some_and(|v| !v.is_null())
                     || version.get("assetsRouting").is_some_and(|v| !v.is_null())
             });

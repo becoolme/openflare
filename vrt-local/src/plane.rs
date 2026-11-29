@@ -504,6 +504,38 @@ pub fn validate_binding_name(name: &str) -> Result<(), String> {
     }
 }
 
+/// Validate the normalized observability document before submitting it as a
+/// control-plane version field. Wrangler normalization enforces these bounds,
+/// but native `vrt.toml` can author the typed shape directly and control-plane
+/// deploy does not pass through standalone snapshot validation.
+pub fn validate_plane_observability(value: &serde_json::Value) -> Result<(), String> {
+    if value.is_null() {
+        return Ok(());
+    }
+    let object = value.as_object().ok_or("observability must be an object")?;
+    for key in object.keys() {
+        if !matches!(
+            key.as_str(),
+            "enabled" | "logsEnabled" | "headSamplingRatePpm" | "invocationLogs"
+        ) {
+            return Err(format!("observability has unknown field '{key}'"));
+        }
+    }
+    for key in ["enabled", "logsEnabled", "invocationLogs"] {
+        if !object.get(key).is_some_and(|v| v.is_boolean()) {
+            return Err(format!("observability.{key} must be a boolean"));
+        }
+    }
+    let ppm = object
+        .get("headSamplingRatePpm")
+        .and_then(|v| v.as_u64())
+        .ok_or("observability.headSamplingRatePpm must be an integer")?;
+    if ppm > 1_000_000 {
+        return Err("observability.headSamplingRatePpm must be at most 1000000".into());
+    }
+    Ok(())
+}
+
 /// Extract the normalized `[version_metadata]` binding name. Unlike KV/R2/D1,
 /// this is not a resource binding in the plane's `bindings` array: the plane
 /// stores the env binding name in the version record and synthesizes the
