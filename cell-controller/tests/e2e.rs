@@ -1417,6 +1417,7 @@ fn t13_config(netpolicy: bool) -> cell_controller::prod::ProdConfig {
         queue_dispatch: None,
         storage_purge: None,
         cache_purge: None,
+        browser_run: None,
         quotas: true,
         containers: false,
         container_registry_credentials: false,

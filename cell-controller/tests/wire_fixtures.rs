@@ -226,6 +226,7 @@ fn desired_ack_fixture() {
             version_metadata: true,
             vectorize: true,
             browser: true,
+            browser_run: false,
         }),
     };
     check(

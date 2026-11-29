@@ -313,6 +313,12 @@ pub struct AckCapabilities {
     /// it. Omitted while false (rolling upgrade).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub browser: bool,
+    /// `BROWSER_RUN` control-plane execution ops are wired through the
+    /// tenant-ingress runner bridge. Separate from `browser`: a cell can
+    /// serve tenant CDP bindings without accepting control-plane actions.
+    /// Omitted while false so older strict control planes keep accepting acks.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub browser_run: bool,
     /// Standalone containers (tenant `networks` / `standaloneContainers`,
     /// worker `networkId`, `containerService` bindings, top-level
     /// `containerDeletions`). Claimed only when the operator configured a

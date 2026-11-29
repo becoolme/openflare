@@ -692,6 +692,7 @@ pub async fn wfops_tick(
     queue_exec: Option<&crate::queueops::QueueOpsExecutor>,
     ae_spawner: Option<&crate::ae_query::AeQuerySpawner>,
     cronrun_exec: Option<&crate::cronrun::CronRunExecutor>,
+    browser_run_exec: Option<&crate::browserops::BrowserRunExecutor>,
     seen: &mut crate::execset::SeenSet,
     executed: &mut ExecutedSet,
     desired: Option<&snapshot_protocol::compute_desired::ComputeDesired>,
@@ -796,6 +797,12 @@ pub async fn wfops_tick(
                 // Q-PUB: control-plane queue publish — signed vrt-sql
                 // send with deterministic ids; never the wf fallback.
                 k if crate::queueops::is_queueop_kind(k) => match queue_exec {
+                    Some(x) => x.execute(op).await,
+                    None => continue,
+                },
+                // BROWSER_RUN: tenant-ingress runner bridge. No executor ⇒
+                // remains pending; never fall into the workflow fallback.
+                k if crate::browserops::is_browser_run_kind(k) => match browser_run_exec {
                     Some(x) => x.execute(op).await,
                     None => continue,
                 },

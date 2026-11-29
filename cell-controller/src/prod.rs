@@ -98,6 +98,10 @@ pub struct ProdConfig {
     /// capability false and CACHE_PURGE ops are never dispatched here.
     #[serde(default)]
     pub cache_purge: Option<crate::cachepurge::CachePurgeConfig>,
+    /// `[browser_run]` — tenant-ingress runner bridge for control-plane
+    /// Browser Run quick actions. Absent ⇒ `browserRun` capability false.
+    #[serde(default)]
+    pub browser_run: Option<crate::browserops::BrowserRunConfig>,
     /// Per-worker quotas capability (ACK bit `quotas`): the cell's
     /// vrt-host renders the workerd `limits` block. Default `false`:
     /// the bit is OMITTED from the ACK while false, so a control plane
