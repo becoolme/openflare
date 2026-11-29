@@ -979,13 +979,18 @@ descriptor reference without a configured credential directory fail closed.
 On one node, all tenants using the same immutable reference must use the same
 credential authority (or all use none); mixed anonymous/credentialed or
 different credentialRef uses fail closed because the shared image store and
-singleflight cannot distinguish them. cell-controller can now materialize the
+singleflight cannot distinguish them. cell-controller materializes the
 control plane's host-only `containerRegistry` render-inputs projection into
 `container-registry-credentials.json` (0600, atomic, separate from the
 isolate-facing render-inputs file), preserving `repositoryPrefix` and
-`credentialRevision` as distribution metadata. vrt-host consumption of that
-artifact, scoped descriptor `imageCredentials` generation, and final
-supervisor credential-directory wiring are not yet implemented.
+`credentialRevision` as distribution metadata. vrt-host re-reads that artifact
+on every reconcile, requires the artifact registry plus `/`-terminated
+repository prefix to cover each signed reference, writes only the narrow
+runtime schema into the supervisor's dedicated credential directory, emits
+descriptor `imageCredentials` solely from signed provenance, and prunes stale
+credentialRef files only after descriptor reconciliation succeeds. Missing,
+malformed, out-of-scope, or unsigned credential use blocks provisioning before
+snapshot adoption; the previous generation keeps serving.
 
 Before binding the workerd-facing socket, each tenant agent task prepares every
 distinct signed `imageReferences` value through the upstream Docker daemon:
@@ -1023,8 +1028,9 @@ to share the runtime user or an explicitly provisioned equivalent; cross-user
 secret distribution is not yet implemented.
 
 vrt-host is the writer side of this contract. On every verified, assignment-
-filtered snapshot convergence it extracts the tenant digest union from signed
-`workers[].containers` declarations, writes the tenant descriptor, and generates
+filtered snapshot convergence it extracts the tenant digest union and signed
+credential provenance from `workers[].containers` declarations, writes the
+tenant descriptor, and generates
 any missing per-tenant activity HMAC secret as 32 bytes of `/dev/urandom`
 entropy encoded as 64 lowercase hex characters in an owner-only `0600` file.
 Existing secrets are revalidated with the shared service-secret rules and never
@@ -1055,7 +1061,12 @@ fail-closed that restart can stop the tenant's existing container generation.
 
 vrt-host does not spawn `vrt-container-agent-supervisor`; deployment must run
 it as a co-located platform component with the same runtime user and the three
-dedicated directories. For fs placement backends the deployment should pass the
+dedicated directories. Credential-capable deployments additionally configure
+vrt-host `containerRegistryCredentialsFile` +
+`containerAgentRegistryCredentialDir` and pass the same runtime directory to
+supervisor `--registry-credential-dir`; the cell ACK sub-bit
+`containerRegistryCredentials` remains a separate operator opt-in and must not
+be enabled before that wiring exists. For fs placement backends the deployment should pass the
 same placement root to `--lease-store-fs-root` and the descriptor-dir holder
 file to `--lease-holder-id-file`. For S3 placement backends it should project
 the endpoint/bucket/region/prefix and read-only credential files through the
@@ -1080,6 +1091,13 @@ control-plane container deploys fail closed instead of rendering an inert
 declaration on a host without its data plane.
 
 ## Changelog
+- 2026-12-05: complete host-only registry credential distribution. vrt-host
+  consumes the cell-controller credential artifact, re-reads it on every
+  reconcile for rotation, enforces registry plus namespace-prefix scope against
+  signed provenance, emits descriptor `imageCredentials`, synchronizes narrow
+  supervisor runtime credential files ahead of descriptor writes, and prunes
+  revoked refs only after successful reconciliation. The cell reports
+  `containerRegistryCredentials` only through an explicit operator config bit.
 - 2026-12-01: close tenant-initiated shared image mutation at the Docker
   proxy. Pull/import (`/images/create`), load, build, commit, tag, push,
   delete, and prune are rejected before upstream on exact decoded endpoint

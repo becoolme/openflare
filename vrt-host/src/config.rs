@@ -1199,6 +1199,16 @@ pub struct RenderConfig {
     /// and the agent supervisor reads the same owner-only files.
     #[serde(default)]
     pub container_agent_secret_dir: Option<PathBuf>,
+    /// Host-only `container-registry-credentials.json` artifact written by the
+    /// cell-controller. Optional: anonymous public images do not need it, but
+    /// signed credential provenance fails closed without it.
+    #[serde(default)]
+    pub container_registry_credentials_file: Option<PathBuf>,
+    /// Dedicated runtime credential directory consumed by the agent supervisor
+    /// through `--registry-credential-dir`. vrt-host writes only the narrow
+    /// agent-facing credential files here.
+    #[serde(default)]
+    pub container_agent_registry_credential_dir: Option<PathBuf>,
     /// Per-worker quotas: render the workerd `limits` block for quotas a
     /// Per-worker quotas: render the workerd `limits` block for quotas a
     /// worker declares (capnp mode only). The pinned workerd
@@ -2512,6 +2522,46 @@ impl HostConfig {
                             ));
                         }
                     }
+                    match (
+                        self.render.container_registry_credentials_file.as_ref(),
+                        self.render.container_agent_registry_credential_dir.as_ref(),
+                    ) {
+                        (Some(file), Some(runtime_dir)) => {
+                            if self.render.container_agent_descriptor_dir.is_none()
+                                || self.render.container_agent_secret_dir.is_none()
+                            {
+                                return Err(ConfigError::Parse(
+                                    "container registry credentials require container agent provisioning",
+                                ));
+                            }
+                            if !file.is_absolute() {
+                                return Err(ConfigError::InsecureDir(
+                                    "containerRegistryCredentialsFile",
+                                ));
+                            }
+                            if !runtime_dir.is_absolute() {
+                                return Err(ConfigError::InsecureDir(
+                                    "containerAgentRegistryCredentialDir",
+                                ));
+                            }
+                            if Some(runtime_dir)
+                                == self.render.container_agent_descriptor_dir.as_ref()
+                                || Some(runtime_dir)
+                                    == self.render.container_agent_secret_dir.as_ref()
+                                || Some(runtime_dir) == self.render.container_agent_dir.as_ref()
+                            {
+                                return Err(ConfigError::Parse(
+                                    "container registry credential directory conflict",
+                                ));
+                            }
+                        }
+                        (None, None) => {}
+                        _ => {
+                            return Err(ConfigError::Parse(
+                                "containerRegistryCredentialsFile+containerAgentRegistryCredentialDir",
+                            ));
+                        }
+                    }
                     if self
                         .render
                         .system_compat_date
@@ -2550,6 +2600,11 @@ impl HostConfig {
                     if self.render.container_agent_dir.is_some()
                         || self.render.container_agent_descriptor_dir.is_some()
                         || self.render.container_agent_secret_dir.is_some()
+                        || self.render.container_registry_credentials_file.is_some()
+                        || self
+                            .render
+                            .container_agent_registry_credential_dir
+                            .is_some()
                     {
                         return Err(ConfigError::Parse(
                             "container agent platform wiring requires facadeManifest mode",
