@@ -25,6 +25,10 @@ const assetManifests = new Map()
 const flagshipApps = new Map()
 const flagshipPuts = []
 const publishCauses = []
+const vectorizeIndexes = new Map()
+const vectorizeOps = new Map()
+const secretsStoreRows = new Map()
+const secretsStorePuts = []
 const requests = []
 const secretPuts = []
 const deployBodies = []
@@ -327,9 +331,76 @@ const server = http.createServer((req, res) => {
     }
     if (parts[3] === 'local' && parts[4] === 'ops' && req.method === 'GET') {
       const opId = decodeURIComponent(parts[5] ?? '')
-      const op = kvOps.get(opId) ?? r2Ops.get(opId) ?? d1Ops.get(opId) ?? queueOps.get(opId)
+      const op = kvOps.get(opId) ?? r2Ops.get(opId) ?? d1Ops.get(opId) ?? queueOps.get(opId) ?? vectorizeOps.get(opId)
       if (!op) return json(res, 404, 'Op not found')
       return json(res, 200, { channel: 'cell', op })
+    }
+    if (parts[3] === 'local' && parts[4] === 'vectorize' && parts[5] === 'indexes') {
+      const indexId = parts[6] ? decodeURIComponent(parts[6]) : null
+      if (!indexId && req.method === 'GET') {
+        const team = u.searchParams.get('teamId')
+        return json(res, 200, { indexes: [...vectorizeIndexes.values()].filter((x) => !team || x.team_id === team) })
+      }
+      if (!indexId && req.method === 'POST') {
+        const existing = [...vectorizeIndexes.values()].find((x) => x.team_id === b.teamId && x.name === b.name)
+        if (existing) {
+          if (existing.dimensions !== b.dimensions || existing.metric !== b.metric) return json(res, 409, 'Vectorize index dimensions/metric are immutable')
+          return json(res, 200, { index: existing })
+        }
+        const index = {
+          index_id: `v${String(vectorizeIndexes.size + 1).padStart(25, '0')}`,
+          team_id: b.teamId,
+          cluster_id: 'local',
+          name: b.name,
+          dimensions: b.dimensions,
+          metric: b.metric,
+        }
+        vectorizeIndexes.set(index.index_id, index)
+        return json(res, 201, { index })
+      }
+      const index = vectorizeIndexes.get(indexId)
+      if (!index) return json(res, 404, 'Vectorize index not found')
+      if (req.method === 'DELETE') {
+        const referenced = [...workers.values()].some((w) => w.versions.some((v) => (v.bindings ?? []).some((binding) => binding.type === 'VECTORIZE' && binding.resourceId === indexId)))
+        if (referenced) return json(res, 409, 'Vectorize index is referenced by a version')
+        const opId = `vectorize-op-${vectorizeOps.size + 1}`
+        vectorizeOps.set(opId, {
+          id: opId,
+          kind: 'STORAGE_PURGE',
+          status: 'DONE',
+          result: { purged: true, storage: 'vectorize', storageId: indexId },
+          error: null,
+        })
+        vectorizeIndexes.delete(indexId)
+        return json(res, 202, { opId, channel: 'cell', status: 'PURGE_PENDING' })
+      }
+    }
+    if (parts[3] === 'local' && parts[4] === 'teams' && parts[6] === 'secrets-store') {
+      const team = parts[5]
+      const storeId = parts[7] ? decodeURIComponent(parts[7]) : null
+      const secretName = parts[8] ? decodeURIComponent(parts[8]) : null
+      if (!storeId && req.method === 'GET') {
+        return json(res, 200, {
+          secrets: [...secretsStoreRows.entries()]
+            .filter(([key]) => key.startsWith(`${team}:`))
+            .map(([key, row]) => ({ store_id: key.split(':')[1], secret_name: key.split(':')[2], updated_at: row.updated_at })),
+        })
+      }
+      if (!storeId || !secretName) return json(res, 404, 'not found')
+      const hasWorker = [...workers.values()].some((w) => w.team === team)
+      if (!hasWorker) return json(res, 404, 'Team has no worker on this cell')
+      const key = `${team}:${storeId}:${secretName}`
+      if (req.method === 'PUT') {
+        secretsStoreRows.set(key, { value: b.value, updated_at: new Date().toISOString() })
+        secretsStorePuts.push({ storeId, secretName, value: b.value })
+        return json(res, 200, { storeId, secretName })
+      }
+      if (req.method === 'DELETE') {
+        const referenced = [...workers.values()].some((w) => w.versions.some((v) => (v.bindings ?? []).some((binding) => binding.type === 'SECRETS_STORE' && binding.storeId === storeId && binding.secretName === secretName)))
+        if (referenced) return json(res, 409, 'Secrets Store secret is referenced by a version')
+        if (!secretsStoreRows.delete(key)) return json(res, 404, 'Secret not found')
+        return json(res, 200, { deleted: true })
+      }
     }
     if (req.method === 'POST' && u.pathname === '/api/v1/cells/local/publish') {
       publishCauses.push(b.cause)
@@ -445,7 +516,7 @@ try {
   writeFileSync(join(tmp, 'migrations.json'), JSON.stringify([{ name: '002_json', sql: 'insert into t values (1)' }]))
   mkdirSync(join(tmp, 'qc'))
   writeFileSync(join(tmp, 'qc', 'main.js'), 'export default { async fetch() { return new Response("ok") }, async queue() {} }\n')
-  writeFileSync(join(tmp, 'qc', 'vrt.toml'), 'name="qc-worker"\nmainModule="main.js"\ncompatibilityDate="2024-09-25"\n\n[[queueConsumers]]\nqueue="cli-queue"\ndeadLetterQueue="cli-dlq"\nmaxBatchSize=5\nmaxBatchTimeoutMs=1000\nmaxRetries=2\nretryDelaySeconds=3\nmaxConcurrency=4\n\n[bindings]\nversionMetadata="CF_VERSION_METADATA"\nworkerLoaders=["LOADER"]\nunsafeEvals=["UNSAFE"]\nimages=["IMAGES"]\nbrowser=["BROWSER"]\n\n[bindings.analyticsEngine]\nAE="weather"\n\n[bindings.ratelimit]\nRL={namespaceId="1001",limit=1500,period=60}\n\n[bindings.sendEmail]\nEMAIL={allowedSenderAddresses=["ops@example.com"],allowedDestinationAddresses=["a@example.com","b@example.com"]}\nPIN={destinationAddress="test@example.com"}\n\n[bindings.flagship]\nFLAGS="checkout"\n\n[observability]\nenabled=true\nlogsEnabled=true\nheadSamplingRatePpm=250000\ninvocationLogs=false\n\n[[tailConsumers]]\nservice="tail-target"\n\n[[streamingTailConsumers]]\nservice="stream-target"\n\n[quotas]\ncpuMs=100\nmemoryMb=128\nsubrequests=50\noutboundConnections=8\n\n[bindings.service]\nSVC="tail-target"\nRPC={service="stream-target",entrypoint="Api",props={z=1,region="test"}}\n')
+  writeFileSync(join(tmp, 'qc', 'vrt.toml'), 'name="qc-worker"\nmainModule="main.js"\ncompatibilityDate="2024-09-25"\n\n[[queueConsumers]]\nqueue="cli-queue"\ndeadLetterQueue="cli-dlq"\nmaxBatchSize=5\nmaxBatchTimeoutMs=1000\nmaxRetries=2\nretryDelaySeconds=3\nmaxConcurrency=4\n\n[bindings]\nversionMetadata="CF_VERSION_METADATA"\nworkerLoaders=["LOADER"]\nunsafeEvals=["UNSAFE"]\nimages=["IMAGES"]\nbrowser=["BROWSER"]\n\n[bindings.analyticsEngine]\nAE="weather"\n\n[bindings.ratelimit]\nRL={namespaceId="1001",limit=1500,period=60}\n\n[bindings.sendEmail]\nEMAIL={allowedSenderAddresses=["ops@example.com"],allowedDestinationAddresses=["a@example.com","b@example.com"]}\nPIN={destinationAddress="test@example.com"}\n\n[bindings.flagship]\nFLAGS="checkout"\n\n[bindings.vectorize]\nVECTORIZE={index_name="docs-index",dimensions=3,metric="cosine"}\n\n[bindings.secretsStore]\nSECRET={storeId="default",secretName="api-key"}\n\n[observability]\nenabled=true\nlogsEnabled=true\nheadSamplingRatePpm=250000\ninvocationLogs=false\n\n[[tailConsumers]]\nservice="tail-target"\n\n[[streamingTailConsumers]]\nservice="stream-target"\n\n[quotas]\ncpuMs=100\nmemoryMb=128\nsubrequests=50\noutboundConnections=8\n\n[bindings.service]\nSVC="tail-target"\nRPC={service="stream-target",entrypoint="Api",props={z=1,region="test"}}\n')
   writeFileSync(join(tmp, 'qc', 'flagship.json'), JSON.stringify({
     checkout: {
       flags: {
@@ -687,14 +758,31 @@ try {
   assert.match(await runErr(['queues', 'send', 'cli-queue', 'x', 'extra', '--profile', 'e2e']), /usage: of queues update\|send\|stats/)
   assert.equal(queueOps.size, queueOpsBeforeValidation)
 
+  const createdIndex = JSON.parse(await run(['vectorize', 'create', 'docs-index', '--dimensions', '3', '--metric', 'cosine', '--profile', 'e2e'])).index
+  assert.equal(createdIndex.name, 'docs-index')
+  assert.equal(JSON.parse(await run(['vectorize', 'list', '--profile', 'e2e'])).indexes.length, 1)
+  assert.match(await runErr(['vectorize', 'create', 'docs-index', '--dimensions', '4', '--metric', 'cosine', '--profile', 'e2e']), /dimensions\/metric are immutable/)
+  assert.match(await runErr(['vectorize', 'create', 'Bad', '--dimensions', '3', '--metric', 'cosine', '--profile', 'e2e']), /lowercase kebab-case/)
+  assert.match(await runErr(['vectorize', 'create', 'bad-metric', '--dimensions', '3', '--metric', 'l2', '--profile', 'e2e']), /--metric must be/)
+
   await run(['deploy', '--profile', 'e2e', join(tmp, 'tail-target')])
   await run(['deploy', '--profile', 'e2e', join(tmp, 'stream-target')])
+  const storePut = JSON.parse(await run(['secrets-store', 'put', 'default', 'api-key', '--profile', 'e2e'], 'store-secret\n'))
+  assert.equal(storePut.published, true)
+  assert.equal(JSON.stringify(storePut).includes('store-secret'), false)
+  assert.equal(secretsStorePuts.at(-1).value, 'store-secret')
+  assert.ok(JSON.parse(await run(['secrets-store', 'list', '--profile', 'e2e'])).secrets.some((x) => x.store_id === 'default' && x.secret_name === 'api-key'))
+  const secretPutsBeforeInvalid = secretsStorePuts.length
+  assert.match(await runErr(['secrets-store', 'put', 'default', 'empty', '--profile', 'e2e'], '\n'), /1 byte to 64 KiB/)
+  assert.match(await runErr(['secrets-store', 'put', 'bad/store', 'x', '--profile', 'e2e'], 'x'), /store-id and secret-name/)
+  assert.equal(secretsStorePuts.length, secretPutsBeforeInvalid)
   const qcDeploy = JSON.parse(await run(['deploy', '--profile', 'e2e', join(tmp, 'qc')]))
   assert.equal(qcDeploy.worker, 'qc-worker')
   assert.equal(qcDeploy.flagshipAppsSynced, 1)
   assert.equal(flagshipPuts.at(-1).appId, 'checkout')
   assert.equal(flagshipPuts.at(-1).config.appId, 'checkout')
   assert.equal(flagshipPuts.at(-1).config.flags.newCheckout.defaultVariant, 'off')
+  assert.equal(JSON.stringify(deployBodies.at(-1)).includes('store-secret'), false)
   assert.ok(JSON.parse(await run(['flagship', 'list', '--profile', 'e2e'])).apps.some((app) => app.appId === 'checkout'))
   assert.equal(JSON.parse(await run(['flagship', 'publish', '--profile', 'e2e'])).published, true)
   writeFileSync(join(tmp, 'flagship-checkout.json'), JSON.stringify({
@@ -746,9 +834,18 @@ try {
     { name: 'PIN', type: 'SEND_EMAIL', resourceId: 'PIN', destinationAddress: 'test@example.com' },
     { name: 'RL', type: 'RATELIMIT', resourceId: '1001:1500:60' },
     { name: 'RPC', type: 'SERVICE', resourceId: 'e2e:stream-target', entrypoint: 'Api', props: '{"region":"test","z":1}' },
+    { name: 'SECRET', type: 'SECRETS_STORE', resourceId: 'secrets-store:default:api-key', storeId: 'default', secretName: 'api-key' },
     { name: 'SVC', type: 'SERVICE', resourceId: 'e2e:tail-target' },
     { name: 'UNSAFE', type: 'UNSAFE_EVAL', resourceId: 'unsafe-eval' },
+    { name: 'VECTORIZE', type: 'VECTORIZE', resourceId: createdIndex.index_id, indexName: 'docs-index', dimensions: 3, metric: 'cosine' },
   ])
+  assert.match(await runErr(['vectorize', 'delete', 'docs-index', '--profile', 'e2e']), /referenced by a version/)
+  JSON.parse(await run(['vectorize', 'create', 'scratch-index', '--dimensions', '2', '--metric', 'euclidean', '--profile', 'e2e']))
+  assert.equal(JSON.parse(await run(['vectorize', 'delete', 'scratch-index', '--profile', 'e2e'])).purged, true)
+  assert.match(await runErr(['secrets-store', 'delete', 'default', 'api-key', '--profile', 'e2e']), /referenced by a version/)
+  JSON.parse(await run(['secrets-store', 'put', 'default', 'scratch-key', '--profile', 'e2e'], 'scratch-secret'))
+  assert.equal(JSON.parse(await run(['secrets-store', 'delete', 'default', 'scratch-key', '--profile', 'e2e'])).deleted, true)
+  assert.equal(JSON.parse(await run(['secrets-store', 'publish', '--profile', 'e2e'])).published, true)
   await run(['deploy', '--profile', 'e2e', join(tmp, 'typedvars')])
   assert.deepEqual(deployBodies.at(-1).vars, { STR: 'x', NUM: 42, OBJ: { nested: true }, ARR: [1, 'x'], NIL: null })
   await run(['deploy', '--profile', 'e2e', '--var', 'NUM:override', join(tmp, 'typedvars')])
@@ -772,6 +869,9 @@ try {
   assert.equal(workers.has('e2e:qc-bad-worker'), false)
   writeFileSync(join(tmp, 'qc-bad', 'vrt.toml'), 'name="qc-bad-worker"\nmainModule="main.js"\ncompatibilityDate="2024-09-25"\n\n[bindings.ratelimit]\nRL={namespaceId="1001",limit=1500,period=30}\n')
   assert.match(await runErr(['deploy', '--profile', 'e2e', join(tmp, 'qc-bad')]), /period must be 10 or 60/)
+  assert.equal(workers.has('e2e:qc-bad-worker'), false)
+  writeFileSync(join(tmp, 'qc-bad', 'vrt.toml'), 'name="qc-bad-worker"\nmainModule="main.js"\ncompatibilityDate="2024-09-25"\n\n[bindings.vectorize]\nVECTORIZE={index_name="docs-index",dimensions=4,metric="cosine"}\n')
+  assert.match(await runErr(['deploy', '--profile', 'e2e', join(tmp, 'qc-bad')]), /immutable dimensions\/metric/)
   assert.equal(workers.has('e2e:qc-bad-worker'), false)
   writeFileSync(join(tmp, 'qc-bad', 'vrt.toml'), 'name="qc-bad-worker"\nmainModule="main.js"\ncompatibilityDate="2024-09-25"\n\n[bindings.flagship]\nFLAGS="missing-app"\n')
   assert.match(await runErr(['deploy', '--profile', 'e2e', join(tmp, 'qc-bad')]), /Flagship app 'missing-app' is not declared/)

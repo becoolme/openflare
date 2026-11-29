@@ -66,6 +66,8 @@ USAGE:
   of queues send <name|queue-id> [body] [--file <f|->] [--content-type text|json|bytes] [--delay-secs <n>]
   of queues stats <name|queue-id>
   of flagship list|get|put|delete|publish [args] [--profile <name>]   (control plane)
+  of vectorize list|create|delete [args] [--profile <name>]            (control plane)
+  of secrets-store list|put|delete|publish [args] [--profile <name>]     (control plane)
   of check [--env <name>] [--var K:V]… [--tag <t>] [--config-sandbox node|worker] <worker_dir>
   of build [--env <name>] [--var K:V]… [--tag <t>] [--config-sandbox node|worker] <worker_dir>
   of promote --root <dir> [--worker <name|workerId>] <version_id>
@@ -265,6 +267,8 @@ async fn run(args: Vec<String>) -> Result<(), String> {
         "d1" => cmd_d1(&args[1..]).await,
         "queues" => cmd_queues(&args[1..]).await,
         "flagship" => cmd_flagship(&args[1..]).await,
+        "vectorize" => cmd_vectorize(&args[1..]).await,
+        "secrets-store" => cmd_secrets_store(&args[1..]).await,
         "deploy" => cmd_deploy(&args[1..]).await,
         "delete" => cmd_delete_plane(&args[1..]).await,
         "check" | "build" => cmd_check(&args[1..]),
@@ -2794,6 +2798,198 @@ async fn cmd_d1_data(args: &[String], pos: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+async fn publish_secrets_store_change(
+    client: &vrt_local::plane::PlaneClient,
+    cell: &str,
+) -> Result<serde_json::Value, String> {
+    client
+        .post(
+            &format!("/api/v1/cells/{cell}/publish"),
+            serde_json::json!({"cause": "SECRETS_STORE"}),
+        )
+        .await
+        .map_err(|e| {
+            format!(
+                "Secrets Store changed, but publishing the cell failed: {e}; retry the command or run `of secrets-store publish` before relying on the change"
+            )
+        })
+}
+
+fn valid_secrets_store_identifier(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 100
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-'))
+}
+
+async fn cmd_secrets_store(args: &[String]) -> Result<(), String> {
+    let pos = positional(args);
+    let action = pos.first().map(String::as_str).unwrap_or("");
+    let arity_ok = match action {
+        "list" | "ls" | "publish" => pos.len() == 1,
+        "put" | "delete" | "rm" => pos.len() == 3,
+        _ => false,
+    };
+    if !arity_ok {
+        return Err("usage: of secrets-store list|put <store-id> <secret-name>|delete <store-id> <secret-name>|publish [--profile <name>] (put reads the value from stdin)".into());
+    }
+    let (client, cell, team) = plane_context(args).await?;
+    let base = format!("/api/v1/cells/{cell}/teams/{team}/secrets-store");
+    match action {
+        "list" | "ls" => print_json(&client.get(&base).await?),
+        "publish" => {
+            let published = client
+                .post(
+                    &format!("/api/v1/cells/{cell}/publish"),
+                    serde_json::json!({"cause": "SECRETS_STORE"}),
+                )
+                .await?;
+            print_json(&serde_json::json!({
+                "published": true,
+                "revision": published.get("revision"),
+            }));
+        }
+        "put" => {
+            let store_id = pos.get(1).expect("arity checked");
+            let secret_name = pos.get(2).expect("arity checked");
+            if !valid_secrets_store_identifier(store_id) || !valid_secrets_store_identifier(secret_name) {
+                return Err("Secrets Store store-id and secret-name must match [A-Za-z0-9_.-]{1,100}".into());
+            }
+            let mut value = String::new();
+            std::io::stdin()
+                .read_to_string(&mut value)
+                .map_err(|e| format!("read secret value from stdin: {e}"))?;
+            let value = value.trim_end_matches(['\n', '\r']).to_string();
+            if value.is_empty() || value.len() > 64 * 1024 {
+                return Err("Secrets Store value must be UTF-8 text of 1 byte to 64 KiB".into());
+            }
+            let store_seg = vrt_local::plane::id_segment(store_id)?;
+            let secret_seg = vrt_local::plane::id_segment(secret_name)?;
+            client
+                .put(
+                    &format!("{base}/{store_seg}/{secret_seg}"),
+                    serde_json::json!({"value": value}),
+                )
+                .await?;
+            let published = publish_secrets_store_change(&client, &cell).await?;
+            print_json(&serde_json::json!({
+                "storeId": store_id,
+                "secretName": secret_name,
+                "published": true,
+                "revision": published.get("revision"),
+            }));
+        }
+        "delete" | "rm" => {
+            let store_id = pos.get(1).expect("arity checked");
+            let secret_name = pos.get(2).expect("arity checked");
+            if !valid_secrets_store_identifier(store_id) || !valid_secrets_store_identifier(secret_name) {
+                return Err("Secrets Store store-id and secret-name must match [A-Za-z0-9_.-]{1,100}".into());
+            }
+            let store_seg = vrt_local::plane::id_segment(store_id)?;
+            let secret_seg = vrt_local::plane::id_segment(secret_name)?;
+            client
+                .delete(&format!("{base}/{store_seg}/{secret_seg}"))
+                .await?;
+            let published = publish_secrets_store_change(&client, &cell).await?;
+            print_json(&serde_json::json!({
+                "storeId": store_id,
+                "secretName": secret_name,
+                "deleted": true,
+                "published": true,
+                "revision": published.get("revision"),
+            }));
+        }
+        _ => unreachable!("secrets-store arity validation rejects unknown actions"),
+    }
+    Ok(())
+}
+
+fn valid_vectorize_index_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 64
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+        && !name.starts_with('-')
+        && !name.ends_with('-')
+}
+
+async fn vectorize_index_id(
+    client: &vrt_local::plane::PlaneClient,
+    base: &str,
+    team: &str,
+    wanted: &str,
+) -> Result<String, String> {
+    let list = resource_list(client, &format!("{base}?teamId={team}")).await?;
+    vrt_local::plane::resolve_named_resource(&list, "indexes", "index_id", "name", wanted)
+}
+
+async fn cmd_vectorize(args: &[String]) -> Result<(), String> {
+    let pos = positional(args);
+    let action = pos.first().map(String::as_str).unwrap_or("");
+    let arity_ok = match action {
+        "list" | "ls" => pos.len() == 1,
+        "create" => pos.len() == 2,
+        "delete" | "rm" => pos.len() == 2,
+        _ => false,
+    };
+    if !arity_ok {
+        return Err("usage: of vectorize list|create <name> --dimensions <n> --metric <cosine|euclidean|dot-product>|delete <name|index-id> [--wait-ms <n>] [--profile <name>]".into());
+    }
+    let (client, cell, team) = plane_context(args).await?;
+    let base = format!("/api/v1/cells/{cell}/vectorize/indexes");
+    match action {
+        "list" | "ls" => print_json(&resource_list(&client, &format!("{base}?teamId={team}")).await?),
+        "create" => {
+            let name = pos.get(1).expect("arity checked");
+            if !valid_vectorize_index_name(name) {
+                return Err("Vectorize index name must be 1-64 lowercase kebab-case characters".into());
+            }
+            let dimensions = num_flag::<u32>(args, "--dimensions")?
+                .ok_or("vectorize create requires --dimensions <n>")?;
+            if !(1..=1536).contains(&dimensions) {
+                return Err("--dimensions must be within 1..=1536".into());
+            }
+            let metric = arg(args, "--metric")
+                .ok_or("vectorize create requires --metric <cosine|euclidean|dot-product>")?;
+            if !matches!(metric, "cosine" | "euclidean" | "dot-product") {
+                return Err("--metric must be cosine, euclidean, or dot-product".into());
+            }
+            print_json(
+                &client
+                    .post(
+                        &base,
+                        serde_json::json!({
+                            "teamId": team,
+                            "name": name,
+                            "dimensions": dimensions,
+                            "metric": metric,
+                        }),
+                    )
+                    .await?,
+            );
+        }
+        "delete" | "rm" => {
+            let wanted = pos.get(1).expect("arity checked");
+            let index_id = vectorize_index_id(&client, &base, &team, wanted).await?;
+            let segment = vrt_local::plane::id_segment(&index_id)?;
+            let submitted = client.delete(&format!("{base}/{segment}")).await?;
+            if let Some(op_id) = submitted.get("opId").and_then(|v| v.as_str()) {
+                let wait_ms = cell_op_wait_ms(args)?;
+                print_json(
+                    &wait_plane_op(&client, &cell, op_id, wait_ms, "vectorize", "STORAGE_PURGE")
+                        .await?,
+                );
+            } else {
+                print_json(&submitted);
+            }
+        }
+        _ => unreachable!("vectorize arity validation rejects unknown actions"),
+    }
+    Ok(())
+}
+
 async fn cmd_d1(args: &[String]) -> Result<(), String> {
     let pos = positional(args);
     let action = pos.first().map(String::as_str).unwrap_or("");
@@ -3252,7 +3448,7 @@ async fn cmd_deploy_plane(
                         bindings.iter().any(|binding| {
                             !matches!(
                                 binding.get("type").and_then(|v| v.as_str()),
-                                Some("KV") | Some("R2") | Some("D1") | Some("QUEUE") | Some("SERVICE") | Some("ASSETS") | Some("WORKER_LOADER") | Some("UNSAFE_EVAL") | Some("IMAGES") | Some("BROWSER") | Some("ANALYTICS_ENGINE") | Some("RATELIMIT") | Some("SEND_EMAIL") | Some("FLAGSHIP")
+                                Some("KV") | Some("R2") | Some("D1") | Some("QUEUE") | Some("SERVICE") | Some("ASSETS") | Some("WORKER_LOADER") | Some("UNSAFE_EVAL") | Some("IMAGES") | Some("BROWSER") | Some("ANALYTICS_ENGINE") | Some("RATELIMIT") | Some("SEND_EMAIL") | Some("FLAGSHIP") | Some("VECTORIZE") | Some("SECRETS_STORE")
                             )
                         })
                     });
