@@ -141,8 +141,12 @@ impl BrowserRunExecutor {
         if config.timeout_ms == 0 || config.timeout_ms > 120_000 {
             return Err("browser_run timeoutMs must be 1..120000".to_string());
         }
-        if config.max_result_bytes == 0 || config.max_result_bytes > 8 * 1024 * 1024 {
-            return Err("browser_run maxResultBytes must be 1..8388608".to_string());
+        // The control plane's cell-op ack endpoint reads at most 2 MiB,
+        // including the ack envelope and JSON escaping. Keep results well
+        // below that boundary; larger screenshots/PDFs need a future artifact
+        // handoff rather than silent redelivery loops.
+        if config.max_result_bytes == 0 || config.max_result_bytes > 1024 * 1024 {
+            return Err("browser_run maxResultBytes must be 1..1048576".to_string());
         }
         let timeout = Duration::from_millis(config.timeout_ms);
         let http = reqwest::Client::builder()
