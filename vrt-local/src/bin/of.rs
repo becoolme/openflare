@@ -2893,7 +2893,6 @@ async fn cmd_deploy_plane(
     let meta = serde_json::to_value(&g.meta).map_err(|e| e.to_string())?;
     for (field, label) in [
         ("hostnames", "custom hostnames"),
-        ("queueConsumers", "queue consumers"),
         ("durableObjectBindings", "durable object bindings"),
         ("durableObjectMigrations", "durable object migrations"),
         ("workflows", "workflows"),
@@ -2978,6 +2977,13 @@ async fn cmd_deploy_plane(
         meta.get("bindings").unwrap_or(&serde_json::Value::Null),
     )
     .await?;
+    let queue_consumers = vrt_local::plane::translate_plane_queue_consumers(
+        &client,
+        cell,
+        team,
+        meta.get("queueConsumers"),
+    )
+    .await?;
     let mut body = serde_json::json!({
         "versionId": fresh_version_id()?,
         "mainModule": main_module,
@@ -2985,6 +2991,7 @@ async fn cmd_deploy_plane(
         "compatibilityDate": meta.get("compatibilityDate").cloned().unwrap_or_else(|| serde_json::json!("2025-01-01")),
         "compatibilityFlags": meta.get("compatibilityFlags").cloned().unwrap_or_else(|| serde_json::json!([])),
         "crons": meta.get("crons").cloned().unwrap_or_else(|| serde_json::json!([])),
+        "queueConsumers": queue_consumers,
         "bindings": bindings,
         "activate": true,
         "publish": true,
@@ -3027,10 +3034,6 @@ async fn cmd_deploy_plane(
                         })
                     });
                 unsupported_binding
-                    || version
-                        .get("queueConsumers")
-                        .and_then(|v| v.as_array())
-                        .is_some_and(|a| !a.is_empty())
                     || version
                         .get("tailConsumers")
                         .and_then(|v| v.as_array())

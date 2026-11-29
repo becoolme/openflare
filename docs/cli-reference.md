@@ -138,6 +138,10 @@ Control-plane `queues send` publishes one UTF-8 message through an async
 currently accepts text-shaped bodies even when the declared content type is
 `bytes`, so non-UTF-8 input is rejected rather than corrupted. `queues update`
 is a direct PATCH for delivery delay; `queues stats` is a direct read API.
+Control-plane deploy translates `queues.consumers` / `[[queueConsumers]]` by
+resolving queue and dead-letter queue names or ids through the plane, validating
+batch/retry/concurrency bounds before submission, and treating the deployed
+config as authoritative for the consumer set.
 
 Control-plane runtime e2e is opt-in because it needs an already-running
 all-in-one plane/cell/runtime stack. With that stack up, run

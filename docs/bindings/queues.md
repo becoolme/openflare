@@ -148,6 +148,17 @@ accepts UTF-8 string bodies even for `contentType=bytes`; the CLI therefore
 rejects non-UTF-8 input instead of corrupting binary data. JSON content is
 validated client-side. `update` and `stats` are direct APIs, not ops.
 
+Control-plane `of deploy` also translates `queues.consumers` /
+`[[queueConsumers]]` into the plane version schema. Queue and dead-letter queue
+references may use a unique team-scoped display name or server-minted id; the
+CLI resolves them before submission and fails closed on missing or ambiguous
+resources. `deadLetterQueue` must differ from `queue`, duplicate consumers are
+rejected, and consumer numeric bounds match the plane schema (`maxBatchSize`
+1–100, `maxBatchTimeoutMs` whole seconds up to 60000, `maxRetries` 0–100,
+`retryDelaySeconds` 0–86400, `maxConcurrency` 1–1000). Deploying a config with
+no consumers is authoritative and removes the worker's previous consumers, just
+like other version-scoped config.
+
 ## Unsupported keys and error shape
 
 - `queues` may only contain `producers` and `consumers` — anything else
@@ -176,3 +187,4 @@ validated client-side. `update` and `stats` are direct APIs, not ops.
 ## Changelog
 
 - 2026-11-29: Documented control-plane queue update, send, stats, asynchronous send semantics, and the UTF-8 body boundary.
+- 2026-11-29: Documented control-plane deploy translation for queue consumers, including id resolution, DLQ validation, numeric bounds, and authoritative removal semantics.

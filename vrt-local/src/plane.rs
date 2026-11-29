@@ -666,6 +666,194 @@ pub async fn translate_plane_bindings(
     Ok(out)
 }
 
+fn queue_row_identity(row: &serde_json::Value) -> Option<(String, String)> {
+    let id = row_string(row, "queue_id", "queueId")?;
+    let name = row.get("name").and_then(|v| v.as_str())?;
+    Some((id.to_string(), name.to_string()))
+}
+
+fn resolve_queue_row(list: &serde_json::Value, wanted: &str) -> Result<(String, String), String> {
+    let rows = list
+        .get("queues")
+        .and_then(|v| v.as_array())
+        .ok_or("plane response has no queues list")?;
+    let mut by_name = Vec::new();
+    for row in rows {
+        let Some((id, name)) = queue_row_identity(row) else {
+            continue;
+        };
+        if id == wanted {
+            return Ok((id, name));
+        }
+        if name == wanted {
+            by_name.push((id, name));
+        }
+    }
+    match by_name.as_slice() {
+        [(id, name)] => Ok((id.clone(), name.clone())),
+        [] => Err(format!("queue '{wanted}' not found")),
+        _ => Err(format!("queue name '{wanted}' is ambiguous; use its id")),
+    }
+}
+
+fn queue_consumer_u64(
+    object: &serde_json::Map<String, serde_json::Value>,
+    key: &str,
+    index: usize,
+    maximum: u64,
+) -> Result<Option<u64>, String> {
+    let Some(value) = object.get(key) else {
+        return Ok(None);
+    };
+    if value.is_null() {
+        return Ok(None);
+    }
+    let number = value
+        .as_u64()
+        .ok_or_else(|| format!("queueConsumers[{index}].{key} must be an integer"))?;
+    if number > maximum {
+        return Err(format!(
+            "queueConsumers[{index}].{key} must be at most {maximum}"
+        ));
+    }
+    Ok(Some(number))
+}
+
+/// Translate normalized `queueConsumers` config into the plane's version
+/// schema. Standalone derives queue ids locally; the control plane owns
+/// server-minted queue ids, so display names are resolved through the plane
+/// and ambiguous names fail closed before the worker is created or replaced.
+pub async fn translate_plane_queue_consumers(
+    client: &PlaneClient,
+    cell: &str,
+    team: &str,
+    value: Option<&serde_json::Value>,
+) -> Result<Vec<serde_json::Value>, String> {
+    let Some(value) = value else {
+        return Ok(Vec::new());
+    };
+    if value.is_null() {
+        return Ok(Vec::new());
+    }
+    let rows = value.as_array().ok_or("queueConsumers must be an array")?;
+    if rows.len() > 100 {
+        return Err("queueConsumers accepts at most 100 entries".into());
+    }
+    if rows.is_empty() {
+        return Ok(Vec::new());
+    }
+    let list = client
+        .get(&format!("/api/v1/cells/{cell}/queues?teamId={team}"))
+        .await?;
+    let mut out = Vec::with_capacity(rows.len());
+    let mut seen = std::collections::BTreeSet::new();
+    for (index, row) in rows.iter().enumerate() {
+        let object = row
+            .as_object()
+            .ok_or_else(|| format!("queueConsumers[{index}] must be an object"))?;
+        for key in object.keys() {
+            if !matches!(
+                key.as_str(),
+                "queue"
+                    | "deadLetterQueue"
+                    | "maxBatchSize"
+                    | "maxBatchTimeoutMs"
+                    | "maxRetries"
+                    | "retryDelaySeconds"
+                    | "maxConcurrency"
+            ) {
+                return Err(format!("queueConsumers[{index}] has unknown field '{key}'"));
+            }
+        }
+        let wanted = object
+            .get("queue")
+            .and_then(|v| v.as_str())
+            .filter(|v| !v.is_empty())
+            .ok_or_else(|| format!("queueConsumers[{index}].queue must be a non-empty string"))?;
+        let (queue_id, queue_name) = resolve_queue_row(&list, wanted).map_err(|e| {
+            format!("queueConsumers[{index}]: {e}; create it with `of queues create`")
+        })?;
+        if !seen.insert(queue_id.clone()) {
+            return Err(format!(
+                "queueConsumers[{index}] duplicates queue '{queue_name}'"
+            ));
+        }
+        let dead_letter = match object.get("deadLetterQueue") {
+            None | Some(serde_json::Value::Null) => None,
+            Some(value) => Some(value.as_str().filter(|v| !v.is_empty()).ok_or_else(|| {
+                format!("queueConsumers[{index}].deadLetterQueue must be a non-empty string")
+            })?),
+        };
+        let dead_letter = dead_letter
+            .map(|wanted| {
+                resolve_queue_row(&list, wanted)
+                    .map_err(|e| format!("queueConsumers[{index}].deadLetterQueue: {e}"))
+            })
+            .transpose()?;
+        if let Some((dead_id, _)) = &dead_letter {
+            if dead_id == &queue_id {
+                return Err(format!(
+                    "queueConsumers[{index}] deadLetterQueue must differ from queue"
+                ));
+            }
+        }
+        let max_batch_size = queue_consumer_u64(object, "maxBatchSize", index, 100)?
+            .map(|v| {
+                if v == 0 {
+                    Err(format!(
+                        "queueConsumers[{index}].maxBatchSize must be at least 1"
+                    ))
+                } else {
+                    Ok(v)
+                }
+            })
+            .transpose()?;
+        let max_batch_timeout_ms = queue_consumer_u64(object, "maxBatchTimeoutMs", index, 60_000)?;
+        if max_batch_timeout_ms.is_some_and(|v| v % 1000 != 0) {
+            return Err(format!(
+                "queueConsumers[{index}].maxBatchTimeoutMs must be whole seconds"
+            ));
+        }
+        let max_retries = queue_consumer_u64(object, "maxRetries", index, 100)?;
+        let retry_delay_seconds = queue_consumer_u64(object, "retryDelaySeconds", index, 86_400)?;
+        let max_concurrency = queue_consumer_u64(object, "maxConcurrency", index, 1000)?
+            .map(|v| {
+                if v == 0 {
+                    Err(format!(
+                        "queueConsumers[{index}].maxConcurrency must be at least 1"
+                    ))
+                } else {
+                    Ok(v)
+                }
+            })
+            .transpose()?;
+        let mut translated = serde_json::json!({
+            "queueId": queue_id,
+            "queueName": queue_name,
+        });
+        if let Some((dead_id, _)) = dead_letter {
+            translated["deadLetterQueueId"] = serde_json::json!(dead_id);
+        }
+        if let Some(v) = max_batch_size {
+            translated["maxBatchSize"] = serde_json::json!(v);
+        }
+        if let Some(v) = max_batch_timeout_ms {
+            translated["maxBatchTimeoutMs"] = serde_json::json!(v);
+        }
+        if let Some(v) = max_retries {
+            translated["maxRetries"] = serde_json::json!(v);
+        }
+        if let Some(v) = retry_delay_seconds {
+            translated["retryDelaySeconds"] = serde_json::json!(v);
+        }
+        if let Some(v) = max_concurrency {
+            translated["maxConcurrency"] = serde_json::json!(v);
+        }
+        out.push(translated);
+    }
+    Ok(out)
+}
+
 fn row_string<'a>(row: &'a serde_json::Value, snake: &str, camel: &str) -> Option<&'a str> {
     row.get(snake)
         .or_else(|| row.get(camel))
