@@ -146,7 +146,9 @@ config as authoritative for the consumer set. `[version_metadata]` /
 the runtime object is synthesized by the control plane. `[observability]` is
 version-scoped and passed through with its normalized sampling gates. `[quotas]`
 (and wrangler `[limits]`) is default-filled, bounds-checked, and carried on the
-version record. Binding families the CLI
+version record. `tailConsumers` and `streamingTailConsumers` resolve same-team
+target worker names through the plane, reject missing/duplicate/self targets,
+and forbid one worker from occupying both channels. Binding families the CLI
 cannot translate are rejected before submission — they are never silently
 dropped.
 

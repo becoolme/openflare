@@ -763,6 +763,87 @@ pub async fn translate_plane_bindings(
     Ok(out)
 }
 
+fn valid_plane_worker_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 63
+        && name
+            .bytes()
+            .next()
+            .is_some_and(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+}
+
+/// Resolve normalized tail-consumer entries (`{service = "worker-name"}`) to
+/// control-plane worker ids. The plane's worker id is deterministic
+/// (`team:name`), but the target is still fetched first so a typo cannot create
+/// a dangling trace consumer.
+pub async fn translate_plane_tail_consumers(
+    client: &PlaneClient,
+    cell: &str,
+    team: &str,
+    current_worker: &str,
+    value: Option<&serde_json::Value>,
+    label: &str,
+) -> Result<Vec<String>, String> {
+    let Some(value) = value else {
+        return Ok(Vec::new());
+    };
+    if value.is_null() {
+        return Ok(Vec::new());
+    }
+    let rows = value
+        .as_array()
+        .ok_or_else(|| format!("{label} must be an array"))?;
+    if rows.len() > 16 {
+        return Err(format!("{label} accepts at most 16 entries"));
+    }
+    let mut out = Vec::with_capacity(rows.len());
+    let mut seen = std::collections::BTreeSet::new();
+    for (index, row) in rows.iter().enumerate() {
+        let object = row
+            .as_object()
+            .ok_or_else(|| format!("{label}[{index}] must be an object"))?;
+        for key in object.keys() {
+            if key != "service" {
+                return Err(format!("{label}[{index}] has unknown field '{key}'"));
+            }
+        }
+        let service = object
+            .get("service")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| format!("{label}[{index}].service must be a worker name"))?;
+        if !valid_plane_worker_name(service) {
+            return Err(format!(
+                "{label}[{index}].service is not a valid control-plane worker name"
+            ));
+        }
+        if service == current_worker {
+            return Err(format!(
+                "{label}[{index}] cannot target the deploying worker itself"
+            ));
+        }
+        let path = format!("/api/v1/cells/{cell}/teams/{team}/workers/{service}");
+        if let Err(err) = client.get(&path).await {
+            if err.contains("HTTP 404") {
+                return Err(format!(
+                    "{label}[{index}] target worker '{service}' not found"
+                ));
+            }
+            return Err(err);
+        }
+        let id = format!("{team}:{service}");
+        if !seen.insert(id.clone()) {
+            return Err(format!(
+                "{label}[{index}] duplicates target worker '{service}'"
+            ));
+        }
+        out.push(id);
+    }
+    Ok(out)
+}
+
 fn queue_row_identity(row: &serde_json::Value) -> Option<(String, String)> {
     let id = row_string(row, "queue_id", "queueId")?;
     let name = row.get("name").and_then(|v| v.as_str())?;
