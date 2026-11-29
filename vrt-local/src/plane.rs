@@ -924,6 +924,113 @@ pub fn plane_version_metadata(bindings: &serde_json::Value) -> Result<Option<Str
     }
 }
 
+/// Plane Flagship app ids are stricter than standalone's generic identifier
+/// rule because they render into wrapped-binding names plane-side.
+pub fn valid_plane_flagship_app_id(app_id: &str) -> bool {
+    !app_id.is_empty()
+        && app_id.len() <= 128
+        && app_id.bytes().all(|b| {
+            b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b':' | b'-')
+        })
+}
+
+/// Extract normalized `[bindings].flagship` entries (`binding -> appId`) and
+/// validate the plane app-id charset without touching network state.
+pub fn plane_flagship_binding_apps(
+    bindings: &serde_json::Value,
+) -> Result<std::collections::BTreeMap<String, String>, String> {
+    let mut out = std::collections::BTreeMap::new();
+    match bindings.get("flagship") {
+        None | Some(serde_json::Value::Null) => {}
+        Some(serde_json::Value::Object(map)) => {
+            for (name, value) in map {
+                let app_id = value.as_str().ok_or_else(|| {
+                    format!("[bindings].flagship.{name} must be an app-id string")
+                })?;
+                if !valid_plane_flagship_app_id(app_id) {
+                    return Err(format!(
+                        "flagship binding {name} appId must match [A-Za-z0-9_.:-]{{1,128}}"
+                    ));
+                }
+                out.insert(name.clone(), app_id.to_string());
+            }
+        }
+        _ => return Err("[bindings].flagship must be a binding-to-app-id object".into()),
+    }
+    Ok(out)
+}
+
+/// Return the bound Flagship apps that are neither declared by the deploying
+/// project's `flagship.json` nor already present in the plane app store.
+pub async fn missing_plane_flagship_apps(
+    client: &PlaneClient,
+    cell: &str,
+    team: &str,
+    required: &std::collections::BTreeSet<String>,
+    local: &std::collections::BTreeSet<String>,
+) -> Result<Vec<String>, String> {
+    let unresolved: std::collections::BTreeSet<String> = required
+        .iter()
+        .filter(|id| !local.contains(*id))
+        .cloned()
+        .collect();
+    if unresolved.is_empty() {
+        return Ok(Vec::new());
+    }
+    let response = client
+        .get(&format!(
+            "/api/v1/cells/{cell}/teams/{team}/flagship/apps"
+        ))
+        .await?;
+    let apps = response
+        .get("apps")
+        .and_then(|v| v.as_array())
+        .ok_or("plane flagship app list response has an invalid shape")?;
+    let mut existing = std::collections::BTreeSet::new();
+    for app in apps {
+        let app_id = app
+            .get("appId")
+            .and_then(|v| v.as_str())
+            .ok_or("plane flagship app list response has an invalid appId")?;
+        existing.insert(app_id.to_string());
+    }
+    Ok(unresolved
+        .into_iter()
+        .filter(|id| !existing.contains(id))
+        .collect())
+}
+
+/// Upsert the explicitly file-provided Flagship apps. This mirrors the
+/// standalone per-app merge semantics: named apps are overwritten, unnamed
+/// apps are left untouched, and deploy never deletes store rows.
+pub async fn upsert_plane_flagship_apps(
+    client: &PlaneClient,
+    cell: &str,
+    team: &str,
+    apps: &[snapshot_protocol::compute_desired::FlagshipAppDesired],
+) -> Result<usize, String> {
+    for app in apps {
+        if !valid_plane_flagship_app_id(&app.app_id) {
+            return Err(format!(
+                "flagship app '{}' does not match the plane app-id charset",
+                app.app_id
+            ));
+        }
+        let config: serde_json::Value = serde_json::from_str(&app.config)
+            .map_err(|_| format!("flagship app '{}' has invalid serialized config", app.app_id))?;
+        let segment = id_segment(&app.app_id)?;
+        client
+            .put(
+                &format!(
+                    "/api/v1/cells/{cell}/teams/{team}/flagship/apps/{segment}"
+                ),
+                serde_json::json!({ "config": config }),
+            )
+            .await?;
+    }
+    Ok(apps.len())
+}
+
 /// Translate the user-facing resource names in `[bindings]` into the
 /// plane's server-minted ids. KV/D1/queue accepts either the display name
 /// or the id (ids win), while R2's wire resource id is the bucket name.
@@ -938,6 +1045,7 @@ pub async fn translate_plane_bindings(
     let d1_cfg = object_entries(bindings.get("d1"));
     let queue_cfg = object_entries(bindings.get("queue"));
     let service_cfg = object_entries(bindings.get("service"));
+    let flagship_cfg = plane_flagship_binding_apps(bindings)?;
     let send_email_cfg = match bindings.get("sendEmail") {
         None | Some(serde_json::Value::Null) => Vec::new(),
         Some(serde_json::Value::Object(map)) => {
@@ -966,7 +1074,6 @@ pub async fn translate_plane_bindings(
         ("hyperdrive", "Hyperdrive bindings"),
         ("assets", "asset bindings"),
         ("vectorize", "Vectorize bindings"),
-        ("flagship", "Flagship bindings"),
     ] {
         if bindings.get(key).is_some_and(non_empty_config) {
             return Err(format!(
@@ -1163,6 +1270,13 @@ pub async fn translate_plane_bindings(
                 .map_err(|_| "service props canonical JSON is not UTF-8")?);
         }
         push(binding)?;
+    }
+    for (name, app_id) in flagship_cfg {
+        push(serde_json::json!({
+            "name": name,
+            "type": "FLAGSHIP",
+            "resourceId": app_id,
+        }))?;
     }
     for (name, config) in send_email_cfg {
         let object = config.as_object().ok_or_else(|| {
@@ -1859,6 +1973,41 @@ mod tests {
                 serde_json::json!({"name":"UNSAFE","type":"UNSAFE_EVAL","resourceId":"unsafe-eval"}),
             ]
         );
+    }
+
+    #[tokio::test]
+    async fn flagship_translation_validates_app_id_without_io() {
+        let profile = PlaneProfile {
+            url: "http://127.0.0.1:9".into(),
+            token: token(),
+            cell_id: None,
+            team_id: None,
+        };
+        let client = PlaneClient::new(&profile).unwrap();
+        let out = translate_plane_bindings(
+            &client,
+            "local",
+            "local",
+            &serde_json::json!({"flagship": {"FLAGS": "checkout"}}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            out,
+            vec![serde_json::json!({"name":"FLAGS","type":"FLAGSHIP","resourceId":"checkout"})]
+        );
+        for value in [
+            serde_json::json!({"flagship": {"FLAGS": "bad$app"}}),
+            serde_json::json!({"flagship": {"FLAGS": 42}}),
+            serde_json::json!({"flagship": ["checkout"]}),
+        ] {
+            assert!(
+                translate_plane_bindings(&client, "local", "local", &value)
+                    .await
+                    .is_err(),
+                "{value}"
+            );
+        }
     }
 
     #[tokio::test]
