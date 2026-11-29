@@ -33,6 +33,12 @@ of kv key get|delete <key> (--namespace-id <id> | --namespace <title|id>) [--wai
 of kv key put <key> [value] (--namespace-id <id> | --namespace <title|id>) [--path <f|->]
                              [--expiration <unix-s>] [--expiration-ttl <s>] [--metadata <json>]
                              [--wait-ms <n>] [--profile <name>]
+of r2 bucket list|create|delete [args] [--profile <name>]
+of r2 object list --bucket <name> [--prefix <p>] [--cursor <c>] [--limit <n>] [--delimiter <d>] [--wait-ms <n>]
+of r2 object head <key> --bucket <name> [--wait-ms <n>]
+of r2 object get <key> --bucket <name> [--output <f|->] [--wait-ms <n>]
+of r2 object put <key> [body] --bucket <name> [--file <f|->] [--content-type <type>] [--metadata <json>] [--wait-ms <n>]
+of r2 object delete <key> [key...] --bucket <name> [--wait-ms <n>]
 of secret put --root <dir> <secret_ref>        (standalone; value on stdin)
 of secret rm  --root <dir> <secret_ref>
 of secret ls  --root <dir>
@@ -80,6 +86,18 @@ The CLI waits up to `--wait-ms` (default 10000, maximum 30000). A timeout means
 the op outcome is unknown and a write may still complete later; it is never
 reported as success. `expirationTtl` must be at least 60 seconds and is
 mutually exclusive with absolute `expiration`.
+
+Control-plane R2 object operations use the same bounded cell-op waiting model.
+`put` accepts a small inline text body, `--file <path>`, `--file -`, or stdin
+when neither is present. File and stdin bodies are binary-safe and preserved
+exactly; the CLI base64-encodes them locally for the plane op channel. The
+control-plane inline object limit is 4 MiB, much lower than the runtime binding
+multipart ceiling. `--metadata` must be a JSON object whose values are strings.
+Without `--output`, `get` prints the terminal JSON result including `bodyBase64`
+plus the plane's UTF-8 `body` view. With `--output <path>` the exact bytes are
+written atomically with mode 0600 and the body fields are omitted from the JSON;
+`--output -` writes only the raw bytes to stdout. `delete` accepts up to 1000
+keys in one command.
 
 Control-plane `versions list` prints the plane's version records as JSON.
 `rollback` activates an existing version through the plane and publishes the
