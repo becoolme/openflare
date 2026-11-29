@@ -69,6 +69,15 @@ if [ -n "$ids" ]; then
   echo "$ids" | xargs docker rm -f >/dev/null 2>&1 || true
 fi
 
+step "pull digest-pinned container images"
+# workerd deliberately does not pull ordinary tenant image references; the
+# platform image supply chain must make the exact digest available locally.
+# The same is true for the digest-pinned egress interceptor in this overlay.
+# Pulling here keeps the acceptance hermetic instead of depending on whatever
+# happened to remain in the developer's Docker cache.
+docker pull "$INTERCEPTOR" >/dev/null
+docker pull "$APP_IMAGE" >/dev/null
+
 step "compose up --wait (project $PROJECT)"
 if [ "${VRT_USE_EXISTING_IMAGE:-0}" = "1" ]; then
   "${DC[@]}" up -d --no-build --wait
@@ -142,6 +151,27 @@ SESSION="$TENANT_SESSION"
 count="$(docker ps -q --filter "label=dev.workerd.session=$SESSION" | wc -l | tr -d ' ')"
 [ "$count" -eq 2 ] || { echo "expected exactly one app + sidecar pair, got $count container(s)" >&2; exit 1; }
 echo "session=$SESSION containers=$count appImage=$APP_IMAGE"
+
+step "assert sidecar ingress is loopback-only"
+proxy_id=""
+for id in $(docker ps -q --filter "label=dev.workerd.session=$SESSION"); do
+  name="$(docker inspect -f '{{.Name}}' "$id" 2>/dev/null || true)"
+  case "$name" in
+    *-proxy) proxy_id="$id"; break ;;
+  esac
+done
+[ -n "$proxy_id" ] || { echo "sidecar container missing" >&2; exit 1; }
+[ "$(docker inspect -f '{{.HostConfig.PublishAllPorts}}' "$proxy_id")" = "false" ] || {
+  echo "sidecar still uses PublishAllPorts" >&2
+  exit 1
+}
+host_ip="$(docker inspect -f '{{(index (index .NetworkSettings.Ports "39001/tcp") 0).HostIp}}' "$proxy_id")"
+host_port="$(docker inspect -f '{{(index (index .NetworkSettings.Ports "39001/tcp") 0).HostPort}}' "$proxy_id")"
+[ "$host_ip" = "127.0.0.1" ] || { echo "sidecar ingress HostIp=$host_ip" >&2; exit 1; }
+case "$host_port" in
+  ''|*[!0-9]*) echo "sidecar ingress HostPort is not ephemeral numeric: $host_port" >&2; exit 1 ;;
+esac
+echo "sidecarIngress=127.0.0.1:$host_port"
 
 step "assert descriptor enables ownership-aware reaper"
 descriptor="$(${DC[@]} exec -T vrt sh -c 'cat /data/container-agent/descriptors/*.json' 2>/dev/null || true)"
