@@ -37,12 +37,17 @@ use tokio::sync::{watch, OwnedSemaphorePermit, Semaphore};
 use tokio::task::JoinSet;
 
 mod control_api;
+mod control_auth;
 mod docker_control;
 mod lease;
 mod policy;
 mod policy_transport;
 mod reaper;
 
+pub use control_auth::{
+    encode_activity_claim, sign_activity_claim, ActivityIdentity, ControlAuthConfig,
+    MAX_CLAIM_FUTURE_MS,
+};
 pub use docker_control::DockerControl;
 pub use lease::{FsLeaseWatcher, LeaseWatchConfig};
 pub use policy::{PolicyConfig, PolicyError};
@@ -204,6 +209,8 @@ where
             control_listener,
             activity,
             reaper_config.max_control_body_bytes,
+            reaper_config.control_auth.clone(),
+            reaper_config.session_id.clone(),
             shutdown_rx.clone(),
         ));
         tracing::info!(

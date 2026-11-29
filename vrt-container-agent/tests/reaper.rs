@@ -4,6 +4,8 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use hmac::{Hmac, Mac};
+use sha2::Sha256;
 use tempfile::TempDir;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{UnixListener, UnixStream};
@@ -12,6 +14,8 @@ use tokio::task::JoinHandle;
 use vrt_container_agent::{serve, AgentConfig, AgentError, LeaseWatchConfig, ReaperConfig};
 
 const SESSION: &str = "test-session";
+const UNIQUE: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+const ACTOR: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
 
 #[derive(Clone, Default)]
 struct DockerState {
@@ -35,6 +39,17 @@ impl DockerState {
 
     fn stop_calls(&self) -> Vec<String> {
         self.inner.lock().unwrap().stop_calls.clone()
+    }
+}
+
+fn control_auth() -> vrt_container_agent::ControlAuthConfig {
+    vrt_container_agent::ControlAuthConfig {
+        tenant_id: "tenant:test".to_string(),
+        secret: vrt_securefs::parse_service_secret(
+            b"0123456789abcdef0123456789abcdef",
+            vrt_securefs::SecretPurpose::ServiceHmac,
+        )
+        .unwrap(),
     }
 }
 
@@ -86,6 +101,7 @@ impl ReaperHarness {
             sweep_interval: Duration::from_millis(20),
             stop_grace_seconds: 1,
             max_control_body_bytes: 1024,
+            control_auth: control_auth(),
             lease_watch,
         });
         let server = tokio::spawn(async move {
@@ -211,11 +227,41 @@ async fn wait_for_stop_count(state: &DockerState, count: usize) {
     );
 }
 
+fn sign_activity(body: &[u8]) -> String {
+    let secret = vrt_securefs::parse_service_secret(
+        b"0123456789abcdef0123456789abcdef",
+        vrt_securefs::SecretPurpose::ServiceHmac,
+    )
+    .unwrap();
+    let mut mac = <Hmac<Sha256> as Mac>::new_from_slice(secret.as_bytes()).unwrap();
+    mac.update(body);
+    hex::encode(mac.finalize().into_bytes())
+}
+
+fn canonical_container() -> String {
+    format!("workerd-{SESSION}-{UNIQUE}-{ACTOR}")
+}
+
+fn activity_body(container: &str) -> Vec<u8> {
+    let expires = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64
+        + 10_000;
+    format!(
+        "{{\"schemaVersion\":1,\"tenantId\":\"tenant:test\",\"workerId\":\"w-test\",\"className\":\"Counter\",\"uniqueKey\":\"{UNIQUE}\",\"actorId\":\"{ACTOR}\",\"container\":\"{container}\",\"expiresAtUnixMs\":{expires}}}"
+    )
+    .into_bytes()
+}
+
 async fn report_activity(control_path: &Path, container: &str) -> io::Result<String> {
-    let body = format!("{{\"container\":\"{container}\"}}");
+    let body = activity_body(container);
+    let signature = sign_activity(&body);
     let request = format!(
-        "POST /v1/activity HTTP/1.1\r\nHost: control\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-        body.len()
+        "POST /v1/activity HTTP/1.1\r\nHost: control\r\nContent-Length: {}\r\nX-Vrt-Activity-Sha256: {}\r\nConnection: close\r\n\r\n{}",
+        body.len(),
+        signature,
+        String::from_utf8_lossy(&body)
     );
     let mut stream = UnixStream::connect(control_path).await?;
     stream.write_all(request.as_bytes()).await?;
@@ -230,11 +276,12 @@ async fn activity_refreshes_then_silence_stops_app_and_sidecar() {
     // Let the startup sweep finish while the session is empty; objects inserted
     // afterwards are new-generation containers rather than restart unknowns.
     tokio::time::sleep(Duration::from_millis(60)).await;
-    harness.state.insert_running("app");
-    harness.state.insert_running("app-proxy");
+    let base = canonical_container();
+    harness.state.insert_running(&base);
+    harness.state.insert_running(&format!("{base}-proxy"));
 
     for _ in 0..4 {
-        let response = report_activity(&harness.control_path, "app").await.unwrap();
+        let response = report_activity(&harness.control_path, &base).await.unwrap();
         assert!(response.starts_with("HTTP/1.1 200"), "{response}");
         tokio::time::sleep(Duration::from_millis(40)).await;
     }
@@ -246,8 +293,8 @@ async fn activity_refreshes_then_silence_stops_app_and_sidecar() {
 
     wait_for_stop_count(&harness.state, 2).await;
     let calls = harness.state.stop_calls();
-    assert!(calls.contains(&"app".to_string()));
-    assert!(calls.contains(&"app-proxy".to_string()));
+    assert!(calls.contains(&base));
+    assert!(calls.contains(&format!("{base}-proxy")));
     harness.stop().await;
 }
 
@@ -317,8 +364,11 @@ async fn placement_holder_migration_stops_container_pair() {
 #[tokio::test]
 async fn control_api_rejects_proxy_identity_and_encoded_alias() {
     let harness = ReaperHarness::start(&[], 60_000).await;
-    for name in ["app-proxy", "encoded%2Fapp"] {
-        let response = report_activity(&harness.control_path, name).await.unwrap();
+    for name in [
+        format!("{}-proxy", canonical_container()),
+        canonical_container().replace(ACTOR, "encoded%2Fobject"),
+    ] {
+        let response = report_activity(&harness.control_path, &name).await.unwrap();
         assert!(response.starts_with("HTTP/1.1 400"), "{response}");
     }
     harness.stop().await;
