@@ -139,6 +139,13 @@ currently accepts text-shaped bodies even when the declared content type is
 `bytes`, so non-UTF-8 input is rejected rather than corrupted. `queues update`
 is a direct PATCH for delivery delay; `queues stats` is a direct read API.
 
+Control-plane runtime e2e is opt-in because it needs an already-running
+all-in-one plane/cell/runtime stack. With that stack up, run
+`PLANE_ADMIN_TOKEN=... npm run test:cli-runtime`; it builds `of`, performs
+login/deploy/hostname/status/versions/logs/delete through the real CLI, and
+asserts the worker's actual ingress response. It is intentionally not part of
+the default `npm test` path.
+
 Control-plane `versions list` prints the plane's version records as JSON.
 `rollback` activates an existing version through the plane and publishes the
 cell; it does not create a new version. Control-plane `hostnames` reads the
