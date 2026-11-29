@@ -3115,6 +3115,7 @@ mod tail_consumer_tests {
     }
 }
 
+#[cfg(test)]
 mod module_rules_tests {
     use super::*;
 
