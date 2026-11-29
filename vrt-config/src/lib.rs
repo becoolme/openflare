@@ -45,7 +45,10 @@ pub use capnp::{
     CACHE_SERVICE, MAX_VALUE_LEN, OUTBOUND_NETWORK_SERVICE, SYS_DIR_PREFIX,
 };
 pub use compat_flags::{is_experimental_compat_flag, is_tenant_allowed_compat_flag};
-pub use containers::{session_id_for_tenant, valid_digest_image_reference, valid_session_id};
+pub use containers::{
+    normalized_image_identity, normalized_image_registry, session_id_for_tenant,
+    valid_digest_image_reference, valid_session_id,
+};
 pub use egress::{EgressAllowEntry, EgressNameRule, EgressPolicy, EGRESS_POLICY_BINDING};
 pub use error::{BundleError, ConfigError};
 pub use launch_args::{

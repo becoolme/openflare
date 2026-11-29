@@ -380,13 +380,13 @@ impl DockerControl {
         else {
             return Ok(false);
         };
-        let Some(expected) = normalized_image_identity(reference) else {
+        let Some(expected) = vrt_config::normalized_image_identity(reference) else {
             return Ok(false);
         };
         Ok(repo_digests.iter().any(|value| {
             value
                 .as_str()
-                .and_then(normalized_image_identity)
+                .and_then(vrt_config::normalized_image_identity)
                 .is_some_and(|actual| actual == expected)
         }))
     }
@@ -774,50 +774,6 @@ fn decode_chunked_body(input: &[u8]) -> io::Result<Vec<u8>> {
     }
 }
 
-/// Normalize the registry/repository portion of an immutable reference using
-/// Docker Hub's legacy shorthand rules. The digest remains exact and separate.
-/// This is only an identity comparison helper; the original signed reference is
-/// still what gets pulled. Repository normalization must not merge different
-/// registries or namespaces because local presence of a same-digest private
-/// image must not become cross-repository authorization evidence.
-fn normalized_image_identity(reference: &str) -> Option<(String, &str)> {
-    if !vrt_config::valid_digest_image_reference(reference) {
-        return None;
-    }
-    let (repository, digest) = reference.rsplit_once('@')?;
-    let mut parts = repository.split('/');
-    let first = parts.next()?;
-    let (registry, path) = if first.contains('.') || first.contains(':') || first == "localhost" {
-        let path = parts.collect::<Vec<_>>().join("/");
-        (first, path)
-    } else {
-        ("docker.io", repository.to_string())
-    };
-    if path.is_empty() {
-        return None;
-    }
-    let registry = if registry == "index.docker.io" {
-        "docker.io"
-    } else {
-        registry
-    };
-    let path = if registry == "docker.io" && !path.contains('/') {
-        format!("library/{path}")
-    } else {
-        path
-    };
-    Some((format!("{registry}/{path}"), digest))
-}
-
-/// Docker-normalized registry identity (`host[:port]`) for an immutable
-/// image reference. This helper is for credential-scope checks only and never
-/// implies pull authorization.
-pub(crate) fn normalized_image_registry(reference: &str) -> Option<String> {
-    let (repository, _) = normalized_image_identity(reference)?;
-    let (registry, _) = repository.split_once('/')?;
-    Some(registry.to_string())
-}
-
 fn percent_encode(input: &[u8]) -> String {
     let mut out = String::new();
     for byte in input {
@@ -1067,32 +1023,6 @@ mod tests {
         let wire =
             b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n";
         assert!(parse_response(wire).is_err());
-    }
-
-    #[test]
-    fn docker_hub_shorthand_normalizes_without_merging_repository_authority() {
-        let digest = format!("sha256:{}", "a".repeat(64));
-        let short = format!("nginx@{digest}");
-        for equivalent in [
-            format!("library/nginx@{digest}"),
-            format!("docker.io/library/nginx@{digest}"),
-            format!("index.docker.io/library/nginx@{digest}"),
-        ] {
-            assert_eq!(
-                normalized_image_identity(&short),
-                normalized_image_identity(&equivalent)
-            );
-        }
-        for different in [
-            format!("other/nginx@{digest}"),
-            format!("evil.example/library/nginx@{digest}"),
-            format!("docker.io/attacker/nginx@{digest}"),
-        ] {
-            assert_ne!(
-                normalized_image_identity(&short),
-                normalized_image_identity(&different)
-            );
-        }
     }
 
     #[test]
