@@ -113,6 +113,12 @@ pub struct ProdConfig {
     /// of rendering an inert container declaration.
     #[serde(default)]
     pub containers: bool,
+    /// Container registry credential provenance capability. Default false:
+    /// enable only after vrt-host has `containerRegistryCredentialsFile` +
+    /// `containerAgentRegistryCredentialDir` and the co-located supervisor is
+    /// launched with the same `--registry-credential-dir`.
+    #[serde(default)]
+    pub container_registry_credentials: bool,
     /// Periodic cell report (pod metrics + D1/queue stats + Workflow/DO
     /// instance listings). Absent → enabled with defaults when pods or
     /// `[d1sql]` are configured; `enabled = false` opts out.

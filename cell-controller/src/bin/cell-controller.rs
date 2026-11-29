@@ -170,6 +170,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         // without the provisioned agent path there is no enforcement point.
         container_instance_types: config.containers,
         container_max_instances: config.containers,
+        container_registry_credentials: config.container_registry_credentials,
         // `[observability]` worker fields render with this
         // generation -- unconditionally on (same reasoning).
         observability: true,

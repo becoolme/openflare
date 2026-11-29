@@ -1076,7 +1076,7 @@ fn write_configs(
                 );
             }
             format!(
-                "containerAgentDir = \"{root}/container-agent/sockets\"\ncontainerAgentDescriptorDir = \"{root}/container-agent/descriptors\"\ncontainerAgentSecretDir = \"{root}/container-agent/secrets\"\ncontainerEgressInterceptorImage = \"{image}\"\n",
+                "containerAgentDir = \"{root}/container-agent/sockets\"\ncontainerAgentDescriptorDir = \"{root}/container-agent/descriptors\"\ncontainerAgentSecretDir = \"{root}/container-agent/secrets\"\ncontainerRegistryCredentialsFile = \"{root}/render-inputs/container-registry-credentials.json\"\ncontainerAgentRegistryCredentialDir = \"{root}/container-agent/registry-credentials\"\ncontainerEgressInterceptorImage = \"{image}\"\n",
                 root = root_s,
                 image = image,
             )

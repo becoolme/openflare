@@ -713,6 +713,14 @@ async fn run_async(
                 },
                 None => provisioner,
             };
+            let provisioner = match (
+                &config.render.container_registry_credentials_file,
+                &config.render.container_agent_registry_credential_dir,
+            ) {
+                (Some(source), Some(runtime_dir)) => provisioner
+                    .with_registry_credential_distribution(source.clone(), runtime_dir.clone()),
+                _ => provisioner,
+            };
             Some(provisioner)
         }
         _ => None,

@@ -14,6 +14,10 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use serde_json::json;
+
+use crate::container_registry::{
+    prune_runtime_credentials, write_runtime_credentials, ContainerRegistryCredentials,
+};
 use snapshot_protocol::compute_desired::{
     ComputeDesired, ContainerInstanceDesired, ContainerSchedulingPolicy,
 };
@@ -25,6 +29,8 @@ pub struct ContainerProvisioner {
     pub descriptor_dir: PathBuf,
     pub secret_dir: PathBuf,
     platform_image: Option<(String, String)>,
+    registry_credentials_file: Option<PathBuf>,
+    registry_credential_dir: Option<PathBuf>,
     lease_holder: Option<String>,
     deprovision_grace: Duration,
     retire_since: Arc<Mutex<BTreeMap<String, Instant>>>,
@@ -36,6 +42,8 @@ impl ContainerProvisioner {
             descriptor_dir,
             secret_dir,
             platform_image: None,
+            registry_credentials_file: None,
+            registry_credential_dir: None,
             lease_holder: None,
             deprovision_grace: Duration::from_secs(90),
             retire_since: Arc::new(Mutex::new(BTreeMap::new())),
@@ -52,6 +60,20 @@ impl ContainerProvisioner {
             .rsplit_once('@')
             .map(|(_, digest)| (digest.to_string(), image.to_string()));
         Ok(self)
+    }
+
+    /// Enable host-only registry credential distribution. The source artifact
+    /// is re-read on every reconcile so rotation does not depend on a signed
+    /// snapshot revision; the runtime dir is the supervisor's dedicated
+    /// `--registry-credential-dir`.
+    pub fn with_registry_credential_distribution(
+        mut self,
+        source_file: PathBuf,
+        runtime_dir: PathBuf,
+    ) -> Self {
+        self.registry_credentials_file = Some(source_file);
+        self.registry_credential_dir = Some(runtime_dir);
+        self
     }
 
     /// Publish the current object-store placement holder for the co-located
@@ -86,8 +108,40 @@ impl ContainerProvisioner {
     pub fn reconcile(&self, desired: &ComputeDesired) -> io::Result<Vec<String>> {
         vrt_securefs::ensure_secure_dir(&self.descriptor_dir)?;
         vrt_securefs::ensure_secure_dir(&self.secret_dir)?;
-        let tenant_references =
-            container_tenant_image_references(desired).map_err(io::Error::other)?;
+        let tenant_authorities =
+            container_tenant_image_authorities(desired).map_err(io::Error::other)?;
+        let tenant_references: BTreeMap<String, BTreeMap<String, String>> = tenant_authorities
+            .iter()
+            .map(|(tenant, authority)| (tenant.clone(), authority.references.clone()))
+            .collect();
+        let required_credential_refs: BTreeSet<String> = tenant_authorities
+            .values()
+            .flat_map(|authority| authority.image_credentials.values().cloned())
+            .collect();
+        let registry_credentials = if required_credential_refs.is_empty() {
+            None
+        } else {
+            let source = self.registry_credentials_file.as_ref().ok_or_else(|| {
+                io::Error::other("signed container credentials require a credential artifact")
+            })?;
+            Some(ContainerRegistryCredentials::load(source).map_err(io::Error::other)?)
+        };
+        if let Some(credentials) = &registry_credentials {
+            for authority in tenant_authorities.values() {
+                for (digest, credential_ref) in &authority.image_credentials {
+                    let reference = authority.references.get(digest).ok_or_else(|| {
+                        io::Error::other("signed container credential missing image reference")
+                    })?;
+                    credentials
+                        .authorize_reference(credential_ref, reference)
+                        .map_err(io::Error::other)?;
+                }
+            }
+            let runtime_dir = self.registry_credential_dir.as_ref().ok_or_else(|| {
+                io::Error::other("signed container credentials require a runtime credential dir")
+            })?;
+            write_runtime_credentials(runtime_dir, credentials, &required_credential_refs)?;
+        }
         let tenant_resources = container_tenant_resources(desired).map_err(io::Error::other)?;
         let tenant_quotas = container_tenant_quotas(desired).map_err(io::Error::other)?;
 
@@ -101,6 +155,10 @@ impl ContainerProvisioner {
         let mut wanted_descriptor_names = BTreeSet::new();
         let mut wanted_secret_names = BTreeSet::new();
         for (tenant, references) in &tenant_references {
+            let image_credentials = tenant_authorities
+                .get(tenant)
+                .map(|authority| authority.image_credentials.clone())
+                .unwrap_or_default();
             let mut image_references = references.clone();
             let mut digests: BTreeSet<String> = references.keys().cloned().collect();
             if let Some((platform_digest, platform_reference)) = &self.platform_image {
@@ -126,6 +184,7 @@ impl ContainerProvisioner {
                 "tenantId": tenant,
                 "imageDigests": digests,
                 "imageReferences": image_references,
+                "imageCredentials": image_credentials,
                 "imageResources": resources,
                 "containerQuotas": quotas,
                 // workerd opens an automatic long-lived monitor wait after
@@ -190,6 +249,12 @@ impl ContainerProvisioner {
             }
         }
         retire_since.retain(|encoded, _| stale_present.contains(encoded));
+        if self.registry_credential_dir.is_some() || !required_credential_refs.is_empty() {
+            let runtime_dir = self.registry_credential_dir.as_ref().ok_or_else(|| {
+                io::Error::other("registry credential pruning requires a runtime credential dir")
+            })?;
+            prune_runtime_credentials(runtime_dir, &required_credential_refs)?;
+        }
         Ok(tenant_references.keys().cloned().collect())
     }
 
@@ -239,36 +304,42 @@ pub fn desired_has_containers(desired: &ComputeDesired) -> bool {
         .any(|worker| !worker.containers.is_empty())
 }
 
-/// Tenant -> digest-keyed exact immutable image references authorized by
-/// signed worker declarations. The full reference is already validated by
-/// snapshot decode; extraction still validates fail-closed because it becomes
-/// both an enforcement and future image-preparation input. The same digest may
-/// repeat through the exact same reference, but two different repositories for
-/// one digest are ambiguous registry/credential authority and fail closed.
-pub fn container_tenant_image_references(
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ContainerTenantImageAuthority {
+    pub references: BTreeMap<String, String>,
+    pub image_credentials: BTreeMap<String, String>,
+}
+
+/// Tenant -> digest-keyed exact immutable image references plus the signed
+/// credential provenance for those references. The same digest may repeat only
+/// through the exact same reference and the exact same credential authority;
+/// mixing anonymous and credentialed uses (or two credential refs) is ambiguous
+/// registry authority and fails closed.
+pub fn container_tenant_image_authorities(
     desired: &ComputeDesired,
-) -> Result<BTreeMap<String, BTreeMap<String, String>>, String> {
-    let mut out: BTreeMap<String, BTreeMap<String, String>> = BTreeMap::new();
+) -> Result<BTreeMap<String, ContainerTenantImageAuthority>, String> {
+    let mut out: BTreeMap<String, ContainerTenantImageAuthority> = BTreeMap::new();
+    let mut credential_uses: BTreeMap<(String, String), Option<String>> = BTreeMap::new();
     for tenant in &desired.tenants {
         for worker in &tenant.workers {
             for container in &worker.containers {
-                let mut images = Vec::new();
+                let mut images: Vec<(&str, Option<&str>)> = Vec::new();
                 match container.scheduling_policy {
                     ContainerSchedulingPolicy::Default => {
                         if let Some(image) = &container.image_name {
-                            images.push(image.as_str());
+                            images
+                                .push((image.as_str(), container.image_credential_ref.as_deref()));
                         }
                     }
                     ContainerSchedulingPolicy::DurableObject => {
                         images.extend(
-                            container
-                                .named_images
-                                .iter()
-                                .map(|image| image.image.as_str()),
+                            container.named_images.iter().map(|image| {
+                                (image.image.as_str(), image.credential_ref.as_deref())
+                            }),
                         );
                     }
                 }
-                for image in images {
+                for (image, credential_ref) in images {
                     if !vrt_config::valid_digest_image_reference(image) {
                         return Err(
                             "signed container image reference failed digest validation".into()
@@ -280,8 +351,8 @@ pub fn container_tenant_image_references(
                         .ok_or_else(|| {
                             "signed container image reference missing digest".to_string()
                         })?;
-                    let references = out.entry(tenant.tenant_id.clone()).or_default();
-                    if let Some(existing) = references.get(&digest) {
+                    let authority = out.entry(tenant.tenant_id.clone()).or_default();
+                    if let Some(existing) = authority.references.get(&digest) {
                         if existing != image {
                             return Err(
                                 "conflicting image repositories for one container image digest"
@@ -289,13 +360,43 @@ pub fn container_tenant_image_references(
                             );
                         }
                     } else {
-                        references.insert(digest, image.to_string());
+                        authority
+                            .references
+                            .insert(digest.clone(), image.to_string());
+                    }
+                    let use_key = (tenant.tenant_id.clone(), digest.clone());
+                    let credential = credential_ref.map(str::to_string);
+                    if let Some(existing) = credential_uses.get(&use_key) {
+                        if existing != &credential {
+                            return Err(
+                                "conflicting registry credential authority for one container image digest"
+                                    .into(),
+                            );
+                        }
+                    } else {
+                        credential_uses.insert(use_key, credential.clone());
+                    }
+                    if let Some(credential_ref) = credential {
+                        authority.image_credentials.insert(digest, credential_ref);
                     }
                 }
             }
         }
     }
     Ok(out)
+}
+
+/// Tenant -> digest-keyed exact immutable image references authorized by
+/// signed worker declarations. The full reference is already validated by
+/// snapshot decode; extraction still validates fail-closed because it becomes
+/// both an enforcement and future image-preparation input.
+pub fn container_tenant_image_references(
+    desired: &ComputeDesired,
+) -> Result<BTreeMap<String, BTreeMap<String, String>>, String> {
+    Ok(container_tenant_image_authorities(desired)?
+        .into_iter()
+        .map(|(tenant, authority)| (tenant, authority.references))
+        .collect())
 }
 
 /// Tenant -> exact sha256 digest set authorized by signed worker declarations.
@@ -596,7 +697,7 @@ mod tests {
             }),
             max_instances: Some(7),
             image_name: Some(format!("registry.example/app@{}", digest('a'))),
-                image_credential_ref: None,
+            image_credential_ref: None,
             named_images: vec![],
         }]);
         assert_eq!(
@@ -650,6 +751,104 @@ mod tests {
         assert!(!secret_path.exists());
     }
 
+    fn write_registry_artifact(path: &std::path::Path, repository_prefix: &str) {
+        let body = json!({
+            "credentials": {
+                "platform-runtime-images": {
+                    "schema": crate::container_registry::CONTAINER_REGISTRY_CREDENTIAL_SCHEMA,
+                    "registry": "ghcr.io",
+                    "username": "builder",
+                    "password": "registry-secret",
+                    "repositoryPrefix": repository_prefix,
+                    "credentialRevision": 7,
+                }
+            }
+        });
+        vrt_securefs::atomic_write(path, serde_json::to_vec(&body).unwrap().as_slice(), 0o600)
+            .unwrap();
+    }
+
+    fn credentialed_container(reference: String) -> ContainerDesired {
+        ContainerDesired {
+            class_name: "A".into(),
+            scheduling_policy: ContainerSchedulingPolicy::Default,
+            instance: None,
+            max_instances: None,
+            image_name: Some(reference),
+            image_credential_ref: Some("platform-runtime-images".into()),
+            named_images: vec![],
+        }
+    }
+
+    #[test]
+    fn reconcile_distributes_scoped_registry_credentials() {
+        let root = vrt_securefs::ShortRoot::new("vrt-cprov-reg").unwrap();
+        let artifact = root.path().join("container-registry-credentials.json");
+        write_registry_artifact(&artifact, "vibeploy/vrt-containers/");
+        let runtime_dir = root.path().join("registry-runtime");
+        let provisioner = ContainerProvisioner::new(root.path().join("d"), root.path().join("s"))
+            .with_registry_credential_distribution(artifact, runtime_dir.clone())
+            .with_deprovision_grace(Duration::ZERO);
+        let reference = format!("ghcr.io/vibeploy/vrt-containers/worker/app@{}", digest('a'));
+        let with_container = desired(vec![credentialed_container(reference.clone())]);
+        provisioner.reconcile(&with_container).unwrap();
+
+        let encoded = vrt_securefs::segment_encode("tenant:alpha");
+        let descriptor: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(provisioner.descriptor_dir.join(format!("{encoded}.json")))
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            descriptor["imageCredentials"][digest('a')],
+            json!("platform-runtime-images")
+        );
+        assert_eq!(descriptor["imageReferences"][digest('a')], json!(reference));
+        let runtime_file =
+            runtime_dir.join(vrt_securefs::segment_encode("platform-runtime-images"));
+        let runtime_body = std::fs::read_to_string(&runtime_file).unwrap();
+        assert!(runtime_body.contains("registry-secret"));
+        assert!(!runtime_body.contains("repositoryPrefix"));
+        assert!(!runtime_body.contains("credentialRevision"));
+
+        // Once signed usage disappears, descriptor and runtime credential both
+        // leave the dedicated distribution surfaces.
+        provisioner.reconcile(&desired(vec![])).unwrap();
+        assert!(!runtime_file.exists());
+    }
+
+    #[test]
+    fn credentialed_provisioning_fails_closed_on_missing_or_out_of_scope_artifact() {
+        let root = vrt_securefs::ShortRoot::new("vrt-cprov-regbad").unwrap();
+        let artifact = root.path().join("container-registry-credentials.json");
+        let reference = format!("ghcr.io/vibeploy/vrt-containers/worker/app@{}", digest('a'));
+        let input = desired(vec![credentialed_container(reference)]);
+        let missing = ContainerProvisioner::new(root.path().join("d1"), root.path().join("s1"))
+            .with_registry_credential_distribution(artifact.clone(), root.path().join("r1"))
+            .with_deprovision_grace(Duration::ZERO);
+        assert!(missing.reconcile(&input).is_err());
+        assert!(root.path().join("d1").read_dir().unwrap().next().is_none());
+
+        write_registry_artifact(&artifact, "other-prefix/");
+        let out_of_scope =
+            ContainerProvisioner::new(root.path().join("d2"), root.path().join("s2"))
+                .with_registry_credential_distribution(artifact, root.path().join("r2"))
+                .with_deprovision_grace(Duration::ZERO);
+        assert!(out_of_scope.reconcile(&input).is_err());
+        assert!(root.path().join("d2").read_dir().unwrap().next().is_none());
+    }
+
+    #[test]
+    fn digest_extraction_rejects_mixed_credential_authority() {
+        let reference = format!("ghcr.io/vibeploy/vrt-containers/worker/app@{}", digest('a'));
+        let mut anonymous = credentialed_container(reference.clone());
+        anonymous.image_credential_ref = None;
+        let input = desired(vec![credentialed_container(reference), anonymous]);
+        assert!(container_tenant_image_authorities(&input)
+            .unwrap_err()
+            .contains("conflicting registry credential authority"));
+    }
+
     #[test]
     fn deprovision_waits_for_the_workerd_shutdown_grace() {
         let root = vrt_securefs::ShortRoot::new("vrt-cprov-grace").unwrap();
@@ -661,7 +860,7 @@ mod tests {
             instance: None,
             max_instances: None,
             image_name: Some(format!("registry.example/app@{}", digest('a'))),
-                image_credential_ref: None,
+            image_credential_ref: None,
             named_images: vec![],
         }]);
         provisioner.reconcile(&with_container).unwrap();
