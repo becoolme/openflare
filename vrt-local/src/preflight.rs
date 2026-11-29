@@ -142,6 +142,9 @@ pub(crate) fn deploy_preflight(
         // MIG-12: mirror the production probe-socket emit so the
         // workerd load check covers the wrapped-module surface.
         waituntil_socket: "sock/vrt-wu.sock".into(),
+        container_agent_socket: String::new(),
+        container_egress_interceptor_image: String::new(),
+        container_session_id: String::new(),
         log_tail: vrt_config::LogTailParams::default(),
     };
 

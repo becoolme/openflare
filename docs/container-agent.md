@@ -1,6 +1,6 @@
 # Container agent Docker API surface inventory
 
-Status: M1.1 inventory only; no container support is implemented yet.
+Status: M1 complete locally; M2.2 render protocol implemented. User-facing wrangler deploys and agent lifecycle wiring remain pending.
 
 Source of truth: the pinned workerd fork `vrt-20261125-31ed629`
 (upstream workerd `1.20261123.1` plus the fork's vrt patches), especially
@@ -764,8 +764,33 @@ S3/shared-backend configuration must be projected through the same read-only
 LeaseWatcher interface when the control plane deployment wiring lands; the
 watcher must remain unable to mutate placement state.
 
+## M2.2 render topology
+
+`compute.desired` now carries version-scoped `workers[].containers` only as
+runtime-ready typed data: one entry per SQLite Durable Object class, an explicit
+`schedulingPolicy`, and immutable digest-pinned image references. Dockerfile
+paths, mutable tags, resource sizing, rollout policy, and Docker privileges are
+not representable on this wire. Privileges are deliberately absent rather than
+validated: the renderer emits the platform constant empty
+`privileges = (capabilities = [], devices = [], securityOpt = [])` into every
+container-enabled namespace, so tenant input can never widen Docker HostConfig.
+
+`vrt-config` renders `containerEngine.localDocker` only for workers declaring
+containers. The socket is the per-tenant `vrt-container-agent` unix socket, never
+the host Docker socket; the egress interceptor image must be digest-pinned; and
+`sessionId` is `session_id_for_tenant(tenantId)`, shared by renderer and reaper.
+`vrt-host` derives both the socket (`<containerAgentDir>/<seg(tenant)>.sock`) and
+session per tenant. A tenant declaring containers with missing or partial runtime
+configuration fails closed before a generation is written.
+
+Current boundary: this is render/control-plane wiring only. The host does not yet
+spawn per-tenant agents, signed activity identity is still pending, and the image
+build/pinning supply chain is a later M2/M4 item. `containers` therefore remains
+unsupported as a user-facing wrangler deploy key until those pieces land.
+
 ## Changelog
 
+- 2026-11-29: documented the M2.2 typed render protocol, per-tenant agent socket/session derivation, digest-only image invariant, and platform-owned empty container privileges.
 - 2026-11-29: documented M1.5 placement-lease-linked reclamation: read-only
   fs lease watching, longest-prefix uniqueKey/actorId mapping, local holder and
   expiry checks, fail-closed store/mapping behavior, and the remaining

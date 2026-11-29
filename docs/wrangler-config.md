@@ -300,7 +300,7 @@ Any other top-level key → `VRT_CONFIG_UNSUPPORTED_FIELD`
 That includes, non-exhaustively: `ai`, `ai_search`,
 `ai_search_namespaces`,
 `mtls_certificates`, `pipelines`, `dispatch_namespaces`,
-`containers`, `wasm_modules`, `text_blobs`, `data_blobs`,
+`containers` (internal typed render support exists, but user-facing wrangler deploys remain closed until agent lifecycle, signed identity, and image pinning are wired), `wasm_modules`, `text_blobs`, `data_blobs`,
 `migrations_pattern`,
 `logpush`, `site`, `preview_id` (top level),
 `node_compat`. Inside `routes[]` objects, CF carries `custom_domain`,

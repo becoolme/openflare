@@ -107,6 +107,7 @@ pub fn check_worker(
                 observability: pkg.observability.clone(),
                 streaming_tail_consumers: pkg.streaming_tail_consumers.clone(),
                 durable_object_classes: pkg.durable_object_classes.clone(),
+                containers: Vec::new(),
                 workflows: pkg.workflows.clone(),
                 tail_consumers: pkg.tail_consumers.clone(),
                 quotas: pkg.quotas.clone(),

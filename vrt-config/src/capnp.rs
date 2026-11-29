@@ -414,6 +414,16 @@ pub struct RuntimeParams {
     /// `vrt-wu-probe` aggregate service + `vrt-wu` socket are
     /// added; empty => byte-identical legacy render (no counting).
     pub waituntil_socket: String,
+    /// M2.2: raw unix filesystem path of THIS tenant's container-agent
+    /// socket. The renderer prefixes `unix:` for workerd. Empty disables
+    /// container rendering; tenants declaring containers then fail closed.
+    pub container_agent_socket: String,
+    /// Digest-pinned workerd egress-interceptor sidecar image. Platform
+    /// configuration only, never tenant input.
+    pub container_egress_interceptor_image: String,
+    /// Docker-safe workerd session id shared with the container agent's
+    /// reaper scope. Platform-derived per tenant in production.
+    pub container_session_id: String,
     /// Worker log collection (`doc/platform/workers-runtime-logs.md`):
     /// non-empty sink => every tenant worker gets a platform
     /// `vrt-tail-<id>` tail worker; default => byte-identical legacy
@@ -647,6 +657,22 @@ pub fn render_tenant_config(input: &TenantRenderInput<'_>) -> Result<RenderedCon
         && input.params.do_storage_dir.is_empty()
     {
         return Err(ConfigError::Identifier("doStorageDir"));
+    }
+
+    // M2.2: container declarations need the complete platform container
+    // runtime triple. A partial configuration is a host misconfig and must
+    // never produce a workerd config that silently uses a wrong daemon,
+    // unpinned sidecar, or another session scope.
+    if input
+        .tenant
+        .workers
+        .iter()
+        .any(|w| !w.containers.is_empty())
+        && (input.params.container_agent_socket.is_empty()
+            || input.params.container_egress_interceptor_image.is_empty()
+            || input.params.container_session_id.is_empty())
+    {
+        return Err(ConfigError::Identifier("containerRuntime"));
     }
 
     // AE: `analyticsEngine` bindings need the tenant ingest socket —
@@ -1523,6 +1549,19 @@ fn emit_tenant_worker(
     }
     out.push_str("      ],\n");
 
+    // M2.2: only container-declaring workers receive a container engine.
+    // The socket is the per-tenant agent (never the host Docker socket), and
+    // the session is platform-derived so reaper/lease cleanup uses the same
+    // Docker label scope.
+    if !worker.containers.is_empty() {
+        out.push_str(&format!(
+            "      containerEngine = (localDocker = (socketPath = {}, containerEgressInterceptorImage = {}, sessionId = {})),\n",
+            capnp_text(&format!("unix:{}", input.params.container_agent_socket)),
+            capnp_text(&input.params.container_egress_interceptor_image),
+            capnp_text(&input.params.container_session_id),
+        ));
+    }
+
     out.push_str("      bindings = [\n");
     for binding in &worker.bindings {
         emit_binding(out, binding, worker, input, env)?;
@@ -1567,11 +1606,43 @@ fn emit_tenant_worker(
         classes.sort_by(|a, b| utf16_cmp(&a.class_name, &b.class_name));
         out.push_str("      durableObjectNamespaces = [\n");
         for class in classes {
+            let container_options = worker
+                .containers
+                .iter()
+                .find(|container| container.class_name == class.class_name)
+                .map(|container| {
+                    let mut options = String::from("container = (");
+                    if let Some(image) = &container.image_name {
+                        options.push_str(&format!("imageName = {}, ", capnp_text(image)));
+                    }
+                    if !container.named_images.is_empty() {
+                        let mut named_images = container.named_images.iter().collect::<Vec<_>>();
+                        named_images.sort_by(|a, b| utf16_cmp(&a.name, &b.name));
+                        let images = named_images
+                            .into_iter()
+                            .map(|image| {
+                                format!(
+                                    "(name = {}, image = {})",
+                                    capnp_text(&image.name),
+                                    capnp_text(&image.image)
+                                )
+                            })
+                            .collect::<Vec<_>>()
+                            .join(", ");
+                        options.push_str(&format!("images = [{images}], "));
+                    }
+                    options.push_str(crate::containers::EMPTY_PRIVILEGES_CAPNP);
+                    options.push(')');
+                    options
+                });
             out.push_str(&format!(
-                "        (className = {}, uniqueKey = {}, enableSql = {}),\n",
+                "        (className = {}, uniqueKey = {}, enableSql = {}{}),\n",
                 capnp_text(&class.class_name),
                 capnp_text(&class.unique_key),
                 if class.enable_sql { "true" } else { "false" },
+                container_options
+                    .map(|options| format!(", {options}"))
+                    .unwrap_or_default(),
             ));
         }
         out.push_str("      ],\n");
@@ -3596,6 +3667,63 @@ fn validate_tenant(tenant: &TenantDesired) -> Result<(), ConfigError> {
             }
         }
     }
+    // M2.2: container declarations bind only SQLite DO classes declared by
+    // the SAME worker. The wire carries immutable digest references only;
+    // privileges are not representable at all, so there is no tenant-controlled
+    // capability/device/security-opt surface to validate here.
+    for worker in &tenant.workers {
+        if worker.containers.len() > snapshot_protocol::compute_desired::MAX_CONTAINERS_PER_WORKER {
+            return Err(ConfigError::Capacity("containers"));
+        }
+        let mut container_classes = HashSet::new();
+        for container in &worker.containers {
+            if !valid_binding_name(&container.class_name)
+                || !container_classes.insert(container.class_name.as_str())
+            {
+                return Err(ConfigError::Identifier("containers.className"));
+            }
+            let class = worker
+                .durable_object_classes
+                .iter()
+                .find(|class| class.class_name == container.class_name)
+                .ok_or(ConfigError::ServiceReference("containers"))?;
+            if !class.enable_sql {
+                return Err(ConfigError::Identifier("containers.className"));
+            }
+            match container.scheduling_policy {
+                snapshot_protocol::compute_desired::ContainerSchedulingPolicy::Default => {
+                    let image = container
+                        .image_name
+                        .as_deref()
+                        .ok_or(ConfigError::Identifier("containers.imageName"))?;
+                    if !crate::containers::valid_digest_image_reference(image)
+                        || !container.named_images.is_empty()
+                    {
+                        return Err(ConfigError::Identifier("containers.imageName"));
+                    }
+                }
+                snapshot_protocol::compute_desired::ContainerSchedulingPolicy::DurableObject => {
+                    if container.image_name.is_some()
+                        || container.named_images.len()
+                            > snapshot_protocol::compute_desired::MAX_CONTAINER_NAMED_IMAGES
+                    {
+                        return Err(ConfigError::Identifier("containers.namedImages"));
+                    }
+                    let mut names = HashSet::new();
+                    for image in &container.named_images {
+                        if image.name.is_empty()
+                            || image.name.len() > 128
+                            || image.name.bytes().any(|b| b < 0x20 || b == 0x7f)
+                            || !names.insert(image.name.as_str())
+                            || !crate::containers::valid_digest_image_reference(&image.image)
+                        {
+                            return Err(ConfigError::Identifier("containers.namedImages"));
+                        }
+                    }
+                }
+            }
+        }
+    }
     // P3c-1: DO binding resolution — every `durableObject` binding's
     // (className, serviceWorkerId) must resolve to a class DECLARED by
     // a worker in THIS tenant; anything else binds nothing and fails
@@ -3669,6 +3797,34 @@ fn validate_params(params: &RuntimeParams) -> Result<(), ConfigError> {
         && (!params.do_storage_dir.starts_with('/') || !valid_path(&params.do_storage_dir))
     {
         return Err(ConfigError::Identifier("doStorageDir"));
+    }
+    // Container runtime params are all-or-nothing when present. The socket
+    // is a raw absolute unix path; workerd receives the `unix:` prefix only
+    // in rendered config text. Sidecar images are digest-pinned just like
+    // tenant runtime images.
+    let container_parts = [
+        params.container_agent_socket.is_empty(),
+        params.container_egress_interceptor_image.is_empty(),
+        params.container_session_id.is_empty(),
+    ];
+    if container_parts.iter().any(|empty| *empty) && container_parts.iter().any(|empty| !*empty) {
+        return Err(ConfigError::Identifier("containerRuntime"));
+    }
+    if !params.container_agent_socket.is_empty() {
+        if !params.container_agent_socket.starts_with('/')
+            || params.container_agent_socket.starts_with("unix:")
+            || !valid_path(&params.container_agent_socket)
+        {
+            return Err(ConfigError::Identifier("containerAgentSocket"));
+        }
+        if !crate::containers::valid_digest_image_reference(
+            &params.container_egress_interceptor_image,
+        ) {
+            return Err(ConfigError::Identifier("containerEgressInterceptorImage"));
+        }
+        if !crate::containers::valid_session_id(&params.container_session_id) {
+            return Err(ConfigError::Identifier("containerSessionId"));
+        }
     }
     for (field, endpoint) in [
         ("egress", &params.egress),

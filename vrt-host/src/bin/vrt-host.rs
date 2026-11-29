@@ -358,6 +358,10 @@ async fn run_async(
     if let Some(dir) = &config.render.binding_backend_dir {
         assembler = assembler.with_binding_backend_dir(dir.clone());
     }
+    // M2.2: container-agent sockets are per-tenant, like binding-backend.
+    if let Some(dir) = &config.render.container_agent_dir {
+        assembler = assembler.with_container_agent_dir(dir.clone());
+    }
     // T13/M2: `[isolation]` — per-tenant uid/gid; requires euid 0 at
     // launch (the launcher fails closed otherwise — see launch.rs).
     if let Some(iso) = config.isolation {
@@ -756,12 +760,10 @@ async fn run_async(
         // loopback-only by config (fail closed otherwise).
         if let Ok(token) = std::env::var("VRT_CACHE_PURGE_TOKEN") {
             if !token.is_empty() {
-                router = router.merge(vrt_host::wc_admin::router(
-                    vrt_host::wc_admin::AdminState {
-                        store: ingress_state.cache_store().clone(),
-                        token: std::sync::Arc::from(token.as_str()),
-                    },
-                ));
+                router = router.merge(vrt_host::wc_admin::router(vrt_host::wc_admin::AdminState {
+                    store: ingress_state.cache_store().clone(),
+                    token: std::sync::Arc::from(token.as_str()),
+                }));
             }
         }
         tokio::spawn(async move {

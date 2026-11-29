@@ -45,6 +45,10 @@ const MAX_QUEUE_CONSUMERS_PER_WORKER: usize = 100;
 /// P3c-1: the max number of DO classes a worker may declare (same order of magnitude as the bindings capacity;
 /// CF has no explicit limit, a conservative cap is chosen to prevent snapshot bloat).
 const MAX_DO_CLASSES_PER_WORKER: usize = 64;
+/// CF bound: at most 32 container applications per worker.
+pub const MAX_CONTAINERS_PER_WORKER: usize = 32;
+/// CF bound: at most 100 named images per durable_object container.
+pub const MAX_CONTAINER_NAMED_IMAGES: usize = 100;
 const MAX_WORKFLOWS_PER_WORKER: usize = 32;
 /// Maximum Tail Workers a producer may declare. Cloudflare's documented
 /// config has no explicit cap; this bounds the signed document and the
@@ -300,6 +304,13 @@ pub struct WorkerDesired {
     /// closed, never silently drop DO declarations).
     #[serde(default)]
     pub durable_object_classes: Vec<DoClassDesired>,
+
+    /// M2.2: container-enabled DO classes declared by this worker.
+    /// Empty keeps pre-container snapshots byte-identical; old cells reject
+    /// the field via `deny_unknown_fields` (fail closed, never silently
+    /// dropping container linkage).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub containers: Vec<ContainerDesired>,
 
     /// W1: `[[workflows]]` declarations. Skipped when empty so
     /// snapshots without workflows stay byte-identical to the TS
@@ -1012,6 +1023,54 @@ pub struct DoClassDesired {
     /// an empty dir (rollback-safe).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub from_worker_id: Option<String>,
+}
+
+/// M2.2: one container-enabled Durable Object class declaration.
+///
+/// The signed wire carries only runtime-ready, immutable image references —
+/// Dockerfile paths and mutable tags must be resolved by the control plane's
+/// supply-chain layer before publication. Privileges are deliberately not
+/// representable here: workerd's `ContainerOptions.privileges` can grant host
+/// access, so the renderer emits the platform constant empty privilege set
+/// and tenant input can never widen it.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ContainerDesired {
+    /// Durable Object class declared by THIS worker. The class must be
+    /// SQLite-backed because container-enabled DOs are container-coupled
+    /// actors, not legacy KV-surface namespaces.
+    pub class_name: String,
+    /// CF scheduling policy. `default` carries one application-wide
+    /// image; `durable_object` leaves startup image selection to DO code.
+    pub scheduling_policy: ContainerSchedulingPolicy,
+    /// Default-policy immutable image reference (`...@sha256:<64 hex>`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image_name: Option<String>,
+    /// Named images exposed through `ctx.container.images` for the
+    /// durable-object scheduling policy.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub named_images: Vec<ContainerNamedImageDesired>,
+}
+
+/// CF `scheduling_policy` values on wrangler `[[containers]]`.
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub enum ContainerSchedulingPolicy {
+    /// Application-wide config-selected image.
+    #[serde(rename = "default")]
+    Default,
+    /// DO code selects a named/digest image at `ctx.container.start()`.
+    #[serde(rename = "durable_object")]
+    DurableObject,
+}
+
+/// One `ctx.container.images.<name>` entry.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ContainerNamedImageDesired {
+    /// Image alias, 1..=128 bytes, no control characters.
+    pub name: String,
+    /// Immutable image reference (`...@sha256:<64 hex>`).
+    pub image: String,
 }
 
 /// W1: one wrangler `[[workflows]]` declaration, normalized. The
@@ -2305,7 +2364,73 @@ impl WorkerDesired {
                 }
             }
         }
+        self.validate_containers()?;
         self.validate_workflows()
+    }
+
+    /// M2.2: container declarations — bounded, unique by class, attached
+    /// only to a SQLite DO class declared by the same worker, with immutable
+    /// digest references only. Container privileges are intentionally absent
+    /// from the protocol rather than validated here: they are never tenant input.
+    fn validate_containers(&self) -> Result<(), DesiredError> {
+        if self.containers.len() > MAX_CONTAINERS_PER_WORKER {
+            return Err(DesiredError::Capacity("containers"));
+        }
+        let mut seen = HashSet::new();
+        for container in &self.containers {
+            if !valid_binding_name(&container.class_name) {
+                return Err(DesiredError::Identifier("containers.className"));
+            }
+            if !seen.insert(&container.class_name) {
+                return Err(DesiredError::Duplicate("containers.className"));
+            }
+            let class = self
+                .durable_object_classes
+                .iter()
+                .find(|class| class.class_name == container.class_name)
+                .ok_or(DesiredError::DoClass)?;
+            if !class.enable_sql {
+                return Err(DesiredError::Identifier("containers.className"));
+            }
+            match container.scheduling_policy {
+                ContainerSchedulingPolicy::Default => {
+                    let image = container
+                        .image_name
+                        .as_deref()
+                        .ok_or(DesiredError::Identifier("containers.imageName"))?;
+                    if !valid_container_image_reference(image) {
+                        return Err(DesiredError::Identifier("containers.imageName"));
+                    }
+                    if !container.named_images.is_empty() {
+                        return Err(DesiredError::Identifier("containers.namedImages"));
+                    }
+                }
+                ContainerSchedulingPolicy::DurableObject => {
+                    if container.image_name.is_some() {
+                        return Err(DesiredError::Identifier("containers.imageName"));
+                    }
+                    if container.named_images.len() > MAX_CONTAINER_NAMED_IMAGES {
+                        return Err(DesiredError::Capacity("containers.namedImages"));
+                    }
+                    let mut names = HashSet::new();
+                    for image in &container.named_images {
+                        if image.name.is_empty()
+                            || image.name.len() > 128
+                            || image.name.bytes().any(|b| b < 0x20 || b == 0x7f)
+                        {
+                            return Err(DesiredError::Identifier("containers.namedImages.name"));
+                        }
+                        if !names.insert(&image.name) {
+                            return Err(DesiredError::Duplicate("containers.namedImages.name"));
+                        }
+                        if !valid_container_image_reference(&image.image) {
+                            return Err(DesiredError::Identifier("containers.namedImages.image"));
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 
     /// W1: workflows — name format/uniqueness, binding JS-identifier +
@@ -2435,7 +2560,11 @@ impl BindingDesired {
             | Self::WorkerLoader(_)
             | Self::Images(_)
             | Self::AnalyticsEngine(_)
-            | Self::UnsafeEval(_) | Self::Flagship(_) | Self::SecretsStore(_) | Self::VersionMetadata(_) | Self::Browser(_) => None,
+            | Self::UnsafeEval(_)
+            | Self::Flagship(_)
+            | Self::SecretsStore(_)
+            | Self::VersionMetadata(_)
+            | Self::Browser(_) => None,
         }
     }
 }
@@ -2482,6 +2611,32 @@ fn valid_worker_name(value: &str) -> bool {
 }
 
 /// JS identifier for `env.<name>` bindings.
+/// Runtime-wire container image invariant: a canonical reference carrying
+/// exactly one immutable `sha256:<64 lowercase hex>` digest. The control
+/// plane normalizes registry/tag syntax before publication; the cell treats
+/// this as a shape/charset check, not a registry parser.
+fn valid_container_image_reference(value: &str) -> bool {
+    if value.is_empty()
+        || value.len() > 512
+        || value.contains("://")
+        || value
+            .bytes()
+            .any(|b| b <= 0x20 || b == 0x7f || b == b'"' || b == b'\\')
+    {
+        return false;
+    }
+    let mut parts = value.split('@');
+    let reference = parts.next().unwrap_or_default();
+    let digest = parts.next().unwrap_or_default();
+    if parts.next().is_some() || reference.is_empty() {
+        return false;
+    }
+    let Some(hex_digest) = digest.strip_prefix("sha256:") else {
+        return false;
+    };
+    is_lower_hex(hex_digest, 64)
+}
+
 fn valid_workflow_name(name: &str) -> bool {
     !name.is_empty()
         && name.len() <= 64
@@ -3111,7 +3266,13 @@ mod tests {
         // crossVersionCache defaults to false when omitted.
         p["tenants"][0]["workers"][0]["cache"] = json!({"enabled": true});
         let d = desired(&p).unwrap();
-        assert!(!d.tenants[0].workers[0].cache.as_ref().unwrap().cross_version_cache);
+        assert!(
+            !d.tenants[0].workers[0]
+                .cache
+                .as_ref()
+                .unwrap()
+                .cross_version_cache
+        );
     }
 
     /// Table-driven invalid payloads: (id, mutator, expected error code).
@@ -3310,9 +3471,7 @@ mod tests {
             ),
             (
                 "service-props-not-object",
-                Box::new(|v| {
-                    v["tenants"][0]["workers"][0]["bindings"][5]["props"] = json!([1, 2])
-                }),
+                Box::new(|v| v["tenants"][0]["workers"][0]["bindings"][5]["props"] = json!([1, 2])),
                 "DESIRED_SERVICE_PROPS",
             ),
             (
@@ -4127,7 +4286,9 @@ mod tests {
     fn service_props_wire_shape() {
         let legacy = serde_json::json!({"type": "service", "name": "AUTH", "workerId": "w-2"});
         let b: BindingDesired = serde_json::from_value(legacy.clone()).unwrap();
-        let BindingDesired::Service(s) = &b else { panic!() };
+        let BindingDesired::Service(s) = &b else {
+            panic!()
+        };
         assert_eq!(s.props, None);
         // Absent stays absent: byte-identical to the pre-props wire form.
         assert_eq!(
@@ -4140,7 +4301,9 @@ mod tests {
             "props": {"b": true, "a": {"n": 1}}
         });
         let b: BindingDesired = serde_json::from_value(with_props).unwrap();
-        let BindingDesired::Service(s) = &b else { panic!() };
+        let BindingDesired::Service(s) = &b else {
+            panic!()
+        };
         assert_eq!(s.props, Some(serde_json::json!({"b": true, "a": {"n": 1}})));
         assert_eq!(
             serde_json::to_string(&b).unwrap(),
@@ -4155,10 +4318,11 @@ mod tests {
 
         // An explicit `null` decodes as a present value so validation can
         // reject it — it never silently degrades to "absent".
-        let null_props =
-            serde_json::json!({"type": "service", "name": "AUTH", "workerId": "w-2", "props": null});
+        let null_props = serde_json::json!({"type": "service", "name": "AUTH", "workerId": "w-2", "props": null});
         let b: BindingDesired = serde_json::from_value(null_props).unwrap();
-        let BindingDesired::Service(s) = &b else { panic!() };
+        let BindingDesired::Service(s) = &b else {
+            panic!()
+        };
         assert_eq!(s.props, Some(serde_json::Value::Null));
     }
 
@@ -4214,7 +4378,9 @@ mod tests {
             "permissions": {"read": true, "write": true}
         });
         let b: BindingDesired = serde_json::from_value(legacy.clone()).unwrap();
-        let BindingDesired::Queue(q) = &b else { panic!() };
+        let BindingDesired::Queue(q) = &b else {
+            panic!()
+        };
         assert_eq!(q.delivery_delay_seconds, None);
         assert_eq!(serde_json::to_value(&b).unwrap(), legacy);
         assert_eq!(
@@ -4232,7 +4398,9 @@ mod tests {
                 "deliveryDelaySeconds": delay
             });
             let b: BindingDesired = serde_json::from_value(with_delay.clone()).unwrap();
-            let BindingDesired::Queue(q) = &b else { panic!() };
+            let BindingDesired::Queue(q) = &b else {
+                panic!()
+            };
             assert_eq!(q.delivery_delay_seconds, Some(delay));
             assert_eq!(serde_json::to_value(&b).unwrap(), with_delay);
         }
@@ -4596,8 +4764,7 @@ mod tests {
             (
                 "version-mismatch",
                 Box::new(|v| {
-                    v["tenants"][0]["workers"][2]["preview"]["versionId"] =
-                        json!("v-other")
+                    v["tenants"][0]["workers"][2]["preview"]["versionId"] = json!("v-other")
                 }),
                 "DESIRED_PREVIEW_VERSION",
             ),
@@ -4655,5 +4822,70 @@ mod tests {
             desired(&many).unwrap().validate(),
             Err(DesiredError::Capacity("previews"))
         );
+    }
+    #[test]
+    fn containers_validation_accepts_digest_and_rejects_unsafe_shapes() {
+        let key64 = "a".repeat(64);
+        let image = format!("registry.example.com/vrt/app@sha256:{}", "c".repeat(64));
+
+        // Valid default-policy declaration on a same-worker SQLite class.
+        let mut v = valid_payload();
+        v["tenants"][0]["workers"][0]["durableObjectClasses"] =
+            json!([{"className":"Counter","uniqueKey":key64,"enableSql":true}]);
+        v["tenants"][0]["workers"][0]["containers"] = json!([{
+            "className":"Counter","schedulingPolicy":"default","imageName":image
+        }]);
+        assert!(desired(&v).unwrap().validate().is_ok());
+
+        // Mutable tags, missing classes, non-SQLite classes, duplicate classes
+        // and tenant-controlled privilege input all fail closed.
+        let mut bad = valid_payload();
+        bad["tenants"][0]["workers"][0]["durableObjectClasses"] =
+            json!([{"className":"Counter","uniqueKey":"a".repeat(64),"enableSql":true}]);
+        bad["tenants"][0]["workers"][0]["containers"] = json!([{
+            "className":"Counter","schedulingPolicy":"default",
+            "imageName":"registry.example.com/vrt/app:latest"
+        }]);
+        assert_eq!(
+            desired(&bad).unwrap().validate(),
+            Err(DesiredError::Identifier("containers.imageName"))
+        );
+
+        let mut bad = valid_payload();
+        bad["tenants"][0]["workers"][0]["containers"] = json!([{
+            "className":"Counter","schedulingPolicy":"default",
+            "imageName":format!("registry.example.com/vrt/app@sha256:{}","c".repeat(64))
+        }]);
+        assert_eq!(
+            desired(&bad).unwrap().validate(),
+            Err(DesiredError::DoClass)
+        );
+
+        let mut bad = valid_payload();
+        bad["tenants"][0]["workers"][0]["durableObjectClasses"] =
+            json!([{"className":"Counter","uniqueKey":"a".repeat(64),"enableSql":false}]);
+        bad["tenants"][0]["workers"][0]["containers"] = json!([{
+            "className":"Counter","schedulingPolicy":"default",
+            "imageName":format!("registry.example.com/vrt/app@sha256:{}","c".repeat(64))
+        }]);
+        assert_eq!(
+            desired(&bad).unwrap().validate(),
+            Err(DesiredError::Identifier("containers.className"))
+        );
+
+        let mut raw = serde_json::to_value(valid_payload()).unwrap();
+        raw["tenants"][0]["workers"][0]["containers"] = json!([{
+            "className":"Counter","schedulingPolicy":"default",
+            "imageName":format!("registry.example.com/vrt/app@sha256:{}","c".repeat(64)),
+            "privileges":{"capabilities":["SYS_ADMIN"]}
+        }]);
+        assert!(desired(&raw).is_err());
+    }
+
+    #[test]
+    fn absent_containers_do_not_change_serialization_shape() {
+        let worker =
+            serde_json::to_value(valid_payload()["tenants"][0]["workers"][0].clone()).unwrap();
+        assert!(worker.get("containers").is_none());
     }
 }
