@@ -174,6 +174,12 @@ login/deploy/hostname/status/versions/logs/delete through the real CLI, and
 asserts the worker's actual ingress response. It is intentionally not part of
 the default `npm test` path.
 
+Control-plane Vectorize deploys resolve `index_name` to existing
+server-minted plane indexes and fail closed on missing or immutable-spec
+mismatches. `of vectorize list|create|delete` manages those indexes; delete
+waits for the plane's `STORAGE_PURGE` cell operation. See
+[Vectorize](bindings/vectorize.md#control-plane-deploy-and-index-management).
+
 Control-plane Flagship deploys translate `[[flagship]]` bindings and upsert
 apps explicitly present in `flagship.json` into the plane app store. Bound
 apps absent from that file must already exist plane-side; deploy never

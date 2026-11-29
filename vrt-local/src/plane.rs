@@ -1045,6 +1045,13 @@ pub async fn translate_plane_bindings(
     let d1_cfg = object_entries(bindings.get("d1"));
     let queue_cfg = object_entries(bindings.get("queue"));
     let service_cfg = object_entries(bindings.get("service"));
+    let vectorize_cfg = match bindings.get("vectorize") {
+        None | Some(serde_json::Value::Null) => Vec::new(),
+        Some(serde_json::Value::Object(map)) => {
+            map.iter().map(|(k, v)| (k.as_str(), v)).collect::<Vec<_>>()
+        }
+        _ => return Err("[bindings].vectorize must be a binding-to-config object".into()),
+    };
     let flagship_cfg = plane_flagship_binding_apps(bindings)?;
     let send_email_cfg = match bindings.get("sendEmail") {
         None | Some(serde_json::Value::Null) => Vec::new(),
@@ -1073,7 +1080,6 @@ pub async fn translate_plane_bindings(
         ("pg", "PostgreSQL bindings"),
         ("hyperdrive", "Hyperdrive bindings"),
         ("assets", "asset bindings"),
-        ("vectorize", "Vectorize bindings"),
     ] {
         if bindings.get(key).is_some_and(non_empty_config) {
             return Err(format!(
@@ -1115,6 +1121,17 @@ pub async fn translate_plane_bindings(
         Some(
             client
                 .get(&format!("/api/v1/cells/{cell}/queues?teamId={team}"))
+                .await?,
+        )
+    };
+    let vectorize_list = if vectorize_cfg.is_empty() {
+        None
+    } else {
+        Some(
+            client
+                .get(&format!(
+                    "/api/v1/cells/{cell}/vectorize/indexes?teamId={team}"
+                ))
                 .await?,
         )
     };
@@ -1270,6 +1287,91 @@ pub async fn translate_plane_bindings(
                 .map_err(|_| "service props canonical JSON is not UTF-8")?);
         }
         push(binding)?;
+    }
+    for (name, config) in vectorize_cfg {
+        let object = config.as_object().ok_or_else(|| {
+            format!("[bindings].vectorize.{name} must be a config object")
+        })?;
+        for key in object.keys() {
+            if !matches!(key.as_str(), "index_name" | "dimensions" | "metric") {
+                return Err(format!("vectorize binding {name} has unknown field '{key}'"));
+            }
+        }
+        let index_name = object
+            .get("index_name")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| format!("vectorize binding {name}.index_name must be a string"))?;
+        if index_name.is_empty()
+            || index_name.len() > 64
+            || !index_name
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+            || index_name.starts_with('-')
+            || index_name.ends_with('-')
+        {
+            return Err(format!(
+                "vectorize binding {name}.index_name must be 1-64 lowercase kebab-case characters"
+            ));
+        }
+        let dimensions = object
+            .get("dimensions")
+            .and_then(|v| v.as_u64())
+            .ok_or_else(|| format!("vectorize binding {name}.dimensions must be an integer"))?;
+        if !(1..=1536).contains(&dimensions) {
+            return Err(format!(
+                "vectorize binding {name}.dimensions must be within 1..=1536"
+            ));
+        }
+        let metric = object
+            .get("metric")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| format!("vectorize binding {name}.metric must be a string"))?;
+        if !matches!(metric, "cosine" | "euclidean" | "dot-product") {
+            return Err(format!(
+                "vectorize binding {name}.metric must be cosine, euclidean, or dot-product"
+            ));
+        }
+        let list = vectorize_list
+            .as_ref()
+            .expect("vectorize list loaded when vectorize bindings exist");
+        let rows = list
+            .get("indexes")
+            .and_then(|v| v.as_array())
+            .ok_or("plane response has no indexes list")?;
+        let index = rows
+            .iter()
+            .find(|row| row.get("name").and_then(|v| v.as_str()) == Some(index_name))
+            .ok_or_else(|| {
+                format!(
+                    "vectorize binding {name}: index '{index_name}' not found; create it with `of vectorize create`"
+                )
+            })?;
+        let index_id = index
+            .get("index_id")
+            .or_else(|| index.get("indexId"))
+            .and_then(|v| v.as_str())
+            .ok_or("plane vectorize index row has no index_id")?;
+        let existing_dimensions = index
+            .get("dimensions")
+            .and_then(|v| v.as_u64())
+            .ok_or("plane vectorize index row has invalid dimensions")?;
+        let existing_metric = index
+            .get("metric")
+            .and_then(|v| v.as_str())
+            .ok_or("plane vectorize index row has invalid metric")?;
+        if existing_dimensions != dimensions || existing_metric != metric {
+            return Err(format!(
+                "vectorize binding {name}: index '{index_name}' has immutable dimensions/metric that do not match the config"
+            ));
+        }
+        push(serde_json::json!({
+            "name": name,
+            "type": "VECTORIZE",
+            "resourceId": index_id,
+            "indexName": index_name,
+            "dimensions": dimensions,
+            "metric": metric,
+        }))?;
     }
     for (name, app_id) in flagship_cfg {
         push(serde_json::json!({
@@ -1973,6 +2075,30 @@ mod tests {
                 serde_json::json!({"name":"UNSAFE","type":"UNSAFE_EVAL","resourceId":"unsafe-eval"}),
             ]
         );
+    }
+
+    #[tokio::test]
+    async fn vectorize_translation_validates_config_shape_without_io() {
+        let profile = PlaneProfile {
+            url: "http://127.0.0.1:9".into(),
+            token: token(),
+            cell_id: None,
+            team_id: None,
+        };
+        let client = PlaneClient::new(&profile).unwrap();
+        for value in [
+            serde_json::json!({"vectorize": {"V": {"index_name":"Bad","dimensions":3,"metric":"cosine"}}}),
+            serde_json::json!({"vectorize": {"V": {"index_name":"docs","dimensions":0,"metric":"cosine"}}}),
+            serde_json::json!({"vectorize": {"V": {"index_name":"docs","dimensions":3,"metric":"l2"}}}),
+            serde_json::json!({"vectorize": {"V": {"index_name":"docs","dimensions":3,"metric":"cosine","extra":true}}}),
+        ] {
+            assert!(
+                translate_plane_bindings(&client, "local", "local", &value)
+                    .await
+                    .is_err(),
+                "{value}"
+            );
+        }
     }
 
     #[tokio::test]
