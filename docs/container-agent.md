@@ -931,6 +931,17 @@ same placement root to `--lease-store-fs-root` and the descriptor-dir holder
 file to `--lease-holder-id-file`. The production activity reporter and the S3
 lease projection remain separate open items.
 
+The standalone compose overlay `deploy/standalone/docker-compose.containers.yml`
+is the reference development wiring. `of init --enable-containers` renders the
+three directories and digest-pinned interceptor image into `vrt-host.toml`; only
+the supervisor service mounts the real `/var/run/docker.sock`, while vrt-host
+and workerd see only derived per-tenant sockets. The overlay defaults to `runc`
+because local Docker Desktop/Orbstack lacks runsc; that is an explicit development
+exception, not the production isolation posture. Secret rotation remains the
+already implemented content-rekey mechanism: replacing a valid secret file causes
+the supervisor to restart that tenant agent, but no control-plane rotation
+trigger exists yet because the production activity reporter is still absent.
+
 Cell capability rollout is deliberately explicit: the cell controller has a
 `containers` ACK bit, defaulting false and enabled only after the per-tenant
 agent socket runtime triple is provisioned. A false/absent bit makes
@@ -939,6 +950,7 @@ declaration on a host without its data plane.
 
 ## Changelog
 
+- 2026-11-29: documented standalone containers compose wiring: the image carries the supervisor, `of init --enable-containers` renders the host triple/image config, only the supervisor sees the real Docker socket, and lease watching consumes the dynamic holder file; runc is explicitly a local-development exception, with runsc still required for production.
 - 2026-11-29: documented decoupled lease/inactivity reclamation: lease-only mode needs no control secret, dynamic vrt-host holder identities are distributed through `<descriptorDir>/lease-holder` and re-read every sweep, and `reaper=false` now means only the inactivity backstop is disabled while lease enforcement remains independently deployable.
 - 2026-11-29: documented platform-digest-bound sidecar NET_ADMIN authorization: tenant digests cannot mimic the sidecar shape, named applications cannot adopt the platform interceptor image, unnamed workerd control helpers remain compatible, and Docker HTTP still requires deployment-level prevention of direct tenant socket access.
 - 2026-11-29: documented vrt-host descriptor/secret generation from verified assigned state, fail-closed snapshot adoption, drain-budgeted deprovisioning, and why platform wiring emits `reaper=false` until truthful activity reporting exists.

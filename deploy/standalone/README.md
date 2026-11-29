@@ -51,6 +51,32 @@ live on one device, so this quick-start stack passes
   service `command:` once (or recreate the volume) — otherwise
   `vrt-sql` exits with `VRT_SQL_DURABILITY_SAME_DEVICE`.
 
+## Experimental containers overlay
+
+`docker-compose.containers.yml` wires the per-tenant container-agent supervisor
+into the standalone stack without exposing the real Docker socket to workerd:
+
+```sh
+VRT_CONTAINER_INTERCEPTOR_IMAGE=example/proxy@sha256:<64 hex> VRT_CONTAINER_INTERCEPTOR_DIGEST=sha256:<64 hex> WORKERD_SOURCE=file WORKERD_SHA256=$WORKERD_SHA256 docker compose   -f deploy/standalone/docker-compose.yml   -f deploy/standalone/docker-compose.containers.yml   up --build
+```
+
+The overlay makes `of init` render the three container-agent directories plus
+the digest-pinned interceptor image into `vrt-host.toml`. Only the
+`vrt-container-agent` service mounts `/var/run/docker.sock`; vrt-host and
+workerd see only derived per-tenant agent sockets in the shared `/data` volume.
+The supervisor reads vrt-host's dynamic placement holder from
+`/data/container-agent/descriptors/lease-holder` and watches the fs placement
+root `/data/objstore/do` for lease-linked reclamation.
+
+This is development wiring, not production isolation: the default container
+runtime is `runc` because Docker Desktop/Orbstack does not install `runsc`.
+Set `VRT_CONTAINER_RUNTIME=runsc` only on a host where runsc is installed;
+production must use runsc or fail closed. On Linux set
+`VRT_DOCKER_SOCKET_GID` to the host docker socket group instead of the
+Orbstack/Desktop root-group default. The interceptor image must be pinned by
+digest; the supervisor derives the bare policy digest from the same full
+reference at process start so the two authorities cannot diverge.
+
 ## Monitoring and alerting (`--profile monitoring`)
 
 `docker compose --profile monitoring up` adds VictoriaMetrics, vmalert

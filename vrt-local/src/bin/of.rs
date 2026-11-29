@@ -24,6 +24,7 @@ of — standalone Vibeploy Workers runtime control plane
 USAGE:
   of init --root <dir> --cell <id> --tenant <id> [--mode capnp|stub]
            [--facade-dist <dir>] [--workerd <path>] [--ingress-listen <addr>]
+           [--enable-containers --container-egress-interceptor-image <ref@sha256:...>]
            [--dev-allow-same-device-durability]
   of serve --root <dir> [--supervise] [--vrt-host-bin <p>] [--vrt-provider-bin <p>]
            [--vrt-sql-bin <p>] [--mgmt-tcp-listen <addr> --mgmt-tcp-token-file <p>]
@@ -234,9 +235,7 @@ async fn run(args: Vec<String>) -> Result<(), String> {
                 (None, [version]) => (None, version.clone()),
                 _ => return Err("version required".into()),
             };
-            let result = direct(&root, |l| {
-                l.promote_version(&version, hint.as_deref())
-            })?;
+            let result = direct(&root, |l| l.promote_version(&version, hint.as_deref()))?;
             println!(
                 "{}",
                 serde_json::to_string_pretty(&result).unwrap_or_default()
@@ -307,11 +306,7 @@ async fn run(args: Vec<String>) -> Result<(), String> {
                     let ttl_secs =
                         num_flag::<u64>(&args[1..], "--ttl-seconds")?.unwrap_or(24 * 60 * 60);
                     let result = direct(&root, |l| {
-                        l.share_version(
-                            &version,
-                            arg(&args[1..], "--worker"),
-                            ttl_secs,
-                        )
+                        l.share_version(&version, arg(&args[1..], "--worker"), ttl_secs)
                     })?;
                     println!(
                         "{}",
@@ -358,10 +353,7 @@ async fn run(args: Vec<String>) -> Result<(), String> {
                             .to_string(),
                     };
                     let v = direct(&root, |l| l.versions(&worker))?;
-                    println!(
-                        "{}",
-                        serde_json::to_string_pretty(&v).unwrap_or_default()
-                    );
+                    println!("{}", serde_json::to_string_pretty(&v).unwrap_or_default());
                     Ok(())
                 }
             }
@@ -526,8 +518,8 @@ fn cmd_queue_metrics(root: &Path, queue_id: &str) -> Result<(), String> {
     }
     let (addr, secret_file) =
         vrt_local::serve::provider_sql(root).ok_or("vrt-provider.toml has no [vrtSql]")?;
-    let secret = vrt_provider::cli::load_cursor_secret(&secret_file)
-        .map_err(|e| format!("secret: {e}"))?;
+    let secret =
+        vrt_provider::cli::load_cursor_secret(&secret_file).map_err(|e| format!("secret: {e}"))?;
     let base = addr.trim_end_matches('/');
     let authority = base
         .strip_prefix("http://")
@@ -1074,7 +1066,35 @@ fn write_configs(
     // (the ports are never published to the host).
     let metrics = arg(args, "--metrics-listen").unwrap_or("127.0.0.1:9494");
     let provider_metrics = arg(args, "--provider-metrics-listen").unwrap_or("127.0.0.1:9493");
+    let containers_enabled = args.iter().any(|a| a == "--enable-containers");
+    let container_image = arg(args, "--container-egress-interceptor-image");
+    let container_render_config = match (containers_enabled, container_image) {
+        (true, Some(image)) => {
+            if !vrt_config::valid_digest_image_reference(image) {
+                return Err(
+                    "--container-egress-interceptor-image must be digest pinned".to_string()
+                );
+            }
+            format!(
+                "containerAgentDir = \"{root}/container-agent/sockets\"\ncontainerAgentDescriptorDir = \"{root}/container-agent/descriptors\"\ncontainerAgentSecretDir = \"{root}/container-agent/secrets\"\ncontainerEgressInterceptorImage = \"{image}\"\n",
+                root = root_s,
+                image = image,
+            )
+        }
+        (true, None) => {
+            return Err(
+                "--enable-containers requires --container-egress-interceptor-image".to_string(),
+            );
+        }
+        (false, Some(_)) => {
+            return Err(
+                "--container-egress-interceptor-image requires --enable-containers".to_string(),
+            );
+        }
+        (false, None) => "# containers disabled; pass --enable-containers to of init\n".to_string(),
+    };
     let mut host = HOST_T
+        .replace("__VRT_CONTAINER_RENDER_CONFIG__", &container_render_config)
         .replace("__VRT_ROOT__", &root_s)
         .replace("__WORKERD__", workerd)
         .replace("__VRT_LISTEN__", listen)
@@ -1729,5 +1749,67 @@ fn cmd_do_admin(args: &[String], op: &str) -> Result<(), String> {
         Ok(())
     } else {
         Err(format!("do-{op} status {status}: {body_out}"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_key() -> snapshot_protocol::TrustedKey {
+        snapshot_protocol::TrustedKey {
+            key_id: "test-key".to_string(),
+            public_key: "MCowBQYDK2VwAyEAO4cbNjsO7FQzisOvZshKKMa67lIim3ikig7RdntOAZM=".to_string(),
+        }
+    }
+
+    #[test]
+    fn write_configs_renders_container_wiring_only_when_enabled() {
+        let root = vrt_securefs::ShortRoot::new("vrt-of-init-cfg").unwrap();
+        let out = root.path().join("cfg");
+        let image = format!("registry.example/proxy@sha256:{}", "a".repeat(64));
+        let args = vec![
+            "of".to_string(),
+            "--enable-containers".to_string(),
+            "--container-egress-interceptor-image".to_string(),
+            image.clone(),
+        ];
+        write_configs(&out, root.path(), &test_key(), "capnp", &args).unwrap();
+        let host = std::fs::read_to_string(out.join("vrt-host.toml")).unwrap();
+        let canonical_root = root.path().canonicalize().unwrap();
+        assert!(!host.contains("__VRT_CONTAINER_RENDER_CONFIG__"));
+        assert!(host.contains(&format!(
+            "containerAgentDir = \"{}/container-agent/sockets\"",
+            canonical_root.display()
+        )));
+        assert!(host.contains(&format!(
+            "containerAgentDescriptorDir = \"{}/container-agent/descriptors\"",
+            canonical_root.display()
+        )));
+        assert!(host.contains(&format!(
+            "containerAgentSecretDir = \"{}/container-agent/secrets\"",
+            canonical_root.display()
+        )));
+        assert!(host.contains(&format!("containerEgressInterceptorImage = \"{image}\"")));
+    }
+
+    #[test]
+    fn container_wiring_requires_digest_image_and_enable_flag() {
+        let root = vrt_securefs::ShortRoot::new("vrt-of-init-bad").unwrap();
+        let out = root.path().join("cfg");
+        let image = format!("registry.example/proxy@sha256:{}", "a".repeat(64));
+        let without_enable = vec![
+            "of".to_string(),
+            "--container-egress-interceptor-image".to_string(),
+            image,
+        ];
+        assert!(write_configs(&out, root.path(), &test_key(), "capnp", &without_enable).is_err());
+        let mutable = vec![
+            "of".to_string(),
+            "--enable-containers".to_string(),
+            "--container-egress-interceptor-image".to_string(),
+            "registry.example/proxy:latest".to_string(),
+        ];
+        assert!(write_configs(&out, root.path(), &test_key(), "capnp", &mutable).is_err());
     }
 }
