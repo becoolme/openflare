@@ -24,6 +24,7 @@ of hostnames add --root <dir> <worker> <hostname>
 of hostnames rm  --root <dir> <worker> <hostname>
 of hostnames ls  --root <dir> <worker>
 of hostnames add|rm|ls [--profile <p>] --worker <name> [hostname]   (control plane)
+of logs [--profile <p>] --worker <name> [--limit <n>]   (control plane)
 of secret put --root <dir> <secret_ref>        (standalone; value on stdin)
 of secret rm  --root <dir> <secret_ref>
 of secret ls  --root <dir>
@@ -52,6 +53,8 @@ of wfop --root <dir> --worker <name|id> --workflow <name> --op <create|get|actio
 ```
 
 
+
+Control-plane `logs` returns the bounded plane log snapshot for one worker; `--follow`, `--since`, and `--level` are not supported yet because the plane exposes query snapshots rather than a streaming tail API.
 
 Control-plane `versions list` prints the plane's version records as JSON.
 `rollback` activates an existing version through the plane and publishes the

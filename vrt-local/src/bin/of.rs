@@ -47,6 +47,7 @@ USAGE:
   of build [--env <name>] [--var K:V]… [--tag <t>] [--config-sandbox node|worker] <worker_dir>
   of promote --root <dir> [--worker <name|workerId>] <version_id>
   of logs --root <dir> <worker> [--follow] [--since <dur>] [--level <lvl>] [--json]
+  of logs [--profile <p>] --worker <name> [--limit <n>]   (control plane)
   of doctor [--root <dir>] [--env <name>] [--json] [--strict]
   of rollback --root <dir> <worker> <version_id>
   of rollback [--profile <p>] --worker <name> <version_id>   (control plane)
@@ -241,7 +242,7 @@ async fn run(args: Vec<String>) -> Result<(), String> {
         "queues" => cmd_queues(&args[1..]).await,
         "deploy" => cmd_deploy(&args[1..]).await,
         "check" | "build" => cmd_check(&args[1..]),
-        "logs" => cmd_logs(&args[1..]),
+        "logs" => cmd_logs(&args[1..]).await,
         "doctor" => cmd_doctor(&args[1..]),
         "rollback" => {
             if arg(&args[1..], "--root").is_none() {
@@ -1233,7 +1234,10 @@ fn cmd_doctor(args: &[String]) -> Result<(), String> {
 /// `of logs` — read-only tail of the host log hub for ONE worker
 /// (name or workerId). The cursor lives on the wire as
 /// `(bootId, nextSeq)`; `--follow` polls until Ctrl+C.
-fn cmd_logs(args: &[String]) -> Result<(), String> {
+async fn cmd_logs(args: &[String]) -> Result<(), String> {
+    if arg(args, "--root").is_none() {
+        return cmd_logs_plane(args).await;
+    }
     let root_s = arg(args, "--root").ok_or("--root required")?;
     let root = std::path::Path::new(root_s);
     let pos = positional(args);
@@ -2238,6 +2242,34 @@ async fn cmd_dev(args: &[String]) -> Result<(), String> {
     println!("control: {}", s.control_base);
     println!("tip: add `.vrt/` to .gitignore");
     session.wait().await.map_err(|e| e.to_string())
+}
+
+async fn cmd_logs_plane(args: &[String]) -> Result<(), String> {
+    if args.iter().any(|a| a == "--follow") {
+        return Err("control-plane logs do not support --follow yet; the plane currently exposes bounded snapshots".into());
+    }
+    if arg(args, "--since").is_some() || arg(args, "--level").is_some() {
+        return Err("control-plane logs do not support --since/--level filters yet".into());
+    }
+    if !positional(args).is_empty() {
+        return Err("control-plane logs use --worker <name> and take no positional worker".into());
+    }
+    let worker = plane_worker_name(args)?;
+    let (client, cell, team) = plane_context(args).await?;
+    let limit = match arg(args, "--limit") {
+        Some(raw) => raw
+            .parse::<u32>()
+            .map_err(|e| format!("--limit: {e}"))?
+            .clamp(1, 1000),
+        None => 100,
+    };
+    let out = client
+        .get(&format!(
+            "/api/v1/cells/{cell}/logs?workerId={team}%3A{worker}&limit={limit}"
+        ))
+        .await?;
+    print_json(&out);
+    Ok(())
 }
 
 async fn plane_worker_base(
