@@ -443,7 +443,11 @@ Legend for the injection column:
 - **Agent injection**: **auth + rewrite + reject**. Do not let this become an
   arbitrary internet pull primitive. Restrict refs, registries, digests, size,
   and concurrency. In production the intended source is the platform supply
-  chain/cache, not a tenant-selected external registry.
+  chain/cache, not a tenant-selected external registry. The supervisor's
+  descriptor-driven preparation path is separate from tenant-invoked Docker
+  API calls: it may pull only signed `imageReferences` before exposing the
+  tenant socket, currently without registry credentials; it must never accept a
+  pull target supplied ad hoc by workerd or tenant code.
 
 #### `POST /commit?container=<name>&pause=true&repo=<image-ref>`
 
@@ -944,6 +948,23 @@ uses of one digest are allowed only through the exact same reference; different
 repositories for the same digest are ambiguous registry/credential authority
 and fail closed.
 
+Before binding the workerd-facing socket, each tenant agent task prepares every
+distinct signed `imageReferences` value through the upstream Docker daemon:
+inspect first, pull only on a miss, then inspect again. Pulls use exact
+immutable references, `quiet=1`, a per-image total timeout, node-local
+per-reference singleflight, and a bounded node-wide concurrency semaphore.
+Local presence requires the same digest and Docker-normalized
+registry/repository identity in `RepoDigests`; an image ID, tag hit, or a
+same-digest image from a different repository is not evidence. Docker Hub
+shorthand is normalized only for identity comparison (`nginx`,
+`library/nginx`, and `docker.io/library/nginx` are equivalent); the original
+signed reference remains the pull input. Pull failure or missing post-pull
+proof terminates the tenant task before socket exposure, and the existing
+scan-cadence crash restart retries while the descriptor remains current. This
+is currently an unauthenticated public-registry preparation primitive only:
+private registry credential brokering, control-plane readiness feedback,
+image-size/disk accounting, and platform-cache air-gap support remain open.
+
 Provisioning is fail closed. Malformed descriptors, descriptor/file-name
 mismatch, invalid digest shape, capacity overflow, invalid or missing control
 secrets, and per-tenant uid collisions remove or refuse the affected tenant
@@ -1030,6 +1051,17 @@ declaration on a host without its data plane.
   conflict compensation (delete/retry); using it for admission failure could
   destroy an existing same-name application container. The 429 response is not
   retried by that path and remains fail closed.
+- 2026-12-01: implement descriptor-driven unauthenticated image preparation.
+  Tenant agent tasks now inspect/pull every signed immutable `imageReferences`
+  value before binding the workerd-facing socket, verify post-pull local
+  presence by digest plus Docker-normalized repository identity, bound each
+  pull and node-wide pull concurrency, dedupe same-reference pulls with a
+  swept node-local singleflight lock table, and use `quiet=1` streaming pulls
+  without buffering progress bodies. The crash-restart path was fixed so a
+  failed preparation task can actually restart while its descriptor remains
+  current. Private registry credentials, control-plane readiness feedback,
+  image-size/disk accounting, and platform-cache air-gap support are still not
+  implemented.
 - 2026-12-01: implement descriptor schema `vrt-container-tenant/v4` image
   reference projection. `imageDigests` remains the enforcement key, while the
   new exact `imageReferences` map preserves registry/repository identity needed

@@ -77,6 +77,8 @@ fn parse_args(args: &[String]) -> Result<ParseOutcome, String> {
     let mut reaper_inactivity_timeout_ms = 300_000u64;
     let mut reaper_sweep_interval_ms = 5_000u64;
     let mut reaper_stop_grace_seconds = 10u64;
+    let mut image_pull_timeout_ms = 600_000u64;
+    let mut max_concurrent_image_pulls = 2usize;
     let mut lease_store_args = LeaseStoreArgs::new();
     let mut lease_holder_id: Option<String> = None;
     let mut lease_holder_id_file: Option<PathBuf> = None;
@@ -170,6 +172,16 @@ fn parse_args(args: &[String]) -> Result<ParseOutcome, String> {
                     "--reaper-stop-grace-seconds must be a positive integer".to_string()
                 })?;
             }
+            "--image-pull-timeout-ms" => {
+                image_pull_timeout_ms = value(flag)?.parse().map_err(|_| {
+                    "--image-pull-timeout-ms must be a positive integer".to_string()
+                })?;
+            }
+            "--max-concurrent-image-pulls" => {
+                max_concurrent_image_pulls = value(flag)?.parse().map_err(|_| {
+                    "--max-concurrent-image-pulls must be a positive integer".to_string()
+                })?;
+            }
             "--lease-holder-id" => lease_holder_id = Some(value(flag)?),
             "--lease-holder-id-file" => {
                 lease_holder_id_file = Some(PathBuf::from(value(flag)?));
@@ -226,6 +238,9 @@ fn parse_args(args: &[String]) -> Result<ParseOutcome, String> {
         lease_watch,
         provision_tenant_networks: true,
         enforce_tenant_network_isolation: true,
+        prepare_images: true,
+        image_pull_timeout: Duration::from_millis(image_pull_timeout_ms),
+        max_concurrent_image_pulls,
     };
     config.validate()?;
     Ok(ParseOutcome::Run(Box::new(config)))

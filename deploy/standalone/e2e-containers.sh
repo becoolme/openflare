@@ -104,14 +104,11 @@ wait_firewall_rule_absent() {
 # tenant before starting; normal cleanup below removes them on every exit.
 remove_session_containers "$TENANT_SESSION"
 
-step "pull digest-pinned container images"
-# workerd deliberately does not pull ordinary tenant image references; the
-# platform image supply chain must make the exact digest available locally.
-# The same is true for the digest-pinned egress interceptor in this overlay.
-# Pulling here keeps the acceptance hermetic instead of depending on whatever
-# happened to remain in the developer's Docker cache.
-docker pull "$INTERCEPTOR" >/dev/null
-docker pull "$APP_IMAGE" >/dev/null
+step "pull auxiliary probe image"
+# Tenant and egress-interceptor images are intentionally NOT pre-pulled here:
+# the tenant agent must prepare those exact digest references from the signed
+# descriptor before exposing the tenant Docker socket. socat is only an
+# auxiliary probe image used directly by this harness, so the harness pulls it.
 docker pull "$SOCAT_IMAGE" >/dev/null
 
 step "compose up --wait (project $PROJECT)"
@@ -182,6 +179,20 @@ printf '%s' "$descriptor" | grep -q '"maxInstances":1' || {
   echo "tenant descriptor did not project maxInstances=1" >&2
   exit 1
 }
+
+step "wait for tenant agent image preparation"
+# The supervisor binds the tenant Docker socket only after every descriptor-
+# authorized image reference is present locally at the exact digest. /readyz
+# and descriptor existence are earlier signals and are not sufficient here.
+socket_ready=0
+for _ in $(seq 1 90); do
+  if "${DC[@]}" exec -T vrt sh -c 'test -S /data/container-agent/sockets/*.sock' 2>/dev/null; then
+    socket_ready=1
+    break
+  fi
+  sleep 1
+done
+[ "$socket_ready" = 1 ] || { echo "tenant agent socket was not exposed after image preparation" >&2; exit 1; }
 
 step "startAndWaitForPort fetch through container"
 body=""

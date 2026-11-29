@@ -340,6 +340,210 @@ impl DockerControl {
         Ok(Some(value))
     }
 
+    /// Ensure an exact immutable image reference is present in the local Docker
+    /// image store. Presence is accepted only when Docker reports the same
+    /// digest and Docker-normalized registry/repository identity in
+    /// `RepoDigests`; an image ID, tag match, or same-digest entry from a
+    /// different repository is not authority for a digest-pinned tenant reference.
+    pub async fn ensure_image(
+        &mut self,
+        reference: &str,
+        pull_timeout: Duration,
+    ) -> io::Result<()> {
+        if !vrt_config::valid_digest_image_reference(reference) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "container image reference must be immutable digest form",
+            ));
+        }
+        if self.image_present(reference).await? {
+            return Ok(());
+        }
+        self.pull_image(reference, pull_timeout).await?;
+        if self.image_present(reference).await? {
+            return Ok(());
+        }
+        Err(io::Error::other(
+            "Docker image pull completed without the exact digest reference",
+        ))
+    }
+
+    async fn image_present(&mut self, reference: &str) -> io::Result<bool> {
+        let Some(image) = self.inspect_image(reference).await? else {
+            return Ok(false);
+        };
+        let Some(repo_digests) = image
+            .get("RepoDigests")
+            .and_then(serde_json::Value::as_array)
+        else {
+            return Ok(false);
+        };
+        let Some(expected) = normalized_image_identity(reference) else {
+            return Ok(false);
+        };
+        Ok(repo_digests.iter().any(|value| {
+            value
+                .as_str()
+                .and_then(normalized_image_identity)
+                .is_some_and(|actual| actual == expected)
+        }))
+    }
+
+    async fn inspect_image(&mut self, reference: &str) -> io::Result<Option<serde_json::Value>> {
+        let path = format!("/images/{}/json", percent_encode(reference.as_bytes()));
+        let (status, body) = self.request("GET", &path).await?;
+        if status == 404 {
+            return Ok(None);
+        }
+        if status != 200 {
+            return Err(io::Error::other(format!(
+                "Docker image inspect returned status {status}"
+            )));
+        }
+        let value: serde_json::Value = serde_json::from_slice(&body).map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "Docker image inspect was not JSON",
+            )
+        })?;
+        Ok(Some(value))
+    }
+
+    /// Pull an exact immutable reference. Docker streams pull progress in the
+    /// response body; successful bodies are discarded incrementally rather than
+    /// buffered, while error bodies remain bounded and decoded for diagnostics.
+    /// The caller must still inspect the image afterwards because Docker can
+    /// report some pull failures inside the progress stream.
+    async fn pull_image(&mut self, reference: &str, timeout: Duration) -> io::Result<()> {
+        let path = format!(
+            "/images/create?fromImage={}&quiet=1",
+            percent_encode(reference.as_bytes())
+        );
+        let (status, body) = self.request_streaming("POST", &path, &[], timeout).await?;
+        if status != 200 {
+            let detail = String::from_utf8_lossy(&body);
+            let detail = detail.trim();
+            let detail = if detail.len() > 512 {
+                &detail[..512]
+            } else {
+                detail
+            };
+            return Err(io::Error::other(format!(
+                "Docker image pull returned status {status}: {detail}"
+            )));
+        }
+        Ok(())
+    }
+
+    /// Send a request whose successful response body may be unbounded streaming
+    /// output. The response head remains bounded; success bodies are discarded
+    /// in fixed-size chunks. Non-success bodies are bounded and parsed with the
+    /// normal response decoder so diagnostics do not expose raw chunk framing.
+    async fn request_streaming(
+        &mut self,
+        method: &str,
+        path: &str,
+        body: &[u8],
+        timeout: Duration,
+    ) -> io::Result<(u16, Vec<u8>)> {
+        let connect = UnixStream::connect(&self.upstream_path);
+        let mut stream = match tokio::time::timeout(self.connect_timeout, connect).await {
+            Ok(result) => result?,
+            Err(_) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "timed out connecting to Docker control socket",
+                ));
+            }
+        };
+        let operation = async {
+            let content_type = if body.is_empty() {
+                ""
+            } else {
+                "\r\nContent-Type: application/json"
+            };
+            let request = format!(
+                "{method} {path} HTTP/1.1\r\nHost: docker\r\nUser-Agent: vrt-container-agent\r\nConnection: close\r\nContent-Length: {}{content_type}\r\n\r\n",
+                body.len()
+            );
+            stream.write_all(request.as_bytes()).await?;
+            stream.write_all(body).await?;
+
+            const MAX_RESPONSE_HEAD_BYTES: usize = 16 * 1024;
+            let mut head_wire = Vec::new();
+            let mut buffer = [0u8; 8192];
+            let head_end = loop {
+                let read = stream.read(&mut buffer).await?;
+                if read == 0 {
+                    return Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "Docker streaming response closed before response head",
+                    ));
+                }
+                head_wire.extend_from_slice(&buffer[..read]);
+                if let Some(head_end) = head_wire
+                    .windows(4)
+                    .position(|window| window == b"\r\n\r\n")
+                    .map(|pos| pos + 4)
+                {
+                    break head_end;
+                }
+                // Body bytes can share the final head read. Allow one extra
+                // buffer while scanning, then enforce the exact head bound
+                // after the split.
+                if head_wire.len() > MAX_RESPONSE_HEAD_BYTES + buffer.len() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "Docker streaming response head exceeded bounded size",
+                    ));
+                }
+            };
+            let initial_body = head_wire.split_off(head_end);
+            if head_wire.len() > MAX_RESPONSE_HEAD_BYTES {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "Docker streaming response head exceeded bounded size",
+                ));
+            }
+            let status = parse_status(&head_wire)?;
+            if (200..300).contains(&status) {
+                loop {
+                    let read = stream.read(&mut buffer).await?;
+                    if read == 0 {
+                        break;
+                    }
+                }
+                return Ok((status, Vec::new()));
+            }
+
+            let mut body_wire = initial_body;
+            loop {
+                let read = stream.read(&mut buffer).await?;
+                if read == 0 {
+                    break;
+                }
+                if body_wire.len() + read > MAX_CONTROL_RESPONSE_BYTES {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "Docker streaming error response exceeded bounded size",
+                    ));
+                }
+                body_wire.extend_from_slice(&buffer[..read]);
+            }
+            let mut wire = head_wire;
+            wire.extend_from_slice(&body_wire);
+            parse_response(&wire)
+        };
+        tokio::time::timeout(timeout, operation)
+            .await
+            .map_err(|_| {
+                io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "timed out waiting for Docker streaming response",
+                )
+            })?
+    }
+
     /// Stop a container. 204 means stopped, 304 means it was already stopped,
     /// and 404 means the object is gone; all three satisfy the reaper's desired
     /// postcondition. Other statuses are ambiguous and therefore errors.
@@ -406,6 +610,21 @@ impl DockerControl {
         }
         parse_response(&wire)
     }
+}
+
+fn parse_status(head: &[u8]) -> io::Result<u16> {
+    let head = std::str::from_utf8(head)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "response head was not UTF-8"))?;
+    head.split(
+        "
+",
+    )
+    .next()
+    .unwrap_or_default()
+    .split_whitespace()
+    .nth(1)
+    .and_then(|part| part.parse::<u16>().ok())
+    .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "missing HTTP response status"))
 }
 
 fn parse_response(wire: &[u8]) -> io::Result<(u16, Vec<u8>)> {
@@ -535,6 +754,41 @@ fn decode_chunked_body(input: &[u8]) -> io::Result<Vec<u8>> {
     }
 }
 
+/// Normalize the registry/repository portion of an immutable reference using
+/// Docker Hub's legacy shorthand rules. The digest remains exact and separate.
+/// This is only an identity comparison helper; the original signed reference is
+/// still what gets pulled. Repository normalization must not merge different
+/// registries or namespaces because local presence of a same-digest private
+/// image must not become cross-repository authorization evidence.
+fn normalized_image_identity(reference: &str) -> Option<(String, &str)> {
+    if !vrt_config::valid_digest_image_reference(reference) {
+        return None;
+    }
+    let (repository, digest) = reference.rsplit_once('@')?;
+    let mut parts = repository.split('/');
+    let first = parts.next()?;
+    let (registry, path) = if first.contains('.') || first.contains(':') || first == "localhost" {
+        let path = parts.collect::<Vec<_>>().join("/");
+        (first, path)
+    } else {
+        ("docker.io", repository.to_string())
+    };
+    if path.is_empty() {
+        return None;
+    }
+    let registry = if registry == "index.docker.io" {
+        "docker.io"
+    } else {
+        registry
+    };
+    let path = if registry == "docker.io" && !path.contains('/') {
+        format!("library/{path}")
+    } else {
+        path
+    };
+    Some((format!("{registry}/{path}"), digest))
+}
+
 fn percent_encode(input: &[u8]) -> String {
     let mut out = String::new();
     for byte in input {
@@ -550,6 +804,153 @@ fn percent_encode(input: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    async fn read_request_head(stream: &mut tokio::net::UnixStream) -> String {
+        let mut out = Vec::new();
+        let mut byte = [0u8; 1];
+        while !out.ends_with(b"\r\n\r\n") {
+            stream.read_exact(&mut byte).await.unwrap();
+            out.push(byte[0]);
+            assert!(out.len() <= 16 * 1024);
+        }
+        String::from_utf8(out).unwrap()
+    }
+
+    fn fixed_response(status: u16, body: &str) -> Vec<u8> {
+        format!(
+            "HTTP/1.1 {status} X\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        )
+        .into_bytes()
+    }
+
+    fn inspect_body(reference: &str) -> String {
+        serde_json::json!({"RepoDigests": [reference]}).to_string()
+    }
+
+    fn image_reference() -> String {
+        format!("registry.example/app@sha256:{}", "a".repeat(64))
+    }
+
+    #[tokio::test]
+    async fn exact_repo_digest_hit_does_not_pull() {
+        let root = tempfile::tempdir().unwrap();
+        let socket = root.path().join("docker.sock");
+        let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+        let reference = image_reference();
+        let response_reference = reference.clone();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let request = read_request_head(&mut stream).await;
+            let body = inspect_body(&response_reference);
+            stream.write_all(&fixed_response(200, &body)).await.unwrap();
+            request
+        });
+
+        let mut docker = DockerControl::new(socket, Duration::from_millis(100));
+        docker
+            .ensure_image(&reference, Duration::from_secs(1))
+            .await
+            .unwrap();
+        let request = server.await.unwrap();
+        assert!(request.starts_with(&format!(
+            "GET /images/{}/json ",
+            percent_encode(reference.as_bytes())
+        )));
+    }
+
+    #[tokio::test]
+    async fn missing_image_pulls_by_exact_reference_then_reinspects() {
+        let root = tempfile::tempdir().unwrap();
+        let socket = root.path().join("docker.sock");
+        let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+        let reference = image_reference();
+        let response_reference = reference.clone();
+        let server = tokio::spawn(async move {
+            let mut requests = Vec::new();
+            for index in 0..3 {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                requests.push(read_request_head(&mut stream).await);
+                let response = match index {
+                    0 => fixed_response(404, "{}"),
+                    1 => b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n2\r\n{}\r\n0\r\n\r\n"
+                    .to_vec(),
+                    _ => fixed_response(200, &inspect_body(&response_reference)),
+                };
+                stream.write_all(&response).await.unwrap();
+                stream.shutdown().await.unwrap();
+            }
+            requests
+        });
+
+        let mut docker = DockerControl::new(socket, Duration::from_millis(100));
+        docker
+            .ensure_image(&reference, Duration::from_secs(1))
+            .await
+            .unwrap();
+        let requests = server.await.unwrap();
+        assert!(requests[1].starts_with(&format!(
+            "POST /images/create?fromImage={}&quiet=1 ",
+            percent_encode(reference.as_bytes())
+        )));
+    }
+
+    #[tokio::test]
+    async fn pull_error_status_fails_closed() {
+        let root = tempfile::tempdir().unwrap();
+        let socket = root.path().join("docker.sock");
+        let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+        let server = tokio::spawn(async move {
+            for index in 0..2 {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let _ = read_request_head(&mut stream).await;
+                let response = if index == 0 {
+                    fixed_response(404, "{}")
+                } else {
+                    fixed_response(500, "{\"message\":\"registry unavailable\"}")
+                };
+                stream.write_all(&response).await.unwrap();
+                stream.shutdown().await.unwrap();
+            }
+        });
+
+        let mut docker = DockerControl::new(socket, Duration::from_millis(100));
+        let error = docker
+            .ensure_image(&image_reference(), Duration::from_secs(1))
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("status 500"));
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn successful_pull_without_exact_digest_evidence_fails_closed() {
+        let root = tempfile::tempdir().unwrap();
+        let socket = root.path().join("docker.sock");
+        let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+        let server = tokio::spawn(async move {
+            for index in 0..3 {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let _ = read_request_head(&mut stream).await;
+                let response = match index {
+                    0 => fixed_response(404, "{}"),
+                    1 => b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n0\r\n\r\n"
+                    .to_vec(),
+                    _ => fixed_response(200, "{\"RepoDigests\":[]}"),
+                };
+                stream.write_all(&response).await.unwrap();
+                stream.shutdown().await.unwrap();
+            }
+        });
+
+        let mut docker = DockerControl::new(socket, Duration::from_millis(100));
+        let error = docker
+            .ensure_image(&image_reference(), Duration::from_secs(1))
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("exact digest reference"));
+        server.await.unwrap();
+    }
 
     #[test]
     fn parses_fixed_length_response() {
@@ -572,6 +973,32 @@ mod tests {
         let wire =
             b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n";
         assert!(parse_response(wire).is_err());
+    }
+
+    #[test]
+    fn docker_hub_shorthand_normalizes_without_merging_repository_authority() {
+        let digest = format!("sha256:{}", "a".repeat(64));
+        let short = format!("nginx@{digest}");
+        for equivalent in [
+            format!("library/nginx@{digest}"),
+            format!("docker.io/library/nginx@{digest}"),
+            format!("index.docker.io/library/nginx@{digest}"),
+        ] {
+            assert_eq!(
+                normalized_image_identity(&short),
+                normalized_image_identity(&equivalent)
+            );
+        }
+        for different in [
+            format!("other/nginx@{digest}"),
+            format!("evil.example/library/nginx@{digest}"),
+            format!("docker.io/attacker/nginx@{digest}"),
+        ] {
+            assert_ne!(
+                normalized_image_identity(&short),
+                normalized_image_identity(&different)
+            );
+        }
     }
 
     #[test]
