@@ -501,9 +501,10 @@ pub(crate) struct DoRenameToml {
 }
 
 /// Strict deploy-time subset of wrangler `[[containers]]`. Image build,
-/// sizing, rollout and mutable tags are intentionally not representable here:
-/// they either fail closed during normalization or are unknown fields in the
-/// native typed document.
+/// rollout and mutable tags are intentionally not representable here: they
+/// either fail closed during normalization or are unknown fields in the
+/// native typed document. Default-policy static sizing is representable and
+/// resolves to the signed explicit resource ceiling before publication.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(crate) struct ContainerToml {
@@ -513,7 +514,70 @@ pub(crate) struct ContainerToml {
     #[serde(default)]
     pub(crate) image: Option<String>,
     #[serde(default)]
+    pub(crate) instance_type: Option<ContainerInstanceTypeToml>,
+    #[serde(default)]
     pub(crate) images: std::collections::BTreeMap<String, String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(untagged)]
+pub(crate) enum ContainerInstanceTypeToml {
+    Named(String),
+    Custom(ContainerCustomInstanceToml),
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct ContainerCustomInstanceToml {
+    pub(crate) vcpu: f64,
+    pub(crate) memory_mib: u32,
+    pub(crate) disk_mb: u32,
+}
+
+fn container_instance_ceiling(
+    value: Option<&ContainerInstanceTypeToml>,
+) -> Result<snapshot_protocol::compute_desired::ContainerInstanceDesired, LocalError> {
+    use snapshot_protocol::compute_desired::ContainerInstanceDesired;
+    let named = |vcpu_micros, memory_mib, disk_mb| ContainerInstanceDesired {
+        vcpu_micros,
+        memory_mib,
+        disk_mb,
+    };
+    let resolved = match value {
+        None => named(62_500, 256, 2_000),
+        Some(ContainerInstanceTypeToml::Named(name)) => match name.as_str() {
+            "lite" | "dev" => named(62_500, 256, 2_000),
+            "basic" => named(250_000, 1_024, 4_000),
+            "standard" | "standard-1" => named(500_000, 4_096, 8_000),
+            "standard-2" => named(1_000_000, 6_144, 12_000),
+            "standard-3" => named(2_000_000, 8_192, 16_000),
+            "standard-4" => named(4_000_000, 12_288, 20_000),
+            _ => return Err(LocalError::Worker("unknown container instance type")),
+        },
+        Some(ContainerInstanceTypeToml::Custom(custom)) => {
+            let scaled = custom.vcpu * 1_000_000.0;
+            let vcpu_micros = scaled.round();
+            if !custom.vcpu.is_finite()
+                || (scaled - vcpu_micros).abs() > 0.000001
+                || !(62_500.0..=4_000_000.0).contains(&vcpu_micros)
+                || !(256..=12_288).contains(&custom.memory_mib)
+                || !(2_000..=20_000).contains(&custom.disk_mb)
+            {
+                return Err(LocalError::Worker(
+                    "container instance type outside platform bounds",
+                ));
+            }
+            ContainerInstanceDesired {
+                vcpu_micros: vcpu_micros as u32,
+                memory_mib: custom.memory_mib,
+                disk_mb: custom.disk_mb,
+            }
+        }
+    };
+    if !resolved.valid() {
+        return Err(LocalError::Worker("invalid container instance type"));
+    }
+    Ok(resolved)
 }
 
 /// W1 `[[workflows]]` -- fields aligned with wrangler (`class_name` ->
@@ -1817,8 +1881,8 @@ pub fn assemble(
     }
 
     // Containers: strict digest-only signed-wire subset. The class must be a
-    // same-worker SQLite DO class; sizing/build/mutable-tag semantics are not
-    // silently dropped — normalization rejects them before this point.
+    // same-worker SQLite DO class; build/mutable-tag/max-instance semantics
+    // are not silently dropped — normalization rejects them before this point.
     use snapshot_protocol::compute_desired::{
         ContainerDesired, ContainerNamedImageDesired, ContainerSchedulingPolicy,
     };
@@ -1892,7 +1956,7 @@ pub fn assemble(
                 containers.push(ContainerDesired {
                     class_name: c.class_name.clone(),
                     scheduling_policy: ContainerSchedulingPolicy::Default,
-                    instance: None,
+                    instance: Some(container_instance_ceiling(c.instance_type.as_ref())?),
                     image_name: Some(image.to_string()),
                     named_images: Vec::new(),
                 });
@@ -1901,6 +1965,11 @@ pub fn assemble(
                 if c.image.is_some() {
                     return Err(LocalError::Worker(
                         "durable_object scheduling forbids default image",
+                    ));
+                }
+                if c.instance_type.is_some() {
+                    return Err(LocalError::Worker(
+                        "durable_object runtime-selected instances are not implemented",
                     ));
                 }
                 if c.images.len() > 100 {
@@ -3411,11 +3480,79 @@ image = "{image}"
         let container = &packed.containers[0];
         assert_eq!(container.class_name, "Counter");
         assert_eq!(container.image_name.as_deref(), Some(digest.as_str()));
+        assert_eq!(
+            container.instance,
+            Some(snapshot_protocol::compute_desired::ContainerInstanceDesired {
+                vcpu_micros: 62_500,
+                memory_mib: 256,
+                disk_mb: 2_000,
+            })
+        );
         assert!(container.named_images.is_empty());
         assert_eq!(
             packed.durable_object_classes[0].class_name,
             container.class_name
         );
+    }
+
+    #[test]
+    fn container_instance_types_resolve_and_fail_closed() {
+        let image = format!("registry.example/nginx@sha256:{}", "a".repeat(64));
+        let mut named = container_meta(&image);
+        named.containers[0].instance_type = Some(ContainerInstanceTypeToml::Named("dev".into()));
+        let packed = assemble_container(named).unwrap();
+        assert_eq!(packed.containers[0].instance.unwrap().vcpu_micros, 62_500);
+
+        let mut standard = container_meta(&image);
+        standard.containers[0].instance_type =
+            Some(ContainerInstanceTypeToml::Named("standard".into()));
+        let packed = assemble_container(standard).unwrap();
+        assert_eq!(
+            packed.containers[0].instance.unwrap(),
+            snapshot_protocol::compute_desired::ContainerInstanceDesired {
+                vcpu_micros: 500_000,
+                memory_mib: 4_096,
+                disk_mb: 8_000,
+            }
+        );
+
+        let mut custom = container_meta(&image);
+        custom.containers[0].instance_type =
+            Some(ContainerInstanceTypeToml::Custom(ContainerCustomInstanceToml {
+                vcpu: 0.125,
+                memory_mib: 512,
+                disk_mb: 3_000,
+            }));
+        let packed = assemble_container(custom).unwrap();
+        assert_eq!(packed.containers[0].instance.unwrap().vcpu_micros, 125_000);
+
+        for custom in [
+            ContainerCustomInstanceToml {
+                vcpu: 0.0625001,
+                memory_mib: 512,
+                disk_mb: 3_000,
+            },
+            ContainerCustomInstanceToml {
+                vcpu: 5.0,
+                memory_mib: 512,
+                disk_mb: 3_000,
+            },
+            ContainerCustomInstanceToml {
+                vcpu: 1.0,
+                memory_mib: 128,
+                disk_mb: 3_000,
+            },
+            ContainerCustomInstanceToml {
+                vcpu: 1.0,
+                memory_mib: 512,
+                disk_mb: 1_000,
+            },
+        ] {
+            let mut invalid = container_meta(&image);
+            invalid.containers[0].instance_type =
+                Some(ContainerInstanceTypeToml::Custom(custom));
+            assert!(assemble_container(invalid).is_err());
+        }
     }
 
     #[test]
