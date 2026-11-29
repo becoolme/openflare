@@ -61,6 +61,9 @@ USAGE:
   of d1 promotions|stats (<name|database-id> | --database-id <id>)
   (d1 query/migrations/promote accept [--wait-ms <n>] [--profile <name>])
   of queues list|create|delete [args] [--profile <name>]
+  of queues update <name|queue-id> --delivery-delay-seconds <n>
+  of queues send <name|queue-id> [body] [--file <f|->] [--content-type text|json|bytes] [--delay-secs <n>]
+  of queues stats <name|queue-id>
   of check [--env <name>] [--var K:V]… [--tag <t>] [--config-sandbox node|worker] <worker_dir>
   of build [--env <name>] [--var K:V]… [--tag <t>] [--config-sandbox node|worker] <worker_dir>
   of promote --root <dir> [--worker <name|workerId>] <version_id>
@@ -2508,9 +2511,123 @@ async fn cmd_d1(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+async fn queue_resource_id(
+    client: &vrt_local::plane::PlaneClient,
+    base: &str,
+    team: &str,
+    wanted: &str,
+) -> Result<String, String> {
+    let list = resource_list(client, &format!("{base}?teamId={team}")).await?;
+    vrt_local::plane::resolve_named_resource(&list, "queues", "queue_id", "name", wanted)
+}
+
+fn queue_send_body(args: &[String], pos: &[String]) -> Result<String, String> {
+    let inline = pos.get(2);
+    let file = arg(args, "--file");
+    let body = match (inline, file) {
+        (Some(_), Some(_)) => return Err("use either an inline body or --file, not both".into()),
+        (Some(body), None) => body.clone(),
+        (None, Some("-")) | (None, None) => {
+            let mut body = String::new();
+            std::io::stdin()
+                .read_to_string(&mut body)
+                .map_err(|e| format!("read queue message from stdin: {e}"))?;
+            body
+        }
+        (None, Some(path)) => std::fs::read_to_string(path)
+            .map_err(|e| format!("read queue message file '{path}': {e}"))?,
+    };
+    if body.is_empty() || body.len() > 131_072 {
+        return Err("queue message body must be UTF-8 text of 1 byte to 128 KiB".into());
+    }
+    Ok(body)
+}
+
+fn validate_queue_action_arity(pos: &[String], action: &str) -> Result<(), String> {
+    let ok = match action {
+        "update" | "stats" => pos.len() == 2,
+        "send" => (2..=3).contains(&pos.len()),
+        _ => false,
+    };
+    if ok {
+        Ok(())
+    } else {
+        Err("usage: of queues update|send|stats <name|queue-id> [args]".into())
+    }
+}
+
+async fn cmd_queue_data(args: &[String], pos: &[String]) -> Result<(), String> {
+    let action = pos.first().map(String::as_str).unwrap_or("");
+    validate_queue_action_arity(pos, action)?;
+    let (client, cell, team) = plane_context(args).await?;
+    let base = format!("/api/v1/cells/{cell}/queues");
+    let wanted = pos.get(1).expect("arity checked");
+    let queue_id = queue_resource_id(&client, &base, &team, wanted).await?;
+    let queue_seg = vrt_local::plane::id_segment(&queue_id)?;
+    match action {
+        "update" => {
+            let delay = num_flag::<u32>(args, "--delivery-delay-seconds")?
+                .ok_or("queues update requires --delivery-delay-seconds <n>")?;
+            if delay > 86_400 {
+                return Err("--delivery-delay-seconds must be 0-86400".into());
+            }
+            print_json(
+                &client
+                    .patch(
+                        &format!("{base}/{queue_seg}"),
+                        serde_json::json!({"deliveryDelaySeconds": delay}),
+                    )
+                    .await?,
+            );
+        }
+        "send" => {
+            let body = queue_send_body(args, pos)?;
+            let content_type = arg(args, "--content-type").unwrap_or("text");
+            if !matches!(content_type, "text" | "json" | "bytes") {
+                return Err("--content-type must be text, json, or bytes".into());
+            }
+            let delay = num_flag::<u32>(args, "--delay-secs")?.unwrap_or(0);
+            if delay > 86_400 {
+                return Err("--delay-secs must be 0-86400".into());
+            }
+            if content_type == "json" {
+                serde_json::from_str::<serde_json::Value>(&body)
+                    .map_err(|e| format!("queue message body is not valid JSON: {e}"))?;
+            }
+            let wait_ms = cell_op_wait_ms(args)?;
+            let submitted = client
+                .post(
+                    &format!("{base}/{queue_seg}/messages"),
+                    serde_json::json!({
+                        "messages": [{
+                            "body": body,
+                            "contentType": content_type,
+                            "delaySecs": delay,
+                        }]
+                    }),
+                )
+                .await?;
+            let op_id = submitted
+                .get("opId")
+                .or_else(|| submitted.get("id"))
+                .and_then(|v| v.as_str())
+                .ok_or("plane response has no op id")?;
+            print_json(&wait_plane_op(&client, &cell, op_id, wait_ms, "queues", "QUEUE_SEND").await?);
+        }
+        "stats" => {
+            print_json(&client.get(&format!("{base}/{queue_seg}/stats")).await?);
+        }
+        _ => unreachable!("queue arity validation rejects unknown actions"),
+    }
+    Ok(())
+}
+
 async fn cmd_queues(args: &[String]) -> Result<(), String> {
     let pos = positional(args);
     let action = pos.first().map(String::as_str).unwrap_or("");
+    if matches!(action, "update" | "send" | "stats") {
+        return cmd_queue_data(args, &pos).await;
+    }
     let (client, cell, team) = plane_context(args).await?;
     let base = format!("/api/v1/cells/{cell}/queues");
     match action {
@@ -2530,7 +2647,7 @@ async fn cmd_queues(args: &[String]) -> Result<(), String> {
             let id = vrt_local::plane::resolve_named_resource(&list, "queues", "queue_id", "name", wanted)?;
             print_json(&client.delete(&format!("{base}/{id}")).await?);
         }
-        _ => return Err("usage: of queues list|create|delete [args]".into()),
+        _ => return Err("usage: of queues list|create|delete|update|send|stats [args]".into()),
     }
     Ok(())
 }

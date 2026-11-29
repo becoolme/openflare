@@ -17,6 +17,8 @@ const buckets = new Map()
 const r2Ops = new Map()
 const databases = new Map()
 const d1Ops = new Map()
+const queues = new Map()
+const queueOps = new Map()
 const requests = []
 const secretPuts = []
 const deployBodies = []
@@ -96,6 +98,45 @@ const server = http.createServer((req, res) => {
       }
       if (!parts[7] && req.method === 'DELETE') {
         namespaces.delete(nsId)
+        return json(res, 200, { deleted: true })
+      }
+    }
+    if (parts[3] === 'local' && parts[4] === 'queues') {
+      const queueId = parts[5] ? decodeURIComponent(parts[5]) : null
+      if (!queueId && req.method === 'GET') {
+        const team = u.searchParams.get('teamId')
+        return json(res, 200, { queues: [...queues.values()].filter((x) => !team || x.team_id === team).map((x) => ({ queue_id: x.queue_id, name: x.name, team_id: x.team_id, delivery_delay_seconds: x.delivery_delay_seconds })) })
+      }
+      if (!queueId && req.method === 'POST') {
+        const queue = { queue_id: 'cccccccccccccccccccccccccc', name: b.name, team_id: b.teamId, delivery_delay_seconds: b.deliveryDelaySeconds ?? null }
+        queues.set(queue.queue_id, queue)
+        return json(res, 201, { queue })
+      }
+      const queue = queues.get(queueId)
+      if (!queue) return json(res, 404, 'Queue not found')
+      if (!parts[6] && req.method === 'PATCH') {
+        queue.delivery_delay_seconds = b.deliveryDelaySeconds
+        return json(res, 200, { queue })
+      }
+      if (parts[6] === 'messages' && req.method === 'POST') {
+        const opId = `queue-op-${queueOps.size + 1}`
+        const marker = b.messages?.[0]?.body ?? ''
+        const status = marker.includes('force-fail') ? 'FAILED' : marker.includes('force-pending') ? 'PENDING' : 'DONE'
+        queueOps.set(opId, {
+          id: opId,
+          kind: 'QUEUE_SEND',
+          payload: b,
+          status,
+          result: status === 'DONE' ? { sent: b.messages.length } : null,
+          error: status === 'FAILED' ? 'forced failure' : null,
+        })
+        return json(res, 202, { opId, channel: 'cell', messages: b.messages.length })
+      }
+      if (parts[6] === 'stats' && req.method === 'GET') {
+        return json(res, 200, { queueId, deliveryDelaySeconds: queue.delivery_delay_seconds, consumers: 0, producers: 0, backlog: 1, backlogBytes: 4, visible: 1, inFlight: 0, delayed: 0, oldestMessageAgeMs: 10, deadLetterDepth: 0, delivered: null, sampledAt: null })
+      }
+      if (!parts[6] && req.method === 'DELETE') {
+        queues.delete(queueId)
         return json(res, 200, { deleted: true })
       }
     }
@@ -250,7 +291,7 @@ const server = http.createServer((req, res) => {
     }
     if (parts[3] === 'local' && parts[4] === 'ops' && req.method === 'GET') {
       const opId = decodeURIComponent(parts[5] ?? '')
-      const op = kvOps.get(opId) ?? r2Ops.get(opId) ?? d1Ops.get(opId)
+      const op = kvOps.get(opId) ?? r2Ops.get(opId) ?? d1Ops.get(opId) ?? queueOps.get(opId)
       if (!op) return json(res, 404, 'Op not found')
       return json(res, 200, { channel: 'cell', op })
     }
@@ -478,6 +519,29 @@ try {
   assert.match(await runErr(['d1', 'query', 'cli-db', 'extra', '--sql', 'select 1', '--profile', 'e2e']), /usage: of d1 query\|migrations apply\|promote\|promotions\|stats/)
   assert.equal(d1Ops.size, d1OpsBeforeValidation)
   assert.equal(JSON.parse(await run(['d1', 'delete', 'cli-db', '--profile', 'e2e'])).deleted, true)
+
+  const createdQueue = JSON.parse(await run(['queues', 'create', 'cli-queue', '--profile', 'e2e'])).queue
+  assert.equal(createdQueue.name, 'cli-queue')
+  const updatedQueue = JSON.parse(await run(['queues', 'update', 'cli-queue', '--delivery-delay-seconds', '7', '--profile', 'e2e'])).queue
+  assert.equal(updatedQueue.delivery_delay_seconds, 7)
+  assert.equal(JSON.parse(await run(['queues', 'send', 'cli-queue', 'hello-queue', '--content-type', 'text', '--delay-secs', '3', '--profile', 'e2e'])).sent, 1)
+  assert.equal(JSON.parse(await run(['queues', 'send', 'cli-queue', '--content-type', 'json', '--profile', 'e2e'], '{"ok":true}')).sent, 1)
+  const qStats = JSON.parse(await run(['queues', 'stats', 'cli-queue', '--profile', 'e2e']))
+  assert.equal(qStats.queueId, createdQueue.queue_id)
+  assert.equal(qStats.deliveryDelaySeconds, 7)
+  const firstSend = [...queueOps.values()][0]
+  assert.equal(firstSend.payload.messages[0].body, 'hello-queue')
+  assert.equal(firstSend.payload.messages[0].contentType, 'text')
+  assert.equal(firstSend.payload.messages[0].delaySecs, 3)
+  assert.match(await runErr(['queues', 'send', 'cli-queue', 'force-fail', '--profile', 'e2e']), /queues QUEUE_SEND op queue-op-\d+ FAILED: forced failure/)
+  assert.match(await runErr(['queues', 'send', 'cli-queue', 'force-pending', '--profile', 'e2e']), /still PENDING/)
+  const queueOpsBeforeValidation = queueOps.size
+  assert.match(await runErr(['queues', 'send', 'cli-queue', '{bad', '--content-type', 'json', '--profile', 'e2e']), /not valid JSON/)
+  assert.match(await runErr(['queues', 'send', 'cli-queue', 'x', '--content-type', 'octet-stream', '--profile', 'e2e']), /--content-type must be/)
+  assert.match(await runErr(['queues', 'update', 'cli-queue', '--delivery-delay-seconds', '86401', '--profile', 'e2e']), /0-86400/)
+  assert.match(await runErr(['queues', 'send', 'cli-queue', 'x', 'extra', '--profile', 'e2e']), /usage: of queues update\|send\|stats/)
+  assert.equal(queueOps.size, queueOpsBeforeValidation)
+  assert.equal(JSON.parse(await run(['queues', 'delete', 'cli-queue', '--profile', 'e2e'])).deleted, true)
 
   const missing = await runErr(['deploy', '--profile', 'e2e', join(tmp, 'missing')])
   assert.match(missing, /secret binding 'API_KEY' has no control-plane value/)

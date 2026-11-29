@@ -44,6 +44,9 @@ of d1 migrations apply (<name|database-id> | --database-id <id>) [--file <json|-
 of d1 promote (<name|database-id> | --database-id <id>) [--expected-epoch <n> --expected-lsn <n>]
              [--generation <gen-hex.sqlite>] [--writer-addr <url>] [--reason <text>]
 of d1 promotions|stats (<name|database-id> | --database-id <id>)
+of queues update <name|queue-id> --delivery-delay-seconds <n>
+of queues send <name|queue-id> [body] [--file <f|->] [--content-type text|json|bytes] [--delay-secs <n>]
+of queues stats <name|queue-id>
 of secret put --root <dir> <secret_ref>        (standalone; value on stdin)
 of secret rm  --root <dir> <secret_ref>
 of secret ls  --root <dir>
@@ -112,6 +115,12 @@ repeated `--migration <name=path>` entries, at most 512 migrations; names are
 deduplicated and each SQL body is limited to 256 KiB. `promote` requires
 `--expected-epoch` and `--expected-lsn` together when either is supplied.
 `promotions` and `stats` are direct read APIs and do not submit ops.
+
+Control-plane `queues send` publishes one UTF-8 message through an async
+`QUEUE_SEND` cell op and prints the terminal `{ "sent": 1 }` result. The plane
+currently accepts text-shaped bodies even when the declared content type is
+`bytes`, so non-UTF-8 input is rejected rather than corrupted. `queues update`
+is a direct PATCH for delivery delay; `queues stats` is a direct read API.
 
 Control-plane `versions list` prints the plane's version records as JSON.
 `rollback` activates an existing version through the plane and publishes the
