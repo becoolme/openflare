@@ -153,8 +153,10 @@ same-team target worker names through the plane, support named entrypoints, and
 serialize `props` as bounded canonical JSON text. Runtime-only capability
 bindings are also translated: `workerLoaders` uses the plane `loader` sentinel,
 `unsafeEvals` uses `unsafe-eval`, and `images` / `browser` use their canonical
-facade sentinels. Binding names are validated and deduplicated across all
-families before submission. Directory-backed `[assets]` /
+facade sentinels. `analyticsEngine` bindings carry the logical dataset as the
+plane resource id after `[A-Za-z0-9_]{1,256}` validation; no dataset resource is
+provisioned or mutated by deploy. Binding names are validated and deduplicated
+across all families before submission. Directory-backed `[assets]` /
 wrangler `assets` deploys upload verified content-addressed objects and the
 manifest before version submission, then carry the `ASSETS` binding and
 supported assets-first / run-worker-first routing on the version. The plane
