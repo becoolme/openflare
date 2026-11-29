@@ -8,6 +8,7 @@ import { existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, statSync, wri
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import assert from 'node:assert/strict'
+import { createHash } from 'node:crypto'
 
 const token = 'e2e-token-0123456789abcdef0123456789abcdef0123456789abcdef'
 const workers = new Map()
@@ -19,6 +20,8 @@ const databases = new Map()
 const d1Ops = new Map()
 const queues = new Map()
 const queueOps = new Map()
+const assetObjects = new Map()
+const assetManifests = new Map()
 const requests = []
 const secretPuts = []
 const deployBodies = []
@@ -38,10 +41,12 @@ const server = http.createServer((req, res) => {
   const parts = u.pathname.split('/').filter(Boolean)
   requests.push(`${req.method} ${u.pathname}${u.search}`)
   if (req.headers.authorization !== `Bearer ${token}`) return json(res, 401, 'bad token')
-  let body = ''
-  req.on('data', (c) => (body += c))
+  const chunks = []
+  req.on('data', (c) => chunks.push(c))
   req.on('end', () => {
-    const b = body ? JSON.parse(body) : {}
+    const rawBody = Buffer.concat(chunks)
+    const assetUpload = parts[3] === 'local' && parts[4] === 'teams' && parts[6] === 'assets'
+    const b = rawBody.length && !assetUpload ? JSON.parse(rawBody.toString('utf8')) : {}
     if (req.method === 'GET' && u.pathname === '/api/v1/cells') return json(res, 200, { cells: [{ cellId: 'local' }] })
     if (req.method === 'GET' && u.pathname === '/api/v1/teams') return json(res, 200, { teams: [] })
     if (req.method === 'POST' && u.pathname === '/api/v1/teams') return json(res, 201, { team: { teamId: b.teamId } })
@@ -49,6 +54,26 @@ const server = http.createServer((req, res) => {
       const w = { name: b.name, team: b.teamId, secrets: new Map(), hostnames: [], versions: [], activeVersionId: null }
       workers.set(wid(b.teamId, b.name), w)
       return json(res, 201, { worker: { name: b.name, activeVersionId: null } })
+    }
+    if (parts[3] === 'local' && parts[4] === 'teams' && parts[6] === 'assets') {
+      const kind = parts[7]
+      const digest = parts[8]
+      if (req.method !== 'PUT' || !/^[0-9a-f]{64}$/.test(digest ?? '')) return json(res, 404, 'asset endpoint not found')
+      const actual = createHash('sha256').update(rawBody).digest('hex')
+      if (actual !== digest) return json(res, 400, 'digest mismatch')
+      if (kind === 'objects') {
+        assetObjects.set(digest, Buffer.from(rawBody))
+        return json(res, 201, { digest, bytes: rawBody.length })
+      }
+      if (kind === 'manifests') {
+        let manifest
+        try { manifest = JSON.parse(rawBody.toString('utf8')) } catch { return json(res, 400, 'bad manifest json') }
+        for (const file of manifest.files ?? []) {
+          if (!assetObjects.has(file.sha256)) return json(res, 400, `missing object ${file.sha256}`)
+        }
+        assetManifests.set(digest, Buffer.from(rawBody))
+        return json(res, 201, { digest, files: manifest.files.length })
+      }
     }
     if (parts[3] === 'local' && parts[4] === 'kv' && parts[5] === 'namespaces') {
       const nsId = parts[6] ? decodeURIComponent(parts[6]) : null
@@ -384,6 +409,12 @@ try {
     writeFileSync(join(tmp, target, 'main.js'), 'export default {}\n')
     writeFileSync(join(tmp, target, 'vrt.toml'), `name="${target}"\nmainModule="main.js"\ncompatibilityDate="2024-09-25"\n`)
   }
+  mkdirSync(join(tmp, 'assetsw'))
+  mkdirSync(join(tmp, 'assetsw', 'public'))
+  writeFileSync(join(tmp, 'assetsw', 'main.js'), 'export default { async fetch() { return new Response("worker") } }\n')
+  writeFileSync(join(tmp, 'assetsw', 'public', 'index.html'), '<h1>asset</h1>\n')
+  writeFileSync(join(tmp, 'assetsw', 'public', 'app.js'), 'console.log("asset")\n')
+  writeFileSync(join(tmp, 'assetsw', 'vrt.toml'), 'name="assets-worker"\nmainModule="main.js"\ncompatibilityDate="2024-09-25"\n\n[assets]\ndir="public"\nbinding="ASSETS"\nassetsFirst=true\nrunWorkerFirst=["/api/*","!/assets/*"]\nhtmlHandling="none"\nnotFoundHandling="404-page"\n')
   mkdirSync(join(tmp, 'qc-bad'))
   writeFileSync(join(tmp, 'qc-bad', 'main.js'), 'export default {}\n')
   mkdirSync(join(tmp, 'missing'))
@@ -641,6 +672,27 @@ try {
   writeFileSync(join(tmp, 'qc-bad', 'vrt.toml'), 'name="qc-bad-worker"\nmainModule="main.js"\ncompatibilityDate="2024-09-25"\n\n[[tailConsumers]]\nservice="tail-target"\n\n[[streamingTailConsumers]]\nservice="tail-target"\n')
   assert.match(await runErr(['deploy', '--profile', 'e2e', join(tmp, 'qc-bad')]), /cannot be both a tail consumer and a streaming tail consumer/)
   assert.equal(workers.has('e2e:qc-bad-worker'), false)
+  const assetsDeploy = JSON.parse(await run(['deploy', '--profile', 'e2e', join(tmp, 'assetsw')]))
+  assert.equal(typeof assetsDeploy.assetManifest, 'string')
+  const assetsBody = deployBodies.at(-1)
+  const assetsBinding = assetsBody.bindings.find((x) => x.type === 'ASSETS')
+  assert.equal(assetsBinding.name, 'ASSETS')
+  assert.equal(assetsBinding.resourceId, assetsDeploy.assetManifest)
+  assert.equal(assetsBody.assetsRouting, 'ASSETS_FIRST')
+  assert.deepEqual(assetsBody.assetsRunWorkerFirst, ['/api/*', '!/assets/*'])
+  assert.equal(assetManifests.has(assetsDeploy.assetManifest), true)
+  const uploadedManifest = JSON.parse(assetManifests.get(assetsDeploy.assetManifest).toString('utf8'))
+  assert.deepEqual(uploadedManifest.files.map((x) => x.path), ['/app.js', '/index.html'])
+  for (const file of uploadedManifest.files) {
+    assert.equal(assetObjects.has(file.sha256), true)
+    assert.equal(assetObjects.get(file.sha256).length, file.size)
+  }
+  mkdirSync(join(tmp, 'qc-bad', 'public'), { recursive: true })
+  writeFileSync(join(tmp, 'qc-bad', 'public', 'index.html'), 'bad base\n')
+  writeFileSync(join(tmp, 'qc-bad', 'vrt.toml'), 'name="qc-bad-worker"\nmainModule="main.js"\ncompatibilityDate="2024-09-25"\n\n[assets]\ndir="public"\nbasePath="/blog/"\n')
+  assert.match(await runErr(['deploy', '--profile', 'e2e', join(tmp, 'qc-bad')]), /assets.basePath/)
+  assert.equal(workers.has('e2e:qc-bad-worker'), false)
+  assert.equal(JSON.parse(await run(['delete', '--profile', 'e2e', '--worker', 'assets-worker'])).deleted, true)
   assert.equal(JSON.parse(await run(['delete', '--profile', 'e2e', '--worker', 'qc-worker'])).deleted, true)
   assert.equal(JSON.parse(await run(['delete', '--profile', 'e2e', '--worker', 'tail-target'])).deleted, true)
   assert.equal(JSON.parse(await run(['delete', '--profile', 'e2e', '--worker', 'stream-target'])).deleted, true)
