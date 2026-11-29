@@ -61,9 +61,10 @@ const server = http.createServer((req, res) => {
     if (req.method === 'GET' && u.pathname === '/api/v1/teams') return json(res, 200, { teams: [] })
     if (req.method === 'POST' && u.pathname === '/api/v1/teams') return json(res, 201, { team: { teamId: b.teamId } })
     if (req.method === 'POST' && u.pathname === '/api/v1/cells/local/workers') {
-      const w = { name: b.name, team: b.teamId, secrets: new Map(), hostnames: [], versions: [], activeVersionId: null }
-      workers.set(wid(b.teamId, b.name), w)
-      return json(res, 201, { worker: { name: b.name, activeVersionId: null } })
+      const key = wid(b.teamId, b.name)
+      if (!workers.has(key)) workers.set(key, { name: b.name, team: b.teamId, secrets: new Map(), hostnames: [], versions: [], activeVersionId: null })
+      const w = workers.get(key)
+      return json(res, 201, { worker: { name: b.name, activeVersionId: w.activeVersionId } })
     }
     if (parts[3] === 'local' && parts[4] === 'teams' && parts[6] === 'assets') {
       const kind = parts[7]
@@ -456,6 +457,7 @@ const server = http.createServer((req, res) => {
           bundleSha256: 'e2e-digest',
           status: 'ACTIVE',
           bindings: b.bindings ?? [],
+          tag: b.tag ?? '',
           jsonVars: Object.keys(jsonVars).length > 0 ? jsonVars : null,
           cache: null,
         }
@@ -646,11 +648,12 @@ try {
   const configPath = join(tmp, 'cfg', 'config.json')
   assert.equal(statSync(configPath).mode & 0o777, 0o600)
   assert.equal(JSON.parse(readFileSync(configPath, 'utf8')).profiles.e2e.token, token)
-  const deploy = JSON.parse(await run(['deploy', '--profile', 'e2e', '--secrets-file', join(tmp, 'secrets'), join(tmp, 'w')]))
+  const deploy = JSON.parse(await run(['deploy', '--profile', 'e2e', '--tag', 'release-7', '--secrets-file', join(tmp, 'secrets'), join(tmp, 'w')]))
   assert.equal(deploy.secretsUploaded, 2)
   assert(!JSON.stringify(deploy).includes('super-secret-value'))
   assert(!JSON.stringify(deployBodies.at(-1)).includes('super-secret-value'))
   assert.equal(Object.hasOwn(deployBodies.at(-1), 'quotas'), false)
+  assert.equal(deployBodies.at(-1).tag, 'release-7')
   assert.equal(secretPuts.find((x) => x.key === 'API_KEY')?.value, 'super-secret-value')
   assert.equal(secretPuts.find((x) => x.key === 'DIRECT')?.value, 'other-secret')
   await run(['secret', 'put', '--profile', 'e2e', '--worker', 'e2e', 'EXTRA'], 'extra-value\n')
@@ -658,14 +661,22 @@ try {
   assert.deepEqual(keys.sort(), ['API_KEY', 'DIRECT', 'EXTRA'].sort())
   await run(['secret', 'rm', '--profile', 'e2e', '--worker', 'e2e', 'EXTRA'])
   assert.deepEqual(JSON.parse(await run(['secret', 'ls', '--profile', 'e2e', '--worker', 'e2e'])).keys.sort(), ['API_KEY', 'DIRECT'].sort())
+  await run(['deploy', '--profile', 'e2e', '--tag', 'release-8', join(tmp, 'w')])
   const versions = JSON.parse(await run(['versions', 'list', '--profile', 'e2e', '--worker', 'e2e'])).versions
-  const rb = JSON.parse(await run(['rollback', '--profile', 'e2e', '--worker', 'e2e', versions[0].versionId]))
+  const release7 = versions.find((x) => x.tag === 'release-7')
+  const release8 = versions.find((x) => x.tag === 'release-8')
+  assert(release7 && release8 && release7.versionId !== release8.versionId)
+  assert.equal(JSON.parse(await run(['status', '--profile', 'e2e', '--name', 'e2e'])).worker.activeVersionId, release8.versionId)
+  const deployBodiesBeforeBadTag = deployBodies.length
+  assert.match(await runErr(['deploy', '--profile', 'e2e', '--tag', 'x'.repeat(129), join(tmp, 'w')]), /--tag must be at most 128 UTF-16 code units/)
+  assert.equal(deployBodies.length, deployBodiesBeforeBadTag)
+  const rb = JSON.parse(await run(['rollback', '--profile', 'e2e', '--worker', 'e2e', release7.versionId]))
   assert.equal(rb.activated, true)
   await run(['hostnames', 'add', '--profile', 'e2e', '--worker', 'e2e', 'e2e.example.com'])
   assert.equal(JSON.parse(await run(['hostnames', 'ls', '--profile', 'e2e', '--worker', 'e2e'])).hostnames.length, 1)
   await run(['hostnames', 'rm', '--profile', 'e2e', '--worker', 'e2e', 'e2e.example.com'])
   assert.equal(JSON.parse(await run(['logs', '--profile', 'e2e', '--worker', 'e2e'])).logs[0].workerId, 'e2e:e2e')
-  assert.equal(JSON.parse(await run(['status', '--profile', 'e2e', '--name', 'e2e'])).worker.activeVersionId, versions[0].versionId)
+  assert.equal(JSON.parse(await run(['status', '--profile', 'e2e', '--name', 'e2e'])).worker.activeVersionId, release7.versionId)
   assert.equal(JSON.parse(await run(['delete', '--profile', 'e2e', '--worker', 'e2e'])).deleted, true)
 
   const createdNs = JSON.parse(await run(['kv', 'namespace', 'create', 'cache', '--profile', 'e2e'])).namespace
@@ -923,6 +934,7 @@ try {
   assert.equal(JSON.parse(await run(['flagship', 'delete', 'scratch', '--profile', 'e2e'])).deleted, true)
   assert.match(await runErr(['flagship', 'delete', 'checkout', '--profile', 'e2e']), /referenced by a version/)
   const qcBody = deployBodies.at(-1)
+  assert.equal(Object.hasOwn(qcBody, 'tag'), false)
   assert.deepEqual(qcBody.queueConsumers, [{
     queueId: createdQueue.queue_id,
     queueName: 'cli-queue',
