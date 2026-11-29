@@ -2898,7 +2898,6 @@ async fn cmd_deploy_plane(
         ("workflows", "workflows"),
         ("tailConsumers", "tail consumers"),
         ("streamingTailConsumers", "streaming tail consumers"),
-        ("quotas", "custom quotas"),
         ("assets", "assets"),
     ] {
         if meta.get(field).is_some_and(vrt_local::plane::non_empty_config) {
@@ -2991,6 +2990,11 @@ async fn cmd_deploy_plane(
         .cloned()
         .unwrap_or(serde_json::Value::Null);
     vrt_local::plane::validate_plane_observability(&observability)?;
+    let quotas = meta
+        .get("quotas")
+        .cloned()
+        .unwrap_or(serde_json::Value::Null);
+    vrt_local::plane::validate_plane_quotas(&quotas)?;
     let mut body = serde_json::json!({
         "versionId": fresh_version_id()?,
         "mainModule": main_module,
@@ -3005,6 +3009,9 @@ async fn cmd_deploy_plane(
         "activate": true,
         "publish": true,
     });
+    if !quotas.is_null() {
+        body["quotas"] = quotas;
+    }
     // deploy-source treats an absent `vars` key as "inherit current rows".
     // Use that safer behavior for a worker whose config declares no vars;
     // once vars are declared the config is authoritative for the whole set.

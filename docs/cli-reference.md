@@ -144,7 +144,9 @@ batch/retry/concurrency bounds before submission, and treating the deployed
 config as authoritative for the consumer set. `[version_metadata]` /
 `[bindings].versionMetadata` is also translated into the plane version record;
 the runtime object is synthesized by the control plane. `[observability]` is
-version-scoped and passed through with its normalized sampling gates. Binding families the CLI
+version-scoped and passed through with its normalized sampling gates. `[quotas]`
+(and wrangler `[limits]`) is default-filled, bounds-checked, and carried on the
+version record. Binding families the CLI
 cannot translate are rejected before submission — they are never silently
 dropped.
 
