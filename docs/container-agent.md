@@ -956,6 +956,7 @@ declaration on a host without its data plane.
 
 ## Changelog
 
+- 2026-11-29: documented the standalone deploy-preflight container projection fix: the workerd load check now derives the same per-tenant agent socket/session and carries the digest-pinned interceptor image from `vrt-host.toml`, while partial container runtime wiring fails closed before publish.
 - 2026-11-29: documented the standalone strict `[[containers]]` deploy producer: wrangler/native parsing, digest-only images, same-worker SQLite DO/binding validation, rollback-preserving version state, check projection, and explicit fail-closed exclusions for build/sizing/rollout semantics.
 - 2026-11-29: documented standalone containers compose wiring: the image carries the supervisor, `of init --enable-containers` renders the host triple/image config, only the supervisor sees the real Docker socket, and lease watching consumes the dynamic holder file; runc is explicitly a local-development exception, with runsc still required for production.
 - 2026-11-29: documented decoupled lease/inactivity reclamation: lease-only mode needs no control secret, dynamic vrt-host holder identities are distributed through `<descriptorDir>/lease-holder` and re-read every sweep, and `reaper=false` now means only the inactivity backstop is disabled while lease enforcement remains independently deployable.
