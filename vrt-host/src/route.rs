@@ -332,6 +332,7 @@ mod tests {
                 workers: vec![
                     WorkerDesired {
                         cache: None,
+                        containers: vec![],
                         worker_id: "w1".into(),
                         name: "edge-api".into(),
                         active_version: version("vrt_active"),
@@ -351,6 +352,7 @@ mod tests {
                     },
                     WorkerDesired {
                         cache: None,
+                        containers: vec![],
                         worker_id: "w1.pv01234567".into(),
                         name: "edge-api-pv01234567".into(),
                         active_version: version("vrt_preview"),
@@ -371,6 +373,7 @@ mod tests {
                     },
                     WorkerDesired {
                         cache: None,
+                        containers: vec![],
                         worker_id: "w2".into(),
                         name: "assets".into(),
                         active_version: version("vrt_active2"),
@@ -495,6 +498,7 @@ mod tests {
                 workers: vec![
                     WorkerDesired {
                         cache: None,
+                        containers: vec![],
                         worker_id: "w1".into(),
                         name: "edge-api".into(),
                         active_version: version("vrt_preview"),
@@ -514,6 +518,7 @@ mod tests {
                     },
                     WorkerDesired {
                         cache: None,
+                        containers: vec![],
                         worker_id: "w1.pv01234567".into(),
                         name: "edge-api-pv01234567".into(),
                         active_version: version("vrt_preview2"),
@@ -557,6 +562,7 @@ mod tests {
                 tenant_id: "t1".into(),
                 workers: vec![snapshot_protocol::compute_desired::WorkerDesired {
                     cache: None,
+                    containers: vec![],
                     worker_id: "w1".into(),
                     name: "w1".into(),
                     active_version: snapshot_protocol::compute_desired::VersionDesired {
