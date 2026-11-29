@@ -47,6 +47,11 @@ USAGE:
                                   [--expiration <unix-s>] [--expiration-ttl <s>] [--metadata <json>]
   (all kv key commands accept [--wait-ms <n>] [--profile <name>])
   of r2 bucket list|create|delete [args] [--profile <name>]
+  of r2 object list --bucket <name> [--prefix <p>] [--cursor <c>] [--limit <n>] [--delimiter <d>]
+  of r2 object head|get <key> --bucket <name> [--output <f|->]
+  of r2 object put <key> [body] --bucket <name> [--file <f|->] [--content-type <type>] [--metadata <json>]
+  of r2 object delete <key> [key...] --bucket <name>
+  (all r2 object commands accept [--wait-ms <n>] [--profile <name>])
   of d1 list|create|delete [args] [--profile <name>]
   of queues list|create|delete [args] [--profile <name>]
   of check [--env <name>] [--var K:V]… [--tag <t>] [--config-sandbox node|worker] <worker_dir>
@@ -1581,7 +1586,7 @@ fn validate_kv_key(key: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn kv_wait_ms(args: &[String]) -> Result<u64, String> {
+fn cell_op_wait_ms(args: &[String]) -> Result<u64, String> {
     let wait = num_flag::<u64>(args, "--wait-ms")?.unwrap_or(10_000);
     if wait > 30_000 {
         return Err("--wait-ms must be at most 30000 (the plane's long-poll limit)".into());
@@ -1614,22 +1619,22 @@ async fn kv_namespace_id(
     }
 }
 
-/// Submit one namespace-scoped KV op and use the plane's bounded unified
-/// op lookup to wait for a terminal cell result. The op is asynchronous:
-/// a timeout means the outcome is unknown, not that a write was rolled
-/// back, so the error deliberately includes the op id and status.
-async fn kv_cell_op(
+/// Submit one resource-scoped op and use the plane's bounded unified op
+/// lookup to wait for a terminal cell result. The op is asynchronous: a
+/// timeout means the outcome is unknown, not that a write was rolled back,
+/// so the error deliberately includes the op id and status.
+async fn scoped_cell_op(
     client: &vrt_local::plane::PlaneClient,
     cell: &str,
-    namespace_id: &str,
+    scope_path: &str,
     kind: &str,
     payload: serde_json::Value,
     wait_ms: u64,
+    label: &str,
 ) -> Result<serde_json::Value, String> {
-    let ns = vrt_local::plane::id_segment(namespace_id)?;
     let submitted = client
         .post(
-            &format!("/api/v1/cells/{cell}/kv/namespaces/{ns}/ops"),
+            &format!("/api/v1/cells/{cell}/{scope_path}/ops"),
             serde_json::json!({"kind": kind, "payload": payload}),
         )
         .await?;
@@ -1654,13 +1659,55 @@ async fn kv_cell_op(
                 .get("error")
                 .and_then(|v| v.as_str())
                 .unwrap_or("no error detail");
-            Err(format!("kv {kind} op {op_id} {status}: {detail}"))
+            Err(format!("{label} {kind} op {op_id} {status}: {detail}"))
         }
         "PENDING" => Err(format!(
-            "kv {kind} op {op_id} is still PENDING after {wait_ms}ms; the cell may be offline or lack a KV backend (the operation may still complete later)"
+            "{label} {kind} op {op_id} is still PENDING after {wait_ms}ms; the cell may be offline or lack the storage backend (the operation may still complete later)"
         )),
-        other => Err(format!("kv {kind} op {op_id} returned unknown status {other}")),
+        other => Err(format!("{label} {kind} op {op_id} returned unknown status {other}")),
     }
+}
+
+async fn kv_cell_op(
+    client: &vrt_local::plane::PlaneClient,
+    cell: &str,
+    namespace_id: &str,
+    kind: &str,
+    payload: serde_json::Value,
+    wait_ms: u64,
+) -> Result<serde_json::Value, String> {
+    let ns = vrt_local::plane::id_segment(namespace_id)?;
+    scoped_cell_op(
+        client,
+        cell,
+        &format!("kv/namespaces/{ns}"),
+        kind,
+        payload,
+        wait_ms,
+        "kv",
+    )
+    .await
+}
+
+async fn r2_cell_op(
+    client: &vrt_local::plane::PlaneClient,
+    cell: &str,
+    bucket: &str,
+    kind: &str,
+    payload: serde_json::Value,
+    wait_ms: u64,
+) -> Result<serde_json::Value, String> {
+    let bucket = vrt_local::plane::id_segment(bucket)?;
+    scoped_cell_op(
+        client,
+        cell,
+        &format!("r2/buckets/{bucket}"),
+        kind,
+        payload,
+        wait_ms,
+        "r2",
+    )
+    .await
 }
 
 fn kv_put_value(args: &[String], pos: &[String]) -> Result<String, String> {
@@ -1744,7 +1791,7 @@ async fn cmd_kv_key(args: &[String], pos: &[String]) -> Result<(), String> {
     let (client, cell, team) = plane_context(args).await?;
     let base = format!("/api/v1/cells/{cell}/kv/namespaces");
     let namespace_id = kv_namespace_id(args, &client, &base, &team).await?;
-    let wait_ms = kv_wait_ms(args)?;
+    let wait_ms = cell_op_wait_ms(args)?;
     match action {
         "get" => {
             let key = pos.get(2).expect("len checked");
@@ -1813,10 +1860,21 @@ async fn cmd_kv_key(args: &[String], pos: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+fn valid_r2_bucket_name(value: &str) -> Result<(), String> {
+    valid_plane_id("r2 bucket name", value)?;
+    if value.len() < 3 {
+        return Err("r2 bucket name must be at least 3 characters".into());
+    }
+    Ok(())
+}
+
 async fn cmd_r2(args: &[String]) -> Result<(), String> {
     let pos = positional(args);
+    if pos.first().is_some_and(|v| v == "object") {
+        return cmd_r2_object(args, &pos).await;
+    }
     if pos.first().is_some_and(|v| v != "bucket" && v != "buckets") {
-        return Err("usage: of r2 bucket list|create|delete [args]".into());
+        return Err("usage: of r2 bucket list|create|delete [args] | of r2 object list|head|get|put|delete [args]".into());
     }
     let action = pos.get(1).map(String::as_str).unwrap_or("");
     let (client, cell, team) = plane_context(args).await?;
@@ -1825,7 +1883,7 @@ async fn cmd_r2(args: &[String]) -> Result<(), String> {
         "list" | "ls" => print_json(&resource_list(&client, &format!("{base}?teamId={team}")).await?),
         "create" => {
             let name = pos.get(2).ok_or("usage: of r2 bucket create <name>")?;
-            valid_plane_id("r2 bucket name", name)?;
+            valid_r2_bucket_name(name)?;
             print_json(
                 &client
                     .post(&base, serde_json::json!({"teamId": team, "bucketName": name}))
@@ -1834,9 +1892,241 @@ async fn cmd_r2(args: &[String]) -> Result<(), String> {
         }
         "delete" | "rm" => {
             let name = pos.get(2).ok_or("usage: of r2 bucket delete <name>")?;
+            valid_r2_bucket_name(name)?;
             print_json(&client.delete(&format!("{base}/{name}")).await?);
         }
-        _ => return Err("usage: of r2 bucket list|create|delete [args]".into()),
+        _ => return Err("usage: of r2 bucket list|create|delete [args] | of r2 object list|head|get|put|delete [args]".into()),
+    }
+    Ok(())
+}
+
+fn validate_r2_key(key: &str) -> Result<(), String> {
+    if key.is_empty() || key.bytes().any(|b| b < 0x20 || b == 0x7f) {
+        return Err("r2 object key must be non-empty and contain no control bytes".into());
+    }
+    if key.len() > 1024 {
+        return Err("r2 object key must be at most 1024 bytes".into());
+    }
+    if key.split('/').any(|segment| segment == "." || segment == "..") {
+        return Err("r2 object key must not contain '.' or '..' path segments".into());
+    }
+    Ok(())
+}
+
+fn validate_r2_object_arity(action: &str, len: usize) -> Result<(), String> {
+    let ok = match action {
+        "list" | "ls" => len == 2,
+        "head" | "get" => len == 3,
+        "put" => (3..=4).contains(&len),
+        "delete" | "rm" => len >= 3,
+        _ => false,
+    };
+    if ok {
+        Ok(())
+    } else {
+        Err("usage: of r2 object list|head|get|put|delete [args]".into())
+    }
+}
+
+fn r2_bucket_arg(args: &[String]) -> Result<String, String> {
+    let bucket = arg(args, "--bucket").ok_or("r2 object commands require --bucket <name>")?;
+    valid_r2_bucket_name(bucket)?;
+    Ok(bucket.to_string())
+}
+
+fn r2_put_body(args: &[String], pos: &[String]) -> Result<Vec<u8>, String> {
+    let inline = pos.get(3);
+    let file = arg(args, "--file");
+    let body = match (inline, file) {
+        (Some(_), Some(_)) => return Err("use either an inline body or --file, not both".into()),
+        (Some(body), None) => body.as_bytes().to_vec(),
+        (None, Some("-")) | (None, None) => {
+            let mut body = Vec::new();
+            std::io::stdin()
+                .read_to_end(&mut body)
+                .map_err(|e| format!("read r2 object body from stdin: {e}"))?;
+            body
+        }
+        (None, Some(path)) => {
+            std::fs::read(path).map_err(|e| format!("read r2 object file '{path}': {e}"))?
+        }
+    };
+    if body.len() > 4 * 1024 * 1024 {
+        return Err("r2 object body must be at most 4 MiB for control-plane ops".into());
+    }
+    Ok(body)
+}
+
+fn r2_put_payload(args: &[String], key: &str, body: Vec<u8>) -> Result<serde_json::Value, String> {
+    validate_r2_key(key)?;
+    use base64::Engine;
+    let mut payload = serde_json::json!({
+        "key": key,
+        "bodyBase64": base64::engine::general_purpose::STANDARD.encode(body),
+    });
+    if let Some(content_type) = arg(args, "--content-type") {
+        if content_type.is_empty() || content_type.len() > 256 || content_type.bytes().any(|b| b < 0x20) {
+            return Err("--content-type must be 1-256 bytes and contain no control bytes".into());
+        }
+        payload["contentType"] = serde_json::json!(content_type);
+    }
+    if let Some(raw) = arg(args, "--metadata") {
+        let metadata: serde_json::Value = serde_json::from_str(raw)
+            .map_err(|e| format!("--metadata must be a JSON object of string values: {e}"))?;
+        let object = metadata
+            .as_object()
+            .ok_or("--metadata must be a JSON object of string values")?;
+        if object.values().any(|v| !v.is_string()) {
+            return Err("--metadata values must be strings".into());
+        }
+        if serde_json::to_vec(&metadata).map_err(|e| e.to_string())?.len() > 4096 {
+            return Err("--metadata must be at most 4096 bytes when serialized".into());
+        }
+        payload["customMetadata"] = metadata;
+    }
+    Ok(payload)
+}
+
+fn print_r2_get_result(result: &serde_json::Value, args: &[String]) -> Result<(), String> {
+    let Some(output) = arg(args, "--output") else {
+        print_json(result);
+        return Ok(());
+    };
+    if result.get("found").and_then(|v| v.as_bool()) != Some(true) {
+        print_json(result);
+        return Ok(());
+    }
+    let encoded = result
+        .get("bodyBase64")
+        .and_then(|v| v.as_str())
+        .ok_or("plane R2_GET result has no bodyBase64")?;
+    use base64::Engine;
+    let body = base64::engine::general_purpose::STANDARD
+        .decode(encoded)
+        .map_err(|e| format!("decode plane R2_GET bodyBase64: {e}"))?;
+    if output == "-" {
+        use std::io::Write;
+        let mut stdout = std::io::stdout().lock();
+        stdout
+            .write_all(&body)
+            .and_then(|()| stdout.flush())
+            .map_err(|e| format!("write r2 object body to stdout: {e}"))?;
+        return Ok(());
+    }
+    let path = Path::new(output);
+    vrt_securefs::atomic_write(path, &body, 0o600)
+        .map_err(|e| format!("write r2 object output '{output}': {e}"))?;
+    let mut sanitized = result.clone();
+    if let Some(object) = sanitized.as_object_mut() {
+        object.remove("body");
+        object.remove("bodyBase64");
+        object.insert("output".into(), serde_json::json!(output));
+        object.insert("bytesWritten".into(), serde_json::json!(body.len()));
+    }
+    print_json(&sanitized);
+    Ok(())
+}
+
+async fn cmd_r2_object(args: &[String], pos: &[String]) -> Result<(), String> {
+    let action = pos.get(1).map(String::as_str).unwrap_or("");
+    validate_r2_object_arity(action, pos.len())?;
+    for (flag, allowed) in [
+        ("--output", "get"),
+        ("--file", "put"),
+        ("--content-type", "put"),
+        ("--metadata", "put"),
+        ("--prefix", "list"),
+        ("--cursor", "list"),
+        ("--limit", "list"),
+        ("--delimiter", "list"),
+    ] {
+        let list_alias = allowed == "list" && action == "ls";
+        if action != allowed && !list_alias && arg(args, flag).is_some() {
+            return Err(format!("{flag} is only valid for r2 object {allowed}"));
+        }
+    }
+    let (client, cell, _team) = plane_context(args).await?;
+    let bucket = r2_bucket_arg(args)?;
+    let wait_ms = cell_op_wait_ms(args)?;
+    match action {
+        "list" | "ls" => {
+            let mut payload = serde_json::json!({});
+            if let Some(prefix) = arg(args, "--prefix") {
+                if prefix.len() > 1024 || prefix.bytes().any(|b| b == 0) {
+                    return Err("--prefix must be at most 1024 bytes and contain no NUL".into());
+                }
+                payload["prefix"] = serde_json::json!(prefix);
+            }
+            if let Some(cursor) = arg(args, "--cursor") {
+                if cursor.len() > 1024 || cursor.bytes().any(|b| b == 0) {
+                    return Err("--cursor must be at most 1024 bytes and contain no NUL".into());
+                }
+                payload["cursor"] = serde_json::json!(cursor);
+            }
+            if let Some(delimiter) = arg(args, "--delimiter") {
+                if delimiter.is_empty() || delimiter.len() > 16 || delimiter.bytes().any(|b| b == 0) {
+                    return Err("--delimiter must be 1-16 bytes and contain no NUL".into());
+                }
+                payload["delimiter"] = serde_json::json!(delimiter);
+            }
+            if let Some(limit) = num_flag::<u16>(args, "--limit")? {
+                if limit == 0 || limit > 1000 {
+                    return Err("--limit must be 1-1000".into());
+                }
+                payload["limit"] = serde_json::json!(limit);
+            }
+            print_json(
+                &r2_cell_op(&client, &cell, &bucket, "R2_LIST", payload, wait_ms).await?,
+            );
+        }
+        "head" | "get" => {
+            let key = pos.get(2).expect("arity checked");
+            validate_r2_key(key)?;
+            let kind = if action == "head" { "R2_HEAD" } else { "R2_GET" };
+            let result = r2_cell_op(
+                &client,
+                &cell,
+                &bucket,
+                kind,
+                serde_json::json!({"key": key}),
+                wait_ms,
+            )
+            .await?;
+            if action == "get" {
+                print_r2_get_result(&result, args)?;
+            } else {
+                print_json(&result);
+            }
+        }
+        "put" => {
+            let key = pos.get(2).expect("arity checked");
+            let body = r2_put_body(args, pos)?;
+            let payload = r2_put_payload(args, key, body)?;
+            print_json(
+                &r2_cell_op(&client, &cell, &bucket, "R2_PUT", payload, wait_ms).await?,
+            );
+        }
+        "delete" | "rm" => {
+            let keys = &pos[2..];
+            if keys.len() > 1000 {
+                return Err("r2 object delete accepts at most 1000 keys".into());
+            }
+            for key in keys {
+                validate_r2_key(key)?;
+            }
+            print_json(
+                &r2_cell_op(
+                    &client,
+                    &cell,
+                    &bucket,
+                    "R2_DELETE",
+                    serde_json::json!({"keys": keys}),
+                    wait_ms,
+                )
+                .await?,
+            );
+        }
+        _ => unreachable!("r2 object arity validation rejects unknown actions"),
     }
     Ok(())
 }
