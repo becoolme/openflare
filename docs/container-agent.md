@@ -992,6 +992,16 @@ credentialRef files only after descriptor reconciliation succeeds. Missing,
 malformed, out-of-scope, or unsigned credential use blocks provisioning before
 snapshot adoption; the previous generation keeps serving.
 
+`deploy/standalone/e2e-private-registry-pull.sh` is the live preparation
+acceptance for this contract. It uses a digest-pinned local registry with
+htpasswd auth, a wrong-credential negative phase, rotation without descriptor
+change, a second-valid-credential rekey of the healthy tenant agent, exact
+private `RepoDigest` evidence before and after that rotation, and log redaction
+assertions. That acceptance intentionally injects only the supervisor-facing
+runtime credential and v5 descriptor; it proves the live Docker/registry
+boundary but does not replace end-to-end control-plane → vrt-host artifact
+acceptance.
+
 Before binding the workerd-facing socket, each tenant agent task prepares every
 distinct signed `imageReferences` value through the upstream Docker daemon:
 inspect first, pull only on a miss, then inspect again. Pulls use exact
@@ -1091,6 +1101,12 @@ control-plane container deploys fail closed instead of rendering an inert
 declaration on a host without its data plane.
 
 ## Changelog
+- 2026-12-05: validate authenticated private-registry preparation in live
+  standalone acceptance. The focused supervisor-only harness proves wrong
+  credentials fail closed, rotation without a descriptor change rekeys the
+  healthy tenant agent through the credential content hash, a second valid
+  credential authenticates a fresh pull after exact local evidence is removed,
+  and registry passwords stay out of logs.
 - 2026-12-05: complete host-only registry credential distribution. vrt-host
   consumes the cell-controller credential artifact, re-reads it on every
   reconcile for rotation, enforces registry plus namespace-prefix scope against

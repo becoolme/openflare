@@ -107,6 +107,23 @@ the acceptance wait longer. Container workers must enable the
 namespace shape is rejected at deploy time because the agent must never allow
 it.
 
+`e2e-private-registry-pull.sh` is the focused private-registry preparation
+acceptance. It starts a digest-pinned local registry requiring htpasswd auth,
+pushes a per-invocation private digest reference, installs a wrong runtime
+credential plus a v5 descriptor, proves that unauthorized preparation neither
+exposes the tenant socket nor creates exact private `RepoDigest` evidence,
+rotates the credential file without changing the descriptor, proves that the
+supervisor authenticates the real pull, then rotates to a second valid registry
+user, requires the healthy tenant agent to restart from the credential content
+hash, removes exact local evidence so the rotated credential must authenticate
+a fresh pull, and asserts that no password appears in logs. The test is
+deliberately supervisor-only descriptor injection: it validates live registry
+auth, pull evidence, rotation and redaction, but it is not a full control-plane
+or vrt-host artifact-distribution acceptance. Its default path is a full
+`up --build` acceptance; `VRT_PRIVATE_PULL_USE_EXISTING_IMAGE=1` (compose
+`--no-build`) is only a same-source development iteration hook after that image
+has already been built.
+
 The script's default path is a full zero-injection `up --build` acceptance.
 `VRT_USE_EXISTING_IMAGE=1` plus `VRT_OF_BINARY`, `VRT_HOST_BINARY`, or
 `VRT_AGENT_SUPERVISOR_BINARY` are explicit development iteration hooks only;
