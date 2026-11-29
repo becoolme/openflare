@@ -61,6 +61,7 @@ fn parse_args(args: &[String]) -> Result<ParseOutcome, String> {
     let mut socket_dir: Option<PathBuf> = None;
     let mut control_socket_dir: Option<PathBuf> = None;
     let mut secret_dir: Option<PathBuf> = None;
+    let mut registry_credential_dir: Option<PathBuf> = None;
     let mut upstream: Option<PathBuf> = None;
     let mut isolation_uid_base: Option<u32> = None;
     let mut isolation_uid_span: Option<u32> = None;
@@ -103,6 +104,9 @@ fn parse_args(args: &[String]) -> Result<ParseOutcome, String> {
             "--socket-dir" => socket_dir = Some(PathBuf::from(value(flag)?)),
             "--control-socket-dir" => control_socket_dir = Some(PathBuf::from(value(flag)?)),
             "--secret-dir" => secret_dir = Some(PathBuf::from(value(flag)?)),
+            "--registry-credential-dir" => {
+                registry_credential_dir = Some(PathBuf::from(value(flag)?));
+            }
             "--upstream" => upstream = Some(PathBuf::from(value(flag)?)),
             "--isolation-uid-base" => {
                 isolation_uid_base = Some(
@@ -220,6 +224,7 @@ fn parse_args(args: &[String]) -> Result<ParseOutcome, String> {
         control_socket_dir: control_socket_dir
             .ok_or_else(|| "--control-socket-dir is required".to_string())?,
         secret_dir: secret_dir.ok_or_else(|| "--secret-dir is required".to_string())?,
+        registry_credential_dir,
         upstream_path: upstream.ok_or_else(|| "--upstream is required".to_string())?,
         isolation,
         scan_interval: Duration::from_millis(scan_interval_ms),
@@ -282,6 +287,9 @@ fn print_usage() {
            --reaper-inactivity-timeout-ms <n>    container inactivity timeout (default 300000)\n\
            --reaper-sweep-interval-ms <n>        reaper sweep interval (default 5000)\n\
            --reaper-stop-grace-seconds <n>       Docker stop SIGTERM grace (default 10)\n\
+           --registry-credential-dir <path>      optional image pull credential directory\n\
+           --image-pull-timeout-ms <n>           per-image pull timeout (default 600000)\n\
+           --max-concurrent-image-pulls <n>      node-wide pull concurrency (default 2)\n\
            --lease-store-fs-root <path>          placement object-store fs root; requires holder id\n\
            --lease-store-s3-endpoint <url>       placement S3 endpoint; requires region/bucket/key files\n\
            --lease-store-s3-region <region>      placement S3 signing region\n\
