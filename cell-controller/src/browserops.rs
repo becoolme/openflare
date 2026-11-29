@@ -81,6 +81,12 @@ fn valid_id(s: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b':' | b'-'))
 }
 
+fn expected_runner_host(worker_id: &str) -> String {
+    use sha2::Digest;
+    let digest = sha2::Sha256::digest(worker_id.as_bytes());
+    format!("br-{}.browser-run.internal", hex::encode(&digest[..8]))
+}
+
 fn valid_host(host: &str) -> bool {
     if host.is_empty() || host.len() > MAX_HOST_CHARS || host.contains("..") {
         return false;
@@ -210,7 +216,10 @@ impl BrowserRunExecutor {
             Ok(p) => p,
             Err(_) => return failed(op, "malformed browser run payload"),
         };
-        if !valid_host(&payload.host) {
+        // The control plane derives the runner route from the op's worker
+        // scope. Enforcing that relation here means a malformed/forged op
+        // cannot be steered at an arbitrary tenant worker hostname.
+        if !valid_host(&payload.host) || payload.host != expected_runner_host(&op.worker_id) {
             return failed(op, "invalid runner host");
         }
         if !BROWSER_RUN_ACTIONS.contains(&payload.action.as_str()) {
@@ -284,6 +293,18 @@ mod tests {
         assert!(validate_loopback_base("https://127.0.0.1:8080").is_err());
         assert!(validate_loopback_base("http://example.com:8080").is_err());
         assert!(validate_loopback_base("http://127.0.0.1:8080/path").is_err());
+    }
+
+    #[test]
+    fn runner_host_is_bound_to_worker_scope() {
+        let host = expected_runner_host("team:of-browser-run-runner");
+        assert!(host.starts_with("br-"));
+        assert!(host.ends_with(".browser-run.internal"));
+        assert_eq!(
+            host.len(),
+            "br-".len() + 16 + ".browser-run.internal".len()
+        );
+        assert_ne!(host, expected_runner_host("other:of-browser-run-runner"));
     }
 
     #[test]
