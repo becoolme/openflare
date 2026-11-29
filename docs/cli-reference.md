@@ -22,9 +22,12 @@ of rollback --root <dir> <worker> <version_id>
 of hostnames add --root <dir> <worker> <hostname>
 of hostnames rm  --root <dir> <worker> <hostname>
 of hostnames ls  --root <dir> <worker>
-of secret put --root <dir> <secret_ref>        (value on stdin)
+of secret put --root <dir> <secret_ref>        (standalone; value on stdin)
 of secret rm  --root <dir> <secret_ref>
 of secret ls  --root <dir>
+of secret put [--profile <p>] --worker <name> <KEY>   (control plane; value on stdin; --name also accepted)
+of secret rm  [--profile <p>] --worker <name> <KEY>
+of secret ls  [--profile <p>] --worker <name>
 of status  --root <dir>
 of versions --root <dir> <worker>
 of versions list --root <dir> <worker>
@@ -44,6 +47,23 @@ of wfop --root <dir> --worker <name|id> --workflow <name> --op <create|get|actio
          [--instance <id>] [--action <pause|resume|restart|terminate>]
          [--params <json>] [--event-type <t>] [--payload <json>] [--tenant <id>]
 ```
+
+
+Control-plane secret commands use the selected login profile (`--profile` or
+`OF_PROFILE`). `KEY` is the worker binding name (`--name` is accepted as a wrangler-style alias for `--worker`). `put` reads the value from
+stdin only; `ls` prints keys only, never values. Secret writes and deletes are
+published by the plane as configuration revisions and converge asynchronously
+on the cell.
+
+A control-plane `of deploy --secrets-file <file>` accepts dotenv-style
+`KEY=VALUE` entries. Entries are normally uploaded as worker secret binding
+keys directly. For a `vrt.toml` `[secrets]` table (binding name → standalone
+secretRef), an entry whose key matches a configured secretRef is uploaded
+under the corresponding binding name instead. Deploy fails before creating a
+new worker if a declared secret binding has neither an uploaded value nor an
+existing control-plane secret. Secret uploads use the plane's per-key API, so
+a failed multi-secret deploy can leave earlier keys updated; retrying the same
+deploy is idempotent.
 
 Two root-level ops are implemented but not in the usage banner:
 
