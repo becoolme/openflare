@@ -39,25 +39,55 @@ USAGE:
   of logout [--profile <name>]
   of profiles
   of whoami [--profile <name>]
+  of delete [--profile <name>] --worker <name>                 (control plane)
   of kv namespace list|create|delete [args] [--profile <name>]
+  of kv key list (--namespace-id <id> | --namespace <title|id>) [--prefix <p>] [--cursor <c>] [--limit <n>]
+  of kv key get|delete <key> (--namespace-id <id> | --namespace <title|id>)
+  of kv key put <key> [value] (--namespace-id <id> | --namespace <title|id>) [--path <f|->]
+                                  [--expiration <unix-s>] [--expiration-ttl <s>] [--metadata <json>]
+  of kv bulk put|delete [json-file|-] (--namespace-id <id> | --namespace <title|id>)
+  (all kv key/bulk commands accept [--wait-ms <n>] [--profile <name>])
   of r2 bucket list|create|delete [args] [--profile <name>]
+  of r2 object list --bucket <name> [--prefix <p>] [--cursor <c>] [--limit <n>] [--delimiter <d>]
+  of r2 object head <key> --bucket <name>
+  of r2 object get <key> --bucket <name> [--output <f|->]
+  of r2 object put <key> [body] --bucket <name> [--file <f|->] [--content-type <type>] [--metadata <json>]
+  of r2 object delete <key> [key...] --bucket <name>
+  (all r2 object commands accept [--wait-ms <n>] [--profile <name>])
   of d1 list|create|delete [args] [--profile <name>]
+  of d1 query (<name|database-id> | --database-id <id>) [--sql <sql>|--file <f|->] [--params <json-array>]
+  of d1 migrations apply (<name|database-id> | --database-id <id>) [--file <json|->] [--migration <name=path>]...
+  of d1 promote (<name|database-id> | --database-id <id>) [--expected-epoch <n> --expected-lsn <n>]
+               [--generation <gen-hex.sqlite>] [--writer-addr <url>] [--reason <text>]
+  of d1 promotions|stats (<name|database-id> | --database-id <id>)
+  (d1 query/migrations/promote accept [--wait-ms <n>] [--profile <name>])
   of queues list|create|delete [args] [--profile <name>]
+  of queues update <name|queue-id> --delivery-delay-seconds <n>
+  of queues send <name|queue-id> [body] [--file <f|->] [--content-type text|json|bytes] [--delay-secs <n>]
+  of queues stats <name|queue-id>
   of check [--env <name>] [--var K:V]… [--tag <t>] [--config-sandbox node|worker] <worker_dir>
   of build [--env <name>] [--var K:V]… [--tag <t>] [--config-sandbox node|worker] <worker_dir>
   of promote --root <dir> [--worker <name|workerId>] <version_id>
   of logs --root <dir> <worker> [--follow] [--since <dur>] [--level <lvl>] [--json]
+  of logs [--profile <p>] --worker <name> [--limit <n>]   (control plane)
   of doctor [--root <dir>] [--env <name>] [--json] [--strict]
   of rollback --root <dir> <worker> <version_id>
+  of rollback [--profile <p>] --worker <name> <version_id>   (control plane)
   of hostnames add --root <dir> <worker> <hostname>
   of hostnames rm  --root <dir> <worker> <hostname>
   of hostnames ls  --root <dir> <worker>
-  of secret put --root <dir> <secret_ref>        (value on stdin)
+  of hostnames add|rm|ls [--profile <p>] --worker <name> [hostname]   (control plane)
+  of secret put --root <dir> <secret_ref>        (standalone; value on stdin)
   of secret rm  --root <dir> <secret_ref>
   of secret ls  --root <dir>
+  of secret put [--profile <p>] --worker <name> <KEY>   (control plane; value on stdin)
+  of secret rm  [--profile <p>] --worker <name> <KEY>
+  of secret ls  [--profile <p>] --worker <name>
   of status  --root <dir>
+  of status [--profile <name>] --worker <name>                 (control plane)
   of versions --root <dir> <worker>
   of versions list --root <dir> <worker>
+  of versions list [--profile <p>] --worker <name>           (control plane)
   of versions prune --root <dir> [<worker>] [--dry-run] [--max-age-days <n>] [--max-count <n>]
   of versions retention --root <dir> [--auto|--no-auto] [--max-age-days <n>] [--max-count <n>]
   of versions share --root <dir> [--worker <name|workerId>] [--ttl-seconds <n>] <version_id>
@@ -234,10 +264,14 @@ async fn run(args: Vec<String>) -> Result<(), String> {
         "d1" => cmd_d1(&args[1..]).await,
         "queues" => cmd_queues(&args[1..]).await,
         "deploy" => cmd_deploy(&args[1..]).await,
+        "delete" => cmd_delete_plane(&args[1..]).await,
         "check" | "build" => cmd_check(&args[1..]),
-        "logs" => cmd_logs(&args[1..]),
+        "logs" => cmd_logs(&args[1..]).await,
         "doctor" => cmd_doctor(&args[1..]),
         "rollback" => {
+            if arg(&args[1..], "--root").is_none() {
+                return cmd_rollback_plane(&args[1..]).await;
+            }
             let root = root_of(&args[1..])?;
             let pos = positional(&args[1..]);
             let (worker, version) = (
@@ -272,6 +306,11 @@ async fn run(args: Vec<String>) -> Result<(), String> {
         "hostnames" => cmd_hostnames(&args[1..]).await,
         "secret" => cmd_secret(&args[1..]).await,
         "status" => {
+            if arg(&args[1..], "--root").is_none() {
+                let (client, base) = plane_worker_base(&args[1..]).await?;
+                print_json(&client.get(&base).await?);
+                return Ok(());
+            }
             let root = root_of(&args[1..])?;
             let st = direct(&root, |l| {
                 serde_json::to_value(l.status()?).map_err(|_| LocalError::State("serde"))
@@ -301,6 +340,9 @@ async fn run(args: Vec<String>) -> Result<(), String> {
             Ok(())
         }
         "versions" => {
+            if arg(&args[1..], "--root").is_none() {
+                return cmd_versions_plane(&args[1..]).await;
+            }
             let root = root_of(&args[1..])?;
             let pos = positional(&args[1..]);
             match pos.first().map(String::as_str) {
@@ -1221,7 +1263,10 @@ fn cmd_doctor(args: &[String]) -> Result<(), String> {
 /// `of logs` — read-only tail of the host log hub for ONE worker
 /// (name or workerId). The cursor lives on the wire as
 /// `(bootId, nextSeq)`; `--follow` polls until Ctrl+C.
-fn cmd_logs(args: &[String]) -> Result<(), String> {
+async fn cmd_logs(args: &[String]) -> Result<(), String> {
+    if arg(args, "--root").is_none() {
+        return cmd_logs_plane(args).await;
+    }
     let root_s = arg(args, "--root").ok_or("--root required")?;
     let root = std::path::Path::new(root_s);
     let pos = positional(args);
@@ -1509,8 +1554,14 @@ async fn resource_list(
 
 async fn cmd_kv(args: &[String]) -> Result<(), String> {
     let pos = positional(args);
+    if pos.first().is_some_and(|v| v == "key") {
+        return cmd_kv_key(args, &pos).await;
+    }
+    if pos.first().is_some_and(|v| v == "bulk") {
+        return cmd_kv_bulk(args, &pos).await;
+    }
     if pos.first().is_some_and(|v| v != "namespace" && v != "namespaces") {
-        return Err("usage: of kv namespace list|create|delete [args]".into());
+        return Err("usage: of kv namespace list|create|delete [args] | of kv key list|get|put|delete [args] | of kv bulk put|delete [args]".into());
     }
     let action = pos.get(1).map(String::as_str).unwrap_or("");
     let (client, cell, team) = plane_context(args).await?;
@@ -1534,15 +1585,497 @@ async fn cmd_kv(args: &[String]) -> Result<(), String> {
             let id = vrt_local::plane::resolve_named_resource(&list, "namespaces", "namespace_id", "title", wanted)?;
             print_json(&client.delete(&format!("{base}/{id}")).await?);
         }
-        _ => return Err("usage: of kv namespace list|create|delete [args]".into()),
+        _ => return Err("usage: of kv namespace list|create|delete [args] | of kv key list|get|put|delete [args] | of kv bulk put|delete [args]".into()),
+    }
+    Ok(())
+}
+
+fn validate_kv_key(key: &str) -> Result<(), String> {
+    if key.is_empty() || key == "." || key == ".." {
+        return Err("kv key must be non-empty and not '.' or '..'".into());
+    }
+    if key.len() > 512 {
+        return Err("kv key must be at most 512 bytes".into());
+    }
+    Ok(())
+}
+
+fn cell_op_wait_ms(args: &[String]) -> Result<u64, String> {
+    let wait = num_flag::<u64>(args, "--wait-ms")?.unwrap_or(10_000);
+    if wait > 30_000 {
+        return Err("--wait-ms must be at most 30000 (the plane's long-poll limit)".into());
+    }
+    Ok(wait)
+}
+
+async fn kv_namespace_id(
+    args: &[String],
+    client: &vrt_local::plane::PlaneClient,
+    base: &str,
+    team: &str,
+) -> Result<String, String> {
+    let by_id = arg(args, "--namespace-id");
+    let by_name = arg(args, "--namespace");
+    match (by_id, by_name) {
+        (Some(_), Some(_)) => Err("use exactly one of --namespace-id or --namespace".into()),
+        (None, None) => Err("kv key commands require --namespace-id <id> or --namespace <title|id>".into()),
+        (Some(id), None) => {
+            if id.is_empty() || id.len() > 256 {
+                Err("kv namespace id must be 1-256 characters".into())
+            } else {
+                Ok(id.to_string())
+            }
+        }
+        (None, Some(wanted)) => {
+            let list = resource_list(client, &format!("{base}?teamId={team}")).await?;
+            vrt_local::plane::resolve_named_resource(&list, "namespaces", "namespace_id", "title", wanted)
+        }
+    }
+}
+
+/// Current plane admin API JSON request cap (`MAX_JSON` in the plane).
+/// Some cell-side budgets are intentionally larger, but requests above this
+/// serialized size cannot cross the existing plane ingress boundary.
+const PLANE_JSON_BODY_MAX_BYTES: usize = 1024 * 1024;
+
+/// Submit one resource-scoped op and use the plane's bounded unified op
+/// lookup to wait for a terminal cell result. The op is asynchronous: a
+/// timeout means the outcome is unknown, not that a write was rolled back,
+/// so the error deliberately includes the op id and status.
+async fn scoped_cell_op(
+    client: &vrt_local::plane::PlaneClient,
+    cell: &str,
+    scope_path: &str,
+    kind: &str,
+    payload: serde_json::Value,
+    wait_ms: u64,
+    label: &str,
+) -> Result<serde_json::Value, String> {
+    let body = serde_json::json!({"kind": kind, "payload": payload});
+    let body_len = serde_json::to_vec(&body)
+        .map_err(|e| format!("serialize {label} {kind} op request: {e}"))?
+        .len();
+    if body_len > PLANE_JSON_BODY_MAX_BYTES {
+        return Err(format!(
+            "{label} {kind} op request is {body_len} bytes; plane JSON body limit is {PLANE_JSON_BODY_MAX_BYTES} bytes"
+        ));
+    }
+    let submitted = client
+        .post(
+            &format!("/api/v1/cells/{cell}/{scope_path}/ops"),
+            body,
+        )
+        .await?;
+    let op_id = submitted
+        .get("opId")
+        .or_else(|| submitted.get("id"))
+        .and_then(|v| v.as_str())
+        .ok_or("plane response has no op id")?;
+    wait_plane_op(client, cell, op_id, wait_ms, label, kind).await
+}
+
+/// Wait for one already-submitted plane op through the unified lookup.
+/// The caller owns the submit endpoint shape; this helper owns the terminal
+/// status semantics shared by D1, KV, R2 and workflow-style async ops.
+async fn wait_plane_op(
+    client: &vrt_local::plane::PlaneClient,
+    cell: &str,
+    op_id: &str,
+    wait_ms: u64,
+    label: &str,
+    kind: &str,
+) -> Result<serde_json::Value, String> {
+    let op_seg = vrt_local::plane::id_segment(op_id)?;
+    let found = client
+        .get(&format!("/api/v1/cells/{cell}/ops/{op_seg}?waitMs={wait_ms}"))
+        .await?;
+    let op = found.get("op").ok_or("plane op response has no op object")?;
+    let status = op
+        .get("status")
+        .and_then(|v| v.as_str())
+        .unwrap_or("UNKNOWN");
+    match status {
+        "DONE" => Ok(op.get("result").cloned().unwrap_or(serde_json::Value::Null)),
+        "FAILED" | "EXPIRED" => {
+            let detail = op
+                .get("error")
+                .and_then(|v| v.as_str())
+                .unwrap_or("no error detail");
+            Err(format!("{label} {kind} op {op_id} {status}: {detail}"))
+        }
+        "PENDING" => Err(format!(
+            "{label} {kind} op {op_id} is still PENDING after {wait_ms}ms; the cell may be offline or lack the storage backend (the operation may still complete later)"
+        )),
+        other => Err(format!("{label} {kind} op {op_id} returned unknown status {other}")),
+    }
+}
+
+async fn kv_cell_op(
+    client: &vrt_local::plane::PlaneClient,
+    cell: &str,
+    namespace_id: &str,
+    kind: &str,
+    payload: serde_json::Value,
+    wait_ms: u64,
+) -> Result<serde_json::Value, String> {
+    let ns = vrt_local::plane::id_segment(namespace_id)?;
+    scoped_cell_op(
+        client,
+        cell,
+        &format!("kv/namespaces/{ns}"),
+        kind,
+        payload,
+        wait_ms,
+        "kv",
+    )
+    .await
+}
+
+async fn r2_cell_op(
+    client: &vrt_local::plane::PlaneClient,
+    cell: &str,
+    bucket: &str,
+    kind: &str,
+    payload: serde_json::Value,
+    wait_ms: u64,
+) -> Result<serde_json::Value, String> {
+    let bucket = vrt_local::plane::id_segment(bucket)?;
+    scoped_cell_op(
+        client,
+        cell,
+        &format!("r2/buckets/{bucket}"),
+        kind,
+        payload,
+        wait_ms,
+        "r2",
+    )
+    .await
+}
+
+fn kv_put_value(args: &[String], pos: &[String]) -> Result<String, String> {
+    let inline = pos.get(3);
+    let path = arg(args, "--path");
+    let value = match (inline, path) {
+        (Some(_), Some(_)) => return Err("use either an inline value or --path, not both".into()),
+        (Some(value), None) => value.clone(),
+        (None, Some("-")) | (None, None) => {
+            let mut value = String::new();
+            std::io::stdin()
+                .read_to_string(&mut value)
+                .map_err(|e| format!("read kv value from stdin: {e}"))?;
+            value
+        }
+        (None, Some(path)) => std::fs::read_to_string(path)
+            .map_err(|e| format!("read kv value file '{path}': {e}"))?,
+    };
+    if value.len() > 1024 * 1024 {
+        return Err("kv value must be at most 1 MiB for control-plane ops".into());
+    }
+    Ok(value)
+}
+
+fn kv_put_payload(args: &[String], key: &str, value: String) -> Result<serde_json::Value, String> {
+    validate_kv_key(key)?;
+    let expiration = num_flag::<u64>(args, "--expiration")?;
+    let expiration_ttl = num_flag::<u64>(args, "--expiration-ttl")?;
+    if expiration.is_some() && expiration_ttl.is_some() {
+        return Err("use either --expiration or --expiration-ttl, not both".into());
+    }
+    if let Some(ttl) = expiration_ttl {
+        if ttl < 60 {
+            return Err("--expiration-ttl must be at least 60 seconds".into());
+        }
+    }
+    if let Some(at) = expiration {
+        let minimum = chrono::Utc::now().timestamp().max(0) as u64 + 60;
+        if at < minimum {
+            return Err("--expiration must be at least 60 seconds in the future".into());
+        }
+    }
+    let mut payload = serde_json::json!({"key": key, "value": value});
+    if let Some(at) = expiration {
+        payload["expiration"] = serde_json::json!(at);
+    }
+    if let Some(ttl) = expiration_ttl {
+        payload["expirationTtl"] = serde_json::json!(ttl);
+    }
+    if let Some(raw) = arg(args, "--metadata") {
+        let metadata: serde_json::Value = serde_json::from_str(raw)
+            .map_err(|e| format!("--metadata must be a JSON object: {e}"))?;
+        if !metadata.is_object() {
+            return Err("--metadata must be a JSON object".into());
+        }
+        if serde_json::to_vec(&metadata).map_err(|e| e.to_string())?.len() > 1024 {
+            return Err("--metadata must be at most 1024 bytes when serialized".into());
+        }
+        payload["metadata"] = metadata;
+    }
+    Ok(payload)
+}
+
+fn validate_kv_key_arity(action: &str, len: usize) -> Result<(), String> {
+    let ok = match action {
+        "get" | "delete" | "rm" => len == 3,
+        "put" => (3..=4).contains(&len),
+        "list" | "ls" => len == 2,
+        _ => false,
+    };
+    if ok {
+        Ok(())
+    } else {
+        Err("usage: of kv key list|get|put|delete [args]".into())
+    }
+}
+
+fn kv_bulk_input(pos: &[String]) -> Result<String, String> {
+    if !(2..=3).contains(&pos.len()) {
+        return Err("usage: of kv bulk put|delete [json-file|-] [namespace args]".into());
+    }
+    let raw = match pos.get(2).map(String::as_str) {
+        None | Some("-") => {
+            let mut raw = String::new();
+            std::io::stdin()
+                .read_to_string(&mut raw)
+                .map_err(|e| format!("read kv bulk JSON from stdin: {e}"))?;
+            raw
+        }
+        Some(path) => std::fs::read_to_string(path)
+            .map_err(|e| format!("read kv bulk JSON file '{path}': {e}"))?,
+    };
+    if raw.is_empty() {
+        return Err("kv bulk input must be a non-empty JSON array".into());
+    }
+    Ok(raw)
+}
+
+fn kv_bulk_json_array(raw: &str, action: &str) -> Result<Vec<serde_json::Value>, String> {
+    let parsed: serde_json::Value = serde_json::from_str(raw)
+        .map_err(|e| format!("kv bulk {action} input must be a JSON array: {e}"))?;
+    let values = parsed
+        .as_array()
+        .ok_or_else(|| format!("kv bulk {action} input must be a JSON array"))?
+        .clone();
+    if values.is_empty() || values.len() > 1000 {
+        return Err(format!("kv bulk {action} accepts 1-1000 entries"));
+    }
+    Ok(values)
+}
+
+fn validate_kv_entry_options(
+    entry: &serde_json::Map<String, serde_json::Value>,
+    index: usize,
+) -> Result<(), String> {
+    let expiration = entry.get("expiration");
+    let ttl = entry.get("expirationTtl");
+    if expiration.is_some() && ttl.is_some() {
+        return Err(format!("entries[{index}] uses both expiration and expirationTtl"));
+    }
+    if let Some(v) = expiration {
+        let at = v.as_u64().ok_or_else(|| format!("entries[{index}].expiration must be an integer"))?;
+        if at > 9_007_199_254_740_991 {
+            return Err(format!("entries[{index}].expiration must be a JSON safe integer"));
+        }
+        let minimum = chrono::Utc::now().timestamp().max(0) as u64 + 60;
+        if at < minimum {
+            return Err(format!("entries[{index}].expiration must be at least 60 seconds in the future"));
+        }
+    }
+    if let Some(v) = ttl {
+        let ttl = v.as_u64().ok_or_else(|| format!("entries[{index}].expirationTtl must be an integer"))?;
+        if ttl > 9_007_199_254_740_991 {
+            return Err(format!("entries[{index}].expirationTtl must be a JSON safe integer"));
+        }
+        if ttl < 60 {
+            return Err(format!("entries[{index}].expirationTtl must be at least 60 seconds"));
+        }
+    }
+    if let Some(metadata) = entry.get("metadata") {
+        if !metadata.is_object() {
+            return Err(format!("entries[{index}].metadata must be a JSON object"));
+        }
+        if serde_json::to_vec(metadata).map_err(|e| e.to_string())?.len() > 1024 {
+            return Err(format!("entries[{index}].metadata must be at most 1024 bytes"));
+        }
+    }
+    Ok(())
+}
+
+fn kv_bulk_put_payload(raw: &str) -> Result<serde_json::Value, String> {
+    let values = kv_bulk_json_array(raw, "put")?;
+    let mut entries = Vec::with_capacity(values.len());
+    let mut seen = std::collections::BTreeSet::new();
+    let mut total = 0usize;
+    for (index, value) in values.into_iter().enumerate() {
+        let object = value
+            .as_object()
+            .ok_or_else(|| format!("entries[{index}] must be an object"))?;
+        for key in object.keys() {
+            if !matches!(key.as_str(), "key" | "value" | "expiration" | "expirationTtl" | "metadata") {
+                return Err(format!("entries[{index}] has unknown field '{key}'"));
+            }
+        }
+        let key = object
+            .get("key")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| format!("entries[{index}].key must be a string"))?;
+        validate_kv_key(key).map_err(|e| format!("entries[{index}]: {e}"))?;
+        if !seen.insert(key.to_string()) {
+            return Err(format!("duplicate kv bulk key '{key}'"));
+        }
+        let value = object
+            .get("value")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| format!("entries[{index}].value must be a string"))?;
+        if value.len() > 1024 * 1024 {
+            return Err(format!("entries[{index}].value must be at most 1 MiB"));
+        }
+        total += value.len();
+        if total > 8 * 1024 * 1024 {
+            return Err("kv bulk put aggregate values must be at most 8 MiB".into());
+        }
+        validate_kv_entry_options(object, index)?;
+        entries.push(serde_json::Value::Object(object.clone()));
+    }
+    Ok(serde_json::json!({"entries": entries}))
+}
+
+fn kv_bulk_delete_payload(raw: &str) -> Result<serde_json::Value, String> {
+    let values = kv_bulk_json_array(raw, "delete")?;
+    let mut keys = Vec::with_capacity(values.len());
+    let mut seen = std::collections::BTreeSet::new();
+    for (index, value) in values.into_iter().enumerate() {
+        let key = if let Some(key) = value.as_str() {
+            key
+        } else if let Some(object) = value.as_object() {
+            if object.len() != 1 {
+                return Err(format!("entries[{index}] object may only contain key"));
+            }
+            object
+                .get("key")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| format!("entries[{index}].key must be a string"))?
+        } else {
+            return Err(format!("entries[{index}] must be a key string or object with key"));
+        };
+        validate_kv_key(key).map_err(|e| format!("entries[{index}]: {e}"))?;
+        if !seen.insert(key.to_string()) {
+            return Err(format!("duplicate kv bulk key '{key}'"));
+        }
+        keys.push(serde_json::json!(key));
+    }
+    Ok(serde_json::json!({"keys": keys}))
+}
+
+async fn cmd_kv_bulk(args: &[String], pos: &[String]) -> Result<(), String> {
+    let action = pos.get(1).map(String::as_str).unwrap_or("");
+    if !matches!(action, "put" | "delete" | "rm") {
+        return Err("usage: of kv bulk put|delete [json-file|-] [namespace args]".into());
+    }
+    let raw = kv_bulk_input(pos)?;
+    let payload = if action == "put" {
+        kv_bulk_put_payload(&raw)?
+    } else {
+        kv_bulk_delete_payload(&raw)?
+    };
+    let (client, cell, team) = plane_context(args).await?;
+    let base = format!("/api/v1/cells/{cell}/kv/namespaces");
+    let namespace_id = kv_namespace_id(args, &client, &base, &team).await?;
+    let wait_ms = cell_op_wait_ms(args)?;
+    let kind = if action == "put" { "KV_BULK_PUT" } else { "KV_BULK_DELETE" };
+    print_json(&kv_cell_op(&client, &cell, &namespace_id, kind, payload, wait_ms).await?);
+    Ok(())
+}
+
+async fn cmd_kv_key(args: &[String], pos: &[String]) -> Result<(), String> {
+    let action = pos.get(1).map(String::as_str).unwrap_or("");
+    validate_kv_key_arity(action, pos.len())?;
+    let (client, cell, team) = plane_context(args).await?;
+    let base = format!("/api/v1/cells/{cell}/kv/namespaces");
+    let namespace_id = kv_namespace_id(args, &client, &base, &team).await?;
+    let wait_ms = cell_op_wait_ms(args)?;
+    match action {
+        "get" => {
+            let key = pos.get(2).expect("len checked");
+            validate_kv_key(key)?;
+            print_json(
+                &kv_cell_op(
+                    &client,
+                    &cell,
+                    &namespace_id,
+                    "KV_GET",
+                    serde_json::json!({"key": key}),
+                    wait_ms,
+                )
+                .await?,
+            );
+        }
+        "put" => {
+            let key = pos.get(2).expect("len checked");
+            let value = kv_put_value(args, pos)?;
+            let payload = kv_put_payload(args, key, value)?;
+            print_json(
+                &kv_cell_op(&client, &cell, &namespace_id, "KV_PUT", payload, wait_ms).await?,
+            );
+        }
+        "delete" | "rm" => {
+            let key = pos.get(2).expect("len checked");
+            validate_kv_key(key)?;
+            print_json(
+                &kv_cell_op(
+                    &client,
+                    &cell,
+                    &namespace_id,
+                    "KV_DELETE",
+                    serde_json::json!({"key": key}),
+                    wait_ms,
+                )
+                .await?,
+            );
+        }
+        "list" | "ls" => {
+            let mut payload = serde_json::json!({});
+            if let Some(prefix) = arg(args, "--prefix") {
+                if prefix.len() > 512 {
+                    return Err("--prefix must be at most 512 bytes".into());
+                }
+                payload["prefix"] = serde_json::json!(prefix);
+            }
+            if let Some(cursor) = arg(args, "--cursor") {
+                if cursor.len() > 512 {
+                    return Err("--cursor must be at most 512 bytes".into());
+                }
+                payload["cursor"] = serde_json::json!(cursor);
+            }
+            if let Some(limit) = num_flag::<u16>(args, "--limit")? {
+                if limit == 0 || limit > 1000 {
+                    return Err("--limit must be 1-1000".into());
+                }
+                payload["limit"] = serde_json::json!(limit);
+            }
+            print_json(
+                &kv_cell_op(&client, &cell, &namespace_id, "KV_LIST", payload, wait_ms).await?,
+            );
+        }
+        _ => return Err("usage: of kv key list|get|put|delete [args]".into()),
+    }
+    Ok(())
+}
+
+fn valid_r2_bucket_name(value: &str) -> Result<(), String> {
+    valid_plane_id("r2 bucket name", value)?;
+    if value.len() < 3 {
+        return Err("r2 bucket name must be at least 3 characters".into());
     }
     Ok(())
 }
 
 async fn cmd_r2(args: &[String]) -> Result<(), String> {
     let pos = positional(args);
+    if pos.first().is_some_and(|v| v == "object") {
+        return cmd_r2_object(args, &pos).await;
+    }
     if pos.first().is_some_and(|v| v != "bucket" && v != "buckets") {
-        return Err("usage: of r2 bucket list|create|delete [args]".into());
+        return Err("usage: of r2 bucket list|create|delete [args] | of r2 object list|head|get|put|delete [args]".into());
     }
     let action = pos.get(1).map(String::as_str).unwrap_or("");
     let (client, cell, team) = plane_context(args).await?;
@@ -1551,7 +2084,7 @@ async fn cmd_r2(args: &[String]) -> Result<(), String> {
         "list" | "ls" => print_json(&resource_list(&client, &format!("{base}?teamId={team}")).await?),
         "create" => {
             let name = pos.get(2).ok_or("usage: of r2 bucket create <name>")?;
-            valid_plane_id("r2 bucket name", name)?;
+            valid_r2_bucket_name(name)?;
             print_json(
                 &client
                     .post(&base, serde_json::json!({"teamId": team, "bucketName": name}))
@@ -1560,9 +2093,567 @@ async fn cmd_r2(args: &[String]) -> Result<(), String> {
         }
         "delete" | "rm" => {
             let name = pos.get(2).ok_or("usage: of r2 bucket delete <name>")?;
+            valid_r2_bucket_name(name)?;
             print_json(&client.delete(&format!("{base}/{name}")).await?);
         }
-        _ => return Err("usage: of r2 bucket list|create|delete [args]".into()),
+        _ => return Err("usage: of r2 bucket list|create|delete [args] | of r2 object list|head|get|put|delete [args]".into()),
+    }
+    Ok(())
+}
+
+fn validate_r2_key(key: &str) -> Result<(), String> {
+    if key.is_empty() || key.bytes().any(|b| b < 0x20 || b == 0x7f) {
+        return Err("r2 object key must be non-empty and contain no control bytes".into());
+    }
+    if key.len() > 1024 {
+        return Err("r2 object key must be at most 1024 bytes".into());
+    }
+    if key.split('/').any(|segment| segment == "." || segment == "..") {
+        return Err("r2 object key must not contain '.' or '..' path segments".into());
+    }
+    Ok(())
+}
+
+fn validate_r2_object_arity(action: &str, len: usize) -> Result<(), String> {
+    let ok = match action {
+        "list" | "ls" => len == 2,
+        "head" | "get" => len == 3,
+        "put" => (3..=4).contains(&len),
+        "delete" | "rm" => len >= 3,
+        _ => false,
+    };
+    if ok {
+        Ok(())
+    } else {
+        Err("usage: of r2 object list|head|get|put|delete [args]".into())
+    }
+}
+
+fn r2_bucket_arg(args: &[String]) -> Result<String, String> {
+    let bucket = arg(args, "--bucket").ok_or("r2 object commands require --bucket <name>")?;
+    valid_r2_bucket_name(bucket)?;
+    Ok(bucket.to_string())
+}
+
+fn r2_put_body(args: &[String], pos: &[String]) -> Result<Vec<u8>, String> {
+    let inline = pos.get(3);
+    let file = arg(args, "--file");
+    let body = match (inline, file) {
+        (Some(_), Some(_)) => return Err("use either an inline body or --file, not both".into()),
+        (Some(body), None) => body.as_bytes().to_vec(),
+        (None, Some("-")) | (None, None) => {
+            let mut body = Vec::new();
+            std::io::stdin()
+                .read_to_end(&mut body)
+                .map_err(|e| format!("read r2 object body from stdin: {e}"))?;
+            body
+        }
+        (None, Some(path)) => {
+            std::fs::read(path).map_err(|e| format!("read r2 object file '{path}': {e}"))?
+        }
+    };
+    if body.len() > 4 * 1024 * 1024 {
+        return Err("r2 object body must be at most 4 MiB for control-plane ops".into());
+    }
+    Ok(body)
+}
+
+fn r2_put_payload(args: &[String], key: &str, body: Vec<u8>) -> Result<serde_json::Value, String> {
+    validate_r2_key(key)?;
+    use base64::Engine;
+    let mut payload = serde_json::json!({
+        "key": key,
+        "bodyBase64": base64::engine::general_purpose::STANDARD.encode(body),
+    });
+    if let Some(content_type) = arg(args, "--content-type") {
+        if content_type.is_empty() || content_type.len() > 256 || content_type.bytes().any(|b| b < 0x20) {
+            return Err("--content-type must be 1-256 bytes and contain no control bytes".into());
+        }
+        payload["contentType"] = serde_json::json!(content_type);
+    }
+    if let Some(raw) = arg(args, "--metadata") {
+        let metadata: serde_json::Value = serde_json::from_str(raw)
+            .map_err(|e| format!("--metadata must be a JSON object of string values: {e}"))?;
+        let object = metadata
+            .as_object()
+            .ok_or("--metadata must be a JSON object of string values")?;
+        if object.values().any(|v| !v.is_string()) {
+            return Err("--metadata values must be strings".into());
+        }
+        if serde_json::to_vec(&metadata).map_err(|e| e.to_string())?.len() > 4096 {
+            return Err("--metadata must be at most 4096 bytes when serialized".into());
+        }
+        payload["customMetadata"] = metadata;
+    }
+    Ok(payload)
+}
+
+fn print_r2_get_result(result: &serde_json::Value, args: &[String]) -> Result<(), String> {
+    let Some(output) = arg(args, "--output") else {
+        print_json(result);
+        return Ok(());
+    };
+    if result.get("found").and_then(|v| v.as_bool()) != Some(true) {
+        print_json(result);
+        return Ok(());
+    }
+    let encoded = result
+        .get("bodyBase64")
+        .and_then(|v| v.as_str())
+        .ok_or("plane R2_GET result has no bodyBase64")?;
+    use base64::Engine;
+    let body = base64::engine::general_purpose::STANDARD
+        .decode(encoded)
+        .map_err(|e| format!("decode plane R2_GET bodyBase64: {e}"))?;
+    if output == "-" {
+        use std::io::Write;
+        let mut stdout = std::io::stdout().lock();
+        stdout
+            .write_all(&body)
+            .and_then(|()| stdout.flush())
+            .map_err(|e| format!("write r2 object body to stdout: {e}"))?;
+        return Ok(());
+    }
+    let path = Path::new(output);
+    vrt_securefs::atomic_write(path, &body, 0o600)
+        .map_err(|e| format!("write r2 object output '{output}': {e}"))?;
+    let mut sanitized = result.clone();
+    if let Some(object) = sanitized.as_object_mut() {
+        object.remove("body");
+        object.remove("bodyBase64");
+        object.insert("output".into(), serde_json::json!(output));
+        object.insert("bytesWritten".into(), serde_json::json!(body.len()));
+    }
+    print_json(&sanitized);
+    Ok(())
+}
+
+async fn cmd_r2_object(args: &[String], pos: &[String]) -> Result<(), String> {
+    let action = pos.get(1).map(String::as_str).unwrap_or("");
+    validate_r2_object_arity(action, pos.len())?;
+    for (flag, allowed) in [
+        ("--output", "get"),
+        ("--file", "put"),
+        ("--content-type", "put"),
+        ("--metadata", "put"),
+        ("--prefix", "list"),
+        ("--cursor", "list"),
+        ("--limit", "list"),
+        ("--delimiter", "list"),
+    ] {
+        let list_alias = allowed == "list" && action == "ls";
+        if action != allowed && !list_alias && arg(args, flag).is_some() {
+            return Err(format!("{flag} is only valid for r2 object {allowed}"));
+        }
+    }
+    let (client, cell, _team) = plane_context(args).await?;
+    let bucket = r2_bucket_arg(args)?;
+    let wait_ms = cell_op_wait_ms(args)?;
+    match action {
+        "list" | "ls" => {
+            let mut payload = serde_json::json!({});
+            if let Some(prefix) = arg(args, "--prefix") {
+                if prefix.len() > 1024 || prefix.bytes().any(|b| b == 0) {
+                    return Err("--prefix must be at most 1024 bytes and contain no NUL".into());
+                }
+                payload["prefix"] = serde_json::json!(prefix);
+            }
+            if let Some(cursor) = arg(args, "--cursor") {
+                if cursor.len() > 1024 || cursor.bytes().any(|b| b == 0) {
+                    return Err("--cursor must be at most 1024 bytes and contain no NUL".into());
+                }
+                payload["cursor"] = serde_json::json!(cursor);
+            }
+            if let Some(delimiter) = arg(args, "--delimiter") {
+                if delimiter.is_empty() || delimiter.len() > 16 || delimiter.bytes().any(|b| b == 0) {
+                    return Err("--delimiter must be 1-16 bytes and contain no NUL".into());
+                }
+                payload["delimiter"] = serde_json::json!(delimiter);
+            }
+            if let Some(limit) = num_flag::<u16>(args, "--limit")? {
+                if limit == 0 || limit > 1000 {
+                    return Err("--limit must be 1-1000".into());
+                }
+                payload["limit"] = serde_json::json!(limit);
+            }
+            print_json(
+                &r2_cell_op(&client, &cell, &bucket, "R2_LIST", payload, wait_ms).await?,
+            );
+        }
+        "head" | "get" => {
+            let key = pos.get(2).expect("arity checked");
+            validate_r2_key(key)?;
+            let kind = if action == "head" { "R2_HEAD" } else { "R2_GET" };
+            let result = r2_cell_op(
+                &client,
+                &cell,
+                &bucket,
+                kind,
+                serde_json::json!({"key": key}),
+                wait_ms,
+            )
+            .await?;
+            if action == "get" {
+                print_r2_get_result(&result, args)?;
+            } else {
+                print_json(&result);
+            }
+        }
+        "put" => {
+            let key = pos.get(2).expect("arity checked");
+            let body = r2_put_body(args, pos)?;
+            let payload = r2_put_payload(args, key, body)?;
+            print_json(
+                &r2_cell_op(&client, &cell, &bucket, "R2_PUT", payload, wait_ms).await?,
+            );
+        }
+        "delete" | "rm" => {
+            let keys = &pos[2..];
+            if keys.len() > 1000 {
+                return Err("r2 object delete accepts at most 1000 keys".into());
+            }
+            for key in keys {
+                validate_r2_key(key)?;
+            }
+            print_json(
+                &r2_cell_op(
+                    &client,
+                    &cell,
+                    &bucket,
+                    "R2_DELETE",
+                    serde_json::json!({"keys": keys}),
+                    wait_ms,
+                )
+                .await?,
+            );
+        }
+        _ => unreachable!("r2 object arity validation rejects unknown actions"),
+    }
+    Ok(())
+}
+
+fn valid_d1_database_id(value: &str) -> Result<(), String> {
+    if value.len() == 26 && value.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit()) {
+        Ok(())
+    } else {
+        Err("d1 database id must be the server-minted 26-character lowercase id".into())
+    }
+}
+
+async fn d1_database_id(
+    args: &[String],
+    pos: &[String],
+    pos_index: usize,
+    client: &vrt_local::plane::PlaneClient,
+    base: &str,
+    team: &str,
+) -> Result<String, String> {
+    let positional_id = pos.get(pos_index);
+    let explicit = arg(args, "--database-id");
+    match (positional_id, explicit) {
+        (Some(_), Some(_)) => Err("use either the positional database or --database-id, not both".into()),
+        (None, None) => Err("d1 command requires <name|database-id> or --database-id <id>".into()),
+        (None, Some(id)) => {
+            valid_d1_database_id(id)?;
+            Ok(id.to_string())
+        }
+        (Some(wanted), None) => {
+            let list = resource_list(client, &format!("{base}?teamId={team}")).await?;
+            vrt_local::plane::resolve_named_resource(&list, "databases", "database_id", "name", wanted)
+        }
+    }
+}
+
+async fn d1_scoped_op(
+    client: &vrt_local::plane::PlaneClient,
+    cell: &str,
+    database_id: &str,
+    operation: &str,
+    body: serde_json::Value,
+    wait_ms: u64,
+    kind: &str,
+) -> Result<serde_json::Value, String> {
+    let db = vrt_local::plane::id_segment(database_id)?;
+    let submitted = client
+        .post(
+            &format!("/api/v1/cells/{cell}/d1/databases/{db}/{operation}"),
+            body,
+        )
+        .await?;
+    let op_id = submitted
+        .get("opId")
+        .or_else(|| submitted.get("id"))
+        .and_then(|v| v.as_str())
+        .ok_or("plane response has no op id")?;
+    wait_plane_op(client, cell, op_id, wait_ms, "d1", kind).await
+}
+
+fn d1_sql_input(args: &[String]) -> Result<String, String> {
+    let inline = arg(args, "--sql");
+    let file = arg(args, "--file");
+    let sql = match (inline, file) {
+        (Some(_), Some(_)) => return Err("use either --sql or --file, not both".into()),
+        (Some(sql), None) => sql.to_string(),
+        (None, Some("-")) | (None, None) => {
+            let mut sql = String::new();
+            std::io::stdin()
+                .read_to_string(&mut sql)
+                .map_err(|e| format!("read d1 sql from stdin: {e}"))?;
+            sql
+        }
+        (None, Some(path)) => std::fs::read_to_string(path)
+            .map_err(|e| format!("read d1 sql file '{path}': {e}"))?,
+    };
+    if sql.is_empty() || sql.len() > 100 * 1024 {
+        return Err("d1 sql must be 1 byte to 100 KiB".into());
+    }
+    Ok(sql)
+}
+
+fn d1_params_payload(args: &[String]) -> Result<Option<serde_json::Value>, String> {
+    let Some(raw) = arg(args, "--params") else {
+        return Ok(None);
+    };
+    let params: serde_json::Value = serde_json::from_str(raw)
+        .map_err(|e| format!("--params must be a JSON array: {e}"))?;
+    let values = params.as_array().ok_or("--params must be a JSON array")?;
+    if values.len() > 100 {
+        return Err("--params accepts at most 100 values".into());
+    }
+    Ok(Some(params))
+}
+
+fn repeated_flag<'a>(args: &'a [String], flag: &str) -> Result<Vec<&'a str>, String> {
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        let token = args[i].as_str();
+        if token == flag {
+            let value = args
+                .get(i + 1)
+                .map(String::as_str)
+                .filter(|v| !v.starts_with("--"))
+                .ok_or_else(|| format!("{flag} requires a value"))?;
+            out.push(value);
+            i += 2;
+            continue;
+        }
+        if let Some(value) = token.strip_prefix(&format!("{flag}=")) {
+            if value.is_empty() {
+                return Err(format!("{flag} requires a value"));
+            }
+            out.push(value);
+        }
+        i += 1;
+    }
+    Ok(out)
+}
+
+fn validate_d1_migration(value: &serde_json::Value) -> Result<(String, String), String> {
+    let object = value
+        .as_object()
+        .ok_or("each d1 migration must be an object with name and sql")?;
+    if object.keys().any(|k| k != "name" && k != "sql") {
+        return Err("each d1 migration may only contain name and sql".into());
+    }
+    let name = object
+        .get("name")
+        .and_then(|v| v.as_str())
+        .ok_or("d1 migration name must be a string")?;
+    let sql = object
+        .get("sql")
+        .and_then(|v| v.as_str())
+        .ok_or("d1 migration sql must be a string")?;
+    if name.is_empty() || name.len() > 200 {
+        return Err("d1 migration name must be 1-200 bytes".into());
+    }
+    if sql.is_empty() || sql.len() > 262_144 {
+        return Err("d1 migration sql must be 1 byte to 256 KiB".into());
+    }
+    Ok((name.to_string(), sql.to_string()))
+}
+
+fn validate_d1_migrations(values: Vec<serde_json::Value>) -> Result<Vec<serde_json::Value>, String> {
+    if values.is_empty() || values.len() > 512 {
+        return Err("d1 migrations apply accepts 1-512 migrations".into());
+    }
+    let mut seen = std::collections::BTreeSet::new();
+    let mut out = Vec::with_capacity(values.len());
+    for value in values {
+        let (name, sql) = validate_d1_migration(&value)?;
+        if !seen.insert(name.clone()) {
+            return Err(format!("duplicate d1 migration name '{name}'"));
+        }
+        out.push(serde_json::json!({"name": name, "sql": sql}));
+    }
+    Ok(out)
+}
+
+fn d1_migrations_input(args: &[String]) -> Result<Vec<serde_json::Value>, String> {
+    let file = arg(args, "--file");
+    let entries = repeated_flag(args, "--migration")?;
+    if file.is_some() && !entries.is_empty() {
+        return Err("use either --file or repeated --migration, not both".into());
+    }
+    if let Some(specs) = (!entries.is_empty()).then_some(entries) {
+        let mut values = Vec::with_capacity(specs.len());
+        for spec in specs {
+            let (name, path) = spec
+                .split_once('=')
+                .ok_or("--migration must use <name=path>")?;
+            if name.is_empty() || path.is_empty() {
+                return Err("--migration must use non-empty <name=path>".into());
+            }
+            let sql = if path == "-" {
+                let mut sql = String::new();
+                std::io::stdin()
+                    .read_to_string(&mut sql)
+                    .map_err(|e| format!("read d1 migration '{name}' from stdin: {e}"))?;
+                sql
+            } else {
+                std::fs::read_to_string(path)
+                    .map_err(|e| format!("read d1 migration file '{path}': {e}"))?
+            };
+            values.push(serde_json::json!({"name": name, "sql": sql}));
+        }
+        return validate_d1_migrations(values);
+    }
+    let raw = match file {
+        Some("-") | None => {
+            let mut raw = String::new();
+            std::io::stdin()
+                .read_to_string(&mut raw)
+                .map_err(|e| format!("read d1 migrations JSON from stdin: {e}"))?;
+            raw
+        }
+        Some(path) => std::fs::read_to_string(path)
+            .map_err(|e| format!("read d1 migrations file '{path}': {e}"))?,
+    };
+    let parsed: serde_json::Value = serde_json::from_str(&raw)
+        .map_err(|e| format!("d1 migrations input must be a JSON array: {e}"))?;
+    let values = parsed
+        .as_array()
+        .ok_or("d1 migrations input must be a JSON array")?
+        .clone();
+    validate_d1_migrations(values)
+}
+
+fn d1_promote_payload(args: &[String]) -> Result<serde_json::Value, String> {
+    let epoch = num_flag::<u64>(args, "--expected-epoch")?;
+    let lsn = num_flag::<u64>(args, "--expected-lsn")?;
+    if epoch.is_some() != lsn.is_some() {
+        return Err("--expected-epoch and --expected-lsn must be supplied together".into());
+    }
+    let mut payload = serde_json::json!({});
+    if let (Some(epoch), Some(lsn)) = (epoch, lsn) {
+        if epoch == 0 || lsn == 0 {
+            return Err("--expected-epoch and --expected-lsn must be at least 1".into());
+        }
+        if epoch > 9_007_199_254_740_991 || lsn > 9_007_199_254_740_991 {
+            return Err("--expected-epoch and --expected-lsn must be JSON safe integers".into());
+        }
+        payload["expectedEpoch"] = serde_json::json!(epoch);
+        payload["expectedLsn"] = serde_json::json!(lsn);
+    }
+    if let Some(generation) = arg(args, "--generation") {
+        let ok = generation.len() == 44
+            && generation.starts_with("gen-")
+            && generation.ends_with(".sqlite")
+            && generation.as_bytes()[20] == b'-'
+            && generation[4..20].bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+            && generation[21..37].bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase());
+        if !ok {
+            return Err("--generation must be gen-<16 lowercase hex>-<16 lowercase hex>.sqlite".into());
+        }
+        payload["generation"] = serde_json::json!(generation);
+    }
+    if let Some(addr) = arg(args, "--writer-addr") {
+        let ok = !addr.is_empty()
+            && addr.len() <= 256
+            && !addr.ends_with('/')
+            && !addr.chars().any(char::is_whitespace)
+            && (addr.starts_with("http://") || addr.starts_with("https://"));
+        if !ok {
+            return Err("--writer-addr must be an http(s) URL without whitespace or trailing slash".into());
+        }
+        payload["writerAddr"] = serde_json::json!(addr);
+    }
+    if let Some(reason) = arg(args, "--reason") {
+        if reason.is_empty() || reason.len() > 200 {
+            return Err("--reason must be 1-200 bytes".into());
+        }
+        payload["reason"] = serde_json::json!(reason);
+    }
+    Ok(payload)
+}
+
+fn validate_d1_arity(args: &[String], pos: &[String], action: &str) -> Result<(), String> {
+    let database_position = usize::from(arg(args, "--database-id").is_none());
+    let ok = match action {
+        "query" => pos.len() == 1 + database_position,
+        "promote" | "promotions" | "stats" => pos.len() == 1 + database_position,
+        "migrations" => {
+            pos.len() == 2 + database_position && pos.get(1).is_some_and(|v| v == "apply")
+        }
+        _ => false,
+    };
+    if ok {
+        Ok(())
+    } else {
+        Err("usage: of d1 query|migrations apply|promote|promotions|stats <name|database-id> [args]".into())
+    }
+}
+
+async fn cmd_d1_data(args: &[String], pos: &[String]) -> Result<(), String> {
+    let action = pos.first().map(String::as_str).unwrap_or("");
+    validate_d1_arity(args, pos, action)?;
+    let (client, cell, team) = plane_context(args).await?;
+    let base = format!("/api/v1/cells/{cell}/d1/databases");
+    let db_pos = if action == "migrations" { 2 } else { 1 };
+    let database_id = d1_database_id(args, pos, db_pos, &client, &base, &team).await?;
+    let db_seg = vrt_local::plane::id_segment(&database_id)?;
+    match action {
+        "query" => {
+            let sql = d1_sql_input(args)?;
+            let mut body = serde_json::json!({"sql": sql});
+            if let Some(params) = d1_params_payload(args)? {
+                body["params"] = params;
+            }
+            let wait_ms = cell_op_wait_ms(args)?;
+            print_json(
+                &d1_scoped_op(&client, &cell, &database_id, "query", body, wait_ms, "EXECUTE").await?,
+            );
+        }
+        "migrations" => {
+            let migrations = d1_migrations_input(args)?;
+            let wait_ms = cell_op_wait_ms(args)?;
+            print_json(
+                &d1_scoped_op(
+                    &client,
+                    &cell,
+                    &database_id,
+                    "migrations",
+                    serde_json::json!({"migrations": migrations}),
+                    wait_ms,
+                    "MIGRATIONS_APPLY",
+                )
+                .await?,
+            );
+        }
+        "promote" => {
+            let body = d1_promote_payload(args)?;
+            let wait_ms = cell_op_wait_ms(args)?;
+            print_json(
+                &d1_scoped_op(&client, &cell, &database_id, "promote", body, wait_ms, "PROMOTE").await?,
+            );
+        }
+        "promotions" => {
+            print_json(&client.get(&format!("{base}/{db_seg}/promotions")).await?);
+        }
+        "stats" => {
+            print_json(&client.get(&format!("{base}/{db_seg}/stats")).await?);
+        }
+        _ => unreachable!("d1 arity validation rejects unknown actions"),
     }
     Ok(())
 }
@@ -1570,6 +2661,9 @@ async fn cmd_r2(args: &[String]) -> Result<(), String> {
 async fn cmd_d1(args: &[String]) -> Result<(), String> {
     let pos = positional(args);
     let action = pos.first().map(String::as_str).unwrap_or("");
+    if matches!(action, "query" | "migrations" | "promote" | "promotions" | "stats") {
+        return cmd_d1_data(args, &pos).await;
+    }
     let (client, cell, team) = plane_context(args).await?;
     let base = format!("/api/v1/cells/{cell}/d1/databases");
     match action {
@@ -1589,7 +2683,118 @@ async fn cmd_d1(args: &[String]) -> Result<(), String> {
             let id = vrt_local::plane::resolve_named_resource(&list, "databases", "database_id", "name", wanted)?;
             print_json(&client.delete(&format!("{base}/{id}")).await?);
         }
-        _ => return Err("usage: of d1 list|create|delete [args]".into()),
+        _ => return Err("usage: of d1 list|create|delete|query|migrations apply|promote|promotions|stats [args]".into()),
+    }
+    Ok(())
+}
+
+async fn queue_resource_id(
+    client: &vrt_local::plane::PlaneClient,
+    base: &str,
+    team: &str,
+    wanted: &str,
+) -> Result<String, String> {
+    let list = resource_list(client, &format!("{base}?teamId={team}")).await?;
+    vrt_local::plane::resolve_named_resource(&list, "queues", "queue_id", "name", wanted)
+}
+
+fn queue_send_body(args: &[String], pos: &[String]) -> Result<String, String> {
+    let inline = pos.get(2);
+    let file = arg(args, "--file");
+    let body = match (inline, file) {
+        (Some(_), Some(_)) => return Err("use either an inline body or --file, not both".into()),
+        (Some(body), None) => body.clone(),
+        (None, Some("-")) | (None, None) => {
+            let mut body = String::new();
+            std::io::stdin()
+                .read_to_string(&mut body)
+                .map_err(|e| format!("read queue message from stdin: {e}"))?;
+            body
+        }
+        (None, Some(path)) => std::fs::read_to_string(path)
+            .map_err(|e| format!("read queue message file '{path}': {e}"))?,
+    };
+    if body.is_empty() || body.len() > 131_072 {
+        return Err("queue message body must be UTF-8 text of 1 byte to 128 KiB".into());
+    }
+    Ok(body)
+}
+
+fn validate_queue_action_arity(pos: &[String], action: &str) -> Result<(), String> {
+    let ok = match action {
+        "update" | "stats" => pos.len() == 2,
+        "send" => (2..=3).contains(&pos.len()),
+        _ => false,
+    };
+    if ok {
+        Ok(())
+    } else {
+        Err("usage: of queues update|send|stats <name|queue-id> [args]".into())
+    }
+}
+
+async fn cmd_queue_data(args: &[String], pos: &[String]) -> Result<(), String> {
+    let action = pos.first().map(String::as_str).unwrap_or("");
+    validate_queue_action_arity(pos, action)?;
+    let (client, cell, team) = plane_context(args).await?;
+    let base = format!("/api/v1/cells/{cell}/queues");
+    let wanted = pos.get(1).expect("arity checked");
+    let queue_id = queue_resource_id(&client, &base, &team, wanted).await?;
+    let queue_seg = vrt_local::plane::id_segment(&queue_id)?;
+    match action {
+        "update" => {
+            let delay = num_flag::<u32>(args, "--delivery-delay-seconds")?
+                .ok_or("queues update requires --delivery-delay-seconds <n>")?;
+            if delay > 86_400 {
+                return Err("--delivery-delay-seconds must be 0-86400".into());
+            }
+            print_json(
+                &client
+                    .patch(
+                        &format!("{base}/{queue_seg}"),
+                        serde_json::json!({"deliveryDelaySeconds": delay}),
+                    )
+                    .await?,
+            );
+        }
+        "send" => {
+            let body = queue_send_body(args, pos)?;
+            let content_type = arg(args, "--content-type").unwrap_or("text");
+            if !matches!(content_type, "text" | "json" | "bytes") {
+                return Err("--content-type must be text, json, or bytes".into());
+            }
+            let delay = num_flag::<u32>(args, "--delay-secs")?.unwrap_or(0);
+            if delay > 86_400 {
+                return Err("--delay-secs must be 0-86400".into());
+            }
+            if content_type == "json" {
+                serde_json::from_str::<serde_json::Value>(&body)
+                    .map_err(|e| format!("queue message body is not valid JSON: {e}"))?;
+            }
+            let wait_ms = cell_op_wait_ms(args)?;
+            let submitted = client
+                .post(
+                    &format!("{base}/{queue_seg}/messages"),
+                    serde_json::json!({
+                        "messages": [{
+                            "body": body,
+                            "contentType": content_type,
+                            "delaySecs": delay,
+                        }]
+                    }),
+                )
+                .await?;
+            let op_id = submitted
+                .get("opId")
+                .or_else(|| submitted.get("id"))
+                .and_then(|v| v.as_str())
+                .ok_or("plane response has no op id")?;
+            print_json(&wait_plane_op(&client, &cell, op_id, wait_ms, "queues", "QUEUE_SEND").await?);
+        }
+        "stats" => {
+            print_json(&client.get(&format!("{base}/{queue_seg}/stats")).await?);
+        }
+        _ => unreachable!("queue arity validation rejects unknown actions"),
     }
     Ok(())
 }
@@ -1597,6 +2802,9 @@ async fn cmd_d1(args: &[String]) -> Result<(), String> {
 async fn cmd_queues(args: &[String]) -> Result<(), String> {
     let pos = positional(args);
     let action = pos.first().map(String::as_str).unwrap_or("");
+    if matches!(action, "update" | "send" | "stats") {
+        return cmd_queue_data(args, &pos).await;
+    }
     let (client, cell, team) = plane_context(args).await?;
     let base = format!("/api/v1/cells/{cell}/queues");
     match action {
@@ -1616,7 +2824,7 @@ async fn cmd_queues(args: &[String]) -> Result<(), String> {
             let id = vrt_local::plane::resolve_named_resource(&list, "queues", "queue_id", "name", wanted)?;
             print_json(&client.delete(&format!("{base}/{id}")).await?);
         }
-        _ => return Err("usage: of queues list|create|delete [args]".into()),
+        _ => return Err("usage: of queues list|create|delete|update|send|stats [args]".into()),
     }
     Ok(())
 }
@@ -1664,9 +2872,6 @@ async fn cmd_deploy_plane(
     if preview {
         return Err("control-plane deploy does not support --preview yet".into());
     }
-    if !secrets.is_empty() {
-        return Err("control-plane secret upload is not implemented yet; deploy without --secrets-file".into());
-    }
     if overrides.tag.is_some() {
         return Err("control-plane deploy does not support --tag yet".into());
     }
@@ -1687,16 +2892,10 @@ async fn cmd_deploy_plane(
     }
     let meta = serde_json::to_value(&g.meta).map_err(|e| e.to_string())?;
     for (field, label) in [
-        ("secrets", "secret bindings"),
         ("hostnames", "custom hostnames"),
-        ("queueConsumers", "queue consumers"),
         ("durableObjectBindings", "durable object bindings"),
         ("durableObjectMigrations", "durable object migrations"),
         ("workflows", "workflows"),
-        ("tailConsumers", "tail consumers"),
-        ("streamingTailConsumers", "streaming tail consumers"),
-        ("observability", "observability settings"),
-        ("quotas", "custom quotas"),
         ("assets", "assets"),
     ] {
         if meta.get(field).is_some_and(vrt_local::plane::non_empty_config) {
@@ -1749,6 +2948,19 @@ async fn cmd_deploy_plane(
     for (k, v) in &overrides.vars {
         vars.insert(k.clone(), serde_json::Value::String(v.clone()));
     }
+    let secret_uploads = vrt_local::plane::secret_upload_plan(meta.get("secrets"), secrets)?;
+    let required_secret_keys: Vec<String> = meta
+        .get("secrets")
+        .and_then(|v| v.as_object())
+        .map(|obj| obj.keys().cloned().collect())
+        .unwrap_or_default();
+    for key in secret_uploads.keys().chain(required_secret_keys.iter()) {
+        if vars.contains_key(key) {
+            return Err(format!(
+                "secret binding '{key}' conflicts with a vars binding in this deploy"
+            ));
+        }
+    }
     let main_module = meta
         .get("mainModule")
         .and_then(|v| v.as_str())
@@ -1761,6 +2973,35 @@ async fn cmd_deploy_plane(
         meta.get("bindings").unwrap_or(&serde_json::Value::Null),
     )
     .await?;
+    let queue_consumers = vrt_local::plane::translate_plane_queue_consumers(
+        &client,
+        cell,
+        team,
+        meta.get("queueConsumers"),
+    )
+    .await?;
+    let version_metadata = vrt_local::plane::plane_version_metadata(
+        meta.get("bindings").unwrap_or(&serde_json::Value::Null),
+    )?;
+    let tail_consumers = vrt_local::plane::translate_plane_tail_consumers(
+        &client, cell, team, &name, meta.get("tailConsumers"), "tailConsumers",
+    ).await?;
+    let streaming_tail_consumers = vrt_local::plane::translate_plane_tail_consumers(
+        &client, cell, team, &name, meta.get("streamingTailConsumers"), "streamingTailConsumers",
+    ).await?;
+    if let Some(dup) = tail_consumers.iter().find(|id| streaming_tail_consumers.contains(id)) {
+        return Err(format!("worker '{dup}' cannot be both a tail consumer and a streaming tail consumer"));
+    }
+    let observability = meta
+        .get("observability")
+        .cloned()
+        .unwrap_or(serde_json::Value::Null);
+    vrt_local::plane::validate_plane_observability(&observability)?;
+    let quotas = meta
+        .get("quotas")
+        .cloned()
+        .unwrap_or(serde_json::Value::Null);
+    vrt_local::plane::validate_plane_quotas(&quotas)?;
     let mut body = serde_json::json!({
         "versionId": fresh_version_id()?,
         "mainModule": main_module,
@@ -1768,10 +3009,18 @@ async fn cmd_deploy_plane(
         "compatibilityDate": meta.get("compatibilityDate").cloned().unwrap_or_else(|| serde_json::json!("2025-01-01")),
         "compatibilityFlags": meta.get("compatibilityFlags").cloned().unwrap_or_else(|| serde_json::json!([])),
         "crons": meta.get("crons").cloned().unwrap_or_else(|| serde_json::json!([])),
+        "queueConsumers": queue_consumers,
+        "tailConsumers": tail_consumers,
+        "streamingTailConsumers": streaming_tail_consumers,
+        "versionMetadata": version_metadata,
+        "observability": observability,
         "bindings": bindings,
         "activate": true,
         "publish": true,
     });
+    if !quotas.is_null() {
+        body["quotas"] = quotas;
+    }
     // deploy-source treats an absent `vars` key as "inherit current rows".
     // Use that safer behavior for a worker whose config declares no vars;
     // once vars are declared the config is authoritative for the whole set.
@@ -1779,8 +3028,10 @@ async fn cmd_deploy_plane(
         body["vars"] = serde_json::Value::Object(vars);
     }
     let worker_path = format!("/api/v1/cells/{cell}/teams/{team}/workers/{name}");
+    let mut worker_exists = false;
     match client.get(&worker_path).await {
         Ok(existing) => {
+            worker_exists = true;
             let active_id = existing
                 .get("worker")
                 .and_then(|w| w.get("activeVersionId"))
@@ -1809,18 +3060,6 @@ async fn cmd_deploy_plane(
                     });
                 unsupported_binding
                     || version
-                        .get("queueConsumers")
-                        .and_then(|v| v.as_array())
-                        .is_some_and(|a| !a.is_empty())
-                    || version
-                        .get("tailConsumers")
-                        .and_then(|v| v.as_array())
-                        .is_some_and(|a| !a.is_empty())
-                    || version
-                        .get("streamingTailConsumers")
-                        .and_then(|v| v.as_array())
-                        .is_some_and(|a| !a.is_empty())
-                    || version
                         .get("assetsRunWorkerFirst")
                         .and_then(|v| v.as_array())
                         .is_some_and(|a| !a.is_empty())
@@ -1828,8 +3067,6 @@ async fn cmd_deploy_plane(
                         .get("jsonVars")
                         .and_then(|v| v.as_object())
                         .is_some_and(|o| !o.is_empty())
-                    || version.get("versionMetadata").is_some_and(|v| !v.is_null())
-                    || version.get("observability").is_some_and(|v| !v.is_null())
                     || version.get("cache").is_some_and(|v| !v.is_null())
                     || version.get("assetsRouting").is_some_and(|v| !v.is_null())
             });
@@ -1843,6 +3080,28 @@ async fn cmd_deploy_plane(
         Err(err) if err.contains("HTTP 404") => {}
         Err(err) => return Err(err),
     }
+    if !required_secret_keys.is_empty() {
+        let mut available: std::collections::BTreeSet<String> =
+            secret_uploads.keys().cloned().collect();
+        if worker_exists {
+            let secret_base = format!(
+                "/api/v1/cells/{cell}/teams/{team}/workers/{name}/secrets"
+            );
+            let existing = client.get(&secret_base).await?;
+            if let Some(keys) = existing.get("keys").and_then(|v| v.as_array()) {
+                for key in keys.iter().filter_map(|v| v.as_str()) {
+                    available.insert(key.to_string());
+                }
+            }
+        }
+        for key in &required_secret_keys {
+            if !available.contains(key) {
+                return Err(format!(
+                    "secret binding '{key}' has no control-plane value; provide its ref in --secrets-file or run `of secret put --worker {name} {key}` first"
+                ));
+            }
+        }
+    }
     client
         .post(
             &format!("/api/v1/cells/{cell}/workers"),
@@ -1854,6 +3113,20 @@ async fn cmd_deploy_plane(
             }),
         )
         .await?;
+    if !secret_uploads.is_empty() {
+        let secret_base = format!(
+            "/api/v1/cells/{cell}/teams/{team}/workers/{name}/secrets"
+        );
+        for (key, value) in &secret_uploads {
+            let segment = vrt_local::plane::id_segment(key)?;
+            client
+                .put(
+                    &format!("{secret_base}/{segment}"),
+                    serde_json::json!({"value": value}),
+                )
+                .await?;
+        }
+    }
     let deployed = client
         .post(
             &format!("/api/v1/cells/{cell}/teams/{team}/workers/{name}/deploy-source"),
@@ -1870,6 +3143,7 @@ async fn cmd_deploy_plane(
             "bundleDigest": deployed.get("bundleDigest"),
             "activated": deployed.get("activated"),
             "revision": deployed.get("revision"),
+            "secretsUploaded": secret_uploads.len(),
         }))
         .unwrap_or_default()
     );
@@ -2180,11 +3454,130 @@ async fn cmd_dev(args: &[String]) -> Result<(), String> {
     session.wait().await.map_err(|e| e.to_string())
 }
 
+async fn cmd_delete_plane(args: &[String]) -> Result<(), String> {
+    if !positional(args).is_empty() {
+        return Err("of delete uses --worker <name> and takes no positional arguments".into());
+    }
+    let (client, base) = plane_worker_base(args).await?;
+    print_json(&client.delete(&base).await?);
+    Ok(())
+}
+
+async fn cmd_logs_plane(args: &[String]) -> Result<(), String> {
+    if args.iter().any(|a| a == "--follow") {
+        return Err("control-plane logs do not support --follow yet; the plane currently exposes bounded snapshots".into());
+    }
+    if arg(args, "--since").is_some() || arg(args, "--level").is_some() {
+        return Err("control-plane logs do not support --since/--level filters yet".into());
+    }
+    if !positional(args).is_empty() {
+        return Err("control-plane logs use --worker <name> and take no positional worker".into());
+    }
+    let worker = plane_worker_name(args)?;
+    let (client, cell, team) = plane_context(args).await?;
+    let limit = match arg(args, "--limit") {
+        Some(raw) => raw
+            .parse::<u32>()
+            .map_err(|e| format!("--limit: {e}"))?
+            .clamp(1, 1000),
+        None => 100,
+    };
+    let out = client
+        .get(&format!(
+            "/api/v1/cells/{cell}/logs?workerId={team}%3A{worker}&limit={limit}"
+        ))
+        .await?;
+    print_json(&out);
+    Ok(())
+}
+
+async fn plane_worker_base(
+    args: &[String],
+) -> Result<(vrt_local::plane::PlaneClient, String), String> {
+    let worker = plane_worker_name(args)?;
+    let (client, cell, team) = plane_context(args).await?;
+    Ok((
+        client,
+        format!(
+            "/api/v1/cells/{cell}/teams/{team}/workers/{}",
+            vrt_local::plane::id_segment(&worker)?
+        ),
+    ))
+}
+
+async fn cmd_versions_plane(args: &[String]) -> Result<(), String> {
+    let (client, base) = plane_worker_base(args).await?;
+    print_json(&client.get(&format!("{base}/versions")).await?);
+    Ok(())
+}
+
+async fn cmd_rollback_plane(args: &[String]) -> Result<(), String> {
+    let pos = positional(args);
+    if pos.len() != 1 {
+        return Err("control-plane rollback requires exactly one version_id positional argument".into());
+    }
+    let version = &pos[0];
+    let (client, base) = plane_worker_base(args).await?;
+    let out = client
+        .post(
+            &format!(
+                "{base}/versions/{}/activate",
+                vrt_local::plane::id_segment(version)?
+            ),
+            serde_json::json!({}),
+        )
+        .await?;
+    print_json(&out);
+    Ok(())
+}
+
+async fn cmd_hostnames_plane(args: &[String], sub: &str) -> Result<(), String> {
+    let (client, base) = plane_worker_base(args).await?;
+    let pos = positional(args);
+    match sub {
+        "ls" => {
+            if !pos.is_empty() {
+                return Err("control-plane hostnames ls takes no positional arguments".into());
+            }
+            let detail = client.get(&base).await?;
+            print_json(&serde_json::json!({
+                "hostnames": detail.get("hostnames").cloned().unwrap_or_else(|| serde_json::json!([]))
+            }));
+        }
+        "add" | "rm" => {
+            if pos.len() != 1 {
+                return Err("control-plane hostnames add|rm requires exactly one hostname".into());
+            }
+            let hostname = &pos[0];
+            vrt_local::plane::validate_hostname_input(hostname)?;
+            let segment = vrt_local::plane::id_segment(hostname)?;
+            let out = if sub == "add" {
+                client
+                    .post(
+                        &format!("{base}/hostnames"),
+                        serde_json::json!({"hostname": hostname}),
+                    )
+                    .await?
+            } else {
+                client
+                    .delete(&format!("{base}/hostnames/{segment}"))
+                    .await?
+            };
+            print_json(&out);
+        }
+        _ => return Err("hostnames add|rm|ls".into()),
+    }
+    Ok(())
+}
+
 async fn cmd_hostnames(args: &[String]) -> Result<(), String> {
     let sub = args
         .first()
         .map(String::as_str)
         .ok_or("add|rm|ls required")?;
+    if arg(&args[1..], "--root").is_none() {
+        return cmd_hostnames_plane(&args[1..], sub).await;
+    }
     let root = root_of(&args[1..])?;
     let pos = positional(&args[1..]);
     let worker = pos.first().ok_or("worker required")?.clone();
@@ -2219,15 +3612,82 @@ async fn cmd_hostnames(args: &[String]) -> Result<(), String> {
     }
 }
 
+fn plane_worker_name(args: &[String]) -> Result<String, String> {
+    let worker = arg(args, "--worker")
+        .or_else(|| arg(args, "--name"))
+        .ok_or("control-plane secret commands require --worker <name> (or --name <name>)")?;
+    valid_plane_id("worker name", worker)?;
+    Ok(worker.to_string())
+}
+
+fn plane_secret_key(args: &[String]) -> Result<String, String> {
+    let pos = positional(args);
+    if pos.len() != 1 {
+        return Err("exactly one secret KEY positional argument is required".into());
+    }
+    let key = &pos[0];
+    vrt_local::plane::validate_binding_name(key)?;
+    Ok(key.clone())
+}
+
+async fn cmd_secret_plane(args: &[String], sub: &str) -> Result<(), String> {
+    let worker = plane_worker_name(args)?;
+    let (client, cell, team) = plane_context(args).await?;
+    let base = format!(
+        "/api/v1/cells/{cell}/teams/{team}/workers/{}/secrets",
+        vrt_local::plane::id_segment(&worker)?
+    );
+    match sub {
+        "put" => {
+            let key = plane_secret_key(args)?;
+            // Value on stdin only — never argv (shell history / ps).
+            let mut value = String::new();
+            std::io::stdin()
+                .read_to_string(&mut value)
+                .map_err(|e| e.to_string())?;
+            let value = value.trim_end_matches(['\n', '\r']).to_string();
+            if value.is_empty() {
+                return Err("empty secret value on stdin".into());
+            }
+            let out = client
+                .put(
+                    &format!("{base}/{}", vrt_local::plane::id_segment(&key)?),
+                    serde_json::json!({"value": value}),
+                )
+                .await?;
+            print_json(&out);
+        }
+        "rm" => {
+            let key = plane_secret_key(args)?;
+            let out = client
+                .delete(&format!("{base}/{}", vrt_local::plane::id_segment(&key)?))
+                .await?;
+            print_json(&out);
+        }
+        "ls" => {
+            if !positional(args).is_empty() {
+                return Err("of secret ls takes no positional arguments in control-plane mode".into());
+            }
+            print_json(&client.get(&base).await?);
+        }
+        _ => return Err("secret put|rm|ls".into()),
+    }
+    Ok(())
+}
+
 async fn cmd_secret(args: &[String]) -> Result<(), String> {
     let sub = args
         .first()
         .map(String::as_str)
         .ok_or("put|rm|ls required")?;
-    let root = root_of(&args[1..])?;
+    let rest = &args[1..];
+    if arg(rest, "--root").is_none() {
+        return cmd_secret_plane(rest, sub).await;
+    }
+    let root = root_of(rest)?;
     match sub {
         "put" => {
-            let pos = positional(&args[1..]);
+            let pos = positional(rest);
             let secret_ref = pos.first().ok_or("secret_ref required")?.clone();
             // Value on stdin only — never argv (shell history / ps).
             let mut value = String::new();
@@ -2246,7 +3706,7 @@ async fn cmd_secret(args: &[String]) -> Result<(), String> {
             Ok(())
         }
         "rm" => {
-            let pos = positional(&args[1..]);
+            let pos = positional(rest);
             let secret_ref = pos.first().ok_or("secret_ref required")?.clone();
             direct(&root, |l| {
                 let st = l.status()?;
