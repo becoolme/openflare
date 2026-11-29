@@ -148,7 +148,9 @@ version-scoped and passed through with its normalized sampling gates. `[quotas]`
 (and wrangler `[limits]`) is default-filled, bounds-checked, and carried on the
 version record. `tailConsumers` and `streamingTailConsumers` resolve same-team
 target worker names through the plane, reject missing/duplicate/self targets,
-and forbid one worker from occupying both channels. Binding families the CLI
+and forbid one worker from occupying both channels. Service bindings resolve
+same-team target worker names through the plane, support named entrypoints, and
+serialize `props` as bounded canonical JSON text. Binding families the CLI
 cannot translate are rejected before submission — they are never silently
 dropped.
 
