@@ -1961,6 +1961,7 @@ pub fn assemble(
                     instance: Some(container_instance_ceiling(c.instance_type.as_ref())?),
                     max_instances: Some(c.max_instances.unwrap_or(20)),
                     image_name: Some(image.to_string()),
+                    image_credential_ref: None,
                     named_images: Vec::new(),
                 });
             }
@@ -2002,6 +2003,7 @@ pub fn assemble(
                     named_images.push(ContainerNamedImageDesired {
                         name: name.clone(),
                         image: image.clone(),
+                        credential_ref: None,
                     });
                 }
                 containers.push(ContainerDesired {
@@ -2010,6 +2012,7 @@ pub fn assemble(
                     instance: None,
                     max_instances: None,
                     image_name: None,
+                    image_credential_ref: None,
                     named_images,
                 });
             }

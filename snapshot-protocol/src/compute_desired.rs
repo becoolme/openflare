@@ -1080,6 +1080,12 @@ pub struct ContainerDesired {
     /// Default-policy immutable image reference (`...@sha256:<64 hex>`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub image_name: Option<String>,
+    /// Host-only registry credential reference authorized for `imageName`.
+    /// Present only when the control plane's immutable supply-chain
+    /// substitution produced the reference; user-supplied references never
+    /// carry platform credential authority.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image_credential_ref: Option<String>,
     /// Named images exposed through `ctx.container.images` for the
     /// durable-object scheduling policy.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -1105,6 +1111,10 @@ pub struct ContainerNamedImageDesired {
     pub name: String,
     /// Immutable image reference (`...@sha256:<64 hex>`).
     pub image: String,
+    /// Host-only registry credential reference authorized for this image.
+    /// Absent means anonymous preparation only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub credential_ref: Option<String>,
 }
 
 /// W1: one wrangler `[[workflows]]` declaration, normalized. The
@@ -2435,6 +2445,11 @@ impl WorkerDesired {
                     if !valid_container_image_reference(image) {
                         return Err(DesiredError::Identifier("containers.imageName"));
                     }
+                    if let Some(credential_ref) = &container.image_credential_ref {
+                        if !valid_identifier(credential_ref, 128) {
+                            return Err(DesiredError::Identifier("containers.imageCredentialRef"));
+                        }
+                    }
                     if !container.named_images.is_empty() {
                         return Err(DesiredError::Identifier("containers.namedImages"));
                     }
@@ -2450,6 +2465,9 @@ impl WorkerDesired {
                 ContainerSchedulingPolicy::DurableObject => {
                     if container.image_name.is_some() {
                         return Err(DesiredError::Identifier("containers.imageName"));
+                    }
+                    if container.image_credential_ref.is_some() {
+                        return Err(DesiredError::Identifier("containers.imageCredentialRef"));
                     }
                     if container.instance.is_some() {
                         return Err(DesiredError::Identifier("containers.instance"));
@@ -2473,6 +2491,13 @@ impl WorkerDesired {
                         }
                         if !valid_container_image_reference(&image.image) {
                             return Err(DesiredError::Identifier("containers.namedImages.image"));
+                        }
+                        if let Some(credential_ref) = &image.credential_ref {
+                            if !valid_identifier(credential_ref, 128) {
+                                return Err(DesiredError::Identifier(
+                                    "containers.namedImages.credentialRef",
+                                ));
+                            }
                         }
                     }
                 }
@@ -4950,6 +4975,72 @@ mod tests {
         assert_eq!(
             desired(&valid).unwrap().validate(),
             Err(DesiredError::Identifier("containers.maxInstances"))
+        );
+    }
+
+    #[test]
+    fn container_credential_refs_validate_and_roundtrip() {
+        let key64 = "a".repeat(64);
+        let image = format!("registry.example.com/vrt/app@sha256:{}", "c".repeat(64));
+        let mut valid = valid_payload();
+        valid["tenants"][0]["workers"][0]["durableObjectClasses"] =
+            json!([{"className":"Counter","uniqueKey":key64,"enableSql":true}]);
+        valid["tenants"][0]["workers"][0]["containers"] = json!([
+            {
+                "className":"Counter",
+                "schedulingPolicy":"default",
+                "imageName":image,
+                "imageCredentialRef":"platform-runtime-images"
+            },
+            {
+                "className":"Counter2",
+                "schedulingPolicy":"durable_object",
+                "namedImages":[{"name":"img","image":image,"credentialRef":"platform-runtime-images"}]
+            }
+        ]);
+        // Credential refs are scoped per image; a durable-object row must not
+        // carry the default-image-only container-level key.
+        valid["tenants"][0]["workers"][0]["durableObjectClasses"] = json!([
+            {"className":"Counter","uniqueKey":"a".repeat(64),"enableSql":true},
+            {"className":"Counter2","uniqueKey":"b".repeat(64),"enableSql":true}
+        ]);
+        let parsed = desired(&valid).unwrap();
+        assert!(parsed.validate().is_ok());
+        let roundtrip = serde_json::to_value(&parsed).unwrap();
+        assert_eq!(
+            roundtrip["tenants"][0]["workers"][0]["containers"][0]["imageCredentialRef"],
+            json!("platform-runtime-images")
+        );
+        assert_eq!(
+            roundtrip["tenants"][0]["workers"][0]["containers"][1]["namedImages"][0]
+                ["credentialRef"],
+            json!("platform-runtime-images")
+        );
+
+        valid["tenants"][0]["workers"][0]["containers"][0]["imageCredentialRef"] = json!("bad ref");
+        assert_eq!(
+            desired(&valid).unwrap().validate(),
+            Err(DesiredError::Identifier("containers.imageCredentialRef"))
+        );
+        valid["tenants"][0]["workers"][0]["containers"][0]["imageCredentialRef"] =
+            json!("platform-runtime-images");
+        valid["tenants"][0]["workers"][0]["containers"][1]["imageCredentialRef"] =
+            json!("platform-runtime-images");
+        assert_eq!(
+            desired(&valid).unwrap().validate(),
+            Err(DesiredError::Identifier("containers.imageCredentialRef"))
+        );
+        valid["tenants"][0]["workers"][0]["containers"][1]
+            .as_object_mut()
+            .unwrap()
+            .remove("imageCredentialRef");
+        valid["tenants"][0]["workers"][0]["containers"][1]["namedImages"][0]["credentialRef"] =
+            json!("bad ref");
+        assert_eq!(
+            desired(&valid).unwrap().validate(),
+            Err(DesiredError::Identifier(
+                "containers.namedImages.credentialRef"
+            ))
         );
     }
 

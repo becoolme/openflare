@@ -523,6 +523,7 @@ mod tests {
                 instance: None,
                 max_instances: None,
                 image_name: Some(format!("registry.example/app@{}", digest('a'))),
+                image_credential_ref: None,
                 named_images: vec![],
             },
             ContainerDesired {
@@ -531,9 +532,11 @@ mod tests {
                 instance: None,
                 max_instances: None,
                 image_name: None,
+                image_credential_ref: None,
                 named_images: vec![ContainerNamedImageDesired {
                     name: "img".into(),
                     image: format!("registry.example/app@{}", digest('b')),
+                    credential_ref: None,
                 }],
             },
         ]);
@@ -552,6 +555,7 @@ mod tests {
                 instance: None,
                 max_instances: None,
                 image_name: Some(format!("registry-one.example/app@{}", digest('a'))),
+                image_credential_ref: None,
                 named_images: vec![],
             },
             ContainerDesired {
@@ -560,9 +564,11 @@ mod tests {
                 instance: None,
                 max_instances: None,
                 image_name: None,
+                image_credential_ref: None,
                 named_images: vec![ContainerNamedImageDesired {
                     name: "img".into(),
                     image: format!("registry-two.example/app@{}", digest('a')),
+                    credential_ref: None,
                 }],
             },
         ]);
@@ -590,6 +596,7 @@ mod tests {
             }),
             max_instances: Some(7),
             image_name: Some(format!("registry.example/app@{}", digest('a'))),
+                image_credential_ref: None,
             named_images: vec![],
         }]);
         assert_eq!(
@@ -654,6 +661,7 @@ mod tests {
             instance: None,
             max_instances: None,
             image_name: Some(format!("registry.example/app@{}", digest('a'))),
+                image_credential_ref: None,
             named_images: vec![],
         }]);
         provisioner.reconcile(&with_container).unwrap();
