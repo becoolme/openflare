@@ -1335,7 +1335,7 @@ fn opt_str_list<'a>(
 /// Same restrictive shape as snapshot-protocol `valid_email`: one `@`,
 /// non-empty local/domain, dotted domain, RFC size caps, limited
 /// ASCII. Normalize-time fail closed mirrors desired-state validation.
-fn valid_email(addr: &str) -> bool {
+pub(crate) fn valid_email(addr: &str) -> bool {
     let Some((local, domain)) = addr.split_once('@') else {
         return false;
     };
