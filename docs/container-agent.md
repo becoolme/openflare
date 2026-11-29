@@ -628,8 +628,9 @@ The enforced create policy is fail closed:
 
 - `Image` must be an immutable `sha256:<64 lowercase hex>` reference whose
   digest is in the configured exact-match allowlist;
-- `HostConfig.Runtime` is always rewritten to the configured runtime
-  (normally `runsc`);
+- `HostConfig.Runtime` is always rewritten to the configured runtime. `runsc`
+  is the only production runtime; `runc` starts only with an explicit
+  `--allow-runc-dev` acknowledgement, and every other runtime fails closed;
 - `Privileged`, host/shared namespace modes (`PidMode`, `UsernsMode`,
   `IpcMode`, `UTSMode`, `CgroupnsMode`), host network mode, tenant-controlled
   `CapAdd`, `SecurityOpt`, devices, host port bindings, and host path bind
@@ -971,7 +972,7 @@ three directories and digest-pinned interceptor image into `vrt-host.toml`; only
 the supervisor service mounts the real `/var/run/docker.sock`, while vrt-host
 and workerd see only derived per-tenant sockets. The overlay defaults to `runc`
 because local Docker Desktop/Orbstack lacks runsc; that is an explicit development
-exception, not the production isolation posture. Secret rotation remains the
+exception guarded by `--allow-runc-dev`, not the production isolation posture. Secret rotation remains the
 already implemented content-rekey mechanism: replacing a valid secret file causes
 the supervisor to restart that tenant agent. No independent control-plane
 rotation trigger exists yet.
@@ -984,6 +985,7 @@ declaration on a host without its data plane.
 
 ## Changelog
 
+- 2026-11-29: documented the explicit runsc/runc boundary: production accepts only runsc, runc requires `--allow-runc-dev`, other runtime names fail closed, and the standalone overlay carries the development acknowledgement explicitly rather than making runc an accidental default.
 - 2026-11-29: documented S3/shared placement lease projection: fs and S3-compatible backends now share the same read-only typed object-store watcher, truncation/malformed-record fail-closed behavior, endpoint/credential validation, CLI backend mutual exclusion, and a mock-S3 wire regression. Control-plane deployment projection and read-only bucket credentials remain operator/control-plane responsibilities.
 - 2026-11-29: documented the first clean standalone containers acceptance: digest-pinned nginx deployed through `of deploy`, workerd `startAndWaitForPort`/`getTcpPort(80).fetch` returned the nginx body through the per-tenant agent and egress sidecar, exactly one app+sidecar pair existed in the invocation-isolated session, and the preflight isolated variant was fixed to rewrite the container Docker endpoint without corrupting capnp. The deploy producer now also rejects compatibility configurations that would request the legacy host PID namespace; containers require `containers_pid_namespace` semantics (date `2026-04-01` or explicit enable, without the disable flag).
 - 2026-11-29: documented the standalone deploy-preflight container projection fix: the workerd load check now derives the same per-tenant agent socket/session and carries the digest-pinned interceptor image from `vrt-host.toml`, while partial container runtime wiring fails closed before publish.

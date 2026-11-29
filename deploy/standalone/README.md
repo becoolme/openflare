@@ -105,7 +105,8 @@ they are useful when debugging one same-source binary without rebuilding the
 whole image, but they are not the final acceptance posture.
 
 This is development wiring, not production isolation: the default container
-runtime is `runc` because Docker Desktop/Orbstack does not install `runsc`.
+runtime is `runc` because Docker Desktop/Orbstack does not install `runsc`;
+the overlay passes `--allow-runc-dev` as an explicit development acknowledgement.
 Set `VRT_CONTAINER_RUNTIME=runsc` only on a host where runsc is installed;
 production must use runsc or fail closed. On Linux set
 `VRT_DOCKER_SOCKET_GID` to the host docker socket group instead of the
