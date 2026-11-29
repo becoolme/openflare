@@ -33,6 +33,8 @@ test('control-plane CLI contract e2e is wired into local and CI gates', () => {
     'observability',
     'tailConsumers',
     'streamingTailConsumers',
+    'SERVICE',
+    'ASSETS',
     'hostnames',
     'rollback',
   ]) {

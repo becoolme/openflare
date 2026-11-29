@@ -19,7 +19,7 @@
 
 pub mod bundle;
 pub mod cachectl;
-mod canonical;
+pub mod canonical;
 pub mod capnp;
 pub mod check;
 pub mod compat_flags;
