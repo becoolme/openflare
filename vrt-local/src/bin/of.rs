@@ -3631,6 +3631,9 @@ async fn cmd_deploy_plane(
         if !assets.run_worker_first.is_empty() {
             body["assetsRunWorkerFirst"] = serde_json::json!(assets.run_worker_first);
         }
+        if let Some(base_path) = &assets.base_path {
+            body["assetsBasePath"] = serde_json::json!(base_path);
+        }
     }
     // deploy-source treats an absent `vars` key as "inherit current rows".
     // Use that safer behavior for a worker whose config declares no vars;

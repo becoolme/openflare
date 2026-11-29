@@ -536,6 +536,7 @@ pub struct PlaneAssetsConfig {
     pub binding: String,
     pub routing: Option<&'static str>,
     pub run_worker_first: Vec<String>,
+    pub base_path: Option<String>,
 }
 
 /// Translate the normalized top-level `[assets]` declaration into the plane's
@@ -598,17 +599,23 @@ pub fn plane_assets_config(
             _ => return Err(format!("assets.{key} is invalid")),
         }
     }
-    match object.get("basePath") {
-        None | Some(serde_json::Value::Null) => {}
-        Some(serde_json::Value::String(base)) if base == "/" => {}
-        _ => {
-            return Err("control-plane deploy does not support assets.basePath yet; refusing to change asset routing silently".into())
+    let base_path = match object.get("basePath") {
+        None | Some(serde_json::Value::Null) => None,
+        Some(serde_json::Value::String(base)) if base == "/" => None,
+        Some(serde_json::Value::String(base))
+            if snapshot_protocol::compute_desired::valid_base_path(base) =>
+        {
+            Some(base.clone())
         }
-    }
+        _ => return Err("assets.basePath is not a canonical plane base path".into()),
+    };
     let assets_first = object
         .get("assetsFirst")
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
+    if base_path.is_some() && !assets_first {
+        return Err("assets.basePath requires assetsFirst = true on control-plane deploy".into());
+    }
     let mut routing = assets_first.then_some("ASSETS_FIRST");
     let mut rules = Vec::new();
     match object.get("runWorkerFirst") {
@@ -639,6 +646,7 @@ pub fn plane_assets_config(
         binding: binding.to_string(),
         routing,
         run_worker_first: rules,
+        base_path,
     }))
 }
 
@@ -2712,13 +2720,28 @@ mod tests {
         let base = assets_value(serde_json::Value::Null, true);
         let mut base_path = base.clone();
         base_path["basePath"] = serde_json::json!("/blog/");
+        let mounted = plane_assets_config(Some(&base_path)).unwrap().unwrap();
+        assert_eq!(mounted.base_path.as_deref(), Some("/blog/"));
+        base_path["basePath"] = serde_json::json!("/blog");
         assert!(plane_assets_config(Some(&base_path))
             .unwrap_err()
             .contains("basePath"));
 
         let mut root_base = base.clone();
         root_base["basePath"] = serde_json::json!("/");
-        assert!(plane_assets_config(Some(&root_base)).is_ok());
+        assert_eq!(
+            plane_assets_config(Some(&root_base))
+                .unwrap()
+                .unwrap()
+                .base_path,
+            None
+        );
+
+        let mut legacy_base = assets_value(serde_json::Value::Null, false);
+        legacy_base["basePath"] = serde_json::json!("/blog/");
+        assert!(plane_assets_config(Some(&legacy_base))
+            .unwrap_err()
+            .contains("requires assetsFirst"));
 
         assert!(
             plane_assets_config(Some(&assets_value(serde_json::json!(true), false)))
