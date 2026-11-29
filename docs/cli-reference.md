@@ -70,9 +70,11 @@ of do-migrate  --root <dir> --worker <name> --class <uniqueKey> --tenant <id> --
 of worker-id --root <dir> <name|workerId>      (print workerId, one line)
 of do-key    --root <dir> <name|workerId> <className>  (print class uniqueKey)
 of workflows --root <dir> <name|workerId>      (print declared workflows JSON)
+of workflows list|upsert|delete [args] [--profile <name>]            (control plane)
 of wfop --root <dir> --worker <name|id> --workflow <name> --op <create|get|action|delete|sendEvent>
          [--instance <id>] [--action <pause|resume|restart|terminate>]
          [--params <json>] [--event-type <t>] [--payload <json>] [--tenant <id>]
+of wfop [--profile <p>] --worker <name> --workflow <name> --op <create|get|action|delete|sendEvent>  (control plane)
 ```
 
 
@@ -185,6 +187,17 @@ server-minted plane indexes and fail closed on missing or immutable-spec
 mismatches. `of vectorize list|create|delete` manages those indexes; delete
 waits for the plane's `STORAGE_PURGE` cell operation. See
 [Vectorize](bindings/vectorize.md#control-plane-deploy-and-index-management).
+
+Control-plane Workflows declarations are mutable plane rows rather than
+entries in the deploy-source version body. Deploy validates and idempotently
+upserts the `[[workflows]]` entries present in config after ensuring the
+worker and before submitting the version; it never deletes rows absent from
+config. Deletion is explicit through `of workflows delete`, and repeated
+deploys are the recovery path after a partial upsert failure. `of workflows
+list|upsert|delete` manages declarations. `of wfop` submits instance
+operations through the plane and waits for the terminal cell-op result; a
+timeout means the operation outcome is unknown, not failure or success.
+See [Workflows](bindings/workflows.md#control-plane-deploy-and-operations).
 
 Control-plane Flagship deploys translate `[[flagship]]` bindings and upsert
 apps explicitly present in `flagship.json` into the plane app store. Bound

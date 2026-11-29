@@ -2560,6 +2560,33 @@ pub fn summarize(g: &Gathered, overrides: &DeployOverrides) -> Result<DeploySumm
     })
 }
 
+/// Validate that concatenated ES module sources export `class_name` as a
+/// lexical `WorkflowEntrypoint` subclass. This is the narrow control-plane
+/// deploy wrapper around the same scanner used by standalone assembly; it
+/// intentionally exposes no resolver or bundle internals.
+pub fn validate_workflow_entrypoint_class(
+    concatenated_esm_sources: &str,
+    class_name: &str,
+) -> Result<(), &'static str> {
+    match crate::wf_scan::workflow_class_problems(
+        concatenated_esm_sources,
+        std::slice::from_ref(&class_name.to_string()),
+    )
+    .first()
+    {
+        Some(crate::wf_scan::WfClassProblem::NotExported(_)) => {
+            Err("workflow class not exported by bundle")
+        }
+        Some(crate::wf_scan::WfClassProblem::NotAClass(_)) => {
+            Err("workflow class_name export is not a class")
+        }
+        Some(crate::wf_scan::WfClassProblem::NotEntrypoint(_)) => {
+            Err("workflow class does not extend WorkflowEntrypoint")
+        }
+        None => Ok(()),
+    }
+}
+
 /// Remote-upload wire body (`of deploy --url`): the client
 /// materializes meta + module bytes + `[assets]` content locally and
 /// the server re-validates everything through [`assemble`]. Secret
