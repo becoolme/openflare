@@ -1191,6 +1191,14 @@ pub struct RenderConfig {
     /// constant; tenants can never supply or widen it.
     #[serde(default)]
     pub container_egress_interceptor_image: Option<String>,
+    /// Directory containing `vrt-container-tenant/v1` descriptors consumed
+    /// by `vrt-container-agent-supervisor`. Facade-manifest platform mode only.
+    #[serde(default)]
+    pub container_agent_descriptor_dir: Option<PathBuf>,
+    /// Directory containing per-tenant activity HMAC secrets. The host writes
+    /// and the agent supervisor reads the same owner-only files.
+    #[serde(default)]
+    pub container_agent_secret_dir: Option<PathBuf>,
     /// Per-worker quotas: render the workerd `limits` block for quotas a
     /// Per-worker quotas: render the workerd `limits` block for quotas a
     /// worker declares (capnp mode only). The pinned workerd
@@ -2458,6 +2466,52 @@ impl HostConfig {
                             }
                         }
                     }
+                    if let Some(image) = &self.render.container_egress_interceptor_image {
+                        if !vrt_config::valid_digest_image_reference(image) {
+                            return Err(ConfigError::Parse(
+                                "containerEgressInterceptorImage digest",
+                            ));
+                        }
+                    }
+                    let descriptor_dir = self.render.container_agent_descriptor_dir.as_ref();
+                    let secret_dir = self.render.container_agent_secret_dir.as_ref();
+                    match (descriptor_dir, secret_dir) {
+                        (Some(d), Some(s)) => {
+                            let socket_dir = self.render.container_agent_dir.as_ref().ok_or(
+                                ConfigError::Parse(
+                                    "container agent provisioning requires containerAgentDir",
+                                ),
+                            )?;
+                            if !socket_dir.is_absolute() {
+                                return Err(ConfigError::InsecureDir("containerAgentDir"));
+                            }
+                            if !d.is_absolute() {
+                                return Err(ConfigError::InsecureDir(
+                                    "containerAgentDescriptorDir",
+                                ));
+                            }
+                            if !s.is_absolute() {
+                                return Err(ConfigError::InsecureDir("containerAgentSecretDir"));
+                            }
+                            if d == s || d == socket_dir || s == socket_dir {
+                                return Err(ConfigError::Parse(
+                                    "container agent directory conflict",
+                                ));
+                            }
+                        }
+                        (None, None) => {
+                            if self.render.container_agent_dir.is_some() {
+                                return Err(ConfigError::Parse(
+                                    "containerAgentDir requires containerAgentDescriptorDir+containerAgentSecretDir",
+                                ));
+                            }
+                        }
+                        _ => {
+                            return Err(ConfigError::Parse(
+                                "containerAgentDescriptorDir+containerAgentSecretDir",
+                            ));
+                        }
+                    }
                     if self
                         .render
                         .system_compat_date
@@ -2491,6 +2545,14 @@ impl HostConfig {
                     if self.render.binding_backend_dir.is_some() {
                         return Err(ConfigError::Parse(
                             "bindingBackendDir requires facadeManifest mode",
+                        ));
+                    }
+                    if self.render.container_agent_dir.is_some()
+                        || self.render.container_agent_descriptor_dir.is_some()
+                        || self.render.container_agent_secret_dir.is_some()
+                    {
+                        return Err(ConfigError::Parse(
+                            "container agent platform wiring requires facadeManifest mode",
                         ));
                     }
                 }

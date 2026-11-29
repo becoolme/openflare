@@ -675,8 +675,41 @@ async fn run_async(
         }
         status.write().unwrap().egress_trust_store_ok = ts.ok();
     }
+    // Keep a retired tenant's agent available for the same worst-case
+    // workerd drain budget used at host shutdown. Container cleanup inside
+    // workerd otherwise loses its Docker API path before it can delete the
+    // app/sidecar pair.
+    let container_deprovision_grace = Duration::from_millis(config.supervisor.drain_timeout_ms)
+        + Duration::from_millis(config.supervisor.wait_until_grace_ms)
+        + Duration::from_millis(config.supervisor.kill_grace_ms)
+        + Duration::from_secs(5);
+    let container_provisioner = match (
+        &config.render.container_agent_descriptor_dir,
+        &config.render.container_agent_secret_dir,
+    ) {
+        (Some(descriptors), Some(secrets)) => {
+            let provisioner = vrt_host::container_provision::ContainerProvisioner::new(
+                descriptors.clone(),
+                secrets.clone(),
+            )
+            .with_deprovision_grace(container_deprovision_grace);
+            let provisioner = match &config.render.container_egress_interceptor_image {
+                Some(image) => match provisioner.with_platform_image(image) {
+                    Ok(provisioner) => provisioner,
+                    Err(error) => {
+                        tracing::error!(error = %error, "invalid container egress interceptor image");
+                        return Err(ExitCode::from(2));
+                    }
+                },
+                None => provisioner,
+            };
+            Some(provisioner)
+        }
+        _ => None,
+    };
     let ctx = ConvergeCtx {
         assignment_file: config.desired.assignment_file.as_deref(),
+        container_provisioner,
         pod_id: config.desired.pod_id.as_deref(),
         status: status.clone(),
         // PREVIEW: host-owned suffix; never from the snapshot. Absent
@@ -852,6 +885,7 @@ async fn run_async(
 /// convergence (fail closed, old generations keep serving).
 struct ConvergeCtx<'a> {
     assignment_file: Option<&'a std::path::Path>,
+    container_provisioner: Option<vrt_host::container_provision::ContainerProvisioner>,
     pod_id: Option<&'a str>,
     status: vrt_host::status::HostStatus,
     /// `[preview] domain` (normalized). `None` = preview serving off:
@@ -919,6 +953,18 @@ fn converge_once(
                 let mut st = ctx.status.write().unwrap_or_else(|e| e.into_inner());
                 st.blocked_reason = Some(b);
                 return; // fail closed — previous generation keeps serving
+            }
+            // Container agents are part of the tenant data plane. Reconcile
+            // their signed digest authority before adopting the snapshot; an
+            // error keeps the previous generation instead of rendering a
+            // worker whose containers would start without enforcement.
+            if let Some(provisioner) = &ctx.container_provisioner {
+                if let Err(error) = provisioner.reconcile(&effective) {
+                    tracing::warn!(error = %error, "container agent provisioning failed");
+                    let mut st = ctx.status.write().unwrap_or_else(|e| e.into_inner());
+                    st.blocked_reason = Some("container-provisioning-failed".to_string());
+                    return;
+                }
             }
             // Converge BEFORE publishing the adopted revision: per-tenant
             // expected digests are updated synchronously inside converge,
