@@ -15,6 +15,32 @@ pub struct ImageResourceCeiling {
     pub memory_bytes: u64,
 }
 
+/// Signed per-application concurrency quota. `unique_key` is implicit in the
+/// enclosing map key; the image digest links the quota to the default-policy
+/// image so malformed Docker names cannot bypass admission for a governed image.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ContainerInstanceQuota {
+    pub max_instances: u32,
+    pub image_digest: String,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct ContainerQuotaLocks {
+    locks: std::sync::Arc<
+        std::sync::Mutex<std::collections::HashMap<String, std::sync::Arc<tokio::sync::Mutex<()>>>>,
+    >,
+}
+
+impl ContainerQuotaLocks {
+    pub fn lock_for(&self, key: &str) -> std::sync::Arc<tokio::sync::Mutex<()>> {
+        let mut locks = self.locks.lock().unwrap_or_else(|error| error.into_inner());
+        locks
+            .entry(key.to_string())
+            .or_insert_with(|| std::sync::Arc::new(tokio::sync::Mutex::new(())))
+            .clone()
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct PolicyConfig {
     /// Runtime forced into every created container, normally `runsc`.
@@ -36,6 +62,13 @@ pub struct PolicyConfig {
     /// therefore remain distinct even though both are admitted at the Docker
     /// create boundary.
     pub platform_sidecar_image_digests: BTreeSet<String>,
+    /// Default-policy application concurrency quotas keyed by server-minted
+    /// DO uniqueKey. Empty means no signed quota enforcement is provisioned.
+    pub container_instance_quotas: BTreeMap<String, ContainerInstanceQuota>,
+    /// Process-local admission serializers for `container_instance_quotas`.
+    pub container_quota_locks: ContainerQuotaLocks,
+    /// Workerd session used to recognize `workerd-<session>-<uniqueKey>-<actorId>`.
+    pub container_quota_session_id: Option<String>,
     /// Agent-owned bridge network into which the platform sidecar is rewritten.
     /// workerd still asks for the default bridge; this value must be derived
     /// from the workerd session by the supervisor and is never tenant input.
@@ -56,6 +89,9 @@ impl PolicyConfig {
             memory_bytes,
             max_create_body_bytes: 1024 * 1024,
             image_resource_ceilings: BTreeMap::new(),
+            container_instance_quotas: BTreeMap::new(),
+            container_quota_locks: ContainerQuotaLocks::default(),
+            container_quota_session_id: None,
             platform_sidecar_image_digests: BTreeSet::new(),
             tenant_network: None,
         }
@@ -80,6 +116,16 @@ impl PolicyConfig {
         ceilings: BTreeMap<String, ImageResourceCeiling>,
     ) -> Self {
         self.image_resource_ceilings = ceilings;
+        self
+    }
+
+    pub fn with_container_instance_quotas(
+        mut self,
+        quotas: BTreeMap<String, ContainerInstanceQuota>,
+        session_id: String,
+    ) -> Self {
+        self.container_instance_quotas = quotas;
+        self.container_quota_session_id = Some(session_id);
         self
     }
 
@@ -123,6 +169,42 @@ impl PolicyConfig {
             if !self.allowed_image_digests.contains(digest) {
                 return Err(PolicyError::invalid_config(
                     "image resource ceiling keys must be in the create allowlist",
+                ));
+            }
+        }
+        if self.container_instance_quotas.len() > 1024 {
+            return Err(PolicyError::invalid_config(
+                "too many container instance quotas",
+            ));
+        }
+        if !self.container_instance_quotas.is_empty()
+            && self
+                .container_quota_session_id
+                .as_deref()
+                .is_none_or(|session| session.is_empty() || session.len() > 128)
+        {
+            return Err(PolicyError::invalid_config(
+                "container quotas require a bounded workerd session id",
+            ));
+        }
+        for (unique_key, quota) in &self.container_instance_quotas {
+            if unique_key.len() != 64
+                || !unique_key
+                    .bytes()
+                    .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
+            {
+                return Err(PolicyError::invalid_config(
+                    "container quota keys must be 64 lowercase hex uniqueKeys",
+                ));
+            }
+            if quota.max_instances > 1024 || !valid_sha256_digest(&quota.image_digest) {
+                return Err(PolicyError::invalid_config(
+                    "container quota values outside platform bounds",
+                ));
+            }
+            if !self.allowed_image_digests.contains(&quota.image_digest) {
+                return Err(PolicyError::invalid_config(
+                    "container quota image digests must be in the create allowlist",
                 ));
             }
         }
@@ -174,6 +256,50 @@ impl PolicyError {
             invalid_config: true,
         }
     }
+}
+
+/// Extract the sha256 digest from a create body's image reference. The body is
+/// already bounded by the caller; malformed input simply yields no identity.
+pub fn create_body_image_digest(body: &[u8]) -> Option<String> {
+    let value: serde_json::Value = serde_json::from_slice(body).ok()?;
+    let image = value.as_object()?.get("Image")?.as_str()?;
+    let digest = image.rsplit_once('@')?.1;
+    valid_sha256_digest(digest).then(|| digest.to_string())
+}
+
+/// Return the quota key encoded by an exact workerd app container name.
+/// Sidecars (`-proxy`) are platform infrastructure and never count as app
+/// instances. The actor id must be exactly 64 lowercase hex chars.
+pub fn quota_key_for_container_name<'a>(
+    name: &str,
+    session_id: &str,
+    quotas: &'a BTreeMap<String, ContainerInstanceQuota>,
+) -> Option<&'a str> {
+    if name.ends_with("-proxy") {
+        return None;
+    }
+    let prefix = format!("workerd-{session_id}-");
+    let rest = name.strip_prefix(&prefix)?;
+    if rest.len() != 64 + 1 + 64 {
+        return None;
+    }
+    let (key, actor) = rest.split_at(64);
+    let actor = actor.strip_prefix('-')?;
+    if actor.len() != 64
+        || !actor
+            .bytes()
+            .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
+    {
+        return None;
+    }
+    quotas.get_key_value(key).map(|(key, _)| key.as_str())
+}
+
+/// Conservative CF-style "concurrent instance" states. `created` counts even
+/// before start because Docker create is the admission boundary; `exited`,
+/// `dead`, and `removing` do not count as running capacity.
+pub fn container_state_counts_toward_quota(state: &str) -> bool {
+    matches!(state, "created" | "running" | "restarting" | "paused")
 }
 
 /// Enforce the M1.3 create policy. `name` is the Docker `name` query parameter,
@@ -715,5 +841,53 @@ mod tests {
         );
         let error = enforce_create_policy(&sidecar, Some("app-proxy"), &policy()).unwrap_err();
         assert!(error.reason.contains("host port bindings"));
+    }
+}
+
+#[cfg(test)]
+mod quota_identity_tests {
+    use super::*;
+    use std::collections::BTreeMap;
+
+    #[test]
+    fn workerd_container_name_maps_exact_unique_key_and_actor_shape() {
+        let key = "a".repeat(64);
+        let actor = "b".repeat(64);
+        let quotas = BTreeMap::from([(
+            key.clone(),
+            ContainerInstanceQuota {
+                max_instances: 1,
+                image_digest: format!("sha256:{}", "c".repeat(64)),
+            },
+        )]);
+        let name = format!("workerd-vrt-session-{key}-{actor}");
+        assert_eq!(
+            quota_key_for_container_name(&name, "vrt-session", &quotas),
+            Some(key.as_str())
+        );
+        assert_eq!(
+            quota_key_for_container_name(&format!("{name}-proxy"), "vrt-session", &quotas),
+            None
+        );
+        assert_eq!(quota_key_for_container_name(&name, "other", &quotas), None);
+        assert_eq!(
+            quota_key_for_container_name(
+                &format!("workerd-vrt-session-{key}-nothex"),
+                "vrt-session",
+                &quotas
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn only_admission_states_count_toward_quota() {
+        assert!(container_state_counts_toward_quota("created"));
+        assert!(container_state_counts_toward_quota("running"));
+        assert!(container_state_counts_toward_quota("restarting"));
+        assert!(container_state_counts_toward_quota("paused"));
+        assert!(!container_state_counts_toward_quota("exited"));
+        assert!(!container_state_counts_toward_quota("dead"));
+        assert!(!container_state_counts_toward_quota("removing"));
     }
 }

@@ -1073,6 +1073,10 @@ pub struct ContainerDesired {
     /// representable/enforced by the Docker backend.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub instance: Option<ContainerInstanceDesired>,
+    /// Default-policy application concurrency ceiling. Absent means the CF
+    /// default (20); durable-object scheduling forbids the field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_instances: Option<u32>,
     /// Default-policy immutable image reference (`...@sha256:<64 hex>`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub image_name: Option<String>,
@@ -2439,6 +2443,9 @@ impl WorkerDesired {
                             return Err(DesiredError::Identifier("containers.instance"));
                         }
                     }
+                    if container.max_instances.is_some_and(|max| max > 1024) {
+                        return Err(DesiredError::Identifier("containers.maxInstances"));
+                    }
                 }
                 ContainerSchedulingPolicy::DurableObject => {
                     if container.image_name.is_some() {
@@ -2446,6 +2453,9 @@ impl WorkerDesired {
                     }
                     if container.instance.is_some() {
                         return Err(DesiredError::Identifier("containers.instance"));
+                    }
+                    if container.max_instances.is_some() {
+                        return Err(DesiredError::Identifier("containers.maxInstances"));
                     }
                     if container.named_images.len() > MAX_CONTAINER_NAMED_IMAGES {
                         return Err(DesiredError::Capacity("containers.namedImages"));
@@ -4918,6 +4928,29 @@ mod tests {
             "privileges":{"capabilities":["SYS_ADMIN"]}
         }]);
         assert!(desired(&raw).is_err());
+
+        let mut valid = valid_payload();
+        valid["tenants"][0]["workers"][0]["durableObjectClasses"] =
+            json!([{"className":"Counter","uniqueKey":"a".repeat(64),"enableSql":true}]);
+        valid["tenants"][0]["workers"][0]["containers"] = json!([{
+            "className":"Counter","schedulingPolicy":"default",
+            "imageName":format!("registry.example.com/vrt/app@sha256:{}","c".repeat(64)),
+            "maxInstances":0
+        }]);
+        assert!(desired(&valid).unwrap().validate().is_ok());
+        valid["tenants"][0]["workers"][0]["containers"][0]["maxInstances"] = json!(1025);
+        assert_eq!(
+            desired(&valid).unwrap().validate(),
+            Err(DesiredError::Identifier("containers.maxInstances"))
+        );
+        valid["tenants"][0]["workers"][0]["containers"][0]["maxInstances"] = json!(20);
+        valid["tenants"][0]["workers"][0]["containers"][0]["imageName"] = json!(null);
+        valid["tenants"][0]["workers"][0]["containers"][0]["schedulingPolicy"] =
+            json!("durable_object");
+        assert_eq!(
+            desired(&valid).unwrap().validate(),
+            Err(DesiredError::Identifier("containers.maxInstances"))
+        );
     }
 
     #[test]

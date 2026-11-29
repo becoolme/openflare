@@ -2685,9 +2685,9 @@ pub fn normalize_wrangler_config(cfg: &Value, file: &str) -> Result<Value, Proje
                             | "scheduling_policy"
                             | "image"
                             | "instance_type"
+                            | "max_instances"
                             | "images" => {}
                             "name"
-                            | "max_instances"
                             | "image_build_context"
                             | "image_vars"
                             | "rollout"
@@ -2722,6 +2722,18 @@ pub fn normalize_wrangler_config(cfg: &Value, file: &str) -> Result<Value, Proje
                     }
                     if let Some(image) = opt_str(e.get("image"), &format!("{field}.image"))? {
                         c.insert("image".into(), Value::from(image));
+                    }
+                    if let Some(max_instances) = e.get("max_instances") {
+                        let max = max_instances
+                            .as_u64()
+                            .filter(|value| *value <= 1024)
+                            .ok_or_else(|| {
+                                invalid(
+                                    &format!("{field}.max_instances"),
+                                    "must be an integer in 0..=1024",
+                                )
+                            })?;
+                        c.insert("maxInstances".into(), Value::from(max));
                     }
                     if let Some(instance_type) = e.get("instance_type") {
                         let instance_field = format!("{field}.instance_type");
@@ -4394,10 +4406,27 @@ mod tests {
     }
 
     #[test]
+    fn container_max_instances_normalizes_within_platform_bounds() {
+        let mut cfg = serde_json::json!({
+            "name": "w",
+            "main": "index.mjs",
+            "compatibility_date": "2025-01-01",
+            "containers": [{
+                "class_name": "Counter",
+                "image": "registry.example/nginx@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+            }]
+        });
+        cfg["containers"][0]["max_instances"] = serde_json::json!(0);
+        let out = normalize_wrangler_config(&cfg, "wrangler.toml").unwrap();
+        assert_eq!(out["containers"][0]["maxInstances"], serde_json::json!(0));
+        cfg["containers"][0]["max_instances"] = serde_json::json!(1025);
+        assert!(normalize_wrangler_config(&cfg, "wrangler.toml").is_err());
+    }
+
+    #[test]
     fn container_build_and_unsupported_fields_fail_closed() {
         for extra in [
             serde_json::json!({"image_build_context": "."}),
-            serde_json::json!({"max_instances": 2}),
             serde_json::json!({"name": "app"}),
         ] {
             let mut container = serde_json::json!({

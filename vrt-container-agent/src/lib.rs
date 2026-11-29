@@ -56,7 +56,7 @@ pub use firewall::{network_interface_name, HostFirewall};
 pub use lease::{
     build_lease_watcher, LeaseStoreArgs, LeaseStoreConfig, LeaseWatchConfig, S3LeaseConfig,
 };
-pub use policy::{ImageResourceCeiling, PolicyConfig, PolicyError};
+pub use policy::{ContainerInstanceQuota, ImageResourceCeiling, PolicyConfig, PolicyError};
 pub use reaper::{ActivityTracker, OwnershipTracker, ReaperConfig, ReaperControlConfig};
 
 /// Runtime configuration for the transparent proxy.
@@ -460,7 +460,15 @@ async fn proxy_connection_with_policy_and_ownership(
         }
     };
     if let Some(policy) = policy {
-        policy_transport::proxy_with_policy(client, upstream, policy, &ownership).await
+        policy_transport::proxy_with_policy(
+            client,
+            upstream,
+            policy,
+            &ownership,
+            upstream_path.to_path_buf(),
+            connect_timeout,
+        )
+        .await
     } else {
         copy_bidirectional(&mut client, &mut upstream).await
     }

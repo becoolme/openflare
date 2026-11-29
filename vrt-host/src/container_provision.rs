@@ -18,7 +18,7 @@ use snapshot_protocol::compute_desired::{
     ComputeDesired, ContainerInstanceDesired, ContainerSchedulingPolicy,
 };
 
-pub const CONTAINER_TENANT_DESCRIPTOR_SCHEMA: &str = "vrt-container-tenant/v2";
+pub const CONTAINER_TENANT_DESCRIPTOR_SCHEMA: &str = "vrt-container-tenant/v3";
 
 #[derive(Clone, Debug)]
 pub struct ContainerProvisioner {
@@ -86,6 +86,7 @@ impl ContainerProvisioner {
         vrt_securefs::ensure_secure_dir(&self.secret_dir)?;
         let tenants = container_tenant_digests(desired).map_err(io::Error::other)?;
         let tenant_resources = container_tenant_resources(desired).map_err(io::Error::other)?;
+        let tenant_quotas = container_tenant_quotas(desired).map_err(io::Error::other)?;
 
         let lease_holder_path = self.descriptor_dir.join("lease-holder");
         if let Some(holder) = &self.lease_holder {
@@ -106,11 +107,13 @@ impl ContainerProvisioner {
             wanted_secret_names.insert(encoded.clone());
             self.ensure_secret(&encoded)?;
             let resources = tenant_resources.get(tenant).cloned().unwrap_or_default();
+            let quotas = tenant_quotas.get(tenant).cloned().unwrap_or_default();
             let body = json!({
                 "schema": CONTAINER_TENANT_DESCRIPTOR_SCHEMA,
                 "tenantId": tenant,
                 "imageDigests": digests,
                 "imageResources": resources,
+                "containerQuotas": quotas,
                 // workerd opens an automatic long-lived monitor wait after
                 // every start/adoption. The agent uses that exact connection
                 // as lifecycle ownership evidence, so the backstop can be
@@ -356,12 +359,65 @@ pub fn container_tenant_resources(
     Ok(out)
 }
 
+/// Tenant -> server-minted DO uniqueKey -> default-policy application quota.
+/// `uniqueKey` is the enforcement identity because className is user controlled
+/// and not stable across workers. The image digest is carried so the agent can
+/// distinguish quota-governed default images from durable-object named images
+/// before trusting any Docker name shape.
+pub fn container_tenant_quotas(
+    desired: &ComputeDesired,
+) -> Result<BTreeMap<String, BTreeMap<String, serde_json::Value>>, String> {
+    let mut out: BTreeMap<String, BTreeMap<String, serde_json::Value>> = BTreeMap::new();
+    for tenant in &desired.tenants {
+        for worker in &tenant.workers {
+            for container in &worker.containers {
+                if container.scheduling_policy != ContainerSchedulingPolicy::Default {
+                    continue;
+                }
+                let class = worker
+                    .durable_object_classes
+                    .iter()
+                    .find(|class| class.class_name == container.class_name)
+                    .ok_or_else(|| "default container missing same-worker DO class".to_string())?;
+                let image = container
+                    .image_name
+                    .as_deref()
+                    .ok_or_else(|| "default container missing imageName".to_string())?;
+                if !vrt_config::valid_digest_image_reference(image) {
+                    return Err("signed container image reference failed digest validation".into());
+                }
+                let digest = image
+                    .rsplit_once('@')
+                    .map(|(_, digest)| digest.to_string())
+                    .ok_or_else(|| "signed container image reference missing digest".to_string())?;
+                let max_instances = container.max_instances.unwrap_or(20);
+                if max_instances > 1024 {
+                    return Err("signed container maxInstances outside platform bounds".into());
+                }
+                let entry = json!({
+                    "maxInstances": max_instances,
+                    "imageDigest": digest,
+                });
+                let quotas = out.entry(tenant.tenant_id.clone()).or_default();
+                if let Some(existing) = quotas.get(&class.unique_key) {
+                    if existing != &entry {
+                        return Err("conflicting quota projection for DO uniqueKey".into());
+                    }
+                } else {
+                    quotas.insert(class.unique_key.clone(), entry);
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use snapshot_protocol::compute_desired::{
-        ContainerDesired, ContainerInstanceDesired, ContainerNamedImageDesired, TenantDesired,
-        VersionDesired, WorkerDesired, WorkerQuotas,
+        ContainerDesired, ContainerInstanceDesired, ContainerNamedImageDesired, DoClassDesired,
+        TenantDesired, VersionDesired, WorkerDesired, WorkerQuotas,
     };
 
     fn digest(ch: char) -> String {
@@ -386,7 +442,20 @@ mod tests {
             routes: vec![],
             crons: vec![],
             queue_consumers: vec![],
-            durable_object_classes: vec![],
+            durable_object_classes: vec![
+                DoClassDesired {
+                    class_name: "A".into(),
+                    unique_key: "a".repeat(64),
+                    enable_sql: true,
+                    from_worker_id: None,
+                },
+                DoClassDesired {
+                    class_name: "B".into(),
+                    unique_key: "b".repeat(64),
+                    enable_sql: true,
+                    from_worker_id: None,
+                },
+            ],
             workflows: vec![],
             tail_consumers: vec![],
             streaming_tail_consumers: vec![],
@@ -417,6 +486,7 @@ mod tests {
                 class_name: "A".into(),
                 scheduling_policy: ContainerSchedulingPolicy::Default,
                 instance: None,
+                max_instances: None,
                 image_name: Some(format!("registry.example/app@{}", digest('a'))),
                 named_images: vec![],
             },
@@ -424,6 +494,7 @@ mod tests {
                 class_name: "B".into(),
                 scheduling_policy: ContainerSchedulingPolicy::DurableObject,
                 instance: None,
+                max_instances: None,
                 image_name: None,
                 named_images: vec![ContainerNamedImageDesired {
                     name: "img".into(),
@@ -454,6 +525,7 @@ mod tests {
                 memory_mib: 4_096,
                 disk_mb: 8_000,
             }),
+            max_instances: Some(7),
             image_name: Some(format!("registry.example/app@{}", digest('a'))),
             named_images: vec![],
         }]);
@@ -486,6 +558,10 @@ mod tests {
             serde_json::json!({"vcpuMicros": 500000, "memoryMib": 4096, "diskMb": 8000})
         );
         assert!(descriptor["imageResources"].get(digest('f')).is_none());
+        assert_eq!(
+            descriptor["containerQuotas"]["a".repeat(64)],
+            serde_json::json!({"maxInstances": 7, "imageDigest": digest('a')})
+        );
         let secret = std::fs::read(&secret_path).unwrap();
         assert_eq!(secret.len(), 64);
         assert!(secret.iter().all(|b| b.is_ascii_hexdigit()));
@@ -505,6 +581,7 @@ mod tests {
             class_name: "A".into(),
             scheduling_policy: ContainerSchedulingPolicy::Default,
             instance: None,
+            max_instances: None,
             image_name: Some(format!("registry.example/app@{}", digest('a'))),
             named_images: vec![],
         }]);

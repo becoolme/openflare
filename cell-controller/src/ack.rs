@@ -223,6 +223,9 @@ pub struct AckCapabilities {
     /// per-tenant agent path. Omitted while false for rolling upgrades.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub container_instance_types: bool,
+    /// M5: default-policy maxInstances admission is enforced by tenant agents.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub container_max_instances: bool,
     /// `observability` per-worker settings (CF `[observability]`) —
     /// collection gates + head sampling applied by the rendered
     /// `vrt-tail` collector. A pre-observability cell rejects the

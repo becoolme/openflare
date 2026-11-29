@@ -827,9 +827,9 @@ overlay continues to use the fs backend.
 `compute.desired` now carries version-scoped `workers[].containers` only as
 runtime-ready typed data: one entry per SQLite Durable Object class, an explicit
 `schedulingPolicy`, immutable digest-pinned image references, and — for the
-`default` scheduling policy — an explicit instance resource ceiling. Dockerfile
-paths, mutable tags, max-instance policy, rollout policy, and Docker privileges
-are not representable on this wire. Privileges are deliberately absent rather than
+`default` scheduling policy — explicit instance resource and `maxInstances`
+concurrency ceilings. Dockerfile paths, mutable tags, rollout policy, and Docker
+privileges are not representable on this wire. Privileges are deliberately absent rather than
 validated: the renderer emits the platform constant empty
 `privileges = (capabilities = [], devices = [], securityOpt = [])` into every
 container-enabled namespace, so tenant input can never widen Docker HostConfig.
@@ -847,11 +847,10 @@ for per-tenant descriptors and activity secrets (below), and standalone
 `of deploy`/`of check` parse wrangler/native `[[containers]]` into the same
 signed-wire shape. That deploy path is deliberately narrow: only same-worker
 SQLite Durable Object classes with a same-worker binding, immutable
-digest-pinned registry references, `default` image/static-instance
+digest-pinned registry references, `default` image/static-instance/max-instance
 declarations, and `durable_object` named-image declarations are accepted.
-Dockerfile sources, mutable tags, application names, max-instance policy,
-rollout/constraints/SSH, runtime-selected durable-object instances, and unknown
-fields fail closed. vrt-host still does
+Dockerfile sources, mutable tags, application names, rollout/constraints/SSH,
+runtime-selected durable-object instances, and unknown fields fail closed. vrt-host still does
 not spawn the supervisor itself, truthful activity reporting is still pending,
 and the image build/pinning supply chain is a later M2/M4 item, so this is a
 deploy-producer slice rather than a completed end-to-end containers feature.
@@ -994,6 +993,17 @@ control-plane container deploys fail closed instead of rendering an inert
 declaration on a host without its data plane.
 
 ## Changelog
+- 2026-12-01: implement descriptor schema `vrt-container-tenant/v3` and local
+  default-policy `maxInstances` admission. vrt-host projects quotas by
+  server-minted DO `uniqueKey` plus governed image digest; the agent recognizes
+  exact `workerd-<session>-<uniqueKey>-<actorId>` app names, excludes `-proxy`
+  sidecars, counts only `created/running/restarting/paused`, and serializes
+  same-key admission across the Docker create response head. Docker list failure
+  or malformed governed identity fails closed. The pinned workerd client opens a
+  new Docker connection per API request, so first-request interception covers
+  create admission for the current data plane. This is exact only within one
+  tenant agent/host; cross-host placement is an approximation domain, not a
+  global exact quota.
 - 2026-12-01: wired the runtime ACK sub-capability `containerInstanceTypes`.
   It is reported only under the same operator opt-in as `containers`, because
   the signed instance ceiling is meaningful only when the per-tenant agent
