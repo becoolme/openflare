@@ -29,6 +29,9 @@ const vectorizeIndexes = new Map()
 const vectorizeOps = new Map()
 const secretsStoreRows = new Map()
 const secretsStorePuts = []
+const workflowRows = new Map()
+const workflowPosts = []
+const workflowOps = new Map()
 const requests = []
 const secretPuts = []
 const deployBodies = []
@@ -331,7 +334,7 @@ const server = http.createServer((req, res) => {
     }
     if (parts[3] === 'local' && parts[4] === 'ops' && req.method === 'GET') {
       const opId = decodeURIComponent(parts[5] ?? '')
-      const op = kvOps.get(opId) ?? r2Ops.get(opId) ?? d1Ops.get(opId) ?? queueOps.get(opId) ?? vectorizeOps.get(opId)
+      const op = kvOps.get(opId) ?? r2Ops.get(opId) ?? d1Ops.get(opId) ?? queueOps.get(opId) ?? vectorizeOps.get(opId) ?? workflowOps.get(opId)
       if (!op) return json(res, 404, 'Op not found')
       return json(res, 200, { channel: 'cell', op })
     }
@@ -460,6 +463,67 @@ const server = http.createServer((req, res) => {
         w.activeVersionId = v.versionId
         return json(res, 200, { version: v, bundleDigest: 'e2e-digest', activated: true, revision: ++revision })
       }
+      if (tail[0] === 'workflows') {
+        const workerId = wid(w.team, w.name)
+        if (!tail[1] && req.method === 'GET') {
+          return json(res, 200, { workflows: [...workflowRows.values()].filter((x) => x.worker_id === workerId) })
+        }
+        if (!tail[1] && req.method === 'POST') {
+          if (b.scriptName) {
+            const target = workers.get(wid(w.team, b.scriptName))
+            if (!target?.activeVersionId) return json(res, 404, 'scriptName worker not found')
+          }
+          const key = `${workerId}:${b.name}`
+          const existing = workflowRows.get(key)
+          const row = {
+            workflow_id: existing?.workflow_id ?? `w${createHash('sha256').update(key).digest('hex').slice(0, 25)}`,
+            worker_id: workerId,
+            team_id: w.team,
+            cluster_id: 'local',
+            name: b.name,
+            class_name: b.className,
+            binding: b.binding ?? b.name,
+            unique_key: createHash('sha256').update(`${workerId}:workflow:${b.name}`).digest('hex'),
+            limits_steps: b.limitsSteps ?? null,
+            service_worker_id: b.scriptName && b.scriptName !== w.name ? wid(w.team, b.scriptName) : null,
+            success_retention_ms: null,
+            error_retention_ms: null,
+            concurrency_limit: null,
+          }
+          workflowRows.set(key, row)
+          workflowPosts.push({ workerId, body: b })
+          return json(res, 201, { workflow: row, revision: ++revision })
+        }
+        if (tail[1] && tail[2] === 'ops' && req.method === 'POST') {
+          const workflowName = decodeURIComponent(tail[1])
+          if (!workflowRows.has(`${workerId}:${workflowName}`)) return json(res, 404, 'Workflow not found')
+          const opId = `wf-op-${workflowOps.size + 1}`
+          const marker = b.instanceId ?? ''
+          const status = marker.includes('force-fail') ? 'FAILED' : marker.includes('force-pending') ? 'PENDING' : 'DONE'
+          workflowOps.set(opId, {
+            id: opId,
+            kind: b.kind,
+            payload: b,
+            status,
+            result: status === 'DONE' ? {
+              kind: b.kind,
+              workflow: workflowName,
+              instanceId: b.instanceId ?? null,
+              params: b.params ?? null,
+              action: b.action ?? null,
+              eventType: b.eventType ?? null,
+              payloadEcho: b.payload ?? null,
+            } : null,
+            error: status === 'FAILED' ? 'forced failure' : null,
+          })
+          return json(res, 202, { opId, channel: 'cell' })
+        }
+        if (tail[1] && req.method === 'DELETE') {
+          const key = `${workerId}:${decodeURIComponent(tail[1])}`
+          if (!workflowRows.delete(key)) return json(res, 404, 'Workflow not found')
+          return json(res, 200, { deleted: true, revision: ++revision })
+        }
+      }
       if (tail[0] === 'versions' && req.method === 'GET') return json(res, 200, { versions: w.versions })
       if (tail[0] === 'versions' && tail[2] === 'activate' && req.method === 'POST') { w.activeVersionId = decodeURIComponent(tail[1]); return json(res, 200, { workerId: wid(w.team, w.name), versionId: w.activeVersionId, activated: true, revision: ++revision }) }
       if (tail[0] === 'hostnames') {
@@ -534,6 +598,18 @@ try {
     writeFileSync(join(tmp, target, 'main.js'), 'export default {}\n')
     writeFileSync(join(tmp, target, 'vrt.toml'), `name="${target}"\nmainModule="main.js"\ncompatibilityDate="2024-09-25"\n`)
   }
+  mkdirSync(join(tmp, 'wf'))
+  writeFileSync(join(tmp, 'wf', 'main.js'), 'import { WorkflowEntrypoint } from "cloudflare:workers";\nexport class OrderFlow extends WorkflowEntrypoint { async run() {} }\nexport default { async fetch() { return new Response("ok") } }\n')
+  writeFileSync(join(tmp, 'wf', 'vrt.toml'), 'name="wf-worker"\nmainModule="main.js"\ncompatibilityDate="2024-09-25"\n\n[[workflows]]\nname="order-flow"\nbinding="WF"\nclassName="OrderFlow"\nlimitsSteps=10\n')
+  mkdirSync(join(tmp, 'wf-bad'))
+  writeFileSync(join(tmp, 'wf-bad', 'main.js'), 'export class OrderFlow { async run() {} }\nexport default {}\n')
+  writeFileSync(join(tmp, 'wf-bad', 'vrt.toml'), 'name="wf-bad-worker"\nmainModule="main.js"\ncompatibilityDate="2024-09-25"\n\n[[workflows]]\nname="order-flow"\nbinding="WF"\nclassName="OrderFlow"\n')
+  mkdirSync(join(tmp, 'wf-missing-target'))
+  writeFileSync(join(tmp, 'wf-missing-target', 'main.js'), 'export default {}\n')
+  writeFileSync(join(tmp, 'wf-missing-target', 'vrt.toml'), 'name="wf-missing-target-worker"\nmainModule="main.js"\ncompatibilityDate="2024-09-25"\n\n[[workflows]]\nname="order-flow"\nbinding="WF"\nclassName="OrderFlow"\nscriptName="missing-target"\n')
+  mkdirSync(join(tmp, 'wf-collide'))
+  writeFileSync(join(tmp, 'wf-collide', 'main.js'), 'import { WorkflowEntrypoint } from "cloudflare:workers";\nexport class OrderFlow extends WorkflowEntrypoint { async run() {} }\nexport default {}\n')
+  writeFileSync(join(tmp, 'wf-collide', 'vrt.toml'), 'name="wf-collide-worker"\nmainModule="main.js"\ncompatibilityDate="2024-09-25"\n\n[vars]\nWF="x"\n\n[[workflows]]\nname="order-flow"\nbinding="WF"\nclassName="OrderFlow"\n')
   mkdirSync(join(tmp, 'assetsw'))
   mkdirSync(join(tmp, 'assetsw', 'public'))
   writeFileSync(join(tmp, 'assetsw', 'main.js'), 'export default { async fetch() { return new Response("worker") } }\n')
@@ -776,6 +852,44 @@ try {
   assert.match(await runErr(['secrets-store', 'put', 'default', 'empty', '--profile', 'e2e'], '\n'), /1 byte to 64 KiB/)
   assert.match(await runErr(['secrets-store', 'put', 'bad/store', 'x', '--profile', 'e2e'], 'x'), /store-id and secret-name/)
   assert.equal(secretsStorePuts.length, secretPutsBeforeInvalid)
+  const wfDeploy = JSON.parse(await run(['deploy', '--profile', 'e2e', join(tmp, 'wf')]))
+  assert.equal(wfDeploy.workflowsSynced, 1)
+  assert.equal(workflowPosts.at(-1).body.name, 'order-flow')
+  assert.equal(workflowPosts.at(-1).body.limitsSteps, 10)
+  assert.equal((deployBodies.at(-1).bindings ?? []).some((x) => x.name === 'WF'), false)
+  assert.equal(JSON.parse(await run(['workflows', 'list', '--worker', 'wf-worker', '--profile', 'e2e'])).workflows.length, 1)
+  const wfUpsert = JSON.parse(await run(['workflows', 'upsert', 'order-flow', '--worker', 'wf-worker', '--class-name', 'OrderFlow', '--binding', 'WF', '--limits-steps', '20', '--profile', 'e2e']))
+  assert.equal(wfUpsert.workflow.limits_steps, 20)
+  writeFileSync(join(tmp, 'wf', 'vrt.toml'), 'name="wf-worker"\nmainModule="main.js"\ncompatibilityDate="2024-09-25"\n\n[vars]\nWF="conflict"\n')
+  const wfDeployBodiesBeforeConflict = deployBodies.length
+  assert.match(await runErr(['deploy', '--profile', 'e2e', join(tmp, 'wf')]), /existing workflow declaration 'order-flow' uses binding 'WF'/)
+  assert.equal(deployBodies.length, wfDeployBodiesBeforeConflict)
+  writeFileSync(join(tmp, 'wf', 'vrt.toml'), 'name="wf-worker"\nmainModule="main.js"\ncompatibilityDate="2024-09-25"\n')
+  assert.equal(JSON.parse(await run(['deploy', '--profile', 'e2e', join(tmp, 'wf')])).workflowsSynced, 0)
+  assert.equal(JSON.parse(await run(['workflows', 'list', '--worker', 'wf-worker', '--profile', 'e2e'])).workflows.length, 1)
+  const wfCreate = JSON.parse(await run(['wfop', '--worker', 'wf-worker', '--workflow', 'order-flow', '--op', 'create', '--instance', 'inst-created', '--params', '{"order":1}', '--profile', 'e2e']))
+  assert.equal(wfCreate.kind, 'WF_CREATE')
+  assert.equal(wfCreate.instanceId, 'inst-created')
+  assert.deepEqual(wfCreate.params, { order: 1 })
+  const wfEvent = JSON.parse(await run(['wfop', '--worker', 'wf-worker', '--workflow', 'order-flow', '--op', 'sendEvent', '--instance', 'inst-1', '--event-type', 'paid', '--payload', '{"amount":2}', '--profile', 'e2e']))
+  assert.equal(wfEvent.kind, 'WF_EVENT')
+  assert.deepEqual(wfEvent.payloadEcho, { amount: 2 })
+  const wfOpsBeforeInvalid = workflowOps.size
+  assert.match(await runErr(['wfop', '--worker', 'wf-worker', '--workflow', 'order-flow', '--op', 'get', '--profile', 'e2e']), /requires --instance/)
+  assert.match(await runErr(['wfop', '--worker', 'wf-worker', '--workflow', 'order-flow', '--op', 'action', '--instance', 'inst-1', '--action', 'bad', '--profile', 'e2e']), /--action must be/)
+  assert.equal(workflowOps.size, wfOpsBeforeInvalid)
+  assert.equal(JSON.parse(await run(['workflows', 'delete', 'order-flow', '--worker', 'wf-worker', '--profile', 'e2e'])).deleted, true)
+  assert.equal(JSON.parse(await run(['workflows', 'list', '--worker', 'wf-worker', '--profile', 'e2e'])).workflows.length, 0)
+  const wfPostsBeforeInvalid = workflowPosts.length
+  assert.match(await runErr(['deploy', '--profile', 'e2e', join(tmp, 'wf-bad')]), /does not extend WorkflowEntrypoint/)
+  assert.equal(workers.has('e2e:wf-bad-worker'), false)
+  assert.match(await runErr(['deploy', '--profile', 'e2e', join(tmp, 'wf-collide')]), /workflow binding 'WF' conflicts/)
+  assert.equal(workers.has('e2e:wf-collide-worker'), false)
+  assert.match(await runErr(['deploy', '--profile', 'e2e', join(tmp, 'wf-missing-target')]), /scriptName worker 'missing-target' is not an active/)
+  assert.equal(workers.has('e2e:wf-missing-target-worker'), false)
+  assert.match(await runErr(['workflows', 'upsert', 'bad space', '--worker', 'wf-worker', '--class-name', 'OrderFlow', '--binding', 'WF', '--profile', 'e2e']), /workflow name must match/)
+  assert.equal(workflowPosts.length, wfPostsBeforeInvalid)
+
   const qcDeploy = JSON.parse(await run(['deploy', '--profile', 'e2e', join(tmp, 'qc')]))
   assert.equal(qcDeploy.worker, 'qc-worker')
   assert.equal(qcDeploy.flagshipAppsSynced, 1)
