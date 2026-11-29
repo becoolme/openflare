@@ -20,6 +20,8 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
 vrt-objstore = { path = "../vrt-objstore" }
 vrt-securefs = { path = "../vrt-securefs" }
+vrt-config = { path = "../vrt-config" }
+libc = "0.2"
 
 [[bin]]
 name = "vrt-container-agent"
@@ -28,3 +30,7 @@ path = "src/bin/vrt-container-agent.rs"
 [dev-dependencies]
 tempfile = "3"
 tokio = { version = "1", features = ["full"] }
+
+[[bin]]
+name = "vrt-container-agent-supervisor"
+path = "src/bin/vrt-container-agent-supervisor.rs"
