@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::Duration;
 
-use vrt_container_agent::{run, AgentConfig, PolicyConfig};
+use vrt_container_agent::{run, AgentConfig, PolicyConfig, ReaperConfig};
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().collect();
@@ -41,7 +41,7 @@ fn main() -> ExitCode {
         }
     };
 
-    match runtime.block_on(run(config)) {
+    match runtime.block_on(run(*config)) {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             eprintln!("vrt-container-agent: {error}");
@@ -51,7 +51,7 @@ fn main() -> ExitCode {
 }
 
 enum ParseOutcome {
-    Run(AgentConfig),
+    Run(Box<AgentConfig>),
     Help,
 }
 
@@ -66,6 +66,11 @@ fn parse_args(args: &[String]) -> Result<ParseOutcome, String> {
     let mut policy_digests = BTreeSet::new();
     let mut policy_nano_cpus = 1_000_000_000u64;
     let mut policy_memory_bytes = 256u64 * 1024 * 1024;
+    let mut reaper_session_id: Option<String> = None;
+    let mut reaper_control_socket: Option<PathBuf> = None;
+    let mut reaper_inactivity_timeout_ms = 300_000u64;
+    let mut reaper_sweep_interval_ms = 5_000u64;
+    let mut reaper_stop_grace_seconds = 10u64;
 
     let mut i = 1;
     while i < args.len() {
@@ -110,6 +115,25 @@ fn parse_args(args: &[String]) -> Result<ParseOutcome, String> {
                     .parse()
                     .map_err(|_| "--policy-memory-bytes must be a positive integer".to_string())?;
             }
+            "--reaper-session-id" => reaper_session_id = Some(value(flag)?),
+            "--reaper-control-socket" => {
+                reaper_control_socket = Some(PathBuf::from(value(flag)?));
+            }
+            "--reaper-inactivity-timeout-ms" => {
+                reaper_inactivity_timeout_ms = value(flag)?.parse().map_err(|_| {
+                    "--reaper-inactivity-timeout-ms must be a positive integer".to_string()
+                })?;
+            }
+            "--reaper-sweep-interval-ms" => {
+                reaper_sweep_interval_ms = value(flag)?.parse().map_err(|_| {
+                    "--reaper-sweep-interval-ms must be a positive integer".to_string()
+                })?;
+            }
+            "--reaper-stop-grace-seconds" => {
+                reaper_stop_grace_seconds = value(flag)?.parse().map_err(|_| {
+                    "--reaper-stop-grace-seconds must be a positive integer".to_string()
+                })?;
+            }
             other => return Err(format!("unknown argument: {other}")),
         }
         i += 1;
@@ -129,26 +153,45 @@ fn parse_args(args: &[String]) -> Result<ParseOutcome, String> {
             policy_memory_bytes,
         ));
     }
+    match (reaper_session_id, reaper_control_socket) {
+        (Some(session_id), Some(control_listen_path)) => {
+            config.reaper = Some(ReaperConfig {
+                control_listen_path,
+                session_id,
+                inactivity_timeout: Duration::from_millis(reaper_inactivity_timeout_ms),
+                sweep_interval: Duration::from_millis(reaper_sweep_interval_ms),
+                stop_grace_seconds: reaper_stop_grace_seconds,
+                max_control_body_bytes: 4096,
+            });
+        }
+        (None, None) => {}
+        _ => {
+            return Err(
+                "--reaper-session-id and --reaper-control-socket must be provided together"
+                    .to_string(),
+            );
+        }
+    }
     config.validate().map_err(|error| error.to_string())?;
-    Ok(ParseOutcome::Run(config))
+    Ok(ParseOutcome::Run(Box::new(config)))
 }
 
 fn print_usage() {
     eprintln!(
         "usage: vrt-container-agent --listen <workerd-facing.sock> --upstream <docker.sock>\n\
          options:\n\
-           --max-connections <n>       maximum concurrent proxied connections (default 256)\n\
-           --connect-timeout-ms <n>    upstream unix connect timeout (default 2000)\n\
-           --shutdown-timeout-ms <n>   active stream shutdown grace (default 5000)
-\
-           --enforce-policy             enable M1.3 container-create policy enforcement
-\
-           --policy-runtime <name>      forced Docker runtime (default runsc)
-\
-           --policy-allowed-digest <d>  allowed sha256:<64 hex> digest; repeatable, required with policy
-\
-           --policy-nano-cpus <n>       CPU clamp, NanoCpus units (default 1000000000)
-\
-           --policy-memory-bytes <n>    memory clamp in bytes (default 268435456)"
+           --max-connections <n>                 maximum concurrent proxied connections (default 256)\n\
+           --connect-timeout-ms <n>              upstream unix connect timeout (default 2000)\n\
+           --shutdown-timeout-ms <n>             active stream shutdown grace (default 5000)\n\
+           --enforce-policy                      enable M1.3 container-create policy enforcement\n\
+           --policy-runtime <name>               forced Docker runtime (default runsc)\n\
+           --policy-allowed-digest <d>           allowed sha256:<64 hex> digest; repeatable, required with policy\n\
+           --policy-nano-cpus <n>                CPU clamp, NanoCpus units (default 1000000000)\n\
+           --policy-memory-bytes <n>             memory clamp in bytes (default 268435456)\n\
+           --reaper-session-id <id>              enable M1.4 reaper for an exact workerd session id\n\
+           --reaper-control-socket <path>        shim activity control socket; required with reaper\n\
+           --reaper-inactivity-timeout-ms <n>    container inactivity timeout (default 300000)\n\
+           --reaper-sweep-interval-ms <n>        reaper sweep interval (default 5000)\n\
+           --reaper-stop-grace-seconds <n>       Docker stop SIGTERM grace (default 10)"
     );
 }

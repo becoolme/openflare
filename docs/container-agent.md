@@ -651,8 +651,85 @@ the policy may allow that single capability only for the recognizable
 heuristic, not an authorization decision; it must be removed or replaced when
 signed identity injection lands.
 
+## 10. M1.4 inactivity-reaper implementation
+
+The reaper deliberately does **not** infer activity from Docker API traffic.
+Docker lifecycle calls are control-plane operations: a workerd restart,
+adoption probe, image check, or cleanup retry is not tenant dataplane activity.
+Because `setInactivityTimeout()` never reaches the Docker wire, activity must
+arrive out of band from the vrt-host/container shim that observes facade calls.
+
+When `AgentConfig::reaper` / the CLI reaper flags are enabled, the agent opens
+a second private unix socket (`0600`) for shim control traffic:
+
+- `POST /v1/activity` with JSON `{"container":"<canonical-app-name>"}` records
+  activity at receipt time. Client-supplied timestamps are not trusted.
+- `GET /v1/health` is a local liveness probe.
+- Control bodies are small and fixed-length only; chunked framing, malformed
+  JSON, `%`/path aliases, and the reserved `-proxy` suffix fail closed.
+- The socket is filesystem-protected in M1. This is **not** an authentication
+  boundary. M2 signed identity injection must replace same-uid filesystem
+  trust before this API is production-authoritative.
+
+Enforcement uses a small internal Docker control client rather than the
+transparent tenant path. Container enumeration is filtered and then rechecked
+client-side against the exact `dev.workerd.session=<session-id>` label. The
+reaper never widens beyond that exact session scope. Control responses are
+size-bounded and conflicting response body framing is rejected.
+
+The state machine is fail closed:
+
+1. At agent startup, every already-running session-scoped container group is
+   quarantined and stopped before it can receive a new baseline. This is the
+   deliberate restart-recovery tradeoff: losing an unknown generation is safer
+   than letting untracked containers become immortal.
+2. A running group seen after startup receives a baseline at first observation
+   unless shim activity already supplied one. Activity refreshes that baseline.
+3. When the baseline age reaches the configured timeout, the reaper stops the
+   app and its paired `<name>-proxy` sidecar. Docker stop uses the container ID
+   when available to avoid name-reuse races and uses the configured SIGTERM
+   grace before Docker's SIGKILL behavior.
+4. Stop failures are logged and retried on later sweeps; they are not treated
+   as success. Docker list failures keep the reaper retrying instead of
+   silently disabling enforcement.
+5. Activity is merged again after each Docker list round trip, immediately
+   before expiry decisions, reducing false positives from control-plane latency.
+6. Activity baselines for absent groups are retained only as a short
+   pre-creation buffer and evicted after the timeout, preventing object-name
+   churn from becoming unbounded memory growth.
+
+CLI shape:
+
+```text
+--reaper-session-id <exact-session-id>
+--reaper-control-socket <path>
+--reaper-inactivity-timeout-ms <n>   # default 300000
+--reaper-sweep-interval-ms <n>       # default 5000
+--reaper-stop-grace-seconds <n>      # default 10
+```
+
+Transitional limitations that must be resolved in later milestones:
+
+- M1 scopes one exact workerd session per agent. Production rollout needs the
+  control plane to assign/manage those scopes rather than relying on ad hoc
+  local development sessions.
+- Pairing currently uses workerd's `<app>` / `<app>-proxy` naming invariant.
+  This is a compatibility heuristic, not authenticated object identity.
+- Canonical activity names containing characters outside the conservative
+  object-name alphabet cannot yet be refreshed by the shim. They still time
+  out rather than becoming immortal; M2 must define the canonical escaping or
+  use agent-issued opaque object IDs.
+- As documented in the platform design, the first implementation approximates
+  DO inactivity by the last facade/container activity report. Exact DO
+  hibernation signals require vrt-host integration.
+
 ## Changelog
 
+- 2026-11-29: documented the M1.4 inactivity reaper: out-of-band shim
+  activity control socket, exact session-label enforcement scope, startup
+  fail-closed quarantine, app/sidecar pair stop, ID-based stop targeting,
+  stop-failure retries, bounded Docker control responses, and transitional
+  identity/naming limitations.
 - 2026-11-29: documented the M1.3 explicit policy-enforcement layer, including
   bounded create-body inspection, immutable digest allowlist, forced runtime,
   dangerous HostConfig rejection, resource clamps, transparent-mode boundary,
