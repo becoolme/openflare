@@ -216,6 +216,13 @@ pub struct AckCapabilities {
     /// provisioned, and absent/false makes container deploys fail closed.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub containers: bool,
+    /// Version-scoped container instance ceilings (`containers[].instance`)
+    /// are understood by this cell generation and projected into per-tenant
+    /// agent enforcement. This is a sub-bit of `containers`: the same operator
+    /// opt-in is required because enforcement depends on the provisioned
+    /// per-tenant agent path. Omitted while false for rolling upgrades.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub container_instance_types: bool,
     /// `observability` per-worker settings (CF `[observability]`) —
     /// collection gates + head sampling applied by the rendered
     /// `vrt-tail` collector. A pre-observability cell rejects the

@@ -994,6 +994,11 @@ control-plane container deploys fail closed instead of rendering an inert
 declaration on a host without its data plane.
 
 ## Changelog
+- 2026-12-01: wired the runtime ACK sub-capability `containerInstanceTypes`.
+  It is reported only under the same operator opt-in as `containers`, because
+  the signed instance ceiling is meaningful only when the per-tenant agent
+  enforcement path is provisioned; false/absent remains fail closed for
+  rolling upgrades.
 - 2026-12-01: closed the standalone sizing producer gap: wrangler/native
   `instance_type` now resolves through the same named/alias/custom resource
   table as the control-plane deploy path, emits explicit signed `instance`
