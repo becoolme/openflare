@@ -86,10 +86,23 @@ valid containers topology.
 deploys `examples/standalone-container` (digest-pinned nginx), verifies the
 unchanged CF-style `startAndWaitForPort`/`getTcpPort(80).fetch` path, and
 asserts exactly one app+sidecar pair for the invocation's isolated tenant
-session. Container workers must enable the `containers_pid_namespace`
-compatibility semantics (compatibility date `2026-04-01` or newer, or the
-explicit enable flag); the legacy host PID namespace shape is rejected at
-deploy time because the agent must never allow it.
+session. It also verifies the ownership-aware reaper end to end: the tenant
+descriptor must enable `reaper`, the managed pair must survive past the
+short development backstop timeout while workerd's automatic monitor wait is
+open, and an abrupt SIGKILL of vrt-host must cause the orphaned pair to be
+reclaimed. The development defaults are `VRT_REAPER_INACTIVITY_TIMEOUT_MS=5000`
+and `VRT_REAPER_SWEEP_INTERVAL_MS=1000`; operator overrides intentionally make
+the acceptance wait longer. Container workers must enable the
+`containers_pid_namespace` compatibility semantics (compatibility date
+`2026-04-01` or newer, or the explicit enable flag); the legacy host PID
+namespace shape is rejected at deploy time because the agent must never allow
+it.
+
+The script's default path is a full zero-injection `up --build` acceptance.
+`VRT_USE_EXISTING_IMAGE=1` plus `VRT_OF_BINARY`, `VRT_HOST_BINARY`, or
+`VRT_AGENT_SUPERVISOR_BINARY` are explicit development iteration hooks only;
+they are useful when debugging one same-source binary without rebuilding the
+whole image, but they are not the final acceptance posture.
 
 This is development wiring, not production isolation: the default container
 runtime is `runc` because Docker Desktop/Orbstack does not install `runsc`.

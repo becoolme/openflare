@@ -17,6 +17,11 @@ TENANT="${VRT_TENANT:-e2e$$}"
 export VRT_TENANT="$TENANT"
 TENANT_SESSION="vrt-$(printf '%s' "$TENANT" | shasum -a 256 | awk '{print $1}')"
 PORT="${VRT_PORT:-18089}"
+# Keep the ownership-backstop assertions bounded in development while still
+# requiring multiple sweeps beyond expiry. These are compose inputs, so export
+# them before docker compose renders the overlay.
+export VRT_REAPER_INACTIVITY_TIMEOUT_MS="${VRT_REAPER_INACTIVITY_TIMEOUT_MS:-5000}"
+export VRT_REAPER_SWEEP_INTERVAL_MS="${VRT_REAPER_SWEEP_INTERVAL_MS:-1000}"
 BASE_URL="http://127.0.0.1:${PORT}"
 INTERCEPTOR="${VRT_CONTAINER_INTERCEPTOR_IMAGE:-cloudflare/proxy-everything@sha256:2ad982cde47939c10567677746361c7d5cccd029c75a4ab109860e2323bc7608}"
 APP_IMAGE="${VRT_CONTAINER_APP_IMAGE:-nginx@sha256:7fc0fb4af7bf006aeb31aea88069976060f8f0a0a86b667126742cc17f4e31ae}"
@@ -91,6 +96,12 @@ if [ -n "${VRT_HOST_BINARY:-}" ]; then
   done
   [ "$healthy" = 1 ] || { echo "vrt-host did not become healthy after binary injection" >&2; exit 1; }
 fi
+if [ -n "${VRT_AGENT_SUPERVISOR_BINARY:-}" ]; then
+  step "inject development container-agent supervisor binary"
+  docker cp "${VRT_AGENT_SUPERVISOR_BINARY}" \
+    "$PROJECT-vrt-container-agent-1:/usr/local/bin/vrt-container-agent-supervisor"
+  "${DC[@]}" restart vrt-container-agent >/dev/null
+fi
 
 step "stage standalone-container worker"
 "${DC[@]}" exec -T vrt sh -c 'rm -rf /tmp/examples && mkdir -p /tmp/examples'
@@ -123,12 +134,44 @@ printf 'response: %s\n' "$body"
 printf '%s' "$body" | grep -q '"status":200' || { echo "container response status missing" >&2; exit 1; }
 printf '%s' "$body" | grep -q '"nginx":true' || { echo "nginx body marker missing" >&2; exit 1; }
 
-step "assert app + sidecar pair exists under one session"
-first_id="$(docker ps -q --filter label=dev.workerd.session | head -1)"
-[ -n "$first_id" ] || { echo "no session-labeled container exists" >&2; exit 1; }
-SESSION="$(docker inspect "$first_id" --format '{{index .Config.Labels "dev.workerd.session"}}')"
+step "assert app + sidecar pair exists under this invocation's session"
+# Do not discover the session from an arbitrary labeled container: concurrent
+# or orphaned runs may belong to another tenant. The session is deterministic
+# for this invocation's unique tenant and was computed before compose startup.
+SESSION="$TENANT_SESSION"
 count="$(docker ps -q --filter "label=dev.workerd.session=$SESSION" | wc -l | tr -d ' ')"
-[ "$count" -ge 2 ] || { echo "expected app + sidecar pair, got $count container(s)" >&2; exit 1; }
+[ "$count" -eq 2 ] || { echo "expected exactly one app + sidecar pair, got $count container(s)" >&2; exit 1; }
 echo "session=$SESSION containers=$count appImage=$APP_IMAGE"
+
+step "assert descriptor enables ownership-aware reaper"
+descriptor="$(${DC[@]} exec -T vrt sh -c 'cat /data/container-agent/descriptors/*.json' 2>/dev/null || true)"
+printf '%s' "$descriptor" | grep -q '"reaper":true' || { echo "tenant descriptor did not enable reaper" >&2; exit 1; }
+
+step "managed container survives past backstop timeout"
+timeout_ms="${VRT_REAPER_INACTIVITY_TIMEOUT_MS:-300000}"
+sweep_ms="${VRT_REAPER_SWEEP_INTERVAL_MS:-5000}"
+wait_seconds=$(( timeout_ms / 1000 + sweep_ms / 1000 + 2 ))
+# The script's development default is five seconds; an operator override
+# intentionally lengthens this wait so the assertion remains honest.
+sleep "$wait_seconds"
+count="$(docker ps -q --filter "label=dev.workerd.session=$SESSION" | wc -l | tr -d ' ')"
+[ "$count" -eq 2 ] || { echo "ownership-aware reaper changed the managed container pair; count=$count" >&2; exit 1; }
+
+step "abrupt workerd loss is reclaimed by ownership backstop"
+# Disable restart first: otherwise Docker restarts vrt-host and workerd may
+# adopt the pair before the short development timeout, hiding the failure mode
+# this test is meant to enforce.
+docker update --restart=no "$PROJECT-vrt-host-1" >/dev/null
+docker kill --signal=KILL "$PROJECT-vrt-host-1" >/dev/null
+reclaimed=0
+for _ in $(seq 1 30); do
+  count="$(docker ps -q --filter "label=dev.workerd.session=$SESSION" | wc -l | tr -d ' ')"
+  if [ "$count" = 0 ]; then
+    reclaimed=1
+    break
+  fi
+  sleep 1
+done
+[ "$reclaimed" = 1 ] || { echo "orphaned container pair was not reclaimed after abrupt workerd loss" >&2; exit 1; }
 
 step "containers e2e passed"
