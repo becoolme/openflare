@@ -27,7 +27,7 @@ Native `vrt.toml` equivalent — the restriction set is camelCase and
 signed into desired state:
 
 ```toml
-[bindings.send_email.EMAIL]
+[bindings.sendEmail.EMAIL]
 allowedDestinationAddresses = ["user@example.com"]
 # allowedSenderAddresses    = ["hello@example.com"]
 # destinationAddress        = "dev@example.com"   # XOR with the allowlist
