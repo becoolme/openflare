@@ -19,9 +19,11 @@ of deploy [--config-sandbox node|worker] --root <dir> <worker_dir>
 of check [--env <name>] [--var K:V]… [--tag <t>] [--config-sandbox node|worker] <worker_dir>
 of promote --root <dir> [--worker <name|workerId>] <version_id>
 of rollback --root <dir> <worker> <version_id>
+of rollback [--profile <p>] --worker <name> <version_id>   (control plane)
 of hostnames add --root <dir> <worker> <hostname>
 of hostnames rm  --root <dir> <worker> <hostname>
 of hostnames ls  --root <dir> <worker>
+of hostnames add|rm|ls [--profile <p>] --worker <name> [hostname]   (control plane)
 of secret put --root <dir> <secret_ref>        (standalone; value on stdin)
 of secret rm  --root <dir> <secret_ref>
 of secret ls  --root <dir>
@@ -31,6 +33,7 @@ of secret ls  [--profile <p>] --worker <name>
 of status  --root <dir>
 of versions --root <dir> <worker>
 of versions list --root <dir> <worker>
+of versions list [--profile <p>] --worker <name>           (control plane)
 of versions prune --root <dir> [<worker>] [--dry-run] [--max-age-days <n>] [--max-count <n>]
 of versions retention --root <dir> [--auto|--no-auto] [--max-age-days <n>] [--max-count <n>]
 of versions share --root <dir> [--worker <name|workerId>] [--ttl-seconds <n>] <version_id>
@@ -48,6 +51,13 @@ of wfop --root <dir> --worker <name|id> --workflow <name> --op <create|get|actio
          [--params <json>] [--event-type <t>] [--payload <json>] [--tenant <id>]
 ```
 
+
+
+Control-plane `versions list` prints the plane's version records as JSON.
+`rollback` activates an existing version through the plane and publishes the
+cell; it does not create a new version. Control-plane `hostnames` reads the
+worker detail response and add/remove operations publish configuration
+revisions asynchronously.
 
 Control-plane secret commands use the selected login profile (`--profile` or
 `OF_PROFILE`). `KEY` is the worker binding name (`--name` is accepted as a wrangler-style alias for `--worker`). `put` reads the value from
