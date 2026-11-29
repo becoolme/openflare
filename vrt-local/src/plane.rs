@@ -504,6 +504,57 @@ pub fn validate_binding_name(name: &str) -> Result<(), String> {
     }
 }
 
+/// Validate normalized quotas before submitting them to the plane. The shape
+/// is already default-filled by config deserialization; this guard owns the
+/// control-plane client-side bounds instead of relying on a server 400.
+pub fn validate_plane_quotas(value: &serde_json::Value) -> Result<(), String> {
+    use snapshot_protocol::compute_desired::{
+        MAX_CPU_MS, MAX_MEMORY_MB, MAX_OUTBOUND_CONNECTIONS, MAX_SUBREQUESTS, MIN_CPU_MS,
+        MIN_MEMORY_MB,
+    };
+    if value.is_null() {
+        return Ok(());
+    }
+    let object = value.as_object().ok_or("quotas must be an object")?;
+    for key in object.keys() {
+        if !matches!(
+            key.as_str(),
+            "cpuMs" | "memoryMb" | "subrequests" | "outboundConnections"
+        ) {
+            return Err(format!("quotas has unknown field '{key}'"));
+        }
+    }
+    let get = |key: &str| {
+        object
+            .get(key)
+            .and_then(|v| v.as_u64())
+            .ok_or_else(|| format!("quotas.{key} must be an integer"))
+    };
+    let cpu = get("cpuMs")?;
+    if !(u64::from(MIN_CPU_MS)..=u64::from(MAX_CPU_MS)).contains(&cpu) {
+        return Err(format!(
+            "quotas.cpuMs must be within {MIN_CPU_MS}..={MAX_CPU_MS}"
+        ));
+    }
+    let memory = get("memoryMb")?;
+    if !(u64::from(MIN_MEMORY_MB)..=u64::from(MAX_MEMORY_MB)).contains(&memory) {
+        return Err(format!(
+            "quotas.memoryMb must be within {MIN_MEMORY_MB}..={MAX_MEMORY_MB}"
+        ));
+    }
+    if get("subrequests")? > u64::from(MAX_SUBREQUESTS) {
+        return Err(format!(
+            "quotas.subrequests must be at most {MAX_SUBREQUESTS}"
+        ));
+    }
+    if get("outboundConnections")? > u64::from(MAX_OUTBOUND_CONNECTIONS) {
+        return Err(format!(
+            "quotas.outboundConnections must be at most {MAX_OUTBOUND_CONNECTIONS}"
+        ));
+    }
+    Ok(())
+}
+
 /// Validate the normalized observability document before submitting it as a
 /// control-plane version field. Wrangler normalization enforces these bounds,
 /// but native `vrt.toml` can author the typed shape directly and control-plane
