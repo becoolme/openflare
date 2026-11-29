@@ -378,7 +378,7 @@ try {
   writeFileSync(join(tmp, 'migrations.json'), JSON.stringify([{ name: '002_json', sql: 'insert into t values (1)' }]))
   mkdirSync(join(tmp, 'qc'))
   writeFileSync(join(tmp, 'qc', 'main.js'), 'export default { async fetch() { return new Response("ok") }, async queue() {} }\n')
-  writeFileSync(join(tmp, 'qc', 'vrt.toml'), 'name="qc-worker"\nmainModule="main.js"\ncompatibilityDate="2024-09-25"\n\n[[queueConsumers]]\nqueue="cli-queue"\ndeadLetterQueue="cli-dlq"\nmaxBatchSize=5\nmaxBatchTimeoutMs=1000\nmaxRetries=2\nretryDelaySeconds=3\nmaxConcurrency=4\n\n[bindings]\nversionMetadata="CF_VERSION_METADATA"\n\n[observability]\nenabled=true\nlogsEnabled=true\nheadSamplingRatePpm=250000\ninvocationLogs=false\n\n[[tailConsumers]]\nservice="tail-target"\n\n[[streamingTailConsumers]]\nservice="stream-target"\n\n[quotas]\ncpuMs=100\nmemoryMb=128\nsubrequests=50\noutboundConnections=8\n')
+  writeFileSync(join(tmp, 'qc', 'vrt.toml'), 'name="qc-worker"\nmainModule="main.js"\ncompatibilityDate="2024-09-25"\n\n[[queueConsumers]]\nqueue="cli-queue"\ndeadLetterQueue="cli-dlq"\nmaxBatchSize=5\nmaxBatchTimeoutMs=1000\nmaxRetries=2\nretryDelaySeconds=3\nmaxConcurrency=4\n\n[bindings]\nversionMetadata="CF_VERSION_METADATA"\n\n[observability]\nenabled=true\nlogsEnabled=true\nheadSamplingRatePpm=250000\ninvocationLogs=false\n\n[[tailConsumers]]\nservice="tail-target"\n\n[[streamingTailConsumers]]\nservice="stream-target"\n\n[quotas]\ncpuMs=100\nmemoryMb=128\nsubrequests=50\noutboundConnections=8\n\n[bindings.service]\nSVC="tail-target"\nRPC={service="stream-target",entrypoint="Api",props={z=1,region="test"}}\n')
   for (const target of ['tail-target', 'stream-target']) {
     mkdirSync(join(tmp, target))
     writeFileSync(join(tmp, target, 'main.js'), 'export default {}\n')
@@ -604,6 +604,10 @@ try {
   assert.deepEqual(qcBody.quotas, { cpuMs: 100, memoryMb: 128, subrequests: 50, outboundConnections: 8 })
   assert.deepEqual(qcBody.tailConsumers, ['e2e:tail-target'])
   assert.deepEqual(qcBody.streamingTailConsumers, ['e2e:stream-target'])
+  assert.deepEqual(qcBody.bindings, [
+    { name: 'RPC', type: 'SERVICE', resourceId: 'e2e:stream-target', entrypoint: 'Api', props: '{"region":"test","z":1}' },
+    { name: 'SVC', type: 'SERVICE', resourceId: 'e2e:tail-target' },
+  ])
   writeFileSync(join(tmp, 'qc-bad', 'vrt.toml'), 'name="qc-bad-worker"\nmainModule="main.js"\ncompatibilityDate="2024-09-25"\n\n[[queueConsumers]]\nqueue="cli-queue"\ndeadLetterQueue="cli-queue"\n')
   assert.match(await runErr(['deploy', '--profile', 'e2e', join(tmp, 'qc-bad')]), /deadLetterQueue must differ/)
   assert.equal(workers.has('e2e:qc-bad-worker'), false)
@@ -624,6 +628,12 @@ try {
   assert.equal(workers.has('e2e:qc-bad-worker'), false)
   writeFileSync(join(tmp, 'qc-bad', 'vrt.toml'), 'name="qc-bad-worker"\nmainModule="main.js"\ncompatibilityDate="2024-09-25"\n\n[quotas]\ncpuMs=0\n')
   assert.match(await runErr(['deploy', '--profile', 'e2e', join(tmp, 'qc-bad')]), /quotas.cpuMs must be within/)
+  assert.equal(workers.has('e2e:qc-bad-worker'), false)
+  writeFileSync(join(tmp, 'qc-bad', 'vrt.toml'), 'name="qc-bad-worker"\nmainModule="main.js"\ncompatibilityDate="2024-09-25"\n\n[bindings.service]\nSVC="missing-service"\n')
+  assert.match(await runErr(['deploy', '--profile', 'e2e', join(tmp, 'qc-bad')]), /target worker 'missing-service' not found/)
+  assert.equal(workers.has('e2e:qc-bad-worker'), false)
+  writeFileSync(join(tmp, 'qc-bad', 'vrt.toml'), 'name="qc-bad-worker"\nmainModule="main.js"\ncompatibilityDate="2024-09-25"\n\n[bindings.service]\nSVC={service="tail-target",entrypoint="default"}\n')
+  assert.match(await runErr(['deploy', '--profile', 'e2e', join(tmp, 'qc-bad')]), /invalid entrypoint/)
   assert.equal(workers.has('e2e:qc-bad-worker'), false)
   writeFileSync(join(tmp, 'qc-bad', 'vrt.toml'), 'name="qc-bad-worker"\nmainModule="main.js"\ncompatibilityDate="2024-09-25"\n\n[[tailConsumers]]\nservice="missing-tail"\n')
   assert.match(await runErr(['deploy', '--profile', 'e2e', join(tmp, 'qc-bad')]), /target worker 'missing-tail' not found/)

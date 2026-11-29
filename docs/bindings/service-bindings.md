@@ -113,6 +113,22 @@ inside the tenant's process.
   order matters); there is no Cloudflare-style account-wide registry —
   only the tenant's own workers.
 
+## Control-plane deploy
+
+Control-plane `of deploy` translates `[bindings.service]` / `[[services]]`
+into plane `SERVICE` bindings. The target `service` may only name an existing
+worker in the same team; the CLI validates the control-plane worker-name shape,
+fetches the target before submission, and sends the deterministic plane worker
+id (`team:name`). A missing target fails before the deploying worker is created
+or replaced.
+
+`entrypoint` uses the same rules as standalone deploy. `props` is serialized as
+canonical compact JSON **text**, because that is the plane/database wire shape;
+the CLI enforces the cell's 8 KiB limit rather than the looser control-plane
+ingress check. The target can still be deleted concurrently after validation;
+in that race the plane publish fails closed instead of creating a dangling
+runtime binding.
+
 ## Unsupported keys and error shape
 
 - `services[]` accepts only `binding`, `service`, `entrypoint` and
@@ -148,3 +164,7 @@ inside the tenant's process.
   `service_binding_reserved_entrypoint_is_refused`,
   `service_binding_props_render_only_when_declared`,
   `service_binding_invalid_props_is_refused_at_render`.
+
+## Changelog
+
+- 2026-11-29: documented control-plane service-binding deploy translation, target existence validation, entrypoint rules, and the JSON-text props wire shape.

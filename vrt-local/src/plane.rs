@@ -615,6 +615,7 @@ pub async fn translate_plane_bindings(
     let r2_cfg = object_entries(bindings.get("r2"));
     let d1_cfg = object_entries(bindings.get("d1"));
     let queue_cfg = object_entries(bindings.get("queue"));
+    let service_cfg = object_entries(bindings.get("service"));
     for (key, label) in [
         ("k2", "K2 streams"),
         ("sendEmail", "send-email bindings"),
@@ -622,7 +623,6 @@ pub async fn translate_plane_bindings(
         ("pg", "PostgreSQL bindings"),
         ("hyperdrive", "Hyperdrive bindings"),
         ("ratelimit", "rate-limit bindings"),
-        ("service", "service bindings"),
         ("assets", "asset bindings"),
         ("workerLoaders", "worker loaders"),
         ("unsafeEvals", "unsafe-eval bindings"),
@@ -758,6 +758,78 @@ pub async fn translate_plane_bindings(
             binding["deliveryDelaySeconds"] = serde_json::json!(delay);
         }
         push(binding)?;
+    }
+    for (name, target) in service_cfg {
+        let (service, entrypoint, props) = match target {
+            serde_json::Value::String(service) => (service.as_str(), None, None),
+            serde_json::Value::Object(obj) => {
+                for key in obj.keys() {
+                    if !matches!(key.as_str(), "service" | "entrypoint" | "props") {
+                        return Err(format!("service binding {name} has unknown field '{key}'"));
+                    }
+                }
+                let service = obj.get("service").and_then(|v| v.as_str()).ok_or_else(|| {
+                    format!("service binding {name} requires service = \"worker-name\"")
+                })?;
+                let entrypoint = match obj.get("entrypoint") {
+                    None | Some(serde_json::Value::Null) => None,
+                    Some(serde_json::Value::String(value)) => Some(value.as_str()),
+                    _ => {
+                        return Err(format!(
+                            "service binding {name}.entrypoint must be a string"
+                        ))
+                    }
+                };
+                let props = match obj.get("props") {
+                    None | Some(serde_json::Value::Null) => None,
+                    Some(value) => Some(value),
+                };
+                (service, entrypoint, props)
+            }
+            _ => return Err("service bindings must be worker names or tables".into()),
+        };
+        if !valid_plane_worker_name(service) {
+            return Err(format!(
+                "service binding {name} target is not a valid control-plane worker name"
+            ));
+        }
+        let path = format!("/api/v1/cells/{cell}/teams/{team}/workers/{service}");
+        if let Err(err) = client.get(&path).await {
+            if err.contains("HTTP 404") {
+                return Err(format!(
+                    "service binding {name} target worker '{service}' not found"
+                ));
+            }
+            return Err(err);
+        }
+        if let Some(entrypoint) = entrypoint {
+            if !snapshot_protocol::compute_desired::valid_service_entrypoint(entrypoint) {
+                return Err(format!("service binding {name} has an invalid entrypoint"));
+            }
+        }
+        let mut binding = serde_json::json!({
+            "name": name,
+            "type": "SERVICE",
+            "resourceId": format!("{team}:{service}"),
+        });
+        if let Some(entrypoint) = entrypoint {
+            binding["entrypoint"] = serde_json::json!(entrypoint);
+        }
+        if let Some(props) = props {
+            if !snapshot_protocol::compute_desired::valid_service_props(props) {
+                return Err(format!(
+                    "service binding {name} props must be a JSON object of at most 8192 bytes"
+                ));
+            }
+            let canonical = vrt_config::canonical::canonical_bytes(props);
+            binding["props"] = serde_json::json!(
+                String::from_utf8(canonical).map_err(|_| "service props canonical JSON is not UTF-8")?
+            );
+        }
+        push(binding)?;
+    }
+    if out.len() > 64 {
+        return Err("control-plane deploy accepts at most 64 resource bindings".into());
     }
     out.sort_by(|a, b| a["name"].as_str().cmp(&b["name"].as_str()));
     Ok(out)
@@ -1279,11 +1351,11 @@ mod tests {
             &client,
             "local",
             "local",
-            &serde_json::json!({"service": {"API": "other"}}),
+            &serde_json::json!({"workerLoaders": ["LOADER"]}),
         )
         .await
         .unwrap_err();
-        assert!(err.contains("service bindings"));
+        assert!(err.contains("worker loaders"));
     }
 
     #[test]
