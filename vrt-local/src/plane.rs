@@ -432,6 +432,23 @@ pub fn secret_upload_plan(
     Ok(uploads)
 }
 
+/// Validate a hostname before putting it in a path segment. The plane
+/// performs the authoritative DNS-shape validation; this client-side guard
+/// rejects empty values, whitespace, slashes, and overlong input early.
+pub fn validate_hostname_input(hostname: &str) -> Result<(), String> {
+    let ok = !hostname.is_empty()
+        && hostname.len() <= 253
+        && hostname.is_ascii()
+        && hostname
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-');
+    if ok {
+        Ok(())
+    } else {
+        Err("hostname must be 1-253 ASCII letters, digits, dots, or hyphens".into())
+    }
+}
+
 pub fn non_empty_config(value: &serde_json::Value) -> bool {
     match value {
         serde_json::Value::Null => false,
@@ -964,5 +981,12 @@ mod tests {
         )]);
         let err = secret_upload_plan(None, &values).unwrap_err();
         assert!(err.contains("unreferenced secrets-file key"));
+    }
+    #[test]
+    fn hostname_input_validation() {
+        assert!(validate_hostname_input("api.example.com").is_ok());
+        assert!(validate_hostname_input("bad/host").is_err());
+        assert!(validate_hostname_input("bad host").is_err());
+        assert!(validate_hostname_input("").is_err());
     }
 }

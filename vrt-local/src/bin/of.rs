@@ -49,9 +49,11 @@ USAGE:
   of logs --root <dir> <worker> [--follow] [--since <dur>] [--level <lvl>] [--json]
   of doctor [--root <dir>] [--env <name>] [--json] [--strict]
   of rollback --root <dir> <worker> <version_id>
+  of rollback [--profile <p>] --worker <name> <version_id>   (control plane)
   of hostnames add --root <dir> <worker> <hostname>
   of hostnames rm  --root <dir> <worker> <hostname>
   of hostnames ls  --root <dir> <worker>
+  of hostnames add|rm|ls [--profile <p>] --worker <name> [hostname]   (control plane)
   of secret put --root <dir> <secret_ref>        (standalone; value on stdin)
   of secret rm  --root <dir> <secret_ref>
   of secret ls  --root <dir>
@@ -61,6 +63,7 @@ USAGE:
   of status  --root <dir>
   of versions --root <dir> <worker>
   of versions list --root <dir> <worker>
+  of versions list [--profile <p>] --worker <name>           (control plane)
   of versions prune --root <dir> [<worker>] [--dry-run] [--max-age-days <n>] [--max-count <n>]
   of versions retention --root <dir> [--auto|--no-auto] [--max-age-days <n>] [--max-count <n>]
   of versions share --root <dir> [--worker <name|workerId>] [--ttl-seconds <n>] <version_id>
@@ -241,6 +244,9 @@ async fn run(args: Vec<String>) -> Result<(), String> {
         "logs" => cmd_logs(&args[1..]),
         "doctor" => cmd_doctor(&args[1..]),
         "rollback" => {
+            if arg(&args[1..], "--root").is_none() {
+                return cmd_rollback_plane(&args[1..]).await;
+            }
             let root = root_of(&args[1..])?;
             let pos = positional(&args[1..]);
             let (worker, version) = (
@@ -304,6 +310,9 @@ async fn run(args: Vec<String>) -> Result<(), String> {
             Ok(())
         }
         "versions" => {
+            if arg(&args[1..], "--root").is_none() {
+                return cmd_versions_plane(&args[1..]).await;
+            }
             let root = root_of(&args[1..])?;
             let pos = positional(&args[1..]);
             match pos.first().map(String::as_str) {
@@ -2231,11 +2240,93 @@ async fn cmd_dev(args: &[String]) -> Result<(), String> {
     session.wait().await.map_err(|e| e.to_string())
 }
 
+async fn plane_worker_base(
+    args: &[String],
+) -> Result<(vrt_local::plane::PlaneClient, String), String> {
+    let worker = plane_worker_name(args)?;
+    let (client, cell, team) = plane_context(args).await?;
+    Ok((
+        client,
+        format!(
+            "/api/v1/cells/{cell}/teams/{team}/workers/{}",
+            vrt_local::plane::id_segment(&worker)?
+        ),
+    ))
+}
+
+async fn cmd_versions_plane(args: &[String]) -> Result<(), String> {
+    let (client, base) = plane_worker_base(args).await?;
+    print_json(&client.get(&format!("{base}/versions")).await?);
+    Ok(())
+}
+
+async fn cmd_rollback_plane(args: &[String]) -> Result<(), String> {
+    let pos = positional(args);
+    if pos.len() != 1 {
+        return Err("control-plane rollback requires exactly one version_id positional argument".into());
+    }
+    let version = &pos[0];
+    let (client, base) = plane_worker_base(args).await?;
+    let out = client
+        .post(
+            &format!(
+                "{base}/versions/{}/activate",
+                vrt_local::plane::id_segment(version)?
+            ),
+            serde_json::json!({}),
+        )
+        .await?;
+    print_json(&out);
+    Ok(())
+}
+
+async fn cmd_hostnames_plane(args: &[String], sub: &str) -> Result<(), String> {
+    let (client, base) = plane_worker_base(args).await?;
+    let pos = positional(args);
+    match sub {
+        "ls" => {
+            if !pos.is_empty() {
+                return Err("control-plane hostnames ls takes no positional arguments".into());
+            }
+            let detail = client.get(&base).await?;
+            print_json(&serde_json::json!({
+                "hostnames": detail.get("hostnames").cloned().unwrap_or_else(|| serde_json::json!([]))
+            }));
+        }
+        "add" | "rm" => {
+            if pos.len() != 1 {
+                return Err("control-plane hostnames add|rm requires exactly one hostname".into());
+            }
+            let hostname = &pos[0];
+            vrt_local::plane::validate_hostname_input(hostname)?;
+            let segment = vrt_local::plane::id_segment(hostname)?;
+            let out = if sub == "add" {
+                client
+                    .post(
+                        &format!("{base}/hostnames"),
+                        serde_json::json!({"hostname": hostname}),
+                    )
+                    .await?
+            } else {
+                client
+                    .delete(&format!("{base}/hostnames/{segment}"))
+                    .await?
+            };
+            print_json(&out);
+        }
+        _ => return Err("hostnames add|rm|ls".into()),
+    }
+    Ok(())
+}
+
 async fn cmd_hostnames(args: &[String]) -> Result<(), String> {
     let sub = args
         .first()
         .map(String::as_str)
         .ok_or("add|rm|ls required")?;
+    if arg(&args[1..], "--root").is_none() {
+        return cmd_hostnames_plane(&args[1..], sub).await;
+    }
     let root = root_of(&args[1..])?;
     let pos = positional(&args[1..]);
     let worker = pos.first().ok_or("worker required")?.clone();
@@ -2270,7 +2361,7 @@ async fn cmd_hostnames(args: &[String]) -> Result<(), String> {
     }
 }
 
-fn plane_secret_worker(args: &[String]) -> Result<String, String> {
+fn plane_worker_name(args: &[String]) -> Result<String, String> {
     let worker = arg(args, "--worker")
         .or_else(|| arg(args, "--name"))
         .ok_or("control-plane secret commands require --worker <name> (or --name <name>)")?;
@@ -2289,7 +2380,7 @@ fn plane_secret_key(args: &[String]) -> Result<String, String> {
 }
 
 async fn cmd_secret_plane(args: &[String], sub: &str) -> Result<(), String> {
-    let worker = plane_secret_worker(args)?;
+    let worker = plane_worker_name(args)?;
     let (client, cell, team) = plane_context(args).await?;
     let base = format!(
         "/api/v1/cells/{cell}/teams/{team}/workers/{}/secrets",
