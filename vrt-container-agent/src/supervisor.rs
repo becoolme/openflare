@@ -57,6 +57,11 @@ pub struct SupervisorConfig {
     /// Production must enable this; unit reconciliation tests disable it because
     /// they intentionally use a nonexistent upstream Docker socket.
     pub provision_tenant_networks: bool,
+    /// Whether reconcile enforces host DOCKER-USER isolation rules for those
+    /// tenant bridges. Production must enable this together with network
+    /// provisioning; unit tests disable it because they do not run in the host
+    /// network namespace or carry NET_ADMIN.
+    pub enforce_tenant_network_isolation: bool,
 }
 
 impl SupervisorConfig {
@@ -401,6 +406,80 @@ impl Supervisor {
         }
     }
 
+    /// Provision the scoped bridge and prove its host forward-path isolation
+    /// before exposing a tenant Docker socket. Network creation without the
+    /// firewall rule must not start the tenant: bridge membership alone is not
+    /// a cross-tenant boundary on Docker-compatible development topologies.
+    async fn prepare_tenant_network(&self, tenant_id: &str) -> io::Result<()> {
+        let session_id = vrt_config::session_id_for_tenant(tenant_id);
+        let mut docker = crate::DockerControl::new(
+            self.config.upstream_path.clone(),
+            self.config.upstream_connect_timeout,
+        );
+        let network_id = docker
+            .ensure_tenant_network(&session_id, &session_id)
+            .await?;
+        if self.config.enforce_tenant_network_isolation {
+            let interface = crate::network_interface_name(&network_id)?;
+            crate::HostFirewall::new()
+                .ensure_interface(&interface)
+                .await?;
+        }
+        Ok(())
+    }
+
+    async fn stop_all_tenants(&mut self) {
+        let tenants: Vec<String> = self.tenants.keys().cloned().collect();
+        for tenant in tenants {
+            if let Some(runtime) = self.tenants.remove(&tenant) {
+                tracing::warn!(tenant = %tenant, "stopping container tenant agent because network isolation is unverified");
+                Self::stop_tenant(runtime, self.config.shutdown_timeout).await;
+            }
+        }
+    }
+
+    /// Best-effort data-plane quarantine after firewall reconciliation fails.
+    /// Stopping tenant agents prevents workerd from starting replacement
+    /// containers while enforcement is unverified; stopping the existing exact
+    /// session containers closes the already-running east-west data path. Both
+    /// operations are scoped by Docker labels re-checked client-side.
+    async fn quarantine_tenant_sessions(&self, sessions: &BTreeSet<String>) {
+        let mut docker = crate::DockerControl::new(
+            self.config.upstream_path.clone(),
+            self.config.upstream_connect_timeout,
+        );
+        for session in sessions {
+            let containers = match docker.list_session_containers(session).await {
+                Ok(containers) => containers,
+                Err(error) => {
+                    tracing::warn!(session = %session, error = %error, "container quarantine list failed");
+                    continue;
+                }
+            };
+            for container in containers {
+                if !container.state.eq_ignore_ascii_case("running") {
+                    continue;
+                }
+                let target = if container.id.is_empty() {
+                    container.primary_name()
+                } else {
+                    Some(container.id.clone())
+                };
+                let Some(target) = target else {
+                    continue;
+                };
+                if let Err(error) = docker
+                    .stop_container(&target, self.config.reaper_stop_grace_seconds)
+                    .await
+                {
+                    tracing::warn!(session = %session, error = %error, "container quarantine stop failed");
+                } else {
+                    tracing::warn!(session = %session, "container quarantined while network isolation is unverified");
+                }
+            }
+        }
+    }
+
     /// One reconciliation step. Exposed for tests; invalid descriptors remove
     /// the affected runtime only when the file can be bound to that tenant by
     /// name. Capacity failure clears the whole desired set and therefore stops
@@ -475,6 +554,35 @@ impl Supervisor {
             );
             match docker.list_tenant_networks().await {
                 Ok(networks) => {
+                    let mut firewall_interfaces = BTreeSet::new();
+                    for network in &networks {
+                        if !network.exact_owned_shape() {
+                            continue;
+                        }
+                        match crate::network_interface_name(&network.id) {
+                            Ok(interface) => {
+                                firewall_interfaces.insert(interface);
+                            }
+                            Err(error) => {
+                                tracing::warn!(network = %network.name, error = %error, "container tenant network bridge interface derivation failed");
+                            }
+                        }
+                    }
+                    if self.config.enforce_tenant_network_isolation {
+                        if let Err(error) = crate::HostFirewall::new()
+                            .reconcile_interfaces(&firewall_interfaces)
+                            .await
+                        {
+                            tracing::warn!(error = %error, "container tenant network firewall reconciliation failed");
+                            let sessions: BTreeSet<String> = networks
+                                .iter()
+                                .filter(|network| network.exact_owned_shape())
+                                .map(|network| network.name.clone())
+                                .collect();
+                            self.stop_all_tenants().await;
+                            self.quarantine_tenant_sessions(&sessions).await;
+                        }
+                    }
                     for network in networks {
                         if !network.exact_owned_shape() || desired_sessions.contains(&network.name)
                         {
@@ -497,13 +605,8 @@ impl Supervisor {
             if self.tenants.contains_key(&provision.tenant_id) {
                 continue;
             }
-            let session_id = vrt_config::session_id_for_tenant(&provision.tenant_id);
-            let mut docker = crate::DockerControl::new(
-                self.config.upstream_path.clone(),
-                self.config.upstream_connect_timeout,
-            );
             if self.config.provision_tenant_networks {
-                if let Err(error) = docker.ensure_tenant_network(&session_id, &session_id).await {
+                if let Err(error) = self.prepare_tenant_network(&provision.tenant_id).await {
                     tracing::warn!(tenant = %provision.tenant_id, error = %error, "container tenant network provisioning failed");
                     continue;
                 }
@@ -527,14 +630,8 @@ impl Supervisor {
                     if provision.fingerprint() == fingerprint {
                         tracing::warn!(tenant = %tenant, "container tenant agent exited; restarting");
                         if self.config.provision_tenant_networks {
-                            let session_id =
-                                vrt_config::session_id_for_tenant(&provision.tenant_id);
-                            let mut docker = crate::DockerControl::new(
-                                self.config.upstream_path.clone(),
-                                self.config.upstream_connect_timeout,
-                            );
                             if let Err(error) =
-                                docker.ensure_tenant_network(&session_id, &session_id).await
+                                self.prepare_tenant_network(&provision.tenant_id).await
                             {
                                 tracing::warn!(tenant = %tenant, error = %error, "container tenant network reprovisioning failed");
                                 continue;
@@ -659,6 +756,7 @@ mod tests {
             reaper_stop_grace_seconds: 1,
             lease_watch: None,
             provision_tenant_networks: false,
+            enforce_tenant_network_isolation: false,
         }
     }
 

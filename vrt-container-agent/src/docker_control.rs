@@ -243,7 +243,11 @@ impl DockerControl {
     /// agent. Network names are derived from the workerd session, never from
     /// tenant-controlled input; an existing same-name network without the exact
     /// ownership labels is a configuration/attack error, not something to adopt.
-    pub async fn ensure_tenant_network(&mut self, name: &str, session_id: &str) -> io::Result<()> {
+    pub async fn ensure_tenant_network(
+        &mut self,
+        name: &str,
+        session_id: &str,
+    ) -> io::Result<String> {
         if self.inspect_network(name).await?.is_some() {
             return self.validate_tenant_network(name, session_id).await;
         }
@@ -274,7 +278,11 @@ impl DockerControl {
         self.validate_tenant_network(name, session_id).await
     }
 
-    async fn validate_tenant_network(&mut self, name: &str, session_id: &str) -> io::Result<()> {
+    async fn validate_tenant_network(
+        &mut self,
+        name: &str,
+        session_id: &str,
+    ) -> io::Result<String> {
         let network = self
             .inspect_network(name)
             .await?
@@ -294,7 +302,16 @@ impl DockerControl {
                 "same-name Docker network exists without exact tenant ownership shape",
             ));
         }
-        Ok(())
+        let id = network
+            .get("Id")
+            .and_then(serde_json::Value::as_str)
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "Docker tenant network Id was not a string",
+                )
+            })?;
+        Ok(id.to_string())
     }
 
     async fn inspect_network(&mut self, name: &str) -> io::Result<Option<serde_json::Value>> {

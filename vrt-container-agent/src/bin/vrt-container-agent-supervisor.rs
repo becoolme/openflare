@@ -225,6 +225,7 @@ fn parse_args(args: &[String]) -> Result<ParseOutcome, String> {
         reaper_stop_grace_seconds,
         lease_watch,
         provision_tenant_networks: true,
+        enforce_tenant_network_isolation: true,
     };
     config.validate()?;
     Ok(ParseOutcome::Run(Box::new(config)))

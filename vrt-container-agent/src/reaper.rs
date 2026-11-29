@@ -105,10 +105,10 @@ impl DockerReaperControl for DockerControl {
 }
 
 /// Tracks live workerd `/containers/<app>/wait` monitor connections. workerd
-/// starts that RPC automatically after every container start, including the
-/// adoption path, so the open connection is a truthful ownership signal: a
+/// uses that RPC, the open connection is a truthful ownership signal: a
 /// workerd ContainerClient is still managing the container. It is not Docker
 /// control traffic inference and it is not a claim about tenant dataplane use.
+/// Applications that never invoke monitor do not gain this protection.
 #[derive(Clone, Default)]
 pub struct OwnershipTracker {
     inner: Arc<Mutex<HashMap<String, usize>>>,

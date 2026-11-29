@@ -22,6 +22,10 @@ async function startAndWaitForPort(container, port, timeoutMs = 15000) {
 export class ContainerActor extends DurableObject {
   async fetch() {
     const response = await startAndWaitForPort(this.ctx.container, 80);
+    if (!this.monitorStarted) {
+      this.monitorStarted = true;
+      this.ctx.waitUntil(this.ctx.container.monitor().catch(() => {}));
+    }
     const body = await response.text();
     return Response.json({
       status: response.status,

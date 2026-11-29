@@ -121,7 +121,8 @@ ARG VRT_GID=10001
 # without them every external fetch dies at startup.
 RUN set -eux; \
     apt-get update; \
-    apt-get install -y --no-install-recommends ca-certificates; \
+    apt-get install -y --no-install-recommends ca-certificates iptables libcap2-bin; \
+    setcap cap_net_admin+ep /usr/sbin/xtables-nft-multi; \
     rm -rf /var/lib/apt/lists/*; \
     groupadd --system --gid "${VRT_GID}" vrt; \
     useradd --system --uid "${VRT_UID}" --gid vrt --home-dir /data vrt; \
