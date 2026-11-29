@@ -211,7 +211,7 @@ before they reach stderr, so config values are not echoed back.
 | `main` | supported — entrypoint module path | `project_cfg.rs:543` |
 | `compatibility_date` | supported — passed through to workerd | `project_cfg.rs:546` |
 | `compatibility_flags` | supported — array of strings | `project_cfg.rs:552` |
-| `vars` | supported — string table; non-strings JSON-encoded as text bindings | `project_cfg.rs:565` |
+| `vars` | supported — standalone non-strings JSON-encode as text bindings; control-plane deploy preserves them as typed version-scoped `jsonVars` | `project_cfg.rs:565` |
 | `kv_namespaces` | supported — see [KV](bindings/kv.md); per-entry keys `binding`, `id`, `preview_id`, `remote` | `project_cfg.rs:578` |
 | `d1_databases` | supported — see [D1](bindings/d1.md); per-entry keys `binding`, `database_name`, `database_id`, `preview_database_id`, `remote` | `project_cfg.rs:601` |
 | `hyperdrive` | supported — see [Hyperdrive](bindings/hyperdrive.md); per-entry keys `binding`, `id`, `database_tenant`, `localConnectionString`, `remote` | `project_cfg.rs:639` |
