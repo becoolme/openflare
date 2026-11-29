@@ -1,0 +1,31 @@
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import { existsSync, readFileSync } from 'node:fs'
+
+test('control-plane CLI contract e2e is wired into local and CI gates', () => {
+  const scriptPath = 'scripts/test/control-plane-cli-e2e.mjs'
+  assert.equal(existsSync(scriptPath), true)
+
+  const pkg = JSON.parse(readFileSync('package.json', 'utf8'))
+  assert.equal(
+    pkg.scripts['test:cli-plane'],
+    'cargo build --locked -p vrt-local --bin of && node scripts/test/control-plane-cli-e2e.mjs'
+  )
+  assert.match(pkg.scripts.test, /npm run test:cli-plane/)
+
+  const ci = readFileSync('.github/workflows/ci.yml', 'utf8')
+  assert.match(ci, /control-plane CLI contract e2e/)
+  assert.match(ci, /node scripts\/test\/control-plane-cli-e2e\.mjs/)
+
+  const script = readFileSync(scriptPath, 'utf8')
+  for (const required of [
+    'deploy-source',
+    'secretPuts',
+    'do not support --follow',
+    'super-secret-value',
+    'hostnames',
+    'rollback',
+  ]) {
+    assert.match(script, new RegExp(required.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')))
+  }
+})

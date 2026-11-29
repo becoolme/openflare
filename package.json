@@ -20,7 +20,8 @@
     "test:contract": "node contract/check-egress-deny-ranges.mjs && node contract/gen-facade-requests.mjs --check",
     "test:docs": "node docs/check-docs.mjs",
     "test:rust": "cargo test --workspace --offline",
-    "test": "npm run facade:check && npm run test:facade && npm run test:pin && npm run test:contract && npm run test:docs && npm run test:conformance && npm run test:rust",
-    "test:conformance": "node --test conformance/test/*.test.mjs"
+    "test": "npm run facade:check && npm run test:facade && npm run test:pin && npm run test:contract && npm run test:docs && npm run test:conformance && npm run test:cli-plane && npm run test:rust",
+    "test:conformance": "node --test conformance/test/*.test.mjs",
+    "test:cli-plane": "cargo build --locked -p vrt-local --bin of && node scripts/test/control-plane-cli-e2e.mjs"
   }
 }
