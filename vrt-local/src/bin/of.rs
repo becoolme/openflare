@@ -63,6 +63,7 @@ USAGE:
   of secret rm  [--profile <p>] --worker <name> <KEY>
   of secret ls  [--profile <p>] --worker <name>
   of status  --root <dir>
+  of status [--profile <name>] --worker <name>                 (control plane)
   of versions --root <dir> <worker>
   of versions list --root <dir> <worker>
   of versions list [--profile <p>] --worker <name>           (control plane)
@@ -284,6 +285,11 @@ async fn run(args: Vec<String>) -> Result<(), String> {
         "hostnames" => cmd_hostnames(&args[1..]).await,
         "secret" => cmd_secret(&args[1..]).await,
         "status" => {
+            if arg(&args[1..], "--root").is_none() {
+                let (client, base) = plane_worker_base(&args[1..]).await?;
+                print_json(&client.get(&base).await?);
+                return Ok(());
+            }
             let root = root_of(&args[1..])?;
             let st = direct(&root, |l| {
                 serde_json::to_value(l.status()?).map_err(|_| LocalError::State("serde"))
