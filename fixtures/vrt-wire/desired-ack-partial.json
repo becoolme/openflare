@@ -5,6 +5,9 @@
     "assets": true,
     "browser": true,
     "cache": true,
+    "containerInstanceTypes": true,
+    "containerMaxInstances": true,
+    "containers": true,
     "cron": true,
     "d1": true,
     "d1CellOps": true,
@@ -27,8 +30,7 @@
     "workerLoader": true,
     "workflows": true,
     "workflowsCrossWorker": true,
-    "workflowsOps": true,
-    "containers": true
+    "workflowsOps": true
   },
   "envelopeDigest": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
   "fenceRevision": 5,

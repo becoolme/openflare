@@ -3701,11 +3701,16 @@ fn validate_tenant(tenant: &TenantDesired) -> Result<(), ConfigError> {
                     {
                         return Err(ConfigError::Identifier("containers.imageName"));
                     }
+                    if container.max_instances.is_some_and(|max| max > 1024) {
+                        return Err(ConfigError::Identifier("containers.maxInstances"));
+                    }
                 }
                 snapshot_protocol::compute_desired::ContainerSchedulingPolicy::DurableObject => {
-                    if container.image_name.is_some()
-                        || container.named_images.len()
-                            > snapshot_protocol::compute_desired::MAX_CONTAINER_NAMED_IMAGES
+                    if container.image_name.is_some() || container.max_instances.is_some() {
+                        return Err(ConfigError::Identifier("containers.maxInstances"));
+                    }
+                    if container.named_images.len()
+                        > snapshot_protocol::compute_desired::MAX_CONTAINER_NAMED_IMAGES
                     {
                         return Err(ConfigError::Identifier("containers.namedImages"));
                     }

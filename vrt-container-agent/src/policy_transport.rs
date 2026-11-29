@@ -6,22 +6,30 @@
 //! trailing bytes, and non-create request bodies are never interpreted.
 
 use std::io;
+use std::path::PathBuf;
 use std::time::Duration;
 
 use tokio::io::{copy_bidirectional, AsyncReadExt, AsyncWriteExt};
 use tokio::net::UnixStream;
 
-use crate::policy::{enforce_create_policy, PolicyConfig, PolicyError};
+use crate::docker_control::DockerControl;
+use crate::policy::{
+    container_state_counts_toward_quota, create_body_image_digest, enforce_create_policy,
+    quota_key_for_container_name, PolicyConfig, PolicyError,
+};
 use crate::reaper::{valid_activity_base, OwnershipTracker};
 
 const MAX_HEAD_BYTES: usize = 64 * 1024;
 const READ_TIMEOUT: Duration = Duration::from_secs(5);
+const CREATE_RESPONSE_TIMEOUT: Duration = Duration::from_secs(15);
 
 pub async fn proxy_with_policy(
     mut client: UnixStream,
     mut upstream: UnixStream,
     policy: &PolicyConfig,
     ownership: &OwnershipTracker,
+    control_upstream_path: PathBuf,
+    control_connect_timeout: Duration,
 ) -> io::Result<(u64, u64)> {
     let head = match read_request_head(&mut client).await? {
         Some(head) => head,
@@ -72,6 +80,66 @@ pub async fn proxy_with_policy(
         }
     };
 
+    let quota_key = match quota_key_for_create(&framed.body, create_name.as_deref(), policy) {
+        Ok(key) => key,
+        Err(reason) => {
+            tracing::warn!(reason, "container create rejected by quota identity policy");
+            write_simple_error(&mut client, 400, &reason).await?;
+            return Ok((0, 0));
+        }
+    };
+    let _quota_guard = if let Some(key) = &quota_key {
+        let lock = policy.container_quota_locks.lock_for(key);
+        let guard = lock.lock_owned().await;
+        let session_id = policy
+            .container_quota_session_id
+            .as_deref()
+            .ok_or_else(|| io::Error::other("container quota session missing"))?;
+        let quota = policy
+            .container_instance_quotas
+            .get(key)
+            .ok_or_else(|| io::Error::other("container quota missing"))?;
+        let mut control = DockerControl::new(control_upstream_path, control_connect_timeout);
+        let containers = match control.list_session_containers(session_id).await {
+            Ok(containers) => containers,
+            Err(error) => {
+                tracing::warn!(%error, "container quota admission could not list Docker containers");
+                write_simple_error(
+                    &mut client,
+                    503,
+                    "container concurrency quota admission unavailable",
+                )
+                .await?;
+                return Ok((0, 0));
+            }
+        };
+        let active = containers
+            .iter()
+            .filter(|container| container_state_counts_toward_quota(&container.state))
+            .filter(|container| {
+                container.primary_name().is_some_and(|name| {
+                    quota_key_for_container_name(
+                        &name,
+                        session_id,
+                        &policy.container_instance_quotas,
+                    ) == Some(key.as_str())
+                })
+            })
+            .count();
+        if active >= quota.max_instances as usize {
+            write_simple_error(
+                &mut client,
+                409,
+                "container concurrency quota exceeded for this application",
+            )
+            .await?;
+            return Ok((0, 0));
+        }
+        Some(guard)
+    } else {
+        None
+    };
+
     if rewritten == framed.body {
         upstream.write_all(&framed.original_wire).await?;
     } else {
@@ -80,6 +148,13 @@ pub async fn proxy_with_policy(
             .await?;
     }
     upstream.write_all(&framed.trailing).await?;
+    if quota_key.is_some() {
+        // Admission must cover acceptance by Docker, not merely the pre-create
+        // list. Read the first bounded response head while still holding the
+        // per-key mutex; subsequent bytes (including error bodies) are opaque.
+        let response_head = read_response_head(&mut upstream).await?;
+        client.write_all(&response_head).await?;
+    }
     copy_bidirectional(&mut client, &mut upstream).await
 }
 
@@ -90,6 +165,95 @@ struct RequestHead {
     headers: Vec<(String, String)>,
     head_len: usize,
     raw: Vec<u8>,
+}
+
+fn quota_key_for_create(
+    body: &[u8],
+    name: Option<&str>,
+    policy: &PolicyConfig,
+) -> Result<Option<String>, String> {
+    if policy.container_instance_quotas.is_empty() {
+        return Ok(None);
+    }
+    let Some(session_id) = policy.container_quota_session_id.as_deref() else {
+        return Ok(None);
+    };
+    let Some(digest) = create_body_image_digest(body) else {
+        return Ok(None);
+    };
+    if !policy
+        .container_instance_quotas
+        .values()
+        .any(|quota| quota.image_digest == digest)
+    {
+        return Ok(None);
+    }
+    let name = name.ok_or_else(|| {
+        "quota-governed container image requires an exact workerd container name".to_string()
+    })?;
+    // The platform sidecar is infrastructure even if a tenant intentionally
+    // selects the same image digest as the interceptor image. Only the app
+    // container counts against the application concurrency quota.
+    if name.ends_with("-proxy") {
+        return Ok(None);
+    }
+    let key = quota_key_for_container_name(name, session_id, &policy.container_instance_quotas)
+        .ok_or_else(|| {
+            "quota-governed container image has an unrecognized workerd container name".to_string()
+        })?;
+    let quota = policy
+        .container_instance_quotas
+        .get(key)
+        .ok_or_else(|| "container quota key missing".to_string())?;
+    if quota.image_digest != digest {
+        return Err("container image digest does not match the quota-governed application".into());
+    }
+    Ok(Some(key.to_string()))
+}
+
+async fn read_response_head(upstream: &mut UnixStream) -> io::Result<Vec<u8>> {
+    let mut raw = Vec::new();
+    let mut chunk = [0u8; 8192];
+    loop {
+        if find_head_end(&raw).is_some() {
+            break;
+        }
+        if raw.len() >= MAX_HEAD_BYTES {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "Docker response head too large",
+            ));
+        }
+        let read = tokio::time::timeout(CREATE_RESPONSE_TIMEOUT, upstream.read(&mut chunk))
+            .await
+            .map_err(|_| {
+                io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "timed out reading Docker response head",
+                )
+            })??;
+        if read == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "Docker closed before create response head",
+            ));
+        }
+        raw.extend_from_slice(&chunk[..read]);
+    }
+    let head_len = find_head_end(&raw).expect("checked");
+    let mut parsed_headers = [httparse::EMPTY_HEADER; 128];
+    let mut response = httparse::Response::new(&mut parsed_headers);
+    if !response
+        .parse(&raw[..head_len])
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "malformed Docker response head"))?
+        .is_complete()
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "incomplete Docker response head",
+        ));
+    }
+    Ok(raw)
 }
 
 /// Rewrite only the request target in the first HTTP line, preserving the
@@ -527,7 +691,9 @@ async fn write_simple_error(client: &mut UnixStream, status: u16, reason: &str) 
         400 => "Bad Request",
         403 => "Forbidden",
         413 => "Payload Too Large",
+        409 => "Conflict",
         431 => "Request Header Fields Too Large",
+        503 => "Service Unavailable",
         _ => "Internal Server Error",
     };
     let escaped = reason.replace('\\', "\\\\").replace('"', "\\\"");
@@ -606,13 +772,200 @@ mod tests {
         assert!(text.ends_with("trailing"));
     }
 
+    async fn fake_control_list(
+        dir: &tempfile::TempDir,
+        body: String,
+    ) -> (PathBuf, tokio::task::JoinHandle<()>) {
+        let path = dir.path().join("control.sock");
+        let listener = tokio::net::UnixListener::bind(&path).unwrap();
+        let task = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut head = Vec::new();
+            let mut chunk = [0u8; 1024];
+            while !head.windows(4).any(|window| window == b"\r\n\r\n") {
+                let read = stream.read(&mut chunk).await.unwrap();
+                assert!(read > 0);
+                head.extend_from_slice(&chunk[..read]);
+            }
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            stream.write_all(response.as_bytes()).await.unwrap();
+            stream.shutdown().await.unwrap();
+        });
+        (path, task)
+    }
+
+    fn quota_test_shape() -> (String, String, String, String) {
+        (
+            "vrt-session".to_string(),
+            "a".repeat(64),
+            "b".repeat(64),
+            format!("sha256:{}", "c".repeat(64)),
+        )
+    }
+
+    fn quota_policy(session: &str, key: &str, digest: &str, max_instances: u32) -> PolicyConfig {
+        PolicyConfig::new(
+            "runsc".to_string(),
+            BTreeSet::from([digest.to_string()]),
+            1_000_000_000,
+            256 * 1024 * 1024,
+        )
+        .with_container_instance_quotas(
+            std::collections::BTreeMap::from([(
+                key.to_string(),
+                crate::ContainerInstanceQuota {
+                    max_instances,
+                    image_digest: digest.to_string(),
+                },
+            )]),
+            session.to_string(),
+        )
+    }
+
+    fn governed_create_request(session: &str, key: &str, actor: &str, digest: &str) -> Vec<u8> {
+        let name = format!("workerd-{session}-{key}-{actor}");
+        let body = format!(
+            "{{\"Image\":\"registry.example/app@{digest}\",\"HostConfig\":{{\"NetworkMode\":\"container:{name}-proxy\",\"NanoCpus\":0,\"Memory\":0}}}}"
+        );
+        format!(
+            "POST /containers/create?name={name} HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+            body.len(),
+            body
+        )
+        .into_bytes()
+    }
+
+    #[test]
+    fn governed_create_shape_passes_policy_and_maps_quota_identity() {
+        let (session, key, actor, digest) = quota_test_shape();
+        let policy = quota_policy(&session, &key, &digest, 1);
+        let request = governed_create_request(&session, &key, &actor, &digest);
+        let text = String::from_utf8(request).unwrap();
+        let body = text.split("\r\n\r\n").nth(1).unwrap().as_bytes();
+        let name = format!("workerd-{session}-{key}-{actor}");
+        enforce_create_policy(body, Some(&name), &policy).unwrap();
+        assert_eq!(
+            quota_key_for_create(body, Some(&name), &policy).unwrap(),
+            Some(key)
+        );
+    }
+
+    #[tokio::test]
+    async fn quota_exhaustion_rejects_create_before_reaching_upstream() {
+        let ownership = OwnershipTracker::default();
+        let dir = tempfile::tempdir().unwrap();
+        let (session, key, actor, digest) = quota_test_shape();
+        let app_name = format!("workerd-{session}-{key}-{actor}");
+        let list = serde_json::json!([{
+            "Id":"existing",
+            "Names":[format!("/{app_name}")],
+            "State":"running",
+            "Labels":{"dev.workerd.session":session}
+        }])
+        .to_string();
+        let (control_path, control_task) = fake_control_list(&dir, list).await;
+        let policy = quota_policy(&session, &key, &digest, 1);
+        let (agent_client, mut client) = UnixStream::pair().unwrap();
+        let (agent_upstream, mut upstream) = UnixStream::pair().unwrap();
+        let task = tokio::spawn(async move {
+            proxy_with_policy(
+                agent_client,
+                agent_upstream,
+                &policy,
+                &ownership,
+                control_path,
+                Duration::from_secs(1),
+            )
+            .await
+        });
+        client
+            .write_all(&governed_create_request(&session, &key, &actor, &digest))
+            .await
+            .unwrap();
+        let mut response = Vec::new();
+        while client.read_buf(&mut response).await.unwrap() > 0 {}
+        let response = String::from_utf8(response).unwrap();
+        assert!(response.starts_with("HTTP/1.1 409"));
+        assert!(response.contains("concurrency quota exceeded"));
+        let mut byte = [0u8; 1];
+        match tokio::time::timeout(Duration::from_millis(30), upstream.read(&mut byte)).await {
+            Err(_) => {}
+            Ok(Ok(0)) => {}
+            Ok(Ok(read)) => panic!("quota-exhausted create forwarded {read} byte(s) upstream"),
+            Ok(Err(error)) => panic!("upstream probe failed: {error}"),
+        }
+        control_task.await.unwrap();
+        tokio::time::timeout(Duration::from_secs(1), task)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn quota_admission_forwards_create_and_releases_after_response_head() {
+        let ownership = OwnershipTracker::default();
+        let dir = tempfile::tempdir().unwrap();
+        let (session, key, actor, digest) = quota_test_shape();
+        let (control_path, control_task) = fake_control_list(&dir, "[]".to_string()).await;
+        let policy = quota_policy(&session, &key, &digest, 1);
+        let (agent_client, mut client) = UnixStream::pair().unwrap();
+        let (agent_upstream, mut upstream) = UnixStream::pair().unwrap();
+        let task = tokio::spawn(async move {
+            proxy_with_policy(
+                agent_client,
+                agent_upstream,
+                &policy,
+                &ownership,
+                control_path,
+                Duration::from_secs(1),
+            )
+            .await
+        });
+        client
+            .write_all(&governed_create_request(&session, &key, &actor, &digest))
+            .await
+            .unwrap();
+        client.shutdown().await.unwrap();
+        let mut request_byte = [0u8; 1];
+        upstream.read_exact(&mut request_byte).await.unwrap();
+        upstream
+            .write_all(b"HTTP/1.1 201 Created\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{}")
+            .await
+            .unwrap();
+        drop(upstream);
+        let mut response = Vec::new();
+        while client.read_buf(&mut response).await.unwrap() > 0 {}
+        let response = String::from_utf8(response).unwrap();
+        assert!(response.starts_with("HTTP/1.1 201 Created\r\n"));
+        assert!(response.ends_with("{}"));
+        control_task.await.unwrap();
+        tokio::time::timeout(Duration::from_secs(1), task)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+    }
+
     #[tokio::test]
     async fn network_mutation_is_rejected_before_reaching_upstream() {
         let ownership = OwnershipTracker::default();
         let (agent_client, mut client) = UnixStream::pair().unwrap();
         let (agent_upstream, _upstream) = UnixStream::pair().unwrap();
         let task = tokio::spawn(async move {
-            proxy_with_policy(agent_client, agent_upstream, &policy(), &ownership).await
+            proxy_with_policy(
+                agent_client,
+                agent_upstream,
+                &policy(),
+                &ownership,
+                PathBuf::from("/nonexistent-docker.sock"),
+                Duration::from_millis(10),
+            )
+            .await
         });
         client
             .write_all(
@@ -639,7 +992,15 @@ mod tests {
         let (agent_upstream, mut upstream) = UnixStream::pair().unwrap();
         let task = tokio::spawn({
             let ownership = ownership.clone();
-            async move { proxy_with_policy(agent_client, agent_upstream, &policy(), &ownership).await }
+            async move { proxy_with_policy(
+                agent_client,
+                agent_upstream,
+                &policy(),
+                &ownership,
+                PathBuf::from("/nonexistent-docker.sock"),
+                Duration::from_millis(10),
+            )
+            .await }
         });
         client
             .write_all(b"POST /containers/app/wait HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\n\r\n")

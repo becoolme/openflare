@@ -19,11 +19,11 @@ use tokio::sync::watch;
 use tokio::task::JoinHandle;
 
 use crate::{
-    serve, AgentConfig, ControlAuthConfig, ImageResourceCeiling, PolicyConfig, ReaperConfig,
-    ReaperControlConfig,
+    serve, AgentConfig, ContainerInstanceQuota, ControlAuthConfig, ImageResourceCeiling,
+    PolicyConfig, ReaperConfig, ReaperControlConfig,
 };
 
-pub const TENANT_DESCRIPTOR_SCHEMA: &str = "vrt-container-tenant/v2";
+pub const TENANT_DESCRIPTOR_SCHEMA: &str = "vrt-container-tenant/v3";
 pub const MAX_TENANT_DESCRIPTOR_BYTES: usize = 64 * 1024;
 pub const MAX_TENANT_IMAGE_DIGESTS: usize = 1024;
 
@@ -119,6 +119,7 @@ pub struct TenantProvision {
     pub tenant_id: String,
     pub image_digests: BTreeSet<String>,
     pub image_resource_ceilings: BTreeMap<String, ImageResourceCeiling>,
+    pub container_instance_quotas: BTreeMap<String, ContainerInstanceQuota>,
     pub reaper: bool,
 }
 
@@ -144,6 +145,24 @@ impl TenantProvision {
                 return Err("imageResources keys must be authorized imageDigests".to_string());
             }
         }
+        if self.container_instance_quotas.len() > 1024 {
+            return Err("too many containerQuotas entries".to_string());
+        }
+        for (unique_key, quota) in &self.container_instance_quotas {
+            if unique_key.len() != 64
+                || !unique_key
+                    .bytes()
+                    .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
+            {
+                return Err("containerQuotas keys must be 64 lowercase hex uniqueKeys".to_string());
+            }
+            if quota.max_instances > 1024 {
+                return Err("containerQuotas maxInstances outside platform bounds".to_string());
+            }
+            if !self.image_digests.contains(&quota.image_digest) {
+                return Err("containerQuotas imageDigest must be authorized".to_string());
+            }
+        }
         Ok(())
     }
 
@@ -164,6 +183,14 @@ impl TenantProvision {
             material.push('\u{3}');
             material.push_str(&ceiling.memory_bytes.to_string());
         }
+        for (unique_key, quota) in &self.container_instance_quotas {
+            material.push('\u{4}');
+            material.push_str(unique_key);
+            material.push('\u{3}');
+            material.push_str(&quota.max_instances.to_string());
+            material.push('\u{3}');
+            material.push_str(&quota.image_digest);
+        }
         material
     }
 }
@@ -175,6 +202,7 @@ struct TenantDescriptorWire {
     tenant_id: String,
     image_digests: BTreeSet<String>,
     image_resources: BTreeMap<String, ImageResourceWire>,
+    container_quotas: BTreeMap<String, ContainerQuotaWire>,
     reaper: bool,
 }
 
@@ -184,6 +212,13 @@ struct ImageResourceWire {
     vcpu_micros: u64,
     memory_mib: u64,
     disk_mb: u64,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct ContainerQuotaWire {
+    max_instances: u32,
+    image_digest: String,
 }
 
 impl ImageResourceWire {
@@ -230,10 +265,24 @@ pub fn parse_tenant_descriptor(bytes: &[u8], file_name: &str) -> Result<TenantPr
     for (digest, resource) in wire.image_resources {
         image_resource_ceilings.insert(digest, resource.ceiling()?);
     }
+    let container_instance_quotas = wire
+        .container_quotas
+        .into_iter()
+        .map(|(key, quota)| {
+            (
+                key,
+                ContainerInstanceQuota {
+                    max_instances: quota.max_instances,
+                    image_digest: quota.image_digest,
+                },
+            )
+        })
+        .collect();
     let provision = TenantProvision {
         tenant_id: wire.tenant_id,
         image_digests: wire.image_digests,
         image_resource_ceilings,
+        container_instance_quotas,
         reaper: wire.reaper,
     };
     provision.validate()?;
@@ -374,7 +423,11 @@ impl Supervisor {
             self.config.policy_memory_bytes,
         )
         .with_platform_sidecar_digests(self.config.platform_image_digests.clone())
-        .with_image_resource_ceilings(provision.image_resource_ceilings.clone());
+        .with_image_resource_ceilings(provision.image_resource_ceilings.clone())
+        .with_container_instance_quotas(
+            provision.container_instance_quotas.clone(),
+            session_id.clone(),
+        );
         let policy = if self.config.provision_tenant_networks {
             base_policy.with_tenant_network(session_id.clone())
         } else {
@@ -757,6 +810,7 @@ mod tests {
             "tenantId": tenant,
             "imageDigests": digests,
             "imageResources": {},
+            "containerQuotas": {},
             "reaper": reaper,
         }))
         .unwrap()
@@ -769,6 +823,7 @@ mod tests {
             "schema": TENANT_DESCRIPTOR_SCHEMA,
             "tenantId": "tenant:alpha",
             "imageDigests": [digest.clone()],
+            "containerQuotas": {},
             "imageResources": {
                 digest.clone(): {"vcpuMicros": 62500, "memoryMib": 256, "diskMb": 2000}
             },
@@ -784,6 +839,7 @@ mod tests {
             "schema": TENANT_DESCRIPTOR_SCHEMA,
             "tenantId": "tenant:alpha",
             "imageDigests": [digest.clone()],
+            "containerQuotas": {},
             "imageResources": {
                 digest.clone(): {"vcpuMicros": 1, "memoryMib": 256, "diskMb": 2000}
             },
@@ -931,6 +987,7 @@ mod tests {
             tenant_id: "tenant:alpha".to_string(),
             image_digests: BTreeSet::from([digest]),
             image_resource_ceilings: BTreeMap::new(),
+            container_instance_quotas: BTreeMap::new(),
             reaper: false,
         };
 

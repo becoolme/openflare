@@ -516,6 +516,8 @@ pub(crate) struct ContainerToml {
     #[serde(default)]
     pub(crate) instance_type: Option<ContainerInstanceTypeToml>,
     #[serde(default)]
+    pub(crate) max_instances: Option<u32>,
+    #[serde(default)]
     pub(crate) images: std::collections::BTreeMap<String, String>,
 }
 
@@ -1957,6 +1959,7 @@ pub fn assemble(
                     class_name: c.class_name.clone(),
                     scheduling_policy: ContainerSchedulingPolicy::Default,
                     instance: Some(container_instance_ceiling(c.instance_type.as_ref())?),
+                    max_instances: Some(c.max_instances.unwrap_or(20)),
                     image_name: Some(image.to_string()),
                     named_images: Vec::new(),
                 });
@@ -1970,6 +1973,16 @@ pub fn assemble(
                 if c.instance_type.is_some() {
                     return Err(LocalError::Worker(
                         "durable_object runtime-selected instances are not implemented",
+                    ));
+                }
+                if c.max_instances.is_some() {
+                    return Err(LocalError::Worker(
+                        "durable_object scheduling forbids max_instances",
+                    ));
+                }
+                if c.max_instances.is_some_and(|max| max > 1024) {
+                    return Err(LocalError::Worker(
+                        "max_instances must be an integer in 0..=1024",
                     ));
                 }
                 if c.images.len() > 100 {
@@ -1995,6 +2008,7 @@ pub fn assemble(
                     class_name: c.class_name.clone(),
                     scheduling_policy: ContainerSchedulingPolicy::DurableObject,
                     instance: None,
+                    max_instances: None,
                     image_name: None,
                     named_images,
                 });
