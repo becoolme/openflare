@@ -1,0 +1,856 @@
+//! Control-plane profiles and the small REST client used by `of`.
+//!
+//! The profile store deliberately mirrors the local-management token
+//! rules: credentials live in one owner-only file under a 0700 config
+//! directory, writes are atomic, and plaintext HTTP is accepted only
+//! for loopback targets (the local all-in-one case). Remote targets
+//! must use HTTPS or an SSH/TLS tunnel exposed on loopback.
+
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+pub const CONFIG_SCHEMA_VERSION: u32 = 1;
+pub const PROFILE_ENV: &str = "OF_PROFILE";
+pub const CONFIG_HOME_ENV: &str = "OF_CONFIG_HOME";
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct PlaneProfile {
+    pub url: String,
+    pub token: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cell_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub team_id: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct PlaneConfig {
+    pub schema_version: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub current_profile: Option<String>,
+    #[serde(default)]
+    pub profiles: BTreeMap<String, PlaneProfile>,
+}
+
+impl Default for PlaneConfig {
+    fn default() -> Self {
+        Self {
+            schema_version: CONFIG_SCHEMA_VERSION,
+            current_profile: None,
+            profiles: BTreeMap::new(),
+        }
+    }
+}
+
+pub fn validate_profile_name(name: &str) -> Result<(), String> {
+    let ok = !name.is_empty()
+        && name.len() <= 63
+        && name
+            .bytes()
+            .enumerate()
+            .all(|(i, b)| b.is_ascii_alphanumeric() || (i > 0 && matches!(b, b'.' | b'_' | b'-')));
+    if ok {
+        Ok(())
+    } else {
+        Err("profile name must be 1-63 chars: ASCII alphanumeric, then . _ -".into())
+    }
+}
+
+pub fn validate_token(token: &str) -> Result<(), String> {
+    if !(32..=256).contains(&token.len()) {
+        return Err("plane token must be 32-256 characters".into());
+    }
+    if !token.bytes().all(|b| (33..=126).contains(&b)) {
+        return Err("plane token must be printable ASCII without whitespace".into());
+    }
+    Ok(())
+}
+
+/// Validate and normalize a control-plane base URL. HTTP is loopback-only;
+/// HTTPS is required elsewhere so bearer credentials are never sent in
+/// plaintext across a network boundary.
+pub fn validate_plane_url(raw: &str) -> Result<String, String> {
+    let url = reqwest::Url::parse(raw).map_err(|e| format!("invalid plane url: {e}"))?;
+    if url.scheme() != "http" && url.scheme() != "https" {
+        return Err("plane url scheme must be http or https".into());
+    }
+    if !url.username().is_empty() || url.password().is_some() {
+        return Err("plane url must not contain userinfo".into());
+    }
+    if url.query().is_some() || url.fragment().is_some() {
+        return Err("plane url must not contain query or fragment".into());
+    }
+    if url.path() != "" && url.path() != "/" {
+        return Err("plane url must be the API origin only (no path)".into());
+    }
+    if url.scheme() == "http" {
+        let host = url.host_str().ok_or("plane url requires a host")?;
+        let loopback = host == "localhost"
+            || host.ends_with(".localhost")
+            || host
+                .parse::<std::net::Ipv4Addr>()
+                .map(|ip| ip.is_loopback())
+                .unwrap_or(false)
+            || host
+                .trim_matches(|c| c == '[' || c == ']')
+                .parse::<std::net::Ipv6Addr>()
+                .map(|ip| ip.is_loopback())
+                .unwrap_or(false);
+        if !loopback {
+            return Err(
+                "plain http plane urls are loopback-only; use https or tunnel to 127.0.0.1".into(),
+            );
+        }
+    }
+    Ok(url.as_str().trim_end_matches('/').to_string())
+}
+
+pub fn config_path() -> Result<PathBuf, String> {
+    if let Some(dir) = std::env::var_os(CONFIG_HOME_ENV) {
+        return Ok(PathBuf::from(dir).join("config.json"));
+    }
+    if let Some(dir) = std::env::var_os("XDG_CONFIG_HOME") {
+        return Ok(PathBuf::from(dir).join("openflare").join("config.json"));
+    }
+    let home = std::env::var_os("HOME").ok_or("HOME is not set; use OF_CONFIG_HOME")?;
+    Ok(PathBuf::from(home)
+        .join(".config")
+        .join("openflare")
+        .join("config.json"))
+}
+
+fn check_private_file(path: &Path) -> Result<(), String> {
+    use std::os::unix::fs::PermissionsExt;
+    let meta = std::fs::metadata(path).map_err(|e| format!("stat {}: {e}", path.display()))?;
+    let mode = meta.permissions().mode() & 0o777;
+    if mode != 0o600 {
+        return Err(format!(
+            "credential file {} has mode {:03o}; chmod 600 it before use",
+            path.display(),
+            mode
+        ));
+    }
+    Ok(())
+}
+
+/// Cross-process advisory lock for config read-modify-write cycles.
+/// `atomic_write` alone is last-writer-wins; two concurrent `of login`
+/// processes would otherwise silently drop one profile.
+pub struct PlaneConfigLock {
+    _file: std::fs::File,
+}
+
+pub fn lock_config(path: &Path) -> Result<PlaneConfigLock, String> {
+    use std::os::fd::AsRawFd;
+    use std::os::unix::fs::OpenOptionsExt;
+    let dir = path
+        .parent()
+        .ok_or_else(|| "config path has no parent".to_string())?;
+    vrt_securefs::ensure_secure_dir(dir).map_err(|e| format!("prepare {}: {e}", dir.display()))?;
+    let lock_path = dir.join(".config.lock");
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .mode(0o600)
+        .open(&lock_path)
+        .map_err(|e| format!("open {}: {e}", lock_path.display()))?;
+    for attempt in 0..100 {
+        // SAFETY: `file` owns a valid open fd; flock(2) only affects the
+        // open file description and cannot invalidate memory. LOCK_NB keeps
+        // a stuck peer from blocking this CLI forever.
+        let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+        if rc == 0 {
+            return Ok(PlaneConfigLock { _file: file });
+        }
+        let err = std::io::Error::last_os_error();
+        if err.raw_os_error() != Some(libc::EWOULDBLOCK) || attempt == 99 {
+            return Err(format!("lock {}: {err}", lock_path.display()));
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    unreachable!()
+}
+
+pub fn load_config(path: &Path) -> Result<PlaneConfig, String> {
+    if !path.exists() {
+        return Ok(PlaneConfig::default());
+    }
+    check_private_file(path)?;
+    let bytes = std::fs::read(path).map_err(|e| format!("read {}: {e}", path.display()))?;
+    let cfg: PlaneConfig =
+        serde_json::from_slice(&bytes).map_err(|e| format!("parse {}: {e}", path.display()))?;
+    if cfg.schema_version != CONFIG_SCHEMA_VERSION {
+        return Err(format!(
+            "unsupported config schemaVersion {} (expected {CONFIG_SCHEMA_VERSION})",
+            cfg.schema_version
+        ));
+    }
+    for (name, profile) in &cfg.profiles {
+        validate_profile_name(name)?;
+        validate_token(&profile.token)?;
+        validate_plane_url(&profile.url)?;
+    }
+    if let Some(cur) = &cfg.current_profile {
+        if !cfg.profiles.contains_key(cur) {
+            return Err(format!("current profile '{cur}' does not exist"));
+        }
+    }
+    Ok(cfg)
+}
+
+pub fn save_config(path: &Path, cfg: &PlaneConfig) -> Result<(), String> {
+    if cfg.schema_version != CONFIG_SCHEMA_VERSION {
+        return Err("refusing to write unsupported config schema version".into());
+    }
+    for (name, profile) in &cfg.profiles {
+        validate_profile_name(name)?;
+        validate_token(&profile.token)?;
+        validate_plane_url(&profile.url)?;
+    }
+    let dir = path
+        .parent()
+        .ok_or_else(|| "config path has no parent".to_string())?;
+    vrt_securefs::ensure_secure_dir(dir).map_err(|e| format!("prepare {}: {e}", dir.display()))?;
+    let bytes = serde_json::to_vec_pretty(cfg).map_err(|e| e.to_string())?;
+    vrt_securefs::atomic_write(path, &bytes, 0o600)
+        .map_err(|e| format!("write {}: {e}", path.display()))
+}
+
+pub fn upsert_profile(
+    cfg: &mut PlaneConfig,
+    name: &str,
+    profile: PlaneProfile,
+) -> Result<(), String> {
+    validate_profile_name(name)?;
+    validate_token(&profile.token)?;
+    validate_plane_url(&profile.url)?;
+    cfg.profiles.insert(name.to_string(), profile);
+    if cfg.current_profile.is_none() {
+        cfg.current_profile = Some(name.to_string());
+    }
+    Ok(())
+}
+
+pub fn remove_profile(cfg: &mut PlaneConfig, name: &str) -> Result<bool, String> {
+    let removed = cfg.profiles.remove(name).is_some();
+    if cfg.current_profile.as_deref() == Some(name) {
+        cfg.current_profile = cfg.profiles.keys().next().cloned();
+    }
+    Ok(removed)
+}
+
+pub fn resolve_profile<'a>(
+    cfg: &'a PlaneConfig,
+    explicit: Option<&str>,
+) -> Result<(String, &'a PlaneProfile), String> {
+    let name = explicit
+        .map(str::to_string)
+        .or_else(|| std::env::var(PROFILE_ENV).ok())
+        .or_else(|| cfg.current_profile.clone())
+        .ok_or_else(|| "no profile selected; run `of login` or pass --profile".to_string())?;
+    let profile = cfg
+        .profiles
+        .get(&name)
+        .ok_or_else(|| format!("profile '{name}' does not exist"))?;
+    Ok((name, profile))
+}
+
+#[derive(Debug, Clone)]
+pub struct PlaneClient {
+    base: String,
+    token: String,
+    http: reqwest::Client,
+}
+
+impl PlaneClient {
+    pub fn new(profile: &PlaneProfile) -> Result<Self, String> {
+        let base = validate_plane_url(&profile.url)?;
+        validate_token(&profile.token)?;
+        let http = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .connect_timeout(Duration::from_secs(10))
+            .timeout(Duration::from_secs(60))
+            .user_agent(concat!("of/", env!("CARGO_PKG_VERSION")))
+            .build()
+            .map_err(|e| format!("build http client: {e}"))?;
+        Ok(Self {
+            base,
+            token: profile.token.clone(),
+            http,
+        })
+    }
+
+    pub async fn get(&self, path: &str) -> Result<serde_json::Value, String> {
+        self.request(reqwest::Method::GET, path, None).await
+    }
+
+    pub async fn post(
+        &self,
+        path: &str,
+        body: serde_json::Value,
+    ) -> Result<serde_json::Value, String> {
+        self.request(reqwest::Method::POST, path, Some(body)).await
+    }
+
+    pub async fn put(
+        &self,
+        path: &str,
+        body: serde_json::Value,
+    ) -> Result<serde_json::Value, String> {
+        self.request(reqwest::Method::PUT, path, Some(body)).await
+    }
+
+    pub async fn delete(&self, path: &str) -> Result<serde_json::Value, String> {
+        self.request(reqwest::Method::DELETE, path, None).await
+    }
+
+    async fn request(
+        &self,
+        method: reqwest::Method,
+        path: &str,
+        body: Option<serde_json::Value>,
+    ) -> Result<serde_json::Value, String> {
+        if !path.starts_with("/api/v1/") && path != "/healthz" {
+            return Err("internal error: plane client path must stay under /api/v1/".into());
+        }
+        let url = format!("{}{path}", self.base);
+        let mut req = self
+            .http
+            .request(method, &url)
+            .bearer_auth(&self.token)
+            .header("accept", "application/json");
+        if let Some(body) = body {
+            req = req.json(&body);
+        }
+        let res = req
+            .send()
+            .await
+            .map_err(|e| format!("plane request failed: {e}"))?;
+        let status = res.status();
+        let text = res
+            .text()
+            .await
+            .map_err(|e| format!("read plane response: {e}"))?;
+        let json: serde_json::Value =
+            serde_json::from_str(&text).unwrap_or(serde_json::Value::Null);
+        if status.is_success() {
+            return Ok(json.get("data").cloned().unwrap_or(json));
+        }
+        let code = json
+            .get("error")
+            .and_then(|e| e.get("code"))
+            .and_then(|v| v.as_str());
+        let message = json
+            .get("error")
+            .and_then(|e| e.get("message"))
+            .and_then(|v| v.as_str())
+            .unwrap_or(if text.is_empty() {
+                "empty error response"
+            } else {
+                text.as_str()
+            });
+        let suffix = code.map(|c| format!(" [{c}]")).unwrap_or_default();
+        Err(format!("plane API HTTP {status}{suffix}: {message}"))
+    }
+}
+
+pub fn id_segment(raw: &str) -> Result<String, String> {
+    let encoded = vrt_securefs::segment_encode(raw);
+    if encoded.is_empty() || encoded.len() > 256 {
+        return Err("resource identifier must be 1-256 characters".into());
+    }
+    Ok(encoded)
+}
+
+pub fn non_empty_config(value: &serde_json::Value) -> bool {
+    match value {
+        serde_json::Value::Null => false,
+        serde_json::Value::Array(rows) => !rows.is_empty(),
+        serde_json::Value::Object(map) => map.values().any(non_empty_config),
+        _ => true,
+    }
+}
+
+pub fn module_type_for(path: &str, explicit: Option<&str>) -> Result<&'static str, String> {
+    let ty = explicit.unwrap_or(match Path::new(path).extension().and_then(|e| e.to_str()) {
+        Some("js") | Some("mjs") => "esModule",
+        Some("cjs") => "commonJs",
+        _ => "unsupported",
+    });
+    match ty {
+        "esModule" => Ok("esModule"),
+        "commonJs" => Ok("commonJs"),
+        other => Err(format!(
+            "control-plane deploy currently supports only esModule/commonJs modules; '{path}' is {other}"
+        )),
+    }
+}
+
+fn object_entries(value: Option<&serde_json::Value>) -> Vec<(&str, &serde_json::Value)> {
+    value
+        .and_then(|v| v.as_object())
+        .map(|obj| obj.iter().map(|(k, v)| (k.as_str(), v)).collect())
+        .unwrap_or_default()
+}
+
+fn validate_binding_name(name: &str) -> Result<(), String> {
+    let mut bytes = name.bytes();
+    let ok = matches!(bytes.next(), Some(b) if b.is_ascii_alphabetic() || b == b'_' || b == b'$')
+        && name.len() <= 64
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'$');
+    if ok {
+        Ok(())
+    } else {
+        Err(format!(
+            "binding name '{name}' must be a valid env identifier"
+        ))
+    }
+}
+
+/// Translate the user-facing resource names in `[bindings]` into the
+/// plane's server-minted ids. KV/D1/queue accepts either the display name
+/// or the id (ids win), while R2's wire resource id is the bucket name.
+pub async fn translate_plane_bindings(
+    client: &PlaneClient,
+    cell: &str,
+    team: &str,
+    bindings: &serde_json::Value,
+) -> Result<Vec<serde_json::Value>, String> {
+    let kv_cfg = object_entries(bindings.get("kv"));
+    let r2_cfg = object_entries(bindings.get("r2"));
+    let d1_cfg = object_entries(bindings.get("d1"));
+    let queue_cfg = object_entries(bindings.get("queue"));
+    for (key, label) in [
+        ("k2", "K2 streams"),
+        ("send_email", "send-email bindings"),
+        ("secrets_store", "secrets-store bindings"),
+        ("version_metadata", "version metadata"),
+        ("pg", "PostgreSQL bindings"),
+        ("hyperdrive", "Hyperdrive bindings"),
+        ("ratelimit", "rate-limit bindings"),
+        ("service", "service bindings"),
+        ("assets", "asset bindings"),
+        ("worker_loaders", "worker loaders"),
+        ("unsafe_evals", "unsafe-eval bindings"),
+        ("images", "images bindings"),
+        ("vectorize", "Vectorize bindings"),
+        ("flagship", "Flagship bindings"),
+        ("browser", "browser bindings"),
+    ] {
+        if bindings.get(key).is_some_and(non_empty_config) {
+            return Err(format!(
+                "control-plane deploy does not translate {label} yet; refusing to drop them silently"
+            ));
+        }
+    }
+
+    let kv_list = if kv_cfg.is_empty() {
+        None
+    } else {
+        Some(
+            client
+                .get(&format!("/api/v1/cells/{cell}/kv/namespaces?teamId={team}"))
+                .await?,
+        )
+    };
+    let r2_list = if r2_cfg.is_empty() {
+        None
+    } else {
+        Some(
+            client
+                .get(&format!("/api/v1/cells/{cell}/r2/buckets?teamId={team}"))
+                .await?,
+        )
+    };
+    let d1_list = if d1_cfg.is_empty() {
+        None
+    } else {
+        Some(
+            client
+                .get(&format!("/api/v1/cells/{cell}/d1/databases?teamId={team}"))
+                .await?,
+        )
+    };
+    let queue_list = if queue_cfg.is_empty() {
+        None
+    } else {
+        Some(
+            client
+                .get(&format!("/api/v1/cells/{cell}/queues?teamId={team}"))
+                .await?,
+        )
+    };
+
+    let mut out = Vec::new();
+    let mut names = std::collections::BTreeSet::new();
+    let mut push = |binding: serde_json::Value| -> Result<(), String> {
+        let name = binding
+            .get("name")
+            .and_then(|v| v.as_str())
+            .ok_or("internal error: binding without name")?;
+        validate_binding_name(name)?;
+        if !names.insert(name.to_string()) {
+            return Err(format!("binding name '{name}' is declared more than once"));
+        }
+        out.push(binding);
+        Ok(())
+    };
+
+    for (name, target) in kv_cfg {
+        let wanted = target
+            .as_str()
+            .ok_or("[bindings.kv] values must be namespace titles or ids")?;
+        let list = kv_list
+            .as_ref()
+            .expect("kv list loaded when kv bindings exist");
+        let id = resolve_named_resource(list, "namespaces", "namespace_id", "title", wanted)
+            .map_err(|e| {
+                format!("KV binding {name}: {e}; create it with `of kv namespace create`")
+            })?;
+        push(serde_json::json!({"name": name, "type": "KV", "resourceId": id}))?;
+    }
+    for (name, target) in r2_cfg {
+        let bucket = target
+            .as_str()
+            .ok_or("[bindings.r2] values must be bucket names")?;
+        let list = r2_list
+            .as_ref()
+            .expect("r2 list loaded when r2 bindings exist");
+        let rows = list
+            .get("buckets")
+            .and_then(|v| v.as_array())
+            .ok_or("plane response has no buckets list")?;
+        if !rows.iter().any(|row| {
+            row.get("bucket_name")
+                .or_else(|| row.get("bucketName"))
+                .and_then(|v| v.as_str())
+                == Some(bucket)
+        }) {
+            return Err(format!(
+                "R2 binding {name}: bucket '{bucket}' not found; create it with `of r2 bucket create`"
+            ));
+        }
+        push(serde_json::json!({"name": name, "type": "R2", "resourceId": bucket}))?;
+    }
+    for (name, target) in d1_cfg {
+        let wanted = target
+            .as_str()
+            .ok_or("[bindings.d1] values must be database names or ids")?;
+        let list = d1_list
+            .as_ref()
+            .expect("d1 list loaded when d1 bindings exist");
+        let id = resolve_named_resource(list, "databases", "database_id", "name", wanted)
+            .map_err(|e| format!("D1 binding {name}: {e}; create it with `of d1 create`"))?;
+        push(serde_json::json!({"name": name, "type": "D1", "resourceId": id}))?;
+    }
+    for (name, target) in queue_cfg {
+        let (queue, delay) = match target {
+            serde_json::Value::String(queue) => (queue.as_str(), None),
+            serde_json::Value::Object(obj) => (
+                obj.get("queue")
+                    .and_then(|v| v.as_str())
+                    .ok_or("[bindings.queue] table values require queue = \"name\"")?,
+                obj.get("deliveryDelaySeconds").and_then(|v| v.as_u64()),
+            ),
+            _ => return Err("[bindings.queue] values must be queue names or tables".into()),
+        };
+        let list = queue_list
+            .as_ref()
+            .expect("queue list loaded when queue bindings exist");
+        let id = resolve_named_resource(list, "queues", "queue_id", "name", queue)
+            .map_err(|e| format!("queue binding {name}: {e}; create it with `of queues create`"))?;
+        let mut binding = serde_json::json!({"name": name, "type": "QUEUE", "resourceId": id});
+        if let Some(delay) = delay {
+            binding["deliveryDelaySeconds"] = serde_json::json!(delay);
+        }
+        push(binding)?;
+    }
+    out.sort_by(|a, b| a["name"].as_str().cmp(&b["name"].as_str()));
+    Ok(out)
+}
+
+fn row_string<'a>(row: &'a serde_json::Value, snake: &str, camel: &str) -> Option<&'a str> {
+    row.get(snake)
+        .or_else(|| row.get(camel))
+        .and_then(|v| v.as_str())
+}
+
+pub fn snake_to_camel(raw: &str) -> String {
+    let mut out = String::new();
+    let mut upper = false;
+    for ch in raw.chars() {
+        if ch == '_' {
+            upper = true;
+        } else if upper {
+            out.extend(ch.to_uppercase());
+            upper = false;
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+/// Resolve a user-supplied resource selector that may be either the
+/// server-minted id or the display name. Ambiguous display names fail
+/// closed: deleting by a guessed duplicate would be irreversible.
+pub fn resolve_named_resource(
+    list: &serde_json::Value,
+    list_key: &str,
+    id_key: &str,
+    name_key: &str,
+    wanted: &str,
+) -> Result<String, String> {
+    let rows = list
+        .get(list_key)
+        .and_then(|v| v.as_array())
+        .ok_or_else(|| format!("plane response has no {list_key} list"))?;
+    let camel_id = snake_to_camel(id_key);
+    let camel_name = snake_to_camel(name_key);
+    for row in rows {
+        if row_string(row, id_key, &camel_id) == Some(wanted) {
+            return Ok(wanted.to_string());
+        }
+    }
+    let matches: Vec<&str> = rows
+        .iter()
+        .filter(|row| row_string(row, name_key, &camel_name) == Some(wanted))
+        .filter_map(|row| row_string(row, id_key, &camel_id))
+        .collect();
+    match matches.as_slice() {
+        [one] => Ok((*one).to_string()),
+        [] => Err(format!("resource '{wanted}' not found")),
+        _ => Err(format!("resource name '{wanted}' is ambiguous; use its id")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn token() -> String {
+        "a".repeat(64)
+    }
+
+    #[test]
+    fn profile_name_validation() {
+        validate_profile_name("local").unwrap();
+        validate_profile_name("prod-1.example_com").unwrap();
+        assert!(validate_profile_name("").is_err());
+        assert!(validate_profile_name("-bad").is_err());
+        assert!(validate_profile_name("bad/name").is_err());
+        assert!(validate_profile_name("bad name").is_err());
+    }
+
+    #[test]
+    fn token_validation() {
+        validate_token(&token()).unwrap();
+        assert!(validate_token("short").is_err());
+        assert!(validate_token(&format!("{} ", token())).is_err());
+        assert!(validate_token(&format!("{}\n", token())).is_err());
+    }
+
+    #[test]
+    fn url_validation_accepts_loopback_http_and_https() {
+        assert_eq!(
+            validate_plane_url("http://127.0.0.1:8787/").unwrap(),
+            "http://127.0.0.1:8787"
+        );
+        assert_eq!(
+            validate_plane_url("https://plane.example.com/").unwrap(),
+            "https://plane.example.com"
+        );
+        assert!(validate_plane_url("http://plane.example.com").is_err());
+        assert!(validate_plane_url("https://user@plane.example.com").is_err());
+        assert!(validate_plane_url("https://plane.example.com/api").is_err());
+        assert!(validate_plane_url("ftp://127.0.0.1").is_err());
+    }
+
+    #[test]
+    fn resolve_named_resource_by_id_or_unique_name() {
+        let list = serde_json::json!({
+            "databases": [
+                {"database_id": "aaaaaaaaaaaaaaaaaaaaaaaaaa", "name": "one"},
+                {"database_id": "bbbbbbbbbbbbbbbbbbbbbbbbbb", "name": "two"}
+            ]
+        });
+        assert_eq!(
+            resolve_named_resource(&list, "databases", "database_id", "name", "one").unwrap(),
+            "aaaaaaaaaaaaaaaaaaaaaaaaaa"
+        );
+        assert_eq!(
+            resolve_named_resource(
+                &list,
+                "databases",
+                "database_id",
+                "name",
+                "bbbbbbbbbbbbbbbbbbbbbbbbbb"
+            )
+            .unwrap(),
+            "bbbbbbbbbbbbbbbbbbbbbbbbbb"
+        );
+        assert!(
+            resolve_named_resource(&list, "databases", "database_id", "name", "missing").is_err()
+        );
+    }
+
+    #[test]
+    fn resolve_named_resource_rejects_ambiguous_names() {
+        let list = serde_json::json!({
+            "queues": [
+                {"queue_id": "aaaaaaaaaaaaaaaaaaaaaaaaaa", "name": "same"},
+                {"queue_id": "bbbbbbbbbbbbbbbbbbbbbbbbbb", "name": "same"}
+            ]
+        });
+        let err = resolve_named_resource(&list, "queues", "queue_id", "name", "same").unwrap_err();
+        assert!(err.contains("ambiguous"));
+    }
+
+    #[test]
+    fn module_type_inference_and_rejection() {
+        assert_eq!(module_type_for("worker.js", None).unwrap(), "esModule");
+        assert_eq!(module_type_for("worker.mjs", None).unwrap(), "esModule");
+        assert_eq!(module_type_for("worker.cjs", None).unwrap(), "commonJs");
+        assert_eq!(
+            module_type_for("worker.dat", Some("esModule")).unwrap(),
+            "esModule"
+        );
+        assert!(module_type_for("worker.json", None).is_err());
+        assert!(module_type_for("worker.js", Some("text")).is_err());
+    }
+
+    async fn mock_plane_resources() -> (String, tokio::task::JoinHandle<Vec<String>>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = tokio::spawn(async move {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            let mut paths = Vec::new();
+            for _ in 0..4 {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut buf = Vec::new();
+                let mut chunk = [0u8; 1024];
+                loop {
+                    let n = socket.read(&mut chunk).await.unwrap();
+                    if n == 0 || buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                        break;
+                    }
+                    buf.extend_from_slice(&chunk[..n]);
+                    if buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                        break;
+                    }
+                }
+                let text = String::from_utf8_lossy(&buf).to_string();
+                let path = text
+                    .lines()
+                    .next()
+                    .and_then(|line| line.split_whitespace().nth(1))
+                    .unwrap_or("")
+                    .to_string();
+                paths.push(path.clone());
+                let body = if path.starts_with("/api/v1/cells/local/kv/namespaces") {
+                    r#"{"data":{"namespaces":[{"namespace_id":"aaaaaaaaaaaaaaaaaaaaaaaaaa","title":"cache-ns"}]}}"#
+                } else if path.starts_with("/api/v1/cells/local/r2/buckets") {
+                    r#"{"data":{"buckets":[{"bucket_name":"media"}]}}"#
+                } else if path.starts_with("/api/v1/cells/local/d1/databases") {
+                    r#"{"data":{"databases":[{"database_id":"bbbbbbbbbbbbbbbbbbbbbbbbbb","name":"maindb"}]}}"#
+                } else if path.starts_with("/api/v1/cells/local/queues") {
+                    r#"{"data":{"queues":[{"queue_id":"cccccccccccccccccccccccccc","name":"jobs"}]}}"#
+                } else {
+                    r#"{"data":null,"error":{"code":"NOT_FOUND","message":"not found"}}"#
+                };
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                socket.write_all(response.as_bytes()).await.unwrap();
+            }
+            paths
+        });
+        (format!("http://{addr}"), handle)
+    }
+
+    #[tokio::test]
+    async fn translate_bindings_resolves_core_resources() {
+        let (url, server) = mock_plane_resources().await;
+        let profile = PlaneProfile {
+            url,
+            token: token(),
+            cell_id: Some("local".into()),
+            team_id: Some("local".into()),
+        };
+        let client = PlaneClient::new(&profile).unwrap();
+        let bindings = serde_json::json!({
+            "kv": {"CACHE": "cache-ns"},
+            "r2": {"BUCKET": "media"},
+            "d1": {"DB": "maindb"},
+            "queue": {"JOBS": {"queue": "jobs", "deliveryDelaySeconds": 5}}
+        });
+        let out = translate_plane_bindings(&client, "local", "local", &bindings)
+            .await
+            .unwrap();
+        assert_eq!(
+            out,
+            vec![
+                serde_json::json!({"name":"BUCKET","type":"R2","resourceId":"media"}),
+                serde_json::json!({"name":"CACHE","type":"KV","resourceId":"aaaaaaaaaaaaaaaaaaaaaaaaaa"}),
+                serde_json::json!({"name":"DB","type":"D1","resourceId":"bbbbbbbbbbbbbbbbbbbbbbbbbb"}),
+                serde_json::json!({"name":"JOBS","type":"QUEUE","resourceId":"cccccccccccccccccccccccccc","deliveryDelaySeconds":5}),
+            ]
+        );
+        let paths = server.await.unwrap();
+        assert_eq!(paths.len(), 4);
+        assert!(paths.iter().all(|p| p.contains("teamId=local")));
+    }
+
+    #[tokio::test]
+    async fn translate_bindings_rejects_unsupported_before_io() {
+        let profile = PlaneProfile {
+            url: "http://127.0.0.1:9".into(),
+            token: token(),
+            cell_id: None,
+            team_id: None,
+        };
+        let client = PlaneClient::new(&profile).unwrap();
+        let err = translate_plane_bindings(
+            &client,
+            "local",
+            "local",
+            &serde_json::json!({"service": {"API": "other"}}),
+        )
+        .await
+        .unwrap_err();
+        assert!(err.contains("service bindings"));
+    }
+
+    #[test]
+    fn config_round_trip_and_permissions() {
+        let root = vrt_securefs::ShortRoot::new("of-plane-test").unwrap();
+        let path = root.join("cfg").join("config.json");
+        let mut cfg = PlaneConfig::default();
+        upsert_profile(
+            &mut cfg,
+            "local",
+            PlaneProfile {
+                url: "http://127.0.0.1:8787".into(),
+                token: token(),
+                cell_id: Some("local".into()),
+                team_id: Some("local".into()),
+            },
+        )
+        .unwrap();
+        save_config(&path, &cfg).unwrap();
+        let loaded = load_config(&path).unwrap();
+        assert_eq!(loaded, cfg);
+        let (name, profile) = resolve_profile(&loaded, None).unwrap();
+        assert_eq!(name, "local");
+        assert_eq!(profile.cell_id.as_deref(), Some("local"));
+    }
+}
