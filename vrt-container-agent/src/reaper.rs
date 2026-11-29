@@ -18,20 +18,32 @@ use crate::docker_control::{ContainerSummary, DockerControl};
 use crate::lease::{now_unix_ms, LeaseWatchConfig, LeaseWatcher};
 
 #[derive(Clone, Debug)]
+pub struct ReaperControlConfig {
+    /// Unix socket used by a trusted control-plane reporter to submit signed
+    /// activity claims. This is optional because CF inactivity semantics are
+    /// owned by workerd; lease-only reclamation must not require a secret or
+    /// expose an unused control plane.
+    pub listen_path: PathBuf,
+    pub inactivity_timeout: Duration,
+    pub max_body_bytes: usize,
+    /// Authenticated identity/channel configuration for activity claims.
+    /// Mandatory whenever the control socket exists: filesystem reachability is
+    /// never the authorization boundary.
+    pub auth: ControlAuthConfig,
+}
+
+#[derive(Clone, Debug)]
 pub struct ReaperConfig {
-    /// Unix socket used by vrt-host/container shim to report facade activity.
-    pub control_listen_path: PathBuf,
+    /// Optional authenticated activity-control plane. Presence enables the
+    /// inactivity-timeout backstop and startup quarantine; absence means the
+    /// reaper only performs lease-linked/session resource hygiene and does not
+    /// infer inactivity from missing reports.
+    pub control: Option<ReaperControlConfig>,
     /// Exact workerd session label scope. The reaper never widens it.
     pub session_id: String,
-    pub inactivity_timeout: Duration,
     pub sweep_interval: Duration,
     /// Docker stop timeout (`?t=`). Docker sends SIGKILL after this grace.
     pub stop_grace_seconds: u64,
-    pub max_control_body_bytes: usize,
-    /// Authenticated identity/channel configuration for shim activity claims.
-    /// Mandatory: the control socket is never an unauthenticated filesystem-trust
-    /// interface outside tests.
-    pub control_auth: ControlAuthConfig,
     /// Optional second reclamation path: stop groups whose DO placement lease
     /// is missing, expired, or held by another cell.
     pub lease_watch: Option<LeaseWatchConfig>,
@@ -39,14 +51,8 @@ pub struct ReaperConfig {
 
 impl ReaperConfig {
     pub fn validate(&self) -> Result<(), String> {
-        if !self.control_listen_path.is_absolute() {
-            return Err("reaper control socket path must be absolute".to_string());
-        }
         if !valid_object_name(&self.session_id) {
             return Err("reaper session id contains forbidden characters".to_string());
-        }
-        if self.inactivity_timeout.is_zero() {
-            return Err("reaper inactivity timeout must be greater than zero".to_string());
         }
         if self.sweep_interval.is_zero() {
             return Err("reaper sweep interval must be greater than zero".to_string());
@@ -54,12 +60,23 @@ impl ReaperConfig {
         if self.stop_grace_seconds == 0 {
             return Err("reaper stop grace must be greater than zero".to_string());
         }
-        if self.max_control_body_bytes == 0 {
-            return Err("reaper control body limit must be greater than zero".to_string());
+        if let Some(control) = &self.control {
+            if !control.listen_path.is_absolute() {
+                return Err("reaper control socket path must be absolute".to_string());
+            }
+            if control.inactivity_timeout.is_zero() {
+                return Err("reaper inactivity timeout must be greater than zero".to_string());
+            }
+            if control.max_body_bytes == 0 {
+                return Err("reaper control body limit must be greater than zero".to_string());
+            }
+            control.auth.validate()?;
         }
-        self.control_auth.validate()?;
         if let Some(lease_watch) = &self.lease_watch {
             lease_watch.validate()?;
+        }
+        if self.control.is_none() && self.lease_watch.is_none() {
+            return Err("reaper requires control or lease watching".to_string());
         }
         Ok(())
     }
@@ -157,6 +174,13 @@ impl<D: DockerReaperControl> Reaper<D> {
             .list_session_containers(&self.config.session_id)
             .await?;
         self.startup_swept = true;
+        if self.config.control.is_none() {
+            // Lease-only mode must not kill a healthy generation merely because
+            // the proxy restarted. Lease validation below is the truthful
+            // reclamation signal; missing activity reports are not evidence of
+            // inactivity when the activity plane is deliberately disabled.
+            return Ok(());
+        }
         for (_base, members) in groups_by_base(containers) {
             if members.iter().any(is_running) {
                 if let Some(base) = group_base(&members) {
@@ -195,7 +219,16 @@ impl<D: DockerReaperControl> Reaper<D> {
         }
         let groups = groups_by_base(containers);
         let lease_snapshot = if let Some(watcher) = &mut self.lease_watcher {
-            let result = watcher.snapshot().await;
+            let result = match watcher.snapshot().await {
+                Ok(snapshot) => self
+                    .config
+                    .lease_watch
+                    .as_ref()
+                    .expect("lease watcher implies lease config")
+                    .holder_identity()
+                    .map(|holder| (snapshot, holder)),
+                Err(error) => Err(error),
+            };
             if let Err(error) = &result {
                 tracing::warn!(error = %error, "placement lease verification unavailable; failing closed");
             }
@@ -208,9 +241,15 @@ impl<D: DockerReaperControl> Reaper<D> {
         // activity buffer. Once they are older than the timeout they cannot
         // make a future generation more permissive; retaining them forever
         // would turn object-name churn into unbounded memory growth.
+        let inactivity_timeout = self
+            .config
+            .control
+            .as_ref()
+            .map(|control| control.inactivity_timeout);
         self.baselines.retain(|base, last_active| {
             groups.contains_key(base)
-                || now.duration_since(*last_active) < self.config.inactivity_timeout
+                || inactivity_timeout
+                    .is_some_and(|timeout| now.duration_since(*last_active) < timeout)
         });
         let mut report = SweepReport::default();
         for (base, members) in groups {
@@ -228,23 +267,22 @@ impl<D: DockerReaperControl> Reaper<D> {
             }
 
             if let Some(lease_result) = &lease_snapshot {
-                let allowed = lease_result.as_ref().ok().is_some_and(|snapshot| {
-                    snapshot.allows_container(
-                        &base,
-                        &self.config.session_id,
-                        self.config
-                            .lease_watch
-                            .as_ref()
-                            .map(|config| config.holder_id.as_str())
-                            .unwrap_or_default(),
-                        now_unix_ms(),
-                        self.config
-                            .lease_watch
-                            .as_ref()
-                            .map(|config| config.clock_skew_margin_ms)
-                            .unwrap_or_default(),
-                    )
-                });
+                let allowed = lease_result
+                    .as_ref()
+                    .ok()
+                    .is_some_and(|(snapshot, holder)| {
+                        snapshot.allows_container(
+                            &base,
+                            &self.config.session_id,
+                            holder,
+                            now_unix_ms(),
+                            self.config
+                                .lease_watch
+                                .as_ref()
+                                .map(|config| config.clock_skew_margin_ms)
+                                .unwrap_or_default(),
+                        )
+                    });
                 if !allowed {
                     tracing::warn!(base = %base, "placement lease missing or not local; stopping container group");
                     let stop_report = self.stop_members(&members).await;
@@ -254,17 +292,19 @@ impl<D: DockerReaperControl> Reaper<D> {
                 }
             }
 
-            let baseline = self.baselines.entry(base.clone()).or_insert(now);
-            if now.duration_since(*baseline) >= self.config.inactivity_timeout {
-                tracing::info!(
-                    base = %base,
-                    running,
-                    "inactivity timeout expired; stopping container group"
-                );
-                report.expired_groups += 1;
-                let stop_report = self.stop_members(&members).await;
-                report.stopped += stop_report.stopped;
-                report.stop_errors += stop_report.stop_errors;
+            if let Some(timeout) = inactivity_timeout {
+                let baseline = self.baselines.entry(base.clone()).or_insert(now);
+                if now.duration_since(*baseline) >= timeout {
+                    tracing::info!(
+                        base = %base,
+                        running,
+                        "inactivity timeout expired; stopping container group"
+                    );
+                    report.expired_groups += 1;
+                    let stop_report = self.stop_members(&members).await;
+                    report.stopped += stop_report.stopped;
+                    report.stop_errors += stop_report.stop_errors;
+                }
             }
         }
         Ok(report)
@@ -434,6 +474,7 @@ mod tests {
         LeaseWatchConfig {
             fs_root: PathBuf::from("/tmp/leases"),
             holder_id: "local".to_string(),
+            holder_id_file: None,
             clock_skew_margin_ms: 100,
         }
     }
@@ -472,13 +513,15 @@ mod tests {
 
     fn config(timeout_ms: u64) -> ReaperConfig {
         ReaperConfig {
-            control_listen_path: PathBuf::from("/tmp/control.sock"),
+            control: Some(ReaperControlConfig {
+                listen_path: PathBuf::from("/tmp/control.sock"),
+                inactivity_timeout: Duration::from_millis(timeout_ms),
+                max_body_bytes: 1024,
+                auth: test_control_auth(),
+            }),
             session_id: "session".to_string(),
-            inactivity_timeout: Duration::from_millis(timeout_ms),
             sweep_interval: Duration::from_millis(10),
             stop_grace_seconds: 1,
-            max_control_body_bytes: 1024,
-            control_auth: test_control_auth(),
             lease_watch: None,
         }
     }
@@ -611,6 +654,55 @@ mod tests {
         let report = reaper.sweep().await.unwrap();
         assert_eq!(report.stopped, 0);
         assert!(reaper.docker.stop_calls.is_empty());
+    }
+
+    #[tokio::test]
+    async fn lease_only_mode_reclaims_without_control_plane_or_startup_quarantine() {
+        let actor = "a".repeat(64);
+        let base = format!("workerd-session-class-{actor}");
+        let docker = FakeDocker::new(vec![
+            container(&base, "running"),
+            container(&format!("{base}-proxy"), "running"),
+        ]);
+        let mut cfg = config(60_000);
+        cfg.control = None;
+        cfg.lease_watch = Some(lease_config());
+        let mut reaper = Reaper::new(docker, cfg, ActivityTracker::default()).with_lease_watcher(
+            Box::new(StaticLeaseWatcher {
+                snapshot: Some(lease_snapshot("class", "local")),
+                fail: false,
+            }),
+        );
+
+        // A proxy restart must not kill a healthy, locally leased generation
+        // merely because no activity baseline exists. Inactivity evidence is
+        // unavailable in lease-only mode by design.
+        reaper.initialize().await.unwrap();
+        assert!(reaper.docker.stop_calls.is_empty());
+        let report = reaper.sweep().await.unwrap();
+        assert_eq!(report.stopped, 0);
+        assert_eq!(report.expired_groups, 0);
+
+        // The same lease-only reaper still fails closed when the placement
+        // holder moves away.
+        reaper.lease_watcher = Some(Box::new(StaticLeaseWatcher {
+            snapshot: Some(lease_snapshot("class", "remote")),
+            fail: false,
+        }));
+        let report = reaper.sweep().await.unwrap();
+        assert_eq!(report.stopped, 2);
+        assert_eq!(
+            reaper.docker.stop_calls,
+            vec![format!("id-{base}"), format!("id-{base}-proxy")]
+        );
+    }
+
+    #[test]
+    fn reaper_requires_a_truthful_reclamation_plane() {
+        let mut cfg = config(60_000);
+        cfg.control = None;
+        cfg.lease_watch = None;
+        assert!(cfg.validate().is_err());
     }
 
     #[tokio::test]

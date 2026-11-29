@@ -703,6 +703,16 @@ async fn run_async(
                 },
                 None => provisioner,
             };
+            let provisioner = match do_pair.as_ref().map(|(_, manifest)| manifest.holder()) {
+                Some(holder) => match provisioner.with_lease_holder(holder) {
+                    Ok(provisioner) => provisioner,
+                    Err(error) => {
+                        tracing::error!(error = %error, "invalid placement holder identity");
+                        return Err(ExitCode::from(2));
+                    }
+                },
+                None => provisioner,
+            };
             Some(provisioner)
         }
         _ => None,

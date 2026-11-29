@@ -11,7 +11,9 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
-use vrt_container_agent::{serve, AgentConfig, AgentError, LeaseWatchConfig, ReaperConfig};
+use vrt_container_agent::{
+    serve, AgentConfig, AgentError, LeaseWatchConfig, ReaperConfig, ReaperControlConfig,
+};
 
 const SESSION: &str = "test-session";
 const UNIQUE: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
@@ -95,13 +97,15 @@ impl ReaperHarness {
         let (shutdown, shutdown_rx) = oneshot::channel();
         let mut config = AgentConfig::new(listen_path.clone(), upstream_path);
         config.reaper = Some(ReaperConfig {
-            control_listen_path: control_path.clone(),
+            control: Some(ReaperControlConfig {
+                listen_path: control_path.clone(),
+                inactivity_timeout: Duration::from_millis(timeout_ms),
+                max_body_bytes: 1024,
+                auth: control_auth(),
+            }),
             session_id: SESSION.to_string(),
-            inactivity_timeout: Duration::from_millis(timeout_ms),
             sweep_interval: Duration::from_millis(20),
             stop_grace_seconds: 1,
-            max_control_body_bytes: 1024,
-            control_auth: control_auth(),
             lease_watch,
         });
         let server = tokio::spawn(async move {
@@ -341,6 +345,7 @@ async fn placement_holder_migration_stops_container_pair() {
         Some(LeaseWatchConfig {
             fs_root: lease_root.clone(),
             holder_id: "local".to_string(),
+            holder_id_file: None,
             clock_skew_margin_ms: 100,
         }),
     )

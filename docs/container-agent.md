@@ -763,10 +763,26 @@ retried observably.
 CLI shape:
 
 ```text
---lease-store-fs-root <path>       # requires reaper mode
---lease-holder-id <id>
+--lease-store-fs-root <path>       # required for lease watching
+--lease-holder-id <id>             # static identity, tests/dev only
+--lease-holder-id-file <path>      # production dynamic identity file
 --lease-clock-skew-margin-ms <n>   # default 5000
 ```
+
+Exactly one holder source is required. Production uses the file form because
+vrt-host mints a process-generation-unique holder (`cell:host:pid:nanos`) on
+every startup. vrt-host writes that current value to
+`<containerAgentDescriptorDir>/lease-holder` with owner-only `0600` permissions;
+the agent re-reads and revalidates it on every sweep, so a host restart cannot
+leave the agent pinned to a dead holder generation. A missing, loose, or
+malformed holder file is indistinguishable from unverifiable placement state and
+fails closed.
+
+Lease reclamation is independent of the authenticated inactivity control plane:
+it can run without a control socket or activity secret, and in that lease-only
+mode missing activity reports are not treated as inactivity evidence. When both
+planes are configured they remain separate enforcement paths; lease loss stops a
+group even if it was recently active.
 
 Current boundary: only the fs object-store backend is wired into the agent.
 S3/shared-backend configuration must be projected through the same read-only
@@ -897,19 +913,23 @@ own container cleanup; immediate removal would strand containers precisely when
 workerd was still responsible for deleting them. Reappearance in the signed set
 cancels retirement.
 
-The host currently emits `"reaper": false`. The independent inactivity reaper
-must not infer truth from unsigned or absent activity reports: doing so could
-stop containers while their Durable Object is still active. Lease-linked and
-inactivity reclamation therefore remain disabled in this platform wiring until
-a truthful activity/lease boundary is connected, even though the agent-side
-mechanisms are implemented and tested. Secret files are still provisioned now
-so the authenticated control channel can be activated without changing the
-distribution contract.
+The host currently emits `"reaper": false`. This disables only the authenticated
+inactivity backstop: the inactivity reaper must not infer truth from unsigned or
+absent activity reports, because doing so could stop containers while their
+Durable Object is still active. It does not disable lease-linked reclamation.
+When the supervisor is configured with `--lease-store-fs-root` and
+`--lease-holder-id-file <descriptorDir>/lease-holder`, each tenant agent runs in
+lease-only reaper mode even without a control secret; loss or unverifiability of
+the local placement lease still fails closed and stops the session container
+pair. Secret files are still provisioned now so the authenticated control
+channel can be activated without changing the distribution contract.
 
 vrt-host does not spawn `vrt-container-agent-supervisor`; deployment must run
 it as a co-located platform component with the same runtime user and the three
-dedicated directories. The production activity reporter remains a separate open
-item.
+dedicated directories. For fs placement backends the deployment should pass the
+same placement root to `--lease-store-fs-root` and the descriptor-dir holder
+file to `--lease-holder-id-file`. The production activity reporter and the S3
+lease projection remain separate open items.
 
 Cell capability rollout is deliberately explicit: the cell controller has a
 `containers` ACK bit, defaulting false and enabled only after the per-tenant
@@ -919,6 +939,7 @@ declaration on a host without its data plane.
 
 ## Changelog
 
+- 2026-11-29: documented decoupled lease/inactivity reclamation: lease-only mode needs no control secret, dynamic vrt-host holder identities are distributed through `<descriptorDir>/lease-holder` and re-read every sweep, and `reaper=false` now means only the inactivity backstop is disabled while lease enforcement remains independently deployable.
 - 2026-11-29: documented platform-digest-bound sidecar NET_ADMIN authorization: tenant digests cannot mimic the sidecar shape, named applications cannot adopt the platform interceptor image, unnamed workerd control helpers remain compatible, and Docker HTTP still requires deployment-level prevention of direct tenant socket access.
 - 2026-11-29: documented vrt-host descriptor/secret generation from verified assigned state, fail-closed snapshot adoption, drain-budgeted deprovisioning, and why platform wiring emits `reaper=false` until truthful activity reporting exists.
 - 2026-11-29: documented dynamic per-tenant agent provisioning: typed digest-authorizing descriptors, derived sockets/secrets/session, uid-isolation ownership handoff, digest/secret rekeying, fail-closed deprovisioning, and the remaining vrt-host descriptor generation boundary.

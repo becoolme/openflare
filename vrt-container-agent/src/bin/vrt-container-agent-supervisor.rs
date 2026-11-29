@@ -78,6 +78,7 @@ fn parse_args(args: &[String]) -> Result<ParseOutcome, String> {
     let mut reaper_stop_grace_seconds = 10u64;
     let mut lease_store_fs_root: Option<PathBuf> = None;
     let mut lease_holder_id: Option<String> = None;
+    let mut lease_holder_id_file: Option<PathBuf> = None;
     let mut lease_clock_skew_margin_ms = 5_000u64;
 
     let mut i = 1;
@@ -165,6 +166,9 @@ fn parse_args(args: &[String]) -> Result<ParseOutcome, String> {
             }
             "--lease-store-fs-root" => lease_store_fs_root = Some(PathBuf::from(value(flag)?)),
             "--lease-holder-id" => lease_holder_id = Some(value(flag)?),
+            "--lease-holder-id-file" => {
+                lease_holder_id_file = Some(PathBuf::from(value(flag)?));
+            }
             "--lease-clock-skew-margin-ms" => {
                 lease_clock_skew_margin_ms = value(flag)?.parse().map_err(|_| {
                     "--lease-clock-skew-margin-ms must be a positive integer".to_string()
@@ -175,16 +179,24 @@ fn parse_args(args: &[String]) -> Result<ParseOutcome, String> {
         i += 1;
     }
 
-    let lease_watch = match (lease_store_fs_root, lease_holder_id) {
-        (Some(fs_root), Some(holder_id)) => Some(LeaseWatchConfig {
+    let lease_watch = match (lease_store_fs_root, lease_holder_id, lease_holder_id_file) {
+        (Some(fs_root), Some(holder_id), None) => Some(LeaseWatchConfig {
             fs_root,
             holder_id,
+            holder_id_file: None,
             clock_skew_margin_ms: lease_clock_skew_margin_ms,
         }),
-        (None, None) => None,
+        (Some(fs_root), None, Some(holder_id_file)) => Some(LeaseWatchConfig {
+            fs_root,
+            holder_id: String::new(),
+            holder_id_file: Some(holder_id_file),
+            clock_skew_margin_ms: lease_clock_skew_margin_ms,
+        }),
+        (None, None, None) => None,
         _ => {
             return Err(
-                "--lease-store-fs-root and --lease-holder-id must be provided together".to_string(),
+                "--lease-store-fs-root plus exactly one of --lease-holder-id or --lease-holder-id-file is required"
+                    .to_string(),
             );
         }
     };
