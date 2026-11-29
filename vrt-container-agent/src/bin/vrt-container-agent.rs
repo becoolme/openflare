@@ -66,6 +66,7 @@ fn parse_args(args: &[String]) -> Result<ParseOutcome, String> {
     let mut enforce_policy = false;
     let mut policy_runtime = "runsc".to_string();
     let mut policy_digests = BTreeSet::new();
+    let mut policy_sidecar_digests = BTreeSet::new();
     let mut policy_nano_cpus = 1_000_000_000u64;
     let mut policy_memory_bytes = 256u64 * 1024 * 1024;
     let mut reaper_session_id: Option<String> = None;
@@ -111,6 +112,9 @@ fn parse_args(args: &[String]) -> Result<ParseOutcome, String> {
             "--policy-runtime" => policy_runtime = value(flag)?,
             "--policy-allowed-digest" => {
                 policy_digests.insert(value(flag)?);
+            }
+            "--policy-sidecar-digest" => {
+                policy_sidecar_digests.insert(value(flag)?);
             }
             "--policy-nano-cpus" => {
                 policy_nano_cpus = value(flag)?
@@ -164,12 +168,15 @@ fn parse_args(args: &[String]) -> Result<ParseOutcome, String> {
     config.upstream_connect_timeout = Duration::from_millis(connect_timeout_ms);
     config.shutdown_timeout = Duration::from_millis(shutdown_timeout_ms);
     if enforce_policy {
-        config.policy = Some(PolicyConfig::new(
-            policy_runtime,
-            policy_digests,
-            policy_nano_cpus,
-            policy_memory_bytes,
-        ));
+        config.policy = Some(
+            PolicyConfig::new(
+                policy_runtime,
+                policy_digests,
+                policy_nano_cpus,
+                policy_memory_bytes,
+            )
+            .with_platform_sidecar_digests(policy_sidecar_digests),
+        );
     }
     match (
         reaper_session_id,
