@@ -27,6 +27,38 @@ One worker may bind several Flagship apps — repeat `[[flagship]]` per
 app. `binding` must be a JS identifier; `app_id` is capped at 128
 chars; any other key fails closed.
 
+## Control-plane deploy
+
+`of deploy` against a control plane translates `[[flagship]]` into a plane
+`FLAGSHIP` binding whose `resourceId` is the app id. The app itself remains
+team-level control-plane state, not part of the worker version.
+
+The deploy uses deliberate non-destructive store semantics:
+
+- If the project has a `flagship.json`, every app explicitly present in that
+  file is upserted into the plane Flagship store before the version is
+  submitted. A same-id app is overwritten; apps not named by the file are
+  left untouched. This mirrors the standalone tenant-store merge behavior.
+- If a binding references an app absent from `flagship.json`, the CLI
+  requires that app to already exist in the plane store. It does **not**
+  synthesize an empty app over a hosted app, because that could wipe flags
+  managed through the control plane.
+- Deploy never deletes unreferenced apps.
+- App upserts are idempotent. They are performed after the worker row exists
+  and before assets/secrets/version submission, so validation failures in
+  those later stages can leave app rows updated but unpublished. Retrying
+  the same deploy converges; the CLI does not roll back app rows because
+  they are shared team-level state and may be concurrently edited.
+- The version deploy publishes the cell, so successfully deployed app
+  updates ride the same publication as the worker version.
+
+Native `vrt.toml` equivalent:
+
+```toml
+[bindings.flagship]
+FLAGS = "checkout"
+```
+
 ## Using it
 
 ```js
