@@ -227,6 +227,26 @@ cross="$(docker run --rm --entrypoint sh --network "$PEER_SESSION" "$SOCAT_IMAGE
 host_control="$(docker run --rm --entrypoint sh --network host "$SOCAT_IMAGE"   -c "if timeout 3 socat -T1 - tcp:$proxy_ip:80 </dev/null >/dev/null 2>&1; then echo connected; fi" 2>/dev/null || true)"
 [ "$host_control" = "connected" ] || { echo "host-originated network control failed" >&2; exit 1; }
 echo "crossTenant=blocked peerHostOrigin=ok hostOrigin=ok"
+
+step "assert default container raw TCP egress is fail closed"
+# workerd's container `enableInternet` option defaults false. Until the
+# platform egress supply chain is fully wired, the shared app/sidecar netns
+# must not gain direct internet access merely because a container is running.
+# The host-network positive control proves the public endpoint is reachable;
+# the in-netns negative assertion proves the container default is fail closed.
+whois_host="${VRT_EGRESS_WHOIS_HOST:-whois.ripe.net}"
+whois_ip="$(python3 - "$whois_host" <<'PY'
+import socket, sys
+print(socket.getaddrinfo(sys.argv[1], 43, type=socket.SOCK_STREAM)[0][4][0])
+PY
+)"
+host43="$(docker run --rm --entrypoint sh --network host "$SOCAT_IMAGE"   -c "if timeout 5 socat -T2 - tcp:$whois_ip:43 </dev/null >/dev/null 2>&1; then echo connected; fi" 2>/dev/null || true)"
+[ "$host43" = "connected" ] || { echo "host public TCP/43 positive control failed" >&2; exit 1; }
+egress43="$(docker run --rm --entrypoint sh --network "container:$proxy_id" "$SOCAT_IMAGE"   -c "if timeout 5 socat -T2 - tcp:$whois_ip:43 </dev/null >/dev/null 2>&1; then echo connected; fi" 2>/dev/null || true)"
+[ "$egress43" != "connected" ] || { echo "container raw TCP/43 unexpectedly bypassed default internet disable" >&2; exit 1; }
+egress80="$(docker run --rm --entrypoint sh --network "container:$proxy_id" "$SOCAT_IMAGE"   -c "if timeout 5 socat -T2 - tcp:$whois_ip:80 </dev/null >/dev/null 2>&1; then echo connected; fi" 2>/dev/null || true)"
+[ "$egress80" != "connected" ] || { echo "container raw TCP/80 unexpectedly bypassed default internet disable" >&2; exit 1; }
+echo "containerEgress=default-fail-closed hostControl=ok"
 # Remove the peer descriptor before the later ownership test so its scoped
 # network lifecycle is also exercised while the supervisor is healthy.
 "${DC[@]}" exec -T vrt sh -c "rm -f '/data/container-agent/descriptors/$PEER_TENANT.json'"
