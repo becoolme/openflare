@@ -2896,8 +2896,6 @@ async fn cmd_deploy_plane(
         ("durableObjectBindings", "durable object bindings"),
         ("durableObjectMigrations", "durable object migrations"),
         ("workflows", "workflows"),
-        ("tailConsumers", "tail consumers"),
-        ("streamingTailConsumers", "streaming tail consumers"),
         ("assets", "assets"),
     ] {
         if meta.get(field).is_some_and(vrt_local::plane::non_empty_config) {
@@ -2985,6 +2983,15 @@ async fn cmd_deploy_plane(
     let version_metadata = vrt_local::plane::plane_version_metadata(
         meta.get("bindings").unwrap_or(&serde_json::Value::Null),
     )?;
+    let tail_consumers = vrt_local::plane::translate_plane_tail_consumers(
+        &client, cell, team, &name, meta.get("tailConsumers"), "tailConsumers",
+    ).await?;
+    let streaming_tail_consumers = vrt_local::plane::translate_plane_tail_consumers(
+        &client, cell, team, &name, meta.get("streamingTailConsumers"), "streamingTailConsumers",
+    ).await?;
+    if let Some(dup) = tail_consumers.iter().find(|id| streaming_tail_consumers.contains(id)) {
+        return Err(format!("worker '{dup}' cannot be both a tail consumer and a streaming tail consumer"));
+    }
     let observability = meta
         .get("observability")
         .cloned()
@@ -3003,6 +3010,8 @@ async fn cmd_deploy_plane(
         "compatibilityFlags": meta.get("compatibilityFlags").cloned().unwrap_or_else(|| serde_json::json!([])),
         "crons": meta.get("crons").cloned().unwrap_or_else(|| serde_json::json!([])),
         "queueConsumers": queue_consumers,
+        "tailConsumers": tail_consumers,
+        "streamingTailConsumers": streaming_tail_consumers,
         "versionMetadata": version_metadata,
         "observability": observability,
         "bindings": bindings,
@@ -3050,14 +3059,6 @@ async fn cmd_deploy_plane(
                         })
                     });
                 unsupported_binding
-                    || version
-                        .get("tailConsumers")
-                        .and_then(|v| v.as_array())
-                        .is_some_and(|a| !a.is_empty())
-                    || version
-                        .get("streamingTailConsumers")
-                        .and_then(|v| v.as_array())
-                        .is_some_and(|a| !a.is_empty())
                     || version
                         .get("assetsRunWorkerFirst")
                         .and_then(|v| v.as_array())
