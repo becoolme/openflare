@@ -33,6 +33,7 @@ of kv key get|delete <key> (--namespace-id <id> | --namespace <title|id>) [--wai
 of kv key put <key> [value] (--namespace-id <id> | --namespace <title|id>) [--path <f|->]
                              [--expiration <unix-s>] [--expiration-ttl <s>] [--metadata <json>]
                              [--wait-ms <n>] [--profile <name>]
+of kv bulk put|delete [json-file|-] (--namespace-id <id> | --namespace <title|id>) [--wait-ms <n>]
 of r2 bucket list|create|delete [args] [--profile <name>]
 of r2 object list --bucket <name> [--prefix <p>] [--cursor <c>] [--limit <n>] [--delimiter <d>] [--wait-ms <n>]
 of r2 object head <key> --bucket <name> [--wait-ms <n>]
@@ -95,12 +96,28 @@ the op outcome is unknown and a write may still complete later; it is never
 reported as success. `expirationTtl` must be at least 60 seconds and is
 mutually exclusive with absolute `expiration`.
 
+Control-plane KV bulk operations read a JSON array from a file or stdin. Bulk
+put accepts 1-1000 objects with string `key`/`value` plus optional expiration
+and metadata fields; each value is at most 1 MiB and aggregate decoded values
+are at most 8 MiB at the cell op-channel boundary. The current plane admin API
+also caps each serialized JSON op request at 1 MiB, so the practical bulk size
+is lower until that ingress budget is raised. Bulk delete accepts 1-1000 key
+strings or key-only objects.
+Duplicate keys are rejected before submission. Successful results are
+`{ "stored": n }` and `{ "deleted": n }`. Batches are validated as a whole
+before writes start, but they are not atomic once backend writes begin; a late
+backend failure or timeout can leave a partial batch.
+
 Control-plane R2 object operations use the same bounded cell-op waiting model.
 `put` accepts a small inline text body, `--file <path>`, `--file -`, or stdin
 when neither is present. File and stdin bodies are binary-safe and preserved
 exactly; the CLI base64-encodes them locally for the plane op channel. The
-control-plane inline object limit is 4 MiB, much lower than the runtime binding
-multipart ceiling. `--metadata` must be a JSON object whose values are strings.
+cell-side inline object limit is 4 MiB, much lower than the runtime binding
+multipart ceiling, but the current plane admin API caps each serialized JSON op
+request at 1 MiB. Since object bodies are base64-encoded, the practical CLI
+single-object size is substantially below 1 MiB until the plane ingress budget
+is raised or multipart control-plane operations exist. `--metadata` must be a
+JSON object whose values are strings.
 Without `--output`, `get` prints the terminal JSON result including `bodyBase64`
 plus the plane's UTF-8 `body` view. With `--output <path>` the exact bytes are
 written atomically with mode 0600 and the body fields are omitted from the JSON;

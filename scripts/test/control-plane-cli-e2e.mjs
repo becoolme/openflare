@@ -81,11 +81,18 @@ const server = http.createServer((req, res) => {
           const limit = payload.limit ?? 1000
           const keys = [...ns.data.keys()].filter((k) => !payload.prefix || k.startsWith(payload.prefix)).sort().slice(0, limit)
           result = { keys: keys.map((name) => ({ name })), complete: true, cursor: null }
+        } else if (b.kind === 'KV_BULK_PUT') {
+          for (const entry of payload.entries ?? []) ns.data.set(entry.key, { value: entry.value, metadata: entry.metadata })
+          result = { stored: (payload.entries ?? []).length }
+        } else if (b.kind === 'KV_BULK_DELETE') {
+          for (const key of payload.keys ?? []) ns.data.delete(key)
+          result = { deleted: (payload.keys ?? []).length }
         } else {
           return json(res, 400, 'unsupported kv op')
         }
         const opId = `kv-op-${kvOps.size + 1}`
-        const status = payload.key === 'force-fail' ? 'FAILED' : payload.key === 'force-pending' ? 'PENDING' : 'DONE'
+        const markerKey = payload.key ?? payload.keys?.[0] ?? payload.entries?.[0]?.key
+        const status = markerKey === 'force-fail' ? 'FAILED' : markerKey === 'force-pending' ? 'PENDING' : 'DONE'
         kvOps.set(opId, {
           id: opId,
           kind: b.kind,
@@ -436,6 +443,27 @@ try {
   assert.match(await runErr(['kv', 'key', 'get', '.', '--namespace', 'cache', '--profile', 'e2e']), /kv key must be non-empty/)
   assert.match(await runErr(['kv', 'key', 'put', 'alpha', 'x', 'extra', '--namespace', 'cache', '--profile', 'e2e']), /usage: of kv key list\|get\|put\|delete/)
   assert.equal(kvOps.size, opsBeforeValidation)
+  const bulkPutInput = JSON.stringify([
+    { key: 'bulk-a', value: 'value-a', expirationTtl: 60, metadata: { batch: 'one' } },
+    { key: 'bulk-b', value: 'value-b' },
+  ])
+  assert.equal(JSON.parse(await run(['kv', 'bulk', 'put', '--namespace', 'cache', '--profile', 'e2e'], bulkPutInput)).stored, 2)
+  assert.equal(JSON.parse(await run(['kv', 'key', 'get', 'bulk-a', '--namespace', 'cache', '--profile', 'e2e'])).value, 'value-a')
+  assert.equal(JSON.parse(await run(['kv', 'bulk', 'delete', '--namespace', 'cache', '--profile', 'e2e'], '["bulk-a",{"key":"bulk-b"}]')).deleted, 2)
+  const bulkPutOp = [...kvOps.values()].find((x) => x.kind === 'KV_BULK_PUT')
+  assert.equal(bulkPutOp.payload.entries[0].expirationTtl, 60)
+  assert.deepEqual(bulkPutOp.payload.entries[0].metadata, { batch: 'one' })
+  const bulkDeleteOp = [...kvOps.values()].find((x) => x.kind === 'KV_BULK_DELETE')
+  assert.deepEqual(bulkDeleteOp.payload.keys, ['bulk-a', 'bulk-b'])
+  assert.match(await runErr(['kv', 'bulk', 'put', '--namespace', 'cache', '--profile', 'e2e'], JSON.stringify([{ key: 'force-fail', value: 'x' }])), /kv KV_BULK_PUT op kv-op-\d+ FAILED: forced failure/)
+  assert.match(await runErr(['kv', 'bulk', 'delete', '--namespace', 'cache', '--profile', 'e2e'], '["force-pending"]'), /still PENDING/)
+  const bulkOpsBeforeValidation = kvOps.size
+  assert.match(await runErr(['kv', 'bulk', 'put', '--namespace', 'cache', '--profile', 'e2e'], JSON.stringify([{ key: 'x', value: '1' }, { key: 'x', value: '2' }])), /duplicate kv bulk key/)
+  assert.match(await runErr(['kv', 'bulk', 'put', '--namespace', 'cache', '--profile', 'e2e'], JSON.stringify([{ key: 'x', value: '1', expiration: 9999999999, expirationTtl: 60 }])), /both expiration and expirationTtl/)
+  assert.match(await runErr(['kv', 'bulk', 'put', '--namespace', 'cache', '--profile', 'e2e'], '[{"key":"x"}]'), /value must be a string/)
+  assert.match(await runErr(['kv', 'bulk', 'delete', '--namespace', 'cache', '--profile', 'e2e'], '[{"key":"x","extra":true}]'), /may only contain key/)
+  assert.match(await runErr(['kv', 'bulk', 'put', '--namespace', 'cache', '--profile', 'e2e'], JSON.stringify([{ key: 'oversize', value: 'x'.repeat(1024 * 1024) }])), /plane JSON body limit/)
+  assert.equal(kvOps.size, bulkOpsBeforeValidation)
   assert.equal(JSON.parse(await run(['kv', 'namespace', 'delete', 'cache', '--profile', 'e2e'])).deleted, true)
 
   const createdBucket = JSON.parse(await run(['r2', 'bucket', 'create', 'e2e-bucket', '--profile', 'e2e'])).bucket

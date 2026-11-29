@@ -91,8 +91,48 @@ unknown and a write may still complete later.
 Values are UTF-8 text at the plane API boundary. Inline values are convenient
 for small public data; use `--path` or stdin for large or sensitive values.
 Stdin/file input is preserved exactly. The control-plane op channel accepts at
-most 1 MiB per value, lower than the 25 MiB runtime-binding ceiling. Bulk data
-operations are not exposed through `of` yet.
+most 1 MiB per value, lower than the 25 MiB runtime-binding ceiling.
+
+Bulk data operations are available as:
+
+```text
+of kv bulk put [json-file|-] (--namespace-id <id> | --namespace <title|id>) [--wait-ms <n>]
+of kv bulk delete [json-file|-] (--namespace-id <id> | --namespace <title|id>) [--wait-ms <n>]
+```
+
+Input comes from the optional JSON file, or stdin when it is omitted or `-`.
+Bulk put input is an array of 1-1000 objects. Each object must contain string
+`key` and `value` fields and may contain `expiration`, `expirationTtl`, or
+`metadata`; other fields are rejected. `expiration` and `expirationTtl` are
+mutually exclusive, TTLs must be at least 60 seconds, metadata must be an
+object of at most 1024 serialized bytes, and duplicate keys are rejected. Each
+value is at most 1 MiB and decoded values across the batch are at most 8 MiB.
+Those are the cell op-channel budgets; the current plane admin API also caps
+each serialized JSON request at 1 MiB, and the CLI rejects larger op requests
+before submission. The practical bulk size is therefore lower than 8 MiB until
+the plane ingress budget is raised.
+Example:
+
+```json
+[
+  { "key": "bulk-a", "value": "value-a", "expirationTtl": 60 },
+  { "key": "bulk-b", "value": "value-b", "metadata": { "batch": "one" } }
+]
+```
+
+Bulk delete input is an array of 1-1000 key strings or objects containing only
+a string `key` field, for example:
+
+```json
+["bulk-a", { "key": "bulk-b" }]
+```
+
+Both bulk operations are asynchronous cell ops with the same bounded `--wait-ms`
+semantics as single-key operations. Successful results are `{ "stored": n }`
+or `{ "deleted": n }`. The plane validates the complete batch before writing,
+but once backend writes begin a later backend failure can still leave a partial
+batch; callers should treat the operation as non-atomic and verify or retry
+safely after a failure or timeout.
 
 ## Unsupported keys and error shape
 

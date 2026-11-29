@@ -24,6 +24,7 @@ test('control-plane CLI contract e2e is wired into local and CI gates', () => {
     'do not support --follow',
     'super-secret-value',
     'kv key',
+    'KV_BULK_PUT',
     'r2 object',
     'd1 query',
     'QUEUE_SEND',
