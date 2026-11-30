@@ -21,6 +21,23 @@ simple = { limit = 1500, period = 60 }
 - `simple.period` — window length, 10 or 60 seconds only (required).
 - At most 16 `[[ratelimits]]` entries per worker.
 
+## Control-plane deploy
+
+`of deploy` against a control plane translates the normalized rate-limit
+binding to a plane `RATELIMIT` record whose `resourceId` is the strict
+`<namespaceId>:<limit>:<period>` encoding consumed by the cell. The CLI
+re-validates digit-only `namespaceId` (1–32 digits), `limit` (1–1,000,000)
+and `period` (10 or 60) before submission; malformed values fail before a
+worker is created or a version is uploaded. No separate rate-limit resource
+is provisioned — the counter remains owned by the cell runtime.
+
+Native `vrt.toml` equivalent:
+
+```toml
+[bindings.ratelimit]
+LIMITER = { namespaceId = "1001", limit = 1500, period = 60 }
+```
+
 ## Where it runs
 
 - The tenant binding is a plain service binding to `facade-ratelimit`'s

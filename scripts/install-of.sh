@@ -1,0 +1,95 @@
+#!/bin/sh
+# Install a released `of` binary with checksum verification.
+#
+#   scripts/install-of.sh [of-vX.Y.Z]
+#
+# Env overrides: OF_VERSION, OF_PREFIX (default /usr/local/bin), OF_REPO.
+# OF_PLATFORM, OF_RELEASE_BASE and OF_RELEASES_API_URL are test hooks; normal
+# users should not set them.
+set -eu
+
+repo=${OF_REPO:-becoolme/openflare}
+tag=${1:-${OF_VERSION:-}}
+prefix=${OF_PREFIX:-/usr/local/bin}
+
+fail() {
+  echo "install-of: $*" >&2
+  exit 1
+}
+need() {
+  command -v "$1" >/dev/null 2>&1 || fail "missing required command: $1"
+}
+
+need uname
+need curl
+need awk
+need sed
+need grep
+need mktemp
+
+if [ -z "${OF_PLATFORM:-}" ]; then
+  os=$(uname -s)
+  arch=$(uname -m)
+  case "$os/$arch" in
+    Linux/x86_64|Linux/amd64) platform=linux-x64 ;;
+    Linux/aarch64|Linux/arm64) platform=linux-arm64 ;;
+    Darwin/x86_64|Darwin/amd64) platform=macos-x64 ;;
+    Darwin/arm64|Darwin/aarch64) platform=macos-arm64 ;;
+    *) fail "unsupported OS/architecture: $os/$arch" ;;
+  esac
+else
+  platform=$OF_PLATFORM
+fi
+case "$platform" in
+  linux-x64|linux-arm64|macos-x64|macos-arm64) ;;
+  *) fail "unsupported platform override: $platform" ;;
+esac
+
+printf '%s' "$repo" | grep -Eq '^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$' ||
+  fail "invalid repository: $repo"
+if [ -n "$tag" ] && ! printf '%s' "$tag" | grep -Eq '^of-v[A-Za-z0-9][A-Za-z0-9._-]*$'; then
+  fail "invalid release tag: $tag"
+fi
+
+tmp=$(mktemp -d 2>/dev/null || mktemp -d -t of-install)
+trap 'rm -rf "$tmp"' EXIT HUP INT TERM
+
+if [ -z "$tag" ]; then
+  api=${OF_RELEASES_API_URL:-https://api.github.com/repos/$repo/releases?per_page=30}
+  curl -fsSL --retry 3 -H 'Accept: application/vnd.github+json' "$api" -o "$tmp/releases.json" ||
+    fail "could not list releases for $repo"
+  tag=$(sed -n 's/[[:space:]]*"tag_name"[[:space:]]*:[[:space:]]*"\(of-v[A-Za-z0-9._-]*\)".*/\1/p' "$tmp/releases.json" | head -n 1)
+  [ -n "$tag" ] || fail "no of-v* release found for $repo"
+fi
+
+asset="of-$platform"
+base=${OF_RELEASE_BASE:-https://github.com/$repo/releases/download/$tag}
+curl -fsSL --retry 3 "$base/$asset" -o "$tmp/$asset" || fail "download failed: $base/$asset"
+curl -fsSL --retry 3 "$base/$asset.sha256" -o "$tmp/$asset.sha256" || fail "checksum download failed: $base/$asset.sha256"
+
+expected=$(awk 'NF { print $1; exit }' "$tmp/$asset.sha256")
+printf '%s' "$expected" | grep -Eq '^[0-9a-fA-F]{64}$' || fail "checksum file does not contain a sha256"
+if command -v sha256sum >/dev/null 2>&1; then
+  actual=$(sha256sum "$tmp/$asset" | awk '{print $1}')
+elif command -v shasum >/dev/null 2>&1; then
+  actual=$(shasum -a 256 "$tmp/$asset" | awk '{print $1}')
+else
+  fail "missing required command: sha256sum or shasum"
+fi
+[ "$actual" = "$expected" ] || fail "checksum mismatch for $asset (expected $expected, got $actual)"
+
+chmod 0755 "$tmp/$asset"
+"$tmp/$asset" --version >/dev/null 2>&1 || fail "downloaded binary did not execute on this host"
+
+if [ ! -d "$prefix" ]; then
+  mkdir -p "$prefix" 2>/dev/null || fail "cannot create install prefix: $prefix"
+fi
+if [ -w "$prefix" ]; then
+  install -m 0755 "$tmp/$asset" "$prefix/of"
+elif command -v sudo >/dev/null 2>&1; then
+  sudo install -m 0755 "$tmp/$asset" "$prefix/of"
+else
+  fail "$prefix is not writable and sudo is unavailable"
+fi
+
+printf 'installed %s (%s) to %s\n' "$tag" "$platform" "$prefix/of"

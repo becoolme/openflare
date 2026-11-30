@@ -19,15 +19,46 @@ of deploy [--config-sandbox node|worker] --root <dir> <worker_dir>
 of check [--env <name>] [--var K:V]… [--tag <t>] [--config-sandbox node|worker] <worker_dir>
 of promote --root <dir> [--worker <name|workerId>] <version_id>
 of rollback --root <dir> <worker> <version_id>
+of rollback [--profile <p>] --worker <name> <version_id>   (control plane)
 of hostnames add --root <dir> <worker> <hostname>
 of hostnames rm  --root <dir> <worker> <hostname>
 of hostnames ls  --root <dir> <worker>
-of secret put --root <dir> <secret_ref>        (value on stdin)
+of hostnames add|rm|ls [--profile <p>] --worker <name> [hostname]   (control plane)
+of delete [--profile <p>] --worker <name>                 (control plane)
+of status [--profile <p>] --worker <name>                 (control plane)
+of logs [--profile <p>] --worker <name> [--limit <n>]   (control plane)
+of kv namespace list|create|delete [args] [--profile <name>]
+of kv key list (--namespace-id <id> | --namespace <title|id>) [--prefix <p>] [--cursor <c>] [--limit <n>] [--wait-ms <n>]
+of kv key get|delete <key> (--namespace-id <id> | --namespace <title|id>) [--wait-ms <n>]
+of kv key put <key> [value] (--namespace-id <id> | --namespace <title|id>) [--path <f|->]
+                             [--expiration <unix-s>] [--expiration-ttl <s>] [--metadata <json>]
+                             [--wait-ms <n>] [--profile <name>]
+of kv bulk put|delete [json-file|-] (--namespace-id <id> | --namespace <title|id>) [--wait-ms <n>]
+of r2 bucket list|create|delete [args] [--profile <name>]
+of r2 object list --bucket <name> [--prefix <p>] [--cursor <c>] [--limit <n>] [--delimiter <d>] [--wait-ms <n>]
+of r2 object head <key> --bucket <name> [--wait-ms <n>]
+of r2 object get <key> --bucket <name> [--output <f|->] [--wait-ms <n>]
+of r2 object put <key> [body] --bucket <name> [--file <f|->] [--content-type <type>] [--metadata <json>] [--wait-ms <n>]
+of r2 object delete <key> [key...] --bucket <name> [--wait-ms <n>]
+of d1 query (<name|database-id> | --database-id <id>) [--sql <sql>|--file <f|->] [--params <json-array>]
+of d1 migrations apply (<name|database-id> | --database-id <id>) [--file <json|->] [--migration <name=path>]...
+of d1 promote (<name|database-id> | --database-id <id>) [--expected-epoch <n> --expected-lsn <n>]
+             [--generation <gen-hex.sqlite>] [--writer-addr <url>] [--reason <text>]
+of d1 promotions|stats (<name|database-id> | --database-id <id>)
+of queues update <name|queue-id> --delivery-delay-seconds <n>
+of queues send <name|queue-id> [body] [--file <f|->] [--content-type text|json|bytes] [--delay-secs <n>]
+of queues stats <name|queue-id>
+of k2 list|create|get|delete [args] [--wait-ms <n>] [--profile <name>]      (control plane)
+of secret put --root <dir> <secret_ref>        (standalone; value on stdin)
 of secret rm  --root <dir> <secret_ref>
 of secret ls  --root <dir>
+of secret put [--profile <p>] --worker <name> <KEY>   (control plane; value on stdin; --name also accepted)
+of secret rm  [--profile <p>] --worker <name> <KEY>
+of secret ls  [--profile <p>] --worker <name>
 of status  --root <dir>
 of versions --root <dir> <worker>
 of versions list --root <dir> <worker>
+of versions list [--profile <p>] --worker <name>           (control plane)
 of versions prune --root <dir> [<worker>] [--dry-run] [--max-age-days <n>] [--max-count <n>]
 of versions retention --root <dir> [--auto|--no-auto] [--max-age-days <n>] [--max-count <n>]
 of versions share --root <dir> [--worker <name|workerId>] [--ttl-seconds <n>] <version_id>
@@ -40,10 +71,252 @@ of do-migrate  --root <dir> --worker <name> --class <uniqueKey> --tenant <id> --
 of worker-id --root <dir> <name|workerId>      (print workerId, one line)
 of do-key    --root <dir> <name|workerId> <className>  (print class uniqueKey)
 of workflows --root <dir> <name|workerId>      (print declared workflows JSON)
+of workflows list|upsert|delete [args] [--profile <name>]            (control plane)
 of wfop --root <dir> --worker <name|id> --workflow <name> --op <create|get|action|delete|sendEvent>
          [--instance <id>] [--action <pause|resume|restart|terminate>]
          [--params <json>] [--event-type <t>] [--payload <json>] [--tenant <id>]
+of wfop [--profile <p>] --worker <name> --workflow <name> --op <create|get|action|delete|sendEvent>  (control plane)
 ```
+
+
+
+Control-plane `status --worker` returns the plane worker detail document, including worker metadata, active version, versions, vars keys/values, secret keys, and hostnames. Secret values are never included.
+
+Control-plane `delete` deletes the worker through the plane and publishes the cell so traffic stops converging to it. The plane rejects deletion when the worker is still referenced as a tail consumer, workflow target, or Durable Object transfer source.
+
+Control-plane `logs` returns the bounded plane log snapshot for one worker; `--follow`, `--since`, and `--level` are not supported yet because the plane exposes query snapshots rather than a streaming tail API.
+
+Control-plane KV key operations are synchronous CLI views over asynchronous
+plane cell ops. `put` accepts an inline value, `--path <file>`, `--path -`, or
+stdin when neither is present; stdin and file input are preserved exactly and
+must be UTF-8. Control-plane ops are limited to 1 MiB values even though the
+runtime binding path supports larger values. Output is the terminal op result
+as JSON. A `get` result includes the plane's UTF-8 `value` view and the
+lossless `valueBase64` field. `--namespace` resolves a unique title or id and
+fails closed on ambiguity; `--namespace-id` uses the server-minted id directly.
+The CLI waits up to `--wait-ms` (default 10000, maximum 30000). A timeout means
+the op outcome is unknown and a write may still complete later; it is never
+reported as success. `expirationTtl` must be at least 60 seconds and is
+mutually exclusive with absolute `expiration`.
+
+Control-plane KV bulk operations read a JSON array from a file or stdin. Bulk
+put accepts 1-1000 objects with string `key`/`value` plus optional expiration
+and metadata fields; each value is at most 1 MiB and aggregate decoded values
+are at most 8 MiB at the cell op-channel boundary. The current plane admin API
+also caps each serialized JSON op request at 1 MiB, so the practical bulk size
+is lower until that ingress budget is raised. Bulk delete accepts 1-1000 key
+strings or key-only objects.
+Duplicate keys are rejected before submission. Successful results are
+`{ "stored": n }` and `{ "deleted": n }`. Batches are validated as a whole
+before writes start, but they are not atomic once backend writes begin; a late
+backend failure or timeout can leave a partial batch.
+
+Control-plane R2 object operations use the same bounded cell-op waiting model.
+`put` accepts a small inline text body, `--file <path>`, `--file -`, or stdin
+when neither is present. File and stdin bodies are binary-safe and preserved
+exactly; the CLI base64-encodes them locally for the plane op channel. The
+cell-side inline object limit is 4 MiB, much lower than the runtime binding
+multipart ceiling, but the current plane admin API caps each serialized JSON op
+request at 1 MiB. Since object bodies are base64-encoded, the practical CLI
+single-object size is substantially below 1 MiB until the plane ingress budget
+is raised or multipart control-plane operations exist. `--metadata` must be a
+JSON object whose values are strings.
+Without `--output`, `get` prints the terminal JSON result including `bodyBase64`
+plus the plane's UTF-8 `body` view. With `--output <path>` the exact bytes are
+written atomically with mode 0600 and the body fields are omitted from the JSON;
+`--output -` writes only the raw bytes to stdout. `delete` accepts up to 1000
+keys in one command.
+
+Control-plane D1 `query`, `migrations apply`, and `promote` are asynchronous
+ops with the same bounded `--wait-ms` semantics. Query SQL comes from `--sql`,
+`--file`, or stdin and is limited to 100 KiB; `--params` is a JSON array with
+at most 100 values. Migrations accept either a JSON array file/stdin or
+repeated `--migration <name=path>` entries, at most 512 migrations; names are
+deduplicated and each SQL body is limited to 256 KiB. `promote` requires
+`--expected-epoch` and `--expected-lsn` together when either is supplied.
+`promotions` and `stats` are direct read APIs and do not submit ops.
+
+Control-plane `queues send` publishes one UTF-8 message through an async
+`QUEUE_SEND` cell op and prints the terminal `{ "sent": 1 }` result. The plane
+currently accepts text-shaped bodies even when the declared content type is
+`bytes`, so non-UTF-8 input is rejected rather than corrupted. `queues update`
+is a direct PATCH for delivery delay; `queues stats` is a direct read API.
+Control-plane `d1 delete` and `queues delete` use the same purge lifecycle as
+K2: referenced resources return 409; unreferenced resources submit an async
+kind-scoped vrt-sql `DROP` op, wait a bounded time for completion, reject new
+version references while pending, and mint a fresh random id when the name is
+re-created after completion. A wait timeout means the outcome is unknown, not
+failure; repeating the delete command is the recovery path.
+
+Control-plane deploy translates `queues.consumers` / `[[queueConsumers]]` by
+resolving queue and dead-letter queue names or ids through the plane, validating
+batch/retry/concurrency bounds before submission, and treating the deployed
+config as authoritative for the consumer set. `[version_metadata]` /
+`[bindings].versionMetadata` is also translated into the plane version record;
+the runtime object is synthesized by the control plane. `of deploy --tag`
+carries a non-empty user tag (at most 128 UTF-16 code units) on the version;
+absent or empty tags are untagged and omitted from the wire for compatibility
+with older planes. `[observability]` is
+version-scoped and passed through with its normalized sampling gates. `[quotas]`
+(and wrangler `[limits]`) is default-filled, bounds-checked, and carried on the
+version record. `tailConsumers` and `streamingTailConsumers` resolve same-team
+target worker names through the plane, reject missing/duplicate/self targets,
+and forbid one worker from occupying both channels. Service bindings resolve
+same-team target worker names through the plane, support named entrypoints, and
+serialize `props` as bounded canonical JSON text. Runtime-only capability
+bindings are also translated: `workerLoaders` uses the plane `loader` sentinel,
+`unsafeEvals` uses `unsafe-eval`, and `images` / `browser` use their canonical
+facade sentinels. `analyticsEngine` bindings carry the logical dataset as the
+plane resource id after `[A-Za-z0-9_]{1,256}` validation; no dataset resource is
+provisioned or mutated by deploy. Binding names are validated and deduplicated
+across all families before submission. Directory-backed `[assets]` /
+wrangler `assets` deploys upload verified content-addressed objects and the
+manifest before version submission, then carry the `ASSETS` binding and
+supported assets-first / run-worker-first routing on the version. The plane
+limits are stricter than standalone packing (8192 files, 8 MiB per object,
+1 MiB manifest, 512 MiB team quota). Canonical `assets.basePath` mounts are
+carried as version-scoped `assetsBasePath`. Precomputed `[bindings].assets`
+digests are read-only references to same-team uploaded manifests; they cannot
+be combined with assets-first routing because that routing is version-scoped;
+see [static assets](bindings/static-assets.md#control-plane-deploy).
+
+Hostnames are reconciled from config rather than carried in the version body.
+Native vrt.toml `hostnames` and wrangler `{ custom_domain = true }` routes are
+claimable: deploy attaches missing rows after validating the desired set.
+Plain wrangler pattern routes only reference hostnames; unless the same name
+is also declared as claimable, they must already be attached and `VERIFIED`
+on that worker. For a new worker this means deploying once without the route,
+running `of hostnames add --worker <name> <hostname>`, and then restoring the
+route config. Platform-owned `MANAGED` hostnames (for example a default
+worker domain) are ignored for reconciliation. Every `CUSTOM` row must match
+config exactly: rows absent from config fail the deploy before any mutation
+because the plane cannot distinguish config-managed rows from manually-added
+rows. Remove them explicitly with `of hostnames rm` or declare them in
+config; deploy never deletes hostname rows itself. For a worker with no
+active version, missing claims are attached before activation so a global
+hostname conflict fails before a version is created. For an already-active
+worker, claims are attached only after the new version activates so a failed
+deploy cannot expose the old version at a new hostname; if that later attach
+fails, the version may already be active and the operator must fix the
+hostname conflict or retry after a transient error. Deploy output reports the
+number of newly attached rows as `hostnamesAttached`. Binding families the
+CLI cannot translate are rejected before submission — they are never silently
+dropped.
+
+Control-plane runtime e2e is opt-in because it needs an already-running
+all-in-one plane/cell/runtime stack. With that stack up, run
+`PLANE_ADMIN_TOKEN=... npm run test:cli-runtime`; it builds `of`, performs
+login/deploy/hostname/status/versions/logs/delete through the real CLI, and
+asserts the worker's actual ingress response. It is intentionally not part of
+the default `npm test` path.
+
+Control-plane Hyperdrive deploys resolve `database_tenant` as a plane
+Hyperdrive resource name or server-minted id in the deploy team/cell. The
+resource must have credentials configured; deploy fails before worker/version
+creation otherwise. `of hyperdrive list|create|get|credential|delete` manages
+those rows. `--origin` must be a credentialless `postgres://host[:port]/db` without query or fragment
+URL, passwords are read only from stdin, and delete is rejected while a
+version references the resource. See
+[Hyperdrive](bindings/hyperdrive.md#control-plane-deploy-and-resource-management).
+
+Control-plane PG deploys resolve the wrangler `id` as a plane PG tenant
+resource name or server-minted id in the deploy team/cell. The tenant must
+have a credential configured; deploy fails before worker/version creation
+otherwise. `of pg list|create|get|update|credential|delete` manages those rows.
+Tokens are read only from stdin and never printed back, `update` intentionally
+changes endpoint/tenant slug/read-only fencing and increments the provider
+credential version, delete is rejected
+while a version references the tenant, and deletion is catalog-only because
+PG endpoints are external/platform infrastructure rather than cell-local
+storage. See [PG](bindings/pg.md#control-plane-deploy-and-resource-management).
+
+Control-plane K2 deploys resolve `stream` as a display-name-only reference
+to a stream row in the deploy team/cell. The version carries the row's
+server-minted 32-hex id; missing streams fail before worker/version creation.
+`of k2 list|create|get|delete` manages those rows. Creation is idempotent for
+an existing name. Delete submits an asynchronous kind-scoped vrt-sql drop op,
+waits a bounded time for the terminal result, keeps the catalog row until the
+DONE ack, rejects new bindings while pending, and mints a fresh id for
+re-creation after completion. Delete is rejected while any version references
+the stream. See
+[K2](bindings/k2.md#control-plane-deploy-and-resource-management).
+
+Control-plane Durable Object deploys translate `durable_objects.bindings` and
+the additive subset of `[[migrations]]` (`new_classes` / `new_sqlite_classes`).
+Own-worker classes missing plane-side are carried as additive
+`durableObjectClasses` declarations on the version; existing rows keep their
+server-minted storage identity and a different `enableSql` mode fails before
+submission. `script_name` targets must be active same-team workers that already
+declare the class. `renamed_classes`, `deleted_classes`, and transfers are not
+replayed by deploy because the plane's class rows are worker-scoped mutable
+lifecycle state; those configurations fail explicitly rather than being dropped
+or partially applied. Removing a migration from config never deletes the class
+row. Deploy output reports `durableObjectClassesDeclared`.
+
+Control-plane Secrets Store deploys bind existing team-level plane rows by
+`storeId`/`secretName`; values never enter the version body or CLI output.
+`of secrets-store list|put|delete|publish` manages those rows, with secret
+values read only from stdin and successful mutations published explicitly.
+See [Secrets Store](bindings/secrets-store.md#control-plane-deploy-and-secret-management).
+
+Control-plane Vectorize deploys resolve `index_name` to existing
+server-minted plane indexes and fail closed on missing or immutable-spec
+mismatches. `of vectorize list|create|delete` manages those indexes; delete
+waits for the plane's `STORAGE_PURGE` cell operation. See
+[Vectorize](bindings/vectorize.md#control-plane-deploy-and-index-management).
+
+Control-plane Workflows declarations are mutable plane rows rather than
+entries in the deploy-source version body. Deploy validates and idempotently
+upserts the `[[workflows]]` entries present in config after ensuring the
+worker and before submitting the version; it never deletes rows absent from
+config. Deletion is explicit through `of workflows delete`, and repeated
+deploys are the recovery path after a partial upsert failure. `of workflows
+list|upsert|delete` manages declarations. `of wfop` submits instance
+operations through the plane and waits for the terminal cell-op result; a
+timeout means the operation outcome is unknown, not failure or success.
+See [Workflows](bindings/workflows.md#control-plane-deploy-and-operations).
+
+Control-plane Flagship deploys translate `[[flagship]]` bindings and upsert
+apps explicitly present in `flagship.json` into the plane app store. Bound
+apps absent from that file must already exist plane-side; deploy never
+synthesizes over hosted apps or deletes unreferenced apps. `of flagship
+list|get|put|delete` manages those team-level apps and publishes successful
+writes; `of flagship publish` is the explicit recovery path if publication
+fails after a store mutation. See
+[Flagship](bindings/flagship.md#control-plane-deploy).
+
+Control-plane deploy preserves wrangler typed `[vars]`: strings remain plane
+worker vars, while numbers, booleans, nulls, arrays and objects are submitted
+as typed JSON values and become version-scoped `jsonVars` plane-side. Each
+non-string value is limited to 16 KiB when JSON-encoded. `--var` overrides
+remain string values, matching their CLI input shape. Standalone deploys keep
+the legacy compatibility behavior of JSON-encoding non-string vars into text
+bindings.
+
+Control-plane `versions list` prints the plane's version records as JSON.
+`rollback` activates an existing version through the plane and publishes the
+cell; it does not create a new version. Control-plane `hostnames` reads the
+worker detail response and add/remove operations publish configuration
+revisions asynchronously. Manual `hostnames add` creates a `CUSTOM` +
+`VERIFIED` row in the reference plane; because deploy treats custom hostnames
+as config-controlled state, either mirror manual rows in config or remove
+them before the next deploy.
+
+Control-plane secret commands use the selected login profile (`--profile` or
+`OF_PROFILE`). `KEY` is the worker binding name (`--name` is accepted as a wrangler-style alias for `--worker`). `put` reads the value from
+stdin only; `ls` prints keys only, never values. Secret writes and deletes are
+published by the plane as configuration revisions and converge asynchronously
+on the cell.
+
+A control-plane `of deploy --secrets-file <file>` accepts dotenv-style
+`KEY=VALUE` entries. Entries are normally uploaded as worker secret binding
+keys directly. For a `vrt.toml` `[secrets]` table (binding name → standalone
+secretRef), an entry whose key matches a configured secretRef is uploaded
+under the corresponding binding name instead. Deploy fails before creating a
+new worker if a declared secret binding has neither an uploaded value nor an
+existing control-plane secret. Secret uploads use the plane's per-key API, so
+a failed multi-secret deploy can leave earlier keys updated; retrying the same
+deploy is idempotent.
 
 Two root-level ops are implemented but not in the usage banner:
 

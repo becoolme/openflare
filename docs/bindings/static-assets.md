@@ -78,6 +78,51 @@ Content-addressed fs store (`[assets] dir` on both `vrt-provider` and
 `<dir>/<tenant>/objects/<sha256>`. Deploy writes are verified — a digest
 that does not match the bytes is never committed.
 
+
+## Control-plane deploy
+
+`of deploy --profile …` supports directory-backed `[assets]` / wrangler
+`assets` configuration. The CLI performs the normal local scan, verifies the
+manifest against the plane schema before any upload, uploads each unique
+content-addressed object, then uploads the manifest and submits the version
+with an `ASSETS` binding. Uploads are idempotent, so retrying the same deploy
+is safe.
+
+The control-plane ingress is stricter than the standalone packer: at most
+8192 files, 8 MiB per object, a 1 MiB manifest body, and the plane's 512 MiB
+team asset quota. `VRT_ASSET_MAX_*` overrides do not widen those plane limits.
+The CLI also validates the plane's decoded request-path rules before upload
+(for example, a literal `%2e%2e` path component is rejected because the plane
+decodes it as `..`).
+
+`assetsFirst = true` maps to the plane's version-scoped assets routing.
+`runWorkerFirst = true` maps to worker-first invocation ahead of assets;
+rule lists are validated with the same limits as the standalone snapshot and
+passed through. `runWorkerFirst = false` is the default assets-first behavior.
+`basePath` is normalized by the CLI to canonical `/` or `/seg/…/` form and
+carried as the version-scoped `assetsBasePath`; the default `/` is omitted
+from the wire for compatibility with older planes. Because the mount is
+router behavior, a non-root `basePath` requires `assetsFirst = true` on
+control-plane deploy.
+
+`[bindings].assets` precomputed manifest digests are deployable as read-only
+`ASSETS` bindings. The digest must be the lowercase hex sha256 of a manifest
+already uploaded for the same team; the plane validates manifest existence
+when the version is created, and manifest upload had already verified every
+referenced object digest and size. If the digest is missing, version creation
+fails closed; the idempotent worker shell may already have been ensured, but
+no version is activated and rerunning the deploy after uploading the manifest
+converges. Because plane assets routing is currently version-scoped rather
+than per-binding, precomputed asset bindings cannot be combined with
+`assetsFirst` / `runWorkerFirst` routing in the same deploy; that combination
+fails closed instead of applying the router to the wrong manifest.
+
+Asset writes are ordered objects → manifest → version. If a later step fails,
+earlier content-addressed rows may remain temporarily; the plane retention
+sweeper removes unreferenced manifests/objects after the retention window.
+The CLI intentionally does not delete them during rollback because the same
+content may have pre-existed or may be shared by another concurrent deploy.
+
 ## Known differences from Cloudflare
 
 - `html_handling` accepts all four Cloudflare modes
