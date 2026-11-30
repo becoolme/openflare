@@ -72,6 +72,7 @@ of worker-id --root <dir> <name|workerId>      (print workerId, one line)
 of do-key    --root <dir> <name|workerId> <className>  (print class uniqueKey)
 of workflows --root <dir> <name|workerId>      (print declared workflows JSON)
 of workflows list|upsert|delete [args] [--profile <name>]            (control plane)
+of durable-objects list|transfer [args] [--profile <name>]            (control plane)
 of wfop --root <dir> --worker <name|id> --workflow <name> --op <create|get|action|delete|sendEvent>
          [--instance <id>] [--action <pause|resume|restart|terminate>]
          [--params <json>] [--event-type <t>] [--payload <json>] [--tenant <id>]
@@ -209,6 +210,23 @@ all-in-one plane/cell/runtime stack. With that stack up, run
 login/deploy/hostname/status/versions/logs/delete through the real CLI, and
 asserts the worker's actual ingress response. It is intentionally not part of
 the default `npm test` path.
+
+Control-plane Durable Object class rows can be inspected with
+`of durable-objects list --worker <worker>`. Cross-worker transfer is an
+explicit lifecycle operation, never an implicit deploy replay:
+
+```sh
+of durable-objects transfer --worker <destination> \
+  --from-script <source> --from <sourceClass> --to <destinationClass>
+```
+
+The plane resolves `<source>` in the same team/cell, atomically moves the
+existing class row, preserves its server-minted `uniqueKey` and storage mode,
+and records transfer lineage for the cell. The command fails closed when the
+destination class exists, the source class already has transfer lineage, or an
+active version still references the source class. Deployments must first remove
+those active references; `[[migrations]] transferred_classes` remains rejected
+at deploy because lifecycle ordering cannot be inferred safely from config.
 
 Control-plane Hyperdrive deploys resolve `database_tenant` as a plane
 Hyperdrive resource name or server-minted id in the deploy team/cell. The
