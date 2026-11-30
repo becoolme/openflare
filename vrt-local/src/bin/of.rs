@@ -67,6 +67,8 @@ USAGE:
   of queues stats <name|queue-id>
   of check [--env <name>] [--var K:V]… [--tag <t>] [--config-sandbox node|worker] <worker_dir>
   of build [--env <name>] [--var K:V]… [--tag <t>] [--config-sandbox node|worker] <worker_dir>
+  of build --format openflare-artifact --output <dir> [--env <name>] [--var K:V]… [--tag <t>]
+           [--name <n>] [--config-sandbox node|worker] <worker_dir>
   of promote --root <dir> [--worker <name|workerId>] <version_id>
   of logs --root <dir> <worker> [--follow] [--since <dur>] [--level <lvl>] [--json]
   of logs [--profile <p>] --worker <name> [--limit <n>]   (control plane)
@@ -265,7 +267,8 @@ async fn run(args: Vec<String>) -> Result<(), String> {
         "queues" => cmd_queues(&args[1..]).await,
         "deploy" => cmd_deploy(&args[1..]).await,
         "delete" => cmd_delete_plane(&args[1..]).await,
-        "check" | "build" => cmd_check(&args[1..]),
+        "check" => cmd_check(&args[1..]),
+        "build" => cmd_build(&args[1..]),
         "logs" => cmd_logs(&args[1..]).await,
         "doctor" => cmd_doctor(&args[1..]),
         "rollback" => {
@@ -1332,6 +1335,61 @@ fn cmd_check(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+/// `of build` keeps its historical meaning as an offline check unless an
+/// explicit artifact format is requested. Artifact publication is limited to
+/// the `openflare-artifact` contract so a typoed format never silently turns
+/// into a different build mode.
+fn cmd_build(args: &[String]) -> Result<(), String> {
+    match arg(args, "--format") {
+        None => {
+            if arg(args, "--output").is_some() {
+                return Err("--output requires --format openflare-artifact".into());
+            }
+            cmd_check(args)
+        }
+        Some(vrt_local::artifact::ARTIFACT_FORMAT) => cmd_build_openflare_artifact(args),
+        Some(other) => Err(format!(
+            "unknown build format '{other}' (supported: openflare-artifact)"
+        )),
+    }
+}
+
+fn cmd_build_openflare_artifact(args: &[String]) -> Result<(), String> {
+    use vrt_local::worker_pkg::DeployOverrides;
+    if args.iter().any(|a| a == "--preview") {
+        return Err("openflare-artifact does not support --preview".into());
+    }
+    if arg(args, "--secrets-file").is_some() {
+        return Err(
+            "openflare-artifact never accepts secret values; secret bindings are deploy-time references"
+                .into(),
+        );
+    }
+    let output = arg(args, "--output")
+        .filter(|v| !v.is_empty())
+        .ok_or("--output <dir> required for --format openflare-artifact")?;
+    let pos = positional(args);
+    let dir = pos.first().ok_or("worker_dir required")?;
+    let overrides = DeployOverrides {
+        name: arg(args, "--name").map(String::from),
+        env_name: arg(args, "--env").map(String::from),
+        vars: collect_vars(args)?,
+        tag: arg(args, "--tag").map(String::from),
+        config_sandbox: config_sandbox(args)?,
+        ..Default::default()
+    };
+    let report = vrt_local::artifact::build_openflare_artifact(
+        Path::new(dir),
+        Path::new(output),
+        &overrides,
+    )?;
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&report).unwrap_or_default()
+    );
+    Ok(())
+}
+
 fn plane_config_path() -> Result<PathBuf, String> {
     vrt_local::plane::config_path()
 }
@@ -1535,8 +1593,8 @@ async fn plane_context(
         .team_id
         .clone()
         .ok_or("selected profile has no teamId; run `of login` again")?;
-    valid_plane_id("cell id", &cell)?;
-    valid_plane_id("team id", &team)?;
+    vrt_local::plane::valid_plane_id("cell id", &cell)?;
+    vrt_local::plane::valid_plane_id("team id", &team)?;
     let client = vrt_local::plane::PlaneClient::new(&profile)?;
     Ok((client, cell, team))
 }
@@ -2062,7 +2120,7 @@ async fn cmd_kv_key(args: &[String], pos: &[String]) -> Result<(), String> {
 }
 
 fn valid_r2_bucket_name(value: &str) -> Result<(), String> {
-    valid_plane_id("r2 bucket name", value)?;
+    vrt_local::plane::valid_plane_id("r2 bucket name", value)?;
     if value.len() < 3 {
         return Err("r2 bucket name must be at least 3 characters".into());
     }
@@ -2670,7 +2728,7 @@ async fn cmd_d1(args: &[String]) -> Result<(), String> {
         "list" | "ls" => print_json(&resource_list(&client, &format!("{base}?teamId={team}")).await?),
         "create" => {
             let name = pos.get(1).ok_or("usage: of d1 create <name>")?;
-            valid_plane_id("d1 database name", name)?;
+            vrt_local::plane::valid_plane_id("d1 database name", name)?;
             print_json(
                 &client
                     .post(&base, serde_json::json!({"teamId": team, "name": name}))
@@ -2811,7 +2869,7 @@ async fn cmd_queues(args: &[String]) -> Result<(), String> {
         "list" | "ls" => print_json(&resource_list(&client, &format!("{base}?teamId={team}")).await?),
         "create" => {
             let name = pos.get(1).ok_or("usage: of queues create <name>")?;
-            valid_plane_id("queue name", name)?;
+            vrt_local::plane::valid_plane_id("queue name", name)?;
             print_json(
                 &client
                     .post(&base, serde_json::json!({"teamId": team, "name": name}))
@@ -2827,19 +2885,6 @@ async fn cmd_queues(args: &[String]) -> Result<(), String> {
         _ => return Err("usage: of queues list|create|delete|update|send|stats [args]".into()),
     }
     Ok(())
-}
-
-fn valid_plane_id(kind: &str, value: &str) -> Result<(), String> {
-    let ok = !value.is_empty()
-        && value.len() <= 63
-        && value.bytes().next().is_some_and(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
-        && value.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
-        && !value.ends_with('-');
-    if ok {
-        Ok(())
-    } else {
-        Err(format!("{kind} '{value}' must match the plane id shape [a-z0-9][a-z0-9-]{{0,62}}"))
-    }
 }
 
 fn fresh_version_id() -> Result<String, String> {
@@ -2887,25 +2932,20 @@ async fn cmd_deploy_plane(
         println!("{}", serde_json::to_string_pretty(&s).unwrap_or_default());
         return Ok(());
     }
-    let meta = serde_json::to_value(&g.meta).map_err(|e| e.to_string())?;
-    for (field, label) in [
-        ("hostnames", "custom hostnames"),
-        ("durableObjectBindings", "durable object bindings"),
-        ("durableObjectMigrations", "durable object migrations"),
-        ("workflows", "workflows"),
-    ] {
-        if meta.get(field).is_some_and(vrt_local::plane::non_empty_config) {
-            return Err(format!(
-                "control-plane deploy does not translate {label} yet; refusing to drop them silently"
-            ));
-        }
+    if g.flagship_apps.is_some() {
+        return Err(
+            "control-plane deploy does not translate flagship.json yet; refusing to drop it silently"
+                .into(),
+        );
     }
+    let meta = serde_json::to_value(&g.meta).map_err(|e| e.to_string())?;
+    vrt_local::plane::reject_untranslated_plane_meta(&meta)?;
     let name = overrides
         .name
         .clone()
         .or_else(|| meta.get("name").and_then(|v| v.as_str()).map(str::to_string))
         .ok_or("worker name missing after config normalization")?;
-    valid_plane_id("worker name", &name)?;
+    vrt_local::plane::valid_plane_id("worker name", &name)?;
     let cell = profile
         .cell_id
         .as_deref()
@@ -2914,8 +2954,8 @@ async fn cmd_deploy_plane(
         .team_id
         .as_deref()
         .ok_or("selected profile has no teamId; run `of login` again")?;
-    valid_plane_id("cell id", cell)?;
-    valid_plane_id("team id", team)?;
+    vrt_local::plane::valid_plane_id("cell id", cell)?;
+    vrt_local::plane::valid_plane_id("team id", team)?;
 
     let empty_map = serde_json::Map::new();
     let explicit_modules = meta
@@ -2935,27 +2975,7 @@ async fn cmd_deploy_plane(
     }
     modules.sort_by(|a, b| a["name"].as_str().cmp(&b["name"].as_str()));
 
-    let mut vars = serde_json::Map::new();
-    let typed_vars = meta.get("jsonVars").and_then(|v| v.as_object());
-    if let Some(obj) = meta.get("vars").and_then(|v| v.as_object()) {
-        for (k, v) in obj {
-            let value = typed_vars
-                .and_then(|typed| typed.get(k))
-                .cloned()
-                .unwrap_or_else(|| v.clone());
-            if !value.is_string() {
-                let encoded = serde_json::to_vec(&value)
-                    .map_err(|_| format!("vars.{k} cannot be encoded as JSON"))?;
-                if encoded.len() > 16 * 1024 {
-                    return Err(format!("vars.{k} exceeds the plane 16 KiB JSON binding limit"));
-                }
-            }
-            vars.insert(k.clone(), value);
-        }
-    }
-    for (k, v) in &overrides.vars {
-        vars.insert(k.clone(), serde_json::Value::String(v.clone()));
-    }
+    let vars = vrt_local::plane::plane_vars_from_meta(&meta, &overrides.vars)?;
     let secret_uploads = vrt_local::plane::secret_upload_plan(meta.get("secrets"), secrets)?;
     let required_secret_keys: Vec<String> = meta
         .get("secrets")
@@ -3705,7 +3725,7 @@ fn plane_worker_name(args: &[String]) -> Result<String, String> {
     let worker = arg(args, "--worker")
         .or_else(|| arg(args, "--name"))
         .ok_or("control-plane secret commands require --worker <name> (or --name <name>)")?;
-    valid_plane_id("worker name", worker)?;
+    vrt_local::plane::valid_plane_id("worker name", worker)?;
     Ok(worker.to_string())
 }
 
