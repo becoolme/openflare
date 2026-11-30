@@ -3392,9 +3392,16 @@ async fn cmd_d1(args: &[String]) -> Result<(), String> {
             let wanted = pos.get(1).ok_or("usage: of d1 delete <name|database-id>")?;
             let list = resource_list(&client, &format!("{base}?teamId={team}")).await?;
             let id = vrt_local::plane::resolve_named_resource(&list, "databases", "database_id", "name", wanted)?;
-            print_json(&client.delete(&format!("{base}/{id}")).await?);
+            let segment = vrt_local::plane::id_segment(&id)?;
+            let submitted = client.delete(&format!("{base}/{segment}")).await?;
+            if let Some(op_id) = submitted.get("opId").and_then(|v| v.as_str()) {
+                let wait_ms = cell_op_wait_ms(args)?;
+                print_json(&wait_plane_op(&client, &cell, op_id, wait_ms, "d1", "DROP").await?);
+            } else {
+                print_json(&submitted);
+            }
         }
-        _ => return Err("usage: of d1 list|create|delete|query|migrations apply|promote|promotions|stats [args]".into()),
+        _ => return Err("usage: of d1 list|create|delete [--wait-ms <n>]|query|migrations apply|promote|promotions|stats [args]".into()),
     }
     Ok(())
 }
@@ -3533,9 +3540,16 @@ async fn cmd_queues(args: &[String]) -> Result<(), String> {
             let wanted = pos.get(1).ok_or("usage: of queues delete <name|queue-id>")?;
             let list = resource_list(&client, &format!("{base}?teamId={team}")).await?;
             let id = vrt_local::plane::resolve_named_resource(&list, "queues", "queue_id", "name", wanted)?;
-            print_json(&client.delete(&format!("{base}/{id}")).await?);
+            let segment = vrt_local::plane::id_segment(&id)?;
+            let submitted = client.delete(&format!("{base}/{segment}")).await?;
+            if let Some(op_id) = submitted.get("opId").and_then(|v| v.as_str()) {
+                let wait_ms = cell_op_wait_ms(args)?;
+                print_json(&wait_plane_op(&client, &cell, op_id, wait_ms, "queues", "DROP").await?);
+            } else {
+                print_json(&submitted);
+            }
         }
-        _ => return Err("usage: of queues list|create|delete|update|send|stats [args]".into()),
+        _ => return Err("usage: of queues list|create|delete [--wait-ms <n>]|update|send|stats [args]".into()),
     }
     Ok(())
 }
