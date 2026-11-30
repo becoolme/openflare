@@ -1403,11 +1403,14 @@ pub async fn translate_plane_bindings(
         }
         _ => return Err("[bindings].assets must be a binding-to-manifest-digest object".into()),
     };
-    for (key, label) in [
-        ("k2", "K2 streams"),
-        ("pg", "PostgreSQL bindings"),
-        ("hyperdrive", "Hyperdrive bindings"),
-    ] {
+    let hyperdrive_cfg = match bindings.get("hyperdrive") {
+        None | Some(serde_json::Value::Null) => Vec::new(),
+        Some(serde_json::Value::Object(map)) => {
+            map.iter().map(|(k, v)| (k.as_str(), v)).collect::<Vec<_>>()
+        }
+        _ => return Err("[bindings].hyperdrive must be a binding-to-resource object".into()),
+    };
+    for (key, label) in [("k2", "K2 streams"), ("pg", "PostgreSQL bindings")] {
         if bindings.get(key).is_some_and(non_empty_config) {
             return Err(format!(
                 "control-plane deploy does not translate {label} yet; refusing to drop them silently"
@@ -1470,6 +1473,15 @@ pub async fn translate_plane_bindings(
                 .get(&format!(
                     "/api/v1/cells/{cell}/vectorize/indexes?teamId={team}"
                 ))
+                .await?,
+        )
+    };
+    let hyperdrive_list = if hyperdrive_cfg.is_empty() {
+        None
+    } else {
+        Some(
+            client
+                .get(&format!("/api/v1/cells/{cell}/hyperdrive?teamId={team}"))
                 .await?,
         )
     };
@@ -1755,6 +1767,51 @@ pub async fn translate_plane_bindings(
             "indexName": index_name,
             "dimensions": dimensions,
             "metric": metric,
+        }))?;
+    }
+    for (name, target) in hyperdrive_cfg {
+        let wanted = target
+            .as_str()
+            .ok_or("[bindings].hyperdrive values must be hyperdrive names or ids")?;
+        let list = hyperdrive_list
+            .as_ref()
+            .expect("hyperdrive list loaded when hyperdrive bindings exist");
+        let id = resolve_named_resource(list, "hyperdrives", "hyperdrive_id", "name", wanted)
+            .map_err(|e| {
+                format!("hyperdrive binding {name}: {e}; create it with `of hyperdrive create`")
+            })?;
+        let segment = id_segment(&id)?;
+        let binding_info = client
+            .get(&format!(
+                "/api/v1/cells/{cell}/hyperdrive/{segment}/binding"
+            ))
+            .await?;
+        if binding_info
+            .get("credentialConfigured")
+            .and_then(|v| v.as_bool())
+            != Some(true)
+        {
+            return Err(format!(
+                "hyperdrive binding {name}: resource '{wanted}' has no credential; set it with `of hyperdrive credential` before deploying"
+            ));
+        }
+        let resource_id = binding_info
+            .get("binding")
+            .and_then(|v| v.get("resourceId"))
+            .and_then(|v| v.as_str())
+            .ok_or("plane hyperdrive binding response has no binding.resourceId")?;
+        let expected = format!("vrtdb:{id}");
+        if resource_id != expected {
+            return Err(format!(
+                "plane hyperdrive binding response resourceId does not match the resolved resource"
+            ));
+        }
+        push(serde_json::json!({
+            "name": name,
+            "type": "HYPERDRIVE",
+            "resourceId": resource_id,
+            "permissionRead": true,
+            "permissionWrite": true,
         }))?;
     }
     for (name, app_id) in flagship_cfg {

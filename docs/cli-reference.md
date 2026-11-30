@@ -202,6 +202,15 @@ login/deploy/hostname/status/versions/logs/delete through the real CLI, and
 asserts the worker's actual ingress response. It is intentionally not part of
 the default `npm test` path.
 
+Control-plane Hyperdrive deploys resolve `database_tenant` as a plane
+Hyperdrive resource name or server-minted id in the deploy team/cell. The
+resource must have credentials configured; deploy fails before worker/version
+creation otherwise. `of hyperdrive list|create|get|credential|delete` manages
+those rows. `--origin` must be a credentialless `postgres://host[:port]/db`
+URL, passwords are read only from stdin, and delete is rejected while a
+version references the resource. See
+[Hyperdrive](bindings/hyperdrive.md#control-plane-deploy-and-resource-management).
+
 Control-plane Secrets Store deploys bind existing team-level plane rows by
 `storeId`/`secretName`; values never enter the version body or CLI output.
 `of secrets-store list|put|delete|publish` manages those rows, with secret
