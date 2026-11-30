@@ -847,10 +847,28 @@ impl Assembler {
         let socket_dir = gen_dir.join("sock");
         vrt_securefs::ensure_secure_dir(&socket_dir).map_err(AssembleError::Io)?;
 
+        // Two workers in one tenant may share an artifact digest (same
+        // code deployed twice). `match_bundles` fails closed on a digest
+        // appearing twice in the bundle list — correctly, since a duplicate
+        // there means a corrupted envelope — so fetch and pass each digest
+        // once. Before this dedupe, deploying identical code to a second
+        // worker wedged every render for the whole tenant: each assemble
+        // re-failed on duplicateBundle and no change (hostnames, vars,
+        // new workers) ever materialized.
         let mut bundles = Vec::with_capacity(tenant.workers.len());
+        let mut seen_digests = std::collections::HashSet::new();
         for worker in &tenant.workers {
-            bundles.push(self.fetch_bundle(&worker.active_version.artifact_digest)?);
+            if seen_digests.insert(worker.active_version.artifact_digest.as_str()) {
+                bundles.push(self.fetch_bundle(&worker.active_version.artifact_digest)?);
+            }
         }
+        // Embed materialization resolves bundles through this digest
+        // index — never positionally. With a shared digest the deduped
+        // list is shorter than `tenant.workers`, and the old positional
+        // `bundles[worker_idx]` indexed out of bounds (or worse, read
+        // the wrong worker's modules before the dedupe existed).
+        let bundle_by_digest: std::collections::HashMap<&str, &vrt_config::VersionBundle> =
+            bundles.iter().map(|b| (b.digest(), b)).collect();
 
         // T17/F1: vars/secrets come from the provider's FRESH load —
         // the startup snapshot is never consulted at render time.
@@ -1064,7 +1082,14 @@ impl Assembler {
                         .iter()
                         .position(|w| &w.worker_id == worker_id)
                         .ok_or(AssembleError::Artifact(ArtifactError::Missing))?;
-                    let module = bundles[worker_idx]
+                    let module = bundle_by_digest
+                        .get(
+                            tenant.workers[worker_idx]
+                                .active_version
+                                .artifact_digest
+                                .as_str(),
+                        )
+                        .ok_or(AssembleError::Artifact(ArtifactError::Missing))?
                         .manifest()
                         .modules
                         .iter()
