@@ -170,9 +170,30 @@ limits are stricter than standalone packing (8192 files, 8 MiB per object,
 carried as version-scoped `assetsBasePath`. Precomputed `[bindings].assets`
 digests are read-only references to same-team uploaded manifests; they cannot
 be combined with assets-first routing because that routing is version-scoped;
-see [static assets](bindings/static-assets.md#control-plane-deploy). Binding
-families the CLI cannot translate are rejected before submission — they are
-never silently dropped.
+see [static assets](bindings/static-assets.md#control-plane-deploy).
+
+Hostnames are reconciled from config rather than carried in the version body.
+Native vrt.toml `hostnames` and wrangler `{ custom_domain = true }` routes are
+claimable: deploy attaches missing rows after validating the desired set.
+Plain wrangler pattern routes only reference hostnames; unless the same name
+is also declared as claimable, they must already be attached and `VERIFIED`
+on that worker. For a new worker this means deploying once without the route,
+running `of hostnames add --worker <name> <hostname>`, and then restoring the
+route config. Platform-owned `MANAGED` hostnames (for example a default
+worker domain) are ignored for reconciliation. Every `CUSTOM` row must match
+config exactly: rows absent from config fail the deploy before any mutation
+because the plane cannot distinguish config-managed rows from manually-added
+rows. Remove them explicitly with `of hostnames rm` or declare them in
+config; deploy never deletes hostname rows itself. For a worker with no
+active version, missing claims are attached before activation so a global
+hostname conflict fails before a version is created. For an already-active
+worker, claims are attached only after the new version activates so a failed
+deploy cannot expose the old version at a new hostname; if that later attach
+fails, the version may already be active and the operator must fix the
+hostname conflict or retry after a transient error. Deploy output reports the
+number of newly attached rows as `hostnamesAttached`. Binding families the
+CLI cannot translate are rejected before submission — they are never silently
+dropped.
 
 Control-plane runtime e2e is opt-in because it needs an already-running
 all-in-one plane/cell/runtime stack. With that stack up, run
@@ -225,7 +246,10 @@ Control-plane `versions list` prints the plane's version records as JSON.
 `rollback` activates an existing version through the plane and publishes the
 cell; it does not create a new version. Control-plane `hostnames` reads the
 worker detail response and add/remove operations publish configuration
-revisions asynchronously.
+revisions asynchronously. Manual `hostnames add` creates a `CUSTOM` +
+`VERIFIED` row in the reference plane; because deploy treats custom hostnames
+as config-controlled state, either mirror manual rows in config or remove
+them before the next deploy.
 
 Control-plane secret commands use the selected login profile (`--profile` or
 `OF_PROFILE`). `KEY` is the worker binding name (`--name` is accepted as a wrangler-style alias for `--worker`). `put` reads the value from

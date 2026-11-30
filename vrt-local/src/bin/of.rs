@@ -3403,8 +3403,14 @@ async fn cmd_deploy_plane(
         return Ok(());
     }
     let meta = serde_json::to_value(&g.meta).map_err(|e| e.to_string())?;
+    let (config_hostnames, route_hostnames, custom_domains) =
+        g.meta.control_plane_hostname_inputs();
+    let hostname_plan = vrt_local::plane::plane_hostname_plan(
+        &config_hostnames,
+        &route_hostnames,
+        &custom_domains,
+    )?;
     for (field, label) in [
-        ("hostnames", "custom hostnames"),
         ("durableObjectBindings", "durable object bindings"),
         ("durableObjectMigrations", "durable object migrations"),
     ] {
@@ -3657,13 +3663,19 @@ async fn cmd_deploy_plane(
     }
     let worker_path = format!("/api/v1/cells/{cell}/teams/{team}/workers/{name}");
     let mut worker_exists = false;
+    let mut worker_has_active_version = false;
+    let mut existing_hostname_rows: Vec<serde_json::Value> = Vec::new();
     match client.get(&worker_path).await {
         Ok(existing) => {
             worker_exists = true;
+            if let Some(rows) = existing.get("hostnames").and_then(|v| v.as_array()) {
+                existing_hostname_rows = rows.clone();
+            }
             let active_id = existing
                 .get("worker")
                 .and_then(|w| w.get("activeVersionId"))
                 .and_then(|v| v.as_str());
+            worker_has_active_version = active_id.is_some();
             let active_version = active_id.and_then(|id| {
                 existing
                     .get("versions")
@@ -3726,6 +3738,11 @@ async fn cmd_deploy_plane(
         Err(err) if err.contains("HTTP 404") => {}
         Err(err) => return Err(err),
     }
+    let hostnames_to_claim = vrt_local::plane::reconcile_plane_hostnames(
+        &hostname_plan,
+        worker_exists,
+        &existing_hostname_rows,
+    )?;
     if !required_secret_keys.is_empty() {
         let mut available: std::collections::BTreeSet<String> =
             secret_uploads.keys().cloned().collect();
@@ -3826,6 +3843,22 @@ async fn cmd_deploy_plane(
             }),
         )
         .await?;
+    let mut hostnames_attached = 0usize;
+    let mut hostnames_pending: Vec<&String> = hostnames_to_claim.iter().collect();
+    // With no active version there is no old deployment that could start
+    // receiving traffic at a new hostname. Attach before activation so a
+    // hostname conflict fails before the new version becomes live.
+    if !worker_has_active_version {
+        for hostname in hostnames_pending.drain(..) {
+            client
+                .post(
+                    &format!("{worker_path}/hostnames"),
+                    serde_json::json!({"hostname": hostname}),
+                )
+                .await?;
+            hostnames_attached += 1;
+        }
+    }
     let workflows_synced = vrt_local::plane::upsert_plane_workflows(
         &client,
         cell,
@@ -3894,6 +3927,15 @@ async fn cmd_deploy_plane(
             body,
         )
         .await?;
+    for hostname in hostnames_pending {
+        client
+            .post(
+                &format!("{worker_path}/hostnames"),
+                serde_json::json!({"hostname": hostname}),
+            )
+            .await?;
+        hostnames_attached += 1;
+    }
     println!(
         "{}",
         serde_json::to_string_pretty(&serde_json::json!({
@@ -3909,6 +3951,7 @@ async fn cmd_deploy_plane(
             "workflowsSynced": workflows_synced,
             "assetManifest": g.pending_assets.as_ref().map(|p| p.manifest_digest.clone()),
             "assetObjects": asset_object_count,
+            "hostnamesAttached": hostnames_attached,
         }))
         .unwrap_or_default()
     );
