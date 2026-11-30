@@ -1403,6 +1403,13 @@ pub async fn translate_plane_bindings(
         }
         _ => return Err("[bindings].assets must be a binding-to-manifest-digest object".into()),
     };
+    let k2_cfg = match bindings.get("k2") {
+        None | Some(serde_json::Value::Null) => Vec::new(),
+        Some(serde_json::Value::Object(map)) => {
+            map.iter().map(|(k, v)| (k.as_str(), v)).collect::<Vec<_>>()
+        }
+        _ => return Err("[bindings].k2 must be a binding-to-stream-name object".into()),
+    };
     let hyperdrive_cfg = match bindings.get("hyperdrive") {
         None | Some(serde_json::Value::Null) => Vec::new(),
         Some(serde_json::Value::Object(map)) => {
@@ -1410,7 +1417,7 @@ pub async fn translate_plane_bindings(
         }
         _ => return Err("[bindings].hyperdrive must be a binding-to-resource object".into()),
     };
-    for (key, label) in [("k2", "K2 streams"), ("pg", "PostgreSQL bindings")] {
+    for (key, label) in [("pg", "PostgreSQL bindings")] {
         if bindings.get(key).is_some_and(non_empty_config) {
             return Err(format!(
                 "control-plane deploy does not translate {label} yet; refusing to drop them silently"
@@ -1473,6 +1480,15 @@ pub async fn translate_plane_bindings(
                 .get(&format!(
                     "/api/v1/cells/{cell}/vectorize/indexes?teamId={team}"
                 ))
+                .await?,
+        )
+    };
+    let k2_list = if k2_cfg.is_empty() {
+        None
+    } else {
+        Some(
+            client
+                .get(&format!("/api/v1/cells/{cell}/k2/streams?teamId={team}"))
                 .await?,
         )
     };
@@ -1767,6 +1783,68 @@ pub async fn translate_plane_bindings(
             "indexName": index_name,
             "dimensions": dimensions,
             "metric": metric,
+        }))?;
+    }
+    for (name, target) in k2_cfg {
+        let stream_name = target
+            .as_str()
+            .ok_or("[bindings].k2 values must be stream names")?;
+        if !valid_plane_k2_stream_name(stream_name) {
+            return Err(format!(
+                "k2 binding {name}: stream '{stream_name}' must match [A-Za-z0-9_-]{{1,256}}"
+            ));
+        }
+        let list = k2_list
+            .as_ref()
+            .expect("k2 list loaded when k2 bindings exist");
+        let rows = list
+            .get("streams")
+            .and_then(|v| v.as_array())
+            .ok_or("plane response has no streams list")?;
+        let matches: Vec<&serde_json::Value> = rows
+            .iter()
+            .filter(|row| row.get("name").and_then(|v| v.as_str()) == Some(stream_name))
+            .collect();
+        let stream = match matches.as_slice() {
+            [one] => *one,
+            [] => {
+                return Err(format!(
+                    "k2 binding {name}: stream '{stream_name}' not found; create it with `of k2 create`"
+                ));
+            }
+            _ => {
+                return Err(format!(
+                    "k2 binding {name}: stream name '{stream_name}' is ambiguous"
+                ));
+            }
+        };
+        let id = stream
+            .get("stream_id")
+            .or_else(|| stream.get("streamId"))
+            .and_then(|v| v.as_str())
+            .ok_or("plane k2 stream row has no stream_id")?;
+        let segment = id_segment(id)?;
+        let binding_info = client
+            .get(&format!(
+                "/api/v1/cells/{cell}/k2/streams/{segment}/binding"
+            ))
+            .await?;
+        let resource_id = binding_info
+            .get("binding")
+            .and_then(|v| v.get("resourceId"))
+            .and_then(|v| v.as_str())
+            .ok_or("plane k2 binding response has no binding.resourceId")?;
+        if resource_id != id {
+            return Err(
+                "plane k2 binding response resourceId does not match the resolved stream".into(),
+            );
+        }
+        push(serde_json::json!({
+            "name": name,
+            "type": "K2",
+            "resourceId": resource_id,
+            "permissionRead": true,
+            "permissionWrite": true,
         }))?;
     }
     for (name, target) in hyperdrive_cfg {
@@ -2304,6 +2382,14 @@ pub fn snake_to_camel(raw: &str) -> String {
     out
 }
 
+pub fn valid_plane_k2_stream_name(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 256
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+}
+
 /// Resolve a user-supplied resource selector that may be either the
 /// server-minted id or the display name. Ambiguous display names fail
 /// closed: deleting by a guessed duplicate would be irreversible.
@@ -2438,7 +2524,7 @@ mod tests {
         let handle = tokio::spawn(async move {
             use tokio::io::{AsyncReadExt, AsyncWriteExt};
             let mut paths = Vec::new();
-            for _ in 0..4 {
+            for _ in 0..6 {
                 let (mut socket, _) = listener.accept().await.unwrap();
                 let mut buf = Vec::new();
                 let mut chunk = [0u8; 1024];
@@ -2468,6 +2554,12 @@ mod tests {
                     r#"{"data":{"databases":[{"database_id":"bbbbbbbbbbbbbbbbbbbbbbbbbb","name":"maindb"}]}}"#
                 } else if path.starts_with("/api/v1/cells/local/queues") {
                     r#"{"data":{"queues":[{"queue_id":"cccccccccccccccccccccccccc","name":"jobs"}]}}"#
+                } else if path.starts_with(
+                    "/api/v1/cells/local/k2/streams/dddddddddddddddddddddddddddddddd/binding",
+                ) {
+                    r#"{"data":{"binding":{"type":"K2","resourceId":"dddddddddddddddddddddddddddddddd","permissionRead":true,"permissionWrite":true}}}"#
+                } else if path.starts_with("/api/v1/cells/local/k2/streams") {
+                    r#"{"data":{"streams":[{"stream_id":"dddddddddddddddddddddddddddddddd","name":"events"}]}}"#
                 } else {
                     r#"{"data":null,"error":{"code":"NOT_FOUND","message":"not found"}}"#
                 };
@@ -2497,7 +2589,8 @@ mod tests {
             "kv": {"CACHE": "cache-ns"},
             "r2": {"BUCKET": "media"},
             "d1": {"DB": "maindb"},
-            "queue": {"JOBS": {"queue": "jobs", "deliveryDelaySeconds": 5}}
+            "queue": {"JOBS": {"queue": "jobs", "deliveryDelaySeconds": 5}},
+            "k2": {"STREAM": "events"}
         });
         let out = translate_plane_bindings(&client, "local", "local", &bindings)
             .await
@@ -2509,11 +2602,14 @@ mod tests {
                 serde_json::json!({"name":"CACHE","type":"KV","resourceId":"aaaaaaaaaaaaaaaaaaaaaaaaaa"}),
                 serde_json::json!({"name":"DB","type":"D1","resourceId":"bbbbbbbbbbbbbbbbbbbbbbbbbb"}),
                 serde_json::json!({"name":"JOBS","type":"QUEUE","resourceId":"cccccccccccccccccccccccccc","deliveryDelaySeconds":5}),
+                serde_json::json!({"name":"STREAM","type":"K2","resourceId":"dddddddddddddddddddddddddddddddd","permissionRead":true,"permissionWrite":true}),
             ]
         );
         let paths = server.await.unwrap();
-        assert_eq!(paths.len(), 4);
-        assert!(paths.iter().all(|p| p.contains("teamId=local")));
+        assert_eq!(paths.len(), 6);
+        assert!(paths[..4].iter().all(|p| p.contains("teamId=local")));
+        assert!(paths[4].contains("/k2/streams?teamId=local"));
+        assert!(paths[5].contains("/k2/streams/dddddddddddddddddddddddddddddddd/binding"));
     }
 
     #[tokio::test]
@@ -2911,11 +3007,22 @@ mod tests {
             &client,
             "local",
             "local",
-            &serde_json::json!({"k2": {"STREAM":"stream"}}),
+            &serde_json::json!({"pg": {"DB":"db"}}),
         )
         .await
         .unwrap_err();
-        assert!(err.contains("K2 streams"));
+        assert!(err.contains("PostgreSQL bindings"));
+        for value in [
+            serde_json::json!({"k2": {"STREAM": 42}}),
+            serde_json::json!({"k2": {"STREAM": "bad/name"}}),
+        ] {
+            assert!(
+                translate_plane_bindings(&client, "local", "local", &value)
+                    .await
+                    .is_err(),
+                "{value}"
+            );
+        }
     }
 
     #[test]

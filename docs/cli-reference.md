@@ -48,6 +48,7 @@ of d1 promotions|stats (<name|database-id> | --database-id <id>)
 of queues update <name|queue-id> --delivery-delay-seconds <n>
 of queues send <name|queue-id> [body] [--file <f|->] [--content-type text|json|bytes] [--delay-secs <n>]
 of queues stats <name|queue-id>
+of k2 list|create|get|delete [args] [--wait-ms <n>] [--profile <name>]      (control plane)
 of secret put --root <dir> <secret_ref>        (standalone; value on stdin)
 of secret rm  --root <dir> <secret_ref>
 of secret ls  --root <dir>
@@ -210,6 +211,17 @@ those rows. `--origin` must be a credentialless `postgres://host[:port]/db` with
 URL, passwords are read only from stdin, and delete is rejected while a
 version references the resource. See
 [Hyperdrive](bindings/hyperdrive.md#control-plane-deploy-and-resource-management).
+
+Control-plane K2 deploys resolve `stream` as a display-name-only reference
+to a stream row in the deploy team/cell. The version carries the row's
+server-minted 32-hex id; missing streams fail before worker/version creation.
+`of k2 list|create|get|delete` manages those rows. Creation is idempotent for
+an existing name. Delete submits an asynchronous kind-scoped vrt-sql drop op,
+waits a bounded time for the terminal result, keeps the catalog row until the
+DONE ack, rejects new bindings while pending, and mints a fresh id for
+re-creation after completion. Delete is rejected while any version references
+the stream. See
+[K2](bindings/k2.md#control-plane-deploy-and-resource-management).
 
 Control-plane Secrets Store deploys bind existing team-level plane rows by
 `storeId`/`secretName`; values never enter the version body or CLI output.
