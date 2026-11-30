@@ -9,6 +9,14 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use serde_json::{Map, Value};
 
+/// The current platform egress interceptor manipulates rtnetlink/netfilter in
+/// its network namespace. gVisor does not implement those host-netlink
+/// operations, so the trusted sidecar must stay on the host runtime. Tenant
+/// application containers still use `PolicyConfig::runtime` (normally runsc);
+/// this exception applies only to an exact platform image digest in the exact
+/// workerd sidecar shape below.
+const PLATFORM_SIDECAR_RUNTIME: &str = "runc";
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct ImageResourceCeiling {
     pub nano_cpus: u64,
@@ -43,7 +51,8 @@ impl ContainerQuotaLocks {
 
 #[derive(Clone, Debug)]
 pub struct PolicyConfig {
-    /// Runtime forced into every created container, normally `runsc`.
+    /// Runtime forced into tenant application containers, normally `runsc`.
+    /// The trusted platform interceptor sidecar is the sole narrow exception.
     pub runtime: String,
     /// Exact allowed `sha256:<64 lowercase hex>` image digests.
     pub allowed_image_digests: BTreeSet<String>,
@@ -337,11 +346,15 @@ pub fn enforce_create_policy(
             set_ci(host_config, "NetworkMode", Value::String(network.clone()));
         }
     }
-    set_ci(
-        host_config,
-        "Runtime",
-        Value::String(config.runtime.clone()),
-    );
+    let platform_sidecar_image = config
+        .platform_sidecar_image_digests
+        .contains(&image_digest);
+    let runtime = if sidecar_shape && platform_sidecar_image {
+        PLATFORM_SIDECAR_RUNTIME
+    } else {
+        config.runtime.as_str()
+    };
+    set_ci(host_config, "Runtime", Value::String(runtime.to_string()));
 
     serde_json::to_vec(&value)
         .map_err(|_| PolicyError::invalid_config("failed to serialize rewritten create body"))
@@ -759,7 +772,7 @@ mod tests {
         let accepted = create(&digest('f'), host_config);
         let rewritten = enforce_create_policy(&accepted, Some("app-proxy"), &policy()).unwrap();
         let json: Value = serde_json::from_slice(&rewritten).unwrap();
-        assert_eq!(json["HostConfig"]["Runtime"], "runsc");
+        assert_eq!(json["HostConfig"]["Runtime"], "runc");
         assert!(json["HostConfig"].get("PublishAllPorts").is_none());
         assert_eq!(
             json["HostConfig"]["PortBindings"]["39001/tcp"][0]["HostIp"],
@@ -785,6 +798,24 @@ mod tests {
         let tenant_spoof = create(&digest('a'), host_config);
         let error = enforce_create_policy(&tenant_spoof, Some("app-proxy"), &policy()).unwrap_err();
         assert!(error.reason.contains("tenant-controlled CapAdd"));
+    }
+
+    #[test]
+    fn only_exact_platform_sidecar_uses_host_runtime() {
+        let app = create(&digest('a'), "{}");
+        let rewritten = enforce_create_policy(&app, Some("app"), &policy()).unwrap();
+        let json: Value = serde_json::from_slice(&rewritten).unwrap();
+        assert_eq!(json["HostConfig"]["Runtime"], "runsc");
+
+        // A tenant image can mimic the outer sidecar shape, but without the
+        // exact platform digest it must not receive the host-runtime exception.
+        let spoof = create(
+            &digest('a'),
+            "{\"NetworkMode\":\"bridge\",\"PublishAllPorts\":true}",
+        );
+        let rewritten = enforce_create_policy(&spoof, Some("app-proxy"), &policy()).unwrap();
+        let json: Value = serde_json::from_slice(&rewritten).unwrap();
+        assert_eq!(json["HostConfig"]["Runtime"], "runsc");
     }
 
     #[test]
