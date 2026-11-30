@@ -141,6 +141,13 @@ Control-plane `queues send` publishes one UTF-8 message through an async
 currently accepts text-shaped bodies even when the declared content type is
 `bytes`, so non-UTF-8 input is rejected rather than corrupted. `queues update`
 is a direct PATCH for delivery delay; `queues stats` is a direct read API.
+Control-plane `d1 delete` and `queues delete` use the same purge lifecycle as
+K2: referenced resources return 409; unreferenced resources submit an async
+kind-scoped vrt-sql `DROP` op, wait a bounded time for completion, reject new
+version references while pending, and mint a fresh random id when the name is
+re-created after completion. A wait timeout means the outcome is unknown, not
+failure; repeating the delete command is the recovery path.
+
 Control-plane deploy translates `queues.consumers` / `[[queueConsumers]]` by
 resolving queue and dead-letter queue names or ids through the plane, validating
 batch/retry/concurrency bounds before submission, and treating the deployed
