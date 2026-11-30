@@ -36,6 +36,7 @@ let k2StreamCreates = 0
 const hyperdriveCredentialPuts = []
 const secretsStoreRows = new Map()
 const secretsStorePuts = []
+const doClasses = new Map()
 const workflowRows = new Map()
 const workflowPosts = []
 const workflowOps = new Map()
@@ -531,7 +532,7 @@ const server = http.createServer((req, res) => {
       const w = workerOf(parts)
       if (!w) return json(res, 404, 'Worker not found')
       const tail = parts.slice(parts.indexOf('workers') + 2)
-      if (!tail.length && req.method === 'GET') return json(res, 200, { worker: { activeVersionId: w.activeVersionId }, versions: w.versions, vars: [], secretKeys: [...w.secrets.keys()], hostnames: w.hostnames })
+      if (!tail.length && req.method === 'GET') return json(res, 200, { worker: { status: 'ACTIVE', activeVersionId: w.activeVersionId }, versions: w.versions, vars: [], secretKeys: [...w.secrets.keys()], hostnames: w.hostnames })
       if (!tail.length && req.method === 'DELETE') { workers.delete(wid(w.team, w.name)); return json(res, 200, { deleted: true, revision: ++revision }) }
       if (tail[0] === 'secrets') {
         if (req.method === 'GET') return json(res, 200, { keys: [...w.secrets.keys()] })
@@ -539,11 +540,55 @@ const server = http.createServer((req, res) => {
         if (req.method === 'PUT') { w.secrets.set(key, b.value); secretPuts.push({ key, value: b.value }); return json(res, 200, { key, revision: ++revision }) }
         if (req.method === 'DELETE') { w.secrets.delete(key); return json(res, 200, { deleted: true, revision: ++revision }) }
       }
+      if (tail[0] === 'durable-object-classes' && !tail[1] && req.method === 'GET') {
+        const workerId = wid(w.team, w.name)
+        return json(res, 200, {
+          classes: [...doClasses.values()]
+            .filter((row) => row.worker_id === workerId)
+            .sort((a, b) => a.className.localeCompare(b.className))
+            .map((row) => ({
+              className: row.className,
+              uniqueKey: row.uniqueKey,
+              enableSql: row.enableSql,
+              transferFromWorkerId: null,
+            })),
+        })
+      }
       if (tail[0] === 'deploy-source' && req.method === 'POST') {
         deployBodies.push(b)
+        const seenDoDeclarations = new Set()
+        for (const declaration of b.durableObjectClasses ?? []) {
+          if (typeof declaration?.className !== 'string' || typeof declaration?.enableSql !== 'boolean') {
+            return json(res, 400, 'Invalid durable object class declaration')
+          }
+          if (seenDoDeclarations.has(declaration.className)) {
+            return json(res, 400, 'Durable Object class is declared more than once')
+          }
+          seenDoDeclarations.add(declaration.className)
+          const key = `${wid(w.team, w.name)}:${declaration.className}`
+          const existing = doClasses.get(key)
+          if (existing && existing.enableSql !== declaration.enableSql) {
+            return json(res, 409, 'Durable Object class storage mode does not match the declared class')
+          }
+          if (!existing) {
+            doClasses.set(key, {
+              worker_id: wid(w.team, w.name),
+              className: declaration.className,
+              uniqueKey: createHash('sha256').update(key).digest('hex'),
+              enableSql: declaration.enableSql,
+            })
+          }
+        }
         for (const binding of b.bindings ?? []) {
           if (binding.type === 'ASSETS' && !assetManifests.has(binding.resourceId)) {
             return json(res, 400, 'Asset manifest is not uploaded')
+          }
+          if (binding.type === 'DO') {
+            const sep = String(binding.resourceId ?? '').lastIndexOf(':')
+            const declaringId = sep === -1 ? '' : binding.resourceId.slice(0, sep)
+            const className = sep === -1 ? '' : binding.resourceId.slice(sep + 1)
+            if (!workers.has(declaringId)) return json(res, 400, 'DO binding declaring worker is not in this team/cell')
+            if (!doClasses.has(`${declaringId}:${className}`)) return json(res, 400, `Durable Object class is not declared: ${className}`)
           }
         }
         const jsonVars = {}
@@ -723,6 +768,51 @@ try {
   mkdirSync(join(tmp, 'wf-collide'))
   writeFileSync(join(tmp, 'wf-collide', 'main.js'), 'import { WorkflowEntrypoint } from "cloudflare:workers";\nexport class OrderFlow extends WorkflowEntrypoint { async run() {} }\nexport default {}\n')
   writeFileSync(join(tmp, 'wf-collide', 'vrt.toml'), 'name="wf-collide-worker"\nmainModule="main.js"\ncompatibilityDate="2024-09-25"\n\n[vars]\nWF="x"\n\n[[workflows]]\nname="order-flow"\nbinding="WF"\nclassName="OrderFlow"\n')
+  mkdirSync(join(tmp, 'do-provider'))
+  writeFileSync(join(tmp, 'do-provider', 'main.js'), `export class ProvidedDO {}
+export default {}
+`)
+  writeFileSync(join(tmp, 'do-provider', 'wrangler.toml'), `name="do-provider"
+main="main.js"
+compatibility_date="2024-09-25"
+no_bundle=true
+
+[[migrations]]
+tag="v1"
+new_sqlite_classes=["ProvidedDO"]
+`)
+  mkdirSync(join(tmp, 'do-consumer'))
+  writeFileSync(join(tmp, 'do-consumer', 'main.js'), `export default {}
+`)
+  writeFileSync(join(tmp, 'do-consumer', 'wrangler.toml'), `name="do-consumer"
+main="main.js"
+compatibility_date="2024-09-25"
+no_bundle=true
+
+[durable_objects]
+bindings=[{name="PROVIDED",class_name="ProvidedDO",script_name="do-provider"}]
+`)
+  mkdirSync(join(tmp, 'do-owner'))
+  writeFileSync(join(tmp, 'do-owner', 'main.js'), `export class Counter {}
+export class KvCounter {}
+export default {}
+`)
+  writeFileSync(join(tmp, 'do-owner', 'wrangler.toml'), `name="do-owner"
+main="main.js"
+compatibility_date="2024-09-25"
+no_bundle=true
+
+[durable_objects]
+bindings=[{name="COUNTER",class_name="Counter"}]
+
+[[migrations]]
+tag="v1"
+new_sqlite_classes=["Counter"]
+
+[[migrations]]
+tag="v2"
+new_classes=["KvCounter"]
+`)
   mkdirSync(join(tmp, 'assetsw'))
   mkdirSync(join(tmp, 'assetsw', 'public'))
   writeFileSync(join(tmp, 'assetsw', 'main.js'), 'export default { async fetch() { return new Response("worker") } }\n')
@@ -1070,6 +1160,105 @@ try {
   assert.equal(workers.has('e2e:wf-missing-target-worker'), false)
   assert.match(await runErr(['workflows', 'upsert', 'bad space', '--worker', 'wf-worker', '--class-name', 'OrderFlow', '--binding', 'WF', '--profile', 'e2e']), /workflow name must match/)
   assert.equal(workflowPosts.length, wfPostsBeforeInvalid)
+
+  const providerDeploy = JSON.parse(await run(['deploy', '--profile', 'e2e', join(tmp, 'do-provider')]))
+  assert.equal(providerDeploy.durableObjectClassesDeclared, 1)
+  assert.deepEqual(deployBodies.at(-1).durableObjectClasses, [{ className: 'ProvidedDO', enableSql: true }])
+  const ownerDeploy = JSON.parse(await run(['deploy', '--profile', 'e2e', join(tmp, 'do-owner')]))
+  assert.equal(ownerDeploy.durableObjectClassesDeclared, 2)
+  assert.deepEqual(deployBodies.at(-1).durableObjectClasses, [
+    { className: 'Counter', enableSql: true },
+    { className: 'KvCounter', enableSql: false },
+  ])
+  assert.deepEqual(deployBodies.at(-1).bindings, [
+    { name: 'COUNTER', type: 'DO', resourceId: 'e2e:do-owner:Counter', permissionRead: true, permissionWrite: true },
+  ])
+  const consumerDeploy = JSON.parse(await run(['deploy', '--profile', 'e2e', join(tmp, 'do-consumer')]))
+  assert.equal(consumerDeploy.durableObjectClassesDeclared, 0)
+  assert.equal(Object.hasOwn(deployBodies.at(-1), 'durableObjectClasses'), false)
+  assert.deepEqual(deployBodies.at(-1).bindings, [
+    { name: 'PROVIDED', type: 'DO', resourceId: 'e2e:do-provider:ProvidedDO', permissionRead: true, permissionWrite: true },
+  ])
+  // Existing plane rows remain authoritative on redeploy: keeping the binding
+  // while omitting the additive migration does not delete or recreate state.
+  writeFileSync(join(tmp, 'do-owner', 'wrangler.toml'), `name="do-owner"
+main="main.js"
+compatibility_date="2024-09-25"
+no_bundle=true
+
+[durable_objects]
+bindings=[{name="COUNTER",class_name="Counter"}]
+`)
+  const ownerRedeploy = JSON.parse(await run(['deploy', '--profile', 'e2e', join(tmp, 'do-owner')]))
+  assert.equal(ownerRedeploy.durableObjectClassesDeclared, 0)
+  assert.equal(Object.hasOwn(deployBodies.at(-1), 'durableObjectClasses'), false)
+  assert.deepEqual(deployBodies.at(-1).bindings, [
+    { name: 'COUNTER', type: 'DO', resourceId: 'e2e:do-owner:Counter', permissionRead: true, permissionWrite: true },
+  ])
+  // A different storage mode for an existing class is never an additive
+  // deploy mutation; it fails before a new version is written.
+  writeFileSync(join(tmp, 'do-owner', 'wrangler.toml'), `name="do-owner"
+main="main.js"
+compatibility_date="2024-09-25"
+no_bundle=true
+
+[durable_objects]
+bindings=[{name="COUNTER",class_name="Counter"}]
+
+[[migrations]]
+tag="v1"
+new_classes=["Counter"]
+`)
+  const bodiesBeforeDoModeConflict = deployBodies.length
+  assert.match(await runErr(['deploy', '--profile', 'e2e', join(tmp, 'do-owner')]), /already exists with enableSql=true/)
+  assert.equal(deployBodies.length, bodiesBeforeDoModeConflict)
+  // Native camelCase arrays are the normalized input shape; use wrangler form
+  // below for the user-facing negative cases.
+  writeFileSync(join(tmp, 'qc-bad', 'wrangler.toml'), `name="qc-bad-worker"
+main="main.js"
+compatibility_date="2024-09-25"
+no_bundle=true
+
+[durable_objects]
+bindings=[{name="MISSING",class_name="MissingDO"}]
+`)
+  const bodiesBeforeMissingDo = deployBodies.length
+  assert.match(await runErr(['deploy', '--profile', 'e2e', join(tmp, 'qc-bad')]), /class 'MissingDO' is not declared/)
+  assert.equal(workers.has('e2e:qc-bad-worker'), false)
+  assert.equal(deployBodies.length, bodiesBeforeMissingDo)
+  writeFileSync(join(tmp, 'qc-bad', 'wrangler.toml'), `name="qc-bad-worker"
+main="main.js"
+compatibility_date="2024-09-25"
+no_bundle=true
+
+[durable_objects]
+bindings=[{name="MISSING",class_name="MissingDO",script_name="do-provider"}]
+`)
+  assert.match(await runErr(['deploy', '--profile', 'e2e', join(tmp, 'qc-bad')]), /scriptName worker 'do-provider'/)
+  assert.equal(workers.has('e2e:qc-bad-worker'), false)
+  writeFileSync(join(tmp, 'qc-bad', 'wrangler.toml'), `name="qc-bad-worker"
+main="main.js"
+compatibility_date="2024-09-25"
+no_bundle=true
+
+[[migrations]]
+tag="v2"
+renamed_classes=[{from="OldDO",to="NewDO"}]
+`)
+  assert.match(await runErr(['deploy', '--profile', 'e2e', join(tmp, 'qc-bad')]), /additive durable-object migrations only/)
+  assert.equal(workers.has('e2e:qc-bad-worker'), false)
+  writeFileSync(join(tmp, 'qc-bad', 'wrangler.toml'), `name="qc-bad-worker"
+main="main.js"
+compatibility_date="2024-09-25"
+no_bundle=true
+
+[[migrations]]
+tag="v2"
+deleted_classes=["OldDO"]
+`)
+  assert.match(await runErr(['deploy', '--profile', 'e2e', join(tmp, 'qc-bad')]), /additive durable-object migrations only/)
+  assert.equal(workers.has('e2e:qc-bad-worker'), false)
+  rmSync(join(tmp, 'qc-bad', 'wrangler.toml'), { force: true })
 
   const qcDeploy = JSON.parse(await run(['deploy', '--profile', 'e2e', join(tmp, 'qc')]))
   assert.equal(qcDeploy.worker, 'qc-worker')
