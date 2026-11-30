@@ -3121,8 +3121,10 @@ fn valid_plane_hyperdrive_origin(origin: &str) -> Result<(), String> {
     if !matches!(url.scheme(), "postgres" | "postgresql")
         || url.host_str().is_none_or(|h| h.is_empty())
         || url.path().len() <= 1
+        || url.query().is_some()
+        || url.fragment().is_some()
     {
-        return Err("hyperdrive origin must be postgres://host[:port]/database".into());
+        return Err("hyperdrive origin must be postgres://host[:port]/database without query or fragment".into());
     }
     if !url.username().is_empty() || url.password().is_some() {
         return Err("hyperdrive origin must not embed credentials; use --user and stdin".into());
