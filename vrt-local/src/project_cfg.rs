@@ -308,6 +308,11 @@ pub fn load_worker_meta_for_env_preview_sandbox(
                 .unwrap_or_default();
             LocalError::WorkerOwned(format!("vrt.toml parse{where_}: {msg}"))
         })?;
+        if !meta.route_hostnames.is_empty() || !meta.custom_domains.is_empty() {
+            return Err(LocalError::WorkerOwned(
+                "[VRT_CONFIG_UNSUPPORTED_FIELD] vrt.toml does not support routeHostnames/customDomains; use hostnames for control-plane-claimable hostnames or a wrangler config for route provenance".into(),
+            ));
+        }
         return Ok((meta, MetaSource::VrtToml));
     }
 
@@ -3662,9 +3667,10 @@ fn wrangler_config_to_worker_toml(config: &Value) -> Result<WorkerToml, ProjectC
         wire.insert("assets".into(), Value::Object(a));
     }
     {
-        // MIG-1: standalone has no claim control plane — route-derived
-        // hostnames and native hostnames both become wire `hostnames`
-        // (deduped, order-preserving).
+        // MIG-1: standalone/remote wire keeps the historical merged
+        // `hostnames` shape. Route/custom-domain arrays are also carried
+        // in the in-memory WorkerToml as serde-skipped provenance for
+        // control-plane deploy; they never change remote upload bytes.
         let mut merged: Vec<Value> = Vec::new();
         for key in ["hostnames", "routeHostnames", "customDomains"] {
             if let Some(Value::Array(list)) = obj.get(key) {
@@ -3677,6 +3683,11 @@ fn wrangler_config_to_worker_toml(config: &Value) -> Result<WorkerToml, ProjectC
         }
         if !merged.is_empty() {
             wire.insert("hostnames".into(), Value::Array(merged));
+        }
+        for key in ["routeHostnames", "customDomains"] {
+            if let Some(v @ Value::Array(_)) = obj.get(key) {
+                wire.insert(key.into(), v.clone());
+            }
         }
     }
     if let Some(Value::Array(crons)) = obj.get("crons") {
@@ -4817,6 +4828,8 @@ console.log("after the payload");
         assert_eq!(meta.main_module, "m.js");
         assert_eq!(meta.vars.get("N").map(|s| s.as_str()), Some("42"));
         assert_eq!(meta.hostnames, vec!["a.example.com"]);
+        assert_eq!(meta.route_hostnames, vec!["a.example.com"]);
+        assert!(meta.custom_domains.is_empty());
         assert_eq!(meta.crons[0].expression, "*/5 * * * *");
         assert_eq!(meta.crons[0].schedule_id, "cfg:w:0");
         // missing kv id → binding name derivation
@@ -4831,6 +4844,18 @@ console.log("after the payload");
     }
 
     #[test]
+    fn native_vrt_toml_rejects_route_provenance_fields() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(
+            dir.path().join("vrt.toml"),
+            "name=\"w\"\nmainModule=\"m.js\"\ncompatibilityDate=\"2025-01-01\"\nrouteHostnames=[\"api.example.com\"]\n",
+        )
+        .unwrap();
+        let err = load_worker_meta(dir.path()).expect_err("native route provenance must fail closed");
+        assert!(format!("{err:?}").contains("VRT_CONFIG_UNSUPPORTED_FIELD"));
+    }
+
+    #[test]
     fn custom_domain_routes_into_hostnames() {
         // `{pattern, custom_domain = true}` — CF CustomDomainRoute: the
         // pattern IS the hostname (uppercase folds to lowercase; zone
@@ -4841,8 +4866,15 @@ console.log("after the payload");
              {pattern=\"api.example.com/*\",zone_name=\"example.com\"}]\n",
         )
         .unwrap();
-        // Both land in standalone `hostnames` (wire merge dedupes).
+        // The compatibility wire field remains merged while provenance is
+        // retained in memory for control-plane deploy.
         assert_eq!(meta.hostnames, vec!["api.example.com"]);
+        assert_eq!(meta.route_hostnames, vec!["api.example.com"]);
+        assert_eq!(meta.custom_domains, vec!["api.example.com"]);
+        let wire = serde_json::to_value(&meta).unwrap();
+        assert_eq!(wire["hostnames"], serde_json::json!(["api.example.com"]));
+        assert!(wire.get("routeHostnames").is_none());
+        assert!(wire.get("customDomains").is_none());
 
         // Multiple custom domains dedup to first-occurrence order (same
         // as `routeHostnames`).
@@ -4867,6 +4899,8 @@ console.log("after the payload");
         )
         .unwrap();
         assert_eq!(meta.hostnames, vec!["one.example.com"]);
+        assert!(meta.route_hostnames.is_empty());
+        assert_eq!(meta.custom_domains, vec!["one.example.com"]);
     }
 
     #[test]
@@ -4880,6 +4914,8 @@ console.log("after the payload");
         )
         .unwrap();
         assert_eq!(meta.hostnames, vec!["on.example.com"]);
+        assert_eq!(meta.route_hostnames, vec!["on.example.com"]);
+        assert!(meta.custom_domains.is_empty());
     }
 
     #[test]
