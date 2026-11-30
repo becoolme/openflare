@@ -1734,13 +1734,13 @@ pub async fn translate_plane_bindings(
         }
         _ => return Err("[bindings].hyperdrive must be a binding-to-resource object".into()),
     };
-    for (key, label) in [("pg", "PostgreSQL bindings")] {
-        if bindings.get(key).is_some_and(non_empty_config) {
-            return Err(format!(
-                "control-plane deploy does not translate {label} yet; refusing to drop them silently"
-            ));
+    let pg_cfg = match bindings.get("pg") {
+        None | Some(serde_json::Value::Null) => Vec::new(),
+        Some(serde_json::Value::Object(map)) => {
+            map.iter().map(|(k, v)| (k.as_str(), v)).collect::<Vec<_>>()
         }
-    }
+        _ => return Err("[bindings].pg must be a binding-to-resource object".into()),
+    };
 
     let kv_list = if kv_cfg.is_empty() {
         None
@@ -1815,6 +1815,15 @@ pub async fn translate_plane_bindings(
         Some(
             client
                 .get(&format!("/api/v1/cells/{cell}/hyperdrive?teamId={team}"))
+                .await?,
+        )
+    };
+    let pg_list = if pg_cfg.is_empty() {
+        None
+    } else {
+        Some(
+            client
+                .get(&format!("/api/v1/cells/{cell}/pg?teamId={team}"))
                 .await?,
         )
     };
@@ -2204,6 +2213,47 @@ pub async fn translate_plane_bindings(
         push(serde_json::json!({
             "name": name,
             "type": "HYPERDRIVE",
+            "resourceId": resource_id,
+            "permissionRead": true,
+            "permissionWrite": true,
+        }))?;
+    }
+    for (name, target) in pg_cfg {
+        let wanted = target
+            .as_str()
+            .ok_or("[bindings].pg values must be PG tenant names or ids")?;
+        let list = pg_list
+            .as_ref()
+            .expect("pg list loaded when pg bindings exist");
+        let id = resolve_named_resource(list, "pgTenants", "pg_id", "name", wanted)
+            .map_err(|e| format!("PG binding {name}: {e}; create it with `of pg create`"))?;
+        let segment = id_segment(&id)?;
+        let binding_info = client
+            .get(&format!("/api/v1/cells/{cell}/pg/{segment}/binding"))
+            .await?;
+        if binding_info
+            .get("credentialConfigured")
+            .and_then(|v| v.as_bool())
+            != Some(true)
+        {
+            return Err(format!(
+                "PG binding {name}: tenant '{wanted}' has no credential; set it with `of pg credential` before deploying"
+            ));
+        }
+        let resource_id = binding_info
+            .get("binding")
+            .and_then(|v| v.get("resourceId"))
+            .and_then(|v| v.as_str())
+            .ok_or("plane PG binding response has no binding.resourceId")?;
+        let expected = format!("vrtpg:{id}");
+        if resource_id != expected {
+            return Err(
+                "plane PG binding response resourceId does not match the resolved tenant".into(),
+            );
+        }
+        push(serde_json::json!({
+            "name": name,
+            "type": "PG",
             "resourceId": resource_id,
             "permissionRead": true,
             "permissionWrite": true,
@@ -3369,11 +3419,11 @@ mod tests {
             &client,
             "local",
             "local",
-            &serde_json::json!({"pg": {"DB":"db"}}),
+            &serde_json::json!({"pg": ["DB"]}),
         )
         .await
         .unwrap_err();
-        assert!(err.contains("PostgreSQL bindings"));
+        assert!(err.contains("[bindings].pg must be a binding-to-resource object"));
         for value in [
             serde_json::json!({"k2": {"STREAM": 42}}),
             serde_json::json!({"k2": {"STREAM": "bad/name"}}),
