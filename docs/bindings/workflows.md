@@ -108,6 +108,13 @@ never reported as success.
 - `script_name` may name an already-deployed worker of the same tenant
   (deploy order matters — the target must exist first); storage and
   engine ops belong to the defining worker, matching Cloudflare.
+- Workflow bindings dispatch through Fetcher RPC. A workflow-declaring
+  worker therefore needs workerd Fetcher RPC support: compatibility date
+  `2024-04-03` or newer, or the explicit `rpc` compatibility flag on an
+  older date. `no_rpc` is incompatible even on newer dates. Unsupported
+  combinations fail closed at render isolation with
+  `CONFIG_WORKFLOW_COMPATIBILITY` instead of starting a worker whose
+  `env.WF.create()` cannot dispatch.
 - Workflow `name` must match `^[A-Za-z0-9_-]{1,64}$` and be unique per
   worker; `limits.steps` is 1–100,000.
 - A workflow-declaring worker never hibernates or scales to zero — the
