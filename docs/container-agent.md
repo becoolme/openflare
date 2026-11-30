@@ -834,9 +834,14 @@ set) may be configured. S3 endpoints use the same endpoint policy as vrt-host:
 HTTPS, loopback HTTP for development, or an in-cluster Service HTTP endpoint;
 credentials are loaded only from owner-only `0600` files. The deployment should
 issue credentials whose bucket policy is read-only for the agent even though the
-agent implementation itself never writes. Control-plane rendering/projection of
-these flags is still part of the separate production rollout work; the standalone
-overlay continues to use the fs backend.
+agent implementation itself never writes. Production k8s projection is
+implemented by the vibeploy `containers-lease-projection` opt-in component:
+endpoint/region/bucket are overlay-injected literals pinned equal to the host's
+`[placement].s3` values by `vrt-k8s-check`, and the read-only credential files
+are copied out of the operator-managed `vrt-lease-store` Secret by a root init
+container into the shared emptyDir as uid 10001 `0600` regular files (direct
+secret projections are always root-owned and can never satisfy the owner-only
+check). The standalone overlay continues to use the fs backend.
 
 ## M2.2 render topology
 
