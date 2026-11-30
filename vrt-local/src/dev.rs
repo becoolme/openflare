@@ -862,7 +862,13 @@ fn write_dev_configs(
         .replace("__VRT_PUBKEY__", &key.public_key)
         .replace("__VRT_CELL__", "local")
         .replace("__VRT_TENANT__", "local")
-        .replace("__VRT_BACKEND_SOCK__", &backend_sock);
+        .replace("__VRT_BACKEND_SOCK__", &backend_sock)
+        // of dev never wires the container data plane; same disabled
+        // rendering as `of init` without --enable-containers.
+        .replace(
+            "__VRT_CONTAINER_RENDER_CONFIG__",
+            "# containers disabled in of dev",
+        );
     if runtime.kind == WorkerdKind::Stub {
         host = host.replacen("mode = \"capnp\"", "mode = \"stub\"", 1);
     }
