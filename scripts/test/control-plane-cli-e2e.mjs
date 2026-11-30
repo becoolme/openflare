@@ -349,7 +349,7 @@ const server = http.createServer((req, res) => {
       if (!hdId && req.method === 'POST') {
         const key = `${b.teamId}:${b.name}`
         const existing = [...hyperdrives.values()].find((x) => x.team_id === b.teamId && x.name === b.name)
-        if (existing) return json(res, 200, { hyperdrive: publicHd(existing) })
+        if (existing) return json(res, 409, 'Hyperdrive already exists')
         const row = {
           hyperdrive_id: createHash('sha256').update(`local:${key}`).digest('hex').slice(0, 26),
           team_id: b.teamId,
@@ -965,6 +965,7 @@ try {
     body: JSON.stringify({ teamId: 'e2e', name: 'no-credential-db', origin: 'postgres://db.internal:5432/app' }),
   })
   assert.equal(noCredentialResponse.status, 201)
+  assert.match(await runErr(['hyperdrive', 'create', 'edge-db', '--origin', 'postgres://db.internal:5432/app', '--user', 'app_user', '--profile', 'e2e'], 'another-pass'), /Hyperdrive already exists/)
   assert.match(await runErr(['hyperdrive', 'create', 'edge-db', '--origin', 'postgres://user:pw@db.internal/app', '--user', 'app_user', '--profile', 'e2e'], 'x'), /must not embed credentials/)
   assert.match(await runErr(['hyperdrive', 'create', 'Bad', '--origin', 'postgres://db.internal/app', '--user', 'app_user', '--profile', 'e2e'], 'x'), /plane id shape/)
 

@@ -165,7 +165,10 @@ of hyperdrive delete edge-db --profile prod
 
 Passwords are read from stdin only and are never printed back. `create`
 requires an initial credential because a credential-less Hyperdrive row is
-not deployable. Deploy resolves the resource before creating the worker or
+not deployable. Creation is not idempotent: an existing resource name returns
+409 because the write-only credential cannot prove whether a resubmitted
+password was applied; use `credential` intentionally for rotation. Deploy
+resolves the resource before creating the worker or
 version, requires it to be in the same team/cell, and fails closed when no
 credential is configured. The plane applies the same checks at its write
 boundary, so direct API clients cannot bind another team's resource or a
