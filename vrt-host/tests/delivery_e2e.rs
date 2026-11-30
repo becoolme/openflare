@@ -210,6 +210,7 @@ async fn rig_with_opts(
     let config = cell_controller::prod::ProdConfig {
         cell_id: "cell-1".into(),
         containers: false,
+        container_registry_credentials: false,
         control_plane_url: "https://cp.internal".into(),
         render_inputs_dir: None,
         token_file: "/nonexistent".into(),
@@ -480,6 +481,7 @@ async fn probe_failure_never_acks_applied() {
     let config = cell_controller::prod::ProdConfig {
         cell_id: "cell-1".into(),
         containers: false,
+        container_registry_credentials: false,
         control_plane_url: "https://cp.internal".into(),
         render_inputs_dir: None,
         token_file: "/nonexistent".into(),

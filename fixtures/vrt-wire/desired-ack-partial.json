@@ -7,6 +7,7 @@
     "cache": true,
     "containerInstanceTypes": true,
     "containerMaxInstances": true,
+    "containerRegistryCredentials": true,
     "containers": true,
     "cron": true,
     "d1": true,
