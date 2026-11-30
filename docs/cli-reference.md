@@ -223,6 +223,18 @@ re-creation after completion. Delete is rejected while any version references
 the stream. See
 [K2](bindings/k2.md#control-plane-deploy-and-resource-management).
 
+Control-plane Durable Object deploys translate `durable_objects.bindings` and
+the additive subset of `[[migrations]]` (`new_classes` / `new_sqlite_classes`).
+Own-worker classes missing plane-side are carried as additive
+`durableObjectClasses` declarations on the version; existing rows keep their
+server-minted storage identity and a different `enableSql` mode fails before
+submission. `script_name` targets must be active same-team workers that already
+declare the class. `renamed_classes`, `deleted_classes`, and transfers are not
+replayed by deploy because the plane's class rows are worker-scoped mutable
+lifecycle state; those configurations fail explicitly rather than being dropped
+or partially applied. Removing a migration from config never deletes the class
+row. Deploy output reports `durableObjectClassesDeclared`.
+
 Control-plane Secrets Store deploys bind existing team-level plane rows by
 `storeId`/`secretName`; values never enter the version body or CLI output.
 `of secrets-store list|put|delete|publish` manages those rows, with secret
