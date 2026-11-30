@@ -538,8 +538,21 @@ const server = http.createServer((req, res) => {
       if (tail[0] === 'versions' && req.method === 'GET') return json(res, 200, { versions: w.versions })
       if (tail[0] === 'versions' && tail[2] === 'activate' && req.method === 'POST') { w.activeVersionId = decodeURIComponent(tail[1]); return json(res, 200, { workerId: wid(w.team, w.name), versionId: w.activeVersionId, activated: true, revision: ++revision }) }
       if (tail[0] === 'hostnames') {
-        if (req.method === 'POST') { w.hostnames.push({ hostname: b.hostname, status: 'VERIFIED', kind: 'CUSTOM' }); return json(res, 201, { hostname: b.hostname, revision: ++revision }) }
-        if (req.method === 'DELETE') { const h = decodeURIComponent(tail[1] ?? ''); w.hostnames = w.hostnames.filter((x) => x.hostname !== h); return json(res, 200, { deleted: true, revision: ++revision }) }
+        if (req.method === 'POST') {
+          const taken = [...workers.values()].some((other) => other !== w && other.hostnames.some((x) => x.hostname === b.hostname))
+          if (taken) return json(res, 409, 'Hostname already claimed')
+          if (!w.hostnames.some((x) => x.hostname === b.hostname)) {
+            w.hostnames.push({ hostname: b.hostname, status: 'VERIFIED', kind: 'CUSTOM' })
+          }
+          return json(res, 201, { hostname: b.hostname, revision: ++revision })
+        }
+        if (req.method === 'DELETE') {
+          const h = decodeURIComponent(tail[1] ?? '')
+          const before = w.hostnames.length
+          w.hostnames = w.hostnames.filter((x) => x.hostname !== h)
+          if (w.hostnames.length === before) return json(res, 404, 'Hostname not found')
+          return json(res, 200, { deleted: true, revision: ++revision })
+        }
       }
     }
     if (req.method === 'GET' && u.pathname === '/api/v1/cells/local/logs') return json(res, 200, { logs: [{ workerId: u.searchParams.get('workerId'), message: 'GET /probe', status: 200 }] })
@@ -658,6 +671,18 @@ try {
   }))
   mkdirSync(join(tmp, 'qc-bad'))
   writeFileSync(join(tmp, 'qc-bad', 'main.js'), 'export default {}\n')
+  mkdirSync(join(tmp, 'hostw'))
+  writeFileSync(join(tmp, 'hostw', 'main.js'), 'export default {}\n')
+  writeFileSync(join(tmp, 'hostw', 'wrangler.toml'), 'name="host-worker"\nmain="main.js"\ncompatibility_date="2024-09-25"\nno_bundle=true\n')
+  mkdirSync(join(tmp, 'hostauto'))
+  writeFileSync(join(tmp, 'hostauto', 'main.js'), 'export default {}\n')
+  writeFileSync(join(tmp, 'hostauto', 'wrangler.toml'), 'name="host-auto-worker"\nmain="main.js"\ncompatibility_date="2024-09-25"\nno_bundle=true\nroutes=[{pattern="first.example.com",custom_domain=true}]\n')
+  mkdirSync(join(tmp, 'hostnative'))
+  writeFileSync(join(tmp, 'hostnative', 'main.js'), 'export default {}\n')
+  writeFileSync(join(tmp, 'hostnative', 'vrt.toml'), 'name="host-native-worker"\nmainModule="main.js"\ncompatibilityDate="2024-09-25"\nhostnames=["native.example.com"]\n')
+  mkdirSync(join(tmp, 'hostconflict'))
+  writeFileSync(join(tmp, 'hostconflict', 'main.js'), 'export default {}\n')
+  writeFileSync(join(tmp, 'hostconflict', 'wrangler.toml'), 'name="host-conflict-worker"\nmain="main.js"\ncompatibility_date="2024-09-25"\nno_bundle=true\nroutes=[{pattern="first.example.com",custom_domain=true}]\n')
   mkdirSync(join(tmp, 'missing'))
   writeFileSync(join(tmp, 'missing', 'main.js'), 'export default {}\n')
   writeFileSync(join(tmp, 'missing', 'vrt.toml'), 'name="e2e-missing"\nmainModule="main.js"\ncompatibilityDate="2024-09-25"\n\n[secrets]\nAPI_KEY="API_REF"\n')
@@ -1082,6 +1107,46 @@ try {
   assert.equal(JSON.parse(await run(['delete', '--profile', 'e2e', '--worker', 'asset-missing-worker'])).deleted, true)
   assert.match(await runErr(['deploy', '--profile', 'e2e', join(tmp, 'assetcombo')]), /cannot combine precomputed asset bindings/)
   assert.equal(workers.has('e2e:asset-combo-worker'), false)
+
+  writeFileSync(join(tmp, 'hostw', 'wrangler.toml'), 'name="host-worker"\nmain="main.js"\ncompatibility_date="2024-09-25"\nno_bundle=true\nroutes=[{pattern="routehost.example.com/*",zone_name="example.com"},{pattern="auto.example.com",custom_domain=true}]\n')
+  assert.match(await runErr(['deploy', '--profile', 'e2e', join(tmp, 'hostw')]), /route hostnames require an existing worker attachment/)
+  assert.equal(workers.has('e2e:host-worker'), false)
+  writeFileSync(join(tmp, 'hostw', 'wrangler.toml'), 'name="host-worker"\nmain="main.js"\ncompatibility_date="2024-09-25"\nno_bundle=true\n')
+  await run(['deploy', '--profile', 'e2e', join(tmp, 'hostw')])
+  workers.get('e2e:host-worker').hostnames.push({ hostname: 'host-worker.managed.example.com', status: 'VERIFIED', kind: 'MANAGED' })
+  await run(['hostnames', 'add', '--profile', 'e2e', '--worker', 'host-worker', 'routehost.example.com'])
+  writeFileSync(join(tmp, 'hostw', 'wrangler.toml'), 'name="host-worker"\nmain="main.js"\ncompatibility_date="2024-09-25"\nno_bundle=true\nroutes=[{pattern="routehost.example.com/*",zone_name="example.com"},{pattern="auto.example.com",custom_domain=true}]\n')
+  const hostDeploy = JSON.parse(await run(['deploy', '--profile', 'e2e', join(tmp, 'hostw')]))
+  assert.equal(hostDeploy.hostnamesAttached, 1)
+  assert.deepEqual(
+    JSON.parse(await run(['hostnames', 'ls', '--profile', 'e2e', '--worker', 'host-worker'])).hostnames.map((x) => `${x.kind}:${x.hostname}`).sort(),
+    ['CUSTOM:auto.example.com', 'CUSTOM:routehost.example.com', 'MANAGED:host-worker.managed.example.com']
+  )
+  const hostRedeploy = JSON.parse(await run(['deploy', '--profile', 'e2e', join(tmp, 'hostw')]))
+  assert.equal(hostRedeploy.hostnamesAttached, 0)
+  const autoDeploy = JSON.parse(await run(['deploy', '--profile', 'e2e', join(tmp, 'hostauto')]))
+  assert.equal(autoDeploy.hostnamesAttached, 1)
+  const nativeDeploy = JSON.parse(await run(['deploy', '--profile', 'e2e', join(tmp, 'hostnative')]))
+  assert.equal(nativeDeploy.hostnamesAttached, 1)
+  const deployBodiesBeforeHostnameConflict = deployBodies.length
+  assert.match(await runErr(['deploy', '--profile', 'e2e', join(tmp, 'hostconflict')]), /Hostname already claimed/)
+  assert.equal(deployBodies.length, deployBodiesBeforeHostnameConflict)
+  assert.equal(workers.get('e2e:host-conflict-worker').versions.length, 0)
+  await run(['hostnames', 'add', '--profile', 'e2e', '--worker', 'host-worker', 'manual.example.com'])
+  const deployBodiesBeforeHostnameDrift = deployBodies.length
+  assert.match(await runErr(['deploy', '--profile', 'e2e', join(tmp, 'hostw')]), /custom hostnames not declared in config/)
+  assert.equal(deployBodies.length, deployBodiesBeforeHostnameDrift)
+  await run(['hostnames', 'rm', '--profile', 'e2e', '--worker', 'host-worker', 'manual.example.com'])
+  writeFileSync(join(tmp, 'hostw', 'wrangler.toml'), 'name="host-worker"\nmain="main.js"\ncompatibility_date="2024-09-25"\nno_bundle=true\nroutes=[{pattern="routehost.example.com/*",zone_name="example.com"}]\n')
+  assert.match(await runErr(['deploy', '--profile', 'e2e', join(tmp, 'hostw')]), /custom hostnames not declared in config/)
+  await run(['hostnames', 'rm', '--profile', 'e2e', '--worker', 'host-worker', 'auto.example.com'])
+  const hostConverged = JSON.parse(await run(['deploy', '--profile', 'e2e', join(tmp, 'hostw')]))
+  assert.equal(hostConverged.hostnamesAttached, 0)
+  assert.equal(JSON.parse(await run(['delete', '--profile', 'e2e', '--worker', 'host-worker'])).deleted, true)
+  assert.equal(JSON.parse(await run(['delete', '--profile', 'e2e', '--worker', 'host-auto-worker'])).deleted, true)
+  assert.equal(JSON.parse(await run(['delete', '--profile', 'e2e', '--worker', 'host-native-worker'])).deleted, true)
+  assert.equal(JSON.parse(await run(['delete', '--profile', 'e2e', '--worker', 'host-conflict-worker'])).deleted, true)
+
   assert.equal(JSON.parse(await run(['delete', '--profile', 'e2e', '--worker', 'asset-pre-worker'])).deleted, true)
   assert.equal(JSON.parse(await run(['delete', '--profile', 'e2e', '--worker', 'assets-worker'])).deleted, true)
   assert.equal(JSON.parse(await run(['delete', '--profile', 'e2e', '--worker', 'qc-worker'])).deleted, true)

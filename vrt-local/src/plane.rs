@@ -471,17 +471,154 @@ pub fn secret_upload_plan(
 /// performs the authoritative DNS-shape validation; this client-side guard
 /// rejects empty values, whitespace, slashes, and overlong input early.
 pub fn validate_hostname_input(hostname: &str) -> Result<(), String> {
+    let valid_label = |label: &str| {
+        !label.is_empty()
+            && label.len() <= 63
+            && label.bytes().next().is_some_and(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+            && label.bytes().last().is_some_and(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+            && label
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+    };
+    let labels = hostname.split('.').collect::<Vec<_>>();
     let ok = !hostname.is_empty()
         && hostname.len() <= 253
         && hostname.is_ascii()
-        && hostname
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-');
+        && labels.len() >= 2
+        && labels.iter().all(|label| valid_label(label));
     if ok {
         Ok(())
     } else {
-        Err("hostname must be 1-253 ASCII letters, digits, dots, or hyphens".into())
+        Err(
+            "hostname must be a lowercase FQDN with DNS labels of 1-63 letters, digits, or hyphens"
+                .into(),
+        )
     }
+}
+
+/// Hostname provenance preserved by project normalization. Native
+/// `hostnames` and custom domains are claimable by deploy; wrangler
+/// pattern routes only reference an already attached hostname unless the
+/// same hostname is also explicitly claimable.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PlaneHostnamePlan {
+    pub auto_claim: Vec<String>,
+    pub require_existing: Vec<String>,
+    pub desired: std::collections::BTreeSet<String>,
+}
+
+fn validate_plane_hostname_list(values: &[String], field: &str) -> Result<(), String> {
+    for (index, hostname) in values.iter().enumerate() {
+        validate_hostname_input(hostname).map_err(|e| format!("{field}[{index}]: {e}"))?;
+    }
+    Ok(())
+}
+
+/// Build the control-plane hostname plan from process-local provenance.
+/// `hostnames` must already have route-derived names removed by
+/// `WorkerToml::control_plane_hostname_inputs`; custom domains remain
+/// auto-claimable even when the same hostname is also a route.
+pub fn plane_hostname_plan(
+    hostnames: &[String],
+    route_hostnames: &[String],
+    custom_domains: &[String],
+) -> Result<PlaneHostnamePlan, String> {
+    validate_plane_hostname_list(hostnames, "hostnames")?;
+    validate_plane_hostname_list(route_hostnames, "routeHostnames")?;
+    validate_plane_hostname_list(custom_domains, "customDomains")?;
+    let mut auto_claim = Vec::new();
+    let mut auto_seen = std::collections::BTreeSet::new();
+    for hostname in hostnames.iter().chain(custom_domains.iter()) {
+        if auto_seen.insert(hostname.clone()) {
+            auto_claim.push(hostname.clone());
+        }
+    }
+    let mut require_existing = Vec::new();
+    let mut required_seen = std::collections::BTreeSet::new();
+    for hostname in route_hostnames {
+        if auto_seen.contains(hostname) {
+            continue;
+        }
+        if required_seen.insert(hostname.clone()) {
+            require_existing.push(hostname.clone());
+        }
+    }
+    let desired = auto_seen
+        .iter()
+        .cloned()
+        .chain(required_seen.iter().cloned())
+        .collect();
+    Ok(PlaneHostnamePlan {
+        auto_claim,
+        require_existing,
+        desired,
+    })
+}
+
+pub fn reconcile_plane_hostnames(
+    plan: &PlaneHostnamePlan,
+    worker_exists: bool,
+    rows: &[serde_json::Value],
+) -> Result<Vec<String>, String> {
+    let mut all = std::collections::BTreeSet::new();
+    let mut verified = std::collections::BTreeSet::new();
+    let mut custom = std::collections::BTreeSet::new();
+    let mut status_by_hostname = std::collections::BTreeMap::new();
+    for row in rows {
+        let hostname = row
+            .get("hostname")
+            .and_then(|v| v.as_str())
+            .ok_or("plane worker detail has a hostname row without a hostname")?;
+        let status = row.get("status").and_then(|v| v.as_str()).unwrap_or("");
+        let kind = row.get("kind").and_then(|v| v.as_str()).unwrap_or("CUSTOM");
+        all.insert(hostname.to_string());
+        status_by_hostname.insert(hostname.to_string(), status.to_string());
+        if status == "VERIFIED" {
+            verified.insert(hostname.to_string());
+        }
+        if kind != "MANAGED" {
+            custom.insert(hostname.to_string());
+        }
+    }
+    if !worker_exists && !plan.require_existing.is_empty() {
+        return Err(format!(
+            "route hostnames require an existing worker attachment; deploy once without routes, run `of hostnames add`, then restore the route config: {}",
+            plan.require_existing.join(", ")
+        ));
+    }
+    for hostname in &plan.require_existing {
+        if !verified.contains(hostname) {
+            return Err(format!(
+                "route hostname '{hostname}' is not already attached and verified on this worker; run `of hostnames add --worker <name> {hostname}` first or declare it as a custom domain"
+            ));
+        }
+    }
+    for hostname in &plan.desired {
+        if all.contains(hostname)
+            && status_by_hostname.get(hostname).map(|s| s.as_str()) != Some("VERIFIED")
+        {
+            return Err(format!(
+                "hostname '{hostname}' exists but is not VERIFIED; resolve or remove that row explicitly before deploying"
+            ));
+        }
+    }
+    let drift = custom
+        .iter()
+        .filter(|hostname| !plan.desired.contains(*hostname))
+        .cloned()
+        .collect::<Vec<_>>();
+    if !drift.is_empty() {
+        return Err(format!(
+            "worker has custom hostnames not declared in config: {}; deploy does not delete or keep ambiguous manually-managed hostnames silently — remove them with `of hostnames rm` or declare them in config",
+            drift.join(", ")
+        ));
+    }
+    Ok(plan
+        .auto_claim
+        .iter()
+        .filter(|hostname| !all.contains(*hostname))
+        .cloned()
+        .collect())
 }
 
 pub fn non_empty_config(value: &serde_json::Value) -> bool {
@@ -2396,6 +2533,66 @@ mod tests {
                 "{value}"
             );
         }
+    }
+
+    #[test]
+    fn hostname_plan_preserves_route_and_custom_domain_provenance() {
+        let plan = plane_hostname_plan(
+            &["native.example.com".to_string()],
+            &[
+                "route.example.com".to_string(),
+                "shared.example.com".to_string(),
+            ],
+            &[
+                "shared.example.com".to_string(),
+                "custom.example.com".to_string(),
+            ],
+        )
+        .unwrap();
+        assert_eq!(
+            plan.auto_claim,
+            vec![
+                "native.example.com",
+                "shared.example.com",
+                "custom.example.com"
+            ]
+        );
+        assert_eq!(plan.require_existing, vec!["route.example.com"]);
+        assert!(plan.desired.contains("route.example.com"));
+        for bad in [
+            "localhost",
+            "Bad.example.com",
+            "-bad.example.com",
+            "bad.example-.com",
+        ] {
+            assert!(validate_hostname_input(bad).is_err(), "{bad}");
+        }
+        assert!(validate_hostname_input(&format!("{}.com", "a".repeat(64))).is_err());
+    }
+
+    #[test]
+    fn hostname_reconcile_fails_closed_on_preclaim_and_custom_drift() {
+        let plan = plane_hostname_plan(
+            &[],
+            &["route.example.com".to_string()],
+            &["custom.example.com".to_string()],
+        )
+        .unwrap();
+        assert!(reconcile_plane_hostnames(&plan, false, &[]).is_err());
+        assert!(reconcile_plane_hostnames(&plan, true, &[]).is_err());
+        let rows = vec![
+            serde_json::json!({"hostname":"route.example.com","status":"VERIFIED","kind":"CUSTOM"}),
+            serde_json::json!({"hostname":"worker.managed.example.com","status":"VERIFIED","kind":"MANAGED"}),
+        ];
+        assert_eq!(
+            reconcile_plane_hostnames(&plan, true, &rows).unwrap(),
+            vec!["custom.example.com"]
+        );
+        let drifted = vec![
+            serde_json::json!({"hostname":"route.example.com","status":"VERIFIED","kind":"CUSTOM"}),
+            serde_json::json!({"hostname":"manual.example.com","status":"VERIFIED","kind":"CUSTOM"}),
+        ];
+        assert!(reconcile_plane_hostnames(&plan, true, &drifted).is_err());
     }
 
     #[test]
