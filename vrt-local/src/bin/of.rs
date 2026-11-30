@@ -107,7 +107,7 @@ USAGE:
   of do-key    --root <dir> <name|workerId> <className>  (print class uniqueKey)
   of workflows --root <dir> <name|workerId>      (print declared workflows JSON)
   of workflows list|upsert|delete [args] [--profile <name>]            (control plane)
-  of durable-objects list|transfer [args] [--profile <name>]            (control plane)
+  of durable-objects list|transfer|rename|delete [args] [--profile <name>]            (control plane)
   of wfop --root <dir> --worker <name|id> --workflow <name> --op <create|get|action|delete|sendEvent>
             [--instance <id>] [--action <pause|resume|restart|terminate>]
             [--params <json>] [--event-type <t>] [--payload <json>] [--tenant <id>]
@@ -3037,8 +3037,8 @@ async fn cmd_secrets_store(args: &[String]) -> Result<(), String> {
 async fn cmd_durable_objects_plane(args: &[String]) -> Result<(), String> {
     let pos = positional(args);
     let action = pos.first().map(String::as_str).unwrap_or("");
-    if pos.len() != 1 || !matches!(action, "list" | "ls" | "transfer") {
-        return Err("usage: of durable-objects list --worker <worker>|transfer --worker <worker> --from-script <worker> --from <class> --to <class> [--profile <name>]".into());
+    if pos.len() != 1 || !matches!(action, "list" | "ls" | "transfer" | "rename" | "delete" | "rm") {
+        return Err("usage: of durable-objects list --worker <worker>|transfer --worker <worker> --from-script <worker> --from <class> --to <class>|rename --worker <worker> --from <class> --to <class>|delete --worker <worker> --class <class> [--profile <name>]".into());
     }
     let worker = arg(args, "--worker").ok_or("of durable-objects requires --worker <name>")?;
     valid_plane_id("worker name", worker)?;
@@ -3049,6 +3049,29 @@ async fn cmd_durable_objects_plane(args: &[String]) -> Result<(), String> {
     );
     match action {
         "list" | "ls" => print_json(&client.get(&base).await?),
+        "rename" => {
+            let from = arg(args, "--from").ok_or("durable-objects rename requires --from <class>")?;
+            valid_plane_do_class_name(from)?;
+            let to = arg(args, "--to").ok_or("durable-objects rename requires --to <class>")?;
+            valid_plane_do_class_name(to)?;
+            print_json(
+                &client
+                    .post(
+                        &format!("{base}/migrations"),
+                        serde_json::json!({
+                            "renamedClasses": [{ "from": from, "to": to }]
+                        }),
+                    )
+                    .await?,
+            );
+        }
+        "delete" | "rm" => {
+            let class =
+                arg(args, "--class").ok_or("durable-objects delete requires --class <class>")?;
+            valid_plane_do_class_name(class)?;
+            let class_segment = vrt_local::plane::id_segment(class)?;
+            print_json(&client.delete(&format!("{base}/{class_segment}")).await?);
+        }
         "transfer" => {
             let from_script = arg(args, "--from-script")
                 .ok_or("durable-objects transfer requires --from-script <worker>")?;
