@@ -1182,6 +1182,323 @@ pub fn plane_workflow_declarations(
     Ok(out)
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlaneDoClassDeclaration {
+    pub class_name: String,
+    pub enable_sql: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlaneDoTranslation {
+    pub bindings: Vec<serde_json::Value>,
+    pub classes: Vec<PlaneDoClassDeclaration>,
+}
+
+fn plane_do_class_name(value: &str, label: &str) -> Result<(), String> {
+    validate_binding_name(value).map_err(|_| format!("{label} must be a valid JS identifier"))
+}
+
+fn plane_do_string_list(
+    object: &serde_json::Map<String, serde_json::Value>,
+    key: &str,
+    label: &str,
+) -> Result<Vec<String>, String> {
+    match object.get(key) {
+        None | Some(serde_json::Value::Null) => Ok(Vec::new()),
+        Some(serde_json::Value::Array(rows)) => rows
+            .iter()
+            .enumerate()
+            .map(|(index, value)| {
+                value
+                    .as_str()
+                    .map(str::to_string)
+                    .ok_or_else(|| format!("{label}.{key}[{index}] must be a class-name string"))
+            })
+            .collect(),
+        _ => Err(format!("{label}.{key} must be an array")),
+    }
+}
+
+fn parse_plane_do_migrations(
+    value: Option<&serde_json::Value>,
+) -> Result<Vec<PlaneDoClassDeclaration>, String> {
+    let Some(value) = value else { return Ok(Vec::new()) };
+    if value.is_null() {
+        return Ok(Vec::new());
+    }
+    let entries = value
+        .as_array()
+        .ok_or("durableObjectMigrations must be an array")?;
+    if entries.len() > 64 {
+        return Err("control-plane deploy accepts at most 64 durable-object migration entries".into());
+    }
+    let mut declared = BTreeMap::<String, bool>::new();
+    for (index, entry) in entries.iter().enumerate() {
+        let label = format!("durableObjectMigrations[{index}]");
+        let object = entry
+            .as_object()
+            .ok_or_else(|| format!("{label} must be an object"))?;
+        for key in object.keys() {
+            if !matches!(
+                key.as_str(),
+                "tag" | "newClasses" | "newSqliteClasses" | "renamedClasses" | "deletedClasses"
+            ) {
+                return Err(format!("{label} has unknown field '{key}'"));
+            }
+        }
+        if let Some(tag) = object.get("tag") {
+            if !tag.is_null() && !tag.is_string() {
+                return Err(format!("{label}.tag must be a string"));
+            }
+        }
+        for key in ["renamedClasses", "deletedClasses"] {
+            let rows = match object.get(key) {
+                None | Some(serde_json::Value::Null) => Vec::new(),
+                Some(serde_json::Value::Array(rows)) => rows.clone(),
+                _ => return Err(format!("{label}.{key} must be an array")),
+            };
+            if !rows.is_empty() {
+                return Err(format!(
+                    "control-plane deploy supports additive durable-object migrations only; {label}.{key} requires explicit lifecycle ordering and is refused"
+                ));
+            }
+        }
+        for (key, enable_sql) in [("newClasses", false), ("newSqliteClasses", true)] {
+            for class_name in plane_do_string_list(object, key, &label)? {
+                plane_do_class_name(&class_name, &format!("{label}.{key} entry"))?;
+                if declared.insert(class_name.clone(), enable_sql).is_some() {
+                    return Err(format!(
+                        "durable object class '{class_name}' is declared more than once"
+                    ));
+                }
+            }
+        }
+    }
+    if declared.len() > 64 {
+        return Err("control-plane deploy accepts at most 64 durable-object classes per worker".into());
+    }
+    Ok(declared
+        .into_iter()
+        .map(|(class_name, enable_sql)| PlaneDoClassDeclaration {
+            class_name,
+            enable_sql,
+        })
+        .collect())
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PlaneDoBindingInput {
+    name: String,
+    class_name: String,
+    script_name: Option<String>,
+}
+
+fn parse_plane_do_bindings(value: Option<&serde_json::Value>) -> Result<Vec<PlaneDoBindingInput>, String> {
+    let Some(value) = value else { return Ok(Vec::new()) };
+    if value.is_null() {
+        return Ok(Vec::new());
+    }
+    let entries = value
+        .as_array()
+        .ok_or("durableObjectBindings must be an array")?;
+    if entries.len() > 64 {
+        return Err("control-plane deploy accepts at most 64 durable-object bindings".into());
+    }
+    let mut out = Vec::with_capacity(entries.len());
+    let mut names = std::collections::BTreeSet::new();
+    for (index, entry) in entries.iter().enumerate() {
+        let label = format!("durableObjectBindings[{index}]");
+        let object = entry
+            .as_object()
+            .ok_or_else(|| format!("{label} must be an object"))?;
+        for key in object.keys() {
+            if !matches!(key.as_str(), "name" | "className" | "scriptName") {
+                return Err(format!("{label} has unknown field '{key}'"));
+            }
+        }
+        let name = object
+            .get("name")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| format!("{label}.name must be a binding-name string"))?;
+        validate_binding_name(name).map_err(|e| format!("{label}.name: {e}"))?;
+        let class_name = object
+            .get("className")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| format!("{label}.className must be a class-name string"))?;
+        plane_do_class_name(class_name, &format!("{label}.className"))?;
+        let script_name = match object.get("scriptName") {
+            None | Some(serde_json::Value::Null) => None,
+            Some(serde_json::Value::String(value)) => Some(value.clone()),
+            _ => return Err(format!("{label}.scriptName must be a worker-name string")),
+        };
+        if let Some(script) = &script_name {
+            if !valid_plane_worker_name(script) {
+                return Err(format!(
+                    "{label}.scriptName is not a valid control-plane worker name"
+                ));
+            }
+        }
+        if !names.insert(name.to_string()) {
+            return Err(format!("durable object binding '{name}' is declared more than once"));
+        }
+        out.push(PlaneDoBindingInput {
+            name: name.to_string(),
+            class_name: class_name.to_string(),
+            script_name,
+        });
+    }
+    Ok(out)
+}
+
+fn parse_plane_do_class_rows(
+    value: &serde_json::Value,
+    label: &str,
+) -> Result<BTreeMap<String, bool>, String> {
+    let rows = value
+        .get("classes")
+        .and_then(|v| v.as_array())
+        .ok_or_else(|| format!("plane {label} response has no classes list"))?;
+    let mut out = BTreeMap::new();
+    for row in rows {
+        let class_name = row
+            .get("className")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| format!("plane {label} class row has no className"))?;
+        plane_do_class_name(class_name, &format!("plane {label} className"))?;
+        let enable_sql = row
+            .get("enableSql")
+            .and_then(|v| v.as_bool())
+            .ok_or_else(|| format!("plane {label} class row has invalid enableSql"))?;
+        if out.insert(class_name.to_string(), enable_sql).is_some() {
+            return Err(format!("plane {label} response repeats class '{class_name}'"));
+        }
+    }
+    Ok(out)
+}
+
+/// Translate additive Durable Object config for control-plane deploy. The
+/// plane owns the authoritative class rows; this function validates the whole
+/// input before mutation, preflights existing storage modes, and emits the
+/// version bindings plus additive declarations carried by deploy-source.
+/// Rename/delete/transfer migrations remain explicit lifecycle operations and
+/// are refused here rather than silently dropped or partially replayed.
+pub async fn translate_plane_durable_objects(
+    client: &PlaneClient,
+    cell: &str,
+    team: &str,
+    worker: &str,
+    bindings_value: Option<&serde_json::Value>,
+    migrations_value: Option<&serde_json::Value>,
+) -> Result<PlaneDoTranslation, String> {
+    let declarations = parse_plane_do_migrations(migrations_value)?;
+    let inputs = parse_plane_do_bindings(bindings_value)?;
+    if declarations.is_empty() && inputs.is_empty() {
+        return Ok(PlaneDoTranslation {
+            bindings: Vec::new(),
+            classes: Vec::new(),
+        });
+    }
+
+    let worker_segment = id_segment(worker)?;
+    let own_path =
+        format!("/api/v1/cells/{cell}/teams/{team}/workers/{worker_segment}/durable-object-classes");
+    let own_classes = match client.get(&own_path).await {
+        Ok(value) => parse_plane_do_class_rows(&value, "durable-object-classes")?,
+        Err(err) if err.contains("HTTP 404") => BTreeMap::new(),
+        Err(err) => return Err(err),
+    };
+    for declaration in &declarations {
+        if let Some(existing) = own_classes.get(&declaration.class_name) {
+            if *existing != declaration.enable_sql {
+                return Err(format!(
+                    "durable object class '{}' already exists with enableSql={existing}; deploy will not mutate its storage mode",
+                    declaration.class_name
+                ));
+            }
+        }
+    }
+    let mut available_own = own_classes.keys().cloned().collect::<std::collections::BTreeSet<_>>();
+    for declaration in &declarations {
+        available_own.insert(declaration.class_name.clone());
+    }
+    if available_own.len() > 64 {
+        return Err("control-plane deploy would exceed 64 durable-object classes per worker".into());
+    }
+
+    let mut external_targets = inputs
+        .iter()
+        .filter_map(|input| input.script_name.as_deref())
+        .filter(|target| *target != worker)
+        .collect::<std::collections::BTreeSet<_>>();
+    let mut external_classes = BTreeMap::<String, BTreeMap<String, bool>>::new();
+    for target in std::mem::take(&mut external_targets) {
+        let target_segment = id_segment(target)?;
+        let worker_path = format!("/api/v1/cells/{cell}/teams/{team}/workers/{target_segment}");
+        let detail = client.get(&worker_path).await.map_err(|err| {
+            if err.contains("HTTP 404") {
+                format!("durable object scriptName worker '{target}' not found")
+            } else {
+                err
+            }
+        })?;
+        let active = detail.get("worker").is_some_and(|worker| {
+            worker.get("status").and_then(|v| v.as_str()) == Some("ACTIVE")
+                && worker
+                    .get("activeVersionId")
+                    .and_then(|v| v.as_str())
+                    .is_some()
+        });
+        if !active {
+            return Err(format!(
+                "durable object scriptName worker '{target}' must be an ACTIVE control-plane worker with an active version"
+            ));
+        }
+        let path = format!(
+            "/api/v1/cells/{cell}/teams/{team}/workers/{target_segment}/durable-object-classes"
+        );
+        let value = client.get(&path).await?;
+        external_classes.insert(
+            target.to_string(),
+            parse_plane_do_class_rows(&value, "target durable-object-classes")?,
+        );
+    }
+
+    let mut bindings = Vec::with_capacity(inputs.len());
+    for input in inputs {
+        let target = input.script_name.as_deref().unwrap_or(worker);
+        let declared = if target == worker {
+            available_own.contains(&input.class_name)
+        } else {
+            external_classes
+                .get(target)
+                .is_some_and(|rows| rows.contains_key(&input.class_name))
+        };
+        if !declared {
+            if target == worker {
+                return Err(format!(
+                    "durable object binding '{}' class '{}' is not declared by migrations or the existing plane worker",
+                    input.name, input.class_name
+                ));
+            }
+            return Err(format!(
+                "durable object binding '{}' class '{}' is not declared by scriptName worker '{}'",
+                input.name, input.class_name, target
+            ));
+        }
+        bindings.push(serde_json::json!({
+            "name": input.name,
+            "type": "DO",
+            "resourceId": format!("{team}:{target}:{}", input.class_name),
+            "permissionRead": true,
+            "permissionWrite": true,
+        }));
+    }
+    Ok(PlaneDoTranslation {
+        bindings,
+        classes: declarations,
+    })
+}
+
 /// Upsert workflow declarations through the plane's worker-scoped resource
 /// API. Deploy deliberately never deletes rows absent from the config:
 /// workflows own instance state, so removal is an explicit operator action.
@@ -2746,6 +3063,51 @@ mod tests {
             serde_json::json!({"hostname":"manual.example.com","status":"VERIFIED","kind":"CUSTOM"}),
         ];
         assert!(reconcile_plane_hostnames(&plan, true, &drifted).is_err());
+    }
+
+    #[test]
+    fn durable_object_additive_inputs_are_fail_closed() {
+        let migrations = serde_json::json!([
+            {"tag":"v1","newSqliteClasses":["Counter"]},
+            {"tag":"v2","newClasses":["KvCounter"]}
+        ]);
+        assert_eq!(
+            parse_plane_do_migrations(Some(&migrations)).unwrap(),
+            vec![
+                PlaneDoClassDeclaration { class_name: "Counter".into(), enable_sql: true },
+                PlaneDoClassDeclaration { class_name: "KvCounter".into(), enable_sql: false },
+            ]
+        );
+        for value in [
+            serde_json::json!([{"renamedClasses":[{"from":"A","to":"B"}]}]),
+            serde_json::json!([{"deletedClasses":["A"]}]),
+            serde_json::json!([{"newClasses":["A"]},{"newSqliteClasses":["A"]}]),
+            serde_json::json!([{"newClasses":["bad class"]}]),
+            serde_json::json!([{"newClasses":"A"}]),
+            serde_json::json!([{"newClasses":["A"],"extra":true}]),
+        ] {
+            assert!(parse_plane_do_migrations(Some(&value)).is_err(), "{value}");
+        }
+
+        let bindings = serde_json::json!([
+            {"name":"COUNTER","className":"Counter"},
+            {"name":"PROVIDED","className":"ProvidedDO","scriptName":"do-provider"}
+        ]);
+        let parsed = parse_plane_do_bindings(Some(&bindings)).unwrap();
+        assert_eq!(parsed.len(), 2);
+        assert_eq!(parsed[1].script_name.as_deref(), Some("do-provider"));
+        for value in [
+            serde_json::json!([{"name":"1BAD","className":"Counter"}]),
+            serde_json::json!([{"name":"COUNTER","className":"bad class"}]),
+            serde_json::json!([{"name":"COUNTER","className":"Counter","scriptName":"Bad_Worker"}]),
+            serde_json::json!([{"name":"COUNTER","className":"Counter","extra":true}]),
+            serde_json::json!([
+                {"name":"COUNTER","className":"Counter"},
+                {"name":"COUNTER","className":"Other"}
+            ]),
+        ] {
+            assert!(parse_plane_do_bindings(Some(&value)).is_err(), "{value}");
+        }
     }
 
     #[test]

@@ -54,6 +54,29 @@ KV-backed class kind on Cloudflare) maps to the same SQLite store with
 `enableSql = false`, i.e. the `state.storage.sql` surface is not
 exposed; `new_sqlite_classes` sets `enableSql = true`.
 
+## Control-plane deploy
+
+`of deploy --profile ...` translates the same wrangler configuration against
+the control plane with an explicitly smaller migration subset:
+
+- `new_sqlite_classes` produces `{className, enableSql:true}` and
+  `new_classes` produces `{className, enableSql:false}` additive declarations.
+  The plane mints and owns each class `uniqueKey`; repeating a declaration is
+  idempotent and never rotates storage identity.
+- An existing plane class with the opposite `enableSql` mode fails closed.
+  OpenFlare does not silently convert a namespace's backend.
+- Same-worker bindings may reference classes declared by the config or already
+  present on the plane worker. Cross-worker `script_name` bindings require the
+  target worker to be active and to declare the class.
+- `renamed_classes`, `deleted_classes`, and `transferred_classes` are rejected
+  for control-plane deploy. Plane class rows are worker-scoped mutable
+  lifecycle state rather than version-scoped desired state, so deploy must not
+  implicitly replay destructive or transfer operations. Those operations need
+  explicit lifecycle ordering and remain outside this deploy subset.
+- Removing an additive migration from config does not delete the plane class
+  row. This mirrors the storage-owning nature of migrations: deploy never
+  garbage-collects unreferenced Durable Object state.
+
 ## Known differences from Cloudflare
 
 - `transferred_classes` is **rejected at deploy time**. Standalone
@@ -111,6 +134,10 @@ exposed; `new_sqlite_classes` sets `enableSql = true`.
 
 ## Changelog
 
+- 2026-11-30: Documented control-plane additive deploy support: bindings plus
+  `new_classes`/`new_sqlite_classes` are translated through plane-owned class
+  rows; rename/delete/transfer migrations fail explicitly rather than being
+  silently dropped or replayed.
 - 2026-11-20: Alarm persistence across a runtime process restart is now
   covered by the conformance suite (`do-alarm-restart`): a pending alarm
   is delivered by the new `vrt-host`/workerd process and pre-restart
