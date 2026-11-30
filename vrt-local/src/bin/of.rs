@@ -3606,16 +3606,6 @@ async fn cmd_deploy_plane(
         &route_hostnames,
         &custom_domains,
     )?;
-    for (field, label) in [
-        ("durableObjectBindings", "durable object bindings"),
-        ("durableObjectMigrations", "durable object migrations"),
-    ] {
-        if meta.get(field).is_some_and(vrt_local::plane::non_empty_config) {
-            return Err(format!(
-                "control-plane deploy does not translate {label} yet; refusing to drop them silently"
-            ));
-        }
-    }
     let name = overrides
         .name
         .clone()
@@ -3721,6 +3711,16 @@ async fn cmd_deploy_plane(
         meta.get("bindings").unwrap_or(&serde_json::Value::Null),
     )
     .await?;
+    let durable_objects = vrt_local::plane::translate_plane_durable_objects(
+        &client,
+        cell,
+        team,
+        &name,
+        meta.get("durableObjectBindings"),
+        meta.get("durableObjectMigrations"),
+    )
+    .await?;
+    bindings.extend(durable_objects.bindings.clone());
     let queue_consumers = vrt_local::plane::translate_plane_queue_consumers(
         &client,
         cell,
@@ -3840,6 +3840,16 @@ async fn cmd_deploy_plane(
     if !quotas.is_null() {
         body["quotas"] = quotas;
     }
+    if !durable_objects.classes.is_empty() {
+        body["durableObjectClasses"] = serde_json::json!(durable_objects
+            .classes
+            .iter()
+            .map(|class| serde_json::json!({
+                "className": class.class_name,
+                "enableSql": class.enable_sql,
+            }))
+            .collect::<Vec<_>>());
+    }
     if let Some(assets) = &assets_config {
         if let Some(routing) = assets.routing {
             body["assetsRouting"] = serde_json::json!(routing);
@@ -3890,7 +3900,7 @@ async fn cmd_deploy_plane(
                         bindings.iter().any(|binding| {
                             !matches!(
                                 binding.get("type").and_then(|v| v.as_str()),
-                                Some("KV") | Some("R2") | Some("D1") | Some("QUEUE") | Some("SERVICE") | Some("ASSETS") | Some("WORKER_LOADER") | Some("UNSAFE_EVAL") | Some("IMAGES") | Some("BROWSER") | Some("ANALYTICS_ENGINE") | Some("RATELIMIT") | Some("SEND_EMAIL") | Some("FLAGSHIP") | Some("VECTORIZE") | Some("SECRETS_STORE")
+                                Some("KV") | Some("R2") | Some("D1") | Some("QUEUE") | Some("SERVICE") | Some("ASSETS") | Some("WORKER_LOADER") | Some("UNSAFE_EVAL") | Some("IMAGES") | Some("BROWSER") | Some("ANALYTICS_ENGINE") | Some("RATELIMIT") | Some("SEND_EMAIL") | Some("FLAGSHIP") | Some("VECTORIZE") | Some("SECRETS_STORE") | Some("DO")
                             )
                         })
                     });
@@ -4145,6 +4155,7 @@ async fn cmd_deploy_plane(
             "secretsUploaded": secret_uploads.len(),
             "flagshipAppsSynced": flagship_apps_synced,
             "workflowsSynced": workflows_synced,
+            "durableObjectClassesDeclared": durable_objects.classes.len(),
             "assetManifest": g.pending_assets.as_ref().map(|p| p.manifest_digest.clone()),
             "assetObjects": asset_object_count,
             "hostnamesAttached": hostnames_attached,
