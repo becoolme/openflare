@@ -139,6 +139,42 @@ explicitly `BINDING_CAPABILITY_UNSUPPORTED`.
 - Credentials and rotation live entirely provider-side; a worker sees a
   static placeholder connection string.
 
+## Control-plane deploy and resource management
+
+Control-plane deploy supports `[[hyperdrive]]` / `[bindings.hyperdrive]`.
+In that mode `database_tenant` is interpreted as a plane Hyperdrive resource
+**name or server-minted id** in the deploy team and cell. This differs from
+standalone mode, where the same key names a provider-side database tenant
+credential entry. The plane never accepts credential material in the worker
+version: the binding carries only `vrtdb:<server-id>`, and the upstream TCP
+credential is delivered to the cell through the render-inputs channel.
+
+Manage resources with:
+
+```sh
+printf '%s
+' "$PGPASSWORD" | of hyperdrive create edge-db \
+  --origin postgres://db.internal:5432/app --user app_user --profile prod
+of hyperdrive list --profile prod
+of hyperdrive get edge-db --profile prod
+printf '%s
+' "$NEW_PGPASSWORD" | of hyperdrive credential edge-db \
+  --user app_user --profile prod
+of hyperdrive delete edge-db --profile prod
+```
+
+Passwords are read from stdin only and are never printed back. `create`
+requires an initial credential because a credential-less Hyperdrive row is
+not deployable. Creation is not idempotent: an existing resource name returns
+409 because the write-only credential cannot prove whether a resubmitted
+password was applied; use `credential` intentionally for rotation. Deploy
+resolves the resource before creating the worker or
+version, requires it to be in the same team/cell, and fails closed when no
+credential is configured. The plane applies the same checks at its write
+boundary, so direct API clients cannot bind another team's resource or a
+credential-less row. `delete` is rejected while any worker version still
+references the resource.
+
 ## Unsupported keys and error shape
 
 `hyperdrive[]` accepts `binding`, `id`, `database_tenant`,
@@ -170,6 +206,9 @@ error.
 
 ## Changelog
 
+- 2026-12-01: Control-plane deploy/resource management: team/cell-scoped
+  plane Hyperdrive resolution, write-only credential rotation, credential
+  fail-closed validation, and referenced-resource delete protection.
 - 2026-11-23: Per-process session pool (`[hyperdrive.pool]`, MIG-15 r3):
   `maxConnections` with a bounded acquire queue, checkout probe, rollback +
   `DISCARD ALL` on return, idle/lifetime reclamation, tenant-keyed reuse,

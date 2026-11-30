@@ -29,6 +29,8 @@ const flagshipPuts = []
 const publishCauses = []
 const vectorizeIndexes = new Map()
 const vectorizeOps = new Map()
+const hyperdrives = new Map()
+const hyperdriveCredentialPuts = []
 const secretsStoreRows = new Map()
 const secretsStorePuts = []
 const workflowRows = new Map()
@@ -337,6 +339,54 @@ const server = http.createServer((req, res) => {
         return json(res, 200, { deleted: true })
       }
     }
+    if (parts[3] === 'local' && parts[4] === 'hyperdrive') {
+      const hdId = parts[5] ? decodeURIComponent(parts[5]) : null
+      const publicHd = (row) => ({ ...row, credential_user: undefined, credential_password: undefined, credentialConfigured: row.credential_user != null })
+      if (!hdId && req.method === 'GET') {
+        const team = u.searchParams.get('teamId')
+        return json(res, 200, { hyperdrives: [...hyperdrives.values()].filter((x) => !team || x.team_id === team).map(publicHd) })
+      }
+      if (!hdId && req.method === 'POST') {
+        const key = `${b.teamId}:${b.name}`
+        const existing = [...hyperdrives.values()].find((x) => x.team_id === b.teamId && x.name === b.name)
+        if (existing) return json(res, 409, 'Hyperdrive already exists')
+        const row = {
+          hyperdrive_id: createHash('sha256').update(`local:${key}`).digest('hex').slice(0, 26),
+          team_id: b.teamId,
+          cluster_id: 'local',
+          name: b.name,
+          origin: b.origin,
+          caching: b.caching ?? true,
+          credential_user: b.credentials?.user ?? null,
+          credential_password: b.credentials?.password ?? null,
+        }
+        hyperdrives.set(row.hyperdrive_id, row)
+        return json(res, 201, { hyperdrive: publicHd(row) })
+      }
+      const row = hyperdrives.get(hdId)
+      if (!row) return json(res, 404, 'Hyperdrive not found')
+      if (!parts[6] && req.method === 'GET') return json(res, 200, { hyperdrive: publicHd(row) })
+      if (!parts[6] && req.method === 'DELETE') {
+        const resourceId = `vrtdb:${hdId}`
+        const referenced = [...workers.values()].some((w) => w.versions.some((v) => (v.bindings ?? []).some((binding) => binding.type === 'HYPERDRIVE' && binding.resourceId === resourceId)))
+        if (referenced) return json(res, 409, 'Hyperdrive is referenced by a version')
+        hyperdrives.delete(hdId)
+        return json(res, 200, { deleted: true })
+      }
+      if (parts[6] === 'credential' && req.method === 'PUT') {
+        row.credential_user = b.user
+        row.credential_password = b.password
+        hyperdriveCredentialPuts.push({ id: hdId, user: b.user, password: b.password })
+        return json(res, 200, { credentialConfigured: true })
+      }
+      if (parts[6] === 'binding' && req.method === 'GET') {
+        return json(res, 200, {
+          binding: { type: 'HYPERDRIVE', resourceId: `vrtdb:${hdId}` },
+          credentialConfigured: row.credential_user != null,
+          credentialNote: 'connection credentials are write-only in the plane and delivered only to the cell provider',
+        })
+      }
+    }
     if (parts[3] === 'local' && parts[4] === 'ops' && req.method === 'GET') {
       const opId = decodeURIComponent(parts[5] ?? '')
       const op = kvOps.get(opId) ?? r2Ops.get(opId) ?? d1Ops.get(opId) ?? queueOps.get(opId) ?? vectorizeOps.get(opId) ?? workflowOps.get(opId)
@@ -604,7 +654,7 @@ try {
   writeFileSync(join(tmp, 'migrations.json'), JSON.stringify([{ name: '002_json', sql: 'insert into t values (1)' }]))
   mkdirSync(join(tmp, 'qc'))
   writeFileSync(join(tmp, 'qc', 'main.js'), 'export default { async fetch() { return new Response("ok") }, async queue() {} }\n')
-  writeFileSync(join(tmp, 'qc', 'vrt.toml'), 'name="qc-worker"\nmainModule="main.js"\ncompatibilityDate="2024-09-25"\n\n[[queueConsumers]]\nqueue="cli-queue"\ndeadLetterQueue="cli-dlq"\nmaxBatchSize=5\nmaxBatchTimeoutMs=1000\nmaxRetries=2\nretryDelaySeconds=3\nmaxConcurrency=4\n\n[bindings]\nversionMetadata="CF_VERSION_METADATA"\nworkerLoaders=["LOADER"]\nunsafeEvals=["UNSAFE"]\nimages=["IMAGES"]\nbrowser=["BROWSER"]\n\n[bindings.analyticsEngine]\nAE="weather"\n\n[bindings.ratelimit]\nRL={namespaceId="1001",limit=1500,period=60}\n\n[bindings.sendEmail]\nEMAIL={allowedSenderAddresses=["ops@example.com"],allowedDestinationAddresses=["a@example.com","b@example.com"]}\nPIN={destinationAddress="test@example.com"}\n\n[bindings.flagship]\nFLAGS="checkout"\n\n[bindings.vectorize]\nVECTORIZE={index_name="docs-index",dimensions=3,metric="cosine"}\n\n[bindings.secretsStore]\nSECRET={storeId="default",secretName="api-key"}\n\n[observability]\nenabled=true\nlogsEnabled=true\nheadSamplingRatePpm=250000\ninvocationLogs=false\n\n[[tailConsumers]]\nservice="tail-target"\n\n[[streamingTailConsumers]]\nservice="stream-target"\n\n[quotas]\ncpuMs=100\nmemoryMb=128\nsubrequests=50\noutboundConnections=8\n\n[bindings.service]\nSVC="tail-target"\nRPC={service="stream-target",entrypoint="Api",props={z=1,region="test"}}\n')
+  writeFileSync(join(tmp, 'qc', 'vrt.toml'), 'name="qc-worker"\nmainModule="main.js"\ncompatibilityDate="2024-09-25"\n\n[[queueConsumers]]\nqueue="cli-queue"\ndeadLetterQueue="cli-dlq"\nmaxBatchSize=5\nmaxBatchTimeoutMs=1000\nmaxRetries=2\nretryDelaySeconds=3\nmaxConcurrency=4\n\n[bindings]\nversionMetadata="CF_VERSION_METADATA"\nworkerLoaders=["LOADER"]\nunsafeEvals=["UNSAFE"]\nimages=["IMAGES"]\nbrowser=["BROWSER"]\n\n[bindings.analyticsEngine]\nAE="weather"\n\n[bindings.ratelimit]\nRL={namespaceId="1001",limit=1500,period=60}\n\n[bindings.sendEmail]\nEMAIL={allowedSenderAddresses=["ops@example.com"],allowedDestinationAddresses=["a@example.com","b@example.com"]}\nPIN={destinationAddress="test@example.com"}\n\n[bindings.flagship]\nFLAGS="checkout"\n\n[bindings.vectorize]\nVECTORIZE={index_name="docs-index",dimensions=3,metric="cosine"}\n\n[bindings.hyperdrive]\nDB="edge-db"\n\n[bindings.secretsStore]\nSECRET={storeId="default",secretName="api-key"}\n\n[observability]\nenabled=true\nlogsEnabled=true\nheadSamplingRatePpm=250000\ninvocationLogs=false\n\n[[tailConsumers]]\nservice="tail-target"\n\n[[streamingTailConsumers]]\nservice="stream-target"\n\n[quotas]\ncpuMs=100\nmemoryMb=128\nsubrequests=50\noutboundConnections=8\n\n[bindings.service]\nSVC="tail-target"\nRPC={service="stream-target",entrypoint="Api",props={z=1,region="test"}}\n')
   writeFileSync(join(tmp, 'qc', 'flagship.json'), JSON.stringify({
     checkout: {
       flags: {
@@ -897,6 +947,29 @@ try {
   assert.match(await runErr(['vectorize', 'create', 'Bad', '--dimensions', '3', '--metric', 'cosine', '--profile', 'e2e']), /lowercase kebab-case/)
   assert.match(await runErr(['vectorize', 'create', 'bad-metric', '--dimensions', '3', '--metric', 'l2', '--profile', 'e2e']), /--metric must be/)
 
+  const createdHyperdrive = JSON.parse(await run(['hyperdrive', 'create', 'edge-db', '--origin', 'postgres://db.internal:5432/app', '--user', 'app_user', '--profile', 'e2e'], 'hd-secret\n')).hyperdrive
+  assert.equal(createdHyperdrive.name, 'edge-db')
+  assert.equal(createdHyperdrive.credentialConfigured, true)
+  assert.equal(JSON.stringify(createdHyperdrive).includes('hd-secret'), false)
+  assert.equal(JSON.parse(await run(['hyperdrive', 'list', '--profile', 'e2e'])).hyperdrives.length, 1)
+  assert.equal(JSON.parse(await run(['hyperdrive', 'get', 'edge-db', '--profile', 'e2e'])).hyperdrive.hyperdrive_id, createdHyperdrive.hyperdrive_id)
+  const rotatedCredential = JSON.parse(await run(['hyperdrive', 'credential', 'edge-db', '--user', 'app_user2', '--profile', 'e2e'], 'hd-secret-2\n'))
+  assert.equal(rotatedCredential.credentialConfigured, true)
+  assert.equal(JSON.stringify(rotatedCredential).includes('hd-secret-2'), false)
+  assert.equal(hyperdriveCredentialPuts.at(-1).user, 'app_user2')
+  JSON.parse(await run(['hyperdrive', 'create', 'scratch-db', '--origin', 'postgres://db.internal:5432/scratch', '--user', 'scratch_user', '--profile', 'e2e'], 'scratch-pass\n'))
+  assert.equal(JSON.parse(await run(['hyperdrive', 'delete', 'scratch-db', '--profile', 'e2e'])).deleted, true)
+  const noCredentialResponse = await fetch(`http://127.0.0.1:${port}/api/v1/cells/local/hyperdrive`, {
+    method: 'POST',
+    headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' },
+    body: JSON.stringify({ teamId: 'e2e', name: 'no-credential-db', origin: 'postgres://db.internal:5432/app' }),
+  })
+  assert.equal(noCredentialResponse.status, 201)
+  assert.match(await runErr(['hyperdrive', 'create', 'edge-db', '--origin', 'postgres://db.internal:5432/app', '--user', 'app_user', '--profile', 'e2e'], 'another-pass'), /Hyperdrive already exists/)
+  assert.match(await runErr(['hyperdrive', 'create', 'query-db', '--origin', 'postgres://db.internal:5432/app?sslmode=require', '--user', 'app_user', '--profile', 'e2e'], 'x'), /without query or fragment/)
+  assert.match(await runErr(['hyperdrive', 'create', 'edge-db', '--origin', 'postgres://user:pw@db.internal/app', '--user', 'app_user', '--profile', 'e2e'], 'x'), /must not embed credentials/)
+  assert.match(await runErr(['hyperdrive', 'create', 'Bad', '--origin', 'postgres://db.internal/app', '--user', 'app_user', '--profile', 'e2e'], 'x'), /plane id shape/)
+
   await run(['deploy', '--profile', 'e2e', join(tmp, 'tail-target')])
   await run(['deploy', '--profile', 'e2e', join(tmp, 'stream-target')])
   const storePut = JSON.parse(await run(['secrets-store', 'put', 'default', 'api-key', '--profile', 'e2e'], 'store-secret\n'))
@@ -998,6 +1071,7 @@ try {
   assert.deepEqual(qcBody.bindings, [
     { name: 'AE', type: 'ANALYTICS_ENGINE', resourceId: 'weather' },
     { name: 'BROWSER', type: 'BROWSER', resourceId: 'browser' },
+    { name: 'DB', type: 'HYPERDRIVE', resourceId: `vrtdb:${createdHyperdrive.hyperdrive_id}`, permissionRead: true, permissionWrite: true },
     { name: 'EMAIL', type: 'SEND_EMAIL', resourceId: 'EMAIL', allowedDestinationAddresses: ['a@example.com', 'b@example.com'], allowedSenderAddresses: ['ops@example.com'] },
     { name: 'FLAGS', type: 'FLAGSHIP', resourceId: 'checkout' },
     { name: 'IMAGES', type: 'IMAGES', resourceId: 'images' },
@@ -1011,6 +1085,7 @@ try {
     { name: 'VECTORIZE', type: 'VECTORIZE', resourceId: createdIndex.index_id, indexName: 'docs-index', dimensions: 3, metric: 'cosine' },
   ])
   assert.match(await runErr(['vectorize', 'delete', 'docs-index', '--profile', 'e2e']), /referenced by a version/)
+  assert.match(await runErr(['hyperdrive', 'delete', 'edge-db', '--profile', 'e2e']), /referenced by a version/)
   JSON.parse(await run(['vectorize', 'create', 'scratch-index', '--dimensions', '2', '--metric', 'euclidean', '--profile', 'e2e']))
   assert.equal(JSON.parse(await run(['vectorize', 'delete', 'scratch-index', '--profile', 'e2e'])).purged, true)
   assert.match(await runErr(['secrets-store', 'delete', 'default', 'api-key', '--profile', 'e2e']), /referenced by a version/)
@@ -1038,6 +1113,11 @@ try {
   writeFileSync(join(tmp, 'qc-bad', 'vrt.toml'), 'name="qc-bad-worker"\nmainModule="main.js"\ncompatibilityDate="2024-09-25"\n\n[bindings.k2]\nSTREAM="stream"\n')
   assert.match(await runErr(['deploy', '--profile', 'e2e', join(tmp, 'qc-bad')]), /does not translate K2 streams yet/)
   assert.equal(workers.has('e2e:qc-bad-worker'), false)
+  writeFileSync(join(tmp, 'qc-bad', 'vrt.toml'), 'name="qc-bad-worker"\nmainModule="main.js"\ncompatibilityDate="2024-09-25"\n\n[bindings.hyperdrive]\nDB="no-credential-db"\n')
+  const deployBodiesBeforeNoCredential = deployBodies.length
+  assert.match(await runErr(['deploy', '--profile', 'e2e', join(tmp, 'qc-bad')]), /has no credential/)
+  assert.equal(workers.has('e2e:qc-bad-worker'), false)
+  assert.equal(deployBodies.length, deployBodiesBeforeNoCredential)
   writeFileSync(join(tmp, 'qc-bad', 'vrt.toml'), 'name="qc-bad-worker"\nmainModule="main.js"\ncompatibilityDate="2024-09-25"\n\n[bindings.ratelimit]\nRL={namespaceId="1001",limit=1500,period=30}\n')
   assert.match(await runErr(['deploy', '--profile', 'e2e', join(tmp, 'qc-bad')]), /period must be 10 or 60/)
   assert.equal(workers.has('e2e:qc-bad-worker'), false)
