@@ -141,6 +141,17 @@ of queues send <name|queue-id> [body] [--file <f|->] [--content-type text|json|b
 of queues stats <name|queue-id>
 ```
 
+Control-plane queue ids are random per incarnation. Creating an existing
+name is idempotent while the row exists; after a completed delete, creating
+the same name mints a fresh id rather than reopening tombstoned storage.
+`delete` is rejected while any worker version references the queue as a
+producer binding, consumer target, or dead-letter queue. For an unreferenced
+queue it submits a kind-scoped vrt-sql `DROP` op and waits up to `--wait-ms`
+(default 10000, maximum 30000) for the terminal result. A timeout means the
+outcome is unknown, not failure; repeating `of queues delete` is the recovery
+path because the plane reuses the pending op. New producer/consumer/DLQ
+references are rejected while purge is pending.
+
 A positional queue is resolved as a unique team-scoped name or id. `send` is
 an asynchronous `QUEUE_SEND` cell op; the CLI waits up to `--wait-ms` (default
 10000, maximum 30000) and prints only the terminal result. The plane currently

@@ -33,6 +33,8 @@ const hyperdrives = new Map()
 const k2Streams = new Map()
 const k2Ops = new Map()
 let k2StreamCreates = 0
+let d1Creates = 0
+let queueCreates = 0
 const hyperdriveCredentialPuts = []
 const secretsStoreRows = new Map()
 const secretsStorePuts = []
@@ -161,8 +163,14 @@ const server = http.createServer((req, res) => {
         return json(res, 200, { queues: [...queues.values()].filter((x) => !team || x.team_id === team).map((x) => ({ queue_id: x.queue_id, name: x.name, team_id: x.team_id, delivery_delay_seconds: x.delivery_delay_seconds })) })
       }
       if (!queueId && req.method === 'POST') {
-        const prefix = String.fromCharCode(99 + queues.size)
-        const queue = { queue_id: prefix.repeat(26), name: b.name, team_id: b.teamId, delivery_delay_seconds: b.deliveryDelaySeconds ?? null }
+        const existing = [...queues.values()].find((x) => x.team_id === b.teamId && x.name === b.name)
+        if (existing) return json(res, 200, { queue: existing })
+        const queue = {
+          queue_id: createHash('sha256').update(`queue:${b.teamId}:${b.name}:${++queueCreates}`).digest('hex').slice(0, 26),
+          name: b.name,
+          team_id: b.teamId,
+          delivery_delay_seconds: b.deliveryDelaySeconds ?? null,
+        }
         queues.set(queue.queue_id, queue)
         return json(res, 201, { queue })
       }
@@ -190,8 +198,15 @@ const server = http.createServer((req, res) => {
         return json(res, 200, { queueId, deliveryDelaySeconds: queue.delivery_delay_seconds, consumers: 0, producers: 0, backlog: 1, backlogBytes: 4, visible: 1, inFlight: 0, delayed: 0, oldestMessageAgeMs: 10, deadLetterDepth: 0, delivered: null, sampledAt: null })
       }
       if (!parts[6] && req.method === 'DELETE') {
+        const referenced = [...workers.values()].some((w) => w.versions.some((v) =>
+          (v.bindings ?? []).some((binding) => binding.type === 'QUEUE' && binding.resourceId === queueId) ||
+          (v.queueConsumers ?? []).some((consumer) => consumer.queueId === queueId || consumer.deadLetterQueueId === queueId)
+        ))
+        if (referenced) return json(res, 409, 'Queue is referenced by a version')
+        const opId = `queue-drop-${queueId}`
+        queueOps.set(opId, { id: opId, kind: 'DROP', status: 'DONE', result: { success: true, dropped: true }, error: null })
         queues.delete(queueId)
-        return json(res, 200, { deleted: true })
+        return json(res, 202, { opId, seq: 1, channel: 'cell', status: 'PURGE_PENDING' })
       }
     }
     if (parts[3] === 'local' && parts[4] === 'd1' && parts[5] === 'databases') {
@@ -201,7 +216,13 @@ const server = http.createServer((req, res) => {
         return json(res, 200, { databases: [...databases.values()].filter((x) => !team || x.team_id === team).map((x) => ({ database_id: x.database_id, name: x.name, team_id: x.team_id })) })
       }
       if (!dbId && req.method === 'POST') {
-        const database = { database_id: 'bbbbbbbbbbbbbbbbbbbbbbbbbb', name: b.name, team_id: b.teamId }
+        const existing = [...databases.values()].find((x) => x.team_id === b.teamId && x.name === b.name)
+        if (existing) return json(res, 200, { database: existing })
+        const database = {
+          database_id: createHash('sha256').update(`d1:${b.teamId}:${b.name}:${++d1Creates}`).digest('hex').slice(0, 26),
+          name: b.name,
+          team_id: b.teamId,
+        }
         databases.set(database.database_id, database)
         return json(res, 201, { database })
       }
@@ -256,8 +277,12 @@ const server = http.createServer((req, res) => {
         })
       }
       if (!action && req.method === 'DELETE') {
+        const referenced = [...workers.values()].some((w) => w.versions.some((v) => (v.bindings ?? []).some((binding) => binding.type === 'D1' && binding.resourceId === dbId)))
+        if (referenced) return json(res, 409, 'D1 database is referenced by a version')
+        const opId = `d1-drop-${dbId}`
+        d1Ops.set(opId, { id: opId, kind: 'DROP', status: 'DONE', result: { success: true, dropped: true }, error: null })
         databases.delete(dbId)
-        return json(res, 200, { deleted: true })
+        return json(res, 202, { opId, seq: 1, channel: 'cell', status: 'PURGE_PENDING' })
       }
     }
     if (parts[3] === 'local' && parts[4] === 'r2' && parts[5] === 'buckets') {
@@ -600,6 +625,7 @@ const server = http.createServer((req, res) => {
           bundleSha256: 'e2e-digest',
           status: 'ACTIVE',
           bindings: b.bindings ?? [],
+          queueConsumers: b.queueConsumers ?? [],
           tag: b.tag ?? '',
           jsonVars: Object.keys(jsonVars).length > 0 ? jsonVars : null,
           cache: null,
@@ -1043,7 +1069,7 @@ new_classes=["KvCounter"]
   assert.match(await runErr(['d1', 'migrations', 'apply', 'cli-db', '--profile', 'e2e'], '[{"name":"x","sql":"select 1"},{"name":"x","sql":"select 2"}]'), /duplicate d1 migration name/)
   assert.match(await runErr(['d1', 'query', 'cli-db', 'extra', '--sql', 'select 1', '--profile', 'e2e']), /usage: of d1 query\|migrations apply\|promote\|promotions\|stats/)
   assert.equal(d1Ops.size, d1OpsBeforeValidation)
-  assert.equal(JSON.parse(await run(['d1', 'delete', 'cli-db', '--profile', 'e2e'])).deleted, true)
+  assert.deepEqual(JSON.parse(await run(['d1', 'delete', 'cli-db', '--profile', 'e2e'])), { success: true, dropped: true })
 
   const createdQueue = JSON.parse(await run(['queues', 'create', 'cli-queue', '--profile', 'e2e'])).queue
   assert.equal(createdQueue.name, 'cli-queue')
@@ -1477,8 +1503,8 @@ deleted_classes=["OldDO"]
   assert.equal(JSON.parse(await run(['delete', '--profile', 'e2e', '--worker', 'qc-worker'])).deleted, true)
   assert.equal(JSON.parse(await run(['delete', '--profile', 'e2e', '--worker', 'tail-target'])).deleted, true)
   assert.equal(JSON.parse(await run(['delete', '--profile', 'e2e', '--worker', 'stream-target'])).deleted, true)
-  assert.equal(JSON.parse(await run(['queues', 'delete', 'cli-queue', '--profile', 'e2e'])).deleted, true)
-  assert.equal(JSON.parse(await run(['queues', 'delete', 'cli-dlq', '--profile', 'e2e'])).deleted, true)
+  assert.deepEqual(JSON.parse(await run(['queues', 'delete', 'cli-queue', '--profile', 'e2e'])), { success: true, dropped: true })
+  assert.deepEqual(JSON.parse(await run(['queues', 'delete', 'cli-dlq', '--profile', 'e2e'])), { success: true, dropped: true })
 
   const missing = await runErr(['deploy', '--profile', 'e2e', join(tmp, 'missing')])
   assert.match(missing, /secret binding 'API_KEY' has no control-plane value/)
