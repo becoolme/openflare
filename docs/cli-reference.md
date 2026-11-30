@@ -219,6 +219,17 @@ URL, passwords are read only from stdin, and delete is rejected while a
 version references the resource. See
 [Hyperdrive](bindings/hyperdrive.md#control-plane-deploy-and-resource-management).
 
+Control-plane PG deploys resolve the wrangler `id` as a plane PG tenant
+resource name or server-minted id in the deploy team/cell. The tenant must
+have a credential configured; deploy fails before worker/version creation
+otherwise. `of pg list|create|get|update|credential|delete` manages those rows.
+Tokens are read only from stdin and never printed back, `update` intentionally
+changes endpoint/tenant slug/read-only fencing and increments the provider
+credential version, delete is rejected
+while a version references the tenant, and deletion is catalog-only because
+PG endpoints are external/platform infrastructure rather than cell-local
+storage. See [PG](bindings/pg.md#control-plane-deploy-and-resource-management).
+
 Control-plane K2 deploys resolve `stream` as a display-name-only reference
 to a stream row in the deploy team/cell. The version carries the row's
 server-minted 32-hex id; missing streams fail before worker/version creation.
