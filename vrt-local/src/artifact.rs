@@ -667,6 +667,10 @@ fn build_artifact_bytes(
     if manifest_bytes.len() > MAX_MANIFEST_BYTES {
         return Err(artifact_error("manifest exceeds the 1 MiB format limit"));
     }
+    // Producer environment mistakes (for example an invalid release-tag
+    // override) must fail the build rather than emit an artifact the trusted
+    // verifier will reject later.
+    verify_manifest_semantics(&manifest)?;
     Ok(BuiltArtifact {
         manifest,
         manifest_bytes,
@@ -1418,6 +1422,17 @@ fn validate_deployment_schema(manifest: &ArtifactManifest) -> Result<(), String>
     Ok(())
 }
 
+fn valid_producer_version(value: &str) -> bool {
+    !value.is_empty() && value.len() <= 64 && value.bytes().all(|b| (0x21..=0x7e).contains(&b))
+}
+
+fn valid_producer_revision(value: &str) -> bool {
+    // Revisions are provenance metadata, not a runtime value. Keep them
+    // bounded and printable without prescribing one VCS or release-stamping
+    // format (40/64-character hex, `unknown`, or a future describe string).
+    !value.is_empty() && value.len() <= 128 && value.bytes().all(|b| (0x21..=0x7e).contains(&b))
+}
+
 fn verify_manifest_semantics(manifest: &ArtifactManifest) -> Result<(), String> {
     if manifest.format != ARTIFACT_FORMAT {
         return Err(artifact_error("format is not openflare-artifact"));
@@ -1426,9 +1441,9 @@ fn verify_manifest_semantics(manifest: &ArtifactManifest) -> Result<(), String> 
         return Err(artifact_error("unsupported artifact schemaVersion"));
     }
     if manifest.producer.tool != "of"
-        || manifest.producer.version.is_empty()
-        || manifest.producer.crate_version.is_empty()
-        || manifest.producer.revision.is_empty()
+        || !valid_producer_version(&manifest.producer.version)
+        || !valid_producer_version(&manifest.producer.crate_version)
+        || !valid_producer_revision(&manifest.producer.revision)
     {
         return Err(artifact_error("producer identity is invalid"));
     }

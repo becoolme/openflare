@@ -69,6 +69,7 @@ USAGE:
   of build [--env <name>] [--var K:V]… [--tag <t>] [--config-sandbox node|worker] <worker_dir>
   of build --format openflare-artifact --output <dir> [--env <name>] [--var K:V]… [--tag <t>]
            [--name <n>] [--config-sandbox node|worker] <worker_dir>
+  of artifact verify [--json] <artifact-dir>
   of promote --root <dir> [--worker <name|workerId>] <version_id>
   of logs --root <dir> <worker> [--follow] [--since <dur>] [--level <lvl>] [--json]
   of logs [--profile <p>] --worker <name> [--limit <n>]   (control plane)
@@ -269,6 +270,7 @@ async fn run(args: Vec<String>) -> Result<(), String> {
         "delete" => cmd_delete_plane(&args[1..]).await,
         "check" => cmd_check(&args[1..]),
         "build" => cmd_build(&args[1..]),
+        "artifact" => cmd_artifact(&args[1..]),
         "logs" => cmd_logs(&args[1..]).await,
         "doctor" => cmd_doctor(&args[1..]),
         "rollback" => {
@@ -1387,6 +1389,180 @@ fn cmd_build_openflare_artifact(args: &[String]) -> Result<(), String> {
         "{}",
         serde_json::to_string_pretty(&report).unwrap_or_default()
     );
+    Ok(())
+}
+
+fn count_logical_binding_entries(bindings: &serde_json::Value) -> usize {
+    let mut count = 0;
+    for key in [
+        "kv",
+        "r2",
+        "d1",
+        "queue",
+        "sendEmail",
+        "ratelimit",
+        "service",
+        "analyticsEngine",
+    ] {
+        if let Some(map) = bindings.get(key).and_then(|value| value.as_object()) {
+            count += map.len();
+        }
+    }
+    for key in ["workerLoaders", "unsafeEvals", "images", "browser"] {
+        if let Some(rows) = bindings.get(key).and_then(|v| v.as_array()) {
+            count += rows.len();
+        }
+    }
+    count
+}
+
+fn artifact_verify_json(manifest: &vrt_local::artifact::ArtifactManifest) -> serde_json::Value {
+    let assets = manifest.assets.as_ref().map(|assets| {
+        serde_json::json!({
+            "manifestSha256": assets.manifest.sha256,
+            "manifestSize": assets.manifest.size,
+            "fileCount": assets.manifest.files,
+            "objectCount": assets.objects.len(),
+            "objectBytes": assets.objects.iter().map(|object| object.size).sum::<u64>(),
+        })
+    });
+    serde_json::json!({
+        "ok": true,
+        "format": manifest.format,
+        "schemaVersion": manifest.schema_version,
+        "artifactDigest": manifest.integrity.artifact,
+        "worker": {
+            "name": manifest.worker.name,
+            "tag": manifest.worker.tag,
+        },
+        "producer": {
+            "tool": manifest.producer.tool,
+            "version": manifest.producer.version,
+            "crateVersion": manifest.producer.crate_version,
+            "revision": manifest.producer.revision,
+        },
+        "compatibility": {
+            "date": manifest.compatibility.date,
+            "flags": manifest.compatibility.flags,
+        },
+        "mainModule": manifest.main_module,
+        "bundle": {
+            "digest": manifest.bundle.digest,
+            "sha256": manifest.bundle.sha256,
+            "size": manifest.bundle.size,
+        },
+        "modules": {
+            "moduleCount": manifest.modules.len(),
+            "moduleBytes": manifest.modules.iter().map(|module| module.size).sum::<u64>(),
+        },
+        "deployment": {
+            "varCount": manifest.deployment.vars.len(),
+            "secretBindingCount": manifest.deployment.secret_bindings.len(),
+            "resourceBindingCount": count_logical_binding_entries(&manifest.deployment.bindings)
+                + usize::from(manifest.assets.is_some()),
+            "cronCount": manifest.deployment.crons.len(),
+            "queueConsumerCount": manifest.deployment.queue_consumers.len(),
+            "tailConsumerCount": manifest.deployment.tail_consumers.len(),
+            "streamingTailConsumerCount": manifest.deployment.streaming_tail_consumers.len(),
+            "hasVersionMetadata": manifest.deployment.version_metadata.is_some(),
+            "assetsRouting": manifest.deployment.assets_routing,
+            "assetsRunWorkerFirstRuleCount": manifest.deployment.assets_run_worker_first.len(),
+        },
+        "assets": assets,
+    })
+}
+
+/// Verifier errors can mention attacker-controlled artifact path segments.
+/// Keep admission failures single-line and bounded without hiding whether
+/// verification failed: control characters are escaped and very long detail
+/// is truncated. No artifact content is ever included here.
+fn concise_safe_verify_error(error: &str) -> String {
+    const MAX_ERROR_BYTES: usize = 400;
+    let mut out = String::new();
+    let mut truncated = false;
+    for ch in error.chars() {
+        let piece = match ch {
+            '\n' => "\\n".to_string(),
+            '\r' => "\\r".to_string(),
+            '\t' => "\\t".to_string(),
+            c if c.is_control() => format!("\\u{{{:x}}}", c as u32),
+            c => c.to_string(),
+        };
+        if out.len() + piece.len() > MAX_ERROR_BYTES {
+            truncated = true;
+            break;
+        }
+        out.push_str(&piece);
+    }
+    if truncated {
+        out.push('…');
+    }
+    out
+}
+
+fn cmd_artifact(args: &[String]) -> Result<(), String> {
+    match args.first().map(String::as_str) {
+        Some("verify") => cmd_artifact_verify(&args[1..]),
+        _ => Err("usage: of artifact verify [--json] <artifact-dir>".into()),
+    }
+}
+
+/// Trusted-side artifact admission check. The default output is deliberately
+/// only a small key=value digest summary; `--json` adds machine-readable
+/// counts and digests but never prints the raw manifest, module source, vars,
+/// binding names, or asset paths.
+fn cmd_artifact_verify(args: &[String]) -> Result<(), String> {
+    let usage = "usage: of artifact verify [--json] <artifact-dir>";
+    let mut json = false;
+    let mut dir: Option<&str> = None;
+    let mut positional_only = false;
+    for arg in args {
+        if !positional_only && arg == "--" {
+            positional_only = true;
+            continue;
+        }
+        if !positional_only && arg == "--json" {
+            if json {
+                return Err(format!("duplicate --json; {usage}"));
+            }
+            json = true;
+            continue;
+        }
+        if !positional_only && arg.starts_with('-') {
+            return Err(format!("unknown artifact verify option; {usage}"));
+        }
+        if dir.is_some() {
+            return Err(format!("too many artifact directories; {usage}"));
+        }
+        dir = Some(arg);
+    }
+    let dir = dir.ok_or_else(|| usage.to_string())?;
+    let manifest = vrt_local::artifact::verify_openflare_artifact(Path::new(dir))
+        .map_err(|error| concise_safe_verify_error(&error))?;
+    if json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&artifact_verify_json(&manifest)).unwrap_or_default()
+        );
+    } else {
+        println!("ok=true");
+        println!("format={}", manifest.format);
+        println!("schemaVersion={}", manifest.schema_version);
+        println!("artifactDigest={}", manifest.integrity.artifact);
+        println!("worker={}", manifest.worker.name);
+        println!("bundleDigest={}", manifest.bundle.digest);
+        println!("modules={}", manifest.modules.len());
+        match &manifest.assets {
+            Some(assets) => {
+                println!("assetManifest={}", assets.manifest.sha256);
+                println!("assetObjects={}", assets.objects.len());
+            }
+            None => {
+                println!("assetManifest=none");
+                println!("assetObjects=0");
+            }
+        }
+    }
     Ok(())
 }
 
