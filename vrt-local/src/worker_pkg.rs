@@ -2356,7 +2356,7 @@ pub fn derive_index_id(tenant_id: &str, index_name: &str) -> Result<String, Loca
 /// declared files, over-cap totals, non-UTF8 text, and bad JSON all
 /// fail closed. Returns the pack doc + the esModule sources (the
 /// workflow class scan needs them).
-fn build_pack_json(
+pub(crate) fn build_pack_json(
     meta: &WorkerToml,
     files: &BTreeMap<String, Vec<u8>>,
 ) -> Result<(serde_json::Value, Vec<String>), LocalError> {

@@ -484,6 +484,28 @@ pub fn validate_hostname_input(hostname: &str) -> Result<(), String> {
     }
 }
 
+/// Validate the DNS-safe id shape shared by plane cells, teams and worker
+/// names (`cellId`/`teamId`/worker `name` all use the same zod regex).
+pub fn valid_plane_id(kind: &str, value: &str) -> Result<(), String> {
+    let ok = !value.is_empty()
+        && value.len() <= 63
+        && value
+            .bytes()
+            .next()
+            .is_some_and(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+        && !value.ends_with('-');
+    if ok {
+        Ok(())
+    } else {
+        Err(format!(
+            "{kind} '{value}' must match the plane id shape [a-z0-9][a-z0-9-]{{0,62}}"
+        ))
+    }
+}
+
 pub fn non_empty_config(value: &serde_json::Value) -> bool {
     match value {
         serde_json::Value::Null => false,
@@ -506,6 +528,42 @@ pub fn module_type_for(path: &str, explicit: Option<&str>) -> Result<&'static st
             "control-plane deploy currently supports only esModule/commonJs modules; '{path}' is {other}"
         )),
     }
+}
+
+/// Merge normalized `[vars]` with caller `--var` overrides in exactly the
+/// shape the control-plane version API accepts. Wrangler typed values come
+/// from the `jsonVars` sidecar (numbers/bools/objects stay typed); legacy
+/// entries remain strings. Non-string values are capped at the plane's
+/// 16 KiB JSON-binding ingress limit here so an artifact/deploy fails before
+/// any upload side effect.
+pub fn plane_vars_from_meta(
+    meta: &serde_json::Value,
+    overrides: &std::collections::BTreeMap<String, String>,
+) -> Result<serde_json::Map<String, serde_json::Value>, String> {
+    let mut vars = serde_json::Map::new();
+    let typed_vars = meta.get("jsonVars").and_then(|v| v.as_object());
+    if let Some(obj) = meta.get("vars").and_then(|v| v.as_object()) {
+        for (k, v) in obj {
+            let value = typed_vars
+                .and_then(|typed| typed.get(k))
+                .cloned()
+                .unwrap_or_else(|| v.clone());
+            if !value.is_string() {
+                let encoded = serde_json::to_vec(&value)
+                    .map_err(|_| format!("vars.{k} cannot be encoded as JSON"))?;
+                if encoded.len() > 16 * 1024 {
+                    return Err(format!(
+                        "vars.{k} exceeds the plane 16 KiB JSON binding limit"
+                    ));
+                }
+            }
+            vars.insert(k.clone(), value);
+        }
+    }
+    for (k, v) in overrides {
+        vars.insert(k.clone(), serde_json::Value::String(v.clone()));
+    }
+    Ok(vars)
 }
 
 fn object_entries(value: Option<&serde_json::Value>) -> Vec<(&str, &serde_json::Value)> {
@@ -670,7 +728,7 @@ fn decode_plane_asset_path(value: &str) -> Option<String> {
 /// local scan in one important way: the plane validates the
 /// `decodeURIComponent` form, so a literal filename such as `%2e%2e` must be
 /// rejected before upload rather than after all objects are written.
-fn valid_plane_asset_path(value: &str) -> bool {
+pub(crate) fn valid_plane_asset_path(value: &str) -> bool {
     if value.is_empty() || value.encode_utf16().count() > 2048 || !value.starts_with('/') {
         return false;
     }
@@ -924,6 +982,47 @@ pub fn plane_version_metadata(bindings: &serde_json::Value) -> Result<Option<Str
     }
 }
 
+/// Binding families the current control-plane CLI/git-runner translation
+/// layer cannot resolve. They are valid standalone/runtime configuration,
+/// but accepting them for a plane deployment would silently drop behavior.
+pub fn reject_untranslated_plane_bindings(bindings: &serde_json::Value) -> Result<(), String> {
+    for (key, label) in [
+        ("k2", "K2 streams"),
+        ("secretsStore", "secrets-store bindings"),
+        ("pg", "PostgreSQL bindings"),
+        ("hyperdrive", "Hyperdrive bindings"),
+        ("assets", "asset bindings"),
+        ("vectorize", "Vectorize bindings"),
+        ("flagship", "Flagship bindings"),
+    ] {
+        if bindings.get(key).is_some_and(non_empty_config) {
+            return Err(format!(
+                "control-plane deploy does not translate {label} yet; refusing to drop them silently"
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Top-level normalized config the current control-plane deploy path cannot
+/// translate. Kept as one helper so direct deploys and artifact builds make
+/// the same honest boundary instead of drifting apart.
+pub fn reject_untranslated_plane_meta(meta: &serde_json::Value) -> Result<(), String> {
+    for (field, label) in [
+        ("hostnames", "custom hostnames"),
+        ("durableObjectBindings", "durable object bindings"),
+        ("durableObjectMigrations", "durable object migrations"),
+        ("workflows", "workflows"),
+    ] {
+        if meta.get(field).is_some_and(non_empty_config) {
+            return Err(format!(
+                "control-plane deploy does not translate {label} yet; refusing to drop them silently"
+            ));
+        }
+    }
+    reject_untranslated_plane_bindings(meta.get("bindings").unwrap_or(&serde_json::Value::Null))
+}
+
 /// Translate the user-facing resource names in `[bindings]` into the
 /// plane's server-minted ids. KV/D1/queue accepts either the display name
 /// or the id (ids win), while R2's wire resource id is the bucket name.
@@ -959,21 +1058,7 @@ pub async fn translate_plane_bindings(
         }
         _ => return Err("[bindings].analyticsEngine must be a binding-to-dataset object".into()),
     };
-    for (key, label) in [
-        ("k2", "K2 streams"),
-        ("secretsStore", "secrets-store bindings"),
-        ("pg", "PostgreSQL bindings"),
-        ("hyperdrive", "Hyperdrive bindings"),
-        ("assets", "asset bindings"),
-        ("vectorize", "Vectorize bindings"),
-        ("flagship", "Flagship bindings"),
-    ] {
-        if bindings.get(key).is_some_and(non_empty_config) {
-            return Err(format!(
-                "control-plane deploy does not translate {label} yet; refusing to drop them silently"
-            ));
-        }
-    }
+    reject_untranslated_plane_bindings(bindings)?;
 
     let kv_list = if kv_cfg.is_empty() {
         None
@@ -1325,7 +1410,7 @@ pub async fn translate_plane_bindings(
     Ok(out)
 }
 
-fn valid_plane_worker_name(name: &str) -> bool {
+pub fn valid_plane_worker_name(name: &str) -> bool {
     !name.is_empty()
         && name.len() <= 63
         && name
