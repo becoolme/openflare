@@ -506,6 +506,28 @@ fn resealed_valid_manifest_passes_and_resealed_unsupported_metadata_fails_semant
 }
 
 #[test]
+fn resealed_invalid_producer_identity_fails_before_output_summary() {
+    let tmp = tempfile::tempdir().unwrap();
+    let worker = tmp.path().join("worker");
+    write_native_worker(&worker);
+    let out = tmp.path().join("artifact");
+    build(&worker, &out);
+    let invalid = tmp.path().join("invalid-producer");
+    copy_dir(&out, &invalid);
+    let mut manifest: ArtifactManifest =
+        serde_json::from_slice(&fs::read(invalid.join("manifest.json")).unwrap()).unwrap();
+    manifest.producer.revision = "x".repeat(2048);
+    reseal_manifest(&invalid, &mut manifest);
+    let err = verify_openflare_artifact(&invalid).unwrap_err();
+    assert!(err.contains("producer identity"), "{err}");
+
+    let output = cli(&["artifact", "verify", "--json", invalid.to_str().unwrap()]);
+    assert!(!output.status.success());
+    assert!(output.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("producer identity"));
+}
+
+#[test]
 fn wrangler_default_bundling_produces_one_canonical_bundle_when_bundler_is_available() {
     let tmp = tempfile::tempdir().unwrap();
     let repo = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
@@ -602,4 +624,240 @@ fn cli_build_writes_openflare_artifact() {
     assert_eq!(report["format"], ARTIFACT_FORMAT);
     assert!(report["artifactDigest"].as_str().unwrap().len() == 64);
     verify_openflare_artifact(&out).unwrap();
+}
+
+#[test]
+fn cli_artifact_verify_valid_artifact_prints_concise_safe_summary() {
+    let tmp = tempfile::tempdir().unwrap();
+    let worker = tmp.path().join("worker");
+    write_native_worker(&worker);
+    let out = tmp.path().join("artifact");
+    let report = build(&worker, &out);
+
+    let output = cli(&["artifact", "verify", out.to_str().unwrap()]);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(output.stderr.is_empty());
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("ok=true\n"));
+    assert!(stdout.contains("format=openflare-artifact\n"));
+    assert!(stdout.contains("schemaVersion=1\n"));
+    assert!(stdout.contains(&format!("artifactDigest={}\n", report.artifact_digest)));
+    assert!(stdout.contains(&format!("bundleDigest={}\n", report.bundle_digest)));
+    assert!(stdout.contains("worker=artifact-test\n"));
+    assert!(stdout.contains("modules=1\n"));
+    assert!(stdout.contains("assetManifest=none\n"));
+    assert_eq!(stdout.lines().count(), 9, "{stdout}");
+    assert!(!stdout.contains("GREETING"));
+    assert!(!stdout.contains("hello"));
+    assert!(!stdout.contains("local-secret-ref"));
+}
+
+#[test]
+fn cli_artifact_verify_json_is_parseable_digest_summary() {
+    let tmp = tempfile::tempdir().unwrap();
+    let worker = tmp.path().join("worker");
+    write_native_worker(&worker);
+    let out = tmp.path().join("artifact");
+    let report = build(&worker, &out);
+
+    let output = cli(&["artifact", "verify", "--json", out.to_str().unwrap()]);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let json: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(json["ok"], true);
+    assert_eq!(json["format"], ARTIFACT_FORMAT);
+    assert_eq!(json["schemaVersion"], 1);
+    assert_eq!(json["artifactDigest"], report.artifact_digest);
+    assert_eq!(json["bundle"]["digest"], report.bundle_digest);
+    assert_eq!(json["worker"]["name"], "artifact-test");
+    assert_eq!(json["modules"]["moduleCount"], 1);
+    assert_eq!(json["deployment"]["varCount"], 1);
+    assert_eq!(json["deployment"]["secretBindingCount"], 1);
+    assert_eq!(json["deployment"]["resourceBindingCount"], 0);
+    assert_eq!(json["assets"], Value::Null);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(!stdout.contains("hello"));
+    assert!(!stdout.contains("GREETING"));
+    assert!(!stdout.contains("local-secret-ref"));
+}
+
+#[test]
+fn cli_artifact_verify_json_summarizes_assets_without_paths_or_binding_names() {
+    let tmp = tempfile::tempdir().unwrap();
+    let worker = tmp.path().join("worker");
+    fs::create_dir_all(worker.join("public/img")).unwrap();
+    fs::write(
+        worker.join("vrt.toml"),
+        r#"name = "assets-artifact"
+mainModule = "index.js"
+compatibilityDate = "2026-01-01"
+
+[assets]
+dir = "public"
+binding = "SITE"
+assetsFirst = true
+runWorkerFirst = ["/api/*"]
+"#,
+    )
+    .unwrap();
+    fs::write(
+        worker.join("index.js"),
+        "export default {}
+",
+    )
+    .unwrap();
+    fs::write(
+        worker.join("public/index.html"),
+        "<h1>hi</h1>
+",
+    )
+    .unwrap();
+    fs::write(worker.join("public/a.txt"), b"same").unwrap();
+    fs::write(worker.join("public/img/b.txt"), b"same").unwrap();
+    let out = tmp.path().join("artifact");
+    build(&worker, &out);
+
+    let output = cli(&["artifact", "verify", out.to_str().unwrap(), "--json"]);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let json: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(json["deployment"]["resourceBindingCount"], 1);
+    assert_eq!(json["deployment"]["assetsRouting"], "ASSETS_FIRST");
+    assert_eq!(json["deployment"]["assetsRunWorkerFirstRuleCount"], 1);
+    assert_eq!(json["assets"]["fileCount"], 3);
+    assert_eq!(json["assets"]["objectCount"], 2);
+    assert_eq!(json["assets"]["objectBytes"], 16);
+    assert!(json["assets"]["manifestSha256"].as_str().unwrap().len() == 64);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(!stdout.contains("SITE"));
+    assert!(!stdout.contains("index.html"));
+    assert!(!stdout.contains("/api/*"));
+}
+
+#[test]
+fn cli_artifact_verify_rejects_tampered_digest() {
+    let tmp = tempfile::tempdir().unwrap();
+    let worker = tmp.path().join("worker");
+    write_native_worker(&worker);
+    let out = tmp.path().join("artifact");
+    let report = build(&worker, &out);
+
+    let manifest_path = out.join("manifest.json");
+    let raw = fs::read_to_string(&manifest_path).unwrap();
+    let mut replacement = report.artifact_digest.clone();
+    let first = if replacement.starts_with('0') {
+        '1'
+    } else {
+        '0'
+    };
+    replacement.replace_range(..1, &first.to_string());
+    fs::write(
+        &manifest_path,
+        raw.replace(&report.artifact_digest, &replacement),
+    )
+    .unwrap();
+
+    let output = cli(&["artifact", "verify", out.to_str().unwrap()]);
+    assert!(!output.status.success());
+    assert!(output.stdout.is_empty());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("artifact digest mismatch"), "{stderr}");
+    assert_eq!(stderr.lines().count(), 1, "{stderr}");
+    assert!(!stderr.contains("hello"));
+    assert!(!stderr.contains("local-secret-ref"));
+}
+
+#[test]
+fn cli_artifact_verify_rejects_extra_symlinked_and_missing_files() {
+    let tmp = tempfile::tempdir().unwrap();
+    let worker = tmp.path().join("worker");
+    write_native_worker(&worker);
+    let good = tmp.path().join("good");
+    let report = build(&worker, &good);
+
+    let extra = tmp.path().join("extra");
+    copy_dir(&good, &extra);
+    fs::write(extra.join("unexpected"), b"x").unwrap();
+    let output = cli(&["artifact", "verify", extra.to_str().unwrap()]);
+    assert!(!output.status.success());
+    assert!(output.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("artifact"));
+
+    let linked = tmp.path().join("linked");
+    copy_dir(&good, &linked);
+    let bundle = linked.join(format!("bundle/{}", report.bundle_digest));
+    fs::remove_file(&bundle).unwrap();
+    std::os::unix::fs::symlink(
+        good.join(format!("bundle/{}", report.bundle_digest)),
+        &bundle,
+    )
+    .unwrap();
+    let output = cli(&["artifact", "verify", linked.to_str().unwrap()]);
+    assert!(!output.status.success());
+    assert!(output.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("symlink"));
+
+    let control = tmp.path().join("control");
+    copy_dir(&good, &control);
+    std::os::unix::fs::symlink(
+        good.join(format!("bundle/{}", report.bundle_digest)),
+        control.join("bad\nname"),
+    )
+    .unwrap();
+    let output = cli(&["artifact", "verify", control.to_str().unwrap()]);
+    assert!(!output.status.success());
+    assert!(output.stdout.is_empty());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(stderr.lines().count(), 1, "{stderr}");
+    assert!(stderr.contains("bad\\nname"), "{stderr}");
+
+    let missing = tmp.path().join("missing");
+    copy_dir(&good, &missing);
+    fs::remove_file(missing.join(format!("bundle/{}", report.bundle_digest))).unwrap();
+    let output = cli(&["artifact", "verify", missing.to_str().unwrap()]);
+    assert!(!output.status.success());
+    assert!(output.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("artifact"));
+}
+
+#[test]
+fn cli_artifact_verify_rejects_invalid_args() {
+    let tmp = tempfile::tempdir().unwrap();
+    let worker = tmp.path().join("worker");
+    write_native_worker(&worker);
+    let out = tmp.path().join("artifact");
+    build(&worker, &out);
+    let dir = out.to_str().unwrap();
+
+    for args in [
+        vec!["artifact"],
+        vec!["artifact", "verify"],
+        vec!["artifact", "inspect", dir],
+        vec!["artifact", "verify", "--bogus", dir],
+        vec!["artifact", "verify", "--json=true", dir],
+        vec!["artifact", "verify", "--json", "--json", dir],
+        vec!["artifact", "verify", dir, "extra"],
+    ] {
+        let output = cli(&args);
+        assert!(
+            !output.status.success(),
+            "args unexpectedly accepted: {args:?}"
+        );
+        assert!(output.stdout.is_empty(), "args {args:?} wrote stdout");
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains("of artifact verify"),
+            "args {args:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
 }
