@@ -3,6 +3,12 @@ name = "of-bundler"
 version = "0.1.0"
 edition = "2021"
 publish = false
+# MSRV follows the dependency floor: rolldown 1.3.2 / oxc 0.158 declare
+# rustc 1.97 (the Docker canonical build uses rust:1.97.0-bookworm and CI
+# current stable). Declaring it here turns a multi-screen dependency
+# resolution failure on older dev-machine toolchains into cargo's clean
+# one-line MSRV error.
+rust-version = "1.97"
 
 # Own workspace, deliberately: rolldown's dep tree enables serde_json
 # `preserve_order` + `arbitrary_precision`, and cargo feature
