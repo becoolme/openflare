@@ -107,6 +107,7 @@ USAGE:
   of do-key    --root <dir> <name|workerId> <className>  (print class uniqueKey)
   of workflows --root <dir> <name|workerId>      (print declared workflows JSON)
   of workflows list|upsert|delete [args] [--profile <name>]            (control plane)
+  of durable-objects list|transfer [args] [--profile <name>]            (control plane)
   of wfop --root <dir> --worker <name|id> --workflow <name> --op <create|get|action|delete|sendEvent>
             [--instance <id>] [--action <pause|resume|restart|terminate>]
             [--params <json>] [--event-type <t>] [--payload <json>] [--tenant <id>]
@@ -280,6 +281,7 @@ async fn run(args: Vec<String>) -> Result<(), String> {
         "pg" => cmd_pg(&args[1..]).await,
         "k2" => cmd_k2(&args[1..]).await,
         "secrets-store" => cmd_secrets_store(&args[1..]).await,
+        "durable-objects" => cmd_durable_objects_plane(&args[1..]).await,
         "deploy" => cmd_deploy(&args[1..]).await,
         "delete" => cmd_delete_plane(&args[1..]).await,
         "check" | "build" => cmd_check(&args[1..]),
@@ -3032,6 +3034,55 @@ async fn cmd_secrets_store(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+async fn cmd_durable_objects_plane(args: &[String]) -> Result<(), String> {
+    let pos = positional(args);
+    let action = pos.first().map(String::as_str).unwrap_or("");
+    if pos.len() != 1 || !matches!(action, "list" | "ls" | "transfer") {
+        return Err("usage: of durable-objects list --worker <worker>|transfer --worker <worker> --from-script <worker> --from <class> --to <class> [--profile <name>]".into());
+    }
+    let worker = arg(args, "--worker").ok_or("of durable-objects requires --worker <name>")?;
+    valid_plane_id("worker name", worker)?;
+    let (client, cell, team) = plane_context(args).await?;
+    let worker_segment = vrt_local::plane::id_segment(worker)?;
+    let base = format!(
+        "/api/v1/cells/{cell}/teams/{team}/workers/{worker_segment}/durable-object-classes"
+    );
+    match action {
+        "list" | "ls" => print_json(&client.get(&base).await?),
+        "transfer" => {
+            let from_script = arg(args, "--from-script")
+                .ok_or("durable-objects transfer requires --from-script <worker>")?;
+            valid_plane_id("from-script worker", from_script)?;
+            if from_script == worker {
+                return Err(
+                    "durable-objects transfer source and destination workers must differ".into(),
+                );
+            }
+            let from =
+                arg(args, "--from").ok_or("durable-objects transfer requires --from <class>")?;
+            valid_plane_do_class_name(from)?;
+            let to = arg(args, "--to").ok_or("durable-objects transfer requires --to <class>")?;
+            valid_plane_do_class_name(to)?;
+            print_json(
+                &client
+                    .post(
+                        &format!("{base}/migrations"),
+                        serde_json::json!({
+                            "transferredClasses": [{
+                                "from": from,
+                                "fromScript": from_script,
+                                "to": to,
+                            }]
+                        }),
+                    )
+                    .await?,
+            );
+        }
+        _ => unreachable!("durable-objects arity validation rejects unknown actions"),
+    }
+    Ok(())
+}
+
 async fn cmd_workflows_plane(args: &[String]) -> Result<(), String> {
     let pos = positional(args);
     let action = pos.first().map(String::as_str).unwrap_or("");
@@ -3737,6 +3788,20 @@ fn valid_plane_id(kind: &str, value: &str) -> Result<(), String> {
         Ok(())
     } else {
         Err(format!("{kind} '{value}' must match the plane id shape [a-z0-9][a-z0-9-]{{0,62}}"))
+    }
+}
+
+fn valid_plane_do_class_name(name: &str) -> Result<(), String> {
+    let mut bytes = name.bytes();
+    let ok = matches!(bytes.next(), Some(b) if b.is_ascii_uppercase())
+        && name.len() <= 64
+        && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_');
+    if ok {
+        Ok(())
+    } else {
+        Err(format!(
+            "durable object class '{name}' must match [A-Z][A-Za-z0-9_]{{0,63}}"
+        ))
     }
 }
 

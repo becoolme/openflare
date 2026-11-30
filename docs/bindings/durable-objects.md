@@ -71,19 +71,26 @@ the control plane with an explicitly smaller migration subset:
 - `renamed_classes`, `deleted_classes`, and `transferred_classes` are rejected
   for control-plane deploy. Plane class rows are worker-scoped mutable
   lifecycle state rather than version-scoped desired state, so deploy must not
-  implicitly replay destructive or transfer operations. Those operations need
-  explicit lifecycle ordering and remain outside this deploy subset.
+  implicitly replay destructive or transfer operations. Cross-worker transfer
+  is available only as the explicit lifecycle command
+  `of durable-objects transfer --worker <destination> --from-script <source>
+  --from <sourceClass> --to <destinationClass>`. The plane atomically moves the
+  existing class row, preserving `uniqueKey` and `enableSql`, and fails closed
+  when an active version still references the source class, the destination
+  class exists, or the source already has transfer lineage.
 - Removing an additive migration from config does not delete the plane class
   row. This mirrors the storage-owning nature of migrations: deploy never
   garbage-collects unreferenced Durable Object state.
 
 ## Known differences from Cloudflare
 
-- `transferred_classes` is **rejected at deploy time**. Standalone
+- Standalone `transferred_classes` is **rejected at deploy time**. Standalone
   derives a class's storage identity from `(tenant, worker, class)`, so
   a cross-worker transfer would silently point it at an empty directory;
   it fails closed with `VRT_CONFIG_UNSUPPORTED_FIELD` and an explanatory
-  message (`vrt-local/src/project_cfg.rs`).
+  message (`vrt-local/src/project_cfg.rs`). Control-plane deploys also reject
+  the config field, but the explicit `of durable-objects transfer` lifecycle
+  command can move a plane-owned class while preserving its storage lineage.
 - `new_classes` objects run on the same SQLite store as
   `new_sqlite_classes`; they just lack `state.storage.sql`. On
   Cloudflare they use a distinct KV-backed store.
@@ -113,7 +120,9 @@ the control plane with an explicitly smaller migration subset:
   `new_sqlite_classes`, `renamed_classes` (`{from, to}`),
   `deleted_classes`. `transferred_classes` →
   `VRT_CONFIG_UNSUPPORTED_FIELD` with a reason string; any other key →
-  `VRT_CONFIG_UNSUPPORTED_FIELD`.
+  `VRT_CONFIG_UNSUPPORTED_FIELD`. This deploy-time rejection applies in both
+  standalone and control-plane modes even though control-plane transfer has a
+  separate explicit command.
 
 ## Examples and tests
 
@@ -134,6 +143,9 @@ the control plane with an explicitly smaller migration subset:
 
 ## Changelog
 
+- 2026-12-01: Documented explicit control-plane `of durable-objects transfer`
+  lifecycle semantics: the plane moves the existing class row and preserves
+  storage lineage, while deploy continues to reject `transferred_classes`.
 - 2026-11-30: Documented control-plane additive deploy support: bindings plus
   `new_classes`/`new_sqlite_classes` are translated through plane-owned class
   rows; rename/delete/transfer migrations fail explicitly rather than being

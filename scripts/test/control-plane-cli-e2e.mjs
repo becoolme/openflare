@@ -632,9 +632,61 @@ const server = http.createServer((req, res) => {
               className: row.className,
               uniqueKey: row.uniqueKey,
               enableSql: row.enableSql,
-              transferFromWorkerId: null,
+              transferFromWorkerId: row.transferFromWorkerId ?? null,
             })),
         })
+      }
+      if (tail[0] === 'durable-object-classes' && tail[1] === 'migrations' && req.method === 'POST') {
+        const transfers = b.transferredClasses ?? []
+        const nonTransferCount = (b.newClasses?.length ?? 0) + (b.newSqliteClasses?.length ?? 0) + (b.renamedClasses?.length ?? 0) + (b.deletedClasses?.length ?? 0)
+        if (transfers.length > 0 && nonTransferCount > 0) return json(res, 400, 'transferredClasses must be applied in a dedicated durable-object migration')
+        if (transfers.length === 0) return json(res, 200, { applied: true, revision: ++revision })
+        const seenSources = new Set()
+        const seenTargets = new Set()
+        for (const transfer of transfers) {
+          if (typeof transfer?.from !== 'string' || typeof transfer?.fromScript !== 'string' || typeof transfer?.to !== 'string') {
+            return json(res, 400, 'Invalid transferredClasses entry')
+          }
+          const sourceId = wid(w.team, transfer.fromScript)
+          const targetId = wid(w.team, w.name)
+          if (sourceId === targetId) return json(res, 400, 'A class cannot transfer from its own worker')
+          const sourceKey = `${sourceId}:${transfer.from}`
+          const targetKey = `${targetId}:${transfer.to}`
+          if (seenSources.has(sourceKey) || seenTargets.has(targetKey)) return json(res, 400, 'transferredClasses entries must be unique')
+          seenSources.add(sourceKey)
+          seenTargets.add(targetKey)
+        }
+        for (const transfer of transfers) {
+          const sourceId = wid(w.team, transfer.fromScript)
+          const targetId = wid(w.team, w.name)
+          if (!workers.has(sourceId)) return json(res, 400, 'Transfer source worker not found in this team/cell')
+          const sourceKey = `${sourceId}:${transfer.from}`
+          const targetKey = `${targetId}:${transfer.to}`
+          const row = doClasses.get(sourceKey)
+          if (!row) return json(res, 404, `Durable Object class not found: ${transfer.from}`)
+          if (row.transferFromWorkerId) return json(res, 409, 'Durable Object class already has transfer lineage')
+          if (doClasses.has(targetKey)) return json(res, 409, `Durable Object class already exists: ${transfer.to}`)
+          const activelyReferenced = [...workers.values()].some((candidate) => {
+            const active = candidate.versions.find((version) => version.versionId === candidate.activeVersionId)
+            return (active?.bindings ?? []).some((binding) => binding.type === 'DO' && binding.resourceId === sourceKey)
+          })
+          if (activelyReferenced) return json(res, 409, 'Durable Object class is referenced by an active version; deploy referrers without the binding before transfer')
+        }
+        for (const transfer of transfers) {
+          const sourceId = wid(w.team, transfer.fromScript)
+          const targetId = wid(w.team, w.name)
+          const sourceKey = `${sourceId}:${transfer.from}`
+          const targetKey = `${targetId}:${transfer.to}`
+          const row = doClasses.get(sourceKey)
+          doClasses.delete(sourceKey)
+          doClasses.set(targetKey, {
+            ...row,
+            worker_id: targetId,
+            className: transfer.to,
+            transferFromWorkerId: sourceId,
+          })
+        }
+        return json(res, 200, { applied: true, revision: ++revision })
       }
       if (tail[0] === 'deploy-source' && req.method === 'POST') {
         deployBodies.push(b)
@@ -658,6 +710,7 @@ const server = http.createServer((req, res) => {
               className: declaration.className,
               uniqueKey: createHash('sha256').update(key).digest('hex'),
               enableSql: declaration.enableSql,
+              transferFromWorkerId: null,
             })
           }
         }
@@ -1327,6 +1380,43 @@ new_classes=["Counter"]
   const bodiesBeforeDoModeConflict = deployBodies.length
   assert.match(await runErr(['deploy', '--profile', 'e2e', join(tmp, 'do-owner')]), /already exists with enableSql=true/)
   assert.equal(deployBodies.length, bodiesBeforeDoModeConflict)
+  const ownerClassesBeforeTransfer = JSON.parse(await run(['durable-objects', 'list', '--worker', 'do-owner', '--profile', 'e2e'])).classes
+  const kvCounter = ownerClassesBeforeTransfer.find((row) => row.className === 'KvCounter')
+  assert(kvCounter && kvCounter.enableSql === false && kvCounter.transferFromWorkerId === null)
+  assert.match(
+    await runErr(['durable-objects', 'transfer', '--worker', 'do-provider', '--from-script', 'do-owner', '--from', 'Counter', '--to', 'MovedCounter', '--profile', 'e2e']),
+    /referenced by an active version/
+  )
+  assert.match(
+    await runErr(['durable-objects', 'transfer', '--worker', 'do-provider', '--from-script', 'do-owner', '--from', 'KvCounter', '--to', 'ProvidedDO', '--profile', 'e2e']),
+    /already exists/
+  )
+  assert.match(
+    await runErr(['durable-objects', 'transfer', '--worker', 'do-provider', '--from-script', 'do-provider', '--from', 'KvCounter', '--to', 'MovedCounter', '--profile', 'e2e']),
+    /source and destination workers must differ/
+  )
+  assert.match(
+    await runErr(['durable-objects', 'transfer', '--worker', 'do-provider', '--from-script', 'do-owner', '--from', 'kvCounter', '--to', 'MovedCounter', '--profile', 'e2e']),
+    /must match \[A-Z\]/
+  )
+  const transfer = JSON.parse(await run(['durable-objects', 'transfer', '--worker', 'do-provider', '--from-script', 'do-owner', '--from', 'KvCounter', '--to', 'MovedCounter', '--profile', 'e2e']))
+  assert.equal(transfer.applied, true)
+  const ownerClassesAfterTransfer = JSON.parse(await run(['durable-objects', 'list', '--worker', 'do-owner', '--profile', 'e2e'])).classes
+  assert.equal(ownerClassesAfterTransfer.some((row) => row.className === 'KvCounter'), false)
+  const providerClassesAfterTransfer = JSON.parse(await run(['durable-objects', 'list', '--worker', 'do-provider', '--profile', 'e2e'])).classes
+  assert.deepEqual(
+    providerClassesAfterTransfer.find((row) => row.className === 'MovedCounter'),
+    {
+      className: 'MovedCounter',
+      uniqueKey: kvCounter.uniqueKey,
+      enableSql: false,
+      transferFromWorkerId: 'e2e:do-owner',
+    }
+  )
+  assert.match(
+    await runErr(['durable-objects', 'transfer', '--worker', 'do-consumer', '--from-script', 'do-provider', '--from', 'MovedCounter', '--to', 'ChainedCounter', '--profile', 'e2e']),
+    /already has transfer lineage/
+  )
   // Native camelCase arrays are the normalized input shape; use wrangler form
   // below for the user-facing negative cases.
   writeFileSync(join(tmp, 'qc-bad', 'wrangler.toml'), `name="qc-bad-worker"
