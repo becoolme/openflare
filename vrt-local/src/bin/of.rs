@@ -68,6 +68,7 @@ USAGE:
   of flagship list|get|put|delete|publish [args] [--profile <name>]   (control plane)
   of vectorize list|create|delete [args] [--profile <name>]            (control plane)
   of hyperdrive list|create|get|delete|credential [args] [--profile <name>] (control plane)
+  of k2 list|create|get|delete [args] [--wait-ms <n>] [--profile <name>]      (control plane)
   of secrets-store list|put|delete|publish [args] [--profile <name>]     (control plane)
   of check [--env <name>] [--var K:V]… [--tag <t>] [--config-sandbox node|worker] <worker_dir>
   of build [--env <name>] [--var K:V]… [--tag <t>] [--config-sandbox node|worker] <worker_dir>
@@ -272,6 +273,7 @@ async fn run(args: Vec<String>) -> Result<(), String> {
         "flagship" => cmd_flagship(&args[1..]).await,
         "vectorize" => cmd_vectorize(&args[1..]).await,
         "hyperdrive" => cmd_hyperdrive(&args[1..]).await,
+        "k2" => cmd_k2(&args[1..]).await,
         "secrets-store" => cmd_secrets_store(&args[1..]).await,
         "deploy" => cmd_deploy(&args[1..]).await,
         "delete" => cmd_delete_plane(&args[1..]).await,
@@ -3237,6 +3239,67 @@ async fn cmd_hyperdrive(args: &[String]) -> Result<(), String> {
             );
         }
         _ => unreachable!("hyperdrive arity validation rejects unknown actions"),
+    }
+    Ok(())
+}
+
+async fn k2_stream_id(
+    client: &vrt_local::plane::PlaneClient,
+    base: &str,
+    team: &str,
+    wanted: &str,
+) -> Result<String, String> {
+    let list = resource_list(client, &format!("{base}?teamId={team}")).await?;
+    vrt_local::plane::resolve_named_resource(&list, "streams", "stream_id", "name", wanted)
+}
+
+async fn cmd_k2(args: &[String]) -> Result<(), String> {
+    let pos = positional(args);
+    let action = pos.first().map(String::as_str).unwrap_or("");
+    let arity_ok = match action {
+        "list" | "ls" => pos.len() == 1,
+        "create" | "get" | "delete" | "rm" => pos.len() == 2,
+        _ => false,
+    };
+    if !arity_ok {
+        return Err("usage: of k2 list|create <stream>|get <name|stream-id>|delete <name|stream-id> [--wait-ms <n>] [--profile <name>]".into());
+    }
+    let (client, cell, team) = plane_context(args).await?;
+    let base = format!("/api/v1/cells/{cell}/k2/streams");
+    match action {
+        "list" | "ls" => {
+            print_json(&resource_list(&client, &format!("{base}?teamId={team}")).await?)
+        }
+        "create" => {
+            let name = pos.get(1).expect("arity checked");
+            if !vrt_local::plane::valid_plane_k2_stream_name(name) {
+                return Err("K2 stream name must match [A-Za-z0-9_-]{1,256}".into());
+            }
+            print_json(
+                &client
+                    .post(&base, serde_json::json!({"teamId": team, "name": name}))
+                    .await?,
+            );
+        }
+        "get" => {
+            let wanted = pos.get(1).expect("arity checked");
+            let id = k2_stream_id(&client, &base, &team, wanted).await?;
+            let segment = vrt_local::plane::id_segment(&id)?;
+            print_json(&client.get(&format!("{base}/{segment}")).await?);
+        }
+        "delete" | "rm" => {
+            let wanted = pos.get(1).expect("arity checked");
+            let id = k2_stream_id(&client, &base, &team, wanted).await?;
+            let segment = vrt_local::plane::id_segment(&id)?;
+            let submitted = client.delete(&format!("{base}/{segment}")).await?;
+            if let Some(op_id) = submitted.get("opId").and_then(|v| v.as_str()) {
+                let wait_ms = cell_op_wait_ms(args)?;
+                print_json(&wait_plane_op(&client, &cell, op_id, wait_ms, "k2", "DROP").await?);
+            } else {
+                print_json(&submitted);
+            }
+        }
+        _ => unreachable!("k2 arity validation rejects unknown actions"),
     }
     Ok(())
 }

@@ -30,6 +30,9 @@ const publishCauses = []
 const vectorizeIndexes = new Map()
 const vectorizeOps = new Map()
 const hyperdrives = new Map()
+const k2Streams = new Map()
+const k2Ops = new Map()
+let k2StreamCreates = 0
 const hyperdriveCredentialPuts = []
 const secretsStoreRows = new Map()
 const secretsStorePuts = []
@@ -387,9 +390,45 @@ const server = http.createServer((req, res) => {
         })
       }
     }
+    if (parts[3] === 'local' && parts[4] === 'k2' && parts[5] === 'streams') {
+      const streamId = parts[6] ? decodeURIComponent(parts[6]) : null
+      if (!streamId && req.method === 'GET') {
+        const team = u.searchParams.get('teamId')
+        return json(res, 200, { streams: [...k2Streams.values()].filter((x) => !team || x.team_id === team) })
+      }
+      if (!streamId && req.method === 'POST') {
+        if (!/^[A-Za-z0-9_-]{1,256}$/.test(b.name ?? '')) return json(res, 400, 'invalid K2 stream name')
+        const existing = [...k2Streams.values()].find((x) => x.team_id === b.teamId && x.name === b.name)
+        if (existing) return json(res, 200, { stream: existing })
+        const stream = {
+          stream_id: createHash('sha256').update(`k2:${b.teamId}:${b.name}:${++k2StreamCreates}`).digest('hex').slice(0, 32),
+          team_id: b.teamId,
+          cluster_id: 'local',
+          name: b.name,
+        }
+        k2Streams.set(stream.stream_id, stream)
+        return json(res, 201, { stream })
+      }
+      const stream = k2Streams.get(streamId)
+      if (!stream) return json(res, 404, 'K2 stream not found')
+      if (!parts[7] && req.method === 'GET') return json(res, 200, { stream })
+      if (!parts[7] && req.method === 'DELETE') {
+        const referenced = [...workers.values()].some((w) => w.versions.some((v) => (v.bindings ?? []).some((binding) => binding.type === 'K2' && binding.resourceId === streamId)))
+        if (referenced) return json(res, 409, 'K2 stream is referenced by a version')
+        const opId = `k2-drop-${streamId}`
+        k2Ops.set(opId, { id: opId, kind: 'DROP', status: 'DONE', result: { success: true, dropped: true }, error: null })
+        k2Streams.delete(streamId)
+        return json(res, 202, { opId, seq: 1, channel: 'cell', status: 'PURGE_PENDING' })
+      }
+      if (parts[7] === 'binding' && req.method === 'GET') {
+        return json(res, 200, {
+          binding: { type: 'K2', resourceId: streamId, permissionRead: true, permissionWrite: true },
+        })
+      }
+    }
     if (parts[3] === 'local' && parts[4] === 'ops' && req.method === 'GET') {
       const opId = decodeURIComponent(parts[5] ?? '')
-      const op = kvOps.get(opId) ?? r2Ops.get(opId) ?? d1Ops.get(opId) ?? queueOps.get(opId) ?? vectorizeOps.get(opId) ?? workflowOps.get(opId)
+      const op = kvOps.get(opId) ?? r2Ops.get(opId) ?? d1Ops.get(opId) ?? queueOps.get(opId) ?? vectorizeOps.get(opId) ?? workflowOps.get(opId) ?? k2Ops.get(opId)
       if (!op) return json(res, 404, 'Op not found')
       return json(res, 200, { channel: 'cell', op })
     }
@@ -654,7 +693,7 @@ try {
   writeFileSync(join(tmp, 'migrations.json'), JSON.stringify([{ name: '002_json', sql: 'insert into t values (1)' }]))
   mkdirSync(join(tmp, 'qc'))
   writeFileSync(join(tmp, 'qc', 'main.js'), 'export default { async fetch() { return new Response("ok") }, async queue() {} }\n')
-  writeFileSync(join(tmp, 'qc', 'vrt.toml'), 'name="qc-worker"\nmainModule="main.js"\ncompatibilityDate="2024-09-25"\n\n[[queueConsumers]]\nqueue="cli-queue"\ndeadLetterQueue="cli-dlq"\nmaxBatchSize=5\nmaxBatchTimeoutMs=1000\nmaxRetries=2\nretryDelaySeconds=3\nmaxConcurrency=4\n\n[bindings]\nversionMetadata="CF_VERSION_METADATA"\nworkerLoaders=["LOADER"]\nunsafeEvals=["UNSAFE"]\nimages=["IMAGES"]\nbrowser=["BROWSER"]\n\n[bindings.analyticsEngine]\nAE="weather"\n\n[bindings.ratelimit]\nRL={namespaceId="1001",limit=1500,period=60}\n\n[bindings.sendEmail]\nEMAIL={allowedSenderAddresses=["ops@example.com"],allowedDestinationAddresses=["a@example.com","b@example.com"]}\nPIN={destinationAddress="test@example.com"}\n\n[bindings.flagship]\nFLAGS="checkout"\n\n[bindings.vectorize]\nVECTORIZE={index_name="docs-index",dimensions=3,metric="cosine"}\n\n[bindings.hyperdrive]\nDB="edge-db"\n\n[bindings.secretsStore]\nSECRET={storeId="default",secretName="api-key"}\n\n[observability]\nenabled=true\nlogsEnabled=true\nheadSamplingRatePpm=250000\ninvocationLogs=false\n\n[[tailConsumers]]\nservice="tail-target"\n\n[[streamingTailConsumers]]\nservice="stream-target"\n\n[quotas]\ncpuMs=100\nmemoryMb=128\nsubrequests=50\noutboundConnections=8\n\n[bindings.service]\nSVC="tail-target"\nRPC={service="stream-target",entrypoint="Api",props={z=1,region="test"}}\n')
+  writeFileSync(join(tmp, 'qc', 'vrt.toml'), 'name="qc-worker"\nmainModule="main.js"\ncompatibilityDate="2024-09-25"\n\n[[queueConsumers]]\nqueue="cli-queue"\ndeadLetterQueue="cli-dlq"\nmaxBatchSize=5\nmaxBatchTimeoutMs=1000\nmaxRetries=2\nretryDelaySeconds=3\nmaxConcurrency=4\n\n[bindings]\nversionMetadata="CF_VERSION_METADATA"\nworkerLoaders=["LOADER"]\nunsafeEvals=["UNSAFE"]\nimages=["IMAGES"]\nbrowser=["BROWSER"]\n\n[bindings.analyticsEngine]\nAE="weather"\n\n[bindings.ratelimit]\nRL={namespaceId="1001",limit=1500,period=60}\n\n[bindings.sendEmail]\nEMAIL={allowedSenderAddresses=["ops@example.com"],allowedDestinationAddresses=["a@example.com","b@example.com"]}\nPIN={destinationAddress="test@example.com"}\n\n[bindings.flagship]\nFLAGS="checkout"\n\n[bindings.vectorize]\nVECTORIZE={index_name="docs-index",dimensions=3,metric="cosine"}\n\n[bindings.hyperdrive]\nDB="edge-db"\n\n[bindings.k2]\nSTREAM="events_01"\n\n[bindings.secretsStore]\nSECRET={storeId="default",secretName="api-key"}\n\n[observability]\nenabled=true\nlogsEnabled=true\nheadSamplingRatePpm=250000\ninvocationLogs=false\n\n[[tailConsumers]]\nservice="tail-target"\n\n[[streamingTailConsumers]]\nservice="stream-target"\n\n[quotas]\ncpuMs=100\nmemoryMb=128\nsubrequests=50\noutboundConnections=8\n\n[bindings.service]\nSVC="tail-target"\nRPC={service="stream-target",entrypoint="Api",props={z=1,region="test"}}\n')
   writeFileSync(join(tmp, 'qc', 'flagship.json'), JSON.stringify({
     checkout: {
       flags: {
@@ -970,6 +1009,19 @@ try {
   assert.match(await runErr(['hyperdrive', 'create', 'edge-db', '--origin', 'postgres://user:pw@db.internal/app', '--user', 'app_user', '--profile', 'e2e'], 'x'), /must not embed credentials/)
   assert.match(await runErr(['hyperdrive', 'create', 'Bad', '--origin', 'postgres://db.internal/app', '--user', 'app_user', '--profile', 'e2e'], 'x'), /plane id shape/)
 
+  const createdK2 = JSON.parse(await run(['k2', 'create', 'events_01', '--profile', 'e2e'])).stream
+  assert.equal(createdK2.name, 'events_01')
+  assert.match(createdK2.stream_id, /^[0-9a-f]{32}$/)
+  assert.equal(JSON.parse(await run(['k2', 'create', 'events_01', '--profile', 'e2e'])).stream.stream_id, createdK2.stream_id)
+  assert.equal(JSON.parse(await run(['k2', 'list', '--profile', 'e2e'])).streams.length, 1)
+  assert.equal(JSON.parse(await run(['k2', 'get', 'events_01', '--profile', 'e2e'])).stream.stream_id, createdK2.stream_id)
+  assert.match(await runErr(['k2', 'create', 'bad/name', '--profile', 'e2e']), /K2 stream name/)
+  const scratchK2 = JSON.parse(await run(['k2', 'create', 'scratch-stream', '--profile', 'e2e'])).stream
+  const scratchK2Delete = JSON.parse(await run(['k2', 'delete', 'scratch-stream', '--profile', 'e2e']))
+  assert.deepEqual(scratchK2Delete, { success: true, dropped: true })
+  const recreatedK2 = JSON.parse(await run(['k2', 'create', 'scratch-stream', '--profile', 'e2e'])).stream
+  assert.notEqual(recreatedK2.stream_id, scratchK2.stream_id)
+
   await run(['deploy', '--profile', 'e2e', join(tmp, 'tail-target')])
   await run(['deploy', '--profile', 'e2e', join(tmp, 'stream-target')])
   const storePut = JSON.parse(await run(['secrets-store', 'put', 'default', 'api-key', '--profile', 'e2e'], 'store-secret\n'))
@@ -1080,12 +1132,14 @@ try {
     { name: 'RL', type: 'RATELIMIT', resourceId: '1001:1500:60' },
     { name: 'RPC', type: 'SERVICE', resourceId: 'e2e:stream-target', entrypoint: 'Api', props: '{"region":"test","z":1}' },
     { name: 'SECRET', type: 'SECRETS_STORE', resourceId: 'secrets-store:default:api-key', storeId: 'default', secretName: 'api-key' },
+    { name: 'STREAM', type: 'K2', resourceId: createdK2.stream_id, permissionRead: true, permissionWrite: true },
     { name: 'SVC', type: 'SERVICE', resourceId: 'e2e:tail-target' },
     { name: 'UNSAFE', type: 'UNSAFE_EVAL', resourceId: 'unsafe-eval' },
     { name: 'VECTORIZE', type: 'VECTORIZE', resourceId: createdIndex.index_id, indexName: 'docs-index', dimensions: 3, metric: 'cosine' },
   ])
   assert.match(await runErr(['vectorize', 'delete', 'docs-index', '--profile', 'e2e']), /referenced by a version/)
   assert.match(await runErr(['hyperdrive', 'delete', 'edge-db', '--profile', 'e2e']), /referenced by a version/)
+  assert.match(await runErr(['k2', 'delete', 'events_01', '--profile', 'e2e']), /referenced by a version/)
   JSON.parse(await run(['vectorize', 'create', 'scratch-index', '--dimensions', '2', '--metric', 'euclidean', '--profile', 'e2e']))
   assert.equal(JSON.parse(await run(['vectorize', 'delete', 'scratch-index', '--profile', 'e2e'])).purged, true)
   assert.match(await runErr(['secrets-store', 'delete', 'default', 'api-key', '--profile', 'e2e']), /referenced by a version/)
@@ -1111,8 +1165,10 @@ try {
   assert.match(await runErr(['deploy', '--profile', 'e2e', join(tmp, 'qc-bad')]), /valid env identifier/)
   assert.equal(workers.has('e2e:qc-bad-worker'), false)
   writeFileSync(join(tmp, 'qc-bad', 'vrt.toml'), 'name="qc-bad-worker"\nmainModule="main.js"\ncompatibilityDate="2024-09-25"\n\n[bindings.k2]\nSTREAM="stream"\n')
-  assert.match(await runErr(['deploy', '--profile', 'e2e', join(tmp, 'qc-bad')]), /does not translate K2 streams yet/)
+  const deployBodiesBeforeMissingK2 = deployBodies.length
+  assert.match(await runErr(['deploy', '--profile', 'e2e', join(tmp, 'qc-bad')]), /stream 'stream' not found/)
   assert.equal(workers.has('e2e:qc-bad-worker'), false)
+  assert.equal(deployBodies.length, deployBodiesBeforeMissingK2)
   writeFileSync(join(tmp, 'qc-bad', 'vrt.toml'), 'name="qc-bad-worker"\nmainModule="main.js"\ncompatibilityDate="2024-09-25"\n\n[bindings.hyperdrive]\nDB="no-credential-db"\n')
   const deployBodiesBeforeNoCredential = deployBodies.length
   assert.match(await runErr(['deploy', '--profile', 'e2e', join(tmp, 'qc-bad')]), /has no credential/)
