@@ -72,12 +72,18 @@ the control plane with an explicitly smaller migration subset:
   for control-plane deploy. Plane class rows are worker-scoped mutable
   lifecycle state rather than version-scoped desired state, so deploy must not
   implicitly replay destructive or transfer operations. Cross-worker transfer
-  is available only as the explicit lifecycle command
+  is available only as explicit lifecycle commands:
   `of durable-objects transfer --worker <destination> --from-script <source>
-  --from <sourceClass> --to <destinationClass>`. The plane atomically moves the
-  existing class row, preserving `uniqueKey` and `enableSql`, and fails closed
-  when an active version still references the source class, the destination
-  class exists, or the source already has transfer lineage.
+  --from <sourceClass> --to <destinationClass>`,
+  `of durable-objects rename --worker <worker> --from <oldClass> --to <newClass>`, and
+  `of durable-objects delete --worker <worker> --class <class>`.
+  Transfer atomically moves the existing class row, preserving `uniqueKey` and
+  `enableSql`, and fails closed when an active version still references the
+  source class, the destination class exists, or the source already has
+  transfer lineage. Rename carries the same `uniqueKey` forward. Delete uses
+  the direct plane DELETE endpoint, so a missing class fails with 404 and the
+  plane's signed deletion tombstone authorizes the cell to destroy exactly the
+  deleted storage key.
 - Removing an additive migration from config does not delete the plane class
   row. This mirrors the storage-owning nature of migrations: deploy never
   garbage-collects unreferenced Durable Object state.
@@ -143,6 +149,8 @@ the control plane with an explicitly smaller migration subset:
 
 ## Changelog
 
+- 2026-12-01: Documented explicit control-plane `of durable-objects rename` and
+  `delete` lifecycle commands and their signed-tombstone storage semantics.
 - 2026-12-01: Documented explicit control-plane `of durable-objects transfer`
   lifecycle semantics: the plane moves the existing class row and preserves
   storage lineage, while deploy continues to reject `transferred_classes`.
