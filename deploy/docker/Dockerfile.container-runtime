@@ -1,0 +1,61 @@
+# syntax=docker/dockerfile:1
+# vrt-container-runtime — the pod-local Docker API daemon used only by the
+# container-agent supervisor. This is NOT the node container runtime and is
+# never exposed to vrt-host/workerd directly. dockerd stays in the cell pod's
+# network namespace so workerd's hard-coded loopback sidecar ingress works;
+# tenant application containers use runsc while the trusted egress interceptor
+# sidecar stays on runc (see docs/container-agent.md).
+#
+# The daemon registers `runsc` with `--network=host`. In this topology Docker
+# has already placed the application container into the sidecar-owned network
+# namespace, so runsc's host-network mode means "use that enclosing netns"
+# rather than the node root netns. The nested-runtime PoC showed this preserves
+# the gVisor kernel while allowing netfilter/interceptor egress enforcement;
+# runsc's default netstack bypassed the interceptor.
+ARG DEBIAN_IMAGE=debian:bookworm-slim
+ARG DIND_IMAGE=docker:dind
+ARG RUNSC_RELEASE=release/20261102.0
+ARG RUNSC_SHA512_X86_64=3c400f72be459b57b99b1c4f69be96bcd67eef3caf2078e595fc98e688b6b9a3af7802646b3dde7da8a9aba96d34f86be303e0430c7868ab2d13becdd403c0c1
+ARG RUNSC_SHA512_AARCH64=e829ca32eef36f4e960460a6dcb094d7945ab507e9bfe0275f09467ab9bfeb846528fddfd42349ad64bb4f5b02148e1065c06e573feb8f6a8b3f47efa30a7d2e
+
+FROM ${DEBIAN_IMAGE} AS gvisor
+ARG TARGETARCH
+ARG RUNSC_RELEASE
+ARG RUNSC_SHA512_X86_64
+ARG RUNSC_SHA512_AARCH64
+RUN set -eux; \
+    apt-get update; \
+    apt-get install -y --no-install-recommends ca-certificates curl zstd; \
+    rm -rf /var/lib/apt/lists/*; \
+    case "${TARGETARCH:-}" in \
+      amd64) gvisor_arch=x86_64; sha="${RUNSC_SHA512_X86_64}" ;; \
+      arm64) gvisor_arch=aarch64; sha="${RUNSC_SHA512_AARCH64}" ;; \
+      *) echo "FATAL: unsupported TARGETARCH=${TARGETARCH:-unset}"; exit 1 ;; \
+    esac; \
+    case "${RUNSC_RELEASE}" in release/*) ;; *) echo "FATAL: RUNSC_RELEASE must be release/<version>"; exit 1 ;; esac; \
+    url="https://storage.googleapis.com/gvisor/releases/${RUNSC_RELEASE}/${gvisor_arch}/gvisor.tar.zstd"; \
+    mkdir -p /tmp/gvisor /opt/gvisor; \
+    curl -fsSL --retry 3 --connect-timeout 10 --max-time 600 -o /tmp/gvisor.tar.zstd "$url"; \
+    printf '%s  /tmp/gvisor.tar.zstd\n' "$sha" | sha512sum -c -; \
+    tar --zstd -xf /tmp/gvisor.tar.zstd -C /tmp/gvisor; \
+    install -D -m 0755 /tmp/gvisor/runsc /opt/gvisor/runsc; \
+    cp -a /tmp/gvisor/gvisor-bin /opt/gvisor/gvisor-bin; \
+    test -x /opt/gvisor/gvisor-bin/gvisor_sentry; \
+    rm -rf /tmp/gvisor /tmp/gvisor.tar.zstd
+
+FROM ${DIND_IMAGE} AS runtime
+# Dockerd itself must run as root; Kubernetes confines it to the cell pod
+# and the raw socket is mounted only into the supervisor container. GID 10001
+# is the platform contract shared with the supervisor image so the upstream
+# socket can be group-owned without making workerd privileged.
+RUN set -eux; \
+    if ! getent group vrt >/dev/null; then addgroup -g 10001 -S vrt; fi
+COPY --from=gvisor /opt/gvisor/runsc /usr/local/bin/runsc
+COPY --from=gvisor /opt/gvisor/gvisor-bin /usr/local/bin/gvisor-bin
+COPY deploy/docker/container-runtime-daemon.json /etc/docker/daemon.json
+RUN set -eux; \
+    test -x /usr/local/bin/runsc; \
+    test -x /usr/local/bin/gvisor-bin/gvisor_sentry; \
+    test -s /etc/docker/daemon.json
+# Inherit dockerd-entrypoint.sh from the pinned dind base. The pod manifest
+# supplies explicit dockerd args, including the unix socket path and group.

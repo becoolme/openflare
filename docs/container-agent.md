@@ -1094,6 +1094,33 @@ already implemented content-rekey mechanism: replacing a valid secret file cause
 the supervisor to restart that tenant agent. No independent control-plane
 rotation trigger exists yet.
 
+
+Production runtime packaging is now explicit. `deploy/docker/Dockerfile.container-runtime`
+builds the pod-local Docker API daemon image: pinned dockerd base, pinned gVisor
+`runsc` plus the complete `gvisor-bin/` tree, and a daemon config that registers
+`runsc` with `--network=host`. `deploy/docker/Dockerfile.container-agent` builds
+the non-root `vrt-container-agent-supervisor` image. The runtime image is a
+high-privilege infrastructure container by necessity; the raw Docker API socket
+it creates must be visible only to that supervisor container.
+
+The `--network=host` runtime argument has a precise topology meaning here:
+Docker first places the tenant application container into the sidecar-owned
+network namespace, so runsc uses that enclosing namespace rather than the node
+root network namespace. A nested-runtime smoke test of the built image verified
+that the tenant process still reports the gVisor kernel while interceptor
+netfilter egress enforcement remains effective. With runsc's default netstack,
+the same test bypassed the interceptor and reached a public HTTP endpoint.
+
+The platform egress interceptor itself is a narrow runtime exception. The
+current `cloudflare/proxy-everything` image manipulates rtnetlink/netfilter and
+fails under gVisor (`RTNETLINK answers: Not supported`). Create policy therefore
+forces `runsc` for tenant application containers, but keeps exact platform
+interceptor digests in the exact workerd sidecar shape on `runc`. A tenant image
+that merely mimics the sidecar shape does not receive that exception. This is
+not a weakening of tenant kernel isolation: the application container still runs
+under runsc; only the trusted platform-owned network interceptor runs on the
+host runtime.
+
 Cell capability rollout is deliberately explicit: the cell controller has a
 `containers` ACK bit, defaulting false and enabled only after the per-tenant
 agent socket runtime triple is provisioned. A false/absent bit makes
@@ -1101,6 +1128,16 @@ control-plane container deploys fail closed instead of rendering an inert
 declaration on a host without its data plane.
 
 ## Changelog
+- 2026-12-05: add production runtime packaging and narrow the runsc boundary
+  after live nested-runtime evidence. `Dockerfile.container-runtime` bundles
+  dockerd with a sha512-pinned gVisor release (including `gvisor-bin/`) and
+  registers runsc with `--network=host`; the built image smoke test proved a
+  runsc tenant container reports the gVisor kernel while the egress interceptor
+  still resets direct outbound HTTP. `Dockerfile.container-agent` packages the
+  non-root supervisor. The exact platform interceptor sidecar now remains on
+  runc because the current interceptor requires rtnetlink operations unsupported
+  by gVisor; tenant applications and shape-mimicking tenant images still run
+  under runsc.
 - 2026-12-05: validate authenticated private-registry preparation in live
   standalone acceptance. The focused supervisor-only harness proves wrong
   credentials fail closed, rotation without a descriptor change rekeys the
