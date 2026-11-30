@@ -30,12 +30,14 @@ const publishCauses = []
 const vectorizeIndexes = new Map()
 const vectorizeOps = new Map()
 const hyperdrives = new Map()
+const pgTenants = new Map()
 const k2Streams = new Map()
 const k2Ops = new Map()
 let k2StreamCreates = 0
 let d1Creates = 0
 let queueCreates = 0
 const hyperdriveCredentialPuts = []
+const pgCredentialPuts = []
 const secretsStoreRows = new Map()
 const secretsStorePuts = []
 const doClasses = new Map()
@@ -416,6 +418,61 @@ const server = http.createServer((req, res) => {
         })
       }
     }
+    if (parts[3] === 'local' && parts[4] === 'pg') {
+      const pgId = parts[5] ? decodeURIComponent(parts[5]) : null
+      const publicPg = (row) => ({ ...row, credential_token: undefined, credential_version: undefined, credentialConfigured: row.credential_token != null })
+      if (!pgId && req.method === 'GET') {
+        const team = u.searchParams.get('teamId')
+        return json(res, 200, { pgTenants: [...pgTenants.values()].filter((x) => !team || x.team_id === team).map(publicPg) })
+      }
+      if (!pgId && req.method === 'POST') {
+        const key = `${b.teamId}:${b.name}`
+        const existing = [...pgTenants.values()].find((x) => x.team_id === b.teamId && x.name === b.name)
+        if (existing) return json(res, 409, 'PG tenant already exists')
+        const row = {
+          pg_id: createHash('sha256').update(`pg:${key}`).digest('hex').slice(0, 26),
+          team_id: b.teamId,
+          cluster_id: 'local',
+          name: b.name,
+          endpoint: b.endpoint,
+          tenant_slug: b.tenantSlug,
+          read_only: b.readOnly === true,
+          credential_token: b.token ?? null,
+          credential_version: 1,
+        }
+        pgTenants.set(row.pg_id, row)
+        return json(res, 201, { pgTenant: publicPg(row) })
+      }
+      const row = pgTenants.get(pgId)
+      if (!row) return json(res, 404, 'PG tenant not found')
+      if (!parts[6] && req.method === 'GET') return json(res, 200, { pgTenant: publicPg(row) })
+      if (!parts[6] && req.method === 'PATCH') {
+        if (b.endpoint !== undefined) row.endpoint = b.endpoint
+        if (b.tenantSlug !== undefined) row.tenant_slug = b.tenantSlug
+        if (b.readOnly !== undefined) row.read_only = b.readOnly
+        row.credential_version = (row.credential_version ?? 1) + 1
+        return json(res, 200, { pgTenant: publicPg(row) })
+      }
+      if (!parts[6] && req.method === 'DELETE') {
+        const resourceId = `vrtpg:${pgId}`
+        const referenced = [...workers.values()].some((w) => w.versions.some((v) => (v.bindings ?? []).some((binding) => binding.type === 'PG' && binding.resourceId === resourceId)))
+        if (referenced) return json(res, 409, 'PG tenant is referenced by a version')
+        pgTenants.delete(pgId)
+        return json(res, 200, { deleted: true })
+      }
+      if (parts[6] === 'credential' && req.method === 'PUT') {
+        row.credential_token = b.token
+        pgCredentialPuts.push({ id: pgId, token: b.token })
+        return json(res, 200, { credentialConfigured: true })
+      }
+      if (parts[6] === 'binding' && req.method === 'GET') {
+        return json(res, 200, {
+          binding: { type: 'PG', resourceId: `vrtpg:${pgId}` },
+          credentialConfigured: row.credential_token != null,
+          credentialNote: 'PG tokens are write-only in the plane and delivered only to the cell provider',
+        })
+      }
+    }
     if (parts[3] === 'local' && parts[4] === 'k2' && parts[5] === 'streams') {
       const streamId = parts[6] ? decodeURIComponent(parts[6]) : null
       if (!streamId && req.method === 'GET') {
@@ -764,7 +821,7 @@ try {
   writeFileSync(join(tmp, 'migrations.json'), JSON.stringify([{ name: '002_json', sql: 'insert into t values (1)' }]))
   mkdirSync(join(tmp, 'qc'))
   writeFileSync(join(tmp, 'qc', 'main.js'), 'export default { async fetch() { return new Response("ok") }, async queue() {} }\n')
-  writeFileSync(join(tmp, 'qc', 'vrt.toml'), 'name="qc-worker"\nmainModule="main.js"\ncompatibilityDate="2024-09-25"\n\n[[queueConsumers]]\nqueue="cli-queue"\ndeadLetterQueue="cli-dlq"\nmaxBatchSize=5\nmaxBatchTimeoutMs=1000\nmaxRetries=2\nretryDelaySeconds=3\nmaxConcurrency=4\n\n[bindings]\nversionMetadata="CF_VERSION_METADATA"\nworkerLoaders=["LOADER"]\nunsafeEvals=["UNSAFE"]\nimages=["IMAGES"]\nbrowser=["BROWSER"]\n\n[bindings.analyticsEngine]\nAE="weather"\n\n[bindings.ratelimit]\nRL={namespaceId="1001",limit=1500,period=60}\n\n[bindings.sendEmail]\nEMAIL={allowedSenderAddresses=["ops@example.com"],allowedDestinationAddresses=["a@example.com","b@example.com"]}\nPIN={destinationAddress="test@example.com"}\n\n[bindings.flagship]\nFLAGS="checkout"\n\n[bindings.vectorize]\nVECTORIZE={index_name="docs-index",dimensions=3,metric="cosine"}\n\n[bindings.hyperdrive]\nDB="edge-db"\n\n[bindings.k2]\nSTREAM="events_01"\n\n[bindings.secretsStore]\nSECRET={storeId="default",secretName="api-key"}\n\n[observability]\nenabled=true\nlogsEnabled=true\nheadSamplingRatePpm=250000\ninvocationLogs=false\n\n[[tailConsumers]]\nservice="tail-target"\n\n[[streamingTailConsumers]]\nservice="stream-target"\n\n[quotas]\ncpuMs=100\nmemoryMb=128\nsubrequests=50\noutboundConnections=8\n\n[bindings.service]\nSVC="tail-target"\nRPC={service="stream-target",entrypoint="Api",props={z=1,region="test"}}\n')
+  writeFileSync(join(tmp, 'qc', 'vrt.toml'), 'name="qc-worker"\nmainModule="main.js"\ncompatibilityDate="2024-09-25"\n\n[[queueConsumers]]\nqueue="cli-queue"\ndeadLetterQueue="cli-dlq"\nmaxBatchSize=5\nmaxBatchTimeoutMs=1000\nmaxRetries=2\nretryDelaySeconds=3\nmaxConcurrency=4\n\n[bindings]\nversionMetadata="CF_VERSION_METADATA"\nworkerLoaders=["LOADER"]\nunsafeEvals=["UNSAFE"]\nimages=["IMAGES"]\nbrowser=["BROWSER"]\n\n[bindings.analyticsEngine]\nAE="weather"\n\n[bindings.ratelimit]\nRL={namespaceId="1001",limit=1500,period=60}\n\n[bindings.sendEmail]\nEMAIL={allowedSenderAddresses=["ops@example.com"],allowedDestinationAddresses=["a@example.com","b@example.com"]}\nPIN={destinationAddress="test@example.com"}\n\n[bindings.flagship]\nFLAGS="checkout"\n\n[bindings.vectorize]\nVECTORIZE={index_name="docs-index",dimensions=3,metric="cosine"}\n\n[bindings.hyperdrive]\nDB="edge-db"\n\n[bindings.pg]\nPG="edge-pg"\n\n[bindings.k2]\nSTREAM="events_01"\n\n[bindings.secretsStore]\nSECRET={storeId="default",secretName="api-key"}\n\n[observability]\nenabled=true\nlogsEnabled=true\nheadSamplingRatePpm=250000\ninvocationLogs=false\n\n[[tailConsumers]]\nservice="tail-target"\n\n[[streamingTailConsumers]]\nservice="stream-target"\n\n[quotas]\ncpuMs=100\nmemoryMb=128\nsubrequests=50\noutboundConnections=8\n\n[bindings.service]\nSVC="tail-target"\nRPC={service="stream-target",entrypoint="Api",props={z=1,region="test"}}\n')
   writeFileSync(join(tmp, 'qc', 'flagship.json'), JSON.stringify({
     checkout: {
       flags: {
@@ -1125,6 +1182,38 @@ new_classes=["KvCounter"]
   assert.match(await runErr(['hyperdrive', 'create', 'edge-db', '--origin', 'postgres://user:pw@db.internal/app', '--user', 'app_user', '--profile', 'e2e'], 'x'), /must not embed credentials/)
   assert.match(await runErr(['hyperdrive', 'create', 'Bad', '--origin', 'postgres://db.internal/app', '--user', 'app_user', '--profile', 'e2e'], 'x'), /plane id shape/)
 
+  const createdPg = JSON.parse(await run(['pg', 'create', 'edge-pg', '--endpoint', 'https://pg.example.com', '--tenant-slug', 'tenant-edge', '--profile', 'e2e'], 'pg-secret\n')).pgTenant
+  assert.equal(createdPg.name, 'edge-pg')
+  assert.equal(createdPg.credentialConfigured, true)
+  assert.equal(JSON.stringify(createdPg).includes('pg-secret'), false)
+  assert.equal(JSON.parse(await run(['pg', 'list', '--profile', 'e2e'])).pgTenants.length, 1)
+  assert.equal(JSON.parse(await run(['pg', 'get', 'edge-pg', '--profile', 'e2e'])).pgTenant.pg_id, createdPg.pg_id)
+  const rotatedPgCredential = JSON.parse(await run(['pg', 'credential', 'edge-pg', '--profile', 'e2e'], 'pg-secret-2\n'))
+  assert.equal(rotatedPgCredential.credentialConfigured, true)
+  assert.equal(JSON.stringify(rotatedPgCredential).includes('pg-secret-2'), false)
+  assert.equal(pgCredentialPuts.at(-1).token, 'pg-secret-2')
+  const updatedPg = JSON.parse(await run(['pg', 'update', 'edge-pg', '--endpoint', 'https://pg2.example.com', '--tenant-slug', 'tenant-edge-2', '--read-only', '--profile', 'e2e']))
+  assert.equal(updatedPg.pgTenant.endpoint, 'https://pg2.example.com')
+  assert.equal(updatedPg.pgTenant.tenant_slug, 'tenant-edge-2')
+  assert.equal(updatedPg.pgTenant.read_only, true)
+  assert.equal(updatedPg.pgTenant.credential_version, undefined)
+  assert.equal(JSON.stringify(updatedPg).includes('pg-secret-2'), false)
+  assert.match(await runErr(['pg', 'update', 'edge-pg', '--read-only', '--read-write', '--profile', 'e2e']), /only one of --read-only or --read-write/)
+  assert.match(await runErr(['pg', 'update', 'edge-pg', '--profile', 'e2e']), /requires at least one/)
+  assert.equal(pgCredentialPuts.at(-1).token, 'pg-secret-2')
+  JSON.parse(await run(['pg', 'create', 'scratch-pg', '--endpoint', 'https://pg.example.com/scratch', '--tenant-slug', 'tenant-scratch', '--profile', 'e2e'], 'scratch-pg-secret\n'))
+  assert.equal(JSON.parse(await run(['pg', 'delete', 'scratch-pg', '--profile', 'e2e'])).deleted, true)
+  const noCredentialPgResponse = await fetch(`http://127.0.0.1:${port}/api/v1/cells/local/pg`, {
+    method: 'POST',
+    headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' },
+    body: JSON.stringify({ teamId: 'e2e', name: 'no-credential-pg', endpoint: 'https://pg.example.com', tenantSlug: 'tenant-none' }),
+  })
+  assert.equal(noCredentialPgResponse.status, 201)
+  assert.match(await runErr(['pg', 'create', 'edge-pg', '--endpoint', 'https://pg.example.com', '--tenant-slug', 'tenant-edge', '--profile', 'e2e'], 'another-secret'), /PG tenant already exists/)
+  assert.match(await runErr(['pg', 'create', 'bad-endpoint', '--endpoint', 'https://user:pw@pg.example.com/query', '--tenant-slug', 'tenant-x', '--profile', 'e2e'], 'x'), /must not embed credentials/)
+  assert.match(await runErr(['pg', 'create', 'query-endpoint', '--endpoint', 'https://pg.example.com?x=1', '--tenant-slug', 'tenant-x', '--profile', 'e2e'], 'x'), /query or fragment/)
+  assert.match(await runErr(['pg', 'create', 'bad-slug', '--endpoint', 'https://pg.example.com', '--tenant-slug', 'bad.slug', '--profile', 'e2e'], 'x'), /tenant slug/)
+
   const createdK2 = JSON.parse(await run(['k2', 'create', 'events_01', '--profile', 'e2e'])).stream
   assert.equal(createdK2.name, 'events_01')
   assert.match(createdK2.stream_id, /^[0-9a-f]{32}$/)
@@ -1343,6 +1432,7 @@ deleted_classes=["OldDO"]
     { name: 'FLAGS', type: 'FLAGSHIP', resourceId: 'checkout' },
     { name: 'IMAGES', type: 'IMAGES', resourceId: 'images' },
     { name: 'LOADER', type: 'WORKER_LOADER', resourceId: 'loader' },
+    { name: 'PG', type: 'PG', resourceId: `vrtpg:${createdPg.pg_id}`, permissionRead: true, permissionWrite: true },
     { name: 'PIN', type: 'SEND_EMAIL', resourceId: 'PIN', destinationAddress: 'test@example.com' },
     { name: 'RL', type: 'RATELIMIT', resourceId: '1001:1500:60' },
     { name: 'RPC', type: 'SERVICE', resourceId: 'e2e:stream-target', entrypoint: 'Api', props: '{"region":"test","z":1}' },
@@ -1354,6 +1444,7 @@ deleted_classes=["OldDO"]
   ])
   assert.match(await runErr(['vectorize', 'delete', 'docs-index', '--profile', 'e2e']), /referenced by a version/)
   assert.match(await runErr(['hyperdrive', 'delete', 'edge-db', '--profile', 'e2e']), /referenced by a version/)
+  assert.match(await runErr(['pg', 'delete', 'edge-pg', '--profile', 'e2e']), /referenced by a version/)
   assert.match(await runErr(['k2', 'delete', 'events_01', '--profile', 'e2e']), /referenced by a version/)
   JSON.parse(await run(['vectorize', 'create', 'scratch-index', '--dimensions', '2', '--metric', 'euclidean', '--profile', 'e2e']))
   assert.equal(JSON.parse(await run(['vectorize', 'delete', 'scratch-index', '--profile', 'e2e'])).purged, true)
@@ -1389,6 +1480,11 @@ deleted_classes=["OldDO"]
   assert.match(await runErr(['deploy', '--profile', 'e2e', join(tmp, 'qc-bad')]), /has no credential/)
   assert.equal(workers.has('e2e:qc-bad-worker'), false)
   assert.equal(deployBodies.length, deployBodiesBeforeNoCredential)
+  writeFileSync(join(tmp, 'qc-bad', 'vrt.toml'), 'name="qc-bad-worker"\nmainModule="main.js"\ncompatibilityDate="2024-09-25"\n\n[bindings.pg]\nPG="no-credential-pg"\n')
+  const deployBodiesBeforeNoPgCredential = deployBodies.length
+  assert.match(await runErr(['deploy', '--profile', 'e2e', join(tmp, 'qc-bad')]), /has no credential/)
+  assert.equal(workers.has('e2e:qc-bad-worker'), false)
+  assert.equal(deployBodies.length, deployBodiesBeforeNoPgCredential)
   writeFileSync(join(tmp, 'qc-bad', 'vrt.toml'), 'name="qc-bad-worker"\nmainModule="main.js"\ncompatibilityDate="2024-09-25"\n\n[bindings.ratelimit]\nRL={namespaceId="1001",limit=1500,period=30}\n')
   assert.match(await runErr(['deploy', '--profile', 'e2e', join(tmp, 'qc-bad')]), /period must be 10 or 60/)
   assert.equal(workers.has('e2e:qc-bad-worker'), false)
