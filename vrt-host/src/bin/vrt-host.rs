@@ -611,17 +611,17 @@ async fn run_async(
                 "cacheUpper configured but its env is empty; shared cache tier disabled"
             );
         } else {
-            match vrt_host::wc_shared::RedisSharedTier::connect(&url, upper.timeout_ms).await {
+            match vrt_host::wc_shared::RedisSharedTier::new(&url, upper.timeout_ms) {
                 Ok(tier) => {
                     let _ = ingress_state
                         .cache_store()
                         .set_shared(std::sync::Arc::new(tier));
-                    tracing::info!("workers cache shared tier connected");
+                    tracing::info!("workers cache shared tier configured (lazy connect)");
                 }
                 Err(error) => {
                     tracing::warn!(
                         error = %error,
-                        "cacheUpper connect failed; shared cache tier disabled"
+                        "cacheUpper URL invalid; shared cache tier disabled"
                     );
                 }
             }
