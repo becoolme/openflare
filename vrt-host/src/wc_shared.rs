@@ -370,22 +370,51 @@ fn base_of_key(key: &str) -> &str {
 /// Redis/Kvrocks shared tier: one Redis hash per base key (field = variant),
 /// a tag SET per (tenant, tag), bounded commands with a timeout. Any command
 /// error/timeout surfaces as `SharedError` and the ingress degrades locally.
+/// One lazy reconnect attempt per window. A Redis that is down at startup
+/// therefore keeps the host local-only but recovers automatically when the
+/// backend appears, without a host restart.
+const REDIS_RETRY_AFTER: Duration = Duration::from_secs(5);
+
 pub struct RedisSharedTier {
-    conn: ConnectionManager,
+    client: redis::Client,
+    conn: tokio::sync::Mutex<Option<ConnectionManager>>,
+    last_attempt: std::sync::Mutex<Option<std::time::Instant>>,
     timeout: Duration,
 }
 
 impl RedisSharedTier {
-    pub async fn connect(url: &str, timeout_ms: u64) -> Result<Self, SharedError> {
+    /// Build the adapter without connecting: the first command attempts a
+    /// bounded lazy connect. An invalid URL fails here (configuration
+    /// error); a valid but unreachable URL is retried with backoff.
+    pub fn new(url: &str, timeout_ms: u64) -> Result<Self, SharedError> {
         let client = redis::Client::open(url).map_err(|e| SharedError(e.to_string()))?;
-        let conn = client
-            .get_connection_manager()
-            .await
-            .map_err(|e| SharedError(e.to_string()))?;
         Ok(Self {
-            conn,
+            client,
+            conn: tokio::sync::Mutex::new(None),
+            last_attempt: std::sync::Mutex::new(None),
             timeout: Duration::from_millis(timeout_ms.max(1)),
         })
+    }
+
+    async fn connection(&self) -> Result<ConnectionManager, SharedError> {
+        if let Some(conn) = self.conn.lock().await.as_ref() {
+            return Ok(conn.clone());
+        }
+        {
+            let mut last = self
+                .last_attempt
+                .lock()
+                .map_err(|_| SharedError("shared tier lock poisoned".to_string()))?;
+            if let Some(at) = *last {
+                if at.elapsed() < REDIS_RETRY_AFTER {
+                    return Err(SharedError("shared tier reconnecting".to_string()));
+                }
+            }
+            *last = Some(std::time::Instant::now());
+        }
+        let manager = self.cmd(self.client.get_connection_manager()).await?;
+        *self.conn.lock().await = Some(manager.clone());
+        Ok(manager)
     }
 
     async fn cmd<F, T>(&self, future: F) -> Result<T, SharedError>
@@ -404,7 +433,7 @@ impl RedisSharedTier {
         let mut cursor = "0".to_string();
         let mut out = Vec::new();
         loop {
-            let mut conn = self.conn.clone();
+            let mut conn = self.connection().await?;
             let (next, batch): (String, Vec<String>) = self
                 .cmd(
                     redis::cmd("SCAN")
@@ -429,7 +458,7 @@ impl RedisSharedTier {
         if keys.is_empty() {
             return Ok(0);
         }
-        let mut conn = self.conn.clone();
+        let mut conn = self.connection().await?;
         let _: () = self
             .cmd(redis::cmd("DEL").arg(keys).query_async(&mut conn))
             .await?;
@@ -458,7 +487,7 @@ impl SharedTier for RedisSharedTier {
         req: &HeaderMap,
         now: SystemTime,
     ) -> Result<Option<Entry>, SharedError> {
-        let mut conn = self.conn.clone();
+        let mut conn = self.connection().await?;
         let map: HashMap<String, String> = self.cmd(conn.hgetall(redis_key(base))).await?;
         for raw in map.values() {
             let Ok(record) = serde_json::from_str::<SharedRecord>(raw) else {
@@ -498,7 +527,7 @@ impl SharedTier for RedisSharedTier {
                     .ignore();
             }
         }
-        let mut conn = self.conn.clone();
+        let mut conn = self.connection().await?;
         let _: () = self.cmd(pipe.query_async(&mut conn)).await?;
         Ok(())
     }
@@ -514,10 +543,10 @@ impl SharedTier for RedisSharedTier {
         let mut removed = 0usize;
         for tag in &want {
             let idx = tag_key(tenant, tag);
-            let mut conn = self.conn.clone();
+            let mut conn = self.connection().await?;
             let members: Vec<String> = self.cmd(conn.smembers(&idx)).await?;
             for key in members {
-                let mut conn = self.conn.clone();
+                let mut conn = self.connection().await?;
                 let map: HashMap<String, String> = self.cmd(conn.hgetall(&key)).await?;
                 let mut fields = Vec::new();
                 for (field, raw) in &map {
@@ -534,17 +563,17 @@ impl SharedTier for RedisSharedTier {
                 }
                 if !fields.is_empty() {
                     removed += fields.len();
-                    let mut conn = self.conn.clone();
+                    let mut conn = self.connection().await?;
                     let _: () = self.cmd(conn.hdel(&key, fields)).await?;
                 }
-                let mut conn = self.conn.clone();
+                let mut conn = self.connection().await?;
                 let remaining: usize = self.cmd(conn.hlen(&key)).await?;
                 if remaining == 0 {
-                    let mut conn = self.conn.clone();
+                    let mut conn = self.connection().await?;
                     let _: () = self.cmd(conn.del(&key)).await?;
                 }
             }
-            let mut conn = self.conn.clone();
+            let mut conn = self.connection().await?;
             let _: () = self.cmd(conn.del(&idx)).await?;
         }
         Ok(removed)
@@ -660,7 +689,7 @@ mod tests {
         let Ok(url) = std::env::var("VRT_TEST_REDIS_URL") else {
             return;
         };
-        let tier = RedisSharedTier::connect(&url, 1_000).await.unwrap();
+        let tier = RedisSharedTier::new(&url, 1_000).unwrap();
         let tenant = format!("rt-{}", std::process::id());
         let worker = "w";
         let base = format!("{tenant}\u{1f}{worker}\u{1f}v\u{1f}default\u{1f}/rt?");
@@ -676,6 +705,27 @@ mod tests {
             .await
             .unwrap()
             .is_none());
+    }
+
+    #[tokio::test]
+    async fn redis_tier_lazy_connect_degrades_fast_and_backs_off() {
+        // Nothing listens on port 1: the first lazy connect must fail within
+        // the command timeout, and an immediate retry must be suppressed by
+        // the backoff (no second blocking connect).
+        let tier = RedisSharedTier::new("redis://127.0.0.1:1", 100).unwrap();
+        let base = "t\u{1f}w\u{1f}v\u{1f}default\u{1f}/lazy?";
+        let first = std::time::Instant::now();
+        assert!(tier
+            .get(base, &HeaderMap::new(), SystemTime::now())
+            .await
+            .is_err());
+        assert!(first.elapsed() < Duration::from_secs(2));
+        let second = std::time::Instant::now();
+        assert!(tier
+            .get(base, &HeaderMap::new(), SystemTime::now())
+            .await
+            .is_err());
+        assert!(second.elapsed() < Duration::from_millis(100));
     }
 
 }

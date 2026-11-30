@@ -120,19 +120,28 @@ pub struct KeyPlan {
     pub head: bool,
 }
 
+/// Public HTTP requests always target the default export.
+pub const DEFAULT_ENTRYPOINT: &str = "default";
+
 /// Build the base key: tenant/worker/(version|*)/entrypoint/path+query.
-/// Host is deliberately excluded (CF semantics).
+/// Host is deliberately excluded (CF semantics). The entrypoint segment is
+/// explicit so named entrypoints (A3) can never share a key with the
+/// default export; an empty or separator-bearing name disables caching.
 pub fn key_plan(
     tenant_id: &str,
     worker_id: &str,
     version_id: &str,
     cross_version: bool,
+    entrypoint: &str,
     include_query: &[String],
     exclude_query: &[String],
     uri: &axum::http::Uri,
     method: &Method,
 ) -> Option<KeyPlan> {
-    if !matches!(*method, Method::GET | Method::HEAD) {
+    if !matches!(*method, Method::GET | Method::HEAD)
+        || entrypoint.is_empty()
+        || entrypoint.contains('\u{1f}')
+    {
         return None;
     }
     let path = uri.path();
@@ -140,7 +149,7 @@ pub fn key_plan(
     let version = if cross_version { "*" } else { version_id };
     Some(KeyPlan {
         key: format!(
-            "{tenant_id}\u{1f}{worker_id}\u{1f}{version}\u{1f}default\u{1f}{path}?{query}"
+            "{tenant_id}\u{1f}{worker_id}\u{1f}{version}\u{1f}{entrypoint}\u{1f}{path}?{query}"
         ),
         head: *method == Method::HEAD,
     })
@@ -1170,13 +1179,13 @@ mod tests {
     #[test]
     fn key_query_include_exclude() {
         let uri: axum::http::Uri = "/p?b=2&a=1&utm=z&c=3".parse().unwrap();
-        let all = key_plan("t", "w", "v", false, &[], &[], &uri, &Method::GET).unwrap();
+        let all = key_plan("t", "w", "v", false, "default", &[], &[], &uri, &Method::GET).unwrap();
         assert!(all.key.ends_with("/p?a=1&b=2&c=3&utm=z"));
         let inc = vec!["a".to_string(), "b".to_string()];
-        let only = key_plan("t", "w", "v", false, &inc, &[], &uri, &Method::GET).unwrap();
+        let only = key_plan("t", "w", "v", false, "default", &inc, &[], &uri, &Method::GET).unwrap();
         assert!(only.key.ends_with("/p?a=1&b=2"));
         let exc = vec!["utm".to_string()];
-        let without = key_plan("t", "w", "v", false, &[], &exc, &uri, &Method::GET).unwrap();
+        let without = key_plan("t", "w", "v", false, "default", &[], &exc, &uri, &Method::GET).unwrap();
         assert!(without.key.ends_with("/p?a=1&b=2&c=3"));
     }
 
@@ -1359,11 +1368,11 @@ mod tests {
     #[test]
     fn key_excludes_host_and_scopes_version() {
         let uri: axum::http::Uri = "/a/b?x=1".parse().unwrap();
-        let k = key_plan("t", "w", "v1", false, &[], &[], &uri, &Method::GET).unwrap();
+        let k = key_plan("t", "w", "v1", false, "default", &[], &[], &uri, &Method::GET).unwrap();
         assert_eq!(k.key, "t\u{1f}w\u{1f}v1\u{1f}default\u{1f}/a/b?x=1");
-        let k = key_plan("t", "w", "v1", true, &[], &[], &uri, &Method::GET).unwrap();
+        let k = key_plan("t", "w", "v1", true, "default", &[], &[], &uri, &Method::GET).unwrap();
         assert!(k.key.contains("\u{1f}*\u{1f}"));
-        assert!(key_plan("t", "w", "v1", false, &[], &[], &uri, &Method::POST).is_none());
+        assert!(key_plan("t", "w", "v1", false, "default", &[], &[], &uri, &Method::POST).is_none());
     }
     #[test]
     fn swr_serves_stale_for_background_update() {
@@ -1478,6 +1487,130 @@ mod tests {
             store.get(base, &HeaderMap::new(), now()),
             Lookup::Miss
         ));
+    }
+
+    #[tokio::test]
+    async fn two_pods_share_the_upper_tier() {
+        use crate::wc_shared::{InMemorySharedTier, SharedTier};
+        let shared = std::sync::Arc::new(InMemorySharedTier::new());
+        let pod_a = Store::with_shared(shared.clone());
+        let pod_b = Store::with_shared(shared.clone());
+        let base = "t\u{1f}w\u{1f}v\u{1f}default\u{1f}/x?";
+        let entry = Entry {
+            status: StatusCode::OK,
+            version: Version::HTTP_11,
+            headers: vec![],
+            body: Bytes::from_static(b"x"),
+            stored_at: now(),
+            fresh_for: Duration::from_secs(60),
+            stale_for: Duration::ZERO,
+            swr_for: Duration::ZERO,
+            no_cache: false,
+            vary: vec![],
+            tags: vec![],
+            size: 0,
+        };
+        assert!(pod_a.put_tiered(base, entry).await);
+        // Another pod has no local copy; the upper hit backfills it.
+        assert!(matches!(
+            pod_b.get_tiered(base, &HeaderMap::new(), now()).await,
+            Lookup::Hit(_)
+        ));
+        assert!(matches!(
+            pod_b.get(base, &HeaderMap::new(), now()),
+            Lookup::Hit(_)
+        ));
+        // A worker purge fans out to the upper; a fresh pod sees nothing.
+        assert_eq!(pod_a.purge_worker_tiered("t", "w").await, 1);
+        assert!(shared
+            .get(base, &HeaderMap::new(), now())
+            .await
+            .unwrap()
+            .is_none());
+        let pod_c = Store::with_shared(shared.clone());
+        assert!(matches!(
+            pod_c.get_tiered(base, &HeaderMap::new(), now()).await,
+            Lookup::Miss
+        ));
+        // The already-backfilled lower copy on B is purged by B's own purge.
+        assert!(matches!(
+            pod_b.get(base, &HeaderMap::new(), now()),
+            Lookup::Hit(_)
+        ));
+        pod_b.purge_worker_tiered("t", "w").await;
+    }
+
+    #[tokio::test]
+    async fn shared_failure_degrades_to_local_only() {
+        use crate::wc_shared::{SharedError, SharedTier};
+        struct Down;
+        #[async_trait::async_trait]
+        impl SharedTier for Down {
+            async fn get(
+                &self,
+                _: &str,
+                _: &HeaderMap,
+                _: SystemTime,
+            ) -> Result<Option<Entry>, SharedError> {
+                Err(SharedError("down".into()))
+            }
+            async fn put(&self, _: &str, _: &Entry) -> Result<(), SharedError> {
+                Err(SharedError("down".into()))
+            }
+            async fn purge_worker(&self, _: &str, _: &str) -> Result<usize, SharedError> {
+                Err(SharedError("down".into()))
+            }
+            async fn purge_tags(&self, _: &str, _: &[String]) -> Result<usize, SharedError> {
+                Err(SharedError("down".into()))
+            }
+            async fn purge_prefix(&self, _: &str, _: &str) -> Result<usize, SharedError> {
+                Err(SharedError("down".into()))
+            }
+            async fn purge_all(&self, _: &str) -> Result<usize, SharedError> {
+                Err(SharedError("down".into()))
+            }
+        }
+        let store = Store::with_shared(std::sync::Arc::new(Down));
+        let base = "t\u{1f}w\u{1f}v\u{1f}default\u{1f}/y?";
+        // No fake hit while the upper is down; the local path still works.
+        assert!(matches!(
+            store.get_tiered(base, &HeaderMap::new(), now()).await,
+            Lookup::Miss
+        ));
+        let entry = Entry {
+            status: StatusCode::OK,
+            version: Version::HTTP_11,
+            headers: vec![],
+            body: Bytes::from_static(b"y"),
+            stored_at: now(),
+            fresh_for: Duration::from_secs(60),
+            stale_for: Duration::ZERO,
+            swr_for: Duration::ZERO,
+            no_cache: false,
+            vary: vec![],
+            tags: vec![],
+            size: 0,
+        };
+        assert!(store.put_tiered(base, entry).await);
+        assert!(matches!(
+            store.get(base, &HeaderMap::new(), now()),
+            Lookup::Hit(_)
+        ));
+        assert_eq!(store.purge_worker_tiered("t", "w").await, 1);
+    }
+
+    #[test]
+    fn entrypoint_is_part_of_the_key() {
+        let uri: axum::http::Uri = "/x?a=1".parse().unwrap();
+        let default =
+            key_plan("t", "w", "v", false, "default", &[], &[], &uri, &Method::GET).unwrap();
+        let named = key_plan("t", "w", "v", false, "api", &[], &[], &uri, &Method::GET).unwrap();
+        assert_ne!(default.key, named.key);
+        assert!(named.key.contains("\u{1f}api\u{1f}"));
+        assert!(key_plan("t", "w", "v", false, "", &[], &[], &uri, &Method::GET).is_none());
+        assert!(
+            key_plan("t", "w", "v", false, "a\u{1f}b", &[], &[], &uri, &Method::GET).is_none()
+        );
     }
 
 }

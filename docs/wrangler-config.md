@@ -211,7 +211,7 @@ before they reach stderr, so config values are not echoed back.
 | `main` | supported — entrypoint module path | `project_cfg.rs:543` |
 | `compatibility_date` | supported — passed through to workerd | `project_cfg.rs:546` |
 | `compatibility_flags` | supported — array of strings | `project_cfg.rs:552` |
-| `vars` | supported — string table; non-strings JSON-encoded as text bindings | `project_cfg.rs:565` |
+| `vars` | supported — standalone non-strings JSON-encode as text bindings; control-plane deploy preserves them as typed version-scoped `jsonVars` | `project_cfg.rs:565` |
 | `kv_namespaces` | supported — see [KV](bindings/kv.md); per-entry keys `binding`, `id`, `preview_id`, `remote` | `project_cfg.rs:578` |
 | `d1_databases` | supported — see [D1](bindings/d1.md); per-entry keys `binding`, `database_name`, `database_id`, `preview_database_id`, `remote` | `project_cfg.rs:601` |
 | `hyperdrive` | supported — see [Hyperdrive](bindings/hyperdrive.md); per-entry keys `binding`, `id`, `database_tenant`, `localConnectionString`, `remote` | `project_cfg.rs:639` |
@@ -220,7 +220,7 @@ before they reach stderr, so config values are not echoed back.
 | `services` | supported — see [Service bindings](bindings/service-bindings.md); `binding`, `service`, `entrypoint` (named entrypoint), `props` (JSON object for `ctx.props`, max 8 KiB); validated at pack | `project_cfg.rs:788` |
 | `worker_loaders` | supported — see [Worker loaders](bindings/worker-loaders.md); per-entry key `binding` only | `project_cfg.rs:820` |
 | `analytics_engine_datasets` | supported — see [Analytics Engine](bindings/analytics-engine.md); per-entry keys `binding`, `dataset`, `remote` | `project_cfg.rs:821` |
-| `pg` | supported — vrt-native Postgres binding (`binding`, `id`, `endpoint`, `tenant_slug`, `read_only`); credentials never in toml | `project_cfg.rs:846` |
+| `pg` | supported — vrt-native Postgres binding (`binding`, `id`, `endpoint`, `tenant_slug`, `read_only`); credentials never in toml. Control-plane deploy resolves `id` as a plane PG tenant resource name/id; the provider credential payload remains authoritative for endpoint/slug/readOnly. See [PG](bindings/pg.md) | `project_cfg.rs:846` |
 | `queues` | supported — see [Queues](bindings/queues.md); `producers` (`binding`, `queue`, `delivery_delay`) and `consumers` (`queue`, `max_batch_size`, `max_batch_timeout`, `max_retries`, `dead_letter_queue`, `retry_delay`, `max_concurrency`) | `project_cfg.rs:875` |
 | `unsafe` | partial — `[[unsafe.bindings]]` with `type = "unsafe_eval"` only: `env.<name>` is workerd's `UnsafeEval` object (`.eval`, `.newFunction`, `.newAsyncFunction`, `.newWasmModule`); global `eval`/`new Function` stay blocked in request handlers. Other `type` values fail closed (every other binding kind has a first-class key or no runtime support); other `[unsafe]` keys (`capnp`, `metadata`, …) inject raw workerd/upload structures and are refused | `project_cfg.rs:972` |
 | `observability` | partial — Worker Logs gates + head sampling applied by the platform `vrt-tail` collector: `enabled`/`logs.enabled` `false` renders NO collector (nothing collected); `logs.head_sampling_rate` (or the deprecated top-level `head_sampling_rate` alias; when both are present `logs.*` wins, matching CF's authoritative slot) keeps that fraction of INVOCATIONS whole, decided per invocation (a dropped invocation keeps none of its records; deterministic FNV-1a over `scriptName`+`eventTimestamp`+`durableObjectId`); the rate crosses the signed wire as integer ppm `headSamplingRatePpm` (0..1_000_000 — canonical JSON is safe-integer-only), so effective granularity is 1e-6; `logs.invocation_logs` `false` drops only the outcome record. The table inherits into `[env.*]` like upstream wrangler (it is NOT in `NON_INHERITABLE_ENV_KEYS`) and an env block deep-merges onto the inherited table, so a top-level `enabled = false` or `logs.invocation_logs = false` stays in force in every named environment unless that environment overrides the exact key. `traces`, `persist`, `destinations` and other keys fail closed | `project_cfg.rs:991` |
@@ -286,7 +286,12 @@ Also type-checked then dropped inside supported blocks:
   (standalone: same as `of hostnames add`). Standalone has no DNS/TLS
   pipeline: the operator must point the domain at the vrt-host listener
   and terminate TLS in front (Caddy/nginx) or serve plain HTTP — same
-  responsibility CF assigns to a zone it does not manage.
+  responsibility CF assigns to a zone it does not manage. Control-plane
+  deploy additionally preserves the route provenance in process: custom
+  domains and native `hostnames` are auto-claimable, while plain pattern
+  routes must name an already attached `VERIFIED` hostname unless the same
+  hostname is also claimable. The remote/standalone wire remains the
+  historical merged `hostnames` shape.
 
 ## Rejected
 

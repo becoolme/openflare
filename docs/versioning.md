@@ -618,8 +618,20 @@ write the active pointer.
   script redacts bearer tokens in every diagnostic and tears the stack
   down on failure.
 
+## Control-plane CLI
+
+Control-plane deploy translates `[version_metadata]` into the plane version
+record when configured. The control plane synthesizes the runtime
+`{id, tag, timestamp}` object; the CLI validates the binding name and does not
+send it as a resource binding. `of deploy --tag <tag>` is carried on the
+deploy-source version when non-empty, bounded to 128 UTF-16 code units, and is
+part of the plane runtime fingerprint. Empty or absent tags are untagged and
+the CLI omits the wire field for compatibility with older planes. Rollback
+reactivates the target version's own stored tag.
+
 ## Changelog
 
+- 2026-11-29: documented control-plane `version_metadata` deploy translation and `--tag` version metadata.
 - 2026-11-23: real-machine compose acceptance for the version
   lifecycle (`scripts/e2e-versioning.sh` plus its `node:test` guards).
   No runtime behavior change.

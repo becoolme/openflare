@@ -387,6 +387,59 @@ fn capnp_assembly_renders_and_materializes_embeds() {
     assert!(assembler.assemble(&tenant2, 7, 1).is_err());
 }
 
+/// Regression for the duplicateBundle tenant wedge: two workers in one
+/// tenant running the SAME code share an artifact digest. Assembly must
+/// fetch that bundle once and still render — before the dedupe, the
+/// bundle list carried the digest twice, `match_bundles` failed closed
+/// on duplicateBundle, and every render for the tenant wedged: no
+/// hostname, var or deployment change ever materialized (observed live
+/// after deploying identical code to a second worker).
+#[test]
+fn capnp_assembly_dedupes_shared_worker_digests() {
+    let fx = Fixture::new();
+    let source = Arc::new(MemoryBundleSource::default());
+    let cache = Arc::new(BundleCache::new(fx.dir.path().join("cache")));
+    let bundle = vrt_config::VersionBundle::from_pack(&serde_json::json!({
+        "mainModule": "main.js",
+        "modules": { "main.js": "export default { fetch() { return new Response('ok') } }" },
+        "compatibilityDate": "2024-01-01",
+    }))
+    .unwrap();
+    source.insert_aliased(bundle.digest(), bundle.stored_document());
+    let sys_digest = source.insert(b"export default class { fetch() { return new Response('sys') } }");
+    let params = assemble_test_params(sys_digest);
+    let assembler = Assembler::new(
+        PathBuf::from("/bin/true"),
+        fx.work_root(),
+        cache,
+        source,
+        EmitMode::Capnp { params },
+        Default::default(),
+        Default::default(),
+        vec![],
+        std::sync::Arc::new(vrt_host::render_inputs::StaticRenderInputs(
+            Default::default(),
+        )),
+    );
+    // Same digest twice in one tenant: the pre-fix wedge case.
+    let shared = tenant(
+        "t-shared",
+        vec![
+            worker("w1", "a.test", bundle.digest()),
+            worker("w2", "b.test", bundle.digest()),
+        ],
+    );
+    let spec = assembler
+        .assemble(&shared, 7, 3)
+        .expect("shared digest across workers must assemble");
+    assert!(spec.worker_endpoints.contains_key("w1"));
+    assert!(spec.worker_endpoints.contains_key("w2"));
+    // And the control case still fails closed: a digest listed in the
+    // bundle set with no matching worker is a corrupted envelope, not
+    // something to tolerate. (Covered by the missing-bundle case above;
+    // duplicate detection itself stays in vrt-config's render tests.)
+}
+
 // ------------------------------------------------------------------
 // T13/M2 — per-tenant uid/gid isolation policy
 // ------------------------------------------------------------------

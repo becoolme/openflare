@@ -308,6 +308,11 @@ pub fn load_worker_meta_for_env_preview_sandbox(
                 .unwrap_or_default();
             LocalError::WorkerOwned(format!("vrt.toml parse{where_}: {msg}"))
         })?;
+        if !meta.route_hostnames.is_empty() || !meta.custom_domains.is_empty() {
+            return Err(LocalError::WorkerOwned(
+                "[VRT_CONFIG_UNSUPPORTED_FIELD] vrt.toml does not support routeHostnames/customDomains; use hostnames for control-plane-claimable hostnames or a wrangler config for route provenance".into(),
+            ));
+        }
         return Ok((meta, MetaSource::VrtToml));
     }
 
@@ -1335,7 +1340,7 @@ fn opt_str_list<'a>(
 /// Same restrictive shape as snapshot-protocol `valid_email`: one `@`,
 /// non-empty local/domain, dotted domain, RFC size caps, limited
 /// ASCII. Normalize-time fail closed mirrors desired-state validation.
-fn valid_email(addr: &str) -> bool {
+pub(crate) fn valid_email(addr: &str) -> bool {
     let Some((local, domain)) = addr.split_once('@') else {
         return false;
     };
@@ -3662,9 +3667,10 @@ fn wrangler_config_to_worker_toml(config: &Value) -> Result<WorkerToml, ProjectC
         wire.insert("assets".into(), Value::Object(a));
     }
     {
-        // MIG-1: standalone has no claim control plane — route-derived
-        // hostnames and native hostnames both become wire `hostnames`
-        // (deduped, order-preserving).
+        // MIG-1: standalone/remote wire keeps the historical merged
+        // `hostnames` shape. Route/custom-domain arrays are also carried
+        // in the in-memory WorkerToml as serde-skipped provenance for
+        // control-plane deploy; they never change remote upload bytes.
         let mut merged: Vec<Value> = Vec::new();
         for key in ["hostnames", "routeHostnames", "customDomains"] {
             if let Some(Value::Array(list)) = obj.get(key) {
@@ -3677,6 +3683,11 @@ fn wrangler_config_to_worker_toml(config: &Value) -> Result<WorkerToml, ProjectC
         }
         if !merged.is_empty() {
             wire.insert("hostnames".into(), Value::Array(merged));
+        }
+        for key in ["routeHostnames", "customDomains"] {
+            if let Some(v @ Value::Array(_)) = obj.get(key) {
+                wire.insert(key.into(), v.clone());
+            }
         }
     }
     if let Some(Value::Array(crons)) = obj.get("crons") {
@@ -3772,6 +3783,7 @@ fn wrangler_config_to_worker_toml(config: &Value) -> Result<WorkerToml, ProjectC
         let mut unsafe_evals = Vec::new();
         let mut images = Vec::new();
         let mut browser = Vec::new();
+        let mut analytics_engine = Map::new();
         let mut flagship = Map::new();
         let mut k2 = Map::new();
         let mut send_email = Map::new();
@@ -3937,6 +3949,13 @@ fn wrangler_config_to_worker_toml(config: &Value) -> Result<WorkerToml, ProjectC
                     // are tenant-scoped via props, no resource reference.
                     browser.push(Value::from(name));
                 }
+                "analyticsEngine" => {
+                    // `[[analytics_engine_datasets]]` — binding name to
+                    // logical dataset. The dataset is validated during
+                    // normalization and again by desired-state validation.
+                    let dataset = b.get("dataset").and_then(|v| v.as_str()).unwrap_or(name);
+                    analytics_engine.insert(name.into(), Value::from(dataset));
+                }
                 "vectorize" => {
                     // `{type:"vectorize", index_name, dimensions,
                     // metric}` → `[bindings].vectorize.<name>`; the
@@ -4029,6 +4048,9 @@ fn wrangler_config_to_worker_toml(config: &Value) -> Result<WorkerToml, ProjectC
         if !browser.is_empty() {
             bind.insert("browser".into(), Value::Array(browser));
         }
+        if !analytics_engine.is_empty() {
+            bind.insert("analyticsEngine".into(), Value::Object(analytics_engine));
+        }
         if !bind.is_empty() {
             wire.insert("bindings".into(), Value::Object(bind));
         }
@@ -4044,8 +4066,16 @@ fn wrangler_config_to_worker_toml(config: &Value) -> Result<WorkerToml, ProjectC
             ));
         }
     }
-    serde_json::from_value::<WorkerToml>(Value::Object(wire))
-        .map_err(|e| invalid_code("VRT_CONFIG_INVALID", "config", &e.to_string()))
+    let mut meta = serde_json::from_value::<WorkerToml>(Value::Object(wire))
+        .map_err(|e| invalid_code("VRT_CONFIG_INVALID", "config", &e.to_string()))?;
+    if let Some(Value::Object(vars)) = obj.get("vars") {
+        for (key, value) in vars {
+            if !value.is_string() {
+                meta.json_vars.insert(key.clone(), value.clone());
+            }
+        }
+    }
+    Ok(meta)
 }
 
 #[cfg(test)]
@@ -4324,6 +4354,8 @@ mod tests {
         );
         assert_eq!(meta.main_module, "m.js");
         assert_eq!(meta.vars.get("N").map(String::as_str), Some("42"));
+        assert_eq!(meta.json_vars.get("N"), Some(&serde_json::json!(42)));
+        assert!(!meta.json_vars.contains_key("A"));
     }
 
     #[test]
@@ -4796,6 +4828,8 @@ console.log("after the payload");
         assert_eq!(meta.main_module, "m.js");
         assert_eq!(meta.vars.get("N").map(|s| s.as_str()), Some("42"));
         assert_eq!(meta.hostnames, vec!["a.example.com"]);
+        assert_eq!(meta.route_hostnames, vec!["a.example.com"]);
+        assert!(meta.custom_domains.is_empty());
         assert_eq!(meta.crons[0].expression, "*/5 * * * *");
         assert_eq!(meta.crons[0].schedule_id, "cfg:w:0");
         // missing kv id → binding name derivation
@@ -4810,6 +4844,18 @@ console.log("after the payload");
     }
 
     #[test]
+    fn native_vrt_toml_rejects_route_provenance_fields() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(
+            dir.path().join("vrt.toml"),
+            "name=\"w\"\nmainModule=\"m.js\"\ncompatibilityDate=\"2025-01-01\"\nrouteHostnames=[\"api.example.com\"]\n",
+        )
+        .unwrap();
+        let err = load_worker_meta(dir.path()).expect_err("native route provenance must fail closed");
+        assert!(format!("{err:?}").contains("VRT_CONFIG_UNSUPPORTED_FIELD"));
+    }
+
+    #[test]
     fn custom_domain_routes_into_hostnames() {
         // `{pattern, custom_domain = true}` — CF CustomDomainRoute: the
         // pattern IS the hostname (uppercase folds to lowercase; zone
@@ -4820,8 +4866,15 @@ console.log("after the payload");
              {pattern=\"api.example.com/*\",zone_name=\"example.com\"}]\n",
         )
         .unwrap();
-        // Both land in standalone `hostnames` (wire merge dedupes).
+        // The compatibility wire field remains merged while provenance is
+        // retained in memory for control-plane deploy.
         assert_eq!(meta.hostnames, vec!["api.example.com"]);
+        assert_eq!(meta.route_hostnames, vec!["api.example.com"]);
+        assert_eq!(meta.custom_domains, vec!["api.example.com"]);
+        let wire = serde_json::to_value(&meta).unwrap();
+        assert_eq!(wire["hostnames"], serde_json::json!(["api.example.com"]));
+        assert!(wire.get("routeHostnames").is_none());
+        assert!(wire.get("customDomains").is_none());
 
         // Multiple custom domains dedup to first-occurrence order (same
         // as `routeHostnames`).
@@ -4846,6 +4899,8 @@ console.log("after the payload");
         )
         .unwrap();
         assert_eq!(meta.hostnames, vec!["one.example.com"]);
+        assert!(meta.route_hostnames.is_empty());
+        assert_eq!(meta.custom_domains, vec!["one.example.com"]);
     }
 
     #[test]
@@ -4859,6 +4914,8 @@ console.log("after the payload");
         )
         .unwrap();
         assert_eq!(meta.hostnames, vec!["on.example.com"]);
+        assert_eq!(meta.route_hostnames, vec!["on.example.com"]);
+        assert!(meta.custom_domains.is_empty());
     }
 
     #[test]
@@ -5235,6 +5292,46 @@ console.log("after the payload");
         // Not an array of tables.
         let dir = wrangler_loader_body("worker_loaders=\"L\"\n");
         assert!(load_worker_meta(dir.path()).is_err());
+    }
+
+    #[test]
+    fn native_vrt_toml_cannot_author_control_plane_json_vars() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(
+            dir.path().join("vrt.toml"),
+            "name=\"w\"\nmainModule=\"m.js\"\ncompatibilityDate=\"2025-01-01\"\njsonVars={N=42}\n",
+        )
+        .unwrap();
+        assert!(load_worker_meta(dir.path()).is_err());
+    }
+
+    #[test]
+    fn analytics_engine_datasets_into_pack_shape() {
+        let dir = wrangler_loader_body(
+            "[[analytics_engine_datasets]]\nbinding=\"WEATHER\"\n\n[[analytics_engine_datasets]]\nbinding=\"METRICS\"\ndataset=\"metrics_dataset\"\n",
+        );
+        let (meta, _) = load_worker_meta(dir.path()).unwrap();
+        let analytics = meta.bindings.unwrap().analytics_engine;
+        assert_eq!(
+            analytics.get("WEATHER").map(String::as_str),
+            Some("WEATHER")
+        );
+        assert_eq!(
+            analytics.get("METRICS").map(String::as_str),
+            Some("metrics_dataset")
+        );
+    }
+
+    #[test]
+    fn analytics_engine_datasets_fail_closed() {
+        for toml in [
+            "[[analytics_engine_datasets]]\nbinding=\"AE\"\ndataset=\"bad-set\"\n",
+            "[[analytics_engine_datasets]]\nbinding=\"AE\"\nversion=2\n",
+            "[[analytics_engine_datasets]]\ndataset=\"weather\"\n",
+        ] {
+            let dir = wrangler_loader_body(toml);
+            assert!(load_worker_meta(dir.path()).is_err(), "{toml}");
+        }
     }
 
     #[test]
