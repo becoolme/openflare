@@ -286,7 +286,12 @@ Also type-checked then dropped inside supported blocks:
   (standalone: same as `of hostnames add`). Standalone has no DNS/TLS
   pipeline: the operator must point the domain at the vrt-host listener
   and terminate TLS in front (Caddy/nginx) or serve plain HTTP — same
-  responsibility CF assigns to a zone it does not manage.
+  responsibility CF assigns to a zone it does not manage. Control-plane
+  deploy additionally preserves the route provenance in process: custom
+  domains and native `hostnames` are auto-claimable, while plain pattern
+  routes must name an already attached `VERIFIED` hostname unless the same
+  hostname is also claimable. The remote/standalone wire remains the
+  historical merged `hostnames` shape.
 
 ## Rejected
 
