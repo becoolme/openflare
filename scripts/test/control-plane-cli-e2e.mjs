@@ -966,6 +966,7 @@ try {
   })
   assert.equal(noCredentialResponse.status, 201)
   assert.match(await runErr(['hyperdrive', 'create', 'edge-db', '--origin', 'postgres://db.internal:5432/app', '--user', 'app_user', '--profile', 'e2e'], 'another-pass'), /Hyperdrive already exists/)
+  assert.match(await runErr(['hyperdrive', 'create', 'query-db', '--origin', 'postgres://db.internal:5432/app?sslmode=require', '--user', 'app_user', '--profile', 'e2e'], 'x'), /without query or fragment/)
   assert.match(await runErr(['hyperdrive', 'create', 'edge-db', '--origin', 'postgres://user:pw@db.internal/app', '--user', 'app_user', '--profile', 'e2e'], 'x'), /must not embed credentials/)
   assert.match(await runErr(['hyperdrive', 'create', 'Bad', '--origin', 'postgres://db.internal/app', '--user', 'app_user', '--profile', 'e2e'], 'x'), /plane id shape/)
 
