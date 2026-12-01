@@ -2810,38 +2810,6 @@ fn explicit_d1_migrations_input(args: &[String]) -> Result<Option<Vec<serde_json
     validate_d1_migrations(values).map(Some)
 }
 
-fn collect_sql_migration_files(dir: &Path) -> Result<Vec<serde_json::Value>, String> {
-    let mut names = Vec::new();
-    for entry in std::fs::read_dir(dir)
-        .map_err(|e| format!("read migrations dir '{}': {e}", dir.display()))?
-    {
-        let entry = entry.map_err(|e| format!("read migrations dir '{}': {e}", dir.display()))?;
-        let path = entry.path();
-        if !path.is_file() || path.extension().and_then(|v| v.to_str()) != Some("sql") {
-            continue;
-        }
-        let name = entry
-            .file_name()
-            .into_string()
-            .map_err(|_| format!("migration filename in '{}' is not valid UTF-8", dir.display()))?;
-        names.push((name, path));
-    }
-    names.sort_by(|a, b| a.0.cmp(&b.0));
-    let mut values = Vec::with_capacity(names.len());
-    for (name, path) in names {
-        let sql = std::fs::read_to_string(&path)
-            .map_err(|e| format!("read d1 migration file '{}': {e}", path.display()))?;
-        if sql.trim().is_empty() {
-            continue;
-        }
-        values.push(serde_json::json!({"name": name, "sql": sql}));
-    }
-    if values.is_empty() {
-        return Ok(Vec::new());
-    }
-    validate_d1_migrations(values)
-}
-
 fn d1_migrations_from_project(
     args: &[String],
     database_ref: &str,
@@ -2853,9 +2821,20 @@ fn d1_migrations_from_project(
         arg(args, "--env"),
     )
     .map_err(|e| format!("{e}; run inside a worker project or pass --file/--migration explicitly"))?;
-    let dir = vrt_local::resolve_d1_migrations_dir(&cwd, &resolved, database_ref)
+    let layout = vrt_local::resolve_d1_migrations_config(&cwd, &resolved, database_ref)
         .map_err(|e| e.to_string())?;
-    let migrations = collect_sql_migration_files(&dir)?;
+    let files = vrt_local::discover_d1_migration_files(&layout).map_err(|e| e.to_string())?;
+    let dir = layout.migrations_dir.clone();
+    let mut migrations = Vec::with_capacity(files.len());
+    for file in files {
+        let sql = std::fs::read_to_string(&file.path)
+            .map_err(|e| format!("read d1 migration file '{}': {e}", file.path.display()))?;
+        if sql.trim().is_empty() {
+            continue;
+        }
+        migrations.push(serde_json::json!({"name": file.name, "sql": sql}));
+    }
+    let migrations = validate_d1_migrations(migrations)?;
     Ok((dir, migrations))
 }
 

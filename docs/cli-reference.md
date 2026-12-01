@@ -134,9 +134,11 @@ ops with the same bounded `--wait-ms` semantics. Query SQL comes from `--sql`,
 at most 100 values. Migrations accept either a JSON array file/stdin
 (`--file <json|->`) or repeated `--migration <name=path>` entries, at most 512
 migrations; names are deduplicated and each SQL body is limited to 256 KiB.
-Without explicit input, `migrations apply` collects filename-sorted direct
-`*.sql` children from the `migrations_dir` declared for the database in the
-local wrangler config (`--config`, `--env`). Already-applied migrations are
+Without explicit input, `migrations apply` uses the database's local
+wrangler migration config (`--config`, `--env`): `migrations_dir` defaults to
+`migrations`, `migrations_pattern` may select nested layouts, migration names
+are paths relative to `migrations_dir`, and ordering follows Cloudflare's
+numeric-prefix comparator. Already-applied migrations are
 filtered by the plane ledger; `migrations list/status` inspect applied and
 pending state. `promote` requires
 `--expected-epoch` and `--expected-lsn` together when either is supplied.
