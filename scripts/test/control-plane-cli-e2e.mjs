@@ -1211,7 +1211,21 @@ new_classes=["KvCounter"]
   assert.equal(dirReplay.status, 'NOOP')
   assert.deepEqual(dirReplay.alreadyApplied, ['003_dir.sql'])
 
+  const createdMigration = JSON.parse(await run(['d1', 'migrations', 'create', 'cli-db', 'scaffold test'], '', join(tmp, 'd1proj')))
+  assert.equal(createdMigration.created, true)
+  assert.equal(createdMigration.migration.name, '0004_scaffold_test.sql')
+  assert.equal(createdMigration.migration.number, 4)
+  assert.match(readFileSync(join(tmp, 'd1proj', 'migrations', '0004_scaffold_test.sql'), 'utf8'), /^-- Migration number: 0004 /)
+
+  mkdirSync(join(tmp, 'd1new'), { recursive: true })
+  writeFileSync(join(tmp, 'd1new', 'main.js'), 'export default {}\n')
+  writeFileSync(join(tmp, 'd1new', 'wrangler.toml'), 'name="d1new"\nmain="main.js"\ncompatibility_date="2024-09-25"\n\n[[d1_databases]]\nbinding="DB"\ndatabase_name="cli-db"\n')
+  const freshMigration = JSON.parse(await run(['d1', 'migrations', 'create', 'DB', 'fresh start'], '', join(tmp, 'd1new')))
+  assert.equal(freshMigration.migration.name, '0001_fresh_start.sql')
+  assert.match(readFileSync(join(tmp, 'd1new', 'migrations', '0001_fresh_start.sql'), 'utf8'), /^-- Migration number: 0001 /)
+
   writeFileSync(join(tmp, 'd1proj', 'wrangler.toml'), 'name="d1proj"\nmain="main.js"\ncompatibility_date="2024-09-25"\n\n[[d1_databases]]\nbinding="DB"\ndatabase_name="cli-db"\nmigrations_dir="migrations"\nmigrations_pattern="migrations/*/migration.sql"\n')
+  assert.match(await runErr(['d1', 'migrations', 'create', 'cli-db', 'nested scaffold'], '', join(tmp, 'd1proj')), /does not match migrations_pattern/)
   const nestedApplied = JSON.parse(await run(['d1', 'migrations', 'apply', 'cli-db', '--profile', 'e2e'], '', join(tmp, 'd1proj')))
   assert.deepEqual(nestedApplied.applied, ['9_nested/migration.sql', '10_nested/migration.sql'])
   const nestedReplay = JSON.parse(await run(['d1', 'migrations', 'apply', 'cli-db', '--profile', 'e2e'], '', join(tmp, 'd1proj')))
@@ -1250,7 +1264,7 @@ new_classes=["KvCounter"]
   assert.match(await runErr(['d1', 'promote', 'cli-db', '--expected-epoch', '9007199254740992', '--expected-lsn', '1', '--profile', 'e2e']), /JSON safe integers/)
   assert.match(await runErr(['d1', 'migrations', 'apply', 'cli-db', '--file', '-', '--profile', 'e2e'], '[{"name":"x","sql":"select 1"},{"name":"x","sql":"select 2"}]'), /duplicate d1 migration name/)
   assert.match(await runErr(['d1', 'migrations', 'apply', 'cli-db', '--profile', 'e2e']), /run inside a worker project|no wrangler config/)
-  assert.match(await runErr(['d1', 'query', 'cli-db', 'extra', '--sql', 'select 1', '--profile', 'e2e']), /usage: of d1 query\|migrations list\|status\|apply\|promote\|promotions\|stats/)
+  assert.match(await runErr(['d1', 'query', 'cli-db', 'extra', '--sql', 'select 1', '--profile', 'e2e']), /usage: of d1 query\|migrations list\|status\|apply\|create\|promote\|promotions\|stats/)
   assert.equal(d1Ops.size, d1OpsBeforeValidation)
   assert.deepEqual(JSON.parse(await run(['d1', 'delete', 'cli-db', '--profile', 'e2e'])), { success: true, dropped: true })
 

@@ -3579,6 +3579,26 @@ pub fn resolve_d1_migrations_config(
     resolved: &Value,
     db: &str,
 ) -> Result<D1MigrationsConfig, ProjectConfigError> {
+    resolve_d1_migrations_config_inner(project_dir, resolved, db, false)
+}
+
+/// Create-command variant: accepts a missing migrations directory after
+/// proving the path would stay inside the canonical project root. The caller
+/// creates it only after the new migration name passes the pattern gate.
+pub fn resolve_d1_migrations_config_for_create(
+    project_dir: &Path,
+    resolved: &Value,
+    db: &str,
+) -> Result<D1MigrationsConfig, ProjectConfigError> {
+    resolve_d1_migrations_config_inner(project_dir, resolved, db, true)
+}
+
+fn resolve_d1_migrations_config_inner(
+    project_dir: &Path,
+    resolved: &Value,
+    db: &str,
+    create_missing_dir: bool,
+) -> Result<D1MigrationsConfig, ProjectConfigError> {
     let entries = resolved
         .get("d1_databases")
         .and_then(Value::as_array)
@@ -3683,21 +3703,28 @@ pub fn resolve_d1_migrations_config(
             &format!("project directory cannot be resolved: {e}"),
         )
     })?;
-    let abs = std::fs::canonicalize(&candidate).map_err(|_| {
-        invalid_code(
-            "VRT_CONFIG_NOT_FOUND",
-            "d1_databases.migrations_dir",
-            &format!("migrations_dir '{dir}' is not a directory"),
-        )
-    })?;
-    if !abs.is_dir() {
+    let (abs, missing_create_target) = match std::fs::canonicalize(&candidate) {
+        Ok(path) => (path, false),
+        Err(err) if create_missing_dir && err.kind() == std::io::ErrorKind::NotFound => {
+            let target = ensure_missing_dir_can_stay_in_project(&root, &candidate)?;
+            (target, true)
+        }
+        Err(_) => {
+            return Err(invalid_code(
+                "VRT_CONFIG_NOT_FOUND",
+                "d1_databases.migrations_dir",
+                &format!("migrations_dir '{dir}' is not a directory"),
+            ))
+        }
+    };
+    if !missing_create_target && !abs.is_dir() {
         return Err(invalid_code(
             "VRT_CONFIG_NOT_FOUND",
             "d1_databases.migrations_dir",
             &format!("migrations_dir '{dir}' is not a directory"),
         ));
     }
-    if !abs.starts_with(&root) {
+    if !missing_create_target && !abs.starts_with(&root) {
         return Err(invalid_code(
             "VRT_CONFIG_INVALID",
             "d1_databases.migrations_dir",
@@ -3709,6 +3736,61 @@ pub fn resolve_d1_migrations_config(
         pattern,
         relative_pattern,
     })
+}
+
+/// Before recursively creating a missing migrations directory, canonicalize
+/// its nearest existing ancestor and verify that the logical target remains
+/// inside the canonical project root. This catches `..` and symlinked parent
+/// components before any directory is created.
+fn ensure_missing_dir_can_stay_in_project(
+    root: &Path,
+    candidate: &Path,
+) -> Result<PathBuf, ProjectConfigError> {
+    let mut missing = Vec::new();
+    let mut existing = candidate.to_path_buf();
+    while !existing.exists() {
+        let Some(name) = existing.file_name().map(|v| v.to_os_string()) else {
+            return Err(invalid_code(
+                "VRT_CONFIG_INVALID",
+                "d1_databases.migrations_dir",
+                "migrations_dir has no creatable path component",
+            ));
+        };
+        missing.push(name);
+        existing = existing.parent().map(Path::to_path_buf).ok_or_else(|| {
+            invalid_code(
+                "VRT_CONFIG_INVALID",
+                "d1_databases.migrations_dir",
+                "migrations_dir escapes the project",
+            )
+        })?;
+    }
+    let canonical_existing = std::fs::canonicalize(&existing).map_err(|e| {
+        invalid_code(
+            "VRT_CONFIG_IO",
+            "d1_databases.migrations_dir",
+            &format!("cannot resolve migrations_dir parent '{}': {e}", existing.display()),
+        )
+    })?;
+    if !canonical_existing.starts_with(root) {
+        return Err(invalid_code(
+            "VRT_CONFIG_INVALID",
+            "d1_databases.migrations_dir",
+            "migrations_dir escapes the project",
+        ));
+    }
+    let target = missing
+        .iter()
+        .rev()
+        .fold(canonical_existing, |path, component| path.join(component));
+    if !target.starts_with(root) {
+        return Err(invalid_code(
+            "VRT_CONFIG_INVALID",
+            "d1_databases.migrations_dir",
+            "migrations_dir escapes the project",
+        ));
+    }
+    Ok(target)
 }
 
 fn leading_migration_number(segment: &str) -> Option<f64> {
@@ -3755,6 +3837,29 @@ fn compare_migration_paths(a: &str, b: &str) -> std::cmp::Ordering {
         }
     }
     a_segments.len().cmp(&b_segments.len())
+}
+
+/// Next migration number using CF semantics: the highest numeric prefix
+/// among files matching the configured pattern, plus one; unnumbered files do
+/// not participate and numbering starts at 1.
+pub fn next_d1_migration_number(files: &[D1MigrationFile]) -> u64 {
+    let highest = files
+        .iter()
+        .filter_map(|file| leading_migration_number(file.name.split('/').next().unwrap_or(&file.name)))
+        .fold(0.0, f64::max);
+    if !highest.is_finite() || highest < 1.0 {
+        1
+    } else if highest >= u64::MAX as f64 {
+        u64::MAX
+    } else {
+        highest as u64 + 1
+    }
+}
+
+/// Whether a top-level file created directly inside `migrations_dir` would be
+/// picked up by the configured migration glob.
+pub fn d1_migration_create_matches(config: &D1MigrationsConfig, file_name: &str) -> bool {
+    crate::glob::glob_match(&config.relative_pattern, file_name)
 }
 
 /// Recursively discover files matching the migrations glob. The recursion
@@ -3828,6 +3933,9 @@ pub fn discover_d1_migration_files(
             }
         }
         Ok(())
+    }
+    if !config.migrations_dir.exists() {
+        return Ok(out);
     }
     walk(
         &config.migrations_dir,
@@ -6355,6 +6463,51 @@ console.log("after the payload");
         let err = resolve_d1_migrations_config(dir.path(), &outside, "DB").unwrap_err();
         assert_eq!(err.code, "VRT_CONFIG_INVALID");
         assert!(err.message.contains("must start with 'migrations/'"), "{err:?}");
+    }
+
+    #[test]
+    fn d1_migrations_create_helpers_follow_cf_numbering_and_safety() {
+        let dir = tempfile::tempdir().unwrap();
+        let resolved = serde_json::json!({
+            "d1_databases": [{
+                "binding": "DB",
+                "database_name": "db",
+                "migrations_dir": "db/migrations"
+            }]
+        });
+        let cfg = resolve_d1_migrations_config_for_create(dir.path(), &resolved, "db").unwrap();
+        assert!(!cfg.migrations_dir.exists());
+        assert!(cfg.migrations_dir.ends_with("db/migrations"));
+        assert!(d1_migration_create_matches(&cfg, "0001_init.sql"));
+        assert_eq!(next_d1_migration_number(&[]), 1);
+
+        fs::create_dir_all(&cfg.migrations_dir).unwrap();
+        fs::write(cfg.migrations_dir.join("0003_third.sql"), "select 3;").unwrap();
+        fs::write(cfg.migrations_dir.join("0010_tenth.sql"), "select 10;").unwrap();
+        fs::write(cfg.migrations_dir.join("unnumbered.sql"), "select 0;").unwrap();
+        let files = discover_d1_migration_files(&cfg).unwrap();
+        assert_eq!(next_d1_migration_number(&files), 11);
+
+        let nested = serde_json::json!({
+            "d1_databases": [{
+                "binding": "DB",
+                "database_name": "db",
+                "migrations_dir": "db/migrations",
+                "migrations_pattern": "db/migrations/*/migration.sql"
+            }]
+        });
+        let cfg = resolve_d1_migrations_config_for_create(dir.path(), &nested, "DB").unwrap();
+        assert!(!d1_migration_create_matches(&cfg, "0011_next.sql"));
+
+        let escaping = serde_json::json!({
+            "d1_databases": [{
+                "binding": "DB",
+                "migrations_dir": "../outside-migrations"
+            }]
+        });
+        let err = resolve_d1_migrations_config_for_create(dir.path(), &escaping, "DB").unwrap_err();
+        assert_eq!(err.code, "VRT_CONFIG_INVALID");
+        assert!(!dir.path().parent().unwrap().join("outside-migrations").exists());
     }
 
     /// `assets.base_path` normalize — canonical form `"/"` or
