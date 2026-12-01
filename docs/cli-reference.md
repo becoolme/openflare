@@ -46,6 +46,7 @@ of d1 migrations create <name|binding> <message> [--config <wrangler-file>] [--e
 of d1 promote (<name|database-id> | --database-id <id>) [--expected-epoch <n> --expected-lsn <n>]
              [--generation <gen-hex.sqlite>] [--writer-addr <url>] [--reason <text>]
 of d1 promotions|stats (<name|database-id> | --database-id <id>)
+of d1 info (<name|database-id> | --database-id <id>)           (metadata + live stats)
 of queues update <name|queue-id> --delivery-delay-seconds <n>
 of queues send <name|queue-id> [body] [--file <f|->] [--content-type text|json|bytes] [--delay-secs <n>]
 of queues stats <name|queue-id>
@@ -73,8 +74,8 @@ of do-migrate  --root <dir> --worker <name> --class <uniqueKey> --tenant <id> --
 of worker-id --root <dir> <name|workerId>      (print workerId, one line)
 of do-key    --root <dir> <name|workerId> <className>  (print class uniqueKey)
 of workflows --root <dir> <name|workerId>      (print declared workflows JSON)
-of workflows list|upsert|delete [args] [--profile <name>]            (control plane)
-of durable-objects list|transfer|rename|delete [args] [--profile <name>]  (control plane)
+of workflows list|upsert|delete|stats|instances [args] [--profile <name>]   (control plane)
+of durable-objects list|transfer|rename|delete|stats|instances [args] [--profile <name>]   (control plane)
 of wfop --root <dir> --worker <name|id> --workflow <name> --op <create|get|action|delete|sendEvent>
          [--instance <id>] [--action <pause|resume|restart|terminate>]
          [--params <json>] [--event-type <t>] [--payload <json>] [--tenant <id>]
