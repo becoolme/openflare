@@ -51,9 +51,11 @@ pub fn detect_format(
 
 fn check_name(key: &str) -> Result<(), String> {
     crate::plane::validate_binding_name(key).map_err(|_| {
+        // char-wise truncation: a byte slice could split a multibyte
+        // character and panic.
+        let shown: String = key.chars().take(80).collect();
         format!(
-            "invalid secret name '{}' (letters, digits, '_' and '$'; not starting with a digit; at most 64 characters)",
-            &key[..key.len().min(80)]
+            "invalid secret name '{shown}' (letters, digits, '_' and '$'; not starting with a digit; at most 64 characters)"
         )
     })
 }
@@ -345,6 +347,14 @@ mod tests {
             .unwrap_err()
             .contains("unexpected characters after the closing quote"));
         assert!(parse_bulk_secrets("A=\"ok\" # fine", Some("dotenv"), None).is_ok());
+    }
+
+    #[test]
+    fn multibyte_key_rejection_does_not_panic() {
+        let wide = format!("{{\"{}\":\"v\"}}", "\u{4e16}".repeat(100));
+        assert!(parse_bulk_secrets(&wide, None, None)
+            .unwrap_err()
+            .contains("invalid secret name"));
     }
 
     #[test]
