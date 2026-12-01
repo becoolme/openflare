@@ -638,7 +638,10 @@ const server = http.createServer((req, res) => {
       }
       if (tail[0] === 'durable-object-classes' && tail[1] && tail[1] !== 'migrations' && req.method === 'DELETE') {
         const key = `${wid(w.team, w.name)}:${decodeURIComponent(tail[1])}`
-        if (!doClasses.delete(key)) return json(res, 404, 'Durable Object class not found')
+        if (!doClasses.has(key)) return json(res, 404, 'Durable Object class not found')
+        const referenced = [...workers.values()].some((candidate) => candidate.versions.some((version) => (version.bindings ?? []).some((binding) => binding.type === 'DO' && binding.resourceId === key)))
+        if (referenced) return json(res, 409, 'Durable Object class is referenced by a version')
+        doClasses.delete(key)
         return json(res, 200, { deleted: true, revision: ++revision })
       }
       if (tail[0] === 'durable-object-classes' && tail[1] === 'migrations' && req.method === 'POST') {
@@ -1438,6 +1441,10 @@ new_classes=["Counter"]
     /already has transfer lineage/
   )
 
+  assert.match(
+    await runErr(['durable-objects', 'delete', '--worker', 'do-owner', '--class', 'Counter', '--profile', 'e2e']),
+    /referenced by a version/
+  )
   const renamed = JSON.parse(await run(['durable-objects', 'rename', '--worker', 'do-provider', '--from', 'MovedCounter', '--to', 'RenamedCounter', '--profile', 'e2e']))
   assert.equal(renamed.applied, true)
   const providerClassesAfterRename = JSON.parse(await run(['durable-objects', 'list', '--worker', 'do-provider', '--profile', 'e2e'])).classes
