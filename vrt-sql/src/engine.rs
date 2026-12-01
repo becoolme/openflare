@@ -1796,6 +1796,9 @@ struct RegistryState {
     /// `get` returns 503 directly and no longer re-fetches the snapshot/segments (before the fix every request for the same db
     /// re-downloaded and recomputed everything, 143 tight-loop iterations). Cleared on successful restore.
     restore_backoff: HashMap<EngineKey, (u32, std::time::Instant)>,
+    /// D1 time travel: keys currently being restored in-process. While present, `get` fails
+    /// closed (no cold open racing the restore) for both reads and writes.
+    restoring: HashSet<EngineKey>,
 }
 
 /// Default base/cap of the restore-failure backoff: 1s, 2s, 4s ... capped at 5min.
@@ -2040,6 +2043,7 @@ impl EngineRegistry {
                 closing: false,
                 opening: HashMap::new(),
                 restore_backoff: HashMap::new(),
+                restoring: HashSet::new(),
             })),
             db_root,
             queue_root,
@@ -2152,6 +2156,12 @@ impl EngineRegistry {
             // T36b: shutting down -- all new access is rejected as 503.
             if state.closing {
                 return Err(EngineError::Unavailable("service shutting down"));
+            }
+            // D1 time travel: a restore is rebuilding this database underneath the writer.
+            // Reads and writes both fail closed (retryable) until the restore publishes and
+            // the key clears; opening a fresh engine here would race the flock/manifest CAS.
+            if state.restoring.contains(&key) {
+                return Err(EngineError::Unavailable("time travel restore in progress"));
             }
             if let Some(e) = state.engines.get(&key) {
                 if e.is_fenced() {
@@ -2379,6 +2389,55 @@ impl EngineRegistry {
     ///
     /// Atomic section under the lock: write the persistent marker -> set the in-memory tombstone -> remove the engine and set its
     /// dropped flag -> atomically rename the leaf directory into `{db_root}/.trash/`.
+    /// D1 time travel: evict the cached engine for `(kind,id)` and block cold opens until
+    /// [`Self::end_time_travel`] clears the key. Returns the evicted engine so the caller can
+    /// release its lease (timeline tail flush + force fence) and drain in-flight Arcs before
+    /// the restore takes the local flock. Fails closed while a cold open is in flight (the
+    /// opener would publish a pre-restore engine after the eviction) or a restore is already
+    /// running -- both retryable.
+    pub fn begin_time_travel(
+        &self,
+        kind: crate::paths::ResourceKind,
+        database_id: &str,
+    ) -> Result<Option<Arc<RusqliteEngine>>, EngineError> {
+        crate::paths::validate_database_id(database_id)
+            .map_err(|_| EngineError::Message("invalid database id".into()))?;
+        let key: EngineKey = (kind, database_id.into());
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if state.closing {
+            return Err(EngineError::Unavailable("service shutting down"));
+        }
+        if state.tombstones.contains(&key) {
+            return Err(EngineError::Dropped);
+        }
+        if state.restoring.contains(&key) {
+            return Err(EngineError::Unavailable("time travel restore already in progress"));
+        }
+        if state.opening.contains_key(&key) {
+            return Err(EngineError::Unavailable("database open in flight; retry"));
+        }
+        state.restoring.insert(key.clone());
+        Ok(state.engines.remove(&key))
+    }
+
+    /// D1 time travel: clear the restoring gate. MUST be called on every outcome path after
+    /// [`Self::begin_time_travel`] succeeded -- the next `get` cold-opens at the restored epoch.
+    pub fn end_time_travel(&self, kind: crate::paths::ResourceKind, database_id: &str) {
+        let key: EngineKey = (kind, database_id.into());
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.restoring.remove(&key);
+    }
+
+    /// Object-store persister for `kind`, when `[persistence]` is configured.
+    pub fn persister_for(
+        &self,
+        kind: crate::paths::ResourceKind,
+    ) -> Option<std::sync::Arc<crate::persist::Persister>> {
+        self.persist
+            .as_ref()
+            .map(|pp| pp.for_kind(kind).clone())
+    }
+
     /// Outside the lock: bounded wait for in-flight Arcs to be returned (DROP_DRAIN), then remove_dir_all.
     /// Failure in any phase: marker/tombstone are already committed, retry resumes safely (idempotent).
     /// Ok(false) only when the id never existed and is not tombstoned.

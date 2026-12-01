@@ -60,6 +60,7 @@ USAGE:
                               [--file <json|->] [--migration <name=path>]... [--config <wrangler-file>] [--env <name>]
   of d1 migrations create <name|binding> <message> [--config <wrangler-file>] [--env <name>]
   of d1 promote (<name|database-id> | --database-id <id>) [--expected-epoch <n> --expected-lsn <n>]
+  of d1 time-travel (<name|database-id> | --database-id <id>) (--at <unix-ms> | --bookmark <bm>) [--dry-run] [--wait-ms <n>]
                [--generation <gen-hex.sqlite>] [--writer-addr <url>] [--reason <text>]
   of d1 promotions|stats (<name|database-id> | --database-id <id>)
   of d1 info (<name|database-id> | --database-id <id>)           (metadata + live stats)
@@ -3247,11 +3248,38 @@ fn d1_promote_payload(args: &[String]) -> Result<serde_json::Value, String> {
     Ok(payload)
 }
 
+fn d1_time_travel_payload(args: &[String]) -> Result<serde_json::Value, String> {
+    let at = num_flag::<u64>(args, "--at")?;
+    let bookmark = arg(args, "--bookmark");
+    if at.is_some() == bookmark.is_some() {
+        return Err("use exactly one of --at <unix-ms> or --bookmark <bookmark>".into());
+    }
+    let mut payload = serde_json::json!({});
+    if let Some(ms) = at {
+        if ms == 0 || ms > 9_007_199_254_740_991 {
+            return Err("--at must be a positive unix-milliseconds JSON safe integer".into());
+        }
+        payload["atMs"] = serde_json::json!(ms);
+    }
+    if let Some(bm) = bookmark {
+        if bm.is_empty() || bm.len() > 512 {
+            return Err("--bookmark must be 1-512 bytes".into());
+        }
+        payload["bookmark"] = serde_json::json!(bm);
+    }
+    if args.iter().any(|a| a == "--dry-run") {
+        payload["dryRun"] = serde_json::json!(true);
+    }
+    Ok(payload)
+}
+
 fn validate_d1_arity(args: &[String], pos: &[String], action: &str) -> Result<(), String> {
     let database_position = usize::from(arg(args, "--database-id").is_none());
     let ok = match action {
         "query" => pos.len() == 1 + database_position,
-        "promote" | "promotions" | "stats" | "info" => pos.len() == 1 + database_position,
+        "promote" | "promotions" | "stats" | "info" | "time-travel" => {
+            pos.len() == 1 + database_position
+        }
         "migrations" => {
             if pos.get(1).is_some_and(|v| v == "create") {
                 pos.len() == 4 && arg(args, "--database-id").is_none()
@@ -3267,7 +3295,7 @@ fn validate_d1_arity(args: &[String], pos: &[String], action: &str) -> Result<()
     if ok {
         Ok(())
     } else {
-        Err("usage: of d1 query|migrations list|status|apply|create|promote|promotions|stats|info <name|database-id> [args]".into())
+        Err("usage: of d1 query|migrations list|status|apply|create|promote|promotions|stats|info|time-travel <name|database-id> [args]".into())
     }
 }
 
@@ -3442,6 +3470,22 @@ async fn cmd_d1_data(args: &[String], pos: &[String]) -> Result<(), String> {
                     body,
                     wait_ms,
                     "PROMOTE",
+                )
+                .await?,
+            );
+        }
+        "time-travel" => {
+            let body = d1_time_travel_payload(args)?;
+            let wait_ms = cell_op_wait_ms(args)?;
+            print_json(
+                &d1_scoped_op(
+                    &client,
+                    &cell,
+                    &database_id,
+                    "time-travel",
+                    body,
+                    wait_ms,
+                    "TIME_TRAVEL",
                 )
                 .await?,
             );
@@ -4228,7 +4272,7 @@ async fn cmd_d1(args: &[String]) -> Result<(), String> {
     let action = pos.first().map(String::as_str).unwrap_or("");
     if matches!(
         action,
-        "query" | "migrations" | "promote" | "promotions" | "stats" | "info"
+        "query" | "migrations" | "promote" | "promotions" | "stats" | "info" | "time-travel"
     ) {
         return cmd_d1_data(args, &pos).await;
     }
@@ -4258,7 +4302,7 @@ async fn cmd_d1(args: &[String]) -> Result<(), String> {
                 print_json(&submitted);
             }
         }
-        _ => return Err("usage: of d1 list|create|delete [--wait-ms <n>]|query|migrations apply|create|promote|promotions|stats|info [args]".into()),
+        _ => return Err("usage: of d1 list|create|delete [--wait-ms <n>]|query|migrations apply|create|promote|promotions|stats|info|time-travel [args]".into()),
     }
     Ok(())
 }
