@@ -56,7 +56,8 @@ USAGE:
   (all r2 object commands accept [--wait-ms <n>] [--profile <name>])
   of d1 list|create|delete [args] [--profile <name>]
   of d1 query (<name|database-id> | --database-id <id>) [--sql <sql>|--file <f|->] [--params <json-array>]
-  of d1 migrations apply (<name|database-id> | --database-id <id>) [--file <json|->] [--migration <name=path>]...
+  of d1 migrations list|status|apply (<name|database-id> | --database-id <id>)
+                              [--file <json|->] [--migration <name=path>]... [--config <wrangler-file>] [--env <name>]
   of d1 promote (<name|database-id> | --database-id <id>) [--expected-epoch <n> --expected-lsn <n>]
                [--generation <gen-hex.sqlite>] [--writer-addr <url>] [--reason <text>]
   of d1 promotions|stats (<name|database-id> | --database-id <id>)
@@ -2758,15 +2759,15 @@ fn validate_d1_migrations(values: Vec<serde_json::Value>) -> Result<Vec<serde_js
     Ok(out)
 }
 
-fn d1_migrations_input(args: &[String]) -> Result<Vec<serde_json::Value>, String> {
+fn explicit_d1_migrations_input(args: &[String]) -> Result<Option<Vec<serde_json::Value>>, String> {
     let file = arg(args, "--file");
     let entries = repeated_flag(args, "--migration")?;
     if file.is_some() && !entries.is_empty() {
         return Err("use either --file or repeated --migration, not both".into());
     }
-    if let Some(specs) = (!entries.is_empty()).then_some(entries) {
-        let mut values = Vec::with_capacity(specs.len());
-        for spec in specs {
+    if !entries.is_empty() {
+        let mut values = Vec::with_capacity(entries.len());
+        for spec in entries {
             let (name, path) = spec
                 .split_once('=')
                 .ok_or("--migration must use <name=path>")?;
@@ -2785,18 +2786,20 @@ fn d1_migrations_input(args: &[String]) -> Result<Vec<serde_json::Value>, String
             };
             values.push(serde_json::json!({"name": name, "sql": sql}));
         }
-        return validate_d1_migrations(values);
+        return validate_d1_migrations(values).map(Some);
     }
-    let raw = match file {
-        Some("-") | None => {
-            let mut raw = String::new();
-            std::io::stdin()
-                .read_to_string(&mut raw)
-                .map_err(|e| format!("read d1 migrations JSON from stdin: {e}"))?;
-            raw
-        }
-        Some(path) => std::fs::read_to_string(path)
-            .map_err(|e| format!("read d1 migrations file '{path}': {e}"))?,
+    let Some(path) = file else {
+        return Ok(None);
+    };
+    let raw = if path == "-" {
+        let mut raw = String::new();
+        std::io::stdin()
+            .read_to_string(&mut raw)
+            .map_err(|e| format!("read d1 migrations JSON from stdin: {e}"))?;
+        raw
+    } else {
+        std::fs::read_to_string(path)
+            .map_err(|e| format!("read d1 migrations file '{path}': {e}"))?
     };
     let parsed: serde_json::Value = serde_json::from_str(&raw)
         .map_err(|e| format!("d1 migrations input must be a JSON array: {e}"))?;
@@ -2804,7 +2807,87 @@ fn d1_migrations_input(args: &[String]) -> Result<Vec<serde_json::Value>, String
         .as_array()
         .ok_or("d1 migrations input must be a JSON array")?
         .clone();
+    validate_d1_migrations(values).map(Some)
+}
+
+fn collect_sql_migration_files(dir: &Path) -> Result<Vec<serde_json::Value>, String> {
+    let mut names = Vec::new();
+    for entry in std::fs::read_dir(dir)
+        .map_err(|e| format!("read migrations dir '{}': {e}", dir.display()))?
+    {
+        let entry = entry.map_err(|e| format!("read migrations dir '{}': {e}", dir.display()))?;
+        let path = entry.path();
+        if !path.is_file() || path.extension().and_then(|v| v.to_str()) != Some("sql") {
+            continue;
+        }
+        let name = entry
+            .file_name()
+            .into_string()
+            .map_err(|_| format!("migration filename in '{}' is not valid UTF-8", dir.display()))?;
+        names.push((name, path));
+    }
+    names.sort_by(|a, b| a.0.cmp(&b.0));
+    let mut values = Vec::with_capacity(names.len());
+    for (name, path) in names {
+        let sql = std::fs::read_to_string(&path)
+            .map_err(|e| format!("read d1 migration file '{}': {e}", path.display()))?;
+        if sql.trim().is_empty() {
+            continue;
+        }
+        values.push(serde_json::json!({"name": name, "sql": sql}));
+    }
+    if values.is_empty() {
+        return Ok(Vec::new());
+    }
     validate_d1_migrations(values)
+}
+
+fn d1_migrations_from_project(
+    args: &[String],
+    database_ref: &str,
+) -> Result<(PathBuf, Vec<serde_json::Value>), String> {
+    let cwd = std::env::current_dir().map_err(|e| format!("resolve current directory: {e}"))?;
+    let (_config, resolved, _shadowed) = vrt_local::load_wrangler_project_config(
+        &cwd,
+        arg(args, "--config"),
+        arg(args, "--env"),
+    )
+    .map_err(|e| format!("{e}; run inside a worker project or pass --file/--migration explicitly"))?;
+    let dir = vrt_local::resolve_d1_migrations_dir(&cwd, &resolved, database_ref)
+        .map_err(|e| e.to_string())?;
+    let migrations = collect_sql_migration_files(&dir)?;
+    Ok((dir, migrations))
+}
+
+async fn d1_database_config_ref(
+    pos: &[String],
+    pos_index: usize,
+    client: &vrt_local::plane::PlaneClient,
+    base: &str,
+    team: &str,
+    database_id: &str,
+) -> Result<String, String> {
+    if let Some(wanted) = pos.get(pos_index) {
+        if !(wanted.len() == 26
+            && wanted
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit()))
+        {
+            return Ok(wanted.clone());
+        }
+    }
+    let list = resource_list(client, &format!("{base}?teamId={team}")).await?;
+    let name = list
+        .get("databases")
+        .and_then(|v| v.as_array())
+        .and_then(|databases| {
+            databases.iter().find(|row| {
+                row.get("database_id").and_then(|v| v.as_str()) == Some(database_id)
+            })
+        })
+        .and_then(|row| row.get("name"))
+        .and_then(|v| v.as_str());
+    Ok(name.unwrap_or(database_id).to_string())
 }
 
 fn d1_promote_payload(args: &[String]) -> Result<serde_json::Value, String> {
@@ -2862,14 +2945,17 @@ fn validate_d1_arity(args: &[String], pos: &[String], action: &str) -> Result<()
         "query" => pos.len() == 1 + database_position,
         "promote" | "promotions" | "stats" => pos.len() == 1 + database_position,
         "migrations" => {
-            pos.len() == 2 + database_position && pos.get(1).is_some_and(|v| v == "apply")
+            pos.len() == 2 + database_position
+                && pos
+                    .get(1)
+                    .is_some_and(|v| matches!(v.as_str(), "apply" | "list" | "ls" | "status"))
         }
         _ => false,
     };
     if ok {
         Ok(())
     } else {
-        Err("usage: of d1 query|migrations apply|promote|promotions|stats <name|database-id> [args]".into())
+        Err("usage: of d1 query|migrations list|status|apply|promote|promotions|stats <name|database-id> [args]".into())
     }
 }
 
@@ -2894,20 +2980,65 @@ async fn cmd_d1_data(args: &[String], pos: &[String]) -> Result<(), String> {
             );
         }
         "migrations" => {
-            let migrations = d1_migrations_input(args)?;
-            let wait_ms = cell_op_wait_ms(args)?;
-            print_json(
-                &d1_scoped_op(
-                    &client,
-                    &cell,
-                    &database_id,
-                    "migrations",
-                    serde_json::json!({"migrations": migrations}),
-                    wait_ms,
-                    "MIGRATIONS_APPLY",
-                )
-                .await?,
-            );
+            let subaction = pos.get(1).map(String::as_str).unwrap_or("");
+            if matches!(subaction, "list" | "ls") {
+                print_json(&client.get(&format!("{base}/{db_seg}/migrations")).await?);
+            } else if subaction == "status" {
+                print_json(
+                    &client
+                        .get(&format!("{base}/{db_seg}/migrations/status"))
+                        .await?,
+                );
+            } else {
+                let migrations = match explicit_d1_migrations_input(args)? {
+                    Some(migrations) => migrations,
+                    None => {
+                        let database_ref =
+                            d1_database_config_ref(pos, db_pos, &client, &base, &team, &database_id)
+                        .await?;
+                        let (dir, migrations) = d1_migrations_from_project(args, &database_ref)?;
+                        if migrations.is_empty() {
+                            print_json(&serde_json::json!({
+                                "status": "NOOP",
+                                "reason": "no migrations found",
+                                "migrationsDir": dir.display().to_string(),
+                            }));
+                            return Ok(());
+                        }
+                        migrations
+                    }
+                };
+                let wait_ms = cell_op_wait_ms(args)?;
+                let submitted = client
+                    .post(
+                        &format!("{base}/{db_seg}/migrations"),
+                        serde_json::json!({"migrations": migrations}),
+                    )
+                    .await?;
+                if submitted.get("status").and_then(|v| v.as_str()) == Some("NOOP") {
+                    print_json(&submitted);
+                    return Ok(());
+                }
+                let op_id = submitted
+                    .get("opId")
+                    .or_else(|| submitted.get("id"))
+                    .and_then(|v| v.as_str())
+                    .ok_or("plane response has no op id")?;
+                let mut result =
+                    wait_plane_op(&client, &cell, op_id, wait_ms, "d1", "MIGRATIONS_APPLY").await?;
+                if let (Some(object), Some(already)) = (
+                    result.as_object_mut(),
+                    submitted.get("alreadyApplied").and_then(|v| v.as_array()),
+                ) {
+                    if !already.is_empty() {
+                        object.insert(
+                            "alreadyApplied".into(),
+                            serde_json::Value::Array(already.clone()),
+                        );
+                    }
+                }
+                print_json(&result);
+            }
         }
         "promote" => {
             let body = d1_promote_payload(args)?;

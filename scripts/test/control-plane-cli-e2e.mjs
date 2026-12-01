@@ -6,7 +6,7 @@ import http from 'node:http'
 import { spawn } from 'node:child_process'
 import { existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { join, resolve } from 'node:path'
 import assert from 'node:assert/strict'
 import { createHash } from 'node:crypto'
 
@@ -18,6 +18,7 @@ const buckets = new Map()
 const r2Ops = new Map()
 const databases = new Map()
 const d1Ops = new Map()
+const d1MigrationLedger = new Map()
 const queues = new Map()
 const queueOps = new Map()
 const assetObjects = new Map()
@@ -231,28 +232,47 @@ const server = http.createServer((req, res) => {
       const db = databases.get(dbId)
       if (!db) return json(res, 404, 'D1 database not found')
       const action = parts[7]
+      if (action === 'migrations' && req.method === 'GET') {
+        const applied = [...(d1MigrationLedger.get(dbId) ?? [])].sort().map((name) => ({ name, opId: null, appliedAt: '2026-01-01T00:00:00.000Z' }))
+        if (parts[8] === 'status') {
+          return json(res, 200, { applied, pending: [...d1Ops.values()].filter((x) => x.kind === 'MIGRATIONS_APPLY' && x.status === 'PENDING') })
+        }
+        return json(res, 200, { migrations: applied })
+      }
       if ((action === 'query' || action === 'migrations' || action === 'promote') && req.method === 'POST') {
         const kind = action === 'query' ? 'EXECUTE' : action === 'migrations' ? 'MIGRATIONS_APPLY' : 'PROMOTE'
         let result
+        let alreadyApplied = []
+        let payload = b
         if (kind === 'EXECUTE') {
           result = { results: [{ success: true, results: [], meta: { changes: b.sql.startsWith('insert') ? 1 : 0 } }] }
         } else if (kind === 'MIGRATIONS_APPLY') {
-          result = { applied: (b.migrations ?? []).map((x) => x.name) }
+          const ledger = d1MigrationLedger.get(dbId) ?? new Set()
+          d1MigrationLedger.set(dbId, ledger)
+          alreadyApplied = (b.migrations ?? []).filter((x) => ledger.has(x.name)).map((x) => x.name)
+          const pending = (b.migrations ?? []).filter((x) => !ledger.has(x.name))
+          if (pending.length === 0) return json(res, 200, { status: 'NOOP', applied: [], alreadyApplied })
+          payload = { ...b, migrations: pending }
+          result = { applied: pending.map((x) => x.name) }
         } else {
           result = { success: true, promoted: true, epoch: (b.expectedEpoch ?? 1) + 1 }
         }
         const opId = `d1-op-${d1Ops.size + 1}`
-        const marker = kind === 'EXECUTE' ? b.sql : kind === 'MIGRATIONS_APPLY' ? (b.migrations?.[0]?.name ?? '') : (b.reason ?? '')
+        const marker = kind === 'EXECUTE' ? b.sql : kind === 'MIGRATIONS_APPLY' ? (payload.migrations?.[0]?.name ?? '') : (b.reason ?? '')
         const status = marker.includes('force-fail') ? 'FAILED' : marker.includes('force-pending') ? 'PENDING' : 'DONE'
+        if (kind === 'MIGRATIONS_APPLY' && status === 'DONE') {
+          const ledger = d1MigrationLedger.get(dbId)
+          for (const name of result.applied) ledger.add(name)
+        }
         d1Ops.set(opId, {
           id: opId,
           kind,
-          payload: b,
+          payload,
           status,
           result: status === 'DONE' ? result : null,
           error: status === 'FAILED' ? 'forced failure' : null,
         })
-        return json(res, 202, { opId, channel: 'd1' })
+        return json(res, 202, { opId, channel: 'd1', alreadyApplied })
       }
       if (action === 'promotions' && req.method === 'GET') {
         return json(res, 200, {
@@ -858,9 +878,9 @@ const tmp = mkdtempSync(join(tmpdir(), 'of-plane-e2e-'))
 const env = { ...process.env, OF_CONFIG_HOME: join(tmp, 'cfg') }
 const target = process.env.CARGO_TARGET_DIR || 'target'
 const exe = process.platform === 'win32' ? 'of.exe' : 'of'
-const of = process.env.OF_BIN || join(target, 'debug', exe)
-const spawnOf = (args, input = '') => new Promise((resolve, reject) => {
-  const child = spawn(of, args, { env })
+const of = resolve(process.env.OF_BIN || join(target, 'debug', exe))
+const spawnOf = (args, input = '', cwd) => new Promise((resolve, reject) => {
+  const child = spawn(of, args, { env, ...(cwd ? { cwd } : {}) })
   let stdout = ''
   let stderr = ''
   child.stdout.on('data', (c) => (stdout += c))
@@ -872,15 +892,15 @@ const spawnOf = (args, input = '') => new Promise((resolve, reject) => {
   })
   child.stdin.end(input)
 })
-const run = async (args, input = '') => {
-  const r = await spawnOf(args, input)
+const run = async (args, input = '', cwd) => {
+  const r = await spawnOf(args, input, cwd)
   if (r.status !== 0) {
     throw new Error(`of ${args.join(' ')} failed\nstdout:${r.stdout}\nstderr:${r.stderr}`)
   }
   return r.stdout
 }
-const runErr = async (args, input = '') => {
-  const r = await spawnOf(args, input)
+const runErr = async (args, input = '', cwd) => {
+  const r = await spawnOf(args, input, cwd)
   if (r.status === 0) throw new Error(`of ${args.join(' ')} unexpectedly succeeded\nstdout:${r.stdout}`)
   return r.stderr || r.stdout
 }
@@ -895,6 +915,11 @@ try {
   writeFileSync(join(tmp, 'query.sql'), 'select 1')
   writeFileSync(join(tmp, '001.sql'), 'create table t (id integer primary key)')
   writeFileSync(join(tmp, 'migrations.json'), JSON.stringify([{ name: '002_json', sql: 'insert into t values (1)' }]))
+  mkdirSync(join(tmp, 'd1proj', 'migrations'), { recursive: true })
+  writeFileSync(join(tmp, 'd1proj', 'main.js'), 'export default {}\n')
+  writeFileSync(join(tmp, 'd1proj', 'wrangler.toml'), 'name="d1proj"\nmain="main.js"\ncompatibility_date="2024-09-25"\n\n[[d1_databases]]\nbinding="DB"\ndatabase_name="cli-db"\nmigrations_dir="migrations"\n')
+  writeFileSync(join(tmp, 'd1proj', 'migrations', '003_dir.sql'), 'create table dir_loaded (id integer)')
+  writeFileSync(join(tmp, 'd1proj', 'migrations', '000_blank.sql'), '  \n')
   mkdirSync(join(tmp, 'qc'))
   writeFileSync(join(tmp, 'qc', 'main.js'), 'export default { async fetch() { return new Response("ok") }, async queue() {} }\n')
   writeFileSync(join(tmp, 'qc', 'vrt.toml'), 'name="qc-worker"\nmainModule="main.js"\ncompatibilityDate="2024-09-25"\n\n[[queueConsumers]]\nqueue="cli-queue"\ndeadLetterQueue="cli-dlq"\nmaxBatchSize=5\nmaxBatchTimeoutMs=1000\nmaxRetries=2\nretryDelaySeconds=3\nmaxConcurrency=4\n\n[bindings]\nversionMetadata="CF_VERSION_METADATA"\nworkerLoaders=["LOADER"]\nunsafeEvals=["UNSAFE"]\nimages=["IMAGES"]\nbrowser=["BROWSER"]\n\n[bindings.analyticsEngine]\nAE="weather"\n\n[bindings.ratelimit]\nRL={namespaceId="1001",limit=1500,period=60}\n\n[bindings.sendEmail]\nEMAIL={allowedSenderAddresses=["ops@example.com"],allowedDestinationAddresses=["a@example.com","b@example.com"]}\nPIN={destinationAddress="test@example.com"}\n\n[bindings.flagship]\nFLAGS="checkout"\n\n[bindings.vectorize]\nVECTORIZE={index_name="docs-index",dimensions=3,metric="cosine"}\n\n[bindings.hyperdrive]\nDB="edge-db"\n\n[bindings.pg]\nPG="edge-pg"\n\n[bindings.k2]\nSTREAM="events_01"\n\n[bindings.secretsStore]\nSECRET={storeId="default",secretName="api-key"}\n\n[observability]\nenabled=true\nlogsEnabled=true\nheadSamplingRatePpm=250000\ninvocationLogs=false\n\n[[tailConsumers]]\nservice="tail-target"\n\n[[streamingTailConsumers]]\nservice="stream-target"\n\n[quotas]\ncpuMs=100\nmemoryMb=128\nsubrequests=50\noutboundConnections=8\n\n[bindings.service]\nSVC="tail-target"\nRPC={service="stream-target",entrypoint="Api",props={z=1,region="test"}}\n')
@@ -1176,6 +1201,16 @@ new_classes=["KvCounter"]
   assert.deepEqual(applied.applied, ['001_init'])
   const appliedJson = JSON.parse(await run(['d1', 'migrations', 'apply', '--database-id', createdDb.database_id, '--file', join(tmp, 'migrations.json'), '--profile', 'e2e']))
   assert.deepEqual(appliedJson.applied, ['002_json'])
+  const dirApplied = JSON.parse(await run(['d1', 'migrations', 'apply', 'cli-db', '--profile', 'e2e'], '', join(tmp, 'd1proj')))
+  assert.deepEqual(dirApplied.applied, ['003_dir.sql'])
+  const dirReplay = JSON.parse(await run(['d1', 'migrations', 'apply', 'cli-db', '--profile', 'e2e'], '', join(tmp, 'd1proj')))
+  assert.equal(dirReplay.status, 'NOOP')
+  assert.deepEqual(dirReplay.alreadyApplied, ['003_dir.sql'])
+  const migrationList = JSON.parse(await run(['d1', 'migrations', 'list', 'cli-db', '--profile', 'e2e']))
+  assert.deepEqual(migrationList.migrations.map((x) => x.name), ['001_init', '002_json', '003_dir.sql'])
+  const migrationStatus = JSON.parse(await run(['d1', 'migrations', 'status', 'cli-db', '--profile', 'e2e']))
+  assert.deepEqual(migrationStatus.applied.map((x) => x.name), ['001_init', '002_json', '003_dir.sql'])
+  assert.deepEqual(migrationStatus.pending, [])
   const generation = 'gen-0123456789abcdef-0123456789abcdef.sqlite'
   const promoted = JSON.parse(await run(['d1', 'promote', 'cli-db', '--expected-epoch', '1', '--expected-lsn', '41', '--generation', generation, '--writer-addr', 'http://127.0.0.1:8092', '--reason', 'e2e', '--profile', 'e2e']))
   assert.equal(promoted.promoted, true)
@@ -1199,8 +1234,9 @@ new_classes=["KvCounter"]
   assert.match(await runErr(['d1', 'promote', 'cli-db', '--expected-epoch', '1', '--profile', 'e2e']), /must be supplied together/)
   assert.match(await runErr(['d1', 'promote', 'cli-db', '--generation', 'gen-xyz', '--profile', 'e2e']), /--generation must be/)
   assert.match(await runErr(['d1', 'promote', 'cli-db', '--expected-epoch', '9007199254740992', '--expected-lsn', '1', '--profile', 'e2e']), /JSON safe integers/)
-  assert.match(await runErr(['d1', 'migrations', 'apply', 'cli-db', '--profile', 'e2e'], '[{"name":"x","sql":"select 1"},{"name":"x","sql":"select 2"}]'), /duplicate d1 migration name/)
-  assert.match(await runErr(['d1', 'query', 'cli-db', 'extra', '--sql', 'select 1', '--profile', 'e2e']), /usage: of d1 query\|migrations apply\|promote\|promotions\|stats/)
+  assert.match(await runErr(['d1', 'migrations', 'apply', 'cli-db', '--file', '-', '--profile', 'e2e'], '[{"name":"x","sql":"select 1"},{"name":"x","sql":"select 2"}]'), /duplicate d1 migration name/)
+  assert.match(await runErr(['d1', 'migrations', 'apply', 'cli-db', '--profile', 'e2e']), /run inside a worker project|no wrangler config/)
+  assert.match(await runErr(['d1', 'query', 'cli-db', 'extra', '--sql', 'select 1', '--profile', 'e2e']), /usage: of d1 query\|migrations list\|status\|apply\|promote\|promotions\|stats/)
   assert.equal(d1Ops.size, d1OpsBeforeValidation)
   assert.deepEqual(JSON.parse(await run(['d1', 'delete', 'cli-db', '--profile', 'e2e'])), { success: true, dropped: true })
 
