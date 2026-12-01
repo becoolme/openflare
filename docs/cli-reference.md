@@ -42,6 +42,7 @@ of r2 object put <key> [body] --bucket <name> [--file <f|->] [--content-type <ty
 of r2 object delete <key> [key...] --bucket <name> [--wait-ms <n>]
 of d1 query (<name|database-id> | --database-id <id>) [--sql <sql>|--file <f|->] [--params <json-array>]
 of d1 migrations list|status|apply (<name|database-id> | --database-id <id>) [--file <json|->] [--migration <name=path>]... [--config <wrangler-file>] [--env <name>]
+of d1 migrations create <name|binding> <message> [--config <wrangler-file>] [--env <name>]
 of d1 promote (<name|database-id> | --database-id <id>) [--expected-epoch <n> --expected-lsn <n>]
              [--generation <gen-hex.sqlite>] [--writer-addr <url>] [--reason <text>]
 of d1 promotions|stats (<name|database-id> | --database-id <id>)
@@ -140,7 +141,11 @@ wrangler migration config (`--config`, `--env`): `migrations_dir` defaults to
 are paths relative to `migrations_dir`, and ordering follows Cloudflare's
 numeric-prefix comparator. Already-applied migrations are
 filtered by the plane ledger; `migrations list/status` inspect applied and
-pending state. `promote` requires
+pending state. `migrations create <database-or-binding> <message>` is local
+scaffolding: it creates the configured directory when missing, chooses the
+highest matching numeric prefix plus one, writes a top-level numbered `.sql`
+file, and fails closed if a custom nested `migrations_pattern` would not pick
+that file up. `promote` requires
 `--expected-epoch` and `--expected-lsn` together when either is supplied.
 `promotions` and `stats` are direct read APIs and do not submit ops.
 

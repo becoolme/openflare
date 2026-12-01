@@ -58,6 +58,7 @@ USAGE:
   of d1 query (<name|database-id> | --database-id <id>) [--sql <sql>|--file <f|->] [--params <json-array>]
   of d1 migrations list|status|apply (<name|database-id> | --database-id <id>)
                               [--file <json|->] [--migration <name=path>]... [--config <wrangler-file>] [--env <name>]
+  of d1 migrations create <name|binding> <message> [--config <wrangler-file>] [--env <name>]
   of d1 promote (<name|database-id> | --database-id <id>) [--expected-epoch <n> --expected-lsn <n>]
                [--generation <gen-hex.sqlite>] [--writer-addr <url>] [--reason <text>]
   of d1 promotions|stats (<name|database-id> | --database-id <id>)
@@ -2924,23 +2925,91 @@ fn validate_d1_arity(args: &[String], pos: &[String], action: &str) -> Result<()
         "query" => pos.len() == 1 + database_position,
         "promote" | "promotions" | "stats" => pos.len() == 1 + database_position,
         "migrations" => {
-            pos.len() == 2 + database_position
-                && pos
-                    .get(1)
-                    .is_some_and(|v| matches!(v.as_str(), "apply" | "list" | "ls" | "status"))
+            if pos.get(1).is_some_and(|v| v == "create") {
+                pos.len() == 4 && arg(args, "--database-id").is_none()
+            } else {
+                pos.len() == 2 + database_position
+                    && pos
+                        .get(1)
+                        .is_some_and(|v| matches!(v.as_str(), "apply" | "list" | "ls" | "status"))
+            }
         }
         _ => false,
     };
     if ok {
         Ok(())
     } else {
-        Err("usage: of d1 query|migrations list|status|apply|promote|promotions|stats <name|database-id> [args]".into())
+        Err("usage: of d1 query|migrations list|status|apply|create|promote|promotions|stats <name|database-id> [args]".into())
     }
+}
+
+fn d1_migration_create(args: &[String], pos: &[String]) -> Result<(), String> {
+    let database_ref = pos.get(2).expect("arity checked");
+    let message = pos.get(3).expect("arity checked");
+    if message.is_empty() || message.len() > 160 || message.chars().any(char::is_control) {
+        return Err("migration message must be 1-160 bytes and contain no control characters".into());
+    }
+    let migration_name = message.replace(' ', "_");
+    if migration_name.contains('/') || migration_name.contains('\\') {
+        return Err("migration message must not contain a path separator ('/' or '\\')".into());
+    }
+    let cwd = std::env::current_dir().map_err(|e| format!("resolve current directory: {e}"))?;
+    let (_config, resolved, _shadowed) = vrt_local::load_wrangler_project_config(
+        &cwd,
+        arg(args, "--config"),
+        arg(args, "--env"),
+    )
+    .map_err(|e| format!("{e}; run inside a worker project"))?;
+    let layout = vrt_local::resolve_d1_migrations_config_for_create(&cwd, &resolved, database_ref)
+        .map_err(|e| e.to_string())?;
+    let files = vrt_local::discover_d1_migration_files(&layout).map_err(|e| e.to_string())?;
+    let number = vrt_local::next_d1_migration_number(&files);
+    let file_name = format!("{number:04}_{migration_name}.sql");
+    if file_name.len() > 200 {
+        return Err("created migration name would exceed the 200-byte migration limit".into());
+    }
+    if !vrt_local::d1_migration_create_matches(&layout, &file_name) {
+        return Err(format!(
+            "created top-level migration '{file_name}' does not match migrations_pattern '{}'; use the ORM's generator or change the pattern to top-level *.sql files",
+            layout.pattern
+        ));
+    }
+    std::fs::create_dir_all(&layout.migrations_dir).map_err(|e| {
+        format!(
+            "create migrations directory '{}': {e}",
+            layout.migrations_dir.display()
+        )
+    })?;
+    let path = layout.migrations_dir.join(&file_name);
+    let timestamp = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+    let header = format!("-- Migration number: {number:04} \t {timestamp}\n");
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&path)
+        .map_err(|e| format!("create migration file '{}': {e}", path.display()))?;
+    use std::io::Write;
+    file.write_all(header.as_bytes())
+        .and_then(|()| file.sync_all())
+        .map_err(|e| format!("write migration file '{}': {e}", path.display()))?;
+    print_json(&serde_json::json!({
+        "created": true,
+        "migration": {
+            "name": file_name,
+            "number": number,
+            "path": path.display().to_string(),
+        },
+        "migrationsDir": layout.migrations_dir.display().to_string(),
+    }));
+    Ok(())
 }
 
 async fn cmd_d1_data(args: &[String], pos: &[String]) -> Result<(), String> {
     let action = pos.first().map(String::as_str).unwrap_or("");
     validate_d1_arity(args, pos, action)?;
+    if action == "migrations" && pos.get(1).is_some_and(|v| v == "create") {
+        return d1_migration_create(args, pos);
+    }
     let (client, cell, team) = plane_context(args).await?;
     let base = format!("/api/v1/cells/{cell}/d1/databases");
     let db_pos = if action == "migrations" { 2 } else { 1 };
@@ -3758,7 +3827,7 @@ async fn cmd_d1(args: &[String]) -> Result<(), String> {
                 print_json(&submitted);
             }
         }
-        _ => return Err("usage: of d1 list|create|delete [--wait-ms <n>]|query|migrations apply|promote|promotions|stats [args]".into()),
+        _ => return Err("usage: of d1 list|create|delete [--wait-ms <n>]|query|migrations apply|create|promote|promotions|stats [args]".into()),
     }
     Ok(())
 }
