@@ -143,7 +143,9 @@ These are not tied to one binding.
   canonical Parquet under `<work>/ae/out/`. Full-fidelity storage (no
   sampling/`_sample_interval`); query via DuckDB or ClickHouse
   `s3(...,'Parquet')` — see [Analytics Engine](bindings/analytics-engine.md).
-- **No D1 migrations runner** — `migrations_dir` is an unsupported key.
+- **D1 migrations are explicit** — `migrations_dir` is accepted on
+  `d1_databases[]` and used by `of d1 migrations apply` for discovery;
+  deploy never auto-applies migrations.
 - **Routes**: plain hostnames and `<fqdn>/*` patterns, plus CF
   `custom_domain` entries (`{ pattern = "host", custom_domain = true }` —
   the bare hostname attaches to the worker; `enabled = false` disables).
