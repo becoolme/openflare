@@ -639,7 +639,7 @@ const server = http.createServer((req, res) => {
       if (tail[0] === 'secrets') {
         if (req.method === 'GET') return json(res, 200, { keys: [...w.secrets.keys()] })
         const key = decodeURIComponent(tail[1] ?? '')
-        if (req.method === 'PUT') { w.secrets.set(key, b.value); secretPuts.push({ key, value: b.value }); return json(res, 200, { key, revision: ++revision }) }
+        if (req.method === 'PUT') { if (key === 'E2E_MOCK_FAIL') return json(res, 500, 'injected secret write failure'); w.secrets.set(key, b.value); secretPuts.push({ key, value: b.value }); return json(res, 200, { key, revision: ++revision }) }
         if (req.method === 'DELETE') { w.secrets.delete(key); return json(res, 200, { deleted: true, revision: ++revision }) }
       }
       if (tail[0] === 'durable-object-classes' && !tail[1] && req.method === 'GET') {
@@ -1079,6 +1079,81 @@ new_classes=["KvCounter"]
   assert.deepEqual(keys.sort(), ['API_KEY', 'DIRECT', 'EXTRA'].sort())
   await run(['secret', 'rm', '--profile', 'e2e', '--worker', 'e2e', 'EXTRA'])
   assert.deepEqual(JSON.parse(await run(['secret', 'ls', '--profile', 'e2e', '--worker', 'e2e'])).keys.sort(), ['API_KEY', 'DIRECT'].sort())
+  // `of secret bulk`: JSON object via stdin, dotenv via file, validation before any write.
+  const bulkJson = JSON.parse(await run(
+    ['secret', 'bulk', '--profile', 'e2e', '--worker', 'e2e', '-'],
+    '{"BULK_A":"va","BULK_B":"vb","DIRECT":null}',
+  ))
+  assert.deepEqual(bulkJson.created, ['BULK_A', 'BULK_B'])
+  assert.deepEqual(bulkJson.deleted, ['DIRECT'])
+  assert.equal(secretPuts.find((x) => x.key === 'BULK_A')?.value, 'va')
+  assert.equal(secretPuts.find((x) => x.key === 'BULK_B')?.value, 'vb')
+  assert(!JSON.stringify(bulkJson).includes('"va"') && !JSON.stringify(bulkJson).includes('"vb"'))
+  {
+    const keysAfterBulk = JSON.parse(await run(['secret', 'ls', '--profile', 'e2e', '--worker', 'e2e'])).keys
+    assert.deepEqual(keysAfterBulk.sort(), ['API_KEY', 'BULK_A', 'BULK_B'].sort())
+  }
+  // dotenv via a file: quotes, escapes, comments, export prefix, last-wins duplicates.
+  const dotenvPath = join(tmp, 'bulk.env')
+  writeFileSync(dotenvPath, [
+    '# comment line',
+    'export DOT_QUOTED="line\\nwith\\ttab"',
+    "DOT_SINGLE='raw \\n literal'",
+    'DOT_INLINE=value  # trailing comment',
+    'DOT_DUP=first',
+    'DOT_DUP=second',
+    '',
+  ].join('\n'))
+  const bulkDotenv = JSON.parse(await run(['secret', 'bulk', '--profile', 'e2e', '--worker', 'e2e', dotenvPath]))
+  assert.deepEqual(bulkDotenv.created, ['DOT_QUOTED', 'DOT_SINGLE', 'DOT_INLINE', 'DOT_DUP'])
+  assert.deepEqual(bulkDotenv.deleted, [])
+  assert.equal(secretPuts.find((x) => x.key === 'DOT_QUOTED')?.value, 'line\nwith\ttab')
+  assert.equal(secretPuts.find((x) => x.key === 'DOT_SINGLE')?.value, 'raw \\n literal')
+  assert.equal(secretPuts.find((x) => x.key === 'DOT_INLINE')?.value, 'value')
+  assert.equal(secretPuts.find((x) => x.key === 'DOT_DUP')?.value, 'second')
+  // validation happens before ANY write: one bad key means zero writes.
+  const putsBeforeBadBulk = secretPuts.length
+  assert.match(
+    await runErr(['secret', 'bulk', '--profile', 'e2e', '--worker', 'e2e', '-'], '{"NEVER_WRITTEN":"v","1BADKEY":"x"}'),
+    /invalid secret name/,
+  )
+  assert.equal(secretPuts.length, putsBeforeBadBulk)
+  // malformed dotenv input fails before any write.
+  assert.match(
+    await runErr(['secret', 'bulk', '--profile', 'e2e', '--worker', 'e2e', '-'], 'NOEQUALS'),
+    /expected KEY=VALUE/,
+  )
+  // empty input and oversized inputs fail closed.
+  assert.match(await runErr(['secret', 'bulk', '--profile', 'e2e', '--worker', 'e2e', '-'], ''), /no secrets found/)
+  const tooMany = JSON.stringify(Object.fromEntries(Array.from({ length: 101 }, (_, i) => [`K${i}`, 'v'])))
+  assert.match(await runErr(['secret', 'bulk', '--profile', 'e2e', '--worker', 'e2e', '-'], tooMany), /per-run limit is 100/)
+  // mid-run failure: stop at the first failure, report created/failed/skipped, exit non-zero.
+  {
+    const before = secretPuts.length
+    const r = await spawnOf(
+      ['secret', 'bulk', '--profile', 'e2e', '--worker', 'e2e', '-'],
+      '{"AAAA_FIRST":"first-secret-value","E2E_MOCK_FAIL":"x","ZZZ_LAST":"zzz-secret-value"}',
+    )
+    assert.notEqual(r.status, 0)
+    assert.match(r.stderr, /stopped at the first failure/)
+    const report = JSON.parse(r.stdout)
+    assert.deepEqual(report.created, ['AAAA_FIRST'])
+    assert.deepEqual(report.deleted, [])
+    assert.equal(report.failed.key, 'E2E_MOCK_FAIL')
+    assert.match(report.failed.error, /injected secret write failure|500/)
+    assert.deepEqual(report.skipped, ['ZZZ_LAST'])
+    assert.equal(secretPuts.find((x) => x.key === 'AAAA_FIRST')?.value, 'first-secret-value')
+    assert.equal(secretPuts.filter((x) => x.key === 'ZZZ_LAST').length, 0)
+    assert.equal(secretPuts.length, before + 1)
+    assert(!r.stdout.includes('first-secret-value') && !r.stdout.includes('zzz-secret-value'))
+    assert(!r.stderr.includes('first-secret-value') && !r.stderr.includes('zzz-secret-value'))
+    await run(['secret', 'rm', '--profile', 'e2e', '--worker', 'e2e', 'AAAA_FIRST'])
+  }
+  // non-string non-null JSON values are rejected.
+  assert.match(await runErr(['secret', 'bulk', '--profile', 'e2e', '--worker', 'e2e', '-'], '{"NUM":42}'), /must be a string or null/)
+  // clean up the bulk-created keys.
+  await run(['secret', 'bulk', '--profile', 'e2e', '--worker', 'e2e', '-'], '{"BULK_A":null,"BULK_B":null,"DOT_QUOTED":null,"DOT_SINGLE":null,"DOT_INLINE":null,"DOT_DUP":null}')
+  assert.deepEqual(JSON.parse(await run(['secret', 'ls', '--profile', 'e2e', '--worker', 'e2e'])).keys, ['API_KEY'])
   await run(['deploy', '--profile', 'e2e', '--tag', 'release-8', join(tmp, 'w')])
   const versions = JSON.parse(await run(['versions', 'list', '--profile', 'e2e', '--worker', 'e2e'])).versions
   const release7 = versions.find((x) => x.tag === 'release-7')

@@ -89,6 +89,8 @@ USAGE:
   of secret rm  --root <dir> <secret_ref>
   of secret ls  --root <dir>
   of secret put [--profile <p>] --worker <name> <KEY>   (control plane; value on stdin)
+  of secret bulk [--profile <p>] --worker <name> [file|-] [--format json|dotenv]
+                                (file or stdin: {\"KEY\":\"value\"} — null deletes — or dotenv)
   of secret rm  [--profile <p>] --worker <name> <KEY>
   of secret ls  [--profile <p>] --worker <name>
   of status  --root <dir>
@@ -5107,6 +5109,7 @@ async fn cmd_secret_plane(args: &[String], sub: &str) -> Result<(), String> {
         vrt_local::plane::id_segment(&worker)?
     );
     match sub {
+        "bulk" => return cmd_secret_bulk_plane(args, &client, &base).await,
         "put" => {
             let key = plane_secret_key(args)?;
             // Value on stdin only — never argv (shell history / ps).
@@ -5139,7 +5142,105 @@ async fn cmd_secret_plane(args: &[String], sub: &str) -> Result<(), String> {
             }
             print_json(&client.get(&base).await?);
         }
-        _ => return Err("secret put|rm|ls".into()),
+        _ => return Err("secret put|rm|ls|bulk".into()),
+    }
+    Ok(())
+}
+
+/// Read bulk input from a positional file path or stdin (`-` or absent),
+/// then parse + validate every entry before any write happens. Input is
+/// capped at 1 MiB while reading so a huge pipe is rejected rather than
+/// truncated mid-secret.
+fn parse_secret_bulk_input(args: &[String]) -> Result<Vec<vrt_local::secret_bulk::BulkSecretEntry>, String> {
+    let pos = positional(args);
+    if pos.len() > 1 {
+        return Err("secret bulk takes at most one input file positional".into());
+    }
+    let file = pos.first().map(String::as_str);
+    let text = match file {
+        Some(path) if path != "-" => {
+            let meta = std::fs::metadata(path).map_err(|e| format!("cannot read '{path}': {e}"))?;
+            if meta.len() as usize > vrt_local::secret_bulk::MAX_BULK_INPUT_BYTES {
+                return Err("bulk input exceeds 1 MiB".into());
+            }
+            std::fs::read_to_string(path).map_err(|e| format!("cannot read '{path}': {e}"))?
+        }
+        _ => {
+            let mut bytes: Vec<u8> = Vec::new();
+            std::io::Read::by_ref(&mut std::io::stdin().lock())
+                .take((vrt_local::secret_bulk::MAX_BULK_INPUT_BYTES + 1) as u64)
+                .read_to_end(&mut bytes)
+                .map_err(|e| e.to_string())?;
+            String::from_utf8(bytes).map_err(|_| "bulk input must be valid UTF-8".to_string())?
+        }
+    };
+    vrt_local::secret_bulk::parse_bulk_secrets(
+        &text,
+        arg(args, "--format"),
+        file.filter(|f| *f != "-"),
+    )
+}
+
+/// `wrangler secret bulk` equivalent for the control plane: read a JSON
+/// object (`{"NAME":"value"}`, `null` deletes) or dotenv text (`KEY=VALUE`,
+/// no deletion) from a file or stdin, validate every entry BEFORE the first
+/// write, then reuse the single-secret endpoints sequentially. The run is
+/// not atomic: on the first failure it stops and reports which keys were
+/// set, which were deleted, which key failed and which were never attempted;
+/// re-running is safe because PUT is an upsert. Secret values are never
+/// printed or embedded in error messages.
+async fn cmd_secret_bulk_plane(
+    args: &[String],
+    client: &vrt_local::plane::PlaneClient,
+    base: &str,
+) -> Result<(), String> {
+    let entries = parse_secret_bulk_input(args)?;
+    let mut created: Vec<String> = Vec::new();
+    let mut deleted: Vec<String> = Vec::new();
+    let mut failure: Option<(String, String)> = None;
+    for entry in &entries {
+        let segment = vrt_local::plane::id_segment(&entry.key)?;
+        let result = match &entry.value {
+            Some(value) => client
+                .put(&format!("{base}/{segment}"), serde_json::json!({"value": value}))
+                .await
+                .map(|_| ()),
+            None => client.delete(&format!("{base}/{segment}")).await.map(|_| ()),
+        };
+        match result {
+            Ok(()) => {
+                if entry.value.is_some() {
+                    created.push(entry.key.clone());
+                } else {
+                    deleted.push(entry.key.clone());
+                }
+            }
+            Err(error) => {
+                failure = Some((
+                    entry.key.clone(),
+                    vrt_local::secret_bulk::scrub_error_text(&error, entry.value.as_deref()),
+                ));
+                break;
+            }
+        }
+    }
+    let attempted = created.len() + deleted.len() + usize::from(failure.is_some());
+    let skipped: Vec<String> = entries
+        .iter()
+        .skip(attempted)
+        .map(|entry| entry.key.clone())
+        .collect();
+    let mut out = serde_json::json!({
+        "created": created,
+        "deleted": deleted,
+        "skipped": skipped,
+    });
+    if let Some((key, error)) = &failure {
+        out["failed"] = serde_json::json!({"key": key, "error": error});
+    }
+    print_json(&out);
+    if failure.is_some() {
+        return Err("secret bulk stopped at the first failure; re-running is safe (put is an upsert)".into());
     }
     Ok(())
 }
