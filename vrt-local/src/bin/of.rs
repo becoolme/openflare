@@ -3063,10 +3063,11 @@ fn validate_d1_migration(value: &serde_json::Value) -> Result<(String, String), 
     Ok((name.to_string(), sql.to_string()))
 }
 
-fn validate_d1_migrations(
+fn validate_d1_migrations_inner(
     values: Vec<serde_json::Value>,
+    allow_empty: bool,
 ) -> Result<Vec<serde_json::Value>, String> {
-    if values.is_empty() || values.len() > 512 {
+    if (!allow_empty && values.is_empty()) || values.len() > 512 {
         return Err("d1 migrations apply accepts 1-512 migrations".into());
     }
     let mut seen = std::collections::BTreeSet::new();
@@ -3079,6 +3080,18 @@ fn validate_d1_migrations(
         out.push(serde_json::json!({"name": name, "sql": sql}));
     }
     Ok(out)
+}
+
+fn validate_d1_migrations(
+    values: Vec<serde_json::Value>,
+) -> Result<Vec<serde_json::Value>, String> {
+    validate_d1_migrations_inner(values, false)
+}
+
+fn validate_discovered_d1_migrations(
+    values: Vec<serde_json::Value>,
+) -> Result<Vec<serde_json::Value>, String> {
+    validate_d1_migrations_inner(values, true)
 }
 
 fn explicit_d1_migrations_input(args: &[String]) -> Result<Option<Vec<serde_json::Value>>, String> {
@@ -3155,7 +3168,7 @@ fn d1_migrations_from_project(
         }
         migrations.push(serde_json::json!({"name": file.name, "sql": sql}));
     }
-    let migrations = validate_d1_migrations(migrations)?;
+    let migrations = validate_discovered_d1_migrations(migrations)?;
     Ok((dir, migrations))
 }
 
