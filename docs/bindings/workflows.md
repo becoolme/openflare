@@ -59,6 +59,14 @@ currently exposes `className`, `binding`, `limitsSteps` and `scriptName`; the
 server-minted `uniqueKey` remains stable because it is derived from defining
 worker plus workflow name.
 
+Read-only observability rides the same command family:
+`of workflows stats <workflow> --worker <name>` shows op counters plus the
+runtime-reported instance count and storage bytes, and
+`of workflows instances <workflow>` lists the engine-reported instances for
+the workflow name cell-wide (the plane endpoint is keyed by workflow name,
+not scoped to one worker). Both reflect the cell's latest resource sample,
+which trails real time by one collection interval.
+
 Because declaration upsert and version activation are separate plane writes,
 they are not one transaction. A failed deploy can leave an earlier workflow
 upsert in place. No rollback is attempted; re-running the same deploy is
