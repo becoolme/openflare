@@ -58,8 +58,8 @@ pub mod retention;
 pub use project_cfg::{
     load_cf_project_config, load_worker_meta, load_worker_meta_for_env,
     load_worker_meta_for_env_preview, load_worker_meta_for_env_preview_sandbox,
-    load_wrangler_project_config, resolve_d1_migrations_dir, ConfigSandbox, MetaSource,
-    WRANGLER_CANDIDATES,
+    load_wrangler_project_config, resolve_d1_migrations_config, discover_d1_migration_files,
+    ConfigSandbox, D1MigrationsConfig, MetaSource, WRANGLER_CANDIDATES,
 };
 pub use worker_pkg::WorkerToml;
 pub mod serve;
