@@ -36,6 +36,7 @@
 //! published revision (envelope unwritten) or an orphan artifact —
 //! never a half-state desired document.
 
+pub mod artifact;
 mod bundle;
 mod bundle_spec;
 pub mod check;
