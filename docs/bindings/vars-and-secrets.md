@@ -55,6 +55,21 @@ stores values encrypted at rest, exposes only keys in list/detail responses,
 and synthesizes `secret` desired bindings for those keys. Secret writes and
 deletes publish configuration revisions; runtime convergence is asynchronous.
 
+`of secret bulk --worker <name> [file|-] [--format json|dotenv]` is the
+`wrangler secret bulk` equivalent. Input is a JSON object
+(`{"NAME":"value"}`; a `null` value deletes that key, matching wrangler) or
+dotenv text (`KEY=VALUE` lines, `#` comments, optional `export ` prefix,
+single/double quotes — dotenv cannot express deletion). The format is picked
+by `--format`, then a `.json` file extension, then whether the first
+non-whitespace character is `{`. Limits: at most 100 entries per run, values
+at most 64 KiB, input at most 1 MiB, empty values rejected. Every entry is
+parsed and validated **before the first write** — one bad entry means zero
+writes. The run itself is not atomic: entries apply sequentially through the
+single-secret endpoints and the run stops at the first failure, reporting
+which keys were created, deleted, skipped (never attempted) and which key
+failed; re-running is safe because `put` is an upsert. Values are never
+printed, embedded in error messages, or written to logs.
+
 Control-plane deploys also accept `--secrets-file` (`.dev.vars` syntax).
 Keys are uploaded as secret binding names directly, except that a key exactly
 matching a configured `[secrets]` secretRef is uploaded under that binding's
@@ -96,4 +111,5 @@ in either the upload input or the existing control-plane worker secrets.
 - `examples/standalone-wrangler` — `vars` in `wrangler.jsonc`.
 - `vrt-local/src/project_cfg.rs` — wrangler `vars` normalization.
 - `vrt-local/src/worker_pkg.rs` — `var:`/`secret:` ref derivation.
-- `vrt-local/src/bin/of.rs` — `of secret put|ls|rm` implementation.
+- `vrt-local/src/bin/of.rs` — `of secret put|ls|rm|bulk` implementation.
+- `vrt-local/src/secret_bulk.rs` — bulk input parsing/validation (JSON + dotenv).

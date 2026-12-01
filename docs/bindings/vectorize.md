@@ -36,10 +36,39 @@ state must be exactly 26 lowercase alphanumeric characters.
 
 CF's `wrangler.toml` `[[vectorize]]` accepts `{binding, index_name}`
 only — dimensions and metric live on the provisioned index there.
-The VRT spec is signed at deploy and there is no separate index
-provisioning surface, so `dimensions` and `metric` are required extra
-keys here (a documented deviation). `remote` is accepted and ignored,
-matching the local-dev precedent used by `kv`/`k2`/`images`.
+The VRT spec is signed at deploy, so `dimensions` and `metric` are
+required extra keys here (a documented deviation). Standalone derives
+a deterministic local index id at pack time; control-plane deploy
+resolves a server-minted index row instead. `remote` is accepted and
+ignored, matching the local-dev precedent used by `kv`/`k2`/`images`.
+
+## Control-plane deploy and index management
+
+`of deploy` against a control plane resolves `index_name` through the
+plane's Vectorize index rows for the selected team/cell. The CLI validates
+the index name, dimensions and metric locally, then verifies that the
+existing row has exactly the same immutable dimensions/metric before
+submitting a `VECTORIZE` binding. The wire carries the server-minted
+`resourceId` plus camelCase `indexName`/`dimensions`/`metric`; deploy never
+guesses or auto-creates an index because indexes are independent data-bearing
+resources shared across versions.
+
+Indexes are managed with:
+
+```text
+of vectorize list
+of vectorize create <name> --dimensions <n> --metric <cosine|euclidean|dot-product>
+of vectorize delete <name|index-id> [--wait-ms <n>]
+```
+
+`create` is idempotent for the same name+spec; the same name with different
+dimensions or metric is rejected because those properties are immutable.
+`delete` refuses an index referenced by any version. For an unreferenced
+index it queues the cell `STORAGE_PURGE` op and waits for completion by
+default (10s, configurable up to the plane's 30s long-poll limit). A timeout
+does not mean the purge failed — it may still complete asynchronously.
+Re-creating an index after deletion receives a fresh per-incarnation id, so
+stale vectors are never rebound.
 
 ## Using it
 

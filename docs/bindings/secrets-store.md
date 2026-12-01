@@ -49,6 +49,39 @@ is excluded from the generation (`skipped_workers` +
 `CONFIG_UNRESOLVED_REFERENCE`), its routes answer
 `worker_unavailable`, siblings keep serving.
 
+## Control-plane deploy and secret management
+
+`of deploy` against a control plane resolves each binding to an existing
+team-level plane secret row. The wire carries only metadata and the derived
+ref:
+
+```text
+secrets-store:<storeId>:<secretName>
+```
+
+The value is never part of the worker version or deploy output. At publish
+time the plane decrypts and ships only the refs actually bound by active
+versions to the cell; unreferenced rows are not shipped.
+
+Rows are managed with:
+
+```text
+of secrets-store list
+of secrets-store put <store-id> <secret-name>     # reads the value from stdin
+of secrets-store delete <store-id> <secret-name>
+of secrets-store publish
+```
+
+`put` never accepts the value as an argv argument. It trims trailing CR/LF
+like `of secret put`, requires 1 byte to 64 KiB of UTF-8 text, and never
+echoes the value. `put` and `delete` publish the cell after a successful
+store mutation so rotation/deletion becomes active without a redeploy.
+Publishing is cell-wide and non-atomic with the write: if publication fails
+after the mutation, `of secrets-store publish` is the explicit recovery
+path. Deletion of a secret referenced by any version is rejected by the
+plane. The plane also requires the team to already have a worker on the cell
+before direct Secrets Store writes.
+
 ## Using it
 
 ```js

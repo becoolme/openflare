@@ -17,12 +17,14 @@
 //!   existence is verified at real deploy time.
 //! - Cell capability admission (ACK bits) is server-side only.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use serde::Serialize;
+use sha2::Digest;
 use snapshot_protocol::compute_desired::{
-    BindingDesired, ComputeDesired, RouteDesired, TenantDesired, VersionDesired, WorkerDesired,
+    BindingDesired, ComputeDesired, DoClassDesired, RouteDesired, TenantDesired, VersionDesired,
+    WorkerDesired,
 };
 
 use crate::state::LocalState;
@@ -95,7 +97,7 @@ pub(crate) fn validate_packed_worker(
     pkg: &crate::worker_pkg::PackedWorker,
     overrides: &DeployOverrides,
 ) -> Result<(), LocalError> {
-    validate_packed_worker_with_reference_stubs(pkg, overrides, &BTreeSet::new())
+    validate_packed_worker_with_reference_stubs(pkg, overrides, &BTreeSet::new(), false)
 }
 
 /// [`validate_packed_worker`] plus synthetic stub workers for references
@@ -109,6 +111,7 @@ pub(crate) fn validate_packed_worker_with_reference_stubs(
     pkg: &crate::worker_pkg::PackedWorker,
     overrides: &DeployOverrides,
     reference_worker_ids: &BTreeSet<String>,
+    plane_resolution_mode: bool,
 ) -> Result<(), LocalError> {
     // Synthetic snapshot around the packed worker — the same
     // validator a cell runs on every signed snapshot. The real
@@ -123,6 +126,52 @@ pub(crate) fn validate_packed_worker_with_reference_stubs(
         created_at: chrono::Utc::now().to_rfc3339(),
     };
     let worker_id = validation_worker_id(&pkg.name);
+    let synthetic_do_class = |owner: &str, class_name: &str| DoClassDesired {
+        class_name: class_name.to_string(),
+        unique_key: hex::encode(sha2::Sha256::digest(
+            format!("artifact-unresolved-do:{owner}:{class_name}").as_bytes(),
+        )),
+        enable_sql: false,
+        from_worker_id: None,
+    };
+    let mut own_durable_object_classes = pkg.durable_object_classes.clone();
+    let mut external_durable_object_classes: BTreeMap<String, Vec<DoClassDesired>> =
+        BTreeMap::new();
+    if plane_resolution_mode {
+        // Durable Object class existence is control-plane state, not artifact
+        // content. Model only the classes required by logical bindings so the
+        // standalone desired-state validator can still check shapes and
+        // uniqueness; the trusted runner performs the real existence and
+        // storage-mode reconciliation before activation.
+        for binding in &pkg.bindings {
+            let BindingDesired::DurableObject(durable_object) = binding else {
+                continue;
+            };
+            if let Some(target) = durable_object
+                .service_worker_id
+                .as_deref()
+                .filter(|target| *target != worker_id)
+            {
+                if reference_worker_ids.contains(target) {
+                    let classes = external_durable_object_classes
+                        .entry(target.to_string())
+                        .or_default();
+                    if !classes
+                        .iter()
+                        .any(|class| class.class_name == durable_object.class_name)
+                    {
+                        classes.push(synthetic_do_class(target, &durable_object.class_name));
+                    }
+                }
+            } else if !own_durable_object_classes
+                .iter()
+                .any(|class| class.class_name == durable_object.class_name)
+            {
+                own_durable_object_classes
+                    .push(synthetic_do_class(&worker_id, &durable_object.class_name));
+            }
+        }
+    }
     let mut workers = vec![WorkerDesired {
         cache: None,
         worker_id: worker_id.clone(),
@@ -144,7 +193,7 @@ pub(crate) fn validate_packed_worker_with_reference_stubs(
         queue_consumers: pkg.queue_consumers.clone(),
         observability: pkg.observability.clone(),
         streaming_tail_consumers: pkg.streaming_tail_consumers.clone(),
-        durable_object_classes: pkg.durable_object_classes.clone(),
+        durable_object_classes: own_durable_object_classes,
         workflows: pkg.workflows.clone(),
         tail_consumers: pkg.tail_consumers.clone(),
         quotas: pkg.quotas.clone(),
@@ -174,7 +223,10 @@ pub(crate) fn validate_packed_worker_with_reference_stubs(
             queue_consumers: Vec::new(),
             observability: None,
             streaming_tail_consumers: Vec::new(),
-            durable_object_classes: Vec::new(),
+            durable_object_classes: external_durable_object_classes
+                .get(reference_id)
+                .cloned()
+                .unwrap_or_default(),
             workflows: Vec::new(),
             tail_consumers: Vec::new(),
             quotas: pkg.quotas.clone(),
@@ -187,7 +239,7 @@ pub(crate) fn validate_packed_worker_with_reference_stubs(
         tenants: vec![TenantDesired {
             tenant_id: CHECK_TENANT.to_string(),
             workers,
-            flagship_apps: Default::default(),
+            flagship_apps: pkg.flagship_apps.clone(),
         }],
         deletions: Vec::new(),
     };

@@ -99,11 +99,23 @@ decodes it as `..`).
 `runWorkerFirst = true` maps to worker-first invocation ahead of assets;
 rule lists are validated with the same limits as the standalone snapshot and
 passed through. `runWorkerFirst = false` is the default assets-first behavior.
-`basePath` other than the default `/` is not representable in the current
-plane version schema, so control-plane deploy rejects it rather than changing
-routing silently. Precomputed `[bindings].assets` manifest digests are also
-rejected: the CLI cannot prove that the referenced manifest and objects exist
-in the plane asset store.
+`basePath` is normalized by the CLI to canonical `/` or `/seg/…/` form and
+carried as the version-scoped `assetsBasePath`; the default `/` is omitted
+from the wire for compatibility with older planes. Because the mount is
+router behavior, a non-root `basePath` requires `assetsFirst = true` on
+control-plane deploy.
+
+`[bindings].assets` precomputed manifest digests are deployable as read-only
+`ASSETS` bindings. The digest must be the lowercase hex sha256 of a manifest
+already uploaded for the same team; the plane validates manifest existence
+when the version is created, and manifest upload had already verified every
+referenced object digest and size. If the digest is missing, version creation
+fails closed; the idempotent worker shell may already have been ensured, but
+no version is activated and rerunning the deploy after uploading the manifest
+converges. Because plane assets routing is currently version-scoped rather
+than per-binding, precomputed asset bindings cannot be combined with
+`assetsFirst` / `runWorkerFirst` routing in the same deploy; that combination
+fails closed instead of applying the router to the wrong manifest.
 
 Asset writes are ordered objects → manifest → version. If a later step fails,
 earlier content-addressed rows may remain temporarily; the plane retention

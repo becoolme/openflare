@@ -401,7 +401,7 @@ fn unreprepresentable_programmatic_overrides_fail_closed() {
 }
 
 #[test]
-fn unsupported_plane_features_fail_closed_without_output() {
+fn control_plane_deployable_features_are_preserved() {
     let tmp = tempfile::tempdir().unwrap();
     let worker = tmp.path().join("worker");
     fs::create_dir_all(&worker).unwrap();
@@ -410,18 +410,65 @@ fn unsupported_plane_features_fail_closed_without_output() {
         r#"name = "artifact-test"
 mainModule = "index.js"
 compatibilityDate = "2026-01-01"
+hostnames = ["api.example.com"]
+
+[bindings]
+k2 = { STREAM = "stream-name" }
+pg = { DB = "db-01" }
+hyperdrive = { HD = "tenant-prod" }
+secretsStore = { SS = { storeId = "default", secretName = "api-key" } }
+vectorize = { VECTOR = { index_name = "idx", dimensions = 3, metric = "cosine" } }
+flagship = { FLAGS = "app-01" }
+
+[[durableObjectBindings]]
+name = "COUNTER"
+className = "Counter"
+
+[[durableObjectMigrations]]
+tag = "v1"
+newSqliteClasses = ["Counter"]
+
 [[workflows]]
 name = "wf"
 binding = "WF"
-className = "Workflow"
+className = "OrderFlow"
 "#,
     )
     .unwrap();
-    fs::write(worker.join("index.js"), "export default {}\n").unwrap();
+    fs::write(
+        worker.join("index.js"),
+        "import { WorkflowEntrypoint } from \"cloudflare:workers\";\nexport class Counter {}\nexport class OrderFlow extends WorkflowEntrypoint {}\nexport default {}\n",
+    )
+    .unwrap();
+    fs::write(
+        worker.join("flagship.json"),
+        r#"{"app-01":{"flags":{"new-checkout":{"enabled":true,"type":"boolean","variants":{"on":true,"off":false},"defaultVariant":"off"}}}}"#,
+    )
+    .unwrap();
     let out = tmp.path().join("artifact");
-    let err = build_openflare_artifact(&worker, &out, &DeployOverrides::default()).unwrap_err();
-    assert!(err.contains("does not translate workflows"), "{err}");
-    assert!(!out.exists());
+    build(&worker, &out);
+    verify_openflare_artifact(&out).unwrap();
+    let m = manifest(&out);
+    assert_eq!(
+        m["deployment"]["hostnames"]["hostnames"],
+        serde_json::json!(["api.example.com"])
+    );
+    assert_eq!(m["deployment"]["bindings"]["k2"]["STREAM"], "stream-name");
+    assert_eq!(m["deployment"]["bindings"]["pg"]["DB"], "db-01");
+    assert_eq!(
+        m["deployment"]["bindings"]["hyperdrive"]["HD"],
+        "tenant-prod"
+    );
+    assert_eq!(
+        m["deployment"]["durableObjectBindings"][0]["className"],
+        "Counter"
+    );
+    assert_eq!(
+        m["deployment"]["durableObjectMigrations"][0]["newSqliteClasses"][0],
+        "Counter"
+    );
+    assert_eq!(m["deployment"]["workflows"][0]["name"], "wf");
+    assert_eq!(m["deployment"]["flagshipApps"][0]["appId"], "app-01");
 }
 
 fn payload_rows(root: &Path) -> Vec<(String, String, u64)> {
@@ -478,7 +525,7 @@ fn reseal_manifest(dir: &Path, manifest: &mut ArtifactManifest) {
 }
 
 #[test]
-fn resealed_valid_manifest_passes_and_resealed_unsupported_metadata_fails_semantics() {
+fn resealed_valid_manifest_passes_and_resealed_nondeployable_metadata_fails_semantics() {
     let tmp = tempfile::tempdir().unwrap();
     let worker = tmp.path().join("worker");
     write_native_worker(&worker);
@@ -496,13 +543,16 @@ fn resealed_valid_manifest_passes_and_resealed_unsupported_metadata_fails_semant
     copy_dir(&out, &unsupported);
     let mut invalid: ArtifactManifest =
         serde_json::from_slice(&fs::read(unsupported.join("manifest.json")).unwrap()).unwrap();
-    invalid.deployment.bindings.as_object_mut().unwrap().insert(
-        "k2".to_string(),
-        serde_json::json!({"STREAM":"stream-name"}),
-    );
+    invalid.deployment.durable_object_migrations = vec![serde_json::json!({
+        "tag": "rename",
+        "renamedClasses": [{"from": "OldCounter", "to": "Counter"}]
+    })];
     reseal_manifest(&unsupported, &mut invalid);
     let err = verify_openflare_artifact(&unsupported).unwrap_err();
-    assert!(err.contains("does not translate K2"), "{err}");
+    assert!(
+        err.contains("additive durable-object migrations only"),
+        "{err}"
+    );
 }
 
 #[test]

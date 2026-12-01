@@ -41,6 +41,45 @@ same as Durable Objects — its `uniqueKey` is server-minted
 (`HMAC(pepper, "vrt-wf:{tenant}:{definingWorker}:{wfName}")`), never
 client input.
 
+## Control-plane deploy and operations
+
+Control-plane mode keeps Workflow declarations in mutable plane rows, not in
+the deploy-source version body. `of deploy` validates each `[[workflows]]`
+entry locally, ensures the worker exists, idempotently upserts the declared
+rows through the plane, and only then submits the version. The version body
+therefore intentionally contains no `workflows` field; activation receives
+the declarations through the cell worker view after publication.
+
+This is deliberately not authoritative deletion. Removing a `[[workflows]]`
+entry from config does not delete the plane row or its instances. Use
+`of workflows delete <workflow> --worker <name> --profile <p>` to remove a
+declaration explicitly. `of workflows list --worker <name>` reads the current
+rows and `of workflows upsert` creates or updates one declaration. The CLI
+currently exposes `className`, `binding`, `limitsSteps` and `scriptName`; the
+server-minted `uniqueKey` remains stable because it is derived from defining
+worker plus workflow name.
+
+Because declaration upsert and version activation are separate plane writes,
+they are not one transaction. A failed deploy can leave an earlier workflow
+upsert in place. No rollback is attempted; re-running the same deploy is
+idempotent and converges. Validation happens before mutation where the CLI
+can prove it: malformed names/classes, same-worker `WorkflowEntrypoint`
+export scanning, config env-name collisions, and conflicts with existing
+workflow rows all fail before worker creation, secret writes, asset uploads
+or version submission. Same-worker classes use the same lexical deploy gate
+as standalone mode. A cross-worker `scriptName` class is not scanned in the
+calling worker because the class belongs to the target worker; the plane
+requires that target to be an active same-team worker.
+
+`of wfop --worker <name> --workflow <name> --op <op> --profile <p>` submits
+instance operations through the plane. `create` accepts optional
+`--instance` and `--params`; `get` and `delete` require `--instance`;
+`action` requires `--instance` plus `--action`; `sendEvent` requires
+`--instance` plus `--event-type` and accepts optional `--payload`. The CLI
+waits for the terminal cell operation with the common `--wait-ms` bound. A
+timeout means the operation outcome is unknown and may still complete; it is
+never reported as success.
+
 ## Known differences from Cloudflare
 
 - **Per-Workflow concurrency limit.** A per-Workflow coordinator DO caps
@@ -69,6 +108,13 @@ client input.
 - `script_name` may name an already-deployed worker of the same tenant
   (deploy order matters — the target must exist first); storage and
   engine ops belong to the defining worker, matching Cloudflare.
+- Workflow bindings dispatch through Fetcher RPC. A workflow-declaring
+  worker therefore needs workerd Fetcher RPC support: compatibility date
+  `2024-04-03` or newer, or the explicit `rpc` compatibility flag on an
+  older date. `no_rpc` is incompatible even on newer dates. Unsupported
+  combinations fail closed at render isolation with
+  `CONFIG_WORKFLOW_COMPATIBILITY` instead of starting a worker whose
+  `env.WF.create()` cannot dispatch.
 - Workflow `name` must match `^[A-Za-z0-9_-]{1,64}$` and be unique per
   worker; `limits.steps` is 1–100,000.
 - A workflow-declaring worker never hibernates or scales to zero — the

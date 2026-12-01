@@ -308,6 +308,11 @@ pub fn load_worker_meta_for_env_preview_sandbox(
                 .unwrap_or_default();
             LocalError::WorkerOwned(format!("vrt.toml parse{where_}: {msg}"))
         })?;
+        if !meta.route_hostnames.is_empty() || !meta.custom_domains.is_empty() {
+            return Err(LocalError::WorkerOwned(
+                "[VRT_CONFIG_UNSUPPORTED_FIELD] vrt.toml does not support routeHostnames/customDomains; use hostnames for control-plane-claimable hostnames or a wrangler config for route provenance".into(),
+            ));
+        }
         return Ok((meta, MetaSource::VrtToml));
     }
 
@@ -1650,6 +1655,8 @@ pub fn normalize_wrangler_config(cfg: &Value, file: &str) -> Result<Value, Proje
                             | "database_name"
                             | "database_id"
                             | "preview_database_id"
+                            | "migrations_dir"
+                            | "migrations_pattern"
                             | "remote" => {}
                             _ => return Err(unsupported(&format!("d1_databases[{i}].{k}"), None)),
                         }
@@ -3501,6 +3508,451 @@ pub(crate) fn normalize_base_path(v: &Value, field: &str) -> Result<String, Proj
     })
 }
 
+/// CF D1 migration discovery after wrangler normalization. `migrations_dir`
+/// is the canonicalized directory inside the project; `relative_pattern` is
+/// the glob rewritten relative to that directory.
+#[derive(Debug)]
+pub struct D1MigrationsConfig {
+    pub migrations_dir: PathBuf,
+    pub pattern: String,
+    pub relative_pattern: String,
+}
+
+#[derive(Debug)]
+pub struct D1MigrationFile {
+    pub name: String,
+    pub path: PathBuf,
+}
+
+fn normalize_relative_path(raw: &str) -> String {
+    let forward = raw.replace('\\', "/");
+    let absolute = forward.starts_with('/');
+    let mut segments: Vec<&str> = Vec::new();
+    for segment in forward.split('/') {
+        match segment {
+            "" | "." => {}
+            ".." => {
+                if segments.last().is_some_and(|last| *last != "..") {
+                    segments.pop();
+                } else if !absolute {
+                    segments.push("..");
+                }
+            }
+            value => segments.push(value),
+        }
+    }
+    let joined = segments.join("/");
+    if absolute {
+        if joined.is_empty() { "/".into() } else { format!("/{joined}") }
+    } else if joined.is_empty() {
+        ".".into()
+    } else {
+        joined
+    }
+}
+
+fn strip_migrations_dir_prefix(pattern: &str, dir: &str) -> Result<String, ProjectConfigError> {
+    if dir == "." {
+        return Ok(pattern.to_string());
+    }
+    let prefix = format!("{dir}/");
+    pattern
+        .strip_prefix(&prefix)
+        .map(str::to_string)
+        .ok_or_else(|| {
+            invalid_code(
+                "VRT_CONFIG_INVALID",
+                "d1_databases.migrations_pattern",
+                &format!(
+                    "migrations_pattern '{pattern}' must start with '{prefix}' to match migrations_dir '{dir}'"
+                ),
+            )
+        })
+}
+
+/// Resolve the migrations directory and glob for `db` (matched by
+/// `database_name`, then `binding`) from the env-resolved raw wrangler object.
+/// Resolution is fail-closed because collecting the wrong files would apply a
+/// foreign schema to the database.
+pub fn resolve_d1_migrations_config(
+    project_dir: &Path,
+    resolved: &Value,
+    db: &str,
+) -> Result<D1MigrationsConfig, ProjectConfigError> {
+    resolve_d1_migrations_config_inner(project_dir, resolved, db, false)
+}
+
+/// Create-command variant: accepts a missing migrations directory after
+/// proving the path would stay inside the canonical project root. The caller
+/// creates it only after the new migration name passes the pattern gate.
+pub fn resolve_d1_migrations_config_for_create(
+    project_dir: &Path,
+    resolved: &Value,
+    db: &str,
+) -> Result<D1MigrationsConfig, ProjectConfigError> {
+    resolve_d1_migrations_config_inner(project_dir, resolved, db, true)
+}
+
+fn resolve_d1_migrations_config_inner(
+    project_dir: &Path,
+    resolved: &Value,
+    db: &str,
+    create_missing_dir: bool,
+) -> Result<D1MigrationsConfig, ProjectConfigError> {
+    let entries = resolved
+        .get("d1_databases")
+        .and_then(Value::as_array)
+        .ok_or_else(|| {
+            invalid_code(
+                "VRT_CONFIG_INVALID",
+                "d1_databases",
+                "no d1_databases entries found — pass --file or --migration explicitly",
+            )
+        })?;
+    let entry = entries
+        .iter()
+        .filter_map(Value::as_object)
+        .find(|entry| entry.get("database_name").and_then(Value::as_str) == Some(db))
+        .or_else(|| {
+            entries
+                .iter()
+                .filter_map(Value::as_object)
+                .find(|entry| entry.get("binding").and_then(Value::as_str) == Some(db))
+        })
+        .ok_or_else(|| {
+            invalid_code(
+                "VRT_CONFIG_INVALID",
+                "d1_databases",
+                &format!("no d1_databases entry matching '{db}' — pass --file or --migration explicitly"),
+            )
+        })?;
+    let raw_dir = match entry.get("migrations_dir") {
+        None | Some(Value::Null) => None,
+        Some(value) => Some(value.as_str().ok_or_else(|| {
+            invalid_code(
+                "VRT_CONFIG_INVALID",
+                "d1_databases.migrations_dir",
+                "migrations_dir must be a string",
+            )
+        })?),
+    };
+    let raw_pattern = match entry.get("migrations_pattern") {
+        None | Some(Value::Null) => None,
+        Some(value) => Some(value.as_str().ok_or_else(|| {
+            invalid_code(
+                "VRT_CONFIG_INVALID",
+                "d1_databases.migrations_pattern",
+                "migrations_pattern must be a string",
+            )
+        })?),
+    };
+    if raw_dir.is_some_and(str::is_empty) {
+        return Err(invalid_code(
+            "VRT_CONFIG_INVALID",
+            "d1_databases.migrations_dir",
+            "migrations_dir must not be empty",
+        ));
+    }
+    if raw_pattern.is_some_and(str::is_empty) {
+        return Err(invalid_code(
+            "VRT_CONFIG_INVALID",
+            "d1_databases.migrations_pattern",
+            "migrations_pattern must not be empty",
+        ));
+    }
+    if raw_pattern.is_some() && raw_dir.is_none() {
+        return Err(invalid_code(
+            "VRT_CONFIG_INVALID",
+            "d1_databases.migrations_pattern",
+            "migrations_pattern requires migrations_dir to be set explicitly",
+        ));
+    }
+    let dir = normalize_relative_path(raw_dir.unwrap_or("migrations"));
+    if dir.is_empty() {
+        return Err(invalid_code(
+            "VRT_CONFIG_INVALID",
+            "d1_databases.migrations_dir",
+            "migrations_dir must not be empty",
+        ));
+    }
+    let pattern = normalize_relative_path(
+        raw_pattern
+            .map(str::to_string)
+            .unwrap_or_else(|| format!("{dir}/*.sql"))
+            .as_str(),
+    );
+    if pattern.is_empty() {
+        return Err(invalid_code(
+            "VRT_CONFIG_INVALID",
+            "d1_databases.migrations_pattern",
+            "migrations_pattern must not be empty",
+        ));
+    }
+    let relative_pattern = strip_migrations_dir_prefix(&pattern, &dir)?;
+    crate::minimatch::Minimatch::compile(&relative_pattern).map_err(|reason| {
+        invalid_code("VRT_CONFIG_INVALID", "d1_databases.migrations_pattern", &reason)
+    })?;
+
+    let dir_path = Path::new(&dir);
+    let candidate = if dir_path.is_absolute() {
+        dir_path.to_path_buf()
+    } else {
+        project_dir.join(&dir)
+    };
+    let root = std::fs::canonicalize(project_dir).map_err(|e| {
+        invalid_code(
+            "VRT_CONFIG_NOT_FOUND",
+            "configFile",
+            &format!("project directory cannot be resolved: {e}"),
+        )
+    })?;
+    let (abs, missing_create_target) = match std::fs::canonicalize(&candidate) {
+        Ok(path) => (path, false),
+        Err(err) if create_missing_dir && err.kind() == std::io::ErrorKind::NotFound => {
+            let target = ensure_missing_dir_can_stay_in_project(&root, &candidate)?;
+            (target, true)
+        }
+        Err(_) => {
+            return Err(invalid_code(
+                "VRT_CONFIG_NOT_FOUND",
+                "d1_databases.migrations_dir",
+                &format!("migrations_dir '{dir}' is not a directory"),
+            ))
+        }
+    };
+    if !missing_create_target && !abs.is_dir() {
+        return Err(invalid_code(
+            "VRT_CONFIG_NOT_FOUND",
+            "d1_databases.migrations_dir",
+            &format!("migrations_dir '{dir}' is not a directory"),
+        ));
+    }
+    if !missing_create_target && !abs.starts_with(&root) {
+        return Err(invalid_code(
+            "VRT_CONFIG_INVALID",
+            "d1_databases.migrations_dir",
+            &format!("migrations_dir '{dir}' escapes the project"),
+        ));
+    }
+    Ok(D1MigrationsConfig {
+        migrations_dir: abs,
+        pattern,
+        relative_pattern,
+    })
+}
+
+/// Before recursively creating a missing migrations directory, canonicalize
+/// its nearest existing ancestor and verify that the logical target remains
+/// inside the canonical project root. This catches `..` and symlinked parent
+/// components before any directory is created.
+fn ensure_missing_dir_can_stay_in_project(
+    root: &Path,
+    candidate: &Path,
+) -> Result<PathBuf, ProjectConfigError> {
+    let mut missing = Vec::new();
+    let mut existing = candidate.to_path_buf();
+    while !existing.exists() {
+        let Some(name) = existing.file_name().map(|v| v.to_os_string()) else {
+            return Err(invalid_code(
+                "VRT_CONFIG_INVALID",
+                "d1_databases.migrations_dir",
+                "migrations_dir has no creatable path component",
+            ));
+        };
+        missing.push(name);
+        existing = existing.parent().map(Path::to_path_buf).ok_or_else(|| {
+            invalid_code(
+                "VRT_CONFIG_INVALID",
+                "d1_databases.migrations_dir",
+                "migrations_dir escapes the project",
+            )
+        })?;
+    }
+    let canonical_existing = std::fs::canonicalize(&existing).map_err(|e| {
+        invalid_code(
+            "VRT_CONFIG_IO",
+            "d1_databases.migrations_dir",
+            &format!("cannot resolve migrations_dir parent '{}': {e}", existing.display()),
+        )
+    })?;
+    if !canonical_existing.starts_with(root) {
+        return Err(invalid_code(
+            "VRT_CONFIG_INVALID",
+            "d1_databases.migrations_dir",
+            "migrations_dir escapes the project",
+        ));
+    }
+    let target = missing
+        .iter()
+        .rev()
+        .fold(canonical_existing, |path, component| path.join(component));
+    if !target.starts_with(root) {
+        return Err(invalid_code(
+            "VRT_CONFIG_INVALID",
+            "d1_databases.migrations_dir",
+            "migrations_dir escapes the project",
+        ));
+    }
+    Ok(target)
+}
+
+fn leading_migration_number(segment: &str) -> Option<f64> {
+    let mut chars = segment.trim_start().chars().peekable();
+    let mut sign = 1.0;
+    if matches!(chars.peek(), Some('+') | Some('-')) {
+        if chars.next() == Some('-') {
+            sign = -1.0;
+        }
+    }
+    let mut digits = 0usize;
+    let mut value = 0.0;
+    for ch in chars {
+        if !ch.is_ascii_digit() {
+            break;
+        }
+        digits += 1;
+        value = value * 10.0 + f64::from(ch as u8 - b'0');
+    }
+    (digits > 0).then_some(sign * value)
+}
+
+fn compare_migration_segments(a: &str, b: &str) -> std::cmp::Ordering {
+    let a_num = leading_migration_number(a);
+    let b_num = leading_migration_number(b);
+    match (a_num, b_num) {
+        (Some(x), Some(y)) if x != y => return x.partial_cmp(&y).unwrap_or(std::cmp::Ordering::Equal),
+        (Some(_), None) => return std::cmp::Ordering::Less,
+        (None, Some(_)) => return std::cmp::Ordering::Greater,
+        _ => {}
+    }
+    a.cmp(b)
+}
+
+/// CF migration ordering: numeric order on each leading path segment, falling
+/// back to lexicographic order; numbered paths sort before unnumbered ones.
+fn compare_migration_paths(a: &str, b: &str) -> std::cmp::Ordering {
+    let a_segments: Vec<&str> = a.split('/').collect();
+    let b_segments: Vec<&str> = b.split('/').collect();
+    for i in 0..a_segments.len().min(b_segments.len()) {
+        let cmp = compare_migration_segments(a_segments[i], b_segments[i]);
+        if cmp != std::cmp::Ordering::Equal {
+            return cmp;
+        }
+    }
+    a_segments.len().cmp(&b_segments.len())
+}
+
+/// Next migration number using CF semantics: the highest numeric prefix
+/// among files matching the configured pattern, plus one; unnumbered files do
+/// not participate and numbering starts at 1.
+pub fn next_d1_migration_number(files: &[D1MigrationFile]) -> u64 {
+    let highest = files
+        .iter()
+        .filter_map(|file| leading_migration_number(file.name.split('/').next().unwrap_or(&file.name)))
+        .fold(0.0, f64::max);
+    if !highest.is_finite() || highest < 1.0 {
+        1
+    } else if highest >= u64::MAX as f64 {
+        u64::MAX
+    } else {
+        highest as u64 + 1
+    }
+}
+
+/// Whether a top-level file created directly inside `migrations_dir` would be
+/// picked up by the configured migration glob.
+pub fn d1_migration_create_matches(config: &D1MigrationsConfig, file_name: &str) -> bool {
+    crate::minimatch::Minimatch::compile(&config.relative_pattern)
+        .map(|matcher| matcher.is_match(file_name))
+        .unwrap_or(false)
+}
+
+/// Recursively discover files matching the migrations glob. The recursion
+/// depth is bounded by the pattern shape unless a globstar is present; matched
+/// names are forward-slash paths relative to `migrations_dir`, exactly what CF
+/// records in its migrations table.
+pub fn discover_d1_migration_files(
+    config: &D1MigrationsConfig,
+) -> Result<Vec<D1MigrationFile>, ProjectConfigError> {
+    let matcher = crate::minimatch::Minimatch::compile(&config.relative_pattern).map_err(|reason| {
+        invalid_code("VRT_CONFIG_INVALID", "d1_databases.migrations_pattern", &reason)
+    })?;
+    let max_depth = matcher.max_depth().unwrap_or(usize::MAX);
+    let mut out = Vec::new();
+    let mut visited = 0usize;
+    fn walk(
+        dir: &Path,
+        rel: &str,
+        depth: usize,
+        max_depth: usize,
+        matcher: &crate::minimatch::Minimatch,
+        out: &mut Vec<D1MigrationFile>,
+        visited: &mut usize,
+    ) -> Result<(), ProjectConfigError> {
+        let entries = std::fs::read_dir(dir).map_err(|e| {
+            invalid_code(
+                "VRT_CONFIG_IO",
+                "d1_databases.migrations_dir",
+                &format!("cannot read migrations directory '{}': {e}", dir.display()),
+            )
+        })?;
+        for entry in entries {
+            *visited += 1;
+            if *visited > 100_000 {
+                return Err(invalid_code(
+                    "VRT_CONFIG_INVALID",
+                    "d1_databases.migrations_dir",
+                    "migrations directory exceeds the 100000-entry scan bound",
+                ));
+            }
+            let entry = entry.map_err(|e| {
+                invalid_code(
+                    "VRT_CONFIG_IO",
+                    "d1_databases.migrations_dir",
+                    &format!("cannot read migrations directory '{}': {e}", dir.display()),
+                )
+            })?;
+            let name = entry.file_name().into_string().map_err(|_| {
+                invalid_code(
+                    "VRT_CONFIG_INVALID",
+                    "d1_databases.migrations_dir",
+                    "migration filename is not valid UTF-8",
+                )
+            })?;
+            let child_rel = if rel.is_empty() { name.clone() } else { format!("{rel}/{name}") };
+            let file_type = entry.file_type().map_err(|e| {
+                invalid_code(
+                    "VRT_CONFIG_IO",
+                    "d1_databases.migrations_dir",
+                    &format!("cannot stat migration entry '{}': {e}", child_rel),
+                )
+            })?;
+            if file_type.is_dir() {
+                if depth + 1 < max_depth {
+                    walk(&entry.path(), &child_rel, depth + 1, max_depth, matcher, out, visited)?;
+                }
+            } else if file_type.is_file() && matcher.is_match(&child_rel) {
+                out.push(D1MigrationFile { name: child_rel, path: entry.path() });
+            }
+        }
+        Ok(())
+    }
+    if !config.migrations_dir.exists() {
+        return Ok(out);
+    }
+    walk(
+        &config.migrations_dir,
+        "",
+        0,
+        max_depth,
+        &matcher,
+        &mut out,
+        &mut visited,
+    )?;
+    out.sort_by(|a, b| compare_migration_paths(&a.name, &b.name));
+    Ok(out)
+}
+
 /// `/^[a-zA-Z][a-zA-Z\d+.-]*:/` — an absolute-URL scheme prefix.
 fn is_url_scheme(s: &str) -> bool {
     let mut chars = s.chars();
@@ -3662,9 +4114,10 @@ fn wrangler_config_to_worker_toml(config: &Value) -> Result<WorkerToml, ProjectC
         wire.insert("assets".into(), Value::Object(a));
     }
     {
-        // MIG-1: standalone has no claim control plane — route-derived
-        // hostnames and native hostnames both become wire `hostnames`
-        // (deduped, order-preserving).
+        // MIG-1: standalone/remote wire keeps the historical merged
+        // `hostnames` shape. Route/custom-domain arrays are also carried
+        // in the in-memory WorkerToml as serde-skipped provenance for
+        // control-plane deploy; they never change remote upload bytes.
         let mut merged: Vec<Value> = Vec::new();
         for key in ["hostnames", "routeHostnames", "customDomains"] {
             if let Some(Value::Array(list)) = obj.get(key) {
@@ -3677,6 +4130,11 @@ fn wrangler_config_to_worker_toml(config: &Value) -> Result<WorkerToml, ProjectC
         }
         if !merged.is_empty() {
             wire.insert("hostnames".into(), Value::Array(merged));
+        }
+        for key in ["routeHostnames", "customDomains"] {
+            if let Some(v @ Value::Array(_)) = obj.get(key) {
+                wire.insert(key.into(), v.clone());
+            }
         }
     }
     if let Some(Value::Array(crons)) = obj.get("crons") {
@@ -4817,6 +5275,8 @@ console.log("after the payload");
         assert_eq!(meta.main_module, "m.js");
         assert_eq!(meta.vars.get("N").map(|s| s.as_str()), Some("42"));
         assert_eq!(meta.hostnames, vec!["a.example.com"]);
+        assert_eq!(meta.route_hostnames, vec!["a.example.com"]);
+        assert!(meta.custom_domains.is_empty());
         assert_eq!(meta.crons[0].expression, "*/5 * * * *");
         assert_eq!(meta.crons[0].schedule_id, "cfg:w:0");
         // missing kv id → binding name derivation
@@ -4831,6 +5291,18 @@ console.log("after the payload");
     }
 
     #[test]
+    fn native_vrt_toml_rejects_route_provenance_fields() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(
+            dir.path().join("vrt.toml"),
+            "name=\"w\"\nmainModule=\"m.js\"\ncompatibilityDate=\"2025-01-01\"\nrouteHostnames=[\"api.example.com\"]\n",
+        )
+        .unwrap();
+        let err = load_worker_meta(dir.path()).expect_err("native route provenance must fail closed");
+        assert!(format!("{err:?}").contains("VRT_CONFIG_UNSUPPORTED_FIELD"));
+    }
+
+    #[test]
     fn custom_domain_routes_into_hostnames() {
         // `{pattern, custom_domain = true}` — CF CustomDomainRoute: the
         // pattern IS the hostname (uppercase folds to lowercase; zone
@@ -4841,8 +5313,15 @@ console.log("after the payload");
              {pattern=\"api.example.com/*\",zone_name=\"example.com\"}]\n",
         )
         .unwrap();
-        // Both land in standalone `hostnames` (wire merge dedupes).
+        // The compatibility wire field remains merged while provenance is
+        // retained in memory for control-plane deploy.
         assert_eq!(meta.hostnames, vec!["api.example.com"]);
+        assert_eq!(meta.route_hostnames, vec!["api.example.com"]);
+        assert_eq!(meta.custom_domains, vec!["api.example.com"]);
+        let wire = serde_json::to_value(&meta).unwrap();
+        assert_eq!(wire["hostnames"], serde_json::json!(["api.example.com"]));
+        assert!(wire.get("routeHostnames").is_none());
+        assert!(wire.get("customDomains").is_none());
 
         // Multiple custom domains dedup to first-occurrence order (same
         // as `routeHostnames`).
@@ -4867,6 +5346,8 @@ console.log("after the payload");
         )
         .unwrap();
         assert_eq!(meta.hostnames, vec!["one.example.com"]);
+        assert!(meta.route_hostnames.is_empty());
+        assert_eq!(meta.custom_domains, vec!["one.example.com"]);
     }
 
     #[test]
@@ -4880,6 +5361,8 @@ console.log("after the payload");
         )
         .unwrap();
         assert_eq!(meta.hostnames, vec!["on.example.com"]);
+        assert_eq!(meta.route_hostnames, vec!["on.example.com"]);
+        assert!(meta.custom_domains.is_empty());
     }
 
     #[test]
@@ -5913,6 +6396,145 @@ console.log("after the payload");
                 "must reject {bad:?}"
             );
         }
+    }
+
+    #[test]
+    fn d1_migrations_pattern_discovery_matches_cf_layout_semantics() {
+        let dir = tempfile::tempdir().unwrap();
+        let migrations = dir.path().join("migrations");
+        fs::create_dir_all(migrations.join("0001_first")).unwrap();
+        fs::create_dir_all(migrations.join("9_mid")).unwrap();
+        fs::create_dir_all(migrations.join("10_late")).unwrap();
+        fs::write(migrations.join("0001_first/migration.sql"), "select 1;").unwrap();
+        fs::write(migrations.join("9_mid/migration.sql"), "select 9;").unwrap();
+        fs::write(migrations.join("10_late/migration.sql"), "select 10;").unwrap();
+        fs::write(migrations.join("10_late/ignored.sql"), "select 0;").unwrap();
+        fs::write(migrations.join("1_top.sql"), "select 1;").unwrap();
+        fs::write(migrations.join("2_top.sql"), "select 2;").unwrap();
+        fs::write(migrations.join("10_top.sql"), "select 10;").unwrap();
+        // minimatch `dot: false` — wildcards never match dot segments, so
+        // neither of these is discovered even though both end in `.sql` or
+        // fit the nested layout shape.
+        fs::write(migrations.join(".hidden.sql"), "select 0;").unwrap();
+        fs::create_dir_all(migrations.join(".dotdir")).unwrap();
+        fs::write(migrations.join(".dotdir/migration.sql"), "select 0;").unwrap();
+
+        let nested = serde_json::json!({
+            "d1_databases": [{
+                "binding": "DB",
+                "database_name": "db",
+                "migrations_dir": "./migrations/",
+                "migrations_pattern": "migrations/*/migration.sql"
+            }]
+        });
+        let cfg = resolve_d1_migrations_config(dir.path(), &nested, "db").unwrap();
+        assert_eq!(cfg.pattern, "migrations/*/migration.sql");
+        assert_eq!(cfg.relative_pattern, "*/migration.sql");
+        let names: Vec<String> = discover_d1_migration_files(&cfg)
+            .unwrap()
+            .into_iter()
+            .map(|file| file.name)
+            .collect();
+        assert_eq!(
+            names,
+            vec!["0001_first/migration.sql".to_string(), "9_mid/migration.sql".to_string(), "10_late/migration.sql".to_string()]
+        );
+
+        let default = serde_json::json!({
+            "d1_databases": [{ "binding": "DB", "database_name": "db" }]
+        });
+        let cfg = resolve_d1_migrations_config(dir.path(), &default, "DB").unwrap();
+        assert_eq!(cfg.relative_pattern, "*.sql");
+        let names: Vec<String> = discover_d1_migration_files(&cfg)
+            .unwrap()
+            .into_iter()
+            .map(|file| file.name)
+            .collect();
+        assert_eq!(names, vec!["1_top.sql".to_string(), "2_top.sql".to_string(), "10_top.sql".to_string()]);
+
+        // `?` and `{a,b}` are real wildcards under minimatch semantics
+        // (they are literals in the `rules`-glob `glob-to-regexp` world).
+        let globbed = serde_json::json!({
+            "d1_databases": [{
+                "binding": "DB",
+                "database_name": "db",
+                "migrations_dir": "migrations",
+                "migrations_pattern": "migrations/{1,2}_to?.sql"
+            }]
+        });
+        let cfg = resolve_d1_migrations_config(dir.path(), &globbed, "db").unwrap();
+        let names: Vec<String> = discover_d1_migration_files(&cfg)
+            .unwrap()
+            .into_iter()
+            .map(|file| file.name)
+            .collect();
+        assert_eq!(names, vec!["1_top.sql".to_string(), "2_top.sql".to_string()]);
+
+        let missing_dir = serde_json::json!({
+            "d1_databases": [{
+                "binding": "DB",
+                "migrations_pattern": "migrations/*/migration.sql"
+            }]
+        });
+        let err = resolve_d1_migrations_config(dir.path(), &missing_dir, "DB").unwrap_err();
+        assert_eq!(err.code, "VRT_CONFIG_INVALID");
+        assert!(err.message.contains("requires migrations_dir"), "{err:?}");
+
+        let outside = serde_json::json!({
+            "d1_databases": [{
+                "binding": "DB",
+                "migrations_dir": "migrations",
+                "migrations_pattern": "other/**/*.sql"
+            }]
+        });
+        let err = resolve_d1_migrations_config(dir.path(), &outside, "DB").unwrap_err();
+        assert_eq!(err.code, "VRT_CONFIG_INVALID");
+        assert!(err.message.contains("must start with 'migrations/'"), "{err:?}");
+    }
+
+    #[test]
+    fn d1_migrations_create_helpers_follow_cf_numbering_and_safety() {
+        let dir = tempfile::tempdir().unwrap();
+        let resolved = serde_json::json!({
+            "d1_databases": [{
+                "binding": "DB",
+                "database_name": "db",
+                "migrations_dir": "db/migrations"
+            }]
+        });
+        let cfg = resolve_d1_migrations_config_for_create(dir.path(), &resolved, "db").unwrap();
+        assert!(!cfg.migrations_dir.exists());
+        assert!(cfg.migrations_dir.ends_with("db/migrations"));
+        assert!(d1_migration_create_matches(&cfg, "0001_init.sql"));
+        assert_eq!(next_d1_migration_number(&[]), 1);
+
+        fs::create_dir_all(&cfg.migrations_dir).unwrap();
+        fs::write(cfg.migrations_dir.join("0003_third.sql"), "select 3;").unwrap();
+        fs::write(cfg.migrations_dir.join("0010_tenth.sql"), "select 10;").unwrap();
+        fs::write(cfg.migrations_dir.join("unnumbered.sql"), "select 0;").unwrap();
+        let files = discover_d1_migration_files(&cfg).unwrap();
+        assert_eq!(next_d1_migration_number(&files), 11);
+
+        let nested = serde_json::json!({
+            "d1_databases": [{
+                "binding": "DB",
+                "database_name": "db",
+                "migrations_dir": "db/migrations",
+                "migrations_pattern": "db/migrations/*/migration.sql"
+            }]
+        });
+        let cfg = resolve_d1_migrations_config_for_create(dir.path(), &nested, "DB").unwrap();
+        assert!(!d1_migration_create_matches(&cfg, "0011_next.sql"));
+
+        let escaping = serde_json::json!({
+            "d1_databases": [{
+                "binding": "DB",
+                "migrations_dir": "../outside-migrations"
+            }]
+        });
+        let err = resolve_d1_migrations_config_for_create(dir.path(), &escaping, "DB").unwrap_err();
+        assert_eq!(err.code, "VRT_CONFIG_INVALID");
+        assert!(!dir.path().parent().unwrap().join("outside-migrations").exists());
     }
 
     /// `assets.base_path` normalize — canonical form `"/"` or

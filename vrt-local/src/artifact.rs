@@ -24,12 +24,13 @@
 //! the same control-plane translation rules used by `of deploy` before calling
 //! the plane API. Cell/team identifiers are deliberately absent.
 //!
-//! Current honest boundary (shared with control-plane `of deploy`): custom
-//! hostnames, durable objects, workflows and the binding families rejected by
-//! `plane::reject_untranslated_plane_meta`, plus `flagship.json`, are build
-//! errors rather than being dropped. `--tag` is represented in the manifest, but the current plane
-//! version API does not persist version tags; a runner must reject a non-empty
-//! tag until that API exists rather than silently losing it.
+//! Hostname provenance, additive Durable Object migrations, workflow
+//! declarations and explicit `flagship.json` apps are part of the logical
+//! deployment document because control-plane `of deploy` supports them.
+//! Durable Object rename/delete/transfer lifecycle steps remain build errors:
+//! the plane requires explicit lifecycle operations for those rather than a
+//! declarative deploy replay. Worker tags are represented exactly; the plane
+//! version API persists them.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Read;
@@ -129,6 +130,30 @@ pub struct ArtifactModule {
     pub sha256: String,
 }
 
+/// Control-plane hostname inputs with their deploy-time provenance. Native
+/// `hostnames` and wrangler custom domains are auto-claimable; wrangler
+/// pattern routes require an already verified attachment unless also present
+/// in one of the claimable lists. The trusted runner recomputes
+/// `plane::plane_hostname_plan` from these exact lists.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ArtifactHostnames {
+    pub hostnames: Vec<String>,
+    pub route_hostnames: Vec<String>,
+    pub custom_domains: Vec<String>,
+}
+
+/// One explicitly file-provided Flagship app definition. `config` is the
+/// exact serialized module config produced by `flagship.json` normalization;
+/// apps that are bound but expected to pre-exist in the plane store are not
+/// materialized here.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ArtifactFlagshipApp {
+    pub app_id: String,
+    pub config: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ArtifactDeployment {
@@ -147,11 +172,23 @@ pub struct ArtifactDeployment {
     pub queue_consumers: Vec<Value>,
     pub tail_consumers: Vec<Value>,
     pub streaming_tail_consumers: Vec<Value>,
+    pub hostnames: ArtifactHostnames,
+    /// Logical normalized Durable Object config. Additive class migrations
+    /// are deployable; rename/delete migration steps remain format errors
+    /// because control-plane deploy requires explicit lifecycle operations.
+    pub durable_object_bindings: Vec<Value>,
+    pub durable_object_migrations: Vec<Value>,
+    /// Logical normalized workflow declarations. `scriptName` stays a worker
+    /// name for trusted-plane resolution.
+    pub workflows: Vec<Value>,
+    /// Explicit `flagship.json` app definitions to upsert before activation.
+    pub flagship_apps: Vec<ArtifactFlagshipApp>,
     pub version_metadata: Option<String>,
     pub observability: Value,
     pub quotas: Value,
     pub assets_routing: Option<String>,
     pub assets_run_worker_first: Vec<String>,
+    pub assets_base_path: Option<String>,
     pub resolution: ArtifactResolution,
 }
 
@@ -438,12 +475,6 @@ fn build_artifact_bytes(
     )
     .map_err(|e| e.to_string())?;
 
-    if g.flagship_apps.is_some() {
-        return Err(artifact_error(
-            "control-plane deploy does not translate flagship.json yet; refusing to drop it silently",
-        ));
-    }
-
     // Logical plane-facing config: the same normalized WorkerToml deploy uses,
     // plus non-secret --var/--name overrides. Secret refs are not copied out.
     let mut logical_meta = g.meta.clone();
@@ -457,8 +488,31 @@ fn build_artifact_bytes(
 
     let meta_json = serde_json::to_value(&logical_meta)
         .map_err(|e| artifact_error(format!("encode normalized config: {e}")))?;
-    plane::reject_untranslated_plane_meta(&meta_json)?;
     validate_logical_worker_references(&meta_json)?;
+
+    let (config_hostnames, route_hostnames, custom_domains) =
+        logical_meta.control_plane_hostname_inputs();
+    plane::plane_hostname_plan(&config_hostnames, &route_hostnames, &custom_domains)?;
+    let durable_object_bindings = json_array(&logical_meta.durable_object_bindings)?;
+    let durable_object_migrations = json_array(&logical_meta.durable_object_migrations)?;
+    plane::validate_plane_durable_object_config(
+        Some(&Value::Array(durable_object_bindings.clone())),
+        Some(&Value::Array(durable_object_migrations.clone())),
+    )?;
+    let workflows = json_array(&logical_meta.workflows)?;
+    plane::plane_workflow_declarations(Some(&Value::Array(workflows.clone())))?;
+    let flagship_apps = g
+        .flagship_apps
+        .as_ref()
+        .map(|apps| {
+            apps.iter()
+                .map(|app| ArtifactFlagshipApp {
+                    app_id: app.app_id.clone(),
+                    config: app.config.clone(),
+                })
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
 
     // Build the canonical runtime bundle through the same pack conversion the
     // deploy path feeds to vrt-config. Then run the full standalone assembly
@@ -478,8 +532,22 @@ fn build_artifact_bytes(
         let digest = sha256_hex(service.as_bytes());
         Some(format!("w_{}", &digest[..16]))
     };
-    let packed = worker_pkg::assemble(g, overrides, "artifact-tenant", &resolver, None)
-        .map_err(|e| e.to_string())?;
+    // DO/workflow unique-key derivation needs deploy-key-shaped material in
+    // the standalone packer. These bytes never leave the validation oracle:
+    // the artifact carries only logical declarations and the trusted plane
+    // derives/owns the real identities at deploy time.
+    let validation_do_ctx = worker_pkg::DoPackCtx {
+        pepper: [0x5a; 32],
+        prior_classes: &[],
+    };
+    let packed = worker_pkg::assemble(
+        g,
+        overrides,
+        "artifact-tenant",
+        &resolver,
+        Some(&validation_do_ctx),
+    )
+    .map_err(|e| e.to_string())?;
     if packed.digest != bundle.digest() || packed.stored_document != bundle.stored_document() {
         return Err(artifact_error(
             "internal error: validation bundle diverged from artifact bundle",
@@ -487,9 +555,24 @@ fn build_artifact_bytes(
     }
     let mut reference_worker_ids = BTreeSet::new();
     for binding in &packed.bindings {
-        if let BindingDesired::Service(service) = binding {
-            if service.worker_id != validation_self_id {
+        match binding {
+            BindingDesired::Service(service) if service.worker_id != validation_self_id => {
                 reference_worker_ids.insert(service.worker_id.clone());
+            }
+            BindingDesired::DurableObject(durable_object) => {
+                if let Some(worker_id) = &durable_object.service_worker_id {
+                    if *worker_id != validation_self_id {
+                        reference_worker_ids.insert(worker_id.clone());
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    for workflow in &packed.workflows {
+        if let Some(worker_id) = &workflow.service_worker_id {
+            if *worker_id != validation_self_id {
+                reference_worker_ids.insert(worker_id.clone());
             }
         }
     }
@@ -506,6 +589,7 @@ fn build_artifact_bytes(
         &packed,
         overrides,
         &reference_worker_ids,
+        true,
     )
     .map_err(|e| e.to_string())?;
 
@@ -550,6 +634,15 @@ fn build_artifact_bytes(
         queue_consumers: json_array(&logical_meta.queue_consumers)?,
         tail_consumers: json_array(&logical_meta.tail_consumers)?,
         streaming_tail_consumers: json_array(&logical_meta.streaming_tail_consumers)?,
+        hostnames: ArtifactHostnames {
+            hostnames: config_hostnames,
+            route_hostnames,
+            custom_domains,
+        },
+        durable_object_bindings,
+        durable_object_migrations,
+        workflows,
+        flagship_apps,
         version_metadata,
         observability,
         quotas,
@@ -560,6 +653,9 @@ fn build_artifact_bytes(
             .as_ref()
             .map(|assets| assets.run_worker_first.clone())
             .unwrap_or_default(),
+        assets_base_path: assets_config
+            .as_ref()
+            .and_then(|assets| assets.base_path.clone()),
         resolution: ArtifactResolution {
             bindings: "plane-resources-unresolved".into(),
             queue_consumers: "plane-resources-unresolved".into(),
@@ -1165,59 +1261,21 @@ fn validate_tail_deployment(manifest: &ArtifactManifest) -> Result<(), String> {
 }
 
 fn validate_logical_bindings(manifest: &ArtifactManifest) -> Result<(), String> {
-    let bindings = manifest
-        .deployment
-        .bindings
-        .as_object()
-        .ok_or_else(|| artifact_error("deployment.bindings must be an object"))?;
-    let allowed = [
-        "kv",
-        "r2",
-        "d1",
-        "queue",
-        "k2",
-        "sendEmail",
-        "secretsStore",
-        "versionMetadata",
-        "pg",
-        "hyperdrive",
-        "ratelimit",
-        "service",
-        "assets",
-        "workerLoaders",
-        "unsafeEvals",
-        "images",
-        "vectorize",
-        "flagship",
-        "browser",
-        "analyticsEngine",
-    ];
-    for key in bindings.keys() {
-        if !allowed.contains(&key.as_str()) {
-            return Err(artifact_error(format!(
-                "deployment.bindings has unknown field '{key}'"
-            )));
-        }
+    if !manifest.deployment.bindings.is_object() {
+        return Err(artifact_error("deployment.bindings must be an object"));
     }
-    for key in [
-        "k2",
-        "secretsStore",
-        "pg",
-        "hyperdrive",
-        "assets",
-        "vectorize",
-        "flagship",
-    ] {
-        if bindings
-            .get(key)
-            .is_some_and(|value| !value.is_null() && !value.is_object())
-        {
-            return Err(artifact_error(format!(
-                "deployment.bindings.{key} must be an object"
-            )));
-        }
-    }
-    plane::reject_untranslated_plane_bindings(&manifest.deployment.bindings)?;
+    // The artifact stores the normalized logical `[bindings]` document, so
+    // exact serde normalization is the first boundary: unknown families or
+    // malformed entry shapes must fail here rather than reach a runner that
+    // could ignore them. Plane resource existence is deliberately not checked
+    // in this offline verifier.
+    let bindings: worker_pkg::BindingsToml =
+        serde_json::from_value(manifest.deployment.bindings.clone()).map_err(|e| {
+            artifact_error(format!(
+                "deployment.bindings does not match the normalized binding schema: {e}"
+            ))
+        })?;
+    plane::plane_flagship_binding_apps(&manifest.deployment.bindings)?;
     let extracted = plane::plane_version_metadata(&manifest.deployment.bindings)?;
     if extracted != manifest.deployment.version_metadata {
         return Err(artifact_error(
@@ -1226,93 +1284,189 @@ fn validate_logical_bindings(manifest: &ArtifactManifest) -> Result<(), String> 
     }
 
     let mut resource_names = Vec::new();
-    let map_entries = |key: &str, resource_names: &mut Vec<String>| -> Result<(), String> {
-        if let Some(map) = bindings.get(key).and_then(Value::as_object) {
-            for (name, value) in map {
-                plane::validate_binding_name(name)?;
-                match key {
-                    "kv" | "r2" | "d1" | "analyticsEngine" if !value.is_string() => {
-                        return Err(artifact_error(format!(
-                            "deployment.bindings.{key}.{name} must be a string"
-                        )));
-                    }
-                    "queue" if !(value.is_string() || value.is_object()) => {
-                        return Err(artifact_error(format!(
-                            "deployment.bindings.queue.{name} must be a string or object"
-                        )));
-                    }
-                    "service" if !(value.is_string() || value.is_object()) => {
-                        return Err(artifact_error(format!(
-                            "deployment.bindings.service.{name} must be a string or object"
-                        )));
-                    }
-                    "sendEmail" | "ratelimit" if !value.is_object() => {
-                        return Err(artifact_error(format!(
-                            "deployment.bindings.{key}.{name} must be an object"
-                        )));
-                    }
-                    _ => {}
-                }
-                resource_names.push(name.clone());
-            }
-        } else if bindings.get(key).is_some_and(|value| !value.is_null()) {
-            return Err(artifact_error(format!(
-                "deployment.bindings.{key} must be an object"
-            )));
-        }
+    let note_binding = |name: &str, resource_names: &mut Vec<String>| -> Result<(), String> {
+        plane::validate_binding_name(name)?;
+        resource_names.push(name.to_string());
         Ok(())
     };
-    for key in [
-        "kv",
-        "r2",
-        "d1",
-        "queue",
-        "service",
-        "sendEmail",
-        "ratelimit",
-        "analyticsEngine",
-    ] {
-        map_entries(key, &mut resource_names)?;
+
+    for (name, stream) in &bindings.k2 {
+        if !plane::valid_plane_k2_stream_name(stream) {
+            return Err(artifact_error(format!(
+                "deployment.bindings.k2.{name} must match [A-Za-z0-9_-]{{1,256}}"
+            )));
+        }
     }
-    for key in ["workerLoaders", "unsafeEvals", "images", "browser"] {
-        match bindings.get(key) {
-            None | Some(Value::Null) => {}
-            Some(Value::Array(rows)) => {
-                for row in rows {
-                    let name = row.as_str().ok_or_else(|| {
-                        artifact_error(format!("deployment.bindings.{key} entries must be strings"))
-                    })?;
-                    plane::validate_binding_name(name)?;
-                    resource_names.push(name.to_string());
-                }
-            }
-            _ => {
+    for (name, digest) in &bindings.assets {
+        if !lower_hex64(digest) {
+            return Err(artifact_error(format!(
+                "deployment.bindings.assets.{name} must be a lowercase sha256 manifest digest"
+            )));
+        }
+    }
+    for (name, dataset) in &bindings.analytics_engine {
+        if dataset.is_empty()
+            || dataset.len() > 256
+            || !dataset
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        {
+            return Err(artifact_error(format!(
+                "deployment.bindings.analyticsEngine.{name} must match [A-Za-z0-9_]{{1,256}}"
+            )));
+        }
+    }
+    for (name, target) in &bindings.queue {
+        if let Some(delay) = target.delivery_delay_seconds() {
+            if delay > snapshot_protocol::compute_desired::MAX_QUEUE_DELIVERY_DELAY_SECS {
                 return Err(artifact_error(format!(
-                    "deployment.bindings.{key} must be an array"
-                )))
+                    "deployment.bindings.queue.{name}.deliveryDelaySeconds out of range"
+                )));
             }
         }
     }
-    // Service entrypoint/props are the only logical binding payload whose
-    // canonical runtime bounds are independent of plane resource resolution.
-    if let Some(map) = bindings.get("service").and_then(Value::as_object) {
-        for (name, target) in map {
-            if let Value::Object(object) = target {
-                if let Some(entrypoint) = object.get("entrypoint").and_then(Value::as_str) {
-                    if !snapshot_protocol::compute_desired::valid_service_entrypoint(entrypoint) {
-                        return Err(artifact_error(format!(
-                            "deployment.bindings.service.{name}.entrypoint is invalid"
-                        )));
-                    }
-                }
-                if let Some(props) = object.get("props") {
-                    if !snapshot_protocol::compute_desired::valid_service_props(props) {
-                        return Err(artifact_error(format!(
-                            "deployment.bindings.service.{name}.props is invalid"
-                        )));
-                    }
-                }
+    for (name, target) in &bindings.service {
+        if !plane::valid_plane_worker_name(target.service()) {
+            return Err(artifact_error(format!(
+                "deployment.bindings.service.{name} target is not a valid control-plane worker name"
+            )));
+        }
+        if let Some(entrypoint) = target.entrypoint() {
+            if !snapshot_protocol::compute_desired::valid_service_entrypoint(entrypoint) {
+                return Err(artifact_error(format!(
+                    "deployment.bindings.service.{name}.entrypoint is invalid"
+                )));
             }
+        }
+        if let Some(props) = target.props() {
+            if !snapshot_protocol::compute_desired::valid_service_props(props) {
+                return Err(artifact_error(format!(
+                    "deployment.bindings.service.{name}.props is invalid"
+                )));
+            }
+        }
+    }
+    for (name, config) in &bindings.secrets_store {
+        let store_id = config.store_id.as_deref().unwrap_or("default");
+        plane::plane_secrets_store_target(store_id, &config.secret_name)
+            .map_err(|e| artifact_error(format!("deployment.bindings.secretsStore.{name}: {e}")))?;
+    }
+    for (name, config) in &bindings.vectorize {
+        let index_name = config.index_name.as_str();
+        if index_name.is_empty()
+            || index_name.len() > 64
+            || !index_name
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+            || index_name.starts_with('-')
+            || index_name.ends_with('-')
+        {
+            return Err(artifact_error(format!(
+                "deployment.bindings.vectorize.{name}.index_name must be 1-64 lowercase kebab-case characters"
+            )));
+        }
+        if !(1..=1536).contains(&config.dimensions) {
+            return Err(artifact_error(format!(
+                "deployment.bindings.vectorize.{name}.dimensions must be within 1..=1536"
+            )));
+        }
+        if !matches!(
+            config.metric.as_str(),
+            "cosine" | "euclidean" | "dot-product"
+        ) {
+            return Err(artifact_error(format!(
+                "deployment.bindings.vectorize.{name}.metric must be cosine, euclidean, or dot-product"
+            )));
+        }
+    }
+    for (name, config) in &bindings.ratelimit {
+        if config.namespace_id.is_empty()
+            || config.namespace_id.len() > 32
+            || !config.namespace_id.bytes().all(|b| b.is_ascii_digit())
+        {
+            return Err(artifact_error(format!(
+                "deployment.bindings.ratelimit.{name}.namespaceId must be 1..32 decimal digits"
+            )));
+        }
+        if !(1..=1_000_000).contains(&config.limit) {
+            return Err(artifact_error(format!(
+                "deployment.bindings.ratelimit.{name}.limit must be within 1..=1000000"
+            )));
+        }
+        if config.period != 10 && config.period != 60 {
+            return Err(artifact_error(format!(
+                "deployment.bindings.ratelimit.{name}.period must be 10 or 60"
+            )));
+        }
+    }
+    for (name, config) in &bindings.send_email {
+        if config.destination_address.is_some() && !config.allowed_destination_addresses.is_empty()
+        {
+            return Err(artifact_error(format!(
+                "deployment.bindings.sendEmail.{name} cannot set both destinationAddress and allowedDestinationAddresses"
+            )));
+        }
+        for address in config
+            .destination_address
+            .iter()
+            .chain(config.allowed_destination_addresses.iter())
+            .chain(config.allowed_sender_addresses.iter())
+        {
+            if !crate::project_cfg::valid_email(address) {
+                return Err(artifact_error(format!(
+                    "deployment.bindings.sendEmail.{name} has an invalid email address"
+                )));
+            }
+        }
+    }
+
+    for name in bindings
+        .kv
+        .keys()
+        .chain(bindings.r2.keys())
+        .chain(bindings.d1.keys())
+        .chain(bindings.queue.keys())
+        .chain(bindings.k2.keys())
+        .chain(bindings.send_email.keys())
+        .chain(bindings.secrets_store.keys())
+        .chain(bindings.pg.keys())
+        .chain(bindings.hyperdrive.keys())
+        .chain(bindings.ratelimit.keys())
+        .chain(bindings.service.keys())
+        .chain(bindings.assets.keys())
+        .chain(bindings.vectorize.keys())
+        .chain(bindings.flagship.keys())
+        .chain(bindings.analytics_engine.keys())
+    {
+        note_binding(name, &mut resource_names)?;
+    }
+    for name in bindings
+        .worker_loaders
+        .iter()
+        .chain(bindings.unsafe_evals.iter())
+        .chain(bindings.images.iter())
+        .chain(bindings.browser.iter())
+    {
+        note_binding(name, &mut resource_names)?;
+    }
+
+    // Durable Object bindings become plane version bindings after trusted
+    // resolution, so they participate in both the 64-binding cap and env-name
+    // conflict checks. Their class existence/mode is intentionally resolution-
+    // time plane state; the additive migration boundary itself is exact here.
+    let durable_bindings = Value::Array(manifest.deployment.durable_object_bindings.clone());
+    let durable_migrations = Value::Array(manifest.deployment.durable_object_migrations.clone());
+    plane::validate_plane_durable_object_config(
+        Some(&durable_bindings),
+        Some(&durable_migrations),
+    )?;
+    if let Some(rows) = durable_bindings.as_array() {
+        for row in rows {
+            let name = row
+                .get("name")
+                .and_then(Value::as_str)
+                .ok_or_else(|| artifact_error("durable object binding missing validated name"))?;
+            resource_names.push(name.to_string());
         }
     }
 
@@ -1357,6 +1511,66 @@ fn validate_logical_bindings(manifest: &ArtifactManifest) -> Result<(), String> 
             )));
         }
     }
+
+    // Workflow declarations are plane rows outside the version binding array,
+    // but their `env.<binding>` names share the same environment namespace.
+    let workflow_value = Value::Array(manifest.deployment.workflows.clone());
+    let workflow_declarations = plane::plane_workflow_declarations(Some(&workflow_value))?;
+    for workflow in workflow_declarations {
+        if !env_names.insert(workflow.binding.clone()) {
+            return Err(artifact_error(format!(
+                "workflow binding '{}' conflicts with another env binding",
+                workflow.binding
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn validate_hostname_deployment(manifest: &ArtifactManifest) -> Result<(), String> {
+    let hostnames = &manifest.deployment.hostnames;
+    plane::plane_hostname_plan(
+        &hostnames.hostnames,
+        &hostnames.route_hostnames,
+        &hostnames.custom_domains,
+    )?;
+    Ok(())
+}
+
+fn validate_flagship_apps(manifest: &ArtifactManifest) -> Result<(), String> {
+    if manifest
+        .deployment
+        .flagship_apps
+        .windows(2)
+        .any(|pair| pair[0].app_id >= pair[1].app_id)
+    {
+        return Err(artifact_error(
+            "deployment.flagshipApps is not canonically ordered",
+        ));
+    }
+    for app in &manifest.deployment.flagship_apps {
+        if !plane::valid_plane_flagship_app_id(&app.app_id) {
+            return Err(artifact_error(format!(
+                "flagship app '{}' does not match the plane app-id charset",
+                app.app_id
+            )));
+        }
+        snapshot_protocol::compute_desired::validate_flagship_config(&app.config).map_err(|e| {
+            artifact_error(format!(
+                "flagship app '{}' config is invalid: {e}",
+                app.app_id
+            ))
+        })?;
+        let config: Value = serde_json::from_str(&app.config).map_err(|_| {
+            artifact_error(format!("flagship app '{}' config is not JSON", app.app_id))
+        })?;
+        if config.get("appId").and_then(Value::as_str) != Some(app.app_id.as_str()) {
+            return Err(artifact_error(format!(
+                "flagship app '{}' config appId mismatch",
+                app.app_id
+            )));
+        }
+    }
     Ok(())
 }
 
@@ -1386,6 +1600,8 @@ fn validate_deployment_schema(manifest: &ArtifactManifest) -> Result<(), String>
     validate_cron_shapes(&manifest.deployment.crons)?;
     validate_queue_consumer_shapes(&manifest.deployment.queue_consumers)?;
     validate_tail_deployment(manifest)?;
+    validate_hostname_deployment(manifest)?;
+    validate_flagship_apps(manifest)?;
     plane::validate_plane_observability(&manifest.deployment.observability)?;
     plane::validate_plane_quotas(&manifest.deployment.quotas)?;
     validate_logical_bindings(manifest)?;
@@ -1411,9 +1627,18 @@ fn validate_deployment_schema(manifest: &ArtifactManifest) -> Result<(), String>
             return Err(artifact_error("deployment.assetsRunWorkerFirst is invalid"));
         }
     }
+    if let Some(base_path) = &manifest.deployment.assets_base_path {
+        if manifest.assets.is_none()
+            || manifest.deployment.assets_routing.as_deref() != Some("ASSETS_FIRST")
+            || !snapshot_protocol::compute_desired::valid_base_path(base_path)
+        {
+            return Err(artifact_error("deployment.assetsBasePath is invalid"));
+        }
+    }
     if manifest.assets.is_none()
         && (manifest.deployment.assets_routing.is_some()
-            || !manifest.deployment.assets_run_worker_first.is_empty())
+            || !manifest.deployment.assets_run_worker_first.is_empty()
+            || manifest.deployment.assets_base_path.is_some())
     {
         return Err(artifact_error(
             "deployment asset routing is present without asset content",
@@ -1448,13 +1673,11 @@ fn verify_manifest_semantics(manifest: &ArtifactManifest) -> Result<(), String> 
         return Err(artifact_error("producer identity is invalid"));
     }
     plane::valid_plane_id("worker name", &manifest.worker.name)?;
-    if manifest
-        .worker
-        .tag
-        .as_deref()
-        .is_some_and(|tag| tag.len() > snapshot_protocol::compute_desired::MAX_IDENTIFIER_LEN)
-    {
-        return Err(artifact_error("worker tag exceeds the schema length limit"));
+    if let Some(tag) = manifest.worker.tag.as_deref() {
+        if tag.is_empty() {
+            return Err(artifact_error("worker tag must be null or non-empty"));
+        }
+        plane::validate_plane_version_tag(tag)?;
     }
     if manifest.deployment.plane_api != PLANE_API {
         return Err(artifact_error("unsupported plane API version"));
@@ -1536,6 +1759,33 @@ fn verify_bundle(dir: &Path, manifest: &ArtifactManifest) -> Result<(), String> 
         return Err(artifact_error(
             "manifest module table does not match bundle contents",
         ));
+    }
+    let workflow_value = Value::Array(manifest.deployment.workflows.clone());
+    let workflow_declarations = plane::plane_workflow_declarations(Some(&workflow_value))?;
+    if !workflow_declarations.is_empty() {
+        let esm_sources = parsed
+            .manifest()
+            .modules
+            .iter()
+            .filter_map(|module| match module {
+                Module::EsModule(module) => Some(module.text.as_str()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        for declaration in workflow_declarations {
+            if declaration
+                .script_name
+                .as_deref()
+                .is_none_or(|script| script == manifest.worker.name)
+            {
+                worker_pkg::validate_workflow_entrypoint_class(
+                    &esm_sources,
+                    &declaration.class_name,
+                )
+                .map_err(|e| artifact_error(format!("workflow '{}': {e}", declaration.name)))?;
+            }
+        }
     }
     Ok(())
 }
