@@ -62,6 +62,7 @@ USAGE:
   of d1 promote (<name|database-id> | --database-id <id>) [--expected-epoch <n> --expected-lsn <n>]
                [--generation <gen-hex.sqlite>] [--writer-addr <url>] [--reason <text>]
   of d1 promotions|stats (<name|database-id> | --database-id <id>)
+  of d1 info (<name|database-id> | --database-id <id>)           (metadata + live stats)
   (d1 query/migrations/promote accept [--wait-ms <n>] [--profile <name>])
   of queues list|create|delete [args] [--profile <name>]
   of queues update <name|queue-id> --delivery-delay-seconds <n>
@@ -113,8 +114,8 @@ USAGE:
   of worker-id --root <dir> <name|workerId>      (print workerId, one line)
   of do-key    --root <dir> <name|workerId> <className>  (print class uniqueKey)
   of workflows --root <dir> <name|workerId>      (print declared workflows JSON)
-  of workflows list|upsert|delete [args] [--profile <name>]            (control plane)
-  of durable-objects list|transfer|rename|delete [args] [--profile <name>]            (control plane)
+  of workflows list|upsert|delete|stats|instances [args] [--profile <name>]   (control plane)
+  of durable-objects list|transfer|rename|delete|stats|instances [args] [--profile <name>]   (control plane)
   of wfop --root <dir> --worker <name|id> --workflow <name> --op <create|get|action|delete|sendEvent>
             [--instance <id>] [--action <pause|resume|restart|terminate>]
             [--params <json>] [--event-type <t>] [--payload <json>] [--tenant <id>]
@@ -484,7 +485,7 @@ async fn run(args: Vec<String>) -> Result<(), String> {
             let action = args.get(1).map(String::as_str).unwrap_or("");
             if matches!(
                 action,
-                "list" | "ls" | "upsert" | "create" | "delete" | "rm"
+                "list" | "ls" | "upsert" | "create" | "delete" | "rm" | "stats" | "instances"
             ) {
                 return cmd_workflows_plane(&args[1..]).await;
             }
@@ -3250,7 +3251,7 @@ fn validate_d1_arity(args: &[String], pos: &[String], action: &str) -> Result<()
     let database_position = usize::from(arg(args, "--database-id").is_none());
     let ok = match action {
         "query" => pos.len() == 1 + database_position,
-        "promote" | "promotions" | "stats" => pos.len() == 1 + database_position,
+        "promote" | "promotions" | "stats" | "info" => pos.len() == 1 + database_position,
         "migrations" => {
             if pos.get(1).is_some_and(|v| v == "create") {
                 pos.len() == 4 && arg(args, "--database-id").is_none()
@@ -3266,7 +3267,7 @@ fn validate_d1_arity(args: &[String], pos: &[String], action: &str) -> Result<()
     if ok {
         Ok(())
     } else {
-        Err("usage: of d1 query|migrations list|status|apply|create|promote|promotions|stats <name|database-id> [args]".into())
+        Err("usage: of d1 query|migrations list|status|apply|create|promote|promotions|stats|info <name|database-id> [args]".into())
     }
 }
 
@@ -3451,6 +3452,12 @@ async fn cmd_d1_data(args: &[String], pos: &[String]) -> Result<(), String> {
         "stats" => {
             print_json(&client.get(&format!("{base}/{db_seg}/stats")).await?);
         }
+        "info" => {
+            let detail = client.get(&format!("{base}/{db_seg}")).await?;
+            let stats = client.get(&format!("{base}/{db_seg}/stats")).await?;
+            let database = detail.get("database").cloned().unwrap_or(detail);
+            print_json(&serde_json::json!({"database": database, "stats": stats}));
+        }
         _ => unreachable!("d1 arity validation rejects unknown actions"),
     }
     Ok(())
@@ -3576,17 +3583,33 @@ async fn cmd_secrets_store(args: &[String]) -> Result<(), String> {
 async fn cmd_durable_objects_plane(args: &[String]) -> Result<(), String> {
     let pos = positional(args);
     let action = pos.first().map(String::as_str).unwrap_or("");
-    if pos.len() != 1
-        || !matches!(
-            action,
-            "list" | "ls" | "transfer" | "rename" | "delete" | "rm"
-        )
-    {
-        return Err("usage: of durable-objects list --worker <worker>|transfer --worker <worker> --from-script <worker> --from <class> --to <class>|rename --worker <worker> --from <class> --to <class>|delete --worker <worker> --class <class> [--profile <name>]".into());
+    let arity_ok = match action {
+        "list" | "ls" | "transfer" | "rename" | "delete" | "rm" => pos.len() == 1,
+        "stats" | "instances" => pos.len() == 2,
+        _ => false,
+    };
+    if !arity_ok {
+        return Err("usage: of durable-objects list --worker <worker>|transfer --worker <worker> --from-script <worker> --from <class> --to <class>|rename --worker <worker> --from <class> --to <class>|delete --worker <worker> --class <class>|stats <class>|instances <class> [--profile <name>]".into());
+    }
+    let (client, cell, team) = plane_context(args).await?;
+    // `stats`/`instances` are cell-scoped observability reads keyed by the
+    // class name (the plane endpoints have no worker path segment); the
+    // lifecycle actions above are worker-scoped and require --worker.
+    if matches!(action, "stats" | "instances") {
+        let class = pos.get(1).expect("arity checked");
+        valid_plane_do_class_name(class)?;
+        let class_segment = vrt_local::plane::id_segment(class)?;
+        print_json(
+            &client
+                .get(&format!(
+                    "/api/v1/cells/{cell}/durable-objects/{class_segment}/{action}"
+                ))
+                .await?,
+        );
+        return Ok(());
     }
     let worker = arg(args, "--worker").ok_or("of durable-objects requires --worker <name>")?;
     vrt_local::plane::valid_plane_id("worker name", worker)?;
-    let (client, cell, team) = plane_context(args).await?;
     let worker_segment = vrt_local::plane::id_segment(worker)?;
     let base = format!(
         "/api/v1/cells/{cell}/teams/{team}/workers/{worker_segment}/durable-object-classes"
@@ -3656,19 +3679,46 @@ async fn cmd_workflows_plane(args: &[String]) -> Result<(), String> {
     let action = pos.first().map(String::as_str).unwrap_or("");
     let arity_ok = match action {
         "list" | "ls" => pos.len() == 1,
-        "upsert" | "create" | "delete" | "rm" => pos.len() == 2,
+        "upsert" | "create" | "delete" | "rm" | "stats" => pos.len() == 2,
+        "instances" => pos.len() == 2,
         _ => false,
     };
     if !arity_ok {
-        return Err("usage: of workflows list --worker <worker>|upsert <workflow> --worker <worker> --class-name <class> --binding <env>|delete <workflow> --worker <worker> [--profile <name>]".into());
+        return Err("usage: of workflows list --worker <worker>|upsert <workflow> --worker <worker> --class-name <class> --binding <env>|delete <workflow> --worker <worker>|stats <workflow> --worker <worker>|instances <workflow> [--profile <name>]".into());
+    }
+    let (client, cell, team) = plane_context(args).await?;
+    // `instances` is a cell-scoped observability read keyed by the workflow
+    // name alone (the plane endpoint has no worker path segment); every
+    // other action is worker-scoped and requires --worker.
+    if action == "instances" {
+        let workflow = pos.get(1).expect("arity checked");
+        if !vrt_local::plane::valid_plane_workflow_name(workflow) {
+            return Err("workflow name must match [A-Za-z0-9_-]{1,64}".into());
+        }
+        let segment = vrt_local::plane::id_segment(workflow)?;
+        print_json(
+            &client
+                .get(&format!(
+                    "/api/v1/cells/{cell}/workflows/{segment}/instances"
+                ))
+                .await?,
+        );
+        return Ok(());
     }
     let worker = arg(args, "--worker").ok_or("of workflows requires --worker <name>")?;
     vrt_local::plane::valid_plane_id("worker name", worker)?;
-    let (client, cell, team) = plane_context(args).await?;
     let worker_segment = vrt_local::plane::id_segment(worker)?;
     let base = format!("/api/v1/cells/{cell}/teams/{team}/workers/{worker_segment}/workflows");
     match action {
         "list" | "ls" => print_json(&client.get(&base).await?),
+        "stats" => {
+            let workflow = pos.get(1).expect("arity checked");
+            if !vrt_local::plane::valid_plane_workflow_name(workflow) {
+                return Err("workflow name must match [A-Za-z0-9_-]{1,64}".into());
+            }
+            let segment = vrt_local::plane::id_segment(workflow)?;
+            print_json(&client.get(&format!("{base}/{segment}/stats")).await?);
+        }
         "upsert" | "create" => {
             let workflow = pos.get(1).expect("arity checked");
             if !vrt_local::plane::valid_plane_workflow_name(workflow) {
@@ -4178,7 +4228,7 @@ async fn cmd_d1(args: &[String]) -> Result<(), String> {
     let action = pos.first().map(String::as_str).unwrap_or("");
     if matches!(
         action,
-        "query" | "migrations" | "promote" | "promotions" | "stats"
+        "query" | "migrations" | "promote" | "promotions" | "stats" | "info"
     ) {
         return cmd_d1_data(args, &pos).await;
     }
@@ -4208,7 +4258,7 @@ async fn cmd_d1(args: &[String]) -> Result<(), String> {
                 print_json(&submitted);
             }
         }
-        _ => return Err("usage: of d1 list|create|delete [--wait-ms <n>]|query|migrations apply|create|promote|promotions|stats [args]".into()),
+        _ => return Err("usage: of d1 list|create|delete [--wait-ms <n>]|query|migrations apply|create|promote|promotions|stats|info [args]".into()),
     }
     Ok(())
 }

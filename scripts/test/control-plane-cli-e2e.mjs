@@ -212,6 +212,47 @@ const server = http.createServer((req, res) => {
         return json(res, 202, { opId, seq: 1, channel: 'cell', status: 'PURGE_PENDING' })
       }
     }
+    if (parts[3] === 'local' && parts[4] === 'workflows' && parts[6] === 'instances' && req.method === 'GET') {
+      const workflowName = decodeURIComponent(parts[5] ?? '')
+      const rows = [...workflowRows.values()].filter((x) => x.name === workflowName)
+      if (rows.length === 0) return json(res, 404, 'Workflow not found')
+      return json(res, 200, {
+        workflow: workflowName,
+        instances: rows.map((x) => ({ id: 'inst-1', bytes: 4096, workerId: x.worker_id })),
+        total: rows.length,
+        storageBytes: 4096 * rows.length,
+        truncated: false,
+        sampledAt: '2026-01-01T00:00:00.000Z',
+        waiting: false,
+        note: 'instance ids are the engine class-dir file stems',
+      })
+    }
+    if (parts[3] === 'local' && parts[4] === 'durable-objects' && parts[5] && req.method === 'GET') {
+      const className = decodeURIComponent(parts[5])
+      const declared = [...doClasses.values()].filter((x) => x.className === className)
+      if (declared.length === 0) return json(res, 404, 'Durable Object class not found')
+      if (parts[6] === 'stats') {
+        return json(res, 200, {
+          className,
+          bindings: 1,
+          instances: declared.length,
+          storageBytes: 2048 * declared.length,
+          truncated: false,
+          sampledAt: '2026-01-01T00:00:00.000Z',
+        })
+      }
+      if (parts[6] === 'instances') {
+        return json(res, 200, {
+          className,
+          instances: [{ id: 'do-inst-1', bytes: 2048, workerId: declared[0].worker_id ?? 'w' }],
+          total: declared.length,
+          storageBytes: 2048,
+          truncated: false,
+          sampledAt: '2026-01-01T00:00:00.000Z',
+          waiting: false,
+        })
+      }
+    }
     if (parts[3] === 'local' && parts[4] === 'd1' && parts[5] === 'databases') {
       const dbId = parts[6] ? decodeURIComponent(parts[6]) : null
       if (!dbId && req.method === 'GET') {
@@ -297,6 +338,9 @@ const server = http.createServer((req, res) => {
           userVersion: 1,
           sampledAt: '2026-01-01T00:00:00.000Z',
         })
+      }
+      if (!action && req.method === 'GET') {
+        return json(res, 200, { database: db })
       }
       if (!action && req.method === 'DELETE') {
         const referenced = [...workers.values()].some((w) => w.versions.some((v) => (v.bindings ?? []).some((binding) => binding.type === 'D1' && binding.resourceId === dbId)))
@@ -818,6 +862,26 @@ const server = http.createServer((req, res) => {
           workflowPosts.push({ workerId, body: b })
           return json(res, 201, { workflow: row, revision: ++revision })
         }
+        if (tail[1] && tail[2] === 'stats' && req.method === 'GET') {
+          const workflowName = decodeURIComponent(tail[1])
+          const row = workflowRows.get(`${workerId}:${workflowName}`)
+          if (!row) return json(res, 404, 'Workflow not found')
+          return json(res, 200, {
+            workflow: workflowName,
+            className: row.class_name,
+            ops: workflowOps.size,
+            pendingOps: [...workflowOps.values()].filter((x) => x.status === 'PENDING').length,
+            failedOps: [...workflowOps.values()].filter((x) => x.status === 'FAILED').length,
+            instances: 2,
+            storageBytes: 8192,
+            truncated: false,
+            sampledAt: '2026-01-01T00:00:00.000Z',
+            runningInstances: null,
+            waitingInstances: null,
+            completedInstances: null,
+            erroredInstances: null,
+          })
+        }
         if (tail[1] && tail[2] === 'ops' && req.method === 'POST') {
           const workflowName = decodeURIComponent(tail[1])
           if (!workflowRows.has(`${workerId}:${workflowName}`)) return json(res, 404, 'Workflow not found')
@@ -1329,6 +1393,11 @@ new_classes=["KvCounter"]
   const stats = JSON.parse(await run(['d1', 'stats', '--database-id', createdDb.database_id, '--profile', 'e2e']))
   assert.equal(stats.databaseId, createdDb.database_id)
   assert.equal(stats.tableCount, 1)
+  const d1Info = JSON.parse(await run(['d1', 'info', 'cli-db', '--profile', 'e2e']))
+  assert.equal(d1Info.database.name, 'cli-db')
+  assert.equal(d1Info.database.database_id, createdDb.database_id)
+  assert.equal(d1Info.stats.tableCount, 1)
+  assert.equal(d1Info.stats.sizeBytes, 4096)
   const executeOps = [...d1Ops.values()].filter((x) => x.kind === 'EXECUTE')
   assert.deepEqual(executeOps.find((x) => x.payload.sql.startsWith('insert'))?.payload.params, ['x'])
   assert.equal(executeOps.find((x) => x.payload.sql === 'select 1')?.payload.params, undefined)
@@ -1474,6 +1543,17 @@ new_classes=["KvCounter"]
   writeFileSync(join(tmp, 'wf', 'vrt.toml'), 'name="wf-worker"\nmainModule="main.js"\ncompatibilityDate="2024-09-25"\n')
   assert.equal(JSON.parse(await run(['deploy', '--profile', 'e2e', join(tmp, 'wf')])).workflowsSynced, 0)
   assert.equal(JSON.parse(await run(['workflows', 'list', '--worker', 'wf-worker', '--profile', 'e2e'])).workflows.length, 1)
+  const wfStats = JSON.parse(await run(['workflows', 'stats', 'order-flow', '--worker', 'wf-worker', '--profile', 'e2e']))
+  assert.equal(wfStats.workflow, 'order-flow')
+  assert.equal(wfStats.className, 'OrderFlow')
+  assert.equal(wfStats.instances, 2)
+  assert.equal(wfStats.storageBytes, 8192)
+  const wfInstances = JSON.parse(await run(['workflows', 'instances', 'order-flow', '--profile', 'e2e']))
+  assert.equal(wfInstances.workflow, 'order-flow')
+  assert.equal(wfInstances.total, 1)
+  assert.equal(wfInstances.instances[0].id, 'inst-1')
+  assert.match(await runErr(['workflows', 'instances', 'missing-wf', '--profile', 'e2e']), /404|Workflow not found/)
+  assert.match(await runErr(['workflows', 'stats', 'order-flow', '--profile', 'e2e']), /requires --worker/)
   const wfCreate = JSON.parse(await run(['wfop', '--worker', 'wf-worker', '--workflow', 'order-flow', '--op', 'create', '--instance', 'inst-created', '--params', '{"order":1}', '--profile', 'e2e']))
   assert.equal(wfCreate.kind, 'WF_CREATE')
   assert.equal(wfCreate.instanceId, 'inst-created')
@@ -1585,6 +1665,15 @@ new_classes=["Counter"]
     await runErr(['durable-objects', 'transfer', '--worker', 'do-consumer', '--from-script', 'do-provider', '--from', 'MovedCounter', '--to', 'ChainedCounter', '--profile', 'e2e']),
     /already has transfer lineage/
   )
+  const doStats = JSON.parse(await run(['durable-objects', 'stats', 'MovedCounter', '--profile', 'e2e']))
+  assert.equal(doStats.className, 'MovedCounter')
+  assert.equal(doStats.instances, 1)
+  assert.equal(doStats.storageBytes, 2048)
+  const doInstances = JSON.parse(await run(['durable-objects', 'instances', 'MovedCounter', '--profile', 'e2e']))
+  assert.equal(doInstances.className, 'MovedCounter')
+  assert.equal(doInstances.total, 1)
+  assert.equal(doInstances.instances[0].id, 'do-inst-1')
+  assert.match(await runErr(['durable-objects', 'instances', 'MissingClass', '--profile', 'e2e']), /404|Durable Object class not found/)
 
   assert.match(
     await runErr(['durable-objects', 'delete', '--worker', 'do-owner', '--class', 'Counter', '--profile', 'e2e']),
