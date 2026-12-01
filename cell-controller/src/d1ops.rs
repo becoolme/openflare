@@ -173,7 +173,10 @@ static PROMOTE_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 /// Kinds routed to the D1 executor on the generic channel.
 pub fn is_d1_kind(kind: &str) -> bool {
-    matches!(kind, "EXECUTE" | "MIGRATIONS_APPLY" | "DROP" | "PROMOTE")
+    matches!(
+        kind,
+        "EXECUTE" | "MIGRATIONS_APPLY" | "DROP" | "PROMOTE" | "TIME_TRAVEL"
+    )
 }
 
 /// K2 stream data ops on the generic channel — payload
@@ -207,6 +210,7 @@ impl D1Op {
             "MIGRATIONS_APPLY" => D1OpKind::MigrationsApply,
             "DROP" => D1OpKind::Drop,
             "PROMOTE" => D1OpKind::Promote,
+            "TIME_TRAVEL" => D1OpKind::TimeTravel,
             _ => return None,
         };
         Some(Self {
@@ -231,6 +235,8 @@ pub enum D1OpKind {
     Drop,
     #[serde(rename = "PROMOTE")]
     Promote,
+    #[serde(rename = "TIME_TRAVEL")]
+    TimeTravel,
 }
 
 /// Terminal result of one op, ACKed back.
@@ -730,6 +736,10 @@ impl D1OpsExecutor {
                 Ok(v) => done(op, v),
                 Err(e) => fail(op, &e),
             },
+            D1OpKind::TimeTravel => match self.time_travel_db(op).await {
+                Ok(v) => done(op, v),
+                Err(e) => fail(op, &e),
+            },
             D1OpKind::Promote => {
                 // Serialize promotions across the legacy and generic op
                 // channels; the follower CAS is atomic, but the local
@@ -745,6 +755,144 @@ impl D1OpsExecutor {
                         fail(op, &e)
                     }
                 }
+            }
+        }
+    }
+
+    /// `POST {endpoint}/internal/dbs/<id>/time-travel` on the writer, then poll the restore.
+    /// The writer endpoint is asynchronous (large databases rebuild the full image): 202 +
+    /// restoreId, then GET until `done`/`failed`. The writer-side registry gate is the
+    /// per-database mutex -- a concurrent restore for the same db surfaces as a retryable
+    /// failure here rather than queueing.
+    async fn time_travel_db(&self, op: &D1Op) -> Result<serde_json::Value, String> {
+        let at_ms = op.payload.get("atMs").and_then(|v| v.as_u64());
+        let bookmark = op
+            .payload
+            .get("bookmark")
+            .and_then(|v| v.as_str())
+            .map(str::to_string);
+        let dry_run = op
+            .payload
+            .get("dryRun")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        if at_ms.is_some() == bookmark.is_some() {
+            return Err("payload must carry exactly one of atMs or bookmark".into());
+        }
+        let path = format!("/internal/dbs/{}/time-travel", op.database_id);
+        let mut body_map = serde_json::Map::new();
+        if let Some(ms) = at_ms {
+            body_map.insert("atMs".into(), serde_json::json!(ms));
+        }
+        if let Some(bm) = &bookmark {
+            body_map.insert("bookmark".into(), serde_json::json!(bm));
+        }
+        if dry_run {
+            body_map.insert("dryRun".into(), serde_json::json!(true));
+        }
+        let body = serde_json::to_vec(&serde_json::Value::Object(body_map))
+            .map_err(|e| format!("time-travel payload: {e}"))?;
+        // Internal endpoint: no engine epoch context, the shared ServiceAuth signature
+        // covers "0"/"0" headers (same contract as the promote listener).
+        let auth = self.signer.sign("POST", &path, &body, 0, 0);
+        let resp = tokio::time::timeout(
+            self.timeout,
+            self.http
+                .post(format!("{}{path}", self.endpoint))
+                .header(vrt_provider::d1::SQL_AUTH_HEADER, auth)
+                .header(vrt_provider::d1::SQL_EPOCH_HEADER, "0")
+                .header(vrt_provider::d1::SQL_SEQ_HEADER, "0")
+                .header("content-type", "application/json")
+                .body(body)
+                .send(),
+        )
+        .await
+        .map_err(|_| "request timeout".to_string())?
+        .map_err(|e| format!("transport: {e}"))?;
+        let status = resp.status();
+        let value = Self::read_engine_body(resp).await?;
+        if dry_run {
+            // Dry runs are synchronous: 200 carries the resolved outcome, 409 the typed
+            // resolution failure (no target / outside window / bad bookmark).
+            return if status.is_success() && value.get("status") == Some(&serde_json::json!("done")) {
+                Ok(value.get("outcome").cloned().unwrap_or(value))
+            } else {
+                Err(value
+                    .get("error")
+                    .and_then(|e| e.as_str())
+                    .unwrap_or("dry run failed")
+                    .to_string())
+            };
+        }
+        if status.as_u16() != 202 {
+            let msg = value
+                .get("error")
+                .and_then(|e| e.as_str())
+                .unwrap_or("time travel rejected");
+            return Err(format!("{msg} (HTTP {})", status.as_u16()));
+        }
+        let restore_id = value
+            .get("restoreId")
+            .and_then(|v| v.as_str())
+            .ok_or("time travel response missing restoreId")?
+            .to_string();
+
+        // Poll until terminal. Bounded by the op's own dispatch deadline when present, else
+        // a generous cap -- a full image rebuild of a large database takes minutes.
+        let poll_path = format!("{path}/{restore_id}");
+        let cap = std::time::Instant::now() + std::time::Duration::from_secs(15 * 60);
+        let deadline = op
+            .expires_at
+            .map(|secs| {
+                let now = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_secs() as i64;
+                let remaining = (secs - now).max(0) as u64;
+                std::time::Instant::now() + std::time::Duration::from_secs(remaining)
+            })
+            .map(|d| d.min(cap))
+            .unwrap_or(cap);
+        let mut pause = std::time::Duration::from_millis(250);
+        loop {
+            if std::time::Instant::now() >= deadline {
+                return Err(
+                    "restore did not finish within the op deadline; it may still complete                      writer-side (check database state before retrying)"
+                        .into(),
+                );
+            }
+            tokio::time::sleep(pause).await;
+            pause = (pause * 2).min(std::time::Duration::from_secs(2));
+            let auth = self.signer.sign("GET", &poll_path, b"", 0, 0);
+            let resp = match tokio::time::timeout(
+                self.timeout,
+                self.http
+                    .get(format!("{}{poll_path}", self.endpoint))
+                    .header(vrt_provider::d1::SQL_AUTH_HEADER, auth)
+                    .header(vrt_provider::d1::SQL_EPOCH_HEADER, "0")
+                    .header(vrt_provider::d1::SQL_SEQ_HEADER, "0")
+                    .send(),
+            )
+            .await
+            {
+                Ok(Ok(r)) => r,
+                // Transient poll errors are not the restore's outcome -- keep polling.
+                _ => continue,
+            };
+            let value = Self::read_engine_body(resp).await.unwrap_or_default();
+            match value.get("status").and_then(|v| v.as_str()) {
+                Some("done") => {
+                    return Ok(value.get("outcome").cloned().unwrap_or(value));
+                }
+                Some("failed") => {
+                    return Err(value
+                        .get("error")
+                        .and_then(|e| e.as_str())
+                        .unwrap_or("restore failed")
+                        .to_string());
+                }
+                // running / unknown / malformed: keep waiting.
+                _ => {}
             }
         }
     }
@@ -1298,6 +1446,215 @@ mod tests {
             .await;
         assert_eq!(ack.status, "FAILED");
         assert!(ack.error.unwrap().contains("transport") || true);
+    }
+
+    #[tokio::test]
+    async fn time_travel_payload_validation_is_pre_network() {
+        let dir = tempfile::tempdir().unwrap();
+        let secret = dir.path().join("d1.secret");
+        write_test_secret(&secret);
+        let exec = D1OpsExecutor::new(&D1SqlConfig {
+            endpoint: "http://127.0.0.1:1".into(),
+            auth_secret_file: secret.to_string_lossy().into(),
+            timeout_secs: 1,
+            promote_endpoint: None,
+            auto_failover: Vec::new(),
+        })
+        .unwrap();
+        for payload in [
+            serde_json::json!({}),
+            serde_json::json!({"atMs": 1, "bookmark": "x"}),
+        ] {
+            let ack = exec
+                .execute(&op(1, D1OpKind::TimeTravel, &"a".repeat(26), payload.clone()))
+                .await;
+            assert_eq!(ack.status, "FAILED", "{payload:?}");
+            assert!(
+                ack.error
+                    .as_deref()
+                    .unwrap_or("")
+                    .contains("exactly one of atMs or bookmark"),
+                "{:?}",
+                ack.error
+            );
+        }
+    }
+
+    /// Mock writer: POST accepts with a restoreId, GET reports running once then done.
+    #[tokio::test]
+    async fn time_travel_polls_until_done() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+        let polls = Arc::new(AtomicUsize::new(0));
+        let posts = Arc::new(AtomicUsize::new(0));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let polls2 = polls.clone();
+        let posts2 = posts.clone();
+        tokio::spawn(async move {
+            axum::serve(
+                listener,
+                axum::Router::new()
+                    .route(
+                        "/internal/dbs/{id}/time-travel",
+                        axum::routing::post(move |axum::Json(body): axum::Json<serde_json::Value>| {
+                            let posts = posts2.clone();
+                            async move {
+                                assert_eq!(body["atMs"], serde_json::json!(1234));
+                                posts.fetch_add(1, Ordering::SeqCst);
+                                (
+                                    axum::http::StatusCode::ACCEPTED,
+                                    axum::Json(serde_json::json!({
+                                        "status": "accepted", "restoreId": "r1"
+                                    })),
+                                )
+                            }
+                        }),
+                    )
+                    .route(
+                        "/internal/dbs/{id}/time-travel/{rid}",
+                        axum::routing::get(move || {
+                            let polls = polls2.clone();
+                            async move {
+                                // First poll still running, then terminal done.
+                                if polls.fetch_add(1, Ordering::SeqCst) == 0 {
+                                    axum::Json(serde_json::json!({"status": "running"}))
+                                } else {
+                                    axum::Json(serde_json::json!({
+                                        "status": "done",
+                                        "outcome": {"newLsn": 5, "newEpoch": 2, "dryRun": false}
+                                    }))
+                                }
+                            }
+                        }),
+                    ),
+            )
+            .await
+            .unwrap();
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let secret = dir.path().join("d1.secret");
+        write_test_secret(&secret);
+        let exec = D1OpsExecutor::new(&D1SqlConfig {
+            endpoint: format!("http://{addr}"),
+            auth_secret_file: secret.to_string_lossy().into(),
+            timeout_secs: 2,
+            promote_endpoint: None,
+            auto_failover: Vec::new(),
+        })
+        .unwrap();
+        let ack = exec
+            .execute(&op(
+                1,
+                D1OpKind::TimeTravel,
+                &"a".repeat(26),
+                serde_json::json!({"atMs": 1234}),
+            ))
+            .await;
+        assert_eq!(ack.status, "DONE", "{:?}", ack.error);
+        assert_eq!(ack.result.as_ref().unwrap()["newLsn"], serde_json::json!(5));
+        assert_eq!(posts.load(Ordering::SeqCst), 1);
+        assert!(polls.load(Ordering::SeqCst) >= 2);
+    }
+
+    #[tokio::test]
+    async fn time_travel_dry_run_is_synchronous() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(
+                listener,
+                axum::Router::new().route(
+                    "/internal/dbs/{id}/time-travel",
+                    axum::routing::post(|| async {
+                        axum::Json(serde_json::json!({
+                            "status": "done",
+                            "outcome": {"resolvedLsn": 3, "dryRun": true}
+                        }))
+                    }),
+                ),
+            )
+            .await
+            .unwrap();
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let secret = dir.path().join("d1.secret");
+        write_test_secret(&secret);
+        let exec = D1OpsExecutor::new(&D1SqlConfig {
+            endpoint: format!("http://{addr}"),
+            auth_secret_file: secret.to_string_lossy().into(),
+            timeout_secs: 2,
+            promote_endpoint: None,
+            auto_failover: Vec::new(),
+        })
+        .unwrap();
+        let ack = exec
+            .execute(&op(
+                1,
+                D1OpKind::TimeTravel,
+                &"a".repeat(26),
+                serde_json::json!({"atMs": 1234, "dryRun": true}),
+            ))
+            .await;
+        assert_eq!(ack.status, "DONE", "{:?}", ack.error);
+        assert_eq!(ack.result.as_ref().unwrap()["resolvedLsn"], serde_json::json!(3));
+    }
+
+    #[tokio::test]
+    async fn time_travel_failed_restore_surfaces_error() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(
+                listener,
+                axum::Router::new()
+                    .route(
+                        "/internal/dbs/{id}/time-travel",
+                        axum::routing::post(|| async {
+                            (
+                                axum::http::StatusCode::ACCEPTED,
+                                axum::Json(serde_json::json!({"status": "accepted", "restoreId": "r1"})),
+                            )
+                        }),
+                    )
+                    .route(
+                        "/internal/dbs/{id}/time-travel/{rid}",
+                        axum::routing::get(|| async {
+                            axum::Json(serde_json::json!({
+                                "status": "failed", "error": "outside the retention window"
+                            }))
+                        }),
+                    ),
+            )
+            .await
+            .unwrap();
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let secret = dir.path().join("d1.secret");
+        write_test_secret(&secret);
+        let exec = D1OpsExecutor::new(&D1SqlConfig {
+            endpoint: format!("http://{addr}"),
+            auth_secret_file: secret.to_string_lossy().into(),
+            timeout_secs: 2,
+            promote_endpoint: None,
+            auto_failover: Vec::new(),
+        })
+        .unwrap();
+        let ack = exec
+            .execute(&op(
+                1,
+                D1OpKind::TimeTravel,
+                &"a".repeat(26),
+                serde_json::json!({"atMs": 1234}),
+            ))
+            .await;
+        assert_eq!(ack.status, "FAILED");
+        assert!(
+            ack.error.as_deref().unwrap_or("").contains("retention"),
+            "{:?}",
+            ack.error
+        );
     }
 
     #[tokio::test]

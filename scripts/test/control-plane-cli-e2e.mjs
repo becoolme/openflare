@@ -280,8 +280,8 @@ const server = http.createServer((req, res) => {
         }
         return json(res, 200, { migrations: applied })
       }
-      if ((action === 'query' || action === 'migrations' || action === 'promote') && req.method === 'POST') {
-        const kind = action === 'query' ? 'EXECUTE' : action === 'migrations' ? 'MIGRATIONS_APPLY' : 'PROMOTE'
+      if ((action === 'query' || action === 'migrations' || action === 'promote' || action === 'time-travel') && req.method === 'POST') {
+        const kind = action === 'query' ? 'EXECUTE' : action === 'migrations' ? 'MIGRATIONS_APPLY' : action === 'time-travel' ? 'TIME_TRAVEL' : 'PROMOTE'
         let result
         let alreadyApplied = []
         let payload = b
@@ -295,6 +295,19 @@ const server = http.createServer((req, res) => {
           if (pending.length === 0) return json(res, 200, { status: 'NOOP', applied: [], alreadyApplied })
           payload = { ...b, migrations: pending }
           result = { applied: pending.map((x) => x.name) }
+        } else if (kind === 'TIME_TRAVEL') {
+          result = {
+            databaseId: dbId,
+            resolvedEpoch: 1,
+            resolvedLsn: 41,
+            previousEpoch: 1,
+            previousLsn: 42,
+            newEpoch: b.dryRun ? 1 : 2,
+            newLsn: b.dryRun ? 42 : 43,
+            previousBookmark: 'pb-e2e',
+            newBookmark: b.dryRun ? null : 'nb-e2e',
+            dryRun: b.dryRun === true,
+          }
         } else {
           result = { success: true, promoted: true, epoch: (b.expectedEpoch ?? 1) + 1 }
         }
@@ -1405,6 +1418,21 @@ new_classes=["KvCounter"]
   assert.equal(promoteOp?.payload.expectedEpoch, 1)
   assert.equal(promoteOp?.payload.expectedLsn, 41)
   assert.equal(promoteOp?.payload.generation, generation)
+
+  const tt = JSON.parse(await run(['d1', 'time-travel', 'cli-db', '--at', '1700000000000', '--profile', 'e2e']))
+  assert.equal(tt.dryRun, false)
+  assert.equal(tt.newBookmark, 'nb-e2e')
+  assert.equal(tt.previousBookmark, 'pb-e2e')
+  const ttOp = [...d1Ops.values()].find((x) => x.kind === 'TIME_TRAVEL' && x.payload.atMs === 1700000000000)
+  assert.equal(ttOp?.kind, 'TIME_TRAVEL')
+  const ttDry = JSON.parse(await run(['d1', 'time-travel', 'cli-db', '--bookmark', 'pb-e2e', '--dry-run', '--profile', 'e2e']))
+  assert.equal(ttDry.dryRun, true)
+  assert.equal(ttDry.newBookmark, null)
+  const ttDryOp = [...d1Ops.values()].filter((x) => x.kind === 'TIME_TRAVEL').find((x) => x.payload.dryRun === true)
+  assert.equal(ttDryOp?.payload.bookmark, 'pb-e2e')
+  assert.match(await runErr(['d1', 'time-travel', 'cli-db', '--profile', 'e2e']), /exactly one of --at/)
+  assert.match(await runErr(['d1', 'time-travel', 'cli-db', '--at', '1', '--bookmark', 'x', '--profile', 'e2e']), /exactly one of --at/)
+  assert.match(await runErr(['d1', 'time-travel', 'cli-db', '--at', '0', '--profile', 'e2e']), /--at must be a positive/)
   assert.match(await runErr(['d1', 'query', 'cli-db', '--sql', 'force-fail', '--profile', 'e2e']), /d1 EXECUTE op d1-op-\d+ FAILED: forced failure/)
   assert.match(await runErr(['d1', 'query', 'cli-db', '--sql', 'force-pending', '--profile', 'e2e']), /still PENDING/)
   const d1OpsBeforeValidation = d1Ops.size

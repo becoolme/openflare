@@ -44,6 +44,7 @@ of d1 query (<name|database-id> | --database-id <id>) [--sql <sql>|--file <f|->]
 of d1 migrations list|status|apply (<name|database-id> | --database-id <id>) [--file <json|->] [--migration <name=path>]... [--config <wrangler-file>] [--env <name>]
 of d1 migrations create <name|binding> <message> [--config <wrangler-file>] [--env <name>]
 of d1 promote (<name|database-id> | --database-id <id>) [--expected-epoch <n> --expected-lsn <n>]
+of d1 time-travel (<name|database-id> | --database-id <id>) (--at <unix-ms> | --bookmark <bm>) [--dry-run] [--wait-ms <n>]
              [--generation <gen-hex.sqlite>] [--writer-addr <url>] [--reason <text>]
 of d1 promotions|stats (<name|database-id> | --database-id <id>)
 of d1 info (<name|database-id> | --database-id <id>)           (metadata + live stats)
