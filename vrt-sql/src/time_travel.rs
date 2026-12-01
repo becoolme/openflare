@@ -98,7 +98,14 @@ pub fn restore(
         std::fs::create_dir_all(parent)
             .map_err(|e| TimeTravelError::Local(format!("db dir: {e}")))?;
     }
-    let _lock = DbLock::acquire(&db_file)?;
+    // The flock serializes a real restore with a live writer. Dry runs only read persistence
+    // metadata (manifest/timeline/plan), so they skip it -- the online endpoint uses this to
+    // preview without evicting the serving engine.
+    let _lock = if dry_run {
+        None
+    } else {
+        Some(DbLock::acquire(&db_file)?)
+    };
 
     let before = persister
         .read_manifest_doc(database_id)?

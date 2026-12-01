@@ -90,7 +90,17 @@ pub struct AppState {
     pub db_labels: Arc<crate::service::DbLabels>,
     /// Drain counter (graceful shutdown).
     pub inflight: Arc<tokio::sync::Semaphore>,
+    /// D1 time travel: in-flight/recent restore outcomes keyed by (databaseId, restoreId).
+    pub tt_status: Arc<std::sync::Mutex<std::collections::HashMap<(String, String), TtStatus>>>,
 }
+
+/// D1 time travel restore state machine for the status endpoint.
+pub enum TtStatus {
+    Running,
+    Done(serde_json::Value),
+    Failed(String),
+}
+
 
 impl AppState {
     pub fn new(db_root: std::path::PathBuf, hmac_key: [u8; 32]) -> Self {
@@ -103,6 +113,7 @@ impl AppState {
             body_max: 1024 * 1024,
             db_labels: Arc::new(crate::service::DbLabels::default()),
             inflight: Arc::new(tokio::sync::Semaphore::new(Semaphore::MAX_PERMITS)),
+            tt_status: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
         }
     }
 
@@ -1484,6 +1495,246 @@ async fn k2_handler(State(state): State<AppState>, request: axum::extract::Reque
     }
 }
 
+/// ---------- D1 time travel (online): the writer process owns the local db files, so the
+/// restore must run here -- the offline `vrt-sql time-travel` primitive requires the writer
+/// stopped, which the cell/plane cannot orchestrate. `POST` evicts+fences the serving engine
+/// (writes fail fast, in-flight drains bounded), runs the same crash-safe restore library,
+/// then clears the gate so the next request cold-opens at the restored epoch. `GET` polls
+/// the outcome. Dry runs only read persistence metadata and never disturb the serving engine.
+
+const TT_BODY_MAX: usize = 4 * 1024;
+/// Bounded drain of in-flight engine Arcs after the fence (writes already fail fast).
+const TT_DRAIN: Duration = Duration::from_secs(30);
+/// Cap on retained status entries across all databases.
+const TT_STATUS_CAP: usize = 256;
+
+fn tt_json(status: StatusCode, body: serde_json::Value) -> Response {
+    Response::builder()
+        .status(status)
+        .header(header::CONTENT_TYPE, "application/json")
+        .header(header::CACHE_CONTROL, "no-store")
+        .body(Body::from(body.to_string()))
+        .unwrap()
+}
+
+fn tt_id_from_path(path: &str) -> Option<(String, Option<String>)> {
+    let rest = path.strip_prefix("/internal/dbs/")?;
+    let (id, tail) = rest.split_once("/time-travel")?;
+    if tail.is_empty() {
+        return Some((id.to_string(), None));
+    }
+    let restore_id = tail.strip_prefix('/')?;
+    if restore_id.is_empty() || restore_id.contains('/') {
+        return None;
+    }
+    Some((id.to_string(), Some(restore_id.to_string())))
+}
+
+fn tt_outcome_json(o: &crate::time_travel::TimeTravelOutcome) -> serde_json::Value {
+    json!({
+        "databaseId": o.database_id,
+        "targetMs": o.target_ms,
+        "resolvedEpoch": o.resolved_epoch,
+        "resolvedLsn": o.resolved_lsn,
+        "resolvedAtMs": o.resolved_at_ms,
+        "snapshotLsn": o.snapshot_lsn,
+        "segmentsReplayed": o.segments_replayed,
+        "previousEpoch": o.previous_epoch,
+        "previousLsn": o.previous_lsn,
+        "newEpoch": o.new_epoch,
+        "newLsn": o.new_lsn,
+        "previousBookmark": o.previous_bookmark,
+        "newBookmark": o.new_bookmark,
+        "dryRun": o.dry_run,
+    })
+}
+
+async fn time_travel_handler(State(state): State<AppState>, request: axum::extract::Request) -> Response {
+    let method = request.method().clone();
+    let path_query = request
+        .uri()
+        .path_and_query()
+        .map(|pq| pq.as_str().to_string())
+        .unwrap_or_else(|| request.uri().path().to_string());
+    let path = request.uri().path().to_string();
+    let headers = request.headers().clone();
+    if let Some(cl) = headers
+        .get(header::CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.parse::<usize>().ok())
+    {
+        if cl > TT_BODY_MAX {
+            return tt_json(StatusCode::PAYLOAD_TOO_LARGE, json!({"error": "request body too large"}));
+        }
+    }
+    let body = match axum::body::to_bytes(request.into_body(), TT_BODY_MAX).await {
+        Ok(b) => b,
+        Err(_) => return tt_json(StatusCode::PAYLOAD_TOO_LARGE, json!({"error": "request body too large"})),
+    };
+    if let Some(auth) = &state.auth {
+        if !auth.verify(&headers, &method, &path_query, &body) {
+            return tt_json(StatusCode::UNAUTHORIZED, json!({"error": "unauthorized"}));
+        }
+    }
+    let Some((db_id, _)) = tt_id_from_path(&path) else {
+        return tt_json(StatusCode::BAD_REQUEST, json!({"error": "bad path"}));
+    };
+    if crate::paths::validate_database_id(&db_id).is_err() {
+        return tt_json(StatusCode::BAD_REQUEST, json!({"error": "invalid database id"}));
+    }
+    #[derive(serde::Deserialize)]
+    #[serde(rename_all = "camelCase", deny_unknown_fields)]
+    struct TtBody {
+        #[serde(default)]
+        at_ms: Option<u64>,
+        #[serde(default)]
+        bookmark: Option<String>,
+        #[serde(default)]
+        dry_run: bool,
+    }
+    let parsed: TtBody = match serde_json::from_slice(&body) {
+        Ok(b) => b,
+        Err(_) => return tt_json(StatusCode::BAD_REQUEST, json!({"error": "invalid json body"})),
+    };
+    if parsed.at_ms.is_some() == parsed.bookmark.is_some() {
+        return tt_json(
+            StatusCode::BAD_REQUEST,
+            json!({"error": "provide exactly one of atMs or bookmark"}),
+        );
+    }
+    let Some(persister) = state
+        .registry
+        .persister_for(crate::paths::ResourceKind::D1)
+    else {
+        return tt_json(
+            StatusCode::SERVICE_UNAVAILABLE,
+            json!({"error": "time travel requires object-store persistence"}),
+        );
+    };
+
+    if parsed.dry_run {
+        // Metadata-only preview: no engine eviction, no flock (the restore library skips
+        // it for dry runs). Bounded by the object store's own timeouts.
+        let signer = state.signer.clone();
+        let db = db_id.clone();
+        let bookmark = parsed.bookmark.clone();
+        let res = tokio::task::spawn_blocking(move || {
+            crate::time_travel::restore(&persister, &db, parsed.at_ms, bookmark.as_deref(), Some(&signer), true)
+        })
+        .await;
+        return match res {
+            Ok(Ok(outcome)) => tt_json(StatusCode::OK, json!({"status": "done", "outcome": tt_outcome_json(&outcome)})),
+            Ok(Err(e)) => tt_json(StatusCode::CONFLICT, json!({"status": "failed", "error": e.to_string()})),
+            Err(_) => tt_json(StatusCode::INTERNAL_SERVER_ERROR, json!({"error": "restore task failed"})),
+        };
+    }
+
+    // Real restore: gate the database first so no cold open can race the rebuild.
+    let evicted = match state
+        .registry
+        .begin_time_travel(crate::paths::ResourceKind::D1, &db_id)
+    {
+        Ok(e) => e,
+        Err(EngineError::Dropped) => {
+            return tt_json(StatusCode::NOT_FOUND, json!({"error": "database dropped"}));
+        }
+        Err(EngineError::Unavailable(m)) => {
+            return tt_json(StatusCode::SERVICE_UNAVAILABLE, json!({"error": m, "retryable": true}));
+        }
+        Err(e) => return tt_json(StatusCode::INTERNAL_SERVER_ERROR, json!({"error": e.to_string()})),
+    };
+
+    static TT_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let restore_id = format!(
+        "{:x}{:04x}",
+        now_ms(),
+        TT_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed) % 0x10000
+    );
+    {
+        let mut map = state.tt_status.lock().unwrap_or_else(|e| e.into_inner());
+        if map.len() >= TT_STATUS_CAP {
+            map.retain(|_, v| matches!(v, TtStatus::Running));
+        }
+        if map.len() >= TT_STATUS_CAP {
+            state.registry.end_time_travel(crate::paths::ResourceKind::D1, &db_id);
+            return tt_json(StatusCode::TOO_MANY_REQUESTS, json!({"error": "too many tracked restores"}));
+        }
+        map.insert((db_id.clone(), restore_id.clone()), TtStatus::Running);
+    }
+
+    let registry = state.registry.clone();
+    let signer = state.signer.clone();
+    let tt_status = state.tt_status.clone();
+    let db = db_id.clone();
+    let rid = restore_id.clone();
+    let bookmark = parsed.bookmark.clone();
+    let at_ms = parsed.at_ms;
+    tokio::task::spawn_blocking(move || {
+        // Panic-safe gate release: whatever happens below, the database must cold-open again.
+        struct EndGuard {
+            registry: Arc<EngineRegistry>,
+            db: String,
+        }
+        impl Drop for EndGuard {
+            fn drop(&mut self) {
+                self.registry.end_time_travel(crate::paths::ResourceKind::D1, &self.db);
+            }
+        }
+        let _guard = EndGuard {
+            registry: registry.clone(),
+            db: db.clone(),
+        };
+        if let Some(e) = evicted {
+            // Flush the timeline tail + release the lease + force-fence: new writes fail fast,
+            // in-flight batches complete, then the last Arc drop closes the flock.
+            e.release_lease();
+            let deadline = Instant::now() + TT_DRAIN;
+            while Arc::strong_count(&e) > 1 && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(25));
+            }
+        }
+        let result = crate::time_travel::restore(&persister, &db, at_ms, bookmark.as_deref(), Some(&signer), false);
+        let status = match result {
+            Ok(outcome) => TtStatus::Done(tt_outcome_json(&outcome)),
+            Err(e) => TtStatus::Failed(e.to_string()),
+        };
+        tt_status
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert((db, rid), status);
+    });
+
+    tt_json(
+        StatusCode::ACCEPTED,
+        json!({"status": "accepted", "restoreId": restore_id, "databaseId": db_id}),
+    )
+}
+
+async fn time_travel_status_handler(State(state): State<AppState>, request: axum::extract::Request) -> Response {
+    let method = request.method().clone();
+    let path_query = request
+        .uri()
+        .path_and_query()
+        .map(|pq| pq.as_str().to_string())
+        .unwrap_or_else(|| request.uri().path().to_string());
+    let headers = request.headers().clone();
+    if let Some(auth) = &state.auth {
+        if !auth.verify(&headers, &method, &path_query, b"") {
+            return tt_json(StatusCode::UNAUTHORIZED, json!({"error": "unauthorized"}));
+        }
+    }
+    let Some((db_id, Some(restore_id))) = tt_id_from_path(request.uri().path()) else {
+        return tt_json(StatusCode::BAD_REQUEST, json!({"error": "bad path"}));
+    };
+    let map = state.tt_status.lock().unwrap_or_else(|e| e.into_inner());
+    match map.get(&(db_id, restore_id)) {
+        Some(TtStatus::Running) => tt_json(StatusCode::OK, json!({"status": "running"})),
+        Some(TtStatus::Done(outcome)) => tt_json(StatusCode::OK, json!({"status": "done", "outcome": outcome})),
+        Some(TtStatus::Failed(msg)) => tt_json(StatusCode::OK, json!({"status": "failed", "error": msg})),
+        None => tt_json(StatusCode::NOT_FOUND, json!({"error": "unknown restoreId"})),
+    }
+}
+
 pub fn app(state: AppState) -> Router {
     Router::new()
         .route("/dbs/{id}/query", post(query_handler))
@@ -1516,6 +1767,14 @@ pub fn app(state: AppState) -> Router {
             axum::routing::get(queue_metrics_handler),
         )
         .route("/internal/dbs", axum::routing::get(diag_handler))
+        .route(
+            "/internal/dbs/{id}/time-travel",
+            post(time_travel_handler),
+        )
+        .route(
+            "/internal/dbs/{id}/time-travel/{restoreId}",
+            axum::routing::get(time_travel_status_handler),
+        )
         .route("/internal/stats", post(stats_handler))
         .route("/healthz", axum::routing::get(healthz))
         .route("/readyz", axum::routing::get(healthz))
