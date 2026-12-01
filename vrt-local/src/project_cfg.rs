@@ -1655,6 +1655,7 @@ pub fn normalize_wrangler_config(cfg: &Value, file: &str) -> Result<Value, Proje
                             | "database_name"
                             | "database_id"
                             | "preview_database_id"
+                            | "migrations_dir"
                             | "remote" => {}
                             _ => return Err(unsupported(&format!("d1_databases[{i}].{k}"), None)),
                         }
@@ -3504,6 +3505,89 @@ pub(crate) fn normalize_base_path(v: &Value, field: &str) -> Result<String, Proj
     } else {
         format!("/{}/", segs.join("/"))
     })
+}
+
+/// Resolve CF `d1_databases[].migrations_dir` for migration commands against
+/// the env-resolved raw wrangler object. `db` may be a `database_name` or a
+/// binding; resolution is fail-closed because collecting the wrong directory
+/// would apply a foreign schema to the database.
+pub fn resolve_d1_migrations_dir(
+    project_dir: &Path,
+    resolved: &Value,
+    db: &str,
+) -> Result<PathBuf, ProjectConfigError> {
+    let entries = resolved
+        .get("d1_databases")
+        .and_then(Value::as_array)
+        .ok_or_else(|| {
+            invalid_code(
+                "VRT_CONFIG_INVALID",
+                "d1_databases",
+                "no d1_databases entries found — pass --file or --migration explicitly",
+            )
+        })?;
+    let entry = entries
+        .iter()
+        .filter_map(Value::as_object)
+        .find(|entry| entry.get("database_name").and_then(Value::as_str) == Some(db))
+        .or_else(|| {
+            entries
+                .iter()
+                .filter_map(Value::as_object)
+                .find(|entry| entry.get("binding").and_then(Value::as_str) == Some(db))
+        })
+        .ok_or_else(|| {
+            invalid_code(
+                "VRT_CONFIG_INVALID",
+                "d1_databases",
+                &format!("no d1_databases entry matching '{db}' — pass --file or --migration explicitly"),
+            )
+        })?;
+    let raw = entry
+        .get("migrations_dir")
+        .and_then(Value::as_str)
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| {
+            invalid_code(
+                "VRT_CONFIG_INVALID",
+                "d1_databases.migrations_dir",
+                &format!("d1_databases entry for '{db}' declares no migrations_dir — pass --file or --migration explicitly"),
+            )
+        })?;
+    let candidate = if Path::new(raw).is_absolute() {
+        PathBuf::from(raw)
+    } else {
+        project_dir.join(raw)
+    };
+    let root = std::fs::canonicalize(project_dir).map_err(|e| {
+        invalid_code(
+            "VRT_CONFIG_NOT_FOUND",
+            "configFile",
+            &format!("project directory cannot be resolved: {e}"),
+        )
+    })?;
+    let abs = std::fs::canonicalize(&candidate).map_err(|_| {
+        invalid_code(
+            "VRT_CONFIG_NOT_FOUND",
+            "d1_databases.migrations_dir",
+            &format!("migrations_dir '{raw}' is not a directory"),
+        )
+    })?;
+    if !abs.is_dir() {
+        return Err(invalid_code(
+            "VRT_CONFIG_NOT_FOUND",
+            "d1_databases.migrations_dir",
+            &format!("migrations_dir '{raw}' is not a directory"),
+        ));
+    }
+    if !abs.starts_with(&root) {
+        return Err(invalid_code(
+            "VRT_CONFIG_INVALID",
+            "d1_databases.migrations_dir",
+            &format!("migrations_dir '{raw}' escapes the project"),
+        ));
+    }
+    Ok(abs)
 }
 
 /// `/^[a-zA-Z][a-zA-Z\d+.-]*:/` — an absolute-URL scheme prefix.
