@@ -6,7 +6,7 @@ import http from 'node:http'
 import { spawn } from 'node:child_process'
 import { existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { join, resolve } from 'node:path'
 import assert from 'node:assert/strict'
 import { createHash } from 'node:crypto'
 
@@ -878,7 +878,7 @@ const tmp = mkdtempSync(join(tmpdir(), 'of-plane-e2e-'))
 const env = { ...process.env, OF_CONFIG_HOME: join(tmp, 'cfg') }
 const target = process.env.CARGO_TARGET_DIR || 'target'
 const exe = process.platform === 'win32' ? 'of.exe' : 'of'
-const of = process.env.OF_BIN || join(target, 'debug', exe)
+const of = resolve(process.env.OF_BIN || join(target, 'debug', exe))
 const spawnOf = (args, input = '', cwd) => new Promise((resolve, reject) => {
   const child = spawn(of, args, { env, ...(cwd ? { cwd } : {}) })
   let stdout = ''
