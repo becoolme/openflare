@@ -153,7 +153,14 @@ fn parse_dotenv_entries(text: &str) -> Result<Vec<BulkSecretEntry>, String> {
         if trimmed.is_empty() || trimmed.starts_with('#') {
             continue;
         }
-        let body = trimmed.strip_prefix("export ").unwrap_or(trimmed);
+        // optional `export` prefix followed by whitespace (`export\s+`,
+        // matching the reference regex); `exportA=1` is a key named exportA.
+        let body = match trimmed.strip_prefix("export") {
+            Some(rest) if rest.bytes().next().is_some_and(|b| b.is_ascii_whitespace()) => {
+                rest.trim_start()
+            }
+            _ => trimmed,
+        };
         let Some(eq) = body.find('=') else {
             return Err(format!("{where_}: expected KEY=VALUE"));
         };
@@ -330,6 +337,13 @@ mod tests {
                 ("DUP", Some("second")),
             ]
         );
+    }
+
+    #[test]
+    fn dotenv_export_prefix_matches_reference_regex() {
+        let entries =
+            parse_bulk_secrets("export  DOUBLE=1\nexportA=2\n", Some("dotenv"), None).unwrap();
+        assert_eq!(keys(&entries), vec![("DOUBLE", Some("1")), ("exportA", Some("2"))]);
     }
 
     #[test]
