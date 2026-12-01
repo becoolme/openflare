@@ -56,6 +56,7 @@ of secret ls  --root <dir>
 of secret put [--profile <p>] --worker <name> <KEY>   (control plane; value on stdin; --name also accepted)
 of secret rm  [--profile <p>] --worker <name> <KEY>
 of secret ls  [--profile <p>] --worker <name>
+of secret bulk [--profile <p>] --worker <name> [file|-] [--format json|dotenv]
 of status  --root <dir>
 of versions --root <dir> <worker>
 of versions list --root <dir> <worker>
