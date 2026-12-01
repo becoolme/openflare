@@ -1,4 +1,4 @@
-# D1 Time Travel (offline P0)
+# D1 Time Travel
 
 `vrt-sql time-travel` restores a database to a historical commit. It reuses the existing
 `snapshot + vrt-seg + manifest` chain and adds a small commit timeline; it does not maintain
@@ -102,10 +102,47 @@ window and checkpoint interval together.
 - No timeline entry is created for commits that were never flushed before a crash.
 - The restore itself is a full image rebuild (snapshot download + segment replay); large databases
   take time and temporary disk.
-- No cross-cell orchestration: stop/restart the writer yourself.
+- Offline command: no cross-cell orchestration -- stop/restart the writer yourself. The online endpoint (above) exists precisely because the writer is externally managed.
 - Time Travel does not change D1 wire semantics; `dump()`, sessions and bookmarks are unchanged.
 
+## Online restore (writer-internal endpoint)
+
+The offline command requires the writer stopped, but nothing in the architecture owns writer
+process lifecycles -- so the online path runs the same crash-safe restore library **inside the
+writer process**:
+
+```
+POST /internal/dbs/{id}/time-travel      {"atMs": <unix-ms>} | {"bookmark": "..."} [, "dryRun": true]
+GET  /internal/dbs/{id}/time-travel/{restoreId}
+```
+
+- `POST` with `dryRun: true` is synchronous and metadata-only: it resolves the target against
+  the persisted manifest/timeline and returns the would-be outcome **without disturbing the
+  serving engine** (the restore library skips the local flock for dry runs).
+- A real `POST` gates the database in the engine registry, evicts the serving engine, flushes
+  the timeline tail and releases the lease (`release_lease` -- so online resolution actually
+  sees the latest commits, unlike a crashed-writer offline restore), drains in-flight Arcs
+  with a bound, then runs the restore and returns `202` + `restoreId` immediately.
+- While the restore runs, reads *and* writes for that database fail closed with a retryable
+  error -- the database never serves pre-restore content under the new epoch, and no cold
+  open can race the rebuild. Other databases on the same writer are unaffected.
+- `GET` polls `running` / `done` / `failed` with the full outcome (including `previousBookmark`
+  for undo). The restore is asynchronous because large databases rebuild the full image.
+- On completion the gate clears and the next request cold-opens at the restored epoch/lsn
+  through the standard claim path -- the same path a writer restart takes.
+- Failure of any step (resolution, drain timeout, object store) still clears the gate; the
+  database reopens at its pre-restore head because the restore publishes nothing until the
+  final manifest CAS.
+
+Limitations of the online path: one restore per database at a time (the registry gate is also
+the mutex); restore status is in-memory (a writer restart mid-restore abandons the op -- the
+database simply cold-opens, and a crashed restore never publishes); cross-cell failover pairs
+are not coordinated (the writer process stays healthy, so automatic failover does not trigger,
+but an operator running concurrent promotion and time travel can still race the manifest CAS
+-- the CAS fails closed, never corrupts).
+
 ## Tests
+
 
 `vrt-sql/tests/time_travel_tests.rs`:
 
@@ -118,3 +155,7 @@ window and checkpoint interval together.
 
 `vrt-sql/tests/time_travel_cli.rs` runs the real binary against an fs store and asserts the JSON
 output and the restored row count.
+
+`vrt-sql/tests/time_travel_http_tests.rs` drives the online endpoints end to end: live-writer
+dry run, gated restore with polling, cold-open at the restored image, resumed writes, bad-input
+rejection, and failure of a no-manifest restore with the gate cleared.
