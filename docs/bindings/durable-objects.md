@@ -81,9 +81,11 @@ the control plane with an explicitly smaller migration subset:
   `enableSql`, and fails closed when an active version still references the
   source class, the destination class exists, or the source already has
   transfer lineage. Rename carries the same `uniqueKey` forward. Delete uses
-  the direct plane DELETE endpoint, so a missing class fails with 404 and the
-  plane's signed deletion tombstone authorizes the cell to destroy exactly the
-  deleted storage key.
+  the direct plane DELETE endpoint, so a missing class fails with 404. It fails
+  with 409 while an active version still references the class; inactive
+  historical versions do not block, but activating them afterwards fails closed.
+  The plane's signed deletion tombstone authorizes the cell to destroy exactly
+  the deleted storage key.
 - Removing an additive migration from config does not delete the plane class
   row. This mirrors the storage-owning nature of migrations: deploy never
   garbage-collects unreferenced Durable Object state.

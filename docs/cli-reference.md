@@ -236,9 +236,11 @@ of durable-objects delete --worker <worker> --class <class>
 ```
 
 Rename carries the same `uniqueKey` forward. Delete uses the plane's direct
-class-delete endpoint, fails with 404 when the class is absent, and signed
-deletion tombstones authorize the cell to destroy exactly that storage key.
-Both operations remain outside implicit deploy replay.
+class-delete endpoint, fails with 404 when the class is absent, and fails with
+409 while an active version still references the class. Inactive historical
+versions do not block deletion, but activating them afterwards fails closed.
+Signed deletion tombstones authorize the cell to destroy exactly that storage
+key. Both operations remain outside implicit deploy replay.
 
 Control-plane Hyperdrive deploys resolve `database_tenant` as a plane
 Hyperdrive resource name or server-minted id in the deploy team/cell. The
