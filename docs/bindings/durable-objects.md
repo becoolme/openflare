@@ -86,6 +86,12 @@ the control plane with an explicitly smaller migration subset:
   historical versions do not block, but activating them afterwards fails closed.
   The plane's signed deletion tombstone authorizes the cell to destroy exactly
   the deleted storage key.
+  Observability is cell-scoped by class name:
+  `of durable-objects stats <class>` aggregates runtime-reported instance
+  counts and storage bytes across the workers declaring the class, and
+  `of durable-objects instances <class>` lists the engine-reported instances.
+  Both read the cell's latest resource sample, which trails real time by one
+  collection interval.
 - Removing an additive migration from config does not delete the plane class
   row. This mirrors the storage-owning nature of migrations: deploy never
   garbage-collects unreferenced Durable Object state.
