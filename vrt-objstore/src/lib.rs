@@ -259,13 +259,17 @@ pub trait ObjectStore: Send + Sync {
 }
 
 /// Key validity: reject empty, absolute, traversal, control characters (shared by all implementations).
+/// `=` is allowed: it is a valid S3 key character and a valid filename on every
+/// supported filesystem, and Hive-style partition layouts (`dt=2026-01-02`) need
+/// it -- the Analytics Engine object-store mirror uses that layout verbatim. It
+/// carries no traversal or interpretation risk beyond the existing charset.
 pub fn validate_key(key: &str) -> Result<(), StoreError> {
     let ok = !key.is_empty()
         && key.len() <= 1024
         && !key.starts_with('/')
         && key
             .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'/' | b'-' | b'_' | b'.'))
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'/' | b'-' | b'_' | b'.' | b'='))
         && !key
             .split('/')
             .any(|seg| seg.is_empty() || seg == "." || seg == "..");
