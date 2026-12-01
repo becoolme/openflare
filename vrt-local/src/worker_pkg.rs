@@ -110,6 +110,16 @@ pub struct WorkerToml {
     pub(crate) bindings: Option<BindingsToml>,
     #[serde(default)]
     pub(crate) hostnames: Vec<String>,
+    /// Wrangler route-derived hostnames. Standalone serving merges them
+    /// with `hostnames`/`customDomains`; control-plane deploy keeps the
+    /// provenance so routes can require a pre-existing attachment instead
+    /// of being auto-claimed.
+    #[serde(default, skip_serializing)]
+    pub(crate) route_hostnames: Vec<String>,
+    /// Wrangler custom-domain routes. Standalone serving merges them into
+    /// the same hostname set; control-plane deploy may auto-claim them.
+    #[serde(default, skip_serializing)]
+    pub(crate) custom_domains: Vec<String>,
     #[serde(default)]
     pub(crate) crons: Vec<CronDesired>,
     /// T37b: `[[queueConsumers]]` -- the queues this worker consumes (queue
@@ -160,6 +170,28 @@ pub struct WorkerToml {
     /// (`no_bundle = true` normalizes to `enabled: false`).
     #[serde(default)]
     pub(crate) bundle: Option<BundleToml>,
+}
+
+impl WorkerToml {
+    /// Control-plane-only hostname provenance. Wrangler normalization keeps
+    /// `hostnames` merged for standalone/remote-wire compatibility, so a
+    /// route-derived name is conservatively treated as preclaimed unless a
+    /// custom domain also claims it.
+    pub fn control_plane_hostname_inputs(&self) -> (Vec<String>, Vec<String>, Vec<String>) {
+        let routes: std::collections::BTreeSet<&str> =
+            self.route_hostnames.iter().map(String::as_str).collect();
+        let native = self
+            .hostnames
+            .iter()
+            .filter(|hostname| !routes.contains(hostname.as_str()))
+            .cloned()
+            .collect();
+        (
+            native,
+            self.route_hostnames.clone(),
+            self.custom_domains.clone(),
+        )
+    }
 }
 
 /// `[bundle]` — the wrangler build-step knobs normalized. `enabled`
@@ -1939,6 +1971,15 @@ pub fn assemble(
     // closed when it does not).
 
     let mut hostnames = meta.hostnames.clone();
+    for hostname in meta
+        .route_hostnames
+        .iter()
+        .chain(meta.custom_domains.iter())
+    {
+        if !hostnames.contains(hostname) {
+            hostnames.push(hostname.clone());
+        }
+    }
     hostnames.extend(overrides.hostnames.iter().cloned());
 
     // Flagship: every bound `app_id` must resolve to an app — CF's
@@ -2560,6 +2601,33 @@ pub fn summarize(g: &Gathered, overrides: &DeployOverrides) -> Result<DeploySumm
     })
 }
 
+/// Validate that concatenated ES module sources export `class_name` as a
+/// lexical `WorkflowEntrypoint` subclass. This is the narrow control-plane
+/// deploy wrapper around the same scanner used by standalone assembly; it
+/// intentionally exposes no resolver or bundle internals.
+pub fn validate_workflow_entrypoint_class(
+    concatenated_esm_sources: &str,
+    class_name: &str,
+) -> Result<(), &'static str> {
+    match crate::wf_scan::workflow_class_problems(
+        concatenated_esm_sources,
+        std::slice::from_ref(&class_name.to_string()),
+    )
+    .first()
+    {
+        Some(crate::wf_scan::WfClassProblem::NotExported(_)) => {
+            Err("workflow class not exported by bundle")
+        }
+        Some(crate::wf_scan::WfClassProblem::NotAClass(_)) => {
+            Err("workflow class_name export is not a class")
+        }
+        Some(crate::wf_scan::WfClassProblem::NotEntrypoint(_)) => {
+            Err("workflow class does not extend WorkflowEntrypoint")
+        }
+        None => Ok(()),
+    }
+}
+
 /// Remote-upload wire body (`of deploy --url`): the client
 /// materializes meta + module bytes + `[assets]` content locally and
 /// the server re-validates everything through [`assemble`]. Secret
@@ -3128,6 +3196,40 @@ mod module_rules_tests {
             .map(|(k, v)| ((*k).to_string(), v.to_vec()))
             .collect();
         build_pack_json(meta, &files).unwrap().0["modules"].clone()
+    }
+
+    #[test]
+    fn assemble_merges_hostname_provenance_in_legacy_order() {
+        let m = meta(
+            r#"hostnames = ["native.example.com", "shared.example.com"]
+               routeHostnames = ["route.example.com", "shared.example.com"]
+               customDomains = ["custom.example.com", "route.example.com"]"#,
+        );
+        let mut files = BTreeMap::new();
+        files.insert("index.mjs".to_string(), b"export default {}".to_vec());
+        let packed = assemble(
+            Gathered {
+                meta: m,
+                files,
+                skipped: Vec::new(),
+                pending_assets: None,
+                flagship_apps: None,
+            },
+            &DeployOverrides::default(),
+            "tenant",
+            &|_| None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            packed.hostnames,
+            vec![
+                "native.example.com",
+                "shared.example.com",
+                "route.example.com",
+                "custom.example.com"
+            ]
+        );
     }
 
     #[test]

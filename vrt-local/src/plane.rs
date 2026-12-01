@@ -471,16 +471,34 @@ pub fn secret_upload_plan(
 /// performs the authoritative DNS-shape validation; this client-side guard
 /// rejects empty values, whitespace, slashes, and overlong input early.
 pub fn validate_hostname_input(hostname: &str) -> Result<(), String> {
+    let valid_label = |label: &str| {
+        !label.is_empty()
+            && label.len() <= 63
+            && label
+                .bytes()
+                .next()
+                .is_some_and(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+            && label
+                .bytes()
+                .last()
+                .is_some_and(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+            && label
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+    };
+    let labels = hostname.split('.').collect::<Vec<_>>();
     let ok = !hostname.is_empty()
         && hostname.len() <= 253
         && hostname.is_ascii()
-        && hostname
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-');
+        && labels.len() >= 2
+        && labels.iter().all(|label| valid_label(label));
     if ok {
         Ok(())
     } else {
-        Err("hostname must be 1-253 ASCII letters, digits, dots, or hyphens".into())
+        Err(
+            "hostname must be a lowercase FQDN with DNS labels of 1-63 letters, digits, or hyphens"
+                .into(),
+        )
     }
 }
 
@@ -504,6 +522,131 @@ pub fn valid_plane_id(kind: &str, value: &str) -> Result<(), String> {
             "{kind} '{value}' must match the plane id shape [a-z0-9][a-z0-9-]{{0,62}}"
         ))
     }
+}
+
+/// Hostname provenance preserved by project normalization. Native
+/// `hostnames` and custom domains are claimable by deploy; wrangler
+/// pattern routes only reference an already attached hostname unless the
+/// same hostname is also explicitly claimable.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PlaneHostnamePlan {
+    pub auto_claim: Vec<String>,
+    pub require_existing: Vec<String>,
+    pub desired: std::collections::BTreeSet<String>,
+}
+
+fn validate_plane_hostname_list(values: &[String], field: &str) -> Result<(), String> {
+    for (index, hostname) in values.iter().enumerate() {
+        validate_hostname_input(hostname).map_err(|e| format!("{field}[{index}]: {e}"))?;
+    }
+    Ok(())
+}
+
+/// Build the control-plane hostname plan from process-local provenance.
+/// `hostnames` must already have route-derived names removed by
+/// `WorkerToml::control_plane_hostname_inputs`; custom domains remain
+/// auto-claimable even when the same hostname is also a route.
+pub fn plane_hostname_plan(
+    hostnames: &[String],
+    route_hostnames: &[String],
+    custom_domains: &[String],
+) -> Result<PlaneHostnamePlan, String> {
+    validate_plane_hostname_list(hostnames, "hostnames")?;
+    validate_plane_hostname_list(route_hostnames, "routeHostnames")?;
+    validate_plane_hostname_list(custom_domains, "customDomains")?;
+    let mut auto_claim = Vec::new();
+    let mut auto_seen = std::collections::BTreeSet::new();
+    for hostname in hostnames.iter().chain(custom_domains.iter()) {
+        if auto_seen.insert(hostname.clone()) {
+            auto_claim.push(hostname.clone());
+        }
+    }
+    let mut require_existing = Vec::new();
+    let mut required_seen = std::collections::BTreeSet::new();
+    for hostname in route_hostnames {
+        if auto_seen.contains(hostname) {
+            continue;
+        }
+        if required_seen.insert(hostname.clone()) {
+            require_existing.push(hostname.clone());
+        }
+    }
+    let desired = auto_seen
+        .iter()
+        .cloned()
+        .chain(required_seen.iter().cloned())
+        .collect();
+    Ok(PlaneHostnamePlan {
+        auto_claim,
+        require_existing,
+        desired,
+    })
+}
+
+pub fn reconcile_plane_hostnames(
+    plan: &PlaneHostnamePlan,
+    worker_exists: bool,
+    rows: &[serde_json::Value],
+) -> Result<Vec<String>, String> {
+    let mut all = std::collections::BTreeSet::new();
+    let mut verified = std::collections::BTreeSet::new();
+    let mut custom = std::collections::BTreeSet::new();
+    let mut status_by_hostname = std::collections::BTreeMap::new();
+    for row in rows {
+        let hostname = row
+            .get("hostname")
+            .and_then(|v| v.as_str())
+            .ok_or("plane worker detail has a hostname row without a hostname")?;
+        let status = row.get("status").and_then(|v| v.as_str()).unwrap_or("");
+        let kind = row.get("kind").and_then(|v| v.as_str()).unwrap_or("CUSTOM");
+        all.insert(hostname.to_string());
+        status_by_hostname.insert(hostname.to_string(), status.to_string());
+        if status == "VERIFIED" {
+            verified.insert(hostname.to_string());
+        }
+        if kind != "MANAGED" {
+            custom.insert(hostname.to_string());
+        }
+    }
+    if !worker_exists && !plan.require_existing.is_empty() {
+        return Err(format!(
+            "route hostnames require an existing worker attachment; deploy once without routes, run `of hostnames add`, then restore the route config: {}",
+            plan.require_existing.join(", ")
+        ));
+    }
+    for hostname in &plan.require_existing {
+        if !verified.contains(hostname) {
+            return Err(format!(
+                "route hostname '{hostname}' is not already attached and verified on this worker; run `of hostnames add --worker <name> {hostname}` first or declare it as a custom domain"
+            ));
+        }
+    }
+    for hostname in &plan.desired {
+        if all.contains(hostname)
+            && status_by_hostname.get(hostname).map(|s| s.as_str()) != Some("VERIFIED")
+        {
+            return Err(format!(
+                "hostname '{hostname}' exists but is not VERIFIED; resolve or remove that row explicitly before deploying"
+            ));
+        }
+    }
+    let drift = custom
+        .iter()
+        .filter(|hostname| !plan.desired.contains(*hostname))
+        .cloned()
+        .collect::<Vec<_>>();
+    if !drift.is_empty() {
+        return Err(format!(
+            "worker has custom hostnames not declared in config: {}; deploy does not delete or keep ambiguous manually-managed hostnames silently — remove them with `of hostnames rm` or declare them in config",
+            drift.join(", ")
+        ));
+    }
+    Ok(plan
+        .auto_claim
+        .iter()
+        .filter(|hostname| !all.contains(*hostname))
+        .cloned()
+        .collect())
 }
 
 pub fn non_empty_config(value: &serde_json::Value) -> bool {
@@ -594,6 +737,7 @@ pub struct PlaneAssetsConfig {
     pub binding: String,
     pub routing: Option<&'static str>,
     pub run_worker_first: Vec<String>,
+    pub base_path: Option<String>,
 }
 
 /// Translate the normalized top-level `[assets]` declaration into the plane's
@@ -656,17 +800,23 @@ pub fn plane_assets_config(
             _ => return Err(format!("assets.{key} is invalid")),
         }
     }
-    match object.get("basePath") {
-        None | Some(serde_json::Value::Null) => {}
-        Some(serde_json::Value::String(base)) if base == "/" => {}
-        _ => {
-            return Err("control-plane deploy does not support assets.basePath yet; refusing to change asset routing silently".into())
+    let base_path = match object.get("basePath") {
+        None | Some(serde_json::Value::Null) => None,
+        Some(serde_json::Value::String(base)) if base == "/" => None,
+        Some(serde_json::Value::String(base))
+            if snapshot_protocol::compute_desired::valid_base_path(base) =>
+        {
+            Some(base.clone())
         }
-    }
+        _ => return Err("assets.basePath is not a canonical plane base path".into()),
+    };
     let assets_first = object
         .get("assetsFirst")
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
+    if base_path.is_some() && !assets_first {
+        return Err("assets.basePath requires assetsFirst = true on control-plane deploy".into());
+    }
     let mut routing = assets_first.then_some("ASSETS_FIRST");
     let mut rules = Vec::new();
     match object.get("runWorkerFirst") {
@@ -697,6 +847,7 @@ pub fn plane_assets_config(
         binding: binding.to_string(),
         routing,
         run_worker_first: rules,
+        base_path,
     }))
 }
 
@@ -982,45 +1133,632 @@ pub fn plane_version_metadata(bindings: &serde_json::Value) -> Result<Option<Str
     }
 }
 
-/// Binding families the current control-plane CLI/git-runner translation
-/// layer cannot resolve. They are valid standalone/runtime configuration,
-/// but accepting them for a plane deployment would silently drop behavior.
-pub fn reject_untranslated_plane_bindings(bindings: &serde_json::Value) -> Result<(), String> {
-    for (key, label) in [
-        ("k2", "K2 streams"),
-        ("secretsStore", "secrets-store bindings"),
-        ("pg", "PostgreSQL bindings"),
-        ("hyperdrive", "Hyperdrive bindings"),
-        ("assets", "asset bindings"),
-        ("vectorize", "Vectorize bindings"),
-        ("flagship", "Flagship bindings"),
-    ] {
-        if bindings.get(key).is_some_and(non_empty_config) {
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlaneWorkflowDeclaration {
+    pub name: String,
+    pub binding: String,
+    pub class_name: String,
+    pub script_name: Option<String>,
+    pub limits_steps: Option<u32>,
+}
+
+pub fn valid_plane_workflow_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 64
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+}
+
+/// Validate the normalized `[[workflows]]` array for the control-plane
+/// resource API. The plane owns authoritative capability/cycle checks; this
+/// local mirror exists so malformed config fails before any worker/resource
+/// mutation.
+pub fn plane_workflow_declarations(
+    value: Option<&serde_json::Value>,
+) -> Result<Vec<PlaneWorkflowDeclaration>, String> {
+    let Some(value) = value else {
+        return Ok(Vec::new());
+    };
+    if value.is_null() {
+        return Ok(Vec::new());
+    }
+    let entries = value
+        .as_array()
+        .ok_or("workflows must be an array of declaration objects")?;
+    if entries.len() > 32 {
+        return Err("control-plane deploy accepts at most 32 workflows per worker".into());
+    }
+    let mut out = Vec::with_capacity(entries.len());
+    let mut names = std::collections::BTreeSet::new();
+    let mut bindings = std::collections::BTreeSet::new();
+    for (index, entry) in entries.iter().enumerate() {
+        let object = entry
+            .as_object()
+            .ok_or_else(|| format!("workflows[{index}] must be an object"))?;
+        for key in object.keys() {
+            if !matches!(
+                key.as_str(),
+                "name" | "binding" | "className" | "scriptName" | "limitsSteps"
+            ) {
+                return Err(format!("workflows[{index}] has unknown field '{key}'"));
+            }
+        }
+        let name = object
+            .get("name")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| format!("workflows[{index}].name must be a string"))?;
+        if !valid_plane_workflow_name(name) {
             return Err(format!(
-                "control-plane deploy does not translate {label} yet; refusing to drop them silently"
+                "workflows[{index}].name must match [A-Za-z0-9_-]{{1,64}}"
             ));
         }
+        let binding = object
+            .get("binding")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| format!("workflows[{index}].binding must be a string"))?;
+        validate_binding_name(binding).map_err(|e| format!("workflows[{index}].binding: {e}"))?;
+        let class_name = object
+            .get("className")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| format!("workflows[{index}].className must be a string"))?;
+        validate_binding_name(class_name)
+            .map_err(|e| format!("workflows[{index}].className: {e}"))?;
+        let script_name = match object.get("scriptName") {
+            None | Some(serde_json::Value::Null) => None,
+            Some(serde_json::Value::String(value)) => Some(value.clone()),
+            _ => return Err(format!("workflows[{index}].scriptName must be a string")),
+        };
+        if let Some(script) = &script_name {
+            if !valid_plane_worker_name(script) {
+                return Err(format!(
+                    "workflows[{index}].scriptName is not a valid control-plane worker name"
+                ));
+            }
+        }
+        let limits_steps = match object.get("limitsSteps") {
+            None | Some(serde_json::Value::Null) => None,
+            Some(value) => {
+                let steps = value
+                    .as_u64()
+                    .ok_or_else(|| format!("workflows[{index}].limitsSteps must be an integer"))?;
+                if !(1..=100_000).contains(&steps) {
+                    return Err(format!(
+                        "workflows[{index}].limitsSteps must be within 1..=100000"
+                    ));
+                }
+                Some(u32::try_from(steps).expect("bounded by validation"))
+            }
+        };
+        if !names.insert(name.to_string()) {
+            return Err(format!("workflow name '{name}' is declared more than once"));
+        }
+        if !bindings.insert(binding.to_string()) {
+            return Err(format!(
+                "workflow binding '{binding}' is declared more than once"
+            ));
+        }
+        out.push(PlaneWorkflowDeclaration {
+            name: name.to_string(),
+            binding: binding.to_string(),
+            class_name: class_name.to_string(),
+            script_name,
+            limits_steps,
+        });
     }
+    Ok(out)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlaneDoClassDeclaration {
+    pub class_name: String,
+    pub enable_sql: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlaneDoTranslation {
+    pub bindings: Vec<serde_json::Value>,
+    pub classes: Vec<PlaneDoClassDeclaration>,
+}
+
+fn plane_do_class_name(value: &str, label: &str) -> Result<(), String> {
+    validate_binding_name(value).map_err(|_| format!("{label} must be a valid JS identifier"))
+}
+
+fn plane_do_string_list(
+    object: &serde_json::Map<String, serde_json::Value>,
+    key: &str,
+    label: &str,
+) -> Result<Vec<String>, String> {
+    match object.get(key) {
+        None | Some(serde_json::Value::Null) => Ok(Vec::new()),
+        Some(serde_json::Value::Array(rows)) => {
+            rows.iter()
+                .enumerate()
+                .map(|(index, value)| {
+                    value.as_str().map(str::to_string).ok_or_else(|| {
+                        format!("{label}.{key}[{index}] must be a class-name string")
+                    })
+                })
+                .collect()
+        }
+        _ => Err(format!("{label}.{key} must be an array")),
+    }
+}
+
+fn parse_plane_do_migrations(
+    value: Option<&serde_json::Value>,
+) -> Result<Vec<PlaneDoClassDeclaration>, String> {
+    let Some(value) = value else {
+        return Ok(Vec::new());
+    };
+    if value.is_null() {
+        return Ok(Vec::new());
+    }
+    let entries = value
+        .as_array()
+        .ok_or("durableObjectMigrations must be an array")?;
+    if entries.len() > 64 {
+        return Err(
+            "control-plane deploy accepts at most 64 durable-object migration entries".into(),
+        );
+    }
+    let mut declared = BTreeMap::<String, bool>::new();
+    for (index, entry) in entries.iter().enumerate() {
+        let label = format!("durableObjectMigrations[{index}]");
+        let object = entry
+            .as_object()
+            .ok_or_else(|| format!("{label} must be an object"))?;
+        for key in object.keys() {
+            if !matches!(
+                key.as_str(),
+                "tag" | "newClasses" | "newSqliteClasses" | "renamedClasses" | "deletedClasses"
+            ) {
+                return Err(format!("{label} has unknown field '{key}'"));
+            }
+        }
+        if let Some(tag) = object.get("tag") {
+            if !tag.is_null() && !tag.is_string() {
+                return Err(format!("{label}.tag must be a string"));
+            }
+        }
+        for key in ["renamedClasses", "deletedClasses"] {
+            let rows = match object.get(key) {
+                None | Some(serde_json::Value::Null) => Vec::new(),
+                Some(serde_json::Value::Array(rows)) => rows.clone(),
+                _ => return Err(format!("{label}.{key} must be an array")),
+            };
+            if !rows.is_empty() {
+                return Err(format!(
+                    "control-plane deploy supports additive durable-object migrations only; {label}.{key} requires explicit lifecycle ordering and is refused"
+                ));
+            }
+        }
+        for (key, enable_sql) in [("newClasses", false), ("newSqliteClasses", true)] {
+            for class_name in plane_do_string_list(object, key, &label)? {
+                plane_do_class_name(&class_name, &format!("{label}.{key} entry"))?;
+                if declared.insert(class_name.clone(), enable_sql).is_some() {
+                    return Err(format!(
+                        "durable object class '{class_name}' is declared more than once"
+                    ));
+                }
+            }
+        }
+    }
+    if declared.len() > 64 {
+        return Err(
+            "control-plane deploy accepts at most 64 durable-object classes per worker".into(),
+        );
+    }
+    Ok(declared
+        .into_iter()
+        .map(|(class_name, enable_sql)| PlaneDoClassDeclaration {
+            class_name,
+            enable_sql,
+        })
+        .collect())
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PlaneDoBindingInput {
+    name: String,
+    class_name: String,
+    script_name: Option<String>,
+}
+
+fn parse_plane_do_bindings(
+    value: Option<&serde_json::Value>,
+) -> Result<Vec<PlaneDoBindingInput>, String> {
+    let Some(value) = value else {
+        return Ok(Vec::new());
+    };
+    if value.is_null() {
+        return Ok(Vec::new());
+    }
+    let entries = value
+        .as_array()
+        .ok_or("durableObjectBindings must be an array")?;
+    if entries.len() > 64 {
+        return Err("control-plane deploy accepts at most 64 durable-object bindings".into());
+    }
+    let mut out = Vec::with_capacity(entries.len());
+    let mut names = std::collections::BTreeSet::new();
+    for (index, entry) in entries.iter().enumerate() {
+        let label = format!("durableObjectBindings[{index}]");
+        let object = entry
+            .as_object()
+            .ok_or_else(|| format!("{label} must be an object"))?;
+        for key in object.keys() {
+            if !matches!(key.as_str(), "name" | "className" | "scriptName") {
+                return Err(format!("{label} has unknown field '{key}'"));
+            }
+        }
+        let name = object
+            .get("name")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| format!("{label}.name must be a binding-name string"))?;
+        validate_binding_name(name).map_err(|e| format!("{label}.name: {e}"))?;
+        let class_name = object
+            .get("className")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| format!("{label}.className must be a class-name string"))?;
+        plane_do_class_name(class_name, &format!("{label}.className"))?;
+        let script_name = match object.get("scriptName") {
+            None | Some(serde_json::Value::Null) => None,
+            Some(serde_json::Value::String(value)) => Some(value.clone()),
+            _ => return Err(format!("{label}.scriptName must be a worker-name string")),
+        };
+        if let Some(script) = &script_name {
+            if !valid_plane_worker_name(script) {
+                return Err(format!(
+                    "{label}.scriptName is not a valid control-plane worker name"
+                ));
+            }
+        }
+        if !names.insert(name.to_string()) {
+            return Err(format!(
+                "durable object binding '{name}' is declared more than once"
+            ));
+        }
+        out.push(PlaneDoBindingInput {
+            name: name.to_string(),
+            class_name: class_name.to_string(),
+            script_name,
+        });
+    }
+    Ok(out)
+}
+
+/// Validate Durable Object config without touching plane state. This is the
+/// state-independent half of `translate_plane_durable_objects`: exact shapes,
+/// additive-migration-only lifecycle ordering, class/binding uniqueness and
+/// count bounds. Class existence and storage-mode reconciliation remain
+/// trusted control-plane resolution steps.
+pub fn validate_plane_durable_object_config(
+    bindings_value: Option<&serde_json::Value>,
+    migrations_value: Option<&serde_json::Value>,
+) -> Result<(), String> {
+    parse_plane_do_migrations(migrations_value)?;
+    parse_plane_do_bindings(bindings_value)?;
     Ok(())
 }
 
-/// Top-level normalized config the current control-plane deploy path cannot
-/// translate. Kept as one helper so direct deploys and artifact builds make
-/// the same honest boundary instead of drifting apart.
-pub fn reject_untranslated_plane_meta(meta: &serde_json::Value) -> Result<(), String> {
-    for (field, label) in [
-        ("hostnames", "custom hostnames"),
-        ("durableObjectBindings", "durable object bindings"),
-        ("durableObjectMigrations", "durable object migrations"),
-        ("workflows", "workflows"),
-    ] {
-        if meta.get(field).is_some_and(non_empty_config) {
+fn parse_plane_do_class_rows(
+    value: &serde_json::Value,
+    label: &str,
+) -> Result<BTreeMap<String, bool>, String> {
+    let rows = value
+        .get("classes")
+        .and_then(|v| v.as_array())
+        .ok_or_else(|| format!("plane {label} response has no classes list"))?;
+    let mut out = BTreeMap::new();
+    for row in rows {
+        let class_name = row
+            .get("className")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| format!("plane {label} class row has no className"))?;
+        plane_do_class_name(class_name, &format!("plane {label} className"))?;
+        let enable_sql = row
+            .get("enableSql")
+            .and_then(|v| v.as_bool())
+            .ok_or_else(|| format!("plane {label} class row has invalid enableSql"))?;
+        if out.insert(class_name.to_string(), enable_sql).is_some() {
             return Err(format!(
-                "control-plane deploy does not translate {label} yet; refusing to drop them silently"
+                "plane {label} response repeats class '{class_name}'"
             ));
         }
     }
-    reject_untranslated_plane_bindings(meta.get("bindings").unwrap_or(&serde_json::Value::Null))
+    Ok(out)
+}
+
+/// Translate additive Durable Object config for control-plane deploy. The
+/// plane owns the authoritative class rows; this function validates the whole
+/// input before mutation, preflights existing storage modes, and emits the
+/// version bindings plus additive declarations carried by deploy-source.
+/// Rename/delete/transfer migrations remain explicit lifecycle operations and
+/// are refused here rather than silently dropped or partially replayed.
+pub async fn translate_plane_durable_objects(
+    client: &PlaneClient,
+    cell: &str,
+    team: &str,
+    worker: &str,
+    bindings_value: Option<&serde_json::Value>,
+    migrations_value: Option<&serde_json::Value>,
+) -> Result<PlaneDoTranslation, String> {
+    let declarations = parse_plane_do_migrations(migrations_value)?;
+    let inputs = parse_plane_do_bindings(bindings_value)?;
+    if declarations.is_empty() && inputs.is_empty() {
+        return Ok(PlaneDoTranslation {
+            bindings: Vec::new(),
+            classes: Vec::new(),
+        });
+    }
+
+    let worker_segment = id_segment(worker)?;
+    let own_path = format!(
+        "/api/v1/cells/{cell}/teams/{team}/workers/{worker_segment}/durable-object-classes"
+    );
+    let own_classes = match client.get(&own_path).await {
+        Ok(value) => parse_plane_do_class_rows(&value, "durable-object-classes")?,
+        Err(err) if err.contains("HTTP 404") => BTreeMap::new(),
+        Err(err) => return Err(err),
+    };
+    for declaration in &declarations {
+        if let Some(existing) = own_classes.get(&declaration.class_name) {
+            if *existing != declaration.enable_sql {
+                return Err(format!(
+                    "durable object class '{}' already exists with enableSql={existing}; deploy will not mutate its storage mode",
+                    declaration.class_name
+                ));
+            }
+        }
+    }
+    let mut available_own = own_classes
+        .keys()
+        .cloned()
+        .collect::<std::collections::BTreeSet<_>>();
+    for declaration in &declarations {
+        available_own.insert(declaration.class_name.clone());
+    }
+    if available_own.len() > 64 {
+        return Err(
+            "control-plane deploy would exceed 64 durable-object classes per worker".into(),
+        );
+    }
+
+    let mut external_targets = inputs
+        .iter()
+        .filter_map(|input| input.script_name.as_deref())
+        .filter(|target| *target != worker)
+        .collect::<std::collections::BTreeSet<_>>();
+    let mut external_classes = BTreeMap::<String, BTreeMap<String, bool>>::new();
+    for target in std::mem::take(&mut external_targets) {
+        let target_segment = id_segment(target)?;
+        let worker_path = format!("/api/v1/cells/{cell}/teams/{team}/workers/{target_segment}");
+        let detail = client.get(&worker_path).await.map_err(|err| {
+            if err.contains("HTTP 404") {
+                format!("durable object scriptName worker '{target}' not found")
+            } else {
+                err
+            }
+        })?;
+        let active = detail.get("worker").is_some_and(|worker| {
+            worker.get("status").and_then(|v| v.as_str()) == Some("ACTIVE")
+                && worker
+                    .get("activeVersionId")
+                    .and_then(|v| v.as_str())
+                    .is_some()
+        });
+        if !active {
+            return Err(format!(
+                "durable object scriptName worker '{target}' must be an ACTIVE control-plane worker with an active version"
+            ));
+        }
+        let path = format!(
+            "/api/v1/cells/{cell}/teams/{team}/workers/{target_segment}/durable-object-classes"
+        );
+        let value = client.get(&path).await?;
+        external_classes.insert(
+            target.to_string(),
+            parse_plane_do_class_rows(&value, "target durable-object-classes")?,
+        );
+    }
+
+    let mut bindings = Vec::with_capacity(inputs.len());
+    for input in inputs {
+        let target = input.script_name.as_deref().unwrap_or(worker);
+        let declared = if target == worker {
+            available_own.contains(&input.class_name)
+        } else {
+            external_classes
+                .get(target)
+                .is_some_and(|rows| rows.contains_key(&input.class_name))
+        };
+        if !declared {
+            if target == worker {
+                return Err(format!(
+                    "durable object binding '{}' class '{}' is not declared by migrations or the existing plane worker",
+                    input.name, input.class_name
+                ));
+            }
+            return Err(format!(
+                "durable object binding '{}' class '{}' is not declared by scriptName worker '{}'",
+                input.name, input.class_name, target
+            ));
+        }
+        bindings.push(serde_json::json!({
+            "name": input.name,
+            "type": "DO",
+            "resourceId": format!("{team}:{target}:{}", input.class_name),
+            "permissionRead": true,
+            "permissionWrite": true,
+        }));
+    }
+    Ok(PlaneDoTranslation {
+        bindings,
+        classes: declarations,
+    })
+}
+
+/// Upsert workflow declarations through the plane's worker-scoped resource
+/// API. Deploy deliberately never deletes rows absent from the config:
+/// workflows own instance state, so removal is an explicit operator action.
+pub async fn upsert_plane_workflows(
+    client: &PlaneClient,
+    cell: &str,
+    team: &str,
+    worker: &str,
+    declarations: &[PlaneWorkflowDeclaration],
+) -> Result<usize, String> {
+    let worker_segment = id_segment(worker)?;
+    let base = format!("/api/v1/cells/{cell}/teams/{team}/workers/{worker_segment}/workflows");
+    for declaration in declarations {
+        let mut body = serde_json::json!({
+            "name": declaration.name,
+            "className": declaration.class_name,
+            "binding": declaration.binding,
+        });
+        if let Some(steps) = declaration.limits_steps {
+            body["limitsSteps"] = serde_json::json!(steps);
+        }
+        if let Some(script) = &declaration.script_name {
+            if script != worker {
+                body["scriptName"] = serde_json::json!(script);
+            }
+        }
+        client.post(&base, body).await?;
+    }
+    Ok(declarations.len())
+}
+
+fn valid_plane_secrets_store_identifier(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 100
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-'))
+}
+
+/// Validate one Secrets Store target and derive its plane resource ref.
+pub fn plane_secrets_store_target(store_id: &str, secret_name: &str) -> Result<String, String> {
+    if !valid_plane_secrets_store_identifier(store_id) {
+        return Err("Secrets Store storeId must match [A-Za-z0-9_.-]{1,100}".into());
+    }
+    if !valid_plane_secrets_store_identifier(secret_name) {
+        return Err("Secrets Store secretName must match [A-Za-z0-9_.-]{1,100}".into());
+    }
+    let secret_ref = format!("secrets-store:{store_id}:{secret_name}");
+    if secret_ref.len() > 256 {
+        return Err("Secrets Store secretRef exceeds 256 characters".into());
+    }
+    Ok(secret_ref)
+}
+
+/// Plane Flagship app ids are stricter than standalone's generic identifier
+/// rule because they render into wrapped-binding names plane-side.
+pub fn valid_plane_flagship_app_id(app_id: &str) -> bool {
+    !app_id.is_empty()
+        && app_id.len() <= 128
+        && app_id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b':' | b'-'))
+}
+
+/// Extract normalized `[bindings].flagship` entries (`binding -> appId`) and
+/// validate the plane app-id charset without touching network state.
+pub fn plane_flagship_binding_apps(
+    bindings: &serde_json::Value,
+) -> Result<std::collections::BTreeMap<String, String>, String> {
+    let mut out = std::collections::BTreeMap::new();
+    match bindings.get("flagship") {
+        None | Some(serde_json::Value::Null) => {}
+        Some(serde_json::Value::Object(map)) => {
+            for (name, value) in map {
+                let app_id = value.as_str().ok_or_else(|| {
+                    format!("[bindings].flagship.{name} must be an app-id string")
+                })?;
+                if !valid_plane_flagship_app_id(app_id) {
+                    return Err(format!(
+                        "flagship binding {name} appId must match [A-Za-z0-9_.:-]{{1,128}}"
+                    ));
+                }
+                out.insert(name.clone(), app_id.to_string());
+            }
+        }
+        _ => return Err("[bindings].flagship must be a binding-to-app-id object".into()),
+    }
+    Ok(out)
+}
+
+/// Return the bound Flagship apps that are neither declared by the deploying
+/// project's `flagship.json` nor already present in the plane app store.
+pub async fn missing_plane_flagship_apps(
+    client: &PlaneClient,
+    cell: &str,
+    team: &str,
+    required: &std::collections::BTreeSet<String>,
+    local: &std::collections::BTreeSet<String>,
+) -> Result<Vec<String>, String> {
+    let unresolved: std::collections::BTreeSet<String> = required
+        .iter()
+        .filter(|id| !local.contains(*id))
+        .cloned()
+        .collect();
+    if unresolved.is_empty() {
+        return Ok(Vec::new());
+    }
+    let response = client
+        .get(&format!("/api/v1/cells/{cell}/teams/{team}/flagship/apps"))
+        .await?;
+    let apps = response
+        .get("apps")
+        .and_then(|v| v.as_array())
+        .ok_or("plane flagship app list response has an invalid shape")?;
+    let mut existing = std::collections::BTreeSet::new();
+    for app in apps {
+        let app_id = app
+            .get("appId")
+            .and_then(|v| v.as_str())
+            .ok_or("plane flagship app list response has an invalid appId")?;
+        existing.insert(app_id.to_string());
+    }
+    Ok(unresolved
+        .into_iter()
+        .filter(|id| !existing.contains(id))
+        .collect())
+}
+
+/// Upsert the explicitly file-provided Flagship apps. This mirrors the
+/// standalone per-app merge semantics: named apps are overwritten, unnamed
+/// apps are left untouched, and deploy never deletes store rows.
+pub async fn upsert_plane_flagship_apps(
+    client: &PlaneClient,
+    cell: &str,
+    team: &str,
+    apps: &[snapshot_protocol::compute_desired::FlagshipAppDesired],
+) -> Result<usize, String> {
+    for app in apps {
+        if !valid_plane_flagship_app_id(&app.app_id) {
+            return Err(format!(
+                "flagship app '{}' does not match the plane app-id charset",
+                app.app_id
+            ));
+        }
+        let config: serde_json::Value = serde_json::from_str(&app.config).map_err(|_| {
+            format!(
+                "flagship app '{}' has invalid serialized config",
+                app.app_id
+            )
+        })?;
+        let segment = id_segment(&app.app_id)?;
+        client
+            .put(
+                &format!("/api/v1/cells/{cell}/teams/{team}/flagship/apps/{segment}"),
+                serde_json::json!({ "config": config }),
+            )
+            .await?;
+    }
+    Ok(apps.len())
 }
 
 /// Translate the user-facing resource names in `[bindings]` into the
@@ -1037,6 +1775,21 @@ pub async fn translate_plane_bindings(
     let d1_cfg = object_entries(bindings.get("d1"));
     let queue_cfg = object_entries(bindings.get("queue"));
     let service_cfg = object_entries(bindings.get("service"));
+    let secrets_store_cfg = match bindings.get("secretsStore") {
+        None | Some(serde_json::Value::Null) => Vec::new(),
+        Some(serde_json::Value::Object(map)) => {
+            map.iter().map(|(k, v)| (k.as_str(), v)).collect::<Vec<_>>()
+        }
+        _ => return Err("[bindings].secretsStore must be a binding-to-config object".into()),
+    };
+    let vectorize_cfg = match bindings.get("vectorize") {
+        None | Some(serde_json::Value::Null) => Vec::new(),
+        Some(serde_json::Value::Object(map)) => {
+            map.iter().map(|(k, v)| (k.as_str(), v)).collect::<Vec<_>>()
+        }
+        _ => return Err("[bindings].vectorize must be a binding-to-config object".into()),
+    };
+    let flagship_cfg = plane_flagship_binding_apps(bindings)?;
     let send_email_cfg = match bindings.get("sendEmail") {
         None | Some(serde_json::Value::Null) => Vec::new(),
         Some(serde_json::Value::Object(map)) => {
@@ -1058,7 +1811,34 @@ pub async fn translate_plane_bindings(
         }
         _ => return Err("[bindings].analyticsEngine must be a binding-to-dataset object".into()),
     };
-    reject_untranslated_plane_bindings(bindings)?;
+    let assets_cfg = match bindings.get("assets") {
+        None | Some(serde_json::Value::Null) => Vec::new(),
+        Some(serde_json::Value::Object(map)) => {
+            map.iter().map(|(k, v)| (k.as_str(), v)).collect::<Vec<_>>()
+        }
+        _ => return Err("[bindings].assets must be a binding-to-manifest-digest object".into()),
+    };
+    let k2_cfg = match bindings.get("k2") {
+        None | Some(serde_json::Value::Null) => Vec::new(),
+        Some(serde_json::Value::Object(map)) => {
+            map.iter().map(|(k, v)| (k.as_str(), v)).collect::<Vec<_>>()
+        }
+        _ => return Err("[bindings].k2 must be a binding-to-stream-name object".into()),
+    };
+    let hyperdrive_cfg = match bindings.get("hyperdrive") {
+        None | Some(serde_json::Value::Null) => Vec::new(),
+        Some(serde_json::Value::Object(map)) => {
+            map.iter().map(|(k, v)| (k.as_str(), v)).collect::<Vec<_>>()
+        }
+        _ => return Err("[bindings].hyperdrive must be a binding-to-resource object".into()),
+    };
+    let pg_cfg = match bindings.get("pg") {
+        None | Some(serde_json::Value::Null) => Vec::new(),
+        Some(serde_json::Value::Object(map)) => {
+            map.iter().map(|(k, v)| (k.as_str(), v)).collect::<Vec<_>>()
+        }
+        _ => return Err("[bindings].pg must be a binding-to-resource object".into()),
+    };
 
     let kv_list = if kv_cfg.is_empty() {
         None
@@ -1093,6 +1873,53 @@ pub async fn translate_plane_bindings(
         Some(
             client
                 .get(&format!("/api/v1/cells/{cell}/queues?teamId={team}"))
+                .await?,
+        )
+    };
+    let secrets_store_list = if secrets_store_cfg.is_empty() {
+        None
+    } else {
+        Some(
+            client
+                .get(&format!("/api/v1/cells/{cell}/teams/{team}/secrets-store"))
+                .await?,
+        )
+    };
+    let vectorize_list = if vectorize_cfg.is_empty() {
+        None
+    } else {
+        Some(
+            client
+                .get(&format!(
+                    "/api/v1/cells/{cell}/vectorize/indexes?teamId={team}"
+                ))
+                .await?,
+        )
+    };
+    let k2_list = if k2_cfg.is_empty() {
+        None
+    } else {
+        Some(
+            client
+                .get(&format!("/api/v1/cells/{cell}/k2/streams?teamId={team}"))
+                .await?,
+        )
+    };
+    let hyperdrive_list = if hyperdrive_cfg.is_empty() {
+        None
+    } else {
+        Some(
+            client
+                .get(&format!("/api/v1/cells/{cell}/hyperdrive?teamId={team}"))
+                .await?,
+        )
+    };
+    let pg_list = if pg_cfg.is_empty() {
+        None
+    } else {
+        Some(
+            client
+                .get(&format!("/api/v1/cells/{cell}/pg?teamId={team}"))
                 .await?,
         )
     };
@@ -1249,22 +2076,327 @@ pub async fn translate_plane_bindings(
         }
         push(binding)?;
     }
+    for (name, config) in secrets_store_cfg {
+        let object = config
+            .as_object()
+            .ok_or_else(|| format!("[bindings].secretsStore.{name} must be a config object"))?;
+        for key in object.keys() {
+            if !matches!(key.as_str(), "storeId" | "secretName") {
+                return Err(format!(
+                    "secrets-store binding {name} has unknown field '{key}'"
+                ));
+            }
+        }
+        let store_id = match object.get("storeId") {
+            None | Some(serde_json::Value::Null) => "default",
+            Some(serde_json::Value::String(value)) => value.as_str(),
+            _ => {
+                return Err(format!(
+                    "secrets-store binding {name}.storeId must be a string"
+                ))
+            }
+        };
+        let secret_name = object
+            .get("secretName")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| format!("secrets-store binding {name}.secretName must be a string"))?;
+        let secret_ref = plane_secrets_store_target(store_id, secret_name)
+            .map_err(|e| format!("secrets-store binding {name}: {e}"))?;
+        let list = secrets_store_list
+            .as_ref()
+            .expect("secrets-store list loaded when bindings exist");
+        let rows = list
+            .get("secrets")
+            .and_then(|v| v.as_array())
+            .ok_or("plane response has no secrets list")?;
+        let exists = rows.iter().any(|row| {
+            (row.get("store_id")
+                .or_else(|| row.get("storeId"))
+                .and_then(|v| v.as_str())
+                == Some(store_id))
+                && (row
+                    .get("secret_name")
+                    .or_else(|| row.get("secretName"))
+                    .and_then(|v| v.as_str())
+                    == Some(secret_name))
+        });
+        if !exists {
+            return Err(format!(
+                "secrets-store binding {name}: secret '{store_id}/{secret_name}' not found; create it with `of secrets-store put`"
+            ));
+        }
+        push(serde_json::json!({
+            "name": name,
+            "type": "SECRETS_STORE",
+            "resourceId": secret_ref,
+            "storeId": store_id,
+            "secretName": secret_name,
+        }))?;
+    }
+    for (name, config) in vectorize_cfg {
+        let object = config
+            .as_object()
+            .ok_or_else(|| format!("[bindings].vectorize.{name} must be a config object"))?;
+        for key in object.keys() {
+            if !matches!(key.as_str(), "index_name" | "dimensions" | "metric") {
+                return Err(format!(
+                    "vectorize binding {name} has unknown field '{key}'"
+                ));
+            }
+        }
+        let index_name = object
+            .get("index_name")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| format!("vectorize binding {name}.index_name must be a string"))?;
+        if index_name.is_empty()
+            || index_name.len() > 64
+            || !index_name
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+            || index_name.starts_with('-')
+            || index_name.ends_with('-')
+        {
+            return Err(format!(
+                "vectorize binding {name}.index_name must be 1-64 lowercase kebab-case characters"
+            ));
+        }
+        let dimensions = object
+            .get("dimensions")
+            .and_then(|v| v.as_u64())
+            .ok_or_else(|| format!("vectorize binding {name}.dimensions must be an integer"))?;
+        if !(1..=1536).contains(&dimensions) {
+            return Err(format!(
+                "vectorize binding {name}.dimensions must be within 1..=1536"
+            ));
+        }
+        let metric = object
+            .get("metric")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| format!("vectorize binding {name}.metric must be a string"))?;
+        if !matches!(metric, "cosine" | "euclidean" | "dot-product") {
+            return Err(format!(
+                "vectorize binding {name}.metric must be cosine, euclidean, or dot-product"
+            ));
+        }
+        let list = vectorize_list
+            .as_ref()
+            .expect("vectorize list loaded when vectorize bindings exist");
+        let rows = list
+            .get("indexes")
+            .and_then(|v| v.as_array())
+            .ok_or("plane response has no indexes list")?;
+        let index = rows
+            .iter()
+            .find(|row| row.get("name").and_then(|v| v.as_str()) == Some(index_name))
+            .ok_or_else(|| {
+                format!(
+                    "vectorize binding {name}: index '{index_name}' not found; create it with `of vectorize create`"
+                )
+            })?;
+        let index_id = index
+            .get("index_id")
+            .or_else(|| index.get("indexId"))
+            .and_then(|v| v.as_str())
+            .ok_or("plane vectorize index row has no index_id")?;
+        let existing_dimensions = index
+            .get("dimensions")
+            .and_then(|v| v.as_u64())
+            .ok_or("plane vectorize index row has invalid dimensions")?;
+        let existing_metric = index
+            .get("metric")
+            .and_then(|v| v.as_str())
+            .ok_or("plane vectorize index row has invalid metric")?;
+        if existing_dimensions != dimensions || existing_metric != metric {
+            return Err(format!(
+                "vectorize binding {name}: index '{index_name}' has immutable dimensions/metric that do not match the config"
+            ));
+        }
+        push(serde_json::json!({
+            "name": name,
+            "type": "VECTORIZE",
+            "resourceId": index_id,
+            "indexName": index_name,
+            "dimensions": dimensions,
+            "metric": metric,
+        }))?;
+    }
+    for (name, target) in k2_cfg {
+        let stream_name = target
+            .as_str()
+            .ok_or("[bindings].k2 values must be stream names")?;
+        if !valid_plane_k2_stream_name(stream_name) {
+            return Err(format!(
+                "k2 binding {name}: stream '{stream_name}' must match [A-Za-z0-9_-]{{1,256}}"
+            ));
+        }
+        let list = k2_list
+            .as_ref()
+            .expect("k2 list loaded when k2 bindings exist");
+        let rows = list
+            .get("streams")
+            .and_then(|v| v.as_array())
+            .ok_or("plane response has no streams list")?;
+        let matches: Vec<&serde_json::Value> = rows
+            .iter()
+            .filter(|row| row.get("name").and_then(|v| v.as_str()) == Some(stream_name))
+            .collect();
+        let stream = match matches.as_slice() {
+            [one] => *one,
+            [] => {
+                return Err(format!(
+                    "k2 binding {name}: stream '{stream_name}' not found; create it with `of k2 create`"
+                ));
+            }
+            _ => {
+                return Err(format!(
+                    "k2 binding {name}: stream name '{stream_name}' is ambiguous"
+                ));
+            }
+        };
+        let id = stream
+            .get("stream_id")
+            .or_else(|| stream.get("streamId"))
+            .and_then(|v| v.as_str())
+            .ok_or("plane k2 stream row has no stream_id")?;
+        let segment = id_segment(id)?;
+        let binding_info = client
+            .get(&format!(
+                "/api/v1/cells/{cell}/k2/streams/{segment}/binding"
+            ))
+            .await?;
+        let resource_id = binding_info
+            .get("binding")
+            .and_then(|v| v.get("resourceId"))
+            .and_then(|v| v.as_str())
+            .ok_or("plane k2 binding response has no binding.resourceId")?;
+        if resource_id != id {
+            return Err(
+                "plane k2 binding response resourceId does not match the resolved stream".into(),
+            );
+        }
+        push(serde_json::json!({
+            "name": name,
+            "type": "K2",
+            "resourceId": resource_id,
+            "permissionRead": true,
+            "permissionWrite": true,
+        }))?;
+    }
+    for (name, target) in hyperdrive_cfg {
+        let wanted = target
+            .as_str()
+            .ok_or("[bindings].hyperdrive values must be hyperdrive names or ids")?;
+        let list = hyperdrive_list
+            .as_ref()
+            .expect("hyperdrive list loaded when hyperdrive bindings exist");
+        let id = resolve_named_resource(list, "hyperdrives", "hyperdrive_id", "name", wanted)
+            .map_err(|e| {
+                format!("hyperdrive binding {name}: {e}; create it with `of hyperdrive create`")
+            })?;
+        let segment = id_segment(&id)?;
+        let binding_info = client
+            .get(&format!(
+                "/api/v1/cells/{cell}/hyperdrive/{segment}/binding"
+            ))
+            .await?;
+        if binding_info
+            .get("credentialConfigured")
+            .and_then(|v| v.as_bool())
+            != Some(true)
+        {
+            return Err(format!(
+                "hyperdrive binding {name}: resource '{wanted}' has no credential; set it with `of hyperdrive credential` before deploying"
+            ));
+        }
+        let resource_id = binding_info
+            .get("binding")
+            .and_then(|v| v.get("resourceId"))
+            .and_then(|v| v.as_str())
+            .ok_or("plane hyperdrive binding response has no binding.resourceId")?;
+        let expected = format!("vrtdb:{id}");
+        if resource_id != expected {
+            return Err(format!(
+                "plane hyperdrive binding response resourceId does not match the resolved resource"
+            ));
+        }
+        push(serde_json::json!({
+            "name": name,
+            "type": "HYPERDRIVE",
+            "resourceId": resource_id,
+            "permissionRead": true,
+            "permissionWrite": true,
+        }))?;
+    }
+    for (name, target) in pg_cfg {
+        let wanted = target
+            .as_str()
+            .ok_or("[bindings].pg values must be PG tenant names or ids")?;
+        let list = pg_list
+            .as_ref()
+            .expect("pg list loaded when pg bindings exist");
+        let id = resolve_named_resource(list, "pgTenants", "pg_id", "name", wanted)
+            .map_err(|e| format!("PG binding {name}: {e}; create it with `of pg create`"))?;
+        let segment = id_segment(&id)?;
+        let binding_info = client
+            .get(&format!("/api/v1/cells/{cell}/pg/{segment}/binding"))
+            .await?;
+        if binding_info
+            .get("credentialConfigured")
+            .and_then(|v| v.as_bool())
+            != Some(true)
+        {
+            return Err(format!(
+                "PG binding {name}: tenant '{wanted}' has no credential; set it with `of pg credential` before deploying"
+            ));
+        }
+        let resource_id = binding_info
+            .get("binding")
+            .and_then(|v| v.get("resourceId"))
+            .and_then(|v| v.as_str())
+            .ok_or("plane PG binding response has no binding.resourceId")?;
+        let expected = format!("vrtpg:{id}");
+        if resource_id != expected {
+            return Err(
+                "plane PG binding response resourceId does not match the resolved tenant".into(),
+            );
+        }
+        push(serde_json::json!({
+            "name": name,
+            "type": "PG",
+            "resourceId": resource_id,
+            "permissionRead": true,
+            "permissionWrite": true,
+        }))?;
+    }
+    for (name, app_id) in flagship_cfg {
+        push(serde_json::json!({
+            "name": name,
+            "type": "FLAGSHIP",
+            "resourceId": app_id,
+        }))?;
+    }
     for (name, config) in send_email_cfg {
-        let object = config.as_object().ok_or_else(|| {
-            format!("[bindings].sendEmail.{name} must be a config object")
-        })?;
+        let object = config
+            .as_object()
+            .ok_or_else(|| format!("[bindings].sendEmail.{name} must be a config object"))?;
         for key in object.keys() {
             if !matches!(
                 key.as_str(),
                 "destinationAddress" | "allowedDestinationAddresses" | "allowedSenderAddresses"
             ) {
-                return Err(format!("send-email binding {name} has unknown field '{key}'"));
+                return Err(format!(
+                    "send-email binding {name} has unknown field '{key}'"
+                ));
             }
         }
         let destination = match object.get("destinationAddress") {
             None | Some(serde_json::Value::Null) => None,
             Some(serde_json::Value::String(value)) => Some(value.clone()),
-            _ => return Err(format!("send-email binding {name}.destinationAddress must be a string")),
+            _ => {
+                return Err(format!(
+                    "send-email binding {name}.destinationAddress must be a string"
+                ))
+            }
         };
         let list = |key: &str| -> Result<Vec<String>, String> {
             match object.get(key) {
@@ -1272,10 +2404,9 @@ pub async fn translate_plane_bindings(
                 Some(serde_json::Value::Array(values)) => values
                     .iter()
                     .map(|value| {
-                        value
-                            .as_str()
-                            .map(str::to_owned)
-                            .ok_or_else(|| format!("send-email binding {name}.{key} entries must be strings"))
+                        value.as_str().map(str::to_owned).ok_or_else(|| {
+                            format!("send-email binding {name}.{key} entries must be strings")
+                        })
                     })
                     .collect(),
                 _ => Err(format!("send-email binding {name}.{key} must be an array")),
@@ -1294,7 +2425,9 @@ pub async fn translate_plane_bindings(
             .chain(allowed_senders.iter())
         {
             if !valid_email(address) {
-                return Err(format!("send-email binding {name} has an invalid email address"));
+                return Err(format!(
+                    "send-email binding {name} has an invalid email address"
+                ));
             }
         }
         let mut out = serde_json::json!({
@@ -1314,12 +2447,14 @@ pub async fn translate_plane_bindings(
         push(out)?;
     }
     for (name, config) in ratelimit_cfg {
-        let object = config.as_object().ok_or_else(|| {
-            format!("[bindings].ratelimit.{name} must be a config object")
-        })?;
+        let object = config
+            .as_object()
+            .ok_or_else(|| format!("[bindings].ratelimit.{name} must be a config object"))?;
         for key in object.keys() {
             if !matches!(key.as_str(), "namespaceId" | "limit" | "period") {
-                return Err(format!("rate-limit binding {name} has unknown field '{key}'"));
+                return Err(format!(
+                    "rate-limit binding {name} has unknown field '{key}'"
+                ));
             }
         }
         let namespace_id = object
@@ -1376,6 +2511,27 @@ pub async fn translate_plane_bindings(
             "resourceId": dataset,
         }))?;
     }
+    for (name, digest) in assets_cfg {
+        let digest = digest.as_str().ok_or_else(|| {
+            format!("[bindings].assets.{name} must be a lowercase hex sha256 manifest digest")
+        })?;
+        if digest.len() != 64
+            || !digest
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        {
+            return Err(format!(
+                "asset binding {name} manifest digest must be 64 lowercase hex characters"
+            ));
+        }
+        push(serde_json::json!({
+            "name": name,
+            "type": "ASSETS",
+            "resourceId": digest,
+            "permissionRead": true,
+            "permissionWrite": false,
+        }))?;
+    }
     for (key, label, ty, resource_id) in [
         ("workerLoaders", "worker loader", "WORKER_LOADER", "loader"),
         ("unsafeEvals", "unsafe-eval", "UNSAFE_EVAL", "unsafe-eval"),
@@ -1408,6 +2564,16 @@ pub async fn translate_plane_bindings(
     }
     out.sort_by(|a, b| a["name"].as_str().cmp(&b["name"].as_str()));
     Ok(out)
+}
+
+/// Plane version tags share the JavaScript/zod `.max(128)` length
+/// semantics, which count UTF-16 code units rather than bytes or Unicode
+/// scalar values.
+pub fn validate_plane_version_tag(tag: &str) -> Result<(), String> {
+    if tag.encode_utf16().count() > 128 {
+        return Err("--tag must be at most 128 UTF-16 code units".into());
+    }
+    Ok(())
 }
 
 pub fn valid_plane_worker_name(name: &str) -> bool {
@@ -1701,6 +2867,14 @@ pub fn snake_to_camel(raw: &str) -> String {
     out
 }
 
+pub fn valid_plane_k2_stream_name(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 256
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+}
+
 /// Resolve a user-supplied resource selector that may be either the
 /// server-minted id or the display name. Ambiguous display names fail
 /// closed: deleting by a guessed duplicate would be irreversible.
@@ -1835,7 +3009,7 @@ mod tests {
         let handle = tokio::spawn(async move {
             use tokio::io::{AsyncReadExt, AsyncWriteExt};
             let mut paths = Vec::new();
-            for _ in 0..4 {
+            for _ in 0..6 {
                 let (mut socket, _) = listener.accept().await.unwrap();
                 let mut buf = Vec::new();
                 let mut chunk = [0u8; 1024];
@@ -1865,6 +3039,12 @@ mod tests {
                     r#"{"data":{"databases":[{"database_id":"bbbbbbbbbbbbbbbbbbbbbbbbbb","name":"maindb"}]}}"#
                 } else if path.starts_with("/api/v1/cells/local/queues") {
                     r#"{"data":{"queues":[{"queue_id":"cccccccccccccccccccccccccc","name":"jobs"}]}}"#
+                } else if path.starts_with(
+                    "/api/v1/cells/local/k2/streams/dddddddddddddddddddddddddddddddd/binding",
+                ) {
+                    r#"{"data":{"binding":{"type":"K2","resourceId":"dddddddddddddddddddddddddddddddd","permissionRead":true,"permissionWrite":true}}}"#
+                } else if path.starts_with("/api/v1/cells/local/k2/streams") {
+                    r#"{"data":{"streams":[{"stream_id":"dddddddddddddddddddddddddddddddd","name":"events"}]}}"#
                 } else {
                     r#"{"data":null,"error":{"code":"NOT_FOUND","message":"not found"}}"#
                 };
@@ -1894,7 +3074,8 @@ mod tests {
             "kv": {"CACHE": "cache-ns"},
             "r2": {"BUCKET": "media"},
             "d1": {"DB": "maindb"},
-            "queue": {"JOBS": {"queue": "jobs", "deliveryDelaySeconds": 5}}
+            "queue": {"JOBS": {"queue": "jobs", "deliveryDelaySeconds": 5}},
+            "k2": {"STREAM": "events"}
         });
         let out = translate_plane_bindings(&client, "local", "local", &bindings)
             .await
@@ -1906,11 +3087,14 @@ mod tests {
                 serde_json::json!({"name":"CACHE","type":"KV","resourceId":"aaaaaaaaaaaaaaaaaaaaaaaaaa"}),
                 serde_json::json!({"name":"DB","type":"D1","resourceId":"bbbbbbbbbbbbbbbbbbbbbbbbbb"}),
                 serde_json::json!({"name":"JOBS","type":"QUEUE","resourceId":"cccccccccccccccccccccccccc","deliveryDelaySeconds":5}),
+                serde_json::json!({"name":"STREAM","type":"K2","resourceId":"dddddddddddddddddddddddddddddddd","permissionRead":true,"permissionWrite":true}),
             ]
         );
         let paths = server.await.unwrap();
-        assert_eq!(paths.len(), 4);
-        assert!(paths.iter().all(|p| p.contains("teamId=local")));
+        assert_eq!(paths.len(), 6);
+        assert!(paths[..4].iter().all(|p| p.contains("teamId=local")));
+        assert!(paths[4].contains("/k2/streams?teamId=local"));
+        assert!(paths[5].contains("/k2/streams/dddddddddddddddddddddddddddddddd/binding"));
     }
 
     #[tokio::test]
@@ -1944,6 +3128,269 @@ mod tests {
                 serde_json::json!({"name":"UNSAFE","type":"UNSAFE_EVAL","resourceId":"unsafe-eval"}),
             ]
         );
+    }
+
+    #[tokio::test]
+    async fn precomputed_assets_translation_is_read_only_and_fail_closed() {
+        let profile = PlaneProfile {
+            url: "http://127.0.0.1:9".into(),
+            token: token(),
+            cell_id: None,
+            team_id: None,
+        };
+        let client = PlaneClient::new(&profile).unwrap();
+        let digest = "a".repeat(64);
+        let out = translate_plane_bindings(
+            &client,
+            "local",
+            "local",
+            &serde_json::json!({"assets": {"PRECOMPUTED": digest}}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            out,
+            vec![serde_json::json!({
+                "name":"PRECOMPUTED",
+                "type":"ASSETS",
+                "resourceId":digest,
+                "permissionRead":true,
+                "permissionWrite":false,
+            })]
+        );
+        for value in [
+            serde_json::json!({"assets": {"A": "A".repeat(64)}}),
+            serde_json::json!({"assets": {"A": "abc"}}),
+            serde_json::json!({"assets": {"A": {"digest": "a".repeat(64)}}}),
+            serde_json::json!({"assets": ["a".repeat(64)]}),
+        ] {
+            assert!(
+                translate_plane_bindings(&client, "local", "local", &value)
+                    .await
+                    .is_err(),
+                "{value}"
+            );
+        }
+    }
+
+    #[test]
+    fn hostname_plan_preserves_route_and_custom_domain_provenance() {
+        let plan = plane_hostname_plan(
+            &["native.example.com".to_string()],
+            &[
+                "route.example.com".to_string(),
+                "shared.example.com".to_string(),
+            ],
+            &[
+                "shared.example.com".to_string(),
+                "custom.example.com".to_string(),
+            ],
+        )
+        .unwrap();
+        assert_eq!(
+            plan.auto_claim,
+            vec![
+                "native.example.com",
+                "shared.example.com",
+                "custom.example.com"
+            ]
+        );
+        assert_eq!(plan.require_existing, vec!["route.example.com"]);
+        assert!(plan.desired.contains("route.example.com"));
+        for bad in [
+            "localhost",
+            "Bad.example.com",
+            "-bad.example.com",
+            "bad.example-.com",
+        ] {
+            assert!(validate_hostname_input(bad).is_err(), "{bad}");
+        }
+        assert!(validate_hostname_input(&format!("{}.com", "a".repeat(64))).is_err());
+    }
+
+    #[test]
+    fn hostname_reconcile_fails_closed_on_preclaim_and_custom_drift() {
+        let plan = plane_hostname_plan(
+            &[],
+            &["route.example.com".to_string()],
+            &["custom.example.com".to_string()],
+        )
+        .unwrap();
+        assert!(reconcile_plane_hostnames(&plan, false, &[]).is_err());
+        assert!(reconcile_plane_hostnames(&plan, true, &[]).is_err());
+        let rows = vec![
+            serde_json::json!({"hostname":"route.example.com","status":"VERIFIED","kind":"CUSTOM"}),
+            serde_json::json!({"hostname":"worker.managed.example.com","status":"VERIFIED","kind":"MANAGED"}),
+        ];
+        assert_eq!(
+            reconcile_plane_hostnames(&plan, true, &rows).unwrap(),
+            vec!["custom.example.com"]
+        );
+        let drifted = vec![
+            serde_json::json!({"hostname":"route.example.com","status":"VERIFIED","kind":"CUSTOM"}),
+            serde_json::json!({"hostname":"manual.example.com","status":"VERIFIED","kind":"CUSTOM"}),
+        ];
+        assert!(reconcile_plane_hostnames(&plan, true, &drifted).is_err());
+    }
+
+    #[test]
+    fn durable_object_additive_inputs_are_fail_closed() {
+        let migrations = serde_json::json!([
+            {"tag":"v1","newSqliteClasses":["Counter"]},
+            {"tag":"v2","newClasses":["KvCounter"]}
+        ]);
+        assert_eq!(
+            parse_plane_do_migrations(Some(&migrations)).unwrap(),
+            vec![
+                PlaneDoClassDeclaration {
+                    class_name: "Counter".into(),
+                    enable_sql: true
+                },
+                PlaneDoClassDeclaration {
+                    class_name: "KvCounter".into(),
+                    enable_sql: false
+                },
+            ]
+        );
+        for value in [
+            serde_json::json!([{"renamedClasses":[{"from":"A","to":"B"}]}]),
+            serde_json::json!([{"deletedClasses":["A"]}]),
+            serde_json::json!([{"newClasses":["A"]},{"newSqliteClasses":["A"]}]),
+            serde_json::json!([{"newClasses":["bad class"]}]),
+            serde_json::json!([{"newClasses":"A"}]),
+            serde_json::json!([{"newClasses":["A"],"extra":true}]),
+        ] {
+            assert!(parse_plane_do_migrations(Some(&value)).is_err(), "{value}");
+        }
+
+        let bindings = serde_json::json!([
+            {"name":"COUNTER","className":"Counter"},
+            {"name":"PROVIDED","className":"ProvidedDO","scriptName":"do-provider"}
+        ]);
+        let parsed = parse_plane_do_bindings(Some(&bindings)).unwrap();
+        assert_eq!(parsed.len(), 2);
+        assert_eq!(parsed[1].script_name.as_deref(), Some("do-provider"));
+        for value in [
+            serde_json::json!([{"name":"1BAD","className":"Counter"}]),
+            serde_json::json!([{"name":"COUNTER","className":"bad class"}]),
+            serde_json::json!([{"name":"COUNTER","className":"Counter","scriptName":"Bad_Worker"}]),
+            serde_json::json!([{"name":"COUNTER","className":"Counter","extra":true}]),
+            serde_json::json!([
+                {"name":"COUNTER","className":"Counter"},
+                {"name":"COUNTER","className":"Other"}
+            ]),
+        ] {
+            assert!(parse_plane_do_bindings(Some(&value)).is_err(), "{value}");
+        }
+    }
+
+    #[test]
+    fn workflow_declaration_validation_is_fail_closed() {
+        assert!(plane_workflow_declarations(None).unwrap().is_empty());
+        let valid = serde_json::json!([
+            {"name":"order-flow","binding":"WF","className":"OrderFlow","limitsSteps":10}
+        ]);
+        let parsed = plane_workflow_declarations(Some(&valid)).unwrap();
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].limits_steps, Some(10));
+        for value in [
+            serde_json::json!([{"name":"bad space","binding":"WF","className":"OrderFlow"}]),
+            serde_json::json!([{"name":"wf","binding":"1WF","className":"OrderFlow"}]),
+            serde_json::json!([{"name":"wf","binding":"WF","className":"OrderFlow","limitsSteps":0}]),
+            serde_json::json!([{"name":"wf","binding":"WF","className":"OrderFlow","extra":true}]),
+            serde_json::json!([
+                {"name":"a","binding":"WF","className":"A"},
+                {"name":"a","binding":"WF2","className":"A"}
+            ]),
+        ] {
+            assert!(
+                plane_workflow_declarations(Some(&value)).is_err(),
+                "{value}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn secrets_store_translation_validates_shape_without_io() {
+        let profile = PlaneProfile {
+            url: "http://127.0.0.1:9".into(),
+            token: token(),
+            cell_id: None,
+            team_id: None,
+        };
+        let client = PlaneClient::new(&profile).unwrap();
+        for value in [
+            serde_json::json!({"secretsStore": {"S": {"storeId":"bad/store","secretName":"x"}}}),
+            serde_json::json!({"secretsStore": {"S": {"secretName":"bad/name"}}}),
+            serde_json::json!({"secretsStore": {"S": {"storeId":"default","secretName":"x","extra":true}}}),
+            serde_json::json!({"secretsStore": {"S": "default/x"}}),
+        ] {
+            assert!(
+                translate_plane_bindings(&client, "local", "local", &value)
+                    .await
+                    .is_err(),
+                "{value}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn vectorize_translation_validates_config_shape_without_io() {
+        let profile = PlaneProfile {
+            url: "http://127.0.0.1:9".into(),
+            token: token(),
+            cell_id: None,
+            team_id: None,
+        };
+        let client = PlaneClient::new(&profile).unwrap();
+        for value in [
+            serde_json::json!({"vectorize": {"V": {"index_name":"Bad","dimensions":3,"metric":"cosine"}}}),
+            serde_json::json!({"vectorize": {"V": {"index_name":"docs","dimensions":0,"metric":"cosine"}}}),
+            serde_json::json!({"vectorize": {"V": {"index_name":"docs","dimensions":3,"metric":"l2"}}}),
+            serde_json::json!({"vectorize": {"V": {"index_name":"docs","dimensions":3,"metric":"cosine","extra":true}}}),
+        ] {
+            assert!(
+                translate_plane_bindings(&client, "local", "local", &value)
+                    .await
+                    .is_err(),
+                "{value}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn flagship_translation_validates_app_id_without_io() {
+        let profile = PlaneProfile {
+            url: "http://127.0.0.1:9".into(),
+            token: token(),
+            cell_id: None,
+            team_id: None,
+        };
+        let client = PlaneClient::new(&profile).unwrap();
+        let out = translate_plane_bindings(
+            &client,
+            "local",
+            "local",
+            &serde_json::json!({"flagship": {"FLAGS": "checkout"}}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            out,
+            vec![serde_json::json!({"name":"FLAGS","type":"FLAGSHIP","resourceId":"checkout"})]
+        );
+        for value in [
+            serde_json::json!({"flagship": {"FLAGS": "bad$app"}}),
+            serde_json::json!({"flagship": {"FLAGS": 42}}),
+            serde_json::json!({"flagship": ["checkout"]}),
+        ] {
+            assert!(
+                translate_plane_bindings(&client, "local", "local", &value)
+                    .await
+                    .is_err(),
+                "{value}"
+            );
+        }
     }
 
     #[tokio::test]
@@ -2099,11 +3546,22 @@ mod tests {
             &client,
             "local",
             "local",
-            &serde_json::json!({"k2": {"STREAM":"stream"}}),
+            &serde_json::json!({"pg": ["DB"]}),
         )
         .await
         .unwrap_err();
-        assert!(err.contains("K2 streams"));
+        assert!(err.contains("[bindings].pg must be a binding-to-resource object"));
+        for value in [
+            serde_json::json!({"k2": {"STREAM": 42}}),
+            serde_json::json!({"k2": {"STREAM": "bad/name"}}),
+        ] {
+            assert!(
+                translate_plane_bindings(&client, "local", "local", &value)
+                    .await
+                    .is_err(),
+                "{value}"
+            );
+        }
     }
 
     #[test]
@@ -2232,13 +3690,28 @@ mod tests {
         let base = assets_value(serde_json::Value::Null, true);
         let mut base_path = base.clone();
         base_path["basePath"] = serde_json::json!("/blog/");
+        let mounted = plane_assets_config(Some(&base_path)).unwrap().unwrap();
+        assert_eq!(mounted.base_path.as_deref(), Some("/blog/"));
+        base_path["basePath"] = serde_json::json!("/blog");
         assert!(plane_assets_config(Some(&base_path))
             .unwrap_err()
             .contains("basePath"));
 
         let mut root_base = base.clone();
         root_base["basePath"] = serde_json::json!("/");
-        assert!(plane_assets_config(Some(&root_base)).is_ok());
+        assert_eq!(
+            plane_assets_config(Some(&root_base))
+                .unwrap()
+                .unwrap()
+                .base_path,
+            None
+        );
+
+        let mut legacy_base = assets_value(serde_json::Value::Null, false);
+        legacy_base["basePath"] = serde_json::json!("/blog/");
+        assert!(plane_assets_config(Some(&legacy_base))
+            .unwrap_err()
+            .contains("requires assetsFirst"));
 
         assert!(
             plane_assets_config(Some(&assets_value(serde_json::json!(true), false)))
@@ -2256,6 +3729,14 @@ mod tests {
         )))
         .unwrap_err()
         .contains("rules are invalid"));
+    }
+
+    #[test]
+    fn plane_version_tag_uses_utf16_units() {
+        assert!(validate_plane_version_tag(&"x".repeat(128)).is_ok());
+        assert!(validate_plane_version_tag(&"x".repeat(129)).is_err());
+        assert!(validate_plane_version_tag(&"😀".repeat(64)).is_ok());
+        assert!(validate_plane_version_tag(&"😀".repeat(65)).is_err());
     }
 
     #[test]

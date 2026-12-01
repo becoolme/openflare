@@ -41,19 +41,22 @@ of r2 object get <key> --bucket <name> [--output <f|->] [--wait-ms <n>]
 of r2 object put <key> [body] --bucket <name> [--file <f|->] [--content-type <type>] [--metadata <json>] [--wait-ms <n>]
 of r2 object delete <key> [key...] --bucket <name> [--wait-ms <n>]
 of d1 query (<name|database-id> | --database-id <id>) [--sql <sql>|--file <f|->] [--params <json-array>]
-of d1 migrations apply (<name|database-id> | --database-id <id>) [--file <json|->] [--migration <name=path>]...
+of d1 migrations list|status|apply (<name|database-id> | --database-id <id>) [--file <json|->] [--migration <name=path>]... [--config <wrangler-file>] [--env <name>]
+of d1 migrations create <name|binding> <message> [--config <wrangler-file>] [--env <name>]
 of d1 promote (<name|database-id> | --database-id <id>) [--expected-epoch <n> --expected-lsn <n>]
              [--generation <gen-hex.sqlite>] [--writer-addr <url>] [--reason <text>]
 of d1 promotions|stats (<name|database-id> | --database-id <id>)
 of queues update <name|queue-id> --delivery-delay-seconds <n>
 of queues send <name|queue-id> [body] [--file <f|->] [--content-type text|json|bytes] [--delay-secs <n>]
 of queues stats <name|queue-id>
+of k2 list|create|get|delete [args] [--wait-ms <n>] [--profile <name>]      (control plane)
 of secret put --root <dir> <secret_ref>        (standalone; value on stdin)
 of secret rm  --root <dir> <secret_ref>
 of secret ls  --root <dir>
 of secret put [--profile <p>] --worker <name> <KEY>   (control plane; value on stdin; --name also accepted)
 of secret rm  [--profile <p>] --worker <name> <KEY>
 of secret ls  [--profile <p>] --worker <name>
+of secret bulk [--profile <p>] --worker <name> [file|-] [--format json|dotenv]
 of status  --root <dir>
 of versions --root <dir> <worker>
 of versions list --root <dir> <worker>
@@ -70,9 +73,12 @@ of do-migrate  --root <dir> --worker <name> --class <uniqueKey> --tenant <id> --
 of worker-id --root <dir> <name|workerId>      (print workerId, one line)
 of do-key    --root <dir> <name|workerId> <className>  (print class uniqueKey)
 of workflows --root <dir> <name|workerId>      (print declared workflows JSON)
+of workflows list|upsert|delete [args] [--profile <name>]            (control plane)
+of durable-objects list|transfer|rename|delete [args] [--profile <name>]  (control plane)
 of wfop --root <dir> --worker <name|id> --workflow <name> --op <create|get|action|delete|sendEvent>
          [--instance <id>] [--action <pause|resume|restart|terminate>]
          [--params <json>] [--event-type <t>] [--payload <json>] [--tenant <id>]
+of wfop [--profile <p>] --worker <name> --workflow <name> --op <create|get|action|delete|sendEvent>  (control plane)
 ```
 
 
@@ -127,9 +133,20 @@ keys in one command.
 Control-plane D1 `query`, `migrations apply`, and `promote` are asynchronous
 ops with the same bounded `--wait-ms` semantics. Query SQL comes from `--sql`,
 `--file`, or stdin and is limited to 100 KiB; `--params` is a JSON array with
-at most 100 values. Migrations accept either a JSON array file/stdin or
-repeated `--migration <name=path>` entries, at most 512 migrations; names are
-deduplicated and each SQL body is limited to 256 KiB. `promote` requires
+at most 100 values. Migrations accept either a JSON array file/stdin
+(`--file <json|->`) or repeated `--migration <name=path>` entries, at most 512
+migrations; names are deduplicated and each SQL body is limited to 256 KiB.
+Without explicit input, `migrations apply` uses the database's local
+wrangler migration config (`--config`, `--env`): `migrations_dir` defaults to
+`migrations`, `migrations_pattern` may select nested layouts, migration names
+are paths relative to `migrations_dir`, and ordering follows Cloudflare's
+numeric-prefix comparator. Already-applied migrations are
+filtered by the plane ledger; `migrations list/status` inspect applied and
+pending state. `migrations create <database-or-binding> <message>` is local
+scaffolding: it creates the configured directory when missing, chooses the
+highest matching numeric prefix plus one, writes a top-level numbered `.sql`
+file, and fails closed if a custom nested `migrations_pattern` would not pick
+that file up. `promote` requires
 `--expected-epoch` and `--expected-lsn` together when either is supplied.
 `promotions` and `stats` are direct read APIs and do not submit ops.
 
@@ -138,12 +155,22 @@ Control-plane `queues send` publishes one UTF-8 message through an async
 currently accepts text-shaped bodies even when the declared content type is
 `bytes`, so non-UTF-8 input is rejected rather than corrupted. `queues update`
 is a direct PATCH for delivery delay; `queues stats` is a direct read API.
+Control-plane `d1 delete` and `queues delete` use the same purge lifecycle as
+K2: referenced resources return 409; unreferenced resources submit an async
+kind-scoped vrt-sql `DROP` op, wait a bounded time for completion, reject new
+version references while pending, and mint a fresh random id when the name is
+re-created after completion. A wait timeout means the outcome is unknown, not
+failure; repeating the delete command is the recovery path.
+
 Control-plane deploy translates `queues.consumers` / `[[queueConsumers]]` by
 resolving queue and dead-letter queue names or ids through the plane, validating
 batch/retry/concurrency bounds before submission, and treating the deployed
 config as authoritative for the consumer set. `[version_metadata]` /
 `[bindings].versionMetadata` is also translated into the plane version record;
-the runtime object is synthesized by the control plane. `[observability]` is
+the runtime object is synthesized by the control plane. `of deploy --tag`
+carries a non-empty user tag (at most 128 UTF-16 code units) on the version;
+absent or empty tags are untagged and omitted from the wire for compatibility
+with older planes. `[observability]` is
 version-scoped and passed through with its normalized sampling gates. `[quotas]`
 (and wrangler `[limits]`) is default-filled, bounds-checked, and carried on the
 version record. `tailConsumers` and `streamingTailConsumers` resolve same-team
@@ -161,11 +188,34 @@ wrangler `assets` deploys upload verified content-addressed objects and the
 manifest before version submission, then carry the `ASSETS` binding and
 supported assets-first / run-worker-first routing on the version. The plane
 limits are stricter than standalone packing (8192 files, 8 MiB per object,
-1 MiB manifest, 512 MiB team quota). `assets.basePath` other than `/` and
-precomputed `[bindings].assets` digests are rejected rather than approximated;
-see [static assets](bindings/static-assets.md#control-plane-deploy). Binding
-families the CLI cannot translate are rejected before submission — they are
-never silently dropped.
+1 MiB manifest, 512 MiB team quota). Canonical `assets.basePath` mounts are
+carried as version-scoped `assetsBasePath`. Precomputed `[bindings].assets`
+digests are read-only references to same-team uploaded manifests; they cannot
+be combined with assets-first routing because that routing is version-scoped;
+see [static assets](bindings/static-assets.md#control-plane-deploy).
+
+Hostnames are reconciled from config rather than carried in the version body.
+Native vrt.toml `hostnames` and wrangler `{ custom_domain = true }` routes are
+claimable: deploy attaches missing rows after validating the desired set.
+Plain wrangler pattern routes only reference hostnames; unless the same name
+is also declared as claimable, they must already be attached and `VERIFIED`
+on that worker. For a new worker this means deploying once without the route,
+running `of hostnames add --worker <name> <hostname>`, and then restoring the
+route config. Platform-owned `MANAGED` hostnames (for example a default
+worker domain) are ignored for reconciliation. Every `CUSTOM` row must match
+config exactly: rows absent from config fail the deploy before any mutation
+because the plane cannot distinguish config-managed rows from manually-added
+rows. Remove them explicitly with `of hostnames rm` or declare them in
+config; deploy never deletes hostname rows itself. For a worker with no
+active version, missing claims are attached before activation so a global
+hostname conflict fails before a version is created. For an already-active
+worker, claims are attached only after the new version activates so a failed
+deploy cannot expose the old version at a new hostname; if that later attach
+fails, the version may already be active and the operator must fix the
+hostname conflict or retry after a transient error. Deploy output reports the
+number of newly attached rows as `hostnamesAttached`. Binding families the
+CLI cannot translate are rejected before submission — they are never silently
+dropped.
 
 Control-plane runtime e2e is opt-in because it needs an already-running
 all-in-one plane/cell/runtime stack. With that stack up, run
@@ -173,6 +223,112 @@ all-in-one plane/cell/runtime stack. With that stack up, run
 login/deploy/hostname/status/versions/logs/delete through the real CLI, and
 asserts the worker's actual ingress response. It is intentionally not part of
 the default `npm test` path.
+
+Control-plane Durable Object class rows can be inspected with
+`of durable-objects list --worker <worker>`. Cross-worker transfer is an
+explicit lifecycle operation, never an implicit deploy replay:
+
+```sh
+of durable-objects transfer --worker <destination> \
+  --from-script <source> --from <sourceClass> --to <destinationClass>
+```
+
+The plane resolves `<source>` in the same team/cell, atomically moves the
+existing class row, preserves its server-minted `uniqueKey` and storage mode,
+and records transfer lineage for the cell. The command fails closed when the
+destination class exists, the source class already has transfer lineage, or an
+active version still references the source class. Deployments must first remove
+those active references; `[[migrations]] transferred_classes` remains rejected
+at deploy because lifecycle ordering cannot be inferred safely from config.
+
+Same-worker rename and delete are also explicit lifecycle operations:
+
+```sh
+of durable-objects rename --worker <worker> --from <oldClass> --to <newClass>
+of durable-objects delete --worker <worker> --class <class>
+```
+
+Rename carries the same `uniqueKey` forward. Delete uses the plane's direct
+class-delete endpoint, fails with 404 when the class is absent, and fails with
+409 while an active version still references the class. Inactive historical
+versions do not block deletion, but activating them afterwards fails closed.
+Signed deletion tombstones authorize the cell to destroy exactly that storage
+key. Both operations remain outside implicit deploy replay.
+
+Control-plane Hyperdrive deploys resolve `database_tenant` as a plane
+Hyperdrive resource name or server-minted id in the deploy team/cell. The
+resource must have credentials configured; deploy fails before worker/version
+creation otherwise. `of hyperdrive list|create|get|credential|delete` manages
+those rows. `--origin` must be a credentialless `postgres://host[:port]/db` without query or fragment
+URL, passwords are read only from stdin, and delete is rejected while a
+version references the resource. See
+[Hyperdrive](bindings/hyperdrive.md#control-plane-deploy-and-resource-management).
+
+Control-plane PG deploys resolve the wrangler `id` as a plane PG tenant
+resource name or server-minted id in the deploy team/cell. The tenant must
+have a credential configured; deploy fails before worker/version creation
+otherwise. `of pg list|create|get|update|credential|delete` manages those rows.
+Tokens are read only from stdin and never printed back, `update` intentionally
+changes endpoint/tenant slug/read-only fencing and increments the provider
+credential version, delete is rejected
+while a version references the tenant, and deletion is catalog-only because
+PG endpoints are external/platform infrastructure rather than cell-local
+storage. See [PG](bindings/pg.md#control-plane-deploy-and-resource-management).
+
+Control-plane K2 deploys resolve `stream` as a display-name-only reference
+to a stream row in the deploy team/cell. The version carries the row's
+server-minted 32-hex id; missing streams fail before worker/version creation.
+`of k2 list|create|get|delete` manages those rows. Creation is idempotent for
+an existing name. Delete submits an asynchronous kind-scoped vrt-sql drop op,
+waits a bounded time for the terminal result, keeps the catalog row until the
+DONE ack, rejects new bindings while pending, and mints a fresh id for
+re-creation after completion. Delete is rejected while any version references
+the stream. See
+[K2](bindings/k2.md#control-plane-deploy-and-resource-management).
+
+Control-plane Durable Object deploys translate `durable_objects.bindings` and
+the additive subset of `[[migrations]]` (`new_classes` / `new_sqlite_classes`).
+Own-worker classes missing plane-side are carried as additive
+`durableObjectClasses` declarations on the version; existing rows keep their
+server-minted storage identity and a different `enableSql` mode fails before
+submission. `script_name` targets must be active same-team workers that already
+declare the class. `renamed_classes`, `deleted_classes`, and transfers are not
+replayed by deploy because the plane's class rows are worker-scoped mutable
+lifecycle state; those configurations fail explicitly rather than being dropped
+or partially applied. Removing a migration from config never deletes the class
+row. Deploy output reports `durableObjectClassesDeclared`.
+
+Control-plane Secrets Store deploys bind existing team-level plane rows by
+`storeId`/`secretName`; values never enter the version body or CLI output.
+`of secrets-store list|put|delete|publish` manages those rows, with secret
+values read only from stdin and successful mutations published explicitly.
+See [Secrets Store](bindings/secrets-store.md#control-plane-deploy-and-secret-management).
+
+Control-plane Vectorize deploys resolve `index_name` to existing
+server-minted plane indexes and fail closed on missing or immutable-spec
+mismatches. `of vectorize list|create|delete` manages those indexes; delete
+waits for the plane's `STORAGE_PURGE` cell operation. See
+[Vectorize](bindings/vectorize.md#control-plane-deploy-and-index-management).
+
+Control-plane Workflows declarations are mutable plane rows rather than
+entries in the deploy-source version body. Deploy validates and idempotently
+upserts the `[[workflows]]` entries present in config after ensuring the
+worker and before submitting the version; it never deletes rows absent from
+config. Deletion is explicit through `of workflows delete`, and repeated
+deploys are the recovery path after a partial upsert failure. `of workflows
+list|upsert|delete` manages declarations. `of wfop` submits instance
+operations through the plane and waits for the terminal cell-op result; a
+timeout means the operation outcome is unknown, not failure or success.
+See [Workflows](bindings/workflows.md#control-plane-deploy-and-operations).
+
+Control-plane Flagship deploys translate `[[flagship]]` bindings and upsert
+apps explicitly present in `flagship.json` into the plane app store. Bound
+apps absent from that file must already exist plane-side; deploy never
+synthesizes over hosted apps or deletes unreferenced apps. `of flagship
+list|get|put|delete` manages those team-level apps and publishes successful
+writes; `of flagship publish` is the explicit recovery path if publication
+fails after a store mutation. See
+[Flagship](bindings/flagship.md#control-plane-deploy).
 
 Control-plane deploy preserves wrangler typed `[vars]`: strings remain plane
 worker vars, while numbers, booleans, nulls, arrays and objects are submitted
@@ -186,7 +342,10 @@ Control-plane `versions list` prints the plane's version records as JSON.
 `rollback` activates an existing version through the plane and publishes the
 cell; it does not create a new version. Control-plane `hostnames` reads the
 worker detail response and add/remove operations publish configuration
-revisions asynchronously.
+revisions asynchronously. Manual `hostnames add` creates a `CUSTOM` +
+`VERIFIED` row in the reference plane; because deploy treats custom hostnames
+as config-controlled state, either mirror manual rows in config or remove
+them before the next deploy.
 
 Control-plane secret commands use the selected login profile (`--profile` or
 `OF_PROFILE`). `KEY` is the worker binding name (`--name` is accepted as a wrangler-style alias for `--worker`). `put` reads the value from
