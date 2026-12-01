@@ -1007,6 +1007,12 @@ try {
   writeFileSync(join(tmp, 'd1proj', 'migrations', '.hidden.sql'), 'create table hidden_flat (id integer)')
   mkdirSync(join(tmp, 'd1proj', 'migrations', '.dotdir'), { recursive: true })
   writeFileSync(join(tmp, 'd1proj', 'migrations', '.dotdir', 'migration.sql'), 'create table hidden_nested (id integer)')
+  for (const project of ['d1empty', 'd1whitespace']) {
+    mkdirSync(join(tmp, project, 'migrations'), { recursive: true })
+    writeFileSync(join(tmp, project, 'main.js'), 'export default {}\n')
+    writeFileSync(join(tmp, project, 'wrangler.toml'), `name="${project}"\nmain="main.js"\ncompatibility_date="2024-09-25"\n\n[[d1_databases]]\nbinding="DB"\ndatabase_name="cli-db"\n`)
+  }
+  writeFileSync(join(tmp, 'd1whitespace', 'migrations', '000_blank.sql'), '  \n\t\n')
   mkdirSync(join(tmp, 'qc'))
   writeFileSync(join(tmp, 'qc', 'main.js'), 'export default { async fetch() { return new Response("ok") }, async queue() {} }\n')
   writeFileSync(join(tmp, 'qc', 'vrt.toml'), 'name="qc-worker"\nmainModule="main.js"\ncompatibilityDate="2024-09-25"\n\n[[queueConsumers]]\nqueue="cli-queue"\ndeadLetterQueue="cli-dlq"\nmaxBatchSize=5\nmaxBatchTimeoutMs=1000\nmaxRetries=2\nretryDelaySeconds=3\nmaxConcurrency=4\n\n[bindings]\nversionMetadata="CF_VERSION_METADATA"\nworkerLoaders=["LOADER"]\nunsafeEvals=["UNSAFE"]\nimages=["IMAGES"]\nbrowser=["BROWSER"]\n\n[bindings.analyticsEngine]\nAE="weather"\n\n[bindings.ratelimit]\nRL={namespaceId="1001",limit=1500,period=60}\n\n[bindings.sendEmail]\nEMAIL={allowedSenderAddresses=["ops@example.com"],allowedDestinationAddresses=["a@example.com","b@example.com"]}\nPIN={destinationAddress="test@example.com"}\n\n[bindings.flagship]\nFLAGS="checkout"\n\n[bindings.vectorize]\nVECTORIZE={index_name="docs-index",dimensions=3,metric="cosine"}\n\n[bindings.hyperdrive]\nDB="edge-db"\n\n[bindings.pg]\nPG="edge-pg"\n\n[bindings.k2]\nSTREAM="events_01"\n\n[bindings.secretsStore]\nSECRET={storeId="default",secretName="api-key"}\n\n[observability]\nenabled=true\nlogsEnabled=true\nheadSamplingRatePpm=250000\ninvocationLogs=false\n\n[[tailConsumers]]\nservice="tail-target"\n\n[[streamingTailConsumers]]\nservice="stream-target"\n\n[quotas]\ncpuMs=100\nmemoryMb=128\nsubrequests=50\noutboundConnections=8\n\n[bindings.service]\nSVC="tail-target"\nRPC={service="stream-target",entrypoint="Api",props={z=1,region="test"}}\n')
@@ -1369,6 +1375,15 @@ new_classes=["KvCounter"]
   assert.equal(dirReplay.status, 'NOOP')
   assert.deepEqual(dirReplay.alreadyApplied, ['003_dir.sql'])
 
+  const d1OpsBeforeEmptyDiscovery = d1Ops.size
+  const emptyDirNoop = JSON.parse(await run(['d1', 'migrations', 'apply', 'cli-db', '--profile', 'e2e'], '', join(tmp, 'd1empty')))
+  assert.equal(emptyDirNoop.status, 'NOOP')
+  assert.equal(emptyDirNoop.reason, 'no migrations found')
+  const whitespaceNoop = JSON.parse(await run(['d1', 'migrations', 'apply', 'cli-db', '--profile', 'e2e'], '', join(tmp, 'd1whitespace')))
+  assert.equal(whitespaceNoop.status, 'NOOP')
+  assert.equal(whitespaceNoop.reason, 'no migrations found')
+  assert.equal(d1Ops.size, d1OpsBeforeEmptyDiscovery)
+
   const createdMigration = JSON.parse(await run(['d1', 'migrations', 'create', 'cli-db', 'scaffold test'], '', join(tmp, 'd1proj')))
   assert.equal(createdMigration.created, true)
   assert.equal(createdMigration.migration.name, '0004_scaffold_test.sql')
@@ -1441,6 +1456,7 @@ new_classes=["KvCounter"]
   assert.match(await runErr(['d1', 'promote', 'cli-db', '--generation', 'gen-xyz', '--profile', 'e2e']), /--generation must be/)
   assert.match(await runErr(['d1', 'promote', 'cli-db', '--expected-epoch', '9007199254740992', '--expected-lsn', '1', '--profile', 'e2e']), /JSON safe integers/)
   assert.match(await runErr(['d1', 'migrations', 'apply', 'cli-db', '--file', '-', '--profile', 'e2e'], '[{"name":"x","sql":"select 1"},{"name":"x","sql":"select 2"}]'), /duplicate d1 migration name/)
+  assert.match(await runErr(['d1', 'migrations', 'apply', 'cli-db', '--file', '-', '--profile', 'e2e'], '[]'), /accepts 1-512 migrations/)
   assert.match(await runErr(['d1', 'migrations', 'apply', 'cli-db', '--profile', 'e2e']), /run inside a worker project|no wrangler config/)
   assert.match(await runErr(['d1', 'query', 'cli-db', 'extra', '--sql', 'select 1', '--profile', 'e2e']), /usage: of d1 query\|migrations list\|status\|apply\|create\|promote\|promotions\|stats/)
   assert.equal(d1Ops.size, d1OpsBeforeValidation)
