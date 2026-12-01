@@ -135,12 +135,20 @@ pub struct ArtifactModule {
 /// pattern routes require an already verified attachment unless also present
 /// in one of the claimable lists. The trusted runner recomputes
 /// `plane::plane_hostname_plan` from these exact lists.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ArtifactHostnames {
     pub hostnames: Vec<String>,
     pub route_hostnames: Vec<String>,
     pub custom_domains: Vec<String>,
+}
+
+impl ArtifactHostnames {
+    fn is_empty(&self) -> bool {
+        self.hostnames.is_empty()
+            && self.route_hostnames.is_empty()
+            && self.custom_domains.is_empty()
+    }
 }
 
 /// One explicitly file-provided Flagship app definition. `config` is the
@@ -172,22 +180,32 @@ pub struct ArtifactDeployment {
     pub queue_consumers: Vec<Value>,
     pub tail_consumers: Vec<Value>,
     pub streaming_tail_consumers: Vec<Value>,
+    // Schema-v1 extension fields are omitted when empty. That keeps artifacts
+    // using the original feature subset readable by exact-key schema-v1
+    // consumers; artifacts using newer control-plane capabilities fail closed
+    // there instead of being silently misdeployed.
+    #[serde(default, skip_serializing_if = "ArtifactHostnames::is_empty")]
     pub hostnames: ArtifactHostnames,
     /// Logical normalized Durable Object config. Additive class migrations
     /// are deployable; rename/delete migration steps remain format errors
     /// because control-plane deploy requires explicit lifecycle operations.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub durable_object_bindings: Vec<Value>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub durable_object_migrations: Vec<Value>,
     /// Logical normalized workflow declarations. `scriptName` stays a worker
     /// name for trusted-plane resolution.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub workflows: Vec<Value>,
     /// Explicit `flagship.json` app definitions to upsert before activation.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub flagship_apps: Vec<ArtifactFlagshipApp>,
     pub version_metadata: Option<String>,
     pub observability: Value,
     pub quotas: Value,
     pub assets_routing: Option<String>,
     pub assets_run_worker_first: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub assets_base_path: Option<String>,
     pub resolution: ArtifactResolution,
 }
