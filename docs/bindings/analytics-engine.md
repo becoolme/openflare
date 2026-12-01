@@ -130,6 +130,32 @@ FROM s3('https://<bucket>/ae/<seg>/<dataset>/dt=*/part-*.parquet', 'Parquet')
 GROUP BY 1
 ```
 
+## Object-store sync (durability)
+
+When an object-store backend is configured (the `[placement]` store —
+the cell's one object store), every vrt-host pod runs a bounded sync
+loop that lifts immutable parquet parts into the store under the
+byte-identical key layout `ae/<seg>/<dataset>/dt=<day>/<part-name>`:
+
+- One pass per minute (final pass on graceful shutdown), at most 64
+  files per pass — a large backlog costs passes, never memory.
+- Parts are content-derived and immutable once renamed into place, so
+  upload is idempotent: the loop HEADs each unseen part and uploads
+  only the missing ones. A crash anywhere just re-heads next pass; a
+  rewritten part (same bytes, content-derived name) needs no compare.
+- Upload failures are logged + counted
+  (`vrt_host_ae_sync_errors_total`) and retried next pass; parts over
+  256 MiB are skipped with `vrt_host_ae_sync_oversize_total` rather
+  than buffered in memory.
+- Local part files are kept after upload — they are the read cache
+  until TTL/compaction lands.
+
+This is both the durability story (pod-local disk loss no longer loses
+accepted events) and the shared-copy prerequisite for the query path:
+in a multi-pod cell each pod writes only its own events, so aggregating
+per pod and merging would be wrong; queries must run over one shared
+copy.
+
 Hourly/daily rollups, compaction of small part files, a control-plane
 SQL proxy with tenant-scoped views, and TTL retention are follow-up
 work — the layout is stable so queries written today keep working.
