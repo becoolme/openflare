@@ -636,11 +636,34 @@ const server = http.createServer((req, res) => {
             })),
         })
       }
+      if (tail[0] === 'durable-object-classes' && tail[1] && tail[1] !== 'migrations' && req.method === 'DELETE') {
+        const key = `${wid(w.team, w.name)}:${decodeURIComponent(tail[1])}`
+        if (!doClasses.has(key)) return json(res, 404, 'Durable Object class not found')
+        const referenced = [...workers.values()].some((candidate) => candidate.versions.some((version) => (version.bindings ?? []).some((binding) => binding.type === 'DO' && binding.resourceId === key)))
+        if (referenced) return json(res, 409, 'Durable Object class is referenced by a version')
+        doClasses.delete(key)
+        return json(res, 200, { deleted: true, revision: ++revision })
+      }
       if (tail[0] === 'durable-object-classes' && tail[1] === 'migrations' && req.method === 'POST') {
         const transfers = b.transferredClasses ?? []
         const nonTransferCount = (b.newClasses?.length ?? 0) + (b.newSqliteClasses?.length ?? 0) + (b.renamedClasses?.length ?? 0) + (b.deletedClasses?.length ?? 0)
         if (transfers.length > 0 && nonTransferCount > 0) return json(res, 400, 'transferredClasses must be applied in a dedicated durable-object migration')
-        if (transfers.length === 0) return json(res, 200, { applied: true, revision: ++revision })
+        if (transfers.length === 0) {
+          const ownerId = wid(w.team, w.name)
+          for (const rename of b.renamedClasses ?? []) {
+            const fromKey = `${ownerId}:${rename.from}`
+            const toKey = `${ownerId}:${rename.to}`
+            const row = doClasses.get(fromKey)
+            if (!row) return json(res, 404, `Durable Object class not found: ${rename.from}`)
+            if (doClasses.has(toKey)) return json(res, 409, `Durable Object class already exists: ${rename.to}`)
+            doClasses.delete(fromKey)
+            doClasses.set(toKey, { ...row, className: rename.to })
+          }
+          for (const className of b.deletedClasses ?? []) {
+            doClasses.delete(`${ownerId}:${className}`)
+          }
+          return json(res, 200, { applied: true, revision: ++revision })
+        }
         const seenSources = new Set()
         const seenTargets = new Set()
         for (const transfer of transfers) {
@@ -1416,6 +1439,31 @@ new_classes=["Counter"]
   assert.match(
     await runErr(['durable-objects', 'transfer', '--worker', 'do-consumer', '--from-script', 'do-provider', '--from', 'MovedCounter', '--to', 'ChainedCounter', '--profile', 'e2e']),
     /already has transfer lineage/
+  )
+
+  assert.match(
+    await runErr(['durable-objects', 'delete', '--worker', 'do-owner', '--class', 'Counter', '--profile', 'e2e']),
+    /referenced by a version/
+  )
+  const renamed = JSON.parse(await run(['durable-objects', 'rename', '--worker', 'do-provider', '--from', 'MovedCounter', '--to', 'RenamedCounter', '--profile', 'e2e']))
+  assert.equal(renamed.applied, true)
+  const providerClassesAfterRename = JSON.parse(await run(['durable-objects', 'list', '--worker', 'do-provider', '--profile', 'e2e'])).classes
+  assert.deepEqual(
+    providerClassesAfterRename.find((row) => row.className === 'RenamedCounter'),
+    {
+      className: 'RenamedCounter',
+      uniqueKey: kvCounter.uniqueKey,
+      enableSql: false,
+      transferFromWorkerId: 'e2e:do-owner',
+    }
+  )
+  const deleted = JSON.parse(await run(['durable-objects', 'delete', '--worker', 'do-provider', '--class', 'RenamedCounter', '--profile', 'e2e']))
+  assert.equal(deleted.deleted, true)
+  const providerClassesAfterDelete = JSON.parse(await run(['durable-objects', 'list', '--worker', 'do-provider', '--profile', 'e2e'])).classes
+  assert.equal(providerClassesAfterDelete.some((row) => row.className === 'RenamedCounter'), false)
+  assert.match(
+    await runErr(['durable-objects', 'delete', '--worker', 'do-provider', '--class', 'RenamedCounter', '--profile', 'e2e']),
+    /Durable Object class not found/
   )
   // Native camelCase arrays are the normalized input shape; use wrangler form
   // below for the user-facing negative cases.

@@ -96,8 +96,10 @@ These are not tied to one binding.
   (`VRT_CONFIG_UNSUPPORTED_FIELD`) — deploy cannot infer safe lifecycle
   ordering. Standalone has no control-plane lineage and keeps storage pinned
   to `(tenant, worker, class)`. Control-plane deployments use the explicit
-  `of durable-objects transfer` lifecycle command instead; rename/delete
-  migrations are supported in standalone.
+  `of durable-objects transfer` lifecycle command instead. Control-plane
+  rename/delete are likewise explicit `of durable-objects rename` / `delete`
+  operations rather than deploy replay; rename/delete migrations are supported
+  in standalone.
 - **DO/Workflow tenants never hibernate** — alarms cannot wake a frozen
   workerd process.
 - **Service binding `entrypoint`** (named entrypoints): a missing
