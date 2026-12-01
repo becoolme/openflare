@@ -474,8 +474,14 @@ pub fn validate_hostname_input(hostname: &str) -> Result<(), String> {
     let valid_label = |label: &str| {
         !label.is_empty()
             && label.len() <= 63
-            && label.bytes().next().is_some_and(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
-            && label.bytes().last().is_some_and(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+            && label
+                .bytes()
+                .next()
+                .is_some_and(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+            && label
+                .bytes()
+                .last()
+                .is_some_and(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
             && label
                 .bytes()
                 .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
@@ -493,6 +499,28 @@ pub fn validate_hostname_input(hostname: &str) -> Result<(), String> {
             "hostname must be a lowercase FQDN with DNS labels of 1-63 letters, digits, or hyphens"
                 .into(),
         )
+    }
+}
+
+/// Validate the DNS-safe id shape shared by plane cells, teams and worker
+/// names (`cellId`/`teamId`/worker `name` all use the same zod regex).
+pub fn valid_plane_id(kind: &str, value: &str) -> Result<(), String> {
+    let ok = !value.is_empty()
+        && value.len() <= 63
+        && value
+            .bytes()
+            .next()
+            .is_some_and(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+        && !value.ends_with('-');
+    if ok {
+        Ok(())
+    } else {
+        Err(format!(
+            "{kind} '{value}' must match the plane id shape [a-z0-9][a-z0-9-]{{0,62}}"
+        ))
     }
 }
 
@@ -643,6 +671,42 @@ pub fn module_type_for(path: &str, explicit: Option<&str>) -> Result<&'static st
             "control-plane deploy currently supports only esModule/commonJs modules; '{path}' is {other}"
         )),
     }
+}
+
+/// Merge normalized `[vars]` with caller `--var` overrides in exactly the
+/// shape the control-plane version API accepts. Wrangler typed values come
+/// from the `jsonVars` sidecar (numbers/bools/objects stay typed); legacy
+/// entries remain strings. Non-string values are capped at the plane's
+/// 16 KiB JSON-binding ingress limit here so an artifact/deploy fails before
+/// any upload side effect.
+pub fn plane_vars_from_meta(
+    meta: &serde_json::Value,
+    overrides: &std::collections::BTreeMap<String, String>,
+) -> Result<serde_json::Map<String, serde_json::Value>, String> {
+    let mut vars = serde_json::Map::new();
+    let typed_vars = meta.get("jsonVars").and_then(|v| v.as_object());
+    if let Some(obj) = meta.get("vars").and_then(|v| v.as_object()) {
+        for (k, v) in obj {
+            let value = typed_vars
+                .and_then(|typed| typed.get(k))
+                .cloned()
+                .unwrap_or_else(|| v.clone());
+            if !value.is_string() {
+                let encoded = serde_json::to_vec(&value)
+                    .map_err(|_| format!("vars.{k} cannot be encoded as JSON"))?;
+                if encoded.len() > 16 * 1024 {
+                    return Err(format!(
+                        "vars.{k} exceeds the plane 16 KiB JSON binding limit"
+                    ));
+                }
+            }
+            vars.insert(k.clone(), value);
+        }
+    }
+    for (k, v) in overrides {
+        vars.insert(k.clone(), serde_json::Value::String(v.clone()));
+    }
+    Ok(vars)
 }
 
 fn object_entries(value: Option<&serde_json::Value>) -> Vec<(&str, &serde_json::Value)> {
@@ -815,7 +879,7 @@ fn decode_plane_asset_path(value: &str) -> Option<String> {
 /// local scan in one important way: the plane validates the
 /// `decodeURIComponent` form, so a literal filename such as `%2e%2e` must be
 /// rejected before upload rather than after all objects are written.
-fn valid_plane_asset_path(value: &str) -> bool {
+pub(crate) fn valid_plane_asset_path(value: &str) -> bool {
     if value.is_empty() || value.encode_utf16().count() > 2048 || !value.starts_with('/') {
         return false;
     }
@@ -1093,7 +1157,9 @@ pub fn valid_plane_workflow_name(name: &str) -> bool {
 pub fn plane_workflow_declarations(
     value: Option<&serde_json::Value>,
 ) -> Result<Vec<PlaneWorkflowDeclaration>, String> {
-    let Some(value) = value else { return Ok(Vec::new()) };
+    let Some(value) = value else {
+        return Ok(Vec::new());
+    };
     if value.is_null() {
         return Ok(Vec::new());
     }
@@ -1131,8 +1197,7 @@ pub fn plane_workflow_declarations(
             .get("binding")
             .and_then(|v| v.as_str())
             .ok_or_else(|| format!("workflows[{index}].binding must be a string"))?;
-        validate_binding_name(binding)
-            .map_err(|e| format!("workflows[{index}].binding: {e}"))?;
+        validate_binding_name(binding).map_err(|e| format!("workflows[{index}].binding: {e}"))?;
         let class_name = object
             .get("className")
             .and_then(|v| v.as_str())
@@ -1169,7 +1234,9 @@ pub fn plane_workflow_declarations(
             return Err(format!("workflow name '{name}' is declared more than once"));
         }
         if !bindings.insert(binding.to_string()) {
-            return Err(format!("workflow binding '{binding}' is declared more than once"));
+            return Err(format!(
+                "workflow binding '{binding}' is declared more than once"
+            ));
         }
         out.push(PlaneWorkflowDeclaration {
             name: name.to_string(),
@@ -1205,16 +1272,16 @@ fn plane_do_string_list(
 ) -> Result<Vec<String>, String> {
     match object.get(key) {
         None | Some(serde_json::Value::Null) => Ok(Vec::new()),
-        Some(serde_json::Value::Array(rows)) => rows
-            .iter()
-            .enumerate()
-            .map(|(index, value)| {
-                value
-                    .as_str()
-                    .map(str::to_string)
-                    .ok_or_else(|| format!("{label}.{key}[{index}] must be a class-name string"))
-            })
-            .collect(),
+        Some(serde_json::Value::Array(rows)) => {
+            rows.iter()
+                .enumerate()
+                .map(|(index, value)| {
+                    value.as_str().map(str::to_string).ok_or_else(|| {
+                        format!("{label}.{key}[{index}] must be a class-name string")
+                    })
+                })
+                .collect()
+        }
         _ => Err(format!("{label}.{key} must be an array")),
     }
 }
@@ -1222,7 +1289,9 @@ fn plane_do_string_list(
 fn parse_plane_do_migrations(
     value: Option<&serde_json::Value>,
 ) -> Result<Vec<PlaneDoClassDeclaration>, String> {
-    let Some(value) = value else { return Ok(Vec::new()) };
+    let Some(value) = value else {
+        return Ok(Vec::new());
+    };
     if value.is_null() {
         return Ok(Vec::new());
     }
@@ -1230,7 +1299,9 @@ fn parse_plane_do_migrations(
         .as_array()
         .ok_or("durableObjectMigrations must be an array")?;
     if entries.len() > 64 {
-        return Err("control-plane deploy accepts at most 64 durable-object migration entries".into());
+        return Err(
+            "control-plane deploy accepts at most 64 durable-object migration entries".into(),
+        );
     }
     let mut declared = BTreeMap::<String, bool>::new();
     for (index, entry) in entries.iter().enumerate() {
@@ -1275,7 +1346,9 @@ fn parse_plane_do_migrations(
         }
     }
     if declared.len() > 64 {
-        return Err("control-plane deploy accepts at most 64 durable-object classes per worker".into());
+        return Err(
+            "control-plane deploy accepts at most 64 durable-object classes per worker".into(),
+        );
     }
     Ok(declared
         .into_iter()
@@ -1293,8 +1366,12 @@ struct PlaneDoBindingInput {
     script_name: Option<String>,
 }
 
-fn parse_plane_do_bindings(value: Option<&serde_json::Value>) -> Result<Vec<PlaneDoBindingInput>, String> {
-    let Some(value) = value else { return Ok(Vec::new()) };
+fn parse_plane_do_bindings(
+    value: Option<&serde_json::Value>,
+) -> Result<Vec<PlaneDoBindingInput>, String> {
+    let Some(value) = value else {
+        return Ok(Vec::new());
+    };
     if value.is_null() {
         return Ok(Vec::new());
     }
@@ -1339,7 +1416,9 @@ fn parse_plane_do_bindings(value: Option<&serde_json::Value>) -> Result<Vec<Plan
             }
         }
         if !names.insert(name.to_string()) {
-            return Err(format!("durable object binding '{name}' is declared more than once"));
+            return Err(format!(
+                "durable object binding '{name}' is declared more than once"
+            ));
         }
         out.push(PlaneDoBindingInput {
             name: name.to_string(),
@@ -1348,6 +1427,20 @@ fn parse_plane_do_bindings(value: Option<&serde_json::Value>) -> Result<Vec<Plan
         });
     }
     Ok(out)
+}
+
+/// Validate Durable Object config without touching plane state. This is the
+/// state-independent half of `translate_plane_durable_objects`: exact shapes,
+/// additive-migration-only lifecycle ordering, class/binding uniqueness and
+/// count bounds. Class existence and storage-mode reconciliation remain
+/// trusted control-plane resolution steps.
+pub fn validate_plane_durable_object_config(
+    bindings_value: Option<&serde_json::Value>,
+    migrations_value: Option<&serde_json::Value>,
+) -> Result<(), String> {
+    parse_plane_do_migrations(migrations_value)?;
+    parse_plane_do_bindings(bindings_value)?;
+    Ok(())
 }
 
 fn parse_plane_do_class_rows(
@@ -1370,7 +1463,9 @@ fn parse_plane_do_class_rows(
             .and_then(|v| v.as_bool())
             .ok_or_else(|| format!("plane {label} class row has invalid enableSql"))?;
         if out.insert(class_name.to_string(), enable_sql).is_some() {
-            return Err(format!("plane {label} response repeats class '{class_name}'"));
+            return Err(format!(
+                "plane {label} response repeats class '{class_name}'"
+            ));
         }
     }
     Ok(out)
@@ -1400,8 +1495,9 @@ pub async fn translate_plane_durable_objects(
     }
 
     let worker_segment = id_segment(worker)?;
-    let own_path =
-        format!("/api/v1/cells/{cell}/teams/{team}/workers/{worker_segment}/durable-object-classes");
+    let own_path = format!(
+        "/api/v1/cells/{cell}/teams/{team}/workers/{worker_segment}/durable-object-classes"
+    );
     let own_classes = match client.get(&own_path).await {
         Ok(value) => parse_plane_do_class_rows(&value, "durable-object-classes")?,
         Err(err) if err.contains("HTTP 404") => BTreeMap::new(),
@@ -1417,12 +1513,17 @@ pub async fn translate_plane_durable_objects(
             }
         }
     }
-    let mut available_own = own_classes.keys().cloned().collect::<std::collections::BTreeSet<_>>();
+    let mut available_own = own_classes
+        .keys()
+        .cloned()
+        .collect::<std::collections::BTreeSet<_>>();
     for declaration in &declarations {
         available_own.insert(declaration.class_name.clone());
     }
     if available_own.len() > 64 {
-        return Err("control-plane deploy would exceed 64 durable-object classes per worker".into());
+        return Err(
+            "control-plane deploy would exceed 64 durable-object classes per worker".into(),
+        );
     }
 
     let mut external_targets = inputs
@@ -1539,10 +1640,7 @@ fn valid_plane_secrets_store_identifier(value: &str) -> bool {
 }
 
 /// Validate one Secrets Store target and derive its plane resource ref.
-pub fn plane_secrets_store_target(
-    store_id: &str,
-    secret_name: &str,
-) -> Result<String, String> {
+pub fn plane_secrets_store_target(store_id: &str, secret_name: &str) -> Result<String, String> {
     if !valid_plane_secrets_store_identifier(store_id) {
         return Err("Secrets Store storeId must match [A-Za-z0-9_.-]{1,100}".into());
     }
@@ -1561,9 +1659,9 @@ pub fn plane_secrets_store_target(
 pub fn valid_plane_flagship_app_id(app_id: &str) -> bool {
     !app_id.is_empty()
         && app_id.len() <= 128
-        && app_id.bytes().all(|b| {
-            b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b':' | b'-')
-        })
+        && app_id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b':' | b'-'))
 }
 
 /// Extract normalized `[bindings].flagship` entries (`binding -> appId`) and
@@ -1610,9 +1708,7 @@ pub async fn missing_plane_flagship_apps(
         return Ok(Vec::new());
     }
     let response = client
-        .get(&format!(
-            "/api/v1/cells/{cell}/teams/{team}/flagship/apps"
-        ))
+        .get(&format!("/api/v1/cells/{cell}/teams/{team}/flagship/apps"))
         .await?;
     let apps = response
         .get("apps")
@@ -1648,14 +1744,16 @@ pub async fn upsert_plane_flagship_apps(
                 app.app_id
             ));
         }
-        let config: serde_json::Value = serde_json::from_str(&app.config)
-            .map_err(|_| format!("flagship app '{}' has invalid serialized config", app.app_id))?;
+        let config: serde_json::Value = serde_json::from_str(&app.config).map_err(|_| {
+            format!(
+                "flagship app '{}' has invalid serialized config",
+                app.app_id
+            )
+        })?;
         let segment = id_segment(&app.app_id)?;
         client
             .put(
-                &format!(
-                    "/api/v1/cells/{cell}/teams/{team}/flagship/apps/{segment}"
-                ),
+                &format!("/api/v1/cells/{cell}/teams/{team}/flagship/apps/{segment}"),
                 serde_json::json!({ "config": config }),
             )
             .await?;
@@ -1783,9 +1881,7 @@ pub async fn translate_plane_bindings(
     } else {
         Some(
             client
-                .get(&format!(
-                    "/api/v1/cells/{cell}/teams/{team}/secrets-store"
-                ))
+                .get(&format!("/api/v1/cells/{cell}/teams/{team}/secrets-store"))
                 .await?,
         )
     };
@@ -1981,18 +2077,24 @@ pub async fn translate_plane_bindings(
         push(binding)?;
     }
     for (name, config) in secrets_store_cfg {
-        let object = config.as_object().ok_or_else(|| {
-            format!("[bindings].secretsStore.{name} must be a config object")
-        })?;
+        let object = config
+            .as_object()
+            .ok_or_else(|| format!("[bindings].secretsStore.{name} must be a config object"))?;
         for key in object.keys() {
             if !matches!(key.as_str(), "storeId" | "secretName") {
-                return Err(format!("secrets-store binding {name} has unknown field '{key}'"));
+                return Err(format!(
+                    "secrets-store binding {name} has unknown field '{key}'"
+                ));
             }
         }
         let store_id = match object.get("storeId") {
             None | Some(serde_json::Value::Null) => "default",
             Some(serde_json::Value::String(value)) => value.as_str(),
-            _ => return Err(format!("secrets-store binding {name}.storeId must be a string")),
+            _ => {
+                return Err(format!(
+                    "secrets-store binding {name}.storeId must be a string"
+                ))
+            }
         };
         let secret_name = object
             .get("secretName")
@@ -2008,9 +2110,14 @@ pub async fn translate_plane_bindings(
             .and_then(|v| v.as_array())
             .ok_or("plane response has no secrets list")?;
         let exists = rows.iter().any(|row| {
-            (row.get("store_id").or_else(|| row.get("storeId")).and_then(|v| v.as_str())
+            (row.get("store_id")
+                .or_else(|| row.get("storeId"))
+                .and_then(|v| v.as_str())
                 == Some(store_id))
-                && (row.get("secret_name").or_else(|| row.get("secretName")).and_then(|v| v.as_str())
+                && (row
+                    .get("secret_name")
+                    .or_else(|| row.get("secretName"))
+                    .and_then(|v| v.as_str())
                     == Some(secret_name))
         });
         if !exists {
@@ -2027,12 +2134,14 @@ pub async fn translate_plane_bindings(
         }))?;
     }
     for (name, config) in vectorize_cfg {
-        let object = config.as_object().ok_or_else(|| {
-            format!("[bindings].vectorize.{name} must be a config object")
-        })?;
+        let object = config
+            .as_object()
+            .ok_or_else(|| format!("[bindings].vectorize.{name} must be a config object"))?;
         for key in object.keys() {
             if !matches!(key.as_str(), "index_name" | "dimensions" | "metric") {
-                return Err(format!("vectorize binding {name} has unknown field '{key}'"));
+                return Err(format!(
+                    "vectorize binding {name} has unknown field '{key}'"
+                ));
             }
         }
         let index_name = object
@@ -2267,21 +2376,27 @@ pub async fn translate_plane_bindings(
         }))?;
     }
     for (name, config) in send_email_cfg {
-        let object = config.as_object().ok_or_else(|| {
-            format!("[bindings].sendEmail.{name} must be a config object")
-        })?;
+        let object = config
+            .as_object()
+            .ok_or_else(|| format!("[bindings].sendEmail.{name} must be a config object"))?;
         for key in object.keys() {
             if !matches!(
                 key.as_str(),
                 "destinationAddress" | "allowedDestinationAddresses" | "allowedSenderAddresses"
             ) {
-                return Err(format!("send-email binding {name} has unknown field '{key}'"));
+                return Err(format!(
+                    "send-email binding {name} has unknown field '{key}'"
+                ));
             }
         }
         let destination = match object.get("destinationAddress") {
             None | Some(serde_json::Value::Null) => None,
             Some(serde_json::Value::String(value)) => Some(value.clone()),
-            _ => return Err(format!("send-email binding {name}.destinationAddress must be a string")),
+            _ => {
+                return Err(format!(
+                    "send-email binding {name}.destinationAddress must be a string"
+                ))
+            }
         };
         let list = |key: &str| -> Result<Vec<String>, String> {
             match object.get(key) {
@@ -2289,10 +2404,9 @@ pub async fn translate_plane_bindings(
                 Some(serde_json::Value::Array(values)) => values
                     .iter()
                     .map(|value| {
-                        value
-                            .as_str()
-                            .map(str::to_owned)
-                            .ok_or_else(|| format!("send-email binding {name}.{key} entries must be strings"))
+                        value.as_str().map(str::to_owned).ok_or_else(|| {
+                            format!("send-email binding {name}.{key} entries must be strings")
+                        })
                     })
                     .collect(),
                 _ => Err(format!("send-email binding {name}.{key} must be an array")),
@@ -2311,7 +2425,9 @@ pub async fn translate_plane_bindings(
             .chain(allowed_senders.iter())
         {
             if !valid_email(address) {
-                return Err(format!("send-email binding {name} has an invalid email address"));
+                return Err(format!(
+                    "send-email binding {name} has an invalid email address"
+                ));
             }
         }
         let mut out = serde_json::json!({
@@ -2331,12 +2447,14 @@ pub async fn translate_plane_bindings(
         push(out)?;
     }
     for (name, config) in ratelimit_cfg {
-        let object = config.as_object().ok_or_else(|| {
-            format!("[bindings].ratelimit.{name} must be a config object")
-        })?;
+        let object = config
+            .as_object()
+            .ok_or_else(|| format!("[bindings].ratelimit.{name} must be a config object"))?;
         for key in object.keys() {
             if !matches!(key.as_str(), "namespaceId" | "limit" | "period") {
-                return Err(format!("rate-limit binding {name} has unknown field '{key}'"));
+                return Err(format!(
+                    "rate-limit binding {name} has unknown field '{key}'"
+                ));
             }
         }
         let namespace_id = object
@@ -2458,7 +2576,7 @@ pub fn validate_plane_version_tag(tag: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn valid_plane_worker_name(name: &str) -> bool {
+pub fn valid_plane_worker_name(name: &str) -> bool {
     !name.is_empty()
         && name.len() <= 63
         && name
@@ -3124,8 +3242,14 @@ mod tests {
         assert_eq!(
             parse_plane_do_migrations(Some(&migrations)).unwrap(),
             vec![
-                PlaneDoClassDeclaration { class_name: "Counter".into(), enable_sql: true },
-                PlaneDoClassDeclaration { class_name: "KvCounter".into(), enable_sql: false },
+                PlaneDoClassDeclaration {
+                    class_name: "Counter".into(),
+                    enable_sql: true
+                },
+                PlaneDoClassDeclaration {
+                    class_name: "KvCounter".into(),
+                    enable_sql: false
+                },
             ]
         );
         for value in [
@@ -3179,7 +3303,10 @@ mod tests {
                 {"name":"a","binding":"WF2","className":"A"}
             ]),
         ] {
-            assert!(plane_workflow_declarations(Some(&value)).is_err(), "{value}");
+            assert!(
+                plane_workflow_declarations(Some(&value)).is_err(),
+                "{value}"
+            );
         }
     }
 
