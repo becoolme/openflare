@@ -3689,6 +3689,9 @@ fn resolve_d1_migrations_config_inner(
         ));
     }
     let relative_pattern = strip_migrations_dir_prefix(&pattern, &dir)?;
+    crate::minimatch::Minimatch::compile(&relative_pattern).map_err(|reason| {
+        invalid_code("VRT_CONFIG_INVALID", "d1_databases.migrations_pattern", &reason)
+    })?;
 
     let dir_path = Path::new(&dir);
     let candidate = if dir_path.is_absolute() {
@@ -3859,7 +3862,9 @@ pub fn next_d1_migration_number(files: &[D1MigrationFile]) -> u64 {
 /// Whether a top-level file created directly inside `migrations_dir` would be
 /// picked up by the configured migration glob.
 pub fn d1_migration_create_matches(config: &D1MigrationsConfig, file_name: &str) -> bool {
-    crate::glob::glob_match(&config.relative_pattern, file_name)
+    crate::minimatch::Minimatch::compile(&config.relative_pattern)
+        .map(|matcher| matcher.is_match(file_name))
+        .unwrap_or(false)
 }
 
 /// Recursively discover files matching the migrations glob. The recursion
@@ -3869,12 +3874,10 @@ pub fn d1_migration_create_matches(config: &D1MigrationsConfig, file_name: &str)
 pub fn discover_d1_migration_files(
     config: &D1MigrationsConfig,
 ) -> Result<Vec<D1MigrationFile>, ProjectConfigError> {
-    let has_globstar = config.relative_pattern.split('/').any(|part| part == "**");
-    let max_depth = if has_globstar {
-        usize::MAX
-    } else {
-        config.relative_pattern.split('/').count()
-    };
+    let matcher = crate::minimatch::Minimatch::compile(&config.relative_pattern).map_err(|reason| {
+        invalid_code("VRT_CONFIG_INVALID", "d1_databases.migrations_pattern", &reason)
+    })?;
+    let max_depth = matcher.max_depth().unwrap_or(usize::MAX);
     let mut out = Vec::new();
     let mut visited = 0usize;
     fn walk(
@@ -3882,7 +3885,7 @@ pub fn discover_d1_migration_files(
         rel: &str,
         depth: usize,
         max_depth: usize,
-        pattern: &str,
+        matcher: &crate::minimatch::Minimatch,
         out: &mut Vec<D1MigrationFile>,
         visited: &mut usize,
     ) -> Result<(), ProjectConfigError> {
@@ -3926,9 +3929,9 @@ pub fn discover_d1_migration_files(
             })?;
             if file_type.is_dir() {
                 if depth + 1 < max_depth {
-                    walk(&entry.path(), &child_rel, depth + 1, max_depth, pattern, out, visited)?;
+                    walk(&entry.path(), &child_rel, depth + 1, max_depth, matcher, out, visited)?;
                 }
-            } else if file_type.is_file() && crate::glob::glob_match(pattern, &child_rel) {
+            } else if file_type.is_file() && matcher.is_match(&child_rel) {
                 out.push(D1MigrationFile { name: child_rel, path: entry.path() });
             }
         }
@@ -3942,7 +3945,7 @@ pub fn discover_d1_migration_files(
         "",
         0,
         max_depth,
-        &config.relative_pattern,
+        &matcher,
         &mut out,
         &mut visited,
     )?;
@@ -6409,6 +6412,12 @@ console.log("after the payload");
         fs::write(migrations.join("1_top.sql"), "select 1;").unwrap();
         fs::write(migrations.join("2_top.sql"), "select 2;").unwrap();
         fs::write(migrations.join("10_top.sql"), "select 10;").unwrap();
+        // minimatch `dot: false` — wildcards never match dot segments, so
+        // neither of these is discovered even though both end in `.sql` or
+        // fit the nested layout shape.
+        fs::write(migrations.join(".hidden.sql"), "select 0;").unwrap();
+        fs::create_dir_all(migrations.join(".dotdir")).unwrap();
+        fs::write(migrations.join(".dotdir/migration.sql"), "select 0;").unwrap();
 
         let nested = serde_json::json!({
             "d1_databases": [{
@@ -6442,6 +6451,24 @@ console.log("after the payload");
             .map(|file| file.name)
             .collect();
         assert_eq!(names, vec!["1_top.sql".to_string(), "2_top.sql".to_string(), "10_top.sql".to_string()]);
+
+        // `?` and `{a,b}` are real wildcards under minimatch semantics
+        // (they are literals in the `rules`-glob `glob-to-regexp` world).
+        let globbed = serde_json::json!({
+            "d1_databases": [{
+                "binding": "DB",
+                "database_name": "db",
+                "migrations_dir": "migrations",
+                "migrations_pattern": "migrations/{1,2}_to?.sql"
+            }]
+        });
+        let cfg = resolve_d1_migrations_config(dir.path(), &globbed, "db").unwrap();
+        let names: Vec<String> = discover_d1_migration_files(&cfg)
+            .unwrap()
+            .into_iter()
+            .map(|file| file.name)
+            .collect();
+        assert_eq!(names, vec!["1_top.sql".to_string(), "2_top.sql".to_string()]);
 
         let missing_dir = serde_json::json!({
             "d1_databases": [{
