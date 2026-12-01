@@ -45,6 +45,7 @@ pub mod devvars;
 pub mod doctor;
 pub(crate) mod glob;
 pub(crate) mod minimatch;
+pub mod secret_bulk;
 pub mod keys;
 pub mod layout;
 mod lock;
