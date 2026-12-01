@@ -924,6 +924,12 @@ try {
   mkdirSync(join(tmp, 'd1proj', 'migrations', '10_nested'), { recursive: true })
   writeFileSync(join(tmp, 'd1proj', 'migrations', '9_nested', 'migration.sql'), 'create table nested_nine (id integer)')
   writeFileSync(join(tmp, 'd1proj', 'migrations', '10_nested', 'migration.sql'), 'create table nested_ten (id integer)')
+  // minimatch `dot: false`: wildcards never match dot segments, so neither
+  // file is discovered in the flat (*.sql) or nested (*/migration.sql)
+  // phase. The exact applied-name assertions below fail if either leaks in.
+  writeFileSync(join(tmp, 'd1proj', 'migrations', '.hidden.sql'), 'create table hidden_flat (id integer)')
+  mkdirSync(join(tmp, 'd1proj', 'migrations', '.dotdir'), { recursive: true })
+  writeFileSync(join(tmp, 'd1proj', 'migrations', '.dotdir', 'migration.sql'), 'create table hidden_nested (id integer)')
   mkdirSync(join(tmp, 'qc'))
   writeFileSync(join(tmp, 'qc', 'main.js'), 'export default { async fetch() { return new Response("ok") }, async queue() {} }\n')
   writeFileSync(join(tmp, 'qc', 'vrt.toml'), 'name="qc-worker"\nmainModule="main.js"\ncompatibilityDate="2024-09-25"\n\n[[queueConsumers]]\nqueue="cli-queue"\ndeadLetterQueue="cli-dlq"\nmaxBatchSize=5\nmaxBatchTimeoutMs=1000\nmaxRetries=2\nretryDelaySeconds=3\nmaxConcurrency=4\n\n[bindings]\nversionMetadata="CF_VERSION_METADATA"\nworkerLoaders=["LOADER"]\nunsafeEvals=["UNSAFE"]\nimages=["IMAGES"]\nbrowser=["BROWSER"]\n\n[bindings.analyticsEngine]\nAE="weather"\n\n[bindings.ratelimit]\nRL={namespaceId="1001",limit=1500,period=60}\n\n[bindings.sendEmail]\nEMAIL={allowedSenderAddresses=["ops@example.com"],allowedDestinationAddresses=["a@example.com","b@example.com"]}\nPIN={destinationAddress="test@example.com"}\n\n[bindings.flagship]\nFLAGS="checkout"\n\n[bindings.vectorize]\nVECTORIZE={index_name="docs-index",dimensions=3,metric="cosine"}\n\n[bindings.hyperdrive]\nDB="edge-db"\n\n[bindings.pg]\nPG="edge-pg"\n\n[bindings.k2]\nSTREAM="events_01"\n\n[bindings.secretsStore]\nSECRET={storeId="default",secretName="api-key"}\n\n[observability]\nenabled=true\nlogsEnabled=true\nheadSamplingRatePpm=250000\ninvocationLogs=false\n\n[[tailConsumers]]\nservice="tail-target"\n\n[[streamingTailConsumers]]\nservice="stream-target"\n\n[quotas]\ncpuMs=100\nmemoryMb=128\nsubrequests=50\noutboundConnections=8\n\n[bindings.service]\nSVC="tail-target"\nRPC={service="stream-target",entrypoint="Api",props={z=1,region="test"}}\n')
