@@ -2247,7 +2247,7 @@ async fn wait_plane_op(
 
 async fn cmd_analytics(args: &[String]) -> Result<(), String> {
     let pos = positional(args);
-    if pos.len() != 3 || pos[0] != "query" {
+    if pos.len() != 2 || pos[0] != "query" {
         return Err("usage: of analytics query <dataset> --sql <text> | --file <path|-> [--wait-ms <n>]".into());
     }
     let dataset = &pos[1];
