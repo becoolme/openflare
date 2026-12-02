@@ -576,6 +576,51 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn executes_over_fs_backend() {
+        // The fs store exercises the real seek-based range reads and
+        // subtree listing — the paths the s3 backend mirrors in production.
+        use arrow::array::{Float64Array, StringArray, TimestampNanosecondArray};
+        use arrow::datatypes::{DataType, Field, Schema, TimeUnit};
+        use arrow::record_batch::RecordBatch;
+        let schema = std::sync::Arc::new(Schema::new(vec![
+            Field::new("tenant", DataType::Utf8, false),
+            Field::new("ts", DataType::Timestamp(TimeUnit::Nanosecond, Some("UTC".into())), false),
+            Field::new("blob1", DataType::Utf8, true),
+            Field::new("double1", DataType::Float64, true),
+        ]));
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                std::sync::Arc::new(StringArray::from(vec!["t1", "t1"])),
+                std::sync::Arc::new(TimestampNanosecondArray::from(vec![1, 2]).with_timezone("UTC")),
+                std::sync::Arc::new(StringArray::from(vec![Some("x"), Some("y")])),
+                std::sync::Arc::new(Float64Array::from(vec![Some(4.0), Some(6.0)])),
+            ],
+        )
+        .unwrap();
+        let mut buf = Vec::new();
+        {
+            let mut w = parquet::arrow::ArrowWriter::try_new(&mut buf, schema, None).unwrap();
+            w.write(&batch).unwrap();
+            w.close().unwrap();
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let store: std::sync::Arc<dyn vrt_objstore::ObjectStore> =
+            std::sync::Arc::new(vrt_objstore::FsStore::new(tmp.path().to_path_buf()).unwrap());
+        let seg = vrt_securefs::segment_encode("t1");
+        store
+            .put(&format!("ae/{seg}/weather/dt=2026-01-02/part-abc-0.parquet"), &buf)
+            .await
+            .unwrap();
+        let out = run_query(store, "t1", "weather", "SELECT avg(double1) AS v FROM weather")
+            .await
+            .expect("fs query runs");
+        assert_eq!(out.rows, 1);
+        let rows: serde_json::Value = serde_json::from_str(&out.rows_json).unwrap();
+        assert_eq!(rows[0]["v"], 5.0);
+    }
+
+    #[tokio::test]
     async fn cross_tenant_table_is_unknown() {
         // The structural isolation test: even if SQL names another dataset,
         // only the tenant's own table exists — execution must fail.
