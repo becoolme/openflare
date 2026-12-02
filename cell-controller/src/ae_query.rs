@@ -377,6 +377,31 @@ pub async fn run_query(
     run_query_inner(bridge, &prefix, dataset, sql).await
 }
 
+/// The fixed AE parquet schema — must match `vrt-host/src/ae.rs` field for
+/// field. Nullability mirrors the writer: index/doubles/blobs nullable,
+/// identity columns not.
+fn ae_schema() -> datafusion::arrow::datatypes::SchemaRef {
+    use datafusion::arrow::datatypes::{DataType, Field, Schema, TimeUnit};
+    let mut fields = vec![
+        Field::new("tenant", DataType::Utf8, false),
+        Field::new("dataset", DataType::Utf8, false),
+        Field::new(
+            "ts",
+            DataType::Timestamp(TimeUnit::Nanosecond, Some("UTC".into())),
+            false,
+        ),
+        Field::new("index1", DataType::Utf8, true),
+        Field::new("_sample_interval", DataType::Int64, false),
+    ];
+    for i in 1..=20 {
+        fields.push(Field::new(format!("double{i}"), DataType::Float64, true));
+    }
+    for i in 1..=20 {
+        fields.push(Field::new(format!("blob{i}"), DataType::Utf8, true));
+    }
+    std::sync::Arc::new(Schema::new(fields))
+}
+
 async fn run_query_inner(
     store: std::sync::Arc<dyn object_store::ObjectStore>,
     prefix: &str,
@@ -388,13 +413,20 @@ async fn run_query_inner(
     let url = url::Url::parse(&format!("vrt-objstore://store/{prefix}/"))
         .map_err(|e| format!("prefix url: {e}"))?;
     ctx.register_object_store(&url, store);
+    // The AE schema is fixed by construction (vrt-host writes it), so it is
+    // declared statically — inference would read part footers across the
+    // dataset, an unbounded cost on large datasets for zero information.
     let listing_cfg = datafusion::datasource::listing::ListingTableConfig::new(
         datafusion::datasource::listing::ListingTableUrl::parse(url.as_str())
             .map_err(|e| format!("table url: {e}"))?,
     )
-    .infer(&ctx.state())
-    .await
-    .map_err(|e| format!("schema infer: {e}"))?;
+    .with_listing_options(
+        datafusion::datasource::listing::ListingOptions::new(std::sync::Arc::new(
+            datafusion::datasource::file_format::parquet::ParquetFormat::default(),
+        ))
+        .with_file_extension(".parquet"),
+    )
+    .with_schema(ae_schema());
     let table = datafusion::datasource::listing::ListingTable::try_new(listing_cfg)
         .map_err(|e| format!("listing table: {e}"))?;
     ctx.register_table(table_name, std::sync::Arc::new(table))
