@@ -100,6 +100,8 @@ pub struct AckCapabilities {
     /// authority; absent on pre-T37b cells ⇒ consumer deploys 409.
     #[serde(default)]
     pub queue: bool,
+    #[serde(default)]
+    pub queue_http_pull: bool,
     /// W2: `WorkerDesired.workflows` render wired — the control plane
     /// only admits workflow declarations onto cells that claim it.
     /// Absent on pre-W2 cells ⇒ workflow deploys 409 (fail closed).

@@ -325,6 +325,8 @@ CREATE TABLE IF NOT EXISTS _vrt_q_dead(
   reason TEXT NOT NULL
 ) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS _vrt_q_dead_at ON _vrt_q_dead(dead_at);
+CREATE TABLE IF NOT EXISTS _vrt_q_http_results(id TEXT PRIMARY KEY, result TEXT NOT NULL, created_at INTEGER NOT NULL) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS _vrt_q_http_receipts(receipt TEXT PRIMARY KEY, message_id TEXT NOT NULL, expires_at INTEGER NOT NULL) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS _vrt_q_dispatch(
   id INTEGER PRIMARY KEY CHECK(id=1),
   holder TEXT NOT NULL,
@@ -350,7 +352,9 @@ fn ensure_queue_db(tx: &rusqlite::Transaction<'_>) -> Result<(), EngineError> {
             // T37b: add _vrt_q_dispatch to an existing queue db (the old SCHEMA lacks this table
             // -- CREATE IF NOT EXISTS is idempotent, in the same exec_internal transaction).
             tx.execute_batch(
-                "CREATE TABLE IF NOT EXISTS _vrt_q_dispatch(\
+                "CREATE TABLE IF NOT EXISTS _vrt_q_http_results(id TEXT PRIMARY KEY, result TEXT NOT NULL, created_at INTEGER NOT NULL) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS _vrt_q_http_receipts(receipt TEXT PRIMARY KEY, message_id TEXT NOT NULL, expires_at INTEGER NOT NULL) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS _vrt_q_dispatch(\
                  id INTEGER PRIMARY KEY CHECK(id=1), holder TEXT NOT NULL,\
                  epoch INTEGER NOT NULL, expires_at INTEGER NOT NULL) WITHOUT ROWID;\
                  CREATE INDEX IF NOT EXISTS _vrt_q_created ON _vrt_q_messages(created_at);\
@@ -516,6 +520,30 @@ impl SqliteQueueBackend {
         }
     }
 
+    /// HTTP consumers use durable per-message receipts and replayable operation
+    /// results. Claiming and recording the response share the same transaction.
+    pub async fn http_operation(
+        &self,
+        queue: &QueueId,
+        operation: &str,
+        request: serde_json::Value,
+        now: i64,
+    ) -> Result<serde_json::Value, QueueError> {
+        let engine = self.engine(queue).await?;
+        let ctx = self.ctx(&engine);
+        let operation = operation.to_string();
+        let request_id = request
+            .get("requestId")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| QueueError::InvalidInput("requestId required".into()))?
+            .to_string();
+        validate_msg_id(&request_id)?;
+        run_internal(engine, ctx, move |tx| {
+            http_transaction(tx, &operation, &request_id, &request, now)
+        })
+        .await
+    }
+
     /// Delete the queue (reuses the T35c/T36 drop path: manifest tombstone ->
     /// removal -> rename; idempotent).
     pub fn drop_queue(&self, queue: &QueueId) -> Result<bool, QueueError> {
@@ -523,6 +551,181 @@ impl SqliteQueueBackend {
             .drop_db(crate::paths::ResourceKind::Queue, queue.as_str())
             .map_err(map_engine_error)
     }
+}
+
+fn http_transaction(
+    tx: &rusqlite::Transaction<'_>,
+    operation: &str,
+    request_id: &str,
+    request: &serde_json::Value,
+    now: i64,
+) -> Result<serde_json::Value, EngineError> {
+    ensure_queue_db(tx)?;
+    purge_expired(tx, now)?;
+    tx.execute(
+        "DELETE FROM _vrt_q_http_results WHERE created_at<?1",
+        params![retention_cutoff(now)],
+    )?;
+    tx.execute(
+        "DELETE FROM _vrt_q_http_receipts WHERE expires_at<?1",
+        params![retention_cutoff(now)],
+    )?;
+    let saved: Option<String> = tx
+        .query_row(
+            "SELECT result FROM _vrt_q_http_results WHERE id=?1",
+            params![request_id],
+            |r| r.get(0),
+        )
+        .ok();
+    if let Some(saved) = saved {
+        return serde_json::from_str(&saved).map_err(|e| EngineError::Message(e.to_string()));
+    }
+    let enabled: bool = tx
+        .query_row(
+            "SELECT v='true' FROM _vrt_q_meta WHERE k='http_pull'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap_or(false);
+    let result = match operation {
+        "http-config" => {
+            let enable = request
+                .get("enabled")
+                .and_then(|v| v.as_bool())
+                .ok_or_else(|| EngineError::Message("enabled required".into()))?;
+            tx.execute(
+                "INSERT OR REPLACE INTO _vrt_q_meta(k,v) VALUES('http_pull',?1)",
+                params![if enable { "true" } else { "false" }],
+            )?;
+            let max_retries = request
+                .get("max_retries")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(3);
+            if max_retries > 100 {
+                return Err(EngineError::Message("invalid max_retries".into()));
+            }
+            tx.execute(
+                "INSERT OR REPLACE INTO _vrt_q_meta(k,v) VALUES('http_max_retries',?1)",
+                params![max_retries.to_string()],
+            )?;
+            serde_json::json!({"enabled":enable,"max_retries":max_retries})
+        }
+        "http-pull" => {
+            if !enabled {
+                return Err(EngineError::Message("HTTP pull consumer disabled".into()));
+            }
+            let max = request
+                .get("batch_size")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(5);
+            let ttl = request
+                .get("visibility_timeout_ms")
+                .and_then(|v| v.as_i64())
+                .unwrap_or(30000);
+            if max == 0 || max > 100 || ttl <= 0 || ttl > LEASE_TTL_MAX_MS {
+                return Err(EngineError::Message("invalid HTTP pull options".into()));
+            }
+            let mut st = tx.prepare("SELECT id,body,content_type,attempts,COALESCE(client_ts,created_at) FROM _vrt_q_messages WHERE visible_at<=?1 AND created_at>?3 AND (lease_id IS NULL OR lease_expiry<=?1) ORDER BY visible_at,created_at,id LIMIT ?2")?;
+            let candidates = st
+                .query_map(params![now, max as i64, retention_cutoff(now)], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, Vec<u8>>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, i64>(3)?,
+                        r.get::<_, i64>(4)?,
+                    ))
+                })?
+                .collect::<Result<Vec<_>, _>>()?;
+            let max_retries: i64 = tx
+                .query_row(
+                    "SELECT CAST(v AS INTEGER) FROM _vrt_q_meta WHERE k='http_max_retries'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap_or(3);
+            let mut messages = Vec::new();
+            let mut bytes = 0;
+            for (id, body, ct, attempts, ts) in candidates {
+                if ct == "v8" {
+                    return Err(EngineError::Message(
+                        "HTTP pull cannot decode v8 messages".into(),
+                    ));
+                }
+                if attempts > max_retries {
+                    tx.execute("INSERT OR REPLACE INTO _vrt_q_dead SELECT id,body,content_type,created_at,attempts,?2,'HTTP pull retries exhausted' FROM _vrt_q_messages WHERE id=?1", params![id,now])?;
+                    tx.execute("DELETE FROM _vrt_q_messages WHERE id=?1", params![id])?;
+                    continue;
+                }
+                bytes += body.len();
+                if !messages.is_empty() && bytes > 256 * 1024 {
+                    break;
+                }
+                let mut random = [0u8; 32];
+                use std::io::Read;
+                std::fs::File::open("/dev/urandom")
+                    .and_then(|mut file| file.read_exact(&mut random))
+                    .map_err(|e| EngineError::Message(e.to_string()))?;
+                let receipt = hex::encode(random);
+                tx.execute("UPDATE _vrt_q_messages SET lease_id=?2,lease_expiry=?3,attempts=attempts+1 WHERE id=?1",params![id,receipt,now+ttl])?;
+                tx.execute(
+                    "INSERT INTO _vrt_q_http_receipts VALUES(?1,?2,?3)",
+                    params![receipt, id, now + ttl],
+                )?;
+                messages.push(serde_json::json!({"id":id,"body":hex::encode(body),"timestamp_ms":ts,"attempts":attempts+1,"lease_id":receipt,"metadata":{"CF-Content-Type":ct}}));
+            }
+            let backlog: i64 = tx.query_row(
+                "SELECT COUNT(*) FROM _vrt_q_messages WHERE created_at>?1",
+                params![retention_cutoff(now)],
+                |r| r.get(0),
+            )?;
+            serde_json::json!({"messages":messages,"message_backlog_count":backlog})
+        }
+        "http-ack" => {
+            let mut acked = 0;
+            let mut retried = 0;
+            for kind in ["acks", "retries"] {
+                let entries = request
+                    .get(kind)
+                    .and_then(|v| v.as_array())
+                    .ok_or_else(|| EngineError::Message("acks and retries required".into()))?;
+                if entries.len() > 100 {
+                    return Err(EngineError::Message("too many receipts".into()));
+                }
+                for entry in entries {
+                    let receipt = entry
+                        .get("lease_id")
+                        .and_then(|v| v.as_str())
+                        .ok_or_else(|| EngineError::Message("lease_id required".into()))?;
+                    let delay = entry
+                        .get("delay_seconds")
+                        .and_then(|v| v.as_i64())
+                        .unwrap_or(0);
+                    if !(0..=86400).contains(&delay) {
+                        return Err(EngineError::Message("invalid retry delay".into()));
+                    }
+                    // A receipt is accepted after expiry while it still owns the delivery.
+                    // An old receipt can never settle a subsequent delivery.
+                    if kind == "acks" {
+                        acked += tx.execute("DELETE FROM _vrt_q_messages WHERE lease_id=?1 AND id IN (SELECT message_id FROM _vrt_q_http_receipts WHERE receipt=?1)",params![receipt])?;
+                    } else {
+                        retried += tx.execute("UPDATE _vrt_q_messages SET lease_id=NULL,lease_expiry=NULL,visible_at=?2 WHERE lease_id=?1 AND id IN (SELECT message_id FROM _vrt_q_http_receipts WHERE receipt=?1)",params![receipt,now+delay*1000])?;
+                    }
+                }
+            }
+            serde_json::json!({"ackCount":acked,"retryCount":retried})
+        }
+        _ => {
+            return Err(EngineError::Message(
+                "unknown HTTP consumer operation".into(),
+            ))
+        }
+    };
+    tx.execute(
+        "INSERT INTO _vrt_q_http_results VALUES(?1,?2,?3)",
+        params![request_id, result.to_string(), now],
+    )?;
+    Ok(result)
 }
 
 fn validate_msg_id(id: &str) -> Result<(), QueueError> {
@@ -749,6 +952,16 @@ impl QueueBackend for SqliteQueueBackend {
         let (dispatch_epoch, messages) = run_internal(engine, ctx, move |tx| {
             ensure_queue_db(tx)?;
             purge_expired(tx, now_ms)?;
+            let http: bool = tx
+                .query_row(
+                    "SELECT v='true' FROM _vrt_q_meta WHERE k='http_pull'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap_or(false);
+            if http {
+                return Err(EngineError::Message("HTTP pull consumer enabled".into()));
+            }
             // Dispatch lease CAS (same transaction) -- insert a placeholder if no row, holder=me renews,
             // expired takeover epoch++; held unexpired by someone else -> DispatchLeaseLost.
             tx.execute(
@@ -806,14 +1019,15 @@ impl QueueBackend for SqliteQueueBackend {
                 .query_map(
                     params![lid, expiry, now_ms, max as i64, retention_cutoff(now_ms)],
                     |r| {
-                    Ok((
-                        r.get::<_, String>(0)?,
-                        r.get::<_, Vec<u8>>(1)?,
-                        r.get::<_, String>(2)?,
-                        r.get::<_, u32>(3)?,
-                        r.get::<_, i64>(4)?,
-                    ))
-                })?
+                        Ok((
+                            r.get::<_, String>(0)?,
+                            r.get::<_, Vec<u8>>(1)?,
+                            r.get::<_, String>(2)?,
+                            r.get::<_, u32>(3)?,
+                            r.get::<_, i64>(4)?,
+                        ))
+                    },
+                )?
                 .collect::<Result<Vec<_>, _>>()?;
             let mut taken = Vec::with_capacity(candidates.len());
             let mut bytes = 0u64;

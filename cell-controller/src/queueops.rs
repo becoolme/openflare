@@ -26,7 +26,10 @@ const MAX_MESSAGES: usize = 100;
 const MAX_TOTAL_BYTES: usize = 256 * 1024;
 
 pub fn is_queueop_kind(kind: &str) -> bool {
-    kind == QUEUE_SEND_KIND
+    matches!(
+        kind,
+        QUEUE_SEND_KIND | "QUEUE_HTTP_CONFIG" | "QUEUE_PULL" | "QUEUE_ACK"
+    )
 }
 
 fn failed(op: &CellOp, error: &str) -> CellOpAck {
@@ -82,6 +85,49 @@ impl QueueOpsExecutor {
                     error: Some("dispatch deadline passed".into()),
                 };
             }
+        }
+        if op.kind != QUEUE_SEND_KIND {
+            let mut body = op.payload.clone();
+            if body.get("queueId").and_then(|v| v.as_str()) != Some(&op.resource_key)
+                || op.resource_key.is_empty()
+            {
+                return failed(op, "scope mismatch");
+            }
+            body["requestId"] = serde_json::json!(op.id);
+            let operation = match op.kind.as_str() {
+                "QUEUE_HTTP_CONFIG" => "http-config",
+                "QUEUE_PULL" => "http-pull",
+                "QUEUE_ACK" => "http-ack",
+                _ => return failed(op, "unknown operation"),
+            };
+            return match self.sql.call(&op.resource_key, operation, &body).await {
+                Ok(mut result) => {
+                    if let Some(messages) =
+                        result.get_mut("messages").and_then(|v| v.as_array_mut())
+                    {
+                        use base64::Engine;
+                        for message in messages {
+                            let bytes = match hex::decode(message["body"].as_str().unwrap_or("")) {
+                                Ok(b) => b,
+                                Err(_) => return failed(op, "invalid message encoding"),
+                            };
+                            let text = message["metadata"]["CF-Content-Type"] == "text";
+                            message["body"] = serde_json::json!(if text {
+                                String::from_utf8_lossy(&bytes).into_owned()
+                            } else {
+                                base64::engine::general_purpose::STANDARD.encode(bytes)
+                            });
+                        }
+                    }
+                    CellOpAck {
+                        seq: op.seq,
+                        status: "DONE",
+                        result: Some(result),
+                        error: None,
+                    }
+                }
+                Err(e) => failed(op, &format!("QUEUE_HTTP_FAILED: {e:?}")),
+            };
         }
         let Ok(p) = serde_json::from_value::<SendPayload>(op.payload.clone()) else {
             return failed(op, "malformed payload");
@@ -146,7 +192,6 @@ fn sha2_256(data: &[u8]) -> [u8; 32] {
     h.finalize().into()
 }
 
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -176,13 +221,20 @@ mod tests {
     // exercise the fail-fast shapes.
     fn exec() -> QueueOpsExecutor {
         QueueOpsExecutor::new(
-            QueueSqlClient::new("http://127.0.0.1:1", vec![0u8; 32], std::time::Duration::from_millis(50)).unwrap(),
+            QueueSqlClient::new(
+                "http://127.0.0.1:1",
+                vec![0u8; 32],
+                std::time::Duration::from_millis(50),
+            )
+            .unwrap(),
         )
     }
 
     #[test]
     fn kind_matching() {
-        assert!(is_queueop_kind("QUEUE_SEND"));
+        for kind in ["QUEUE_SEND", "QUEUE_PULL", "QUEUE_ACK", "QUEUE_HTTP_CONFIG"] {
+            assert!(is_queueop_kind(kind));
+        }
         assert!(!is_queueop_kind("KV_PUT"));
     }
 
