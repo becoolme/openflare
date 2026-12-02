@@ -22,7 +22,7 @@ const USAGE: &str = "\
 of — Vibeploy Workers runtime CLI (standalone roots and remote control planes)
 
 USAGE:
-  of queues consumer http add|remove <name|id> [--max-retries <n>] [--profile <name>]
+  of queues consumer http add|remove <name|id> [--max-retries <n>] [--dead-letter-queue <name>] [--profile <name>]
   of queues pull <name|id> [--batch-size <n>] [--visibility-timeout-ms <n>]
   of queues ack <name|id> --file <json> [--profile <name>]
   of init --root <dir> --cell <id> --tenant <id> [--mode capnp|stub]
@@ -5915,7 +5915,7 @@ fn cmd_do_admin(args: &[String], op: &str) -> Result<(), String> {
 async fn cmd_queue_http(args: &[String], pos: &[String]) -> Result<(), String> {
     let (endpoint, body) = match pos.iter().map(String::as_str).collect::<Vec<_>>().as_slice() {
         ["consumer","http",action,_] if *action=="add" || *action=="remove" =>
-            ("consumer/http",serde_json::json!({"enabled":*action=="add","max_retries":num_flag::<u32>(args,"--max-retries")?.unwrap_or(3)})),
+            ("consumer/http",serde_json::json!({"enabled":*action=="add","max_retries":num_flag::<u32>(args,"--max-retries")?.unwrap_or(3),"dead_letter_queue":arg(args,"--dead-letter-queue")})),
         ["pull",_] => ("messages/pull",serde_json::json!({
             "batch_size":num_flag::<u32>(args,"--batch-size")?.unwrap_or(5),
             "visibility_timeout_ms":num_flag::<u64>(args,"--visibility-timeout-ms")?.unwrap_or(30000)
