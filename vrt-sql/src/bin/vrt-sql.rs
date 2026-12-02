@@ -155,6 +155,7 @@ async fn run() -> ExitCode {
         }
     }
     let state = std::sync::Arc::new(state);
+    let _http_dlq_sweeper = vrt_sql::queue::spawn_http_dlq_sweeper(state.registry.clone(),config.db_root.clone());
 
     // RV-R53.3: periodic bounded tombstone GC — every GC_SWEEP_INTERVAL
     // reclaims object-store data for `.dropped` markers past retention.

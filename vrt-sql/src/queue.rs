@@ -325,6 +325,7 @@ CREATE TABLE IF NOT EXISTS _vrt_q_dead(
   reason TEXT NOT NULL
 ) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS _vrt_q_dead_at ON _vrt_q_dead(dead_at);
+CREATE TABLE IF NOT EXISTS _vrt_q_http_outbox(message_id TEXT PRIMARY KEY, target TEXT NOT NULL) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS _vrt_q_http_results(id TEXT PRIMARY KEY, result TEXT NOT NULL, created_at INTEGER NOT NULL) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS _vrt_q_http_receipts(receipt TEXT PRIMARY KEY, message_id TEXT NOT NULL, expires_at INTEGER NOT NULL) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS _vrt_q_dispatch(
@@ -352,7 +353,8 @@ fn ensure_queue_db(tx: &rusqlite::Transaction<'_>) -> Result<(), EngineError> {
             // T37b: add _vrt_q_dispatch to an existing queue db (the old SCHEMA lacks this table
             // -- CREATE IF NOT EXISTS is idempotent, in the same exec_internal transaction).
             tx.execute_batch(
-                "CREATE TABLE IF NOT EXISTS _vrt_q_http_results(id TEXT PRIMARY KEY, result TEXT NOT NULL, created_at INTEGER NOT NULL) WITHOUT ROWID;
+                "CREATE TABLE IF NOT EXISTS _vrt_q_http_outbox(message_id TEXT PRIMARY KEY, target TEXT NOT NULL) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS _vrt_q_http_results(id TEXT PRIMARY KEY, result TEXT NOT NULL, created_at INTEGER NOT NULL) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS _vrt_q_http_receipts(receipt TEXT PRIMARY KEY, message_id TEXT NOT NULL, expires_at INTEGER NOT NULL) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS _vrt_q_dispatch(\
                  id INTEGER PRIMARY KEY CHECK(id=1), holder TEXT NOT NULL,\
@@ -529,6 +531,11 @@ impl SqliteQueueBackend {
         request: serde_json::Value,
         now: i64,
     ) -> Result<serde_json::Value, QueueError> {
+        if request.get("deadLetterQueueId").and_then(|v| v.as_str()) == Some(queue.as_str()) {
+            return Err(QueueError::InvalidInput(
+                "dead-letter queue must differ from source".into(),
+            ));
+        }
         let engine = self.engine(queue).await?;
         let ctx = self.ctx(&engine);
         let operation = operation.to_string();
@@ -538,10 +545,117 @@ impl SqliteQueueBackend {
             .ok_or_else(|| QueueError::InvalidInput("requestId required".into()))?
             .to_string();
         validate_msg_id(&request_id)?;
-        run_internal(engine, ctx, move |tx| {
+        let result = run_internal(engine, ctx, move |tx| {
             http_transaction(tx, &operation, &request_id, &request, now)
         })
-        .await
+        .await?;
+        if let Err(error) = self.forward_http_dead_letters(queue, now).await {
+            // The outbox owns exhausted messages. A DLQ outage must not hide
+            // healthy messages already claimed by this pull or consume their retries.
+            tracing::warn!(queue=%queue.as_str(),%error,"HTTP dead-letter transfer pending");
+        }
+        Ok(result)
+    }
+
+    pub async fn sweep_http_dead_letters(
+        &self,
+        queue: &QueueId,
+        now: i64,
+    ) -> Result<(), QueueError> {
+        let engine = self.engine(queue).await?;
+        let ctx = self.ctx(&engine);
+        run_internal(engine, ctx, move |tx| {
+            ensure_queue_db(tx)?;
+            let enabled: bool = tx.query_row(
+                "SELECT v='true' FROM _vrt_q_meta WHERE k='http_pull'", [], |row| row.get(0)
+            ).unwrap_or(false);
+            let target: String = tx.query_row(
+                "SELECT v FROM _vrt_q_meta WHERE k='http_dlq'", [], |row| row.get(0)
+            ).unwrap_or_default();
+            if enabled && !target.is_empty() {
+                let limit: i64 = tx.query_row(
+                    "SELECT CAST(v AS INTEGER) FROM _vrt_q_meta WHERE k='http_max_retries'",
+                    [], |row| row.get(0)
+                ).unwrap_or(3);
+                tx.execute("INSERT OR IGNORE INTO _vrt_q_http_outbox SELECT id,?1 FROM _vrt_q_messages WHERE \
+                    attempts>?2 AND (lease_id IS NULL OR lease_expiry<=?3) AND created_at>?4 LIMIT 100",params![target,limit,now,retention_cutoff(now)])?;
+            }
+            Ok(())
+        }).await?;
+        self.forward_http_dead_letters(queue, now).await
+    }
+
+    async fn forward_http_dead_letters(
+        &self,
+        source: &QueueId,
+        now: i64,
+    ) -> Result<(), QueueError> {
+        let engine = self.engine(source).await?;
+        let ctx = self.ctx(&engine);
+        let pending = run_internal(engine, ctx, move |tx| {
+            ensure_queue_db(tx)?;
+            let mut st = tx.prepare("SELECT o.message_id,o.target,m.body,m.content_type,COALESCE(m.client_ts,m.created_at) \
+                    FROM _vrt_q_http_outbox o JOIN _vrt_q_messages m ON m.id=o.message_id LIMIT 100")?;
+            let rows = st.query_map([], |row| Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, Vec<u8>>(2)?,
+                row.get::<_, String>(3)?,
+                row.get::<_, i64>(4)?,
+            )))?.collect::<Result<Vec<_>, _>>()?;
+            Ok(rows)
+        }).await?;
+        for (id, target, body, content_type, timestamp) in pending {
+            let target_id = QueueId::parse(&target)?;
+            if target == source.as_str() {
+                return Err(QueueError::InvalidInput(
+                    "dead-letter queue must differ from source".into(),
+                ));
+            }
+            use sha2::{Digest, Sha256};
+            let receipt = hex::encode(Sha256::digest(
+                format!("http-dlq:{}:{id}", source.as_str()).as_bytes(),
+            ));
+            let engine = self.engine(&target_id).await?;
+            let ctx = self.ctx(&engine);
+            let transfer_id = receipt.clone();
+            run_internal(engine, ctx, move |tx| {
+                ensure_queue_db(tx)?;
+                let saved: bool = tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM _vrt_q_http_results WHERE id=?1)",
+                    params![transfer_id],
+                    |r| r.get(0),
+                )?;
+                if !saved {
+                    tx.execute(
+                        "INSERT INTO \
+                    _vrt_q_messages(id,body,content_type,visible_at,created_at,client_ts,attempts) \
+                    VALUES(?1,?2,?3,?4,?4,?5,0)",
+                        params![transfer_id, body, content_type, now, timestamp],
+                    )?;
+                    // Keep a transfer receipt after the DLQ message is consumed,
+                    // so a crash before source settlement cannot enqueue it again.
+                    tx.execute(
+                        "INSERT INTO _vrt_q_http_results VALUES(?1,'{}',?2)",
+                        params![transfer_id, now],
+                    )?;
+                }
+                Ok(())
+            })
+            .await?;
+            let engine = self.engine(source).await?;
+            let ctx = self.ctx(&engine);
+            run_internal(engine,ctx,move |tx| {
+                tx.execute("INSERT OR REPLACE INTO _vrt_q_dead SELECT \
+                    id,body,content_type,created_at,attempts,?3,'http-dlq' FROM _vrt_q_messages WHERE \
+                    id=?1 AND EXISTS(SELECT 1 FROM _vrt_q_http_outbox WHERE message_id=?1 AND target=?2)",params![id,target,now])?;
+                tx.execute("DELETE FROM _vrt_q_messages WHERE id=?1 AND EXISTS(SELECT 1 FROM _vrt_q_http_outbox \
+                    WHERE message_id=?1 AND target=?2)",params![id,target])?;
+                tx.execute("DELETE FROM _vrt_q_http_outbox WHERE message_id=?1 AND target=?2",params![id,target])?;
+                Ok(())
+            }).await?;
+        }
+        Ok(())
     }
 
     /// Delete the queue (reuses the T35c/T36 drop path: manifest tombstone ->
@@ -551,6 +665,54 @@ impl SqliteQueueBackend {
             .drop_db(crate::paths::ResourceKind::Queue, queue.as_str())
             .map_err(map_engine_error)
     }
+}
+
+/// Visibility expiry and forwarding recovery continue without another pull.
+/// On startup reopen local queue databases through the normal fenced registry.
+pub fn spawn_http_dlq_sweeper(
+    registry: Arc<EngineRegistry>,
+    db_root: std::path::PathBuf,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let root = crate::paths::queue_root_for(&db_root);
+        let recovery = registry.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            for shard in std::fs::read_dir(root).into_iter().flatten().flatten() {
+                if !shard.file_type().is_ok_and(|kind| kind.is_dir()) {
+                    continue;
+                }
+                for entry in std::fs::read_dir(shard.path())
+                    .into_iter()
+                    .flatten()
+                    .flatten()
+                {
+                    let name = entry.file_name().to_string_lossy().to_string();
+                    if QueueId::parse(&name).is_ok() {
+                        let _ = recovery.get(crate::paths::ResourceKind::Queue, &name);
+                    }
+                }
+            }
+        })
+        .await;
+        let backend = SqliteQueueBackend::new(registry.clone());
+        let mut tick = tokio::time::interval(std::time::Duration::from_secs(1));
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            tick.tick().await;
+            for id in registry.queue_ids() {
+                let Ok(queue) = QueueId::parse(&id) else {
+                    continue;
+                };
+                let now = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_millis() as i64;
+                if let Err(error) = backend.sweep_http_dead_letters(&queue, now).await {
+                    tracing::warn!(queue=%id,%error,"HTTP dead-letter transfer pending");
+                }
+            }
+        }
+    })
 }
 
 fn http_transaction(
@@ -608,7 +770,24 @@ fn http_transaction(
                 "INSERT OR REPLACE INTO _vrt_q_meta(k,v) VALUES('http_max_retries',?1)",
                 params![max_retries.to_string()],
             )?;
-            serde_json::json!({"enabled":enable,"max_retries":max_retries})
+            let target = request.get("deadLetterQueueId").and_then(|v| v.as_str());
+            if let Some(target) = target {
+                QueueId::parse(target).map_err(|e| EngineError::Message(e.to_string()))?;
+            }
+            // Refuse a target change until already staged transfers finish.
+            let pending: i64 =
+                tx.query_row("SELECT COUNT(*) FROM _vrt_q_http_outbox", [], |r| r.get(0))?;
+            if pending > 0 {
+                return Err(EngineError::Message(
+                    "dead-letter transfers pending; pull again before changing configuration"
+                        .into(),
+                ));
+            }
+            tx.execute(
+                "INSERT OR REPLACE INTO _vrt_q_meta(k,v) VALUES('http_dlq',?1)",
+                params![target.unwrap_or("")],
+            )?;
+            serde_json::json!({"enabled":enable,"max_retries":max_retries,"deadLetterQueueId":target})
         }
         "http-pull" => {
             if !enabled {
@@ -625,7 +804,7 @@ fn http_transaction(
             if max == 0 || max > 100 || ttl <= 0 || ttl > LEASE_TTL_MAX_MS {
                 return Err(EngineError::Message("invalid HTTP pull options".into()));
             }
-            let mut st = tx.prepare("SELECT id,body,content_type,attempts,COALESCE(client_ts,created_at) FROM _vrt_q_messages WHERE visible_at<=?1 AND created_at>?3 AND (lease_id IS NULL OR lease_expiry<=?1) ORDER BY visible_at,created_at,id LIMIT ?2")?;
+            let mut st = tx.prepare("SELECT id,body,content_type,attempts,COALESCE(client_ts,created_at) FROM _vrt_q_messages WHERE id NOT IN (SELECT message_id FROM _vrt_q_http_outbox) AND visible_at<=?1 AND created_at>?3 AND (lease_id IS NULL OR lease_expiry<=?1) ORDER BY visible_at,created_at,id LIMIT ?2")?;
             let candidates = st
                 .query_map(params![now, max as i64, retention_cutoff(now)], |r| {
                     Ok((
@@ -653,6 +832,18 @@ fn http_transaction(
                     ));
                 }
                 if attempts > max_retries {
+                    let target: String = tx
+                        .query_row("SELECT v FROM _vrt_q_meta WHERE k='http_dlq'", [], |r| {
+                            r.get(0)
+                        })
+                        .unwrap_or_default();
+                    if !target.is_empty() {
+                        tx.execute(
+                            "INSERT OR IGNORE INTO _vrt_q_http_outbox VALUES(?1,?2)",
+                            params![id, target],
+                        )?;
+                        continue;
+                    }
                     tx.execute("INSERT OR REPLACE INTO _vrt_q_dead SELECT id,body,content_type,created_at,attempts,?2,'HTTP pull retries exhausted' FROM _vrt_q_messages WHERE id=?1", params![id,now])?;
                     tx.execute("DELETE FROM _vrt_q_messages WHERE id=?1", params![id])?;
                     continue;
@@ -709,7 +900,21 @@ fn http_transaction(
                     if kind == "acks" {
                         acked += tx.execute("DELETE FROM _vrt_q_messages WHERE lease_id=?1 AND id IN (SELECT message_id FROM _vrt_q_http_receipts WHERE receipt=?1)",params![receipt])?;
                     } else {
-                        retried += tx.execute("UPDATE _vrt_q_messages SET lease_id=NULL,lease_expiry=NULL,visible_at=?2 WHERE lease_id=?1 AND id IN (SELECT message_id FROM _vrt_q_http_receipts WHERE receipt=?1)",params![receipt,now+delay*1000])?;
+                        let changed = tx.execute("UPDATE _vrt_q_messages SET lease_id=NULL,lease_expiry=NULL,visible_at=?2 WHERE lease_id=?1 AND id IN (SELECT message_id FROM _vrt_q_http_receipts WHERE receipt=?1)",params![receipt,now+delay*1000])?;
+                        retried += changed;
+                        if changed > 0 {
+                            let target: String = tx
+                                .query_row(
+                                    "SELECT v FROM _vrt_q_meta WHERE k='http_dlq'",
+                                    [],
+                                    |r| r.get(0),
+                                )
+                                .unwrap_or_default();
+                            let limit:i64=tx.query_row("SELECT CAST(v AS INTEGER) FROM _vrt_q_meta WHERE k='http_max_retries'",[],|r|r.get(0)).unwrap_or(3);
+                            if !target.is_empty() {
+                                tx.execute("INSERT OR IGNORE INTO _vrt_q_http_outbox SELECT m.id,?2 FROM _vrt_q_messages m JOIN _vrt_q_http_receipts r ON r.message_id=m.id WHERE r.receipt=?1 AND m.attempts>?3",params![receipt,target,limit])?;
+                            }
+                        }
                     }
                 }
             }
@@ -1010,7 +1215,7 @@ impl QueueBackend for SqliteQueueBackend {
                 "SELECT id, body, content_type, attempts, \
                      COALESCE(client_ts, created_at) \
                      FROM _vrt_q_messages \
-                     WHERE visible_at<=?3 \
+                     WHERE id NOT IN (SELECT message_id FROM _vrt_q_http_outbox) AND visible_at<=?3 \
                        AND created_at>?5 \
                        AND (lease_id IS NULL OR lease_expiry<=?3)\
                      ORDER BY visible_at, created_at, id LIMIT ?4",
@@ -1428,5 +1633,82 @@ mod tests {
                 .map_err(EngineError::Sqlite)
         });
         assert!(matches!(denied, Err(EngineError::Sqlite(_))), "{denied:?}");
+    }
+}
+
+#[cfg(test)]
+mod http_dlq_crash_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[tokio::test]
+    async fn consumed_target_is_not_reenqueued_after_source_cleanup_crash() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let be = SqliteQueueBackend::new(Arc::new(EngineRegistry::new(tmp.path().join("dbs"))));
+        let source = QueueId::parse(&"s".repeat(26)).unwrap();
+        let target = QueueId::parse(&"t".repeat(26)).unwrap();
+        let now = 1_800_000_000_000;
+        be.send(
+            &source,
+            &[IncomingMsg {
+                id: Some("original".into()),
+                body: b"data".to_vec(),
+                content_type: "bytes".into(),
+                delay_secs: 0,
+                timestamp_ms: None,
+            }],
+            now,
+        )
+        .await
+        .unwrap();
+        be.http_operation(&source,"http-config",json!({"requestId":"config","enabled":true,"max_retries":0,"deadLetterQueueId":target.as_str()}),now).await.unwrap();
+        be.http_operation(
+            &source,
+            "http-pull",
+            json!({"requestId":"first","visibility_timeout_ms":1}),
+            now,
+        )
+        .await
+        .unwrap();
+        be.http_operation(
+            &source,
+            "http-pull",
+            json!({"requestId":"exhaust"}),
+            now + 1,
+        )
+        .await
+        .unwrap();
+        let batch = be
+            .claim(&target, "test", 10000, 1, None, 10000, now + 2)
+            .await
+            .unwrap();
+        be.ack(
+            &target,
+            &batch.lease_id,
+            &[batch.messages[0].id.clone()],
+            now + 3,
+        )
+        .await
+        .unwrap();
+        // Restore exactly the source-side state from the crash window after
+        // target commit but before source removal, while keeping target durable.
+        let engine = be.engine(&source).await.unwrap();
+        let ctx = be.ctx(&engine);
+        let target_id = target.as_str().to_string();
+        run_internal(engine,ctx,move |tx| {
+            tx.execute("INSERT INTO _vrt_q_messages(id,body,content_type,visible_at,created_at,attempts) VALUES('original',?1,'bytes',?2,?2,1)",params![b"data".to_vec(),now])?;
+            tx.execute("INSERT INTO _vrt_q_http_outbox VALUES('original',?1)",params![target_id])?;
+            Ok(())
+        }).await.unwrap();
+        be.http_operation(
+            &source,
+            "http-pull",
+            json!({"requestId":"after-crash"}),
+            now + 4,
+        )
+        .await
+        .unwrap();
+        assert_eq!(be.metrics(&source, now + 4).await.unwrap().backlog_count, 0);
+        assert_eq!(be.metrics(&target, now + 4).await.unwrap().backlog_count, 0);
     }
 }

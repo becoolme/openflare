@@ -1779,3 +1779,125 @@ async fn http_pull_concurrency_restart_and_retry_budget() {
     assert_eq!(stats.backlog_count, 0);
     assert_eq!(stats.dead_count, 2);
 }
+
+#[tokio::test]
+async fn http_dlq_preserves_source_on_failure_then_recovers_and_replays() {
+    use serde_json::json;
+    let tmp = TempDir::new().unwrap();
+    let (reg, be) = backend(&tmp);
+    let be = be.with_op_budget_ms(100);
+    let source = qid();
+    let target = QueueId::parse(&"d".repeat(26)).unwrap();
+    be.send(&source, &[msg(b"failed-body", "json")], NOW)
+        .await
+        .unwrap();
+    be.http_operation(&source,"http-config",json!({"requestId":"config","enabled":true,"max_retries":0,"deadLetterQueueId":target.as_str()}),NOW).await.unwrap();
+    be.http_operation(
+        &target,
+        "http-config",
+        json!({"requestId":"target-config","enabled":true}),
+        NOW,
+    )
+    .await
+    .unwrap();
+    let first = be
+        .http_operation(
+            &source,
+            "http-pull",
+            json!({"requestId":"first","visibility_timeout_ms":1}),
+            NOW,
+        )
+        .await
+        .unwrap();
+    assert_eq!(first["messages"][0]["attempts"], 1);
+    let file =
+        vrt_sql::paths::derive_db_file(&queue_root_for(&tmp.path().join("dbs")), target.as_str())
+            .unwrap();
+    let locked = rusqlite::Connection::open(file).unwrap();
+    locked.execute_batch("BEGIN IMMEDIATE").unwrap();
+    be.send(&source, &[msg(b"healthy", "text")], NOW + 1)
+        .await
+        .unwrap();
+    let request = json!({"requestId":"exhaust"});
+    let pending = be
+        .http_operation(&source, "http-pull", request.clone(), NOW + 1)
+        .await
+        .unwrap();
+    assert_eq!(pending["messages"].as_array().unwrap().len(), 1);
+    assert_eq!(pending["messages"][0]["body"], hex::encode(b"healthy"));
+    be.http_operation(&source,"http-ack",json!({"requestId":"healthy-ack","acks":[{"lease_id":pending["messages"][0]["lease_id"]}],"retries":[]}),NOW+1).await.unwrap();
+    assert_eq!(be.metrics(&source, NOW + 1).await.unwrap().backlog_count, 1);
+    locked.execute_batch("ROLLBACK").unwrap();
+    drop(locked);
+    drop(be);
+    drop(reg);
+    let (_, be) = backend(&tmp);
+    be.http_operation(&source, "http-pull", request.clone(), NOW + 2)
+        .await
+        .unwrap();
+    assert_eq!(be.metrics(&source, NOW + 2).await.unwrap().backlog_count, 0);
+    let dlq = be
+        .http_operation(
+            &target,
+            "http-pull",
+            json!({"requestId":"read-target"}),
+            NOW + 2,
+        )
+        .await
+        .unwrap();
+    assert_eq!(dlq["messages"].as_array().unwrap().len(), 1);
+    assert_eq!(dlq["messages"][0]["body"], hex::encode(b"failed-body"));
+    assert_eq!(dlq["messages"][0]["metadata"]["CF-Content-Type"], "json");
+    assert_eq!(dlq["messages"][0]["attempts"], 1);
+    be.http_operation(&target,"http-ack",json!({"requestId":"ack-target","acks":[{"lease_id":dlq["messages"][0]["lease_id"]}],"retries":[]}),NOW+3).await.unwrap();
+    be.http_operation(&source, "http-pull", request, NOW + 4)
+        .await
+        .unwrap();
+    assert_eq!(be.metrics(&target, NOW + 4).await.unwrap().backlog_count, 0);
+}
+
+#[tokio::test]
+async fn http_dlq_visibility_expiry_forwards_after_service_restart_without_source_poll() {
+    use serde_json::json;
+    let tmp = TempDir::new().unwrap();
+    let source = qid();
+    let target = QueueId::parse(&"t".repeat(26)).unwrap();
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64;
+    {
+        let (_, be) = backend(&tmp);
+        be.send(&source, &[msg(b"expired", "text")], now)
+            .await
+            .unwrap();
+        be.http_operation(&source,"http-config",json!({"requestId":"config","enabled":true,"max_retries":0,"deadLetterQueueId":target.as_str()}),now).await.unwrap();
+        be.http_operation(
+            &source,
+            "http-pull",
+            json!({"requestId":"first","visibility_timeout_ms":1}),
+            now,
+        )
+        .await
+        .unwrap();
+    }
+    let (reg, be) = backend(&tmp);
+    let task = vrt_sql::queue::spawn_http_dlq_sweeper(reg, tmp.path().join("dbs"));
+    let delivered = tokio::time::timeout(Duration::from_secs(4), async {
+        loop {
+            if be.metrics(&target, now + 100).await.unwrap().backlog_count == 1
+                && be.metrics(&source, now + 100).await.unwrap().backlog_count == 0
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await;
+    task.abort();
+    delivered.unwrap();
+    assert_eq!(
+        be.metrics(&source, now + 100).await.unwrap().backlog_count,
+        0
+    );
+}

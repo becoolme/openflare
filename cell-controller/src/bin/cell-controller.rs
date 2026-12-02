@@ -108,6 +108,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         // broken, so `d1sql.is_some()` ⇔ dispatcher runs.
         queue: d1_capability,
         queue_http_pull: d1_capability,
+        queue_http_dlq: d1_capability,
         // W2: workflow render support ships with vrt-config/vrt-local —
         // unconditionally on for this binary generation.
         workflows: true,
