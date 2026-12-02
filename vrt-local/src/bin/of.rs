@@ -75,6 +75,7 @@ USAGE:
   of pg list|create|get|update|delete|credential [args] [--profile <name>] (control plane)
   of k2 list|create|get|delete [args] [--wait-ms <n>] [--profile <name>]      (control plane)
   of secrets-store list|put|delete|publish [args] [--profile <name>]     (control plane)
+  of analytics query <dataset> [--sql <sql>|--file <f|->] [--wait-ms <n>] [--profile <name>]
   of check [--env <name>] [--var K:V]… [--tag <t>] [--config-sandbox node|worker] <worker_dir>
   of build [--env <name>] [--var K:V]… [--tag <t>] [--config-sandbox node|worker] <worker_dir>
   of build --format openflare-artifact --output <dir> [--env <name>] [--var K:V]… [--tag <t>]
