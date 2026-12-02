@@ -127,22 +127,31 @@ export default {
       for (const ev of events || []) {
         if (!keep(ev, rate)) continue;
         const base = ev.eventTimestamp || Date.now();
+        // A Cron Trigger invocation carries `{scheduledTime, cron}` instead
+        // of a request. Every record of it is tagged kind "cron" so the
+        // console can list cron runs and group a run's lines.
+        const info = ev.event;
+        const sch = !!info && !info.request && typeof info.scheduledTime === "number";
         for (const l of ev.logs || []) {
           if (records.length >= MAX_RECORDS) break;
           const msg = Array.isArray(l.message) ? l.message.map(fmt).join(" ") : fmt(l.message);
-          records.push({ kind: "log", level: String(l.level || "log"), ts: l.timestamp || base, message: cut(msg) });
+          records.push({ kind: sch ? "cron" : "log", level: String(l.level || "log"), ts: l.timestamp || base, message: cut(msg) });
         }
         for (const x of ev.exceptions || []) {
           if (records.length >= MAX_RECORDS) break;
           const stack = typeof x.stack === "string" ? "\n" + x.stack : "";
-          records.push({ kind: "exception", level: "error", ts: x.timestamp || base, message: cut(String(x.name || "Error") + ": " + String(x.message || "") + stack) });
+          records.push({ kind: sch ? "cron" : "exception", level: "error", ts: x.timestamp || base, message: cut(String(x.name || "Error") + ": " + String(x.message || "") + stack) });
         }
-        if (il && records.length < MAX_RECORDS) {
-          const req = ev.event && ev.event.request;
-          const res = ev.event && ev.event.response;
-          const m = req ? String(req.method || "") + " " + String(req.url || "") : "";
+        // The cron run record is always emitted (it is the run history);
+        // `invocationLogs` only gates request outcome records.
+        if ((il || sch) && records.length < MAX_RECORDS) {
+          const req = info && info.request;
+          const res = info && info.response;
+          const m = sch
+            ? "cron " + String(info.cron || "") + " scheduled " + new Date(info.scheduledTime).toISOString()
+            : req ? String(req.method || "") + " " + String(req.url || "") : "";
           records.push({
-            kind: "outcome",
+            kind: sch ? "cron" : "outcome",
             level: ev.outcome === "ok" ? "info" : "error",
             ts: base,
             message: cut(m),
@@ -179,6 +188,15 @@ mod tail_js_tests {
     }
 
     #[test]
+    fn tail_js_tags_cron_invocations() {
+        // Scheduled events have no request; they are detected by
+        // `scheduledTime` and every record of the run is kind "cron".
+        assert!(TAIL_WORKER_JS.contains("typeof info.scheduledTime === \"number\""));
+        assert!(TAIL_WORKER_JS.contains("kind: sch ? \"cron\" : \"outcome\""));
+        assert!(TAIL_WORKER_JS.contains("info.cron"));
+    }
+
+    #[test]
     fn tail_js_enforces_observability() {
         // CF `[observability]` — head sampling is per-INVOCATION (`ev`
         // granularity): a dropped `ev` loses all of its records. The
@@ -187,6 +205,6 @@ mod tail_js_tests {
         assert!(TAIL_WORKER_JS.contains("fnv1a"));
         assert!(TAIL_WORKER_JS.contains("JSON.parse(env.OBS || \"{}\")"));
         assert!(TAIL_WORKER_JS.contains("if (!keep(ev, rate)) continue;"));
-        assert!(TAIL_WORKER_JS.contains("if (il && records.length < MAX_RECORDS)"));
+        assert!(TAIL_WORKER_JS.contains("if ((il || sch) && records.length < MAX_RECORDS)"));
     }
 }
