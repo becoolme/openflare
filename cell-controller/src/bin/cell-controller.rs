@@ -493,9 +493,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .as_ref()
                 .and_then(|s| s.r2_backend())
                 .map(|b| {
-                    cell_controller::r2ops::R2OpsExecutor::new(
-                        b as std::sync::Arc<dyn vrt_provider::r2::R2DataBackend>,
-                    )
+                    cell_controller::r2ops::R2OpsExecutor::new(std::sync::Arc::new(b.routed())
+                        as std::sync::Arc<dyn vrt_provider::r2::R2DataBackend>)
                 });
             // Q-PUB: publish executor shares the dispatcher's signed
             // vrt-sql client shape; built independently so a missing
