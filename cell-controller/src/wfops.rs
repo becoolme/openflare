@@ -195,12 +195,20 @@ pub fn whitelist(v: &serde_json::Value, allowed: &[&str]) -> serde_json::Value {
             // non-string members are stringified, never dropped.
             let name = e
                 .get("name")
-                .map(|v| v.as_str().map(String::from).unwrap_or_else(|| v.to_string()))
+                .map(|v| {
+                    v.as_str()
+                        .map(String::from)
+                        .unwrap_or_else(|| v.to_string())
+                })
                 .filter(|s| !s.is_empty())
                 .unwrap_or_else(|| "Error".to_string());
             let message = e
                 .get("message")
-                .map(|v| v.as_str().map(String::from).unwrap_or_else(|| v.to_string()))
+                .map(|v| {
+                    v.as_str()
+                        .map(String::from)
+                        .unwrap_or_else(|| v.to_string())
+                })
                 .unwrap_or_default();
             let (n, tr1) = truncate(&name, MAX_ERROR_NAME_CHARS);
             let (m, tr2) = truncate(&message, MAX_ERROR_CHARS);
@@ -568,6 +576,7 @@ impl HttpCellOpsSource {
     }
 }
 
+#[derive(Clone)]
 pub struct HttpCellOpsAckSink {
     url: String,
     http: reqwest::Client,
@@ -644,7 +653,7 @@ pub async fn wfops_tick(
     kv_exec: Option<&crate::kvops::KvOpsExecutor>,
     r2_exec: Option<&crate::r2ops::R2OpsExecutor>,
     queue_exec: Option<&crate::queueops::QueueOpsExecutor>,
-    ae_store: Option<&std::sync::Arc<dyn vrt_objstore::ObjectStore>>,
+    ae_spawner: Option<&crate::ae_query::AeQuerySpawner>,
     seen: &mut crate::execset::SeenSet,
     executed: &mut ExecutedSet,
     desired: Option<&snapshot_protocol::compute_desired::ComputeDesired>,
@@ -680,6 +689,18 @@ pub async fn wfops_tick(
             // this cell, defer (no record, no seen mark): the op stays
             // PENDING and is re-pulled next tick.
             if crate::d1ops::is_d1_kind(&op.kind) && order.is_blocked(&op.resource_key) {
+                continue;
+            }
+            // AE_QUERY: spawn-and-continue. Analytics queries run up to
+            // 30 s; inline execution would stall every op behind them in
+            // this serial loop. Pure reads carry no ordering coupling to
+            // writes, so the spawner runs them concurrently and each task
+            // acks its own op. No spawner (or a saturated one) leaves the
+            // op PENDING — fail closed, never a fake outcome.
+            if op.kind == crate::ae_query::AE_QUERY_KIND {
+                if let Some(sp) = ae_spawner {
+                    sp.try_spawn(op);
+                }
                 continue;
             }
             let ack = match op.kind.as_str() {
@@ -744,29 +765,6 @@ pub async fn wfops_tick(
                             status: a.status,
                             result: a.result,
                             error: a.error,
-                        }
-                    }
-                    None => continue,
-                },
-                // AE_QUERY: Analytics Engine SQL over the object-store
-                // parquet mirror. Pure read — never journaled; no store on
-                // this cell means the capability is absent and the op stays
-                // PENDING (fail closed, never a fake outcome).
-                crate::ae_query::AE_QUERY_KIND => match ae_store {
-                    Some(store) => {
-                        match crate::ae_query::execute_query_op(store, op.payload.clone()).await {
-                            Ok(r) => CellOpAck {
-                                seq: op.seq,
-                                status: "DONE",
-                                result: serde_json::to_value(&r).ok(),
-                                error: None,
-                            },
-                            Err(e) => CellOpAck {
-                                seq: op.seq,
-                                status: "FAILED",
-                                result: None,
-                                error: Some(e),
-                            },
                         }
                     }
                     None => continue,
@@ -843,6 +841,167 @@ pub fn ack_batches(acks: &[CellOpAck], budget: usize) -> Vec<std::ops::Range<usi
 mod tests {
     use super::*;
 
+    /// AE_QUERY spawn-and-continue: query ops never execute inline in
+    /// the tick — the tick's own ack count/batch carries nothing for
+    /// them; each spawned task posts its outcome independently.
+    #[tokio::test]
+    async fn ae_query_spawns_outside_the_tick() {
+        use std::sync::Mutex;
+        // One parquet part for tenant t1/weather.
+        use arrow::array::{Float64Array, StringArray, TimestampNanosecondArray};
+        use arrow::datatypes::{DataType, Field, Schema, TimeUnit};
+        use arrow::record_batch::RecordBatch;
+        let schema = std::sync::Arc::new(Schema::new(vec![
+            Field::new("tenant", DataType::Utf8, false),
+            Field::new(
+                "ts",
+                DataType::Timestamp(TimeUnit::Nanosecond, Some("UTC".into())),
+                false,
+            ),
+            Field::new("blob1", DataType::Utf8, true),
+            Field::new("double1", DataType::Float64, true),
+        ]));
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                std::sync::Arc::new(StringArray::from(vec!["t1", "t1"])),
+                std::sync::Arc::new(
+                    TimestampNanosecondArray::from(vec![1, 2]).with_timezone("UTC"),
+                ),
+                std::sync::Arc::new(StringArray::from(vec![Some("x"), Some("y")])),
+                std::sync::Arc::new(Float64Array::from(vec![Some(4.0), Some(6.0)])),
+            ],
+        )
+        .unwrap();
+        let mut buf = Vec::new();
+        {
+            let mut w = parquet::arrow::ArrowWriter::try_new(&mut buf, schema, None).unwrap();
+            w.write(&batch).unwrap();
+            w.close().unwrap();
+        }
+        let store: std::sync::Arc<dyn vrt_objstore::ObjectStore> =
+            std::sync::Arc::new(vrt_objstore::MemoryStore::new());
+        let seg = vrt_securefs::segment_encode("t1");
+        store
+            .put(
+                &format!("ae/{seg}/weather/dt=2026-01-02/part-abc-0.parquet"),
+                &buf,
+            )
+            .await
+            .unwrap();
+
+        // Mock plane: GET serves two AE ops; POST ack bodies are recorded.
+        let ops_json = serde_json::json!({
+            "data": {"ops": [
+                {"id":"aq-1","seq":11,"kind":"AE_QUERY","workerId":"w1","resourceKey":"weather",
+                 "payload":{"tenant":"t1","dataset":"weather","sql":"SELECT avg(double1) AS v FROM weather"},
+                 "expiresAt": 9999999999i64},
+                {"id":"aq-2","seq":12,"kind":"AE_QUERY","workerId":"w1","resourceKey":"weather",
+                 "payload":{"tenant":"t1","dataset":"weather","sql":"SELECT count(*) AS n FROM weather"},
+                 "expiresAt": 9999999999i64}
+            ]}
+        })
+        .to_string();
+        let ack_bodies: std::sync::Arc<Mutex<Vec<serde_json::Value>>> =
+            std::sync::Arc::new(Mutex::new(Vec::new()));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let rec = ack_bodies.clone();
+        let _plane = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    return;
+                };
+                let ops = ops_json.clone();
+                let rec = rec.clone();
+                tokio::spawn(async move {
+                    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+                    let mut buf = vec![0u8; 262144];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                    let line = req.lines().next().unwrap_or("").to_string();
+                    let (status, body) = if line.starts_with("POST ") && line.contains("-ops/ack") {
+                        if let Some(pos) = req.find("\r\n\r\n") {
+                            let raw = &req[pos + 4..];
+                            if let Ok(v) = serde_json::from_str::<serde_json::Value>(raw) {
+                                rec.lock().unwrap().push(v);
+                            }
+                        }
+                        ("200 OK", "{}".to_string())
+                    } else if line.starts_with("GET ") && line.contains("/cell-ops") {
+                        ("200 OK", ops)
+                    } else {
+                        ("404 Not Found", "{}".to_string())
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 {status}\r\ncontent-length: {}\r\ncontent-type: application/json\r\nconnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+        let base = format!("http://127.0.0.1:{port}");
+        let src = HttpCellOpsSource::new(
+            &base,
+            "cell-1",
+            "t".into(),
+            std::time::Duration::from_secs(2),
+        )
+        .unwrap();
+        let sink = HttpCellOpsAckSink::new(
+            &base,
+            "cell-1",
+            "t".into(),
+            std::time::Duration::from_secs(2),
+        )
+        .unwrap();
+        let spawner = crate::ae_query::AeQuerySpawner::new(store, sink.clone());
+        let mut seen = crate::execset::SeenSet::default();
+        let mut executed = crate::execset::ExecutedSet::memory();
+        let guard = crate::d1ops::D1OrderGuard::default();
+
+        let inline = wfops_tick(
+            &src,
+            &sink,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some(&spawner),
+            &mut seen,
+            &mut executed,
+            None,
+            &guard,
+            8,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            inline, 0,
+            "spawned queries never count as inline executions"
+        );
+
+        spawner.quiesce().await;
+        // Two independent ack POSTs — one per spawned task — each DONE
+        // with its own query result.
+        let bodies = ack_bodies.lock().unwrap();
+        assert_eq!(bodies.len(), 2, "each query acks independently: {bodies:?}");
+        let mut seqs: Vec<i64> = bodies
+            .iter()
+            .map(|b| b["acks"][0]["seq"].as_i64().unwrap())
+            .collect();
+        seqs.sort();
+        assert_eq!(seqs, vec![11, 12]);
+        for b in bodies.iter() {
+            assert_eq!(b["acks"][0]["status"], "DONE");
+            assert!(b["acks"][0]["result"]["rows_json"].is_string());
+        }
+    }
+
     #[test]
     fn ack_batches_respect_byte_budget() {
         let big = |seq: i64| CellOpAck {
@@ -856,7 +1015,8 @@ mod tests {
         assert!(ranges.len() > 1);
         let mut covered = 0;
         for r in &ranges {
-            let body = serde_json::to_vec(&serde_json::json!({ "acks": &acks[r.clone()] })).unwrap();
+            let body =
+                serde_json::to_vec(&serde_json::json!({ "acks": &acks[r.clone()] })).unwrap();
             assert!(body.len() <= 16 * 1024 * 1024, "batch {} bytes", body.len());
             assert_eq!(r.start, covered);
             covered = r.end;
@@ -864,7 +1024,12 @@ mod tests {
         assert_eq!(covered, 64);
         // Small acks stay in one POST.
         let small: Vec<CellOpAck> = (1..=64)
-            .map(|seq| CellOpAck { seq, status: "DONE", result: None, error: None })
+            .map(|seq| CellOpAck {
+                seq,
+                status: "DONE",
+                result: None,
+                error: None,
+            })
             .collect();
         assert_eq!(ack_batches(&small, CELL_OPS_ACK_BATCH_BYTES), vec![0..64]);
         assert!(ack_batches(&[], CELL_OPS_ACK_BATCH_BYTES).is_empty());
@@ -916,7 +1081,7 @@ mod tests {
             }]
         }))
         .unwrap()
-}
+    }
 
     fn op(seq: i64, kind: &str, payload: serde_json::Value) -> CellOp {
         CellOp {
