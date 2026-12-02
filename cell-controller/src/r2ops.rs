@@ -6,7 +6,7 @@
 //! plane is the only writer of op rows and resolves `(tenantId, bucketId)`
 //! from the signed registry row. The cell NEVER takes a physical key or
 //! prefix from the payload: it validates id SHAPES
-//! (`purge::valid_purge_tenant` / `valid_r2_purge_id`) and the backend
+//! (`purge::valid_purge_tenant` / `valid_r2_data_id`) and the backend
 //! derives `vrt/{tenant}/{bucket}/…` (segment-encoded) itself. Payloads are
 //! `deny_unknown_fields`, so a forged `prefix`/`physicalKey` is rejected.
 //!
@@ -48,6 +48,8 @@ pub const R2_OP_KINDS: &[&str] = &[
     "R2_PUT",
     "R2_DELETE",
     "R2_STATS",
+    "R2_PROXY_PROBE",
+    "R2_PROXY_DETACH",
 ];
 
 pub fn is_r2_kind(kind: &str) -> bool {
@@ -56,7 +58,13 @@ pub fn is_r2_kind(kind: &str) -> bool {
 
 /// Kinds that never mutate the bucket: re-executing one on redelivery
 /// is safe, so its (up to ~5.6 MiB) result is never journaled.
-pub const R2_READ_KINDS: &[&str] = &["R2_LIST", "R2_HEAD", "R2_GET", "R2_STATS"];
+pub const R2_READ_KINDS: &[&str] = &[
+    "R2_LIST",
+    "R2_HEAD",
+    "R2_GET",
+    "R2_STATS",
+    "R2_PROXY_DETACH",
+];
 /// Stats scan bounds: the control plane shows `truncated` when a bucket
 /// exceeds these; it never blocks an op forever on a huge bucket.
 const R2_STATS_MAX_OBJECTS: usize = 20_000;
@@ -96,7 +104,7 @@ struct R2Scope {
 }
 
 fn valid_scope(scope: &R2Scope) -> bool {
-    purge::valid_purge_tenant(&scope.tenant_id) && purge::valid_r2_purge_id(&scope.bucket_id)
+    purge::valid_purge_tenant(&scope.tenant_id) && purge::valid_r2_data_id(&scope.bucket_id)
 }
 
 #[derive(Debug, Deserialize)]
@@ -215,6 +223,8 @@ impl R2OpsExecutor {
             }
         }
         match op.kind.as_str() {
+            "R2_PROXY_DETACH" => self.check_detach(op).await,
+            "R2_PROXY_PROBE" => self.probe_mount(op).await,
             "R2_LIST" => self.list(op).await,
             "R2_HEAD" => self.head(op).await,
             "R2_GET" => self.get(op).await,
@@ -222,6 +232,132 @@ impl R2OpsExecutor {
             "R2_DELETE" => self.delete(op).await,
             "R2_STATS" => self.stats(op).await,
             _ => failed(op, "unknown r2 op kind"),
+        }
+    }
+
+    async fn check_detach(&self, op: &CellOp) -> CellOpAck {
+        let Ok(scope) = serde_json::from_value::<R2Scope>(op.payload.clone()) else {
+            return failed(op, "invalid mount scope");
+        };
+        if !scope.bucket_id.starts_with("ofp_probe_") || !valid_scope(&scope) {
+            return failed(op, "invalid mount id");
+        }
+        match self
+            .backend
+            .data_has_uploads(&scope.tenant_id, &scope.bucket_id, R2_OP_BUDGET)
+            .await
+        {
+            Ok(active) => done(op, serde_json::json!({"emptyUploads":!active})),
+            Err(_) => failed(op, "Could not check unfinished multipart uploads"),
+        }
+    }
+
+    async fn probe_mount(&self, op: &CellOp) -> CellOpAck {
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase", deny_unknown_fields)]
+        struct Probe {
+            tenant_id: String,
+            bucket_id: String,
+            #[serde(default)]
+            write_test: bool,
+        }
+        let Ok(p) = serde_json::from_value::<Probe>(op.payload.clone()) else {
+            return failed(op, "invalid mount probe");
+        };
+        let scope = R2Scope {
+            tenant_id: p.tenant_id,
+            bucket_id: p.bucket_id,
+        };
+        if !scope.bucket_id.starts_with("ofp_probe_") || !valid_scope(&scope) {
+            return failed(op, "invalid mount id");
+        }
+        // During a rolling upgrade an old Worker provider still routes every
+        // bucket to its cell default. Admit the mount only after all configured
+        // sidecars advertise this resolver.
+        let Ok(peers) = std::env::var("VRT_R2_PROVIDER_READY_URLS") else {
+            return failed(op, "R2 proxy provider checks unconfigured");
+        };
+        let http = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(Duration::from_secs(3))
+            .build()
+            .expect("HTTP client");
+        for peer in peers.split(',') {
+            if !http
+                .get(peer.trim())
+                .send()
+                .await
+                .is_ok_and(|r| r.status() == reqwest::StatusCode::NO_CONTENT)
+            {
+                return failed(op, "R2 proxy provider not ready");
+            }
+        }
+        match self
+            .backend
+            .data_list(
+                &scope.tenant_id,
+                &scope.bucket_id,
+                "",
+                None,
+                None,
+                1,
+                R2_OP_BUDGET,
+            )
+            .await
+        {
+            Ok(page) => {
+                if p.write_test {
+                    let key = format!("openflare-connection-test-{}", op.id);
+                    let bytes = op.id.as_bytes();
+                    let options = R2PutOptions {
+                        only_if: Some(vrt_provider::r2::R2Condition {
+                            etag_does_not_match: vec![vrt_provider::r2::R2EtagMatch::Wildcard],
+                            ..Default::default()
+                        }),
+                        ..Default::default()
+                    };
+                    match self
+                        .backend
+                        .data_put(
+                            &scope.tenant_id,
+                            &scope.bucket_id,
+                            &key,
+                            bytes,
+                            &options,
+                            R2_OP_BUDGET,
+                        )
+                        .await
+                    {
+                        Ok(Some(_)) => {}
+                        _ => return failed(op, "Remote conditional test write failed"),
+                    }
+                    let read = self
+                        .backend
+                        .data_get(&scope.tenant_id, &scope.bucket_id, &key, 1024, R2_OP_BUDGET)
+                        .await;
+                    if self
+                        .backend
+                        .data_delete(
+                            &scope.tenant_id,
+                            &scope.bucket_id,
+                            std::slice::from_ref(&key),
+                            R2_OP_BUDGET,
+                        )
+                        .await
+                        .is_err()
+                    {
+                        return failed(op, &format!("Cleanup failed for {key}"));
+                    }
+                    if !matches!(read,Ok(R2GetResult::Body(_,ref body)) if body==bytes) {
+                        return failed(op, "Remote read-back failed");
+                    }
+                }
+                done(
+                    op,
+                    serde_json::json!({"reachable":true,"readWrite":p.write_test,"empty":page.objects.is_empty() && page.delimited_prefixes.is_empty()}),
+                )
+            }
+            Err(_) => failed(op, "Remote bucket listing failed"),
         }
     }
 
