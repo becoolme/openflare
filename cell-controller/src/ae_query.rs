@@ -15,6 +15,39 @@ pub const MAX_SQL_BYTES: usize = 16 * 1024;
 pub const MAX_RESULT_ROWS: usize = 10_000;
 pub const MAX_RESULT_BYTES: usize = 1024 * 1024;
 pub const QUERY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+/// Per-query intermediate memory cap (aggregation hash tables, sort
+/// buffers). Output rows/bytes are separately capped; this bounds the
+/// state the executor builds to GET there. Queries run one at a time in
+/// the op loop, so the per-query cap IS the cell's worst-case query
+/// memory. Exhaustion fails the query (fail closed) — never the cell.
+pub const MAX_MEMORY_BYTES: usize = 128 * 1024 * 1024;
+
+/// Failure classification — the op layer records the message, metrics
+/// count by kind. Timeout is operationally distinct (slow tenant data
+/// or pathological SQL) from a plain execution error.
+#[derive(Debug)]
+pub enum QueryFail {
+    Timeout,
+    Failed(String),
+}
+
+impl std::fmt::Display for QueryFail {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Timeout => write!(f, "query timed out"),
+            Self::Failed(m) => write!(f, "{m}"),
+        }
+    }
+}
+
+impl QueryFail {
+    pub fn outcome(&self) -> &'static str {
+        match self {
+            Self::Timeout => "timeout",
+            Self::Failed(_) => "failed",
+        }
+    }
+}
 
 #[derive(Debug, PartialEq)]
 pub enum SqlRejection {
@@ -369,12 +402,31 @@ pub async fn run_query(
     dataset: &str,
     sql: &str,
 ) -> Result<QueryOutput, String> {
-    validate_sql(sql).map_err(|e| e.to_string())?;
+    let t0 = std::time::Instant::now();
+    let out = run_query_classified(store, tenant, dataset, sql).await;
+    let (outcome, res) = match &out {
+        Ok(_) => ("ok", None),
+        Err(f) => (f.outcome(), Some(f.to_string())),
+    };
+    crate::metrics::ae_query(outcome, t0.elapsed().as_secs_f64());
+    match res {
+        Some(msg) => Err(msg),
+        None => Ok(out.unwrap()),
+    }
+}
+
+async fn run_query_classified(
+    store: std::sync::Arc<dyn vrt_objstore::ObjectStore>,
+    tenant: &str,
+    dataset: &str,
+    sql: &str,
+) -> Result<QueryOutput, QueryFail> {
+    validate_sql(sql).map_err(|e| QueryFail::Failed(e.to_string()))?;
     let seg = vrt_securefs::segment_encode(tenant);
     let prefix = format!("ae/{seg}/{dataset}");
     let bridge: std::sync::Arc<dyn object_store::ObjectStore> =
         std::sync::Arc::new(ObjStoreBridge::new(store));
-    run_query_inner(bridge, &prefix, dataset, sql).await
+    run_query_inner(bridge, &prefix, dataset, sql, MAX_MEMORY_BYTES).await
 }
 
 /// The fixed AE parquet schema — must match `vrt-host/src/ae.rs` field for
@@ -407,18 +459,30 @@ async fn run_query_inner(
     prefix: &str,
     table_name: &str,
     sql: &str,
-) -> Result<QueryOutput, String> {
-    use datafusion::execution::context::SessionContext;
-    let ctx = SessionContext::new();
+    memory_bytes: usize,
+) -> Result<QueryOutput, QueryFail> {
+    use datafusion::execution::context::{SessionConfig, SessionContext};
+    use datafusion::execution::memory_pool::GreedyMemoryPool;
+    use datafusion::execution::runtime_env::RuntimeEnvBuilder;
+    // One deadline across planning AND execution — two independent
+    // timeouts would silently double the worst-case op-loop stall.
+    let deadline = tokio::time::Instant::now() + QUERY_TIMEOUT;
+    // Bounded intermediate memory: the pool is per-query (fresh context
+    // per query), so one tenant's aggregation cannot pressure the cell.
+    let runtime = RuntimeEnvBuilder::new()
+        .with_memory_pool(std::sync::Arc::new(GreedyMemoryPool::new(memory_bytes)))
+        .build()
+        .map_err(|e| QueryFail::Failed(format!("runtime: {e}")))?;
+    let ctx = SessionContext::new_with_config_rt(SessionConfig::new(), std::sync::Arc::new(runtime));
     let url = url::Url::parse(&format!("vrt-objstore://store/{prefix}/"))
-        .map_err(|e| format!("prefix url: {e}"))?;
+        .map_err(|e| QueryFail::Failed(format!("prefix url: {e}")))?;
     ctx.register_object_store(&url, store);
     // The AE schema is fixed by construction (vrt-host writes it), so it is
     // declared statically — inference would read part footers across the
     // dataset, an unbounded cost on large datasets for zero information.
     let listing_cfg = datafusion::datasource::listing::ListingTableConfig::new(
         datafusion::datasource::listing::ListingTableUrl::parse(url.as_str())
-            .map_err(|e| format!("table url: {e}"))?,
+            .map_err(|e| QueryFail::Failed(format!("table url: {e}")))?,
     )
     .with_listing_options(
         datafusion::datasource::listing::ListingOptions::new(std::sync::Arc::new(
@@ -428,18 +492,18 @@ async fn run_query_inner(
     )
     .with_schema(ae_schema());
     let table = datafusion::datasource::listing::ListingTable::try_new(listing_cfg)
-        .map_err(|e| format!("listing table: {e}"))?;
+        .map_err(|e| QueryFail::Failed(format!("listing table: {e}")))?;
     ctx.register_table(table_name, std::sync::Arc::new(table))
-        .map_err(|e| format!("register: {e}"))?;
-    let df = tokio::time::timeout(QUERY_TIMEOUT, ctx.sql(sql))
+        .map_err(|e| QueryFail::Failed(format!("register: {e}")))?;
+    let df = tokio::time::timeout_at(deadline, ctx.sql(sql))
         .await
-        .map_err(|_| "query timed out during planning".to_string())?
-        .map_err(|e| format!("plan: {e}"))?
+        .map_err(|_| QueryFail::Timeout)?
+        .map_err(|e| QueryFail::Failed(format!("plan: {e}")))?
         .clone();
-    let batches = tokio::time::timeout(QUERY_TIMEOUT, df.collect())
+    let batches = tokio::time::timeout_at(deadline, df.collect())
         .await
-        .map_err(|_| "query timed out".to_string())?
-        .map_err(|e| format!("execute: {e}"))?;
+        .map_err(|_| QueryFail::Timeout)?
+        .map_err(|e| QueryFail::Failed(format!("execute: {e}")))?;
     // Cap rows/bytes; JSON objects keyed by column name.
     let mut rows = Vec::new();
     let mut bytes_used = 0usize;
@@ -463,7 +527,7 @@ async fn run_query_inner(
     }
     let n = rows.len();
     Ok(QueryOutput {
-        rows_json: serde_json::to_string(&rows).map_err(|e| format!("encode: {e}"))?,
+        rows_json: serde_json::to_string(&rows).map_err(|e| QueryFail::Failed(format!("encode: {e}")))?,
         rows: n,
         truncated,
     })
@@ -618,6 +682,70 @@ mod tests {
         assert_eq!(out.rows, 1);
         let rows: serde_json::Value = serde_json::from_str(&out.rows_json).unwrap();
         assert_eq!(rows[0]["v"], 5.0);
+    }
+
+    #[tokio::test]
+    async fn memory_exhaustion_fails_closed() {
+        // A starved pool turns intermediate-state growth (aggregation
+        // hash table here) into a query error — never a cell OOM. The
+        // fail must be typed/usable, not a panic or an abort.
+        use arrow::array::{Float64Array, StringArray, TimestampNanosecondArray};
+        use arrow::datatypes::{DataType, Field, Schema, TimeUnit};
+        use arrow::record_batch::RecordBatch;
+        let schema = std::sync::Arc::new(Schema::new(vec![
+            Field::new("tenant", DataType::Utf8, false),
+            Field::new("ts", DataType::Timestamp(TimeUnit::Nanosecond, Some("UTC".into())), false),
+            Field::new("blob1", DataType::Utf8, true),
+            Field::new("double1", DataType::Float64, true),
+        ]));
+        // Enough distinct groups that the hash aggregation must grow
+        // well past the starved pool below.
+        let n = 2000usize;
+        let keys: Vec<String> = (0..n).map(|i| format!("k{:04}", i % 1000)).collect();
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                std::sync::Arc::new(StringArray::from(vec!["t1"; n])),
+                std::sync::Arc::new(
+                    TimestampNanosecondArray::from((0..n as i64).collect::<Vec<_>>()).with_timezone("UTC"),
+                ),
+                std::sync::Arc::new(StringArray::from(
+                    keys.iter().map(|k| Some(k.as_str())).collect::<Vec<_>>(),
+                )),
+                std::sync::Arc::new(Float64Array::from(vec![Some(1.0); n])),
+            ],
+        )
+        .unwrap();
+        let mut buf = Vec::new();
+        {
+            let mut w = parquet::arrow::ArrowWriter::try_new(&mut buf, schema, None).unwrap();
+            w.write(&batch).unwrap();
+            w.close().unwrap();
+        }
+        let store: std::sync::Arc<dyn vrt_objstore::ObjectStore> =
+            std::sync::Arc::new(vrt_objstore::MemoryStore::new());
+        let seg = vrt_securefs::segment_encode("t1");
+        store
+            .put(&format!("ae/{seg}/weather/dt=2026-01-02/part-abc-0.parquet"), &buf)
+            .await
+            .unwrap();
+        let bridge: std::sync::Arc<dyn object_store::ObjectStore> =
+            std::sync::Arc::new(ObjStoreBridge::new(store));
+        let prefix = format!("ae/{seg}/weather");
+        // 1 KiB pool — the 1000-group aggregation cannot fit.
+        let err = run_query_inner(
+            bridge,
+            &prefix,
+            "weather",
+            "SELECT blob1, count(*) FROM weather GROUP BY 1",
+            1024,
+        )
+        .await
+        .expect_err("starved pool fails the query");
+        assert!(
+            matches!(err, QueryFail::Failed(_)),
+            "memory exhaustion is an execution failure, not a timeout: {err}"
+        );
     }
 
     #[tokio::test]
