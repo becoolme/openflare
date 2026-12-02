@@ -102,6 +102,8 @@ pub struct AckCapabilities {
     pub queue: bool,
     #[serde(default)]
     pub queue_http_pull: bool,
+    #[serde(default)]
+    pub queue_http_dlq: bool,
     /// W2: `WorkerDesired.workflows` render wired — the control plane
     /// only admits workflow declarations onto cells that claim it.
     /// Absent on pre-W2 cells ⇒ workflow deploys 409 (fail closed).

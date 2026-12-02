@@ -160,10 +160,14 @@ standalone `of serve` loop (1 s cadence).
 
 The control plane can attach an HTTP pull consumer to a queue. A queue
 cannot simultaneously select a Worker consumer. The cell advertises
-`queueHttpPull` when the vrt-sql executor is available.
+`queueHttpPull` when the vrt-sql executor is available; dead-letter configuration
+requires the additional `queueHttpDlq` capability.
 
 `POST /api/v1/cells/{cell}/queues/{id}/consumer/http` accepts
-`{"enabled":true,"max_retries":3}`. Set `enabled` to false to remove it.
+`{"enabled":true,"max_retries":3,"dead_letter_queue":"failed-jobs"}`.
+The optional dead-letter queue name resolves within the source team and cell.
+A missing target is created automatically. The source cannot target itself.
+Set `enabled` to false to remove the consumer.
 `POST .../messages/pull` accepts `batch_size` (default 5, maximum 100)
 and `visibility_timeout_ms` (default 30000, maximum 43200000).
 `POST .../messages/ack` accepts `acks: [{lease_id}]` and
@@ -181,8 +185,16 @@ become eligible for redelivery when visibility expires. Acknowledging a
 stale receipt succeeds with no effect on a newer delivery. Retrying
 clears the receipt and applies the requested delay. The default retry
 budget allows the original delivery plus three retries; exhausted
-messages move to the local dead-message audit table. HTTP pull currently
-has no configurable dead-letter forwarding target.
+messages are forwarded to the configured dead-letter queue. Without a target,
+they leave the live queue and enter the local dead-message audit table.
+The background sweeper handles visibility expiry without another source pull,
+including after a service restart. Dead-letter forwarding preserves body,
+content type and original timestamp, with a new delivery budget on the target.
+A persistent source outbox retains failed transfers. The target commits a
+durable receipt before source removal, preventing re-enqueue after a crash
+even if the target message has already been acknowledged. An unavailable
+target leaves transfers pending while healthy source messages remain usable.
+Changing a consumer configuration waits for pending transfers to finish.
 
 Pull operation replay returns the recorded batch, including an empty
 batch, without consuming another batch. Receipts and results persist
@@ -193,7 +205,7 @@ The console exposes enable/disable, pull, acknowledge and retry actions.
 The Rust CLI uses the selected control-plane profile:
 
 ```sh
-of queues consumer http add jobs --max-retries 3
+of queues consumer http add jobs --max-retries 3 --dead-letter-queue failed-jobs
 of queues pull jobs --batch-size 5 --visibility-timeout-ms 30000
 of queues ack jobs --file receipts.json
 of queues consumer http remove jobs
