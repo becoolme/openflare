@@ -2268,7 +2268,19 @@ async fn cmd_analytics(args: &[String]) -> Result<(), String> {
         .and_then(|v| v.as_str())
         .ok_or("plane response has no op id")?;
     let out = wait_plane_op(&client, &cell, op_id, wait_ms, "analytics", "AE_QUERY").await?;
-    print_json(&out);
+    // The op result carries rows as a JSON string (`rows_json`) because the
+    // cell→plane channel is shape-agnostic; users get the decoded form.
+    match out
+        .get("rows_json")
+        .and_then(|v| v.as_str())
+        .and_then(|s| serde_json::from_str::<serde_json::Value>(s).ok())
+    {
+        Some(rows) => print_json(&serde_json::json!({
+            "rows": rows,
+            "truncated": out.get("truncated").cloned().unwrap_or(serde_json::Value::Bool(false)),
+        })),
+        None => print_json(&out),
+    }
     Ok(())
 }
 
