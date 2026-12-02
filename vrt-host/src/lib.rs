@@ -65,6 +65,7 @@ pub mod do_switch_pipeline;
 pub mod do_transfer;
 pub mod do_wal;
 pub mod endpoint;
+pub mod error_page;
 pub mod exclusion;
 pub mod geoip;
 pub mod hibernate;
