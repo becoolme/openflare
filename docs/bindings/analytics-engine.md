@@ -200,9 +200,27 @@ Freshness is bounded by the flush interval plus the sync interval
 (order of minutes) — the proxy answers over the mirrored copy, not the
 live spool.
 
-Hourly/daily rollups, compaction of small part files, and TTL
-retention are follow-up work — the layout is stable so queries written
-today keep working.
+Hourly/daily rollups and compaction of small part files are follow-up
+work — the layout is stable so queries written today keep working.
+
+### Retention
+
+Day partitions expire after `[analyticsEngine] retentionDays` (default
+**92**, CF's ~3-month semantics; clamped to [1, 3650]). An hourly
+sweeper deletes expired `dt=YYYY-MM-DD` partitions both from the local
+`ae/out/` tree and from the object-store mirror — pod disk and store
+cost stay bounded by the window. Rules:
+
+- Only well-formed `dt=YYYY-MM-DD` names are eligible. `dt=_invalid`
+  is never auto-deleted (operator-managed) — neither is anything
+  unparseable (fail closed).
+- The boundary is strict: a partition is deleted only when its day is
+  strictly before `today(UTC) - retentionDays`.
+- Sync/retention races self-heal: a part uploaded for an expired day
+  after the sweep passed is deleted by the next hourly pass.
+- Deletions are counted in
+  `vrt_host_ae_retention_deleted_total{location=local|store}`; sweep
+  errors in `vrt_host_ae_retention_errors_total`.
 
 ## Known differences from Cloudflare
 
@@ -221,8 +239,8 @@ Deliberate differences:
   (the value is also a path segment and service token).
 - `remote` accepted but has no effect.
 - No adaptive sampling/extrapolation: aggregations are exact.
-- Retention is operator-managed (CF keeps ~3 months); compaction/query
-  API are follow-up work.
+- Retention defaults to CF's ~3-month semantics (92 days,
+  operator-configurable); compaction is follow-up work.
 
 ## Unsupported keys and error shape
 
