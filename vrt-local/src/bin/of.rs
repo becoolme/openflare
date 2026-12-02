@@ -22,6 +22,9 @@ const USAGE: &str = "\
 of — Vibeploy Workers runtime CLI (standalone roots and remote control planes)
 
 USAGE:
+  of queues consumer http add|remove <name|id> [--max-retries <n>] [--profile <name>]
+  of queues pull <name|id> [--batch-size <n>] [--visibility-timeout-ms <n>]
+  of queues ack <name|id> --file <json> [--profile <name>]
   of init --root <dir> --cell <id> --tenant <id> [--mode capnp|stub]
            [--facade-dist <dir>] [--workerd <path>] [--ingress-listen <addr>]
            [--dev-allow-same-device-durability]
@@ -4436,6 +4439,9 @@ async fn cmd_queue_data(args: &[String], pos: &[String]) -> Result<(), String> {
 async fn cmd_queues(args: &[String]) -> Result<(), String> {
     let pos = positional(args);
     let action = pos.first().map(String::as_str).unwrap_or("");
+    if matches!(action, "consumer" | "pull" | "ack") {
+        return cmd_queue_http(args, &pos).await;
+    }
     if matches!(action, "update" | "send" | "stats") {
         return cmd_queue_data(args, &pos).await;
     }
@@ -5904,4 +5910,42 @@ fn cmd_do_admin(args: &[String], op: &str) -> Result<(), String> {
     } else {
         Err(format!("do-{op} status {status}: {body_out}"))
     }
+}
+
+async fn cmd_queue_http(args: &[String], pos: &[String]) -> Result<(), String> {
+    let (endpoint, body) = match pos.iter().map(String::as_str).collect::<Vec<_>>().as_slice() {
+        ["consumer","http",action,_] if *action=="add" || *action=="remove" =>
+            ("consumer/http",serde_json::json!({"enabled":*action=="add","max_retries":num_flag::<u32>(args,"--max-retries")?.unwrap_or(3)})),
+        ["pull",_] => ("messages/pull",serde_json::json!({
+            "batch_size":num_flag::<u32>(args,"--batch-size")?.unwrap_or(5),
+            "visibility_timeout_ms":num_flag::<u64>(args,"--visibility-timeout-ms")?.unwrap_or(30000)
+        })),
+        ["ack",_] => {
+            let file=arg(args,"--file").ok_or("--file required")?;
+            let bytes=std::fs::read(file).map_err(|e|format!("read acknowledgements: {e}"))?;
+            if bytes.len()>128*1024 {return Err("acknowledgements exceed 128 KiB".into());}
+            ("messages/ack",serde_json::from_slice::<serde_json::Value>(&bytes).map_err(|e|format!("acknowledgements JSON: {e}"))?)
+        }
+        _ => return Err("usage: of queues consumer http add|remove <name|id>, pull <name|id>, ack <name|id> --file <json>".into()),
+    };
+    let (client, cell, team) = plane_context(args).await?;
+    let base = format!("/api/v1/cells/{cell}/queues");
+    let id = queue_resource_id(&client, &base, &team, pos.last().unwrap()).await?;
+    let segment = vrt_local::plane::id_segment(&id)?;
+    let submitted = client
+        .post(&format!("{base}/{segment}/{endpoint}"), body)
+        .await?;
+    let op = submitted["opId"].as_str().ok_or("missing operation id")?;
+    print_json(
+        &wait_plane_op(
+            &client,
+            &cell,
+            op,
+            cell_op_wait_ms(args)?,
+            "queues",
+            endpoint,
+        )
+        .await?,
+    );
+    Ok(())
 }
