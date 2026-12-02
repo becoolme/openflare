@@ -175,18 +175,22 @@ part downloads) and returns rows inline (JSON). Boundaries:
 - Tenant isolation is structural: only the tenant's own dataset prefix
   is ever registered, so cross-tenant table names fail as unknown
   tables. The table name in SQL is the dataset name.
-- 30 s wall-clock timeout; output capped at 10k rows / 1 MiB with an
-  explicit `truncated` flag — never silent.
+- 30 s wall-clock deadline shared across planning and execution; output
+  capped at 10k rows / 1 MiB with an explicit `truncated` flag — never
+  silent. Intermediate executor state (aggregation hash tables, sort
+  buffers) is bounded by a per-query 128 MiB memory pool — exhaustion
+  fails the query, never the cell. Outcomes and wall-clock seconds are
+  counted in `vrt_cell_ae_query_total` / `vrt_cell_ae_query_seconds_total`
+  by outcome (`ok|failed|timeout`).
 - Pure read: ops are not journaled, re-execution on redelivery is safe.
 - The cell needs `[objstore]` configured (same backend shapes as
   vrt-host `[placement]`); cells without it leave ops PENDING rather
   than faking outcomes.
 - The parquet schema is declared statically (identical to the writer's)
   — no per-query schema inference cost.
-- v1 execution notes: ops run sequentially in the cell-ops loop, so one
-  query occupies the loop for its duration (≤ 30 s timeout); memory is
-  bounded by streaming scans plus the output cap, but a DataFusion
-  memory pool for high-cardinality aggregations is follow-up work.
+- v1 execution note: ops run sequentially in the cell-ops loop, so one
+  query occupies the loop for its duration (≤ 30 s deadline); bounded
+  concurrent execution is follow-up work.
 
 Freshness is bounded by the flush interval plus the sync interval
 (order of minutes) — the proxy answers over the mirrored copy, not the
