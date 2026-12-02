@@ -155,8 +155,17 @@ impl vrt_provider::kv::KvDataBackend for KvBackend {
 }
 #[derive(Debug)]
 pub enum R2Backend {
-    S3(S3R2Provider),
-    Fs(vrt_provider::r2::fs::FsR2Provider),
+    S3(std::sync::Arc<S3R2Provider>),
+    Fs(std::sync::Arc<vrt_provider::r2::fs::FsR2Provider>),
+}
+
+impl R2Backend {
+    pub fn routed(&self) -> vrt_provider::r2::mounted::MountedR2 {
+        vrt_provider::r2::mounted::MountedR2::new(match self {
+            Self::S3(p) => p.clone(),
+            Self::Fs(p) => p.clone(),
+        })
+    }
 }
 
 /// R2 data ops share this backend (one client, purge + data ops);
@@ -293,14 +302,14 @@ impl StoragePurgeExecutor {
                 multipart_ttl_ms: s3c.multipart_ttl_ms,
             })
             .map_err(|_| "storage_purge.s3 client build failed".to_string())?;
-            r2 = Some(std::sync::Arc::new(R2Backend::S3(provider)));
+            r2 = Some(std::sync::Arc::new(R2Backend::S3(provider.into())));
         } else if let Some(fsc) = &cfg.r2 {
             let provider =
                 vrt_provider::r2::fs::FsR2Provider::new(fsc.dir.clone(), fsc.max_object_bytes)
                     .map_err(|_| {
                         "storage_purge.r2 dir is not a usable 0700 directory".to_string()
                     })?;
-            r2 = Some(std::sync::Arc::new(R2Backend::Fs(provider)));
+            r2 = Some(std::sync::Arc::new(R2Backend::Fs(provider.into())));
         }
         let vectorize = match &cfg.vectorize {
             Some(v) => {
@@ -469,7 +478,9 @@ mod tests {
                 vrt_provider::kv::fs::FsKvProvider::new(root.join("kv")).unwrap(),
             ))),
             r2: Some(std::sync::Arc::new(R2Backend::Fs(
-                vrt_provider::r2::fs::FsR2Provider::new(root.join("r2"), 1024).unwrap(),
+                vrt_provider::r2::fs::FsR2Provider::new(root.join("r2"), 1024)
+                    .unwrap()
+                    .into(),
             ))),
             vectorize: Some(root.join("vectorize")),
             max_items: 3,
@@ -507,7 +518,6 @@ mod tests {
         assert_eq!(ack.status, "FAILED");
         let _ = std::fs::remove_dir_all(&dir);
     }
-
 
     #[tokio::test]
     async fn fs_vectorize_purge_is_scoped_and_complete() {

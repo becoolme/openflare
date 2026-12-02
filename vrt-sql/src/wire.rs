@@ -1754,6 +1754,9 @@ pub fn app(state: AppState) -> Router {
         .route("/streams/{id}/configure", post(k2_handler))
         .route("/streams/{id}/config", post(k2_handler))
         .route("/streams/{id}/reap", post(k2_handler))
+        .route("/queues/{id}/http-config", post(queue_handler))
+        .route("/queues/{id}/http-pull", post(queue_handler))
+        .route("/queues/{id}/http-ack", post(queue_handler))
         .route("/queues/{id}/send", post(queue_handler))
         .route("/queues/{id}/claim", post(queue_handler))
         .route("/queues/{id}/ack", post(queue_handler))
@@ -1847,6 +1850,9 @@ fn queue_bad(
 async fn queue_handler(State(state): State<AppState>, request: axum::extract::Request) -> Response {
     let started = Instant::now();
     let op: &'static str = match request.uri().path().rsplit('/').next() {
+        Some("http-config") => "http-config",
+        Some("http-pull") => "http-pull",
+        Some("http-ack") => "http-ack",
         Some("send") => "send",
         Some("claim") => "claim",
         Some("ack") => "ack",
@@ -1941,6 +1947,12 @@ async fn queue_handler(State(state): State<AppState>, request: axum::extract::Re
     let now = now_ms();
     let result: Result<serde_json::Value, crate::queue::QueueError> = (|| async {
         match op {
+            "http-config" | "http-pull" | "http-ack" => {
+                let req = serde_json::from_slice(&body).map_err(|e| crate::queue::QueueError::InvalidInput(e.to_string()))?;
+                let mut result = backend.http_operation(&queue, op, req, now).await?;
+                result["success"] = serde_json::json!(true);
+                Ok(result)
+            }
             "send" => {
                 let req: crate::queue::SendRequest =
                     serde_json::from_slice(&body).map_err(|e| {
