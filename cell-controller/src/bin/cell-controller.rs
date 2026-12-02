@@ -391,10 +391,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
                     loop {
                         tick.tick().await;
-                        match auto
-                            .tick(&*deps, std::time::Instant::now())
-                            .await
-                        {
+                        match auto.tick(&*deps, std::time::Instant::now()).await {
                             cell_controller::d1_auto::AutoOutcome::Healthy => {}
                             outcome => tracing::warn!(
                                 db = %db_for_task,
@@ -557,6 +554,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         return;
                     }
                 };
+            // AE_QUERY runs spawned and concurrent (up to
+            // AE_QUERY_CONCURRENCY at a time) so long queries never
+            // stall the serial ops behind them; each task acks directly
+            // through this same sink.
+            let ae_spawner = ae_store
+                .map(|store| cell_controller::ae_query::AeQuerySpawner::new(store, sink.clone()));
             let mut seen: cell_controller::d1ops::SeenSet = Default::default();
             let mut tick = tokio::time::interval(std::time::Duration::from_secs(2));
             loop {
@@ -574,7 +577,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     kv_exec.as_ref(),
                     r2_exec.as_ref(),
                     queue_exec.as_ref(),
-                    ae_store.as_ref(),
+                    ae_spawner.as_ref(),
                     &mut seen,
                     &mut executed,
                     desired.as_ref(),
@@ -618,7 +621,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             (Ok(src), Ok(sink)) => {
                 let ids = src.pod_ids();
                 tokio::spawn(async move {
-                    let mut shipper = cell_controller::logs::LogShipper::new(src, sink, ids, tick_every);
+                    let mut shipper =
+                        cell_controller::logs::LogShipper::new(src, sink, ids, tick_every);
                     let mut tick = tokio::time::interval(tick_every);
                     loop {
                         tick.tick().await;
@@ -669,7 +673,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         let start = end - tick_every.as_millis() as i64;
                         let r = shipper.tick(start, end).await;
                         if r.pushed {
-                            tracing::debug!(entries = r.entries, scraped = r.scraped, "usage meter batch pushed");
+                            tracing::debug!(
+                                entries = r.entries,
+                                scraped = r.scraped,
+                                "usage meter batch pushed"
+                            );
                         } else if r.scrape_failed > 0 {
                             tracing::debug!(failed = r.scrape_failed, "usage meter scrape failed");
                         }
@@ -933,9 +941,13 @@ fn build_objstore_sections(
                 endpoint: s3.endpoint.clone(),
                 region: s3.region.clone(),
                 bucket: s3.bucket.clone(),
-                access_key: String::from_utf8_lossy(&access.into_bytes()).trim().to_string(),
+                access_key: String::from_utf8_lossy(&access.into_bytes())
+                    .trim()
+                    .to_string(),
                 secret_key: vrt_objstore::sigv4::SecretString::new(
-                    String::from_utf8_lossy(&secret.into_bytes()).trim().to_string(),
+                    String::from_utf8_lossy(&secret.into_bytes())
+                        .trim()
+                        .to_string(),
                 ),
                 timeout: std::time::Duration::from_millis(s3.timeout_ms),
                 conditional_writes: s3.conditional_writes,
