@@ -288,8 +288,10 @@ mod tests {
         check_socket_path_budget(ok_root, "local").unwrap();
         let err = check_socket_path_budget(&root, "local").unwrap_err();
         assert!(format!("{err:?}").contains("socket path budget"), "{err}");
-        // Tenant names expand the path too.
-        let err2 = check_socket_path_budget(ok_root, &"t".repeat(90)).unwrap_err();
-        assert!(format!("{err2:?}").contains("socket path budget"), "{err2}");
+        // Tenant names no longer expand the path: overlong segments
+        // render as fixed-width hashed socket file names, so even a
+        // 90-char tenant fits a sane root. The budget guard now exists
+        // for the dir side only.
+        check_socket_path_budget(ok_root, &"t".repeat(90)).unwrap();
     }
 }
