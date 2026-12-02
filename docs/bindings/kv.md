@@ -61,14 +61,14 @@ config.
   bounded process-local read cache in the KV facade. It is not the
   distributed Cloudflare edge cache: entries are per facade process,
   invalidated by writes through that process, and disappear on restart.
+  A cached value and its metadata expire at the earlier of the key’s stored
+  expiration and the read cache deadline.
 - API surface: `get`, `getWithMetadata`, bulk `get` (up to 100 keys),
   `put` (`expiration`, `expirationTtl`, `metadata`), `delete`, `list`
   with a signed, TTL'd cursor.
 - Limits (`vrt-provider/src/limits.rs`): key ≤ 512 B, value ≤ 25 MiB,
   metadata ≤ 1024 B, `list` `limit` ≤ 1000, bulk get ≤ 100 keys and ≤
   25 MiB of response, `expirationTtl` ≥ 60 s, `expiration` ≥ now + 60 s.
-- There is no Cloudflare-style hot read replica / edge cache; every op
-  hits the configured backend.
 
 ## Unsupported keys and error shape
 

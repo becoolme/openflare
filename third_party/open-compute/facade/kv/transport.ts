@@ -13,7 +13,7 @@ const MIN_EXPIRATION_TTL_SECONDS = 60;
 const LOCAL_CACHE_STATUS = null;
 
 type KvReadType = "text" | "json" | "arrayBuffer" | "stream";
-interface KvReadOptions {
+export interface KvReadOptions {
   type: KvReadType;
   cacheTtl: number | undefined;
 }
@@ -23,7 +23,7 @@ interface KvPutOptions {
   metadata?: unknown;
   metadataPresent: boolean;
 }
-interface KvEntry<T> {
+export interface KvEntry<T> {
   value: T | null;
   metadata: unknown;
   expiration: number | null;
@@ -550,6 +550,11 @@ function normalizeListCursor(value: unknown): string | undefined {
   return value;
 }
 
+// Internal extension point. The cache needs the provider's absolute expiry,
+// which is part of the frame but not part of the public KV read result.
+export const readSingle = Symbol("readSingle");
+export type SingleReadOperation = "get" | "get-with-metadata";
+
 export class KVNamespace extends WorkerEntrypoint<
   BindingEnv,
   ResourceBindingProps
@@ -632,6 +637,15 @@ export class KVNamespace extends WorkerEntrypoint<
     return decodeBulkEntries(response, keys.length);
   }
 
+  protected async [readSingle](
+    operation: SingleReadOperation,
+    key: string,
+    options: KvReadOptions,
+  ): Promise<KvEntry<unknown>> {
+    const [entry] = await this.#entries(operation, [key], options);
+    return { ...entry, value: await decodeStreamValue(entry.value, options.type) };
+  }
+
   async get(
     keyOrKeys: string | string[],
     typeOrOptions?: unknown,
@@ -643,8 +657,8 @@ export class KVNamespace extends WorkerEntrypoint<
     for (const key of keys) assertKey(key);
     const options = getOptions(typeOrOptions, many);
     if (!many) {
-      const [entry] = await this.#entries("get", keys, options);
-      return decodeStreamValue(entry.value, options.type);
+      const entry = await this[readSingle]("get", keys[0]!, options);
+      return entry.value;
     }
     const entries = await this.#entries("get-many", keys, options);
     const result = new Map<string, unknown>();
@@ -663,11 +677,8 @@ export class KVNamespace extends WorkerEntrypoint<
     for (const key of keys) assertKey(key);
     const options = getOptions(typeOrOptions, many);
     if (!many) {
-      const [entry] = await this.#entries("get-with-metadata", keys, options);
-      return metadataResult(
-        await decodeStreamValue(entry.value, options.type),
-        entry.metadata,
-      );
+      const entry = await this[readSingle]("get-with-metadata", keys[0]!, options);
+      return metadataResult(entry.value, entry.metadata);
     }
     const entries = await this.#entries("get-many", keys, options);
     const result = new Map<
