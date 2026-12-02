@@ -154,3 +154,51 @@ standalone `of serve` loop (1 s cadence).
   — provider wire and end-to-end tests.
 - `vrt-sql/tests/queue_tests.rs` — queue backend tests.
 - `vrt-host/tests/delivery_e2e.rs` — dispatch/delivery end-to-end tests.
+
+
+## HTTP pull consumers
+
+The control plane can attach an HTTP pull consumer to a queue. A queue
+cannot simultaneously select a Worker consumer. The cell advertises
+`queueHttpPull` when the vrt-sql executor is available.
+
+`POST /api/v1/cells/{cell}/queues/{id}/consumer/http` accepts
+`{"enabled":true,"max_retries":3}`. Set `enabled` to false to remove it.
+`POST .../messages/pull` accepts `batch_size` (default 5, maximum 100)
+and `visibility_timeout_ms` (default 30000, maximum 43200000).
+`POST .../messages/ack` accepts `acks: [{lease_id}]` and
+`retries: [{lease_id, delay_seconds}]` (delay 0–86400 seconds).
+
+These management operations return 202 with an `opId`. Fetch
+`GET /api/v1/cells/{cell}/ops/{opId}?waitMs=12000` for the completed
+result. A pull returns `messages` and `message_backlog_count`.
+Messages carry `id`, `lease_id`, `attempts`, `timestamp_ms`,
+`metadata["CF-Content-Type"]`, and `body`. Text is UTF-8, JSON and
+bytes are base64. V8 messages cannot be decoded by HTTP consumers.
+
+Each message has an independent durable receipt. Unsettled messages
+become eligible for redelivery when visibility expires. Acknowledging a
+stale receipt succeeds with no effect on a newer delivery. Retrying
+clears the receipt and applies the requested delay. The default retry
+budget allows the original delivery plus three retries; exhausted
+messages move to the local dead-message audit table. HTTP pull currently
+has no configurable dead-letter forwarding target.
+
+Pull operation replay returns the recorded batch, including an empty
+batch, without consuming another batch. Receipts and results persist
+with the queue database. Replay records are retained for the message
+retention window; management operations expire after one hour.
+
+The console exposes enable/disable, pull, acknowledge and retry actions.
+The Rust CLI uses the selected control-plane profile:
+
+```sh
+of queues consumer http add jobs --max-retries 3
+of queues pull jobs --batch-size 5 --visibility-timeout-ms 30000
+of queues ack jobs --file receipts.json
+of queues consumer http remove jobs
+```
+
+The management transport uses OpenFlare paths and asynchronous operations.
+Cloudflare's pull-consumer reference defines the payload and delivery
+behavior: <https://developers.cloudflare.com/queues/configuration/pull-consumers/>.

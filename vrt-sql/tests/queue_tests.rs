@@ -1639,3 +1639,143 @@ async fn wire_internal_stats_reports_d1_shape_and_queue_metrics() {
         "{body}"
     );
 }
+
+#[tokio::test]
+async fn http_pull_receipts_replay_partial_retry_and_expiry() {
+    use serde_json::json;
+    let tmp = TempDir::new().unwrap();
+    let (_, be) = backend(&tmp);
+    let q = qid();
+    be.send(&q, &[msg(b"a", "text"), msg(b"b", "bytes")], NOW)
+        .await
+        .unwrap();
+    be.http_operation(
+        &q,
+        "http-config",
+        json!({"requestId":"enable","enabled":true}),
+        NOW,
+    )
+    .await
+    .unwrap();
+    assert!(be
+        .claim(&q, "dispatcher", 1000, 1, None, 1000, NOW)
+        .await
+        .is_err());
+    let req = json!({"requestId":"pull1","batch_size":2,"visibility_timeout_ms":1000});
+    let batch = be
+        .http_operation(&q, "http-pull", req.clone(), NOW)
+        .await
+        .unwrap();
+    assert_eq!(batch["messages"].as_array().unwrap().len(), 2);
+    assert_ne!(
+        batch["messages"][0]["lease_id"],
+        batch["messages"][1]["lease_id"]
+    );
+    assert_eq!(
+        be.http_operation(&q, "http-pull", req, NOW + 100)
+            .await
+            .unwrap(),
+        batch
+    );
+    let empty = be
+        .http_operation(&q, "http-pull", json!({"requestId":"empty"}), NOW + 100)
+        .await
+        .unwrap();
+    assert!(empty["messages"].as_array().unwrap().is_empty());
+    let a = &batch["messages"][0]["lease_id"];
+    let b = &batch["messages"][1]["lease_id"];
+    let settle = json!({"requestId":"settle1","acks":[{"lease_id":a}],"retries":[{"lease_id":b,"delay_seconds":1}]});
+    let result = be
+        .http_operation(&q, "http-ack", settle.clone(), NOW + 200)
+        .await
+        .unwrap();
+    assert_eq!(result["ackCount"], 1);
+    assert_eq!(result["retryCount"], 1);
+    assert_eq!(
+        be.http_operation(&q, "http-ack", settle, NOW + 300)
+            .await
+            .unwrap(),
+        result
+    );
+    let empty = be
+        .http_operation(&q, "http-pull", json!({"requestId":"delay"}), NOW + 1000)
+        .await
+        .unwrap();
+    assert!(empty["messages"].as_array().unwrap().is_empty());
+    let next = be
+        .http_operation(
+            &q,
+            "http-pull",
+            json!({"requestId":"pull2","visibility_timeout_ms":1000}),
+            NOW + 1200,
+        )
+        .await
+        .unwrap();
+    assert_eq!(next["messages"][0]["attempts"], 2);
+    let expired = be
+        .http_operation(&q, "http-pull", json!({"requestId":"pull3"}), NOW + 2200)
+        .await
+        .unwrap();
+    assert_eq!(expired["messages"][0]["attempts"], 3);
+    assert_ne!(
+        expired["messages"][0]["lease_id"],
+        next["messages"][0]["lease_id"]
+    );
+    let stale=be.http_operation(&q,"http-ack",json!({"requestId":"stale","acks":[{"lease_id":next["messages"][0]["lease_id"]}],"retries":[]}),NOW+2201).await.unwrap();
+    assert_eq!(stale["ackCount"], 0);
+    assert_eq!(be.metrics(&q, NOW + 2202).await.unwrap().backlog_count, 1);
+    be.http_operation(&q,"http-ack",json!({"requestId":"final","acks":[{"lease_id":expired["messages"][0]["lease_id"]}],"retries":[]}),NOW+2203).await.unwrap();
+    assert_eq!(be.metrics(&q, NOW + 2204).await.unwrap().backlog_count, 0);
+}
+
+#[tokio::test]
+async fn http_pull_concurrency_restart_and_retry_budget() {
+    use serde_json::json;
+    let tmp = TempDir::new().unwrap();
+    let (reg, be) = backend(&tmp);
+    let q = qid();
+    be.send(&q, &[msg(b"a", "text"), msg(b"b", "text")], NOW)
+        .await
+        .unwrap();
+    be.http_operation(
+        &q,
+        "http-config",
+        json!({"requestId":"enable","enabled":true,"max_retries":0}),
+        NOW,
+    )
+    .await
+    .unwrap();
+    let (a, b) = tokio::join!(
+        be.http_operation(
+            &q,
+            "http-pull",
+            json!({"requestId":"a","batch_size":1,"visibility_timeout_ms":1000}),
+            NOW
+        ),
+        be.http_operation(
+            &q,
+            "http-pull",
+            json!({"requestId":"b","batch_size":1,"visibility_timeout_ms":1000}),
+            NOW
+        )
+    );
+    let (a, b) = (a.unwrap(), b.unwrap());
+    assert_ne!(a["messages"][0]["id"], b["messages"][0]["id"]);
+    drop(be);
+    drop(reg);
+    let (_, be) = backend(&tmp);
+    assert_eq!(
+        be.http_operation(&q, "http-pull", json!({"requestId":"a"}), NOW + 500)
+            .await
+            .unwrap(),
+        a
+    );
+    let exhausted = be
+        .http_operation(&q, "http-pull", json!({"requestId":"c"}), NOW + 1000)
+        .await
+        .unwrap();
+    assert!(exhausted["messages"].as_array().unwrap().is_empty());
+    let stats = be.metrics(&q, NOW + 1001).await.unwrap();
+    assert_eq!(stats.backlog_count, 0);
+    assert_eq!(stats.dead_count, 2);
+}
