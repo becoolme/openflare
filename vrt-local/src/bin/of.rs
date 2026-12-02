@@ -280,6 +280,7 @@ async fn run(args: Vec<String>) -> Result<(), String> {
         "profiles" => cmd_profiles(&args[1..]),
         "whoami" => cmd_whoami(&args[1..]).await,
         "kv" => cmd_kv(&args[1..]).await,
+        "analytics" | "ae" => cmd_analytics(&args[1..]).await,
         "r2" => cmd_r2(&args[1..]).await,
         "d1" => cmd_d1(&args[1..]).await,
         "queues" => cmd_queues(&args[1..]).await,
@@ -2242,6 +2243,33 @@ async fn wait_plane_op(
         )),
         other => Err(format!("{label} {kind} op {op_id} returned unknown status {other}")),
     }
+}
+
+async fn cmd_analytics(args: &[String]) -> Result<(), String> {
+    let pos = positional(args);
+    if pos.len() != 2 || pos[0] != "query" {
+        return Err("usage: of analytics query <dataset> --sql <text> | --file <path|-> [--wait-ms <n>]".into());
+    }
+    let dataset = &pos[1];
+    if dataset.is_empty() || dataset.len() > 256 || !dataset.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
+        return Err("dataset must match [A-Za-z0-9_]{1,256}".into());
+    }
+    let sql = d1_sql_input(args)?;
+    let wait_ms = cell_op_wait_ms(args)?;
+    let (client, cell, team) = plane_context(args).await?;
+    let submitted = client
+        .post(
+            &format!("/api/v1/cells/{cell}/analytics/query"),
+            serde_json::json!({"teamId": team, "dataset": dataset, "sql": sql}),
+        )
+        .await?;
+    let op_id = submitted
+        .get("opId")
+        .and_then(|v| v.as_str())
+        .ok_or("plane response has no op id")?;
+    let out = wait_plane_op(&client, &cell, op_id, wait_ms, "analytics", "AE_QUERY").await?;
+    print_json(&out);
+    Ok(())
 }
 
 async fn kv_cell_op(

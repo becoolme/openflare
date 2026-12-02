@@ -128,6 +128,25 @@ pub struct FileGetOutcome {
 pub trait ObjectStore: Send + Sync {
     /// Read an object; returns `Ok(None)` if it does not exist.
     async fn get(&self, key: &str) -> Result<Option<StoredObject>, StoreError>;
+    /// Read `[start, start+len)` of an object; returns `Ok(None)` if the key
+    /// does not exist. A range reaching past the end returns the short tail
+    /// (HTTP Range semantics) — never an error, never zero-fill. The default
+    /// reads the whole object and slices; backends override with native range
+    /// reads (S3 `Range` header, fs seek) — parquet query execution depends on
+    /// the override being real, the default is a correctness floor only.
+    async fn get_range(
+        &self,
+        key: &str,
+        start: u64,
+        len: u64,
+    ) -> Result<Option<Vec<u8>>, StoreError> {
+        let Some(obj) = self.get(key).await? else {
+            return Ok(None);
+        };
+        let start = start.min(obj.body.len() as u64) as usize;
+        let end = (start as u64).saturating_add(len).min(obj.body.len() as u64) as usize;
+        Ok(Some(obj.body[start..end].to_vec()))
+    }
     /// Metadata only; returns `Ok(None)` if it does not exist.
     async fn head(&self, key: &str) -> Result<Option<ObjectMeta>, StoreError>;
     /// Write only if the key does not exist. Conflict -> `PreconditionFailed`.
