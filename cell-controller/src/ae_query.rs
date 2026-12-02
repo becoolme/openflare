@@ -295,6 +295,7 @@ impl object_store::ObjectStore for ObjStoreBridge {
 
 // ===================== execution =====================
 
+#[derive(Debug)]
 pub struct QueryOutput {
     /// JSON rows: array of objects, column order stable per row.
     pub rows_json: String,
@@ -434,6 +435,68 @@ mod tests {
         );
         assert_eq!(validate_sql("").unwrap_err(), SqlRejection::Empty);
         assert_eq!(validate_sql("   ").unwrap_err(), SqlRejection::Empty);
+    }
+
+    #[tokio::test]
+    async fn executes_select_over_memorystore_parquet() {
+        use arrow::array::{Float64Array, StringArray, TimestampNanosecondArray};
+        use arrow::datatypes::{DataType, Field, Schema, TimeUnit};
+        use arrow::record_batch::RecordBatch;
+        // Write one real parquet part into a MemoryStore at the AE layout key.
+        let schema = std::sync::Arc::new(Schema::new(vec![
+            Field::new("tenant", DataType::Utf8, false),
+            Field::new("ts", DataType::Timestamp(TimeUnit::Nanosecond, Some("UTC".into())), false),
+            Field::new("blob1", DataType::Utf8, true),
+            Field::new("double1", DataType::Float64, true),
+        ]));
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                std::sync::Arc::new(StringArray::from(vec!["t1", "t1", "t1"])),
+                std::sync::Arc::new(TimestampNanosecondArray::from(vec![1, 2, 3]).with_timezone("UTC")),
+                std::sync::Arc::new(StringArray::from(vec![Some("a"), Some("b"), Some("a")])),
+                std::sync::Arc::new(Float64Array::from(vec![Some(1.0), Some(2.0), Some(3.0)])),
+            ],
+        )
+        .unwrap();
+        let mut buf = Vec::new();
+        {
+            let mut w = parquet::arrow::ArrowWriter::try_new(&mut buf, schema, None).unwrap();
+            w.write(&batch).unwrap();
+            w.close().unwrap();
+        }
+        let store: std::sync::Arc<dyn vrt_objstore::ObjectStore> =
+            std::sync::Arc::new(vrt_objstore::MemoryStore::new());
+        let seg = vrt_securefs::segment_encode("t1");
+        let key = format!("ae/{seg}/weather/dt=2026-01-02/part-abc-0.parquet");
+        store.put(&key, &buf).await.unwrap();
+
+        let out = run_query(
+            store,
+            "t1",
+            "weather",
+            "SELECT blob1, avg(double1) AS v FROM weather GROUP BY 1 ORDER BY 1",
+        )
+        .await
+        .expect("query runs");
+        assert_eq!(out.rows, 2);
+        assert!(!out.truncated);
+        let rows: serde_json::Value = serde_json::from_str(&out.rows_json).unwrap();
+        assert_eq!(rows[0]["blob1"], "a");
+        assert_eq!(rows[0]["v"], 2.0);
+        assert_eq!(rows[1]["blob1"], "b");
+    }
+
+    #[tokio::test]
+    async fn cross_tenant_table_is_unknown() {
+        // The structural isolation test: even if SQL names another dataset,
+        // only the tenant's own table exists — execution must fail.
+        let store: std::sync::Arc<dyn vrt_objstore::ObjectStore> =
+            std::sync::Arc::new(vrt_objstore::MemoryStore::new());
+        let err = run_query(store, "t1", "weather", "SELECT * FROM other_dataset")
+            .await
+            .unwrap_err();
+        assert!(err.contains("other_dataset") || err.contains("schema infer") || err.contains("plan"), "err: {err}");
     }
 
     #[test]
