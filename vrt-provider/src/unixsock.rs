@@ -175,16 +175,34 @@ where
 #[cfg(test)]
 mod tests {
     /// T34e: a too-long socket path fails closed BEFORE bind —
-    /// never a bare ENAMETOOLONG.
+    /// never a bare ENAMETOOLONG. Tenant ids no longer reach the path
+    /// unbounded (overlong segments hash to fixed-width file names), so
+    /// the overlong case is the dir side: a deep listener root.
     #[test]
     fn bind_listener_rejects_overlong_socket_path() {
-        let dir = std::env::temp_dir().join(format!("vrt-usock-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("vrt-usock-{}-{}", std::process::id(), "d".repeat(120)));
         let tenant = "t".repeat(200);
         let err = super::bind_listener(&dir, &tenant).unwrap_err();
         assert!(
             err.to_string().contains("bytes") || err.to_string().contains("socket"),
             "{err}"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The whole point of the bounded encoding: a tenant id far beyond
+    /// the old unbounded percent-encoding budget now binds fine because
+    /// its socket file name is a fixed-width hash.
+    #[test]
+    fn bind_listener_accepts_overlong_tenant_id() {
+        if !unix_enabled() {
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("vrt-usock-{}", std::process::id()));
+        let tenant = "t".repeat(200);
+        let listener = super::bind_listener(&dir, &tenant)
+            .unwrap_or_else(|e| panic!("200-char tenant must bind under hashed names: {e}"));
+        drop(listener);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
