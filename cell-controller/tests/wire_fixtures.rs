@@ -172,6 +172,8 @@ fn desired_ack_fixture() {
             assets: true,
             d1: true,
             queue: true,
+            queue_http_pull: true,
+            queue_http_dlq: true,
             workflows: true,
             workflows_ops: true,
             d1_cell_ops: true,
