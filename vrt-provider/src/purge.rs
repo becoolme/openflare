@@ -55,6 +55,11 @@ pub fn valid_r2_purge_id(id: &str) -> bool {
     valid_purge_target_id(id) && id.starts_with("vrt-") && id.len() > "vrt-".len()
 }
 
+/// Data operations may also target an authenticated per-bucket mount.
+pub fn valid_r2_data_id(id: &str) -> bool {
+    valid_r2_purge_id(id) || crate::r2::mounted::is_mount(id)
+}
+
 /// Team/tenant identity carried by the op payload — bounded,
 /// `[A-Za-z0-9_-]` (cuids and team ids never need more).
 pub fn valid_purge_tenant(id: &str) -> bool {

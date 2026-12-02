@@ -2268,6 +2268,15 @@ impl EngineRegistry {
     }
 
     /// T36: diagnostics snapshot (read-only, for the auth-protected endpoint).
+    /// Queue engines currently owned by this service, including fsync-only mode.
+    pub fn queue_ids(&self) -> Vec<String> {
+        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.engines.keys()
+            .filter(|(kind, _)| *kind == crate::paths::ResourceKind::Queue)
+            .map(|(_, id)| id.clone())
+            .collect()
+    }
+
     pub fn diagnostics(&self) -> Vec<DbDiag> {
         let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let mut out: Vec<DbDiag> = state.diag.values().cloned().collect();

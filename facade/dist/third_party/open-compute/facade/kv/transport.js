@@ -444,6 +444,7 @@ function normalizeListCursor(value) {
     if (typeof value !== "string") throw new TypeError("KV_INVALID_OPTIONS");
     return value;
 }
+export const readSingle = Symbol("readSingle");
 export class KVNamespace extends WorkerEntrypoint {
     #props() {
         const props = this.ctx.props;
@@ -488,6 +489,15 @@ export class KVNamespace extends WorkerEntrypoint {
         }
         return decodeBulkEntries(response, keys.length);
     }
+    async [readSingle](operation, key, options) {
+        const [entry] = await this.#entries(operation, [
+            key
+        ], options);
+        return {
+            ...entry,
+            value: await decodeStreamValue(entry.value, options.type)
+        };
+    }
     async get(keyOrKeys, typeOrOptions) {
         const many = Array.isArray(keyOrKeys);
         const keys = many ? keyOrKeys : [
@@ -497,8 +507,8 @@ export class KVNamespace extends WorkerEntrypoint {
         for (const key of keys)assertKey(key);
         const options = getOptions(typeOrOptions, many);
         if (!many) {
-            const [entry] = await this.#entries("get", keys, options);
-            return decodeStreamValue(entry.value, options.type);
+            const entry = await this[readSingle]("get", keys[0], options);
+            return entry.value;
         }
         const entries = await this.#entries("get-many", keys, options);
         const result = new Map();
@@ -516,8 +526,8 @@ export class KVNamespace extends WorkerEntrypoint {
         for (const key of keys)assertKey(key);
         const options = getOptions(typeOrOptions, many);
         if (!many) {
-            const [entry] = await this.#entries("get-with-metadata", keys, options);
-            return metadataResult(await decodeStreamValue(entry.value, options.type), entry.metadata);
+            const entry = await this[readSingle]("get-with-metadata", keys[0], options);
+            return metadataResult(entry.value, entry.metadata);
         }
         const entries = await this.#entries("get-many", keys, options);
         const result = new Map();

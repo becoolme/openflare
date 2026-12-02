@@ -34,7 +34,7 @@ use reqwest::Client;
 use serde::Deserialize;
 use std::collections::BTreeMap;
 use std::fmt;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use super::wire::{
@@ -92,7 +92,6 @@ impl fmt::Debug for S3Config {
             .field("endpoint", &self.endpoint)
             .field("region", &self.region)
             .field("bucket", &self.bucket)
-            .field("access_key", &self.access_key)
             .field("timeout", &self.timeout)
             .field("max_object_bytes", &self.max_object_bytes)
             .finish_non_exhaustive()
@@ -102,6 +101,8 @@ impl fmt::Debug for S3Config {
 /// S3-compatible object provider.
 #[derive(Debug)]
 pub struct S3R2Provider {
+    mount_prefix: Option<String>,
+    scan_uploads_locally: bool,
     client: Client,
     config: S3Config,
     /// T36: shared SigV4 signer (vrt-objstore).
@@ -110,7 +111,7 @@ pub struct S3R2Provider {
     /// key on `complete()`, so the backend remembers the key supplied at
     /// create (same model as workerd/R2, where the upload session owns
     /// it). Keys are never written to object metadata.
-    multipart_ssec: Mutex<BTreeMap<String, R2SsecKey>>,
+    multipart_ssec: Arc<Mutex<BTreeMap<String, R2SsecKey>>>,
 }
 
 /// S3 SSE-C headers for a request that must present the customer key.
@@ -160,11 +161,35 @@ impl S3R2Provider {
             secret_key: config.secret_key.clone(),
         };
         Ok(Self {
+            mount_prefix: None,
+            scan_uploads_locally: false,
             client,
             config,
             signer,
-            multipart_ssec: Mutex::new(BTreeMap::new()),
+            multipart_ssec: Arc::default(),
         })
+    }
+
+    pub(crate) fn mounted(
+        config: S3Config,
+        prefix: String,
+        scan_uploads_locally: bool,
+    ) -> Result<Self, ProviderError> {
+        let mut provider = Self::new(config)?;
+        provider.mount_prefix = Some(prefix);
+        provider.scan_uploads_locally = scan_uploads_locally;
+        Ok(provider)
+    }
+
+    pub(crate) fn retain_uploads_from(&mut self, previous: &Self) {
+        self.multipart_ssec = previous.multipart_ssec.clone();
+    }
+    pub(crate) fn has_encrypted_uploads(&self) -> bool {
+        !self
+            .multipart_ssec
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_empty()
     }
 
     /// Drop the remembered SSE-C key for a consumed/aborted upload.
@@ -176,6 +201,9 @@ impl S3R2Provider {
     }
 
     fn physical_key(&self, ctx: &BindingContext, logical: &str) -> String {
+        if let Some(prefix) = &self.mount_prefix {
+            return format!("{prefix}{logical}");
+        }
         let (tenant, bucket) = match ctx.resource() {
             crate::context::BindingResource::R2Bucket { name } => {
                 (segment_encode(ctx.tenant_id()), segment_encode(name))
@@ -603,6 +631,78 @@ struct PutMetadata<'a> {
 
 #[async_trait]
 impl R2Provider for S3R2Provider {
+    async fn has_uploads(&self, ctx: &BindingContext) -> Result<bool, ProviderError> {
+        #[derive(Deserialize)]
+        #[serde(rename_all = "PascalCase")]
+        struct Upload {
+            key: String,
+        }
+        #[derive(Deserialize)]
+        #[serde(rename_all = "PascalCase")]
+        struct UploadPage {
+            #[serde(rename = "Upload", default)]
+            uploads: Vec<Upload>,
+            is_truncated: bool,
+            next_key_marker: Option<String>,
+            next_upload_id_marker: Option<String>,
+        }
+        let prefix = self.physical_key(ctx, "");
+        let mut markers: Option<(String, String)> = None;
+        for _ in 0..32 {
+            let mut query = vec![("uploads".into(), String::new())];
+            if self.scan_uploads_locally {
+                // Silo treats the multipart prefix as an exact key. Inspect bounded
+                // pages internally for operator-configured compatible endpoints.
+                query.push(("max-uploads".into(), "100".into()));
+            } else {
+                query.push(("prefix".into(), prefix.clone()));
+                query.push(("max-uploads".into(), "1".into()));
+            }
+            if let Some((key, upload)) = &markers {
+                query.push(("key-marker".into(), key.clone()));
+                query.push(("upload-id-marker".into(), upload.clone()));
+            }
+            let response = self
+                .send(
+                    SignedRequest {
+                        method: reqwest::Method::GET,
+                        path: format!("/{}", self.config.bucket),
+                        query,
+                        headers: vec![],
+                        body: vec![],
+                    },
+                    ctx.remaining(),
+                )
+                .await?;
+            if !response.status().is_success() {
+                return Err(ProviderError::R2ProviderUnavailable);
+            }
+            let body = tokio::time::timeout(ctx.remaining(), response.bytes())
+                .await
+                .map_err(|_| ProviderError::R2ProviderUnavailable)?
+                .map_err(|_| ProviderError::R2ProviderUnavailable)?;
+            let page: UploadPage = xml_from_str(
+                std::str::from_utf8(&body).map_err(|_| ProviderError::R2ProviderUnavailable)?,
+            )
+            .map_err(|_| ProviderError::R2ProviderUnavailable)?;
+            if page.uploads.iter().any(|u| u.key.starts_with(&prefix)) {
+                return Ok(true);
+            }
+            if !page.is_truncated {
+                return Ok(false);
+            }
+            let next = page
+                .next_key_marker
+                .zip(page.next_upload_id_marker)
+                .ok_or(ProviderError::R2ProviderUnavailable)?;
+            if markers.as_ref() == Some(&next) {
+                return Err(ProviderError::R2ProviderUnavailable);
+            }
+            markers = Some(next);
+        }
+        Err(ProviderError::R2ProviderUnavailable)
+    }
+
     async fn head(
         &self,
         ctx: &BindingContext,
@@ -936,14 +1036,9 @@ impl R2Provider for S3R2Provider {
         if prefix.len() > R2_MAX_KEY_BYTES {
             return Err(ProviderError::R2KeyTooLarge);
         }
-        let (tenant, bucket) = match ctx.resource() {
-            crate::context::BindingResource::R2Bucket { name } => {
-                (segment_encode(ctx.tenant_id()), segment_encode(name))
-            }
-            _ => unreachable!("R2Provider invoked with non-R2 resource"),
-        };
-        let physical_prefix = format!("vrt/{tenant}/{bucket}/{prefix}");
-        let physical_after = after.map(|k| format!("vrt/{tenant}/{bucket}/{k}"));
+        let root = self.physical_key(ctx, "");
+        let physical_prefix = format!("{root}{prefix}");
+        let physical_after = after.map(|k| format!("{root}{k}"));
         #[derive(Deserialize)]
         struct ListBucketResult {
             #[serde(rename = "Contents", default)]
@@ -995,8 +1090,7 @@ impl R2Provider for S3R2Provider {
             .map_err(|_| ProviderError::R2ProviderUnavailable)?;
             scanned += page.contents.len();
             for object in &page.contents {
-                let Some(logical) = object.key.strip_prefix(&format!("vrt/{tenant}/{bucket}/"))
-                else {
+                let Some(logical) = object.key.strip_prefix(&root) else {
                     continue;
                 };
                 if !logical.starts_with(prefix) {
