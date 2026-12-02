@@ -156,9 +156,39 @@ in a multi-pod cell each pod writes only its own events, so aggregating
 per pod and merging would be wrong; queries must run over one shared
 copy.
 
-Hourly/daily rollups, compaction of small part files, a control-plane
-SQL proxy with tenant-scoped views, and TTL retention are follow-up
-work — the layout is stable so queries written today keep working.
+## SQL query proxy
+
+`of analytics query <dataset> --sql <text>` (or `--file`/stdin) runs a
+read-only SELECT over the object-store mirror:
+
+```sh
+of analytics query weather --sql \
+  "SELECT blob1, avg(double1) AS v FROM weather GROUP BY 1 ORDER BY 2 DESC"
+```
+
+The plane enqueues an `AE_QUERY` cell op; the cell's DataFusion engine
+reads parquet straight from the object store (ranged reads — no full
+part downloads) and returns rows inline (JSON). Boundaries:
+
+- Exactly one plain SELECT per query — no DDL, DML, multi-statement,
+  or table-valued functions. SQL ≤ 16 KiB.
+- Tenant isolation is structural: only the tenant's own dataset prefix
+  is ever registered, so cross-tenant table names fail as unknown
+  tables. The table name in SQL is the dataset name.
+- 30 s wall-clock timeout; output capped at 10k rows / 1 MiB with an
+  explicit `truncated` flag — never silent.
+- Pure read: ops are not journaled, re-execution on redelivery is safe.
+- The cell needs `[objstore]` configured (same backend shapes as
+  vrt-host `[placement]`); cells without it leave ops PENDING rather
+  than faking outcomes.
+
+Freshness is bounded by the flush interval plus the sync interval
+(order of minutes) — the proxy answers over the mirrored copy, not the
+live spool.
+
+Hourly/daily rollups, compaction of small part files, and TTL
+retention are follow-up work — the layout is stable so queries written
+today keep working.
 
 ## Known differences from Cloudflare
 
