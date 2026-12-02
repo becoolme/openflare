@@ -183,6 +183,19 @@ const server = http.createServer((req, res) => {
         queue.delivery_delay_seconds = b.deliveryDelaySeconds
         return json(res, 200, { queue })
       }
+      const httpAction = parts.slice(6).join('/')
+      if (req.method === 'POST' && ['consumer/http', 'messages/pull', 'messages/ack'].includes(httpAction)) {
+        const opId = `queue-op-${queueOps.size + 1}`
+        const status = httpAction === 'messages/pull' && b.batch_size === 99 ? 'FAILED'
+          : httpAction === 'messages/pull' && b.batch_size === 100 ? 'PENDING' : 'DONE'
+        const result = httpAction === 'consumer/http'
+          ? { enabled: b.enabled, max_retries: b.max_retries, dead_letter_queue: b.dead_letter_queue }
+          : httpAction === 'messages/pull'
+            ? { messages: [{ id: 'message-1', body: 'hello', lease_id: 'lease-1', attempts: 1 }], message_backlog_count: 1 }
+            : { ackCount: b.acks.length, retryCount: b.retries.length }
+        queueOps.set(opId, { id: opId, kind: httpAction, payload: b, status, result: status === 'DONE' ? result : null, error: status === 'FAILED' ? 'forced HTTP pull failure' : null })
+        return json(res, 202, { opId, channel: 'cell' })
+      }
       if (parts[6] === 'messages' && req.method === 'POST') {
         const opId = `queue-op-${queueOps.size + 1}`
         const marker = b.messages?.[0]?.body ?? ''
@@ -1485,6 +1498,30 @@ new_classes=["KvCounter"]
   assert.match(await runErr(['queues', 'update', 'cli-queue', '--delivery-delay-seconds', '86401', '--profile', 'e2e']), /0-86400/)
   assert.match(await runErr(['queues', 'send', 'cli-queue', 'x', 'extra', '--profile', 'e2e']), /usage: of queues update\|send\|stats/)
   assert.equal(queueOps.size, queueOpsBeforeValidation)
+
+  const httpConsumer = JSON.parse(await run(['queues', 'consumer', 'http', 'add', 'cli-queue', '--max-retries', '2', '--dead-letter-queue', 'cli-dlq', '--profile', 'e2e']))
+  assert.deepEqual(httpConsumer, { enabled: true, max_retries: 2, dead_letter_queue: 'cli-dlq' })
+  const pulled = JSON.parse(await run(['queues', 'pull', createdQueue.queue_id, '--batch-size', '4', '--visibility-timeout-ms', '12000', '--profile', 'e2e']))
+  assert.equal(pulled.messages[0].lease_id, 'lease-1')
+  assert.deepEqual([...queueOps.values()].at(-1).payload, { batch_size: 4, visibility_timeout_ms: 12000 })
+  await run(['queues', 'pull', 'cli-queue', '--profile', 'e2e'])
+  assert.deepEqual([...queueOps.values()].at(-1).payload, { batch_size: 5, visibility_timeout_ms: 30000 })
+  const ackFile = join(tmp, 'queue-acks.json')
+  const acknowledgements = { acks: [{ lease_id: 'lease-1' }], retries: [{ lease_id: 'lease-2', delay_seconds: 7 }] }
+  writeFileSync(ackFile, JSON.stringify(acknowledgements))
+  assert.deepEqual(JSON.parse(await run(['queues', 'ack', 'cli-queue', '--file', ackFile, '--profile', 'e2e'])), { ackCount: 1, retryCount: 1 })
+  assert.deepEqual([...queueOps.values()].at(-1).payload, acknowledgements)
+  assert.match(await runErr(['queues', 'pull', 'cli-queue', '--batch-size', '99', '--profile', 'e2e']), /FAILED: forced HTTP pull failure/)
+  assert.match(await runErr(['queues', 'pull', 'cli-queue', '--batch-size', '100', '--wait-ms', '1', '--profile', 'e2e']), /still PENDING/)
+  const beforeHttpValidation = queueOps.size
+  assert.match(await runErr(['queues', 'ack', 'cli-queue', '--profile', 'e2e']), /--file required/)
+  assert.match(await runErr(['queues', 'pull', 'cli-queue', '--batch-size', 'invalid', '--profile', 'e2e']), /--batch-size/)
+  writeFileSync(ackFile, '{broken')
+  assert.match(await runErr(['queues', 'ack', 'cli-queue', '--file', ackFile, '--profile', 'e2e']), /acknowledgements JSON/)
+  writeFileSync(ackFile, 'x'.repeat(128 * 1024 + 1))
+  assert.match(await runErr(['queues', 'ack', 'cli-queue', '--file', ackFile, '--profile', 'e2e']), /exceed 128 KiB/)
+  assert.equal(queueOps.size, beforeHttpValidation)
+  assert.equal(JSON.parse(await run(['queues', 'consumer', 'http', 'remove', 'cli-queue', '--profile', 'e2e'])).enabled, false)
 
   const createdIndex = JSON.parse(await run(['vectorize', 'create', 'docs-index', '--dimensions', '3', '--metric', 'cosine', '--profile', 'e2e'])).index
   assert.equal(createdIndex.name, 'docs-index')
