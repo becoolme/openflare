@@ -181,6 +181,12 @@ part downloads) and returns rows inline (JSON). Boundaries:
 - The cell needs `[objstore]` configured (same backend shapes as
   vrt-host `[placement]`); cells without it leave ops PENDING rather
   than faking outcomes.
+- The parquet schema is declared statically (identical to the writer's)
+  — no per-query schema inference cost.
+- v1 execution notes: ops run sequentially in the cell-ops loop, so one
+  query occupies the loop for its duration (≤ 30 s timeout); memory is
+  bounded by streaming scans plus the output cap, but a DataFusion
+  memory pool for high-cardinality aggregations is follow-up work.
 
 Freshness is bounded by the flush interval plus the sync interval
 (order of minutes) — the proxy answers over the mirrored copy, not the
