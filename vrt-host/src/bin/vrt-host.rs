@@ -791,6 +791,20 @@ async fn run_async(
             let sync = vrt_host::ae_sync::AeSync::new(store.clone(), &config.work_dir.join("ae"));
             tokio::spawn(sync.run(shutdown_tx.subscribe()));
         }
+        // [analyticsEngine] retention: expired day partitions are swept
+        // locally AND from the store mirror (same window). Local runs
+        // even without an object store — unsynced data is still bounded.
+        {
+            let store = do_pair.as_ref().map(|(s, _)| s.clone());
+            let ae_root = config.work_dir.join("ae");
+            let retention_days = config.analytics_engine.retention_days();
+            tokio::spawn(vrt_host::ae_retention::run(
+                store,
+                ae_root,
+                retention_days,
+                shutdown_tx.subscribe(),
+            ));
+        }
     }
     let ingress_task = {
         let ingress_state = ingress_state.clone();
