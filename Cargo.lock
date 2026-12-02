@@ -301,7 +301,7 @@ dependencies = [
  "arrow-schema 56.2.1",
  "arrow-select 56.2.1",
  "flatbuffers",
- "lz4_flex",
+ "lz4_flex 0.11.7",
 ]
 
 [[package]]
@@ -706,6 +706,7 @@ dependencies = [
 name = "cell-controller"
 version = "0.1.0"
 dependencies = [
+ "arrow 59.3.3",
  "async-trait",
  "axum",
  "base64 0.22.1",
@@ -716,6 +717,7 @@ dependencies = [
  "hex",
  "libc",
  "object_store",
+ "parquet 59.3.3",
  "reqwest",
  "serde",
  "serde_json",
@@ -2334,6 +2336,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "lz4_flex"
+version = "0.14.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f56455fff36934a9500d69062aec1c77037179b6f0669e4d5d6b72b84722d6a3"
+dependencies = [
+ "twox-hash",
+]
+
+[[package]]
 name = "matchers"
 version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2571,7 +2582,7 @@ dependencies = [
  "futures",
  "half",
  "hashbrown 0.16.1",
- "lz4_flex",
+ "lz4_flex 0.11.7",
  "num",
  "num-bigint 0.4.8",
  "object_store",
@@ -2600,14 +2611,19 @@ dependencies = [
  "arrow-schema 59.3.3",
  "arrow-select 59.3.3",
  "base64 0.23.1",
+ "brotli",
  "bytes",
  "chrono",
+ "flate2",
  "half",
  "hashbrown 0.17.1",
+ "lz4_flex 0.14.2",
  "num-bigint 0.5.1",
  "num-integer",
  "num-traits",
  "seq-macro",
+ "simdutf8",
+ "snap",
  "twox-hash",
  "zstd",
 ]

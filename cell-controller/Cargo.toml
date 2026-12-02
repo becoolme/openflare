@@ -39,5 +39,7 @@ name = "cell-controller"
 path = "src/bin/cell-controller.rs"
 
 [dev-dependencies]
+parquet = { version = "59", features = ["arrow"] }
+arrow = "59"
 tempfile = "3"
 vrt-sql = { path = "../vrt-sql" }
