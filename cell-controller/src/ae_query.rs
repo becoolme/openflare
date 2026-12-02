@@ -103,7 +103,10 @@ pub fn validate_sql(sql: &str) -> Result<Statement, SqlRejection> {
             // tenant-scoped table anyway).
             if let SetExpr::Select(sel) = query.body.as_ref() {
                 for t in &sel.from {
-                    if !matches!(t.relation, TableFactor::Table { .. } | TableFactor::Derived { .. }) {
+                    if !matches!(
+                        t.relation,
+                        TableFactor::Table { .. } | TableFactor::Derived { .. }
+                    ) {
                         return Err(SqlRejection::NotPlainSelect);
                     }
                 }
@@ -113,7 +116,6 @@ pub fn validate_sql(sql: &str) -> Result<Statement, SqlRejection> {
         _ => Err(SqlRejection::NotASelect),
     }
 }
-
 
 // ===================== object_store adapter =====================
 
@@ -202,9 +204,7 @@ impl object_store::ObjectStore for ObjStoreBridge {
         };
         if options.head {
             return Ok(object_store::GetResult {
-                payload: object_store::GetResultPayload::Stream(
-                    futures::stream::empty().boxed(),
-                ),
+                payload: object_store::GetResultPayload::Stream(futures::stream::empty().boxed()),
                 meta: object_meta,
                 range: 0..0,
                 attributes: object_store::Attributes::default(),
@@ -280,44 +280,47 @@ impl object_store::ObjectStore for ObjStoreBridge {
     ) -> futures::stream::BoxStream<'static, object_store::Result<object_store::ObjectMeta>> {
         let inner = self.inner.clone();
         let key_prefix = prefix.map(Self::key_of).unwrap_or_default();
-        futures::stream::unfold((inner, key_prefix, None::<String>, true), |(inner, prefix, cursor, first)| async move {
-            if !first && cursor.is_none() {
-                return None;
-            }
-            let page = match cursor {
-                Some(ref cur) => inner.list_after(&prefix, Some(cur.as_str())).await,
-                None => inner.list(&prefix).await,
-            };
-            let page = match page {
-                Ok(p) => p,
-                Err(e) => {
-                    return Some((
-                        Err(object_store::Error::Generic {
-                            store: "vrt-objstore",
-                            source: e.to_string().into(),
-                        }),
-                        (inner, prefix, None, false),
-                    ))
+        futures::stream::unfold(
+            (inner, key_prefix, None::<String>, true),
+            |(inner, prefix, cursor, first)| async move {
+                if !first && cursor.is_none() {
+                    return None;
                 }
-            };
-            let next_cursor = if page.truncated {
-                page.entries.last().map(|e| e.key.clone())
-            } else {
-                None
-            };
-            let metas: Vec<object_store::ObjectMeta> = page
-                .entries
-                .into_iter()
-                .map(|e| object_store::ObjectMeta {
-                    location: object_store::path::Path::from(e.key),
-                    last_modified: chrono::DateTime::default(),
-                    size: e.size,
-                    e_tag: None,
-                    version: None,
-                })
-                .collect();
-            Some((Ok(metas), (inner, prefix, next_cursor, false)))
-        })
+                let page = match cursor {
+                    Some(ref cur) => inner.list_after(&prefix, Some(cur.as_str())).await,
+                    None => inner.list(&prefix).await,
+                };
+                let page = match page {
+                    Ok(p) => p,
+                    Err(e) => {
+                        return Some((
+                            Err(object_store::Error::Generic {
+                                store: "vrt-objstore",
+                                source: e.to_string().into(),
+                            }),
+                            (inner, prefix, None, false),
+                        ))
+                    }
+                };
+                let next_cursor = if page.truncated {
+                    page.entries.last().map(|e| e.key.clone())
+                } else {
+                    None
+                };
+                let metas: Vec<object_store::ObjectMeta> = page
+                    .entries
+                    .into_iter()
+                    .map(|e| object_store::ObjectMeta {
+                        location: object_store::path::Path::from(e.key),
+                        last_modified: chrono::DateTime::default(),
+                        size: e.size,
+                        e_tag: None,
+                        version: None,
+                    })
+                    .collect();
+                Some((Ok(metas), (inner, prefix, next_cursor, false)))
+            },
+        )
         .flat_map(|batch| match batch {
             Ok(metas) => futures::stream::iter(metas.into_iter().map(Ok)).boxed(),
             Err(e) => futures::stream::once(futures::future::ready(Err(e))).boxed(),
@@ -362,6 +365,103 @@ fn valid_dataset(d: &str) -> bool {
 /// channel — this layer treats it as opaque routing material and validates
 /// only shape. Returns the serializable result or a failure string (fail
 /// closed: any error is an op failure, never a partial success).
+/// Bounded concurrent execution for AE_QUERY ops. The cell-ops loop is
+/// serial — a 30 s analytics query would stall every op behind it
+/// (including writes for other tenants). Pure reads have no ordering
+/// coupling to writes, so queries run in spawned tasks while the loop
+/// continues; each task acks its own op directly.
+///
+/// Concurrency cap × the per-query memory pool bounds worst-case query
+/// memory for the cell (2 × 128 MiB = 256 MiB). Dedup is an in-flight
+/// set, NOT the tick's `seen`: a task whose ack POST fails removes
+/// itself, so the still-PENDING op is re-pulled and retried next tick —
+/// the same retry semantics inline execution has. After a successful
+/// ack the plane stops redelivering, so no seen entry is needed at all.
+pub struct AeQuerySpawner {
+    store: std::sync::Arc<dyn vrt_objstore::ObjectStore>,
+    sink: crate::wfops::HttpCellOpsAckSink,
+    sem: std::sync::Arc<tokio::sync::Semaphore>,
+    inflight: std::sync::Arc<std::sync::Mutex<std::collections::HashSet<String>>>,
+}
+
+/// Concurrent query cap — see the struct docs for the memory math.
+pub const AE_QUERY_CONCURRENCY: usize = 2;
+
+impl AeQuerySpawner {
+    pub fn new(
+        store: std::sync::Arc<dyn vrt_objstore::ObjectStore>,
+        sink: crate::wfops::HttpCellOpsAckSink,
+    ) -> Self {
+        Self {
+            store,
+            sink,
+            sem: std::sync::Arc::new(tokio::sync::Semaphore::new(AE_QUERY_CONCURRENCY)),
+            inflight: std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
+        }
+    }
+
+    /// Spawn the op if capacity allows. Returns false when the op is
+    /// already running or the cap is saturated — either way the caller
+    /// leaves it PENDING for a later tick (fail closed, never dropped).
+    pub fn try_spawn(&self, op: &crate::wfops::CellOp) -> bool {
+        let permit = match self.sem.clone().try_acquire_owned() {
+            Ok(p) => p,
+            Err(_) => {
+                tracing::warn!(op = %op.id, "ae query concurrency cap reached — op stays pending");
+                return false;
+            }
+        };
+        {
+            let mut inf = self.inflight.lock().unwrap();
+            if !inf.insert(op.id.clone()) {
+                drop(permit);
+                return false;
+            }
+        }
+        let store = self.store.clone();
+        let sink = self.sink.clone();
+        let inflight = self.inflight.clone();
+        let op_id = op.id.clone();
+        let seq = op.seq;
+        let payload = op.payload.clone();
+        tokio::spawn(async move {
+            let _permit = permit;
+            let ack = match execute_query_op(&store, payload).await {
+                Ok(r) => crate::wfops::CellOpAck {
+                    seq,
+                    status: "DONE",
+                    result: serde_json::to_value(&r).ok(),
+                    error: None,
+                },
+                Err(e) => crate::wfops::CellOpAck {
+                    seq,
+                    status: "FAILED",
+                    result: None,
+                    error: Some(e),
+                },
+            };
+            if let Err(e) = sink.ack(&[ack]).await {
+                // The op stays PENDING plane-side and is re-pulled —
+                // removing it from in-flight below re-enables retry.
+                tracing::warn!(op = %op_id, %e, "ae query ack post failed — op will retry");
+            }
+            inflight.lock().unwrap().remove(&op_id);
+        });
+        true
+    }
+
+    /// Test hook: wait until no spawned task is running. Acquiring
+    /// every permit proves all tasks finished (each holds its permit
+    /// until task end, after the ack post and in-flight removal).
+    pub async fn quiesce(&self) {
+        let _all = self
+            .sem
+            .acquire_many(AE_QUERY_CONCURRENCY as u32)
+            .await
+            .expect("semaphore open");
+    }
+}
+
 pub async fn execute_query_op(
     store: &std::sync::Arc<dyn vrt_objstore::ObjectStore>,
     payload: serde_json::Value,
@@ -473,7 +573,8 @@ async fn run_query_inner(
         .with_memory_pool(std::sync::Arc::new(GreedyMemoryPool::new(memory_bytes)))
         .build()
         .map_err(|e| QueryFail::Failed(format!("runtime: {e}")))?;
-    let ctx = SessionContext::new_with_config_rt(SessionConfig::new(), std::sync::Arc::new(runtime));
+    let ctx =
+        SessionContext::new_with_config_rt(SessionConfig::new(), std::sync::Arc::new(runtime));
     let url = url::Url::parse(&format!("vrt-objstore://store/{prefix}/"))
         .map_err(|e| QueryFail::Failed(format!("prefix url: {e}")))?;
     ctx.register_object_store(&url, store);
@@ -527,7 +628,8 @@ async fn run_query_inner(
     }
     let n = rows.len();
     Ok(QueryOutput {
-        rows_json: serde_json::to_string(&rows).map_err(|e| QueryFail::Failed(format!("encode: {e}")))?,
+        rows_json: serde_json::to_string(&rows)
+            .map_err(|e| QueryFail::Failed(format!("encode: {e}")))?,
         rows: n,
         truncated,
     })
@@ -540,14 +642,33 @@ fn arrow_value_json(col: &dyn datafusion::arrow::array::Array, row: usize) -> se
         return serde_json::Value::Null;
     }
     match col.data_type() {
-        DataType::Float64 => serde_json::json!(col.as_any().downcast_ref::<Float64Array>().unwrap().value(row)),
-        DataType::Int64 => serde_json::json!(col.as_any().downcast_ref::<Int64Array>().unwrap().value(row)),
-        DataType::Utf8 => serde_json::json!(col.as_any().downcast_ref::<StringArray>().unwrap().value(row)),
+        DataType::Float64 => serde_json::json!(col
+            .as_any()
+            .downcast_ref::<Float64Array>()
+            .unwrap()
+            .value(row)),
+        DataType::Int64 => serde_json::json!(col
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .unwrap()
+            .value(row)),
+        DataType::Utf8 => serde_json::json!(col
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .unwrap()
+            .value(row)),
         DataType::Timestamp(_, _) => {
             // Render as RFC3339-ish via the array's own display.
-            serde_json::json!(format!("{}", datafusion::arrow::util::display::array_value_to_string(col, row).unwrap_or_default()))
+            serde_json::json!(format!(
+                "{}",
+                datafusion::arrow::util::display::array_value_to_string(col, row)
+                    .unwrap_or_default()
+            ))
         }
-        _ => serde_json::json!(format!("{}", datafusion::arrow::util::display::array_value_to_string(col, row).unwrap_or_default())),
+        _ => serde_json::json!(format!(
+            "{}",
+            datafusion::arrow::util::display::array_value_to_string(col, row).unwrap_or_default()
+        )),
     }
 }
 
@@ -597,7 +718,11 @@ mod tests {
         // Write one real parquet part into a MemoryStore at the AE layout key.
         let schema = std::sync::Arc::new(Schema::new(vec![
             Field::new("tenant", DataType::Utf8, false),
-            Field::new("ts", DataType::Timestamp(TimeUnit::Nanosecond, Some("UTC".into())), false),
+            Field::new(
+                "ts",
+                DataType::Timestamp(TimeUnit::Nanosecond, Some("UTC".into())),
+                false,
+            ),
             Field::new("blob1", DataType::Utf8, true),
             Field::new("double1", DataType::Float64, true),
         ]));
@@ -605,7 +730,9 @@ mod tests {
             schema.clone(),
             vec![
                 std::sync::Arc::new(StringArray::from(vec!["t1", "t1", "t1"])),
-                std::sync::Arc::new(TimestampNanosecondArray::from(vec![1, 2, 3]).with_timezone("UTC")),
+                std::sync::Arc::new(
+                    TimestampNanosecondArray::from(vec![1, 2, 3]).with_timezone("UTC"),
+                ),
                 std::sync::Arc::new(StringArray::from(vec![Some("a"), Some("b"), Some("a")])),
                 std::sync::Arc::new(Float64Array::from(vec![Some(1.0), Some(2.0), Some(3.0)])),
             ],
@@ -648,7 +775,11 @@ mod tests {
         use arrow::record_batch::RecordBatch;
         let schema = std::sync::Arc::new(Schema::new(vec![
             Field::new("tenant", DataType::Utf8, false),
-            Field::new("ts", DataType::Timestamp(TimeUnit::Nanosecond, Some("UTC".into())), false),
+            Field::new(
+                "ts",
+                DataType::Timestamp(TimeUnit::Nanosecond, Some("UTC".into())),
+                false,
+            ),
             Field::new("blob1", DataType::Utf8, true),
             Field::new("double1", DataType::Float64, true),
         ]));
@@ -656,7 +787,9 @@ mod tests {
             schema.clone(),
             vec![
                 std::sync::Arc::new(StringArray::from(vec!["t1", "t1"])),
-                std::sync::Arc::new(TimestampNanosecondArray::from(vec![1, 2]).with_timezone("UTC")),
+                std::sync::Arc::new(
+                    TimestampNanosecondArray::from(vec![1, 2]).with_timezone("UTC"),
+                ),
                 std::sync::Arc::new(StringArray::from(vec![Some("x"), Some("y")])),
                 std::sync::Arc::new(Float64Array::from(vec![Some(4.0), Some(6.0)])),
             ],
@@ -673,15 +806,90 @@ mod tests {
             std::sync::Arc::new(vrt_objstore::FsStore::new(tmp.path().to_path_buf()).unwrap());
         let seg = vrt_securefs::segment_encode("t1");
         store
-            .put(&format!("ae/{seg}/weather/dt=2026-01-02/part-abc-0.parquet"), &buf)
+            .put(
+                &format!("ae/{seg}/weather/dt=2026-01-02/part-abc-0.parquet"),
+                &buf,
+            )
             .await
             .unwrap();
-        let out = run_query(store, "t1", "weather", "SELECT avg(double1) AS v FROM weather")
-            .await
-            .expect("fs query runs");
+        let out = run_query(
+            store,
+            "t1",
+            "weather",
+            "SELECT avg(double1) AS v FROM weather",
+        )
+        .await
+        .expect("fs query runs");
         assert_eq!(out.rows, 1);
         let rows: serde_json::Value = serde_json::from_str(&out.rows_json).unwrap();
         assert_eq!(rows[0]["v"], 5.0);
+    }
+
+    fn spawn_op(id: &str, seq: i64) -> crate::wfops::CellOp {
+        crate::wfops::CellOp {
+            id: id.into(),
+            seq,
+            kind: AE_QUERY_KIND.into(),
+            resource_key: String::new(),
+            worker_id: String::new(),
+            expires_at: None,
+            payload: serde_json::json!({"teamId":"t1","dataset":"weather","sql":"SELECT 1"}),
+        }
+    }
+
+    fn spawn_sink() -> crate::wfops::HttpCellOpsAckSink {
+        crate::wfops::HttpCellOpsAckSink::new(
+            "http://127.0.0.1:1",
+            "cell-1",
+            "t".into(),
+            std::time::Duration::from_secs(1),
+        )
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn spawner_dedups_inflight_op() {
+        let store: std::sync::Arc<dyn vrt_objstore::ObjectStore> =
+            std::sync::Arc::new(vrt_objstore::MemoryStore::new());
+        let sp = AeQuerySpawner::new(store, spawn_sink());
+        sp.inflight.lock().unwrap().insert("op-1".to_string());
+        assert!(
+            !sp.try_spawn(&spawn_op("op-1", 1)),
+            "in-flight op never double-spawns"
+        );
+    }
+
+    #[tokio::test]
+    async fn spawner_capacity_fails_closed() {
+        let store: std::sync::Arc<dyn vrt_objstore::ObjectStore> =
+            std::sync::Arc::new(vrt_objstore::MemoryStore::new());
+        let sp = AeQuerySpawner::new(store, spawn_sink());
+        // Hold every permit — a saturated spawner refuses without
+        // consuming the op (it stays PENDING for a later tick).
+        let _all = sp
+            .sem
+            .clone()
+            .acquire_many_owned(AE_QUERY_CONCURRENCY as u32)
+            .await
+            .unwrap();
+        assert!(!sp.try_spawn(&spawn_op("op-cap", 9)));
+        assert!(
+            sp.inflight.lock().unwrap().is_empty(),
+            "refusal leaves no in-flight entry"
+        );
+    }
+
+    #[tokio::test]
+    async fn spawner_inflight_entry_removed_at_task_end() {
+        let store: std::sync::Arc<dyn vrt_objstore::ObjectStore> =
+            std::sync::Arc::new(vrt_objstore::MemoryStore::new());
+        let sp = AeQuerySpawner::new(store, spawn_sink());
+        assert!(sp.try_spawn(&spawn_op("op-2", 2)));
+        sp.quiesce().await;
+        assert!(
+            sp.inflight.lock().unwrap().is_empty(),
+            "in-flight entry always removed at task end — even when the ack post fails"
+        );
     }
 
     #[tokio::test]
@@ -694,7 +902,11 @@ mod tests {
         use arrow::record_batch::RecordBatch;
         let schema = std::sync::Arc::new(Schema::new(vec![
             Field::new("tenant", DataType::Utf8, false),
-            Field::new("ts", DataType::Timestamp(TimeUnit::Nanosecond, Some("UTC".into())), false),
+            Field::new(
+                "ts",
+                DataType::Timestamp(TimeUnit::Nanosecond, Some("UTC".into())),
+                false,
+            ),
             Field::new("blob1", DataType::Utf8, true),
             Field::new("double1", DataType::Float64, true),
         ]));
@@ -707,7 +919,8 @@ mod tests {
             vec![
                 std::sync::Arc::new(StringArray::from(vec!["t1"; n])),
                 std::sync::Arc::new(
-                    TimestampNanosecondArray::from((0..n as i64).collect::<Vec<_>>()).with_timezone("UTC"),
+                    TimestampNanosecondArray::from((0..n as i64).collect::<Vec<_>>())
+                        .with_timezone("UTC"),
                 ),
                 std::sync::Arc::new(StringArray::from(
                     keys.iter().map(|k| Some(k.as_str())).collect::<Vec<_>>(),
@@ -726,7 +939,10 @@ mod tests {
             std::sync::Arc::new(vrt_objstore::MemoryStore::new());
         let seg = vrt_securefs::segment_encode("t1");
         store
-            .put(&format!("ae/{seg}/weather/dt=2026-01-02/part-abc-0.parquet"), &buf)
+            .put(
+                &format!("ae/{seg}/weather/dt=2026-01-02/part-abc-0.parquet"),
+                &buf,
+            )
             .await
             .unwrap();
         let bridge: std::sync::Arc<dyn object_store::ObjectStore> =
@@ -757,7 +973,10 @@ mod tests {
         let err = run_query(store, "t1", "weather", "SELECT * FROM other_dataset")
             .await
             .unwrap_err();
-        assert!(err.contains("other_dataset") || err.contains("schema infer") || err.contains("plan"), "err: {err}");
+        assert!(
+            err.contains("other_dataset") || err.contains("schema infer") || err.contains("plan"),
+            "err: {err}"
+        );
     }
 
     #[tokio::test]
@@ -765,14 +984,24 @@ mod tests {
         let store: std::sync::Arc<dyn vrt_objstore::ObjectStore> =
             std::sync::Arc::new(vrt_objstore::MemoryStore::new());
         // Unknown fields rejected (typed boundary).
-        let bad = serde_json::json!({"tenant":"t1","dataset":"weather","sql":"SELECT 1","evil":true});
-        assert_eq!(execute_query_op(&store, bad).await.unwrap_err(), "malformed payload");
+        let bad =
+            serde_json::json!({"tenant":"t1","dataset":"weather","sql":"SELECT 1","evil":true});
+        assert_eq!(
+            execute_query_op(&store, bad).await.unwrap_err(),
+            "malformed payload"
+        );
         // Dataset charset enforced.
         let bad = serde_json::json!({"tenant":"t1","dataset":"../escape","sql":"SELECT 1"});
-        assert_eq!(execute_query_op(&store, bad).await.unwrap_err(), "invalid dataset");
+        assert_eq!(
+            execute_query_op(&store, bad).await.unwrap_err(),
+            "invalid dataset"
+        );
         // Write SQL rejected through the op path as well.
         let bad = serde_json::json!({"tenant":"t1","dataset":"weather","sql":"DROP TABLE weather"});
-        assert!(execute_query_op(&store, bad).await.unwrap_err().contains("SELECT"));
+        assert!(execute_query_op(&store, bad)
+            .await
+            .unwrap_err()
+            .contains("SELECT"));
     }
 
     #[test]

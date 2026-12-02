@@ -188,9 +188,13 @@ part downloads) and returns rows inline (JSON). Boundaries:
   than faking outcomes.
 - The parquet schema is declared statically (identical to the writer's)
   — no per-query schema inference cost.
-- v1 execution note: ops run sequentially in the cell-ops loop, so one
-  query occupies the loop for its duration (≤ 30 s deadline); bounded
-  concurrent execution is follow-up work.
+- Execution isolation: queries never occupy the serial cell-ops loop —
+  each spawns into its own task (cap 2 concurrent; saturated ⇒ the op
+  stays PENDING for a later tick) and acks independently, so a 30 s
+  query cannot stall writes or other ops behind it. Worst-case query
+  memory is bounded: 2 concurrent × 128 MiB pool = 256 MiB. Same-op
+  redelivery while running is deduped by the in-flight set; a failed ack
+  post re-enables retry on the next pull (same semantics as inline ops).
 
 Freshness is bounded by the flush interval plus the sync interval
 (order of minutes) — the proxy answers over the mirrored copy, not the
