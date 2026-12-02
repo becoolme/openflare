@@ -5914,17 +5914,35 @@ fn cmd_do_admin(args: &[String], op: &str) -> Result<(), String> {
 
 async fn cmd_queue_http(args: &[String], pos: &[String]) -> Result<(), String> {
     let (endpoint, body) = match pos.iter().map(String::as_str).collect::<Vec<_>>().as_slice() {
-        ["consumer","http",action,_] if *action=="add" || *action=="remove" =>
-            ("consumer/http",serde_json::json!({"enabled":*action=="add","max_retries":num_flag::<u32>(args,"--max-retries")?.unwrap_or(3),"dead_letter_queue":arg(args,"--dead-letter-queue")})),
-        ["pull",_] => ("messages/pull",serde_json::json!({
-            "batch_size":num_flag::<u32>(args,"--batch-size")?.unwrap_or(5),
-            "visibility_timeout_ms":num_flag::<u64>(args,"--visibility-timeout-ms")?.unwrap_or(30000)
-        })),
-        ["ack",_] => {
-            let file=arg(args,"--file").ok_or("--file required")?;
-            let bytes=std::fs::read(file).map_err(|e|format!("read acknowledgements: {e}"))?;
-            if bytes.len()>128*1024 {return Err("acknowledgements exceed 128 KiB".into());}
-            ("messages/ack",serde_json::from_slice::<serde_json::Value>(&bytes).map_err(|e|format!("acknowledgements JSON: {e}"))?)
+        ["consumer", "http", action, _] if *action == "add" || *action == "remove" => {
+            let enabled = *action == "add";
+            let max_retries = num_flag::<u32>(args, "--max-retries")?.unwrap_or(3);
+            let dead_letter_queue = arg(args, "--dead-letter-queue");
+            ("consumer/http", serde_json::json!({
+                "enabled": enabled,
+                "max_retries": max_retries,
+                "dead_letter_queue": dead_letter_queue,
+            }))
+        }
+        ["pull", _] => {
+            let batch_size = num_flag::<u32>(args, "--batch-size")?.unwrap_or(5);
+            let visibility_timeout_ms =
+                num_flag::<u64>(args, "--visibility-timeout-ms")?.unwrap_or(30000);
+            ("messages/pull", serde_json::json!({
+                "batch_size": batch_size,
+                "visibility_timeout_ms": visibility_timeout_ms,
+            }))
+        }
+        ["ack", _] => {
+            let file = arg(args, "--file").ok_or("--file required")?;
+            let bytes = std::fs::read(file)
+                .map_err(|error| format!("read acknowledgements: {error}"))?;
+            if bytes.len() > 128 * 1024 {
+                return Err("acknowledgements exceed 128 KiB".into());
+            }
+            let body = serde_json::from_slice::<serde_json::Value>(&bytes)
+                .map_err(|error| format!("acknowledgements JSON: {error}"))?;
+            ("messages/ack", body)
         }
         _ => return Err("usage: of queues consumer http add|remove <name|id>, pull <name|id>, ack <name|id> --file <json>".into()),
     };
