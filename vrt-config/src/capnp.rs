@@ -1030,7 +1030,7 @@ pub fn render_tenant_config(input: &TenantRenderInput<'_>) -> Result<RenderedCon
 
     out.push_str("  sockets = [\n");
     for worker in &input.tenant.workers {
-        emit_worker_sockets(&mut out, worker, input);
+        emit_worker_sockets(&mut out, worker, input)?;
     }
     // PT1: private heartbeat socket — same socket_dir (private perms
     // by F1), never registered in `worker_endpoints`, so ingress can
@@ -1205,7 +1205,7 @@ fn emit_worker_surface(
     if cache_enabled(worker) {
         emit_cachectl_shim(out, worker, input);
     }
-    emit_worker_sockets(out, worker, input);
+    return emit_worker_sockets(out, worker, input);
     Ok(())
 }
 
@@ -1278,7 +1278,11 @@ pub fn ensure_quotas_enforceable(
 /// Emit the `sock-*` socket entries for one worker (main + optional
 /// qconsumer/wfops endpoints) — extracted so the dry-run surface can
 /// cover them too (capnp_text identifier failures).
-fn emit_worker_sockets(out: &mut String, worker: &WorkerDesired, input: &TenantRenderInput<'_>) {
+fn emit_worker_sockets(
+    out: &mut String,
+    worker: &WorkerDesired,
+    input: &TenantRenderInput<'_>,
+) -> Result<(), ConfigError> {
     // MIG-7: the tenant-ingress socket derives `request.url`'s scheme
     // from `x-forwarded-proto`, which vrt-host always overwrites with
     // the protocol resolved from its trusted-source policy (default
@@ -1294,9 +1298,8 @@ fn emit_worker_sockets(out: &mut String, worker: &WorkerDesired, input: &TenantR
         "    (name = {}, address = {}, http = (forwardedProtoHeader = \"x-forwarded-proto\", cfBlobHeader = {}), service = {}),\n",
         capnp_text(&worker_socket_name(&worker.worker_id)),
         capnp_text(&format!(
-            "unix:{}/{}",
-            input.params.socket_dir,
-            socket_file(&worker.worker_id)
+            "unix:{}",
+            unix_socket_addr(&input.params.socket_dir, &socket_file(&worker.worker_id))?
         )),
         capnp_text(CF_BLOB_HEADER),
         capnp_text(&if worker_assets_first(worker).is_some() {
@@ -1312,9 +1315,8 @@ fn emit_worker_sockets(out: &mut String, worker: &WorkerDesired, input: &TenantR
             "    (name = {}, address = {}, http = (), service = {}),\n",
             capnp_text(&qconsumer_socket_name(&worker.worker_id)),
             capnp_text(&format!(
-                "unix:{}/{}",
-                input.params.socket_dir,
-                socket_file(&format!("{}-qconsumer", worker.worker_id))
+                "unix:{}",
+                unix_socket_addr(&input.params.socket_dir, &socket_file(&format!("{}-qconsumer", worker.worker_id)))?
             )),
             capnp_text(&qconsumer_service_name(&worker.worker_id)),
         ));
@@ -1327,9 +1329,8 @@ fn emit_worker_sockets(out: &mut String, worker: &WorkerDesired, input: &TenantR
             "    (name = {}, address = {}, http = (), service = {}),\n",
             capnp_text(&wfops_socket_name(&worker.worker_id)),
             capnp_text(&format!(
-                "unix:{}/{}",
-                input.params.socket_dir,
-                socket_file(&format!("{}-wfops", worker.worker_id))
+                "unix:{}",
+                unix_socket_addr(&input.params.socket_dir, &socket_file(&format!("{}-wfops", worker.worker_id)))?
             )),
             capnp_text(&wfops_service_name(&worker.worker_id)),
         ));
@@ -1344,9 +1345,8 @@ fn emit_worker_sockets(out: &mut String, worker: &WorkerDesired, input: &TenantR
             "    (name = {}, address = {}, http = (), service = {}),\n",
             capnp_text(&cron_socket_name(&worker.worker_id)),
             capnp_text(&format!(
-                "unix:{}/{}",
-                input.params.socket_dir,
-                socket_file(&format!("{}-cron", worker.worker_id))
+                "unix:{}",
+                unix_socket_addr(&input.params.socket_dir, &socket_file(&format!("{}-cron", worker.worker_id)))?
             )),
             capnp_text(&cron_facade_service_name(&worker.worker_id)),
         ));
@@ -1365,13 +1365,13 @@ fn emit_worker_sockets(out: &mut String, worker: &WorkerDesired, input: &TenantR
             "    (name = {}, address = {}, http = (), service = {}),\n",
             capnp_text(&format!("sock-images-{}", worker.worker_id)),
             capnp_text(&format!(
-                "unix:{}/{}",
-                input.params.socket_dir,
-                socket_file(&format!("{}-images", worker.worker_id))
+                "unix:{}",
+                unix_socket_addr(&input.params.socket_dir, &socket_file(&format!("{}-images", worker.worker_id)))?
             )),
             capnp_text(&input.params.facades.images.service),
         ));
     }
+    Ok(())
 }
 
 /// Emit the per-worker `do-storage-<workerId>` DiskDirectory service
@@ -3405,10 +3405,29 @@ fn worker_socket_name(worker_id: &str) -> String {
     format!("sock-{worker_id}")
 }
 
-/// Socket **file** name for a segment — the same `%XX` encoding as
-/// `vrt_securefs::socket_path`, implemented locally because vrt-config does
-/// not depend on vrt-securefs. The socket NAME remains `sock-<workerId>`;
-/// this only keeps the unix path safe for platform ids containing `:`.
+/// Socket **file** name for a segment. Two deterministic shapes:
+///
+/// - short segments keep the legible `%XX` encoding (the same escaping as
+///   `vrt_securefs::socket_path`, implemented locally because vrt-config
+///   does not depend on vrt-securefs) — `<enc(segment)>.sock`;
+/// - segments whose encoded form would exceed [`SOCKET_FILE_BUDGET`] render
+///   as `h<sha256-hex32>.sock` — fixed-width regardless of input length.
+///
+/// The unix path budget is unforgiving: Linux `SUN_LEN` is 108 bytes and
+/// the socket lives at `<runRoot>/<enc(tenant)>/gen-<n>/sock/<file>`, so a
+/// composite worker id like `team-…:assets-…` plus an aux suffix
+/// (`-qconsumer`) overflows the whole path even though each piece looks
+/// reasonable. workerd answers an overflow with a crash loop
+/// (`parseAddress: path must be shorter than SUN_LEN`) — the hash shape
+/// removes the input-length amplification entirely, and the render-time
+/// guard in `unix_socket_addr` fails closed for the residue (deep roots,
+/// pathological tenant ids) instead of ever reaching workerd.
+///
+/// Both shapes are pure functions of the segment, so every consumer
+/// composing through this helper stays consistent; the socket NAME remains
+/// `sock-<workerId>` regardless.
+pub const SOCKET_FILE_BUDGET: usize = 48;
+
 pub fn socket_file(segment: &str) -> String {
     let mut out = String::with_capacity(segment.len() + 5);
     for byte in segment.bytes() {
@@ -3419,8 +3438,36 @@ pub fn socket_file(segment: &str) -> String {
             out.push_str(&format!("{byte:02X}"));
         }
     }
-    out.push_str(".sock");
-    out
+    if out.len() + 5 <= SOCKET_FILE_BUDGET {
+        out.push_str(".sock");
+        return out;
+    }
+    let digest = Sha256::digest(segment.as_bytes());
+    let mut hashed = String::with_capacity(38);
+    hashed.push('h');
+    for byte in &digest[..16] {
+        hashed.push_str(&format!("{byte:02x}"));
+    }
+    hashed.push_str(".sock");
+    hashed
+}
+
+/// Conservative cross-platform unix-socket path budget. Linux allows 108
+/// bytes including the NUL; macOS/BSD sits at 104. workerd runs on Linux in
+/// production, but a render that only fits Linux is a macOS dev-machine
+/// crash loop — validate against the smaller common denominator minus NUL.
+pub const UNIX_PATH_BUDGET: usize = 103;
+
+/// `<socketDir>/<file>` joined with the length guard. Returning an error
+/// here is the fail-closed half of the SUN_LEN fix: the tenant's render —
+/// and with it the generation switch — stops with an actionable message
+/// instead of the runtime crash-looping on workerd's parseAddress failure.
+pub fn unix_socket_addr(socket_dir: &str, file: &str) -> Result<String, ConfigError> {
+    let addr = format!("{socket_dir}/{file}");
+    if addr.len() > UNIX_PATH_BUDGET {
+        return Err(ConfigError::Identifier("socketPathSUNLEN"));
+    }
+    Ok(addr)
 }
 
 /// T37b: `facade-qconsumer-<workerId>` capnp service name — the
@@ -3835,6 +3882,33 @@ mod tests {
             super::socket_file("team-1:edge-qconsumer"),
             "team-1%3Aedge-qconsumer.sock"
         );
+    }
+
+    #[test]
+    fn socket_file_is_bounded_for_long_ids() {
+        // The e2e overflow that motivated the budget: composite ids of this
+        // length crash workerd with SUN_LEN when rendered legibly.
+        let long = "team-1796242958194-160767:assets-1796242958194-160767";
+        let file = super::socket_file(long);
+        assert!(file.len() <= super::SOCKET_FILE_BUDGET, "file too long: {file}");
+        assert!(file.starts_with('h'), "long ids must hash: {file}");
+        assert!(file.ends_with(".sock"));
+        // deterministic — render and dial side compose independently
+        assert_eq!(file, super::socket_file(long));
+        // distinct inputs never share a name (within hash collision bounds)
+        assert_ne!(file, super::socket_file(&format!("{long}x")));
+        // aux suffixes are bounded too
+        assert!(super::socket_file(&format!("{long}-qconsumer")).len() <= super::SOCKET_FILE_BUDGET);
+        // short ids keep the legible shape
+        assert_eq!(super::socket_file("w1"), "w1.sock");
+    }
+
+    #[test]
+    fn unix_socket_addr_fails_closed_beyond_budget() {
+        assert!(super::unix_socket_addr("/run", "w1.sock").is_ok());
+        let deep = "x".repeat(200);
+        let err = super::unix_socket_addr(&deep, "w1.sock");
+        assert!(err.is_err(), "overlong dir must fail closed, not reach workerd");
     }
 
     use super::*;
