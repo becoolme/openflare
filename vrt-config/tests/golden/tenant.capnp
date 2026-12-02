@@ -236,11 +236,11 @@ const config :Workerd.Config = (
       compatibilityFlags = ["experimental", "service_binding_extra_handlers"],
       limits = (cpuMs = 1000, memoryMb = 128, subRequests = 8),
       modules = [
-        (name = "facade/facade-kv.js", esModule = embed "sys/85fe4277383f701876d8f12dda46f91dd4937784d6bd0ba94aee549df33fcc2e"),
+        (name = "facade/facade-kv.js", esModule = embed "sys/8ace14ffc20a36cb70e19a8a0e0ac172c63a7d9d36270ab4c8eb834a13eeee29"),
         (name = "facade/props.js", esModule = embed "sys/f89460a2990c7f42849f017de9e45e996b166a436ddc2916c6bb5f2e9f73e92c"),
         (name = "third_party/open-compute/facade/bindings/json-body.js", esModule = embed "sys/d1386702d201992e704b8218a5b37327d2ae27abd056076c1c942376be0e226c"),
         (name = "third_party/open-compute/facade/kv/native-adapter.js", esModule = embed "sys/312c11e42c98ee866c2582d8e4a5c6762750c481a6da10112d35d46bfdf417c2"),
-        (name = "third_party/open-compute/facade/kv/transport.js", esModule = embed "sys/030cb1245c6c4ad6de8cf29b8e20a7e0bff6fd807cbee71af78a09baeb7a3225"),
+        (name = "third_party/open-compute/facade/kv/transport.js", esModule = embed "sys/82d5b86158abd1a0170dd4053fa86524f32c639c11612c6b6eb58f14c2be3470"),
         (name = "third_party/open-compute/facade/loader/python-snapshot.js", esModule = embed "sys/97154655cb68c44d37f225a18d0bf995387da9b48f0c27356eb3239553951d55"),
         (name = "third_party/open-compute/facade/loader/shared.js", esModule = embed "sys/ad6ec6871acd01776f6fe414510e0126266f15f95480ce1172c3fa34babfef6e"),
         (name = "third_party/open-compute/facade/loader/snapshot.js", esModule = embed "sys/197e8b61660cae5b8829f707ea091adbc206f9ceec3a2bdb105ecbd65cde0a58"),
