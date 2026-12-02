@@ -19,8 +19,8 @@
           "name": "facade/facade-kv.js",
           "dist": "facade/dist/facade/facade-kv.js",
           "source": "facade/facade-kv.ts",
-          "sourceSha256": "73dfafaee2f81c005bc11f29d108c572a1476d4884eefa0da3ef6a7077b2a436",
-          "sha256": "85fe4277383f701876d8f12dda46f91dd4937784d6bd0ba94aee549df33fcc2e"
+          "sourceSha256": "975939c118262a8618e649c1b7955c7e72be50c4e0a8a55549370949cc8ec98f",
+          "sha256": "8ace14ffc20a36cb70e19a8a0e0ac172c63a7d9d36270ab4c8eb834a13eeee29"
         },
         {
           "name": "facade/props.js",
@@ -47,8 +47,8 @@
           "name": "third_party/open-compute/facade/kv/transport.js",
           "dist": "facade/dist/third_party/open-compute/facade/kv/transport.js",
           "source": "third_party/open-compute/facade/kv/transport.ts",
-          "sourceSha256": "7c8c6e7eb6d50b17bf70ee1e471d6a24005fe5990389a1349eea2c96b23ba1ee",
-          "sha256": "030cb1245c6c4ad6de8cf29b8e20a7e0bff6fd807cbee71af78a09baeb7a3225"
+          "sourceSha256": "8de7162d13a89df968909723fa12e99e3e55c5ccaafa9ae704f1a5ec1b090599",
+          "sha256": "82d5b86158abd1a0170dd4053fa86524f32c639c11612c6b6eb58f14c2be3470"
         },
         {
           "name": "third_party/open-compute/facade/loader/python-snapshot.js",

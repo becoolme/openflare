@@ -16,6 +16,7 @@
 pub mod data;
 pub mod fs;
 pub mod memory;
+pub mod mounted;
 pub mod s3;
 pub mod wire;
 
@@ -50,6 +51,11 @@ pub enum R2GetResult {
 /// family of [`ProviderError`].
 #[async_trait]
 pub trait R2Provider: Send + Sync + Debug {
+    /// Check for outstanding remote uploads before a managed mount is detached.
+    async fn has_uploads(&self, _ctx: &BindingContext) -> Result<bool, ProviderError> {
+        Err(ProviderError::CapabilityUnsupported)
+    }
+
     /// Authoritative metadata for `key` (no body).
     async fn head(
         &self,

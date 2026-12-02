@@ -37,7 +37,7 @@ not copied; this does not affect runtime behavior.
 | facade/bindings/protocol.d.ts | 1d824d9b8f72f50d90f418c64812cfd2ea2632a625d71b83025af21dc3159f39 |
 | facade/durable-objects/protocol.d.ts | 5668f0d87258be514a772742e58723479cbf5f5a7d5fa55ef031930fbdc2c2ec |
 | facade/kv/native-adapter.ts | 7118df2fa817b6dfa7b6210dd04e9056af62753cc6d17f03b2389c2148117c42 |
-| facade/kv/transport.ts | 7c8c6e7eb6d50b17bf70ee1e471d6a24005fe5990389a1349eea2c96b23ba1ee |
+| facade/kv/transport.ts | 8de7162d13a89df968909723fa12e99e3e55c5ccaafa9ae704f1a5ec1b090599 |
 | facade/loader/protocol.d.ts | afc7d895ff354907348b6f09d2739a8bf7422df038979ed8b0c8de4f98b11222 |
 | facade/loader/python-snapshot.ts | a69bc46cd34708e1b57848f60fde07d51b2a331f5c9ed5e5c23067a57bd8d292 |
 | facade/loader/shared.ts | 0bcc1aef30a74df9d90237e4d2ef8276ab346bb0645207575746d9a0dd9feca5 |
@@ -51,7 +51,12 @@ not copied; this does not affect runtime behavior.
 
 ## Local modifications
 
-One documented patch; everything else is byte-identical to upstream.
+Two transport patches are maintained locally.
+
+- `facade/kv/transport.ts` exposes a symbol-keyed single-read hook for the KV
+  facade. It retains the KVS1 expiration timestamp through value decoding so
+  the facade can cap the cache lifetime. Public KV results keep their original
+  shape.
 
 - `facade/r2/native-adapter.ts`, multipart `complete`: upstream strips the
   HTTP and custom metadata fields out of the `completeMultipartUpload`

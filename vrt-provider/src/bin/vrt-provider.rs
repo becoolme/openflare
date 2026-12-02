@@ -171,6 +171,10 @@ async fn run() -> ExitCode {
         Ok(backend) => backend,
         Err(code) => return code,
     };
+    let r2_backend = r2_backend.map(|backend| {
+        Arc::new(vrt_provider::r2::mounted::MountedR2::new(backend))
+            as Arc<dyn vrt_provider::r2::R2Provider>
+    });
     let d1_client = match &config.vrt_sql {
         Some(sql) => {
             let secret = match vrt_provider::cli::load_cursor_secret(&sql.auth_secret_file) {
@@ -340,6 +344,16 @@ async fn run() -> ExitCode {
                 Ok(l) => {
                     let router = vrt_provider::metrics::router()
                         .route("/readyz/kv", axum::routing::get(kv_readyz));
+                    let router = if r2_backend.is_some()
+                        && std::env::var_os("VRT_R2_MOUNTS_URL").is_some()
+                    {
+                        router.route(
+                            "/readyz/r2-mounts",
+                            axum::routing::get(|| async { axum::http::StatusCode::NO_CONTENT }),
+                        )
+                    } else {
+                        router
+                    };
                     tokio::spawn(async move {
                         let _ = axum::serve(l, router).await;
                     });
