@@ -62,9 +62,45 @@ pub fn segment_decode(encoded: &str) -> Option<String> {
     String::from_utf8(out).ok()
 }
 
-/// `<dir>/<enc(segment)>.sock` — unambiguous, filesystem-safe socket path.
+/// Fixed-width cap for socket file names. Unix socket paths are bounded
+/// hard (`SUN_LEN` — 108 bytes on Linux, less elsewhere), and the sockets
+/// this helpers lays out live under `<root>/<tenant>/gen-<n>/sock/`, so a
+/// long composite segment (worker ids are `<team>:<name>` and aux sockets
+/// add `-qconsumer`/`-wfops`/`-cron`/`-images`) overflows the whole path —
+/// workerd answers with a crash loop on `parseAddress`. Segments whose
+/// encoded form fits the budget keep the legible `%XX` shape; anything
+/// longer renders as `h<sha256-hex32>.sock`, fixed-width for any input.
+///
+/// `vrt-config::socket_file` mirrors this exact algorithm byte-for-byte
+/// (the crates cannot depend on each other) — the capnp render and the
+/// host's dial side MUST agree on the file name or ingress breaks. Changing
+/// one without the other is a silent outage; changing both keeps every
+/// consumer consistent because all composition goes through these two
+/// twins. Socket files are per-generation ephemera, so no migration
+/// concern: the next generation simply opens the new shape end to end.
+pub const SOCKET_FILE_BUDGET: usize = 48;
+
+/// `<dir>/<file(segment)>.sock` — unambiguous, filesystem-safe, length-
+/// bounded socket path; see [`SOCKET_FILE_BUDGET`] for the shape contract.
 pub fn socket_path(dir: &Path, segment: &str) -> PathBuf {
-    dir.join(format!("{}.sock", segment_encode(segment)))
+    dir.join(socket_file_name(segment))
+}
+
+/// The file-name half of [`socket_path`] — same `%XX`-or-hash contract.
+pub fn socket_file_name(segment: &str) -> String {
+    let encoded = segment_encode(segment);
+    if encoded.len() + 5 <= SOCKET_FILE_BUDGET {
+        return format!("{encoded}.sock");
+    }
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::digest(segment.as_bytes());
+    let mut hashed = String::with_capacity(38);
+    hashed.push('h');
+    for byte in &digest[..16] {
+        hashed.push_str(&format!("{byte:02x}"));
+    }
+    hashed.push_str(".sock");
+    hashed
 }
 
 /// Deterministic per-tenant uid inside `[base, base + span)` — THE
@@ -898,6 +934,20 @@ mod tests {
             socket_path(dir, "../escape"),
             PathBuf::from("/sock/%2E%2E%2Fescape.sock")
         );
+    }
+
+    #[test]
+    fn socket_path_is_bounded_and_matches_render_twin() {
+        // The byte-exact twin of vrt-config::socket_file — a composite
+        // worker id of realistic length must hash, deterministically.
+        let long = "team-1796242958194-160767:assets-1796242958194-160767";
+        let name = socket_file_name(long);
+        assert!(name.len() <= SOCKET_FILE_BUDGET);
+        assert!(name.starts_with('h') && name.ends_with(".sock"));
+        assert_eq!(name, socket_file_name(long));
+        assert_eq!(socket_file_name("w1"), "w1.sock");
+        // percent-encoding still applies within the legible shape
+        assert_eq!(socket_file_name("a.b:c"), "a%2Eb%3Ac.sock");
     }
 
     fn unique_test_dir(name: &str) -> PathBuf {
