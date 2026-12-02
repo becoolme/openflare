@@ -295,6 +295,8 @@ impl object_store::ObjectStore for ObjStoreBridge {
 
 // ===================== cell-op surface =====================
 
+pub const AE_QUERY_KIND: &str = "AE_QUERY";
+
 /// `AE_QUERY` op payload — typed boundary mirroring the wfops precedent:
 /// `deny_unknown_fields`, charset/length bounds enforced at decode time by
 /// the executor (never trust the plane beyond its authenticated channel).
