@@ -169,6 +169,35 @@ impl ObjectStore for FsStore {
 
     /// RV-R31 #5: streaming download -- the open fd reads the full snapshot committed by
     /// rename (object writes themselves go through tmp->rename), computing sha256 while copying.
+    async fn get_range(
+        &self,
+        key: &str,
+        start: u64,
+        len: u64,
+    ) -> Result<Option<Vec<u8>>, StoreError> {
+        use std::io::{Read, Seek, SeekFrom};
+        let path = self.path_of(key)?;
+        let mut f = match std::fs::File::open(&path) {
+            Ok(f) => f,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(StoreError::unavailable(true, format!("open: {e}"))),
+        };
+        f.seek(SeekFrom::Start(start))
+            .map_err(|e| StoreError::unavailable(true, format!("seek: {e}")))?;
+        let mut buf = vec![0u8; len as usize];
+        let mut filled = 0usize;
+        loop {
+            match f.read(&mut buf[filled..]) {
+                Ok(0) => break,
+                Ok(n) => filled += n,
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(StoreError::unavailable(true, format!("read: {e}"))),
+            }
+        }
+        buf.truncate(filled);
+        Ok(Some(buf))
+    }
+
     async fn get_to_file(
         &self,
         key: &str,

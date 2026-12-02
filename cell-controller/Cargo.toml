@@ -7,6 +7,12 @@ license = "MIT"
 default-run = "cell-controller"
 
 [dependencies]
+datafusion = { version = "50", default-features = false, features = ["parquet", "unicode_expressions"] }
+object_store = { version = "0.12", default-features = false }
+vrt-objstore = { path = "../vrt-objstore" }
+bytes = "1"
+futures = "0.3"
+url = "2"
 async-trait = "0.1"
 base64 = "0.22"
 axum = "0.8"
