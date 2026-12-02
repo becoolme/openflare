@@ -1272,9 +1272,9 @@ new_classes=["KvCounter"]
 
   // Analytics Engine SQL query: enqueue → generic op wait → inline rows.
   const aeOut = JSON.parse(await run(['analytics', 'query', 'weather', '--sql', 'SELECT blob1, avg(double1) FROM weather GROUP BY 1', '--profile', 'e2e']))
-  assert.equal(aeOut.rows, 1)
   assert.equal(aeOut.truncated, false)
-  assert.equal(JSON.parse(aeOut.rows_json)[0].blob1, 'a')
+  assert.equal(aeOut.rows.length, 1)
+  assert.equal(aeOut.rows[0].blob1, 'a')
   // dataset charset enforced client-side
   assert.match(await runErr(['analytics', 'query', '../bad', '--sql', 'SELECT 1', '--profile', 'e2e']), /dataset/)
   // failure propagation: forced failure surfaces the op error
