@@ -629,7 +629,9 @@ impl HttpCellOpsAckSink {
 /// Data-plane read kinds whose outcome is never journaled (see the
 /// record() call in `wfops_tick`).
 pub fn is_pure_read_kind(kind: &str) -> bool {
-    crate::kvops::KV_READ_KINDS.contains(&kind) || crate::r2ops::R2_READ_KINDS.contains(&kind)
+    crate::kvops::KV_READ_KINDS.contains(&kind)
+        || crate::r2ops::R2_READ_KINDS.contains(&kind)
+        || kind == crate::ae_query::AE_QUERY_KIND
 }
 
 pub async fn wfops_tick(
@@ -642,6 +644,7 @@ pub async fn wfops_tick(
     kv_exec: Option<&crate::kvops::KvOpsExecutor>,
     r2_exec: Option<&crate::r2ops::R2OpsExecutor>,
     queue_exec: Option<&crate::queueops::QueueOpsExecutor>,
+    ae_store: Option<&std::sync::Arc<dyn vrt_objstore::ObjectStore>>,
     seen: &mut crate::execset::SeenSet,
     executed: &mut ExecutedSet,
     desired: Option<&snapshot_protocol::compute_desired::ComputeDesired>,
@@ -741,6 +744,29 @@ pub async fn wfops_tick(
                             status: a.status,
                             result: a.result,
                             error: a.error,
+                        }
+                    }
+                    None => continue,
+                },
+                // AE_QUERY: Analytics Engine SQL over the object-store
+                // parquet mirror. Pure read — never journaled; no store on
+                // this cell means the capability is absent and the op stays
+                // PENDING (fail closed, never a fake outcome).
+                crate::ae_query::AE_QUERY_KIND => match ae_store {
+                    Some(store) => {
+                        match crate::ae_query::execute_query_op(store, op.payload.clone()).await {
+                            Ok(r) => CellOpAck {
+                                seq: op.seq,
+                                status: "DONE",
+                                result: serde_json::to_value(&r).ok(),
+                                error: None,
+                            },
+                            Err(e) => CellOpAck {
+                                seq: op.seq,
+                                status: "FAILED",
+                                result: None,
+                                error: Some(e),
+                            },
                         }
                     }
                     None => continue,

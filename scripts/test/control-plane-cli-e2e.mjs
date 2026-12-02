@@ -14,6 +14,7 @@ const token = 'e2e-token-0123456789abcdef0123456789abcdef0123456789abcdef'
 const workers = new Map()
 const namespaces = new Map()
 const kvOps = new Map()
+  const aeOps = new Map()
 const buckets = new Map()
 const r2Ops = new Map()
 const databases = new Map()
@@ -586,9 +587,23 @@ const server = http.createServer((req, res) => {
         })
       }
     }
+    if (parts[3] === 'local' && parts[4] === 'analytics' && parts[5] === 'query' && req.method === 'POST') {
+      const marker = b.sql ?? ''
+      const status = marker.includes('force-fail') ? 'FAILED' : 'DONE'
+      const opId = `ae-op-${aeOps.size + 1}`
+      aeOps.set(opId, {
+        id: opId,
+        kind: 'AE_QUERY',
+        payload: { tenant: b.teamId, dataset: b.dataset, sql: b.sql },
+        status,
+        result: status === 'DONE' ? { rows_json: '[{"blob1":"a","v":2.0}]', rows: 1, truncated: false } : null,
+        error: status === 'FAILED' ? 'forced failure' : null,
+      })
+      return json(res, 202, { opId, channel: 'cell' })
+    }
     if (parts[3] === 'local' && parts[4] === 'ops' && req.method === 'GET') {
       const opId = decodeURIComponent(parts[5] ?? '')
-      const op = kvOps.get(opId) ?? r2Ops.get(opId) ?? d1Ops.get(opId) ?? queueOps.get(opId) ?? vectorizeOps.get(opId) ?? workflowOps.get(opId) ?? k2Ops.get(opId)
+      const op = kvOps.get(opId) ?? r2Ops.get(opId) ?? d1Ops.get(opId) ?? queueOps.get(opId) ?? vectorizeOps.get(opId) ?? workflowOps.get(opId) ?? k2Ops.get(opId) ?? aeOps.get(opId)
       if (!op) return json(res, 404, 'Op not found')
       return json(res, 200, { channel: 'cell', op })
     }
@@ -1254,6 +1269,16 @@ new_classes=["KvCounter"]
   assert.equal(JSON.parse(await run(['logs', '--profile', 'e2e', '--worker', 'e2e'])).logs[0].workerId, 'e2e:e2e')
   assert.equal(JSON.parse(await run(['status', '--profile', 'e2e', '--name', 'e2e'])).worker.activeVersionId, release7.versionId)
   assert.equal(JSON.parse(await run(['delete', '--profile', 'e2e', '--worker', 'e2e'])).deleted, true)
+
+  // Analytics Engine SQL query: enqueue → generic op wait → inline rows.
+  const aeOut = JSON.parse(await run(['analytics', 'query', 'weather', '--sql', 'SELECT blob1, avg(double1) FROM weather GROUP BY 1', '--profile', 'e2e']))
+  assert.equal(aeOut.rows, 1)
+  assert.equal(aeOut.truncated, false)
+  assert.equal(JSON.parse(aeOut.rows_json)[0].blob1, 'a')
+  // dataset charset enforced client-side
+  assert.match(await runErr(['analytics', 'query', '../bad', '--sql', 'SELECT 1', '--profile', 'e2e']), /dataset/)
+  // failure propagation: forced failure surfaces the op error
+  assert.match(await runErr(['analytics', 'query', 'weather', '--sql', 'force-fail', '--profile', 'e2e']), /forced failure/)
 
   const createdNs = JSON.parse(await run(['kv', 'namespace', 'create', 'cache', '--profile', 'e2e'])).namespace
   assert.equal(createdNs.title, 'cache')

@@ -28,6 +28,8 @@ pub struct ProdConfig {
     #[serde(default)]
     pub render_inputs_dir: Option<std::path::PathBuf>,
     pub token_file: String,
+    #[serde(default)]
+    pub objstore: Option<ObjstoreToml>,
     #[serde(default = "default_listen")]
     pub health_listen: String,
     /// B12: internal metrics bind (`ip:port`); absent → no listener.
@@ -112,6 +114,43 @@ pub struct ProdConfig {
     /// `[d1sql]` are configured; `enabled = false` opts out.
     #[serde(default)]
     pub report: Option<ReportToml>,
+}
+
+/// `[objstore]` — object-store access for the Analytics Engine query
+/// executor. Same backend shapes as vrt-host's `[placement]` (one store
+/// per cell, operators mount the same credentials into both processes);
+/// absent ⇒ the AE_QUERY kind simply has no executor and ops stay
+/// PENDING (fail closed).
+#[derive(Debug, Clone, Deserialize)]
+pub struct ObjstoreToml {
+    /// `fs` | `s3` — anything else (or missing) disables the executor.
+    pub backend: Option<String>,
+    pub fs: Option<ObjstoreFsToml>,
+    pub s3: Option<ObjstoreS3Toml>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct ObjstoreFsToml {
+    pub root: std::path::PathBuf,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct ObjstoreS3Toml {
+    pub endpoint: String,
+    pub region: String,
+    pub bucket: String,
+    pub access_key_file: std::path::PathBuf,
+    pub secret_key_file: std::path::PathBuf,
+    #[serde(default = "default_objstore_timeout_ms")]
+    pub timeout_ms: u64,
+    #[serde(default)]
+    pub prefix: Option<String>,
+    #[serde(default)]
+    pub conditional_writes: bool,
+}
+
+fn default_objstore_timeout_ms() -> u64 {
+    10_000
 }
 
 /// `[report]` — periodic runtime → control-plane collection cadence.
