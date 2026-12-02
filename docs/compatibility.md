@@ -140,9 +140,13 @@ These are not tied to one binding.
   [`docs/bindings/tail-workers.md`](bindings/tail-workers.md).
 - **Analytics Engine** (`[[analytics_engine_datasets]]`): native
   `writeDataPoint()` ingests into a per-tenant spool that flushes to
-  canonical Parquet under `<work>/ae/out/`. Full-fidelity storage (no
-  sampling/`_sample_interval`); query via DuckDB or ClickHouse
-  `s3(...,'Parquet')` — see [Analytics Engine](bindings/analytics-engine.md).
+  canonical Parquet under `<work>/ae/out/`, mirrored to the object store.
+  Full-fidelity storage (no sampling/`_sample_interval`); query with
+  `of analytics query <dataset> --sql ...` (single-statement read-only
+  SQL over the store, structurally tenant-isolated) or externally via
+  DuckDB/ClickHouse `s3(...,'Parquet')`. Partitions older than
+  `retentionDays` (default 92) are swept hourly — see
+  [Analytics Engine](bindings/analytics-engine.md).
 - **D1 migrations are explicit** — `migrations_dir` and `migrations_pattern`
   are accepted on `d1_databases[]` and used by `of d1 migrations apply` for
   discovery; deploy never auto-applies migrations. `migrations_table` remains
