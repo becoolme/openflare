@@ -293,6 +293,60 @@ impl object_store::ObjectStore for ObjStoreBridge {
     }
 }
 
+// ===================== cell-op surface =====================
+
+/// `AE_QUERY` op payload — typed boundary mirroring the wfops precedent:
+/// `deny_unknown_fields`, charset/length bounds enforced at decode time by
+/// the executor (never trust the plane beyond its authenticated channel).
+#[derive(Debug, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AeQueryPayload {
+    pub tenant: String,
+    pub dataset: String,
+    pub sql: String,
+}
+
+/// Result payload carried back in the op outcome (inline — aggregation
+/// results are small by nature and the caps keep them bounded).
+#[derive(Debug, serde::Serialize)]
+pub struct AeQueryResult {
+    pub rows_json: String,
+    pub rows: usize,
+    pub truncated: bool,
+}
+
+pub const MAX_DATASET_LEN: usize = 256;
+
+fn valid_dataset(d: &str) -> bool {
+    !d.is_empty()
+        && d.len() <= MAX_DATASET_LEN
+        && d.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+}
+
+/// Execute one decoded op. The tenant must already be authenticated by the
+/// channel — this layer treats it as opaque routing material and validates
+/// only shape. Returns the serializable result or a failure string (fail
+/// closed: any error is an op failure, never a partial success).
+pub async fn execute_query_op(
+    store: &std::sync::Arc<dyn vrt_objstore::ObjectStore>,
+    payload: serde_json::Value,
+) -> Result<AeQueryResult, String> {
+    let p: AeQueryPayload =
+        serde_json::from_value(payload).map_err(|_| "malformed payload".to_string())?;
+    if p.tenant.is_empty() || p.tenant.len() > 512 {
+        return Err("invalid tenant".into());
+    }
+    if !valid_dataset(&p.dataset) {
+        return Err("invalid dataset".into());
+    }
+    let out = run_query(store.clone(), &p.tenant, &p.dataset, &p.sql).await?;
+    Ok(AeQueryResult {
+        rows_json: out.rows_json,
+        rows: out.rows,
+        truncated: out.truncated,
+    })
+}
+
 // ===================== execution =====================
 
 #[derive(Debug)]
@@ -497,6 +551,21 @@ mod tests {
             .await
             .unwrap_err();
         assert!(err.contains("other_dataset") || err.contains("schema infer") || err.contains("plan"), "err: {err}");
+    }
+
+    #[tokio::test]
+    async fn op_payload_boundary() {
+        let store: std::sync::Arc<dyn vrt_objstore::ObjectStore> =
+            std::sync::Arc::new(vrt_objstore::MemoryStore::new());
+        // Unknown fields rejected (typed boundary).
+        let bad = serde_json::json!({"tenant":"t1","dataset":"weather","sql":"SELECT 1","evil":true});
+        assert_eq!(execute_query_op(&store, bad).await.unwrap_err(), "malformed payload");
+        // Dataset charset enforced.
+        let bad = serde_json::json!({"tenant":"t1","dataset":"../escape","sql":"SELECT 1"});
+        assert_eq!(execute_query_op(&store, bad).await.unwrap_err(), "invalid dataset");
+        // Write SQL rejected through the op path as well.
+        let bad = serde_json::json!({"tenant":"t1","dataset":"weather","sql":"DROP TABLE weather"});
+        assert!(execute_query_op(&store, bad).await.unwrap_err().contains("SELECT"));
     }
 
     #[test]
