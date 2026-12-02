@@ -20,7 +20,7 @@ fn parity_corpus() -> Vec<String> {
         // Bytes that exercise the %XX escape path (multi-byte UTF-8,
         // colons, dots, slashes, spaces).
         "team:worker.name/with spaces".to_string(),
-        "租户αβγ:worker-δ".to_string(),
+        "téam-αβγ:wörker-δ".to_string(),
     ];
     // The exact composite id shape that crash-looped production in the
     // control-plane e2e (team-<ts>-<rand> + assets-<ts>-<rand>), plus
