@@ -48,12 +48,12 @@ jobs:
         run: |
           cargo build --release --locked --manifest-path of-bundler/Cargo.toml --target ${{ matrix.target }}
           mkdir -p dist
-          OF_EMBED_BUNDLER="of-bundler/target/${{ matrix.target }}/release/of-bundler" \
+          OF_EMBED_BUNDLER="$PWD/of-bundler/target/${{ matrix.target }}/release/of-bundler" \
             cargo build --release --locked -p vrt-local --bin of --target ${{ matrix.target }}
           cp "target/${{ matrix.target }}/release/of" "dist/of-${{ matrix.name }}"
           if [ -n "${{ matrix.extra_target || '' }}" ]; then
             cargo build --release --locked --manifest-path of-bundler/Cargo.toml --target ${{ matrix.extra_target }}
-            OF_EMBED_BUNDLER="of-bundler/target/${{ matrix.extra_target }}/release/of-bundler" \
+            OF_EMBED_BUNDLER="$PWD/of-bundler/target/${{ matrix.extra_target }}/release/of-bundler" \
               cargo build --release --locked -p vrt-local --bin of --target ${{ matrix.extra_target }}
             cp "target/${{ matrix.extra_target }}/release/of" "dist/of-${{ matrix.extra_name }}"
           fi
