@@ -55,6 +55,13 @@ fn host_text(raw: &str, root: &Path) -> String {
             .replace("__VRT_LISTEN__", "127.0.0.1:18080")
             .replace("__VRT_CONTROL__", "127.0.0.1:19091")
             .replace("__VRT_METRICS__", "127.0.0.1:19093")
+            // of init renders the container keys only with
+            // --enable-containers; the examples validate the default
+            // disabled path (same substitution as examples_parse.rs).
+            .replace(
+                "__VRT_CONTAINER_RENDER_CONFIG__",
+                "# containers disabled in these examples",
+            )
             .replace("__WORKERD__", &root.join("workerd").to_string_lossy())
             .replace("__VRT_ROOT__", &root.to_string_lossy());
     }

@@ -96,6 +96,7 @@ impl ContainerRegistryCredentials {
         #[cfg(unix)]
         {
             use std::os::unix::fs::MetadataExt;
+            // SAFETY: geteuid(2) has no preconditions and cannot fail.
             if meta.uid() != unsafe { libc::geteuid() } || meta.mode() & 0o777 != 0o600 {
                 return Err(
                     "container registry credential artifact must be owner-only 0600".into(),
