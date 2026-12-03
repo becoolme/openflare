@@ -163,12 +163,32 @@ comes back first, nothing is lost.
      restore product or a live dir, and a corrupt one is re-pulled. Every
      holder of this build stamps the marker on acquire, so a marker-less dir
      only arises from legacy data.
-3. **Automatic in-cell failover (opt-in per cell).**
-   - Pod liveness from probe results: `failure_threshold` consecutive failures
-     exclude the Pod; `cooldown_secs` bounds churn; a Pod re-enters only after
-     it passes probes again.
-   - Never exclude more than `max_excluded` Pods at once. Losing most of a cell
-     is more likely a controller-side partition than mass Pod death.
+3. **Automatic in-cell failover (opt-in per cell).** Done, default OFF.
+   - Config `[pod_auto_failover]` in the controller TOML (module
+     `cell-controller/src/pod_auto.rs`, same shape as `[d1sql].auto_failover`).
+     Nothing runs unless `enabled = true`, and it needs at least 2 `[[pods]]`.
+     Keys: `failure_threshold` (default 3, 1..20), `recovery_threshold`
+     (default 5, 1..100), `cooldown_secs` (default 300, 30..86400),
+     `max_excluded` (default 1, 1..16), `probe_interval_secs` (default 10,
+     2..300). Unknown keys and out-of-range values refuse startup.
+   - Liveness is `PodChannel::probe` on the raw channel (so excluded Pods are
+     still probed). Only a probe error counts as a failure; a Pod answering
+     `ready = false` is alive (restoring). `failure_threshold` consecutive
+     failures exclude the Pod through the stage 2 exclusion set, so the live
+     set, persistence and takeover reporting are shared with the manual path.
+   - `cooldown_secs` is a global spacing between automatic actions (exclude or
+     readmit), bounding churn from a flapping Pod.
+   - A Pod re-enters only after `recovery_threshold` consecutive passing probes
+     and an elapsed cooldown, and only if this loop excluded it. Operator
+     exclusions are never auto-readmitted. The auto-owned set lives in memory:
+     after a controller restart an auto-excluded Pod is treated as an operator
+     exclusion and needs `POD_READMIT` (conservative).
+   - `max_excluded` counts operator exclusions too. Losing most of a cell is
+     more likely a controller-side partition than mass Pod death, so the cap
+     fails closed. The last live Pod is never excluded (store refusal).
+   - Replicas each run their own loop on the shared exclusion file; run it on
+     one replica, or accept that racing decisions can briefly exceed
+     `max_excluded` by one per extra replica.
    - Same shape as D1 stage 3 (`docs/d1-failover.md`).
 4. **Faster takeover (optional).**
    - Liveness watchdog in `vrt-host`: stop renewing when the supervisor loop or
@@ -220,6 +240,9 @@ right default. A zero-RPO mode, if added, should be opt-in per class.
   op executor round trip (`cell-controller/src/pod_exclusion.rs` unit tests).
 - Returning pod with an older-epoch local dir is replaced from the store
   (stage 2, `vrt-host/tests/do_failover.rs`).
-- Flapping Pod: cooldown prevents assignment churn (stage 3).
+- Flapping Pod: cooldown prevents assignment churn (stage 3,
+  `pod_auto::tests::flapping_is_bounded_by_cooldown`).
 - `max_excluded` stops a controller partition from excluding the whole cell
-  (stage 3).
+  (stage 3, `pod_auto::tests::max_excluded_caps_exclusions_including_operator_ones`).
+- Failure threshold, streak reset, recovery threshold, operator exclusions left
+  alone, last live Pod kept (stage 3, `pod_auto::tests`).

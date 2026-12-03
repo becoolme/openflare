@@ -1421,6 +1421,7 @@ fn t13_config(netpolicy: bool) -> cell_controller::prod::ProdConfig {
         containers: false,
         container_registry_credentials: false,
         report: None,
+        pod_auto_failover: None,
     }
 }
 

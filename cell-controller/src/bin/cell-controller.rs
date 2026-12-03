@@ -89,6 +89,40 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             configured_pod_ids,
         ))
     };
+    // DO failover stage 3: opt-in automatic exclusion. The loop probes the
+    // RAW channel (so excluded pods can be judged for recovery) and drives
+    // the same exclusion set as the operator ops.
+    if let Some(auto_cfg) = config.pod_auto_failover.clone().filter(|c| c.enabled) {
+        if let Err(e) = auto_cfg.validate() {
+            eprintln!("{e}");
+            std::process::exit(2);
+        }
+        if config.pods.len() < 2 {
+            tracing::warn!("pod auto-failover needs at least 2 [[pods]] — not started");
+        } else {
+            let raw = channel.clone();
+            let ex = pod_exclusions.clone();
+            let probe = auto_cfg.probe_interval();
+            tracing::warn!(
+                failure_threshold = auto_cfg.failure_threshold,
+                recovery_threshold = auto_cfg.recovery_threshold,
+                cooldown_secs = auto_cfg.cooldown_secs,
+                max_excluded = auto_cfg.max_excluded,
+                "pod automatic failover enabled"
+            );
+            tokio::spawn(async move {
+                let mut auto = cell_controller::pod_auto::PodAutoFailover::new(auto_cfg);
+                let mut tick = tokio::time::interval(probe);
+                tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                loop {
+                    tick.tick().await;
+                    for event in auto.tick(&*raw, &ex, std::time::Instant::now()).await {
+                        tracing::warn!(?event, "pod auto-failover");
+                    }
+                }
+            });
+        }
+    }
     let channel: std::sync::Arc<dyn cell_controller::pod::PodChannel> =
         std::sync::Arc::new(cell_controller::pod_exclusion::ExcludingPodChannel::new(
             channel,
