@@ -1328,8 +1328,8 @@ pub struct SupervisorConfig {
     /// DO failover stage 4a: liveness watchdog stall bound in ms.
     /// Absent (default) = OFF. When set, the active generation's
     /// placement leases stop being renewed after this long without a
-    /// private-socket liveness proof (or a late actor loop). Must be
-    /// >= 3 * monitorIntervalMs and <= 600000; keep it well under the
+    /// private-socket liveness proof (or a late actor loop). Must be at
+    /// least 3 * monitorIntervalMs and at most 600000; keep it well under the
     /// lease TTL minus kill margin. See docs/do-failover.md.
     #[serde(default)]
     pub do_liveness_max_stall_ms: Option<u64>,

@@ -14801,7 +14801,11 @@ sleep 10
         a.live_ok = Some((99, ago(30)));
         assert!(!a.do_workerd_stalled(Instant::now()));
         a.on_live_probe_result(99, 1, true);
-        assert_eq!(a.live_ok.map(|(g, _)| g), Some(99), "other gen result ignored");
+        assert_eq!(
+            a.live_ok.map(|(g, _)| g),
+            Some(99),
+            "other gen result ignored"
+        );
     }
 
     /// The withheld counter counts actual withheld renewals: a stalled

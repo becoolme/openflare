@@ -1,10 +1,13 @@
 # Durable Objects failover: staged design
 
-Status: design, stage 1 done. The placement lease, fencing, frozen migration
-and WAL replay it builds on are implemented, and takeover after lease expiry is
-now covered by tests and a drill (`vrt-host/tests/do_failover.rs`,
-`docs/do-failover-drill.md`). Stages 2 to 5 (detection, exclusion, automation)
-are not implemented.
+Status: stages 1 to 5 are implemented; everything beyond the planned path is
+opt-in and default OFF. Takeover after lease expiry is covered by tests and a
+drill (`vrt-host/tests/do_failover.rs`, `docs/do-failover-drill.md`); manual
+Pod exclusion (stage 2), automatic in-cell exclusion (`[pod_auto_failover]`,
+stage 3), the `vrt-host` liveness watchdog (`doLivenessMaxStallMs`, stage 4a)
+and the manual cross-cell fence (`of do-failover-fence`, stage 5) are
+implemented. Design only, not implemented: warm standby (stage 4b) and any
+automatic cross-cell failover.
 
 ## Goal
 
@@ -38,18 +41,20 @@ object store.
 | Continuous WAL replication and replay | `vrt-host/src/do_wal.rs` | Shrinks RPO to the tail interval; `replay_for_restore` applies the post-baseline chain, fail closed |
 | Central alarm index and wake | `cell-controller/src/alarm_index.rs`, `vrt-host/src/do_alarm.rs` | Alarms are not tied to a Pod; a wake reaches whichever Pod now holds the tenant |
 
-The planned path (migration) is complete. The unplanned path is not:
+The planned path (migration) is complete. The unplanned path had these gaps;
+the notes say what now covers each (all opt-in):
 
-1. **Pod inventory is static.** `[[pods]]` in the controller config feeds
+1. **Pod inventory is static** (before stages 2 and 3). `[[pods]]` in the controller config feeds
    `PodChannel::pods()`; a dead Pod stays in the set, so its workers are never
    reassigned.
-2. **No liveness verdict.** `PodChannel::probe` feeds `/readyz` only; nothing
+2. **No liveness verdict** (before stage 3). `PodChannel::probe` feeds `/readyz` only; nothing
    turns repeated probe failures into "this Pod is gone".
 3. **Takeover after expiry** (stage 1, now tested). A target Pod acquiring an
    expired (not fenced) lease, then restoring the last committed snapshot plus
    the dead holder's WAL chain, is covered by `vrt-host/tests/do_failover.rs`
    and `docs/do-failover-drill.md`.
-4. **Renew-or-die only covers the lease loop.** A wedged supervisor or a
+4. **Renew-or-die only covers the lease loop** (stage 4a adds an opt-in
+   watchdog). A wedged supervisor or a
    stalled workerd event loop that keeps the lease renewed while not serving
    is not detected.
 
@@ -255,8 +260,8 @@ comes back first, nothing is lost.
 5. **Cross-cell failover. Manual only, done.** There is no automatic
    cross-cell failover and none is planned in this change.
    - Operator command `of do-failover-fence --root <dir> --worker <name>
-     --class <uniqueKey> --tenant <id> --expect-epoch <n> --reserved-for
-     <targetHolderId>`, next to `do-snapshot` / `do-migrate`. It POSTs
+     --class <uniqueKey> [--tenant <id>] --expect-epoch <n> --reserved-for
+     <targetHolderId>` (`--tenant` defaults to `local`), next to `do-snapshot` / `do-migrate`. It POSTs
      `/v1/do/failover-fence` on the loopback control listener of a
      surviving `vrt-host` that shares the placement object store with the
      lost cell (`Migrator::failover_fence`, `vrt-host/src/do_migration.rs`).
@@ -275,6 +280,10 @@ comes back first, nothing is lost.
      respawning, gets `Reserved` until `reserve_ms` past that point (the
      reservation auto-releases, so an abandoned failover cannot wedge the
      class).
+   - HTTP statuses: 200 ok, 400 (idempotency header `x-vrt-do-migrate-key`
+     does not equal `tenant:worker:class:expectEpoch`, or bad `reservedFor`),
+     409 precondition (epoch moved, local holder, no record, other target),
+     503 store error, 500 internal.
    - Fails closed: `--expect-epoch` must equal the record's epoch (a record
      already at a live `N+1` is never fenced); `--reserved-for` is required
      (no self-reserve default for a lost source); a class held by the host
@@ -291,8 +300,9 @@ comes back first, nothing is lost.
      (its placement identity), not the cell name.
    - Not covered: running it against a real two-cell deployment and the
      control plane's assignment move (both outside this repo's tests).
-     The HTTP route and the `of` CLI wiring are compiled but not exercised
-     by a test; the fence logic itself is.
+     The fence logic and the HTTP route (status codes, idempotency) are
+     tested; the `of` request builder is unit tested, but its TCP call to a
+     live listener is not.
 
 ## Cost
 
@@ -346,7 +356,8 @@ right default. A zero-RPO mode, if added, should be opt-in per class.
   `N+1` mid-lease, restores snapshot plus WAL chain, third cell and source
   respawn get `Reserved`, source renew is `Fenced`, idempotent re-drive, wrong
   epoch refused) and
-  `failover_fence_refuses_local_holder_missing_record_and_moved_on`.
+  `failover_fence_refuses_local_holder_missing_record_and_moved_on`; the route:
+  `failover_fence_http_route_status_codes_and_idempotency`.
 - Liveness watchdog (stage 4a, `supervisor::tests::do_liveness_*`): off by
   default renews as before; healthy renews; workerd stall withholds renewal
   and the writer survives before `kill_due`; recovery resumes renewal; a failed

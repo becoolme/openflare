@@ -3,7 +3,7 @@
 Controlled loss of one `vrt-host` Pod that holds Durable Object classes.
 Stage 1 of `docs/do-failover.md`: the takeover is by lease **expiry** with
 no fence, and the new holder is chosen by the controller's assignment (a
-manual reassignment until stages 2 and 3 land). Run it in a staging cell with
+`POD_EXCLUDE` op, or `[pod_auto_failover]` if enabled; stages 2 and 3). Run it in a staging cell with
 object-store placement (`placement.backend` of `fs` or `s3`, with `lease_ms` and
 `clock_skew_margin_ms`) and `[doWal]` replication enabled.
 
@@ -28,7 +28,7 @@ this drill checks them against real Pods, a real bucket and real clocks.
    `expires_at_ms`, `snapshot`, `writer_epoch`).
 2. Write one more value and stop Pod A within the same tick (kill the
    process, not a graceful drain). That last value is inside the RPO window.
-3. Reassign the worker to Pod B.
+3. Reassign the worker to Pod B (exclude Pod A with `POD_EXCLUDE`).
 4. On B, until A's `expires_at_ms + clock_skew_margin_ms`:
    - the launch is refused fail closed, with the log line
      `do placement acquire failed; refusing to launch (fail closed)` and a
