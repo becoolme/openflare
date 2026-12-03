@@ -339,7 +339,8 @@ pub fn smoke_params() -> RuntimeParams {
         deny_outbound: manifest.deny_outbound.clone(),
         facades: manifest.facades.clone(),
         system_workers: manifest.system_workers.clone(),
-        disk_services: vrt_config::resolve_disk_paths(&facade_root(), &manifest.disk_services).unwrap(),
+        disk_services: vrt_config::resolve_disk_paths(&facade_root(), &manifest.disk_services)
+            .unwrap(),
         system_compat_date: "2026-09-08".into(),
         system_compat_flags: vec![
             "experimental".into(),
@@ -354,6 +355,9 @@ pub fn smoke_params() -> RuntimeParams {
         ae_addr: String::new(),
         heartbeat_socket: String::new(),
         waituntil_socket: String::new(),
+        container_agent_socket: String::new(),
+        container_egress_interceptor_image: String::new(),
+        container_session_id: String::new(),
         log_tail: vrt_config::LogTailParams::default(),
     }
 }

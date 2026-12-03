@@ -68,6 +68,12 @@ fn substitute(name: &str, root: &Path, workerd: &Path) -> String {
     // from provider listenerDir — substitute a short literal for the
     // same 104-byte bound reason.
     .replace("__VRT_BACKEND_SOCK__", "/vrt-test/backend.sock")
+    // of init renders the container keys only with --enable-containers;
+    // the examples validate the default disabled path.
+    .replace(
+        "__VRT_CONTAINER_RENDER_CONFIG__",
+        "# containers disabled in these examples",
+    )
     .replace("__VRT_ROOT__", &root.to_string_lossy())
     .replace("__WORKERD__", &workerd.to_string_lossy())
     .replace("__VRT_LISTEN__", "127.0.0.1:8080")

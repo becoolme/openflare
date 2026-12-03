@@ -329,6 +329,9 @@ fn assemble_test_params(sys_digest: String) -> vrt_config::RuntimeParams {
         ae_addr: String::new(),
         heartbeat_socket: String::new(),
         waituntil_socket: String::new(),
+        container_agent_socket: String::new(),
+        container_egress_interceptor_image: String::new(),
+        container_session_id: String::new(),
         log_tail: vrt_config::LogTailParams::default(),
     }
 }
@@ -440,6 +443,90 @@ fn capnp_assembly_dedupes_shared_worker_digests() {
     // duplicate detection itself stays in vrt-config's render tests.)
 }
 
+#[test]
+fn capnp_container_agent_paths_are_derived_per_tenant() {
+    use snapshot_protocol::compute_desired::{
+        ContainerDesired, ContainerSchedulingPolicy, DoClassDesired,
+    };
+
+    let fx = Fixture::new();
+    let source = Arc::new(MemoryBundleSource::default());
+    let cache = Arc::new(BundleCache::new(fx.dir.path().join("cache")));
+    let bundle = vrt_config::VersionBundle::from_pack(&serde_json::json!({
+        "mainModule": "main.js",
+        "modules": { "main.js": "export default { fetch() { return new Response('ok') } }" },
+        "compatibilityDate": "2024-01-01",
+    }))
+    .unwrap();
+    source.insert_aliased(bundle.digest(), bundle.stored_document());
+    let sys_digest =
+        source.insert(b"export default class { fetch() { return new Response('sys') } }");
+    let mut params = assemble_test_params(sys_digest);
+    params.container_egress_interceptor_image =
+        format!("registry.example.com/vrt/proxy@sha256:{}", "e".repeat(64));
+
+    let agent_dir = fx.dir.path().join("container-agents");
+    mkdir700(&agent_dir);
+    let do_root = fx.dir.path().join("do");
+    mkdir700(&do_root);
+    let assembler = Assembler::new(
+        PathBuf::from("/bin/true"),
+        fx.work_root(),
+        cache,
+        source,
+        EmitMode::Capnp { params },
+        Default::default(),
+        Default::default(),
+        vec![],
+        std::sync::Arc::new(vrt_host::render_inputs::StaticRenderInputs(
+            Default::default(),
+        )),
+    )
+    .with_container_agent_dir(agent_dir.clone())
+    .with_do_storage(do_root);
+
+    let mut w = worker("w1", "a.test", bundle.digest());
+    w.durable_object_classes = vec![DoClassDesired {
+        class_name: "Counter".into(),
+        unique_key: "a".repeat(64),
+        enable_sql: true,
+        from_worker_id: None,
+    }];
+    w.containers = vec![ContainerDesired {
+        class_name: "Counter".into(),
+        scheduling_policy: ContainerSchedulingPolicy::Default,
+        instance: None,
+        max_instances: None,
+        image_name: Some(format!(
+            "registry.example.com/vrt/app@sha256:{}",
+            "c".repeat(64)
+        )),
+        image_credential_ref: None,
+        named_images: vec![],
+    }];
+    let spec = assembler.assemble(&tenant("ta", vec![w]), 7, 3).unwrap();
+    let capnp = std::fs::read_to_string(&spec.config_path).unwrap();
+    let expected_socket = vrt_securefs::socket_path(&agent_dir, "ta");
+    assert!(
+        capnp.contains(&format!(
+            "socketPath = \"unix:{}\"",
+            expected_socket.to_string_lossy()
+        )),
+        "per-tenant agent socket missing: {capnp}"
+    );
+    assert!(
+        capnp.contains(&format!(
+            "sessionId = \"{}\"",
+            vrt_config::session_id_for_tenant("ta")
+        )),
+        "per-tenant session missing: {capnp}"
+    );
+    assert!(
+        capnp.contains("privileges = (capabilities = [], devices = [], securityOpt = [])"),
+        "empty platform privileges missing: {capnp}"
+    );
+}
+
 // ------------------------------------------------------------------
 // T13/M2 — per-tenant uid/gid isolation policy
 // ------------------------------------------------------------------
@@ -479,12 +566,7 @@ fn isolation_uid_is_deterministic_per_tenant() {
     assert_eq!(iso.gid, iso.uid);
 }
 
-fn iso_assembler(
-    fx: &Fixture,
-    source: Arc<MemoryBundleSource>,
-    base: u32,
-    span: u32,
-) -> Assembler {
+fn iso_assembler(fx: &Fixture, source: Arc<MemoryBundleSource>, base: u32, span: u32) -> Assembler {
     Assembler::new(
         stub_binary(),
         fx.work_root(),
@@ -653,7 +735,8 @@ fn assets_first_tenant_assembles_with_real_manifest() {
         deny_outbound: manifest.deny_outbound.clone(),
         facades: manifest.facades.clone(),
         system_workers: manifest.system_workers.clone(),
-        disk_services: vrt_config::resolve_disk_paths(&facade_dir, &manifest.disk_services).unwrap(),
+        disk_services: vrt_config::resolve_disk_paths(&facade_dir, &manifest.disk_services)
+            .unwrap(),
         system_compat_date: "2024-01-01".to_string(),
         system_compat_flags: vec![],
         vars: Default::default(),
@@ -665,6 +748,9 @@ fn assets_first_tenant_assembles_with_real_manifest() {
         ae_addr: String::new(),
         heartbeat_socket: String::new(),
         waituntil_socket: String::new(),
+        container_agent_socket: String::new(),
+        container_egress_interceptor_image: String::new(),
+        container_session_id: String::new(),
         log_tail: vrt_config::LogTailParams::default(),
     };
     // Assets binding requires a materialized manifest in the shared
@@ -815,6 +901,9 @@ fn experimental_params(sys_digest: &str) -> vrt_config::RuntimeParams {
         ae_addr: String::new(),
         heartbeat_socket: String::new(),
         waituntil_socket: String::new(),
+        container_agent_socket: String::new(),
+        container_egress_interceptor_image: String::new(),
+        container_session_id: String::new(),
         log_tail: vrt_config::LogTailParams::default(),
     }
 }
@@ -887,13 +976,13 @@ fn params_with_flags(sys_digest: &str, flags: &[&str]) -> vrt_config::RuntimePar
         modules: vec![vrt_config::SystemModuleRef {
             name: "qc.js".to_string(),
             digest: sys_digest.to_string(),
-                module_type: vrt_config::ModuleType::EsModule,
+            module_type: vrt_config::ModuleType::EsModule,
         }],
         needs_binding_backend: false,
-            compatibility_flags: vec![],
-            compatibility_date: None,
-            bindings: vec![],
-            outbound: vrt_config::SystemOutbound::Deny,
+        compatibility_flags: vec![],
+        compatibility_date: None,
+        bindings: vec![],
+        outbound: vrt_config::SystemOutbound::Deny,
         cpu_ms: 0,
         memory_mb: 0,
         sub_requests: 0,
@@ -997,7 +1086,6 @@ fn queue_consumer_derives_experimental_argv() {
     );
 }
 
-
 // ---------------------------------------------------------------------------
 // H5-r1: binding-backend per-tenant socket derivation
 // ---------------------------------------------------------------------------
@@ -1022,7 +1110,8 @@ fn binding_backend_dir_derives_per_tenant_socket() {
     }))
     .unwrap();
     source.insert_aliased(bundle.digest(), bundle.stored_document());
-    let sys_digest = source.insert(b"export default class { fetch() { return new Response('sys') } }");
+    let sys_digest =
+        source.insert(b"export default class { fetch() { return new Response('sys') } }");
 
     let params = vrt_config::RuntimeParams {
         socket_dir: String::new(),
@@ -1039,18 +1128,54 @@ fn binding_backend_dir_derives_per_tenant_socket() {
             entrypoint: "Entrypoint".to_string(),
         },
         facades: vrt_config::FacadeRefs {
-            kv: vrt_config::ServiceEndpoint { service: "sys".into(), entrypoint: "Entrypoint".into() },
-            r2: vrt_config::ServiceEndpoint { service: "sys".into(), entrypoint: "Entrypoint".into() },
-            assets: vrt_config::ServiceEndpoint { service: "sys".into(), entrypoint: "Entrypoint".into() },
-            pg: vrt_config::ServiceEndpoint { service: "sys".into(), entrypoint: "Entrypoint".into() },
-            d1: vrt_config::ServiceEndpoint { service: "sys".into(), entrypoint: "Entrypoint".into() },
-            queue: vrt_config::ServiceEndpoint { service: "sys".into(), entrypoint: "Entrypoint".into() },
-            k2: vrt_config::ServiceEndpoint { service: "sys".into(), entrypoint: "Entrypoint".into() },
-            ratelimit: vrt_config::ServiceEndpoint { service: "sys".into(), entrypoint: "Entrypoint".into() },
-            email: vrt_config::ServiceEndpoint { service: "sys".into(), entrypoint: "Entrypoint".into() },
-            images: vrt_config::ServiceEndpoint { service: "sys".into(), entrypoint: "Entrypoint".into() },
-            vectorize: vrt_config::ServiceEndpoint { service: "sys".into(), entrypoint: "Entrypoint".into() },
-            browser: vrt_config::ServiceEndpoint { service: "sys".into(), entrypoint: "Entrypoint".into() },
+            kv: vrt_config::ServiceEndpoint {
+                service: "sys".into(),
+                entrypoint: "Entrypoint".into(),
+            },
+            r2: vrt_config::ServiceEndpoint {
+                service: "sys".into(),
+                entrypoint: "Entrypoint".into(),
+            },
+            assets: vrt_config::ServiceEndpoint {
+                service: "sys".into(),
+                entrypoint: "Entrypoint".into(),
+            },
+            pg: vrt_config::ServiceEndpoint {
+                service: "sys".into(),
+                entrypoint: "Entrypoint".into(),
+            },
+            d1: vrt_config::ServiceEndpoint {
+                service: "sys".into(),
+                entrypoint: "Entrypoint".into(),
+            },
+            queue: vrt_config::ServiceEndpoint {
+                service: "sys".into(),
+                entrypoint: "Entrypoint".into(),
+            },
+            k2: vrt_config::ServiceEndpoint {
+                service: "sys".into(),
+                entrypoint: "Entrypoint".into(),
+            },
+            ratelimit: vrt_config::ServiceEndpoint {
+                service: "sys".into(),
+                entrypoint: "Entrypoint".into(),
+            },
+            email: vrt_config::ServiceEndpoint {
+                service: "sys".into(),
+                entrypoint: "Entrypoint".into(),
+            },
+            images: vrt_config::ServiceEndpoint {
+                service: "sys".into(),
+                entrypoint: "Entrypoint".into(),
+            },
+            vectorize: vrt_config::ServiceEndpoint {
+                service: "sys".into(),
+                entrypoint: "Entrypoint".into(),
+            },
+            browser: vrt_config::ServiceEndpoint {
+                service: "sys".into(),
+                entrypoint: "Entrypoint".into(),
+            },
         },
         system_workers: vec![vrt_config::SystemWorkerRef {
             service_name: "sys".to_string(),
@@ -1082,6 +1207,9 @@ fn binding_backend_dir_derives_per_tenant_socket() {
         ae_addr: String::new(),
         heartbeat_socket: String::new(),
         waituntil_socket: String::new(),
+        container_agent_socket: String::new(),
+        container_egress_interceptor_image: String::new(),
+        container_session_id: String::new(),
         log_tail: vrt_config::LogTailParams::default(),
     };
 
@@ -1104,13 +1232,22 @@ fn binding_backend_dir_derives_per_tenant_socket() {
     let mut addrs = Vec::new();
     for tid in ["tenant-alpha", "tenant-beta"] {
         let spec = assembler
-            .assemble(&tenant(tid, vec![worker("w1", "a.test", bundle.digest())]), 7, 3)
+            .assemble(
+                &tenant(tid, vec![worker("w1", "a.test", bundle.digest())]),
+                7,
+                3,
+            )
             .unwrap_or_else(|e| panic!("assemble {tid}: {e}"));
         let addr = spec
             .external_addrs
             .iter()
             .find(|a| a.service == vrt_config::BINDING_BACKEND_SERVICE)
-            .unwrap_or_else(|| panic!("{tid}: no binding-backend addr in {:?}", spec.external_addrs));
+            .unwrap_or_else(|| {
+                panic!(
+                    "{tid}: no binding-backend addr in {:?}",
+                    spec.external_addrs
+                )
+            });
         // The SAME helper the provider binds with — byte-identical.
         let expected = format!(
             "unix:{}",
@@ -1157,18 +1294,54 @@ fn binding_backend_dir_rekeys_fingerprint() {
                         entrypoint: "Entrypoint".to_string(),
                     },
                     facades: vrt_config::FacadeRefs {
-                        kv: vrt_config::ServiceEndpoint { service: "sys".into(), entrypoint: "Entrypoint".into() },
-                        r2: vrt_config::ServiceEndpoint { service: "sys".into(), entrypoint: "Entrypoint".into() },
-                        assets: vrt_config::ServiceEndpoint { service: "sys".into(), entrypoint: "Entrypoint".into() },
-                        pg: vrt_config::ServiceEndpoint { service: "sys".into(), entrypoint: "Entrypoint".into() },
-                        d1: vrt_config::ServiceEndpoint { service: "sys".into(), entrypoint: "Entrypoint".into() },
-                        queue: vrt_config::ServiceEndpoint { service: "sys".into(), entrypoint: "Entrypoint".into() },
-                        k2: vrt_config::ServiceEndpoint { service: "sys".into(), entrypoint: "Entrypoint".into() },
-                        ratelimit: vrt_config::ServiceEndpoint { service: "sys".into(), entrypoint: "Entrypoint".into() },
-                        email: vrt_config::ServiceEndpoint { service: "sys".into(), entrypoint: "Entrypoint".into() },
-                        images: vrt_config::ServiceEndpoint { service: "sys".into(), entrypoint: "Entrypoint".into() },
-                        vectorize: vrt_config::ServiceEndpoint { service: "sys".into(), entrypoint: "Entrypoint".into() },
-                        browser: vrt_config::ServiceEndpoint { service: "sys".into(), entrypoint: "Entrypoint".into() },
+                        kv: vrt_config::ServiceEndpoint {
+                            service: "sys".into(),
+                            entrypoint: "Entrypoint".into(),
+                        },
+                        r2: vrt_config::ServiceEndpoint {
+                            service: "sys".into(),
+                            entrypoint: "Entrypoint".into(),
+                        },
+                        assets: vrt_config::ServiceEndpoint {
+                            service: "sys".into(),
+                            entrypoint: "Entrypoint".into(),
+                        },
+                        pg: vrt_config::ServiceEndpoint {
+                            service: "sys".into(),
+                            entrypoint: "Entrypoint".into(),
+                        },
+                        d1: vrt_config::ServiceEndpoint {
+                            service: "sys".into(),
+                            entrypoint: "Entrypoint".into(),
+                        },
+                        queue: vrt_config::ServiceEndpoint {
+                            service: "sys".into(),
+                            entrypoint: "Entrypoint".into(),
+                        },
+                        k2: vrt_config::ServiceEndpoint {
+                            service: "sys".into(),
+                            entrypoint: "Entrypoint".into(),
+                        },
+                        ratelimit: vrt_config::ServiceEndpoint {
+                            service: "sys".into(),
+                            entrypoint: "Entrypoint".into(),
+                        },
+                        email: vrt_config::ServiceEndpoint {
+                            service: "sys".into(),
+                            entrypoint: "Entrypoint".into(),
+                        },
+                        images: vrt_config::ServiceEndpoint {
+                            service: "sys".into(),
+                            entrypoint: "Entrypoint".into(),
+                        },
+                        vectorize: vrt_config::ServiceEndpoint {
+                            service: "sys".into(),
+                            entrypoint: "Entrypoint".into(),
+                        },
+                        browser: vrt_config::ServiceEndpoint {
+                            service: "sys".into(),
+                            entrypoint: "Entrypoint".into(),
+                        },
                     },
                     system_workers: vec![],
                     disk_services: vec![],
@@ -1182,7 +1355,10 @@ fn binding_backend_dir_rekeys_fingerprint() {
                     cache_addr: String::new(),
                     ae_addr: String::new(),
                     heartbeat_socket: String::new(),
-        waituntil_socket: String::new(),
+                    waituntil_socket: String::new(),
+                    container_agent_socket: String::new(),
+                    container_egress_interceptor_image: String::new(),
+                    container_session_id: String::new(),
                     log_tail: vrt_config::LogTailParams::default(),
                 },
             },
@@ -1360,4 +1536,3 @@ fn quotas_capability_off_fails_closed() {
         "a refused generation must not be materialized"
     );
 }
-

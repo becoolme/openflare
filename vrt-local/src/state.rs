@@ -157,6 +157,11 @@ pub struct VersionRecord {
     /// the storage identity of the `renamed_classes` lineage follows the version).
     #[serde(default)]
     pub durable_object_classes: Vec<snapshot_protocol::compute_desired::DoClassDesired>,
+    /// M2.2: container-enabled DO class declarations for this version.
+    /// Like DO classes/workflows they roll back with the version; absent on
+    /// old state files means no containers.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub containers: Vec<snapshot_protocol::compute_desired::ContainerDesired>,
     /// W1: the workflow set declared by this version (`uniqueKey` was already
     /// derived at pack time; the same-worker restriction has passed). skip-if-empty keeps old version records
     /// byte compatible.
@@ -259,6 +264,7 @@ fn preview_worker_desired(
         crons: Vec::new(),
         queue_consumers: Vec::new(),
         durable_object_classes: Vec::new(),
+        containers: Vec::new(),
         workflows: Vec::new(),
         tail_consumers: Vec::new(),
         streaming_tail_consumers: Vec::new(),
@@ -373,6 +379,7 @@ impl LocalState {
             tail_consumers: pkg.tail_consumers.clone(),
             observability: pkg.observability.clone(),
             durable_object_classes: pkg.durable_object_classes.clone(),
+            containers: pkg.containers.clone(),
             workflows: pkg.workflows.clone(),
             tag: pkg.tag.clone(),
             created_at_unix_ms: chrono::Utc::now().timestamp_millis().max(0) as u64,
@@ -641,6 +648,7 @@ impl LocalState {
                 observability: active.observability.clone(),
                 streaming_tail_consumers: active.streaming_tail_consumers.clone(),
                 durable_object_classes: active.durable_object_classes.clone(),
+                containers: active.containers.clone(),
                 workflows: active.workflows.clone(),
                 tail_consumers: active.tail_consumers.clone(),
                 quotas: active.quotas.clone(),
@@ -827,6 +835,7 @@ mod tests {
             streaming_tail_consumers: vec![],
             flagship_apps: vec![],
             durable_object_classes: vec![],
+            containers: Vec::new(),
             workflows: vec![],
             hostnames: vec![],
             quotas: WorkerQuotas::platform_default(),
@@ -885,6 +894,19 @@ mod tests {
             max_concurrency: None,
         }];
         assert_ne!(base_id, LocalState::version_id(&queues), "queue consumers");
+
+        let mut containers = pkg();
+        containers.containers = vec![snapshot_protocol::compute_desired::ContainerDesired {
+            class_name: "Counter".into(),
+            scheduling_policy:
+                snapshot_protocol::compute_desired::ContainerSchedulingPolicy::Default,
+            instance: None,
+            max_instances: None,
+            image_name: Some(format!("registry.example/nginx@sha256:{}", "a".repeat(64))),
+            image_credential_ref: None,
+            named_images: Vec::new(),
+        }];
+        assert_ne!(base_id, LocalState::version_id(&containers), "containers");
 
         // And identity is a pure function of the record (no clock).
         assert_eq!(base_id, LocalState::version_id(&pkg()));
@@ -1015,7 +1037,7 @@ mod tests {
     /// reject the fields outright).
     #[test]
     fn preview_instance_projects_version_metadata_only_when_declared() {
-        use snapshot_protocol::compute_desired::{VersionMetadataBinding, VersionDesired};
+        use snapshot_protocol::compute_desired::{VersionDesired, VersionMetadataBinding};
 
         let mut st = LocalState::new("local", "local");
         st.revision = 1;

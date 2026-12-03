@@ -174,6 +174,7 @@ mod tests {
             crons: Vec::new(),
             queue_consumers: Vec::new(),
             durable_object_classes: Vec::new(),
+            containers: Vec::new(),
             workflows: Vec::new(),
             tail_consumers: Vec::new(),
             observability: None,

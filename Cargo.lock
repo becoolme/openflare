@@ -3800,6 +3800,29 @@ dependencies = [
 ]
 
 [[package]]
+name = "vrt-container-agent"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "base64 0.22.1",
+ "hex",
+ "hmac",
+ "httparse",
+ "libc",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "thiserror",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+ "vrt-config",
+ "vrt-objstore",
+ "vrt-securefs",
+]
+
+[[package]]
 name = "vrt-host"
 version = "0.1.0"
 dependencies = [

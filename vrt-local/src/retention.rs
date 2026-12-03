@@ -325,6 +325,7 @@ mod tests {
             streaming_tail_consumers: vec![],
             flagship_apps: vec![],
             durable_object_classes: vec![],
+            containers: Vec::new(),
             workflows: vec![],
             hostnames: vec![],
             quotas: snapshot_protocol::compute_desired::WorkerQuotas::platform_default(),

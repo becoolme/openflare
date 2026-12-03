@@ -214,6 +214,28 @@ pub struct AckCapabilities {
     /// Omitted while false (rolling upgrade).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub unsafe_eval: bool,
+    /// Container-enabled DO declarations (`WorkerDesired.containers`)
+    /// render on this cell generation. Opt-in at the controller: the bit is
+    /// meaningful only after the per-tenant agent socket runtime triple is
+    /// provisioned, and absent/false makes container deploys fail closed.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub containers: bool,
+    /// Version-scoped container instance ceilings (`containers[].instance`)
+    /// are understood by this cell generation and projected into per-tenant
+    /// agent enforcement. This is a sub-bit of `containers`: the same operator
+    /// opt-in is required because enforcement depends on the provisioned
+    /// per-tenant agent path. Omitted while false for rolling upgrades.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub container_instance_types: bool,
+    /// M5: default-policy maxInstances admission is enforced by tenant agents.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub container_max_instances: bool,
+    /// Signed registry credential provenance is consumed by vrt-host and the
+    /// co-located supervisor runtime credential directory. This is a separate
+    /// operator opt-in from `containers`: enabling it before both sides are
+    /// wired would admit deploys whose descriptors cannot be provisioned.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub container_registry_credentials: bool,
     /// `observability` per-worker settings (CF `[observability]`) —
     /// collection gates + head sampling applied by the rendered
     /// `vrt-tail` collector. A pre-observability cell rejects the
@@ -557,6 +579,25 @@ mod tests {
             capabilities: None,
             tenant_failures: None,
         }
+    }
+
+    #[test]
+    fn container_registry_credentials_bit_is_explicit_and_camel_cased() {
+        let mut capabilities = AckCapabilities::default();
+        let mut report = report(None);
+        report.capabilities = Some(capabilities);
+        let wire = serde_json::to_value(&report).unwrap();
+        assert!(wire["capabilities"]
+            .get("containerRegistryCredentials")
+            .is_none());
+
+        capabilities.container_registry_credentials = true;
+        report.capabilities = Some(capabilities);
+        let wire = serde_json::to_value(&report).unwrap();
+        assert_eq!(
+            wire["capabilities"]["containerRegistryCredentials"],
+            serde_json::json!(true)
+        );
     }
 
     #[test]

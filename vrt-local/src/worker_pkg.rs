@@ -146,6 +146,9 @@ pub struct WorkerToml {
     /// ; at deploy time evaluated in order into the final class set.
     #[serde(default)]
     pub(crate) durable_object_migrations: Vec<DoMigrationToml>,
+    /// `[[containers]]` -- strict digest-only container declarations.
+    #[serde(default)]
+    pub(crate) containers: Vec<ContainerToml>,
     /// W1: `[[workflows]]` -- same shape after normalization.
     #[serde(default)]
     pub(crate) workflows: Vec<WorkflowToml>,
@@ -540,6 +543,88 @@ pub(crate) struct DoRenameToml {
     pub(crate) to: String,
 }
 
+/// Strict deploy-time subset of wrangler `[[containers]]`. Image build,
+/// rollout and mutable tags are intentionally not representable here: they
+/// either fail closed during normalization or are unknown fields in the
+/// native typed document. Default-policy static sizing is representable and
+/// resolves to the signed explicit resource ceiling before publication.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct ContainerToml {
+    pub(crate) class_name: String,
+    #[serde(default)]
+    pub(crate) scheduling_policy: Option<String>,
+    #[serde(default)]
+    pub(crate) image: Option<String>,
+    #[serde(default)]
+    pub(crate) instance_type: Option<ContainerInstanceTypeToml>,
+    #[serde(default)]
+    pub(crate) max_instances: Option<u32>,
+    #[serde(default)]
+    pub(crate) images: std::collections::BTreeMap<String, String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(untagged)]
+pub(crate) enum ContainerInstanceTypeToml {
+    Named(String),
+    Custom(ContainerCustomInstanceToml),
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct ContainerCustomInstanceToml {
+    pub(crate) vcpu: f64,
+    pub(crate) memory_mib: u32,
+    pub(crate) disk_mb: u32,
+}
+
+fn container_instance_ceiling(
+    value: Option<&ContainerInstanceTypeToml>,
+) -> Result<snapshot_protocol::compute_desired::ContainerInstanceDesired, LocalError> {
+    use snapshot_protocol::compute_desired::ContainerInstanceDesired;
+    let named = |vcpu_micros, memory_mib, disk_mb| ContainerInstanceDesired {
+        vcpu_micros,
+        memory_mib,
+        disk_mb,
+    };
+    let resolved = match value {
+        None => named(62_500, 256, 2_000),
+        Some(ContainerInstanceTypeToml::Named(name)) => match name.as_str() {
+            "lite" | "dev" => named(62_500, 256, 2_000),
+            "basic" => named(250_000, 1_024, 4_000),
+            "standard" | "standard-1" => named(500_000, 4_096, 8_000),
+            "standard-2" => named(1_000_000, 6_144, 12_000),
+            "standard-3" => named(2_000_000, 8_192, 16_000),
+            "standard-4" => named(4_000_000, 12_288, 20_000),
+            _ => return Err(LocalError::Worker("unknown container instance type")),
+        },
+        Some(ContainerInstanceTypeToml::Custom(custom)) => {
+            let scaled = custom.vcpu * 1_000_000.0;
+            let vcpu_micros = scaled.round();
+            if !custom.vcpu.is_finite()
+                || (scaled - vcpu_micros).abs() > 0.000001
+                || !(62_500.0..=4_000_000.0).contains(&vcpu_micros)
+                || !(256..=12_288).contains(&custom.memory_mib)
+                || !(2_000..=20_000).contains(&custom.disk_mb)
+            {
+                return Err(LocalError::Worker(
+                    "container instance type outside platform bounds",
+                ));
+            }
+            ContainerInstanceDesired {
+                vcpu_micros: vcpu_micros as u32,
+                memory_mib: custom.memory_mib,
+                disk_mb: custom.disk_mb,
+            }
+        }
+    };
+    if !resolved.valid() {
+        return Err(LocalError::Worker("invalid container instance type"));
+    }
+    Ok(resolved)
+}
+
 /// W1 `[[workflows]]` -- fields aligned with wrangler (`class_name` ->
 /// `className`, `script_name` -> `scriptName` normalization is done by
 /// project_cfg). MVP: only classes of the same worker are allowed; when `script_name` points to another
@@ -725,6 +810,9 @@ pub struct PackedWorker {
     /// P3c-1: DO class declarations -- the result of evaluating migrations, `uniqueKey`
     /// already derived by HMAC with the deploy key, rename lineage resolved.
     pub durable_object_classes: Vec<DoClassDesired>,
+    /// Version-scoped container declarations, already resolved to immutable
+    /// digest-pinned signed-wire form.
+    pub containers: Vec<snapshot_protocol::compute_desired::ContainerDesired>,
     /// W1: workflow declarations -- `uniqueKey` already derived by HMAC with the deploy key
     /// (`vrt-wf:` domain), the same-worker restriction and name/binding validation have passed.
     pub workflows: Vec<snapshot_protocol::compute_desired::WorkflowDesired>,
@@ -1845,6 +1933,145 @@ pub fn assemble(
         }
     }
 
+    // Containers: strict digest-only signed-wire subset. The class must be a
+    // same-worker SQLite DO class; build/mutable-tag/max-instance semantics
+    // are not silently dropped — normalization rejects them before this point.
+    use snapshot_protocol::compute_desired::{
+        ContainerDesired, ContainerNamedImageDesired, ContainerSchedulingPolicy,
+    };
+    let mut containers: Vec<ContainerDesired> = Vec::new();
+    if meta.containers.len() > 32 {
+        return Err(LocalError::Worker("too many containers"));
+    }
+    // CF's legacy default shares the host PID namespace. The platform agent
+    // correctly refuses that Docker create shape, so a container deployment
+    // must opt into the isolated PID-namespace semantics at deploy time
+    // rather than fail later inside startAndWaitForPort.
+    if !meta.containers.is_empty() {
+        let pid_isolated = (meta.compatibility_date.as_str() >= "2026-04-01"
+            || meta
+                .compatibility_flags
+                .iter()
+                .any(|flag| flag == "containers_pid_namespace"))
+            && !meta
+                .compatibility_flags
+                .iter()
+                .any(|flag| flag == "no_containers_pid_namespace");
+        if !pid_isolated {
+            return Err(LocalError::Worker(
+                "containers require containers_pid_namespace compatibility",
+            ));
+        }
+    }
+    let mut seen_container_classes = std::collections::BTreeSet::new();
+    for c in &meta.containers {
+        valid_do_name(&c.class_name)?;
+        if c.class_name.len() > 64 {
+            return Err(LocalError::Worker("container class name too long"));
+        }
+        if !seen_container_classes.insert(c.class_name.clone()) {
+            return Err(LocalError::Worker("container class redeclared"));
+        }
+        if !durable_object_classes
+            .iter()
+            .any(|d| d.class_name == c.class_name && d.enable_sql)
+        {
+            return Err(LocalError::Worker(
+                "container class must be a same-worker SQLite durable object",
+            ));
+        }
+        if !bindings.iter().any(|binding| {
+            matches!(
+                binding,
+                BindingDesired::DurableObject(do_binding)
+                    if do_binding.class_name == c.class_name && do_binding.service_worker_id.is_none()
+            )
+        }) {
+            return Err(LocalError::Worker(
+                "container class must have a same-worker durable object binding",
+            ));
+        }
+        let policy = c.scheduling_policy.as_deref().unwrap_or("default");
+        match policy {
+            "default" => {
+                if !c.images.is_empty() {
+                    return Err(LocalError::Worker(
+                        "named images require durable_object scheduling",
+                    ));
+                }
+                let image = c
+                    .image
+                    .as_deref()
+                    .ok_or(LocalError::Worker("container default requires image"))?;
+                if !vrt_config::valid_digest_image_reference(image) {
+                    return Err(LocalError::Worker("container image must be digest pinned"));
+                }
+                containers.push(ContainerDesired {
+                    class_name: c.class_name.clone(),
+                    scheduling_policy: ContainerSchedulingPolicy::Default,
+                    instance: Some(container_instance_ceiling(c.instance_type.as_ref())?),
+                    max_instances: Some(c.max_instances.unwrap_or(20)),
+                    image_name: Some(image.to_string()),
+                    image_credential_ref: None,
+                    named_images: Vec::new(),
+                });
+            }
+            "durable_object" => {
+                if c.image.is_some() {
+                    return Err(LocalError::Worker(
+                        "durable_object scheduling forbids default image",
+                    ));
+                }
+                if c.instance_type.is_some() {
+                    return Err(LocalError::Worker(
+                        "durable_object runtime-selected instances are not implemented",
+                    ));
+                }
+                if c.max_instances.is_some() {
+                    return Err(LocalError::Worker(
+                        "durable_object scheduling forbids max_instances",
+                    ));
+                }
+                if c.max_instances.is_some_and(|max| max > 1024) {
+                    return Err(LocalError::Worker(
+                        "max_instances must be an integer in 0..=1024",
+                    ));
+                }
+                if c.images.len() > 100 {
+                    return Err(LocalError::Worker("too many named images"));
+                }
+                let mut named_images = Vec::new();
+                for (name, image) in &c.images {
+                    if name.is_empty()
+                        || name.len() > 128
+                        || name.bytes().any(|b| b < 0x20 || b == 0x7f)
+                    {
+                        return Err(LocalError::Worker("invalid named image name"));
+                    }
+                    if !vrt_config::valid_digest_image_reference(image) {
+                        return Err(LocalError::Worker("named image must be digest pinned"));
+                    }
+                    named_images.push(ContainerNamedImageDesired {
+                        name: name.clone(),
+                        image: image.clone(),
+                        credential_ref: None,
+                    });
+                }
+                containers.push(ContainerDesired {
+                    class_name: c.class_name.clone(),
+                    scheduling_policy: ContainerSchedulingPolicy::DurableObject,
+                    instance: None,
+                    max_instances: None,
+                    image_name: None,
+                    image_credential_ref: None,
+                    named_images,
+                });
+            }
+            _ => return Err(LocalError::Worker("invalid container scheduling policy")),
+        }
+    }
+    containers.sort_by(|a, b| a.class_name.cmp(&b.class_name));
+
     // W1 `[[workflows]]`; since W7 `script_name` may point to another worker in the same tenant
     // worker —— uniqueKey = HMAC(pepper,
     // "vrt-wf:{tenant}:{definingWorker}:{wfName}") (same
@@ -2020,6 +2247,7 @@ pub fn assemble(
         observability: meta.observability,
         streaming_tail_consumers,
         durable_object_classes,
+        containers,
         workflows,
         tail_consumers,
         hostnames,
@@ -3085,6 +3313,7 @@ mod tail_consumer_tests {
     }
 }
 
+#[cfg(test)]
 mod module_rules_tests {
     use super::*;
 
@@ -3336,6 +3565,325 @@ mod module_rules_tests {
         // outside the root, so NO rule sees it → extension table).
         assert_eq!(mods["src/a.txt"], serde_json::json!({"data_b64": "eA=="}));
         assert_eq!(mods["b.txt"], serde_json::json!({"text": "x"}));
+    }
+
+
+    fn container_meta(image: &str) -> WorkerToml {
+        let mut meta = meta(&format!(
+            r#"[[durableObjectMigrations]]
+newSqliteClasses = ["Counter"]
+[[durableObjectBindings]]
+name = "COUNTER"
+className = "Counter"
+[[containers]]
+className = "Counter"
+image = "{image}"
+"#
+        ));
+        meta.compatibility_flags = vec!["containers_pid_namespace".to_string()];
+        meta
+    }
+
+    fn assemble_container(meta: WorkerToml) -> Result<PackedWorker, LocalError> {
+        assemble_container_with_resolver(meta, &|_| None)
+    }
+
+    fn assemble_container_with_resolver(
+        meta: WorkerToml,
+        resolve_worker: &dyn Fn(&str) -> Option<String>,
+    ) -> Result<PackedWorker, LocalError> {
+        let files: BTreeMap<String, Vec<u8>> =
+            [("index.mjs".to_string(), b"export default {}".to_vec())].into();
+        let ctx = DoPackCtx {
+            pepper: [7; 32],
+            prior_classes: &[],
+        };
+        assemble(
+            Gathered {
+                meta,
+                files,
+                skipped: Vec::new(),
+                pending_assets: None,
+                flagship_apps: None,
+            },
+            &DeployOverrides::default(),
+            "tenant",
+            resolve_worker,
+            Some(&ctx),
+        )
+    }
+
+    #[test]
+    fn containers_resolve_to_signed_digest_declarations() {
+        let digest = format!("registry.example/nginx@sha256:{}", "a".repeat(64));
+        let packed = assemble_container(container_meta(&digest)).unwrap();
+        assert_eq!(packed.containers.len(), 1);
+        let container = &packed.containers[0];
+        assert_eq!(container.class_name, "Counter");
+        assert_eq!(container.image_name.as_deref(), Some(digest.as_str()));
+        assert_eq!(
+            container.instance,
+            Some(snapshot_protocol::compute_desired::ContainerInstanceDesired {
+                vcpu_micros: 62_500,
+                memory_mib: 256,
+                disk_mb: 2_000,
+            })
+        );
+        assert!(container.named_images.is_empty());
+        assert_eq!(
+            packed.durable_object_classes[0].class_name,
+            container.class_name
+        );
+    }
+
+    #[test]
+    fn container_instance_types_resolve_and_fail_closed() {
+        let image = format!("registry.example/nginx@sha256:{}", "a".repeat(64));
+        let mut named = container_meta(&image);
+        named.containers[0].instance_type = Some(ContainerInstanceTypeToml::Named("dev".into()));
+        let packed = assemble_container(named).unwrap();
+        assert_eq!(packed.containers[0].instance.unwrap().vcpu_micros, 62_500);
+
+        let mut standard = container_meta(&image);
+        standard.containers[0].instance_type =
+            Some(ContainerInstanceTypeToml::Named("standard".into()));
+        let packed = assemble_container(standard).unwrap();
+        assert_eq!(
+            packed.containers[0].instance.unwrap(),
+            snapshot_protocol::compute_desired::ContainerInstanceDesired {
+                vcpu_micros: 500_000,
+                memory_mib: 4_096,
+                disk_mb: 8_000,
+            }
+        );
+
+        let mut custom = container_meta(&image);
+        custom.containers[0].instance_type =
+            Some(ContainerInstanceTypeToml::Custom(ContainerCustomInstanceToml {
+                vcpu: 0.125,
+                memory_mib: 512,
+                disk_mb: 3_000,
+            }));
+        let packed = assemble_container(custom).unwrap();
+        assert_eq!(packed.containers[0].instance.unwrap().vcpu_micros, 125_000);
+
+        for custom in [
+            ContainerCustomInstanceToml {
+                vcpu: 0.0625001,
+                memory_mib: 512,
+                disk_mb: 3_000,
+            },
+            ContainerCustomInstanceToml {
+                vcpu: 5.0,
+                memory_mib: 512,
+                disk_mb: 3_000,
+            },
+            ContainerCustomInstanceToml {
+                vcpu: 1.0,
+                memory_mib: 128,
+                disk_mb: 3_000,
+            },
+            ContainerCustomInstanceToml {
+                vcpu: 1.0,
+                memory_mib: 512,
+                disk_mb: 1_000,
+            },
+        ] {
+            let mut invalid = container_meta(&image);
+            invalid.containers[0].instance_type =
+                Some(ContainerInstanceTypeToml::Custom(custom));
+            assert!(assemble_container(invalid).is_err());
+        }
+    }
+
+    #[test]
+    fn containers_fail_closed_on_mutable_missing_or_unbound_class() {
+        let mutable = assemble_container(container_meta("registry.example/nginx:latest"));
+        assert!(mutable.is_err());
+
+        let missing = meta(
+            r#"[[durableObjectMigrations]]
+newSqliteClasses = ["Counter"]
+[[durableObjectBindings]]
+name = "COUNTER"
+className = "Counter"
+[[containers]]
+className = "Counter"
+"#,
+        );
+        assert!(assemble_container(missing).is_err());
+
+        let unbound = meta(&format!(
+            r#"[[durableObjectMigrations]]
+newSqliteClasses = ["Counter"]
+[[containers]]
+className = "Counter"
+image = "registry.example/nginx@sha256:{}"
+"#,
+            "a".repeat(64)
+        ));
+        assert!(assemble_container(unbound).is_err());
+    }
+
+
+    #[test]
+    fn containers_reject_legacy_host_pid_namespace_semantics() {
+        let digest = format!("registry.example/nginx@sha256:{}", "a".repeat(64));
+        let legacy = meta(&format!(
+            r#"[[durableObjectMigrations]]
+newSqliteClasses = ["Counter"]
+[[durableObjectBindings]]
+name = "COUNTER"
+className = "Counter"
+[[containers]]
+className = "Counter"
+image = "{digest}"
+"#
+        ));
+        let err = match assemble_container(legacy) {
+            Ok(_) => panic!("legacy host pid namespace must fail"),
+            Err(error) => error.to_string(),
+        };
+        assert!(err.contains("containers_pid_namespace"), "{err}");
+
+        let mut dated = container_meta(&digest);
+        dated.compatibility_flags.clear();
+        dated.compatibility_date = "2026-04-01".to_string();
+        assert!(assemble_container(dated).is_ok());
+
+        let mut disabled = container_meta(&digest);
+        disabled.compatibility_flags = vec!["no_containers_pid_namespace".to_string()];
+        assert!(assemble_container(disabled).is_err());
+    }
+
+    #[test]
+    fn containers_reject_duplicate_non_sqlite_cross_script_and_bad_policy() {
+        let image = format!("registry.example/nginx@sha256:{}", "a".repeat(64));
+
+        let duplicate = meta(&format!(
+            r#"[[durableObjectMigrations]]
+newSqliteClasses = ["Counter"]
+[[durableObjectBindings]]
+name = "COUNTER"
+className = "Counter"
+[[containers]]
+className = "Counter"
+image = "{image}"
+[[containers]]
+className = "Counter"
+image = "{image}"
+"#
+        ));
+        assert!(assemble_container(duplicate).is_err());
+
+        let non_sqlite = meta(&format!(
+            r#"[[durableObjectMigrations]]
+newClasses = ["Counter"]
+[[durableObjectBindings]]
+name = "COUNTER"
+className = "Counter"
+[[containers]]
+className = "Counter"
+image = "{image}"
+"#
+        ));
+        assert!(assemble_container(non_sqlite).is_err());
+
+        let cross_script = meta(&format!(
+            r#"[[durableObjectMigrations]]
+newSqliteClasses = ["Counter"]
+[[durableObjectBindings]]
+name = "COUNTER"
+className = "Counter"
+scriptName = "peer"
+[[containers]]
+className = "Counter"
+image = "{image}"
+"#
+        ));
+        assert!(assemble_container_with_resolver(cross_script, &|name| {
+            (name == "peer").then(|| "w-peer".to_string())
+        })
+        .is_err());
+
+        let bad_policy = meta(&format!(
+            r#"[[durableObjectMigrations]]
+newSqliteClasses = ["Counter"]
+[[durableObjectBindings]]
+name = "COUNTER"
+className = "Counter"
+[[containers]]
+className = "Counter"
+schedulingPolicy = "spot"
+image = "{image}"
+"#
+        ));
+        assert!(assemble_container(bad_policy).is_err());
+    }
+
+    #[test]
+    fn wrangler_containers_survive_gather_and_pack() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("index.mjs"), "export default {}").unwrap();
+        std::fs::write(
+            dir.path().join("wrangler.toml"),
+            format!(
+                r#"name = "svc"
+main = "index.mjs"
+compatibility_date = "2026-04-01"
+no_bundle = true
+
+[durable_objects]
+bindings = [{{ name = "COUNTER", class_name = "Counter" }}]
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["Counter"]
+
+[[containers]]
+class_name = "Counter"
+image = "registry.example/nginx@sha256:{}"
+"#,
+                "a".repeat(64)
+            ),
+        )
+        .unwrap();
+        let gathered = gather_dir(dir.path()).unwrap();
+        assert_eq!(gathered.meta.containers.len(), 1);
+        let packed = assemble_container(gathered.meta).unwrap();
+        assert_eq!(packed.containers.len(), 1);
+        assert_eq!(
+            packed.containers[0].image_name.as_deref(),
+            Some(format!("registry.example/nginx@sha256:{}", "a".repeat(64)).as_str())
+        );
+    }
+
+    #[test]
+    fn durable_object_containers_carry_digest_pinned_named_images() {
+        let digest = "b".repeat(64);
+        let m = meta(&format!(
+            r#"[[durableObjectMigrations]]
+newSqliteClasses = ["Counter"]
+[[durableObjectBindings]]
+name = "COUNTER"
+className = "Counter"
+[[containers]]
+className = "Counter"
+schedulingPolicy = "durable_object"
+[containers.images]
+web = "registry.example/web@sha256:{digest}"
+"#
+        ));
+        let mut m = m;
+        m.compatibility_flags = vec!["containers_pid_namespace".to_string()];
+        let packed = assemble_container(m).unwrap();
+        assert_eq!(packed.containers[0].named_images.len(), 1);
+        assert_eq!(packed.containers[0].named_images[0].name, "web");
+        assert_eq!(
+            packed.containers[0].named_images[0].image,
+            format!("registry.example/web@sha256:{digest}")
+        );
+        assert!(packed.containers[0].image_name.is_none());
     }
 
     /// Invalid rule types in a native `moduleRules` fail closed at the

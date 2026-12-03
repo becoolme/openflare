@@ -1,0 +1,19 @@
+# Strict digest-pinned Containers e2e. Dockerfile sources and mutable tags are
+# intentionally not accepted by the standalone deploy producer yet.
+name = "container-demo"
+main = "main.js"
+compatibility_date = "2026-04-01"
+no_bundle = true
+routes = ["container.vrt.local/*"]
+
+[durable_objects]
+bindings = [{ name = "CONTAINER_ACTOR", class_name = "ContainerActor" }]
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["ContainerActor"]
+
+[[containers]]
+class_name = "ContainerActor"
+image = "nginx@sha256:7fc0fb4af7bf006aeb31aea88069976060f8f0a0a86b667126742cc17f4e31ae"
+max_instances = 1

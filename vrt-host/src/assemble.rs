@@ -147,6 +147,10 @@ pub struct Assembler {
     /// the verbatim `params.binding_backend_socket` (standalone
     /// single-tenant contract only).
     binding_backend_dir: Option<PathBuf>,
+    /// M2.2: per-tenant container-agent socket directory. The agent binds
+    /// `<dir>/<seg(tenant)>.sock`; rendering uses the same derivation, so
+    /// workerd never learns the host Docker socket path.
+    container_agent_dir: Option<PathBuf>,
     /// Per-worker quotas capability (`render.quotas`): when false, a
     /// worker declaring an enforceable limit fails the assemble
     /// (`CONFIG_QUOTA_UNSUPPORTED`) — the old generation keeps serving,
@@ -244,6 +248,7 @@ impl Assembler {
             cache_root: None,
             ae_root: None,
             binding_backend_dir: None,
+            container_agent_dir: None,
             quotas: true,
         }
     }
@@ -283,6 +288,14 @@ impl Assembler {
     /// the same helper the provider binds with). See the field doc.
     pub fn with_binding_backend_dir(mut self, dir: PathBuf) -> Self {
         self.binding_backend_dir = Some(dir);
+        self
+    }
+
+    /// M2.2: enable container rendering through per-tenant agent sockets.
+    /// Absent leaves standalone/verbatim params behavior; a tenant declaring
+    /// containers without a complete runtime triple fails closed at render.
+    pub fn with_container_agent_dir(mut self, dir: PathBuf) -> Self {
+        self.container_agent_dir = Some(dir);
         self
     }
 
@@ -333,10 +346,7 @@ impl Assembler {
             let mut by_uid: std::collections::BTreeMap<u32, Vec<&String>> =
                 std::collections::BTreeMap::new();
             for t in &collided {
-                by_uid
-                    .entry(policy.uid_for(t))
-                    .or_default()
-                    .push(t);
+                by_uid.entry(policy.uid_for(t)).or_default().push(t);
             }
             for (uid, group) in &by_uid {
                 tracing::warn!(
@@ -457,6 +467,21 @@ impl Assembler {
                     &self.binding_backend_dir,
                 )) {
                     material.extend_from_slice(&encoded);
+                }
+                // M2.2: container-agent root/image rewrites container tenants'
+                // engine wiring — length-prefix each piece so concatenation
+                // cannot alias distinct tuples.
+                for piece in [
+                    self.container_agent_dir
+                        .as_ref()
+                        .map(|p| p.to_string_lossy().into_owned())
+                        .unwrap_or_default(),
+                    params.container_egress_interceptor_image.clone(),
+                    params.container_agent_socket.clone(),
+                    params.container_session_id.clone(),
+                ] {
+                    material.extend_from_slice(&(piece.len() as u64).to_be_bytes());
+                    material.extend_from_slice(piece.as_bytes());
                 }
                 sha256_hex(&material)
             }
@@ -610,7 +635,7 @@ pub(crate) fn chown_gen_dir(
     if isolation.is_none() {
         return Ok(());
     }
-// SAFETY: geteuid(2) has no preconditions and cannot fail.
+    // SAFETY: geteuid(2) has no preconditions and cannot fail.
     if unsafe { libc::geteuid() } == 0 {
         chown_isolated(dir, isolation)?;
     }
@@ -638,11 +663,11 @@ pub(crate) fn chown_isolated(
     let Some(iso) = isolation else {
         return Ok(());
     };
-// SAFETY: geteuid(2) has no preconditions and cannot fail.
+    // SAFETY: geteuid(2) has no preconditions and cannot fail.
     if unsafe { libc::geteuid() } == 0 {
         let c = std::ffi::CString::new(path.as_os_str().as_encoded_bytes())
             .map_err(|_| AssembleError::Io(io_err("isolated path")))?;
-// SAFETY: path is a valid NUL-terminated CString; uid/gid are plain integers and the result is checked.
+        // SAFETY: path is a valid NUL-terminated CString; uid/gid are plain integers and the result is checked.
         if unsafe { libc::chown(c.as_ptr(), iso.uid, iso.gid) } != 0 {
             return Err(AssembleError::Io(std::io::Error::last_os_error()));
         }
@@ -939,6 +964,24 @@ impl Assembler {
                 })?
                 .to_string();
         }
+        // M2.2: per-tenant container-agent socket and Docker session. The
+        // agent binds the same `<dir>/<seg(tenant)>.sock`; a verbatim params
+        // socket remains available only for standalone single-tenant renders.
+        if let Some(dir) = &self.container_agent_dir {
+            let path = vrt_securefs::socket_path(dir, &tenant.tenant_id);
+            vrt_securefs::check_socket_path_len(&path).map_err(AssembleError::Io)?;
+            params.container_agent_socket = path
+                .to_str()
+                .ok_or_else(|| {
+                    AssembleError::Io(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "container_agent_socket utf8",
+                    ))
+                })?
+                .to_string();
+            params.container_session_id = vrt_config::session_id_for_tenant(&tenant.tenant_id);
+        }
+
         // PT1: the watchdog heartbeat socket lives in the SAME private
         // socket dir (F1 perms) — emitted iff the runaway watchdog is
         // configured, and reachable only by the host's own probe.
@@ -972,16 +1015,15 @@ impl Assembler {
             &socket_dir.join(vrt_config::capnp::SWITCH_MARKER_FILE),
         )
         .map_err(AssembleError::Io)?;
-        params.waituntil_socket =
-            waituntil_path
-                .to_str()
-                .ok_or_else(|| {
-                    AssembleError::Io(io::Error::new(
-                        io::ErrorKind::InvalidInput,
-                        "waituntil_socket utf8",
-                    ))
-                })?
-                .to_string();
+        params.waituntil_socket = waituntil_path
+            .to_str()
+            .ok_or_else(|| {
+                AssembleError::Io(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "waituntil_socket utf8",
+                ))
+            })?
+            .to_string();
 
         let rendered = render_tenant_config(&TenantRenderInput {
             tenant,
@@ -1332,4 +1374,3 @@ fn stub_do_storage(tenant: &TenantDesired) -> Option<crate::spec::DoStorageSpec>
 /// paths call [`vrt_config::tenant_experimental_extra_args`], which
 /// derives the needs from the tenant so no caller can drift.
 pub use vrt_config::{experimental_extra_args, ExperimentalNeeds};
-

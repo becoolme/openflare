@@ -173,6 +173,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         // Workers Cache serving (`cache` worker field) renders with
         // this generation -- unconditionally on (same reasoning).
         cache: true,
+        // Container-enabled DO declarations render only when the operator
+        // explicitly provisions/enables the per-tenant agent runtime.
+        containers: config.containers,
+        // Container instance ceilings ship in the same runtime generation as
+        // descriptor schema v3, but remain bounded by the same operator opt-in:
+        // without the provisioned agent path there is no enforcement point.
+        container_instance_types: config.containers,
+        container_max_instances: config.containers,
+        container_registry_credentials: config.container_registry_credentials,
         // `[observability]` worker fields render with this
         // generation -- unconditionally on (same reasoning).
         observability: true,

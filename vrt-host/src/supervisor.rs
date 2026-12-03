@@ -12582,6 +12582,7 @@ sleep 10
         };
         WorkerDesired {
             cache: None,
+            containers: vec![],
             worker_id: worker_id.into(),
             name: worker_id.into(),
             active_version: VersionDesired {

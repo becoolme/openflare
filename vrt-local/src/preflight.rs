@@ -32,6 +32,10 @@ struct HostCfg {
     system_compat_flags: Vec<String>,
     /// `render.quotas` — the host's workerd enforces per-worker limits.
     quotas: bool,
+    /// Optional container-agent socket directory. When present the
+    /// preflight derives the same per-tenant socket/session as vrt-host.
+    container_agent_dir: Option<String>,
+    container_egress_interceptor_image: Option<String>,
 }
 
 /// Run the deploy-time check against the post-deploy state (`st`
@@ -109,6 +113,22 @@ pub(crate) fn deploy_preflight(
     let do_storage_dir = check_dir
         .join("do")
         .join(vrt_securefs::segment_encode(st.tenant_id()));
+    let (container_agent_socket, container_session_id) = match &cfg.container_agent_dir {
+        Some(dir) => {
+            let path = vrt_securefs::socket_path(Path::new(dir), st.tenant_id());
+            vrt_securefs::check_socket_path_len(&path).map_err(LocalError::Io)?;
+            (
+                path.to_str()
+                    .ok_or(LocalError::Op(
+                        "deploy check",
+                        "container agent socket utf8".into(),
+                    ))?
+                    .to_string(),
+                vrt_config::session_id_for_tenant(st.tenant_id()),
+            )
+        }
+        None => (String::new(), String::new()),
+    };
     let params = vrt_config::RuntimeParams {
         socket_dir: "sock".into(),
         binding_backend_socket: cfg.binding_backend_socket.clone(),
@@ -142,6 +162,12 @@ pub(crate) fn deploy_preflight(
         // MIG-12: mirror the production probe-socket emit so the
         // workerd load check covers the wrapped-module surface.
         waituntil_socket: "sock/vrt-wu.sock".into(),
+        container_agent_socket,
+        container_egress_interceptor_image: cfg
+            .container_egress_interceptor_image
+            .clone()
+            .unwrap_or_default(),
+        container_session_id,
         log_tail: vrt_config::LogTailParams::default(),
     };
 
@@ -400,6 +426,20 @@ fn read_host_config(root: &Path) -> Result<Option<HostCfg>, LocalError> {
                 "vrt-host.toml render key".into(),
             ))
     };
+    let render_opt_str = |key: &str| -> Option<String> {
+        render.get(key).and_then(|v| v.as_str()).map(str::to_string)
+    };
+    let container_agent_dir = render_opt_str("containerAgentDir");
+    let container_image = render_opt_str("containerEgressInterceptorImage");
+    match (&container_agent_dir, &container_image) {
+        (Some(_), Some(_)) | (None, None) => {}
+        _ => {
+            return Err(LocalError::Op(
+                "deploy check",
+                "containerAgentDir+containerEgressInterceptorImage".into(),
+            ));
+        }
+    }
     let flags = render
         .get("systemCompatFlags")
         .and_then(|v| v.as_array())
@@ -426,5 +466,68 @@ fn read_host_config(root: &Path) -> Result<Option<HostCfg>, LocalError> {
             .get("quotas")
             .and_then(|v| v.as_bool())
             .unwrap_or(true),
+        container_agent_dir,
+        container_egress_interceptor_image: container_image,
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn host_config_projects_container_runtime_wiring() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(root.path().join("config")).unwrap();
+        std::fs::write(root.path().join("workerd"), "x").unwrap();
+        let image = format!("registry.example/proxy@sha256:{}", "a".repeat(64));
+        std::fs::write(
+            root.path().join("config/vrt-host.toml"),
+            format!(
+                r#"workerdBinary = "{}"
+[render]
+mode = "capnp"
+facadeManifest = "/facade/manifest.json"
+bindingBackendSocket = "/provider/local.sock"
+systemCompatDate = "2024-09-25"
+containerAgentDir = "/data/container-agent/sockets"
+containerEgressInterceptorImage = "{}"
+"#,
+                root.path().join("workerd").display(),
+                image
+            ),
+        )
+        .unwrap();
+        let cfg = read_host_config(root.path()).unwrap().unwrap();
+        assert_eq!(
+            cfg.container_agent_dir.as_deref(),
+            Some("/data/container-agent/sockets")
+        );
+        assert_eq!(
+            cfg.container_egress_interceptor_image.as_deref(),
+            Some(image.as_str())
+        );
+    }
+
+    #[test]
+    fn partial_container_runtime_wiring_fails_closed() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(root.path().join("config")).unwrap();
+        std::fs::write(root.path().join("workerd"), "x").unwrap();
+        std::fs::write(
+            root.path().join("config/vrt-host.toml"),
+            format!(
+                r#"workerdBinary = "{}"
+[render]
+facadeManifest = "/facade/manifest.json"
+bindingBackendSocket = "/provider/local.sock"
+systemCompatDate = "2024-09-25"
+containerAgentDir = "/data/container-agent/sockets"
+"#,
+                root.path().join("workerd").display()
+            ),
+        )
+        .unwrap();
+        assert!(read_host_config(root.path()).is_err());
+    }
 }
