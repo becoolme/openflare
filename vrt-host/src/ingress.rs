@@ -2383,6 +2383,58 @@ impl<T: AsyncWrite + Unpin> AsyncWrite for ActivityIo<T> {
     }
 }
 
+/// One duplex relay pass over the resident upstream. Returns the same
+/// reason vocabulary the session loop always used. Terminal on the FIRST
+/// close or error in either direction — crucially, unlike
+/// `copy_bidirectional`, an upstream EOF ends the pump outright instead
+/// of only halting the upstream→client half, so no client byte is ever
+/// consumed into a dead upstream. The websocket close handshake needs no
+/// half-close nuance here: close frames are ordinary bytes that forward
+/// like any other, and whoever closes TCP first ends the relay; the
+/// kernel flushes already-written bytes either way.
+async fn pump_relay<T, U>(
+    client: &mut T,
+    up: &mut U,
+    runtime: &crate::supervisor::TenantRuntime,
+    started: Instant,
+    last_ms: Arc<AtomicU64>,
+    idle_ms: u64,
+    max_at: tokio::time::Instant,
+) -> &'static str
+where
+    T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+    U: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let mut cbuf = [0u8; 8192];
+    let mut ubuf = [0u8; 8192];
+    loop {
+        tokio::select! {
+            r = client.read(&mut cbuf) => match r {
+                Ok(0) => return "closed",
+                Ok(n) => {
+                    if up.write_all(&cbuf[..n]).await.is_err() || up.flush().await.is_err() {
+                        return "error";
+                    }
+                }
+                Err(_) => return "error",
+            },
+            r = up.read(&mut ubuf) => match r {
+                Ok(0) => return "closed",
+                Ok(n) => {
+                    if client.write_all(&ubuf[..n]).await.is_err() || client.flush().await.is_err() {
+                        return "error";
+                    }
+                }
+                Err(_) => return "error",
+            },
+            _ = wait_idle(started, last_ms.clone(), idle_ms) => return "idle_timeout",
+            _ = tokio::time::sleep_until(max_at) => return "max_duration",
+            _ = wait_sleeping(runtime) => return "hibernating",
+        }
+    }
+}
+
 /// Completes as soon as the tenant starts hibernating, so a WebSocket
 /// relay can detach while the client half is still usable.
 async fn wait_sleeping(runtime: &crate::supervisor::TenantRuntime) {
@@ -2531,19 +2583,24 @@ impl WsTunnel {
                 Some(up) => up,
                 None => break "closed",
             };
-            let reason = tokio::select! {
-                r = tokio::io::copy_bidirectional(&mut client, up) => match r {
-                    Ok(_) => "closed",
-                    Err(_) => "error",
-                },
-                _ = wait_idle(started, last_ms.clone(), idle_ms) => "idle_timeout",
-                _ = tokio::time::sleep_until(max_at) => "max_duration",
-                // Stop relaying BEFORE workerd closes the upstream: once
-                // `copy_bidirectional` observes that EOF it also shuts down
-                // the client's write half, which would strand a socket we
-                // want to keep across hibernation.
-                _ = wait_sleeping(&self.runtime) => "hibernating",
-            };
+            // Hibernation-aware manual relay — NOT copy_bidirectional.
+            // copy_bidirectional keeps the client→upstream direction
+            // alive after the upstream EOFs, so client bytes written
+            // around the tenant's death get consumed and dropped into
+            // the dead socket before the detach logic can buffer them.
+            // This pump ends the instant either side closes, so after an
+            // upstream EOF nobody reads the client: post-sleep frames
+            // wait safely in the kernel buffer for the detach read.
+            let reason = pump_relay(
+                &mut client,
+                up,
+                &self.runtime,
+                started,
+                last_ms.clone(),
+                idle_ms,
+                max_at,
+            )
+            .await;
             let asleep = self.runtime.state().is_asleep()
                 || self.runtime.state() == crate::state::TenantState::Hibernating;
             // Hibernation stops workerd underneath the tunnel, so the relay

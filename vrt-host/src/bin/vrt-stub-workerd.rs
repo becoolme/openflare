@@ -369,6 +369,39 @@ where
         std::thread::sleep(Duration::from_millis(wait));
     }
 
+    // WebSocket upgrade: answer 101 and echo every byte until EOF.
+    // The accept key is deliberately garbage — the ingress tunnels
+    // bytes verbatim and never validates it (application-layer concern).
+    // Idle timeouts are tolerated, not fatal: a websocket is long-lived
+    // and idle by nature, unlike the request/response connections the
+    // read timeout exists to bound.
+    let wants_upgrade = head_text.lines().any(|l| {
+        let lower = l.to_ascii_lowercase();
+        lower.starts_with("upgrade:") && lower.contains("websocket")
+    });
+    if wants_upgrade {
+        let response = "HTTP/1.1 101 Switching Protocols\r\nupgrade: websocket\r\nconnection: Upgrade\r\nsec-websocket-accept: stub=\r\n\r\n";
+        if stream.write_all(response.as_bytes()).is_err() {
+            return;
+        }
+        let _ = stream.flush();
+        let mut c = [0u8; 4096];
+        loop {
+            match stream.read(&mut c) {
+                Ok(0) => return,
+                Ok(n) => {
+                    if stream.write_all(&c[..n]).is_err() {
+                        return;
+                    }
+                    let _ = stream.flush();
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => continue,
+                Err(e) if e.kind() == std::io::ErrorKind::TimedOut => continue,
+                Err(_) => return,
+            }
+        }
+    }
+
     // CR1: cron dispatch sockets answer the facade contract — the
     // host's trigger checks `delivered:true` + `outcome:"ok"` in the
     // body, not just status. The request is still recorded above

@@ -48,7 +48,19 @@ SQLite state, or WebSocket sessions, and wake them from:
    reads and have no alarm inside the 60s lead window. A missing/expired gate
    keeps the tenant resident.
 2. **Alarm wake**: persist earliest alarm, wake via cell-controller, re-arm.
-3. **WebSocket hibernation — implemented, opt-in.** With
+3. **WebSocket hibernation — implemented, opt-in, NON-CF SEMANTICS.**
+   This is connection *resurrection*, not Cloudflare hibernation: the worker
+   sees a brand-new connection after a wake (the original upgrade handshake
+   is replayed), `serializeAttachment` state does not survive, no close
+   events are synthesized for connections that die in their sleep, and —
+   because the tunnel is raw bytes — a client ping/pong keepalive causes a
+   full cold-start wake every interval, which can make the feature
+   counterproductive for real clients. Cloudflare semantics (same logical
+   connection, attachments, runtime-answered ping/pong) require the host
+   process to stay alive and are already available today through workerd's
+   NATIVE Durable-Object hibernation (`ctx.acceptWebSocket`) — that path is
+   the product direction; this ingress-level mechanism remains experimental
+   and may be removed. With
    `ingress.websocket.hibernation = true`, the ingress holds the client socket
    while workerd stops, releases the in-flight guard, buffers client frames up
    to `hibernationReplayBytes`, and on the next frame wakes the tenant and

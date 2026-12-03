@@ -1722,6 +1722,12 @@ pub struct WebsocketConfig {
     /// default 256 (or maxSessions when that is smaller).
     #[serde(default)]
     pub max_sessions_per_tenant: Option<usize>,
+    /// EXPERIMENTAL, non-Cloudflare semantics — see docs/do-hibernation.md
+    /// stage 3. The worker observes a brand-new connection after every wake
+    /// (attachments do not survive, no close events are synthesized, and
+    /// client ping/pong keepalives cause full cold-start wakes). Cloudflare-
+    /// consistent hibernation is workerd's native Durable-Object hibernation
+    /// via `ctx.acceptWebSocket`, which requires no host configuration.
     /// Hold upgraded client sessions across tenant hibernation and reattach
     /// them on the next client frame. Default false (existing behavior).
     #[serde(default)]
