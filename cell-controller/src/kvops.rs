@@ -1,7 +1,7 @@
 //! KV1: KV data cell-ops — `KV_GET` / `KV_PUT` / `KV_DELETE` /
 //! `KV_LIST` / `KV_BULK_PUT` / `KV_BULK_DELETE`, dispatched over the
 //! generic cell-ops channel for the namespace data API and the
-//! `openflare workers kv` CLI.
+//! `of kv` CLI.
 //!
 //! Trust boundary (same shape as STORAGE_PURGE): the control plane is
 //! the only writer of op rows and resolves `(tenantId, namespaceId)`

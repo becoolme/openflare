@@ -936,7 +936,7 @@ fn render_and_write(
                 "permissions": {"read": true, "write": false},
                 "assetsFirst": true
             }],
-            "routes": [{"hostname": "smoke--team-smoke.vibeploy.app"}],
+            "routes": [{"hostname": "smoke--team-smoke.example.app"}],
             "crons": [],
             "quotas": {"cpuMs": 50, "memoryMb": 128,
                        "subrequests": 100, "outboundConnections": 16}

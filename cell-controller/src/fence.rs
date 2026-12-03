@@ -94,7 +94,7 @@ pub struct FileFenceStore {
 
 impl FileFenceStore {
     /// `path` is the durable fence file (e.g.
-    /// `/var/lib/vibeploy-cell/revision-fence.json`).
+    /// `/var/lib/openflare-cell/revision-fence.json`).
     pub fn new(path: impl Into<PathBuf>) -> Self {
         Self { path: path.into() }
     }
