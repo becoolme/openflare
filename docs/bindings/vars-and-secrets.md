@@ -45,19 +45,53 @@ GREETING_SECRET = "greeting-secret"   # secretRef; value via:
 
 ## Backends
 
-Secret values live in `secrets/secrets.json` (mode `0600`,
-`vrt-local/src/layout.rs`), managed by `of secret put|ls|rm`. `put`
-reads the value from stdin only — never argv.
+In standalone mode, secret values live in `secrets/secrets.json` (mode
+`0600`, `vrt-local/src/layout.rs`), managed by `of secret put|ls|rm` with
+`--root`. `put` reads the value from stdin only — never argv.
+
+Against a control-plane profile, `of secret put|ls|rm --worker <name>`
+manages per-worker secret binding keys through the plane API. The plane
+stores values encrypted at rest, exposes only keys in list/detail responses,
+and synthesizes `secret` desired bindings for those keys. Secret writes and
+deletes publish configuration revisions; runtime convergence is asynchronous.
+
+`of secret bulk --worker <name> [file|-] [--format json|dotenv]` is the
+`wrangler secret bulk` equivalent. Input is a JSON object
+(`{"NAME":"value"}`; a `null` value deletes that key, matching wrangler) or
+dotenv text (`KEY=VALUE` lines, `#` comments, optional `export ` prefix,
+single/double quotes — dotenv cannot express deletion). The format is picked
+by `--format`, then a `.json` file extension, then whether the first
+non-whitespace character is `{`. Limits: at most 100 entries per run, values
+at most 64 KiB, input at most 1 MiB, empty values rejected. Every entry is
+parsed and validated **before the first write** — one bad entry means zero
+writes. The run itself is not atomic: entries apply sequentially through the
+single-secret endpoints and the run stops at the first failure, reporting
+which keys were created, deleted, skipped (never attempted) and which key
+failed; re-running is safe because `put` is an upsert. Values are never
+printed, embedded in error messages, or written to logs.
+
+Control-plane deploys also accept `--secrets-file` (`.dev.vars` syntax).
+Keys are uploaded as secret binding names directly, except that a key exactly
+matching a configured `[secrets]` secretRef is uploaded under that binding's
+name. Because the dotenv parser only accepts `[A-Za-z_][A-Za-z0-9_]*` keys,
+a secretRef outside that grammar cannot be supplied through `--secrets-file`;
+use `of secret put` for it instead. Values never appear in CLI output, argv, bundle content, or version
+metadata. Deploy fails closed if a declared `[secrets]` binding has no value
+in either the upload input or the existing control-plane worker secrets.
 
 ## Known differences from Cloudflare
 
-- `vars` values arrive as **strings**. Cloudflare injects non-string
-  `vars` (numbers, booleans, objects) as typed JSON values; OpenFlare
-  JSON-encodes them into text bindings, so `env.NUM` is `"42"` not
-  `42` — read with `JSON.parse` or coercion
-  (`vrt-local/src/project_cfg.rs` standalone var conversion).
-- There is no `wrangler secret` CLI and no secret value in the wrangler
-  file — only `secretRef` names plus `of secret put`.
+- Standalone `vars` values arrive as **strings**. Cloudflare injects
+  non-string `vars` (numbers, booleans, objects) as typed JSON values;
+  standalone OpenFlare JSON-encodes them into text bindings, so `env.NUM` is
+  `"42"` not `42` — read with `JSON.parse` or coercion
+  (`vrt-local/src/project_cfg.rs` standalone var conversion). Control-plane
+  deploys preserve the typed values as version-scoped `jsonVars`, so
+  `env.NUM` is `42` there; `--var` overrides are still strings because that
+  is the CLI input shape.
+- There is still no secret value in the wrangler file. Standalone uses
+  `secretRef` names plus `of secret put`; control-plane mode manages secret
+  binding keys directly with `of secret put|rm|ls --worker`.
 - `keep_vars` is accepted at top level but ignored (deploys always carry
   their own `vars`).
 - `.dev.vars` is not read.
@@ -77,4 +111,5 @@ reads the value from stdin only — never argv.
 - `examples/standalone-wrangler` — `vars` in `wrangler.jsonc`.
 - `vrt-local/src/project_cfg.rs` — wrangler `vars` normalization.
 - `vrt-local/src/worker_pkg.rs` — `var:`/`secret:` ref derivation.
-- `vrt-local/src/bin/of.rs` — `of secret put|ls|rm` implementation.
+- `vrt-local/src/bin/of.rs` — `of secret put|ls|rm|bulk` implementation.
+- `vrt-local/src/secret_bulk.rs` — bulk input parsing/validation (JSON + dotenv).

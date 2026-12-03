@@ -27,7 +27,7 @@ Native `vrt.toml` equivalent — the restriction set is camelCase and
 signed into desired state:
 
 ```toml
-[bindings.send_email.EMAIL]
+[bindings.sendEmail.EMAIL]
 allowedDestinationAddresses = ["user@example.com"]
 # allowedSenderAddresses    = ["hello@example.com"]
 # destinationAddress        = "dev@example.com"   # XOR with the allowlist
@@ -39,6 +39,18 @@ optional (absent → unrestricted by the binding, upstream policy
 still applies). All addresses are validated as email addresses at
 normalize; `destination_address` + `allowed_destination_addresses`
 together is rejected.
+
+## Control-plane deploy
+
+`of deploy` against a control plane translates the normalized restriction
+set into a plane `SEND_EMAIL` binding. The plane `resourceId` is the binding
+name itself; `destinationAddress`, `allowedDestinationAddresses` and
+`allowedSenderAddresses` are signed into the version and enforced by the
+cell provider at send time. The CLI re-validates the mutually exclusive
+destination forms and every email address before submission, so malformed
+restrictions fail before a worker or version is created. No upstream email
+credential is ever placed in the version body — provider credentials remain
+cell/provider configuration.
 
 ## Using it
 

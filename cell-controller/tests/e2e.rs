@@ -1399,6 +1399,7 @@ fn t13_config(netpolicy: bool) -> cell_controller::prod::ProdConfig {
         control_plane_url: "https://cp.internal".into(),
         render_inputs_dir: None,
         token_file: "/nonexistent".into(),
+        objstore: None,
         health_listen: "0.0.0.0:9090".into(),
         metrics_listen: None,
         poll_interval_secs: 10,

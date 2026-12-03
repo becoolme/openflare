@@ -638,6 +638,12 @@ pub struct AnalyticsEngineConfig {
     /// Spool→Parquet flush cadence in seconds; clamped to [10, 3600].
     #[serde(default = "default_ae_flush_secs")]
     pub flush_interval_secs: u64,
+    /// Day-partition retention in days — partitions strictly older than
+    /// `now - retentionDays` are deleted both locally and from the
+    /// object-store mirror. Default 92 (CF's ~3-month semantics);
+    /// clamped to [1, 3650]. `dt=_invalid` is never auto-deleted.
+    #[serde(default = "default_ae_retention_days")]
+    pub retention_days: u32,
 }
 
 impl AnalyticsEngineConfig {
@@ -647,6 +653,7 @@ impl AnalyticsEngineConfig {
             max_body_bytes: default_ae_max_body(),
             max_spool_bytes: default_ae_max_spool(),
             flush_interval_secs: default_ae_flush_secs(),
+            retention_days: default_ae_retention_days(),
         }
     }
 
@@ -658,6 +665,11 @@ impl AnalyticsEngineConfig {
             return Err(ConfigError::Invalid("analyticsEngine bounds must be > 0"));
         }
         Ok(())
+    }
+
+/// Retention window in days, clamped to [1, 3650].
+    pub fn retention_days(&self) -> u32 {
+        self.retention_days.clamp(1, 3650)
     }
 
     /// Typed limits view for `ae::AeLimits`.
@@ -680,6 +692,9 @@ fn default_ae_max_spool() -> u64 {
 }
 fn default_ae_flush_secs() -> u64 {
     60
+}
+fn default_ae_retention_days() -> u32 {
+    92
 }
 
 /// P3c-2: `[doSnapshots]` cadence config.

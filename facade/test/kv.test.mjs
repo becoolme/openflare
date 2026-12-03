@@ -239,3 +239,40 @@ test("explicit cacheTtl caches reads and writes invalidate them", async () => {
   assert.equal(await ns.get("k", { cacheTtl: 60 }), "cached");
   assert.equal(gets, 2);
 });
+
+for (const method of ["get", "getWithMetadata"]) {
+  for (const [label, keyLifetimeMs, cacheTtl] of [
+    ["key expiration", 60_000, 300],
+    ["shorter cacheTtl", 120_000, 30],
+    ["cacheTtl on a persistent key", null, 30],
+  ]) {
+    test(`${method} stops serving the cached entry at ${label}`, async (t) => {
+      const start = Date.UTC(2030, 0, 1);
+      let now = start;
+      t.mock.method(Date, "now", () => now);
+      const expiresAt = keyLifetimeMs === null ? null : start + keyLifetimeMs;
+      const deadline = Math.min(expiresAt ?? Infinity, start + cacheTtl * 1000);
+      const key = `${method}-${label}`;
+      const { ns, requests } = kv((_req, index) => {
+        if (expiresAt !== null && now >= expiresAt) return kvs1(null);
+        const version = index + 1;
+        return kvs1(bytes(JSON.stringify({ version })), {
+          expiresMs: expiresAt ?? -1,
+          meta: { version },
+        });
+      });
+      const read = () => ns[method](key, { type: "json", cacheTtl });
+      const expected = (version) => {
+        const value = version === null ? null : { version };
+        return method === "get" ? value : { value, metadata: value, cacheStatus: null };
+      };
+      assert.deepEqual(await read(), expected(1));
+      now = deadline - 1;
+      assert.deepEqual(await read(), expected(1));
+      assert.equal(requests.length, 1);
+      now = deadline;
+      assert.deepEqual(await read(), expected(now === expiresAt ? null : 2));
+      assert.equal(requests.length, 2);
+    });
+  }
+}

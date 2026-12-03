@@ -253,7 +253,7 @@ fn refuses_to_run_while_the_writer_lock_is_held() {
     let e = reg.get(D1, DB).unwrap();
     write(&e, "CREATE TABLE t(v INTEGER)");
 
-    let err = restore(&p, DB, Some(clock.now_ms()), None, None, true).unwrap_err();
+    let err = restore(&p, DB, Some(clock.now_ms()), None, None, false).unwrap_err();
     assert!(matches!(err, TimeTravelError::LockBusy), "{err:?}");
 }
 
@@ -300,4 +300,86 @@ fn store_get(store: &Arc<MemoryStore>, key: &str) -> Option<Vec<u8>> {
     vrt_objstore::block_on_store(store.get(key))
         .unwrap()
         .map(|o| o.body)
+}
+
+/// Online restore flow: the writer stays up, the registry gate quiesces the database, the
+/// restore library rebuilds underneath, and the next `get` cold-opens at the restored epoch.
+#[test]
+fn online_restore_via_registry_gate() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store: Arc<dyn ObjectStore> = Arc::new(MemoryStore::new());
+    let clock = Arc::new(TestClock::new(1_000_000));
+    let root = tmp.path().join("writer");
+    let p = persister(store.clone(), clock.clone(), root.clone(), 0);
+    let reg = registry(root, p.clone());
+    let e = reg.get(D1, DB).unwrap();
+    write(&e, "CREATE TABLE t(v INTEGER)");
+    clock.advance(10);
+    write(&e, "INSERT INTO t VALUES (1)");
+    let t_after_first = clock.now_ms();
+    clock.advance(10);
+    write(&e, "INSERT INTO t VALUES (2)");
+
+    // Begin: evicts the engine, gates the key.
+    let evicted = reg.begin_time_travel(D1, DB).unwrap().expect("engine was open");
+    // While gated, reads and writes fail closed as retryable.
+    match reg.get(D1, DB) {
+        Err(vrt_sql::engine::EngineError::Unavailable(m)) => {
+            assert!(m.contains("time travel"), "unexpected message: {m}")
+        }
+        other => panic!(
+            "gated get must fail closed, got {}",
+            match other {
+                Ok(_) => "Ok(engine)".to_string(),
+                Err(e) => format!("Err({e})"),
+            }
+        ),
+    }
+    // A second begin fails (one restore at a time).
+    assert!(reg.begin_time_travel(D1, DB).is_err());
+
+    // Quiesce: flush tail, release the lease, fence; in-flight Arcs drain (the test's own
+    // handle stands in for one) and the last drop closes the flock.
+    evicted.release_lease();
+    drop(e);
+    drop(evicted);
+
+    // Restore to just after the first insert, in-process like the endpoint does.
+    let outcome = restore(&p, DB, Some(t_after_first), None, None, false).unwrap();
+    assert!(outcome.new_lsn > outcome.previous_lsn || outcome.new_epoch > outcome.previous_epoch);
+    reg.end_time_travel(D1, DB);
+
+    // Reopen at the restored state: the second insert is gone, writes resume.
+    let e = reg.get(D1, DB).unwrap();
+    assert_eq!(row_count(&vrt_sql::persist::Persister::db_file_path(&p, DB)), 1);
+    write(&e, "INSERT INTO t VALUES (3)");
+    assert_eq!(row_count(&vrt_sql::persist::Persister::db_file_path(&p, DB)), 2);
+}
+
+/// Dry runs skip the flock: they resolve against a live writer without disturbing it.
+#[test]
+fn dry_run_does_not_need_writer_stopped() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store: Arc<dyn ObjectStore> = Arc::new(MemoryStore::new());
+    let clock = Arc::new(TestClock::new(1_000_000));
+    let root = tmp.path().join("writer");
+    let p = persister(store.clone(), clock.clone(), root.clone(), 0);
+    let reg = registry(root, p.clone());
+    let e = reg.get(D1, DB).unwrap();
+    write(&e, "CREATE TABLE t(v INTEGER)");
+    // Sixteen commits trigger the natural timeline flush while the writer stays live.
+    for i in 0..16 {
+        clock.advance(10);
+        write(&e, &format!("INSERT INTO t VALUES ({i})"));
+    }
+    let target = clock.now_ms();
+    // The engine is still open (flock held): a real restore would fail closed...
+    assert!(matches!(
+        restore(&p, DB, Some(target), None, None, false),
+        Err(TimeTravelError::LockBusy) | Err(TimeTravelError::LeaseActive(_))
+    ));
+    // ...but a dry run resolves fine without touching the writer.
+    let outcome = restore(&p, DB, Some(target), None, None, true).unwrap();
+    assert!(outcome.dry_run);
+    assert!(outcome.resolved_lsn > 0);
 }

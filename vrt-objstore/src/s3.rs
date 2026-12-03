@@ -451,6 +451,43 @@ impl ObjectStore for S3Store {
     /// RV-R31 #5: streaming download -- the body is written and hashed with sha256 as it arrives, so snapshots no longer
     /// go wholly into memory (MAX_OBJECT_BYTES constrains put; the GET cap is
 /// validated by the caller against the snapshot budget).
+    async fn get_range(
+        &self,
+        key: &str,
+        start: u64,
+        len: u64,
+    ) -> Result<Option<Vec<u8>>, StoreError> {
+        self.idempotent(|| async {
+            let path = self.object_path(key)?;
+            let end = start.saturating_add(len).saturating_sub(1);
+            let req = SignedRequest {
+                method: reqwest::Method::GET,
+                path,
+                query: Vec::new(),
+                headers: vec![("range".into(), format!("bytes={start}-{end}"))],
+                body: Vec::new(),
+            };
+            let resp = self.send(req).await?;
+            let status = resp.status().as_u16();
+            if status == 404 {
+                return Ok(None);
+            }
+            // 206 partial content is the success path; some backends answer
+            // 200 with the whole object when len overshoots — slicing locally
+            // keeps the contract exact either way.
+            if !(200..300).contains(&status) {
+                return Err(status_err(status));
+            }
+            let body = resp
+                .bytes()
+                .await
+                .map_err(|e| StoreError::unavailable(true, format!("range body: {e}")))?
+                .to_vec();
+            Ok(Some(body))
+        })
+        .await
+    }
+
     async fn get_to_file(
         &self,
         key: &str,

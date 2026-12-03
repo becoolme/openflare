@@ -1157,14 +1157,73 @@ async fn proxy(
     // 500 — never as an aborted connection task (which shows up client-
     // side as a bare TCP reset with no typed error).
     use futures_util::FutureExt;
+    // Captured before `req` moves: only platform-generated errors are
+    // ever rendered as an HTML page (worker responses pass through).
+    let html = crate::error_page::wants_html(req.headers());
+    let host_hint = req
+        .headers()
+        .get(header::HOST)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_owned);
     let inner = std::panic::AssertUnwindSafe(proxy_inner(state, peer, req));
-    match inner.catch_unwind().await {
+    let result = match inner.catch_unwind().await {
         Ok(result) => result,
         Err(_) => {
             tracing::error!("ingress handler panicked");
             Err(IngressError::Internal)
         }
+    };
+    match result {
+        Ok(response) => Ok(response),
+        Err(err) => Ok(error_response(err, html, host_hint.as_deref())),
     }
+}
+
+/// Build the response for a platform-generated error: JSON by default,
+/// the branded HTML page for browsers. Both carry `x-vrt-error` and the
+/// same request id.
+fn error_response(err: IngressError, html: bool, host: Option<&str>) -> Response {
+    let request_id = crate::error_page::new_request_id();
+    let code = err.to_string();
+    let (status, detail) = err.status_and_detail();
+    let detail = detail.to_owned();
+    let mut response = if html {
+        let now = chrono::Utc::now().format("%Y-%m-%d %H:%M:%S").to_string();
+        let body = crate::error_page::render(status.as_u16(), &code, host, &request_id, &now);
+        let mut r = (status, body).into_response();
+        r.headers_mut().insert(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("text/html; charset=utf-8"),
+        );
+        r.headers_mut()
+            .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+        r
+    } else {
+        (
+            status,
+            axum::Json(serde_json::json!({
+                "error": { "code": code, "message": detail, "request_id": request_id }
+            })),
+        )
+            .into_response()
+    };
+    let headers = response.headers_mut();
+    headers.insert(
+        "x-vrt-error",
+        HeaderValue::from_str(&code).unwrap_or(HeaderValue::from_static("ingress")),
+    );
+    headers.insert(
+        header::RETRY_AFTER,
+        HeaderValue::from_static(if status == StatusCode::SERVICE_UNAVAILABLE {
+            "1"
+        } else {
+            "0"
+        }),
+    );
+    if let Ok(v) = HeaderValue::from_str(&request_id) {
+        headers.insert("x-request-id", v);
+    }
+    response
 }
 
 /// Validate the signed preview token for `binding` and strip it from the

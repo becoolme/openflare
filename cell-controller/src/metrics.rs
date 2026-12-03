@@ -31,6 +31,8 @@ fn reg() -> &'static Registry {
         r.declare_counter("vrt_cell_do_alarm_due_total", "Durable Object alarms due during a wake tick.");
         r.declare_counter("vrt_cell_do_alarm_wake_total", "Durable Object alarm wake requests by outcome (ok|failed|unassigned).");
         r.declare_counter("vrt_cell_do_alarm_gate_total", "DO sleep gates published by verdict (safe|unsafe).");
+        r.declare_counter("vrt_cell_ae_query_total", "Analytics Engine SQL query outcomes (ok|failed|timeout).");
+        r.declare_counter("vrt_cell_ae_query_seconds_total", "Total wall-clock seconds spent in Analytics Engine SQL queries by outcome.");
         r
     })
 }
@@ -126,6 +128,14 @@ pub fn cron_tick(
             );
         }
     }
+}
+
+/// Analytics Engine query outcome + duration (seconds accumulate —
+/// rate/duration derivation happens at the dashboard).
+pub fn ae_query(outcome: &'static str, secs: f64) {
+    let r = reg();
+    r.inc("vrt_cell_ae_query_total", &[("outcome", outcome)], 1.0);
+    r.inc("vrt_cell_ae_query_seconds_total", &[("outcome", outcome)], secs);
 }
 
 /// D1 manual PROMOTE outcome.

@@ -611,6 +611,14 @@ fn declare_all(r: &Registry) {
         "vrt_host_ae_flush_errors_total",
         "AE spool→Parquet flush failures (claim retained for retry).",
     );
+    r.declare_counter(
+        "vrt_host_ae_retention_deleted_total",
+        "AE retention deletions by location (local|store).",
+    );
+    r.declare_counter(
+        "vrt_host_ae_retention_errors_total",
+        "AE retention sweep passes that hit delete/list errors.",
+    );
     r.declare_gauge(
         "vrt_host_ae_degraded",
         "1 when the AE service failed init and ingest is degraded (typed reason label), 0 when serving.",

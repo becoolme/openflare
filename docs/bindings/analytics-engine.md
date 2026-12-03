@@ -20,6 +20,23 @@ dataset = "weather"   # optional — defaults to the binding name (CF behavior)
 `dataset` must match `[A-Za-z0-9_]{1,256}` — it is emitted as a workerd
 service name, an `--external-addr` token and a storage path segment.
 
+## Control-plane deploy
+
+`of deploy` against a control plane translates the normalized binding to a
+plane `ANALYTICS_ENGINE` record whose `resourceId` is the logical dataset. The
+CLI validates the dataset charset before submission and does not provision or
+mutate dataset storage; ingest remains owned by the cell's per-tenant AE
+service. If the target cell does not advertise the `analyticsEngine`
+capability, the plane rejects the version at admission rather than rendering a
+half-wired worker.
+
+Native `vrt.toml` equivalent:
+
+```toml
+[bindings.analyticsEngine]
+WEATHER = "weather"
+```
+
 ## Using it
 
 ```js
@@ -113,9 +130,97 @@ FROM s3('https://<bucket>/ae/<seg>/<dataset>/dt=*/part-*.parquet', 'Parquet')
 GROUP BY 1
 ```
 
-Hourly/daily rollups, compaction of small part files, a control-plane
-SQL proxy with tenant-scoped views, and TTL retention are follow-up
+## Object-store sync (durability)
+
+When an object-store backend is configured (the `[placement]` store —
+the cell's one object store), every vrt-host pod runs a bounded sync
+loop that lifts immutable parquet parts into the store under the
+byte-identical key layout `ae/<seg>/<dataset>/dt=<day>/<part-name>`:
+
+- One pass per minute (final pass on graceful shutdown), at most 64
+  files per pass — a large backlog costs passes, never memory.
+- Parts are content-derived and immutable once renamed into place, so
+  upload is idempotent: the loop HEADs each unseen part and uploads
+  only the missing ones. A crash anywhere just re-heads next pass; a
+  rewritten part (same bytes, content-derived name) needs no compare.
+- Upload failures are logged + counted
+  (`vrt_host_ae_sync_errors_total`) and retried next pass; parts over
+  256 MiB are skipped with `vrt_host_ae_sync_oversize_total` rather
+  than buffered in memory.
+- Local part files are kept after upload — they are the read cache
+  until TTL/compaction lands.
+
+This is both the durability story (pod-local disk loss no longer loses
+accepted events) and the shared-copy prerequisite for the query path:
+in a multi-pod cell each pod writes only its own events, so aggregating
+per pod and merging would be wrong; queries must run over one shared
+copy.
+
+## SQL query proxy
+
+`of analytics query <dataset> --sql <text>` (or `--file`/stdin) runs a
+read-only SELECT over the object-store mirror:
+
+```sh
+of analytics query weather --sql \
+  "SELECT blob1, avg(double1) AS v FROM weather GROUP BY 1 ORDER BY 2 DESC"
+```
+
+The plane enqueues an `AE_QUERY` cell op; the cell's DataFusion engine
+reads parquet straight from the object store (ranged reads — no full
+part downloads) and returns rows inline (JSON). Boundaries:
+
+- Exactly one plain SELECT per query — no DDL, DML, multi-statement,
+  or table-valued functions. SQL ≤ 16 KiB.
+- Tenant isolation is structural: only the tenant's own dataset prefix
+  is ever registered, so cross-tenant table names fail as unknown
+  tables. The table name in SQL is the dataset name.
+- 30 s wall-clock deadline shared across planning and execution; output
+  capped at 10k rows / 1 MiB with an explicit `truncated` flag — never
+  silent. Intermediate executor state (aggregation hash tables, sort
+  buffers) is bounded by a per-query 128 MiB memory pool — exhaustion
+  fails the query, never the cell. Outcomes and wall-clock seconds are
+  counted in `vrt_cell_ae_query_total` / `vrt_cell_ae_query_seconds_total`
+  by outcome (`ok|failed|timeout`).
+- Pure read: ops are not journaled, re-execution on redelivery is safe.
+- The cell needs `[objstore]` configured (same backend shapes as
+  vrt-host `[placement]`); cells without it leave ops PENDING rather
+  than faking outcomes.
+- The parquet schema is declared statically (identical to the writer's)
+  — no per-query schema inference cost.
+- Execution isolation: queries never occupy the serial cell-ops loop —
+  each spawns into its own task (cap 2 concurrent; saturated ⇒ the op
+  stays PENDING for a later tick) and acks independently, so a 30 s
+  query cannot stall writes or other ops behind it. Worst-case query
+  memory is bounded: 2 concurrent × 128 MiB pool = 256 MiB. Same-op
+  redelivery while running is deduped by the in-flight set; a failed ack
+  post re-enables retry on the next pull (same semantics as inline ops).
+
+Freshness is bounded by the flush interval plus the sync interval
+(order of minutes) — the proxy answers over the mirrored copy, not the
+live spool.
+
+Hourly/daily rollups and compaction of small part files are follow-up
 work — the layout is stable so queries written today keep working.
+
+### Retention
+
+Day partitions expire after `[analyticsEngine] retentionDays` (default
+**92**, CF's ~3-month semantics; clamped to [1, 3650]). An hourly
+sweeper deletes expired `dt=YYYY-MM-DD` partitions both from the local
+`ae/out/` tree and from the object-store mirror — pod disk and store
+cost stay bounded by the window. Rules:
+
+- Only well-formed `dt=YYYY-MM-DD` names are eligible. `dt=_invalid`
+  is never auto-deleted (operator-managed) — neither is anything
+  unparseable (fail closed).
+- The boundary is strict: a partition is deleted only when its day is
+  strictly before `today(UTC) - retentionDays`.
+- Sync/retention races self-heal: a part uploaded for an expired day
+  after the sweep passed is deleted by the next hourly pass.
+- Deletions are counted in
+  `vrt_host_ae_retention_deleted_total{location=local|store}`; sweep
+  errors in `vrt_host_ae_retention_errors_total`.
 
 ## Known differences from Cloudflare
 
@@ -134,8 +239,8 @@ Deliberate differences:
   (the value is also a path segment and service token).
 - `remote` accepted but has no effect.
 - No adaptive sampling/extrapolation: aggregations are exact.
-- Retention is operator-managed (CF keeps ~3 months); compaction/query
-  API are follow-up work.
+- Retention defaults to CF's ~3-month semantics (92 days,
+  operator-configurable); compaction is follow-up work.
 
 ## Unsupported keys and error shape
 

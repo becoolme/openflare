@@ -5,7 +5,7 @@
 //! as plain identity — never a physical key/prefix. The `BindingContext`
 //! stays sealed (`pub(crate)` constructor): this module is the ONLY place
 //! that mints one for a data op, and only after the same id-shape
-//! validation purge uses (`valid_purge_tenant` / `valid_r2_purge_id`), so a
+//! validation purge uses (`valid_purge_tenant` / `valid_r2_data_id`), so a
 //! forged identity can never widen the physical prefix
 //! (`vrt/{tenant}/{bucket}/…` / `<root>/{tenant}/{bucket}/…`, derived
 //! inside each backend with segment encoding).
@@ -18,12 +18,20 @@ use async_trait::async_trait;
 use super::{R2GetResult, R2ListPage, R2ObjectMetadata, R2Provider, R2PutOptions, R2Range};
 use crate::context::{BindingContext, BindingResource, Permissions};
 use crate::error::ProviderError;
-use crate::purge::{valid_purge_tenant, valid_r2_purge_id};
+use crate::purge::{valid_purge_tenant, valid_r2_data_id};
 
 /// Namespace-scoped R2 data surface — every R2 backend gets it via the
 /// blanket impl below, so S3 / fs / memory stay in lockstep.
 #[async_trait]
 pub trait R2DataBackend: Send + Sync + Debug {
+    async fn data_has_uploads(
+        &self,
+        _tenant: &str,
+        _bucket: &str,
+        _budget: Duration,
+    ) -> Result<bool, ProviderError> {
+        Err(ProviderError::CapabilityUnsupported)
+    }
     async fn data_head(
         &self,
         tenant_id: &str,
@@ -78,7 +86,7 @@ fn data_ctx(
     bucket_id: &str,
     budget: Duration,
 ) -> Result<BindingContext, ProviderError> {
-    if !valid_purge_tenant(tenant_id) || !valid_r2_purge_id(bucket_id) {
+    if !valid_purge_tenant(tenant_id) || !valid_r2_data_id(bucket_id) {
         return Err(ProviderError::R2InvalidOptions);
     }
     Ok(BindingContext::grant(
@@ -102,6 +110,14 @@ fn data_ctx(
 
 #[async_trait]
 impl<T: R2Provider> R2DataBackend for T {
+    async fn data_has_uploads(
+        &self,
+        tenant: &str,
+        bucket: &str,
+        budget: Duration,
+    ) -> Result<bool, ProviderError> {
+        self.has_uploads(&data_ctx(tenant, bucket, budget)?).await
+    }
     async fn data_head(
         &self,
         tenant_id: &str,
