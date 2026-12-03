@@ -82,7 +82,7 @@ fn tails_tenant() -> (TenantDesired, Vec<vrt_config::VersionBundle>) {
     third.active_version.artifact_digest = third_bundle.digest().to_string();
     third.active_version.compatibility_date = "2026-10-20".into();
     third.routes = vec![serde_json::from_value(serde_json::json!({
-        "hostname": "audit--team-alpha.vibeploy.app"
+        "hostname": "audit--team-alpha.example.app"
     }))
     .unwrap()];
     third.bindings.clear();

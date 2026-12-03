@@ -2,7 +2,7 @@
 name = "vrt-local"
 version = "0.1.0"
 edition = "2021"
-description = "Standalone-mode control plane for the Vibeploy Workers runtime — local signed-desired production, bundle packing, file-backed state (T16)"
+description = "Standalone-mode control plane for the OpenFlare Workers runtime — local signed-desired production, bundle packing, file-backed state (T16)"
 license = "MIT"
 
 [dependencies]

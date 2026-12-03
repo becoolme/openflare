@@ -3053,7 +3053,7 @@ mod tests {
                         {"type": "service", "name": "AUTH", "workerId": "w-alpha-2"},
                         {"type": "assets", "name": "ASSETS", "manifestDigest": "b".repeat(64), "permissions": {"read": true, "write": false}}
                     ],
-                    "routes": [{"hostname": "api--team-alpha.vibeploy.app"}],
+                    "routes": [{"hostname": "api--team-alpha.example.app"}],
                     "crons": [{"scheduleId": "cron-1", "expression": "*/15 0-23 1-31 jan-dec sun-sat"}],
                     "quotas": {"cpuMs": 50, "memoryMb": 128, "subrequests": 100, "outboundConnections": 16}
                 }, {
@@ -3531,14 +3531,14 @@ mod tests {
                 "dup-hostname",
                 Box::new(|v| {
                     v["tenants"][0]["workers"][1]["routes"] =
-                        json!([{"hostname": "api--team-alpha.vibeploy.app"}]);
+                        json!([{"hostname": "api--team-alpha.example.app"}]);
                 }),
                 "DESIRED_DUPLICATE",
             ),
             (
                 "bad-hostname-wildcard",
                 Box::new(|v| {
-                    v["tenants"][0]["workers"][0]["routes"][0]["hostname"] = json!("*.vibeploy.app")
+                    v["tenants"][0]["workers"][0]["routes"][0]["hostname"] = json!("*.example.app")
                 }),
                 "DESIRED_INVALID_HOSTNAME",
             ),
@@ -3546,7 +3546,7 @@ mod tests {
                 "bad-hostname-upper",
                 Box::new(|v| {
                     v["tenants"][0]["workers"][0]["routes"][0]["hostname"] =
-                        json!("API--team-alpha.vibeploy.app")
+                        json!("API--team-alpha.example.app")
                 }),
                 "DESIRED_INVALID_HOSTNAME",
             ),
@@ -3987,7 +3987,7 @@ mod tests {
 
     #[test]
     fn hostname_validation_edges() {
-        assert!(valid_hostname("api--team.vibeploy.app"));
+        assert!(valid_hostname("api--team.example.app"));
         assert!(valid_hostname("a.b"));
         assert!(!valid_hostname("no_dots"));
         assert!(!valid_hostname("-bad.example.com"));
