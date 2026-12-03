@@ -118,6 +118,7 @@ impl LeaseWatchConfig {
         // symlink_metadata rejects symlink substitution rather than following a
         // same-owner target; this file is an integrity input, not merely data.
         let meta = std::fs::symlink_metadata(path)?;
+        // SAFETY: geteuid(2) has no preconditions and cannot fail.
         if !meta.is_file()
             || meta.uid() != unsafe { libc::geteuid() }
             || meta.permissions().mode() & 0o777 != 0o600
