@@ -925,6 +925,14 @@ fn cf_sandbox_workerd() -> Result<PathBuf, ProjectConfigError> {
             ));
         }
     }
+    // The pinned workerd `of dev` fetched into the cache works here too.
+    if let Ok(Some(pin)) = crate::workerd_fetch::pinned_for_host(crate::dev::WORKERD_LOCK) {
+        if let Some(c) = crate::workerd_fetch::cached_path(&pin) {
+            if c.is_file() {
+                return Ok(c);
+            }
+        }
+    }
     Err(invalid_code(
         "VRT_CONFIG_LOADER_FAILED",
         "configSandboxWorkerd",

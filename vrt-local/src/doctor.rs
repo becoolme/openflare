@@ -130,19 +130,57 @@ pub fn run_with_env(root: &Path, project_dir: &Path, env_name: Option<&str>) -> 
 }
 
 /// --- workerd: resolvable + pinned to deploy/docker/workerd.lock ---
+///
+/// Mirrors `of dev`: an explicit `VRT_WORKERD` must match the pin; with
+/// none set, a pinned platform is fine whether the binary is already on
+/// PATH, already cached, or will be fetched on the first `of dev`.
 fn check_workerd() -> Check {
+    use crate::dev::PinStatus;
+    use crate::workerd_fetch as wf;
     let id = "workerd";
-    let path = if let Ok(v) = std::env::var("VRT_WORKERD") {
-        Some(PathBuf::from(v))
-    } else {
-        crate::dev::locate("workerd", "VRT_WORKERD")
+    let explicit = std::env::var_os("VRT_WORKERD")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from);
+    let pin = match wf::pinned_for_host(crate::dev::WORKERD_LOCK) {
+        Ok(p) => p,
+        Err(e) => return Check::fail(id, format!("{e}"), "rebuild `of` from a valid checkout"),
     };
+    if explicit.is_none() {
+        if let Some(pin) = &pin {
+            if let Some(local) = crate::dev::locate("workerd", "VRT_WORKERD") {
+                if wf::matches_pin(&local, pin) {
+                    return Check::ok(id, format!("{} (pinned {})", local.display(), pin.version));
+                }
+            }
+            return match wf::cached_path(pin) {
+                Some(c) if wf::matches_pin(&c, pin) => Check::ok(
+                    id,
+                    format!("{} (pinned {}, cached)", c.display(), pin.version),
+                ),
+                Some(c) => Check::ok(
+                    id,
+                    format!(
+                        "pinned {} ({}) will be downloaded on first `of dev` → {}",
+                        pin.version,
+                        pin.platform,
+                        c.display()
+                    ),
+                ),
+                None => Check::action(
+                    id,
+                    "no cache directory (HOME unset)",
+                    "set OF_CACHE_DIR, or pass --workerd to dev/serve",
+                ),
+            };
+        }
+    }
+    let path = explicit.or_else(|| crate::dev::locate("workerd", "VRT_WORKERD"));
     let Some(path) = path else {
         return Check::action(
             id,
-            "workerd not found on PATH (VRT_WORKERD unset)",
-            "install workerd, set VRT_WORKERD, or pass --workerd to dev/serve; \
-             --stub uses vrt-stub-workerd for local development",
+            "workerd.lock pins no workerd for this platform and none is on PATH",
+            "install workerd and pass --allow-unpinned-workerd to dev, or use --stub \
+             (vrt-stub-workerd) for local development",
         )
         .docs("deploy/standalone/README.md");
     };
@@ -150,7 +188,7 @@ fn check_workerd() -> Check {
         return Check::fail(
             id,
             format!("{} missing", path.display()),
-            "point VRT_WORKERD at a real binary",
+            "point VRT_WORKERD at a real binary, or unset it to use the pinned download",
         );
     }
     // `--version` distinguishes a real workerd from the dev stub —
@@ -168,19 +206,23 @@ fn check_workerd() -> Check {
     if text.contains("vrt-stub-workerd") {
         return Check::ok(id, format!("{} (vrt-stub-workerd)", path.display()));
     }
-    match crate::dev::verify_workerd_pin(&path, true) {
-        Ok(true) => Check::ok(id, format!("{} (pinned)", path.display())),
-        Ok(false) => Check::action(
+    match crate::dev::workerd_pin_status(&path) {
+        Ok(PinStatus::Pinned) => Check::ok(id, format!("{} (pinned)", path.display())),
+        Ok(PinStatus::NoPin) => Check::action(
             id,
             format!("{} — no pinned digest for this platform", path.display()),
             "the binary runs but is unverified; pin coverage lives in deploy/docker/workerd.lock",
         )
         .docs("deploy/standalone/README.md"),
-        Err(e) => Check::fail(
+        Ok(PinStatus::Mismatch { expected }) => Check::fail(
             id,
-            format!("digest check failed: {e}"),
-            "fetch the workerd pinned by deploy/docker/workerd.lock",
+            format!(
+                "{} does not match workerd.lock ({expected})",
+                path.display()
+            ),
+            "unset VRT_WORKERD so `of dev` fetches the pinned workerd",
         ),
+        Err(e) => Check::fail(id, format!("digest check failed: {e}"), "check the file"),
     }
 }
 
