@@ -439,10 +439,8 @@ pub fn scan_tenant_descriptors(dir: &Path, max_tenants: usize) -> io::Result<Sca
             }
         };
         // SAFETY: geteuid(2) has no preconditions and cannot fail.
-        if !meta.is_file()
-            || meta.uid() != unsafe { libc::geteuid() }
-            || meta.mode() & 0o777 != 0o600
-        {
+        let euid = unsafe { libc::geteuid() };
+        if !meta.is_file() || meta.uid() != euid || meta.mode() & 0o777 != 0o600 {
             invalid.push(format!(
                 "{file_name}: descriptor must be owner-only regular file"
             ));
