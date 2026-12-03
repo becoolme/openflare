@@ -342,7 +342,7 @@ fn render_cfg(dir: &Path, port: u16, sql_port: u16, db_id: &str) -> (PathBuf, Ve
                 "databaseId": db_id, "epoch": 1,
                 "permissions": {"read": true, "write": true}
             }],
-            "routes": [{"hostname": "d1--team-d1.vibeploy.app"}],
+            "routes": [{"hostname": "d1--team-d1.example.app"}],
             "crons": [],
             "quotas": {"cpuMs": 50, "memoryMb": 128,
                        "subrequests": 100, "outboundConnections": 16}
@@ -1229,7 +1229,7 @@ fn render_queue_cfg_full(
             "queueId": queue_id, "queueName": "q-smoke",
             "permissions": {"read": true, "write": true}
         }],
-        "routes": [{"hostname": "q--team-q.vibeploy.app"}],
+        "routes": [{"hostname": "q--team-q.example.app"}],
         "crons": [],
         "quotas": {"cpuMs": 50, "memoryMb": 128,
                    "subrequests": 100, "outboundConnections": 16}
@@ -1980,7 +1980,7 @@ fn render_do_cfg(dir: &Path, port: u16) -> (PathBuf, Vec<String>, PathBuf, Strin
             "bindings": [{
                 "type": "durableObject", "name": "COUNTER", "className": "Counter"
             }],
-            "routes": [{"hostname": "do--team-do.vibeploy.app"}],
+            "routes": [{"hostname": "do--team-do.example.app"}],
             "crons": [],
             "quotas": {"cpuMs": 50, "memoryMb": 128,
                        "subrequests": 100, "outboundConnections": 16}

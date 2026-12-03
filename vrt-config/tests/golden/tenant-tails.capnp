@@ -408,7 +408,7 @@ const config :Workerd.Config = (
         (name = "facade/text-spec.js", esModule = embed "sys/83e15c5309b09d2132cfde681bc15d89b7e40c69c1af8e7175bfb83f12013181"),
       ],
       bindings = [
-        (name = "VRT_EGRESS_POLICY", text = "{\"allow\":[{\"host\":\"api.vibeploy.internal\",\"port\":8443}],\"allowedPorts\":[80,443],\"denyNames\":[\"*.tenant.example\",\"blocked.example\"],\"internalTcpAllow\":[],\"internalTcpTargets\":[],\"requestTimeoutMs\":30000,\"tcpAllowedPorts\":[43],\"tcpConnectTimeoutMs\":10000,\"tcpIdleTimeoutMs\":60000,\"tcpMaxConcurrent\":64}"),
+        (name = "VRT_EGRESS_POLICY", text = "{\"allow\":[{\"host\":\"api.openflare.internal\",\"port\":8443}],\"allowedPorts\":[80,443],\"denyNames\":[\"*.tenant.example\",\"blocked.example\"],\"internalTcpAllow\":[],\"internalTcpTargets\":[],\"requestTimeoutMs\":30000,\"tcpAllowedPorts\":[43],\"tcpConnectTimeoutMs\":10000,\"tcpIdleTimeoutMs\":60000,\"tcpMaxConcurrent\":64}"),
         (name = "VRT_IMAGES", service = (name = "facade-images", entrypoint = "ImagesFacade")),
       ],
       globalOutbound = "outbound-network",

@@ -172,7 +172,7 @@ fn tenant_json(worker_id: &str, tenant_id: &str) -> TenantDesired {
                 "compatibilityFlags": []
             },
             "bindings": [],
-            "routes": [{"hostname": format!("{worker_id}--{tenant_id}.vibeploy.app")}],
+            "routes": [{"hostname": format!("{worker_id}--{tenant_id}.example.app")}],
             "crons": [],
             "quotas": {"cpuMs": 50, "memoryMb": 128, "subrequests": 100, "outboundConnections": 16}
         }]

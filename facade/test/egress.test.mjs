@@ -27,7 +27,7 @@ const { evaluateTarget, evaluateTcpTarget, parseEgressPolicy, TCP_NEVER_PORTS } 
 const POLICY = {
   allowedPorts: [80, 443],
   allow: [
-    { host: "api.vibeploy.internal", port: 8443 },
+    { host: "api.openflare.internal", port: 8443 },
     { host: "93.184.216.34", port: 9001 }, // public IP literal, custom port
     { host: "[2606:4700:4700::1111]", port: 9443 }, // public v6 literal
   ],
@@ -39,7 +39,7 @@ const POLICY = {
   // interface): private literals and .internal names are their purpose.
   internalTcpAllow: [
     { host: "192.168.20.9", port: 8432 },
-    { host: "pg.vibeploy.internal", port: 5432 },
+    { host: "pg.openflare.internal", port: 5432 },
   ],
   tcpConnectTimeoutMs: 10_000,
   tcpIdleTimeoutMs: 60_000,
@@ -91,8 +91,8 @@ const CASES = [
   ["https://[64:ff9b::8.8.8.8]/", "allow"], // NAT64 dotted embed
   ["https://[::808:808]/", "allow"], // compat embed of public 8.8.8.8
   // --- allowed: whitelist entries bypass name/IP denies at their port ---
-  ["https://api.vibeploy.internal:8443/", "allow"],
-  ["https://API.VIBEPLOY.INTERNAL.:8443/", "allow"], // case + trailing dot
+  ["https://api.openflare.internal:8443/", "allow"],
+  ["https://API.openflare.internal.:8443/", "allow"], // case + trailing dot
   ["http://93.184.216.34:9001/", "allow"], // public IP, explicit whitelist port
   ["http://[2606:4700:4700::1111]:9443/", "allow"], // v6 whitelist
   // --- malformed URL ---
@@ -129,7 +129,7 @@ const CASES = [
   ["http://example.com:22/", "port"],
   ["https://example.com:3128/", "port"],
   ["https://example.com:65535/", "port"], // valid port but not allowlisted
-  ["https://api.vibeploy.internal/", "denied_name"], // whitelist only covers :8443 → falls into .internal deny
+  ["https://api.openflare.internal/", "denied_name"], // whitelist only covers :8443 → falls into .internal deny
   ["http://93.184.216.34/", "allow"], // same public IP, default port — fine anyway
   // --- IPv4 literals: every alternate spelling WHATWG normalizes ---
   ["http://127.0.0.1/", "ip_loopback"],
@@ -549,7 +549,7 @@ const TCP_CASES = [
   ["pg:43", "unqualified"],
   // --- internal exceptions bypass port + name/IP checks ---
   ["192.168.20.9:8432", "allow"], // private literal exception
-  ["PG.VIBEPLOY.INTERNAL:5432", "allow"], // .internal name exception
+  ["PG.openflare.internal:5432", "allow"], // .internal name exception
   ["192.168.20.9:443", "port"], // exception is exact {host,port}; port check runs first
 ];
 
