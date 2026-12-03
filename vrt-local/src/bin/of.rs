@@ -1799,6 +1799,9 @@ fn prompt_hidden_line(prompt: &str) -> Result<String, String> {
     let fd = std::io::stdin().as_raw_fd();
     eprint!("{prompt}");
     let _ = std::io::stderr().flush();
+    // SAFETY: `termios` is a plain C struct of integer fields and bytes, so
+    // the all-zero bit pattern is a valid value; `tcgetattr` overwrites it
+    // before any field is read.
     let mut saved: libc::termios = unsafe { std::mem::zeroed() };
     // SAFETY: `fd` is stdin, checked to be a terminal; `saved` is a valid out-pointer.
     let have_tty = unsafe { libc::tcgetattr(fd, &mut saved) } == 0;
