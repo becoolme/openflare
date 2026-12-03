@@ -3983,34 +3983,56 @@ fn ensure_missing_dir_can_stay_in_project(
     Ok(target)
 }
 
-fn leading_migration_number(segment: &str) -> Option<f64> {
-    let mut chars = segment.trim_start().chars().peekable();
-    let mut sign = 1.0;
-    if matches!(chars.peek(), Some('+') | Some('-')) {
-        if chars.next() == Some('-') {
-            sign = -1.0;
-        }
+/// Leading run of ASCII digits as an arbitrary-precision unsigned magnitude:
+/// leading zeros are stripped and the remaining digit string is compared by
+/// (length, lexicographic), which is exact at any width — unlike a float or a
+/// fixed-width integer parse, neither of which survives absurdly long numeric
+/// prefixes. The sign prefix is honoured separately so "-2" sorts before "1".
+fn leading_migration_number(segment: &str) -> Option<(bool, &str)> {
+    let trimmed = segment.trim_start();
+    let (negative, rest) = if let Some(after) = trimmed.strip_prefix('-') {
+        (true, after)
+    } else if let Some(after) = trimmed.strip_prefix('+') {
+        (false, after)
+    } else {
+        (false, trimmed)
+    };
+    let digit_len = rest.bytes().take_while(|b| b.is_ascii_digit()).count();
+    if digit_len == 0 {
+        return None;
     }
-    let mut digits = 0usize;
-    let mut value = 0.0;
-    for ch in chars {
-        if !ch.is_ascii_digit() {
-            break;
-        }
-        digits += 1;
-        value = value * 10.0 + f64::from(ch as u8 - b'0');
-    }
-    (digits > 0).then_some(sign * value)
+    let digits = &rest[..digit_len];
+    let magnitude = digits.trim_start_matches('0');
+    Some((negative, if magnitude.is_empty() { "0" } else { magnitude }))
+}
+
+fn compare_migration_numbers(a: &str, b: &str) -> std::cmp::Ordering {
+    // both magnitudes are zero-stripped digit strings: longer is larger,
+    // equal length compares lexicographically — exact at any width
+    a.len().cmp(&b.len()).then_with(|| a.cmp(b))
 }
 
 fn compare_migration_segments(a: &str, b: &str) -> std::cmp::Ordering {
     let a_num = leading_migration_number(a);
     let b_num = leading_migration_number(b);
     match (a_num, b_num) {
-        (Some(x), Some(y)) if x != y => return x.partial_cmp(&y).unwrap_or(std::cmp::Ordering::Equal),
+        (Some((a_neg, a_mag)), Some((b_neg, b_mag))) => {
+            if a_neg != b_neg {
+                return if a_neg {
+                    std::cmp::Ordering::Less
+                } else {
+                    std::cmp::Ordering::Greater
+                };
+            }
+            let mag = compare_migration_numbers(a_mag, b_mag);
+            let cmp = if a_neg { mag.reverse() } else { mag };
+            if cmp != std::cmp::Ordering::Equal {
+                return cmp;
+            }
+        }
         (Some(_), None) => return std::cmp::Ordering::Less,
         (None, Some(_)) => return std::cmp::Ordering::Greater,
-        _ => {}
+        (None, None) => {}
     }
     a.cmp(b)
 }
@@ -4033,16 +4055,23 @@ fn compare_migration_paths(a: &str, b: &str) -> std::cmp::Ordering {
 /// among files matching the configured pattern, plus one; unnumbered files do
 /// not participate and numbering starts at 1.
 pub fn next_d1_migration_number(files: &[D1MigrationFile]) -> u64 {
+    // magnitudes are zero-stripped digit strings: exact u64 parse up to twenty
+    // digits, saturating beyond — a migration number that wide is already an
+    // operator-error signal, and the +1 overflow guard below keeps the result
+    // deterministic rather than wrapping
     let highest = files
         .iter()
         .filter_map(|file| leading_migration_number(file.name.split('/').next().unwrap_or(&file.name)))
-        .fold(0.0, f64::max);
-    if !highest.is_finite() || highest < 1.0 {
+        .filter(|(negative, _)| !negative)
+        .map(|(_, magnitude)| magnitude.parse::<u64>().unwrap_or(u64::MAX))
+        .max()
+        .unwrap_or(0);
+    if highest < 1 {
         1
-    } else if highest >= u64::MAX as f64 {
+    } else if highest == u64::MAX {
         u64::MAX
     } else {
-        highest as u64 + 1
+        highest + 1
     }
 }
 
@@ -6792,6 +6821,68 @@ console.log("after the payload");
         let err = resolve_d1_migrations_config(dir.path(), &outside, "DB").unwrap_err();
         assert_eq!(err.code, "VRT_CONFIG_INVALID");
         assert!(err.message.contains("must start with 'migrations/'"), "{err:?}");
+    }
+
+    #[test]
+    fn d1_migration_ordering_is_numeric_exact_and_globstar_reaches_nested_layouts() {
+        // comparator units: equal numeric prefixes fall back to lexicographic,
+        // unpadded numbers order numerically, and magnitudes stay exact far
+        // beyond integer/float widths
+        assert_eq!(
+            compare_migration_paths("9_a.sql", "10_b.sql"),
+            std::cmp::Ordering::Less,
+            "unpadded numeric prefixes must order numerically, not lexicographically"
+        );
+        assert_eq!(
+            compare_migration_paths("0001_a.sql", "1_b.sql"),
+            std::cmp::Ordering::Less,
+            "numerically equal prefixes fall back to lexicographic ('0001' < '1')"
+        );
+        let wide_small = format!("{}9.sql", "9".repeat(40));
+        let wide_large = format!("1{}.sql", "0".repeat(41));
+        assert_eq!(
+            compare_migration_paths(&wide_small, &wide_large),
+            std::cmp::Ordering::Less,
+            "42-digit magnitudes must compare exactly, not via float or saturating int"
+        );
+        assert_eq!(
+            compare_migration_segments("-2_x.sql", "1_y.sql"),
+            std::cmp::Ordering::Less,
+            "negative numeric prefixes sort before positive ones"
+        );
+
+        // globstar discovery: ** crosses directory depth, plain * does not
+        let dir = tempfile::tempdir().unwrap();
+        let migrations = dir.path().join("migrations");
+        fs::create_dir_all(migrations.join("0001_init")).unwrap();
+        fs::create_dir_all(migrations.join("deep/nested/0002_second")).unwrap();
+        fs::write(migrations.join("0001_init/migration.sql"), "select 1;").unwrap();
+        fs::write(migrations.join("deep/nested/0002_second/migration.sql"), "select 2;").unwrap();
+        fs::write(migrations.join("0_flat.sql"), "select 0;").unwrap();
+
+        let cfg_json = serde_json::json!({
+            "d1_databases": [{
+                "binding": "DB",
+                "database_name": "db",
+                "migrations_dir": "migrations",
+                "migrations_pattern": "migrations/**/migration.sql"
+            }]
+        });
+        let cfg = resolve_d1_migrations_config(dir.path(), &cfg_json, "db").unwrap();
+        let mut names: Vec<String> = discover_d1_migration_files(&cfg)
+            .unwrap()
+            .into_iter()
+            .map(|file| file.name)
+            .collect();
+        names.sort();
+        assert_eq!(
+            names,
+            vec![
+                "0001_init/migration.sql".to_string(),
+                "deep/nested/0002_second/migration.sql".to_string()
+            ],
+            "globstar must reach arbitrary depth while the flat file stays unmatched"
+        );
     }
 
     #[test]
