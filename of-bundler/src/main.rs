@@ -13,7 +13,11 @@ use rolldown::{
     Bundler, BundlerOptions, BundlerTransformOptions, ChunkFilenamesOutputOption, InputItem,
     IsExternal, OutputFormat, Platform, RawMinifyOptions, ResolveOptions, TypeScriptOptions,
 };
-use rolldown_common::Output;
+use rolldown::plugin::{
+    HookLoadArgs, HookLoadOutput, HookLoadReturn, HookResolveIdArgs, HookResolveIdOutput,
+    HookResolveIdReturn, HookUsage, Plugin, PluginContext, SharedLoadPluginContext,
+};
+use rolldown_common::{ImportKind, ModuleType, Output, ResolvedExternal};
 
 #[path = "../../vrt-local/src/bundle_spec.rs"]
 mod spec;
@@ -21,6 +25,18 @@ mod spec;
 mod glob;
 
 use spec::{BundleSpec, BundledSpec, BundleOutcome};
+
+/// Rolldown resolves `input` like an import specifier, so a project-
+/// relative entry under a dot-dir (`.output/server/index.mjs`,
+/// `.open-next/worker.js`) would read as a bare package name. Anchor
+/// relative entries with `./`.
+fn entry_import(entry: &str) -> String {
+    if Path::new(entry).is_absolute() || entry.starts_with("./") || entry.starts_with("../") {
+        entry.to_string()
+    } else {
+        format!("./{entry}")
+    }
+}
 
 fn main() {
     let mut input = String::new();
@@ -85,6 +101,85 @@ impl ExtTracker {
     }
 }
 
+/// Id prefix of the virtual CJS facade a `require(<builtin>)` resolves
+/// to. `\0` keeps it out of the file graph (no `dependencies` entry).
+const BUILTIN_REQUIRE_PREFIX: &str = "\0of-node-builtin-require:";
+
+/// `node:x` / `cloudflare:x` / (with `nodejs_compat`) bare Node
+/// built-in — a runtime-provided module, never a file.
+fn is_runtime_builtin(spec: &str, nodejs: bool) -> bool {
+    spec.starts_with("node:")
+        || spec.starts_with("cloudflare:")
+        || (nodejs
+            && nodejs_built_in_modules::BUILTINS
+                .contains(&spec.split('/').next().unwrap_or(spec)))
+}
+
+/// Runtime built-ins, wrangler `nodejs-compat` plugin semantics:
+/// `import`/`import()` stay external under their written specifier;
+/// a CJS `require(<builtin>)` resolves to a virtual CJS module that
+/// static-imports `node:<builtin>` and assigns it to `module.exports`.
+/// Without this, rolldown's ESM output routes the call through its
+/// `__require` shim, which throws in workerd ("Calling `require` for
+/// \"fs\" in an environment that doesn't expose the `require`
+/// function") — every CJS dependency touching a Node built-in breaks.
+#[derive(Debug)]
+struct RuntimeBuiltins {
+    nodejs: bool,
+}
+
+impl Plugin for RuntimeBuiltins {
+    fn name(&self) -> std::borrow::Cow<'static, str> {
+        "of:runtime-builtins".into()
+    }
+
+    fn register_hook_usage(&self) -> HookUsage {
+        HookUsage::ResolveId | HookUsage::Load
+    }
+
+    async fn resolve_id(
+        &self,
+        _ctx: &PluginContext,
+        args: &HookResolveIdArgs<'_>,
+    ) -> HookResolveIdReturn {
+        let spec = args.specifier;
+        if !is_runtime_builtin(spec, self.nodejs) {
+            return Ok(None);
+        }
+        if matches!(args.kind, ImportKind::Require) && !spec.starts_with("cloudflare:") {
+            let name = spec.strip_prefix("node:").unwrap_or(spec);
+            return Ok(Some(HookResolveIdOutput::from_id(format!(
+                "{BUILTIN_REQUIRE_PREFIX}{name}"
+            ))));
+        }
+        Ok(Some(HookResolveIdOutput {
+            id: spec.into(),
+            external: Some(ResolvedExternal::Bool(true)),
+            normalize_external_id: Some(false),
+            ..Default::default()
+        }))
+    }
+
+    async fn load(&self, _ctx: SharedLoadPluginContext, args: &HookLoadArgs<'_>) -> HookLoadReturn {
+        let Some(name) = args.id.strip_prefix(BUILTIN_REQUIRE_PREFIX) else {
+            return Ok(None);
+        };
+        // `name` passed `is_runtime_builtin`, so it is a plain module
+        // path; JSON-quote it anyway so it can never break out of the
+        // string literal. `default ?? namespace` covers a built-in
+        // without a default export.
+        let lit = serde_json::to_string(&format!("node:{name}"))?;
+        Ok(Some(HookLoadOutput {
+            code: format!(
+                "import * as ns from {lit};\nmodule.exports = ns.default ?? ns;\n"
+            )
+            .into(),
+            module_type: Some(ModuleType::Js),
+            ..Default::default()
+        }))
+    }
+}
+
 async fn run(spec: &BundleSpec) -> Result<BundledSpec, String> {
     let root = PathBuf::from(&spec.root);
     let root_c = root.canonicalize().unwrap_or(root);
@@ -110,14 +205,10 @@ async fn run(spec: &BundleSpec) -> Result<BundledSpec, String> {
         let rule = rule.clone();
         let root_cb = root_cb.clone();
         Box::pin(async move {
-            if spec.starts_with("node:") || spec.starts_with("cloudflare:") {
-                return Ok(true);
-            }
-            if nodejs
-                && nodejs_built_in_modules::BUILTINS
-                    .contains(&spec.split('/').next().unwrap_or(&spec))
-            {
-                return Ok(true);
+            // Runtime built-ins are decided by `RuntimeBuiltins`,
+            // which sees the import kind (this hook does not).
+            if is_runtime_builtin(&spec, nodejs) {
+                return Ok(false);
             }
             // Rule-typed file? Resolve the specifier to a project-rel
             // path, then let the caller's rule table decide.
@@ -186,7 +277,7 @@ async fn run(spec: &BundleSpec) -> Result<BundledSpec, String> {
     let opts_rolldown = BundlerOptions {
         input: Some(vec![InputItem {
             name: None,
-            import: entry.to_string(),
+            import: entry_import(entry),
         }]),
         cwd: Some(root_c.clone()),
         external: Some(external),
@@ -265,7 +356,11 @@ async fn run(spec: &BundleSpec) -> Result<BundledSpec, String> {
         }),
         ..Default::default()
     };
-    let mut bundler = Bundler::new(opts_rolldown).map_err(|e| format!("bundle init: {e}"))?;
+    let mut bundler = Bundler::with_plugins(
+        opts_rolldown,
+        vec![RuntimeBuiltins::new_shared(RuntimeBuiltins { nodejs })],
+    )
+    .map_err(|e| format!("bundle init: {e}"))?;
     let out = bundler
         .generate()
         .await
@@ -534,5 +629,83 @@ mod tests {
         );
         assert!(b.main_source.contains("/project/src/index.js"));
         assert!(b.externals.is_empty());
+    }
+
+    #[test]
+    fn entry_under_dot_dir_resolves_as_relative() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::create_dir_all(dir.path().join(".output/server/chunks")).unwrap();
+        fs::write(
+            dir.path().join(".output/server/chunks/a.mjs"),
+            "export const a = 'dot-chunk';\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.path().join(".output/server/index.mjs"),
+            "import { a } from './chunks/a.mjs';\nexport default { fetch() { return new Response(a) } };\n",
+        )
+        .unwrap();
+        let out = run_spec(dir.path(), ".output/server/index.mjs", ".output/server", &[]);
+        assert!(out.main_source.contains("dot-chunk"), "{}", out.main_source);
+    }
+
+    #[test]
+    fn cjs_require_of_builtins_becomes_static_import() {
+        // A CJS dependency calling `require(<builtin>)` (OpenNext's
+        // server handler, most Node-era npm packages) must not go
+        // through rolldown's throwing `__require` shim.
+        let dir = tempfile::tempdir().unwrap();
+        fs::create_dir_all(dir.path().join("node_modules/legacy")).unwrap();
+        fs::write(
+            dir.path().join("node_modules/legacy/package.json"),
+            r#"{"name":"legacy","main":"index.js"}"#,
+        )
+        .unwrap();
+        fs::write(
+            dir.path().join("node_modules/legacy/index.js"),
+            "const fs = require('fs');\nconst { createHash } = require('node:crypto');\nconst EventEmitter = require('events');\nmodule.exports = () => typeof fs.readFileSync + createHash('sha256').update('x').digest('hex') + typeof new EventEmitter().on;\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.path().join("index.js"),
+            "import legacy from 'legacy';\nimport path from 'node:path';\nexport default { async fetch() { const os = await import('os'); return new Response(legacy() + path.sep + typeof os) } };",
+        )
+        .unwrap();
+        let b = run_spec_with(
+            dir.path(),
+            "index.js",
+            "",
+            &[],
+            BundleOptsSpec {
+                nodejs_compat: true,
+                ..Default::default()
+            },
+        );
+        let src = &b.main_source;
+        assert!(!src.contains("__require"), "{src}");
+        assert!(!src.contains("require("), "{src}");
+        for m in ["\"node:fs\"", "\"node:crypto\"", "\"node:events\"", "\"node:path\""] {
+            assert!(src.contains(m), "missing {m}: {src}");
+        }
+        // `import()` of a bare built-in keeps its written specifier.
+        assert!(src.contains("import(\"os\")"), "{src}");
+        assert!(b.externals.is_empty(), "{:?}", b.externals);
+        assert!(b.dependencies.iter().all(|d| !d.contains("of-node-builtin")));
+    }
+
+    #[test]
+    fn require_of_node_prefixed_builtin_without_nodejs_compat() {
+        // `node:` specifiers are runtime modules regardless of the flag
+        // (workerd ships a subset unflagged) — `require` must not throw.
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("dep.cjs"), "module.exports = require('node:buffer').Buffer;\n").unwrap();
+        fs::write(
+            dir.path().join("index.js"),
+            "import B from './dep.cjs';\nexport default { fetch() { return new Response(String(typeof B)) } };",
+        )
+        .unwrap();
+        let b = run_spec(dir.path(), "index.js", "", &[]);
+        assert!(!b.main_source.contains("__require"), "{}", b.main_source);
+        assert!(b.main_source.contains("\"node:buffer\""), "{}", b.main_source);
     }
 }

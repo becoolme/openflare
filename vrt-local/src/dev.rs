@@ -308,7 +308,17 @@ async fn run_loop(
     env_name: Option<String>,
     _log_guard: Option<LogTailGuard>,
 ) -> Result<(), LocalError> {
-    let mut sig = watch_signature(&worker_dir);
+    // Dot-dir subtrees `main` lives in (`.output/`, `.open-next/`) are
+    // watched too, so a framework rebuild redeploys. Re-derived only
+    // when the signature moves (a config edit is itself a trigger) —
+    // a `cloudflare.config.ts` load is too heavy for every poll.
+    let dot_roots_of = |dir: &Path| {
+        crate::project_cfg::load_worker_meta_for_env(dir, env_name.as_deref())
+            .map(|(m, _)| crate::worker_pkg::dot_roots(&m))
+            .unwrap_or_default()
+    };
+    let mut dot_roots = dot_roots_of(&worker_dir);
+    let mut sig = watch_signature(&worker_dir, &dot_roots);
     let mut changed_at: Option<Instant> = None;
     let mut stopped = false;
     loop {
@@ -327,9 +337,15 @@ async fn run_loop(
                 // stopping its children — just wait for it above.
             }
             _ = &mut tick, if !no_watch && !stopped => {
-                let next = watch_signature(&worker_dir);
+                let next = watch_signature(&worker_dir, &dot_roots);
                 if next != sig {
-                    sig = next;
+                    let roots = dot_roots_of(&worker_dir);
+                    sig = if roots != dot_roots {
+                        dot_roots = roots;
+                        watch_signature(&worker_dir, &dot_roots)
+                    } else {
+                        next
+                    };
                     changed_at = Some(Instant::now());
                     continue;
                 }
@@ -1001,8 +1017,9 @@ async fn http_status(addr: &str, path: &str) -> Option<u16> {
 /// Recursive mtime/len signature over the worker dir — the same
 /// exclusions as the module scan (`node_modules`, dotfiles except
 /// `.dev.vars`, config basenames count as triggers) plus `.vrt/`
-/// itself (the dev root must never trigger redeploys).
-fn watch_signature(dir: &Path) -> BTreeMap<String, (u128, u64)> {
+/// itself (the dev root must never trigger redeploys). Dot-dirs at or
+/// under a `worker_pkg::dot_roots` root are walked, like the scan.
+fn watch_signature(dir: &Path, dot_roots: &[String]) -> BTreeMap<String, (u128, u64)> {
     let mut out = BTreeMap::new();
     let mut stack = vec![dir.to_path_buf()];
     while let Some(d) = stack.pop() {
@@ -1015,12 +1032,21 @@ fn watch_signature(dir: &Path) -> BTreeMap<String, (u128, u64)> {
             if name == ".vrt" || name == "node_modules" {
                 continue;
             }
-            if name.starts_with('.') && name != ".dev.vars" {
-                continue;
-            }
             let Ok(meta) = std::fs::symlink_metadata(&path) else {
                 continue;
             };
+            if name.starts_with('.') && name != ".dev.vars" {
+                let rel = path
+                    .strip_prefix(dir)
+                    .map(|p| p.to_string_lossy().replace('\\', "/"))
+                    .unwrap_or_default();
+                let in_root = dot_roots.iter().any(|r| {
+                    rel == *r || rel.strip_prefix(r.as_str()).is_some_and(|x| x.starts_with('/'))
+                });
+                if !(meta.is_dir() && name != ".git" && in_root) {
+                    continue;
+                }
+            }
             if meta.file_type().is_symlink() {
                 continue;
             }
@@ -1128,15 +1154,34 @@ mod tests {
         std::fs::create_dir_all(dir.join("node_modules/x")).unwrap();
         std::fs::write(dir.join("node_modules/x/y.js"), "2").unwrap();
         std::fs::write(dir.join(".hidden"), "3").unwrap();
-        let sig = watch_signature(&dir);
+        let sig = watch_signature(&dir, &[]);
         assert!(sig.contains_key("a.js"));
         assert!(sig.contains_key(".dev.vars"));
         assert!(!sig.keys().any(|k| k.starts_with(".vrt")));
         assert!(!sig.keys().any(|k| k.starts_with("node_modules")));
         assert!(!sig.contains_key(".hidden"));
         std::fs::write(dir.join("a.js"), "changed-content").unwrap();
-        let sig2 = watch_signature(&dir);
+        let sig2 = watch_signature(&dir, &[]);
         assert_ne!(sig, sig2, "content change must flip the signature");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn watch_signature_walks_main_dot_root_only() {
+        let dir = tmpdir();
+        std::fs::create_dir_all(dir.join(".open-next/.build")).unwrap();
+        std::fs::write(dir.join(".open-next/worker.js"), "1").unwrap();
+        std::fs::write(dir.join(".open-next/.build/do.js"), "2").unwrap();
+        std::fs::write(dir.join(".open-next/.env"), "3").unwrap();
+        std::fs::create_dir_all(dir.join(".next")).unwrap();
+        std::fs::write(dir.join(".next/x.js"), "4").unwrap();
+        let roots = vec![".open-next".to_string()];
+        let sig = watch_signature(&dir, &roots);
+        assert!(sig.contains_key(".open-next/worker.js"));
+        assert!(sig.contains_key(".open-next/.build/do.js"));
+        assert!(!sig.contains_key(".open-next/.env"));
+        assert!(!sig.keys().any(|k| k.starts_with(".next")));
+        assert!(watch_signature(&dir, &[]).is_empty());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
