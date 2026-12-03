@@ -1897,6 +1897,21 @@ async fn browser_login(args: &[String], plane_url: &str) -> Result<String, Strin
     Ok(token)
 }
 
+/// Reachability probe for the plane before a browser login starts.
+async fn plane_preflight(plane_url: &str) -> Result<(), String> {
+    let http = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(10))
+        .build()
+        .map_err(|e| e.to_string())?;
+    http.get(format!("{plane_url}/healthz"))
+        .send()
+        .await
+        .map_err(|e| format!("cannot reach plane at {plane_url}: {e} (check --url)"))?
+        .error_for_status()
+        .map_err(|e| format!("plane at {plane_url} is not healthy: {e} (check --url)"))?;
+    Ok(())
+}
+
 async fn cmd_login(args: &[String]) -> Result<(), String> {
     if !positional(args).is_empty() {
         return Err("of login takes no positional arguments".into());
@@ -1908,7 +1923,11 @@ async fn cmd_login(args: &[String]) -> Result<(), String> {
         .or_else(|| std::env::var("OF_PLANE_URL").ok())
         .unwrap_or_else(|| "http://127.0.0.1:8787".to_string());
     let url = vrt_local::plane::validate_plane_url(&raw_url)?;
-    let token = if args.iter().any(|a| a == "--browser") {
+    let browser = args.iter().any(|a| a == "--browser");
+    let token = if browser {
+        // Fail fast on a wrong --url before the user approves anything;
+        // approval mints a 90-day key that would otherwise be wasted.
+        plane_preflight(&url).await?;
         browser_login(args, &url).await?
     } else {
         read_plane_token(args)?
@@ -1931,10 +1950,25 @@ async fn cmd_login(args: &[String]) -> Result<(), String> {
     } else if cell_ids.len() == 1 {
         cell_ids[0].clone()
     } else {
-        return Err(format!(
+        let msg = format!(
             "target plane has {} cells; pass --cell <id>",
             cell_ids.len()
-        ));
+        );
+        if browser {
+            // The browser flow already minted a key. Keep it: save the
+            // profile without a cell so the approval is not thrown away.
+            let path = plane_config_path()?;
+            let _lock = vrt_local::plane::lock_config(&path)?;
+            let mut cfg = load_plane_config()?;
+            vrt_local::plane::upsert_profile(&mut cfg, profile_name, profile.clone())?;
+            cfg.current_profile = Some(profile_name.to_string());
+            vrt_local::plane::save_config(&path, &cfg)?;
+            return Err(format!(
+                "{msg}. Signed in and saved profile '{profile_name}' without a cell; \
+                 create a cell on the plane, then run `of login --browser --cell <id>` again"
+            ));
+        }
+        return Err(msg);
     };
     profile.cell_id = Some(cell.clone());
 
