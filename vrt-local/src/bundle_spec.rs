@@ -38,6 +38,14 @@ pub struct BundleOptsSpec {
     pub jsx_fragment: Option<String>,
     #[serde(default)]
     pub nodejs_compat: bool,
+    /// Worker `compatibility_date` / `compatibility_flags`. With Node.js
+    /// compat (v2), built-ins workerd lacks at this date are aliased to
+    /// the bundler's vendored unenv polyfills, as wrangler does. Empty
+    /// date = no polyfills (older callers).
+    #[serde(default)]
+    pub compatibility_date: String,
+    #[serde(default)]
+    pub compatibility_flags: Vec<String>,
     /// Specifier rewrites applied before resolution: exact key when it
     /// ends in `$`, otherwise a prefix match (rolldown/oxc
     /// `resolve.alias` semantics). Values are absolute file paths — the

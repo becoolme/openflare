@@ -1346,6 +1346,8 @@ fn gather_bundled(
                 .compatibility_flags
                 .iter()
                 .any(|f| f == "nodejs_compat"),
+            compatibility_date: meta.compatibility_date.clone(),
+            compatibility_flags: meta.compatibility_flags.clone(),
             alias: BTreeMap::new(),
         },
     )?;

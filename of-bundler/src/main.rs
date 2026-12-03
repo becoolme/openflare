@@ -15,7 +15,8 @@ use rolldown::{
 };
 use rolldown::plugin::{
     HookLoadArgs, HookLoadOutput, HookLoadReturn, HookResolveIdArgs, HookResolveIdOutput,
-    HookResolveIdReturn, HookUsage, Plugin, PluginContext, SharedLoadPluginContext,
+    HookResolveIdReturn, HookTransformArgs, HookTransformOutput, HookTransformReturn, HookUsage,
+    Plugin, PluginContext, SharedLoadPluginContext, SharedTransformPluginContext,
 };
 use rolldown_common::{ImportKind, ModuleType, Output, ResolvedExternal};
 
@@ -23,6 +24,7 @@ use rolldown_common::{ImportKind, ModuleType, Output, ResolvedExternal};
 mod spec;
 #[path = "../../vrt-local/src/glob.rs"]
 mod glob;
+mod unenv;
 
 use spec::{BundleSpec, BundledSpec, BundleOutcome};
 
@@ -104,6 +106,12 @@ impl ExtTracker {
 /// Id prefix of the virtual CJS facade a `require(<builtin>)` resolves
 /// to. `\0` keeps it out of the file graph (no `dependencies` entry).
 const BUILTIN_REQUIRE_PREFIX: &str = "\0of-node-builtin-require:";
+/// Virtual module the entry imports first: unenv global injects
+/// (`process`, `console`) and side-effect polyfills (`performance`).
+const UNENV_PRELUDE_ID: &str = "\0of-unenv-prelude";
+/// Id prefix of the CJS facade a `require()` of an unenv `npm/`/`mock/`
+/// module resolves to (wrangler `handleUnenvAliasedPackages`).
+const UNENV_CJS_PREFIX: &str = "\0of-unenv-cjs:";
 
 /// `node:x` / `cloudflare:x` / (with `nodejs_compat`) bare Node
 /// built-in — a runtime-provided module, never a file.
@@ -123,10 +131,53 @@ fn is_runtime_builtin(spec: &str, nodejs: bool) -> bool {
 /// `__require` shim, which throws in workerd ("Calling `require` for
 /// \"fs\" in an environment that doesn't expose the `require`
 /// function") — every CJS dependency touching a Node built-in breaks.
+///
+/// With nodejs_compat v2 and a compat date, `unenv` additionally routes
+/// built-ins workerd lacks at that date to vendored polyfills.
 #[derive(Debug)]
 struct RuntimeBuiltins {
     nodejs: bool,
+    unenv: Option<UnenvCtx>,
 }
+
+#[derive(Debug)]
+struct UnenvCtx {
+    env: unenv::UnenvEnv,
+    /// Materialized vendor dir (holds `node_modules/unenv`, ...).
+    root: PathBuf,
+    /// Canonical entry file — receives the prelude import.
+    entry: PathBuf,
+}
+
+impl UnenvCtx {
+    fn needs_prelude(&self) -> bool {
+        !self.env.inject.is_empty() || !self.env.polyfill.is_empty()
+    }
+
+    fn file(&self, module: &str) -> anyhow::Result<PathBuf> {
+        unenv::module_file(&self.root, module)
+            .ok_or_else(|| anyhow::anyhow!("unenv: no vendored module {module}"))
+    }
+
+    fn prelude(&self) -> anyhow::Result<String> {
+        let mut code = String::new();
+        for p in &self.env.polyfill {
+            let lit = serde_json::to_string(&self.file(p)?.to_string_lossy())?;
+            code.push_str(&format!("import {lit};\n"));
+        }
+        for (i, inj) in self.env.inject.iter().enumerate() {
+            let lit = serde_json::to_string(&self.file(&inj.module)?.to_string_lossy())?;
+            let export = inj.export.as_deref().unwrap_or("default");
+            let export = serde_json::to_string(export)?;
+            let global = serde_json::to_string(&inj.global)?;
+            code.push_str(&format!(
+                "import {{ {export} as __of_inject{i} }} from {lit};\nglobalThis[{global}] = __of_inject{i};\n"
+            ));
+        }
+        Ok(code)
+    }
+}
+
 
 impl Plugin for RuntimeBuiltins {
     fn name(&self) -> std::borrow::Cow<'static, str> {
@@ -134,7 +185,7 @@ impl Plugin for RuntimeBuiltins {
     }
 
     fn register_hook_usage(&self) -> HookUsage {
-        HookUsage::ResolveId | HookUsage::Load
+        HookUsage::ResolveId | HookUsage::Load | HookUsage::Transform
     }
 
     async fn resolve_id(
@@ -143,6 +194,27 @@ impl Plugin for RuntimeBuiltins {
         args: &HookResolveIdArgs<'_>,
     ) -> HookResolveIdReturn {
         let spec = args.specifier;
+        if let Some(u) = &self.unenv {
+            if spec == UNENV_PRELUDE_ID {
+                return Ok(Some(HookResolveIdOutput::from_id(spec)));
+            }
+            if let Some(unenv::Alias::Module(module)) = u.env.lookup(spec) {
+                let file = u.file(module)?;
+                // A `require()` of an ESM shim/mock needs its exports
+                // spread onto `module.exports` (wrangler's CJS wrapper).
+                if matches!(args.kind, ImportKind::Require)
+                    && (module.starts_with("unenv/npm/") || module.starts_with("unenv/mock/"))
+                {
+                    return Ok(Some(HookResolveIdOutput::from_id(format!(
+                        "{UNENV_CJS_PREFIX}{}",
+                        file.to_string_lossy()
+                    ))));
+                }
+                return Ok(Some(HookResolveIdOutput::from_id(
+                    file.to_string_lossy().into_owned(),
+                )));
+            }
+        }
         if !is_runtime_builtin(spec, self.nodejs) {
             return Ok(None);
         }
@@ -161,6 +233,25 @@ impl Plugin for RuntimeBuiltins {
     }
 
     async fn load(&self, _ctx: SharedLoadPluginContext, args: &HookLoadArgs<'_>) -> HookLoadReturn {
+        if let Some(u) = &self.unenv {
+            let code = if args.id == UNENV_PRELUDE_ID {
+                Some(u.prelude()?)
+            } else if let Some(file) = args.id.strip_prefix(UNENV_CJS_PREFIX) {
+                let lit = serde_json::to_string(file)?;
+                Some(format!(
+                    "import * as esm from {lit};\nmodule.exports = Object.entries(esm).filter(([k]) => k !== \"default\").reduce((cjs, [k, value]) => Object.defineProperty(cjs, k, {{ value, enumerable: true }}), \"default\" in esm ? esm.default : {{}});\n"
+                ))
+            } else {
+                None
+            };
+            if let Some(code) = code {
+                return Ok(Some(HookLoadOutput {
+                    code: code.into(),
+                    module_type: Some(ModuleType::Js),
+                    ..Default::default()
+                }));
+            }
+        }
         let Some(name) = args.id.strip_prefix(BUILTIN_REQUIRE_PREFIX) else {
             return Ok(None);
         };
@@ -178,6 +269,26 @@ impl Plugin for RuntimeBuiltins {
             ..Default::default()
         }))
     }
+
+    /// Prepend the unenv prelude to the entry so injected globals exist
+    /// before any user module evaluates (esbuild `inject` in wrangler).
+    async fn transform(
+        &self,
+        _ctx: SharedTransformPluginContext,
+        args: &HookTransformArgs<'_>,
+    ) -> HookTransformReturn {
+        let Some(u) = &self.unenv else {
+            return Ok(None);
+        };
+        if !u.needs_prelude() || Path::new(args.id) != u.entry {
+            return Ok(None);
+        }
+        let lit = serde_json::to_string(UNENV_PRELUDE_ID)?;
+        Ok(Some(HookTransformOutput {
+            code: Some(format!("import {lit};\n{}", args.code)),
+            ..Default::default()
+        }))
+    }
 }
 
 async fn run(spec: &BundleSpec) -> Result<BundledSpec, String> {
@@ -190,7 +301,23 @@ async fn run(spec: &BundleSpec) -> Result<BundledSpec, String> {
     let rule_prefix = spec.rule_prefix.clone();
     let rule_globs: Arc<Vec<String>> = Arc::new(spec.rule_globs.clone());
     let globs = rule_globs.clone();
-    let nodejs = spec.opts.nodejs_compat;
+    let date = spec.opts.compatibility_date.as_str();
+    let flags = &spec.opts.compatibility_flags;
+    let (nodejs_by_date, nodejs_v2) = unenv::nodejs_compat(date, flags);
+    let nodejs = spec.opts.nodejs_compat || nodejs_by_date;
+    // Polyfills need a compat date to pick from; callers without one
+    // keep the plain externalize-every-built-in behavior.
+    let unenv_ctx = if nodejs_v2 && !date.is_empty() {
+        let entry_abs = root_c.join(spec.entry.as_str());
+        Some(UnenvCtx {
+            env: unenv::cloudflare_env(date, flags),
+            root: unenv::vendor_root()?,
+            entry: entry_abs.canonicalize().unwrap_or(entry_abs),
+        })
+    } else {
+        None
+    };
+    let vendor_dir = unenv_ctx.as_ref().map(|u| u.root.clone());
     let root_cb = root_c.clone();
     let is_rule = move |rel: &str| -> bool {
         rel.strip_prefix(&rule_prefix).is_some_and(|eval| {
@@ -358,7 +485,10 @@ async fn run(spec: &BundleSpec) -> Result<BundledSpec, String> {
     };
     let mut bundler = Bundler::with_plugins(
         opts_rolldown,
-        vec![RuntimeBuiltins::new_shared(RuntimeBuiltins { nodejs })],
+        vec![RuntimeBuiltins::new_shared(RuntimeBuiltins {
+            nodejs,
+            unenv: unenv_ctx,
+        })],
     )
     .map_err(|e| format!("bundle init: {e}"))?;
     let out = bundler
@@ -387,6 +517,10 @@ async fn run(spec: &BundleSpec) -> Result<BundledSpec, String> {
             // Virtual modules (`\0...`) and builtins are not files the
             // caller can watch or reload.
             if raw.starts_with('\0') || !Path::new(raw).is_absolute() {
+                continue;
+            }
+            // Vendored polyfills are part of `of`, not the project.
+            if vendor_dir.as_ref().is_some_and(|v| Path::new(raw).starts_with(v)) {
                 continue;
             }
             dependencies.insert(raw.to_string());
@@ -707,5 +841,71 @@ mod tests {
         let b = run_spec(dir.path(), "index.js", "", &[]);
         assert!(!b.main_source.contains("__require"), "{}", b.main_source);
         assert!(b.main_source.contains("\"node:buffer\""), "{}", b.main_source);
+    }
+
+    fn unenv_fixture() -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        fs::create_dir_all(dir.path().join("node_modules/legacy")).unwrap();
+        fs::write(
+            dir.path().join("node_modules/legacy/package.json"),
+            r#"{"name":"legacy","main":"index.js"}"#,
+        )
+        .unwrap();
+        fs::write(
+            dir.path().join("node_modules/legacy/index.js"),
+            "const inspector = require('inspector');\nconst fetch = require('node-fetch');\nmodule.exports = () => typeof inspector.url + typeof fetch;\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.path().join("index.js"),
+            "import legacy from 'legacy';\nimport { readFileSync } from 'node:fs';\nimport { createHash } from 'crypto';\nexport default { fetch() { return new Response(legacy() + typeof readFileSync + typeof createHash + process.version) } };",
+        )
+        .unwrap();
+        dir
+    }
+
+    fn unenv_opts(date: &str) -> BundleOptsSpec {
+        BundleOptsSpec {
+            nodejs_compat: true,
+            compatibility_date: date.into(),
+            compatibility_flags: vec!["nodejs_compat".into()],
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn unenv_polyfills_builtins_missing_at_compat_date() {
+        let dir = unenv_fixture();
+        let b = run_spec_with(dir.path(), "index.js", "", &[], unenv_opts("2025-09-01"));
+        let src = &b.main_source;
+        // fs / inspector are not in workerd before 2025-09-15 /
+        // 2026-01-29: bundled from unenv, never imported.
+        for m in ["\"node:fs\"", "\"fs\"", "\"inspector\"", "\"node:inspector\"", "node-fetch"] {
+            assert!(!src.contains(&format!("from {m}")), "{m} imported: {src}");
+        }
+        assert!(!src.contains("__require"), "{src}");
+        // crypto is native: still external.
+        assert!(src.contains("from \"crypto\""), "{src}");
+        // Injected globals run before user code.
+        assert!(src.contains("globalThis[\"process\"]"), "{src}");
+        assert!(src.contains("globalThis[\"console\"]"), "{src}");
+        assert!(b.externals.is_empty(), "{:?}", b.externals);
+        assert!(
+            b.dependencies.iter().all(|d| !d.contains("of-unenv-")),
+            "{:?}",
+            b.dependencies
+        );
+    }
+
+    #[test]
+    fn unenv_keeps_native_builtins_external_at_recent_date() {
+        let dir = unenv_fixture();
+        let b = run_spec_with(dir.path(), "index.js", "", &[], unenv_opts("2026-11-01"));
+        let src = &b.main_source;
+        assert!(src.contains("from \"node:fs\""), "{src}");
+        assert!(src.contains("\"node:inspector\""), "{src}");
+        assert!(!src.contains("globalThis[\"process\"]"), "{src}");
+        // npm shims apply regardless of date (wrangler parity).
+        assert!(!src.contains("from \"node-fetch\""), "{src}");
     }
 }

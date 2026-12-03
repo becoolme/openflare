@@ -40,6 +40,10 @@ pub struct BundleOpts {
     /// `nodejs_compat` flag — bare Node builtins (`path`, `fs`, …)
     /// stay external for workerd's compat layer.
     pub nodejs_compat: bool,
+    /// Worker compat date/flags — select which Node built-ins get
+    /// unenv polyfills (see `BundleOptsSpec::compatibility_date`).
+    pub compatibility_date: String,
+    pub compatibility_flags: Vec<String>,
     /// Specifier rewrites applied before resolution (`key$` = exact,
     /// otherwise prefix; values are absolute files). Deploy paths leave
     /// this empty — it exists for out-of-band tooling such as the
@@ -166,6 +170,8 @@ pub fn bundle_sync(
             jsx_factory: opts.jsx_factory,
             jsx_fragment: opts.jsx_fragment,
             nodejs_compat: opts.nodejs_compat,
+            compatibility_date: opts.compatibility_date,
+            compatibility_flags: opts.compatibility_flags,
             alias: opts.alias,
         },
     };
