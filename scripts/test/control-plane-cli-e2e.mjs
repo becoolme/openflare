@@ -1029,6 +1029,10 @@ try {
   mkdirSync(join(tmp, 'd1proj', 'migrations', '10_nested'), { recursive: true })
   writeFileSync(join(tmp, 'd1proj', 'migrations', '9_nested', 'migration.sql'), 'create table nested_nine (id integer)')
   writeFileSync(join(tmp, 'd1proj', 'migrations', '10_nested', 'migration.sql'), 'create table nested_ten (id integer)')
+  mkdirSync(join(tmp, 'd1proj', 'migrations', 'deep', '11_deepest'), { recursive: true })
+  mkdirSync(join(tmp, 'd1proj', 'migrations', 'deep', '12_later'), { recursive: true })
+  writeFileSync(join(tmp, 'd1proj', 'migrations', 'deep', '11_deepest', 'migration.sql'), 'create table deep_eleven (id integer)')
+  writeFileSync(join(tmp, 'd1proj', 'migrations', 'deep', '12_later', 'migration.sql'), 'create table deep_twelve (id integer)')
   // minimatch `dot: false`: wildcards never match dot segments, so neither
   // file is discovered in the flat (*.sql) or nested (*/migration.sql)
   // phase. The exact applied-name assertions below fail if either leaks in.
@@ -1442,13 +1446,19 @@ new_classes=["KvCounter"]
   const nestedReplay = JSON.parse(await run(['d1', 'migrations', 'apply', 'cli-db', '--profile', 'e2e'], '', join(tmp, 'd1proj')))
   assert.equal(nestedReplay.status, 'NOOP')
   assert.deepEqual(nestedReplay.alreadyApplied, ['9_nested/migration.sql', '10_nested/migration.sql'])
+  // globstar discovery: ** reaches layouts single-star cannot — the deep
+  // files apply in numeric order while the shallow ones replay by ledger name
+  writeFileSync(join(tmp, 'd1proj', 'wrangler.toml'), 'name="d1proj"\nmain="main.js"\ncompatibility_date="2024-09-25"\n\n[[d1_databases]]\nbinding="DB"\ndatabase_name="cli-db"\nmigrations_dir="migrations"\nmigrations_pattern="migrations/**/migration.sql"\n')
+  const globstarApplied = JSON.parse(await run(['d1', 'migrations', 'apply', 'cli-db', '--profile', 'e2e'], '', join(tmp, 'd1proj')))
+  assert.deepEqual(globstarApplied.applied, ['deep/11_deepest/migration.sql', 'deep/12_later/migration.sql'])
+  assert.deepEqual(globstarApplied.alreadyApplied, ['9_nested/migration.sql', '10_nested/migration.sql'])
   writeFileSync(join(tmp, 'd1proj', 'wrangler.toml'), 'name="d1proj"\nmain="main.js"\ncompatibility_date="2024-09-25"\n\n[[d1_databases]]\nbinding="DB"\ndatabase_name="cli-db"\nmigrations_dir="migrations"\nmigrations_pattern="other/**/*.sql"\n')
   assert.match(await runErr(['d1', 'migrations', 'apply', 'cli-db', '--profile', 'e2e'], '', join(tmp, 'd1proj')), /must start with 'migrations\/'/)
 
   const migrationList = JSON.parse(await run(['d1', 'migrations', 'list', 'cli-db', '--profile', 'e2e']))
-  assert.deepEqual(migrationList.migrations.map((x) => x.name), ['001_init', '002_json', '003_dir.sql', '10_nested/migration.sql', '9_nested/migration.sql'])
+  assert.deepEqual(migrationList.migrations.map((x) => x.name), ['001_init', '002_json', '003_dir.sql', '10_nested/migration.sql', '9_nested/migration.sql', 'deep/11_deepest/migration.sql', 'deep/12_later/migration.sql'])
   const migrationStatus = JSON.parse(await run(['d1', 'migrations', 'status', 'cli-db', '--profile', 'e2e']))
-  assert.deepEqual(migrationStatus.applied.map((x) => x.name), ['001_init', '002_json', '003_dir.sql', '10_nested/migration.sql', '9_nested/migration.sql'])
+  assert.deepEqual(migrationStatus.applied.map((x) => x.name), ['001_init', '002_json', '003_dir.sql', '10_nested/migration.sql', '9_nested/migration.sql', 'deep/11_deepest/migration.sql', 'deep/12_later/migration.sql'])
   assert.deepEqual(migrationStatus.pending, [])
   const generation = 'gen-0123456789abcdef-0123456789abcdef.sqlite'
   const promoted = JSON.parse(await run(['d1', 'promote', 'cli-db', '--expected-epoch', '1', '--expected-lsn', '41', '--generation', generation, '--writer-addr', 'http://127.0.0.1:8092', '--reason', 'e2e', '--profile', 'e2e']))
