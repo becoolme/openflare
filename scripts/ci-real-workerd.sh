@@ -31,7 +31,7 @@
 #   Tier 2 — `#[ignore = "requires VRT_WORKERD_BIN..."]`; run per-target
 #   with `-- --ignored`:
 #     vrt-host:  ae_smoke bindings_workerd do_w1r4_workerd do_wal_poc
-#                images_workerd isolation_gate_egress
+#                images_workerd isolation_gate_egress jsrpc_workerd
 #                isolation_gate_limits kv_r2_contract
 #                m13r2_swap_workerd m13r5_swap_unix_workerd
 #                m14_tcp_connect_workerd m16_ratelimit
@@ -131,6 +131,7 @@ TIER2=(
   do_wal_poc
   images_workerd
   isolation_gate_egress
+  jsrpc_workerd
   isolation_gate_limits
   kv_r2_contract
   m13r2_swap_workerd
