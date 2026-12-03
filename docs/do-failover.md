@@ -1,0 +1,188 @@
+# Durable Objects failover: staged design
+
+Status: design, stage 1 done. The placement lease, fencing, frozen migration
+and WAL replay it builds on are implemented, and takeover after lease expiry is
+now covered by tests and a drill (`vrt-host/tests/do_failover.rs`,
+`docs/do-failover-drill.md`). Stages 2 to 5 (detection, exclusion, automation)
+are not implemented.
+
+## Goal
+
+When a `vrt-host` Pod (or its node or disk) is lost, move its Durable Object
+classes to another Pod in the same cell automatically, without split-brain
+writes, losing at most the writes that had not yet been replicated to the
+object store.
+
+## Non-goals
+
+- Zero-RPO durability. Commits are acknowledged after the local SQLite commit;
+  replication to the object store stays asynchronous (`[doWal]`). A
+  synchronous-durability mode, opt-in per class, is a separate design.
+- Moving single objects. Placement stays per class (`uniqueKey`), following
+  the tenant's worker assignment.
+- Cross-cell failover. A lost cell is a control-plane decision (stage 5).
+- Putting the object store on the commit path, or a per-object ownership
+  record like upstream workerd's cluster mode. See "Why not upstream cluster
+  mode".
+
+## What already exists
+
+| Piece | Where | Role in failover |
+|---|---|---|
+| Rendezvous worker→Pod assignment | `cell-controller/src/assign.rs` | Picks the takeover Pod: removing a Pod moves only its workers, each to its next-highest choice |
+| Object-store CAS placement lease per class | `vrt-host/src/do_placement_store.rs` | `do/{uniqueKey}/placement` holds `{epoch, holder, expires_at_ms, snapshot}`; `acquire` takes `epoch+1` only after `expires + margin` |
+| Renew-or-die | `vrt-host/src/do_placement_store.rs`, supervisor | A holder that cannot renew kills its workerd at `expires - margin`: no lease, no writes |
+| Fence and frozen migration | `vrt-host/src/do_migration.rs` | Planned handoff: fence, wait writer dead, final snapshot, commit ref, target acquires `N+1` |
+| Per-class switch pipeline | `vrt-host/src/do_switch_pipeline.rs` | acquire → handoff → restore → claim → record, bounded concurrency |
+| Snapshots | `vrt-host/src/do_snapshot.rs` | Baseline referenced by the placement record |
+| Continuous WAL replication and replay | `vrt-host/src/do_wal.rs` | Shrinks RPO to the tail interval; `replay_for_restore` applies the post-baseline chain, fail closed |
+| Central alarm index and wake | `cell-controller/src/alarm_index.rs`, `vrt-host/src/do_alarm.rs` | Alarms are not tied to a Pod; a wake reaches whichever Pod now holds the tenant |
+
+The planned path (migration) is complete. The unplanned path is not:
+
+1. **Pod inventory is static.** `[[pods]]` in the controller config feeds
+   `PodChannel::pods()`; a dead Pod stays in the set, so its workers are never
+   reassigned.
+2. **No liveness verdict.** `PodChannel::probe` feeds `/readyz` only; nothing
+   turns repeated probe failures into "this Pod is gone".
+3. **Takeover after expiry** (stage 1, now tested). A target Pod acquiring an
+   expired (not fenced) lease, then restoring the last committed snapshot plus
+   the dead holder's WAL chain, is covered by `vrt-host/tests/do_failover.rs`
+   and `docs/do-failover-drill.md`.
+4. **Renew-or-die only covers the lease loop.** A wedged supervisor or a
+   stalled workerd event loop that keeps the lease renewed while not serving
+   is not detected.
+
+## Invariants
+
+- One writer epoch per class. The placement CAS is the only authority; the
+  controller's assignment and any liveness verdict are routing hints.
+- A takeover never starts before `expires + margin` of the previous holder's
+  lease. The holder stops writing at `expires - margin`. The 2×margin gap
+  absorbs clock skew and kill latency (`stop_write_bound_ms`).
+- A Pod that is declared dead but is actually alive cannot write: it fails its
+  next renew and kills its own workerd. Liveness detection can be wrong without
+  causing split brain; it can only cause unnecessary failovers.
+- Restore is fail closed: a broken WAL chain refuses to launch the class rather
+  than serving a baseline that silently drops replicated commits.
+- Process crash with the Pod and disk intact is not failover. The supervisor
+  restarts workerd in place and the local SQLite is authoritative.
+
+## Where to fail over
+
+Same cell, next rendezvous choice. When the controller removes Pod A from the
+live set, `assign_workers` recomputes the table; every worker that was on A
+lands on its second-highest Pod, and no other worker moves. Every controller
+replica computes the same table, so no coordination is needed.
+
+Capacity: the cell must keep enough headroom for one Pod's tenants to land on
+the survivors. Rendezvous spreads A's tenants across all survivors rather than
+onto one Pod.
+
+## Failover sequence
+
+```text
+Pod A lost
+  │
+  ① detect     controller: F consecutive failed probes of A
+  │            (or the orchestrator reports A terminated)
+  │
+  ② exclude    controller drops A from the live set, recomputes
+  │            assignment, delivers new PodAssignments
+  │
+  ③ wait       target Pod B converges; for each class that moved,
+  │            acquire returns `Fenced{until_ms}` (held) until A's expires + margin
+  │            (A, if alive, killed its writer at expires - margin)
+  │
+  ④ take over  acquire → epoch N+1
+  │            restore snapshot ref from the placement record
+  │            replay A's WAL chain past the baseline (fail closed)
+  │            claim → serve
+  │
+  ⑤ route      ingress follows the new assignment
+  │
+  ⑥ alarms     cell alarm index wakes B for overdue alarms
+  │
+  ⑦ readmit    A returns: it holds no lease, is assigned nothing
+               until it is back in the live set; its local class
+               dirs are stale and are discarded, never re-served
+```
+
+RTO ≈ detection time + remaining lease time + margin + restore time. The lease
+term dominates for small tenants; snapshot size and WAL replay dominate for
+large ones.
+
+RPO = commits newer than the last uploaded WAL segment (about `[doWal]
+tickMs` plus upload time) when A's disk is lost. If A's disk survives and A
+comes back first, nothing is lost.
+
+## Stages
+
+1. **Takeover after expiry: tests and drill.** Done.
+   - Integration test: holder A stops renewing (no fence). B's acquire is
+     refused until `expires + margin`, then gets `N+1`, restores snapshot plus
+     A's WAL chain, and serves every commit A had uploaded.
+   - Test: A is alive but partitioned from the store. A kills its writer before
+     B can acquire, and A's late WAL uploads under epoch N are never referenced.
+   - Drill doc like `docs/d1-failover-drill.md`: `docs/do-failover-drill.md`.
+2. **Manual failover.**
+   - A controller operator endpoint marks a Pod as excluded. That forces
+     reassignment without waiting for detection, and is the runbook for node
+     loss.
+   - Report per-class takeover status (waiting for lease, restoring, serving,
+     failed) through the cell report.
+3. **Automatic in-cell failover (opt-in per cell).**
+   - Pod liveness from probe results: `failure_threshold` consecutive failures
+     exclude the Pod; `cooldown_secs` bounds churn; a Pod re-enters only after
+     it passes probes again.
+   - Never exclude more than `max_excluded` Pods at once. Losing most of a cell
+     is more likely a controller-side partition than mass Pod death.
+   - Same shape as D1 stage 3 (`docs/d1-failover.md`).
+4. **Faster takeover (optional).**
+   - Liveness watchdog in `vrt-host`: stop renewing when the supervisor loop or
+     the workerd event loop stalls past a bound, so a wedged Pod gives up its
+     leases instead of holding them while not serving.
+   - Warm standby per class, opt-in: the next rendezvous Pod tails the WAL
+     segments continuously, so takeover replays only the last tail.
+5. **Cross-cell failover (later).** The control plane moves the tenant's cell
+   assignment; the target cell takes over through the same lease. Manual first.
+
+## Cost
+
+Every replicated class renews its placement record about once per
+`leaseMs - 2×margin`. The cost grows with live classes, not with traffic. An
+idle tenant that hibernates releases its classes and stops renewing. If renew
+traffic grows too large, one option is a per-Pod heartbeat with per-class
+records that point at it, the same split upstream uses with node leases and
+`own.json`. Do that only if measurements show it is needed.
+
+## Why not upstream cluster mode
+
+Upstream workerd's cluster mode (`ClusterConfig`) solves the same problem with
+different trade-offs:
+
+| | Upstream cluster | This design |
+|---|---|---|
+| Commit ack | after the object-store PUT plus an `own.json` epoch recheck | after local commit |
+| RPO | 0 | WAL tail interval on disk loss |
+| Ownership | per object, any instance can own any object | per class, follows tenant assignment |
+| Membership | node lease in the bucket every 3s, plus LIST | controller liveness; no bucket traffic |
+| Idle cost | about 70–80k bucket requests per node per day | lease renewals only for live classes; 0 when hibernated |
+| Multi-tenancy | one cluster is one trust domain | per-tenant processes, signed assignments |
+| Scale to zero | no; nodes must stay up to hold leases and adopt alarms | yes |
+
+For self-hosted users, losing a few seconds of writes only on disk loss is the
+right default. A zero-RPO mode, if added, should be opt-in per class.
+
+## Tests
+
+- Expired-lease takeover restores snapshot plus WAL chain (stage 1).
+- Partitioned holder self-kills before takeover; its late segments are never
+  referenced (stage 1).
+- Broken WAL chain refuses launch, with the marker kept for retry (existing
+  `do_wal` fail-closed path).
+- Controller exclusion moves only the excluded Pod's workers
+  (`cell-controller/src/assign.rs` rendezvous tests).
+- Flapping Pod: cooldown prevents assignment churn (stage 3).
+- `max_excluded` stops a controller partition from excluding the whole cell
+  (stage 3).

@@ -11394,6 +11394,83 @@ sleep 10
         );
     }
 
+    /// DO failover stage 1: an acquire refused because the lease is
+    /// still held by another pod (`Fenced{until_ms}` — the store's
+    /// "held by other" verdict) fails the launch CLOSED (no pending
+    /// launch, no leases kept) and arms the +5 s retry; once the
+    /// retry fires on a later tick the acquire is attempted again
+    /// until it succeeds. No circuit-breaker / launch-fail counting.
+    #[tokio::test]
+    async fn do_failover_held_lease_is_retried_on_later_ticks() {
+        struct HeldThenFree(AtomicUsize);
+        impl DoPlacement for HeldThenFree {
+            fn authoritative(&self) -> bool {
+                true
+            }
+            fn acquire(
+                &self,
+                _s: &crate::do_placement::PlacementScope,
+            ) -> Result<crate::do_placement::PlacementLease, PlacementError> {
+                if self.0.fetch_add(1, Ordering::SeqCst) < 2 {
+                    return Err(PlacementError::Fenced {
+                        current: 3,
+                        until_ms: wall_now_ms() + 30_000,
+                    });
+                }
+                Ok(crate::do_placement::PlacementLease {
+                    epoch: PlacementEpoch(4),
+                    expires_at_ms: u64::MAX / 2,
+                })
+            }
+            fn fence(
+                &self,
+                _s: &crate::do_placement::PlacementScope,
+                _e: PlacementEpoch,
+            ) -> Result<(), PlacementError> {
+                Ok(())
+            }
+            fn claim_writer(
+                &self,
+                _s: &crate::do_placement::PlacementScope,
+                _e: PlacementEpoch,
+            ) -> Result<(), PlacementError> {
+                Ok(())
+            }
+        }
+        let dir = tmpdir("do-failover-held");
+        let tenant_dir = dir.join("do-t");
+        let tomb_dir = dir.join("wf-del");
+        let leased = "e7a1".repeat(16);
+        let placement = Arc::new(HeldThenFree(AtomicUsize::new(0)));
+        let (mut actor, _wal) =
+            launch_actor(placement.clone(), &dir, &tenant_dir, &tomb_dir, &leased);
+        actor.start_pending_launch(false);
+        assert_eq!(placement.0.load(Ordering::SeqCst), 1);
+        assert!(actor.pending.is_none(), "no launch while held (fail closed)");
+        assert!(actor.pending_do_leases.is_empty());
+        assert!(actor.retry_at.is_some(), "+5 s retry armed");
+        assert!(
+            matches!(
+                actor.state,
+                TenantState::Crashed | TenantState::Starting | TenantState::Ready
+            ),
+            "state {:?} must be one the tick retries from",
+            actor.state
+        );
+        // Retry not due yet: a tick must not re-acquire.
+        actor.on_tick();
+        assert_eq!(placement.0.load(Ordering::SeqCst), 1);
+        // Due: second attempt, still held, re-armed.
+        actor.retry_at = Some(Instant::now() - Duration::from_millis(1));
+        actor.on_tick();
+        assert_eq!(placement.0.load(Ordering::SeqCst), 2);
+        assert!(actor.retry_at.is_some(), "re-armed after second refusal");
+        // Due again: the lease is free now, the acquire succeeds.
+        actor.retry_at = Some(Instant::now() - Duration::from_millis(1));
+        actor.on_tick();
+        assert_eq!(placement.0.load(Ordering::SeqCst), 3);
+    }
+
     /// Lease held (authoritative stub acquires) → the launch's
     /// reclaim pass unlinks the emptied instance of the LEASED class
     /// and counts its `retire_db` — while an equal tombstone on a

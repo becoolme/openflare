@@ -9,7 +9,8 @@
 //!
 //! Semantics:
 //! - `acquire`: no object → `put_if_none_match` {epoch:1}; held and
-//!   `expires-margin > now` → `HeldByOther`; expired → CAS epoch+1.
+//!   `expires+margin > now` → `Fenced{until_ms}` (held by another
+//!   pod); expired → CAS epoch+1.
 //! - `renew`: CAS refresh `expires_at_ms` under the SAME epoch — a
 //!   stale etag or epoch mismatch → `Fenced` (caller kills workerd
 //!   BEFORE the lease lapses: no lease, no writes).

@@ -1,0 +1,400 @@
+//! DO failover stage 1 (docs/do-failover.md): unplanned takeover
+//! after lease EXPIRY (no fence, no handoff). Real sqlite WAL dbs,
+//! real snapshot upload/restore and WAL replay over `MemoryStore`
+//! (same conditional-write semantics as the fs/s3 clients), with a
+//! shared injectable clock so the `expires + margin` takeover barrier
+//! is exercised at its exact boundary. No workerd needed.
+
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::Arc;
+use vrt_host::do_placement::{DoPlacement, PlacementEpoch, PlacementError, PlacementScope};
+use vrt_host::do_placement_store::{ManifestDoPlacement, SnapKind};
+use vrt_host::do_snapshot::{restore_snapshot, upload_snapshot, DoSnapOp};
+use vrt_host::do_wal::{replay_for_restore, DoWalReplicator, WalCfg};
+use vrt_objstore::{MemoryStore, ObjectStore, StoreError};
+
+const CK: &str = "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc";
+const T0: u64 = 1_000_000;
+const LEASE_MS: u64 = 10_000;
+const MARGIN_MS: u64 = 1_000;
+
+fn tmpdir(tag: &str) -> PathBuf {
+    let d = Path::new("target/tmp-do-failover").join(tag);
+    let _ = std::fs::remove_dir_all(&d);
+    std::fs::create_dir_all(&d).unwrap();
+    d
+}
+
+fn scope(class_dir: PathBuf) -> PlacementScope {
+    PlacementScope {
+        tenant: "team".into(),
+        worker: "w".into(),
+        class_key: CK.into(),
+        class_dir,
+    }
+}
+
+type Clock = Arc<dyn Fn() -> u64 + Send + Sync>;
+
+fn clock() -> (Arc<AtomicU64>, Clock) {
+    let t = Arc::new(AtomicU64::new(T0));
+    let t2 = t.clone();
+    (t, Arc::new(move || t2.load(Ordering::SeqCst)))
+}
+
+fn wal_cfg() -> WalCfg {
+    WalCfg {
+        enabled: true,
+        tick_ms: 0, // tests drive ticks explicitly
+        max_dbs: 8,
+        max_pending_bytes: 256 << 20,
+        max_segment_bytes: 1 << 20,
+        upload_attempts: 1,
+        tick_upload_budget_ms: 500,
+        idle_stop_ms: u64::MAX,
+        flush_max_ms: 5_000,
+        gc_max_per_tick: 64,
+        replay_max_bytes: 1 << 30,
+        rebaseline_chain_bytes: 1 << 29,
+        baseline_backoff_max_ms: 1_800_000,
+    }
+}
+
+fn mk_db(dir: &Path) -> rusqlite::Connection {
+    let c = rusqlite::Connection::open(dir.join("obj1.sqlite")).unwrap();
+    c.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;")
+        .unwrap();
+    c.execute_batch("CREATE TABLE IF NOT EXISTS t(k TEXT PRIMARY KEY, v TEXT)")
+        .unwrap();
+    c
+}
+
+fn put(c: &rusqlite::Connection, k: &str, v: &str) {
+    c.execute("INSERT OR REPLACE INTO t VALUES (?1,?2)", [k, v])
+        .unwrap();
+}
+
+fn get_val(dir: &Path, k: &str) -> Option<String> {
+    let c = rusqlite::Connection::open(dir.join("obj1.sqlite")).unwrap();
+    c.query_row("SELECT v FROM t WHERE k=?1", [k], |r| r.get(0))
+        .ok()
+}
+
+fn seg_count(store: &Arc<dyn ObjectStore>) -> usize {
+    let page = vrt_objstore::block_on_store(store.list(&format!("do/{CK}/wal/"))).unwrap();
+    assert!(!page.truncated);
+    page.entries
+        .iter()
+        .filter(|e| e.key.ends_with(".seg"))
+        .count()
+}
+
+/// Store wrapper that can be cut off from the holder's side only
+/// (a network partition between pod A and the bucket).
+struct Partitionable {
+    inner: Arc<dyn ObjectStore>,
+    down: Arc<AtomicBool>,
+}
+
+impl Partitionable {
+    fn check(&self) -> Result<(), StoreError> {
+        if self.down.load(Ordering::SeqCst) {
+            Err(StoreError::unavailable(true, "partitioned"))
+        } else {
+            Ok(())
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl ObjectStore for Partitionable {
+    async fn get(&self, k: &str) -> Result<Option<vrt_objstore::StoredObject>, StoreError> {
+        self.check()?;
+        self.inner.get(k).await
+    }
+    async fn head(&self, k: &str) -> Result<Option<vrt_objstore::ObjectMeta>, StoreError> {
+        self.check()?;
+        self.inner.head(k).await
+    }
+    async fn put_if_none_match(&self, k: &str, b: &[u8]) -> Result<String, StoreError> {
+        self.check()?;
+        self.inner.put_if_none_match(k, b).await
+    }
+    async fn put_if_match(&self, k: &str, e: &str, b: &[u8]) -> Result<String, StoreError> {
+        self.check()?;
+        self.inner.put_if_match(k, e, b).await
+    }
+    async fn put(&self, k: &str, b: &[u8]) -> Result<String, StoreError> {
+        self.check()?;
+        self.inner.put(k, b).await
+    }
+    async fn list(&self, p: &str) -> Result<vrt_objstore::ListPage, StoreError> {
+        self.check()?;
+        self.inner.list(p).await
+    }
+    async fn delete(&self, k: &str) -> Result<(), StoreError> {
+        self.check()?;
+        self.inner.delete(k).await
+    }
+}
+
+/// Holder A's writer: acquire, claim, WAL tail, one baseline
+/// snapshot (seq 42) and one post-baseline commit uploaded as a WAL
+/// segment. Returns the live connection and the replicator.
+fn run_holder(
+    store: &Arc<dyn ObjectStore>,
+    plc: &ManifestDoPlacement,
+    sc: &PlacementScope,
+    clk: &Clock,
+    tmp: &Path,
+) -> (rusqlite::Connection, DoWalReplicator, PlacementEpoch) {
+    let lease = plc.acquire(sc).unwrap();
+    assert_eq!(lease.epoch.0, 1);
+    plc.claim_writer(sc, lease.epoch).unwrap();
+    let conn = mk_db(&sc.class_dir);
+    put(&conn, "a", "1");
+    let rep = DoWalReplicator::new(wal_cfg(), store.clone(), tmp.join("walstage"), clk.clone());
+    rep.start(sc, lease.epoch.0, 0);
+    rep.tick(&sc.class_key);
+    rep.on_snapshot_begin(&sc.class_key, 42);
+    upload_snapshot(
+        store,
+        plc,
+        sc,
+        lease.epoch,
+        42,
+        &tmp.join("snapstage"),
+        SnapKind::Periodic,
+        Some(&|| rep.on_snapshot_image_taken(&sc.class_key, 42)),
+    )
+    .expect("baseline snapshot");
+    rep.on_snapshot_committed(&sc.class_key, 42);
+    put(&conn, "b", "2");
+    rep.tick(&sc.class_key);
+    assert!(seg_count(store) >= 1, "post-baseline commit uploaded");
+    (conn, rep, lease.epoch)
+}
+
+/// Takeover pass B runs after a successful acquire: restore the
+/// recorded snapshot into B's own dir, then replay the dead holder's
+/// WAL chain keyed by the record's `writer_epoch` (as the supervisor
+/// does). Returns the replay report.
+fn takeover_restore(
+    store: &Arc<dyn ObjectStore>,
+    b: &ManifestDoPlacement,
+    sc_b: &PlacementScope,
+) -> vrt_host::do_wal::ReplayReport {
+    let rec = b.record(sc_b).unwrap().expect("record");
+    let snap = rec.snapshot.clone().expect("committed baseline");
+    assert!(restore_snapshot(store, &snap, sc_b, false, None).unwrap());
+    replay_for_restore(
+        store,
+        CK,
+        &sc_b.class_dir,
+        Some(&snap),
+        rec.writer_epoch,
+        1 << 30,
+        "team",
+    )
+    .unwrap()
+}
+
+#[test]
+fn expired_lease_takeover_restores_snapshot_plus_wal_chain() {
+    let tmp = tmpdir("expired");
+    let (now, clk) = clock();
+    let store: Arc<dyn ObjectStore> = Arc::new(MemoryStore::new());
+    let a = ManifestDoPlacement::new(store.clone(), "pod-a", LEASE_MS, MARGIN_MS)
+        .with_clock(clk.clone());
+    let b = ManifestDoPlacement::new(store.clone(), "pod-b", LEASE_MS, MARGIN_MS)
+        .with_clock(clk.clone());
+    let dir_a = tmp.join("a");
+    std::fs::create_dir_all(&dir_a).unwrap();
+    let sc_a = scope(dir_a);
+    let (conn, rep, epoch_a) = run_holder(&store, &a, &sc_a, &clk, &tmp);
+
+    // A commits once more but the commit is never ticked to the
+    // store: this is the bounded RPO tail, expected to be lost.
+    put(&conn, "c", "3");
+    // A dies without fencing or releasing: no more renews, no more
+    // ticks. Its lease record is left as-is.
+    drop(rep);
+    conn.close().ok();
+
+    let expires = T0 + LEASE_MS;
+    let sc_b = scope(tmp.join("b"));
+
+    // Inside the lease and the margin window: refused, with the
+    // holder's expiry surfaced for the retry log.
+    for t in [
+        T0 + 1,
+        expires - MARGIN_MS,
+        expires,
+        expires + MARGIN_MS - 1,
+    ] {
+        now.store(t, Ordering::SeqCst);
+        match b.acquire(&sc_b) {
+            Err(PlacementError::Fenced { current, until_ms }) => {
+                assert_eq!(current, epoch_a.0);
+                assert_eq!(until_ms, expires);
+            }
+            other => panic!("t={t}: expected Fenced while held, got {other:?}"),
+        }
+    }
+
+    // Exactly expires + margin: free. B takes epoch N+1.
+    now.store(expires + MARGIN_MS, Ordering::SeqCst);
+    let lease_b = b.acquire(&sc_b).unwrap();
+    assert_eq!(lease_b.epoch.0, epoch_a.0 + 1);
+
+    // Restore baseline + replay A's uploaded chain.
+    let report = takeover_restore(&store, &b, &sc_b);
+    assert!(!report.epoch_mismatch && !report.truncated, "{report:?}");
+    assert!(report.segs_applied >= 1);
+    let dir_b = &sc_b.class_dir;
+    assert_eq!(get_val(dir_b, "a").as_deref(), Some("1"), "baseline row");
+    assert_eq!(
+        get_val(dir_b, "b").as_deref(),
+        Some("2"),
+        "uploaded WAL row"
+    );
+    assert_eq!(get_val(dir_b, "c"), None, "un-uploaded tail is the RPO");
+
+    // B claims the writer role; A is fenced everywhere.
+    b.claim_writer(&sc_b, lease_b.epoch).unwrap();
+    assert!(matches!(
+        a.renew(&sc_a, epoch_a),
+        Err(PlacementError::Fenced { .. })
+    ));
+    let rec = b.record(&sc_b).unwrap().unwrap();
+    assert_eq!((rec.epoch, rec.writer_epoch), (2, 2));
+    assert_eq!(rec.holder, "pod-b");
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn partitioned_holder_stops_before_takeover_and_late_segments_unreferenced() {
+    let tmp = tmpdir("partition");
+    let (now, clk) = clock();
+    let raw: Arc<dyn ObjectStore> = Arc::new(MemoryStore::new());
+    let down = Arc::new(AtomicBool::new(false));
+    // A talks to the bucket through the partitionable wrapper; B and
+    // the assertions see the bucket directly.
+    let a_store: Arc<dyn ObjectStore> = Arc::new(Partitionable {
+        inner: raw.clone(),
+        down: down.clone(),
+    });
+    let a = ManifestDoPlacement::new(a_store.clone(), "pod-a", LEASE_MS, MARGIN_MS)
+        .with_clock(clk.clone());
+    let b =
+        ManifestDoPlacement::new(raw.clone(), "pod-b", LEASE_MS, MARGIN_MS).with_clock(clk.clone());
+    let dir_a = tmp.join("a");
+    std::fs::create_dir_all(&dir_a).unwrap();
+    let sc_a = scope(dir_a);
+    let (conn, rep, epoch_a) = run_holder(&a_store, &a, &sc_a, &clk, &tmp);
+    let segs_before = seg_count(&raw);
+    let lease_expires = T0 + LEASE_MS;
+
+    // The partition begins. A's renew window opens at expires - 2*margin
+    // and every renew fails (transient store error, not Fenced).
+    down.store(true, Ordering::SeqCst);
+    now.store(lease_expires - a.renew_margin_ms(), Ordering::SeqCst);
+    assert!(matches!(
+        a.renew(&sc_a, epoch_a),
+        Err(PlacementError::Store(_))
+    ));
+    // A keeps accepting writes locally, but nothing reaches the store.
+    put(&conn, "c", "3");
+    rep.tick(&sc_a.class_key);
+    assert_eq!(seg_count(&raw), segs_before, "no upload while partitioned");
+
+    // The supervisor's kill deadline for a still-failing renew is
+    // expires - kill_margin. It lies strictly before the earliest
+    // instant any other pod may acquire (expires + acquirer margin),
+    // by 2*margin: that gap is the bound on kill latency + skew.
+    let kill_at = lease_expires - a.kill_margin_ms();
+    let takeover_at = lease_expires + b.margin_ms;
+    assert_eq!(takeover_at - kill_at, 2 * MARGIN_MS);
+    assert!(a.stop_write_bound_ms() >= LEASE_MS);
+
+    // A is killed at kill_at (modelled: its workerd is gone and its
+    // replicator no longer ticks for the rest of the window). B is
+    // still refused right up to the barrier.
+    let sc_b = scope(tmp.join("b"));
+    now.store(takeover_at - 1, Ordering::SeqCst);
+    assert!(matches!(
+        b.acquire(&sc_b),
+        Err(PlacementError::Fenced { .. })
+    ));
+    now.store(takeover_at, Ordering::SeqCst);
+    let lease_b = b.acquire(&sc_b).unwrap();
+    assert_eq!(lease_b.epoch.0, epoch_a.0 + 1);
+    let report = takeover_restore(&raw, &b, &sc_b);
+    assert!(!report.epoch_mismatch && !report.truncated, "{report:?}");
+    assert_eq!(get_val(&sc_b.class_dir, "b").as_deref(), Some("2"));
+    assert_eq!(
+        get_val(&sc_b.class_dir, "c"),
+        None,
+        "partitioned write never served"
+    );
+    b.claim_writer(&sc_b, lease_b.epoch).unwrap();
+    let snap_before = b.record(&sc_b).unwrap().unwrap().snapshot.unwrap();
+
+    // The partition heals and a zombie A (kill failed / delayed)
+    // flushes late: a WAL segment lands under epoch N, but every
+    // placement operation it attempts is fenced.
+    down.store(false, Ordering::SeqCst);
+    put(&conn, "d", "4");
+    rep.tick(&sc_a.class_key);
+    assert!(
+        seg_count(&raw) > segs_before,
+        "late segment is physically written"
+    );
+    assert!(matches!(
+        a.renew(&sc_a, epoch_a),
+        Err(PlacementError::Fenced { .. })
+    ));
+    let late_snap = upload_snapshot(
+        &a_store,
+        &a,
+        &sc_a,
+        epoch_a,
+        43,
+        &tmp.join("snapstage2"),
+        SnapKind::Periodic,
+        None,
+    );
+    assert!(matches!(late_snap, Err(DoSnapOp::Fenced)));
+
+    // The record still references only the pre-takeover baseline, and
+    // a fresh restore never adopts A's late segments: the baseline
+    // epoch (N) no longer matches the claimed writer epoch (N+1).
+    let rec_after = b.record(&sc_b).unwrap().unwrap();
+    assert_eq!(rec_after.epoch, 2);
+    assert_eq!(rec_after.holder, "pod-b");
+    let snap_after = rec_after.snapshot.clone().unwrap();
+    assert_eq!(
+        (snap_after.epoch, snap_after.seq),
+        (snap_before.epoch, snap_before.seq)
+    );
+    let fresh = tmp.join("fresh");
+    let sc_f = scope(fresh.clone());
+    assert!(restore_snapshot(&raw, &snap_after, &sc_f, false, None).unwrap());
+    let r = replay_for_restore(
+        &raw,
+        CK,
+        &fresh,
+        Some(&snap_after),
+        rec_after.writer_epoch,
+        1 << 30,
+        "team",
+    )
+    .unwrap();
+    assert!(r.epoch_mismatch, "late epoch-N segments vetoed");
+    assert_eq!(r.segs_applied, 0);
+    assert_eq!(get_val(&fresh, "d"), None);
+    assert_eq!(get_val(&fresh, "c"), None);
+    conn.close().ok();
+    let _ = std::fs::remove_dir_all(&tmp);
+}
