@@ -179,16 +179,25 @@ comes back first, nothing is lost.
    - `cooldown_secs` is a global spacing between automatic actions (exclude or
      readmit), bounding churn from a flapping Pod.
    - A Pod re-enters only after `recovery_threshold` consecutive passing probes
-     and an elapsed cooldown, and only if this loop excluded it. Operator
-     exclusions are never auto-readmitted. The auto-owned set lives in memory:
-     after a controller restart an auto-excluded Pod is treated as an operator
-     exclusion and needs `POD_READMIT` (conservative).
+     and an elapsed cooldown, and only if the exclusion is recorded as
+     auto. Operator exclusions are never auto-readmitted. The source (operator
+     or auto) is persisted per Pod in the exclusion file (`auto` list, a subset
+     of `excluded`, omitted when empty), so ownership survives a controller
+     restart; files without it read as operator exclusions. An operator
+     exclude of an auto-excluded Pod (or readmit then re-exclude) makes it an
+     operator exclusion. The auto readmit re-checks the source under the file
+     lock, so it cannot undo an operator exclusion made since the probe.
    - `max_excluded` counts operator exclusions too. Losing most of a cell is
      more likely a controller-side partition than mass Pod death, so the cap
      fails closed. The last live Pod is never excluded (store refusal).
-   - Replicas each run their own loop on the shared exclusion file; run it on
-     one replica, or accept that racing decisions can briefly exceed
-     `max_excluded` by one per extra replica.
+   - Exclusion-file updates take an flock on `do-pod-exclusions.json.lock`, so
+     replicas on one host sharing the state dir do not lose each other's
+     writes. The lock does not coordinate decisions, and it does not span
+     hosts (a state dir on a network filesystem may not honour flock). Each
+     replica runs its own loop: run auto failover on ONE active controller,
+     or accept that racing decisions can briefly exceed `max_excluded` by one
+     per extra replica. A wrong exclusion only causes unnecessary moves; the
+     placement lease still prevents split brain.
    - Same shape as D1 stage 3 (`docs/d1-failover.md`).
 4. **Faster takeover (optional).**
    - **(a) Liveness watchdog in `vrt-host`. Done, default OFF.**
@@ -208,7 +217,11 @@ comes back first, nothing is lost.
        is armed, and past `kill_due` the writer is killed. A proof arriving
        before `kill_due` resumes renewal. The lease is never fenced early, so
        no other Pod acquires before `expires + margin` (the invariant holds).
-     - Metric: `vrt_host_do_liveness_withheld_total{tenant,signal}`.
+     - Metric: `vrt_host_do_liveness_withheld_total{tenant,signal}` counts
+       renewals actually withheld (inside the renew window), not stalled ticks.
+     - Fail-open when blind: if the active generation renders neither a
+       heartbeat nor a waitUntil endpoint, the watchdog has no signal, never
+       withholds, and logs one warning per tenant actor.
      - Limits (be honest): the actor-loop signal is weak by construction,
        since renewals run on the same actor, so it only catches a loop that
        recovers late. The workerd signal depends on the probe endpoint

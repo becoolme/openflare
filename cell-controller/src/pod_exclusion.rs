@@ -56,6 +56,13 @@ struct ExclusionDoc {
     v: u32,
     #[serde(default)]
     excluded: Vec<String>,
+    /// Subset of `excluded` that the automatic failover loop excluded
+    /// (and may therefore auto-readmit). Absent in files written before
+    /// the source was persisted, and omitted when empty, so such files
+    /// stay readable by older binaries: every id there is an operator
+    /// exclusion.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    auto: Vec<String>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -75,13 +82,68 @@ impl std::fmt::Display for ExclusionError {
     }
 }
 
+/// Who excluded a pod. Only [`ExclusionSource::Auto`] exclusions may be
+/// auto-readmitted.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExclusionSource {
+    Operator,
+    Auto,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct ExclusionState {
+    excluded: BTreeSet<String>,
+    /// Invariant: `auto` is a subset of `excluded`.
+    auto: BTreeSet<String>,
+}
+
 /// The persisted excluded-pod set.
 #[derive(Debug)]
 pub struct PodExclusions {
     path: Option<PathBuf>,
     /// Authoritative copy when `path` is `None`; otherwise a cache of the
     /// last successful read (used only if a re-read transiently fails).
-    cache: Mutex<BTreeSet<String>>,
+    cache: Mutex<ExclusionState>,
+}
+
+/// Exclusive advisory lock on `<file>.lock` for the duration of one
+/// read-modify-write, so replicas sharing the state dir on one host do
+/// not lose each other's updates. Best effort: if the lock file cannot
+/// be opened the write proceeds unlocked (the exclusion set is only a
+/// routing hint; the placement lease remains the write authority).
+struct FileLock(Option<std::fs::File>);
+
+impl FileLock {
+    fn acquire(path: &Path) -> Self {
+        use std::os::unix::io::AsRawFd;
+        let mut name = path.as_os_str().to_owned();
+        name.push(".lock");
+        if let Some(dir) = path.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(PathBuf::from(name))
+            .ok();
+        if let Some(f) = &file {
+            // SAFETY: valid open fd; blocking flock on a tiny critical
+            // section. An error leaves us unlocked (see above).
+            unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX) };
+        }
+        FileLock(file)
+    }
+}
+
+impl Drop for FileLock {
+    fn drop(&mut self) {
+        use std::os::unix::io::AsRawFd;
+        if let Some(f) = &self.0 {
+            // SAFETY: valid open fd.
+            unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_UN) };
+        }
+    }
 }
 
 impl PodExclusions {
@@ -89,24 +151,21 @@ impl PodExclusions {
     /// exclusion then does not survive a restart; logged by the caller).
     /// A present-but-unreadable file is an error (fail closed).
     pub fn open(path: Option<PathBuf>) -> Result<Self, String> {
-        let set = match &path {
+        let state = match &path {
             Some(p) => read_file(p)?,
-            None => BTreeSet::new(),
+            None => ExclusionState::default(),
         };
         Ok(Self {
             path,
-            cache: Mutex::new(set),
+            cache: Mutex::new(state),
         })
     }
 
-    /// Current excluded ids. Re-reads the file so replicas sharing the
-    /// state dir converge; a failed re-read keeps the last good set
-    /// (never silently readmits).
-    pub fn excluded(&self) -> BTreeSet<String> {
+    fn current(&self) -> ExclusionState {
         let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(p) = &self.path {
             match read_file(p) {
-                Ok(set) => *cache = set,
+                Ok(st) => *cache = st,
                 Err(e) => {
                     tracing::warn!(error = %e, "pod exclusion re-read failed; keeping last set")
                 }
@@ -115,38 +174,93 @@ impl PodExclusions {
         cache.clone()
     }
 
-    /// Exclude `pod_id`. `configured` is the full configured pod list.
+    /// Current excluded ids. Re-reads the file so replicas sharing the
+    /// state dir converge; a failed re-read keeps the last good set
+    /// (never silently readmits). The file is a few bytes and this runs
+    /// once per assign/apply/tick (not per request), so the synchronous
+    /// read is cheap.
+    pub fn excluded(&self) -> BTreeSet<String> {
+        self.current().excluded
+    }
+
+    /// The subset of [`Self::excluded`] the automatic loop excluded and
+    /// still owns (persisted, so it survives a controller restart).
+    pub fn auto_excluded(&self) -> BTreeSet<String> {
+        self.current().auto
+    }
+
+    /// Operator exclude of `pod_id`. `configured` is the full configured
+    /// pod list. Taking over an auto exclusion makes it an operator one
+    /// (the loop will no longer readmit it).
     pub fn exclude(&self, pod_id: &str, configured: &[String]) -> Result<(), ExclusionError> {
+        self.exclude_with(pod_id, configured, ExclusionSource::Operator)
+    }
+
+    pub fn exclude_with(
+        &self,
+        pod_id: &str,
+        configured: &[String],
+        source: ExclusionSource,
+    ) -> Result<(), ExclusionError> {
         if !configured.iter().any(|p| p == pod_id) {
             return Err(ExclusionError::UnknownPod);
         }
+        let _lock = self.path.as_deref().map(FileLock::acquire);
         let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
         let mut next = self.fresh(&cache);
-        if next.contains(pod_id) {
+        if next.excluded.contains(pod_id) {
+            // Already excluded: an operator request claims ownership; an
+            // auto request never steals an operator exclusion.
+            if source == ExclusionSource::Operator && next.auto.remove(pod_id) {
+                return self.store(&mut cache, next);
+            }
             return Ok(());
         }
-        let live = configured.iter().filter(|p| !next.contains(*p)).count();
+        let live = configured
+            .iter()
+            .filter(|p| !next.excluded.contains(*p))
+            .count();
         if live <= 1 {
             return Err(ExclusionError::LastLivePod);
         }
-        next.insert(pod_id.to_string());
+        next.excluded.insert(pod_id.to_string());
+        if source == ExclusionSource::Auto {
+            next.auto.insert(pod_id.to_string());
+        }
         self.store(&mut cache, next)
     }
 
     /// Readmit `pod_id` (idempotent; unknown ids are refused).
     pub fn readmit(&self, pod_id: &str, configured: &[String]) -> Result<(), ExclusionError> {
+        self.readmit_with(pod_id, configured, ExclusionSource::Operator)
+    }
+
+    /// Readmit as `source`. An `Auto` readmit only removes an exclusion
+    /// recorded as auto (checked under the lock, against fresh state), so
+    /// an operator exclusion made since the loop looked is never undone.
+    pub fn readmit_with(
+        &self,
+        pod_id: &str,
+        configured: &[String],
+        source: ExclusionSource,
+    ) -> Result<(), ExclusionError> {
         if !configured.iter().any(|p| p == pod_id) {
             return Err(ExclusionError::UnknownPod);
         }
+        let _lock = self.path.as_deref().map(FileLock::acquire);
         let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
         let mut next = self.fresh(&cache);
-        if !next.remove(pod_id) {
+        if source == ExclusionSource::Auto && !next.auto.contains(pod_id) {
             return Ok(());
         }
+        if !next.excluded.remove(pod_id) {
+            return Ok(());
+        }
+        next.auto.remove(pod_id);
         self.store(&mut cache, next)
     }
 
-    fn fresh(&self, cache: &BTreeSet<String>) -> BTreeSet<String> {
+    fn fresh(&self, cache: &ExclusionState) -> ExclusionState {
         match &self.path {
             Some(p) => read_file(p).unwrap_or_else(|_| cache.clone()),
             None => cache.clone(),
@@ -155,13 +269,14 @@ impl PodExclusions {
 
     fn store(
         &self,
-        cache: &mut BTreeSet<String>,
-        next: BTreeSet<String>,
+        cache: &mut ExclusionState,
+        next: ExclusionState,
     ) -> Result<(), ExclusionError> {
         if let Some(p) = &self.path {
             let doc = ExclusionDoc {
                 v: EXCLUSION_VERSION,
-                excluded: next.iter().cloned().collect(),
+                excluded: next.excluded.iter().cloned().collect(),
+                auto: next.auto.iter().cloned().collect(),
             };
             let bytes = serde_json::to_vec_pretty(&doc)
                 .map_err(|e| ExclusionError::Persist(e.to_string()))?;
@@ -176,7 +291,7 @@ impl PodExclusions {
     }
 }
 
-fn read_file(path: &Path) -> Result<BTreeSet<String>, String> {
+fn read_file(path: &Path) -> Result<ExclusionState, String> {
     match std::fs::read(path) {
         Ok(raw) => {
             let doc: ExclusionDoc = serde_json::from_slice(&raw)
@@ -188,9 +303,17 @@ fn read_file(path: &Path) -> Result<BTreeSet<String>, String> {
                     doc.v
                 ));
             }
-            Ok(doc.excluded.into_iter().collect())
+            let excluded: BTreeSet<String> = doc.excluded.into_iter().collect();
+            // Ignore `auto` ids that are not excluded (keeps the subset
+            // invariant against a hand-edited file).
+            let auto = doc
+                .auto
+                .into_iter()
+                .filter(|p| excluded.contains(p))
+                .collect();
+            Ok(ExclusionState { excluded, auto })
         }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(BTreeSet::new()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(ExclusionState::default()),
         Err(e) => Err(format!("{} unreadable: {e}", path.display())),
     }
 }
@@ -344,7 +467,11 @@ impl TakeoverStatus {
 /// Classify one tenant failure's `detail` (the tenant `last_error`).
 pub fn classify_failure_detail(detail: Option<&str>) -> TakeoverStatus {
     match detail {
-        Some(d) if d.contains("do-placement-unavailable") => TakeoverStatus::WaitingForLease,
+        // Exact match: the supervisor sets this fixed token as the
+        // tenant `last_error`. The failure `code` is NOT usable here (the
+        // lease wait surfaces as the generic `launch-failed`), and a
+        // substring match would also fire on launch stderr tails.
+        Some(d) if d.trim() == "do-placement-unavailable" => TakeoverStatus::WaitingForLease,
         _ => TakeoverStatus::Failed,
     }
 }
@@ -539,6 +666,73 @@ mod tests {
             TakeoverStatus::Failed
         );
         assert_eq!(classify_failure_detail(None), TakeoverStatus::Failed);
+        // A stderr tail merely mentioning the token is not a lease wait.
+        assert_eq!(
+            classify_failure_detail(Some("panic: do-placement-unavailable seen in log")),
+            TakeoverStatus::Failed
+        );
+    }
+
+    #[test]
+    fn auto_source_persists_and_old_files_are_operator() {
+        let dir = tmp("source");
+        let path = exclusion_path(&dir);
+        // Old format: no `auto` field => operator.
+        std::fs::write(&path, br#"{"v":1,"excluded":["a"]}"#).unwrap();
+        let ex = PodExclusions::open(Some(path.clone())).unwrap();
+        assert!(ex.auto_excluded().is_empty());
+        ex.exclude_with("b", &pods(), ExclusionSource::Auto)
+            .unwrap();
+        // Survives a restart.
+        let re = PodExclusions::open(Some(path.clone())).unwrap();
+        assert_eq!(re.auto_excluded(), BTreeSet::from(["b".to_string()]));
+        // Auto readmit refuses operator "a" (no-op), accepts auto "b".
+        re.readmit_with("a", &pods(), ExclusionSource::Auto)
+            .unwrap();
+        re.readmit_with("b", &pods(), ExclusionSource::Auto)
+            .unwrap();
+        assert_eq!(re.excluded(), BTreeSet::from(["a".to_string()]));
+        assert!(re.auto_excluded().is_empty());
+        // Empty `auto` is omitted so older binaries still parse the file.
+        assert!(!std::fs::read_to_string(&path).unwrap().contains("auto"));
+    }
+
+    #[test]
+    fn operator_takeover_of_auto_exclusion_stops_auto_readmit() {
+        let ex = PodExclusions::open(None).unwrap();
+        ex.exclude_with("b", &pods(), ExclusionSource::Auto)
+            .unwrap();
+        // Operator readmit then re-exclude (or just exclude) => operator.
+        ex.exclude("b", &pods()).unwrap();
+        assert!(ex.auto_excluded().is_empty());
+        ex.readmit_with("b", &pods(), ExclusionSource::Auto)
+            .unwrap();
+        assert!(ex.excluded().contains("b"));
+        // Auto exclude never steals an operator exclusion.
+        ex.exclude_with("b", &pods(), ExclusionSource::Auto)
+            .unwrap();
+        assert!(ex.auto_excluded().is_empty());
+    }
+
+    #[test]
+    fn concurrent_replicas_do_not_lose_updates() {
+        let dir = tmp("race");
+        let path = exclusion_path(&dir);
+        let ids: Vec<String> = (0..8).map(|i| format!("p{i}")).collect();
+        let handles: Vec<_> = (0..6)
+            .map(|i| {
+                let path = path.clone();
+                let ids = ids.clone();
+                std::thread::spawn(move || {
+                    let r = PodExclusions::open(Some(path)).unwrap();
+                    r.exclude(&format!("p{i}"), &ids).unwrap();
+                })
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap();
+        }
+        assert_eq!(PodExclusions::open(Some(path)).unwrap().excluded().len(), 6);
     }
 
     #[test]

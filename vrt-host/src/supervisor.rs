@@ -1975,6 +1975,7 @@ pub fn spawn_supervisor(
         live_probe: None,
         live_seq: 0,
         live_ok: None,
+        live_no_signal_warned: false,
         do_class_keys: std::collections::BTreeSet::new(),
         do_deletions: std::collections::BTreeMap::new(),
         departing_snap_pending: std::collections::BTreeMap::new(),
@@ -2179,6 +2180,8 @@ struct Actor {
     /// Stage 4a: last proof of life for the active generation
     /// `(gen, at)`; seeded at first observation of a generation.
     live_ok: Option<(u64, Instant)>,
+    /// One-shot guard for the "watchdog has no signal" warning.
+    live_no_signal_warned: bool,
     /// P3c-2: every class key this actor has ever acquired — drives
     /// object-store cleanup on undeploy (leases themselves may be
     /// gone by then; the key list is the lifecycle record).
@@ -4025,6 +4028,13 @@ impl Actor {
             .clone()
             .or_else(|| active.spec.waituntil_endpoint.clone())
         else {
+            if !self.live_no_signal_warned {
+                self.live_no_signal_warned = true;
+                tracing::warn!(
+                    tenant = %self.tenant_id,
+                    "do liveness watchdog enabled but the active generation renders neither a heartbeat nor a waituntil endpoint; watchdog is inert (renewals never withheld)"
+                );
+            }
             return;
         };
         if !matches!(self.live_ok, Some((g, _)) if g == gen) {
@@ -6196,21 +6206,7 @@ impl Actor {
             _ => false,
         };
         let withhold_active = actor_late || self.do_workerd_stalled(now);
-        if withhold_active && self.active.as_ref().is_some_and(|g| !g.leases.is_empty()) {
-            crate::metrics::registry().inc(
-                "vrt_host_do_liveness_withheld_total",
-                &[
-                    ("tenant", &self.tenant_id),
-                    ("signal", if actor_late { "actor" } else { "workerd" }),
-                ],
-                1.0,
-            );
-            tracing::warn!(
-                tenant = %self.tenant_id,
-                signal = if actor_late { "actor" } else { "workerd" },
-                "do liveness stall: withholding placement lease renewal"
-            );
-        }
+        let withhold_signal = if actor_late { "actor" } else { "workerd" };
         // Renew active + draining (draining gens still write until exit).
         let mut renew_set = |leases: &mut Vec<DoLeaseEntry>,
                              is_active: bool,
@@ -6236,6 +6232,18 @@ impl Actor {
                 }
                 let t_renew = Instant::now();
                 let renew_res = if withhold {
+                    // Count/log only renewals actually withheld (inside
+                    // the renew window), not every stalled tick.
+                    crate::metrics::registry().inc(
+                        "vrt_host_do_liveness_withheld_total",
+                        &[("tenant", tenant), ("signal", withhold_signal)],
+                        1.0,
+                    );
+                    tracing::warn!(
+                        tenant = %tenant,
+                        signal = withhold_signal,
+                        "do liveness stall: withholding placement lease renewal"
+                    );
                     Err(crate::do_placement::PlacementError::Store(
                         std::io::Error::other("do-liveness-stalled"),
                     ))
@@ -9781,6 +9789,7 @@ mod tests {
             live_probe: None,
             live_seq: 0,
             live_ok: None,
+            live_no_signal_warned: false,
             do_class_keys: Default::default(),
             do_deletions: Default::default(),
             departing_snap_pending: Default::default(),
@@ -14793,5 +14802,49 @@ sleep 10
         assert!(!a.do_workerd_stalled(Instant::now()));
         a.on_live_probe_result(99, 1, true);
         assert_eq!(a.live_ok.map(|(g, _)| g), Some(99), "other gen result ignored");
+    }
+
+    /// The withheld counter counts actual withheld renewals: a stalled
+    /// host whose lease is not yet inside the renew window withholds
+    /// nothing; inside it, exactly one per attempt.
+    #[tokio::test]
+    async fn do_liveness_withheld_metric_counts_only_withheld_renewals() {
+        let (mut a, n, dir) = live_actor("live-metric", Some(Duration::from_secs(5)));
+        a.tenant_id = "withheld-metric-tenant".into();
+        let line = |a: &Actor| {
+            crate::metrics::registry()
+                .render()
+                .lines()
+                .filter(|l| {
+                    l.starts_with("vrt_host_do_liveness_withheld_total")
+                        && l.contains(a.tenant_id.as_str())
+                })
+                .count()
+        };
+        a.active = Some(fake_live_gen(&dir, wall_now_ms() + 36_000_000).await);
+        a.live_ok = Some((1, ago(30)));
+        a.service_do_leases(Instant::now());
+        assert_eq!(line(&a), 0, "outside the renew window nothing is withheld");
+        a.active = Some(fake_live_gen(&dir, wall_now_ms() + 120_000).await);
+        a.live_ok = Some((1, ago(30)));
+        a.service_do_leases(Instant::now());
+        assert_eq!(renews(&n), 0);
+        assert_eq!(line(&a), 1);
+    }
+
+    /// No heartbeat/waituntil endpoint: the watchdog is inert (renews as
+    /// before) and says so once.
+    #[tokio::test]
+    async fn do_liveness_without_signal_endpoint_warns_once_and_stays_inert() {
+        let (mut a, n, dir) = live_actor("live-nosig", Some(Duration::from_secs(5)));
+        let mut g = fake_live_gen(&dir, wall_now_ms() + 120_000).await;
+        g.spec.heartbeat_endpoint = None;
+        g.spec.waituntil_endpoint = None;
+        a.active = Some(g);
+        assert!(!a.live_no_signal_warned);
+        a.drive_do_liveness(Instant::now());
+        assert!(a.live_no_signal_warned);
+        a.service_do_leases(Instant::now());
+        assert_eq!(renews(&n), 1, "inert watchdog never withholds");
     }
 }

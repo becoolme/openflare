@@ -18,18 +18,25 @@
 //!
 //! A probe FAILURE is `Err` from `probe` (unreachable / timeout). A Pod
 //! that answers `ready = false` is alive (restoring) and counts as a
-//! pass. Pods excluded by an operator are never readmitted here: only
-//! Pods this loop excluded are tracked, and that set is in memory, so
-//! after a controller restart an auto-excluded Pod is treated like an
-//! operator exclusion and needs `POD_READMIT` (conservative). Replicas
-//! each run their own loop against the shared exclusion file; run it on
-//! one replica, or accept that two racing decisions can briefly exceed
-//! `max_excluded` by one per extra replica.
+//! pass. Each exclusion records its source (operator or auto) in the
+//! exclusion file; the loop readmits only pods recorded as auto, checked
+//! under the file lock at readmit time. An operator exclusion (including
+//! an operator readmit followed by a re-exclude, or an operator exclude
+//! of an auto-excluded pod) therefore is never auto-readmitted, and the
+//! ownership survives a controller restart. Files written before the
+//! source existed read as operator exclusions.
+//!
+//! Replicas sharing the state dir on one host serialize exclusion-file
+//! updates with an flock'd sidecar lock, but each runs its own loop: two
+//! racing decisions can briefly exceed `max_excluded` by one per extra
+//! replica (a wrong exclusion only causes unnecessary moves, never split
+//! brain), so run auto failover on one active controller. Replicas on
+//! different hosts do not share the file and are not coordinated.
 
 use crate::pod::PodChannel;
-use crate::pod_exclusion::PodExclusions;
+use crate::pod_exclusion::{ExclusionSource, PodExclusions};
 use serde::Deserialize;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
@@ -132,7 +139,6 @@ struct PodState {
 pub struct PodAutoFailover {
     cfg: PodAutoFailoverConfig,
     state: BTreeMap<String, PodState>,
-    auto_excluded: BTreeSet<String>,
     last_action: Option<Instant>,
 }
 
@@ -141,18 +147,12 @@ impl PodAutoFailover {
         Self {
             cfg,
             state: BTreeMap::new(),
-            auto_excluded: BTreeSet::new(),
             last_action: None,
         }
     }
 
     pub fn config(&self) -> &PodAutoFailoverConfig {
         &self.cfg
-    }
-
-    /// Pods this loop excluded and still owns.
-    pub fn auto_excluded(&self) -> &BTreeSet<String> {
-        &self.auto_excluded
     }
 
     fn cooling_down(&self, now: Instant) -> bool {
@@ -192,15 +192,15 @@ impl PodAutoFailover {
             .filter(|p| !configured.contains(*p))
             .cloned()
             .collect();
-        // An operator readmit releases our ownership.
-        self.auto_excluded.retain(|p| excluded.contains(p));
+        // Ownership is the persisted source: operator readmit / re-exclude
+        // clears it, and it survives a controller restart.
+        let auto_excluded = exclusions.auto_excluded();
 
         let mut events = Vec::new();
 
         // Recovery first (frees capacity), then new exclusions. At most
         // one action per tick; the cooldown then spaces further ones.
-        let recovered: Vec<String> = self
-            .auto_excluded
+        let recovered: Vec<String> = auto_excluded
             .iter()
             .filter(|p| {
                 self.state
@@ -213,9 +213,8 @@ impl PodAutoFailover {
             if self.cooling_down(now) {
                 events.push(PodAutoEvent::SuppressedCooldown(pod));
             } else {
-                match exclusions.readmit(&pod, &configured) {
+                match exclusions.readmit_with(&pod, &configured, ExclusionSource::Auto) {
                     Ok(()) => {
-                        self.auto_excluded.remove(&pod);
                         self.last_action = Some(now);
                         events.push(PodAutoEvent::Readmitted(pod));
                     }
@@ -245,9 +244,8 @@ impl PodAutoFailover {
                 events.push(PodAutoEvent::SuppressedCooldown(pod));
                 continue;
             }
-            match exclusions.exclude(&pod, &configured) {
+            match exclusions.exclude_with(&pod, &configured, ExclusionSource::Auto) {
                 Ok(()) => {
-                    self.auto_excluded.insert(pod.clone());
                     excluded.insert(pod.clone());
                     self.last_action = Some(now);
                     events.push(PodAutoEvent::Excluded(pod));
