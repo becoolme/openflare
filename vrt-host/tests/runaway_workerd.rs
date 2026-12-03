@@ -166,6 +166,9 @@ fn render_spec(fx: &Fixture, port: u16, hb_port: u16, gen: u64, runaway: Runaway
         ae_addr: String::new(),
         heartbeat_socket: "sock/vrt-heartbeat.sock".into(),
         waituntil_socket: String::new(),
+        container_agent_socket: String::new(),
+        container_egress_interceptor_image: String::new(),
+        container_session_id: String::new(),
         log_tail: vrt_config::LogTailParams::default(),
     };
     let out = render_tenant_config(&TenantRenderInput {

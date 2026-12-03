@@ -1196,6 +1196,35 @@ pub struct RenderConfig {
     /// absent → the restrictive default policy.
     #[serde(default)]
     pub egress_policy_file: Option<PathBuf>,
+    /// M2.2: per-tenant container-agent socket directory (platform cells).
+    /// The agent binds `<dir>/<seg(tenant)>.sock`; assemble derives the same
+    /// path. Facade-manifest mode only; static params files carry a verbatim
+    /// single-tenant socket instead.
+    #[serde(default)]
+    pub container_agent_dir: Option<PathBuf>,
+    /// Digest-pinned workerd egress-interceptor sidecar image. Platform
+    /// constant; tenants can never supply or widen it.
+    #[serde(default)]
+    pub container_egress_interceptor_image: Option<String>,
+    /// Directory containing `vrt-container-tenant/v1` descriptors consumed
+    /// by `vrt-container-agent-supervisor`. Facade-manifest platform mode only.
+    #[serde(default)]
+    pub container_agent_descriptor_dir: Option<PathBuf>,
+    /// Directory containing per-tenant activity HMAC secrets. The host writes
+    /// and the agent supervisor reads the same owner-only files.
+    #[serde(default)]
+    pub container_agent_secret_dir: Option<PathBuf>,
+    /// Host-only `container-registry-credentials.json` artifact written by the
+    /// cell-controller. Optional: anonymous public images do not need it, but
+    /// signed credential provenance fails closed without it.
+    #[serde(default)]
+    pub container_registry_credentials_file: Option<PathBuf>,
+    /// Dedicated runtime credential directory consumed by the agent supervisor
+    /// through `--registry-credential-dir`. vrt-host writes only the narrow
+    /// agent-facing credential files here.
+    #[serde(default)]
+    pub container_agent_registry_credential_dir: Option<PathBuf>,
+    /// Per-worker quotas: render the workerd `limits` block for quotas a
     /// Per-worker quotas: render the workerd `limits` block for quotas a
     /// worker declares (capnp mode only). The pinned workerd
     /// (`deploy/docker/workerd.lock`) carries the VRT limits patch, so
@@ -1868,7 +1897,8 @@ impl GeoIpConfig {
         // Mirror mode (`releasesApiUrl = ""`) has no API to supply a
         // download URL — `downloadUrl` is then the ONLY source and an
         // explicit empty string would leave the task error-looping.
-        if self.releases_api_url.as_deref() == Some("") && self.download_url.as_deref() == Some("") {
+        if self.releases_api_url.as_deref() == Some("") && self.download_url.as_deref() == Some("")
+        {
             return Err(ConfigError::Invalid(
                 "geoip mirror mode (releasesApiUrl=\"\") needs a downloadUrl",
             ));
@@ -2461,6 +2491,92 @@ impl HostConfig {
                             }
                         }
                     }
+                    if let Some(image) = &self.render.container_egress_interceptor_image {
+                        if !vrt_config::valid_digest_image_reference(image) {
+                            return Err(ConfigError::Parse(
+                                "containerEgressInterceptorImage digest",
+                            ));
+                        }
+                    }
+                    let descriptor_dir = self.render.container_agent_descriptor_dir.as_ref();
+                    let secret_dir = self.render.container_agent_secret_dir.as_ref();
+                    match (descriptor_dir, secret_dir) {
+                        (Some(d), Some(s)) => {
+                            let socket_dir = self.render.container_agent_dir.as_ref().ok_or(
+                                ConfigError::Parse(
+                                    "container agent provisioning requires containerAgentDir",
+                                ),
+                            )?;
+                            if !socket_dir.is_absolute() {
+                                return Err(ConfigError::InsecureDir("containerAgentDir"));
+                            }
+                            if !d.is_absolute() {
+                                return Err(ConfigError::InsecureDir(
+                                    "containerAgentDescriptorDir",
+                                ));
+                            }
+                            if !s.is_absolute() {
+                                return Err(ConfigError::InsecureDir("containerAgentSecretDir"));
+                            }
+                            if d == s || d == socket_dir || s == socket_dir {
+                                return Err(ConfigError::Parse(
+                                    "container agent directory conflict",
+                                ));
+                            }
+                        }
+                        (None, None) => {
+                            if self.render.container_agent_dir.is_some() {
+                                return Err(ConfigError::Parse(
+                                    "containerAgentDir requires containerAgentDescriptorDir+containerAgentSecretDir",
+                                ));
+                            }
+                        }
+                        _ => {
+                            return Err(ConfigError::Parse(
+                                "containerAgentDescriptorDir+containerAgentSecretDir",
+                            ));
+                        }
+                    }
+                    match (
+                        self.render.container_registry_credentials_file.as_ref(),
+                        self.render.container_agent_registry_credential_dir.as_ref(),
+                    ) {
+                        (Some(file), Some(runtime_dir)) => {
+                            if self.render.container_agent_descriptor_dir.is_none()
+                                || self.render.container_agent_secret_dir.is_none()
+                            {
+                                return Err(ConfigError::Parse(
+                                    "container registry credentials require container agent provisioning",
+                                ));
+                            }
+                            if !file.is_absolute() {
+                                return Err(ConfigError::InsecureDir(
+                                    "containerRegistryCredentialsFile",
+                                ));
+                            }
+                            if !runtime_dir.is_absolute() {
+                                return Err(ConfigError::InsecureDir(
+                                    "containerAgentRegistryCredentialDir",
+                                ));
+                            }
+                            if Some(runtime_dir)
+                                == self.render.container_agent_descriptor_dir.as_ref()
+                                || Some(runtime_dir)
+                                    == self.render.container_agent_secret_dir.as_ref()
+                                || Some(runtime_dir) == self.render.container_agent_dir.as_ref()
+                            {
+                                return Err(ConfigError::Parse(
+                                    "container registry credential directory conflict",
+                                ));
+                            }
+                        }
+                        (None, None) => {}
+                        _ => {
+                            return Err(ConfigError::Parse(
+                                "containerRegistryCredentialsFile+containerAgentRegistryCredentialDir",
+                            ));
+                        }
+                    }
                     if self
                         .render
                         .system_compat_date
@@ -2494,6 +2610,19 @@ impl HostConfig {
                     if self.render.binding_backend_dir.is_some() {
                         return Err(ConfigError::Parse(
                             "bindingBackendDir requires facadeManifest mode",
+                        ));
+                    }
+                    if self.render.container_agent_dir.is_some()
+                        || self.render.container_agent_descriptor_dir.is_some()
+                        || self.render.container_agent_secret_dir.is_some()
+                        || self.render.container_registry_credentials_file.is_some()
+                        || self
+                            .render
+                            .container_agent_registry_credential_dir
+                            .is_some()
+                    {
+                        return Err(ConfigError::Parse(
+                            "container agent platform wiring requires facadeManifest mode",
                         ));
                     }
                 }
@@ -2703,9 +2832,16 @@ impl HostConfig {
                 // re-loads them on every converge so rotations take
                 // effect without a restart. Params carry empty maps;
                 // assemble substitutes the fresh load.
-                Ok(crate::assemble::EmitMode::Capnp {
-                    params: file.into_params(Default::default(), Default::default())?,
-                })
+                let mut params = file.into_params(Default::default(), Default::default())?;
+                if self.render.facade_manifest.is_some() {
+                    if let Some(image) = &self.render.container_egress_interceptor_image {
+                        params.container_egress_interceptor_image = image.clone();
+                    }
+                    // Session is intentionally empty here: assemble derives
+                    // `session_id_for_tenant(tenant)` when containerAgentDir
+                    // is configured, keeping reaper and renderer on one scope.
+                }
+                Ok(crate::assemble::EmitMode::Capnp { params })
             }
             _ => Err(ConfigError::BadMode),
         }
@@ -2767,6 +2903,14 @@ struct RenderParamsFile {
     system_compat_date: String,
     #[serde(default)]
     system_compat_flags: Vec<String>,
+    /// M2.2 standalone/static-params container runtime triple. Platform
+    /// facade-manifest mode instead derives socket/session per tenant.
+    #[serde(default)]
+    container_agent_socket: String,
+    #[serde(default)]
+    container_egress_interceptor_image: String,
+    #[serde(default)]
+    container_session_id: String,
 }
 
 /// Serde mirror of `vrt_config::SystemDiskService`.
@@ -2786,10 +2930,7 @@ impl RenderParamsFile {
     /// `TryFrom`s — a malformed derived document fails closed here).
     fn into_params(
         self,
-        vars: std::collections::BTreeMap<
-            String,
-            std::collections::BTreeMap<String, String>,
-        >,
+        vars: std::collections::BTreeMap<String, std::collections::BTreeMap<String, String>>,
         secrets: std::collections::BTreeMap<
             String,
             std::collections::BTreeMap<String, vrt_config::SecretValue>,
@@ -2804,6 +2945,9 @@ impl RenderParamsFile {
             ae_addr: String::new(),          // per-tenant (assemble fills)
             heartbeat_socket: String::new(), // per-tenant (assemble fills)
             waituntil_socket: String::new(), // per-tenant (assemble fills)
+            container_agent_socket: self.container_agent_socket,
+            container_egress_interceptor_image: self.container_egress_interceptor_image,
+            container_session_id: self.container_session_id,
             log_tail: vrt_config::LogTailParams::default(),
             binding_backend_socket: self.binding_backend_socket,
             egress: self.egress.into(),
@@ -3175,17 +3319,30 @@ struct SystemWorkerToml {
 /// Serde mirror of `vrt_config::SystemBinding` — internally tagged on
 /// `type` like the manifest wire shape.
 #[derive(Debug, Deserialize)]
-#[serde(tag = "type", rename_all = "camelCase", rename_all_fields = "camelCase")]
+#[serde(
+    tag = "type",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase"
+)]
 enum SystemBindingToml {
-    WorkerLoader { name: String, max_workers: u32 },
+    WorkerLoader {
+        name: String,
+        max_workers: u32,
+    },
     Service {
         name: String,
         service: String,
         #[serde(default)]
         entrypoint: Option<String>,
     },
-    Text { name: String, value: String },
-    Json { name: String, value: String },
+    Text {
+        name: String,
+        value: String,
+    },
+    Json {
+        name: String,
+        value: String,
+    },
 }
 
 impl From<SystemWorkerToml> for vrt_config::SystemWorkerRef {
@@ -3321,7 +3478,8 @@ mod tests {
         std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(0o600)).unwrap();
 
         // Domain only ⇒ no routing (secure default, not a startup error).
-        let domain_only: PreviewConfig = toml::from_str("domain = \"preview.example.com\"").unwrap();
+        let domain_only: PreviewConfig =
+            toml::from_str("domain = \"preview.example.com\"").unwrap();
         assert!(domain_only.routing().unwrap().is_none());
 
         // Relative path ⇒ refused.
@@ -3680,7 +3838,10 @@ mod tests {
         assert_eq!(h.websocket.hibernation_replay_bytes(), 2048);
         let bad: IngressConfig =
             toml::from_str("[websocket]\nhibernationReplayBytes = 2048\n").unwrap();
-        assert!(bad.validate().is_err(), "window without hibernation is a config error");
+        assert!(
+            bad.validate().is_err(),
+            "window without hibernation is a config error"
+        );
         let bad: IngressConfig =
             toml::from_str("[websocket]\nhibernation = true\nhibernationReplayBytes = 512\n")
                 .unwrap();

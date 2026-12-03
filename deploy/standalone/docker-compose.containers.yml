@@ -1,0 +1,88 @@
+# VRT standalone containers overlay — development wiring for the
+# per-tenant container-agent supervisor. Use together with the base file:
+#
+#   docker compose \
+#     -f deploy/standalone/docker-compose.yml \
+#     -f deploy/standalone/docker-compose.containers.yml \
+#     up --build
+#
+# Required:
+#   VRT_CONTAINER_INTERCEPTOR_IMAGE=example/proxy@sha256:<64 hex>
+#
+# The supervisor derives the bare digest from that one reference at process
+# start, so the workerd image and agent platform authority cannot diverge.
+# VRT_CONTAINER_RUNTIME defaults to runc ONLY for this local development
+# overlay because stock Docker Desktop/Orbstack does not install runsc.
+# Production wiring must use runsc or fail closed.
+
+services:
+
+  # Containers REQUIRE host networking in this development overlay. workerd
+  # discovers the sidecar's Docker-published ingress port but dials it as
+  # 127.0.0.1:<port>; that is only truthful when vrt-host/workerd share the
+  # Docker host network namespace. The base bridge topology cannot represent
+  # that upstream assumption. This is intentionally local-development wiring:
+  # production vrt-host already runs on the host network. Compose port
+  # publishing is therefore disabled here and the ingress remains port 8080.
+  vrt-host:
+    network_mode: host
+    ports: !reset []
+
+  vrt-init:
+    command:
+      - init
+      - --root
+      - /data
+      - --cell
+      - ${VRT_CELL:-local}
+      - --tenant
+      - ${VRT_TENANT:-local}
+      - --workerd
+      - /usr/local/bin/workerd
+      - --ingress-listen
+      - 0.0.0.0:${VRT_PORT:-8080}
+      - --metrics-listen
+      - 0.0.0.0:9494
+      - --provider-metrics-listen
+      - 0.0.0.0:9493
+      - --vrt-sql-metrics-listen
+      - 0.0.0.0:9492
+      - --dev-allow-same-device-durability
+      - --enable-containers
+      - --container-egress-interceptor-image
+      - ${VRT_CONTAINER_INTERCEPTOR_IMAGE:?set a digest-pinned container egress interceptor image}
+
+  vrt-container-agent:
+    image: vrt-standalone:${VRT_IMAGE_TAG:-local}
+    pull_policy: never
+    # Host firewall reconciliation is the enforcement point for tenant bridge
+    # isolation. The agent must therefore evaluate iptables in the host network
+    # namespace; NET_ADMIN is scoped to this infrastructure service, never to
+    # tenant containers. This is intentionally narrower than privileged mode,
+    # and the agent already exclusively owns the real Docker socket.
+    network_mode: host
+    cap_add:
+      - NET_ADMIN
+    user: "${VRT_UID:-10001}:${VRT_GID:-10001}"
+    # Docker socket access without running as uid 0. Orbstack/Desktop exposes
+    # the socket as root:root 0660; on Linux set VRT_DOCKER_SOCKET_GID to the
+    # host docker group id. The agent is the ONLY service allowed to see the
+    # real socket — workerd/vrt-host receive only derived per-tenant sockets.
+    group_add:
+      - "${VRT_DOCKER_SOCKET_GID:-0}"
+    volumes:
+      - vrt-data:/data
+      - /var/run/docker.sock:/var/run/docker.sock
+    restart: unless-stopped
+    read_only: true
+    tmpfs:
+      - /tmp:rw,nosuid,nodev,noexec,size=16m
+    depends_on:
+      vrt-init:
+        condition: service_completed_successfully
+    environment:
+      VRT_CONTAINER_INTERCEPTOR_IMAGE: ${VRT_CONTAINER_INTERCEPTOR_IMAGE:?set a digest-pinned container egress interceptor image}
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - |
+        exec /usr/local/bin/vrt-container-agent-supervisor           --tenant-config-dir /data/container-agent/descriptors           --socket-dir /data/container-agent/sockets           --control-socket-dir /data/container-agent/control           --secret-dir /data/container-agent/secrets           --registry-credential-dir /data/container-agent/registry-credentials           --upstream /var/run/docker.sock           --policy-runtime "${VRT_CONTAINER_RUNTIME:-runc}"           --allow-runc-dev           --platform-allowed-digest "$${VRT_CONTAINER_INTERCEPTOR_IMAGE##*@}"           --reaper-inactivity-timeout-ms "${VRT_REAPER_INACTIVITY_TIMEOUT_MS:-300000}"           --reaper-sweep-interval-ms "${VRT_REAPER_SWEEP_INTERVAL_MS:-5000}"           --lease-store-fs-root /data/objstore/do           --lease-holder-id-file /data/container-agent/descriptors/lease-holder

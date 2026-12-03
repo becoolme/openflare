@@ -51,6 +51,95 @@ live on one device, so this quick-start stack passes
   service `command:` once (or recreate the volume) — otherwise
   `vrt-sql` exits with `VRT_SQL_DURABILITY_SAME_DEVICE`.
 
+## Experimental containers overlay
+
+`docker-compose.containers.yml` wires the per-tenant container-agent supervisor
+into the standalone stack without exposing the real Docker socket to workerd:
+
+```sh
+VRT_CONTAINER_INTERCEPTOR_IMAGE=example/proxy@sha256:<64 hex> \
+WORKERD_SOURCE=file WORKERD_SHA256=$WORKERD_SHA256 \
+docker compose \
+  -f deploy/standalone/docker-compose.yml \
+  -f deploy/standalone/docker-compose.containers.yml \
+  up --build
+```
+
+The overlay makes `of init` render the three container-agent directories plus
+the digest-pinned interceptor image into `vrt-host.toml`. Only the
+`vrt-container-agent` service mounts `/var/run/docker.sock`; vrt-host and
+workerd see only derived per-tenant agent sockets in the shared `/data` volume.
+The supervisor reads vrt-host's dynamic placement holder from
+`/data/container-agent/descriptors/lease-holder` and watches the fs placement
+root `/data/objstore/do` for lease-linked reclamation.
+
+The overlay also puts `vrt-host` on Docker host networking. This is not a
+cosmetic simplification: workerd discovers the sidecar's published ingress port
+but dials it as `127.0.0.1:<port>`, so workerd must share the Docker host
+network namespace for `getTcpPort()` to be truthful. Compose port publishing is
+disabled in the overlay and the ingress binds directly on `VRT_PORT` (default
+8080; the e2e uses 18089 to avoid collisions). Production already runs vrt-host
+on the host network; do not treat the bridge-network base compose topology as a
+valid containers topology.
+
+`e2e-containers.sh` is the executable acceptance gate. It builds the stack,
+deploys `examples/standalone-container` (digest-pinned nginx), verifies the
+unchanged CF-style `startAndWaitForPort`/`getTcpPort(80).fetch` path, and
+asserts exactly one initial app+sidecar pair for the invocation's isolated tenant
+session. With the example's `max_instances = 1`, it then verifies that a second
+Durable Object actor is rejected before its application container reaches
+Docker, that the original application container identity survives that rejection
+(so quota denial did not enter workerd's destructive same-name 409 retry path),
+that destroying the first application releases the cell-local quota,
+and that the second actor can subsequently start. Because workerd intentionally
+keeps per-actor network sidecars warm after failed or destroyed application
+starts, later assertions follow the sidecar actually joined by the active
+application rather than assuming those warm sidecars cannot exist. It also
+verifies the ownership-aware reaper end to end: the tenant
+descriptor must enable `reaper`, the managed pair must survive past the
+short development backstop timeout while workerd's automatic monitor wait is
+open, and an abrupt SIGKILL of vrt-host must cause the orphaned pair to be
+reclaimed. The development defaults are `VRT_REAPER_INACTIVITY_TIMEOUT_MS=5000`
+and `VRT_REAPER_SWEEP_INTERVAL_MS=1000`; operator overrides intentionally make
+the acceptance wait longer. Container workers must enable the
+`containers_pid_namespace` compatibility semantics (compatibility date
+`2026-04-01` or newer, or the explicit enable flag); the legacy host PID
+namespace shape is rejected at deploy time because the agent must never allow
+it.
+
+`e2e-private-registry-pull.sh` is the focused private-registry preparation
+acceptance. It starts a digest-pinned local registry requiring htpasswd auth,
+pushes a per-invocation private digest reference, installs a wrong runtime
+credential plus a v5 descriptor, proves that unauthorized preparation neither
+exposes the tenant socket nor creates exact private `RepoDigest` evidence,
+rotates the credential file without changing the descriptor, proves that the
+supervisor authenticates the real pull, then rotates to a second valid registry
+user, requires the healthy tenant agent to restart from the credential content
+hash, removes exact local evidence so the rotated credential must authenticate
+a fresh pull, and asserts that no password appears in logs. The test is
+deliberately supervisor-only descriptor injection: it validates live registry
+auth, pull evidence, rotation and redaction, but it is not a full control-plane
+or vrt-host artifact-distribution acceptance. Its default path is a full
+`up --build` acceptance; `VRT_PRIVATE_PULL_USE_EXISTING_IMAGE=1` (compose
+`--no-build`) is only a same-source development iteration hook after that image
+has already been built.
+
+The script's default path is a full zero-injection `up --build` acceptance.
+`VRT_USE_EXISTING_IMAGE=1` plus `VRT_OF_BINARY`, `VRT_HOST_BINARY`, or
+`VRT_AGENT_SUPERVISOR_BINARY` are explicit development iteration hooks only;
+they are useful when debugging one same-source binary without rebuilding the
+whole image, but they are not the final acceptance posture.
+
+This is development wiring, not production isolation: the default container
+runtime is `runc` because Docker Desktop/Orbstack does not install `runsc`;
+the overlay passes `--allow-runc-dev` as an explicit development acknowledgement.
+Set `VRT_CONTAINER_RUNTIME=runsc` only on a host where runsc is installed;
+production must use runsc or fail closed. On Linux set
+`VRT_DOCKER_SOCKET_GID` to the host docker socket group instead of the
+Orbstack/Desktop root-group default. The interceptor image must be pinned by
+digest; the supervisor derives the bare policy digest from the same full
+reference at process start so the two authorities cannot diverge.
+
 ## Monitoring and alerting (`--profile monitoring`)
 
 `docker compose --profile monitoring up` adds VictoriaMetrics, vmalert

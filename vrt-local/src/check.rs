@@ -194,6 +194,7 @@ pub(crate) fn validate_packed_worker_with_reference_stubs(
         observability: pkg.observability.clone(),
         streaming_tail_consumers: pkg.streaming_tail_consumers.clone(),
         durable_object_classes: own_durable_object_classes,
+        containers: pkg.containers.clone(),
         workflows: pkg.workflows.clone(),
         tail_consumers: pkg.tail_consumers.clone(),
         quotas: pkg.quotas.clone(),
@@ -227,6 +228,7 @@ pub(crate) fn validate_packed_worker_with_reference_stubs(
                 .get(reference_id)
                 .cloned()
                 .unwrap_or_default(),
+            containers: Vec::new(),
             workflows: Vec::new(),
             tail_consumers: Vec::new(),
             quotas: pkg.quotas.clone(),

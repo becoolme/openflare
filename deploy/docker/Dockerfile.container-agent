@@ -1,0 +1,29 @@
+# syntax=docker/dockerfile:1
+# vrt-container-agent — production image for the tenant-agent supervisor.
+# The supervisor is the only container allowed to mount the pod-local dockerd
+# upstream socket. vrt-host/workerd see only the derived per-tenant sockets.
+ARG RUST_IMAGE=rust:1.93.0-bookworm
+ARG DEBIAN_IMAGE=debian:bookworm-slim
+
+FROM ${RUST_IMAGE} AS builder
+WORKDIR /build
+COPY . .
+RUN set -eux; \
+    cargo build --release --locked -p vrt-container-agent --bin vrt-container-agent-supervisor; \
+    install -D -m 0755 target/release/vrt-container-agent-supervisor /out/vrt-container-agent-supervisor
+
+FROM ${DEBIAN_IMAGE} AS runtime
+ARG VRT_UID=10001
+ARG VRT_GID=10001
+RUN set -eux; \
+    apt-get update; \
+    apt-get install -y --no-install-recommends ca-certificates; \
+    rm -rf /var/lib/apt/lists/*; \
+    groupadd --system --gid "${VRT_GID}" vrt; \
+    useradd --system --uid "${VRT_UID}" --gid vrt --home-dir /data vrt; \
+    install -d -o vrt -g vrt -m 0700 /data /tmp
+COPY --from=builder /out/vrt-container-agent-supervisor /usr/local/bin/vrt-container-agent-supervisor
+USER vrt
+WORKDIR /data
+VOLUME ["/data"]
+CMD ["/usr/local/bin/vrt-container-agent-supervisor"]

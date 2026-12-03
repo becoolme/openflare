@@ -7,7 +7,8 @@
 # per-tenant workerd supervisor + ingress. cell-controller: desired-state
 # consumer / orchestrator. vrt-local: standalone (Docker) management plane.
 # vrt-sql: D1 / Durable Object SQL storage. vrt-objstore, vrt-metrics: shared
-# object-store and metrics helpers.
+# object-store and metrics helpers. vrt-container-agent: workerd-facing Docker
+# API compatibility agent.
 [workspace]
 resolver = "2"
 members = [
@@ -21,4 +22,5 @@ members = [
     "vrt-metrics",
     "vrt-objstore",
     "vrt-sql",
+    "vrt-container-agent",
 ]

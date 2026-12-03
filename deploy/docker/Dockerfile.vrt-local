@@ -49,10 +49,11 @@ RUN set -eux; \
       -p vrt-local --bin of \
       -p vrt-host --bin vrt-host \
       -p vrt-provider --bin vrt-provider \
-      -p vrt-sql --bin vrt-sql; \
+      -p vrt-sql --bin vrt-sql \
+      -p vrt-container-agent --bin vrt-container-agent-supervisor; \
     mkdir -p /out; \
     cp target/release/of target/release/vrt-host target/release/vrt-provider \
-       target/release/vrt-sql /out/; \
+       target/release/vrt-sql target/release/vrt-container-agent-supervisor /out/; \
     rm -rf target
 
 # The `of-bundler` helper: its own cargo workspace (rolldown's
@@ -120,13 +121,14 @@ ARG VRT_GID=10001
 # without them every external fetch dies at startup.
 RUN set -eux; \
     apt-get update; \
-    apt-get install -y --no-install-recommends ca-certificates; \
+    apt-get install -y --no-install-recommends ca-certificates iptables libcap2-bin; \
+    setcap cap_net_admin+ep /usr/sbin/xtables-nft-multi; \
     rm -rf /var/lib/apt/lists/*; \
     groupadd --system --gid "${VRT_GID}" vrt; \
     useradd --system --uid "${VRT_UID}" --gid vrt --home-dir /data vrt; \
     install -d -o vrt -g vrt -m 0700 /data /tmp /data/objstore
 
-COPY --from=builder /out/of /out/vrt-host /out/vrt-provider /out/vrt-sql /usr/local/bin/
+COPY --from=builder /out/of /out/vrt-host /out/vrt-provider /out/vrt-sql /out/vrt-container-agent-supervisor /usr/local/bin/
 # Co-install the bundler helper next to `of`: resolution step 4 of
 # vrt-local/src/bundle.rs, so `of deploy` bundles with no OF_BUNDLER
 # and no in-repo target dir. Fail the BUILD (not the first deploy) if

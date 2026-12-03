@@ -1418,6 +1418,8 @@ fn t13_config(netpolicy: bool) -> cell_controller::prod::ProdConfig {
         storage_purge: None,
         cache_purge: None,
         quotas: true,
+        containers: false,
+        container_registry_credentials: false,
         report: None,
     }
 }

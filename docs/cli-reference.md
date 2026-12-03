@@ -12,6 +12,7 @@ serializes against a running serve). Secret values come from stdin only
 ```text
 of init --root <dir> --cell <id> --tenant <id> [--mode capnp|stub]
          [--facade-dist <dir>] [--workerd <path>] [--ingress-listen <addr>]
+         [--enable-containers --container-egress-interceptor-image <ref@sha256:...>]
 of serve --root <dir> [--supervise] [--vrt-host-bin <p>] [--vrt-provider-bin <p>]
 of deploy --root <dir> <worker_dir>
 of deploy --preview --root <dir> <worker_dir>

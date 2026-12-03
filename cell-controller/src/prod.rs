@@ -109,6 +109,18 @@ pub struct ProdConfig {
     /// non-default quota (409, fail closed).
     #[serde(default)]
     pub quotas: bool,
+    /// Containers capability (ACK bit `containers`). Default false: enable
+    /// only after the control plane knows the key and the node agent/socket
+    /// runtime triple is provisioned; otherwise deploys fail closed instead
+    /// of rendering an inert container declaration.
+    #[serde(default)]
+    pub containers: bool,
+    /// Container registry credential provenance capability. Default false:
+    /// enable only after vrt-host has `containerRegistryCredentialsFile` +
+    /// `containerAgentRegistryCredentialDir` and the co-located supervisor is
+    /// launched with the same `--registry-credential-dir`.
+    #[serde(default)]
+    pub container_registry_credentials: bool,
     /// Periodic cell report (pod metrics + D1/queue stats + Workflow/DO
     /// instance listings). Absent → enabled with defaults when pods or
     /// `[d1sql]` are configured; `enabled = false` opts out.

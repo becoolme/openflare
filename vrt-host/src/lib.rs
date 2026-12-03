@@ -53,6 +53,8 @@ pub mod cache;
 pub mod wc_entry;
 pub mod cdn_cgi;
 pub mod config;
+pub mod container_provision;
+pub mod container_registry;
 pub mod control;
 pub mod cron_trigger;
 pub mod desired;

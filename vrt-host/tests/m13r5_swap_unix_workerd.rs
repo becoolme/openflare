@@ -114,6 +114,9 @@ fn params(do_dir: &Path, sock_dir: &Path) -> RuntimeParams {
         ae_addr: String::new(),
         heartbeat_socket: String::new(),
         waituntil_socket: sock_dir.join("vrt-wu.sock").to_string_lossy().into_owned(),
+        container_agent_socket: String::new(),
+        container_egress_interceptor_image: String::new(),
+        container_session_id: String::new(),
         log_tail: vrt_config::LogTailParams::default(),
     }
 }

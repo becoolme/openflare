@@ -145,6 +145,7 @@ pub fn worker(
         streaming_tail_consumers: vec![],
         preview: None,
         quotas: quotas(),
+        containers: vec![],
     }
 }
 
