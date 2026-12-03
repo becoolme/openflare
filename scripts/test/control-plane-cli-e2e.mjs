@@ -1460,6 +1460,21 @@ new_classes=["KvCounter"]
   const migrationStatus = JSON.parse(await run(['d1', 'migrations', 'status', 'cli-db', '--profile', 'e2e']))
   assert.deepEqual(migrationStatus.applied.map((x) => x.name), ['001_init', '002_json', '003_dir.sql', '10_nested/migration.sql', '9_nested/migration.sql', 'deep/11_deepest/migration.sql', 'deep/12_later/migration.sql'])
   assert.deepEqual(migrationStatus.pending, [])
+
+  // failure injection on the apply channel: a failed migration op surfaces
+  // the error — and must NOT land in the ledger, because a retry that
+  // NOOP-skips a never-applied migration strands the schema permanently
+  mkdirSync(join(tmp, 'd1fail', 'migrations'), { recursive: true })
+  writeFileSync(join(tmp, 'd1fail', 'main.js'), 'export default {}\n')
+  writeFileSync(join(tmp, 'd1fail', 'wrangler.toml'), 'name="d1fail"\nmain="main.js"\ncompatibility_date="2024-09-25"\n\n[[d1_databases]]\nbinding="DB"\ndatabase_name="cli-db"\nmigrations_dir="migrations"\n')
+  writeFileSync(join(tmp, 'd1fail', 'migrations', '001_force-fail.sql'), 'create table never_landed (id integer)')
+  assert.match(await runErr(['d1', 'migrations', 'apply', 'cli-db', '--profile', 'e2e'], '', join(tmp, 'd1fail')), /MIGRATIONS_APPLY op d1-op-\d+ FAILED: forced failure/)
+  // the retry failing again — rather than returning NOOP — is the proof the
+  // failed migration was never ledgered
+  assert.match(await runErr(['d1', 'migrations', 'apply', 'cli-db', '--profile', 'e2e'], '', join(tmp, 'd1fail')), /MIGRATIONS_APPLY op d1-op-\d+ FAILED/)
+  rmSync(join(tmp, 'd1fail', 'migrations', '001_force-fail.sql'))
+  writeFileSync(join(tmp, 'd1fail', 'migrations', '002_force-pending.sql'), 'create table never_done (id integer)')
+  assert.match(await runErr(['d1', 'migrations', 'apply', 'cli-db', '--profile', 'e2e'], '', join(tmp, 'd1fail')), /still PENDING/)
   const generation = 'gen-0123456789abcdef-0123456789abcdef.sqlite'
   const promoted = JSON.parse(await run(['d1', 'promote', 'cli-db', '--expected-epoch', '1', '--expected-lsn', '41', '--generation', generation, '--writer-addr', 'http://127.0.0.1:8092', '--reason', 'e2e', '--profile', 'e2e']))
   assert.equal(promoted.promoted, true)
