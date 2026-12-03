@@ -7,6 +7,7 @@
 #   scripts/fetch-workerd.sh --out DIR                    # binary + schema
 #   scripts/fetch-workerd.sh --out DIR --capnp-only       # schema only (fast)
 #   scripts/fetch-workerd.sh --out DIR --platform linux-arm64
+#   scripts/fetch-workerd.sh --out DIR --platform darwin-arm64   # Mac `of dev`
 #   scripts/fetch-workerd.sh --out DIR --lock other.lock  # alternate pin (testing)
 #
 # Supported lock sources (`source`, absent means "npm"):
@@ -33,7 +34,7 @@ PLATFORM=""
 CAPNP_ONLY=0
 
 usage() {
-  sed -n '2,27p' "$0" | sed 's/^# \{0,1\}//' >&2
+  sed -n '2,25p' "$0" | sed 's/^# \{0,1\}//' >&2
   exit 2
 }
 
@@ -58,6 +59,8 @@ if [ -z "$PLATFORM" ]; then
   case "$(uname -s):$(uname -m)" in
     Linux:x86_64) PLATFORM=linux-x64 ;;
     Linux:aarch64|Linux:arm64) PLATFORM=linux-arm64 ;;
+    Darwin:arm64) PLATFORM=darwin-arm64 ;;
+    Darwin:x86_64) PLATFORM=darwin-x64 ;;
     *)
       # The schema is platform-independent; any artifact entry can supply it.
       if [ "$CAPNP_ONLY" = 1 ]; then

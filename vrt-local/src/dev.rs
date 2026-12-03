@@ -682,14 +682,16 @@ fn resolve_workerd(opts: &DevOptions) -> Result<DevRuntime, LocalError> {
 }
 
 /// `deploy/docker/workerd.lock` pins real workerd binaries per
-/// platform artifact (`binarySha256`). Platforms without a pinned
-/// digest (macOS, linux-arm64) cannot be verified — dev then requires
+/// platform artifact (`binarySha256`). A platform the lock has no
+/// digest for (e.g. a release without a macOS leg) cannot be verified — dev then requires
 /// the explicit `--allow-unpinned-workerd` opt-out so the bypass is a
 /// decision, not an accident.
 pub(crate) fn verify_workerd_pin(path: &Path, allow_unpinned: bool) -> Result<bool, LocalError> {
     let platform = match (std::env::consts::OS, std::env::consts::ARCH) {
         ("linux", "x86_64") => Some("linux-x64"),
         ("linux", "aarch64") => Some("linux-arm64"),
+        ("macos", "aarch64") => Some("darwin-arm64"),
+        ("macos", "x86_64") => Some("darwin-x64"),
         _ => None,
     };
     #[derive(Deserialize)]
@@ -1093,8 +1095,8 @@ mod tests {
 
     #[test]
     fn unpinned_platform_requires_explicit_opt_out() {
-        // On platforms without a lock artifact (macOS, linux-arm64
-        // has no binarySha256) a real workerd is unverifiable — dev
+        // A fake binary is refused either way: on a platform the
+        // lock pins it is a digest mismatch, on an unpinned one dev
         // must refuse unless --allow-unpinned-workerd is passed.
         let dir = tmpdir();
         let bin = dir.join("fake-workerd");

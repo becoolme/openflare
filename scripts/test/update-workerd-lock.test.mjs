@@ -103,6 +103,31 @@ test("rejects a missing asset digest", () => {
   assert.throws(() => buildLock(bad), /workerd-linux-x64\.gz/);
 });
 
+test("pins optional macOS legs when the release ships them", () => {
+  const m = manifest();
+  m.binaries["darwin-arm64"] = SHA_B;
+  m.assets["workerd-darwin-arm64.gz"] = SHA;
+  const lock = buildLock(m);
+  assert.deepEqual(Object.keys(lock.artifacts), ["linux-x64", "linux-arm64", "darwin-arm64"]);
+  assert.deepEqual(lock.artifacts["darwin-arm64"], {
+    url: "https://github.com/becoolme/workerd/releases/download/vrt-20261121-abc1234/workerd-darwin-arm64.gz",
+    archiveSha256: SHA,
+    binarySha256: SHA_B,
+    capnpUrl:
+      "https://github.com/becoolme/workerd/releases/download/vrt-20261121-abc1234/workerd.capnp",
+    capnpSha256: SHA,
+  });
+});
+
+test("rejects a half-published macOS leg", () => {
+  const onlyBinary = manifest();
+  onlyBinary.binaries["darwin-arm64"] = SHA;
+  assert.throws(() => buildLock(onlyBinary), /workerd-darwin-arm64\.gz/);
+  const onlyAsset = manifest();
+  onlyAsset.assets["workerd-darwin-x64.gz"] = SHA;
+  assert.throws(() => buildLock(onlyAsset), /darwin-x64/);
+});
+
 test("serializes with two-space indentation and a trailing newline", () => {
   const text = serializeLock(buildLock(manifest()));
   assert.ok(text.endsWith("}\n"));

@@ -21,7 +21,15 @@
 /// Dockerfile's `test -s` build gate and documented next to
 /// `trustBrowserCas` in `vrt-config/src/capnp.rs`. Do not scatter this
 /// literal through the codebase.
+#[cfg(not(target_os = "macos"))]
 pub const CA_BUNDLE_PATH: &str = "/etc/ssl/certs/ca-certificates.crt";
+
+/// macOS (`of dev` on a developer Mac) has no Debian bundle; the
+/// system-shipped PEM bundle lives here. Without this the probe logs a
+/// false "trust store unavailable" ERROR on every Mac dev start even
+/// though workerd's egress TLS verifies fine.
+#[cfg(target_os = "macos")]
+pub const CA_BUNDLE_PATH: &str = "/etc/ssl/cert.pem";
 
 /// What [`check`] found — the reason goes to the log/metric, never to
 /// tenants.
