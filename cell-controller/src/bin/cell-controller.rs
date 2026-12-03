@@ -3,12 +3,12 @@
 //! Config (TOML):
 //! ```toml
 //! cell_id = "cluster-abc"
-//! control_plane_url = "http://vibeploy-control.internal"
+//! control_plane_url = "http://openflare-control.internal"
 //! token_file = "/var/run/secrets/vrt/cell-token"
 //! health_listen = "0.0.0.0:9090"
 //! poll_interval_secs = 10
 //! cron_holder = "cell-controller-0"
-//! fence_file = "/var/lib/vibeploy-cell/revision-fence.json"
+//! fence_file = "/var/lib/openflare-cell/revision-fence.json"
 //! # allow_insecure_http = true   # local/test ONLY — production must use https
 //! [[trusted_keys]]
 //! keyId = "..."
