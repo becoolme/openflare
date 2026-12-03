@@ -283,11 +283,12 @@ impl Migrator {
     /// takeover (stage 1); the RPO is the holder's un-uploaded tail.
     ///
     /// The dead-marker reserves epoch+1 for `reserved_for` (the target
-    /// cell's holder id) until `reserve_ms`, so the target's ordinary
-    /// converge `acquire` takes `N+1` immediately (no `expires +
-    /// margin` wait) while any other acquirer, including the fenced
-    /// source respawning, gets `Reserved`. A still-alive partitioned
-    /// holder fails its next renew with `Fenced` and kills its writer.
+    /// cell's holder id), so any other acquirer, including the fenced
+    /// source respawning, gets `Reserved`. It keeps the old lease's
+    /// expiry: the target's converge `acquire` gets `Fenced` until
+    /// `expires + margin`, then takes `N+1`. A still-alive holder fails
+    /// its next renew and stops writing by `expires - margin`, so a
+    /// wrong "lost" verdict cannot produce two writers.
     ///
     /// Fails closed: `expect_epoch` must equal the current record epoch
     /// (a moved-on record, e.g. a live E+1 on another cell, is never
@@ -336,7 +337,7 @@ impl Migrator {
             }
         }
         self.placement
-            .fence_for_migration(
+            .fence_for_failover(
                 scope,
                 PlacementEpoch(rec.epoch),
                 reserved_for,

@@ -247,16 +247,21 @@ comes back first, nothing is lost.
      `/v1/do/failover-fence` on the loopback control listener of a
      surviving `vrt-host` that shares the placement object store with the
      lost cell (`Migrator::failover_fence`, `vrt-host/src/do_migration.rs`).
-   - Semantics are `do-migrate`'s fence stage (`fence_for_migration`:
-     dead-marker plus a reservation of `epoch+1` for the named holder) with no
-     final snapshot and no wait for the writer to die. The restore baseline is
-     the dead holder's last committed snapshot plus its uploaded WAL chain, as
-     in stage 1. RPO is the holder's un-uploaded tail.
+   - Semantics are `fence_for_failover`: a dead-marker plus a reservation of
+     `epoch+1` for the named holder, like `do-migrate`'s fence stage, but with
+     no final snapshot, and the marker keeps the old lease's `expires_at_ms`.
+     The restore baseline is the dead holder's last committed snapshot plus
+     its uploaded WAL chain, as in stage 1. RPO is the holder's un-uploaded
+     tail.
    - The target cell's normal converge (the control plane moving the tenant's
-     cell assignment) then acquires `N+1` at once, with no `expires + margin`
-     wait, and restores. Every other acquirer, including the fenced source
-     respawning, gets `Reserved` until `reserve_ms` lapses (the reservation
-     auto-releases, so an abandoned failover cannot wedge the class).
+     cell assignment) gets `Fenced` until the old `expires + margin`, then
+     acquires `N+1` and restores. The fence does not shorten the wait: nobody
+     waited for the old writer to die, so the lease term is what guarantees
+     it stopped. What the fence adds is that the old holder can no longer
+     renew, and that every other acquirer, including the fenced source
+     respawning, gets `Reserved` until `reserve_ms` past that point (the
+     reservation auto-releases, so an abandoned failover cannot wedge the
+     class).
    - Fails closed: `--expect-epoch` must equal the record's epoch (a record
      already at a live `N+1` is never fenced); `--reserved-for` is required
      (no self-reserve default for a lost source); a class held by the host

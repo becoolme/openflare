@@ -88,8 +88,10 @@ shares the placement object store, and the target cell's placement holder id.
    returns `alreadyFenced: true`. A `409` means the epoch moved, the class is
    held by the host you called, or another target holds the reservation.
 4. Move the tenant's cell assignment to the target cell (control plane). The
-   target's launch acquires `epoch + 1` immediately. A launch on any other
-   holder is refused `Reserved` until `reserve_ms` lapses.
+   target's launch is refused `Fenced` until the old lease's `expires +
+   margin` (at most one lease term after the fence; the supervisor retries),
+   then acquires `epoch + 1`. A launch on any other holder is refused
+   `Reserved` until `reserve_ms` past that point.
 5. Verify as drill A step 5: record `epoch` = old + 1, `holder` = target,
    uploaded values present, only the un-uploaded tail may be missing.
 6. If the lost cell returns, its renew is `Fenced` and its writer stops; discard

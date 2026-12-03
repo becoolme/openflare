@@ -490,12 +490,13 @@ fn migrator(
     }
 }
 
-/// Lost cell A still holds an UNEXPIRED lease. Without the operator
-/// fence B must wait it out; after the fence B takes N+1 at once,
-/// restores snapshot + A's uploaded WAL chain, and nobody else (incl.
-/// A's respawn) can take the class while it is reserved for B.
+/// Lost cell A still holds an UNEXPIRED lease (and may be alive). The
+/// operator fence stops A renewing and reserves N+1 for B, but B still
+/// waits out A's old `expires + margin` so the two never write at once;
+/// then B takes N+1, restores snapshot + A's uploaded WAL chain, and
+/// nobody else (incl. A's respawn) can take the class meanwhile.
 #[test]
-fn failover_fence_lets_target_take_over_before_expiry_and_restore() {
+fn failover_fence_reserves_target_and_waits_out_old_lease() {
     let tmp = tmpdir("fence");
     let (now, clk) = clock();
     let store: Arc<dyn ObjectStore> = Arc::new(MemoryStore::new());
@@ -532,6 +533,7 @@ fn failover_fence_lets_target_take_over_before_expiry_and_restore() {
         Err(PlacementError::Fenced { .. })
     ));
 
+    let a_expires = b.record(&sc_b).unwrap().unwrap().expires_at_ms;
     let out = mig.failover_fence(&sc_b, "pod-b", epoch_a.0).unwrap();
     assert_eq!(out.fenced_epoch, epoch_a.0);
     assert_eq!(out.previous_holder, "pod-a");
@@ -547,18 +549,30 @@ fn failover_fence_lets_target_take_over_before_expiry_and_restore() {
         a.renew(&sc_a, epoch_a),
         Err(PlacementError::Fenced { .. })
     ));
-    // Another cell, and the fenced source's respawn, cannot take it.
+    // Another cell, and the fenced source's respawn, cannot take it
+    // (inside the old lease they hit the expiry gate first).
     let sc_c = scope(tmp.join("c"));
+    assert!(matches!(
+        c.acquire(&sc_c),
+        Err(PlacementError::Fenced { .. } | PlacementError::Reserved { .. })
+    ));
+    assert!(matches!(
+        a.acquire(&sc_a),
+        Err(PlacementError::Fenced { .. } | PlacementError::Reserved { .. })
+    ));
+
+    // Inside A's old lease even the reserved target is refused: A may
+    // still be writing until `expires - margin`.
+    assert!(matches!(
+        b.acquire(&sc_b),
+        Err(PlacementError::Fenced { .. })
+    ));
+    // Past `expires + margin`: still reserved for B against others.
+    now.store(a_expires + MARGIN_MS + 1, Ordering::SeqCst);
     assert!(matches!(
         c.acquire(&sc_c),
         Err(PlacementError::Reserved { .. })
     ));
-    assert!(matches!(
-        a.acquire(&sc_a),
-        Err(PlacementError::Reserved { .. })
-    ));
-
-    // B takes N+1 immediately (still inside A's old lease) and restores.
     let lease_b = b.acquire(&sc_b).unwrap();
     assert_eq!(lease_b.epoch.0, epoch_a.0 + 1);
     let report = takeover_restore(&store, &b, &sc_b);
@@ -573,7 +587,7 @@ fn failover_fence_lets_target_take_over_before_expiry_and_restore() {
 #[test]
 fn failover_fence_refuses_local_holder_missing_record_and_moved_on() {
     let tmp = tmpdir("fence-refuse");
-    let (_now, clk) = clock();
+    let (now, clk) = clock();
     let store: Arc<dyn ObjectStore> = Arc::new(MemoryStore::new());
     let a = ManifestDoPlacement::new(store.clone(), "pod-a", LEASE_MS, MARGIN_MS)
         .with_clock(clk.clone());
@@ -597,9 +611,11 @@ fn failover_fence_refuses_local_holder_missing_record_and_moved_on() {
     let ops =
         ManifestDoPlacement::new(store.clone(), "ops", LEASE_MS, MARGIN_MS).with_clock(clk.clone());
     let mig_ops = migrator(&store, ops, &tmp);
+    let a_expires = a.record(&sc).unwrap().unwrap().expires_at_ms;
     mig_ops.failover_fence(&sc, "pod-b", lease.epoch.0).unwrap();
     let b = ManifestDoPlacement::new(store.clone(), "pod-b", LEASE_MS, MARGIN_MS)
         .with_clock(clk.clone());
+    now.store(a_expires + MARGIN_MS + 1, Ordering::SeqCst);
     let lb = b.acquire(&sc).unwrap();
     assert!(mig_ops.failover_fence(&sc, "pod-d", lease.epoch.0).is_err());
     b.renew(&sc, lb.epoch).unwrap();
