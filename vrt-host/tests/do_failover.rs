@@ -670,3 +670,96 @@ fn failover_marker_expiry_survives_replan_and_lapsed_reservation_refreshes() {
     ));
     b.acquire(&sc).unwrap();
 }
+
+/// `POST /v1/do/failover-fence` through the real admin router:
+/// idempotency-key mismatch and bad `reservedFor` -> 400, stale epoch
+/// -> 409, success -> 200 with the fence summary, replay ->
+/// `alreadyFenced`. Router state is built over `MemoryStore` and the
+/// shared injectable clock.
+#[tokio::test]
+async fn failover_fence_http_route_status_codes_and_idempotency() {
+    use axum::body::Body;
+    use axum::http::{Request, StatusCode};
+    use tower::ServiceExt;
+    use vrt_host::do_migration::admin::{router, AdminState};
+    use vrt_host::supervisor::{DoStorageView, TenantRegistry};
+
+    let tmp = tmpdir("fence-http");
+    let (_now, clk) = clock();
+    let store: Arc<dyn ObjectStore> = Arc::new(MemoryStore::new());
+    let a = ManifestDoPlacement::new(store.clone(), "pod-a", LEASE_MS, MARGIN_MS)
+        .with_clock(clk.clone());
+    let sc = scope(tmp.join("a"));
+    std::fs::create_dir_all(&sc.class_dir).unwrap();
+    let lease = a.acquire(&sc).unwrap();
+    let epoch = lease.epoch.0;
+
+    let registry = TenantRegistry::new();
+    registry
+        .get_or_create("team")
+        .set_do_storage_view(Some(DoStorageView {
+            tenant_dir: tmp.clone(),
+            worker_classes: std::collections::BTreeMap::from([("w".to_string(), vec![CK.into()])]),
+        }));
+    // class_dir resolves to tmp/w/CK.
+    let ops =
+        ManifestDoPlacement::new(store.clone(), "ops", LEASE_MS, MARGIN_MS).with_clock(clk.clone());
+    let app = router(AdminState {
+        migrator: Arc::new(migrator(&store, ops, &tmp)),
+        registry,
+        seen: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+    });
+
+    let call = |key: String, expect: u64, reserved: &str| {
+        let app = app.clone();
+        let body = serde_json::json!({
+            "tenantId": "team", "workerId": "w", "uniqueKey": CK,
+            "expectEpoch": expect, "reservedFor": reserved,
+        });
+        async move {
+            let resp = app
+                .oneshot(
+                    Request::post("/v1/do/failover-fence")
+                        .header("content-type", "application/json")
+                        .header("x-vrt-do-migrate-key", key)
+                        .body(Body::from(body.to_string()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            let code = resp.status();
+            let bytes = axum::body::to_bytes(resp.into_body(), 1 << 20)
+                .await
+                .unwrap();
+            let json: serde_json::Value =
+                serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null);
+            (code, json)
+        }
+    };
+    let key = |e: u64| format!("team:w:{CK}:{e}");
+
+    let (code, _) = call("wrong".into(), epoch, "pod-b").await;
+    assert_eq!(code, StatusCode::BAD_REQUEST, "idempotency mismatch");
+    let (code, _) = call(key(epoch), epoch, "pod/b").await;
+    assert_eq!(code, StatusCode::BAD_REQUEST, "reservedFor shape");
+    let (code, _) = call(key(epoch + 3), epoch + 3, "pod-b").await;
+    assert_eq!(code, StatusCode::CONFLICT, "epoch mismatch");
+    // None of the refusals fenced anything.
+    assert_eq!(a.record(&sc).unwrap().unwrap().holder, "pod-a");
+
+    let (code, j) = call(key(epoch), epoch, "pod-b").await;
+    assert_eq!(code, StatusCode::OK);
+    assert_eq!(j["ok"], true);
+    assert_eq!(j["fencedEpoch"], epoch);
+    assert_eq!(j["targetEpoch"], epoch + 1);
+    assert_eq!(j["previousHolder"], "pod-a");
+    assert_eq!(j["alreadyFenced"], false);
+    assert_eq!(j["reservedFor"], "pod-b");
+
+    let (code, j) = call(key(epoch), epoch, "pod-b").await;
+    assert_eq!(code, StatusCode::OK);
+    assert_eq!(j["alreadyFenced"], true);
+    // A different target is refused while the reservation holds.
+    let (code, _) = call(key(epoch), epoch, "pod-c").await;
+    assert_eq!(code, StatusCode::CONFLICT);
+}

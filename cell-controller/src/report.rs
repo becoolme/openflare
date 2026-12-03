@@ -1917,6 +1917,91 @@ vrt_tenant_memory_rss_bytes{{tenant_id="team"}} 1024
     }
 
     #[tokio::test]
+    async fn do_class_entries_carry_takeover_status_only_when_known() {
+        use crate::pod_exclusion::{TakeoverStatus, TakeoverView};
+        let desired = {
+            let fixture: serde_json::Value = serde_json::from_str(include_str!(
+                "../../snapshot-protocol/fixtures/ts_compute_desired.json"
+            ))
+            .unwrap();
+            let envelope: serde_json::Value =
+                serde_json::from_str(fixture["envelope"].as_str().unwrap()).unwrap();
+            serde_json::from_value::<ComputeDesired>(envelope["payload"].clone()).unwrap()
+        };
+        let assignments = BTreeMap::from([(
+            "pod-0".to_string(),
+            PodAssignment {
+                pod_id: "pod-0".into(),
+                revision: 1,
+                payload_digest: "a".repeat(64),
+                envelope_digest: String::new(),
+                generated_at: String::new(),
+                workers: ["worker-a", "worker-b"]
+                    .iter()
+                    .map(|w| crate::assign::AssignedWorker {
+                        tenant_id: "team-001".into(),
+                        worker_id: (*w).into(),
+                    })
+                    .collect(),
+            },
+        )]);
+        let run = |view: Option<std::sync::Arc<TakeoverView>>| {
+            let desired = desired.clone();
+            let assignments = assignments.clone();
+            async move {
+                let pushes = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+                let mut reporter = Reporter::new(
+                    MemoryIo {
+                        pushes: pushes.clone(),
+                        gates: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+                    },
+                    "cell-001",
+                );
+                if let Some(v) = view {
+                    reporter = reporter.with_takeover(v);
+                }
+                reporter
+                    .tick(&desired, &assignments, 1_060_000)
+                    .await
+                    .unwrap();
+                let report = pushes.lock().unwrap()[0].clone();
+                report
+            }
+        };
+
+        // No view: field absent from the wire.
+        let report = run(None).await;
+        let json = serde_json::to_string(&report).unwrap();
+        assert!(!json.contains("takeover"), "{json}");
+
+        // View that knows nothing about the tenant: still absent.
+        let report = run(Some(std::sync::Arc::new(TakeoverView::default()))).await;
+        assert!(!serde_json::to_string(&report).unwrap().contains("takeover"));
+
+        // Known status: every DO class set carries it, camelCase wire.
+        let view = std::sync::Arc::new(TakeoverView::default());
+        view.replace(BTreeMap::from([(
+            "team-001".to_string(),
+            TakeoverStatus::WaitingForLease,
+        )]));
+        let report = run(Some(view)).await;
+        let sets: Vec<&InstanceSet> = report
+            .resources
+            .as_ref()
+            .unwrap()
+            .durable_objects
+            .values()
+            .flat_map(|m| m.values())
+            .collect();
+        assert!(!sets.is_empty());
+        assert!(sets
+            .iter()
+            .all(|s| s.takeover.as_deref() == Some("waiting-for-lease")));
+        let v = serde_json::to_value(sets[0]).unwrap();
+        assert_eq!(v["takeover"], "waiting-for-lease");
+    }
+
+    #[tokio::test]
     async fn reporter_feeds_the_persistent_do_alarm_index() {
         let desired = {
             let fixture: serde_json::Value = serde_json::from_str(include_str!(

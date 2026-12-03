@@ -207,7 +207,7 @@ impl PodExclusions {
         }
         let _lock = self.path.as_deref().map(FileLock::acquire);
         let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
-        let mut next = self.fresh(&cache);
+        let mut next = self.fresh(&cache)?;
         if next.excluded.contains(pod_id) {
             // Already excluded: an operator request claims ownership; an
             // auto request never steals an operator exclusion.
@@ -249,7 +249,7 @@ impl PodExclusions {
         }
         let _lock = self.path.as_deref().map(FileLock::acquire);
         let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
-        let mut next = self.fresh(&cache);
+        let mut next = self.fresh(&cache)?;
         if source == ExclusionSource::Auto && !next.auto.contains(pod_id) {
             return Ok(());
         }
@@ -260,10 +260,13 @@ impl PodExclusions {
         self.store(&mut cache, next)
     }
 
-    fn fresh(&self, cache: &ExclusionState) -> ExclusionState {
+    /// State to modify under the lock. A failed re-read FAILS the
+    /// mutation (never writes from the cache, which could clobber a
+    /// newer write by another replica).
+    fn fresh(&self, cache: &ExclusionState) -> Result<ExclusionState, ExclusionError> {
         match &self.path {
-            Some(p) => read_file(p).unwrap_or_else(|_| cache.clone()),
-            None => cache.clone(),
+            Some(p) => read_file(p).map_err(ExclusionError::Persist),
+            None => Ok(cache.clone()),
         }
     }
 
@@ -570,6 +573,28 @@ mod tests {
             .unwrap()
             .excluded()
             .is_empty());
+    }
+
+    #[test]
+    fn mutation_fails_without_writing_when_reread_fails_under_lock() {
+        let dir = tmp("reread-fail");
+        let path = exclusion_path(&dir);
+        let ex = PodExclusions::open(Some(path.clone())).unwrap();
+        ex.exclude("a", &pods()).unwrap();
+        // Another replica's newer (but here unreadable-to-us) content.
+        let bad = b"{not json".to_vec();
+        std::fs::write(&path, &bad).unwrap();
+        assert!(matches!(
+            ex.exclude("b", &pods()),
+            Err(ExclusionError::Persist(_))
+        ));
+        assert!(matches!(
+            ex.readmit("a", &pods()),
+            Err(ExclusionError::Persist(_))
+        ));
+        assert_eq!(std::fs::read(&path).unwrap(), bad);
+        // Read-only view keeps last good set.
+        assert!(ex.excluded().contains("a"));
     }
 
     #[test]

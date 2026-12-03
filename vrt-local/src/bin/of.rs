@@ -6077,6 +6077,38 @@ async fn cmd_secret(args: &[String]) -> Result<(), String> {
 /// vrt-host loopback control listener (same trust model as cron:
 /// loopback-only listener; idempotency header mirrors the body's
 /// identity so a replay can never re-drive a fence).
+/// Pure request builder for `of do-failover-fence`: returns
+/// `(json body, x-vrt-do-migrate-key, path)`.
+fn build_failover_fence_request(
+    tenant: &str,
+    worker: &str,
+    class: &str,
+    expect_epoch: &str,
+    reserved_for: &str,
+) -> Result<(String, String, &'static str), String> {
+    let ee: u64 = expect_epoch
+        .parse()
+        .map_err(|_| "--expect-epoch must be u64")?;
+    let rf = reserved_for;
+    if rf.is_empty()
+        || rf.len() > 64
+        || !rf
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
+        return Err("--reserved-for must be a holder id (alnum/-/_, <=64)".into());
+    }
+    Ok((
+        serde_json::json!({
+            "tenantId": tenant, "workerId": worker, "uniqueKey": class,
+            "expectEpoch": ee, "reservedFor": rf,
+        })
+        .to_string(),
+        format!("{tenant}:{worker}:{class}:{ee}"),
+        "/v1/do/failover-fence",
+    ))
+}
+
 fn cmd_do_admin(args: &[String], op: &str) -> Result<(), String> {
     use std::io::{Read, Write};
     let root_s = arg(args, "--root").ok_or("--root required")?;
@@ -6114,23 +6146,8 @@ fn cmd_do_admin(args: &[String], op: &str) -> Result<(), String> {
     let base = base.ok_or("vrt-host.toml has no controlListen")?;
     let (body, key, path) = if op == "failover-fence" {
         let ee = arg(args, "--expect-epoch").ok_or("--expect-epoch required")?;
-        let ee: u64 = ee.parse().map_err(|_| "--expect-epoch must be u64")?;
         let rf = arg(args, "--reserved-for").ok_or("--reserved-for <holderId> required")?;
-        if rf.is_empty()
-            || rf.len() > 64
-            || !rf
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
-        {
-            return Err("--reserved-for must be a holder id (alnum/-/_, <=64)".into());
-        }
-        (
-            format!(
-                "{{\"tenantId\":\"{tenant}\",\"workerId\":\"{worker}\",\"uniqueKey\":\"{class}\",\"expectEpoch\":{ee},\"reservedFor\":\"{rf}\"}}"
-            ),
-            format!("{tenant}:{worker}:{class}:{ee}"),
-            "/v1/do/failover-fence",
-        )
+        build_failover_fence_request(tenant, &worker, class, ee, rf)?
     } else if op == "migrate" {
         let te = arg(args, "--target-epoch").ok_or("--target-epoch required")?;
         let te: u64 = te.parse().map_err(|_| "--target-epoch must be u64")?;
@@ -6237,6 +6254,30 @@ async fn cmd_queue_http(args: &[String], pos: &[String]) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn failover_fence_request_shape() {
+        let class = "d".repeat(64);
+        let (body, key, path) =
+            build_failover_fence_request("t1", "w_1", &class, "7", "pod-b").unwrap();
+        assert_eq!(path, "/v1/do/failover-fence");
+        assert_eq!(key, format!("t1:w_1:{class}:7"));
+        let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(v["tenantId"], "t1");
+        assert_eq!(v["workerId"], "w_1");
+        assert_eq!(v["uniqueKey"], class.as_str());
+        assert_eq!(v["expectEpoch"], 7);
+        assert_eq!(v["reservedFor"], "pod-b");
+        assert_eq!(v.as_object().unwrap().len(), 5);
+        // Leading-zero epochs normalise so the key matches the body.
+        let (_, key, _) = build_failover_fence_request("t1", "w", &class, "007", "p").unwrap();
+        assert!(key.ends_with(":7"));
+        for bad in ["", "a/b", "a b", &"x".repeat(65)] {
+            assert!(build_failover_fence_request("t", "w", &class, "1", bad).is_err());
+        }
+        assert!(build_failover_fence_request("t", "w", &class, "-1", "p").is_err());
+        assert!(build_failover_fence_request("t", "w", &class, "x", "p").is_err());
+    }
 
     fn test_key() -> snapshot_protocol::TrustedKey {
         snapshot_protocol::TrustedKey {
