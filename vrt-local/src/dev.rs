@@ -13,8 +13,6 @@
 //!   `[secrets]` fill their secret refs; the rest merge into vars.
 
 use crate::LocalError;
-use serde::Deserialize;
-use sha2::Digest;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -149,7 +147,7 @@ pub async fn start(opts: DevOptions) -> Result<DevSession, LocalError> {
         .worker_dir
         .canonicalize()
         .map_err(|_| LocalError::Op("dev", "worker dir missing".into()))?;
-    let runtime = resolve_workerd(&opts)?;
+    let runtime = resolve_workerd(&opts).await?;
     let root = worker_dir.join(".vrt");
     let local = ensure_root(&root, &opts, &runtime)?;
     let key = local.trusted_key()?;
@@ -606,10 +604,19 @@ fn resolve_bin(name: &str, explicit: Option<&Path>) -> Result<PathBuf, LocalErro
     Ok(PathBuf::from(name))
 }
 
-/// Resolve the workerd stand-in: `--workerd` > `VRT_WORKERD` > PATH
-/// `workerd`; `--stub` > `VRT_STUB_WORKERD` > sibling > PATH
-/// `vrt-stub-workerd`. A real workerd is pinned to workerd.lock.
-fn resolve_workerd(opts: &DevOptions) -> Result<DevRuntime, LocalError> {
+/// Resolve the workerd stand-in.
+///
+/// * `--stub` > `VRT_STUB_WORKERD` > sibling > PATH `vrt-stub-workerd`.
+/// * An explicit `--workerd` / `VRT_WORKERD` is used as given and must
+///   match workerd.lock (or `--allow-unpinned-workerd`).
+/// * Otherwise, on a platform the lock pins: a sibling/PATH `workerd`
+///   that matches the pin is used; anything else is ignored in favour of
+///   the pinned binary from `of`'s cache, downloaded and verified on
+///   first use ([`crate::workerd_fetch`]). Developers never have to
+///   install workerd by hand.
+/// * On an unpinned platform the old rule stands: a local workerd plus
+///   `--allow-unpinned-workerd`.
+async fn resolve_workerd(opts: &DevOptions) -> Result<DevRuntime, LocalError> {
     if opts.stub {
         let bin = locate("vrt-stub-workerd", "VRT_STUB_WORKERD").ok_or_else(|| {
             LocalError::Op(
@@ -623,19 +630,50 @@ fn resolve_workerd(opts: &DevOptions) -> Result<DevRuntime, LocalError> {
             pinned: false,
         });
     }
-    let path = if let Some(p) = &opts.workerd {
-        Some(p.clone())
-    } else if let Ok(v) = std::env::var("VRT_WORKERD") {
-        Some(PathBuf::from(v))
-    } else {
-        locate("workerd", "VRT_WORKERD")
+    let explicit = opts.workerd.clone().or_else(|| {
+        std::env::var_os("VRT_WORKERD")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+    });
+    if let Some(path) = explicit {
+        return check_local_workerd(path, opts.allow_unpinned_workerd);
+    }
+    let Some(pin) = crate::workerd_fetch::pinned_for_host(WORKERD_LOCK)? else {
+        let Some(path) = locate("workerd", "VRT_WORKERD") else {
+            return Err(LocalError::Op(
+                "dev",
+                "workerd.lock pins no workerd for this platform and none was found — \
+                 pass --workerd <path> --allow-unpinned-workerd, or use --stub"
+                    .into(),
+            ));
+        };
+        return check_local_workerd(path, opts.allow_unpinned_workerd);
     };
-    let Some(path) = path else {
-        return Err(LocalError::Op(
-            "dev",
-            "workerd not found — pass --workerd <path>, set VRT_WORKERD, or use --stub".into(),
-        ));
-    };
+    if let Some(local) = locate("workerd", "VRT_WORKERD") {
+        if crate::workerd_fetch::matches_pin(&local, &pin) {
+            return Ok(DevRuntime {
+                binary: local,
+                kind: WorkerdKind::Real,
+                pinned: true,
+            });
+        }
+        eprintln!(
+            "dev: ignoring {} (not the workerd pinned by this `of`); using pinned {}",
+            local.display(),
+            pin.version
+        );
+    }
+    let binary = crate::workerd_fetch::ensure_cached(&pin).await?;
+    Ok(DevRuntime {
+        binary,
+        kind: WorkerdKind::Real,
+        pinned: true,
+    })
+}
+
+/// Validate a developer-supplied workerd: exists, runs, stub-or-real,
+/// and (when real) matches the pin unless `allow_unpinned`.
+fn check_local_workerd(path: PathBuf, allow_unpinned: bool) -> Result<DevRuntime, LocalError> {
     if !path.is_file() {
         return Err(LocalError::Op(
             "dev",
@@ -671,7 +709,7 @@ fn resolve_workerd(opts: &DevOptions) -> Result<DevRuntime, LocalError> {
             pinned: false,
         }),
         WorkerdKind::Real => {
-            let pinned = verify_workerd_pin(&path, opts.allow_unpinned_workerd)?;
+            let pinned = verify_workerd_pin(&path, allow_unpinned)?;
             Ok(DevRuntime {
                 binary: path,
                 kind,
@@ -681,57 +719,66 @@ fn resolve_workerd(opts: &DevOptions) -> Result<DevRuntime, LocalError> {
     }
 }
 
-/// `deploy/docker/workerd.lock` pins real workerd binaries per
-/// platform artifact (`binarySha256`). A platform the lock has no
-/// digest for (e.g. a release without a macOS leg) cannot be verified — dev then requires
-/// the explicit `--allow-unpinned-workerd` opt-out so the bypass is a
-/// decision, not an accident.
-pub(crate) fn verify_workerd_pin(path: &Path, allow_unpinned: bool) -> Result<bool, LocalError> {
-    let platform = match (std::env::consts::OS, std::env::consts::ARCH) {
-        ("linux", "x86_64") => Some("linux-x64"),
-        ("linux", "aarch64") => Some("linux-arm64"),
-        ("macos", "aarch64") => Some("darwin-arm64"),
-        ("macos", "x86_64") => Some("darwin-x64"),
-        _ => None,
+/// How a local workerd relates to deploy/docker/workerd.lock.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum PinStatus {
+    /// Digest equals the lock's `binarySha256` for this platform.
+    Pinned,
+    /// The lock has no digest for this platform.
+    NoPin,
+    /// The lock pins this platform and the binary differs.
+    Mismatch { expected: String },
+}
+
+pub(crate) fn workerd_pin_status(path: &Path) -> Result<PinStatus, LocalError> {
+    let Some(pin) = crate::workerd_fetch::pinned_for_host(WORKERD_LOCK)? else {
+        return Ok(PinStatus::NoPin);
     };
-    #[derive(Deserialize)]
-    struct Lock {
-        artifacts: BTreeMap<String, Artifact>,
-    }
-    #[derive(Deserialize)]
-    #[serde(rename_all = "camelCase")]
-    struct Artifact {
-        binary_sha256: Option<String>,
-    }
-    let lock: Lock = serde_json::from_str(WORKERD_LOCK)
-        .map_err(|_| LocalError::Op("dev", "workerd.lock unreadable".into()))?;
-    let artifact = platform.and_then(|p| lock.artifacts.get(p));
-    let Some(expected) = artifact.and_then(|a| a.binary_sha256.as_deref()) else {
-        return if allow_unpinned {
+    let actual = crate::workerd_fetch::file_sha256(path)
+        .map_err(|_| LocalError::Op("dev", "workerd unreadable".into()))?;
+    Ok(if actual == pin.binary_sha256 {
+        PinStatus::Pinned
+    } else {
+        PinStatus::Mismatch {
+            expected: pin.binary_sha256,
+        }
+    })
+}
+
+/// `deploy/docker/workerd.lock` pins real workerd binaries per platform
+/// artifact (`binarySha256`). Anything that is not the pinned binary —
+/// an unpinned platform or a digest mismatch — needs the explicit
+/// `--allow-unpinned-workerd` opt-out so the bypass is a decision, not
+/// an accident.
+pub(crate) fn verify_workerd_pin(path: &Path, allow_unpinned: bool) -> Result<bool, LocalError> {
+    match workerd_pin_status(path)? {
+        PinStatus::Pinned => Ok(true),
+        PinStatus::NoPin if allow_unpinned => {
             eprintln!("dev: warning — workerd is NOT pinned for this platform");
             Ok(false)
-        } else {
-            Err(LocalError::Op(
-                "dev",
-                "no pinned workerd digest for this platform in deploy/docker/workerd.lock \
-                 — pass --allow-unpinned-workerd to use an unverified local workerd"
-                    .into(),
-            ))
-        };
-    };
-    let bytes =
-        std::fs::read(path).map_err(|_| LocalError::Op("dev", "workerd unreadable".into()))?;
-    let actual = hex::encode(sha2::Sha256::digest(&bytes));
-    if actual == expected {
-        Ok(true)
-    } else {
-        Err(LocalError::Op(
+        }
+        PinStatus::NoPin => Err(LocalError::Op(
+            "dev",
+            "no pinned workerd digest for this platform in deploy/docker/workerd.lock \
+             — pass --allow-unpinned-workerd to use an unverified local workerd"
+                .into(),
+        )),
+        PinStatus::Mismatch { .. } if allow_unpinned => {
+            eprintln!(
+                "dev: warning — {} is not the workerd pinned by deploy/docker/workerd.lock",
+                path.display()
+            );
+            Ok(false)
+        }
+        PinStatus::Mismatch { expected } => Err(LocalError::Op(
             "dev",
             format!(
-                "workerd digest mismatch vs deploy/docker/workerd.lock ({expected}) — \
-                 fetch the pinned binary or pass --allow-unpinned-workerd"
+                "{} does not match the workerd pinned by deploy/docker/workerd.lock \
+                 ({expected}) — drop --workerd/VRT_WORKERD to let `of` fetch the pinned \
+                 binary, or pass --allow-unpinned-workerd",
+                path.display()
             ),
-        ))
+        )),
     }
 }
 

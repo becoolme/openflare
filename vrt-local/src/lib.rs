@@ -74,6 +74,7 @@ pub use state::VersionStatus;
 pub mod templates;
 mod wf_scan;
 pub mod worker_pkg;
+pub mod workerd_fetch;
 
 pub use worker_pkg::{
     derive_do_unique_key, pack, pack_with_ctx, pack_with_resolver, DeployOverrides, DoPackCtx,

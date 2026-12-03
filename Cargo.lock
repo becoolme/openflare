@@ -3877,6 +3877,7 @@ dependencies = [
  "base64 0.22.1",
  "cell-controller",
  "chrono",
+ "flate2",
  "hex",
  "libc",
  "reqwest",
