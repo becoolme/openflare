@@ -1051,8 +1051,14 @@ mod tests {
             .await
             .unwrap();
         client.shutdown().await.unwrap();
-        let mut request_byte = [0u8; 1];
-        upstream.read_exact(&mut request_byte).await.unwrap();
+        // Drain the full request before responding: the client is already
+        // half-closed, so the proxy forwards EOF once the request bytes are
+        // through. Dropping the upstream socket with unread request bytes in
+        // its receive queue makes Linux deliver ECONNRESET instead of an
+        // orderly EOF to the proxy, flaking this test on Linux CI (macOS
+        // discards quietly, which is why it passes locally).
+        let mut request_bytes = Vec::new();
+        while upstream.read_buf(&mut request_bytes).await.unwrap() > 0 {}
         upstream
             .write_all(b"HTTP/1.1 201 Created\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{}")
             .await
