@@ -71,7 +71,7 @@ pub fn tenant() -> TenantDesired {
                 {"type": "assets", "name": "ASSETS", "manifestDigest": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
                  "permissions": {"read": true, "write": false}}
             ],
-            "routes": [{"hostname": "api--team-alpha.vibeploy.app"}],
+            "routes": [{"hostname": "api--team-alpha.example.app"}],
             "crons": [{"scheduleId": "cron-1", "expression": "*/15 * * * *"}],
             "quotas": {"cpuMs": 50, "memoryMb": 128, "subrequests": 100, "outboundConnections": 16}
         }, {
@@ -84,7 +84,7 @@ pub fn tenant() -> TenantDesired {
                 "compatibilityFlags": []
             },
             "bindings": [],
-            "routes": [{"hostname": "auth--team-alpha.vibeploy.app"}],
+            "routes": [{"hostname": "auth--team-alpha.example.app"}],
             "crons": [],
             "quotas": {"cpuMs": 10, "memoryMb": 64, "subrequests": 0, "outboundConnections": 0}
         }]
@@ -116,7 +116,7 @@ pub fn runtime_params() -> RuntimeParams {
         egress_policy: EgressPolicy {
             allowed_ports: vec![80, 443],
             allow: vec![EgressAllowEntry {
-                host: "api.vibeploy.internal".into(),
+                host: "api.openflare.internal".into(),
                 port: 8443,
             }],
             deny_names: vec![

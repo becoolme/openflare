@@ -380,7 +380,7 @@ fn render_and_write(dir: &Path, http_port: u16, echo_host: &str, echo_port: u16)
                 "compatibilityFlags": []
             },
             "bindings": [],
-            "routes": [{"hostname": "m14--team-m14.vibeploy.app"}],
+            "routes": [{"hostname": "m14--team-m14.example.app"}],
             "crons": [],
             "quotas": {"cpuMs": 50, "memoryMb": 128,
                        "subrequests": 100, "outboundConnections": 16}

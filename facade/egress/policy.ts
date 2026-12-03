@@ -136,7 +136,7 @@ const DENY_SUFFIX: ReadonlyArray<string> = [
  * where it would punch a loopback hole (loopback escapes egress
  * NetworkPolicy entirely). Rejecting it at parse time keeps the whole
  * policy invalid → deny all (fail closed). Suffix-denied NAMES like
- * `api.vibeploy.internal` stay whiteltable — that explicit escape is
+ * `api.example.internal` stay allow-listable — that explicit escape is
  * the documented purpose of `allow`.
  */
 function builtinDeniedKey(key: string): boolean {

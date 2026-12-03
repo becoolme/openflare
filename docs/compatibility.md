@@ -43,7 +43,12 @@ in [`docs/wrangler-config.md`](wrangler-config.md).
 | Analytics Engine | Partial | [bindings/analytics-engine.md](bindings/analytics-engine.md) |
 | E-mail (`send_email`) | Partial | [bindings/send-email.md](bindings/send-email.md) |
 | K2 (durable event log) | Partial | [bindings/k2.md](bindings/k2.md) |
-| Workers AI, AI Search, Pipelines, mTLS, Secrets Store, Workers for Platforms/dispatch, Containers | Unsupported | [wrangler-config.md](wrangler-config.md) |
+| Secrets Store | Drop-in | [bindings/secrets-store.md](bindings/secrets-store.md) |
+| Images | Partial | [bindings/images.md](bindings/images.md) |
+| Browser Rendering | Partial | [bindings/browser.md](bindings/browser.md) |
+| Version metadata | Drop-in | [bindings/version-metadata.md](bindings/version-metadata.md) |
+| PG (vrt-native typed SQL) | vrt-native | [bindings/pg.md](bindings/pg.md) |
+| Workers AI, AI Search, Pipelines, mTLS, Workers for Platforms/dispatch, Containers | Unsupported | [wrangler-config.md](wrangler-config.md) |
 
 ## Known platform differences
 

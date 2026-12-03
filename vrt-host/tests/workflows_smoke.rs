@@ -397,7 +397,7 @@ fn render_write(dir: &Path, port: u16, wfops_port: u16, wfdel_port: Option<u16>)
                 "compatibilityFlags": []
             },
             "bindings": [],
-            "routes": [{"hostname": "wf--team-smoke.vibeploy.app"}],
+            "routes": [{"hostname": "wf--team-smoke.example.app"}],
             "crons": [],
             "workflows": [{
                 "name": "order-flow",
@@ -1307,7 +1307,7 @@ fn render_write_cross(dir: &Path, x_port: u16, y_port: u16, wfops_port: u16) -> 
                     "compatibilityFlags": []
                 },
                 "bindings": [],
-                "routes": [{"hostname": "wfx--team-smoke.vibeploy.app"}],
+                "routes": [{"hostname": "wfx--team-smoke.example.app"}],
                 "crons": [],
                 "workflows": [{
                     "name": "order-flow",
@@ -1329,7 +1329,7 @@ fn render_write_cross(dir: &Path, x_port: u16, y_port: u16, wfops_port: u16) -> 
                     "compatibilityFlags": []
                 },
                 "bindings": [],
-                "routes": [{"hostname": "wfy--team-smoke.vibeploy.app"}],
+                "routes": [{"hostname": "wfy--team-smoke.example.app"}],
                 "crons": [],
                 "quotas": {"cpuMs": 50, "memoryMb": 128,
                            "subrequests": 100, "outboundConnections": 16}

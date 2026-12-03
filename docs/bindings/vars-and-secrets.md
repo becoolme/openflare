@@ -94,7 +94,12 @@ in either the upload input or the existing control-plane worker secrets.
   binding keys directly with `of secret put|rm|ls --worker`.
 - `keep_vars` is accepted at top level but ignored (deploys always carry
   their own `vars`).
-- `.dev.vars` is not read.
+- `.dev.vars` is read by `of dev` only (never by `of deploy`, matching
+  wrangler): keys declared in `[secrets]` fill their secret refs, the
+  rest merge into vars. With `--env <env>` an existing `.dev.vars.<env>`
+  is used instead — outright, the two files never merge — falling back
+  to `.dev.vars` when absent. `.env` files and `process.env` lookups are
+  not consulted.
 
 ## Unsupported keys and error shape
 

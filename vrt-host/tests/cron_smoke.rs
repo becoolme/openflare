@@ -227,7 +227,7 @@ fn render_write(dir: &Path) -> (PathBuf, BTreeMap<String, u16>, BTreeMap<String,
                 "compatibilityFlags": []
             },
             "bindings": [],
-            "routes": [{"hostname": format!("{id}--team-smoke.vibeploy.app")}],
+            "routes": [{"hostname": format!("{id}--team-smoke.example.app")}],
             "crons": [{"scheduleId": format!("sch-{id}"), "expression": "* * * * *"}],
             "quotas": {"cpuMs": 50, "memoryMb": 128,
                        "subrequests": 100, "outboundConnections": 16}

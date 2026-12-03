@@ -84,7 +84,7 @@ fn tenant_json(worker_id: &str, tenant_id: &str) -> TenantDesired {
             "bindings": [
                 {"type": "analyticsEngine", "name": "AE", "dataset": "weather"}
             ],
-            "routes": [{"hostname": format!("{worker_id}--{tenant_id}.vibeploy.app")}],
+            "routes": [{"hostname": format!("{worker_id}--{tenant_id}.example.app")}],
             "crons": [],
             // Defaults — the emit omits the fork `limits` block for
             // default quotas, so this config ALSO parses on an

@@ -403,7 +403,7 @@ pub fn tenant_desired(spec: &HdSpec, digest: &str, names: &[&str]) -> TenantDesi
                 "compatibilityFlags": spec.compat_flags
             },
             "bindings": bindings,
-            "routes": [{"hostname": format!("hd--{}.vibeploy.app", spec.tenant)}],
+            "routes": [{"hostname": format!("hd--{}.example.app", spec.tenant)}],
             "crons": [],
             "quotas": {"cpuMs": 50, "memoryMb": 128,
                        "subrequests": 100, "outboundConnections": 16}
