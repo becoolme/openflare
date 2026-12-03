@@ -53,6 +53,45 @@ validation).
 Named entrypoints reach workerd because the platform `waitUntil`
 wrapper re-exports the user module (`export * from <main>`).
 
+## JSRPC (RPC methods)
+
+Because the binding is a native workerd service designator, it carries
+capability RPC — not just HTTP. Calling a method on the binding
+(`env.SVC.add(2, 3)`) invokes the same-named method on the target's
+entrypoint class without any HTTP round trip:
+
+```js
+export default {
+  async fetch(req, env) {
+    const sum = await env.SVC.add(2, 3);          // direct RPC, not fetch
+    const obj = await env.SVC.echo({ x: [1, 2] }); // structured clone both ways
+    return Response.json({ sum, obj });
+  }
+}
+```
+
+The target class extends `WorkerEntrypoint` from `cloudflare:workers`
+(plain exported classes work too — workerd treats any exported class
+method as callable). Verified end to end on real workerd by
+`vrt-host/tests/jsrpc_workerd.rs`:
+
+- custom methods on the **default** entrypoint with structured-clone
+  arguments and return values (nested objects/arrays round-trip);
+- `env.SVC.fetch(request)` traversing the **same** RPC channel to the
+  target's fetch handler;
+- methods on a **named** entrypoint with `ctx.props` delivered — the
+  signed props payload crosses the wire.
+
+What may cross the RPC boundary follows workerd's structured-clone
+semantics: plain objects, arrays, strings, numbers, booleans, `null`,
+`Date`, typed arrays, `Map`/`Set`, `Blob`/`File`, and `Request`/`Response`
+/`Headers`/`URL` pass by capability or serialization as in Cloudflare.
+Class instances arrive as plain objects (the prototype chain does not
+cross). Anything beyond the verified matrix above — `RpcTarget` live
+capability returns, pipelining, session semantics — follows whatever the
+pinned workerd build provides and is not yet covered by platform tests;
+treat it as unverified rather than guaranteed.
+
 ## Entrypoint rules
 
 `entrypoint` is optional; when present it must be:
@@ -166,5 +205,7 @@ runtime binding.
   `service_binding_invalid_props_is_refused_at_render`.
 
 ## Changelog
+
+- 2026-12-03: documented JSRPC semantics verified end to end by the real-workerd smoke (`jsrpc_workerd.rs`): custom methods, structured-clone round-trips, fetch over the RPC channel, named entrypoints with ctx.props.
 
 - 2026-11-29: documented control-plane service-binding deploy translation, target existence validation, entrypoint rules, and the JSON-text props wire shape.
