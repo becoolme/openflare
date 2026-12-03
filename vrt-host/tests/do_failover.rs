@@ -586,14 +586,16 @@ fn failover_fence_refuses_local_holder_missing_record_and_moved_on() {
     assert!(mig_a.failover_fence(&sc, "pod-b", 1).is_err(), "no record");
 
     let lease = a.acquire(&sc).unwrap();
-    let err = mig_a.failover_fence(&sc, "pod-b", lease.epoch.0).unwrap_err();
+    let err = mig_a
+        .failover_fence(&sc, "pod-b", lease.epoch.0)
+        .unwrap_err();
     assert!(err.to_string().contains("held by this host"), "{err}");
     // The live lease is untouched.
     a.renew(&sc, lease.epoch).unwrap();
 
     // Record moved on to a live E+1 elsewhere: a stale view cannot fence it.
-    let ops = ManifestDoPlacement::new(store.clone(), "ops", LEASE_MS, MARGIN_MS)
-        .with_clock(clk.clone());
+    let ops =
+        ManifestDoPlacement::new(store.clone(), "ops", LEASE_MS, MARGIN_MS).with_clock(clk.clone());
     let mig_ops = migrator(&store, ops, &tmp);
     mig_ops.failover_fence(&sc, "pod-b", lease.epoch.0).unwrap();
     let b = ManifestDoPlacement::new(store.clone(), "pod-b", LEASE_MS, MARGIN_MS)
