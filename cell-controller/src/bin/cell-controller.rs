@@ -61,6 +61,71 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         eprintln!("{e}");
         std::process::exit(2);
     });
+    // DO failover: operator pod exclusion persisted in the cell state dir
+    // (fence_file's parent, else cron_state_dir). The live pod set seen by
+    // assignment, delivery and probes is `pods()` minus the excluded set.
+    // A corrupt exclusion file refuses to start (fail closed).
+    let exclusion_path = config
+        .fence_file
+        .as_ref()
+        .and_then(|f| std::path::Path::new(f).parent().map(|d| d.to_path_buf()))
+        .or_else(|| config.cron_state_dir.clone())
+        .map(|d| cell_controller::pod_exclusion::exclusion_path(&d));
+    if exclusion_path.is_none() {
+        tracing::warn!("no cell state dir — pod exclusions are in-memory only (lost on restart)");
+    }
+    let pod_exclusions = std::sync::Arc::new(
+        cell_controller::pod_exclusion::PodExclusions::open(exclusion_path).unwrap_or_else(|e| {
+            eprintln!("pod exclusion state unreadable — refusing to start: {e}");
+            std::process::exit(2);
+        }),
+    );
+    let configured_pod_ids: Vec<String> = config.pods.iter().map(|p| p.id.clone()).collect();
+    let pod_exclusion_exec = if configured_pod_ids.is_empty() {
+        None
+    } else {
+        Some(cell_controller::pod_exclusion::PodExclusionExecutor::new(
+            pod_exclusions.clone(),
+            configured_pod_ids,
+        ))
+    };
+    // DO failover stage 3: opt-in automatic exclusion. The loop probes the
+    // RAW channel (so excluded pods can be judged for recovery) and drives
+    // the same exclusion set as the operator ops.
+    if let Some(auto_cfg) = config.pod_auto_failover.clone().filter(|c| c.enabled) {
+        if let Err(e) = auto_cfg.validate() {
+            eprintln!("{e}");
+            std::process::exit(2);
+        }
+        if config.pods.len() < 2 {
+            tracing::warn!("pod auto-failover needs at least 2 [[pods]] — not started");
+        } else {
+            let raw = channel.clone();
+            let ex = pod_exclusions.clone();
+            let probe = auto_cfg.probe_interval();
+            tracing::warn!(
+                failure_threshold = auto_cfg.failure_threshold,
+                recovery_threshold = auto_cfg.recovery_threshold,
+                cooldown_secs = auto_cfg.cooldown_secs,
+                max_excluded = auto_cfg.max_excluded,
+                "pod automatic failover enabled"
+            );
+            tokio::spawn(async move {
+                let mut auto = cell_controller::pod_auto::PodAutoFailover::new(auto_cfg);
+                let mut tick = tokio::time::interval(probe);
+                tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                loop {
+                    tick.tick().await;
+                    for event in auto.tick(&*raw, &ex, std::time::Instant::now()).await {
+                        tracing::warn!(?event, "pod auto-failover");
+                    }
+                }
+            });
+        }
+    }
+    let channel: std::sync::Arc<dyn cell_controller::pod::PodChannel> = std::sync::Arc::new(
+        cell_controller::pod_exclusion::ExcludingPodChannel::new(channel, pod_exclusions.clone()),
+    );
     // T21: cron capability is decided by cron_deps (pods + replicas);
     // assets capability is reported statically — the T21 host/provider
     // binaries implement the asset fetch contract.
@@ -475,7 +540,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 None
             } else {
                 match cell_controller::wfops::WfOpsExecutor::new(&pods, timeout) {
-                    Ok(e) => Some(e),
+                    Ok(e) => Some(e.with_exclusions(pod_exclusions.clone())),
                     Err(e) => {
                         tracing::error!(%e, "wfops executor init failed — wf kinds disabled");
                         None
@@ -547,6 +612,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             if wf_exec.is_none()
                 && d1_exec.is_none()
                 && storage_purge_exec.is_none()
+                && pod_exclusion_exec.is_none()
                 && kv_exec.is_none()
                 && r2_exec.is_none()
             {
@@ -593,6 +659,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     d1_exec.as_ref(),
                     storage_purge_exec.as_deref(),
                     cache_purge_exec.as_deref(),
+                    pod_exclusion_exec.as_ref(),
                     kv_exec.as_ref(),
                     r2_exec.as_ref(),
                     queue_exec.as_ref(),
@@ -761,9 +828,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 let cell = config.cell_id.clone();
                 let every = std::time::Duration::from_secs(report_cfg.interval_secs);
                 let report_index = alarm_index.clone();
+                let takeover_view = controller.takeover_view();
                 tokio::spawn(async move {
                     let mut reporter = cell_controller::report::Reporter::new(io, cell)
-                        .with_alarm_index(report_index);
+                        .with_alarm_index(report_index)
+                        .with_takeover(takeover_view);
                     let mut tick = tokio::time::interval(every);
                     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
                     loop {

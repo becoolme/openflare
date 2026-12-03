@@ -91,6 +91,35 @@ pub struct SupervisorParams {
     /// snapshot / desired spec). `None` (default) = feature OFF — the
     /// supervisor behaves byte-for-byte as before.
     pub scale_to_zero: Option<crate::hibernate::ScaleToZero>,
+    /// DO failover stage 4a: liveness watchdog for placement leases.
+    /// `None` (default) = OFF, the renew path is unchanged. See
+    /// [`DoLiveness`].
+    pub do_liveness: Option<DoLiveness>,
+}
+
+/// DO failover stage 4a (docs/do-failover.md): stop renewing the ACTIVE
+/// generation's placement leases while the host cannot prove it is
+/// serving, so a wedged Pod gives its leases up (through the existing
+/// renew-failure kill path at `kill_due`) instead of holding them
+/// while not serving.
+///
+/// Two stall signals, either one withholds renewal:
+/// - workerd: no successful private-socket probe (the runaway
+///   heartbeat endpoint when rendered, else the waitUntil probe
+///   endpoint) for `max_stall`;
+/// - actor loop: the lease service ran more than `max_stall` after the
+///   wake it had armed (the loop was blocked).
+///
+/// Withholding is a synthetic transient renew failure, never a
+/// release: the lease is still safe to lapse (no other pod acquires
+/// before `expires + margin`), and recovery renews normally if the
+/// signal clears before `kill_due`. Draining generations are not
+/// withheld (they are leaving anyway).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DoLiveness {
+    /// Stall bound. Must exceed a few monitor intervals (config
+    /// validation enforces `>= 3 * monitorIntervalMs`).
+    pub max_stall: Duration,
 }
 
 impl Default for SupervisorParams {
@@ -112,6 +141,7 @@ impl Default for SupervisorParams {
             prewarm_ttl: Duration::from_secs(20),
             do_pipeline: crate::do_switch_pipeline::PipeCfg::default(),
             scale_to_zero: None,
+            do_liveness: None,
         }
     }
 }
@@ -1696,6 +1726,12 @@ enum Ev {
         seq: u64,
         ok: bool,
     },
+    /// DO failover stage 4a: private-socket liveness probe landed.
+    LiveProbeResult {
+        gen: u64,
+        seq: u64,
+        ok: bool,
+    },
     /// MIG-12: an aggregate waitUntil probe landed off-actor. `seq`
     /// binds the result to the in-flight `wu_probe` slot — a stale
     /// seq (probe re-issued, or the generation already reaped) is
@@ -1935,6 +1971,11 @@ pub fn spawn_supervisor(
         preflight_seq: 0,
         pending_do_leases: Vec::new(),
         do_lease_wake: None,
+        do_liveness: params.do_liveness.map(|l| l.max_stall),
+        live_probe: None,
+        live_seq: 0,
+        live_ok: None,
+        live_no_signal_warned: false,
         do_class_keys: std::collections::BTreeSet::new(),
         do_deletions: std::collections::BTreeMap::new(),
         departing_snap_pending: std::collections::BTreeMap::new(),
@@ -2131,6 +2172,16 @@ struct Actor {
     /// P3c-2: next wall-clock deadline at which lease renewal/loss
     /// must be evaluated (fed into `next_wake`).
     do_lease_wake: Option<Instant>,
+    /// Stage 4a: stall bound (`None` = watchdog off).
+    do_liveness: Option<Duration>,
+    /// Stage 4a: in-flight liveness probe `(gen, seq, sent)`.
+    live_probe: Option<(u64, u64, Instant)>,
+    live_seq: u64,
+    /// Stage 4a: last proof of life for the active generation
+    /// `(gen, at)`; seeded at first observation of a generation.
+    live_ok: Option<(u64, Instant)>,
+    /// One-shot guard for the "watchdog has no signal" warning.
+    live_no_signal_warned: bool,
     /// P3c-2: every class key this actor has ever acquired — drives
     /// object-store cleanup on undeploy (leases themselves may be
     /// gone by then; the key list is the lifecycle record).
@@ -2738,6 +2789,7 @@ impl Actor {
             Ev::Launched { seq, result } => self.on_launched(seq, result),
             Ev::Exited { id } => self.on_exited(id),
             Ev::ProbeResult { gen, seq, ok } => self.on_probe_result(gen, seq, ok),
+            Ev::LiveProbeResult { gen, seq, ok } => self.on_live_probe_result(gen, seq, ok),
             Ev::WuProbeResult { gen, seq, verdict } => {
                 self.on_wu_probe_result(gen, seq, verdict)
             }
@@ -3955,6 +4007,84 @@ impl Actor {
                 }
             }
         }
+        self.drive_do_liveness(now);
+    }
+
+    /// Stage 4a: keep proof-of-life fresh for the active generation.
+    /// Probes run OFF the actor (same shape as the runaway heartbeat) so
+    /// a wedged workerd never blocks this tenant's commands.
+    fn drive_do_liveness(&mut self, now: Instant) {
+        let Some(max_stall) = self.do_liveness else {
+            return;
+        };
+        let Some(active) = &self.active else { return };
+        let gen = active.id;
+        if active.leases.is_empty() {
+            return; // no placement lease to protect
+        }
+        let Some(ep) = active
+            .spec
+            .heartbeat_endpoint
+            .clone()
+            .or_else(|| active.spec.waituntil_endpoint.clone())
+        else {
+            if !self.live_no_signal_warned {
+                self.live_no_signal_warned = true;
+                tracing::warn!(
+                    tenant = %self.tenant_id,
+                    "do liveness watchdog enabled but the active generation renders neither a heartbeat nor a waituntil endpoint; watchdog is inert (renewals never withheld)"
+                );
+            }
+            return;
+        };
+        if !matches!(self.live_ok, Some((g, _)) if g == gen) {
+            self.live_ok = Some((gen, now)); // seed: counted from first sight
+        }
+        let budget = (max_stall / 4).clamp(Duration::from_millis(100), Duration::from_secs(2));
+        if let Some((g, _, sent)) = self.live_probe {
+            if g != gen || now.duration_since(sent) >= budget * 2 {
+                self.live_probe = None; // lost/stale: a miss, never proof
+            }
+        }
+        if self.live_probe.is_none() && tokio::runtime::Handle::try_current().is_ok() {
+            self.live_seq += 1;
+            let seq = self.live_seq;
+            self.live_probe = Some((gen, seq, now));
+            let probe = self.deps.heartbeat.clone();
+            let tx = self.ev_tx.clone();
+            tokio::spawn(async move {
+                let ok = match tokio::time::timeout(
+                    budget,
+                    tokio::task::spawn_blocking(move || probe.probe(&ep, budget)),
+                )
+                .await
+                {
+                    Ok(r) => r.unwrap_or(false),
+                    Err(_) => false,
+                };
+                let _ = tx.try_send(Ev::LiveProbeResult { gen, seq, ok });
+            });
+        }
+    }
+
+    fn on_live_probe_result(&mut self, gen: u64, seq: u64, ok: bool) {
+        if matches!(self.live_probe, Some((g, s, _)) if g == gen && s == seq) {
+            self.live_probe = None;
+        }
+        if ok && self.active.as_ref().is_some_and(|g| g.id == gen) {
+            self.live_ok = Some((gen, Instant::now()));
+        }
+    }
+
+    /// Stage 4a: true while the ACTIVE generation has produced no proof
+    /// of life for `max_stall` (never true while the watchdog is off or
+    /// before the first observation of the generation).
+    fn do_workerd_stalled(&self, now: Instant) -> bool {
+        let (Some(max_stall), Some(active)) = (self.do_liveness, &self.active) else {
+            return false;
+        };
+        matches!(self.live_ok, Some((g, at))
+            if g == active.id && now.saturating_duration_since(at) >= max_stall)
     }
 
     /// PT1-r2: the probe landed — clear the in-flight slot for THIS
@@ -6067,9 +6197,20 @@ impl Actor {
         let mut min_remaining_ms = u64::MAX;
         let mut lost_active = false;
         let mut lost_draining: Vec<usize> = Vec::new();
+        // Stage 4a: withhold the ACTIVE generation's renewals while the
+        // host cannot prove it is serving (workerd silent past the
+        // bound, or this loop itself ran late). The withheld renew is
+        // reported as a transient failure into the existing path below.
+        let actor_late = match (self.do_liveness, self.do_lease_wake) {
+            (Some(m), Some(w)) => now.saturating_duration_since(w) > m,
+            _ => false,
+        };
+        let withhold_active = actor_late || self.do_workerd_stalled(now);
+        let withhold_signal = if actor_late { "actor" } else { "workerd" };
         // Renew active + draining (draining gens still write until exit).
         let mut renew_set = |leases: &mut Vec<DoLeaseEntry>,
                              is_active: bool,
+                             withhold: bool,
                              gen_idx: usize,
                              tenant: &str,
                              placement: &dyn crate::do_placement::DoPlacement,
@@ -6090,7 +6231,25 @@ impl Actor {
                     continue;
                 }
                 let t_renew = Instant::now();
-                let renew_res = placement.renew(&l.scope, l.epoch);
+                let renew_res = if withhold {
+                    // Count/log only renewals actually withheld (inside
+                    // the renew window), not every stalled tick.
+                    crate::metrics::registry().inc(
+                        "vrt_host_do_liveness_withheld_total",
+                        &[("tenant", tenant), ("signal", withhold_signal)],
+                        1.0,
+                    );
+                    tracing::warn!(
+                        tenant = %tenant,
+                        signal = withhold_signal,
+                        "do liveness stall: withholding placement lease renewal"
+                    );
+                    Err(crate::do_placement::PlacementError::Store(
+                        std::io::Error::other("do-liveness-stalled"),
+                    ))
+                } else {
+                    placement.renew(&l.scope, l.epoch)
+                };
                 crate::metrics::registry().observe(
                     "vrt_host_do_placement_op_seconds",
                     &[("tenant", tenant), ("op", "renew")],
@@ -6164,6 +6323,7 @@ impl Actor {
             renew_set(
                 &mut g.leases,
                 true,
+                withhold_active,
                 usize::MAX,
                 &self.tenant_id,
                 &*self.deps.placement,
@@ -6173,6 +6333,7 @@ impl Actor {
         for (i, g) in self.draining.iter_mut().enumerate() {
             renew_set(
                 &mut g.leases,
+                false,
                 false,
                 i,
                 &self.tenant_id,
@@ -9624,6 +9785,11 @@ mod tests {
             undeploy: false,
             pending_do_leases: Vec::new(),
             do_lease_wake: None,
+            do_liveness: params.do_liveness.map(|l| l.max_stall),
+            live_probe: None,
+            live_seq: 0,
+            live_ok: None,
+            live_no_signal_warned: false,
             do_class_keys: Default::default(),
             do_deletions: Default::default(),
             departing_snap_pending: Default::default(),
@@ -11392,6 +11558,83 @@ sleep 10
             actor.runtime.last_error().as_deref(),
             Some("do-placement-unavailable")
         );
+    }
+
+    /// DO failover stage 1: an acquire refused because the lease is
+    /// still held by another pod (`Fenced{until_ms}` — the store's
+    /// "held by other" verdict) fails the launch CLOSED (no pending
+    /// launch, no leases kept) and arms the +5 s retry; once the
+    /// retry fires on a later tick the acquire is attempted again
+    /// until it succeeds. No circuit-breaker / launch-fail counting.
+    #[tokio::test]
+    async fn do_failover_held_lease_is_retried_on_later_ticks() {
+        struct HeldThenFree(AtomicUsize);
+        impl DoPlacement for HeldThenFree {
+            fn authoritative(&self) -> bool {
+                true
+            }
+            fn acquire(
+                &self,
+                _s: &crate::do_placement::PlacementScope,
+            ) -> Result<crate::do_placement::PlacementLease, PlacementError> {
+                if self.0.fetch_add(1, Ordering::SeqCst) < 2 {
+                    return Err(PlacementError::Fenced {
+                        current: 3,
+                        until_ms: wall_now_ms() + 30_000,
+                    });
+                }
+                Ok(crate::do_placement::PlacementLease {
+                    epoch: PlacementEpoch(4),
+                    expires_at_ms: u64::MAX / 2,
+                })
+            }
+            fn fence(
+                &self,
+                _s: &crate::do_placement::PlacementScope,
+                _e: PlacementEpoch,
+            ) -> Result<(), PlacementError> {
+                Ok(())
+            }
+            fn claim_writer(
+                &self,
+                _s: &crate::do_placement::PlacementScope,
+                _e: PlacementEpoch,
+            ) -> Result<(), PlacementError> {
+                Ok(())
+            }
+        }
+        let dir = tmpdir("do-failover-held");
+        let tenant_dir = dir.join("do-t");
+        let tomb_dir = dir.join("wf-del");
+        let leased = "e7a1".repeat(16);
+        let placement = Arc::new(HeldThenFree(AtomicUsize::new(0)));
+        let (mut actor, _wal) =
+            launch_actor(placement.clone(), &dir, &tenant_dir, &tomb_dir, &leased);
+        actor.start_pending_launch(false);
+        assert_eq!(placement.0.load(Ordering::SeqCst), 1);
+        assert!(actor.pending.is_none(), "no launch while held (fail closed)");
+        assert!(actor.pending_do_leases.is_empty());
+        assert!(actor.retry_at.is_some(), "+5 s retry armed");
+        assert!(
+            matches!(
+                actor.state,
+                TenantState::Crashed | TenantState::Starting | TenantState::Ready
+            ),
+            "state {:?} must be one the tick retries from",
+            actor.state
+        );
+        // Retry not due yet: a tick must not re-acquire.
+        actor.on_tick();
+        assert_eq!(placement.0.load(Ordering::SeqCst), 1);
+        // Due: second attempt, still held, re-armed.
+        actor.retry_at = Some(Instant::now() - Duration::from_millis(1));
+        actor.on_tick();
+        assert_eq!(placement.0.load(Ordering::SeqCst), 2);
+        assert!(actor.retry_at.is_some(), "re-armed after second refusal");
+        // Due again: the lease is free now, the acquire succeeds.
+        actor.retry_at = Some(Instant::now() - Duration::from_millis(1));
+        actor.on_tick();
+        assert_eq!(placement.0.load(Ordering::SeqCst), 3);
     }
 
     /// Lease held (authoritative stub acquires) → the launch's
@@ -14401,5 +14644,211 @@ sleep 10
             "departure cleared the replay-pending marker"
         );
     }
-}
+    // ---- Stage 4a: DO liveness watchdog ----
 
+    /// Counts `renew` calls and always succeeds with a fresh expiry.
+    struct CountingPlacement(Arc<std::sync::atomic::AtomicU32>);
+    impl DoPlacement for CountingPlacement {
+        fn authoritative(&self) -> bool {
+            true
+        }
+        fn renew_margin_ms(&self) -> u64 {
+            120_000
+        }
+        fn kill_margin_ms(&self) -> u64 {
+            60_000
+        }
+        fn acquire(
+            &self,
+            _s: &crate::do_placement::PlacementScope,
+        ) -> Result<crate::do_placement::PlacementLease, PlacementError> {
+            Ok(crate::do_placement::PlacementLease {
+                epoch: PlacementEpoch(1),
+                expires_at_ms: wall_now_ms() + 300_000,
+            })
+        }
+        fn renew(
+            &self,
+            _s: &crate::do_placement::PlacementScope,
+            _e: PlacementEpoch,
+        ) -> Result<u64, PlacementError> {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(wall_now_ms() + 300_000)
+        }
+        fn fence(
+            &self,
+            _s: &crate::do_placement::PlacementScope,
+            _e: PlacementEpoch,
+        ) -> Result<(), PlacementError> {
+            Ok(())
+        }
+    }
+
+    fn live_actor(
+        name: &str,
+        liveness: Option<Duration>,
+    ) -> (Actor, Arc<std::sync::atomic::AtomicU32>, std::path::PathBuf) {
+        let n = Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let deps = SupervisorDeps {
+            placement: Arc::new(CountingPlacement(n.clone())),
+            ..Default::default()
+        };
+        let mut a = test_actor(deps);
+        a.do_liveness = liveness;
+        (a, n, tmpdir(name))
+    }
+
+    fn renews(n: &Arc<std::sync::atomic::AtomicU32>) -> u32 {
+        n.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    fn ago(secs: u64) -> Instant {
+        Instant::now() - Duration::from_secs(secs)
+    }
+
+    /// Watchdog OFF (default): renewal is exactly as before, even if a
+    /// stale `live_ok` were present.
+    #[tokio::test]
+    async fn do_liveness_off_renews_as_before() {
+        let (mut a, n, dir) = live_actor("live-off", None);
+        a.active = Some(fake_live_gen(&dir, wall_now_ms() + 120_000).await);
+        a.live_ok = Some((1, ago(3600)));
+        a.service_do_leases(Instant::now());
+        assert_eq!(renews(&n), 1);
+        assert!(a.active.is_some());
+    }
+
+    /// Healthy proof of life: renewal proceeds.
+    #[tokio::test]
+    async fn do_liveness_healthy_renews() {
+        let (mut a, n, dir) = live_actor("live-ok", Some(Duration::from_secs(5)));
+        a.active = Some(fake_live_gen(&dir, wall_now_ms() + 120_000).await);
+        a.live_ok = Some((1, Instant::now()));
+        a.service_do_leases(Instant::now());
+        assert_eq!(renews(&n), 1);
+    }
+
+    /// workerd stall: renewal is withheld, the writer survives while
+    /// still before kill_due, and a re-check is armed.
+    #[tokio::test]
+    async fn do_liveness_stall_withholds_renewal_and_writer_survives() {
+        let (mut a, n, dir) = live_actor("live-stall", Some(Duration::from_secs(5)));
+        a.active = Some(fake_live_gen(&dir, wall_now_ms() + 120_000).await);
+        a.live_ok = Some((1, ago(30)));
+        a.service_do_leases(Instant::now());
+        assert_eq!(renews(&n), 0, "stalled host must not renew");
+        assert!(a.active.is_some(), "kill_due is a minute out");
+        assert!(a.do_lease_wake.is_some(), "re-check armed");
+    }
+
+    /// A late proof (recovery) before kill_due resumes renewal.
+    #[tokio::test]
+    async fn do_liveness_recovery_resumes_renewal() {
+        let (mut a, n, dir) = live_actor("live-recover", Some(Duration::from_secs(5)));
+        a.active = Some(fake_live_gen(&dir, wall_now_ms() + 120_000).await);
+        a.live_ok = Some((1, ago(30)));
+        a.service_do_leases(Instant::now());
+        assert_eq!(renews(&n), 0);
+        a.live_probe = Some((1, 7, Instant::now()));
+        a.on_live_probe_result(1, 7, true);
+        assert!(a.live_probe.is_none());
+        a.service_do_leases(Instant::now());
+        assert_eq!(renews(&n), 1);
+    }
+
+    /// A failed probe never counts as proof.
+    #[tokio::test]
+    async fn do_liveness_failed_probe_is_not_proof() {
+        let (mut a, _n, dir) = live_actor("live-fail", Some(Duration::from_secs(5)));
+        a.active = Some(fake_live_gen(&dir, wall_now_ms() + 120_000).await);
+        let old = ago(30);
+        a.live_ok = Some((1, old));
+        a.on_live_probe_result(1, 1, false);
+        assert_eq!(a.live_ok, Some((1, old)));
+        assert!(a.do_workerd_stalled(Instant::now()));
+    }
+
+    /// Stall inside the kill margin: the existing renew-fail path
+    /// stops the writer before the lease can be relied on.
+    #[tokio::test]
+    async fn do_liveness_stall_inside_kill_margin_kills_writer() {
+        let (mut a, n, dir) = live_actor("live-kill", Some(Duration::from_secs(5)));
+        a.active = Some(fake_live_gen(&dir, wall_now_ms() + 1_000).await);
+        a.live_ok = Some((1, ago(30)));
+        a.service_do_leases(Instant::now());
+        assert_eq!(renews(&n), 0);
+        assert!(a.active.is_none(), "writer stopped by the kill path");
+    }
+
+    /// Actor-loop lateness: the lease wake fired far later than armed.
+    #[tokio::test]
+    async fn do_liveness_actor_lateness_withholds_renewal() {
+        let (mut a, n, dir) = live_actor("live-late", Some(Duration::from_secs(5)));
+        a.active = Some(fake_live_gen(&dir, wall_now_ms() + 120_000).await);
+        a.live_ok = Some((1, Instant::now()));
+        a.do_lease_wake = Some(ago(30));
+        a.service_do_leases(Instant::now());
+        assert_eq!(renews(&n), 0);
+        assert!(a.active.is_some());
+    }
+
+    /// A proof for another generation neither vouches for nor stalls
+    /// the active one (the first sight of a generation is re-seeded).
+    #[tokio::test]
+    async fn do_liveness_proof_is_per_generation() {
+        let (mut a, _n, dir) = live_actor("live-gen", Some(Duration::from_secs(5)));
+        a.active = Some(fake_live_gen(&dir, wall_now_ms() + 120_000).await);
+        a.live_ok = Some((99, ago(30)));
+        assert!(!a.do_workerd_stalled(Instant::now()));
+        a.on_live_probe_result(99, 1, true);
+        assert_eq!(
+            a.live_ok.map(|(g, _)| g),
+            Some(99),
+            "other gen result ignored"
+        );
+    }
+
+    /// The withheld counter counts actual withheld renewals: a stalled
+    /// host whose lease is not yet inside the renew window withholds
+    /// nothing; inside it, exactly one per attempt.
+    #[tokio::test]
+    async fn do_liveness_withheld_metric_counts_only_withheld_renewals() {
+        let (mut a, n, dir) = live_actor("live-metric", Some(Duration::from_secs(5)));
+        a.tenant_id = "withheld-metric-tenant".into();
+        let line = |a: &Actor| {
+            crate::metrics::registry()
+                .render()
+                .lines()
+                .filter(|l| {
+                    l.starts_with("vrt_host_do_liveness_withheld_total")
+                        && l.contains(a.tenant_id.as_str())
+                })
+                .count()
+        };
+        a.active = Some(fake_live_gen(&dir, wall_now_ms() + 36_000_000).await);
+        a.live_ok = Some((1, ago(30)));
+        a.service_do_leases(Instant::now());
+        assert_eq!(line(&a), 0, "outside the renew window nothing is withheld");
+        a.active = Some(fake_live_gen(&dir, wall_now_ms() + 120_000).await);
+        a.live_ok = Some((1, ago(30)));
+        a.service_do_leases(Instant::now());
+        assert_eq!(renews(&n), 0);
+        assert_eq!(line(&a), 1);
+    }
+
+    /// No heartbeat/waituntil endpoint: the watchdog is inert (renews as
+    /// before) and says so once.
+    #[tokio::test]
+    async fn do_liveness_without_signal_endpoint_warns_once_and_stays_inert() {
+        let (mut a, n, dir) = live_actor("live-nosig", Some(Duration::from_secs(5)));
+        let mut g = fake_live_gen(&dir, wall_now_ms() + 120_000).await;
+        g.spec.heartbeat_endpoint = None;
+        g.spec.waituntil_endpoint = None;
+        a.active = Some(g);
+        assert!(!a.live_no_signal_warned);
+        a.drive_do_liveness(Instant::now());
+        assert!(a.live_no_signal_warned);
+        a.service_do_leases(Instant::now());
+        assert_eq!(renews(&n), 1, "inert watchdog never withholds");
+    }
+}

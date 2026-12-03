@@ -9,7 +9,8 @@
 //!
 //! Semantics:
 //! - `acquire`: no object → `put_if_none_match` {epoch:1}; held and
-//!   `expires-margin > now` → `HeldByOther`; expired → CAS epoch+1.
+//!   `expires+margin > now` → `Fenced{until_ms}` (held by another
+//!   pod); expired → CAS epoch+1.
 //! - `renew`: CAS refresh `expires_at_ms` under the SAME epoch — a
 //!   stale etag or epoch mismatch → `Fenced` (caller kills workerd
 //!   BEFORE the lease lapses: no lease, no writes).
@@ -184,6 +185,12 @@ impl ManifestDoPlacement {
     /// basis for the standalone self-reserved export path).
     pub fn holder(&self) -> &str {
         &self.holder
+    }
+
+    /// This placement's clock (ms) — the same one lease/reservation
+    /// expiry is judged by (injectable in tests).
+    pub fn now_ms(&self) -> u64 {
+        (self.now_ms)()
     }
 
     /// Lease parameters (ms) — exposed so callers derive
@@ -523,6 +530,34 @@ impl ManifestDoPlacement {
         reserved_for: &str,
         reserve_ms: u64,
     ) -> Result<(), PlacementError> {
+        self.fence_inner(scope, epoch, reserved_for, reserve_ms, false)
+    }
+
+    /// DO failover stage 5: like [`Self::fence_for_migration`], but the
+    /// fenced holder is on a LOST cell and may still be alive. Nobody
+    /// waited for its writer to die, so the dead-marker KEEPS the old
+    /// lease's `expires_at_ms`: `acquire` refuses even the reserved
+    /// target until `expires + margin`. The fenced holder cannot renew
+    /// and stops writing by `expires - margin`, so the one-writer
+    /// invariant holds without trusting the operator's "lost" verdict.
+    pub fn fence_for_failover(
+        &self,
+        scope: &PlacementScope,
+        epoch: PlacementEpoch,
+        reserved_for: &str,
+        reserve_ms: u64,
+    ) -> Result<(), PlacementError> {
+        self.fence_inner(scope, epoch, reserved_for, reserve_ms, true)
+    }
+
+    fn fence_inner(
+        &self,
+        scope: &PlacementScope,
+        epoch: PlacementEpoch,
+        reserved_for: &str,
+        reserve_ms: u64,
+        keep_expiry: bool,
+    ) -> Result<(), PlacementError> {
         let now = (self.now_ms)();
         for _ in 0..self.retries {
             let Some((rec, etag)) = self.get(scope)? else {
@@ -539,14 +574,28 @@ impl ManifestDoPlacement {
                     rec.epoch, epoch.0
                 )));
             }
+            // Failover keeps the (possibly already dead-marker) expiry
+            // so the target waits out the old writer; the reservation
+            // runs from when the target may first acquire.
+            // An EXISTING dead-marker's kept expiry is never cleared,
+            // not even by a planned fence_for_migration over a
+            // failover marker: that would let the target acquire
+            // while the lost holder may still be writing.
+            let hold_until = if keep_expiry || rec.holder.is_empty() {
+                rec.expires_at_ms
+            } else {
+                0
+            };
             let next = PlacementRecord {
                 v: 1,
                 epoch: epoch.0,
                 holder: String::new(),
-                expires_at_ms: 0,
+                expires_at_ms: hold_until,
                 snapshot: rec.snapshot.clone(),
                 reserved_for: Some(reserved_for.to_string()),
-                reserve_until_ms: now + reserve_ms,
+                reserve_until_ms: now
+                    .max(hold_until.saturating_add(self.margin_ms))
+                    .saturating_add(reserve_ms),
                 accepted_baseline: rec.accepted_baseline,
                 writer_epoch: rec.writer_epoch,
             };
@@ -741,6 +790,20 @@ impl DoPlacement for ManifestDoPlacement {
                                 expires_at_ms: rec.expires_at_ms,
                             });
                         }
+                        return Err(PlacementError::Fenced {
+                            current: rec.epoch,
+                            until_ms: rec.expires_at_ms,
+                        });
+                    }
+                    // Failover dead-marker (stage 5): the fenced holder
+                    // on a lost cell may still be writing until its old
+                    // `expires - margin`; nobody, not even the reserved
+                    // target, takes N+1 before `expires + margin`.
+                    // Planned-migration / release markers carry 0.
+                    if rec.holder.is_empty()
+                        && rec.expires_at_ms.saturating_add(self.margin_ms) > now
+                        && rec.expires_at_ms > 0
+                    {
                         return Err(PlacementError::Fenced {
                             current: rec.epoch,
                             until_ms: rec.expires_at_ms,

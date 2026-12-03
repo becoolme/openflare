@@ -479,6 +479,10 @@ fn declare_all(r: &Registry) {
         "DO placement lease renewals by kind (active/held-departing/carried).",
     );
     r.declare_counter(
+        "vrt_host_do_liveness_withheld_total",
+        "DO placement lease renewals withheld by the liveness watchdog (signal=workerd/actor).",
+    );
+    r.declare_counter(
         "vrt_host_do_lease_lost_total",
         "DO placement leases lost (fenced/precondition/lapsed) — writer       killed before expiry.",
     );

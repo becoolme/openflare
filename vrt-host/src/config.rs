@@ -1325,6 +1325,14 @@ pub struct SupervisorConfig {
     /// placement round trip. Must be >= doPipelineOpTimeoutMs.
     #[serde(default = "default_do_pipeline_restore_timeout_ms")]
     pub do_pipeline_restore_timeout_ms: u64,
+    /// DO failover stage 4a: liveness watchdog stall bound in ms.
+    /// Absent (default) = OFF. When set, the active generation's
+    /// placement leases stop being renewed after this long without a
+    /// private-socket liveness proof (or a late actor loop). Must be at
+    /// least 3 * monitorIntervalMs and at most 600000; keep it well under the
+    /// lease TTL minus kill margin. See docs/do-failover.md.
+    #[serde(default)]
+    pub do_liveness_max_stall_ms: Option<u64>,
 }
 
 fn default_ready_ms() -> u64 {
@@ -1405,6 +1413,7 @@ impl Default for SupervisorConfig {
             do_pipeline_op_timeout_ms: default_do_pipeline_op_timeout_ms(),
             do_pipeline_budget_ms: default_do_pipeline_budget_ms(),
             do_pipeline_restore_timeout_ms: default_do_pipeline_restore_timeout_ms(),
+            do_liveness_max_stall_ms: None,
         }
     }
 }
@@ -1412,6 +1421,13 @@ impl Default for SupervisorConfig {
 impl SupervisorConfig {
     /// Field bounds enforced at startup — fail closed, never clamp.
     pub fn validate(&self) -> Result<(), ConfigError> {
+        if let Some(ms) = self.do_liveness_max_stall_ms {
+            if ms < self.monitor_interval_ms.saturating_mul(3) || ms > 600_000 {
+                return Err(ConfigError::Invalid(
+                    "supervisor.doLivenessMaxStallMs must be in 3*monitorIntervalMs..=600000",
+                ));
+            }
+        }
         // MIG-12: bounded waitUntil grace — `0` is the documented
         // "disable the wait" value, so only an upper bound applies
         // (5 min keeps it inside any sane termination budget).
@@ -1500,6 +1516,11 @@ impl SupervisorConfig {
                     + Duration::from_secs(5),
             ),
             scale_to_zero: None,
+            do_liveness: self
+                .do_liveness_max_stall_ms
+                .map(|ms| crate::supervisor::DoLiveness {
+                    max_stall: Duration::from_millis(ms),
+                }),
             do_pipeline: crate::do_switch_pipeline::PipeCfg {
                 concurrency: self.do_pipeline_concurrency,
                 op_timeout: Duration::from_millis(self.do_pipeline_op_timeout_ms),
@@ -3514,6 +3535,24 @@ mod tests {
         // Malformed secret ⇒ fail closed.
         std::fs::write(&key_path, "not-a-key").unwrap();
         assert!(configured.routing().is_err());
+    }
+
+    /// DO failover stage 4a: watchdog is off by default, bounded when set.
+    #[test]
+    fn do_liveness_config_default_off_and_bounded() {
+        let d = SupervisorConfig::default();
+        d.validate().unwrap();
+        assert!(d.params().do_liveness.is_none());
+        let on: SupervisorConfig = toml::from_str("doLivenessMaxStallMs = 30000\n").unwrap();
+        on.validate().unwrap();
+        assert_eq!(
+            on.params().do_liveness.unwrap().max_stall,
+            Duration::from_secs(30)
+        );
+        let low: SupervisorConfig = toml::from_str("doLivenessMaxStallMs = 1\n").unwrap();
+        assert!(low.validate().is_err(), "below 3x monitor interval");
+        let high: SupervisorConfig = toml::from_str("doLivenessMaxStallMs = 600001\n").unwrap();
+        assert!(high.validate().is_err());
     }
 
     /// Scale-to-zero P0: default off, off builds nothing, enabled

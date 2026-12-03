@@ -273,6 +273,95 @@ impl Migrator {
             .map_err(MigError::Placement)?;
         self.placement.acquire(scope).map_err(MigError::Placement)
     }
+
+    /// DO failover stage 5 (docs/do-failover.md): operator fence of a
+    /// class whose holder is on a LOST cell. Same fence + reservation
+    /// semantics as `migrate`'s stage 1, but with NO final snapshot and
+    /// NO wait for the writer to die — the source is gone. The
+    /// restore baseline is whatever the dead holder last committed
+    /// (snapshot + uploaded WAL chain), exactly as for an expired-lease
+    /// takeover (stage 1); the RPO is the holder's un-uploaded tail.
+    ///
+    /// The dead-marker reserves epoch+1 for `reserved_for` (the target
+    /// cell's holder id), so any other acquirer, including the fenced
+    /// source respawning, gets `Reserved`. It keeps the old lease's
+    /// expiry: the target's converge `acquire` gets `Fenced` until
+    /// `expires + margin`, then takes `N+1`. A still-alive holder fails
+    /// its next renew and stops writing by `expires - margin`, so a
+    /// wrong "lost" verdict cannot produce two writers.
+    ///
+    /// Fails closed: `expect_epoch` must equal the current record epoch
+    /// (a moved-on record, e.g. a live E+1 on another cell, is never
+    /// fenced), and a class this host itself holds is refused (use
+    /// `do-migrate`, which snapshots).
+    pub fn failover_fence(
+        &self,
+        scope: &PlacementScope,
+        reserved_for: &str,
+        expect_epoch: u64,
+    ) -> Result<FailoverFence, MigError> {
+        let rec = self
+            .placement
+            .record(scope)
+            .map_err(MigError::Placement)?
+            .ok_or_else(|| MigError::Precondition("no placement record".into()))?;
+        if rec.epoch != expect_epoch {
+            return Err(MigError::Precondition(format!(
+                "record epoch {} != expectEpoch {expect_epoch}",
+                rec.epoch
+            )));
+        }
+        if !rec.holder.is_empty() && rec.holder == self.placement.holder() {
+            return Err(MigError::Precondition(
+                "class is held by this host; use do-migrate".into(),
+            ));
+        }
+        let now = self.placement.now_ms();
+        if rec.holder.is_empty() {
+            // Already fenced. Same target: idempotent. Another target
+            // with an unexpired reservation: refuse (never steal).
+            match rec.reserved_for.as_deref() {
+                // Idempotent only while the reservation still holds; a
+                // lapsed one is re-fenced below (expiry kept) so the
+                // target is not left unreserved.
+                Some(t) if t == reserved_for && rec.reserve_until_ms > now => {
+                    return Ok(FailoverFence {
+                        fenced_epoch: rec.epoch,
+                        already_fenced: true,
+                        previous_holder: String::new(),
+                    })
+                }
+                Some(t) if rec.reserve_until_ms > now => {
+                    return Err(MigError::Precondition(format!(
+                        "already fenced and reserved for {t}"
+                    )))
+                }
+                _ => {}
+            }
+        }
+        self.placement
+            .fence_for_failover(
+                scope,
+                PlacementEpoch(rec.epoch),
+                reserved_for,
+                self.reserve_ms,
+            )
+            .map_err(MigError::Placement)?;
+        Ok(FailoverFence {
+            fenced_epoch: rec.epoch,
+            already_fenced: rec.holder.is_empty(),
+            previous_holder: rec.holder,
+        })
+    }
+}
+
+/// Result of [`Migrator::failover_fence`].
+#[derive(Debug, PartialEq, Eq)]
+pub struct FailoverFence {
+    pub fenced_epoch: u64,
+    /// The record was already a dead-marker reserved for this target.
+    pub already_fenced: bool,
+    pub previous_holder: String,
 }
 
 /// Standalone admin trigger — `POST /v1/do/migrate` on the pod's
@@ -385,6 +474,7 @@ pub mod admin {
         axum::Router::new()
             .route("/v1/do/migrate", post(migrate))
             .route("/v1/do/snapshot", post(snapshot_now))
+            .route("/v1/do/failover-fence", post(failover_fence))
             .route("/v1/do/accept-baseline", post(accept_baseline))
             .with_state(state)
     }
@@ -448,6 +538,101 @@ pub mod admin {
                 )
             }
             Ok(Err(PlacementError::Precondition(m))) => {
+                (StatusCode::CONFLICT, Json(serde_json::json!({"error": m})))
+            }
+            Ok(Err(e)) => (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(serde_json::json!({"error": e.to_string()})),
+            ),
+            Err(e) => (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({"error": e.to_string()})),
+            ),
+        }
+    }
+
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase", deny_unknown_fields)]
+    pub struct FailoverFenceReq {
+        pub tenant_id: String,
+        pub worker_id: String,
+        pub unique_key: String,
+        /// Caller's view of the lost holder's epoch (409 on mismatch).
+        pub expect_epoch: u64,
+        /// REQUIRED: the target cell's holder id. No self-reservation
+        /// default exists for a lost source.
+        pub reserved_for: String,
+    }
+
+    /// `POST /v1/do/failover-fence` — stage 5 manual cross-cell
+    /// failover: fence the class's lease on a lost cell (no final
+    /// snapshot) and reserve `epoch+1` for the target. Run against a
+    /// host that shares the placement object store with the lost
+    /// cell. Idempotency header `x-vrt-do-migrate-key` must equal
+    /// `{tenantId}:{workerId}:{uniqueKey}:{expectEpoch}`. Audited via
+    /// warn log + metric. NOT automatic: only an operator call fences.
+    async fn failover_fence(
+        State(st): State<AdminState>,
+        headers: HeaderMap,
+        Json(req): Json<FailoverFenceReq>,
+    ) -> impl IntoResponse {
+        let idem = format!(
+            "{}:{}:{}:{}",
+            req.tenant_id, req.worker_id, req.unique_key, req.expect_epoch
+        );
+        if headers
+            .get("x-vrt-do-migrate-key")
+            .and_then(|v| v.to_str().ok())
+            != Some(idem.as_str())
+        {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({"error":"idempotency key mismatch"})),
+            );
+        }
+        if !valid_id(&req.reserved_for) {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({"error":"reservedFor shape"})),
+            );
+        }
+        let scope = match resolve_scope(&st, &req.tenant_id, &req.worker_id, &req.unique_key) {
+            Ok(s) => s,
+            Err((code, body)) => return (code, Json(body)),
+        };
+        let migrator = st.migrator.clone();
+        let reserved_for = req.reserved_for.clone();
+        let expect = req.expect_epoch;
+        let res = tokio::task::spawn_blocking(move || {
+            migrator.failover_fence(&scope, &reserved_for, expect)
+        })
+        .await;
+        match res {
+            Ok(Ok(out)) => {
+                crate::metrics::registry().inc("vrt_do_failover_fence_total", &[], 1.0);
+                tracing::warn!(
+                    tenant = %req.tenant_id,
+                    worker = %req.worker_id,
+                    class = %req.unique_key,
+                    fenced_epoch = out.fenced_epoch,
+                    previous_holder = %out.previous_holder,
+                    reserved_for = %req.reserved_for,
+                    already_fenced = out.already_fenced,
+                    "do failover FENCE by admin — lost-cell lease fenced, no final snapshot (RPO = un-uploaded tail)"
+                );
+                (
+                    StatusCode::OK,
+                    Json(serde_json::json!({
+                        "ok": true,
+                        "fencedEpoch": out.fenced_epoch,
+                        "targetEpoch": out.fenced_epoch + 1,
+                        "alreadyFenced": out.already_fenced,
+                        "previousHolder": out.previous_holder,
+                        "reservedFor": req.reserved_for,
+                    })),
+                )
+            }
+            Ok(Err(MigError::Precondition(m))) => {
                 (StatusCode::CONFLICT, Json(serde_json::json!({"error": m})))
             }
             Ok(Err(e)) => (

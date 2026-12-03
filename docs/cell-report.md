@@ -49,6 +49,11 @@ plane validates it with `apps/plane/src/cellReport.ts`).
   `resources.durableObjects[workerId][className]`: instance ids/bytes,
   count, storage bytes, truncation. Only 64-lowercase-hex `.sqlite` stems are
   instances; symlinks and legacy scratch files are neither counted nor listed.
+  A durable-object class entry may carry `takeover`
+  (`waiting-for-lease` | `restoring` | `serving` | `failed`): the owning
+  tenant's failover state derived from the pod probe (`last_error`
+  `do-placement-unavailable` = waiting for the old holder's lease to lapse).
+  Absent when unknown.
 
 R2 bucket stats are **not** in the desired (the physical bucket id is
 control-plane knowledge), so the control plane requests them on demand with a

@@ -126,6 +126,11 @@ pub struct ProdConfig {
     /// `[d1sql]` are configured; `enabled = false` opts out.
     #[serde(default)]
     pub report: Option<ReportToml>,
+    /// DO failover stage 3: `[pod_auto_failover]` — opt-in automatic
+    /// exclusion/readmission of Pods from probe failures. Absent or
+    /// `enabled = false` ⇒ no loop runs (default OFF).
+    #[serde(default)]
+    pub pod_auto_failover: Option<crate::pod_auto::PodAutoFailoverConfig>,
 }
 
 /// `[objstore]` — object-store access for the Analytics Engine query
