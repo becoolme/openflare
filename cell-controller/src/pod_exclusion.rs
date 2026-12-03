@@ -349,6 +349,32 @@ pub fn classify_failure_detail(detail: Option<&str>) -> TakeoverStatus {
     }
 }
 
+impl TakeoverStatus {
+    fn severity(self) -> u8 {
+        match self {
+            TakeoverStatus::Serving => 0,
+            TakeoverStatus::Restoring => 1,
+            TakeoverStatus::WaitingForLease => 2,
+            TakeoverStatus::Failed => 3,
+        }
+    }
+}
+
+/// Record `status` for `tenant`, keeping the WORST status seen so far
+/// (a tenant spanning pods is only `serving` if every pod is).
+pub fn merge_takeover(
+    map: &mut std::collections::BTreeMap<String, TakeoverStatus>,
+    tenant: &str,
+    status: TakeoverStatus,
+) {
+    match map.get(tenant) {
+        Some(cur) if cur.severity() >= status.severity() => {}
+        _ => {
+            map.insert(tenant.to_string(), status);
+        }
+    }
+}
+
 /// Shared `tenantId → takeover status`, written by the controller probe
 /// tick and read by the cell reporter.
 #[derive(Debug, Default)]
@@ -513,5 +539,21 @@ mod tests {
             TakeoverStatus::Failed
         );
         assert_eq!(classify_failure_detail(None), TakeoverStatus::Failed);
+    }
+
+    #[test]
+    fn takeover_merge_keeps_worst_status_regardless_of_order() {
+        use TakeoverStatus::*;
+        for order in [[Serving, Restoring, Failed], [Failed, Serving, Restoring]] {
+            let mut m = Default::default();
+            for st in order {
+                merge_takeover(&mut m, "t", st);
+            }
+            assert_eq!(m.get("t"), Some(&Failed));
+        }
+        let mut m = Default::default();
+        merge_takeover(&mut m, "t", Serving);
+        merge_takeover(&mut m, "t", Restoring);
+        assert_eq!(m.get("t"), Some(&Restoring));
     }
 }

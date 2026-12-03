@@ -185,6 +185,13 @@ impl PodAutoFailover {
         self.state.retain(|p, _| configured.contains(p));
 
         let mut excluded = exclusions.excluded();
+        // Stale ids (pods removed from config) are inert: they neither
+        // serve nor count against `max_excluded`.
+        let stale: Vec<String> = excluded
+            .iter()
+            .filter(|p| !configured.contains(*p))
+            .cloned()
+            .collect();
         // An operator readmit releases our ownership.
         self.auto_excluded.retain(|p| excluded.contains(p));
 
@@ -229,7 +236,8 @@ impl PodAutoFailover {
             .cloned()
             .collect();
         for pod in failing {
-            if excluded.len() as u32 >= self.cfg.max_excluded {
+            let live_excluded = excluded.len() - stale.len();
+            if live_excluded as u32 >= self.cfg.max_excluded {
                 events.push(PodAutoEvent::SuppressedMaxExcluded(pod));
                 continue;
             }
@@ -469,5 +477,19 @@ mod tests {
         let ev = r.tick(200).await;
         assert!(matches!(&ev[..], [PodAutoEvent::Refused(_, m)] if m.contains("last live")));
         assert_eq!(r.excluded().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn stale_excluded_ids_do_not_consume_max_excluded() {
+        let dir = std::env::temp_dir().join(format!("pod-auto-stale-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("ex.json");
+        std::fs::write(&path, br#"{"v":1,"excluded":["gone"]}"#).unwrap();
+        let mut r = rig(&["p0", "p1", "p2"], cfg());
+        r.ex = Arc::new(PodExclusions::open(Some(path)).unwrap());
+        r.down("p0");
+        r.tick(0).await;
+        r.tick(10).await;
+        assert_eq!(r.tick(20).await, vec![PodAutoEvent::Excluded("p0".into())]);
     }
 }

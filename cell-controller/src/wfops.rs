@@ -235,9 +235,22 @@ pub struct WfOpsExecutor {
     pods: BTreeMap<String, String>,
     http: reqwest::Client,
     timeout: Duration,
+    /// DO failover: operator/auto-excluded pods are skipped so the op
+    /// lands on the pod the (exclusion-aware) assignment actually chose.
+    exclusions: Option<std::sync::Arc<crate::pod_exclusion::PodExclusions>>,
 }
 
 impl WfOpsExecutor {
+    /// Route ops with the live (non-excluded) pod set — identical to
+    /// `assign_workers` over `ExcludingPodChannel::pods()`.
+    pub fn with_exclusions(
+        mut self,
+        exclusions: std::sync::Arc<crate::pod_exclusion::PodExclusions>,
+    ) -> Self {
+        self.exclusions = Some(exclusions);
+        self
+    }
+
     pub fn new(pods: &[(String, String)], timeout: Duration) -> Result<Self, String> {
         let mut map = BTreeMap::new();
         for (id, base) in pods {
@@ -267,6 +280,7 @@ impl WfOpsExecutor {
             pods: map,
             http,
             timeout,
+            exclusions: None,
         })
     }
 
@@ -274,7 +288,17 @@ impl WfOpsExecutor {
     /// delivery assignment (`assign.rs`), so the call lands on the
     /// vrt-host actually serving this generation.
     fn pod_for(&self, tenant_id: &str, worker_id: &str) -> Option<String> {
-        let ids: Vec<String> = self.pods.keys().cloned().collect();
+        let excluded = self
+            .exclusions
+            .as_ref()
+            .map(|e| e.excluded())
+            .unwrap_or_default();
+        let ids: Vec<String> = self
+            .pods
+            .keys()
+            .filter(|p| !excluded.contains(*p))
+            .cloned()
+            .collect();
         crate::assign::rendezvous_pick(tenant_id, worker_id, &ids).map(|s| s.to_string())
     }
 
@@ -1109,6 +1133,32 @@ mod tests {
             Duration::from_millis(400),
         )
         .unwrap()
+    }
+
+    #[test]
+    fn pod_for_skips_excluded_pods() {
+        let pods: Vec<(String, String)> = (0..3)
+            .map(|i| (format!("pod-{i}"), "http://127.0.0.1:1".to_string()))
+            .collect();
+        let ex = std::sync::Arc::new(crate::pod_exclusion::PodExclusions::open(None).unwrap());
+        let exec = WfOpsExecutor::new(&pods, Duration::from_millis(400))
+            .unwrap()
+            .with_exclusions(ex.clone());
+        let ids: Vec<String> = pods.iter().map(|p| p.0.clone()).collect();
+        for w in 0..20 {
+            let w = format!("w{w}");
+            let before = exec.pod_for("t", &w).unwrap();
+            ex.exclude(&before, &ids).unwrap();
+            let after = exec.pod_for("t", &w).unwrap();
+            assert_ne!(before, after);
+            // Matches what assignment picks over the live set.
+            let live: Vec<String> = ids.iter().filter(|p| **p != before).cloned().collect();
+            assert_eq!(
+                after,
+                crate::assign::rendezvous_pick("t", &w, &live).unwrap()
+            );
+            ex.readmit(&before, &ids).unwrap();
+        }
     }
 
     #[test]

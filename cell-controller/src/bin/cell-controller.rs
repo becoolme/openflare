@@ -123,11 +123,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             });
         }
     }
-    let channel: std::sync::Arc<dyn cell_controller::pod::PodChannel> =
-        std::sync::Arc::new(cell_controller::pod_exclusion::ExcludingPodChannel::new(
-            channel,
-            pod_exclusions.clone(),
-        ));
+    let channel: std::sync::Arc<dyn cell_controller::pod::PodChannel> = std::sync::Arc::new(
+        cell_controller::pod_exclusion::ExcludingPodChannel::new(channel, pod_exclusions.clone()),
+    );
     // T21: cron capability is decided by cron_deps (pods + replicas);
     // assets capability is reported statically — the T21 host/provider
     // binaries implement the asset fetch contract.
@@ -542,7 +540,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 None
             } else {
                 match cell_controller::wfops::WfOpsExecutor::new(&pods, timeout) {
-                    Ok(e) => Some(e),
+                    Ok(e) => Some(e.with_exclusions(pod_exclusions.clone())),
                     Err(e) => {
                         tracing::error!(%e, "wfops executor init failed — wf kinds disabled");
                         None
