@@ -54,6 +54,63 @@ fn single_txn_rolls_back_whole_batch() {
 }
 
 #[test]
+fn multi_statement_sql_executes_every_statement_in_order() {
+    let tmp = tempfile::tempdir().unwrap();
+    let e = open(&tmp);
+    let script = "CREATE TABLE first_table(a);\nCREATE TABLE second_table(a);\nINSERT INTO first_table VALUES(1);";
+    let stmts = vec![stmt(script)];
+    let r = e
+        .query_batch_sync(&stmts, &ctx(), ResultsFormat::ArrayOfObjects)
+        .unwrap();
+    assert_eq!(r.len(), 3, "{r:?}");
+    assert!(r.iter().all(|result| result.success));
+    let check = batch(&e, &["SELECT a FROM first_table"]).unwrap();
+    assert_eq!(check[0].results, serde_json::json!([{ "a": 1 }]));
+    batch(&e, &["SELECT * FROM second_table"]).unwrap();
+}
+
+#[test]
+fn multi_statement_sql_rolls_back_when_a_later_statement_fails() {
+    let tmp = tempfile::tempdir().unwrap();
+    let e = open(&tmp);
+    let script = "CREATE TABLE partial_table(a);\nINSERT INTO definitely_missing_table VALUES(1);";
+    let stmts = vec![stmt(script)];
+    let r = e.query_batch_sync(&stmts, &ctx(), ResultsFormat::ArrayOfObjects);
+    assert!(r.is_err());
+    let check = batch(&e, &["SELECT * FROM partial_table"]);
+    assert!(check.is_err(), "first statement committed despite rollback");
+}
+
+#[test]
+fn multi_statement_sql_uses_sqlite_trigger_boundaries() {
+    let tmp = tempfile::tempdir().unwrap();
+    let e = open(&tmp);
+    let script = "CREATE TABLE trigger_log(a);\nCREATE TRIGGER log_trigger AFTER INSERT ON trigger_log BEGIN\n  UPDATE trigger_log SET a = new.a || ';triggered' WHERE rowid = new.rowid;\nEND;\nINSERT INTO trigger_log VALUES('x');";
+    let stmts = vec![stmt(script)];
+    let r = e
+        .query_batch_sync(&stmts, &ctx(), ResultsFormat::ArrayOfObjects)
+        .unwrap();
+    assert_eq!(r.len(), 3, "{r:?}");
+    let check = batch(&e, &["SELECT a FROM trigger_log"]).unwrap();
+    assert_eq!(check[0].results, serde_json::json!([{ "a": "x;triggered" }]));
+}
+
+#[test]
+fn transaction_control_cannot_escape_the_engine_transaction() {
+    let tmp = tempfile::tempdir().unwrap();
+    let e = open(&tmp);
+    let script = "CREATE TABLE tx_escape(a);\nCOMMIT;\nCREATE TABLE later_table(a);";
+    let stmts = vec![stmt(script)];
+    let r = e.query_batch_sync(&stmts, &ctx(), ResultsFormat::ArrayOfObjects);
+    assert!(r.is_err());
+    let check = batch(&e, &["SELECT * FROM tx_escape"]);
+    assert!(check.is_err(), "user COMMIT escaped the engine transaction");
+    for sql in ["COMMIT", "BEGIN", "ROLLBACK", "END"] {
+        assert!(batch(&e, &[sql]).is_err(), "{sql} must be engine-managed");
+    }
+}
+
+#[test]
 fn first_error_only_returned() {
     let tmp = tempfile::tempdir().unwrap();
     let e = open(&tmp);

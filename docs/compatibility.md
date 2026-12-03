@@ -93,9 +93,13 @@ These are not tied to one binding.
   exhaustion. WebSocket hibernation is not emulated — an open socket
   keeps the tenant awake. [`docs/ingress-websocket.md`](ingress-websocket.md)
 - **Durable Object `transferred_classes` rejected** at deploy
-  (`VRT_CONFIG_UNSUPPORTED_FIELD`) — cross-worker storage lineage needs
-  control-plane support standalone does not have. Storage is pinned to
-  `(tenant, worker, class)`; rename/delete migrations are supported.
+  (`VRT_CONFIG_UNSUPPORTED_FIELD`) — deploy cannot infer safe lifecycle
+  ordering. Standalone has no control-plane lineage and keeps storage pinned
+  to `(tenant, worker, class)`. Control-plane deployments use the explicit
+  `of durable-objects transfer` lifecycle command instead. Control-plane
+  rename/delete are likewise explicit `of durable-objects rename` / `delete`
+  operations rather than deploy replay; rename/delete migrations are supported
+  in standalone.
 - **DO/Workflow tenants never hibernate** — alarms cannot wake a frozen
   workerd process.
 - **Service binding `entrypoint`** (named entrypoints): a missing
@@ -115,8 +119,9 @@ These are not tied to one binding.
 - **Static assets** caps: 20,000 files and 25 MiB per file (Cloudflare's free-plan limits; overridable with `VRT_ASSET_MAX_FILES` / `VRT_ASSET_MAX_FILE_BYTES`), plus a 512 MiB total guard by default (Cloudflare documents no total; override with `VRT_ASSET_MAX_TOTAL_BYTES`).
   all four `html_handling` modes, with Cloudflare's per-request-form
   candidate order and 307 canonical redirects.
-- **`vars` non-string values arrive as JSON-encoded strings**, not
-  typed JSON values.
+- **Standalone `vars` non-string values arrive as JSON-encoded strings**,
+  not typed JSON values. Control-plane deploys preserve them as typed
+  version-scoped `jsonVars`.
 - **Worker loaders** (`[[worker_loaders]]`): native `WorkerLoader`
   (`get`/`load`) on the pinned workerd fork. The loading worker
   supplies all dynamic code at runtime; `WorkerCode.limits` and
@@ -135,10 +140,17 @@ These are not tied to one binding.
   [`docs/bindings/tail-workers.md`](bindings/tail-workers.md).
 - **Analytics Engine** (`[[analytics_engine_datasets]]`): native
   `writeDataPoint()` ingests into a per-tenant spool that flushes to
-  canonical Parquet under `<work>/ae/out/`. Full-fidelity storage (no
-  sampling/`_sample_interval`); query via DuckDB or ClickHouse
-  `s3(...,'Parquet')` — see [Analytics Engine](bindings/analytics-engine.md).
-- **No D1 migrations runner** — `migrations_dir` is an unsupported key.
+  canonical Parquet under `<work>/ae/out/`, mirrored to the object store.
+  Full-fidelity storage (no sampling/`_sample_interval`); query with
+  `of analytics query <dataset> --sql ...` (single-statement read-only
+  SQL over the store, structurally tenant-isolated) or externally via
+  DuckDB/ClickHouse `s3(...,'Parquet')`. Partitions older than
+  `retentionDays` (default 92) are swept hourly — see
+  [Analytics Engine](bindings/analytics-engine.md).
+- **D1 migrations are explicit** — `migrations_dir` and `migrations_pattern`
+  are accepted on `d1_databases[]` and used by `of d1 migrations apply` for
+  discovery; deploy never auto-applies migrations. `migrations_table` remains
+  unsupported because the reference plane ledger is control-plane state.
 - **Routes**: plain hostnames and `<fqdn>/*` patterns, plus CF
   `custom_domain` entries (`{ pattern = "host", custom_domain = true }` —
   the bare hostname attaches to the worker; `enabled = false` disables).

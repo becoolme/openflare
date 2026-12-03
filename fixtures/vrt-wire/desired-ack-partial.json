@@ -19,6 +19,8 @@
     "observability": true,
     "queue": true,
     "queueDeliveryDelay": true,
+    "queueHttpDlq": true,
+    "queueHttpPull": true,
     "quotas": true,
     "secretsStore": true,
     "serviceEntrypoint": true,

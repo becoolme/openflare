@@ -83,6 +83,76 @@ async fn host_normalization_and_exact_routing() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn platform_errors_negotiate_html_vs_json_and_worker_responses_pass_through() {
+    let registry = TenantRegistry::new();
+    let rt1 = TenantRuntime::new("t1");
+    registry.insert("t1".to_string(), rt1.clone());
+    let mut fx = Fixture::new();
+    let spec = fx.stub_spec("t1", &["w1"], &[]);
+    let handle = spawn(&rt1, spec);
+    wait_state(&rt1, TenantState::Ready, Duration::from_secs(8)).await;
+
+    let state = IngressState::new(
+        registry.clone(),
+        Duration::from_secs(5),
+        Duration::from_millis(500),
+        1024,
+    );
+    state.set_routes(RouteTable::from_desired(&desired_with_routes()));
+    let ig = start_ingress(&state).await;
+    let addr = ig.addr;
+    let hdr = |hs: &[(String, String)], name: &str| -> Option<String> {
+        hs.iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(name))
+            .map(|(_, v)| v.clone())
+    };
+
+    // Browser: HTML page, same status and x-vrt-error, host escaped.
+    let (status, hs, body) = http_get(
+        addr,
+        "unknown.test",
+        "/",
+        &[("accept", "text/html,application/xhtml+xml,*/*;q=0.8")],
+    )
+    .await;
+    assert_eq!(status, 404);
+    assert!(hdr(&hs, "content-type").unwrap().starts_with("text/html"));
+    assert_eq!(hdr(&hs, "x-vrt-error").as_deref(), Some("unknown_host"));
+    assert!(body.contains("<h1>Nothing is hosted at this address.</h1>"));
+    assert!(body.contains("unknown.test"));
+    let rid = hdr(&hs, "x-request-id").expect("request id header");
+    assert!(body.contains(&rid), "page shows the same request id");
+
+    // API client (no Accept / JSON): JSON body keeps code + message, adds request_id.
+    for accept in [None, Some("application/json")] {
+        let extra: Vec<(&str, &str)> = accept.map(|a| ("accept", a)).into_iter().collect();
+        let (status, hs, body) = http_get(addr, "unknown.test", "/", &extra).await;
+        assert_eq!(status, 404);
+        assert!(hdr(&hs, "content-type").unwrap().starts_with("application/json"));
+        let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(v["error"]["code"], "unknown_host");
+        assert_eq!(v["error"]["message"], "no route for host");
+        assert!(v["error"]["request_id"].as_str().unwrap().starts_with("of_"));
+    }
+
+    // A worker's own response is never replaced, even for a browser.
+    let (status, hs, body) = http_get(
+        addr,
+        "app.example.com",
+        "/",
+        &[("accept", "text/html")],
+    )
+    .await;
+    assert_eq!(status, 200);
+    assert!(body.contains("stub ok"));
+    assert!(hdr(&hs, "x-vrt-error").is_none());
+
+    handle.send(SupervisorCmd::Stop).await;
+    wait_state(&rt1, TenantState::Stopped, Duration::from_secs(8)).await;
+    handle.join().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn forged_internal_headers_are_stripped_and_rewritten() {
     let registry = TenantRegistry::new();
     let rt = TenantRuntime::new("t1");

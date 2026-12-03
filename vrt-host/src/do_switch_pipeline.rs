@@ -2485,7 +2485,15 @@ mod tests {
         let p = SpyPlacement::new(Duration::ZERO);
         p.fail_on("ck02", "fenced");
         let dir = pipe_dir("h3-mix");
-        let deps = mk_deps(&p, &dir, cfg(4));
+        // Serial on purpose: the scenario under test is "carry reaffirmed,
+        // THEN a sibling fails" — under parallel fan-out ck02's failure can
+        // set the abort flag before ck00 even reaches the acquire gate, and
+        // the reaffirm legitimately never runs (that ordering is safe by
+        // design — the never-touched carry keeps its pre-attempt state and
+        // self-heals by lease expiry — but it is not what this test means
+        // to pin). Input order is deterministic at k=1: ck00 reaffirms
+        // first, ck02 fails third, ck03 aborts.
+        let deps = mk_deps(&p, &dir, cfg(1));
         let mut ins = inputs(4, Carry::None);
         ins[0].carry = Carry::Lease(PlacementEpoch(7));
         let outcomes = run(&deps, &ins);

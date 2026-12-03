@@ -835,6 +835,29 @@ async fn run_async(
     // watch (one final flush before exit).
     if let Some(svc) = ae_service.clone() {
         svc.spawn_flush(shutdown_tx.subscribe());
+        // [analyticsEngine]: immutable parquet parts upload to the object store
+        // under the byte-identical key layout -- durability (pod-local disk loss
+        // no longer loses accepted events) and the shared-copy prerequisite for
+        // the SQL query path. Only when an object store backend is configured
+        // (the placement store is the cell's one store, namespace `ae/`).
+        if let Some((store, _)) = &do_pair {
+            let sync = vrt_host::ae_sync::AeSync::new(store.clone(), &config.work_dir.join("ae"));
+            tokio::spawn(sync.run(shutdown_tx.subscribe()));
+        }
+        // [analyticsEngine] retention: expired day partitions are swept
+        // locally AND from the store mirror (same window). Local runs
+        // even without an object store — unsynced data is still bounded.
+        {
+            let store = do_pair.as_ref().map(|(s, _)| s.clone());
+            let ae_root = config.work_dir.join("ae");
+            let retention_days = config.analytics_engine.retention_days();
+            tokio::spawn(vrt_host::ae_retention::run(
+                store,
+                ae_root,
+                retention_days,
+                shutdown_tx.subscribe(),
+            ));
+        }
     }
     let ingress_task = {
         let ingress_state = ingress_state.clone();

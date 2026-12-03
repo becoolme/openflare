@@ -41,6 +41,8 @@
 //! loopback TCP worker endpoints are reachable by any Pod process.
 
 pub mod ae;
+pub mod ae_retention;
+pub mod ae_sync;
 pub mod artifact;
 pub mod assemble;
 pub mod asset_sync;
@@ -48,6 +50,7 @@ pub mod assignment;
 pub mod backoff;
 pub mod bundle_http;
 pub mod cache;
+pub mod wc_entry;
 pub mod cdn_cgi;
 pub mod config;
 pub mod container_provision;
@@ -65,6 +68,7 @@ pub mod do_switch_pipeline;
 pub mod do_transfer;
 pub mod do_wal;
 pub mod endpoint;
+pub mod error_page;
 pub mod exclusion;
 pub mod geoip;
 pub mod hibernate;

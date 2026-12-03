@@ -130,6 +130,46 @@ standalone `of serve` loop (1 s cadence).
   maximum" instead); the standalone dispatcher runs on a fixed 1 s tick
   inside `of serve`.
 
+## Control-plane CLI operations
+
+Against a control-plane profile, metadata commands are
+`of queues list|create|delete`. Data/operations commands are:
+
+```text
+of queues update <name|queue-id> --delivery-delay-seconds <n>
+of queues send <name|queue-id> [body] [--file <f|->] [--content-type text|json|bytes] [--delay-secs <n>]
+of queues stats <name|queue-id>
+```
+
+Control-plane queue ids are random per incarnation. Creating an existing
+name is idempotent while the row exists; after a completed delete, creating
+the same name mints a fresh id rather than reopening tombstoned storage.
+`delete` is rejected while any worker version references the queue as a
+producer binding, consumer target, or dead-letter queue. For an unreferenced
+queue it submits a kind-scoped vrt-sql `DROP` op and waits up to `--wait-ms`
+(default 10000, maximum 30000) for the terminal result. A timeout means the
+outcome is unknown, not failure; repeating `of queues delete` is the recovery
+path because the plane reuses the pending op. New producer/consumer/DLQ
+references are rejected while purge is pending.
+
+A positional queue is resolved as a unique team-scoped name or id. `send` is
+an asynchronous `QUEUE_SEND` cell op; the CLI waits up to `--wait-ms` (default
+10000, maximum 30000) and prints only the terminal result. The plane currently
+accepts UTF-8 string bodies even for `contentType=bytes`; the CLI therefore
+rejects non-UTF-8 input instead of corrupting binary data. JSON content is
+validated client-side. `update` and `stats` are direct APIs, not ops.
+
+Control-plane `of deploy` also translates `queues.consumers` /
+`[[queueConsumers]]` into the plane version schema. Queue and dead-letter queue
+references may use a unique team-scoped display name or server-minted id; the
+CLI resolves them before submission and fails closed on missing or ambiguous
+resources. `deadLetterQueue` must differ from `queue`, duplicate consumers are
+rejected, and consumer numeric bounds match the plane schema (`maxBatchSize`
+1–100, `maxBatchTimeoutMs` whole seconds up to 60000, `maxRetries` 0–100,
+`retryDelaySeconds` 0–86400, `maxConcurrency` 1–1000). Deploying a config with
+no consumers is authoritative and removes the worker's previous consumers, just
+like other version-scoped config.
+
 ## Unsupported keys and error shape
 
 - `queues` may only contain `producers` and `consumers` — anything else
@@ -154,3 +194,67 @@ standalone `of serve` loop (1 s cadence).
   — provider wire and end-to-end tests.
 - `vrt-sql/tests/queue_tests.rs` — queue backend tests.
 - `vrt-host/tests/delivery_e2e.rs` — dispatch/delivery end-to-end tests.
+
+
+## HTTP pull consumers
+
+The control plane can attach an HTTP pull consumer to a queue. A queue
+cannot simultaneously select a Worker consumer. The cell advertises
+`queueHttpPull` when the vrt-sql executor is available; dead-letter configuration
+requires the additional `queueHttpDlq` capability.
+
+`POST /api/v1/cells/{cell}/queues/{id}/consumer/http` accepts
+`{"enabled":true,"max_retries":3,"dead_letter_queue":"failed-jobs"}`.
+The optional dead-letter queue name resolves within the source team and cell.
+A missing target is created automatically. The source cannot target itself.
+Set `enabled` to false to remove the consumer.
+`POST .../messages/pull` accepts `batch_size` (default 5, maximum 100)
+and `visibility_timeout_ms` (default 30000, maximum 43200000).
+`POST .../messages/ack` accepts `acks: [{lease_id}]` and
+`retries: [{lease_id, delay_seconds}]` (delay 0–86400 seconds).
+
+These management operations return 202 with an `opId`. Fetch
+`GET /api/v1/cells/{cell}/ops/{opId}?waitMs=12000` for the completed
+result. A pull returns `messages` and `message_backlog_count`.
+Messages carry `id`, `lease_id`, `attempts`, `timestamp_ms`,
+`metadata["CF-Content-Type"]`, and `body`. Text is UTF-8, JSON and
+bytes are base64. V8 messages cannot be decoded by HTTP consumers.
+
+Each message has an independent durable receipt. Unsettled messages
+become eligible for redelivery when visibility expires. Acknowledging a
+stale receipt succeeds with no effect on a newer delivery. Retrying
+clears the receipt and applies the requested delay. The default retry
+budget allows the original delivery plus three retries; exhausted
+messages are forwarded to the configured dead-letter queue. Without a target,
+they leave the live queue and enter the local dead-message audit table.
+The background sweeper handles visibility expiry without another source pull,
+including after a service restart. Dead-letter forwarding preserves body,
+content type and original timestamp, with a new delivery budget on the target.
+A persistent source outbox retains failed transfers. The target commits a
+durable receipt before source removal, preventing re-enqueue after a crash
+even if the target message has already been acknowledged. An unavailable
+target leaves transfers pending while healthy source messages remain usable.
+Changing a consumer configuration waits for pending transfers to finish.
+
+Pull operation replay returns the recorded batch, including an empty
+batch, without consuming another batch. Receipts and results persist
+with the queue database. Replay records are retained for the message
+retention window; management operations expire after one hour.
+
+The console exposes enable/disable, pull, acknowledge and retry actions.
+The Rust CLI uses the selected control-plane profile:
+
+```sh
+of queues consumer http add jobs --max-retries 3 --dead-letter-queue failed-jobs
+of queues pull jobs --batch-size 5 --visibility-timeout-ms 30000
+of queues ack jobs --file receipts.json
+of queues consumer http remove jobs
+```
+
+The management transport uses OpenFlare paths and asynchronous operations.
+Cloudflare's pull-consumer reference defines the payload and delivery
+behavior: <https://developers.cloudflare.com/queues/configuration/pull-consumers/>.
+## Changelog
+
+- 2026-11-29: Documented control-plane queue update, send, stats, asynchronous send semantics, and the UTF-8 body boundary.
+- 2026-11-29: Documented control-plane deploy translation for queue consumers, including id resolution, DLQ validation, numeric bounds, and authoritative removal semantics.

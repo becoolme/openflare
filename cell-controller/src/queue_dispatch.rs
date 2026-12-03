@@ -247,7 +247,7 @@ impl QueueSqlClient {
 
     /// `POST /queues/{id}/{op}` -- a single attempt, never retried (write-path idempotency
     /// is guaranteed by the caller's settlement semantics).
-    async fn call(
+    pub(crate) async fn call(
         &self,
         queue_id: &str,
         op: &str,

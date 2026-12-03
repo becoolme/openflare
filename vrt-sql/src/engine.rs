@@ -359,6 +359,116 @@ fn strip_comment_lines(sql: &str) -> Vec<u8> {
     out
 }
 
+/// First keyword of an already isolated statement, skipping SQLite whitespace
+/// and comments. Transaction control is deliberately rejected on the user path:
+/// the engine owns the surrounding transaction and a user COMMIT/ROLLBACK would
+/// otherwise end it early and defeat whole-batch atomicity.
+fn first_sql_keyword(sql: &str) -> Option<&str> {
+    let bytes = sql.as_bytes();
+    let mut i = 0usize;
+    loop {
+        while i < bytes.len() && is_sql_space(bytes[i]) {
+            i += 1;
+        }
+        if i + 1 < bytes.len() && bytes[i] == b'-' && bytes[i + 1] == b'-' {
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+            i += 2;
+            while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                i += 1;
+            }
+            if i + 1 >= bytes.len() {
+                return None;
+            }
+            i += 2;
+            continue;
+        }
+        break;
+    }
+    let start = i;
+    while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+        i += 1;
+    }
+    (i > start).then_some(&sql[start..i])
+}
+
+fn is_transaction_control_statement(sql: &str) -> bool {
+    first_sql_keyword(sql).is_some_and(|keyword| {
+        keyword.eq_ignore_ascii_case("begin")
+            || keyword.eq_ignore_ascii_case("commit")
+            || keyword.eq_ignore_ascii_case("end")
+            || keyword.eq_ignore_ascii_case("rollback")
+    })
+}
+
+/// Return the byte length of the first SQLite statement in `sql` and whether
+/// SQLite recognized a statement there. rusqlite's public `prepare` deliberately
+/// rejects trailing statements, so use SQLite's own parser to find the boundary;
+/// the recognized statement itself is finalized without being stepped and the
+/// caller re-prepares the bounded slice through rusqlite for execution.
+fn sqlite_first_statement_span(
+    conn: &Connection,
+    sql: &str,
+) -> Result<(usize, bool), EngineError> {
+    if sql.is_empty() {
+        return Ok((0, false));
+    }
+    let len = std::ffi::c_int::try_from(sql.len()).map_err(|_| {
+        EngineError::Sqlite(rusqlite::Error::SqliteFailure(
+            rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_TOOBIG),
+            None,
+        ))
+    })?;
+    // Safety: the handle is valid for the lifetime of `conn`, all use is
+    // synchronous on the connection's owning thread, and the prepared
+    // statement is finalized exactly once before this function returns.
+    let db = unsafe { conn.handle() };
+    let base = sql.as_bytes().as_ptr().cast::<std::ffi::c_char>();
+    let mut raw_stmt = std::ptr::null_mut();
+    let mut tail = std::ptr::null();
+    // Safety: `base` points to `len` valid bytes of `sql`, the output pointers
+    // are valid, and positive `len` bounds SQLite's read exactly as in
+    // rusqlite's own prepare implementation.
+    let rc = unsafe {
+        rusqlite::ffi::sqlite3_prepare_v2(db, base, len, &mut raw_stmt, &mut tail)
+    };
+    let has_statement = !raw_stmt.is_null();
+    if has_statement {
+        // Safety: `raw_stmt` is a live statement returned by the successful or
+        // failed prepare call above and is never used after this finalization.
+        unsafe {
+            rusqlite::ffi::sqlite3_finalize(raw_stmt);
+        }
+    }
+    if rc != rusqlite::ffi::SQLITE_OK {
+        // Re-prepare through rusqlite to preserve its detailed error shape
+        // (authorizer, syntax, and schema errors all originate in the first
+        // statement, so the multiple-statement guard is not the error here).
+        if let Err(e) = conn.prepare(sql) {
+            return Err(EngineError::Sqlite(e));
+        }
+        return Err(EngineError::Sqlite(rusqlite::Error::SqliteFailure(
+            rusqlite::ffi::Error::new(rc),
+            None,
+        )));
+    }
+    if tail.is_null() {
+        return Ok((0, has_statement));
+    }
+    let offset = (tail as isize).saturating_sub(base as isize);
+    let consumed = usize::try_from(offset.max(0)).unwrap_or(0).min(sql.len());
+    if !sql.is_char_boundary(consumed) {
+        return Err(EngineError::Message(
+            "SQLite statement boundary is not valid UTF-8".into(),
+        ));
+    }
+    Ok((consumed, has_statement))
+}
+
 struct EngineInner {
     conn: Connection,
     /// Authorizer bypass for engine-internal statements (set only by engine code)
@@ -1177,18 +1287,13 @@ impl RusqliteEngine {
         let mut out = Vec::with_capacity(stmts.len());
         let mut failed: Option<EngineError> = None;
 
-        for q in &stmts {
-            if Instant::now() >= deadline {
-                failed = Some(EngineError::Timeout);
-                break;
-            }
-            // Text pre-check for `VACUUM`/`VACUUM INTO` statements (the authorizer has no VACUUM
-            // action code; a bare VACUUM's internal Attach{''} is indistinguishable from a user ATTACH)
-            if security::looks_like_vacuum(&q.sql) {
-                failed = Some(EngineError::Message(
-                    "not authorized: VACUUM is disabled".into(),
+        let run_statement = |sql: &str,
+                             params_input: Option<&[SqlValue]>|
+         -> Result<QueryResult, EngineError> {
+            if is_transaction_control_statement(sql) {
+                return Err(EngineError::Message(
+                    "transaction control statements are managed by the engine".into(),
                 ));
-                break;
             }
             let t0 = Instant::now();
             let before_changes = tx.total_changes() as i64;
@@ -1196,11 +1301,9 @@ impl RusqliteEngine {
             let before_rowid = tx.last_insert_rowid();
 
             let run = (|| -> Result<(serde_json::Value, i64), EngineError> {
-                let mut st = tx.prepare(&q.sql).map_err(EngineError::Sqlite)?;
+                let mut st = tx.prepare(sql).map_err(EngineError::Sqlite)?;
                 let cols: Vec<String> = st.column_names().iter().map(|s| s.to_string()).collect();
-                let params: Vec<Value> = q
-                    .params
-                    .as_deref()
+                let params: Vec<Value> = params_input
                     .unwrap_or_default()
                     .iter()
                     .map(SqlValue::to_rusqlite)
@@ -1246,33 +1349,96 @@ impl RusqliteEngine {
                 Ok((results, nrows))
             })();
 
-            match run {
-                Ok((results, nrows)) => {
-                    let after_changes = tx.total_changes() as i64;
-                    let after_size = Self::size_after(&tx, &internal);
-                    let after_rowid = tx.last_insert_rowid();
-                    let changes = after_changes - before_changes;
-                    out.push(QueryResult {
-                        success: true,
-                        results,
-                        meta: Meta {
-                            served_by: self.served_by.clone(),
-                            duration: t0.elapsed().as_secs_f64() * 1000.0,
-                            changes,
-                            last_row_id: after_rowid,
-                            changed_db: changes != 0
-                                || after_rowid != before_rowid
-                                || after_size != before_size,
-                            size_after: after_size,
-                            rows_read: nrows,
-                            rows_written: changes,
-                        },
-                    });
+            let (results, nrows) = run?;
+            let after_changes = tx.total_changes() as i64;
+            let after_size = Self::size_after(&tx, &internal);
+            let after_rowid = tx.last_insert_rowid();
+            let changes = after_changes - before_changes;
+            Ok(QueryResult {
+                success: true,
+                results,
+                meta: Meta {
+                    served_by: self.served_by.clone(),
+                    duration: t0.elapsed().as_secs_f64() * 1000.0,
+                    changes,
+                    last_row_id: after_rowid,
+                    changed_db: changes != 0
+                        || after_rowid != before_rowid
+                        || after_size != before_size,
+                    size_after: after_size,
+                    rows_read: nrows,
+                    rows_written: changes,
+                },
+            })
+        };
+
+        // The migration contract keeps one file in one `sql` field all the way
+        // from the CLI through the cell. This execution layer is the only layer
+        // that both owns SQLite's exact statement boundaries and already wraps
+        // each HTTP batch in one transaction, so script expansion happens here
+        // rather than in the CLI or cell.
+        'batch: for q in &stmts {
+            // Text pre-check for `VACUUM`/`VACUUM INTO` statements (the authorizer has no VACUUM
+            // action code; a bare VACUUM's internal Attach{''} is indistinguishable from a user ATTACH)
+            if security::looks_like_vacuum(&q.sql) {
+                failed = Some(EngineError::Message(
+                    "not authorized: VACUUM is disabled".into(),
+                ));
+                break;
+            }
+            let mut rest = q.sql.as_str();
+            let mut statement_count = 0usize;
+            loop {
+                if Instant::now() >= deadline {
+                    failed = Some(EngineError::Timeout);
+                    break 'batch;
                 }
-                Err(e) => {
-                    failed = Some(self.normalize_error(e));
+                let (consumed, has_statement) = match sqlite_first_statement_span(&tx, rest) {
+                    Ok(span) => span,
+                    Err(e) => {
+                        failed = Some(self.normalize_error(e));
+                        break 'batch;
+                    }
+                };
+                if consumed == 0 {
                     break;
                 }
+                let statement_sql = &rest[..consumed];
+                rest = &rest[consumed..];
+                if !has_statement {
+                    continue;
+                }
+                if statement_count > 0
+                    && q.params.as_deref().is_some_and(|params| !params.is_empty())
+                {
+                    failed = Some(EngineError::Message(
+                        "multi-statement SQL cannot use parameters".into(),
+                    ));
+                    break 'batch;
+                }
+                match run_statement(statement_sql, q.params.as_deref()) {
+                    Ok(result) => out.push(result),
+                    Err(e) => {
+                        failed = Some(self.normalize_error(e));
+                        break 'batch;
+                    }
+                }
+                statement_count += 1;
+                if rest.is_empty() {
+                    break;
+                }
+            }
+            if statement_count == 0 {
+                // Preserve SQLite's established no-statement error shape for a
+                // comment that the miniflare-compatible filter intentionally
+                // did not remove before execution.
+                match run_statement(&q.sql, q.params.as_deref()) {
+                    Err(e) => failed = Some(self.normalize_error(e)),
+                    Ok(_) => {
+                        failed = Some(EngineError::Message("No SQL statements detected.".into()))
+                    }
+                }
+                break;
             }
         }
 
@@ -1796,6 +1962,9 @@ struct RegistryState {
     /// `get` returns 503 directly and no longer re-fetches the snapshot/segments (before the fix every request for the same db
     /// re-downloaded and recomputed everything, 143 tight-loop iterations). Cleared on successful restore.
     restore_backoff: HashMap<EngineKey, (u32, std::time::Instant)>,
+    /// D1 time travel: keys currently being restored in-process. While present, `get` fails
+    /// closed (no cold open racing the restore) for both reads and writes.
+    restoring: HashSet<EngineKey>,
 }
 
 /// Default base/cap of the restore-failure backoff: 1s, 2s, 4s ... capped at 5min.
@@ -2040,6 +2209,7 @@ impl EngineRegistry {
                 closing: false,
                 opening: HashMap::new(),
                 restore_backoff: HashMap::new(),
+                restoring: HashSet::new(),
             })),
             db_root,
             queue_root,
@@ -2098,6 +2268,15 @@ impl EngineRegistry {
     }
 
     /// T36: diagnostics snapshot (read-only, for the auth-protected endpoint).
+    /// Queue engines currently owned by this service, including fsync-only mode.
+    pub fn queue_ids(&self) -> Vec<String> {
+        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.engines.keys()
+            .filter(|(kind, _)| *kind == crate::paths::ResourceKind::Queue)
+            .map(|(_, id)| id.clone())
+            .collect()
+    }
+
     pub fn diagnostics(&self) -> Vec<DbDiag> {
         let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let mut out: Vec<DbDiag> = state.diag.values().cloned().collect();
@@ -2152,6 +2331,12 @@ impl EngineRegistry {
             // T36b: shutting down -- all new access is rejected as 503.
             if state.closing {
                 return Err(EngineError::Unavailable("service shutting down"));
+            }
+            // D1 time travel: a restore is rebuilding this database underneath the writer.
+            // Reads and writes both fail closed (retryable) until the restore publishes and
+            // the key clears; opening a fresh engine here would race the flock/manifest CAS.
+            if state.restoring.contains(&key) {
+                return Err(EngineError::Unavailable("time travel restore in progress"));
             }
             if let Some(e) = state.engines.get(&key) {
                 if e.is_fenced() {
@@ -2379,6 +2564,55 @@ impl EngineRegistry {
     ///
     /// Atomic section under the lock: write the persistent marker -> set the in-memory tombstone -> remove the engine and set its
     /// dropped flag -> atomically rename the leaf directory into `{db_root}/.trash/`.
+    /// D1 time travel: evict the cached engine for `(kind,id)` and block cold opens until
+    /// [`Self::end_time_travel`] clears the key. Returns the evicted engine so the caller can
+    /// release its lease (timeline tail flush + force fence) and drain in-flight Arcs before
+    /// the restore takes the local flock. Fails closed while a cold open is in flight (the
+    /// opener would publish a pre-restore engine after the eviction) or a restore is already
+    /// running -- both retryable.
+    pub fn begin_time_travel(
+        &self,
+        kind: crate::paths::ResourceKind,
+        database_id: &str,
+    ) -> Result<Option<Arc<RusqliteEngine>>, EngineError> {
+        crate::paths::validate_database_id(database_id)
+            .map_err(|_| EngineError::Message("invalid database id".into()))?;
+        let key: EngineKey = (kind, database_id.into());
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if state.closing {
+            return Err(EngineError::Unavailable("service shutting down"));
+        }
+        if state.tombstones.contains(&key) {
+            return Err(EngineError::Dropped);
+        }
+        if state.restoring.contains(&key) {
+            return Err(EngineError::Unavailable("time travel restore already in progress"));
+        }
+        if state.opening.contains_key(&key) {
+            return Err(EngineError::Unavailable("database open in flight; retry"));
+        }
+        state.restoring.insert(key.clone());
+        Ok(state.engines.remove(&key))
+    }
+
+    /// D1 time travel: clear the restoring gate. MUST be called on every outcome path after
+    /// [`Self::begin_time_travel`] succeeded -- the next `get` cold-opens at the restored epoch.
+    pub fn end_time_travel(&self, kind: crate::paths::ResourceKind, database_id: &str) {
+        let key: EngineKey = (kind, database_id.into());
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.restoring.remove(&key);
+    }
+
+    /// Object-store persister for `kind`, when `[persistence]` is configured.
+    pub fn persister_for(
+        &self,
+        kind: crate::paths::ResourceKind,
+    ) -> Option<std::sync::Arc<crate::persist::Persister>> {
+        self.persist
+            .as_ref()
+            .map(|pp| pp.for_kind(kind).clone())
+    }
+
     /// Outside the lock: bounded wait for in-flight Arcs to be returned (DROP_DRAIN), then remove_dir_all.
     /// Failure in any phase: marker/tombstone are already committed, retry resumes safely (idempotent).
     /// Ok(false) only when the id never existed and is not tombstoned.

@@ -54,13 +54,57 @@ KV-backed class kind on Cloudflare) maps to the same SQLite store with
 `enableSql = false`, i.e. the `state.storage.sql` surface is not
 exposed; `new_sqlite_classes` sets `enableSql = true`.
 
+## Control-plane deploy
+
+`of deploy --profile ...` translates the same wrangler configuration against
+the control plane with an explicitly smaller migration subset:
+
+- `new_sqlite_classes` produces `{className, enableSql:true}` and
+  `new_classes` produces `{className, enableSql:false}` additive declarations.
+  The plane mints and owns each class `uniqueKey`; repeating a declaration is
+  idempotent and never rotates storage identity.
+- An existing plane class with the opposite `enableSql` mode fails closed.
+  OpenFlare does not silently convert a namespace's backend.
+- Same-worker bindings may reference classes declared by the config or already
+  present on the plane worker. Cross-worker `script_name` bindings require the
+  target worker to be active and to declare the class.
+- `renamed_classes`, `deleted_classes`, and `transferred_classes` are rejected
+  for control-plane deploy. Plane class rows are worker-scoped mutable
+  lifecycle state rather than version-scoped desired state, so deploy must not
+  implicitly replay destructive or transfer operations. Cross-worker transfer
+  is available only as explicit lifecycle commands:
+  `of durable-objects transfer --worker <destination> --from-script <source>
+  --from <sourceClass> --to <destinationClass>`,
+  `of durable-objects rename --worker <worker> --from <oldClass> --to <newClass>`, and
+  `of durable-objects delete --worker <worker> --class <class>`.
+  Transfer atomically moves the existing class row, preserving `uniqueKey` and
+  `enableSql`, and fails closed when an active version still references the
+  source class, the destination class exists, or the source already has
+  transfer lineage. Rename carries the same `uniqueKey` forward. Delete uses
+  the direct plane DELETE endpoint, so a missing class fails with 404. It fails
+  with 409 while an active version still references the class; inactive
+  historical versions do not block, but activating them afterwards fails closed.
+  The plane's signed deletion tombstone authorizes the cell to destroy exactly
+  the deleted storage key.
+  Observability is cell-scoped by class name:
+  `of durable-objects stats <class>` aggregates runtime-reported instance
+  counts and storage bytes across the workers declaring the class, and
+  `of durable-objects instances <class>` lists the engine-reported instances.
+  Both read the cell's latest resource sample, which trails real time by one
+  collection interval.
+- Removing an additive migration from config does not delete the plane class
+  row. This mirrors the storage-owning nature of migrations: deploy never
+  garbage-collects unreferenced Durable Object state.
+
 ## Known differences from Cloudflare
 
-- `transferred_classes` is **rejected at deploy time**. Standalone
+- Standalone `transferred_classes` is **rejected at deploy time**. Standalone
   derives a class's storage identity from `(tenant, worker, class)`, so
   a cross-worker transfer would silently point it at an empty directory;
   it fails closed with `VRT_CONFIG_UNSUPPORTED_FIELD` and an explanatory
-  message (`vrt-local/src/project_cfg.rs`).
+  message (`vrt-local/src/project_cfg.rs`). Control-plane deploys also reject
+  the config field, but the explicit `of durable-objects transfer` lifecycle
+  command can move a plane-owned class while preserving its storage lineage.
 - `new_classes` objects run on the same SQLite store as
   `new_sqlite_classes`; they just lack `state.storage.sql`. On
   Cloudflare they use a distinct KV-backed store.
@@ -90,7 +134,9 @@ exposed; `new_sqlite_classes` sets `enableSql = true`.
   `new_sqlite_classes`, `renamed_classes` (`{from, to}`),
   `deleted_classes`. `transferred_classes` →
   `VRT_CONFIG_UNSUPPORTED_FIELD` with a reason string; any other key →
-  `VRT_CONFIG_UNSUPPORTED_FIELD`.
+  `VRT_CONFIG_UNSUPPORTED_FIELD`. This deploy-time rejection applies in both
+  standalone and control-plane modes even though control-plane transfer has a
+  separate explicit command.
 
 ## Examples and tests
 
@@ -111,6 +157,15 @@ exposed; `new_sqlite_classes` sets `enableSql = true`.
 
 ## Changelog
 
+- 2026-12-01: Documented explicit control-plane `of durable-objects rename` and
+  `delete` lifecycle commands and their signed-tombstone storage semantics.
+- 2026-12-01: Documented explicit control-plane `of durable-objects transfer`
+  lifecycle semantics: the plane moves the existing class row and preserves
+  storage lineage, while deploy continues to reject `transferred_classes`.
+- 2026-11-30: Documented control-plane additive deploy support: bindings plus
+  `new_classes`/`new_sqlite_classes` are translated through plane-owned class
+  rows; rename/delete/transfer migrations fail explicitly rather than being
+  silently dropped or replayed.
 - 2026-11-20: Alarm persistence across a runtime process restart is now
   covered by the conformance suite (`do-alarm-restart`): a pending alarm
   is delivered by the new `vrt-host`/workerd process and pre-restart

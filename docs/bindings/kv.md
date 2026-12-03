@@ -61,14 +61,78 @@ config.
   bounded process-local read cache in the KV facade. It is not the
   distributed Cloudflare edge cache: entries are per facade process,
   invalidated by writes through that process, and disappear on restart.
+  A cached value and its metadata expire at the earlier of the key’s stored
+  expiration and the read cache deadline.
 - API surface: `get`, `getWithMetadata`, bulk `get` (up to 100 keys),
   `put` (`expiration`, `expirationTtl`, `metadata`), `delete`, `list`
   with a signed, TTL'd cursor.
 - Limits (`vrt-provider/src/limits.rs`): key ≤ 512 B, value ≤ 25 MiB,
   metadata ≤ 1024 B, `list` `limit` ≤ 1000, bulk get ≤ 100 keys and ≤
   25 MiB of response, `expirationTtl` ≥ 60 s, `expiration` ≥ now + 60 s.
-- There is no Cloudflare-style hot read replica / edge cache; every op
-  hits the configured backend.
+
+## Control-plane CLI data operations
+
+Against a control-plane profile, namespace metadata commands remain available
+as `of kv namespace list|create|delete`. Namespace data operations are:
+
+```text
+of kv key list (--namespace-id <id> | --namespace <title|id>) [--prefix <p>] [--cursor <c>] [--limit <n>] [--wait-ms <n>]
+of kv key get|delete <key> (--namespace-id <id> | --namespace <title|id>) [--wait-ms <n>]
+of kv key put <key> [value] (--namespace-id <id> | --namespace <title|id>) [--path <f|->]
+                             [--expiration <unix-s>] [--expiration-ttl <s>] [--metadata <json>]
+```
+
+`--namespace` accepts a unique title or the server-minted id and fails closed
+when the title is ambiguous. Data operations are asynchronous cell ops in the
+plane; the CLI waits for a terminal result (`--wait-ms`, default 10000, maximum
+30000) and prints that result as JSON. If the wait times out, the outcome is
+unknown and a write may still complete later.
+
+Values are UTF-8 text at the plane API boundary. Inline values are convenient
+for small public data; use `--path` or stdin for large or sensitive values.
+Stdin/file input is preserved exactly. The control-plane op channel accepts at
+most 1 MiB per value, lower than the 25 MiB runtime-binding ceiling.
+
+Bulk data operations are available as:
+
+```text
+of kv bulk put [json-file|-] (--namespace-id <id> | --namespace <title|id>) [--wait-ms <n>]
+of kv bulk delete [json-file|-] (--namespace-id <id> | --namespace <title|id>) [--wait-ms <n>]
+```
+
+Input comes from the optional JSON file, or stdin when it is omitted or `-`.
+Bulk put input is an array of 1-1000 objects. Each object must contain string
+`key` and `value` fields and may contain `expiration`, `expirationTtl`, or
+`metadata`; other fields are rejected. `expiration` and `expirationTtl` are
+mutually exclusive, TTLs must be at least 60 seconds, metadata must be an
+object of at most 1024 serialized bytes, and duplicate keys are rejected. Each
+value is at most 1 MiB and decoded values across the batch are at most 8 MiB.
+Those are the cell op-channel budgets; the current plane admin API also caps
+each serialized JSON request at 1 MiB, and the CLI rejects larger op requests
+before submission. The practical bulk size is therefore lower than 8 MiB until
+the plane ingress budget is raised.
+Example:
+
+```json
+[
+  { "key": "bulk-a", "value": "value-a", "expirationTtl": 60 },
+  { "key": "bulk-b", "value": "value-b", "metadata": { "batch": "one" } }
+]
+```
+
+Bulk delete input is an array of 1-1000 key strings or objects containing only
+a string `key` field, for example:
+
+```json
+["bulk-a", { "key": "bulk-b" }]
+```
+
+Both bulk operations are asynchronous cell ops with the same bounded `--wait-ms`
+semantics as single-key operations. Successful results are `{ "stored": n }`
+or `{ "deleted": n }`. The plane validates the complete batch before writing,
+but once backend writes begin a later backend failure can still leave a partial
+batch; callers should treat the operation as non-atomic and verify or retry
+safely after a failure or timeout.
 
 ## Unsupported keys and error shape
 

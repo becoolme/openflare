@@ -36,6 +36,7 @@
 //! published revision (envelope unwritten) or an orphan artifact —
 //! never a half-state desired document.
 
+pub mod artifact;
 mod bundle;
 mod bundle_spec;
 pub mod check;
@@ -44,11 +45,14 @@ pub mod dev;
 pub mod devvars;
 pub mod doctor;
 pub(crate) mod glob;
+pub(crate) mod minimatch;
+pub mod secret_bulk;
 pub mod keys;
 pub mod layout;
 mod lock;
 pub mod logtail;
 pub mod mgmt;
+pub mod plane;
 mod oplog;
 mod preflight;
 pub mod preview;
@@ -56,8 +60,10 @@ mod project_cfg;
 pub mod retention;
 pub use project_cfg::{
     load_cf_project_config, load_worker_meta, load_worker_meta_for_env,
-    load_worker_meta_for_env_preview, load_worker_meta_for_env_preview_sandbox, ConfigSandbox,
-    MetaSource, WRANGLER_CANDIDATES,
+    load_worker_meta_for_env_preview, load_worker_meta_for_env_preview_sandbox,
+    load_wrangler_project_config, resolve_d1_migrations_config, resolve_d1_migrations_config_for_create,
+    discover_d1_migration_files, next_d1_migration_number, d1_migration_create_matches,
+    ConfigSandbox, D1MigrationsConfig, MetaSource, WRANGLER_CANDIDATES,
 };
 pub use worker_pkg::WorkerToml;
 pub mod serve;

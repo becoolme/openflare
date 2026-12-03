@@ -107,6 +107,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         // deps construction below fails closed (exit 2) when present-but-
         // broken, so `d1sql.is_some()` ⇔ dispatcher runs.
         queue: d1_capability,
+        queue_http_pull: d1_capability,
+        queue_http_dlq: d1_capability,
         // W2: workflow render support ships with vrt-config/vrt-local —
         // unconditionally on for this binary generation.
         workflows: true,
@@ -448,6 +450,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             .or_else(|| config.cron_state_dir.clone())
             .map(|d| d.join("wfops-executed.json"));
         let ctl = controller.dispatch_handle();
+        let objstore_cfg = config.objstore.clone();
         tokio::spawn(async move {
             let mut executed = match &dedup_path {
                 Some(p) => cell_controller::wfops::ExecutedSet::load(p.clone()),
@@ -499,9 +502,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .as_ref()
                 .and_then(|s| s.r2_backend())
                 .map(|b| {
-                    cell_controller::r2ops::R2OpsExecutor::new(
-                        b as std::sync::Arc<dyn vrt_provider::r2::R2DataBackend>,
-                    )
+                    cell_controller::r2ops::R2OpsExecutor::new(std::sync::Arc::new(b.routed())
+                        as std::sync::Arc<dyn vrt_provider::r2::R2DataBackend>)
                 });
             // Q-PUB: publish executor shares the dispatcher's signed
             // vrt-sql client shape; built independently so a missing
@@ -522,6 +524,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 })
                 .map(cell_controller::queueops::QueueOpsExecutor::new)
             });
+            // AE_QUERY: object store for the analytics query executor —
+            // read-only by construction (the bridge refuses writes).
+            // Absent/invalid config ⇒ no executor, ops stay PENDING.
+            let ae_store: Option<std::sync::Arc<dyn vrt_objstore::ObjectStore>> =
+                match build_objstore_sections(objstore_cfg.as_ref()) {
+                    Ok(s) => s,
+                    Err(e) => {
+                        tracing::error!(%e, "objstore init failed — AE_QUERY kind disabled");
+                        None
+                    }
+                };
             if wf_exec.is_none()
                 && d1_exec.is_none()
                 && storage_purge_exec.is_none()
@@ -551,6 +564,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         return;
                     }
                 };
+            // AE_QUERY runs spawned and concurrent (up to
+            // AE_QUERY_CONCURRENCY at a time) so long queries never
+            // stall the serial ops behind them; each task acks directly
+            // through this same sink.
+            let ae_spawner = ae_store
+                .map(|store| cell_controller::ae_query::AeQuerySpawner::new(store, sink.clone()));
             let mut seen: cell_controller::d1ops::SeenSet = Default::default();
             let mut tick = tokio::time::interval(std::time::Duration::from_secs(2));
             loop {
@@ -568,6 +587,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     kv_exec.as_ref(),
                     r2_exec.as_ref(),
                     queue_exec.as_ref(),
+                    ae_spawner.as_ref(),
                     &mut seen,
                     &mut executed,
                     desired.as_ref(),
@@ -895,5 +915,60 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         if cron_outcome.not_leader {
             tracing::debug!("cron: not leader");
         }
+    }
+}
+
+/// Build the read-only object store for the AE query executor from
+/// `[objstore]`. Returns Ok(None) when the section is absent — the kind
+/// then has no executor (fail closed by omission, not by error).
+fn build_objstore_sections(
+    objstore: Option<&cell_controller::prod::ObjstoreToml>,
+) -> Result<Option<std::sync::Arc<dyn vrt_objstore::ObjectStore>>, String> {
+    let Some(o) = objstore else {
+        return Ok(None);
+    };
+    match o.backend.as_deref() {
+        Some("fs") => {
+            let fs = o.fs.as_ref().ok_or("objstore.fs missing")?;
+            let store = vrt_objstore::FsStore::new(fs.root.clone())
+                .map_err(|e| format!("objstore fs: {e}"))?;
+            tracing::info!(root = %fs.root.display(), "objstore backend = fs");
+            Ok(Some(std::sync::Arc::new(store)))
+        }
+        Some("s3") => {
+            let s3 = o.s3.as_ref().ok_or("objstore.s3 missing")?;
+            let access = vrt_securefs::load_service_secret(
+                &s3.access_key_file,
+                vrt_securefs::SecretPurpose::Credential,
+            )
+            .map_err(|e| format!("objstore s3 access key file: {e}"))?;
+            let secret = vrt_securefs::load_service_secret(
+                &s3.secret_key_file,
+                vrt_securefs::SecretPurpose::Credential,
+            )
+            .map_err(|e| format!("objstore s3 secret key file: {e}"))?;
+            let cfg = vrt_objstore::S3StoreConfig {
+                endpoint: s3.endpoint.clone(),
+                region: s3.region.clone(),
+                bucket: s3.bucket.clone(),
+                access_key: String::from_utf8_lossy(&access.into_bytes())
+                    .trim()
+                    .to_string(),
+                secret_key: vrt_objstore::sigv4::SecretString::new(
+                    String::from_utf8_lossy(&secret.into_bytes())
+                        .trim()
+                        .to_string(),
+                ),
+                timeout: std::time::Duration::from_millis(s3.timeout_ms),
+                conditional_writes: s3.conditional_writes,
+                retries: 2,
+                prefix: s3.prefix.clone().unwrap_or_default(),
+            };
+            let store = vrt_objstore::S3Store::new(cfg).map_err(|e| format!("objstore s3: {e}"))?;
+            tracing::info!(endpoint = %s3.endpoint, bucket = %s3.bucket, "objstore backend = s3");
+            Ok(Some(std::sync::Arc::new(store)))
+        }
+        Some(other) => Err(format!("objstore backend '{other}' unsupported")),
+        None => Ok(None),
     }
 }
