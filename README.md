@@ -1,13 +1,18 @@
 # OpenFlare
 
 [![CI](https://github.com/becoolme/openflare/actions/workflows/ci.yml/badge.svg)](https://github.com/becoolme/openflare/actions/workflows/ci.yml)
+[![Docs](https://img.shields.io/badge/docs-docs.openflare.app-f38020)](https://docs.openflare.app)
+
+**Documentation: [docs.openflare.app](https://docs.openflare.app)** — install
+guides, the `of` CLI, bindings and operations.
 
 OpenFlare is a self-hostable runtime for Cloudflare Workers–style applications.
 It runs unmodified [`workerd`](https://github.com/cloudflare/workerd) (the
 official open-source Workers runtime) and adds what workerd alone does not
 provide: a management plane, signed deployments, bindings (KV, R2, D1, Queues,
-Durable Objects, Workflows, Cron, Hyperdrive, rate limiting, static assets) and
-per-tenant process isolation.
+Durable Objects, Workflows, Cron, Hyperdrive, Analytics Engine, Images,
+Vectorize, rate limiting, static assets and more) and per-tenant process
+isolation.
 
 You can deploy a project straight from its `wrangler.toml` / `wrangler.json`.
 The standalone mode runs the whole stack with one `docker compose up`.
@@ -16,12 +21,12 @@ The standalone mode runs the whole stack with one `docker compose up`.
 
 ## Deployment modes
 
-| | Standalone | Kubernetes + control plane |
+| | Standalone | With a control plane |
 | --- | --- | --- |
-| Good for | local development, CI, a single owner on one machine | multi-cell, production deployments |
-| Control plane | `vrt-local` in this repo (`of` CLI, `docker compose`) | [`openflare-control`](https://github.com/becoolme/openflare-control): signed desired snapshots, Postgres store, cell API |
+| Good for | local development, CI, a single owner on one machine | multi-cell, multi-team, production deployments |
+| Control plane | `vrt-local` in this repo (`of` CLI, `docker compose`) | [`openflare-control`](https://github.com/becoolme/openflare-control): web console, signed desired snapshots, Postgres store, cell API |
 | State | a local directory or S3 | Postgres plus S3/filesystem |
-| Deploy | `docker compose up` or `of dev` | kustomize manifests from the control repository |
+| Deploy | `docker compose up` or `of dev` | `of login` + `of deploy` against the control plane |
 | Trust | one trusted owner | one owner per control plane; cells verify Ed25519-signed snapshots |
 
 Both modes run the same `vrt-host`, `vrt-provider`, `vrt-sql` and
@@ -31,14 +36,12 @@ Both modes run the same `vrt-host`, `vrt-provider`, `vrt-sql` and
   deploy/standalone/docker-compose.yml up --build --wait` (see
   [Quick start](#quick-start-docker-standalone)), or `of dev` for a
   no-container loop.
-- **Kubernetes** — a Postgres-backed control plane publishes signed
-  `compute.desired` documents to one or more cells. Manifests, the reference
-  plane and the cell API live in
-  [`openflare-control`](https://github.com/becoolme/openflare-control).
-
-The Kubernetes manifests are intentionally not part of this repository: the
-runtime stays a standalone-clean checkout, and the control plane releases on
-its own cadence.
+- **With a control plane** — a Postgres-backed plane publishes signed
+  `compute.desired` documents to one or more cells. The plane, the console
+  and the cell API live in
+  [`openflare-control`](https://github.com/becoolme/openflare-control), which
+  releases on its own cadence; see the
+  [installation guide](https://docs.openflare.app) for setting one up.
 
 ## Why
 
@@ -74,20 +77,33 @@ bindings) is in [`docs/bindings/README.md`](docs/bindings/README.md).
 | --- | --- | --- |
 | [KV](docs/bindings/kv.md) | ✅ Drop-in | Full `KVNamespace` on filesystem or Kvrocks; `cacheTtl` is validated but there is no edge-cache tier. |
 | [R2](docs/bindings/r2.md) | 🟡 Partial | Objects, ranges, multipart, checksums; conditional writes depend on the S3 backend. `jurisdiction`/`storage_class` rejected; SSE-C on the S3 backend only (fs/memory fail closed). |
-| [D1](docs/bindings/d1.md) | 🟡 Partial | workerd's `d1-api` on `vrt-sql` (single-writer SQLite, fs/S3 persistence); opt-in read-only follower with bookmark-routed `/query` reads ([details](docs/d1-follower.md)); offline Time Travel restore by time/bookmark ([details](docs/d1-time-travel.md)); writes/`dump` stay on the writer; no failover. |
+| [D1](docs/bindings/d1.md) | 🟡 Partial | workerd's `d1-api` on `vrt-sql` (single-writer SQLite, fs/S3 persistence); opt-in read-only follower with bookmark-routed `/query` reads ([details](docs/d1-follower.md)); Time Travel restore by time/bookmark, online via `of d1 time-travel` or offline ([details](docs/d1-time-travel.md)); writes/`dump` stay on the writer; no failover. |
 | [Durable Objects](docs/bindings/durable-objects.md) | 🟡 Partial | SQLite + KV storage, alarms, RPC, WebSockets, same-tenant `script_name`; no hibernation, `transferred_classes` rejected. |
-| [Queues](docs/bindings/queues.md) | 🟡 Partial | Producers/consumers, retries, delay (including queue-level defaults), concurrency, DLQ; no pull consumer. |
+| [Queues](docs/bindings/queues.md) | 🟡 Partial | Producers/consumers, retries, delay (including queue-level defaults), concurrency, DLQ; HTTP pull consumers with their own dead-letter forwarding. |
 | [Cron Triggers](docs/bindings/cron-triggers.md) | ✅ Drop-in | 5-field `triggers.crons` → `scheduled()`, at-most-once per `(worker, version, scheduledTime)`; wakes hibernated tenants. |
 | [Workflows](docs/bindings/workflows.md) | 🟡 Partial | Cloudflare engine (miniflare lineage) as a DO; `limits.steps` capped at 100,000. |
 | [Cache API](docs/bindings/cache-api.md) | 🟡 Partial | Per-tenant in-memory `caches.default`/`caches.open`; not persistent, requires `[cache]` in host config. |
 | [Service bindings](docs/bindings/service-bindings.md) | 🟡 Partial | Worker-to-worker fetch/RPC plus named `WorkerEntrypoint` (`services[].entrypoint`) and JSON `props` (`ctx.props`, max 8 KiB), same tenant. |
 | [Hyperdrive](docs/bindings/hyperdrive.md) | 🟡 Partial | Postgres wire protocol through the egress layer; credentials never enter the isolate. PostgreSQL only. |
+| [Analytics Engine](docs/bindings/analytics-engine.md) | 🟡 Partial | Native `writeDataPoint`; full-fidelity Parquet (no sampling), synced to the object store, SQL via `of analytics query`, day-partition retention. |
+| [Secrets Store](docs/bindings/secrets-store.md) | 🟡 Partial | `SecretsStoreSecret.get()` resolves through the environment; the value never enters config. |
+| [Images](docs/bindings/images.md) | 🟡 Partial | `info()`/`transform()`, `/cdn-cgi/image/` and `cf.image` on a WASM engine (same-origin sources); `hosted.*`, `draw_text` and animated output fail closed. |
+| [Vectorize](docs/bindings/vectorize.md) | 🟡 Partial | All v2 operations on per-index sqlite-vec files; exact KNN. |
 | [Rate limiting](docs/bindings/rate-limiting.md) | 🟡 Partial | `[[ratelimits]]` fixed-window counter in the per-tenant process; approximate, not shared across hosts. |
 | [Static assets](docs/bindings/static-assets.md) | 🟡 Partial | All four `html_handling` modes, `not_found_handling`, `run_worker_first`; content-addressed store; Cloudflare-aligned 20,000 files / 25 MiB each, plus a configurable total guard. |
 | [WebSockets](docs/bindings/websockets.md) | 🟡 Partial | HTTP/1.1 upgrades to workers and DOs; 300 s idle, 4 h max, 4096 per ingress, 256 per tenant. |
 | [Vars and secrets](docs/bindings/vars-and-secrets.md) | 🟡 Partial | Vars are `text` bindings (non-strings arrive JSON-encoded); secrets are `of secret put` name→ref maps. |
 | [Tail Workers](docs/bindings/tail-workers.md) | 🟡 Partial | `tail_consumers` render as native workerd `tails`; same-tenant, best effort, no streaming tails. |
 | [Worker loaders](docs/bindings/worker-loaders.md) | 🟡 Partial | Native `WorkerLoader` (`get`/`load`, named caches, dynamic entrypoints, DO facets); quota-bounded per loader. |
+
+Also partially supported: [Browser Rendering](docs/bindings/browser.md),
+[Email sending](docs/bindings/send-email.md), [PG](docs/bindings/pg.md),
+[Flagship](docs/bindings/flagship.md), [K2](docs/bindings/k2.md),
+[`unsafe_eval`](docs/bindings/unsafe.md) and
+[version metadata](docs/bindings/version-metadata.md) (drop-in). Containers
+(`ctx.container` on a Durable Object) run through `vrt-container-agent`; they
+are experimental and still closed for plain wrangler deploys — see
+[`docs/container-agent.md`](docs/container-agent.md).
 
 Platform-wide differences (no edge network, server-minted resource ids,
 structural scale-to-zero, a whitelisted `request.cf`, WebSocket session
@@ -107,13 +123,14 @@ control plane — is documented in [`docs/metering.md`](docs/metering.md).
 | `vrt-sql` | D1 and Durable Object SQL storage service |
 | `cell-controller` | consumes signed desired state and orchestrates hosts (cron, queues, leases, assignment) |
 | `vrt-local` | standalone management plane and `of` CLI (init, dev, deploy, rollback, secrets, hostnames, logs, doctor) |
+| `vrt-container-agent` | per-tenant Docker API proxy that runs Durable Object containers (experimental) |
 | `vrt-securefs` | hardened shared-filesystem helpers (0700 dirs, atomic writes, safe path segments) |
 | `vrt-objstore`, `vrt-metrics` | shared object-store and metrics helpers |
 | `facade/` | TypeScript system workers that expose bindings to user code inside workerd |
 | `contract/` | cross-language contract fixtures (TS ⇄ Rust) and drift checks |
 | `third_party/open-compute` | vendored upstream code (Apache-2.0, see its `LICENSE` and `UPSTREAM.md`) |
 | `third_party/kitesurf` | vendored browser engine metadata (Apache-2.0); the payload lives under `facade/dist/kitesurf/` + `facade/kitesurf-public/` |
-| `deploy/` | Dockerfiles and the standalone Docker Compose stack (Kubernetes manifests live in `openflare-control`) |
+| `deploy/` | Dockerfiles, the standalone Docker Compose stack and alert rules |
 | `examples/` | example workers: hello, KV + assets, D1, R2, queues, cron, Durable Objects, workflows, wrangler projects |
 
 ## Install the `of` CLI
@@ -215,7 +232,8 @@ curl http://127.0.0.1:8787/              # dev catch-all routes any Host
 A real `workerd` is verified against `deploy/docker/workerd.lock`;
 platforms without a pinned digest need the explicit
 `--allow-unpinned-workerd` opt-out. `.dev.vars` in the project dir is
-picked up as secrets/vars. `--no-watch`, `--no-logs`, `--no-color`,
+picked up as secrets/vars (`.dev.vars.<env>` with `--env <env>`, as in
+wrangler). `--no-watch`, `--no-logs`, `--no-color`,
 `--listen <addr>` are supported; Ctrl+C shuts every child down.
 
 `of deploy --url <http://host:port> --token-file <path> <worker_dir>`
@@ -232,6 +250,11 @@ and `--dry-run` work in both modes:
 of deploy --root /data --dry-run ./my-worker      # pack + validate only
 of deploy --url http://127.0.0.1:9090 --token-file ~/.vrt-mgmt-token ./my-worker
 ```
+
+To deploy to a control plane instead, sign in once with `of login`
+(`of login --browser` opens a browser sign-in) and then run
+`of deploy <worker_dir>`; the [CLI reference](docs/cli-reference.md) covers
+profiles, hostnames, secrets, logs and analytics queries.
 
 Other operator commands: `of logs --root <dir> <worker> [--follow]
 [--since 5m] [--level error] [--json]` (read-only tail, never consumes
@@ -303,7 +326,7 @@ and `cell-controller.toml` below those directories through the real config
 loaders:
 
 ```sh
-VRT_DEPLOY_TOML_DIRS=/path/to/your/k8s cargo test --workspace --offline --test deploy_toml
+VRT_DEPLOY_TOML_DIRS=/path/to/your/manifests cargo test --workspace --offline --test deploy_toml
 ```
 
 ## Compatibility notes

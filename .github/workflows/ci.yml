@@ -1,9 +1,27 @@
 name: CI
 
+# Markdown-only changes (README and other prose) skip CI. Markdown under
+# docs/, conformance/, deploy/ and examples/ still runs it: check-docs.mjs,
+# the log-code tests, the conformance manifest and the standalone deploy
+# tests read those files.
 on:
   push:
     branches: [main]
+    paths:
+      - "**"
+      - "!**/*.md"
+      - "docs/**"
+      - "conformance/**"
+      - "deploy/**"
+      - "examples/**"
   pull_request:
+    paths:
+      - "**"
+      - "!**/*.md"
+      - "docs/**"
+      - "conformance/**"
+      - "deploy/**"
+      - "examples/**"
   workflow_dispatch:
 
 permissions:
