@@ -2,7 +2,7 @@
 name = "vrt-provider"
 version = "0.1.0"
 edition = "2021"
-description = "Typed Workers binding provider implementing the private binding-backend protocol subset (KV, R2) for the Vibeploy runtime"
+description = "Typed Workers binding provider implementing the private binding-backend protocol subset (KV, R2) for the OpenFlare runtime"
 license = "MIT"
 
 [dependencies]

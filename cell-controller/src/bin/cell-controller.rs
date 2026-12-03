@@ -8,7 +8,7 @@
 //! health_listen = "0.0.0.0:9090"
 //! poll_interval_secs = 10
 //! cron_holder = "cell-controller-0"
-//! fence_file = "/var/lib/vibeploy-cell/revision-fence.json"
+//! fence_file = "/var/lib/openflare-cell/revision-fence.json"
 //! # allow_insecure_http = true   # local/test ONLY — production must use https
 //! [[trusted_keys]]
 //! keyId = "..."
@@ -26,6 +26,17 @@ use cell_controller::cron::CronRunner;
 use cell_controller::health;
 use chrono::Utc;
 
+/// Default config location. Deployments that predate the rename keep working:
+/// the legacy `/etc/vibeploy/...` file is used only when the new one is absent.
+fn default_config_path() -> String {
+    const CURRENT: &str = "/etc/openflare/cell-controller.toml";
+    const LEGACY: &str = "/etc/vibeploy/cell-controller.toml";
+    if !std::path::Path::new(CURRENT).exists() && std::path::Path::new(LEGACY).exists() {
+        return LEGACY.into();
+    }
+    CURRENT.into()
+}
+
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     tracing_subscriber::fmt()
@@ -33,9 +44,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .json()
         .init();
 
-    let config_path = std::env::args()
-        .nth(1)
-        .unwrap_or_else(|| "/etc/vibeploy/cell-controller.toml".into());
+    let config_path = std::env::args().nth(1).unwrap_or_else(default_config_path);
     // All construction goes through `prod::` — the SAME path tests
     // exercise (T13/H1); nothing here may re-wire deps by hand.
     let config = cell_controller::prod::load_config(&config_path).unwrap_or_else(|e| {

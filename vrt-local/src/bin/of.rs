@@ -19,7 +19,7 @@ use vrt_local::{InitParams, LocalError, VrtLocal};
 const DEV_ALLOW_SAME_DEVICE_DURABILITY: &str = "--dev-allow-same-device-durability";
 
 const USAGE: &str = "\
-of — Vibeploy Workers runtime CLI (standalone roots and remote control planes)
+of — OpenFlare CLI (standalone roots and remote control planes)
 
 USAGE:
   of queues consumer http add|remove <name|id> [--max-retries <n>] [--dead-letter-queue <name>] [--profile <name>]
@@ -39,6 +39,8 @@ USAGE:
   of deploy [--profile <name>] [same options] <worker_dir>   (control-plane profile)
   of login [--url <http://127.0.0.1:8787|https://plane>] [--profile <name>]
            [--token-file <p>] [--cell <id>] [--team <id>]      (token file or stdin)
+  of login --browser --console-url <https://console> [--url <plane api>] [...]
+           (approve in the browser, like `wrangler login`; admin only; OF_CONSOLE_URL works too)
   of logout [--profile <name>]
   of profiles
   of whoami [--profile <name>]
@@ -186,6 +188,7 @@ where
 /// Flags that take NO value — `positional` must not consume the arg
 /// after one (a `--no-watch dir` bug would silently drop `dir`).
 const BARE_FLAGS: &[&str] = &[
+    "--browser",
     "--supervise",
     "--no-watch",
     "--no-color",
@@ -1768,6 +1771,132 @@ fn json_ids(data: &serde_json::Value, list_key: &str, id_key: &str) -> Vec<Strin
 /// before it is written; cells are never created implicitly (they are
 /// infrastructure), while a missing selected team is created explicitly so
 /// a fresh local all-in-one has a usable account namespace.
+/// Browser login: loopback listener + PKCE. The console shows an approval
+/// page; on approval the browser is redirected to 127.0.0.1 with a one-time
+/// code that only this process (holder of the PKCE verifier) can redeem.
+async fn browser_login(args: &[String], plane_url: &str) -> Result<String, String> {
+    use base64::Engine;
+    use sha2::{Digest, Sha256};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let console_raw = arg(args, "--console-url")
+        .map(str::to_string)
+        .or_else(|| std::env::var("OF_CONSOLE_URL").ok())
+        .ok_or("--browser needs --console-url <console origin> (or OF_CONSOLE_URL)")?;
+    let console = vrt_local::plane::validate_plane_url(&console_raw)?;
+    let b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD;
+    let rand = ring::rand::SystemRandom::new();
+    let mut raw = [0u8; 48];
+    ring::rand::SecureRandom::fill(&rand, &mut raw).map_err(|_| "no randomness")?;
+    let verifier = b64.encode(raw); // 64 chars, within PKCE 43..128
+    let challenge = b64.encode(Sha256::digest(verifier.as_bytes()));
+    let mut st = [0u8; 24];
+    ring::rand::SecureRandom::fill(&rand, &mut st).map_err(|_| "no randomness")?;
+    let state = b64.encode(st);
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .map_err(|e| format!("bind loopback listener: {e}"))?;
+    let port = listener.local_addr().map_err(|e| e.to_string())?.port();
+    let host = std::env::var("HOSTNAME")
+        .or_else(|_| std::env::var("HOST"))
+        .unwrap_or_else(|_| "this computer".into());
+    let label: String = format!("of on {host}").chars().take(80).collect();
+    let mut auth_url =
+        reqwest::Url::parse(&format!("{console}/cli-auth")).map_err(|e| e.to_string())?;
+    auth_url
+        .query_pairs_mut()
+        .append_pair("challenge", &challenge)
+        .append_pair("port", &port.to_string())
+        .append_pair("state", &state)
+        .append_pair("label", &label);
+    eprintln!(
+        "Opening your browser to authorize the CLI.\nIf it does not open, visit:\n  {auth_url}\n"
+    );
+    let opener = if cfg!(target_os = "macos") {
+        "open"
+    } else {
+        "xdg-open"
+    };
+    let _ = std::process::Command::new(opener)
+        .arg(auth_url.as_str())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn();
+
+    let code = tokio::time::timeout(std::time::Duration::from_secs(300), async {
+        loop {
+            let (mut sock, _) = listener.accept().await.map_err(|e| e.to_string())?;
+            let mut buf = vec![0u8; 8192];
+            let n = match tokio::time::timeout(std::time::Duration::from_secs(5), sock.read(&mut buf)).await {
+                Ok(Ok(n)) => n,
+                _ => continue,
+            };
+            let req = String::from_utf8_lossy(&buf[..n]);
+            let target = req.lines().next().and_then(|l| l.split_whitespace().nth(1)).unwrap_or("");
+            let Ok(u) = reqwest::Url::parse(&format!("http://127.0.0.1{target}")) else { continue };
+            if u.path() != "/callback" {
+                let _ = sock.write_all(b"HTTP/1.1 404 Not Found\r\ncontent-length: 0\r\nconnection: close\r\n\r\n").await;
+                continue;
+            }
+            let q: std::collections::HashMap<_, _> = u.query_pairs().into_owned().collect();
+            let respond = |ok: bool| {
+                let body = if ok {
+                    "<h3>openflare: signed in. You can close this tab and return to your terminal.</h3>"
+                } else {
+                    "<h3>openflare: login was not completed. Return to your terminal.</h3>"
+                };
+                format!("HTTP/1.1 200 OK\r\ncontent-type: text/html; charset=utf-8\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len())
+            };
+            if q.get("state").map(String::as_str) != Some(state.as_str()) {
+                let _ = sock.write_all(respond(false).as_bytes()).await;
+                continue; // wrong/forged state: keep waiting for the real callback
+            }
+            if let Some(err) = q.get("error") {
+                let _ = sock.write_all(respond(false).as_bytes()).await;
+                return Err(format!("login denied in browser ({err})"));
+            }
+            if let Some(code) = q.get("code") {
+                let _ = sock.write_all(respond(true).as_bytes()).await;
+                return Ok::<String, String>(code.clone());
+            }
+        }
+    })
+    .await
+    .map_err(|_| "timed out waiting for browser approval (5 minutes)".to_string())??;
+
+    let http = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(30))
+        .build()
+        .map_err(|e| e.to_string())?;
+    let resp = http
+        .post(format!("{plane_url}/api/v1/cli-auth/exchange"))
+        .json(&serde_json::json!({"code": code, "verifier": verifier}))
+        .send()
+        .await
+        .map_err(|e| format!("exchange request: {e}"))?;
+    let status = resp.status();
+    let body: serde_json::Value = resp
+        .json()
+        .await
+        .map_err(|e| format!("exchange response: {e}"))?;
+    if !status.is_success() {
+        return Err(format!(
+            "exchange failed ({status}): {}",
+            body["error"]["message"].as_str().unwrap_or("unknown error")
+        ));
+    }
+    let token = body["data"]["token"]
+        .as_str()
+        .ok_or("exchange returned no token")?
+        .to_string();
+    vrt_local::plane::validate_token(&token)?;
+    eprintln!(
+        "Authorized. API key expires {}.",
+        body["data"]["expiresAt"].as_str().unwrap_or("?")
+    );
+    Ok(token)
+}
+
 async fn cmd_login(args: &[String]) -> Result<(), String> {
     if !positional(args).is_empty() {
         return Err("of login takes no positional arguments".into());
@@ -1779,7 +1908,11 @@ async fn cmd_login(args: &[String]) -> Result<(), String> {
         .or_else(|| std::env::var("OF_PLANE_URL").ok())
         .unwrap_or_else(|| "http://127.0.0.1:8787".to_string());
     let url = vrt_local::plane::validate_plane_url(&raw_url)?;
-    let token = read_plane_token(args)?;
+    let token = if args.iter().any(|a| a == "--browser") {
+        browser_login(args, &url).await?
+    } else {
+        read_plane_token(args)?
+    };
     let mut profile = vrt_local::plane::PlaneProfile {
         url,
         token,
@@ -2252,10 +2385,18 @@ async fn wait_plane_op(
 async fn cmd_analytics(args: &[String]) -> Result<(), String> {
     let pos = positional(args);
     if pos.len() != 2 || pos[0] != "query" {
-        return Err("usage: of analytics query <dataset> --sql <text> | --file <path|-> [--wait-ms <n>]".into());
+        return Err(
+            "usage: of analytics query <dataset> --sql <text> | --file <path|-> [--wait-ms <n>]"
+                .into(),
+        );
     }
     let dataset = &pos[1];
-    if dataset.is_empty() || dataset.len() > 256 || !dataset.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
+    if dataset.is_empty()
+        || dataset.len() > 256
+        || !dataset
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+    {
         return Err("dataset must match [A-Za-z0-9_]{1,256}".into());
     }
     let sql = d1_sql_input(args)?;
