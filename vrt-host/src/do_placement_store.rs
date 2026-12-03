@@ -577,7 +577,15 @@ impl ManifestDoPlacement {
             // Failover keeps the (possibly already dead-marker) expiry
             // so the target waits out the old writer; the reservation
             // runs from when the target may first acquire.
-            let hold_until = if keep_expiry { rec.expires_at_ms } else { 0 };
+            // An EXISTING dead-marker's kept expiry is never cleared,
+            // not even by a planned fence_for_migration over a
+            // failover marker: that would let the target acquire
+            // while the lost holder may still be writing.
+            let hold_until = if keep_expiry || rec.holder.is_empty() {
+                rec.expires_at_ms
+            } else {
+                0
+            };
             let next = PlacementRecord {
                 v: 1,
                 epoch: epoch.0,

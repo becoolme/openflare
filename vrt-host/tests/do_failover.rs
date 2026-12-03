@@ -620,3 +620,53 @@ fn failover_fence_refuses_local_holder_missing_record_and_moved_on() {
     assert!(mig_ops.failover_fence(&sc, "pod-d", lease.epoch.0).is_err());
     b.renew(&sc, lb.epoch).unwrap();
 }
+
+/// Review r1: the kept failover expiry survives a planned
+/// `fence_for_migration` over the dead-marker, and a lapsed
+/// reservation for the same target is re-fenced (not a silent no-op).
+#[test]
+fn failover_marker_expiry_survives_replan_and_lapsed_reservation_refreshes() {
+    let tmp = tmpdir("fence-keep");
+    let (now, clk) = clock();
+    let store: Arc<dyn ObjectStore> = Arc::new(MemoryStore::new());
+    let a = ManifestDoPlacement::new(store.clone(), "pod-a", LEASE_MS, MARGIN_MS)
+        .with_clock(clk.clone());
+    let b = ManifestDoPlacement::new(store.clone(), "pod-b", LEASE_MS, MARGIN_MS)
+        .with_clock(clk.clone());
+    let sc = scope(tmp.join("a"));
+    std::fs::create_dir_all(&sc.class_dir).unwrap();
+    let lease = a.acquire(&sc).unwrap();
+    let expires = a.record(&sc).unwrap().unwrap().expires_at_ms;
+    let ops =
+        ManifestDoPlacement::new(store.clone(), "ops", LEASE_MS, MARGIN_MS).with_clock(clk.clone());
+    let mig = migrator(&store, ops, &tmp);
+    mig.failover_fence(&sc, "pod-b", lease.epoch.0).unwrap();
+
+    // A planned fence over the failover marker must not clear the expiry.
+    let ops2 = ManifestDoPlacement::new(store.clone(), "ops2", LEASE_MS, MARGIN_MS)
+        .with_clock(clk.clone());
+    ops2.fence_for_migration(&sc, lease.epoch, "pod-b", 5_000)
+        .unwrap();
+    assert_eq!(b.record(&sc).unwrap().unwrap().expires_at_ms, expires);
+    assert!(matches!(b.acquire(&sc), Err(PlacementError::Fenced { .. })));
+
+    // Reservation lapses (target did not converge in time) before the
+    // old lease is even past expiry+margin... then a re-drive must
+    // re-reserve rather than report idempotent.
+    now.store(expires + MARGIN_MS + 1_000_000, Ordering::SeqCst);
+    let out = mig.failover_fence(&sc, "pod-b", lease.epoch.0).unwrap();
+    assert!(out.already_fenced);
+    let rec = b.record(&sc).unwrap().unwrap();
+    assert!(
+        rec.reserve_until_ms > now.load(Ordering::SeqCst),
+        "re-reserved"
+    );
+    assert_eq!(rec.expires_at_ms, expires, "expiry still kept");
+    let c = ManifestDoPlacement::new(store.clone(), "pod-c", LEASE_MS, MARGIN_MS)
+        .with_clock(clk.clone());
+    assert!(matches!(
+        c.acquire(&sc),
+        Err(PlacementError::Reserved { .. })
+    ));
+    b.acquire(&sc).unwrap();
+}

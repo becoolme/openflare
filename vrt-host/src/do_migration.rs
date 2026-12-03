@@ -321,7 +321,10 @@ impl Migrator {
             // Already fenced. Same target: idempotent. Another target
             // with an unexpired reservation: refuse (never steal).
             match rec.reserved_for.as_deref() {
-                Some(t) if t == reserved_for => {
+                // Idempotent only while the reservation still holds; a
+                // lapsed one is re-fenced below (expiry kept) so the
+                // target is not left unreserved.
+                Some(t) if t == reserved_for && rec.reserve_until_ms > now => {
                     return Ok(FailoverFence {
                         fenced_epoch: rec.epoch,
                         already_fenced: true,
