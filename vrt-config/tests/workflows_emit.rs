@@ -309,21 +309,21 @@ fn skip_cascades_through_service_bindings() {
             "activeVersion": {"versionId": "v1", "artifactDigest": bundle_aux().digest(),
                 "compatibilityDate": "2026-10-15", "compatibilityFlags": []},
             "bindings": [{"type": "service", "name": "G", "workerId": "w-ghost"}],
-            "routes": [{"hostname": "bad--team-cascade.vibeploy.app"}], "crons": [],
+            "routes": [{"hostname": "bad--team-cascade.example.app"}], "crons": [],
             "quotas": {"cpuMs": 50, "memoryMb": 128, "subrequests": 100, "outboundConnections": 16}
         }, {
             "workerId": "w-casc-2", "name": "chained",
             "activeVersion": {"versionId": "v2", "artifactDigest": bundle_aux().digest(),
                 "compatibilityDate": "2026-10-15", "compatibilityFlags": []},
             "bindings": [{"type": "service", "name": "DEP", "workerId": "w-casc-1"}],
-            "routes": [{"hostname": "chained--team-cascade.vibeploy.app"}], "crons": [],
+            "routes": [{"hostname": "chained--team-cascade.example.app"}], "crons": [],
             "quotas": {"cpuMs": 50, "memoryMb": 128, "subrequests": 100, "outboundConnections": 16}
         }, {
             "workerId": "w-casc-3", "name": "fine",
             "activeVersion": {"versionId": "v3", "artifactDigest": bundle_aux().digest(),
                 "compatibilityDate": "2026-10-15", "compatibilityFlags": []},
             "bindings": [],
-            "routes": [{"hostname": "fine--team-cascade.vibeploy.app"}], "crons": [],
+            "routes": [{"hostname": "fine--team-cascade.example.app"}], "crons": [],
             "quotas": {"cpuMs": 50, "memoryMb": 128, "subrequests": 100, "outboundConnections": 16}
         }]
     }))
