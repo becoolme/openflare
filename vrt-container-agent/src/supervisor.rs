@@ -438,6 +438,7 @@ pub fn scan_tenant_descriptors(dir: &Path, max_tenants: usize) -> io::Result<Sca
                 continue;
             }
         };
+        // SAFETY: geteuid(2) has no preconditions and cannot fail.
         if !meta.is_file()
             || meta.uid() != unsafe { libc::geteuid() }
             || meta.mode() & 0o777 != 0o600
@@ -601,6 +602,7 @@ impl Supervisor {
             if !meta.is_file() {
                 return Err("registry credential path is not a regular file".to_string());
             }
+            // SAFETY: geteuid(2) has no preconditions and cannot fail.
             if meta.uid() != unsafe { libc::geteuid() }
                 || meta.permissions().mode() & 0o777 != 0o600
             {
