@@ -142,13 +142,18 @@ async fn main() -> ExitCode {
         )
         .init();
     let args: Vec<String> = std::env::args().skip(1).collect();
-    match run(args).await {
+    let update = vrt_local::update_check::start(option_env!("OF_RELEASE_TAG"), &args);
+    let code = match run(args).await {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
             eprintln!("of: {e}");
             ExitCode::FAILURE
         }
+    };
+    if let Some(update) = update {
+        vrt_local::update_check::finish(update).await;
     }
+    code
 }
 
 fn arg<'a>(args: &'a [String], name: &str) -> Option<&'a str> {
