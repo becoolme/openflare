@@ -1051,14 +1051,34 @@ mod tests {
             .await
             .unwrap();
         client.shutdown().await.unwrap();
-        // Drain the full request before responding: the client is already
-        // half-closed, so the proxy forwards EOF once the request bytes are
-        // through. Dropping the upstream socket with unread request bytes in
-        // its receive queue makes Linux deliver ECONNRESET instead of an
-        // orderly EOF to the proxy, flaking this test on Linux CI (macOS
-        // discards quietly, which is why it passes locally).
-        let mut request_bytes = Vec::new();
-        while upstream.read_buf(&mut request_bytes).await.unwrap() > 0 {}
+        // Drain the reframed request bytes the proxy forwarded before
+        // responding. This path has no EOF propagation — the bidirectional
+        // copy that would forward the client's half-close only starts after
+        // the response head — so the drain boundary is a short idle timeout
+        // rather than EOF. Dropping the upstream socket with unread request
+        // bytes in its receive queue makes Linux deliver ECONNRESET instead
+        // of an orderly EOF to the proxy, failing this test on Linux CI
+        // (macOS discards quietly, which is why it passes locally).
+        let mut drained = 0usize;
+        loop {
+            let mut byte = [0u8; 1];
+            // The first byte is guaranteed to arrive once admission accepts
+            // the create, so it gets a generous bound; subsequent bytes
+            // arrive in the same flush, so a short idle timeout is the drain
+            // boundary.
+            let bound = if drained == 0 {
+                Duration::from_secs(5)
+            } else {
+                Duration::from_millis(250)
+            };
+            match tokio::time::timeout(bound, upstream.read(&mut byte)).await {
+                Ok(Ok(n)) if n > 0 => drained += n,
+                Ok(Ok(_)) => break,
+                Ok(Err(error)) => panic!("drain read failed: {error}"),
+                Err(_) if drained > 0 => break,
+                Err(_) => panic!("proxy never forwarded the admitted create upstream"),
+            }
+        }
         upstream
             .write_all(b"HTTP/1.1 201 Created\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{}")
             .await
