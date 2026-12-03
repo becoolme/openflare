@@ -1,6 +1,6 @@
 //! # snapshot-protocol
 //!
-//! Shared signed-snapshot protocol for OpenFlare control plane → cluster
+//! Shared signed-snapshot protocol for the control plane → cluster
 //! delivery. The cryptographic envelope semantics are an equivalent
 //! reimplementation of the production
 //! `postgres-tenant-gateway/src/config_protocol.rs` protocol (Ed25519 over

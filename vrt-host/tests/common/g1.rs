@@ -290,7 +290,7 @@ pub fn render(
                 "compatibilityFlags": []
             },
             "bindings": bindings,
-            "routes": [{"hostname": format!("{id}--team-gate.vibeploy.app")}],
+            "routes": [{"hostname": format!("{id}--team-gate.example.app")}],
             "crons": [],
             "quotas": {"cpuMs": 50, "memoryMb": 128,
                        "subrequests": 100, "outboundConnections": 16}

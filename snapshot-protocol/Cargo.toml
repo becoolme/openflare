@@ -2,7 +2,7 @@
 name = "snapshot-protocol"
 version = "0.1.0"
 edition = "2021"
-description = "Signed control-plane snapshot protocol shared by Vibeploy runtime components"
+description = "Signed control-plane snapshot protocol shared by OpenFlare runtime components"
 license = "MIT"
 
 [dependencies]

@@ -650,7 +650,7 @@ mod tests {
             "100.64.1.1",
             "203.0.113.9", // reserved/doc — allowed, just unreachable
             "[fd00::10]",
-            "pg.vibeploy.internal",
+            "pg.openflare.internal",
             "pg.vrt-system.svc",
             "8.8.8.8",
             "[::ffff:10.42.3.7]", // embedded private unwrap → allowed

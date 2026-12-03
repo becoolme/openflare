@@ -189,7 +189,7 @@ pub struct LogRecord {
     pub ts_ms: i64,
     /// debug | info | log | warn | error | platform
     pub level: String,
-    /// log | exception | outcome | platform
+    /// log | exception | outcome | cron | platform
     pub kind: String,
     pub message: String,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -368,6 +368,7 @@ fn norm_kind(kind: &str) -> &'static str {
     match kind {
         "exception" => "exception",
         "outcome" => "outcome",
+        "cron" => "cron",
         _ => "log",
     }
 }
@@ -1157,6 +1158,19 @@ mod tests {
         // The notice also needs a token; with 0 refill it is dropped
         // too — the counter is the guaranteed signal.
         assert!(d.records.len() <= 4);
+    }
+
+    #[test]
+    fn cron_kind_is_accepted_from_the_tail() {
+        let h = hub(small());
+        let b = serde_json::to_vec(&serde_json::json!({"records":[
+            {"kind":"cron","level":"info","message":"cron */5 * * * * scheduled x","outcome":"ok"}
+        ]}))
+        .unwrap();
+        h.ingest("w1", &tok("w1"), &b).unwrap();
+        let r = &h.drain(None, 0, 10).records[0];
+        assert_eq!(r.kind, "cron");
+        assert_eq!(r.outcome.as_deref(), Some("ok"));
     }
 
     #[test]
