@@ -187,6 +187,12 @@ impl ManifestDoPlacement {
         &self.holder
     }
 
+    /// This placement's clock (ms) — the same one lease/reservation
+    /// expiry is judged by (injectable in tests).
+    pub fn now_ms(&self) -> u64 {
+        (self.now_ms)()
+    }
+
     /// Lease parameters (ms) — exposed so callers derive
     /// migration-time bounds from the SAME numbers the fencing
     /// protocol uses, never a parallel constant.

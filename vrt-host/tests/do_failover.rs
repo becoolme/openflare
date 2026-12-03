@@ -472,3 +472,133 @@ fn returning_pod_with_older_epoch_dir_is_replaced_from_store() {
     assert_eq!(get_val(&dir_a, "only-a"), None, "stale-only row discarded");
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+// ---------- stage 5: manual cross-cell failover fence ----------
+
+fn migrator(
+    store: &Arc<dyn ObjectStore>,
+    plc: ManifestDoPlacement,
+    tmp: &Path,
+) -> vrt_host::do_migration::Migrator {
+    vrt_host::do_migration::Migrator {
+        store: store.clone(),
+        placement: Arc::new(plc),
+        tmp_root: tmp.join("migstage"),
+        stage_timeout: std::time::Duration::from_secs(5),
+        reserve_ms: 60_000,
+        poll: std::time::Duration::from_millis(5),
+    }
+}
+
+/// Lost cell A still holds an UNEXPIRED lease. Without the operator
+/// fence B must wait it out; after the fence B takes N+1 at once,
+/// restores snapshot + A's uploaded WAL chain, and nobody else (incl.
+/// A's respawn) can take the class while it is reserved for B.
+#[test]
+fn failover_fence_lets_target_take_over_before_expiry_and_restore() {
+    let tmp = tmpdir("fence");
+    let (now, clk) = clock();
+    let store: Arc<dyn ObjectStore> = Arc::new(MemoryStore::new());
+    let a = ManifestDoPlacement::new(store.clone(), "pod-a", LEASE_MS, MARGIN_MS)
+        .with_clock(clk.clone());
+    let b = ManifestDoPlacement::new(store.clone(), "pod-b", LEASE_MS, MARGIN_MS)
+        .with_clock(clk.clone());
+    let c = ManifestDoPlacement::new(store.clone(), "pod-c", LEASE_MS, MARGIN_MS)
+        .with_clock(clk.clone());
+    let dir_a = tmp.join("a");
+    std::fs::create_dir_all(&dir_a).unwrap();
+    let sc_a = scope(dir_a);
+    let (conn, rep, epoch_a) = run_holder(&store, &a, &sc_a, &clk, &tmp);
+    drop(rep);
+    conn.close().ok();
+
+    // Mid-lease: B is refused (the A cell is "lost" but not yet expired).
+    now.store(T0 + 1_000, Ordering::SeqCst);
+    let sc_b = scope(tmp.join("b"));
+    assert!(matches!(
+        b.acquire(&sc_b),
+        Err(PlacementError::Fenced { .. })
+    ));
+
+    // The operator fences from a surviving host (holder "ops-host").
+    let ops = ManifestDoPlacement::new(store.clone(), "ops-host", LEASE_MS, MARGIN_MS)
+        .with_clock(clk.clone());
+    let mig = migrator(&store, ops, &tmp);
+
+    // Wrong epoch view: refused, record untouched.
+    assert!(mig.failover_fence(&sc_b, "pod-b", epoch_a.0 + 5).is_err());
+    assert!(matches!(
+        b.acquire(&sc_b),
+        Err(PlacementError::Fenced { .. })
+    ));
+
+    let out = mig.failover_fence(&sc_b, "pod-b", epoch_a.0).unwrap();
+    assert_eq!(out.fenced_epoch, epoch_a.0);
+    assert_eq!(out.previous_holder, "pod-a");
+    assert!(!out.already_fenced);
+
+    // Idempotent re-drive for the same target; a different target is refused.
+    let again = mig.failover_fence(&sc_b, "pod-b", epoch_a.0).unwrap();
+    assert!(again.already_fenced);
+    assert!(mig.failover_fence(&sc_b, "pod-c", epoch_a.0).is_err());
+
+    // A is fenced: its next renew fails terminally.
+    assert!(matches!(
+        a.renew(&sc_a, epoch_a),
+        Err(PlacementError::Fenced { .. })
+    ));
+    // Another cell, and the fenced source's respawn, cannot take it.
+    let sc_c = scope(tmp.join("c"));
+    assert!(matches!(
+        c.acquire(&sc_c),
+        Err(PlacementError::Reserved { .. })
+    ));
+    assert!(matches!(
+        a.acquire(&sc_a),
+        Err(PlacementError::Reserved { .. })
+    ));
+
+    // B takes N+1 immediately (still inside A's old lease) and restores.
+    let lease_b = b.acquire(&sc_b).unwrap();
+    assert_eq!(lease_b.epoch.0, epoch_a.0 + 1);
+    let report = takeover_restore(&store, &b, &sc_b);
+    assert!(!report.epoch_mismatch && !report.truncated, "{report:?}");
+    assert_eq!(get_val(&sc_b.class_dir, "a").as_deref(), Some("1"));
+    assert_eq!(get_val(&sc_b.class_dir, "b").as_deref(), Some("2"));
+    assert_eq!(get_val(&sc_b.class_dir, "c"), None, "un-uploaded tail lost");
+}
+
+/// Refusals: a class this host itself holds (use do-migrate), no
+/// record, and a record that already moved on (live E+1 elsewhere).
+#[test]
+fn failover_fence_refuses_local_holder_missing_record_and_moved_on() {
+    let tmp = tmpdir("fence-refuse");
+    let (_now, clk) = clock();
+    let store: Arc<dyn ObjectStore> = Arc::new(MemoryStore::new());
+    let a = ManifestDoPlacement::new(store.clone(), "pod-a", LEASE_MS, MARGIN_MS)
+        .with_clock(clk.clone());
+    let sc = scope(tmp.join("a"));
+    std::fs::create_dir_all(&sc.class_dir).unwrap();
+
+    let a2 = ManifestDoPlacement::new(store.clone(), "pod-a", LEASE_MS, MARGIN_MS)
+        .with_clock(clk.clone());
+    let mig_a = migrator(&store, a2, &tmp);
+    assert!(mig_a.failover_fence(&sc, "pod-b", 1).is_err(), "no record");
+
+    let lease = a.acquire(&sc).unwrap();
+    let err = mig_a.failover_fence(&sc, "pod-b", lease.epoch.0).unwrap_err();
+    assert!(err.to_string().contains("held by this host"), "{err}");
+    // The live lease is untouched.
+    a.renew(&sc, lease.epoch).unwrap();
+
+    // Record moved on to a live E+1 elsewhere: a stale view cannot fence it.
+    let ops = ManifestDoPlacement::new(store.clone(), "ops", LEASE_MS, MARGIN_MS)
+        .with_clock(clk.clone());
+    let mig_ops = migrator(&store, ops, &tmp);
+    mig_ops.failover_fence(&sc, "pod-b", lease.epoch.0).unwrap();
+    let b = ManifestDoPlacement::new(store.clone(), "pod-b", LEASE_MS, MARGIN_MS)
+        .with_clock(clk.clone());
+    let lb = b.acquire(&sc).unwrap();
+    assert!(mig_ops.failover_fence(&sc, "pod-d", lease.epoch.0).is_err());
+    b.renew(&sc, lb.epoch).unwrap();
+}

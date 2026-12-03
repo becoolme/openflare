@@ -119,6 +119,7 @@ USAGE:
   of probe   --url <http://host:port/path> | --file <path>
   of do-snapshot --root <dir> --worker <name> --class <uniqueKey> --tenant <id>
   of do-migrate  --root <dir> --worker <name> --class <uniqueKey> --tenant <id> --target-epoch <n>
+  of do-failover-fence --root <dir> --worker <name> --class <uniqueKey> --tenant <id> --expect-epoch <n> --reserved-for <holderId>
   of worker-id --root <dir> <name|workerId>      (print workerId, one line)
   of do-key    --root <dir> <name|workerId> <className>  (print class uniqueKey)
   of workflows --root <dir> <name|workerId>      (print declared workflows JSON)
@@ -559,6 +560,7 @@ async fn run(args: Vec<String>) -> Result<(), String> {
         "probe" => cmd_probe(&args[1..]),
         "do-snapshot" => cmd_do_admin(&args[1..], "snapshot"),
         "do-migrate" => cmd_do_admin(&args[1..], "migrate"),
+        "do-failover-fence" => cmd_do_admin(&args[1..], "failover-fence"),
         "key" => {
             let root = root_of(&args[1..])?;
             let l = VrtLocal::open(&root).map_err(|e| e.to_string())?;
@@ -6110,7 +6112,26 @@ fn cmd_do_admin(args: &[String], op: &str) -> Result<(), String> {
         }
     }
     let base = base.ok_or("vrt-host.toml has no controlListen")?;
-    let (body, key, path) = if op == "migrate" {
+    let (body, key, path) = if op == "failover-fence" {
+        let ee = arg(args, "--expect-epoch").ok_or("--expect-epoch required")?;
+        let ee: u64 = ee.parse().map_err(|_| "--expect-epoch must be u64")?;
+        let rf = arg(args, "--reserved-for").ok_or("--reserved-for <holderId> required")?;
+        if rf.is_empty()
+            || rf.len() > 64
+            || !rf
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+        {
+            return Err("--reserved-for must be a holder id (alnum/-/_, <=64)".into());
+        }
+        (
+            format!(
+                "{{\"tenantId\":\"{tenant}\",\"workerId\":\"{worker}\",\"uniqueKey\":\"{class}\",\"expectEpoch\":{ee},\"reservedFor\":\"{rf}\"}}"
+            ),
+            format!("{tenant}:{worker}:{class}:{ee}"),
+            "/v1/do/failover-fence",
+        )
+    } else if op == "migrate" {
         let te = arg(args, "--target-epoch").ok_or("--target-epoch required")?;
         let te: u64 = te.parse().map_err(|_| "--target-epoch must be u64")?;
         (

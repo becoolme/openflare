@@ -239,8 +239,42 @@ comes back first, nothing is lost.
      - Prerequisite groundwork to do first: a read-only WAL tail primitive in
        `do_wal.rs` (list segments after a given sequence, verify chain) with
        tests; then the warm dir lifecycle; then the controller hint.
-5. **Cross-cell failover (later).** The control plane moves the tenant's cell
-   assignment; the target cell takes over through the same lease. Manual first.
+5. **Cross-cell failover. Manual only, done.** There is no automatic
+   cross-cell failover and none is planned in this change.
+   - Operator command `of do-failover-fence --root <dir> --worker <name>
+     --class <uniqueKey> --tenant <id> --expect-epoch <n> --reserved-for
+     <targetHolderId>`, next to `do-snapshot` / `do-migrate`. It POSTs
+     `/v1/do/failover-fence` on the loopback control listener of a
+     surviving `vrt-host` that shares the placement object store with the
+     lost cell (`Migrator::failover_fence`, `vrt-host/src/do_migration.rs`).
+   - Semantics are `do-migrate`'s fence stage (`fence_for_migration`:
+     dead-marker plus a reservation of `epoch+1` for the named holder) with no
+     final snapshot and no wait for the writer to die. The restore baseline is
+     the dead holder's last committed snapshot plus its uploaded WAL chain, as
+     in stage 1. RPO is the holder's un-uploaded tail.
+   - The target cell's normal converge (the control plane moving the tenant's
+     cell assignment) then acquires `N+1` at once, with no `expires + margin`
+     wait, and restores. Every other acquirer, including the fenced source
+     respawning, gets `Reserved` until `reserve_ms` lapses (the reservation
+     auto-releases, so an abandoned failover cannot wedge the class).
+   - Fails closed: `--expect-epoch` must equal the record's epoch (a record
+     already at a live `N+1` is never fenced); `--reserved-for` is required
+     (no self-reserve default for a lost source); a class held by the host
+     serving the request is refused (use `do-migrate`, which snapshots); an
+     already fenced record is an idempotent no-op for the same target and a
+     refusal for another unexpired target. The call is audited (warn log
+     `do failover FENCE by admin`, metric `vrt_do_failover_fence_total`).
+   - If the "lost" holder is actually alive but partitioned, its next renew is
+     `Fenced` and it stops its writer. Only run this for a cell you have
+     declared lost. Fencing with the holder still serving is a split-brain
+     risk only if its store access is intact AND it ignores `Fenced`, which the
+     supervisor does not.
+   - The `holder` id is the `ManifestDoPlacement` holder of the target host
+     (its placement identity), not the cell name.
+   - Not covered: running it against a real two-cell deployment and the
+     control plane's assignment move (both outside this repo's tests).
+     The HTTP route and the `of` CLI wiring are compiled but not exercised
+     by a test; the fence logic itself is.
 
 ## Cost
 
@@ -289,6 +323,12 @@ right default. A zero-RPO mode, if added, should be opt-in per class.
   (stage 3, `pod_auto::tests::max_excluded_caps_exclusions_including_operator_ones`).
 - Failure threshold, streak reset, recovery threshold, operator exclusions left
   alone, last live Pod kept (stage 3, `pod_auto::tests`).
+- Manual cross-cell fence (stage 5, `vrt-host/tests/do_failover.rs`):
+  `failover_fence_lets_target_take_over_before_expiry_and_restore` (target takes
+  `N+1` mid-lease, restores snapshot plus WAL chain, third cell and source
+  respawn get `Reserved`, source renew is `Fenced`, idempotent re-drive, wrong
+  epoch refused) and
+  `failover_fence_refuses_local_holder_missing_record_and_moved_on`.
 - Liveness watchdog (stage 4a, `supervisor::tests::do_liveness_*`): off by
   default renews as before; healthy renews; workerd stall withholds renewal
   and the writer survives before `kill_due`; recovery resumes renewal; a failed

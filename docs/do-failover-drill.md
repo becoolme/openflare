@@ -66,6 +66,38 @@ starts before `expires + margin` is a bug.
      accepts;
    - restoring the class again on any Pod ignores the old-epoch segments.
 
+## Drill C: lost cell, operator fence (stage 5, manual)
+
+Use when a whole cell is declared lost and you do not want to wait out the
+lease. Never automatic. Needs a surviving `vrt-host` in another cell that
+shares the placement object store, and the target cell's placement holder id.
+
+1. Baseline as drill A: write N values, wait one `[doWal]` tick, record the
+   placement record (`epoch`, `holder`, `expires_at_ms`).
+2. Declare the cell lost (stop it, or cut it off). Confirm from the bucket
+   that the record still shows the old holder.
+3. Fence from a surviving host, with the epoch you recorded:
+
+   ```
+   of do-failover-fence --root <dir> --worker <name> --class <uniqueKey> \
+     --tenant <id> --expect-epoch <epoch> --reserved-for <targetHolderId>
+   ```
+
+   Expected: `ok: true`, `fencedEpoch` = your epoch, `targetEpoch` = epoch + 1,
+   `previousHolder` = the lost holder. Re-running with the same arguments
+   returns `alreadyFenced: true`. A `409` means the epoch moved, the class is
+   held by the host you called, or another target holds the reservation.
+4. Move the tenant's cell assignment to the target cell (control plane). The
+   target's launch acquires `epoch + 1` immediately. A launch on any other
+   holder is refused `Reserved` until `reserve_ms` lapses.
+5. Verify as drill A step 5: record `epoch` = old + 1, `holder` = target,
+   uploaded values present, only the un-uploaded tail may be missing.
+6. If the lost cell returns, its renew is `Fenced` and its writer stops; discard
+   its stale local class directory.
+
+Rollback before step 4: wait for the reservation to lapse (`reserve_ms`), after
+which the class is acquirable by any holder, including the original one.
+
 ## Rollback / stop
 
 - To abort mid-drill, reassign the worker back to A only while A still holds
