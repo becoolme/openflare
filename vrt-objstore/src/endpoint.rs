@@ -158,15 +158,15 @@ mod tests {
     #[test]
     fn object_store_allows_http_only_to_k8s_service_fqdn_with_port() {
         for ok in [
-            "http://vrt-r2-silo.vibeploy-data.svc:9000",
-            "http://vrt-r2-silo.vibeploy-data.svc.cluster.local:9000",
+            "http://vrt-r2-silo.openflare-data.svc:9000",
+            "http://vrt-r2-silo.openflare-data.svc.cluster.local:9000",
             "http://S3.NS.SVC:9000",
         ] {
             assert!(validate_object_store_endpoint(ok, false).is_ok(), "{ok}");
         }
         for bad in [
             // no explicit port
-            "http://vrt-r2-silo.vibeploy-data.svc",
+            "http://vrt-r2-silo.openflare-data.svc",
             // single label / search-domain expansion
             "http://silo:9000",
             // wrong label count

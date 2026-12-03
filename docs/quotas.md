@@ -184,5 +184,4 @@ Fail-closed layers, in order:
 | cell | `cargo test -p cell-controller` — ACK `quotas` bit (omit while false) |
 
 Real-workerd enforcement (CPU 1102 / subrequest / isolate OOM) lives in the
-fork's own test suite and the design doc
-[`doc/platform/workers-runtime-quotas.md`](https://github.com/becoolme/vibeploy/blob/main/doc/platform/workers-runtime-quotas.md).
+fork's own test suite.

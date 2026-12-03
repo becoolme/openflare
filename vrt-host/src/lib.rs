@@ -1,5 +1,5 @@
 //! `vrt-host` — per-tenant workerd supervisor, version assembly, and local
-//! HTTP ingress for the Vibeploy workers runtime (Phase 1 T5,
+//! HTTP ingress for the OpenFlare workers runtime (Phase 1 T5,
 //! `doc/platform/workers-runtime-host.md`).
 //!
 //! Architecture:
