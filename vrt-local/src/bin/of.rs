@@ -20,6 +20,7 @@ const DEV_ALLOW_SAME_DEVICE_DURABILITY: &str = "--dev-allow-same-device-durabili
 
 const USAGE: &str = "\
 of — OpenFlare CLI (standalone roots and remote control planes)
+`of <command> --help` shows one command's usage.
 
 USAGE:
   of upgrade [of-vX.Y.Z] [--check] [--force]   (alias: of update; self-update from GitHub releases)
@@ -275,9 +276,20 @@ fn config_sandbox(args: &[String]) -> Result<vrt_local::ConfigSandbox, String> {
 
 async fn run(args: Vec<String>) -> Result<(), String> {
     let Some(cmd) = args.first().map(String::as_str) else {
-        eprint!("{USAGE}");
-        return Err("missing command".into());
+        print!("{USAGE}");
+        return Ok(());
     };
+    if matches!(cmd, "help" | "--help" | "-h") {
+        match args.get(1) {
+            Some(topic) => print_command_help(topic)?,
+            None => print!("{USAGE}"),
+        }
+        return Ok(());
+    }
+    // `of <cmd> --help|-h` prints only that command's usage lines.
+    if matches!(args.get(1).map(String::as_str), Some("--help" | "-h")) {
+        return print_command_help(cmd);
+    }
     match cmd {
         "--version" | "-V" | "version" => {
             // `OF_RELEASE_TAG` is stamped at release-build time by
@@ -583,11 +595,81 @@ async fn run(args: Vec<String>) -> Result<(), String> {
             );
             Ok(())
         }
-        _ => {
-            eprint!("{USAGE}");
-            Err(format!("unknown command: {cmd}"))
+        _ => Err(unknown_command(cmd)),
+    }
+}
+
+/// Top-level command names, as they appear in USAGE (`  of <name> ...`).
+fn usage_commands() -> Vec<&'static str> {
+    let mut v: Vec<&str> = USAGE
+        .lines()
+        .filter_map(|l| l.strip_prefix("  of "))
+        .filter_map(|l| l.split_whitespace().next())
+        .filter(|w| {
+            w.chars()
+                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
+        })
+        .collect();
+    v.sort_unstable();
+    v.dedup();
+    v
+}
+
+/// USAGE lines for one command: its `  of <cmd>` lines plus their
+/// indented continuations.
+fn command_usage(cmd: &str) -> Option<String> {
+    let mut out = String::new();
+    let mut in_block = false;
+    for line in USAGE.lines() {
+        if let Some(rest) = line.strip_prefix("  of ") {
+            in_block = rest.split_whitespace().next() == Some(cmd);
+        } else if !(line.starts_with("   ") || (in_block && line.starts_with("  ("))) {
+            in_block = false;
+        }
+        if in_block {
+            out.push_str(line);
+            out.push('\n');
         }
     }
+    (!out.is_empty()).then_some(out)
+}
+
+fn print_command_help(cmd: &str) -> Result<(), String> {
+    match command_usage(cmd) {
+        Some(u) => {
+            print!("USAGE:\n{u}");
+            Ok(())
+        }
+        None => Err(unknown_command(cmd)),
+    }
+}
+
+/// Short error for a mistyped command: a suggestion when one is close,
+/// and a pointer to `of --help` instead of dumping the whole usage.
+fn unknown_command(cmd: &str) -> String {
+    let near = usage_commands()
+        .into_iter()
+        .map(|c| (edit_distance(cmd, c), c))
+        .filter(|(d, c)| *d <= 2.max(c.len() / 4) && *d < c.len())
+        .min();
+    match near {
+        Some((_, c)) => format!("unknown command '{cmd}' — did you mean `of {c}`?\n    run `of --help` to list commands"),
+        None => format!("unknown command '{cmd}'\n    run `of --help` to list commands"),
+    }
+}
+
+fn edit_distance(a: &str, b: &str) -> usize {
+    let b: Vec<char> = b.chars().collect();
+    let mut prev: Vec<usize> = (0..=b.len()).collect();
+    for (i, ca) in a.chars().enumerate() {
+        let mut cur = vec![i + 1];
+        for (j, cb) in b.iter().enumerate() {
+            let sub = prev[j] + usize::from(ca != *cb);
+            cur.push(sub.min(prev[j + 1] + 1).min(cur[j] + 1));
+        }
+        prev = cur;
+    }
+    prev[b.len()]
 }
 
 /// Open the root and run one library op. The writer lock inside every
@@ -6300,6 +6382,26 @@ async fn cmd_queue_http(args: &[String], pos: &[String]) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unknown_command_is_short_and_suggests() {
+        let e = unknown_command("dve");
+        assert!(e.contains("did you mean `of dev`?"), "{e}");
+        assert!(!e.contains("USAGE"));
+        assert!(!unknown_command("zzzzzz").contains("did you mean"));
+        assert_eq!(edit_distance("deplyo", "deploy"), 2);
+        assert!(usage_commands().contains(&"dev"));
+    }
+
+    #[test]
+    fn command_usage_is_scoped() {
+        let u = command_usage("dev").unwrap();
+        assert!(u.contains("--facade-dist"), "continuation lines kept");
+        assert!(!u.contains("of deploy"));
+        let kv = command_usage("kv").unwrap();
+        assert!(kv.contains("--wait-ms"), "trailing (…) note kept");
+        assert!(command_usage("nope").is_none());
+    }
 
     #[test]
     fn failover_fence_request_shape() {
