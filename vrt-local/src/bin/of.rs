@@ -1773,6 +1773,8 @@ fn read_plane_token(args: &[String]) -> Result<String, String> {
             return Err(format!("token file must be mode 0600 (got {mode:03o})"));
         }
         std::fs::read_to_string(path).map_err(|e| format!("read token file: {e}"))?
+    } else if std::io::IsTerminal::is_terminal(&std::io::stdin()) {
+        prompt_hidden_line("Paste a plane API token (input hidden; or use `of login --browser`): ")?
     } else {
         let mut s = String::new();
         std::io::stdin()
@@ -1781,8 +1783,40 @@ fn read_plane_token(args: &[String]) -> Result<String, String> {
         s
     };
     let token = raw.trim().to_string();
+    if token.is_empty() {
+        return Err("no token given; paste one, pass --token-file, or use --browser".into());
+    }
     vrt_local::plane::validate_token(&token)?;
     Ok(token)
+}
+
+/// Interactive token prompt: one line from the terminal with echo off, so a
+/// pasted secret never lands in scrollback. The prompt goes to stderr to keep
+/// stdout clean. Echo is restored even when the read fails.
+fn prompt_hidden_line(prompt: &str) -> Result<String, String> {
+    use std::io::{BufRead, Write};
+    use std::os::fd::AsRawFd;
+    let fd = std::io::stdin().as_raw_fd();
+    eprint!("{prompt}");
+    let _ = std::io::stderr().flush();
+    let mut saved: libc::termios = unsafe { std::mem::zeroed() };
+    // SAFETY: `fd` is stdin, checked to be a terminal; `saved` is a valid out-pointer.
+    let have_tty = unsafe { libc::tcgetattr(fd, &mut saved) } == 0;
+    if have_tty {
+        let mut quiet = saved;
+        quiet.c_lflag &= !libc::ECHO;
+        quiet.c_lflag |= libc::ECHONL;
+        // SAFETY: same fd; `quiet` is a fully initialised copy of `saved`.
+        unsafe { libc::tcsetattr(fd, libc::TCSANOW, &quiet) };
+    }
+    let mut line = String::new();
+    let read = std::io::stdin().lock().read_line(&mut line);
+    if have_tty {
+        // SAFETY: restores the attributes read above.
+        unsafe { libc::tcsetattr(fd, libc::TCSANOW, &saved) };
+    }
+    read.map_err(|e| format!("read token: {e}"))?;
+    Ok(line)
 }
 
 fn json_ids(data: &serde_json::Value, list_key: &str, id_key: &str) -> Vec<String> {
