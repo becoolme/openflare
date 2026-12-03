@@ -24,8 +24,6 @@
 
 mod common;
 
-use std::path::Path;
-
 use common::hyperdrive::*;
 use serde_json::json;
 use sha2::{Digest, Sha256};
@@ -228,13 +226,34 @@ fn service_binding_carries_jsrpc_end_to_end() {
         assert!(text.contains(&sock), "{sock} missing:\n{text}");
         text = text.replace(&sock, &format!("127.0.0.1:{port}"));
     }
-    // `limits` is not under test; strip so an unpinned local binary
-    // still exercises the RPC paths (CI's pinned binary parses it).
+    // `limits`/`maxWorkers` are fork extensions irrelevant to RPC;
+    // strip both so an unpinned upstream local binary still exercises
+    // the RPC paths (CI's pinned fork parses them either way).
     text = strip_limits(&text);
+    text = strip_scalar(&text, "maxWorkers");
     let cfg = dir.join("cfg.capnp");
     std::fs::write(&cfg, &text).unwrap();
 
-    let proc = spawn(&bin, &cfg, &dir);
+    // The render declares the cell's binding-backend as an external
+    // service; this test never touches KV/R2-style bindings, so a dead
+    // address satisfies workerd's config check without a backend.
+    let log_path = dir.join("workerd.log");
+    let log = std::fs::File::create(&log_path).unwrap();
+    let err = log.try_clone().unwrap();
+    let child = std::process::Command::new(&bin)
+        .arg("serve")
+        .arg(&cfg)
+        .arg("--experimental")
+        .arg("--external-addr=binding-backend=127.0.0.1:1")
+        .stdout(std::process::Stdio::from(log))
+        .stderr(std::process::Stdio::from(err))
+        .spawn()
+        .unwrap();
+    let proc = WorkerProc {
+        child,
+        log_path,
+        dir: dir.clone(),
+    };
     assert!(
         wait_ready(p_caller),
         "workerd did not come up:\n{}",
@@ -289,6 +308,26 @@ fn strip_limits(text: &str) -> String {
         } else if out.trim_end().ends_with(',') {
             out.truncate(out.trim_end().len() - 1);
         }
+    }
+    out.push_str(rest);
+    out
+}
+
+/// Remove scalar `name = <digits>` spans — fork-only scalar fields like
+/// `maxWorkers` inside `workerLoader = (…)`, where the stripped field is
+/// the single member so no comma fixup is needed.
+fn strip_scalar(text: &str, name: &str) -> String {
+    let needle = format!("{name} = ");
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(pos) = rest.find(&needle) {
+        out.push_str(&rest[..pos]);
+        let after = &rest[pos + needle.len()..];
+        let end = after
+            .find(|c: char| !c.is_ascii_digit())
+            .unwrap_or(after.len());
+        assert!(end > 0, "{name} must carry digits");
+        rest = &after[end..];
     }
     out.push_str(rest);
     out
