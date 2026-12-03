@@ -68,6 +68,10 @@ pub struct DevOptions {
     pub print_logs: bool,
     /// Disable ANSI colors on log output (`--no-color`).
     pub no_color: bool,
+    /// Show the runtime's internal logs (`--verbose`). Off by default:
+    /// the terminal carries `of dev` status and the worker's own logs;
+    /// runtime internals only surface at error level.
+    pub verbose: bool,
 }
 
 /// Runtime binary resolved for this dev session.
@@ -148,8 +152,9 @@ pub async fn start(opts: DevOptions) -> Result<DevSession, LocalError> {
         .canonicalize()
         .map_err(|_| LocalError::Op("dev", "worker dir missing".into()))?;
     let runtime = resolve_workerd(&opts).await?;
+    let pack = ensure_runtime_pack(&opts).await?;
     let root = worker_dir.join(".vrt");
-    let local = ensure_root(&root, &opts, &runtime)?;
+    let local = ensure_root(&root, &opts, &runtime, pack.as_ref())?;
     let key = local.trusted_key()?;
 
     // First deploy — also validates the worker dir before children
@@ -192,14 +197,29 @@ pub async fn start(opts: DevOptions) -> Result<DevSession, LocalError> {
     let serve_opts = crate::serve::ServeOptions {
         mgmt_tcp: None,
         supervise: true,
-        vrt_host_bin: Some(resolve_bin("vrt-host", opts.vrt_host_bin.as_deref())?),
+        vrt_host_bin: Some(resolve_bin(
+            "vrt-host",
+            opts.vrt_host_bin.as_deref(),
+            pack.as_ref(),
+        )?),
         vrt_provider_bin: Some(resolve_bin(
             "vrt-provider",
             opts.vrt_provider_bin.as_deref(),
+            pack.as_ref(),
         )?),
-        vrt_sql_bin: Some(resolve_bin("vrt-sql", opts.vrt_sql_bin.as_deref())?),
+        vrt_sql_bin: Some(resolve_bin(
+            "vrt-sql",
+            opts.vrt_sql_bin.as_deref(),
+            pack.as_ref(),
+        )?),
         extra_args: Vec::new(),
         stop: Some(serve_stop),
+        // A user-set RUST_LOG wins; otherwise children stay quiet.
+        child_env: if opts.verbose || std::env::var_os("RUST_LOG").is_some() {
+            Vec::new()
+        } else {
+            vec![("RUST_LOG".to_string(), "error".to_string())]
+        },
     };
     let serve_root = root.clone();
     let mut serve_task =
@@ -522,11 +542,12 @@ fn ensure_root(
     root: &Path,
     opts: &DevOptions,
     runtime: &DevRuntime,
+    pack: Option<&crate::runtime_pack::Pack>,
 ) -> Result<crate::VrtLocal, LocalError> {
     let initialized =
         root.join("keys/trusted.json").is_file() && root.join("state/state.json").is_file();
     if !initialized {
-        let facade = resolve_facade(opts, runtime)?;
+        let facade = resolve_facade(opts, runtime, pack)?;
         crate::VrtLocal::init(
             root,
             &crate::InitParams {
@@ -536,7 +557,21 @@ fn ensure_root(
                 facade_dist_root: facade,
                 max_versions_per_worker: None,
             },
-        )?;
+        )
+        .map_err(|e| match e {
+            // The runtime talks over unix sockets under `.vrt/`, and
+            // AF_UNIX paths are short; `--root` (named by the generic
+            // message) is not an `of dev` flag.
+            LocalError::Op("socket path budget", m) => LocalError::Op(
+                "dev",
+                format!(
+                    "the project path is too long for the local runtime's sockets ({}). \
+                     Move the project to a shorter path (e.g. under ~/code) and re-run `of dev`.",
+                    m.split(" — ").next().unwrap_or(&m)
+                ),
+            ),
+            e => e,
+        })?;
         eprintln!(
             "dev: initialized {} — add `.vrt/` to .gitignore to keep dev state out of git",
             root.display()
@@ -546,15 +581,22 @@ fn ensure_root(
 }
 
 /// Facade dist for capnp renders: `--facade-dist`, `VRT_FACADE_DIST`,
-/// a `facade/` dir found by walking up from the vrt executable
-/// (repo `target/<profile>/vrt` → repo root), or the baked image
-/// copy. Required for real workerd; optional under the stub.
-fn resolve_facade(opts: &DevOptions, runtime: &DevRuntime) -> Result<Option<PathBuf>, LocalError> {
+/// the release runtime pack, a `facade/` dir found by walking up from
+/// the vrt executable (repo `target/<profile>/vrt` → repo root), or the
+/// baked image copy. Required for real workerd; optional under the stub.
+fn resolve_facade(
+    opts: &DevOptions,
+    runtime: &DevRuntime,
+    pack: Option<&crate::runtime_pack::Pack>,
+) -> Result<Option<PathBuf>, LocalError> {
     if let Some(d) = &opts.facade_dist {
         return check_facade_dir(d);
     }
     if let Ok(d) = std::env::var("VRT_FACADE_DIST") {
         return check_facade_dir(Path::new(&d));
+    }
+    if let Some(p) = pack {
+        return check_facade_dir(&p.facade());
     }
     let has_manifest = |d: &Path| d.join("manifest.json").is_file();
     if let Ok(exe) = std::env::current_exe() {
@@ -574,7 +616,10 @@ fn resolve_facade(opts: &DevOptions, runtime: &DevRuntime) -> Result<Option<Path
         WorkerdKind::Stub => Ok(None),
         WorkerdKind::Real => Err(LocalError::Op(
             "dev",
-            "facade dist not found — pass --facade-dist <dir> or set VRT_FACADE_DIST".into(),
+            "facade modules not found. A source build of `of` uses the repo's \
+             `facade/` directory (run it from a checkout), or pass --facade-dist <dir> \
+             / set VRT_FACADE_DIST. Release builds download them automatically."
+                .into(),
         )),
     }
 }
@@ -590,9 +635,34 @@ fn check_facade_dir(dir: &Path) -> Result<Option<PathBuf>, LocalError> {
     }
 }
 
-/// Child binary: explicit flag → `VRT_<NAME>_BIN` env → sibling of
-/// the `vrt` executable (repo `target/<profile>/`) → bare name (PATH).
-fn resolve_bin(name: &str, explicit: Option<&Path>) -> Result<PathBuf, LocalError> {
+/// Download (once) the runtime pack a release-built `of` ships with.
+/// `None` for source builds, or when every piece the pack provides was
+/// supplied explicitly.
+async fn ensure_runtime_pack(
+    opts: &DevOptions,
+) -> Result<Option<crate::runtime_pack::Pack>, LocalError> {
+    let Some(pin) = crate::runtime_pack::pinned() else {
+        return Ok(None);
+    };
+    let env_set = |k: &str| std::env::var_os(k).is_some_and(|v| !v.is_empty());
+    let all_overridden = (opts.vrt_host_bin.is_some() || env_set("VRT_VRT_HOST_BIN"))
+        && (opts.vrt_provider_bin.is_some() || env_set("VRT_VRT_PROVIDER_BIN"))
+        && (opts.vrt_sql_bin.is_some() || env_set("VRT_VRT_SQL_BIN"))
+        && (opts.facade_dist.is_some() || env_set("VRT_FACADE_DIST"));
+    if all_overridden {
+        return Ok(None);
+    }
+    crate::runtime_pack::ensure(&pin).await.map(Some)
+}
+
+/// Child binary: explicit flag → `VRT_<NAME>_BIN` env → the release
+/// runtime pack → sibling of the `of` executable (repo
+/// `target/<profile>/`) → PATH.
+fn resolve_bin(
+    name: &str,
+    explicit: Option<&Path>,
+    pack: Option<&crate::runtime_pack::Pack>,
+) -> Result<PathBuf, LocalError> {
     if let Some(p) = explicit {
         if p.is_file() {
             return Ok(p.to_path_buf());
@@ -608,16 +678,27 @@ fn resolve_bin(name: &str, explicit: Option<&Path>) -> Result<PathBuf, LocalErro
         if p.is_file() {
             return Ok(p);
         }
+        return Err(LocalError::Op(
+            "dev",
+            format!("{env_key}={} does not exist", p.display()),
+        ));
     }
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(dir) = exe.parent() {
-            let cand = dir.join(name);
-            if cand.is_file() {
-                return Ok(cand);
-            }
+    if let Some(p) = pack {
+        let cand = p.bin(name);
+        if cand.is_file() {
+            return Ok(cand);
         }
     }
-    Ok(PathBuf::from(name))
+    locate(name, &env_key).ok_or_else(|| {
+        LocalError::Op(
+            "dev",
+            format!(
+                "{name} not found. A source build of `of` expects it next to the `of` \
+                 binary — build it with `cargo build -p vrt-host -p vrt-provider -p vrt-sql` \
+                 — or pass --{name}-bin <path>. Release builds download it automatically."
+            ),
+        )
+    })
 }
 
 /// Resolve the workerd stand-in.
@@ -1041,7 +1122,10 @@ fn watch_signature(dir: &Path, dot_roots: &[String]) -> BTreeMap<String, (u128, 
                     .map(|p| p.to_string_lossy().replace('\\', "/"))
                     .unwrap_or_default();
                 let in_root = dot_roots.iter().any(|r| {
-                    rel == *r || rel.strip_prefix(r.as_str()).is_some_and(|x| x.starts_with('/'))
+                    rel == *r
+                        || rel
+                            .strip_prefix(r.as_str())
+                            .is_some_and(|x| x.starts_with('/'))
                 });
                 if !(meta.is_dir() && name != ".git" && in_root) {
                     continue;

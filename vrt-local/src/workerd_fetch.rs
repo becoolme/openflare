@@ -156,7 +156,9 @@ pub fn matches_pin(path: &Path, art: &PinnedArtifact) -> bool {
     path.is_file() && file_sha256(path).is_ok_and(|d| d == art.binary_sha256)
 }
 
-fn download_disabled() -> bool {
+/// `OF_WORKERD_DOWNLOAD=0` turns off every `of dev` download (workerd
+/// and the runtime pack) — air-gapped hosts, pre-seeded caches.
+pub(crate) fn download_disabled() -> bool {
     matches!(
         std::env::var("OF_WORKERD_DOWNLOAD").ok().as_deref(),
         Some("0") | Some("false") | Some("no") | Some("off")
@@ -206,7 +208,7 @@ pub async fn ensure_cached(art: &PinnedArtifact) -> Result<PathBuf, LocalError> 
     check_url(url)?;
 
     eprintln!(
-        "dev: fetching pinned workerd {} for {} (first run only) …",
+        "dev: first run — downloading workerd {} ({}); this happens once and is cached",
         art.version, art.platform
     );
     let t0 = Instant::now();
@@ -216,7 +218,10 @@ pub async fn ensure_cached(art: &PinnedArtifact) -> Result<PathBuf, LocalError> 
         if got != expected {
             return Err(LocalError::Op(
                 "workerd",
-                format!("downloaded archive sha256 {got} != workerd.lock {expected}"),
+                format!(
+                    "downloaded workerd archive failed verification (sha256 {got}, \
+                     expected {expected}); nothing was installed — re-run `of dev`"
+                ),
             ));
         }
     }
@@ -230,17 +235,17 @@ pub async fn ensure_cached(art: &PinnedArtifact) -> Result<PathBuf, LocalError> 
         return Err(LocalError::Op(
             "workerd",
             format!(
-                "downloaded workerd sha256 {got} != workerd.lock {}",
+                "downloaded workerd failed verification (sha256 {got}, expected {}); \
+                 nothing was installed — re-run `of dev`",
                 art.binary_sha256
             ),
         ));
     }
     install_atomic(&dest, &binary)?;
     eprintln!(
-        "dev: workerd {} verified and cached in {:.1}s → {}",
+        "dev: workerd {} ready ({:.1}s)",
         art.version,
-        t0.elapsed().as_secs_f64(),
-        dest.display()
+        t0.elapsed().as_secs_f64()
     );
     Ok(dest)
 }
@@ -265,28 +270,100 @@ async fn fetch(url: &str) -> Result<Vec<u8>, LocalError> {
         .user_agent(concat!("of/", env!("CARGO_PKG_VERSION")))
         .build()
         .map_err(|e| LocalError::Op("workerd", format!("http client: {e}")))?;
+    download(&client, url, "workerd", MAX_ARCHIVE_BYTES)
+        .await
+        .map_err(|e| LocalError::Op("workerd", e))
+}
+
+/// GET `url` into memory with a size cap. On an interactive stderr a
+/// single progress line (`label  12.3 / 48.0 MB  25%`) is redrawn in
+/// place and cleared when done, so first-run downloads never look hung.
+/// Errors say what failed and that nothing was installed.
+pub(crate) async fn download(
+    client: &reqwest::Client,
+    url: &str,
+    label: &str,
+    max_bytes: u64,
+) -> Result<Vec<u8>, String> {
+    let fail = |e: &dyn std::fmt::Display| {
+        format!(
+            "could not download {label} from {url}: {e}\n    \
+             check your network or proxy (HTTPS_PROXY is honoured) and re-run; nothing was installed"
+        )
+    };
     let mut resp = client
         .get(url)
         .send()
         .await
         .and_then(|r| r.error_for_status())
-        .map_err(|e| LocalError::Op("workerd", format!("download {url}: {e}")))?;
-    let mut out =
-        Vec::with_capacity(resp.content_length().unwrap_or(0).min(MAX_ARCHIVE_BYTES) as usize);
-    while let Some(chunk) = resp
-        .chunk()
-        .await
-        .map_err(|e| LocalError::Op("workerd", format!("download {url}: {e}")))?
-    {
-        if out.len() as u64 + chunk.len() as u64 > MAX_ARCHIVE_BYTES {
-            return Err(LocalError::Op(
-                "workerd",
-                "workerd download exceeds size cap".into(),
+        .map_err(|e| fail(&e))?;
+    let total = resp.content_length();
+    let mut out = Vec::with_capacity(total.unwrap_or(0).min(max_bytes) as usize);
+    let mut progress = Progress::new(label, total);
+    while let Some(chunk) = resp.chunk().await.map_err(|e| {
+        progress.clear();
+        fail(&e)
+    })? {
+        if out.len() as u64 + chunk.len() as u64 > max_bytes {
+            progress.clear();
+            return Err(format!(
+                "{label} download from {url} exceeds the {} MB size cap; nothing was installed",
+                max_bytes / 1_000_000
             ));
         }
         out.extend_from_slice(&chunk);
+        progress.update(out.len() as u64);
     }
+    progress.clear();
     Ok(out)
+}
+
+/// In-place stderr progress line; a no-op when stderr is not a TTY.
+struct Progress<'a> {
+    label: &'a str,
+    total: Option<u64>,
+    tty: bool,
+    drawn: bool,
+    last: Instant,
+}
+
+impl<'a> Progress<'a> {
+    fn new(label: &'a str, total: Option<u64>) -> Self {
+        Self {
+            label,
+            total,
+            tty: std::io::IsTerminal::is_terminal(&std::io::stderr()),
+            drawn: false,
+            last: Instant::now(),
+        }
+    }
+
+    fn update(&mut self, done: u64) {
+        if !self.tty || self.last.elapsed() < Duration::from_millis(120) {
+            return;
+        }
+        self.last = Instant::now();
+        let mb = |b: u64| b as f64 / 1_000_000.0;
+        let line = match self.total {
+            Some(t) if t > 0 => format!(
+                "    {}  {:.1} / {:.1} MB  {:>3}%",
+                self.label,
+                mb(done),
+                mb(t),
+                (done * 100 / t).min(100)
+            ),
+            _ => format!("    {}  {:.1} MB", self.label, mb(done)),
+        };
+        eprint!("\r\x1b[2K{line}");
+        self.drawn = true;
+    }
+
+    fn clear(&mut self) {
+        if self.drawn {
+            eprint!("\r\x1b[2K");
+            self.drawn = false;
+        }
+    }
 }
 
 fn gunzip_capped(gz: &[u8]) -> Result<Vec<u8>, LocalError> {

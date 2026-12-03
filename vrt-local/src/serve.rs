@@ -52,6 +52,9 @@ pub struct ServeOptions {
     /// A2: optional TCP management listener (`--mgmt-tcp-listen`).
     /// Off unless explicitly configured — see `MgmtTcpOptions`.
     pub mgmt_tcp: Option<MgmtTcpOptions>,
+    /// Extra environment for each supervised child (`of dev` quiets
+    /// their logs with `RUST_LOG`).
+    pub child_env: Vec<(String, String)>,
 }
 
 /// A2: the optional TCP management listener — for remote
@@ -81,6 +84,7 @@ impl Default for ServeOptions {
             extra_args: Vec::new(),
             stop: None,
             mgmt_tcp: None,
+            child_env: Vec::new(),
         }
     }
 }
@@ -259,7 +263,24 @@ fn relative_from_cwd(path: &Path) -> Result<PathBuf, std::io::Error> {
     Ok(path)
 }
 
+/// Ctrl+C, SIGTERM (`kill`, process managers) and SIGHUP (closed
+/// terminal) all return normally so the children are reaped instead of
+/// being orphaned holding the listen port.
 async fn shutdown_signal() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{signal, SignalKind};
+        let term = signal(SignalKind::terminate());
+        let hup = signal(SignalKind::hangup());
+        if let (Ok(mut term), Ok(mut hup)) = (term, hup) {
+            tokio::select! {
+                _ = tokio::signal::ctrl_c() => {}
+                _ = term.recv() => {}
+                _ = hup.recv() => {}
+            }
+            return;
+        }
+    }
     let _ = tokio::signal::ctrl_c().await;
 }
 
@@ -307,6 +328,7 @@ struct Child {
     bin: PathBuf,
     config: PathBuf,
     extra: Vec<String>,
+    env: Vec<(String, String)>,
     proc: tokio::process::Child,
     restarts: u32,
     window_start: Instant,
@@ -330,12 +352,13 @@ fn supervise_setup(root: &Path, opts: &ServeOptions) -> Result<Vec<Child>, Local
         if !config.is_file() {
             return Err(LocalError::Layout("child config missing"));
         }
-        let proc = spawn_child(&bin, &config, &opts.extra_args)?;
+        let proc = spawn_child(&bin, &config, &opts.extra_args, &opts.child_env)?;
         children.push(Child {
             name,
             bin,
             config,
             extra: opts.extra_args.clone(),
+            env: opts.child_env.clone(),
             proc,
             restarts: 0,
             window_start: Instant::now(),
@@ -349,12 +372,14 @@ fn spawn_child(
     bin: &Path,
     config: &Path,
     extra: &[String],
+    env: &[(String, String)],
 ) -> Result<tokio::process::Child, LocalError> {
     let mut cmd = tokio::process::Command::new(bin);
     cmd.arg("--config").arg(config);
     for a in extra {
         cmd.arg(a);
     }
+    cmd.envs(env.iter().map(|(k, v)| (k, v)));
     cmd.kill_on_drop(true);
     cmd.spawn().map_err(|_| LocalError::Layout("child spawn"))
 }
@@ -386,7 +411,7 @@ async fn supervise_watch(children: &mut [Child]) -> Result<(), LocalError> {
                     tracing::warn!(child = c.name, ?status, backoff = ?c.backoff, "child exited; restarting");
                     tokio::time::sleep(c.backoff).await;
                     c.backoff = (c.backoff * 2).min(MAX_BACKOFF);
-                    c.proc = spawn_child(&c.bin, &c.config, &c.extra)?;
+                    c.proc = spawn_child(&c.bin, &c.config, &c.extra, &c.env)?;
                 }
                 Ok(None) => {}
                 Err(_) => return Err(LocalError::Layout("child wait")),
@@ -406,7 +431,7 @@ async fn kill_children(children: &mut [Child]) {
     // `of dev` Ctrl+C never orphans a runtime.
     for c in children.iter_mut() {
         if let Some(pid) = c.proc.id() {
-// SAFETY: the pid comes from a Child this process spawned; SIGTERM has no further preconditions.
+            // SAFETY: the pid comes from a Child this process spawned; SIGTERM has no further preconditions.
             unsafe {
                 libc::kill(pid as i32, libc::SIGTERM);
             }

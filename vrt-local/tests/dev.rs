@@ -136,6 +136,7 @@ async fn dev_start_request_redeploy_cleanup() {
         stop: Some(stop_rx),
         print_logs: false,
         no_color: true,
+        verbose: true,
     })
     .await
     .unwrap_or_else(|e| {
@@ -264,6 +265,7 @@ async fn dev_no_watch_never_redeploys() {
         stop: Some(stop_rx),
         print_logs: false,
         no_color: true,
+        verbose: true,
     })
     .await
     .expect("dev start");
@@ -345,6 +347,7 @@ async fn dev_real_workerd_runs_new_code_after_redeploy() {
         stop: Some(stop_rx),
         print_logs: false,
         no_color: true,
+        verbose: true,
     })
     .await
     .unwrap_or_else(|e| {
