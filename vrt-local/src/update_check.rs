@@ -22,6 +22,9 @@ pub const REFRESH_BUDGET: Duration = Duration::from_millis(1500);
 const REPO: &str = "becoolme/openflare";
 const INSTALL_URL: &str =
     "https://raw.githubusercontent.com/becoolme/openflare/main/scripts/install-of.sh";
+/// Release binaries are well under this; anything bigger is not ours.
+const MAX_BINARY_BYTES: u64 = 512 * 1024 * 1024;
+const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct CacheEntry {
@@ -106,23 +109,38 @@ fn is_stale(entry: Option<&CacheEntry>, now: u64) -> bool {
     }
 }
 
-async fn fetch_latest(timeout: Duration) -> Option<String> {
-    let api = std::env::var("OF_RELEASES_API_URL")
+fn releases_api() -> String {
+    std::env::var("OF_RELEASES_API_URL")
         .ok()
         .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| format!("https://api.github.com/repos/{REPO}/releases?per_page=30"));
-    let client = reqwest::Client::builder().timeout(timeout).build().ok()?;
-    let resp = client
-        .get(api)
-        .header("User-Agent", "of-cli")
+        .unwrap_or_else(|| format!("https://api.github.com/repos/{REPO}/releases?per_page=30"))
+}
+
+fn http_client(timeout: Duration) -> Result<reqwest::Client, String> {
+    reqwest::Client::builder()
+        .timeout(timeout)
+        .user_agent("of-cli")
+        .build()
+        .map_err(|e| format!("http client: {e}"))
+}
+
+async fn latest_release(timeout: Duration) -> Result<String, String> {
+    let api = releases_api();
+    let releases: Vec<Release> = http_client(timeout)?
+        .get(&api)
         .header("Accept", "application/vnd.github+json")
         .send()
         .await
-        .ok()?
-        .error_for_status()
-        .ok()?;
-    let releases: Vec<Release> = resp.json().await.ok()?;
-    newest_of_tag(&releases)
+        .and_then(|r| r.error_for_status())
+        .map_err(|e| format!("list releases: {e}"))?
+        .json()
+        .await
+        .map_err(|e| format!("list releases: {e}"))?;
+    newest_of_tag(&releases).ok_or_else(|| format!("no of-v* release found at {api}"))
+}
+
+async fn fetch_latest(timeout: Duration) -> Option<String> {
+    latest_release(timeout).await.ok()
 }
 
 /// Whether this invocation should check at all. Long-running or
@@ -141,8 +159,10 @@ pub fn enabled(current_tag: Option<&str>, args: &[String]) -> bool {
         return false;
     }
     let cmd = args.first().map(String::as_str).unwrap_or("");
-    if matches!(cmd, "" | "--version" | "-V" | "version" | "serve" | "wfop")
-        || cmd.starts_with("__")
+    if matches!(
+        cmd,
+        "" | "--version" | "-V" | "version" | "serve" | "wfop" | "upgrade" | "update"
+    ) || cmd.starts_with("__")
     {
         return false;
     }
@@ -154,15 +174,8 @@ pub fn notice(current: &str, latest: &str) -> Option<String> {
     if parse_version(latest)? <= parse_version(current)? {
         return None;
     }
-    let prefix_env = std::env::current_exe()
-        .ok()
-        .and_then(|p| p.canonicalize().ok())
-        .and_then(|p| p.parent().map(Path::to_path_buf))
-        .filter(|d| d != Path::new("/usr/local/bin"))
-        .map(|d| format!("OF_PREFIX={} ", d.display()))
-        .unwrap_or_default();
     Some(format!(
-        "\nof: a new version is available: {current} → {latest}\n    upgrade: curl -fsSL {INSTALL_URL} | {prefix_env}sh\n    (silence with OF_NO_UPDATE_CHECK=1)\n"
+        "\nof: a new version is available: {current} → {latest}\n    run `of upgrade` to update (silence with OF_NO_UPDATE_CHECK=1)\n"
     ))
 }
 
@@ -232,6 +245,231 @@ pub async fn finish(p: Pending) {
     }
 }
 
+/// Release asset platform name for this host (matches release.yml and
+/// scripts/install-of.sh).
+pub fn release_platform() -> Option<&'static str> {
+    release_platform_for(std::env::consts::OS, std::env::consts::ARCH)
+}
+
+fn release_platform_for(os: &str, arch: &str) -> Option<&'static str> {
+    match (os, arch) {
+        ("linux", "x86_64") => Some("linux-x64"),
+        ("linux", "aarch64") => Some("linux-arm64"),
+        ("macos", "x86_64") => Some("macos-x64"),
+        ("macos", "aarch64") => Some("macos-arm64"),
+        _ => None,
+    }
+}
+
+async fn download(client: &reqwest::Client, url: &str) -> Result<Vec<u8>, String> {
+    let mut resp = client
+        .get(url)
+        .send()
+        .await
+        .and_then(|r| r.error_for_status())
+        .map_err(|e| format!("download {url}: {e}"))?;
+    let mut out = Vec::new();
+    while let Some(chunk) = resp
+        .chunk()
+        .await
+        .map_err(|e| format!("download {url}: {e}"))?
+    {
+        if out.len() as u64 + chunk.len() as u64 > MAX_BINARY_BYTES {
+            return Err(format!("download {url}: exceeds size cap"));
+        }
+        out.extend_from_slice(&chunk);
+    }
+    Ok(out)
+}
+
+/// First whitespace-separated field of a `.sha256` file, if it is a
+/// sha256 hex digest.
+fn parse_sha256_file(body: &str) -> Option<String> {
+    let h = body.split_whitespace().next()?.to_ascii_lowercase();
+    (h.len() == 64 && h.bytes().all(|b| b.is_ascii_hexdigit())).then_some(h)
+}
+
+/// What `of upgrade` should do given the current and requested versions.
+#[derive(Debug, PartialEq, Eq)]
+enum Plan {
+    UpToDate,
+    Install,
+}
+
+fn plan(current: &str, target: &str, explicit: bool, force: bool) -> Plan {
+    match (parse_version(current), parse_version(target)) {
+        _ if force => Plan::Install,
+        (Some(c), Some(t)) if t == c || (t < c && !explicit) => Plan::UpToDate,
+        _ => Plan::Install,
+    }
+}
+
+/// Whether the current user may create files in `dir`.
+fn dir_writable(dir: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        let Ok(c) = std::ffi::CString::new(dir.as_os_str().as_bytes()) else {
+            return false;
+        };
+        // SAFETY: `c` is a valid NUL-terminated path that outlives the call;
+        // access(2) only reads it.
+        unsafe { libc::access(c.as_ptr(), libc::W_OK) == 0 }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = dir;
+        true
+    }
+}
+
+const UPGRADE_USAGE: &str = "usage: of upgrade [of-vX.Y.Z] [--check] [--force]";
+
+/// `of upgrade [of-vX.Y.Z] [--check] [--force]` (alias `of update`):
+/// replace the running binary with a release, verified against its
+/// published sha256. `current_tag` is the stamped release tag (`None`
+/// for source builds).
+pub async fn upgrade(current_tag: Option<&str>, args: &[String]) -> Result<(), String> {
+    let check_only = args.iter().any(|a| a == "--check");
+    let force = args.iter().any(|a| a == "--force");
+    let mut positional = args.iter().filter(|a| !a.starts_with('-'));
+    let requested = positional.next();
+    if positional.next().is_some() || args.iter().any(|a| a == "-h" || a == "--help") {
+        return Err(UPGRADE_USAGE.into());
+    }
+    if let Some(bad) = args
+        .iter()
+        .find(|a| a.starts_with('-') && !matches!(a.as_str(), "--check" | "--force"))
+    {
+        return Err(format!("unknown flag {bad}\n{UPGRADE_USAGE}"));
+    }
+    let Some(current) = current_tag else {
+        return Err(format!(
+            "this `of` is a source build; rebuild it from source, or install a release with\n    curl -fsSL {INSTALL_URL} | sh"
+        ));
+    };
+    let target = match requested {
+        Some(t) => {
+            let t = if t.starts_with("of-") {
+                t.clone()
+            } else {
+                format!(
+                    "of-{}",
+                    if t.starts_with('v') {
+                        t.clone()
+                    } else {
+                        format!("v{t}")
+                    }
+                )
+            };
+            if parse_version(&t).is_none() {
+                return Err(format!("not a release tag: {t} (expected of-vX.Y.Z)"));
+            }
+            t
+        }
+        None => latest_release(Duration::from_secs(30)).await?,
+    };
+    if plan(current, &target, requested.is_some(), force) == Plan::UpToDate {
+        println!("of is up to date ({current})");
+        return Ok(());
+    }
+    if check_only {
+        println!("{current} → {target} available; run `of upgrade` to install it");
+        return Ok(());
+    }
+
+    let platform = release_platform().ok_or_else(|| {
+        format!(
+            "no release binaries for {}/{}",
+            std::env::consts::OS,
+            std::env::consts::ARCH
+        )
+    })?;
+    let exe = std::env::current_exe()
+        .and_then(|p| p.canonicalize())
+        .map_err(|e| format!("locate the running `of`: {e}"))?;
+    let dir = exe
+        .parent()
+        .ok_or_else(|| format!("bad executable path {}", exe.display()))?
+        .to_path_buf();
+
+    if !dir_writable(&dir) {
+        return Err(format!(
+            "{} is not writable; re-run with: sudo of upgrade",
+            dir.display()
+        ));
+    }
+
+    let base = std::env::var("OF_RELEASE_BASE")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| format!("https://github.com/{REPO}/releases/download/{target}"));
+    let asset = format!("of-{platform}");
+    eprintln!("of: downloading {target} ({platform})…");
+    let client = http_client(DOWNLOAD_TIMEOUT)?;
+    let sums = download(&client, &format!("{base}/{asset}.sha256")).await?;
+    let expected = parse_sha256_file(&String::from_utf8_lossy(&sums))
+        .ok_or_else(|| format!("{asset}.sha256 does not contain a sha256 digest"))?;
+    let bytes = download(&client, &format!("{base}/{asset}")).await?;
+    let actual = {
+        use sha2::Digest;
+        hex::encode(sha2::Sha256::digest(&bytes))
+    };
+    if actual != expected {
+        return Err(format!(
+            "checksum mismatch for {asset} (expected {expected}, got {actual}); nothing was changed"
+        ));
+    }
+
+    // Stage next to the binary so the final rename stays on one
+    // filesystem (atomic), then make sure it actually runs here.
+    let tmp = dir.join(format!(".of.upgrade.{}", std::process::id()));
+    let cleanup = |e: String| {
+        let _ = std::fs::remove_file(&tmp);
+        e
+    };
+    if let Err(e) = std::fs::write(&tmp, &bytes) {
+        let hint = if e.kind() == std::io::ErrorKind::PermissionDenied {
+            format!(
+                "\n    {} is not writable; re-run with: sudo of upgrade",
+                dir.display()
+            )
+        } else {
+            String::new()
+        };
+        return Err(format!("write {}: {e}{hint}", tmp.display()));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o755))
+            .map_err(|e| cleanup(format!("chmod {}: {e}", tmp.display())))?;
+    }
+    let out = std::process::Command::new(&tmp)
+        .arg("--version")
+        .env("OF_NO_UPDATE_CHECK", "1")
+        .output()
+        .map_err(|e| cleanup(format!("downloaded binary does not run on this host: {e}")))?;
+    let reported = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if !out.status.success() || reported != format!("of {target}") {
+        return Err(cleanup(format!(
+            "downloaded binary reports {reported:?}, expected \"of {target}\"; nothing was changed"
+        )));
+    }
+    std::fs::rename(&tmp, &exe).map_err(|e| cleanup(format!("replace {}: {e}", exe.display())))?;
+    if let Some(path) = cache_file() {
+        write_cache(
+            &path,
+            &CacheEntry {
+                checked_at: now_secs(),
+                latest: Some(target.clone()),
+            },
+        );
+    }
+    println!("upgraded {current} → {target} ({})", exe.display());
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -290,7 +528,7 @@ mod tests {
         assert!(notice("0.1.0", "garbage").is_none());
         let n = notice("of-v0.1.4", "of-v0.1.5").unwrap();
         assert!(n.contains("of-v0.1.4 → of-v0.1.5"));
-        assert!(n.contains("install-of.sh"));
+        assert!(n.contains("of upgrade"));
     }
 
     #[test]
@@ -318,5 +556,33 @@ mod tests {
         assert!(!enabled(Some("of-v0.1.4"), &a(&["--version"])));
         assert!(!enabled(Some("of-v0.1.4"), &a(&["serve"])));
         assert!(!enabled(Some("of-v0.1.4"), &a(&["kv", "list", "--json"])));
+    }
+
+    #[test]
+    fn upgrade_plan() {
+        assert_eq!(plan("of-v0.1.5", "of-v0.1.6", false, false), Plan::Install);
+        assert_eq!(plan("of-v0.1.6", "of-v0.1.6", false, false), Plan::UpToDate);
+        assert_eq!(plan("of-v0.1.6", "of-v0.1.6", true, true), Plan::Install);
+        // Never downgrade implicitly; an explicit older tag is honoured.
+        assert_eq!(plan("of-v0.2.0", "of-v0.1.9", false, false), Plan::UpToDate);
+        assert_eq!(plan("of-v0.2.0", "of-v0.1.9", true, false), Plan::Install);
+    }
+
+    #[test]
+    fn sha256_file_and_platforms() {
+        let h = "a".repeat(64);
+        assert_eq!(
+            parse_sha256_file(&format!("{h}  of-linux-x64\n")),
+            Some(h.clone())
+        );
+        assert_eq!(parse_sha256_file(&h.to_uppercase()), Some(h));
+        assert_eq!(parse_sha256_file("nope"), None);
+        assert_eq!(parse_sha256_file(""), None);
+        assert_eq!(
+            release_platform_for("macos", "aarch64"),
+            Some("macos-arm64")
+        );
+        assert_eq!(release_platform_for("linux", "x86_64"), Some("linux-x64"));
+        assert_eq!(release_platform_for("windows", "x86_64"), None);
     }
 }
