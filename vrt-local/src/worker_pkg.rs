@@ -1235,9 +1235,11 @@ pub fn gather_dir_for_env_preview_sandbox(
                 .filter(|p| p.starts_with(&worker_canonical))
         })
         .flatten();
+    let dot_roots = dot_roots(&meta);
     scan_dir(
         worker_dir,
         worker_dir,
+        &dot_roots,
         &mut |rel, path| {
             if let Some(root) = &assets_rel {
                 let canon = path
@@ -1344,6 +1346,8 @@ fn gather_bundled(
                 .compatibility_flags
                 .iter()
                 .any(|f| f == "nodejs_compat"),
+            compatibility_date: meta.compatibility_date.clone(),
+            compatibility_flags: meta.compatibility_flags.clone(),
             alias: BTreeMap::new(),
         },
     )?;
@@ -2406,12 +2410,52 @@ fn module_root(meta: &WorkerToml) -> Result<String, LocalError> {
 
 use crate::glob::glob_match;
 
+/// Dot-directories never scanned, even under a [`dot_roots`] subtree.
+const NEVER_SCANNED_DOT_DIRS: &[&str] = &[".git", ".vrt"];
+
+/// `.`-prefixed directory subtrees the module scan must enter because
+/// `main` explicitly lives inside one — framework build outputs
+/// (Nitro `cloudflare_module` → `.output/server/index.mjs`, OpenNext →
+/// `.open-next/worker.js`, which imports `./.build/…`). The root is
+/// the OUTERMOST dot component of `main`'s directory; inside it,
+/// nested dot-dirs are scanned too (dotfiles still are not). Every
+/// other dot path stays excluded. `[assets] dir` needs no entry:
+/// [`scan_assets_dir`] walks its own root directly.
+pub(crate) fn dot_roots(meta: &WorkerToml) -> Vec<String> {
+    let comps: Vec<&str> = meta.main_module.split('/').collect();
+    let dirs = &comps[..comps.len().saturating_sub(1)];
+    match dirs.iter().position(|c| c.starts_with('.')) {
+        Some(i)
+            if dirs[..=i]
+                .iter()
+                .all(|c| !c.is_empty() && *c != "." && *c != "..")
+                && !NEVER_SCANNED_DOT_DIRS.contains(&dirs[i]) =>
+        {
+            vec![dirs[..=i].join("/")]
+        }
+        _ => Vec::new(),
+    }
+}
+
+/// `rel` (a `/`-separated directory path) is a [`dot_roots`] root or
+/// lies inside one.
+fn under_dot_root(rel: &str, roots: &[String]) -> bool {
+    roots.iter().any(|r| {
+        rel == r
+            || rel
+                .strip_prefix(r.as_str())
+                .is_some_and(|rest| rest.starts_with('/'))
+    })
+}
+
 /// Recursive scan; skips `vrt.toml`, dotfiles, `node_modules`
-/// (reported via `skipped` so `--dry-run` can list them).
+/// (reported via `skipped` so `--dry-run` can list them). Dot-dirs
+/// are entered only at/under `dot_roots` (see [`dot_roots`]).
 /// Symlinks are rejected — a worker dir must be self-contained.
 fn scan_dir(
     root: &Path,
     dir: &Path,
+    dot_roots: &[String],
     emit: &mut dyn FnMut(&str, &Path) -> Result<(), LocalError>,
     skipped: &mut dyn FnMut(&str),
 ) -> Result<(), LocalError> {
@@ -2428,7 +2472,11 @@ fn scan_dir(
     entries.sort();
     for path in entries {
         let file_name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
-        if file_name.starts_with('.')
+        let dot_dir_allowed = file_name.starts_with('.')
+            && !NEVER_SCANNED_DOT_DIRS.contains(&file_name)
+            && under_dot_root(&rel_of(&path), dot_roots)
+            && path.is_dir();
+        if (file_name.starts_with('.') && !dot_dir_allowed)
             || file_name == "node_modules"
             || crate::project_cfg::is_config_basename(file_name)
         {
@@ -2440,7 +2488,7 @@ fn scan_dir(
             return Err(LocalError::Worker("symlink"));
         }
         if meta.is_dir() {
-            scan_dir(root, &path, emit, skipped)?;
+            scan_dir(root, &path, dot_roots, emit, skipped)?;
         } else if meta.is_file() {
             emit(&rel_of(&path), &path)?;
         }
@@ -2919,8 +2967,9 @@ pub fn gathered_from_upload(body: &DeployUpload) -> Result<Gathered, LocalError>
     use base64::Engine;
     let mut files = BTreeMap::new();
     let mut total: u64 = 0;
+    let dot_roots = dot_roots(&body.meta);
     for (rel, b64) in &body.modules {
-        if !valid_module_rel(rel) {
+        if !valid_module_rel(rel, &dot_roots) {
             return Err(LocalError::Worker("module path"));
         }
         // Reject absurd payloads before decode — b64 inflates ~4/3,
@@ -2961,9 +3010,10 @@ pub fn gathered_from_upload(body: &DeployUpload) -> Result<Gathered, LocalError>
 
 /// Upload-path shape check — mirrors `scan_dir`'s exclusions so a
 /// remote body cannot place bytes where a local scan never would:
-/// no `.`-prefixed components, no `node_modules`, no config
-/// basenames at the leaf, no traversal or separators.
-fn valid_module_rel(rel: &str) -> bool {
+/// no `.`-prefixed components (except directories at/under a
+/// [`dot_roots`] root), no `node_modules`, no config basenames at the
+/// leaf, no traversal or separators.
+fn valid_module_rel(rel: &str, dot_roots: &[String]) -> bool {
     if rel.is_empty() || rel.len() > 1024 || rel.contains('\\') || rel.contains('\0') {
         return false;
     }
@@ -2974,11 +3024,18 @@ fn valid_module_rel(rel: &str) -> bool {
     {
         return false;
     }
-    if comps
-        .iter()
-        .any(|c| c.starts_with('.') || *c == "node_modules")
-    {
-        return false;
+    let last = comps.len() - 1;
+    for (i, c) in comps.iter().enumerate() {
+        if *c == "node_modules" {
+            return false;
+        }
+        if c.starts_with('.')
+            && (i == last
+                || NEVER_SCANNED_DOT_DIRS.contains(c)
+                || !under_dot_root(&comps[..=i].join("/"), dot_roots))
+        {
+            return false;
+        }
     }
     if crate::project_cfg::is_config_basename(comps[comps.len() - 1]) {
         return false;
@@ -3938,5 +3995,114 @@ mod vectorize_tests {
             "[vectorize.VEC]\nindex_name = \"x\"\ndimensions = 1\nmetric = \"cosine\"\nbogus = 1\n"
         )
         .is_err());
+    }
+}
+
+#[cfg(test)]
+mod dot_dir_scan_tests {
+    use super::*;
+
+    fn meta_with_main(main: &str) -> WorkerToml {
+        toml::from_str(&format!("name = \"w\"\nmainModule = \"{main}\"\ncompatibilityDate = \"d\"\n")).unwrap()
+    }
+
+    #[test]
+    fn dot_roots_is_outermost_dot_dir_of_main() {
+        let roots = |m: &str| dot_roots(&meta_with_main(m));
+        assert_eq!(roots(".output/server/index.mjs"), vec![".output"]);
+        assert_eq!(roots(".open-next/worker.js"), vec![".open-next"]);
+        assert_eq!(roots("app/.gen/.x/main.js"), vec!["app/.gen"]);
+        assert!(roots("src/index.ts").is_empty());
+        assert!(roots("index.ts").is_empty());
+        // A dot-prefixed entry FILE opens no directory.
+        assert!(roots(".main.js").is_empty());
+        // Never-scanned dirs stay closed even when named explicitly.
+        assert!(roots(".git/x.js").is_empty());
+        assert!(roots(".vrt/x.js").is_empty());
+    }
+
+    #[test]
+    fn upload_paths_allow_dot_dirs_only_under_main_root() {
+        let roots = vec![".open-next".to_string()];
+        assert!(valid_module_rel(".open-next/worker.js", &roots));
+        assert!(valid_module_rel(".open-next/.build/durable-objects/queue.js", &roots));
+        assert!(!valid_module_rel(".open-next/.env", &roots));
+        assert!(!valid_module_rel(".open-next/.git/config.js", &roots));
+        assert!(!valid_module_rel(".open-next/node_modules/x.js", &roots));
+        assert!(!valid_module_rel(".next/server.js", &roots));
+        assert!(!valid_module_rel(".open-nextx/a.js", &roots));
+        assert!(!valid_module_rel(".open-next/worker.js", &[]));
+        assert!(valid_module_rel("src/index.js", &[]));
+    }
+
+    /// Nitro `cloudflare_module` layout, straight from `.output/`
+    /// (no copy-to-`out/` workaround): main and its chunks are
+    /// scanned, `[assets]` under the same dot-dir is packed as assets
+    /// (not modules), and unrelated dot paths stay excluded.
+    #[test]
+    fn gather_scans_main_dot_dir_subtree() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path();
+        for d in [
+            ".output/server/chunks/.nested",
+            ".output/public/_nuxt",
+            ".nuxt",
+            ".git",
+            "node_modules/x",
+        ] {
+            std::fs::create_dir_all(p.join(d)).unwrap();
+        }
+        std::fs::write(
+            p.join(".output/server/index.mjs"),
+            "import './chunks/a.mjs'; export default {}",
+        )
+        .unwrap();
+        std::fs::write(p.join(".output/server/chunks/a.mjs"), "export {}").unwrap();
+        std::fs::write(p.join(".output/server/chunks/.nested/b.mjs"), "export {}").unwrap();
+        std::fs::write(p.join(".output/server/.DS_Store"), "x").unwrap();
+        std::fs::write(p.join(".output/public/_nuxt/app.js"), "1").unwrap();
+        std::fs::write(p.join(".output/public/index.html"), "<p>").unwrap();
+        std::fs::write(p.join(".nuxt/types.mjs"), "export {}").unwrap();
+        std::fs::write(p.join(".git/HEAD"), "ref").unwrap();
+        std::fs::write(p.join("node_modules/x/i.js"), "1").unwrap();
+        std::fs::write(
+            p.join("wrangler.jsonc"),
+            r#"{
+  "name": "nuxt",
+  "main": ".output/server/index.mjs",
+  "compatibility_date": "2025-09-01",
+  "no_bundle": true,
+  "assets": { "directory": ".output/public", "binding": "ASSETS" }
+}"#,
+        )
+        .unwrap();
+        let g = gather_dir(p).unwrap();
+        let names: Vec<&str> = g.files.keys().map(String::as_str).collect();
+        assert!(names.contains(&".output/server/index.mjs"), "{names:?}");
+        assert!(names.contains(&".output/server/chunks/a.mjs"), "{names:?}");
+        assert!(names.contains(&".output/server/chunks/.nested/b.mjs"), "{names:?}");
+        assert!(
+            names
+                .iter()
+                .all(|n| !n.starts_with(".output/public") && !n.ends_with(".DS_Store")),
+            "{names:?}"
+        );
+        assert!(
+            names
+                .iter()
+                .all(|n| !n.starts_with(".nuxt") && !n.starts_with(".git") && !n.starts_with("node_modules")),
+            "{names:?}"
+        );
+        let assets = g.pending_assets.expect("assets packed");
+        let manifest: serde_json::Value = serde_json::from_slice(&assets.manifest_bytes).unwrap();
+        let text = manifest.to_string();
+        assert!(text.contains("/_nuxt/app.js"), "{text}");
+        assert!(text.contains("/index.html"), "{text}");
+        // The packed worker round-trips through the remote-deploy
+        // upload check (`of deploy` against a remote plane).
+        let roots = dot_roots(&g.meta);
+        for rel in g.files.keys() {
+            assert!(valid_module_rel(rel, &roots), "{rel}");
+        }
     }
 }
