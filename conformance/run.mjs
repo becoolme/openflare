@@ -19,6 +19,7 @@ import https from "node:https";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import { validateDev } from "./real-projects-dev.mjs";
 
 export const SCHEMA_VERSION = 1;
 
@@ -836,7 +837,7 @@ export function validateProjects(raw) {
     const at = `projects[${i}]`;
     if (!isRecord(p)) return err(errors, at, "must be an object");
     for (const k of Object.keys(p))
-      if (!["name", "repo", "commit", "path", "bindings", "expect", "notes"].includes(k))
+      if (!["name", "repo", "commit", "path", "bindings", "expect", "notes", "dev"].includes(k))
         err(errors, `${at}.${k}`, "unknown field");
     if (typeof p.name !== "string" || !p.name) err(errors, `${at}.name`, "required");
     else if (seen.has(p.name)) err(errors, `${at}.name`, `duplicate "${p.name}"`);
@@ -853,6 +854,7 @@ export function validateProjects(raw) {
       err(errors, `${at}.expect`, `must be one of ${EXPECT_STATES.join("|")}`);
     if (p.notes !== null && p.notes !== undefined && typeof p.notes !== "string")
       err(errors, `${at}.notes`, "must be a string or null");
+    for (const e of validateDev(p.dev, `${at}.dev`)) errors.push(e);
   });
   return { ok: errors.length === 0, errors, projects: raw.projects };
 }

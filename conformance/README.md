@@ -338,10 +338,44 @@ stack), not that it passed.
 
 ## real-projects.json
 
-Pinned public Workers projects for manual regression. The runner does
-not fetch them automatically; to run one: clone at the listed commit,
-drop it onto a stack (`of deploy` in the compose `vrt` container —
-see `deploy/standalone/README.md`), and compare behavior against the
-recorded `expect` (`works|partial|fails|unknown`). Update the entry's
-`expect`/`notes` when verified. `node conformance/run.mjs --list`
-prints the manifest.
+Pinned public Workers projects (Cloudflare templates and community
+apps) used as a real-world regression set. `expect` records the known
+state (`works|partial|fails|unknown`); update it, and `notes`, when a
+run changes the picture. `node conformance/run.mjs --list` prints the
+manifest.
+
+### `of dev` smoke run
+
+`real-projects-dev.mjs` clones every project at its pinned commit,
+installs it, runs its build, starts `of dev` on it and probes its
+routes:
+
+```sh
+cargo build --release -p vrt-local --bin of
+node conformance/real-projects-dev.mjs                 # all projects
+node conformance/real-projects-dev.mjs --only serverless-dns,ccbikai-sink
+```
+
+Checkouts, installs and per-project logs (`setup.log`, `dev.log`) are
+cached under `~/.cache/openflare/real-projects` (`--cache`,
+`$OF_REAL_CACHE`); `--skip-install` reuses them. `--of-arg` passes
+extra flags to `of dev` (for example `--allow-unpinned-workerd`).
+Needs node, git and whatever package manager a project's lockfile
+names (npm, pnpm, yarn, bun).
+
+Each project ends as PASS, FAIL, XFAIL (failed, `expect: "fails"`)
+or XPASS (passed despite `expect: "fails"`). The exit code is 1 when
+any project FAILs, so a project that is not supposed to work yet must
+say `expect: "fails"` with the reason in `notes`.
+
+The optional `dev` block on an entry tunes the run:
+
+| field | default | meaning |
+|---|---|---|
+| `install` | from the lockfile (`npm ci`, `pnpm install --frozen-lockfile`, …) | install command run in the project dir; `false` skips it |
+| `build` | none | command run after install, for example `npm run build` or a wrangler `build.command`, which `of` does not run itself |
+| `dir` | `.` | directory, relative to `path`, that `of dev` runs in |
+| `checks` | `[{"path": "/", "status": "<500"}]` | requests made once the worker serves; `status` is a number, `"2xx"`, `"<500"` or an array of those, `bodyIncludes` an optional substring |
+| `env` | none | extra environment for install, build and `of dev` |
+| `ofArgs` | `[]` | extra `of dev` arguments, e.g. `["--env", "prod"]` for configs with named environments |
+| `readyTimeoutS` | 180 | how long to wait for `of dev` to start serving |
