@@ -2003,7 +2003,7 @@ pub fn normalize_wrangler_config(cfg: &Value, file: &str) -> Result<Value, Proje
                     // Same charset derive_stream_id enforces
                     // ([A-Za-z0-9_-]{1,256}) — reject at normalize so
                     // the pack path never sees an underivable name
-                    // (identical rule on the OpenFlare wranglerSource arm).
+                    // (identical rule on the hosted control plane's wranglerSource arm).
                     if stream.is_empty()
                         || stream.len() > 256
                         || !stream

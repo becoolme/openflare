@@ -1,5 +1,5 @@
 //! `wrangler secret bulk` input parsing, ported from the upstream reference
-//! CLI (`openflare cli/src/secretsBulk.ts`) with wrangler's `null`-means-delete
+//! CLI with wrangler's `null`-means-delete
 //! JSON extension. Everything is parsed and validated BEFORE the first write:
 //! one bad entry aborts the whole import with zero writes. Secret values are
 //! never embedded in error messages.

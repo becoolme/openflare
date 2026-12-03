@@ -19,7 +19,7 @@ use vrt_local::{InitParams, LocalError, VrtLocal};
 const DEV_ALLOW_SAME_DEVICE_DURABILITY: &str = "--dev-allow-same-device-durability";
 
 const USAGE: &str = "\
-of — Vibeploy Workers runtime CLI (standalone roots and remote control planes)
+of — OpenFlare CLI (standalone roots and remote control planes)
 
 USAGE:
   of queues consumer http add|remove <name|id> [--max-retries <n>] [--dead-letter-queue <name>] [--profile <name>]
