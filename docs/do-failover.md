@@ -191,11 +191,54 @@ comes back first, nothing is lost.
      `max_excluded` by one per extra replica.
    - Same shape as D1 stage 3 (`docs/d1-failover.md`).
 4. **Faster takeover (optional).**
-   - Liveness watchdog in `vrt-host`: stop renewing when the supervisor loop or
-     the workerd event loop stalls past a bound, so a wedged Pod gives up its
-     leases instead of holding them while not serving.
-   - Warm standby per class, opt-in: the next rendezvous Pod tails the WAL
-     segments continuously, so takeover replays only the last tail.
+   - **(a) Liveness watchdog in `vrt-host`. Done, default OFF.**
+     - Config: `supervisor.doLivenessMaxStallMs` (absent = off; otherwise
+       `>= 3 * monitorIntervalMs` and `<= 600000`, else startup is refused).
+       Maps to `SupervisorParams::do_liveness` (`DoLiveness { max_stall }`).
+     - Two signals, either one withholds renewal of the ACTIVE generation's
+       placement leases: (1) workerd: no successful private-socket probe for
+       `max_stall`. The probe runs off the actor on the monitor cadence, against
+       the runaway heartbeat endpoint when it is rendered (`limits.runaway`),
+       else the waitUntil endpoint. A generation's clock starts at its first
+       observation, so a new generation is never born stalled. (2) Actor loop:
+       the lease service ran more than `max_stall` after the wake it had armed.
+     - Withholding is a synthetic transient renew failure, not a release. It
+       goes through the existing renew-failure path: `Fenced`/`Precondition`
+       handling is untouched, the writer survives until `kill_due`, a re-check
+       is armed, and past `kill_due` the writer is killed. A proof arriving
+       before `kill_due` resumes renewal. The lease is never fenced early, so
+       no other Pod acquires before `expires + margin` (the invariant holds).
+     - Metric: `vrt_host_do_liveness_withheld_total{tenant,signal}`.
+     - Limits (be honest): the actor-loop signal is weak by construction,
+       since renewals run on the same actor, so it only catches a loop that
+       recovers late. The workerd signal depends on the probe endpoint
+       answering on a healthy workerd; the waitUntil-endpoint fallback is not
+       verified against a real workerd here, so choose `max_stall` generously
+       and enable per host after checking the metric stays at zero. Draining
+       generations are not withheld. Pick `max_stall` below
+       `lease TTL - renew margin - kill margin`, or the writer is killed by
+       the normal kill path before the watchdog can matter.
+   - **(b) Warm standby per class. Design only, NOT implemented (no code,
+     default behavior unchanged).** The next rendezvous Pod would tail the WAL
+     segments continuously so takeover replays only the last tail. It was not
+     built because it cannot be done safely in this step:
+     - The standby must hold NO lease and never write. It reads the committed
+       snapshot and WAL segments of a class it does not own, into a separate
+       `warm/<uniqueKey>` dir (never the live dir, so a marker-less or
+       stale-epoch dir cannot be confused with the live one).
+     - Which Pod is "next" must come from the same rendezvous order the
+       controller uses (`assign.rs`) with the current live set, and must
+       follow stage 2/3 exclusions. This needs a controller-to-pod hint that
+       does not exist today (the pull channel carries no such op).
+     - Promotion must still go through `acquire` (`N+1`) and re-validate the
+       warm dir against the committed snapshot epoch and the WAL chain head
+       (a broken or ahead-of-store chain discards the warm dir and does a
+       normal restore). The warm dir is only ever a cache.
+     - Needs bounded cost controls (per-class cap, byte budget, poll interval)
+       and a metric for lag, default off per cell.
+     - Prerequisite groundwork to do first: a read-only WAL tail primitive in
+       `do_wal.rs` (list segments after a given sequence, verify chain) with
+       tests; then the warm dir lifecycle; then the controller hint.
 5. **Cross-cell failover (later).** The control plane moves the tenant's cell
    assignment; the target cell takes over through the same lease. Manual first.
 
@@ -246,3 +289,9 @@ right default. A zero-RPO mode, if added, should be opt-in per class.
   (stage 3, `pod_auto::tests::max_excluded_caps_exclusions_including_operator_ones`).
 - Failure threshold, streak reset, recovery threshold, operator exclusions left
   alone, last live Pod kept (stage 3, `pod_auto::tests`).
+- Liveness watchdog (stage 4a, `supervisor::tests::do_liveness_*`): off by
+  default renews as before; healthy renews; workerd stall withholds renewal
+  and the writer survives before `kill_due`; recovery resumes renewal; a failed
+  probe is never proof; a stall inside the kill margin kills the writer; actor
+  lateness withholds renewal; proofs are per generation. Config bounds:
+  `config::tests::do_liveness_config_default_off_and_bounded`.

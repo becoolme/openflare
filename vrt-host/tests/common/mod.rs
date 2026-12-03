@@ -204,6 +204,7 @@ pub fn test_params() -> SupervisorParams {
         prewarm_ttl: Duration::from_secs(10),
         do_pipeline: vrt_host::do_switch_pipeline::PipeCfg::default(),
         scale_to_zero: None,
+        do_liveness: None,
     }
 }
 
