@@ -230,17 +230,28 @@ start, redeploys on file changes, streams worker logs to the terminal,
 and binds a loopback ingress where any `Host` routes to your worker:
 
 ```sh
-of dev examples/standalone-hello        # real workerd on PATH / VRT_WORKERD / --workerd
+of dev examples/standalone-hello        # real workerd, downloaded on first run
 of dev examples/standalone-hello --stub # vrt-stub-workerd, no binary needed
 curl http://127.0.0.1:8787/              # dev catch-all routes any Host
 ```
+
+A released `of` needs no source checkout and no Rust toolchain. On first
+run it downloads, verifies (sha256) and caches the pinned `workerd` and
+the local runtime pack for its own release (`of-runtime-<platform>.tar.gz`:
+vrt-host, vrt-provider, vrt-sql and the facade bundle). Later runs work
+offline. `of doctor` shows what is cached; `OF_WORKERD_DOWNLOAD=0`
+turns downloads off (then supply binaries via `--workerd`, `VRT_WORKERD`,
+`VRT_<NAME>_BIN` or `PATH`). Builds from source use the sibling binaries
+from the same `cargo build`.
 
 A real `workerd` is verified against `deploy/docker/workerd.lock`;
 platforms without a pinned digest need the explicit
 `--allow-unpinned-workerd` opt-out. `.dev.vars` in the project dir is
 picked up as secrets/vars (`.dev.vars.<env>` with `--env <env>`, as in
 wrangler). `--no-watch`, `--no-logs`, `--no-color`,
-`--listen <addr>` are supported; Ctrl+C shuts every child down.
+`--listen <addr>` are supported. Child-process logs stay quiet unless
+something goes wrong; `--verbose` shows them. Ctrl+C (or SIGTERM/SIGHUP)
+shuts every child down. `of <command> --help` prints one command's usage.
 
 `of deploy --url <http://host:port> --token-file <path> <worker_dir>`
 deploys a local project to a remote management endpoint without

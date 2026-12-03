@@ -74,6 +74,7 @@ pub use state::VersionStatus;
 pub mod templates;
 mod wf_scan;
 pub mod worker_pkg;
+pub mod runtime_pack;
 pub mod update_check;
 pub mod workerd_fetch;
 

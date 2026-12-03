@@ -262,24 +262,8 @@ fn release_platform_for(os: &str, arch: &str) -> Option<&'static str> {
 }
 
 async fn download(client: &reqwest::Client, url: &str) -> Result<Vec<u8>, String> {
-    let mut resp = client
-        .get(url)
-        .send()
-        .await
-        .and_then(|r| r.error_for_status())
-        .map_err(|e| format!("download {url}: {e}"))?;
-    let mut out = Vec::new();
-    while let Some(chunk) = resp
-        .chunk()
-        .await
-        .map_err(|e| format!("download {url}: {e}"))?
-    {
-        if out.len() as u64 + chunk.len() as u64 > MAX_BINARY_BYTES {
-            return Err(format!("download {url}: exceeds size cap"));
-        }
-        out.extend_from_slice(&chunk);
-    }
-    Ok(out)
+    let label = url.rsplit('/').next().unwrap_or("of");
+    crate::workerd_fetch::download(client, url, label, MAX_BINARY_BYTES).await
 }
 
 /// First whitespace-separated field of a `.sha256` file, if it is a

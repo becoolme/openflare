@@ -110,6 +110,7 @@ pub fn run(root: &Path, project_dir: &Path) -> Report {
 pub fn run_with_env(root: &Path, project_dir: &Path, env_name: Option<&str>) -> Report {
     let checks = vec![
         check_workerd(),
+        check_runtime_pack(),
         check_root(root),
         check_keys(root),
         check_disk(root),
@@ -134,6 +135,32 @@ pub fn run_with_env(root: &Path, project_dir: &Path, env_name: Option<&str>) -> 
 /// Mirrors `of dev`: an explicit `VRT_WORKERD` must match the pin; with
 /// none set, a pinned platform is fine whether the binary is already on
 /// PATH, already cached, or will be fetched on the first `of dev`.
+/// Release builds: is the `of dev` runtime pack cached yet? Source
+/// builds have no pack and are covered by the facade check.
+fn check_runtime_pack() -> Check {
+    use crate::runtime_pack as rp;
+    let id = "runtime";
+    let Some(pin) = rp::pinned() else {
+        return Check::ok(
+            id,
+            "source build — uses sibling vrt-* binaries and repo facade/",
+        );
+    };
+    match (rp::cached(&pin), rp::cache_dir(&pin)) {
+        (Some(p), _) => Check::ok(id, format!("{} (cached for {})", p.dir.display(), pin.tag)),
+        (None, Some(d)) => Check::ok(
+            id,
+            format!(
+                "{} runtime ({}) will be downloaded on first `of dev` → {}",
+                pin.tag,
+                pin.platform,
+                d.display()
+            ),
+        ),
+        (None, None) => Check::action(id, "no cache directory (HOME unset)", "set OF_CACHE_DIR"),
+    }
+}
+
 fn check_workerd() -> Check {
     use crate::dev::PinStatus;
     use crate::workerd_fetch as wf;
@@ -285,9 +312,9 @@ fn check_disk(root: &Path) -> Check {
             .unwrap_or_else(|| PathBuf::from("."))
     };
     let path = std::ffi::CString::new(target.as_os_str().as_encoded_bytes()).unwrap_or_default();
-// SAFETY: statvfs is plain old data; an all-zero value is a valid initializer.
+    // SAFETY: statvfs is plain old data; an all-zero value is a valid initializer.
     let mut stat: libc::statvfs = unsafe { std::mem::zeroed() };
-// SAFETY: path is a valid NUL-terminated CString and the out-pointer is a live, correctly sized statvfs.
+    // SAFETY: path is a valid NUL-terminated CString and the out-pointer is a live, correctly sized statvfs.
     let rc = unsafe { libc::statvfs(path.as_ptr(), &mut stat) };
     if rc != 0 {
         return Check::fail(id, "statvfs failed", "check the root filesystem");

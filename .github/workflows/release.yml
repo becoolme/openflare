@@ -1,6 +1,7 @@
 name: Release of CLI
 
-# `of-v*` tag push builds and publishes the `of` binary for
+# `of-v*` tag push builds and publishes the `of` binary (plus the
+# `of-runtime-*` pack `of dev` downloads on first use) for
 # linux-x64/arm64 + macOS x64/arm64. Manual dispatch with `release_tag`
 # does the same on an arbitrary commit.
 on:
@@ -22,21 +23,53 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          # Native runners per arch — no cross toolchain. macOS x64
-          # cross-compiles on the arm64 runner (same SDK; extra cargo
-          # target only).
+          # Native runners per arch — no cross toolchain, except macOS
+          # x64, which cross-compiles on an arm64 runner (same SDK; extra
+          # cargo target only). One job per platform: the runtime pack
+          # builds the heavy vrt-* binaries, and two full target trees on
+          # one runner would crowd its disk.
           - { os: ubuntu-22.04, target: x86_64-unknown-linux-gnu, name: linux-x64 }
           - { os: ubuntu-24.04-arm, target: aarch64-unknown-linux-gnu, name: linux-arm64 }
-          - { os: macos-latest, target: aarch64-apple-darwin, name: macos-arm64, extra_target: x86_64-apple-darwin, extra_name: macos-x64 }
+          - { os: macos-latest, target: aarch64-apple-darwin, name: macos-arm64 }
+          - { os: macos-latest, target: x86_64-apple-darwin, name: macos-x64 }
     runs-on: ${{ matrix.os }}
     env:
       OF_RELEASE_TAG: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || inputs.release_tag }}
+      # BSD tar on macOS would otherwise add AppleDouble `._*` entries.
+      COPYFILE_DISABLE: "1"
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
         with:
-          targets: ${{ matrix.target }}${{ matrix.extra_target && format(', {0}', matrix.extra_target) || '' }}
+          targets: ${{ matrix.target }}
       - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}
+
+      # `of dev` needs vrt-host / vrt-provider / vrt-sql and the facade
+      # modules next to workerd. They ship as one per-platform
+      # `of-runtime-<platform>.tar.gz`; its sha256 is baked into `of`
+      # (OF_RUNTIME_SHA256), which downloads and verifies the pack on the
+      # first `of dev` — users install a single binary and nothing else.
+      - name: Build runtime pack
+        run: |
+          cargo build --release --locked --target ${{ matrix.target }} \
+            -p vrt-host --bin vrt-host \
+            -p vrt-provider --bin vrt-provider \
+            -p vrt-sql --bin vrt-sql
+          stage="$RUNNER_TEMP/of-runtime"
+          rm -rf "$stage"
+          mkdir -p "$stage/bin" "$stage/facade" dist
+          for b in vrt-host vrt-provider vrt-sql; do
+            cp "target/${{ matrix.target }}/release/$b" "$stage/bin/"
+          done
+          # Same facade layout as the vrt-local image (/usr/share/vrt/facade).
+          cp facade/manifest.json "$stage/facade/"
+          cp -R facade/dist facade/kitesurf-public "$stage/facade/"
+          tar -C "$stage" -czf "dist/of-runtime-${{ matrix.name }}.tar.gz" bin facade
+          sha=$(shasum -a 256 "dist/of-runtime-${{ matrix.name }}.tar.gz" | cut -d' ' -f1)
+          echo "OF_RUNTIME_SHA256=$sha" >> "$GITHUB_ENV"
+          ls -la dist
 
       # of-bundler is a separate cargo workspace — rolldown's dep tree
       # enables serde_json preserve_order/arbitrary_precision, and
@@ -46,17 +79,11 @@ jobs:
       # single `of` download stays self-contained.
       - name: Build of
         run: |
+          test -n "$OF_RUNTIME_SHA256"
           cargo build --release --locked --manifest-path of-bundler/Cargo.toml --target ${{ matrix.target }}
-          mkdir -p dist
           OF_EMBED_BUNDLER="$PWD/of-bundler/target/${{ matrix.target }}/release/of-bundler" \
             cargo build --release --locked -p vrt-local --bin of --target ${{ matrix.target }}
           cp "target/${{ matrix.target }}/release/of" "dist/of-${{ matrix.name }}"
-          if [ -n "${{ matrix.extra_target || '' }}" ]; then
-            cargo build --release --locked --manifest-path of-bundler/Cargo.toml --target ${{ matrix.extra_target }}
-            OF_EMBED_BUNDLER="$PWD/of-bundler/target/${{ matrix.extra_target }}/release/of-bundler" \
-              cargo build --release --locked -p vrt-local --bin of --target ${{ matrix.extra_target }}
-            cp "target/${{ matrix.extra_target }}/release/of" "dist/of-${{ matrix.extra_name }}"
-          fi
 
       - name: Checksums
         run: |
@@ -117,4 +144,4 @@ jobs:
           fi
           gh release create "$tag" dist/* \
             --title "$tag" \
-            --notes "of CLI build from ${GITHUB_SHA}. Per-binary sha256 in manifest.json."
+            --notes "of CLI build from ${GITHUB_SHA}. Install: curl -fsSL https://raw.githubusercontent.com/becoolme/openflare/main/scripts/install-of.sh | sh (or \`of upgrade\`). of-runtime-* packs are fetched automatically by \`of dev\`. Per-file sha256 in manifest.json."

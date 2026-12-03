@@ -33,7 +33,7 @@ USAGE:
            [--dev-allow-same-device-durability]
   of serve --root <dir> [--supervise] [--vrt-host-bin <p>] [--vrt-provider-bin <p>]
            [--vrt-sql-bin <p>] [--mgmt-tcp-listen <addr> --mgmt-tcp-token-file <p>]
-  of dev [<worker_dir>] [--env <name>] [--listen <addr>] [--no-watch] [--no-color] [--no-logs]
+  of dev [<worker_dir>] [--env <name>] [--listen <addr>] [--no-watch] [--no-color] [--no-logs] [--verbose]
            [--workerd <p>] [--stub] [--allow-unpinned-workerd]
            [--vrt-host-bin <p>] [--vrt-provider-bin <p>] [--vrt-sql-bin <p>]
            [--facade-dist <dir>]
@@ -138,13 +138,18 @@ async fn main() -> ExitCode {
     // T37b-r: without a subscriber every tracing::info!/error! in
     // serve's dispatch/renewal/supervision loops is silently dropped
     // (e2e saw "vrt" emit zero log lines while the dispatcher failed).
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    // `of dev` keeps the terminal for its own status and the worker's
+    // logs; the control plane's info chatter needs `--verbose`.
+    let quiet_dev = args.first().is_some_and(|c| c == "dev")
+        && !args.iter().any(|a| a == "--verbose" || a == "-v");
     tracing_subscriber::fmt()
         .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
+            tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| {
+                tracing_subscriber::EnvFilter::new(if quiet_dev { "warn" } else { "info" })
+            }),
         )
         .init();
-    let args: Vec<String> = std::env::args().skip(1).collect();
     let update = vrt_local::update_check::start(option_env!("OF_RELEASE_TAG"), &args);
     let code = match run(args).await {
         Ok(()) => ExitCode::SUCCESS,
@@ -5764,6 +5769,7 @@ async fn cmd_serve(args: &[String]) -> Result<(), String> {
         vrt_sql_bin: arg(args, "--vrt-sql-bin").map(PathBuf::from),
         extra_args: Vec::new(),
         stop: None,
+        child_env: Vec::new(),
     };
     vrt_local::serve::run(&root, &opts)
         .await
@@ -5793,10 +5799,15 @@ async fn cmd_dev(args: &[String]) -> Result<(), String> {
         stop: None,
         print_logs: !args.iter().any(|a| a == "--no-logs"),
         no_color: args.iter().any(|a| a == "--no-color"),
+        verbose: args.iter().any(|a| a == "--verbose" || a == "-v"),
     };
+    let gitignored = std::fs::read_to_string(opts.worker_dir.join(".gitignore")).is_ok_and(|g| {
+        g.lines()
+            .any(|l| matches!(l.trim(), ".vrt" | ".vrt/" | "/.vrt" | "/.vrt/"))
+    });
     let session = vrt_local::dev::run(opts).await.map_err(|e| e.to_string())?;
     let s = &session.summary;
-    println!("dev server ready in {:?}", s.ready_after);
+    println!("dev server ready in {:.1}s", s.ready_after.as_secs_f64());
     println!("  url:    {}", s.url);
     println!("  worker: {}", s.worker_name);
     if let Some(env) = &s.environment {
@@ -5810,7 +5821,10 @@ async fn cmd_dev(args: &[String]) -> Result<(), String> {
         }
     }
     println!("control: {}", s.control_base);
-    println!("tip: add `.vrt/` to .gitignore");
+    if !gitignored {
+        println!("tip: add `.vrt/` to .gitignore");
+    }
+    println!("press Ctrl+C to stop");
     session.wait().await.map_err(|e| e.to_string())
 }
 
