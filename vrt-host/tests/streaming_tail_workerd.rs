@@ -91,7 +91,7 @@ fn bundle(source: &str) -> VersionBundle {
 
 fn worker(id: &str, name: &str, bundle: &VersionBundle, route: bool) -> serde_json::Value {
     let routes = if route {
-        vec![json!({"hostname": format!("{id}--tenant.vibeploy.app")})]
+        vec![json!({"hostname": format!("{id}--tenant.example.app")})]
     } else {
         vec![]
     };

@@ -424,8 +424,9 @@ fn deploy_once(
             overrides.hostnames.push(host.clone());
         }
     }
-    let dev_vars_path = worker_dir.join(".dev.vars");
-    if dev_vars_path.is_file() {
+    // wrangler's selection: `.dev.vars.<env>` wins outright when it
+    // exists, otherwise `.dev.vars` — the two never merge.
+    if let Some(dev_vars_path) = crate::devvars::select(worker_dir, env_name) {
         let text = std::fs::read_to_string(&dev_vars_path)
             .map_err(|_| LocalError::Op("dev", "read .dev.vars".into()))?;
         let tenant = local.status()?.tenant_id;

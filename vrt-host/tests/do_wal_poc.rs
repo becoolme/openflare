@@ -198,7 +198,7 @@ fn render_do(dir: &Path, port: u16) -> (PathBuf, Vec<String>, PathBuf) {
             "bindings": [{
                 "type": "durableObject", "name": "COUNTER", "className": "Counter"
             }],
-            "routes": [{"hostname": "do--team-do.vibeploy.app"}],
+            "routes": [{"hostname": "do--team-do.example.app"}],
             "crons": [],
             "quotas": {"cpuMs": 50, "memoryMb": 128,
                        "subrequests": 100, "outboundConnections": 16}

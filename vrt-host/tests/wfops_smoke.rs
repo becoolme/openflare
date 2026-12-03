@@ -210,7 +210,7 @@ fn render_write(dir: &Path, wf_port: u16, ingress_port: u16) -> PathBuf {
                 "compatibilityFlags": []
             },
             "bindings": [],
-            "routes": [{"hostname": "wf--team-ops.vibeploy.app"}],
+            "routes": [{"hostname": "wf--team-ops.example.app"}],
             "crons": [],
             "workflows": [{
                 "name": "order-flow",

@@ -313,7 +313,7 @@ fn render_and_write(dir: &Path, port: u16) -> PathBuf {
                 "compatibilityFlags": []
             },
             "bindings": [{"type": "images", "name": "IMAGES"}],
-            "routes": [{"hostname": "images--team-images.vibeploy.app"}],
+            "routes": [{"hostname": "images--team-images.example.app"}],
             "crons": [],
             "quotas": {"cpuMs": 50, "memoryMb": 128,
                        "subrequests": 100, "outboundConnections": 16}

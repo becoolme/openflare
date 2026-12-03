@@ -77,6 +77,21 @@ fn unquote(v: &str) -> Result<String, ()> {
     }
 }
 
+/// Pick the `.dev.vars` file for a dev session, matching wrangler's
+/// selection (`loadDotDevDotVars`): with `--env <env>` an existing
+/// `.dev.vars.<env>` wins outright — the two files never merge —
+/// otherwise `.dev.vars` applies. `None` when neither exists.
+pub fn select(worker_dir: &std::path::Path, env_name: Option<&str>) -> Option<std::path::PathBuf> {
+    if let Some(env) = env_name {
+        let per_env = worker_dir.join(format!(".dev.vars.{env}"));
+        if per_env.is_file() {
+            return Some(per_env);
+        }
+    }
+    let base = worker_dir.join(".dev.vars");
+    base.is_file().then_some(base)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -95,5 +110,27 @@ mod tests {
         assert!(parse("NO_EQUALS").is_err());
         assert!(parse("1BAD=x").is_err());
         assert!(parse("BAD-KEY=x").is_err());
+    }
+
+    #[test]
+    fn select_prefers_per_env_file_outright() {
+        let dir = std::env::temp_dir().join(format!("devvars-sel-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        // Neither file: nothing selected.
+        assert_eq!(select(&dir, None), None);
+        assert_eq!(select(&dir, Some("staging")), None);
+        // Base only: applies with and without an env.
+        std::fs::write(dir.join(".dev.vars"), "A=1\n").unwrap();
+        assert_eq!(select(&dir, None), Some(dir.join(".dev.vars")));
+        assert_eq!(select(&dir, Some("staging")), Some(dir.join(".dev.vars")));
+        // Per-env present: wins outright for its env, irrelevant for others.
+        std::fs::write(dir.join(".dev.vars.staging"), "A=2\n").unwrap();
+        assert_eq!(
+            select(&dir, Some("staging")),
+            Some(dir.join(".dev.vars.staging"))
+        );
+        assert_eq!(select(&dir, Some("prod")), Some(dir.join(".dev.vars")));
+        assert_eq!(select(&dir, None), Some(dir.join(".dev.vars")));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

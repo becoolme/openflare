@@ -2,7 +2,7 @@
 name = "vrt-host"
 version = "0.1.0"
 edition = "2021"
-description = "Per-tenant workerd supervisor, assembly, and local HTTP ingress for the Vibeploy runtime (Phase 1 T5)"
+description = "Per-tenant workerd supervisor, assembly, and local HTTP ingress for the OpenFlare runtime"
 license = "MIT"
 default-run = "vrt-host"
 

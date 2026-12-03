@@ -1,6 +1,6 @@
 //! R2 data cell-ops — `R2_LIST` / `R2_HEAD` / `R2_GET` / `R2_PUT` /
 //! `R2_DELETE` / `R2_STATS`, dispatched over the generic cell-ops channel for the
-//! bucket data API and the `vibeploy workers r2` CLI (CF R2 import/export).
+//! bucket data API and the `of r2` CLI (CF R2 import/export).
 //!
 //! Trust boundary (same shape as `kvops.rs` / STORAGE_PURGE): the control
 //! plane is the only writer of op rows and resolves `(tenantId, bucketId)`
