@@ -28,7 +28,11 @@ import { pathToFileURL } from "node:url";
 
 const DEFAULT_REPO = "becoolme/workerd";
 const DEFAULT_OUT = "deploy/docker/workerd.lock";
+// Linux legs ship in every release (they feed the cell images). macOS legs are
+// optional: a release that carries them pins `of dev` on a Mac too; one that
+// does not still pins Linux, and Mac dev falls back to --allow-unpinned-workerd.
 const PLATFORMS = ["linux-x64", "linux-arm64"];
+const OPTIONAL_PLATFORMS = ["darwin-arm64", "darwin-x64"];
 const WORKERD_VERSION_RE = /^1\.\d{8}\.\d+$/;
 
 function fail(message) {
@@ -82,7 +86,10 @@ export function buildLock(manifest, options = {}) {
 
   const base = `https://github.com/${repo}/releases/download/${tag}`;
   const artifacts = {};
-  for (const platform of PLATFORMS) {
+  const present = OPTIONAL_PLATFORMS.filter(
+    (p) => binaries[p] !== undefined || assets[`workerd-${p}.gz`] !== undefined,
+  );
+  for (const platform of [...PLATFORMS, ...present]) {
     const binary = binaries[platform];
     if (typeof binary !== "string" || !/^[0-9a-f]{64}$/.test(binary)) {
       fail(`manifest.binaries['${platform}'] is missing or not a sha256`);

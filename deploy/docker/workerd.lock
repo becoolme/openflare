@@ -19,6 +19,13 @@
       "binarySha256": "0633807949047b645f834c0c343986de0114bc809f978f0d85bfae7d5968ae5f",
       "capnpUrl": "https://github.com/becoolme/workerd/releases/download/vrt-20261125-31ed629/workerd.capnp",
       "capnpSha256": "72497e8c22a37d01d97956baefb16fc7c7f538c3d394125eaf96488e220368fb"
+    },
+    "darwin-arm64": {
+      "url": "https://github.com/becoolme/workerd/releases/download/vrt-20261125-31ed629/workerd-darwin-arm64.gz",
+      "archiveSha256": "6a5bf0c44b2d92fc6c2e6a0f5d67c27923a971740946b83756ca9406e405f7e6",
+      "binarySha256": "810c747347ec39eef7398eaad91465c24441bdc6bc523cc046bf5fcf9cabce84",
+      "capnpUrl": "https://github.com/becoolme/workerd/releases/download/vrt-20261125-31ed629/workerd.capnp",
+      "capnpSha256": "72497e8c22a37d01d97956baefb16fc7c7f538c3d394125eaf96488e220368fb"
     }
   }
 }
