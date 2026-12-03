@@ -152,6 +152,12 @@ Manual install is also possible: download the platform asset from a specific
 `of-v*` release, compare it with the asset's `.sha256` or `manifest.json`, then
 `install -m0755 <asset> /usr/local/bin/of`.
 
+Once installed, `of upgrade` (alias `of update`) replaces the binary in place
+with the latest release, or a given tag (`of upgrade of-vX.Y.Z`), after the same
+sha256 and run checks; `of upgrade --check` only reports. Interactive `of`
+commands print a one-line notice when a newer release exists (checked at most
+daily; disable with `OF_NO_UPDATE_CHECK=1`).
+
 Or build from source (Rust stable):
 
 ```sh

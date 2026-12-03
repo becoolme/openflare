@@ -22,6 +22,7 @@ const USAGE: &str = "\
 of — OpenFlare CLI (standalone roots and remote control planes)
 
 USAGE:
+  of upgrade [of-vX.Y.Z] [--check] [--force]   (alias: of update; self-update from GitHub releases)
   of queues consumer http add|remove <name|id> [--max-retries <n>] [--dead-letter-queue <name>] [--profile <name>]
   of queues pull <name|id> [--batch-size <n>] [--visibility-timeout-ms <n>]
   of queues ack <name|id> --file <json> [--profile <name>]
@@ -285,6 +286,9 @@ async fn run(args: Vec<String>) -> Result<(), String> {
             let tag = option_env!("OF_RELEASE_TAG").unwrap_or(env!("CARGO_PKG_VERSION"));
             println!("of {tag}");
             Ok(())
+        }
+        "upgrade" | "update" => {
+            vrt_local::update_check::upgrade(option_env!("OF_RELEASE_TAG"), &args[1..]).await
         }
         "init" => cmd_init(&args[1..]),
         "serve" => cmd_serve(&args[1..]).await,
