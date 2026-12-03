@@ -650,6 +650,7 @@ pub async fn wfops_tick(
     d1_exec: Option<&crate::d1ops::D1OpsExecutor>,
     storage_exec: Option<&crate::storagepurge::StoragePurgeExecutor>,
     cache_exec: Option<&crate::cachepurge::CachePurgeExecutor>,
+    pod_exec: Option<&crate::pod_exclusion::PodExclusionExecutor>,
     kv_exec: Option<&crate::kvops::KvOpsExecutor>,
     r2_exec: Option<&crate::r2ops::R2OpsExecutor>,
     queue_exec: Option<&crate::queueops::QueueOpsExecutor>,
@@ -734,6 +735,12 @@ pub async fn wfops_tick(
                 // stays PENDING (fail closed; never a fake outcome).
                 crate::cachepurge::CACHE_PURGE_KIND => match cache_exec {
                     Some(x) => x.execute(op).await,
+                    None => continue,
+                },
+                // DO failover: operator pod exclusion/readmission. No
+                // executor ⇒ stays PENDING (fail closed).
+                k if crate::pod_exclusion::is_pod_exclusion_kind(k) => match pod_exec {
+                    Some(x) => x.execute(op),
                     None => continue,
                 },
                 // KV1: namespace data ops — routed to the shared
@@ -964,6 +971,7 @@ mod tests {
         let inline = wfops_tick(
             &src,
             &sink,
+            None,
             None,
             None,
             None,

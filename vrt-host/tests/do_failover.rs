@@ -398,3 +398,77 @@ fn partitioned_holder_stops_before_takeover_and_late_segments_unreferenced() {
     conn.close().ok();
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+/// Stage 2 (docs/do-failover.md): a pod that returns (readmitted after
+/// an operator exclusion, or simply re-acquiring after a takeover by
+/// another pod) with a local class dir stamped by an OLDER lease epoch
+/// must discard that dir and restore the committed baseline - never
+/// re-serve its stale local data. This is the supervisor's
+/// `allow_replace = local_dir_epoch < snapshot.epoch` guard.
+#[test]
+fn returning_pod_with_older_epoch_dir_is_replaced_from_store() {
+    use vrt_host::do_snapshot::{local_dir_epoch, mark_local_dir_epoch};
+    let tmp = tmpdir("stale-dir");
+    let (now, clk) = clock();
+    let store: Arc<dyn ObjectStore> = Arc::new(MemoryStore::new());
+    let a = ManifestDoPlacement::new(store.clone(), "pod-a", LEASE_MS, MARGIN_MS)
+        .with_clock(clk.clone());
+    let b = ManifestDoPlacement::new(store.clone(), "pod-b", LEASE_MS, MARGIN_MS)
+        .with_clock(clk.clone());
+
+    // Pod A holds epoch 1 and writes rows that will become stale.
+    let dir_a = tmp.join("a").join("cls");
+    std::fs::create_dir_all(&dir_a).unwrap();
+    let sc_a = scope(dir_a.clone());
+    let lease_a = a.acquire(&sc_a).unwrap();
+    assert_eq!(lease_a.epoch.0, 1);
+    a.claim_writer(&sc_a, lease_a.epoch).unwrap();
+    let conn = mk_db(&dir_a);
+    put(&conn, "k", "stale-from-a");
+    put(&conn, "only-a", "x");
+    conn.close().ok();
+    mark_local_dir_epoch(&sc_a, lease_a.epoch.0);
+    assert_eq!(local_dir_epoch(&sc_a), Some(1));
+
+    // A is excluded/dead; B takes over at epoch 2 and commits a newer
+    // baseline that does not contain A's private row.
+    now.store(T0 + LEASE_MS + MARGIN_MS, Ordering::SeqCst);
+    let dir_b = tmp.join("b").join("cls");
+    std::fs::create_dir_all(&dir_b).unwrap();
+    let sc_b = scope(dir_b.clone());
+    let lease_b = b.acquire(&sc_b).unwrap();
+    assert_eq!(lease_b.epoch.0, 2);
+    b.claim_writer(&sc_b, lease_b.epoch).unwrap();
+    let conn_b = mk_db(&dir_b);
+    put(&conn_b, "k", "fresh-from-b");
+    conn_b.close().ok();
+    upload_snapshot(
+        &store,
+        &b,
+        &sc_b,
+        lease_b.epoch,
+        100,
+        &tmp.join("snapstage"),
+        SnapKind::Periodic,
+        None,
+    )
+    .expect("B baseline");
+
+    // A is readmitted and re-acquires after B's lease lapses (epoch 3).
+    now.store(T0 + 2 * (LEASE_MS + MARGIN_MS) + 1, Ordering::SeqCst);
+    let lease_a2 = a.acquire(&sc_a).unwrap();
+    assert_eq!(lease_a2.epoch.0, 3);
+    let rec = a.record(&sc_a).unwrap().unwrap();
+    let snap = rec.snapshot.clone().expect("B's committed baseline");
+    assert_eq!(snap.epoch, 2);
+
+    // Same decision the supervisor makes (do_switch_pipeline).
+    let allow_replace = local_dir_epoch(&sc_a).is_some_and(|e| e < snap.epoch);
+    assert!(allow_replace, "older-epoch dir must be flagged stale");
+
+    assert_eq!(get_val(&dir_a, "k").as_deref(), Some("stale-from-a"));
+    assert!(restore_snapshot(&store, &snap, &sc_a, allow_replace, None).unwrap());
+    assert_eq!(get_val(&dir_a, "k").as_deref(), Some("fresh-from-b"));
+    assert_eq!(get_val(&dir_a, "only-a"), None, "stale-only row discarded");
+    let _ = std::fs::remove_dir_all(&tmp);
+}

@@ -225,6 +225,9 @@ pub struct CellController {
     deps: CellControllerDeps,
     state: Arc<Mutex<ControllerState>>,
     health: SharedHealth,
+    /// Per-tenant DO takeover status, refreshed by every probe tick and
+    /// read by the cell reporter.
+    takeover: Arc<crate::pod_exclusion::TakeoverView>,
 }
 
 impl CellController {
@@ -249,7 +252,14 @@ impl CellController {
             deps,
             state: Arc::new(Mutex::new(ControllerState::default())),
             health,
+            takeover: Arc::new(crate::pod_exclusion::TakeoverView::default()),
         }
+    }
+
+    /// Shared per-tenant takeover status (`waiting-for-lease` /
+    /// `restoring` / `serving` / `failed`) for the cell reporter.
+    pub fn takeover_view(&self) -> Arc<crate::pod_exclusion::TakeoverView> {
+        self.takeover.clone()
     }
 
     /// Shared `/healthz` + `/readyz` view.
@@ -433,11 +443,25 @@ impl CellController {
                 /// Not an identical replay, or backoff not yet reached.
                 Skip,
             }
+            // DO failover: an operator exclusion/readmission changes the
+            // live pod set without a new revision — an identical replay
+            // may only short-circuit while the recorded assignment table
+            // still covers exactly the live pods; otherwise re-converge
+            // (per-pod delivered marks keep unchanged pods a no-op).
+            let live_pods: std::collections::BTreeSet<String> =
+                self.deps.channel.pods().into_iter().collect();
             let verdict = {
                 let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                let table_matches = state
+                    .assignments
+                    .keys()
+                    .cloned()
+                    .collect::<std::collections::BTreeSet<String>>()
+                    == live_pods;
                 match &state.applied {
                     Some(applied)
-                        if applied.fully_applied
+                        if table_matches
+                            && applied.fully_applied
                             && applied.desired.revision == verified.revision
                             && applied.envelope_digest == verified.envelope_digest =>
                     {
@@ -1226,6 +1250,42 @@ impl CellController {
         }
     }
 
+    /// Fold this tick's probe results into the per-tenant takeover view.
+    /// Tenant failures classify by their `detail` (the tenant
+    /// `last_error`: `do-placement-unavailable` ⇒ waiting-for-lease,
+    /// anything else ⇒ failed); an assigned tenant with no failure is
+    /// `serving` on a ready pod and `restoring` otherwise. An
+    /// unreachable pod contributes nothing (status unknown, never
+    /// guessed).
+    fn refresh_takeover(&self, results: &[(String, Result<PodProbeResult, crate::pod::PodError>)]) {
+        use crate::pod_exclusion::{classify_failure_detail, TakeoverStatus};
+        let assignments = {
+            let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            state.assignments.clone()
+        };
+        let mut next: std::collections::BTreeMap<String, TakeoverStatus> = Default::default();
+        for (pod_id, result) in results {
+            let Ok(probe) = result else { continue };
+            if let Some(assignment) = assignments.get(pod_id) {
+                for w in &assignment.workers {
+                    let status = if probe.ready {
+                        TakeoverStatus::Serving
+                    } else {
+                        TakeoverStatus::Restoring
+                    };
+                    next.entry(w.tenant_id.clone()).or_insert(status);
+                }
+            }
+            for f in &probe.tenant_failures {
+                next.insert(
+                    f.tenant.clone(),
+                    classify_failure_detail(f.detail.as_deref()),
+                );
+            }
+        }
+        self.takeover.replace(next);
+    }
+
     /// Probe every known pod and refresh the shared health view.
     /// MIG-1: also folds each pod's tenant-failure set into the cell
     /// aggregate — when it CHANGES for a fully-applied, ack-delivered
@@ -1247,6 +1307,7 @@ impl CellController {
         for pod_id in &pod_ids {
             results.push((pod_id.clone(), self.deps.channel.probe(pod_id).await));
         }
+        self.refresh_takeover(&results);
         // `Some(set)` = the pod PROVED the applied revision this tick
         // (its fresh failure set is authoritative); `None` = the pod
         // is unobservable — probe error, not-ready, or still on an

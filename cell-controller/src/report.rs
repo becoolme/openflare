@@ -346,6 +346,11 @@ pub struct InstanceSet {
     pub storage_bytes: u64,
     pub truncated: bool,
     pub sampled_at_ms: i64,
+    /// DO classes only: owning tenant's takeover status after a pod
+    /// failover (`waiting-for-lease` | `restoring` | `serving` |
+    /// `failed`). Absent while unknown (and for non-DO sets).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub takeover: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
@@ -904,6 +909,7 @@ fn instance_set(mut view: InstancesView, budget: usize) -> InstanceSet {
         storage_bytes: view.storage_bytes,
         truncated: view.truncated,
         sampled_at_ms: view.sampled_at_ms,
+        takeover: None,
     }
 }
 
@@ -953,6 +959,8 @@ pub struct Reporter<T: ReportIo> {
     last_tick_ms: Option<i64>,
     /// Optional Durable Object alarm index fed by the same pod scans.
     alarm_index: Option<Arc<AlarmIndex>>,
+    /// Per-tenant DO takeover status fed by the controller probe tick.
+    takeover: Option<Arc<crate::pod_exclusion::TakeoverView>>,
 }
 
 impl<T: ReportIo> Reporter<T> {
@@ -963,7 +971,14 @@ impl<T: ReportIo> Reporter<T> {
             state: BTreeMap::new(),
             last_tick_ms: None,
             alarm_index: None,
+            takeover: None,
         }
+    }
+
+    /// Stamp each DO class's report entry with its tenant's takeover status.
+    pub fn with_takeover(mut self, view: Arc<crate::pod_exclusion::TakeoverView>) -> Self {
+        self.takeover = Some(view);
+        self
     }
 
     /// Fold DO alarm scans into the persistent cell index on every tick.
@@ -1223,7 +1238,12 @@ impl<T: ReportIo> Reporter<T> {
             };
             match self.io.instances(&pod, target).await {
                 Ok(view) => {
-                    let set = instance_set(view, instance_budget);
+                    let mut set = instance_set(view, instance_budget);
+                    set.takeover = self
+                        .takeover
+                        .as_ref()
+                        .and_then(|v| v.get(&target.tenant_id))
+                        .map(|s| s.as_str().to_string());
                     instance_budget = instance_budget.saturating_sub(set.instances.len());
                     report.do_classes += 1;
                     resources

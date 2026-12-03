@@ -125,12 +125,44 @@ comes back first, nothing is lost.
    - Test: A is alive but partitioned from the store. A kills its writer before
      B can acquire, and A's late WAL uploads under epoch N are never referenced.
    - Drill doc like `docs/d1-failover-drill.md`: `docs/do-failover-drill.md`.
-2. **Manual failover.**
-   - A controller operator endpoint marks a Pod as excluded. That forces
-     reassignment without waiting for detection, and is the runbook for node
-     loss.
-   - Report per-class takeover status (waiting for lease, restoring, serving,
-     failed) through the cell report.
+2. **Manual failover.** Done.
+   - Operator exclusion over the existing cell-ops pull channel (the same
+     path as `CACHE_PURGE`): op kinds `POD_EXCLUDE` and `POD_READMIT` with
+     payload `{"podId": "<id>"}`, and `POD_EXCLUSION_LIST` (no payload) to read
+     the state. The ack result is `{"excluded": [...], "live": [...]}`.
+     The control plane emits these ops; they stay PENDING if the controller
+     has no `[[pods]]` configured. No ack capability bit was added (it would
+     change the wire fixtures); an old controller simply never acks them.
+   - Live pod set = configured pods minus excluded. It is enforced at the
+     `PodChannel` layer (`ExcludingPodChannel`), so `assign_workers`, delivery
+     and probes all see the same set. An apply to an excluded pod is refused
+     (`UnknownPod`). Excluding an unknown pod or the last live pod is refused,
+     and both ops are idempotent.
+   - The excluded set persists in `do-pod-exclusions.json` (mode 0600) in the
+     cell state dir (the revision fence file's parent, else `cron_state_dir`),
+     so it survives a restart. Controller replicas must share that dir, as
+     they already do for the revision fence, to see an identical set. A
+     corrupt or wrong-version file makes the controller refuse to start.
+   - An identical replay of an applied revision only short-circuits while the
+     assignment table covers exactly the live pods; an exclusion or readmit
+     re-converges the same revision (per-pod delivery marks keep unchanged
+     pods a no-op).
+   - Per-class takeover status in the cell report
+     (`resources.durableObjects[worker][class].takeover`, see
+     `docs/cell-report.md`): `waiting-for-lease` (probe tenant failure
+     `do-placement-unavailable`), `restoring` (assigned pod not ready),
+     `serving` (assigned pod ready, no failure), `failed` (any other tenant
+     failure). Unreachable pods contribute nothing (status stays unknown).
+     The status is per owning tenant, not per instance.
+   - vrt-host stale-dir guarantee (test
+     `returning_pod_with_older_epoch_dir_is_replaced_from_store`): a pod
+     whose local class dir is stamped (`<uniqueKey>.lease-epoch`) with an epoch
+     older than the committed snapshot's epoch replaces the dir from the store
+     (`allow_replace`). A dir with no epoch marker (pre-marker or unknown
+     origin) is NOT force-replaced: it is kept only if it is exactly a past
+     restore product or a live dir, and a corrupt one is re-pulled. Every
+     holder of this build stamps the marker on acquire, so a marker-less dir
+     only arises from legacy data.
 3. **Automatic in-cell failover (opt-in per cell).**
    - Pod liveness from probe results: `failure_threshold` consecutive failures
      exclude the Pod; `cooldown_secs` bounds churn; a Pod re-enters only after
@@ -182,7 +214,12 @@ right default. A zero-RPO mode, if added, should be opt-in per class.
 - Broken WAL chain refuses launch, with the marker kept for retry (existing
   `do_wal` fail-closed path).
 - Controller exclusion moves only the excluded Pod's workers
-  (`cell-controller/src/assign.rs` rendezvous tests).
+  (`cell-controller/src/assign.rs` rendezvous tests;
+  `cell-controller/tests/pod_exclusion_failover.rs`).
+- Exclusion persistence, shared state dir, fail-closed corrupt file, and the
+  op executor round trip (`cell-controller/src/pod_exclusion.rs` unit tests).
+- Returning pod with an older-epoch local dir is replaced from the store
+  (stage 2, `vrt-host/tests/do_failover.rs`).
 - Flapping Pod: cooldown prevents assignment churn (stage 3).
 - `max_excluded` stops a controller partition from excluding the whole cell
   (stage 3).

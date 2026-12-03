@@ -44,6 +44,7 @@ pub mod manifest;
 pub mod meter;
 pub mod metrics;
 pub mod pod;
+pub mod pod_exclusion;
 pub mod prod;
 pub mod queue_dispatch;
 pub mod queueops;
