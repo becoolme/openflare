@@ -20,7 +20,7 @@ function assets(handler, props = makeProps({ namespaceResourceId: "manifest-dige
 }
 
 function wire(headers = [["accept", "text/html"]]) {
-  return { url: "https://w--t.vibeploy.app/app.js", method: "GET", headers };
+  return { url: "https://w--t.example.app/app.js", method: "GET", headers };
 }
 
 test("fetchAsset GET posts to assets fetch endpoint with identity+asset headers", async () => {
@@ -34,7 +34,7 @@ test("fetchAsset GET posts to assets fetch endpoint with identity+asset headers"
   assert.equal(req.url, ASSET_URL);
   assert.equal(req.method, "POST");
   assert.equal(req.headers["x-open-compute-asset-method"], "GET");
-  assert.equal(req.headers["x-open-compute-asset-url"], "https://w--t.vibeploy.app/app.js");
+  assert.equal(req.headers["x-open-compute-asset-url"], "https://w--t.example.app/app.js");
   assert.equal(req.headers["x-open-compute-binding-id"], props.bindingId);
   assert.equal(req.headers["x-open-compute-worker-id"], props.workerId);
   assert.equal(req.headers["x-open-compute-version-id"], props.versionId);
@@ -71,7 +71,7 @@ test("tenant-supplied x-open-compute-* headers are stripped, not forwarded", asy
 test("fetch(request) uses the same path and strips internal headers", async () => {
   const { transport, requests, props } = assets(() => new Response("ok"));
   await transport.fetch(
-    new Request("https://w--t.vibeploy.app/", {
+    new Request("https://w--t.example.app/", {
       method: "GET",
       headers: { "x-open-compute-descriptor-sha256": "0".repeat(64) },
     }),
@@ -90,7 +90,7 @@ test("non-GET/HEAD is an explicit unsupported error, no request", async () => {
     "BINDING_CAPABILITY_UNSUPPORTED",
   );
   await assertBindingError(
-    transport.fetch(new Request("https://w--t.vibeploy.app/", { method: "PUT" })),
+    transport.fetch(new Request("https://w--t.example.app/", { method: "PUT" })),
     "BINDING_CAPABILITY_UNSUPPORTED",
   );
   assert.equal(requests.length, 0);

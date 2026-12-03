@@ -245,7 +245,7 @@ fn render_and_write(
                 "createdAt": "2026-11-23T01:02:03Z"
             },
             "bindings": bindings,
-            "routes": [{"hostname": "smoke--team-smoke.vibeploy.app"}],
+            "routes": [{"hostname": "smoke--team-smoke.example.app"}],
             "crons": [],
             "quotas": {"cpuMs": 50, "memoryMb": 128,
                        "subrequests": 100, "outboundConnections": 16}

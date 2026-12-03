@@ -1165,7 +1165,7 @@ fn tenant_assets_first(run_worker_first: serde_json::Value) -> TenantDesired {
                  "assetsFirst": true,
                  "runWorkerFirst": run_worker_first}
             ],
-            "routes": [{"hostname": "api--team-alpha.vibeploy.app"}],
+            "routes": [{"hostname": "api--team-alpha.example.app"}],
             "crons": [],
             "quotas": {"cpuMs": 50, "memoryMb": 128, "subrequests": 100, "outboundConnections": 16}
         }]
@@ -1269,7 +1269,7 @@ fn duplicate_assets_first_bindings_fail_closed() {
                  "manifestDigest": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
                  "permissions": {"read": true, "write": false}, "assetsFirst": true}
             ],
-            "routes": [{"hostname": "api--team-alpha.vibeploy.app"}],
+            "routes": [{"hostname": "api--team-alpha.example.app"}],
             "crons": [], "quotas": {"cpuMs": 50, "memoryMb": 128, "subrequests": 0, "outboundConnections": 0}
         }]
     }))

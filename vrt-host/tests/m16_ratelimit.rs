@@ -274,8 +274,8 @@ fn render_and_write(dir: &Path, port_a: u16, port_b: u16) -> PathBuf {
     let tenant: TenantDesired = serde_json::from_value(json!({
         "tenantId": "team-m16",
         "workers": [
-            worker("wm16a", "a--team-m16.vibeploy.app"),
-            worker("wm16b", "b--team-m16.vibeploy.app")
+            worker("wm16a", "a--team-m16.example.app"),
+            worker("wm16b", "b--team-m16.example.app")
         ]
     }))
     .unwrap();

@@ -16,7 +16,7 @@ const { parseEgressPolicy } = await import(facadeModule("egress/policy.js"));
 
 const POLICY = {
   allowedPorts: [80, 443],
-  allow: [{ host: "api.vibeploy.internal", port: 8443 }],
+  allow: [{ host: "api.openflare.internal", port: 8443 }],
   denyNames: ["*.tenant.example", "blocked.example"],
   requestTimeoutMs: 30_000,
   tcpAllowedPorts: [],
@@ -369,7 +369,7 @@ test("relay: non-http font urls deny at the policy layer", async () => {
 test("relay: allow-entry font hosts inject like public ones", async () => {
   const { svc, calls } = makeSvc();
   const restore = stubFetch(async (url) => {
-    assert.equal(String(url), "https://api.vibeploy.internal:8443/f.ttf");
+    assert.equal(String(url), "https://api.openflare.internal:8443/f.ttf");
     return new Response(FONT_BYTES);
   });
   try {
@@ -377,7 +377,7 @@ test("relay: allow-entry font hosts inject like public ones", async () => {
       post("/transform", {
         text_input: JSON.stringify({
           text: "HI",
-          font: { url: "https://api.vibeploy.internal:8443/f.ttf" },
+          font: { url: "https://api.openflare.internal:8443/f.ttf" },
         }),
         transforms: "[]",
       }),

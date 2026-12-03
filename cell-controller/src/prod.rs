@@ -15,7 +15,7 @@ use serde::Deserialize;
 use snapshot_protocol::TrustedKey;
 use std::sync::Arc;
 
-/// Controller config (TOML at `/etc/vibeploy/cell-controller.toml`).
+/// Controller config (TOML at `/etc/openflare/cell-controller.toml`).
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ProdConfig {
