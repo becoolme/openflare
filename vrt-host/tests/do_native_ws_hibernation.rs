@@ -120,7 +120,7 @@ fn params(dir: &Path) -> RuntimeParams {
     let raw = std::fs::read_to_string(facade_root().join("manifest.json")).unwrap();
     let manifest = parse_facade_manifest(&raw).expect("facade manifest parses");
     RuntimeParams {
-        socket_dir: dir.join("sock").to_string_lossy().into_owned(),
+        socket_dir: "sock".into(),
         binding_backend_socket: "private/binding-backend.sock".into(),
         egress: manifest.egress.clone(),
         egress_policy: EgressPolicy {
@@ -276,6 +276,9 @@ fn render_spec(fx: &Fixture, p_w1: u16, p_wu: u16, gen: u64) -> Rendered {
         "marker must exist beside the probe socket:\n{text}"
     );
     text = text.replace(&marker_unix, &format!("127.0.0.1:{}", free_port()));
+    let cron_unix = format!("unix:sock/{W1}-cron.sock");
+    assert!(text.contains(&cron_unix), "cron socket missing:\n{text}");
+    text = text.replace(&cron_unix, &format!("127.0.0.1:{}", free_port()));
 
     let config_path = work_dir.join("config.capnp");
     std::fs::write(&config_path, &text).unwrap();

@@ -307,7 +307,7 @@ pub fn render(
     let manifest_raw = std::fs::read_to_string(facade_root().join("manifest.json")).unwrap();
     let manifest = parse_facade_manifest(&manifest_raw).unwrap();
     let params = RuntimeParams {
-        socket_dir: dir.join("sock").to_string_lossy().into_owned(),
+        socket_dir: "sock".into(),
         binding_backend_socket: "private/binding-backend.sock".into(),
         egress: manifest.egress.clone(),
         egress_policy,

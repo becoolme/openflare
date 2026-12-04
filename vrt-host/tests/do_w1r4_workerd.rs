@@ -171,7 +171,7 @@ fn params(do_dir: &Path) -> RuntimeParams {
     let raw = std::fs::read_to_string(facade_root().join("manifest.json")).unwrap();
     let manifest = parse_facade_manifest(&raw).expect("facade manifest parses");
     RuntimeParams {
-        socket_dir: do_dir.join("sock").to_string_lossy().into_owned(),
+        socket_dir: "sock".into(),
         binding_backend_socket: "private/binding-backend.sock".into(),
         egress: manifest.egress.clone(),
         egress_policy: EgressPolicy {
@@ -329,6 +329,10 @@ fn render_wf_spec(fx: &Fixture, port: u16, gen: u64, module: &str, compat: &str)
         "unix socket addr missing:\n{text}"
     );
     text = text.replace(&unix_addr, &format!("127.0.0.1:{port}"));
+    let cron_addr = format!("unix:sock/{WORKER_ID}-cron.sock");
+    assert!(text.contains(&cron_addr), "cron socket addr missing:\n{text}");
+    let cron_port = free_port();
+    text = text.replace(&cron_addr, &format!("127.0.0.1:{cron_port}"));
 
     let config_path = work_dir.join("config.capnp");
     std::fs::write(&config_path, &text).unwrap();
