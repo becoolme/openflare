@@ -37,12 +37,13 @@ of kv key put <key> [value] (--namespace-id <id> | --namespace <title|id>) [--pa
                              [--expiration <unix-s>] [--expiration-ttl|--ttl <s>] [--metadata <json>]
                              [--wait-ms <n>] [--profile <name>]
 of kv bulk put|delete [json-file|-] (--namespace-id <id> | --namespace <title|id>) [--wait-ms <n>]
-of r2 bucket list|create|delete [args] [--profile <name>]
+of r2 bucket list|create|delete [args] [--profile <name>]   (delete accepts [--wait-ms <n>])
 of r2 object list --bucket <name> [--prefix <p>] [--cursor <c>] [--limit <n>] [--delimiter <d>] [--wait-ms <n>]
-of r2 object head <key> --bucket <name> [--wait-ms <n>]
-of r2 object get <key> --bucket <name> [--output <f|->] [--wait-ms <n>]
-of r2 object put <key> [body] --bucket <name> [--file <f|->] [--content-type <type>] [--metadata <json>] [--wait-ms <n>]
-of r2 object delete <key> [key...] --bucket <name> [--wait-ms <n>]
+of r2 object head (<key> --bucket <name>|<bucket>/<key>) [--wait-ms <n>]
+of r2 object get (<key> --bucket <name>|<bucket>/<key>) [--output <f|->|--file <f|->|--pipe] [--wait-ms <n>]
+of r2 object put (<key> --bucket <name>|<bucket>/<key>) [body] [--file <f|->|--pipe]
+                             [--content-type <type>] [--metadata <json>] [--wait-ms <n>]
+of r2 object delete (<key> [key...] --bucket <name>|<bucket>/<key>) [--wait-ms <n>]
 of d1 query (<name|database-id> | --database-id <id>) [--sql <sql>|--file <f|->] [--params <json-array>]
 of d1 migrations list|status|apply (<name|database-id> | --database-id <id>) [--file <json|->] [--migration <name=path>]... [--config <wrangler-file>] [--env <name>]
 of d1 migrations create <name|binding> <message> [--config <wrangler-file>] [--env <name>]
@@ -290,20 +291,62 @@ the CLI hides. Resource-scoped, op-kind-aware authorization is a control-plane
 follow-up.
 
 Control-plane R2 object operations use the same bounded cell-op waiting model.
-`put` accepts a small inline text body, `--file <path>`, `--file -`, or stdin
-when neither is present. File and stdin bodies are binary-safe and preserved
-exactly; the CLI base64-encodes them locally for the plane op channel. The
-cell-side inline object limit is 4 MiB, much lower than the runtime binding
-multipart ceiling, but the current plane admin API caps each serialized JSON op
-request at 1 MiB. Since object bodies are base64-encoded, the practical CLI
-single-object size is substantially below 1 MiB until the plane ingress budget
-is raised or multipart control-plane operations exist. `--metadata` must be a
-JSON object whose values are strings.
-Without `--output`, `get` prints the terminal JSON result including `bodyBase64`
-plus the plane's UTF-8 `body` view. With `--output <path>` the exact bytes are
-written atomically with mode 0600 and the body fields are omitted from the JSON;
-`--output -` writes only the raw bytes to stdout. `delete` accepts up to 1000
-keys in one command.
+`put` accepts a small inline text body, `--file <path>`, `--file -`, `--pipe`,
+or stdin when neither is present. File and stdin bodies are byte-oriented:
+they are read as bytes, base64-encoded locally for the plane op channel, and
+never coerced through UTF-8. The cell-side inline object limit is 4 MiB,
+much lower than the runtime binding multipart ceiling. The R2 object-op plane
+route is not the default 1 MiB JSON endpoint: it accepts a 6 MiB serialized
+JSON op request, deliberately large enough for the about 5.6 MiB base64 form
+of a 4 MiB object. A body over 4 MiB is rejected before submission with a
+size error rather than being truncated or split. `--metadata` must be a JSON
+object whose values are strings and whose serialized form is at most 4096
+bytes.
+
+R2 object keys may be supplied either in the original OpenFlare form
+`<key> --bucket <name>` or in wrangler's object-path form `<bucket>/<key>`.
+`--` ends option parsing, so keys and inline bodies beginning with hyphens are
+representable. Arguments are strict: unknown, duplicated, valueless,
+action-irrelevant, and extra positional arguments fail before network I/O.
+`get` accepts `--output <path|->`; wrangler's `--file <path>` destination and
+`--pipe` stdout mode are aliases. Without an output option, `get` prints the
+terminal JSON result including lossless `bodyBase64` plus the plane's UTF-8
+`body` preview. The preview is not a byte-faithful representation of binary
+objects; `bodyBase64`, `--output`, or `--pipe` is the byte-preserving path.
+With `--output <path>` the exact decoded bytes are written atomically with
+mode 0600 and body fields are omitted from the JSON. `--output -` and `--pipe`
+write only raw bytes to stdout. `delete` accepts up to 1000 distinct keys in
+one command; duplicates are rejected before submission.
+
+`R2_PUT` submission is retried at most three times for connect, timeout,
+rate-limit, and gateway-style failures. Replaying the exact same object bytes
+and metadata is state-idempotent in R2. If all attempts fail, the error says
+the submission outcome is unknown because an early attempt may still have
+reached the plane; success after a retry is authoritative. Polling remains
+bounded by `--wait-ms` (default 10000, maximum 30000), and a still-pending op
+is never reported as success.
+
+The current control-plane op contract carries `contentType` and custom string
+metadata only. Wrangler's other HTTP metadata options
+(`--content-disposition`, `--content-encoding`, `--content-language`,
+`--cache-control`, `--expires`), storage-class/jurisdiction flags, local or
+preview modes, and object checksums such as content MD5 are not silently
+dropped or emulated; they are unsupported until the plane op schema carries
+those semantics. Unknown options therefore fail closed. `object list` and
+`object head` are plane-native machine operations rather than current wrangler
+subcommands. Bucket list/create/delete operate in the selected team and cell.
+Creating an already-existing same-team bucket is idempotent plane behavior.
+Deleting a proxy-backed bucket can return an asynchronous detach op; the CLI
+waits for it with the same `--wait-ms` bounded outcome rules.
+
+Scoped API-key behavior mirrors the current plane contract. Bucket list needs
+`r2:read`; bucket create/delete needs `r2:write`. Every object operation is
+submitted with POST, so even `R2_LIST`, `R2_HEAD`, and `R2_GET` currently need
+`r2:write` (the method-based classifier is not op-kind-aware). Waiting on the
+unified op endpoint currently needs `cells:read`. Thus a practical R2 object
+credential needs `r2:read`, `r2:write`, and `cells:read`; failures return the
+plane 403 naming the exact missing scope. This is the same control-plane
+authorization hazard tracked as openflare-control#216, not a CLI workaround.
 
 Control-plane D1 `query`, `migrations apply`, and `promote` are asynchronous
 ops with the same bounded `--wait-ms` semantics. Query SQL comes from `--sql`,
