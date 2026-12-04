@@ -23,7 +23,7 @@
 
 use crate::context::BindingContext;
 use crate::encoding::segment_encode;
-use crate::error::ProviderError;
+use crate::error::{ProviderError, UpstreamDetail};
 use crate::limits::{R2_MAX_KEY_BYTES, R2_MAX_LIST_LIMIT};
 use async_trait::async_trait;
 use base64::engine::general_purpose::STANDARD as B64;
@@ -258,8 +258,23 @@ impl S3R2Provider {
             .body(req.body.clone());
         tokio::time::timeout(deadline, send.send())
             .await
-            .map_err(|_| ProviderError::R2ProviderUnavailable)?
-            .map_err(|_| ProviderError::R2ProviderUnavailable)
+            .map_err(|_| Self::transport_error("timeout"))?
+            .map_err(|e| {
+                Self::transport_error(if e.is_timeout() {
+                    "timeout"
+                } else if e.is_connect() {
+                    "connect"
+                } else {
+                    "transport"
+                })
+            })
+    }
+
+    /// Transport faults are `R2_PROVIDER_UNAVAILABLE` with a fixed
+    /// class token as detail — never the raw reqwest error string,
+    /// which embeds the backend endpoint URL.
+    fn transport_error(class: &'static str) -> ProviderError {
+        ProviderError::R2ProviderUnavailable(Some(UpstreamDetail::transport(class)))
     }
 
     /// HEAD the physical key; returns raw headers + status. `ssec` adds
@@ -285,11 +300,17 @@ impl S3R2Provider {
         match response.status().as_u16() {
             200 => Ok(Some(response.headers().clone())),
             404 => Ok(None),
-            status => {
-                Err(classify_ssec_failure(status, ssec)
-                    .unwrap_or(ProviderError::R2ProviderUnavailable))
-            }
+            status => Err(classify_ssec_failure(status, ssec)
+                .unwrap_or_else(|| Self::classify_head_failure(status))),
         }
+    }
+
+    /// HEAD error responses carry no body, so classification falls to
+    /// the status alone: 401/403 are authorization rejections by
+    /// definition (`R2_PROVIDER_AUTH`); anything else is a service
+    /// fault. Detail is the bare status.
+    fn classify_head_failure(status: u16) -> ProviderError {
+        Self::classify_upstream_error(status, "", UpstreamDetail::response(status, "", ""))
     }
 
     fn decode_head(
@@ -422,28 +443,52 @@ impl S3R2Provider {
         headers
     }
 
-    /// Extract `<Code>` from an S3 `<Error>` XML body (best-effort).
-    fn xml_error_code(body: &str) -> String {
-        let start = body.find("<Code>").map(|i| i + 6);
-        let end = body.find("</Code>");
+    /// Extract one tag's text from an S3 `<Error>` XML body
+    /// (best-effort slice — the tags are ASCII, so the byte offsets
+    /// are always valid char boundaries).
+    fn xml_error_tag<'a>(body: &'a str, tag: &str) -> &'a str {
+        let open = format!("<{tag}>");
+        let close = format!("</{tag}>");
+        let start = body.find(&open).map(|i| i + open.len());
+        let end = body.find(&close);
         match (start, end) {
-            (Some(s), Some(e)) if e > s => body[s..e].to_string(),
-            _ => String::new(),
+            (Some(s), Some(e)) if e > s => &body[s..e],
+            _ => "",
         }
     }
 
-    /// Map an S3 error code to the typed family — client/multipart
-    /// errors (`NoSuchUpload`, `InvalidPart`, `EntityTooSmall`,
-    /// `InvalidPartOrder`) → `R2_MULTIPART_INVALID`; service faults →
-    /// `R2_PROVIDER_UNAVAILABLE`.
-    fn classify_s3_error_code(code: &str) -> ProviderError {
+    /// Map an upstream S3 error to the typed family:
+    ///
+    /// - authentication/authorization/bucket-binding rejections
+    ///   (`AccessDenied`, `InvalidAccessKeyId`, `SignatureDoesNotMatch`,
+    ///   `InvalidBucketName`, `NoSuchBucket`) → `R2_PROVIDER_AUTH` —
+    ///   permanent, NEVER retryable. A bare 401/403 with a missing or
+    ///   unrecognized code is still an authorization rejection by
+    ///   definition and lands here too.
+    /// - client/multipart errors (`NoSuchUpload`, `InvalidPart`,
+    ///   `EntityTooSmall`, `InvalidPartOrder`) → `R2_MULTIPART_INVALID`;
+    /// - transient service faults (`InternalError`, `ServiceUnavailable`,
+    ///   `SlowDown`, `RequestTimeout`) and every unrecognized code →
+    ///   `R2_PROVIDER_UNAVAILABLE` — the detail payload always carries
+    ///   the upstream status/code/message, so even an uncaught
+    ///   classification stays debuggable.
+    fn classify_upstream_error(
+        status: u16,
+        code: &str,
+        detail: UpstreamDetail,
+    ) -> ProviderError {
         match code {
+            "AccessDenied" | "InvalidAccessKeyId" | "SignatureDoesNotMatch"
+            | "InvalidBucketName" | "NoSuchBucket" => ProviderError::R2ProviderAuth(detail),
             "NoSuchUpload" | "InvalidPart" | "InvalidPartOrder" | "EntityTooSmall"
             | "MalformedXML" | "InvalidArgument" => ProviderError::R2MultipartInvalid,
-            "InternalError" | "ServiceUnavailable" | "SlowDown" | "" => {
-                ProviderError::R2ProviderUnavailable
+            // Named before the status fallback: a service-fault token
+            // is what it says regardless of any odd status pairing.
+            "InternalError" | "ServiceUnavailable" | "SlowDown" | "RequestTimeout" => {
+                ProviderError::R2ProviderUnavailable(Some(detail))
             }
-            _ => ProviderError::R2ProviderUnavailable,
+            _ if matches!(status, 401 | 403) => ProviderError::R2ProviderAuth(detail),
+            _ => ProviderError::R2ProviderUnavailable(Some(detail)),
         }
     }
 
@@ -494,20 +539,21 @@ impl S3R2Provider {
                 body: Vec::new(),
             };
             let response = self.send(req, deadline).await?;
-            if response.status().as_u16() == 404 {
-                return Err(ProviderError::R2MultipartInvalid);
-            }
+            // No pre-parsed 404 shortcut: a 404 is `NoSuchUpload`
+            // (typed invalid) OR `NoSuchBucket` (auth/binding) — only
+            // the body's `<Code>` can tell them apart.
             if !response.status().is_success() {
                 return Err(self.s3_error(response, deadline).await);
             }
             let bytes = tokio::time::timeout(deadline, response.bytes())
                 .await
-                .map_err(|_| ProviderError::R2ProviderUnavailable)?
-                .map_err(|_| ProviderError::R2ProviderUnavailable)?;
+                .map_err(|_| ProviderError::R2ProviderUnavailable(None))?
+                .map_err(|_| ProviderError::R2ProviderUnavailable(None))?;
             let page: ListPartsResult = xml_from_str(
-                std::str::from_utf8(&bytes).map_err(|_| ProviderError::R2ProviderUnavailable)?,
+                std::str::from_utf8(&bytes)
+                    .map_err(|_| ProviderError::R2ProviderUnavailable(None))?,
             )
-            .map_err(|_| ProviderError::R2ProviderUnavailable)?;
+            .map_err(|_| ProviderError::R2ProviderUnavailable(None))?;
             for part in page.parts {
                 out.insert(
                     part.part_number,
@@ -552,13 +598,18 @@ impl S3R2Provider {
                 } else {
                     // Object exists but under a different etag — the
                     // state is real but not ours to explain.
-                    Err(ProviderError::R2ResultUnknown)
+                    Err(ProviderError::R2ResultUnknown(None))
                 }
             }
             // HEAD 404: the object definitively did NOT commit — a
             // retryable service failure, not an unknown.
-            Ok(None) => Err(ProviderError::R2ProviderUnavailable),
-            Err(_) => Err(ProviderError::R2ResultUnknown),
+            Ok(None) => Err(ProviderError::R2ProviderUnavailable(None)),
+            // The confirmation itself failed — its detail (e.g. an
+            // upstream auth rejection) is the operator's only window
+            // into WHY the outcome is unconfirmable.
+            Err(e) => Err(ProviderError::R2ResultUnknown(
+                e.upstream_detail().cloned(),
+            )),
         }
     }
 
@@ -596,23 +647,33 @@ impl S3R2Provider {
                 }
             }
             Ok(None) => Err(ProviderError::R2MultipartInvalid),
-            Err(_) => Err(ProviderError::R2ResultUnknown),
+            Err(e) => Err(ProviderError::R2ResultUnknown(
+                e.upstream_detail().cloned(),
+            )),
         }
     }
 
-    /// Read a non-2xx S3 error body (bounded) and map to a typed error.
+    /// Read a non-2xx S3 error body and map to a typed error. The
+    /// upstream `<Code>` drives classification (a 404 is `NoSuchUpload`
+    /// OR `NoSuchBucket` — opposite families — so the status alone
+    /// never classifies); `<Message>` rides the detail payload. An
+    /// unreadable body still classifies by status.
     async fn s3_error(&self, response: reqwest::Response, deadline: Duration) -> ProviderError {
         let status = response.status().as_u16();
-        if status == 404 {
-            return ProviderError::R2MultipartInvalid;
-        }
         let bytes = match tokio::time::timeout(deadline, response.bytes()).await {
             Ok(Ok(b)) => b,
-            _ => return ProviderError::R2ProviderUnavailable,
+            _ => {
+                return Self::classify_upstream_error(
+                    status,
+                    "",
+                    UpstreamDetail::response(status, "", ""),
+                )
+            }
         };
-        let code = Self::xml_error_code(std::str::from_utf8(&bytes).unwrap_or(""));
-        let _ = code; // classify via code table below
-        Self::classify_s3_error_code(&code)
+        let text = std::str::from_utf8(&bytes).unwrap_or("");
+        let code = Self::xml_error_tag(text, "Code");
+        let message = Self::xml_error_tag(text, "Message");
+        Self::classify_upstream_error(status, code, UpstreamDetail::response(status, code, message))
     }
 }
 
@@ -675,16 +736,16 @@ impl R2Provider for S3R2Provider {
                 )
                 .await?;
             if !response.status().is_success() {
-                return Err(ProviderError::R2ProviderUnavailable);
+                return Err(self.s3_error(response, ctx.remaining()).await);
             }
             let body = tokio::time::timeout(ctx.remaining(), response.bytes())
                 .await
-                .map_err(|_| ProviderError::R2ProviderUnavailable)?
-                .map_err(|_| ProviderError::R2ProviderUnavailable)?;
+                .map_err(|_| ProviderError::R2ProviderUnavailable(None))?
+                .map_err(|_| ProviderError::R2ProviderUnavailable(None))?;
             let page: UploadPage = xml_from_str(
-                std::str::from_utf8(&body).map_err(|_| ProviderError::R2ProviderUnavailable)?,
+                std::str::from_utf8(&body).map_err(|_| ProviderError::R2ProviderUnavailable(None))?,
             )
-            .map_err(|_| ProviderError::R2ProviderUnavailable)?;
+            .map_err(|_| ProviderError::R2ProviderUnavailable(None))?;
             if page.uploads.iter().any(|u| u.key.starts_with(&prefix)) {
                 return Ok(true);
             }
@@ -694,13 +755,13 @@ impl R2Provider for S3R2Provider {
             let next = page
                 .next_key_marker
                 .zip(page.next_upload_id_marker)
-                .ok_or(ProviderError::R2ProviderUnavailable)?;
+                .ok_or(ProviderError::R2ProviderUnavailable(None))?;
             if markers.as_ref() == Some(&next) {
-                return Err(ProviderError::R2ProviderUnavailable);
+                return Err(ProviderError::R2ProviderUnavailable(None));
             }
             markers = Some(next);
         }
-        Err(ProviderError::R2ProviderUnavailable)
+        Err(ProviderError::R2ProviderUnavailable(None))
     }
 
     async fn head(
@@ -784,8 +845,8 @@ impl R2Provider for S3R2Provider {
                     loop {
                         let chunk = tokio::time::timeout(ctx.remaining(), resp.chunk())
                             .await
-                            .map_err(|_| ProviderError::R2ProviderUnavailable)?
-                            .map_err(|_| ProviderError::R2ProviderUnavailable)?;
+                            .map_err(|_| Self::transport_error("timeout"))?
+                            .map_err(|_| Self::transport_error("transport"))?;
                         let Some(chunk) = chunk else { break };
                         if bytes.len() as u64 + chunk.len() as u64 > cap {
                             return Err(ProviderError::R2ObjectTooLarge);
@@ -797,12 +858,14 @@ impl R2Provider for S3R2Provider {
                 404 => return Ok(R2GetResult::Missing),
                 412 if only_if.is_some() && attempt == 0 => continue,
                 status => {
-                    return Err(classify_ssec_failure(status, ssec_key)
-                        .unwrap_or(ProviderError::R2ProviderUnavailable))
+                    if let Some(err) = classify_ssec_failure(status, ssec_key) {
+                        return Err(err);
+                    }
+                    return Err(self.s3_error(response, ctx.remaining()).await);
                 }
             }
         }
-        Err(ProviderError::R2ProviderUnavailable)
+        Err(ProviderError::R2ProviderUnavailable(None))
     }
 
     async fn put(
@@ -906,9 +969,12 @@ impl R2Provider for S3R2Provider {
                 headers: extra,
                 body: body.to_vec(),
             };
+            // A transport fault after the write went out is ambiguous —
+            // RESULT_UNKNOWN carrying the transport detail; a typed
+            // upstream rejection below is a definitive failure instead.
             let response = self.send(req, ctx.remaining()).await.map_err(|e| {
-                if e == ProviderError::R2ProviderUnavailable {
-                    ProviderError::R2ResultUnknown
+                if matches!(e, ProviderError::R2ProviderUnavailable(_)) {
+                    ProviderError::R2ResultUnknown(e.upstream_detail().cloned())
                 } else {
                     e
                 }
@@ -923,18 +989,20 @@ impl R2Provider for S3R2Provider {
             if !response.status().is_success() {
                 // S3 PutObject is atomic — a rejection is a known failure,
                 // never an ambiguous commit.
-                return Err(classify_ssec_failure(
+                if let Some(err) = classify_ssec_failure(
                     response.status().as_u16(),
                     options.ssec_key.as_ref(),
-                )
-                .unwrap_or(ProviderError::R2ProviderUnavailable));
+                ) {
+                    return Err(err);
+                }
+                return Err(self.s3_error(response, ctx.remaining()).await);
             }
             // Verify the committed object like upstream's verify_put:
             // head and compare version/size/checksum integrity.
             let headers = self
                 .s3_head(&physical, options.ssec_key.as_ref(), ctx.remaining())
                 .await?
-                .ok_or(ProviderError::R2ProviderUnavailable)?;
+                .ok_or(ProviderError::R2ProviderUnavailable(None))?;
             let committed = self.decode_head(key, &headers, None)?;
             if committed.version != version || committed.size != body.len() as u64 {
                 return Err(ProviderError::R2ObjectMetadataInvalid);
@@ -970,6 +1038,8 @@ impl R2Provider for S3R2Provider {
         struct DeleteError {
             #[serde(rename = "Code")]
             code: String,
+            #[serde(rename = "Message", default)]
+            message: String,
         }
         let physical: Vec<String> = keys
             .iter()
@@ -997,8 +1067,8 @@ impl R2Provider for S3R2Provider {
             body: xml.into_bytes(),
         };
         let response = self.send(req, ctx.remaining()).await.map_err(|e| {
-            if e == ProviderError::R2ProviderUnavailable {
-                ProviderError::R2ResultUnknown
+            if matches!(e, ProviderError::R2ProviderUnavailable(_)) {
+                ProviderError::R2ResultUnknown(e.upstream_detail().cloned())
             } else {
                 e
             }
@@ -1006,18 +1076,26 @@ impl R2Provider for S3R2Provider {
         if !response.status().is_success() {
             // DeleteObject failures are per-key and deterministic —
             // the object was not deleted.
-            return Err(ProviderError::R2ProviderUnavailable);
+            return Err(self.s3_error(response, ctx.remaining()).await);
         }
         let bytes = tokio::time::timeout(ctx.remaining(), response.bytes())
             .await
-            .map_err(|_| ProviderError::R2ResultUnknown)?
-            .map_err(|_| ProviderError::R2ResultUnknown)?;
+            .map_err(|_| ProviderError::R2ResultUnknown(None))?
+            .map_err(|_| ProviderError::R2ResultUnknown(None))?;
         let parsed: DeleteResult = xml_from_str(
-            std::str::from_utf8(&bytes).map_err(|_| ProviderError::R2ProviderUnavailable)?,
+            std::str::from_utf8(&bytes).map_err(|_| ProviderError::R2ProviderUnavailable(None))?,
         )
-        .map_err(|_| ProviderError::R2ProviderUnavailable)?;
-        if parsed.errors.iter().any(|e| e.code != "NoSuchKey") {
-            return Err(ProviderError::R2ProviderUnavailable);
+        .map_err(|_| ProviderError::R2ProviderUnavailable(None))?;
+        if let Some(err) = parsed.errors.iter().find(|e| e.code != "NoSuchKey") {
+            // Per-key errors embed no HTTP status of their own — the
+            // batch answered 200 — but their code still classifies:
+            // a credential rejection must not masquerade as a
+            // retryable service fault here either.
+            return Err(Self::classify_upstream_error(
+                200,
+                &err.code,
+                UpstreamDetail::without_status(&err.code, &err.message),
+            ));
         }
         Ok(())
     }
@@ -1078,16 +1156,16 @@ impl R2Provider for S3R2Provider {
             };
             let response = self.send(req, ctx.remaining()).await?;
             if !response.status().is_success() {
-                return Err(ProviderError::R2ProviderUnavailable);
+                return Err(self.s3_error(response, ctx.remaining()).await);
             }
             let bytes = tokio::time::timeout(ctx.remaining(), response.bytes())
                 .await
-                .map_err(|_| ProviderError::R2ProviderUnavailable)?
-                .map_err(|_| ProviderError::R2ProviderUnavailable)?;
+                .map_err(|_| ProviderError::R2ProviderUnavailable(None))?
+                .map_err(|_| ProviderError::R2ProviderUnavailable(None))?;
             let page: ListBucketResult = xml_from_str(
-                std::str::from_utf8(&bytes).map_err(|_| ProviderError::R2ProviderUnavailable)?,
+                std::str::from_utf8(&bytes).map_err(|_| ProviderError::R2ProviderUnavailable(None))?,
             )
-            .map_err(|_| ProviderError::R2ProviderUnavailable)?;
+            .map_err(|_| ProviderError::R2ProviderUnavailable(None))?;
             scanned += page.contents.len();
             for object in &page.contents {
                 let Some(logical) = object.key.strip_prefix(&root) else {
@@ -1158,7 +1236,7 @@ impl R2Provider for S3R2Provider {
                     let headers = self
                         .s3_head(&physical, None, ctx.remaining())
                         .await?
-                        .ok_or(ProviderError::R2ProviderUnavailable)?;
+                        .ok_or(ProviderError::R2ProviderUnavailable(None))?;
                     objects.push(self.decode_head(&meta.key, &headers, None)?);
                 }
             }
@@ -1247,14 +1325,14 @@ impl R2Provider for S3R2Provider {
         }
         let bytes = tokio::time::timeout(ctx.remaining(), response.bytes())
             .await
-            .map_err(|_| ProviderError::R2ProviderUnavailable)?
-            .map_err(|_| ProviderError::R2ProviderUnavailable)?;
+            .map_err(|_| ProviderError::R2ProviderUnavailable(None))?
+            .map_err(|_| ProviderError::R2ProviderUnavailable(None))?;
         let parsed: InitiateResult = xml_from_str(
-            std::str::from_utf8(&bytes).map_err(|_| ProviderError::R2ProviderUnavailable)?,
+            std::str::from_utf8(&bytes).map_err(|_| ProviderError::R2ProviderUnavailable(None))?,
         )
-        .map_err(|_| ProviderError::R2ProviderUnavailable)?;
+        .map_err(|_| ProviderError::R2ProviderUnavailable(None))?;
         if parsed.upload_id.is_empty() {
-            return Err(ProviderError::R2ProviderUnavailable);
+            return Err(ProviderError::R2ProviderUnavailable(None));
         }
         if let Some(ssec) = &options.ssec_key {
             self.multipart_ssec
@@ -1301,7 +1379,10 @@ impl R2Provider for S3R2Provider {
             };
             let response = match self.send(req, ctx.remaining()).await {
                 Ok(r) => r,
-                Err(e) if attempt == 0 && e == ProviderError::R2ProviderUnavailable => {
+                // Transport faults only: a typed rejection (auth,
+                // multipart-invalid) is deterministic — retrying it
+                // would just double the upstream load.
+                Err(e) if attempt == 0 && matches!(e, ProviderError::R2ProviderUnavailable(_)) => {
                     continue;
                 }
                 Err(e) => return Err(e),
@@ -1313,7 +1394,7 @@ impl R2Provider for S3R2Provider {
                         .get(reqwest::header::ETAG)
                         .and_then(|v| v.to_str().ok())
                         .map(|v| v.trim_matches('"').to_string())
-                        .ok_or(ProviderError::R2ProviderUnavailable)?;
+                        .ok_or(ProviderError::R2ProviderUnavailable(None))?;
                     return Ok(R2UploadedPart { part_number, etag });
                 }
                 status => {
@@ -1321,14 +1402,14 @@ impl R2Provider for S3R2Provider {
                         return Err(err);
                     }
                     let err = self.s3_error(response, ctx.remaining()).await;
-                    if err == ProviderError::R2ProviderUnavailable && attempt == 0 {
+                    if matches!(err, ProviderError::R2ProviderUnavailable(_)) && attempt == 0 {
                         continue;
                     }
                     return Err(err);
                 }
             }
         }
-        Err(ProviderError::R2ProviderUnavailable)
+        Err(ProviderError::R2ProviderUnavailable(None))
     }
 
     async fn complete_multipart(
@@ -1444,7 +1525,7 @@ impl R2Provider for S3R2Provider {
             Ok(r) => r,
             Err(e) => {
                 return match e {
-                    ProviderError::R2ProviderUnavailable => {
+                    ProviderError::R2ProviderUnavailable(_) => {
                         self.confirm_ambiguous_complete(ctx, &physical, key, &expected_etag, ssec)
                             .await
                     }
@@ -1455,8 +1536,8 @@ impl R2Provider for S3R2Provider {
         let status = response.status().as_u16();
         let bytes = tokio::time::timeout(ctx.remaining(), response.bytes())
             .await
-            .map_err(|_| ProviderError::R2ResultUnknown)?
-            .map_err(|_| ProviderError::R2ResultUnknown)?;
+            .map_err(|_| ProviderError::R2ResultUnknown(None))?
+            .map_err(|_| ProviderError::R2ResultUnknown(None))?;
         let text = std::str::from_utf8(&bytes).unwrap_or("");
         // Commit semantics on Complete (W5-r3/P0-1): AWS documents that
         // InternalError — AND its 200-embedded variant — may still have
@@ -1469,7 +1550,17 @@ impl R2Provider for S3R2Provider {
             if let Some(err) = classify_ssec_failure(status, ssec) {
                 return Err(err);
             }
-            let code = Self::xml_error_code(text);
+            let code = Self::xml_error_tag(text, "Code");
+            let message = Self::xml_error_tag(text, "Message");
+            // A 200-embedded error's HTTP status is meaningless — the
+            // detail reports the bare code; a real error status rides
+            // along otherwise.
+            let detail = if (200..300).contains(&status) {
+                UpstreamDetail::without_status(code, message)
+            } else {
+                UpstreamDetail::response(status, code, message)
+            };
+            let classified = Self::classify_upstream_error(status, code, detail);
             return if code == "NoSuchUpload" {
                 // W5-r4: on a retry the consumed upload is the sign of a
                 // prior successful commit — verify via HEAD against the
@@ -1479,11 +1570,16 @@ impl R2Provider for S3R2Provider {
                     .await;
                 self.forget_upload_key(upload_id);
                 out
-            } else if matches!(
-                Self::classify_s3_error_code(&code),
-                ProviderError::R2MultipartInvalid
-            ) {
+            } else if matches!(classified, ProviderError::R2MultipartInvalid) {
                 Err(ProviderError::R2MultipartInvalid)
+            } else if matches!(classified, ProviderError::R2ProviderAuth(_))
+                && !(200..300).contains(&status)
+            {
+                // A non-2xx credential/binding rejection is evaluated
+                // before execution — Complete never ran, the outcome
+                // is definitively not committed, and no confirmation
+                // HEAD (which would hit the same rejection) is needed.
+                Err(classified)
             } else {
                 self.confirm_ambiguous_complete(ctx, &physical, key, &expected_etag, ssec)
                     .await
@@ -1515,13 +1611,13 @@ impl R2Provider for S3R2Provider {
                     .map(|v| v.trim_matches('"').to_string())
                     .unwrap_or_default();
                 if !etag_matches(&head_etag, &result_etag) {
-                    return Err(ProviderError::R2ResultUnknown);
+                    return Err(ProviderError::R2ResultUnknown(None));
                 }
                 let committed = self.decode_head(key, &headers, None)?.completed_multipart();
                 self.forget_upload_key(upload_id);
                 Ok(Some(committed))
             }
-            None => Err(ProviderError::R2ResultUnknown),
+            None => Err(ProviderError::R2ResultUnknown(None)),
         }
     }
 
@@ -1544,17 +1640,17 @@ impl R2Provider for S3R2Provider {
             body: Vec::new(),
         };
         let response = self.send(req, ctx.remaining()).await?;
-        match response.status().as_u16() {
-            204 => {
-                self.forget_upload_key(upload_id);
-                Ok(())
-            }
-            404 => {
-                self.forget_upload_key(upload_id);
-                Err(ProviderError::R2MultipartInvalid)
-            }
-            _ => Err(self.s3_error(response, ctx.remaining()).await),
+        if response.status().as_u16() == 204 {
+            self.forget_upload_key(upload_id);
+            return Ok(());
         }
+        // 404 is `NoSuchUpload` (typed invalid) OR `NoSuchBucket`
+        // (auth/binding) — the body's `<Code>` decides inside s3_error.
+        let err = self.s3_error(response, ctx.remaining()).await;
+        if matches!(err, ProviderError::R2MultipartInvalid) {
+            self.forget_upload_key(upload_id);
+        }
+        Err(err)
     }
 }
 
@@ -1633,16 +1729,16 @@ impl S3R2Provider {
             };
             let response = self.send(req, deadline).await?;
             if !response.status().is_success() {
-                return Err(ProviderError::R2ProviderUnavailable);
+                return Err(self.s3_error(response, deadline).await);
             }
             let bytes = tokio::time::timeout(deadline, response.bytes())
                 .await
-                .map_err(|_| ProviderError::R2ProviderUnavailable)?
-                .map_err(|_| ProviderError::R2ProviderUnavailable)?;
+                .map_err(|_| ProviderError::R2ProviderUnavailable(None))?
+                .map_err(|_| ProviderError::R2ProviderUnavailable(None))?;
             let page: ListBucketResult = xml_from_str(
-                std::str::from_utf8(&bytes).map_err(|_| ProviderError::R2ProviderUnavailable)?,
+                std::str::from_utf8(&bytes).map_err(|_| ProviderError::R2ProviderUnavailable(None))?,
             )
-            .map_err(|_| ProviderError::R2ProviderUnavailable)?;
+            .map_err(|_| ProviderError::R2ProviderUnavailable(None))?;
             let batch: Vec<String> = page
                 .contents
                 .iter()
@@ -1698,6 +1794,8 @@ impl S3R2Provider {
         struct DeleteError {
             #[serde(rename = "Code")]
             code: String,
+            #[serde(rename = "Message", default)]
+            message: String,
         }
         let body = DeleteBody {
             objects: physical
@@ -1721,25 +1819,29 @@ impl S3R2Provider {
             body: xml.into_bytes(),
         };
         let response = self.send(req, deadline).await.map_err(|e| {
-            if e == ProviderError::R2ProviderUnavailable {
-                ProviderError::R2ResultUnknown
+            if matches!(e, ProviderError::R2ProviderUnavailable(_)) {
+                ProviderError::R2ResultUnknown(e.upstream_detail().cloned())
             } else {
                 e
             }
         })?;
         if !response.status().is_success() {
-            return Err(ProviderError::R2ProviderUnavailable);
+            return Err(self.s3_error(response, deadline).await);
         }
         let bytes = tokio::time::timeout(deadline, response.bytes())
             .await
-            .map_err(|_| ProviderError::R2ResultUnknown)?
-            .map_err(|_| ProviderError::R2ResultUnknown)?;
+            .map_err(|_| ProviderError::R2ResultUnknown(None))?
+            .map_err(|_| ProviderError::R2ResultUnknown(None))?;
         let parsed: DeleteResult = xml_from_str(
-            std::str::from_utf8(&bytes).map_err(|_| ProviderError::R2ProviderUnavailable)?,
+            std::str::from_utf8(&bytes).map_err(|_| ProviderError::R2ProviderUnavailable(None))?,
         )
-        .map_err(|_| ProviderError::R2ProviderUnavailable)?;
-        if parsed.errors.iter().any(|e| e.code != "NoSuchKey") {
-            return Err(ProviderError::R2ProviderUnavailable);
+        .map_err(|_| ProviderError::R2ProviderUnavailable(None))?;
+        if let Some(err) = parsed.errors.iter().find(|e| e.code != "NoSuchKey") {
+            return Err(Self::classify_upstream_error(
+                200,
+                &err.code,
+                UpstreamDetail::without_status(&err.code, &err.message),
+            ));
         }
         Ok(())
     }
@@ -1794,19 +1896,19 @@ impl S3R2Provider {
             };
             let response = self.send(req, deadline).await?;
             if !response.status().is_success() {
-                return Err(ProviderError::R2ProviderUnavailable);
+                return Err(self.s3_error(response, deadline).await);
             }
             let bytes = tokio::time::timeout(deadline, response.bytes())
                 .await
-                .map_err(|_| ProviderError::R2ProviderUnavailable)?
-                .map_err(|_| ProviderError::R2ProviderUnavailable)?;
+                .map_err(|_| ProviderError::R2ProviderUnavailable(None))?
+                .map_err(|_| ProviderError::R2ProviderUnavailable(None))?;
             let page: ListUploadsResult = xml_from_str(
-                std::str::from_utf8(&bytes).map_err(|_| ProviderError::R2ProviderUnavailable)?,
+                std::str::from_utf8(&bytes).map_err(|_| ProviderError::R2ProviderUnavailable(None))?,
             )
-            .map_err(|_| ProviderError::R2ProviderUnavailable)?;
+            .map_err(|_| ProviderError::R2ProviderUnavailable(None))?;
             for upload in &page.uploads {
                 if aborted >= cap {
-                    return Err(ProviderError::R2ProviderUnavailable);
+                    return Err(ProviderError::R2ProviderUnavailable(None));
                 }
                 let req = SignedRequest {
                     method: reqwest::Method::DELETE,
@@ -1821,7 +1923,7 @@ impl S3R2Provider {
                 };
                 let response = self.send(req, deadline).await?;
                 if !(response.status().is_success() || response.status().as_u16() == 404) {
-                    return Err(ProviderError::R2ProviderUnavailable);
+                    return Err(self.s3_error(response, deadline).await);
                 }
                 self.forget_upload_key(&upload.upload_id);
                 aborted += 1;
@@ -1834,7 +1936,7 @@ impl S3R2Provider {
             if key_marker.is_none() && upload_id_marker.is_none() {
                 // Truncated but no resume markers — backend contract
                 // violation; fail closed, never silently incomplete.
-                return Err(ProviderError::R2ProviderUnavailable);
+                return Err(ProviderError::R2ProviderUnavailable(None));
             }
         }
     }

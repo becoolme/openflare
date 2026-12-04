@@ -437,14 +437,16 @@ impl StoragePurgeExecutor {
                 })),
                 error: None,
             },
-            Err(e) => failed(op, &format!("purge backend error: {}", e.code())),
+            Err(e) => failed(op, &format!("purge backend error: {}", e.op_error_text())),
         }
     }
 }
 
 fn failed(op: &CellOp, error: &str) -> CellOpAck {
-    // Bounded fixed-phrase errors — the server persists them on the
-    // registry row; backend detail never leaks beyond the error code.
+    // Bounded errors — the server persists them on the registry row.
+    // Provider errors render as their stable code plus sanitized
+    // upstream detail (`ProviderError::op_error_text`); raw backend
+    // output never crosses into this string.
     CellOpAck {
         seq: op.seq,
         status: "FAILED",

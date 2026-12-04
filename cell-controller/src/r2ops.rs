@@ -80,8 +80,12 @@ fn failed(op: &CellOp, error: &str) -> CellOpAck {
 }
 
 fn provider_failed(op: &CellOp, e: ProviderError) -> CellOpAck {
-    // Fixed `R2_*` wire vocabulary — never backend internals.
-    failed(op, e.code())
+    // The stable `R2_*` code is a strict prefix; sanitized upstream
+    // detail (status + S3 code + capped message — never credentials,
+    // endpoint URLs, or control characters) may follow it. Consumers
+    // treat the op error as display text, and prefix/token matching on
+    // the fixed vocabulary keeps working.
+    failed(op, &e.op_error_text())
 }
 
 fn done(op: &CellOp, result: serde_json::Value) -> CellOpAck {
@@ -248,7 +252,10 @@ impl R2OpsExecutor {
             .await
         {
             Ok(active) => done(op, serde_json::json!({"emptyUploads":!active})),
-            Err(_) => failed(op, "Could not check unfinished multipart uploads"),
+            Err(e) => failed(
+                op,
+                &format!("Could not check unfinished multipart uploads: {}", e.op_error_text()),
+            ),
         }
     }
 
@@ -329,13 +336,22 @@ impl R2OpsExecutor {
                         .await
                     {
                         Ok(Some(_)) => {}
-                        _ => return failed(op, "Remote conditional test write failed"),
+                        Err(e) => {
+                            return failed(
+                                op,
+                                &format!(
+                                    "Remote conditional test write failed: {}",
+                                    e.op_error_text()
+                                ),
+                            )
+                        }
+                        _ => return failed(op, "Remote conditional test write rejected"),
                     }
                     let read = self
                         .backend
                         .data_get(&scope.tenant_id, &scope.bucket_id, &key, 1024, R2_OP_BUDGET)
                         .await;
-                    if self
+                    if let Err(e) = self
                         .backend
                         .data_delete(
                             &scope.tenant_id,
@@ -344,12 +360,20 @@ impl R2OpsExecutor {
                             R2_OP_BUDGET,
                         )
                         .await
-                        .is_err()
                     {
-                        return failed(op, &format!("Cleanup failed for {key}"));
+                        return failed(
+                            op,
+                            &format!("Cleanup failed for {key}: {}", e.op_error_text()),
+                        );
                     }
                     if !matches!(read,Ok(R2GetResult::Body(_,ref body)) if body==bytes) {
-                        return failed(op, "Remote read-back failed");
+                        return match read {
+                            Err(e) => failed(
+                                op,
+                                &format!("Remote read-back failed: {}", e.op_error_text()),
+                            ),
+                            _ => failed(op, "Remote read-back failed"),
+                        };
                     }
                 }
                 done(
@@ -357,7 +381,10 @@ impl R2OpsExecutor {
                     serde_json::json!({"reachable":true,"readWrite":p.write_test,"empty":page.objects.is_empty() && page.delimited_prefixes.is_empty()}),
                 )
             }
-            Err(_) => failed(op, "Remote bucket listing failed"),
+            Err(e) => failed(
+                op,
+                &format!("Remote bucket listing failed: {}", e.op_error_text()),
+            ),
         }
     }
 
@@ -752,6 +779,30 @@ mod tests {
             .execute(&op("R2_LIST", with(serde_json::json!({"prefix": "dir/"}))))
             .await;
         assert_eq!(a.result.unwrap()["objects"].as_array().unwrap().len(), 0);
+    }
+
+    #[test]
+    fn provider_error_text_keeps_stable_code_prefix_then_detail() {
+        // The op error is display-oriented free text, but consumers
+        // matching the fixed `R2_*` vocabulary rely on the code being
+        // a strict prefix; sanitized upstream detail follows it.
+        use vrt_provider::error::UpstreamDetail;
+        let ack = provider_failed(
+            &op("R2_LIST", scope()),
+            ProviderError::R2ProviderAuth(UpstreamDetail::response(
+                403,
+                "AccessDenied",
+                "Access Denied",
+            )),
+        );
+        assert_eq!(ack.status, "FAILED");
+        assert_eq!(
+            ack.error.as_deref(),
+            Some("R2_PROVIDER_AUTH: upstream 403 AccessDenied: Access Denied")
+        );
+        // Variants without detail render the bare code exactly as before.
+        let ack = provider_failed(&op("R2_LIST", scope()), ProviderError::R2InvalidOptions);
+        assert_eq!(ack.error.as_deref(), Some("R2_INVALID_OPTIONS"));
     }
 
     #[tokio::test]

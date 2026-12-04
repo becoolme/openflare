@@ -784,6 +784,8 @@ enum CompleteFault {
     GarbageXml,
     /// 200 + `<CompleteMultipartUploadResult><ETag></ETag>…`.
     EmptyEtag,
+    /// 403 + `<Error><Code>AccessDenied</Code>…` — credential failure.
+    AccessDenied,
 }
 type HashMapCompat = BTreeMap<String, (Vec<(String, String)>, String, Vec<u8>)>;
 
@@ -991,6 +993,12 @@ fn mock_s3() -> (std::net::SocketAddr, Arc<Mutex<MockMp>>) {
                                         &[],
                                         b"<CompleteMultipartUploadResult><ETag></ETag></CompleteMultipartUploadResult>",
                                     ),
+                                    CompleteFault::AccessDenied => respond(
+                                        &mut stream,
+                                        "403 Forbidden",
+                                        &[],
+                                        b"<Error><Code>AccessDenied</Code><Message>Access Denied</Message></Error>",
+                                    ),
                                 }
                                 return;
                             }
@@ -1125,7 +1133,7 @@ async fn s3_complete_embedded_error_is_typed() {
     assert!(matches!(
         p.complete_multipart(&c, "k", &up, &[part(1, &part_md5(b"x"))])
             .await,
-        Err(ProviderError::R2ProviderUnavailable)
+        Err(ProviderError::R2ProviderUnavailable(_))
     ));
     // 200 + embedded NoSuchUpload → multipart-invalid.
     let up2 = p
@@ -1180,7 +1188,7 @@ async fn s3_complete_ambiguous_uncommitted_is_unavailable() {
     state.lock().unwrap().drop_next_complete = Some(false);
     assert!(matches!(
         p.complete_multipart(&c, "k", &up, &[pp]).await,
-        Err(ProviderError::R2ProviderUnavailable)
+        Err(ProviderError::R2ProviderUnavailable(_))
     ));
 }
 
@@ -1205,7 +1213,7 @@ async fn s3_complete_ambiguous_unconfirmable_is_result_unknown() {
     }
     assert!(matches!(
         p.complete_multipart(&c, "k", &up, &[pp]).await,
-        Err(ProviderError::R2ResultUnknown)
+        Err(ProviderError::R2ResultUnknown(_))
     ));
 }
 
@@ -1232,7 +1240,7 @@ async fn s3_complete_retry_after_committed_fault_is_idempotent() {
     assert!(matches!(
         p.complete_multipart(&c, "k", &up, std::slice::from_ref(&pp))
             .await,
-        Err(ProviderError::R2ResultUnknown)
+        Err(ProviderError::R2ResultUnknown(_))
     ));
 
     // Retry with the SAME parts → idempotent success.
@@ -1296,10 +1304,43 @@ async fn s3_complete_service_faults_route_through_head() {
         state.lock().unwrap().complete_fault = Some((fault, false));
         let res = p.complete_multipart(&c, "k2", &up, &[pp]).await;
         assert!(
-            matches!(res, Err(ProviderError::R2ProviderUnavailable)),
+            matches!(res, Err(ProviderError::R2ProviderUnavailable(_))),
             "fault {fault:?} uncommitted → {res:?}"
         );
     }
+}
+
+#[tokio::test]
+async fn s3_complete_auth_rejection_is_typed_auth_not_unknown() {
+    // A non-2xx credential rejection is evaluated before execution —
+    // the complete definitively did NOT commit, so the answer is the
+    // typed auth error with its upstream detail, never UNKNOWN (the
+    // commit is not ambiguous) and never UNAVAILABLE (not a service
+    // fault, never retryable).
+    let (addr, state) = mock_s3();
+    let p = s3_provider(addr);
+    let c = ctx_for(TENANT, BUCKET);
+    let up = p
+        .create_multipart(&c, "k", &Default::default())
+        .await
+        .unwrap()
+        .upload_id;
+    let pp = p.upload_part(&c, "k", &up, 1, b"data", None).await.unwrap();
+    state.lock().unwrap().complete_fault = Some((CompleteFault::AccessDenied, false));
+    let res = p.complete_multipart(&c, "k", &up, &[pp]).await;
+    let Err(err) = res else {
+        panic!("expected failure, got {res:?}")
+    };
+    assert!(
+        matches!(err, ProviderError::R2ProviderAuth(_)),
+        "got {err:?}"
+    );
+    assert!(!err.result_unknown());
+    assert!(!err.retryable_in(ResourceKind::R2));
+    assert_eq!(
+        err.op_error_text(),
+        "R2_PROVIDER_AUTH: upstream 403 AccessDenied: Access Denied"
+    );
 }
 
 #[tokio::test]

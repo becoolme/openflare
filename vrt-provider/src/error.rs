@@ -9,6 +9,98 @@ use crate::limits::ERROR_HEADER;
 use axum::body::Body;
 use axum::http::{header, HeaderName, HeaderValue, Response, StatusCode};
 
+/// Cap on the upstream `<Message>` characters carried in operator-facing
+/// detail — enough to read the cause, small enough that a hostile or
+/// broken backend cannot flood op-error fields or logs.
+pub const UPSTREAM_MESSAGE_MAX_CHARS: usize = 200;
+/// Cap on the upstream machine token (`<Code>`) — real S3 codes are
+/// short CamelCase; anything longer is junk, not signal.
+const UPSTREAM_CODE_MAX_CHARS: usize = 64;
+
+/// Sanitized detail of an object-backend failure, attached to
+/// [`ProviderError::R2ProviderUnavailable`] / [`ProviderError::R2ProviderAuth`]
+/// for operator diagnostics. Carried INSIDE the typed error so it
+/// survives every `?` hop to the cell-op executor, but never rendered
+/// into the binding-facing wire contract (`code()`/Display stay the
+/// bare stable token).
+///
+/// Construction is the sanitization point: control characters are
+/// stripped (the text crosses JSON into consoles and logs) and both
+/// fields are length-capped. Credentials, signed headers and endpoint
+/// URLs never enter this type — transport faults reduce to a fixed
+/// class token (`timeout` / `connect` / `transport`) because reqwest
+/// error strings embed the backend URL.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct UpstreamDetail {
+    /// HTTP status the backend returned; `None` when no response
+    /// arrived (transport fault) or the status is meaningless (per-key
+    /// errors embedded in a `200` batch response).
+    pub status: Option<u16>,
+    /// Backend machine token — the S3 `<Code>` — or a fixed transport
+    /// class token. Empty when the backend said nothing parseable.
+    pub code: String,
+    /// Truncated, control-stripped backend `<Message>`.
+    pub message: String,
+}
+
+fn sanitize_token(text: &str, max_chars: usize) -> String {
+    text.chars()
+        .filter(|c| !c.is_control())
+        .take(max_chars)
+        .collect()
+}
+
+impl UpstreamDetail {
+    /// Detail from an upstream error response (status + parsed XML).
+    pub fn response(status: u16, code: &str, message: &str) -> Self {
+        Self {
+            status: Some(status),
+            code: sanitize_token(code, UPSTREAM_CODE_MAX_CHARS),
+            message: sanitize_token(message, UPSTREAM_MESSAGE_MAX_CHARS),
+        }
+    }
+
+    /// Detail for a failure with no meaningful HTTP status — per-key
+    /// errors embedded in a batch `200`, or local observations.
+    pub fn without_status(code: &str, message: &str) -> Self {
+        Self {
+            status: None,
+            code: sanitize_token(code, UPSTREAM_CODE_MAX_CHARS),
+            message: sanitize_token(message, UPSTREAM_MESSAGE_MAX_CHARS),
+        }
+    }
+
+    /// Detail for a transport-layer fault. `class` is a fixed token
+    /// (`timeout` / `connect` / `transport`) — never the raw error
+    /// string, which embeds the backend endpoint URL.
+    pub fn transport(class: &'static str) -> Self {
+        Self {
+            status: None,
+            code: class.to_string(),
+            message: String::new(),
+        }
+    }
+}
+
+impl std::fmt::Display for UpstreamDetail {
+    /// `upstream 403 AccessDenied: Access Denied` — status and message
+    /// drop out when absent, so a transport timeout reads plain
+    /// `upstream timeout`.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("upstream")?;
+        if let Some(status) = self.status {
+            write!(f, " {status}")?;
+        }
+        if !self.code.is_empty() {
+            write!(f, " {}", self.code)?;
+        }
+        if !self.message.is_empty() {
+            write!(f, ": {}", self.message)?;
+        }
+        Ok(())
+    }
+}
+
 /// Reason an authorization check failed. Internal, structured-logging only —
 /// never serialized into an error response (uniform `403` denial).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -148,12 +240,33 @@ pub enum ProviderError {
     /// R2 capacity is temporarily saturated.
     #[error("R2_OVERLOADED")]
     R2Overloaded,
-    /// The configured object backend is unavailable or timed out.
+    /// The configured object backend is unavailable or timed out —
+    /// a transient service fault, always retryable. The payload is
+    /// sanitized upstream detail for operator diagnostics; `None`
+    /// where no upstream interaction produced it (local backends,
+    /// backend contract violations).
     #[error("R2_PROVIDER_UNAVAILABLE")]
-    R2ProviderUnavailable,
-    /// An R2 mutation may have committed before its result was observed.
+    R2ProviderUnavailable(Option<UpstreamDetail>),
+    /// The object backend definitively rejected the request on
+    /// authentication/authorization/bucket-binding grounds:
+    /// `AccessDenied`, `InvalidAccessKeyId`, `SignatureDoesNotMatch`,
+    /// `InvalidBucketName`, `NoSuchBucket`, or any bare 401/403.
+    /// NEVER retryable — retrying a credential or binding rejection
+    /// cannot succeed without human intervention, unlike
+    /// `PG_CREDENTIAL_EXPIRED` (whose plane-delivered credentials
+    /// converge automatically on the next sync). Bucket-binding codes
+    /// are classed here because they share the same operator semantics:
+    /// a permanent upstream rejection that only reconfiguration fixes;
+    /// the detail payload always disambiguates the exact upstream cause.
+    #[error("R2_PROVIDER_AUTH")]
+    R2ProviderAuth(UpstreamDetail),
+    /// An R2 mutation may have committed before its result was
+    /// observed. The payload is the sanitized detail of the fault that
+    /// made the outcome unconfirmable (e.g. the confirmation HEAD's
+    /// own upstream rejection) — diagnostics only; the commit ambiguity
+    /// this code signals is unchanged by it.
     #[error("R2_RESULT_UNKNOWN")]
-    R2ResultUnknown,
+    R2ResultUnknown(Option<UpstreamDetail>),
     /// Stored R2 object metadata failed integrity validation.
     #[error("R2_OBJECT_METADATA_INVALID")]
     R2ObjectMetadataInvalid,
@@ -225,8 +338,9 @@ impl ProviderError {
             Self::R2CursorInvalid => "R2_CURSOR_INVALID",
             Self::R2PreconditionFailed => "R2_PRECONDITION_FAILED",
             Self::R2Overloaded => "R2_OVERLOADED",
-            Self::R2ProviderUnavailable => "R2_PROVIDER_UNAVAILABLE",
-            Self::R2ResultUnknown => "R2_RESULT_UNKNOWN",
+            Self::R2ProviderUnavailable(_) => "R2_PROVIDER_UNAVAILABLE",
+            Self::R2ProviderAuth(_) => "R2_PROVIDER_AUTH",
+            Self::R2ResultUnknown(_) => "R2_RESULT_UNKNOWN",
             Self::R2ObjectMetadataInvalid => "R2_OBJECT_METADATA_INVALID",
             Self::PgCredentialUnavailable => "PG_CREDENTIAL_UNAVAILABLE",
             Self::PgCredentialExpired => "PG_CREDENTIAL_EXPIRED",
@@ -271,14 +385,19 @@ impl ProviderError {
             Self::PgTenantGone => StatusCode::NOT_FOUND,
             Self::PgWriteFenced => StatusCode::CONFLICT,
             Self::PgRateLimited => StatusCode::TOO_MANY_REQUESTS,
+            // 502, not 503: the backend answered with a definitive
+            // rejection — nothing about the service is transiently
+            // unavailable, and the body's `retryable:false` is the
+            // authoritative signal.
+            Self::R2ProviderAuth(_) => StatusCode::BAD_GATEWAY,
             Self::ResourceUnavailable
             | Self::KvBusy
             | Self::KvStorageFull
             | Self::KvUnavailable
             | Self::KvResultUnknown
             | Self::R2Overloaded
-            | Self::R2ProviderUnavailable
-            | Self::R2ResultUnknown
+            | Self::R2ProviderUnavailable(_)
+            | Self::R2ResultUnknown(_)
             | Self::PgCredentialUnavailable
             | Self::PgCredentialExpired
             | Self::PgBackendUnavailable
@@ -296,12 +415,14 @@ impl ProviderError {
         use crate::context::ResourceKind;
         match product {
             ResourceKind::Kv => matches!(self, Self::Protocol | Self::ResourceUnavailable),
+            // `R2ProviderAuth` is deliberately absent: a credential or
+            // bucket-binding rejection can never succeed on retry.
             ResourceKind::R2 => matches!(
                 self,
                 Self::ResourceUnavailable
                     | Self::R2Overloaded
-                    | Self::R2ProviderUnavailable
-                    | Self::R2ResultUnknown
+                    | Self::R2ProviderUnavailable(_)
+                    | Self::R2ResultUnknown(_)
             ),
             ResourceKind::Assets
             | ResourceKind::D1
@@ -328,7 +449,7 @@ impl ProviderError {
     pub fn result_unknown(&self) -> bool {
         matches!(
             self,
-            Self::KvResultUnknown | Self::R2ResultUnknown | Self::PgResultUnknown
+            Self::KvResultUnknown | Self::R2ResultUnknown(_) | Self::PgResultUnknown
         )
     }
 
@@ -337,6 +458,30 @@ impl ProviderError {
         match self {
             Self::Forbidden(reason) => Some(reason.as_str()),
             _ => None,
+        }
+    }
+
+    /// Sanitized upstream detail, when the error carries it.
+    pub fn upstream_detail(&self) -> Option<&UpstreamDetail> {
+        match self {
+            Self::R2ProviderUnavailable(detail) => detail.as_ref(),
+            Self::R2ProviderAuth(detail) => Some(detail),
+            Self::R2ResultUnknown(detail) => detail.as_ref(),
+            _ => None,
+        }
+    }
+
+    /// Operator-facing error text for cell-op error fields and logs:
+    /// the stable wire code first — a strict prefix, so consumers
+    /// matching the fixed `R2_*` vocabulary are unaffected — followed
+    /// by sanitized upstream detail when present
+    /// (`R2_PROVIDER_AUTH: upstream 403 AccessDenied: Access Denied`).
+    /// Never contains credentials, backend URLs, or control characters;
+    /// the detail is length-capped at construction.
+    pub fn op_error_text(&self) -> String {
+        match self.upstream_detail() {
+            Some(detail) => format!("{}: {detail}", self.code()),
+            None => self.code().to_string(),
         }
     }
 }
