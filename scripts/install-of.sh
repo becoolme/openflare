@@ -63,8 +63,25 @@ if [ -z "$tag" ]; then
   api=${OF_RELEASES_API_URL:-https://api.github.com/repos/$repo/releases?per_page=30}
   curl -fsSL --retry 3 -H 'Accept: application/vnd.github+json' "$api" -o "$tmp/releases.json" ||
     fail "could not list releases for $repo"
-  tag=$(sed -n 's/[[:space:]]*"tag_name"[[:space:]]*:[[:space:]]*"\(of-v[A-Za-z0-9._-]*\)".*/\1/p' "$tmp/releases.json" | head -n 1)
-  [ -n "$tag" ] || fail "no of-v* release found for $repo"
+  # Pick the highest stable of-vX.Y.Z release, not merely the first
+  # release object. GitHub's API is one compact JSON line; split at
+  # tag_name so each release prefix can be filtered without depending on
+  # key order. Drafts and prereleases must not become the default install.
+  tag=$(
+    tr '\n' ' ' < "$tmp/releases.json" |
+      sed -e 's/"tag_name"[[:space:]]*:[[:space:]]*/\n"tag_name":/g' \
+          -e 's/"draft"[[:space:]]*:[[:space:]]*/"draft":/g' \
+          -e 's/"prerelease"[[:space:]]*:[[:space:]]*/"prerelease":/g' |
+      grep '^"tag_name":"of-v' |
+      grep '"draft":false' |
+      grep '"prerelease":false' |
+      sed -n 's/^"tag_name":"\(of-v[0-9][0-9]*\.[0-9][0-9]*\.[0-9][0-9]*\)".*/\1/p' |
+      awk '{ v=substr($1, 5); split(v, a, "."); printf "%010d %010d %010d %s\n", a[1], a[2], a[3], $1 }' |
+      sort |
+      tail -n 1 |
+      awk '{ print $4 }'
+  )
+  [ -n "$tag" ] || fail "no stable of-vX.Y.Z release found for $repo"
 fi
 
 asset="of-$platform"

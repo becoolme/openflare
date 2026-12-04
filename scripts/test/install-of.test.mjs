@@ -127,6 +127,37 @@ test('install-of rejects checksum mismatch before install', async () => {
   }
 })
 
+test('install-of latest selection skips drafts and prereleases and uses semver order', async () => {
+  const tmp = mkdtempSync(join(tmpdir(), 'of-install-test-'))
+  const tag = 'of-v0.1.10'
+  const assetPath = `/releases/download/${tag}/of-linux-x64`
+  const releases = [
+    { tag_name: 'of-v0.4.0', draft: true, prerelease: false },
+    { tag_name: 'of-v0.3.0', draft: false, prerelease: true },
+    { tag_name: 'of-v0.1.9', draft: false, prerelease: false },
+    { tag_name: 'of-v0.1.10', draft: false, prerelease: false },
+  ]
+  const { server, base } = await serve({
+    '/api': JSON.stringify(releases),
+    [assetPath]: assetBytes,
+    [`${assetPath}.sha256`]: `${goodSha}  of-linux-x64\n`,
+  })
+  try {
+    const env = envFor(tmp, base, {
+      OF_VERSION: '',
+      OF_RELEASES_API_URL: `${base}/api`,
+      OF_RELEASE_BASE: `${base}/releases/download/${tag}`,
+    })
+    const result = await execFileP('sh', ['scripts/install-of.sh'], { env })
+    assert.match(result.stdout, /installed of-v0\.1\.10/)
+    const version = await execFileP(join(tmp, 'prefix', 'of'), ['--version'])
+    assert.equal(version.stdout.trim(), 'of-test-release')
+  } finally {
+    server.close()
+    rmSync(tmp, { recursive: true, force: true })
+  }
+})
+
 test('install-of rejects invalid release tags before network access', async () => {
   const tmp = mkdtempSync(join(tmpdir(), 'of-install-test-'))
   try {
