@@ -276,6 +276,128 @@ pub fn resolve_profile<'a>(
     resolve_profile_with(cfg, explicit, std::env::var(PROFILE_ENV).ok().as_deref())
 }
 
+/// Explicit control-plane deploy target fields. Each field overrides the
+/// same field on the selected profile; with all four fields present the
+/// deploy can run without a stored profile at all. The token value is
+/// already read by the caller so this resolver stays pure and testable.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PlaneDeployOverrides {
+    pub site: Option<String>,
+    pub token: Option<String>,
+    pub cell_id: Option<String>,
+    pub team_id: Option<String>,
+}
+
+fn non_empty(value: Option<&str>) -> Option<&str> {
+    value.filter(|v| !v.is_empty())
+}
+
+fn missing_deploy_target_error(overrides: &PlaneDeployOverrides) -> String {
+    let mut missing = Vec::new();
+    if non_empty(overrides.site.as_deref()).is_none() {
+        missing.push("--site");
+    }
+    if non_empty(overrides.token.as_deref()).is_none() {
+        missing.push("--token-file");
+    }
+    if non_empty(overrides.cell_id.as_deref()).is_none() {
+        missing.push("--cell");
+    }
+    if non_empty(overrides.team_id.as_deref()).is_none() {
+        missing.push("--team");
+    }
+    let flags = missing.join(", ");
+    let verb = if missing.len() == 1 { "flag" } else { "flags" };
+    format!(
+        "control-plane deploy target is incomplete (missing {verb} {flags}); run `of login` first, select a profile with --profile/OF_PROFILE, or pass the missing {verb}"
+    )
+}
+
+/// Resolve the effective control-plane deploy profile.
+///
+/// Precedence is explicit field flags first, then the selected profile
+/// (`--profile` > `OF_PROFILE` > current profile), then a hard error. A
+/// fully explicit target (`--site`, `--token-file`, `--cell`, and
+/// `--team`) may bypass an absent profile store, but an explicitly named
+/// profile that cannot be resolved is never ignored.
+pub fn resolve_deploy_profile_with(
+    cfg: &PlaneConfig,
+    explicit: Option<&str>,
+    env: Option<&str>,
+    overrides: &PlaneDeployOverrides,
+) -> Result<(Option<String>, PlaneProfile), String> {
+    let explicit_site = non_empty(overrides.site.as_deref());
+    let explicit_token = non_empty(overrides.token.as_deref());
+    let explicit_cell = non_empty(overrides.cell_id.as_deref());
+    let explicit_team = non_empty(overrides.team_id.as_deref());
+    let needs_profile = explicit_site.is_none()
+        || explicit_token.is_none()
+        || explicit_cell.is_none()
+        || explicit_team.is_none();
+    let selector_supplied = non_empty(explicit).is_some() || non_empty(env).is_some();
+
+    let selected = match resolve_profile_with(cfg, explicit, env) {
+        Ok((name, profile)) => Some((name, profile.clone())),
+        Err(err) => {
+            if selector_supplied {
+                return Err(format!(
+                    "{err}; choose an existing profile with `of profiles` or run `of login` first"
+                ));
+            }
+            if needs_profile {
+                return Err(missing_deploy_target_error(overrides));
+            }
+            None
+        }
+    };
+    let (profile_name, mut profile) = match selected {
+        Some((name, profile)) => (Some(name), profile),
+        None => (
+            None,
+            PlaneProfile {
+                url: String::new(),
+                token: String::new(),
+                cell_id: None,
+                team_id: None,
+            },
+        ),
+    };
+    if let Some(site) = explicit_site {
+        profile.url = site.to_string();
+    }
+    if let Some(token) = explicit_token {
+        profile.token = token.to_string();
+    }
+    if let Some(cell) = explicit_cell {
+        profile.cell_id = Some(cell.to_string());
+    }
+    if let Some(team) = explicit_team {
+        profile.team_id = Some(team.to_string());
+    }
+    validate_plane_url(&profile.url)?;
+    validate_token(&profile.token)?;
+    if let Some(cell) = profile.cell_id.as_deref() {
+        valid_plane_id("cell id", cell)?;
+    }
+    if let Some(team) = profile.team_id.as_deref() {
+        valid_plane_id("team id", team)?;
+    }
+    Ok((profile_name, profile))
+}
+
+pub fn resolve_deploy_profile(
+    cfg: &PlaneConfig,
+    explicit: Option<&str>,
+    overrides: &PlaneDeployOverrides,
+) -> Result<(Option<String>, PlaneProfile), String> {
+    resolve_deploy_profile_with(
+        cfg,
+        explicit,
+        std::env::var(PROFILE_ENV).ok().as_deref(),
+        overrides,
+    )
+}
+
 #[derive(Debug, Clone)]
 pub struct PlaneClient {
     base: String,
@@ -2179,7 +2301,7 @@ pub async fn translate_plane_bindings(
                     _ => {
                         return Err(format!(
                             "service binding {name}.entrypoint must be a string"
-                        ))
+                        ));
                     }
                 };
                 let props = match obj.get("props") {
@@ -2224,8 +2346,10 @@ pub async fn translate_plane_bindings(
                 ));
             }
             let canonical = vrt_config::canonical::canonical_bytes(props);
-            binding["props"] = serde_json::json!(String::from_utf8(canonical)
-                .map_err(|_| "service props canonical JSON is not UTF-8")?);
+            binding["props"] = serde_json::json!(
+                String::from_utf8(canonical)
+                    .map_err(|_| "service props canonical JSON is not UTF-8")?
+            );
         }
         push(binding)?;
     }
@@ -2246,7 +2370,7 @@ pub async fn translate_plane_bindings(
             _ => {
                 return Err(format!(
                     "secrets-store binding {name}.storeId must be a string"
-                ))
+                ));
             }
         };
         let secret_name = object
@@ -2548,7 +2672,7 @@ pub async fn translate_plane_bindings(
             _ => {
                 return Err(format!(
                     "send-email binding {name}.destinationAddress must be a string"
-                ))
+                ));
             }
         };
         let list = |key: &str| -> Result<Vec<String>, String> {
@@ -3784,6 +3908,118 @@ mod tests {
     }
 
     #[test]
+    fn deploy_resolution_merges_explicit_fields_over_the_selected_profile() {
+        let mut cfg = two_profile_config();
+        for profile in cfg.profiles.values_mut() {
+            profile.team_id = Some("team-profile".into());
+        }
+        let overrides = PlaneDeployOverrides {
+            site: Some("http://127.0.0.1:9999".into()),
+            token: Some("c".repeat(64)),
+            cell_id: Some("cell-explicit".into()),
+            team_id: Some("team-explicit".into()),
+        };
+        let (name, profile) =
+            resolve_deploy_profile_with(&cfg, Some("beta"), Some("alpha"), &overrides).unwrap();
+        assert_eq!(name.as_deref(), Some("beta"));
+        assert_eq!(profile.url, "http://127.0.0.1:9999");
+        assert_eq!(profile.token, "c".repeat(64));
+        assert_eq!(profile.cell_id.as_deref(), Some("cell-explicit"));
+        assert_eq!(profile.team_id.as_deref(), Some("team-explicit"));
+    }
+
+    #[test]
+    fn deploy_resolution_uses_profile_defaults_for_missing_explicit_fields() {
+        let mut cfg = two_profile_config();
+        cfg.profiles.get_mut("alpha").unwrap().team_id = Some("team-profile".into());
+        let overrides = PlaneDeployOverrides {
+            team_id: Some("team-explicit".into()),
+            ..Default::default()
+        };
+        let (name, profile) =
+            resolve_deploy_profile_with(&cfg, None, Some("alpha"), &overrides).unwrap();
+        assert_eq!(name.as_deref(), Some("alpha"));
+        assert_eq!(profile.url, "http://127.0.0.1:8787");
+        assert_eq!(profile.cell_id.as_deref(), Some("cell-a"));
+        assert_eq!(profile.team_id.as_deref(), Some("team-explicit"));
+    }
+
+    #[test]
+    fn deploy_resolution_allows_a_fully_explicit_target_without_a_profile() {
+        let overrides = PlaneDeployOverrides {
+            site: Some("http://127.0.0.1:8787".into()),
+            token: Some(token()),
+            cell_id: Some("local".into()),
+            team_id: Some("ci".into()),
+        };
+        let (name, profile) =
+            resolve_deploy_profile_with(&PlaneConfig::default(), None, None, &overrides).unwrap();
+        assert_eq!(name, None);
+        assert_eq!(profile.url, "http://127.0.0.1:8787");
+        assert_eq!(profile.cell_id.as_deref(), Some("local"));
+        assert_eq!(profile.team_id.as_deref(), Some("ci"));
+    }
+
+    #[test]
+    fn deploy_resolution_no_profile_error_names_login_and_missing_flags() {
+        let err = resolve_deploy_profile_with(
+            &PlaneConfig::default(),
+            None,
+            None,
+            &PlaneDeployOverrides::default(),
+        )
+        .unwrap_err();
+        assert!(err.contains("run `of login` first"), "{err}");
+        for flag in ["--site", "--token-file", "--cell", "--team"] {
+            assert!(err.contains(flag), "{err} missing {flag}");
+        }
+
+        let overrides = PlaneDeployOverrides {
+            site: Some("http://127.0.0.1:8787".into()),
+            token: Some(token()),
+            cell_id: Some("local".into()),
+            team_id: Some(String::new()),
+        };
+        let err = resolve_deploy_profile_with(&PlaneConfig::default(), None, None, &overrides)
+            .unwrap_err();
+        assert!(err.contains("--team"), "{err}");
+        assert!(!err.contains("--site"), "{err}");
+    }
+
+    #[test]
+    fn deploy_resolution_never_ignores_an_explicitly_named_missing_profile() {
+        let overrides = PlaneDeployOverrides {
+            site: Some("http://127.0.0.1:8787".into()),
+            token: Some(token()),
+            cell_id: Some("local".into()),
+            team_id: Some("ci".into()),
+        };
+        let err =
+            resolve_deploy_profile_with(&PlaneConfig::default(), Some("missing"), None, &overrides)
+                .unwrap_err();
+        assert!(err.contains("profile 'missing' does not exist"), "{err}");
+        assert!(err.contains("of login"), "{err}");
+    }
+
+    #[test]
+    fn deploy_resolution_rejects_invalid_explicit_context_ids() {
+        let mut overrides = PlaneDeployOverrides {
+            site: Some("http://127.0.0.1:8787".into()),
+            token: Some(token()),
+            cell_id: Some("Bad_Cell".into()),
+            team_id: Some("ci".into()),
+        };
+        assert!(
+            resolve_deploy_profile_with(&PlaneConfig::default(), None, None, &overrides).is_err()
+        );
+        overrides.cell_id = Some("local".into());
+        overrides.team_id = Some("bad_team".into());
+        assert!(
+            resolve_deploy_profile_with(&PlaneConfig::default(), None, None, &overrides).is_err()
+        );
+    }
+
+    #[test]
     fn credential_shape_classification() {
         let key = format!("ofk_{}", "a".repeat(48));
         assert_eq!(credential_shape(&key), CredentialShape::ApiKey);
@@ -3863,9 +4099,11 @@ mod tests {
             probe_outcome(200, r#"{"data":{"login":"builder"}}"#).await,
             IdentityOutcome::Identity("builder".into())
         );
-        assert!(probe_outcome(200, r#"{"data":{"login":"admin"}}"#)
-            .await
-            .authenticated());
+        assert!(
+            probe_outcome(200, r#"{"data":{"login":"admin"}}"#)
+                .await
+                .authenticated()
+        );
         assert_eq!(
             probe_outcome(401, r#"{"error":{"message":"Invalid management token"}}"#).await,
             IdentityOutcome::Invalid
@@ -4008,9 +4246,11 @@ mod tests {
         let mounted = plane_assets_config(Some(&base_path)).unwrap().unwrap();
         assert_eq!(mounted.base_path.as_deref(), Some("/blog/"));
         base_path["basePath"] = serde_json::json!("/blog");
-        assert!(plane_assets_config(Some(&base_path))
-            .unwrap_err()
-            .contains("basePath"));
+        assert!(
+            plane_assets_config(Some(&base_path))
+                .unwrap_err()
+                .contains("basePath")
+        );
 
         let mut root_base = base.clone();
         root_base["basePath"] = serde_json::json!("/");
@@ -4024,9 +4264,11 @@ mod tests {
 
         let mut legacy_base = assets_value(serde_json::Value::Null, false);
         legacy_base["basePath"] = serde_json::json!("/blog/");
-        assert!(plane_assets_config(Some(&legacy_base))
-            .unwrap_err()
-            .contains("requires assetsFirst"));
+        assert!(
+            plane_assets_config(Some(&legacy_base))
+                .unwrap_err()
+                .contains("requires assetsFirst")
+        );
 
         assert!(
             plane_assets_config(Some(&assets_value(serde_json::json!(true), false)))
@@ -4038,12 +4280,14 @@ mod tests {
                 .unwrap_err()
                 .contains("rules are invalid")
         );
-        assert!(plane_assets_config(Some(&assets_value(
-            serde_json::json!(["!/only-negative"]),
-            true,
-        )))
-        .unwrap_err()
-        .contains("rules are invalid"));
+        assert!(
+            plane_assets_config(Some(&assets_value(
+                serde_json::json!(["!/only-negative"]),
+                true,
+            )))
+            .unwrap_err()
+            .contains("rules are invalid")
+        );
     }
 
     #[test]
@@ -4084,8 +4328,10 @@ mod tests {
             manifest_digest,
             objects: vec![("a".repeat(64), vec![0; 8])],
         };
-        assert!(validate_plane_assets_payload(&pending)
-            .unwrap_err()
-            .contains("8 MiB"));
+        assert!(
+            validate_plane_assets_payload(&pending)
+                .unwrap_err()
+                .contains("8 MiB")
+        );
     }
 }
