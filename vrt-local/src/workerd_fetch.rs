@@ -291,12 +291,17 @@ pub(crate) async fn download(
              check your network or proxy (HTTPS_PROXY is honoured) and re-run; nothing was installed"
         )
     };
-    let mut resp = client
-        .get(url)
-        .send()
-        .await
-        .and_then(|r| r.error_for_status())
-        .map_err(|e| fail(&e))?;
+    let resp = client.get(url).send().await.map_err(|e| fail(&e))?;
+    let mut resp = match resp.error_for_status() {
+        Ok(r) => r,
+        Err(e) if e.status() == Some(reqwest::StatusCode::NOT_FOUND) => {
+            return Err(format!(
+                "could not download {label} from {url}: not found (404)\n    \
+                 the artifact may be missing for this platform or the release may be incomplete; nothing was installed"
+            ))
+        }
+        Err(e) => return Err(fail(&e)),
+    };
     let total = resp.content_length();
     let mut out = Vec::with_capacity(total.unwrap_or(0).min(max_bytes) as usize);
     let mut progress = Progress::new(label, total);
@@ -496,6 +501,31 @@ mod tests {
         assert!(check_url("https://objects.githubusercontent.com/x").is_ok());
         assert!(check_url("http://github.com/a").is_err());
         assert!(check_url("https://evil.example/workerd.gz").is_err());
+    }
+
+    #[tokio::test]
+    async fn download_404_reports_a_missing_artifact_not_a_network_hint() {
+        use std::io::{Read as _, Write as _};
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 1024];
+            let _ = stream.read(&mut buf).unwrap();
+            stream
+                .write_all(
+                    b"HTTP/1.1 404 Not Found\r\ncontent-length: 0\r\nconnection: close\r\n\r\n",
+                )
+                .unwrap();
+        });
+        let url = format!("http://{addr}/missing");
+        let client = reqwest::Client::new();
+        let err = download(&client, &url, "of-test", 1024).await.unwrap_err();
+        server.join().unwrap();
+        assert!(err.contains("not found (404)"), "{err}");
+        assert!(err.contains("missing for this platform"), "{err}");
+        assert!(!err.contains("check your network"), "{err}");
     }
 
     #[test]

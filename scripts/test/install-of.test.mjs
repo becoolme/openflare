@@ -3,7 +3,7 @@ import assert from 'node:assert/strict'
 import http from 'node:http'
 import { createHash } from 'node:crypto'
 import { execFile } from 'node:child_process'
-import { mkdtempSync, readFileSync, rmSync, writeFileSync, existsSync } from 'node:fs'
+import { chmodSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync, existsSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { promisify } from 'node:util'
@@ -52,6 +52,38 @@ test('install-of verifies checksum and installs executable', async () => {
     assert.equal(existsSync(installed), true)
     const version = await execFileP(installed, ['--version'])
     assert.equal(version.stdout.trim(), 'of-test-release')
+  } finally {
+    server.close()
+    rmSync(tmp, { recursive: true, force: true })
+  }
+})
+
+test('install-of copy failure leaves an existing installation unchanged', async () => {
+  const tmp = mkdtempSync(join(tmpdir(), 'of-install-test-'))
+  const assetPath = '/releases/download/of-v0.0.0-test/of-linux-x64'
+  const { server, base } = await serve({
+    [assetPath]: assetBytes,
+    [`${assetPath}.sha256`]: `${goodSha}  of-linux-x64\n`,
+  })
+  try {
+    await execFileP('sh', ['scripts/install-of.sh'], { env: envFor(tmp, base) })
+    const installed = join(tmp, 'prefix', 'of')
+    assert.equal((await execFileP(installed, ['--version'])).stdout.trim(), 'of-test-release')
+
+    // Force the staged copy to fail after writing bytes. A non-atomic
+    // installer would expose that partial write at prefix/of; the final
+    // rename must never happen and the previous binary must survive.
+    const cpShim = join(tmp, 'cp')
+    writeFileSync(cpShim, '#!/bin/sh\nprintf partial > "$2"\nexit 1\n')
+    chmodSync(cpShim, 0o755)
+    const env = envFor(tmp, base, { PATH: `${tmp}:${process.env.PATH}` })
+    await assert.rejects(
+      execFileP('sh', ['scripts/install-of.sh'], { env }),
+      /target was not replaced/
+    )
+    assert.equal((await execFileP(installed, ['--version'])).stdout.trim(), 'of-test-release')
+    const leftovers = readdirSync(join(tmp, 'prefix')).filter((n) => n.includes('.install.'))
+    assert.deepEqual(leftovers, [])
   } finally {
     server.close()
     rmSync(tmp, { recursive: true, force: true })

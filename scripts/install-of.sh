@@ -26,6 +26,11 @@ need awk
 need sed
 need grep
 need mktemp
+need cat
+need cp
+need chmod
+need mv
+need rm
 
 if [ -z "${OF_PLATFORM:-}" ]; then
   os=$(uname -s)
@@ -81,13 +86,34 @@ fi
 chmod 0755 "$tmp/$asset"
 "$tmp/$asset" --version >/dev/null 2>&1 || fail "downloaded binary did not execute on this host"
 
+# Copy beside the destination first, then rename. `install(1)` is not
+# atomic on every supported platform: a failed or interrupted copy may
+# otherwise leave an existing `of` missing or truncated.
+cat > "$tmp/install-atomic.sh" <<'EOF'
+#!/bin/sh
+set -eu
+src=$1
+dst=$2
+tmpdst=$(mktemp "$dst.install.XXXXXX")
+cleanup() {
+  rm -f "$tmpdst" 2>/dev/null || true
+}
+trap cleanup EXIT
+trap 'exit 1' HUP INT TERM
+cp "$src" "$tmpdst"
+chmod 0755 "$tmpdst"
+mv -f "$tmpdst" "$dst"
+EOF
+
 if [ ! -d "$prefix" ]; then
   mkdir -p "$prefix" 2>/dev/null || fail "cannot create install prefix: $prefix"
 fi
 if [ -w "$prefix" ]; then
-  install -m 0755 "$tmp/$asset" "$prefix/of"
+  sh "$tmp/install-atomic.sh" "$tmp/$asset" "$prefix/of" ||
+    fail "install failed: $prefix/of (target was not replaced)"
 elif command -v sudo >/dev/null 2>&1; then
-  sudo install -m 0755 "$tmp/$asset" "$prefix/of"
+  sudo sh "$tmp/install-atomic.sh" "$tmp/$asset" "$prefix/of" ||
+    fail "install failed: $prefix/of (target was not replaced)"
 else
   fail "$prefix is not writable and sudo is unavailable"
 fi
