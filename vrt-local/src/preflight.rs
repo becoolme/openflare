@@ -64,9 +64,14 @@ pub(crate) fn deploy_preflight(
     // touched by a config that may not even load.
     // The scratch tree lives in the host workDir — relocation-aware
     // like everything socket-adjacent, though the check itself renders
-    // with a relative `sock` dir and never binds a path.
-    let work = std::fs::canonicalize(crate::sockroot::SockTree::paths(root).work_dir(root))
-        .map_err(LocalError::Io)?;
+    // with a relative `sock` dir and never binds a path. In the
+    // relocated layout nothing but this path creates `<rt>/w` before
+    // first serve, so ensure it exists (init only guarantees the
+    // un-relocated `<root>/work`); canonicalize of a missing dir fails.
+    let tree = crate::sockroot::SockTree::resolve(root, &tenant.tenant_id)?;
+    let work_dir = tree.work_dir(root);
+    vrt_securefs::ensure_secure_dir(&work_dir).map_err(LocalError::Io)?;
+    let work = std::fs::canonicalize(&work_dir).map_err(LocalError::Io)?;
     // Sweep stale check dirs — a crash between materialize and
     // cleanup must not accumulate bounded-but-repeating garbage.
     if let Ok(rd) = std::fs::read_dir(&work) {
