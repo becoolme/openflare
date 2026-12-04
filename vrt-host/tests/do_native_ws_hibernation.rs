@@ -278,7 +278,8 @@ fn render_spec(fx: &Fixture, p_w1: u16, p_wu: u16, gen: u64) -> Rendered {
     text = text.replace(&marker_unix, &format!("127.0.0.1:{}", free_port()));
     let cron_unix = format!("unix:sock/{W1}-cron.sock");
     assert!(text.contains(&cron_unix), "cron socket missing:\n{text}");
-    text = text.replace(&cron_unix, &format!("127.0.0.1:{}", free_port()));
+    let cron_port = free_port();
+    text = text.replace(&cron_unix, &format!("127.0.0.1:{cron_port}"));
 
     let config_path = work_dir.join("config.capnp");
     std::fs::write(&config_path, &text).unwrap();
@@ -305,7 +306,10 @@ fn render_spec(fx: &Fixture, p_w1: u16, p_wu: u16, gen: u64) -> Rendered {
         )]),
         qconsumer_endpoints: BTreeMap::new(),
         wfops_endpoints: BTreeMap::new(),
-        cron_endpoints: BTreeMap::new(),
+        cron_endpoints: BTreeMap::from([(
+            W1.to_string(),
+            WorkerEndpoint::Tcp(format!("127.0.0.1:{cron_port}").parse().unwrap()),
+        )]),
         wfop_tokens: BTreeMap::new(),
         limits: vrt_host::spec::ResourceLimits::default(),
         heartbeat_endpoint: None,
