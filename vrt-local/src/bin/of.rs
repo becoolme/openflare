@@ -53,7 +53,7 @@ USAGE:
   of kv key list (--namespace-id <id> | --namespace <title|id>) [--prefix <p>] [--cursor <c>] [--limit <n>]
   of kv key get|delete <key> (--namespace-id <id> | --namespace <title|id>)
   of kv key put <key> [value] (--namespace-id <id> | --namespace <title|id>) [--path <f|->]
-                                  [--expiration <unix-s>] [--expiration-ttl <s>] [--metadata <json>]
+                                  [--expiration <unix-s>] [--expiration-ttl|--ttl <s>] [--metadata <json>]
   of kv bulk put|delete [json-file|-] (--namespace-id <id> | --namespace <title|id>)
   (all kv key/bulk commands accept [--wait-ms <n>] [--profile <name>])
   of r2 bucket list|create|delete [args] [--profile <name>]
@@ -228,6 +228,12 @@ fn positional(args: &[String]) -> Vec<String> {
     let mut out = Vec::new();
     let mut i = 0;
     while i < args.len() {
+        if args[i] == "--" {
+            // POSIX end-of-options: resource keys and values may themselves
+            // start with hyphens, and everything after the marker is positional.
+            out.extend(args[i + 1..].iter().cloned());
+            break;
+        }
         if BARE_FLAGS.contains(&args[i].as_str()) {
             i += 1;
             continue;
@@ -2614,7 +2620,134 @@ async fn cmd_flagship(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+const KV_VALUE_OPTIONS: &[&str] = &[
+    "--profile",
+    "--namespace-id",
+    "--namespace",
+    "--prefix",
+    "--cursor",
+    "--limit",
+    "--wait-ms",
+    "--path",
+    "--expiration",
+    "--expiration-ttl",
+    "--ttl",
+    "--metadata",
+];
+const KV_BARE_OPTIONS: &[&str] = &["--json"];
+
+fn split_kv_option(token: &str) -> (&str, bool) {
+    match token.split_once('=') {
+        Some((name, _)) => (name, true),
+        None => (token, false),
+    }
+}
+
+/// Options end at the first `--`; after it every token is positional, even
+/// when it is spelled like an option. KV lookup helpers receive this slice so
+/// a key named `--namespace` cannot be mistaken for the namespace selector.
+fn kv_option_args(args: &[String]) -> &[String] {
+    match args.iter().position(|a| a == "--") {
+        Some(index) => &args[..index],
+        None => args,
+    }
+}
+
+/// Fail closed on misspelled, duplicated, valueless, or irrelevant KV
+/// options. The legacy positional scanner intentionally knows nothing about
+/// individual resource commands; without this boundary `--namespaec-id` or
+/// an ignored `--expiration` on `get` used to be silently swallowed.
+fn validate_kv_option_syntax(args: &[String]) -> Result<(), String> {
+    let mut seen = std::collections::BTreeSet::new();
+    let mut end_of_options = false;
+    for (index, token) in args.iter().enumerate() {
+        if end_of_options {
+            break;
+        }
+        if token == "--" {
+            end_of_options = true;
+            continue;
+        }
+        if !token.starts_with("--") {
+            continue;
+        }
+        let (name, has_inline_value) = split_kv_option(token);
+        if KV_BARE_OPTIONS.contains(&name) {
+            if has_inline_value {
+                return Err(format!("{name} does not take a value"));
+            }
+        } else if KV_VALUE_OPTIONS.contains(&name) {
+            if !has_inline_value {
+                match args.get(index + 1) {
+                    None => return Err(format!("{name} requires a value")),
+                    Some(next) if next == "--" || next.starts_with("--") => {
+                        return Err(format!(
+                            "{name} requires a value (use {name}=<value> for a value starting with '--')"
+                        ));
+                    }
+                    _ => {}
+                }
+            }
+        } else {
+            return Err(format!("unknown kv option '{name}'"));
+        }
+        if !seen.insert(name.to_string()) {
+            return Err(format!("duplicate {name}"));
+        }
+    }
+    Ok(())
+}
+
+fn validate_kv_action_options(
+    args: &[String],
+    allowed: &[&str],
+    usage: &str,
+) -> Result<(), String> {
+    let mut end_of_options = false;
+    for token in args {
+        if end_of_options {
+            break;
+        }
+        if token == "--" {
+            end_of_options = true;
+            continue;
+        }
+        if !token.starts_with("--") {
+            continue;
+        }
+        let (name, _) = split_kv_option(token);
+        if matches!(name, "--profile" | "--json") || allowed.contains(&name) {
+            continue;
+        }
+        return Err(format!("{name} is not valid for {usage}"));
+    }
+    Ok(())
+}
+
+fn validate_kv_namespace_title(title: &str) -> Result<(), String> {
+    // The plane uses JavaScript/zod string length semantics: UTF-16 code
+    // units, not UTF-8 bytes. Keep the client-side rejection exactly aligned
+    // for non-ASCII titles instead of being accidentally stricter.
+    let units = title.encode_utf16().count();
+    if title.is_empty() || units > 63 {
+        return Err("kv namespace title must be 1-63 characters".into());
+    }
+    Ok(())
+}
+
+fn validate_kv_namespace_id(id: &str) -> Result<(), String> {
+    // OpenFlare resource ids match the plane's 26 lowercase alphanumeric
+    // `resourceId` schema. Reject impossible ids before a network
+    // round trip; titles belong in --namespace, never in --namespace-id.
+    if id.len() == 26 && id.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit()) {
+        Ok(())
+    } else {
+        Err("kv namespace id must be the server-minted 26-character lowercase id".into())
+    }
+}
+
 async fn cmd_kv(args: &[String]) -> Result<(), String> {
+    validate_kv_option_syntax(args)?;
     let pos = positional(args);
     if pos.first().is_some_and(|v| v == "key") {
         return cmd_kv_key(args, &pos).await;
@@ -2629,15 +2762,23 @@ async fn cmd_kv(args: &[String]) -> Result<(), String> {
         return Err("usage: of kv namespace list|create|delete [args] | of kv key list|get|put|delete [args] | of kv bulk put|delete [args]".into());
     }
     let action = pos.get(1).map(String::as_str).unwrap_or("");
-    let (client, cell, team) = plane_context(args).await?;
+    let arity_ok = match action {
+        "list" | "ls" => pos.len() == 2,
+        "create" | "delete" | "rm" => pos.len() == 3,
+        _ => false,
+    };
+    if !arity_ok {
+        return Err("usage: of kv namespace list|create <title>|delete <title|namespace-id> [--profile <name>] [--json]".into());
+    }
+    validate_kv_action_options(args, &[], "of kv namespace")?;
+    let options = kv_option_args(args);
+    let (client, cell, team) = plane_context(options).await?;
     let base = format!("/api/v1/cells/{cell}/kv/namespaces");
     match action {
         "list" | "ls" => print_json(&resource_list(&client, &format!("{base}?teamId={team}")).await?),
         "create" => {
-            let title = pos.get(2).ok_or("usage: of kv namespace create <title>")?;
-            if title.is_empty() || title.len() > 63 {
-                return Err("kv namespace title must be 1-63 characters".into());
-            }
+            let title = pos.get(2).expect("arity checked");
+            validate_kv_namespace_title(title)?;
             print_json(
                 &client
                     .post(&base, serde_json::json!({"teamId": team, "title": title}))
@@ -2645,7 +2786,7 @@ async fn cmd_kv(args: &[String]) -> Result<(), String> {
             );
         }
         "delete" | "rm" => {
-            let wanted = pos.get(2).ok_or("usage: of kv namespace delete <title|namespace-id>")?;
+            let wanted = pos.get(2).expect("arity checked");
             let list = resource_list(&client, &format!("{base}?teamId={team}")).await?;
             let id = vrt_local::plane::resolve_named_resource(&list, "namespaces", "namespace_id", "title", wanted)?;
             print_json(&client.delete(&format!("{base}/{id}")).await?);
@@ -2687,13 +2828,13 @@ async fn kv_namespace_id(
             Err("kv key commands require --namespace-id <id> or --namespace <title|id>".into())
         }
         (Some(id), None) => {
-            if id.is_empty() || id.len() > 256 {
-                Err("kv namespace id must be 1-256 characters".into())
-            } else {
-                Ok(id.to_string())
-            }
+            validate_kv_namespace_id(id)?;
+            Ok(id.to_string())
         }
         (None, Some(wanted)) => {
+            if wanted.is_empty() {
+                return Err("--namespace must be a non-empty title or id".into());
+            }
             let list = resource_list(client, &format!("{base}?teamId={team}")).await?;
             vrt_local::plane::resolve_named_resource(
                 &list,
@@ -2900,9 +3041,14 @@ fn kv_put_value(args: &[String], pos: &[String]) -> Result<String, String> {
 fn kv_put_payload(args: &[String], key: &str, value: String) -> Result<serde_json::Value, String> {
     validate_kv_key(key)?;
     let expiration = num_flag::<u64>(args, "--expiration")?;
-    let expiration_ttl = num_flag::<u64>(args, "--expiration-ttl")?;
+    let expiration_ttl_long = num_flag::<u64>(args, "--expiration-ttl")?;
+    let expiration_ttl_wrangler = num_flag::<u64>(args, "--ttl")?;
+    if expiration_ttl_long.is_some() && expiration_ttl_wrangler.is_some() {
+        return Err("use only one of --expiration-ttl or --ttl".into());
+    }
+    let expiration_ttl = expiration_ttl_long.or(expiration_ttl_wrangler);
     if expiration.is_some() && expiration_ttl.is_some() {
-        return Err("use either --expiration or --expiration-ttl, not both".into());
+        return Err("use either --expiration or --expiration-ttl/--ttl, not both".into());
     }
     if let Some(ttl) = expiration_ttl {
         if ttl < 60 {
@@ -3047,6 +3193,42 @@ fn validate_kv_entry_options(
     Ok(())
 }
 
+fn normalize_kv_bulk_put_entry(
+    object: &serde_json::Map<String, serde_json::Value>,
+    index: usize,
+) -> Result<serde_json::Map<String, serde_json::Value>, String> {
+    for key in object.keys() {
+        if !matches!(
+            key.as_str(),
+            "key" | "value" | "expiration" | "expirationTtl" | "expiration_ttl" | "metadata" | "base64"
+        ) {
+            return Err(format!("entries[{index}] has unknown field '{key}'"));
+        }
+    }
+    let mut normalized = object.clone();
+    match normalized.remove("base64") {
+        None => {}
+        Some(serde_json::Value::Bool(false)) => {}
+        Some(serde_json::Value::Bool(true)) => {
+            return Err(format!(
+                "entries[{index}].base64 is not supported: control-plane KV ops accept UTF-8 text values"
+            ));
+        }
+        Some(_) => return Err(format!("entries[{index}].base64 must be a boolean")),
+    }
+    let snake_ttl = normalized.remove("expiration_ttl");
+    if snake_ttl.is_some() && normalized.contains_key("expirationTtl") {
+        return Err(format!(
+            "entries[{index}] uses both expiration_ttl and expirationTtl"
+        ));
+    }
+    if let Some(ttl) = snake_ttl {
+        normalized.insert("expirationTtl".into(), ttl);
+    }
+    validate_kv_entry_options(&normalized, index)?;
+    Ok(normalized)
+}
+
 fn kv_bulk_put_payload(raw: &str) -> Result<serde_json::Value, String> {
     let values = kv_bulk_json_array(raw, "put")?;
     let mut entries = Vec::with_capacity(values.len());
@@ -3056,15 +3238,8 @@ fn kv_bulk_put_payload(raw: &str) -> Result<serde_json::Value, String> {
         let object = value
             .as_object()
             .ok_or_else(|| format!("entries[{index}] must be an object"))?;
-        for key in object.keys() {
-            if !matches!(
-                key.as_str(),
-                "key" | "value" | "expiration" | "expirationTtl" | "metadata"
-            ) {
-                return Err(format!("entries[{index}] has unknown field '{key}'"));
-            }
-        }
-        let key = object
+        let normalized = normalize_kv_bulk_put_entry(object, index)?;
+        let key = normalized
             .get("key")
             .and_then(|v| v.as_str())
             .ok_or_else(|| format!("entries[{index}].key must be a string"))?;
@@ -3072,7 +3247,7 @@ fn kv_bulk_put_payload(raw: &str) -> Result<serde_json::Value, String> {
         if !seen.insert(key.to_string()) {
             return Err(format!("duplicate kv bulk key '{key}'"));
         }
-        let value = object
+        let value = normalized
             .get("value")
             .and_then(|v| v.as_str())
             .ok_or_else(|| format!("entries[{index}].value must be a string"))?;
@@ -3083,8 +3258,7 @@ fn kv_bulk_put_payload(raw: &str) -> Result<serde_json::Value, String> {
         if total > 8 * 1024 * 1024 {
             return Err("kv bulk put aggregate values must be at most 8 MiB".into());
         }
-        validate_kv_entry_options(object, index)?;
-        entries.push(serde_json::Value::Object(object.clone()));
+        entries.push(serde_json::Value::Object(normalized));
     }
     Ok(serde_json::json!({"entries": entries}))
 }
@@ -3097,16 +3271,17 @@ fn kv_bulk_delete_payload(raw: &str) -> Result<serde_json::Value, String> {
         let key = if let Some(key) = value.as_str() {
             key
         } else if let Some(object) = value.as_object() {
-            if object.len() != 1 {
-                return Err(format!("entries[{index}] object may only contain key"));
+            if object.len() != 1 || (object.contains_key("key") == object.contains_key("name")) {
+                return Err(format!("entries[{index}] object may only contain key or name"));
             }
             object
                 .get("key")
+                .or_else(|| object.get("name"))
                 .and_then(|v| v.as_str())
                 .ok_or_else(|| format!("entries[{index}].key must be a string"))?
         } else {
             return Err(format!(
-                "entries[{index}] must be a key string or object with key"
+                "entries[{index}] must be a key string or object with key or name"
             ));
         };
         validate_kv_key(key).map_err(|e| format!("entries[{index}]: {e}"))?;
@@ -3123,16 +3298,22 @@ async fn cmd_kv_bulk(args: &[String], pos: &[String]) -> Result<(), String> {
     if !matches!(action, "put" | "delete" | "rm") {
         return Err("usage: of kv bulk put|delete [json-file|-] [namespace args]".into());
     }
+    validate_kv_action_options(
+        args,
+        &["--namespace-id", "--namespace", "--wait-ms"],
+        "of kv bulk",
+    )?;
     let raw = kv_bulk_input(pos)?;
     let payload = if action == "put" {
         kv_bulk_put_payload(&raw)?
     } else {
         kv_bulk_delete_payload(&raw)?
     };
-    let (client, cell, team) = plane_context(args).await?;
+    let options = kv_option_args(args);
+    let (client, cell, team) = plane_context(options).await?;
     let base = format!("/api/v1/cells/{cell}/kv/namespaces");
-    let namespace_id = kv_namespace_id(args, &client, &base, &team).await?;
-    let wait_ms = cell_op_wait_ms(args)?;
+    let namespace_id = kv_namespace_id(options, &client, &base, &team).await?;
+    let wait_ms = cell_op_wait_ms(options)?;
     let kind = if action == "put" {
         "KV_BULK_PUT"
     } else {
@@ -3145,10 +3326,34 @@ async fn cmd_kv_bulk(args: &[String], pos: &[String]) -> Result<(), String> {
 async fn cmd_kv_key(args: &[String], pos: &[String]) -> Result<(), String> {
     let action = pos.get(1).map(String::as_str).unwrap_or("");
     validate_kv_key_arity(action, pos.len())?;
-    let (client, cell, team) = plane_context(args).await?;
+    let allowed: &[&str] = match action {
+        "list" | "ls" => &[
+            "--namespace-id",
+            "--namespace",
+            "--prefix",
+            "--cursor",
+            "--limit",
+            "--wait-ms",
+        ],
+        "get" | "delete" | "rm" => &["--namespace-id", "--namespace", "--wait-ms"],
+        "put" => &[
+            "--namespace-id",
+            "--namespace",
+            "--path",
+            "--expiration",
+            "--expiration-ttl",
+            "--ttl",
+            "--metadata",
+            "--wait-ms",
+        ],
+        _ => return Err("usage: of kv key list|get|put|delete [args]".into()),
+    };
+    validate_kv_action_options(args, allowed, "of kv key")?;
+    let options = kv_option_args(args);
+    let (client, cell, team) = plane_context(options).await?;
     let base = format!("/api/v1/cells/{cell}/kv/namespaces");
-    let namespace_id = kv_namespace_id(args, &client, &base, &team).await?;
-    let wait_ms = cell_op_wait_ms(args)?;
+    let namespace_id = kv_namespace_id(options, &client, &base, &team).await?;
+    let wait_ms = cell_op_wait_ms(options)?;
     match action {
         "get" => {
             let key = pos.get(2).expect("len checked");
@@ -3167,8 +3372,8 @@ async fn cmd_kv_key(args: &[String], pos: &[String]) -> Result<(), String> {
         }
         "put" => {
             let key = pos.get(2).expect("len checked");
-            let value = kv_put_value(args, pos)?;
-            let payload = kv_put_payload(args, key, value)?;
+            let value = kv_put_value(options, pos)?;
+            let payload = kv_put_payload(options, key, value)?;
             print_json(
                 &kv_cell_op(&client, &cell, &namespace_id, "KV_PUT", payload, wait_ms).await?,
             );
@@ -3190,19 +3395,19 @@ async fn cmd_kv_key(args: &[String], pos: &[String]) -> Result<(), String> {
         }
         "list" | "ls" => {
             let mut payload = serde_json::json!({});
-            if let Some(prefix) = arg(args, "--prefix") {
+            if let Some(prefix) = arg(options, "--prefix") {
                 if prefix.len() > 512 {
                     return Err("--prefix must be at most 512 bytes".into());
                 }
                 payload["prefix"] = serde_json::json!(prefix);
             }
-            if let Some(cursor) = arg(args, "--cursor") {
+            if let Some(cursor) = arg(options, "--cursor") {
                 if cursor.len() > 512 {
                     return Err("--cursor must be at most 512 bytes".into());
                 }
                 payload["cursor"] = serde_json::json!(cursor);
             }
-            if let Some(limit) = num_flag::<u16>(args, "--limit")? {
+            if let Some(limit) = num_flag::<u16>(options, "--limit")? {
                 if limit == 0 || limit > 1000 {
                     return Err("--limit must be 1-1000".into());
                 }
@@ -6710,6 +6915,94 @@ mod tests {
             ]))
             .is_ok()
         );
+    }
+
+    #[test]
+    fn positional_honors_end_of_options() {
+        let args = argv(&[
+            "key",
+            "put",
+            "--namespace",
+            "cache",
+            "--",
+            "--dash-key",
+            "--dash-value",
+        ]);
+        assert_eq!(
+            positional(&args),
+            vec!["key", "put", "--dash-key", "--dash-value"]
+        );
+    }
+
+    #[test]
+    fn kv_option_syntax_is_strict() {
+        let unknown = validate_kv_option_syntax(&argv(&["key", "get", "k", "--namespaec-id", "x"]))
+            .unwrap_err();
+        assert!(unknown.contains("unknown kv option"), "{unknown}");
+        let missing = validate_kv_option_syntax(&argv(&["key", "get", "k", "--namespace"]))
+            .unwrap_err();
+        assert!(missing.contains("requires a value"), "{missing}");
+        let duplicate = validate_kv_option_syntax(&argv(&[
+            "key", "get", "k", "--namespace", "one", "--namespace=two",
+        ]))
+        .unwrap_err();
+        assert!(duplicate.contains("duplicate --namespace"), "{duplicate}");
+        let irrelevant = validate_kv_action_options(
+            &argv(&["key", "get", "k", "--namespace", "cache", "--expiration", "9999999999"]),
+            &["--namespace-id", "--namespace", "--wait-ms"],
+            "of kv key",
+        )
+        .unwrap_err();
+        assert!(irrelevant.contains("--expiration is not valid"), "{irrelevant}");
+    }
+
+    #[test]
+    fn kv_namespace_shapes_match_plane_contract() {
+        validate_kv_namespace_title(&"e".repeat(63)).unwrap();
+        // 63 non-ASCII BMP characters are 63 UTF-16 units even though they
+        // are 126 UTF-8 bytes; zod's max(63) accepts them.
+        validate_kv_namespace_title(&"\u{e9}".repeat(63)).unwrap();
+        assert!(validate_kv_namespace_title(&"e".repeat(64)).is_err());
+        validate_kv_namespace_id("aaaaaaaaaaaaaaaaaaaaaaaaaa").unwrap();
+        assert!(validate_kv_namespace_id("cache").is_err());
+        assert!(validate_kv_namespace_id("AAAAAAAAAAAAAAAAAAAAAAAAAA").is_err());
+    }
+
+    #[test]
+    fn kv_put_accepts_wrangler_ttl_alias_and_rejects_conflicts() {
+        let payload = kv_put_payload(&argv(&["--ttl", "60"]), "k", "v".into()).unwrap();
+        assert_eq!(payload["expirationTtl"], 60);
+        let conflict = kv_put_payload(
+            &argv(&["--ttl", "60", "--expiration-ttl", "120"]),
+            "k",
+            "v".into(),
+        )
+        .unwrap_err();
+        assert!(conflict.contains("only one"), "{conflict}");
+    }
+
+    #[test]
+    fn kv_bulk_accepts_wrangler_field_names_and_stays_text_only() {
+        let payload = kv_bulk_put_payload(
+            r#"[{"key":"a","value":"v","expiration_ttl":60,"base64":false}]"#,
+        )
+        .unwrap();
+        let entry = &payload["entries"][0];
+        assert_eq!(entry["expirationTtl"], 60);
+        assert!(entry.get("expiration_ttl").is_none());
+        assert!(entry.get("base64").is_none());
+
+        let conflict = kv_bulk_put_payload(
+            r#"[{"key":"a","value":"v","expiration_ttl":60,"expirationTtl":120}]"#,
+        )
+        .unwrap_err();
+        assert!(conflict.contains("both expiration_ttl and expirationTtl"), "{conflict}");
+        let binary = kv_bulk_put_payload(r#"[{"key":"a","value":"AA==","base64":true}]"#)
+            .unwrap_err();
+        assert!(binary.contains("not supported"), "{binary}");
+
+        let delete = kv_bulk_delete_payload(r#"["a",{"name":"b"}]"#).unwrap();
+        assert_eq!(delete["keys"], serde_json::json!(["a", "b"]));
     }
 
     #[test]
