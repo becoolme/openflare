@@ -397,17 +397,18 @@ fn install_atomic(dest: &Path, bytes: &[u8]) -> Result<(), LocalError> {
     };
     std::fs::create_dir_all(dir).map_err(|e| io("create", e))?;
     let tmp = dir.join(format!(".workerd.{}.tmp", std::process::id()));
-    std::fs::write(&tmp, bytes).map_err(|e| io("write into", e))?;
+    let cleanup = |e: LocalError| {
+        let _ = std::fs::remove_file(&tmp);
+        e
+    };
+    std::fs::write(&tmp, bytes).map_err(|e| cleanup(io("write into", e)))?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o755))
-            .map_err(|e| io("chmod in", e))?;
+            .map_err(|e| cleanup(io("chmod in", e)))?;
     }
-    std::fs::rename(&tmp, dest).map_err(|e| {
-        let _ = std::fs::remove_file(&tmp);
-        io("rename in", e)
-    })
+    std::fs::rename(&tmp, dest).map_err(|e| cleanup(io("rename in", e)))
 }
 
 #[cfg(test)]
@@ -526,6 +527,23 @@ mod tests {
         assert!(err.contains("not found (404)"), "{err}");
         assert!(err.contains("missing for this platform"), "{err}");
         assert!(!err.contains("check your network"), "{err}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn install_atomic_cleans_the_temp_file_when_write_fails() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("cache");
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o500)).unwrap();
+        let err = install_atomic(&dir.join("workerd"), b"x")
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("write into"), "{err}");
+        assert!(std::fs::read_dir(&dir).unwrap().next().is_none());
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
     }
 
     #[test]
