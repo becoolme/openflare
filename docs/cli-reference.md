@@ -44,12 +44,14 @@ of r2 object get (<key> --bucket <name>|<bucket>/<key>) [--output <f|->|--file <
 of r2 object put (<key> --bucket <name>|<bucket>/<key>) [body] [--file <f|->|--pipe]
                              [--content-type <type>] [--metadata <json>] [--wait-ms <n>]
 of r2 object delete (<key> [key...] --bucket <name>|<bucket>/<key>) [--wait-ms <n>]
-of d1 query (<name|database-id> | --database-id <id>) [--sql <sql>|--file <f|->] [--params <json-array>]
-of d1 migrations list|status|apply (<name|database-id> | --database-id <id>) [--file <json|->] [--migration <name=path>]... [--config <wrangler-file>] [--env <name>]
+of d1 list|create|delete [args] [--profile <name>]   (delete accepts [--wait-ms <n>])
+of d1 query|execute (<name|database-id> | --database-id <id>) [--sql <sql>|--command <sql>|--file <f|->] [--params <json-array>]
+of d1 migrations list|status (<name|database-id> | --database-id <id>)
+of d1 migrations apply (<name|database-id> | --database-id <id>) [--file <json|->] [--migration <name=path>]... [--config <wrangler-file>] [--env <name>]
 of d1 migrations create <name|binding> <message> [--config <wrangler-file>] [--env <name>]
 of d1 promote (<name|database-id> | --database-id <id>) [--expected-epoch <n> --expected-lsn <n>]
-of d1 time-travel (<name|database-id> | --database-id <id>) (--at <unix-ms> | --bookmark <bm>) [--dry-run] [--wait-ms <n>]
              [--generation <gen-hex.sqlite>] [--writer-addr <url>] [--reason <text>]
+of d1 time-travel (<name|database-id> | --database-id <id>) (--at <unix-ms> | --timestamp <unix-s|rfc3339> | --bookmark <bm>) [--dry-run] [--wait-ms <n>]
 of d1 promotions|stats (<name|database-id> | --database-id <id>)
 of d1 info (<name|database-id> | --database-id <id>)           (metadata + live stats)
 of queues update <name|queue-id> --delivery-delay-seconds <n>
@@ -348,25 +350,89 @@ credential needs `r2:read`, `r2:write`, and `cells:read`; failures return the
 plane 403 naming the exact missing scope. This is the same control-plane
 authorization hazard tracked as openflare-control#216, not a CLI workaround.
 
-Control-plane D1 `query`, `migrations apply`, and `promote` are asynchronous
-ops with the same bounded `--wait-ms` semantics. Query SQL comes from `--sql`,
-`--file`, or stdin and is limited to 100 KiB; `--params` is a JSON array with
-at most 100 values. Migrations accept either a JSON array file/stdin
-(`--file <json|->`) or repeated `--migration <name=path>` entries, at most 512
-migrations; names are deduplicated and each SQL body is limited to 256 KiB.
-Without explicit input, `migrations apply` uses the database's local
-wrangler migration config (`--config`, `--env`): `migrations_dir` defaults to
-`migrations`, `migrations_pattern` may select nested layouts, migration names
-are paths relative to `migrations_dir`, and ordering follows Cloudflare's
-numeric-prefix comparator. Already-applied migrations are
-filtered by the plane ledger; `migrations list/status` inspect applied and
-pending state. `migrations create <database-or-binding> <message>` is local
-scaffolding: it creates the configured directory when missing, chooses the
-highest matching numeric prefix plus one, writes a top-level numbered `.sql`
-file, and fails closed if a custom nested `migrations_pattern` would not pick
-that file up. `promote` requires
-`--expected-epoch` and `--expected-lsn` together when either is supplied.
-`promotions` and `stats` are direct read APIs and do not submit ops.
+Control-plane D1 `query` (also spelled `execute` for wrangler compatibility),
+`migrations apply`, `promote`, and `time-travel` are asynchronous ops with the
+same bounded `--wait-ms` semantics. `promotions`, `stats`, `info`,
+`migrations list`, and `migrations status` are direct reads. Arguments are
+strict for every D1 action: unknown, duplicated, valueless, action-irrelevant,
+and extra positional arguments fail before network I/O; `--migration` is the
+one intentionally repeatable option, and POSIX `--` ends option parsing.
+
+Query SQL comes from `--sql`, wrangler-compatible `--command`, `--file`, or
+stdin and is limited to 102400 UTF-16 code units, matching the plane schema.
+`--params` is a JSON array with at most 100 values. Values use the cell's D1
+wire encoding exactly: null, JSON numbers, strings, or arrays of integer bytes
+0-255 (a blob). Booleans, objects, nested/non-byte arrays, and oversized SQL or
+serialized requests are rejected before an op is submitted; the plane's default
+JSON body cap is 1 MiB. The SQL batch executes in order inside one engine
+transaction and rolls back as a whole on the first statement failure; explicit
+transaction-control statements are rejected by the engine. A typed SQL or
+storage error is not hidden behind success output: the CLI exits nonzero and
+prints the cell's error text and wire code when present. Successful statements
+can still produce a result too large for the cell-op transport: the executor
+bounds one engine response at 192 KiB and represents anything larger as the
+explicit machine-readable `{ "truncated": true, "bytes": n }` marker rather
+than fake rows. Narrow the query when complete rows are required; because the
+op itself is DONE, write side effects in that batch have already committed.
+
+Migrations accept either a JSON array file/stdin (`--file <json|->`) or
+repeated `--migration <name=path>` entries. Explicit input order is execution
+order. A submission contains 1-512 distinct migrations; migration names are
+1-200 bytes because the cell enforces that byte cap, and each SQL body is at
+most 262144 UTF-16 code units. The complete serialized request must also fit
+the plane's 1 MiB JSON body cap. Without explicit input, `migrations apply`
+uses the database's local wrangler migration config (`--config`, `--env`):
+`migrations_dir` defaults to `migrations`, `migrations_pattern` may select
+nested layouts, migration names are paths relative to `migrations_dir`, and
+ordering follows the numeric-prefix path comparator mirrored by the plane.
+Whitespace-only discovered files are ignored; a discovery result with no
+migrations is a local NOOP and submits no op.
+
+Migration application is ordered but **not atomic across migrations**. Each
+migration is its own SQLite transaction, and a failure stops the batch after
+committing any prior migrations. The plane ledgers only the reported committed
+prefix, including prefixes carried by FAILED acks; undeclared or out-of-order
+reported names are dropped fail-closed. The CLI therefore prints the committed
+migration prefix when a migration op fails. Retrying submits only the
+unapplied suffix, while retrying an identical still-pending submission reuses
+the same plane op; that documented plane behavior makes migration submission
+safe for bounded transport retries. `migrations list` in OpenFlare is a
+plane-ledger inspection API, not wrangler's local-unapplied-files report;
+`migrations status` additionally exposes pending plane ops. `migrations create
+<database-or-binding> <message>` is local scaffolding: it creates the
+configured directory when missing, chooses the highest matching numeric prefix
+plus one, writes a top-level numbered `.sql` file, and fails closed if a
+custom nested `migrations_pattern` would not pick that file up.
+
+Wrangler features outside the plane contract are deliberately absent rather
+than emulated: `d1 export`, experimental `d1 insights`, local/preview database
+modes, create `--location`/`--jurisdiction`/config-rewriting flags, and prompt
+shortcuts are unsupported and fail as unknown options. OpenFlare's time-travel
+surface is plane-native (`of d1 time-travel <db> --at <unix-ms>|--bookmark
+<bm>`) rather than wrangler's `time-travel info|restore` subcommands; the
+input timestamp spelling itself is wrangler-compatible through `--timestamp`.
+
+`promote` requires `--expected-epoch` and `--expected-lsn` together when either
+is supplied; both must be positive JSON safe integers. `--generation` must be
+the exact lowercase `gen-<16 hex>-<16 hex>.sqlite` form and is checked by the
+follower before promotion. `--writer-addr` is validated as an http(s) URL and
+is used by the plane as writer-catalog metadata; `--reason` is audit metadata,
+not SQL or runtime input. Promotion remains a single asynchronous operation:
+a CAS mismatch, busy follower, expired op, or timeout is surfaced as an error
+rather than treated as success. Non-dry-run `time-travel` rewrites the current
+database lineage to the selected point; `--dry-run` is metadata-only validation
+and resolution. Exactly one of `--at <unix-ms>`, wrangler-compatible `--timestamp
+<unix-s|rfc3339>`, or `--bookmark <bookmark>` is required.
+
+Scoped API-key behavior mirrors the current plane contract. Database list needs
+`d1:read`; database create/delete needs `d1:write`. Every D1 query, migration,
+promote, and time-travel operation is submitted with POST, so even read-only
+SQL currently needs `d1:write` (the method-based classifier is not
+op-kind-aware). Waiting on the unified op endpoint currently needs
+`cells:read`. Thus a practical D1 data credential needs `d1:read`, `d1:write`,
+and `cells:read`; failures return the plane 403 naming the exact missing
+scope. This is the same control-plane authorization hazard tracked as
+openflare-control#216, not something the CLI hides or works around.
 
 Control-plane `queues send` publishes one UTF-8 message through an async
 `QUEUE_SEND` cell op and prints the terminal `{ "sent": 1 }` result. The plane

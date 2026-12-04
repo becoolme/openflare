@@ -19,6 +19,32 @@ const buckets = new Map()
 const r2Ops = new Map()
 const databases = new Map()
 const d1Ops = new Map()
+
+// Match the plane/runtime migration ordering contract closely enough for the
+// ASCII fixture names: numeric leading path segments order numerically before
+// unnumbered segments, then fall back lexicographically.
+function compareD1MigrationPaths(a, b) {
+  const numeric = (segment) => {
+    const match = /^\s*([+-]?)(\d+)/.exec(segment)
+    if (!match) return null
+    return { negative: match[1] === '-', magnitude: BigInt(match[2]) }
+  }
+  const as = String(a).split('/')
+  const bs = String(b).split('/')
+  for (let i = 0; i < Math.min(as.length, bs.length); i += 1) {
+    const an = numeric(as[i])
+    const bn = numeric(bs[i])
+    if (an && bn) {
+      if (an.negative !== bn.negative) return an.negative ? -1 : 1
+      const cmp = an.magnitude < bn.magnitude ? -1 : an.magnitude > bn.magnitude ? 1 : 0
+      const ordered = an.negative ? -cmp : cmp
+      if (ordered !== 0) return ordered
+    } else if (an) return -1
+    else if (bn) return 1
+    if (as[i] !== bs[i]) return as[i] < bs[i] ? -1 : 1
+  }
+  return as.length - bs.length
+}
 const d1MigrationLedger = new Map()
 const queues = new Map()
 const queueOps = new Map()
@@ -310,7 +336,7 @@ const server = http.createServer((req, res) => {
       if (!db) return json(res, 404, 'D1 database not found')
       const action = parts[7]
       if (action === 'migrations' && req.method === 'GET') {
-        const applied = [...(d1MigrationLedger.get(dbId) ?? [])].sort().map((name) => ({ name, opId: null, appliedAt: '2026-01-01T00:00:00.000Z' }))
+        const applied = [...(d1MigrationLedger.get(dbId) ?? [])].sort(compareD1MigrationPaths).map((name) => ({ name, opId: null, appliedAt: '2026-01-01T00:00:00.000Z' }))
         if (parts[8] === 'status') {
           return json(res, 200, { applied, pending: [...d1Ops.values()].filter((x) => x.kind === 'MIGRATIONS_APPLY' && x.status === 'PENDING') })
         }
@@ -322,7 +348,9 @@ const server = http.createServer((req, res) => {
         let alreadyApplied = []
         let payload = b
         if (kind === 'EXECUTE') {
-          result = { results: [{ success: true, results: [], meta: { changes: b.sql.startsWith('insert') ? 1 : 0 } }] }
+          result = String(b.sql).includes('sql-error')
+            ? { success: false, error: 'near "missing": syntax error', code: 'VRT_SQL_ERROR', retryable: false }
+            : { results: [{ success: true, results: [], meta: { changes: b.sql.startsWith('insert') ? 1 : 0 } }] }
         } else if (kind === 'MIGRATIONS_APPLY') {
           const ledger = d1MigrationLedger.get(dbId) ?? new Set()
           d1MigrationLedger.set(dbId, ledger)
@@ -348,18 +376,28 @@ const server = http.createServer((req, res) => {
           result = { success: true, promoted: true, epoch: (b.expectedEpoch ?? 1) + 1 }
         }
         const opId = `d1-op-${d1Ops.size + 1}`
-        const marker = kind === 'EXECUTE' ? b.sql : kind === 'MIGRATIONS_APPLY' ? (payload.migrations?.[0]?.name ?? '') : (b.reason ?? '')
+        const migrationFailureIndex = kind === 'MIGRATIONS_APPLY'
+          ? (payload.migrations ?? []).findIndex((x) => String(x.name).includes('force-fail'))
+          : -1
+        const marker = kind === 'EXECUTE'
+          ? b.sql
+          : kind === 'MIGRATIONS_APPLY'
+            ? (payload.migrations ?? []).map((x) => x.name).join('\n')
+            : (b.reason ?? '')
         const status = marker.includes('force-fail') ? 'FAILED' : marker.includes('force-pending') ? 'PENDING' : 'DONE'
-        if (kind === 'MIGRATIONS_APPLY' && status === 'DONE') {
+        if (kind === 'MIGRATIONS_APPLY' && status === 'FAILED' && migrationFailureIndex >= 0) {
+          result = { applied: payload.migrations.slice(0, migrationFailureIndex).map((x) => x.name) }
+        }
+        if (kind === 'MIGRATIONS_APPLY') {
           const ledger = d1MigrationLedger.get(dbId)
-          for (const name of result.applied) ledger.add(name)
+          for (const name of result.applied ?? []) ledger.add(name)
         }
         d1Ops.set(opId, {
           id: opId,
           kind,
           payload,
           status,
-          result: status === 'DONE' ? result : null,
+          result,
           error: status === 'FAILED' ? 'forced failure' : null,
         })
         return json(res, 202, { opId, channel: 'd1', alreadyApplied })
@@ -1061,6 +1099,7 @@ try {
   writeFileSync(join(tmp, 'r2-oversize.bin'), Buffer.alloc(4 * 1024 * 1024 + 1, 0x5a))
   writeFileSync(join(tmp, 'query.sql'), 'select 1')
   writeFileSync(join(tmp, '001.sql'), 'create table t (id integer primary key)')
+  writeFileSync(join(tmp, '002.sql'), 'insert into t values (1)')
   writeFileSync(join(tmp, 'migrations.json'), JSON.stringify([{ name: '002_json', sql: 'insert into t values (1)' }]))
   mkdirSync(join(tmp, 'd1proj', 'migrations'), { recursive: true })
   writeFileSync(join(tmp, 'd1proj', 'main.js'), 'export default {}\n')
@@ -1717,10 +1756,15 @@ new_classes=["KvCounter"]
   assert.equal(query.results[0].meta.changes, 1)
   const queryFile = JSON.parse(await run(['d1', 'query', '--database-id', createdDb.database_id, '--file', join(tmp, 'query.sql'), '--profile', 'e2e']))
   assert.equal(queryFile.results[0].success, true)
+  const executeAlias = JSON.parse(await run(['d1', 'execute', 'cli-db', '--command', 'select 1', '--profile', 'e2e']))
+  assert.equal(executeAlias.results[0].success, true)
   const applied = JSON.parse(await run(['d1', 'migrations', 'apply', 'cli-db', '--migration', `001_init=${join(tmp, '001.sql')}`, '--profile', 'e2e']))
   assert.deepEqual(applied.applied, ['001_init'])
   const appliedJson = JSON.parse(await run(['d1', 'migrations', 'apply', '--database-id', createdDb.database_id, '--file', join(tmp, 'migrations.json'), '--profile', 'e2e']))
   assert.deepEqual(appliedJson.applied, ['002_json'])
+  const repeatedFlagsNoop = JSON.parse(await run(['d1', 'migrations', 'apply', 'cli-db', '--migration', `001_init=${join(tmp, '001.sql')}`, '--migration', `002_json=${join(tmp, '002.sql')}`, '--profile', 'e2e']))
+  assert.equal(repeatedFlagsNoop.status, 'NOOP')
+  assert.deepEqual(repeatedFlagsNoop.alreadyApplied, ['001_init', '002_json'])
   const dirApplied = JSON.parse(await run(['d1', 'migrations', 'apply', 'cli-db', '--profile', 'e2e'], '', join(tmp, 'd1proj')))
   assert.deepEqual(dirApplied.applied, ['003_dir.sql'])
   const dirReplay = JSON.parse(await run(['d1', 'migrations', 'apply', 'cli-db', '--profile', 'e2e'], '', join(tmp, 'd1proj')))
@@ -1747,6 +1791,8 @@ new_classes=["KvCounter"]
   writeFileSync(join(tmp, 'd1new', 'wrangler.toml'), 'name="d1new"\nmain="main.js"\ncompatibility_date="2024-09-25"\n\n[[d1_databases]]\nbinding="DB"\ndatabase_name="cli-db"\n')
   const freshMigration = JSON.parse(await run(['d1', 'migrations', 'create', 'DB', 'fresh start'], '', join(tmp, 'd1new')))
   assert.equal(freshMigration.migration.name, '0001_fresh_start.sql')
+  const dashMigration = JSON.parse(await run(['d1', 'migrations', 'create', '--', 'DB', '--dash message'], '', join(tmp, 'd1new')))
+  assert.equal(dashMigration.migration.name, '0002_--dash_message.sql')
   assert.match(readFileSync(join(tmp, 'd1new', 'migrations', '0001_fresh_start.sql'), 'utf8'), /^-- Migration number: 0001 /)
 
   writeFileSync(join(tmp, 'd1proj', 'wrangler.toml'), 'name="d1proj"\nmain="main.js"\ncompatibility_date="2024-09-25"\n\n[[d1_databases]]\nbinding="DB"\ndatabase_name="cli-db"\nmigrations_dir="migrations"\nmigrations_pattern="migrations/*/migration.sql"\n')
@@ -1766,9 +1812,9 @@ new_classes=["KvCounter"]
   assert.match(await runErr(['d1', 'migrations', 'apply', 'cli-db', '--profile', 'e2e'], '', join(tmp, 'd1proj')), /must start with 'migrations\/'/)
 
   const migrationList = JSON.parse(await run(['d1', 'migrations', 'list', 'cli-db', '--profile', 'e2e']))
-  assert.deepEqual(migrationList.migrations.map((x) => x.name), ['001_init', '002_json', '003_dir.sql', '10_nested/migration.sql', '9_nested/migration.sql', 'deep/11_deepest/migration.sql', 'deep/12_later/migration.sql'])
+  assert.deepEqual(migrationList.migrations.map((x) => x.name), ['001_init', '002_json', '003_dir.sql', '9_nested/migration.sql', '10_nested/migration.sql', 'deep/11_deepest/migration.sql', 'deep/12_later/migration.sql'])
   const migrationStatus = JSON.parse(await run(['d1', 'migrations', 'status', 'cli-db', '--profile', 'e2e']))
-  assert.deepEqual(migrationStatus.applied.map((x) => x.name), ['001_init', '002_json', '003_dir.sql', '10_nested/migration.sql', '9_nested/migration.sql', 'deep/11_deepest/migration.sql', 'deep/12_later/migration.sql'])
+  assert.deepEqual(migrationStatus.applied.map((x) => x.name), ['001_init', '002_json', '003_dir.sql', '9_nested/migration.sql', '10_nested/migration.sql', 'deep/11_deepest/migration.sql', 'deep/12_later/migration.sql'])
   assert.deepEqual(migrationStatus.pending, [])
 
   // failure injection on the apply channel: a failed migration op surfaces
@@ -1783,6 +1829,12 @@ new_classes=["KvCounter"]
   // failed migration was never ledgered
   assert.match(await runErr(['d1', 'migrations', 'apply', 'cli-db', '--profile', 'e2e'], '', join(tmp, 'd1fail')), /MIGRATIONS_APPLY op d1-op-\d+ FAILED/)
   rmSync(join(tmp, 'd1fail', 'migrations', '001_force-fail.sql'))
+  writeFileSync(join(tmp, 'd1fail', 'migrations', '001_commits.sql'), 'create table partial_landed (id integer)')
+  writeFileSync(join(tmp, 'd1fail', 'migrations', '002_force-fail.sql'), 'create table partial_never_landed (id integer)')
+  const partialFailure = await runErr(['d1', 'migrations', 'apply', 'cli-db', '--profile', 'e2e'], '', join(tmp, 'd1fail'))
+  assert.match(partialFailure, /committed migration prefix before failure: \["001_commits\.sql"\]/)
+  rmSync(join(tmp, 'd1fail', 'migrations', '001_commits.sql'))
+  rmSync(join(tmp, 'd1fail', 'migrations', '002_force-fail.sql'))
   writeFileSync(join(tmp, 'd1fail', 'migrations', '002_force-pending.sql'), 'create table never_done (id integer)')
   assert.match(await runErr(['d1', 'migrations', 'apply', 'cli-db', '--profile', 'e2e'], '', join(tmp, 'd1fail')), /still PENDING/)
   const generation = 'gen-0123456789abcdef-0123456789abcdef.sqlite'
@@ -1813,25 +1865,39 @@ new_classes=["KvCounter"]
   assert.equal(tt.previousBookmark, 'pb-e2e')
   const ttOp = [...d1Ops.values()].find((x) => x.kind === 'TIME_TRAVEL' && x.payload.atMs === 1700000000000)
   assert.equal(ttOp?.kind, 'TIME_TRAVEL')
+  const ttTimestamp = JSON.parse(await run(['d1', 'time-travel', 'cli-db', '--timestamp', '2023-11-14T22:13:20Z', '--dry-run', '--profile', 'e2e']))
+  assert.equal(ttTimestamp.dryRun, true)
+  assert.equal([...d1Ops.values()].filter((x) => x.kind === 'TIME_TRAVEL').find((x) => x.payload.atMs === 1700000000000 && x.payload.dryRun === true)?.kind, 'TIME_TRAVEL')
   const ttDry = JSON.parse(await run(['d1', 'time-travel', 'cli-db', '--bookmark', 'pb-e2e', '--dry-run', '--profile', 'e2e']))
   assert.equal(ttDry.dryRun, true)
   assert.equal(ttDry.newBookmark, null)
-  const ttDryOp = [...d1Ops.values()].filter((x) => x.kind === 'TIME_TRAVEL').find((x) => x.payload.dryRun === true)
+  const ttDryOp = [...d1Ops.values()].filter((x) => x.kind === 'TIME_TRAVEL').find((x) => x.payload.dryRun === true && x.payload.bookmark === 'pb-e2e')
   assert.equal(ttDryOp?.payload.bookmark, 'pb-e2e')
   assert.match(await runErr(['d1', 'time-travel', 'cli-db', '--profile', 'e2e']), /exactly one of --at/)
   assert.match(await runErr(['d1', 'time-travel', 'cli-db', '--at', '1', '--bookmark', 'x', '--profile', 'e2e']), /exactly one of --at/)
   assert.match(await runErr(['d1', 'time-travel', 'cli-db', '--at', '0', '--profile', 'e2e']), /--at must be a positive/)
+  assert.match(await runErr(['d1', 'time-travel', 'cli-db', '--timestamp', 'not-a-time', '--profile', 'e2e']), /--timestamp must be unix seconds or RFC3339/)
   assert.match(await runErr(['d1', 'query', 'cli-db', '--sql', 'force-fail', '--profile', 'e2e']), /d1 EXECUTE op d1-op-\d+ FAILED: forced failure/)
   assert.match(await runErr(['d1', 'query', 'cli-db', '--sql', 'force-pending', '--profile', 'e2e']), /still PENDING/)
+  assert.match(await runErr(['d1', 'execute', 'cli-db', '--command', 'sql-error select missing', '--profile', 'e2e']), /d1 EXECUTE failed \(VRT_SQL_ERROR\): near "missing": syntax error/)
   const d1OpsBeforeValidation = d1Ops.size
   assert.match(await runErr(['d1', 'query', 'cli-db', '--sql', 'select 1', '--params', '{}', '--profile', 'e2e']), /--params must be a JSON array/)
+  assert.match(await runErr(['d1', 'query', 'cli-db', '--sql', 'select 1', '--params', '[true]', '--profile', 'e2e']), /--params\[0\] must be null, a number, a string, or a byte array/)
+  assert.match(await runErr(['d1', 'query', 'cli-db', '--sql', 'select 1', '--params', '[[256]]', '--profile', 'e2e']), /--params\[0\]\[0\] must be an integer byte 0-255/)
+  assert.match(await runErr(['d1', 'query', 'cli-db', '--sql', 'select 1', '--sql', 'select 2', '--profile', 'e2e']), /duplicate --sql/)
+  assert.match(await runErr(['d1', 'query', 'cli-db', '--sql', 'select 1', '--command', 'select 2', '--profile', 'e2e']), /use either --sql or --command/)
+  assert.match(await runErr(['d1', 'query', 'cli-db', '--sql', 'select 1', '--dry-run', '--profile', 'e2e']), /is not valid for usage: of d1 query/)
+  assert.match(await runErr(['d1', 'query', 'cli-db', '--sql', 'select 1', '--wat', 'x', '--profile', 'e2e']), /unknown d1 option '--wat'/)
+  assert.match(await runErr(['d1', 'query', 'cli-db', '--sql', '--profile', 'e2e']), /--sql requires a value/)
+  assert.match(await runErr(['d1', 'create', 'extra-db', 'ignored', '--profile', 'e2e']), /usage: of d1 list\|create/)
+  assert.match(await runErr(['d1', 'migrations', 'list', 'cli-db', '--sql', 'select 1', '--profile', 'e2e']), /is not valid for usage: of d1 query/)
   assert.match(await runErr(['d1', 'promote', 'cli-db', '--expected-epoch', '1', '--profile', 'e2e']), /must be supplied together/)
   assert.match(await runErr(['d1', 'promote', 'cli-db', '--generation', 'gen-xyz', '--profile', 'e2e']), /--generation must be/)
   assert.match(await runErr(['d1', 'promote', 'cli-db', '--expected-epoch', '9007199254740992', '--expected-lsn', '1', '--profile', 'e2e']), /JSON safe integers/)
   assert.match(await runErr(['d1', 'migrations', 'apply', 'cli-db', '--file', '-', '--profile', 'e2e'], '[{"name":"x","sql":"select 1"},{"name":"x","sql":"select 2"}]'), /duplicate d1 migration name/)
   assert.match(await runErr(['d1', 'migrations', 'apply', 'cli-db', '--file', '-', '--profile', 'e2e'], '[]'), /accepts 1-512 migrations/)
   assert.match(await runErr(['d1', 'migrations', 'apply', 'cli-db', '--profile', 'e2e']), /run inside a worker project|no wrangler config/)
-  assert.match(await runErr(['d1', 'query', 'cli-db', 'extra', '--sql', 'select 1', '--profile', 'e2e']), /usage: of d1 query\|migrations list\|status\|apply\|create\|promote\|promotions\|stats/)
+  assert.match(await runErr(['d1', 'query', 'cli-db', 'extra', '--sql', 'select 1', '--profile', 'e2e']), /usage: of d1 query\|execute\|migrations list\|status\|apply\|create\|promote\|promotions\|stats/)
   assert.equal(d1Ops.size, d1OpsBeforeValidation)
   assert.deepEqual(JSON.parse(await run(['d1', 'delete', 'cli-db', '--profile', 'e2e'])), { success: true, dropped: true })
 
