@@ -3395,19 +3395,19 @@ async fn cmd_kv_key(args: &[String], pos: &[String]) -> Result<(), String> {
         }
         "list" | "ls" => {
             let mut payload = serde_json::json!({});
-            if let Some(prefix) = arg(args, "--prefix") {
+            if let Some(prefix) = arg(options, "--prefix") {
                 if prefix.len() > 512 {
                     return Err("--prefix must be at most 512 bytes".into());
                 }
                 payload["prefix"] = serde_json::json!(prefix);
             }
-            if let Some(cursor) = arg(args, "--cursor") {
+            if let Some(cursor) = arg(options, "--cursor") {
                 if cursor.len() > 512 {
                     return Err("--cursor must be at most 512 bytes".into());
                 }
                 payload["cursor"] = serde_json::json!(cursor);
             }
-            if let Some(limit) = num_flag::<u16>(args, "--limit")? {
+            if let Some(limit) = num_flag::<u16>(options, "--limit")? {
                 if limit == 0 || limit > 1000 {
                     return Err("--limit must be 1-1000".into());
                 }
