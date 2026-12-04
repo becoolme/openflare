@@ -245,13 +245,21 @@ pub fn remove_profile(cfg: &mut PlaneConfig, name: &str) -> Result<bool, String>
     Ok(removed)
 }
 
-pub fn resolve_profile<'a>(
+/// Profile selection precedence, pure for testability: an explicit
+/// `--profile` flag beats the `OF_PROFILE` environment value, which beats
+/// the config's current (default) profile. Empty strings count as unset —
+/// an empty `OF_PROFILE=` export must not break shell sessions.
+pub fn resolve_profile_with<'a>(
     cfg: &'a PlaneConfig,
     explicit: Option<&str>,
+    env: Option<&str>,
 ) -> Result<(String, &'a PlaneProfile), String> {
-    let name = explicit
+    fn non_empty(value: Option<&str>) -> Option<&str> {
+        value.filter(|v| !v.is_empty())
+    }
+    let name = non_empty(explicit)
+        .or_else(|| non_empty(env))
         .map(str::to_string)
-        .or_else(|| std::env::var(PROFILE_ENV).ok())
         .or_else(|| cfg.current_profile.clone())
         .ok_or_else(|| "no profile selected; run `of login` or pass --profile".to_string())?;
     let profile = cfg
@@ -259,6 +267,13 @@ pub fn resolve_profile<'a>(
         .get(&name)
         .ok_or_else(|| format!("profile '{name}' does not exist"))?;
     Ok((name, profile))
+}
+
+pub fn resolve_profile<'a>(
+    cfg: &'a PlaneConfig,
+    explicit: Option<&str>,
+) -> Result<(String, &'a PlaneProfile), String> {
+    resolve_profile_with(cfg, explicit, std::env::var(PROFILE_ENV).ok().as_deref())
 }
 
 #[derive(Debug, Clone)]
@@ -341,6 +356,35 @@ impl PlaneClient {
         self.request(reqwest::Method::DELETE, path, None).await
     }
 
+    /// GET that keeps the HTTP status and the raw parsed body instead of
+    /// collapsing non-2xx into a string. Credential verification and
+    /// scope-aware login discovery need the distinction between 401 (the
+    /// plane rejected the credential), 403 (authenticated but not
+    /// authorized for this surface), and 404 (an older plane without the
+    /// endpoint) that the error string only half preserves.
+    pub async fn get_raw(&self, path: &str) -> Result<(u16, serde_json::Value, String), String> {
+        if !path.starts_with("/api/v1/") && path != "/healthz" {
+            return Err("internal error: plane client path must stay under /api/v1/".into());
+        }
+        let url = format!("{}{path}", self.base);
+        let res = self
+            .http
+            .request(reqwest::Method::GET, &url)
+            .bearer_auth(&self.token)
+            .header("accept", "application/json")
+            .send()
+            .await
+            .map_err(|e| format!("plane request failed: {e}"))?;
+        let status = res.status().as_u16();
+        let text = res
+            .text()
+            .await
+            .map_err(|e| format!("read plane response: {e}"))?;
+        let json: serde_json::Value =
+            serde_json::from_str(&text).unwrap_or(serde_json::Value::Null);
+        Ok((status, json, text))
+    }
+
     async fn request(
         &self,
         method: reqwest::Method,
@@ -367,6 +411,28 @@ impl PlaneClient {
     }
 }
 
+/// Render a non-2xx plane answer the way operators see it everywhere:
+/// status, the plane's machine code when present, and its message.
+/// Shared by the client's own error strings and by callers of `get_raw`
+/// that decide a status is fatal after all.
+pub fn plane_error_str(status: u16, json: &serde_json::Value, raw: &str) -> String {
+    let code = json
+        .get("error")
+        .and_then(|e| e.get("code"))
+        .and_then(|v| v.as_str());
+    let message = json
+        .get("error")
+        .and_then(|e| e.get("message"))
+        .and_then(|v| v.as_str())
+        .unwrap_or(if raw.is_empty() {
+            "empty error response"
+        } else {
+            raw
+        });
+    let suffix = code.map(|c| format!(" [{c}]")).unwrap_or_default();
+    format!("plane API HTTP {status}{suffix}: {message}")
+}
+
 async fn parse_plane_response(res: reqwest::Response) -> Result<serde_json::Value, String> {
     let status = res.status();
     let text = res
@@ -377,21 +443,108 @@ async fn parse_plane_response(res: reqwest::Response) -> Result<serde_json::Valu
     if status.is_success() {
         return Ok(json.get("data").cloned().unwrap_or(json));
     }
-    let code = json
-        .get("error")
-        .and_then(|e| e.get("code"))
-        .and_then(|v| v.as_str());
-    let message = json
-        .get("error")
-        .and_then(|e| e.get("message"))
-        .and_then(|v| v.as_str())
-        .unwrap_or(if text.is_empty() {
-            "empty error response"
-        } else {
-            text.as_str()
-        });
-    let suffix = code.map(|c| format!(" [{c}]")).unwrap_or_default();
-    Err(format!("plane API HTTP {status}{suffix}: {message}"))
+    Err(plane_error_str(status.as_u16(), &json, &text))
+}
+
+/// What a bearer credential looks like, judged by shape alone. The plane
+/// mints recognizable prefixes: `ofk_` scoped API keys, `ofm_` member
+/// credentials, `ofw_` worker deploy tokens. Anything else is opaque —
+/// in practice the operator-chosen master admin token, but shape alone
+/// never proves that (only the plane's answer does).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CredentialShape {
+    ApiKey,
+    Member,
+    WorkerToken,
+    Opaque,
+}
+
+impl CredentialShape {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::ApiKey => "api-key",
+            Self::Member => "member",
+            Self::WorkerToken => "worker-token",
+            Self::Opaque => "opaque",
+        }
+    }
+}
+
+pub fn credential_shape(token: &str) -> CredentialShape {
+    let hex_of = |rest: &str| !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_hexdigit());
+    if let Some(rest) = token.strip_prefix("ofk_") {
+        if rest.len() == 48 && hex_of(rest) {
+            return CredentialShape::ApiKey;
+        }
+    }
+    if let Some(rest) = token.strip_prefix("ofm_") {
+        if rest.len() == 64 && hex_of(rest) {
+            return CredentialShape::Member;
+        }
+    }
+    if let Some(rest) = token.strip_prefix("ofw_") {
+        if rest.len() == 64 && hex_of(rest) {
+            return CredentialShape::WorkerToken;
+        }
+    }
+    CredentialShape::Opaque
+}
+
+/// Verdict of the `/api/v1/identity` probe. The endpoint predates scoped
+/// API keys in the plane and is master/member surface only: a scoped key
+/// is authenticated and then refused with 403 — which still proves the
+/// credential is valid, because authentication failures are 401. Planes
+/// old enough to lack the route answer 404 and prove nothing either way.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum IdentityOutcome {
+    /// 200 — the plane reported the login (`admin` for the master token,
+    /// the member login otherwise).
+    Identity(String),
+    /// 403 — authenticated, but the credential may not use the
+    /// introspection surface (scoped API keys until the plane learns to
+    /// introspect them, worker tokens outside their worker surface).
+    ScopeDenied,
+    /// 401 — the plane rejected the credential outright.
+    Invalid,
+    /// anything else (404 on older planes, redirects, odd statuses) —
+    /// no introspection endpoint, nothing proven about the credential.
+    Unavailable,
+}
+
+impl IdentityOutcome {
+    /// A 403 means the plane's authentication middleware accepted the
+    /// credential before authorization refused the surface; only 401 is
+    /// an authentication failure.
+    pub fn authenticated(&self) -> bool {
+        matches!(self, Self::Identity(_) | Self::ScopeDenied)
+    }
+}
+
+/// Verify the client's credential against the plane's introspection
+/// endpoint. Network failures are Err (the plane is unreachable and
+/// nothing can be verified); the outcome enum carries the verdict.
+pub async fn probe_identity(client: &PlaneClient) -> Result<IdentityOutcome, String> {
+    let (status, json, _) = client.get_raw("/api/v1/identity").await?;
+    Ok(match status {
+        200 => {
+            let login = json
+                .get("data")
+                .and_then(|d| d.get("login"))
+                .or_else(|| json.get("login"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            if login.is_empty() {
+                // A 200 without the documented shape is not evidence of
+                // anything; treat it like any other unexpected answer.
+                IdentityOutcome::Unavailable
+            } else {
+                IdentityOutcome::Identity(login.to_string())
+            }
+        }
+        401 => IdentityOutcome::Invalid,
+        403 => IdentityOutcome::ScopeDenied,
+        _ => IdentityOutcome::Unavailable,
+    })
 }
 
 pub fn id_segment(raw: &str) -> Result<String, String> {
@@ -3586,6 +3739,168 @@ mod tests {
         let (name, profile) = resolve_profile(&loaded, None).unwrap();
         assert_eq!(name, "local");
         assert_eq!(profile.cell_id.as_deref(), Some("local"));
+    }
+
+    fn two_profile_config() -> PlaneConfig {
+        let mut cfg = PlaneConfig::default();
+        for (name, cell) in [("alpha", "cell-a"), ("beta", "cell-b")] {
+            upsert_profile(
+                &mut cfg,
+                name,
+                PlaneProfile {
+                    url: "http://127.0.0.1:8787".into(),
+                    token: token(),
+                    cell_id: Some(cell.into()),
+                    team_id: None,
+                },
+            )
+            .unwrap();
+        }
+        cfg
+    }
+
+    #[test]
+    fn resolve_profile_precedence_flag_then_env_then_current() {
+        let mut cfg = two_profile_config();
+        // First upsert becomes the current default: alpha.
+        assert_eq!(cfg.current_profile.as_deref(), Some("alpha"));
+        let (name, _) = resolve_profile_with(&cfg, None, None).unwrap();
+        assert_eq!(name, "alpha");
+        // Env beats the current default...
+        let (name, _) = resolve_profile_with(&cfg, None, Some("beta")).unwrap();
+        assert_eq!(name, "beta");
+        // ...and the explicit flag beats env.
+        let (name, _) = resolve_profile_with(&cfg, Some("alpha"), Some("beta")).unwrap();
+        assert_eq!(name, "alpha");
+        // Empty strings count as unset on both tiers.
+        let (name, _) = resolve_profile_with(&cfg, Some(""), Some("beta")).unwrap();
+        assert_eq!(name, "beta");
+        let (name, _) = resolve_profile_with(&cfg, None, Some("")).unwrap();
+        assert_eq!(name, "alpha");
+        // Unknown names and an empty store fail closed.
+        assert!(resolve_profile_with(&cfg, Some("gamma"), None).is_err());
+        cfg.current_profile = None;
+        assert!(resolve_profile_with(&PlaneConfig::default(), None, None).is_err());
+    }
+
+    #[test]
+    fn credential_shape_classification() {
+        let key = format!("ofk_{}", "a".repeat(48));
+        assert_eq!(credential_shape(&key), CredentialShape::ApiKey);
+        let member = format!("ofm_{}", "b".repeat(64));
+        assert_eq!(credential_shape(&member), CredentialShape::Member);
+        let worker = format!("ofw_{}", "c".repeat(64));
+        assert_eq!(credential_shape(&worker), CredentialShape::WorkerToken);
+        // Wrong lengths, bad characters, and master-style opaque tokens
+        // never classify as a minted shape.
+        assert_eq!(credential_shape("ofk_short"), CredentialShape::Opaque);
+        assert_eq!(
+            credential_shape(&format!("ofk_{}", "z".repeat(48))),
+            CredentialShape::Opaque
+        );
+        assert_eq!(credential_shape(&token()), CredentialShape::Opaque);
+        assert_eq!(credential_shape(&key).as_str(), "api-key");
+    }
+
+    /// One-shot plane-shaped responder: every request gets the canned
+    /// status/body pair for its path, anything else a 404. The probe only
+    /// ever makes one request, so the server exits after it.
+    async fn mock_identity_plane(
+        identity_status: u16,
+        identity_body: &'static str,
+    ) -> (String, tokio::task::JoinHandle<()>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = tokio::spawn(async move {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut buf = vec![0u8; 4096];
+            let _ = socket.read(&mut buf).await;
+            let (status, body) = if identity_status == 0 {
+                (
+                    404,
+                    r#"{"error":{"code":"NOT_FOUND","message":"not found"}}"#,
+                )
+            } else {
+                (identity_status, identity_body)
+            };
+            let reason = match status {
+                200 => "OK",
+                401 => "Unauthorized",
+                403 => "Forbidden",
+                _ => "Not Found",
+            };
+            let response = format!(
+                "HTTP/1.1 {status} {reason}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            socket.write_all(response.as_bytes()).await.unwrap();
+        });
+        (format!("http://{addr}"), handle)
+    }
+
+    async fn probe_outcome(status: u16, body: &'static str) -> IdentityOutcome {
+        let (url, server) = mock_identity_plane(status, body).await;
+        let profile = PlaneProfile {
+            url,
+            token: token(),
+            cell_id: None,
+            team_id: None,
+        };
+        let client = PlaneClient::new(&profile).unwrap();
+        let outcome = probe_identity(&client).await.unwrap();
+        server.abort();
+        outcome
+    }
+
+    #[tokio::test]
+    async fn probe_identity_reads_the_verdict_matrix() {
+        assert_eq!(
+            probe_outcome(200, r#"{"data":{"login":"admin"}}"#).await,
+            IdentityOutcome::Identity("admin".into())
+        );
+        assert_eq!(
+            probe_outcome(200, r#"{"data":{"login":"builder"}}"#).await,
+            IdentityOutcome::Identity("builder".into())
+        );
+        assert!(probe_outcome(200, r#"{"data":{"login":"admin"}}"#)
+            .await
+            .authenticated());
+        assert_eq!(
+            probe_outcome(401, r#"{"error":{"message":"Invalid management token"}}"#).await,
+            IdentityOutcome::Invalid
+        );
+        assert!(!IdentityOutcome::Invalid.authenticated());
+        assert_eq!(
+            probe_outcome(
+                403,
+                r#"{"error":{"code":"VRT_API_KEY_SCOPE","message":"API keys may not use this part of the management surface"}}"#
+            )
+            .await,
+            IdentityOutcome::ScopeDenied
+        );
+        assert!(IdentityOutcome::ScopeDenied.authenticated());
+        // Older planes have no route at all; a malformed 200 proves nothing.
+        assert_eq!(probe_outcome(0, "").await, IdentityOutcome::Unavailable);
+        assert_eq!(
+            probe_outcome(200, r#"{"data":{}}"#).await,
+            IdentityOutcome::Unavailable
+        );
+        assert!(!IdentityOutcome::Unavailable.authenticated());
+    }
+
+    #[tokio::test]
+    async fn probe_identity_surfaces_unreachable_planes() {
+        // Nothing listens on this port: the probe must error rather than
+        // report a verdict, because nothing was verified.
+        let profile = PlaneProfile {
+            url: "http://127.0.0.1:1".into(),
+            token: token(),
+            cell_id: None,
+            team_id: None,
+        };
+        let client = PlaneClient::new(&profile).unwrap();
+        assert!(probe_identity(&client).await.is_err());
     }
 
     #[test]

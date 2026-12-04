@@ -40,8 +40,8 @@ USAGE:
   of deploy --root <dir> [--env <name>] [--secrets-file <f|->] [--var K:V]… [--name <n>] [--tag <t>] [--preview] [--config-sandbox node|worker] [--dry-run] <worker_dir>
   of deploy --url <http://host:port> --token-file <p> [same options] <worker_dir>
   of deploy [--profile <name>] [same options] <worker_dir>   (control-plane profile)
-  of login [--url <http://127.0.0.1:8787|https://plane>] [--profile <name>]
-           [--token-file <p>] [--cell <id>] [--team <id>]      (token file or stdin)
+  of login [--site|--url <http://127.0.0.1:8787|https://plane>] [--profile <name>]
+           [--token-file <p>] [--cell <id>] [--team <id>]      (token file, stdin, or paste)
   of login --browser --console-url <https://console> [--url <plane api>] [...]
            (approve in the browser, like `wrangler login`; admin only; OF_CONSOLE_URL works too)
   of logout [--profile <name>]
@@ -1872,7 +1872,9 @@ fn read_plane_token(args: &[String]) -> Result<String, String> {
         }
         std::fs::read_to_string(path).map_err(|e| format!("read token file: {e}"))?
     } else if std::io::IsTerminal::is_terminal(&std::io::stdin()) {
-        prompt_hidden_line("Paste a plane API token (input hidden; or use `of login --browser`): ")?
+        prompt_hidden_line(
+            "Paste a plane API key or admin token (input hidden; or use `of login --browser`): ",
+        )?
     } else {
         let mut s = String::new();
         std::io::stdin()
@@ -2076,13 +2078,49 @@ async fn plane_preflight(plane_url: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// One honest sentence everywhere a credential fails verification: what
+/// went wrong plus how an operator mints a replacement key.
+const INVALID_CREDENTIAL_HINT: &str = "the plane rejected this credential; check the token, or mint a fresh API key (console, or POST /api/v1/api-keys with the master admin token)";
+
+/// GET one discovery collection during login. `Ok(None)` means the plane
+/// authenticated the credential but refused the listing — a scoped API
+/// key without the resource's read scope, or a member credential outside
+/// its grants. The caller may still honor an explicit `--cell`/`--team`
+/// then, but can neither verify nor enumerate anything.
+async fn discovery_ids(
+    client: &vrt_local::plane::PlaneClient,
+    path: &str,
+    list_key: &str,
+    id_key: &str,
+) -> Result<Option<Vec<String>>, String> {
+    let (status, json, raw) = client.get_raw(path).await?;
+    match status {
+        200 => {
+            let data = json.get("data").cloned().unwrap_or(json);
+            Ok(Some(json_ids(&data, list_key, id_key)))
+        }
+        401 => Err(INVALID_CREDENTIAL_HINT.into()),
+        403 => Ok(None),
+        _ => Err(vrt_local::plane::plane_error_str(status, &json, &raw)),
+    }
+}
+
 async fn cmd_login(args: &[String]) -> Result<(), String> {
     if !positional(args).is_empty() {
         return Err("of login takes no positional arguments".into());
     }
     let profile_name = arg(args, "--profile").unwrap_or("default");
     vrt_local::plane::validate_profile_name(profile_name)?;
-    let raw_url = arg(args, "--url")
+    // `--site` is the target-site alias for `--url`; both naming the same
+    // target is fine, a disagreement is a hard error.
+    let url_flag = match (arg(args, "--url"), arg(args, "--site")) {
+        (Some(u), Some(s)) if u != s => {
+            return Err("--url and --site disagree; pass one target".into());
+        }
+        (Some(u), _) => Some(u),
+        (None, s) => s,
+    };
+    let raw_url = url_flag
         .map(str::to_string)
         .or_else(|| std::env::var("OF_PLANE_URL").ok())
         .unwrap_or_else(|| "http://127.0.0.1:8787".to_string());
@@ -2103,21 +2141,41 @@ async fn cmd_login(args: &[String]) -> Result<(), String> {
         team_id: None,
     };
     let client = vrt_local::plane::PlaneClient::new(&profile)?;
-    let cells = client.get("/api/v1/cells").await?;
-    let cell_ids = json_ids(&cells, "cells", "cellId");
+    // Verify before writing anything: a rejected credential must never
+    // land in the config file. The identity probe is the one surface
+    // every credential kind passes authentication on — scoped keys cannot
+    // list cells, so discovery alone cannot tell a valid narrow key from
+    // a garbage token. A 403 there still proves authentication; only the
+    // 401 verdict and planes too old for introspection need discovery to
+    // carry the proof.
+    let probe = vrt_local::plane::probe_identity(&client)
+        .await
+        .map_err(|e| format!("cannot reach the plane at {}: {e}", profile.url))?;
+    if probe == vrt_local::plane::IdentityOutcome::Invalid {
+        return Err(INVALID_CREDENTIAL_HINT.into());
+    }
+    let cell_ids = discovery_ids(&client, "/api/v1/cells", "cells", "cellId").await?;
     let requested_cell = arg(args, "--cell");
     let cell = if let Some(cell) = requested_cell {
-        if !cell_ids.iter().any(|id| id == cell) {
-            return Err(format!("cell '{cell}' does not exist on the target plane"));
+        match &cell_ids {
+            Some(ids) if !ids.iter().any(|id| id == cell) => {
+                return Err(format!("cell '{cell}' does not exist on the target plane"));
+            }
+            None => eprintln!(
+                "of: warning: the credential may not list cells (missing scope 'cells:read'); trusting unverified --cell '{cell}'"
+            ),
+            _ => {}
         }
         cell.to_string()
-    } else if cell_ids.len() == 1 {
-        cell_ids[0].clone()
+    } else if cell_ids.as_ref().is_some_and(|ids| ids.len() == 1) {
+        cell_ids.as_ref().unwrap()[0].clone()
     } else {
-        let msg = format!(
-            "target plane has {} cells; pass --cell <id>",
-            cell_ids.len()
-        );
+        let msg = match &cell_ids {
+            Some(ids) => format!("target plane has {} cells; pass --cell <id>", ids.len()),
+            None => "the credential may not list cells (missing scope 'cells:read'); \
+                      pass --cell <id> explicitly or use a key with broader scope"
+                .into(),
+        };
         if browser {
             // The browser flow already minted a key. Keep it: save the
             // profile without a cell so the approval is not thrown away.
@@ -2136,36 +2194,49 @@ async fn cmd_login(args: &[String]) -> Result<(), String> {
     };
     profile.cell_id = Some(cell.clone());
 
-    let teams = client.get("/api/v1/teams").await?;
-    let team_ids = json_ids(&teams, "teams", "teamId");
+    let team_ids = discovery_ids(&client, "/api/v1/teams", "teams", "teamId").await?;
     let requested_team = arg(args, "--team");
     let mut created_team = false;
     let team = if let Some(team) = requested_team {
-        if !team_ids.iter().any(|id| id == team) {
-            client
-                .post(
-                    "/api/v1/teams",
-                    serde_json::json!({"teamId": team, "name": team}),
-                )
-                .await?;
-            created_team = true;
+        match &team_ids {
+            Some(ids) if !ids.iter().any(|id| id == team) => {
+                client
+                    .post(
+                        "/api/v1/teams",
+                        serde_json::json!({"teamId": team, "name": team}),
+                    )
+                    .await
+                    .map_err(|e| format!("create team '{team}': {e}"))?;
+                created_team = true;
+            }
+            None => eprintln!(
+                "of: warning: the credential may not list teams (missing scope 'teams:read'); trusting unverified --team '{team}'"
+            ),
+            _ => {}
         }
         team.to_string()
-    } else if team_ids.len() == 1 {
-        team_ids[0].clone()
-    } else if team_ids.is_empty() {
+    } else if team_ids.as_ref().is_some_and(|ids| ids.len() == 1) {
+        team_ids.as_ref().unwrap()[0].clone()
+    } else if team_ids.as_ref().is_some_and(|ids| ids.is_empty()) {
         client
             .post(
                 "/api/v1/teams",
                 serde_json::json!({"teamId": "local", "name": "Local"}),
             )
-            .await?;
+            .await
+            .map_err(|e| format!("create team 'local': {e}"))?;
         created_team = true;
         "local".to_string()
+    } else if team_ids.is_none() {
+        return Err(
+            "the credential may not list teams (missing scope 'teams:read'); \
+             pass --team <id> explicitly or use a key with broader scope"
+                .into(),
+        );
     } else {
         return Err(format!(
             "target plane has {} teams; pass --team <id>",
-            team_ids.len()
+            team_ids.as_ref().map(Vec::len).unwrap_or(0)
         ));
     };
     profile.team_id = Some(team.clone());
@@ -2184,6 +2255,11 @@ async fn cmd_login(args: &[String]) -> Result<(), String> {
             "cellId": cell,
             "teamId": team,
             "createdTeam": created_team,
+            "identity": match &probe {
+                vrt_local::plane::IdentityOutcome::Identity(login) => Some(login.clone()),
+                _ => None,
+            },
+            "credentialShape": vrt_local::plane::credential_shape(&profile.token).as_str(),
             "config": path,
         }))
         .unwrap_or_default()
@@ -2225,10 +2301,54 @@ fn cmd_profiles(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+/// `of whoami` verifies the profile's credential against the plane and
+/// reports what it can prove — never more. The identity endpoint covers
+/// master tokens and member logins; scoped API keys are authenticated
+/// there but refused introspection (403), which still proves validity.
+/// Planes without the endpoint fall back to the cells listing as the
+/// validity witness. A rejected credential exits non-zero.
 async fn cmd_whoami(args: &[String]) -> Result<(), String> {
+    use vrt_local::plane::{credential_shape, probe_identity, IdentityOutcome};
     let (name, profile) = selected_plane_profile(args)?;
     let client = vrt_local::plane::PlaneClient::new(&profile)?;
-    let cells = client.get("/api/v1/cells").await?;
+    let probe = probe_identity(&client)
+        .await
+        .map_err(|e| format!("cannot reach the plane at {}: {e}", profile.url))?;
+    // Best-effort context: scoped keys and member credentials are
+    // authenticated long before authorization decides whether they may
+    // enumerate infrastructure, so a refused listing is information,
+    // not a failure.
+    let (cells_status, cells_json, _) = client.get_raw("/api/v1/cells").await?;
+    let valid = match &probe {
+        IdentityOutcome::Identity(_) | IdentityOutcome::ScopeDenied => Some(true),
+        IdentityOutcome::Invalid => Some(false),
+        IdentityOutcome::Unavailable => match cells_status {
+            200 => Some(true),
+            401 => Some(false),
+            _ => None,
+        },
+    };
+    let identity = match &probe {
+        IdentityOutcome::Identity(login) => Some(login.clone()),
+        _ => None,
+    };
+    let kind = match &probe {
+        IdentityOutcome::Identity(login) if login == "admin" => "master-token",
+        IdentityOutcome::Identity(_) => "member",
+        _ => credential_shape(&profile.token).as_str(),
+    };
+    let introspection = match &probe {
+        IdentityOutcome::Identity(_) => Some("full"),
+        IdentityOutcome::ScopeDenied => Some("denied"),
+        IdentityOutcome::Unavailable => Some("unavailable"),
+        IdentityOutcome::Invalid => None,
+    };
+    let cells = if cells_status == 200 {
+        let data = cells_json.get("data").cloned().unwrap_or(cells_json);
+        Some(json_ids(&data, "cells", "cellId"))
+    } else {
+        None
+    };
     println!(
         "{}",
         serde_json::to_string_pretty(&serde_json::json!({
@@ -2236,12 +2356,25 @@ async fn cmd_whoami(args: &[String]) -> Result<(), String> {
             "url": profile.url,
             "cellId": profile.cell_id,
             "teamId": profile.team_id,
-            "reachable": true,
-            "cells": json_ids(&cells, "cells", "cellId"),
+            "credential": {
+                "kind": kind,
+                "valid": valid,
+                "identity": identity,
+                "introspection": introspection,
+            },
+            "cells": cells,
         }))
         .unwrap_or_default()
     );
-    Ok(())
+    match valid {
+        Some(false) => Err(INVALID_CREDENTIAL_HINT.into()),
+        None => Err(
+            "could not verify the credential: the plane has no introspection endpoint \
+             and the cells listing answered neither 200 nor 401"
+                .into(),
+        ),
+        Some(true) => Ok(()),
+    }
 }
 
 async fn plane_context(
