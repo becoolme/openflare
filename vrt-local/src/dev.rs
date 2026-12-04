@@ -572,10 +572,9 @@ fn ensure_root(
             ),
             e => e,
         })?;
-        eprintln!(
-            "dev: initialized {} — add `.vrt/` to .gitignore to keep dev state out of git",
-            root.display()
-        );
+        // The `.gitignore` hint lives in `of dev`'s ready banner, which
+        // checks the file first — repeating it here doubled it.
+        eprintln!("dev: created local state in {}", root.display());
     }
     crate::VrtLocal::open(root)
 }
