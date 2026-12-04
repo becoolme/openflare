@@ -218,7 +218,7 @@ fn emit_config(
     // The renderer emits a socket per worker. Point both at TCP
     // loopback: relative `unix:sock/...` addresses resolve against the
     // CWD (not the config dir), and only the producer is exercised.
-    let text = out
+    let mut text = out
         .text
         .replace(
             &format!("unix:sock/{PRODUCER_ID}.sock"),
@@ -228,6 +228,13 @@ fn emit_config(
             &format!("unix:sock/{CONSUMER_ID}.sock"),
             &format!("127.0.0.1:{consumer_port}"),
         );
+    for id in [PRODUCER_ID, CONSUMER_ID] {
+        let cron_port = free_port();
+        text = text.replace(
+            &format!("unix:sock/{id}-cron.sock"),
+            &format!("127.0.0.1:{cron_port}"),
+        );
+    }
     assert!(!text.contains("unix:sock/"), "socket rewrite missed: {text}");
     let path = dir.join("workerd.capnp");
     std::fs::write(&path, text).unwrap();

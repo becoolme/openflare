@@ -75,7 +75,7 @@ fn params(do_dir: &Path) -> RuntimeParams {
     let raw = std::fs::read_to_string(facade_root().join("manifest.json")).unwrap();
     let manifest = parse_facade_manifest(&raw).expect("facade manifest parses");
     RuntimeParams {
-        socket_dir: "sock".into(),
+        socket_dir: do_dir.join("sock").to_string_lossy().into_owned(),
         binding_backend_socket: "private/binding-backend.sock".into(),
         egress: manifest.egress.clone(),
         egress_policy: EgressPolicy {
@@ -160,6 +160,7 @@ fn render_do_config(fx: &Fixture, work_dir: &Path) -> (String, PathBuf) {
         params: &params(&tenant_dir),
     })
     .unwrap();
+    std::fs::create_dir_all(tenant_dir.join("sock")).unwrap();
 
     let manifest_raw = std::fs::read_to_string(facade_root().join("manifest.json")).unwrap();
     let manifest_doc: serde_json::Value = serde_json::from_str(&manifest_raw).unwrap();

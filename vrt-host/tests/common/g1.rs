@@ -307,7 +307,7 @@ pub fn render(
     let manifest_raw = std::fs::read_to_string(facade_root().join("manifest.json")).unwrap();
     let manifest = parse_facade_manifest(&manifest_raw).unwrap();
     let params = RuntimeParams {
-        socket_dir: "sock".into(),
+        socket_dir: dir.join("sock").to_string_lossy().into_owned(),
         binding_backend_socket: "private/binding-backend.sock".into(),
         egress: manifest.egress.clone(),
         egress_policy,
@@ -342,6 +342,7 @@ pub fn render(
         params: &params,
     })
     .unwrap();
+    std::fs::create_dir_all(dir.join("sock")).unwrap();
     let manifest_doc: serde_json::Value = serde_json::from_str(&manifest_raw).unwrap();
     for embed in &out.embeds {
         let dst = dir.join(&embed.path);

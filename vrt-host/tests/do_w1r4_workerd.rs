@@ -171,7 +171,7 @@ fn params(do_dir: &Path) -> RuntimeParams {
     let raw = std::fs::read_to_string(facade_root().join("manifest.json")).unwrap();
     let manifest = parse_facade_manifest(&raw).expect("facade manifest parses");
     RuntimeParams {
-        socket_dir: "sock".into(),
+        socket_dir: do_dir.join("sock").to_string_lossy().into_owned(),
         binding_backend_socket: "private/binding-backend.sock".into(),
         egress: manifest.egress.clone(),
         egress_policy: EgressPolicy {
