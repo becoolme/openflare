@@ -269,9 +269,11 @@ of deploy --url http://127.0.0.1:9090 --token-file ~/.vrt-mgmt-token ./my-worker
 ```
 
 To deploy to a control plane instead, sign in once with `of login`
-(`of login --browser` opens a browser sign-in) and then run
+(`of login --browser` opens a browser sign-in; `--site <url>` targets a
+self-hosted plane, default is the local all-in-one at
+http://127.0.0.1:8787) and then run
 `of deploy <worker_dir>`; the [CLI reference](docs/cli-reference.md) covers
-profiles, hostnames, secrets, logs and analytics queries.
+login profiles, hostnames, secrets, logs and analytics queries.
 
 Other operator commands: `of logs --root <dir> <worker> [--follow]
 [--since 5m] [--level error] [--json]` (read-only tail, never consumes

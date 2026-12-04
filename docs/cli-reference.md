@@ -84,7 +84,78 @@ of wfop --root <dir> --worker <name|id> --workflow <name> --op <create|get|actio
 of wfop [--profile <p>] --worker <name> --workflow <name> --op <create|get|action|delete|sendEvent>  (control plane)
 ```
 
+## Control-plane login and profiles
 
+Every control-plane command resolves its target site and credential from
+a login profile. `of login` creates one:
+
+```sh
+of login                                   # http://127.0.0.1:8787 (local all-in-one)
+of login --site https://plane.example.com  # a self-hosted plane
+of login --browser --console-url https://console.example.com
+```
+
+`--site` and `--url` are the same flag; `OF_PLANE_URL` is the env
+fallback and `http://127.0.0.1:8787` the default. Plain HTTP is accepted
+for loopback targets only — remote sites must be HTTPS (or reached
+through an SSH/TLS tunnel exposed on loopback), so bearer credentials
+never cross a network boundary in plaintext. Three ways to authenticate:
+
+- **Paste a key** (interactive default): the hidden-input prompt never
+  echoes the secret to scrollback. Operators can paste either the
+  plane's master admin token or a scoped API key — the plane's native
+  credential kind, prefixed `ofk_`. Keys are minted in the console, or
+  master-only through `POST /api/v1/api-keys`:
+
+  ```sh
+  curl -X POST https://plane.example.com/api/v1/api-keys \
+    -H "authorization: Bearer $PLANE_ADMIN_TOKEN" \
+    -H 'content-type: application/json' \
+    -d '{"label":"deploy-ci","scopes":["workers:write"]}'
+  ```
+
+  The key plaintext is returned once, at creation.
+- **`--token-file <path>`** or piped **stdin** for non-interactive use.
+  Token files must be mode `0600`.
+- **`of login --browser`** opens the console approval page (loopback +
+  PKCE, like `wrangler login`). Approval mints a revocable `ofk_` key
+  with `*` scope and a 90-day expiry; the CLI never sees the master
+  token.
+
+Login verifies the credential against the plane before writing anything
+and discovers the default cell/team context (`--cell`/`--team` pick them
+explicitly; a missing team is created on first use — cells never are).
+Credentials are verified through the plane's identity endpoint, so even
+a narrowly scoped key that cannot enumerate anything is still checked:
+scoped keys without `cells:read`/`teams:read` cannot auto-discover, but
+explicit `--cell`/`--team` are accepted with an unverified-context
+warning. Login with a rejected credential exits non-zero and writes no
+profile.
+
+Profiles are stored in `config.json` under `OF_CONFIG_HOME` or, by
+default, `$XDG_CONFIG_HOME/openflare` (`~/.config/openflare`). The file
+is always written atomically with mode `0600` inside an owner-only
+directory; concurrent CLI processes serialize updates with an advisory
+lock. `--profile <name>` selects among stored profiles and
+`OF_PROFILE` is its env form; precedence is flag > env > the current
+profile (which is the profile you most recently logged in with).
+`of profiles` lists what is stored, `of logout` drops one profile.
+
+`of whoami` verifies the stored credential against the plane and reports
+the outcome as JSON: the credential kind (`master-token`, `member`,
+`api-key` or `worker-token`), `valid`, the plane-reported identity
+login when introspection is available, and the visible cells. Honest
+limits: the plane's `/api/v1/identity` currently covers master tokens
+and member logins only — scoped API keys are verified but their
+scopes/expiry cannot be introspected (`introspection: "denied"` until
+the plane learns key introspection; that is a control-plane follow-up).
+An unreachable plane or a rejected credential exits non-zero.
+
+Once logged in, every control-plane command — `of deploy`, `of secret`,
+`of kv`/`r2`/`d1`/`queues` and the rest — uses the selected profile.
+One-off overrides still win: `of deploy --root <dir>` stays standalone
+and `of deploy --url <mgmt> --token-file <p>` keeps its standalone
+remote meaning.
 
 Control-plane `status --worker` returns the plane worker detail document, including worker metadata, active version, versions, vars keys/values, secret keys, and hostnames. Secret values are never included.
 

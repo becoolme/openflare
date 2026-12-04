@@ -60,11 +60,33 @@ const workerOf = (parts) => {
   const i = parts.indexOf('workers')
   return workers.get(wid(parts[parts.indexOf('teams') + 1], decodeURIComponent(parts[i + 1] ?? '')))
 }
+// Scoped API keys mirror the real plane's model: `<resource>:read|write`
+// scopes or `*`, derived from the LAST resource segment of the path.
+// Surface outside that matrix (including `/api/v1/identity`) is refused
+// to keys outright — authentication passes, authorization denies.
+const apiKeys = new Map()
+const KEY_RESOURCES = ['workers', 'kv', 'd1', 'r2', 'queues', 'hyperdrive', 'workflows', 'durable-objects', 'domains', 'cells', 'teams', 'backups', 'edge', 'git-deploy', 'assets']
+const requiredScope = (method, pathname) => {
+  const segments = pathname.split('/').filter(Boolean)
+  const resource = [...segments].reverse().find((s) => KEY_RESOURCES.includes(s))
+  if (!resource) return null
+  return `${resource}:${method === 'GET' || method === 'HEAD' ? 'read' : 'write'}`
+}
 const server = http.createServer((req, res) => {
   const u = new URL(req.url, 'http://x')
   const parts = u.pathname.split('/').filter(Boolean)
   requests.push(`${req.method} ${u.pathname}${u.search}`)
-  if (req.headers.authorization !== `Bearer ${token}`) return json(res, 401, 'bad token')
+  const bearer = (req.headers.authorization ?? '').replace(/^Bearer /, '')
+  const isMaster = bearer === token
+  const keyScopes = apiKeys.get(bearer)
+  if (!isMaster && !keyScopes) return json(res, 401, 'bad token')
+  if (keyScopes) {
+    const need = requiredScope(req.method, u.pathname)
+    if (!need || (!keyScopes.includes('*') && !keyScopes.includes(need))) {
+      return json(res, 403, need ? `API key lacks the required scope '${need}'` : 'API keys may not use this part of the management surface')
+    }
+  }
+  if (req.method === 'GET' && u.pathname === '/api/v1/identity') return json(res, 200, { login: 'admin' })
   const chunks = []
   req.on('data', (c) => chunks.push(c))
   req.on('end', () => {
@@ -984,8 +1006,8 @@ const env = { ...process.env, OF_CONFIG_HOME: join(tmp, 'cfg') }
 const target = process.env.CARGO_TARGET_DIR || 'target'
 const exe = process.platform === 'win32' ? 'of.exe' : 'of'
 const of = resolve(process.env.OF_BIN || join(target, 'debug', exe))
-const spawnOf = (args, input = '', cwd) => new Promise((resolve, reject) => {
-  const child = spawn(of, args, { env, ...(cwd ? { cwd } : {}) })
+const spawnOf = (args, input = '', cwd, extraEnv = {}) => new Promise((resolve, reject) => {
+  const child = spawn(of, args, { env: { ...env, ...extraEnv }, ...(cwd ? { cwd } : {}) })
   let stdout = ''
   let stderr = ''
   child.stdout.on('data', (c) => (stdout += c))
@@ -997,15 +1019,15 @@ const spawnOf = (args, input = '', cwd) => new Promise((resolve, reject) => {
   })
   child.stdin.end(input)
 })
-const run = async (args, input = '', cwd) => {
-  const r = await spawnOf(args, input, cwd)
+const run = async (args, input = '', cwd, extraEnv) => {
+  const r = await spawnOf(args, input, cwd, extraEnv)
   if (r.status !== 0) {
     throw new Error(`of ${args.join(' ')} failed\nstdout:${r.stdout}\nstderr:${r.stderr}`)
   }
   return r.stdout
 }
-const runErr = async (args, input = '', cwd) => {
-  const r = await spawnOf(args, input, cwd)
+const runErr = async (args, input = '', cwd, extraEnv) => {
+  const r = await spawnOf(args, input, cwd, extraEnv)
   if (r.status === 0) throw new Error(`of ${args.join(' ')} unexpectedly succeeded\nstdout:${r.stdout}`)
   return r.stderr || r.stdout
 }
@@ -1181,6 +1203,78 @@ new_classes=["KvCounter"]
   const configPath = join(tmp, 'cfg', 'config.json')
   assert.equal(statSync(configPath).mode & 0o777, 0o600)
   assert.equal(JSON.parse(readFileSync(configPath, 'utf8')).profiles.e2e.token, token)
+
+  // ── login/profile credential surface (milestone 1) ──────────────────
+  // `--site` is the target-site alias of `--url`; the master token gets
+  // full identity introspection back in the login output.
+  const aliasedLogin = JSON.parse(await run(['login', '--site', `http://127.0.0.1:${port}`, '--profile', 'aliased', '--cell', 'local', '--team', 'e2e'], `${token}\n`))
+  assert.equal(aliasedLogin.identity, 'admin')
+  assert.equal(aliasedLogin.credentialShape, 'opaque')
+  assert.match(await runErr(['login', '--site', `http://127.0.0.1:${port}`, '--url', 'http://127.0.0.1:1', '--profile', 'x'], `${token}\n`), /disagree/)
+
+  // whoami verifies the master token and reports the honest identity.
+  const masterWho = JSON.parse(await run(['whoami', '--profile', 'e2e']))
+  assert.equal(masterWho.credential.kind, 'master-token')
+  assert.equal(masterWho.credential.valid, true)
+  assert.equal(masterWho.credential.identity, 'admin')
+  assert.equal(masterWho.credential.introspection, 'full')
+  assert.deepEqual(masterWho.cells, ['local'])
+
+  // Selection precedence: the flag beats OF_PROFILE, which beats the
+  // config's current profile (whoami reports the profile it used).
+  assert.equal(JSON.parse(await run(['whoami'], '', undefined, { OF_PROFILE: 'aliased' })).profile, 'aliased')
+  assert.equal(JSON.parse(await run(['whoami', '--profile', 'e2e'], '', undefined, { OF_PROFILE: 'aliased' })).profile, 'e2e')
+
+  // A wildcard scoped API key logs in normally: the identity endpoint is
+  // not key surface (denied introspection) but discovery is `*`-covered.
+  const starKey = `ofk_${'a'.repeat(48)}`
+  apiKeys.set(starKey, ['*'])
+  const starLogin = JSON.parse(await run(['login', '--url', `http://127.0.0.1:${port}`, '--profile', 'starkey', '--cell', 'local', '--team', 'e2e'], `${starKey}\n`))
+  assert.equal(starLogin.credentialShape, 'api-key')
+  assert.equal(starLogin.identity, null)
+  const starWho = JSON.parse(await run(['whoami', '--profile', 'starkey']))
+  assert.equal(starWho.credential.kind, 'api-key')
+  assert.equal(starWho.credential.valid, true)
+  assert.equal(starWho.credential.introspection, 'denied')
+  assert.deepEqual(starWho.cells, ['local'])
+
+  // A narrow CI-style key (workers:write only) cannot enumerate cells or
+  // teams. Without --cell the error names the missing scope; with both
+  // explicit the profile is saved with unverified-context warnings —
+  // the credential itself is still verified through the identity probe.
+  const narrowKey = `ofk_${'b'.repeat(48)}`
+  apiKeys.set(narrowKey, ['workers:write'])
+  assert.match(await runErr(['login', '--url', `http://127.0.0.1:${port}`, '--profile', 'narrowkey', '--team', 'e2e'], `${narrowKey}\n`), /cells:read/)
+  const narrowLogin = await spawnOf(['login', '--url', `http://127.0.0.1:${port}`, '--profile', 'narrowkey', '--cell', 'local', '--team', 'e2e'], `${narrowKey}\n`)
+  assert.equal(narrowLogin.status, 0, narrowLogin.stderr)
+  assert.match(narrowLogin.stderr, /trusting unverified --cell/)
+  assert.match(narrowLogin.stderr, /trusting unverified --team/)
+  assert.equal(JSON.parse(readFileSync(configPath, 'utf8')).profiles.narrowkey.cellId, 'local')
+  const narrowWho = JSON.parse(await run(['whoami', '--profile', 'narrowkey']))
+  assert.equal(narrowWho.credential.valid, true)
+  assert.equal(narrowWho.credential.kind, 'api-key')
+  assert.equal(narrowWho.cells, null)
+
+  // A forged ofk-shaped token never reaches discovery and is never
+  // written: the probe's 401 fails the login before any config write.
+  const forgedKey = `ofk_${'f'.repeat(48)}`
+  assert.match(await runErr(['login', '--url', `http://127.0.0.1:${port}`, '--profile', 'forged', '--cell', 'local', '--team', 'e2e'], `${forgedKey}\n`), /rejected/)
+  assert.equal(JSON.parse(readFileSync(configPath, 'utf8')).profiles.forged, undefined)
+
+  // Revocation is honest: the key disappears plane-side, whoami reports
+  // valid:false in machine-readable form and exits non-zero.
+  apiKeys.delete(narrowKey)
+  const revokedWho = await spawnOf(['whoami', '--profile', 'narrowkey'])
+  assert.notEqual(revokedWho.status, 0)
+  assert.equal(JSON.parse(revokedWho.stdout).credential.valid, false)
+
+  // `of profiles` lists what is stored; `of logout` removes exactly one
+  // profile and re-login state for the rest is untouched.
+  const listing = await run(['profiles'])
+  for (const name of ['e2e', 'aliased', 'starkey', 'narrowkey']) assert.match(listing, new RegExp(name))
+  await run(['logout', '--profile', 'aliased'])
+  assert.equal(JSON.parse(readFileSync(configPath, 'utf8')).profiles.aliased, undefined)
+  assert.match(await runErr(['whoami', '--profile', 'aliased']), /does not exist|no profile/)
   const deploy = JSON.parse(await run(['deploy', '--profile', 'e2e', '--tag', 'release-7', '--secrets-file', join(tmp, 'secrets'), join(tmp, 'w')]))
   assert.equal(deploy.secretsUploaded, 2)
   assert(!JSON.stringify(deploy).includes('super-secret-value'))
