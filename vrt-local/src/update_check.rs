@@ -424,7 +424,7 @@ pub async fn upgrade(current_tag: Option<&str>, args: &[String]) -> Result<(), S
         } else {
             String::new()
         };
-        return Err(format!("write {}: {e}{hint}", tmp.display()));
+        return Err(cleanup(format!("write {}: {e}{hint}", tmp.display())));
     }
     #[cfg(unix)]
     {
