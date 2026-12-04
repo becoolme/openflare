@@ -385,6 +385,7 @@ fn render_cfg(dir: &Path, port: u16, sql_port: u16, db_id: &str) -> (PathBuf, Ve
         params: &params,
     })
     .unwrap();
+    std::fs::create_dir_all(dir.join("sock")).unwrap();
     // F1-style: the wrapped binding keeps the user's declared name.
     assert!(
         out.text
@@ -2220,6 +2221,9 @@ fn real_workerd_durable_object() {
     } // _wd drops → SIGKILL
 
     // Boot 2: same storage dir — object state AND the armed alarm survive.
+    // workerd does not unlink stale unix socket files on SIGKILL; clear
+    // the manual-cron endpoint before the identical generation rebinds.
+    let _ = std::fs::remove_file(dir.join("sock/wdo-cron.sock"));
     {
         let Some(_wd) = spawn(&log) else { return };
         assert!(
