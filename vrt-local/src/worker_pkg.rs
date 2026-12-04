@@ -48,6 +48,19 @@
 //! entry or the deploy fails closed. `vrt.toml`, dotfiles and
 //! `node_modules/` are skipped; symlinks are rejected.
 
+/// Reserved main-module name for wrangler-shape assets-only workers
+/// (config declares `[assets]` but no `main`). Cloudflare serves such
+/// workers entirely from the assets infrastructure; vrt's assets-first
+/// router falls back to the user worker on an asset miss, so the
+/// synthesized module only ever runs for a terminal response — a plain
+/// 404, matching the assets-only miss behavior. The module is final-form
+/// JavaScript: it bypasses the bundler (there is no entry file to read).
+pub(crate) const ASSETS_ONLY_MAIN: &str = "_vrt_assets_only.mjs";
+
+/// Final-form module source for [`ASSETS_ONLY_MAIN`].
+pub(crate) const ASSETS_ONLY_SOURCE: &str =
+    "export default { fetch() { return new Response(null, { status: 404 }) } }\n";
+
 use crate::LocalError;
 use serde::{Deserialize, Serialize};
 use sha2::Digest;
@@ -1323,6 +1336,14 @@ fn gather_bundled(
             })
         });
     let main = meta.main_module.clone();
+    if main == ASSETS_ONLY_MAIN {
+        // Assets-only worker: there is no entry file to bundle — inject
+        // the synthesized terminal-404 module directly. Anything else in
+        // the scan is unreachable user error, but harmless to carry.
+        let mut out = BTreeMap::new();
+        out.insert(main, ASSETS_ONLY_SOURCE.as_bytes().to_vec());
+        return Ok(out);
+    }
     if !scanned.contains_key(&main) {
         return Err(LocalError::Worker("main"));
     }
@@ -3973,6 +3994,27 @@ mod vectorize_tests {
         assert!(derive_index_id("t", "UPPER").is_err());
         assert!(derive_index_id("t", "has_underscore").is_err());
         assert!(derive_index_id("t", &"x".repeat(65)).is_err());
+    }
+
+    #[test]
+    fn gather_bundled_assets_only_injects_stub_without_bundler() {
+        // The synthesized assets-only main has no entry file on disk —
+        // bundling must be bypassed entirely and the final-form stub
+        // injected as the only module.
+        let dir = tempfile::tempdir().unwrap();
+        let mut meta: WorkerToml = toml::from_str(&format!(
+            "name = \"w\"\nmainModule = \"{}\"\ncompatibilityDate = \"d\"\n",
+            ASSETS_ONLY_MAIN
+        ))
+        .unwrap();
+        let scanned = BTreeMap::new();
+        let mut skipped = Vec::new();
+        let out = gather_bundled(dir.path(), &mut meta, scanned, &mut skipped).unwrap();
+        assert_eq!(out.len(), 1);
+        assert_eq!(
+            out.get(ASSETS_ONLY_MAIN).map(|b| b.as_slice()),
+            Some(ASSETS_ONLY_SOURCE.as_bytes())
+        );
     }
 
     #[test]
