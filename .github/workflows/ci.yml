@@ -321,6 +321,8 @@ jobs:
         run: npm run test:facade
       - name: Contract checks
         run: npm run test:contract
+      - name: Release and pin script tests
+        run: npm run test:pin
       - name: Docs match the binding surface
         run: npm run test:docs
       - name: Conformance runner tests
