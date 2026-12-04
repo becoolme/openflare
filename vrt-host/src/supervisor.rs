@@ -889,8 +889,9 @@ impl TenantRuntime {
         self.wfops_routing.load().get(worker_id).cloned()
     }
 
-    /// CR1: cron dispatcher endpoint slot of a worker carrying `crons`
-    /// (`sock-cron-<id>`); `None` when the worker declares no schedules.
+    /// CR1/MANUAL-RUN: cron dispatcher endpoint slot of a worker
+    /// (`sock-cron-<id>`); `None` only for old/malformed generations —
+    /// new assembly materializes it for every active worker.
     pub fn cron_endpoint_slot(&self, worker_id: &str) -> Option<Arc<EndpointSlot>> {
         self.cron_routing.load().get(worker_id).cloned()
     }
@@ -1420,7 +1421,7 @@ struct LiveGen {
     qconsumer_slots: Arc<BTreeMap<String, Arc<EndpointSlot>>>,
     /// W3 wfops facade slots (empty for workflow-less workers).
     wfops_slots: Arc<BTreeMap<String, Arc<EndpointSlot>>>,
-    /// CR1 cron dispatcher slots (empty for cron-less workers).
+    /// CR1 cron dispatcher slots (one per active worker in new generations).
     cron_slots: Arc<BTreeMap<String, Arc<EndpointSlot>>>,
     watcher: JoinHandle<()>,
     /// Control channel kept open for the generation's lifetime — whether

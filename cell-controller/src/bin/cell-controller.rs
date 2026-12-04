@@ -134,6 +134,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             eprintln!("{e}");
             std::process::exit(2);
         });
+    // Manual CRON_RUN execution must share the automatic cron lease —
+    // same holder/epoch authority — while living in the faster cell-ops
+    // task. Clone the trait-object handle before CronRunner consumes it.
+    let cronrun_lease = cron_lease.clone();
     // T35: `d1` only when `[d1sql]` configured — ops executor below.
     let d1_capability = config.d1sql.is_some();
     // RV-R70: `storagePurge` claims a WIRED executor, not merely a
@@ -525,6 +529,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             .map(|d| d.join("wfops-executed.json"));
         let ctl = controller.dispatch_handle();
         let objstore_cfg = config.objstore.clone();
+        let cronrun_holder = config.cron_holder.clone();
+        let cronrun_ttl = cron_lease_ttl;
+        let cronrun_lease = cronrun_lease.clone();
         tokio::spawn(async move {
             let mut executed = match &dedup_path {
                 Some(p) => cell_controller::wfops::ExecutedSet::load(p.clone()),
@@ -546,6 +553,27 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         None
                     }
                 }
+            };
+            // CRON_RUN rides the same generic ops channel but shares
+            // the automatic cron lease. Capability is the same wired-
+            // not-just-configured rule: no valid pods/distributed lease,
+            // no manual executor, ops stay PENDING for expiry.
+            let cronrun_exec = if cron_capability && !pods.is_empty() {
+                match cell_controller::cronrun::CronRunExecutor::new(
+                    &pods,
+                    std::time::Duration::from_secs(35),
+                    cronrun_lease.clone(),
+                    cronrun_holder.clone(),
+                    cronrun_ttl,
+                ) {
+                    Ok(e) => Some(e.with_exclusions(pod_exclusions.clone())),
+                    Err(e) => {
+                        tracing::error!(%e, "cron-run executor init failed — CRON_RUN disabled");
+                        None
+                    }
+                }
+            } else {
+                None
             };
             // W4: D1 executor for the generic channel — same `[d1sql]`
             // config as the legacy task, independent wiring so one
@@ -610,6 +638,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     }
                 };
             if wf_exec.is_none()
+                && cronrun_exec.is_none()
                 && d1_exec.is_none()
                 && storage_purge_exec.is_none()
                 && pod_exclusion_exec.is_none()
@@ -651,7 +680,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 tick.tick().await;
                 // Signed-desired snapshot per tick — the authority for
                 // worker→tenant resolution + workflow declaration.
-                let (desired, _, _) = ctl.snapshot();
+                let (desired, desired_expires_at, _) = ctl.snapshot();
                 match cell_controller::wfops::wfops_tick(
                     &src,
                     &sink,
@@ -664,9 +693,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     r2_exec.as_ref(),
                     queue_exec.as_ref(),
                     ae_spawner.as_ref(),
+                    cronrun_exec.as_ref(),
                     &mut seen,
                     &mut executed,
                     desired.as_ref(),
+                    desired_expires_at,
                     &d1_order,
                     64,
                 )

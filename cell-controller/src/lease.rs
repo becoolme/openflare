@@ -84,6 +84,24 @@ impl LeaseStore for Box<dyn LeaseStore> {
     }
 }
 
+/// `Arc<dyn LeaseStore>` delegates too — the automatic cron runner and
+/// the manual-run op executor share one lease implementation (and one
+/// fencing epoch sequence) while living in independent tasks.
+#[async_trait::async_trait]
+impl LeaseStore for std::sync::Arc<dyn LeaseStore> {
+    async fn claim(
+        &self,
+        holder: &str,
+        ttl: Duration,
+        now: DateTime<Utc>,
+    ) -> Result<LeaseOutcome, LeaseError> {
+        (**self).claim(holder, ttl, now).await
+    }
+    fn held(&self, claim: &LeaseClaim, now: DateTime<Utc>) -> bool {
+        (**self).held(claim, now)
+    }
+}
+
 #[derive(Debug)]
 struct MemoryLease {
     holder: String,

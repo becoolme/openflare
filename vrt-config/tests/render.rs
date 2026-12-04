@@ -404,14 +404,14 @@ fn render_produces_expected_structure() {
         .matches("globalOutbound = (name = \"vrt-no-network\", entrypoint = \"DenyAll\")")
         .count();
     // 11 facades (kv/r2/assets/pg/d1/queue/k2/ratelimit/email/images/vectorize)
-    // + facade-cron-w-alpha-1
-    // (CR1: the cron dispatcher is also deny-routed — it reaches the
-    // tenant worker only through the TARGET service binding, never
-    // the network) + vrt-no-network itself + facade-kitesurf-front
+    // + facade-cron-w-alpha-1 + facade-cron-w-alpha-2
+    // (CR1/MANUAL-RUN: cron dispatchers are unconditional and deny-routed —
+    // they reach tenant workers only through TARGET service bindings,
+    // never the network) + vrt-no-network itself + facade-kitesurf-front
     // (payload router — bindings only) + facade-browser (service
     // bindings only). facade-kitesurf itself is the
     // one `publicOnly` system worker and emits no globalOutbound.
-    assert_eq!(denied, 15, "all non-egress system workers are deny-routed");
+    assert_eq!(denied, 16, "all non-egress system workers are deny-routed");
     // No worker emits any other globalOutbound spelling.
     assert_eq!(
         out.matches("globalOutbound =").count(),
@@ -456,10 +456,11 @@ fn embeds_and_external_addrs_cover_everything() {
     // `facade-router`/`facade-qconsumer` are TEMPLATES: their modules
     // are embedded per `router-<workerId>`/`facade-qconsumer-<id>`
     // emission, and this fixture opts no worker in.
-    // +1 for the vendored `cron-dispatcher` module — the fixture's
-    // w-alpha-1 declares crons, so `facade-cron-w-alpha-1` embeds it.
+    // +2 for vendored `cron-dispatcher` module emissions — every active
+    // fixture worker carries the manual-run-capable cron facade, whether
+    // or not it declares automatic schedules.
     let expected = 7
-        + 1
+        + 2
         + params
             .system_workers
             .iter()

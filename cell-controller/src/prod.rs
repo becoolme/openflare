@@ -487,7 +487,7 @@ pub fn cron_deps(
     (
         Box<dyn crate::cron::TriggerLog>,
         Box<dyn crate::cron::CronInvoker>,
-        Box<dyn crate::lease::LeaseStore>,
+        std::sync::Arc<dyn crate::lease::LeaseStore>,
         chrono::Duration,
         bool,
     ),
@@ -496,7 +496,7 @@ pub fn cron_deps(
     // B9: lease selection is decided before the replicas gate — a
     // configured kubernetes lease makes multi-replica legal.
     let (lease, lease_ttl, distributed): (
-        Box<dyn crate::lease::LeaseStore>,
+        std::sync::Arc<dyn crate::lease::LeaseStore>,
         chrono::Duration,
         bool,
     ) = match &config.cron_lease {
@@ -512,13 +512,13 @@ pub fn cron_deps(
                     allow_insecure: false,
                 })?;
             (
-                Box::new(store),
+                std::sync::Arc::new(store),
                 chrono::Duration::seconds(l.lease_seconds.max(5) as i64),
                 true,
             )
         }
         None => (
-            Box::new(crate::lease::MemoryLeaseStore::default()),
+            std::sync::Arc::new(crate::lease::MemoryLeaseStore::default()),
             chrono::Duration::minutes(3),
             false,
         ),

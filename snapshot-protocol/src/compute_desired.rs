@@ -2804,8 +2804,12 @@ fn valid_compat_flag(value: &str) -> bool {
 /// `minute hour day-of-month month day-of-week`. Supports `*`, lists,
 /// ranges, steps, JAN–DEC / SUN–SAT names, DOM `L`/`LW`/`nW`, and DOW
 /// `dL`/`d#n` modifiers; numeric weekdays use 1=Sunday through 7=Saturday.
-fn valid_cron_expression(value: &str) -> bool {
-    if value.is_empty() || value.len() > MAX_CRON_EXPR_LEN {
+///
+/// Public so runtime op executors validate ad hoc expressions against the
+/// exact grammar the signed desired accepts (never a second, drifting cron
+/// parser). The input is ASCII-only and bounded to [`MAX_CRON_EXPR_LEN`].
+pub fn valid_cron_expression(value: &str) -> bool {
+    if value.is_empty() || value.len() > MAX_CRON_EXPR_LEN || !value.is_ascii() {
         return false;
     }
     let fields: Vec<&str> = value.split_ascii_whitespace().collect();

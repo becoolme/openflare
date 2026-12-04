@@ -2274,8 +2274,10 @@ mod tests {
                 None,
                 None,
                 None,
+                None,
                 &mut seen,
                 &mut executed,
+                None,
                 None,
                 &guard,
                 8
@@ -2306,8 +2308,10 @@ mod tests {
                 None,
                 None,
                 None,
+                None,
                 &mut seen,
                 &mut executed,
+                None,
                 None,
                 &guard,
                 8

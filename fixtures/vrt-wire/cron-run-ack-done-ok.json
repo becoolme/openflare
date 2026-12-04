@@ -1,0 +1,10 @@
+{
+  "result": {
+    "cron": "*/5 * * * *",
+    "delivered": true,
+    "outcome": "ok",
+    "scheduledTime": "2026-01-01T00:20:00.000Z"
+  },
+  "seq": 10,
+  "status": "DONE"
+}

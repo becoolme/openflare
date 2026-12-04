@@ -30,6 +30,7 @@
 //! at 64KiB / `error` at 2KiB with `truncated: true`; unknown fields
 //! never propagate to the control plane.
 
+use chrono::{DateTime, Utc};
 use serde::Deserialize;
 use std::collections::BTreeMap;
 use std::time::Duration;
@@ -667,6 +668,17 @@ pub fn is_pure_read_kind(kind: &str) -> bool {
         || kind == crate::ae_query::AE_QUERY_KIND
 }
 
+/// Explicit workflow-op kind set. Anything outside this list is unknown
+/// to the workflow engine and must stay PENDING for a newer cell rather
+/// than fall into `WfOpsExecutor`'s honest-but-terminal "unknown op
+/// kind" failure.
+pub fn is_wf_kind(kind: &str) -> bool {
+    matches!(
+        kind,
+        "WF_CREATE" | "WF_GET" | "WF_ACTION" | "WF_DELETE" | "WF_EVENT"
+    )
+}
+
 pub async fn wfops_tick(
     source: &HttpCellOpsSource,
     sink: &HttpCellOpsAckSink,
@@ -679,9 +691,11 @@ pub async fn wfops_tick(
     r2_exec: Option<&crate::r2ops::R2OpsExecutor>,
     queue_exec: Option<&crate::queueops::QueueOpsExecutor>,
     ae_spawner: Option<&crate::ae_query::AeQuerySpawner>,
+    cronrun_exec: Option<&crate::cronrun::CronRunExecutor>,
     seen: &mut crate::execset::SeenSet,
     executed: &mut ExecutedSet,
     desired: Option<&snapshot_protocol::compute_desired::ComputeDesired>,
+    desired_expires_at: Option<DateTime<Utc>>,
     order: &crate::d1ops::D1OrderGuard,
     limit: u32,
 ) -> Result<usize, String> {
@@ -800,10 +814,26 @@ pub async fn wfops_tick(
                     }
                     None => continue,
                 },
-                _ => match wf_exec {
+                // CRON_RUN: manual "Run now" — lease-gated, journaled
+                // like every mutating op. `Defer` means the executor
+                // proved nothing was consumed (not leader / host not yet
+                // dispatchable), so the op is re-pulled until expiry.
+                crate::cronrun::CRON_RUN_KIND => match cronrun_exec {
+                    Some(x) => match x.execute(op, desired, desired_expires_at).await {
+                        crate::cronrun::CronRunExecution::Terminal(a) => a,
+                        crate::cronrun::CronRunExecution::Defer => continue,
+                    },
+                    None => continue,
+                },
+                // Workflow kinds are explicit. Any other unknown/future
+                // kind remains PENDING untouched — old cells must not
+                // consume a newer control plane's op merely because a
+                // workflow executor happens to be wired.
+                k if is_wf_kind(k) => match wf_exec {
                     Some(w) => w.execute(op, desired).await,
                     None => continue,
                 },
+                _ => continue,
             };
             // record() is per-op durable (journal append + sync_data) —
             // a crash anywhere after this line replays the stored
@@ -1004,8 +1034,10 @@ mod tests {
             None,
             None,
             Some(&spawner),
+            None,
             &mut seen,
             &mut executed,
+            None,
             None,
             &guard,
             8,

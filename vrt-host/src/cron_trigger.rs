@@ -350,7 +350,7 @@ async fn trigger(
             return err(
                 StatusCode::NOT_FOUND,
                 "VRT_CRON_UNKNOWN_WORKER",
-                "worker declares no cron schedules on this generation",
+                "worker has no cron dispatch endpoint on this generation",
             )
         }
         Ok(crate::supervisor::SwitchResolve::NoServing) => {
