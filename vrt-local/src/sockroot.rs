@@ -160,6 +160,8 @@ pub fn needs_relocation(root: &Path) -> bool {
 pub fn runtime_base_for(root: &Path) -> PathBuf {
     use sha2::{Digest, Sha256};
     let canon = canonical_root(root);
+    // SAFETY: geteuid takes no arguments, cannot fail, and is always
+    // safe to call from any thread — it merely reads the process uid.
     let uid = unsafe { libc::geteuid() };
     let mut h = Sha256::new();
     h.update(uid.to_le_bytes());

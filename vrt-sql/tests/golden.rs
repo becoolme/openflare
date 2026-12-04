@@ -75,7 +75,7 @@ async fn golden_compare() {
     // replay the same base data as capture.mjs
     for s in fx["setup"].as_array().unwrap() {
         let body = serde_json::to_vec(&s["body"]).unwrap();
-        let r = wire::handle_d1(&st, DBID, None, tctx(), &body).await;
+        let r = wire::handle_d1(&st, DBID, None, tctx(), &body, false).await;
         assert_eq!(r.status.as_u16(), 200, "setup failed: {:?}", r.body);
     }
 
@@ -89,7 +89,7 @@ async fn golden_compare() {
         });
         assert!(ep == "/query" || ep == "/execute", "{name}: bad path {ep}");
         let req_body = serde_json::to_vec(&case["requestBody"]).unwrap();
-        let got = wire::handle_d1(&st, DBID, fmt, tctx(), &req_body).await;
+        let got = wire::handle_d1(&st, DBID, fmt, tctx(), &req_body, ep == "/execute").await;
 
         let exp_status = case["status"].as_u64().unwrap() as u16;
         let exp_bm = case["bookmarkHeader"].as_bool().unwrap();

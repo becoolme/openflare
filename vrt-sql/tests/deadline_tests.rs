@@ -117,7 +117,7 @@ fn ctx(ms: u64) -> TrustedCallCtx {
 
 async fn q(st: &AppState, db: &str, sql: &str, ms: u64) -> wire::WireResponse {
     let body = json!({ "sql": sql }).to_string();
-    wire::handle_d1(st, db, None, ctx(ms), body.as_bytes()).await
+    wire::handle_d1(st, db, None, ctx(ms), body.as_bytes(), false).await
 }
 
 /// A durable publish that hangs past the deadline: fail closed with the
