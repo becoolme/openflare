@@ -739,18 +739,16 @@ impl Assembler {
                 );
                 qconsumer_endpoints.insert(worker.worker_id.clone(), qendpoint);
             }
-            // CR1: cron dispatch endpoint — same contract surface as
-            // capnp (`sock-cron-<id>`); the stub binds it like any
-            // other declared socket.
-            if !worker.crons.is_empty() {
-                let csocket = format!("sock-cron-{}", worker.worker_id);
-                let cendpoint = WorkerEndpoint::Tcp("127.0.0.1:0".parse().expect("loopback"));
-                sockets.insert(
-                    csocket,
-                    serde_json::Value::String(cendpoint.control_address()),
-                );
-                cron_endpoints.insert(worker.worker_id.clone(), cendpoint);
-            }
+            // CR1/MANUAL-RUN: cron dispatch endpoint — same contract
+            // surface as capnp (`sock-cron-<id>`); unconditional so
+            // triggerless workers can receive ad hoc manual runs.
+            let csocket = format!("sock-cron-{}", worker.worker_id);
+            let cendpoint = WorkerEndpoint::Tcp("127.0.0.1:0".parse().expect("loopback"));
+            sockets.insert(
+                csocket,
+                serde_json::Value::String(cendpoint.control_address()),
+            );
+            cron_endpoints.insert(worker.worker_id.clone(), cendpoint);
         }
         // T17/F1: the stub honors the SAME render-inputs contract as
         // capnp — secret bindings resolve tenant-scoped into
@@ -1195,16 +1193,16 @@ impl Assembler {
                     )),
                 );
             }
-            // CR1: `sock-cron-<id>` — capnp binds `<id>-cron.sock`.
-            if !worker.crons.is_empty() {
-                cron_endpoints.insert(
-                    worker.worker_id.clone(),
-                    WorkerEndpoint::Unix(vrt_securefs::socket_path(
-                        &socket_dir,
-                        &format!("{}-cron", worker.worker_id),
-                    )),
-                );
-            }
+            // CR1/MANUAL-RUN: `sock-cron-<id>` — capnp binds
+            // `<id>-cron.sock` for every worker so ad hoc manual runs
+            // never wait on a cron-declaring redeploy.
+            cron_endpoints.insert(
+                worker.worker_id.clone(),
+                WorkerEndpoint::Unix(vrt_securefs::socket_path(
+                    &socket_dir,
+                    &format!("{}-cron", worker.worker_id),
+                )),
+            );
         }
 
         let isolation = self.isolation_for(&tenant.tenant_id)?;
@@ -1362,9 +1360,10 @@ fn stub_do_storage(tenant: &TenantDesired) -> Option<crate::spec::DoStorageSpec>
 /// on-disk local-disk backend; miniflare launches workerd with
 /// `--experimental` for exactly this reason). DO tenants therefore
 /// derive `--experimental` the same way queue consumers do.
-/// CR1: cron-carrying workers derive `--experimental` the same way —
-/// their `facade-cron-<id>` service emits the `$experimental`
-/// `service_binding_extra_handlers` flag (Fetcher.scheduled()).
+/// CR1/MANUAL-RUN: active workers derive `--experimental` the same way —
+/// their unconditional `facade-cron-<id>` service emits the
+/// `$experimental` `service_binding_extra_handlers` flag
+/// (Fetcher.scheduled()).
 /// AE: `analyticsEngine` bindings derive it too — workerd's
 /// `experimental_feature("AnalyticsEngine")` check refuses the
 /// binding without the argv flag.

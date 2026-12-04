@@ -288,10 +288,18 @@ fn bad_worker_is_skipped_siblings_render() {
         e.kind,
         EmbedKind::BundleModule { ref worker_id, .. } if worker_id == "w-alpha-1"
     )));
-    assert!(!rendered
-        .embeds
-        .iter()
-        .any(|e| matches!(e.kind, EmbedKind::VendoredModule { .. })));
+    // Workflow vendored modules vanish with the skipped worker. The
+    // unconditional manual-run cron facade for the healthy sibling still
+    // embeds `cron-dispatcher` — that is independent of workflow emit.
+    assert!(!rendered.embeds.iter().any(|e| matches!(
+        e.kind,
+        EmbedKind::VendoredModule { ref name, .. }
+            if name == "workflows-engine" || name == "wfops-facade" || name == "workflows-loopback"
+    )));
+    assert!(rendered.embeds.iter().any(|e| matches!(
+        e.kind,
+        EmbedKind::VendoredModule { ref name, .. } if name == "cron-dispatcher"
+    )));
     // Its secrets never reach the launch env.
     assert!(!rendered.env.values().any(|_| false)); // env map has no w-alpha-1-only entries
     assert!(rendered.env.len() <= 1, "{:?}", rendered.env.keys());

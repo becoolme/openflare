@@ -81,10 +81,12 @@ fn spawn(bin: &Path, cfg: &Path, dir: &Path) -> WorkerProc {
     let log_path = dir.join("workerd.log");
     let log = std::fs::File::create(&log_path).unwrap();
     let err = log.try_clone().unwrap();
+    std::fs::create_dir_all(dir.join("sock")).unwrap();
     let child = Command::new(bin)
         .arg("serve")
         .arg(cfg)
         .arg("--experimental")
+        .current_dir(dir)
         .stdout(Stdio::from(log))
         .stderr(Stdio::from(err))
         .spawn()
@@ -290,6 +292,7 @@ fn render_and_write(dir: &Path, port_a: u16, port_b: u16) -> PathBuf {
         params: &params,
     };
     let out = render_tenant_config(&input).unwrap();
+    std::fs::create_dir_all(dir.join("sock")).unwrap();
 
     // Materialize every embed the renderer demands (system modules from
     // dist, the tenant bundle verbatim).

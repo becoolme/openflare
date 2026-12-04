@@ -1029,12 +1029,14 @@ fn queue_consumer_derives_experimental_argv() {
         )
     };
 
-    // No consumers → argv stays minimal (no --experimental).
+    // No consumers → argv still carries --experimental because every
+    // active worker materializes the loopback cron facade for manual
+    // ad hoc runs (service_binding_extra_handlers is experimental).
     let plain = tenant("t-plain", vec![worker("w1", "a.test", bundle.digest())]);
     let spec = mk(vec![]).assemble(&plain, 7, 1).unwrap();
     assert!(
-        !spec.extra_args.iter().any(|a| a == "--experimental"),
-        "consumer-free tenant must not get --experimental: {:?}",
+        spec.extra_args.iter().any(|a| a == "--experimental"),
+        "consumer-free tenant needs --experimental for its cron facade: {:?}",
         spec.extra_args
     );
 

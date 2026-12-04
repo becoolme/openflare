@@ -138,6 +138,7 @@ fn emit_config(dir: &Path, tenant: &TenantDesired, ae_addr: &str, port: u16) -> 
         params: &params,
     };
     let out = render_tenant_config(&input).unwrap();
+    std::fs::create_dir_all(dir.join("sock")).unwrap();
     assert!(
         out.text.contains("analyticsEngine = \"weather\""),
         "{}",
@@ -197,6 +198,8 @@ fn spawn(bin: &Path, cfg: &Path, dir: &Path, extra: &[String]) -> WorkerProc {
     for a in extra {
         cmd.arg(a);
     }
+    std::fs::create_dir_all(dir.join("sock")).unwrap();
+    cmd.current_dir(dir);
     let child = cmd
         .stdout(Stdio::from(log))
         .stderr(Stdio::from(err))

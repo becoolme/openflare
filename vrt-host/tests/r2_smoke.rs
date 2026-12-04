@@ -384,6 +384,7 @@ fn render_cfg(dir: &Path, port: u16, bundle: &VersionBundle) -> (PathBuf, Vec<St
         params: &params,
     })
     .unwrap();
+    std::fs::create_dir_all(dir.join("sock")).unwrap();
     assert!(
         out.text.contains("facade-r2"),
         "r2 facade not rendered:\n{}",

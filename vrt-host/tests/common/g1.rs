@@ -98,6 +98,8 @@ pub fn facade_root() -> PathBuf {
 }
 
 pub fn spawn(bin: &Path, cfg: &Path, dir: &Path, extra: &[String]) -> WorkerProc {
+    std::fs::create_dir_all(dir.join("sock")).unwrap();
+    for e in std::fs::read_dir(dir.join("sock")).unwrap() { let _ = std::fs::remove_file(e.unwrap().path()); }
     let log_path = dir.join("workerd.log");
     let log = std::fs::File::create(&log_path).unwrap();
     let err = log.try_clone().unwrap();
@@ -340,6 +342,7 @@ pub fn render(
         params: &params,
     })
     .unwrap();
+    std::fs::create_dir_all(dir.join("sock")).unwrap();
     let manifest_doc: serde_json::Value = serde_json::from_str(&manifest_raw).unwrap();
     for embed in &out.embeds {
         let dst = dir.join(&embed.path);
@@ -492,6 +495,8 @@ pub fn spawn_backend(
     prov_port: u16,
     extra: &[String],
 ) -> WorkerProc {
+    std::fs::create_dir_all(dir.join("sock")).unwrap();
+    for e in std::fs::read_dir(dir.join("sock")).unwrap() { let _ = std::fs::remove_file(e.unwrap().path()); }
     let log_path = dir.join("workerd.log");
     let log = std::fs::File::create(&log_path).unwrap();
     let err = log.try_clone().unwrap();

@@ -267,6 +267,7 @@ fn render_and_write(
         params: &params,
     };
     let out = render_tenant_config(&input).unwrap();
+    std::fs::create_dir_all(dir.join("sock")).unwrap();
     for needle in needles {
         assert!(
             out.text.contains(needle),

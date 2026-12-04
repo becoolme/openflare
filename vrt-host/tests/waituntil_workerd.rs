@@ -322,6 +322,14 @@ fn render_spec_with(
         assert!(text.contains(sock), "{sock} missing:\n{text}");
         text = text.replace(sock, &format!("127.0.0.1:{port}"));
     }
+    // The unconditional manual-cron endpoints are control sockets, not
+    // ingress surfaces; tcpify them with the rest of the harness binds.
+    let cron_ports = [(W1, free_port()), (W2, free_port())];
+    for (id, port) in cron_ports {
+        let cron_unix = format!("unix:sock/{id}-cron.sock");
+        assert!(text.contains(&cron_unix), "cron socket missing for {id}:\n{text}");
+        text = text.replace(&cron_unix, &format!("127.0.0.1:{port}"));
+    }
     // MIG-13-r4: a DO-carrying render also emits the `vrt-switch`
     // swap marker — bound to the probe service in the probe's own
     // dir. It must be rewritten to TCP like every other unix bind:
@@ -378,7 +386,16 @@ fn render_spec_with(
         ]),
         qconsumer_endpoints: BTreeMap::new(),
         wfops_endpoints: BTreeMap::new(),
-        cron_endpoints: BTreeMap::new(),
+        cron_endpoints: BTreeMap::from([
+            (
+                W1.to_string(),
+                WorkerEndpoint::Tcp(format!("127.0.0.1:{}", cron_ports[0].1).parse().unwrap()),
+            ),
+            (
+                W2.to_string(),
+                WorkerEndpoint::Tcp(format!("127.0.0.1:{}", cron_ports[1].1).parse().unwrap()),
+            ),
+        ]),
         wfop_tokens: BTreeMap::new(),
         limits: vrt_host::spec::ResourceLimits::default(),
         heartbeat_endpoint: None,

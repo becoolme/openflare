@@ -871,13 +871,13 @@ pub fn render_tenant_config(input: &TenantRenderInput<'_>) -> Result<RenderedCon
         ));
     }
 
-    // CR1: per-worker `facade-cron-<id>` services — the scheduled()
-    // dispatcher bound to `sock-cron-<id>`; cron-less workers render
-    // byte-identical legacy output.
+    // CR1/MANUAL-RUN: every active worker gets a `facade-cron-<id>`
+    // service — even with zero configured schedules — so an ad hoc
+    // control-plane "Run now" can never be wedged behind the next
+    // deploy. The facade is loopback-only and reaches the worker solely
+    // through vrt-host's authenticated trigger path.
     for worker in &input.tenant.workers {
-        if !worker.crons.is_empty() {
-            emit_cron_facade(&mut out, worker, input, &mut embeds)?;
-        }
+        emit_cron_facade(&mut out, worker, input, &mut embeds)?;
     }
 
     // Secrets Store: per-worker `worker-<id>-secrets-store` service —
@@ -1219,11 +1219,10 @@ fn emit_worker_surface(
     if !targets.is_empty() {
         emit_wfops_facade(out, worker, &targets, input, embeds)?;
     }
-    // CR1: cron dispatcher facade — same trusted-socket pattern as
-    // wfops/qconsumer; only when the worker declares schedules.
-    if !worker.crons.is_empty() {
-        emit_cron_facade(out, worker, input, embeds)?;
-    }
+    // CR1/MANUAL-RUN: cron dispatcher facade — same trusted-socket
+    // pattern as wfops/qconsumer; unconditional so ad hoc manual runs
+    // do not require a scheduled trigger to be configured first.
+    emit_cron_facade(out, worker, input, embeds)?;
     // Secrets Store bundled worker — the worker's own surface (a
     // divergent `env:<name>` mapping or an unresolvable ref is a
     // per-worker fault, not a render-fatal one).
@@ -1231,8 +1230,7 @@ fn emit_worker_surface(
     if cache_enabled(worker) {
         emit_cachectl_shim(out, worker, input);
     }
-    return emit_worker_sockets(out, worker, input);
-    Ok(())
+    emit_worker_sockets(out, worker, input)
 }
 
 /// Emit the workerd `limits` group (`Worker.limits` — a VRT fork
@@ -1366,17 +1364,15 @@ fn emit_worker_sockets(
     // and `Fetcher.scheduled()` (the sole scheduled-event channel)
     // requires `service_binding_extra_handlers` — a flag tenants
     // cannot declare — so the event is unforgeable end to end.
-    if !worker.crons.is_empty() {
-        out.push_str(&format!(
-            "    (name = {}, address = {}, http = (), service = {}),\n",
-            capnp_text(&cron_socket_name(&worker.worker_id)),
-            capnp_text(&format!(
-                "unix:{}",
-                unix_socket_addr(&input.params.socket_dir, &socket_file(&format!("{}-cron", worker.worker_id)))?
-            )),
-            capnp_text(&cron_facade_service_name(&worker.worker_id)),
-        ));
-    }
+    out.push_str(&format!(
+        "    (name = {}, address = {}, http = (), service = {}),\n",
+        capnp_text(&cron_socket_name(&worker.worker_id)),
+        capnp_text(&format!(
+            "unix:{}",
+            unix_socket_addr(&input.params.socket_dir, &socket_file(&format!("{}-cron", worker.worker_id)))?
+        )),
+        capnp_text(&cron_facade_service_name(&worker.worker_id)),
+    ));
     // IMG1: `<id>-images.sock` — the ingress intercepts `/cdn-cgi/image/`
     // on this worker's hostnames and POSTs multipart transform requests
     // here. Loopback unix only; present iff the worker declares an
@@ -2831,12 +2827,13 @@ fn cron_socket_name(worker_id: &str) -> String {
 /// CR1: emit `facade-cron-<workerId>` — the trusted scheduled()
 /// dispatcher. `TARGET` points at the tenant worker's DEFAULT
 /// entrypoint; `Fetcher.scheduled()` is the only channel that
-/// produces a real scheduled event in workerd. Emitted only when the
-/// worker declares crons — a trigger against a cron-less worker fails
-/// closed at the endpoint slot instead of materializing a facade.
+/// produces a real scheduled event in workerd. It is emitted for every
+/// worker — including zero-cron workers — so manual ad hoc triggers are
+/// deliverable without waiting for a redeploy; loopback placement and
+/// vrt-host's lease/idempotency gates remain the trust boundary.
 /// `service_binding_extra_handlers` is mandatory (it is what enables
 /// `.scheduled()` on the caller side — `$experimental`, so the tenant
-/// argv derivation adds `--experimental` for any cron-carrying
+/// argv derivation adds `--experimental` for every active-worker
 /// generation) and unioned in like the qconsumer surface.
 fn emit_cron_facade(
     out: &mut String,

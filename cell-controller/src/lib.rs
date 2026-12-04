@@ -29,6 +29,7 @@ pub mod assign;
 pub mod cachepurge;
 pub mod controller;
 pub mod cron;
+pub mod cronrun;
 pub mod d1_auto;
 pub mod d1ops;
 pub mod execset;

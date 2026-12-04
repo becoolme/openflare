@@ -950,11 +950,40 @@ impl HttpCronInvoker {
     }
 }
 
-#[async_trait::async_trait]
-impl CronInvoker for HttpCronInvoker {
-    async fn trigger(&self, pod_id: &str, trigger: &CronTrigger) -> Result<(), CronError> {
+/// One HTTP response from `/v1/cron/trigger`, preserved for callers
+/// (manual runs) that must report the host/facade outcome rather than
+/// the automatic runner's coarse delivered/undelivered split.
+#[derive(Clone, Debug)]
+pub struct CronTriggerWireResponse {
+    /// HTTP status returned by vrt-host.
+    pub status: reqwest::StatusCode,
+    /// Parsed JSON body, when the body was JSON.
+    pub body: Option<serde_json::Value>,
+}
+
+/// Transport-level outcome of a trigger call. Any HTTP status — even a
+/// typed failure — is a response the caller can inspect; `Transport`
+/// means the request/response boundary is ambiguous and must never be
+/// blindly retried.
+#[derive(Clone, Debug)]
+pub enum CronTriggerWireError {
+    /// The pod id is not configured on this invoker.
+    Unassigned,
+    /// No HTTP response arrived (connect/write/read/timeout failure).
+    Transport,
+}
+
+impl HttpCronInvoker {
+    /// POST one trigger and preserve the typed wire response. This is
+    /// the same serialization, header and endpoint used by automatic
+    /// cron dispatch; `/v1/cron/trigger` remains the sole host path.
+    pub async fn trigger_wire(
+        &self,
+        pod_id: &str,
+        trigger: &CronTrigger,
+    ) -> Result<CronTriggerWireResponse, CronTriggerWireError> {
         let Some(base) = self.pods.get(pod_id) else {
-            return Err(CronError::Unassigned);
+            return Err(CronTriggerWireError::Unassigned);
         };
         let url = format!("{base}/v1/cron/trigger");
         let body = serde_json::json!({
@@ -973,10 +1002,38 @@ impl CronInvoker for HttpCronInvoker {
             .json(&body)
             .send()
             .await
-            .map_err(|_| CronError::Delivery)?;
+            .map_err(|_| CronTriggerWireError::Transport)?;
+        let status = resp.status();
+        let body = resp
+            .bytes()
+            .await
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok());
+        Ok(CronTriggerWireResponse { status, body })
+    }
+}
+
+fn confirmed_not_delivered(resp: &CronTriggerWireResponse) -> bool {
+    resp.status == reqwest::StatusCode::SERVICE_UNAVAILABLE
+        && resp
+            .body
+            .as_ref()
+            .and_then(|j| j.pointer("/error/code"))
+            .and_then(|c| c.as_str())
+            .is_some_and(|c| c == "VRT_CRON_SWITCHING" || c == "VRT_CRON_WORKER_NOT_READY")
+}
+
+#[async_trait::async_trait]
+impl CronInvoker for HttpCronInvoker {
+    async fn trigger(&self, pod_id: &str, trigger: &CronTrigger) -> Result<(), CronError> {
+        let resp = match self.trigger_wire(pod_id, trigger).await {
+            Ok(r) => r,
+            Err(CronTriggerWireError::Unassigned) => return Err(CronError::Unassigned),
+            Err(CronTriggerWireError::Transport) => return Err(CronError::Delivery),
+        };
         // Any 2xx = delivered (200 delivered, 200 duplicate — the host
         // reports `duplicate:true` on replays which is still "done").
-        if resp.status().is_success() {
+        if resp.status.is_success() {
             return Ok(());
         }
         // MIG-11: the ONLY retryable failure is a typed 503 proving the
@@ -986,18 +1043,7 @@ impl CronInvoker for HttpCronInvoker {
         // is consumed. Everything else (404 absent, 409 epoch, 5xx
         // upstream, transport errors in `send()` above) is ambiguous
         // or final → `Delivery`, never retried.
-        let retryable = resp.status() == reqwest::StatusCode::SERVICE_UNAVAILABLE
-            && resp
-                .json::<serde_json::Value>()
-                .await
-                .ok()
-                .and_then(|j| {
-                    j.pointer("/error/code")
-                        .and_then(|c| c.as_str())
-                        .map(str::to_string)
-                })
-                .is_some_and(|c| c == "VRT_CRON_SWITCHING" || c == "VRT_CRON_WORKER_NOT_READY");
-        Err(if retryable {
+        Err(if confirmed_not_delivered(&resp) {
             CronError::NotDelivered
         } else {
             CronError::Delivery

@@ -62,9 +62,10 @@ pub struct TenantLaunchSpec {
     /// `workflows` — wire name `sock-wfops-<workerId>`, file
     /// `<workerId>-wfops.sock`. Empty when no worker declares one.
     pub wfops_endpoints: BTreeMap<String, WorkerEndpoint>,
-    /// CR1: `workerId -> cron dispatcher socket` for workers carrying
-    /// `crons` — wire name `sock-cron-<workerId>`, file
-    /// `<workerId>-cron.sock`. Empty when no worker declares schedules.
+    /// CR1/MANUAL-RUN: `workerId -> cron dispatcher socket` for every
+    /// active worker — wire name `sock-cron-<workerId>`, file
+    /// `<workerId>-cron.sock`. Unconditional so manual ad hoc triggers
+    /// do not wait for a cron-declaring redeploy.
     pub cron_endpoints: BTreeMap<String, WorkerEndpoint>,
     /// W3-r2: `workerId -> workflowName -> facade token` for this
     /// generation — HMAC'd with the host's process pepper at render.

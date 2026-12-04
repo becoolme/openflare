@@ -173,6 +173,7 @@ fn emit_config(
         params: &params,
     };
     let out = render_tenant_config(&input).unwrap();
+    std::fs::create_dir_all(dir.join("sock")).unwrap();
     assert!(
         out.text
             .contains(r#"streamingTails = [(name = "worker-w-cons-1")]"#),
@@ -217,7 +218,7 @@ fn emit_config(
     // The renderer emits a socket per worker. Point both at TCP
     // loopback: relative `unix:sock/...` addresses resolve against the
     // CWD (not the config dir), and only the producer is exercised.
-    let text = out
+    let mut text = out
         .text
         .replace(
             &format!("unix:sock/{PRODUCER_ID}.sock"),
@@ -227,6 +228,13 @@ fn emit_config(
             &format!("unix:sock/{CONSUMER_ID}.sock"),
             &format!("127.0.0.1:{consumer_port}"),
         );
+    for id in [PRODUCER_ID, CONSUMER_ID] {
+        let cron_port = free_port();
+        text = text.replace(
+            &format!("unix:sock/{id}-cron.sock"),
+            &format!("127.0.0.1:{cron_port}"),
+        );
+    }
     assert!(!text.contains("unix:sock/"), "socket rewrite missed: {text}");
     let path = dir.join("workerd.capnp");
     std::fs::write(&path, text).unwrap();
@@ -283,11 +291,13 @@ fn real_workerd_streaming_tail_delivers_to_tail_stream() {
             let cfg = emit_config(&dir, &tenant, &bundles, port, consumer_port);
             let log = std::fs::File::create(&log_path).unwrap();
             let err = log.try_clone().unwrap();
+            std::fs::create_dir_all(dir.join("sock")).unwrap();
             let child = Command::new(&bin)
                 .arg("serve")
                 .arg("--external-addr=binding-backend=127.0.0.1:1")
                 .arg(&cfg)
                 .arg("--experimental")
+                .current_dir(&dir)
                 .stdout(Stdio::from(log))
                 .stderr(Stdio::from(err))
                 .spawn()

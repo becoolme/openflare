@@ -153,6 +153,26 @@ fn wf_ack_fixtures() {
 }
 
 #[test]
+fn cron_run_ack_fixtures() {
+    // CRON_RUN terminal success: real bounded result constructor + real
+    // CellOpAck serialization. The same shape is used for outcome:"ok"
+    // and outcome:"exception" — a throwing scheduled() handler is still
+    // a delivered manual trigger, not a transport failure.
+    for (outcome, name) in [
+        ("ok", "cron-run-ack-done-ok.json"),
+        ("exception", "cron-run-ack-done-exception.json"),
+    ] {
+        let result = cell_controller::cronrun::manual_run_result(
+            true,
+            outcome,
+            "*/5 * * * *",
+            "2026-01-01T00:20:00.000Z",
+        );
+        check(name, ack(10, "DONE", Some(result), None));
+    }
+}
+
+#[test]
 fn desired_ack_fixture() {
     // PARTIAL: real AckReport serialization (reason bounded, capabilities all bits).
     let report = AckReport {

@@ -1,7 +1,8 @@
 //! CR1: real-workerd cron delivery — `Fetcher.scheduled()` is the
 //! verified scheduled-event channel; the platform emits one
-//! `facade-cron-<workerId>` service per cron-carrying worker bound to
-//! `sock-cron-<id>` (never on ingress). vrt-host `/v1/cron/trigger`
+//! `facade-cron-<workerId>` service per ACTIVE worker bound to
+//! `sock-cron-<id>` (never on ingress), including zero-cron workers so
+//! manual ad hoc runs are deliverable. vrt-host `/v1/cron/trigger`
 //! dispatches to that socket and must report the facade's `outcome`
 //! honestly — workerd resolves scheduled() with
 //! `{outcome:"exception"}` on a throwing handler, which maps to a
@@ -194,9 +195,21 @@ fn post_json(port: u16, path: &str, body: &str) -> (u16, String) {
     }
 }
 
-/// Render a 3-worker tenant — each declares crons, each gets its own
-/// `sock-cron-<id>` facade socket. Returns (cfg_path, ports).
+/// Render a 3-worker tenant. Every worker gets a `sock-cron-<id>`
+/// facade socket; `configured_crons` controls only whether automatic
+/// schedule declarations exist. Returns (cfg_path, ports).
 fn render_write(dir: &Path) -> (PathBuf, BTreeMap<String, u16>, BTreeMap<String, u16>) {
+    render_write_with_crons(dir, true)
+}
+
+fn render_write_cronless(dir: &Path) -> (PathBuf, BTreeMap<String, u16>, BTreeMap<String, u16>) {
+    render_write_with_crons(dir, false)
+}
+
+fn render_write_with_crons(
+    dir: &Path,
+    configured_crons: bool,
+) -> (PathBuf, BTreeMap<String, u16>, BTreeMap<String, u16>) {
     let workers = [
         ("wok", "cron-ok", MOD_OK),
         ("wthrow", "cron-throw", MOD_THROW),
@@ -217,7 +230,7 @@ fn render_write(dir: &Path) -> (PathBuf, BTreeMap<String, u16>, BTreeMap<String,
             .unwrap(),
         )
         .unwrap();
-        worker_json.push(json!({
+        let mut desired_worker = json!({
             "workerId": id,
             "name": name,
             "activeVersion": {
@@ -228,10 +241,17 @@ fn render_write(dir: &Path) -> (PathBuf, BTreeMap<String, u16>, BTreeMap<String,
             },
             "bindings": [],
             "routes": [{"hostname": format!("{id}--team-smoke.example.app")}],
-            "crons": [{"scheduleId": format!("sch-{id}"), "expression": "* * * * *"}],
+            "crons": [],
             "quotas": {"cpuMs": 50, "memoryMb": 128,
                        "subrequests": 100, "outboundConnections": 16}
-        }));
+        });
+        if configured_crons {
+            desired_worker.as_object_mut().unwrap().insert(
+                "crons".into(),
+                json!([{"scheduleId": format!("sch-{id}"), "expression": "* * * * *"}]),
+            );
+        }
+        worker_json.push(desired_worker);
         bundles.push(bundle);
         ingress_ports.insert(id.to_string(), free_port());
         cron_ports.insert(id.to_string(), free_port());
@@ -506,6 +526,137 @@ async fn real_workerd_cron_facade_and_trigger() {
     );
 }
 
+/// MANUAL-RUN: a worker with ZERO configured crons still renders a
+/// loopback cron facade and receives an ad hoc manual trigger. Manual
+/// op slots are independent both of each other and of the automatic
+/// `(worker, version, schedule, minute)` slot: three different schedule
+/// ids at the SAME scheduledTime all fire, while a replay of one manual
+/// op key is deduped.
+#[tokio::test(flavor = "current_thread")]
+async fn real_workerd_manual_cron_trigger_on_zero_cron_worker() {
+    let Some(bin) = workerd_bin() else { return };
+    let dir = smoke_root();
+    let _guard = DirGuard(dir.clone());
+    let (cfg, ingress, cron) = render_write_cronless(&dir);
+    let proc = spawn(&bin, &cfg, &dir);
+    let (st, body) = http(ingress["wok"], "/");
+    assert_eq!(
+        (st, body.as_str()),
+        (200, "ingress-ok"),
+        "log: {:?}",
+        proc.log_path
+    );
+
+    use axum::body::Body;
+    use axum::http::Request;
+    let registry = vrt_host::supervisor::TenantRegistry::new();
+    let runtime = registry.get_or_create("team-smoke");
+    runtime.test_install_cron(BTreeMap::from([(
+        "wok".to_string(),
+        vrt_host::endpoint::WorkerEndpoint::Tcp(
+            format!("127.0.0.1:{}", cron["wok"]).parse().unwrap(),
+        ),
+    )]));
+    let app = vrt_host::cron_trigger::router(registry);
+    let scheduled_time = "2026-01-01T00:20:00.000Z";
+    let cron_expr = "*/7 * * * *";
+
+    async fn send(
+        app: axum::Router,
+        key: &str,
+        schedule_id: &str,
+        scheduled_time: &str,
+        cron_expr: &str,
+    ) -> (u16, serde_json::Value) {
+        let trig = serde_json::json!({
+            "tenantId": "team-smoke",
+            "workerId": "wok",
+            "versionId": "v-wok-1",
+            "scheduleId": schedule_id,
+            "scheduledTime": scheduled_time,
+            "cron": cron_expr,
+            "leaseEpoch": 7,
+        })
+        .to_string();
+        let res = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/cron/trigger")
+                    .header("content-type", "application/json")
+                    .header("x-vrt-cron-idempotency-key", key)
+                    .body(Body::from(trig))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let status = res.status().as_u16();
+        let bytes = axum::body::to_bytes(res.into_body(), 8192).await.unwrap();
+        (status, serde_json::from_slice(&bytes).unwrap())
+    }
+
+    let key_a = format!("wok:v-wok-1:manual!op-a:{scheduled_time}");
+    let (st, j) = send(
+        app.clone(),
+        &key_a,
+        "manual!op-a",
+        scheduled_time,
+        cron_expr,
+    )
+    .await;
+    assert_eq!((st, j["delivered"].as_bool()), (200, Some(true)), "{j}");
+    assert_eq!(j["outcome"], "ok", "{j}");
+
+    // Same op id -> same schedule slot -> duplicate, never re-fired.
+    let (st, j) = send(
+        app.clone(),
+        &key_a,
+        "manual!op-a",
+        scheduled_time,
+        cron_expr,
+    )
+    .await;
+    assert_eq!(st, 200, "{j}");
+    assert_eq!(j["duplicate"], true, "{j}");
+
+    // A second manual op at the same timestamp is independent.
+    let key_b = format!("wok:v-wok-1:manual!op-b:{scheduled_time}");
+    let (st, j) = send(
+        app.clone(),
+        &key_b,
+        "manual!op-b",
+        scheduled_time,
+        cron_expr,
+    )
+    .await;
+    assert_eq!((st, j["delivered"].as_bool()), (200, Some(true)), "{j}");
+
+    // The automatic schedule slot at that same minute is independent too:
+    // the manual trigger neither consumed nor was shadowed by it.
+    let key_auto = format!("wok:v-wok-1:sch-wok:{scheduled_time}");
+    let (st, j) = send(app.clone(), &key_auto, "sch-wok", scheduled_time, cron_expr).await;
+    assert_eq!((st, j["delivered"].as_bool()), (200, Some(true)), "{j}");
+
+    let (_, body) = http(ingress["wok"], "/last");
+    let j: serde_json::Value = serde_json::from_str(&body).unwrap();
+    let fired = j["fired"].as_array().unwrap();
+    assert_eq!(
+        fired.len(),
+        3,
+        "manual A + manual B + automatic slot fire once; replay does not: {body}"
+    );
+    assert!(
+        fired.iter().all(|f| f["cron"] == cron_expr),
+        "ad hoc expression must reach scheduled() verbatim: {body}"
+    );
+    assert!(
+        fired
+            .iter()
+            .all(|f| f["scheduledTime"] == 1_767_226_800_000u64),
+        "millisecond RFC3339 manual time must convert to epoch ms: {body}"
+    );
+}
+
 /// CR1-b: a throwing tenant handler surfaces as 502 upstream through
 /// the HOST trigger — never a false success.
 #[tokio::test(flavor = "current_thread")]
@@ -610,11 +761,13 @@ async fn real_workerd_cron_ingress_cannot_forge() {
     );
 }
 
-/// CR1-d: a worker with no cron schedules has NO `sock-cron-<id>`
-/// endpoint — the trigger fails closed at the slot lookup (404),
-/// never routed to the worker's ingress.
+/// CR1-d revised: a missing cron endpoint slot still fails closed at
+/// the slot lookup (404) — this covers old/malformed generations and
+/// hand-installed test runtimes. Newly assembled generations materialize
+/// the slot for EVERY active worker, including zero-cron workers; the
+/// real-workerd manual-run test below proves that inversion.
 #[tokio::test]
-async fn cron_trigger_no_cron_slot_is_404() {
+async fn cron_trigger_missing_slot_is_404() {
     let registry = vrt_host::supervisor::TenantRegistry::new();
     let runtime = registry.get_or_create("t");
     // Ingress endpoint exists, cron slot does NOT — the slot lookup is

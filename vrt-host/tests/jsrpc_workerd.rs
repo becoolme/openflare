@@ -240,11 +240,13 @@ fn service_binding_carries_jsrpc_end_to_end() {
     let log_path = dir.join("workerd.log");
     let log = std::fs::File::create(&log_path).unwrap();
     let err = log.try_clone().unwrap();
+    std::fs::create_dir_all(dir.join("sock")).unwrap();
     let child = std::process::Command::new(&bin)
         .arg("serve")
         .arg(&cfg)
         .arg("--experimental")
         .arg("--external-addr=binding-backend=127.0.0.1:1")
+        .current_dir(&dir)
         .stdout(std::process::Stdio::from(log))
         .stderr(std::process::Stdio::from(err))
         .spawn()

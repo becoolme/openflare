@@ -103,6 +103,30 @@ const config :Workerd.Config = (
       ],
       globalOutbound = (name = "vrt-no-network", entrypoint = "DenyAll"),
     )),
+    (name = "facade-cron-w-alpha-2", worker = (
+      compatibilityDate = "2026-09-08",
+      compatibilityFlags = ["experimental", "service_binding_extra_handlers"],
+      limits = (cpuMs = 1000, memoryMb = 128, subRequests = 2),
+      modules = [
+        (name = "cron-dispatcher.js", esModule = embed "sys/b30f59801d7bd76dc6245f956cd7b966397ec2dfb65a25a986d57c63a8cd910c"),
+      ],
+      bindings = [
+        (name = "TARGET", service = "worker-w-alpha-2"),
+      ],
+      globalOutbound = (name = "vrt-no-network", entrypoint = "DenyAll"),
+    )),
+    (name = "facade-cron-w-alpha-3", worker = (
+      compatibilityDate = "2026-09-08",
+      compatibilityFlags = ["experimental", "service_binding_extra_handlers"],
+      limits = (cpuMs = 1000, memoryMb = 128, subRequests = 2),
+      modules = [
+        (name = "cron-dispatcher.js", esModule = embed "sys/b30f59801d7bd76dc6245f956cd7b966397ec2dfb65a25a986d57c63a8cd910c"),
+      ],
+      bindings = [
+        (name = "TARGET", service = "worker-w-alpha-3"),
+      ],
+      globalOutbound = (name = "vrt-no-network", entrypoint = "DenyAll"),
+    )),
     (name = "facade-assets", worker = (
       compatibilityDate = "2026-09-08",
       compatibilityFlags = ["experimental", "service_binding_extra_handlers"],
@@ -439,6 +463,8 @@ const config :Workerd.Config = (
     (name = "sock-w-alpha-1", address = "unix:sock/w-alpha-1.sock", http = (forwardedProtoHeader = "x-forwarded-proto", cfBlobHeader = "x-vrt-cf-blob"), service = "worker-w-alpha-1"),
     (name = "sock-cron-w-alpha-1", address = "unix:sock/w-alpha-1-cron.sock", http = (), service = "facade-cron-w-alpha-1"),
     (name = "sock-w-alpha-2", address = "unix:sock/w-alpha-2.sock", http = (forwardedProtoHeader = "x-forwarded-proto", cfBlobHeader = "x-vrt-cf-blob"), service = "worker-w-alpha-2"),
+    (name = "sock-cron-w-alpha-2", address = "unix:sock/w-alpha-2-cron.sock", http = (), service = "facade-cron-w-alpha-2"),
     (name = "sock-w-alpha-3", address = "unix:sock/w-alpha-3.sock", http = (forwardedProtoHeader = "x-forwarded-proto", cfBlobHeader = "x-vrt-cf-blob"), service = "worker-w-alpha-3"),
+    (name = "sock-cron-w-alpha-3", address = "unix:sock/w-alpha-3-cron.sock", http = (), service = "facade-cron-w-alpha-3"),
   ],
 );

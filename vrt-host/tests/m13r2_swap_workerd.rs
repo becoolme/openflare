@@ -160,6 +160,7 @@ fn render_do_config(fx: &Fixture, work_dir: &Path) -> (String, PathBuf) {
         params: &params(&tenant_dir),
     })
     .unwrap();
+    std::fs::create_dir_all(tenant_dir.join("sock")).unwrap();
 
     let manifest_raw = std::fs::read_to_string(facade_root().join("manifest.json")).unwrap();
     let manifest_doc: serde_json::Value = serde_json::from_str(&manifest_raw).unwrap();
@@ -267,6 +268,7 @@ async fn watch_rename_swap_emits_marker_and_opens_real_storage() {
     let sock_names = [
         WORKER_ID.to_string(),
         format!("{WORKER_ID}-wfops"),
+        format!("{WORKER_ID}-cron"),
         "vrt-wu".to_string(),
         // The marker's file stem differs from its socket name —
         // `vrt-switch` listens on `<probe-dir>/vrt-sw.sock` and

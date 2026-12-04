@@ -329,6 +329,10 @@ fn render_wf_spec(fx: &Fixture, port: u16, gen: u64, module: &str, compat: &str)
         "unix socket addr missing:\n{text}"
     );
     text = text.replace(&unix_addr, &format!("127.0.0.1:{port}"));
+    let cron_addr = format!("unix:sock/{WORKER_ID}-cron.sock");
+    assert!(text.contains(&cron_addr), "cron socket addr missing:\n{text}");
+    let cron_port = free_port();
+    text = text.replace(&cron_addr, &format!("127.0.0.1:{cron_port}"));
 
     let config_path = work_dir.join("config.capnp");
     std::fs::write(&config_path, &text).unwrap();
@@ -363,7 +367,10 @@ fn render_wf_spec(fx: &Fixture, port: u16, gen: u64, module: &str, compat: &str)
             WORKER_ID.to_string(),
             WorkerEndpoint::Tcp(format!("127.0.0.1:{wfops_port}").parse().unwrap()),
         )]),
-        cron_endpoints: BTreeMap::new(),
+        cron_endpoints: BTreeMap::from([(
+            WORKER_ID.to_string(),
+            WorkerEndpoint::Tcp(format!("127.0.0.1:{cron_port}").parse().unwrap()),
+        )]),
         // These tests never drive `/v1/wfops` — an empty token map is
         // correct (the endpoint exists only to satisfy the ready-check
         // socket-declaration contract).

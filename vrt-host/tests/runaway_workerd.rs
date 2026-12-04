@@ -178,6 +178,7 @@ fn render_spec(fx: &Fixture, port: u16, hb_port: u16, gen: u64, runaway: Runaway
         params: &params,
     })
     .unwrap();
+    std::fs::create_dir_all(work_dir.join("sock")).unwrap();
 
     let manifest_doc: serde_json::Value = serde_json::from_str(&raw).unwrap();
     for embed in &out.embeds {
@@ -229,6 +230,10 @@ fn render_spec(fx: &Fixture, port: u16, hb_port: u16, gen: u64, runaway: Runaway
     assert!(text.contains(w_unix), "worker socket missing:\n{text}");
     text = text.replace(w_unix, &format!("127.0.0.1:{port}"));
     text = text.replace(hb_unix, &format!("127.0.0.1:{hb_port}"));
+    let cron_unix = format!("unix:sock/{WORKER_ID}-cron.sock");
+    assert!(text.contains(&cron_unix), "cron socket missing:\n{text}");
+    let cron_port = free_port();
+    text = text.replace(&cron_unix, &format!("127.0.0.1:{cron_port}"));
 
     let config_path = work_dir.join("config.capnp");
     std::fs::write(&config_path, &text).unwrap();
@@ -254,7 +259,10 @@ fn render_spec(fx: &Fixture, port: u16, hb_port: u16, gen: u64, runaway: Runaway
         )]),
         qconsumer_endpoints: BTreeMap::new(),
         wfops_endpoints: BTreeMap::new(),
-        cron_endpoints: BTreeMap::new(),
+        cron_endpoints: BTreeMap::from([(
+            WORKER_ID.to_string(),
+            WorkerEndpoint::Tcp(format!("127.0.0.1:{cron_port}").parse().unwrap()),
+        )]),
         wfop_tokens: BTreeMap::new(),
         limits: ResourceLimits {
             runaway: Some(runaway),

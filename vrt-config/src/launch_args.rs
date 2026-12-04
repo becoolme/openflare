@@ -31,8 +31,10 @@ pub struct ExperimentalNeeds {
     /// Any worker declares DO classes or workflows — `localDisk` DO
     /// storage is `$experimental` in workerd.
     pub durable_objects_or_workflows: bool,
-    /// Any worker declares `triggers.crons` — emits `facade-cron-*`
-    /// carrying `service_binding_extra_handlers` (`Fetcher.scheduled()`).
+    /// Any active worker materializes `facade-cron-*` carrying
+    /// `service_binding_extra_handlers` (`Fetcher.scheduled()`). Facades
+    /// are unconditional so manual ad hoc triggers can run before the
+    /// first configured schedule exists.
     pub crons: bool,
     /// Any worker binds a `workerLoader` — the binding is
     /// `$experimental`-gated upstream.
@@ -54,7 +56,7 @@ impl ExperimentalNeeds {
                 .workers
                 .iter()
                 .any(|w| !w.durable_object_classes.is_empty() || !w.workflows.is_empty()),
-            crons: tenant.workers.iter().any(|w| !w.crons.is_empty()),
+            crons: !tenant.workers.is_empty(),
             worker_loaders: tenant.workers.iter().any(|w| {
                 w.bindings
                     .iter()
@@ -185,8 +187,18 @@ mod tests {
     }
 
     #[test]
-    fn plain_tenant_needs_no_experimental_arg() {
-        assert!(tenant_experimental_extra_args(&[], &tenant(vec![worker()])).is_empty());
+    fn active_worker_needs_experimental_even_without_triggers() {
+        // Every active worker now carries the loopback cron facade so
+        // manual ad hoc runs are deliverable before the first configured
+        // schedule. That facade uses service_binding_extra_handlers, so
+        // even an otherwise plain tenant needs workerd --experimental.
+        let args = tenant_experimental_extra_args(&[], &tenant(vec![worker()]));
+        assert_eq!(args, vec!["--experimental".to_string()]);
+    }
+
+    #[test]
+    fn empty_tenant_needs_no_experimental_arg() {
+        assert!(tenant_experimental_extra_args(&[], &tenant(Vec::new())).is_empty());
     }
 
     #[test]
@@ -285,19 +297,24 @@ mod tests {
     }
 
     #[test]
-    fn plain_system_workers_need_no_experimental_arg() {
+    fn plain_system_workers_add_no_experimental_arg_beyond_cron_facade() {
         let w = system_worker(vec![crate::capnp::SystemBinding::Text {
             name: "V".into(),
             value: "x".into(),
         }]);
-        assert!(
-            runtime_experimental_extra_args(&[], &tenant(vec![worker()]), &[w]).is_empty()
+        // The active tenant worker contributes the unconditional cron
+        // facade's one `--experimental`; a plain system worker adds none.
+        assert_eq!(
+            runtime_experimental_extra_args(&[], &tenant(vec![worker()]), &[w]),
+            vec!["--experimental".to_string()]
         );
     }
 
     #[test]
     fn experimental_system_flag_derives_arg_but_literal_experimental_does_not() {
-        let t = tenant(vec![worker()]);
+        // Use an empty tenant so this test isolates SYSTEM-FLAG
+        // derivation from the per-active-worker cron-facade baseline.
+        let t = tenant(Vec::new());
         // A system flag the snapshot marks `$experimental` forces the
         // arg even for an otherwise plain tenant.
         let flags = vec!["service_binding_extra_handlers".to_string()];
