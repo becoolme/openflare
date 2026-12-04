@@ -30,7 +30,11 @@ fn provider_text(raw: &str, root: &Path) -> String {
     // rewrite an example's own `.../provider/data/...`).
     if raw.contains("__VRT_ROOT__") {
         return raw
-            // sun_path bound: keep the listener dir short.
+            // sun_path bound: keep the listener dir short. of init
+            // renders listenerDir from the sockroot tree (relocation
+            // may move it out of the root entirely), so the template
+            // carries a dedicated placeholder.
+            .replace("__VRT_LISTENERDIR__", "/vrt-test/listeners")
             .replace("__VRT_ROOT__/provider/listeners", "/vrt-test/listeners")
             .replace("__VRT_CELL__", "cell-1")
             .replace("__VRT_KEY_ID__", "deploy-key")
