@@ -92,8 +92,32 @@ const workerOf = (parts) => {
 // to keys outright — authentication passes, authorization denies.
 const apiKeys = new Map()
 const KEY_RESOURCES = ['workers', 'kv', 'd1', 'r2', 'queues', 'hyperdrive', 'workflows', 'durable-objects', 'domains', 'cells', 'teams', 'backups', 'edge', 'git-deploy', 'assets']
-const requiredScope = (method, pathname) => {
+const opScope = (opId) => {
+  if (d1Ops.has(opId)) return 'd1:write'
+  const kv = kvOps.get(opId)
+  if (kv) return ['KV_GET', 'KV_LIST'].includes(kv.kind) ? 'kv:read' : 'kv:write'
+  const r2 = r2Ops.get(opId)
+  if (r2) return ['R2_LIST', 'R2_HEAD', 'R2_GET', 'R2_STATS'].includes(r2.kind) ? 'r2:read' : 'r2:write'
+  if (queueOps.has(opId)) return 'queues:write'
+  const workflow = workflowOps.get(opId)
+  if (workflow) return workflow.kind === 'WF_GET' ? 'workflows:read' : 'workflows:write'
+  if (aeOps.has(opId)) return 'cells:read'
+  return null
+}
+const requiredScope = (method, pathname, body = {}) => {
   const segments = pathname.split('/').filter(Boolean)
+  // Post-openflare-control#216: unified polling is authorized by the stored
+  // op's originating kind, never by a blanket cells:read classification.
+  if (segments.length === 6 && segments[2] === 'cells' && segments[4] === 'ops' && (method === 'GET' || method === 'HEAD')) {
+    return opScope(decodeURIComponent(segments[5]))
+  }
+  // Resource op submission admits either resource direction at the outer
+  // boundary and the route then requires the exact op kind. The net effect
+  // for this mock is the exact kind requirement.
+  if (method === 'POST' && segments.length === 8 && segments[2] === 'cells' && segments[7] === 'ops') {
+    if (segments[4] === 'kv') return ['KV_GET', 'KV_LIST'].includes(body.kind) ? 'kv:read' : 'kv:write'
+    if (segments[4] === 'r2') return ['R2_LIST', 'R2_HEAD', 'R2_GET', 'R2_STATS'].includes(body.kind) ? 'r2:read' : 'r2:write'
+  }
   const resource = [...segments].reverse().find((s) => KEY_RESOURCES.includes(s))
   if (!resource) return null
   return `${resource}:${method === 'GET' || method === 'HEAD' ? 'read' : 'write'}`
@@ -105,20 +129,24 @@ const server = http.createServer((req, res) => {
   const bearer = (req.headers.authorization ?? '').replace(/^Bearer /, '')
   const isMaster = bearer === token
   const keyScopes = apiKeys.get(bearer)
-  if (!isMaster && !keyScopes) return json(res, 401, 'bad token')
-  if (keyScopes) {
-    const need = requiredScope(req.method, u.pathname)
-    if (!need || (!keyScopes.includes('*') && !keyScopes.includes(need))) {
-      return json(res, 403, need ? `API key lacks the required scope '${need}'` : 'API keys may not use this part of the management surface')
-    }
+  if (req.method === 'GET' && u.pathname === '/api/v1/identity') {
+    if (!isMaster && !keyScopes) return json(res, 401, 'bad token')
+    if (keyScopes) return json(res, 403, 'API keys may not use this part of the management surface')
+    return json(res, 200, { login: 'admin' })
   }
-  if (req.method === 'GET' && u.pathname === '/api/v1/identity') return json(res, 200, { login: 'admin' })
   const chunks = []
   req.on('data', (c) => chunks.push(c))
   req.on('end', () => {
     const rawBody = Buffer.concat(chunks)
     const assetUpload = parts[3] === 'local' && parts[4] === 'teams' && parts[6] === 'assets'
     const b = rawBody.length && !assetUpload ? JSON.parse(rawBody.toString('utf8')) : {}
+    if (!isMaster && !keyScopes) return json(res, 401, 'bad token')
+    if (keyScopes) {
+      const need = requiredScope(req.method, u.pathname, b)
+      if (!need || (!keyScopes.includes('*') && !keyScopes.includes(need))) {
+        return json(res, 403, need ? `API key lacks the required scope '${need}'` : 'API keys may not use this part of the management surface')
+      }
+    }
     if (req.method === 'GET' && u.pathname === '/api/v1/cells') return json(res, 200, { cells: [{ cellId: 'local' }] })
     if (req.method === 'GET' && u.pathname === '/api/v1/teams') return json(res, 200, { teams: [] })
     if (req.method === 'POST' && u.pathname === '/api/v1/teams') return json(res, 201, { team: { teamId: b.teamId } })
@@ -237,12 +265,14 @@ const server = http.createServer((req, res) => {
         const opId = `queue-op-${queueOps.size + 1}`
         const status = httpAction === 'messages/pull' && b.batch_size === 99 ? 'FAILED'
           : httpAction === 'messages/pull' && b.batch_size === 100 ? 'PENDING' : 'DONE'
+        const dlq = b.dead_letter_queue ? [...queues.values()].find((x) => x.name === b.dead_letter_queue) : null
         const result = httpAction === 'consumer/http'
-          ? { enabled: b.enabled, max_retries: b.max_retries, dead_letter_queue: b.dead_letter_queue }
+          ? { enabled: b.enabled, max_retries: b.max_retries, deadLetterQueueId: b.enabled && dlq ? dlq.queue_id : null }
           : httpAction === 'messages/pull'
             ? { messages: [{ id: 'message-1', body: 'hello', lease_id: 'lease-1', attempts: 1 }], message_backlog_count: 1 }
             : { ackCount: b.acks.length, retryCount: b.retries.length }
-        queueOps.set(opId, { id: opId, kind: httpAction, payload: b, status, result: status === 'DONE' ? result : null, error: status === 'FAILED' ? 'forced HTTP pull failure' : null })
+        const kind = httpAction === 'consumer/http' ? 'QUEUE_HTTP_CONFIG' : httpAction === 'messages/pull' ? 'QUEUE_PULL' : 'QUEUE_ACK'
+        queueOps.set(opId, { id: opId, kind, payload: b, status, result: status === 'DONE' ? result : null, error: status === 'FAILED' ? 'forced HTTP pull failure' : null })
         return json(res, 202, { opId, channel: 'cell' })
       }
       if (parts[6] === 'messages' && req.method === 'POST') {
@@ -1627,28 +1657,24 @@ new_classes=["KvCounter"]
   assert.match(await runErr(['kv', 'namespace', 'list', 'extra', '--profile', 'e2e']), /usage: of kv namespace/)
   assert.equal(kvOps.size, opsBeforeArgValidation)
 
-  // Scoped API keys: catalog reads use kv:read and catalog writes use
-  // kv:write. Data operations are asynchronous POSTed ops, so today's plane
-  // also requires kv:write even for KV_GET/KV_LIST; waiting on the unified op
-  // endpoint requires cells:read. The errors name those scopes honestly, and
-  // a post-submit polling failure can mean the write already happened.
+  // Post-openflare-control#216 scoped keys are kind-aware end to end:
+  // KV_PUT submission and polling are kv:write, KV_GET is kv:read, and no
+  // blanket cells:read grant participates in unified op polling.
   const kvDataKey = `ofk_${'d'.repeat(48)}`
   apiKeys.set(kvDataKey, ['kv:read', 'kv:write'])
   await run(['login', '--url', `http://127.0.0.1:${port}`, '--profile', 'kvdata', '--cell', 'local', '--team', 'e2e'], `${kvDataKey}
 `)
   assert.equal(JSON.parse(await run(['kv', 'namespace', 'list', '--profile', 'kvdata'])).namespaces.length, 1)
-  const missingCellsRead = await runErr(['kv', 'key', 'put', 'scoped-write', 'v', '--namespace', 'cache', '--profile', 'kvdata'])
-  assert.match(missingCellsRead, /cells:read/)
-  apiKeys.set(kvDataKey, ['kv:read', 'kv:write', 'cells:read'])
   assert.equal(JSON.parse(await run(['kv', 'key', 'put', 'scoped-write', 'v', '--namespace', 'cache', '--profile', 'kvdata'])).stored, true)
   assert.equal(JSON.parse(await run(['kv', 'key', 'get', 'scoped-write', '--namespace', 'cache', '--profile', 'kvdata'])).value, 'v')
 
   const kvReadKey = `ofk_${'e'.repeat(48)}`
-  apiKeys.set(kvReadKey, ['kv:read', 'cells:read'])
+  apiKeys.set(kvReadKey, ['kv:read'])
   await run(['login', '--url', `http://127.0.0.1:${port}`, '--profile', 'kvread', '--cell', 'local', '--team', 'e2e'], `${kvReadKey}
 `)
   assert.equal(JSON.parse(await run(['kv', 'namespace', 'list', '--profile', 'kvread'])).namespaces.length, 1)
-  assert.match(await runErr(['kv', 'key', 'get', 'scoped-write', '--namespace', 'cache', '--profile', 'kvread']), /kv:write/)
+  assert.equal(JSON.parse(await run(['kv', 'key', 'get', 'scoped-write', '--namespace', 'cache', '--profile', 'kvread'])).value, 'v')
+  assert.match(await runErr(['kv', 'key', 'put', 'read-only-denied', 'x', '--namespace', 'cache', '--profile', 'kvread']), /kv:write/)
   assert.match(await runErr(['kv', 'namespace', 'create', 'read-only-denied', '--profile', 'kvread']), /kv:write/)
 
   assert.equal(JSON.parse(await run(['kv', 'namespace', 'delete', 'cache', '--profile', 'e2e'])).deleted, true)
@@ -1709,20 +1735,19 @@ new_classes=["KvCounter"]
   assert.equal(r2PutOps.find((x) => x.payload.key === 'bin.dat')?.payload.bodyBase64, Buffer.from([0, 1, 2, 255]).toString('base64'))
   assert.equal(r2PutOps.find((x) => x.payload.key === 'large.bin')?.payload.bodyBase64?.length, r2Large.toString('base64').length)
 
-  // Scoped API keys mirror the plane's current method/resource classifier:
-  // catalog reads are r2:read, even read-only object ops need r2:write, and
-  // unified op polling needs cells:read (openflare-control#216).
+  // Post-openflare-control#216, object-op submission and polling are scoped
+  // by the op kind: R2_GET/R2_LIST/R2_HEAD/R2_STATS use r2:read, mutations use
+  // r2:write, and cells:read is not part of the polling rule.
   const r2DataKey = `ofk_${'f'.repeat(48)}`
   apiKeys.set(r2DataKey, ['r2:read', 'r2:write'])
   await run(['login', '--url', `http://127.0.0.1:${port}`, '--profile', 'r2data', '--cell', 'local', '--team', 'e2e'], `${r2DataKey}\n`)
   assert.equal(JSON.parse(await run(['r2', 'bucket', 'list', '--profile', 'r2data'])).buckets.length, 1)
-  assert.match(await runErr(['r2', 'object', 'get', 'scoped.txt', '--bucket', 'e2e-bucket', '--profile', 'r2data']), /cells:read/)
-  apiKeys.set(r2DataKey, ['r2:read', 'r2:write', 'cells:read'])
   assert.equal(JSON.parse(await run(['r2', 'object', 'get', 'scoped.txt', '--bucket', 'e2e-bucket', '--profile', 'r2data'])).body, 'scoped-value')
   const r2ReadKey = `ofk_${'a'.repeat(48)}`
-  apiKeys.set(r2ReadKey, ['r2:read', 'cells:read'])
+  apiKeys.set(r2ReadKey, ['r2:read'])
   await run(['login', '--url', `http://127.0.0.1:${port}`, '--profile', 'r2read', '--cell', 'local', '--team', 'e2e'], `${r2ReadKey}\n`)
-  assert.match(await runErr(['r2', 'object', 'get', 'scoped.txt', '--bucket', 'e2e-bucket', '--profile', 'r2read']), /r2:write/)
+  assert.equal(JSON.parse(await run(['r2', 'object', 'get', 'scoped.txt', '--bucket', 'e2e-bucket', '--profile', 'r2read'])).body, 'scoped-value')
+  assert.match(await runErr(['r2', 'object', 'put', 'read-only-denied.txt', 'x', '--bucket', 'e2e-bucket', '--profile', 'r2read']), /r2:write/)
   assert.match(await runErr(['r2', 'bucket', 'create', 'read-only-denied', '--profile', 'r2read']), /r2:write/)
 
   assert.equal(JSON.parse(await run(['r2', 'object', 'delete', '--bucket', 'e2e-bucket', '--profile', 'e2e', '--', 'hello.txt', 'bin.dat', 'pipe.txt', '--dash-key'])).deleted, 4)
@@ -1880,6 +1905,19 @@ new_classes=["KvCounter"]
   assert.match(await runErr(['d1', 'query', 'cli-db', '--sql', 'force-fail', '--profile', 'e2e']), /d1 EXECUTE op d1-op-\d+ FAILED: forced failure/)
   assert.match(await runErr(['d1', 'query', 'cli-db', '--sql', 'force-pending', '--profile', 'e2e']), /still PENDING/)
   assert.match(await runErr(['d1', 'execute', 'cli-db', '--command', 'sql-error select missing', '--profile', 'e2e']), /d1 EXECUTE failed \(VRT_SQL_ERROR\): near "missing": syntax error/)
+  // D1 scoped data keys need no cells:read after openflare-control#216.
+  // Name resolution is d1:read; every execution-channel op, even read-only
+  // SQL, is d1:write and polling inherits that originating scope.
+  const d1DataKey = `ofk_${'d'.repeat(47)}e`
+  apiKeys.set(d1DataKey, ['d1:read', 'd1:write'])
+  await run(['login', '--url', `http://127.0.0.1:${port}`, '--profile', 'd1data', '--cell', 'local', '--team', 'e2e'], `${d1DataKey}\n`)
+  assert.equal(JSON.parse(await run(['d1', 'query', 'cli-db', '--sql', 'select 1', '--profile', 'd1data'])).results[0].success, true)
+  const d1ReadKey = `ofk_${'e'.repeat(47)}f`
+  apiKeys.set(d1ReadKey, ['d1:read'])
+  await run(['login', '--url', `http://127.0.0.1:${port}`, '--profile', 'd1read', '--cell', 'local', '--team', 'e2e'], `${d1ReadKey}\n`)
+  assert.equal(JSON.parse(await run(['d1', 'list', '--profile', 'd1read'])).databases.length, 1)
+  assert.match(await runErr(['d1', 'query', 'cli-db', '--sql', 'select 1', '--profile', 'd1read']), /d1:write/)
+
   const d1OpsBeforeValidation = d1Ops.size
   assert.match(await runErr(['d1', 'query', 'cli-db', '--sql', 'select 1', '--params', '{}', '--profile', 'e2e']), /--params must be a JSON array/)
   assert.match(await runErr(['d1', 'query', 'cli-db', '--sql', 'select 1', '--params', '[true]', '--profile', 'e2e']), /--params\[0\] must be null, a number, a string, or a byte array/)
@@ -1901,18 +1939,22 @@ new_classes=["KvCounter"]
   assert.equal(d1Ops.size, d1OpsBeforeValidation)
   assert.deepEqual(JSON.parse(await run(['d1', 'delete', 'cli-db', '--profile', 'e2e'])), { success: true, dropped: true })
 
-  const createdQueue = JSON.parse(await run(['queues', 'create', 'cli-queue', '--profile', 'e2e'])).queue
+  const createdQueue = JSON.parse(await run(['queues', 'create', 'cli-queue', '--delivery-delay-secs', '2', '--profile', 'e2e'])).queue
   assert.equal(createdQueue.name, 'cli-queue')
+  assert.equal(createdQueue.delivery_delay_seconds, 2)
   const createdDlq = JSON.parse(await run(['queues', 'create', 'cli-dlq', '--profile', 'e2e'])).queue
   assert.equal(createdDlq.name, 'cli-dlq')
   const updatedQueue = JSON.parse(await run(['queues', 'update', 'cli-queue', '--delivery-delay-seconds', '7', '--profile', 'e2e'])).queue
   assert.equal(updatedQueue.delivery_delay_seconds, 7)
+  assert.equal(JSON.parse(await run(['queues', 'update', 'cli-queue', '--delivery-delay-secs', '8', '--profile', 'e2e'])).queue.delivery_delay_seconds, 8)
   assert.equal(JSON.parse(await run(['queues', 'send', 'cli-queue', 'hello-queue', '--content-type', 'text', '--delay-secs', '3', '--profile', 'e2e'])).sent, 1)
   assert.equal(JSON.parse(await run(['queues', 'send', 'cli-queue', '--content-type', 'json', '--profile', 'e2e'], '{"ok":true}')).sent, 1)
+  assert.equal(JSON.parse(await run(['queues', 'send', '--content-type', 'text', '--profile', 'e2e', '--', 'cli-queue', '--dash-body'])).sent, 1)
   const qStats = JSON.parse(await run(['queues', 'stats', 'cli-queue', '--profile', 'e2e']))
   assert.equal(qStats.queueId, createdQueue.queue_id)
-  assert.equal(qStats.deliveryDelaySeconds, 7)
+  assert.equal(qStats.deliveryDelaySeconds, 8)
   const firstSend = [...queueOps.values()][0]
+  assert.equal(firstSend.kind, 'QUEUE_SEND')
   assert.equal(firstSend.payload.messages[0].body, 'hello-queue')
   assert.equal(firstSend.payload.messages[0].contentType, 'text')
   assert.equal(firstSend.payload.messages[0].delaySecs, 3)
@@ -1921,14 +1963,26 @@ new_classes=["KvCounter"]
   const queueOpsBeforeValidation = queueOps.size
   assert.match(await runErr(['queues', 'send', 'cli-queue', '{bad', '--content-type', 'json', '--profile', 'e2e']), /not valid JSON/)
   assert.match(await runErr(['queues', 'send', 'cli-queue', 'x', '--content-type', 'octet-stream', '--profile', 'e2e']), /--content-type must be/)
+  assert.match(await runErr(['queues', 'send', 'cli-queue', 'x', '--delay-secs', '86401', '--profile', 'e2e']), /--delay-secs must be 0-86400/)
+  assert.match(await runErr(['queues', 'send', 'cli-queue', 'x', '--content-type', '--profile', 'e2e']), /requires a value/)
   assert.match(await runErr(['queues', 'update', 'cli-queue', '--delivery-delay-seconds', '86401', '--profile', 'e2e']), /0-86400/)
-  assert.match(await runErr(['queues', 'send', 'cli-queue', 'x', 'extra', '--profile', 'e2e']), /usage: of queues update\|send\|stats/)
+  assert.match(await runErr(['queues', 'update', 'cli-queue', '--delivery-delay-seconds', '1', '--delivery-delay-secs', '1', '--profile', 'e2e']), /not both/)
+  assert.match(await runErr(['queues', 'send', 'cli-queue', 'x', 'extra', '--profile', 'e2e']), /usage: of queues/)
+  assert.match(await runErr(['queues', 'send', 'cli-queue', '--wat', 'x', '--profile', 'e2e']), /unknown queues option/)
+  assert.match(await runErr(['queues', 'stats', 'cli-queue', '--wait-ms', '1', '--profile', 'e2e']), /--wait-ms is not valid/)
+  const oversizedQueueBody = join(tmp, 'queue-oversized.txt')
+  writeFileSync(oversizedQueueBody, 'x'.repeat(128001))
+  assert.match(await runErr(['queues', 'send', 'cli-queue', '--file', oversizedQueueBody, '--profile', 'e2e']), /128000-byte input bound/)
   assert.equal(queueOps.size, queueOpsBeforeValidation)
 
-  const httpConsumer = JSON.parse(await run(['queues', 'consumer', 'http', 'add', 'cli-queue', '--max-retries', '2', '--dead-letter-queue', 'cli-dlq', '--profile', 'e2e']))
-  assert.deepEqual(httpConsumer, { enabled: true, max_retries: 2, dead_letter_queue: 'cli-dlq' })
+  const httpConsumer = JSON.parse(await run(['queues', 'consumer', 'http', 'add', 'cli-queue', '--message-retries', '2', '--dead-letter-queue', 'cli-dlq', '--profile', 'e2e']))
+  assert.deepEqual(httpConsumer, { enabled: true, max_retries: 2, deadLetterQueueId: createdDlq.queue_id })
+  const consumerOp = [...queueOps.values()].at(-1)
+  assert.equal(consumerOp.kind, 'QUEUE_HTTP_CONFIG')
+  assert.deepEqual(consumerOp.payload, { enabled: true, max_retries: 2, dead_letter_queue: 'cli-dlq' })
   const pulled = JSON.parse(await run(['queues', 'pull', createdQueue.queue_id, '--batch-size', '4', '--visibility-timeout-ms', '12000', '--profile', 'e2e']))
   assert.equal(pulled.messages[0].lease_id, 'lease-1')
+  assert.equal([...queueOps.values()].at(-1).kind, 'QUEUE_PULL')
   assert.deepEqual([...queueOps.values()].at(-1).payload, { batch_size: 4, visibility_timeout_ms: 12000 })
   await run(['queues', 'pull', 'cli-queue', '--profile', 'e2e'])
   assert.deepEqual([...queueOps.values()].at(-1).payload, { batch_size: 5, visibility_timeout_ms: 30000 })
@@ -1937,17 +1991,46 @@ new_classes=["KvCounter"]
   writeFileSync(ackFile, JSON.stringify(acknowledgements))
   assert.deepEqual(JSON.parse(await run(['queues', 'ack', 'cli-queue', '--file', ackFile, '--profile', 'e2e'])), { ackCount: 1, retryCount: 1 })
   assert.deepEqual([...queueOps.values()].at(-1).payload, acknowledgements)
+  assert.deepEqual(JSON.parse(await run(['queues', 'ack', 'cli-queue', '--file', '-', '--profile', 'e2e'], JSON.stringify({ acks: [{ lease_id: 'lease-3' }] }))), { ackCount: 1, retryCount: 0 })
+  assert.deepEqual([...queueOps.values()].at(-1).payload, { acks: [{ lease_id: 'lease-3' }], retries: [] })
   assert.match(await runErr(['queues', 'pull', 'cli-queue', '--batch-size', '99', '--profile', 'e2e']), /FAILED: forced HTTP pull failure/)
   assert.match(await runErr(['queues', 'pull', 'cli-queue', '--batch-size', '100', '--wait-ms', '1', '--profile', 'e2e']), /still PENDING/)
   const beforeHttpValidation = queueOps.size
-  assert.match(await runErr(['queues', 'ack', 'cli-queue', '--profile', 'e2e']), /--file required/)
+  assert.match(await runErr(['queues', 'ack', 'cli-queue', '--profile', 'e2e']), /requires --file/)
   assert.match(await runErr(['queues', 'pull', 'cli-queue', '--batch-size', 'invalid', '--profile', 'e2e']), /--batch-size/)
+  assert.match(await runErr(['queues', 'pull', 'cli-queue', '--batch-size', '0', '--profile', 'e2e']), /--batch-size must be 1-100/)
+  assert.match(await runErr(['queues', 'pull', 'cli-queue', '--batch-size', '101', '--profile', 'e2e']), /--batch-size must be 1-100/)
+  assert.match(await runErr(['queues', 'pull', 'cli-queue', '--visibility-timeout-ms', '43200001', '--profile', 'e2e']), /--visibility-timeout-ms must be 1-43200000/)
+  assert.match(await runErr(['queues', 'consumer', 'http', 'add', 'cli-queue', '--max-retries', '101', '--profile', 'e2e']), /--max-retries\/--message-retries must be 0-100/)
+  assert.match(await runErr(['queues', 'consumer', 'http', 'add', 'cli-queue', '--max-retries', '1', '--message-retries', '1', '--profile', 'e2e']), /not both/)
+  assert.match(await runErr(['queues', 'consumer', 'http', 'remove', 'cli-queue', '--max-retries', '1', '--profile', 'e2e']), /--max-retries is not valid/)
   writeFileSync(ackFile, '{broken')
   assert.match(await runErr(['queues', 'ack', 'cli-queue', '--file', ackFile, '--profile', 'e2e']), /acknowledgements JSON/)
-  writeFileSync(ackFile, 'x'.repeat(128 * 1024 + 1))
-  assert.match(await runErr(['queues', 'ack', 'cli-queue', '--file', ackFile, '--profile', 'e2e']), /exceed 128 KiB/)
+  writeFileSync(ackFile, JSON.stringify({ acks: [{ lease_id: 'lease-1', unexpected: true }] }))
+  assert.match(await runErr(['queues', 'ack', 'cli-queue', '--file', ackFile, '--profile', 'e2e']), /unknown field/)
+  writeFileSync(ackFile, 'x'.repeat(1024 * 1024 + 1))
+  assert.match(await runErr(['queues', 'ack', 'cli-queue', '--file', ackFile, '--profile', 'e2e']), /1048576-byte input bound/)
   assert.equal(queueOps.size, beforeHttpValidation)
+  // Scoped queue data keys need no cells:read after openflare-control#216:
+  // queues:write submits and polls all four queue op kinds (QUEUE_PULL is a
+  // write because it leases messages), while queues:read covers catalog and
+  // stats reads but cannot mutate.
+  const queueDataKey = `ofk_${'b'.repeat(47)}1`
+  apiKeys.set(queueDataKey, ['queues:read', 'queues:write'])
+  await run(['login', '--url', `http://127.0.0.1:${port}`, '--profile', 'queuedata', '--cell', 'local', '--team', 'e2e'], `${queueDataKey}\n`)
+  await run(['queues', 'consumer', 'http', 'add', 'cli-queue', '--profile', 'e2e'])
+  assert.equal(JSON.parse(await run(['queues', 'pull', 'cli-queue', '--batch-size', '4', '--profile', 'queuedata'])).messages.length, 1)
+  assert.equal(JSON.parse(await run(['queues', 'stats', 'cli-queue', '--profile', 'queuedata'])).queueId, createdQueue.queue_id)
+  const queueReadKey = `ofk_${'c'.repeat(47)}2`
+  apiKeys.set(queueReadKey, ['queues:read'])
+  await run(['login', '--url', `http://127.0.0.1:${port}`, '--profile', 'queueread', '--cell', 'local', '--team', 'e2e'], `${queueReadKey}\n`)
+  assert.equal(JSON.parse(await run(['queues', 'list', '--profile', 'queueread'])).queues.length, 2)
+  assert.equal(JSON.parse(await run(['queues', 'stats', 'cli-queue', '--profile', 'queueread'])).queueId, createdQueue.queue_id)
+  assert.match(await runErr(['queues', 'send', 'cli-queue', 'denied', '--profile', 'queueread']), /queues:write/)
+  assert.match(await runErr(['queues', 'pull', 'cli-queue', '--profile', 'queueread']), /queues:write/)
+
   assert.equal(JSON.parse(await run(['queues', 'consumer', 'http', 'remove', 'cli-queue', '--profile', 'e2e'])).enabled, false)
+
 
   const createdIndex = JSON.parse(await run(['vectorize', 'create', 'docs-index', '--dimensions', '3', '--metric', 'cosine', '--profile', 'e2e'])).index
   assert.equal(createdIndex.name, 'docs-index')

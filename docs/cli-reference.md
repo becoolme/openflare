@@ -54,8 +54,13 @@ of d1 promote (<name|database-id> | --database-id <id>) [--expected-epoch <n> --
 of d1 time-travel (<name|database-id> | --database-id <id>) (--at <unix-ms> | --timestamp <unix-s|rfc3339> | --bookmark <bm>) [--dry-run] [--wait-ms <n>]
 of d1 promotions|stats (<name|database-id> | --database-id <id>)
 of d1 info (<name|database-id> | --database-id <id>)           (metadata + live stats)
-of queues update <name|queue-id> --delivery-delay-seconds <n>
-of queues send <name|queue-id> [body] [--file <f|->] [--content-type text|json|bytes] [--delay-secs <n>]
+of queues list|create|delete [args] [--profile <name>]   (create accepts [--delivery-delay-seconds|--delivery-delay-secs <n>]; delete accepts [--wait-ms <n>])
+of queues update <name|queue-id> (--delivery-delay-seconds|--delivery-delay-secs) <n>
+of queues send <name|queue-id> [body] [--file <f|->] [--content-type text|json|bytes] [--delay-secs <n>] [--wait-ms <n>]
+of queues consumer http add <name|queue-id> [--max-retries <n>|--message-retries <n>] [--dead-letter-queue <name>] [--wait-ms <n>]
+of queues consumer http remove <name|queue-id> [--wait-ms <n>]
+of queues pull <name|queue-id> [--batch-size <n>] [--visibility-timeout-ms <n>] [--wait-ms <n>]
+of queues ack <name|queue-id> --file <json|-> [--wait-ms <n>]
 of queues stats <name|queue-id>
 of k2 list|create|get|delete [args] [--wait-ms <n>] [--profile <name>]      (control plane)
 of secret put --root <dir> <secret_ref>        (standalone; value on stdin)
@@ -280,17 +285,15 @@ backend failure or timeout can leave a partial batch. Inputs above 1000 entries
 are rejected rather than split across independent ops because partial success
 would be ambiguous.
 
-Scoped API-key behavior mirrors the current plane contract. Namespace list
-needs `kv:read`; namespace create/delete needs `kv:write`. Every KV data
-operation is submitted with POST to the namespace ops endpoint, so even
-`KV_GET` and `KV_LIST` currently need `kv:write` (the plane's method-based
-scope classifier is not op-kind-aware). Waiting for the asynchronous op then
-uses `GET /api/v1/cells/{cell}/ops/{id}`, which currently classifies as
-`cells:read`. Thus a practical KV data credential needs `kv:read`,
-`kv:write`, and `cells:read`; failures return the plane 403 naming the exact
-missing scope. This is a documented control-plane contract quirk, not something
-the CLI hides. Resource-scoped, op-kind-aware authorization is a control-plane
-follow-up.
+Scoped API-key behavior follows the post-openflare-control#216 kind-aware
+plane contract. Namespace list needs `kv:read`; namespace create/delete needs
+`kv:write`. Data-op submission is authorized by op kind: `KV_GET` and
+`KV_LIST` need `kv:read`, while `KV_PUT`, `KV_DELETE`, `KV_BULK_PUT`, and
+`KV_BULK_DELETE` need `kv:write`. Waiting through the unified op endpoint is
+authorized by that same originating operation scope; `cells:read` is no longer
+part of KV data polling. A credential that resolves namespaces by name still
+needs `kv:read` for catalog lookup in addition to any write scope. Plane 403s
+name the exact missing scope.
 
 Control-plane R2 object operations use the same bounded cell-op waiting model.
 `put` accepts a small inline text body, `--file <path>`, `--file -`, `--pipe`,
@@ -341,14 +344,16 @@ Creating an already-existing same-team bucket is idempotent plane behavior.
 Deleting a proxy-backed bucket can return an asynchronous detach op; the CLI
 waits for it with the same `--wait-ms` bounded outcome rules.
 
-Scoped API-key behavior mirrors the current plane contract. Bucket list needs
-`r2:read`; bucket create/delete needs `r2:write`. Every object operation is
-submitted with POST, so even `R2_LIST`, `R2_HEAD`, and `R2_GET` currently need
-`r2:write` (the method-based classifier is not op-kind-aware). Waiting on the
-unified op endpoint currently needs `cells:read`. Thus a practical R2 object
-credential needs `r2:read`, `r2:write`, and `cells:read`; failures return the
-plane 403 naming the exact missing scope. This is the same control-plane
-authorization hazard tracked as openflare-control#216, not a CLI workaround.
+Scoped API-key behavior follows the post-openflare-control#216 kind-aware
+plane contract. Bucket list needs `r2:read`; bucket create/delete needs
+`r2:write`. Object-op submission is authorized by op kind: `R2_LIST`,
+`R2_HEAD`, `R2_GET`, and `R2_STATS` need `r2:read`, while `R2_PUT`,
+`R2_DELETE`, `R2_PROXY_PROBE`, and `R2_PROXY_DETACH` need `r2:write`. Waiting
+through the unified op endpoint uses the originating operation's scope;
+`cells:read` is not required for object-op polling. Name resolution itself is
+a catalog read, so a practical object credential commonly carries `r2:read`
+plus `r2:write` only when it mutates objects. Plane 403s name the exact
+missing scope.
 
 Control-plane D1 `query` (also spelled `execute` for wrangler compatibility),
 `migrations apply`, `promote`, and `time-travel` are asynchronous ops with the
@@ -424,21 +429,114 @@ database lineage to the selected point; `--dry-run` is metadata-only validation
 and resolution. Exactly one of `--at <unix-ms>`, wrangler-compatible `--timestamp
 <unix-s|rfc3339>`, or `--bookmark <bookmark>` is required.
 
-Scoped API-key behavior mirrors the current plane contract. Database list needs
-`d1:read`; database create/delete needs `d1:write`. Every D1 query, migration,
-promote, and time-travel operation is submitted with POST, so even read-only
-SQL currently needs `d1:write` (the method-based classifier is not
-op-kind-aware). Waiting on the unified op endpoint currently needs
-`cells:read`. Thus a practical D1 data credential needs `d1:read`, `d1:write`,
-and `cells:read`; failures return the plane 403 naming the exact missing
-scope. This is the same control-plane authorization hazard tracked as
-openflare-control#216, not something the CLI hides or works around.
+Scoped API-key behavior follows the post-openflare-control#216 plane
+contract. Database list needs `d1:read`; database create/delete needs
+`d1:write`. All asynchronous D1 execution-channel operations — including
+read-only SQL, migrations, promotion, and time-travel — are authorized as
+`d1:write` because the channel cannot prove a SQL string is read-only before
+execution. Waiting through the unified op endpoint uses that originating
+operation scope; `cells:read` is not required for D1 op polling. Name
+resolution is a catalog read, so a practical data credential normally carries
+`d1:read` plus `d1:write` when it executes or mutates. Plane 403s name the
+exact missing scope.
 
-Control-plane `queues send` publishes one UTF-8 message through an async
-`QUEUE_SEND` cell op and prints the terminal `{ "sent": 1 }` result. The plane
-currently accepts text-shaped bodies even when the declared content type is
-`bytes`, so non-UTF-8 input is rejected rather than corrupted. `queues update`
-is a direct PATCH for delivery delay; `queues stats` is a direct read API.
+Control-plane queue management follows the wrangler resource shape:
+`queues list`, `queues create`, `queues delete`, and `queues update` cover the
+wrangler queue-management surface. `create` accepts
+`--delivery-delay-seconds`; wrangler's `--delivery-delay-secs` spelling is an
+alias, and the aliases are mutually exclusive. Delivery delay is an integer
+0-86400 seconds. Create is plane-idempotent for an existing same-team name.
+`update` is a direct PATCH and requires one delivery-delay option. Queue ids
+are random per incarnation: after a completed purge, recreating the same name
+does not reuse the old physical queue id. Wrangler's `--jurisdiction` and
+`--message-retention-period-secs` create/update options are outside the
+OpenFlare plane schema (OpenFlare retention is fixed at four days) and fail as
+unknown options rather than being silently dropped. Wrangler's Worker-consumer
+`queues consumer add|remove <queue> <script>` management commands are likewise
+not plane-native CLI operations here: OpenFlare deploy treats the declared
+consumer set in worker configuration as authoritative. Wrangler's `queues info`
+and `queues consumer http list` inspection commands likewise have no separate
+plane read API; use `queues list` for catalog fields and `queues stats` for the
+live snapshot. Wrangler HTTP-consumer `--batch-size` and
+`--visibility-timeout-secs` are per-pull settings in this plane rather than
+stored consumer configuration, and `--retry-delay-secs` is represented by the
+delay on each retry acknowledgement; those create-time flags therefore fail as
+unknown options instead of being silently dropped. Wrangler's consumer-list,
+pause/resume-delivery, purge, and subscription-management commands also have no
+corresponding OpenFlare plane operation and are deliberately absent rather than
+emulated. The `consumer http` commands below are the pull-consumer surface.
+
+Wrangler does not expose CLI commands for publishing to or pulling from a
+queue, so `queues send`, `queues pull`, and `queues ack` are deliberately
+plane-native machine operations rather than hidden wrangler emulation.
+`queues stats` is also plane-native and is a direct read of the cell-reported
+snapshot (`backlog`, `visible`, `inFlight`, `delayed`, `deadLetterDepth`,
+`oldestMessageAgeMs`, producer/consumer counts, and `delivered: null`). It is
+not a synchronous scan of the queue database.
+
+`queues send` publishes one UTF-8 message through an async `QUEUE_SEND` cell
+op and prints the terminal `{ "sent": 1 }` result. Input comes from the inline
+body, `--file <path>`, `--file -`, or stdin when neither is present. POSIX
+`--` makes a hyphen-leading inline body explicit. The cell's end-to-end
+single-message limit is decimal 128000 bytes; because the op-channel contract
+is UTF-8 text, non-UTF-8 input and bodies over 128000 bytes are rejected
+before submission rather than corrupted. `--content-type` is `text`, `json`,
+or `bytes`; `json` is syntax-checked locally. The internal `v8` content type
+is not accepted because it is not JSON-serializable through this plane API.
+`--delay-secs` is 0-86400. `QUEUE_SEND` execution is idempotent when the same
+plane op is redelivered because message ids are deterministic within that op,
+but a fresh CLI submission is a new op id. Therefore the CLI does **not**
+blindly retry send submission after an ambiguous transport failure: retrying
+could duplicate a user-level message. The error says that the outcome is
+unknown and names the transport failure instead of implying either success or
+safe retry.
+
+`queues consumer http add` configures the plane-native HTTP pull consumer.
+`--max-retries` is 0-100 and defaults to 3; wrangler's `--message-retries`
+spelling is an exact alias and the two are mutually exclusive.
+`--dead-letter-queue` names a queue in the same team and cell and may name a
+queue that does not exist yet (the plane creates its catalog row while
+configuring the consumer). The plane rejects a source queue as its own dead-letter queue and rejects enabling HTTP
+pull while an active Worker consumer consumes the same queue. Removal uses
+`queues consumer http remove`; retry/DLQ options are not meaningful for
+removal and are rejected before network I/O. Consumer configuration is a
+desired-state async `QUEUE_HTTP_CONFIG` op. Replaying the identical desired
+state is safe, so bounded transport retry is permitted for that submission.
+
+`queues pull` requires HTTP pull to be enabled. `--batch-size` is 1-100 and
+defaults to 5; `--visibility-timeout-ms` is 1-43200000 (12 hours) and defaults
+to 30000. Pull is a mutation even though it returns messages: successful
+`QUEUE_PULL` leases the returned messages for the visibility timeout. If the
+caller crashes after a successful pull and before acknowledgement, those
+messages become visible again only after the lease expires. A transport
+failure after submission is ambiguous because the plane may already have
+leased messages, so pull submission is not blindly retried client-side.
+
+`queues ack` requires `--file <json|->`. The JSON object may contain `acks`
+and `retries` arrays; missing arrays are normalized to empty arrays, unknown
+top-level and receipt fields are rejected, each array has at most 100 entries,
+and each receipt carries a string `lease_id` of 1-512 UTF-16 code units.
+Retry receipts may include integer `delay_seconds` 0-86400. Lease receipts are
+settlement guards: a receipt can settle only the delivery it currently owns.
+After expiry the same receipt may still settle if no successor has claimed the
+message, but once a successor receives a new lease the old receipt matches zero
+rows rather than deleting or delaying that later delivery. Settlement is
+therefore count-based rather than all-or-nothing success; inspect the terminal
+`{ "ackCount": n, "retryCount": n }` result when exact settlement matters.
+
+All queue arguments are strict: unknown, duplicated, valueless,
+action-irrelevant, and extra positional arguments fail before plane context or
+network I/O; `--` ends option parsing. Async queue ops use bounded `--wait-ms`
+polling (default 10000, maximum 30000). PENDING/timeout is never reported as
+success, FAILED preserves the cell error, and typed plane errors are distinct
+from transport ambiguity. Scoped API-key behavior follows the
+post-openflare-control#216 plane contract: queue list/stats reads need
+`queues:read`; all four async queue op kinds (`QUEUE_SEND`, `QUEUE_PULL`,
+`QUEUE_ACK`, and `QUEUE_HTTP_CONFIG`) need `queues:write` because each mutates
+or leases state. Polling uses the originating op's `queues:write` scope, not
+`cells:read`. Resolving a queue name requires the catalog read as well as the
+operation scope.
+
 Control-plane `d1 delete` and `queues delete` use the same purge lifecycle as
 K2: referenced resources return 409; unreferenced resources submit an async
 kind-scoped vrt-sql `DROP` op, wait a bounded time for completion, reject new
