@@ -1494,7 +1494,7 @@ new_classes=["KvCounter"]
   assert.equal(createdNs.title, 'cache')
   assert.equal(JSON.parse(await run(['kv', 'namespace', 'list', '--profile', 'e2e'])).namespaces.length, 1)
   assert.equal(
-    JSON.parse(await run(['kv', 'key', 'put', 'alpha', 'value-one', '--namespace', 'cache', '--profile', 'e2e', '--expiration-ttl', '60', '--metadata', '{"purpose":"e2e"}'])).stored,
+    JSON.parse(await run(['kv', 'key', 'put', 'alpha', 'value-one', '--namespace', 'cache', '--profile', 'e2e', '--ttl', '60', '--metadata', '{"purpose":"e2e"}'])).stored,
     true
   )
   const got = JSON.parse(await run(['kv', 'key', 'get', 'alpha', '--namespace', 'cache', '--profile', 'e2e']))
@@ -1528,12 +1528,12 @@ new_classes=["KvCounter"]
   assert.match(await runErr(['kv', 'key', 'put', 'alpha', 'x', 'extra', '--namespace', 'cache', '--profile', 'e2e']), /usage: of kv key list\|get\|put\|delete/)
   assert.equal(kvOps.size, opsBeforeValidation)
   const bulkPutInput = JSON.stringify([
-    { key: 'bulk-a', value: 'value-a', expirationTtl: 60, metadata: { batch: 'one' } },
+    { key: 'bulk-a', value: 'value-a', expiration_ttl: 60, base64: false, metadata: { batch: 'one' } },
     { key: 'bulk-b', value: 'value-b' },
   ])
   assert.equal(JSON.parse(await run(['kv', 'bulk', 'put', '--namespace', 'cache', '--profile', 'e2e'], bulkPutInput)).stored, 2)
   assert.equal(JSON.parse(await run(['kv', 'key', 'get', 'bulk-a', '--namespace', 'cache', '--profile', 'e2e'])).value, 'value-a')
-  assert.equal(JSON.parse(await run(['kv', 'bulk', 'delete', '--namespace', 'cache', '--profile', 'e2e'], '["bulk-a",{"key":"bulk-b"}]')).deleted, 2)
+  assert.equal(JSON.parse(await run(['kv', 'bulk', 'delete', '--namespace', 'cache', '--profile', 'e2e'], '["bulk-a",{"name":"bulk-b"}]')).deleted, 2)
   const bulkPutOp = [...kvOps.values()].find((x) => x.kind === 'KV_BULK_PUT')
   assert.equal(bulkPutOp.payload.entries[0].expirationTtl, 60)
   assert.deepEqual(bulkPutOp.payload.entries[0].metadata, { batch: 'one' })
@@ -1548,6 +1548,53 @@ new_classes=["KvCounter"]
   assert.match(await runErr(['kv', 'bulk', 'delete', '--namespace', 'cache', '--profile', 'e2e'], '[{"key":"x","extra":true}]'), /may only contain key/)
   assert.match(await runErr(['kv', 'bulk', 'put', '--namespace', 'cache', '--profile', 'e2e'], JSON.stringify([{ key: 'oversize', value: 'x'.repeat(1024 * 1024) }])), /plane JSON body limit/)
   assert.equal(kvOps.size, bulkOpsBeforeValidation)
+
+  // Wrangler-compatible spellings and machine output: --ttl is an alias for
+  // the plane's expirationTtl, bulk input accepts expiration_ttl/name, and
+  // --json is an explicit opt-in to the same stable JSON stdout shape.
+  assert.equal(JSON.parse(await run(['kv', 'namespace', 'list', '--profile', 'e2e', '--json'])).namespaces.length, 1)
+  assert.equal(
+    JSON.parse(await run(['kv', 'key', 'put', '--namespace', 'cache', '--profile', 'e2e', '--', '--dash-key', 'dash-value'])).stored,
+    true,
+  )
+  assert.equal(JSON.parse(await run(['kv', 'key', 'get', '--namespace', 'cache', '--profile', 'e2e', '--json', '--', '--dash-key'])).value, 'dash-value')
+
+  // Malformed and irrelevant options fail before any op is submitted. The
+  // legacy generic parser used to ignore every one of these silently.
+  const opsBeforeArgValidation = kvOps.size
+  assert.match(await runErr(['kv', 'key', 'get', 'alpha', '--namespace', 'cache', '--namespaec-id', 'x', '--profile', 'e2e']), /unknown kv option/)
+  assert.match(await runErr(['kv', 'key', 'get', 'alpha', '--namespace', 'cache', '--expiration', '9999999999', '--profile', 'e2e']), /--expiration is not valid/)
+  assert.match(await runErr(['kv', 'key', 'get', 'alpha', '--namespace', 'cache', '--namespace', 'cache', '--profile', 'e2e']), /duplicate --namespace/)
+  assert.match(await runErr(['kv', 'key', 'get', 'alpha', '--namespace', '--profile', 'e2e']), /--namespace requires a value/)
+  assert.match(await runErr(['kv', 'key', 'get', 'alpha', '--namespace-id', 'cache', '--profile', 'e2e']), /26-character lowercase id/)
+  assert.match(await runErr(['kv', 'namespace', 'create', 'cache', 'extra', '--profile', 'e2e']), /usage: of kv namespace/)
+  assert.match(await runErr(['kv', 'namespace', 'list', 'extra', '--profile', 'e2e']), /usage: of kv namespace/)
+  assert.equal(kvOps.size, opsBeforeArgValidation)
+
+  // Scoped API keys: catalog reads use kv:read and catalog writes use
+  // kv:write. Data operations are asynchronous POSTed ops, so today's plane
+  // also requires kv:write even for KV_GET/KV_LIST; waiting on the unified op
+  // endpoint requires cells:read. The errors name those scopes honestly, and
+  // a post-submit polling failure can mean the write already happened.
+  const kvDataKey = `ofk_${'d'.repeat(48)}`
+  apiKeys.set(kvDataKey, ['kv:read', 'kv:write'])
+  await run(['login', '--url', `http://127.0.0.1:${port}`, '--profile', 'kvdata', '--cell', 'local', '--team', 'e2e'], `${kvDataKey}
+`)
+  assert.equal(JSON.parse(await run(['kv', 'namespace', 'list', '--profile', 'kvdata'])).namespaces.length, 1)
+  const missingCellsRead = await runErr(['kv', 'key', 'put', 'scoped-write', 'v', '--namespace', 'cache', '--profile', 'kvdata'])
+  assert.match(missingCellsRead, /cells:read/)
+  apiKeys.set(kvDataKey, ['kv:read', 'kv:write', 'cells:read'])
+  assert.equal(JSON.parse(await run(['kv', 'key', 'put', 'scoped-write', 'v', '--namespace', 'cache', '--profile', 'kvdata'])).stored, true)
+  assert.equal(JSON.parse(await run(['kv', 'key', 'get', 'scoped-write', '--namespace', 'cache', '--profile', 'kvdata'])).value, 'v')
+
+  const kvReadKey = `ofk_${'e'.repeat(48)}`
+  apiKeys.set(kvReadKey, ['kv:read', 'cells:read'])
+  await run(['login', '--url', `http://127.0.0.1:${port}`, '--profile', 'kvread', '--cell', 'local', '--team', 'e2e'], `${kvReadKey}
+`)
+  assert.equal(JSON.parse(await run(['kv', 'namespace', 'list', '--profile', 'kvread'])).namespaces.length, 1)
+  assert.match(await runErr(['kv', 'key', 'get', 'scoped-write', '--namespace', 'cache', '--profile', 'kvread']), /kv:write/)
+  assert.match(await runErr(['kv', 'namespace', 'create', 'read-only-denied', '--profile', 'kvread']), /kv:write/)
+
   assert.equal(JSON.parse(await run(['kv', 'namespace', 'delete', 'cache', '--profile', 'e2e'])).deleted, true)
 
   const createdBucket = JSON.parse(await run(['r2', 'bucket', 'create', 'e2e-bucket', '--profile', 'e2e'])).bucket

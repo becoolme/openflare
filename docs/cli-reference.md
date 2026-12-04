@@ -34,7 +34,7 @@ of kv namespace list|create|delete [args] [--profile <name>]
 of kv key list (--namespace-id <id> | --namespace <title|id>) [--prefix <p>] [--cursor <c>] [--limit <n>] [--wait-ms <n>]
 of kv key get|delete <key> (--namespace-id <id> | --namespace <title|id>) [--wait-ms <n>]
 of kv key put <key> [value] (--namespace-id <id> | --namespace <title|id>) [--path <f|->]
-                             [--expiration <unix-s>] [--expiration-ttl <s>] [--metadata <json>]
+                             [--expiration <unix-s>] [--expiration-ttl|--ttl <s>] [--metadata <json>]
                              [--wait-ms <n>] [--profile <name>]
 of kv bulk put|delete [json-file|-] (--namespace-id <id> | --namespace <title|id>) [--wait-ms <n>]
 of r2 bucket list|create|delete [args] [--profile <name>]
@@ -226,26 +226,68 @@ Control-plane KV key operations are synchronous CLI views over asynchronous
 plane cell ops. `put` accepts an inline value, `--path <file>`, `--path -`, or
 stdin when neither is present; stdin and file input are preserved exactly and
 must be UTF-8. Control-plane ops are limited to 1 MiB values even though the
-runtime binding path supports larger values. Output is the terminal op result
-as JSON. A `get` result includes the plane's UTF-8 `value` view and the
-lossless `valueBase64` field. `--namespace` resolves a unique title or id and
-fails closed on ambiguity; `--namespace-id` uses the server-minted id directly.
-The CLI waits up to `--wait-ms` (default 10000, maximum 30000). A timeout means
-the op outcome is unknown and a write may still complete later; it is never
-reported as success. `expirationTtl` must be at least 60 seconds and is
-mutually exclusive with absolute `expiration`.
+runtime binding path supports larger values, and the current plane admin API
+caps each serialized JSON op request at 1 MiB. Output is the terminal op result
+as JSON on every KV command. `--json` is accepted as an explicit machine-output
+opt-in for wrangler-style scripts; because `of` control-plane output is already
+machine-first JSON, it is deliberately a no-op rather than a mode switch.
+`get` includes the plane's UTF-8 `value` view and the lossless `valueBase64`
+field, so binary values written out-of-band are never corrupted in JSON output.
+`--namespace` resolves a unique title or id and fails closed on ambiguity;
+`--namespace-id` uses the server-minted 26-character lowercase id directly.
+The CLI waits up to `--wait-ms` (default 10000, maximum 30000). A timeout or a
+post-submit polling failure means the op outcome is unknown and a write may
+still complete later; it is never reported as success. `expirationTtl` (or the
+wrangler alias `--ttl`) must be at least 60 seconds and is mutually exclusive
+with absolute `expiration`.
+
+KV arguments are strict: unknown, duplicated, valueless, or action-irrelevant
+options are errors instead of being silently ignored. `--` ends option parsing
+so keys and values beginning with hyphens can be written or read. Wrangler's
+`--binding`, preview/local, and worker-config update flags are deliberately not
+supported: these commands operate on the selected remote control-plane
+cell/team context, not on a local wrangler project binding. OpenFlare likewise
+uses direct title/id resolution rather than Cloudflare account binding lookup.
+Destructive namespace/key deletes do not prompt; `of` is non-interactive and
+machine-first, so there is no `--force`/`--skip-confirmation` mode.
+
+Namespace catalog output keeps the plane's stable snake_case rows inside
+`{"namespaces": [...]}` rather than Cloudflare's `{id,title}` array. Creating
+an already-existing `(team, cell, title)` namespace is idempotent and returns
+the existing row; Cloudflare rejects duplicates. This is deliberate because
+Git-backed deploys and automation retry resource creation safely. Namespace
+rename/update/get and bulk-get are not currently exposed because the plane has
+no corresponding mutation/op; do not emulate rename by delete/create (that
+would destroy data). Wrangler's binary `base64` bulk input is rejected
+honestly: the plane KV op API currently accepts UTF-8 text values, not
+arbitrary binary payloads.
 
 Control-plane KV bulk operations read a JSON array from a file or stdin. Bulk
 put accepts 1-1000 objects with string `key`/`value` plus optional expiration
-and metadata fields; each value is at most 1 MiB and aggregate decoded values
-are at most 8 MiB at the cell op-channel boundary. The current plane admin API
-also caps each serialized JSON op request at 1 MiB, so the practical bulk size
-is lower until that ingress budget is raised. Bulk delete accepts 1-1000 key
-strings or key-only objects.
+and metadata fields. Both the plane-native `expirationTtl` and wrangler's
+`expiration_ttl` spellings are accepted, but not together; `base64:false` is
+accepted and ignored, while `base64:true` is unsupported. Each value is at
+most 1 MiB and aggregate decoded values are at most 8 MiB at the cell
+op-channel boundary. Bulk delete accepts 1-1000 key strings or one-field
+objects using either wrangler's `name` or the plane-native `key`.
 Duplicate keys are rejected before submission. Successful results are
 `{ "stored": n }` and `{ "deleted": n }`. Batches are validated as a whole
 before writes start, but they are not atomic once backend writes begin; a late
-backend failure or timeout can leave a partial batch.
+backend failure or timeout can leave a partial batch. Inputs above 1000 entries
+are rejected rather than split across independent ops because partial success
+would be ambiguous.
+
+Scoped API-key behavior mirrors the current plane contract. Namespace list
+needs `kv:read`; namespace create/delete needs `kv:write`. Every KV data
+operation is submitted with POST to the namespace ops endpoint, so even
+`KV_GET` and `KV_LIST` currently need `kv:write` (the plane's method-based
+scope classifier is not op-kind-aware). Waiting for the asynchronous op then
+uses `GET /api/v1/cells/{cell}/ops/{id}`, which currently classifies as
+`cells:read`. Thus a practical KV data credential needs `kv:read`,
+`kv:write`, and `cells:read`; failures return the plane 403 naming the exact
+missing scope. This is a documented control-plane contract quirk, not something
+the CLI hides. Resource-scoped, op-kind-aware authorization is a control-plane
+follow-up.
 
 Control-plane R2 object operations use the same bounded cell-op waiting model.
 `put` accepts a small inline text body, `--file <path>`, `--file -`, or stdin
