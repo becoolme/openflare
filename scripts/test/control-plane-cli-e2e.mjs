@@ -4,7 +4,7 @@
 // parsing, JSON unwrapping, and secret redaction without needing Docker.
 import http from 'node:http'
 import { spawn } from 'node:child_process'
-import { existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { chmodSync, existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import assert from 'node:assert/strict'
@@ -1036,6 +1036,9 @@ try {
   mkdirSync(join(tmp, 'w'))
   writeFileSync(join(tmp, 'w', 'main.js'), 'export default { async fetch() { return new Response("ok") } }\n')
   writeFileSync(join(tmp, 'w', 'vrt.toml'), 'name="e2e"\nmainModule="main.js"\ncompatibilityDate="2024-09-25"\n\n[secrets]\nAPI_KEY="API_REF"\n')
+  mkdirSync(join(tmp, 'defaultw'))
+  writeFileSync(join(tmp, 'defaultw', 'main.js'), 'export default { async fetch() { return new Response("ok") } }\n')
+  writeFileSync(join(tmp, 'defaultw', 'vrt.toml'), 'name="default-worker"\nmainModule="main.js"\ncompatibilityDate="2024-09-25"\n')
   writeFileSync(join(tmp, 'secrets'), 'API_REF=super-secret-value\nDIRECT=other-secret\n')
   writeFileSync(join(tmp, 'kv-file.txt'), 'file-value\n')
   writeFileSync(join(tmp, 'r2-binary.bin'), Buffer.from([0, 1, 2, 255]))
@@ -1204,10 +1207,30 @@ new_classes=["KvCounter"]
   assert.equal(statSync(configPath).mode & 0o777, 0o600)
   assert.equal(JSON.parse(readFileSync(configPath, 'utf8')).profiles.e2e.token, token)
 
+  // ── deploy target resolution (milestone 2) ─────────────────────────
+  // With no target flags at all, deploy uses the current profile (e2e)
+  // rather than falling back to a guessed local or standalone target.
+  const defaultDeploy = JSON.parse(await run(['deploy', join(tmp, 'defaultw')]))
+  assert.equal(defaultDeploy.cellId, 'local')
+  assert.equal(defaultDeploy.teamId, 'e2e')
+  assert.equal(defaultDeploy.worker, 'default-worker')
+
+  // With no profile store, the same invocation fails before any network
+  // I/O and points at login plus the fully explicit escape hatch.
+  const emptyCfg = join(tmp, 'empty-cfg')
+  const requestsBeforeNoProfile = requests.length
+  const noProfile = await runErr(['deploy', join(tmp, 'defaultw')], '', undefined, { OF_CONFIG_HOME: emptyCfg, OF_PROFILE: '' })
+  assert.match(noProfile, /run `of login` first/)
+  assert.match(noProfile, /--site/)
+  assert.match(noProfile, /--token-file/)
+  assert.match(noProfile, /--cell/)
+  assert.match(noProfile, /--team/)
+  assert.equal(requests.length, requestsBeforeNoProfile)
+
   // ── login/profile credential surface (milestone 1) ──────────────────
   // `--site` is the target-site alias of `--url`; the master token gets
   // full identity introspection back in the login output.
-  const aliasedLogin = JSON.parse(await run(['login', '--site', `http://127.0.0.1:${port}`, '--profile', 'aliased', '--cell', 'local', '--team', 'e2e'], `${token}\n`))
+  const aliasedLogin = JSON.parse(await run(['login', '--site', `http://127.0.0.1:${port}`, '--profile', 'aliased', '--cell', 'local', '--team', 'alias-team'], `${token}\n`))
   assert.equal(aliasedLogin.identity, 'admin')
   assert.equal(aliasedLogin.credentialShape, 'opaque')
   assert.match(await runErr(['login', '--site', `http://127.0.0.1:${port}`, '--url', 'http://127.0.0.1:1', '--profile', 'x'], `${token}\n`), /disagree/)
@@ -1224,6 +1247,28 @@ new_classes=["KvCounter"]
   // config's current profile (whoami reports the profile it used).
   assert.equal(JSON.parse(await run(['whoami'], '', undefined, { OF_PROFILE: 'aliased' })).profile, 'aliased')
   assert.equal(JSON.parse(await run(['whoami', '--profile', 'e2e'], '', undefined, { OF_PROFILE: 'aliased' })).profile, 'e2e')
+
+  // Deploy uses the same profile precedence. The aliased profile points
+  // at a different team, so the winning profile is visible in the result.
+  const envProfileDeploy = JSON.parse(await run(['deploy', '--name', 'profile-env-worker', join(tmp, 'defaultw')], '', undefined, { OF_PROFILE: 'aliased' }))
+  assert.equal(envProfileDeploy.teamId, 'alias-team')
+  const flagProfileDeploy = JSON.parse(await run(['deploy', '--profile', 'e2e', '--name', 'profile-flag-worker', join(tmp, 'defaultw')], '', undefined, { OF_PROFILE: 'aliased' }))
+  assert.equal(flagProfileDeploy.teamId, 'e2e')
+
+  // Explicit context flags win over the selected profile's login-time
+  // defaults without editing the stored profile.
+  const teamOverrideDeploy = JSON.parse(await run(['deploy', '--profile', 'e2e', '--team', 'override-team', '--name', 'team-override-worker', join(tmp, 'defaultw')]))
+  assert.equal(teamOverrideDeploy.cellId, 'local')
+  assert.equal(teamOverrideDeploy.teamId, 'override-team')
+
+  // `--url` keeps its documented standalone-management meaning. A plane
+  // profile flag in the same invocation is rejected rather than ignored.
+  const requestsBeforeMixedMode = requests.length
+  assert.match(
+    await runErr(['deploy', '--url', 'http://127.0.0.1:9090', '--profile', 'e2e', join(tmp, 'defaultw')]),
+    /standalone management endpoint/,
+  )
+  assert.equal(requests.length, requestsBeforeMixedMode)
 
   // A wildcard scoped API key logs in normally: the identity endpoint is
   // not key surface (denied introspection) but discovery is `*`-covered.
@@ -1255,6 +1300,20 @@ new_classes=["KvCounter"]
   assert.equal(narrowWho.credential.kind, 'api-key')
   assert.equal(narrowWho.cells, null)
 
+  // Scoped-key deploy is honest about the exact authorization failure:
+  // workers:write alone cannot read the existing-worker state deploy
+  // needs. The error names the missing scope and the remediation instead
+  // of surfacing a bare 403. Widening the same key makes deploy succeed.
+  const missingScope = await runErr(['deploy', '--profile', 'narrowkey', '--name', 'scoped-worker', join(tmp, 'defaultw')])
+  assert.match(missingScope, /missing permission/)
+  assert.match(missingScope, /workers:read/)
+  assert.equal(workers.has('e2e:scoped-worker'), false)
+  apiKeys.set(narrowKey, ['workers:read', 'workers:write'])
+  const scopedDeploy = JSON.parse(await run(['deploy', '--profile', 'narrowkey', '--name', 'scoped-worker', join(tmp, 'defaultw')]))
+  assert.equal(scopedDeploy.worker, 'scoped-worker')
+  assert.equal(scopedDeploy.teamId, 'e2e')
+  assert.equal(workers.get('e2e:scoped-worker').versions.length, 1)
+
   // A forged ofk-shaped token never reaches discovery and is never
   // written: the probe's 401 fails the login before any config write.
   const forgedKey = `ofk_${'f'.repeat(48)}`
@@ -1267,6 +1326,46 @@ new_classes=["KvCounter"]
   const revokedWho = await spawnOf(['whoami', '--profile', 'narrowkey'])
   assert.notEqual(revokedWho.status, 0)
   assert.equal(JSON.parse(revokedWho.stdout).credential.valid, false)
+
+  // Deploy gets the same honest rejection with a login remediation, and
+  // the stored credential is never echoed back. A per-invocation plane
+  // token file then overrides that revoked profile credential.
+  const revokedDeploy = await runErr(['deploy', '--profile', 'narrowkey', '--name', 'revoked-worker', join(tmp, 'defaultw')])
+  assert.match(revokedDeploy, /rejected this credential/)
+  assert.match(revokedDeploy, /of login/)
+  assert(!revokedDeploy.includes(narrowKey))
+  const overrideKey = `ofk_${'c'.repeat(48)}`
+  apiKeys.set(overrideKey, ['workers:read', 'workers:write'])
+  const overrideKeyPath = join(tmp, 'plane-key.override')
+  writeFileSync(overrideKeyPath, `${overrideKey}\n`)
+  chmodSync(overrideKeyPath, 0o600)
+  const tokenOverrideDeploy = JSON.parse(await run(['deploy', '--profile', 'narrowkey', '--token-file', overrideKeyPath, '--name', 'token-override-worker', join(tmp, 'defaultw')]))
+  assert.equal(tokenOverrideDeploy.worker, 'token-override-worker')
+  assert.equal(tokenOverrideDeploy.teamId, 'e2e')
+
+  // All four target fields explicit need no profile store at all. This is
+  // the CI escape hatch; absent fields still fail closed as tested above.
+  const explicitDeploy = JSON.parse(await run(
+    ['deploy', '--site', `http://127.0.0.1:${port}`, '--token-file', overrideKeyPath, '--cell', 'local', '--team', 'explicit-team', '--name', 'explicit-worker', join(tmp, 'defaultw')],
+    '',
+    undefined,
+    { OF_CONFIG_HOME: emptyCfg, OF_PROFILE: '' },
+  ))
+  assert.equal(explicitDeploy.cellId, 'local')
+  assert.equal(explicitDeploy.teamId, 'explicit-team')
+  assert.equal(explicitDeploy.worker, 'explicit-worker')
+
+  // An unreachable profile target is a transport error with a checkable
+  // site/network remediation, not a credential or validation failure.
+  const cfgWithUnreachable = JSON.parse(readFileSync(configPath, 'utf8'))
+  cfgWithUnreachable.profiles.unreachable = {
+    ...cfgWithUnreachable.profiles.e2e,
+    url: 'http://127.0.0.1:1',
+  }
+  writeFileSync(configPath, JSON.stringify(cfgWithUnreachable))
+  const unreachable = await runErr(['deploy', '--profile', 'unreachable', '--name', 'unreachable-worker', join(tmp, 'defaultw')])
+  assert.match(unreachable, /could not reach the plane/)
+  assert.match(unreachable, /target site and network/)
 
   // `of profiles` lists what is stored; `of logout` removes exactly one
   // profile and re-login state for the rest is untouched.
@@ -2206,6 +2305,11 @@ deleted_classes=["OldDO"]
   assert.match(await runErr(['logs', '--profile', 'e2e', '--worker', 'e2e', '--follow']), /do not support --follow/)
   assert.equal(requests.length, beforeFollow)
   assert(!requests.some((x) => x.includes('super-secret-value')))
+  const allCliOutput = cliOutput.join('')
+  for (const credential of [token, badToken, starKey, narrowKey, forgedKey, overrideKey]) {
+    assert(!allCliOutput.includes(credential), 'CLI output must not echo a credential')
+  }
+  assert(!allCliOutput.includes('super-secret-value'), 'CLI output must not echo secret values')
   console.log(`control-plane CLI contract e2e ok (${requests.length} requests)`)
 } finally {
   server.close()

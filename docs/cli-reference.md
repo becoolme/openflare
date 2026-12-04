@@ -17,6 +17,8 @@ of serve --root <dir> [--supervise] [--vrt-host-bin <p>] [--vrt-provider-bin <p>
 of deploy --root <dir> <worker_dir>
 of deploy --preview --root <dir> <worker_dir>
 of deploy [--config-sandbox node|worker] --root <dir> <worker_dir>
+of deploy --url <http://host:port> --token-file <p> <worker_dir>   (standalone management endpoint)
+of deploy [--profile <name>] [--site <plane-api>] [--token-file <p>] [--cell <id>] [--team <id>] <worker_dir>   (control plane)
 of check [--env <name>] [--var K:V]… [--tag <t>] [--config-sandbox node|worker] <worker_dir>
 of promote --root <dir> [--worker <name|workerId>] <version_id>
 of rollback --root <dir> <worker> <version_id>
@@ -156,6 +158,63 @@ Once logged in, every control-plane command — `of deploy`, `of secret`,
 One-off overrides still win: `of deploy --root <dir>` stays standalone
 and `of deploy --url <mgmt> --token-file <p>` keeps its standalone
 remote meaning.
+
+## Control-plane deploy target resolution
+
+`of deploy` chooses its mode before it reads any profile credential:
+
+1. `--root <dir>` is the standalone local/management-socket deploy.
+2. `--url <mgmt> --token-file <p>` is the older standalone remote
+   management endpoint. For compatibility, deploy's `--url` is **not** a
+   control-plane URL override and is mutually exclusive with the plane
+   target flags below.
+3. Otherwise the deploy is a control-plane deploy.
+
+For a control-plane deploy, the profile is selected as usual:
+`--profile <name>` beats `OF_PROFILE`, which beats the current profile
+written by the most recent login. The individual target fields then use
+this order:
+
+| Field | Explicit override | Profile default |
+| --- | --- | --- |
+| Plane API origin | `--site <url>` | `url` |
+| Bearer credential | `--token-file <path>` (mode `0600`) | `token` |
+| Cell | `--cell <id>` | `cellId` |
+| Team | `--team <id>` | `teamId` |
+
+Explicit flags win field-by-field; login-time `cellId`/`teamId` are only
+defaults. There is no positional cell/team argument for deploy. A fully
+explicit CI invocation may omit the profile store entirely:
+
+```sh
+of deploy --site https://plane.example.com --token-file /run/secrets/of-plane-key \
+  --cell prod --team checkout ./worker
+```
+
+If neither the selected profile nor explicit flags provide a complete
+target, deploy exits before network I/O. The error names the missing
+flags and says to run `of login` first (or select an existing profile);
+it never guesses a local plane or silently falls back to standalone
+mode. A named profile that does not exist is likewise fatal, even when
+other explicit fields are present, because ignoring an explicit selection
+could deploy to the wrong target.
+
+Deploy authentication and authorization errors are distinct:
+
+- HTTP 401 means the plane rejected the credential (wrong, revoked, or
+  expired). Re-run `of login` or mint a fresh scoped API key.
+- HTTP 403 means the credential was authenticated but lacks a required
+  scope. The plane's message names the scope. A minimal worker deploy
+  needs `workers:read` and `workers:write`; resource bindings also need
+  the matching resource read scopes, and asset uploads need `assets`
+  write access.
+- A transport failure reports the configured target site and asks you to
+  check the site/network before retrying.
+
+Credential values are never printed in these errors. Plane token files
+use the plane token format (32-256 printable ASCII characters); the
+64-hex token rule applies only to the standalone `--url` management
+endpoint.
 
 Control-plane `status --worker` returns the plane worker detail document, including worker metadata, active version, versions, vars keys/values, secret keys, and hostnames. Secret values are never included.
 

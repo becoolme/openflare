@@ -39,7 +39,8 @@ USAGE:
            [--facade-dist <dir>]
   of deploy --root <dir> [--env <name>] [--secrets-file <f|->] [--var K:V]… [--name <n>] [--tag <t>] [--preview] [--config-sandbox node|worker] [--dry-run] <worker_dir>
   of deploy --url <http://host:port> --token-file <p> [same options] <worker_dir>
-  of deploy [--profile <name>] [same options] <worker_dir>   (control-plane profile)
+  of deploy [--profile <name>] [--site <plane-api>] [--token-file <p>]
+           [--cell <id>] [--team <id>] [same options] <worker_dir>   (control plane)
   of login [--site|--url <http://127.0.0.1:8787|https://plane>] [--profile <name>]
            [--token-file <p>] [--cell <id>] [--team <id>]      (token file, stdin, or paste)
   of login --browser --console-url <https://console> [--url <plane api>] [...]
@@ -658,7 +659,9 @@ fn unknown_command(cmd: &str) -> String {
         .filter(|(d, c)| *d <= 2.max(c.len() / 4) && *d < c.len())
         .min();
     match near {
-        Some((_, c)) => format!("unknown command '{cmd}' — did you mean `of {c}`?\n    run `of --help` to list commands"),
+        Some((_, c)) => format!(
+            "unknown command '{cmd}' — did you mean `of {c}`?\n    run `of --help` to list commands"
+        ),
         None => format!("unknown command '{cmd}'\n    run `of --help` to list commands"),
     }
 }
@@ -1153,10 +1156,10 @@ fn cmd_init(args: &[String]) -> Result<(), String> {
             }
             match (m, detected) {
                 ("stub", WorkerdKind::Real) => {
-                    return Err("--mode stub but workerd is not vrt-stub-workerd".into())
+                    return Err("--mode stub but workerd is not vrt-stub-workerd".into());
                 }
                 ("capnp", WorkerdKind::Stub) => {
-                    return Err("--mode capnp but workerd IS vrt-stub-workerd".into())
+                    return Err("--mode capnp but workerd IS vrt-stub-workerd".into());
                 }
                 _ => m.to_string(),
             }
@@ -1862,15 +1865,83 @@ fn selected_plane_profile(
     Ok((name, profile.clone()))
 }
 
-fn read_plane_token(args: &[String]) -> Result<String, String> {
-    use std::os::unix::fs::PermissionsExt;
-    let raw = if let Some(path) = arg(args, "--token-file") {
-        let meta = std::fs::metadata(path).map_err(|e| format!("stat token file: {e}"))?;
-        let mode = meta.permissions().mode() & 0o777;
-        if mode != 0o600 {
-            return Err(format!("token file must be mode 0600 (got {mode:03o})"));
+/// Deploy has one additional dimension over ordinary plane commands: the
+/// credential itself may be overridden for this invocation through
+/// `--token-file`. Read it here (never log it) and merge it with the
+/// selected profile in the pure resolver.
+fn selected_deploy_plane_profile(
+    args: &[String],
+) -> Result<(Option<String>, vrt_local::plane::PlaneProfile), String> {
+    let cfg = load_plane_config()?;
+    let token = match arg(args, "--token-file") {
+        Some(path) => Some(read_plane_token_file(path)?),
+        None => None,
+    };
+    let overrides = vrt_local::plane::PlaneDeployOverrides {
+        site: arg(args, "--site").map(str::to_string),
+        token,
+        cell_id: arg(args, "--cell").map(str::to_string),
+        team_id: arg(args, "--team").map(str::to_string),
+    };
+    vrt_local::plane::resolve_deploy_profile(&cfg, arg(args, "--profile"), &overrides)
+}
+
+fn present_flags(args: &[String], names: &[&'static str]) -> Vec<&'static str> {
+    names
+        .iter()
+        .copied()
+        .filter(|name| arg(args, name).is_some())
+        .collect()
+}
+
+/// Mode selection is explicit and fail-closed. `--url` is kept as the
+/// legacy standalone management endpoint for compatibility; it is never
+/// reinterpreted as a control-plane URL just because a profile exists.
+/// Plane-only target flags therefore cannot be combined with `--url` or
+/// `--root` and then silently ignored.
+fn check_deploy_target_flag_mix(args: &[String]) -> Result<(), String> {
+    let plane_flags = present_flags(args, &["--profile", "--site", "--cell", "--team"]);
+    let has_token_file = arg(args, "--token-file").is_some();
+    if arg(args, "--root").is_some() {
+        let mut bad = plane_flags.clone();
+        if has_token_file {
+            bad.push("--token-file");
         }
-        std::fs::read_to_string(path).map_err(|e| format!("read token file: {e}"))?
+        if !bad.is_empty() {
+            return Err(format!(
+                "--root selects a standalone local deploy; control-plane target flag(s) {} do not apply",
+                bad.join(", ")
+            ));
+        }
+    }
+    if arg(args, "--url").is_some() && !plane_flags.is_empty() {
+        return Err(format!(
+            "--url selects the standalone management endpoint; control-plane target flag(s) {} do not apply (use --site without --url for a plane target override)",
+            plane_flags.join(", ")
+        ));
+    }
+    Ok(())
+}
+
+fn read_plane_token_file(path: &str) -> Result<String, String> {
+    use std::os::unix::fs::PermissionsExt;
+    let meta = std::fs::metadata(path).map_err(|e| format!("stat token file: {e}"))?;
+    let mode = meta.permissions().mode() & 0o777;
+    if mode != 0o600 {
+        return Err(format!("token file must be mode 0600 (got {mode:03o})"));
+    }
+    let raw = std::fs::read_to_string(path).map_err(|e| format!("read token file: {e}"))?;
+    let token = raw.trim().to_string();
+    if token.is_empty() {
+        return Err("token file is empty".into());
+    }
+    vrt_local::plane::validate_token(&token)?;
+    Ok(token)
+}
+
+fn read_plane_token(args: &[String]) -> Result<String, String> {
+    let raw = if let Some(path) = arg(args, "--token-file") {
+        return read_plane_token_file(path);
     } else if std::io::IsTerminal::is_terminal(&std::io::stdin()) {
         prompt_hidden_line(
             "Paste a plane API key or admin token (input hidden; or use `of login --browser`): ",
@@ -2308,7 +2379,7 @@ fn cmd_profiles(args: &[String]) -> Result<(), String> {
 /// Planes without the endpoint fall back to the cells listing as the
 /// validity witness. A rejected credential exits non-zero.
 async fn cmd_whoami(args: &[String]) -> Result<(), String> {
-    use vrt_local::plane::{credential_shape, probe_identity, IdentityOutcome};
+    use vrt_local::plane::{IdentityOutcome, credential_shape, probe_identity};
     let (name, profile) = selected_plane_profile(args)?;
     let client = vrt_local::plane::PlaneClient::new(&profile)?;
     let probe = probe_identity(&client)
@@ -2709,7 +2780,9 @@ async fn wait_plane_op(
         "PENDING" => Err(format!(
             "{label} {kind} op {op_id} is still PENDING after {wait_ms}ms; the cell may be offline or lack the storage backend (the operation may still complete later)"
         )),
-        other => Err(format!("{label} {kind} op {op_id} returned unknown status {other}")),
+        other => Err(format!(
+            "{label} {kind} op {op_id} returned unknown status {other}"
+        )),
     }
 }
 
@@ -4994,7 +5067,7 @@ async fn cmd_queues(args: &[String]) -> Result<(), String> {
             return Err(
                 "usage: of queues list|create|delete [--wait-ms <n>]|update|send|stats [args]"
                     .into(),
-            )
+            );
         }
     }
     Ok(())
@@ -5027,12 +5100,49 @@ fn fresh_version_id() -> Result<String, String> {
     ))
 }
 
+/// Add operator-actionable context to plane transport/auth failures without
+/// hiding local validation errors. The plane client never includes the
+/// bearer token in these strings, and this wrapper must preserve that.
+fn deploy_plane_error(profile: &vrt_local::plane::PlaneProfile, err: &str) -> String {
+    if err.contains("plane request failed:") {
+        return format!(
+            "control-plane deploy could not reach the plane at {}: {err}; check the target site and network, then retry (deploy steps are idempotent)",
+            profile.url
+        );
+    }
+    if err.contains("plane API HTTP 401") {
+        return format!(
+            "control-plane deploy failed: {INVALID_CREDENTIAL_HINT}; run `of login` again with a valid credential. Details: {err}"
+        );
+    }
+    if err.contains("plane API HTTP 403") {
+        return format!(
+            "control-plane deploy failed: the selected credential is missing permission for a deploy step; use a key with the scope named by the plane (a minimal worker deploy needs workers:read and workers:write) or run `of login` with a broader credential. Details: {err}"
+        );
+    }
+    err.to_string()
+}
+
+async fn cmd_deploy_plane(
+    args: &[String],
+    dir: &str,
+    preview: bool,
+    overrides: &vrt_local::worker_pkg::DeployOverrides,
+    secrets: &std::collections::BTreeMap<String, String>,
+    dry_run: bool,
+    profile: &vrt_local::plane::PlaneProfile,
+) -> Result<(), String> {
+    cmd_deploy_plane_inner(args, dir, preview, overrides, secrets, dry_run, profile)
+        .await
+        .map_err(|e| deploy_plane_error(profile, &e))
+}
+
 /// Minimal control-plane deploy path. The client still performs the wrangler
 /// normalization/bundling pipeline (`gather_dir...`), then uploads runnable
 /// JavaScript module sources for the plane's canonical server-side bundle.
 /// Features that need resource-id translation or asset upload are rejected
 /// explicitly rather than silently dropped.
-async fn cmd_deploy_plane(
+async fn cmd_deploy_plane_inner(
     _args: &[String],
     dir: &str,
     preview: bool,
@@ -5080,11 +5190,11 @@ async fn cmd_deploy_plane(
     let cell = profile
         .cell_id
         .as_deref()
-        .ok_or("selected profile has no cellId; run `of login` again")?;
+        .ok_or("control-plane deploy has no cell; pass --cell <id> or run `of login` again")?;
     let team = profile
         .team_id
         .as_deref()
-        .ok_or("selected profile has no teamId; run `of login` again")?;
+        .ok_or("control-plane deploy has no team; pass --team <id> or run `of login` again")?;
     vrt_local::plane::valid_plane_id("cell id", cell)?;
     vrt_local::plane::valid_plane_id("team id", team)?;
 
@@ -5312,14 +5422,16 @@ async fn cmd_deploy_plane(
         body["quotas"] = quotas;
     }
     if !durable_objects.classes.is_empty() {
-        body["durableObjectClasses"] = serde_json::json!(durable_objects
-            .classes
-            .iter()
-            .map(|class| serde_json::json!({
-                "className": class.class_name,
-                "enableSql": class.enable_sql,
-            }))
-            .collect::<Vec<_>>());
+        body["durableObjectClasses"] = serde_json::json!(
+            durable_objects
+                .classes
+                .iter()
+                .map(|class| serde_json::json!({
+                    "className": class.class_name,
+                    "enableSql": class.enable_sql,
+                }))
+                .collect::<Vec<_>>()
+        );
     }
     if let Some(assets) = &assets_config {
         if let Some(routing) = assets.routing {
@@ -5679,6 +5791,7 @@ async fn cmd_deploy(args: &[String]) -> Result<(), String> {
     if arg(args, "--url").is_some() && arg(args, "--root").is_some() {
         return Err("--url and --root are mutually exclusive".into());
     }
+    check_deploy_target_flag_mix(args)?;
 
     if let Some(url) = arg(args, "--url") {
         // ---- remote mode: pack client-side, upload, server verifies
@@ -5743,9 +5856,11 @@ async fn cmd_deploy(args: &[String]) -> Result<(), String> {
         return Ok(());
     }
 
-    // ---- control-plane profile mode: `of deploy` without --root/--url
+    // ---- control-plane profile mode: `of deploy` without --root/--url.
+    // Explicit per-invocation target fields win over the active profile;
+    // the resolver errors instead of guessing when neither is complete.
     if arg(args, "--root").is_none() {
-        let (_, profile) = selected_plane_profile(args)?;
+        let (_, profile) = selected_deploy_plane_profile(args)?;
         return cmd_deploy_plane(args, &dir, preview, &overrides, &secrets, dry_run, &profile)
             .await;
     }
@@ -6548,6 +6663,78 @@ mod tests {
         let kv = command_usage("kv").unwrap();
         assert!(kv.contains("--wait-ms"), "trailing (…) note kept");
         assert!(command_usage("nope").is_none());
+    }
+
+    fn argv(parts: &[&str]) -> Vec<String> {
+        parts.iter().map(|part| part.to_string()).collect()
+    }
+
+    #[test]
+    fn deploy_target_mode_mixing_is_an_explicit_error() {
+        let err = check_deploy_target_flag_mix(&argv(&["--root", "root", "--profile", "prod"]))
+            .unwrap_err();
+        assert!(err.contains("--root"), "{err}");
+        assert!(err.contains("--profile"), "{err}");
+
+        let err = check_deploy_target_flag_mix(&argv(&[
+            "--url",
+            "http://127.0.0.1:9090",
+            "--team",
+            "ci",
+        ]))
+        .unwrap_err();
+        assert!(err.contains("standalone management"), "{err}");
+        assert!(err.contains("--team"), "{err}");
+
+        assert!(
+            check_deploy_target_flag_mix(&argv(&[
+                "--url",
+                "http://127.0.0.1:9090",
+                "--token-file",
+                "mgmt-token",
+            ]))
+            .is_ok()
+        );
+        assert!(
+            check_deploy_target_flag_mix(&argv(&[
+                "--profile",
+                "prod",
+                "--site",
+                "http://127.0.0.1:8787",
+                "--token-file",
+                "plane-token",
+                "--cell",
+                "local",
+                "--team",
+                "ci",
+            ]))
+            .is_ok()
+        );
+    }
+
+    #[test]
+    fn deploy_plane_error_classes_auth_scope_and_transport_without_tokens() {
+        let profile = vrt_local::plane::PlaneProfile {
+            url: "http://127.0.0.1:8787".into(),
+            token: "credential-that-must-not-leak-0123456789abcdef".into(),
+            cell_id: Some("local".into()),
+            team_id: Some("ci".into()),
+        };
+        let auth = deploy_plane_error(&profile, "plane API HTTP 401 [E2E]: bad token");
+        assert!(auth.contains("of login"), "{auth}");
+        assert!(auth.contains("rejected"), "{auth}");
+        let scope = deploy_plane_error(
+            &profile,
+            "plane API HTTP 403 [E2E]: API key lacks the required scope 'workers:read'",
+        );
+        assert!(scope.contains("workers:read"), "{scope}");
+        assert!(scope.contains("workers:write"), "{scope}");
+        let transport = deploy_plane_error(&profile, "plane request failed: connection refused");
+        assert!(transport.contains("could not reach"), "{transport}");
+        assert!(transport.contains("127.0.0.1:8787"), "{transport}");
+        for rendered in [auth, scope, transport] {
+            assert!(!rendered.contains(&profile.token), "{rendered}");
+        }
     }
 
     #[test]
