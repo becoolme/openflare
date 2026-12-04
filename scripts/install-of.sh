@@ -72,8 +72,8 @@ base=${OF_RELEASE_BASE:-https://github.com/$repo/releases/download/$tag}
 curl -fsSL --retry 3 "$base/$asset" -o "$tmp/$asset" || fail "download failed: $base/$asset"
 curl -fsSL --retry 3 "$base/$asset.sha256" -o "$tmp/$asset.sha256" || fail "checksum download failed: $base/$asset.sha256"
 
-expected=$(awk 'NF { print $1; exit }' "$tmp/$asset.sha256")
-printf '%s' "$expected" | grep -Eq '^[0-9a-fA-F]{64}$' || fail "checksum file does not contain a sha256"
+expected=$(awk 'NF { print tolower($1); exit }' "$tmp/$asset.sha256")
+printf '%s' "$expected" | grep -Eq '^[0-9a-f]{64}$' || fail "checksum file does not contain a sha256"
 if command -v sha256sum >/dev/null 2>&1; then
   actual=$(sha256sum "$tmp/$asset" | awk '{print $1}')
 elif command -v shasum >/dev/null 2>&1; then

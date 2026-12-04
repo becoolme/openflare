@@ -58,6 +58,24 @@ test('install-of verifies checksum and installs executable', async () => {
   }
 })
 
+test('install-of accepts uppercase sha256 hex', async () => {
+  const tmp = mkdtempSync(join(tmpdir(), 'of-install-test-'))
+  const assetPath = '/releases/download/of-v0.0.0-test/of-linux-x64'
+  const { server, base } = await serve({
+    [assetPath]: assetBytes,
+    [`${assetPath}.sha256`]: `${goodSha.toUpperCase()}  of-linux-x64\n`,
+  })
+  try {
+    const result = await execFileP('sh', ['scripts/install-of.sh'], { env: envFor(tmp, base) })
+    assert.match(result.stdout, /installed of-v0\.0\.0-test/)
+    const version = await execFileP(join(tmp, 'prefix', 'of'), ['--version'])
+    assert.equal(version.stdout.trim(), 'of-test-release')
+  } finally {
+    server.close()
+    rmSync(tmp, { recursive: true, force: true })
+  }
+})
+
 test('install-of copy failure leaves an existing installation unchanged', async () => {
   const tmp = mkdtempSync(join(tmpdir(), 'of-install-test-'))
   const assetPath = '/releases/download/of-v0.0.0-test/of-linux-x64'
