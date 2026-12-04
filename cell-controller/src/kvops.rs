@@ -73,8 +73,10 @@ fn failed(op: &CellOp, error: &str) -> CellOpAck {
 }
 
 fn provider_failed(op: &CellOp, e: ProviderError) -> CellOpAck {
-    // Codes are the fixed `KV_*` wire vocabulary — never internals.
-    failed(op, e.code())
+    // Stable `KV_*` code prefix; `op_error_text` appends upstream
+    // detail only for variants that carry it (today: none of the KV
+    // family) — the rendered string is the bare code either way.
+    failed(op, &e.op_error_text())
 }
 
 /// Build a DONE ack; the serialized result must fit the ack budget or

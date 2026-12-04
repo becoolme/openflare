@@ -60,7 +60,7 @@ impl MountedR2 {
         if !is_mount(name) {
             return Ok(self.default.clone());
         }
-        let unavailable = || ProviderError::R2ProviderUnavailable;
+        let unavailable = || ProviderError::R2ProviderUnavailable(None);
         let url = self.url.as_ref().ok_or_else(unavailable)?;
         let path = std::env::var("VRT_R2_MOUNTS_TOKEN_FILE")
             .unwrap_or_else(|_| "/run/vrt/secrets/cell-token".into());

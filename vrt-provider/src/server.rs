@@ -1091,6 +1091,16 @@ fn r2_err(err: ProviderError) -> Response<Body> {
     if let Some(reason) = err.forbidden_reason() {
         tracing::warn!(reason, "r2 binding request denied");
     }
+    // Upstream detail is operator diagnostics — it rides the cell log
+    // (and cell-op error fields), never the binding-facing wire body:
+    // the response below stays the bare upstream-contract shape.
+    if let Some(detail) = err.upstream_detail() {
+        tracing::warn!(
+            code = err.code(),
+            detail = %detail,
+            "r2 object backend failure"
+        );
+    }
     error_response(
         err.code(),
         err.status(),
@@ -1193,7 +1203,7 @@ async fn r2_head(
             response
         }
         Ok(Err(err)) => r2_err(err),
-        Err(_) => r2_err(ProviderError::R2ProviderUnavailable),
+        Err(_) => r2_err(ProviderError::R2ProviderUnavailable(None)),
     }
 }
 
@@ -1263,7 +1273,7 @@ async fn r2_get(
             }
         }
         Ok(Err(err)) => r2_err(err),
-        Err(_) => r2_err(ProviderError::R2ProviderUnavailable),
+        Err(_) => r2_err(ProviderError::R2ProviderUnavailable(None)),
     }
 }
 
@@ -1341,7 +1351,7 @@ async fn r2_put(
             response
         }
         Ok(Err(err)) => r2_err(err),
-        Err(_) => r2_err(ProviderError::R2ResultUnknown),
+        Err(_) => r2_err(ProviderError::R2ResultUnknown(None)),
     }
 }
 
@@ -1378,7 +1388,7 @@ async fn r2_delete(
             response
         }
         Ok(Err(err)) => r2_err(err),
-        Err(_) => r2_err(ProviderError::R2ResultUnknown),
+        Err(_) => r2_err(ProviderError::R2ResultUnknown(None)),
     }
 }
 
@@ -1446,7 +1456,7 @@ async fn r2_list(
     {
         Ok(Ok(page)) => page,
         Ok(Err(err)) => return r2_err(err),
-        Err(_) => return r2_err(ProviderError::R2ProviderUnavailable),
+        Err(_) => return r2_err(ProviderError::R2ProviderUnavailable(None)),
     };
     let truncated = page.next_after.is_some();
     let (objects, delimited_prefixes) = if input.limit == 0 {
@@ -2762,7 +2772,7 @@ async fn r2_create_multipart(
         }
         Err(_) => {
             mp_metric(&svc.tenant_id, "create", false);
-            return r2_err(ProviderError::R2ProviderUnavailable);
+            return r2_err(ProviderError::R2ProviderUnavailable(None));
         }
     };
     let bucket = match r2_bucket(&ctx) {
@@ -2870,7 +2880,7 @@ async fn r2_upload_part(
         Ok(Err(err)) => fail(err),
         // The part may have committed (S3 UploadPart is idempotent per
         // partNumber) — honest unknown, not a fake unavailable.
-        Err(_) => fail(ProviderError::R2ResultUnknown),
+        Err(_) => fail(ProviderError::R2ResultUnknown(None)),
     }
 }
 
@@ -2939,7 +2949,7 @@ async fn r2_complete_multipart(
         // the honest unknown, same as `r2_put`'s timeout mapping.
         Err(_) => {
             mp_metric(&svc.tenant_id, "complete", false);
-            r2_err(ProviderError::R2ResultUnknown)
+            r2_err(ProviderError::R2ResultUnknown(None))
         }
         Ok(Err(err)) => {
             mp_metric(&svc.tenant_id, "complete", false);
@@ -2998,7 +3008,7 @@ async fn r2_abort_multipart(
         // `R2_MULTIPART_INVALID` and report a false failure.
         Err(_) => {
             mp_metric(&svc.tenant_id, "abort", false);
-            r2_err(ProviderError::R2ResultUnknown)
+            r2_err(ProviderError::R2ResultUnknown(None))
         }
     }
 }

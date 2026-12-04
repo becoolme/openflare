@@ -534,7 +534,7 @@ fn concat_parts(
         .write(true)
         .create_new(true)
         .open(tmp_out)
-        .map_err(|_| ProviderError::R2ProviderUnavailable)?;
+        .map_err(|_| ProviderError::R2ProviderUnavailable(None))?;
     let mut md5s = Vec::with_capacity(parts.len());
     let mut sizes = Vec::with_capacity(parts.len());
     let mut hasher = ObjHasher::new();
@@ -547,7 +547,7 @@ fn concat_parts(
                 if e.kind() == std::io::ErrorKind::NotFound {
                     ProviderError::R2MultipartInvalid
                 } else {
-                    ProviderError::R2ProviderUnavailable
+                    ProviderError::R2ProviderUnavailable(None)
                 }
             })?;
             let mut part_md5 = md5::Context::new();
@@ -555,13 +555,13 @@ fn concat_parts(
             loop {
                 let n = file
                     .read(&mut buf)
-                    .map_err(|_| ProviderError::R2ProviderUnavailable)?;
+                    .map_err(|_| ProviderError::R2ProviderUnavailable(None))?;
                 if n == 0 {
                     break;
                 }
                 let chunk = &buf[..n];
                 tmp.write_all(chunk)
-                    .map_err(|_| ProviderError::R2ProviderUnavailable)?;
+                    .map_err(|_| ProviderError::R2ProviderUnavailable(None))?;
                 part_md5.consume(chunk);
                 hasher.update(chunk);
                 part_size += n as u64;
@@ -578,7 +578,7 @@ fn concat_parts(
             sizes.push(part_size);
         }
         tmp.sync_all()
-            .map_err(|_| ProviderError::R2ProviderUnavailable)?;
+            .map_err(|_| ProviderError::R2ProviderUnavailable(None))?;
         Ok((md5s, sizes, hasher.finish()))
     })();
     if result.is_err() {
@@ -597,7 +597,7 @@ impl R2Provider for FsR2Provider {
     ) -> Result<Option<R2ObjectMetadata>, ProviderError> {
         let path = object_path(&bucket_dir(&self.inner.root, ctx), key);
         Ok(read_object(&path, false)
-            .map_err(|_| ProviderError::R2ProviderUnavailable)?
+            .map_err(|_| ProviderError::R2ProviderUnavailable(None))?
             .map(|(m, _)| m))
     }
 
@@ -618,7 +618,7 @@ impl R2Provider for FsR2Provider {
         // Read metadata first; body only when needed (after onlyIf
         // passes and a body is actually requested).
         let Some((meta, _)) =
-            read_object(&path, false).map_err(|_| ProviderError::R2ProviderUnavailable)?
+            read_object(&path, false).map_err(|_| ProviderError::R2ProviderUnavailable(None))?
         else {
             return Ok(R2GetResult::Missing);
         };
@@ -630,14 +630,14 @@ impl R2Provider for FsR2Provider {
         if range.is_none() {
             // Whole-body read.
             let Some((meta, body)) =
-                read_object(&path, true).map_err(|_| ProviderError::R2ProviderUnavailable)?
+                read_object(&path, true).map_err(|_| ProviderError::R2ProviderUnavailable(None))?
             else {
                 return Ok(R2GetResult::Missing);
             };
             return Ok(R2GetResult::Body(meta, body.unwrap_or_default()));
         }
         let Some((_m, body)) =
-            read_object(&path, true).map_err(|_| ProviderError::R2ProviderUnavailable)?
+            read_object(&path, true).map_err(|_| ProviderError::R2ProviderUnavailable(None))?
         else {
             return Ok(R2GetResult::Missing);
         };
@@ -670,10 +670,10 @@ impl R2Provider for FsR2Provider {
             return Err(ProviderError::R2ObjectTooLarge);
         }
         let dir = bucket_dir(&self.inner.root, ctx);
-        vrt_securefs::ensure_secure_dir(&dir).map_err(|_| ProviderError::R2ProviderUnavailable)?;
+        vrt_securefs::ensure_secure_dir(&dir).map_err(|_| ProviderError::R2ProviderUnavailable(None))?;
         let path = object_path(&dir, key);
         let current = read_object(&path, false)
-            .map_err(|_| ProviderError::R2ProviderUnavailable)?
+            .map_err(|_| ProviderError::R2ProviderUnavailable(None))?
             .map(|(m, _)| m);
         let condition_ok = match (&options.only_if, &current) {
             (Some(condition), Some(meta)) => condition.matches_object(&meta.etag, meta.uploaded),
@@ -705,7 +705,7 @@ impl R2Provider for FsR2Provider {
             storage_class: options.storage_class.as_str().to_string(),
             ssec_key_md5: None,
         };
-        write_object(&path, &metadata, body).map_err(|_| ProviderError::R2ProviderUnavailable)?;
+        write_object(&path, &metadata, body).map_err(|_| ProviderError::R2ProviderUnavailable(None))?;
         Ok(Some(metadata))
     }
 
@@ -715,7 +715,7 @@ impl R2Provider for FsR2Provider {
             match std::fs::remove_file(object_path(&dir, key)) {
                 Ok(()) => {}
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                Err(_) => return Err(ProviderError::R2ProviderUnavailable),
+                Err(_) => return Err(ProviderError::R2ProviderUnavailable(None)),
             }
         }
         Ok(())
@@ -746,7 +746,7 @@ impl R2Provider for FsR2Provider {
                     continue;
                 }
                 if let Some((meta, _)) = read_object(&e.path(), false)
-                    .map_err(|_| ProviderError::R2ProviderUnavailable)?
+                    .map_err(|_| ProviderError::R2ProviderUnavailable(None))?
                 {
                     metas.push(meta);
                 }
@@ -827,7 +827,7 @@ impl R2Provider for FsR2Provider {
             inner.create_multipart_block(&tdir, &bdir, &key, &options)
         })
         .await
-        .map_err(|_| ProviderError::R2ProviderUnavailable)?
+        .map_err(|_| ProviderError::R2ProviderUnavailable(None))?
     }
 
     async fn upload_part(
@@ -859,7 +859,7 @@ impl R2Provider for FsR2Provider {
             inner.upload_part_block(&tdir, &bdir, &key, &upload_id, part_number, &body)
         })
         .await
-        .map_err(|_| ProviderError::R2ProviderUnavailable)?
+        .map_err(|_| ProviderError::R2ProviderUnavailable(None))?
     }
 
     async fn complete_multipart(
@@ -882,7 +882,7 @@ impl R2Provider for FsR2Provider {
             inner.complete_multipart_block(&bdir, &key, &upload_id, &parts)
         })
         .await
-        .map_err(|_| ProviderError::R2ProviderUnavailable)?
+        .map_err(|_| ProviderError::R2ProviderUnavailable(None))?
     }
 
     async fn abort_multipart(
@@ -900,7 +900,7 @@ impl R2Provider for FsR2Provider {
         let upload_id = upload_id.to_string();
         tokio::task::spawn_blocking(move || inner.abort_multipart_block(&bdir, &key, &upload_id))
             .await
-            .map_err(|_| ProviderError::R2ProviderUnavailable)?
+            .map_err(|_| ProviderError::R2ProviderUnavailable(None))?
     }
 }
 
@@ -919,16 +919,16 @@ impl FsR2Inner {
         // past the ceiling.
         let tlock = self.tenant_lock(tdir);
         let _tguard = tlock.lock().unwrap_or_else(|e| e.into_inner());
-        vrt_securefs::ensure_secure_dir(bdir).map_err(|_| ProviderError::R2ProviderUnavailable)?;
+        vrt_securefs::ensure_secure_dir(bdir).map_err(|_| ProviderError::R2ProviderUnavailable(None))?;
         let staging = staging_dir(bdir);
         vrt_securefs::ensure_secure_dir(&staging)
-            .map_err(|_| ProviderError::R2ProviderUnavailable)?;
+            .map_err(|_| ProviderError::R2ProviderUnavailable(None))?;
         // Cross-bucket count under the tenant lock; expired entries
         // are reaped inline.
         let now = now_ms();
         let mut active = 0usize;
         let Ok(buckets) = std::fs::read_dir(tdir) else {
-            return Err(ProviderError::R2ProviderUnavailable);
+            return Err(ProviderError::R2ProviderUnavailable(None));
         };
         for bucket in buckets.flatten() {
             let Ok(entries) = std::fs::read_dir(staging_dir(&bucket.path())) else {
@@ -974,7 +974,7 @@ impl FsR2Inner {
         let upload_id = uuid::Uuid::now_v7().hyphenated().to_string();
         let dir = upload_dir(bdir, &upload_id);
         std::fs::create_dir_all(dir.join("parts"))
-            .map_err(|_| ProviderError::R2ProviderUnavailable)?;
+            .map_err(|_| ProviderError::R2ProviderUnavailable(None))?;
         write_meta(
             &dir,
             &FsUploadMeta {
@@ -986,7 +986,7 @@ impl FsR2Inner {
                 total_bytes: 0,
             },
         )
-        .map_err(|_| ProviderError::R2ProviderUnavailable)?;
+        .map_err(|_| ProviderError::R2ProviderUnavailable(None))?;
         Ok(MultipartCreateResult {
             upload_id,
             expires_at_ms: expires_ms,
@@ -1010,7 +1010,7 @@ impl FsR2Inner {
         let dir = upload_dir(bdir, upload_id);
         let lock = self.upload_lock(bdir, upload_id);
         let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(mut meta) = read_meta(&dir).map_err(|_| ProviderError::R2ProviderUnavailable)?
+        let Some(mut meta) = read_meta(&dir).map_err(|_| ProviderError::R2ProviderUnavailable(None))?
         else {
             return Err(ProviderError::R2MultipartInvalid);
         };
@@ -1034,12 +1034,12 @@ impl FsR2Inner {
         // tmp write + fsync + rename via atomic_write; re-uploading a
         // partNumber replaces the previous part file.
         vrt_securefs::atomic_write(&part_path, body, 0o600)
-            .map_err(|_| ProviderError::R2ProviderUnavailable)?;
+            .map_err(|_| ProviderError::R2ProviderUnavailable(None))?;
         // meta.total_bytes is kept as a gauge hint only — the ledger
         // above is always disk-derived, so this write-back also
         // self-heals any drift left by an earlier partial failure.
         meta.total_bytes = total;
-        write_meta(&dir, &meta).map_err(|_| ProviderError::R2ProviderUnavailable)?;
+        write_meta(&dir, &meta).map_err(|_| ProviderError::R2ProviderUnavailable(None))?;
         Ok(R2UploadedPart {
             part_number,
             etag: part_md5_hex(body),
@@ -1056,7 +1056,7 @@ impl FsR2Inner {
         let dir = upload_dir(bdir, upload_id);
         let lock = self.upload_lock(bdir, upload_id);
         let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(meta) = read_meta(&dir).map_err(|_| ProviderError::R2ProviderUnavailable)? else {
+        let Some(meta) = read_meta(&dir).map_err(|_| ProviderError::R2ProviderUnavailable(None))? else {
             // W5-r4 retry idempotency: staging gone means a previous
             // complete already committed atomically (or an abort/GC
             // ran) — the committed object decides. Its stored etag
@@ -1071,7 +1071,7 @@ impl FsR2Inner {
                     .collect::<Vec<_>>(),
             )?;
             let committed = read_object(&object_path(bdir, key), false)
-                .map_err(|_| ProviderError::R2ProviderUnavailable)?;
+                .map_err(|_| ProviderError::R2ProviderUnavailable(None))?;
             return match committed {
                 Some((m, _)) if etag_matches(&m.etag, &expected) => {
                     Ok(Some(m.completed_multipart()))
@@ -1111,7 +1111,7 @@ impl FsR2Inner {
         // Header + streamed body into a tmp object then atomic rename —
         // the final file appears whole or not at all.
         write_object_streaming(&object_path(bdir, key), &metadata, &tmp_body)
-            .map_err(|_| ProviderError::R2ProviderUnavailable)?;
+            .map_err(|_| ProviderError::R2ProviderUnavailable(None))?;
         let _ = std::fs::remove_file(&tmp_body);
         let _ = std::fs::remove_dir_all(&dir);
         self.drop_upload_lock(bdir, upload_id);
@@ -1127,13 +1127,13 @@ impl FsR2Inner {
         let dir = upload_dir(bdir, upload_id);
         let lock = self.upload_lock(bdir, upload_id);
         let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(meta) = read_meta(&dir).map_err(|_| ProviderError::R2ProviderUnavailable)? else {
+        let Some(meta) = read_meta(&dir).map_err(|_| ProviderError::R2ProviderUnavailable(None))? else {
             return Err(ProviderError::R2MultipartInvalid);
         };
         if meta.key != key {
             return Err(ProviderError::R2MultipartInvalid);
         }
-        std::fs::remove_dir_all(&dir).map_err(|_| ProviderError::R2ProviderUnavailable)?;
+        std::fs::remove_dir_all(&dir).map_err(|_| ProviderError::R2ProviderUnavailable(None))?;
         self.drop_upload_lock(bdir, upload_id);
         Ok(())
     }
