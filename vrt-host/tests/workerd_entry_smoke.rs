@@ -178,6 +178,8 @@ fn spawn_extra(bin: &Path, cfg: &Path, dir: &Path, extra: &[&str]) -> WorkerProc
     for a in extra {
         cmd.arg(a);
     }
+    std::fs::create_dir_all(dir.join("sock")).unwrap();
+    cmd.current_dir(dir);
     let child = cmd
         .stdout(Stdio::from(log))
         .stderr(Stdio::from(err))
@@ -954,6 +956,7 @@ fn render_and_write(
         params: &params,
     };
     let out = render_tenant_config(&input).unwrap();
+    std::fs::create_dir_all(dir.join("sock")).unwrap();
 
     // The render contract surfaces binding-backend's address for
     // `--external-addr`; the smoke replaces the external service with

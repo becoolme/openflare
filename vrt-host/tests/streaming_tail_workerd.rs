@@ -173,6 +173,7 @@ fn emit_config(
         params: &params,
     };
     let out = render_tenant_config(&input).unwrap();
+    std::fs::create_dir_all(dir.join("sock")).unwrap();
     assert!(
         out.text
             .contains(r#"streamingTails = [(name = "worker-w-cons-1")]"#),
@@ -283,11 +284,13 @@ fn real_workerd_streaming_tail_delivers_to_tail_stream() {
             let cfg = emit_config(&dir, &tenant, &bundles, port, consumer_port);
             let log = std::fs::File::create(&log_path).unwrap();
             let err = log.try_clone().unwrap();
+            std::fs::create_dir_all(dir.join("sock")).unwrap();
             let child = Command::new(&bin)
                 .arg("serve")
                 .arg("--external-addr=binding-backend=127.0.0.1:1")
                 .arg(&cfg)
                 .arg("--experimental")
+                .current_dir(&dir)
                 .stdout(Stdio::from(log))
                 .stderr(Stdio::from(err))
                 .spawn()

@@ -228,6 +228,12 @@ fn emit_config(
         params: &params,
     };
     let out = render_tenant_config(&input).unwrap();
+    std::fs::create_dir_all(dir.join("sock")).unwrap();
+    // The unconditional manual-cron facade adds a unix socket under the
+    // configured socket dir even for otherwise cronless workers. Test
+    // harnesses replace ingress sockets with TCP but must still provide
+    // the relative unix socket parent workerd binds.
+    std::fs::create_dir_all(dir.join("sock")).unwrap();
     if cache_addr.is_empty() {
         assert!(!out.text.contains("cacheApiOutbound"), "{}", out.text);
     } else {
@@ -268,10 +274,17 @@ fn emit_config(
             }
         }
     }
-    let text = out.text.replace(
-        &format!("unix:sock/{worker_id}.sock"),
-        &format!("127.0.0.1:{port}"),
-    );
+    let cron_port = free_ports(1)[0];
+    let text = out
+        .text
+        .replace(
+            &format!("unix:sock/{worker_id}-cron.sock"),
+            &format!("127.0.0.1:{cron_port}"),
+        )
+        .replace(
+            &format!("unix:sock/{worker_id}.sock"),
+            &format!("127.0.0.1:{port}"),
+        );
     let path = dir.join("cfg.capnp");
     std::fs::write(&path, text).unwrap();
     path
