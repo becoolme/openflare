@@ -10,19 +10,24 @@
 //! clean `ReadyForQuery` boundary when the client goes away — that is
 //! the precondition for returning a connection to the pool.
 
+use std::io;
+use std::pin::Pin;
+use std::sync::Arc;
+use std::task::{Context, Poll};
 use std::time::Duration;
 
 use base64::Engine;
 use hmac::{Hmac, Mac};
 use sha2::{Digest, Sha256};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
+use tokio::io::{AsyncRead, AsyncWrite, AsyncReadExt, AsyncWriteExt, ReadHalf, WriteHalf};
 use tokio::net::TcpStream;
 
-use crate::pg::PgTcpCredential;
+use crate::pg::{PgTcpCredential, SslMode};
 
 /// Protocol 3.0 startup version word.
 pub const PROTO_V3: u32 = 196_608;
+/// PostgreSQL SSLRequest negotiation code.
+const SSL_REQUEST: u32 = 808_771_03;
 /// Per-message body cap — a hostile upstream cannot grow memory past it.
 pub const PG_MESSAGE_MAX: u32 = 16 * 1024 * 1024;
 /// Simple-query text cap for the pool's own statements
@@ -38,13 +43,68 @@ pub enum WireError {
     Auth,
     /// The peer sent a frame that cannot belong to this protocol state.
     Protocol,
+    /// TLS negotiation/handshake/verification failed, or the server
+    /// refused SSL under a mode that mandates it. Never falls back to
+    /// plaintext — a downgrade here is exactly what the modes exist
+    /// to prevent.
+    Tls,
+}
+
+/// Upstream byte channel: plaintext, or TLS-encrypted per the
+/// credential's `sslmode`. One enum so the relay and the pool hold a
+/// single concrete type regardless of the negotiated transport.
+pub enum UpstreamStream {
+    /// Plaintext TCP — `sslmode=disable`, or `prefer`/`allow` fallback.
+    Plain(TcpStream),
+    /// TLS over TCP — verification level per `sslmode`/`sslrootcert`.
+    Tls(tokio_rustls::client::TlsStream<TcpStream>),
+}
+
+impl AsyncRead for UpstreamStream {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        match &mut *self {
+            Self::Plain(s) => Pin::new(s).poll_read(cx, buf),
+            Self::Tls(s) => Pin::new(s).poll_read(cx, buf),
+        }
+    }
+}
+
+impl AsyncWrite for UpstreamStream {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        match &mut *self {
+            Self::Plain(s) => Pin::new(s).poll_write(cx, buf),
+            Self::Tls(s) => Pin::new(s).poll_write(cx, buf),
+        }
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        match &mut *self {
+            Self::Plain(s) => Pin::new(s).poll_flush(cx),
+            Self::Tls(s) => Pin::new(s).poll_flush(cx),
+        }
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        match &mut *self {
+            Self::Plain(s) => Pin::new(s).poll_shutdown(cx),
+            Self::Tls(s) => Pin::new(s).poll_shutdown(cx),
+        }
+    }
 }
 
 /// An authenticated upstream connection with a clean
 /// `ReadyForQuery` on both sides (the caller owns framing from here).
 pub struct PgConn {
-    pub rd: OwnedReadHalf,
-    pub wr: OwnedWriteHalf,
+    pub rd: ReadHalf<UpstreamStream>,
+    pub wr: WriteHalf<UpstreamStream>,
 }
 
 /// One backend message: tag byte plus body (length word stripped).
@@ -73,19 +133,374 @@ pub async fn connect(tcp: &PgTcpCredential, timeout: Duration) -> Result<PgConn,
 }
 
 async fn connect_inner(tcp: &PgTcpCredential) -> Result<PgConn, WireError> {
+    match tcp.sslmode.unwrap_or(SslMode::Prefer) {
+        SslMode::Disable => connect_plain(tcp).await,
+        SslMode::Allow => match connect_plain(tcp).await {
+            Ok(conn) => Ok(conn),
+            // libpq `allow`: a failed plaintext attempt falls back to
+            // SSL. The retry is encryption-only — libpq's rootcert
+            // upgrade applies to `require` alone.
+            Err(_) => connect_ssl(tcp, Verify::EncryptionOnly, true)
+                .await
+                .map_err(|f| f.error),
+        },
+        SslMode::Prefer => match connect_ssl(tcp, Verify::EncryptionOnly, false).await {
+            Ok(conn) => Ok(conn),
+            Err(f) if f.retry_plaintext => connect_plain(tcp).await,
+            Err(f) => Err(f.error),
+        },
+        SslMode::Require => {
+            // libpq backwards-compatibility rule: with a root CA file
+            // present, `require` verifies the chain like `verify-ca`.
+            // The upgrade only ever strictens verification — never a
+            // silent downgrade — and the pin is always an explicit
+            // input here, never an ambient file.
+            let verify = if tcp.sslrootcert.is_some() {
+                Verify::CaChain
+            } else {
+                Verify::EncryptionOnly
+            };
+            connect_ssl(tcp, verify, true).await.map_err(|f| f.error)
+        }
+        SslMode::VerifyCa => connect_ssl(tcp, Verify::CaChain, true)
+            .await
+            .map_err(|f| f.error),
+        SslMode::VerifyFull => connect_ssl(tcp, Verify::CaChainHostname, true)
+            .await
+            .map_err(|f| f.error),
+    }
+}
+
+/// Plaintext startup — no SSLRequest is ever sent (`sslmode=disable`,
+/// or the documented fallbacks of `prefer`/`allow`).
+async fn connect_plain(tcp: &PgTcpCredential) -> Result<PgConn, WireError> {
     let sock = TcpStream::connect((tcp.host.as_str(), tcp.port))
         .await
         .map_err(|_| WireError::Connect)?;
     let _ = sock.set_nodelay(true);
-    let (mut rd, mut wr) = sock.into_split();
+    finish_handshake(UpstreamStream::Plain(sock), tcp).await
+}
+
+/// Split the negotiated stream and run the startup + auth handshake.
+async fn finish_handshake(
+    stream: UpstreamStream,
+    tcp: &PgTcpCredential,
+) -> Result<PgConn, WireError> {
+    let (mut rd, mut wr) = tokio::io::split(stream);
     upstream_handshake(&mut rd, &mut wr, tcp).await?;
     Ok(PgConn { rd, wr })
+}
+
+/// How much verification the TLS handshake must perform.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Verify {
+    /// Encryption only — libpq `require`/`prefer`/`allow` without a
+    /// root CA pin. MITM-safe authentication is NOT claimed; the mode
+    /// documents exactly this.
+    EncryptionOnly,
+    /// Chain verification against the trusted roots — the certificate
+    /// name is NOT checked (libpq `verify-ca`).
+    CaChain,
+    /// Chain plus hostname verification against the origin host
+    /// (libpq `verify-full`).
+    CaChainHostname,
+}
+
+/// Failure of one SSL-negotiating dial. `retry_plaintext` is true only
+/// when the failure happened before the server gave an authoritative
+/// answer to the SSLRequest — the single case libpq `prefer` retries
+/// in plaintext. Once `S` is on the wire every failure is terminal:
+/// retrying plaintext there would be a silent downgrade under an
+/// active attacker, and even `prefer` does not permit it.
+struct NegFail {
+    error: WireError,
+    retry_plaintext: bool,
+}
+
+impl NegFail {
+    fn terminal(error: WireError) -> Self {
+        Self {
+            error,
+            retry_plaintext: false,
+        }
+    }
+}
+
+/// One SSL-negotiating dial: TCP connect, SSLRequest, then either a
+/// TLS handshake (`S`) or — when the mode allows it — plaintext on the
+/// same socket (`N`). `tls_required` decides what `N` means: the
+/// fallback of `prefer`, or a terminal failure for `require`/
+/// `verify-ca`/`verify-full` (and the SSL retry of `allow`).
+async fn connect_ssl(
+    tcp: &PgTcpCredential,
+    verify: Verify,
+    tls_required: bool,
+) -> Result<PgConn, NegFail> {
+    // A TCP dial failure is terminal for both postures — the plaintext
+    // retry of `prefer` cannot out-dial it either.
+    let mut sock = TcpStream::connect((tcp.host.as_str(), tcp.port))
+        .await
+        .map_err(|_| NegFail::terminal(WireError::Connect))?;
+    let _ = sock.set_nodelay(true);
+    let mut frame = Vec::with_capacity(8);
+    frame.extend_from_slice(&8u32.to_be_bytes());
+    frame.extend_from_slice(&SSL_REQUEST.to_be_bytes());
+    if sock.write_all(&frame).await.is_err() {
+        return Err(NegFail {
+            error: WireError::Connect,
+            retry_plaintext: true,
+        });
+    }
+    let mut answer = [0u8; 1];
+    if sock.read_exact(&mut answer).await.is_err() {
+        // No authoritative answer — the server may simply not know the
+        // SSLRequest packet (ancient) or a middlebox reset it. `prefer`
+        // retries plaintext; the required modes fail here.
+        return Err(NegFail {
+            error: WireError::Connect,
+            retry_plaintext: true,
+        });
+    }
+    match answer[0] {
+        b'S' => {
+            let tls = tls_wrap(sock, tcp, verify)
+                .await
+                .map_err(NegFail::terminal)?;
+            finish_handshake(UpstreamStream::Tls(tls), tcp)
+                .await
+                .map_err(NegFail::terminal)
+        }
+        b'N' => {
+            if tls_required {
+                // The server explicitly refuses SSL; the mode mandates
+                // it. Never fall back.
+                return Err(NegFail::terminal(WireError::Tls));
+            }
+            finish_handshake(UpstreamStream::Plain(sock), tcp)
+                .await
+                .map_err(NegFail::terminal)
+        }
+        _ => Err(NegFail::terminal(WireError::Protocol)),
+    }
+}
+
+/// TLS-wrap the socket after the server's `S` answer. Verification
+/// failures, an unparseable root pin and TLS handshake errors are all
+/// [`WireError::Tls`] — the typed signal that the origin's TLS posture
+/// does not match the configured `sslmode`.
+async fn tls_wrap(
+    sock: TcpStream,
+    tcp: &PgTcpCredential,
+    verify: Verify,
+) -> Result<tokio_rustls::client::TlsStream<TcpStream>, WireError> {
+    let connector = tls_connector(tcp, verify)?;
+    let name = server_name(&tcp.host)?;
+    connector
+        .connect(name, sock)
+        .await
+        .map_err(|_| WireError::Tls)
+}
+
+/// The TLS server name for SNI and `verify-full`: the origin host
+/// verbatim — an IP literal becomes an IP subject name, anything else
+/// must be a valid DNS name (fail closed otherwise).
+fn server_name(host: &str) -> Result<rustls::pki_types::ServerName<'static>, WireError> {
+    use rustls::pki_types::ServerName;
+    if let Ok(ip) = host.parse::<std::net::IpAddr>() {
+        return Ok(ServerName::IpAddress(ip.into()));
+    }
+    ServerName::try_from(host.to_string()).map_err(|_| WireError::Tls)
+}
+
+/// Trusted roots for chain-verifying modes: exactly the pinned CA
+/// certificate(s) when `sslrootcert` is present — never additive with
+/// platform roots, or pinning would be meaningless — else the Mozilla
+/// root set (same source as the provider's other TLS egress).
+fn root_store(tcp: &PgTcpCredential) -> Result<rustls::RootCertStore, WireError> {
+    use rustls::pki_types::pem::PemObject;
+    match &tcp.sslrootcert {
+        Some(pem) => {
+            let certs: Vec<rustls::pki_types::CertificateDer<'_>> =
+                rustls::pki_types::CertificateDer::pem_slice_iter(pem.as_bytes())
+                    .collect::<Result<_, _>>()
+                    .map_err(|_| WireError::Tls)?;
+            if certs.is_empty() {
+                return Err(WireError::Tls);
+            }
+            let mut store = rustls::RootCertStore::empty();
+            for cert in certs {
+                store.add(cert).map_err(|_| WireError::Tls)?;
+            }
+            Ok(store)
+        }
+        None => Ok(rustls::RootCertStore::from_iter(
+            webpki_roots::TLS_SERVER_ROOTS.iter().cloned(),
+        )),
+    }
+}
+
+/// Build the client TLS configuration for one upstream dial. The
+/// provider is pinned to aws-lc-rs explicitly so the certificate
+/// verifiers below always agree with the handshake's cryptography,
+/// regardless of what the rest of the dependency tree enables.
+fn tls_connector(tcp: &PgTcpCredential, verify: Verify) -> Result<tokio_rustls::TlsConnector, WireError> {
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    let builder = rustls::ClientConfig::builder_with_provider(Arc::clone(&provider))
+        .with_safe_default_protocol_versions()
+        .map_err(|_| WireError::Tls)?;
+    let config = match verify {
+        Verify::EncryptionOnly => {
+            let mut cfg = builder
+                .with_root_certificates(rustls::RootCertStore::empty())
+                .with_no_client_auth();
+            cfg.dangerous()
+                .set_certificate_verifier(Arc::new(NoCertVerify { provider }));
+            cfg
+        }
+        Verify::CaChain => {
+            let roots = Arc::new(root_store(tcp)?);
+            let mut cfg = builder
+                .with_root_certificates(rustls::RootCertStore::empty())
+                .with_no_client_auth();
+            cfg.dangerous()
+                .set_certificate_verifier(Arc::new(ChainOnlyVerifier { roots, provider }));
+            cfg
+        }
+        Verify::CaChainHostname => builder
+            .with_root_certificates(root_store(tcp)?)
+            .with_no_client_auth(),
+    };
+    Ok(tokio_rustls::TlsConnector::from(Arc::new(config)))
+}
+
+/// Certificate acceptance for encryption-only modes. The certificate
+/// itself is not scrutinized — that is exactly what libpq
+/// `require`/`prefer`/`allow` mean — but the handshake signatures are
+/// still verified against it, so the peer must hold the private key of
+/// whatever certificate it presented (TLS handshake integrity is not
+/// part of what the mode waives).
+#[derive(Debug)]
+struct NoCertVerify {
+    provider: Arc<rustls::crypto::CryptoProvider>,
+}
+
+impl rustls::client::danger::ServerCertVerifier for NoCertVerify {
+    fn verify_server_cert(
+        &self,
+        _end_entity: &rustls::pki_types::CertificateDer<'_>,
+        _intermediates: &[rustls::pki_types::CertificateDer<'_>],
+        _server_name: &rustls::pki_types::ServerName<'_>,
+        _ocsp_response: &[u8],
+        _now: rustls::pki_types::UnixTime,
+    ) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
+        Ok(rustls::client::danger::ServerCertVerified::assertion())
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &rustls::pki_types::CertificateDer<'_>,
+        dss: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls12_signature(
+            message,
+            cert,
+            dss,
+            &self.provider.signature_verification_algorithms,
+        )
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &rustls::pki_types::CertificateDer<'_>,
+        dss: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls13_signature(
+            message,
+            cert,
+            dss,
+            &self.provider.signature_verification_algorithms,
+        )
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
+        self.provider
+            .signature_verification_algorithms
+            .supported_schemes()
+    }
+}
+
+/// `verify-ca`: the chain must anchor at the trusted roots and be
+/// within its validity window — but the certificate name is deliberately
+/// NOT compared to the dialed host. That is the documented libpq
+/// difference from `verify-full` and what providers with
+/// hostname-unstable certificates (pooler CNAMEs) rely on.
+#[derive(Debug)]
+struct ChainOnlyVerifier {
+    roots: Arc<rustls::RootCertStore>,
+    provider: Arc<rustls::crypto::CryptoProvider>,
+}
+
+impl rustls::client::danger::ServerCertVerifier for ChainOnlyVerifier {
+    fn verify_server_cert(
+        &self,
+        end_entity: &rustls::pki_types::CertificateDer<'_>,
+        intermediates: &[rustls::pki_types::CertificateDer<'_>],
+        _server_name: &rustls::pki_types::ServerName<'_>,
+        _ocsp_response: &[u8],
+        now: rustls::pki_types::UnixTime,
+    ) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
+        let cert = rustls::server::ParsedCertificate::try_from(end_entity)?;
+        rustls::client::verify_server_cert_signed_by_trust_anchor(
+            &cert,
+            &self.roots,
+            intermediates,
+            now,
+            self.provider.signature_verification_algorithms.all,
+        )?;
+        Ok(rustls::client::danger::ServerCertVerified::assertion())
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &rustls::pki_types::CertificateDer<'_>,
+        dss: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls12_signature(
+            message,
+            cert,
+            dss,
+            &self.provider.signature_verification_algorithms,
+        )
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &rustls::pki_types::CertificateDer<'_>,
+        dss: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls13_signature(
+            message,
+            cert,
+            dss,
+            &self.provider.signature_verification_algorithms,
+        )
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
+        self.provider
+            .signature_verification_algorithms
+            .supported_schemes()
+    }
 }
 
 /// Read one backend message. EOF/IO before a whole frame is
 /// [`WireError::Connect`]; an impossible length word is
 /// [`WireError::Protocol`].
-pub async fn read_message(rd: &mut OwnedReadHalf) -> Result<Message, WireError> {
+pub async fn read_message<R: AsyncRead + Unpin>(rd: &mut R) -> Result<Message, WireError> {
     let tag = rd.read_u8().await.map_err(|_| WireError::Connect)?;
     let len = rd.read_u32().await.map_err(|_| WireError::Connect)?;
     if !(4..=PG_MESSAGE_MAX).contains(&len) {
@@ -99,7 +514,7 @@ pub async fn read_message(rd: &mut OwnedReadHalf) -> Result<Message, WireError> 
 }
 
 /// Send one simple-protocol `Query` frame.
-pub async fn send_query(wr: &mut OwnedWriteHalf, sql: &str) -> Result<(), WireError> {
+pub async fn send_query<W: AsyncWrite + Unpin>(wr: &mut W, sql: &str) -> Result<(), WireError> {
     if sql.len() > QUERY_MAX || sql.contains('\0') {
         return Err(WireError::Protocol);
     }
@@ -115,7 +530,7 @@ pub async fn send_query(wr: &mut OwnedWriteHalf, sql: &str) -> Result<(), WireEr
 /// parameter status and notifications are skipped; an `ErrorResponse`
 /// is recorded but the loop still runs to the ready frame (the
 /// protocol always ends there).
-pub async fn read_until_ready(rd: &mut OwnedReadHalf) -> Result<Ready, WireError> {
+pub async fn read_until_ready<R: AsyncRead + Unpin>(rd: &mut R) -> Result<Ready, WireError> {
     let mut errored = false;
     loop {
         let msg = read_message(rd).await?;
@@ -131,9 +546,9 @@ pub async fn read_until_ready(rd: &mut OwnedReadHalf) -> Result<Ready, WireError
 }
 
 /// Simple query + read to `ReadyForQuery`.
-pub async fn query(
-    rd: &mut OwnedReadHalf,
-    wr: &mut OwnedWriteHalf,
+pub async fn query<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
+    rd: &mut R,
+    wr: &mut W,
     sql: &str,
 ) -> Result<Ready, WireError> {
     send_query(wr, sql).await?;
@@ -160,9 +575,9 @@ fn pbkdf2(password: &[u8], salt: &[u8], iters: u32) -> [u8; 32] {
 }
 
 /// Upstream startup + auth. Fails closed on any unsupported mode.
-async fn upstream_handshake(
-    urd: &mut OwnedReadHalf,
-    uwr: &mut OwnedWriteHalf,
+async fn upstream_handshake<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
+    urd: &mut R,
+    uwr: &mut W,
     tcp: &PgTcpCredential,
 ) -> Result<(), WireError> {
     let mut start = Vec::with_capacity(128);
@@ -244,7 +659,7 @@ async fn upstream_handshake(
     }
 }
 
-async fn send_password(uwr: &mut OwnedWriteHalf, password: &str) -> Result<(), WireError> {
+async fn send_password<W: AsyncWrite + Unpin>(uwr: &mut W, password: &str) -> Result<(), WireError> {
     let mut m = Vec::with_capacity(9 + password.len());
     m.push(b'p');
     m.extend_from_slice(&((password.len() + 5) as u32).to_be_bytes());
@@ -253,8 +668,12 @@ async fn send_password(uwr: &mut OwnedWriteHalf, password: &str) -> Result<(), W
     uwr.write_all(&m).await.map_err(|_| WireError::Connect)
 }
 
-/// SCRAM-SHA-256 client (RFC 5802/7677), channel binding off (`n,,` —
-/// the cluster channel is loopback+service-account, not TLS).
+/// SCRAM-SHA-256 client (RFC 5802/7677), channel binding off (`n,,`).
+/// Channel binding (`p=tls-server-end-point`) is not implemented: the
+/// transport's protection comes from the `sslmode` TLS posture itself,
+/// and `verify-ca`/`verify-full` already bind the session to the
+/// authenticated upstream — the documented limitation for connection
+/// strings that carry `channel_binding=require`.
 struct ScramClient {
     password: String,
     cnonce: String,
@@ -721,5 +1140,584 @@ mod tests {
             read_message(&mut rd).await.unwrap_err(),
             WireError::Protocol
         );
+    }
+
+    // ------------------------------------------------ sslmode / TLS matrix
+    //
+    // A mock upstream that speaks the SSL negotiation for real: `N`,
+    // `S` plus a rustls server handshake with rcgen-minted certificates,
+    // or a plaintext-only startup. Every mode asserts through the public
+    // `connect` entry the same way the proxy drives it.
+
+    use crate::pg::SslMode;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::Arc;
+
+    const SSL_REQUEST_CODE: u32 = 808_771_03;
+
+    /// CA + leaf issuer pairs for pinning tests.
+    struct TestCa {
+        issuer: rcgen::Issuer<'static, rcgen::KeyPair>,
+        pem: String,
+    }
+
+    fn mint_ca() -> TestCa {
+        let mut params = rcgen::CertificateParams::new(Vec::default()).unwrap();
+        params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+        params
+            .key_usages
+            .push(rcgen::KeyUsagePurpose::DigitalSignature);
+        params.key_usages.push(rcgen::KeyUsagePurpose::KeyCertSign);
+        params.key_usages.push(rcgen::KeyUsagePurpose::CrlSign);
+        let key = rcgen::KeyPair::generate().unwrap();
+        let cert = params.self_signed(&key).unwrap();
+        let pem = cert.pem();
+        TestCa {
+            issuer: rcgen::Issuer::new(params, key),
+            pem,
+        }
+    }
+
+    /// A server TLS identity: leaf signed by `ca`, SANs as given.
+    fn leaf_cert(ca: &TestCa, sans: Vec<rcgen::SanType>) -> (Vec<u8>, rustls::pki_types::PrivateKeyDer<'static>) {
+        let mut params = rcgen::CertificateParams::new(Vec::default()).unwrap();
+        params.subject_alt_names = sans;
+        params
+            .extended_key_usages
+            .push(rcgen::ExtendedKeyUsagePurpose::ServerAuth);
+        let key = rcgen::KeyPair::generate().unwrap();
+        let cert = params.signed_by(&key, &ca.issuer).unwrap();
+        let der = cert.der().to_vec();
+        let key_der = rustls::pki_types::PrivateKeyDer::Pkcs8(key.serialize_der().into());
+        (der, key_der)
+    }
+
+    /// Self-signed leaf (no CA) — the classic provider-free-tier shape.
+    fn self_signed_cert(sans: Vec<rcgen::SanType>) -> (Vec<u8>, rustls::pki_types::PrivateKeyDer<'static>) {
+        let mut params = rcgen::CertificateParams::new(Vec::default()).unwrap();
+        params.subject_alt_names = sans;
+        params
+            .extended_key_usages
+            .push(rcgen::ExtendedKeyUsagePurpose::ServerAuth);
+        let key = rcgen::KeyPair::generate().unwrap();
+        let cert = params.self_signed(&key).unwrap();
+        let der = cert.der().to_vec();
+        let key_der = rustls::pki_types::PrivateKeyDer::Pkcs8(key.serialize_der().into());
+        (der, key_der)
+    }
+
+    fn ip_san() -> Vec<rcgen::SanType> {
+        vec![rcgen::SanType::IpAddress(std::net::IpAddr::V4(
+            std::net::Ipv4Addr::new(127, 0, 0, 1),
+        ))]
+    }
+
+    fn dns_san(name: &str) -> Vec<rcgen::SanType> {
+        vec![rcgen::SanType::DnsName(name.try_into().unwrap())]
+    }
+
+    fn tls_acceptor(
+        cert_der: Vec<u8>,
+        key: rustls::pki_types::PrivateKeyDer<'static>,
+    ) -> tokio_rustls::TlsAcceptor {
+        // The provider is explicit for the same reason as the client
+        // path: the workspace unifies rustls with both ring and
+        // aws-lc-rs, so the feature-default builder cannot resolve.
+        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+        let cfg = rustls::ServerConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(vec![cert_der.into()], key)
+            .unwrap();
+        tokio_rustls::TlsAcceptor::from(Arc::new(cfg))
+    }
+
+    /// What the mock does with an SSLRequest.
+    enum SslAnswer {
+        /// plaintext-only server: `N`, startup continues in plaintext.
+        Refuse,
+        /// `S` + a real TLS handshake.
+        Accept(tokio_rustls::TlsAcceptor),
+        /// `S` then the socket dies — a broken/stripped TLS handshake.
+        DropAfterS,
+    }
+
+    struct MockUpstream {
+        port: u16,
+        ssl_requests: Arc<AtomicU64>,
+        tls_sessions: Arc<AtomicU64>,
+        plain_sessions: Arc<AtomicU64>,
+        accepts: Arc<AtomicU64>,
+    }
+
+    /// Spawn the mock. `reject_plaintext_startup` emulates a server
+    /// that mandates SSL (pg_hba FATAL on the plaintext startup).
+    async fn spawn_upstream(answer: SslAnswer, reject_plaintext_startup: bool) -> MockUpstream {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let ssl_requests = Arc::new(AtomicU64::new(0));
+        let tls_sessions = Arc::new(AtomicU64::new(0));
+        let plain_sessions = Arc::new(AtomicU64::new(0));
+        let accepts = Arc::new(AtomicU64::new(0));
+        let mock = MockUpstream {
+            port,
+            ssl_requests: Arc::clone(&ssl_requests),
+            tls_sessions: Arc::clone(&tls_sessions),
+            plain_sessions: Arc::clone(&plain_sessions),
+            accepts: Arc::clone(&accepts),
+        };
+        tokio::spawn(async move {
+            loop {
+                let Ok((sock, _)) = listener.accept().await else {
+                    return;
+                };
+                accepts.fetch_add(1, Ordering::SeqCst);
+                let ssl_requests = Arc::clone(&ssl_requests);
+                let tls_sessions = Arc::clone(&tls_sessions);
+                let plain_sessions = Arc::clone(&plain_sessions);
+                let answer = match &answer {
+                    SslAnswer::Refuse => SslAnswer::Refuse,
+                    SslAnswer::Accept(a) => SslAnswer::Accept(a.clone()),
+                    SslAnswer::DropAfterS => SslAnswer::DropAfterS,
+                };
+                tokio::spawn(async move {
+                    serve_upstream(
+                        sock,
+                        answer,
+                        reject_plaintext_startup,
+                        ssl_requests,
+                        tls_sessions,
+                        plain_sessions,
+                    )
+                    .await;
+                });
+            }
+        });
+        mock
+    }
+
+    /// Read one startup-phase frame (len word + body); the body starts
+    /// with the protocol/request code.
+    async fn read_startup_frame(
+        rd: &mut (impl AsyncRead + Unpin),
+    ) -> Option<(u32, Vec<u8>)> {
+        let len = rd.read_u32().await.ok()?;
+        if !(8..=16 * 1024).contains(&len) {
+            return None;
+        }
+        let mut body = vec![0u8; (len - 4) as usize];
+        rd.read_exact(&mut body).await.ok()?;
+        let code = u32::from_be_bytes(body.get(..4)?.try_into().ok()?);
+        Some((code, body))
+    }
+
+    async fn serve_queries(mut rd: impl AsyncRead + Unpin, mut wr: impl AsyncWrite + Unpin) {
+        loop {
+            let Ok(msg) = read_message(&mut rd).await else {
+                return;
+            };
+            match msg.tag {
+                b'Q' => {
+                    if wr.write_all(&frame(b'C', b"SELECT 1\0")).await.is_err() {
+                        return;
+                    }
+                    if wr.write_all(&frame(b'Z', b"I")).await.is_err() {
+                        return;
+                    }
+                }
+                _ => return,
+            }
+        }
+    }
+
+    /// AuthenticationOk + ReadyForQuery — the mock grants every login.
+    async fn admit(mut wr: impl AsyncWrite + Unpin) -> bool {
+        if wr
+            .write_all(&frame(b'R', &0u32.to_be_bytes()))
+            .await
+            .is_err()
+        {
+            return false;
+        }
+        wr.write_all(&frame(b'Z', b"I")).await.is_ok()
+    }
+
+    async fn refuse_fatal(mut wr: impl AsyncWrite + Unpin) {
+        let _ = wr
+            .write_all(&frame(
+                b'E',
+                b"SFATAL\0VFATAL\0C28000\0Mno pg_hba.conf entry for host, SSL off\0\0",
+            ))
+            .await;
+    }
+
+    /// One plaintext session after the startup frame: either the
+    /// pg_hba-style SSL-mandatory FATAL, or admit + serve queries.
+    async fn plaintext_session(
+        sock: TcpStream,
+        reject: bool,
+        plain_sessions: Arc<AtomicU64>,
+    ) {
+        let mut sock = sock;
+        if reject {
+            refuse_fatal(&mut sock).await;
+            return;
+        }
+        plain_sessions.fetch_add(1, Ordering::SeqCst);
+        if !admit(&mut sock).await {
+            return;
+        }
+        let (mut rd, mut wr) = sock.into_split();
+        serve_queries(&mut rd, &mut wr).await;
+    }
+
+    /// Startup + queries inside the established TLS stream.
+    async fn tls_session(
+        tls: tokio_rustls::server::TlsStream<TcpStream>,
+        tls_sessions: Arc<AtomicU64>,
+    ) {
+        let (mut rd, mut wr) = tokio::io::split(tls);
+        if read_startup_frame(&mut rd).await.is_none() {
+            return;
+        }
+        tls_sessions.fetch_add(1, Ordering::SeqCst);
+        if !admit(&mut wr).await {
+            return;
+        }
+        serve_queries(&mut rd, &mut wr).await;
+    }
+
+    async fn serve_upstream(
+        sock: TcpStream,
+        answer: SslAnswer,
+        reject_plaintext_startup: bool,
+        ssl_requests: Arc<AtomicU64>,
+        tls_sessions: Arc<AtomicU64>,
+        plain_sessions: Arc<AtomicU64>,
+    ) {
+        let mut sock = sock;
+        let Some((code, _body)) = read_startup_frame(&mut sock).await else {
+            return;
+        };
+        if code != SSL_REQUEST_CODE {
+            plaintext_session(sock, reject_plaintext_startup, plain_sessions).await;
+            return;
+        }
+        ssl_requests.fetch_add(1, Ordering::SeqCst);
+        match &answer {
+            SslAnswer::Refuse => {
+                if sock.write_all(b"N").await.is_err() {
+                    return;
+                }
+                let Some((code, _body)) = read_startup_frame(&mut sock).await else {
+                    return;
+                };
+                if code == SSL_REQUEST_CODE {
+                    return; // the mock negotiates at most once
+                }
+                plaintext_session(sock, reject_plaintext_startup, plain_sessions).await;
+            }
+            SslAnswer::DropAfterS => {
+                // `S` and nothing else — the TLS handshake the client
+                // must now perform can never complete.
+                let _ = sock.write_all(b"S").await;
+            }
+            SslAnswer::Accept(acceptor) => {
+                if sock.write_all(b"S").await.is_err() {
+                    return;
+                }
+                if let Ok(tls) = acceptor.accept(sock).await {
+                    tls_session(tls, tls_sessions).await;
+                }
+            }
+        }
+    }
+
+    fn cred(port: u16, sslmode: Option<SslMode>, pin: Option<String>) -> PgTcpCredential {
+        PgTcpCredential {
+            host: "127.0.0.1".into(),
+            port,
+            user: "u".into(),
+            password: "p".into(),
+            database: "d".into(),
+            sslmode,
+            sslrootcert: pin,
+        }
+    }
+
+    async fn try_connect(tcp: &PgTcpCredential) -> Result<PgConn, WireError> {
+        connect(tcp, Duration::from_secs(5)).await
+    }
+
+    /// `unwrap_err` without a `Debug` bound on the connection.
+    async fn connect_err(tcp: &PgTcpCredential) -> WireError {
+        match try_connect(tcp).await {
+            Err(e) => e,
+            Ok(_) => panic!("connect must fail here"),
+        }
+    }
+
+    #[tokio::test]
+    async fn disable_never_sends_an_sslrequest() {
+        let mock = spawn_upstream(SslAnswer::Refuse, false).await;
+        let conn = try_connect(&cred(mock.port, Some(SslMode::Disable), None)).await;
+        assert!(conn.is_ok(), "plaintext startup must succeed");
+        assert_eq!(mock.ssl_requests.load(Ordering::SeqCst), 0);
+        assert_eq!(mock.plain_sessions.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn prefer_falls_back_to_plaintext_after_n() {
+        let mock = spawn_upstream(SslAnswer::Refuse, false).await;
+        let conn = try_connect(&cred(mock.port, Some(SslMode::Prefer), None)).await;
+        assert!(conn.is_ok(), "prefer continues plaintext on an explicit N");
+        assert_eq!(mock.ssl_requests.load(Ordering::SeqCst), 1);
+        assert_eq!(mock.plain_sessions.load(Ordering::SeqCst), 1);
+        assert_eq!(mock.tls_sessions.load(Ordering::SeqCst), 0);
+        // The fallback happens on the SAME socket — no second dial.
+        assert_eq!(mock.accepts.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn absent_sslmode_defaults_to_prefer() {
+        // Backwards compatibility proof: today's plaintext backends keep
+        // working when the credential carries no sslmode at all.
+        let mock = spawn_upstream(SslAnswer::Refuse, false).await;
+        let conn = try_connect(&cred(mock.port, None, None)).await;
+        assert!(conn.is_ok());
+        assert_eq!(mock.ssl_requests.load(Ordering::SeqCst), 1);
+        assert_eq!(mock.plain_sessions.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn prefer_uses_tls_when_offered() {
+        let ca = mint_ca();
+        let (cert, key) = leaf_cert(&ca, ip_san());
+        let mock = spawn_upstream(SslAnswer::Accept(tls_acceptor(cert, key)), false).await;
+        let conn = try_connect(&cred(mock.port, Some(SslMode::Prefer), None)).await;
+        assert!(conn.is_ok(), "encryption-only TLS needs no trusted chain");
+        assert_eq!(mock.tls_sessions.load(Ordering::SeqCst), 1);
+        assert_eq!(mock.plain_sessions.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn prefer_does_not_fall_back_to_plaintext_after_s() {
+        // SSL-stripping guard: once the server answers `S`, a broken TLS
+        // handshake is terminal — retrying plaintext would hand an active
+        // attacker the downgrade they were triggering the reset for.
+        let mock = spawn_upstream(SslAnswer::DropAfterS, false).await;
+        let conn = try_connect(&cred(mock.port, Some(SslMode::Prefer), None)).await;
+        assert!(conn.is_err(), "no silent plaintext retry after S");
+        assert_eq!(
+            mock.accepts.load(Ordering::SeqCst),
+            1,
+            "exactly one dial — the plaintext retry never happens"
+        );
+    }
+
+    #[tokio::test]
+    async fn require_fails_when_the_server_refuses_ssl() {
+        let mock = spawn_upstream(SslAnswer::Refuse, false).await;
+        let err = connect_err(&cred(mock.port, Some(SslMode::Require), None))
+            .await;
+        assert_eq!(err, WireError::Tls);
+        assert_eq!(mock.plain_sessions.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn verify_modes_fail_when_the_server_refuses_ssl() {
+        for mode in [SslMode::VerifyCa, SslMode::VerifyFull] {
+            let mock = spawn_upstream(SslAnswer::Refuse, false).await;
+            let err = connect_err(&cred(mock.port, Some(mode), None))
+                .await;
+            assert_eq!(err, WireError::Tls, "{mode:?} must fail on N");
+        }
+    }
+
+    #[tokio::test]
+    async fn require_accepts_a_self_signed_upstream() {
+        // Encryption-only: an untrusted certificate is fine — that is the
+        // documented libpq meaning of sslmode=require.
+        let (cert, key) = self_signed_cert(ip_san());
+        let mock = spawn_upstream(SslAnswer::Accept(tls_acceptor(cert, key)), false).await;
+        let conn = try_connect(&cred(mock.port, Some(SslMode::Require), None)).await;
+        assert!(conn.is_ok());
+        assert_eq!(mock.tls_sessions.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn verify_full_fails_without_a_pin_on_a_private_ca() {
+        // The Mozilla root store does not know the test CA — pinning is
+        // the only way private-CA providers can verify.
+        let ca = mint_ca();
+        let (cert, key) = leaf_cert(&ca, ip_san());
+        let mock = spawn_upstream(SslAnswer::Accept(tls_acceptor(cert, key)), false).await;
+        let err = connect_err(&cred(mock.port, Some(SslMode::VerifyFull), None))
+            .await;
+        assert_eq!(err, WireError::Tls);
+        assert_eq!(mock.tls_sessions.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn verify_full_succeeds_with_a_ca_pin_and_matching_ip_san() {
+        let ca = mint_ca();
+        let (cert, key) = leaf_cert(&ca, ip_san());
+        let mock = spawn_upstream(SslAnswer::Accept(tls_acceptor(cert, key)), false).await;
+        let conn = try_connect(&cred(
+            mock.port,
+            Some(SslMode::VerifyFull),
+            Some(ca.pem.clone()),
+        ))
+        .await;
+        assert!(conn.is_ok(), "pinned CA + IP SAN 127.0.0.1 must verify");
+        assert_eq!(mock.tls_sessions.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn verify_full_rejects_a_hostname_mismatch_but_verify_ca_accepts() {
+        // Cert names only `db.other.example` — the dial is 127.0.0.1.
+        // verify-full must fail; verify-ca must succeed. This pair is the
+        // exact documented difference between the two modes.
+        let ca = mint_ca();
+        let (cert, key) = leaf_cert(&ca, dns_san("db.other.example"));
+        let mock = spawn_upstream(SslAnswer::Accept(tls_acceptor(cert, key)), false).await;
+
+        let err = connect_err(&cred(
+            mock.port,
+            Some(SslMode::VerifyFull),
+            Some(ca.pem.clone()),
+        ))
+        .await;
+        assert_eq!(err, WireError::Tls, "name mismatch must fail verify-full");
+
+        let conn = try_connect(&cred(
+            mock.port,
+            Some(SslMode::VerifyCa),
+            Some(ca.pem.clone()),
+        ))
+        .await;
+        assert!(conn.is_ok(), "verify-ca does not compare names");
+        assert_eq!(mock.tls_sessions.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn verify_ca_rejects_a_cert_signed_by_the_wrong_ca() {
+        let ca = mint_ca();
+        let other = mint_ca();
+        let (cert, key) = leaf_cert(&ca, ip_san());
+        let mock = spawn_upstream(SslAnswer::Accept(tls_acceptor(cert, key)), false).await;
+        let err = connect_err(&cred(
+            mock.port,
+            Some(SslMode::VerifyCa),
+            Some(other.pem.clone()),
+        ))
+        .await;
+        assert_eq!(err, WireError::Tls, "the pin is the whole trust root");
+    }
+
+    #[tokio::test]
+    async fn require_with_a_rootcert_upgrades_to_verify_ca() {
+        // libpq's legacy rule: require + root CA pin verifies the chain.
+        // Proven both ways — right CA passes, wrong CA fails, while the
+        // same wrong CA is fine for pin-less require.
+        let ca = mint_ca();
+        let other = mint_ca();
+        let (cert, key) = leaf_cert(&ca, ip_san());
+        let mock = spawn_upstream(SslAnswer::Accept(tls_acceptor(cert, key)), false).await;
+
+        let conn = try_connect(&cred(
+            mock.port,
+            Some(SslMode::Require),
+            Some(ca.pem.clone()),
+        ))
+        .await;
+        assert!(conn.is_ok(), "require+pin verifies the right chain");
+
+        let err = connect_err(&cred(
+            mock.port,
+            Some(SslMode::Require),
+            Some(other.pem.clone()),
+        ))
+        .await;
+        assert_eq!(err, WireError::Tls, "require+pin rejects the wrong chain");
+
+        let conn = try_connect(&cred(mock.port, Some(SslMode::Require), None)).await;
+        assert!(conn.is_ok(), "pin-less require is encryption-only");
+    }
+
+    #[tokio::test]
+    async fn an_unparseable_sslrootcert_fails_closed() {
+        let ca = mint_ca();
+        let (cert, key) = leaf_cert(&ca, ip_san());
+        let mock = spawn_upstream(SslAnswer::Accept(tls_acceptor(cert, key)), false).await;
+        for bad in [
+            Some("not a pem".to_string()),
+            Some("".to_string()),
+            Some("-----BEGIN CERTIFICATE-----\n!!!!\n-----END CERTIFICATE-----\n".to_string()),
+        ] {
+            let err = connect_err(&cred(mock.port, Some(SslMode::VerifyCa), bad))
+                .await;
+            assert_eq!(err, WireError::Tls, "garbage pin must never be ignored");
+        }
+        assert_eq!(mock.tls_sessions.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn allow_uses_plaintext_first_without_an_sslrequest() {
+        let mock = spawn_upstream(SslAnswer::Refuse, false).await;
+        let conn = try_connect(&cred(mock.port, Some(SslMode::Allow), None)).await;
+        assert!(conn.is_ok());
+        assert_eq!(mock.ssl_requests.load(Ordering::SeqCst), 0);
+        assert_eq!(mock.plain_sessions.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn allow_retries_with_tls_when_plaintext_is_refused() {
+        // The SSL-mandatory provider shape: plaintext startup draws a
+        // pg_hba FATAL, the retry negotiates TLS and gets in.
+        let ca = mint_ca();
+        let (cert, key) = leaf_cert(&ca, ip_san());
+        let mock = spawn_upstream(SslAnswer::Accept(tls_acceptor(cert, key)), true).await;
+        let conn = try_connect(&cred(mock.port, Some(SslMode::Allow), None)).await;
+        assert!(conn.is_ok(), "allow falls forward to TLS");
+        assert_eq!(mock.tls_sessions.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            mock.accepts.load(Ordering::SeqCst),
+            2,
+            "one refused plaintext dial + one TLS dial"
+        );
+    }
+
+    #[tokio::test]
+    async fn disable_fails_against_an_ssl_mandatory_server() {
+        let ca = mint_ca();
+        let (cert, key) = leaf_cert(&ca, ip_san());
+        let mock = spawn_upstream(SslAnswer::Accept(tls_acceptor(cert, key)), true).await;
+        let err = connect_err(&cred(mock.port, Some(SslMode::Disable), None))
+            .await;
+        assert_eq!(err, WireError::Auth, "the server's FATAL surfaces");
+        // …and disable never retried with TLS.
+        assert_eq!(mock.tls_sessions.load(Ordering::SeqCst), 0);
+        assert_eq!(mock.accepts.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn queries_flow_over_the_tls_transport() {
+        let ca = mint_ca();
+        let (cert, key) = leaf_cert(&ca, ip_san());
+        let mock = spawn_upstream(SslAnswer::Accept(tls_acceptor(cert, key)), false).await;
+        let mut conn = try_connect(&cred(
+            mock.port,
+            Some(SslMode::VerifyFull),
+            Some(ca.pem.clone()),
+        ))
+        .await
+        .expect("verified TLS connect");
+        let ready = query(&mut conn.rd, &mut conn.wr, "SELECT 1")
+            .await
+            .expect("query over TLS");
+        assert_eq!(ready.status, b'I');
+        assert!(!ready.errored);
     }
 }

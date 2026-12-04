@@ -33,14 +33,14 @@ use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
+use tokio::io::{ReadHalf, WriteHalf};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tracing::debug;
 
 use crate::config::PoolConfig;
 use crate::metrics::reg;
 use crate::pg::PgTcpCredential;
-use crate::pgwire::{self, WireError};
+use crate::pgwire::{self, UpstreamStream, WireError};
 
 /// Idle-connection reaper cadence.
 const REAP_MS: u64 = 2_000;
@@ -53,17 +53,26 @@ pub struct PoolKey {
     endpoint: String,
     user: String,
     database: String,
+    /// TLS posture of the dial — a `verify-full` session must never
+    /// inherit the plaintext or unverified socket another mode opened
+    /// against the same endpoint. The root-pin bytes ride along for
+    /// the same reason (same mode, different CA pin, different trust
+    /// decision baked into the parked connection).
+    sslmode: Option<String>,
+    sslrootcert: Option<String>,
 }
 
 impl PoolKey {
-    /// `(tenant, origin endpoint, user, database)` — the granularity at
-    /// which session state may be shared.
+    /// `(tenant, origin endpoint, user, database, tls posture)` — the
+    /// granularity at which session state may be shared.
     pub fn new(tenant: &str, tcp: &PgTcpCredential) -> Self {
         Self {
             tenant: tenant.to_string(),
             endpoint: format!("{}:{}", tcp.host, tcp.port),
             user: tcp.user.clone(),
             database: tcp.database.clone(),
+            sslmode: tcp.sslmode.map(|m| m.as_str().to_string()),
+            sslrootcert: tcp.sslrootcert.clone(),
         }
     }
 
@@ -112,8 +121,8 @@ pub enum AcquireError {
 /// A checked-out backend connection. Dropping it without
 /// [`ConnectionPool::checkin`] closes the socket (the permit goes back).
 pub struct PooledConn {
-    rd: OwnedReadHalf,
-    wr: OwnedWriteHalf,
+    rd: ReadHalf<UpstreamStream>,
+    wr: WriteHalf<UpstreamStream>,
     key: PoolKey,
     opened: Instant,
     /// Holds one `max_connections` slot for the socket's lifetime.
@@ -123,7 +132,7 @@ pub struct PooledConn {
 impl PooledConn {
     /// Backend read/write halves — one call so both borrows stay
     /// disjoint.
-    pub fn halves(&mut self) -> (&mut OwnedReadHalf, &mut OwnedWriteHalf) {
+    pub fn halves(&mut self) -> (&mut ReadHalf<UpstreamStream>, &mut WriteHalf<UpstreamStream>) {
         (&mut self.rd, &mut self.wr)
     }
 }
@@ -148,8 +157,8 @@ impl Checkin {
 }
 
 struct IdleConn {
-    rd: OwnedReadHalf,
-    wr: OwnedWriteHalf,
+    rd: ReadHalf<UpstreamStream>,
+    wr: WriteHalf<UpstreamStream>,
     key: PoolKey,
     opened: Instant,
     idle_since: Instant,
@@ -634,6 +643,8 @@ mod tests {
             user: "u".into(),
             password: "p".into(),
             database: "d".into(),
+            sslmode: None,
+            sslrootcert: None,
         }
     }
 
@@ -840,5 +851,30 @@ mod tests {
         assert_ne!(a, PoolKey::new("team-a", &other_user));
         assert_ne!(a, PoolKey::new("team-a", &tcp(6432)));
         assert_eq!(a.tenant(), "team-a");
+    }
+
+    #[test]
+    fn pool_key_separates_tls_postures() {
+        // A verified session must never inherit the plaintext or
+        // encryption-only socket another sslmode dialed against the
+        // same endpoint/user/database — the TLS posture is key material.
+        let a = PoolKey::new("team-a", &tcp(5432));
+        let mut require = tcp(5432);
+        require.sslmode = Some(crate::pg::SslMode::Require);
+        assert_ne!(a, PoolKey::new("team-a", &require));
+        let mut verify_full = tcp(5432);
+        verify_full.sslmode = Some(crate::pg::SslMode::VerifyFull);
+        assert_ne!(
+            PoolKey::new("team-a", &require),
+            PoolKey::new("team-a", &verify_full)
+        );
+        // Same mode but a different CA pin: the parked connection was
+        // authenticated under a different trust decision.
+        let mut pinned = verify_full.clone();
+        pinned.sslrootcert = Some("pin-a".into());
+        assert_ne!(
+            PoolKey::new("team-a", &verify_full),
+            PoolKey::new("team-a", &pinned)
+        );
     }
 }

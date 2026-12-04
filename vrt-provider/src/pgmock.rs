@@ -19,6 +19,7 @@ pub(crate) struct Mock {
     accepted: AtomicU64,
     pings: AtomicU64,
     resets: AtomicU64,
+    ssl_requests: AtomicU64,
     fail_ping: AtomicBool,
     fail_reset: AtomicBool,
     statements: Mutex<Vec<String>>,
@@ -28,6 +29,14 @@ impl Mock {
     /// TCP connections accepted (= backend dials).
     pub(crate) fn accepted(&self) -> u64 {
         self.accepted.load(Ordering::SeqCst)
+    }
+
+    /// SSLRequest negotiation packets seen (the mock is plaintext-only
+    /// and refuses them all with `N` — the documented `prefer`
+    /// fallback every pooled test exercises).
+    #[allow(dead_code)]
+    pub(crate) fn ssl_requests(&self) -> u64 {
+        self.ssl_requests.load(Ordering::SeqCst)
     }
 
     /// `SELECT 1` health checks served.
@@ -87,14 +96,36 @@ pub(crate) async fn backend() -> (u16, Arc<Mock>) {
 }
 
 async fn serve(sock: TcpStream, mock: Arc<Mock>) {
+    const SSL_REQUEST: u32 = 808_771_03;
     let (mut rd, mut wr) = sock.into_split();
-    // Startup: u32 length word + body (protocol word + key/value pairs).
-    let Ok(len) = rd.read_u32().await else {
-        return;
-    };
-    let mut body = vec![0u8; (len as usize).saturating_sub(4)];
-    if rd.read_exact(&mut body).await.is_err() {
-        return;
+    // Startup negotiation: u32 length word + body (protocol word +
+    // key/value pairs). An SSLRequest is counted and refused with `N`
+    // like a PostgreSQL compiled without SSL — the real startup frame
+    // then follows on the same plaintext socket.
+    for _ in 0..4 {
+        let Ok(len) = rd.read_u32().await else {
+            return;
+        };
+        if !(8..=16 * 1024).contains(&len) {
+            return;
+        }
+        let mut body = vec![0u8; (len as usize).saturating_sub(4)];
+        if rd.read_exact(&mut body).await.is_err() {
+            return;
+        }
+        let code = body
+            .get(..4)
+            .and_then(|b| b.try_into().ok())
+            .map(u32::from_be_bytes)
+            .unwrap_or(0);
+        if code == SSL_REQUEST {
+            mock.ssl_requests.fetch_add(1, Ordering::SeqCst);
+            if wr.write_all(b"N").await.is_err() {
+                return;
+            }
+            continue;
+        }
+        break;
     }
     if wr
         .write_all(&frame(b'R', &0u32.to_be_bytes()))

@@ -45,3 +45,7 @@ http-body-util = "0.1"
 vrt-sql = { path = "../vrt-sql" }
 tokio = { version = "1", features = ["full", "test-util"] }
 tempfile = "3.27.0"
+# Test-only certificate minting for the sslmode/TLS matrix — aws-lc-rs
+# backend so the test tree reuses the exact crypto provider the
+# production TLS path pins (no second crypto stack in the build).
+rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "pem"] }

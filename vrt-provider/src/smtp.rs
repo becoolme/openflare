@@ -368,9 +368,17 @@ async fn tls_wrap(
 ) -> Result<tokio_rustls::client::TlsStream<tokio::net::TcpStream>, EmailError> {
     use rustls::pki_types::ServerName;
     let roots = rustls::RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-    let config = rustls::ClientConfig::builder()
-        .with_root_certificates(roots)
-        .with_no_client_auth();
+    // The crypto provider must be named explicitly: the workspace
+    // unifies rustls with BOTH ring and aws-lc-rs (reqwest pulls ring,
+    // the bare `rustls` dep pulls aws-lc-rs), so the feature-default
+    // `ClientConfig::builder()` cannot resolve a provider and panics.
+    let config = rustls::ClientConfig::builder_with_provider(std::sync::Arc::new(
+        rustls::crypto::aws_lc_rs::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .map_err(|e| EmailError::unavailable(format!("smtp tls versions: {e}")))?
+    .with_root_certificates(roots)
+    .with_no_client_auth();
     let name = ServerName::try_from(host.to_string())
         .map_err(|_| EmailError::unavailable("smtp host not a valid TLS name"))?;
     tokio_rustls::TlsConnector::from(std::sync::Arc::new(config))

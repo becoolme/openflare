@@ -112,7 +112,28 @@ pub struct PgTcpCredential {
     pub user: String,
     pub password: String,
     pub database: String,
+    /// libpq `sslmode` — optional; absent means the runtime default
+    /// (`prefer`). Validated against the exact libpq vocabulary in
+    /// [`RenderInputsPayload::validate`]: an unknown value must never
+    /// reach the credential file, where it would fail the whole file
+    /// closed at the provider instead.
+    #[serde(default)]
+    pub sslmode: Option<String>,
+    /// PEM-encoded CA certificate pin (libpq `sslrootcert`) — opaque
+    /// here, parsed and enforced provider-side.
+    #[serde(default)]
+    pub sslrootcert: Option<String>,
 }
+
+/// The exact libpq `sslmode` vocabulary the runtime honors.
+const SSLMODES: &[&str] = &[
+    "disable",
+    "allow",
+    "prefer",
+    "require",
+    "verify-ca",
+    "verify-full",
+];
 
 /// Bounds (B3): generous ceilings that stop abuse/pathology without
 /// shrinking real payloads.
@@ -140,6 +161,23 @@ impl RenderInputsPayload {
                 }
                 if v.len() > MAX_VALUE_LEN {
                     return Err("value too large".into());
+                }
+            }
+            for credential in t.pg.values() {
+                if let Some(tcp) = &credential.tcp {
+                    if let Some(sslmode) = &tcp.sslmode {
+                        if !SSLMODES.contains(&sslmode.as_str()) {
+                            return Err("tcp sslmode outside the libpq vocabulary".into());
+                        }
+                    }
+                    if let Some(pin) = &tcp.sslrootcert {
+                        // A CA pin is a handful of PEM blocks; bound it
+                        // like any other secret-sized field so the
+                        // credential file stays small.
+                        if pin.is_empty() || pin.len() > MAX_VALUE_LEN {
+                            return Err("tcp sslrootcert outside bounds".into());
+                        }
+                    }
                 }
             }
         }
@@ -401,13 +439,22 @@ pub fn write_render_inputs(dir: &Path, payload: &RenderInputsPayload) -> Result<
                                 "readOnly": v.read_only,
                             });
                             if let Some(tcp) = &v.tcp {
-                                cred["tcp"] = serde_json::json!({
+                                let mut tcp_doc = serde_json::json!({
                                     "host": tcp.host,
                                     "port": tcp.port,
                                     "user": tcp.user,
                                     "password": tcp.password,
                                     "database": tcp.database,
                                 });
+                                if let Some(sslmode) = &tcp.sslmode {
+                                    tcp_doc["sslmode"] =
+                                        serde_json::Value::String(sslmode.clone());
+                                }
+                                if let Some(pin) = &tcp.sslrootcert {
+                                    tcp_doc["sslrootcert"] =
+                                        serde_json::Value::String(pin.clone());
+                                }
+                                cred["tcp"] = tcp_doc;
                             }
                             if let Some(marker) = &v.tcp_blocked {
                                 cred["tcpBlocked"] = serde_json::Value::String(marker.clone());
@@ -695,9 +742,66 @@ mod tests {
         // A future wire addition must not be silently discarded.
         let r: Result<RenderInputsPayload, _> = serde_json::from_str(
             r#"{"fingerprint":"fp","tenants":{"t":{"pg":{"r":{"token":"","endpoint":"",
-               "tcp":{"host":"h","port":5432,"user":"u","password":"p","database":"d","sslmode":"require"}}}}}}"#,
+               "tcp":{"host":"h","port":5432,"user":"u","password":"p","database":"d","sslcert":"x"}}}}}}"#,
         );
         assert!(r.is_err());
+    }
+
+    #[test]
+    fn pg_tcp_sslmode_passes_through_and_is_validated() {
+        let dir = tmp("pgsslmode");
+        let p: RenderInputsPayload = serde_json::from_str(
+            r#"{"fingerprint":"fp","tenants":{"t":{"vars":{},"secrets":{},
+               "pg":{"vrtdbcred:db-1":{"token":"","endpoint":"",
+                 "credentialVersion":7,"readOnly":false,
+                 "tcp":{"host":"db.example.com","port":5432,
+                        "user":"app","password":"pw-xyz","database":"app",
+                        "sslmode":"verify-full",
+                        "sslrootcert":"-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----\n"}},
+                     "vrtdbcred:db-2":{"token":"","endpoint":"",
+                 "tcp":{"host":"c-rw.ns.svc.cluster.local","port":5432,
+                        "user":"app","password":"pw-xyz","database":"app"}}}}}}"#,
+        )
+        .unwrap();
+        p.validate().unwrap();
+        write_render_inputs(&dir, &p).unwrap();
+        let doc: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(dir.join(PG_CREDENTIALS_FILE)).unwrap())
+                .unwrap();
+        // sslmode + the CA pin ride the tcp payload verbatim…
+        let tcp = &doc["tenants"]["t"]["vrtdbcred:db-1"]["tcp"];
+        assert_eq!(tcp["sslmode"], "verify-full");
+        assert!(tcp["sslrootcert"]
+            .as_str()
+            .unwrap()
+            .contains("BEGIN CERTIFICATE"));
+        // …and are absent entirely when not rendered.
+        let plain = &doc["tenants"]["t"]["vrtdbcred:db-2"]["tcp"];
+        assert!(plain.get("sslmode").is_none());
+        assert!(plain.get("sslrootcert").is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // Every libpq value validates; anything else fails the payload.
+        const TPL: &str = r#"{"fingerprint":"fp","tenants":{"t":{"pg":{"r":{"token":"","endpoint":"",
+               "tcp":{"host":"h","port":5432,"user":"u","password":"p","database":"d",
+               "sslmode":"MODE"}}}}}}"#;
+        for good in [
+            "disable",
+            "allow",
+            "prefer",
+            "require",
+            "verify-ca",
+            "verify-full",
+        ] {
+            let doc = TPL.replace("MODE", good);
+            let payload: RenderInputsPayload = serde_json::from_str(&doc).unwrap();
+            payload.validate().unwrap_or_else(|e| panic!("{good}: {e}"));
+        }
+        for bad in ["REQUIRE", "Prefer", "ssl", "true", ""] {
+            let doc = TPL.replace("MODE", bad);
+            let payload: RenderInputsPayload = serde_json::from_str(&doc).unwrap();
+            assert!(payload.validate().is_err(), "{bad:?} must fail closed");
+        }
     }
 
     #[test]
