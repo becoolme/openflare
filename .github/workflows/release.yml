@@ -25,11 +25,14 @@ jobs:
         include:
           # Native runners per arch — no cross toolchain, except macOS
           # x64, which cross-compiles on an arm64 runner (same SDK; extra
-          # cargo target only). One job per platform: the runtime pack
+          # cargo target only). Keep both GNU/Linux legs on Ubuntu 22.04:
+          # the binaries dynamically link glibc, and artifacts built on
+          # 24.04 do not run on Debian 12 / Ubuntu 22.04. One job per
+          # platform: the runtime pack
           # builds the heavy vrt-* binaries, and two full target trees on
           # one runner would crowd its disk.
           - { os: ubuntu-22.04, target: x86_64-unknown-linux-gnu, name: linux-x64 }
-          - { os: ubuntu-24.04-arm, target: aarch64-unknown-linux-gnu, name: linux-arm64 }
+          - { os: ubuntu-22.04-arm, target: aarch64-unknown-linux-gnu, name: linux-arm64 }
           - { os: macos-latest, target: aarch64-apple-darwin, name: macos-arm64 }
           - { os: macos-latest, target: x86_64-apple-darwin, name: macos-x64 }
     runs-on: ${{ matrix.os }}

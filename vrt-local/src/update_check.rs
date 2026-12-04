@@ -309,6 +309,26 @@ fn dir_writable(dir: &Path) -> bool {
 
 const UPGRADE_USAGE: &str = "usage: of upgrade [of-vX.Y.Z] [--check] [--force]";
 
+/// Normalize the accepted shorthand forms (`X.Y.Z`, `vX.Y.Z`) to the
+/// release tag shape. An already-prefixed input must be canonical:
+/// `of-0.1.8` or `of-v01.0.0` must not silently name a release that
+/// does not exist.
+fn normalize_requested_tag(raw: &str) -> Result<String, String> {
+    let t = if raw.starts_with("of-") {
+        raw.to_string()
+    } else if raw.starts_with('v') {
+        format!("of-{raw}")
+    } else {
+        format!("of-v{raw}")
+    };
+    let canonical =
+        parse_version(&t).map(|(major, minor, patch)| format!("of-v{major}.{minor}.{patch}"));
+    match canonical {
+        Some(c) if c == t => Ok(t),
+        _ => Err(format!("not a release tag: {raw} (expected of-vX.Y.Z)")),
+    }
+}
+
 /// `of upgrade [of-vX.Y.Z] [--check] [--force]` (alias `of update`):
 /// replace the running binary with a release, verified against its
 /// published sha256. `current_tag` is the stamped release tag (`None`
@@ -333,24 +353,7 @@ pub async fn upgrade(current_tag: Option<&str>, args: &[String]) -> Result<(), S
         ));
     };
     let target = match requested {
-        Some(t) => {
-            let t = if t.starts_with("of-") {
-                t.clone()
-            } else {
-                format!(
-                    "of-{}",
-                    if t.starts_with('v') {
-                        t.clone()
-                    } else {
-                        format!("v{t}")
-                    }
-                )
-            };
-            if parse_version(&t).is_none() {
-                return Err(format!("not a release tag: {t} (expected of-vX.Y.Z)"));
-            }
-            t
-        }
+        Some(t) => normalize_requested_tag(t)?,
         None => latest_release(Duration::from_secs(30)).await?,
     };
     if plan(current, &target, requested.is_some(), force) == Plan::UpToDate {
@@ -421,7 +424,7 @@ pub async fn upgrade(current_tag: Option<&str>, args: &[String]) -> Result<(), S
         } else {
             String::new()
         };
-        return Err(format!("write {}: {e}{hint}", tmp.display()));
+        return Err(cleanup(format!("write {}: {e}{hint}", tmp.display())));
     }
     #[cfg(unix)]
     {
@@ -540,6 +543,27 @@ mod tests {
         assert!(!enabled(Some("of-v0.1.4"), &a(&["--version"])));
         assert!(!enabled(Some("of-v0.1.4"), &a(&["serve"])));
         assert!(!enabled(Some("of-v0.1.4"), &a(&["kv", "list", "--json"])));
+    }
+
+    #[test]
+    fn requested_tags_are_canonical_release_tags() {
+        assert_eq!(normalize_requested_tag("of-v0.1.8").unwrap(), "of-v0.1.8");
+        assert_eq!(normalize_requested_tag("v0.1.8").unwrap(), "of-v0.1.8");
+        assert_eq!(normalize_requested_tag("0.1.8").unwrap(), "of-v0.1.8");
+        for bad in [
+            "of-0.1.8",
+            "of-v01.0.0",
+            "of-v0.01.0",
+            "of-v0.1.08",
+            "of-v0.1.8-rc1",
+            "of-v0.1",
+            "garbage",
+        ] {
+            assert!(
+                normalize_requested_tag(bad).is_err(),
+                "{bad} must be rejected"
+            );
+        }
     }
 
     #[test]

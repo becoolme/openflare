@@ -291,12 +291,17 @@ pub(crate) async fn download(
              check your network or proxy (HTTPS_PROXY is honoured) and re-run; nothing was installed"
         )
     };
-    let mut resp = client
-        .get(url)
-        .send()
-        .await
-        .and_then(|r| r.error_for_status())
-        .map_err(|e| fail(&e))?;
+    let resp = client.get(url).send().await.map_err(|e| fail(&e))?;
+    let mut resp = match resp.error_for_status() {
+        Ok(r) => r,
+        Err(e) if e.status() == Some(reqwest::StatusCode::NOT_FOUND) => {
+            return Err(format!(
+                "could not download {label} from {url}: not found (404)\n    \
+                 the artifact may be missing for this platform or the release may be incomplete; nothing was installed"
+            ))
+        }
+        Err(e) => return Err(fail(&e)),
+    };
     let total = resp.content_length();
     let mut out = Vec::with_capacity(total.unwrap_or(0).min(max_bytes) as usize);
     let mut progress = Progress::new(label, total);
@@ -392,17 +397,18 @@ fn install_atomic(dest: &Path, bytes: &[u8]) -> Result<(), LocalError> {
     };
     std::fs::create_dir_all(dir).map_err(|e| io("create", e))?;
     let tmp = dir.join(format!(".workerd.{}.tmp", std::process::id()));
-    std::fs::write(&tmp, bytes).map_err(|e| io("write into", e))?;
+    let cleanup = |e: LocalError| {
+        let _ = std::fs::remove_file(&tmp);
+        e
+    };
+    std::fs::write(&tmp, bytes).map_err(|e| cleanup(io("write into", e)))?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o755))
-            .map_err(|e| io("chmod in", e))?;
+            .map_err(|e| cleanup(io("chmod in", e)))?;
     }
-    std::fs::rename(&tmp, dest).map_err(|e| {
-        let _ = std::fs::remove_file(&tmp);
-        io("rename in", e)
-    })
+    std::fs::rename(&tmp, dest).map_err(|e| cleanup(io("rename in", e)))
 }
 
 #[cfg(test)]
@@ -496,6 +502,48 @@ mod tests {
         assert!(check_url("https://objects.githubusercontent.com/x").is_ok());
         assert!(check_url("http://github.com/a").is_err());
         assert!(check_url("https://evil.example/workerd.gz").is_err());
+    }
+
+    #[tokio::test]
+    async fn download_404_reports_a_missing_artifact_not_a_network_hint() {
+        use std::io::{Read as _, Write as _};
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 1024];
+            let _ = stream.read(&mut buf).unwrap();
+            stream
+                .write_all(
+                    b"HTTP/1.1 404 Not Found\r\ncontent-length: 0\r\nconnection: close\r\n\r\n",
+                )
+                .unwrap();
+        });
+        let url = format!("http://{addr}/missing");
+        let client = reqwest::Client::new();
+        let err = download(&client, &url, "of-test", 1024).await.unwrap_err();
+        server.join().unwrap();
+        assert!(err.contains("not found (404)"), "{err}");
+        assert!(err.contains("missing for this platform"), "{err}");
+        assert!(!err.contains("check your network"), "{err}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn install_atomic_cleans_the_temp_file_when_write_fails() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("cache");
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o500)).unwrap();
+        let err = install_atomic(&dir.join("workerd"), b"x")
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("write into"), "{err}");
+        assert!(std::fs::read_dir(&dir).unwrap().next().is_none());
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
     }
 
     #[test]
