@@ -559,17 +559,10 @@ fn ensure_root(
             },
         )
         .map_err(|e| match e {
-            // The runtime talks over unix sockets under `.vrt/`, and
-            // AF_UNIX paths are short; `--root` (named by the generic
-            // message) is not an `of dev` flag.
-            LocalError::Op("socket path budget", m) => LocalError::Op(
-                "dev",
-                format!(
-                    "the project path is too long for the local runtime's sockets ({}). \
-                     Move the project to a shorter path (e.g. under ~/code) and re-run `of dev`.",
-                    m.split(" — ").next().unwrap_or(&m)
-                ),
-            ),
+            // Deep project paths no longer fail here — the socket
+            // trees relocate to a short runtime base. What remains is
+            // the rare hard case (an oversized tenant id even `/tmp`
+            // cannot carry); pass the message through untouched.
             e => e,
         })?;
         // The `.gitignore` hint lives in `of dev`'s ready banner, which
@@ -988,17 +981,47 @@ fn write_dev_configs(
     const HOST_T: &str = include_str!("../../examples/standalone-vrt-host.toml");
     const PROVIDER_T: &str = include_str!("../../examples/standalone-vrt-provider.toml");
     const SQL_T: &str = include_str!("../../examples/standalone-vrt-sql.toml");
-    crate::layout::check_socket_path_budget(root, "local")?;
+    // Sockets are IPC ephemera, never state: when the project path
+    // is too deep for AF_UNIX the socket trees relocate to a short
+    // per-user runtime base (see `sockroot`); everything data stays
+    // under `.vrt`. `resolve` validates the base and fails closed if
+    // even relocation cannot carry the tenant.
+    let tree = crate::sockroot::SockTree::resolve(root, "local")?;
+    for dir in [
+        tree.work_dir(root),
+        tree.listeners_dir(root),
+        tree.mgmt_sock_dir(root),
+    ] {
+        vrt_securefs::ensure_secure_dir(&dir).map_err(|_| LocalError::Layout("socket dir"))?;
+    }
+    if tree.relocated() {
+        // The pinned geoip MMDB cache must survive in the root —
+        // create its dir so the host's downloader never starts from
+        // a missing parent.
+        let geoip = root.join("cache/geoip");
+        vrt_securefs::ensure_secure_dir(&geoip).map_err(|_| LocalError::Layout("geoip cache"))?;
+    }
     let root_s = root
         .canonicalize()
         .unwrap_or_else(|_| root.to_path_buf())
         .display()
         .to_string();
-    let backend_sock =
-        vrt_securefs::socket_path(&crate::layout::provider_listeners_dir(root), "local")
-            .display()
-            .to_string();
+    let backend_sock = vrt_securefs::socket_path(&tree.listeners_dir(root), "local")
+        .display()
+        .to_string();
+    let workdir_s = tree.work_dir(root).display().to_string();
+    let listener_s = tree.listeners_dir(root).display().to_string();
+    // The geoip MMDB (a re-downloadable 100MB cache) is pinned back
+    // under the root when workDir relocates — otherwise it follows
+    // workDir into the runtime base and re-downloads after cleanups.
+    let geoip_mmdb = if tree.relocated() {
+        format!("mmdbPath = \"{root_s}/cache/geoip/Merged-IP.mmdb\"")
+    } else {
+        "# mmdbPath defaults to <workDir>/geoip/Merged-IP.mmdb".to_string()
+    };
     let mut host = HOST_T
+        .replace("__VRT_WORKDIR__", &workdir_s)
+        .replace("__VRT_GEOIP_MMDB__", &geoip_mmdb)
         .replace("__VRT_ROOT__", &root_s)
         .replace("__WORKERD__", &runtime.binary.display().to_string())
         .replace("__VRT_LISTEN__", &ports.listen)
@@ -1025,6 +1048,7 @@ fn write_dev_configs(
         1,
     );
     let provider = PROVIDER_T
+        .replace("__VRT_LISTENERDIR__", &listener_s)
         .replace("__VRT_ROOT__", &root_s)
         .replace("__VRT_KEY_ID__", &key.key_id)
         .replace("__VRT_PUBKEY__", &key.public_key)
@@ -1225,6 +1249,84 @@ mod tests {
             sql_v["persistence"]["allowSameDeviceDurability"].as_bool(),
             Some(true)
         );
+    }
+
+    #[test]
+    fn dev_configs_relocate_sockets_when_root_is_deep() {
+        // A project checked out deep enough that even the worst-case
+        // workerd socket shape overflows the AF_UNIX budget: the
+        // rendered configs must point every socket-bearing tree at the
+        // short runtime base while data paths stay under the root.
+        let root_guard = match vrt_securefs::ShortRoot::new("vrtdevdeep") {
+            Ok(r) => r,
+            Err(e) => {
+                eprintln!("SKIP: /tmp not writable ({e})");
+                return;
+            }
+        };
+        let root = root_guard.path().join("deep").join("x".repeat(100));
+        std::fs::create_dir_all(&root).unwrap();
+        assert!(
+            crate::sockroot::needs_relocation(&root),
+            "test root must be deep enough to force relocation"
+        );
+        let ports = DevPorts {
+            listen: "127.0.0.1:8787".into(),
+            control: "127.0.0.1:40001".into(),
+            metrics: "127.0.0.1:40002".into(),
+            sql_listen: "127.0.0.1:40003".into(),
+            sql_metrics: "127.0.0.1:40004".into(),
+            provider_metrics: "127.0.0.1:40005".into(),
+        };
+        let rt = DevRuntime {
+            binary: PathBuf::from("/bin/true"),
+            kind: WorkerdKind::Stub,
+            pinned: false,
+        };
+        write_dev_configs(&root, &trusted_key(), &rt, &ports).unwrap();
+        let tree = crate::sockroot::SockTree::paths(&root);
+        let base = tree.runtime_base().unwrap().to_path_buf();
+
+        let host = std::fs::read_to_string(root.join("config/vrt-host.toml")).unwrap();
+        // Host workDir relocated; the geoip MMDB (a re-downloadable
+        // cache) is pinned back under the root so system /tmp cleaners
+        // cannot force a re-download.
+        assert!(
+            host.contains(&format!("workDir = \"{}\"", tree.work_dir(&root).display())),
+            "{host}"
+        );
+        assert!(
+            host.contains(&format!(
+                "mmdbPath = \"{}/cache/geoip/Merged-IP.mmdb\"",
+                root.canonicalize().unwrap().display()
+            )),
+            "{host}"
+        );
+        // The binding-backend dial side and the provider's bind side
+        // are the SAME derivation — the whole point of relocation.
+        let provider = std::fs::read_to_string(root.join("config/vrt-provider.toml")).unwrap();
+        assert!(
+            provider.contains(&format!(
+                "listenerDir = \"{}\"",
+                tree.listeners_dir(&root).display()
+            )),
+            "{provider}"
+        );
+        let backend = vrt_securefs::socket_path(&tree.listeners_dir(&root), "local");
+        assert!(host.contains(&format!("bindingBackendSocket = \"{}\"", backend.display())), "{host}");
+        // Every relocated socket path fits the budget with room.
+        for path in [
+            tree.work_dir(&root),
+            tree.listeners_dir(&root),
+            tree.mgmt_sock_dir(&root),
+        ] {
+            assert!(path.starts_with(&base), "{path:?} not under runtime base");
+            assert!(path.is_dir(), "{path:?} must be created at render time");
+        }
+        assert!(backend.as_os_str().len() <= vrt_securefs::SOCKET_PATH_MAX);
+        // Data trees never move: objects/do/objstore stay root-relative.
+        assert!(host.contains(&format!("{}/objects", root.canonicalize().unwrap().display())), "{host}");
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]

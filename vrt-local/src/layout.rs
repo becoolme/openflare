@@ -109,35 +109,6 @@ fn is_our_residue(root: &Path) -> bool {
     })
 }
 
-/// Precondition gate — refuse when `root` holds anything we did not
-/// create. Called before staging so an existing deployment (marker
-/// present, or foreign files) is never touched.
-/// T34e: standalone socket-path preflight — the provider listener and
-/// workerd service sockets bind unix paths under `root`; if even the
-/// *known* longest path exceeds the AF_UNIX budget, `of init` fails
-/// HERE with a clear message instead of letting `vrt-provider` die at
-/// bind time with a bare ENAMETOOLONG (the T34d dead end).
-pub fn check_socket_path_budget(root: &Path, tenant_id: &str) -> Result<(), LocalError> {
-    let socket = vrt_securefs::socket_path(&provider_listeners_dir(root), tenant_id);
-    vrt_securefs::check_socket_path_len(&socket).map_err(|e| {
-        LocalError::Op(
-            "socket path budget",
-            format!("{} — choose a shorter --root", e),
-        )
-    })?;
-    // workerd service sockets: <work>/gen-<n>/sock/<name>.sock —
-    // names are worker ids (bounded charset); estimate generously.
-    let work_sock = host_work_dir(root)
-        .join("gen-0/sock")
-        .join("w_0000000000000000000000000000000.sock");
-    vrt_securefs::check_socket_path_len(&work_sock).map_err(|e| {
-        LocalError::Op(
-            "socket path budget",
-            format!("{} — choose a shorter --root", e),
-        )
-    })
-}
-
 pub fn check_init_preconditions(root: &Path) -> Result<(), LocalError> {
     match std::fs::metadata(root) {
         Err(_) => Ok(()), // absent — init creates it (0700)
@@ -275,23 +246,3 @@ pub fn check(root: &Path) -> Result<(), LocalError> {
     Ok(())
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// T34e: init fails closed when the derived socket path would
-    /// exceed the AF_UNIX budget — clear error, no silent write.
-    #[test]
-    fn socket_budget_rejects_long_root() {
-        let root = Path::new("/").join("r".repeat(60));
-        let ok_root = Path::new("/tmp/vrt");
-        check_socket_path_budget(ok_root, "local").unwrap();
-        let err = check_socket_path_budget(&root, "local").unwrap_err();
-        assert!(format!("{err:?}").contains("socket path budget"), "{err}");
-        // Tenant names no longer expand the path: overlong segments
-        // render as fixed-width hashed socket file names, so even a
-        // 90-char tenant fits a sane root. The budget guard now exists
-        // for the dir side only.
-        check_socket_path_budget(ok_root, &"t".repeat(90)).unwrap();
-    }
-}

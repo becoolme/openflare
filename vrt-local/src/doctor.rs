@@ -623,7 +623,7 @@ fn service_check(id: &str, what: &str, status: u16, not_running_hint: &str) -> C
 }
 
 fn check_service_mgmt(root: &Path) -> Check {
-    let sock = crate::layout::mgmt_dir(root).join("vrt.sock");
+    let sock = crate::mgmt::socket_path(root);
     if !root.is_dir() {
         return Check::action("service.mgmt", "root missing", "run of init first");
     }

@@ -5,7 +5,7 @@
 # __VRT_ROOT__ = the root directory of `of init` (e.g. ~/.vrt). Key names are camelCase.
 cellId = "__VRT_CELL__"
 workerdBinary = "__WORKERD__"
-workDir = "__VRT_ROOT__/work"
+workDir = "__VRT_WORKDIR__"
 cacheDir = "__VRT_ROOT__/objects"                        # bundle cache directory (written by host)
 listenAddr = "__VRT_LISTEN__"
 controlListen = "__VRT_CONTROL__"                         # optional; for local observation
@@ -104,6 +104,7 @@ failWindowMs = 90000
 # databases it merges carry their own attribution terms — keep the
 # NOTICE if you redistribute it.
 [geoip]
+__VRT_GEOIP_MMDB__
 # enabled = true                                     # default
 # mmdbPath = "__VRT_ROOT__/work/geoip/Merged-IP.mmdb"  # default <workDir>/geoip/Merged-IP.mmdb
 # refreshIntervalSecs = 43200                        # 12h, range 300..604800

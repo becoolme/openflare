@@ -62,7 +62,11 @@ pub(crate) fn deploy_preflight(
     // SAME seeded manifest plus vars/secrets from state. The DO root
     // is a throwaway under the check dir: the real DO root is never
     // touched by a config that may not even load.
-    let work = std::fs::canonicalize(layout::host_work_dir(root)).map_err(LocalError::Io)?;
+    // The scratch tree lives in the host workDir — relocation-aware
+    // like everything socket-adjacent, though the check itself renders
+    // with a relative `sock` dir and never binds a path.
+    let work = std::fs::canonicalize(crate::sockroot::SockTree::paths(root).work_dir(root))
+        .map_err(LocalError::Io)?;
     // Sweep stale check dirs — a crash between materialize and
     // cleanup must not accumulate bounded-but-repeating garbage.
     if let Ok(rd) = std::fs::read_dir(&work) {
