@@ -435,6 +435,68 @@ impl PlaneClient {
         self.request(reqwest::Method::POST, path, Some(body)).await
     }
 
+    /// POST an operation whose visible state transition is idempotent. A
+    /// small bounded retry set rides over connect/timeout and gateway-style
+    /// failures that otherwise force automation to guess whether the first
+    /// submission crossed the plane boundary. Callers may use this only for
+    /// operations where replaying the exact same body is state-safe.
+    ///
+    /// If every attempt fails, the error says the outcome is unknown: a
+    /// timeout or a gateway response can occur after the plane accepted the
+    /// original submission. Non-retryable plane validation errors are not
+    /// retried or obscured.
+    pub async fn post_idempotent(
+        &self,
+        path: &str,
+        body: serde_json::Value,
+    ) -> Result<serde_json::Value, String> {
+        if !path.starts_with("/api/v1/") {
+            return Err("internal error: plane client path must stay under /api/v1/".into());
+        }
+        const ATTEMPTS: usize = 3;
+        fn retryable_status(status: u16) -> bool {
+            matches!(status, 408 | 429 | 500 | 502 | 503 | 504)
+        }
+        let url = format!("{}{path}", self.base);
+        for attempt in 1..=ATTEMPTS {
+            let res = self
+                .http
+                .request(reqwest::Method::POST, &url)
+                .bearer_auth(&self.token)
+                .header("accept", "application/json")
+                .json(&body)
+                .send()
+                .await;
+            match res {
+                Ok(response) => {
+                    let status = response.status().as_u16();
+                    if retryable_status(status) && attempt < ATTEMPTS {
+                        tokio::time::sleep(Duration::from_millis(75 * attempt as u64)).await;
+                        continue;
+                    }
+                    let parsed = parse_plane_response(response).await;
+                    return match parsed {
+                        Ok(value) => Ok(value),
+                        Err(err) if retryable_status(status) => Err(format!(
+                            "{err} (idempotent POST submission outcome unknown after {ATTEMPTS} attempts)"
+                        )),
+                        Err(err) => Err(err),
+                    };
+                }
+                Err(err) => {
+                    if attempt < ATTEMPTS {
+                        tokio::time::sleep(Duration::from_millis(75 * attempt as u64)).await;
+                        continue;
+                    }
+                    return Err(format!(
+                        "plane request failed after {ATTEMPTS} idempotent POST attempts (submission outcome unknown): {err}"
+                    ));
+                }
+            }
+        }
+        unreachable!("idempotent post loop always returns")
+    }
+
     pub async fn patch(
         &self,
         path: &str,
@@ -2346,10 +2408,8 @@ pub async fn translate_plane_bindings(
                 ));
             }
             let canonical = vrt_config::canonical::canonical_bytes(props);
-            binding["props"] = serde_json::json!(
-                String::from_utf8(canonical)
-                    .map_err(|_| "service props canonical JSON is not UTF-8")?
-            );
+            binding["props"] = serde_json::json!(String::from_utf8(canonical)
+                .map_err(|_| "service props canonical JSON is not UTF-8")?);
         }
         push(binding)?;
     }
@@ -3337,6 +3397,73 @@ mod tests {
         (format!("http://{addr}"), handle)
     }
 
+    async fn read_http_request(socket: &mut tokio::net::TcpStream) {
+        use tokio::io::AsyncReadExt;
+        let mut buf = Vec::new();
+        let mut chunk = [0u8; 4096];
+        loop {
+            let n = socket.read(&mut chunk).await.unwrap();
+            if n == 0 {
+                break;
+            }
+            buf.extend_from_slice(&chunk[..n]);
+            if let Some(head_end) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                let head = String::from_utf8_lossy(&buf[..head_end]);
+                let len = head
+                    .lines()
+                    .find_map(|line| line.strip_prefix("content-length: "))
+                    .and_then(|v| v.trim().parse::<usize>().ok())
+                    .unwrap_or(0);
+                if buf.len() >= head_end + 4 + len {
+                    break;
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn idempotent_post_retries_gateway_failure_once() {
+        use tokio::io::AsyncWriteExt;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let mut bodies = Vec::new();
+            for status in [503, 202] {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                read_http_request(&mut socket).await;
+                let body = if status == 503 {
+                    r#"{"error":{"code":"E2E","message":"try again"}}"#
+                } else {
+                    r#"{"data":{"opId":"op-retry"}}"#
+                };
+                bodies.push(body);
+                let response = format!(
+                    "HTTP/1.1 {status} X\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                socket.write_all(response.as_bytes()).await.unwrap();
+            }
+            bodies.len()
+        });
+        let profile = PlaneProfile {
+            url: format!("http://{addr}"),
+            token: token(),
+            cell_id: Some("local".into()),
+            team_id: Some("local".into()),
+        };
+        let client = PlaneClient::new(&profile).unwrap();
+        let out = client
+            .post_idempotent(
+                "/api/v1/cells/local/r2/buckets/media/ops",
+                serde_json::json!({"k":"v"}),
+            )
+            .await
+            .unwrap();
+        assert_eq!(out["opId"], "op-retry");
+        assert_eq!(server.await.unwrap(), 2);
+    }
+
     #[tokio::test]
     async fn translate_bindings_resolves_core_resources() {
         let (url, server) = mock_plane_resources().await;
@@ -4099,11 +4226,9 @@ mod tests {
             probe_outcome(200, r#"{"data":{"login":"builder"}}"#).await,
             IdentityOutcome::Identity("builder".into())
         );
-        assert!(
-            probe_outcome(200, r#"{"data":{"login":"admin"}}"#)
-                .await
-                .authenticated()
-        );
+        assert!(probe_outcome(200, r#"{"data":{"login":"admin"}}"#)
+            .await
+            .authenticated());
         assert_eq!(
             probe_outcome(401, r#"{"error":{"message":"Invalid management token"}}"#).await,
             IdentityOutcome::Invalid
@@ -4246,11 +4371,9 @@ mod tests {
         let mounted = plane_assets_config(Some(&base_path)).unwrap().unwrap();
         assert_eq!(mounted.base_path.as_deref(), Some("/blog/"));
         base_path["basePath"] = serde_json::json!("/blog");
-        assert!(
-            plane_assets_config(Some(&base_path))
-                .unwrap_err()
-                .contains("basePath")
-        );
+        assert!(plane_assets_config(Some(&base_path))
+            .unwrap_err()
+            .contains("basePath"));
 
         let mut root_base = base.clone();
         root_base["basePath"] = serde_json::json!("/");
@@ -4264,11 +4387,9 @@ mod tests {
 
         let mut legacy_base = assets_value(serde_json::Value::Null, false);
         legacy_base["basePath"] = serde_json::json!("/blog/");
-        assert!(
-            plane_assets_config(Some(&legacy_base))
-                .unwrap_err()
-                .contains("requires assetsFirst")
-        );
+        assert!(plane_assets_config(Some(&legacy_base))
+            .unwrap_err()
+            .contains("requires assetsFirst"));
 
         assert!(
             plane_assets_config(Some(&assets_value(serde_json::json!(true), false)))
@@ -4280,14 +4401,12 @@ mod tests {
                 .unwrap_err()
                 .contains("rules are invalid")
         );
-        assert!(
-            plane_assets_config(Some(&assets_value(
-                serde_json::json!(["!/only-negative"]),
-                true,
-            )))
-            .unwrap_err()
-            .contains("rules are invalid")
-        );
+        assert!(plane_assets_config(Some(&assets_value(
+            serde_json::json!(["!/only-negative"]),
+            true,
+        )))
+        .unwrap_err()
+        .contains("rules are invalid"));
     }
 
     #[test]
@@ -4328,10 +4447,8 @@ mod tests {
             manifest_digest,
             objects: vec![("a".repeat(64), vec![0; 8])],
         };
-        assert!(
-            validate_plane_assets_payload(&pending)
-                .unwrap_err()
-                .contains("8 MiB")
-        );
+        assert!(validate_plane_assets_payload(&pending)
+            .unwrap_err()
+            .contains("8 MiB"));
     }
 }

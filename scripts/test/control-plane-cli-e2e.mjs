@@ -479,6 +479,19 @@ const server = http.createServer((req, res) => {
         return json(res, 202, { opId, channel: 'cell' })
       }
       if (!parts[7] && req.method === 'DELETE') {
+        if (bucketName === 'proxy-detach') {
+          const opId = `r2-detach-${r2Ops.size + 1}`
+          r2Ops.set(opId, {
+            id: opId,
+            kind: 'R2_PROXY_DETACH',
+            payload: {},
+            status: 'DONE',
+            result: { emptyUploads: true },
+            error: null,
+          })
+          buckets.delete(bucketName)
+          return json(res, 202, { opId, channel: 'cell' })
+        }
         buckets.delete(bucketName)
         return json(res, 200, { deleted: true })
       }
@@ -1042,6 +1055,10 @@ try {
   writeFileSync(join(tmp, 'secrets'), 'API_REF=super-secret-value\nDIRECT=other-secret\n')
   writeFileSync(join(tmp, 'kv-file.txt'), 'file-value\n')
   writeFileSync(join(tmp, 'r2-binary.bin'), Buffer.from([0, 1, 2, 255]))
+  const r2Large = Buffer.alloc(4 * 1024 * 1024)
+  for (let i = 0; i < r2Large.length; i++) r2Large[i] = (i * 131 + 17) % 256
+  writeFileSync(join(tmp, 'r2-large.bin'), r2Large)
+  writeFileSync(join(tmp, 'r2-oversize.bin'), Buffer.alloc(4 * 1024 * 1024 + 1, 0x5a))
   writeFileSync(join(tmp, 'query.sql'), 'select 1')
   writeFileSync(join(tmp, '001.sql'), 'create table t (id integer primary key)')
   writeFileSync(join(tmp, 'migrations.json'), JSON.stringify([{ name: '002_json', sql: 'insert into t values (1)' }]))
@@ -1621,12 +1638,55 @@ new_classes=["KvCounter"]
   assert.equal(outResult.bytesWritten, 4)
   assert.deepEqual(readFileSync(outPath), Buffer.from([0, 1, 2, 255]))
   assert.equal(await run(['r2', 'object', 'get', 'hello.txt', '--bucket', 'e2e-bucket', '--output', '-', '--profile', 'e2e']), 'hello-r2')
+
+  // Wrangler object-path form, explicit pipe modes, and `--file` as the get
+  // destination alias all preserve the same remote object contract.
+  assert.equal(JSON.parse(await run(['r2', 'object', 'put', 'e2e-bucket/pipe.txt', '--pipe', '--profile', 'e2e'], 'pipe-text')).stored, true)
+  assert.equal(await run(['r2', 'object', 'get', 'e2e-bucket/pipe.txt', '--pipe', '--profile', 'e2e']), 'pipe-text')
+  const aliasOut = join(tmp, 'r2-alias-out.bin')
+  JSON.parse(await run(['r2', 'object', 'get', 'e2e-bucket/bin.dat', '--file', aliasOut, '--profile', 'e2e']))
+  assert.deepEqual(readFileSync(aliasOut), Buffer.from([0, 1, 2, 255]))
+
+  // Exactly the cell inline maximum crosses the 6 MiB R2 op ingress route and
+  // round-trips byte-for-byte, including NUL and non-UTF-8 bytes.
+  assert.equal(
+    JSON.parse(await run(['r2', 'object', 'put', 'large.bin', '--bucket', 'e2e-bucket', '--file', join(tmp, 'r2-large.bin'), '--content-type', 'application/octet-stream', '--profile', 'e2e'])).size,
+    r2Large.length
+  )
+  const largeOut = join(tmp, 'r2-large-out.bin')
+  const largeResult = JSON.parse(await run(['r2', 'object', 'get', 'large.bin', '--bucket', 'e2e-bucket', '--output', largeOut, '--profile', 'e2e']))
+  assert.equal(largeResult.bytesWritten, r2Large.length)
+  assert.equal(readFileSync(largeOut).equals(r2Large), true)
+
+  // POSIX end-of-options makes hyphen-leading object keys and bodies explicit.
+  assert.equal(JSON.parse(await run(['r2', 'object', 'put', '--bucket', 'e2e-bucket', '--profile', 'e2e', '--', '--dash-key', '--dash-value'])).stored, true)
+  assert.equal(JSON.parse(await run(['r2', 'object', 'get', '--bucket', 'e2e-bucket', '--profile', 'e2e', '--', '--dash-key'])).body, '--dash-value')
+  assert.equal(JSON.parse(await run(['r2', 'object', 'put', 'scoped.txt', 'scoped-value', '--bucket', 'e2e-bucket', '--profile', 'e2e'])).stored, true)
+
   const r2List = JSON.parse(await run(['r2', 'object', 'list', '--bucket', 'e2e-bucket', '--prefix', 'hello', '--limit', '10', '--profile', 'e2e']))
   assert.deepEqual(r2List.objects.map((x) => x.key), ['hello.txt'])
   const r2PutOps = [...r2Ops.values()].filter((x) => x.kind === 'R2_PUT')
   assert.equal(r2PutOps.find((x) => x.payload.key === 'hello.txt')?.payload.contentType, 'text/plain')
   assert.equal(r2PutOps.find((x) => x.payload.key === 'bin.dat')?.payload.bodyBase64, Buffer.from([0, 1, 2, 255]).toString('base64'))
-  assert.equal(JSON.parse(await run(['r2', 'object', 'delete', 'hello.txt', 'bin.dat', '--bucket', 'e2e-bucket', '--profile', 'e2e'])).deleted, 2)
+  assert.equal(r2PutOps.find((x) => x.payload.key === 'large.bin')?.payload.bodyBase64?.length, r2Large.toString('base64').length)
+
+  // Scoped API keys mirror the plane's current method/resource classifier:
+  // catalog reads are r2:read, even read-only object ops need r2:write, and
+  // unified op polling needs cells:read (openflare-control#216).
+  const r2DataKey = `ofk_${'f'.repeat(48)}`
+  apiKeys.set(r2DataKey, ['r2:read', 'r2:write'])
+  await run(['login', '--url', `http://127.0.0.1:${port}`, '--profile', 'r2data', '--cell', 'local', '--team', 'e2e'], `${r2DataKey}\n`)
+  assert.equal(JSON.parse(await run(['r2', 'bucket', 'list', '--profile', 'r2data'])).buckets.length, 1)
+  assert.match(await runErr(['r2', 'object', 'get', 'scoped.txt', '--bucket', 'e2e-bucket', '--profile', 'r2data']), /cells:read/)
+  apiKeys.set(r2DataKey, ['r2:read', 'r2:write', 'cells:read'])
+  assert.equal(JSON.parse(await run(['r2', 'object', 'get', 'scoped.txt', '--bucket', 'e2e-bucket', '--profile', 'r2data'])).body, 'scoped-value')
+  const r2ReadKey = `ofk_${'a'.repeat(48)}`
+  apiKeys.set(r2ReadKey, ['r2:read', 'cells:read'])
+  await run(['login', '--url', `http://127.0.0.1:${port}`, '--profile', 'r2read', '--cell', 'local', '--team', 'e2e'], `${r2ReadKey}\n`)
+  assert.match(await runErr(['r2', 'object', 'get', 'scoped.txt', '--bucket', 'e2e-bucket', '--profile', 'r2read']), /r2:write/)
+  assert.match(await runErr(['r2', 'bucket', 'create', 'read-only-denied', '--profile', 'r2read']), /r2:write/)
+
+  assert.equal(JSON.parse(await run(['r2', 'object', 'delete', '--bucket', 'e2e-bucket', '--profile', 'e2e', '--', 'hello.txt', 'bin.dat', 'pipe.txt', '--dash-key'])).deleted, 4)
   assert.equal(JSON.parse(await run(['r2', 'object', 'head', 'hello.txt', '--bucket', 'e2e-bucket', '--profile', 'e2e'])).found, false)
   assert.match(await runErr(['r2', 'object', 'get', 'force-fail', '--bucket', 'e2e-bucket', '--profile', 'e2e']), /r2 R2_GET op r2-op-\d+ FAILED: forced failure/)
   assert.match(await runErr(['r2', 'object', 'get', 'force-pending', '--bucket', 'e2e-bucket', '--profile', 'e2e']), /still PENDING/)
@@ -1635,9 +1695,19 @@ new_classes=["KvCounter"]
   assert.match(await runErr(['r2', 'object', 'get', 'a/../b', '--bucket', 'e2e-bucket', '--profile', 'e2e']), /path segments/)
   assert.match(await runErr(['r2', 'object', 'put', 'x', 'x', '--bucket', 'e2e-bucket', '--metadata', '{"n":1}', '--profile', 'e2e']), /--metadata values must be strings/)
   assert.match(await runErr(['r2', 'object', 'put', 'x', 'x', 'extra', '--bucket', 'e2e-bucket', '--profile', 'e2e']), /usage: of r2 object/)
-  assert.match(await runErr(['r2', 'object', 'get', 'hello.txt', '--bucket', 'e2e-bucket', '--file', join(tmp, 'r2-binary.bin'), '--profile', 'e2e']), /--file is only valid for r2 object put/)
+  assert.match(await runErr(['r2', 'object', 'put', 'x', 'x', '--bucket', 'e2e-bucket', '--output', 'out', '--profile', 'e2e']), /--output is not valid for of r2 object put/)
+  assert.match(await runErr(['r2', 'object', 'get', 'x', '--bucket', 'e2e-bucket', '--buckt', 'typo', '--profile', 'e2e']), /unknown r2 option/)
+  assert.match(await runErr(['r2', 'object', 'get', 'x', '--bucket', 'e2e-bucket', '--bucket', 'e2e-bucket', '--profile', 'e2e']), /duplicate --bucket/)
+  assert.match(await runErr(['r2', 'object', 'delete', 'x', 'x', '--bucket', 'e2e-bucket', '--profile', 'e2e']), /duplicate r2 object key/)
+  assert.match(await runErr(['r2', 'object', 'put', 'x', '--bucket', 'e2e-bucket', '--file', join(tmp, 'r2-oversize.bin'), '--profile', 'e2e']), /at most 4 MiB/)
+  assert.match(await runErr(['r2', 'bucket', 'create', 'extra-bucket', 'extra', '--profile', 'e2e']), /usage: of r2 bucket/)
   assert.equal(r2Ops.size, r2OpsBeforeValidation)
+  assert.equal(JSON.parse(await run(['r2', 'object', 'delete', 'large.bin', 'scoped.txt', '--bucket', 'e2e-bucket', '--profile', 'e2e'])).deleted, 2)
   assert.equal(JSON.parse(await run(['r2', 'bucket', 'delete', 'e2e-bucket', '--profile', 'e2e'])).deleted, true)
+
+  JSON.parse(await run(['r2', 'bucket', 'create', 'proxy-detach', '--profile', 'e2e']))
+  assert.equal(JSON.parse(await run(['r2', 'bucket', 'delete', 'proxy-detach', '--wait-ms', '10', '--profile', 'e2e'])).emptyUploads, true)
+  assert.equal(JSON.parse(await run(['r2', 'bucket', 'list', '--profile', 'e2e'])).buckets.length, 0)
 
   const createdDb = JSON.parse(await run(['d1', 'create', 'cli-db', '--profile', 'e2e'])).database
   assert.equal(createdDb.name, 'cli-db')

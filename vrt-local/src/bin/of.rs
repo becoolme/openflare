@@ -56,12 +56,13 @@ USAGE:
                                   [--expiration <unix-s>] [--expiration-ttl|--ttl <s>] [--metadata <json>]
   of kv bulk put|delete [json-file|-] (--namespace-id <id> | --namespace <title|id>)
   (all kv key/bulk commands accept [--wait-ms <n>] [--profile <name>])
-  of r2 bucket list|create|delete [args] [--profile <name>]
+  of r2 bucket list|create|delete [args] [--profile <name>]   (delete accepts [--wait-ms <n>])
   of r2 object list --bucket <name> [--prefix <p>] [--cursor <c>] [--limit <n>] [--delimiter <d>]
-  of r2 object head <key> --bucket <name>
-  of r2 object get <key> --bucket <name> [--output <f|->]
-  of r2 object put <key> [body] --bucket <name> [--file <f|->] [--content-type <type>] [--metadata <json>]
-  of r2 object delete <key> [key...] --bucket <name>
+  of r2 object head (<key> --bucket <name>|<bucket>/<key>)
+  of r2 object get (<key> --bucket <name>|<bucket>/<key>) [--output <f|->|--file <f|->|--pipe]
+  of r2 object put (<key> --bucket <name>|<bucket>/<key>) [body] [--file <f|->|--pipe]
+                                   [--content-type <type>] [--metadata <json>]
+  of r2 object delete (<key> [key...] --bucket <name>|<bucket>/<key>)
   (all r2 object commands accept [--wait-ms <n>] [--profile <name>])
   of d1 list|create|delete [args] [--profile <name>]
   of d1 query (<name|database-id> | --database-id <id>) [--sql <sql>|--file <f|->] [--params <json-array>]
@@ -212,6 +213,7 @@ const BARE_FLAGS: &[&str] = &[
     "--allow-unpinned-workerd",
     "--dry-run",
     "--json",
+    "--pipe",
     "--follow",
     "--strict",
     "--preview",
@@ -2385,7 +2387,7 @@ fn cmd_profiles(args: &[String]) -> Result<(), String> {
 /// Planes without the endpoint fall back to the cells listing as the
 /// validity witness. A rejected credential exits non-zero.
 async fn cmd_whoami(args: &[String]) -> Result<(), String> {
-    use vrt_local::plane::{IdentityOutcome, credential_shape, probe_identity};
+    use vrt_local::plane::{credential_shape, probe_identity, IdentityOutcome};
     let (name, profile) = selected_plane_profile(args)?;
     let client = vrt_local::plane::PlaneClient::new(&profile)?;
     let probe = probe_identity(&client)
@@ -2636,7 +2638,7 @@ const KV_VALUE_OPTIONS: &[&str] = &[
 ];
 const KV_BARE_OPTIONS: &[&str] = &["--json"];
 
-fn split_kv_option(token: &str) -> (&str, bool) {
+fn split_resource_option(token: &str) -> (&str, bool) {
     match token.split_once('=') {
         Some((name, _)) => (name, true),
         None => (token, false),
@@ -2644,20 +2646,26 @@ fn split_kv_option(token: &str) -> (&str, bool) {
 }
 
 /// Options end at the first `--`; after it every token is positional, even
-/// when it is spelled like an option. KV lookup helpers receive this slice so
-/// a key named `--namespace` cannot be mistaken for the namespace selector.
-fn kv_option_args(args: &[String]) -> &[String] {
+/// when it is spelled like an option. Resource lookup helpers receive this
+/// slice so a key named `--namespace` or `--bucket` cannot be mistaken for a
+/// selector.
+fn resource_option_args(args: &[String]) -> &[String] {
     match args.iter().position(|a| a == "--") {
         Some(index) => &args[..index],
         None => args,
     }
 }
 
-/// Fail closed on misspelled, duplicated, valueless, or irrelevant KV
+/// Fail closed on misspelled, duplicated, valueless, or irrelevant resource
 /// options. The legacy positional scanner intentionally knows nothing about
-/// individual resource commands; without this boundary `--namespaec-id` or
-/// an ignored `--expiration` on `get` used to be silently swallowed.
-fn validate_kv_option_syntax(args: &[String]) -> Result<(), String> {
+/// individual resource commands; without this boundary a misspelled option or
+/// an ignored write option used to be silently swallowed.
+fn validate_resource_option_syntax(
+    args: &[String],
+    value_options: &[&str],
+    bare_options: &[&str],
+    label: &str,
+) -> Result<(), String> {
     let mut seen = std::collections::BTreeSet::new();
     let mut end_of_options = false;
     for (index, token) in args.iter().enumerate() {
@@ -2671,12 +2679,12 @@ fn validate_kv_option_syntax(args: &[String]) -> Result<(), String> {
         if !token.starts_with("--") {
             continue;
         }
-        let (name, has_inline_value) = split_kv_option(token);
-        if KV_BARE_OPTIONS.contains(&name) {
+        let (name, has_inline_value) = split_resource_option(token);
+        if bare_options.contains(&name) {
             if has_inline_value {
                 return Err(format!("{name} does not take a value"));
             }
-        } else if KV_VALUE_OPTIONS.contains(&name) {
+        } else if value_options.contains(&name) {
             if !has_inline_value {
                 match args.get(index + 1) {
                     None => return Err(format!("{name} requires a value")),
@@ -2689,7 +2697,7 @@ fn validate_kv_option_syntax(args: &[String]) -> Result<(), String> {
                 }
             }
         } else {
-            return Err(format!("unknown kv option '{name}'"));
+            return Err(format!("unknown {label} option '{name}'"));
         }
         if !seen.insert(name.to_string()) {
             return Err(format!("duplicate {name}"));
@@ -2698,7 +2706,7 @@ fn validate_kv_option_syntax(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
-fn validate_kv_action_options(
+fn validate_resource_action_options(
     args: &[String],
     allowed: &[&str],
     usage: &str,
@@ -2715,13 +2723,29 @@ fn validate_kv_action_options(
         if !token.starts_with("--") {
             continue;
         }
-        let (name, _) = split_kv_option(token);
+        let (name, _) = split_resource_option(token);
         if matches!(name, "--profile" | "--json") || allowed.contains(&name) {
             continue;
         }
         return Err(format!("{name} is not valid for {usage}"));
     }
     Ok(())
+}
+
+fn kv_option_args(args: &[String]) -> &[String] {
+    resource_option_args(args)
+}
+
+fn validate_kv_option_syntax(args: &[String]) -> Result<(), String> {
+    validate_resource_option_syntax(args, KV_VALUE_OPTIONS, KV_BARE_OPTIONS, "kv")
+}
+
+fn validate_kv_action_options(
+    args: &[String],
+    allowed: &[&str],
+    usage: &str,
+) -> Result<(), String> {
+    validate_resource_action_options(args, allowed, usage)
 }
 
 fn validate_kv_namespace_title(title: &str) -> Result<(), String> {
@@ -2739,7 +2763,11 @@ fn validate_kv_namespace_id(id: &str) -> Result<(), String> {
     // OpenFlare resource ids match the plane's 26 lowercase alphanumeric
     // `resourceId` schema. Reject impossible ids before a network
     // round trip; titles belong in --namespace, never in --namespace-id.
-    if id.len() == 26 && id.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit()) {
+    if id.len() == 26
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+    {
         Ok(())
     } else {
         Err("kv namespace id must be the server-minted 26-character lowercase id".into())
@@ -2847,15 +2875,62 @@ async fn kv_namespace_id(
     }
 }
 
-/// Current plane admin API JSON request cap (`MAX_JSON` in the plane).
-/// Some cell-side budgets are intentionally larger, but requests above this
-/// serialized size cannot cross the existing plane ingress boundary.
+/// Current default plane admin API JSON request cap (`MAX_JSON` in the
+/// plane). Some cell-side budgets are intentionally larger, but requests
+/// above this serialized size cannot cross the default ingress boundary.
 const PLANE_JSON_BODY_MAX_BYTES: usize = 1024 * 1024;
+/// The R2 object-op route deliberately reads up to 6 MiB because a 4 MiB
+/// object inflates to about 5.6 MiB of base64 inside the op envelope.
+const PLANE_R2_OP_JSON_BODY_MAX_BYTES: usize = 6 * 1024 * 1024;
+
+fn scoped_cell_op_body(
+    kind: &str,
+    payload: serde_json::Value,
+    max_bytes: usize,
+    label: &str,
+) -> Result<serde_json::Value, String> {
+    let body = serde_json::json!({"kind": kind, "payload": payload});
+    let body_len = serde_json::to_vec(&body)
+        .map_err(|e| format!("serialize {label} {kind} op request: {e}"))?
+        .len();
+    if body_len > max_bytes {
+        return Err(format!(
+            "{label} {kind} op request is {body_len} bytes; plane JSON body limit is {max_bytes} bytes"
+        ));
+    }
+    Ok(body)
+}
 
 /// Submit one resource-scoped op and use the plane's bounded unified op
 /// lookup to wait for a terminal cell result. The op is asynchronous: a
 /// timeout means the outcome is unknown, not that a write was rolled back,
 /// so the error deliberately includes the op id and status.
+async fn scoped_cell_op_with_options(
+    client: &vrt_local::plane::PlaneClient,
+    cell: &str,
+    scope_path: &str,
+    kind: &str,
+    payload: serde_json::Value,
+    wait_ms: u64,
+    label: &str,
+    max_bytes: usize,
+    idempotent_submit: bool,
+) -> Result<serde_json::Value, String> {
+    let body = scoped_cell_op_body(kind, payload, max_bytes, label)?;
+    let path = format!("/api/v1/cells/{cell}/{scope_path}/ops");
+    let submitted = if idempotent_submit {
+        client.post_idempotent(&path, body).await?
+    } else {
+        client.post(&path, body).await?
+    };
+    let op_id = submitted
+        .get("opId")
+        .or_else(|| submitted.get("id"))
+        .and_then(|v| v.as_str())
+        .ok_or("plane response has no op id")?;
+    wait_plane_op(client, cell, op_id, wait_ms, label, kind).await
+}
+
 async fn scoped_cell_op(
     client: &vrt_local::plane::PlaneClient,
     cell: &str,
@@ -2865,24 +2940,18 @@ async fn scoped_cell_op(
     wait_ms: u64,
     label: &str,
 ) -> Result<serde_json::Value, String> {
-    let body = serde_json::json!({"kind": kind, "payload": payload});
-    let body_len = serde_json::to_vec(&body)
-        .map_err(|e| format!("serialize {label} {kind} op request: {e}"))?
-        .len();
-    if body_len > PLANE_JSON_BODY_MAX_BYTES {
-        return Err(format!(
-            "{label} {kind} op request is {body_len} bytes; plane JSON body limit is {PLANE_JSON_BODY_MAX_BYTES} bytes"
-        ));
-    }
-    let submitted = client
-        .post(&format!("/api/v1/cells/{cell}/{scope_path}/ops"), body)
-        .await?;
-    let op_id = submitted
-        .get("opId")
-        .or_else(|| submitted.get("id"))
-        .and_then(|v| v.as_str())
-        .ok_or("plane response has no op id")?;
-    wait_plane_op(client, cell, op_id, wait_ms, label, kind).await
+    scoped_cell_op_with_options(
+        client,
+        cell,
+        scope_path,
+        kind,
+        payload,
+        wait_ms,
+        label,
+        PLANE_JSON_BODY_MAX_BYTES,
+        false,
+    )
+    .await
 }
 
 /// Wait for one already-submitted plane op through the unified lookup.
@@ -3004,7 +3073,7 @@ async fn r2_cell_op(
     wait_ms: u64,
 ) -> Result<serde_json::Value, String> {
     let bucket = vrt_local::plane::id_segment(bucket)?;
-    scoped_cell_op(
+    scoped_cell_op_with_options(
         client,
         cell,
         &format!("r2/buckets/{bucket}"),
@@ -3012,6 +3081,8 @@ async fn r2_cell_op(
         payload,
         wait_ms,
         "r2",
+        PLANE_R2_OP_JSON_BODY_MAX_BYTES,
+        kind == "R2_PUT",
     )
     .await
 }
@@ -3200,7 +3271,13 @@ fn normalize_kv_bulk_put_entry(
     for key in object.keys() {
         if !matches!(
             key.as_str(),
-            "key" | "value" | "expiration" | "expirationTtl" | "expiration_ttl" | "metadata" | "base64"
+            "key"
+                | "value"
+                | "expiration"
+                | "expirationTtl"
+                | "expiration_ttl"
+                | "metadata"
+                | "base64"
         ) {
             return Err(format!("entries[{index}] has unknown field '{key}'"));
         }
@@ -3272,7 +3349,9 @@ fn kv_bulk_delete_payload(raw: &str) -> Result<serde_json::Value, String> {
             key
         } else if let Some(object) = value.as_object() {
             if object.len() != 1 || (object.contains_key("key") == object.contains_key("name")) {
-                return Err(format!("entries[{index}] object may only contain key or name"));
+                return Err(format!(
+                    "entries[{index}] object may only contain key or name"
+                ));
             }
             object
                 .get("key")
@@ -3422,6 +3501,29 @@ async fn cmd_kv_key(args: &[String], pos: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+const R2_VALUE_OPTIONS: &[&str] = &[
+    "--profile",
+    "--bucket",
+    "--prefix",
+    "--cursor",
+    "--limit",
+    "--delimiter",
+    "--output",
+    "--file",
+    "--content-type",
+    "--metadata",
+    "--wait-ms",
+];
+const R2_BARE_OPTIONS: &[&str] = &["--json", "--pipe"];
+
+fn r2_option_args(args: &[String]) -> &[String] {
+    resource_option_args(args)
+}
+
+fn validate_r2_option_syntax(args: &[String]) -> Result<(), String> {
+    validate_resource_option_syntax(args, R2_VALUE_OPTIONS, R2_BARE_OPTIONS, "r2")
+}
+
 fn valid_r2_bucket_name(value: &str) -> Result<(), String> {
     vrt_local::plane::valid_plane_id("r2 bucket name", value)?;
     if value.len() < 3 {
@@ -3431,6 +3533,7 @@ fn valid_r2_bucket_name(value: &str) -> Result<(), String> {
 }
 
 async fn cmd_r2(args: &[String]) -> Result<(), String> {
+    validate_r2_option_syntax(args)?;
     let pos = positional(args);
     if pos.first().is_some_and(|v| v == "object") {
         return cmd_r2_object(args, &pos).await;
@@ -3439,25 +3542,61 @@ async fn cmd_r2(args: &[String]) -> Result<(), String> {
         return Err("usage: of r2 bucket list|create|delete [args] | of r2 object list|head|get|put|delete [args]".into());
     }
     let action = pos.get(1).map(String::as_str).unwrap_or("");
-    let (client, cell, team) = plane_context(args).await?;
+    let arity_ok = match action {
+        "list" | "ls" => pos.len() == 2,
+        "create" | "delete" | "rm" => pos.len() == 3,
+        _ => false,
+    };
+    if !arity_ok {
+        return Err(
+            "usage: of r2 bucket list|create <name>|delete <name> [--profile <name>] [--json]"
+                .into(),
+        );
+    }
+    let allowed: &[&str] = if matches!(action, "delete" | "rm") {
+        &["--wait-ms"]
+    } else {
+        &[]
+    };
+    validate_resource_action_options(args, allowed, "of r2 bucket")?;
+    let options = r2_option_args(args);
+    let (client, cell, team) = plane_context(options).await?;
     let base = format!("/api/v1/cells/{cell}/r2/buckets");
     match action {
-        "list" | "ls" => print_json(&resource_list(&client, &format!("{base}?teamId={team}")).await?),
+        "list" | "ls" => {
+            print_json(&resource_list(&client, &format!("{base}?teamId={team}")).await?)
+        }
         "create" => {
-            let name = pos.get(2).ok_or("usage: of r2 bucket create <name>")?;
+            let name = pos.get(2).expect("arity checked");
             valid_r2_bucket_name(name)?;
             print_json(
                 &client
-                    .post(&base, serde_json::json!({"teamId": team, "bucketName": name}))
+                    .post(
+                        &base,
+                        serde_json::json!({"teamId": team, "bucketName": name}),
+                    )
                     .await?,
             );
         }
         "delete" | "rm" => {
-            let name = pos.get(2).ok_or("usage: of r2 bucket delete <name>")?;
+            let name = pos.get(2).expect("arity checked");
             valid_r2_bucket_name(name)?;
-            print_json(&client.delete(&format!("{base}/{name}")).await?);
+            let segment = vrt_local::plane::id_segment(name)?;
+            let submitted = client.delete(&format!("{base}/{segment}")).await?;
+            if let Some(op_id) = submitted.get("opId").and_then(|v| v.as_str()) {
+                // Proxy-backed buckets detach asynchronously. The catalog row
+                // disappears only after the cell reports that no multipart
+                // upload is still using the remote mapping, so wait and print
+                // the terminal result instead of implying synchronous deletion.
+                let wait_ms = cell_op_wait_ms(options)?;
+                print_json(
+                    &wait_plane_op(&client, &cell, op_id, wait_ms, "r2", "R2_PROXY_DETACH").await?,
+                );
+            } else {
+                print_json(&submitted);
+            }
         }
-        _ => return Err("usage: of r2 bucket list|create|delete [args] | of r2 object list|head|get|put|delete [args]".into()),
+        _ => unreachable!("r2 bucket arity validation rejects unknown actions"),
     }
     Ok(())
 }
@@ -3494,27 +3633,61 @@ fn validate_r2_object_arity(action: &str, len: usize) -> Result<(), String> {
 }
 
 fn r2_bucket_arg(args: &[String]) -> Result<String, String> {
-    let bucket = arg(args, "--bucket").ok_or("r2 object commands require --bucket <name>")?;
+    let bucket = arg(args, "--bucket")
+        .ok_or("r2 object commands require --bucket <name> or an object path <bucket>/<key>")?;
     valid_r2_bucket_name(bucket)?;
     Ok(bucket.to_string())
+}
+
+fn r2_object_target(args: &[String], pos: &[String]) -> Result<(String, Vec<String>), String> {
+    if let Some(bucket) = arg(args, "--bucket") {
+        valid_r2_bucket_name(bucket)?;
+        return Ok((bucket.to_string(), pos[2..].to_vec()));
+    }
+    let object_path = pos
+        .get(2)
+        .ok_or("usage: of r2 object list|head|get|put|delete [args]")?;
+    let Some((bucket, first_key)) = object_path.split_once('/') else {
+        return Err(
+            "r2 object commands require --bucket <name> or an object path <bucket>/<key>".into(),
+        );
+    };
+    valid_r2_bucket_name(bucket)?;
+    let mut keys = Vec::with_capacity(pos.len().saturating_sub(2));
+    keys.push(first_key.to_string());
+    keys.extend(pos[3..].iter().cloned());
+    Ok((bucket.to_string(), keys))
+}
+
+fn bare_option(args: &[String], name: &str) -> bool {
+    args.iter().any(|token| token == name)
 }
 
 fn r2_put_body(args: &[String], pos: &[String]) -> Result<Vec<u8>, String> {
     let inline = pos.get(3);
     let file = arg(args, "--file");
+    let pipe = bare_option(args, "--pipe");
+    let input_count =
+        usize::from(inline.is_some()) + usize::from(file.is_some()) + usize::from(pipe);
+    if input_count > 1 {
+        return Err("use only one of an inline body, --file, or --pipe".into());
+    }
     let body = match (inline, file) {
-        (Some(_), Some(_)) => return Err("use either an inline body or --file, not both".into()),
-        (Some(body), None) => body.as_bytes().to_vec(),
+        (Some(body), None) if !pipe => body.as_bytes().to_vec(),
         (None, Some("-")) | (None, None) => {
+            // `--pipe` is the explicit wrangler spelling of this same stdin
+            // mode; keeping stdin as the default preserves the original `of`
+            // contract and makes `--file -` unambiguous.
             let mut body = Vec::new();
             std::io::stdin()
                 .read_to_end(&mut body)
                 .map_err(|e| format!("read r2 object body from stdin: {e}"))?;
             body
         }
-        (None, Some(path)) => {
+        (None, Some(path)) if !pipe => {
             std::fs::read(path).map_err(|e| format!("read r2 object file '{path}': {e}"))?
         }
+        _ => unreachable!("conflicting r2 put inputs rejected above"),
     };
     if body.len() > 4 * 1024 * 1024 {
         return Err("r2 object body must be at most 4 MiB for control-plane ops".into());
@@ -3559,8 +3732,22 @@ fn r2_put_payload(args: &[String], key: &str, body: Vec<u8>) -> Result<serde_jso
     Ok(payload)
 }
 
-fn print_r2_get_result(result: &serde_json::Value, args: &[String]) -> Result<(), String> {
-    let Some(output) = arg(args, "--output") else {
+fn r2_get_output(args: &[String]) -> Result<Option<String>, String> {
+    let output = arg(args, "--output");
+    let file = arg(args, "--file");
+    let pipe = bare_option(args, "--pipe");
+    let selected = usize::from(output.is_some()) + usize::from(file.is_some()) + usize::from(pipe);
+    if selected > 1 {
+        return Err("use only one of --output, --file, or --pipe for r2 object get".into());
+    }
+    if pipe {
+        return Ok(Some("-".into()));
+    }
+    Ok(output.or(file).map(str::to_string))
+}
+
+fn print_r2_get_result(result: &serde_json::Value, output: Option<&str>) -> Result<(), String> {
+    let Some(output) = output else {
         print_json(result);
         return Ok(());
     };
@@ -3602,47 +3789,67 @@ fn print_r2_get_result(result: &serde_json::Value, args: &[String]) -> Result<()
 async fn cmd_r2_object(args: &[String], pos: &[String]) -> Result<(), String> {
     let action = pos.get(1).map(String::as_str).unwrap_or("");
     validate_r2_object_arity(action, pos.len())?;
-    for (flag, allowed) in [
-        ("--output", "get"),
-        ("--file", "put"),
-        ("--content-type", "put"),
-        ("--metadata", "put"),
-        ("--prefix", "list"),
-        ("--cursor", "list"),
-        ("--limit", "list"),
-        ("--delimiter", "list"),
-    ] {
-        let list_alias = allowed == "list" && action == "ls";
-        if action != allowed && !list_alias && arg(args, flag).is_some() {
-            return Err(format!("{flag} is only valid for r2 object {allowed}"));
-        }
-    }
-    let (client, cell, _team) = plane_context(args).await?;
-    let bucket = r2_bucket_arg(args)?;
-    let wait_ms = cell_op_wait_ms(args)?;
+    let list_action = matches!(action, "list" | "ls");
+    let allowed: &[&str] = match action {
+        "list" | "ls" => &[
+            "--bucket",
+            "--prefix",
+            "--cursor",
+            "--limit",
+            "--delimiter",
+            "--wait-ms",
+        ],
+        "head" => &["--bucket", "--wait-ms"],
+        "get" => &["--bucket", "--output", "--file", "--pipe", "--wait-ms"],
+        "put" => &[
+            "--bucket",
+            "--file",
+            "--pipe",
+            "--content-type",
+            "--metadata",
+            "--wait-ms",
+        ],
+        "delete" | "rm" => &["--bucket", "--wait-ms"],
+        _ => return Err("usage: of r2 object list|head|get|put|delete [args]".into()),
+    };
+    let usage_action = if list_action { "list" } else { action };
+    validate_resource_action_options(args, allowed, &format!("of r2 object {usage_action}"))?;
+    let options = r2_option_args(args);
+    let (bucket, operands) = if list_action {
+        (r2_bucket_arg(options)?, Vec::new())
+    } else {
+        r2_object_target(options, pos)?
+    };
+    let output = if action == "get" {
+        r2_get_output(options)?
+    } else {
+        None
+    };
+    let (client, cell, _team) = plane_context(options).await?;
+    let wait_ms = cell_op_wait_ms(options)?;
     match action {
         "list" | "ls" => {
             let mut payload = serde_json::json!({});
-            if let Some(prefix) = arg(args, "--prefix") {
+            if let Some(prefix) = arg(options, "--prefix") {
                 if prefix.len() > 1024 || prefix.bytes().any(|b| b == 0) {
                     return Err("--prefix must be at most 1024 bytes and contain no NUL".into());
                 }
                 payload["prefix"] = serde_json::json!(prefix);
             }
-            if let Some(cursor) = arg(args, "--cursor") {
+            if let Some(cursor) = arg(options, "--cursor") {
                 if cursor.len() > 1024 || cursor.bytes().any(|b| b == 0) {
                     return Err("--cursor must be at most 1024 bytes and contain no NUL".into());
                 }
                 payload["cursor"] = serde_json::json!(cursor);
             }
-            if let Some(delimiter) = arg(args, "--delimiter") {
+            if let Some(delimiter) = arg(options, "--delimiter") {
                 if delimiter.is_empty() || delimiter.len() > 16 || delimiter.bytes().any(|b| b == 0)
                 {
                     return Err("--delimiter must be 1-16 bytes and contain no NUL".into());
                 }
                 payload["delimiter"] = serde_json::json!(delimiter);
             }
-            if let Some(limit) = num_flag::<u16>(args, "--limit")? {
+            if let Some(limit) = num_flag::<u16>(options, "--limit")? {
                 if limit == 0 || limit > 1000 {
                     return Err("--limit must be 1-1000".into());
                 }
@@ -3651,7 +3858,7 @@ async fn cmd_r2_object(args: &[String], pos: &[String]) -> Result<(), String> {
             print_json(&r2_cell_op(&client, &cell, &bucket, "R2_LIST", payload, wait_ms).await?);
         }
         "head" | "get" => {
-            let key = pos.get(2).expect("arity checked");
+            let key = operands.first().expect("head/get target checked");
             validate_r2_key(key)?;
             let kind = if action == "head" {
                 "R2_HEAD"
@@ -3668,24 +3875,27 @@ async fn cmd_r2_object(args: &[String], pos: &[String]) -> Result<(), String> {
             )
             .await?;
             if action == "get" {
-                print_r2_get_result(&result, args)?;
+                print_r2_get_result(&result, output.as_deref())?;
             } else {
                 print_json(&result);
             }
         }
         "put" => {
-            let key = pos.get(2).expect("arity checked");
-            let body = r2_put_body(args, pos)?;
-            let payload = r2_put_payload(args, key, body)?;
+            let key = operands.first().expect("put target checked");
+            let body = r2_put_body(options, pos)?;
+            let payload = r2_put_payload(options, key, body)?;
             print_json(&r2_cell_op(&client, &cell, &bucket, "R2_PUT", payload, wait_ms).await?);
         }
         "delete" | "rm" => {
-            let keys = &pos[2..];
-            if keys.len() > 1000 {
+            if operands.len() > 1000 {
                 return Err("r2 object delete accepts at most 1000 keys".into());
             }
-            for key in keys {
+            let mut seen = std::collections::BTreeSet::new();
+            for key in &operands {
                 validate_r2_key(key)?;
+                if !seen.insert(key) {
+                    return Err(format!("duplicate r2 object key '{key}'"));
+                }
             }
             print_json(
                 &r2_cell_op(
@@ -3693,7 +3903,7 @@ async fn cmd_r2_object(args: &[String], pos: &[String]) -> Result<(), String> {
                     &cell,
                     &bucket,
                     "R2_DELETE",
-                    serde_json::json!({"keys": keys}),
+                    serde_json::json!({"keys": operands}),
                     wait_ms,
                 )
                 .await?,
@@ -5627,16 +5837,14 @@ async fn cmd_deploy_plane_inner(
         body["quotas"] = quotas;
     }
     if !durable_objects.classes.is_empty() {
-        body["durableObjectClasses"] = serde_json::json!(
-            durable_objects
-                .classes
-                .iter()
-                .map(|class| serde_json::json!({
-                    "className": class.class_name,
-                    "enableSql": class.enable_sql,
-                }))
-                .collect::<Vec<_>>()
-        );
+        body["durableObjectClasses"] = serde_json::json!(durable_objects
+            .classes
+            .iter()
+            .map(|class| serde_json::json!({
+                "className": class.class_name,
+                "enableSql": class.enable_sql,
+            }))
+            .collect::<Vec<_>>());
     }
     if let Some(assets) = &assets_config {
         if let Some(routing) = assets.routing {
@@ -6891,30 +7099,26 @@ mod tests {
         assert!(err.contains("standalone management"), "{err}");
         assert!(err.contains("--team"), "{err}");
 
-        assert!(
-            check_deploy_target_flag_mix(&argv(&[
-                "--url",
-                "http://127.0.0.1:9090",
-                "--token-file",
-                "mgmt-token",
-            ]))
-            .is_ok()
-        );
-        assert!(
-            check_deploy_target_flag_mix(&argv(&[
-                "--profile",
-                "prod",
-                "--site",
-                "http://127.0.0.1:8787",
-                "--token-file",
-                "plane-token",
-                "--cell",
-                "local",
-                "--team",
-                "ci",
-            ]))
-            .is_ok()
-        );
+        assert!(check_deploy_target_flag_mix(&argv(&[
+            "--url",
+            "http://127.0.0.1:9090",
+            "--token-file",
+            "mgmt-token",
+        ]))
+        .is_ok());
+        assert!(check_deploy_target_flag_mix(&argv(&[
+            "--profile",
+            "prod",
+            "--site",
+            "http://127.0.0.1:8787",
+            "--token-file",
+            "plane-token",
+            "--cell",
+            "local",
+            "--team",
+            "ci",
+        ]))
+        .is_ok());
     }
 
     #[test]
@@ -6939,21 +7143,37 @@ mod tests {
         let unknown = validate_kv_option_syntax(&argv(&["key", "get", "k", "--namespaec-id", "x"]))
             .unwrap_err();
         assert!(unknown.contains("unknown kv option"), "{unknown}");
-        let missing = validate_kv_option_syntax(&argv(&["key", "get", "k", "--namespace"]))
-            .unwrap_err();
+        let missing =
+            validate_kv_option_syntax(&argv(&["key", "get", "k", "--namespace"])).unwrap_err();
         assert!(missing.contains("requires a value"), "{missing}");
         let duplicate = validate_kv_option_syntax(&argv(&[
-            "key", "get", "k", "--namespace", "one", "--namespace=two",
+            "key",
+            "get",
+            "k",
+            "--namespace",
+            "one",
+            "--namespace=two",
         ]))
         .unwrap_err();
         assert!(duplicate.contains("duplicate --namespace"), "{duplicate}");
         let irrelevant = validate_kv_action_options(
-            &argv(&["key", "get", "k", "--namespace", "cache", "--expiration", "9999999999"]),
+            &argv(&[
+                "key",
+                "get",
+                "k",
+                "--namespace",
+                "cache",
+                "--expiration",
+                "9999999999",
+            ]),
             &["--namespace-id", "--namespace", "--wait-ms"],
             "of kv key",
         )
         .unwrap_err();
-        assert!(irrelevant.contains("--expiration is not valid"), "{irrelevant}");
+        assert!(
+            irrelevant.contains("--expiration is not valid"),
+            "{irrelevant}"
+        );
     }
 
     #[test]
@@ -6983,10 +7203,9 @@ mod tests {
 
     #[test]
     fn kv_bulk_accepts_wrangler_field_names_and_stays_text_only() {
-        let payload = kv_bulk_put_payload(
-            r#"[{"key":"a","value":"v","expiration_ttl":60,"base64":false}]"#,
-        )
-        .unwrap();
+        let payload =
+            kv_bulk_put_payload(r#"[{"key":"a","value":"v","expiration_ttl":60,"base64":false}]"#)
+                .unwrap();
         let entry = &payload["entries"][0];
         assert_eq!(entry["expirationTtl"], 60);
         assert!(entry.get("expiration_ttl").is_none());
@@ -6996,13 +7215,137 @@ mod tests {
             r#"[{"key":"a","value":"v","expiration_ttl":60,"expirationTtl":120}]"#,
         )
         .unwrap_err();
-        assert!(conflict.contains("both expiration_ttl and expirationTtl"), "{conflict}");
-        let binary = kv_bulk_put_payload(r#"[{"key":"a","value":"AA==","base64":true}]"#)
-            .unwrap_err();
+        assert!(
+            conflict.contains("both expiration_ttl and expirationTtl"),
+            "{conflict}"
+        );
+        let binary =
+            kv_bulk_put_payload(r#"[{"key":"a","value":"AA==","base64":true}]"#).unwrap_err();
         assert!(binary.contains("not supported"), "{binary}");
 
         let delete = kv_bulk_delete_payload(r#"["a",{"name":"b"}]"#).unwrap();
         assert_eq!(delete["keys"], serde_json::json!(["a", "b"]));
+    }
+
+    #[test]
+    fn r2_option_syntax_is_strict_and_action_aware() {
+        let unknown =
+            validate_r2_option_syntax(&argv(&["object", "get", "k", "--buckt", "x"])).unwrap_err();
+        assert!(unknown.contains("unknown r2 option"), "{unknown}");
+        let missing =
+            validate_r2_option_syntax(&argv(&["object", "get", "k", "--bucket"])).unwrap_err();
+        assert!(missing.contains("--bucket requires a value"), "{missing}");
+        let duplicate = validate_r2_option_syntax(&argv(&[
+            "object",
+            "get",
+            "k",
+            "--bucket",
+            "one",
+            "--bucket=two",
+        ]))
+        .unwrap_err();
+        assert!(duplicate.contains("duplicate --bucket"), "{duplicate}");
+        let bare_value =
+            validate_r2_option_syntax(&argv(&["object", "put", "k", "--pipe=true"])).unwrap_err();
+        assert!(bare_value.contains("does not take a value"), "{bare_value}");
+        let irrelevant = validate_resource_action_options(
+            &argv(&[
+                "object",
+                "get",
+                "k",
+                "--bucket",
+                "media",
+                "--content-type",
+                "text/plain",
+            ]),
+            &["--bucket", "--output", "--file", "--pipe", "--wait-ms"],
+            "of r2 object get",
+        )
+        .unwrap_err();
+        assert!(
+            irrelevant.contains("--content-type is not valid"),
+            "{irrelevant}"
+        );
+    }
+
+    #[test]
+    fn r2_object_target_supports_wrangler_object_path_and_end_of_options() {
+        let args = argv(&["object", "get", "media/dir/file.bin"]);
+        let pos = positional(&args);
+        let (bucket, operands) = r2_object_target(r2_option_args(&args), &pos).unwrap();
+        assert_eq!(bucket, "media");
+        assert_eq!(operands, vec!["dir/file.bin"]);
+
+        let args = argv(&["object", "get", "--bucket", "media", "--", "--dash-key"]);
+        let pos = positional(&args);
+        assert_eq!(pos, vec!["object", "get", "--dash-key"]);
+        let (bucket, operands) = r2_object_target(r2_option_args(&args), &pos).unwrap();
+        assert_eq!(bucket, "media");
+        assert_eq!(operands, vec!["--dash-key"]);
+
+        let args = argv(&["object", "get", "key-without-slash"]);
+        let pos = positional(&args);
+        let err = r2_object_target(r2_option_args(&args), &pos).unwrap_err();
+        assert!(err.contains("require --bucket"), "{err}");
+    }
+
+    #[test]
+    fn r2_put_payload_is_byte_exact_and_validates_metadata() {
+        use base64::Engine;
+        let bytes = [0, 1, 2, 0xff, 0xfe, b'z'];
+        let payload = r2_put_payload(
+            &argv(&[
+                "--content-type",
+                "application/octet-stream",
+                "--metadata",
+                "{\"a\":\"b\"}",
+            ]),
+            "bin.dat",
+            bytes.to_vec(),
+        )
+        .unwrap();
+        let encoded = payload["bodyBase64"].as_str().unwrap();
+        assert_eq!(
+            base64::engine::general_purpose::STANDARD
+                .decode(encoded)
+                .unwrap(),
+            bytes
+        );
+        assert_eq!(payload["contentType"], "application/octet-stream");
+        assert_eq!(payload["customMetadata"]["a"], "b");
+
+        let bad =
+            r2_put_payload(&argv(&["--metadata", "{\"n\":1}"]), "bin.dat", vec![]).unwrap_err();
+        assert!(bad.contains("values must be strings"), "{bad}");
+        let bad_type =
+            r2_put_payload(&argv(&["--content-type", "bad\ntype"]), "bin.dat", vec![]).unwrap_err();
+        assert!(bad_type.contains("--content-type"), "{bad_type}");
+    }
+
+    #[test]
+    fn r2_input_and_output_mode_conflicts_are_explicit() {
+        let pos = argv(&["object", "put", "key", "inline"]);
+        let err = r2_put_body(&argv(&["--file", "x", "--pipe"]), &pos).unwrap_err();
+        assert!(err.contains("use only one"), "{err}");
+        let err = r2_get_output(&argv(&["--output", "x", "--pipe"])).unwrap_err();
+        assert!(err.contains("use only one"), "{err}");
+        assert_eq!(r2_get_output(&argv(&["--pipe"])).unwrap(), Some("-".into()));
+        assert_eq!(
+            r2_get_output(&argv(&["--file", "out.bin"])).unwrap(),
+            Some("out.bin".into())
+        );
+    }
+
+    #[test]
+    fn r2_max_inline_object_crosses_the_route_specific_json_budget() {
+        let body = vec![0xa5; 4 * 1024 * 1024];
+        let payload = r2_put_payload(&argv(&[]), "large.bin", body).unwrap();
+        let encoded_len = payload["bodyBase64"].as_str().unwrap().len();
+        assert!(encoded_len > PLANE_JSON_BODY_MAX_BYTES);
+        let body =
+            scoped_cell_op_body("R2_PUT", payload, PLANE_R2_OP_JSON_BODY_MAX_BYTES, "r2").unwrap();
+        let serialized = serde_json::to_vec(&body).unwrap().len();
+        assert!(serialized < PLANE_R2_OP_JSON_BODY_MAX_BYTES);
     }
 
     #[test]
