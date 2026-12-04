@@ -60,6 +60,11 @@ pub enum Deny {
     StartupUnsupported,
     UpstreamConnect,
     UpstreamAuth,
+    /// The upstream's TLS posture does not match the credential's
+    /// `sslmode` — handshake failure, verification failure, or the
+    /// server refusing SSL under a mode that mandates it. Never a
+    /// silent plaintext fallback.
+    UpstreamTls,
     /// MIG-15 r2: tenant is in a migration read-only window —
     /// render-inputs withhold TCP creds + emit `tcp_blocked`; proxy
     /// denies typed, sweeper kills live sessions within one interval.
@@ -87,6 +92,7 @@ impl Deny {
             Self::StartupUnsupported => "PG_STARTUP_UNSUPPORTED",
             Self::UpstreamConnect => "PG_UPSTREAM_CONNECT",
             Self::UpstreamAuth => "PG_UPSTREAM_AUTH",
+            Self::UpstreamTls => "PG_UPSTREAM_TLS",
             Self::MigrationReadOnly => "PG_MIGRATION_READ_ONLY",
             Self::HandshakeTimeout => "PG_HANDSHAKE_TIMEOUT",
             Self::IdleTimeout => "PG_IDLE_TIMEOUT",
@@ -273,6 +279,7 @@ impl PgProxy {
                 Deny::StartupUnsupported => "startup_unsupported",
                 Deny::UpstreamConnect => "upstream_connect",
                 Deny::UpstreamAuth => "upstream_auth",
+                Deny::UpstreamTls => "upstream_tls",
                 Deny::MigrationReadOnly => "migration_read_only",
                 Deny::HandshakeTimeout => "handshake_timeout",
                 Deny::PoolExhausted => "connection_limit",
@@ -590,6 +597,7 @@ impl PgProxy {
 fn upstream_deny(err: WireError) -> Deny {
     match err {
         WireError::Auth => Deny::UpstreamAuth,
+        WireError::Tls => Deny::UpstreamTls,
         WireError::Connect | WireError::Protocol => Deny::UpstreamConnect,
     }
 }
@@ -608,7 +616,12 @@ enum SessionConn {
 impl SessionConn {
     /// Backend read/write halves — one call so both borrows stay
     /// disjoint.
-    fn halves(&mut self) -> (&mut OwnedReadHalf, &mut OwnedWriteHalf) {
+    fn halves(
+        &mut self,
+    ) -> (
+        &mut tokio::io::ReadHalf<pgwire::UpstreamStream>,
+        &mut tokio::io::WriteHalf<pgwire::UpstreamStream>,
+    ) {
         match self {
             Self::Direct(conn) => (&mut conn.rd, &mut conn.wr),
             Self::Pooled { conn, .. } => conn.halves(),

@@ -42,6 +42,62 @@ The listener plus per-session limits are configured in `[pgProxy]`
 `maxSessions` 256, `maxSessionsPerBinding` 8 — defaults in
 `vrt-provider/src/config.rs`).
 
+### Upstream TLS (`sslmode`)
+
+The proxy honors libpq-style `sslmode` semantics on the upstream
+connection to the origin database. The posture travels inside the
+provider-held credential payload (`tcp.sslmode` in
+`pg-credentials.json`, render-inputs channel or hand-written in
+standalone mode) — never in the isolate. The vocabulary is exactly
+libpq's; an unknown value fails the credential file closed rather than
+being silently reinterpreted:
+
+| `sslmode` | upstream transport |
+| --- | --- |
+| `disable` | plaintext only; a server mandating SSL rejects the startup |
+| `allow` | plaintext first, TLS (encryption-only) when that fails |
+| `prefer` | TLS when the server offers it, plaintext on an explicit `N` — **default when absent** |
+| `require` | TLS mandatory, encryption-only — with `sslrootcert` present it verifies the chain like `verify-ca` (libpq's legacy upgrade) |
+| `verify-ca` | TLS mandatory; the certificate chain must verify against the trusted roots, the name is NOT checked |
+| `verify-full` | TLS mandatory; chain plus hostname verification against the origin host |
+
+`tcp.sslrootcert` (optional) is a PEM-encoded CA certificate bundle
+pinning the upstream's chain: when present it replaces the platform
+root store (Mozilla roots, same source as the provider's other TLS
+egress) — it is never additive, or pinning would be meaningless. A
+present-but-unparseable pin fails the connection closed.
+
+Security properties enforced in `vrt-provider/src/pgwire.rs`:
+
+- No silent downgrade. Once the server answers `S` to the SSLRequest,
+  every TLS failure is terminal even under `prefer` — plaintext retry
+  after `S` would be exactly the downgrade an SSL-stripping attacker
+  triggers. `prefer`'s plaintext fallback exists only on the server's
+  explicit `N` answer (the libpq semantics), plus a pre-answer retry
+  for servers too old to know the packet.
+- `prefer` as the default mirrors libpq and is the only non-breaking
+  posture for cluster-internal plaintext endpoints; users who paste a
+  provider connection string with `sslmode=require`/`verify-full` get
+  exactly what they asked for.
+- Encryption-only modes (`prefer`/`require`/`allow` without a pin)
+  verify TLS handshake signatures but not the certificate chain —
+  the documented libpq meaning, protection against passive observers,
+  not active MITM.
+- `verify-full` uses the origin host verbatim as the expected name:
+  IP literals match IP SANs, anything else must be a valid DNS name.
+- TLS failures surface as a typed session error
+  (`vrt pgproxy PG_UPSTREAM_TLS`), distinct from connect/auth failures
+  — a mismatched origin TLS posture is debuggable at the client.
+- Pool keys include the sslmode and the CA pin: a `verify-full`
+  session never inherits a plaintext or differently-verified parked
+  backend connection.
+
+Known limitation: SCRAM channel binding (`channel_binding=require` in
+some provider strings) is not implemented — `verify-ca`/`verify-full`
+already bind the session to the authenticated upstream, but a strict
+`channel_binding` contract is a control-plane validation decision, not
+something the runtime silently drops.
+
 ### Session pooling
 
 `[hyperdrive.pool]` turns on a proxy-side **session pool**: when a
@@ -200,12 +256,23 @@ error.
 - `vrt-provider/tests/pgproxy_pool.rs` — session pool against a real
   PostgreSQL 16: backend reuse via `pg_backend_pid()`, `DISCARD ALL`
   state reset, `maxConnections = 1` queue timeout and tenant isolation.
+- `vrt-provider/tests/pgproxy_tls.rs` — sslmode against a real
+  SSL-enabled PostgreSQL 16: `pg_stat_ssl` proof of the negotiated
+  transport per mode, verify-full CA pinning, SCRAM over TLS.
+- `vrt-provider/src/pgwire.rs` (tests) — the full sslmode negotiation
+  matrix against TLS-capable mock upstreams, including the no-downgrade-
+  after-`S` guarantee.
 - `vrt-provider/tests/startup_config_rv72.rs` — `[hyperdrive.pool]`
   bounds, unknown keys and orphan sections fail closed.
 - `facade/test/pg.test.mjs` — `pg` facade contract tests.
 
 ## Changelog
 
+- 2026-12-02: Upstream TLS honors libpq `sslmode`/`sslrootcert` from the
+  provider-held credential (`disable`/`allow`/`prefer`/`require`/
+  `verify-ca`/`verify-full`, default `prefer`), with verify-full hostname
+  checking, CA pinning, no post-`S` plaintext fallback, a typed
+  `PG_UPSTREAM_TLS` session error, and TLS posture in the pool key.
 - 2026-12-01: Control-plane deploy/resource management: team/cell-scoped
   plane Hyperdrive resolution, write-only credential rotation, credential
   fail-closed validation, and referenced-resource delete protection.

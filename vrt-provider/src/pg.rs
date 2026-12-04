@@ -142,6 +142,79 @@ pub struct PgTcpCredential {
     pub password: String,
     /// Target database name (tenant DB).
     pub database: String,
+    /// TLS posture of the upstream connection, libpq `sslmode`
+    /// semantics (`disable`/`allow`/`prefer`/`require`/`verify-ca`/
+    /// `verify-full`). Absent means `prefer` — the libpq default and
+    /// the only non-breaking posture for cluster-internal plaintext
+    /// endpoints. An unknown value fails the whole credential file
+    /// closed: a TLS posture must never be silently reinterpreted.
+    #[serde(default)]
+    pub sslmode: Option<SslMode>,
+    /// PEM-encoded CA certificate(s) pinning the upstream's chain
+    /// (libpq `sslrootcert` semantics). When present it replaces the
+    /// platform root store for `verify-ca`/`verify-full`, and — libpq
+    /// backwards-compatible upgrade — turns `require` into `verify-ca`.
+    /// A present-but-unparseable value fails the connection closed.
+    #[serde(default)]
+    pub sslrootcert: Option<String>,
+}
+
+/// libpq `sslmode` values — the wire vocabulary is exactly libpq's, so
+/// provider connection strings map one-to-one. Deserialization fails
+/// closed on any other string (including case variations: libpq itself
+/// is case-sensitive lowercase).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum SslMode {
+    /// Never use TLS; a server that mandates SSL rejects the startup.
+    Disable,
+    /// Try plaintext first, TLS (encryption-only) when that fails.
+    Allow,
+    /// TLS when the server offers it, plaintext otherwise — the libpq
+    /// default. Encryption-only (no certificate verification).
+    Prefer,
+    /// TLS mandatory, encryption-only — unless `sslrootcert` is set,
+    /// which upgrades verification to `verify-ca` (libpq legacy rule).
+    Require,
+    /// TLS mandatory; the chain must verify against the trusted roots.
+    /// The certificate name is NOT checked.
+    VerifyCa,
+    /// TLS mandatory; chain plus hostname verification against the
+    /// origin host.
+    VerifyFull,
+}
+
+impl SslMode {
+    /// Wire string (libpq parameter value).
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Disable => "disable",
+            Self::Allow => "allow",
+            Self::Prefer => "prefer",
+            Self::Require => "require",
+            Self::VerifyCa => "verify-ca",
+            Self::VerifyFull => "verify-full",
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for SslMode {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let s = String::deserialize(deserializer)?;
+        match s.as_str() {
+            "disable" => Ok(Self::Disable),
+            "allow" => Ok(Self::Allow),
+            "prefer" => Ok(Self::Prefer),
+            "require" => Ok(Self::Require),
+            "verify-ca" => Ok(Self::VerifyCa),
+            "verify-full" => Ok(Self::VerifyFull),
+            _ => Err(serde::de::Error::custom(format!(
+                "unknown sslmode {s:?} — expected disable/allow/prefer/require/verify-ca/verify-full"
+            ))),
+        }
+    }
 }
 
 /// File shape: `{tenants: {teamId: {credentialRef: PgCredential}}}`.
@@ -881,5 +954,76 @@ mod tests {
         .unwrap();
         let seen = seen.lock().await;
         assert_eq!(seen[0].read_only_header.as_deref(), Some("true"));
+    }
+
+    #[test]
+    fn tcp_sslmode_parses_the_libpq_vocabulary() {
+        for (wire, want) in [
+            ("disable", SslMode::Disable),
+            ("allow", SslMode::Allow),
+            ("prefer", SslMode::Prefer),
+            ("require", SslMode::Require),
+            ("verify-ca", SslMode::VerifyCa),
+            ("verify-full", SslMode::VerifyFull),
+        ] {
+            let doc = format!(
+                r#"{{"host":"h","port":5432,"user":"u","password":"p","database":"d","sslmode":"{wire}"}}"#
+            );
+            let tcp: PgTcpCredential =
+                serde_json::from_str(&doc).unwrap_or_else(|e| panic!("{wire}: {e}"));
+            assert_eq!(tcp.sslmode, Some(want));
+            assert_eq!(tcp.sslrootcert, None);
+        }
+    }
+
+    #[test]
+    fn tcp_absent_sslmode_stays_absent() {
+        let tcp: PgTcpCredential = serde_json::from_str(
+            r#"{"host":"h","port":5432,"user":"u","password":"p","database":"d"}"#,
+        )
+        .unwrap();
+        assert_eq!(tcp.sslmode, None, "absent means the runtime default");
+        assert_eq!(tcp.sslrootcert, None);
+    }
+
+    #[test]
+    fn tcp_unknown_sslmode_fails_closed() {
+        // Case variations and non-vocabulary values are all rejections:
+        // a TLS posture must never be silently reinterpreted.
+        for bad in ["REQUIRE", "Require", "prefer ", "ssl", "true", "0"] {
+            let doc = format!(
+                r#"{{"host":"h","port":5432,"user":"u","password":"p","database":"d","sslmode":"{bad}"}}"#
+            );
+            assert!(
+                serde_json::from_str::<PgTcpCredential>(&doc).is_err(),
+                "{bad:?} must fail closed"
+            );
+        }
+        // A non-string type is equally rejected.
+        assert!(serde_json::from_str::<PgTcpCredential>(
+            r#"{"host":"h","port":5432,"user":"u","password":"p","database":"d","sslmode":true}"#
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn tcp_sslrootcert_roundtrips_and_unknown_fields_still_fail() {
+        let pem = "-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----\n";
+        let doc = serde_json::json!({
+            "host": "h",
+            "port": 5432,
+            "user": "u",
+            "password": "p",
+            "database": "d",
+            "sslrootcert": pem,
+        })
+        .to_string();
+        let tcp: PgTcpCredential = serde_json::from_str(&doc).unwrap();
+        assert_eq!(tcp.sslrootcert.as_deref(), Some(pem));
+        // deny_unknown_fields is unchanged: anything else is a rejection.
+        assert!(serde_json::from_str::<PgTcpCredential>(
+            r#"{"host":"h","port":5432,"user":"u","password":"p","database":"d","sslcert":"x"}"#
+        )
+        .is_err());
     }
 }
