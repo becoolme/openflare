@@ -1283,13 +1283,13 @@ fn render_queue_cfg_full(
         log_tail: vrt_config::LogTailParams::default(),
     };
     let out = render_tenant_config(&TenantRenderInput {
-    std::fs::create_dir_all(dir.join("sock")).unwrap();
         tenant: &tenant,
         revision: 1,
         bundles: &[bundle],
         params: &params,
     })
     .unwrap();
+    std::fs::create_dir_all(dir.join("sock")).unwrap();
     assert!(out.text.contains("facade-queue"), "{}", out.text);
 
     let manifest_doc: serde_json::Value = serde_json::from_str(
@@ -2026,7 +2026,6 @@ fn render_do_cfg(dir: &Path, port: u16) -> (PathBuf, Vec<String>, PathBuf, Strin
         log_tail: vrt_config::LogTailParams::default(),
     };
     let out = render_tenant_config(&TenantRenderInput {
-    std::fs::create_dir_all(dir.join("sock")).unwrap();
         tenant: &tenant,
         revision: 1,
         bundles: &[bundle],
