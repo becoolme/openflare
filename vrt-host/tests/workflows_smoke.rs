@@ -219,6 +219,7 @@ fn spawn(bin: &Path, cfg: &Path, dir: &Path, wfdel_port: Option<u16>) -> WorkerP
     }
     cmd.arg(cfg).arg("--experimental");
     std::fs::create_dir_all(dir.join("sock")).unwrap();
+    for e in std::fs::read_dir(dir.join("sock")).unwrap() { let _ = std::fs::remove_file(e.unwrap().path()); }
     cmd.current_dir(dir);
     let child = cmd
         .stdout(Stdio::from(log))
@@ -460,6 +461,7 @@ fn render_write(dir: &Path, port: u16, wfops_port: u16, wfdel_port: Option<u16>)
     };
     let out = render_tenant_config(&input).unwrap();
     std::fs::create_dir_all(dir.join("sock")).unwrap();
+    for e in std::fs::read_dir(dir.join("sock")).unwrap() { let _ = std::fs::remove_file(e.unwrap().path()); }
 
     // Emit invariants on the REAL text: engine + wrapped + loopback.
     assert!(
@@ -1381,6 +1383,7 @@ fn render_write_cross(dir: &Path, x_port: u16, y_port: u16, wfops_port: u16) -> 
     };
     let out = render_tenant_config(&input).unwrap();
     std::fs::create_dir_all(dir.join("sock")).unwrap();
+    for e in std::fs::read_dir(dir.join("sock")).unwrap() { let _ = std::fs::remove_file(e.unwrap().path()); }
 
     // Emit invariants: the engine is keyed under the DEFINING worker;
     // X's binding is a designator into it; USER_WORKFLOW resolves the
