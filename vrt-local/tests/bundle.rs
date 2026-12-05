@@ -76,16 +76,17 @@ fn rule_typed_import_stays_external_wire_module() {
     )
     .unwrap();
     let g = gather_dir_for_env(&d, None).unwrap();
-    // Rolldown emits the same-dir import as bare `a.txt` — an exact
-    // module-name match for workerd.
+    // The emitted chunk imports `./a.txt`, which workerd resolves
+    // against the importer `src/index.ts` — the module is keyed by
+    // exactly that resolution, `src/a.txt`.
     assert_eq!(
         g.files.keys().cloned().collect::<Vec<_>>(),
-        vec!["a.txt".to_string(), "src/index.ts".to_string()]
+        vec!["src/a.txt".to_string(), "src/index.ts".to_string()]
     );
     let main_src = String::from_utf8(g.files["src/index.ts"].clone()).unwrap();
     assert!(main_src.contains("a.txt"), "{main_src}");
     let types = pack_types(&d);
-    assert_eq!(types["a.txt"], "text");
+    assert_eq!(types["src/a.txt"], "text");
     assert_eq!(types["src/index.ts"], "esModule");
     let _ = fs::remove_dir_all(&d);
 }

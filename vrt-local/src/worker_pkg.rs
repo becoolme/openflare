@@ -1351,16 +1351,14 @@ fn gather_bundled(
     let rule_prefix_c = root_prefix.clone();
     let is_rule: std::sync::Arc<dyn Fn(&str) -> bool + Send + Sync> =
         std::sync::Arc::new(move |rel: &str| {
-            // Rule globs evaluate the module-root-relative path, but a
-            // rule file can escape the module root (`../index_bg.wasm`
-            // from an entry in a subdirectory — the workers-rs layout).
-            // Falling back to the full project-relative path keeps such
-            // files rule-typed; `**/` globs match either spelling.
-            let eval = rel.strip_prefix(&rule_prefix_c).unwrap_or(rel);
-            rules.iter().any(|(_, globs)| {
-                globs
+            // Scan-side additional modules stay strictly below the
+            // module root (CF `find_additional_modules` traverses
+            // `base_dir` only) — imported files escaping the root are
+            // the bundler's externals concern, not this scan's.
+            rel.strip_prefix(&rule_prefix_c).is_some_and(|eval| {
+                rules
                     .iter()
-                    .any(|g| glob_match(g, eval) || glob_match(g, rel))
+                    .any(|(_, globs)| globs.iter().any(|g| glob_match(g, eval)))
             })
         });
     let main = meta.main_module.clone();
