@@ -37,6 +37,7 @@ fn mode_of(path: &Path) -> u32 {
 
 fn desired_for(host: &str) -> snapshot_protocol::compute_desired::ComputeDesired {
     snapshot_protocol::compute_desired::ComputeDesired {
+        container_deletions: Vec::new(),
         schema_version: 1,
         cell_id: "cell".into(),
         revision: 1,

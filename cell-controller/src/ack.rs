@@ -313,6 +313,14 @@ pub struct AckCapabilities {
     /// it. Omitted while false (rolling upgrade).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub browser: bool,
+    /// Standalone containers (tenant `networks` / `standaloneContainers`,
+    /// worker `networkId`, `containerService` bindings, top-level
+    /// `containerDeletions`). Claimed only when the operator configured a
+    /// `[standalone]` runner delivery dir — a cell without it would verify
+    /// the snapshot but never run the containers, so the control plane
+    /// refuses to publish them there (fail closed). Omitted while false.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub standalone_containers: bool,
 }
 
 /// Server-side bound for `reason` (zod `.max(256)`) — an oversized
@@ -596,6 +604,23 @@ mod tests {
         let wire = serde_json::to_value(&report).unwrap();
         assert_eq!(
             wire["capabilities"]["containerRegistryCredentials"],
+            serde_json::json!(true)
+        );
+    }
+
+    #[test]
+    fn standalone_containers_bit_is_explicit_and_camel_cased() {
+        let mut capabilities = AckCapabilities::default();
+        let mut report = report(None);
+        report.capabilities = Some(capabilities);
+        let wire = serde_json::to_value(&report).unwrap();
+        assert!(wire["capabilities"].get("standaloneContainers").is_none());
+
+        capabilities.standalone_containers = true;
+        report.capabilities = Some(capabilities);
+        let wire = serde_json::to_value(&report).unwrap();
+        assert_eq!(
+            wire["capabilities"]["standaloneContainers"],
             serde_json::json!(true)
         );
     }

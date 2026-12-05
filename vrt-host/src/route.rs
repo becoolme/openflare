@@ -324,13 +324,17 @@ mod tests {
             outbound_connections: 0,
         };
         ComputeDesired {
+            container_deletions: Vec::new(),
             schema_version: 1,
             cell_id: "cell".into(),
             revision: 3,
             tenants: vec![TenantDesired {
+                networks: Vec::new(),
+                standalone_containers: Vec::new(),
                 tenant_id: "t1".into(),
                 workers: vec![
                     WorkerDesired {
+                        network_id: None,
                         cache: None,
                         containers: vec![],
                         worker_id: "w1".into(),
@@ -351,6 +355,7 @@ mod tests {
                         preview: None,
                     },
                     WorkerDesired {
+                        network_id: None,
                         cache: None,
                         containers: vec![],
                         worker_id: "w1.pv01234567".into(),
@@ -372,6 +377,7 @@ mod tests {
                         }),
                     },
                     WorkerDesired {
+                        network_id: None,
                         cache: None,
                         containers: vec![],
                         worker_id: "w2".into(),
@@ -490,13 +496,17 @@ mod tests {
         // A worker whose production hostname is EXACTLY what the derived
         // preview host would be. First-wins keeps production semantics.
         let desired = ComputeDesired {
+            container_deletions: Vec::new(),
             schema_version: 1,
             cell_id: "cell".into(),
             revision: 1,
             tenants: vec![TenantDesired {
+                networks: Vec::new(),
+                standalone_containers: Vec::new(),
                 tenant_id: "t1".into(),
                 workers: vec![
                     WorkerDesired {
+                        network_id: None,
                         cache: None,
                         containers: vec![],
                         worker_id: "w1".into(),
@@ -517,6 +527,7 @@ mod tests {
                         preview: None,
                     },
                     WorkerDesired {
+                        network_id: None,
                         cache: None,
                         containers: vec![],
                         worker_id: "w1.pv01234567".into(),
@@ -555,12 +566,16 @@ mod tests {
     #[test]
     fn table_is_exact_match_only() {
         let desired = ComputeDesired {
+            container_deletions: Vec::new(),
             schema_version: 1,
             cell_id: "cell".into(),
             revision: 1,
             tenants: vec![snapshot_protocol::compute_desired::TenantDesired {
+                networks: Vec::new(),
+                standalone_containers: Vec::new(),
                 tenant_id: "t1".into(),
                 workers: vec![snapshot_protocol::compute_desired::WorkerDesired {
+                    network_id: None,
                     cache: None,
                     containers: vec![],
                     worker_id: "w1".into(),

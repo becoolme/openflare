@@ -228,6 +228,10 @@ pub struct CellController {
     /// Per-tenant DO takeover status, refreshed by every probe tick and
     /// read by the cell reporter.
     takeover: Arc<crate::pod_exclusion::TakeoverView>,
+    /// Standalone containers runner delivery (`[standalone]`). `None` ⇒
+    /// the cell does not run standalone containers; a snapshot that still
+    /// carries them ACKs `PARTIAL standalone-unsupported` (fail closed).
+    standalone: Option<Arc<dyn crate::standalone::StandaloneSink>>,
 }
 
 impl CellController {
@@ -253,6 +257,32 @@ impl CellController {
             state: Arc::new(Mutex::new(ControllerState::default())),
             health,
             takeover: Arc::new(crate::pod_exclusion::TakeoverView::default()),
+            standalone: None,
+        }
+    }
+
+    /// Attach the standalone-containers runner delivery sink.
+    pub fn with_standalone(mut self, sink: Arc<dyn crate::standalone::StandaloneSink>) -> Self {
+        self.standalone = Some(sink);
+        self
+    }
+
+    /// Hand the verified snapshot's standalone projection to the runner.
+    /// `Some(reason)` when the revision cannot be fully applied here.
+    fn deliver_standalone(
+        &self,
+        desired: &ComputeDesired,
+        envelope_digest: &str,
+    ) -> Option<&'static str> {
+        match &self.standalone {
+            Some(sink) => sink
+                .deliver(&crate::standalone::project(desired, envelope_digest))
+                .err()
+                .map(|_| "standalone-delivery-failed"),
+            None if crate::standalone::has_standalone_content(desired) => {
+                Some("standalone-unsupported")
+            }
+            None => None,
         }
     }
 
@@ -527,6 +557,12 @@ impl CellController {
             .iter()
             .any(|t| !t.workers.is_empty());
         let mut table = assign_workers(&verified.payload, &pods);
+        // Standalone containers do not depend on vrt-host pods: hand the
+        // runner its projection first (also when there are zero pods).
+        let standalone_failure = self.deliver_standalone(
+            &verified.payload,
+            &crate::file_channel::envelope_digest_of(envelope_raw),
+        );
         for assignment in table.values_mut() {
             assignment.payload_digest = verified.payload_digest.clone();
             // T14/B1: the host pairs envelope+assignment by this digest.
@@ -697,10 +733,22 @@ impl CellController {
                     tenant_failures.extend(known.iter().cloned());
                 }
             }
-            if failed.is_empty() {
+            // A standalone delivery gap keeps the revision un-converged so
+            // the next tick re-delivers instead of short-circuiting.
+            if failed.is_empty() && standalone_failure.is_none() {
                 if let Some(applied) = &mut state.applied {
                     applied.fully_applied = true;
                 }
+            }
+        }
+        if failed.is_empty() {
+            if let Some(standalone_reason) = standalone_failure {
+                return (
+                    false,
+                    Vec::new(),
+                    Some(standalone_reason.to_string()),
+                    tenant_failures,
+                );
             }
         }
         (failed.is_empty(), failed, reason, tenant_failures)

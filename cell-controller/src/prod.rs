@@ -121,6 +121,13 @@ pub struct ProdConfig {
     /// launched with the same `--registry-credential-dir`.
     #[serde(default)]
     pub container_registry_credentials: bool,
+    /// Standalone containers: `[standalone] dir = "..."` — the runner
+    /// delivery dir. Present ⇒ the cell claims ACK bit
+    /// `standaloneContainers` and writes `<dir>/assignment.json` after
+    /// every verified snapshot. Absent ⇒ feature off (a snapshot that
+    /// still carries standalone content ACKs `PARTIAL`).
+    #[serde(default)]
+    pub standalone: Option<crate::standalone::StandaloneConfig>,
     /// Periodic cell report (pod metrics + D1/queue stats + Workflow/DO
     /// instance listings). Absent → enabled with defaults when pods or
     /// `[d1sql]` are configured; `enabled = false` opts out.
@@ -451,7 +458,7 @@ pub fn build_controller(
             "egress_required=false — NO NetworkPolicy enforcement:              MVP/local config only; tenants have unrestricted egress"
         );
     }
-    Ok(CellController::new(
+    let controller = CellController::new(
         config.cell_id.clone(),
         verifier,
         CellControllerDeps {
@@ -466,7 +473,13 @@ pub fn build_controller(
             fence,
             capabilities,
         },
-    ))
+    );
+    Ok(match &config.standalone {
+        Some(standalone) => controller.with_standalone(Arc::new(
+            crate::standalone::FileStandaloneSink::new(standalone.dir.clone()),
+        )),
+        None => controller,
+    })
 }
 
 /// T21: cron construction — durable claim log + delivery invoker.

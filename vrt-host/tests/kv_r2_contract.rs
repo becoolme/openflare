@@ -60,6 +60,7 @@ fn spawn_provider(dir: &Path, digest: &str, port: u16) -> std::thread::JoinHandl
     let key = SigningKey::from_seed(&[7u8; 32]).unwrap();
     let tenant = desired_tenant(digest);
     let payload = snapshot_protocol::compute_desired::ComputeDesired {
+        container_deletions: Vec::new(),
         schema_version: 1,
         cell_id: "cell-contract".to_string(),
         revision: REVISION,

@@ -973,6 +973,7 @@ async fn serialized_switch_holds_requests_until_new_gen_serves() {
 
     // Ingress over the same registry — Host "wf.test" → (t1, WORKER_ID).
     let desired = snapshot_protocol::compute_desired::ComputeDesired {
+        container_deletions: Vec::new(),
         schema_version: snapshot_protocol::compute_desired::SCHEMA_VERSION,
         cell_id: "c1".into(),
         revision: 1,

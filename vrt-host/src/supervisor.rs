@@ -11984,6 +11984,7 @@ sleep 10
         let (mut host, store) = purge_host(&dir);
         vrt_objstore::block_on_store(store.put(&format!("do/{key}/manifest"), b"m")).unwrap();
         let desired = snapshot_protocol::compute_desired::ComputeDesired {
+            container_deletions: Vec::new(),
             schema_version: 1,
             cell_id: "cell".into(),
             revision: 1,
@@ -12016,6 +12017,7 @@ sleep 10
             vrt_objstore::block_on_store(store.put(&format!("do/{k}/obj"), b"x")).unwrap();
         }
         let desired = snapshot_protocol::compute_desired::ComputeDesired {
+            container_deletions: Vec::new(),
             schema_version: 1,
             cell_id: "cell".into(),
             revision: 1,
@@ -12052,6 +12054,7 @@ sleep 10
             vrt_objstore::block_on_store(store.put(&format!("do/{k}/obj"), b"x")).unwrap();
         }
         let desired = snapshot_protocol::compute_desired::ComputeDesired {
+            container_deletions: Vec::new(),
             schema_version: 1,
             cell_id: "cell".into(),
             revision: 1,
@@ -12080,6 +12083,7 @@ sleep 10
             vrt_objstore::block_on_store(store.put(&format!("do/{k}/obj"), b"x")).unwrap();
         }
         let desired = snapshot_protocol::compute_desired::ComputeDesired {
+            container_deletions: Vec::new(),
             schema_version: 1,
             cell_id: "cell".into(),
             revision: 1,
@@ -12825,6 +12829,7 @@ sleep 10
             DoClassDesired, RouteDesired, VersionDesired, WorkerDesired, WorkerQuotas,
         };
         WorkerDesired {
+            network_id: None,
             cache: None,
             containers: vec![],
             worker_id: worker_id.into(),
@@ -12871,6 +12876,8 @@ sleep 10
         workers: Vec<snapshot_protocol::compute_desired::WorkerDesired>,
     ) -> std::collections::BTreeSet<String> {
         do_tainted_workers(&snapshot_protocol::compute_desired::TenantDesired {
+            networks: Vec::new(),
+            standalone_containers: Vec::new(),
             tenant_id: "t".into(),
             workers,
             flagship_apps: Vec::new(),
@@ -13187,6 +13194,8 @@ sleep 10
         });
         desired.relaunch = Some(crate::spec::RelaunchCtx {
             tenant: snapshot_protocol::compute_desired::TenantDesired {
+                networks: Vec::new(),
+                standalone_containers: Vec::new(),
                 tenant_id: "t".into(),
                 workers: vec![taint_worker("w0", vec![], true)],
                 flagship_apps: vec![],
@@ -13695,6 +13704,8 @@ sleep 10
         });
         desired.relaunch = Some(crate::spec::RelaunchCtx {
             tenant: snapshot_protocol::compute_desired::TenantDesired {
+                networks: Vec::new(),
+                standalone_containers: Vec::new(),
                 tenant_id: "t".into(),
                 workers: vec![taint_worker("w0", vec![], true)],
                 flagship_apps: vec![],

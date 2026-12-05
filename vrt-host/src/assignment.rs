@@ -158,6 +158,8 @@ pub fn filter_to_assignment(desired: &ComputeDesired, a: &PodAssignment) -> Comp
                 .cloned()
                 .collect();
             (!workers.is_empty()).then(|| TenantDesired {
+                networks: Vec::new(),
+                standalone_containers: Vec::new(),
                 tenant_id: t.tenant_id.clone(),
                 workers,
                 flagship_apps: t.flagship_apps.clone(),
@@ -178,6 +180,7 @@ mod tests {
 
     fn worker(id: &str, preview: Option<PreviewDesired>) -> WorkerDesired {
         WorkerDesired {
+            network_id: None,
             cache: None,
             containers: vec![],
             worker_id: id.into(),
@@ -206,11 +209,14 @@ mod tests {
 
     fn desired() -> ComputeDesired {
         ComputeDesired {
+            container_deletions: Vec::new(),
             schema_version: 1,
             cell_id: "cell".into(),
             revision: 2,
             tenants: vec![
                 TenantDesired {
+                    networks: Vec::new(),
+                    standalone_containers: Vec::new(),
                     tenant_id: "t1".into(),
                     workers: vec![
                         worker("w1", None),
@@ -225,6 +231,8 @@ mod tests {
                     flagship_apps: vec![],
                 },
                 TenantDesired {
+                    networks: Vec::new(),
+                    standalone_containers: Vec::new(),
                     tenant_id: "t2".into(),
                     workers: vec![worker("w2", None)],
                     flagship_apps: vec![],

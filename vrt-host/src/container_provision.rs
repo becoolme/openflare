@@ -562,6 +562,7 @@ mod tests {
 
     fn worker(containers: Vec<ContainerDesired>) -> WorkerDesired {
         WorkerDesired {
+            network_id: None,
             cache: None,
             containers,
             worker_id: "w".into(),
@@ -603,10 +604,13 @@ mod tests {
 
     fn desired(containers: Vec<ContainerDesired>) -> ComputeDesired {
         ComputeDesired {
+            container_deletions: Vec::new(),
             schema_version: 1,
             cell_id: "cell".into(),
             revision: 1,
             tenants: vec![TenantDesired {
+                networks: Vec::new(),
+                standalone_containers: Vec::new(),
                 tenant_id: "tenant:alpha".into(),
                 workers: vec![worker(containers)],
                 flagship_apps: vec![],

@@ -128,6 +128,7 @@ pub fn worker(
     bindings: Vec<BindingDesired>,
 ) -> WorkerDesired {
     WorkerDesired {
+        network_id: None,
         cache: None,
         worker_id: id.to_string(),
         name: id.to_string(),
@@ -151,6 +152,7 @@ pub fn worker(
 
 pub fn desired(revision: u64, tenants: Vec<TenantDesired>) -> ComputeDesired {
     ComputeDesired {
+        container_deletions: Vec::new(),
         schema_version: 1,
         cell_id: CELL.to_string(),
         revision,
@@ -161,6 +163,8 @@ pub fn desired(revision: u64, tenants: Vec<TenantDesired>) -> ComputeDesired {
 
 pub fn tenant(tenant_id: &str, workers: Vec<WorkerDesired>) -> TenantDesired {
     TenantDesired {
+        networks: Vec::new(),
+        standalone_containers: Vec::new(),
         tenant_id: tenant_id.to_string(),
         workers,
         flagship_apps: Vec::new(),

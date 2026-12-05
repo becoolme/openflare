@@ -15,6 +15,7 @@ use vrt_host::supervisor::{SupervisorCmd, SupervisorHandle, TenantRegistry, Tena
 
 fn desired_with_routes() -> snapshot_protocol::compute_desired::ComputeDesired {
     snapshot_protocol::compute_desired::ComputeDesired {
+        container_deletions: Vec::new(),
         schema_version: 1,
         cell_id: "cell".into(),
         revision: 1,
@@ -948,6 +949,7 @@ async fn b12_metrics_count_requests_and_stay_off_facade() {
         1024,
     );
     let desired = snapshot_protocol::compute_desired::ComputeDesired {
+        container_deletions: Vec::new(),
         schema_version: 1,
         cell_id: "cell".into(),
         revision: 1,
@@ -1566,6 +1568,7 @@ async fn ws_state_pt(
         vrt_host::endpoint::WorkerEndpoint::Tcp(upstream),
     )]));
     let desired = snapshot_protocol::compute_desired::ComputeDesired {
+        container_deletions: Vec::new(),
         schema_version: 1,
         cell_id: "cell".into(),
         revision: 1,
@@ -1789,6 +1792,7 @@ async fn dev_catch_all_routes_only_single_worker_desired() {
     wait_state(&rt, TenantState::Ready, Duration::from_secs(8)).await;
 
     let single = snapshot_protocol::compute_desired::ComputeDesired {
+        container_deletions: Vec::new(),
         schema_version: 1,
         cell_id: "cell".into(),
         revision: 1,
@@ -1909,6 +1913,7 @@ async fn workers_cache_hit_then_purge_then_miss() {
         key: None,
     });
     let desired = snapshot_protocol::compute_desired::ComputeDesired {
+        container_deletions: Vec::new(),
         schema_version: 1,
         cell_id: "cell".into(),
         revision: 1,

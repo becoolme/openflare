@@ -173,6 +173,7 @@ pub(crate) fn validate_packed_worker_with_reference_stubs(
         }
     }
     let mut workers = vec![WorkerDesired {
+        network_id: None,
         cache: None,
         worker_id: worker_id.clone(),
         name: pkg.name.clone(),
@@ -213,6 +214,7 @@ pub(crate) fn validate_packed_worker_with_reference_stubs(
             index += 1;
         };
         workers.push(WorkerDesired {
+            network_id: None,
             cache: None,
             worker_id: reference_id.clone(),
             name: stub_name,
@@ -235,10 +237,13 @@ pub(crate) fn validate_packed_worker_with_reference_stubs(
         });
     }
     let desired = ComputeDesired {
+        container_deletions: Vec::new(),
         schema_version: snapshot_protocol::compute_desired::SCHEMA_VERSION,
         cell_id: CHECK_CELL.to_string(),
         revision: 1,
         tenants: vec![TenantDesired {
+            networks: Vec::new(),
+            standalone_containers: Vec::new(),
             tenant_id: CHECK_TENANT.to_string(),
             workers,
             flagship_apps: pkg.flagship_apps.clone(),

@@ -53,6 +53,7 @@ pub mod queueops;
 pub mod report;
 pub mod retry;
 pub mod source;
+pub mod standalone;
 pub mod storagepurge;
 pub mod verify;
 pub mod wfops;

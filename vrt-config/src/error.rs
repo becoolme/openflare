@@ -150,6 +150,13 @@ pub enum ConfigError {
     /// (charset-bounded, not raw input). Express the range in IPv4 form.
     #[error("{field}: {cidr} is or overlaps an IPv4-mapped IPv6 range (::ffff:0:0/96), which Kubernetes ipBlock.except rejects; use the IPv4 CIDR form instead")]
     Ipv4MappedExcept { field: &'static str, cidr: String },
+
+    /// A `containerService` binding cannot be rendered by this runtime
+    /// generation (no standalone-container socket wiring yet). Fail
+    /// closed: the worker is excluded rather than served with a binding
+    /// that silently goes nowhere.
+    #[error("containerService binding is not supported by this runtime")]
+    ContainerServiceUnsupported,
 }
 
 impl ConfigError {
@@ -168,6 +175,7 @@ impl ConfigError {
             Self::Quotas(_) => "CONFIG_QUOTA_UNSUPPORTED",
             Self::AllWorkersExcluded => "CONFIG_ALL_WORKERS_EXCLUDED",
             Self::Ipv4MappedExcept { .. } => "CONFIG_NETPOL_IPV4_MAPPED_EXCEPT",
+            Self::ContainerServiceUnsupported => "CONFIG_CONTAINER_SERVICE_UNSUPPORTED",
         }
     }
 }
