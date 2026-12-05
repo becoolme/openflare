@@ -181,6 +181,25 @@ impl RouteTable {
         desired: &ComputeDesired,
         preview_domain: Option<&str>,
     ) -> Self {
+        Self::from_snapshot(desired, desired, preview_domain)
+    }
+
+    /// Build for a pod that serves `served` (the verified snapshot
+    /// narrowed to its assignment) out of the full `verified` snapshot.
+    ///
+    /// Worker routes come from `served` only: an unassigned worker is not
+    /// running here. Standalone-container routes come from `verified`:
+    /// containers are not partitioned across pods (the runner owns them
+    /// and every pod reaches its per-port sockets), and a container-only
+    /// tenant has no worker to pull it into any pod's assignment — so
+    /// every pod serves every container hostname. `verified` is already
+    /// signed authority; reading it never widens what the snapshot says.
+    pub fn from_snapshot(
+        served: &ComputeDesired,
+        verified: &ComputeDesired,
+        preview_domain: Option<&str>,
+    ) -> Self {
+        let desired = served;
         let mut map = HashMap::new();
         // Single-worker desired docs get a catch-all candidate; the
         // ingress decides (via devCatchAll) whether to honor it.
@@ -204,7 +223,11 @@ impl RouteTable {
         // only after EVERY tenant's worker routes so a container can never
         // shadow a worker hostname (or another container's) even if a
         // duplicate slipped past validation — first wins, never overwrites.
-        for tenant in &desired.tenants {
+        // NOTE: a container hostname that collides with a worker assigned
+        // to ANOTHER pod is not shadowed here either: validation already
+        // rejects cross-kind duplicates, and the cell-router owns pod
+        // selection for worker hostnames.
+        for tenant in &verified.tenants {
             for ctr in &tenant.standalone_containers {
                 for route in &ctr.routes {
                     map.entry(route.hostname.to_ascii_lowercase())
@@ -744,6 +767,24 @@ mod tests {
             ]
         }))
         .expect("typed decode")
+    }
+
+    /// Assignment mode: a pod serves only its assigned workers, but every
+    /// container hostname — including a container-only tenant's, which no
+    /// assignment ever names.
+    #[test]
+    fn container_routes_come_from_the_full_verified_snapshot() {
+        let verified = standalone_desired();
+        let mut served = verified.clone();
+        served.tenants.retain(|t| t.tenant_id == "t2");
+        served.tenants[0].standalone_containers.clear();
+        let table = RouteTable::from_snapshot(&served, &verified, None);
+        assert!(
+            matches!(table.lookup("api.example.com"), Some(RouteTarget::Container(c)) if c.tenant_id == "t1"),
+            "t1 has no worker on this pod; its container still routes"
+        );
+        assert!(table.lookup("web.example.com").is_none(), "unassigned worker");
+        assert!(matches!(table.lookup("other.example.com"), Some(RouteTarget::Worker(_))));
     }
 
     #[test]

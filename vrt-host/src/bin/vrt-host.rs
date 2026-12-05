@@ -1045,8 +1045,12 @@ fn converge_once(
                     "converged"
                 );
             }
-            ingress_state.set_routes(RouteTable::from_desired_with_preview_domain(
+            // Worker routes follow this pod's assignment; container routes
+            // come from the full verified snapshot (container-only tenants
+            // are never in an assignment) — see `RouteTable::from_snapshot`.
+            ingress_state.set_routes(RouteTable::from_snapshot(
                 &effective,
+                &desired,
                 ctx.preview_domain.as_deref(),
             ));
         }
