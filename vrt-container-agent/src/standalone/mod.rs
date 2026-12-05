@@ -28,6 +28,7 @@ pub mod proxy;
 pub mod reconcile;
 pub mod status;
 pub mod tar;
+pub mod usage;
 
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
@@ -124,30 +125,48 @@ pub async fn run(
 ) -> Result<(), String> {
     config.validate()?;
     let control = crate::DockerControl::new(config.docker_socket.clone(), Duration::from_secs(5));
-    let docker = docker::RealDocker::new(control, config.pull_timeout);
+    let docker = docker::RealDocker::new(control.clone(), config.pull_timeout);
+    let usage_docker = docker::RealDocker::new(control, config.pull_timeout);
     if config.manage_firewall {
-        serve(config, docker, StandaloneFirewall::default(), shutdown).await
+        serve(
+            config,
+            docker,
+            usage_docker,
+            StandaloneFirewall::default(),
+            shutdown,
+        )
+        .await
     } else {
         tracing::warn!("host firewall management disabled (development only)");
-        serve(config, docker, NoFirewall, shutdown).await
+        serve(config, docker, usage_docker, NoFirewall, shutdown).await
     }
 }
 
 async fn serve<F: FirewallApi>(
     config: RunnerConfig,
     docker: docker::RealDocker,
+    usage_docker: docker::RealDocker,
     firewall: F,
     shutdown: impl std::future::Future<Output = ()>,
 ) -> Result<(), String> {
     let interval = config.reconcile_interval;
+    let usage_dir = config.standalone_dir.clone();
     let mut runner = reconcile::Runner::new(config, docker, firewall, health::NetProber)?;
     tokio::pin!(shutdown);
-    loop {
-        runner.tick(Instant::now()).await;
-        tokio::select! {
-            _ = &mut shutdown => return Ok(()),
-            _ = tokio::time::sleep(interval) => {}
+    let reconcile_loop = async {
+        loop {
+            runner.tick(Instant::now()).await;
+            tokio::select! {
+                _ = &mut shutdown => return Ok(()),
+                _ = tokio::time::sleep(interval) => {}
+            }
         }
+    };
+    // The usage loop never returns; it is dropped when the reconcile loop
+    // ends on shutdown.
+    tokio::select! {
+        result = reconcile_loop => result,
+        _ = usage::run_loop(usage_docker, &usage_dir) => Ok(()),
     }
 }
 
