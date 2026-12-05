@@ -23,4 +23,5 @@ members = [
     "vrt-objstore",
     "vrt-sql",
     "vrt-container-agent",
+    "vrt-container-gateway",
 ]

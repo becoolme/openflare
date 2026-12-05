@@ -23,6 +23,7 @@ vrt-objstore = { path = "../vrt-objstore" }
 vrt-securefs = { path = "../vrt-securefs" }
 vrt-config = { path = "../vrt-config" }
 snapshot-protocol = { path = "../snapshot-protocol" }
+vrt-container-gateway = { path = "../vrt-container-gateway", default-features = false }
 libc = "0.2"
 
 [[bin]]

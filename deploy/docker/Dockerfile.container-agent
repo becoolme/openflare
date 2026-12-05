@@ -8,6 +8,12 @@
 # bridges. It runs as the unprivileged `vrt` user; only the iptables (nft
 # backend) and nft binaries carry the CAP_NET_ADMIN file capability, which is
 # effective only when the runtime grants NET_ADMIN (`cap_add`).
+#
+# The same image ships the project gateway (`vrt-container-gateway`, DNS +
+# container -> Worker HTTP on every project bridge's `.1`). It runs as its own
+# container with `vrt-container-gateway` as the command, without docker.sock
+# and with only NET_BIND_SERVICE: its binary carries that file capability so
+# the unprivileged `vrt` user can bind :53 and :80.
 ARG RUST_IMAGE=rust:1.93.0-bookworm
 ARG DEBIAN_IMAGE=debian:bookworm-slim
 
@@ -17,8 +23,10 @@ COPY . .
 RUN set -eux; \
     cargo build --release --locked -p vrt-container-agent \
       --bin vrt-container-agent-supervisor --bin vrt-container-runner; \
+    cargo build --release --locked -p vrt-container-gateway --bin vrt-container-gateway; \
     install -D -m 0755 target/release/vrt-container-agent-supervisor /out/vrt-container-agent-supervisor; \
-    install -D -m 0755 target/release/vrt-container-runner /out/vrt-container-runner
+    install -D -m 0755 target/release/vrt-container-runner /out/vrt-container-runner; \
+    install -D -m 0755 target/release/vrt-container-gateway /out/vrt-container-gateway
 
 FROM ${DEBIAN_IMAGE} AS runtime
 ARG VRT_UID=10001
@@ -29,14 +37,17 @@ RUN set -eux; \
     update-alternatives --set iptables /usr/sbin/iptables-nft; \
     setcap cap_net_admin+ep /usr/sbin/xtables-nft-multi; \
     setcap cap_net_admin+ep /usr/sbin/nft; \
-    apt-get purge -y libcap2-bin; \
-    apt-get autoremove -y; \
-    rm -rf /var/lib/apt/lists/*; \
     groupadd --system --gid "${VRT_GID}" vrt; \
     useradd --system --uid "${VRT_UID}" --gid vrt --home-dir /data vrt; \
     install -d -o vrt -g vrt -m 0700 /data /tmp
 COPY --from=builder /out/vrt-container-agent-supervisor /usr/local/bin/vrt-container-agent-supervisor
 COPY --from=builder /out/vrt-container-runner /usr/local/bin/vrt-container-runner
+COPY --from=builder /out/vrt-container-gateway /usr/local/bin/vrt-container-gateway
+RUN set -eux; \
+    setcap cap_net_bind_service+ep /usr/local/bin/vrt-container-gateway; \
+    apt-get purge -y libcap2-bin; \
+    apt-get autoremove -y; \
+    rm -rf /var/lib/apt/lists/*
 USER vrt
 WORKDIR /data
 VOLUME ["/data"]
