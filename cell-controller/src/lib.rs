@@ -39,6 +39,7 @@ pub mod r2ops;
 pub mod fence;
 pub mod file_channel;
 pub mod health;
+pub mod host_metrics;
 pub mod lease;
 pub mod lease_k8s;
 pub mod logs;

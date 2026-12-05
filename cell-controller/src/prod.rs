@@ -115,6 +115,13 @@ pub struct ProdConfig {
     /// of rendering an inert container declaration.
     #[serde(default)]
     pub containers: bool,
+    /// Whole-host metrics in the cell report. Absent → on, except under
+    /// Kubernetes (`KUBERNETES_SERVICE_HOST` set) where it must be `true`.
+    #[serde(default)]
+    pub host_metrics: Option<bool>,
+    /// Extra mounts to report disk usage for (besides `/`; max 8 total).
+    #[serde(default)]
+    pub host_metrics_mounts: Vec<std::path::PathBuf>,
     /// Container registry credential provenance capability. Default false:
     /// enable only after vrt-host has `containerRegistryCredentialsFile` +
     /// `containerAgentRegistryCredentialDir` and the co-located supervisor is

@@ -382,6 +382,9 @@ pub struct CellReport {
     pub pods: Vec<PodReport>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub resources: Option<ResourcesReport>,
+    /// Whole-host sample; omitted when sampling is off or unsupported.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host: Option<crate::host_metrics::HostReport>,
 }
 
 // ======================= desired → plan =======================
@@ -961,6 +964,8 @@ pub struct Reporter<T: ReportIo> {
     alarm_index: Option<Arc<AlarmIndex>>,
     /// Per-tenant DO takeover status fed by the controller probe tick.
     takeover: Option<Arc<crate::pod_exclusion::TakeoverView>>,
+    /// Optional whole-host sampler (CPU/mem/load/disks).
+    host_sampler: Option<crate::host_metrics::HostSampler<crate::host_metrics::LinuxProc>>,
 }
 
 impl<T: ReportIo> Reporter<T> {
@@ -972,7 +977,17 @@ impl<T: ReportIo> Reporter<T> {
             last_tick_ms: None,
             alarm_index: None,
             takeover: None,
+            host_sampler: None,
         }
+    }
+
+    /// Attach a whole-host sampler; each tick's report carries its sample.
+    pub fn with_host_sampler(
+        mut self,
+        sampler: crate::host_metrics::HostSampler<crate::host_metrics::LinuxProc>,
+    ) -> Self {
+        self.host_sampler = Some(sampler);
+        self
     }
 
     /// Stamp each DO class's report entry with its tenant's takeover status.
@@ -1279,6 +1294,7 @@ impl<T: ReportIo> Reporter<T> {
             window_ms,
             pods,
             resources: Some(resources),
+            host: self.host_sampler.as_mut().and_then(|s| s.sample(now_ms)),
         };
         let mut bytes =
             serde_json::to_vec(&report_body).map_err(|e| format!("encode report: {e}"))?;

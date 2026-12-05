@@ -907,10 +907,24 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 let every = std::time::Duration::from_secs(report_cfg.interval_secs);
                 let report_index = alarm_index.clone();
                 let takeover_view = controller.takeover_view();
+                let host_sampler = cell_controller::host_metrics::host_metrics_enabled(
+                    config.host_metrics,
+                    std::env::var("KUBERNETES_SERVICE_HOST").ok().as_deref(),
+                )
+                .then(|| {
+                    cell_controller::host_metrics::HostSampler::new(
+                        cell_controller::host_metrics::LinuxProc,
+                        cell_controller::host_metrics::node_name(&config.cell_id),
+                        config.host_metrics_mounts.clone(),
+                    )
+                });
                 tokio::spawn(async move {
                     let mut reporter = cell_controller::report::Reporter::new(io, cell)
                         .with_alarm_index(report_index)
                         .with_takeover(takeover_view);
+                    if let Some(sampler) = host_sampler {
+                        reporter = reporter.with_host_sampler(sampler);
+                    }
                     let mut tick = tokio::time::interval(every);
                     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
                     loop {
