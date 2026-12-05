@@ -57,6 +57,8 @@ impl ProcSource for LinuxProc {
     fn statvfs(&self, path: &Path) -> Option<(u64, u64)> {
         use std::os::unix::ffi::OsStrExt;
         let c = std::ffi::CString::new(path.as_os_str().as_bytes()).ok()?;
+        // SAFETY: `statvfs` is a plain C struct with no invalid bit patterns;
+        // zero-initializing it before the libc call is valid.
         let mut st: libc::statvfs = unsafe { std::mem::zeroed() };
         // SAFETY: `c` is a valid NUL-terminated path and `st` a valid out-pointer.
         if unsafe { libc::statvfs(c.as_ptr(), &mut st) } != 0 {
