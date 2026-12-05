@@ -1351,6 +1351,10 @@ fn gather_bundled(
     let rule_prefix_c = root_prefix.clone();
     let is_rule: std::sync::Arc<dyn Fn(&str) -> bool + Send + Sync> =
         std::sync::Arc::new(move |rel: &str| {
+            // Scan-side additional modules stay strictly below the
+            // module root (CF `find_additional_modules` traverses
+            // `base_dir` only) — imported files escaping the root are
+            // the bundler's externals concern, not this scan's.
             rel.strip_prefix(&rule_prefix_c).is_some_and(|eval| {
                 rules
                     .iter()

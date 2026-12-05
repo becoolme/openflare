@@ -320,9 +320,15 @@ async fn run(spec: &BundleSpec) -> Result<BundledSpec, String> {
     let vendor_dir = unenv_ctx.as_ref().map(|u| u.root.clone());
     let root_cb = root_c.clone();
     let is_rule = move |rel: &str| -> bool {
-        rel.strip_prefix(&rule_prefix).is_some_and(|eval| {
-            globs.iter().any(|g| glob::glob_match(g, eval))
-        })
+        // Rule globs evaluate the module-root-relative path, but a
+        // rule file can escape the module root (`../index_bg.wasm`
+        // from an entry in a subdirectory — the workers-rs layout).
+        // Falling back to the full project-relative path keeps such
+        // files external; `**/` globs match either spelling the same.
+        let eval = rel.strip_prefix(&rule_prefix).unwrap_or(rel);
+        globs
+            .iter()
+            .any(|g| glob::glob_match(g, eval) || glob::glob_match(g, rel))
     };
     let rule = Arc::new(is_rule);
     let external = IsExternal::Fn(Some(Arc::new(move |spec, importer, _resolved| {
@@ -582,7 +588,19 @@ async fn run(spec: &BundleSpec) -> Result<BundledSpec, String> {
                 .or_else(|| map.get(&format!("../{s}")))
                 .or_else(|| cand.as_ref().and_then(|c| map.values().find(|r| *r == c)));
             if let Some(rel) = rel {
-                externals.entry(s.to_string()).or_insert(rel.clone());
+                // workerd resolves the emitted import text: `./x` in
+                // the chunk resolves against `main_dir`, a bare name
+                // is an absolute module name. Rolldown can report a
+                // same-dir emitted `./x` import as bare `x` in chunk
+                // metadata while the emitted text keeps `./x` — when
+                // the `main_dir` resolution lands exactly on the
+                // recorded file, key the module by that resolution so
+                // workerd's lookup hits.
+                let key = match &cand {
+                    Some(c) if c == rel => c.clone(),
+                    _ => s.to_string(),
+                };
+                externals.entry(key).or_insert(rel.clone());
                 continue;
             }
             if nodejs
@@ -719,6 +737,48 @@ mod tests {
         let (name, rel) = &b.externals[0];
         assert_eq!(rel, "node_modules/pkg/dist/lib/x.wasm");
         assert!(b.main_source.contains(name.as_str()), "{}", b.main_source);
+    }
+
+    #[test]
+    fn escaping_wasm_external_keyed_by_chunk_resolution() {
+        // workers-rs layout: entry `build/worker/shim.mjs` re-exports
+        // `../index.js`, which imports `./index_bg.wasm` — a rule file
+        // OUTSIDE the entry's module root (`build/worker/`). The
+        // emitted chunk re-relativizes the import to `../index_bg.wasm`,
+        // which workerd resolves to `build/index_bg.wasm` — the module
+        // must be keyed by exactly that, not the bare metadata specifier.
+        let dir = tempfile::tempdir().unwrap();
+        fs::create_dir_all(dir.path().join("build/worker")).unwrap();
+        fs::write(dir.path().join("build/index_bg.wasm"), [0u8, 97, 115, 109]).unwrap();
+        fs::write(
+            dir.path().join("build/index.js"),
+            "import m from './index_bg.wasm';\nexport default { fetch() { return new Response('ok') } };\nexport { m };",
+        )
+        .unwrap();
+        fs::write(
+            dir.path().join("build/worker/shim.mjs"),
+            "export * from '../index.js';\nexport { default } from '../index.js';",
+        )
+        .unwrap();
+        let spec = BundleSpec {
+            root: dir.path().to_string_lossy().into_owned(),
+            entry: "build/worker/shim.mjs".into(),
+            main_dir: "build/worker".into(),
+            rule_prefix: "build/worker/".into(),
+            rule_globs: vec!["**/*.wasm".to_string()],
+            opts: BundleOptsSpec::default(),
+        };
+        let b = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(run(&spec))
+            .unwrap();
+        assert_eq!(b.externals.len(), 1, "{:?}", b.externals);
+        let (name, rel) = &b.externals[0];
+        assert_eq!(rel, "build/index_bg.wasm");
+        // `../index_bg.wasm` from `build/worker/shim.mjs` resolves here.
+        assert_eq!(name, "build/index_bg.wasm", "{}", b.main_source);
     }
 
     #[test]
