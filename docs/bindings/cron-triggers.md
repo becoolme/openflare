@@ -15,7 +15,7 @@ From `examples/standalone-cron/wrangler.jsonc`:
 }
 ```
 
-Native `vrt.toml` equivalent:
+Native `of.toml` equivalent:
 
 ```toml
 [[crons]]
@@ -31,14 +31,14 @@ expression = "*/15 * * * *"
 - Delivery: `POST /v1/cron/trigger` on the host's loopback control
   listener → `sock-cron-<workerId>` → `facade-cron-<workerId>` →
   `env.TARGET.scheduled()` — the only workerd mechanism that produces a
-  real scheduled event (`vrt-host/src/cron_trigger.rs`). Ingress HTTP
-  posts to `__vrt/scheduled` or `/cdn-cgi/handler/scheduled` hit
+  real scheduled event (`of-host/src/cron_trigger.rs`). Ingress HTTP
+  posts to `__of/scheduled` or `/cdn-cgi/handler/scheduled` hit
   `fetch`, never `scheduled`, so the channel cannot be forged from
   outside.
 - The runner claims each `(workerId, versionId, scheduleId,
   scheduledTime)` in a durable log (`FileTriggerLog`) — at-most-once per
   minute slot — and the host dedupes again on the
-  `x-vrt-cron-idempotency-key` header, so a lost response cannot
+  `x-of-cron-idempotency-key` header, so a lost response cannot
   double-fire.
 - A cron trigger wakes a hibernated tenant (`WakeSourceKind::Cron`).
 
@@ -46,9 +46,9 @@ Runtime requirement: `facade-cron-<workerId>` carries the
 `$experimental` `service_binding_extra_handlers` flag (it enables
 `Fetcher.scheduled()`), so workerd only loads the rendered config with
 `--experimental` on argv. The derivation lives in
-`vrt_config::launch_args` and is shared by the serve path
-(`vrt-host::assemble`) and the deploy-time config check
-(`vrt-local` preflight) — a cron-only tenant must never need an
+`of_config::launch_args` and is shared by the serve path
+(`of-host::assemble`) and the deploy-time config check
+(`of-local` preflight) — a cron-only tenant must never need an
 operator-supplied flag.
 
 ## Backends
@@ -71,13 +71,13 @@ None — no data plane. The claim log lives under the state root
 - `scheduledTime` is the canonical minute the cron fires on; the worker
   sees it and the expression in the event payload.
 - Upstream timeout for the scheduled call tracks ~Cloudflare's cron
-  wall-clock bound (`vrt-host/src/cron_trigger.rs`).
+  wall-clock bound (`of-host/src/cron_trigger.rs`).
 
 ## Unsupported keys and error shape
 
 - `triggers` may only contain `crons` — anything else (e.g.
-  `triggers.queue`) → `VRT_CONFIG_UNSUPPORTED_FIELD`.
-- `crons` must be an array of non-empty strings → `VRT_CONFIG_INVALID`.
+  `triggers.queue`) → `OF_CONFIG_UNSUPPORTED_FIELD`.
+- `crons` must be an array of non-empty strings → `OF_CONFIG_INVALID`.
 - An invalid expression fails desired-state validation
   (`invalid cron expression`).
 
@@ -88,7 +88,7 @@ None — no data plane. The claim log lives under the state root
   (last Friday), and `0 0 * * MON#2` (second Monday).
 - `examples/standalone-cron` — `* * * * *` trigger writing to D1 as a
   durable side effect.
-- `vrt-host/tests/cron_smoke.rs` — cron end-to-end smoke test (skips
+- `of-host/tests/cron_smoke.rs` — cron end-to-end smoke test (skips
   without a real workerd).
 - `cell-controller/src/cron.rs` — runner, matcher, claim log and
   transport (unit-tested expression matcher).

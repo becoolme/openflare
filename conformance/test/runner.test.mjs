@@ -26,10 +26,10 @@ function fakeStack(handler) {
 function entry(dir, id, caseJson) {
   fs.mkdirSync(dir, { recursive: true });
   fs.writeFileSync(path.join(dir, "case.json"), JSON.stringify(caseJson));
-  fs.writeFileSync(path.join(dir, "vrt.toml"), `name = "${id}"\nhostnames = ["${id}.vrt.local"]\n`);
+  fs.writeFileSync(path.join(dir, "of.toml"), `name = "${id}"\nhostnames = ["${id}.of.local"]\n`);
   // Mirror loadCases: the discovered manifest is injected into the
   // case record so resolveHostname/deploy staging can find it.
-  return { id, binding: "kv", dir, ok: true, case: { ...caseJson, manifest: "vrt.toml" }, errors: [] };
+  return { id, binding: "kv", dir, ok: true, case: { ...caseJson, manifest: "of.toml" }, errors: [] };
 }
 
 function steps(expectOverrides = {}) {
@@ -64,7 +64,7 @@ test("runCase passes on matching responses, sends Host header", async () => {
     const e = entry(path.join(tmp, "t-case"), "t-case", baseCase());
     const r = await runCase(e, { url, noDeploy: true, readyTimeoutMs: 5000, timeoutMs: 3000, keepGoing: true, log: () => {} });
     assert.equal(r.status, "passed");
-    assert.equal(seenHost, "t-case.vrt.local");
+    assert.equal(seenHost, "t-case.of.local");
     assert.equal(r.steps[0].status, "passed");
   } finally {
     srv.close();
@@ -207,7 +207,7 @@ function restartCase(extra = {}) {
       {
         name: "restart runtime",
         restart: {
-          services: ["vrt-host", "vrt"],
+          services: ["of-host", "of"],
           waitReady: {
             request: { path: "/state" },
             expect: { status: 200, json: { ready: true } },
@@ -263,8 +263,8 @@ test("restart step runs the hook, then gates on the readiness probe", async () =
     );
     assert.equal(r.status, "passed", JSON.stringify(r));
     // The hook saw the ordered service list from case.json.
-    assert.equal(fs.readFileSync(logPath, "utf8"), "vrt-host vrt");
-    assert.deepEqual(r.steps[1].restart, ["vrt-host", "vrt"]);
+    assert.equal(fs.readFileSync(logPath, "utf8"), "of-host of");
+    assert.deepEqual(r.steps[1].restart, ["of-host", "of"]);
     // Readiness retried while the fake stack reported 503, and the
     // post-restart step only ran afterwards.
     assert.ok(seen.filter((p) => p === "/state").length >= 2, seen.join(","));
@@ -346,7 +346,7 @@ test("a restart case without a restart hook is skipped before deploying", async 
   }
 });
 
-test("deploy hook VRT_CASE_HOSTNAME overrides the manifest hostname", async () => {
+test("deploy hook OF_CASE_HOSTNAME overrides the manifest hostname", async () => {
   let seenHost;
   const { srv, url } = await fakeStack((req, res) => {
     seenHost = req.headers.host;
@@ -358,7 +358,7 @@ test("deploy hook VRT_CASE_HOSTNAME overrides the manifest hostname", async () =
     const r = await runCase(
       e,
       caseOpts(url, {
-        deployCmd: 'echo "VRT_CASE_HOSTNAME=t-case.acct.workers.dev"',
+        deployCmd: 'echo "OF_CASE_HOSTNAME=t-case.acct.workers.dev"',
       }),
     );
     assert.equal(r.status, "passed");

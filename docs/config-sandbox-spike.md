@@ -15,9 +15,9 @@ Code:
   unchanged);
 - `scripts/shims/cloudflare-config-public.mjs` — Workers-safe
   `@cloudflare/config` shim;
-- `vrt-local/src/project_cfg.rs` — sandbox selection, helper invocation,
+- `of-local/src/project_cfg.rs` — sandbox selection, helper invocation,
   deadline/error mapping;
-- `vrt-local/tests/config_sandbox.rs` and
+- `of-local/tests/config_sandbox.rs` and
   `spike/config-sandbox/verify.mjs` — the test matrix.
 
 ## Why
@@ -69,7 +69,7 @@ maps failures with one table.
 of deploy --root .of ./worker
 
 # sandboxed evaluation
-VRT_WORKERD_BIN=/path/to/workerd \
+OF_WORKERD_BIN=/path/to/workerd \
   of deploy --root .of --config-sandbox=worker ./worker
 
 # pre-flight only
@@ -78,7 +78,7 @@ of check --config-sandbox=worker ./worker
 
 `--env <name>` still maps to the loader `mode`, and `--preview` still
 sets `isPreview`. Both flags are forwarded unchanged in either sandbox,
-including remote (`--url`) and `--dry-run` packing. `vrt.toml` and
+including remote (`--url`) and `--dry-run` packing. `of.toml` and
 wrangler files are read, never evaluated, so the flag does not affect
 them.
 
@@ -86,18 +86,18 @@ them.
 
 | What | Value |
 | --- | --- |
-| workerd binary | `VRT_WORKERD_BIN` (then `OF_WORKERD_BIN`); no fallback to the Node path. The binary must support `workerLoader`; the driver runs it with `--experimental` |
+| workerd binary | `OF_WORKERD_BIN`; no fallback to the Node path. The binary must support `workerLoader`; the driver runs it with `--experimental` |
 | bundler | resolved like every other bundle (`OF_BUNDLER`, embedded, in-repo, co-installed) and passed to the driver |
-| sandbox driver override | `VRT_CF_CONFIG_SANDBOX_LOADER` (tests/ops) |
-| one-evaluation deadline | `VRT_CF_CONFIG_SANDBOX_TIMEOUT_MS`, 100..30000 ms, default **5000 ms** |
-| whole-helper deadline | `VRT_CF_CONFIG_LOADER_TIMEOUT_MS`, 100..600000 ms, default **60000 ms**; worker mode raises it to `sandbox deadline + 45 s` when that is larger |
+| sandbox driver override | `OF_CF_CONFIG_SANDBOX_LOADER` (tests/ops) |
+| one-evaluation deadline | `OF_CF_CONFIG_SANDBOX_TIMEOUT_MS`, 100..30000 ms, default **5000 ms** |
+| whole-helper deadline | `OF_CF_CONFIG_LOADER_TIMEOUT_MS`, 100..600000 ms, default **60000 ms**; worker mode raises it to `sandbox deadline + 45 s` when that is larger |
 | config source cap | 256 KiB |
 | bundle cap | 8 MiB of emitted JS before embedding |
 | result payload cap | 512 KiB |
 | bundle / startup caps | 30 s / 15 s |
 
 If workerd is missing the command fails closed with
-`VRT_CONFIG_LOADER_FAILED` and tells the operator to install workerd or
+`OF_CONFIG_LOADER_FAILED` and tells the operator to install workerd or
 use `--config-sandbox=node`; it never silently evaluates in Node.
 
 ## Timeout and isolation
@@ -114,7 +114,7 @@ The driver handles this explicitly:
 2. workerd is spawned `detached` (its own process group) and the whole
    group is `SIGKILL`ed on timeout, on helper exit, and from the driver's
    `exit` handler;
-3. the caller receives `VRT_CONFIG_LOADER_TIMEOUT` with the deadline and
+3. the caller receives `OF_CONFIG_LOADER_TIMEOUT` with the deadline and
    the env knob — never a hang.
 
 The dynamic worker also gets `limits: { cpuMs }` equal to the deadline as
@@ -149,7 +149,7 @@ Why this choice:
 
 - **Parity.** A config that branches on `TZ`, `LANG`, `HOME` or
   `TMPDIR` behaves the same in both sandboxes. The Node child already
-  clears everything else (`NODE_OPTIONS`, credentials, `VRT_*`), so the
+  clears everything else (`NODE_OPTIONS`, credentials, `OF_*`), so the
   boundary is unchanged.
 - **Explicit over absent.** Silent `undefined` would make a config deploy
   differently based on which flag was passed.
@@ -180,7 +180,7 @@ Covered by tests:
 - `defineWorker(() => …)` and `defineContainer({…})` resolve;
 - `exports: durableObject({ container })` becomes the container **name**;
 - a container not listed in `containers` or passed as a string reports a
-  `VRT_CONFIG_INVALID` issue with the same path the Node loader uses.
+  `OF_CONFIG_INVALID` issue with the same path the Node loader uses.
 
 ## `cf-worker` imports
 
@@ -192,7 +192,7 @@ entrypoint throws if evaluated).
 
 Only the literal attribute form is supported. A computed attribute
 (`import(spec, { with: { type: "cf-worker" } })`) fails closed with
-`VRT_CONFIG_LOADER_FAILED` instead of accidentally bundling the entry
+`OF_CONFIG_LOADER_FAILED` instead of accidentally bundling the entry
 module.
 
 ## `dependencies`
@@ -217,17 +217,17 @@ the public codes it defines.
 
 | Phase | Helper detail | Public error | Exit |
 | --- | --- | --- | --- |
-| config file unreadable / wrong extension / too large | `VRT_CONFIG_LOADER_USAGE` | `VRT_CONFIG_LOADER_FAILED` | 3 |
-| bundling (`of-bundler` error, unsupported cf-worker form) | bundle message + `phase: "bundle"` | `VRT_CONFIG_LOADER_FAILED` | 3 |
-| workerd missing / cannot start / never listens | `phase: "startup"` | `VRT_CONFIG_LOADER_FAILED` | 3 |
-| config factory throws / module load error | `phase: "eval"` + capped message | `VRT_CONFIG_LOADER_FAILED` | 3 |
-| workerd aborts during eval (failed allocation, OOM kill) | `phase: "eval"` + exit code/signal + last workerd log line | `VRT_CONFIG_LOADER_FAILED` | 3 |
-| non-200 inner response | status + capped message | `VRT_CONFIG_LOADER_FAILED` | 3 |
-| payload above 512 KiB | `VRT_CONFIG_SANDBOX_PAYLOAD_TOO_LARGE` | `VRT_CONFIG_LOADER_FAILED` | 3 |
-| wall-clock deadline | `VRT_CONFIG_LOADER_TIMEOUT` | `VRT_CONFIG_LOADER_TIMEOUT` | 3 |
-| zod / container issues | `VRT_CONFIG_INVALID` + issues | `VRT_CONFIG_INVALID` | 2 |
-| `convertToWranglerConfig` throws | `phase: "convert"` | `VRT_CONFIG_LOADER_FAILED` | 3 |
-| helper itself died / bad stdout | no typed code | `VRT_CONFIG_LOADER_FAILED` | 3 |
+| config file unreadable / wrong extension / too large | `OF_CONFIG_LOADER_USAGE` | `OF_CONFIG_LOADER_FAILED` | 3 |
+| bundling (`of-bundler` error, unsupported cf-worker form) | bundle message + `phase: "bundle"` | `OF_CONFIG_LOADER_FAILED` | 3 |
+| workerd missing / cannot start / never listens | `phase: "startup"` | `OF_CONFIG_LOADER_FAILED` | 3 |
+| config factory throws / module load error | `phase: "eval"` + capped message | `OF_CONFIG_LOADER_FAILED` | 3 |
+| workerd aborts during eval (failed allocation, OOM kill) | `phase: "eval"` + exit code/signal + last workerd log line | `OF_CONFIG_LOADER_FAILED` | 3 |
+| non-200 inner response | status + capped message | `OF_CONFIG_LOADER_FAILED` | 3 |
+| payload above 512 KiB | `OF_CONFIG_SANDBOX_PAYLOAD_TOO_LARGE` | `OF_CONFIG_LOADER_FAILED` | 3 |
+| wall-clock deadline | `OF_CONFIG_LOADER_TIMEOUT` | `OF_CONFIG_LOADER_TIMEOUT` | 3 |
+| zod / container issues | `OF_CONFIG_INVALID` + issues | `OF_CONFIG_INVALID` | 2 |
+| `convertToWranglerConfig` throws | `phase: "convert"` | `OF_CONFIG_LOADER_FAILED` | 3 |
+| helper itself died / bad stdout | no typed code | `OF_CONFIG_LOADER_FAILED` | 3 |
 
 Diagnostics are capped and value-free for schema failures (issue
 `path`/`code`/`message` only). A message thrown by the config's own code
@@ -241,7 +241,7 @@ identical.
 
 1. **Isolation.** The config cannot read host files, open sockets or
    spawn processes. A config that needs either is unusable in worker
-   mode; it fails with `VRT_CONFIG_LOADER_FAILED`, not a silent fallback.
+   mode; it fails with `OF_CONFIG_LOADER_FAILED`, not a silent fallback.
 2. **`process`.** Only `env` (allowlisted), `cwd()` and `platform` exist.
    `process.argv`, `process.exit`, timers beyond workerd's globals and
    Node built-ins that need privileges are absent.
@@ -273,8 +273,8 @@ identical.
 # whole matrix (needs a workerd binary + built of-bundler)
 node spike/config-sandbox/verify.mjs --workerd /path/to/workerd
 
-# Rust integration (CI `real-workerd` job sets VRT_WORKERD_BIN)
-cargo test -p vrt-local --test config_sandbox
+# Rust integration (CI `real-workerd` job sets OF_WORKERD_BIN)
+cargo test -p of-local --test config_sandbox
 
 # bundler wire + dependency reporting
 cargo test --manifest-path of-bundler/Cargo.toml
@@ -290,26 +290,26 @@ cargo test --manifest-path of-bundler/Cargo.toml
 | cf-worker | entrypoint becomes `main`; the throwing entry module never executes; parity |
 | dependencies | imported project helper is reported by both paths |
 | dynamic import | a `import()` chunk is shipped, evaluated, and its source reported |
-| host FS | `readFileSync` fails with `VRT_CONFIG_LOADER_FAILED` |
-| network | `fetch` and `cloudflare:sockets` connects fail with `VRT_CONFIG_LOADER_FAILED` |
+| host FS | `readFileSync` fails with `OF_CONFIG_LOADER_FAILED` |
+| network | `fetch` and `cloudflare:sockets` connects fail with `OF_CONFIG_LOADER_FAILED` |
 | oversized payload | 600 KiB result is refused before the trusted side buffers it |
-| invalid config | `VRT_CONFIG_INVALID`, issue path `worker.name` |
-| `while (true)` | `VRT_CONFIG_LOADER_TIMEOUT` within a bounded wall clock, no hang |
+| invalid config | `OF_CONFIG_INVALID`, issue path `worker.name` |
+| `while (true)` | `OF_CONFIG_LOADER_TIMEOUT` within a bounded wall clock, no hang |
 | missing workerd | fail closed with an actionable message |
 | repeat + concurrency | 10 sequential + 2x2 concurrent runs succeed; no `of-cfg-sandbox-*` dir or workerd process left behind |
-| memory exhaustion | an impossible `ArrayBuffer` fails closed with `VRT_CONFIG_LOADER_FAILED` inside the deadline (never succeeds, never hangs) |
+| memory exhaustion | an impossible `ArrayBuffer` fails closed with `OF_CONFIG_LOADER_FAILED` inside the deadline (never succeeds, never hangs) |
 | real example parity | `examples/standalone-config-ts` is deep-equal to the Node path (RawConfig + normalized), incl. routes and `main` |
 
-`vrt-local/tests/config_sandbox.rs` additionally runs the 10x repeat and
+`of-local/tests/config_sandbox.rs` additionally runs the 10x repeat and
 both concurrency shapes (private roots and one shared `TMPDIR`) through
 the real `of check --config-sandbox=worker` CLI, attributing leftover
 workerd processes by the sandbox work dir they run in.
 
 CI: the `real-workerd` job builds `of-bundler`, fetches the pinned
-workerd, runs `cargo test -p vrt-local --test config_sandbox` through
+workerd, runs `cargo test -p of-local --test config_sandbox` through
 `scripts/ci-real-workerd.sh`, then runs `verify.mjs`. The sandbox tests
-self-skip when `VRT_WORKERD_BIN` is unset (same convention as the other
-real-workerd suites), but that script exports `VRT_REQUIRE_WORKERD=1`
+self-skip when `OF_WORKERD_BIN` is unset (same convention as the other
+real-workerd suites), but that script exports `OF_REQUIRE_WORKERD=1`
 for this target: in CI a missing workerd or `of-bundler` **fails** the
 job instead of turning the suite into silent skips.
 
@@ -329,7 +329,7 @@ job instead of turning the suite into silent skips.
 - **Memory is not capped independently.** The wall-clock deadline and
   workerd's isolate limits bound CPU, and the matrix proves an *impossible*
   allocation fails closed (a catchable `RangeError` or a workerd abort,
-  both mapped to `VRT_CONFIG_LOADER_FAILED`). workerd exposes no
+  both mapped to `OF_CONFIG_LOADER_FAILED`). workerd exposes no
   per-isolate memory limit, so a config that commits a large but
   satisfiable amount of memory is bounded only by the deadline, not by a
   quota.
@@ -340,7 +340,7 @@ job instead of turning the suite into silent skips.
   path unreachable in practice.
 - **Ephemeral port selection is not reserved.** `freePort()` binds and
   releases before workerd binds. The readiness probe carries a per-run
-  nonce, so a stolen port fails startup with `VRT_CONFIG_LOADER_FAILED`
+  nonce, so a stolen port fails startup with `OF_CONFIG_LOADER_FAILED`
   (bounded by the 15 s startup timeout) instead of POSTing the config into
   another sandbox; it is still a rare spuriously-failed run rather than a
   retry.
@@ -357,7 +357,7 @@ job instead of turning the suite into silent skips.
   Rust suite and `verify.mjs`. A workerd crash during eval now reports
   its exit code/signal and last log line (with an allocation/OOM marker)
   instead of a bare `fetch failed`. CI's real-workerd job exports
-  `VRT_REQUIRE_WORKERD=1` so this suite fails instead of skipping when
+  `OF_REQUIRE_WORKERD=1` so this suite fails instead of skipping when
   the prerequisites are missing.
 - 2026-11-23: implementation. `of deploy` / `of check` gain
   `--config-sandbox=node|worker` (default `node`); the worker path

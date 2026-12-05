@@ -1,6 +1,6 @@
 //! Standalone containers — log shipping.
 //!
-//! `vrt-container-runner` (which owns the Docker socket) spools each
+//! `of-container-runner` (which owns the Docker socket) spools each
 //! instance's stdout/stderr into `<standalone.dir>/logs/<instance>.ndjson`
 //! (one previous generation kept as `.ndjson.1`). Every line is a
 //! [`LogRecord`] with worker id `ctr:<containerId>` and a per-instance

@@ -2,7 +2,7 @@
 //! runs rolldown on `entry` inside `root`, writes one `BundleOutcome`
 //! JSON object on stdout. Lives in its own cargo workspace so
 //! rolldown's serde_json feature flags cannot leak into the main
-//! workspace — see `vrt-local/src/bundle_spec.rs` for why.
+//! workspace — see `of-local/src/bundle_spec.rs` for why.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{Read, Write};
@@ -20,9 +20,9 @@ use rolldown::plugin::{
 };
 use rolldown_common::{ImportKind, ModuleType, Output, ResolvedExternal};
 
-#[path = "../../vrt-local/src/bundle_spec.rs"]
+#[path = "../../of-local/src/bundle_spec.rs"]
 mod spec;
-#[path = "../../vrt-local/src/glob.rs"]
+#[path = "../../of-local/src/glob.rs"]
 mod glob;
 mod unenv;
 

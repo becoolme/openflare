@@ -21,7 +21,7 @@ entrypoint = "Greeter"     # named WorkerEntrypoint export (optional)
 props = { region = "eu", flags = { beta = true } }   # ctx.props (optional)
 ```
 
-Native `vrt.toml` equivalent:
+Native `of.toml` equivalent:
 
 ```toml
 [bindings.service]
@@ -38,9 +38,9 @@ optional inside the table.
 ## Where it runs
 
 At pack time the `service` name is resolved to an already-deployed
-worker of the same tenant (`vrt-local/src/worker_pkg.rs`) — a miss fails
+worker of the same tenant (`of-local/src/worker_pkg.rs`) — a miss fails
 closed. The emitted workerd binding is a service designator to
-`worker-<workerId>` (`vrt-config/src/capnp.rs`), with
+`worker-<workerId>` (`of-config/src/capnp.rs`), with
 `entrypoint = "<name>"` added only when a named entrypoint is set, so
 `fetch()`, `connect()` and RPC work against either the default export or
 the named class. When `props` is declared it is emitted as
@@ -73,7 +73,7 @@ export default {
 The target class extends `WorkerEntrypoint` from `cloudflare:workers`
 (plain exported classes work too — workerd treats any exported class
 method as callable). Verified end to end on real workerd by
-`vrt-host/tests/jsrpc_workerd.rs`:
+`of-host/tests/jsrpc_workerd.rs`:
 
 - custom methods on the **default** entrypoint with structured-clone
   arguments and return values (nested objects/arrays round-trip);
@@ -98,11 +98,11 @@ treat it as unverified rather than guaranteed.
 
 - a JS identifier of at most 64 characters;
 - not `default` (omit the field for the default export);
-- not starting with `Vrt` / `vrt` — that prefix is reserved for
-  platform-injected entrypoints such as `VrtWaituntilProbe`.
+- not starting with `Of` / `of` — that prefix is reserved for
+  platform-injected entrypoints such as `OfWaituntilProbe`.
 
 The rules are enforced three times: at pack
-(`VRT_CONFIG_UNSUPPORTED_FIELD`, field `bindings.<name>.entrypoint`), at
+(`OF_CONFIG_UNSUPPORTED_FIELD`, field `bindings.<name>.entrypoint`), at
 snapshot validation (`DESIRED_INVALID_IDENTIFIER`,
 `bindings.entrypoint`), and again at render
 (`CONFIG_SERVICE_TARGET_SCOPE`; the offending caller worker is excluded
@@ -171,14 +171,14 @@ runtime binding.
 ## Unsupported keys and error shape
 
 - `services[]` accepts only `binding`, `service`, `entrypoint` and
-  `props` — anything else → `VRT_CONFIG_UNSUPPORTED_FIELD`
+  `props` — anything else → `OF_CONFIG_UNSUPPORTED_FIELD`
   (`services[0].<key>`).
 - An `entrypoint` that breaks the rules above →
-  `VRT_CONFIG_UNSUPPORTED_FIELD` (`bindings.<name>.entrypoint`), or
-  `VRT_CONFIG_INVALID` for an empty string.
+  `OF_CONFIG_UNSUPPORTED_FIELD` (`bindings.<name>.entrypoint`), or
+  `OF_CONFIG_INVALID` for an empty string.
 - A `props` that is not an object or exceeds 8 KiB →
-  `VRT_CONFIG_INVALID` (`services[0].props`) at normalization, or
-  `LocalError::Worker("service props")` for the native `vrt.toml`
+  `OF_CONFIG_INVALID` (`services[0].props`) at normalization, or
+  `LocalError::Worker("service props")` for the native `of.toml`
   table/library path; snapshot validation reports
   `DESIRED_SERVICE_PROPS` and render uses
   `CONFIG_CAPACITY_EXCEEDED`.
@@ -187,18 +187,18 @@ runtime binding.
 
 ## Examples and tests
 
-- `shared/vrt-project-config-vectors.json` — golden vectors covering
+- `shared/of-project-config-vectors.json` — golden vectors covering
   `services` normalization (`service binding keeps entrypoint`).
-- `vrt-local/src/project_cfg.rs` — normalization tests (golden vector
+- `of-local/src/project_cfg.rs` — normalization tests (golden vector
   harness `golden_vectors_match_typescript`), the standalone entrypoint
   tests (`service_entrypoint_into_pack_shape`,
-  `service_entrypoint_rules_fail_closed`, `vrt_toml_service_table_shape`),
+  `service_entrypoint_rules_fail_closed`, `of_toml_service_table_shape`),
   and the props tests (`service_props_fail_closed`,
   `native_service_props_reach_pack_and_fail_closed`).
 - `snapshot-protocol/src/compute_desired.rs` —
   `service_entrypoint_wire_shape`, `service_entrypoint_rules`,
   `service_props_wire_shape`, `service_props_rules`.
-- `vrt-config/tests/render.rs` —
+- `of-config/tests/render.rs` —
   `service_binding_named_entrypoint_renders`,
   `service_binding_reserved_entrypoint_is_refused`,
   `service_binding_props_render_only_when_declared`,

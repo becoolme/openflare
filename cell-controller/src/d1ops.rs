@@ -1,17 +1,17 @@
 //! T35 — D1 control-plane ops executor.
 //!
-//! Control plane creates `VrtD1Op` rows (EXECUTE / MIGRATIONS_APPLY);
+//! Control plane creates `OfD1Op` rows (EXECUTE / MIGRATIONS_APPLY);
 //! this module pulls them over the authenticated cell channel and
-//! executes against the LOCAL vrt-sql data plane
-//! (`POST /dbs/<id>/execute`, HMAC-signed, same wire as vrt-provider).
+//! executes against the LOCAL of-sql data plane
+//! (`POST /dbs/<id>/execute`, HMAC-signed, same wire as of-provider).
 //!
 //! Safety invariants:
-//! - **seq-derived dedup**: `x-vrt-seq` = `op_seq << 12 | stmt_idx` —
+//! - **seq-derived dedup**: `x-of-seq` = `op_seq << 12 | stmt_idx` —
 //!   deterministic per (op, statement). A re-pulled op (ACK lost)
-//!   re-sends the SAME engine seq → `_vrt_dedup` returns the stored
+//!   re-sends the SAME engine seq → `_of_dedup` returns the stored
 //!   result instead of double-applying an uncertain write.
 //! - **fail closed**: malformed `databaseId` (must be
-//!   `^[a-z0-9]{26}$`, the vrt-sql path rule) fails the op, never
+//!   `^[a-z0-9]{26}$`, the of-sql path rule) fails the op, never
 //!   the process; an unreachable data plane fails the op with an
 //!   error string, not a panic.
 //! - **bounded**: 5s request timeout, 192 KiB result cap in the ACK
@@ -29,10 +29,10 @@ use serde::{Deserialize, Serialize};
 #[serde(deny_unknown_fields)]
 pub struct D1SqlConfig {
     /// Loopback (`http://127.0.0.1:8090`) or an in-cluster Service DNS
-    /// name (`http://vrt-sql.vrt-system.svc:8082`) — see
+    /// name (`http://of-sql.of-system.svc:8082`) — see
     /// [`validate_data_plane_endpoint`]. Never a public/arbitrary host.
     pub endpoint: String,
-    /// 0600 secret file shared with vrt-sql (`authSecretFile`).
+    /// 0600 secret file shared with of-sql (`authSecretFile`).
     pub auth_secret_file: String,
     /// Per-request timeout seconds (default 5).
     #[serde(default = "default_timeout_secs")]
@@ -51,7 +51,7 @@ fn default_timeout_secs() -> u64 {
 }
 
 /// One op row from the control plane (camelCase wire) — the LEGACY
-/// `/vrt/d1-ops` shape (kept for old-row drain; W4).
+/// `/of/d1-ops` shape (kept for old-row drain; W4).
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct D1Op {
@@ -67,16 +67,16 @@ pub struct D1Op {
     #[serde(default)]
     pub expires_at: Option<i64>,
     /// W4 channel marker: 0 on the legacy wire; [`CELL_OPS_SEQ_FLAG`]
-    /// when the op arrived via `/vrt/cell-ops` — folded into the
+    /// when the op arrived via `/of/cell-ops` — folded into the
     /// engine dedup seq so the two channels' seq spaces can never
-    /// collide (vrt_d1_ops and vrt_cell_ops are independent SERIALs).
+    /// collide (of_d1_ops and of_cell_ops are independent SERIALs).
     #[serde(default, skip)]
     pub chan: u64,
 }
 
 /// High marker bit folded into the engine dedup seq for ops that came
 /// through the generic cell-ops channel. Without it a cell-ops seq
-/// could collide with an already-executed legacy seq and vrt-sql's
+/// could collide with an already-executed legacy seq and of-sql's
 /// (epoch, seq) dedup would silently return the OLD result — an
 /// un-executed write acked DONE (data loss). Bit 62 is far above any
 /// reachable `seq << 12`.
@@ -89,7 +89,7 @@ pub const CELL_OPS_SEQ_FLAG: u64 = 1 << 62;
 /// the generic op first violates the per-database write order. This
 /// guard is the cell-side safety rail under the control-plane rule
 /// (dispatch keeps writing legacy while the database has unfinished
-/// legacy ops — see vrtD1.ts): generic-channel D1 ops for a database
+/// legacy ops — see ofD1.ts): generic-channel D1 ops for a database
 /// DEFER while a legacy op for that database is pulled-not-yet-acked.
 /// An expired/never-delivered legacy op never blocks (expired ops are
 /// filtered server-side and skipped here without blocking). The set
@@ -185,7 +185,7 @@ pub fn is_k2_kind(kind: &str) -> bool {
     kind == "K2_OP"
 }
 
-/// vrt-sql `/streams/{id}/<op>` surface the cell may forward — the
+/// of-sql `/streams/{id}/<op>` surface the cell may forward — the
 /// produce path is worker-binding traffic (provider), not ops. Ops
 /// never reach `produce`/`drop` here; drop stays a dedicated kind.
 const K2_OPS: &[&str] = &[
@@ -275,7 +275,7 @@ fn valid_database_id(id: &str) -> bool {
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
 }
 
-/// K2 stream ids are server-minted `^[0-9a-f]{32}$` (the vrt-sql
+/// K2 stream ids are server-minted `^[0-9a-f]{32}$` (the of-sql
 /// storage identity) — NOT the 26-char ULID shape D1/queue ids use.
 /// A DROP whose payload kind is `k2` must be validated against this
 /// shape or it can never reach `/streams/{id}/drop`.
@@ -297,7 +297,7 @@ fn engine_seq(op_seq: i64, stmt_idx: usize, chan: u64) -> u64 {
     ((op_seq as u64) << 12) | (stmt_idx as u64 & 0xfff) | chan
 }
 
-/// Shape check for the vrt-sql data-plane endpoint shared by the d1ops
+/// Shape check for the of-sql data-plane endpoint shared by the d1ops
 /// executor and the queue dispatcher (fail closed, one definition).
 ///
 /// Accepted (`http` only, explicit port, no userinfo/path/query/fragment):
@@ -307,9 +307,9 @@ fn engine_seq(op_seq: i64, stmt_idx: usize, chan: u64) -> u64 {
 ///
 /// Why this is safe: requests carry an HMAC (`v1:<ts>:<mac>` over
 /// ts|method|path|body-sha256|epoch|seq, +-30 s window) keyed by the shared
-/// `vrt-sql-auth-secret`, which is never sent on the wire; vrt-sql rejects
+/// `of-sql-auth-secret`, which is never sent on the wire; of-sql rejects
 /// unsigned/stale requests. Transport is cleartext in-cluster, exactly like
-/// the provider->vrt-sql hop. Bare IPs (other than loopback), public DNS
+/// the provider->of-sql hop. Bare IPs (other than loopback), public DNS
 /// names, short single-label names (search-path dependent) and look-alikes
 /// such as `127.0.0.1.evil.test` are rejected. Returns the normalized
 /// endpoint without a trailing slash.
@@ -338,11 +338,9 @@ pub(crate) fn validate_data_plane_endpoint(raw: &str) -> Result<String, String> 
         Err(_) => host == "localhost" || is_cluster_service_host(host),
     };
     if !ok {
-        return Err(
-            "host must be loopback or an in-cluster Service name \
+        return Err("host must be loopback or an in-cluster Service name \
              (<svc>.<ns>.svc[.cluster.local])"
-                .into(),
-        );
+            .into());
     }
     Ok(raw.trim_end_matches('/').to_string())
 }
@@ -353,7 +351,8 @@ fn is_dns1123_label(l: &str) -> bool {
         && b.len() <= 63
         && b[0] != b'-'
         && b[b.len() - 1] != b'-'
-        && b.iter().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || *c == b'-')
+        && b.iter()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || *c == b'-')
 }
 
 fn is_cluster_service_host(host: &str) -> bool {
@@ -365,12 +364,12 @@ fn is_cluster_service_host(host: &str) -> bool {
     ok_shape && labels.iter().all(|l| is_dns1123_label(l))
 }
 
-/// The executor: HTTP client + signer against the local vrt-sql.
+/// The executor: HTTP client + signer against the local of-sql.
 pub struct D1OpsExecutor {
     http: reqwest::Client,
     endpoint: String,
     promote_endpoint: Option<String>,
-    signer: vrt_provider::d1::SqlAuthSigner,
+    signer: of_provider::d1::SqlAuthSigner,
     timeout: Duration,
 }
 
@@ -396,9 +395,9 @@ impl D1OpsExecutor {
         for auto in &config.auto_failover {
             auto.validate().map_err(|e| format!("d1sql.{e}"))?;
         }
-        let secret = vrt_securefs::load_service_secret(
+        let secret = of_securefs::load_service_secret(
             std::path::Path::new(&config.auth_secret_file),
-            vrt_securefs::SecretPurpose::ServiceHmac,
+            of_securefs::SecretPurpose::ServiceHmac,
         )
         .map_err(|e| format!("d1sql.auth_secret_file unusable: {e}"))?
         .into_bytes();
@@ -414,7 +413,7 @@ impl D1OpsExecutor {
             http,
             endpoint,
             promote_endpoint,
-            signer: vrt_provider::d1::SqlAuthSigner::new(secret),
+            signer: of_provider::d1::SqlAuthSigner::new(secret),
             timeout,
         })
     }
@@ -443,9 +442,9 @@ impl D1OpsExecutor {
             self.timeout,
             self.http
                 .post(&url)
-                .header(vrt_provider::d1::SQL_AUTH_HEADER, auth)
-                .header(vrt_provider::d1::SQL_EPOCH_HEADER, "1")
-                .header(vrt_provider::d1::SQL_SEQ_HEADER, seq.to_string())
+                .header(of_provider::d1::SQL_AUTH_HEADER, auth)
+                .header(of_provider::d1::SQL_EPOCH_HEADER, "1")
+                .header(of_provider::d1::SQL_SEQ_HEADER, seq.to_string())
                 .header("content-type", "application/json")
                 .body(body.to_vec())
                 .send(),
@@ -459,7 +458,7 @@ impl D1OpsExecutor {
     /// Shared engine response handling for the D1 and K2 namespaces:
     /// a typed `{success:false,...}` body is an OUTCOME, not a
     /// transport failure — its `code`/`retryable` semantics must reach
-    /// the control plane (VRT_UNAVAILABLE rides HTTP 503; RV-R68).
+    /// the control plane (OF_UNAVAILABLE rides HTTP 503; RV-R68).
     /// Oversize bodies collapse to a `{truncated,bytes}` marker;
     /// untyped bodies stay fail-closed.
     async fn read_engine_body(resp: reqwest::Response) -> Result<serde_json::Value, String> {
@@ -473,13 +472,13 @@ impl D1OpsExecutor {
                     }
                 }
             }
-            return Err(format!("vrt-sql status {status}"));
+            return Err(format!("of-sql status {status}"));
         }
         if bytes.len() > MAX_RESULT_BYTES {
             return Ok(serde_json::json!({ "truncated": true, "bytes": bytes.len() }));
         }
         let body: serde_json::Value =
-            serde_json::from_slice(&bytes).map_err(|_| "vrt-sql non-JSON response".to_string())?;
+            serde_json::from_slice(&bytes).map_err(|_| "of-sql non-JSON response".to_string())?;
         Ok(normalize_execute_body(body))
     }
 
@@ -502,9 +501,9 @@ impl D1OpsExecutor {
             self.timeout,
             self.http
                 .post(&url)
-                .header(vrt_provider::d1::SQL_AUTH_HEADER, auth)
-                .header(vrt_provider::d1::SQL_EPOCH_HEADER, "1")
-                .header(vrt_provider::d1::SQL_SEQ_HEADER, seq.to_string())
+                .header(of_provider::d1::SQL_AUTH_HEADER, auth)
+                .header(of_provider::d1::SQL_EPOCH_HEADER, "1")
+                .header(of_provider::d1::SQL_SEQ_HEADER, seq.to_string())
                 .header("content-type", "application/json")
                 .body(body.to_vec())
                 .send(),
@@ -516,7 +515,7 @@ impl D1OpsExecutor {
     }
 
     /// Generic-channel entry for `K2_OP` rows — payload
-    /// `{op:<allowlisted vrt-sql stream op>, args:{…}}`, resourceKey is
+    /// `{op:<allowlisted of-sql stream op>, args:{…}}`, resourceKey is
     /// the 32-hex streamId. Same deadline rule as D1 ops.
     pub async fn execute_k2_cell(&self, op: &crate::execset::CellOp) -> D1OpAck {
         let fail_with = |msg: &str| D1OpAck {
@@ -602,9 +601,9 @@ impl D1OpsExecutor {
             self.timeout,
             self.http
                 .post(&url)
-                .header(vrt_provider::d1::SQL_AUTH_HEADER, auth)
-                .header(vrt_provider::d1::SQL_EPOCH_HEADER, "1")
-                .header(vrt_provider::d1::SQL_SEQ_HEADER, seq.to_string())
+                .header(of_provider::d1::SQL_AUTH_HEADER, auth)
+                .header(of_provider::d1::SQL_EPOCH_HEADER, "1")
+                .header(of_provider::d1::SQL_SEQ_HEADER, seq.to_string())
                 .header("content-type", "application/json")
                 .body(body)
                 .send(),
@@ -615,12 +614,12 @@ impl D1OpsExecutor {
         let status = resp.status();
         let bytes = resp.bytes().await.map_err(|e| format!("stats body: {e}"))?;
         if !status.is_success() {
-            return Err(format!("vrt-sql stats status {status}"));
+            return Err(format!("of-sql stats status {status}"));
         }
         if bytes.len() > MAX_RESULT_BYTES {
-            return Err("vrt-sql stats body too large".into());
+            return Err("of-sql stats body too large".into());
         }
-        serde_json::from_slice(&bytes).map_err(|_| "vrt-sql stats non-JSON response".into())
+        serde_json::from_slice(&bytes).map_err(|_| "of-sql stats non-JSON response".into())
     }
 
     /// Generic-channel entry — adapt the cell-op row then run the
@@ -799,9 +798,9 @@ impl D1OpsExecutor {
             self.timeout,
             self.http
                 .post(format!("{}{path}", self.endpoint))
-                .header(vrt_provider::d1::SQL_AUTH_HEADER, auth)
-                .header(vrt_provider::d1::SQL_EPOCH_HEADER, "0")
-                .header(vrt_provider::d1::SQL_SEQ_HEADER, "0")
+                .header(of_provider::d1::SQL_AUTH_HEADER, auth)
+                .header(of_provider::d1::SQL_EPOCH_HEADER, "0")
+                .header(of_provider::d1::SQL_SEQ_HEADER, "0")
                 .header("content-type", "application/json")
                 .body(body)
                 .send(),
@@ -814,7 +813,8 @@ impl D1OpsExecutor {
         if dry_run {
             // Dry runs are synchronous: 200 carries the resolved outcome, 409 the typed
             // resolution failure (no target / outside window / bad bookmark).
-            return if status.is_success() && value.get("status") == Some(&serde_json::json!("done")) {
+            return if status.is_success() && value.get("status") == Some(&serde_json::json!("done"))
+            {
                 Ok(value.get("outcome").cloned().unwrap_or(value))
             } else {
                 Err(value
@@ -868,9 +868,9 @@ impl D1OpsExecutor {
                 self.timeout,
                 self.http
                     .get(format!("{}{poll_path}", self.endpoint))
-                    .header(vrt_provider::d1::SQL_AUTH_HEADER, auth)
-                    .header(vrt_provider::d1::SQL_EPOCH_HEADER, "0")
-                    .header(vrt_provider::d1::SQL_SEQ_HEADER, "0")
+                    .header(of_provider::d1::SQL_AUTH_HEADER, auth)
+                    .header(of_provider::d1::SQL_EPOCH_HEADER, "0")
+                    .header(of_provider::d1::SQL_SEQ_HEADER, "0")
                     .send(),
             )
             .await
@@ -899,7 +899,7 @@ impl D1OpsExecutor {
 
     /// `POST {promoteEndpoint}/internal/dbs/<id>/promote` — the follower
     /// process holds the generation + object-store credentials and performs
-    /// the same CAS/adoption as `vrt-sql promote`.
+    /// the same CAS/adoption as `of-sql promote`.
     async fn promote_db(&self, op: &D1Op) -> Result<serde_json::Value, String> {
         let Some(endpoint) = &self.promote_endpoint else {
             return Err("promote endpoint not configured".into());
@@ -914,9 +914,9 @@ impl D1OpsExecutor {
             self.timeout,
             self.http
                 .post(format!("{endpoint}{path}"))
-                .header(vrt_provider::d1::SQL_AUTH_HEADER, auth)
-                .header(vrt_provider::d1::SQL_EPOCH_HEADER, "0")
-                .header(vrt_provider::d1::SQL_SEQ_HEADER, "0")
+                .header(of_provider::d1::SQL_AUTH_HEADER, auth)
+                .header(of_provider::d1::SQL_EPOCH_HEADER, "0")
+                .header(of_provider::d1::SQL_SEQ_HEADER, "0")
                 .header("content-type", "application/json")
                 .body(body)
                 .send(),
@@ -940,9 +940,9 @@ impl D1OpsExecutor {
         Ok(value)
     }
 
-    /// `POST /dbs/<id>/drop` — restricted delete on the local vrt-sql
+    /// `POST /dbs/<id>/drop` — restricted delete on the local of-sql
     /// for a D1 database; `/queues/<id>/drop` when the op payload marks a
-    /// queue drop (`{"kind":"queue"}`, T37r — vrt-sql namespaces D1 and
+    /// queue drop (`{"kind":"queue"}`, T37r — of-sql namespaces D1 and
     /// Queue separately, the wrong path would tombstone the other kind's
     /// namespace and leak the queue db + objects). Absent or `"d1"` kind
     /// → D1 path (in-flight legacy ops). Unknown kinds fail closed —
@@ -963,9 +963,9 @@ impl D1OpsExecutor {
             self.timeout,
             self.http
                 .post(&url)
-                .header(vrt_provider::d1::SQL_AUTH_HEADER, auth)
-                .header(vrt_provider::d1::SQL_EPOCH_HEADER, "1")
-                .header(vrt_provider::d1::SQL_SEQ_HEADER, seq.to_string())
+                .header(of_provider::d1::SQL_AUTH_HEADER, auth)
+                .header(of_provider::d1::SQL_EPOCH_HEADER, "1")
+                .header(of_provider::d1::SQL_SEQ_HEADER, seq.to_string())
                 .header("content-type", "application/json")
                 .body(body.to_vec())
                 .send(),
@@ -976,10 +976,10 @@ impl D1OpsExecutor {
         let status = resp.status();
         let bytes = resp.bytes().await.map_err(|e| format!("read body: {e}"))?;
         if !status.is_success() {
-            return Err(format!("vrt-sql drop status {status}"));
+            return Err(format!("of-sql drop status {status}"));
         }
         let v: serde_json::Value = serde_json::from_slice(&bytes)
-            .map_err(|_| "vrt-sql drop non-JSON response".to_string())?;
+            .map_err(|_| "of-sql drop non-JSON response".to_string())?;
         // `{success:false}` is a typed failure — the ACK handler
         // hard-deletes the row on DONE, so a fake-ok body must fail
         // the op instead (RV-R68).
@@ -1008,7 +1008,7 @@ fn drop_path(database_id: &str, payload: &serde_json::Value) -> Result<String, S
     }
 }
 
-/// Control-plane contract for engine bodies (RV-R68): a vrt-sql
+/// Control-plane contract for engine bodies (RV-R68): a of-sql
 /// success payload is a bare ARRAY of per-statement results, which the
 /// strict result schema rejects — wrap it as `{results: [...]}`.
 /// Already-typed object bodies (`{success:false,error,code,retryable}`,
@@ -1143,7 +1143,7 @@ impl HttpD1OpsSource {
         Ok(Self {
             http,
             url: format!(
-                "{}/api/internal/clusters/{}/vrt/d1-ops",
+                "{}/api/internal/clusters/{}/of/d1-ops",
                 base_url.trim_end_matches('/'),
                 cell_id
             ),
@@ -1198,7 +1198,7 @@ impl HttpD1OpsAckSink {
         Ok(Self {
             http,
             url: format!(
-                "{}/api/internal/clusters/{}/vrt/d1-ops/ack",
+                "{}/api/internal/clusters/{}/of/d1-ops/ack",
                 base_url.trim_end_matches('/'),
                 cell_id
             ),
@@ -1315,7 +1315,7 @@ mod tests {
 
     /// RV-R72: valid service secret fixture (0600, >=32 bytes, non-uniform).
     fn write_test_secret(path: &std::path::Path) {
-        vrt_securefs::atomic_write(path, b"d1ops-test-secret-0123456789abcdef-Q7", 0o600).unwrap();
+        of_securefs::atomic_write(path, b"d1ops-test-secret-0123456789abcdef-Q7", 0o600).unwrap();
     }
 
     #[test]
@@ -1328,9 +1328,9 @@ mod tests {
             promote_endpoint: None,
             auto_failover: Vec::new(),
         };
-        // trailing newline -> accepted and identical key to vrt-sql/provider
+        // trailing newline -> accepted and identical key to of-sql/provider
         let nl = dir.path().join("nl");
-        vrt_securefs::atomic_write(&nl, b"0123456789abcdef0123456789abcdef\n", 0o600).unwrap();
+        of_securefs::atomic_write(&nl, b"0123456789abcdef0123456789abcdef\n", 0o600).unwrap();
         assert!(D1OpsExecutor::new(&mk(&nl)).is_ok());
         for (name, body, mode) in [
             ("short", &b"tooshort\n"[..], 0o600),
@@ -1343,7 +1343,7 @@ mod tests {
             ("mode", &b"0123456789abcdef0123456789abcdef"[..], 0o644),
         ] {
             let p = dir.path().join(name);
-            vrt_securefs::atomic_write(&p, body, mode).unwrap();
+            of_securefs::atomic_write(&p, body, mode).unwrap();
             let err = D1OpsExecutor::new(&mk(&p))
                 .err()
                 .unwrap_or_else(|| panic!("{name} accepted"));
@@ -1466,7 +1466,12 @@ mod tests {
             serde_json::json!({"atMs": 1, "bookmark": "x"}),
         ] {
             let ack = exec
-                .execute(&op(1, D1OpKind::TimeTravel, &"a".repeat(26), payload.clone()))
+                .execute(&op(
+                    1,
+                    D1OpKind::TimeTravel,
+                    &"a".repeat(26),
+                    payload.clone(),
+                ))
                 .await;
             assert_eq!(ack.status, "FAILED", "{payload:?}");
             assert!(
@@ -1497,19 +1502,21 @@ mod tests {
                 axum::Router::new()
                     .route(
                         "/internal/dbs/{id}/time-travel",
-                        axum::routing::post(move |axum::Json(body): axum::Json<serde_json::Value>| {
-                            let posts = posts2.clone();
-                            async move {
-                                assert_eq!(body["atMs"], serde_json::json!(1234));
-                                posts.fetch_add(1, Ordering::SeqCst);
-                                (
-                                    axum::http::StatusCode::ACCEPTED,
-                                    axum::Json(serde_json::json!({
-                                        "status": "accepted", "restoreId": "r1"
-                                    })),
-                                )
-                            }
-                        }),
+                        axum::routing::post(
+                            move |axum::Json(body): axum::Json<serde_json::Value>| {
+                                let posts = posts2.clone();
+                                async move {
+                                    assert_eq!(body["atMs"], serde_json::json!(1234));
+                                    posts.fetch_add(1, Ordering::SeqCst);
+                                    (
+                                        axum::http::StatusCode::ACCEPTED,
+                                        axum::Json(serde_json::json!({
+                                            "status": "accepted", "restoreId": "r1"
+                                        })),
+                                    )
+                                }
+                            },
+                        ),
                     )
                     .route(
                         "/internal/dbs/{id}/time-travel/{rid}",
@@ -1598,7 +1605,10 @@ mod tests {
             ))
             .await;
         assert_eq!(ack.status, "DONE", "{:?}", ack.error);
-        assert_eq!(ack.result.as_ref().unwrap()["resolvedLsn"], serde_json::json!(3));
+        assert_eq!(
+            ack.result.as_ref().unwrap()["resolvedLsn"],
+            serde_json::json!(3)
+        );
     }
 
     #[tokio::test]
@@ -1614,7 +1624,9 @@ mod tests {
                         axum::routing::post(|| async {
                             (
                                 axum::http::StatusCode::ACCEPTED,
-                                axum::Json(serde_json::json!({"status": "accepted", "restoreId": "r1"})),
+                                axum::Json(
+                                    serde_json::json!({"status": "accepted", "restoreId": "r1"}),
+                                ),
                             )
                         }),
                     )
@@ -1707,15 +1719,15 @@ mod tests {
             "http://127.0.0.1:8090/",
             "http://localhost:8090",
             "http://[::1]:8090",
-            "http://vrt-sql.vrt-system.svc:8082",
-            "http://vrt-sql.vrt-system.svc.cluster.local:8082",
-            "http://vrt-sql.vrt-system.svc:8082/",
+            "http://of-sql.of-system.svc:8082",
+            "http://of-sql.of-system.svc.cluster.local:8082",
+            "http://of-sql.of-system.svc:8082/",
         ] {
             assert!(validate_data_plane_endpoint(ok).is_ok(), "{ok}");
         }
         assert_eq!(
-            validate_data_plane_endpoint("http://vrt-sql.vrt-system.svc:8082/").unwrap(),
-            "http://vrt-sql.vrt-system.svc:8082"
+            validate_data_plane_endpoint("http://of-sql.of-system.svc:8082/").unwrap(),
+            "http://of-sql.of-system.svc:8082"
         );
     }
 
@@ -1723,30 +1735,30 @@ mod tests {
     fn bug2_endpoint_shape_rejects_public_and_malformed() {
         for bad in [
             "",
-            "https://vrt-sql.vrt-system.svc:8082", // scheme
-            "ftp://vrt-sql.vrt-system.svc:8082",
-            "http://vrt-sql:8082",                  // short name: search-path dependent
-            "http://vrt-sql.vrt-system:8082",
-            "http://vrt-sql.vrt-system.svc",       // no port
-            "http://vrt-sql.vrt-system.svc:0",
+            "https://of-sql.of-system.svc:8082", // scheme
+            "ftp://of-sql.of-system.svc:8082",
+            "http://of-sql:8082", // short name: search-path dependent
+            "http://of-sql.of-system:8082",
+            "http://of-sql.of-system.svc", // no port
+            "http://of-sql.of-system.svc:0",
             "http://example.com:8082",
-            "http://vrt-sql.vrt-system.svc.example.com:8082",
-            "http://vrt-sql.vrt-system.svc.cluster.local.evil.test:8082",
-            "http://evil.test/vrt-sql.vrt-system.svc:8082",
-            "http://127.0.0.1.evil.test:8082",       // prefix look-alike
+            "http://of-sql.of-system.svc.example.com:8082",
+            "http://of-sql.of-system.svc.cluster.local.evil.test:8082",
+            "http://evil.test/of-sql.of-system.svc:8082",
+            "http://127.0.0.1.evil.test:8082", // prefix look-alike
             "http://localhost.evil.test:8082",
             "http://10.0.0.5:8082",
             "http://169.254.169.254:80",
             "http://[fd00::1]:8082",
             "http://0.0.0.0:8082",
-            "http://user:pw@vrt-sql.vrt-system.svc:8082",
-            "http://vrt-sql.vrt-system.svc:8082/dbs",
-            "http://vrt-sql.vrt-system.svc:8082/?x=1",
-            "http://vrt-sql.vrt-system.svc:8082/#f",
-            "http://-bad.vrt-system.svc:8082",
-            "http://Vrt_sql.vrt-system.svc:8082",
-            "http://vrt-sql.vrt-system.svc.:8082", // trailing dot
-            "http://.vrt-system.svc:8082",
+            "http://user:pw@of-sql.of-system.svc:8082",
+            "http://of-sql.of-system.svc:8082/dbs",
+            "http://of-sql.of-system.svc:8082/?x=1",
+            "http://of-sql.of-system.svc:8082/#f",
+            "http://-bad.of-system.svc:8082",
+            "http://Of_sql.of-system.svc:8082",
+            "http://of-sql.of-system.svc.:8082", // trailing dot
+            "http://.of-system.svc:8082",
             "http://a.b.c.svc:8082",
         ] {
             assert!(validate_data_plane_endpoint(bad).is_err(), "{bad}");
@@ -1767,12 +1779,14 @@ mod tests {
             promote_endpoint: None,
             auto_failover: Vec::new(),
         };
-        assert!(D1OpsExecutor::new(&mk("http://vrt-sql.vrt-system.svc:8082")).is_ok());
-        let err = D1OpsExecutor::new(&mk("http://example.com:8082")).err().unwrap();
+        assert!(D1OpsExecutor::new(&mk("http://of-sql.of-system.svc:8082")).is_ok());
+        let err = D1OpsExecutor::new(&mk("http://example.com:8082"))
+            .err()
+            .unwrap();
         assert!(err.starts_with("d1sql.endpoint"), "{err}");
         // Secret file stays mandatory for a cluster endpoint (fail closed).
         let missing = D1SqlConfig {
-            endpoint: "http://vrt-sql.vrt-system.svc:8082".into(),
+            endpoint: "http://of-sql.of-system.svc:8082".into(),
             auth_secret_file: dir.path().join("nope").to_string_lossy().into(),
             timeout_secs: 1,
             promote_endpoint: None,
@@ -1971,10 +1985,13 @@ mod tests {
         assert_eq!(ok["expectedEpoch"], 2);
         assert!(ok.get("reason").is_none(), "audit reason is not forwarded");
         let with_addr = promote_payload(&serde_json::json!({
-            "writerAddr": "http://vrt-sql-writer-1:8082"
+            "writerAddr": "http://of-sql-writer-1:8082"
         }))
         .unwrap();
-        assert!(with_addr.get("writerAddr").is_none(), "writerAddr is audit/routing data for the control plane");
+        assert!(
+            with_addr.get("writerAddr").is_none(),
+            "writerAddr is audit/routing data for the control plane"
+        );
         assert!(promote_payload(&serde_json::json!({"expectedEpoch": 2})).is_err());
         assert!(promote_payload(&serde_json::json!({"cmd": "rm"})).is_err());
         assert!(promote_payload(&serde_json::json!({
@@ -2087,7 +2104,7 @@ mod tests {
     async fn crash_between_execute_and_ack_never_reexecutes() {
         // W4: persist-before-ack on the LEGACY channel — the execution
         // outcome is journaled before the ack POST; a crash followed by
-        // redelivery replays the outcome without touching vrt-sql again.
+        // redelivery replays the outcome without touching of-sql again.
         let hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let db = "a".repeat(26);
         let ops = serde_json::json!({

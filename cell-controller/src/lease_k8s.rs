@@ -209,7 +209,7 @@ impl KubernetesLeaseStore {
             "apiVersion": "coordination.k8s.io/v1",
             "kind": "Lease",
             "metadata": {
-                "name": self.url.rsplit('/').next().unwrap_or("vrt-cron"),
+                "name": self.url.rsplit('/').next().unwrap_or("of-cron"),
                 "resourceVersion": resource_version,
             },
             "spec": {
@@ -249,9 +249,9 @@ impl KubernetesLeaseStore {
     ) -> Result<LeaseOutcome, LeaseError> {
         // RV-R56: a (re)created Lease must not restart the epoch below
         // what this process already issued — floor+1, and never 0 (0 is
-        // the vrt-host "no fence yet" baseline). Verified 2026-11-15.
+        // the of-host "no fence yet" baseline). Verified 2026-11-15.
         let epoch = next_epoch_after(self.epoch_floor());
-        let name = self.url.rsplit('/').next().unwrap_or("vrt-cron");
+        let name = self.url.rsplit('/').next().unwrap_or("of-cron");
         let ns = self
             .create_url
             .trim_end_matches('/')

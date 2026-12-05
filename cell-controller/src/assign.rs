@@ -2,7 +2,7 @@
 //!
 //! The cell's signed `compute.desired` names every (tenant, worker) that
 //! may run on the cell; the controller partitions them across the cell's
-//! `vrt-host` Pods. Placement uses rendezvous (highest-random-weight)
+//! `of-host` Pods. Placement uses rendezvous (highest-random-weight)
 //! hashing keyed on `sha256(podId \0 tenantId \0 workerId)`:
 //!
 //! - deterministic input → deterministic output (no RNG, no clock);
@@ -125,7 +125,7 @@ pub fn rendezvous_pick<'a>(
 
 /// The `ComputeDesired` a Pod should converge to: same cell/revision,
 /// only its assigned `(tenant, worker)` pairs. Empty tenants are dropped.
-/// The result re-uses `vrt-host`'s convergence contract unchanged — a pod
+/// The result re-uses `of-host`'s convergence contract unchanged — a pod
 /// treats it exactly like a whole-cell snapshot.
 pub fn filter_desired(desired: &ComputeDesired, assignment: &PodAssignment) -> ComputeDesired {
     let wanted: BTreeSet<(&str, &str)> = assignment
@@ -168,7 +168,7 @@ pub fn filter_desired(desired: &ComputeDesired, assignment: &PodAssignment) -> C
         // assignment would strand deleted data on unassigned pods.
         deletions: desired.deletions.clone(),
         // Container tombstones are executed by the standalone runner
-        // (via its own assignment file), never by vrt-host pods.
+        // (via its own assignment file), never by of-host pods.
         container_deletions: Vec::new(),
     }
 }
@@ -202,7 +202,7 @@ mod tests {
                 "workerId": worker,
                 "name": worker,
                 "activeVersion": {
-                    "versionId": format!("vrt_{worker}"),
+                    "versionId": format!("of_{worker}"),
                     "artifactDigest": "a".repeat(64),
                     "compatibilityDate": "2024-01-01",
                     "compatibilityFlags": []
@@ -220,7 +220,7 @@ mod tests {
             "tenants": tenants.iter().map(|(id, ws)| json!({"tenantId": id, "workers": ws})).collect::<Vec<_>>()
         });
         serde_json::from_value(payload).unwrap()
-}
+    }
 
     #[test]
     fn deterministic_and_covers_every_worker() {

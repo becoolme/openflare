@@ -25,11 +25,11 @@ subrequests = 150
 
 `limits` is a partial override: an absent dimension keeps the platform
 default. Unknown keys (`limits.memory_mb`, ...) are rejected with
-`VRT_CONFIG_UNSUPPORTED_FIELD`, out-of-range values with
-`VRT_CONFIG_INVALID` naming the exact path (`limits.cpu_ms`). Nothing is
+`OF_CONFIG_UNSUPPORTED_FIELD`, out-of-range values with
+`OF_CONFIG_INVALID` naming the exact path (`limits.cpu_ms`). Nothing is
 clamped.
 
-### `vrt.toml` (standalone)
+### `of.toml` (standalone)
 
 ```toml
 [quotas]
@@ -50,11 +50,11 @@ bound the pinned workerd enforces at config load.
 The deploy request accepts a `quotas` object with the same four dimensions.
 Omitting it means "no declaration" (platform defaults). On a cell that does
 not report the `quotas` capability, declaring a non-default quota is a
-`409 VRT_CAPABILITY_UNSUPPORTED`.
+`409 OF_CAPABILITY_UNSUPPORTED`.
 
 ## How a declaration is rendered
 
-For each worker `vrt-config` emits a workerd `limits` group — a VRT fork
+For each worker `of-config` emits a workerd `limits` group — an OF fork
 extension (`Worker.limits` in `workerd.capnp`):
 
 ```capnp
@@ -87,7 +87,7 @@ Rules:
 
 ### System workers (`cpuMs`, `memoryMb`, `subRequests`)
 
-System workers (facades, `vrt-egress`, `vrt-no-network`) carry
+System workers (facades, `of-egress`, `of-no-network`) carry
 **platform-declared** budgets from `facade/manifest.json` — the same
 `limits` group, sourced by `gen-manifest.mjs` instead of a tenant
 declaration. A service-binding call creates an invocation on the callee,
@@ -98,10 +98,10 @@ does not cover it. Budgets are tiered: `facade-kitesurf` (300s CPU,
 session spans `env.LOADER` page isolates whose per-page wasm, font
 fetches and frame renders all burn the engine worker's budget),
 `facade-images` (10s CPU, 768MB, 64 subrequests — 64MP bitmaps live in
-V8 external memory; src + draw overlays + fonts fan out), `vrt-egress`
+V8 external memory; src + draw overlays + fonts fan out), `of-egress`
 (2s, 192MB, 64 subrequests — buffered multipart plus payload),
 `facade-kitesurf-front` and the other thin RPC facades plus
-`vrt-no-network` (1s, 128MB, 8 subrequests — ≤2 binding-backend calls
+`of-no-network` (1s, 128MB, 8 subrequests — ≤2 binding-backend calls
 per invocation).
 `subRequests` counts outbound fetches through `globalOutbound` and
 service-binding calls (binding-backend included); calls into
@@ -114,8 +114,8 @@ Dynamic dispatch workers rendered outside `emit_system_worker` carry
 **emit-site** budgets: `facade-cron-<id>` and `facade-wfops-<id>` get
 the thin tier with `subRequests = 2` (one binding call per trigger/op);
 `facade-qconsumer-<id>` and `facade-router-<id>` inherit their manifest
-entry's budgets; `vrt-heartbeat` gets thin cpu/mem and no `subRequests`
-(it makes zero outbound calls); `vrt-wu-probe` gets 2s/128MB and
+entry's budgets; `of-heartbeat` gets thin cpu/mem and no `subRequests`
+(it makes zero outbound calls); `of-wu-probe` gets 2s/128MB and
 `subRequests = max(2 × tenant workers, 16)` — it fans out one
 service-binding call per tenant worker. The workflow engine, DO
 storage service, secrets store, tail worker and workflow loopback
@@ -130,13 +130,13 @@ The capability bit is reported in every desired-state ACK
 | cell state | declared non-default quota | undeclared (defaults) |
 | --- | --- | --- |
 | `quotas: true` (pinned fork) | rendered and enforced | no `limits`, platform default not enforced — surfaced as `quotasEnforced: false` |
-| `quotas` absent/false (stock workerd / pre-fork cell) | **409 `VRT_CAPABILITY_UNSUPPORTED`** at deploy (control plane); if it still reaches the host, assembly fails with `CONFIG_QUOTA_UNSUPPORTED` and the previous generation keeps serving | allowed; the deploy response carries a `WRANGLER_FIELD_UNENFORCED` warning (control-plane side) |
+| `quotas` absent/false (stock workerd / pre-fork cell) | **409 `OF_CAPABILITY_UNSUPPORTED`** at deploy (control plane); if it still reaches the host, assembly fails with `CONFIG_QUOTA_UNSUPPORTED` and the previous generation keeps serving | allowed; the deploy response carries a `WRANGLER_FIELD_UNENFORCED` warning (control-plane side) |
 
 The bit is opt-in (`quotas = true` in the cell-controller config) and is
 **omitted from the ACK while false**, so a control plane whose strict schema
 does not know the key yet keeps accepting acks. Enable it per cell only after
 the control-plane schema ships; until then a declared non-default quota is
-refused with 409 (fail closed). The vrt-host side (`[render] quotas`) defaults
+refused with 409 (fail closed). The of-host side (`[render] quotas`) defaults
 ON because the pinned workerd
 ([`deploy/docker/workerd.lock`](../deploy/docker/workerd.lock)) carries the
 patch; set it to `false` only for a stock-workerd host.
@@ -144,7 +144,7 @@ patch; set it to `false` only for a stock-workerd host.
 Fail-closed layers, in order:
 
 1. control plane: capability missing + declared non-default quota → 409;
-2. `vrt-config::ensure_quotas_enforceable` (host assemble / standalone
+2. `of-config::ensure_quotas_enforceable` (host assemble / standalone
    preflight) → `CONFIG_QUOTA_UNSUPPORTED`, no new generation is written;
 3. `workerd test` config dry-run: an unknown `limits` field fails the load,
    the previous generation keeps serving.
@@ -171,16 +171,16 @@ Fail-closed layers, in order:
   nothing reads `false` — the diagnostic never claims an enforcement that
   did not happen.
 
-`vrt-host` writes the pod-level flag to `<workDir>/host-status.json` as
+`of-host` writes the pod-level flag to `<workDir>/host-status.json` as
 `quotasEnforced`, which `of status` merges under `host.status`.
 
 ## Testing
 
 | layer | test |
 | --- | --- |
-| render | `cargo test -p vrt-config` — golden (`tests/golden/tenant.capnp`), declared-dimension emit, 0/default omission, out-of-bounds rejection, capability gate |
-| host | `cargo test -p vrt-host --lib`; `tests/assemble.rs::quotas_capability_off_fails_closed` |
-| standalone | `cargo test -p vrt-local` — wrangler `limits` normalization, partial `[quotas]`, `of status` diagnostics |
+| render | `cargo test -p of-config` — golden (`tests/golden/tenant.capnp`), declared-dimension emit, 0/default omission, out-of-bounds rejection, capability gate |
+| host | `cargo test -p of-host --lib`; `tests/assemble.rs::quotas_capability_off_fails_closed` |
+| standalone | `cargo test -p of-local` — wrangler `limits` normalization, partial `[quotas]`, `of status` diagnostics |
 | cell | `cargo test -p cell-controller` — ACK `quotas` bit (omit while false) |
 
 Real-workerd enforcement (CPU 1102 / subrequest / isolate OOM) lives in the

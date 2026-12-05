@@ -28,7 +28,7 @@ test("POST /query forwards to provider with signed identity headers", async () =
     method: "POST",
     headers: {
       "content-type": "application/json",
-      "x-vrt-evil": "1",
+      "x-of-evil": "1",
       "x-open-compute-spoof": "x",
     },
     body: '{"vector":[1,0,0],"topK":5}',
@@ -42,7 +42,7 @@ test("POST /query forwards to provider with signed identity headers", async () =
   );
   assert.equal(seen.method, "POST");
   // Forged trusted-context headers stripped; request id minted.
-  assert.equal(seen.headers["x-vrt-evil"], undefined);
+  assert.equal(seen.headers["x-of-evil"], undefined);
   assert.equal(seen.headers["x-open-compute-spoof"], undefined);
   assert.match(seen.headers["x-open-compute-request-id"], /^[0-9a-f-]{36}$/);
   assert.equal(new TextDecoder().decode(seen.body), '{"vector":[1,0,0],"topK":5}');

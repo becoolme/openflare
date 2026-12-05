@@ -1,6 +1,6 @@
 # Durable Objects failover drill (staging cell)
 
-Controlled loss of one `vrt-host` Pod that holds Durable Object classes.
+Controlled loss of one `of-host` Pod that holds Durable Object classes.
 Stage 1 of `docs/do-failover.md`: the takeover is by lease **expiry** with
 no fence, and the new holder is chosen by the controller's assignment (a
 `POD_EXCLUDE` op, or `[pod_auto_failover]` if enabled; stages 2 and 3). Run it in a staging cell with
@@ -8,7 +8,7 @@ object-store placement (`placement.backend` of `fs` or `s3`, with `lease_ms` and
 `clock_skew_margin_ms`) and `[doWal]` replication enabled.
 
 The same two scenarios run as automated tests in
-`vrt-host/tests/do_failover.rs` (`cargo test -p vrt-host --test do_failover`);
+`of-host/tests/do_failover.rs` (`cargo test -p of-host --test do_failover`);
 this drill checks them against real Pods, a real bucket and real clocks.
 
 ## Preconditions
@@ -69,7 +69,7 @@ starts before `expires + margin` is a bug.
 ## Drill C: lost cell, operator fence (stage 5, manual)
 
 Use when a whole cell is declared lost and you do not want to wait out the
-lease. Never automatic. Needs a surviving `vrt-host` in another cell that
+lease. Never automatic. Needs a surviving `of-host` in another cell that
 shares the placement object store, and the target cell's placement holder id.
 
 1. Baseline as drill A: write N values, wait one `[doWal]` tick, record the

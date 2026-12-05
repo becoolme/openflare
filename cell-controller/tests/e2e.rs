@@ -30,7 +30,7 @@ fn worker(worker_id: &str, cron_expr: Option<&str>) -> serde_json::Value {
         "workerId": worker_id,
         "name": worker_id,
         "activeVersion": {
-            "versionId": format!("vrt_{worker_id}"),
+            "versionId": format!("of_{worker_id}"),
             "artifactDigest": "a".repeat(64),
             "compatibilityDate": "2024-01-01",
             "compatibilityFlags": []
@@ -158,12 +158,7 @@ async fn end_to_end_publish_pull_verify_assign_ack() {
 async fn tenant_failure_makes_ack_partial_and_rides_the_ack() {
     use cell_controller::pod::TenantFailure;
     let mut rig = rig(&["p0", "p1"]);
-    let snapshot = publish(
-        "cell-1",
-        7,
-        &[worker("w1", None), worker("w2", None)],
-        3600,
-    );
+    let snapshot = publish("cell-1", 7, &[worker("w1", None), worker("w2", None)], 3600);
     rig.source.push(Ok(Some(snapshot.bytes.clone())));
     // p1 reports the revision loaded (ready) but one tenant failed to
     // switch — old generation keeps serving on the pod.
@@ -206,7 +201,11 @@ async fn tenant_failure_makes_ack_partial_and_rides_the_ack() {
         rig.controller.reconcile_once(now()).await,
         ReconcileOutcome::AlreadyApplied { revision: 7 }
     );
-    assert_eq!(rig.ack.sent().len(), 1, "unchanged failure set must not resend");
+    assert_eq!(
+        rig.ack.sent().len(),
+        1,
+        "unchanged failure set must not resend"
+    );
 }
 
 /// MIG-4: probe_tick is the PARTIAL→APPLIED recovery path — when the
@@ -280,7 +279,10 @@ async fn probe_tick_re_reports_partial_for_changed_failure_sets() {
     let sent = rig.ack.sent();
     assert_eq!(sent.len(), 2);
     assert_eq!(sent[1].status, AckStatus::Partial);
-    assert_eq!(sent[1].tenant_failures.as_ref().expect("failures present")[0].worker_ids, vec!["w1".to_string()]);
+    assert_eq!(
+        sent[1].tenant_failures.as_ref().expect("failures present")[0].worker_ids,
+        vec!["w1".to_string()]
+    );
 }
 
 /// MIG-4: once an APPLIED for the revision LANDED server-side the
@@ -297,7 +299,10 @@ async fn post_applied_tenant_failure_stays_applied_with_failures() {
     // Clean APPLIED first.
     assert_eq!(
         rig.controller.reconcile_once(now()).await,
-        ReconcileOutcome::Applied { revision: 7, acked: true }
+        ReconcileOutcome::Applied {
+            revision: 7,
+            acked: true
+        }
     );
     assert_eq!(rig.ack.sent()[0].status, AckStatus::Applied);
     // A tenant failure surfaces after APPLIED — the report stays
@@ -321,7 +326,11 @@ async fn post_applied_tenant_failure_stays_applied_with_failures() {
     rig.controller.probe_tick(now()).await;
     assert_eq!(rig.ack.sent().len(), 3);
     assert_eq!(rig.ack.sent()[2].status, AckStatus::Applied);
-    assert!(rig.ack.sent()[2].tenant_failures.as_deref().unwrap_or(&[]).is_empty());
+    assert!(rig.ack.sent()[2]
+        .tenant_failures
+        .as_deref()
+        .unwrap_or(&[])
+        .is_empty());
 }
 
 /// MIG-4: a PARTIAL ack lost mid-flight must be resent AS PARTIAL —
@@ -345,7 +354,11 @@ async fn lost_partial_ack_resends_as_partial() {
     let outcome = rig.controller.reconcile_once(now()).await;
     assert_eq!(
         outcome,
-        ReconcileOutcome::Partial { revision: 7, failed_pods: Vec::new(), acked: false }
+        ReconcileOutcome::Partial {
+            revision: 7,
+            failed_pods: Vec::new(),
+            acked: false
+        }
     );
     assert_eq!(rig.ack.sent().len(), 0);
     // Next tick replays the SAME envelope → resend replays the pending
@@ -390,12 +403,20 @@ async fn partial_bouncing_off_terminal_applied_retries_as_applied() {
     let outcome = rig.controller.reconcile_once(now()).await;
     assert_eq!(
         outcome,
-        ReconcileOutcome::Partial { revision: 7, failed_pods: Vec::new(), acked: true }
+        ReconcileOutcome::Partial {
+            revision: 7,
+            failed_pods: Vec::new(),
+            acked: true
+        }
     );
     let sent = rig.ack.sent();
     assert_eq!(sent.len(), 1);
     assert_eq!(sent[0].status, AckStatus::Applied);
-    assert_eq!(sent[0].tenant_failures.as_deref().unwrap_or(&[]).len(), 1, "failure diagnostics must survive the fallback");
+    assert_eq!(
+        sent[0].tenant_failures.as_deref().unwrap_or(&[]).len(),
+        1,
+        "failure diagnostics must survive the fallback"
+    );
     // The landed APPLIED latches: the next probe re-report (set
     // changed) must issue APPLIED, not PARTIAL — a PARTIAL would 409.
     rig.channel.set_tenant_failures("p0", Vec::new());
@@ -417,7 +438,10 @@ async fn stale_pod_failures_never_ride_a_new_revisions_ack() {
     rig.source.push(Ok(Some(snap7.bytes.clone())));
     assert_eq!(
         rig.controller.reconcile_once(now()).await,
-        ReconcileOutcome::Applied { revision: 7, acked: true }
+        ReconcileOutcome::Applied {
+            revision: 7,
+            acked: true
+        }
     );
 
     // p1 now carries generation-rev7 tenant failures and — crucially —
@@ -432,18 +456,16 @@ async fn stale_pod_failures_never_ride_a_new_revisions_ack() {
             detail: None,
         }],
     );
-    let snap8 = publish(
-        "cell-1",
-        8,
-        &[worker("w1", None), worker("w2", None)],
-        3600,
-    );
-    rig.channel.set_probe_loaded("p1", Some(7), Some(snap7.payload_digest.clone()));
+    let snap8 = publish("cell-1", 8, &[worker("w1", None), worker("w2", None)], 3600);
+    rig.channel
+        .set_probe_loaded("p1", Some(7), Some(snap7.payload_digest.clone()));
     rig.source.push(Ok(Some(snap8.bytes.clone())));
 
     let outcome = rig.controller.reconcile_once(now()).await;
     match outcome {
-        ReconcileOutcome::Partial { revision, acked, .. } => {
+        ReconcileOutcome::Partial {
+            revision, acked, ..
+        } => {
             assert_eq!(revision, 8);
             assert!(acked, "the PARTIAL itself must be delivered")
         }
@@ -480,13 +502,17 @@ async fn previous_revision_keeps_cell_serving_for_a_bounded_window() {
     rig.source.push(Ok(Some(snap7.bytes.clone())));
     assert_eq!(
         rig.controller.reconcile_once(now()).await,
-        ReconcileOutcome::Applied { revision: 7, acked: true }
+        ReconcileOutcome::Applied {
+            revision: 7,
+            acked: true
+        }
     );
     rig.controller.probe_tick(now()).await;
     assert_eq!(rig.controller.serving_readyz(now()), ReadyState::Ready);
 
     let snap8 = publish("cell-1", 8, &[worker("w1", None), worker("w2", None)], 3600);
-    rig.channel.set_probe_loaded("p0", Some(7), Some(snap7.payload_digest.clone()));
+    rig.channel
+        .set_probe_loaded("p0", Some(7), Some(snap7.payload_digest.clone()));
     rig.source.push(Ok(Some(snap8.bytes.clone())));
     let t = now() + Duration::seconds(10);
     assert!(matches!(
@@ -519,7 +545,10 @@ async fn clean_applied_serializes_explicit_empty_tenant_failures() {
     rig.source.push(Ok(Some(snapshot.bytes.clone())));
     assert_eq!(
         rig.controller.reconcile_once(now()).await,
-        ReconcileOutcome::Applied { revision: 7, acked: true }
+        ReconcileOutcome::Applied {
+            revision: 7,
+            acked: true
+        }
     );
     let sent = rig.ack.sent();
     assert_eq!(sent.len(), 1);
@@ -555,7 +584,9 @@ async fn pre_mig1_server_400_strips_tenant_failures_once() {
     rig.source.push(Ok(Some(snapshot.bytes.clone())));
     let outcome = rig.controller.reconcile_once(now()).await;
     match outcome {
-        ReconcileOutcome::Partial { revision, acked, .. } => {
+        ReconcileOutcome::Partial {
+            revision, acked, ..
+        } => {
             assert_eq!(revision, 7);
             assert!(acked, "the stripped retry must land the PARTIAL")
         }
@@ -601,7 +632,9 @@ async fn terminal_409_never_strips_tenant_failures() {
     rig.source.push(Ok(Some(snapshot.bytes.clone())));
     let outcome = rig.controller.reconcile_once(now()).await;
     match outcome {
-        ReconcileOutcome::Partial { revision, acked, .. } => {
+        ReconcileOutcome::Partial {
+            revision, acked, ..
+        } => {
             assert_eq!(revision, 7);
             assert!(!acked, "a persistent 409 latches — nothing landed")
         }
@@ -653,9 +686,15 @@ async fn applied_fallback_strips_only_on_400() {
     let attempted = rig.ack.attempted();
     assert_eq!(attempted.len(), 3);
     assert_eq!(attempted[0].status, AckStatus::Partial);
-    assert_eq!(attempted[0].tenant_failures.as_deref().unwrap_or(&[]).len(), 1);
+    assert_eq!(
+        attempted[0].tenant_failures.as_deref().unwrap_or(&[]).len(),
+        1
+    );
     assert_eq!(attempted[1].status, AckStatus::Applied);
-    assert_eq!(attempted[1].tenant_failures.as_deref().unwrap_or(&[]).len(), 1);
+    assert_eq!(
+        attempted[1].tenant_failures.as_deref().unwrap_or(&[]).len(),
+        1
+    );
     assert_eq!(attempted[2].status, AckStatus::Applied);
     assert!(
         attempted[2].tenant_failures.is_none(),
@@ -714,7 +753,9 @@ async fn pod_level_failure_still_reports_partial_not_ready() {
     assert_eq!(rig.ack.sent()[0].status, AckStatus::Partial);
 }
 
-async fn ack_reason_with_pod_reasons(pods: [(&str, &str); 2]) -> (ReconcileOutcome, Option<String>) {
+async fn ack_reason_with_pod_reasons(
+    pods: [(&str, &str); 2],
+) -> (ReconcileOutcome, Option<String>) {
     let mut rig = rig(&["p0", "p1"]);
     for (pod, reason) in pods {
         rig.channel.set_ready(pod, false);
@@ -739,7 +780,10 @@ async fn hibernated_not_applied_pod_acks_pods_not_applied() {
         publish("cell-1", 7, &[worker("w1", None)], 3600).bytes,
     )));
     let outcome = rig.controller.reconcile_once(now()).await;
-    assert!(matches!(outcome, ReconcileOutcome::Partial { .. }), "{outcome:?}");
+    assert!(
+        matches!(outcome, ReconcileOutcome::Partial { .. }),
+        "{outcome:?}"
+    );
     let sent = rig.ack.sent();
     assert_eq!(sent[0].status, AckStatus::Partial);
     // The generic reason gets the failed-pod list appended on the ack.
@@ -1354,8 +1398,8 @@ async fn terminal_4xx_ack_latches_observable_error_and_stops_retrying() {
 // ---------- T13/H1: netpolicy enforced inside reconcile, via the REAL
 // production construction path (`prod::build_controller`) ----------
 
-fn t13_policy() -> vrt_config::netpolicy::RuntimeNetPolicy {
-    use vrt_config::netpolicy::*;
+fn t13_policy() -> of_config::netpolicy::RuntimeNetPolicy {
+    use of_config::netpolicy::*;
     let peer = |ns: &str, k: &str, v: &str| SelectorPeer {
         namespace_labels: [("kubernetes.io/metadata.name".to_string(), ns.to_string())]
             .into_iter()
@@ -1363,9 +1407,9 @@ fn t13_policy() -> vrt_config::netpolicy::RuntimeNetPolicy {
         pod_labels: [(k.to_string(), v.to_string())].into_iter().collect(),
     };
     RuntimeNetPolicy {
-        policy_name: "vrt-runtime-egress".into(),
-        namespace: "vrt-runtime".into(),
-        pod_selector: [("app".to_string(), "vrt-host".to_string())]
+        policy_name: "of-runtime-egress".into(),
+        namespace: "of-runtime".into(),
+        pod_selector: [("app".to_string(), "of-host".to_string())]
             .into_iter()
             .collect(),
         ingress_peers: vec![peer("traefik", "app.kubernetes.io/name", "traefik")],
@@ -1375,7 +1419,7 @@ fn t13_policy() -> vrt_config::netpolicy::RuntimeNetPolicy {
         },
         dns_peer: peer("kube-system", "k8s-app", "kube-dns"),
         backends: vec![EgressBackend::Selector {
-            peer: peer("vrt-system", "app", "kvrocks"),
+            peer: peer("of-system", "app", "kvrocks"),
             port: NetPort {
                 protocol: Protocol::Tcp,
                 port: 6666,
@@ -1385,9 +1429,9 @@ fn t13_policy() -> vrt_config::netpolicy::RuntimeNetPolicy {
             protocol: Protocol::Tcp,
             port: 443,
         }],
-        pod_cidrs: vec![vrt_config::netpolicy::Cidr::parse("10.42.0.0/16").unwrap()],
-        service_cidrs: vec![vrt_config::netpolicy::Cidr::parse("10.43.0.0/16").unwrap()],
-        node_excepts: vec![vrt_config::netpolicy::Cidr::parse("203.0.113.10/32").unwrap()],
+        pod_cidrs: vec![of_config::netpolicy::Cidr::parse("10.42.0.0/16").unwrap()],
+        service_cidrs: vec![of_config::netpolicy::Cidr::parse("10.43.0.0/16").unwrap()],
+        node_excepts: vec![of_config::netpolicy::Cidr::parse("203.0.113.10/32").unwrap()],
         extra_excepts: vec![],
         ipv6_enabled: false,
     }
@@ -1501,14 +1545,18 @@ async fn egress_unconfirmed_blocks_delivery_and_never_acks_applied() {
         ),
         "got {outcome:?}"
     );
-    assert_eq!(applier.applied().len(), 1, "manifest re-applied exactly once");
+    assert_eq!(
+        applier.applied().len(),
+        1,
+        "manifest re-applied exactly once"
+    );
     // Pod health is refreshed by the probe tick (not by reconcile).
     controller.probe_tick(now()).await;
     assert_eq!(controller.readyz(now()), ReadyState::Ready);
 }
 
 /// MIG-8: a pod that PROVED tenant failures and then becomes
-/// UNOBSERVABLE (vrt-host restart → probe unreachable) must not be
+/// UNOBSERVABLE (of-host restart → probe unreachable) must not be
 /// read as "failures cleared" — the aggregate keeps the pod's last
 /// proven contribution, no false `APPLIED + tenantFailures: []` goes
 /// out, and the control plane's marks stay (2026-11-17 incident: the
@@ -1536,7 +1584,7 @@ async fn unobservable_pod_retains_failures_no_false_recovery() {
     assert_eq!(rig.ack.sent()[0].status, AckStatus::Partial);
     assert_eq!(rig.ack.sent()[0].reason.as_deref(), Some("tenant-failed"));
 
-    // vrt-host restarts — p1 is in the inventory but probes fail.
+    // of-host restarts — p1 is in the inventory but probes fail.
     rig.channel.set_probe_error("p1", PodError::Unreachable);
     rig.controller.probe_tick(now()).await;
     // The retained set is unchanged ⇒ NO report at all — critically

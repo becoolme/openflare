@@ -407,7 +407,7 @@ const server = http.createServer((req, res) => {
         let payload = b
         if (kind === 'EXECUTE') {
           result = String(b.sql).includes('sql-error')
-            ? { success: false, error: 'near "missing": syntax error', code: 'VRT_SQL_ERROR', retryable: false }
+            ? { success: false, error: 'near "missing": syntax error', code: 'OF_SQL_ERROR', retryable: false }
             : { results: [{ success: true, results: [], meta: { changes: b.sql.startsWith('insert') ? 1 : 0 } }] }
         } else if (kind === 'MIGRATIONS_APPLY') {
           const ledger = d1MigrationLedger.get(dbId) ?? new Set()
@@ -503,7 +503,7 @@ const server = http.createServer((req, res) => {
         return json(res, 200, { buckets: [...buckets.values()].filter((x) => !team || x.team_id === team).map((x) => ({ bucket_name: x.bucket_name, bucket_id: x.bucket_id, team_id: x.team_id })) })
       }
       if (!bucketName && req.method === 'POST') {
-        const bucket = { bucket_name: b.bucketName, bucket_id: `vrt-${b.bucketName}`, team_id: b.teamId, data: new Map() }
+        const bucket = { bucket_name: b.bucketName, bucket_id: `of-${b.bucketName}`, team_id: b.teamId, data: new Map() }
         buckets.set(bucket.bucket_name, bucket)
         return json(res, 201, { bucket: { bucket_name: bucket.bucket_name, bucket_id: bucket.bucket_id, team_id: bucket.team_id } })
       }
@@ -620,7 +620,7 @@ const server = http.createServer((req, res) => {
       if (!row) return json(res, 404, 'Hyperdrive not found')
       if (!parts[6] && req.method === 'GET') return json(res, 200, { hyperdrive: publicHd(row) })
       if (!parts[6] && req.method === 'DELETE') {
-        const resourceId = `vrtdb:${hdId}`
+        const resourceId = `ofdb:${hdId}`
         const referenced = [...workers.values()].some((w) => w.versions.some((v) => (v.bindings ?? []).some((binding) => binding.type === 'HYPERDRIVE' && binding.resourceId === resourceId)))
         if (referenced) return json(res, 409, 'Hyperdrive is referenced by a version')
         hyperdrives.delete(hdId)
@@ -634,7 +634,7 @@ const server = http.createServer((req, res) => {
       }
       if (parts[6] === 'binding' && req.method === 'GET') {
         return json(res, 200, {
-          binding: { type: 'HYPERDRIVE', resourceId: `vrtdb:${hdId}` },
+          binding: { type: 'HYPERDRIVE', resourceId: `ofdb:${hdId}` },
           credentialConfigured: row.credential_user != null,
           credentialNote: 'connection credentials are write-only in the plane and delivered only to the cell provider',
         })
@@ -676,7 +676,7 @@ const server = http.createServer((req, res) => {
         return json(res, 200, { pgTenant: publicPg(row) })
       }
       if (!parts[6] && req.method === 'DELETE') {
-        const resourceId = `vrtpg:${pgId}`
+        const resourceId = `ofpg:${pgId}`
         const referenced = [...workers.values()].some((w) => w.versions.some((v) => (v.bindings ?? []).some((binding) => binding.type === 'PG' && binding.resourceId === resourceId)))
         if (referenced) return json(res, 409, 'PG tenant is referenced by a version')
         pgTenants.delete(pgId)
@@ -689,7 +689,7 @@ const server = http.createServer((req, res) => {
       }
       if (parts[6] === 'binding' && req.method === 'GET') {
         return json(res, 200, {
-          binding: { type: 'PG', resourceId: `vrtpg:${pgId}` },
+          binding: { type: 'PG', resourceId: `ofpg:${pgId}` },
           credentialConfigured: row.credential_token != null,
           credentialNote: 'PG tokens are write-only in the plane and delivered only to the cell provider',
         })
@@ -1144,10 +1144,10 @@ const runErr = async (args, input = '', cwd, extraEnv) => {
 try {
   mkdirSync(join(tmp, 'w'))
   writeFileSync(join(tmp, 'w', 'main.js'), 'export default { async fetch() { return new Response("ok") } }\n')
-  writeFileSync(join(tmp, 'w', 'vrt.toml'), 'name="e2e"\nmainModule="main.js"\ncompatibilityDate="2024-09-25"\n\n[secrets]\nAPI_KEY="API_REF"\n')
+  writeFileSync(join(tmp, 'w', 'of.toml'), 'name="e2e"\nmainModule="main.js"\ncompatibilityDate="2024-09-25"\n\n[secrets]\nAPI_KEY="API_REF"\n')
   mkdirSync(join(tmp, 'defaultw'))
   writeFileSync(join(tmp, 'defaultw', 'main.js'), 'export default { async fetch() { return new Response("ok") } }\n')
-  writeFileSync(join(tmp, 'defaultw', 'vrt.toml'), 'name="default-worker"\nmainModule="main.js"\ncompatibilityDate="2024-09-25"\n')
+  writeFileSync(join(tmp, 'defaultw', 'of.toml'), 'name="default-worker"\nmainModule="main.js"\ncompatibilityDate="2024-09-25"\n')
   writeFileSync(join(tmp, 'secrets'), 'API_REF=super-secret-value\nDIRECT=other-secret\n')
   writeFileSync(join(tmp, 'kv-file.txt'), 'file-value\n')
   writeFileSync(join(tmp, 'r2-binary.bin'), Buffer.from([0, 1, 2, 255]))
@@ -1186,7 +1186,7 @@ try {
   writeFileSync(join(tmp, 'd1whitespace', 'migrations', '000_blank.sql'), '  \n\t\n')
   mkdirSync(join(tmp, 'qc'))
   writeFileSync(join(tmp, 'qc', 'main.js'), 'export default { async fetch() { return new Response("ok") }, async queue() {} }\n')
-  writeFileSync(join(tmp, 'qc', 'vrt.toml'), 'name="qc-worker"\nmainModule="main.js"\ncompatibilityDate="2024-09-25"\n\n[[queueConsumers]]\nqueue="cli-queue"\ndeadLetterQueue="cli-dlq"\nmaxBatchSize=5\nmaxBatchTimeoutMs=1000\nmaxRetries=2\nretryDelaySeconds=3\nmaxConcurrency=4\n\n[bindings]\nversionMetadata="CF_VERSION_METADATA"\nworkerLoaders=["LOADER"]\nunsafeEvals=["UNSAFE"]\nimages=["IMAGES"]\nbrowser=["BROWSER"]\n\n[bindings.analyticsEngine]\nAE="weather"\n\n[bindings.ratelimit]\nRL={namespaceId="1001",limit=1500,period=60}\n\n[bindings.sendEmail]\nEMAIL={allowedSenderAddresses=["ops@example.com"],allowedDestinationAddresses=["a@example.com","b@example.com"]}\nPIN={destinationAddress="test@example.com"}\n\n[bindings.flagship]\nFLAGS="checkout"\n\n[bindings.vectorize]\nVECTORIZE={index_name="docs-index",dimensions=3,metric="cosine"}\n\n[bindings.hyperdrive]\nDB="edge-db"\n\n[bindings.pg]\nPG="edge-pg"\n\n[bindings.k2]\nSTREAM="events_01"\n\n[bindings.secretsStore]\nSECRET={storeId="default",secretName="api-key"}\n\n[observability]\nenabled=true\nlogsEnabled=true\nheadSamplingRatePpm=250000\ninvocationLogs=false\n\n[[tailConsumers]]\nservice="tail-target"\n\n[[streamingTailConsumers]]\nservice="stream-target"\n\n[quotas]\ncpuMs=100\nmemoryMb=128\nsubrequests=50\noutboundConnections=8\n\n[bindings.service]\nSVC="tail-target"\nRPC={service="stream-target",entrypoint="Api",props={z=1,region="test"}}\n')
+  writeFileSync(join(tmp, 'qc', 'of.toml'), 'name="qc-worker"\nmainModule="main.js"\ncompatibilityDate="2024-09-25"\n\n[[queueConsumers]]\nqueue="cli-queue"\ndeadLetterQueue="cli-dlq"\nmaxBatchSize=5\nmaxBatchTimeoutMs=1000\nmaxRetries=2\nretryDelaySeconds=3\nmaxConcurrency=4\n\n[bindings]\nversionMetadata="CF_VERSION_METADATA"\nworkerLoaders=["LOADER"]\nunsafeEvals=["UNSAFE"]\nimages=["IMAGES"]\nbrowser=["BROWSER"]\n\n[bindings.analyticsEngine]\nAE="weather"\n\n[bindings.ratelimit]\nRL={namespaceId="1001",limit=1500,period=60}\n\n[bindings.sendEmail]\nEMAIL={allowedSenderAddresses=["ops@example.com"],allowedDestinationAddresses=["a@example.com","b@example.com"]}\nPIN={destinationAddress="test@example.com"}\n\n[bindings.flagship]\nFLAGS="checkout"\n\n[bindings.vectorize]\nVECTORIZE={index_name="docs-index",dimensions=3,metric="cosine"}\n\n[bindings.hyperdrive]\nDB="edge-db"\n\n[bindings.pg]\nPG="edge-pg"\n\n[bindings.k2]\nSTREAM="events_01"\n\n[bindings.secretsStore]\nSECRET={storeId="default",secretName="api-key"}\n\n[observability]\nenabled=true\nlogsEnabled=true\nheadSamplingRatePpm=250000\ninvocationLogs=false\n\n[[tailConsumers]]\nservice="tail-target"\n\n[[streamingTailConsumers]]\nservice="stream-target"\n\n[quotas]\ncpuMs=100\nmemoryMb=128\nsubrequests=50\noutboundConnections=8\n\n[bindings.service]\nSVC="tail-target"\nRPC={service="stream-target",entrypoint="Api",props={z=1,region="test"}}\n')
   writeFileSync(join(tmp, 'qc', 'flagship.json'), JSON.stringify({
     checkout: {
       flags: {
@@ -1202,20 +1202,20 @@ try {
   for (const target of ['tail-target', 'stream-target']) {
     mkdirSync(join(tmp, target))
     writeFileSync(join(tmp, target, 'main.js'), 'export default {}\n')
-    writeFileSync(join(tmp, target, 'vrt.toml'), `name="${target}"\nmainModule="main.js"\ncompatibilityDate="2024-09-25"\n`)
+    writeFileSync(join(tmp, target, 'of.toml'), `name="${target}"\nmainModule="main.js"\ncompatibilityDate="2024-09-25"\n`)
   }
   mkdirSync(join(tmp, 'wf'))
   writeFileSync(join(tmp, 'wf', 'main.js'), 'import { WorkflowEntrypoint } from "cloudflare:workers";\nexport class OrderFlow extends WorkflowEntrypoint { async run() {} }\nexport default { async fetch() { return new Response("ok") } }\n')
-  writeFileSync(join(tmp, 'wf', 'vrt.toml'), 'name="wf-worker"\nmainModule="main.js"\ncompatibilityDate="2024-09-25"\n\n[[workflows]]\nname="order-flow"\nbinding="WF"\nclassName="OrderFlow"\nlimitsSteps=10\n')
+  writeFileSync(join(tmp, 'wf', 'of.toml'), 'name="wf-worker"\nmainModule="main.js"\ncompatibilityDate="2024-09-25"\n\n[[workflows]]\nname="order-flow"\nbinding="WF"\nclassName="OrderFlow"\nlimitsSteps=10\n')
   mkdirSync(join(tmp, 'wf-bad'))
   writeFileSync(join(tmp, 'wf-bad', 'main.js'), 'export class OrderFlow { async run() {} }\nexport default {}\n')
-  writeFileSync(join(tmp, 'wf-bad', 'vrt.toml'), 'name="wf-bad-worker"\nmainModule="main.js"\ncompatibilityDate="2024-09-25"\n\n[[workflows]]\nname="order-flow"\nbinding="WF"\nclassName="OrderFlow"\n')
+  writeFileSync(join(tmp, 'wf-bad', 'of.toml'), 'name="wf-bad-worker"\nmainModule="main.js"\ncompatibilityDate="2024-09-25"\n\n[[workflows]]\nname="order-flow"\nbinding="WF"\nclassName="OrderFlow"\n')
   mkdirSync(join(tmp, 'wf-missing-target'))
   writeFileSync(join(tmp, 'wf-missing-target', 'main.js'), 'export default {}\n')
-  writeFileSync(join(tmp, 'wf-missing-target', 'vrt.toml'), 'name="wf-missing-target-worker"\nmainModule="main.js"\ncompatibilityDate="2024-09-25"\n\n[[workflows]]\nname="order-flow"\nbinding="WF"\nclassName="OrderFlow"\nscriptName="missing-target"\n')
+  writeFileSync(join(tmp, 'wf-missing-target', 'of.toml'), 'name="wf-missing-target-worker"\nmainModule="main.js"\ncompatibilityDate="2024-09-25"\n\n[[workflows]]\nname="order-flow"\nbinding="WF"\nclassName="OrderFlow"\nscriptName="missing-target"\n')
   mkdirSync(join(tmp, 'wf-collide'))
   writeFileSync(join(tmp, 'wf-collide', 'main.js'), 'import { WorkflowEntrypoint } from "cloudflare:workers";\nexport class OrderFlow extends WorkflowEntrypoint { async run() {} }\nexport default {}\n')
-  writeFileSync(join(tmp, 'wf-collide', 'vrt.toml'), 'name="wf-collide-worker"\nmainModule="main.js"\ncompatibilityDate="2024-09-25"\n\n[vars]\nWF="x"\n\n[[workflows]]\nname="order-flow"\nbinding="WF"\nclassName="OrderFlow"\n')
+  writeFileSync(join(tmp, 'wf-collide', 'of.toml'), 'name="wf-collide-worker"\nmainModule="main.js"\ncompatibilityDate="2024-09-25"\n\n[vars]\nWF="x"\n\n[[workflows]]\nname="order-flow"\nbinding="WF"\nclassName="OrderFlow"\n')
   mkdirSync(join(tmp, 'do-provider'))
   writeFileSync(join(tmp, 'do-provider', 'main.js'), `export class ProvidedDO {}
 export default {}
@@ -1266,18 +1266,18 @@ new_classes=["KvCounter"]
   writeFileSync(join(tmp, 'assetsw', 'main.js'), 'export default { async fetch() { return new Response("worker") } }\n')
   writeFileSync(join(tmp, 'assetsw', 'public', 'index.html'), '<h1>asset</h1>\n')
   writeFileSync(join(tmp, 'assetsw', 'public', 'app.js'), 'console.log("asset")\n')
-  writeFileSync(join(tmp, 'assetsw', 'vrt.toml'), 'name="assets-worker"\nmainModule="main.js"\ncompatibilityDate="2024-09-25"\n\n[assets]\ndir="public"\nbinding="ASSETS"\nassetsFirst=true\nbasePath="/blog/"\nrunWorkerFirst=["/api/*","!/assets/*"]\nhtmlHandling="none"\nnotFoundHandling="404-page"\n')
+  writeFileSync(join(tmp, 'assetsw', 'of.toml'), 'name="assets-worker"\nmainModule="main.js"\ncompatibilityDate="2024-09-25"\n\n[assets]\ndir="public"\nbinding="ASSETS"\nassetsFirst=true\nbasePath="/blog/"\nrunWorkerFirst=["/api/*","!/assets/*"]\nhtmlHandling="none"\nnotFoundHandling="404-page"\n')
   mkdirSync(join(tmp, 'assetpre'))
   writeFileSync(join(tmp, 'assetpre', 'main.js'), 'export default {}\n')
-  writeFileSync(join(tmp, 'assetpre', 'vrt.toml'), `name="asset-pre-worker"\nmainModule="main.js"\ncompatibilityDate="2024-09-25"\n\n[bindings.assets]\nPRECOMPUTED="${'d'.repeat(64)}"\n`)
+  writeFileSync(join(tmp, 'assetpre', 'of.toml'), `name="asset-pre-worker"\nmainModule="main.js"\ncompatibilityDate="2024-09-25"\n\n[bindings.assets]\nPRECOMPUTED="${'d'.repeat(64)}"\n`)
   mkdirSync(join(tmp, 'assetmissing'))
   writeFileSync(join(tmp, 'assetmissing', 'main.js'), 'export default {}\n')
-  writeFileSync(join(tmp, 'assetmissing', 'vrt.toml'), `name="asset-missing-worker"\nmainModule="main.js"\ncompatibilityDate="2024-09-25"\n\n[bindings.assets]\nMISSING="${'e'.repeat(64)}"\n`)
+  writeFileSync(join(tmp, 'assetmissing', 'of.toml'), `name="asset-missing-worker"\nmainModule="main.js"\ncompatibilityDate="2024-09-25"\n\n[bindings.assets]\nMISSING="${'e'.repeat(64)}"\n`)
   mkdirSync(join(tmp, 'assetcombo'))
   mkdirSync(join(tmp, 'assetcombo', 'public'))
   writeFileSync(join(tmp, 'assetcombo', 'main.js'), 'export default {}\n')
   writeFileSync(join(tmp, 'assetcombo', 'public', 'index.html'), 'combo\n')
-  writeFileSync(join(tmp, 'assetcombo', 'vrt.toml'), `name="asset-combo-worker"\nmainModule="main.js"\ncompatibilityDate="2024-09-25"\n\n[assets]\ndir="public"\nbinding="ASSETS"\nassetsFirst=true\n\n[bindings.assets]\nPRECOMPUTED="${'d'.repeat(64)}"\n`)
+  writeFileSync(join(tmp, 'assetcombo', 'of.toml'), `name="asset-combo-worker"\nmainModule="main.js"\ncompatibilityDate="2024-09-25"\n\n[assets]\ndir="public"\nbinding="ASSETS"\nassetsFirst=true\n\n[bindings.assets]\nPRECOMPUTED="${'d'.repeat(64)}"\n`)
   mkdirSync(join(tmp, 'typedvars'))
   writeFileSync(join(tmp, 'typedvars', 'main.js'), 'export default {}\n')
   writeFileSync(join(tmp, 'typedvars', 'wrangler.json'), JSON.stringify({
@@ -1306,13 +1306,13 @@ new_classes=["KvCounter"]
   writeFileSync(join(tmp, 'hostauto', 'wrangler.toml'), 'name="host-auto-worker"\nmain="main.js"\ncompatibility_date="2024-09-25"\nno_bundle=true\nroutes=[{pattern="first.example.com",custom_domain=true}]\n')
   mkdirSync(join(tmp, 'hostnative'))
   writeFileSync(join(tmp, 'hostnative', 'main.js'), 'export default {}\n')
-  writeFileSync(join(tmp, 'hostnative', 'vrt.toml'), 'name="host-native-worker"\nmainModule="main.js"\ncompatibilityDate="2024-09-25"\nhostnames=["native.example.com"]\n')
+  writeFileSync(join(tmp, 'hostnative', 'of.toml'), 'name="host-native-worker"\nmainModule="main.js"\ncompatibilityDate="2024-09-25"\nhostnames=["native.example.com"]\n')
   mkdirSync(join(tmp, 'hostconflict'))
   writeFileSync(join(tmp, 'hostconflict', 'main.js'), 'export default {}\n')
   writeFileSync(join(tmp, 'hostconflict', 'wrangler.toml'), 'name="host-conflict-worker"\nmain="main.js"\ncompatibility_date="2024-09-25"\nno_bundle=true\nroutes=[{pattern="first.example.com",custom_domain=true}]\n')
   mkdirSync(join(tmp, 'missing'))
   writeFileSync(join(tmp, 'missing', 'main.js'), 'export default {}\n')
-  writeFileSync(join(tmp, 'missing', 'vrt.toml'), 'name="e2e-missing"\nmainModule="main.js"\ncompatibilityDate="2024-09-25"\n\n[secrets]\nAPI_KEY="API_REF"\n')
+  writeFileSync(join(tmp, 'missing', 'of.toml'), 'name="e2e-missing"\nmainModule="main.js"\ncompatibilityDate="2024-09-25"\n\n[secrets]\nAPI_KEY="API_REF"\n')
   const badToken = 'bad-token-0123456789abcdef0123456789abcdef0123456789'
   await runErr(['login', '--url', `http://127.0.0.1:${port}`, '--profile', 'e2e', '--cell', 'local', '--team', 'e2e'], `${badToken}\n`)
   assert.equal(existsSync(join(tmp, 'cfg', 'config.json')), false)
@@ -1983,7 +1983,7 @@ new_classes=["KvCounter"]
   assert.match(await runErr(['d1', 'time-travel', 'cli-db', '--timestamp', 'not-a-time', '--profile', 'e2e']), /--timestamp must be unix seconds or RFC3339/)
   assert.match(await runErr(['d1', 'query', 'cli-db', '--sql', 'force-fail', '--profile', 'e2e']), /d1 EXECUTE op d1-op-\d+ FAILED: forced failure/)
   assert.match(await runErr(['d1', 'query', 'cli-db', '--sql', 'force-pending', '--profile', 'e2e']), /still PENDING/)
-  assert.match(await runErr(['d1', 'execute', 'cli-db', '--command', 'sql-error select missing', '--profile', 'e2e']), /d1 EXECUTE failed \(VRT_SQL_ERROR\): near "missing": syntax error/)
+  assert.match(await runErr(['d1', 'execute', 'cli-db', '--command', 'sql-error select missing', '--profile', 'e2e']), /d1 EXECUTE failed \(OF_SQL_ERROR\): near "missing": syntax error/)
   // D1 scoped data keys need no cells:read after openflare-control#216.
   // Name resolution is d1:read; every execution-channel op, even read-only
   // SQL, is d1:write and polling inherits that originating scope.
@@ -2205,11 +2205,11 @@ new_classes=["KvCounter"]
   assert.equal(JSON.parse(await run(['workflows', 'list', '--worker', 'wf-worker', '--profile', 'e2e'])).workflows.length, 1)
   const wfUpsert = JSON.parse(await run(['workflows', 'upsert', 'order-flow', '--worker', 'wf-worker', '--class-name', 'OrderFlow', '--binding', 'WF', '--limits-steps', '20', '--profile', 'e2e']))
   assert.equal(wfUpsert.workflow.limits_steps, 20)
-  writeFileSync(join(tmp, 'wf', 'vrt.toml'), 'name="wf-worker"\nmainModule="main.js"\ncompatibilityDate="2024-09-25"\n\n[vars]\nWF="conflict"\n')
+  writeFileSync(join(tmp, 'wf', 'of.toml'), 'name="wf-worker"\nmainModule="main.js"\ncompatibilityDate="2024-09-25"\n\n[vars]\nWF="conflict"\n')
   const wfDeployBodiesBeforeConflict = deployBodies.length
   assert.match(await runErr(['deploy', '--profile', 'e2e', join(tmp, 'wf')]), /existing workflow declaration 'order-flow' uses binding 'WF'/)
   assert.equal(deployBodies.length, wfDeployBodiesBeforeConflict)
-  writeFileSync(join(tmp, 'wf', 'vrt.toml'), 'name="wf-worker"\nmainModule="main.js"\ncompatibilityDate="2024-09-25"\n')
+  writeFileSync(join(tmp, 'wf', 'of.toml'), 'name="wf-worker"\nmainModule="main.js"\ncompatibilityDate="2024-09-25"\n')
   assert.equal(JSON.parse(await run(['deploy', '--json', '--profile', 'e2e', join(tmp, 'wf')])).workflowsSynced, 0)
   assert.equal(JSON.parse(await run(['workflows', 'list', '--worker', 'wf-worker', '--profile', 'e2e'])).workflows.length, 1)
   const wfStats = JSON.parse(await run(['workflows', 'stats', 'order-flow', '--worker', 'wf-worker', '--profile', 'e2e']))
@@ -2468,12 +2468,12 @@ deleted_classes=["OldDO"]
   assert.deepEqual(qcBody.bindings, [
     { name: 'AE', type: 'ANALYTICS_ENGINE', resourceId: 'weather' },
     { name: 'BROWSER', type: 'BROWSER', resourceId: 'browser' },
-    { name: 'DB', type: 'HYPERDRIVE', resourceId: `vrtdb:${createdHyperdrive.hyperdrive_id}`, permissionRead: true, permissionWrite: true },
+    { name: 'DB', type: 'HYPERDRIVE', resourceId: `ofdb:${createdHyperdrive.hyperdrive_id}`, permissionRead: true, permissionWrite: true },
     { name: 'EMAIL', type: 'SEND_EMAIL', resourceId: 'EMAIL', allowedDestinationAddresses: ['a@example.com', 'b@example.com'], allowedSenderAddresses: ['ops@example.com'] },
     { name: 'FLAGS', type: 'FLAGSHIP', resourceId: 'checkout' },
     { name: 'IMAGES', type: 'IMAGES', resourceId: 'images' },
     { name: 'LOADER', type: 'WORKER_LOADER', resourceId: 'loader' },
-    { name: 'PG', type: 'PG', resourceId: `vrtpg:${createdPg.pg_id}`, permissionRead: true, permissionWrite: true },
+    { name: 'PG', type: 'PG', resourceId: `ofpg:${createdPg.pg_id}`, permissionRead: true, permissionWrite: true },
     { name: 'PIN', type: 'SEND_EMAIL', resourceId: 'PIN', destinationAddress: 'test@example.com' },
     { name: 'RL', type: 'RATELIMIT', resourceId: '1001:1500:60' },
     { name: 'RPC', type: 'SERVICE', resourceId: 'e2e:stream-target', entrypoint: 'Api', props: '{"region":"test","z":1}' },
@@ -2499,61 +2499,61 @@ deleted_classes=["OldDO"]
   assert.deepEqual(deployBodies.at(-1).vars, { STR: 'x', NUM: 'override', OBJ: { nested: true }, ARR: [1, 'x'], NIL: null })
   assert.match(await runErr(['deploy', '--profile', 'e2e', join(tmp, 'typedvars-bad')]), /exceeds the plane 16 KiB JSON binding limit/)
   assert.equal(workers.has('e2e:typed-vars-bad'), false)
-  writeFileSync(join(tmp, 'qc-bad', 'vrt.toml'), 'name="qc-bad-worker"\nmainModule="main.js"\ncompatibilityDate="2024-09-25"\n\n[[queueConsumers]]\nqueue="cli-queue"\ndeadLetterQueue="cli-queue"\n')
+  writeFileSync(join(tmp, 'qc-bad', 'of.toml'), 'name="qc-bad-worker"\nmainModule="main.js"\ncompatibilityDate="2024-09-25"\n\n[[queueConsumers]]\nqueue="cli-queue"\ndeadLetterQueue="cli-queue"\n')
   assert.match(await runErr(['deploy', '--profile', 'e2e', join(tmp, 'qc-bad')]), /deadLetterQueue must differ/)
   assert.equal(workers.has('e2e:qc-bad-worker'), false)
-  writeFileSync(join(tmp, 'qc-bad', 'vrt.toml'), 'name="qc-bad-worker"\nmainModule="main.js"\ncompatibilityDate="2024-09-25"\n\n[[queueConsumers]]\nqueue="cli-queue"\nmaxBatchTimeoutMs=1500\n')
+  writeFileSync(join(tmp, 'qc-bad', 'of.toml'), 'name="qc-bad-worker"\nmainModule="main.js"\ncompatibilityDate="2024-09-25"\n\n[[queueConsumers]]\nqueue="cli-queue"\nmaxBatchTimeoutMs=1500\n')
   assert.match(await runErr(['deploy', '--profile', 'e2e', join(tmp, 'qc-bad')]), /maxBatchTimeoutMs must be whole seconds/)
   assert.equal(workers.has('e2e:qc-bad-worker'), false)
-  writeFileSync(join(tmp, 'qc-bad', 'vrt.toml'), 'name="qc-bad-worker"\nmainModule="main.js"\ncompatibilityDate="2024-09-25"\n\n[[queueConsumers]]\nqueue="missing-queue"\n')
+  writeFileSync(join(tmp, 'qc-bad', 'of.toml'), 'name="qc-bad-worker"\nmainModule="main.js"\ncompatibilityDate="2024-09-25"\n\n[[queueConsumers]]\nqueue="missing-queue"\n')
   assert.match(await runErr(['deploy', '--profile', 'e2e', join(tmp, 'qc-bad')]), /queue 'missing-queue' not found/)
   assert.equal(workers.has('e2e:qc-bad-worker'), false)
-  writeFileSync(join(tmp, 'qc-bad', 'vrt.toml'), 'name="qc-bad-worker"\nmainModule="main.js"\ncompatibilityDate="2024-09-25"\n\n[bindings]\nversionMetadata="1BAD"\n')
+  writeFileSync(join(tmp, 'qc-bad', 'of.toml'), 'name="qc-bad-worker"\nmainModule="main.js"\ncompatibilityDate="2024-09-25"\n\n[bindings]\nversionMetadata="1BAD"\n')
   assert.match(await runErr(['deploy', '--profile', 'e2e', join(tmp, 'qc-bad')]), /valid env identifier/)
   assert.equal(workers.has('e2e:qc-bad-worker'), false)
-  writeFileSync(join(tmp, 'qc-bad', 'vrt.toml'), 'name="qc-bad-worker"\nmainModule="main.js"\ncompatibilityDate="2024-09-25"\n\n[bindings.k2]\nSTREAM="stream"\n')
+  writeFileSync(join(tmp, 'qc-bad', 'of.toml'), 'name="qc-bad-worker"\nmainModule="main.js"\ncompatibilityDate="2024-09-25"\n\n[bindings.k2]\nSTREAM="stream"\n')
   const deployBodiesBeforeMissingK2 = deployBodies.length
   assert.match(await runErr(['deploy', '--profile', 'e2e', join(tmp, 'qc-bad')]), /stream 'stream' not found/)
   assert.equal(workers.has('e2e:qc-bad-worker'), false)
   assert.equal(deployBodies.length, deployBodiesBeforeMissingK2)
-  writeFileSync(join(tmp, 'qc-bad', 'vrt.toml'), 'name="qc-bad-worker"\nmainModule="main.js"\ncompatibilityDate="2024-09-25"\n\n[bindings.hyperdrive]\nDB="no-credential-db"\n')
+  writeFileSync(join(tmp, 'qc-bad', 'of.toml'), 'name="qc-bad-worker"\nmainModule="main.js"\ncompatibilityDate="2024-09-25"\n\n[bindings.hyperdrive]\nDB="no-credential-db"\n')
   const deployBodiesBeforeNoCredential = deployBodies.length
   assert.match(await runErr(['deploy', '--profile', 'e2e', join(tmp, 'qc-bad')]), /has no credential/)
   assert.equal(workers.has('e2e:qc-bad-worker'), false)
   assert.equal(deployBodies.length, deployBodiesBeforeNoCredential)
-  writeFileSync(join(tmp, 'qc-bad', 'vrt.toml'), 'name="qc-bad-worker"\nmainModule="main.js"\ncompatibilityDate="2024-09-25"\n\n[bindings.pg]\nPG="no-credential-pg"\n')
+  writeFileSync(join(tmp, 'qc-bad', 'of.toml'), 'name="qc-bad-worker"\nmainModule="main.js"\ncompatibilityDate="2024-09-25"\n\n[bindings.pg]\nPG="no-credential-pg"\n')
   const deployBodiesBeforeNoPgCredential = deployBodies.length
   assert.match(await runErr(['deploy', '--profile', 'e2e', join(tmp, 'qc-bad')]), /has no credential/)
   assert.equal(workers.has('e2e:qc-bad-worker'), false)
   assert.equal(deployBodies.length, deployBodiesBeforeNoPgCredential)
-  writeFileSync(join(tmp, 'qc-bad', 'vrt.toml'), 'name="qc-bad-worker"\nmainModule="main.js"\ncompatibilityDate="2024-09-25"\n\n[bindings.ratelimit]\nRL={namespaceId="1001",limit=1500,period=30}\n')
+  writeFileSync(join(tmp, 'qc-bad', 'of.toml'), 'name="qc-bad-worker"\nmainModule="main.js"\ncompatibilityDate="2024-09-25"\n\n[bindings.ratelimit]\nRL={namespaceId="1001",limit=1500,period=30}\n')
   assert.match(await runErr(['deploy', '--profile', 'e2e', join(tmp, 'qc-bad')]), /period must be 10 or 60/)
   assert.equal(workers.has('e2e:qc-bad-worker'), false)
-  writeFileSync(join(tmp, 'qc-bad', 'vrt.toml'), 'name="qc-bad-worker"\nmainModule="main.js"\ncompatibilityDate="2024-09-25"\n\n[bindings.vectorize]\nVECTORIZE={index_name="docs-index",dimensions=4,metric="cosine"}\n')
+  writeFileSync(join(tmp, 'qc-bad', 'of.toml'), 'name="qc-bad-worker"\nmainModule="main.js"\ncompatibilityDate="2024-09-25"\n\n[bindings.vectorize]\nVECTORIZE={index_name="docs-index",dimensions=4,metric="cosine"}\n')
   assert.match(await runErr(['deploy', '--profile', 'e2e', join(tmp, 'qc-bad')]), /immutable dimensions\/metric/)
   assert.equal(workers.has('e2e:qc-bad-worker'), false)
-  writeFileSync(join(tmp, 'qc-bad', 'vrt.toml'), 'name="qc-bad-worker"\nmainModule="main.js"\ncompatibilityDate="2024-09-25"\n\n[bindings.flagship]\nFLAGS="missing-app"\n')
+  writeFileSync(join(tmp, 'qc-bad', 'of.toml'), 'name="qc-bad-worker"\nmainModule="main.js"\ncompatibilityDate="2024-09-25"\n\n[bindings.flagship]\nFLAGS="missing-app"\n')
   assert.match(await runErr(['deploy', '--profile', 'e2e', join(tmp, 'qc-bad')]), /Flagship app 'missing-app' is not declared/)
   assert.equal(workers.has('e2e:qc-bad-worker'), false)
-  writeFileSync(join(tmp, 'qc-bad', 'vrt.toml'), 'name="qc-bad-worker"\nmainModule="main.js"\ncompatibilityDate="2024-09-25"\n\n[bindings.sendEmail]\nEMAIL={destinationAddress="not-an-email"}\n')
+  writeFileSync(join(tmp, 'qc-bad', 'of.toml'), 'name="qc-bad-worker"\nmainModule="main.js"\ncompatibilityDate="2024-09-25"\n\n[bindings.sendEmail]\nEMAIL={destinationAddress="not-an-email"}\n')
   assert.match(await runErr(['deploy', '--profile', 'e2e', join(tmp, 'qc-bad')]), /invalid email address/)
   assert.equal(workers.has('e2e:qc-bad-worker'), false)
-  writeFileSync(join(tmp, 'qc-bad', 'vrt.toml'), 'name="qc-bad-worker"\nmainModule="main.js"\ncompatibilityDate="2024-09-25"\n\n[observability]\nenabled=true\nlogsEnabled=true\ninvocationLogs=true\nheadSamplingRatePpm=1000001\n')
+  writeFileSync(join(tmp, 'qc-bad', 'of.toml'), 'name="qc-bad-worker"\nmainModule="main.js"\ncompatibilityDate="2024-09-25"\n\n[observability]\nenabled=true\nlogsEnabled=true\ninvocationLogs=true\nheadSamplingRatePpm=1000001\n')
   assert.match(await runErr(['deploy', '--profile', 'e2e', join(tmp, 'qc-bad')]), /headSamplingRatePpm must be at most/)
   assert.equal(workers.has('e2e:qc-bad-worker'), false)
-  writeFileSync(join(tmp, 'qc-bad', 'vrt.toml'), 'name="qc-bad-worker"\nmainModule="main.js"\ncompatibilityDate="2024-09-25"\n\n[quotas]\ncpuMs=0\n')
+  writeFileSync(join(tmp, 'qc-bad', 'of.toml'), 'name="qc-bad-worker"\nmainModule="main.js"\ncompatibilityDate="2024-09-25"\n\n[quotas]\ncpuMs=0\n')
   assert.match(await runErr(['deploy', '--profile', 'e2e', join(tmp, 'qc-bad')]), /quotas.cpuMs must be within/)
   assert.equal(workers.has('e2e:qc-bad-worker'), false)
-  writeFileSync(join(tmp, 'qc-bad', 'vrt.toml'), 'name="qc-bad-worker"\nmainModule="main.js"\ncompatibilityDate="2024-09-25"\n\n[bindings.service]\nSVC="missing-service"\n')
+  writeFileSync(join(tmp, 'qc-bad', 'of.toml'), 'name="qc-bad-worker"\nmainModule="main.js"\ncompatibilityDate="2024-09-25"\n\n[bindings.service]\nSVC="missing-service"\n')
   assert.match(await runErr(['deploy', '--profile', 'e2e', join(tmp, 'qc-bad')]), /target worker 'missing-service' not found/)
   assert.equal(workers.has('e2e:qc-bad-worker'), false)
-  writeFileSync(join(tmp, 'qc-bad', 'vrt.toml'), 'name="qc-bad-worker"\nmainModule="main.js"\ncompatibilityDate="2024-09-25"\n\n[bindings.service]\nSVC={service="tail-target",entrypoint="default"}\n')
+  writeFileSync(join(tmp, 'qc-bad', 'of.toml'), 'name="qc-bad-worker"\nmainModule="main.js"\ncompatibilityDate="2024-09-25"\n\n[bindings.service]\nSVC={service="tail-target",entrypoint="default"}\n')
   assert.match(await runErr(['deploy', '--profile', 'e2e', join(tmp, 'qc-bad')]), /invalid entrypoint/)
   assert.equal(workers.has('e2e:qc-bad-worker'), false)
-  writeFileSync(join(tmp, 'qc-bad', 'vrt.toml'), 'name="qc-bad-worker"\nmainModule="main.js"\ncompatibilityDate="2024-09-25"\n\n[[tailConsumers]]\nservice="missing-tail"\n')
+  writeFileSync(join(tmp, 'qc-bad', 'of.toml'), 'name="qc-bad-worker"\nmainModule="main.js"\ncompatibilityDate="2024-09-25"\n\n[[tailConsumers]]\nservice="missing-tail"\n')
   assert.match(await runErr(['deploy', '--profile', 'e2e', join(tmp, 'qc-bad')]), /target worker 'missing-tail' not found/)
   assert.equal(workers.has('e2e:qc-bad-worker'), false)
-  writeFileSync(join(tmp, 'qc-bad', 'vrt.toml'), 'name="qc-bad-worker"\nmainModule="main.js"\ncompatibilityDate="2024-09-25"\n\n[[tailConsumers]]\nservice="tail-target"\n\n[[streamingTailConsumers]]\nservice="tail-target"\n')
+  writeFileSync(join(tmp, 'qc-bad', 'of.toml'), 'name="qc-bad-worker"\nmainModule="main.js"\ncompatibilityDate="2024-09-25"\n\n[[tailConsumers]]\nservice="tail-target"\n\n[[streamingTailConsumers]]\nservice="tail-target"\n')
   assert.match(await runErr(['deploy', '--profile', 'e2e', join(tmp, 'qc-bad')]), /cannot be both a tail consumer and a streaming tail consumer/)
   assert.equal(workers.has('e2e:qc-bad-worker'), false)
   const assetsDeploy = JSON.parse(await run(['deploy', '--json', '--profile', 'e2e', join(tmp, 'assetsw')]))
@@ -2574,7 +2574,7 @@ deleted_classes=["OldDO"]
     assert.equal(assetObjects.has(file.sha256), true)
     assert.equal(assetObjects.get(file.sha256).length, file.size)
   }
-  writeFileSync(join(tmp, 'assetpre', 'vrt.toml'), `name="asset-pre-worker"\nmainModule="main.js"\ncompatibilityDate="2024-09-25"\n\n[bindings.assets]\nPRECOMPUTED="${assetsDeploy.assetManifest}"\n`)
+  writeFileSync(join(tmp, 'assetpre', 'of.toml'), `name="asset-pre-worker"\nmainModule="main.js"\ncompatibilityDate="2024-09-25"\n\n[bindings.assets]\nPRECOMPUTED="${assetsDeploy.assetManifest}"\n`)
   const assetObjectUploadsBeforePrecomputed = assetObjectUploads
   const assetManifestUploadsBeforePrecomputed = assetManifestUploads
   await run(['deploy', '--profile', 'e2e', join(tmp, 'assetpre')])

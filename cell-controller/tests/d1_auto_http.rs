@@ -31,17 +31,19 @@ async fn http_auto_failover_promotes_and_reports() {
             promote,
             Router::new().route(
                 "/internal/dbs/{id}/promote",
-                post(|axum::extract::Path(id): axum::extract::Path<String>| async move {
-                    axum::Json(serde_json::json!({
-                        "success": true,
-                        "epoch": 2,
-                        "lsn": 42,
-                        "previousEpoch": 1,
-                        "previousLsn": 42,
-                        "resumed": false,
-                        "databaseId": id,
-                    }))
-                }),
+                post(
+                    |axum::extract::Path(id): axum::extract::Path<String>| async move {
+                        axum::Json(serde_json::json!({
+                            "success": true,
+                            "epoch": 2,
+                            "lsn": 42,
+                            "previousEpoch": 1,
+                            "previousLsn": 42,
+                            "resumed": false,
+                            "databaseId": id,
+                        }))
+                    },
+                ),
             ),
         )
         .await
@@ -57,7 +59,7 @@ async fn http_auto_failover_promotes_and_reports() {
         axum::serve(
             cp,
             Router::new().route(
-                "/api/internal/clusters/cell-1/vrt/d1-writer",
+                "/api/internal/clusters/cell-1/of/d1-writer",
                 post(move |axum::Json(body): axum::Json<serde_json::Value>| {
                     let reports = reports2.clone();
                     async move {

@@ -2,7 +2,7 @@ export default {
   async fetch(request, env) {
     const url = new URL(request.url)
     if (url.pathname === '/send') {
-      // Producer path — the T37 queue binding POSTs to vrt-sql.
+      // Producer path — the T37 queue binding POSTs to of-sql.
       await env.Q.send({ sent: Date.now() })
       return new Response(JSON.stringify({ ok: true }), {
         headers: { 'content-type': 'application/json' },

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# ci-real-workerd.sh — run every test gated on VRT_WORKERD_BIN (and,
+# ci-real-workerd.sh — run every test gated on OF_WORKERD_BIN (and,
 # when a schema file is supplied, WORKERD_CAPNP) against a real,
 # already-verified workerd binary.
 #
@@ -13,24 +13,24 @@
 #
 # Env knobs (all optional):
 #   CARGO_TARGET_DIR   target dir for builds (default: <repo>/target)
-#   VRT_TEST_THREADS   test threads per binary (default: 1 — serial
+#   OF_TEST_THREADS   test threads per binary (default: 1 — serial
 #                      keeps ~60 workerd spawns off a shared runner)
-#   VRT_HOST_UNIX_TESTS  forwarded to m16_ratelimit (default: 1; set
+#   OF_HOST_UNIX_TESTS  forwarded to m16_ratelimit (default: 1; set
 #                      to 0 to leave that test self-skipped)
 #
-# Test inventory (grep -rln 'VRT_WORKERD_BIN\|WORKERD_CAPNP' **/tests):
+# Test inventory (grep -rln 'OF_WORKERD_BIN\|WORKERD_CAPNP' **/tests):
 #
 #   Tier 1 — plain `cargo test`; the tests self-skip when the env var
 #   is unset, so the same binaries are harmless without a binary:
-#     vrt-host:  cache_smoke cron_smoke d1_smoke preflight_smoke
+#     of-host:  cache_smoke cron_smoke d1_smoke preflight_smoke
 #                r2_smoke wfops_smoke workerd_entry_smoke workflows_smoke
-#     vrt-local: preflight
+#     of-local: preflight
 #                config_sandbox (cloudflare.config worker sandbox matrix)
-#     vrt-config: workerd_schema (WORKERD_CAPNP, optional arg $2)
+#     of-config: workerd_schema (WORKERD_CAPNP, optional arg $2)
 #
-#   Tier 2 — `#[ignore = "requires VRT_WORKERD_BIN..."]`; run per-target
+#   Tier 2 — `#[ignore = "requires OF_WORKERD_BIN..."]`; run per-target
 #   with `-- --ignored`:
-#     vrt-host:  ae_smoke bindings_workerd do_native_ws_hibernation
+#     of-host:  ae_smoke bindings_workerd do_native_ws_hibernation
 #                do_w1r4_workerd do_wal_poc
 #                images_workerd isolation_gate_egress jsrpc_workerd
 #                isolation_gate_limits kv_r2_contract
@@ -43,9 +43,9 @@
 #     m13r5 + m16 additionally need real unix-socket binds (fine on a
 #     normal CI host; restricted sandboxes may deny bind(2) — those
 #     tests fail there rather than skip). m17/m18 need a PostgreSQL 16
-#     bin dir via VRT_TEST_PG_BIN (and m18 needs node + the repo's
+#     bin dir via OF_TEST_PG_BIN (and m18 needs node + the repo's
 #     esbuild/pg/pg-cloudflare deps); both self-skip with a printed
-#     reason when the resources are absent. vrt-provider's
+#     reason when the resources are absent. of-provider's
 #     `pgproxy_pool` runs in tier 1.5 and uses the same PG16 bin dir.
 
 set -euo pipefail
@@ -62,7 +62,7 @@ fi
 [ -f "$WORKERD" ] || { echo "workerd binary not found: $WORKERD" >&2; exit 2; }
 [ -x "$WORKERD" ] || chmod +x "$WORKERD"
 WORKERD="$(cd "$(dirname "$WORKERD")" && pwd)/$(basename "$WORKERD")"
-export VRT_WORKERD_BIN="$WORKERD"
+export OF_WORKERD_BIN="$WORKERD"
 
 if [ -n "$CAPNP" ]; then
   [ -f "$CAPNP" ] || { echo "workerd.capnp not found: $CAPNP" >&2; exit 2; }
@@ -71,19 +71,19 @@ if [ -n "$CAPNP" ]; then
 fi
 
 export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$ROOT/target}"
-THREADS="${VRT_TEST_THREADS:-1}"
+THREADS="${OF_TEST_THREADS:-1}"
 
 echo "== workerd under test =="
-echo "VRT_WORKERD_BIN=$VRT_WORKERD_BIN"
-"$VRT_WORKERD_BIN" --version
+echo "OF_WORKERD_BIN=$OF_WORKERD_BIN"
+"$OF_WORKERD_BIN" --version
 [ -n "$CAPNP" ] && echo "WORKERD_CAPNP=$CAPNP"
 
-# d1_smoke locates <target>/debug/vrt-sql itself; build every bin once.
+# d1_smoke locates <target>/debug/of-sql itself; build every bin once.
 echo "== cargo build --workspace --bins =="
 cargo build --locked --workspace --bins
 
-echo "== tier 1: env-gated test binaries (VRT_WORKERD_BIN) =="
-cargo test --locked -p vrt-host \
+echo "== tier 1: env-gated test binaries (OF_WORKERD_BIN) =="
+cargo test --locked -p of-host \
   --test cache_smoke \
   --test cron_smoke \
   --test d1_smoke \
@@ -94,20 +94,20 @@ cargo test --locked -p vrt-host \
   --test workflows_smoke \
   -- --test-threads="$THREADS" --nocapture
 
-cargo test --locked -p vrt-local --test preflight \
+cargo test --locked -p of-local --test preflight \
   -- --test-threads="$THREADS" --nocapture
 
 # `cloudflare.config.*` worker sandbox: parity, nested factories, env
 # injection, hostile configs (host FS / network / oversized / while(true)),
 # plus repeat/concurrency/memory robustness and the checked-in example
-# parity. VRT_REQUIRE_WORKERD makes a missing prerequisite fail this job
+# parity. OF_REQUIRE_WORKERD makes a missing prerequisite fail this job
 # instead of skipping the whole suite.
-env VRT_REQUIRE_WORKERD=1 \
-  cargo test --locked -p vrt-local --test config_sandbox \
+env OF_REQUIRE_WORKERD=1 \
+  cargo test --locked -p of-local --test config_sandbox \
   -- --test-threads="$THREADS" --nocapture
 
 if [ -n "$CAPNP" ]; then
-  cargo test --locked -p vrt-config --test workerd_schema \
+  cargo test --locked -p of-config --test workerd_schema \
     -- --test-threads="$THREADS" --nocapture
 else
   echo "skip: no workerd.capnp arg — workerd_schema tests left skipped"
@@ -117,15 +117,15 @@ fi
 # backend reuse, DISCARD ALL reset, maxConnections queue timeout and
 # tenant isolation. Shares the PG16 bin dir the m17/m18 tests use and
 # self-skips (printed) when none is installed.
-echo "== vrt-provider: pg-wire session pool (real PostgreSQL) =="
-cargo test --locked -p vrt-provider --test pgproxy_pool \
+echo "== of-provider: pg-wire session pool (real PostgreSQL) =="
+cargo test --locked -p of-provider --test pgproxy_pool \
   -- --test-threads="$THREADS" --nocapture
 
 # sslmode against a real SSL-enabled PostgreSQL 16: pg_stat_ssl evidence
 # that require/disable/prefer produce the transport they promise, plus
 # verify-full CA pinning and SCRAM over TLS. Same skip rules as the pool.
-echo "== vrt-provider: sslmode upstream TLS (real PostgreSQL) =="
-cargo test --locked -p vrt-provider --test pgproxy_tls \
+echo "== of-provider: sslmode upstream TLS (real PostgreSQL) =="
+cargo test --locked -p of-provider --test pgproxy_tls \
   -- --test-threads="$THREADS" --nocapture
 
 echo "== tier 2: #[ignore]d test binaries (-- --ignored) =="
@@ -159,21 +159,21 @@ FAILED=()
 for t in "${TIER2[@]}"; do
   echo "-- $t"
   # Bound each target: a wedged test must fail with its log, not eat the job.
-  if ! env "VRT_HOST_UNIX_TESTS=${VRT_HOST_UNIX_TESTS:-1}" \
+  if ! env "OF_HOST_UNIX_TESTS=${OF_HOST_UNIX_TESTS:-1}" \
     timeout -k 15 "${TARGET_TIMEOUT:-900}" \
-    cargo test --locked -p vrt-host --test "$t" \
+    cargo test --locked -p of-host --test "$t" \
     -- --ignored --test-threads="$THREADS" --nocapture; then
     FAILED+=("$t")
   fi
 done
 
-# vrt-local `vrt dev` with real workerd: upload → request → update → new code.
-echo "-- vrt-local dev (real workerd)"
-if ! env VRT_HOST_UNIX_TESTS="${VRT_HOST_UNIX_TESTS:-1}" \
+# of-local `of dev` with real workerd: upload → request → update → new code.
+echo "-- of-local dev (real workerd)"
+if ! env OF_HOST_UNIX_TESTS="${OF_HOST_UNIX_TESTS:-1}" \
   timeout -k 15 "${TARGET_TIMEOUT:-900}" \
-  cargo test --locked -p vrt-local --test dev \
+  cargo test --locked -p of-local --test dev \
   -- --ignored --test-threads="$THREADS" --nocapture; then
-  FAILED+=("vrt-local-dev")
+  FAILED+=("of-local-dev")
 fi
 
 if [ "${#FAILED[@]}" -gt 0 ]; then

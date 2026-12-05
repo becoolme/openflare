@@ -1,10 +1,10 @@
 //! W3: workflow cell-op executor.
 //!
-//! Pulls `vrt_cell_ops` rows (kinds `WF_*`) from the control plane over
-//! `GET /vrt/cell-ops` and executes them against the tenant workerd's
+//! Pulls `of_cell_ops` rows (kinds `WF_*`) from the control plane over
+//! `GET /of/cell-ops` and executes them against the tenant workerd's
 //! platform wfops facade:
 //!
-//!   POST {pod}/v1/wfops → vrt-host → sock-wfops-<workerId> unix socket
+//!   POST {pod}/v1/wfops → of-host → sock-wfops-<workerId> unix socket
 //!   → facade-wfops-<workerId> → engine `WorkflowBinding` JSRPC.
 //!
 //! W3-r2 trust boundary: the op payload carries ONLY `{workflow,
@@ -13,7 +13,7 @@
 //! `compute.desired` (the same document the supervisor serves): an
 //! undeclared workflow name or undeployed worker fails closed before
 //! any network call. The op channel carries NO token material at all —
-//! `x-vrt-wfop-token` is injected by vrt-host at the `/v1/wfops` hop
+//! `x-of-wfop-token` is injected by of-host at the `/v1/wfops` hop
 //! from the serving spec's map (HMAC-SHA256 with the host's
 //! in-process pepper); the facade re-verifies it against its own env.
 //!
@@ -230,7 +230,7 @@ pub fn whitelist(v: &serde_json::Value, allowed: &[&str]) -> serde_json::Value {
 }
 
 /// Executor — posts `{tenantId, workerId, token, op}` to the pod's
-/// vrt-host `/v1/wfops`. One bounded retry on transport errors only.
+/// of-host `/v1/wfops`. One bounded retry on transport errors only.
 pub struct WfOpsExecutor {
     /// `podId → loopback base` (same `[[pods]]` map as queue dispatch).
     pods: BTreeMap<String, String>,
@@ -287,7 +287,7 @@ impl WfOpsExecutor {
 
     /// Rendezvous pod for this tenant/worker — identical to the
     /// delivery assignment (`assign.rs`), so the call lands on the
-    /// vrt-host actually serving this generation.
+    /// of-host actually serving this generation.
     fn pod_for(&self, tenant_id: &str, worker_id: &str) -> Option<String> {
         let excluded = self
             .exclusions
@@ -515,7 +515,7 @@ impl WfOpsExecutor {
         let Some(base) = self.pods.get(&pod_id).cloned() else {
             return fail(op, "no pod available");
         };
-        // No token crosses this channel — vrt-host injects it at the
+        // No token crosses this channel — of-host injects it at the
         // `/v1/wfops` hop from the serving spec's HMAC map.
         let req = serde_json::json!({
             "tenantId": tenant_id,
@@ -544,7 +544,7 @@ impl WfOpsExecutor {
     }
 }
 
-/// HTTP source/sink for `/vrt/cell-ops` — same auth and page shape as
+/// HTTP source/sink for `/of/cell-ops` — same auth and page shape as
 /// the D1 ops channel (re-declared here because the row shape differs:
 /// `workerId` instead of `databaseId`, TEXT kind).
 pub struct HttpCellOpsSource {
@@ -573,7 +573,7 @@ impl HttpCellOpsSource {
     ) -> Result<Self, String> {
         let url = reqwest::Url::parse(base_url)
             .map_err(|e| format!("cell-ops base: {e}"))?
-            .join(&format!("api/internal/clusters/{cell_id}/vrt/cell-ops"))
+            .join(&format!("api/internal/clusters/{cell_id}/of/cell-ops"))
             .map_err(|e| format!("cell-ops url: {e}"))?
             .to_string();
         let http = reqwest::Client::builder()
@@ -617,7 +617,7 @@ impl HttpCellOpsAckSink {
     ) -> Result<Self, String> {
         let url = reqwest::Url::parse(base_url)
             .map_err(|e| format!("cell-ops base: {e}"))?
-            .join(&format!("api/internal/clusters/{cell_id}/vrt/cell-ops/ack"))
+            .join(&format!("api/internal/clusters/{cell_id}/of/cell-ops/ack"))
             .map_err(|e| format!("cell-ops url: {e}"))?
             .to_string();
         let http = reqwest::Client::builder()
@@ -794,7 +794,7 @@ pub async fn wfops_tick(
                     Some(x) => x.execute(op).await,
                     None => continue,
                 },
-                // Q-PUB: control-plane queue publish — signed vrt-sql
+                // Q-PUB: control-plane queue publish — signed of-sql
                 // send with deterministic ids; never the wf fallback.
                 k if crate::queueops::is_queueop_kind(k) => match queue_exec {
                     Some(x) => x.execute(op).await,
@@ -952,9 +952,9 @@ mod tests {
             w.write(&batch).unwrap();
             w.close().unwrap();
         }
-        let store: std::sync::Arc<dyn vrt_objstore::ObjectStore> =
-            std::sync::Arc::new(vrt_objstore::MemoryStore::new());
-        let seg = vrt_securefs::segment_encode("t1");
+        let store: std::sync::Arc<dyn of_objstore::ObjectStore> =
+            std::sync::Arc::new(of_objstore::MemoryStore::new());
+        let seg = of_securefs::segment_encode("t1");
         store
             .put(
                 &format!("ae/{seg}/weather/dt=2026-01-02/part-abc-0.parquet"),
@@ -1139,7 +1139,7 @@ mod tests {
                     "workerId": WORKER,
                     "name": "orders",
                     "activeVersion": {
-                        "versionId": "vrt_v1",
+                        "versionId": "of_v1",
                         "artifactDigest": "a".repeat(64),
                         "compatibilityDate": "2024-01-01",
                         "compatibilityFlags": []
@@ -1673,7 +1673,7 @@ mod tests {
     /// W3-r4: the facade's 504 `{error:"instance.create_unconfirmed"}`
     /// (confirm budget exhausted) must surface as a FAILED ack whose
     /// error carries the typed code verbatim — the control plane maps
-    /// it to VRT_WF_CREATE_UNCONFIRMED. Typed errors never transport-
+    /// it to OF_WF_CREATE_UNCONFIRMED. Typed errors never transport-
     /// retry (only one stub accept is wired).
     #[tokio::test]
     async fn create_unconfirmed_maps_to_failed_ack() {
@@ -1700,15 +1700,15 @@ mod tests {
     }
 
     /// Scale-to-zero: the host's typed wake failures (503 +
-    /// `VRT_WFOPS_WAKE_*`) are terminal FAILED acks, never transport
+    /// `OF_WFOPS_WAKE_*`) are terminal FAILED acks, never transport
     /// retries (only one stub accept is wired, so a retry would surface
     /// as a `transport:` error instead of the code).
     #[tokio::test]
     async fn typed_wake_errors_are_not_retried() {
         for code in [
-            "VRT_WFOPS_WAKE_TIMEOUT",
-            "VRT_WFOPS_WAKE_FAILED",
-            "VRT_WFOPS_WAKE_CAPACITY",
+            "OF_WFOPS_WAKE_TIMEOUT",
+            "OF_WFOPS_WAKE_FAILED",
+            "OF_WFOPS_WAKE_CAPACITY",
         ] {
             let body: &'static str = Box::leak(
                 format!(r#"{{"error":{{"code":"{code}","message":"m"}}}}"#).into_boxed_str(),

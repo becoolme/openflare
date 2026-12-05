@@ -1,10 +1,10 @@
 // facade-d1 system worker — inner `fetcher` of the wrapped binding
 // `cloudflare-internal:d1-api`. Receives `/query`/`/execute`/`/dump`
 // POSTs from the d1-api implementation, injects signed props identity,
-// and forwards to the provider's D1 route (facade-d1 → provider → vrt-sql).
+// and forwards to the provider's D1 route (facade-d1 → provider → of-sql).
 //
 // Trust boundary (T34): the request originates INSIDE workerd's d1-api,
-// which relays the tenant Worker's call — so every inbound `x-vrt-*`
+// which relays the tenant Worker's call — so every inbound `x-of-*`
 // header is user-controlled and MUST be stripped before forwarding;
 // identity comes only from host-injected ctx.props (props.ts). The
 // facade never reads the binding name — authorization names the
@@ -82,7 +82,7 @@ export class D1Facade extends WorkerEntrypoint {
         return d1Error("unsupported d1 route", 404);
       }
       // Strip every user-controllable trusted-context header:
-      // `x-vrt-*` is the vrt-sql channel (T34) and `x-open-compute-*`
+      // `x-of-*` is the of-sql channel (T34) and `x-open-compute-*`
       // is the provider identity channel — BOTH are host-set further
       // down the chain, so any inbound copy is forgery (T34d).
       const headers = new Headers(request.headers);
@@ -104,7 +104,7 @@ export class D1Facade extends WorkerEntrypoint {
         `${D1_PROVIDER_PREFIX}${props.bindingId}/${op}${url.search}`,
         request.url,
       ).href;
-      // RV-R71: bounded — a hung provider/vrt-sql surfaces as a
+      // RV-R71: bounded — a hung provider/of-sql surfaces as a
       // retryable D1_ERROR (same 200 + D1_ERROR shape as every other
       // denial, so d1-api parses it) instead of a dangling call.
       const resp = await backendCallWithTimeout(

@@ -2,7 +2,7 @@
 
 A fuller `of` CLI reference will be added by the CLI work. This page
 only lists commands that exist on the current tree — the usage string in
-`vrt-local/src/bin/of.rs` is the source of truth.
+`of-local/src/bin/of.rs` is the source of truth.
 
 Ops talk to `of serve` over its management unix socket while it is
 live; with serve down they open the root directly (the writer lock
@@ -39,7 +39,7 @@ well inside the budget).
 of init --root <dir> --cell <id> --tenant <id> [--mode capnp|stub]
          [--facade-dist <dir>] [--workerd <path>] [--ingress-listen <addr>]
          [--enable-containers --container-egress-interceptor-image <ref@sha256:...>]
-of serve --root <dir> [--supervise] [--vrt-host-bin <p>] [--vrt-provider-bin <p>]
+of serve --root <dir> [--supervise] [--of-host-bin <p>] [--of-provider-bin <p>]
 of deploy --root <dir> <worker_dir>
 of deploy --preview --root <dir> <worker_dir>
 of deploy [--config-sandbox node|worker] --root <dir> <worker_dir>
@@ -569,7 +569,7 @@ operation scope.
 
 Control-plane `d1 delete` and `queues delete` use the same purge lifecycle as
 K2: referenced resources return 409; unreferenced resources submit an async
-kind-scoped vrt-sql `DROP` op, wait a bounded time for completion, reject new
+kind-scoped of-sql `DROP` op, wait a bounded time for completion, reject new
 version references while pending, and mint a fresh random id when the name is
 re-created after completion. A wait timeout means the outcome is unknown, not
 failure; repeating the delete command is the recovery path.
@@ -607,7 +607,7 @@ be combined with assets-first routing because that routing is version-scoped;
 see [static assets](bindings/static-assets.md#control-plane-deploy).
 
 Hostnames are reconciled from config rather than carried in the version body.
-Native vrt.toml `hostnames` and wrangler `{ custom_domain = true }` routes are
+Native of.toml `hostnames` and wrangler `{ custom_domain = true }` routes are
 claimable: deploy attaches missing rows after validating the desired set.
 Plain wrangler pattern routes only reference hostnames; unless the same name
 is also declared as claimable, they must already be attached and `VERIFIED`
@@ -691,7 +691,7 @@ Control-plane K2 deploys resolve `stream` as a display-name-only reference
 to a stream row in the deploy team/cell. The version carries the row's
 server-minted 32-hex id; missing streams fail before worker/version creation.
 `of k2 list|create|get|delete` manages those rows. Creation is idempotent for
-an existing name. Delete submits an asynchronous kind-scoped vrt-sql drop op,
+an existing name. Delete submits an asynchronous kind-scoped of-sql drop op,
 waits a bounded time for the terminal result, keeps the catalog row until the
 DONE ack, rejects new bindings while pending, and mints a fresh id for
 re-creation after completion. Delete is rejected while any version references
@@ -767,7 +767,7 @@ on the cell.
 
 A control-plane `of deploy --secrets-file <file>` accepts dotenv-style
 `KEY=VALUE` entries. Entries are normally uploaded as worker secret binding
-keys directly. For a `vrt.toml` `[secrets]` table (binding name → standalone
+keys directly. For a `of.toml` `[secrets]` table (binding name → standalone
 secretRef), an entry whose key matches a configured secretRef is uploaded
 under the corresponding binding name instead. Deploy fails before creating a
 new worker if a declared secret binding has neither an uploaded value nor an
@@ -787,10 +787,10 @@ list`, preview URLs, and the current MVP limits) are in
 [deploy versions](versioning.md). A preview deploy's JSON output (and
 `/v1/deploy`, `/v1/versions`) carries a signed, expiring `previewUrl` —
 `null` unless the host configures both `[preview] domain` and
-`tokenSecretFile` in `root/config/vrt-host.toml` (previews are
+`tokenSecretFile` in `root/config/of-host.toml` (previews are
 token-gated by default; `of versions share` mints a fresh link).
 
 `--config-sandbox=worker` evaluates a `cloudflare.config.*` in a workerd
 dynamic worker instead of the default Node loader; it needs
-`VRT_WORKERD_BIN` and fails closed without one. See
+`OF_WORKERD_BIN` and fails closed without one. See
 [config-sandbox-spike.md](config-sandbox-spike.md).

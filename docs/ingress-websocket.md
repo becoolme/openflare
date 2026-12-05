@@ -1,6 +1,6 @@
 # WebSocket passthrough
 
-The `vrt-host` HTTP ingress forwards WebSocket upgrades to workers. A worker
+The `of-host` HTTP ingress forwards WebSocket upgrades to workers. A worker
 that answers a handshake with `101 Switching Protocols` (for example a Durable
 Object using `WebSocketPair` and `acceptWebSocket`) reaches the client as a
 `101`, followed by a bidirectional byte tunnel. The ingress never parses
@@ -30,7 +30,7 @@ its `Upgrade` and `Connection` headers stripped (fail closed). HTTP/2 extended
   `Upgrade: websocket` upstream, replacing whatever the client sent.
   `Sec-WebSocket-*` headers pass through unchanged.
 - The trust-boundary rules are the same as for every other request: client
-  supplied `x-forwarded-*`, `cf-*` and `x-vrt-*` headers are removed and
+  supplied `x-forwarded-*`, `cf-*` and `x-of-*` headers are removed and
   rewritten by the ingress.
 - The `101` response keeps the handshake headers the worker produced
   (`Sec-WebSocket-Accept`, `Sec-WebSocket-Protocol`, `Sec-WebSocket-Extensions`).
@@ -89,10 +89,10 @@ connection is closed; the guard and the session slot are still released.
 
 | Metric | Labels | Meaning |
 | --- | --- | --- |
-| `vrt_host_ws_sessions_total` | `worker_id`, `outcome` | Handshake outcomes: `upgraded`, `rejected_capacity` (ingress-wide cap), `rejected_tenant_capacity` (per-tenant cap), `rejected_upstream`, `client_upgrade_failed`, `upstream_upgrade_failed`. |
-| `vrt_host_ws_session_end_total` | `worker_id`, `reason` | Why an upgraded session ended: `closed`, `error`, `idle_timeout`, `max_duration`. An abrupt peer reset is reported as `error`. |
-| `vrt_host_ws_active_sessions` | none | Gauge of sessions currently open. |
-| `vrt_host_ws_bytes_total` | `worker_id`, `dir` | Bytes relayed, `dir` is `client_to_worker` or `worker_to_client`. |
+| `of_host_ws_sessions_total` | `worker_id`, `outcome` | Handshake outcomes: `upgraded`, `rejected_capacity` (ingress-wide cap), `rejected_tenant_capacity` (per-tenant cap), `rejected_upstream`, `client_upgrade_failed`, `upstream_upgrade_failed`. |
+| `of_host_ws_session_end_total` | `worker_id`, `reason` | Why an upgraded session ended: `closed`, `error`, `idle_timeout`, `max_duration`. An abrupt peer reset is reported as `error`. |
+| `of_host_ws_active_sessions` | none | Gauge of sessions currently open. |
+| `of_host_ws_bytes_total` | `worker_id`, `dir` | Bytes relayed, `dir` is `client_to_worker` or `worker_to_client`. |
 
 The request metric of an upgraded request is finished with status `101` when
 the handshake completes, not when the session ends.

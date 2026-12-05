@@ -4,7 +4,7 @@
 //! ```toml
 //! cell_id = "cluster-abc"
 //! control_plane_url = "http://openflare-control.internal"
-//! token_file = "/var/run/secrets/vrt/cell-token"
+//! token_file = "/var/run/secrets/of/cell-token"
 //! health_listen = "0.0.0.0:9090"
 //! poll_interval_secs = 10
 //! cron_holder = "cell-controller-0"
@@ -16,7 +16,7 @@
 //! ```
 //!
 //! The token file carries the scoped cluster ingest token
-//! (`vrt.cell-controller` scope — `deriveClusterEventIngestScopedToken`).
+//! (`of.cell-controller` scope — `deriveClusterEventIngestScopedToken`).
 //! Production pod transport + k8s Lease are unverified here -- the binary uses
 //! `UnavailablePodChannel` (fails loud → PARTIAL, never fake APPLIED) and
 //! an in-memory lease (single replica).
@@ -213,24 +213,24 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         cron: cron_capability,
         assets: true,
         d1: d1_capability,
-        // T37b: queue dispatcher shares the `[d1sql]` vrt-sql authority;
+        // T37b: queue dispatcher shares the `[d1sql]` of-sql authority;
         // deps construction below fails closed (exit 2) when present-but-
         // broken, so `d1sql.is_some()` ⇔ dispatcher runs.
         queue: d1_capability,
         queue_http_pull: d1_capability,
         queue_http_dlq: d1_capability,
-        // W2: workflow render support ships with vrt-config/vrt-local —
+        // W2: workflow render support ships with of-config/of-local —
         // unconditionally on for this binary generation.
         workflows: true,
         // W3: wfops executor requires `[[pods]]` loopback bases (the
-        // op path posts to the pod's vrt-host `/v1/wfops`). No pods ⇒
+        // op path posts to the pod's of-host `/v1/wfops`). No pods ⇒
         // ops can never be delivered ⇒ report not-capable (fail closed).
         workflows_ops: !config.pods.is_empty(),
-        // W4: D1 ops ride the generic `/vrt/cell-ops` channel when the
+        // W4: D1 ops ride the generic `/of/cell-ops` channel when the
         // data plane is wired — the cell-ops pull loop below runs
         // whenever `[d1sql]` OR pods are configured, so claiming this
         // bit only requires d1sql. Absent ⇒ the control plane keeps
-        // writing to the legacy `vrt_d1_ops` table (fail closed).
+        // writing to the legacy `of_d1_ops` table (fail closed).
         d1_cell_ops: d1_capability,
         // W7: `service_worker_id` render ships with this generation —
         // unconditionally on; pre-W7 cells keep `deny_unknown_fields`
@@ -258,13 +258,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         // unconditionally on.
         worker_loader: true,
         // Per-worker quotas: the workerd pin carries the fork's `limits`
-        // (cpuMs/memoryMb/subRequests) and this vrt-host generation
+        // (cpuMs/memoryMb/subRequests) and this of-host generation
         // renders it. Opt-in (`quotas = true` in the controller config)
         // so the ACK key is off the wire until the control plane's
         // strict schema knows it; until then declared quota overrides
         // are refused by the control plane (409, fail closed).
         quotas: config.quotas,
-        // `analyticsEngine` bindings render AND vrt-host's AeService
+        // `analyticsEngine` bindings render AND of-host's AeService
         // ships in this release -- unconditionally on (same reasoning
         // as `worker_loader`).
         analytics_engine: true,
@@ -483,9 +483,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .expect("token_file unreadable")
                 .trim()
                 .to_string();
-            let secret = match vrt_securefs::load_service_secret(
+            let secret = match of_securefs::load_service_secret(
                 std::path::Path::new(&d1cfg.auth_secret_file),
-                vrt_securefs::SecretPurpose::ServiceHmac,
+                of_securefs::SecretPurpose::ServiceHmac,
             ) {
                 Ok(s) => s.into_bytes(),
                 Err(e) => {
@@ -538,7 +538,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // (W4) D1 ops. Enabled whenever the cell can reach a pod (same
     // `[[pods]]` bases) OR has a `[d1sql]` data plane; each kind is
     // routed inside `wfops_tick` to whichever executor is wired.
-    // Disabled cells simply never pull `/vrt/cell-ops` — ops expire
+    // Disabled cells simply never pull `/of/cell-ops` — ops expire
     // server-side (fail closed).
     if !config.pods.is_empty()
         || config.d1sql.is_some()
@@ -637,7 +637,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .and_then(|s| s.kv_backend())
                 .map(|b| {
                     cell_controller::kvops::KvOpsExecutor::new(
-                        b as std::sync::Arc<dyn vrt_provider::kv::KvDataBackend>,
+                        b as std::sync::Arc<dyn of_provider::kv::KvDataBackend>,
                     )
                 });
             let r2_exec = storage_purge_exec
@@ -645,15 +645,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .and_then(|s| s.r2_backend())
                 .map(|b| {
                     cell_controller::r2ops::R2OpsExecutor::new(std::sync::Arc::new(b.routed())
-                        as std::sync::Arc<dyn vrt_provider::r2::R2DataBackend>)
+                        as std::sync::Arc<dyn of_provider::r2::R2DataBackend>)
                 });
             // Q-PUB: publish executor shares the dispatcher's signed
-            // vrt-sql client shape; built independently so a missing
+            // of-sql client shape; built independently so a missing
             // [d1sql] disables publish exactly as it disables consume.
             let queue_exec = d1cfg_cell.as_ref().and_then(|d1c| {
-                vrt_securefs::load_service_secret(
+                of_securefs::load_service_secret(
                     std::path::Path::new(&d1c.auth_secret_file),
-                    vrt_securefs::SecretPurpose::ServiceHmac,
+                    of_securefs::SecretPurpose::ServiceHmac,
                 )
                 .ok()
                 .and_then(|sec| {
@@ -669,7 +669,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             // AE_QUERY: object store for the analytics query executor —
             // read-only by construction (the bridge refuses writes).
             // Absent/invalid config ⇒ no executor, ops stay PENDING.
-            let ae_store: Option<std::sync::Arc<dyn vrt_objstore::ObjectStore>> =
+            let ae_store: Option<std::sync::Arc<dyn of_objstore::ObjectStore>> =
                 match build_objstore_sections(objstore_cfg.as_ref()) {
                     Ok(s) => s,
                     Err(e) => {
@@ -1173,38 +1173,38 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 /// then has no executor (fail closed by omission, not by error).
 fn build_objstore_sections(
     objstore: Option<&cell_controller::prod::ObjstoreToml>,
-) -> Result<Option<std::sync::Arc<dyn vrt_objstore::ObjectStore>>, String> {
+) -> Result<Option<std::sync::Arc<dyn of_objstore::ObjectStore>>, String> {
     let Some(o) = objstore else {
         return Ok(None);
     };
     match o.backend.as_deref() {
         Some("fs") => {
             let fs = o.fs.as_ref().ok_or("objstore.fs missing")?;
-            let store = vrt_objstore::FsStore::new(fs.root.clone())
+            let store = of_objstore::FsStore::new(fs.root.clone())
                 .map_err(|e| format!("objstore fs: {e}"))?;
             tracing::info!(root = %fs.root.display(), "objstore backend = fs");
             Ok(Some(std::sync::Arc::new(store)))
         }
         Some("s3") => {
             let s3 = o.s3.as_ref().ok_or("objstore.s3 missing")?;
-            let access = vrt_securefs::load_service_secret(
+            let access = of_securefs::load_service_secret(
                 &s3.access_key_file,
-                vrt_securefs::SecretPurpose::Credential,
+                of_securefs::SecretPurpose::Credential,
             )
             .map_err(|e| format!("objstore s3 access key file: {e}"))?;
-            let secret = vrt_securefs::load_service_secret(
+            let secret = of_securefs::load_service_secret(
                 &s3.secret_key_file,
-                vrt_securefs::SecretPurpose::Credential,
+                of_securefs::SecretPurpose::Credential,
             )
             .map_err(|e| format!("objstore s3 secret key file: {e}"))?;
-            let cfg = vrt_objstore::S3StoreConfig {
+            let cfg = of_objstore::S3StoreConfig {
                 endpoint: s3.endpoint.clone(),
                 region: s3.region.clone(),
                 bucket: s3.bucket.clone(),
                 access_key: String::from_utf8_lossy(&access.into_bytes())
                     .trim()
                     .to_string(),
-                secret_key: vrt_objstore::sigv4::SecretString::new(
+                secret_key: of_objstore::sigv4::SecretString::new(
                     String::from_utf8_lossy(&secret.into_bytes())
                         .trim()
                         .to_string(),
@@ -1214,7 +1214,7 @@ fn build_objstore_sections(
                 retries: 2,
                 prefix: s3.prefix.clone().unwrap_or_default(),
             };
-            let store = vrt_objstore::S3Store::new(cfg).map_err(|e| format!("objstore s3: {e}"))?;
+            let store = of_objstore::S3Store::new(cfg).map_err(|e| format!("objstore s3: {e}"))?;
             tracing::info!(endpoint = %s3.endpoint, bucket = %s3.bucket, "objstore backend = s3");
             Ok(Some(std::sync::Arc::new(store)))
         }

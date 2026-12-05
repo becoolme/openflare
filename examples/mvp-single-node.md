@@ -5,10 +5,10 @@ cell-controller.toml (same node, one delivery directory per pod):
 ```toml
 cell_id = "cell-mvp-1"
 control_plane_url = "https://cp.internal"
-token_file = "/run/secrets/vrt-cell-token"
+token_file = "/run/secrets/of-cell-token"
 health_listen = "0.0.0.0:9090"
 poll_interval_secs = 5
-fence_file = "/var/lib/vrt/cell-fence.json"
+fence_file = "/var/lib/of/cell-fence.json"
 # MVP: no K8s NetworkPolicy applier -- an explicit escape hatch.
 # /healthz will report egressPolicyDisabled: true for the whole lifetime; startup emits a structured warn.
 egress_required = false
@@ -17,31 +17,31 @@ keyId = "publish-key-1"
 publicKey = "<base64-ed25519-pub>"
 [[pods]]
 id = "pod-0"
-dir = "/var/lib/vrt/pods/pod-0/delivery"   # 0700, owned by the pod uid
+dir = "/var/lib/of/pods/pod-0/delivery"   # 0700, owned by the pod uid
 readyz = "http://127.0.0.1:9091"
 ```
 
-vrt-host.toml (pod-0):
+of-host.toml (pod-0):
 
 ```toml
 cell_id = "cell-mvp-1"
 workerd_binary = "/usr/local/bin/workerd"
-work_dir = "/var/lib/vrt/pods/pod-0/work"
-cache_dir = "/var/lib/vrt/pods/pod-0/cache"
+work_dir = "/var/lib/of/pods/pod-0/work"
+cache_dir = "/var/lib/of/pods/pod-0/cache"
 listen_addr = "127.0.0.1:8080"
 control_listen = "127.0.0.1:9091"          # readyz/healthz (loopback enforced)
 
 # T15/B2: control-plane bundle fetch; if omitted, use the local cacheDir/source directory (dev)
 [bundles]
 base_url = "https://cp.internal/api/internal/clusters/cl_mvp_1"
-token_file = "/run/secrets/vrt-cell-token"  # 0600, scoped ingest token
+token_file = "/run/secrets/of-cell-token"  # 0600, scoped ingest token
 request_timeout_ms = 10000
 deadline_ms = 30000
 max_attempts = 3
 max_bytes = 33554432                        # 32 MiB (same as the upload limit)
 [desired]
-path = "/var/lib/vrt/pods/pod-0/delivery/envelope.json"
-assignment_file = "/var/lib/vrt/pods/pod-0/delivery/assignment.json"
+path = "/var/lib/of/pods/pod-0/delivery/envelope.json"
+assignment_file = "/var/lib/of/pods/pod-0/delivery/assignment.json"
 pod_id = "pod-0"
 reload_ms = 500
 grace_versions = 1
@@ -50,7 +50,7 @@ keyId = "publish-key-1"
 publicKey = "<base64-ed25519-pub>"
 [render]
 mode = "capnp"
-params_file = "/etc/vrt/render-params.json"
+params_file = "/etc/of/render-params.json"
 ```
 
 Delivery contract: `envelope.json` = the signed `compute.desired`, verbatim;

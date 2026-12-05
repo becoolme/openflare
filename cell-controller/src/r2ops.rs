@@ -7,7 +7,7 @@
 //! from the signed registry row. The cell NEVER takes a physical key or
 //! prefix from the payload: it validates id SHAPES
 //! (`purge::valid_purge_tenant` / `valid_r2_data_id`) and the backend
-//! derives `vrt/{tenant}/{bucket}/…` (segment-encoded) itself. Payloads are
+//! derives `of/{tenant}/{bucket}/…` (segment-encoded) itself. Payloads are
 //! `deny_unknown_fields`, so a forged `prefix`/`physicalKey` is rejected.
 //!
 //! Inline object cap (4 MiB) is a CHANNEL budget (the op body and the ack
@@ -19,17 +19,16 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
 
-use serde::Deserialize;
-use vrt_provider::error::ProviderError;
-use vrt_provider::purge;
-use vrt_provider::r2::{
-    validate_object_key, R2DataBackend, R2GetResult, R2HttpMetadata, R2ObjectMetadata,
-    R2PutOptions,
+use of_provider::error::ProviderError;
+use of_provider::purge;
+use of_provider::r2::{
+    validate_object_key, R2DataBackend, R2GetResult, R2HttpMetadata, R2ObjectMetadata, R2PutOptions,
 };
+use serde::Deserialize;
 
 use crate::execset::{CellOp, CellOpAck};
 
-/// Single-object inline cap (server `vrtLimits.ts` mirrors this).
+/// Single-object inline cap (server `ofLimits.ts` mirrors this).
 pub const R2_OP_MAX_OBJECT_BYTES: usize = 4 * 1024 * 1024;
 /// Batch delete / list page bounds.
 const R2_OP_MAX_DELETE_KEYS: usize = 1000;
@@ -254,7 +253,10 @@ impl R2OpsExecutor {
             Ok(active) => done(op, serde_json::json!({"emptyUploads":!active})),
             Err(e) => failed(
                 op,
-                &format!("Could not check unfinished multipart uploads: {}", e.op_error_text()),
+                &format!(
+                    "Could not check unfinished multipart uploads: {}",
+                    e.op_error_text()
+                ),
             ),
         }
     }
@@ -281,7 +283,7 @@ impl R2OpsExecutor {
         // During a rolling upgrade an old Worker provider still routes every
         // bucket to its cell default. Admit the mount only after all configured
         // sidecars advertise this resolver.
-        let Ok(peers) = std::env::var("VRT_R2_PROVIDER_READY_URLS") else {
+        let Ok(peers) = std::env::var("OF_R2_PROVIDER_READY_URLS") else {
             return failed(op, "R2 proxy provider checks unconfigured");
         };
         let http = reqwest::Client::builder()
@@ -317,8 +319,8 @@ impl R2OpsExecutor {
                     let key = format!("openflare-connection-test-{}", op.id);
                     let bytes = op.id.as_bytes();
                     let options = R2PutOptions {
-                        only_if: Some(vrt_provider::r2::R2Condition {
-                            etag_does_not_match: vec![vrt_provider::r2::R2EtagMatch::Wildcard],
+                        only_if: Some(of_provider::r2::R2Condition {
+                            etag_does_not_match: vec![of_provider::r2::R2EtagMatch::Wildcard],
                             ..Default::default()
                         }),
                         ..Default::default()
@@ -461,8 +463,7 @@ impl R2OpsExecutor {
         if limit == 0 || limit > R2_OP_LIST_MAX_LIMIT {
             return failed(op, "R2_INVALID_OPTIONS");
         }
-        if p
-            .delimiter
+        if p.delimiter
             .as_deref()
             .is_some_and(|d| d.is_empty() || d.len() > 16 || d.bytes().any(|b| b == 0))
         {
@@ -662,7 +663,12 @@ impl R2OpsExecutor {
         }
         match self
             .backend
-            .data_delete(&p.scope.tenant_id, &p.scope.bucket_id, &p.keys, R2_OP_BUDGET)
+            .data_delete(
+                &p.scope.tenant_id,
+                &p.scope.bucket_id,
+                &p.keys,
+                R2_OP_BUDGET,
+            )
             .await
         {
             Ok(()) => done(op, serde_json::json!({ "deleted": p.keys.len() })),
@@ -677,10 +683,10 @@ mod tests {
     use base64::Engine;
 
     const TENANT: &str = "team_abc123";
-    const BUCKET: &str = "vrt-0123456789abcdef";
+    const BUCKET: &str = "of-0123456789abcdef";
 
     fn mem_exec() -> R2OpsExecutor {
-        R2OpsExecutor::new(Arc::new(vrt_provider::r2::MemoryR2Provider::new()))
+        R2OpsExecutor::new(Arc::new(of_provider::r2::MemoryR2Provider::new()))
     }
 
     fn op(kind: &str, payload: serde_json::Value) -> CellOp {
@@ -714,14 +720,22 @@ mod tests {
     fn put_op(key: &str, body: &[u8]) -> CellOp {
         op(
             "R2_PUT",
-            with(serde_json::json!({"key": key, "bodyBase64": b64(body), "contentType": "text/plain",
-                "customMetadata": {"a": "b"}})),
+            with(
+                serde_json::json!({"key": key, "bodyBase64": b64(body), "contentType": "text/plain",
+                "customMetadata": {"a": "b"}}),
+            ),
         )
     }
 
     async fn roundtrip(e: &R2OpsExecutor) {
-        assert_eq!(e.execute(&put_op("dir/a.txt", b"hello")).await.status, "DONE");
-        assert_eq!(e.execute(&put_op("dir/b.txt", b"world")).await.status, "DONE");
+        assert_eq!(
+            e.execute(&put_op("dir/a.txt", b"hello")).await.status,
+            "DONE"
+        );
+        assert_eq!(
+            e.execute(&put_op("dir/b.txt", b"world")).await.status,
+            "DONE"
+        );
         assert_eq!(e.execute(&put_op("top.txt", b"t")).await.status, "DONE");
         let a = e
             .execute(&op("R2_GET", with(serde_json::json!({"key": "dir/a.txt"}))))
@@ -731,7 +745,10 @@ mod tests {
         assert_eq!(r["object"]["httpMetadata"]["contentType"], "text/plain");
         assert_eq!(r["object"]["customMetadata"]["a"], "b");
         let a = e
-            .execute(&op("R2_HEAD", with(serde_json::json!({"key": "dir/a.txt"}))))
+            .execute(&op(
+                "R2_HEAD",
+                with(serde_json::json!({"key": "dir/a.txt"})),
+            ))
             .await;
         assert_eq!(a.result.unwrap()["object"]["size"], 5);
         let a = e
@@ -764,7 +781,10 @@ mod tests {
         assert_eq!(r["truncated"], false, "{r}");
         // bad scope is refused before any backend call.
         let a = e
-            .execute(&op("R2_STATS", with(serde_json::json!({"tenantId": "../x"}))))
+            .execute(&op(
+                "R2_STATS",
+                with(serde_json::json!({"tenantId": "../x"})),
+            ))
             .await;
         assert_eq!(a.status, "FAILED");
         // delete batch (+ idempotent on missing).
@@ -786,7 +806,7 @@ mod tests {
         // The op error is display-oriented free text, but consumers
         // matching the fixed `R2_*` vocabulary rely on the code being
         // a strict prefix; sanitized upstream detail follows it.
-        use vrt_provider::error::UpstreamDetail;
+        use of_provider::error::UpstreamDetail;
         let ack = provider_failed(
             &op("R2_LIST", scope()),
             ProviderError::R2ProviderAuth(UpstreamDetail::response(
@@ -814,12 +834,14 @@ mod tests {
     async fn fs_backend_roundtrip_and_tenant_isolation() {
         let dir = std::env::temp_dir().join(format!("r2ops-fs-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        let provider = vrt_provider::r2::fs::FsR2Provider::new(dir.clone(), 8 * 1024 * 1024).unwrap();
+        let provider =
+            of_provider::r2::fs::FsR2Provider::new(dir.clone(), 8 * 1024 * 1024).unwrap();
         let e = R2OpsExecutor::new(Arc::new(provider));
         roundtrip(&e).await;
         // Another tenant sharing the bucket id sees nothing.
         assert_eq!(e.execute(&put_op("secret", b"s")).await.status, "DONE");
-        let other = serde_json::json!({"tenantId": "team_other", "bucketId": BUCKET, "key": "secret"});
+        let other =
+            serde_json::json!({"tenantId": "team_other", "bucketId": BUCKET, "key": "secret"});
         let a = e.execute(&op("R2_GET", other)).await;
         assert_eq!(a.result.unwrap()["found"], false);
         let _ = std::fs::remove_dir_all(&dir);
@@ -830,11 +852,11 @@ mod tests {
         let e = mem_exec();
         for bad in [
             serde_json::json!({"tenantId":TENANT,"bucketId":BUCKET,"key":"k","extra":1}),
-            serde_json::json!({"tenantId":TENANT,"bucketId":BUCKET,"key":"k","prefix":"vrt/other/"}),
+            serde_json::json!({"tenantId":TENANT,"bucketId":BUCKET,"key":"k","prefix":"of/other/"}),
             serde_json::json!({"tenantId":"../x","bucketId":BUCKET,"key":"k"}),
-            serde_json::json!({"tenantId":TENANT,"bucketId":"vrtkv_abc","key":"k"}),
-            serde_json::json!({"tenantId":TENANT,"bucketId":"vrt-","key":"k"}),
-            serde_json::json!({"tenantId":TENANT,"bucketId":"vrt-a/b","key":"k"}),
+            serde_json::json!({"tenantId":TENANT,"bucketId":"ofkv_abc","key":"k"}),
+            serde_json::json!({"tenantId":TENANT,"bucketId":"of-","key":"k"}),
+            serde_json::json!({"tenantId":TENANT,"bucketId":"of-a/b","key":"k"}),
             serde_json::json!({"bucketId":BUCKET,"key":"k"}),
         ] {
             for kind in ["R2_GET", "R2_HEAD"] {
@@ -843,7 +865,10 @@ mod tests {
             }
         }
         let a = e
-            .execute(&op("R2_LIST", with(serde_json::json!({"physicalPrefix": "x"}))))
+            .execute(&op(
+                "R2_LIST",
+                with(serde_json::json!({"physicalPrefix": "x"})),
+            ))
             .await;
         assert_eq!(a.status, "FAILED");
     }
@@ -879,10 +904,15 @@ mod tests {
         // One bad key in a batch deletes nothing.
         assert_eq!(e.execute(&put_op("keep", b"v")).await.status, "DONE");
         let a = e
-            .execute(&op("R2_DELETE", with(serde_json::json!({"keys": ["keep", ".."]}))))
+            .execute(&op(
+                "R2_DELETE",
+                with(serde_json::json!({"keys": ["keep", ".."]})),
+            ))
             .await;
         assert_eq!(a.status, "FAILED");
-        let a = e.execute(&op("R2_HEAD", with(serde_json::json!({"key": "keep"})))).await;
+        let a = e
+            .execute(&op("R2_HEAD", with(serde_json::json!({"key": "keep"}))))
+            .await;
         assert_eq!(a.result.unwrap()["found"], true);
     }
 
@@ -897,7 +927,9 @@ mod tests {
         // Exactly the cap is accepted and round-trips intact.
         let at_cap = vec![b'y'; R2_OP_MAX_OBJECT_BYTES];
         assert_eq!(e.execute(&put_op("cap", &at_cap)).await.status, "DONE");
-        let a = e.execute(&op("R2_GET", with(serde_json::json!({"key": "cap"})))).await;
+        let a = e
+            .execute(&op("R2_GET", with(serde_json::json!({"key": "cap"}))))
+            .await;
         assert_eq!(a.status, "DONE");
         let a = e
             .execute(&op(
@@ -912,19 +944,33 @@ mod tests {
     async fn get_rejects_object_stored_out_of_band_beyond_cap() {
         // Object written straight through the provider (e.g. a larger
         // binding-runtime put) must make GET fail typed, not truncate.
-        let backend = Arc::new(vrt_provider::r2::MemoryR2Provider::new());
+        let backend = Arc::new(of_provider::r2::MemoryR2Provider::new());
         let big = vec![b'z'; R2_OP_MAX_OBJECT_BYTES + 10];
         backend
-            .data_put(TENANT, BUCKET, "huge", &big, &R2PutOptions::default(), R2_OP_BUDGET)
+            .data_put(
+                TENANT,
+                BUCKET,
+                "huge",
+                &big,
+                &R2PutOptions::default(),
+                R2_OP_BUDGET,
+            )
             .await
             .unwrap();
         let e = R2OpsExecutor::new(backend);
-        let a = e.execute(&op("R2_GET", with(serde_json::json!({"key": "huge"})))).await;
+        let a = e
+            .execute(&op("R2_GET", with(serde_json::json!({"key": "huge"}))))
+            .await;
         assert_eq!(a.status, "FAILED");
         assert_eq!(a.error.as_deref(), Some("R2_OBJECT_TOO_LARGE"));
         // HEAD still works for it (size visible → CLI can report it).
-        let a = e.execute(&op("R2_HEAD", with(serde_json::json!({"key": "huge"})))).await;
-        assert_eq!(a.result.unwrap()["object"]["size"], R2_OP_MAX_OBJECT_BYTES + 10);
+        let a = e
+            .execute(&op("R2_HEAD", with(serde_json::json!({"key": "huge"}))))
+            .await;
+        assert_eq!(
+            a.result.unwrap()["object"]["size"],
+            R2_OP_MAX_OBJECT_BYTES + 10
+        );
     }
 
     #[tokio::test]
@@ -933,7 +979,9 @@ mod tests {
         let mut o = put_op("k", b"v");
         o.expires_at = Some(1);
         assert_eq!(e.execute(&o).await.status, "EXPIRED");
-        let a = e.execute(&op("R2_GET", with(serde_json::json!({"key": "k"})))).await;
+        let a = e
+            .execute(&op("R2_GET", with(serde_json::json!({"key": "k"}))))
+            .await;
         assert_eq!(a.result.unwrap()["found"], false);
     }
 }

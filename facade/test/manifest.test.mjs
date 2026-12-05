@@ -27,8 +27,8 @@ const FACADES = {
 
 // System workers without the binding-backend service binding (T6).
 const STANDALONE = {
-  "vrt-egress": "EgressProxy",
-  "vrt-no-network": "DenyAll",
+  "of-egress": "EgressProxy",
+  "of-no-network": "DenyAll",
   "facade-browser": "BrowserBinding",
 };
 

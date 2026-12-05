@@ -1,6 +1,6 @@
 # D1 read-only follower
 
-`vrt-sql follower` materializes a read-only copy of a D1 database from the
+`of-sql follower` materializes a read-only copy of a D1 database from the
 object-store chain that the writer already publishes. It does not take the
 writer lease, does not write to the object store, and never accepts SQL writes.
 
@@ -13,7 +13,7 @@ and `dump` always stay on the writer; the follower never executes a write.
 The writer already uploads, before acknowledging a commit:
 
 - a checkpoint snapshot (`snap-{lsn}.snap`),
-- one `vrt-seg` segment per commit (page images + `prev_lsn` chain +
+- one `of-seg` segment per commit (page images + `prev_lsn` chain +
   `sha256`),
 - a manifest with the epoch chain (`{epoch, first_lsn}`) and the latest
   snapshot.
@@ -25,7 +25,7 @@ engine.
 ## Configuration
 
 ```toml
-dbRoot = "/var/lib/vrt-sql/replica"
+dbRoot = "/var/lib/of-sql/replica"
 
 [follower]
 databaseId = "01j2m8x4q9z7v3k6w5n1p0r8ta"
@@ -34,7 +34,7 @@ retainGenerations = 2     # default 2; range [1, 16]
 
 # Optional read-only D1 wire. Exactly one of unixDir / listenTcp.
 listenTcp = "0.0.0.0:8091"
-authSecretFile = "/etc/openflare/secrets/vrt-sql-auth"
+authSecretFile = "/etc/openflare/secrets/of-sql-auth"
 bookmarkSecretFile = "/etc/openflare/secrets/bookmark"
 
 [persistence]
@@ -56,8 +56,8 @@ Run it as a separate process next to the writer (or on another host that can
 reach the same bucket):
 
 ```bash
-vrt-sql follower --config /etc/openflare/d1-follower.toml
-# or: VRT_SQL_FOLLOWER_CONFIG=/etc/openflare/d1-follower.toml vrt-sql follower
+of-sql follower --config /etc/openflare/d1-follower.toml
+# or: OF_SQL_FOLLOWER_CONFIG=/etc/openflare/d1-follower.toml of-sql follower
 ```
 
 One process replicates one `databaseId`. Start several processes for several
@@ -68,7 +68,7 @@ databases.
 Before a manual writer promotion, run the read-only preflight:
 
 ```bash
-vrt-sql promote --check --config /etc/openflare/d1-follower.toml
+of-sql promote --check --config /etc/openflare/d1-follower.toml
 ```
 
 It prints `Follower::promotion_readiness()` JSON and exits non-zero unless the
@@ -79,8 +79,8 @@ Promote for real with the same config:
 
 ```bash
 # Stop the old writer first (or accept that it will be fenced).
-vrt-sql promote --config /etc/openflare/d1-follower.toml \
-  --writer-db-root /var/lib/vrt-sql/dbs [--json]
+of-sql promote --config /etc/openflare/d1-follower.toml \
+  --writer-db-root /var/lib/of-sql/dbs [--json]
 ```
 
 Promotion:
@@ -89,8 +89,8 @@ Promotion:
 3. CASes the manifest to `epoch + 1` (this fences the old writer on its next
    commit);
 4. adopts the generation as `{writerDbRoot}/{shard}/{id}/db.sqlite` and writes
-   the `.vrt-lsn` sidecar;
-5. releases the new lease so `vrt-sql serve` can claim it immediately.
+   the `.of-lsn` sidecar;
+5. releases the new lease so `of-sql serve` can claim it immediately.
 
 For the control plane / cell path, the same operation is available as
 `POST /internal/dbs/{id}/promote` on the follower listener when
@@ -99,7 +99,7 @@ auth secret). The cell-controller turns a `PROMOTE` D1 op into that call when
 `[d1sql].promoteEndpoint` is set. Supply the new serving endpoint in the
 `PROMOTE` op payload (`writerAddr`) so the control plane can publish
 `epoch + writerAddr` in the signed binding; without it the provider keeps its
-static `[vrtSql].addr`.
+static `[ofSql].addr`.
 
 After promotion, publish the new `epoch` (and optionally `writerAddr`) in the
 signed D1 binding. The provider then routes writes to the new writer; a stale
@@ -117,21 +117,21 @@ A follower with a listener exposes:
 | Endpoint | Behaviour |
 | --- | --- |
 | `POST /dbs/{id}/query` | Runs the batch on the current immutable generation (read-only connection). |
-| `POST /dbs/{id}/execute` | Always HTTP 409 `VRT_REPLICA_READ_ONLY`. |
-| `POST /dbs/{id}/dump` | Always HTTP 409 `VRT_REPLICA_PRIMARY_ONLY`. |
+| `POST /dbs/{id}/execute` | Always HTTP 409 `OF_REPLICA_READ_ONLY`. |
+| `POST /dbs/{id}/dump` | Always HTTP 409 `OF_REPLICA_PRIMARY_ONLY`. |
 | `GET /internal/replica/status` | Authenticated watermark/status JSON. |
 | `GET /healthz`, `/readyz` | Liveness; readiness requires a non-empty generation. |
 
 The provider opts in per cell:
 
 ```toml
-[vrtSql]
-addr = "http://vrt-sql:8082"
-authSecretFile = "/etc/openflare/secrets/vrt-sql-auth"
+[ofSql]
+addr = "http://of-sql:8082"
+authSecretFile = "/etc/openflare/secrets/of-sql-auth"
 timeoutMs = 30000
 replicas = [
-  "http://vrt-sql-replica-0:8091",
-  "http://vrt-sql-replica-1:8091",
+  "http://of-sql-replica-0:8091",
+  "http://of-sql-replica-1:8091",
 ]
 ```
 
@@ -140,12 +140,12 @@ Routing rules (round-robin over `replicas`):
 1. `execute` and `dump` always go to `addr` (the writer).
 2. `query` goes to a replica only when the session is not `first-primary`.
 3. The replica checks the inbound `x-cf-d1-session-commit-token`:
-   - `first-primary` -> `VRT_REPLICA_PRIMARY_REQUIRED`;
+   - `first-primary` -> `OF_REPLICA_PRIMARY_REQUIRED`;
    - a signed bookmark -> served only if `(appliedEpoch, appliedLsn) >= bookmark`;
-   - otherwise `VRT_REPLICA_STALE`;
+   - otherwise `OF_REPLICA_STALE`;
    - `first-unconstrained`, empty, or absent -> no constraint.
 4. A statement that would write is detected by SQLite's readonly error and
-   answered with `VRT_REPLICA_READ_ONLY`; it is never executed on the replica.
+   answered with `OF_REPLICA_READ_ONLY`; it is never executed on the replica.
 5. The provider retries the read **once on the writer** for any of these 409
    signals, a 429/5xx, or a transport error. A replica SQL error (HTTP 200
    `{success:false}`) is returned as-is and is not retried.
@@ -182,7 +182,7 @@ hold one open while newer generations are published.
 
 ## Reader contract
 
-`Follower::open_readonly` (Rust API, `vrt-sql/src/follower.rs`) opens the
+`Follower::open_readonly` (Rust API, `of-sql/src/follower.rs`) opens the
 generation named in `follower-state.json` with SQLite `immutable=1`:
 
 - the connection always sees one complete commit point;
@@ -255,7 +255,7 @@ cannot damage the primary.
   `dump()` stay on the writer. A write sent through `/query` is rejected by the
   replica and retried on the writer (no double execution: the replica is
   read-only).
-- **Manual failover only.** `vrt-sql promote` performs the lease/epoch CAS and
+- **Manual failover only.** `of-sql promote` performs the lease/epoch CAS and
   local adoption; automatic promotion is still design-only. The follower is not
   a consensus member, and the old writer must be stopped (it is fenced on its
   next commit, not killed).
@@ -274,7 +274,7 @@ cannot damage the primary.
 
 ## Tests
 
-`vrt-sql/tests/follower_tests.rs`:
+`of-sql/tests/follower_tests.rs`:
 
 - bootstrap from the segment chain and from the latest snapshot;
 - incremental tail, pinned-reader isolation, steady-state no-write;
@@ -284,7 +284,7 @@ cannot damage the primary.
 - writer takeover across epochs;
 - empty source, generation pruning, and status lag reporting.
 
-`vrt-sql/tests/replica_tests.rs`:
+`of-sql/tests/replica_tests.rs`:
 
 - authenticated query serving and bookmark watermark;
 - newer commits visible after the next sync;
@@ -292,11 +292,11 @@ cannot damage the primary.
 - writes on `/query` and all of `/execute` / `/dump` are rejected;
 - unknown database, auth-required status endpoint.
 
-`vrt-provider/src/d1.rs` unit tests cover routing: query to a replica, execute
+`of-provider/src/d1.rs` unit tests cover routing: query to a replica, execute
 and `first-primary` to the writer, stale/read-only/transport fallback, and
 no-retry for a replica SQL error. One end-to-end test runs the real writer and
 replica wire handlers over TCP and asserts read-your-writes: the new bookmark is
 served by the writer before the next sync and by the replica after it.
 
-Unit tests in `vrt-sql/src/follower.rs` cover config parsing/validation, URI
+Unit tests in `of-sql/src/follower.rs` cover config parsing/validation, URI
 escaping, and generation naming.

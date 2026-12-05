@@ -7,7 +7,7 @@
   "name": "conf-queues-batch",
   "main": "worker.js",
   "compatibility_date": "2024-09-25",
-  "routes": ["conf-queues-batch.vrt.local/*"],
+  "routes": ["conf-queues-batch.of.local/*"],
   "queues": {
     "producers": [
       { "binding": "Q", "queue": "conf-q-conc" },

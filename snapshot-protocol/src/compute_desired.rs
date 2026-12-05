@@ -63,7 +63,7 @@ pub const MAX_PREVIEWS_PER_WORKER: usize = 4;
 /// CF `limits.steps` bound — wrangler accepts positive ints; we cap
 /// conservatively (engine default is effectively unbounded).
 const MAX_WORKFLOW_STEPS: u32 = 100_000;
-/// 26-char lowercase alphanumeric id shared by queue/databaseId (vrt-sql path rules).
+/// 26-char lowercase alphanumeric id shared by queue/databaseId (of-sql path rules).
 fn valid_queue_id(id: &str) -> bool {
     id.len() == 26
         && id
@@ -149,7 +149,7 @@ pub const MAX_OUTBOUND_CONNECTIONS: u32 = 1000;
 
 /// Platform default CPU budget (ms) — the value a worker that never
 /// declared `limits` carries. One source of truth for the control
-/// plane, `vrt-local` and `vrt-config` (a default that disagreed
+/// plane, `of-local` and `of-config` (a default that disagreed
 /// between them would silently turn into an enforced limit).
 pub const DEFAULT_CPU_MS: u32 = 50;
 /// Platform default isolate memory (MiB); matches Cloudflare's 128 MB
@@ -232,7 +232,7 @@ pub struct TenantDesired {
     pub networks: Vec<NetworkDesired>,
 
     /// Standalone containers: long-running image deployments (not DO
-    /// backed). Run by the cell's standalone runner, never by vrt-host.
+    /// backed). Run by the cell's standalone runner, never by of-host.
     /// Omitted when empty (old cells reject the field — fail closed).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub standalone_containers: Vec<StandaloneContainerDesired>,
@@ -314,8 +314,8 @@ pub struct NetworkDesired {
 /// File name of one network's internal ingress socket
 /// (containers-unified-design §5.3): `net-<20 hex>.sock`.
 ///
-/// vrt-host listens on it (under its ingress dir) and dispatches only to the
-/// tenant's Workers on that network; `vrt-container-gateway` connects to it
+/// of-host listens on it (under its ingress dir) and dispatches only to the
+/// tenant's Workers on that network; `of-container-gateway` connects to it
 /// for container → Worker calls. A hash keeps tenant input out of the path
 /// and the full path under the 108-byte `sun_path` limit.
 pub fn network_ingress_socket_name(tenant_id: &str, network_id: &str) -> String {
@@ -604,7 +604,7 @@ pub struct WorkerDesired {
     pub tail_consumers: Vec<TailConsumerDesired>,
 
     /// Observability (`[observability]`) — Worker Logs gates +
-    /// head sampling applied by the platform `vrt-tail` collector.
+    /// head sampling applied by the platform `of-tail` collector.
     /// Skipped when absent so snapshots without the table stay
     /// byte-identical (old cells reject the field via
     /// `deny_unknown_fields` — fail closed).
@@ -685,7 +685,7 @@ pub struct ObservabilityDesired {
     pub enabled: bool,
     /// Logs sub-gate (`observability.logs.enabled`, default true).
     /// `enabled && logsEnabled == false` => no collection at all —
-    /// the cell emits no `vrt-tail` collector for the worker.
+    /// the cell emits no `of-tail` collector for the worker.
     pub logs_enabled: bool,
     /// Head sampling rate in parts-per-million [0,1_000_000]
     /// (`logs.headSamplingRate`, with the deprecated top-level alias
@@ -759,11 +759,11 @@ pub enum BindingDesired {
     Service(ServiceBinding),
     /// Static assets manifest, content-addressed by digest.
     Assets(AssetsBinding),
-    /// D1-style SQLite database (vrt-sql data plane, T34).
+    /// D1-style SQLite database (of-sql data plane, T34).
     D1(D1Binding),
-    /// Queue producer binding (vrt-sql QueueBackend, T37).
+    /// Queue producer binding (of-sql QueueBackend, T37).
     Queue(QueueBinding),
-    /// K2 durable event-log produce binding (vrt-sql K2Backend) —
+    /// K2 durable event-log produce binding (of-sql K2Backend) —
     /// `env.<name>.send(records)` per the CF K2 public contract.
     K2(K2Binding),
     /// `{"type":"sendEmail"}` — Email Sending binding
@@ -979,10 +979,10 @@ pub struct R2Binding {
 pub struct PgBinding {
     /// Binding name (`env.<name>`), JS identifier.
     pub name: String,
-    /// `vrtpg:<databaseTenantId>` — server-minted tenant reference;
+    /// `ofpg:<databaseTenantId>` — server-minted tenant reference;
     /// ownership is assigned control-plane-side, never by the worker.
     pub database_id: String,
-    /// P1: render-inputs credential key (`vrtpgcred:<id>`). Reference
+    /// P1: render-inputs credential key (`ofpgcred:<id>`). Reference
     /// only — the token travels out-of-band in pg-credentials.json.
     /// Cells predating P1 reject this field via `deny_unknown_fields`
     /// (fail closed); serde default keeps pre-P1 snapshots loadable.
@@ -998,18 +998,18 @@ pub struct PgBinding {
 /// host is the platform-minted `syntheticHost` — an unresolvable name
 /// routed by the egress layer to the internal TCP target provider.
 /// Real credentials never enter the isolate; `credentialRef` keys the
-/// provider-held credential payload (same `vrtpgcred:` channel as PG).
+/// provider-held credential payload (same `ofpgcred:` channel as PG).
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct HyperdriveBinding {
     /// Binding name (`env.<name>`), JS identifier.
     pub name: String,
-    /// Server-minted binding identity (`vrthd:<tenantId>:<name>`).
+    /// Server-minted binding identity (`ofhd:<tenantId>:<name>`).
     pub binding_id: String,
-    /// Synthetic internal hostname (`hd<hex24>.hyperdrive.vrt.internal`)
+    /// Synthetic internal hostname (`hd<hex24>.hyperdrive.of.internal`)
     /// the egress policy routes to the internal TCP provider.
     pub synthetic_host: String,
-    /// Render-inputs credential key (`vrtpgcred:<id>`). Reference only.
+    /// Render-inputs credential key (`ofpgcred:<id>`). Reference only.
     pub credential_ref: String,
     /// Access grant for this binding.
     pub permissions: BindingPermissions,
@@ -1050,7 +1050,7 @@ pub struct ServiceBinding {
     /// Named `WorkerEntrypoint` export of the target worker (wrangler
     /// `services[].entrypoint`). Absent = the default export; absent is
     /// also omitted on the wire, so legacy snapshots keep their bytes.
-    /// JS identifier; `default` and the platform-reserved `Vrt`/`vrt`
+    /// JS identifier; `default` and the platform-reserved `Of`/`of`
     /// prefix are rejected (one canonical form for the default export,
     /// and no tenant binding onto a platform-injected entrypoint).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1091,15 +1091,23 @@ pub fn valid_service_props(props: &Value) -> bool {
 
 /// Prefix of entrypoint names the platform injects into tenant workers
 /// (e.g. the waitUntil probe). A tenant service binding may not name one.
-pub const RESERVED_ENTRYPOINT_PREFIXES: [&str; 2] = ["Vrt", "vrt"];
+/// The prefix is only reserved as a whole word: `OfWaituntilProbe`,
+/// `of_x` and bare `Of` are reserved, while ordinary words that merely
+/// start with the letters (`offer`, `Office`) stay available.
+pub const RESERVED_ENTRYPOINT_PREFIXES: [&str; 2] = ["Of", "of"];
+
+/// Whether `ep` starts with a reserved prefix used as a whole word, i.e.
+/// the prefix is not followed by a lowercase ASCII letter.
+pub fn is_reserved_entrypoint(ep: &str) -> bool {
+    RESERVED_ENTRYPOINT_PREFIXES.iter().any(|p| {
+        ep.strip_prefix(p)
+            .is_some_and(|rest| !rest.starts_with(|c: char| c.is_ascii_lowercase()))
+    })
+}
 
 /// Whether `ep` is an entrypoint a tenant service binding may target.
 pub fn valid_service_entrypoint(ep: &str) -> bool {
-    valid_binding_name(ep)
-        && ep != "default"
-        && !RESERVED_ENTRYPOINT_PREFIXES
-            .iter()
-            .any(|p| ep.starts_with(p))
+    valid_binding_name(ep) && ep != "default" && !is_reserved_entrypoint(ep)
 }
 
 /// `{"type":"d1"}` — server-assigned database identity + writer epoch.
@@ -1110,14 +1118,14 @@ pub fn valid_service_entrypoint(ep: &str) -> bool {
 pub struct D1Binding {
     /// Binding name (`env.<name>`), JS identifier.
     pub name: String,
-    /// Server-side database id (`^[a-z0-9]{26}$`, validated in vrt-sql).
+    /// Server-side database id (`^[a-z0-9]{26}$`, validated in of-sql).
     pub database_id: String,
     /// Current writer epoch (advances on a manual promotion; providers sign
     /// every request with it and the writer rejects stale epochs).
     #[serde(default = "default_d1_epoch")]
     pub epoch: u64,
     /// Optional writer endpoint for this database. When present the provider
-    /// routes the writer attempt here instead of its static `vrtSql.addr`.
+    /// routes the writer attempt here instead of its static `ofSql.addr`.
     /// Published atomically with `epoch` so a promoted writer moves traffic in
     /// one signed revision.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1418,7 +1426,7 @@ pub struct ContainerNamedImageDesired {
 /// workflows Engine is a Durable Object class named `Engine` owned by
 /// an internal per-workflow service worker; `unique_key` is its
 /// server-minted storage identity (same HMAC domain as DO classes,
-/// `vrt-wf:` prefix) — NEVER user input. W7: `script_name` may
+/// `of-wf:` prefix) — NEVER user input. W7: `script_name` may
 /// point at ANOTHER same-tenant worker (`service_worker_id`,
 /// resolved server-side like [`DoBindingDesired::service_worker_id`]);
 /// the engine service, DO storage, loopback and ops facade then live
@@ -1556,7 +1564,7 @@ pub const MAX_RUN_WORKER_FIRST_RULES: usize = 100;
 pub const MAX_RUN_WORKER_FIRST_RULE_LEN: usize = 100;
 
 /// `base_path` canonical-form check — the desired protocol stores the
-/// workers-shared `normalizeBasePath` OUTPUT (vrt-local performs the
+/// workers-shared `normalizeBasePath` OUTPUT (of-local performs the
 /// normalization; anything malformed here is a corrupt snapshot):
 /// exactly `/`, or `/seg/…/seg/` with no empty/dot/dotdot segments,
 /// no `\`, no `?`/`#`, no `%`, no control bytes, ≤1024 bytes. Unicode
@@ -2239,7 +2247,7 @@ impl ComputeDesired {
                 }
             }
             // T21/F4: reject cyclic service graphs (length ≥ 2). The
-            // dispatch happens inside workerd's isolate — vrt cannot
+            // dispatch happens inside workerd's isolate — of cannot
             // inject a depth header or per-hop timeout there — so the
             // only honest bound is structural: a cyclic graph never
             // ships. Self-loops (length 1) are already rejected at
@@ -2764,7 +2772,7 @@ impl WorkerDesired {
                     // oversized name into the egress policy.
                     let h = &hd.synthetic_host;
                     if !(h.len() <= 253
-                        && h.ends_with(".hyperdrive.vrt.internal")
+                        && h.ends_with(".hyperdrive.of.internal")
                         && h.chars().all(|c| {
                             c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-' || c == '.'
                         }))
@@ -2819,7 +2827,7 @@ impl WorkerDesired {
                 }
                 BindingDesired::D1(d1) => {
                     // databaseId is server-minted; the charset bound here
-                    // mirrors vrt-sql::paths::is_valid_db_id (26 lowercase
+                    // mirrors of-sql::paths::is_valid_db_id (26 lowercase
                     // alnum). A malformed id fails the snapshot itself.
                     if d1.database_id.len() != 26
                         || !d1
@@ -4387,14 +4395,14 @@ mod tests {
                 "service-entrypoint-reserved-probe",
                 Box::new(|v| {
                     v["tenants"][0]["workers"][0]["bindings"][5]["entrypoint"] =
-                        json!("VrtWaituntilProbe")
+                        json!("OfWaituntilProbe")
                 }),
                 "DESIRED_INVALID_IDENTIFIER",
             ),
             (
                 "service-entrypoint-reserved-lower",
                 Box::new(|v| {
-                    v["tenants"][0]["workers"][0]["bindings"][5]["entrypoint"] = json!("vrtX")
+                    v["tenants"][0]["workers"][0]["bindings"][5]["entrypoint"] = json!("ofX")
                 }),
                 "DESIRED_INVALID_IDENTIFIER",
             ),
@@ -4931,7 +4939,7 @@ mod tests {
     #[test]
     fn shared_boundary_vectors() {
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../shared/vrt-desired-boundary-vectors.json");
+            .join("../shared/of-desired-boundary-vectors.json");
         let raw = std::fs::read_to_string(&path)
             .unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
         let doc: serde_json::Value = serde_json::from_str(&raw).unwrap();
@@ -5116,7 +5124,17 @@ mod tests {
 
     #[test]
     fn service_entrypoint_rules() {
-        for ok in ["Greeter", "_x", "$y", "Admin2", "VRT"] {
+        for ok in [
+            "Greeter",
+            "_x",
+            "$y",
+            "Admin2",
+            "OF",
+            "offer",
+            "Office",
+            "OfficeHours",
+            "often",
+        ] {
             assert!(valid_service_entrypoint(ok), "{ok}");
         }
         for bad in [
@@ -5125,9 +5143,13 @@ mod tests {
             "1A",
             "a-b",
             "a.b",
-            "VrtWaituntilProbe",
-            "vrtX",
-            "Vrt",
+            "OfWaituntilProbe",
+            "ofX",
+            "Of",
+            "of",
+            "of_x",
+            "Of2",
+            "Of$",
         ] {
             assert!(!valid_service_entrypoint(bad), "{bad}");
         }
@@ -5595,7 +5617,7 @@ mod tests {
     #[test]
     fn containers_validation_accepts_digest_and_rejects_unsafe_shapes() {
         let key64 = "a".repeat(64);
-        let image = format!("registry.example.com/vrt/app@sha256:{}", "c".repeat(64));
+        let image = format!("registry.example.com/of/app@sha256:{}", "c".repeat(64));
 
         // Valid default-policy declaration on a same-worker SQLite class.
         let mut v = valid_payload();
@@ -5613,7 +5635,7 @@ mod tests {
             json!([{"className":"Counter","uniqueKey":"a".repeat(64),"enableSql":true}]);
         bad["tenants"][0]["workers"][0]["containers"] = json!([{
             "className":"Counter","schedulingPolicy":"default",
-            "imageName":"registry.example.com/vrt/app:latest"
+            "imageName":"registry.example.com/of/app:latest"
         }]);
         assert_eq!(
             desired(&bad).unwrap().validate(),
@@ -5623,7 +5645,7 @@ mod tests {
         let mut bad = valid_payload();
         bad["tenants"][0]["workers"][0]["containers"] = json!([{
             "className":"Counter","schedulingPolicy":"default",
-            "imageName":format!("registry.example.com/vrt/app@sha256:{}","c".repeat(64))
+            "imageName":format!("registry.example.com/of/app@sha256:{}","c".repeat(64))
         }]);
         assert_eq!(
             desired(&bad).unwrap().validate(),
@@ -5635,7 +5657,7 @@ mod tests {
             json!([{"className":"Counter","uniqueKey":"a".repeat(64),"enableSql":false}]);
         bad["tenants"][0]["workers"][0]["containers"] = json!([{
             "className":"Counter","schedulingPolicy":"default",
-            "imageName":format!("registry.example.com/vrt/app@sha256:{}","c".repeat(64))
+            "imageName":format!("registry.example.com/of/app@sha256:{}","c".repeat(64))
         }]);
         assert_eq!(
             desired(&bad).unwrap().validate(),
@@ -5645,7 +5667,7 @@ mod tests {
         let mut raw = serde_json::to_value(valid_payload()).unwrap();
         raw["tenants"][0]["workers"][0]["containers"] = json!([{
             "className":"Counter","schedulingPolicy":"default",
-            "imageName":format!("registry.example.com/vrt/app@sha256:{}","c".repeat(64)),
+            "imageName":format!("registry.example.com/of/app@sha256:{}","c".repeat(64)),
             "privileges":{"capabilities":["SYS_ADMIN"]}
         }]);
         assert!(desired(&raw).is_err());
@@ -5655,7 +5677,7 @@ mod tests {
             json!([{"className":"Counter","uniqueKey":"a".repeat(64),"enableSql":true}]);
         valid["tenants"][0]["workers"][0]["containers"] = json!([{
             "className":"Counter","schedulingPolicy":"default",
-            "imageName":format!("registry.example.com/vrt/app@sha256:{}","c".repeat(64)),
+            "imageName":format!("registry.example.com/of/app@sha256:{}","c".repeat(64)),
             "maxInstances":0
         }]);
         assert!(desired(&valid).unwrap().validate().is_ok());
@@ -5677,7 +5699,7 @@ mod tests {
     #[test]
     fn container_credential_refs_validate_and_roundtrip() {
         let key64 = "a".repeat(64);
-        let image = format!("registry.example.com/vrt/app@sha256:{}", "c".repeat(64));
+        let image = format!("registry.example.com/of/app@sha256:{}", "c".repeat(64));
         let mut valid = valid_payload();
         valid["tenants"][0]["workers"][0]["durableObjectClasses"] =
             json!([{"className":"Counter","uniqueKey":key64,"enableSql":true}]);

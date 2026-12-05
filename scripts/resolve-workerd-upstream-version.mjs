@@ -7,7 +7,7 @@
 //
 // `tag` is empty when the sync was cut from a commit that has no release tag yet. The lock still
 // has to name a workerd release (`upstream.version`, `1.YYYYMMDD.N`), because consumers parse it
-// as a version (see `vrt-config/compat/gen_compat_flags.py`), so this resolves the nearest
+// as a version (see `of-config/compat/gen_compat_flags.py`), so this resolves the nearest
 // ancestor release tag of the synced commit:
 //
 //   node scripts/resolve-workerd-upstream-version.mjs --manifest manifest.json

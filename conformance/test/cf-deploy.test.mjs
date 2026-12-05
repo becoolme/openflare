@@ -41,7 +41,7 @@ test("applyProvisioned drops routes, sets workers_dev, injects ids", () => {
   const patched = applyProvisioned(
     {
       name: "conf-x",
-      routes: ["conf-x.vrt.local/*"],
+      routes: ["conf-x.of.local/*"],
       kv_namespaces: [{ binding: "KV", id: "conf-kv" }],
       d1_databases: [{ binding: "DB", database_name: "conf-db", database_id: "placeholder" }],
       vars: { A: "1" },

@@ -1,7 +1,7 @@
 // Conformance case: D1 dump() and raw() variants. env.DB is the real
 // workerd D1Database (wrapped binding cloudflare-internal:d1-api →
-// facade-d1 → provider → vrt-sql), so `dump()` and `raw()` are
-// workerd's own client code and the export is produced by vrt-sql.
+// facade-d1 → provider → of-sql), so `dump()` and `raw()` are
+// workerd's own client code and the export is produced by of-sql.
 const SETUP = [
   "DROP TABLE IF EXISTS t",
   "CREATE TABLE t (id INTEGER PRIMARY KEY, s TEXT, r REAL, b BLOB, n)",

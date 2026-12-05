@@ -7,7 +7,7 @@
 #   CASE_ID           the case that asked for the restart
 #
 # The restart is deliberately narrow: `docker compose restart` keeps the
-# containers and every volume (vrt-data, vrt-sql-objects) intact and
+# containers and every volume (of-data, of-sql-objects) intact and
 # never re-deploys a worker, so the case observes ONLY the effect of a
 # fresh runtime process. The runner probes readiness afterwards; this
 # script does not sleep and does not wait for health.
@@ -38,8 +38,8 @@ for svc in "${LIST[@]}"; do
     || { echo "restart: unknown compose service '$svc'" >&2; exit 2; }
 done
 
-# Ordered on purpose: vrt joins vrt-host's network namespace, so
-# vrt-host must be recreated first and vrt must follow it.
+# Ordered on purpose: of joins of-host's network namespace, so
+# of-host must be recreated first and of must follow it.
 for svc in "${LIST[@]}"; do
   echo "restart: $svc (case ${CASE_ID:-unknown})"
   "${DC[@]}" restart "$svc"

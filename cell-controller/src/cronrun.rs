@@ -9,7 +9,7 @@
 //! Execution is deliberately independent from automatic cron:
 //!
 //! - only the current cron lease holder dispatches, and the trigger
-//!   carries that lease epoch into vrt-host's existing fence;
+//!   carries that lease epoch into of-host's existing fence;
 //! - the host idempotency identity uses a manual schedule slot derived
 //!   from the op id (`manual!sha256(op.id)`), a namespace impossible for
 //!   a configured schedule id. A manual run therefore neither consumes
@@ -80,7 +80,7 @@ fn expired(op: &CellOp) -> CellOpAck {
 }
 
 /// Executor result. `Defer` means nothing was consumed and the op must
-/// stay PENDING — either this cell is not the lease holder or vrt-host
+/// stay PENDING — either this cell is not the lease holder or of-host
 /// typed-proved that no dispatch was attempted.
 #[derive(Debug, PartialEq)]
 pub enum CronRunExecution {
@@ -148,22 +148,22 @@ fn error_code(body: Option<&serde_json::Value>) -> Option<&str> {
         .and_then(|c| c.as_str())
 }
 
-/// These typed rejections happen before vrt-host consumes the dedupe
+/// These typed rejections happen before of-host consumes the dedupe
 /// slot or attempts the facade dispatch. Leaving the op PENDING is
 /// therefore safe and preserves at-most-once while allowing generation
 /// switches, wakeups, pod convergence lag and leader handoff to finish.
 fn provably_undelivered(code: &str) -> bool {
     matches!(
         code,
-        "VRT_CRON_SWITCHING"
-            | "VRT_CRON_WORKER_NOT_READY"
-            | "VRT_CRON_STALE_EPOCH"
-            | "VRT_CRON_EPOCH_JUMP"
-            | "VRT_CRON_UNKNOWN_WORKER"
+        "OF_CRON_SWITCHING"
+            | "OF_CRON_WORKER_NOT_READY"
+            | "OF_CRON_STALE_EPOCH"
+            | "OF_CRON_EPOCH_JUMP"
+            | "OF_CRON_UNKNOWN_WORKER"
     )
 }
 
-/// Lease-gated manual cron executor over vrt-host's real
+/// Lease-gated manual cron executor over of-host's real
 /// `POST /v1/cron/trigger` surface.
 pub struct CronRunExecutor {
     invoker: HttpCronInvoker,
@@ -322,7 +322,7 @@ impl CronRunExecutor {
         // contract examples). A custom expiry still yields a deterministic
         // per-op instant even when it is not exactly the click second.
         // Crash-before-journal redelivery therefore replays the exact host
-        // idempotency key and hits vrt-host dedupe instead of refiring.
+        // idempotency key and hits of-host dedupe instead of refiring.
         let Some(minted) = deadline
             .checked_sub(CRON_RUN_DEFAULT_TTL_SECS)
             .and_then(|secs| DateTime::from_timestamp(secs, 0))
@@ -395,9 +395,9 @@ impl CronRunExecutor {
         let code = error_code(wire.body.as_ref());
         // A facade-produced outcome — especially `exception` — proves
         // the scheduled invocation happened. That is a DONE manual run,
-        // even though vrt-host uses HTTP 502 to keep automatic dispatch
+        // even though of-host uses HTTP 502 to keep automatic dispatch
         // honest about non-ok outcomes.
-        if code == Some("VRT_CRON_DELIVERY_FAILED") {
+        if code == Some("OF_CRON_DELIVERY_FAILED") {
             if let Some(outcome) = wire
                 .body
                 .as_ref()

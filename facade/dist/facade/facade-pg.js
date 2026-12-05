@@ -4,7 +4,7 @@ import { BACKEND_TIMEOUT, PG_BACKEND_TIMEOUT_MS, backendCallWithTimeout } from "
 import { resourceProps, wrapBindingBackend } from "./props.js";
 const PG_PROVIDER_PREFIX = "/internal/bindings/v1/pg/";
 const OPEN_COMPUTE_PREFIX = "x-open-compute-";
-const VRT_PREFIX = "x-vrt-";
+const OF_PREFIX = "x-of-";
 const MAX_BODY_BYTES = 256 * 1024;
 const MAX_SQL_CHARS = 64 * 1024;
 const MAX_PARAMS = 255;

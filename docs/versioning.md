@@ -57,7 +57,7 @@ worker has `versions: [VersionRecord]` plus `activeVersionId`.
 
 | Field | Meaning |
 | --- | --- |
-| `versionId` | `vrt_<sha256-prefix>` derived from the canonical behavior record. Same input, same id. |
+| `versionId` | `of_<sha256-prefix>` derived from the canonical behavior record. Same input, same id. |
 | `artifactDigest` | Content-addressed bundle under `objects/<digest>`. |
 | `configHash` | `cfg_<sha256-prefix>` over the same canonical behavior record. Diagnostic only; identity lives in `versionId`. |
 | `status` | `preview`, `active`, or `archived`. |
@@ -77,7 +77,7 @@ decodes as `archived`, then the active pointer marks its record
 `active`. The normalized form is persisted by the next mutating op.
 
 There is no SQL migration in this feature: standalone version metadata
-is part of the existing `state.json` document, not a vrt-sql table.
+is part of the existing `state.json` document, not a of-sql table.
 The new record fields are additive and optional, so an older build
 (which ignores unknown fields on `VersionRecord`) can still read and
 rewrite the state; it will drop the lifecycle fields, and the next
@@ -118,24 +118,24 @@ like production (see the security boundary below).
 ### Scheme
 
 ```text
-https://<versionId>--<workerName>.<previewDomain>/?__vrt_preview_token=v1.<exp>.<hmac>
+https://<versionId>--<workerName>.<previewDomain>/?__of_preview_token=v1.<exp>.<hmac>
 ```
 
-`<versionId>` is the immutable `vrt_…` id, `<workerName>` is the
+`<versionId>` is the immutable `of_…` id, `<workerName>` is the
 production worker name, and `--` is the same separator the platform uses
 for `<worker>--<team>`. Worker names can never contain `--`
 (`valid_worker_name`) and version ids always carry a `<prefix>_<hex>`
 shape, so the two halves are unambiguous. Version ids therefore contain
 an underscore, which is technically outside the DNS host-character set;
-`vrt-host` accepts `_` in Host normalization for exactly this reason —
+`of-host` accepts `_` in Host normalization for exactly this reason —
 production hostnames are validated without `_`, so this can only ever
 match a preview route.
 
 Examples:
 
 ```text
-vrt_9f2c1e…--edge-api.preview.example.com/?__vrt_preview_token=v1.…  ← deploy --preview
-vrt_71aa03…--edge-api.preview.example.com/?__vrt_preview_token=v1.…  ← now the ACTIVE version
+of_9f2c1e…--edge-api.preview.example.com/?__of_preview_token=v1.…  ← deploy --preview
+of_71aa03…--edge-api.preview.example.com/?__of_preview_token=v1.…  ← now the ACTIVE version
 ```
 
 The hostname alone is not a capability: without a valid token every
@@ -144,7 +144,7 @@ preview request is a 403.
 ### Configuration
 
 Preview routing is **host configuration and off by default**. In
-`examples/standalone-vrt-host.toml` / `root/config/vrt-host.toml`:
+`examples/standalone-of-host.toml` / `root/config/of-host.toml`:
 
 ```toml
 [preview]
@@ -166,14 +166,14 @@ tokenSecretFile = "/data/keys/preview-token.secret"
   serving **off** (a warning is logged). There is no anonymous mode.
 - The host derives every preview hostname itself; the suffix is never
   read from a snapshot, a worker config or a request.
-- `vrt-local` reads the **same file** only to report `previewUrl` in the
+- `of-local` reads the **same file** only to report `previewUrl` in the
   API/CLI. It additionally requires the configured key file to match the
   key derived from `<root>/keys/signing.seed`, so a URL is never
   advertised unless the host can verify it. That value is display-only:
-  routing authority stays with `vrt-host`.
+  routing authority stays with `of-host`.
 - **Upgrade/downgrade**: adding `tokenSecretFile` turns previews from
   open to token-gated (the intended default). `[preview]` uses
-  `deny_unknown_fields` like every host section, so an OLDER `vrt-host`
+  `deny_unknown_fields` like every host section, so an OLDER `of-host`
   refuses a config that carries the new key — remove the line before
   rolling the host back, or it fails startup (fail closed, never open).
 
@@ -182,7 +182,7 @@ tokenSecretFile = "/data/keys/preview-token.secret"
 | Request | Serves | Response markers |
 | --- | --- | --- |
 | production hostname (worker `routes`) | active version | none |
-| `<versionId>--<worker>.<domain>` + valid token, version `preview` | that preview instance | `x-vrt-preview: 1`, `x-vrt-preview-version: <versionId>` |
+| `<versionId>--<worker>.<domain>` + valid token, version `preview` | that preview instance | `x-of-preview: 1`, `x-of-preview-version: <versionId>` |
 | `<versionId>--<worker>.<domain>` + valid token, version `active` | the production instance (same code as production) | same markers |
 | `<versionId>--<worker>.<domain>` with no/expired/wrong token | **403** (`preview_forbidden`) | — |
 | any other `<…>.<domain>`, any preview host when the domain or token secret is not configured, or an archived version | **404** | — |
@@ -199,10 +199,10 @@ are projected as instances (and are therefore routable). Older preview
 versions stay stored and promotable; they are just not served over HTTP
 until re-previewed (`of deploy --preview` again).
 
-`x-vrt-preview` / `x-vrt-preview-version` are also forwarded to the
+`x-of-preview` / `x-of-preview-version` are also forwarded to the
 worker on the request path, so the code can branch its own side effects
 without parsing its Host header. The ingress strips worker-supplied
-`x-vrt-*` response headers and re-adds them itself, so a production
+`x-of-*` response headers and re-adds them itself, so a production
 worker cannot forge preview status.
 
 ### Access control (signed preview tokens)
@@ -218,7 +218,7 @@ MAC input: "openflare.preview-token.v1\n<versionId>\n<workerId>\n<expiresAt>"
 
 - The **key** is derived from the cell signing seed with a distinct
   label (`HMAC-SHA256(seed, "openflare.preview-token.v1")`) and persisted
-  as `<root>/keys/preview-token.secret` (`0600`) so `vrt-host` can verify
+  as `<root>/keys/preview-token.secret` (`0600`) so `of-host` can verify
   without holding the Ed25519 seed. Rotating the signing key invalidates
   every outstanding token — the only revocation mechanism (tokens are
   stateless and cannot be revoked individually).
@@ -233,10 +233,10 @@ MAC input: "openflare.preview-token.v1\n<versionId>\n<workerId>\n<expiresAt>"
   past expiry → `preview_token_expired`, over-long lifetime →
   `preview_token_too_long`. Every failure is a hard 403; production is
   never used as a fallback.
-- **Delivery**: the token rides in the `__vrt_preview_token` query
+- **Delivery**: the token rides in the `__of_preview_token` query
   parameter (so a link is self-contained) or in a host-scoped bootstrap
   cookie. The first authenticated navigation from a query token gets
-  `Set-Cookie: __vrt_preview_token=…; Path=/; HttpOnly; Secure;
+  `Set-Cookie: __of_preview_token=…; Path=/; HttpOnly; Secure;
   SameSite=Lax; Max-Age=<remaining>`, so the page's subresources load
   without re-attaching the parameter. Each preview hostname is its own
   origin, so the cookie never crosses versions or workers. Both the query
@@ -362,7 +362,7 @@ $ of versions prune --dry-run
   "policy": { "enabled": true, "maxAgeDays": 3, "maxCount": 2 },
   "dryRun": true,
   "removed": [
-    { "worker": "edge-api", "versionId": "vrt_9f2c…", "artifactDigest": "ab12…",
+    { "worker": "edge-api", "versionId": "of_9f2c…", "artifactDigest": "ab12…",
       "createdAtUnixMs": 1763…, "reason": "count" }
   ],
   "revision": 41,
@@ -425,8 +425,8 @@ preview.
   per-version data isolation yet: a preview that writes to KV/R2/D1
   writes production data, and only Cloudflare-style "preview
   namespaces" would change that. This is deliberate and *not silent*:
-  every preview response carries `x-vrt-preview-version`, and the
-  request carries `x-vrt-preview: 1`.
+  every preview response carries `x-of-preview-version`, and the
+  request carries `x-of-preview: 1`.
 - **No side effects.** A preview instance never runs crons, never
   consumes queues, and never registers workflows or tail consumers
   (single-consumer and engine relations stay production-scoped).
@@ -442,7 +442,7 @@ preview.
   (`worker_id="<producer>.pv<digest>"`), but it shares the process and
   its resource budget; a preview isolate that exhausts memory/CPU can
   still hurt the tenant. Per-preview processes are out of scope.
-- **Metrics.** Production counters (`vrt_worker_requests_total` etc.)
+- **Metrics.** Production counters (`of_worker_requests_total` etc.)
   keep the production `worker_id` label; preview traffic is attributed
   to the preview instance id and cannot inflate production numbers.
 - **Platform assignment.** `assignment.json` lists production workers;
@@ -462,7 +462,7 @@ real browsers needs, in addition:
    exactly one label — matching the scheme above), terminated at the
    shared entrypoint (Traefik/edge) and forwarded with the original Host.
 3. **Edge routing**: the shared entrypoint must forward preview hosts to
-   `vrt-host` instead of treating them as unknown. The existing
+   `of-host` instead of treating them as unknown. The existing
    constraints on the shared entrypoint (Traefik/ServiceLB, hostPort,
    certificates) apply unchanged.
 4. **Abuse bounds**: preview hostnames become resolvable once DNS exists,
@@ -508,7 +508,7 @@ real browsers needs, in addition:
   anyway" fallback.
 - A malformed/unreadable/world-readable token secret refuses host
   startup; a key file that does not match the control plane's derived
-  key makes `vrt-local` report no URL (the host would 403).
+  key makes `of-local` report no URL (the host would 403).
 - A preview request without a valid token is a 403; it is never served
   from the production instance.
 
@@ -547,15 +547,15 @@ write the active pointer.
 
 ## Tests
 
-- Unit tests in `vrt-local/src/state.rs`: preview lifecycle, single
+- Unit tests in `of-local/src/state.rs`: preview lifecycle, single
   active version, idempotent promote, identity excluding lifecycle
   metadata, legacy state normalization, preview projection (own id/socket,
   no routes/secrets/side effects, newest-first cap) and promote leaving
   the preview instance set.
-- Unit tests in `vrt-host/src/route.rs`: preview host parsing
+- Unit tests in `of-host/src/route.rs`: preview host parsing
   (case/port/`_`), feature-off 404s, version selection, active-version
   preview host, derived routes never overwriting production.
-- Unit tests in `vrt-host/src/config.rs`: `[preview] domain` default-off
+- Unit tests in `of-host/src/config.rs`: `[preview] domain` default-off
   and fail-closed validation, and `tokenSecretFile` resolution (domain
   without a secret is closed; relative/world-readable/malformed secret
   fails startup; a valid pair mints and verifies).
@@ -566,21 +566,21 @@ write the active pointer.
   deterministic/domain-separated, version+worker binding, signed expiry,
   tamper/overlong/malformed rejection, query and cookie extraction, and
   the hardened bootstrap cookie.
-- API tests in `vrt-local/tests/versioning.rs`: same input same id,
+- API tests in `of-local/tests/versioning.rs`: same input same id,
   preview not moving the desired active version, preview-first worker
   absent from desired, promote switching traffic and being idempotent,
   cross-worker rejection, missing artifact rejection, concurrent
   promote invariant, signed `previewUrl` from the host config (closed
   without a token secret), token binding/expiry, `share_version` scoping
   and TTL bounds, DO/workflow preview refusal.
-- Retention tests in `vrt-local/src/retention.rs` (policy bounds,
+- Retention tests in `of-local/src/retention.rs` (policy bounds,
   newest/active protection, count and age boundaries, idempotent
-  mutation) and `vrt-local/tests/retention.rs` (aged preview pruned
+  mutation) and `of-local/tests/retention.rs` (aged preview pruned
   with its artifact, protected active/newest, dry run writes nothing,
   shared content-addressed artifact survives, automatic pass at deploy,
   disabled policy, policy file round-trip/fail-closed, concurrent
   prune+promote invariant, CLI `versions prune` / `versions retention`).
-- Control-plane HTTP tests in `vrt-host/tests/versioning_http.rs`: a
+- Control-plane HTTP tests in `of-host/tests/versioning_http.rs`: a
   real management listener (loopback TCP, bearer auth) drives deploy /
   preview / promote / versions, and the same root is converged through
   `SupervisorHost` + ingress so "traffic did/didn't move" is asserted
@@ -591,15 +591,15 @@ write the active pointer.
   no secret write), unknown/ambiguous/cross-worker promote errors,
   concurrent promotes (one active, highest-revision success must be
   the final pointer), and management/host restarts.
-- End-to-end in `vrt-host/tests/preview_url_e2e.rs` (real mgmt router +
-  `vrt-host` supervisor + ingress, `vrt-stub-workerd`): deploy v1 →
+- End-to-end in `of-host/tests/preview_url_e2e.rs` (real mgmt router +
+  `of-host` supervisor + ingress, `of-stub-workerd`): deploy v1 →
   deploy v2 preview (`previewUrl` in the API response) → preview host
   serves the preview instance while production still serves v1 →
   preview traffic does not touch production counters → unknown/archived
   versions 404 → promote v2 → production serves v2 and the v2 preview
   URL follows → no-domain mode returns `null` and 404s → a missing
   preview artifact leaves production serving.
-- Access-control end-to-end in `vrt-host/tests/preview_access_e2e.rs`:
+- Access-control end-to-end in `of-host/tests/preview_access_e2e.rs`:
   anonymous/expired/tampered/wrong-version/wrong-worker tokens are 403;
   a valid token serves the preview instance and sets the bootstrap cookie
   (cookie-only subresource request succeeds); production needs no token;
@@ -656,14 +656,14 @@ reactivates the target version's own stored tag.
   (`https://<versionId>--<worker>.<previewDomain>/`), host
   `[preview] domain` config (default off), preview instances in the
   signed desired document, `previewUrl` on `/v1/deploy` and
-  `/v1/versions`, `x-vrt-preview`/`x-vrt-preview-version` markers,
+  `/v1/versions`, `x-of-preview`/`x-of-preview-version` markers,
   secret stripping for previews, DO/Workflow preview refusal, and
   `--preview` → `isPreview` passthrough for `cloudflare.config.*`.
 - 2026-11-22: initial versioning MVP (`deploy --preview`, `promote`,
   `versions list`), lifecycle fields on `VersionRecord`, and
   preview-only workers skipped by `to_desired`.
 - 2026-11-22: control-plane HTTP integration coverage for the MVP
-  (`vrt-host/tests/versioning_http.rs`); no behavior change.
+  (`of-host/tests/versioning_http.rs`); no behavior change.
 - 2026-11-22: preview instances carry the `versionMetadata` projection
   (`tag`/`created_at`) of their own version like production; the
   control-plane HTTP suite asserts preview isolation by served instance

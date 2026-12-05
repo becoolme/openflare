@@ -12,6 +12,6 @@
   // and node:path; the workers code path never calls them but the module
   // graph must resolve. nodejs_compat supplies the stubs.
   "compatibility_flags": ["nodejs_compat"],
-  "routes": ["conf-browser-basic.vrt.local/*"],
+  "routes": ["conf-browser-basic.of.local/*"],
   "browser": { "binding": "BROWSER" },
 }

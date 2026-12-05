@@ -7,7 +7,7 @@
 //
 // Binding names are also declared here once: capnp pins them by
 // constant (ROUTER_ASSETS_BINDING / ROUTER_USER_WORKER_BINDING /
-// ROUTER_CFG_BINDING in vrt-config), and a cross-language test
+// ROUTER_CFG_BINDING in of-config), and a cross-language test
 // asserts this file's literals stay identical — a user-declared
 // assets binding name (e.g. `"STATIC"`) must never leak into the
 // router's own env keys.
@@ -18,7 +18,7 @@ export const ASSETS_BINDING = "ASSETS";
 /// Fixed env binding name for the user worker fallback.
 export const USER_WORKER_BINDING = "USER_WORKER";
 /// Fixed env binding name for the router policy JSON.
-export const ROUTER_CFG_BINDING = "VRT_ROUTER_CFG";
+export const ROUTER_CFG_BINDING = "OF_ROUTER_CFG";
 
 // ── route-index input ────────────────────────────────────────────────
 // `fetchRouteIndex` takes no request data — the index is a property of
@@ -74,8 +74,8 @@ export function canFetchInput(
 }
 
 // ── bounded route-failure reasons ────────────────────────────────────
-// Emitted on the 503 `x-vrt-route-error` header; ingress maps these to
-// a bounded `reason` label on vrt_worker_assets_route_requests_total.
+// Emitted on the 503 `x-of-route-error` header; ingress maps these to
+// a bounded `reason` label on of_worker_assets_route_requests_total.
 // Keep this a small closed set — the host whitelist rejects others.
 export const ROUTE_ERROR_REASONS = [
   "route_index_rpc_failed",
@@ -87,4 +87,4 @@ export const ROUTE_ERROR_REASONS = [
 ] as const;
 export type RouteErrorReason = (typeof ROUTE_ERROR_REASONS)[number];
 
-export const ROUTE_ERROR_HEADER = "x-vrt-route-error";
+export const ROUTE_ERROR_HEADER = "x-of-route-error";

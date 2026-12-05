@@ -2,7 +2,7 @@
 target/
 **/node_modules/
 **/.git/
-deploy/standalone/vrt-data/
+deploy/standalone/of-data/
 *.log
 **/*.sock
 .DS_Store

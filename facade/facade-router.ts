@@ -1,6 +1,6 @@
 // facade-router system worker — Miniflare-compatible assets-first
 // routing. Sits in front of the user worker for tenants whose
-// wrangler/vrt.toml opts into `assets_first`: route-index hit → the
+// wrangler/of.toml opts into `assets_first`: route-index hit → the
 // facade-assets binding; miss → the user worker. Pure routing logic
 // lives in `router-core.ts`; the wire contract with facade-assets in
 // `router-wire.ts` (T31f/F0 — both sides import the same types so the
@@ -32,7 +32,7 @@ import {
   ROUTE_ERROR_HEADER,
 } from "./router-wire.js";
 
-const ASSET_ROUTE_HEADER = "x-vrt-asset-route";
+const ASSET_ROUTE_HEADER = "x-of-asset-route";
 
 /// F0.4: every silent branch emits a structured diagnostic — the
 /// fallback must be observable (AGENTS.md: fallbacks must be observable, never silently
@@ -67,7 +67,7 @@ interface RouterEnv {
     fetchRouteIndex(input: unknown): Promise<unknown>;
     canFetchAsset(input: unknown): Promise<boolean>;
   };
-  VRT_ROUTER_CFG: string;
+  OF_ROUTER_CFG: string;
 }
 
 function stripMarker(response: Response): Response {
@@ -102,7 +102,7 @@ const ROUTE_UNREACHABLE = (reason: RouteErrorReason): Response => {
     "content-type": "application/json",
     [ASSET_ROUTE_HEADER]: "assets",
     // Bounded enum the host maps onto the `reason` label of
-    // vrt_worker_assets_route_requests_total — scrubbed before the
+    // of_worker_assets_route_requests_total — scrubbed before the
     // response ever leaves the pod.
     [ROUTE_ERROR_HEADER]: reason,
   });
@@ -115,7 +115,7 @@ const ROUTE_UNREACHABLE = (reason: RouteErrorReason): Response => {
 export class AssetsRouter extends WorkerEntrypoint<RouterEnv> {
   async fetch(request: Request): Promise<Response> {
     const env = this.env;
-    const cfg = compileCfg(env.VRT_ROUTER_CFG ?? "");
+    const cfg = compileCfg(env.OF_ROUTER_CFG ?? "");
     if (cfg === undefined) {
       // Invalid platform cfg — same fail-closed 503, but still a
       // logged signal (no digest bound yet: log the raw-text length,
@@ -124,7 +124,7 @@ export class AssetsRouter extends WorkerEntrypoint<RouterEnv> {
         "route_index_invalid",
         "",
         new Error(
-          `VRT_ROUTER_CFG failed compile (len=${env.VRT_ROUTER_CFG?.length ?? 0})`,
+          `OF_ROUTER_CFG failed compile (len=${env.OF_ROUTER_CFG?.length ?? 0})`,
         ),
       );
       return ROUTE_UNREACHABLE("route_index_invalid");

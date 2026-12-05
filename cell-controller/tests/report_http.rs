@@ -1,6 +1,6 @@
 //! Real HTTP e2e for the periodic cell report: a fake pod serves
 //! `/metrics` + `/v1/introspect/instances`, a fake control plane captures
-//! `/vrt/metrics`, and the reporter runs its production `HttpReportIo` against
+//! `/of/metrics`, and the reporter runs its production `HttpReportIo` against
 //! both. No traits are mocked here.
 
 use axum::extract::Json;
@@ -21,12 +21,12 @@ async fn metrics(axum::extract::State(s): axum::extract::State<Arc<PodState>>) -
     let c = s.counter.fetch_add(5, Ordering::SeqCst);
     format!(
         "process_start_time_seconds 1000\n\
-         vrt_worker_requests_total{{worker_id=\"team:w\",status_class=\"2xx\"}} {c}\n\
-         vrt_worker_request_duration_seconds_bucket{{worker_id=\"team:w\",le=\"0.005\"}} {c}\n\
-         vrt_worker_request_duration_seconds_sum{{worker_id=\"team:w\"}} 0.1\n\
-         vrt_worker_request_duration_seconds_count{{worker_id=\"team:w\"}} {c}\n\
-         vrt_tenant_cpu_seconds_total{{tenant_id=\"team\"}} {c}\n\
-         vrt_host_launches_total{{outcome=\"ready\",reason=\"none\"}} 1\n"
+         of_worker_requests_total{{worker_id=\"team:w\",status_class=\"2xx\"}} {c}\n\
+         of_worker_request_duration_seconds_bucket{{worker_id=\"team:w\",le=\"0.005\"}} {c}\n\
+         of_worker_request_duration_seconds_sum{{worker_id=\"team:w\"}} 0.1\n\
+         of_worker_request_duration_seconds_count{{worker_id=\"team:w\"}} {c}\n\
+         of_tenant_cpu_seconds_total{{tenant_id=\"team\"}} {c}\n\
+         of_host_launches_total{{outcome=\"ready\",reason=\"none\"}} 1\n"
     )
 }
 
@@ -111,7 +111,7 @@ async fn reporter_pushes_real_http_metrics_and_instances() {
     let pushes = Arc::new(Mutex::new(Vec::new()));
     let plane = serve(
         Router::new()
-            .route("/api/internal/clusters/{cell}/vrt/metrics", post(capture))
+            .route("/api/internal/clusters/{cell}/of/metrics", post(capture))
             .with_state(pushes.clone()),
     )
     .await;

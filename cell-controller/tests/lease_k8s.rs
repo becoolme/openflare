@@ -74,13 +74,13 @@ fn mock_api(steps: Vec<Step>) -> (String, Arc<Mutex<Vec<String>>>, std::thread::
 }
 
 fn store(base: &str) -> KubernetesLeaseStore {
-    let dir = std::env::temp_dir().join(format!("vrt-k8s-lease-test-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("of-k8s-lease-test-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let token = dir.join(format!("token-{}", rand_suffix()));
     std::fs::write(&token, "test-token").unwrap();
     KubernetesLeaseStore::new(&K8sLeaseConfig {
         api_url: base.into(),
-        namespace: "vrt".into(),
+        namespace: "of".into(),
         lease_name: "cron".into(),
         token_path: token.to_string_lossy().into(),
         ca_path: String::new(),
@@ -111,11 +111,11 @@ fn at(secs: i64) -> DateTime<Utc> {
 
 fn lease_json(rv: &str, holder: &str, renew: &str, secs: i64, transitions: u64) -> String {
     format!(
-        r#"{{"apiVersion":"coordination.k8s.io/v1","kind":"Lease","metadata":{{"name":"cron","namespace":"vrt","resourceVersion":"{rv}"}},"spec":{{"holderIdentity":"{holder}","leaseDurationSeconds":{secs},"renewTime":"{renew}","leaseTransitions":{transitions}}}}}"#
+        r#"{{"apiVersion":"coordination.k8s.io/v1","kind":"Lease","metadata":{{"name":"cron","namespace":"of","resourceVersion":"{rv}"}},"spec":{{"holderIdentity":"{holder}","leaseDurationSeconds":{secs},"renewTime":"{renew}","leaseTransitions":{transitions}}}}}"#
     )
 }
 
-const PATH: &str = "/apis/coordination.k8s.io/v1/namespaces/vrt/leases/cron";
+const PATH: &str = "/apis/coordination.k8s.io/v1/namespaces/of/leases/cron";
 
 #[tokio::test]
 async fn acquire_creates_on_404_then_renews() {
@@ -123,7 +123,7 @@ async fn acquire_creates_on_404_then_renews() {
         ("GET", PATH, 404, "{}".into()),
         (
             "POST",
-            "/apis/coordination.k8s.io/v1/namespaces/vrt/leases",
+            "/apis/coordination.k8s.io/v1/namespaces/of/leases",
             201,
             "{}".into(),
         ),
@@ -245,13 +245,13 @@ async fn api_5xx_is_unavailable_fail_closed() {
 #[tokio::test]
 async fn unreachable_api_is_unavailable() {
     // Nothing listens on the port → connect error → Unavailable.
-    let dir = std::env::temp_dir().join("vrt-k8s-lease-dead");
+    let dir = std::env::temp_dir().join("of-k8s-lease-dead");
     std::fs::create_dir_all(&dir).unwrap();
     let token = dir.join("token");
     std::fs::write(&token, "t").unwrap();
     let s = KubernetesLeaseStore::new(&K8sLeaseConfig {
         api_url: "http://127.0.0.1:1".into(), // port 1 — refused
-        namespace: "vrt".into(),
+        namespace: "of".into(),
         lease_name: "cron".into(),
         token_path: token.to_string_lossy().into(),
         ca_path: String::new(),
@@ -276,13 +276,13 @@ async fn api_timeout_is_unavailable_fail_closed() {
             std::thread::sleep(std::time::Duration::from_secs(10));
         }
     });
-    let dir = std::env::temp_dir().join("vrt-k8s-lease-hang");
+    let dir = std::env::temp_dir().join("of-k8s-lease-hang");
     std::fs::create_dir_all(&dir).unwrap();
     let token = dir.join("token");
     std::fs::write(&token, "t").unwrap();
     let s = KubernetesLeaseStore::new(&K8sLeaseConfig {
         api_url: format!("http://127.0.0.1:{port}"),
-        namespace: "vrt".into(),
+        namespace: "of".into(),
         lease_name: "cron".into(),
         token_path: token.to_string_lossy().into(),
         ca_path: String::new(),
@@ -303,7 +303,7 @@ async fn held_is_false_for_stale_or_foreign_claim() {
         ("GET", PATH, 404, "{}".into()),
         (
             "POST",
-            "/apis/coordination.k8s.io/v1/namespaces/vrt/leases",
+            "/apis/coordination.k8s.io/v1/namespaces/of/leases",
             201,
             "{}".into(),
         ),
@@ -335,14 +335,14 @@ async fn two_contenders_exactly_one_leads() {
         ("GET", PATH, 404, "{}".into()),
         (
             "POST",
-            "/apis/coordination.k8s.io/v1/namespaces/vrt/leases",
+            "/apis/coordination.k8s.io/v1/namespaces/of/leases",
             201,
             "{}".into(),
         ),
         ("GET", PATH, 404, "{}".into()),
         (
             "POST",
-            "/apis/coordination.k8s.io/v1/namespaces/vrt/leases",
+            "/apis/coordination.k8s.io/v1/namespaces/of/leases",
             409,
             "{}".into(),
         ),

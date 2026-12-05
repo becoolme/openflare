@@ -5,7 +5,7 @@
   "name": "conf-do-storage",
   "main": "worker.js",
   "compatibility_date": "2024-09-25",
-  "routes": ["conf-do-storage.vrt.local/*"],
+  "routes": ["conf-do-storage.of.local/*"],
   "durable_objects": {
     "bindings": [{ "name": "COUNTER", "class_name": "Counter" }],
   },

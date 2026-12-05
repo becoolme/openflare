@@ -164,7 +164,7 @@ test("validateCase: restart steps carry services + a required readiness probe", 
     {
       name: "restart",
       restart: {
-        services: ["vrt-host", "vrt"],
+        services: ["of-host", "of"],
         waitReady: { request: { path: "/state" }, expect: { status: 200 }, timeoutMs: 30000 },
       },
     },
@@ -172,7 +172,7 @@ test("validateCase: restart steps carry services + a required readiness probe", 
   assert.deepEqual(validateCase(ok, "x-case").errors, []);
 
   const noProbe = goodCase();
-  noProbe.steps = [{ name: "restart", restart: { services: ["vrt-host"] } }];
+  noProbe.steps = [{ name: "restart", restart: { services: ["of-host"] } }];
   assert.match(validateCase(noProbe, "x-case").errors.join("\n"), /waitReady/);
 
   const noServices = goodCase();
@@ -183,7 +183,7 @@ test("validateCase: restart steps carry services + a required readiness probe", 
 
   const badService = goodCase();
   badService.steps = [
-    { name: "restart", restart: { services: ["vrt host"], waitReady: { request: { path: "/" } } } },
+    { name: "restart", restart: { services: ["of host"], waitReady: { request: { path: "/" } } } },
   ];
   assert.match(validateCase(badService, "x-case").errors.join("\n"), /services\[0\]/);
 
@@ -193,7 +193,7 @@ test("validateCase: restart steps carry services + a required readiness probe", 
       name: "restart",
       request: { path: "/" },
       expect: { status: 200 },
-      restart: { services: ["vrt-host"], waitReady: { request: { path: "/" } } },
+      restart: { services: ["of-host"], waitReady: { request: { path: "/" } } },
     },
   ];
   assert.match(validateCase(mixed, "x-case").errors.join("\n"), /not allowed on a restart step/);
@@ -209,6 +209,6 @@ test("the shipped restart case declares its restart service and readiness probe"
   assert.ok(c && c.ok, "do-alarm-restart must load");
   const restart = c.case.steps.filter((s) => s.restart);
   assert.equal(restart.length, 1);
-  assert.deepEqual(restart[0].restart.services, ["vrt-host", "vrt"]);
+  assert.deepEqual(restart[0].restart.services, ["of-host", "of"]);
   assert.equal(restart[0].restart.waitReady.request.path, "/state");
 });

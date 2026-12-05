@@ -1,6 +1,6 @@
 # syntax=docker/dockerfile:1
 # Unified multi-target build for the four release cell images
-# (cell-controller, vrt-host, vrt-provider, vrt-sql). One cargo dependency
+# (cell-controller, of-host, of-provider, of-sql). One cargo dependency
 # compilation feeds all four binaries:
 #
 #   - cargo-chef splits the build into a dependency layer keyed only by the
@@ -62,13 +62,13 @@ RUN cargo chef cook --release --locked --recipe-path recipe.json
 COPY . .
 RUN set -eux; \
     cargo build --release --locked \
-      -p cell-controller -p vrt-host -p vrt-provider -p vrt-sql; \
+      -p cell-controller -p of-host -p of-provider -p of-sql; \
     install -D -m 0755 target/release/cell-controller /out/cell-controller; \
-    install -D -m 0755 target/release/vrt-host /out/vrt-host; \
-    install -D -m 0755 target/release/vrt-provider /out/vrt-provider; \
-    install -D -m 0755 target/release/vrt-sql /out/vrt-sql
+    install -D -m 0755 target/release/of-host /out/of-host; \
+    install -D -m 0755 target/release/of-provider /out/of-provider; \
+    install -D -m 0755 target/release/of-sql /out/of-sql
 
-# ---- workerd acquisition for vrt-host (unchanged semantics from the
+# ---- workerd acquisition for of-host (unchanged semantics from the
 # ---- per-image Dockerfile: file or image source, arch-verified) ----
 FROM ${DEBIAN_IMAGE} AS workerd-file
 ARG WORKERD_SHA256
@@ -83,10 +83,10 @@ RUN set -eux; \
       amd64:3e00|arm64:b700) ;; \
       *) echo "FATAL: workerd ELF machine ${machine} does not match TARGETARCH=${TARGETARCH:-unset}"; exit 1 ;; \
     esac; \
-    install -D -m 0755 /workerd /opt/vrt/workerd
+    install -D -m 0755 /workerd /opt/of/workerd
 
 FROM ${DEBIAN_IMAGE} AS workerd-none
-RUN install -d /opt/vrt
+RUN install -d /opt/of
 
 FROM ${WORKERD_IMAGE} AS workerd-image
 ARG TARGETARCH
@@ -97,59 +97,59 @@ RUN set -eux; \
       amd64:3e00|arm64:b700) ;; \
       *) echo "FATAL: workerd ELF machine does not match TARGETARCH"; exit 1 ;; \
     esac; \
-    install -D -m 0755 /usr/local/bin/workerd /opt/vrt/workerd
+    install -D -m 0755 /usr/local/bin/workerd /opt/of/workerd
 
 # ---- shared runtime base: user + dirs, replicated per target because the
 # final images must each be self-contained ----
 FROM ${DEBIAN_IMAGE} AS runtime-base
-ARG VRT_UID=10001
-ARG VRT_GID=10001
+ARG OF_UID=10001
+ARG OF_GID=10001
 RUN set -eux; \
     apt-get update; \
     apt-get install -y --no-install-recommends ca-certificates; \
     rm -rf /var/lib/apt/lists/*; \
-    groupadd --system --gid "${VRT_GID}" vrt; \
-    useradd --system --uid "${VRT_UID}" --gid vrt --home-dir /data vrt; \
-    install -d -o vrt -g vrt -m 0700 /data /tmp
+    groupadd --system --gid "${OF_GID}" of; \
+    useradd --system --uid "${OF_UID}" --gid of --home-dir /data of; \
+    install -d -o of -g of -m 0700 /data /tmp
 
 FROM runtime-base AS cell-controller
 COPY --from=builder /out/cell-controller /usr/local/bin/cell-controller
-USER vrt
+USER of
 WORKDIR /data
 VOLUME ["/data"]
-CMD ["/usr/local/bin/cell-controller", "/etc/vrt/cell-controller.toml"]
+CMD ["/usr/local/bin/cell-controller", "/etc/of/cell-controller.toml"]
 
-FROM runtime-base AS vrt-provider
-COPY --from=builder /out/vrt-provider /usr/local/bin/vrt-provider
-USER vrt
+FROM runtime-base AS of-provider
+COPY --from=builder /out/of-provider /usr/local/bin/of-provider
+USER of
 WORKDIR /data
 VOLUME ["/data"]
-CMD ["/usr/local/bin/vrt-provider", "/etc/vrt/vrt-provider.toml"]
+CMD ["/usr/local/bin/of-provider", "/etc/of/of-provider.toml"]
 
-FROM runtime-base AS vrt-sql
-COPY --from=builder /out/vrt-sql /usr/local/bin/vrt-sql
-USER vrt
+FROM runtime-base AS of-sql
+COPY --from=builder /out/of-sql /usr/local/bin/of-sql
+USER of
 WORKDIR /data
 VOLUME ["/data"]
-CMD ["/usr/local/bin/vrt-sql", "/etc/vrt/vrt-sql.toml"]
+CMD ["/usr/local/bin/of-sql", "/etc/of/of-sql.toml"]
 
 FROM workerd-${WORKERD_SOURCE} AS workerd-pick
 
-FROM runtime-base AS vrt-host
+FROM runtime-base AS of-host
 RUN test -s /etc/ssl/certs/ca-certificates.crt
-COPY --from=builder /out/vrt-host /usr/local/bin/vrt-host
-COPY --from=workerd-pick /opt/vrt/ /opt/vrt/
-RUN test ! -e /opt/vrt/workerd || test -x /opt/vrt/workerd
-COPY --chown=0:0 facade/manifest.json /opt/vrt/facade/manifest.json
-COPY --chown=0:0 facade/dist /opt/vrt/facade/dist
-COPY --chown=0:0 facade/kitesurf-public /opt/vrt/facade/kitesurf-public
+COPY --from=builder /out/of-host /usr/local/bin/of-host
+COPY --from=workerd-pick /opt/of/ /opt/of/
+RUN test ! -e /opt/of/workerd || test -x /opt/of/workerd
+COPY --chown=0:0 facade/manifest.json /opt/of/facade/manifest.json
+COPY --chown=0:0 facade/dist /opt/of/facade/dist
+COPY --chown=0:0 facade/kitesurf-public /opt/of/facade/kitesurf-public
 RUN set -eux; \
-    test -s /opt/vrt/facade/manifest.json; \
-    test -d /opt/vrt/facade/dist; \
-    test -d /opt/vrt/facade/kitesurf-public; \
-    chown -R 0:0 /opt/vrt/facade; \
-    chmod -R u=rwX,go=rX,a-w /opt/vrt/facade
-USER vrt
+    test -s /opt/of/facade/manifest.json; \
+    test -d /opt/of/facade/dist; \
+    test -d /opt/of/facade/kitesurf-public; \
+    chown -R 0:0 /opt/of/facade; \
+    chmod -R u=rwX,go=rX,a-w /opt/of/facade
+USER of
 WORKDIR /data
 VOLUME ["/data"]
-CMD ["/usr/local/bin/vrt-host"]
+CMD ["/usr/local/bin/of-host"]

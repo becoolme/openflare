@@ -9,7 +9,7 @@ test('control-plane CLI contract e2e is wired into local and CI gates', () => {
   const pkg = JSON.parse(readFileSync('package.json', 'utf8'))
   assert.equal(
     pkg.scripts['test:cli-plane'],
-    'cargo build --locked -p vrt-local --bin of && node scripts/test/control-plane-cli-e2e.mjs'
+    'cargo build --locked -p of-local --bin of && node scripts/test/control-plane-cli-e2e.mjs'
   )
   assert.match(pkg.scripts.test, /npm run test:cli-plane/)
 
@@ -49,7 +49,7 @@ test('control-plane CLI runtime e2e is discoverable but opt-in', () => {
   const pkg = JSON.parse(readFileSync('package.json', 'utf8'))
   assert.equal(
     pkg.scripts['test:cli-runtime'],
-    'cargo build --locked -p vrt-local --bin of && node scripts/test/control-plane-runtime-e2e.mjs'
+    'cargo build --locked -p of-local --bin of && node scripts/test/control-plane-runtime-e2e.mjs'
   )
   assert.doesNotMatch(pkg.scripts.test, /test:cli-runtime/, 'runtime e2e needs an external all-in-one plane')
 

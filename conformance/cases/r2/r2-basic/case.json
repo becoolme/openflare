@@ -6,7 +6,7 @@
   "requiresWorkerd": true,
   "evidence": [
     "https://developers.cloudflare.com/r2/api/workers/workers-api-reference/ (R2Bucket head/get/put/delete/list; miss -> null; put precondition failure -> null; onlyIf as R2Conditional or Headers; range; list shape)",
-    "vrt-provider/tests/r2_memory.rs (wildcard/strong etag precondition semantics, 32-char md5 etag + quoted httpEtag)"
+    "of-provider/tests/r2_memory.rs (wildcard/strong etag precondition semantics, 32-char md5 etag + quoted httpEtag)"
   ],
   "steps": [
     {

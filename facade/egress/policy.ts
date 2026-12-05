@@ -1,8 +1,8 @@
-// Egress policy shape + decision engine for the vrt-egress worker (T6).
+// Egress policy shape + decision engine for the of-egress worker (T6).
 //
 // The policy document is a typed JSON structure injected by the platform
-// (vrt-config renders it into the `VRT_EGRESS_POLICY` text binding; the
-// shape is mirrored by `vrt_config::egress::EgressPolicy`). Anything
+// (of-config renders it into the `OF_EGRESS_POLICY` text binding; the
+// shape is mirrored by `of_config::egress::EgressPolicy`). Anything
 // missing, malformed, or carrying unexpected fields fails closed — the
 // result is a deny-all policy, never a permit.
 //
@@ -53,7 +53,7 @@ export interface EgressPolicy {
    * `{host,port}` match is relayed through the INTERNAL_NET service
    * binding (loopback-only network) to `upstream{Host,Port}` — the
    * provider-side proxy. The first host label is the platform-minted
-   * binding id; the egress worker injects it as a `VRT-PG1 <id>`
+   * binding id; the egress worker injects it as a `OF-PG1 <id>`
    * preamble so tenants can neither select another binding's identity
    * nor reach the proxy with an unvouched id.
    */
@@ -201,7 +201,7 @@ const MAX_DENY_NAMES = 64;
 const MIN_TIMEOUT_MS = 1_000;
 const MAX_TIMEOUT_MS = 120_000;
 const MAX_HOST_LEN = 253;
-// MIG-14 bounds — byte-mirrors of the vrt-config egress constants.
+// MIG-14 bounds — byte-mirrors of the of-config egress constants.
 export const TCP_NEVER_PORTS: ReadonlySet<number> = new Set([25, 465, 587]);
 const MAX_TCP_ALLOWED_PORTS = MAX_ALLOWED_PORTS;
 const MAX_INTERNAL_TCP_ALLOW = MAX_ALLOW_ENTRIES;
@@ -301,7 +301,7 @@ function parseAllow(raw: unknown): EgressPolicy["allow"] | null {
  *  the never-internal literal subset replaces the full deny tables. */
 /** MIG-15: internal TCP target routes — platform-injected entries.
  * `kind` selects the preamble protocol (`pg-v1` — identity line
- * `VRT-PG1 <id>`); unknown kinds fail closed. `upstreamHost` is
+ * `OF-PG1 <id>`); unknown kinds fail closed. `upstreamHost` is
  * restricted to a loopback literal: the internal
  * network is loopback-only and any other value would be an operator
  * mistake (fail closed at parse, never silently routed). */

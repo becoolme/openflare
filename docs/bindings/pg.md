@@ -1,4 +1,4 @@
-# PG (vrt-native Postgres)
+# PG (of-native Postgres)
 
 Typed Postgres access over the tenant HTTP gateway. The worker holds only a
 binding object; the tenant token and endpoint live provider-side in the PG
@@ -33,7 +33,7 @@ state.
 
 ## Runtime surface
 
-`env.DB` exposes the vrt-native typed query surface through `facade-pg` and
+`env.DB` exposes the of-native typed query surface through `facade-pg` and
 the provider's internal binding route:
 
 - `query` / `execute` for one parameterized statement;
@@ -58,7 +58,7 @@ by the worker. Hyperdrive is the separate wire-protocol backend path.
 
 In standalone mode `[[pg]].id` is the logical tenant id. The provider reads
 the matching entry from `secrets/pg-credentials.json` under
-`vrtpgcred:<id>`; desired state carries only the reference. A missing or
+`ofpgcred:<id>`; desired state carries only the reference. A missing or
 malformed credential fails closed.
 
 ## Control-plane deploy and resource management
@@ -66,7 +66,7 @@ malformed credential fails closed.
 Control-plane deploy supports `[[pg]]` / `[bindings.pg]`. In that mode the
 wrangler `id` (or the `[bindings.pg]` value) is resolved as a plane PG tenant
 resource **name or server-minted id** in the deploy team and cell. The version
-carries only `vrtpg:<server-id>` plus permissions; token material never enters
+carries only `ofpg:<server-id>` plus permissions; token material never enters
 the version or desired state.
 
 Manage resources with:
@@ -108,7 +108,7 @@ the credential payload's `readOnly` bit.
 
 ## Known differences from Cloudflare
 
-- This is not Cloudflare Hyperdrive. It is the vrt-native typed HTTP SQL
+- This is not Cloudflare Hyperdrive. It is the of-native typed HTTP SQL
   binding; use Hyperdrive for `postgres://` driver compatibility.
 - No MySQL, no wire-protocol `connect()`, no transaction pinning beyond the
   provider batch semantics.
@@ -120,7 +120,7 @@ the credential payload's `readOnly` bit.
 ## Unsupported keys and error shape
 
 `pg[]` accepts `binding`, `id`, `endpoint`, `tenant_slug` and `read_only` —
-anything else fails closed with `VRT_CONFIG_UNSUPPORTED_FIELD`. Missing or
+anything else fails closed with `OF_CONFIG_UNSUPPORTED_FIELD`. Missing or
 malformed `binding`/`id` fails normalization. Because credentials are never
 read from TOML, there is no `token` or password key: adding one is an
 unsupported-field error rather than a secret accepted into the bundle.
@@ -133,7 +133,7 @@ without leaking the token.
 ## Examples and tests
 
 - `facade/test/pg.test.mjs` — facade transport contract.
-- `vrt-provider/src/pg.rs` — provider-side credential parsing, request caps
+- `of-provider/src/pg.rs` — provider-side credential parsing, request caps
   and read-only batch enforcement.
 - `scripts/test/control-plane-cli-e2e.mjs` — control-plane CLI lifecycle and
   deploy translation contract.

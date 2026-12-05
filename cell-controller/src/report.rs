@@ -13,7 +13,7 @@
 //!   report are capped; bad input never panics.
 //!
 //! The wire shape is mirrored by `plane/src/routes.ts` and
-//! `apps/console/app/pages/kit/api.vue`; see `fixtures/vrt-wire/cell-report.json`.
+//! `apps/console/app/pages/kit/api.vue`; see `fixtures/of-wire/cell-report.json`.
 
 use crate::alarm_index::{AlarmClass, AlarmIndex, AlarmObservation, AlarmSnapshot};
 use crate::assign::PodAssignment;
@@ -63,7 +63,7 @@ pub struct Sample {
     pub value: f64,
 }
 
-/// Parse the Prometheus text exposition used by `vrt-host` `/metrics`.
+/// Parse the Prometheus text exposition used by `of-host` `/metrics`.
 /// Comments/blank lines are skipped; malformed lines are ignored (one bad
 /// line must never drop the whole scrape).
 pub fn parse_exposition(text: &str) -> Vec<Sample> {
@@ -199,12 +199,12 @@ fn sample_key(s: &Sample) -> String {
 fn is_gauge(name: &str) -> bool {
     matches!(
         name,
-        "vrt_worker_inflight_requests"
-            | "vrt_tenant_memory_rss_bytes"
-            | "vrt_host_tenant_hibernated_seconds"
-            | "vrt_host_do_objects"
-            | "vrt_host_do_storage_bytes"
-            | "vrt_metrics_unsupported"
+        "of_worker_inflight_requests"
+            | "of_tenant_memory_rss_bytes"
+            | "of_host_tenant_hibernated_seconds"
+            | "of_host_do_objects"
+            | "of_host_do_storage_bytes"
+            | "of_metrics_unsupported"
             | "process_start_time_seconds"
     )
 }
@@ -236,7 +236,7 @@ pub struct WorkerReport {
     pub error_requests: u64,
     /// 5xx responses only.
     pub server_errors: u64,
-    /// `vrt_worker_exceptions_total` (proxy/upstream failures).
+    /// `of_worker_exceptions_total` (proxy/upstream failures).
     pub exceptions: u64,
     pub request_bytes: u64,
     pub response_bytes: u64,
@@ -258,7 +258,7 @@ pub struct TenantReport {
     pub tenant_id: String,
     pub cpu_seconds: f64,
     pub memory_rss_bytes: u64,
-    /// Point-in-time gauge from `vrt_host_tenant_hibernated_seconds`:
+    /// Point-in-time gauge from `of_host_tenant_hibernated_seconds`:
     /// `> 0` means the tenant is asleep (scale-to-zero). Emitted for
     /// every registered tenant at scrape time, so `0` is a real
     /// "awake" answer — not "not reported". Older planes tolerate the
@@ -543,7 +543,7 @@ pub fn build_pod_report(
 
     for (s, delta) in values {
         match s.name.as_str() {
-            "vrt_worker_requests_total" => {
+            "of_worker_requests_total" => {
                 let Some(w) = s.labels.get("worker_id") else {
                     continue;
                 };
@@ -558,27 +558,27 @@ pub fn build_pod_report(
                     _ => {}
                 }
             }
-            "vrt_worker_exceptions_total" => {
+            "of_worker_exceptions_total" => {
                 if let Some(w) = s.labels.get("worker_id") {
                     workers.entry(w.clone()).or_default().exceptions += delta;
                 }
             }
-            "vrt_worker_request_bytes_total" => {
+            "of_worker_request_bytes_total" => {
                 if let Some(w) = s.labels.get("worker_id") {
                     workers.entry(w.clone()).or_default().request_bytes += delta;
                 }
             }
-            "vrt_worker_response_bytes_total" => {
+            "of_worker_response_bytes_total" => {
                 if let Some(w) = s.labels.get("worker_id") {
                     workers.entry(w.clone()).or_default().response_bytes += delta;
                 }
             }
-            "vrt_worker_inflight_requests" => {
+            "of_worker_inflight_requests" => {
                 if let Some(w) = s.labels.get("worker_id") {
                     workers.entry(w.clone()).or_default().inflight += delta;
                 }
             }
-            "vrt_worker_request_duration_seconds_bucket" => {
+            "of_worker_request_duration_seconds_bucket" => {
                 if let (Some(w), Some(le)) = (s.labels.get("worker_id"), s.labels.get("le")) {
                     if let Ok(le) = le.parse::<f64>() {
                         workers
@@ -589,32 +589,32 @@ pub fn build_pod_report(
                     }
                 }
             }
-            "vrt_worker_request_duration_seconds_sum" => {
+            "of_worker_request_duration_seconds_sum" => {
                 if let Some(w) = s.labels.get("worker_id") {
                     workers.entry(w.clone()).or_default().duration.sum += delta;
                 }
             }
-            "vrt_worker_request_duration_seconds_count" => {
+            "of_worker_request_duration_seconds_count" => {
                 if let Some(w) = s.labels.get("worker_id") {
                     workers.entry(w.clone()).or_default().duration.count += delta;
                 }
             }
-            "vrt_tenant_cpu_seconds_total" => {
+            "of_tenant_cpu_seconds_total" => {
                 if let Some(t) = s.labels.get("tenant_id") {
                     tenants.entry(t.clone()).or_default().cpu_seconds += delta;
                 }
             }
-            "vrt_tenant_memory_rss_bytes" => {
+            "of_tenant_memory_rss_bytes" => {
                 if let Some(t) = s.labels.get("tenant_id") {
                     tenants.entry(t.clone()).or_default().memory_rss_bytes += delta;
                 }
             }
-            "vrt_host_tenant_hibernated_seconds" => {
+            "of_host_tenant_hibernated_seconds" => {
                 if let Some(t) = s.labels.get("tenant_id") {
                     tenants.entry(t.clone()).or_default().hibernated_seconds = delta;
                 }
             }
-            "vrt_host_do_objects" | "vrt_host_do_storage_bytes" => {
+            "of_host_do_objects" | "of_host_do_storage_bytes" => {
                 let (Some(t), Some(w)) = (s.labels.get("tenant"), s.labels.get("worker")) else {
                     continue;
                 };
@@ -626,33 +626,33 @@ pub fn build_pod_report(
                         worker_id: w.clone(),
                         ..Default::default()
                     });
-                if s.name == "vrt_host_do_objects" {
+                if s.name == "of_host_do_objects" {
                     entry.objects = delta.round().max(0.0) as u64;
                 } else {
                     entry.storage_bytes = delta.round().max(0.0) as u64;
                 }
             }
-            "vrt_host_launches_total" => {
+            "of_host_launches_total" => {
                 if s.labels.get("outcome").map(String::as_str) == Some("ready") {
                     launches.ready += delta.round().max(0.0) as u64;
                 } else {
                     launches.failed += delta.round().max(0.0) as u64;
                 }
             }
-            "vrt_host_wake_total" => {
+            "of_host_wake_total" => {
                 if s.labels.get("outcome").map(String::as_str) == Some("ok") {
                     wakes.ok += delta.round().max(0.0) as u64;
                 } else {
                     wakes.failed += delta.round().max(0.0) as u64;
                 }
             }
-            "vrt_host_wake_seconds_bucket" => {
+            "of_host_wake_seconds_bucket" => {
                 if let Some(le) = s.labels.get("le").and_then(|l| l.parse::<f64>().ok()) {
                     wake_seconds.bucket(le, delta);
                 }
             }
-            "vrt_host_wake_seconds_sum" => wake_seconds.sum += delta,
-            "vrt_host_wake_seconds_count" => wake_seconds.count += delta,
+            "of_host_wake_seconds_sum" => wake_seconds.sum += delta,
+            "of_host_wake_seconds_count" => wake_seconds.count += delta,
             _ => {}
         }
     }
@@ -782,14 +782,14 @@ pub struct StatsPayload {
 pub struct StatsDatabase {
     pub database_id: String,
     #[serde(default)]
-    pub stats: Option<VrtDbStats>,
+    pub stats: Option<OfDbStats>,
     #[serde(default)]
     pub error: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct VrtDbStats {
+pub struct OfDbStats {
     pub database_bytes: i64,
     pub page_count: i64,
     pub page_size: i64,
@@ -805,14 +805,14 @@ pub struct VrtDbStats {
 pub struct StatsQueue {
     pub queue_id: String,
     #[serde(default)]
-    pub metrics: Option<VrtQueueMetrics>,
+    pub metrics: Option<OfQueueMetrics>,
     #[serde(default)]
     pub error: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct VrtQueueMetrics {
+pub struct OfQueueMetrics {
     pub backlog_count: i64,
     pub backlog_bytes: i64,
     #[serde(default)]
@@ -1506,7 +1506,7 @@ impl ReportIo for HttpReportIo {
 
     async fn push_alarms(&self, snapshot: &AlarmSnapshot) -> Result<(), String> {
         let url = format!(
-            "{}/api/internal/clusters/{}/vrt/alarms",
+            "{}/api/internal/clusters/{}/of/alarms",
             self.control_plane_url.trim_end_matches('/'),
             self.cell_id
         );
@@ -1537,7 +1537,7 @@ impl ReportIo for HttpReportIo {
 
     async fn push(&self, report: &CellReport) -> Result<(), String> {
         let url = format!(
-            "{}/api/internal/clusters/{}/vrt/metrics",
+            "{}/api/internal/clusters/{}/of/metrics",
             self.control_plane_url, self.cell_id
         );
         let bytes = serde_json::to_vec(report).map_err(|e| format!("encode: {e}"))?;
@@ -1574,16 +1574,16 @@ mod tests {
     #[test]
     fn parses_labels_escapes_and_values() {
         let text = r#"
-# HELP vrt_worker_requests_total Requests
-vrt_worker_requests_total{cell_id="c",worker_id="team:w",status_class="2xx"} 12
-vrt_worker_request_duration_seconds_bucket{le="0.005",worker_id="team:w"} 3
-vrt_host_build_info{version="1.2.3"} 1 1760000000
+# HELP of_worker_requests_total Requests
+of_worker_requests_total{cell_id="c",worker_id="team:w",status_class="2xx"} 12
+of_worker_request_duration_seconds_bucket{le="0.005",worker_id="team:w"} 3
+of_host_build_info{version="1.2.3"} 1 1760000000
 bad line
-vrt_worker_inflight_requests{worker_id="a\"b"} 2
+of_worker_inflight_requests{worker_id="a\"b"} 2
 "#;
         let samples = parse_exposition(text);
         assert_eq!(samples.len(), 4, "{samples:?}");
-        assert_eq!(samples[0].name, "vrt_worker_requests_total");
+        assert_eq!(samples[0].name, "of_worker_requests_total");
         assert_eq!(samples[0].labels["status_class"], "2xx");
         assert_eq!(samples[0].value, 12.0);
         assert_eq!(samples[1].labels["le"], "0.005");
@@ -1596,24 +1596,24 @@ vrt_worker_inflight_requests{worker_id="a\"b"} 2
         parse_exposition(&format!(
             r#"
 process_start_time_seconds 1000
-vrt_worker_requests_total{{worker_id="team:w",status_class="2xx"}} {counter}
-vrt_worker_requests_total{{worker_id="team:w",status_class="5xx"}} 1
-vrt_worker_exceptions_total{{worker_id="team:w",reason="upstream_timeout"}} 1
-vrt_worker_request_duration_seconds_bucket{{worker_id="team:w",le="0.005"}} 2
-vrt_worker_request_duration_seconds_bucket{{worker_id="team:w",le="0.05"}} 3
-vrt_worker_request_duration_seconds_sum{{worker_id="team:w"}} 0.06
-vrt_worker_request_duration_seconds_count{{worker_id="team:w"}} 3
-vrt_worker_inflight_requests{{worker_id="team:w"}} 2
-vrt_tenant_cpu_seconds_total{{tenant_id="team"}} {counter}
-vrt_tenant_memory_rss_bytes{{tenant_id="team"}} 1024
-vrt_host_tenant_hibernated_seconds{{tenant_id="team"}} 45.5
-vrt_host_do_objects{{tenant="team",worker="team:w"}} 4
-vrt_host_do_storage_bytes{{tenant="team",worker="team:w"}} 8192
-vrt_host_launches_total{{outcome="ready",reason="none"}} 2
-vrt_host_wake_total{{source="request",outcome="ok"}} 1
-vrt_host_wake_seconds_bucket{{le="0.05"}} 1
-vrt_host_wake_seconds_sum 0.02
-vrt_host_wake_seconds_count 1
+of_worker_requests_total{{worker_id="team:w",status_class="2xx"}} {counter}
+of_worker_requests_total{{worker_id="team:w",status_class="5xx"}} 1
+of_worker_exceptions_total{{worker_id="team:w",reason="upstream_timeout"}} 1
+of_worker_request_duration_seconds_bucket{{worker_id="team:w",le="0.005"}} 2
+of_worker_request_duration_seconds_bucket{{worker_id="team:w",le="0.05"}} 3
+of_worker_request_duration_seconds_sum{{worker_id="team:w"}} 0.06
+of_worker_request_duration_seconds_count{{worker_id="team:w"}} 3
+of_worker_inflight_requests{{worker_id="team:w"}} 2
+of_tenant_cpu_seconds_total{{tenant_id="team"}} {counter}
+of_tenant_memory_rss_bytes{{tenant_id="team"}} 1024
+of_host_tenant_hibernated_seconds{{tenant_id="team"}} 45.5
+of_host_do_objects{{tenant="team",worker="team:w"}} 4
+of_host_do_storage_bytes{{tenant="team",worker="team:w"}} 8192
+of_host_launches_total{{outcome="ready",reason="none"}} 2
+of_host_wake_total{{source="request",outcome="ok"}} 1
+of_host_wake_seconds_bucket{{le="0.05"}} 1
+of_host_wake_seconds_sum 0.02
+of_host_wake_seconds_count 1
 "#
         ))
     }
@@ -1674,20 +1674,24 @@ vrt_host_wake_seconds_count 1
             parse_exposition(&format!(
                 r#"
 process_start_time_seconds 1000
-vrt_worker_requests_total{{worker_id="team:w",status_class="2xx"}} {counter}
-vrt_worker_request_duration_seconds_bucket{{worker_id="team:w",le="0.005"}} 2
-vrt_worker_request_duration_seconds_bucket{{worker_id="team:w",le="+Inf"}} 3
-vrt_worker_request_duration_seconds_sum{{worker_id="team:w"}} 0.06
-vrt_worker_request_duration_seconds_count{{worker_id="team:w"}} 3
-vrt_tenant_cpu_seconds_total{{tenant_id="team"}} {counter}
-vrt_tenant_memory_rss_bytes{{tenant_id="team"}} 1024
+of_worker_requests_total{{worker_id="team:w",status_class="2xx"}} {counter}
+of_worker_request_duration_seconds_bucket{{worker_id="team:w",le="0.005"}} 2
+of_worker_request_duration_seconds_bucket{{worker_id="team:w",le="+Inf"}} 3
+of_worker_request_duration_seconds_sum{{worker_id="team:w"}} 0.06
+of_worker_request_duration_seconds_count{{worker_id="team:w"}} 3
+of_tenant_cpu_seconds_total{{tenant_id="team"}} {counter}
+of_tenant_memory_rss_bytes{{tenant_id="team"}} 1024
 "#
             ))
         };
         let (_, state) = build_pod_report("pod-0", &exposition(10.0), None, 1_060_000);
         let (report, _) = build_pod_report("pod-0", &exposition(16.0), Some(&state), 1_090_000);
         let duration = &report.workers[0].request_duration;
-        assert!(duration.buckets.iter().all(|b| b.le.is_finite()), "{:?}", duration.buckets);
+        assert!(
+            duration.buckets.iter().all(|b| b.le.is_finite()),
+            "{:?}",
+            duration.buckets
+        );
         let wire = serde_json::to_string(&report).expect("report serializes");
         assert!(!wire.contains("\"le\":null"), "{wire}");
     }
@@ -1697,7 +1701,7 @@ vrt_tenant_memory_rss_bytes{{tenant_id="team"}} 1024
         let (_, state) = build_pod_report("pod-0", &samples(10.0), None, 1_060_000);
         let mut later = samples(10.0);
         later.push(Sample {
-            name: "vrt_worker_requests_total".into(),
+            name: "of_worker_requests_total".into(),
             labels: BTreeMap::from([
                 ("worker_id".into(), "team:new".into()),
                 ("status_class".into(), "2xx".into()),
@@ -1716,7 +1720,7 @@ vrt_tenant_memory_rss_bytes{{tenant_id="team"}} 1024
     #[test]
     fn wire_fixture_matches_types_exactly() {
         let fixture: serde_json::Value =
-            serde_json::from_str(include_str!("../../fixtures/vrt-wire/cell-report.json")).unwrap();
+            serde_json::from_str(include_str!("../../fixtures/of-wire/cell-report.json")).unwrap();
         let report: CellReport = serde_json::from_value(fixture.clone()).unwrap();
         assert_eq!(report.schema_version, REPORT_SCHEMA_VERSION);
         assert_eq!(serde_json::to_value(&report).unwrap(), fixture);
@@ -1759,7 +1763,7 @@ vrt_tenant_memory_rss_bytes{{tenant_id="team"}} 1024
     #[test]
     fn shrink_report_clears_point_in_time_lists() {
         let report: CellReport =
-            serde_json::from_str(include_str!("../../fixtures/vrt-wire/cell-report.json")).unwrap();
+            serde_json::from_str(include_str!("../../fixtures/of-wire/cell-report.json")).unwrap();
         let shrunk = shrink_report(report);
         let resources = shrunk.resources.unwrap();
         for set in resources
@@ -1796,7 +1800,7 @@ vrt_tenant_memory_rss_bytes{{tenant_id="team"}} 1024
     #[test]
     fn report_omits_empty_containers() {
         let report: CellReport =
-            serde_json::from_str(include_str!("../../fixtures/vrt-wire/cell-report.json")).unwrap();
+            serde_json::from_str(include_str!("../../fixtures/of-wire/cell-report.json")).unwrap();
         assert!(report.containers.is_empty());
         let v = serde_json::to_value(&report).unwrap();
         assert!(v.get("containers").is_none());
@@ -1805,7 +1809,7 @@ vrt_tenant_memory_rss_bytes{{tenant_id="team"}} 1024
     #[test]
     fn shrink_drops_containers_first() {
         let mut report: CellReport =
-            serde_json::from_str(include_str!("../../fixtures/vrt-wire/cell-report.json")).unwrap();
+            serde_json::from_str(include_str!("../../fixtures/of-wire/cell-report.json")).unwrap();
         report.host = Some(crate::host_metrics::HostReport {
             node: "n".into(),
             sampled_at_ms: 1,
@@ -1854,7 +1858,7 @@ vrt_tenant_memory_rss_bytes{{tenant_id="team"}} 1024
     #[async_trait::async_trait]
     impl ReportIo for MemoryIo {
         async fn scrape(&self, _pod_id: &str) -> Result<String, String> {
-            Ok("process_start_time_seconds 1000\nvrt_worker_requests_total{worker_id=\"team:w\",status_class=\"2xx\"} 3".into())
+            Ok("process_start_time_seconds 1000\nof_worker_requests_total{worker_id=\"team:w\",status_class=\"2xx\"} 3".into())
         }
         async fn instances(
             &self,
@@ -1894,7 +1898,7 @@ vrt_tenant_memory_rss_bytes{{tenant_id="team"}} 1024
                     .iter()
                     .map(|id| StatsDatabase {
                         database_id: id.clone(),
-                        stats: Some(VrtDbStats {
+                        stats: Some(OfDbStats {
                             database_bytes: 4096,
                             page_count: 1,
                             page_size: 4096,
@@ -1910,7 +1914,7 @@ vrt_tenant_memory_rss_bytes{{tenant_id="team"}} 1024
                     .iter()
                     .map(|id| StatsQueue {
                         queue_id: id.clone(),
-                        metrics: Some(VrtQueueMetrics {
+                        metrics: Some(OfQueueMetrics {
                             backlog_count: 2,
                             backlog_bytes: 20,
                             oldest_message_timestamp_ms: Some(1000),

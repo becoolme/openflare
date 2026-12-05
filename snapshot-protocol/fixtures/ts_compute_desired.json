@@ -1,5 +1,5 @@
 {
-  "comment": "Signed compute.desired envelope produced by server/src/services/workerRuntime — regenerate with VRT_WRITE_FIXTURES=1",
+  "comment": "Signed compute.desired envelope produced by server/src/services/workerRuntime — regenerate with OF_WRITE_FIXTURES=1",
   "verifyAt": "2026-11-08T00:30:00.000Z",
   "keyId": "bf29c9743adb0a97f43ae4bc",
   "publicKey": "MCowBQYDK2VwAyEAO4cbNjsO7FQzisOvZshKKMa67lIim3ikig7RdntOAZM=",

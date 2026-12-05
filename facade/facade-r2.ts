@@ -1,5 +1,5 @@
 // facade-r2 system worker entry: vendored R2 transport base plus the
-// vrt props → identity-header adapter. Entrypoint name "R2Transport".
+// of props → identity-header adapter. Entrypoint name "R2Transport".
 import { makeR2TransportBase } from "../third_party/open-compute/facade/r2/transport.js";
 import { bindingError } from "../third_party/open-compute/facade/loader/shared.js";
 import { envWithBackend } from "./props.js";

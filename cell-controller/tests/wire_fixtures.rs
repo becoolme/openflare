@@ -6,15 +6,15 @@
 //!   `Option::None` for `result`/`error` must be omitted (never null);
 //! - `cell-op-ack-done-legacy-null.json`: the real on-the-wire shape of an old cell
 //!   (serde output before the fix); the control plane must still accept it during a rolling upgrade;
-//! - `d1-ack-*.json`: the committed `d1-wire-*.json` (real vrt-sql
+//! - `d1-ack-*.json`: the committed `d1-wire-*.json` (real of-sql
 //!   output) normalized by `normalize_execute_body` and wrapped into `CellOpAck`;
 //! - `wf-ack-*.json`: the real normalization of facade results by `whitelist()`;
 //! - `desired-ack-partial.json`: the real serialization of `AckReport`
 //!   (PARTIAL + bounded reason + capabilities).
 //!
-//! `UPDATE_FIXTURES=1` rewrites `server/src/test/fixtures/vrt-wire/`;
+//! `UPDATE_FIXTURES=1` rewrites `server/src/test/fixtures/of-wire/`;
 //! otherwise values are compared against the committed fixtures. `d1-ack-*` depends on `d1-wire-*`
-//! being generated first (`UPDATE_FIXTURES=1 cargo test -p vrt-sql`).
+//! being generated first (`UPDATE_FIXTURES=1 cargo test -p of-sql`).
 
 use cell_controller::ack::{AckCapabilities, AckReport, AckStatus};
 use cell_controller::d1ops::normalize_execute_body;
@@ -25,7 +25,7 @@ use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 
 fn fixture_dir() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("../fixtures/vrt-wire")
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../fixtures/of-wire")
 }
 
 fn check(name: &str, actual: Value) {
@@ -39,19 +39,18 @@ fn check(name: &str, actual: Value) {
         .unwrap();
         return;
     }
-    let committed: Value = serde_json::from_str(
-        &std::fs::read_to_string(&path).unwrap_or_else(|_| {
-            panic!("fixture {name} missing — run UPDATE_FIXTURES=1 (vrt-sql first)")
-        }),
-    )
-    .unwrap();
+    let committed: Value =
+        serde_json::from_str(&std::fs::read_to_string(&path).unwrap_or_else(|_| {
+            panic!("fixture {name} missing — run UPDATE_FIXTURES=1 (of-sql first)")
+        }))
+        .unwrap();
     assert_eq!(committed, actual, "wire fixture {name} drifted");
 }
 
 fn read_committed(name: &str) -> Value {
     serde_json::from_str(
         &std::fs::read_to_string(fixture_dir().join(name)).unwrap_or_else(|_| {
-            panic!("fixture {name} missing — first run UPDATE_FIXTURES=1 cargo test -p vrt-sql")
+            panic!("fixture {name} missing — first run UPDATE_FIXTURES=1 cargo test -p of-sql")
         }),
     )
     .unwrap()
@@ -83,7 +82,12 @@ fn cell_op_ack_fixtures() {
     check("cell-op-ack-failed.json", v);
 
     // EXPIRED.
-    let v = ack(9, "EXPIRED", None, Some("dispatch deadline passed".to_string()));
+    let v = ack(
+        9,
+        "EXPIRED",
+        None,
+        Some("dispatch deadline passed".to_string()),
+    );
     check("cell-op-ack-expired.json", v);
 
     // An old cell (pre-fix serde output) writes None as null -- that shape is
@@ -100,7 +104,7 @@ fn cell_op_ack_fixtures() {
 
 #[test]
 fn d1_ack_fixtures() {
-    // Success: vrt-sql bare array -> normalized {results:[...]} -> DONE ack.
+    // Success: of-sql bare array -> normalized {results:[...]} -> DONE ack.
     for (wire, name) in [
         ("d1-wire-execute.json", "d1-ack-execute.json"),
         ("d1-wire-execute-batch.json", "d1-ack-execute-batch.json"),
@@ -126,7 +130,10 @@ fn d1_ack_fixtures() {
         ("d1-wire-unavailable.json", "d1-ack-unavailable.json", 4),
     ] {
         let body = read_committed(wire).get("body").unwrap().clone();
-        check(name, ack(seq, "DONE", Some(normalize_execute_body(body)), None));
+        check(
+            name,
+            ack(seq, "DONE", Some(normalize_execute_body(body)), None),
+        );
     }
 }
 
@@ -149,7 +156,10 @@ fn wf_ack_fixtures() {
     assert_eq!(out["error"]["name"], "WorkflowFatalError");
     assert_eq!(out["error"]["message"], "step blew up");
     assert!(out["error"].get("extra").is_none());
-    check("wf-ack-errored-object.json", ack(6, "DONE", Some(out), None));
+    check(
+        "wf-ack-errored-object.json",
+        ack(6, "DONE", Some(out), None),
+    );
 }
 
 #[test]
@@ -256,7 +266,10 @@ fn desired_ack_fixture() {
         },
     ]);
     let v = serde_json::to_value(&named).unwrap();
-    assert_eq!(v["tenantFailures"][0]["workerIds"], json!(["w-bad", "w-also-bad"]));
+    assert_eq!(
+        v["tenantFailures"][0]["workerIds"],
+        json!(["w-bad", "w-also-bad"])
+    );
     assert!(
         v["tenantFailures"][1].get("workerIds").is_none(),
         "tenant-wide failure must omit workerIds entirely"
@@ -268,10 +281,16 @@ fn desired_ack_fixture() {
     // is the one that disappears from the wire (used only for the pre-MIG-1 control plane 400 downgrade).
     let mut empty = report.clone();
     empty.tenant_failures = Some(Vec::new());
-    assert_eq!(serde_json::to_value(&empty).unwrap()["tenantFailures"], json!([]));
+    assert_eq!(
+        serde_json::to_value(&empty).unwrap()["tenantFailures"],
+        json!([])
+    );
     let mut stripped = report.clone();
     stripped.tenant_failures = None;
-    assert!(serde_json::to_value(&stripped).unwrap().get("tenantFailures").is_none());
+    assert!(serde_json::to_value(&stripped)
+        .unwrap()
+        .get("tenantFailures")
+        .is_none());
 
     // A reason over 256 UTF-16 units must be truncated -- otherwise the whole ack is
     // rejected with a server 400 and converge is stuck forever (companion fix of RV-R68).
@@ -291,7 +310,7 @@ fn truncation_is_utf16_units_and_never_splits_pairs() {
     assert!(truncated);
     assert_eq!(out.encode_utf16().count(), 64 * 1024); // exactly at the limit
     assert_eq!(out.chars().count(), 32_768); // exactly whole chars -- surrogate pairs are never split
-    // Odd boundary: the next char is 2 units -> not taken, output is under the limit but never mangled.
+                                             // Odd boundary: the next char is 2 units -> not taken, output is under the limit but never mangled.
     let (out, truncated) = truncate_utf16("ab😀cd", 3);
     assert!(truncated);
     assert_eq!(out, "ab");

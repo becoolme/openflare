@@ -1,14 +1,14 @@
 # Cache API
 
 `caches.default` and `caches.open` on a per-tenant, in-memory cache
-service built into `vrt-host`.
+service built into `of-host`.
 
 **Status: Partial**
 
 ## Wrangler configuration
 
 No wrangler key — `caches.*` needs no declaration. The service must be
-enabled host-side in `vrt-host.toml`:
+enabled host-side in `of-host.toml`:
 
 ```toml
 [cache]
@@ -24,8 +24,8 @@ the worker.
 
 ## Where it runs
 
-`vrt-host` binds workerd's `cacheApiOutbound` designator to a per-tenant
-unix socket under `<workDir>/cache/` (`vrt-host/src/cache.rs`). Tenant
+`of-host` binds workerd's `cacheApiOutbound` designator to a per-tenant
+unix socket under `<workDir>/cache/` (`of-host/src/cache.rs`). Tenant
 identity is bound at listener setup — `CF-Cache-Namespace` only
 subdivides the owning tenant's key space.
 
@@ -43,10 +43,10 @@ large), `delete` → `PURGE` (`200` → `true`, `404` → `false`).
   Cloudflare-edge cache to inherit.
 - `match` options (`ignoreMethod`, `ignoreSearch`, `ignoreVary`,
   `cacheName`) are unimplemented in the pinned workerd version — only
-  GET requests reach the service (`vrt-host/src/cache.rs` header
+  GET requests reach the service (`of-host/src/cache.rs` header
   contract).
 - Capacity is bounded: per-entry, per-tenant and global byte caps plus
-  in-flight PUT byte caps (`vrt-host.toml` `[cache]`); oversized
+  in-flight PUT byte caps (`of-host.toml` `[cache]`); oversized
   entries are simply not stored.
 - Internal failures degrade to miss/no-store — the service never turns
   a miss path into a 5xx or a fake hit.
@@ -60,6 +60,6 @@ typed and range-checked at config load; unknown keys fail closed.
 
 - `examples/standalone-cache` — `caches.default` and `caches.open`
   against the per-tenant service.
-- `vrt-host/tests/cache_smoke.rs` — end-to-end smoke test (skips without
+- `of-host/tests/cache_smoke.rs` — end-to-end smoke test (skips without
   a real workerd).
-- `vrt-host/src/cache.rs` — service implementation and wire contract.
+- `of-host/src/cache.rs` — service implementation and wire contract.

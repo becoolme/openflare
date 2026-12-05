@@ -45,7 +45,7 @@ fn platform_example_loads_and_channel_constructs() {
         Path::new(env!("CARGO_MANIFEST_DIR")).join("../examples/platform-cell-controller.toml"),
     )
     .unwrap();
-    let text = raw.replace("__VRT_ROOT__", &root.to_string_lossy());
+    let text = raw.replace("__OF_ROOT__", &root.to_string_lossy());
     let path = root.join("config.toml");
     std::fs::write(&path, text).unwrap();
     let config = cell_controller::prod::load_config(path.to_str().unwrap())

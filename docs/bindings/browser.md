@@ -21,7 +21,7 @@ are out of scope upstream.
 binding = "BROWSER"
 ```
 
-Native `vrt.toml` equivalent — a name list (no resource reference;
+Native `of.toml` equivalent — a name list (no resource reference;
 sessions are tenant-scoped via the binding's signed props):
 
 ```toml
@@ -32,7 +32,7 @@ browser = ["BROWSER"]
 `binding` is the only accepted field. `remote` (a CF local-dev knob)
 is accepted as a boolean and ignored — the engine always runs local
 inside the platform. Other keys fail closed
-(`VRT_CONFIG_UNSUPPORTED_FIELD browser.<key>`).
+(`OF_CONFIG_UNSUPPORTED_FIELD browser.<key>`).
 
 ## Using it
 
@@ -99,7 +99,7 @@ window only: a session whose socket drops is terminal (re-attach →
 
 ## Known differences from Cloudflare
 
-- **Engine.** CF production runs Chromium; VRT runs kitesurf —
+- **Engine.** CF production runs Chromium; OF runs kitesurf —
   Cloudflare's own open-source wasm browser engine, which upstream
   itself calls a proof of concept. Rendering coverage gaps are
   upstream's (see `third_party/kitesurf/UPSTREAM.md` for the pin);
@@ -110,7 +110,7 @@ window only: a session whose socket drops is terminal (re-attach →
   `keep_alive`-style post-disconnect resume like CF offers. Sessions
   also do not survive a host restart (no durable storage).
 - **`browser.close` on `connect`.** CF releases the attachment and can
-  keep the session for reconnect; VRT closes the session outright —
+  keep the session for reconnect; OF closes the session outright —
   the registry does not distinguish a `connect`ed client from a
   `launch`ed one once the socket drops.
 
@@ -119,7 +119,7 @@ window only: a session whose socket drops is terminal (re-attach →
 Only `binding` (+ ignored `remote`) is accepted:
 
 ```
-[VRT_CONFIG_UNSUPPORTED_FIELD] browser.lab is not supported by the VRT runtime
+[OF_CONFIG_UNSUPPORTED_FIELD] browser.lab is not supported by the OF runtime
 ```
 
 Unsupported engine selection is a protocol error, not a config error:
@@ -134,8 +134,8 @@ Unsupported engine selection is a protocol error, not a config error:
 - `facade/test/browser.test.mjs` — acquire/attach/close lifecycle,
   404/410/409 attach semantics, concurrency cap + pending sweep,
   per-tenant registry isolation, `/json/*` passthrough.
-- `vrt-config/tests/render.rs` `browser_binding_renders_service_to_facade_browser`
+- `of-config/tests/render.rs` `browser_binding_renders_service_to_facade_browser`
   — service-binding emission to `facade-browser`/`BrowserBinding`.
-- `vrt-local` `browser_binding_into_pack_shape` — wrangler `[browser]`
+- `of-local` `browser_binding_into_pack_shape` — wrangler `[browser]`
   normalize + pack shape (`binding` only, `remote` ignored, unknown
   keys rejected).

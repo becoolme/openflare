@@ -8,7 +8,7 @@ const { sniffImage, sniffSvg } = await import(facadeModule("images-wire.js"));
 
 const facade = new ImagesFacade({}, {});
 
-// OFL-licensed Kanit subset renamed "VRT Test Sans" (license records
+// OFL-licensed Kanit subset renamed "OF Test Sans" (license records
 // retained in its name table) — real glyphs for rasterization tests.
 const FONT_BYTES = new Uint8Array(
   (await import("node:fs")).readFileSync(

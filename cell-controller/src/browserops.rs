@@ -76,7 +76,7 @@ pub enum BrowserRunExecution {
 
 /// `[browser_run]` — tenant-ingress bridge wiring. `ingressBase` must be
 /// loopback HTTP because production runs cell-controller in the same pod /
-/// network namespace as vrt-host; accepting a remote base would make this a
+/// network namespace as of-host; accepting a remote base would make this a
 /// confused-deputy primitive. `maxResultBytes` bounds the serialized JSON
 /// result before it enters the op journal.
 #[derive(Debug, Clone, Deserialize)]
@@ -672,7 +672,7 @@ mod tests {
                     "workerId": WORKER,
                     "name": "of-browser-run-runner",
                     "activeVersion": {
-                        "versionId": "vrt_v1",
+                        "versionId": "of_v1",
                         "artifactDigest": "a".repeat(64),
                         "compatibilityDate": "2025-01-01",
                         "compatibilityFlags": []

@@ -5,7 +5,7 @@ export default {
     const u = new URL(request.url);
     try {
       if (u.pathname === "/flow") {
-        const key = "https://conf.vrt.local/flow";
+        const key = "https://conf.of.local/flow";
         const miss = await caches.default.match(key);
         await caches.default.put(
           key,
@@ -19,7 +19,7 @@ export default {
       }
       if (u.pathname === "/named") {
         const c = await caches.open("conf-ns");
-        const key = "https://conf.vrt.local/named";
+        const key = "https://conf.of.local/named";
         await c.put(
           key,
           new Response("N", { headers: { "Cache-Control": "max-age=60" } }),
@@ -31,7 +31,7 @@ export default {
       if (u.pathname === "/nostore") {
         // A response the requester marked no-store must not be
         // stored; the follow-up match misses.
-        const key = "https://conf.vrt.local/nostore";
+        const key = "https://conf.of.local/nostore";
         await caches.default.put(
           new Request(key, { headers: { "cache-control": "no-store" } }),
           new Response("S", { headers: { "Cache-Control": "max-age=60" } }),
@@ -41,7 +41,7 @@ export default {
       }
       if (u.pathname === "/response-headers") {
         // A cached response must round-trip its headers and body.
-        const key = "https://conf.vrt.local/hdr";
+        const key = "https://conf.of.local/hdr";
         await caches.default.put(
           key,
           new Response("H", { headers: { "Cache-Control": "max-age=60", "x-conf": "yes" } }),

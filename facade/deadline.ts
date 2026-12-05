@@ -1,9 +1,9 @@
 // RV-R71: shared facade -> provider call deadline. Every backend hop
 // (D1, PG, queue) is bounded by `backendCallWithTimeout`; a hung
-// provider/vrt-sql can never leave a tenant call dangling.
+// provider/of-sql can never leave a tenant call dangling.
 //
 // Budgets (see doc/platform/workers-runtime-facade.md "Timeouts"):
-//   queue 10s  (vrt-sql op budget 5s + slack)
+//   queue 10s  (of-sql op budget 5s + slack)
 //   D1/PG 25s  (below the provider 30s body+forward ceiling, so the
 //               facade answers first with a typed retryable error)
 

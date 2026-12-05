@@ -6,11 +6,11 @@
  * runs. The runner exports CASE_DIR / CASE_ID / CASE_HOSTNAME; this hook
  * provisions the account-side resources the case's wrangler manifest
  * names (KV namespaces, R2 buckets, D1 databases, queues), rewrites the
- * manifest for workers.dev (routes to *.vrt.local cannot deploy on a
+ * manifest for workers.dev (routes to *.of.local cannot deploy on a
  * real account), runs `wrangler deploy`, and reports the per-case
  * request host back to the runner on stdout:
  *
- *   VRT_CASE_HOSTNAME=conf-<case>.<subdomain>.workers.dev
+ *   OF_CASE_HOSTNAME=conf-<case>.<subdomain>.workers.dev
  *
  * Required env: CLOUDFLARE_API_TOKEN, CLOUDFLARE_ACCOUNT_ID.
  * Optional env:
@@ -69,7 +69,7 @@ export function loadManifest(dir) {
       return { file: p, config: JSON.parse(stripJsonc(fs.readFileSync(p, "utf8"))) };
   }
   throw new Error(
-    `${dir}: no wrangler.jsonc/wrangler.json — cases with only a vrt.toml manifest ` +
+    `${dir}: no wrangler.jsonc/wrangler.json — cases with only a of.toml manifest ` +
       `cannot deploy to real Cloudflare (mark them "cloudflare": false in case.json)`,
   );
 }
@@ -104,7 +104,7 @@ export function provisionPlan(config) {
  */
 export function applyProvisioned(config, resolved = {}) {
   const out = structuredClone(config);
-  delete out.routes; // *.vrt.local routes cannot deploy on a real account
+  delete out.routes; // *.of.local routes cannot deploy on a real account
   out.workers_dev = true;
   for (const b of out.kv_namespaces ?? [])
     b.id = resolved.kv?.[b.binding] ?? b.id;
@@ -263,7 +263,7 @@ export async function deploy({
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
   deploy()
-    .then(({ hostname }) => console.log(`VRT_CASE_HOSTNAME=${hostname}`))
+    .then(({ hostname }) => console.log(`OF_CASE_HOSTNAME=${hostname}`))
     .catch((e) => {
       console.error(`cf-deploy: ${e.message}`);
       process.exit(1);

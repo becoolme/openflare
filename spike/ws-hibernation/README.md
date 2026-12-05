@@ -1,6 +1,6 @@
 # WebSocket hibernation spike
 
-Status: **spike only** — nothing here is wired into `vrt-host`.
+Status: **spike only** — nothing here is wired into `of-host`.
 
 The production ingress tunnels raw WebSocket bytes to the tenant workerd
 process and holds the in-flight guard for the whole session. Workerd has no API

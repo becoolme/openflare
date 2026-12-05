@@ -4,7 +4,7 @@
 // props identity, and forwards to the provider's email route
 // (facade-email → provider → configured upstream adapter).
 //
-// Trust boundary (T37 precedent): every inbound `x-vrt-*`/
+// Trust boundary (T37 precedent): every inbound `x-of-*`/
 // `x-open-compute-*` header is user-controlled and MUST be stripped;
 // identity comes only from host-injected ctx.props. The binding's
 // address restrictions never ride the request — the provider enforces

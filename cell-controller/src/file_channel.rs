@@ -1,5 +1,5 @@
 //! `FileEnvelopePodChannel` — T14/B1 production pod transport for the
-//! MVP same-node/shared-volume layout: each `vrt-host` pod owns one
+//! MVP same-node/shared-volume layout: each `of-host` pod owns one
 //! delivery directory; the controller writes `envelope.json` (raw
 //! signed bytes) then `assignment.json` (typed [`PodAssignment`]) with
 //! tmp+fsync+rename so the host never sees a torn pair. The host only
@@ -31,7 +31,7 @@ const MAX_ENVELOPE_BYTES: usize = 4 * 1024 * 1024;
 pub struct FilePodSpec {
     /// Pod identity — must match `PodAssignment.pod_id` consumers.
     pub id: String,
-    /// Delivery directory the pod's vrt-host polls. MUST be absolute,
+    /// Delivery directory the pod's of-host polls. MUST be absolute,
     /// exist, be `0700`, and owned by the pod uid (or root in dev).
     pub dir: String,
     /// `GET /readyz` base, e.g. `http://127.0.0.1:9091` — loopback only.
@@ -169,7 +169,7 @@ fn sanitize_tenant_failures(raw: Vec<RawTenantFailure>) -> Vec<TenantFailure> {
         } else {
             "unknown-worker-failure".to_string()
         };
-        // MIG-4: worker ids are untrusted — only the VRT identifier
+        // MIG-4: worker ids are untrusted — only the OF identifier
         // charset (`[A-Za-z0-9_.:-]`, ≤128, non-empty) may reach an
         // ACK; anything else is dropped, never re-minted.
         let worker_ids: Vec<String> = entry
@@ -179,8 +179,7 @@ fn sanitize_tenant_failures(raw: Vec<RawTenantFailure>) -> Vec<TenantFailure> {
                 !w.is_empty()
                     && w.len() <= 128
                     && w.bytes().all(|b| {
-                        b.is_ascii_alphanumeric()
-                            || matches!(b, b'_' | b'-' | b'.' | b':')
+                        b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b':')
                     })
             })
             .take(MAX_FAILURE_WORKER_IDS)
@@ -329,9 +328,9 @@ fn validate_readyz(base: &str) -> Result<(), String> {
 
 /// Shared tmp+fsync+rename (T29/R1): unique O_EXCL temp names —
 /// the old local copy used a fixed `.json.tmp` name per path, the
-/// same concurrent-writer hazard fixed in `vrt_securefs`.
+/// same concurrent-writer hazard fixed in `of_securefs`.
 fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), PodError> {
-    vrt_securefs::atomic_write(path, bytes, 0o600).map_err(|_| PodError::Unreachable)
+    of_securefs::atomic_write(path, bytes, 0o600).map_err(|_| PodError::Unreachable)
 }
 
 #[async_trait::async_trait]

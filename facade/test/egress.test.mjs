@@ -1,4 +1,4 @@
-// vrt-egress (T6): outbound URL policy, internal-header stripping,
+// of-egress (T6): outbound URL policy, internal-header stripping,
 // redirect pass-through, and fail-closed configuration.
 // Tests import the PUBLISHED dist bytes — never the .ts sources.
 import test from "node:test";
@@ -33,7 +33,7 @@ const POLICY = {
   ],
   denyNames: ["*.tenant.example", "blocked.example"],
   requestTimeoutMs: 30_000,
-  // MIG-14 TCP dimension — mirrors the vrt-config canonical JSON.
+  // MIG-14 TCP dimension — mirrors the of-config canonical JSON.
   tcpAllowedPorts: [43],
   // Platform-injected exact {host,port} internal exceptions (MIG-15
   // interface): private literals and .internal names are their purpose.
@@ -57,7 +57,7 @@ function req(url, headers = {}) {
 }
 
 // [url, expected] — "allow" reaches the stubbed upstream (status 200),
-// anything else is the x-vrt-egress-denied code with no upstream call.
+// anything else is the x-of-egress-denied code with no upstream call.
 const CASES = [
   // --- allowed: schemes, default ports, normalization ---
   ["https://example.com/", "allow"],
@@ -260,7 +260,7 @@ test("evaluateTarget agrees with entrypoint on every case", () => {
   }
 });
 
-test("strips x-vrt-* / x-open-compute-* / host from the forwarded request", async () => {
+test("strips x-of-* / x-open-compute-* / host from the forwarded request", async () => {
   const seen = [];
   const prev = globalThis.fetch;
   globalThis.fetch = async (input, init) => {
@@ -270,8 +270,8 @@ test("strips x-vrt-* / x-open-compute-* / host from the forwarded request", asyn
   try {
     await makeProxy().fetch(
       req("https://example.com/", {
-        "x-vrt-egress-denied": "spoof",
-        "x-vrt-internal": "1",
+        "x-of-egress-denied": "spoof",
+        "x-of-internal": "1",
         "X-Open-Compute-Binding": "x",
         host: "evil.internal",
         accept: "text/plain",
@@ -282,8 +282,8 @@ test("strips x-vrt-* / x-open-compute-* / host from the forwarded request", asyn
     globalThis.fetch = prev;
   }
   const out = seen[0];
-  assert.equal(out.get("x-vrt-internal"), null);
-  assert.equal(out.get("x-vrt-egress-denied"), null);
+  assert.equal(out.get("x-of-internal"), null);
+  assert.equal(out.get("x-of-egress-denied"), null);
   assert.equal(out.get("x-open-compute-binding"), null);
   assert.equal(out.get("host"), null);
   assert.equal(out.get("accept"), "text/plain");
@@ -330,15 +330,15 @@ test("redirect is manual: 3xx passes through with location preserved", async () 
   }
 });
 
-test("upstream response x-vrt-* spoofing is stripped", async () => {
+test("upstream response x-of-* spoofing is stripped", async () => {
   const prev = globalThis.fetch;
   globalThis.fetch = async () =>
     new Response("ok", {
-      headers: { "x-vrt-egress-denied": "fake", "x-real": "1" },
+      headers: { "x-of-egress-denied": "fake", "x-real": "1" },
     });
   try {
     const res = await makeProxy().fetch(req("https://example.com/"));
-    assert.equal(res.headers.get("x-vrt-egress-denied"), null);
+    assert.equal(res.headers.get("x-of-egress-denied"), null);
     assert.equal(res.headers.get("x-real"), "1");
   } finally {
     globalThis.fetch = prev;
@@ -353,7 +353,7 @@ test("MIG-10: upstream throw → fetch() rejection with the stable class code, n
   try {
     await assert.rejects(
       makeProxy().fetch(req("https://example.com/")),
-      (err) => err instanceof Error && err.message === "vrt egress upstream: tls",
+      (err) => err instanceof Error && err.message === "of egress upstream: tls",
     );
   } finally {
     globalThis.fetch = prev;
@@ -368,7 +368,7 @@ test("MIG-10: upstream timeout → TimeoutError rejection", async () => {
   try {
     await assert.rejects(
       makeProxy().fetch(req("https://example.com/")),
-      (err) => err.name === "TimeoutError" && /vrt egress upstream: timeout/.test(err.message),
+      (err) => err.name === "TimeoutError" && /of egress upstream: timeout/.test(err.message),
     );
   } finally {
     globalThis.fetch = prev;
@@ -386,7 +386,7 @@ test("MIG-10: upstream failure is logged — class/host/port/duration, never pat
   try {
     await assert.rejects(
       makeProxy().fetch(req("https://example.com/private?token=abc123&sig=z9")),
-      (err) => /vrt egress upstream: connect/.test(err.message),
+      (err) => /of egress upstream: connect/.test(err.message),
     );
     assert.equal(errs.length, 1);
     const line = JSON.parse(errs[0]);
@@ -436,7 +436,7 @@ test("MIG-10: upstreamFetchError — timeout is TimeoutError, others are Error w
   assert.equal(t.name, "TimeoutError");
   const c = upstreamFetchError("connect");
   assert.equal(c.name, "Error");
-  assert.equal(c.message, "vrt egress upstream: connect");
+  assert.equal(c.message, "of egress upstream: connect");
 });
 
 test("101 without a webSocket property → typed 502, never forwarded", async () => {
@@ -459,13 +459,13 @@ test("101 rebuild re-strips spoofed response headers", async () => {
   // fail-closed fallback is covered by the 502 below.
   const { stripInternalHeaders } = await import(facadeModule("egress/shared.js"));
   const spoofed = new Headers({
-    "x-vrt-tenant": "spoof",
+    "x-of-tenant": "spoof",
     "x-open-compute-internal": "spoof",
     "sec-websocket-protocol": "chat",
     connection: "upgrade",
   });
   const stripped = stripInternalHeaders(spoofed);
-  assert.equal(stripped.get("x-vrt-tenant"), null);
+  assert.equal(stripped.get("x-of-tenant"), null);
   assert.equal(stripped.get("x-open-compute-internal"), null);
   assert.equal(stripped.get("sec-websocket-protocol"), "chat");
   assert.equal(stripped.get("connection"), "upgrade");
@@ -557,8 +557,8 @@ test(`tcp connect() policy table (${TCP_CASES.length} cases)`, async (t) => {
   for (const [localAddress, expected] of TCP_CASES) {
     await t.test(String(localAddress), async () => {
       const dialed = [];
-      const prevHook = globalThis.__vrtTestSocketConnect;
-      globalThis.__vrtTestSocketConnect = (target) => {
+      const prevHook = globalThis.__ofTestSocketConnect;
+      globalThis.__ofTestSocketConnect = (target) => {
         dialed.push(target);
         return deadSocket();
       };
@@ -582,7 +582,7 @@ test(`tcp connect() policy table (${TCP_CASES.length} cases)`, async (t) => {
           assert.equal(dialed.length, 0, "denied connect must never dial");
         }
       } finally {
-        globalThis.__vrtTestSocketConnect = prevHook;
+        globalThis.__ofTestSocketConnect = prevHook;
       }
     });
   }
@@ -695,7 +695,7 @@ function deadSocket({ opened } = {}) {
 test("connect() forwards bytes bidirectionally and closes on upstream EOF", async () => {
   const pair = socketPair("whois.example:43");
   const dialed = [];
-  globalThis.__vrtTestSocketConnect = (target, opts) => {
+  globalThis.__ofTestSocketConnect = (target, opts) => {
     dialed.push([target, opts]);
     return pair.upstream;
   };
@@ -742,7 +742,7 @@ test("connect() forwards bytes bidirectionally and closes on upstream EOF", asyn
   } finally {
     console.error = prevErr;
     await pair.abortAll();
-    delete globalThis.__vrtTestSocketConnect;
+    delete globalThis.__ofTestSocketConnect;
   }
 });
 
@@ -754,7 +754,7 @@ test("DNS rebinding: upstream dial gets the hostname, never a resolved IP", asyn
   // validates the SAME resolution it dials — one answer, no window.
   const pair = socketPair("whois.rebind.example:43");
   const dialed = [];
-  globalThis.__vrtTestSocketConnect = (target, opts) => {
+  globalThis.__ofTestSocketConnect = (target, opts) => {
     dialed.push({ target, opts });
     return pair.upstream;
   };
@@ -769,7 +769,7 @@ test("DNS rebinding: upstream dial gets the hostname, never a resolved IP", asyn
     await pair.abortAll();
     await done;
   } finally {
-    delete globalThis.__vrtTestSocketConnect;
+    delete globalThis.__ofTestSocketConnect;
   }
 });
 
@@ -783,7 +783,7 @@ test("tenant secureTransport is never forwarded to the upstream dial", async () 
     const pair = socketPair("whois.example:43");
     pair.tenant.secureTransport = st;
     const dialed = [];
-    globalThis.__vrtTestSocketConnect = (target, opts) => {
+    globalThis.__ofTestSocketConnect = (target, opts) => {
       dialed.push(opts);
       return pair.upstream;
     };
@@ -795,7 +795,7 @@ test("tenant secureTransport is never forwarded to the upstream dial", async () 
       await pair.abortAll();
       await done;
     } finally {
-      delete globalThis.__vrtTestSocketConnect;
+      delete globalThis.__ofTestSocketConnect;
     }
   }
 });
@@ -821,7 +821,7 @@ test("denied connect() logs egress_tcp_deny with port+code only", async () => {
 
 test("concurrency limit: tcpMaxConcurrent=1 denies the second connect", async () => {
   const p1 = socketPair("whois.example:43");
-  globalThis.__vrtTestSocketConnect = () => p1.upstream;
+  globalThis.__ofTestSocketConnect = () => p1.upstream;
   const limitJson = JSON.stringify({ ...POLICY, tcpMaxConcurrent: 1 });
   const proxy = makeProxy({ [POLICY_BINDING]: limitJson });
   try {
@@ -836,13 +836,13 @@ test("concurrency limit: tcpMaxConcurrent=1 denies the second connect", async ()
     await p1.abortAll();
     await first; // teardown on pipe error — resolves, never hangs
   } finally {
-    delete globalThis.__vrtTestSocketConnect;
+    delete globalThis.__ofTestSocketConnect;
   }
 });
 
 test("connect timeout: opened that never resolves → connect_timeout deny", async () => {
   const upstream = deadSocket({ opened: new Promise(() => {}) });
-  globalThis.__vrtTestSocketConnect = () => upstream;
+  globalThis.__ofTestSocketConnect = () => upstream;
   const json = JSON.stringify({ ...POLICY, tcpConnectTimeoutMs: 1_000 });
   try {
     await assert.rejects(
@@ -851,13 +851,13 @@ test("connect timeout: opened that never resolves → connect_timeout deny", asy
     );
     assert.equal(upstream.closed, true);
   } finally {
-    delete globalThis.__vrtTestSocketConnect;
+    delete globalThis.__ofTestSocketConnect;
   }
 });
 
 test("idle timeout: silent pipes → idle_timeout deny + upstream close", async () => {
   const pair = socketPair("w.example:43");
-  globalThis.__vrtTestSocketConnect = () => pair.upstream;
+  globalThis.__ofTestSocketConnect = () => pair.upstream;
   const json = JSON.stringify({ ...POLICY, tcpIdleTimeoutMs: 1_000 });
   try {
     await assert.rejects(
@@ -867,7 +867,7 @@ test("idle timeout: silent pipes → idle_timeout deny + upstream close", async 
     assert.equal(pair.upstream.closed, true);
   } finally {
     await pair.abortAll();
-    delete globalThis.__vrtTestSocketConnect;
+    delete globalThis.__ofTestSocketConnect;
   }
 });
 
@@ -875,7 +875,7 @@ test("upstream refusal → EGRESS_UPSTREAM class, socket closed", async () => {
   const upstream = deadSocket({
     opened: Promise.reject(new Error("connect ECONNREFUSED 93.184.216.34:43")),
   });
-  globalThis.__vrtTestSocketConnect = () => upstream;
+  globalThis.__ofTestSocketConnect = () => upstream;
   let closed = false;
   try {
     await assert.rejects(
@@ -885,7 +885,7 @@ test("upstream refusal → EGRESS_UPSTREAM class, socket closed", async () => {
     assert.equal(upstream.closed, true);
     assert.equal(closed, true);
   } finally {
-    delete globalThis.__vrtTestSocketConnect;
+    delete globalThis.__ofTestSocketConnect;
   }
 });
 
@@ -1012,7 +1012,7 @@ test("builtin denied names cannot be removed by config", () => {
 });
 
 // ── Cross-language contract: contract/egress-deny-ranges.json ────────
-// The fixture is rendered by vrt-config from its authoritative
+// The fixture is rendered by of-config from its authoritative
 // egress::{IPV4,IPV6}_DENY_RANGES / EMBEDDED_IPV4_PREFIXES tables. For
 // every declared range we probe first, last, first-1, last+1 and assert
 // evaluateTarget's code equals the fixture-computed expectation — so a
@@ -1153,7 +1153,7 @@ test("contract fixture: TS deny table ≡ fixture, 4 probes per range", () => {
   assert.ok(probes >= 100, `probe coverage too thin: ${probes}`);
 });
 
-// ── vrt-no-network / DenyAll ─────────────────────────────────────────
+// ── of-no-network / DenyAll ─────────────────────────────────────────
 test("DenyAll: fetch is a typed 403, connect throws and closes", async () => {
   const { DenyAll } = await import(facadeModule("egress/deny.js"));
   const { DENIED_HEADER: DENY_HDR, DENY_CODE } = await import(
@@ -1174,7 +1174,7 @@ const INTERNAL_POLICY = {
   ...POLICY,
   internalTcpTargets: [
     {
-      host: "hd0123456789abcdef01234567.hyperdrive.vrt.internal",
+      host: "hd0123456789abcdef01234567.hyperdrive.of.internal",
       port: 5432,
       kind: "pg-v1",
       upstreamHost: "127.0.0.1",
@@ -1186,22 +1186,22 @@ const INTERNAL_POLICY = {
 test("MIG-15: synthetic internal host routes internally with pinned upstream", async () => {
   const policy = parseEgressPolicy(JSON.stringify(INTERNAL_POLICY));
   assert.notEqual(policy, null);
-  const d = evaluateTcpTarget("hd0123456789abcdef01234567.hyperdrive.vrt.internal:5432", policy);
+  const d = evaluateTcpTarget("hd0123456789abcdef01234567.hyperdrive.of.internal:5432", policy);
   assert.equal(d.allow, true);
   assert.equal(d.internal.upstreamHost, "127.0.0.1");
   assert.equal(d.internal.upstreamPort, 19543);
   // A NON-declared sibling synthetic name still dies on denied_name.
-  const other = evaluateTcpTarget("hd9999.hyperdrive.vrt.internal:5432", policy);
+  const other = evaluateTcpTarget("hd9999.hyperdrive.of.internal:5432", policy);
   assert.equal(other.allow, false);
   assert.equal(other.code, "port"); // port list runs before name checks
   // Wrong port on the declared host does not take the internal route.
-  const wrongPort = evaluateTcpTarget("hd0123456789abcdef01234567.hyperdrive.vrt.internal:5433", policy);
+  const wrongPort = evaluateTcpTarget("hd0123456789abcdef01234567.hyperdrive.of.internal:5433", policy);
   assert.equal(wrongPort.allow, false);
 });
 
-test("MIG-15: connect() dials INTERNAL_NET and writes the VRT-PG1 preamble first", async () => {
+test("MIG-15: connect() dials INTERNAL_NET and writes the OF-PG1 preamble first", async () => {
   const dialed = [];
-  const pair = socketPair("hd0123456789abcdef01234567.hyperdrive.vrt.internal:5432");
+  const pair = socketPair("hd0123456789abcdef01234567.hyperdrive.of.internal:5432");
   const env = {
     [POLICY_BINDING]: JSON.stringify(INTERNAL_POLICY),
     INTERNAL_NET: {
@@ -1225,7 +1225,7 @@ test("MIG-15: connect() dials INTERNAL_NET and writes the VRT-PG1 preamble first
   const first = await reader.read();
   assert.equal(
     Buffer.from(first.value).toString(),
-    "VRT-PG1 hd0123456789abcdef01234567\n",
+    "OF-PG1 hd0123456789abcdef01234567\n",
     "preamble carries the first-label binding id before any tenant byte",
   );
   pair.abortAll();
@@ -1234,7 +1234,7 @@ test("MIG-15: connect() dials INTERNAL_NET and writes the VRT-PG1 preamble first
 
 test("MIG-15: connect() without the INTERNAL_NET binding fails closed (config)", async () => {
   const env = { [POLICY_BINDING]: JSON.stringify(INTERNAL_POLICY) };
-  const pair = socketPair("hd0123456789abcdef01234567.hyperdrive.vrt.internal:5432");
+  const pair = socketPair("hd0123456789abcdef01234567.hyperdrive.of.internal:5432");
   let closed = false;
   await assert.rejects(
     new EgressProxy({ props: {} }, env)
@@ -1248,13 +1248,13 @@ test("MIG-15: internalTcpTargets schema fails closed on malformed entries", () =
     const doc = { ...POLICY, internalTcpTargets: [mut] };
     assert.equal(parseEgressPolicy(JSON.stringify(doc)), null);
   };
-  bad({ host: "x.hyperdrive.vrt.internal", port: 5432, kind: "pg-v1", upstreamHost: 19543, upstreamPort: "127.0.0.1" }); // swapped types
-  bad({ host: "x.hyperdrive.vrt.internal", port: 5432, kind: "pg-v1", upstreamHost: "127.0.0.1" }); // missing upstreamPort
+  bad({ host: "x.hyperdrive.of.internal", port: 5432, kind: "pg-v1", upstreamHost: 19543, upstreamPort: "127.0.0.1" }); // swapped types
+  bad({ host: "x.hyperdrive.of.internal", port: 5432, kind: "pg-v1", upstreamHost: "127.0.0.1" }); // missing upstreamPort
   bad({ host: "localhost", port: 5432, kind: "pg-v1", upstreamHost: "127.0.0.1", upstreamPort: 19543 }); // builtin-denied host
-  bad({ host: "x.hyperdrive.vrt.internal", port: 0, kind: "pg-v1", upstreamHost: "127.0.0.1", upstreamPort: 19543 });
-  bad({ host: "x.hyperdrive.vrt.internal", port: 5432, kind: "pg-v1", upstreamHost: "127.0.0.1", upstreamPort: 19543, extra: 1 });
-  bad({ host: "x.hyperdrive.vrt.internal", port: 5432, upstreamHost: "127.0.0.1", upstreamPort: 19543 }); // missing kind
-  bad({ host: "x.hyperdrive.vrt.internal", port: 5432, kind: "pg-v2", upstreamHost: "127.0.0.1", upstreamPort: 19543 }); // unknown kind
+  bad({ host: "x.hyperdrive.of.internal", port: 0, kind: "pg-v1", upstreamHost: "127.0.0.1", upstreamPort: 19543 });
+  bad({ host: "x.hyperdrive.of.internal", port: 5432, kind: "pg-v1", upstreamHost: "127.0.0.1", upstreamPort: 19543, extra: 1 });
+  bad({ host: "x.hyperdrive.of.internal", port: 5432, upstreamHost: "127.0.0.1", upstreamPort: 19543 }); // missing kind
+  bad({ host: "x.hyperdrive.of.internal", port: 5432, kind: "pg-v2", upstreamHost: "127.0.0.1", upstreamPort: 19543 }); // unknown kind
 });
 
 test("MIG-15: policies predating internalTcpTargets still parse (rolling upgrade)", () => {

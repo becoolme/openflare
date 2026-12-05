@@ -1,7 +1,7 @@
 //! Standalone container usage → `containers` in the cell report.
 //!
 //! The container agent writes cumulative counters to `<standalone dir>/usage.json`
-//! (`vrt-container-agent` `standalone::usage`). This reader turns them into
+//! (`of-container-agent` `standalone::usage`). This reader turns them into
 //! per-window deltas; memory stays a gauge. cell-controller does not depend on the
 //! agent crate, so [`UsageFile`] mirrors its JSON shape and the tests lock
 //! both sides to the same fixture text.
@@ -177,7 +177,7 @@ impl ContainerUsageReader {
 mod tests {
     use super::*;
 
-    /// Verbatim from vrt-container-agent `usage_json_shape_is_stable`.
+    /// Verbatim from of-container-agent `usage_json_shape_is_stable`.
     const FIXTURE: &str = r#"{
   "sampledAtMs": 1700000000000,
   "instances": [

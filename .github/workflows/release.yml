@@ -29,7 +29,7 @@ jobs:
           # the binaries dynamically link glibc, and artifacts built on
           # 24.04 do not run on Debian 12 / Ubuntu 22.04. One job per
           # platform: the runtime pack
-          # builds the heavy vrt-* binaries, and two full target trees on
+          # builds the heavy of-* binaries, and two full target trees on
           # one runner would crowd its disk.
           - { os: ubuntu-22.04, target: x86_64-unknown-linux-gnu, name: linux-x64 }
           - { os: ubuntu-22.04-arm, target: aarch64-unknown-linux-gnu, name: linux-arm64 }
@@ -49,7 +49,7 @@ jobs:
         with:
           key: ${{ matrix.target }}
 
-      # `of dev` needs vrt-host / vrt-provider / vrt-sql and the facade
+      # `of dev` needs of-host / of-provider / of-sql and the facade
       # modules next to workerd. They ship as one per-platform
       # `of-runtime-<platform>.tar.gz`; its sha256 is baked into `of`
       # (OF_RUNTIME_SHA256), which downloads and verifies the pack on the
@@ -57,16 +57,16 @@ jobs:
       - name: Build runtime pack
         run: |
           cargo build --release --locked --target ${{ matrix.target }} \
-            -p vrt-host --bin vrt-host \
-            -p vrt-provider --bin vrt-provider \
-            -p vrt-sql --bin vrt-sql
+            -p of-host --bin of-host \
+            -p of-provider --bin of-provider \
+            -p of-sql --bin of-sql
           stage="$RUNNER_TEMP/of-runtime"
           rm -rf "$stage"
           mkdir -p "$stage/bin" "$stage/facade" dist
-          for b in vrt-host vrt-provider vrt-sql; do
+          for b in of-host of-provider of-sql; do
             cp "target/${{ matrix.target }}/release/$b" "$stage/bin/"
           done
-          # Same facade layout as the vrt-local image (/usr/share/vrt/facade).
+          # Same facade layout as the of-local image (/usr/share/of/facade).
           cp facade/manifest.json "$stage/facade/"
           cp -R facade/dist facade/kitesurf-public "$stage/facade/"
           tar -C "$stage" -czf "dist/of-runtime-${{ matrix.name }}.tar.gz" bin facade
@@ -85,7 +85,7 @@ jobs:
           test -n "$OF_RUNTIME_SHA256"
           cargo build --release --locked --manifest-path of-bundler/Cargo.toml --target ${{ matrix.target }}
           OF_EMBED_BUNDLER="$PWD/of-bundler/target/${{ matrix.target }}/release/of-bundler" \
-            cargo build --release --locked -p vrt-local --bin of --target ${{ matrix.target }}
+            cargo build --release --locked -p of-local --bin of --target ${{ matrix.target }}
           cp "target/${{ matrix.target }}/release/of" "dist/of-${{ matrix.name }}"
 
       - name: Checksums

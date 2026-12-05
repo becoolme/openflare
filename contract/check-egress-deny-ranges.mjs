@@ -82,7 +82,7 @@ const doc = {
     const t = v6CidrCanonical(base, bits);
     return t;
   }),
-  generatedBy: "vrt-config egress.rs deny-range tables (single source of truth)",
+  generatedBy: "of-config egress.rs deny-range tables (single source of truth)",
   ipv4: rows(IPV4_DENY, false),
   ipv6: rows(IPV6_DENY, true),
   schemaVersion: 1,
@@ -98,7 +98,7 @@ if (process.argv.includes("--write")) {
 const golden = readFileSync(FIXTURE_PATH, "utf8");
 if (golden !== rendered) {
   console.error("contract fixture drifted: egress-deny-ranges.json != dist ip.js tables");
-  console.error("regenerate via UPDATE_GOLDEN=1 cargo test -p vrt-config (Rust is source of truth)");
+  console.error("regenerate via UPDATE_GOLDEN=1 cargo test -p of-config (Rust is source of truth)");
   process.exit(1);
 }
 console.log("contract fixture matches dist ip.js tables");

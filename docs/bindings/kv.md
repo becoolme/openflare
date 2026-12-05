@@ -1,6 +1,6 @@
 # KV
 
-Workers KV namespaces bound to `env.*`, served by `vrt-provider` through
+Workers KV namespaces bound to `env.*`, served by `of-provider` through
 the vendored `KVNamespace` facade entrypoint.
 
 **Status: Drop-in**
@@ -18,7 +18,7 @@ From `examples/standalone-wrangler/wrangler.jsonc`:
 }
 ```
 
-Native `vrt.toml` equivalent (`examples/standalone-kv-assets/vrt.toml`):
+Native `of.toml` equivalent (`examples/standalone-kv-assets/of.toml`):
 
 ```toml
 [bindings]
@@ -30,14 +30,14 @@ kv = { CACHE = "demo-ns" }
 - `facade-kv` — a system worker inside the tenant's workerd process,
   exposing the `KVNamespace` entrypoint (vendored from
   `third_party/open-compute`).
-- `vrt-provider` — serves `/internal/bindings/v1/kv/{namespace}/{op}`
+- `of-provider` — serves `/internal/bindings/v1/kv/{namespace}/{op}`
   (`op` ∈ `get`, `get-with-metadata`, `get-many`, `put`, `delete`,
   `list`), authorizes every call against the signed `compute.desired`
   snapshot, and owns the data on the configured backend.
 
 ## Backends
 
-Selected in `vrt-provider.toml` (`vrt-provider/src/config.rs`); `[kv]`
+Selected in `of-provider.toml` (`of-provider/src/config.rs`); `[kv]`
 and `[kvrocks]` are mutually exclusive — configuring both is rejected at
 startup. With neither configured, KV operations fail closed with
 `RESOURCE_UNAVAILABLE`.
@@ -47,7 +47,7 @@ startup. With neither configured, KV operations fail closed with
 | Filesystem | `[kv] dir = "…"` | Layout `<dir>/<tenant>/<namespace>/<sha256(key)>`; `0700` directories, atomic writes; same keyset ordering and pagination as the in-memory implementation. |
 | Kvrocks | `[kvrocks] url` or `urlEnv` | Any Redis-protocol store; per-command and connect timeouts, one bounded read retry. |
 
-An in-memory provider (`vrt-provider/src/kv/memory.rs`) exists for unit
+An in-memory provider (`of-provider/src/kv/memory.rs`) exists for unit
 and integration tests only — it is not selectable from the daemon
 config.
 
@@ -66,7 +66,7 @@ config.
 - API surface: `get`, `getWithMetadata`, bulk `get` (up to 100 keys),
   `put` (`expiration`, `expirationTtl`, `metadata`), `delete`, `list`
   with a signed, TTL'd cursor.
-- Limits (`vrt-provider/src/limits.rs`): key ≤ 512 B, value ≤ 25 MiB,
+- Limits (`of-provider/src/limits.rs`): key ≤ 512 B, value ≤ 25 MiB,
   metadata ≤ 1024 B, `list` `limit` ≤ 1000, bulk get ≤ 100 keys and ≤
   25 MiB of response, `expirationTtl` ≥ 60 s, `expiration` ≥ now + 60 s.
 
@@ -140,15 +140,15 @@ Any `kv_namespaces[]` key other than `binding`, `id`, `preview_id` and
 `remote` fails the deploy:
 
 ```
-[VRT_CONFIG_UNSUPPORTED_FIELD] kv_namespaces[0].<key> is not supported by the VRT runtime (kv_namespaces[0].<key>)
+[OF_CONFIG_UNSUPPORTED_FIELD] kv_namespaces[0].<key> is not supported by the OF runtime (kv_namespaces[0].<key>)
 ```
 
 ## Examples and tests
 
-- `examples/standalone-kv-assets` — KV namespace in a `vrt.toml` project.
+- `examples/standalone-kv-assets` — KV namespace in a `of.toml` project.
 - `examples/standalone-wrangler` — `kv_namespaces` in `wrangler.jsonc`.
 - `facade/test/kv.test.mjs` — facade KV contract tests.
-- `vrt-provider/tests/protocol_kv.rs` — provider protocol tests.
-- `vrt-provider/tests/fs_backends.rs` — filesystem backend tests.
-- `vrt-provider/tests/kvrocks.rs` — Kvrocks backend tests.
-- `vrt-provider/tests/kv_memory.rs` — shared keyset/pagination semantics tests.
+- `of-provider/tests/protocol_kv.rs` — provider protocol tests.
+- `of-provider/tests/fs_backends.rs` — filesystem backend tests.
+- `of-provider/tests/kvrocks.rs` — Kvrocks backend tests.
+- `of-provider/tests/kv_memory.rs` — shared keyset/pagination semantics tests.

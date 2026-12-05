@@ -9,7 +9,7 @@
 # Optional:  WRANGLER (default "wrangler"), CF_STATE (teardown ledger),
 #            CF_SUBDOMAIN (workers.dev subdomain fallback)
 #
-# Prints VRT_CASE_HOSTNAME=<host> on stdout — the runner uses it as the
+# Prints OF_CASE_HOSTNAME=<host> on stdout — the runner uses it as the
 # per-case request Host.
 set -euo pipefail
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"

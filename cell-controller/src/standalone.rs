@@ -4,7 +4,7 @@
 //! the tenant-scoped standalone content (`networks`,
 //! `standaloneContainers`) plus the top-level `containerDeletions`
 //! tombstones into ONE document and hands it to the co-located
-//! `vrt-container-runner` as `<dir>/assignment.json` (tmp+fsync+rename,
+//! `of-container-runner` as `<dir>/assignment.json` (tmp+fsync+rename,
 //! 0600). The runner never sees the signed envelope: the controller is the
 //! verification boundary, and the projection only narrows already-signed
 //! authority.
@@ -118,7 +118,7 @@ impl FileStandaloneSink {
 impl StandaloneSink for FileStandaloneSink {
     fn deliver(&self, assignment: &StandaloneAssignment) -> Result<(), StandaloneError> {
         let bytes = serde_json::to_vec(assignment).map_err(|_| StandaloneError::Write)?;
-        vrt_securefs::atomic_write(&self.path(), &bytes, 0o600).map_err(|e| {
+        of_securefs::atomic_write(&self.path(), &bytes, 0o600).map_err(|e| {
             tracing::warn!(error = %e, dir = %self.dir.display(), "standalone assignment write failed");
             StandaloneError::Write
         })

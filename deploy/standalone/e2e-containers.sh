@@ -9,25 +9,25 @@ set -euo pipefail
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 cd "$HERE"
 
-PROJECT="vrt-containers-e2e-$$"
+PROJECT="of-containers-e2e-$$"
 # The deterministic workerd session is derived from the tenant. Give every
 # e2e invocation its own tenant so concurrent/failed runs cannot adopt or
 # count one another's containers.
-TENANT="${VRT_TENANT:-e2e$$}"
-export VRT_TENANT="$TENANT"
-TENANT_SESSION="vrt-$(printf '%s' "$TENANT" | shasum -a 256 | awk '{print $1}')"
+TENANT="${OF_TENANT:-e2e$$}"
+export OF_TENANT="$TENANT"
+TENANT_SESSION="of-$(printf '%s' "$TENANT" | shasum -a 256 | awk '{print $1}')"
 PEER_TENANT="${TENANT}peer"
-PEER_SESSION="vrt-$(printf '%s' "$PEER_TENANT" | shasum -a 256 | awk '{print $1}')"
-PORT="${VRT_PORT:-18089}"
+PEER_SESSION="of-$(printf '%s' "$PEER_TENANT" | shasum -a 256 | awk '{print $1}')"
+PORT="${OF_PORT:-18089}"
 # Keep the ownership-backstop assertions bounded in development while still
 # requiring multiple sweeps beyond expiry. These are compose inputs, so export
 # them before docker compose renders the overlay.
-export VRT_REAPER_INACTIVITY_TIMEOUT_MS="${VRT_REAPER_INACTIVITY_TIMEOUT_MS:-5000}"
-export VRT_REAPER_SWEEP_INTERVAL_MS="${VRT_REAPER_SWEEP_INTERVAL_MS:-1000}"
+export OF_REAPER_INACTIVITY_TIMEOUT_MS="${OF_REAPER_INACTIVITY_TIMEOUT_MS:-5000}"
+export OF_REAPER_SWEEP_INTERVAL_MS="${OF_REAPER_SWEEP_INTERVAL_MS:-1000}"
 BASE_URL="http://127.0.0.1:${PORT}"
-INTERCEPTOR="${VRT_CONTAINER_INTERCEPTOR_IMAGE:-cloudflare/proxy-everything@sha256:2ad982cde47939c10567677746361c7d5cccd029c75a4ab109860e2323bc7608}"
-APP_IMAGE="${VRT_CONTAINER_APP_IMAGE:-nginx@sha256:7fc0fb4af7bf006aeb31aea88069976060f8f0a0a86b667126742cc17f4e31ae}"
-SOCAT_IMAGE="${VRT_CONTAINER_SOCAT_IMAGE:-alpine/socat:1.8.0.3}"
+INTERCEPTOR="${OF_CONTAINER_INTERCEPTOR_IMAGE:-cloudflare/proxy-everything@sha256:2ad982cde47939c10567677746361c7d5cccd029c75a4ab109860e2323bc7608}"
+APP_IMAGE="${OF_CONTAINER_APP_IMAGE:-nginx@sha256:7fc0fb4af7bf006aeb31aea88069976060f8f0a0a86b667126742cc17f4e31ae}"
+SOCAT_IMAGE="${OF_CONTAINER_SOCAT_IMAGE:-alpine/socat:1.8.0.3}"
 
 case "${WORKERD_SOURCE:-}" in
   file) : "${WORKERD_SHA256:?WORKERD_SHA256 required when WORKERD_SOURCE=file}" ;;
@@ -37,7 +37,7 @@ esac
 
 export WORKERD_SOURCE WORKERD_SHA256="${WORKERD_SHA256:-}" \
   WORKERD_IMAGE="${WORKERD_IMAGE:-}" \
-  VRT_CONTAINER_INTERCEPTOR_IMAGE="$INTERCEPTOR" VRT_PORT="$PORT"
+  OF_CONTAINER_INTERCEPTOR_IMAGE="$INTERCEPTOR" OF_PORT="$PORT"
 
 DC=(docker compose -p "$PROJECT" -f docker-compose.yml -f docker-compose.containers.yml)
 SESSION=""
@@ -46,7 +46,7 @@ cleanup() {
   local rc=$?
   if [ "$rc" -ne 0 ]; then
     echo "=== containers e2e FAILED — service logs follow ===" >&2
-    for svc in vrt-init vrt vrt-host vrt-provider vrt-sql vrt-container-agent; do
+    for svc in of-init of of-host of-provider of-sql of-container-agent; do
       echo "--- $svc ---" >&2
       "${DC[@]}" logs --no-color --tail=200 "$svc" >&2 || true
     done
@@ -92,7 +92,7 @@ remove_session_containers() {
 wait_firewall_rule_absent() {
   local interface="$1"
   for _ in $(seq 1 30); do
-    if ! "${DC[@]}" exec -T vrt-container-agent /usr/sbin/iptables -S DOCKER-USER 2>/dev/null | grep -Fq -- "$interface"; then
+    if ! "${DC[@]}" exec -T of-container-agent /usr/sbin/iptables -S DOCKER-USER 2>/dev/null | grep -Fq -- "$interface"; then
       return 0
     fi
     sleep 1
@@ -112,7 +112,7 @@ step "pull auxiliary probe image"
 docker pull "$SOCAT_IMAGE" >/dev/null
 
 step "compose up --wait (project $PROJECT)"
-if [ "${VRT_USE_EXISTING_IMAGE:-0}" = "1" ]; then
+if [ "${OF_USE_EXISTING_IMAGE:-0}" = "1" ]; then
   "${DC[@]}" up -d --no-build --wait
 else
   "${DC[@]}" up -d --build --wait
@@ -120,42 +120,42 @@ fi
 
 # Iteration hook for debugging: replace only the management CLI inside the
 # already-built image. Final acceptance must run without this override.
-if [ -n "${VRT_OF_BINARY:-}" ]; then
+if [ -n "${OF_BINARY:-}" ]; then
   step "inject development of binary"
-  docker cp "${VRT_OF_BINARY}" "$PROJECT-vrt-1:/usr/local/bin/of"
+  docker cp "${OF_BINARY}" "$PROJECT-of-1:/usr/local/bin/of"
 fi
-if [ -n "${VRT_HOST_BINARY:-}" ]; then
-  step "inject development vrt-host binary"
-  docker cp "${VRT_HOST_BINARY}" "$PROJECT-vrt-host-1:/usr/local/bin/vrt-host"
-  "${DC[@]}" restart vrt-host >/dev/null
+if [ -n "${OF_HOST_BINARY:-}" ]; then
+  step "inject development of-host binary"
+  docker cp "${OF_HOST_BINARY}" "$PROJECT-of-host-1:/usr/local/bin/of-host"
+  "${DC[@]}" restart of-host >/dev/null
   healthy=0
   for _ in $(seq 1 45); do
-    if [ "$(docker inspect "$PROJECT-vrt-host-1" --format '{{.State.Health.Status}}' 2>/dev/null || true)" = "healthy" ]; then
+    if [ "$(docker inspect "$PROJECT-of-host-1" --format '{{.State.Health.Status}}' 2>/dev/null || true)" = "healthy" ]; then
       healthy=1
       break
     fi
     sleep 1
   done
-  [ "$healthy" = 1 ] || { echo "vrt-host did not become healthy after binary injection" >&2; exit 1; }
+  [ "$healthy" = 1 ] || { echo "of-host did not become healthy after binary injection" >&2; exit 1; }
 fi
-if [ -n "${VRT_AGENT_SUPERVISOR_BINARY:-}" ]; then
+if [ -n "${OF_AGENT_SUPERVISOR_BINARY:-}" ]; then
   step "inject development container-agent supervisor binary"
-  docker cp "${VRT_AGENT_SUPERVISOR_BINARY}" \
-    "$PROJECT-vrt-container-agent-1:/usr/local/bin/vrt-container-agent-supervisor"
-  "${DC[@]}" restart vrt-container-agent >/dev/null
+  docker cp "${OF_AGENT_SUPERVISOR_BINARY}" \
+    "$PROJECT-of-container-agent-1:/usr/local/bin/of-container-agent-supervisor"
+  "${DC[@]}" restart of-container-agent >/dev/null
 fi
 
 step "stage standalone-container worker"
-"${DC[@]}" exec -T vrt sh -c 'rm -rf /tmp/examples && mkdir -p /tmp/examples'
-"${DC[@]}" cp ../../examples/standalone-container vrt:/tmp/examples/
+"${DC[@]}" exec -T of sh -c 'rm -rf /tmp/examples && mkdir -p /tmp/examples'
+"${DC[@]}" cp ../../examples/standalone-container of:/tmp/examples/
 
 step "deploy digest-pinned container worker"
-"${DC[@]}" exec -T vrt of deploy --root /data /tmp/examples/standalone-container
+"${DC[@]}" exec -T of of deploy --root /data /tmp/examples/standalone-container
 
 step "wait for host generation convergence"
 converged=0
 for _ in $(seq 1 60); do
-  if "${DC[@]}" exec -T vrt-host of probe --url http://127.0.0.1:9091/readyz >/dev/null 2>&1; then
+  if "${DC[@]}" exec -T of-host of probe --url http://127.0.0.1:9091/readyz >/dev/null 2>&1; then
     converged=1
     break
   fi
@@ -169,7 +169,7 @@ step "assert tenant descriptor projects maxInstances=1"
 # assertion cannot race the first install.
 descriptor=""
 for _ in $(seq 1 30); do
-  descriptor="$(${DC[@]} exec -T vrt sh -c 'cat /data/container-agent/descriptors/*.json' 2>/dev/null || true)"
+  descriptor="$(${DC[@]} exec -T of sh -c 'cat /data/container-agent/descriptors/*.json' 2>/dev/null || true)"
   if printf '%s' "$descriptor" | grep -q '"maxInstances":1'; then
     break
   fi
@@ -186,7 +186,7 @@ step "wait for tenant agent image preparation"
 # and descriptor existence are earlier signals and are not sufficient here.
 socket_ready=0
 for _ in $(seq 1 90); do
-  if "${DC[@]}" exec -T vrt sh -c 'test -S /data/container-agent/sockets/*.sock' 2>/dev/null; then
+  if "${DC[@]}" exec -T of sh -c 'test -S /data/container-agent/sockets/*.sock' 2>/dev/null; then
     socket_ready=1
     break
   fi
@@ -197,7 +197,7 @@ done
 step "startAndWaitForPort fetch through container"
 body=""
 for _ in $(seq 1 45); do
-  body="$(curl -sS --max-time 5 -H 'Host: container.vrt.local' "$BASE_URL/" 2>/dev/null || true)"
+  body="$(curl -sS --max-time 5 -H 'Host: container.of.local' "$BASE_URL/" 2>/dev/null || true)"
   if printf '%s' "$body" | grep -q '"status":200' && printf '%s' "$body" | grep -q '"nginx":true'; then
     break
   fi
@@ -230,7 +230,7 @@ done
 [ -n "$initial_app_id" ] || { echo "initial application container missing" >&2; exit 1; }
 
 step "assert maxInstances=1 rejects a second application instance"
-quota_body="$(curl -sS --max-time 12 -H 'Host: container.vrt.local' \
+quota_body="$(curl -sS --max-time 12 -H 'Host: container.of.local' \
   "$BASE_URL/?actor=two&action=start-and-monitor" 2>/dev/null || true)"
 printf 'quota response: %s\n' "$quota_body"
 printf '%s' "$quota_body" | grep -q '"rejected":true' || {
@@ -242,7 +242,7 @@ printf '%s' "$quota_body" | grep -q '"rejected":true' || {
 # transport/descriptor error before treating this as acceptance evidence.
 quota_log=""
 for _ in $(seq 1 20); do
-  quota_log="$(${DC[@]} logs --no-color vrt-container-agent 2>/dev/null || true)"
+  quota_log="$(${DC[@]} logs --no-color of-container-agent 2>/dev/null || true)"
   if printf '%s' "$quota_log" | grep -q 'container concurrency quota exceeded'; then
     break
   fi
@@ -267,7 +267,7 @@ app_count="$(session_app_count)"
 }
 
 step "assert destroying the first application releases the quota"
-destroy_body="$(curl -sS --max-time 8 -H 'Host: container.vrt.local' \
+destroy_body="$(curl -sS --max-time 8 -H 'Host: container.of.local' \
   "$BASE_URL/?actor=one&action=destroy" 2>/dev/null || true)"
 printf 'destroy response: %s\n' "$destroy_body"
 printf '%s' "$destroy_body" | grep -q '"destroyed":true' || { echo "first actor destroy failed" >&2; exit 1; }
@@ -283,7 +283,7 @@ done
 [ "$released" = 1 ] || { echo "first application container did not leave an active state" >&2; exit 1; }
 quota_retry=""
 for _ in $(seq 1 45); do
-  quota_retry="$(curl -sS --max-time 5 -H 'Host: container.vrt.local' "$BASE_URL/?actor=two" 2>/dev/null || true)"
+  quota_retry="$(curl -sS --max-time 5 -H 'Host: container.of.local' "$BASE_URL/?actor=two" 2>/dev/null || true)"
   if printf '%s' "$quota_retry" | grep -q '"status":200' && printf '%s' "$quota_retry" | grep -q '"nginx":true'; then
     break
   fi
@@ -331,7 +331,7 @@ network_mode="$(docker inspect -f '{{.HostConfig.NetworkMode}}' "$proxy_id")"
   exit 1
 }
 network_session="$(docker network inspect "$SESSION" -f '{{index .Labels "dev.workerd.session"}}' 2>/dev/null || true)"
-network_owner="$(docker network inspect "$SESSION" -f '{{index .Labels "vrt.container-agent.network"}}' 2>/dev/null || true)"
+network_owner="$(docker network inspect "$SESSION" -f '{{index .Labels "of.container-agent.network"}}' 2>/dev/null || true)"
 session_network_id="$(docker network inspect "$SESSION" -f '{{.Id}}')"
 session_interface="br-${session_network_id:0:12}"
 [ "$network_session" = "$SESSION" ] || { echo "tenant bridge session label mismatch" >&2; exit 1; }
@@ -340,8 +340,8 @@ echo "tenantBridge=$SESSION"
 
 step "assert cross-tenant east-west traffic is blocked"
 app_digest="${APP_IMAGE##*@}"
-peer_json="$(printf '{"schema":"vrt-container-tenant/v5","tenantId":"%s","imageDigests":["%s"],"imageReferences":{"%s":"%s"},"imageResources":{},"containerQuotas":{},"reaper":false}' "$PEER_TENANT" "$app_digest" "$app_digest" "$APP_IMAGE")"
-"${DC[@]}" exec -T vrt sh -c "printf '%s' '$peer_json' > '/data/container-agent/descriptors/$PEER_TENANT.json' && chmod 600 '/data/container-agent/descriptors/$PEER_TENANT.json'"
+peer_json="$(printf '{"schema":"of-container-tenant/v5","tenantId":"%s","imageDigests":["%s"],"imageReferences":{"%s":"%s"},"imageResources":{},"containerQuotas":{},"reaper":false}' "$PEER_TENANT" "$app_digest" "$app_digest" "$APP_IMAGE")"
+"${DC[@]}" exec -T of sh -c "printf '%s' '$peer_json' > '/data/container-agent/descriptors/$PEER_TENANT.json' && chmod 600 '/data/container-agent/descriptors/$PEER_TENANT.json'"
 peer_network_ready=0
 for _ in $(seq 1 30); do
   if docker network inspect "$PEER_SESSION" >/dev/null 2>&1; then
@@ -369,7 +369,7 @@ step "assert default container raw TCP egress is fail closed"
 # must not gain direct internet access merely because a container is running.
 # The host-network positive control proves the public endpoint is reachable;
 # the in-netns negative assertion proves the container default is fail closed.
-whois_host="${VRT_EGRESS_WHOIS_HOST:-whois.ripe.net}"
+whois_host="${OF_EGRESS_WHOIS_HOST:-whois.ripe.net}"
 whois_ip="$(python3 - "$whois_host" <<'PY'
 import socket, sys
 print(socket.getaddrinfo(sys.argv[1], 43, type=socket.SOCK_STREAM)[0][4][0])
@@ -384,7 +384,7 @@ egress80="$(docker run --rm --entrypoint sh --network "container:$proxy_id" "$SO
 echo "containerEgress=default-fail-closed hostControl=ok"
 # Remove the peer descriptor before the later ownership test so its scoped
 # network lifecycle is also exercised while the supervisor is healthy.
-"${DC[@]}" exec -T vrt sh -c "rm -f '/data/container-agent/descriptors/$PEER_TENANT.json'"
+"${DC[@]}" exec -T of sh -c "rm -f '/data/container-agent/descriptors/$PEER_TENANT.json'"
 peer_network_deleted=0
 for _ in $(seq 1 30); do
   if ! docker network inspect "$PEER_SESSION" >/dev/null 2>&1; then
@@ -397,12 +397,12 @@ done
 wait_firewall_rule_absent "$peer_interface" || { echo "peer tenant firewall rule was not reclaimed" >&2; exit 1; }
 
 step "assert descriptor enables ownership-aware reaper"
-descriptor="$(${DC[@]} exec -T vrt sh -c 'cat /data/container-agent/descriptors/*.json' 2>/dev/null || true)"
+descriptor="$(${DC[@]} exec -T of sh -c 'cat /data/container-agent/descriptors/*.json' 2>/dev/null || true)"
 printf '%s' "$descriptor" | grep -q '"reaper":true' || { echo "tenant descriptor did not enable reaper" >&2; exit 1; }
 
 step "managed container survives past backstop timeout"
-timeout_ms="${VRT_REAPER_INACTIVITY_TIMEOUT_MS:-300000}"
-sweep_ms="${VRT_REAPER_SWEEP_INTERVAL_MS:-5000}"
+timeout_ms="${OF_REAPER_INACTIVITY_TIMEOUT_MS:-300000}"
+sweep_ms="${OF_REAPER_SWEEP_INTERVAL_MS:-5000}"
 wait_seconds=$(( timeout_ms / 1000 + sweep_ms / 1000 + 2 ))
 # The script's development default is five seconds; an operator override
 # intentionally lengthens this wait so the assertion remains honest.
@@ -419,11 +419,11 @@ app_count="$(session_app_count)"
 }
 
 step "abrupt workerd loss is reclaimed by ownership backstop"
-# Disable restart first: otherwise Docker restarts vrt-host and workerd may
+# Disable restart first: otherwise Docker restarts of-host and workerd may
 # adopt the pair before the short development timeout, hiding the failure mode
 # this test is meant to enforce.
-docker update --restart=no "$PROJECT-vrt-host-1" >/dev/null
-docker kill --signal=KILL "$PROJECT-vrt-host-1" >/dev/null
+docker update --restart=no "$PROJECT-of-host-1" >/dev/null
+docker kill --signal=KILL "$PROJECT-of-host-1" >/dev/null
 reclaimed=0
 for _ in $(seq 1 30); do
   count="$(docker ps -q --filter "label=dev.workerd.session=$SESSION" | wc -l | tr -d ' ')"
@@ -436,9 +436,9 @@ done
 [ "$reclaimed" = 1 ] || { echo "orphaned container pair was not reclaimed after abrupt workerd loss" >&2; exit 1; }
 
 step "tenant removal reclaims the scoped bridge"
-# vrt-host is intentionally dead here, so removing its descriptor projects the
+# of-host is intentionally dead here, so removing its descriptor projects the
 # tenant removal case without the control plane immediately recreating it.
-"${DC[@]}" exec -T vrt sh -c 'rm -f /data/container-agent/descriptors/*.json'
+"${DC[@]}" exec -T of sh -c 'rm -f /data/container-agent/descriptors/*.json'
 network_deleted=0
 for _ in $(seq 1 30); do
   if ! docker network inspect "$SESSION" >/dev/null 2>&1; then

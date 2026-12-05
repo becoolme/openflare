@@ -9,8 +9,8 @@ or a Durable Object; the full contract lives in
 ## Wrangler configuration
 
 No wrangler key — `WebSocketPair` and the `webSocket` request path need
-no declaration. Tuning is host-side in `vrt-host.toml`
-(`vrt-host/src/config.rs`, `WebsocketConfig`; every key optional, the
+no declaration. Tuning is host-side in `of-host.toml`
+(`of-host/src/config.rs`, `WebsocketConfig`; every key optional, the
 whole section may be absent):
 
 ```toml
@@ -26,7 +26,7 @@ nothing is silently clamped.
 
 ## Where it runs
 
-- `vrt-host` ingress (`vrt-host/src/ingress.rs`) terminates the upgrade
+- `of-host` ingress (`of-host/src/ingress.rs`) terminates the upgrade
   and opens the workerd `websocket` connector on the worker's socket.
 - Session lifecycle lives in the ingress session registry; Durable
   Object sessions reach the actor through the same proxy path.
@@ -59,4 +59,4 @@ values are typed and range-checked at config load
 ## Examples and tests
 
 - `docs/ingress-websocket.md` — full contract.
-- `vrt-host/tests/ingress.rs` — ingress WebSocket/session tests.
+- `of-host/tests/ingress.rs` — ingress WebSocket/session tests.

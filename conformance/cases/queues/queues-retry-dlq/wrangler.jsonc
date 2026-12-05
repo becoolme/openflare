@@ -6,7 +6,7 @@
   "name": "conf-queues-retry-dlq",
   "main": "worker.js",
   "compatibility_date": "2024-09-25",
-  "routes": ["conf-queues-retry-dlq.vrt.local/*"],
+  "routes": ["conf-queues-retry-dlq.of.local/*"],
   "queues": {
     "producers": [{ "binding": "Q", "queue": "conf-q-retry" }],
     "consumers": [

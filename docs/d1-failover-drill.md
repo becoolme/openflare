@@ -23,8 +23,8 @@ opt-in `[d1sql].auto_failover` policy and a prepared follower.
    ```
 2. Stop the writer process/pod (not the follower).
 3. Watch:
-   - `vrt_cell_d1_auto_total{outcome="probe_failed"}` rises;
-   - after threshold, `vrt_cell_d1_auto_total{outcome="promoted"}` is 1;
+   - `of_cell_d1_auto_total{outcome="probe_failed"}` rises;
+   - after threshold, `of_cell_d1_auto_total{outcome="promoted"}` is 1;
    - control plane applies `D1_AUTO_PROMOTE` and publishes a new revision.
 4. Verify the writer moved:
    ```bash
@@ -32,7 +32,7 @@ opt-in `[d1sql].auto_failover` policy and a prepared follower.
      ./scripts/check-d1-writer-state.sh
    ```
 5. Replay the read/write queries through the worker binding. Writes must land on
-   the new writer; the old writer's next commit must fail with `VRT_FENCED`
+   the new writer; the old writer's next commit must fail with `OF_FENCED`
    (check its logs).
 6. Restart the old writer and confirm it **does not** take writes (the
    manifest CAS rejects its stale epoch).
@@ -45,7 +45,7 @@ opt-in `[d1sql].auto_failover` policy and a prepared follower.
   caught up; never point `writerAddr` at an epoch the manifest does not
   contain.
 - If `promote_failed` rises, keep the old writer resident, inspect
-  `vrt_cell_d1_promote_total{outcome="failed"}` and the follower logs, and do
+  `of_cell_d1_promote_total{outcome="failed"}` and the follower logs, and do
   not retry faster than `cooldown_secs`.
 
 ## Alerts

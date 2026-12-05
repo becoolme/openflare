@@ -7,7 +7,7 @@ import { assertBindingError, makeBackend, makeProps, jsonResponse, errorResponse
 
 const { PgTransport } = await import(facadeModule("facade-pg.js"));
 
-function pg(props = makeProps({ bindingId: "w-alpha-1~DB", namespaceResourceId: "vrtpg:tenant-7" }), handler) {
+function pg(props = makeProps({ bindingId: "w-alpha-1~DB", namespaceResourceId: "ofpg:tenant-7" }), handler) {
   const { fetcher, requests } = makeBackend(
     handler ?? (() => jsonResponse({ rows: [["1"]], rowCount: 1 })),
   );
@@ -67,7 +67,7 @@ test("fetch() acts as a neon() fetchFunction — body-only passthrough", async (
       "content-type": "application/json",
       // Forgery attempts must never reach the provider.
       "x-open-compute-worker-id": "evil",
-      "x-vrt-forge": "1",
+      "x-of-forge": "1",
     },
     body: JSON.stringify({ query: "select 1", params: [] }),
   });
@@ -75,7 +75,7 @@ test("fetch() acts as a neon() fetchFunction — body-only passthrough", async (
   assert.equal(resp.status, 200);
   const req = requests[0];
   assert.equal(req.headers["x-open-compute-worker-id"], "w-alpha-1");
-  assert.equal(req.headers["x-vrt-forge"], undefined);
+  assert.equal(req.headers["x-of-forge"], undefined);
 });
 
 test("fetch() batch form forwards {queries}", async () => {
@@ -94,7 +94,7 @@ test("fetch() batch form forwards {queries}", async () => {
 
 test("backend errors surface as typed binding errors", async () => {
   const { transport } = pg(
-    makeProps({ bindingId: "w-alpha-1~DB", namespaceResourceId: "vrtpg:t" }),
+    makeProps({ bindingId: "w-alpha-1~DB", namespaceResourceId: "ofpg:t" }),
     () => errorResponse("PG_WRITE_FENCED", 409),
   );
   await assertBindingError(transport.query("delete from t"), "PG_WRITE_FENCED");

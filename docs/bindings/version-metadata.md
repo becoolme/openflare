@@ -18,7 +18,7 @@ derive from the platform version record, `tag` from the deploy
 binding = "CF_VERSION_METADATA"
 ```
 
-Native `vrt.toml` equivalent — a single binding name:
+Native `of.toml` equivalent — a single binding name:
 
 ```toml
 [bindings]
@@ -27,13 +27,13 @@ versionMetadata = "CF_VERSION_METADATA"
 
 `binding` is the only accepted field — `id`/`tag`/`timestamp` are not
 config keys (they are version facts). Unknown keys fail closed
-(`VRT_CONFIG_UNSUPPORTED_FIELD version_metadata.<key>`).
+(`OF_CONFIG_UNSUPPORTED_FIELD version_metadata.<key>`).
 
 ## Provisioning the value
 
 Nothing to provision — the platform supplies the values at render:
 
-- `id` — the active version's `versionId` (`vrt_<sha256:28>`,
+- `id` — the active version's `versionId` (`of_<sha256:28>`,
   content-addressed over the version record: identical re-deploys
   keep the same id).
 - `tag` — the deploy's `--tag` (`of deploy --tag v1`); `""` when
@@ -100,7 +100,7 @@ construction.
 Only `binding` is accepted:
 
 ```
-[VRT_CONFIG_UNSUPPORTED_FIELD] version_metadata.tag is not supported by the VRT runtime
+[OF_CONFIG_UNSUPPORTED_FIELD] version_metadata.tag is not supported by the OF runtime
 ```
 
 `tag`/`timestamp` are deploy facts, not config — set the tag via
@@ -108,20 +108,20 @@ Only `binding` is accepted:
 
 ## Examples and tests
 
-- `vrt-config/tests/version_metadata_emit.rs` — json-binding emission
+- `of-config/tests/version_metadata_emit.rs` — json-binding emission
   with the worker's own version id, untagged `""` tag, absent-binding
   case.
-- `vrt-local` `version_metadata_binding_into_pack_shape` — normalize
+- `of-local` `version_metadata_binding_into_pack_shape` — normalize
   + pack-shape coverage (`binding` only, unknown keys rejected).
 
 ## Known differences from Cloudflare
 
 - Cloudflare mints a new version on every `versions upload` (even
-  byte-identical); VRT dedups by content identity, so `id` stays
+  byte-identical); OF dedups by content identity, so `id` stays
   stable across identical re-deploys (and `timestamp` keeps the first
   upload's instant). CF would report a fresh id/timestamp there.
-- Cloudflare's version id is an opaque platform id; VRT's
-  `vrt_<sha256:28>` is content-derived — format differs, semantics
+- Cloudflare's version id is an opaque platform id; OF's
+  `of_<sha256:28>` is content-derived — format differs, semantics
   (immutable version identifier) match.
 - CF tag sources: `wrangler versions upload --tag` / `--tag` on
-  deploy; VRT: `of deploy --tag`.
+  deploy; OF: `of deploy --tag`.

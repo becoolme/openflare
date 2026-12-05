@@ -2,7 +2,7 @@
   "name": "conf-assets-basic",
   "main": "worker.js",
   "compatibility_date": "2025-01-01",
-  "routes": ["conf-assets-basic.vrt.local/*"],
+  "routes": ["conf-assets-basic.of.local/*"],
   "assets": {
     "directory": "public",
     "binding": "ASSETS",

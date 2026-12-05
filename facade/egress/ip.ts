@@ -1,4 +1,4 @@
-// IPv4/IPv6 literal classification for the vrt egress policy (T6).
+// IPv4/IPv6 literal classification for the of egress policy (T6).
 //
 // IPv4 inputs reach this module already WHATWG-normalized to dotted
 // decimal — the URL parser canonicalizes every alternate spelling
@@ -38,7 +38,7 @@ export function parseIpv4(host: string): number | null {
 }
 
 // [base address, prefix bits, deny code]
-// Single source of truth lives in vrt-config `egress::IPV4_DENY_RANGES`
+// Single source of truth lives in of-config `egress::IPV4_DENY_RANGES`
 // and `contract/egress-deny-ranges.json` — this table is its byte-exact
 // mirror, drift-checked by the fixture probes in test/egress.test.mjs
 // and contract/check-egress-deny-ranges.mjs.

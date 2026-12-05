@@ -68,7 +68,7 @@ pub struct CellControllerDeps {
     /// policy is applied AND read-back verified — otherwise the cell
     /// ACKs `PARTIAL egress-policy-unavailable` and no tenant is
     /// delivered. `None` is only legal when egress is not required.
-    pub netpolicy: Option<vrt_config::netpolicy::RuntimeNetPolicy>,
+    pub netpolicy: Option<of_config::netpolicy::RuntimeNetPolicy>,
     /// Durable revision fence — `None` is permitted for tests but
     /// production must persist (restart without it re-opens the replay
     /// window). Persist failures are transient rejections, never ACKed
@@ -209,7 +209,7 @@ struct ControllerState {
     /// not-ready, wrong generation) is "unknown", NEVER "cleared":
     /// its previously-proven failures keep riding the aggregate until
     /// it proves the new state or leaves the inventory. Without this
-    /// a vrt-host restart made the reported set shrink to [] and the
+    /// a of-host restart made the reported set shrink to [] and the
     /// control plane recorded a false clean recovery (2026-11-17).
     last_pod_failures: BTreeMap<String, Vec<TenantFailure>>,
     /// The (revision, payload_digest) `last_pod_failures` is scoped to
@@ -557,7 +557,7 @@ impl CellController {
             .iter()
             .any(|t| !t.workers.is_empty());
         let mut table = assign_workers(&verified.payload, &pods);
-        // Standalone containers do not depend on vrt-host pods: hand the
+        // Standalone containers do not depend on of-host pods: hand the
         // runner its projection first (also when there are zero pods).
         let standalone_failure = self.deliver_standalone(
             &verified.payload,
@@ -1034,7 +1034,7 @@ impl CellController {
             // shape ONCE (bounded — the stripped report either lands
             // or returns the verdict the retry would have produced
             // anyway). The strip is gated on EXACTLY 400: a 409 is
-            // `VRT_ACK_TERMINAL`/digest mismatch — dropping the
+            // `OF_ACK_TERMINAL`/digest mismatch — dropping the
             // diagnostics there would fail open and lose the real
             // failure set.
             Err(AckError::Status(400)) if report.tenant_failures.is_some() => {
@@ -1181,7 +1181,7 @@ impl CellController {
             }
             return Ok(());
         };
-        let manifest = match vrt_config::netpolicy::render_network_policy(spec) {
+        let manifest = match of_config::netpolicy::render_network_policy(spec) {
             Ok(m) => m,
             Err(_) => {
                 // Spec is validated at config load; a render failure here
@@ -1407,7 +1407,7 @@ impl CellController {
         }
         // MIG-8: fold confirmed + retained sets into the aggregate —
         // an unconfirmed pod contributes its LAST PROVEN set, so a
-        // restarting vrt-host can never masquerade as "failures
+        // restarting of-host can never masquerade as "failures
         // cleared" (false APPLIED + tenantFailures: [] cleared real
         // exclusion marks in the incident).
         let mut tenant_failures = Vec::new();

@@ -69,8 +69,8 @@ export function checkoutName(repo, commit) {
   return `${slug}@${commit ? commit.slice(0, 12) : "HEAD"}`;
 }
 
-// `of dev` binds unix sockets under <dir>/.vrt; the longest is
-// .vrt/work/gen-0/sock/w_<32 hex>.sock (60 bytes) and AF_UNIX allows
+// `of dev` binds unix sockets under <dir>/.of; the longest is
+// .of/work/gen-0/sock/w_<32 hex>.sock (60 bytes) and AF_UNIX allows
 // ~100, so a project deeper than this runs from a short clone.
 export const SOCKET_SUFFIX = 60;
 export const SOCKET_MAX = 100;
@@ -241,7 +241,7 @@ async function runProject(p, opts, port) {
         : `cp -a --reflink=auto "${projDir}" "${runDir}"`;
     const e = await sh(cp, { cwd: opts.shortRoot, log: setupLog });
     if (e) return done(`copy to short dir: ${e}`);
-    fs.rmSync(path.join(runDir, dev.dir ?? ".", ".vrt"), { recursive: true, force: true });
+    fs.rmSync(path.join(runDir, dev.dir ?? ".", ".of"), { recursive: true, force: true });
     // A workspace member's deps are hoisted to an ancestor's node_modules,
     // which the copy leaves behind: link the nearest one in.
     if (!fs.existsSync(path.join(runDir, "node_modules"))) {

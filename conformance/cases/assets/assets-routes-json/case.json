@@ -8,7 +8,7 @@
     "https://developers.cloudflare.com/pages/functions/routing/",
     "https://developers.cloudflare.com/workers/static-assets/routing/advanced/html-handling/",
     "docs/bindings/static-assets.md",
-    "vrt-provider/tests/assets_fetch.rs",
+    "of-provider/tests/assets_fetch.rs",
     "facade/test/router.test.mjs"
   ],
   "steps": [

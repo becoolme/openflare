@@ -19,15 +19,15 @@
 //! stored out-of-band beyond the channel budget fails the op honestly
 //! (`RESULT_TOO_LARGE`) rather than being truncated or faked.
 
+use of_provider::error::ProviderError;
+use of_provider::kv::{frame, KvDataBackend, KvPutOptions};
+use of_provider::purge;
 use serde::Deserialize;
 use std::sync::Arc;
-use vrt_provider::error::ProviderError;
-use vrt_provider::kv::{frame, KvDataBackend, KvPutOptions};
-use vrt_provider::purge;
 
 use crate::execset::{CellOp, CellOpAck};
 
-/// Op-channel single-value budget (server `vrtLimits.ts` mirrors this).
+/// Op-channel single-value budget (server `ofLimits.ts` mirrors this).
 const KV_OP_MAX_VALUE_BYTES: usize = 1024 * 1024;
 /// Bulk op budgets — entry count and DECODED aggregate bytes.
 const KV_OP_BULK_MAX_ENTRIES: usize = 1000;
@@ -303,7 +303,13 @@ impl KvOpsExecutor {
         };
         match self
             .backend
-            .data_put(&p.scope.tenant_id, &p.scope.namespace_id, &key, &value, &options)
+            .data_put(
+                &p.scope.tenant_id,
+                &p.scope.namespace_id,
+                &key,
+                &value,
+                &options,
+            )
             .await
         {
             Ok(()) => done(op, serde_json::json!({ "stored": true })),
@@ -497,10 +503,10 @@ mod tests {
     use base64::Engine;
 
     const TENANT: &str = "team_abc123";
-    const NS: &str = "vrtkv_testns123";
+    const NS: &str = "ofkv_testns123";
 
     fn exec() -> KvOpsExecutor {
-        KvOpsExecutor::new(Arc::new(vrt_provider::kv::memory::MemoryKvProvider::new()))
+        KvOpsExecutor::new(Arc::new(of_provider::kv::memory::MemoryKvProvider::new()))
     }
 
     fn op(kind: &str, payload: serde_json::Value) -> CellOp {
@@ -573,7 +579,7 @@ mod tests {
             serde_json::json!({"tenantId":TENANT,"namespaceId":NS,"key":"k","extra":1}),
             serde_json::json!({"tenantId":"../escape","namespaceId":NS,"key":"k"}),
             serde_json::json!({"tenantId":TENANT,"namespaceId":"other-ns","key":"k"}),
-            serde_json::json!({"tenantId":TENANT,"namespaceId":"vrtkv_","key":"k"}),
+            serde_json::json!({"tenantId":TENANT,"namespaceId":"ofkv_","key":"k"}),
             serde_json::json!({"namespaceId":NS,"key":"k"}),
         ] {
             let a = e.execute(&op("KV_GET", bad)).await;

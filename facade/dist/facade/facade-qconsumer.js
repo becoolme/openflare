@@ -1,7 +1,7 @@
 import { WorkerEntrypoint } from "cloudflare:workers";
 import { drainToBuffer } from "./queue-wire.js";
 const DELIVERY_TIMEOUT_MS = 55_000;
-const DELIVERY_BUDGET_HEADER = "x-vrt-delivery-budget-ms";
+const DELIVERY_BUDGET_HEADER = "x-of-delivery-budget-ms";
 const DELIVERY_TIMEOUT_MIN_MS = 1_000;
 function deliveryTimeoutMs(raw) {
     if (raw === null || !/^[0-9]{1,9}$/.test(raw)) return DELIVERY_TIMEOUT_MS;
@@ -154,7 +154,7 @@ export class QueueConsumerFacade extends WorkerEntrypoint {
                 return dispatchError("dispatch body too large", 413);
             }
             const url = new URL(request.url);
-            if (request.method !== "POST" || url.pathname !== "/vrt/queue-dispatch") {
+            if (request.method !== "POST" || url.pathname !== "/of/queue-dispatch") {
                 logReject("bad_route", {});
                 return dispatchError("unsupported dispatch route", 404);
             }

@@ -30,10 +30,10 @@ requests the bundled store would.
 | --- | --- | --- | --- |
 | [`/workerd/kv.js`](#kv) | `KVNamespace` DO + local disk (optional cluster shard/blob mode) | `facade-kv` → provider → Kvrocks / fs | its props are `{namespace}` only — no signed identity, quota or metering; a DO disk is not a durable multi-cell store |
 | [`/workerd/r2.js`](#r2) | Objects as keys in a `bucket` service, no index | native `r2Bucket` → `facade-r2` → provider → S3 / fs | no conditional writes, multipart semantics, checksums or per-tenant quota; bucket service is a local store |
-| [`/workerd/queues.js`](#queues) | `QueueShard` DO + static consumer table | native `queue` → `facade-queue` + qconsumer → provider → `vrt-sql` | consumers are config-static; no control-plane registration, cross-cell dispatch, DLQ accounting or dedupe |
-| [`/workerd/d1.js`](#d1) | `D1Database` DO + SQLite | `cloudflare-internal:d1-api` → `facade-d1` → provider → `vrt-sql` | single copy, fake bookmarks, no migrations, no metering; see [D1](bindings/d1.md) |
+| [`/workerd/queues.js`](#queues) | `QueueShard` DO + static consumer table | native `queue` → `facade-queue` + qconsumer → provider → `of-sql` | consumers are config-static; no control-plane registration, cross-cell dispatch, DLQ accounting or dedupe |
+| [`/workerd/d1.js`](#d1) | `D1Database` DO + SQLite | `cloudflare-internal:d1-api` → `facade-d1` → provider → `of-sql` | single copy, fake bookmarks, no migrations, no metering; see [D1](bindings/d1.md) |
 | [`/workerd/ratelimit.js`](#rate-limiting) | in-memory fixed-window counters | `facade-ratelimit` (same semantics) | props cannot carry tenant identity; scope must come from host-injected props |
-| [`/workerd/cron.js`](#cron-triggers) | `Schedule` DO alarm, at-least-once | `cell-controller`/`vrt serve` cron runner + `cron-dispatcher` | schedule must come from the signed desired snapshot; delivery is at-most-once per minute slot with a claim log |
+| [`/workerd/cron.js`](#cron-triggers) | `Schedule` DO alarm, at-least-once | `cell-controller`/`of serve` cron runner + `cron-dispatcher` | schedule must come from the signed desired snapshot; delivery is at-most-once per minute slot with a claim log |
 | [`/workerd/workflows.js`](#workflows) | Workflows engine as a DO | **vendored** Cloudflare engine (same lineage) | same code, but we pin it ourselves and host one engine per (defining worker, workflow) on that worker's disk |
 | [`/workerd/secrets-store.js`](#secrets-store) | `env:<name>` lookup, no storage | **the bundled module, verbatim** | nothing to add: no backend, no identity |
 
@@ -46,7 +46,7 @@ local disk (`SHARD`, optional `BLOBS`/`BLOB_CACHE`/`CLUSTERED` for a
 cluster config). It has no authentication: whoever can reach the
 service can read the namespace.
 
-A tenant KV binding in VRT must carry a **signed** identity
+A tenant KV binding in OF must carry a **signed** identity
 (`bindingId`, `instanceId`, `permissions`, `resourceSpecGeneration`) so
 the provider can authorise and meter the call. workerd's native
 `kvNamespace` binding only carries `{namespace}` in its props, so we use
@@ -73,8 +73,8 @@ into the config (production defaults: batch 10, 5 s, 3 retries, …).
 Consumers therefore cannot change per deployment without a full config
 render, and there is no cross-cell dispatcher.
 
-VRT registers consumers per version in the control plane and delivers
-through a dispatcher onto `vrt-sql`, with DLQ, retry-delay and
+OF registers consumers per version in the control plane and delivers
+through a dispatcher onto `of-sql`, with DLQ, retry-delay and
 concurrency accounting. We still use workerd's native `queue` client.
 See [Queues](bindings/queues.md).
 
@@ -83,7 +83,7 @@ See [Queues](bindings/queues.md).
 `d1.js` is one SQLite-backed DO per database. Its own header says it:
 one copy, one object's throughput, SQLite's limits rather than D1's,
 bookmarks that cost no write and satisfy every session, no migrations.
-See [D1](bindings/d1.md) for the full comparison with `vrt-sql`.
+See [D1](bindings/d1.md) for the full comparison with `of-sql`.
 
 ### Rate limiting
 
@@ -100,7 +100,7 @@ See [Rate limiting](bindings/rate-limiting.md).
 runs once no matter how many cluster members load the config — but it is
 at-least-once, and the schedule lives in the rendered config.
 
-VRT takes schedules from the signed `compute.desired` snapshot, claims
+OF takes schedules from the signed `compute.desired` snapshot, claims
 each `(workerId, versionId, scheduleId, scheduledTime)` in a durable log
 (at-most-once per minute slot), dedupes again on an idempotency header,
 and wakes hibernated tenants. See [Cron Triggers](bindings/cron-triggers.md).
@@ -114,7 +114,7 @@ test. Vendoring lets us run one engine service per (defining worker,
 workflow) on that worker's disk, keep the engine version pinned
 independently of the workerd pin, and register the `zod.worker.js`
 extension module the engine imports. See [Workflows](bindings/workflows.md) and
-`vrt-config/system-workers/workflows/VENDOR.md`.
+`of-config/system-workers/workflows/VENDOR.md`.
 
 ### Secrets Store
 
