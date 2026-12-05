@@ -940,13 +940,12 @@ fn pack_selects_wrangler_environment_from_deploy_overrides() {
     let values: Vec<&str> = pkg.var_values.values().map(String::as_str).collect();
     assert_eq!(values, ["staging", "yes"]);
 
-    let err = match vrt_local::pack_with_resolver(&dir, &DeployOverrides::default(), "local", &|_| {
-        None
-    }) {
-        Ok(_) => panic!("named env must not silently use the base config"),
-        Err(err) => err,
-    };
-    assert!(format!("{err:?}").contains("named environments found"));
+    // Wrangler semantics: no `--env` → the top-level config is the
+    // default environment (env blocks stay dormant, no error).
+    let pkg = vrt_local::pack_with_resolver(&dir, &DeployOverrides::default(), "local", &|_| None)
+        .unwrap();
+    let values: Vec<&str> = pkg.var_values.values().map(String::as_str).collect();
+    assert_eq!(values, ["base"]);
 }
 
 // ---------- P3c-1: Durable Objects ----------

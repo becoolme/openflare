@@ -1458,11 +1458,16 @@ pub fn resolve_env(
     let envs = named_envs(cfg_obj);
     if env_name.is_none() {
         if !envs.is_empty() {
-            return Err(invalid_code(
-                "VRT_CONFIG_INVALID",
-                "env",
-                &format!("named environments found ({})", envs.join(", ")),
-            ));
+            // Wrangler semantics: without `--env` the top-level config
+            // IS the default environment — the env blocks stay dormant
+            // rather than erroring. Strip `env` like the selected path.
+            let mut resolved = Map::new();
+            for (k, v) in cfg_obj {
+                if k != "env" {
+                    resolved.insert(k.clone(), v.clone());
+                }
+            }
+            return Ok(Value::Object(resolved));
         }
         return Ok(cfg.clone());
     }
@@ -2061,6 +2066,9 @@ pub fn normalize_wrangler_config(cfg: &Value, file: &str) -> Result<Value, Proje
                     for k in e.keys() {
                         match k.as_str() {
                             "binding" | "bucket_name" => {}
+                            // Remote-preview-only naming; local emulation
+                            // keys on `bucket_name`, so accept and ignore.
+                            "preview_bucket_name" => {}
                             _ => return Err(unsupported(&format!("r2_buckets[{i}].{k}"), None)),
                         }
                     }
@@ -5864,7 +5872,7 @@ console.log("after the payload");
     }
 
     #[test]
-    fn wrangler_named_environment_requires_and_uses_selection() {
+    fn wrangler_named_environment_defaults_and_uses_selection() {
         let dir = tempfile::tempdir().unwrap();
         fs::write(
             dir.path().join("wrangler.json"),
@@ -5874,8 +5882,11 @@ console.log("after the payload");
         )
         .unwrap();
 
-        let err = load_worker_meta(dir.path()).expect_err("named env must be selected");
-        assert!(format!("{err:?}").contains("named environments found"));
+        // Wrangler semantics: no `--env` uses the top-level config as
+        // the default environment; the env blocks stay dormant.
+        let (base_meta, _) = load_worker_meta(dir.path()).unwrap();
+        assert_eq!(base_meta.vars.get("MODE").map(String::as_str), Some("base"));
+        assert!(!base_meta.vars.contains_key("ONLY_STAGING"));
 
         let (meta, source) = load_worker_meta_for_env(dir.path(), Some("staging")).unwrap();
         assert_eq!(source, MetaSource::Wrangler("wrangler.json".into()));
