@@ -177,6 +177,38 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         None => None,
     };
+    // BROWSER_RUN: control-plane quick-action bridge through tenant ingress.
+    // The bit is separate from `browser`: serving tenant CDP bindings does
+    // not imply this cell accepts control-plane-initiated execution. One
+    // loopback ingress base can name exactly one co-located host pod; on a
+    // multi-pod cell there is no honest rendezvous target, so the capability
+    // stays off rather than guessing (fail closed).
+    let browser_run_exec = match &config.browser_run {
+        Some(cfg) if config.pods.len() == 1 => {
+            let pod = &config.pods[0];
+            match cell_controller::browserops::BrowserRunExecutor::connect(cfg, &pod.id) {
+                Ok(e) => Some(std::sync::Arc::new(
+                    e.with_exclusions(pod_exclusions.clone()).with_lease(
+                        cron_lease.clone(),
+                        config.cron_holder.clone(),
+                        cron_lease_ttl,
+                    ),
+                )),
+                Err(e) => {
+                    tracing::error!(%e, "browser_run executor init failed — capability off");
+                    None
+                }
+            }
+        }
+        Some(_) => {
+            tracing::error!(
+                pods = config.pods.len(),
+                "browser_run requires exactly one [[pods]] entry — capability off"
+            );
+            None
+        }
+        None => None,
+    };
     let capabilities = cell_controller::ack::AckCapabilities {
         cron: cron_capability,
         assets: true,
@@ -286,6 +318,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         // sysmanifest requires `facade-browser` and the kitesurf engine
         // payload ships in every pinned image) -- unconditionally on.
         browser: true,
+        browser_run: browser_run_exec.is_some(),
     };
     let mut controller = cell_controller::prod::build_controller(
         &config,
@@ -507,7 +540,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // routed inside `wfops_tick` to whichever executor is wired.
     // Disabled cells simply never pull `/vrt/cell-ops` — ops expire
     // server-side (fail closed).
-    if !config.pods.is_empty() || config.d1sql.is_some() || storage_purge_exec.is_some() {
+    if !config.pods.is_empty()
+        || config.d1sql.is_some()
+        || storage_purge_exec.is_some()
+        || browser_run_exec.is_some()
+    {
         let cp = config.control_plane_url.clone();
         let cell = config.cell_id.clone();
         let token = std::fs::read_to_string(&config.token_file)
@@ -647,6 +684,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 && pod_exclusion_exec.is_none()
                 && kv_exec.is_none()
                 && r2_exec.is_none()
+                && browser_run_exec.is_none()
             {
                 tracing::error!("no executor wired — cell-ops channel disabled");
                 return;
@@ -697,6 +735,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     queue_exec.as_ref(),
                     ae_spawner.as_ref(),
                     cronrun_exec.as_ref(),
+                    browser_run_exec.as_deref(),
                     &mut seen,
                     &mut executed,
                     desired.as_ref(),

@@ -226,6 +226,7 @@ fn desired_ack_fixture() {
             version_metadata: true,
             vectorize: true,
             browser: true,
+            browser_run: false,
         }),
     };
     check(
@@ -364,6 +365,16 @@ fn kv_capability_wire_shape() {
     })
     .unwrap();
     assert_eq!(ae_on["analyticsEngine"], serde_json::json!(true));
+    // Browser Run execution: same omit-while-false rolling-upgrade shape,
+    // separate from the browser-binding capability.
+    assert!(off.get("browserRun").is_none());
+    let br_on = serde_json::to_value(AckCapabilities {
+        browser_run: true,
+        ..Default::default()
+    })
+    .unwrap();
+    assert_eq!(br_on["browserRun"], serde_json::json!(true));
+    assert!(br_on.get("browser").is_none());
     let back: AckCapabilities =
         serde_json::from_value(serde_json::json!({"cron": true, "assets": true})).unwrap();
     assert!(!back.kv);
@@ -371,4 +382,5 @@ fn kv_capability_wire_shape() {
     assert!(!back.worker_loader);
     assert!(!back.quotas);
     assert!(!back.analytics_engine);
+    assert!(!back.browser_run);
 }
