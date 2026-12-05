@@ -498,6 +498,16 @@ impl BrowserRunExecutor {
             .http
             .post(&url)
             .header(reqwest::header::HOST, payload.host)
+            // Tenant ingress deliberately strips every x-openflare-* header
+            // before a request reaches a Worker (S5 platform-header hygiene).
+            // The runner credential therefore uses the standard Authorization
+            // header, which is ordinary tenant input and survives routing.
+            // Keep the legacy internal header for rollback compatibility with
+            // already-provisioned runners; new runners accept either form.
+            .header(
+                reqwest::header::AUTHORIZATION,
+                format!("Bearer {}", payload.token),
+            )
             .header("x-openflare-browser-run-token", payload.token)
             .json(&body)
             .send()
@@ -772,6 +782,7 @@ mod tests {
         );
         let lower = request.to_ascii_lowercase();
         assert!(lower.contains(&format!("host: {host}")), "{request}");
+        assert!(lower.contains("authorization: bearer aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"));
         assert!(lower
             .contains("x-openflare-browser-run-token: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"));
         assert!(request.contains("\"action\":\"content\""), "{request}");
