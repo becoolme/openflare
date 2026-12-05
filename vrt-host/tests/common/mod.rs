@@ -400,6 +400,7 @@ pub async fn http_get(
 /// Build a `WorkerDesired` with one route.
 pub fn worker(worker_id: &str, hostname: &str, digest: &str) -> WorkerDesired {
     WorkerDesired {
+        network_id: None,
         cache: None,
         worker_id: worker_id.to_string(),
         name: worker_id.to_string(),
@@ -436,6 +437,8 @@ pub fn worker(worker_id: &str, hostname: &str, digest: &str) -> WorkerDesired {
 /// Build a `TenantDesired`.
 pub fn tenant(tenant_id: &str, workers: Vec<WorkerDesired>) -> TenantDesired {
     TenantDesired {
+        networks: Vec::new(),
+        standalone_containers: Vec::new(),
         tenant_id: tenant_id.to_string(),
         workers,
         flagship_apps: Vec::new(),

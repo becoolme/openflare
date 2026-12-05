@@ -279,6 +279,7 @@ async fn circuit_open_tenant_does_not_affect_others() {
             ]),
         });
     let desired = snapshot_protocol::compute_desired::ComputeDesired {
+        container_deletions: Vec::new(),
         schema_version: 1,
         cell_id: "cell".into(),
         revision: 1,
@@ -382,6 +383,7 @@ fn desired_with(
     bad_ids: &[&str],
 ) -> snapshot_protocol::compute_desired::ComputeDesired {
     snapshot_protocol::compute_desired::ComputeDesired {
+        container_deletions: Vec::new(),
         schema_version: 1,
         cell_id: "cell".into(),
         revision,
@@ -653,6 +655,7 @@ async fn global_shutdown_drains_all_tenants() {
             fixture: std::sync::Mutex::new(Fixture::new()),
         });
     let desired = snapshot_protocol::compute_desired::ComputeDesired {
+        container_deletions: Vec::new(),
         schema_version: 1,
         cell_id: "cell".into(),
         revision: 1,
@@ -703,6 +706,7 @@ async fn shutdown_all_deadline_abort_still_kills_process_group() {
         test_params(),
     );
     let desired = snapshot_protocol::compute_desired::ComputeDesired {
+        container_deletions: Vec::new(),
         schema_version: 1,
         cell_id: "cell".into(),
         revision: 1,
@@ -1004,6 +1008,7 @@ async fn crash_retry_gets_fresh_work_dir() {
         test_params(),
     );
     let desired = snapshot_protocol::compute_desired::ComputeDesired {
+        container_deletions: Vec::new(),
         schema_version: 1,
         cell_id: "cell".into(),
         revision: 1,
@@ -1065,6 +1070,7 @@ async fn empty_tenant_converges_as_explicit_empty_state() {
             fixture: std::sync::Mutex::new(Fixture::new()),
         });
     let desired = snapshot_protocol::compute_desired::ComputeDesired {
+        container_deletions: Vec::new(),
         schema_version: 1,
         cell_id: "cell".into(),
         revision: 1,

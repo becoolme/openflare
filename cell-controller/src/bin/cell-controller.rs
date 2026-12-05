@@ -251,6 +251,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         container_instance_types: config.containers,
         container_max_instances: config.containers,
         container_registry_credentials: config.container_registry_credentials,
+        // Standalone containers run only where the operator configured
+        // the runner delivery dir (`[standalone]`).
+        standalone_containers: config.standalone.is_some(),
         // `[observability]` worker fields render with this
         // generation -- unconditionally on (same reasoning).
         observability: true,

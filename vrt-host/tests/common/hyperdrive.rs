@@ -541,6 +541,7 @@ pub fn signed_desired_store(
         .filter(|n| !omit.contains(n))
         .collect();
     let payload = ComputeDesired {
+        container_deletions: Vec::new(),
         schema_version: 1,
         cell_id: spec.cell.to_string(),
         revision: 1,

@@ -243,6 +243,7 @@ fn preview_worker_desired(
 ) -> WorkerDesired {
     let (tag, created_at) = version_metadata_fields(version);
     WorkerDesired {
+        network_id: None,
         cache: None,
         worker_id: preview_instance_id(&worker.worker_id, &version.version_id),
         name: preview_instance_name(name, &version.version_id),
@@ -624,6 +625,7 @@ impl LocalState {
                 .ok_or(LocalError::State("activeVersion"))?;
             let (tag, created_at) = version_metadata_fields(active);
             workers.push(WorkerDesired {
+                network_id: None,
                 cache: None,
                 worker_id: w.worker_id.clone(),
                 name: name.clone(),
@@ -687,10 +689,13 @@ impl LocalState {
             }
         }
         Ok(ComputeDesired {
+            container_deletions: Vec::new(),
             schema_version: snapshot_protocol::compute_desired::SCHEMA_VERSION,
             cell_id: self.cell_id.clone(),
             revision: self.revision,
             tenants: vec![TenantDesired {
+                networks: Vec::new(),
+                standalone_containers: Vec::new(),
                 tenant_id: self.tenant_id.clone(),
                 workers,
                 flagship_apps: self.flagship_apps.clone(),

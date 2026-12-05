@@ -151,6 +151,8 @@ mod tests {
 
     fn tenant(workers: Vec<WorkerDesired>) -> TenantDesired {
         TenantDesired {
+            networks: Vec::new(),
+            standalone_containers: Vec::new(),
             tenant_id: "t1".into(),
             workers,
             flagship_apps: Vec::new(),
@@ -160,6 +162,7 @@ mod tests {
     /// Minimal worker carrying no `$experimental` surface.
     fn worker() -> WorkerDesired {
         WorkerDesired {
+            network_id: None,
             cache: None,
             worker_id: "w_0123456789abcdef".into(),
             name: "w1".into(),

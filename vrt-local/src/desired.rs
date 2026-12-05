@@ -102,6 +102,7 @@ mod tests {
     ) -> (ComputeDesired, chrono::DateTime<chrono::Utc>) {
         (
             ComputeDesired {
+                container_deletions: Vec::new(),
                 schema_version: 1,
                 cell_id: cell_id.into(),
                 revision,

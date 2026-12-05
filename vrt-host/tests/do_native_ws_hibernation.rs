@@ -377,6 +377,7 @@ fn ingress_for(rt: &Arc<TenantRuntime>) -> Arc<IngressState> {
         1024,
     );
     let desired = snapshot_protocol::compute_desired::ComputeDesired {
+        container_deletions: Vec::new(),
         schema_version: 1,
         cell_id: "cell".into(),
         revision: 1,

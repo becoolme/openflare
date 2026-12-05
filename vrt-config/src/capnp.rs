@@ -1964,6 +1964,13 @@ fn emit_binding(
         BindingDesired::Ratelimit(r) => {
             emit_ratelimit_binding(out, r, worker, input)?;
         }
+        BindingDesired::ContainerService(_) => {
+            // Standalone containers: rendering (external service to the
+            // runner's per-port unix socket) lands with vrt-host
+            // support. Until then fail closed — never emit a worker
+            // whose binding would silently resolve nowhere.
+            return Err(ConfigError::ContainerServiceUnsupported);
+        }
         BindingDesired::Browser(b) => {
             // `env.<name>` is the Fetcher @cloudflare/puppeteer drives —
             // a plain service binding to facade-browser's BrowserBinding

@@ -1420,6 +1420,7 @@ fn t13_config(netpolicy: bool) -> cell_controller::prod::ProdConfig {
         quotas: true,
         containers: false,
         container_registry_credentials: false,
+        standalone: None,
         report: None,
         pod_auto_failover: None,
     }

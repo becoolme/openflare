@@ -257,6 +257,7 @@ fn spawn_provider(
     }))
     .unwrap();
     let payload = snapshot_protocol::compute_desired::ComputeDesired {
+        container_deletions: Vec::new(),
         schema_version: 1,
         cell_id: CELL.to_string(),
         revision,

@@ -78,6 +78,7 @@ async fn spawn_ws_env(idle_ms: u64, hibernation: bool, replay_bytes: usize) -> W
     .with_ws_limits(Duration::from_secs(30), Duration::from_secs(120), 64, 16)
     .with_ws_hibernation(hibernation, replay_bytes);
     let desired = snapshot_protocol::compute_desired::ComputeDesired {
+        container_deletions: Vec::new(),
         schema_version: 1,
         cell_id: "cell".into(),
         revision: 1,
