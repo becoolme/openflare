@@ -159,8 +159,13 @@ pub async fn start(opts: DevOptions) -> Result<DevSession, LocalError> {
 
     // First deploy — also validates the worker dir before children
     // spawn, so config errors surface before "listening" prints.
-    let (meta, src) =
-        crate::project_cfg::load_worker_meta_for_env(&worker_dir, opts.env_name.as_deref())?;
+    let (meta, src, skipped) = crate::project_cfg::load_worker_meta_for_local_dev(
+        &worker_dir,
+        opts.env_name.as_deref(),
+    )?;
+    for line in &skipped {
+        eprintln!("dev: skipped {line}");
+    }
     // CF `[dev]` — session-local settings. Deploy accepted-and-dropped
     // the table during normalize, so the strict parse runs here on the
     // env-resolved config (wrangler sources); a native `vrt.toml`
@@ -333,8 +338,8 @@ async fn run_loop(
     // when the signature moves (a config edit is itself a trigger) —
     // a `cloudflare.config.ts` load is too heavy for every poll.
     let dot_roots_of = |dir: &Path| {
-        crate::project_cfg::load_worker_meta_for_env(dir, env_name.as_deref())
-            .map(|(m, _)| crate::worker_pkg::dot_roots(&m))
+        crate::project_cfg::load_worker_meta_for_local_dev(dir, env_name.as_deref())
+            .map(|(m, _, _)| crate::worker_pkg::dot_roots(&m))
             .unwrap_or_default()
     };
     let mut dot_roots = dot_roots_of(&worker_dir);
@@ -390,8 +395,8 @@ fn redeploy(root: &Path, worker_dir: &Path, env_name: Option<&str>) {
             return;
         }
     };
-    let (meta, src) = match crate::project_cfg::load_worker_meta_for_env(worker_dir, env_name) {
-        Ok(pair) => pair,
+    let (meta, src) = match crate::project_cfg::load_worker_meta_for_local_dev(worker_dir, env_name) {
+        Ok((meta, src, _skipped)) => (meta, src),
         Err(e) => {
             eprintln!("dev: config reload failed: {e}");
             return;
@@ -445,6 +450,7 @@ fn deploy_once(
 ) -> Result<crate::DeployResult, LocalError> {
     let mut overrides = crate::worker_pkg::DeployOverrides {
         env_name: env_name.map(str::to_owned),
+        local_dev: true,
         ..Default::default()
     };
     if let Some(host) = dev.and_then(|d| d.host.as_ref()) {
