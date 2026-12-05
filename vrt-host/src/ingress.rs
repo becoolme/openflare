@@ -1828,6 +1828,48 @@ async fn wake_if_asleep(
         .map_err(wake_error_to_ingress)
 }
 
+/// Header carrying the container caller on the internal network path.
+pub const INTERNAL_CALLER_HEADER: &str = "x-openflare-caller";
+
+/// Request extension set by the network ingress: the already-validated
+/// `x-openflare-caller` value to re-stamp after header scrubbing.
+#[derive(Clone, Debug)]
+pub(crate) struct InternalCaller(pub(crate) HeaderValue);
+
+/// Container -> Worker entry point used by [`crate::network_ingress`]:
+/// the same dispatch as a public routed request (wake, WebSocket, limits,
+/// metrics), minus host routing, preview auth and the Workers Cache. The
+/// peer is loopback: the real caller is identified by `caller`.
+pub(crate) async fn serve_internal(
+    state: Arc<IngressState>,
+    mut req: Request,
+    host: &str,
+    target: &crate::route::WorkerRoute,
+    caller: HeaderValue,
+) -> Response {
+    use futures_util::FutureExt;
+    req.extensions_mut().insert(InternalCaller(caller));
+    let peer = SocketAddr::from(([127, 0, 0, 1], 0));
+    let mut metric = crate::metrics::RequestMetric::begin(&target.worker_id);
+    let routed = std::panic::AssertUnwindSafe(handle_routed(
+        state, peer, req, host, target, &mut metric,
+    ));
+    let result = match routed.catch_unwind().await {
+        Ok(result) => result,
+        Err(_) => {
+            tracing::error!("internal ingress handler panicked");
+            Err(IngressError::Internal)
+        }
+    };
+    match result {
+        Ok(response) => response,
+        Err(err) => {
+            metric.finish(None, err.metric_reason());
+            error_response(err, false, Some(host))
+        }
+    }
+}
+
 /// Routed request path — the caller owns `metric` so EVERY error exit
 /// is accounted with the typed reason.
 async fn handle_routed(
@@ -2037,6 +2079,14 @@ async fn handle_routed(
         parts.version,
         is_ws,
     );
+    // Container -> Worker (network ingress): the caller identity is
+    // host-authored, re-stamped after the scrub stripped every inbound
+    // `x-openflare-*` header. Only `serve_internal` attaches it.
+    if let Some(InternalCaller(caller)) = parts.extensions.get::<InternalCaller>() {
+        upstream_req
+            .headers_mut()
+            .insert(INTERNAL_CALLER_HEADER, caller.clone());
+    }
 
     let ws_resume = is_ws.then(|| ReconnectRequest {
         method: upstream_req.method().clone(),

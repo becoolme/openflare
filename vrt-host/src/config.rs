@@ -1210,6 +1210,12 @@ pub struct RenderConfig {
     /// `/run/openflare/containers`.
     #[serde(default)]
     pub container_runtime_dir: Option<PathBuf>,
+    /// Standalone containers: per-network internal ingress directory.
+    /// vrt-host binds `<dir>/net-<hash>.sock` (0660) for every tenant
+    /// network with Workers here; `vrt-container-gateway` relays
+    /// container -> Worker calls to it. Absent = container -> Worker off.
+    #[serde(default)]
+    pub network_ingress_dir: Option<PathBuf>,
     /// Digest-pinned workerd egress-interceptor sidecar image. Platform
     /// constant; tenants can never supply or widen it.
     #[serde(default)]

@@ -290,7 +290,7 @@ impl RouteTable {
     }
 
     /// Route target for one desired worker entry.
-    fn target_for(
+    pub(crate) fn target_for(
         tenant: &snapshot_protocol::compute_desired::TenantDesired,
         worker: &snapshot_protocol::compute_desired::WorkerDesired,
     ) -> WorkerRoute {
