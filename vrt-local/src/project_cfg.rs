@@ -150,6 +150,48 @@ const NON_INHERITABLE_ENV_KEYS: &[&str] = &[
 /// Mirrors @wdl-dev/cli TOP_LEVEL_ONLY_ENV_KEYS.
 const TOP_LEVEL_ONLY_ENV_KEYS: &[&str] = &["name", "keep_vars", "send_metrics"];
 
+/// Bindings `of dev` leaves out instead of failing the session: neither
+/// has a local implementation, and one missing binding should not stop
+/// the whole worker from running. Deploy keeps its own verdict (`[ai]`
+/// is refused there; Analytics Engine needs the platform's ingest).
+pub(crate) const LOCAL_DEV_SKIPPED: &[(&str, &str)] = &[
+    ("ai", "Workers AI has no local implementation"),
+    (
+        "analytics_engine_datasets",
+        "Analytics Engine has no local implementation",
+    ),
+];
+
+/// Drop [`LOCAL_DEV_SKIPPED`] keys from an env-resolved raw config and
+/// describe each one (`env.AI ([ai]): …`).
+fn skip_local_dev_unsupported(resolved: &mut Value) -> Vec<String> {
+    let Some(obj) = resolved.as_object_mut() else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for (key, why) in LOCAL_DEV_SKIPPED {
+        let Some(v) = obj.remove(*key) else {
+            continue;
+        };
+        let entries: Vec<&Value> = match &v {
+            Value::Array(a) => a.iter().collect(),
+            other => vec![other],
+        };
+        let names: Vec<String> = entries
+            .iter()
+            .filter_map(|e| e.get("binding").and_then(Value::as_str))
+            .map(|n| format!("env.{n}"))
+            .collect();
+        let what = if names.is_empty() {
+            format!("[{key}]")
+        } else {
+            format!("{} ([{key}])", names.join(", "))
+        };
+        out.push(format!("{what}: {why}; left undefined"));
+    }
+    out
+}
+
 #[derive(Debug)]
 pub struct ProjectConfigError {
     pub code: &'static str,
@@ -278,6 +320,38 @@ pub fn load_worker_meta_for_env_preview_sandbox(
     is_preview: bool,
     sandbox: ConfigSandbox,
 ) -> Result<(WorkerToml, MetaSource), LocalError> {
+    load_worker_meta_with(worker_dir, env_name, is_preview, sandbox, None)
+}
+
+/// `of dev`'s meta load: like [`load_worker_meta_for_env`], but bindings
+/// that have no local implementation (see [`LOCAL_DEV_SKIPPED`]) are
+/// dropped instead of failing the whole session. Returns one line per
+/// dropped binding so the caller can say what was left out.
+pub fn load_worker_meta_for_local_dev(
+    worker_dir: &Path,
+    env_name: Option<&str>,
+) -> Result<(WorkerToml, MetaSource, Vec<String>), LocalError> {
+    let mut skipped = Vec::new();
+    let (meta, src) = load_worker_meta_with(
+        worker_dir,
+        env_name,
+        false,
+        ConfigSandbox::Node,
+        Some(&mut skipped),
+    )?;
+    Ok((meta, src, skipped))
+}
+
+/// The one meta loader. `local_dev_skipped: Some(_)` is the `of dev`
+/// profile (see [`load_worker_meta_for_local_dev`]); `None` is the strict
+/// deploy profile every other path uses.
+pub(crate) fn load_worker_meta_with(
+    worker_dir: &Path,
+    env_name: Option<&str>,
+    is_preview: bool,
+    sandbox: ConfigSandbox,
+    mut local_dev_skipped: Option<&mut Vec<String>>,
+) -> Result<(WorkerToml, MetaSource), LocalError> {
     let vrt_path = worker_dir.join("vrt.toml");
     if vrt_path.exists() {
         if env_name.is_some() {
@@ -321,9 +395,15 @@ pub fn load_worker_meta_for_env_preview_sandbox(
         .copied()
         .find(|c| worker_dir.join(c).exists())
     {
-        let (config, _resolved, _shadowed) =
-            load_cf_project_config(worker_dir, cf, env_name, is_preview, sandbox)
-                .map_err(|e| LocalError::WorkerOwned(e.to_string()))?;
+        let (config, _resolved, _shadowed) = load_cf_project_config_inner(
+            worker_dir,
+            cf,
+            env_name,
+            is_preview,
+            sandbox,
+            local_dev_skipped.as_deref_mut(),
+        )
+        .map_err(|e| LocalError::WorkerOwned(e.to_string()))?;
         let meta = wrangler_config_to_worker_toml(&config)
             .map_err(|e| LocalError::WorkerOwned(e.to_string()))?;
         return Ok((meta, MetaSource::CfConfig(cf.to_string())));
@@ -347,9 +427,13 @@ pub fn load_worker_meta_for_env_preview_sandbox(
     match found.first() {
         None => Err(LocalError::Worker("vrt.toml")),
         Some(&file) => {
-            let (config, _resolved, _shadowed) =
-                load_wrangler_project_config(worker_dir, None, env_name)
-                    .map_err(|e| LocalError::Worker(Box::leak(e.to_string().into_boxed_str())))?;
+            let (config, _resolved, _shadowed) = load_wrangler_project_config_inner(
+                worker_dir,
+                None,
+                env_name,
+                local_dev_skipped.as_deref_mut(),
+            )
+            .map_err(|e| LocalError::Worker(Box::leak(e.to_string().into_boxed_str())))?;
             let meta = wrangler_config_to_worker_toml(&config)
                 .map_err(|e| LocalError::Worker(Box::leak(e.to_string().into_boxed_str())))?;
             let _ = file;
@@ -1011,6 +1095,17 @@ pub fn load_cf_project_config(
     is_preview: bool,
     sandbox: ConfigSandbox,
 ) -> Result<(Value, Value, Vec<String>), ProjectConfigError> {
+    load_cf_project_config_inner(project_dir, config_file, env_name, is_preview, sandbox, None)
+}
+
+fn load_cf_project_config_inner(
+    project_dir: &Path,
+    config_file: &str,
+    env_name: Option<&str>,
+    is_preview: bool,
+    sandbox: ConfigSandbox,
+    local_dev_skipped: Option<&mut Vec<String>>,
+) -> Result<(Value, Value, Vec<String>), ProjectConfigError> {
     if !CLOUDFLARE_CONFIG_CANDIDATES.contains(&config_file) {
         return Err(invalid_code(
             "VRT_CONFIG_INVALID",
@@ -1037,7 +1132,10 @@ pub fn load_cf_project_config(
         }
     };
     rebase_cf_main(&mut raw, project_dir, config_file)?;
-    let resolved = resolve_env(&raw, None, config_file)?;
+    let mut resolved = resolve_env(&raw, None, config_file)?;
+    if let Some(skipped) = local_dev_skipped {
+        skipped.extend(skip_local_dev_unsupported(&mut resolved));
+    }
     let config = normalize_wrangler_config(&resolved, config_file)?;
     let shadowed = CANDIDATES
         .iter()
@@ -3608,8 +3706,10 @@ pub(crate) fn load_dev_table_for_env(
     {
         return Ok(None);
     }
+    // Dev-only reader, so the local-dev profile: an `[ai]` block must
+    // not fail the `[dev]` read the meta load already let through.
     let (_config, resolved, _shadowed) =
-        load_wrangler_project_config(worker_dir, None, env_name)
+        load_wrangler_project_config_inner(worker_dir, None, env_name, Some(&mut Vec::new()))
             .map_err(|e| LocalError::Worker(Box::leak(e.to_string().into_boxed_str())))?;
     resolved
         .get("dev")
@@ -4202,6 +4302,15 @@ pub fn load_wrangler_project_config(
     config_file: Option<&str>,
     env_name: Option<&str>,
 ) -> Result<(Value, Value, Vec<String>), ProjectConfigError> {
+    load_wrangler_project_config_inner(project_dir, config_file, env_name, None)
+}
+
+fn load_wrangler_project_config_inner(
+    project_dir: &Path,
+    config_file: Option<&str>,
+    env_name: Option<&str>,
+    local_dev_skipped: Option<&mut Vec<String>>,
+) -> Result<(Value, Value, Vec<String>), ProjectConfigError> {
     let (selected, shadowed) = match config_file {
         Some(name) => {
             if !CANDIDATES.contains(&name) {
@@ -4247,7 +4356,10 @@ pub fn load_wrangler_project_config(
         }
     };
     let parsed = parse_config_file(&project_dir.join(&selected), &selected)?;
-    let resolved = resolve_env(&parsed, env_name, &selected)?;
+    let mut resolved = resolve_env(&parsed, env_name, &selected)?;
+    if let Some(skipped) = local_dev_skipped {
+        skipped.extend(skip_local_dev_unsupported(&mut resolved));
+    }
     let config = normalize_wrangler_config(&resolved, &selected)?;
     Ok((config, resolved, shadowed))
 }
@@ -5535,6 +5647,7 @@ console.log("after the payload");
             tag: None,
             is_preview: false,
             config_sandbox: Default::default(),
+            local_dev: false,
         };
         let pkg = crate::worker_pkg::pack(&fixture, &overrides, "tenant").unwrap();
         assert_eq!(pkg.name, "cf-config-fixture");
@@ -6054,6 +6167,7 @@ console.log("after the payload");
                 tag: None,
                 is_preview: false,
                 config_sandbox: Default::default(),
+                local_dev: false,
             };
             pack_with_resolver(dir.path(), &overrides, "tenant", &|_| {
                 Some("w-target".into())
@@ -6135,6 +6249,37 @@ console.log("after the payload");
         )
         .unwrap();
         assert!(load_worker_meta(dir.path()).is_err());
+    }
+
+    /// `[ai]` and Analytics Engine have no local implementation: deploy
+    /// keeps its verdict, `of dev` leaves the bindings out (and says so)
+    /// instead of refusing the session.
+    #[test]
+    fn local_dev_skips_bindings_without_a_local_implementation() {
+        let dir = wrangler_loader_body(
+            "[ai]\nbinding=\"AI\"\n\n[[analytics_engine_datasets]]\nbinding=\"STATS\"\n\n\
+             [[kv_namespaces]]\nbinding=\"KV\"\n",
+        );
+        let err = load_worker_meta(dir.path()).unwrap_err().to_string();
+        assert!(err.contains("VRT_CONFIG_UNSUPPORTED_FIELD"), "{err}");
+
+        let (meta, _, skipped) = load_worker_meta_for_local_dev(dir.path(), None).unwrap();
+        let b = meta.bindings.unwrap();
+        assert!(b.kv.contains_key("KV"), "other bindings stay");
+        assert!(b.analytics_engine.is_empty());
+        assert_eq!(skipped.len(), 2, "{skipped:?}");
+        assert!(skipped[0].starts_with("env.AI ([ai])"), "{skipped:?}");
+        assert!(
+            skipped[1].starts_with("env.STATS ([analytics_engine_datasets])"),
+            "{skipped:?}"
+        );
+        // The `[dev]` read on the same session must not trip on `[ai]`.
+        assert!(load_dev_table_for_env(dir.path(), None).unwrap().is_none());
+
+        // An env block's `[ai]` is skipped after env resolution too.
+        let env = wrangler_loader_body("[env.staging.ai]\nbinding=\"AI\"\n");
+        let (_, _, skipped) = load_worker_meta_for_local_dev(env.path(), Some("staging")).unwrap();
+        assert_eq!(skipped.len(), 1, "{skipped:?}");
     }
 
     #[test]

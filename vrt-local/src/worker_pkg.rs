@@ -790,6 +790,10 @@ pub struct DeployOverrides {
     /// evaluates it in a workerd dynamic worker. Ignored by `vrt.toml` and
     /// wrangler files.
     pub config_sandbox: crate::project_cfg::ConfigSandbox,
+    /// `of dev`: load the config with the local-dev profile — bindings
+    /// with no local implementation (`[ai]`, Analytics Engine) are left
+    /// out instead of failing the deploy. Never set for a real deploy.
+    pub local_dev: bool,
 }
 
 /// Fully packed worker ready for state application.
@@ -1142,11 +1146,12 @@ fn pack_inner(
     do_ctx: Option<&DoPackCtx<'_>>,
 ) -> Result<PackedWorker, LocalError> {
     assemble(
-        gather_dir_for_env_preview_sandbox(
+        gather_dir_with(
             worker_dir,
             overrides.env_name.as_deref(),
             overrides.is_preview,
             overrides.config_sandbox,
+            overrides.local_dev,
         )?,
         overrides,
         tenant_id,
@@ -1220,10 +1225,27 @@ pub fn gather_dir_for_env_preview_sandbox(
     is_preview: bool,
     sandbox: crate::project_cfg::ConfigSandbox,
 ) -> Result<Gathered, LocalError> {
+    gather_dir_with(worker_dir, env_name, is_preview, sandbox, false)
+}
+
+/// [`gather_dir_for_env_preview_sandbox`] plus the `of dev` config
+/// profile (see [`DeployOverrides::local_dev`]).
+fn gather_dir_with(
+    worker_dir: &Path,
+    env_name: Option<&str>,
+    is_preview: bool,
+    sandbox: crate::project_cfg::ConfigSandbox,
+    local_dev: bool,
+) -> Result<Gathered, LocalError> {
     // T31/C4: `vrt.toml` keeps precedence; otherwise the wrangler family
     // (json > jsonc > toml) normalizes into the same meta shape.
-    let (meta, _meta_source) = crate::project_cfg::load_worker_meta_for_env_preview_sandbox(
-        worker_dir, env_name, is_preview, sandbox,
+    let mut dev_skipped = Vec::new();
+    let (meta, _meta_source) = crate::project_cfg::load_worker_meta_with(
+        worker_dir,
+        env_name,
+        is_preview,
+        sandbox,
+        local_dev.then_some(&mut dev_skipped),
     )?;
     let mut files = BTreeMap::new();
     let mut skipped = Vec::new();

@@ -512,11 +512,13 @@ impl VrtLocal {
             let pepper = keys::load_signing_seed(&self.root)?;
             // Same preview branch as the pack below — a name that only
             // exists in the preview branch must resolve consistently.
-            let (meta, _src) = crate::project_cfg::load_worker_meta_for_env_preview_sandbox(
+            let mut dev_skipped = Vec::new();
+            let (meta, _src) = crate::project_cfg::load_worker_meta_with(
                 worker_dir,
                 overrides.env_name.as_deref(),
                 overrides.is_preview,
                 overrides.config_sandbox,
+                overrides.local_dev.then_some(&mut dev_skipped),
             )?;
             let name = overrides.name.clone().unwrap_or(meta.name);
             let prior = st_probe
