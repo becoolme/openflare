@@ -246,8 +246,12 @@ async fn ws_replay_overflow_closes_session() {
     wait_state(&env.rt, TenantState::Hibernated, Duration::from_secs(20)).await;
 
     // 2048 bytes against the 1024-byte replay budget: the session must
-    // close (EOF) rather than truncate or hang. Written in one burst so the
-    // whole frame waits in the kernel buffer when the detach read runs.
+    // close (EOF) rather than truncate or hang. `Hibernated` is a supervisor
+    // bookkeeping state, not proof that the tunnel task has detached -- the
+    // old generation may still be moving through reaping -- so this write
+    // also exercises the simultaneous client-input/upstream-EOF relay race.
+    // The write is one burst so the whole frame is either preserved by the
+    // relay or waits in the kernel buffer when the detach read runs.
     s.write_all(&vec![b'x'; 2048]).await.unwrap();
     let mut buf = [0u8; 64];
     let n = tokio::time::timeout(Duration::from_secs(10), s.read(&mut buf))
