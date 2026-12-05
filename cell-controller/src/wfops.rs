@@ -802,8 +802,13 @@ pub async fn wfops_tick(
                 },
                 // BROWSER_RUN: tenant-ingress runner bridge. No executor ⇒
                 // remains pending; never fall into the workflow fallback.
+                // `Defer` likewise proves no browser action was consumed
+                // (authority or loopback ingress not yet converged).
                 k if crate::browserops::is_browser_run_kind(k) => match browser_run_exec {
-                    Some(x) => x.execute(op).await,
+                    Some(x) => match x.execute(op, desired, desired_expires_at).await {
+                        crate::browserops::BrowserRunExecution::Terminal(a) => a,
+                        crate::browserops::BrowserRunExecution::Defer => continue,
+                    },
                     None => continue,
                 },
                 // K2 stream data ops — same signed data plane as D1
@@ -1041,6 +1046,7 @@ mod tests {
             None,
             None,
             Some(&spawner),
+            None,
             None,
             &mut seen,
             &mut executed,
