@@ -175,13 +175,22 @@ pub async fn start(opts: DevOptions) -> Result<DevSession, LocalError> {
             format!("{} is not a directory", opts.worker_dir.display()),
         )
     })?;
-    if !crate::project_cfg::has_worker_config(&worker_dir) {
+    // `@cloudflare/vite-plugin` projects ship a config the plugin
+    // completes at runtime (assets.directory above all). Orchestrate
+    // the build and consume the self-describing emitted config under
+    // `dist/<worker>/`; `.of/` state stays at the project root.
+    let vite_out = crate::viteproj::prepare(&worker_dir)?;
+    let config_dir = vite_out.clone().unwrap_or_else(|| worker_dir.clone());
+    if vite_out.is_some() {
+        eprintln!("dev: vite project — built, serving dist output (restart for source changes)");
+    }
+    if !crate::project_cfg::has_worker_config(&config_dir) && !crate::project_cfg::has_worker_config(&worker_dir) {
         return Err(LocalError::NoWorkerConfig(opts.worker_dir.clone()));
     }
     // Config first: a broken or missing config fails before anything is
     // downloaded or any `.of/` state is created in the project.
     let (meta, src, skipped) = crate::project_cfg::load_worker_meta_for_local_dev(
-        &worker_dir,
+        &config_dir,
         opts.env_name.as_deref(),
     )?;
     let runtime = resolve_workerd(&opts).await?;
@@ -197,16 +206,19 @@ pub async fn start(opts: DevOptions) -> Result<DevSession, LocalError> {
     // the table during normalize, so the strict parse runs here on the
     // env-resolved config (wrangler sources); a native `vrt.toml`
     // carries `dev` inside `WorkerToml` instead.
-    let dev_cfg = session_dev_table(&worker_dir, opts.env_name.as_deref(), &src, &meta)?;
+    let dev_cfg = session_dev_table(&config_dir, opts.env_name.as_deref(), &src, &meta)?;
     let ports = DevPorts::alloc(&opts, dev_cfg.as_ref())?;
 
     write_dev_configs(&root, &key, &runtime, &ports)?;
     deploy_once(
         &local,
-        &worker_dir,
+        &config_dir,
         &meta,
         dev_cfg.as_ref(),
         opts.env_name.as_deref(),
+        // `.dev.vars` always resolves at the project root even when the
+        // pack scans a vite build's dist/ output.
+        &worker_dir,
     )?;
     let summary_bindings = binding_table(&meta);
     let worker_name = meta.name.clone();
@@ -436,7 +448,7 @@ fn redeploy(root: &Path, worker_dir: &Path, env_name: Option<&str>) {
             return;
         }
     };
-    match deploy_once(&local, worker_dir, &meta, dev_cfg.as_ref(), env_name) {
+    match deploy_once(&local, worker_dir, &meta, dev_cfg.as_ref(), env_name, worker_dir) {
         Ok(_) => eprintln!("dev: reloaded {}", meta.name),
         Err(e) => eprintln!("dev: redeploy failed: {e}"),
     }
@@ -474,6 +486,7 @@ fn deploy_once(
     meta: &crate::WorkerToml,
     dev: Option<&crate::worker_pkg::DevToml>,
     env_name: Option<&str>,
+    devvars_dir: &Path,
 ) -> Result<crate::DeployResult, LocalError> {
     let mut overrides = crate::worker_pkg::DeployOverrides {
         env_name: env_name.map(str::to_owned),
@@ -493,7 +506,7 @@ fn deploy_once(
     }
     // wrangler's selection: `.dev.vars.<env>` wins outright when it
     // exists, otherwise `.dev.vars` — the two never merge.
-    if let Some(dev_vars_path) = crate::devvars::select(worker_dir, env_name) {
+    if let Some(dev_vars_path) = crate::devvars::select(devvars_dir, env_name) {
         let text = std::fs::read_to_string(&dev_vars_path)
             .map_err(|_| LocalError::Op("dev", "read .dev.vars".into()))?;
         let tenant = local.status()?.tenant_id;
@@ -1571,7 +1584,7 @@ mod tests {
         std::fs::write(wdir.join("main.js"), "export default {}\n").unwrap();
         let (meta, src) = crate::project_cfg::load_worker_meta_for_env(&wdir, None).unwrap();
         let dev_cfg = session_dev_table(&wdir, None, &src, &meta).unwrap();
-        deploy_once(&local, &wdir, &meta, dev_cfg.as_ref(), None).unwrap();
+        deploy_once(&local, &wdir, &meta, dev_cfg.as_ref(), None, &wdir).unwrap();
         let st = local.status().unwrap();
         let w = st.workers.iter().find(|w| w.name == "svc").unwrap();
         assert!(
