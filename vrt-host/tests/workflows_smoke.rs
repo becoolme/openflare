@@ -451,6 +451,7 @@ fn render_write(dir: &Path, port: u16, wfops_port: u16, wfdel_port: Option<u16>)
         container_agent_socket: String::new(),
         container_egress_interceptor_image: String::new(),
         container_session_id: String::new(),
+        container_runtime_dir: String::new(),
         log_tail: vrt_config::LogTailParams::default(),
     };
     let input = TenantRenderInput {
@@ -1373,6 +1374,7 @@ fn render_write_cross(dir: &Path, x_port: u16, y_port: u16, wfops_port: u16) -> 
         container_agent_socket: String::new(),
         container_egress_interceptor_image: String::new(),
         container_session_id: String::new(),
+        container_runtime_dir: String::new(),
         log_tail: vrt_config::LogTailParams::default(),
     };
     let input = TenantRenderInput {

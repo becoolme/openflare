@@ -177,6 +177,7 @@ pub(crate) fn deploy_preflight(
             .clone()
             .unwrap_or_default(),
         container_session_id,
+        container_runtime_dir: String::new(),
         log_tail: vrt_config::LogTailParams::default(),
     };
 

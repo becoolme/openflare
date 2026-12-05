@@ -41,7 +41,8 @@ use crate::manifest::{valid_compat_date, valid_compat_flag, valid_module_name, M
 use serde_json::json;
 use sha2::{Digest, Sha256};
 use snapshot_protocol::compute_desired::{
-    BindingDesired, RunWorkerFirst, TenantDesired, WorkerDesired, WorkerQuotas, MAX_IDENTIFIER_LEN,
+    BindingDesired, ContainerPortDesired, ContainerServiceBinding, RunWorkerFirst,
+    StandaloneContainerDesired, TenantDesired, WorkerDesired, WorkerQuotas, MAX_IDENTIFIER_LEN,
 };
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
@@ -424,6 +425,12 @@ pub struct RuntimeParams {
     /// Docker-safe workerd session id shared with the container agent's
     /// reaper scope. Platform-derived per tenant in production.
     pub container_session_id: String,
+    /// Standalone containers: runner socket root. Each `containerService`
+    /// target resolves to `<dir>/<tenantId>/<containerId>/<portName>.sock`
+    /// (the runner contract; vrt-host ingress dials the same path).
+    /// Empty ⇒ every worker carrying a `containerService` binding fails
+    /// its emit surface closed (per-worker exclusion).
+    pub container_runtime_dir: String,
     /// Worker log collection (`doc/platform/workers-runtime-logs.md`):
     /// non-empty sink => every tenant worker gets a platform
     /// `vrt-tail-<id>` tail worker; default => byte-identical legacy
@@ -581,6 +588,12 @@ pub fn render_tenant_config(input: &TenantRenderInput<'_>) -> Result<RenderedCon
         {
             return Err(ConfigError::ServiceReference("services"));
         }
+    }
+    // Standalone containers: one `external` service per resolvable
+    // (container, port) target. The `ctr/` prefix carries a `/`, which no
+    // worker id, system service, or AE dataset name can contain.
+    for (ctr, port) in container_service_targets(input.tenant) {
+        service_names.insert(container_service_name(&ctr.container_id, &port.name));
     }
     for system in &input.params.system_workers {
         if !service_names.insert(system.service_name.clone()) {
@@ -1028,6 +1041,18 @@ pub fn render_tenant_config(input: &TenantRenderInput<'_>) -> Result<RenderedCon
             capnp_text(ds)
         ));
     }
+    // Standalone containers: each bound (container, port) is an HTTP
+    // `external` whose `--external-addr` is the runner's per-port unix
+    // socket. Iterates the post-exclusion tenant, so every target here
+    // already passed the network / existence / port checks in
+    // `emit_binding`.
+    let container_targets = container_service_targets(input.tenant);
+    for (ctr, port) in &container_targets {
+        out.push_str(&format!(
+            "    (name = {}, external = (http = ())),\n",
+            capnp_text(&container_service_name(&ctr.container_id, &port.name))
+        ));
+    }
     out.push_str(&format!(
         "    (name = {}, network = (\n      allow = [\"public\"],\n      deny = [\"private\", \"local\", \"unix\", \"unix-abstract\"],\n      tlsOptions = (trustBrowserCas = true),\n    )),\n    (name = {}, network = (\n      allow = [\"local\"],\n      deny = [\"unix\", \"unix-abstract\"],\n    )),\n",
         capnp_text(OUTBOUND_NETWORK_SERVICE),
@@ -1173,6 +1198,20 @@ pub fn render_tenant_config(input: &TenantRenderInput<'_>) -> Result<RenderedCon
                 v.push(ExternalAddr {
                     service: ds.to_string(),
                     address: input.params.ae_addr.clone(),
+                });
+            }
+            for (ctr, port) in &container_targets {
+                v.push(ExternalAddr {
+                    service: container_service_name(&ctr.container_id, &port.name),
+                    address: format!(
+                        "unix:{}",
+                        container_socket_path(
+                            &input.params.container_runtime_dir,
+                            &input.tenant.tenant_id,
+                            &ctr.container_id,
+                            &port.name,
+                        )?
+                    ),
                 });
             }
             v
@@ -1964,12 +2003,24 @@ fn emit_binding(
         BindingDesired::Ratelimit(r) => {
             emit_ratelimit_binding(out, r, worker, input)?;
         }
-        BindingDesired::ContainerService(_) => {
-            // Standalone containers: rendering (external service to the
-            // runner's per-port unix socket) lands with vrt-host
-            // support. Until then fail closed — never emit a worker
-            // whose binding would silently resolve nowhere.
-            return Err(ConfigError::ContainerServiceUnsupported);
+        BindingDesired::ContainerService(b) => {
+            let (ctr, port) = resolve_container_service(input.tenant, worker, b)?;
+            if input.params.container_runtime_dir.is_empty() {
+                return Err(ConfigError::Identifier("containerRuntimeDir"));
+            }
+            // SUN_LEN guard here (per-worker) so the external-addr build
+            // after exclusion can never fail the whole tenant.
+            container_socket_path(
+                &input.params.container_runtime_dir,
+                &input.tenant.tenant_id,
+                &ctr.container_id,
+                &port.name,
+            )?;
+            out.push_str(&format!(
+                "        (name = {}, service = (name = {})),\n",
+                capnp_text(&b.name),
+                capnp_text(&container_service_name(&ctr.container_id, &port.name)),
+            ));
         }
         BindingDesired::Browser(b) => {
             // `env.<name>` is the Fetcher @cloudflare/puppeteer drives —
@@ -2799,6 +2850,78 @@ fn ae_datasets(tenant: &TenantDesired) -> Vec<&str> {
     }
     out.sort_unstable();
     out.dedup();
+    out
+}
+
+/// Standalone containers: capnp service name for one (container, port)
+/// target. Container ids are `[A-Za-z0-9_.:-]` and port names DNS
+/// labels, so the `/` separators make the join collision-free and
+/// disjoint from every other service-name family.
+pub fn container_service_name(container_id: &str, port_name: &str) -> String {
+    format!("ctr/{container_id}/{port_name}")
+}
+
+/// Standalone containers: runner per-port socket path
+/// `<runtimeDir>/<tenantId>/<containerId>/<portName>.sock`, under the
+/// same SUN_LEN budget as every other workerd unix address.
+pub fn container_socket_path(
+    runtime_dir: &str,
+    tenant_id: &str,
+    container_id: &str,
+    port_name: &str,
+) -> Result<String, ConfigError> {
+    unix_socket_addr(
+        runtime_dir.trim_end_matches('/'),
+        &format!("{tenant_id}/{container_id}/{port_name}.sock"),
+    )
+}
+
+/// S11: resolve a `containerService` binding against its tenant. The
+/// container must exist, the port must resolve (named, or the first http
+/// port), and the worker must sit on the container's network — a
+/// project-less worker (`networkId` absent) can never reach a container.
+fn resolve_container_service<'t>(
+    tenant: &'t TenantDesired,
+    worker: &WorkerDesired,
+    binding: &ContainerServiceBinding,
+) -> Result<(&'t StandaloneContainerDesired, &'t ContainerPortDesired), ConfigError> {
+    let ctr = tenant
+        .standalone_containers
+        .iter()
+        .find(|c| c.container_id == binding.container_id)
+        .ok_or(ConfigError::ContainerServiceTarget("container"))?;
+    match worker.network_id.as_deref() {
+        Some(net) if net == ctr.network_id => {}
+        _ => return Err(ConfigError::ContainerServiceTarget("networkId")),
+    }
+    let port = ctr
+        .resolve_port(binding.port_name.as_deref())
+        .ok_or(ConfigError::ContainerServiceTarget("portName"))?;
+    Ok((ctr, port))
+}
+
+/// Sorted unique, resolvable `containerService` targets across a tenant's
+/// workers — one `external` service + `--external-addr` each. Bindings
+/// that fail [`resolve_container_service`] are skipped here; their worker
+/// fails its own emit surface and is excluded.
+fn container_service_targets(
+    tenant: &TenantDesired,
+) -> Vec<(&StandaloneContainerDesired, &ContainerPortDesired)> {
+    let mut out: Vec<(&StandaloneContainerDesired, &ContainerPortDesired)> = Vec::new();
+    for worker in &tenant.workers {
+        for binding in &worker.bindings {
+            if let BindingDesired::ContainerService(b) = binding {
+                if let Ok(t) = resolve_container_service(tenant, worker, b) {
+                    out.push(t);
+                }
+            }
+        }
+    }
+    out.sort_unstable_by(|a, b| {
+        (a.0.container_id.as_str(), a.1.name.as_str())
+            .cmp(&(b.0.container_id.as_str(), b.1.name.as_str()))
+    });
+    out.dedup_by(|a, b| a.0.container_id == b.0.container_id && a.1.name == b.1.name);
     out
 }
 

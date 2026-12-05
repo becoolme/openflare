@@ -199,11 +199,12 @@ impl RouteTable {
                         .or_insert_with(|| RouteTarget::Worker(target.clone()));
                 }
             }
-            // Standalone containers: one entry per declared route. Same
-            // first-wins rule — a container can never shadow a worker
-            // hostname (or another container's) even if a duplicate
-            // slipped past validation.
-/*TODO-PROTO
+        }
+        // Standalone containers: one entry per declared route, inserted
+        // only after EVERY tenant's worker routes so a container can never
+        // shadow a worker hostname (or another container's) even if a
+        // duplicate slipped past validation — first wins, never overwrites.
+        for tenant in &desired.tenants {
             for ctr in &tenant.standalone_containers {
                 for route in &ctr.routes {
                     map.entry(route.hostname.to_ascii_lowercase())
@@ -216,7 +217,6 @@ impl RouteTable {
                         });
                 }
             }
-TODO-PROTO*/
         }
         if let Some(domain) = preview_domain.filter(|d| !d.is_empty()) {
             for tenant in &desired.tenants {
@@ -302,7 +302,8 @@ TODO-PROTO*/
     /// Worker-only lookup (tests / diagnostics).
     #[cfg(test)]
     pub fn lookup_worker(&self, normalized_host: &str) -> Option<&WorkerRoute> {
-        self.lookup(normalized_host).and_then(RouteTarget::as_worker)
+        self.lookup(normalized_host)
+            .and_then(RouteTarget::as_worker)
     }
 
     /// Dev-mode fallback: the single worker this desired doc contains,
@@ -482,8 +483,15 @@ mod tests {
         let desired = preview_desired();
         let table = RouteTable::from_desired(&desired);
         // Production routing is unchanged.
-        assert_eq!(table.lookup_worker("api.example.com").unwrap().worker_id, "w1");
-        assert!(table.lookup_worker("api.example.com").unwrap().preview.is_none());
+        assert_eq!(
+            table.lookup_worker("api.example.com").unwrap().worker_id,
+            "w1"
+        );
+        assert!(table
+            .lookup_worker("api.example.com")
+            .unwrap()
+            .preview
+            .is_none());
         // No preview domain → the preview hostname is unknown (404).
         assert!(table
             .lookup_worker("vrt_preview--edge-api.preview.example.com")
@@ -681,9 +689,106 @@ mod tests {
             deletions: vec![],
         };
         let table = RouteTable::from_desired(&desired);
-        assert_eq!(table.lookup_worker("app.example.com").unwrap().tenant_id, "t1");
+        assert_eq!(
+            table.lookup_worker("app.example.com").unwrap().tenant_id,
+            "t1"
+        );
         assert!(table.lookup_worker("x.app.example.com").is_none());
         assert!(table.lookup_worker("app.example.com.evil.com").is_none());
         assert!(table.lookup_worker("").is_none());
+    }
+
+    fn standalone_desired() -> ComputeDesired {
+        let worker = |id: &str, host: &str| {
+            serde_json::json!({
+                "workerId": id, "name": id,
+                "activeVersion": {"versionId": "v1", "artifactDigest": "a".repeat(64),
+                    "compatibilityDate": "2026-11-01", "compatibilityFlags": []},
+                "bindings": [], "routes": [{"hostname": host}], "crons": [],
+                "quotas": {"cpuMs": 10, "memoryMb": 64, "subrequests": 0, "outboundConnections": 0}
+            })
+        };
+        let container = |id: &str, hosts: &[(&str, &str)]| {
+            serde_json::json!({
+                "containerId": id, "name": id.replace('_', "-"), "networkId": "env_a",
+                "deploymentId": "dep_1",
+                "image": format!("ghcr.io/a/b@sha256:{}", "a".repeat(64)),
+                "ports": [
+                    {"name": "http", "containerPort": 8080, "protocol": "http"},
+                    {"name": "admin", "containerPort": 9090, "protocol": "http"}
+                ],
+                "routes": hosts.iter().map(|(h, p)| serde_json::json!({"hostname": h, "portName": p}))
+                    .collect::<Vec<_>>(),
+                "instance": {"vcpuMicros": 1000000, "memoryMib": 512, "diskMb": 1000},
+                "replicas": 1, "restartPolicy": "always"
+            })
+        };
+        serde_json::from_value(serde_json::json!({
+            "schemaVersion": 1, "cellId": "cell", "revision": 1,
+            "tenants": [
+                {
+                    "tenantId": "t1",
+                    "workers": [worker("w1", "web.example.com")],
+                    "networks": [{"networkId": "env_a", "egress": "internet"}],
+                    "standaloneContainers": [container("ctr_1", &[
+                        ("API.example.com", "http"),
+                        ("admin.example.com", "admin"),
+                        // duplicate of a LATER tenant's worker host: must lose
+                        ("other.example.com", "http"),
+                    ])]
+                },
+                {
+                    "tenantId": "t2",
+                    "workers": [worker("w2", "other.example.com")]
+                }
+            ]
+        }))
+        .expect("typed decode")
+    }
+
+    #[test]
+    fn container_routes_resolve_to_runner_targets() {
+        let table = RouteTable::from_desired(&standalone_desired());
+        match table.lookup("api.example.com") {
+            Some(RouteTarget::Container(c)) => {
+                assert_eq!(c.tenant_id, "t1");
+                assert_eq!(c.container_id, "ctr_1");
+                assert_eq!(c.port_name, "http");
+            }
+            other => panic!("expected container target, got {other:?}"),
+        }
+        match table.lookup("admin.example.com") {
+            Some(RouteTarget::Container(c)) => assert_eq!(c.port_name, "admin"),
+            other => panic!("expected container target, got {other:?}"),
+        }
+        assert_eq!(table.lookup("api.example.com").unwrap().tenant_id(), "t1");
+        assert!(table.lookup_worker("api.example.com").is_none());
+        assert_eq!(
+            table.lookup_worker("web.example.com").unwrap().worker_id,
+            "w1"
+        );
+    }
+
+    #[test]
+    fn container_route_never_shadows_a_worker_hostname() {
+        // Even across tenants (validation should already reject this;
+        // the table fails closed on the worker side regardless).
+        let table = RouteTable::from_desired(&standalone_desired());
+        let w = table
+            .lookup_worker("other.example.com")
+            .expect("worker wins");
+        assert_eq!(w.tenant_id, "t2");
+        assert_eq!(w.worker_id, "w2");
+    }
+
+    #[test]
+    fn containers_do_not_count_toward_the_dev_catch_all() {
+        let mut d = standalone_desired();
+        d.tenants.truncate(1);
+        let table = RouteTable::from_desired(&d);
+        match table.catch_all() {
+            Some(RouteTarget::Worker(w)) => assert_eq!(w.worker_id, "w1"),
+            other => panic!("expected the single worker, got {other:?}"),
+        }
     }
 }

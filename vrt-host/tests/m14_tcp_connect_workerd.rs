@@ -347,6 +347,7 @@ fn smoke_params(echo_host: &str, echo_port: u16) -> RuntimeParams {
         container_agent_socket: String::new(),
         container_egress_interceptor_image: String::new(),
         container_session_id: String::new(),
+        container_runtime_dir: String::new(),
         log_tail: vrt_config::LogTailParams::default(),
     }
 }

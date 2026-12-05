@@ -2983,6 +2983,7 @@ impl RenderParamsFile {
             container_agent_socket: self.container_agent_socket,
             container_egress_interceptor_image: self.container_egress_interceptor_image,
             container_session_id: self.container_session_id,
+            container_runtime_dir: String::new(), // assemble fills
             log_tail: vrt_config::LogTailParams::default(),
             binding_backend_socket: self.binding_backend_socket,
             egress: self.egress.into(),
