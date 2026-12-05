@@ -591,6 +591,34 @@ impl DockerControl {
         path: &str,
         body: &[u8],
     ) -> io::Result<(u16, Vec<u8>)> {
+        let timeout = self.request_timeout;
+        self.request_typed(method, path, "application/json", body, timeout)
+            .await
+    }
+
+    /// Generic bounded control request used by the standalone runner. The
+    /// caller owns path construction (and therefore percent-encoding of any
+    /// identifier) and must parse the response fail-closed.
+    pub(crate) async fn call(
+        &mut self,
+        method: &str,
+        path: &str,
+        content_type: &str,
+        body: &[u8],
+        timeout: Duration,
+    ) -> io::Result<(u16, Vec<u8>)> {
+        self.request_typed(method, path, content_type, body, timeout)
+            .await
+    }
+
+    async fn request_typed(
+        &mut self,
+        method: &str,
+        path: &str,
+        content_type: &str,
+        body: &[u8],
+        request_timeout: Duration,
+    ) -> io::Result<(u16, Vec<u8>)> {
         let connect = UnixStream::connect(&self.upstream_path);
         let mut stream = match tokio::time::timeout(self.connect_timeout, connect).await {
             Ok(result) => result?,
@@ -602,9 +630,9 @@ impl DockerControl {
             }
         };
         let content_type = if body.is_empty() {
-            ""
+            String::new()
         } else {
-            "\r\nContent-Type: application/json"
+            format!("\r\nContent-Type: {content_type}")
         };
         let request = format!(
             "{method} {path} HTTP/1.1\r\nHost: docker\r\nUser-Agent: vrt-container-agent\r\nConnection: close\r\nContent-Length: {}{content_type}\r\n\r\n",
@@ -614,7 +642,7 @@ impl DockerControl {
         stream.write_all(body).await?;
         let mut wire = Vec::new();
         let mut limited = stream.take((MAX_CONTROL_RESPONSE_BYTES + 1) as u64);
-        tokio::time::timeout(self.request_timeout, limited.read_to_end(&mut wire))
+        tokio::time::timeout(request_timeout, limited.read_to_end(&mut wire))
             .await
             .map_err(|_| {
                 io::Error::new(
@@ -774,7 +802,7 @@ fn decode_chunked_body(input: &[u8]) -> io::Result<Vec<u8>> {
     }
 }
 
-fn percent_encode(input: &[u8]) -> String {
+pub(crate) fn percent_encode(input: &[u8]) -> String {
     let mut out = String::new();
     for byte in input {
         if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {

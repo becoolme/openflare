@@ -1,0 +1,101 @@
+//! `<standalone.dir>/status.json` (contract "Cell-side file contract").
+//! Written atomically (0600) and only when its content changes.
+
+use std::path::{Path, PathBuf};
+
+use serde::Serialize;
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StatusFile {
+    /// Revision of the assignment being converged (0 before the first
+    /// accepted assignment).
+    pub revision: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub assignment_error: Option<String>,
+    pub containers: Vec<ContainerStatus>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ContainerStatus {
+    pub tenant_id: String,
+    pub container_id: String,
+    pub deployment_id: String,
+    pub desired_replicas: u32,
+    pub ready_replicas: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    pub instances: Vec<InstanceStatus>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InstanceStatus {
+    pub id: String,
+    pub deployment_id: String,
+    pub state: &'static str,
+    pub restarts: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub started_at: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_exit: Option<i64>,
+}
+
+pub struct StatusWriter {
+    path: PathBuf,
+    last: Option<StatusFile>,
+}
+
+impl StatusWriter {
+    pub fn new(path: &Path) -> Self {
+        Self {
+            path: path.to_path_buf(),
+            last: None,
+        }
+    }
+
+    pub fn write(&mut self, status: StatusFile) -> Result<bool, String> {
+        if self.last.as_ref() == Some(&status) {
+            return Ok(false);
+        }
+        let bytes = serde_json::to_vec_pretty(&status).map_err(|error| error.to_string())?;
+        vrt_securefs::atomic_write(&self.path, &bytes, 0o600)
+            .map_err(|error| format!("status.json write failed: {error}"))?;
+        self.last = Some(status);
+        Ok(true)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn writes_only_on_change() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("status.json");
+        let mut writer = StatusWriter::new(&path);
+        let status = StatusFile {
+            revision: 3,
+            assignment_error: None,
+            containers: vec![ContainerStatus {
+                tenant_id: "t1".into(),
+                container_id: "c1".into(),
+                deployment_id: "d1".into(),
+                desired_replicas: 1,
+                ready_replicas: 0,
+                error: None,
+                instances: vec![],
+            }],
+        };
+        assert!(writer.write(status.clone()).unwrap());
+        assert!(!writer.write(status).unwrap());
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+        let json: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(json["containers"][0]["desiredReplicas"], 1);
+    }
+}

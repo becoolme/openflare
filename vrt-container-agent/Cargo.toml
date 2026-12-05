@@ -16,12 +16,13 @@ hex = "0.4"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 thiserror = "2"
-tokio = { version = "1", features = ["io-util", "macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
+tokio = { version = "1", features = ["io-util", "macros", "net", "rt-multi-thread", "process", "signal", "sync", "time"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
 vrt-objstore = { path = "../vrt-objstore" }
 vrt-securefs = { path = "../vrt-securefs" }
 vrt-config = { path = "../vrt-config" }
+snapshot-protocol = { path = "../snapshot-protocol" }
 libc = "0.2"
 
 [[bin]]
@@ -35,3 +36,7 @@ tokio = { version = "1", features = ["full"] }
 [[bin]]
 name = "vrt-container-agent-supervisor"
 path = "src/bin/vrt-container-agent-supervisor.rs"
+
+[[bin]]
+name = "vrt-container-runner"
+path = "src/bin/vrt-container-runner.rs"

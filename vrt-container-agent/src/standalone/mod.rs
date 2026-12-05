@@ -1,0 +1,173 @@
+//! `vrt-container-runner`: long-lived standalone containers (design §4.2).
+//!
+//! The runner is the only consumer of `<standalone.dir>/assignment.json`
+//! (written by cell-controller after verifying `compute.desired`). It owns:
+//!
+//! - per-network bridges `ofn-<hash>` with runner IPAM ([`ipam`]),
+//! - the host firewall for those bridges ([`crate::firewall::standalone`]),
+//! - the Docker create body for every instance ([`create`]), asserted by
+//!   [`crate::policy::assert_standalone_create`] before it reaches Docker,
+//! - incremental, start-before-stop reconcile keyed by `deploymentId`
+//!   ([`reconcile`]),
+//! - per container×port unix sockets forwarding to ready replicas
+//!   ([`proxy`]),
+//! - `status.json` ([`status`]).
+//!
+//! It never publishes a host port and opens no TCP listener.
+
+pub mod create;
+pub mod docker;
+pub mod health;
+pub mod inputs;
+pub mod ipam;
+pub mod model;
+pub mod naming;
+pub mod proxy;
+pub mod reconcile;
+pub mod status;
+pub mod tar;
+
+use std::path::PathBuf;
+use std::time::{Duration, Instant};
+
+pub use crate::firewall::standalone::{
+    FirewallApi, FirewallNetwork, NoFirewall, StandaloneFirewall,
+};
+
+/// File names inside `<standalone.dir>`.
+pub const ASSIGNMENT_FILE: &str = "assignment.json";
+pub const STATUS_FILE: &str = "status.json";
+pub const IPAM_FILE: &str = "ipam.json";
+
+/// Deployment mode (design §8.1). Multi-tenant hosts must isolate tenants
+/// with gVisor; `runc` is only acceptable when a single owner runs every
+/// workload on the host and the installer explicitly opted in.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Mode {
+    SingleOwner,
+    MultiTenant,
+}
+
+#[derive(Clone, Debug)]
+pub struct RunnerConfig {
+    pub standalone_dir: PathBuf,
+    /// Directory holding cell-controller's `render-inputs.json` and
+    /// `container-registry-credentials.json`.
+    pub render_inputs_dir: PathBuf,
+    pub runtime_dir: PathBuf,
+    pub docker_socket: PathBuf,
+    /// Group (vrt-host) granted access to the per-port socket dirs.
+    pub socket_gid: Option<u32>,
+    pub mode: Mode,
+    /// OCI runtime for tenant containers (`runsc` unless single-owner +
+    /// explicit opt-in).
+    pub runtime: String,
+    pub subnet_pool: ipam::Pool,
+    /// Pass `StorageOpt.size` (needs overlay2 on xfs with pquota). Off by
+    /// default: Docker rejects the create on filesystems without quota
+    /// support, and an unenforced `diskMb` is surfaced instead (§8.3).
+    pub enforce_disk_quota: bool,
+    pub reconcile_interval: Duration,
+    pub pull_timeout: Duration,
+    pub stop_grace: Duration,
+    /// Apply host firewall rules. Disabled only for local development.
+    pub manage_firewall: bool,
+    /// Resolvers handed to containers (empty = Docker's embedded DNS).
+    pub dns: Vec<std::net::Ipv4Addr>,
+    /// Readiness delay for containers without a health check.
+    pub default_start_grace: Duration,
+}
+
+pub const ALLOWED_RUNTIMES: [&str; 2] = ["runsc", "runc"];
+
+impl RunnerConfig {
+    /// Startup self-check (S10): fail closed instead of starting a runner
+    /// whose containers would not meet the isolation promise.
+    pub fn validate(&self) -> Result<(), String> {
+        if !ALLOWED_RUNTIMES.contains(&self.runtime.as_str()) {
+            return Err(format!("unsupported runtime {}", self.runtime));
+        }
+        if self.mode == Mode::MultiTenant && self.runtime != "runsc" {
+            return Err("multi-tenant mode requires the runsc runtime".into());
+        }
+        for (label, path) in [
+            ("standalone dir", &self.standalone_dir),
+            ("render inputs dir", &self.render_inputs_dir),
+            ("runtime dir", &self.runtime_dir),
+            ("docker socket", &self.docker_socket),
+        ] {
+            if !path.is_absolute() {
+                return Err(format!("{label} must be absolute"));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Run the reconcile loop until `shutdown` resolves. Instances keep running
+/// across a runner restart; the next runner adopts them by label.
+pub async fn run(
+    config: RunnerConfig,
+    shutdown: impl std::future::Future<Output = ()>,
+) -> Result<(), String> {
+    config.validate()?;
+    let control = crate::DockerControl::new(config.docker_socket.clone(), Duration::from_secs(5));
+    let docker = docker::RealDocker::new(control, config.pull_timeout);
+    if config.manage_firewall {
+        serve(config, docker, StandaloneFirewall::default(), shutdown).await
+    } else {
+        tracing::warn!("host firewall management disabled (development only)");
+        serve(config, docker, NoFirewall, shutdown).await
+    }
+}
+
+async fn serve<F: FirewallApi>(
+    config: RunnerConfig,
+    docker: docker::RealDocker,
+    firewall: F,
+    shutdown: impl std::future::Future<Output = ()>,
+) -> Result<(), String> {
+    let interval = config.reconcile_interval;
+    let mut runner = reconcile::Runner::new(config, docker, firewall, health::NetProber)?;
+    tokio::pin!(shutdown);
+    loop {
+        runner.tick(Instant::now()).await;
+        tokio::select! {
+            _ = &mut shutdown => return Ok(()),
+            _ = tokio::time::sleep(interval) => {}
+        }
+    }
+}
+
+#[cfg(test)]
+pub mod tests {
+    use super::*;
+
+    pub fn config(mode: Mode, runtime: &str) -> RunnerConfig {
+        RunnerConfig {
+            standalone_dir: "/var/lib/openflare/standalone".into(),
+            render_inputs_dir: "/var/lib/openflare/inputs".into(),
+            runtime_dir: "/run/openflare/containers".into(),
+            docker_socket: "/var/run/docker.sock".into(),
+            socket_gid: None,
+            mode,
+            runtime: runtime.into(),
+            subnet_pool: ipam::Pool::default(),
+            enforce_disk_quota: false,
+            reconcile_interval: Duration::from_secs(2),
+            pull_timeout: Duration::from_secs(600),
+            stop_grace: Duration::from_secs(10),
+            manage_firewall: true,
+            dns: vec![],
+            default_start_grace: Duration::from_secs(5),
+        }
+    }
+
+    #[test]
+    fn multi_tenant_refuses_runc() {
+        assert!(config(Mode::MultiTenant, "runc").validate().is_err());
+        assert!(config(Mode::MultiTenant, "runsc").validate().is_ok());
+        assert!(config(Mode::SingleOwner, "runc").validate().is_ok());
+        assert!(config(Mode::SingleOwner, "kata").validate().is_err());
+    }
+}
