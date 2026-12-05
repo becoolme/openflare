@@ -382,6 +382,12 @@ pub struct CellReport {
     pub pods: Vec<PodReport>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub resources: Option<ResourcesReport>,
+    /// Whole-host sample; omitted when sampling is off or unsupported.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host: Option<crate::host_metrics::HostReport>,
+    /// Standalone container usage (cpu/net/blk window deltas, memory gauges).
+    #[serde(skip_serializing_if = "Vec::is_empty", default)]
+    pub containers: Vec<crate::container_usage::ContainerUsageReport>,
 }
 
 // ======================= desired → plan =======================
@@ -921,6 +927,7 @@ fn bounded_error(value: impl std::fmt::Display) -> String {
 }
 
 fn shrink_report(mut report: CellReport) -> CellReport {
+    report.containers.clear();
     if let Some(resources) = &mut report.resources {
         for classes in resources
             .workflows
@@ -961,6 +968,10 @@ pub struct Reporter<T: ReportIo> {
     alarm_index: Option<Arc<AlarmIndex>>,
     /// Per-tenant DO takeover status fed by the controller probe tick.
     takeover: Option<Arc<crate::pod_exclusion::TakeoverView>>,
+    /// Optional whole-host sampler (CPU/mem/load/disks).
+    host_sampler: Option<crate::host_metrics::HostSampler<crate::host_metrics::LinuxProc>>,
+    /// Optional standalone container usage reader (`usage.json` deltas).
+    container_usage: Option<crate::container_usage::ContainerUsageReader>,
 }
 
 impl<T: ReportIo> Reporter<T> {
@@ -972,7 +983,27 @@ impl<T: ReportIo> Reporter<T> {
             last_tick_ms: None,
             alarm_index: None,
             takeover: None,
+            host_sampler: None,
+            container_usage: None,
         }
+    }
+
+    /// Attach a whole-host sampler; each tick's report carries its sample.
+    pub fn with_host_sampler(
+        mut self,
+        sampler: crate::host_metrics::HostSampler<crate::host_metrics::LinuxProc>,
+    ) -> Self {
+        self.host_sampler = Some(sampler);
+        self
+    }
+
+    /// Attach the standalone container usage reader.
+    pub fn with_container_usage(
+        mut self,
+        reader: crate::container_usage::ContainerUsageReader,
+    ) -> Self {
+        self.container_usage = Some(reader);
+        self
     }
 
     /// Stamp each DO class's report entry with its tenant's takeover status.
@@ -1279,6 +1310,12 @@ impl<T: ReportIo> Reporter<T> {
             window_ms,
             pods,
             resources: Some(resources),
+            host: self.host_sampler.as_mut().and_then(|s| s.sample(now_ms)),
+            containers: self
+                .container_usage
+                .as_mut()
+                .map(|r| r.read(now_ms))
+                .unwrap_or_default(),
         };
         let mut bytes =
             serde_json::to_vec(&report_body).map_err(|e| format!("encode report: {e}"))?;
@@ -1738,6 +1775,51 @@ vrt_tenant_memory_rss_bytes{{tenant_id="team"}} 1024
         for stats in resources.d1.values() {
             assert!(stats.tables.is_empty());
         }
+    }
+
+    fn usage_row(i: usize) -> crate::container_usage::ContainerUsageReport {
+        crate::container_usage::ContainerUsageReport {
+            container_id: format!("c{i}"),
+            team_id: "t".into(),
+            instance: format!("i{i}"),
+            sampled_at_ms: 1,
+            cpu_seconds: Some(1.0),
+            memory_bytes: Some(1),
+            memory_max_bytes: None,
+            net_rx_bytes: Some(1),
+            net_tx_bytes: Some(1),
+            blk_read_bytes: Some(1),
+            blk_write_bytes: Some(1),
+        }
+    }
+
+    #[test]
+    fn report_omits_empty_containers() {
+        let report: CellReport =
+            serde_json::from_str(include_str!("../../fixtures/vrt-wire/cell-report.json")).unwrap();
+        assert!(report.containers.is_empty());
+        let v = serde_json::to_value(&report).unwrap();
+        assert!(v.get("containers").is_none());
+    }
+
+    #[test]
+    fn shrink_drops_containers_first() {
+        let mut report: CellReport =
+            serde_json::from_str(include_str!("../../fixtures/vrt-wire/cell-report.json")).unwrap();
+        report.host = Some(crate::host_metrics::HostReport {
+            node: "n".into(),
+            sampled_at_ms: 1,
+            cpu_usage_ratio: None,
+            mem_total_bytes: None,
+            mem_available_bytes: None,
+            load1: None,
+            disks: vec![],
+        });
+        report.containers = (0..2000).map(usage_row).collect();
+        assert!(serde_json::to_vec(&report).unwrap().len() > 100_000);
+        let shrunk = shrink_report(report);
+        assert!(shrunk.containers.is_empty());
+        assert!(shrunk.host.is_some());
     }
 
     #[test]
