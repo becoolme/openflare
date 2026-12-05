@@ -4024,6 +4024,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
+ "snapshot-protocol",
  "tempfile",
  "thiserror",
  "tokio",

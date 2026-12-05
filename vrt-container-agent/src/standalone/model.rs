@@ -20,158 +20,42 @@ pub const MAX_ENV: usize = 256;
 pub const MAX_VOLUMES: usize = 16;
 pub const MAX_ARGS: usize = 256;
 
+pub use snapshot_protocol::compute_desired::{
+    ContainerDeletionDesired as ContainerDeletion, ContainerEnvDesired as EnvDesired,
+    ContainerHealthCheckDesired as HealthCheckDesired, ContainerInstanceDesired as InstanceDesired,
+    ContainerPortDesired as PortDesired, ContainerPortProtocol as PortProtocol,
+    ContainerRestartPolicy as RestartPolicy, ContainerRouteDesired as RouteDesired,
+    ContainerVolumeDesired as VolumeMountDesired, EgressMode as Egress, HealthCheckKind,
+    NetworkDesired, StandaloneContainerDesired,
+};
+
+/// `<standalone.dir>/assignment.json` — byte-for-byte the serde shape of
+/// `cell_controller::standalone::StandaloneAssignment` (mirrored here so the
+/// runner does not link the controller). A tenant absent from `tenants`
+/// means "stop its containers, keep its volumes"; an empty `tenants` list
+/// means stop everything. Only a `containerDeletions` entry with `volumeId`
+/// purges a volume.
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct Assignment {
+pub struct StandaloneAssignment {
     pub revision: u64,
     pub envelope_digest: String,
-    #[serde(default)]
-    pub tenants: Vec<TenantAssignment>,
-    #[serde(default)]
+    pub tenants: Vec<StandaloneTenant>,
     pub container_deletions: Vec<ContainerDeletion>,
 }
 
+/// One tenant's standalone slice (mirror of
+/// `cell_controller::standalone::StandaloneTenant`).
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct TenantAssignment {
+pub struct StandaloneTenant {
     pub tenant_id: String,
-    #[serde(default)]
     pub networks: Vec<NetworkDesired>,
-    #[serde(default)]
     pub standalone_containers: Vec<StandaloneContainerDesired>,
 }
 
-#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq, PartialOrd, Ord)]
-#[serde(rename_all = "camelCase")]
-pub enum Egress {
-    Internet,
-    None,
-}
-
-#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct NetworkDesired {
-    pub network_id: String,
-    pub egress: Egress,
-}
-
-#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct StandaloneContainerDesired {
-    pub container_id: String,
-    pub name: String,
-    pub network_id: String,
-    pub deployment_id: String,
-    pub image: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub image_credential_ref: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub command: Option<Vec<String>>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub args: Option<Vec<String>>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub env: Vec<EnvDesired>,
-    pub ports: Vec<PortDesired>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub routes: Vec<RouteDesired>,
-    pub instance: InstanceDesired,
-    pub replicas: u32,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub health_check: Option<HealthCheckDesired>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub volumes: Vec<VolumeMountDesired>,
-    pub restart_policy: RestartPolicy,
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub readonly_rootfs: bool,
-}
-
-#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct EnvDesired {
-    pub name: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub value: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub secret_ref: Option<String>,
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub as_file: bool,
-}
-
-#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
-pub enum PortProtocol {
-    Http,
-    Tcp,
-}
-
-#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct PortDesired {
-    pub name: String,
-    pub container_port: u16,
-    pub protocol: PortProtocol,
-}
-
-#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct RouteDesired {
-    pub hostname: String,
-    pub port_name: String,
-}
-
-#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct InstanceDesired {
-    pub vcpu_micros: u32,
-    pub memory_mib: u32,
-    pub disk_mb: u32,
-}
-
-#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
-pub enum HealthCheckKind {
-    Http,
-    Tcp,
-}
-
-#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct HealthCheckDesired {
-    pub kind: HealthCheckKind,
-    pub port_name: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub path: Option<String>,
-    pub interval_secs: u32,
-    pub timeout_secs: u32,
-    pub retries: u32,
-    pub start_period_secs: u32,
-}
-
-#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct VolumeMountDesired {
-    pub volume_id: String,
-    pub mount_path: String,
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub read_only: bool,
-}
-
-#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
-pub enum RestartPolicy {
-    Always,
-    OnFailure,
-}
-
-#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct ContainerDeletion {
-    pub tenant_id: String,
-    pub container_id: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub volume_id: Option<String>,
-    pub revision: u64,
-}
+pub type Assignment = StandaloneAssignment;
+pub type TenantAssignment = StandaloneTenant;
 
 /// Identifier charset shared with the protocol: `[A-Za-z0-9_.:-]`, 1..=128.
 pub fn valid_identifier(value: &str) -> bool {
@@ -234,14 +118,6 @@ pub fn valid_mount_path(path: &str) -> bool {
     true
 }
 
-impl InstanceDesired {
-    pub fn valid(&self) -> bool {
-        (62_500..=4_000_000).contains(&self.vcpu_micros)
-            && (256..=12_288).contains(&self.memory_mib)
-            && (2_000..=20_000).contains(&self.disk_mb)
-    }
-}
-
 impl Assignment {
     pub fn parse(bytes: &[u8]) -> Result<Self, String> {
         if bytes.len() as u64 > MAX_ASSIGNMENT_BYTES {
@@ -294,8 +170,7 @@ impl Assignment {
             let mut ids = BTreeSet::new();
             let mut names = BTreeSet::new();
             for container in &tenant.standalone_containers {
-                container
-                    .validate(&networks)
+                validate_container(container, &networks)
                     .map_err(|error| format!("container {}: {error}", container.container_id))?;
                 if !ids.insert(container.container_id.as_str()) {
                     return Err(format!("duplicate containerId {}", container.container_id));
@@ -324,155 +199,156 @@ impl Assignment {
     }
 }
 
-impl StandaloneContainerDesired {
-    pub fn validate(&self, networks: &BTreeSet<&str>) -> Result<(), String> {
-        if !valid_identifier(&self.container_id) {
-            return Err("containerId invalid".into());
-        }
-        if !valid_dns_label(&self.name) {
-            return Err("name must be a DNS label".into());
-        }
-        if !networks.contains(self.network_id.as_str()) {
-            return Err("networkId not declared in tenant networks".into());
-        }
-        if !valid_identifier(&self.deployment_id) {
-            return Err("deploymentId invalid".into());
-        }
-        if !vrt_config::valid_digest_image_reference(&self.image) {
-            return Err("image must be a digest-pinned reference".into());
-        }
-        if let Some(credential) = &self.image_credential_ref {
-            if !valid_identifier(credential) {
-                return Err("imageCredentialRef invalid".into());
-            }
-        }
-        for list in [&self.command, &self.args].into_iter().flatten() {
-            if list.len() > MAX_ARGS || list.iter().any(|arg| !valid_text(arg, 4096)) {
-                return Err("command/args outside bounds".into());
-            }
-        }
-        if self.env.len() > MAX_ENV {
-            return Err("too many env entries".into());
-        }
-        let mut env_names = BTreeSet::new();
-        for env in &self.env {
-            if !valid_env_name(&env.name) {
-                return Err(format!("env name {} invalid", env.name));
-            }
-            if !env_names.insert(env.name.as_str()) {
-                return Err(format!("duplicate env {}", env.name));
-            }
-            match (&env.value, &env.secret_ref) {
-                (Some(value), None) => {
-                    if env.as_file {
-                        return Err("asFile requires secretRef".into());
-                    }
-                    if !valid_text(value, 32 * 1024) {
-                        return Err("env value outside bounds".into());
-                    }
-                }
-                (None, Some(secret_ref)) => {
-                    // Plane namespaces container secrets as
-                    // `ctrsec:<containerId>:<NAME>`; a ref outside this
-                    // container's namespace could read a worker secret.
-                    let expected_prefix = format!("ctrsec:{}:", self.container_id);
-                    if !secret_ref.starts_with(&expected_prefix) || secret_ref.len() > 512 {
-                        return Err("secretRef outside this container's namespace".into());
-                    }
-                }
-                _ => return Err("env needs exactly one of value|secretRef".into()),
-            }
-        }
-        if self.ports.is_empty() || self.ports.len() > MAX_PORTS {
-            return Err("ports must have 1..=16 entries".into());
-        }
-        let mut port_names = BTreeSet::new();
-        let mut port_numbers = BTreeSet::new();
-        for port in &self.ports {
-            if !valid_dns_label(&port.name) {
-                return Err("port name must be a DNS label".into());
-            }
-            if port.container_port == 0 {
-                return Err("containerPort must be non-zero".into());
-            }
-            if !port_names.insert(port.name.as_str()) {
-                return Err(format!("duplicate port name {}", port.name));
-            }
-            if !port_numbers.insert(port.container_port) {
-                return Err("duplicate containerPort".into());
-            }
-        }
-        for route in &self.routes {
-            if !port_names.contains(route.port_name.as_str()) {
-                return Err("route portName unknown".into());
-            }
-            if route.hostname.is_empty() || route.hostname.len() > 253 {
-                return Err("route hostname invalid".into());
-            }
-        }
-        if !self.instance.valid() {
-            return Err("instance outside platform bounds".into());
-        }
-        if self.replicas == 0 || self.replicas > MAX_REPLICAS {
-            return Err("replicas must be 1..=8".into());
-        }
-        if !self.volumes.is_empty() && self.replicas != 1 {
-            return Err("containers with volumes must have exactly one replica".into());
-        }
-        if let Some(check) = &self.health_check {
-            if !port_names.contains(check.port_name.as_str()) {
-                return Err("healthCheck portName unknown".into());
-            }
-            match (check.kind, &check.path) {
-                (HealthCheckKind::Http, Some(path)) => {
-                    if !path.starts_with('/')
-                        || path.len() > 1024
-                        || path.bytes().any(|b| b <= 0x20 || b == 0x7f)
-                    {
-                        return Err("healthCheck path must start with / and be printable".into());
-                    }
-                }
-                (HealthCheckKind::Http, None) => {}
-                (HealthCheckKind::Tcp, Some(_)) => {
-                    return Err("healthCheck path only valid for http".into());
-                }
-                (HealthCheckKind::Tcp, None) => {}
-            }
-            if !(1..=3600).contains(&check.interval_secs)
-                || !(1..=600).contains(&check.timeout_secs)
-                || !(1..=100).contains(&check.retries)
-                || check.start_period_secs > 3600
-            {
-                return Err("healthCheck timings outside bounds".into());
-            }
-        }
-        if self.volumes.len() > MAX_VOLUMES {
-            return Err("too many volumes".into());
-        }
-        let mut volume_ids = BTreeSet::new();
-        let mut mount_paths = BTreeSet::new();
-        for volume in &self.volumes {
-            if !valid_identifier(&volume.volume_id) {
-                return Err("volumeId invalid".into());
-            }
-            if !valid_mount_path(&volume.mount_path) {
-                return Err(format!("mountPath {} not allowed", volume.mount_path));
-            }
-            if !volume_ids.insert(volume.volume_id.as_str())
-                || !mount_paths.insert(volume.mount_path.as_str())
-            {
-                return Err("duplicate volume or mountPath".into());
-            }
-        }
-        if self.readonly_rootfs && mount_paths.contains("/tmp") {
-            return Err("/tmp is reserved for the read-only rootfs tmpfs".into());
-        }
-        Ok(())
+/// Runner-side re-check of one container (fail closed even if the plane
+/// or controller let something through).
+pub fn validate_container(
+    c: &StandaloneContainerDesired,
+    networks: &BTreeSet<&str>,
+) -> Result<(), String> {
+    if !valid_identifier(&c.container_id) {
+        return Err("containerId invalid".into());
     }
-
-    pub fn port(&self, name: &str) -> Option<&PortDesired> {
-        self.ports.iter().find(|port| port.name == name)
+    if !valid_dns_label(&c.name) {
+        return Err("name must be a DNS label".into());
     }
+    if !networks.contains(c.network_id.as_str()) {
+        return Err("networkId not declared in tenant networks".into());
+    }
+    if !valid_identifier(&c.deployment_id) {
+        return Err("deploymentId invalid".into());
+    }
+    if !vrt_config::valid_digest_image_reference(&c.image) {
+        return Err("image must be a digest-pinned reference".into());
+    }
+    if let Some(credential) = &c.image_credential_ref {
+        if !valid_identifier(credential) {
+            return Err("imageCredentialRef invalid".into());
+        }
+    }
+    for list in [&c.command, &c.args].into_iter().flatten() {
+        if list.len() > MAX_ARGS || list.iter().any(|arg| !valid_text(arg, 4096)) {
+            return Err("command/args outside bounds".into());
+        }
+    }
+    if c.env.len() > MAX_ENV {
+        return Err("too many env entries".into());
+    }
+    let mut env_names = BTreeSet::new();
+    for env in &c.env {
+        if !valid_env_name(&env.name) {
+            return Err(format!("env name {} invalid", env.name));
+        }
+        if !env_names.insert(env.name.as_str()) {
+            return Err(format!("duplicate env {}", env.name));
+        }
+        match (&env.value, &env.secret_ref) {
+            (Some(value), None) => {
+                if env.as_file {
+                    return Err("asFile requires secretRef".into());
+                }
+                if !valid_text(value, 32 * 1024) {
+                    return Err("env value outside bounds".into());
+                }
+            }
+            (None, Some(secret_ref)) => {
+                // Plane namespaces container secrets as
+                // `ctrsec:<containerId>:<NAME>`; a ref outside this
+                // container's namespace could read a worker secret.
+                let expected_prefix = format!("ctrsec:{}:", c.container_id);
+                if !secret_ref.starts_with(&expected_prefix) || secret_ref.len() > 512 {
+                    return Err("secretRef outside this container's namespace".into());
+                }
+            }
+            _ => return Err("env needs exactly one of value|secretRef".into()),
+        }
+    }
+    if c.ports.is_empty() || c.ports.len() > MAX_PORTS {
+        return Err("ports must have 1..=16 entries".into());
+    }
+    let mut port_names = BTreeSet::new();
+    let mut port_numbers = BTreeSet::new();
+    for port in &c.ports {
+        if !valid_dns_label(&port.name) {
+            return Err("port name must be a DNS label".into());
+        }
+        if port.container_port == 0 {
+            return Err("containerPort must be non-zero".into());
+        }
+        if !port_names.insert(port.name.as_str()) {
+            return Err(format!("duplicate port name {}", port.name));
+        }
+        if !port_numbers.insert(port.container_port) {
+            return Err("duplicate containerPort".into());
+        }
+    }
+    for route in &c.routes {
+        if !port_names.contains(route.port_name.as_str()) {
+            return Err("route portName unknown".into());
+        }
+        if route.hostname.is_empty() || route.hostname.len() > 253 {
+            return Err("route hostname invalid".into());
+        }
+    }
+    if !c.instance.valid() {
+        return Err("instance outside platform bounds".into());
+    }
+    if c.replicas == 0 || c.replicas > MAX_REPLICAS {
+        return Err("replicas must be 1..=8".into());
+    }
+    if !c.volumes.is_empty() && c.replicas != 1 {
+        return Err("containers with volumes must have exactly one replica".into());
+    }
+    if let Some(check) = &c.health_check {
+        if !port_names.contains(check.port_name.as_str()) {
+            return Err("healthCheck portName unknown".into());
+        }
+        match (check.kind, &check.path) {
+            (HealthCheckKind::Http, Some(path)) => {
+                if !path.starts_with('/')
+                    || path.len() > 1024
+                    || path.bytes().any(|b| b <= 0x20 || b == 0x7f)
+                {
+                    return Err("healthCheck path must start with / and be printable".into());
+                }
+            }
+            (HealthCheckKind::Http, None) => {}
+            (HealthCheckKind::Tcp, Some(_)) => {
+                return Err("healthCheck path only valid for http".into());
+            }
+            (HealthCheckKind::Tcp, None) => {}
+        }
+        // Same bounds as snapshot-protocol's validator.
+        if !(1..=300).contains(&check.interval_secs)
+            || !(1..=60).contains(&check.timeout_secs)
+            || check.timeout_secs > check.interval_secs
+            || !(1..=10).contains(&check.retries)
+            || check.start_period_secs > 600
+        {
+            return Err("healthCheck timings outside bounds".into());
+        }
+    }
+    if c.volumes.len() > MAX_VOLUMES {
+        return Err("too many volumes".into());
+    }
+    let mut volume_ids = BTreeSet::new();
+    let mut mount_paths = BTreeSet::new();
+    for volume in &c.volumes {
+        if !valid_identifier(&volume.volume_id) {
+            return Err("volumeId invalid".into());
+        }
+        if !valid_mount_path(&volume.mount_path) {
+            return Err(format!("mountPath {} not allowed", volume.mount_path));
+        }
+        if !volume_ids.insert(volume.volume_id.as_str())
+            || !mount_paths.insert(volume.mount_path.as_str())
+        {
+            return Err("duplicate volume or mountPath".into());
+        }
+    }
+    if c.readonly_rootfs && mount_paths.contains("/tmp") {
+        return Err("/tmp is reserved for the read-only rootfs tmpfs".into());
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -654,6 +530,30 @@ pub(crate) mod tests {
         other.tenant_id = "t2".into();
         a.tenants.push(other);
         assert!(a.validate().is_err());
+    }
+
+    #[test]
+    fn controller_shape_round_trips_and_zero_tenants_is_valid() {
+        // Exact key set the controller's `StandaloneAssignment` serializes.
+        let json = format!(
+            r#"{{"revision":7,"envelopeDigest":"{}","tenants":[],"containerDeletions":[]}}"#,
+            "d".repeat(64)
+        );
+        let parsed = Assignment::parse(json.as_bytes()).unwrap();
+        assert!(parsed.tenants.is_empty());
+        let value = serde_json::to_value(assignment(vec![container("c1", "d1")])).unwrap();
+        let mut keys: Vec<&String> = value.as_object().unwrap().keys().collect();
+        keys.sort();
+        assert_eq!(
+            keys,
+            [
+                "containerDeletions",
+                "envelopeDigest",
+                "revision",
+                "tenants"
+            ]
+        );
+        assert!(Assignment::parse(br#"{"revision":1}"#).is_err());
     }
 
     #[test]
