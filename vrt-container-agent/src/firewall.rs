@@ -20,6 +20,8 @@ use std::time::Duration;
 
 use tokio::process::Command;
 
+pub(crate) mod standalone;
+
 const CHAIN: &str = "DOCKER-USER";
 const COMMENT: &str = "vrt-container-agent-tenant-isolation";
 const BRIDGE_OUTPUTS: [&str; 2] = ["br+", "docker0"];

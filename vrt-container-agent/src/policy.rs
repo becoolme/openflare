@@ -9,6 +9,11 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use serde_json::{Map, Value};
 
+mod standalone;
+pub(crate) use standalone::{
+    assert_standalone_create, StandaloneCreateExpectation, STANDALONE_CAP_ADD,
+};
+
 /// The current platform egress interceptor manipulates rtnetlink/netfilter in
 /// its network namespace. gVisor does not implement those host-netlink
 /// operations, so the trusted sidecar must stay on the host runtime. Tenant

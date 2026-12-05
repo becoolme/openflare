@@ -45,6 +45,7 @@ mod lease;
 mod policy;
 mod policy_transport;
 mod reaper;
+pub mod standalone;
 pub mod supervisor;
 
 pub use control_auth::{
