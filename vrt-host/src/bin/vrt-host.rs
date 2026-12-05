@@ -741,6 +741,11 @@ async fn run_async(
         }
         _ => None,
     };
+    let network_ingress = config
+        .render
+        .network_ingress_dir
+        .clone()
+        .map(|dir| vrt_host::network_ingress::NetworkIngress::new(dir, ingress_state.clone()));
     let ctx = ConvergeCtx {
         assignment_file: config.desired.assignment_file.as_deref(),
         container_provisioner,
@@ -750,6 +755,7 @@ async fn run_async(
         // (or a domain without a token secret) = preview URLs are
         // disabled (every preview host 404s).
         preview_domain: preview_routing.as_ref().map(|r| r.domain.clone()),
+        network_ingress,
     };
     // T34f2/R1: startup-only orphan sweep — at this point the process
     // provably owns NO children, so a verified workerd whose owning
@@ -948,6 +954,8 @@ struct ConvergeCtx<'a> {
     /// `[preview] domain` (normalized). `None` = preview serving off:
     /// no preview hostname resolves at all.
     preview_domain: Option<String>,
+    /// Container -> Worker per-network sockets (`render.networkIngressDir`).
+    network_ingress: Option<vrt_host::network_ingress::NetworkIngress>,
 }
 
 /// Reload-visible convergence: verified snapshot → supervisor specs +
@@ -1053,6 +1061,11 @@ fn converge_once(
                 &desired,
                 ctx.preview_domain.as_deref(),
             ));
+            if let Some(network_ingress) = &ctx.network_ingress {
+                network_ingress.apply(vrt_host::network_ingress::NetworkRoutes::from_desired(
+                    &effective,
+                ));
+            }
         }
         Err(e) => {
             tracing::warn!(error = %e, "no usable snapshot; keeping previous routes");

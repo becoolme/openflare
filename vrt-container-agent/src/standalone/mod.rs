@@ -22,6 +22,7 @@ pub mod gateway;
 pub mod health;
 pub mod inputs;
 pub mod ipam;
+pub mod logs;
 pub mod model;
 pub mod naming;
 pub mod proxy;
@@ -126,47 +127,57 @@ pub async fn run(
     config.validate()?;
     let control = crate::DockerControl::new(config.docker_socket.clone(), Duration::from_secs(5));
     let docker = docker::RealDocker::new(control.clone(), config.pull_timeout);
+    // Log collection and usage sampling run beside reconcile so a slow logs
+    // read or stats call never delays convergence (and vice versa).
+    let mut collector = logs::Collector::new(
+        docker::RealDocker::new(control.clone(), config.pull_timeout),
+        &config.standalone_dir,
+        &config.render_inputs_dir,
+    );
+    let log_interval = config.reconcile_interval;
+    let log_task = tokio::spawn(async move {
+        loop {
+            collector.tick(Instant::now()).await;
+            tokio::time::sleep(log_interval).await;
+        }
+    });
     let usage_docker = docker::RealDocker::new(control, config.pull_timeout);
+    let usage_dir = config.standalone_dir.clone();
+    let usage_task = tokio::spawn(async move { usage::run_loop(usage_docker, &usage_dir).await });
+    let result = serve_with_firewall(config, docker, shutdown).await;
+    log_task.abort();
+    usage_task.abort();
+    result
+}
+
+async fn serve_with_firewall(
+    config: RunnerConfig,
+    docker: docker::RealDocker,
+    shutdown: impl std::future::Future<Output = ()>,
+) -> Result<(), String> {
     if config.manage_firewall {
-        serve(
-            config,
-            docker,
-            usage_docker,
-            StandaloneFirewall::default(),
-            shutdown,
-        )
-        .await
+        serve(config, docker, StandaloneFirewall::default(), shutdown).await
     } else {
         tracing::warn!("host firewall management disabled (development only)");
-        serve(config, docker, usage_docker, NoFirewall, shutdown).await
+        serve(config, docker, NoFirewall, shutdown).await
     }
 }
 
 async fn serve<F: FirewallApi>(
     config: RunnerConfig,
     docker: docker::RealDocker,
-    usage_docker: docker::RealDocker,
     firewall: F,
     shutdown: impl std::future::Future<Output = ()>,
 ) -> Result<(), String> {
     let interval = config.reconcile_interval;
-    let usage_dir = config.standalone_dir.clone();
     let mut runner = reconcile::Runner::new(config, docker, firewall, health::NetProber)?;
     tokio::pin!(shutdown);
-    let reconcile_loop = async {
-        loop {
-            runner.tick(Instant::now()).await;
-            tokio::select! {
-                _ = &mut shutdown => return Ok(()),
-                _ = tokio::time::sleep(interval) => {}
-            }
+    loop {
+        runner.tick(Instant::now()).await;
+        tokio::select! {
+            _ = &mut shutdown => return Ok(()),
+            _ = tokio::time::sleep(interval) => {}
         }
-    };
-    // The usage loop never returns; it is dropped when the reconcile loop
-    // ends on shutdown.
-    tokio::select! {
-        result = reconcile_loop => result,
-        _ = usage::run_loop(usage_docker, &usage_dir) => Ok(()),
     }
 }
 

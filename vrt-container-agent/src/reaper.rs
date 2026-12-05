@@ -147,7 +147,11 @@ pub struct OwnershipGuard {
 
 impl Drop for OwnershipGuard {
     fn drop(&mut self) {
-        let mut inner = self.tracker.inner.lock().expect("ownership tracker poisoned");
+        let mut inner = self
+            .tracker
+            .inner
+            .lock()
+            .expect("ownership tracker poisoned");
         if let Some(count) = inner.get_mut(&self.base_name) {
             *count -= 1;
             if *count == 0 {

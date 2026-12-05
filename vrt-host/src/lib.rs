@@ -79,6 +79,7 @@ pub mod launch;
 pub mod logs;
 pub mod metrics;
 pub mod monitor;
+pub mod network_ingress;
 pub mod placement_self_check;
 pub mod queue_dispatch;
 pub mod ready;

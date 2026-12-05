@@ -111,6 +111,19 @@ pub trait DockerApi: Send {
     async fn put_archive(&mut self, name: &str, path: &str, tar: Vec<u8>) -> io::Result<()>;
     /// One stats sample; a missing container is `Ok(None)`.
     async fn stats(&mut self, name: &str) -> io::Result<Option<RawStats>>;
+    /// Raw `GET /containers/{name}/logs` body (stdout+stderr, timestamps,
+    /// multiplexed unless the container has a TTY): at most the last `tail`
+    /// entries at or after `since_ns` (unix nanoseconds). `Ok(None)` = no
+    /// such container.
+    async fn logs(
+        &mut self,
+        name: &str,
+        since_ns: u64,
+        tail: usize,
+    ) -> io::Result<Option<Vec<u8>>> {
+        let _ = (name, since_ns, tail);
+        Ok(Some(Vec::new()))
+    }
 }
 
 pub struct RealDocker {
@@ -287,6 +300,26 @@ impl DockerApi for RealDocker {
 
     async fn stop(&mut self, name: &str, grace: Duration) -> io::Result<()> {
         self.control.stop_container(name, grace.as_secs()).await
+    }
+
+    async fn logs(
+        &mut self,
+        name: &str,
+        since_ns: u64,
+        tail: usize,
+    ) -> io::Result<Option<Vec<u8>>> {
+        let path = format!(
+            "/containers/{}/logs?stdout=1&stderr=1&timestamps=1&since={}.{:09}&tail={tail}",
+            enc(name),
+            since_ns / 1_000_000_000,
+            since_ns % 1_000_000_000
+        );
+        let (status, body) = self.call("GET", &path, None).await?;
+        match status {
+            200 => Ok(Some(body)),
+            404 => Ok(None),
+            _ => Err(status_error("container logs", status)),
+        }
     }
 
     async fn remove(&mut self, name: &str) -> io::Result<()> {
@@ -520,6 +553,9 @@ pub mod mock {
         pub stats: BTreeMap<String, RawStats>,
         pub fail_stats: Vec<String>,
         pub fail_list: bool,
+        /// Raw logs body per container (returned whatever `since` is, as
+        /// Docker's inclusive `since` may repeat entries).
+        pub logs: BTreeMap<String, Vec<u8>>,
     }
 
     /// Shared so the test can inspect and mutate state while the runner owns
@@ -685,6 +721,18 @@ pub mod mock {
                 return Err(io::Error::other("stats failed"));
             }
             Ok(state.stats.get(name).cloned())
+        }
+        async fn logs(
+            &mut self,
+            name: &str,
+            _since_ns: u64,
+            _tail: usize,
+        ) -> io::Result<Option<Vec<u8>>> {
+            let state = self.state();
+            if !state.containers.contains_key(name) {
+                return Ok(None);
+            }
+            Ok(Some(state.logs.get(name).cloned().unwrap_or_default()))
         }
     }
 }
