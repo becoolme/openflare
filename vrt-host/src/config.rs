@@ -1202,6 +1202,14 @@ pub struct RenderConfig {
     /// single-tenant socket instead.
     #[serde(default)]
     pub container_agent_dir: Option<PathBuf>,
+    /// Standalone containers: runner socket root. The runner publishes
+    /// each declared port at `<dir>/<tenantId>/<containerId>/<portName>.sock`
+    /// (dir 0750 runner:vrt-host group, socket 0660); the ingress proxies
+    /// container routes there and `containerService` bindings render as
+    /// workerd externals on the same paths. Absent ⇒
+    /// `/run/openflare/containers`.
+    #[serde(default)]
+    pub container_runtime_dir: Option<PathBuf>,
     /// Digest-pinned workerd egress-interceptor sidecar image. Platform
     /// constant; tenants can never supply or widen it.
     #[serde(default)]

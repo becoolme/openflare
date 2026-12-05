@@ -17,7 +17,7 @@
 
 use crate::endpoint::{UpstreamIo, WorkerEndpoint};
 use crate::ingress::IngressError;
-use crate::route::RouteTarget;
+use crate::route::WorkerRoute;
 use crate::supervisor::TenantRuntime;
 use axum::body::Body;
 use axum::body::Bytes;
@@ -45,7 +45,7 @@ pub async fn maybe_handle(
     path: &str,
     headers: &HeaderMap,
     host: &str,
-    target: &RouteTarget,
+    target: &WorkerRoute,
     runtime: &Arc<TenantRuntime>,
 ) -> Option<Result<Response<Body>, IngressError>> {
     if !target.images {
@@ -1243,7 +1243,7 @@ async fn run_transform(
     headers: &HeaderMap,
     src_path: &str,
     parsed: Parsed,
-    target: &RouteTarget,
+    target: &WorkerRoute,
     runtime: &Arc<TenantRuntime>,
     host: &str,
 ) -> Result<Response<Body>, IngressError> {

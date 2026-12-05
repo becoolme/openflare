@@ -640,6 +640,13 @@ async fn run_async(
         config.ingress.websocket.hibernation_replay_bytes(),
     );
     ingress_state.set_preview_auth(preview_routing.as_ref().map(|r| r.key.clone()));
+    ingress_state.set_container_runtime_dir(
+        config
+            .render
+            .container_runtime_dir
+            .clone()
+            .unwrap_or_else(|| PathBuf::from(ingress::DEFAULT_CONTAINER_RUNTIME_DIR)),
+    );
     if let Some(hub) = &log_hub {
         ingress_state.set_log_hub(hub.clone());
     }

@@ -92,7 +92,17 @@ const STRIP_REQUEST: &[&str] = &[
 
 /// Internal prefixes stripped from inbound requests — a client can never
 /// forge identity/ownership headers into the worker plane.
-const STRIP_PREFIXES: &[&str] = &["x-vrt-", "x-open-compute-"];
+///
+/// `x-openflare-` (S5): platform-internal headers (console / build /
+/// git-runner control traffic) never travel on the public data path —
+/// cell-router only forwards client headers and appends XFF, and no
+/// worker or container reads an inbound `x-openflare-*` — so the whole
+/// prefix is reserved and stripped in both directions.
+const STRIP_PREFIXES: &[&str] = &["x-vrt-", "x-open-compute-", "x-openflare-"];
+
+/// Default runner socket root for standalone containers
+/// (`<dir>/<tenantId>/<containerId>/<portName>.sock`).
+pub const DEFAULT_CONTAINER_RUNTIME_DIR: &str = "/run/openflare/containers";
 
 /// WebSocket tunnel defaults: idle 300 s, lifetime 4 h, 4096 sessions
 /// per ingress.
@@ -624,6 +634,9 @@ pub struct IngressState {
     wc: Arc<crate::wc::Store>,
     /// Single-flight collapsing for cache misses (per pod).
     flights: crate::wc::Flights,
+    /// Standalone containers: runner socket root. Unset =
+    /// [`DEFAULT_CONTAINER_RUNTIME_DIR`].
+    container_runtime_dir: std::sync::OnceLock<std::path::PathBuf>,
 }
 
 impl IngressState {
@@ -669,6 +682,7 @@ impl IngressState {
             preview_auth: std::sync::OnceLock::new(),
             wc: Arc::new(crate::wc::Store::new()),
             flights: crate::wc::Flights::default(),
+            container_runtime_dir: std::sync::OnceLock::new(),
         })
     }
 
@@ -685,6 +699,24 @@ impl IngressState {
     pub fn set_dev_catch_all(&self, on: bool) {
         self.dev_catch_all
             .store(on, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Standalone containers: set the runner socket root (once; later
+    /// calls are ignored).
+    pub fn set_container_runtime_dir(&self, dir: std::path::PathBuf) {
+        let _ = self.container_runtime_dir.set(dir);
+    }
+
+    /// Runner socket path for one container port:
+    /// `<runtime_dir>/<tenantId>/<containerId>/<portName>.sock`.
+    fn container_socket(&self, target: &crate::route::ContainerRoute) -> std::path::PathBuf {
+        self.container_runtime_dir
+            .get()
+            .cloned()
+            .unwrap_or_else(|| std::path::PathBuf::from(DEFAULT_CONTAINER_RUNTIME_DIR))
+            .join(&target.tenant_id)
+            .join(&target.container_id)
+            .join(format!("{}.sock", target.port_name))
     }
 
     /// Attach the worker-log hub (once; later calls are ignored).
@@ -743,6 +775,7 @@ impl IngressState {
             preview_auth: copy_once_lock(&self.preview_auth),
             wc: self.wc.clone(),
             flights: self.flights.clone(),
+            container_runtime_dir: copy_once_lock(&self.container_runtime_dir),
         })
     }
 
@@ -784,6 +817,7 @@ impl IngressState {
             preview_auth: copy_once_lock(&self.preview_auth),
             wc: self.wc.clone(),
             flights: self.flights.clone(),
+            container_runtime_dir: copy_once_lock(&self.container_runtime_dir),
         })
     }
 
@@ -823,6 +857,7 @@ impl IngressState {
             preview_auth: copy_once_lock(&self.preview_auth),
             wc: self.wc.clone(),
             flights: self.flights.clone(),
+            container_runtime_dir: copy_once_lock(&self.container_runtime_dir),
         })
     }
 
@@ -862,6 +897,7 @@ impl IngressState {
             preview_auth: copy_once_lock(&self.preview_auth),
             wc: self.wc.clone(),
             flights: self.flights.clone(),
+            container_runtime_dir: copy_once_lock(&self.container_runtime_dir),
         })
     }
 
@@ -902,6 +938,7 @@ impl IngressState {
             preview_auth: copy_once_lock(&self.preview_auth),
             wc: self.wc.clone(),
             flights: self.flights.clone(),
+            container_runtime_dir: copy_once_lock(&self.container_runtime_dir),
         })
     }
 
@@ -948,6 +985,7 @@ impl IngressState {
             preview_auth: copy_once_lock(&self.preview_auth),
             wc: self.wc.clone(),
             flights: self.flights.clone(),
+            container_runtime_dir: copy_once_lock(&self.container_runtime_dir),
         })
     }
 
@@ -1012,6 +1050,10 @@ pub enum IngressError {
     /// Upstream I/O / protocol failure mid-request.
     #[error("upstream_error")]
     UpstreamError,
+    /// Standalone container port socket missing / refusing (runner not
+    /// up, container stopped). 503, never a crash.
+    #[error("container_unavailable")]
+    ContainerUnavailable,
     /// WebSocket session limit reached on this ingress.
     #[error("ws_capacity")]
     WsCapacity,
@@ -1048,6 +1090,9 @@ impl IngressError {
                 StatusCode::SERVICE_UNAVAILABLE,
                 "websocket session capacity exhausted",
             ),
+            Self::ContainerUnavailable => {
+                (StatusCode::SERVICE_UNAVAILABLE, "container unavailable")
+            }
             Self::PayloadTooLarge => (StatusCode::PAYLOAD_TOO_LARGE, "request body too large"),
             Self::UpstreamConnect => (StatusCode::BAD_GATEWAY, "cannot reach worker"),
             Self::UpstreamTimeout => (StatusCode::GATEWAY_TIMEOUT, "worker response timeout"),
@@ -1064,7 +1109,8 @@ impl IngressError {
             Self::BadHost
             | Self::UnknownHost
             | Self::PayloadTooLarge
-            | Self::PreviewForbidden(_) => None,
+            | Self::PreviewForbidden(_)
+            | Self::ContainerUnavailable => None,
             Self::TenantUnavailable(_) => Some(C::TenantUnavailable),
             Self::CircuitOpen => Some(C::CircuitOpen),
             Self::WakeTimeout => Some(C::WakeTimeout),
@@ -1091,6 +1137,7 @@ impl IngressError {
             Self::WakeFailed => Some("wake_failed"),
             Self::WakeCapacity => Some("wake_capacity"),
             Self::WsCapacity => Some("ws_capacity"),
+            Self::ContainerUnavailable => Some("container_unavailable"),
             Self::PayloadTooLarge => Some("payload_too_large"),
             Self::PreviewForbidden(_) => Some("preview_forbidden"),
             _ => Some("error"),
@@ -1344,6 +1391,14 @@ async fn proxy_inner(
                 .flatten()
         })
         .ok_or(IngressError::UnknownHost)?;
+    let target = match target {
+        crate::route::RouteTarget::Worker(w) => w,
+        crate::route::RouteTarget::Container(ctr) => {
+            let ctr = ctr.clone();
+            drop(routes);
+            return proxy_container(state, peer, req, &host, &ctr).await;
+        }
+    };
 
     // PREVIEW ACCESS: a preview hostname is authenticated BEFORE any
     // tenant work. Missing/expired/mismatched tokens are a hard 403 —
@@ -1780,7 +1835,7 @@ async fn handle_routed(
     peer: SocketAddr,
     req: Request,
     host: &str,
-    target: &crate::route::RouteTarget,
+    target: &crate::route::WorkerRoute,
     metric: &mut crate::metrics::RequestMetric,
 ) -> Result<Response, IngressError> {
     let runtime = state
@@ -1970,8 +2025,8 @@ async fn handle_routed(
         .map_err(|_| IngressError::UpstreamError)?;
     *upstream_req.headers_mut() = scrubbed_headers(
         &parts.headers,
-        &host,
-        &target,
+        host,
+        Some(target),
         peer,
         &state.forwarded_proto,
         &state.client_ip,
@@ -2113,6 +2168,228 @@ async fn handle_routed(
     *response.status_mut() = status;
     *response.headers_mut() = resp_parts.headers;
     Ok(response)
+}
+
+/// Standalone container target: proxy over the runner's per-port unix
+/// socket (`<runtime_dir>/<tenantId>/<containerId>/<portName>.sock`).
+/// Same public-ingress contract as a worker route — scrubbed and
+/// rewritten forwarding headers (S5), the body cap, the request/connect
+/// timeouts and the WebSocket session caps — but no workerd identity
+/// headers, no Workers Cache and no tenant wake: the runner owns the
+/// container lifecycle. A missing or refusing socket is a typed 503.
+async fn proxy_container(
+    state: Arc<IngressState>,
+    peer: SocketAddr,
+    req: Request,
+    host: &str,
+    target: &crate::route::ContainerRoute,
+) -> Result<Response, IngressError> {
+    let result = proxy_container_inner(&state, peer, req, host, target).await;
+    let status = match &result {
+        Ok(r) => r.status(),
+        Err(e) => e.status_and_detail().0,
+    };
+    let class = match status.as_u16() {
+        100..=199 => "1xx",
+        200..=299 => "2xx",
+        300..=399 => "3xx",
+        400..=499 => "4xx",
+        _ => "5xx",
+    };
+    crate::metrics::registry().inc(
+        "vrt_container_requests_total",
+        &[
+            ("tenant", target.tenant_id.as_str()),
+            ("container_id", target.container_id.as_str()),
+            ("status_class", class),
+        ],
+        1.0,
+    );
+    if let Err(err) = &result {
+        tracing::warn!(
+            tenant = %target.tenant_id,
+            container = %target.container_id,
+            port = %target.port_name,
+            error = %err,
+            "container route failed"
+        );
+    }
+    result
+}
+
+async fn proxy_container_inner(
+    state: &Arc<IngressState>,
+    peer: SocketAddr,
+    mut req: Request,
+    host: &str,
+    target: &crate::route::ContainerRoute,
+) -> Result<Response, IngressError> {
+    let is_ws = is_websocket_upgrade(req.method(), req.version(), req.headers());
+    let ws_permit = if is_ws {
+        Some(
+            WsPermit::try_acquire(state, &target.tenant_id, &target.container_id)
+                .map_err(|_| IngressError::WsCapacity)?,
+        )
+    } else {
+        None
+    };
+    if let Some(len) = req
+        .headers()
+        .get(header::CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.parse::<usize>().ok())
+    {
+        if len > state.max_body_bytes {
+            return Err(IngressError::PayloadTooLarge);
+        }
+    }
+    let socket = state.container_socket(target);
+    // Fail fast (and cheaply) when the runner has not published the
+    // port socket: the container is stopped / not yet started.
+    if !socket.exists() {
+        return Err(IngressError::ContainerUnavailable);
+    }
+    let client_upgrade = if is_ws {
+        Some(
+            req.extensions_mut()
+                .remove::<hyper::upgrade::OnUpgrade>()
+                .ok_or(IngressError::Internal)?,
+        )
+    } else {
+        None
+    };
+    let (parts, body) = req.into_parts();
+    let upstream_body: UpstreamBody = Limited::new(body, state.max_body_bytes)
+        .map_err(axum::Error::new)
+        .boxed_unsync();
+    let mut upstream_req = hyper::Request::builder()
+        .method(parts.method.clone())
+        .uri(path_and_query(&parts.uri))
+        .body(upstream_body)
+        .map_err(|_| IngressError::UpstreamError)?;
+    *upstream_req.headers_mut() = scrubbed_headers(
+        &parts.headers,
+        host,
+        None,
+        peer,
+        &state.forwarded_proto,
+        &state.client_ip,
+        state
+            .geoip
+            .as_deref()
+            .map(|g| g as &dyn crate::geoip::GeoLookup),
+        parts.version,
+        is_ws,
+    );
+
+    let endpoint = crate::endpoint::WorkerEndpoint::Unix(socket);
+    let connect_timeout = state.connect_timeout;
+    let mut response = tokio::time::timeout(state.request_timeout, async move {
+        let io = tokio::time::timeout(connect_timeout, endpoint.connect())
+            .await
+            .map_err(|_| IngressError::ContainerUnavailable)?
+            .map_err(|_| IngressError::ContainerUnavailable)?;
+        upstream_call(io, upstream_req).await.map_err(|e| match e {
+            IngressError::UpstreamConnect => IngressError::ContainerUnavailable,
+            other => other,
+        })
+    })
+    .await
+    .map_err(|_| IngressError::UpstreamTimeout)??;
+
+    if response.status() == StatusCode::SWITCHING_PROTOCOLS {
+        let (Some(client_upgrade), Some(permit)) = (client_upgrade, ws_permit) else {
+            // 101 to a request that never asked for a tunnel.
+            return Err(IngressError::UpstreamError);
+        };
+        let confirmed = response
+            .headers()
+            .get(header::UPGRADE)
+            .and_then(|v| v.to_str().ok())
+            .map(|v| v.trim().eq_ignore_ascii_case("websocket"))
+            .unwrap_or(false);
+        if !confirmed {
+            return Err(IngressError::UpstreamError);
+        }
+        let upstream_upgrade = hyper::upgrade::on(&mut response);
+        let mut headers = std::mem::take(response.headers_mut());
+        scrub_upgrade_response_headers(&mut headers);
+        tokio::spawn(container_tunnel(
+            client_upgrade,
+            upstream_upgrade,
+            permit,
+            state.request_timeout,
+            state.ws_idle_timeout,
+            state.ws_max_duration,
+        ));
+        let mut out = Response::new(Body::empty());
+        *out.status_mut() = StatusCode::SWITCHING_PROTOCOLS;
+        *out.headers_mut() = headers;
+        return Ok(out);
+    }
+    // Declined upgrade (or plain request): the session reservation, if
+    // any, is released here.
+    drop(ws_permit);
+    let (mut resp_parts, resp_body) = response.into_parts();
+    scrub_response_headers(&mut resp_parts.headers);
+    let mut out = Response::new(Body::new(resp_body));
+    *out.status_mut() = resp_parts.status;
+    *out.headers_mut() = resp_parts.headers;
+    Ok(out)
+}
+
+/// Container WebSocket tunnel: a plain duplex relay bounded by the same
+/// idle / lifetime limits as a worker session (no hibernation — the
+/// runner, not the host, owns container residency). Holds the session
+/// permit for its whole life.
+async fn container_tunnel(
+    client: hyper::upgrade::OnUpgrade,
+    upstream: hyper::upgrade::OnUpgrade,
+    _permit: WsPermit,
+    upgrade_wait: Duration,
+    idle_timeout: Duration,
+    max_duration: Duration,
+) {
+    use hyper_util::rt::TokioIo;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let Ok(Ok(client)) = tokio::time::timeout(upgrade_wait, client).await else {
+        return;
+    };
+    let Ok(Ok(upstream)) = tokio::time::timeout(upgrade_wait, upstream).await else {
+        return;
+    };
+    let mut client = TokioIo::new(client);
+    let mut up = TokioIo::new(upstream);
+    let max_at = tokio::time::Instant::now() + max_duration;
+    let mut cbuf = [0u8; 8192];
+    let mut ubuf = [0u8; 8192];
+    loop {
+        let idle = tokio::time::sleep(idle_timeout);
+        tokio::select! {
+            r = client.read(&mut cbuf) => match r {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    if up.write_all(&cbuf[..n]).await.is_err() || up.flush().await.is_err() {
+                        break;
+                    }
+                }
+            },
+            r = up.read(&mut ubuf) => match r {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    if client.write_all(&ubuf[..n]).await.is_err()
+                        || client.flush().await.is_err()
+                    {
+                        break;
+                    }
+                }
+            },
+            _ = idle => break,
+            _ = tokio::time::sleep_until(max_at) => break,
+        }
+    }
+    let _ = client.shutdown().await;
+    let _ = up.shutdown().await;
 }
 
 /// Cloudflare-compatible upgrade detection: HTTP/1.1 `GET`, a single
@@ -2779,11 +3056,15 @@ fn geoip_lookup_ip(
         .or_else(|| peer_is_untrusted_client.then(|| canon_ip(*peer)))
 }
 
+/// `worker`: the worker identity to inject (`x-vrt-*`, preview markers,
+/// cfBlob). `None` for a standalone-container target — the container is
+/// not workerd, so it gets only the rewritten forwarding / client-IP /
+/// visitor headers, never platform identity.
 #[allow(clippy::too_many_arguments)]
 fn scrubbed_headers(
     inbound: &HeaderMap,
     host: &str,
-    target: &crate::route::RouteTarget,
+    worker: Option<&crate::route::WorkerRoute>,
     peer: SocketAddr,
     proto_policy: &ForwardedProto,
     client_ip_policy: &ClientIpPolicy,
@@ -2806,19 +3087,23 @@ fn scrubbed_headers(
         header::HOST,
         HeaderValue::from_str(host).unwrap_or(HeaderValue::from_static("localhost")),
     );
-    out.insert(
-        "x-vrt-tenant-id",
-        HeaderValue::from_str(&target.tenant_id).unwrap_or(HeaderValue::from_static("invalid")),
-    );
-    out.insert(
-        "x-vrt-worker-id",
-        HeaderValue::from_str(&target.worker_id).unwrap_or(HeaderValue::from_static("invalid")),
-    );
+    if let Some(target) = worker {
+        out.insert(
+            "x-vrt-tenant-id",
+            HeaderValue::from_str(&target.tenant_id)
+                .unwrap_or(HeaderValue::from_static("invalid")),
+        );
+        out.insert(
+            "x-vrt-worker-id",
+            HeaderValue::from_str(&target.worker_id)
+                .unwrap_or(HeaderValue::from_static("invalid")),
+        );
+    }
     // PREVIEW: tell the code it is running as a preview. Only this host
     // writes these (inbound `x-vrt-*` was stripped above), so a worker
     // cannot forge preview status on a production route, and a preview
     // can branch its own side effects without parsing its Host header.
-    if let Some(binding) = &target.preview {
+    if let Some(binding) = worker.and_then(|w| w.preview.as_ref()) {
         if let Ok(value) = HeaderValue::from_str(&binding.version_id) {
             out.insert(
                 axum::http::HeaderName::from_static("x-vrt-preview-version"),
@@ -2954,8 +3239,10 @@ fn scrubbed_headers(
     // a minimal blob on untrusted paths still overrides workerd's
     // unix-socket peer credentials (clientPid/clientUid), which must
     // never reach tenant code.
-    if let Ok(v) = HeaderValue::from_str(&cf_blob_json(&cf, http_protocol(version))) {
-        out.insert(CF_BLOB_HEADER, v);
+    if worker.is_some() {
+        if let Ok(v) = HeaderValue::from_str(&cf_blob_json(&cf, http_protocol(version))) {
+            out.insert(CF_BLOB_HEADER, v);
+        }
     }
     // WebSocket: the two hop-by-hop headers were stripped above like any
     // other; for a verified upgrade request (see `is_websocket_upgrade`)
@@ -3346,7 +3633,7 @@ mod cf_blob_tests {
 
     #[test]
     fn scrubbed_headers_reinject_visitor_location_only_behind_cloudflare() {
-        let target = crate::route::RouteTarget {
+        let target = crate::route::WorkerRoute {
             tenant_id: "t".into(),
             worker_id: "w".into(),
             assets_first: false,
@@ -3368,7 +3655,7 @@ mod cf_blob_tests {
         let trusted = scrubbed_headers(
             &inbound,
             "app.example.com",
-            &target,
+            Some(&target),
             "10.42.0.1:4000".parse().unwrap(),
             &ForwardedProto::FixedHttp,
             &cf_policy(),
@@ -3388,7 +3675,7 @@ mod cf_blob_tests {
         let untrusted = scrubbed_headers(
             &inbound,
             "app.example.com",
-            &target,
+            Some(&target),
             "192.0.2.55:4000".parse().unwrap(),
             &ForwardedProto::FixedHttp,
             &cf_policy(),
@@ -3557,7 +3844,7 @@ mod ws_tests {
     }
 
     fn scrub(inbound: &HeaderMap, ws: bool) -> HeaderMap {
-        let target = crate::route::RouteTarget {
+        let target = crate::route::WorkerRoute {
             tenant_id: "t".into(),
             worker_id: "w".into(),
             assets_first: false,
@@ -3569,7 +3856,7 @@ mod ws_tests {
         scrubbed_headers(
             inbound,
             "app.example.com",
-            &target,
+            Some(&target),
             "203.0.113.9:4000".parse().unwrap(),
             &ForwardedProto::FixedHttp,
             &ClientIpPolicy::None,
@@ -3648,6 +3935,207 @@ mod ws_tests {
         let c = e.platform_code().expect("has code");
         assert_eq!(c.as_str(), e.to_string());
         assert!(crate::logs::PlatformCode::ALL.contains(&c));
+    }
+
+    fn spoofed_inbound() -> HeaderMap {
+        hm(&[
+            ("x-openflare-caller", "plane"),
+            ("x-openflare-build-environment", "prod"),
+            ("x-forwarded-for", "6.6.6.6"),
+            ("x-forwarded-proto", "https"),
+            ("x-forwarded-host", "evil.example"),
+            ("x-forwarded-port", "8443"),
+            ("x-vrt-tenant-id", "other"),
+            ("accept", "text/plain"),
+        ])
+    }
+
+    fn assert_public_ingress_scrubbed(out: &HeaderMap) {
+        assert!(out.keys().all(|k| !k.as_str().starts_with("x-openflare-")));
+        assert_eq!(out.get("x-forwarded-for").unwrap(), "192.0.2.9");
+        assert_eq!(out.get("x-forwarded-proto").unwrap(), "http");
+        assert_eq!(out.get("x-forwarded-host").unwrap(), "app.example.com");
+        assert!(out.get("x-forwarded-port").is_none());
+        assert_eq!(out.get("accept").unwrap(), "text/plain");
+    }
+
+    fn scrub_for(worker: Option<&crate::route::WorkerRoute>) -> HeaderMap {
+        scrubbed_headers(
+            &spoofed_inbound(),
+            "app.example.com",
+            worker,
+            "192.0.2.9:4000".parse().unwrap(),
+            &ForwardedProto::FixedHttp,
+            &ClientIpPolicy::None,
+            None,
+            Version::HTTP_11,
+            false,
+        )
+    }
+
+    /// S5: worker targets lose every `x-openflare-*` and spoofed
+    /// `x-forwarded-*`, then get host-authored identity.
+    #[test]
+    fn worker_target_strips_openflare_and_spoofed_forwarding() {
+        let target = crate::route::WorkerRoute {
+            tenant_id: "t".into(),
+            worker_id: "w".into(),
+            assets_first: false,
+            images: false,
+            preview: None,
+            version_id: "v".into(),
+            cache: None,
+        };
+        let out = scrub_for(Some(&target));
+        assert_public_ingress_scrubbed(&out);
+        assert_eq!(out.get("x-vrt-tenant-id").unwrap(), "t");
+        assert_eq!(out.get("x-vrt-worker-id").unwrap(), "w");
+        assert!(out.get(CF_BLOB_HEADER).is_some());
+    }
+
+    /// S5: container targets get the same scrub + forwarding rewrite, and
+    /// no workerd identity / cfBlob at all (a spoofed `x-vrt-*` is gone).
+    #[test]
+    fn container_target_strips_openflare_and_gets_no_worker_identity() {
+        let out = scrub_for(None);
+        assert_public_ingress_scrubbed(&out);
+        assert!(out.keys().all(|k| !k.as_str().starts_with("x-vrt-")));
+        assert!(out.get(CF_BLOB_HEADER).is_none());
+    }
+
+    #[test]
+    fn openflare_prefix_is_stripped_from_responses() {
+        let mut h = hm(&[("x-openflare-debug", "1"), ("content-type", "text/plain")]);
+        scrub_response_headers(&mut h);
+        assert!(h.get("x-openflare-debug").is_none());
+        assert!(h.get("content-type").is_some());
+    }
+
+    fn container_state(dir: &std::path::Path) -> Arc<IngressState> {
+        let st = IngressState::new(
+            crate::supervisor::TenantRegistry::new(),
+            Duration::from_secs(5),
+            Duration::from_secs(1),
+            1024,
+        );
+        st.set_container_runtime_dir(dir.to_path_buf());
+        st
+    }
+
+    fn ctr_target() -> crate::route::ContainerRoute {
+        crate::route::ContainerRoute {
+            tenant_id: "team-a".into(),
+            container_id: "ctr-1".into(),
+            port_name: "http".into(),
+        }
+    }
+
+    fn ctr_request() -> Request {
+        let mut req = Request::new(Body::empty());
+        *req.uri_mut() = "/hello?x=1".parse().unwrap();
+        req.headers_mut()
+            .insert(header::HOST, HeaderValue::from_static("app.example.com"));
+        req.headers_mut()
+            .insert("x-openflare-caller", HeaderValue::from_static("spoof"));
+        req.headers_mut()
+            .insert("x-forwarded-for", HeaderValue::from_static("6.6.6.6"));
+        req
+    }
+
+    #[test]
+    fn container_socket_path_follows_the_runner_contract() {
+        let st = IngressState::new(
+            crate::supervisor::TenantRegistry::new(),
+            Duration::from_secs(1),
+            Duration::from_secs(1),
+            1024,
+        );
+        assert_eq!(
+            st.container_socket(&ctr_target()),
+            std::path::PathBuf::from("/run/openflare/containers/team-a/ctr-1/http.sock")
+        );
+    }
+
+    /// A container whose runner socket is missing is a typed 503 —
+    /// never a panic or a hung request.
+    #[tokio::test]
+    async fn container_route_missing_socket_is_503() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = container_state(dir.path());
+        let err = proxy_container(st, "192.0.2.9:4000".parse().unwrap(), ctr_request(), "app.example.com", &ctr_target())
+            .await
+            .unwrap_err();
+        assert!(matches!(err, IngressError::ContainerUnavailable));
+        assert_eq!(err.status_and_detail().0, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(err.to_string(), "container_unavailable");
+    }
+
+    /// A stale socket file with no listener behind it is also a 503.
+    #[tokio::test]
+    async fn container_route_dead_socket_is_503() {
+        let dir = tempfile::tempdir().unwrap();
+        let sock_dir = dir.path().join("team-a").join("ctr-1");
+        std::fs::create_dir_all(&sock_dir).unwrap();
+        let path = sock_dir.join("http.sock");
+        drop(std::os::unix::net::UnixListener::bind(&path).unwrap());
+        let st = container_state(dir.path());
+        let err = proxy_container(st, "192.0.2.9:4000".parse().unwrap(), ctr_request(), "app.example.com", &ctr_target())
+            .await
+            .unwrap_err();
+        assert!(matches!(err, IngressError::ContainerUnavailable));
+    }
+
+    /// End to end over a real unix socket: the container sees the path,
+    /// a rewritten XFF and no `x-openflare-*`; its own internal response
+    /// headers never reach the client.
+    #[tokio::test]
+    async fn container_route_proxies_over_the_runner_socket() {
+        let dir = tempfile::tempdir().unwrap();
+        let sock_dir = dir.path().join("team-a").join("ctr-1");
+        std::fs::create_dir_all(&sock_dir).unwrap();
+        let listener = tokio::net::UnixListener::bind(sock_dir.join("http.sock")).unwrap();
+        let app = Router::new().fallback(any(|req: Request| async move {
+            let h = req.headers();
+            let body = format!(
+                "{}|{}|{}|{}",
+                req.uri(),
+                h.get("x-forwarded-for").and_then(|v| v.to_str().ok()).unwrap_or(""),
+                h.keys().any(|k| k.as_str().starts_with("x-openflare-")),
+                h.get(header::HOST).and_then(|v| v.to_str().ok()).unwrap_or(""),
+            );
+            ([("x-openflare-internal", "leak"), ("x-ok", "1")], body)
+        }));
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        let st = container_state(dir.path());
+        let resp = proxy_container(st, "192.0.2.9:4000".parse().unwrap(), ctr_request(), "app.example.com", &ctr_target())
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert!(resp.headers().get("x-openflare-internal").is_none());
+        assert_eq!(resp.headers().get("x-ok").unwrap(), "1");
+        let body = http_body_util::BodyExt::collect(resp.into_body())
+            .await
+            .unwrap()
+            .to_bytes();
+        assert_eq!(
+            std::str::from_utf8(&body).unwrap(),
+            "/hello?x=1|192.0.2.9|false|app.example.com"
+        );
+    }
+
+    #[tokio::test]
+    async fn container_route_enforces_body_cap() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = container_state(dir.path());
+        let mut req = ctr_request();
+        req.headers_mut()
+            .insert(header::CONTENT_LENGTH, HeaderValue::from_static("4096"));
+        let err = proxy_container(st, "192.0.2.9:4000".parse().unwrap(), req, "app.example.com", &ctr_target())
+            .await
+            .unwrap_err();
+        assert!(matches!(err, IngressError::PayloadTooLarge));
     }
 
     fn st(max: usize, per_tenant: usize) -> Arc<IngressState> {
@@ -3839,7 +4327,7 @@ mod ws_tests {
         peer: &str,
         geo: Option<&dyn crate::geoip::GeoLookup>,
     ) -> HeaderMap {
-        let target = crate::route::RouteTarget {
+        let target = crate::route::WorkerRoute {
             tenant_id: "t".into(),
             worker_id: "w".into(),
             assets_first: false,
@@ -3851,7 +4339,7 @@ mod ws_tests {
         scrubbed_headers(
             inbound,
             "app.example.com",
-            &target,
+            Some(&target),
             peer.parse().unwrap(),
             &ForwardedProto::FixedHttp,
             &ClientIpPolicy::None,
