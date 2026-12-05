@@ -457,11 +457,13 @@ async fn run(spec: &BundleSpec) -> Result<BundledSpec, String> {
                 (".mjs".into(), vec![".mts".into(), ".mjs".into()]),
                 (".cjs".into(), vec![".cts".into(), ".cjs".into()]),
             ]),
+            // No `import`/`require` here: rolldown adds the right one per
+            // import kind. Listing `import` made `require()` of a dual
+            // package resolve to its ESM build (not callable from CJS).
             condition_names: Some(vec![
                 "workerd".into(),
                 "worker".into(),
                 "browser".into(),
-                "import".into(),
                 "module".into(),
                 "default".into(),
             ]),
@@ -571,10 +573,14 @@ async fn run(spec: &BundleSpec) -> Result<BundledSpec, String> {
             // under the emitted name (rolldown may emit a same-dir
             // `./x` import as bare `x`; the tracker keys on the source
             // spelling).
+            // A rule file imported from inside a package (`./lib/x.wasm`
+            // in node_modules) comes back as its project-relative path,
+            // so also match on the resolved file itself.
             let rel = map
                 .get(s)
                 .or_else(|| map.get(&format!("./{s}")))
-                .or_else(|| map.get(&format!("../{s}")));
+                .or_else(|| map.get(&format!("../{s}")))
+                .or_else(|| cand.as_ref().and_then(|c| map.values().find(|r| *r == c)));
             if let Some(rel) = rel {
                 externals.entry(s.to_string()).or_insert(rel.clone());
                 continue;
@@ -681,6 +687,76 @@ mod tests {
             vec![("a.txt".to_string(), "a.txt".to_string())]
         );
         assert!(b.main_source.contains("../a.txt"));
+    }
+
+    #[test]
+    fn package_relative_wasm_import_is_a_rule_external() {
+        // `@cf-wasm/photon`'s workerd build does
+        // `import m from "./lib/photon_rs_bg.wasm"` inside the package;
+        // rolldown re-emits that external as a project-relative bare
+        // path, which must still map to the recorded rule file.
+        let dir = tempfile::tempdir().unwrap();
+        let pkg = dir.path().join("node_modules/pkg");
+        fs::create_dir_all(pkg.join("dist/lib")).unwrap();
+        fs::write(pkg.join("dist/lib/x.wasm"), [0u8, 97, 115, 109]).unwrap();
+        fs::write(
+            pkg.join("package.json"),
+            r#"{"name":"pkg","exports":{".":{"workerd":"./dist/index.js","default":"./dist/index.js"}}}"#,
+        )
+        .unwrap();
+        fs::write(
+            pkg.join("dist/index.js"),
+            "import m from './lib/x.wasm';\nexport const mod = m;",
+        )
+        .unwrap();
+        fs::write(
+            dir.path().join("index.js"),
+            "import { mod } from 'pkg';\nexport default { fetch() { return new Response(String(mod)) } };",
+        )
+        .unwrap();
+        let b = run_spec(dir.path(), "index.js", "", &["**/*.wasm"]);
+        assert_eq!(b.externals.len(), 1, "{:?}", b.externals);
+        let (name, rel) = &b.externals[0];
+        assert_eq!(rel, "node_modules/pkg/dist/lib/x.wasm");
+        assert!(b.main_source.contains(name.as_str()), "{}", b.main_source);
+    }
+
+    #[test]
+    fn require_picks_the_require_export_condition() {
+        // `markdown-it` ships `exports: {import: index.mjs, require:
+        // index.cjs.js}`; a CommonJS `require()` must get the CJS build
+        // (callable `module.exports`), an ESM `import` the ESM one.
+        let dir = tempfile::tempdir().unwrap();
+        let pkg = dir.path().join("node_modules/pkg");
+        fs::create_dir_all(&pkg).unwrap();
+        fs::write(
+            pkg.join("package.json"),
+            r#"{"name":"pkg","exports":{".":{"import":"./index.mjs","require":"./index.cjs"}}}"#,
+        )
+        .unwrap();
+        fs::write(pkg.join("index.mjs"), "export default () => 'esm-marker';").unwrap();
+        fs::write(pkg.join("index.cjs"), "module.exports = () => 'cjs-marker';").unwrap();
+        fs::write(
+            dir.path().join("lib.cjs"),
+            "const f = require('pkg');\nmodule.exports = f();",
+        )
+        .unwrap();
+        fs::write(
+            dir.path().join("index.js"),
+            "import v from './lib.cjs';\nexport default { fetch() { return new Response(v) } };",
+        )
+        .unwrap();
+        let b = run_spec(dir.path(), "index.js", "", &[]);
+        assert!(b.main_source.contains("cjs-marker"), "{}", b.main_source);
+        assert!(!b.main_source.contains("esm-marker"), "{}", b.main_source);
+
+        fs::write(
+            dir.path().join("index.js"),
+            "import f from 'pkg';\nexport default { fetch() { return new Response(f()) } };",
+        )
+        .unwrap();
+        let b = run_spec(dir.path(), "index.js", "", &[]);
+        assert!(b.main_source.contains("esm-marker"), "{}", b.main_source);
     }
 
     #[test]
