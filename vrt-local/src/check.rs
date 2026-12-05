@@ -40,6 +40,8 @@ const CHECK_TENANT: &str = "check-tenant";
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CheckReport {
+    /// Worker name from the resolved config (`--name`/env applied).
+    pub name: String,
     /// True when every stage the check can evaluate passed.
     pub ok: bool,
     /// Binding names + types that survived projection, e.g.
@@ -69,11 +71,16 @@ pub fn check_worker(
         overrides.config_sandbox,
     )?;
     let files = g.files.len();
+    let name = overrides
+        .name
+        .clone()
+        .unwrap_or_else(|| g.meta.name.clone());
     let pkg = assemble(g, overrides, CHECK_TENANT, &|_| None, None)?;
     validate_packed_worker(&pkg, overrides)?;
 
     let bindings = pkg.bindings.iter().map(binding_label).collect();
     Ok(CheckReport {
+        name,
         ok: true,
         bindings,
         files,

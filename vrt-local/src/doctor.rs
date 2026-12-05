@@ -702,18 +702,7 @@ fn check_service_sql(root: &Path) -> Check {
 /// --- project: wrangler/vrt config loads; unsupported keys surface ---
 fn check_project_for_env(dir: &Path, env_name: Option<&str>) -> Check {
     let id = "project";
-    let has_cfg = dir.join("vrt.toml").exists()
-        || [
-            "wrangler.toml",
-            "wrangler.json",
-            "wrangler.jsonc",
-            "wrangler.config.ts",
-            "wrangler.config.js",
-            "cloudflare.config.ts",
-            "cloudflare.config.js",
-        ]
-        .iter()
-        .any(|n| dir.join(n).exists());
+    let has_cfg = crate::project_cfg::has_worker_config(dir);
     if !has_cfg {
         return Check::ok(id, format!("no project config in {}", dir.display()));
     }

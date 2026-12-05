@@ -2454,7 +2454,7 @@ fn module_root(meta: &WorkerToml) -> Result<String, LocalError> {
 use crate::glob::glob_match;
 
 /// Dot-directories never scanned, even under a [`dot_roots`] subtree.
-const NEVER_SCANNED_DOT_DIRS: &[&str] = &[".git", ".vrt"];
+const NEVER_SCANNED_DOT_DIRS: &[&str] = &[".git", ".of", ".vrt"];
 
 /// `.`-prefixed directory subtrees the module scan must enter because
 /// `main` explicitly lives inside one — framework build outputs

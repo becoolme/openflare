@@ -629,7 +629,7 @@ fn cli_build_preserves_check_default_and_validates_format_flags() {
     write_native_worker(&worker);
     let w = worker.to_str().unwrap();
 
-    let check = cli(&["build", w]);
+    let check = cli(&["build", "--json", w]);
     assert!(
         check.status.success(),
         "{}",

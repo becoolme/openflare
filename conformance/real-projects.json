@@ -140,7 +140,7 @@
         "websockets"
       ],
       "expect": "fails",
-      "notes": "Agents SDK MCP example — openflare has no Workers AI binding (deploy-time typed error); recorded as expected-failure until ai support lands."
+      "notes": "Agents SDK MCP example — openflare has no Workers AI binding (`ai` is dropped with a warning, env.AI is undefined); recorded as expected-failure until ai support lands."
     },
     {
       "name": "threepointone-durable-chat",
@@ -329,7 +329,7 @@
         "assets"
       ],
       "expect": "fails",
-      "notes": "Nuxt link shortener (.output/server/index.mjs). of dev gap: the `ai` binding is unsupported.",
+      "notes": "Nuxt link shortener (.output/server/index.mjs). Gap: no Workers AI — `ai` is dropped with a warning and env.AI is undefined.",
       "dev": {
         "build": "pnpm build",
         "readyTimeoutS": 300

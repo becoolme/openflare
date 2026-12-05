@@ -6,7 +6,8 @@
 //! golden vectors in `shared/vrt-project-config-vectors.json`.
 //!
 //! Standalone extras vs the platform path:
-//!   * `vrt.toml` keeps precedence — it is the native standalone config;
+//!   * `vrt.toml` (the legacy native standalone manifest) is still read,
+//!     but only when no Wrangler/Cloudflare config is present;
 //!   * `cloudflare.config.ts` / `.js` (the `cf` CLI programmatic format) are
 //!     evaluated by Cloudflare's official `@cloudflare/config` loader in a
 //!     restricted Node child process (`scripts/load-cloudflare-config.mjs`),
@@ -39,6 +40,108 @@ pub const CLOUDFLARE_CONFIG_CANDIDATES: [&str; 2] =
     ["cloudflare.config.ts", "cloudflare.config.js"];
 /// Wrangler's own programmatic config format — not evaluated (out of scope).
 const WRANGLER_TS_CANDIDATES: [&str; 2] = ["wrangler.config.ts", "wrangler.config.js"];
+/// Legacy native standalone manifest. Still read, but only when no
+/// Wrangler/Cloudflare config is present — Wrangler is the format users
+/// are told about.
+const VRT_TOML: &str = "vrt.toml";
+
+/// True when `dir` holds any file the meta loader would act on (including
+/// the formats it rejects with a specific message).
+pub fn has_worker_config(dir: &Path) -> bool {
+    CANDIDATES
+        .iter()
+        .chain(CLOUDFLARE_CONFIG_CANDIDATES.iter())
+        .chain(WRANGLER_TS_CANDIDATES.iter())
+        .chain(std::iter::once(&VRT_TOML))
+        .any(|n| dir.join(n).is_file())
+}
+
+/// Subdirectories (relative to `dir`, at most `max_depth` levels down)
+/// that hold a Worker config — the "did you mean" list for a missing
+/// config. Skips dependency/build/hidden directories and stops at `limit`.
+pub fn find_nested_worker_configs(dir: &Path, max_depth: usize, limit: usize) -> Vec<PathBuf> {
+    fn walk(root: &Path, cur: &Path, depth: usize, max: usize, limit: usize, out: &mut Vec<PathBuf>) {
+        if depth > max || out.len() >= limit {
+            return;
+        }
+        let Ok(rd) = std::fs::read_dir(cur) else { return };
+        let mut dirs: Vec<PathBuf> = rd
+            .filter_map(Result::ok)
+            .filter(|e| e.file_type().map(|t| t.is_dir()).unwrap_or(false))
+            .filter(|e| {
+                let n = e.file_name();
+                let n = n.to_string_lossy();
+                !n.starts_with('.')
+                    && !matches!(
+                        n.as_ref(),
+                        "node_modules" | "target" | "dist" | "build" | "out" | "vendor"
+                    )
+            })
+            .map(|e| e.path())
+            .collect();
+        dirs.sort();
+        for d in dirs {
+            if out.len() >= limit {
+                return;
+            }
+            if has_worker_config(&d) {
+                if let Ok(rel) = d.strip_prefix(root) {
+                    out.push(rel.to_path_buf());
+                }
+            }
+            walk(root, &d, depth + 1, max, limit, out);
+        }
+    }
+    let mut out = Vec::new();
+    walk(dir, dir, 1, max_depth, limit, &mut out);
+    out
+}
+
+/// The "no Worker config" message, modelled on wrangler's: say what was
+/// looked for, point at a nested Worker if there is one, and show a
+/// minimal `wrangler.jsonc` to create. `cmd` (e.g. `"of check"`) makes
+/// the subdirectory hint copy-pasteable.
+pub fn missing_config_message(dir: &Path, cmd: Option<&str>) -> String {
+    use std::fmt::Write as _;
+    let shown = if dir.as_os_str().is_empty() || dir == Path::new(".") {
+        "the current directory".to_string()
+    } else {
+        dir.display().to_string()
+    };
+    let mut m = format!(
+        "no Worker config found in {shown}\n\n\
+         of looks for wrangler.jsonc, wrangler.json or wrangler.toml (or cloudflare.config.ts).\n"
+    );
+    let nested = find_nested_worker_configs(dir, 3, 5);
+    if !nested.is_empty() {
+        let _ = writeln!(m, "\nFound a Worker in a subdirectory — pass its path:");
+        for rel in &nested {
+            let path = if dir == Path::new(".") || dir.as_os_str().is_empty() {
+                rel.clone()
+            } else {
+                dir.join(rel)
+            };
+            match cmd {
+                Some(c) => {
+                    let _ = writeln!(m, "  {c} {}", path.display());
+                }
+                None => {
+                    let _ = writeln!(m, "  {}", path.display());
+                }
+            }
+        }
+    }
+    let date = chrono::Utc::now().format("%Y-%m-%d");
+    let _ = write!(
+        m,
+        "\n{} create wrangler.jsonc here:\n\n  \
+         {{\n    \"name\": \"worker-name\",\n    \"compatibility_date\": \"{date}\",\n    \"main\": \"src/index.ts\"\n  }}\n\n\
+         or, for a static site, point assets at the build output:\n\n  \
+         {{\n    \"name\": \"worker-name\",\n    \"compatibility_date\": \"{date}\",\n    \"assets\": {{ \"directory\": \"./dist\" }}\n  }}",
+        if nested.is_empty() { "To deploy code from here," } else { "Or, to deploy from here," },
+    );
+    m
+}
 /// Node helper that evaluates a `cloudflare.config.*` through the official
 /// loader and prints `{raw, dependencies}`. Resolved next to the `vrt`
 /// executable (repo `target/<profile>/vrt` → repo root) or overridden with
@@ -155,21 +258,40 @@ const TOP_LEVEL_ONLY_ENV_KEYS: &[&str] = &["name", "keep_vars", "send_metrics"];
 /// the whole worker from running. Deploy keeps its own verdict (`[ai]`
 /// is refused there; Analytics Engine needs the platform's ingest).
 pub(crate) const LOCAL_DEV_SKIPPED: &[(&str, &str)] = &[
-    ("ai", "Workers AI has no local implementation"),
-    (
-        "analytics_engine_datasets",
-        "Analytics Engine has no local implementation",
-    ),
+    ("ai", "Workers AI"),
+    ("analytics_engine_datasets", "Analytics Engine"),
 ];
+
+/// Bindings `check`/`build`/`deploy` leave out with a warning: OpenFlare
+/// has no Workers AI, and refusing the whole config would force projects
+/// that also deploy to Cloudflare to fork their wrangler file.
+pub(crate) const DEPLOY_SKIPPED: &[(&str, &str)] = &[("ai", "Workers AI")];
+
+/// Strip [`DEPLOY_SKIPPED`] keys and print one warning per binding (once
+/// per process — a command may load the config more than once).
+fn skip_deploy_unsupported(resolved: &mut Value) {
+    static WARNED: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+    for line in skip_unsupported(resolved, DEPLOY_SKIPPED, "on OpenFlare") {
+        let mut warned = WARNED.lock().unwrap_or_else(|e| e.into_inner());
+        if !warned.contains(&line) {
+            eprintln!("of: warning: {line}");
+            warned.push(line);
+        }
+    }
+}
 
 /// Drop [`LOCAL_DEV_SKIPPED`] keys from an env-resolved raw config and
 /// describe each one (`env.AI ([ai]): …`).
 fn skip_local_dev_unsupported(resolved: &mut Value) -> Vec<String> {
+    skip_unsupported(resolved, LOCAL_DEV_SKIPPED, "in `of dev`")
+}
+
+fn skip_unsupported(resolved: &mut Value, table: &[(&str, &str)], place: &str) -> Vec<String> {
     let Some(obj) = resolved.as_object_mut() else {
         return Vec::new();
     };
     let mut out = Vec::new();
-    for (key, why) in LOCAL_DEV_SKIPPED {
+    for (key, why) in table {
         let Some(v) = obj.remove(*key) else {
             continue;
         };
@@ -182,12 +304,15 @@ fn skip_local_dev_unsupported(resolved: &mut Value) -> Vec<String> {
             .filter_map(|e| e.get("binding").and_then(Value::as_str))
             .map(|n| format!("env.{n}"))
             .collect();
-        let what = if names.is_empty() {
-            format!("[{key}]")
+        let line = if names.is_empty() {
+            format!("{why} is not available {place}; its bindings are left undefined")
         } else {
-            format!("{} ([{key}])", names.join(", "))
+            format!(
+                "{} ({why}) is not available {place} and will be undefined",
+                names.join(", ")
+            )
         };
-        out.push(format!("{what}: {why}; left undefined"));
+        out.push(line);
     }
     out
 }
@@ -275,10 +400,10 @@ impl ConfigSandbox {
     }
 }
 
-/// Load the worker meta for `worker_dir`: `vrt.toml` wins; then
-/// Cloudflare's programmatic `cloudflare.config.*`; then the wrangler
-/// family in packer order. `wrangler.config.*` (a wrangler-specific
-/// programmatic format) still fails closed.
+/// Load the worker meta for `worker_dir`: Cloudflare's programmatic
+/// `cloudflare.config.*` first; then the wrangler family in packer order;
+/// the legacy `vrt.toml` only when none of those exist. `wrangler.config.*`
+/// (a wrangler-specific programmatic format) still fails closed.
 pub fn load_worker_meta(worker_dir: &Path) -> Result<(WorkerToml, MetaSource), LocalError> {
     load_worker_meta_for_env(worker_dir, None)
 }
@@ -352,44 +477,6 @@ pub(crate) fn load_worker_meta_with(
     sandbox: ConfigSandbox,
     mut local_dev_skipped: Option<&mut Vec<String>>,
 ) -> Result<(WorkerToml, MetaSource), LocalError> {
-    let vrt_path = worker_dir.join("vrt.toml");
-    if vrt_path.exists() {
-        if env_name.is_some() {
-            return Err(LocalError::WorkerOwned(
-                "[VRT_CONFIG_INVALID] --env only selects Wrangler named environments; vrt.toml has no env blocks".into(),
-            ));
-        }
-        let raw = std::fs::read_to_string(&vrt_path).map_err(|_| LocalError::Worker("vrt.toml"))?;
-        if raw.len() > 64 * 1024 {
-            return Err(LocalError::Worker("vrt.toml size"));
-        }
-        let meta: WorkerToml = toml::from_str(&raw).map_err(|e| {
-            // Surface the offending span + key path so the operator can
-            // fix vrt.toml without a guessing game — but never echo raw
-            // values (vars/secrets may sit on the same lines): toml
-            // renders keys in backticks and values as Debug-style double
-            //-quoted spans, so only the latter are redacted (see
-            // `redact_toml_message` for the escape rules).
-            let msg = redact_toml_message(e.message())
-                .unwrap_or_else(|| "<message redacted>".to_string());
-            let where_ = e
-                .span()
-                .map(|r| {
-                    let line = raw[..r.start].matches('\n').count() + 1;
-                    let col = r.start - raw[..r.start].rfind('\n').map(|i| i + 1).unwrap_or(0) + 1;
-                    format!(" at {line}:{col}")
-                })
-                .unwrap_or_default();
-            LocalError::WorkerOwned(format!("vrt.toml parse{where_}: {msg}"))
-        })?;
-        if !meta.route_hostnames.is_empty() || !meta.custom_domains.is_empty() {
-            return Err(LocalError::WorkerOwned(
-                "[VRT_CONFIG_UNSUPPORTED_FIELD] vrt.toml does not support routeHostnames/customDomains; use hostnames for control-plane-claimable hostnames or a wrangler config for route provenance".into(),
-            ));
-        }
-        return Ok((meta, MetaSource::VrtToml));
-    }
-
     if let Some(cf) = CLOUDFLARE_CONFIG_CANDIDATES
         .iter()
         .copied()
@@ -414,7 +501,7 @@ pub(crate) fn load_worker_meta_with(
             return Err(LocalError::Worker(
                 // wrangler's own TS format has no stable contract; only the
                 // `cf` format is evaluated (see load_cf_project_config).
-                "programmatic config file — wrangler.config.ts/.js is not evaluated; convert it to wrangler.toml/json/jsonc (or vrt.toml) with the platform CLI",
+                "programmatic config file — wrangler.config.ts/.js is not evaluated; convert it to wrangler.jsonc, wrangler.json or wrangler.toml",
             ));
         }
     }
@@ -425,7 +512,13 @@ pub(crate) fn load_worker_meta_with(
         .filter(|c| worker_dir.join(c).exists())
         .collect();
     match found.first() {
-        None => Err(LocalError::Worker("vrt.toml")),
+        None => {
+            let vrt_path = worker_dir.join(VRT_TOML);
+            if vrt_path.exists() {
+                return load_vrt_toml(&vrt_path, env_name);
+            }
+            Err(LocalError::NoWorkerConfig(worker_dir.to_path_buf()))
+        }
         Some(&file) => {
             let (config, _resolved, _shadowed) = load_wrangler_project_config_inner(
                 worker_dir,
@@ -440,6 +533,46 @@ pub(crate) fn load_worker_meta_with(
             Ok((meta, MetaSource::Wrangler(found[0].to_string())))
         }
     }
+}
+
+/// Legacy native `vrt.toml` — read only when no Wrangler/Cloudflare
+/// config exists in the directory.
+fn load_vrt_toml(vrt_path: &Path, env_name: Option<&str>) -> Result<(WorkerToml, MetaSource), LocalError> {
+    if env_name.is_some() {
+        return Err(LocalError::WorkerOwned(
+            "[VRT_CONFIG_INVALID] --env only selects Wrangler named environments; vrt.toml has no env blocks".into(),
+        ));
+    }
+    let raw = std::fs::read_to_string(vrt_path)
+        .map_err(|e| LocalError::WorkerOwned(format!("cannot read vrt.toml: {e}")))?;
+    if raw.len() > 64 * 1024 {
+        return Err(LocalError::WorkerOwned("vrt.toml is larger than 64 KiB".into()));
+    }
+    let meta: WorkerToml = toml::from_str(&raw).map_err(|e| {
+        // Surface the offending span + key path so the operator can
+        // fix vrt.toml without a guessing game — but never echo raw
+        // values (vars/secrets may sit on the same lines): toml
+        // renders keys in backticks and values as Debug-style double
+        //-quoted spans, so only the latter are redacted (see
+        // `redact_toml_message` for the escape rules).
+        let msg = redact_toml_message(e.message())
+            .unwrap_or_else(|| "<message redacted>".to_string());
+        let where_ = e
+            .span()
+            .map(|r| {
+                let line = raw[..r.start].matches('\n').count() + 1;
+                let col = r.start - raw[..r.start].rfind('\n').map(|i| i + 1).unwrap_or(0) + 1;
+                format!(" at {line}:{col}")
+            })
+            .unwrap_or_default();
+        LocalError::WorkerOwned(format!("vrt.toml parse{where_}: {msg}"))
+    })?;
+    if !meta.route_hostnames.is_empty() || !meta.custom_domains.is_empty() {
+        return Err(LocalError::WorkerOwned(
+            "[VRT_CONFIG_UNSUPPORTED_FIELD] vrt.toml does not support routeHostnames/customDomains; use hostnames for control-plane-claimable hostnames or a wrangler config for route provenance".into(),
+        ));
+    }
+    Ok((meta, MetaSource::VrtToml))
 }
 
 /// Config-file basenames that are never worker modules (module scan).
@@ -1133,8 +1266,9 @@ fn load_cf_project_config_inner(
     };
     rebase_cf_main(&mut raw, project_dir, config_file)?;
     let mut resolved = resolve_env(&raw, None, config_file)?;
-    if let Some(skipped) = local_dev_skipped {
-        skipped.extend(skip_local_dev_unsupported(&mut resolved));
+    match local_dev_skipped {
+        Some(skipped) => skipped.extend(skip_local_dev_unsupported(&mut resolved)),
+        None => skip_deploy_unsupported(&mut resolved),
     }
     let config = normalize_wrangler_config(&resolved, config_file)?;
     let shadowed = CANDIDATES
@@ -3689,13 +3823,15 @@ pub(crate) fn parse_dev_table(
 /// Read the env-resolved `[dev]` table of a wrangler project for
 /// `of dev` — strict validation, applied only on the dev entry so a
 /// deploy never rejects session-only config it would drop anyway.
-/// `None` when the project has no `[dev]` (or ships `vrt.toml`, which
-/// carries `dev` inside `WorkerToml` instead).
+/// `None` when the project has no `[dev]` (or has no wrangler file — a
+/// `vrt.toml` carries `dev` inside `WorkerToml` instead).
 pub(crate) fn load_dev_table_for_env(
     worker_dir: &Path,
     env_name: Option<&str>,
 ) -> Result<Option<crate::worker_pkg::DevToml>, LocalError> {
-    if worker_dir.join("vrt.toml").exists() {
+    // `vrt.toml` carries `dev` inside `WorkerToml`; it is the source only
+    // when no wrangler file exists (wrangler wins when both are present).
+    if !CANDIDATES.iter().any(|c| worker_dir.join(c).exists()) {
         return Ok(None);
     }
     // `cloudflare.config.*` has no `[dev]` table (the `cf` format keeps dev
@@ -4357,8 +4493,9 @@ fn load_wrangler_project_config_inner(
     };
     let parsed = parse_config_file(&project_dir.join(&selected), &selected)?;
     let mut resolved = resolve_env(&parsed, env_name, &selected)?;
-    if let Some(skipped) = local_dev_skipped {
-        skipped.extend(skip_local_dev_unsupported(&mut resolved));
+    match local_dev_skipped {
+        Some(skipped) => skipped.extend(skip_local_dev_unsupported(&mut resolved)),
+        None => skip_deploy_unsupported(&mut resolved),
     }
     let config = normalize_wrangler_config(&resolved, &selected)?;
     Ok((config, resolved, shadowed))
@@ -5153,16 +5290,60 @@ mod tests {
     }
 
     #[test]
-    fn vrt_toml_keeps_precedence() {
+    fn wrangler_wins_over_legacy_vrt_toml() {
         let dir = tempfile::tempdir().unwrap();
         fs::write(
             dir.path().join("vrt.toml"),
             "name=\"a\"\nmainModule=\"m.js\"\ncompatibilityDate=\"2025-01-01\"\n",
         )
         .unwrap();
-        fs::write(dir.path().join("wrangler.toml"), "name=\"b\"").unwrap();
+        fs::write(
+            dir.path().join("wrangler.toml"),
+            "name=\"b\"\nmain=\"m.js\"\ncompatibility_date=\"2025-01-01\"\n",
+        )
+        .unwrap();
+        let (meta, src) = load_worker_meta(dir.path()).unwrap();
+        assert_eq!(src, MetaSource::Wrangler("wrangler.toml".into()));
+        assert_eq!(meta.name, "b");
+    }
+
+    #[test]
+    fn vrt_toml_still_loads_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(
+            dir.path().join("vrt.toml"),
+            "name=\"a\"\nmainModule=\"m.js\"\ncompatibilityDate=\"2025-01-01\"\n",
+        )
+        .unwrap();
         let (_meta, src) = load_worker_meta(dir.path()).unwrap();
         assert_eq!(src, MetaSource::VrtToml);
+    }
+
+    #[test]
+    fn missing_config_is_a_typed_error_with_a_wrangler_style_message() {
+        let dir = tempfile::tempdir().unwrap();
+        let nested = dir.path().join("workers").join("api");
+        fs::create_dir_all(&nested).unwrap();
+        fs::write(nested.join("wrangler.toml"), "name=\"api\"").unwrap();
+        // dependency/hidden dirs are never suggested
+        let nm = dir.path().join("node_modules").join("pkg");
+        fs::create_dir_all(&nm).unwrap();
+        fs::write(nm.join("wrangler.toml"), "name=\"x\"").unwrap();
+
+        let err = load_worker_meta(dir.path()).unwrap_err();
+        assert!(matches!(err, LocalError::NoWorkerConfig(_)), "{err:?}");
+        let msg = missing_config_message(dir.path(), Some("of check"));
+        assert!(msg.starts_with("no Worker config found in "), "{msg}");
+        assert!(msg.contains("wrangler.jsonc, wrangler.json or wrangler.toml"), "{msg}");
+        assert!(!msg.contains("vrt.toml"), "legacy format must not be advertised: {msg}");
+        let hint = format!("of check {}", dir.path().join("workers/api").display());
+        assert!(msg.contains(&hint), "{msg}");
+        assert!(!msg.contains("node_modules"), "{msg}");
+        assert!(msg.contains("\"compatibility_date\""), "{msg}");
+        assert_eq!(
+            find_nested_worker_configs(dir.path(), 3, 5),
+            vec![PathBuf::from("workers/api")]
+        );
     }
 
     // ── cloudflare.config.ts/.js (loader-backed) ─────────────────────
@@ -6251,26 +6432,28 @@ console.log("after the payload");
         assert!(load_worker_meta(dir.path()).is_err());
     }
 
-    /// `[ai]` and Analytics Engine have no local implementation: deploy
-    /// keeps its verdict, `of dev` leaves the bindings out (and says so)
-    /// instead of refusing the session.
+    /// `[ai]` and Analytics Engine have no local implementation: `of dev`
+    /// leaves both out (and says so); deploy drops only `[ai]` (with a
+    /// warning) and keeps Analytics Engine.
     #[test]
     fn local_dev_skips_bindings_without_a_local_implementation() {
         let dir = wrangler_loader_body(
             "[ai]\nbinding=\"AI\"\n\n[[analytics_engine_datasets]]\nbinding=\"STATS\"\n\n\
              [[kv_namespaces]]\nbinding=\"KV\"\n",
         );
-        let err = load_worker_meta(dir.path()).unwrap_err().to_string();
-        assert!(err.contains("VRT_CONFIG_UNSUPPORTED_FIELD"), "{err}");
+        let (deployed, _) = load_worker_meta(dir.path()).unwrap();
+        let db = deployed.bindings.unwrap();
+        assert!(db.kv.contains_key("KV"));
+        assert!(db.analytics_engine.contains_key("STATS"), "AE deploys");
 
         let (meta, _, skipped) = load_worker_meta_for_local_dev(dir.path(), None).unwrap();
         let b = meta.bindings.unwrap();
         assert!(b.kv.contains_key("KV"), "other bindings stay");
         assert!(b.analytics_engine.is_empty());
         assert_eq!(skipped.len(), 2, "{skipped:?}");
-        assert!(skipped[0].starts_with("env.AI ([ai])"), "{skipped:?}");
+        assert!(skipped[0].starts_with("env.AI (Workers AI)"), "{skipped:?}");
         assert!(
-            skipped[1].starts_with("env.STATS ([analytics_engine_datasets])"),
+            skipped[1].starts_with("env.STATS (Analytics Engine)"),
             "{skipped:?}"
         );
         // The `[dev]` read on the same session must not trip on `[ai]`.

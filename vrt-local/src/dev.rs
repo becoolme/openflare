@@ -95,7 +95,7 @@ struct DevRuntime {
 pub struct DevSummary {
     /// `http://<listen>` users should curl.
     pub url: String,
-    /// `<worker_dir>/.vrt` root created/reused by this session.
+    /// `<worker_dir>/.of` root created/reused by this session.
     pub root: PathBuf,
     /// Worker name from the resolved project config.
     pub worker_name: String,
@@ -143,28 +143,55 @@ pub async fn run(opts: DevOptions) -> Result<DevSession, LocalError> {
     start(opts).await
 }
 
-/// Start a dev session: resolve runtime → init `.vrt/` → write dev
-/// configs → deploy → spawn supervised children → wait for ready.
+/// Project-local state directory `of dev` creates next to the Worker.
+pub const STATE_DIR: &str = ".of";
+/// Name used before 0.1.11; moved to [`STATE_DIR`] on first start.
+pub const LEGACY_STATE_DIR: &str = ".vrt";
+
+/// `<worker_dir>/.of`, moving a pre-0.1.11 `<worker_dir>/.vrt` into
+/// place first so existing local data (D1, KV, R2) carries over.
+fn state_root(worker_dir: &Path) -> Result<PathBuf, LocalError> {
+    let root = worker_dir.join(STATE_DIR);
+    let legacy = worker_dir.join(LEGACY_STATE_DIR);
+    if !root.exists() && legacy.is_dir() {
+        std::fs::rename(&legacy, &root).map_err(|e| {
+            LocalError::Op(
+                "dev",
+                format!("cannot move {} to {}: {e}", legacy.display(), root.display()),
+            )
+        })?;
+        eprintln!("dev: moved local state from {LEGACY_STATE_DIR}/ to {STATE_DIR}/");
+    }
+    Ok(root)
+}
+
+/// Start a dev session: load config → resolve runtime → init `.of/` →
+/// write dev configs → deploy → spawn supervised children → wait for ready.
 pub async fn start(opts: DevOptions) -> Result<DevSession, LocalError> {
     let t0 = Instant::now();
-    let worker_dir = opts
-        .worker_dir
-        .canonicalize()
-        .map_err(|_| LocalError::Op("dev", "worker dir missing".into()))?;
-    let runtime = resolve_workerd(&opts).await?;
-    let pack = ensure_runtime_pack(&opts).await?;
-    let root = worker_dir.join(".vrt");
-    let local = ensure_root(&root, &opts, &runtime, pack.as_ref())?;
-    let key = local.trusted_key()?;
-
-    // First deploy — also validates the worker dir before children
-    // spawn, so config errors surface before "listening" prints.
+    let worker_dir = opts.worker_dir.canonicalize().map_err(|_| {
+        LocalError::Op(
+            "dev",
+            format!("{} is not a directory", opts.worker_dir.display()),
+        )
+    })?;
+    if !crate::project_cfg::has_worker_config(&worker_dir) {
+        return Err(LocalError::NoWorkerConfig(opts.worker_dir.clone()));
+    }
+    // Config first: a broken or missing config fails before anything is
+    // downloaded or any `.of/` state is created in the project.
     let (meta, src, skipped) = crate::project_cfg::load_worker_meta_for_local_dev(
         &worker_dir,
         opts.env_name.as_deref(),
     )?;
+    let runtime = resolve_workerd(&opts).await?;
+    let pack = ensure_runtime_pack(&opts).await?;
+    let root = state_root(&worker_dir)?;
+    let local = ensure_root(&root, &opts, &runtime, pack.as_ref())?;
+    let key = local.trusted_key()?;
+
     for line in &skipped {
-        eprintln!("dev: skipped {line}");
+        eprintln!("dev: {line}");
     }
     // CF `[dev]` — session-local settings. Deploy accepted-and-dropped
     // the table during normalize, so the strict parse runs here on the
@@ -398,19 +425,19 @@ fn redeploy(root: &Path, worker_dir: &Path, env_name: Option<&str>) {
     let (meta, src) = match crate::project_cfg::load_worker_meta_for_local_dev(worker_dir, env_name) {
         Ok((meta, src, _skipped)) => (meta, src),
         Err(e) => {
-            eprintln!("dev: config reload failed: {e}");
+            eprintln!("dev: reload failed: {e}");
             return;
         }
     };
     let dev_cfg = match session_dev_table(worker_dir, env_name, &src, &meta) {
         Ok(d) => d,
         Err(e) => {
-            eprintln!("dev: [dev] reload failed: {e}");
+            eprintln!("dev: reload failed: {e}");
             return;
         }
     };
     match deploy_once(&local, worker_dir, &meta, dev_cfg.as_ref(), env_name) {
-        Ok(r) => eprintln!("dev: reloaded {} (version {})", meta.name, r.version_id),
+        Ok(_) => eprintln!("dev: reloaded {}", meta.name),
         Err(e) => eprintln!("dev: redeploy failed: {e}"),
     }
 }
@@ -1126,7 +1153,7 @@ async fn http_status(addr: &str, path: &str) -> Option<u16> {
 
 /// Recursive mtime/len signature over the worker dir — the same
 /// exclusions as the module scan (`node_modules`, dotfiles except
-/// `.dev.vars`, config basenames count as triggers) plus `.vrt/`
+/// `.dev.vars`, config basenames count as triggers) plus `.of/`
 /// itself (the dev root must never trigger redeploys). Dot-dirs at or
 /// under a `worker_pkg::dot_roots` root are walked, like the scan.
 fn watch_signature(dir: &Path, dot_roots: &[String]) -> BTreeMap<String, (u128, u64)> {
@@ -1139,7 +1166,7 @@ fn watch_signature(dir: &Path, dot_roots: &[String]) -> BTreeMap<String, (u128, 
         for e in entries.flatten() {
             let path = e.path();
             let name = e.file_name().to_string_lossy().into_owned();
-            if name == ".vrt" || name == "node_modules" {
+            if name == STATE_DIR || name == LEGACY_STATE_DIR || name == "node_modules" {
                 continue;
             }
             let Ok(meta) = std::fs::symlink_metadata(&path) else {
@@ -1340,15 +1367,16 @@ mod tests {
         let dir = tmpdir();
         std::fs::write(dir.join("a.js"), "1").unwrap();
         std::fs::write(dir.join(".dev.vars"), "K=V").unwrap();
+        std::fs::create_dir_all(dir.join(".of/state")).unwrap();
+        std::fs::write(dir.join(".of/state/state.json"), "{}").unwrap();
         std::fs::create_dir_all(dir.join(".vrt/state")).unwrap();
-        std::fs::write(dir.join(".vrt/state/state.json"), "{}").unwrap();
         std::fs::create_dir_all(dir.join("node_modules/x")).unwrap();
         std::fs::write(dir.join("node_modules/x/y.js"), "2").unwrap();
         std::fs::write(dir.join(".hidden"), "3").unwrap();
         let sig = watch_signature(&dir, &[]);
         assert!(sig.contains_key("a.js"));
         assert!(sig.contains_key(".dev.vars"));
-        assert!(!sig.keys().any(|k| k.starts_with(".vrt")));
+        assert!(!sig.keys().any(|k| k.starts_with(".of") || k.starts_with(".vrt")));
         assert!(!sig.keys().any(|k| k.starts_with("node_modules")));
         assert!(!sig.contains_key(".hidden"));
         std::fs::write(dir.join("a.js"), "changed-content").unwrap();
@@ -1453,6 +1481,21 @@ mod tests {
         assert!(ports.listen.starts_with("[::1]:"), "{}", ports.listen);
     }
 
+    #[test]
+    fn legacy_vrt_state_moves_to_of() {
+        let dir = tmpdir();
+        std::fs::create_dir_all(dir.join(".vrt/state")).unwrap();
+        std::fs::write(dir.join(".vrt/state/state.json"), "{}").unwrap();
+        let root = state_root(&dir).unwrap();
+        assert_eq!(root, dir.join(".of"));
+        assert!(root.join("state/state.json").is_file());
+        assert!(!dir.join(".vrt").exists());
+        // An existing `.of/` wins; a stray `.vrt/` is left alone.
+        std::fs::create_dir_all(dir.join(".vrt")).unwrap();
+        assert_eq!(state_root(&dir).unwrap(), dir.join(".of"));
+        assert!(dir.join(".vrt").is_dir());
+    }
+
     /// `dev.host` must reach desired state: deploy_once pushes it onto
     /// `DeployOverrides.hostnames`, which assemble merges into the
     /// routed list — the deployed `WorkerStatus.hostnames` proves the
@@ -1460,7 +1503,7 @@ mod tests {
     #[test]
     fn dev_host_reaches_deployed_hostnames() {
         let dir = tmpdir();
-        let root = dir.join(".vrt");
+        let root = dir.join(STATE_DIR);
         crate::VrtLocal::init(
             &root,
             &crate::InitParams {

@@ -306,8 +306,8 @@ fn preview_upload_is_secret_free_and_does_not_activate() {
     body.preview = true;
     let err = local.deploy_upload(&body).expect_err("preview secret values");
     assert!(
-        err.to_string().contains("previewSecrets"),
-        "typed refusal, got {err}"
+        matches!(err, vrt_local::LocalError::Worker("previewSecrets")),
+        "typed refusal, got {err:?}"
     );
 
     body.secrets.clear();

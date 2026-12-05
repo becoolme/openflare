@@ -167,7 +167,7 @@ async fn dev_start_request_redeploy_cleanup() {
 
     // .dev.vars merged into vars.json (var ref + value materialized).
     let vars: serde_json::Value = serde_json::from_slice(
-        &std::fs::read(base.path().join("proj/.vrt/vars/vars.json")).unwrap(),
+        &std::fs::read(base.path().join("proj/.of/vars/vars.json")).unwrap(),
     )
     .unwrap();
     assert!(
@@ -180,11 +180,11 @@ async fn dev_start_request_redeploy_cleanup() {
     );
 
     // File change → watch → redeploy → revision bump.
-    let rev_before = state_revision(&base.path().join("proj/.vrt"));
+    let rev_before = state_revision(&base.path().join("proj/.of"));
     worker_fixture(&worker_dir, 2);
     let deadline = Instant::now() + Duration::from_secs(30);
     loop {
-        if state_revision(&base.path().join("proj/.vrt")) > rev_before {
+        if state_revision(&base.path().join("proj/.of")) > rev_before {
             break;
         }
         assert!(Instant::now() < deadline, "watch redeploy never fired");
@@ -202,7 +202,7 @@ async fn dev_start_request_redeploy_cleanup() {
         "ingress must be closed after shutdown"
     );
     assert!(
-        TcpStream::connect(session_control_addr(&base.path().join("proj/.vrt")).as_str()).is_err(),
+        TcpStream::connect(session_control_addr(&base.path().join("proj/.of")).as_str()).is_err(),
         "control listener must be closed after shutdown"
     );
 }
@@ -269,12 +269,12 @@ async fn dev_no_watch_never_redeploys() {
     })
     .await
     .expect("dev start");
-    let rev_before = state_revision(&base.path().join("proj/.vrt"));
+    let rev_before = state_revision(&base.path().join("proj/.of"));
     worker_fixture(&worker_dir, 9);
     // Generous window — a (broken) watcher would fire well inside it.
     tokio::time::sleep(Duration::from_millis(1600)).await;
     assert_eq!(
-        state_revision(&base.path().join("proj/.vrt")),
+        state_revision(&base.path().join("proj/.of")),
         rev_before,
         "--no-watch must not redeploy"
     );

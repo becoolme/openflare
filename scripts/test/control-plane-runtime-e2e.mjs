@@ -133,7 +133,7 @@ try {
     ['login', '--url', PLANE_URL, '--profile', 'runtime-e2e', '--cell', CELL, '--team', team],
     `${TOKEN}\n`
   )
-  const deploy = JSON.parse(await run(['deploy', '--profile', 'runtime-e2e', '--secrets-file', join(tmp, 'secrets.env'), workerDir]))
+  const deploy = JSON.parse(await run(['deploy', '--json', '--profile', 'runtime-e2e', '--secrets-file', join(tmp, 'secrets.env'), workerDir]))
   assert.equal(deploy.activated, true)
   assert.equal(deploy.secretsUploaded, 1)
   assert.ok(deploy.versionId, JSON.stringify(deploy))
