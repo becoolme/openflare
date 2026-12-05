@@ -88,9 +88,17 @@ const workerOf = (parts) => {
 }
 // Scoped API keys mirror the real plane's model: `<resource>:read|write`
 // scopes or `*`, derived from the LAST resource segment of the path.
-// Surface outside that matrix (including `/api/v1/identity`) is refused
-// to keys outright — authentication passes, authorization denies.
+// Surface outside that matrix is refused to keys outright — authentication
+// passes, authorization denies. `/api/v1/identity` is the one exception
+// post-openflare-control#228: introspection is read-only self-knowledge,
+// so every authenticated key is admitted there and reads its own row.
 const apiKeys = new Map()
+// Optional per-key metadata for the introspection response; tests that do
+// not care about rendering get deterministic defaults like any real row.
+const apiKeyDetails = new Map()
+// Flip off to simulate planes that predate key introspection: scoped keys
+// are then authenticated at `/api/v1/identity` and refused with 403.
+let identityIntrospection = true
 const KEY_RESOURCES = ['workers', 'kv', 'd1', 'r2', 'queues', 'hyperdrive', 'workflows', 'durable-objects', 'domains', 'cells', 'teams', 'backups', 'edge', 'git-deploy', 'assets']
 const opScope = (opId) => {
   if (d1Ops.has(opId)) return 'd1:write'
@@ -131,8 +139,28 @@ const server = http.createServer((req, res) => {
   const keyScopes = apiKeys.get(bearer)
   if (req.method === 'GET' && u.pathname === '/api/v1/identity') {
     if (!isMaster && !keyScopes) return json(res, 401, 'bad token')
-    if (keyScopes) return json(res, 403, 'API keys may not use this part of the management surface')
-    return json(res, 200, { login: 'admin' })
+    if (keyScopes) {
+      if (!identityIntrospection) {
+        return json(res, 403, 'API keys may not use this part of the management surface')
+      }
+      const details = apiKeyDetails.get(bearer) ?? {}
+      const label = details.label ?? 'e2e key'
+      return json(res, 200, {
+        login: `api-key:${label}`,
+        authType: 'api-key',
+        key: {
+          id: details.id ?? 'e2ekeyid00000001',
+          label,
+          scopes: keyScopes,
+          createdAt: details.createdAt ?? '2026-01-01T00:00:00.000Z',
+          expiresAt: Object.hasOwn(details, 'expiresAt') ? details.expiresAt : null,
+          lastUsedAt: details.lastUsedAt ?? null,
+        },
+      })
+    }
+    // Pre-introspection planes know nothing of authType either: with the
+    // simulation flipped off, the master answer degrades to the bare login.
+    return json(res, 200, identityIntrospection ? { login: 'admin', authType: 'master' } : { login: 'admin' })
   }
   const chunks = []
   req.on('data', (c) => chunks.push(c))
@@ -1356,25 +1384,46 @@ new_classes=["KvCounter"]
   )
   assert.equal(requests.length, requestsBeforeMixedMode)
 
-  // A wildcard scoped API key logs in normally: the identity endpoint is
-  // not key surface (denied introspection) but discovery is `*`-covered.
+  // A wildcard scoped API key logs in normally. Post-openflare-control#228
+  // the identity endpoint introspects keys: login already reports the
+  // composite key identity, and whoami renders the key row the plane
+  // volunteers — label, scopes, and the expiry with its relative rendering.
   const starKey = `ofk_${'a'.repeat(48)}`
   apiKeys.set(starKey, ['*'])
+  const starExpires = new Date(Date.now() + (90 * 86_400 + 2 * 3_600) * 1000).toISOString()
+  apiKeyDetails.set(starKey, {
+    id: 'starkeyid00000001',
+    label: 'e2e star key',
+    createdAt: '2026-01-02T03:04:05.000Z',
+    expiresAt: starExpires,
+  })
   const starLogin = JSON.parse(await run(['login', '--url', `http://127.0.0.1:${port}`, '--profile', 'starkey', '--cell', 'local', '--team', 'e2e'], `${starKey}\n`))
   assert.equal(starLogin.credentialShape, 'api-key')
-  assert.equal(starLogin.identity, null)
+  assert.equal(starLogin.identity, 'api-key:e2e star key')
   const starWho = JSON.parse(await run(['whoami', '--profile', 'starkey']))
   assert.equal(starWho.credential.kind, 'api-key')
   assert.equal(starWho.credential.valid, true)
-  assert.equal(starWho.credential.introspection, 'denied')
+  assert.equal(starWho.credential.identity, 'api-key:e2e star key')
+  assert.equal(starWho.credential.introspection, 'full')
   assert.deepEqual(starWho.cells, ['local'])
+  assert.equal(starWho.credential.key.id, 'starkeyid00000001')
+  assert.equal(starWho.credential.key.label, 'e2e star key')
+  assert.deepEqual(starWho.credential.key.scopes, ['*'])
+  assert.equal(starWho.credential.key.createdAt, '2026-01-02T03:04:05.000Z')
+  assert.equal(starWho.credential.key.expiresAt, starExpires)
+  assert.equal(starWho.credential.key.expiresIn, 'in 90 days')
+  assert.equal(starWho.credential.key.lastUsedAt, null)
 
   // A narrow CI-style key (workers:write only) cannot enumerate cells or
   // teams. Without --cell the error names the missing scope; with both
   // explicit the profile is saved with unverified-context warnings —
   // the credential itself is still verified through the identity probe.
+  // Introspection is self-knowledge: the narrow key reads its own row
+  // although it cannot read a single resource listing. No expiry was
+  // minted, and the rendering says exactly that rather than inventing one.
   const narrowKey = `ofk_${'b'.repeat(48)}`
   apiKeys.set(narrowKey, ['workers:write'])
+  apiKeyDetails.set(narrowKey, { label: 'e2e narrow ci' })
   assert.match(await runErr(['login', '--url', `http://127.0.0.1:${port}`, '--profile', 'narrowkey', '--team', 'e2e'], `${narrowKey}\n`), /cells:read/)
   const narrowLogin = await spawnOf(['login', '--url', `http://127.0.0.1:${port}`, '--profile', 'narrowkey', '--cell', 'local', '--team', 'e2e'], `${narrowKey}\n`)
   assert.equal(narrowLogin.status, 0, narrowLogin.stderr)
@@ -1385,6 +1434,32 @@ new_classes=["KvCounter"]
   assert.equal(narrowWho.credential.valid, true)
   assert.equal(narrowWho.credential.kind, 'api-key')
   assert.equal(narrowWho.cells, null)
+  assert.equal(narrowWho.credential.introspection, 'full')
+  assert.equal(narrowWho.credential.key.label, 'e2e narrow ci')
+  assert.deepEqual(narrowWho.credential.key.scopes, ['workers:write'])
+  assert.equal(narrowWho.credential.key.expiresAt, null)
+  assert.equal(narrowWho.credential.key.expiresIn, null)
+
+  // Pre-introspection planes refuse keys at the identity endpoint and
+  // know nothing of authType. whoami degrades honestly against them: the
+  // 403 still proves the credential, the kind falls back to the token
+  // shape, and no key object is invented. The master token keeps its
+  // login-based classification there as well.
+  identityIntrospection = false
+  try {
+    const legacyKeyWho = JSON.parse(await run(['whoami', '--profile', 'narrowkey']))
+    assert.equal(legacyKeyWho.credential.valid, true)
+    assert.equal(legacyKeyWho.credential.kind, 'api-key')
+    assert.equal(legacyKeyWho.credential.introspection, 'denied')
+    assert.equal(legacyKeyWho.credential.identity, null)
+    assert.equal(legacyKeyWho.credential.key, null)
+    const legacyMasterWho = JSON.parse(await run(['whoami', '--profile', 'e2e']))
+    assert.equal(legacyMasterWho.credential.kind, 'master-token')
+    assert.equal(legacyMasterWho.credential.identity, 'admin')
+    assert.equal(legacyMasterWho.credential.key, null)
+  } finally {
+    identityIntrospection = true
+  }
 
   // Scoped-key deploy is honest about the exact authorization failure:
   // workers:write alone cannot read the existing-worker state deploy

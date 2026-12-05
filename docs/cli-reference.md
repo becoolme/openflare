@@ -180,12 +180,16 @@ profile (which is the profile you most recently logged in with).
 `of whoami` verifies the stored credential against the plane and reports
 the outcome as JSON: the credential kind (`master-token`, `member`,
 `api-key` or `worker-token`), `valid`, the plane-reported identity
-login when introspection is available, and the visible cells. Honest
-limits: the plane's `/api/v1/identity` currently covers master tokens
-and member logins only — scoped API keys are verified but their
-scopes/expiry cannot be introspected (`introspection: "denied"` until
-the plane learns key introspection; that is a control-plane follow-up).
-An unreachable plane or a rejected credential exits non-zero.
+login when introspection is available, and the visible cells. Against
+planes with scoped-key introspection (openflare-control#228), an API-key
+credential additionally renders its own key row as the plane reports it —
+`label`, `scopes`, `createdAt`, `lastUsedAt` and `expiresAt`, the latter
+with a relative `expiresIn` rendering like `in 89 days` (null when the
+key never expires). Honest limits: older planes refuse key introspection
+with 403, and whoami then reports `introspection: "denied"` with no key
+object — which still proves the credential valid. Expired or revoked keys
+fail authentication outright, so an introspected expiry always lies in
+the future. An unreachable plane or a rejected credential exits non-zero.
 
 Once logged in, every control-plane command — `of deploy`, `of secret`,
 `of kv`/`r2`/`d1`/`queues` and the rest — uses the selected profile.

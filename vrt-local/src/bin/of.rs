@@ -2388,7 +2388,7 @@ async fn cmd_login(args: &[String]) -> Result<(), String> {
             "teamId": team,
             "createdTeam": created_team,
             "identity": match &probe {
-                vrt_local::plane::IdentityOutcome::Identity(login) => Some(login.clone()),
+                vrt_local::plane::IdentityOutcome::Identity(report) => Some(report.login.clone()),
                 _ => None,
             },
             "credentialShape": vrt_local::plane::credential_shape(&profile.token).as_str(),
@@ -2434,11 +2434,12 @@ fn cmd_profiles(args: &[String]) -> Result<(), String> {
 }
 
 /// `of whoami` verifies the profile's credential against the plane and
-/// reports what it can prove — never more. The identity endpoint covers
-/// master tokens and member logins; scoped API keys are authenticated
-/// there but refused introspection (403), which still proves validity.
-/// Planes without the endpoint fall back to the cells listing as the
-/// validity witness. A rejected credential exits non-zero.
+/// reports what it can prove — never more. Planes with key introspection
+/// answer scoped API keys with the key's own label, scopes and expiry;
+/// older planes authenticate the key and then refuse introspection (403),
+/// which still proves validity but renders no key metadata. Planes
+/// without the endpoint fall back to the cells listing as the validity
+/// witness. A rejected credential exits non-zero.
 async fn cmd_whoami(args: &[String]) -> Result<(), String> {
     use vrt_local::plane::{credential_shape, probe_identity, IdentityOutcome};
     let (name, profile) = selected_plane_profile(args)?;
@@ -2461,12 +2462,22 @@ async fn cmd_whoami(args: &[String]) -> Result<(), String> {
         },
     };
     let identity = match &probe {
-        IdentityOutcome::Identity(login) => Some(login.clone()),
+        IdentityOutcome::Identity(report) => Some(report.login.clone()),
         _ => None,
     };
+    // The plane's own credential-kind verdict wins when it is offered;
+    // the login-based heuristic is the fallback for planes that predate
+    // authType. Member logins can never contain a colon, so the composite
+    // key identity is unambiguous even when the heuristic has to decide.
     let kind = match &probe {
-        IdentityOutcome::Identity(login) if login == "admin" => "master-token",
-        IdentityOutcome::Identity(_) => "member",
+        IdentityOutcome::Identity(report) => match report.auth_type.as_deref() {
+            Some("master") => "master-token",
+            Some("member") => "member",
+            Some("api-key") => "api-key",
+            _ if report.login == "admin" => "master-token",
+            _ if report.login.starts_with("api-key:") => "api-key",
+            _ => "member",
+        },
         _ => credential_shape(&profile.token).as_str(),
     };
     let introspection = match &probe {
@@ -2474,6 +2485,26 @@ async fn cmd_whoami(args: &[String]) -> Result<(), String> {
         IdentityOutcome::ScopeDenied => Some("denied"),
         IdentityOutcome::Unavailable => Some("unavailable"),
         IdentityOutcome::Invalid => None,
+    };
+    // Key metadata is rendered exactly as the plane reported it; the only
+    // derived field is the relative expiry rendering, computed — never
+    // guessed — from the absolute timestamp the plane sent.
+    let key = match &probe {
+        IdentityOutcome::Identity(report) => report.key.as_ref().map(|k| {
+            serde_json::json!({
+                "id": k.id,
+                "label": k.label,
+                "scopes": k.scopes,
+                "createdAt": k.created_at,
+                "expiresAt": k.expires_at,
+                "expiresIn": k
+                    .expires_at
+                    .as_deref()
+                    .and_then(|e| vrt_local::plane::render_relative_expiry(e, chrono::Utc::now())),
+                "lastUsedAt": k.last_used_at,
+            })
+        }),
+        _ => None,
     };
     let cells = if cells_status == 200 {
         let data = cells_json.get("data").cloned().unwrap_or(cells_json);
@@ -2493,6 +2524,7 @@ async fn cmd_whoami(args: &[String]) -> Result<(), String> {
                 "valid": valid,
                 "identity": identity,
                 "introspection": introspection,
+                "key": key,
             },
             "cells": cells,
         }))

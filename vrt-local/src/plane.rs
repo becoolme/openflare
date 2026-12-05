@@ -674,19 +674,75 @@ pub fn credential_shape(token: &str) -> CredentialShape {
     CredentialShape::Opaque
 }
 
-/// Verdict of the `/api/v1/identity` probe. The endpoint predates scoped
-/// API keys in the plane and is master/member surface only: a scoped key
-/// is authenticated and then refused with 403 — which still proves the
-/// credential is valid, because authentication failures are 401. Planes
-/// old enough to lack the route answer 404 and prove nothing either way.
+/// What the plane reports for an authenticated credential at
+/// `/api/v1/identity`. `login` is always the display identity; `authType`
+/// and `key` exist only on planes new enough to discriminate credential
+/// kinds and introspect scoped API keys (openflare-control #228). Their
+/// absence is the normal pre-introspection shape, not an error — consumers
+/// render what is there, never guess at what is not.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IdentityReport {
+    pub login: String,
+    pub auth_type: Option<String>,
+    pub key: Option<KeyIntrospection>,
+}
+
+/// The key row the plane reports to a scoped-key caller — the key's own
+/// metadata minus the hash. Every field is optional in the wire sense:
+/// a proxy or a partial implementation may drop pieces, and honest
+/// rendering beats refusing the whole report.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KeyIntrospection {
+    pub id: Option<String>,
+    pub label: Option<String>,
+    pub scopes: Vec<String>,
+    pub created_at: Option<String>,
+    pub expires_at: Option<String>,
+    pub last_used_at: Option<String>,
+}
+
+fn string_field(object: &serde_json::Value, key: &str) -> Option<String> {
+    object.get(key).and_then(|v| v.as_str()).map(str::to_string)
+}
+
+fn parse_key_introspection(value: &serde_json::Value) -> Option<KeyIntrospection> {
+    if !value.is_object() {
+        return None;
+    }
+    let scopes = value
+        .get("scopes")
+        .and_then(|v| v.as_array())
+        .map(|list| {
+            list.iter()
+                .filter_map(|s| s.as_str().map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default();
+    Some(KeyIntrospection {
+        id: string_field(value, "id"),
+        label: string_field(value, "label"),
+        scopes,
+        created_at: string_field(value, "createdAt"),
+        expires_at: string_field(value, "expiresAt"),
+        last_used_at: string_field(value, "lastUsedAt"),
+    })
+}
+
+/// Verdict of the `/api/v1/identity` probe. Planes with key introspection
+/// answer 200 for scoped keys with the key's own metadata; older planes
+/// authenticate the key and then refuse with 403 — which still proves the
+/// credential valid, because authentication failures are 401. Planes old
+/// enough to lack the route answer 404 and prove nothing either way.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum IdentityOutcome {
     /// 200 — the plane reported the login (`admin` for the master token,
-    /// the member login otherwise).
-    Identity(String),
+    /// the member login, or the composite `api-key:<label>` for a scoped
+    /// key on planes with key introspection) plus whatever credential
+    /// metadata the plane version volunteers.
+    Identity(IdentityReport),
     /// 403 — authenticated, but the credential may not use the
-    /// introspection surface (scoped API keys until the plane learns to
-    /// introspect them, worker tokens outside their worker surface).
+    /// introspection surface (scoped API keys on planes that predate key
+    /// introspection, worker tokens outside their worker surface).
     ScopeDenied,
     /// 401 — the plane rejected the credential outright.
     Invalid,
@@ -711,24 +767,59 @@ pub async fn probe_identity(client: &PlaneClient) -> Result<IdentityOutcome, Str
     let (status, json, _) = client.get_raw("/api/v1/identity").await?;
     Ok(match status {
         200 => {
-            let login = json
-                .get("data")
-                .and_then(|d| d.get("login"))
-                .or_else(|| json.get("login"))
-                .and_then(|v| v.as_str())
-                .unwrap_or("");
+            let data = json.get("data").unwrap_or(&json);
+            let login = data.get("login").and_then(|v| v.as_str()).unwrap_or("");
             if login.is_empty() {
                 // A 200 without the documented shape is not evidence of
                 // anything; treat it like any other unexpected answer.
                 IdentityOutcome::Unavailable
             } else {
-                IdentityOutcome::Identity(login.to_string())
+                // The metadata fields are additive on planes that have
+                // them; anything malformed or absent degrades to None
+                // rather than costing the credential its verdict.
+                let auth_type = string_field(data, "authType");
+                let key = data.get("key").and_then(parse_key_introspection);
+                IdentityOutcome::Identity(IdentityReport {
+                    login: login.to_string(),
+                    auth_type,
+                    key,
+                })
             }
         }
         401 => IdentityOutcome::Invalid,
         403 => IdentityOutcome::ScopeDenied,
         _ => IdentityOutcome::Unavailable,
     })
+}
+
+/// Human-useful relative rendering of an expiry timestamp: `in 89 days`
+/// while it runs, `expired 3 hours ago` once past. Returns None when the
+/// text is not a parseable RFC3339 timestamp — callers still carry the
+/// absolute string the plane sent, so an odd value degrades honestly
+/// instead of failing the render. Largest-unit floor, like the relative
+/// timestamps operators know from web consoles.
+pub fn render_relative_expiry(
+    expires_at: &str,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Option<String> {
+    let expiry = chrono::DateTime::parse_from_rfc3339(expires_at).ok()?;
+    let seconds = expiry.timestamp() - now.timestamp();
+    let magnitude = seconds.unsigned_abs();
+    let (n, unit) = if magnitude >= 86_400 {
+        (magnitude / 86_400, "day")
+    } else if magnitude >= 3_600 {
+        (magnitude / 3_600, "hour")
+    } else if magnitude >= 60 {
+        (magnitude / 60, "minute")
+    } else {
+        (magnitude, "second")
+    };
+    let plural = if n == 1 { "" } else { "s" };
+    if seconds >= 0 {
+        Some(format!("in {n} {unit}{plural}"))
+    } else {
+        Some(format!("expired {n} {unit}{plural} ago"))
+    }
 }
 
 pub fn id_segment(raw: &str) -> Result<String, String> {
@@ -4218,13 +4309,23 @@ mod tests {
 
     #[tokio::test]
     async fn probe_identity_reads_the_verdict_matrix() {
+        // Pre-introspection planes answer the bare login; the report
+        // honestly carries no credential-kind metadata.
         assert_eq!(
             probe_outcome(200, r#"{"data":{"login":"admin"}}"#).await,
-            IdentityOutcome::Identity("admin".into())
+            IdentityOutcome::Identity(IdentityReport {
+                login: "admin".into(),
+                auth_type: None,
+                key: None,
+            })
         );
         assert_eq!(
             probe_outcome(200, r#"{"data":{"login":"builder"}}"#).await,
-            IdentityOutcome::Identity("builder".into())
+            IdentityOutcome::Identity(IdentityReport {
+                login: "builder".into(),
+                auth_type: None,
+                key: None,
+            })
         );
         assert!(probe_outcome(200, r#"{"data":{"login":"admin"}}"#)
             .await
@@ -4250,6 +4351,97 @@ mod tests {
             IdentityOutcome::Unavailable
         );
         assert!(!IdentityOutcome::Unavailable.authenticated());
+    }
+
+    #[tokio::test]
+    async fn probe_identity_reads_key_introspection_when_the_plane_offers_it() {
+        // The post-#228 plane shape: composite login, discriminating
+        // authType, and the caller's own key row minus the hash.
+        let report = probe_outcome(
+            200,
+            r#"{"data":{"login":"api-key:ci deployer","authType":"api-key","key":{"id":"ab12cd34ef56ab12","label":"ci deployer","scopes":["workers:read","workers:write"],"createdAt":"2026-01-02T03:04:05.000Z","expiresAt":"2026-04-02T03:04:05.000Z","lastUsedAt":null}}}"#,
+        )
+        .await;
+        assert_eq!(
+            report,
+            IdentityOutcome::Identity(IdentityReport {
+                login: "api-key:ci deployer".into(),
+                auth_type: Some("api-key".into()),
+                key: Some(KeyIntrospection {
+                    id: Some("ab12cd34ef56ab12".into()),
+                    label: Some("ci deployer".into()),
+                    scopes: vec!["workers:read".into(), "workers:write".into()],
+                    created_at: Some("2026-01-02T03:04:05.000Z".into()),
+                    expires_at: Some("2026-04-02T03:04:05.000Z".into()),
+                    last_used_at: None,
+                }),
+            })
+        );
+        // Master/member responses carry the kind without key metadata.
+        assert_eq!(
+            probe_outcome(200, r#"{"data":{"login":"admin","authType":"master"}}"#).await,
+            IdentityOutcome::Identity(IdentityReport {
+                login: "admin".into(),
+                auth_type: Some("master".into()),
+                key: None,
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn probe_identity_tolerates_partial_or_malformed_metadata() {
+        // A proxy or partial implementation that drops pieces must not cost
+        // the credential its verdict: whatever is absent renders as absent.
+        let outcome = probe_outcome(
+            200,
+            r#"{"data":{"login":"api-key:half","authType":"api-key","key":{"label":"half"}}}"#,
+        )
+        .await;
+        let IdentityOutcome::Identity(report) = outcome else {
+            panic!("partial metadata still proves identity")
+        };
+        let key = report.key.expect("the object shape is still key metadata");
+        assert_eq!(key.label.as_deref(), Some("half"));
+        assert_eq!(key.id, None);
+        assert!(key.scopes.is_empty());
+        // A non-object key field is not key metadata at all.
+        let outcome = probe_outcome(
+            200,
+            r#"{"data":{"login":"api-key:weird","authType":"api-key","key":"nope"}}"#,
+        )
+        .await;
+        let IdentityOutcome::Identity(report) = outcome else {
+            panic!("malformed metadata still proves identity")
+        };
+        assert_eq!(report.key, None);
+        assert_eq!(report.auth_type.as_deref(), Some("api-key"));
+    }
+
+    #[test]
+    fn relative_expiry_renders_largest_unit_in_both_directions() {
+        let now = chrono::DateTime::parse_from_rfc3339("2026-01-10T12:00:00Z")
+            .unwrap()
+            .with_timezone(&chrono::Utc);
+        let render = |delta_secs: i64| {
+            let expiry = (now + chrono::Duration::seconds(delta_secs)).to_rfc3339();
+            render_relative_expiry(&expiry, now)
+        };
+        assert_eq!(render(89 * 86_400 + 3_000).as_deref(), Some("in 89 days"));
+        assert_eq!(render(86_400).as_deref(), Some("in 1 day"));
+        assert_eq!(render(5_400).as_deref(), Some("in 1 hour"));
+        assert_eq!(render(7 * 3_600).as_deref(), Some("in 7 hours"));
+        assert_eq!(render(180).as_deref(), Some("in 3 minutes"));
+        assert_eq!(render(61).as_deref(), Some("in 1 minute"));
+        assert_eq!(render(45).as_deref(), Some("in 45 seconds"));
+        assert_eq!(render(-2 * 86_400).as_deref(), Some("expired 2 days ago"));
+        assert_eq!(render(-3_600).as_deref(), Some("expired 1 hour ago"));
+        assert_eq!(render(-59).as_deref(), Some("expired 59 seconds ago"));
+        // Unparseable input renders nothing rather than guessing.
+        assert_eq!(render_relative_expiry("eventually", now), None);
+        assert_eq!(render_relative_expiry("", now), None);
+        // Numeric timestamps the plane would not send are still not
+        // RFC3339; fractional seconds and offsets parse fine.
+        assert!(render_relative_expiry("2026-01-10T12:00:00.5+00:00", now).is_some());
     }
 
     #[tokio::test]
