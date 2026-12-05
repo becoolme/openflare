@@ -9,6 +9,32 @@ live; with serve down they open the root directly (the writer lock
 serializes against a running serve). Secret values come from stdin only
 — never argv.
 
+## Socket relocation (deep project paths)
+
+AF_UNIX socket paths are capped at 104 bytes on macOS/BSD and 108 on
+Linux. Unix sockets under the state root are runtime ephemera — IPC
+endpoints, never state — so when a project lives deep enough that the
+worst-case socket shape would overflow that budget, `of dev` / `of init`
+move the socket-bearing trees (the host workDir, the provider listener
+dir, the management socket, container-agent sockets) into a short
+per-user runtime base:
+
+```text
+/tmp/of-<uid>-<hash8>/   (0700; hash of uid + canonical root)
+  w/   host workDir          p/   provider listeners
+  m/   management socket     c/   container-agent sockets
+```
+
+Everything that is data — objects, D1/KV/R2 storage, secrets, the
+management token — stays under the root. The relocation decision is a
+pure function of the canonical root path, so `of serve` (binding), the
+ops commands (dialling) and the renderers all derive the same answer
+with no coordination. One caveat: the runtime base lives in `/tmp`,
+so analytics spool/parquet under the host workDir do not survive a
+system temp cleanup — acceptable for dev and standalone-on-macOS, which
+is the only place relocation triggers (production cells run at `/data`,
+well inside the budget).
+
 ```text
 of init --root <dir> --cell <id> --tenant <id> [--mode capnp|stub]
          [--facade-dist <dir>] [--workerd <path>] [--ingress-listen <addr>]

@@ -891,8 +891,21 @@ fn real_provider_d1_end_to_end() {
         "vrt-host",
         host_log.clone(),
     );
-    // readiness: provider tenant socket + host control healthz.
-    let sock_dir = root.join("provider").join("listeners");
+    // readiness: provider tenant socket + host control healthz. The
+    // socket directory must come from the rendered provider config:
+    // `of init` relocates runtime sockets to a short per-user base
+    // when the root-derived paths would exceed the AF_UNIX sun_path
+    // budget, so a fixed root-relative layout cannot be assumed.
+    let prov_toml = std::fs::read_to_string(cfg.join("vrt-provider.toml")).unwrap();
+    let sock_dir = prov_toml
+        .lines()
+        .find_map(|line| {
+            line.trim()
+                .strip_prefix("listenerDir")
+                .and_then(|rest| rest.split('"').nth(1))
+                .map(std::path::PathBuf::from)
+        })
+        .expect("provider config missing listenerDir");
     let mut ok = false;
     for _ in 0..100 {
         if std::fs::read_dir(&sock_dir)

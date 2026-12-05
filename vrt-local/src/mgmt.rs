@@ -9,7 +9,6 @@
 //! default. The unix socket's security level is never lowered to
 //! accommodate it.
 
-use crate::layout::mgmt_dir;
 use crate::{keys, worker_pkg, LocalError, VrtLocal};
 use axum::{
     extract::{DefaultBodyLimit, Query, Request, State},
@@ -50,9 +49,17 @@ pub struct RenewalView {
     pub consecutive_failures: u64,
 }
 
-/// Management API socket path.
+/// Management API socket path. Relocation-aware: when the root is
+/// too deep for AF_UNIX the socket lives in the short runtime base
+/// (see [`crate::sockroot`]) — a pure function of the root, so this
+/// one derivation is the bind side (`serve`) and the dial side
+/// (every `of` op) at once, with no coordination state. Only the
+/// socket moves; the management token is persistent secret material
+/// and always stays at `<root>/mgmt/token`.
 pub fn socket_path(root: &std::path::Path) -> PathBuf {
-    mgmt_dir(root).join("vrt.sock")
+    crate::sockroot::SockTree::paths(root)
+        .mgmt_sock_dir(root)
+        .join("vrt.sock")
 }
 
 /// Max body on `/v1/deploy/upload` — the wire cap, not a content

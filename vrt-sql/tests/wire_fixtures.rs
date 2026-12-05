@@ -67,7 +67,7 @@ fn tctx() -> TrustedCallCtx {
 }
 
 async fn call(st: &AppState, body: &serde_json::Value) -> wire::WireResponse {
-    wire::handle_d1(st, DBID, None, tctx(), body.to_string().as_bytes()).await
+    wire::handle_d1(st, DBID, None, tctx(), body.to_string().as_bytes(), false).await
 }
 
 #[tokio::test]

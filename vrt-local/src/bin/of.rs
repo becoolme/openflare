@@ -396,7 +396,10 @@ async fn run(args: Vec<String>) -> Result<(), String> {
             // reaching the host control listener. Absent file → the
             // host isn't running (or hasn't ticked yet), report that
             // explicitly rather than silently omitting.
-            let host = match std::fs::read(root.join("work/host-status.json")) {
+            let host_status = vrt_local::sockroot::SockTree::paths(&root)
+                .work_dir(&root)
+                .join("host-status.json");
+            let host = match std::fs::read(&host_status) {
                 Ok(bytes) => serde_json::from_slice::<serde_json::Value>(&bytes)
                     .map(|v| serde_json::json!({"running": true, "status": v}))
                     .unwrap_or_else(|_| serde_json::json!({"running": false, "error": "host-status.json unreadable"})),
@@ -1382,11 +1385,42 @@ fn write_configs(
     const HOST_T: &str = include_str!("../../../examples/standalone-vrt-host.toml");
     const PROVIDER_T: &str = include_str!("../../../examples/standalone-vrt-provider.toml");
     const SQL_T: &str = include_str!("../../../examples/standalone-vrt-sql.toml");
-    // T34e: unix socket paths under this root must fit the AF_UNIX
-    // budget — refuse before writing a config the provider cannot
-    // actually bind with.
-    vrt_local::layout::check_socket_path_budget(root, arg(args, "--tenant").unwrap_or("local"))
-        .map_err(|e| e.to_string())?;
+    // T34e evolved: unix socket paths under this root must fit the
+    // AF_UNIX budget. When they cannot, the socket-bearing trees
+    // (host workDir, provider listenerDir, mgmt socket, container
+    // agent sockets) relocate to a short per-user runtime base —
+    // sockets are IPC ephemera, never state. `resolve` validates the
+    // base and fails closed if even relocation cannot carry the
+    // tenant id.
+    let tenant = arg(args, "--tenant").unwrap_or("local");
+    let tree = vrt_local::sockroot::SockTree::resolve(root, tenant).map_err(|e| e.to_string())?;
+    if let Some(base) = tree.runtime_base() {
+        eprintln!(
+            "init: root is too deep for AF_UNIX sockets — runtime sockets relocate to {}",
+            base.display()
+        );
+    }
+    // The relocated dirs are not part of the root layout init
+    // creates, so render-time creation is the only guarantee they
+    // exist before the children need them.
+    let mut sock_dirs = vec![
+        tree.work_dir(root),
+        tree.listeners_dir(root),
+        tree.mgmt_sock_dir(root),
+    ];
+    if args.iter().any(|a| a == "--enable-containers") {
+        sock_dirs.push(tree.container_agent_sock_dir(root));
+    }
+    for dir in sock_dirs {
+        vrt_securefs::ensure_secure_dir(&dir).map_err(|e| e.to_string())?;
+    }
+    if tree.relocated() {
+        // The pinned geoip MMDB cache lives in the root (not the
+        // runtime base) so system /tmp cleaners cannot force a
+        // re-download — pre-create its parent for the downloader.
+        let geoip = root.join("cache/geoip");
+        vrt_securefs::ensure_secure_dir(&geoip).map_err(|e| e.to_string())?;
+    }
     let root_s = root
         .canonicalize()
         .unwrap_or_else(|_| root.to_path_buf())
@@ -1414,7 +1448,8 @@ fn write_configs(
                 );
             }
             format!(
-                "containerAgentDir = \"{root}/container-agent/sockets\"\ncontainerAgentDescriptorDir = \"{root}/container-agent/descriptors\"\ncontainerAgentSecretDir = \"{root}/container-agent/secrets\"\ncontainerRegistryCredentialsFile = \"{root}/render-inputs/container-registry-credentials.json\"\ncontainerAgentRegistryCredentialDir = \"{root}/container-agent/registry-credentials\"\ncontainerEgressInterceptorImage = \"{image}\"\n",
+                "containerAgentDir = \"{agent_sock}\"\ncontainerAgentDescriptorDir = \"{root}/container-agent/descriptors\"\ncontainerAgentSecretDir = \"{root}/container-agent/secrets\"\ncontainerRegistryCredentialsFile = \"{root}/render-inputs/container-registry-credentials.json\"\ncontainerAgentRegistryCredentialDir = \"{root}/container-agent/registry-credentials\"\ncontainerEgressInterceptorImage = \"{image}\"\n",
+                agent_sock = tree.container_agent_sock_dir(root).display(),
                 root = root_s,
                 image = image,
             )
@@ -1431,8 +1466,23 @@ fn write_configs(
         }
         (false, None) => "# containers disabled; pass --enable-containers to of init\n".to_string(),
     };
+    // Sockets are IPC ephemera — when the root is too deep they
+    // relocate as one tree; data paths below keep `root_s` either way.
+    let workdir_s = tree.work_dir(root).display().to_string();
+    let listener_s = tree.listeners_dir(root).display().to_string();
+    // The geoip MMDB is a re-downloadable 100MB cache: when workDir
+    // relocates into the runtime base its default would follow it
+    // into `/tmp` (re-fetched after every cleanup), so pin it back
+    // under the root's cache dir explicitly. Un-relocated renders
+    // keep the template default — byte-identical to before.
+    let geoip_mmdb = match tree.runtime_base() {
+        Some(_) => format!("mmdbPath = \"{root_s}/cache/geoip/Merged-IP.mmdb\""),
+        None => "# mmdbPath defaults to <workDir>/geoip/Merged-IP.mmdb".to_string(),
+    };
     let mut host = HOST_T
         .replace("__VRT_CONTAINER_RENDER_CONFIG__", &container_render_config)
+        .replace("__VRT_WORKDIR__", &workdir_s)
+        .replace("__VRT_GEOIP_MMDB__", &geoip_mmdb)
         .replace("__VRT_ROOT__", &root_s)
         .replace("__WORKERD__", workerd)
         .replace("__VRT_LISTEN__", listen)
@@ -1448,7 +1498,7 @@ fn write_configs(
         // so host render and provider bind can never disagree.
         .replace("__VRT_BACKEND_SOCK__", &{
             let tenant = arg(args, "--tenant").unwrap_or("local");
-            vrt_securefs::socket_path(&vrt_local::layout::provider_listeners_dir(root), tenant)
+            vrt_securefs::socket_path(&tree.listeners_dir(root), tenant)
                 .display()
                 .to_string()
         });
@@ -1458,6 +1508,7 @@ fn write_configs(
         host = host.replacen("mode = \"capnp\"", "mode = \"stub\"", 1);
     }
     let provider = PROVIDER_T
+        .replace("__VRT_LISTENERDIR__", &listener_s)
         .replace("__VRT_ROOT__", &root_s)
         .replace("__VRT_KEY_ID__", &key.key_id)
         .replace("__VRT_PUBKEY__", &key.public_key)
@@ -8062,9 +8113,15 @@ mod tests {
         let host = std::fs::read_to_string(out.join("vrt-host.toml")).unwrap();
         let canonical_root = root.path().canonicalize().unwrap();
         assert!(!host.contains("__VRT_CONTAINER_RENDER_CONFIG__"));
+        // The container-agent SOCKET dir follows the socket tree — on
+        // a deep-enough root (and macOS `/private/tmp` makes even
+        // short test roots deep) that is the relocated runtime base;
+        // the descriptor/secret/credential dirs are data and never
+        // move.
+        let tree = vrt_local::sockroot::SockTree::paths(root.path());
         assert!(host.contains(&format!(
-            "containerAgentDir = \"{}/container-agent/sockets\"",
-            canonical_root.display()
+            "containerAgentDir = \"{}\"",
+            tree.container_agent_sock_dir(root.path()).display()
         )));
         assert!(host.contains(&format!(
             "containerAgentDescriptorDir = \"{}/container-agent/descriptors\"",
@@ -8075,6 +8132,9 @@ mod tests {
             canonical_root.display()
         )));
         assert!(host.contains(&format!("containerEgressInterceptorImage = \"{image}\"")));
+        if let Some(base) = tree.runtime_base() {
+            let _ = std::fs::remove_dir_all(base);
+        }
     }
 
     #[test]

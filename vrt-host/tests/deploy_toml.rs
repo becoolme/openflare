@@ -46,6 +46,12 @@ fn host_text(raw: &str, root: &Path) -> String {
     // `__VRT_ROOT__/provider/data/...` path.
     if raw.contains("__VRT_ROOT__") {
         return raw
+            // Socket relocation: of init renders workDir / the geoip
+            // pin from the sockroot tree — substitute the
+            // pre-relocation spelling so the trailing __VRT_ROOT__
+            // pass resolves it (same substitution as examples_parse.rs).
+            .replace("__VRT_WORKDIR__", "__VRT_ROOT__/work")
+            .replace("__VRT_GEOIP_MMDB__", "# mmdbPath default <workDir>/geoip")
             // `bindingBackendDir`/socket: ≤104B `sun_path` at emit.
             .replace("__VRT_ROOT__/provider/listeners", "/vrt-test/listeners")
             .replace("__VRT_BACKEND_SOCK__", "/vrt-test/listeners")

@@ -67,6 +67,7 @@ pub use project_cfg::{
 };
 pub use worker_pkg::WorkerToml;
 pub mod serve;
+pub mod sockroot;
 mod state;
 pub use retention::{PreviewRetention, PruneReason, PrunedVersion, RetentionUpdate};
 pub use state::preview_instance_id;

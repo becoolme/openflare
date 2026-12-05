@@ -4731,12 +4731,31 @@ fn wrangler_config_to_worker_toml(config: &Value) -> Result<WorkerToml, ProjectC
         }
     }
 
-    // WorkerToml requires name + mainModule + compatibilityDate.
-    for req in ["name", "mainModule", "compatibilityDate"] {
+    // WorkerToml requires name + mainModule + compatibilityDate — with
+    // one Cloudflare-semantics exception: an assets-only worker has no
+    // `main` at all. The router serves it assets-first and falls back
+    // to the user worker on a miss, so a synthesized terminal-404 module
+    // stands in for the user worker exactly as Cloudflare's assets
+    // infrastructure terminates the miss.
+    for req in ["name", "compatibilityDate"] {
         if !wire.contains_key(req) {
             return Err(invalid_code(
                 "VRT_CONFIG_INVALID",
                 req,
+                "required — wrangler config must declare name, main and compatibility_date",
+            ));
+        }
+    }
+    if !wire.contains_key("mainModule") {
+        if wire.contains_key("assets") {
+            wire.insert(
+                "mainModule".into(),
+                Value::String(crate::worker_pkg::ASSETS_ONLY_MAIN.into()),
+            );
+        } else {
+            return Err(invalid_code(
+                "VRT_CONFIG_INVALID",
+                "mainModule",
                 "required — wrangler config must declare name, main and compatibility_date",
             ));
         }
@@ -5639,6 +5658,33 @@ console.log("after the payload");
         .unwrap();
         let err = load_worker_meta(dir.path()).expect_err("native route provenance must fail closed");
         assert!(format!("{err:?}").contains("VRT_CONFIG_UNSUPPORTED_FIELD"));
+    }
+
+    #[test]
+    fn wrangler_assets_only_worker_synthesizes_main() {
+        // Cloudflare semantics: `[assets]` without `main` is a valid
+        // assets-only worker. The translation synthesizes the reserved
+        // terminal-404 module name instead of erroring — the pack layer
+        // injects the final-form bytes.
+        let meta = wrangler_meta(
+            "name=\"w\"\ncompatibility_date=\"2025-01-01\"\nassets={directory=\"./public\"}\n",
+        )
+        .unwrap();
+        assert_eq!(
+            meta.main_module,
+            crate::worker_pkg::ASSETS_ONLY_MAIN
+        );
+        assert!(meta.assets.is_some(), "assets declaration must survive");
+    }
+
+    #[test]
+    fn wrangler_no_main_no_assets_still_rejected() {
+        let err = wrangler_meta("name=\"w\"\ncompatibility_date=\"2025-01-01\"\n")
+            .expect_err("mainless worker without assets must fail");
+        assert!(
+            format!("{err:?}").contains("mainModule"),
+            "{err:?} must name the missing field"
+        );
     }
 
     #[test]

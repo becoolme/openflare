@@ -254,7 +254,47 @@ fn parse_batch(body: &[u8]) -> Result<Vec<SqlStmt>, WireResponse> {
     })
 }
 
-/// Pure-function handler: `/query` and `/execute` have identical semantics (section 2).
+/// Reassemble an `/execute` batch into the SQL text the user posted to
+/// `exec()`: workerd's d1-api shim splits that text by lines for transport
+/// (a lossless split — `lines.join("\n")` is the original), so the original
+/// multi-line statements arrive as fragment entries and must be rejoined
+/// before the engine's SQLite-parser iteration can find the true statement
+/// boundaries. Batches carrying params are outside the `exec()` contract
+/// and fail closed. Single-entry batches need no reassembly.
+fn reassemble_execute_batch(stmts: Vec<SqlStmt>) -> Result<Vec<SqlStmt>, WireResponse> {
+    if stmts.len() <= 1 {
+        return Ok(stmts);
+    }
+    if stmts
+        .iter()
+        .any(|q| q.params.as_ref().is_some_and(|p| !p.is_empty()))
+    {
+        return Err(WireResponse {
+            status: StatusCode::BAD_REQUEST,
+            bookmark: None,
+            rows_read: 0,
+            rows_written: 0,
+            body: json!({ "error": "invalid request: /execute batches do not carry params" }),
+        });
+    }
+    let joined = stmts
+        .iter()
+        .map(|q| q.sql.as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    Ok(vec![SqlStmt {
+        sql: joined,
+        params: None,
+    }])
+}
+
+/// Pure-function handler. `/execute` carries the `exec()` batch — workerd's
+/// d1-api shim splits the raw SQL text by lines before transport, so the
+/// original multi-line statements arrive as fragment entries. The split is
+/// lossless (`lines.join("\n")` is the original text), so reassemble here
+/// and let the engine's SQLite-parser iteration execute the real statement
+/// boundaries. `/query` entries are independent prepared statements and are
+/// executed as posted.
 /// `results_format` is parsed from the URL parameter by the caller (invalid values fall back to ARRAY_OF_OBJECTS).
 pub async fn handle_d1(
     state: &AppState,
@@ -262,10 +302,19 @@ pub async fn handle_d1(
     results_format: Option<&str>,
     call: TrustedCallCtx,
     body: &[u8],
+    is_execute: bool,
 ) -> WireResponse {
     let stmts = match parse_batch(body) {
         Ok(s) => s,
         Err(bad) => return bad,
+    };
+    let stmts = if is_execute {
+        match reassemble_execute_batch(stmts) {
+            Ok(s) => s,
+            Err(bad) => return bad,
+        }
+    } else {
+        stmts
     };
     let ctx = TxnCtx {
         epoch: call.epoch,
@@ -621,7 +670,7 @@ async fn query_handler(State(state): State<AppState>, request: axum::extract::Re
             )
         }
     };
-    let r = handle_d1(&state, &db_id, results_format.as_deref(), call, &body).await;
+    let r = handle_d1(&state, &db_id, results_format.as_deref(), call, &body, endpoint == "execute").await;
     // Metrics: endpoint x outcome + rows (bounded db label).
     let outcome = if r.status != StatusCode::OK {
         if r.body.get("code") == Some(&serde_json::Value::String("VRT_UNAVAILABLE".into())) {
@@ -2161,5 +2210,60 @@ async fn queue_metrics_handler(
             started,
             &e,
         ),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn stmt(sql: &str) -> SqlStmt {
+        SqlStmt {
+            sql: sql.to_string(),
+            params: None,
+        }
+    }
+
+    /// The exec() happy path: workerd's line-split fragments reassemble
+    /// into the exact original multi-statement text.
+    #[test]
+    fn execute_batch_reassembles_line_fragments() {
+        let fragments = vec![
+            stmt("CREATE TABLE IF NOT EXISTS entries ("),
+            stmt("  id INTEGER PRIMARY KEY,"),
+            stmt("  name TEXT"),
+            stmt(");"),
+            stmt("CREATE INDEX IF NOT EXISTS idx ON entries (id);"),
+        ];
+        let out = reassemble_execute_batch(fragments).ok().expect("reassemble");
+        assert_eq!(out.len(), 1);
+        assert_eq!(
+            out[0].sql,
+            "CREATE TABLE IF NOT EXISTS entries (\n  id INTEGER PRIMARY KEY,\n  name TEXT\n);\nCREATE INDEX IF NOT EXISTS idx ON entries (id);"
+        );
+        assert!(out[0].params.is_none());
+    }
+
+    /// Single-entry batches pass through untouched — a one-line exec()
+    /// text must not gain or lose anything.
+    #[test]
+    fn execute_batch_single_entry_passthrough() {
+        let out = reassemble_execute_batch(vec![stmt("select 1; select 2;")]).ok().expect("reassemble");
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].sql, "select 1; select 2;");
+    }
+
+    /// Params in an /execute batch are outside the exec() contract —
+    /// fail closed rather than drop the bindings by reassembly.
+    #[test]
+    fn execute_batch_with_params_fails_closed() {
+        let mut parameterized = stmt("select ?");
+        parameterized.params = Some(vec![]);
+        // Empty params array is tolerable shape; non-empty is the violation.
+        let mut bad = stmt("select ?");
+        bad.params = Some(vec![crate::engine::SqlValue::Null]);
+        assert!(reassemble_execute_batch(vec![stmt("select 1"), bad]).is_err());
+        // The parameterized single entry never reaches reassembly semantics.
+        assert!(reassemble_execute_batch(vec![parameterized]).is_ok());
     }
 }

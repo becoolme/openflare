@@ -18,7 +18,7 @@ fn state(tmp: &TempDir) -> AppState {
 }
 
 async fn call(st: &AppState, body: &serde_json::Value) -> wire::WireResponse {
-    wire::handle_d1(st, DBID, None, tctx(), body.to_string().as_bytes()).await
+    wire::handle_d1(st, DBID, None, tctx(), body.to_string().as_bytes(), false).await
 }
 
 #[tokio::test]
@@ -37,7 +37,7 @@ async fn malformed_request_separate_surface() {
     let tmp = tempfile::tempdir().unwrap();
     let st = state(&tmp);
     // not JSON
-    let r = wire::handle_d1(&st, DBID, None, tctx(), b"not json").await;
+    let r = wire::handle_d1(&st, DBID, None, tctx(), b"not json", false).await;
     assert_eq!(r.status, StatusCode::BAD_REQUEST);
     assert!(r.body["success"].is_null());
     // schema mismatch: sql is not a string
@@ -165,6 +165,7 @@ async fn results_format_param() {
             fmt,
             tctx(),
             json!({"sql": "SELECT a,b FROM t"}).to_string().as_bytes(),
+            false,
         )
         .await;
         assert_eq!(
@@ -186,8 +187,8 @@ async fn dedup_replay_via_trusted_ctx() {
         deadline: Instant::now() + Duration::from_secs(30),
     };
     let body = json!({"sql": "INSERT INTO t VALUES(1)"}).to_string();
-    wire::handle_d1(&st, DBID, None, mk(5), body.as_bytes()).await;
-    wire::handle_d1(&st, DBID, None, mk(5), body.as_bytes()).await; // replay
+    wire::handle_d1(&st, DBID, None, mk(5), body.as_bytes(), false).await;
+    wire::handle_d1(&st, DBID, None, mk(5), body.as_bytes(), false).await; // replay
     let r = call(&st, &json!({"sql": "SELECT COUNT(*) c FROM t"})).await;
     assert_eq!(r.body[0]["results"][0]["c"], 1);
 }
@@ -202,6 +203,7 @@ async fn invalid_db_id_fails_closed_via_engine_error() {
         None,
         tctx(),
         json!({"sql": "SELECT 1"}).to_string().as_bytes(),
+        false,
     )
     .await;
     // illegal path -> {success:false} surface (not a crash / not 5xx)

@@ -24,7 +24,7 @@ async fn report_stats_round_trip_through_vrt_sql_auth() {
     for sql in ["CREATE TABLE t(a TEXT)", "INSERT INTO t VALUES('x')"] {
         let ctx = TrustedCallCtx::test(Instant::now() + Duration::from_secs(10));
         let body = serde_json::json!({"sql": sql});
-        let r = wire::handle_d1(&state, DB, None, ctx, body.to_string().as_bytes()).await;
+        let r = wire::handle_d1(&state, DB, None, ctx, body.to_string().as_bytes(), false).await;
         assert_eq!(r.status, axum::http::StatusCode::OK, "{:?}", r.body);
     }
     let queue = QueueId::parse(&"q".repeat(26)).unwrap();

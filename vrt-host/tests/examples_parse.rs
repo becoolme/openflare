@@ -54,7 +54,15 @@ fn substitute(name: &str, root: &Path, workerd: &Path) -> String {
     // the policy check, never an actual bind). The platform example
     // now uses bindingBackendDir (H5-r1) — `__VRT_ROOT__` expands to
     // the short tmp root which stays within the bound.
-    raw.replace(
+    raw
+    // Socket relocation (T34-followup): of init renders workDir from
+    // the sockroot tree — here the pre-relocation spelling is enough,
+    // the later __VRT_ROOT__ pass resolves it to the short tmp root.
+    .replace("__VRT_WORKDIR__", "__VRT_ROOT__/work")
+    // Same for the geoip pin: the un-relocated render emits a comment
+    // (the workDir-relative default applies), never a bare key.
+    .replace("__VRT_GEOIP_MMDB__", "# mmdbPath default <workDir>/geoip")
+    .replace(
         "__VRT_ROOT__/provider/backend.sock",
         "/vrt-test/backend.sock",
     )

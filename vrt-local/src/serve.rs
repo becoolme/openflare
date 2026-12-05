@@ -93,6 +93,16 @@ impl Default for ServeOptions {
 pub async fn run(root: &Path, opts: &ServeOptions) -> Result<(), LocalError> {
     // Layout + permissions validated up front — fail closed.
     crate::layout::check(root)?;
+    // Relocated socket base, when the root is too deep for AF_UNIX:
+    // validate/create it HERE (the bind side) — dial-side ops never
+    // create anything, they only derive the same path. The mgmt
+    // socket's parent (`<rt>/m`) is not part of the root layout, so
+    // unlike `<root>/mgmt` nothing else guarantees it exists.
+    let tree = crate::sockroot::SockTree::resolve(root, "local")?;
+    if tree.relocated() {
+        vrt_securefs::ensure_secure_dir(&tree.mgmt_sock_dir(root))
+            .map_err(|_| LocalError::Layout("mgmt socket dir"))?;
+    }
     let (router, api) = crate::mgmt::router(root.to_path_buf())?;
     let sock = crate::mgmt::socket_path(root);
     vrt_securefs::remove_stale_socket(&sock).map_err(|_| LocalError::Layout("socket"))?;
