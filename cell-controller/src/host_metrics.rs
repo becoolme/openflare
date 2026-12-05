@@ -78,10 +78,36 @@ pub struct HostSampler<P: ProcSource> {
     prev_cpu: Option<(u64, u64)>,
 }
 
-/// `["/"]` plus the extras, de-duplicated, capped at [`MAX_DISKS`].
+/// Control-plane limit on a disk `mount` string.
+const MAX_MOUNT_LEN: usize = 255;
+
+/// `Some(reason)` when the control plane would reject this mount.
+fn mount_problem(m: &Path) -> Option<&'static str> {
+    let len = m.to_string_lossy().len();
+    if len == 0 {
+        Some("empty")
+    } else if len > MAX_MOUNT_LEN {
+        Some("longer than 255 chars")
+    } else if !m.is_absolute() {
+        Some("not an absolute path")
+    } else {
+        None
+    }
+}
+
+/// `["/"]` plus the valid extras, de-duplicated, capped at [`MAX_DISKS`].
+/// Invalid extras are dropped with a warning (called once at startup).
 fn effective_mounts(extra: Vec<PathBuf>) -> Vec<PathBuf> {
     let mut out: Vec<PathBuf> = vec![PathBuf::from("/")];
     for m in extra {
+        if let Some(reason) = mount_problem(&m) {
+            tracing::warn!(
+                len = m.as_os_str().len(),
+                reason,
+                "host_metrics_mounts: dropping mount"
+            );
+            continue;
+        }
         if out.len() >= MAX_DISKS {
             break;
         }
@@ -189,17 +215,6 @@ pub fn host_metrics_enabled(cfg: Option<bool>, kubernetes_service_host: Option<&
     cfg.unwrap_or(kubernetes_service_host.is_none_or(|v| v.is_empty()))
 }
 
-/// Node name for the report: the OS hostname, falling back to `fallback`.
-pub fn node_name(fallback: &str) -> String {
-    let name = LinuxProc
-        .read("/proc/sys/kernel/hostname")
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .or_else(|| std::env::var("HOSTNAME").ok().filter(|s| !s.is_empty()))
-        .unwrap_or_else(|| fallback.to_string());
-    name.chars().take(128).collect()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -261,7 +276,10 @@ mod tests {
         let r = sampler(&fake).sample(1).unwrap();
         assert_eq!(r.mem_total_bytes, Some(2048 * 1024));
         assert_eq!(r.mem_available_bytes, None);
-        fake.set("/proc/meminfo", "MemTotal: 2048 kB\nMemAvailable: 1024 kB\n");
+        fake.set(
+            "/proc/meminfo",
+            "MemTotal: 2048 kB\nMemAvailable: 1024 kB\n",
+        );
         let r = sampler(&fake).sample(2).unwrap();
         assert_eq!(r.mem_available_bytes, Some(1024 * 1024));
     }
@@ -290,8 +308,43 @@ mod tests {
         let r = sampler(&fake).sample(1).unwrap();
         assert_eq!(
             r.disks,
-            vec![DiskReport { mount: "/".into(), total_bytes: 100, free_bytes: 40 }]
+            vec![DiskReport {
+                mount: "/".into(),
+                total_bytes: 100,
+                free_bytes: 40
+            }]
         );
+    }
+
+    #[test]
+    fn invalid_mounts_are_dropped_before_cap() {
+        let long = format!("/{}", "a".repeat(299));
+        assert_eq!(long.len(), 300);
+        let mut extra = vec![
+            PathBuf::from(&long),
+            PathBuf::from(""),
+            PathBuf::from("relative/dir"),
+            PathBuf::from("/data"),
+        ];
+        extra.extend((0..20).map(|i| PathBuf::from(format!("/m{i}"))));
+        let m = effective_mounts(extra);
+        assert_eq!(m.len(), 8);
+        assert_eq!(m[0], PathBuf::from("/"));
+        assert_eq!(m[1], PathBuf::from("/data"));
+        assert_eq!(m[2], PathBuf::from("/m0"));
+        assert!(m
+            .iter()
+            .all(|p| p.is_absolute() && p.as_os_str().len() <= 255));
+    }
+
+    #[test]
+    fn node_is_reported_verbatim() {
+        let fake = std::sync::Arc::new(FakeProc::default());
+        fake.set("/proc/loadavg", "0.1 0 0 1/1 1\n");
+        let r = HostSampler::new(fake.clone(), "cell-7".into(), vec![])
+            .sample(1)
+            .unwrap();
+        assert_eq!(r.node, "cell-7");
     }
 
     #[test]
@@ -311,7 +364,11 @@ mod tests {
             mem_total_bytes: Some(10),
             mem_available_bytes: Some(4),
             load1: Some(1.5),
-            disks: vec![DiskReport { mount: "/".into(), total_bytes: 9, free_bytes: 3 }],
+            disks: vec![DiskReport {
+                mount: "/".into(),
+                total_bytes: 9,
+                free_bytes: 3,
+            }],
         };
         let v = serde_json::to_value(&full).unwrap();
         assert_eq!(

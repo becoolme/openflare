@@ -5,6 +5,9 @@
 //! per-window deltas; memory stays a gauge. cell-controller does not depend on the
 //! agent crate, so [`UsageFile`] mirrors its JSON shape and the tests lock
 //! both sides to the same fixture text.
+//!
+//! The baseline advances before the report is pushed (same as pod deltas), so a
+//! failed push loses that window's delta.
 
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;

@@ -41,16 +41,15 @@ pub struct InstanceUsage {
 }
 
 /// Sample every running standalone instance. An instance whose inspect or
-/// stats call fails (or that vanished meanwhile) is skipped.
-pub async fn sample_usage<D: DockerApi>(docker: &mut D, now_ms: i64) -> UsageFile {
+/// stats call fails (or that vanished meanwhile) is skipped. `None` when the
+/// Docker list itself fails: the caller must not overwrite `usage.json`, so the
+/// old file ages out through the reader's staleness rule.
+pub async fn sample_usage<D: DockerApi>(docker: &mut D, now_ms: i64) -> Option<UsageFile> {
     let listed = match docker.list_instances().await {
         Ok(listed) => listed,
         Err(error) => {
-            tracing::debug!(%error, "usage: list instances failed");
-            return UsageFile {
-                sampled_at_ms: now_ms,
-                instances: vec![],
-            };
+            tracing::warn!(%error, "usage: list instances failed; keeping previous usage.json");
+            return None;
         }
     };
     let mut instances = Vec::new();
@@ -97,10 +96,10 @@ pub async fn sample_usage<D: DockerApi>(docker: &mut D, now_ms: i64) -> UsageFil
             blk_write_bytes: stats.blk_write_bytes,
         });
     }
-    UsageFile {
+    Some(UsageFile {
         sampled_at_ms: now_ms,
         instances,
-    }
+    })
 }
 
 /// Atomic (tmp + rename), 0600, like `status.json`.
@@ -120,9 +119,10 @@ fn now_ms() -> i64 {
 /// Sample and write forever; the caller drops the future to stop it.
 pub async fn run_loop<D: DockerApi>(mut docker: D, dir: &Path) -> ! {
     loop {
-        let file = sample_usage(&mut docker, now_ms()).await;
-        if let Err(error) = write_usage(dir, &file) {
-            tracing::warn!(%error, "usage sampling write failed");
+        if let Some(file) = sample_usage(&mut docker, now_ms()).await {
+            if let Err(error) = write_usage(dir, &file) {
+                tracing::warn!(%error, "usage sampling write failed");
+            }
         }
         tokio::time::sleep(USAGE_INTERVAL).await;
     }
@@ -225,7 +225,7 @@ mod tests {
                 state.stats.insert(name.into(), raw(name, 9));
             }
         }
-        let file = sample_usage(&mut docker, 1_700_000_000_000).await;
+        let file = sample_usage(&mut docker, 1_700_000_000_000).await.unwrap();
         assert_eq!(file.sampled_at_ms, 1_700_000_000_000);
         assert_eq!(file.instances.len(), 1);
         let instance = &file.instances[0];
@@ -247,7 +247,7 @@ mod tests {
                 .insert("ofc-a".into(), container("standalone", true, 0));
             state.stats.insert("ofc-a".into(), raw("ofc-a", 1));
         }
-        let file = sample_usage(&mut docker, 1).await;
+        let file = sample_usage(&mut docker, 1).await.unwrap();
         assert_eq!(file.instances[0].memory_max_bytes, None);
     }
 
@@ -264,9 +264,25 @@ mod tests {
             }
             state.fail_stats.push("ofc-a".into());
         }
-        let file = sample_usage(&mut docker, 1).await;
+        let file = sample_usage(&mut docker, 1).await.unwrap();
         assert_eq!(file.instances.len(), 1);
         assert_eq!(file.instances[0].instance, "ofc-b");
+    }
+
+    #[tokio::test]
+    async fn list_failure_yields_none_and_leaves_file_untouched() {
+        let dir = tempfile::tempdir().unwrap();
+        let old = UsageFile {
+            sampled_at_ms: 7,
+            instances: vec![],
+        };
+        write_usage(dir.path(), &old).unwrap();
+        let before = std::fs::read(dir.path().join(USAGE_FILE)).unwrap();
+        let mut docker = MockDocker::default();
+        docker.state().fail_list = true;
+        // run_loop writes only when sample_usage returns Some.
+        assert!(sample_usage(&mut docker, 99).await.is_none());
+        assert_eq!(std::fs::read(dir.path().join(USAGE_FILE)).unwrap(), before);
     }
 
     #[test]

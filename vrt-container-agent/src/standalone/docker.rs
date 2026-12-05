@@ -519,6 +519,7 @@ pub mod mock {
         pub fail_create: bool,
         pub stats: BTreeMap<String, RawStats>,
         pub fail_stats: Vec<String>,
+        pub fail_list: bool,
     }
 
     /// Shared so the test can inspect and mutate state while the runner owns
@@ -555,6 +556,9 @@ pub mod mock {
             Ok(self.state().image_user.clone())
         }
         async fn list_instances(&mut self) -> io::Result<Vec<Listed>> {
+            if self.state().fail_list {
+                return Err(io::Error::other("mock list failure"));
+            }
             Ok(self
                 .state()
                 .containers

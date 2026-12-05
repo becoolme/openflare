@@ -914,7 +914,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .then(|| {
                     cell_controller::host_metrics::HostSampler::new(
                         cell_controller::host_metrics::LinuxProc,
-                        cell_controller::host_metrics::node_name(&config.cell_id),
+                        config.cell_id.chars().take(128).collect(),
                         config.host_metrics_mounts.clone(),
                     )
                 });
