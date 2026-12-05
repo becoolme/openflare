@@ -220,6 +220,13 @@ const IGNORED_TOP_LEVEL: &[&str] = &[
     // files carry (`"$schema": "node_modules/wrangler/config-schema.json"`)
     // — editor metadata, not config.
     "$schema",
+    // Emitted-config bookkeeping the vite plugin writes into
+    // `dist/<worker>/wrangler.json` — wrangler-internal metadata about
+    // where the config came from, with no runtime semantics.
+    "configPath",
+    "userConfigPath",
+    "topLevelName",
+    "definedEnvironments",
 ];
 /// Mirrors @wdl-dev/cli NON_INHERITABLE_ENV_KEYS — env blocks REPLACE
 /// these keys wholesale instead of merging the top-level value.
@@ -3822,6 +3829,28 @@ pub(crate) fn parse_dev_table(
                     ));
                 }
             }
+            // Machine-generated defaults rather than divergent intent:
+            // the vite plugin emits `enable_containers`/`generate_types`
+            // boilerplate into every build's `dev` table. Neither has
+            // runtime effect here — containers fail closed at their own
+            // declaration site, typegen is an editor side effect — so
+            // accept and drop them. `container_engine` likewise only
+            // matters once containers exist.
+            "enable_containers" | "container_engine" | "generate_types" => {}
+            "upstream_protocol" => {
+                let s = v
+                    .as_str()
+                    .ok_or_else(|| invalid("dev.upstream_protocol", "must be a string"))?;
+                // `http` is the sole mode of dev serves — a no-op, same
+                // as `local_protocol`; anything else declares divergent
+                // behavior and still fails closed.
+                if s != "http" {
+                    return Err(unsupported(
+                        "dev.upstream_protocol",
+                        Some("of dev serves http only"),
+                    ));
+                }
+            }
             other => return Err(unsupported(&format!("dev.{other}"), None)),
         }
     }
@@ -6965,14 +6994,23 @@ console.log("after the payload");
                 "dev.inspector_port",
             ),
             (serde_json::json!({"remote": true}), "dev.remote"),
-            (
-                serde_json::json!({"generate_types": true}),
-                "dev.generate_types",
-            ),
         ] {
             let err = parse_dev_table(&input).expect_err("unsupported key must fail");
             assert_eq!(err.code, "VRT_CONFIG_UNSUPPORTED_FIELD", "{input}: {err:?}");
             assert_eq!(err.field.as_deref(), Some(path), "{input}: {err:?}");
+        }
+
+        // Machine-generated vite-plugin defaults are accepted and
+        // dropped: they carry no runtime effect here (containers fail
+        // at their own declaration site; typegen is an editor side
+        // effect; `upstream_protocol = "http"` is the sole serve mode).
+        for input in [
+            serde_json::json!({"generate_types": false}),
+            serde_json::json!({"enable_containers": true}),
+            serde_json::json!({"container_engine": "docker"}),
+            serde_json::json!({"upstream_protocol": "http"}),
+        ] {
+            parse_dev_table(&input).expect("boilerplate dev keys must pass");
         }
     }
 

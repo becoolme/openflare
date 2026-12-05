@@ -43,6 +43,7 @@ pub mod check;
 mod desired;
 pub mod dev;
 pub mod devvars;
+mod viteproj;
 pub mod doctor;
 pub(crate) mod glob;
 pub(crate) mod minimatch;
