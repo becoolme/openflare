@@ -66,11 +66,11 @@ maps failures with one table.
 
 ```sh
 # default: Node loader (unchanged)
-of deploy --root .vrt ./worker
+of deploy --root .of ./worker
 
 # sandboxed evaluation
 VRT_WORKERD_BIN=/path/to/workerd \
-  of deploy --root .vrt --config-sandbox=worker ./worker
+  of deploy --root .of --config-sandbox=worker ./worker
 
 # pre-flight only
 of check --config-sandbox=worker ./worker

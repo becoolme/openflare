@@ -64,6 +64,7 @@ pub use project_cfg::{
     load_wrangler_project_config, resolve_d1_migrations_config, resolve_d1_migrations_config_for_create,
     discover_d1_migration_files, next_d1_migration_number, d1_migration_create_matches,
     ConfigSandbox, D1MigrationsConfig, MetaSource, WRANGLER_CANDIDATES,
+    find_nested_worker_configs, has_worker_config, missing_config_message,
 };
 pub use worker_pkg::WorkerToml;
 pub mod serve;
@@ -133,14 +134,20 @@ pub enum LocalError {
     /// `state.json` failed typed decode or semantic validation.
     #[error("state: {0}")]
     State(&'static str),
-    /// Worker package metadata or bundle build failed.
-    #[error("worker: {0}")]
+    /// Worker package metadata or bundle build failed. The payload is a
+    /// stable field code (also the mgmt wire `field`); `Display` turns the
+    /// codes users can hit into a sentence (see [`describe_worker_error`]).
+    #[error("{}", describe_worker_error(.0))]
     Worker(&'static str),
     /// Worker error carrying a built diagnostic message (parse spans,
     /// redacted toml details) — owned so nothing has to be leaked to
     /// satisfy `'static`.
-    #[error("worker: {0}")]
+    #[error("{0}")]
     WorkerOwned(String),
+    /// The directory holds no Worker config at all. `Display` is the
+    /// wrangler-style "what was looked for / what to create" message.
+    #[error("{}", project_cfg::missing_config_message(.0, None))]
+    NoWorkerConfig(std::path::PathBuf),
     /// Bundle validation/build error (vrt-config typed error).
     #[error("bundle: {0}")]
     Bundle(#[from] vrt_config::BundleError),
@@ -162,6 +169,73 @@ pub enum LocalError {
     /// preview that would silently behave like production.
     #[error("preview: {0}")]
     Preview(&'static str),
+}
+
+/// Human text for a [`LocalError::Worker`] field code. The code stays the
+/// stable machine contract (mgmt wire `field`, tests); this is only what a
+/// person reads. Codes not listed here are already sentences (or rare
+/// internal invariants) and are shown as `invalid Worker: <code>`.
+pub fn describe_worker_error(code: &str) -> String {
+    let text = match code {
+        "main" => "the Worker entry file set by `main` was not found",
+        "modules missing" => "no Worker modules found — check `main` points at your entry file",
+        "module type" => "a file has a type that cannot be loaded as a Worker module (add a `rules` entry or remove it)",
+        "module name collision" => "two files resolve to the same module name",
+        "module path" | "external module" => "a module path is outside the project directory",
+        "module encoding" | "utf8" => "a text module is not valid UTF-8",
+        "json module" => "a .json module is not valid JSON",
+        "moduleRules type" => "`rules` uses an unknown module type",
+        "moduleRules globs" => "`rules` has an invalid glob",
+        "baseDir" => "`base_dir` must stay inside the project directory",
+        "dir size" => "the project is too large to deploy (check for build output or dependencies next to your entry file)",
+        "symlink" => "symlinks are not allowed in the Worker directory",
+        "worker dir" => "the Worker directory cannot be read",
+        "dir read" | "read" | "stat" => "a file in the Worker directory cannot be read",
+        "assets dir missing" => "the `assets.directory` folder does not exist — build your site first",
+        "assets dir escapes worker dir" => "`assets.directory` must be inside the project directory",
+        "assets symlink rejected" => "symlinks are not allowed in the assets directory",
+        "asset file too large" => "an asset file is larger than the 25 MiB per-file limit",
+        "assets total too large" => "the assets directory is larger than the total size limit",
+        "too many asset files" => "the assets directory has more files than the limit allows",
+        "assets read" | "assets stat" | "assets path" => "a file in the assets directory cannot be read",
+        "secretRef" => "a secret reference is invalid (use letters, digits and _)",
+        "previewSecrets" => "a preview deploy cannot change secret values — drop --secrets-file, or deploy without --preview",
+        "service target" => "a service binding points at a Worker that does not exist",
+        "service entrypoint" => "a service binding names an invalid entrypoint",
+        "service props" => "a service binding has invalid `props`",
+        "flagship.json" | "flagship.json app" | "flagship.json flag model" => "flagship.json is invalid",
+        "flagship.json size" => "flagship.json is too large",
+        "since" => "`--since` must be a duration like 10m, 2h or 1d",
+        "of-bundler not embedded" => "this `of` build has no bundler — reinstall from a release",
+        "of-bundler cache" | "of-bundler spawn" | "of-bundler stdin" | "of-bundler wait" => {
+            "the bundler could not be started (check disk space and permissions in ~/.cache)"
+        }
+        "of-bundler output" => "the bundler returned an unexpected result",
+        "durable objects require deploy context" | "workflows require deploy context" => {
+            "Durable Objects and Workflows need a deploy target (use `of dev` or `of deploy`)"
+        }
+        "do class redeclared" => "a Durable Object class is declared twice",
+        "do binding class not declared" => "a Durable Object binding names a class no migration declares",
+        "do rename from unknown class" | "do delete unknown class" => {
+            "a Durable Object migration renames or deletes a class that does not exist"
+        }
+        "do rename target declared" => "a Durable Object migration renames onto a class that already exists",
+        "do migration tag too long" => "a Durable Object migration tag is too long",
+        "do script_name target" => "a Durable Object binding's `script_name` names a Worker that does not exist",
+        "workflow name redeclared" => "a Workflow name is declared twice",
+        "workflow script_name target" => "a Workflow's `script_name` names a Worker that does not exist",
+        "workflow class not exported by bundle" => "a Workflow class is not exported by the Worker",
+        "workflow limits.steps bounds" => "a Workflow's `limits.steps` is out of range",
+        "container image must be digest pinned" | "named image must be digest pinned" => {
+            "container images must be pinned by digest (image@sha256:…)"
+        }
+        "quotas.cpuMs" | "quotas.memoryMb" | "quotas.subrequests" | "quotas.outboundConnections" => {
+            return format!("`{code}` is out of range");
+        }
+        other if other.contains(' ') && other.len() > 40 => return other.to_string(),
+        other => return format!("invalid Worker: {other}"),
+    };
+    text.to_string()
 }
 
 /// Outcome of `deploy`.

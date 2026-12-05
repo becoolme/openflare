@@ -38,10 +38,10 @@ USAGE:
            [--workerd <p>] [--stub] [--allow-unpinned-workerd]
            [--vrt-host-bin <p>] [--vrt-provider-bin <p>] [--vrt-sql-bin <p>]
            [--facade-dist <dir>]
-  of deploy --root <dir> [--env <name>] [--secrets-file <f|->] [--var K:V]… [--name <n>] [--tag <t>] [--preview] [--config-sandbox node|worker] [--dry-run] <worker_dir>
-  of deploy --url <http://host:port> --token-file <p> [same options] <worker_dir>
+  of deploy --root <dir> [--env <name>] [--secrets-file <f|->] [--var K:V]… [--name <n>] [--tag <t>] [--preview] [--config-sandbox node|worker] [--dry-run] [<worker_dir>]
+  of deploy --url <http://host:port> --token-file <p> [same options] [<worker_dir>]
   of deploy [--profile <name>] [--site <plane-api>] [--token-file <p>]
-           [--cell <id>] [--team <id>] [same options] <worker_dir>   (control plane)
+           [--cell <id>] [--team <id>] [--json] [same options] [<worker_dir>]   (control plane)
   of login [--site|--url <http://127.0.0.1:8787|https://plane>] [--profile <name>]
            [--token-file <p>] [--cell <id>] [--team <id>]      (token file, stdin, or paste)
   of login --browser --console-url <https://console> [--url <plane api>] [...]
@@ -88,10 +88,10 @@ USAGE:
   of k2 list|create|get|delete [args] [--wait-ms <n>] [--profile <name>]      (control plane)
   of secrets-store list|put|delete|publish [args] [--profile <name>]     (control plane)
   of analytics query <dataset> [--sql <sql>|--file <f|->] [--wait-ms <n>] [--profile <name>]
-  of check [--env <name>] [--var K:V]… [--tag <t>] [--config-sandbox node|worker] <worker_dir>
-  of build [--env <name>] [--var K:V]… [--tag <t>] [--config-sandbox node|worker] <worker_dir>
+  of check [--env <name>] [--var K:V]… [--tag <t>] [--config-sandbox node|worker] [--json] [<worker_dir>]
+  of build [--env <name>] [--var K:V]… [--tag <t>] [--config-sandbox node|worker] [--json] [<worker_dir>]
   of build --format openflare-artifact --output <dir> [--env <name>] [--var K:V]… [--tag <t>]
-           [--name <n>] [--config-sandbox node|worker] <worker_dir>
+           [--name <n>] [--config-sandbox node|worker] [<worker_dir>]
   of artifact verify [--json] <artifact-dir>
   of promote --root <dir> [--worker <name|workerId>] <version_id>
   of logs --root <dir> <worker> [--follow] [--since <dur>] [--level <lvl>] [--json]
@@ -135,6 +135,39 @@ USAGE:
             [--instance <id>] [--action <pause|resume|restart|terminate>]
             [--params <json>] [--event-type <t>] [--payload <json>] [--tenant <id>]
   of wfop [--profile <p>] --worker <name> --workflow <name> --op <create|get|action|delete|sendEvent>  (control plane)
+";
+
+/// `of` / `of --help`: the everyday commands only. The full reference
+/// (standalone roots, operator tools) is `of help --all`.
+const HELP: &str = "\
+of — run and deploy Workers on OpenFlare (reads your wrangler config)
+
+USAGE: of <command> [options]
+
+Develop
+  of dev [dir]           run the Worker locally with live reload
+  of check [dir]         validate config and bundle without deploying
+  of build [dir]         bundle the Worker
+
+Deploy
+  of login               sign in to an OpenFlare control plane
+  of deploy [dir]        deploy the Worker
+  of logs --worker <n>   show recent logs
+  of versions            list, roll back, share versions (also: of rollback)
+  of secret              manage Worker secrets
+  of status --worker <n> show a deployed Worker
+
+Resources
+  of kv | r2 | d1 | queues | vectorize | hyperdrive | workflows | durable-objects
+
+More
+  of whoami | logout | profiles   account and profiles
+  of doctor                       diagnose the local setup
+  of upgrade                      update of to the latest release
+  of --version
+
+`[dir]` defaults to the current directory.
+Run `of <command> --help` for a command's options, `of help --all` for every command.
 ";
 
 #[tokio::main]
@@ -228,6 +261,21 @@ const BARE_FLAGS: &[&str] = &[
 
 /// Positional args (everything not consumed as a `--flag value` pair
 /// or listed as a bare flag).
+/// The Worker directory for check/build/deploy: the first positional, or
+/// the current directory (like `of dev` and `wrangler`). Fails early with
+/// a wrangler-style explanation when the directory holds no Worker config.
+fn worker_dir_arg(pos: &[String], cmd: &str) -> Result<String, String> {
+    let dir = pos.first().cloned().unwrap_or_else(|| ".".to_string());
+    let p = std::path::Path::new(&dir);
+    if !p.is_dir() {
+        return Err(format!("{dir} is not a directory"));
+    }
+    if !vrt_local::has_worker_config(p) {
+        return Err(vrt_local::missing_config_message(p, Some(cmd)));
+    }
+    Ok(dir)
+}
+
 fn positional(args: &[String]) -> Vec<String> {
     let mut out = Vec::new();
     let mut i = 0;
@@ -292,13 +340,14 @@ fn config_sandbox(args: &[String]) -> Result<vrt_local::ConfigSandbox, String> {
 
 async fn run(args: Vec<String>) -> Result<(), String> {
     let Some(cmd) = args.first().map(String::as_str) else {
-        print!("{USAGE}");
+        print!("{HELP}");
         return Ok(());
     };
     if matches!(cmd, "help" | "--help" | "-h") {
-        match args.get(1) {
+        match args.get(1).map(String::as_str) {
+            Some("--all" | "-a") => print!("{USAGE}"),
             Some(topic) => print_command_help(topic)?,
-            None => print!("{USAGE}"),
+            None => print!("{HELP}"),
         }
         return Ok(());
     }
@@ -1573,7 +1622,13 @@ fn mgmt_tcp(args: &[String]) -> Result<Option<vrt_local::serve::MgmtTcpOptions>,
 /// `{root, ok, checks[]}` report. Exit non-zero on any fail, and on
 /// any action under --strict.
 fn cmd_doctor(args: &[String]) -> Result<(), String> {
-    let root_s = arg(args, "--root").unwrap_or(".vrt");
+    let root_s = arg(args, "--root").unwrap_or_else(|| {
+        if !std::path::Path::new(".of").exists() && std::path::Path::new(".vrt").is_dir() {
+            ".vrt"
+        } else {
+            ".of"
+        }
+    });
     let root = std::path::Path::new(root_s);
     let project_dir = std::env::current_dir().map_err(|e| e.to_string())?;
     let report = vrt_local::doctor::run_with_env(root, &project_dir, arg(args, "--env"));
@@ -1654,9 +1709,13 @@ async fn cmd_logs(args: &[String]) -> Result<(), String> {
 /// violation. Unverifiable-offline checks (service-binding targets,
 /// secret values, cell capabilities) stay server-side.
 fn cmd_check(args: &[String]) -> Result<(), String> {
+    cmd_check_as(args, "of check")
+}
+
+fn cmd_check_as(args: &[String], cmd: &str) -> Result<(), String> {
     use vrt_local::worker_pkg::DeployOverrides;
     let pos = positional(args);
-    let dir = pos.first().ok_or("worker_dir required")?;
+    let dir = &worker_dir_arg(&pos, cmd)?;
     let overrides = DeployOverrides {
         env_name: arg(args, "--env").map(String::from),
         vars: collect_vars(args)?,
@@ -1666,10 +1725,22 @@ fn cmd_check(args: &[String]) -> Result<(), String> {
     };
     let report =
         vrt_local::check::check_worker(Path::new(dir), &overrides).map_err(|e| e.to_string())?;
-    println!(
-        "{}",
-        serde_json::to_string_pretty(&report).unwrap_or_default()
-    );
+    if args.iter().any(|a| a == "--json") {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&report).unwrap_or_default()
+        );
+        return Ok(());
+    }
+    let files = if report.files == 1 { "file" } else { "files" };
+    println!("✓ {} is ready to deploy ({} {files})", report.name, report.files);
+    if !report.bindings.is_empty() {
+        println!("bindings:");
+        for b in &report.bindings {
+            let (kind, name) = b.split_once(':').unwrap_or(("", b));
+            println!("  {kind:<16} {name}");
+        }
+    }
     Ok(())
 }
 
@@ -1683,7 +1754,7 @@ fn cmd_build(args: &[String]) -> Result<(), String> {
             if arg(args, "--output").is_some() {
                 return Err("--output requires --format openflare-artifact".into());
             }
-            cmd_check(args)
+            cmd_check_as(args, "of build")
         }
         Some(vrt_local::artifact::ARTIFACT_FORMAT) => cmd_build_openflare_artifact(args),
         Some(other) => Err(format!(
@@ -1707,7 +1778,7 @@ fn cmd_build_openflare_artifact(args: &[String]) -> Result<(), String> {
         .filter(|v| !v.is_empty())
         .ok_or("--output <dir> required for --format openflare-artifact")?;
     let pos = positional(args);
-    let dir = pos.first().ok_or("worker_dir required")?;
+    let dir = &worker_dir_arg(&pos, "of build")?;
     let overrides = DeployOverrides {
         name: arg(args, "--name").map(String::from),
         env_name: arg(args, "--env").map(String::from),
@@ -6144,7 +6215,7 @@ async fn cmd_deploy_plane(
 /// Features that need resource-id translation or asset upload are rejected
 /// explicitly rather than silently dropped.
 async fn cmd_deploy_plane_inner(
-    _args: &[String],
+    args: &[String],
     dir: &str,
     preview: bool,
     overrides: &vrt_local::worker_pkg::DeployOverrides,
@@ -6726,6 +6797,11 @@ async fn cmd_deploy_plane_inner(
             body,
         )
         .await?;
+    let urls: Vec<String> = hostname_plan
+        .desired
+        .iter()
+        .map(|h| format!("https://{h}"))
+        .collect();
     for hostname in hostnames_pending {
         client
             .post(
@@ -6734,6 +6810,30 @@ async fn cmd_deploy_plane_inner(
             )
             .await?;
         hostnames_attached += 1;
+    }
+    if !args.iter().any(|a| a == "--json") {
+        let version = deployed
+            .get("version")
+            .and_then(|v| v.get("versionId"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("?");
+        let activated = deployed.get("activated").and_then(|v| v.as_bool()) != Some(false);
+        if activated {
+            println!("✓ Deployed {name}");
+        } else {
+            println!("✓ Uploaded {name} (not activated)");
+        }
+        println!("  version    {version}");
+        for url in &urls {
+            println!("  url        {url}");
+        }
+        if !secret_uploads.is_empty() {
+            println!("  secrets    {} updated", secret_uploads.len());
+        }
+        if let Some(n) = asset_object_count.filter(|n| *n > 0) {
+            println!("  assets     {n} files");
+        }
+        return Ok(());
     }
     println!(
         "{}",
@@ -6767,7 +6867,7 @@ async fn cmd_deploy_plane_inner(
 async fn cmd_deploy(args: &[String]) -> Result<(), String> {
     use vrt_local::worker_pkg::{DeployOverrides, DeployUpload, UploadAssets};
     let pos = positional(args);
-    let dir = pos.first().ok_or("worker_dir required")?.clone();
+    let dir = worker_dir_arg(&pos, "of deploy")?;
     let preview = args.iter().any(|a| a == "--preview");
     let overrides = DeployOverrides {
         name: arg(args, "--name").map(String::from),
@@ -7023,7 +7123,7 @@ async fn cmd_serve(args: &[String]) -> Result<(), String> {
         .map_err(|e| e.to_string())
 }
 
-/// `of dev` — one-command local development: init `.vrt/`, supervise
+/// `of dev` — one-command local development: init `.of/`, supervise
 /// host/provider/sql, deploy, watch, redeploy. See `vrt_local::dev`.
 async fn cmd_dev(args: &[String]) -> Result<(), String> {
     let pos = positional(args);
@@ -7050,7 +7150,7 @@ async fn cmd_dev(args: &[String]) -> Result<(), String> {
     };
     let gitignored = std::fs::read_to_string(opts.worker_dir.join(".gitignore")).is_ok_and(|g| {
         g.lines()
-            .any(|l| matches!(l.trim(), ".vrt" | ".vrt/" | "/.vrt" | "/.vrt/"))
+            .any(|l| matches!(l.trim(), ".of" | ".of/" | "/.of" | "/.of/"))
     });
     let session = vrt_local::dev::run(opts).await.map_err(|e| e.to_string())?;
     let s = &session.summary;
@@ -7060,16 +7160,22 @@ async fn cmd_dev(args: &[String]) -> Result<(), String> {
     if let Some(env) = &s.environment {
         println!("  env:    {env}");
     }
-    println!("  runtime: {}", s.runtime);
+    let verbose = args.iter().any(|a| a == "--verbose" || a == "-v");
+    if verbose {
+        println!("  runtime: {}", s.runtime);
+    }
     if !s.bindings.is_empty() {
         println!("bindings:");
         for line in &s.bindings {
             println!("  {line}");
         }
     }
-    println!("control: {}", s.control_base);
+    if verbose {
+        // Internal host control listener (readyz/healthz/log tail).
+        println!("control: {}", s.control_base);
+    }
     if !gitignored {
-        println!("tip: add `.vrt/` to .gitignore");
+        println!("tip: add `.of/` to .gitignore");
     }
     println!("press Ctrl+C to stop");
     session.wait().await.map_err(|e| e.to_string())

@@ -119,7 +119,7 @@ fn project(files: &[(&str, &str)]) -> tempfile::TempDir {
 /// real-workerd prerequisites pinned for the child.
 fn of_check_worker(dir: &Path, tmp: &Path) -> std::process::Command {
     let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_of"));
-    cmd.args(["check", "--config-sandbox=worker", dir.to_str().unwrap()])
+    cmd.args(["check", "--json", "--config-sandbox=worker", dir.to_str().unwrap()])
         .current_dir(repo_root())
         .env("TMPDIR", tmp)
         .env("TMP", tmp)
@@ -270,6 +270,7 @@ fn of_check_and_dry_run_accept_the_sandbox_flag() {
     // The `--flag=value` spelling must not swallow the positional dir.
     let out = run(&[
         "check",
+        "--json",
         "--env",
         "staging",
         "--config-sandbox=worker",

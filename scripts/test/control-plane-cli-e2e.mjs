@@ -1324,10 +1324,14 @@ new_classes=["KvCounter"]
   // ── deploy target resolution (milestone 2) ─────────────────────────
   // With no target flags at all, deploy uses the current profile (e2e)
   // rather than falling back to a guessed local or standalone target.
-  const defaultDeploy = JSON.parse(await run(['deploy', join(tmp, 'defaultw')]))
+  const defaultDeploy = JSON.parse(await run(['deploy', '--json', join(tmp, 'defaultw')]))
   assert.equal(defaultDeploy.cellId, 'local')
   assert.equal(defaultDeploy.teamId, 'e2e')
   assert.equal(defaultDeploy.worker, 'default-worker')
+  // Without --json the same deploy prints a short human summary.
+  const humanDeploy = await run(['deploy', join(tmp, 'defaultw')])
+  assert.match(humanDeploy, /^✓ Deployed default-worker\n {2}version {4}\S+/)
+  assert.doesNotMatch(humanDeploy, /cellId|bundleDigest/)
 
   // With no profile store, the same invocation fails before any network
   // I/O and points at login plus the fully explicit escape hatch.
@@ -1364,14 +1368,14 @@ new_classes=["KvCounter"]
 
   // Deploy uses the same profile precedence. The aliased profile points
   // at a different team, so the winning profile is visible in the result.
-  const envProfileDeploy = JSON.parse(await run(['deploy', '--name', 'profile-env-worker', join(tmp, 'defaultw')], '', undefined, { OF_PROFILE: 'aliased' }))
+  const envProfileDeploy = JSON.parse(await run(['deploy', '--json', '--name', 'profile-env-worker', join(tmp, 'defaultw')], '', undefined, { OF_PROFILE: 'aliased' }))
   assert.equal(envProfileDeploy.teamId, 'alias-team')
-  const flagProfileDeploy = JSON.parse(await run(['deploy', '--profile', 'e2e', '--name', 'profile-flag-worker', join(tmp, 'defaultw')], '', undefined, { OF_PROFILE: 'aliased' }))
+  const flagProfileDeploy = JSON.parse(await run(['deploy', '--json', '--profile', 'e2e', '--name', 'profile-flag-worker', join(tmp, 'defaultw')], '', undefined, { OF_PROFILE: 'aliased' }))
   assert.equal(flagProfileDeploy.teamId, 'e2e')
 
   // Explicit context flags win over the selected profile's login-time
   // defaults without editing the stored profile.
-  const teamOverrideDeploy = JSON.parse(await run(['deploy', '--profile', 'e2e', '--team', 'override-team', '--name', 'team-override-worker', join(tmp, 'defaultw')]))
+  const teamOverrideDeploy = JSON.parse(await run(['deploy', '--json', '--profile', 'e2e', '--team', 'override-team', '--name', 'team-override-worker', join(tmp, 'defaultw')]))
   assert.equal(teamOverrideDeploy.cellId, 'local')
   assert.equal(teamOverrideDeploy.teamId, 'override-team')
 
@@ -1470,7 +1474,7 @@ new_classes=["KvCounter"]
   assert.match(missingScope, /workers:read/)
   assert.equal(workers.has('e2e:scoped-worker'), false)
   apiKeys.set(narrowKey, ['workers:read', 'workers:write'])
-  const scopedDeploy = JSON.parse(await run(['deploy', '--profile', 'narrowkey', '--name', 'scoped-worker', join(tmp, 'defaultw')]))
+  const scopedDeploy = JSON.parse(await run(['deploy', '--json', '--profile', 'narrowkey', '--name', 'scoped-worker', join(tmp, 'defaultw')]))
   assert.equal(scopedDeploy.worker, 'scoped-worker')
   assert.equal(scopedDeploy.teamId, 'e2e')
   assert.equal(workers.get('e2e:scoped-worker').versions.length, 1)
@@ -1500,14 +1504,14 @@ new_classes=["KvCounter"]
   const overrideKeyPath = join(tmp, 'plane-key.override')
   writeFileSync(overrideKeyPath, `${overrideKey}\n`)
   chmodSync(overrideKeyPath, 0o600)
-  const tokenOverrideDeploy = JSON.parse(await run(['deploy', '--profile', 'narrowkey', '--token-file', overrideKeyPath, '--name', 'token-override-worker', join(tmp, 'defaultw')]))
+  const tokenOverrideDeploy = JSON.parse(await run(['deploy', '--json', '--profile', 'narrowkey', '--token-file', overrideKeyPath, '--name', 'token-override-worker', join(tmp, 'defaultw')]))
   assert.equal(tokenOverrideDeploy.worker, 'token-override-worker')
   assert.equal(tokenOverrideDeploy.teamId, 'e2e')
 
   // All four target fields explicit need no profile store at all. This is
   // the CI escape hatch; absent fields still fail closed as tested above.
   const explicitDeploy = JSON.parse(await run(
-    ['deploy', '--site', `http://127.0.0.1:${port}`, '--token-file', overrideKeyPath, '--cell', 'local', '--team', 'explicit-team', '--name', 'explicit-worker', join(tmp, 'defaultw')],
+    ['deploy', '--json', '--site', `http://127.0.0.1:${port}`, '--token-file', overrideKeyPath, '--cell', 'local', '--team', 'explicit-team', '--name', 'explicit-worker', join(tmp, 'defaultw')],
     '',
     undefined,
     { OF_CONFIG_HOME: emptyCfg, OF_PROFILE: '' },
@@ -1535,7 +1539,7 @@ new_classes=["KvCounter"]
   await run(['logout', '--profile', 'aliased'])
   assert.equal(JSON.parse(readFileSync(configPath, 'utf8')).profiles.aliased, undefined)
   assert.match(await runErr(['whoami', '--profile', 'aliased']), /does not exist|no profile/)
-  const deploy = JSON.parse(await run(['deploy', '--profile', 'e2e', '--tag', 'release-7', '--secrets-file', join(tmp, 'secrets'), join(tmp, 'w')]))
+  const deploy = JSON.parse(await run(['deploy', '--json', '--profile', 'e2e', '--tag', 'release-7', '--secrets-file', join(tmp, 'secrets'), join(tmp, 'w')]))
   assert.equal(deploy.secretsUploaded, 2)
   assert(!JSON.stringify(deploy).includes('super-secret-value'))
   assert(!JSON.stringify(deployBodies.at(-1)).includes('super-secret-value'))
@@ -2193,7 +2197,7 @@ new_classes=["KvCounter"]
   assert.match(await runErr(['secrets-store', 'put', 'default', 'empty', '--profile', 'e2e'], '\n'), /1 byte to 64 KiB/)
   assert.match(await runErr(['secrets-store', 'put', 'bad/store', 'x', '--profile', 'e2e'], 'x'), /store-id and secret-name/)
   assert.equal(secretsStorePuts.length, secretPutsBeforeInvalid)
-  const wfDeploy = JSON.parse(await run(['deploy', '--profile', 'e2e', join(tmp, 'wf')]))
+  const wfDeploy = JSON.parse(await run(['deploy', '--json', '--profile', 'e2e', join(tmp, 'wf')]))
   assert.equal(wfDeploy.workflowsSynced, 1)
   assert.equal(workflowPosts.at(-1).body.name, 'order-flow')
   assert.equal(workflowPosts.at(-1).body.limitsSteps, 10)
@@ -2206,7 +2210,7 @@ new_classes=["KvCounter"]
   assert.match(await runErr(['deploy', '--profile', 'e2e', join(tmp, 'wf')]), /existing workflow declaration 'order-flow' uses binding 'WF'/)
   assert.equal(deployBodies.length, wfDeployBodiesBeforeConflict)
   writeFileSync(join(tmp, 'wf', 'vrt.toml'), 'name="wf-worker"\nmainModule="main.js"\ncompatibilityDate="2024-09-25"\n')
-  assert.equal(JSON.parse(await run(['deploy', '--profile', 'e2e', join(tmp, 'wf')])).workflowsSynced, 0)
+  assert.equal(JSON.parse(await run(['deploy', '--json', '--profile', 'e2e', join(tmp, 'wf')])).workflowsSynced, 0)
   assert.equal(JSON.parse(await run(['workflows', 'list', '--worker', 'wf-worker', '--profile', 'e2e'])).workflows.length, 1)
   const wfStats = JSON.parse(await run(['workflows', 'stats', 'order-flow', '--worker', 'wf-worker', '--profile', 'e2e']))
   assert.equal(wfStats.workflow, 'order-flow')
@@ -2242,10 +2246,10 @@ new_classes=["KvCounter"]
   assert.match(await runErr(['workflows', 'upsert', 'bad space', '--worker', 'wf-worker', '--class-name', 'OrderFlow', '--binding', 'WF', '--profile', 'e2e']), /workflow name must match/)
   assert.equal(workflowPosts.length, wfPostsBeforeInvalid)
 
-  const providerDeploy = JSON.parse(await run(['deploy', '--profile', 'e2e', join(tmp, 'do-provider')]))
+  const providerDeploy = JSON.parse(await run(['deploy', '--json', '--profile', 'e2e', join(tmp, 'do-provider')]))
   assert.equal(providerDeploy.durableObjectClassesDeclared, 1)
   assert.deepEqual(deployBodies.at(-1).durableObjectClasses, [{ className: 'ProvidedDO', enableSql: true }])
-  const ownerDeploy = JSON.parse(await run(['deploy', '--profile', 'e2e', join(tmp, 'do-owner')]))
+  const ownerDeploy = JSON.parse(await run(['deploy', '--json', '--profile', 'e2e', join(tmp, 'do-owner')]))
   assert.equal(ownerDeploy.durableObjectClassesDeclared, 2)
   assert.deepEqual(deployBodies.at(-1).durableObjectClasses, [
     { className: 'Counter', enableSql: true },
@@ -2254,7 +2258,7 @@ new_classes=["KvCounter"]
   assert.deepEqual(deployBodies.at(-1).bindings, [
     { name: 'COUNTER', type: 'DO', resourceId: 'e2e:do-owner:Counter', permissionRead: true, permissionWrite: true },
   ])
-  const consumerDeploy = JSON.parse(await run(['deploy', '--profile', 'e2e', join(tmp, 'do-consumer')]))
+  const consumerDeploy = JSON.parse(await run(['deploy', '--json', '--profile', 'e2e', join(tmp, 'do-consumer')]))
   assert.equal(consumerDeploy.durableObjectClassesDeclared, 0)
   assert.equal(Object.hasOwn(deployBodies.at(-1), 'durableObjectClasses'), false)
   assert.deepEqual(deployBodies.at(-1).bindings, [
@@ -2270,7 +2274,7 @@ no_bundle=true
 [durable_objects]
 bindings=[{name="COUNTER",class_name="Counter"}]
 `)
-  const ownerRedeploy = JSON.parse(await run(['deploy', '--profile', 'e2e', join(tmp, 'do-owner')]))
+  const ownerRedeploy = JSON.parse(await run(['deploy', '--json', '--profile', 'e2e', join(tmp, 'do-owner')]))
   assert.equal(ownerRedeploy.durableObjectClassesDeclared, 0)
   assert.equal(Object.hasOwn(deployBodies.at(-1), 'durableObjectClasses'), false)
   assert.deepEqual(deployBodies.at(-1).bindings, [
@@ -2412,7 +2416,7 @@ deleted_classes=["OldDO"]
   assert.equal(workers.has('e2e:qc-bad-worker'), false)
   rmSync(join(tmp, 'qc-bad', 'wrangler.toml'), { force: true })
 
-  const qcDeploy = JSON.parse(await run(['deploy', '--profile', 'e2e', join(tmp, 'qc')]))
+  const qcDeploy = JSON.parse(await run(['deploy', '--json', '--profile', 'e2e', join(tmp, 'qc')]))
   assert.equal(qcDeploy.worker, 'qc-worker')
   assert.equal(qcDeploy.flagshipAppsSynced, 1)
   assert.equal(flagshipPuts.at(-1).appId, 'checkout')
@@ -2552,7 +2556,7 @@ deleted_classes=["OldDO"]
   writeFileSync(join(tmp, 'qc-bad', 'vrt.toml'), 'name="qc-bad-worker"\nmainModule="main.js"\ncompatibilityDate="2024-09-25"\n\n[[tailConsumers]]\nservice="tail-target"\n\n[[streamingTailConsumers]]\nservice="tail-target"\n')
   assert.match(await runErr(['deploy', '--profile', 'e2e', join(tmp, 'qc-bad')]), /cannot be both a tail consumer and a streaming tail consumer/)
   assert.equal(workers.has('e2e:qc-bad-worker'), false)
-  const assetsDeploy = JSON.parse(await run(['deploy', '--profile', 'e2e', join(tmp, 'assetsw')]))
+  const assetsDeploy = JSON.parse(await run(['deploy', '--json', '--profile', 'e2e', join(tmp, 'assetsw')]))
   assert.equal(typeof assetsDeploy.assetManifest, 'string')
   const assetsBody = deployBodies.at(-1)
   const assetsBinding = assetsBody.bindings.find((x) => x.type === 'ASSETS')
@@ -2600,17 +2604,17 @@ deleted_classes=["OldDO"]
   workers.get('e2e:host-worker').hostnames.push({ hostname: 'host-worker.managed.example.com', status: 'VERIFIED', kind: 'MANAGED' })
   await run(['hostnames', 'add', '--profile', 'e2e', '--worker', 'host-worker', 'routehost.example.com'])
   writeFileSync(join(tmp, 'hostw', 'wrangler.toml'), 'name="host-worker"\nmain="main.js"\ncompatibility_date="2024-09-25"\nno_bundle=true\nroutes=[{pattern="routehost.example.com/*",zone_name="example.com"},{pattern="auto.example.com",custom_domain=true}]\n')
-  const hostDeploy = JSON.parse(await run(['deploy', '--profile', 'e2e', join(tmp, 'hostw')]))
+  const hostDeploy = JSON.parse(await run(['deploy', '--json', '--profile', 'e2e', join(tmp, 'hostw')]))
   assert.equal(hostDeploy.hostnamesAttached, 1)
   assert.deepEqual(
     JSON.parse(await run(['hostnames', 'ls', '--profile', 'e2e', '--worker', 'host-worker'])).hostnames.map((x) => `${x.kind}:${x.hostname}`).sort(),
     ['CUSTOM:auto.example.com', 'CUSTOM:routehost.example.com', 'MANAGED:host-worker.managed.example.com']
   )
-  const hostRedeploy = JSON.parse(await run(['deploy', '--profile', 'e2e', join(tmp, 'hostw')]))
+  const hostRedeploy = JSON.parse(await run(['deploy', '--json', '--profile', 'e2e', join(tmp, 'hostw')]))
   assert.equal(hostRedeploy.hostnamesAttached, 0)
-  const autoDeploy = JSON.parse(await run(['deploy', '--profile', 'e2e', join(tmp, 'hostauto')]))
+  const autoDeploy = JSON.parse(await run(['deploy', '--json', '--profile', 'e2e', join(tmp, 'hostauto')]))
   assert.equal(autoDeploy.hostnamesAttached, 1)
-  const nativeDeploy = JSON.parse(await run(['deploy', '--profile', 'e2e', join(tmp, 'hostnative')]))
+  const nativeDeploy = JSON.parse(await run(['deploy', '--json', '--profile', 'e2e', join(tmp, 'hostnative')]))
   assert.equal(nativeDeploy.hostnamesAttached, 1)
   const deployBodiesBeforeHostnameConflict = deployBodies.length
   assert.match(await runErr(['deploy', '--profile', 'e2e', join(tmp, 'hostconflict')]), /Hostname already claimed/)
@@ -2624,7 +2628,7 @@ deleted_classes=["OldDO"]
   writeFileSync(join(tmp, 'hostw', 'wrangler.toml'), 'name="host-worker"\nmain="main.js"\ncompatibility_date="2024-09-25"\nno_bundle=true\nroutes=[{pattern="routehost.example.com/*",zone_name="example.com"}]\n')
   assert.match(await runErr(['deploy', '--profile', 'e2e', join(tmp, 'hostw')]), /custom hostnames not declared in config/)
   await run(['hostnames', 'rm', '--profile', 'e2e', '--worker', 'host-worker', 'auto.example.com'])
-  const hostConverged = JSON.parse(await run(['deploy', '--profile', 'e2e', join(tmp, 'hostw')]))
+  const hostConverged = JSON.parse(await run(['deploy', '--json', '--profile', 'e2e', join(tmp, 'hostw')]))
   assert.equal(hostConverged.hostnamesAttached, 0)
   assert.equal(JSON.parse(await run(['delete', '--profile', 'e2e', '--worker', 'host-worker'])).deleted, true)
   assert.equal(JSON.parse(await run(['delete', '--profile', 'e2e', '--worker', 'host-auto-worker'])).deleted, true)

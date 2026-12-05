@@ -32,7 +32,7 @@ at top level (`TOP_LEVEL_ONLY_ENV_KEYS`, `project_cfg.rs:82`).
 Select a named environment with `--env` when deploying or running locally:
 
 ```sh
-of deploy --root .vrt --env staging ./worker
+of deploy --root .of --env staging ./worker
 of dev --env staging ./worker
 of doctor --env staging
 ```
@@ -163,7 +163,7 @@ resulting `RawConfig` and the wrangler normalization below are identical.
 
 ```sh
 VRT_WORKERD_BIN=/path/to/workerd \
-  of deploy --root .vrt --config-sandbox=worker ./worker
+  of deploy --root .of --config-sandbox=worker ./worker
 of check --config-sandbox=worker ./worker
 ```
 
