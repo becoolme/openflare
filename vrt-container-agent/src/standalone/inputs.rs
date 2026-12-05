@@ -1,7 +1,7 @@
 //! Secret values and registry credentials for standalone containers.
 //!
-//! Both come from cell-controller's render-inputs directory (§8.7 "沿用
-//! vrt-host 和 agent 的 secret 文件约定"):
+//! Both come from cell-controller's render-inputs directory (§8.7: reuse
+//! the vrt-host and agent secret file conventions):
 //!
 //! - `render-inputs.json` → `{ "vars": {tenant: {..}}, "secrets": {tenant:
 //!   {secretRef: value}} }`. Container secrets use refs
