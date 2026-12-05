@@ -1104,7 +1104,9 @@ Production runtime packaging is now explicit. `deploy/docker/Dockerfile.containe
 builds the pod-local Docker API daemon image: pinned dockerd base, pinned gVisor
 `runsc` plus the complete `gvisor-bin/` tree, and a daemon config that registers
 `runsc` with `--network=host`. `deploy/docker/Dockerfile.container-agent` builds
-the non-root `vrt-container-agent-supervisor` image. The runtime image is a
+the non-root image for `vrt-container-agent-supervisor` and the standalone
+`vrt-container-runner` (iptables-nft and nft carry a `cap_net_admin` file
+capability, effective only when the runtime grants `NET_ADMIN`). The runtime image is a
 high-privilege infrastructure container by necessity; the raw Docker API socket
 it creates must be visible only to that supervisor container.
 
