@@ -29,6 +29,7 @@ pub mod proxy;
 pub mod reconcile;
 pub mod status;
 pub mod tar;
+pub mod usage;
 
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
@@ -126,10 +127,10 @@ pub async fn run(
     config.validate()?;
     let control = crate::DockerControl::new(config.docker_socket.clone(), Duration::from_secs(5));
     let docker = docker::RealDocker::new(control.clone(), config.pull_timeout);
-    // Log collection runs beside reconcile so a slow logs read never delays
-    // convergence (and vice versa).
+    // Log collection and usage sampling run beside reconcile so a slow logs
+    // read or stats call never delays convergence (and vice versa).
     let mut collector = logs::Collector::new(
-        docker::RealDocker::new(control, config.pull_timeout),
+        docker::RealDocker::new(control.clone(), config.pull_timeout),
         &config.standalone_dir,
         &config.render_inputs_dir,
     );
@@ -140,8 +141,12 @@ pub async fn run(
             tokio::time::sleep(log_interval).await;
         }
     });
+    let usage_docker = docker::RealDocker::new(control, config.pull_timeout);
+    let usage_dir = config.standalone_dir.clone();
+    let usage_task = tokio::spawn(async move { usage::run_loop(usage_docker, &usage_dir).await });
     let result = serve_with_firewall(config, docker, shutdown).await;
     log_task.abort();
+    usage_task.abort();
     result
 }
 

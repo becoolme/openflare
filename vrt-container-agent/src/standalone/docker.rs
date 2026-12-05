@@ -24,6 +24,57 @@ pub struct Inspected {
     pub running: bool,
     pub exit_code: i64,
     pub started_at: Option<String>,
+    /// `HostConfig.Memory`; `None` when unlimited (0).
+    pub memory_max_bytes: Option<u64>,
+}
+
+/// Raw cumulative counters from one Docker stats sample.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RawStats {
+    pub cpu_usage_ns: u64,
+    pub memory_bytes: u64,
+    pub net_rx_bytes: u64,
+    pub net_tx_bytes: u64,
+    pub blk_read_bytes: u64,
+    pub blk_write_bytes: u64,
+    pub docker_id: String,
+}
+
+/// Map a Docker Engine `GET /containers/{id}/stats` body to [`RawStats`].
+/// Missing or null sections count as 0 (cgroup v2 reports `blkio` as null on
+/// some hosts).
+pub fn parse_stats(value: &Value) -> RawStats {
+    let number = |pointer: &str| value.pointer(pointer).and_then(Value::as_u64).unwrap_or(0);
+    let mut stats = RawStats {
+        cpu_usage_ns: number("/cpu_stats/cpu_usage/total_usage"),
+        memory_bytes: number("/memory_stats/usage"),
+        docker_id: value
+            .get("id")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string(),
+        ..RawStats::default()
+    };
+    if let Some(networks) = value.get("networks").and_then(Value::as_object) {
+        for network in networks.values() {
+            stats.net_rx_bytes += network.get("rx_bytes").and_then(Value::as_u64).unwrap_or(0);
+            stats.net_tx_bytes += network.get("tx_bytes").and_then(Value::as_u64).unwrap_or(0);
+        }
+    }
+    if let Some(entries) = value
+        .pointer("/blkio_stats/io_service_bytes_recursive")
+        .and_then(Value::as_array)
+    {
+        for entry in entries {
+            let bytes = entry.get("value").and_then(Value::as_u64).unwrap_or(0);
+            match entry.get("op").and_then(Value::as_str) {
+                Some("read" | "Read") => stats.blk_read_bytes += bytes,
+                Some("write" | "Write") => stats.blk_write_bytes += bytes,
+                _ => {}
+            }
+        }
+    }
+    stats
 }
 
 #[async_trait]
@@ -58,6 +109,8 @@ pub trait DockerApi: Send {
     /// Names of runner-owned volumes.
     async fn list_volumes(&mut self) -> io::Result<Vec<String>>;
     async fn put_archive(&mut self, name: &str, path: &str, tar: Vec<u8>) -> io::Result<()>;
+    /// One stats sample; a missing container is `Ok(None)`.
+    async fn stats(&mut self, name: &str) -> io::Result<Option<RawStats>>;
     /// Raw `GET /containers/{name}/logs` body (stdout+stderr, timestamps,
     /// multiplexed unless the container has a TTY): at most the last `tail`
     /// entries at or after `since_ns` (unix nanoseconds). `Ok(None)` = no
@@ -214,6 +267,10 @@ impl DockerApi for RealDocker {
                 .and_then(Value::as_str)
                 .filter(|value| !value.starts_with("0001-"))
                 .map(str::to_string),
+            memory_max_bytes: value
+                .pointer("/HostConfig/Memory")
+                .and_then(Value::as_u64)
+                .filter(|bytes| *bytes > 0),
         }))
     }
 
@@ -453,6 +510,23 @@ impl DockerApi for RealDocker {
         }
         Ok(())
     }
+
+    async fn stats(&mut self, name: &str) -> io::Result<Option<RawStats>> {
+        let (status, body) = self
+            .call(
+                "GET",
+                &format!("/containers/{}/stats?stream=false&one-shot=true", enc(name)),
+                None,
+            )
+            .await?;
+        if status == 404 {
+            return Ok(None);
+        }
+        if status != 200 {
+            return Err(status_error("container stats", status));
+        }
+        Ok(Some(parse_stats(&parse(&body, "container stats")?)))
+    }
 }
 
 #[cfg(test)]
@@ -476,6 +550,9 @@ pub mod mock {
         pub volumes: BTreeMap<String, BTreeMap<String, String>>,
         pub image_user: String,
         pub fail_create: bool,
+        pub stats: BTreeMap<String, RawStats>,
+        pub fail_stats: Vec<String>,
+        pub fail_list: bool,
         /// Raw logs body per container (returned whatever `since` is, as
         /// Docker's inclusive `since` may repeat entries).
         pub logs: BTreeMap<String, Vec<u8>>,
@@ -515,6 +592,9 @@ pub mod mock {
             Ok(self.state().image_user.clone())
         }
         async fn list_instances(&mut self) -> io::Result<Vec<Listed>> {
+            if self.state().fail_list {
+                return Err(io::Error::other("mock list failure"));
+            }
             Ok(self
                 .state()
                 .containers
@@ -539,6 +619,9 @@ pub mod mock {
                 running: c.running,
                 exit_code: c.exit_code,
                 started_at: None,
+                memory_max_bytes: c.body["HostConfig"]["Memory"]
+                    .as_u64()
+                    .filter(|bytes| *bytes > 0),
             }))
         }
         async fn create(&mut self, name: &str, body: &Value) -> io::Result<()> {
@@ -631,6 +714,13 @@ pub mod mock {
                 .ok_or_else(|| io::Error::other("no such container"))?;
             container.archives.push((path.to_string(), tar));
             Ok(())
+        }
+        async fn stats(&mut self, name: &str) -> io::Result<Option<RawStats>> {
+            let state = self.state();
+            if state.fail_stats.iter().any(|failing| failing == name) {
+                return Err(io::Error::other("stats failed"));
+            }
+            Ok(state.stats.get(name).cloned())
         }
         async fn logs(
             &mut self,
