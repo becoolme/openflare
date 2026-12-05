@@ -151,6 +151,11 @@ pub struct Assembler {
     /// `<dir>/<seg(tenant)>.sock`; rendering uses the same derivation, so
     /// workerd never learns the host Docker socket path.
     container_agent_dir: Option<PathBuf>,
+    /// Standalone containers: runner socket root
+    /// (`<dir>/<tenantId>/<containerId>/<portName>.sock`) that
+    /// `containerService` bindings render to. Absent ⇒ such workers are
+    /// excluded at render (fail closed).
+    container_runtime_dir: Option<PathBuf>,
     /// Per-worker quotas capability (`render.quotas`): when false, a
     /// worker declaring an enforceable limit fails the assemble
     /// (`CONFIG_QUOTA_UNSUPPORTED`) — the old generation keeps serving,
@@ -249,6 +254,7 @@ impl Assembler {
             ae_root: None,
             binding_backend_dir: None,
             container_agent_dir: None,
+            container_runtime_dir: None,
             quotas: true,
         }
     }
@@ -296,6 +302,13 @@ impl Assembler {
     /// containers without a complete runtime triple fails closed at render.
     pub fn with_container_agent_dir(mut self, dir: PathBuf) -> Self {
         self.container_agent_dir = Some(dir);
+        self
+    }
+
+    /// Standalone containers: the runner's per-port socket root, shared
+    /// with ingress (`render.container_runtime_dir`).
+    pub fn with_container_runtime_dir(mut self, dir: PathBuf) -> Self {
+        self.container_runtime_dir = Some(dir);
         self
     }
 
@@ -479,6 +492,10 @@ impl Assembler {
                     params.container_egress_interceptor_image.clone(),
                     params.container_agent_socket.clone(),
                     params.container_session_id.clone(),
+                    self.container_runtime_dir
+                        .as_ref()
+                        .map(|p| p.to_string_lossy().into_owned())
+                        .unwrap_or_default(),
                 ] {
                     material.extend_from_slice(&(piece.len() as u64).to_be_bytes());
                     material.extend_from_slice(piece.as_bytes());
@@ -978,6 +995,17 @@ impl Assembler {
                 })?
                 .to_string();
             params.container_session_id = vrt_config::session_id_for_tenant(&tenant.tenant_id);
+        }
+        if let Some(dir) = &self.container_runtime_dir {
+            params.container_runtime_dir = dir
+                .to_str()
+                .ok_or_else(|| {
+                    AssembleError::Io(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "container_runtime_dir utf8",
+                    ))
+                })?
+                .to_string();
         }
 
         // PT1: the watchdog heartbeat socket lives in the SAME private

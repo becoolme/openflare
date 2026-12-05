@@ -158,8 +158,12 @@ pub fn filter_to_assignment(desired: &ComputeDesired, a: &PodAssignment) -> Comp
                 .cloned()
                 .collect();
             (!workers.is_empty()).then(|| TenantDesired {
-                networks: Vec::new(),
-                standalone_containers: Vec::new(),
+                // Tenant-scoped like `flagship_apps` (mirrors the
+                // controller's `filter_desired`): `containerService`
+                // bindings resolve against the tenant's networks and
+                // standalone containers, so both ride along unfiltered.
+                networks: t.networks.clone(),
+                standalone_containers: t.standalone_containers.clone(),
                 tenant_id: t.tenant_id.clone(),
                 workers,
                 flagship_apps: t.flagship_apps.clone(),
@@ -257,6 +261,34 @@ mod tests {
                 })
                 .collect(),
         }
+    }
+
+    /// `containerService` bindings resolve against the tenant's networks
+    /// and standalone containers, so the pod's narrowed snapshot keeps
+    /// both (mirrors the controller's `filter_desired`).
+    #[test]
+    fn tenant_networks_and_containers_ride_along() {
+        let mut d = desired();
+        d.tenants[0].networks = vec![serde_json::from_value(
+            serde_json::json!({"networkId": "env_a", "egress": "internet"}),
+        )
+        .expect("network")];
+        d.tenants[0].standalone_containers = vec![serde_json::from_value(serde_json::json!({
+            "containerId": "ctr_1", "name": "ctr-1", "networkId": "env_a",
+            "deploymentId": "dep_1",
+            "image": format!("ghcr.io/a/b@sha256:{}", "a".repeat(64)),
+            "ports": [{"name": "http", "containerPort": 8080, "protocol": "http"}],
+            "routes": [],
+            "instance": {"vcpuMicros": 1000000, "memoryMib": 512, "diskMb": 1000},
+            "replicas": 1, "restartPolicy": "always"
+        }))
+        .expect("container")];
+        let filtered = filter_to_assignment(&d, &assignment(&[("t1", "w1")]));
+        assert_eq!(filtered.tenants[0].networks, d.tenants[0].networks);
+        assert_eq!(
+            filtered.tenants[0].standalone_containers,
+            d.tenants[0].standalone_containers
+        );
     }
 
     /// PREVIEW: a preview instance follows its producer's assignment and

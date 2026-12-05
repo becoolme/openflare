@@ -1,7 +1,9 @@
-//! `Host -> (tenantId, workerId)` route table, built exclusively from a
-//! verified `compute.desired` snapshot (`worker.routes[].hostname` is
-//! globally unique per the snapshot validator). Exact-match only — no
-//! fuzzy matching, no wildcard, no cross-tenant fallback.
+//! `Host -> RouteTarget` route table, built exclusively from a verified
+//! `compute.desired` snapshot. A hostname resolves either to a worker
+//! (`worker.routes[].hostname`) or to a standalone container port
+//! (`standaloneContainers[].routes[]`); hostnames are globally unique
+//! across both per the snapshot validator. Exact-match only — no fuzzy
+//! matching, no wildcard, no cross-tenant fallback.
 
 use snapshot_protocol::compute_desired::ComputeDesired;
 use std::collections::HashMap;
@@ -9,7 +11,47 @@ use std::sync::Arc;
 
 /// Where a hostname routes.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct RouteTarget {
+pub enum RouteTarget {
+    /// A worker served by the tenant's workerd process.
+    Worker(WorkerRoute),
+    /// A standalone container port, reached through the runner's
+    /// per-port unix socket
+    /// (`<runtime_dir>/<tenantId>/<containerId>/<portName>.sock`).
+    Container(ContainerRoute),
+}
+
+impl RouteTarget {
+    /// Owning tenant, whatever the target kind.
+    pub fn tenant_id(&self) -> &str {
+        match self {
+            Self::Worker(w) => &w.tenant_id,
+            Self::Container(c) => &c.tenant_id,
+        }
+    }
+
+    /// The worker route, when this is one.
+    pub fn as_worker(&self) -> Option<&WorkerRoute> {
+        match self {
+            Self::Worker(w) => Some(w),
+            Self::Container(_) => None,
+        }
+    }
+}
+
+/// A standalone container port target.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ContainerRoute {
+    /// Tenant owning the container.
+    pub tenant_id: String,
+    /// Container id (`[A-Za-z0-9_.:-]`, validated by the snapshot).
+    pub container_id: String,
+    /// Declared port name the route targets.
+    pub port_name: String,
+}
+
+/// A worker target.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WorkerRoute {
     /// Tenant owning the worker.
     pub tenant_id: String,
     /// Worker serving this hostname.
@@ -139,10 +181,29 @@ impl RouteTable {
         desired: &ComputeDesired,
         preview_domain: Option<&str>,
     ) -> Self {
+        Self::from_snapshot(desired, desired, preview_domain)
+    }
+
+    /// Build for a pod that serves `served` (the verified snapshot
+    /// narrowed to its assignment) out of the full `verified` snapshot.
+    ///
+    /// Worker routes come from `served` only: an unassigned worker is not
+    /// running here. Standalone-container routes come from `verified`:
+    /// containers are not partitioned across pods (the runner owns them
+    /// and every pod reaches its per-port sockets), and a container-only
+    /// tenant has no worker to pull it into any pod's assignment — so
+    /// every pod serves every container hostname. `verified` is already
+    /// signed authority; reading it never widens what the snapshot says.
+    pub fn from_snapshot(
+        served: &ComputeDesired,
+        verified: &ComputeDesired,
+        preview_domain: Option<&str>,
+    ) -> Self {
+        let desired = served;
         let mut map = HashMap::new();
         // Single-worker desired docs get a catch-all candidate; the
         // ingress decides (via devCatchAll) whether to honor it.
-        let mut only_target: Option<RouteTarget> = None;
+        let mut only_target: Option<WorkerRoute> = None;
         let mut worker_count = 0usize;
         for tenant in &desired.tenants {
             for worker in &tenant.workers {
@@ -154,7 +215,29 @@ impl RouteTable {
                     // a duplicate still fails closed (first wins, never
                     // overwrites — the snapshot itself is trusted).
                     map.entry(route.hostname.to_ascii_lowercase())
-                        .or_insert_with(|| target.clone());
+                        .or_insert_with(|| RouteTarget::Worker(target.clone()));
+                }
+            }
+        }
+        // Standalone containers: one entry per declared route, inserted
+        // only after EVERY tenant's worker routes so a container can never
+        // shadow a worker hostname (or another container's) even if a
+        // duplicate slipped past validation — first wins, never overwrites.
+        // NOTE: a container hostname that collides with a worker assigned
+        // to ANOTHER pod is not shadowed here either: validation already
+        // rejects cross-kind duplicates, and the cell-router owns pod
+        // selection for worker hostnames.
+        for tenant in &verified.tenants {
+            for ctr in &tenant.standalone_containers {
+                for route in &ctr.routes {
+                    map.entry(route.hostname.to_ascii_lowercase())
+                        .or_insert_with(|| {
+                            RouteTarget::Container(ContainerRoute {
+                                tenant_id: tenant.tenant_id.clone(),
+                                container_id: ctr.container_id.clone(),
+                                port_name: route.port_name.clone(),
+                            })
+                        });
                 }
             }
         }
@@ -193,13 +276,16 @@ impl RouteTable {
                         version_id,
                         worker_id: owner_id,
                     });
-                    map.insert(host, target);
+                    map.insert(host, RouteTarget::Worker(target));
                 }
             }
         }
         Self {
             map: Arc::new(map),
-            catch_all: (worker_count == 1).then_some(only_target).flatten(),
+            catch_all: (worker_count == 1)
+                .then_some(only_target)
+                .flatten()
+                .map(RouteTarget::Worker),
         }
     }
 
@@ -207,7 +293,7 @@ impl RouteTable {
     fn target_for(
         tenant: &snapshot_protocol::compute_desired::TenantDesired,
         worker: &snapshot_protocol::compute_desired::WorkerDesired,
-    ) -> RouteTarget {
+    ) -> WorkerRoute {
         let assets_first = worker.bindings.iter().any(|b| match b {
             snapshot_protocol::compute_desired::BindingDesired::Assets(a) => {
                 a.assets_first_enabled()
@@ -220,7 +306,7 @@ impl RouteTable {
                 snapshot_protocol::compute_desired::BindingDesired::Images(_)
             )
         });
-        RouteTarget {
+        WorkerRoute {
             tenant_id: tenant.tenant_id.clone(),
             worker_id: worker.worker_id.clone(),
             assets_first,
@@ -234,6 +320,13 @@ impl RouteTable {
     /// Exact-match lookup on a normalized host.
     pub fn lookup(&self, normalized_host: &str) -> Option<&RouteTarget> {
         self.map.get(normalized_host)
+    }
+
+    /// Worker-only lookup (tests / diagnostics).
+    #[cfg(test)]
+    pub fn lookup_worker(&self, normalized_host: &str) -> Option<&WorkerRoute> {
+        self.lookup(normalized_host)
+            .and_then(RouteTarget::as_worker)
     }
 
     /// Dev-mode fallback: the single worker this desired doc contains,
@@ -413,14 +506,21 @@ mod tests {
         let desired = preview_desired();
         let table = RouteTable::from_desired(&desired);
         // Production routing is unchanged.
-        assert_eq!(table.lookup("api.example.com").unwrap().worker_id, "w1");
-        assert!(table.lookup("api.example.com").unwrap().preview.is_none());
+        assert_eq!(
+            table.lookup_worker("api.example.com").unwrap().worker_id,
+            "w1"
+        );
+        assert!(table
+            .lookup_worker("api.example.com")
+            .unwrap()
+            .preview
+            .is_none());
         // No preview domain → the preview hostname is unknown (404).
         assert!(table
-            .lookup("vrt_preview--edge-api.preview.example.com")
+            .lookup_worker("vrt_preview--edge-api.preview.example.com")
             .is_none());
         assert!(table
-            .lookup("vrt_active--edge-api.preview.example.com")
+            .lookup_worker("vrt_active--edge-api.preview.example.com")
             .is_none());
     }
 
@@ -432,7 +532,7 @@ mod tests {
         // Preview instance: routed to ITS OWN instance, labelled with the
         // version, while production still points at the active version.
         let pv = table
-            .lookup("vrt_preview--edge-api.preview.example.com")
+            .lookup_worker("vrt_preview--edge-api.preview.example.com")
             .expect("preview route");
         assert_eq!(pv.worker_id, "w1.pv01234567");
         assert_eq!(
@@ -444,13 +544,13 @@ mod tests {
             Some("w1"),
             "the token audience is the production worker id"
         );
-        let prod = table.lookup("api.example.com").expect("prod route");
+        let prod = table.lookup_worker("api.example.com").expect("prod route");
         assert_eq!(prod.worker_id, "w1");
         assert!(prod.preview.is_none());
         // The ACTIVE version is reachable through its preview hostname and
         // is served by the production instance.
         let active = table
-            .lookup("vrt_active--edge-api.preview.example.com")
+            .lookup_worker("vrt_active--edge-api.preview.example.com")
             .expect("active preview route");
         assert_eq!(active.worker_id, "w1");
         assert_eq!(
@@ -459,20 +559,20 @@ mod tests {
         );
         // A version that is neither preview nor active has no route.
         assert!(table
-            .lookup("vrt_archived--edge-api.preview.example.com")
+            .lookup_worker("vrt_archived--edge-api.preview.example.com")
             .is_none());
         // Preview hosts are case-insensitive and never the production host.
         assert!(table
-            .lookup("vrt_preview--edge-api.preview.example.com")
+            .lookup_worker("vrt_preview--edge-api.preview.example.com")
             .is_some());
         assert_ne!(
             pv.worker_id,
-            table.lookup("api.example.com").unwrap().worker_id
+            table.lookup_worker("api.example.com").unwrap().worker_id
         );
         // Other workers keep their own preview plumbing.
         assert_eq!(
             table
-                .lookup("vrt_active2--assets.preview.example.com")
+                .lookup_worker("vrt_active2--assets.preview.example.com")
                 .unwrap()
                 .images,
             true
@@ -557,7 +657,7 @@ mod tests {
             RouteTable::from_desired_with_preview_domain(&desired, Some("preview.example.com"));
         // The production route wins and is NOT relabelled as a preview.
         let prod = table
-            .lookup("vrt_preview--edge-api.preview.example.com")
+            .lookup_worker("vrt_preview--edge-api.preview.example.com")
             .unwrap();
         assert_eq!(prod.worker_id, "w1");
         assert!(prod.preview.is_none());
@@ -612,9 +712,124 @@ mod tests {
             deletions: vec![],
         };
         let table = RouteTable::from_desired(&desired);
-        assert_eq!(table.lookup("app.example.com").unwrap().tenant_id, "t1");
-        assert!(table.lookup("x.app.example.com").is_none());
-        assert!(table.lookup("app.example.com.evil.com").is_none());
-        assert!(table.lookup("").is_none());
+        assert_eq!(
+            table.lookup_worker("app.example.com").unwrap().tenant_id,
+            "t1"
+        );
+        assert!(table.lookup_worker("x.app.example.com").is_none());
+        assert!(table.lookup_worker("app.example.com.evil.com").is_none());
+        assert!(table.lookup_worker("").is_none());
+    }
+
+    fn standalone_desired() -> ComputeDesired {
+        let worker = |id: &str, host: &str| {
+            serde_json::json!({
+                "workerId": id, "name": id,
+                "activeVersion": {"versionId": "v1", "artifactDigest": "a".repeat(64),
+                    "compatibilityDate": "2026-11-01", "compatibilityFlags": []},
+                "bindings": [], "routes": [{"hostname": host}], "crons": [],
+                "quotas": {"cpuMs": 10, "memoryMb": 64, "subrequests": 0, "outboundConnections": 0}
+            })
+        };
+        let container = |id: &str, hosts: &[(&str, &str)]| {
+            serde_json::json!({
+                "containerId": id, "name": id.replace('_', "-"), "networkId": "env_a",
+                "deploymentId": "dep_1",
+                "image": format!("ghcr.io/a/b@sha256:{}", "a".repeat(64)),
+                "ports": [
+                    {"name": "http", "containerPort": 8080, "protocol": "http"},
+                    {"name": "admin", "containerPort": 9090, "protocol": "http"}
+                ],
+                "routes": hosts.iter().map(|(h, p)| serde_json::json!({"hostname": h, "portName": p}))
+                    .collect::<Vec<_>>(),
+                "instance": {"vcpuMicros": 1000000, "memoryMib": 512, "diskMb": 1000},
+                "replicas": 1, "restartPolicy": "always"
+            })
+        };
+        serde_json::from_value(serde_json::json!({
+            "schemaVersion": 1, "cellId": "cell", "revision": 1,
+            "tenants": [
+                {
+                    "tenantId": "t1",
+                    "workers": [worker("w1", "web.example.com")],
+                    "networks": [{"networkId": "env_a", "egress": "internet"}],
+                    "standaloneContainers": [container("ctr_1", &[
+                        ("API.example.com", "http"),
+                        ("admin.example.com", "admin"),
+                        // duplicate of a LATER tenant's worker host: must lose
+                        ("other.example.com", "http"),
+                    ])]
+                },
+                {
+                    "tenantId": "t2",
+                    "workers": [worker("w2", "other.example.com")]
+                }
+            ]
+        }))
+        .expect("typed decode")
+    }
+
+    /// Assignment mode: a pod serves only its assigned workers, but every
+    /// container hostname — including a container-only tenant's, which no
+    /// assignment ever names.
+    #[test]
+    fn container_routes_come_from_the_full_verified_snapshot() {
+        let verified = standalone_desired();
+        let mut served = verified.clone();
+        served.tenants.retain(|t| t.tenant_id == "t2");
+        served.tenants[0].standalone_containers.clear();
+        let table = RouteTable::from_snapshot(&served, &verified, None);
+        assert!(
+            matches!(table.lookup("api.example.com"), Some(RouteTarget::Container(c)) if c.tenant_id == "t1"),
+            "t1 has no worker on this pod; its container still routes"
+        );
+        assert!(table.lookup("web.example.com").is_none(), "unassigned worker");
+        assert!(matches!(table.lookup("other.example.com"), Some(RouteTarget::Worker(_))));
+    }
+
+    #[test]
+    fn container_routes_resolve_to_runner_targets() {
+        let table = RouteTable::from_desired(&standalone_desired());
+        match table.lookup("api.example.com") {
+            Some(RouteTarget::Container(c)) => {
+                assert_eq!(c.tenant_id, "t1");
+                assert_eq!(c.container_id, "ctr_1");
+                assert_eq!(c.port_name, "http");
+            }
+            other => panic!("expected container target, got {other:?}"),
+        }
+        match table.lookup("admin.example.com") {
+            Some(RouteTarget::Container(c)) => assert_eq!(c.port_name, "admin"),
+            other => panic!("expected container target, got {other:?}"),
+        }
+        assert_eq!(table.lookup("api.example.com").unwrap().tenant_id(), "t1");
+        assert!(table.lookup_worker("api.example.com").is_none());
+        assert_eq!(
+            table.lookup_worker("web.example.com").unwrap().worker_id,
+            "w1"
+        );
+    }
+
+    #[test]
+    fn container_route_never_shadows_a_worker_hostname() {
+        // Even across tenants (validation should already reject this;
+        // the table fails closed on the worker side regardless).
+        let table = RouteTable::from_desired(&standalone_desired());
+        let w = table
+            .lookup_worker("other.example.com")
+            .expect("worker wins");
+        assert_eq!(w.tenant_id, "t2");
+        assert_eq!(w.worker_id, "w2");
+    }
+
+    #[test]
+    fn containers_do_not_count_toward_the_dev_catch_all() {
+        let mut d = standalone_desired();
+        d.tenants.truncate(1);
+        let table = RouteTable::from_desired(&d);
+        match table.catch_all() {
+            Some(RouteTarget::Worker(w)) => assert_eq!(w.worker_id, "w1"),
+            other => panic!("expected the single worker, got {other:?}"),
+        }
     }
 }

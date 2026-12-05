@@ -362,6 +362,15 @@ async fn run_async(
     if let Some(dir) = &config.render.container_agent_dir {
         assembler = assembler.with_container_agent_dir(dir.clone());
     }
+    // Standalone containers: `containerService` bindings and ingress
+    // container routes dial the same runner socket root.
+    assembler = assembler.with_container_runtime_dir(
+        config
+            .render
+            .container_runtime_dir
+            .clone()
+            .unwrap_or_else(|| PathBuf::from(vrt_host::ingress::DEFAULT_CONTAINER_RUNTIME_DIR)),
+    );
     // T13/M2: `[isolation]` — per-tenant uid/gid; requires euid 0 at
     // launch (the launcher fails closed otherwise — see launch.rs).
     if let Some(iso) = config.isolation {
@@ -640,6 +649,13 @@ async fn run_async(
         config.ingress.websocket.hibernation_replay_bytes(),
     );
     ingress_state.set_preview_auth(preview_routing.as_ref().map(|r| r.key.clone()));
+    ingress_state.set_container_runtime_dir(
+        config
+            .render
+            .container_runtime_dir
+            .clone()
+            .unwrap_or_else(|| PathBuf::from(ingress::DEFAULT_CONTAINER_RUNTIME_DIR)),
+    );
     if let Some(hub) = &log_hub {
         ingress_state.set_log_hub(hub.clone());
     }
@@ -1029,8 +1045,12 @@ fn converge_once(
                     "converged"
                 );
             }
-            ingress_state.set_routes(RouteTable::from_desired_with_preview_domain(
+            // Worker routes follow this pod's assignment; container routes
+            // come from the full verified snapshot (container-only tenants
+            // are never in an assignment) — see `RouteTable::from_snapshot`.
+            ingress_state.set_routes(RouteTable::from_snapshot(
                 &effective,
+                &desired,
                 ctx.preview_domain.as_deref(),
             ));
         }

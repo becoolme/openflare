@@ -332,6 +332,7 @@ fn assemble_test_params(sys_digest: String) -> vrt_config::RuntimeParams {
         container_agent_socket: String::new(),
         container_egress_interceptor_image: String::new(),
         container_session_id: String::new(),
+        container_runtime_dir: String::new(),
         log_tail: vrt_config::LogTailParams::default(),
     }
 }
@@ -751,6 +752,7 @@ fn assets_first_tenant_assembles_with_real_manifest() {
         container_agent_socket: String::new(),
         container_egress_interceptor_image: String::new(),
         container_session_id: String::new(),
+        container_runtime_dir: String::new(),
         log_tail: vrt_config::LogTailParams::default(),
     };
     // Assets binding requires a materialized manifest in the shared
@@ -904,6 +906,7 @@ fn experimental_params(sys_digest: &str) -> vrt_config::RuntimeParams {
         container_agent_socket: String::new(),
         container_egress_interceptor_image: String::new(),
         container_session_id: String::new(),
+        container_runtime_dir: String::new(),
         log_tail: vrt_config::LogTailParams::default(),
     }
 }
@@ -1212,6 +1215,7 @@ fn binding_backend_dir_derives_per_tenant_socket() {
         container_agent_socket: String::new(),
         container_egress_interceptor_image: String::new(),
         container_session_id: String::new(),
+        container_runtime_dir: String::new(),
         log_tail: vrt_config::LogTailParams::default(),
     };
 
@@ -1361,6 +1365,7 @@ fn binding_backend_dir_rekeys_fingerprint() {
                     container_agent_socket: String::new(),
                     container_egress_interceptor_image: String::new(),
                     container_session_id: String::new(),
+                    container_runtime_dir: String::new(),
                     log_tail: vrt_config::LogTailParams::default(),
                 },
             },

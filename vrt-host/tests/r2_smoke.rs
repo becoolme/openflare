@@ -376,6 +376,7 @@ fn render_cfg(dir: &Path, port: u16, bundle: &VersionBundle) -> (PathBuf, Vec<St
         container_agent_socket: String::new(),
         container_egress_interceptor_image: String::new(),
         container_session_id: String::new(),
+        container_runtime_dir: String::new(),
         log_tail: vrt_config::LogTailParams::default(),
     };
     let out = render_tenant_config(&TenantRenderInput {
