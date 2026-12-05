@@ -149,6 +149,14 @@ impl Inputs {
         self
     }
 
+    /// Every secret value of `tenant` (log redaction).
+    pub fn tenant_secret_values(&self, tenant: &str) -> Vec<String> {
+        self.secrets
+            .get(tenant)
+            .map(|map| map.values().cloned().collect())
+            .unwrap_or_default()
+    }
+
     pub fn secret(&self, tenant: &str, secret_ref: &str) -> Option<&str> {
         self.secrets
             .get(tenant)

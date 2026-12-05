@@ -853,6 +853,41 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 tracing::error!(%e, "standalone container status shipper init failed");
             }
         }
+        // Container stdout/stderr: the runner spools it under `<dir>/logs`,
+        // this ships it through the Worker log pipeline.
+        let token = std::fs::read_to_string(&config.token_file)
+            .expect("token_file unreadable")
+            .trim()
+            .to_string();
+        match cell_controller::logs::HttpLogSink::new(
+            &config.control_plane_url,
+            &config.cell_id,
+            token,
+            timeout,
+        ) {
+            Ok(sink) => {
+                let dir = standalone.dir.clone();
+                tokio::spawn(async move {
+                    let mut shipper =
+                        cell_controller::container_logs::ContainerLogShipper::new(&dir, sink);
+                    let mut tick = tokio::time::interval(std::time::Duration::from_secs(3));
+                    loop {
+                        tick.tick().await;
+                        let r = shipper.tick(std::time::Instant::now()).await;
+                        if r.shipped > 0 {
+                            tracing::debug!(
+                                shipped = r.shipped,
+                                "standalone container logs pushed"
+                            );
+                        }
+                    }
+                });
+                tracing::info!("standalone container log shipper enabled");
+            }
+            Err(e) => {
+                tracing::error!(%e, "standalone container log shipper init failed");
+            }
+        }
     }
     // Periodic cell report: pod metrics + D1/queue stats + Workflow/DO
     // instance listings. Enabled by default when there is anything to

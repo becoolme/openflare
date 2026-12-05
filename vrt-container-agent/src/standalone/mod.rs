@@ -20,6 +20,7 @@ pub mod docker;
 pub mod health;
 pub mod inputs;
 pub mod ipam;
+pub mod logs;
 pub mod model;
 pub mod naming;
 pub mod proxy;
@@ -112,7 +113,31 @@ pub async fn run(
 ) -> Result<(), String> {
     config.validate()?;
     let control = crate::DockerControl::new(config.docker_socket.clone(), Duration::from_secs(5));
-    let docker = docker::RealDocker::new(control, config.pull_timeout);
+    let docker = docker::RealDocker::new(control.clone(), config.pull_timeout);
+    // Log collection runs beside reconcile so a slow logs read never delays
+    // convergence (and vice versa).
+    let mut collector = logs::Collector::new(
+        docker::RealDocker::new(control, config.pull_timeout),
+        &config.standalone_dir,
+        &config.render_inputs_dir,
+    );
+    let log_interval = config.reconcile_interval;
+    let log_task = tokio::spawn(async move {
+        loop {
+            collector.tick(Instant::now()).await;
+            tokio::time::sleep(log_interval).await;
+        }
+    });
+    let result = serve_with_firewall(config, docker, shutdown).await;
+    log_task.abort();
+    result
+}
+
+async fn serve_with_firewall(
+    config: RunnerConfig,
+    docker: docker::RealDocker,
+    shutdown: impl std::future::Future<Output = ()>,
+) -> Result<(), String> {
     if config.manage_firewall {
         serve(config, docker, StandaloneFirewall::default(), shutdown).await
     } else {
