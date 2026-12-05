@@ -1,0 +1,385 @@
+//! Standalone container usage → `containers` in the cell report.
+//!
+//! The container agent writes cumulative counters to `<standalone dir>/usage.json`
+//! (`vrt-container-agent` `standalone::usage`). This reader turns them into
+//! per-window deltas; memory stays a gauge. cell-controller does not depend on the
+//! agent crate, so [`UsageFile`] mirrors its JSON shape and the tests lock
+//! both sides to the same fixture text.
+
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+
+/// File name the agent writes inside the standalone dir.
+pub const USAGE_FILE: &str = "usage.json";
+/// 3 × the agent sampling interval; older files are not reported.
+pub const STALE_AFTER_MS: i64 = 90_000;
+/// Control-plane cap on `containers` per report.
+pub const MAX_CONTAINERS: usize = 2000;
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct ContainerUsageReport {
+    pub container_id: String,
+    pub team_id: String,
+    pub instance: String,
+    pub sampled_at_ms: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cpu_seconds: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub memory_bytes: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub memory_max_bytes: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub net_rx_bytes: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub net_tx_bytes: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub blk_read_bytes: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub blk_write_bytes: Option<u64>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct UsageFile {
+    sampled_at_ms: i64,
+    instances: Vec<UsageInstance>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct UsageInstance {
+    tenant_id: String,
+    container_id: String,
+    instance: String,
+    docker_id: String,
+    cpu_usage_ns: u64,
+    memory_bytes: u64,
+    #[serde(default)]
+    memory_max_bytes: Option<u64>,
+    net_rx_bytes: u64,
+    net_tx_bytes: u64,
+    blk_read_bytes: u64,
+    blk_write_bytes: u64,
+}
+
+#[derive(Clone, Copy)]
+struct Counters {
+    cpu_ns: u64,
+    net_rx: u64,
+    net_tx: u64,
+    blk_read: u64,
+    blk_write: u64,
+}
+
+impl Counters {
+    fn of(i: &UsageInstance) -> Self {
+        Self {
+            cpu_ns: i.cpu_usage_ns,
+            net_rx: i.net_rx_bytes,
+            net_tx: i.net_tx_bytes,
+            blk_read: i.blk_read_bytes,
+            blk_write: i.blk_write_bytes,
+        }
+    }
+
+    /// True when any counter went backwards (container restarted in place).
+    fn regressed_from(&self, base: &Counters) -> bool {
+        self.cpu_ns < base.cpu_ns
+            || self.net_rx < base.net_rx
+            || self.net_tx < base.net_tx
+            || self.blk_read < base.blk_read
+            || self.blk_write < base.blk_write
+    }
+}
+
+pub struct ContainerUsageReader {
+    dir: PathBuf,
+    last_sampled_at_ms: Option<i64>,
+    /// instance (Docker container name) → (docker id, last counters).
+    baselines: BTreeMap<String, (String, Counters)>,
+}
+
+impl ContainerUsageReader {
+    pub fn new(dir: PathBuf) -> Self {
+        Self {
+            dir,
+            last_sampled_at_ms: None,
+            baselines: BTreeMap::new(),
+        }
+    }
+
+    pub fn read(&mut self, now_ms: i64) -> Vec<ContainerUsageReport> {
+        let Ok(bytes) = std::fs::read(self.dir.join(USAGE_FILE)) else {
+            return Vec::new();
+        };
+        let Ok(file) = serde_json::from_slice::<UsageFile>(&bytes) else {
+            return Vec::new();
+        };
+        if self
+            .last_sampled_at_ms
+            .is_some_and(|last| file.sampled_at_ms <= last)
+        {
+            return Vec::new();
+        }
+        if now_ms - file.sampled_at_ms > STALE_AFTER_MS {
+            return Vec::new();
+        }
+        self.last_sampled_at_ms = Some(file.sampled_at_ms);
+
+        let mut next = BTreeMap::new();
+        let mut out = Vec::with_capacity(file.instances.len().min(MAX_CONTAINERS));
+        for inst in &file.instances {
+            let cur = Counters::of(inst);
+            let mut r = ContainerUsageReport {
+                container_id: inst.container_id.clone(),
+                team_id: inst.tenant_id.clone(),
+                instance: inst.instance.clone(),
+                sampled_at_ms: file.sampled_at_ms,
+                cpu_seconds: None,
+                memory_bytes: Some(inst.memory_bytes),
+                memory_max_bytes: inst.memory_max_bytes,
+                net_rx_bytes: None,
+                net_tx_bytes: None,
+                blk_read_bytes: None,
+                blk_write_bytes: None,
+            };
+            if let Some((docker_id, base)) = self.baselines.get(&inst.instance) {
+                if *docker_id == inst.docker_id && !cur.regressed_from(base) {
+                    r.cpu_seconds = Some((cur.cpu_ns - base.cpu_ns) as f64 / 1e9);
+                    r.net_rx_bytes = Some(cur.net_rx - base.net_rx);
+                    r.net_tx_bytes = Some(cur.net_tx - base.net_tx);
+                    r.blk_read_bytes = Some(cur.blk_read - base.blk_read);
+                    r.blk_write_bytes = Some(cur.blk_write - base.blk_write);
+                }
+            }
+            next.insert(inst.instance.clone(), (inst.docker_id.clone(), cur));
+            out.push(r);
+        }
+        self.baselines = next;
+        if out.len() > MAX_CONTAINERS {
+            tracing::warn!(
+                total = out.len(),
+                cap = MAX_CONTAINERS,
+                "container usage truncated"
+            );
+            out.truncate(MAX_CONTAINERS);
+        }
+        out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Verbatim from vrt-container-agent `usage_json_shape_is_stable`.
+    const FIXTURE: &str = r#"{
+  "sampledAtMs": 1700000000000,
+  "instances": [
+    {
+      "tenantId": "t1",
+      "containerId": "c1",
+      "instance": "ofc-a",
+      "dockerId": "abc123",
+      "cpuUsageNs": 123456789,
+      "memoryBytes": 4096,
+      "memoryMaxBytes": 536870912,
+      "netRxBytes": 110,
+      "netTxBytes": 55,
+      "blkReadBytes": 15,
+      "blkWriteBytes": 27
+    },
+    {
+      "tenantId": "t1",
+      "containerId": "c2",
+      "instance": "ofc-b",
+      "dockerId": "def456",
+      "cpuUsageNs": 0,
+      "memoryBytes": 0,
+      "netRxBytes": 0,
+      "netTxBytes": 0,
+      "blkReadBytes": 0,
+      "blkWriteBytes": 0
+    }
+  ]
+}"#;
+
+    fn file(at: i64, docker_id: &str, cpu: u64, net_rx: u64) -> String {
+        format!(
+            r#"{{"sampledAtMs":{at},"instances":[{{"tenantId":"t","containerId":"c","instance":"ofc-a","dockerId":"{docker_id}","cpuUsageNs":{cpu},"memoryBytes":100,"netRxBytes":{net_rx},"netTxBytes":20,"blkReadBytes":5,"blkWriteBytes":7}}]}}"#
+        )
+    }
+
+    fn setup() -> (tempfile::TempDir, ContainerUsageReader) {
+        let dir = tempfile::tempdir().unwrap();
+        let reader = ContainerUsageReader::new(dir.path().to_path_buf());
+        (dir, reader)
+    }
+
+    fn put(dir: &tempfile::TempDir, text: &str) {
+        std::fs::write(dir.path().join(USAGE_FILE), text).unwrap();
+    }
+
+    #[test]
+    fn first_read_emits_gauges_only() {
+        let (dir, mut reader) = setup();
+        put(&dir, FIXTURE);
+        let out = reader.read(1_700_000_001_000);
+        assert_eq!(out.len(), 2);
+        let a = &out[0];
+        assert_eq!(a.team_id, "t1");
+        assert_eq!(a.container_id, "c1");
+        assert_eq!(a.instance, "ofc-a");
+        assert_eq!(a.sampled_at_ms, 1_700_000_000_000);
+        assert_eq!(a.memory_bytes, Some(4096));
+        assert_eq!(a.memory_max_bytes, Some(536_870_912));
+        assert!(a.cpu_seconds.is_none() && a.net_rx_bytes.is_none());
+        assert!(
+            a.net_tx_bytes.is_none() && a.blk_read_bytes.is_none() && a.blk_write_bytes.is_none()
+        );
+        assert_eq!(out[1].memory_max_bytes, None);
+    }
+
+    #[test]
+    fn second_read_emits_deltas() {
+        let (dir, mut reader) = setup();
+        put(&dir, &file(1000, "d1", 1_000_000_000, 100));
+        reader.read(1000);
+        put(&dir, &file(2000, "d1", 3_000_000_000, 160));
+        let out = reader.read(2000);
+        assert_eq!(out[0].cpu_seconds, Some(2.0));
+        assert_eq!(out[0].net_rx_bytes, Some(60));
+        assert_eq!(out[0].net_tx_bytes, Some(0));
+        assert_eq!(out[0].blk_read_bytes, Some(0));
+        assert_eq!(out[0].blk_write_bytes, Some(0));
+        assert_eq!(out[0].memory_bytes, Some(100));
+    }
+
+    #[test]
+    fn restart_resets_baseline() {
+        let (dir, mut reader) = setup();
+        put(&dir, &file(1000, "d1", 5_000_000_000, 100));
+        reader.read(1000);
+        put(&dir, &file(2000, "d2", 1_000_000_000, 10));
+        let out = reader.read(2000);
+        assert!(out[0].cpu_seconds.is_none() && out[0].net_rx_bytes.is_none());
+        assert_eq!(out[0].memory_bytes, Some(100));
+        put(&dir, &file(3000, "d2", 2_500_000_000, 30));
+        let out = reader.read(3000);
+        assert_eq!(out[0].cpu_seconds, Some(1.5));
+        assert_eq!(out[0].net_rx_bytes, Some(20));
+    }
+
+    #[test]
+    fn counter_regression_resets_baseline() {
+        let (dir, mut reader) = setup();
+        put(&dir, &file(1000, "d1", 5_000_000_000, 100));
+        reader.read(1000);
+        put(&dir, &file(2000, "d1", 1_000_000_000, 100));
+        let out = reader.read(2000);
+        assert!(out[0].cpu_seconds.is_none());
+        put(&dir, &file(3000, "d1", 2_000_000_000, 100));
+        assert_eq!(reader.read(3000)[0].cpu_seconds, Some(1.0));
+    }
+
+    #[test]
+    fn stale_usage_file_is_skipped() {
+        let (dir, mut reader) = setup();
+        put(&dir, &file(1000, "d1", 1, 1));
+        assert_eq!(reader.read(1000).len(), 1);
+        // Same sampledAtMs: nothing new.
+        assert!(reader.read(2000).is_empty());
+        // Too old.
+        put(&dir, &file(2000, "d1", 2, 2));
+        assert!(reader.read(2000 + STALE_AFTER_MS + 1).is_empty());
+        // Boundary is inclusive-fresh.
+        assert_eq!(reader.read(2000 + STALE_AFTER_MS).len(), 1);
+    }
+
+    #[test]
+    fn corrupt_or_missing_file_yields_empty() {
+        let (dir, mut reader) = setup();
+        assert!(reader.read(1000).is_empty());
+        put(&dir, r#"{"sampledAtMs": 1000, "instances": [{"tenan"#);
+        assert!(reader.read(1000).is_empty());
+        put(&dir, &file(1000, "d1", 1, 1));
+        assert_eq!(reader.read(1000).len(), 1);
+    }
+
+    #[test]
+    fn vanished_instances_drop_their_baseline() {
+        let (dir, mut reader) = setup();
+        put(&dir, &file(1000, "d1", 1_000_000_000, 1));
+        reader.read(1000);
+        put(&dir, r#"{"sampledAtMs":2000,"instances":[]}"#);
+        assert!(reader.read(2000).is_empty());
+        put(&dir, &file(3000, "d1", 2_000_000_000, 2));
+        let out = reader.read(3000);
+        assert!(out[0].cpu_seconds.is_none());
+    }
+
+    #[test]
+    fn caps_at_max_containers() {
+        let (dir, mut reader) = setup();
+        let items: Vec<String> = (0..MAX_CONTAINERS + 5)
+            .map(|i| {
+                format!(
+                    r#"{{"tenantId":"t","containerId":"c{i}","instance":"i{i}","dockerId":"d","cpuUsageNs":0,"memoryBytes":1,"netRxBytes":0,"netTxBytes":0,"blkReadBytes":0,"blkWriteBytes":0}}"#
+                )
+            })
+            .collect();
+        put(
+            &dir,
+            &format!(
+                r#"{{"sampledAtMs":1000,"instances":[{}]}}"#,
+                items.join(",")
+            ),
+        );
+        assert_eq!(reader.read(1000).len(), MAX_CONTAINERS);
+    }
+
+    #[test]
+    fn contract_shape() {
+        let (dir, mut reader) = setup();
+        put(&dir, FIXTURE);
+        reader.read(1_700_000_000_000);
+        put(&dir, &FIXTURE.replace("1700000000000", "1700000030000"));
+        let out = reader.read(1_700_000_030_000);
+        let v = serde_json::to_value(&out[0]).unwrap();
+        let mut keys: Vec<&str> = v.as_object().unwrap().keys().map(String::as_str).collect();
+        keys.sort_unstable();
+        let mut want = vec![
+            "containerId",
+            "teamId",
+            "instance",
+            "sampledAtMs",
+            "cpuSeconds",
+            "memoryBytes",
+            "memoryMaxBytes",
+            "netRxBytes",
+            "netTxBytes",
+            "blkReadBytes",
+            "blkWriteBytes",
+        ];
+        want.sort_unstable();
+        assert_eq!(keys, want);
+        // Optional fields are omitted, never null.
+        let v = serde_json::to_value(&ContainerUsageReport {
+            container_id: "c".into(),
+            team_id: "t".into(),
+            instance: "i".into(),
+            sampled_at_ms: 1,
+            cpu_seconds: None,
+            memory_bytes: None,
+            memory_max_bytes: None,
+            net_rx_bytes: None,
+            net_tx_bytes: None,
+            blk_read_bytes: None,
+            blk_write_bytes: None,
+        })
+        .unwrap();
+        assert_eq!(v.as_object().unwrap().len(), 4);
+    }
+}

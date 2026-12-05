@@ -918,10 +918,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         config.host_metrics_mounts.clone(),
                     )
                 });
+                let container_usage = config.standalone.as_ref().map(|s| {
+                    cell_controller::container_usage::ContainerUsageReader::new(s.dir.clone())
+                });
                 tokio::spawn(async move {
                     let mut reporter = cell_controller::report::Reporter::new(io, cell)
                         .with_alarm_index(report_index)
                         .with_takeover(takeover_view);
+                    if let Some(reader) = container_usage {
+                        reporter = reporter.with_container_usage(reader);
+                    }
                     if let Some(sampler) = host_sampler {
                         reporter = reporter.with_host_sampler(sampler);
                     }
