@@ -1,0 +1,371 @@
+//! Standalone containers — log shipping.
+//!
+//! `vrt-container-runner` (which owns the Docker socket) spools each
+//! instance's stdout/stderr into `<standalone.dir>/logs/<instance>.ndjson`
+//! (one previous generation kept as `.ndjson.1`). Every line is a
+//! [`LogRecord`] with worker id `ctr:<containerId>` and a per-instance
+//! contiguous `seq`. This shipper tails those spools and pushes new records
+//! through the same plane endpoint and [`LogSink`] Workers use, with the
+//! instance name as boot id — so the plane's `(cell, worker, boot, seq)`
+//! dedupe makes any re-push (controller restart, retry) idempotent.
+//!
+//! Contract:
+//! - **Observational**: never touches the desired/ack channel.
+//! - **Ordered, no silent holes**: records ship in `seq` order. A hole
+//!   (spool rotated between the two reads of one pass) is re-read once
+//!   before it is accepted as real (rotated away while the controller was
+//!   down).
+//! - **Bounded**: batches of at most [`MAX_BATCH_RECORDS`] records and
+//!   [`MAX_BATCH_BYTES`] of message text; spool files over
+//!   [`MAX_SPOOL_BYTES`] are skipped; an unchanged spool is not re-read.
+//! - **Fail soft**: a failed push backs off exponentially (cap
+//!   [`BACKOFF_MAX`]) and retries from the last acknowledged `seq`.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::io::Read as _;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+use crate::logs::{DropCounters, LogRecord, LogSink, PushBatch};
+
+pub const LOGS_DIR: &str = "logs";
+pub const SPOOL_SUFFIX: &str = ".ndjson";
+pub const ROTATED_SUFFIX: &str = ".ndjson.1";
+/// Pod id on every push (the plane stores it; standalone has no pod).
+pub const POD_ID: &str = "standalone";
+pub const MAX_BATCH_RECORDS: usize = 500;
+/// Message bytes per batch, well under the 2 MiB push body cap.
+pub const MAX_BATCH_BYTES: usize = 1024 * 1024;
+pub const MAX_SPOOL_BYTES: u64 = 4 * 1024 * 1024;
+pub const BACKOFF_BASE: Duration = Duration::from_secs(5);
+pub const BACKOFF_MAX: Duration = Duration::from_secs(120);
+
+#[derive(Default)]
+struct InstanceCursor {
+    acked: u64,
+    /// Spool sizes when everything in them was acknowledged.
+    shipped_sizes: Option<(u64, u64)>,
+}
+
+/// Outcome of one tick (counts only, never tenant text).
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct TickReport {
+    pub shipped: usize,
+    pub failed: bool,
+    pub backing_off: bool,
+}
+
+pub struct ContainerLogShipper<K: LogSink> {
+    dir: PathBuf,
+    sink: K,
+    cursors: BTreeMap<String, InstanceCursor>,
+    failures: u32,
+    not_before: Option<Instant>,
+}
+
+impl<K: LogSink> ContainerLogShipper<K> {
+    pub fn new(standalone_dir: &Path, sink: K) -> Self {
+        Self {
+            dir: standalone_dir.join(LOGS_DIR),
+            sink,
+            cursors: BTreeMap::new(),
+            failures: 0,
+            not_before: None,
+        }
+    }
+
+    pub async fn tick(&mut self, now: Instant) -> TickReport {
+        let mut report = TickReport::default();
+        if self.not_before.is_some_and(|at| now < at) {
+            report.backing_off = true;
+            return report;
+        }
+        let instances = match list_instances(&self.dir) {
+            Ok(instances) => instances,
+            Err(error) => {
+                tracing::debug!(%error, "standalone logs spool unavailable");
+                return report;
+            }
+        };
+        self.cursors.retain(|name, _| instances.contains(name));
+        for instance in instances {
+            match self.ship_instance(&instance).await {
+                Ok(shipped) => report.shipped += shipped,
+                Err(error) => {
+                    tracing::warn!(instance = %instance, %error, "standalone logs push failed");
+                    self.failures = self.failures.saturating_add(1);
+                    let factor = 1u32 << self.failures.min(8).saturating_sub(1);
+                    self.not_before = Some(now + (BACKOFF_BASE * factor).min(BACKOFF_MAX));
+                    report.failed = true;
+                    return report;
+                }
+            }
+        }
+        self.failures = 0;
+        self.not_before = None;
+        report
+    }
+
+    async fn ship_instance(&mut self, instance: &str) -> Result<usize, String> {
+        let sizes = spool_sizes(&self.dir, instance);
+        let cursor = self.cursors.entry(instance.to_string()).or_default();
+        if cursor.shipped_sizes == Some(sizes) {
+            return Ok(0);
+        }
+        let acked = cursor.acked;
+        let mut records = read_pending(&self.dir, instance, acked)?;
+        if acked > 0 && records.first().is_some_and(|first| first.seq > acked + 1) {
+            // A hole: most likely the runner rotated between our two reads.
+            records = read_pending(&self.dir, instance, acked)?;
+        }
+        let mut shipped = 0;
+        let mut start = 0;
+        let dropped = DropCounters::default();
+        while start < records.len() {
+            let mut end = start;
+            let mut bytes = 0;
+            while end < records.len()
+                && end - start < MAX_BATCH_RECORDS
+                && (end == start || bytes + records[end].message.len() <= MAX_BATCH_BYTES)
+            {
+                bytes += records[end].message.len();
+                end += 1;
+            }
+            let batch = &records[start..end];
+            self.sink
+                .push(&PushBatch {
+                    pod_id: POD_ID,
+                    boot_id: instance,
+                    records: batch,
+                    dropped: &dropped,
+                })
+                .await?;
+            let cursor = self.cursors.entry(instance.to_string()).or_default();
+            cursor.acked = batch.last().map_or(cursor.acked, |record| record.seq);
+            shipped += batch.len();
+            start = end;
+        }
+        let cursor = self.cursors.entry(instance.to_string()).or_default();
+        cursor.shipped_sizes = Some(sizes);
+        Ok(shipped)
+    }
+}
+
+/// Runner instance names (`ofc-…`, lowercase alnum and `-`).
+pub fn valid_instance_name(name: &str) -> bool {
+    name.len() <= 128
+        && name.starts_with("ofc-")
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+}
+
+fn list_instances(dir: &Path) -> std::io::Result<BTreeSet<String>> {
+    let mut instances = BTreeSet::new();
+    for entry in std::fs::read_dir(dir)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else { continue };
+        let Some(instance) = name
+            .strip_suffix(ROTATED_SUFFIX)
+            .or_else(|| name.strip_suffix(SPOOL_SUFFIX))
+        else {
+            continue;
+        };
+        if valid_instance_name(instance) {
+            instances.insert(instance.to_string());
+        }
+    }
+    Ok(instances)
+}
+
+fn spool_sizes(dir: &Path, instance: &str) -> (u64, u64) {
+    let size = |suffix: &str| {
+        std::fs::symlink_metadata(dir.join(format!("{instance}{suffix}")))
+            .map(|meta| meta.len())
+            .unwrap_or(0)
+    };
+    (size(ROTATED_SUFFIX), size(SPOOL_SUFFIX))
+}
+
+/// Records with `seq > acked` from both generations, in `seq` order.
+fn read_pending(dir: &Path, instance: &str, acked: u64) -> Result<Vec<LogRecord>, String> {
+    let mut by_seq = BTreeMap::new();
+    for suffix in [ROTATED_SUFFIX, SPOOL_SUFFIX] {
+        let path = dir.join(format!("{instance}{suffix}"));
+        let Some(bytes) = read_spool(&path)? else {
+            continue;
+        };
+        // Only newline-terminated lines: the runner may be mid-append.
+        let complete = match bytes.iter().rposition(|b| *b == b'\n') {
+            Some(end) => &bytes[..end],
+            None => continue,
+        };
+        for line in complete.split(|b| *b == b'\n') {
+            let Ok(record) = serde_json::from_slice::<LogRecord>(line) else {
+                continue;
+            };
+            if record.seq > acked {
+                by_seq.insert(record.seq, record);
+            }
+        }
+    }
+    Ok(by_seq.into_values().collect())
+}
+
+fn read_spool(path: &Path) -> Result<Option<Vec<u8>>, String> {
+    let meta = match std::fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(format!("spool stat: {error}")),
+    };
+    if !meta.file_type().is_file() || meta.len() > MAX_SPOOL_BYTES {
+        return Ok(None);
+    }
+    let file = match std::fs::File::open(path) {
+        Ok(file) => file,
+        // Rotated or removed since the stat.
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(format!("spool open: {error}")),
+    };
+    let mut bytes = Vec::new();
+    file.take(MAX_SPOOL_BYTES)
+        .read_to_end(&mut bytes)
+        .map_err(|error| format!("spool read: {error}"))?;
+    Ok(Some(bytes))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use async_trait::async_trait;
+    use std::sync::{Arc, Mutex};
+
+    /// (boot id, seqs) per push.
+    type Pushes = Arc<Mutex<Vec<(String, Vec<u64>)>>>;
+
+    #[derive(Clone, Default)]
+    struct Sink {
+        pushes: Pushes,
+        fail: Arc<Mutex<bool>>,
+    }
+
+    #[async_trait]
+    impl LogSink for Sink {
+        async fn push(&self, batch: &PushBatch<'_>) -> Result<(), String> {
+            if *self.fail.lock().unwrap() {
+                return Err("down".into());
+            }
+            assert_eq!(batch.pod_id, POD_ID);
+            self.pushes.lock().unwrap().push((
+                batch.boot_id.to_string(),
+                batch.records.iter().map(|record| record.seq).collect(),
+            ));
+            Ok(())
+        }
+    }
+
+    fn line(seq: u64, message: &str) -> String {
+        format!(
+            "{{\"seq\":{seq},\"workerId\":\"ctr:c1\",\"tsMs\":{seq},\"tsNs\":{seq}000000,\
+             \"level\":\"info\",\"kind\":\"stdout\",\"message\":\"{message}\",\"truncated\":false}}\n"
+        )
+    }
+
+    fn write(dir: &Path, file: &str, seqs: std::ops::RangeInclusive<u64>) {
+        let body: String = seqs.map(|seq| line(seq, "m")).collect();
+        std::fs::write(dir.join(file), body).unwrap();
+    }
+
+    fn setup() -> (tempfile::TempDir, PathBuf) {
+        let root = tempfile::tempdir().unwrap();
+        let logs = root.path().join(LOGS_DIR);
+        std::fs::create_dir(&logs).unwrap();
+        (root, logs)
+    }
+
+    #[tokio::test]
+    async fn ships_new_records_once_in_order() {
+        let (root, logs) = setup();
+        let name = "ofc-aaaa-bbbb-r0-g1";
+        write(&logs, &format!("{name}{ROTATED_SUFFIX}"), 1..=3);
+        write(&logs, &format!("{name}{SPOOL_SUFFIX}"), 4..=5);
+        std::fs::write(logs.join("ignored.ndjson"), line(1, "x")).unwrap();
+        let sink = Sink::default();
+        let mut shipper = ContainerLogShipper::new(root.path(), sink.clone());
+        let report = shipper.tick(Instant::now()).await;
+        assert_eq!(report.shipped, 5);
+        assert_eq!(
+            *sink.pushes.lock().unwrap(),
+            vec![(name.to_string(), vec![1, 2, 3, 4, 5])]
+        );
+        // Unchanged spool: nothing re-read or re-pushed.
+        assert_eq!(shipper.tick(Instant::now()).await.shipped, 0);
+        // A partial trailing line waits for its newline.
+        let spool = logs.join(format!("{name}{SPOOL_SUFFIX}"));
+        let mut body = std::fs::read_to_string(&spool).unwrap();
+        body.push_str(&line(6, "m"));
+        body.push_str("{\"seq\":7");
+        std::fs::write(&spool, body).unwrap();
+        assert_eq!(shipper.tick(Instant::now()).await.shipped, 1);
+        assert_eq!(sink.pushes.lock().unwrap().last().unwrap().1, vec![6]);
+    }
+
+    #[tokio::test]
+    async fn batches_are_bounded() {
+        let (root, logs) = setup();
+        let name = "ofc-aaaa-bbbb-r0-g1";
+        write(&logs, &format!("{name}{SPOOL_SUFFIX}"), 1..=1200);
+        let sink = Sink::default();
+        let mut shipper = ContainerLogShipper::new(root.path(), sink.clone());
+        assert_eq!(shipper.tick(Instant::now()).await.shipped, 1200);
+        let sizes: Vec<usize> = sink
+            .pushes
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|p| p.1.len())
+            .collect();
+        assert_eq!(sizes, [500, 500, 200]);
+    }
+
+    #[tokio::test]
+    async fn failure_backs_off_and_resumes_from_ack() {
+        let (root, logs) = setup();
+        let name = "ofc-aaaa-bbbb-r0-g1";
+        write(&logs, &format!("{name}{SPOOL_SUFFIX}"), 1..=2);
+        let sink = Sink::default();
+        *sink.fail.lock().unwrap() = true;
+        let mut shipper = ContainerLogShipper::new(root.path(), sink.clone());
+        let t0 = Instant::now();
+        assert!(shipper.tick(t0).await.failed);
+        assert!(shipper.tick(t0 + Duration::from_secs(1)).await.backing_off);
+        *sink.fail.lock().unwrap() = false;
+        let report = shipper.tick(t0 + BACKOFF_BASE).await;
+        assert_eq!(report.shipped, 2);
+        write(&logs, &format!("{name}{SPOOL_SUFFIX}"), 1..=4);
+        assert_eq!(shipper.tick(t0 + BACKOFF_BASE).await.shipped, 2);
+        let pushed: Vec<Vec<u64>> = sink
+            .pushes
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|p| p.1.clone())
+            .collect();
+        assert_eq!(pushed, [vec![1, 2], vec![3, 4]]);
+    }
+
+    #[tokio::test]
+    async fn forgets_instances_whose_spools_are_gone() {
+        let (root, logs) = setup();
+        let name = "ofc-aaaa-bbbb-r0-g1";
+        write(&logs, &format!("{name}{SPOOL_SUFFIX}"), 1..=1);
+        let sink = Sink::default();
+        let mut shipper = ContainerLogShipper::new(root.path(), sink.clone());
+        shipper.tick(Instant::now()).await;
+        assert!(shipper.cursors.contains_key(name));
+        std::fs::remove_file(logs.join(format!("{name}{SPOOL_SUFFIX}"))).unwrap();
+        shipper.tick(Instant::now()).await;
+        assert!(shipper.cursors.is_empty());
+    }
+}
