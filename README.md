@@ -124,6 +124,7 @@ control plane — is documented in [`docs/metering.md`](docs/metering.md).
 | `cell-controller` | consumes signed desired state and orchestrates hosts (cron, queues, leases, assignment) |
 | `vrt-local` | standalone management plane and `of` CLI (init, dev, deploy, rollback, secrets, hostnames, logs, doctor) |
 | `vrt-container-agent` | per-tenant Docker API proxy that runs Durable Object containers (experimental) |
+| `vrt-container-gateway` | project-network DNS and container → Worker gateway for standalone containers (experimental) |
 | `vrt-securefs` | hardened shared-filesystem helpers (0700 dirs, atomic writes, safe path segments) |
 | `vrt-objstore`, `vrt-metrics` | shared object-store and metrics helpers |
 | `facade/` | TypeScript system workers that expose bindings to user code inside workerd |

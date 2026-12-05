@@ -11,12 +11,14 @@
 //!   ([`reconcile`]),
 //! - per container×port unix sockets forwarding to ready replicas
 //!   ([`proxy`]),
-//! - `status.json` ([`status`]).
+//! - `status.json` ([`status`]),
+//! - the project gateway's read-only map ([`gateway`]).
 //!
 //! It never publishes a host port and opens no TCP listener.
 
 pub mod create;
 pub mod docker;
+pub mod gateway;
 pub mod health;
 pub mod inputs;
 pub mod ipam;
@@ -73,7 +75,11 @@ pub struct RunnerConfig {
     /// Apply host firewall rules. Disabled only for local development.
     pub manage_firewall: bool,
     /// Resolvers handed to containers (empty = Docker's embedded DNS).
+    /// Ignored while the project gateway is enabled: containers then
+    /// resolve through their network's gateway address.
     pub dns: Vec<std::net::Ipv4Addr>,
+    /// Directory for `vrt-container-gateway`'s map (`None` = no gateway).
+    pub gateway_map_dir: Option<PathBuf>,
     /// Readiness delay for containers without a health check.
     pub default_start_grace: Duration,
 }
@@ -95,7 +101,13 @@ impl RunnerConfig {
             ("render inputs dir", &self.render_inputs_dir),
             ("runtime dir", &self.runtime_dir),
             ("docker socket", &self.docker_socket),
-        ] {
+        ]
+        .into_iter()
+        .chain(
+            self.gateway_map_dir
+                .as_ref()
+                .map(|dir| ("gateway map dir", dir)),
+        ) {
             if !path.is_absolute() {
                 return Err(format!("{label} must be absolute"));
             }
@@ -159,6 +171,7 @@ pub mod tests {
             stop_grace: Duration::from_secs(10),
             manage_firewall: true,
             dns: vec![],
+            gateway_map_dir: None,
             default_start_grace: Duration::from_secs(5),
         }
     }

@@ -4031,8 +4031,26 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "vrt-config",
+ "vrt-container-gateway",
  "vrt-objstore",
  "vrt-securefs",
+]
+
+[[package]]
+name = "vrt-container-gateway"
+version = "0.1.0"
+dependencies = [
+ "bytes",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "serde",
+ "serde_json",
+ "snapshot-protocol",
+ "tempfile",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
 ]
 
 [[package]]

@@ -311,6 +311,23 @@ pub struct NetworkDesired {
     pub egress: EgressMode,
 }
 
+/// File name of one network's internal ingress socket
+/// (containers-unified-design §5.3): `net-<20 hex>.sock`.
+///
+/// vrt-host listens on it (under its ingress dir) and dispatches only to the
+/// tenant's Workers on that network; `vrt-container-gateway` connects to it
+/// for container → Worker calls. A hash keeps tenant input out of the path
+/// and the full path under the 108-byte `sun_path` limit.
+pub fn network_ingress_socket_name(tenant_id: &str, network_id: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let mut hasher = Sha256::new();
+    for part in ["network-ingress", tenant_id, network_id] {
+        hasher.update(part.as_bytes());
+        hasher.update([0u8]);
+    }
+    format!("net-{}.sock", &hex::encode(hasher.finalize())[..20])
+}
+
 /// Container egress policy for one network.
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -3911,6 +3928,21 @@ mod tests {
 
     fn key() -> SigningKey {
         SigningKey::from_seed(&[0x42; 32]).unwrap()
+    }
+
+    #[test]
+    fn network_ingress_socket_name_is_stable_and_scoped() {
+        let name = network_ingress_socket_name("team_a", "env_1");
+        assert_eq!(name, network_ingress_socket_name("team_a", "env_1"));
+        assert!(name.starts_with("net-") && name.ends_with(".sock"));
+        assert_eq!(name.len(), "net-.sock".len() + 20);
+        assert_ne!(name, network_ingress_socket_name("team_b", "env_1"));
+        assert_ne!(name, network_ingress_socket_name("team_a", "env_2"));
+        // Separator: ("ab","c") and ("a","bc") must not collide.
+        assert_ne!(
+            network_ingress_socket_name("ab", "c"),
+            network_ingress_socket_name("a", "bc")
+        );
     }
 
     fn now() -> DateTime<Utc> {

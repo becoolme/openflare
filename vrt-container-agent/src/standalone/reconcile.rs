@@ -28,6 +28,9 @@ use sha2::{Digest, Sha256};
 
 use super::create::{self, InstancePlan, SECRETS_MOUNT};
 use super::docker::DockerApi;
+use super::gateway::{
+    ContainerEntry, GatewayMap, GatewayMapWriter, InstanceEntry, NetworkEntry, MAP_VERSION,
+};
 use super::health::{Probe, Prober};
 use super::inputs::Inputs;
 use super::ipam::Ipam;
@@ -111,6 +114,7 @@ pub struct Runner<D, F, P> {
     ipam: Ipam,
     proxy: ProxyRegistry,
     status: StatusWriter,
+    gateway: Option<GatewayMapWriter>,
     assignment: Option<Assignment>,
     assignment_error: Option<String>,
     inputs: Inputs,
@@ -137,6 +141,7 @@ impl<D: DockerApi, F: FirewallApi, P: Prober> Runner<D, F, P> {
     fn with_ipam(config: RunnerConfig, docker: D, firewall: F, prober: P, ipam: Ipam) -> Self {
         let proxy = ProxyRegistry::new(config.runtime_dir.clone(), config.socket_gid);
         let status = StatusWriter::new(&config.standalone_dir.join(STATUS_FILE));
+        let gateway = config.gateway_map_dir.as_deref().map(GatewayMapWriter::new);
         Self {
             config,
             docker,
@@ -145,6 +150,7 @@ impl<D: DockerApi, F: FirewallApi, P: Prober> Runner<D, F, P> {
             ipam,
             proxy,
             status,
+            gateway,
             assignment: None,
             assignment_error: None,
             inputs: Inputs::default(),
@@ -296,6 +302,7 @@ impl<D: DockerApi, F: FirewallApi, P: Prober> Runner<D, F, P> {
             tracing::warn!(%error, "firewall sync failed");
         }
         self.write_status_for(&assignment, &desired);
+        self.write_gateway_map(&assignment, &desired);
     }
 
     async fn adopt(&mut self, now: Instant) -> std::io::Result<()> {
@@ -427,13 +434,19 @@ impl<D: DockerApi, F: FirewallApi, P: Prober> Runner<D, F, P> {
         body_spec.routes.clear();
         body_spec.health_check = None;
         body_spec.restart_policy = RestartPolicy::Always;
-        Ok(naming::spec_hash(&json!({
+        let mut hashed = json!({
             "spec": body_spec,
             "resolved": hex::encode(secrets.finalize()),
             "runtime": self.config.runtime,
             "quota": self.config.enforce_disk_quota,
             "dns": self.config.dns,
-        })))
+        });
+        // Only present with the gateway on, so enabling it replaces
+        // instances (new resolver) while existing hashes stay stable.
+        if self.gateway.is_some() {
+            hashed["gatewayDns"] = json!(true);
+        }
+        Ok(naming::spec_hash(&hashed))
     }
 
     async fn supervise(&mut self, key: &Key, now: Instant) {
@@ -753,6 +766,7 @@ impl<D: DockerApi, F: FirewallApi, P: Prober> Runner<D, F, P> {
             .await
             .map_err(|error| format!("image pull failed: {error}"))?;
         let ip = self.ipam.allocate(&name, &spec.network_id)?;
+        let dns = self.container_dns(&spec.network_id);
         let built = create::build(
             &InstancePlan {
                 tenant_id: &key.0,
@@ -763,7 +777,7 @@ impl<D: DockerApi, F: FirewallApi, P: Prober> Runner<D, F, P> {
                 runtime: &self.config.runtime,
                 multi_tenant: self.config.mode == Mode::MultiTenant,
                 enforce_disk_quota: self.config.enforce_disk_quota,
-                dns: &self.config.dns,
+                dns: &dns,
                 spec_hash: target,
             },
             &self.inputs,
@@ -1041,6 +1055,90 @@ impl<D: DockerApi, F: FirewallApi, P: Prober> Runner<D, F, P> {
         }
     }
 
+    /// Resolvers for a container on `network_id`: the network's gateway
+    /// address while the project gateway runs, else the configured ones.
+    fn container_dns(&self, network_id: &str) -> Vec<Ipv4Addr> {
+        match (&self.gateway, self.ipam.network_subnet(network_id)) {
+            (Some(_), Some(subnet)) => vec![subnet.gateway()],
+            _ => self.config.dns.clone(),
+        }
+    }
+
+    /// The project gateway's view: every network this runner holds, with
+    /// the instances on it. Readiness only steers DNS answers; every
+    /// instance is a known caller.
+    fn gateway_map(
+        &self,
+        assignment: &Assignment,
+        desired: &BTreeMap<Key, &StandaloneContainerDesired>,
+    ) -> GatewayMap {
+        let mut owners: BTreeMap<&str, (&str, Egress)> = BTreeMap::new();
+        for tenant in &assignment.tenants {
+            for network in &tenant.networks {
+                owners.insert(&network.network_id, (&tenant.tenant_id, network.egress));
+            }
+        }
+        let networks = self
+            .ipam
+            .state()
+            .networks
+            .iter()
+            .filter_map(|(network_id, subnet)| {
+                let (tenant_id, egress) = owners.get(network_id.as_str())?;
+                let containers = desired
+                    .iter()
+                    .filter(|(key, spec)| key.0 == *tenant_id && spec.network_id == *network_id)
+                    .map(|(key, spec)| ContainerEntry {
+                        name: spec.name.clone(),
+                        instances: self
+                            .containers
+                            .get(key)
+                            .map(|state| {
+                                state
+                                    .instances
+                                    .iter()
+                                    .filter(|i| subnet.contains(i.ip) && i.ip != subnet.gateway())
+                                    .map(|i| InstanceEntry {
+                                        ip: i.ip,
+                                        ready: i.state == InstanceState::Ready,
+                                    })
+                                    .collect()
+                            })
+                            .unwrap_or_default(),
+                    })
+                    .collect();
+                Some(NetworkEntry {
+                    tenant_id: tenant_id.to_string(),
+                    network_id: network_id.clone(),
+                    subnet: subnet.0,
+                    gateway: subnet.gateway(),
+                    egress: *egress,
+                    containers,
+                })
+            })
+            .collect();
+        GatewayMap {
+            version: MAP_VERSION,
+            networks,
+        }
+    }
+
+    fn write_gateway_map(
+        &mut self,
+        assignment: &Assignment,
+        desired: &BTreeMap<Key, &StandaloneContainerDesired>,
+    ) {
+        if self.gateway.is_none() {
+            return;
+        }
+        let map = self.gateway_map(assignment, desired);
+        if let Some(writer) = self.gateway.as_mut() {
+            if let Err(error) = writer.write(map) {
+                tracing::warn!(%error, "gateway map write failed");
+            }
+        }
+    }
+
     #[cfg(test)]
     fn instance_states(&self, container: &str) -> Vec<(String, InstanceState)> {
         self.containers
@@ -1121,11 +1219,16 @@ mod tests {
 
     impl Harness {
         fn new() -> Self {
+            Self::with_config(|_| {})
+        }
+
+        fn with_config(edit: impl FnOnce(&mut RunnerConfig)) -> Self {
             let root = vrt_securefs::ShortRoot::new("ofr").unwrap();
             let mut config = crate::standalone::tests::config(Mode::MultiTenant, "runsc");
             config.standalone_dir = root.join("s");
             config.runtime_dir = root.join("r");
             std::fs::create_dir_all(&config.standalone_dir).unwrap();
+            edit(&mut config);
             let docker = MockDocker::default();
             let healthy = MockProber::default();
             let runner = Runner::in_memory_ipam(
@@ -1215,6 +1318,84 @@ mod tests {
             port_name: "http".into(),
         });
         assert!(socket.exists());
+    }
+
+    #[tokio::test]
+    async fn gateway_map_follows_instances_and_sets_dns() {
+        let gateway_dir = tempfile::tempdir().unwrap();
+        let dir = gateway_dir.path().to_path_buf();
+        let mut h = Harness::with_config(|config| {
+            config.dns = vec![Ipv4Addr::new(1, 1, 1, 1)];
+            config.gateway_map_dir = Some(dir);
+        });
+        let mut redis = container("c2", "d1");
+        redis.name = "redis".into();
+        h.runner.set_assignment(
+            assignment(vec![container("c1", "d1"), redis]),
+            Inputs::default(),
+        );
+        h.tick(Duration::ZERO).await;
+
+        let read = || {
+            let bytes = std::fs::read(gateway_dir.path().join("map.json")).unwrap();
+            GatewayMap::parse(&bytes).unwrap()
+        };
+        let map = read();
+        assert_eq!(map.networks.len(), 1);
+        let net = &map.networks[0];
+        assert_eq!(
+            (net.tenant_id.as_str(), net.network_id.as_str()),
+            ("t1", "env_1")
+        );
+        assert_eq!(net.egress, Egress::Internet);
+        let names: Vec<_> = net.containers.iter().map(|c| c.name.as_str()).collect();
+        assert_eq!(names, ["api", "redis"]);
+        assert!(net
+            .containers
+            .iter()
+            .all(|c| c.instances.len() == 1 && !c.instances[0].ready));
+
+        // Containers resolve through their network's gateway, not --dns.
+        let bodies: Vec<_> = h
+            .docker
+            .state()
+            .containers
+            .values()
+            .map(|c| c.body.clone())
+            .collect();
+        for body in bodies {
+            assert_eq!(body["HostConfig"]["Dns"], json!([net.gateway.to_string()]));
+        }
+
+        h.tick(Duration::from_secs(5)).await;
+        assert!(read().networks[0]
+            .containers
+            .iter()
+            .all(|c| c.instances[0].ready));
+
+        // Removing every container drops the network from the map.
+        h.runner
+            .set_assignment(assignment(vec![]), Inputs::default());
+        h.tick(Duration::ZERO).await;
+        assert!(read().networks.is_empty());
+    }
+
+    #[tokio::test]
+    async fn gateway_off_keeps_configured_dns() {
+        let mut h = Harness::with_config(|config| config.dns = vec![Ipv4Addr::new(1, 1, 1, 1)]);
+        h.runner
+            .set_assignment(assignment(vec![container("c1", "d1")]), Inputs::default());
+        h.tick(Duration::ZERO).await;
+        let body = h
+            .docker
+            .state()
+            .containers
+            .values()
+            .next()
+            .unwrap()
+            .body
+            .clone();
+        assert_eq!(body["HostConfig"]["Dns"], json!(["1.1.1.1"]));
     }
 
     #[tokio::test]
