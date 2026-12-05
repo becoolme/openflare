@@ -963,13 +963,16 @@ impl DevPorts {
             }
             _ => None,
         };
-        let listen = opts
+        // An explicit `--listen` / `[dev]` port is a contract: fail fast
+        // when it is busy. The default port is a convenience: when it is
+        // taken (another `of dev`, wrangler, …) move to the next free one.
+        let explicit = opts.listen.is_some() || dev_listen.is_some();
+        let requested = opts
             .listen
             .clone()
             .or(dev_listen)
             .unwrap_or_else(default_listen);
-        // Fail fast on a busy user-facing port; internals race-safe.
-        let listen_addr: std::net::SocketAddr = listen
+        let listen_addr: std::net::SocketAddr = requested
             .parse()
             .map_err(|_| LocalError::Op("dev", "--listen must be ip:port".into()))?;
         if !listen_addr.ip().is_loopback() {
@@ -978,9 +981,23 @@ impl DevPorts {
                 "of dev binds loopback only — use 127.0.0.1:<port>".into(),
             ));
         }
-        let probe = std::net::TcpListener::bind(listen_addr)
-            .map_err(|_| LocalError::Op("dev", format!("port {} in use", listen)))?;
-        drop(probe);
+        let listen = if port_free(listen_addr) {
+            requested
+        } else if explicit {
+            return Err(LocalError::Op(
+                "dev",
+                format!("port {requested} in use — stop the process holding it or pass --listen 127.0.0.1:<port>"),
+            ));
+        } else {
+            let addr = next_free_port(listen_addr).ok_or_else(|| {
+                LocalError::Op(
+                    "dev",
+                    format!("port {requested} in use and no free port nearby — pass --listen 127.0.0.1:<port>"),
+                )
+            })?;
+            eprintln!("dev: port {requested} in use, using {addr}");
+            addr.to_string()
+        };
         Ok(Self {
             listen,
             control: ephemeral_addr()?,
@@ -990,6 +1007,22 @@ impl DevPorts {
             provider_metrics: ephemeral_addr()?,
         })
     }
+}
+
+/// How many ports after the default `of dev` tries before giving up.
+const PORT_FALLBACK_SPAN: u16 = 32;
+
+fn port_free(addr: std::net::SocketAddr) -> bool {
+    std::net::TcpListener::bind(addr).is_ok()
+}
+
+/// First free port after `addr` (same IP), probing a small window so the
+/// URL stays predictable (8788, 8789, …).
+fn next_free_port(addr: std::net::SocketAddr) -> Option<std::net::SocketAddr> {
+    (1..=PORT_FALLBACK_SPAN)
+        .filter_map(|i| addr.port().checked_add(i))
+        .map(|port| std::net::SocketAddr::new(addr.ip(), port))
+        .find(|candidate| port_free(*candidate))
 }
 
 /// `127.0.0.1:0` → bound → released. The tiny bind window is a
@@ -1445,6 +1478,18 @@ mod tests {
         let busy = held.local_addr().unwrap().to_string();
         o.listen = Some(busy);
         assert!(DevPorts::alloc(&o, None).is_err(), "busy port must refuse");
+    }
+
+    #[test]
+    fn next_free_port_skips_busy_ports() {
+        let held = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let busy = held.local_addr().unwrap();
+        assert!(!port_free(busy));
+        let next = next_free_port(busy).expect("a free port nearby");
+        assert_eq!(next.ip(), busy.ip());
+        assert!(next.port() > busy.port());
+        assert!(next.port() <= busy.port() + PORT_FALLBACK_SPAN);
+        assert!(port_free(next));
     }
 
     #[test]

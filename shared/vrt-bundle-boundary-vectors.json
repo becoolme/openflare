@@ -57,6 +57,18 @@
       "expect": "reject"
     },
     {
+      "name": "dots-inside-segment",
+      "field": "moduleName",
+      "value": "chunks/routes/api/_...path_.mjs",
+      "expect": "accept"
+    },
+    {
+      "name": "dotdot-segment",
+      "field": "moduleName",
+      "value": "a/../b.js",
+      "expect": "reject"
+    },
+    {
       "name": "empty-segment",
       "field": "moduleName",
       "value": "a//b.js",

@@ -351,21 +351,21 @@ impl DeployManifest {
 
 /// Module name safety rule: non-empty relative name that cannot escape
 /// the bundle directory or alias another name after POSIX normalization:
-/// no `..` anywhere, no `.`/`..`/empty path segments, no absolute paths,
+/// no `.`/`..`/empty path segments, no absolute paths,
 /// no `:` (Windows separators), no backslashes, no control characters,
 /// bounded length. (A `.` segment would materialize to the same file as
 /// its sibling, so two distinct names could alias one path on disk.)
+/// Dots inside a segment are fine: bundlers emit catch-all route chunks
+/// such as `_...path_.mjs`, which cannot escape or alias anything.
 pub(crate) fn valid_module_name(value: &str) -> bool {
     !value.is_empty()
         && value.len() <= MAX_MODULE_NAME_LEN
-        && !value.contains("..")
         && !value.contains('\\')
         && !value.contains(':')
         && !value.starts_with('/')
         && !value.ends_with('/')
         && !value.contains("//")
-        && value != "."
-        && !value.split('/').any(|seg| seg == ".")
+        && !value.split('/').any(|seg| seg == "." || seg == "..")
         && value
             .bytes()
             .all(|b| (0x20..=0x7e).contains(&b) || b >= 0x80)
@@ -442,7 +442,8 @@ mod tests {
             "dir/",
             ".",
             "..",
-            "a..b.js",
+            "a/../b.js",
+            "a/..",
             "a/./b.js",
             "./a.js",
             "nl\n.js",
@@ -454,6 +455,9 @@ mod tests {
             "lib/util.js",
             ".hidden",
             "a-b_c.d@e.js",
+            "a..b.js",
+            "chunks/routes/api/_...path_.mjs",
+            "..hidden",
             "\u{4e2d}\u{6587}\u{5b57}.js",
             &"x".repeat(MAX_MODULE_NAME_LEN),
         ] {
