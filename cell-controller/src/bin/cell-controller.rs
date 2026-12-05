@@ -810,6 +810,50 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
         }
     }
+    // Standalone containers status: relay the runner's `status.json` from
+    // the `[standalone]` delivery dir to the control plane (design §4.7).
+    // Observational only — decoupled from the desired/ack channel.
+    if let Some(standalone) = config.standalone.as_ref() {
+        let token = std::fs::read_to_string(&config.token_file)
+            .expect("token_file unreadable")
+            .trim()
+            .to_string();
+        let timeout = std::time::Duration::from_secs(10);
+        let tick_every = std::time::Duration::from_secs(5);
+        match cell_controller::container_status::HttpStatusSink::new(
+            &config.control_plane_url,
+            &config.cell_id,
+            token,
+            timeout,
+        ) {
+            Ok(sink) => {
+                let src = cell_controller::container_status::FileStatusSource::new(
+                    standalone.dir.clone(),
+                );
+                tokio::spawn(async move {
+                    let mut shipper =
+                        cell_controller::container_status::StatusShipper::new(src, sink);
+                    let mut tick = tokio::time::interval(tick_every);
+                    loop {
+                        tick.tick().await;
+                        let r = shipper
+                            .tick(
+                                std::time::Instant::now(),
+                                chrono::Utc::now().timestamp_millis(),
+                            )
+                            .await;
+                        if r.pushed {
+                            tracing::debug!("standalone container status pushed");
+                        }
+                    }
+                });
+                tracing::info!("standalone container status shipper enabled");
+            }
+            Err(e) => {
+                tracing::error!(%e, "standalone container status shipper init failed");
+            }
+        }
+    }
     // Periodic cell report: pod metrics + D1/queue stats + Workflow/DO
     // instance listings. Enabled by default when there is anything to
     // report on; `[report] enabled = false` opts out.
