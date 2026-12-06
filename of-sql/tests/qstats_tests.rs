@@ -320,6 +320,22 @@ async fn internal_stats_reports_cumulative_queries_and_process_start() {
         .await;
         assert_eq!(code, 200, "{body}");
     }
+    // The authenticated cell-op source header is attributed separately from
+    // worker traffic (console-issued queries stay filterable).
+    {
+        use tower::ServiceExt;
+        let req = axum::http::Request::builder()
+            .method("POST")
+            .uri(format!("/dbs/{db}/execute"))
+            .header("content-type", "application/json")
+            .header("x-of-query-source", "console")
+            .body(axum::body::Body::from(
+                serde_json::json!({"sql":"SELECT name FROM sqlite_master"}).to_string(),
+            ))
+            .unwrap();
+        let resp = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(resp.status().as_u16(), 200);
+    }
     let (code, body) = oneshot(
         app.clone(),
         "POST",
@@ -348,4 +364,9 @@ async fn internal_stats_reports_cumulative_queries_and_process_start() {
         "{shapes:?}"
     );
     assert_eq!(insert_shape["count"].as_u64(), Some(2), "{shapes:?}");
+    let console_shape = shapes
+        .iter()
+        .find(|s| s["shape"].as_str() == Some("SELECT name FROM sqlite_master"))
+        .expect("console-tagged shape");
+    assert_eq!(console_shape["source"].as_str(), Some("console"));
 }
