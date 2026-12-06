@@ -25,7 +25,8 @@ fn ctx() -> TxnCtx {
         epoch: 1,
         deadline: Instant::now() + Duration::from_secs(60),
         dedup: None,
-    }
+        query_source: of_sql::qstats::QuerySource::Internal,
+}
 }
 
 fn dedup_ctx(seq: u64) -> TxnCtx {
@@ -33,7 +34,8 @@ fn dedup_ctx(seq: u64) -> TxnCtx {
         epoch: 1,
         deadline: Instant::now() + Duration::from_secs(60),
         dedup: Some((1, seq)),
-    }
+        query_source: of_sql::qstats::QuerySource::Internal,
+}
 }
 
 fn open(tmp: &TempDir, name: &str) -> RusqliteEngine {

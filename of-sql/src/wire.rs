@@ -2254,7 +2254,8 @@ async fn transfer_export_handler(
                 epoch: 0,
                 deadline,
                 dedup: None,
-            };
+                query_source: crate::qstats::QuerySource::Internal,
+};
             let opts = crate::engine::DumpOptions {
                 mode,
                 tables: tables.as_ref(),
@@ -2453,7 +2454,8 @@ async fn transfer_import_handler(
                 epoch,
                 deadline,
                 dedup: Some((epoch, seq)),
-            };
+                query_source: crate::qstats::QuerySource::Internal,
+};
             let outcome = engine.import_sql_sync(&script, &ctx)?;
             Ok(json!({
                 "statements": outcome.statements,
