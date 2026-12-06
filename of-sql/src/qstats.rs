@@ -639,6 +639,24 @@ pub fn expire_shape_capture(database_id: &str) {
     }
 }
 
+/// Expire every stale capture. This is deliberately independent of the set of
+/// databases in one stats request: if a database is unbound entirely, its
+/// schema-revealing shape text must still age out rather than being retained
+/// in memory merely because the periodic collector no longer names it.
+pub fn expire_shape_captures() {
+    let now = now_ms();
+    let mut reg = lock();
+    for db in reg.entries.values_mut() {
+        if db
+            .shape_capture
+            .as_ref()
+            .is_some_and(|capture| capture.enabled_until_ms <= now)
+        {
+            db.shape_capture = None;
+        }
+    }
+}
+
 fn record_shape(
     db: &mut DbEntry,
     shape: String,

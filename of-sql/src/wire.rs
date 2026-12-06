@@ -1195,7 +1195,7 @@ async fn stats_handler(State(state): State<AppState>, request: axum::extract::Re
                                 stats["queries"] =
                                     serde_json::to_value(&q).unwrap_or_else(|_| json!(null));
                             }
-                            crate::qstats::expire_shape_capture(&id);
+                            crate::qstats::expire_shape_captures();
                             if include_shapes || shape_d1.contains(&id) {
                                 crate::qstats::enable_shape_capture(&id);
                                 stats["queryShapes"] =
