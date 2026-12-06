@@ -105,6 +105,7 @@ fn svc_with_queue(queue_client: Option<Arc<QueueClient>>, f: &Fixture) -> Arc<Te
         queue: queue_client,
         k2: None,
         email: None,
+        ai: None,
         pg: None,
         vectorize: None,
     })
@@ -372,6 +373,7 @@ async fn permission_denied_read_only_binding() {
         queue: Some(client),
         k2: None,
         email: None,
+        ai: None,
         pg: None,
         vectorize: None,
     });

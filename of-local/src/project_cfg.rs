@@ -273,15 +273,13 @@ const TOP_LEVEL_ONLY_ENV_KEYS: &[&str] = &["name", "keep_vars", "send_metrics"];
 /// has a local implementation, and one missing binding should not stop
 /// the whole worker from running. Deploy keeps its own verdict (`[ai]`
 /// is refused there; Analytics Engine needs the platform's ingest).
-pub(crate) const LOCAL_DEV_SKIPPED: &[(&str, &str)] = &[
-    ("ai", "Workers AI"),
-    ("analytics_engine_datasets", "Analytics Engine"),
-];
+pub(crate) const LOCAL_DEV_SKIPPED: &[(&str, &str)] =
+    &[("analytics_engine_datasets", "Analytics Engine")];
 
-/// Bindings `check`/`build`/`deploy` leave out with a warning: OpenFlare
-/// has no Workers AI, and refusing the whole config would force projects
-/// that also deploy to Cloudflare to fork their wrangler file.
-pub(crate) const DEPLOY_SKIPPED: &[(&str, &str)] = &[("ai", "Workers AI")];
+/// Bindings `check`/`build`/`deploy` leave out with a warning. Empty
+/// since Workers AI gained a provider-backed implementation; the
+/// plumbing stays for the next not-yet-implemented surface.
+pub(crate) const DEPLOY_SKIPPED: &[(&str, &str)] = &[];
 
 /// Strip [`DEPLOY_SKIPPED`] keys and print one warning per binding (once
 /// per process — a command may load the config more than once).
@@ -2420,6 +2418,35 @@ pub fn normalize_wrangler_config(cfg: &Value, file: &str) -> Result<Value, Proje
                     b.insert("secretName".into(), Value::from(secret_name));
                     bindings.push(Value::Object(b));
                 }
+            }
+            "ai" => {
+                // CF `[ai] {binding}` — Workers AI (`env.<binding>`
+                // is the `Ai` class: `.run(model, inputs)`). Inference
+                // relays through facade-ai to the provider's
+                // operator-configured upstream (AI Gateway /
+                // OpenRouter / any OpenAI-compatible API); which
+                // upstream is never part of the worker's config.
+                // `remote` is a CF local-dev knob accepted and
+                // ignored (images precedent).
+                let t = value
+                    .as_object()
+                    .ok_or_else(|| invalid("ai", "must be a table"))?;
+                for k in t.keys() {
+                    match k.as_str() {
+                        "binding" | "remote" => {}
+                        _ => return Err(unsupported(&format!("ai.{k}"), None)),
+                    }
+                }
+                let binding = req_str(t.get("binding").unwrap_or(&Value::Null), "ai.binding")?;
+                if let Some(v) = t.get("remote") {
+                    if !v.is_boolean() {
+                        return Err(invalid("ai.remote", "must be a boolean"));
+                    }
+                }
+                let mut b = Map::new();
+                b.insert("type".into(), Value::from("ai"));
+                b.insert("name".into(), Value::from(binding));
+                bindings.push(Value::Object(b));
             }
             "images" => {
                 // CF `[images] {binding}` — the Images binding
@@ -4794,6 +4821,7 @@ fn wrangler_config_to_worker_toml(config: &Value) -> Result<WorkerToml, ProjectC
         let mut unsafe_evals = Vec::new();
         let mut images = Vec::new();
         let mut browser = Vec::new();
+        let mut ai: Vec<Value> = Vec::new();
         let mut analytics_engine = Map::new();
         let mut flagship = Map::new();
         let mut k2 = Map::new();
@@ -4960,6 +4988,12 @@ fn wrangler_config_to_worker_toml(config: &Value) -> Result<WorkerToml, ProjectC
                     // are tenant-scoped via props, no resource reference.
                     browser.push(Value::from(name));
                 }
+                "ai" => {
+                    // `[ai] {binding}` — name list only (images
+                    // precedent): the upstream is operator-level
+                    // provider config, never a deploy-time resource.
+                    ai.push(Value::from(name));
+                }
                 "analyticsEngine" => {
                     // `[[analytics_engine_datasets]]` — binding name to
                     // logical dataset. The dataset is validated during
@@ -5058,6 +5092,9 @@ fn wrangler_config_to_worker_toml(config: &Value) -> Result<WorkerToml, ProjectC
         }
         if !browser.is_empty() {
             bind.insert("browser".into(), Value::Array(browser));
+        }
+        if !ai.is_empty() {
+            bind.insert("ai".into(), Value::Array(ai));
         }
         if !analytics_engine.is_empty() {
             bind.insert("analyticsEngine".into(), Value::Object(analytics_engine));
@@ -6532,23 +6569,27 @@ console.log("after the payload");
         assert!(db.kv.contains_key("KV"));
         assert!(db.analytics_engine.contains_key("STATS"), "AE deploys");
 
+        // `[ai]` deploys as a real binding now (provider-backed Workers AI).
+        assert!(db.ai.iter().any(|n| n == "AI"), "ai deploys: {:?}", db.ai);
+
         let (meta, _, skipped) = load_worker_meta_for_local_dev(dir.path(), None).unwrap();
         let b = meta.bindings.unwrap();
         assert!(b.kv.contains_key("KV"), "other bindings stay");
         assert!(b.analytics_engine.is_empty());
-        assert_eq!(skipped.len(), 2, "{skipped:?}");
-        assert!(skipped[0].starts_with("env.AI (Workers AI)"), "{skipped:?}");
+        assert!(b.ai.iter().any(|n| n == "AI"), "ai has a local implementation");
+        assert_eq!(skipped.len(), 1, "{skipped:?}");
         assert!(
-            skipped[1].starts_with("env.STATS (Analytics Engine)"),
+            skipped[0].starts_with("env.STATS (Analytics Engine)"),
             "{skipped:?}"
         );
         // The `[dev]` read on the same session must not trip on `[ai]`.
         assert!(load_dev_table_for_env(dir.path(), None).unwrap().is_none());
 
-        // An env block's `[ai]` is skipped after env resolution too.
+        // An env block's `[ai]` resolves after env resolution too.
         let env = wrangler_loader_body("[env.staging.ai]\nbinding=\"AI\"\n");
-        let (_, _, skipped) = load_worker_meta_for_local_dev(env.path(), Some("staging")).unwrap();
-        assert_eq!(skipped.len(), 1, "{skipped:?}");
+        let (meta, _, skipped) = load_worker_meta_for_local_dev(env.path(), Some("staging")).unwrap();
+        assert!(skipped.is_empty(), "{skipped:?}");
+        assert!(meta.bindings.unwrap().ai.iter().any(|n| n == "AI"));
     }
 
     #[test]

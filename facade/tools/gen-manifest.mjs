@@ -147,6 +147,10 @@ const WORKERS = [
   // CF Vectorize binding — inner `fetcher` of `cloudflare-internal:vectorize-api`
   // (v2 GA wire); forwards ops to the provider's sqlite-vec backend.
   { serviceName: "facade-vectorize", entrypoint: "VectorizeFacade", entry: "facade-vectorize.ts", needsBindingBackend: true },
+  // CF Workers AI binding — inner `fetcher` of `cloudflare-internal:ai-api`;
+  // forwards inference calls to the provider's configured upstream adapter
+  // (responses stream through — no buffered drain).
+  { serviceName: "facade-ai", entrypoint: "AiFacade", entry: "facade-ai.ts", needsBindingBackend: true },
   // MIG-16: in-process Rate Limiting binding — pure RPC entrypoint, no
   // binding-backend (state is local to the workerd process).
   { serviceName: "facade-ratelimit", entrypoint: "RateLimiter", entry: "facade-ratelimit.ts", needsBindingBackend: false },

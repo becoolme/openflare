@@ -307,6 +307,7 @@ fn spawn_provider(
         queue: None,
         k2: None,
         email: None,
+        ai: None,
         pg: None,
         vectorize: None,
     });

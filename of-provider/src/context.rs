@@ -27,6 +27,8 @@ pub enum ResourceKind {
     Email,
     /// Vectorize index — sqlite-vec exact-KNN backend in-process.
     Vectorize,
+    /// Workers AI binding — upstream inference relay, no OF storage.
+    Ai,
 }
 
 /// Typed binding resource resolved from the authorized desired state.
@@ -103,6 +105,13 @@ pub enum BindingResource {
         /// Distance metric (`cosine`/`euclidean`/`dot-product`).
         metric: String,
     },
+    /// `{"type":"ai"}` — pure capability binding: the upstream choice
+    /// and credentials live in provider config, so the binding name is
+    /// the resource key and nothing else rides the signed state.
+    Ai {
+        /// Binding name — the resource identifier.
+        name: String,
+    },
 }
 
 impl BindingResource {
@@ -118,6 +127,7 @@ impl BindingResource {
             Self::K2Stream { .. } => ResourceKind::K2,
             Self::SendEmail { .. } => ResourceKind::Email,
             Self::VectorizeIndex { .. } => ResourceKind::Vectorize,
+            Self::Ai { .. } => ResourceKind::Ai,
         }
     }
 
@@ -135,6 +145,9 @@ impl BindingResource {
             // resource key (the signed props are the state).
             Self::SendEmail { name, .. } => name,
             Self::VectorizeIndex { id, .. } => id,
+            // Same story as send_email — a pure capability keyed by
+            // the binding name.
+            Self::Ai { name, .. } => name,
         }
     }
 }

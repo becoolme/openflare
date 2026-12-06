@@ -3017,6 +3017,7 @@ pub async fn translate_plane_bindings(
         ("unsafeEvals", "unsafe-eval", "UNSAFE_EVAL", "unsafe-eval"),
         ("images", "images", "IMAGES", "images"),
         ("browser", "browser", "BROWSER", "browser"),
+        ("ai", "workers-ai", "AI", "ai"),
     ] {
         let Some(value) = bindings.get(key) else {
             continue;

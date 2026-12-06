@@ -127,6 +127,26 @@ const config :Workerd.Config = (
       ],
       globalOutbound = (name = "of-no-network", entrypoint = "DenyAll"),
     )),
+    (name = "facade-ai", worker = (
+      compatibilityDate = "2026-09-08",
+      compatibilityFlags = ["experimental", "service_binding_extra_handlers"],
+      limits = (cpuMs = 1000, memoryMb = 128, subRequests = 8),
+      modules = [
+        (name = "facade/facade-ai.js", esModule = embed "sys/d53b2ef9e4658bd1e95d383a405a51ade9d0a67d88d59b8addd2950de069dd40"),
+        (name = "facade/ai-wire.js", esModule = embed "sys/a67255589ee0b8870aae15793764657e7bdc50a8c12d70ec24217b1f0ebded2d"),
+        (name = "facade/deadline.js", esModule = embed "sys/d925263ef73d0ce4655b8fce395403cddc9f67db4f121dadf44cbe3d475dfb94"),
+        (name = "facade/props.js", esModule = embed "sys/f89460a2990c7f42849f017de9e45e996b166a436ddc2916c6bb5f2e9f73e92c"),
+        (name = "facade/queue-wire.js", esModule = embed "sys/db902d3459ea30fbeb5296ffcffc096cf9a7447758a3e396da10dc940847abef"),
+        (name = "third_party/open-compute/facade/bindings/json-body.js", esModule = embed "sys/d1386702d201992e704b8218a5b37327d2ae27abd056076c1c942376be0e226c"),
+        (name = "third_party/open-compute/facade/loader/python-snapshot.js", esModule = embed "sys/97154655cb68c44d37f225a18d0bf995387da9b48f0c27356eb3239553951d55"),
+        (name = "third_party/open-compute/facade/loader/shared.js", esModule = embed "sys/ad6ec6871acd01776f6fe414510e0126266f15f95480ce1172c3fa34babfef6e"),
+        (name = "third_party/open-compute/facade/loader/snapshot.js", esModule = embed "sys/197e8b61660cae5b8829f707ea091adbc206f9ceec3a2bdb105ecbd65cde0a58"),
+      ],
+      bindings = [
+        (name = "BINDING_BACKEND", service = "binding-backend"),
+      ],
+      globalOutbound = (name = "of-no-network", entrypoint = "DenyAll"),
+    )),
     (name = "facade-assets", worker = (
       compatibilityDate = "2026-09-08",
       compatibilityFlags = ["experimental", "service_binding_extra_handlers"],
@@ -171,7 +191,7 @@ const config :Workerd.Config = (
       modules = [
         (name = "facade/facade-d1.js", esModule = embed "sys/28bd5fe09b3ee764bd52342aa8d5ac6c16f616b88d63de113b66e01a32a37866"),
         (name = "facade/d1-wire.js", esModule = embed "sys/e9ab1aef653954222e499b92243fbe45e47b39b6460abd61aacf64870c85189b"),
-        (name = "facade/deadline.js", esModule = embed "sys/e2179b8bad1a28e87f2fa5016361062adbb7a29c53183fcd9574bf6b2adc30ee"),
+        (name = "facade/deadline.js", esModule = embed "sys/d925263ef73d0ce4655b8fce395403cddc9f67db4f121dadf44cbe3d475dfb94"),
         (name = "facade/props.js", esModule = embed "sys/f89460a2990c7f42849f017de9e45e996b166a436ddc2916c6bb5f2e9f73e92c"),
         (name = "third_party/open-compute/facade/bindings/json-body.js", esModule = embed "sys/d1386702d201992e704b8218a5b37327d2ae27abd056076c1c942376be0e226c"),
         (name = "third_party/open-compute/facade/loader/python-snapshot.js", esModule = embed "sys/97154655cb68c44d37f225a18d0bf995387da9b48f0c27356eb3239553951d55"),
@@ -189,7 +209,7 @@ const config :Workerd.Config = (
       limits = (cpuMs = 1000, memoryMb = 128, subRequests = 8),
       modules = [
         (name = "facade/facade-email.js", esModule = embed "sys/4335174f6a26021f7bbe4a4f356c6a58382f354489c4b8bbfc3b0fc742db37b9"),
-        (name = "facade/deadline.js", esModule = embed "sys/e2179b8bad1a28e87f2fa5016361062adbb7a29c53183fcd9574bf6b2adc30ee"),
+        (name = "facade/deadline.js", esModule = embed "sys/d925263ef73d0ce4655b8fce395403cddc9f67db4f121dadf44cbe3d475dfb94"),
         (name = "facade/email-wire.js", esModule = embed "sys/e4e1c0344dc249c06b5bba4039c40e6d6a99108615320a5a253c5e3b8b80ad78"),
         (name = "facade/props.js", esModule = embed "sys/f89460a2990c7f42849f017de9e45e996b166a436ddc2916c6bb5f2e9f73e92c"),
         (name = "facade/queue-wire.js", esModule = embed "sys/db902d3459ea30fbeb5296ffcffc096cf9a7447758a3e396da10dc940847abef"),
@@ -243,7 +263,7 @@ const config :Workerd.Config = (
       limits = (cpuMs = 1000, memoryMb = 128, subRequests = 8),
       modules = [
         (name = "facade/facade-k2.js", esModule = embed "sys/750307159dcd7355ec31898877e4ae955a8a5302cb51a8a9a058f0bf0ab4f33c"),
-        (name = "facade/deadline.js", esModule = embed "sys/e2179b8bad1a28e87f2fa5016361062adbb7a29c53183fcd9574bf6b2adc30ee"),
+        (name = "facade/deadline.js", esModule = embed "sys/d925263ef73d0ce4655b8fce395403cddc9f67db4f121dadf44cbe3d475dfb94"),
         (name = "facade/k2-wire.js", esModule = embed "sys/3c9f375da84a973122b4c8d9004bb3016092eac126e0a43e3d320435f33f6b89"),
         (name = "facade/props.js", esModule = embed "sys/f89460a2990c7f42849f017de9e45e996b166a436ddc2916c6bb5f2e9f73e92c"),
         (name = "facade/queue-wire.js", esModule = embed "sys/db902d3459ea30fbeb5296ffcffc096cf9a7447758a3e396da10dc940847abef"),
@@ -330,7 +350,7 @@ const config :Workerd.Config = (
       limits = (cpuMs = 1000, memoryMb = 128, subRequests = 8),
       modules = [
         (name = "facade/facade-pg.js", esModule = embed "sys/1bf70b59b4bd38dae249dcaa1badb8dcd6c59d73ed6b468cb4f9d8699362f30d"),
-        (name = "facade/deadline.js", esModule = embed "sys/e2179b8bad1a28e87f2fa5016361062adbb7a29c53183fcd9574bf6b2adc30ee"),
+        (name = "facade/deadline.js", esModule = embed "sys/d925263ef73d0ce4655b8fce395403cddc9f67db4f121dadf44cbe3d475dfb94"),
         (name = "facade/props.js", esModule = embed "sys/f89460a2990c7f42849f017de9e45e996b166a436ddc2916c6bb5f2e9f73e92c"),
         (name = "third_party/open-compute/facade/bindings/json-body.js", esModule = embed "sys/d1386702d201992e704b8218a5b37327d2ae27abd056076c1c942376be0e226c"),
         (name = "third_party/open-compute/facade/loader/python-snapshot.js", esModule = embed "sys/97154655cb68c44d37f225a18d0bf995387da9b48f0c27356eb3239553951d55"),
@@ -348,7 +368,7 @@ const config :Workerd.Config = (
       limits = (cpuMs = 1000, memoryMb = 128, subRequests = 8),
       modules = [
         (name = "facade/facade-queue.js", esModule = embed "sys/f1f5e707bb17e4a2fe208294a869735a08f36fc0539a827cfd3bf2e24393ac6d"),
-        (name = "facade/deadline.js", esModule = embed "sys/e2179b8bad1a28e87f2fa5016361062adbb7a29c53183fcd9574bf6b2adc30ee"),
+        (name = "facade/deadline.js", esModule = embed "sys/d925263ef73d0ce4655b8fce395403cddc9f67db4f121dadf44cbe3d475dfb94"),
         (name = "facade/props.js", esModule = embed "sys/f89460a2990c7f42849f017de9e45e996b166a436ddc2916c6bb5f2e9f73e92c"),
         (name = "facade/queue-wire.js", esModule = embed "sys/db902d3459ea30fbeb5296ffcffc096cf9a7447758a3e396da10dc940847abef"),
         (name = "third_party/open-compute/facade/bindings/json-body.js", esModule = embed "sys/d1386702d201992e704b8218a5b37327d2ae27abd056076c1c942376be0e226c"),
@@ -402,7 +422,7 @@ const config :Workerd.Config = (
       limits = (cpuMs = 1000, memoryMb = 128, subRequests = 8),
       modules = [
         (name = "facade/facade-vectorize.js", esModule = embed "sys/f9f5dcfa6508f06789299954c87e689c72193606a88cd591f95171392c373853"),
-        (name = "facade/deadline.js", esModule = embed "sys/e2179b8bad1a28e87f2fa5016361062adbb7a29c53183fcd9574bf6b2adc30ee"),
+        (name = "facade/deadline.js", esModule = embed "sys/d925263ef73d0ce4655b8fce395403cddc9f67db4f121dadf44cbe3d475dfb94"),
         (name = "facade/props.js", esModule = embed "sys/f89460a2990c7f42849f017de9e45e996b166a436ddc2916c6bb5f2e9f73e92c"),
         (name = "facade/queue-wire.js", esModule = embed "sys/db902d3459ea30fbeb5296ffcffc096cf9a7447758a3e396da10dc940847abef"),
         (name = "facade/vectorize-wire.js", esModule = embed "sys/2d99121ee6ea90fa174d40bb2734e3f4a97e09a3f9447e39a9cbaf066aaa9550"),

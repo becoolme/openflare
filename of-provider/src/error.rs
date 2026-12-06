@@ -429,6 +429,7 @@ impl ProviderError {
             | ResourceKind::Queue
             | ResourceKind::K2
             | ResourceKind::Email
+            | ResourceKind::Ai
             | ResourceKind::Vectorize => {
                 matches!(self, Self::ResourceUnavailable)
             }

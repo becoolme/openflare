@@ -172,6 +172,10 @@ pub struct FacadeRefs {
     /// `BrowserBinding` entrypoint (CF `/v1/*` protocol → vendored
     /// kitesurf engine; no provider resource).
     pub browser: ServiceEndpoint,
+    /// `ai` bindings → wrapped `cloudflare-internal:ai-api` whose
+    /// inner `fetcher` service is this facade → provider's configured
+    /// upstream inference adapter.
+    pub ai: ServiceEndpoint,
 }
 
 /// A system module referenced by content digest (the artifact for a
@@ -641,6 +645,7 @@ pub fn render_tenant_config(input: &TenantRenderInput<'_>) -> Result<RenderedCon
         ("facades.ratelimit", &input.params.facades.ratelimit),
         ("facades.vectorize", &input.params.facades.vectorize),
         ("facades.browser", &input.params.facades.browser),
+        ("facades.ai", &input.params.facades.ai),
     ] {
         // An endpoint must resolve to a defined system worker — and can
         // never be an internal service (`binding-backend`/`outbound-network`
@@ -2012,6 +2017,9 @@ fn emit_binding(
         BindingDesired::Vectorize(v) => {
             emit_vectorize_binding(out, v, worker, input)?;
         }
+        BindingDesired::Ai(a) => {
+            emit_ai_binding(out, a, worker, input)?;
+        }
         BindingDesired::Ratelimit(r) => {
             emit_ratelimit_binding(out, r, worker, input)?;
         }
@@ -2623,6 +2631,44 @@ fn emit_vectorize_binding(
         capnp_text(&facade.entrypoint),
         capnp_text(&props),
         capnp_text(&v.index_id),
+    ));
+    Ok(())
+}
+
+/// `ai` — `wrapped` binding over `cloudflare-internal:ai-api`; the
+/// inner `fetcher` is facade-ai, which signs and forwards inference
+/// calls to the provider's ai route. No resource id travels in props
+/// (like send-email): the upstream model map and credentials are
+/// operator-level provider configuration, so the binding name alone
+/// is the resource key and `namespaceResourceId` carries the name.
+fn emit_ai_binding(
+    out: &mut String,
+    a: &snapshot_protocol::compute_desired::AiBinding,
+    worker: &WorkerDesired,
+    input: &TenantRenderInput<'_>,
+) -> Result<(), ConfigError> {
+    let props = String::from_utf8(canonical_bytes(&json!({
+        "bindingId": format!("{}~{}", worker.worker_id, a.name),
+        "descriptorSha256": worker.active_version.artifact_digest,
+        "instanceId": input.tenant.tenant_id,
+        "namespaceResourceId": a.name,
+        "permissions": {"read": a.permissions.read, "write": a.permissions.write},
+        "resourceSpecGeneration": input.revision,
+        "versionId": worker.active_version.version_id,
+        "workerId": worker.worker_id,
+    })))
+    .expect("canonical props are utf8");
+    let facade = &input.params.facades.ai;
+    out.push_str(&format!(
+        "        (name = {}, wrapped = (moduleName = {}, innerBindings = [
+            (name = \"fetcher\", service = (name = {}, entrypoint = {}, props = (json = {})))
+        ])),
+",
+        capnp_text(&a.name),
+        capnp_text("cloudflare-internal:ai-api"),
+        capnp_text(&facade.service),
+        capnp_text(&facade.entrypoint),
+        capnp_text(&props),
     ));
     Ok(())
 }
@@ -4025,6 +4071,7 @@ fn validate_params(params: &RuntimeParams) -> Result<(), ConfigError> {
         ("facades.assets", &params.facades.assets),
         ("facades.pg", &params.facades.pg),
         ("facades.vectorize", &params.facades.vectorize),
+        ("facades.ai", &params.facades.ai),
     ] {
         if !valid_service_name(&endpoint.service) {
             return Err(ConfigError::Identifier(field));

@@ -233,6 +233,23 @@ async fn run() -> ExitCode {
         },
         None => None,
     };
+    // Workers AI upstream adapter — `[ai]` config, same env-name secret
+    // discipline. Absent config → the run route 503s typed.
+    let ai_service: Option<Arc<of_provider::ai::AiService>> = match &config.ai {
+        Some(cfg) => match of_provider::ai::adapter_from_config(cfg) {
+            Ok((backend, sse_idle)) => Some(Arc::new(of_provider::ai::AiService {
+                backend,
+                model_map: cfg.models.clone(),
+                include_usage: cfg.include_usage,
+                sse_idle,
+            })),
+            Err(e) => {
+                tracing::error!(error = %e, "ai backend init failed");
+                return ExitCode::FAILURE;
+            }
+        },
+        None => None,
+    };
     // P1: PG backend is a pure credential-file reader — constructing it
     // never touches the network (lazy egress per request).
     let pg_backend = config.pg.as_ref().map(|pg| {
@@ -539,6 +556,7 @@ async fn run() -> ExitCode {
                 queue: queue_client.clone(),
                 k2: k2_client.clone(),
                 email: email_backend.clone(),
+                ai: ai_service.clone(),
                 pg: pg.clone(),
                 vectorize: vectorize.clone(),
             });

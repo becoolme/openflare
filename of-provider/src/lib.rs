@@ -13,6 +13,7 @@
 //! - [`unixsock`]: per-tenant unix listener hardening and serving.
 //! - [`config`]: typed provider configuration for the binary.
 
+pub mod ai;
 pub mod assets;
 pub mod assets_headers;
 pub mod assets_redirects;

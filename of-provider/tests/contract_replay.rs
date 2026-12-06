@@ -87,6 +87,7 @@ fn contract_service(fixture: &serde_json::Value) -> Arc<TenantService> {
         queue: None,
         k2: None,
         email: None,
+        ai: None,
         pg: None,
         vectorize: None,
     })
