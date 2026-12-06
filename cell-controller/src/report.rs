@@ -2082,6 +2082,32 @@ of_tenant_memory_rss_bytes{{tenant_id="team"}} 1024
             .any(|d| d.class_name == "Shared" && d.worker_id == "worker-b"));
         assert!(plan.d1.is_empty());
         assert!(plan.queues.is_empty());
+
+        // D1 Query Insights is per-database signed desired state: only the
+        // explicitly marked database id is passed to the stats collector's
+        // shape-renewal list.
+        let mut payload = envelope["payload"].clone();
+        payload["tenants"][0]["workers"][0]["bindings"] = serde_json::json!([
+            {
+                "type":"d1",
+                "name":"DB",
+                "databaseId":"b".repeat(26),
+                "epoch":1,
+                "permissions":{"read":true,"write":true},
+                "queryInsights":true
+            },
+            {
+                "type":"d1",
+                "name":"DB2",
+                "databaseId":"c".repeat(26),
+                "epoch":1,
+                "permissions":{"read":true,"write":true}
+            }
+        ]);
+        let desired: ComputeDesired = serde_json::from_value(payload).unwrap();
+        let plan = ReportPlan::from_desired(&desired);
+        assert_eq!(plan.d1, vec!["b".repeat(26), "c".repeat(26)]);
+        assert_eq!(plan.d1_shapes, vec!["b".repeat(26)]);
     }
 
     struct MemoryIo {
