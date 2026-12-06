@@ -24,6 +24,8 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use async_trait::async_trait;
+use base64::Engine;
 use chrono::{DateTime, Utc};
 use serde::Deserialize;
 use snapshot_protocol::compute_desired::{BindingDesired, ComputeDesired};
@@ -39,6 +41,13 @@ const MAX_URL_CHARS: usize = 2048;
 const MAX_HOST_CHARS: usize = 253;
 const MAX_ERROR_CHARS: usize = 512;
 const MAX_CONTENT_TYPE_CHARS: usize = 128;
+const RUNNER_RESPONSE_OVERHEAD_BYTES: usize = 64 * 1024;
+const DEFAULT_MAX_ARTIFACT_BYTES: usize = 8 * 1024 * 1024;
+const MAX_ARTIFACT_BYTES: usize = 16 * 1024 * 1024;
+pub const BROWSER_RUN_ARTIFACT_KIND: &str = "plane-browser-run-artifact";
+pub const ARTIFACT_SHA256_HEADER: &str = "x-openflare-browser-artifact-sha256";
+pub const ARTIFACT_BYTES_HEADER: &str = "x-openflare-browser-artifact-bytes";
+pub const ARTIFACT_CONTENT_TYPE_HEADER: &str = "x-openflare-browser-artifact-content-type";
 
 pub fn is_browser_run_kind(kind: &str) -> bool {
     kind == BROWSER_RUN_KIND
@@ -78,7 +87,9 @@ pub enum BrowserRunExecution {
 /// loopback HTTP because production runs cell-controller in the same pod /
 /// network namespace as vrt-host; accepting a remote base would make this a
 /// confused-deputy primitive. `maxResultBytes` bounds the serialized JSON
-/// result before it enters the op journal.
+/// result before it enters the op journal. Larger truthful outputs move to
+/// the plane artifact side channel, bounded as decoded bytes by
+/// `maxArtifactBytes`; they are never truncated to fit the journal.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct BrowserRunConfig {
@@ -87,6 +98,8 @@ pub struct BrowserRunConfig {
     pub timeout_ms: u64,
     #[serde(default = "default_max_result_bytes")]
     pub max_result_bytes: usize,
+    #[serde(default = "default_max_artifact_bytes")]
+    pub max_artifact_bytes: usize,
 }
 
 fn default_timeout_ms() -> u64 {
@@ -94,6 +107,9 @@ fn default_timeout_ms() -> u64 {
 }
 fn default_max_result_bytes() -> usize {
     1024 * 1024
+}
+fn default_max_artifact_bytes() -> usize {
+    DEFAULT_MAX_ARTIFACT_BYTES
 }
 
 #[derive(Debug, Deserialize)]
@@ -224,14 +240,24 @@ fn validate_action_input(input: &serde_json::Value) -> Result<(), &'static str> 
     Ok(())
 }
 
-/// Project the runner response into the exact quick-action result contract.
+/// Validated runner output. `body` is the exact wire string used by the
+/// inline JSON contract; `bytes` is the decoded binary payload (or the UTF-8
+/// bytes for content) used by the artifact side channel and its integrity
+/// digest. The two forms are never mixed: a reference result omits `body`.
+struct ValidatedRunnerResult {
+    content_type: String,
+    encoding: String,
+    body: String,
+    bytes: Vec<u8>,
+}
+
+/// Project the runner response into the exact quick-action input contract.
 /// Unknown fields never enter the durable op journal; missing or conflicting
 /// required fields mean the runner is not speaking the platform contract.
-fn whitelisted_result(
+fn validate_runner_result(
     value: serde_json::Value,
     action: &str,
-    max_result_bytes: usize,
-) -> Result<serde_json::Value, &'static str> {
+) -> Result<ValidatedRunnerResult, &'static str> {
     let obj = value.as_object().ok_or("runner result must be an object")?;
     if obj.get("ok").and_then(|v| v.as_bool()) != Some(true) {
         return Err("runner result malformed");
@@ -273,26 +299,142 @@ fn whitelisted_result(
         .get("body")
         .and_then(|v| v.as_str())
         .ok_or("runner result malformed")?;
-    let out = serde_json::json!({
+    let bytes = if encoding == "base64" {
+        base64::engine::general_purpose::STANDARD
+            .decode(body.as_bytes())
+            .map_err(|_| "runner result body encoding invalid")?
+    } else {
+        body.as_bytes().to_vec()
+    };
+    Ok(ValidatedRunnerResult {
+        content_type: content_type.to_string(),
+        encoding: encoding.to_string(),
+        body: body.to_string(),
+        bytes,
+    })
+}
+
+fn inline_result(validated: &ValidatedRunnerResult, action: &str) -> serde_json::Value {
+    serde_json::json!({
         "ok": true,
         "action": action,
-        "contentType": content_type,
-        "encoding": encoding,
-        "body": body,
-    });
-    if serde_json::to_vec(&out)
-        .map(|v| v.len() > max_result_bytes)
-        .unwrap_or(true)
-    {
-        return Err("runner result too large");
+        "contentType": validated.content_type,
+        "encoding": validated.encoding,
+        "body": validated.body,
+    })
+}
+
+/// Upper bound for the runner's JSON response. Binary quick-action bytes
+/// inflate by exactly 4/3 in base64; ordinary UTF-8 HTML is well below this
+/// bound too. The margin covers the small object envelope while keeping a
+/// hostile or malformed runner from streaming unbounded JSON into memory.
+fn runner_response_budget(max_result_bytes: usize, max_artifact_bytes: usize) -> usize {
+    let encoded = max_artifact_bytes
+        .saturating_add(2)
+        .saturating_div(3)
+        .saturating_mul(4);
+    max_result_bytes
+        .max(encoded)
+        .saturating_add(RUNNER_RESPONSE_OVERHEAD_BYTES)
+}
+
+/// One decoded quick-action artifact uploaded outside the op journal.
+pub struct BrowserRunArtifact {
+    pub op_id: String,
+    pub content_type: String,
+    pub bytes: Vec<u8>,
+    pub sha256: String,
+}
+
+/// Control-plane artifact side channel. Implementations must make the bytes
+/// durable/queryable before returning success; the executor only then mints
+/// a reference result, so an ack never points at bytes that were not accepted.
+#[async_trait]
+pub trait BrowserRunArtifactSink: Send + Sync {
+    async fn upload(&self, artifact: BrowserRunArtifact) -> Result<(), String>;
+}
+
+/// HTTP artifact uploader using the same scoped cell credential as op pull/ack.
+pub struct HttpBrowserRunArtifactSink {
+    base_url: String,
+    cell_id: String,
+    http: reqwest::Client,
+    token: String,
+}
+
+impl HttpBrowserRunArtifactSink {
+    pub fn new(
+        base_url: &str,
+        cell_id: &str,
+        token: String,
+        timeout: Duration,
+    ) -> Result<Self, String> {
+        reqwest::Url::parse(base_url).map_err(|e| format!("browser artifact base: {e}"))?;
+        if !valid_id(cell_id) {
+            return Err("browser artifact cell id is invalid".into());
+        }
+        let http = reqwest::Client::builder()
+            .timeout(timeout)
+            .connect_timeout(timeout.min(Duration::from_secs(2)))
+            .build()
+            .map_err(|e| format!("browser artifact http client: {e}"))?;
+        Ok(Self {
+            base_url: base_url.trim_end_matches('/').to_string(),
+            cell_id: cell_id.to_string(),
+            http,
+            token,
+        })
     }
-    Ok(out)
+
+    fn url(&self, op_id: &str) -> String {
+        format!(
+            "{}/api/internal/clusters/{}/vrt/browser-run-artifacts/{}",
+            self.base_url, self.cell_id, op_id
+        )
+    }
+}
+
+#[async_trait]
+impl BrowserRunArtifactSink for HttpBrowserRunArtifactSink {
+    async fn upload(&self, artifact: BrowserRunArtifact) -> Result<(), String> {
+        if !valid_id(&artifact.op_id) {
+            return Err("browser artifact op id is invalid".into());
+        }
+        let response = self
+            .http
+            .put(self.url(&artifact.op_id))
+            .bearer_auth(&self.token)
+            .header(reqwest::header::CONTENT_TYPE, "application/octet-stream")
+            .header(ARTIFACT_SHA256_HEADER, artifact.sha256.as_str())
+            .header(ARTIFACT_BYTES_HEADER, artifact.bytes.len().to_string())
+            .header(ARTIFACT_CONTENT_TYPE_HEADER, artifact.content_type.as_str())
+            .body(artifact.bytes)
+            .send()
+            .await
+            .map_err(|e| format!("browser artifact upload transport failed: {e}"))?;
+        let status = response.status();
+        if !status.is_success() {
+            return Err(
+                if status == reqwest::StatusCode::NOT_FOUND
+                    || status == reqwest::StatusCode::METHOD_NOT_ALLOWED
+                    || status == reqwest::StatusCode::NOT_IMPLEMENTED
+                {
+                    format!("control plane has no browser artifact endpoint (HTTP {status})")
+                } else {
+                    format!("browser artifact upload rejected: HTTP {status}")
+                },
+            );
+        }
+        Ok(())
+    }
 }
 
 pub struct BrowserRunExecutor {
     ingress_base: String,
     http: reqwest::Client,
     max_result_bytes: usize,
+    max_artifact_bytes: usize,
+    artifact_sink: Option<Arc<dyn BrowserRunArtifactSink>>,
     /// Identity of the one co-located pod whose tenant ingress
     /// `ingress_base` reaches. Production wiring refuses multi-pod cells:
     /// one loopback base cannot rendezvous across several host pods.
@@ -313,12 +455,16 @@ impl BrowserRunExecutor {
         if config.timeout_ms == 0 || config.timeout_ms > 120_000 {
             return Err("browser_run timeoutMs must be 1..120000".to_string());
         }
-        // The control plane's cell-op ack endpoint reads at most 2 MiB,
-        // including the ack envelope and JSON escaping. Keep results well
-        // below that boundary; larger screenshots/PDFs need a future artifact
-        // handoff rather than silent redelivery loops.
+        // Inline results enter the durable op journal and the ack JSON.
+        // Keep that channel small; larger outputs use the artifact side
+        // channel instead of inflating the journal or being truncated.
         if config.max_result_bytes == 0 || config.max_result_bytes > 1024 * 1024 {
             return Err("browser_run maxResultBytes must be 1..1048576".to_string());
+        }
+        if config.max_artifact_bytes == 0 || config.max_artifact_bytes > MAX_ARTIFACT_BYTES {
+            return Err(format!(
+                "browser_run maxArtifactBytes must be 1..{MAX_ARTIFACT_BYTES}"
+            ));
         }
         let timeout = Duration::from_millis(config.timeout_ms);
         let http = reqwest::Client::builder()
@@ -331,6 +477,8 @@ impl BrowserRunExecutor {
             ingress_base,
             http,
             max_result_bytes: config.max_result_bytes,
+            max_artifact_bytes: config.max_artifact_bytes,
+            artifact_sink: None,
             pod_id: pod_id.to_string(),
             exclusions: None,
             lease: None,
@@ -349,6 +497,13 @@ impl BrowserRunExecutor {
         ttl: chrono::Duration,
     ) -> Self {
         self.lease = Some((lease, holder, ttl));
+        self
+    }
+
+    /// Attach the control-plane artifact side channel. Inline-sized results
+    /// keep the original contract even when this is present.
+    pub fn with_artifact_sink(mut self, sink: Arc<dyn BrowserRunArtifactSink>) -> Self {
+        self.artifact_sink = Some(sink);
         self
     }
 
@@ -529,18 +684,69 @@ impl BrowserRunExecutor {
                 &format!("runner rejected action: HTTP {}", status.as_u16()),
             ));
         }
-        match Self::bounded_json(response, self.max_result_bytes).await {
-            Ok(result) => match whitelisted_result(result, &action, self.max_result_bytes) {
-                Ok(result) => BrowserRunExecution::Terminal(CellOpAck {
-                    seq: op.seq,
-                    status: "DONE",
-                    result: Some(result),
-                    error: None,
-                }),
-                Err(e) => BrowserRunExecution::Terminal(failed(op, e)),
-            },
-            Err(e) => BrowserRunExecution::Terminal(failed(op, e)),
+        let response_budget =
+            runner_response_budget(self.max_result_bytes, self.max_artifact_bytes);
+        let runner_value = match Self::bounded_json(response, response_budget).await {
+            Ok(v) => v,
+            Err(e) => return BrowserRunExecution::Terminal(failed(op, e)),
+        };
+        let validated = match validate_runner_result(runner_value, &action) {
+            Ok(v) => v,
+            Err(e) => return BrowserRunExecution::Terminal(failed(op, e)),
+        };
+        let inline = inline_result(&validated, &action);
+        let inline_len = match serde_json::to_vec(&inline) {
+            Ok(v) => v.len(),
+            Err(_) => return BrowserRunExecution::Terminal(failed(op, "runner result malformed")),
+        };
+        if inline_len <= self.max_result_bytes {
+            return BrowserRunExecution::Terminal(CellOpAck {
+                seq: op.seq,
+                status: "DONE",
+                result: Some(inline),
+                error: None,
+            });
         }
+        if validated.bytes.len() > self.max_artifact_bytes {
+            return BrowserRunExecution::Terminal(failed(
+                op,
+                "runner result exceeds artifact byte budget",
+            ));
+        }
+        let Some(sink) = &self.artifact_sink else {
+            return BrowserRunExecution::Terminal(failed(op, "runner result too large"));
+        };
+        use sha2::Digest;
+        let sha256 = hex::encode(sha2::Sha256::digest(&validated.bytes));
+        let artifact_len = validated.bytes.len();
+        let artifact_content_type = validated.content_type.clone();
+        let artifact = BrowserRunArtifact {
+            op_id: op.id.clone(),
+            content_type: artifact_content_type.clone(),
+            bytes: validated.bytes,
+            sha256: sha256.clone(),
+        };
+        if let Err(e) = sink.upload(artifact).await {
+            return BrowserRunExecution::Terminal(failed(op, &e));
+        }
+        let result = serde_json::json!({
+            "ok": true,
+            "action": action,
+            "contentType": artifact_content_type,
+            "encoding": "artifact",
+            "bodyBytes": artifact_len,
+            "bodySha256": sha256,
+            "bodyRef": {
+                "kind": BROWSER_RUN_ARTIFACT_KIND,
+                "opId": op.id,
+            },
+        });
+        BrowserRunExecution::Terminal(CellOpAck {
+            seq: op.seq,
+            status: "DONE",
+            result: Some(result),
+            error: None,
+        })
     }
 }
 
@@ -604,7 +810,7 @@ mod tests {
     }
 
     #[test]
-    fn result_whitelist_enforces_action_contract_and_budget() {
+    fn runner_result_validation_enforces_action_contract() {
         let good = serde_json::json!({
             "ok": true,
             "action": "content",
@@ -613,7 +819,8 @@ mod tests {
             "body": "<h1>x</h1>",
             "secret": "dropped",
         });
-        let out = whitelisted_result(good, "content", 1024).unwrap();
+        let validated = validate_runner_result(good, "content").unwrap();
+        let out = inline_result(&validated, "content");
         assert_eq!(out["body"], "<h1>x</h1>");
         assert!(out.get("secret").is_none());
         for (value, action) in [
@@ -633,20 +840,13 @@ mod tests {
                 serde_json::json!({"ok": true, "action": "pdf", "contentType": "application/pdf", "encoding": "base64"}),
                 "pdf",
             ),
+            (
+                serde_json::json!({"ok": true, "action": "pdf", "contentType": "application/pdf", "encoding": "base64", "body": "not base64!"}),
+                "pdf",
+            ),
         ] {
-            assert!(whitelisted_result(value, action, 1024).is_err());
+            assert!(validate_runner_result(value, action).is_err());
         }
-        let large = serde_json::json!({
-            "ok": true,
-            "action": "content",
-            "contentType": "text/html",
-            "encoding": "utf8",
-            "body": "x".repeat(2048),
-        });
-        assert_eq!(
-            whitelisted_result(large, "content", 128).err(),
-            Some("runner result too large")
-        );
     }
 
     const WORKER: &str = "team:of-browser-run-runner";
@@ -710,6 +910,7 @@ mod tests {
                 ingress_base: base,
                 timeout_ms: 2_000,
                 max_result_bytes: 1024 * 1024,
+                max_artifact_bytes: DEFAULT_MAX_ARTIFACT_BYTES,
             },
             "pod-0",
         )
@@ -786,6 +987,97 @@ mod tests {
         assert!(lower
             .contains("x-openflare-browser-run-token: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"));
         assert!(request.contains("\"action\":\"content\""), "{request}");
+    }
+
+    #[derive(Default)]
+    struct MemoryArtifactSink {
+        uploads: std::sync::Mutex<Vec<(String, String, Vec<u8>, String)>>,
+    }
+
+    #[async_trait]
+    impl BrowserRunArtifactSink for MemoryArtifactSink {
+        async fn upload(&self, artifact: BrowserRunArtifact) -> Result<(), String> {
+            self.uploads.lock().unwrap().push((
+                artifact.op_id,
+                artifact.content_type,
+                artifact.bytes,
+                artifact.sha256,
+            ));
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn large_result_uploads_artifact_and_acks_honest_reference() {
+        let host = expected_runner_host(WORKER);
+        let raw: Vec<u8> = (0..2048u32).map(|i| (i * 31 % 251) as u8).collect();
+        let encoded = base64::engine::general_purpose::STANDARD.encode(&raw);
+        let runner_body = serde_json::json!({
+            "ok": true,
+            "action": "screenshot",
+            "contentType": "image/png",
+            "encoding": "base64",
+            "body": encoded,
+        })
+        .to_string();
+        let (base, _requests) = runner_server("200 OK", runner_body).await;
+        let sink = std::sync::Arc::new(MemoryArtifactSink::default());
+        let mut exec = executor(base).with_artifact_sink(sink.clone());
+        exec.max_result_bytes = 128;
+        let mut large_op = op(host);
+        large_op.payload["action"] = serde_json::json!("screenshot");
+        let d = desired(true, true);
+        let out = exec
+            .execute(&large_op, Some(&d), future_desired_expiry())
+            .await;
+        let BrowserRunExecution::Terminal(ack) = out else {
+            panic!("large runner response must terminate");
+        };
+        assert_eq!(ack.status, "DONE");
+        let result = ack.result.unwrap();
+        assert_eq!(result["encoding"], "artifact");
+        assert_eq!(result["bodyBytes"], raw.len());
+        assert_eq!(result["bodyRef"]["kind"], BROWSER_RUN_ARTIFACT_KIND);
+        assert_eq!(result["bodyRef"]["opId"], large_op.id);
+        assert!(result.get("body").is_none());
+        let uploads = sink.uploads.lock().unwrap();
+        assert_eq!(uploads.len(), 1);
+        assert_eq!(uploads[0].1, "image/png");
+        assert_eq!(uploads[0].2, raw);
+        use sha2::Digest;
+        assert_eq!(
+            uploads[0].3,
+            hex::encode(sha2::Sha256::digest(&uploads[0].2))
+        );
+        assert_eq!(result["bodySha256"], uploads[0].3);
+    }
+
+    #[tokio::test]
+    async fn overlarge_result_without_sink_is_an_honest_failure() {
+        let host = expected_runner_host(WORKER);
+        let encoded = base64::engine::general_purpose::STANDARD.encode(vec![7u8; 1024]);
+        let runner_body = serde_json::json!({
+            "ok": true,
+            "action": "screenshot",
+            "contentType": "image/png",
+            "encoding": "base64",
+            "body": encoded,
+        })
+        .to_string();
+        let (base, _requests) = runner_server("200 OK", runner_body).await;
+        let mut exec = executor(base);
+        exec.max_result_bytes = 128;
+        let mut large_op = op(host);
+        large_op.payload["action"] = serde_json::json!("screenshot");
+        let d = desired(true, true);
+        let BrowserRunExecution::Terminal(ack) = exec
+            .execute(&large_op, Some(&d), future_desired_expiry())
+            .await
+        else {
+            panic!("oversized runner response must terminate");
+        };
+        assert_eq!(ack.status, "FAILED");
+        assert_eq!(ack.error.as_deref(), Some("runner result too large"));
     }
 
     #[tokio::test]
