@@ -83,7 +83,58 @@
           "t"
         ],
         "indexCount": 0,
-        "userVersion": 0
+        "userVersion": 0,
+        "queries": {
+          "reads": 41,
+          "writes": 7,
+          "rowsRead": 812,
+          "rowsWritten": 19,
+          "errors": {
+            "constraint": 1,
+            "syntax": 0,
+            "timeout": 0,
+            "busy": 0,
+            "other": 0
+          },
+          "latency": {
+            "count": 48,
+            "sumSeconds": 0.173,
+            "buckets": [
+              {
+                "le": 0.001,
+                "count": 20
+              },
+              {
+                "le": 0.005,
+                "count": 40
+              },
+              {
+                "le": 0.01,
+                "count": 44
+              },
+              {
+                "le": 0.05,
+                "count": 47
+              },
+              {
+                "le": 0.1,
+                "count": 48
+              },
+              {
+                "le": 0.5,
+                "count": 48
+              },
+              {
+                "le": 1.0,
+                "count": 48
+              },
+              {
+                "le": 5.0,
+                "count": 48
+              }
+            ]
+          }
+        }
       }
     },
     "queues": {

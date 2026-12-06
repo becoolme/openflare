@@ -1287,6 +1287,14 @@ impl RusqliteEngine {
                              params_input: Option<&[SqlValue]>|
          -> Result<QueryResult, EngineError> {
             if is_transaction_control_statement(sql) {
+                // Engine policy rejection before execution: counted as an
+                // errored statement of class `other` (the client did send a
+                // statement and it did not complete).
+                crate::qstats::record_error(
+                    &self.database_id,
+                    sql,
+                    crate::qstats::ErrorClass::Other,
+                );
                 return Err(EngineError::Message(
                     "transaction control statements are managed by the engine".into(),
                 ));
@@ -1296,8 +1304,12 @@ impl RusqliteEngine {
             let before_size = Self::size_after(&tx, &internal);
             let before_rowid = tx.last_insert_rowid();
 
-            let run = (|| -> Result<(serde_json::Value, i64), EngineError> {
+            let run = (|| -> Result<(serde_json::Value, i64, bool), EngineError> {
                 let mut st = tx.prepare(sql).map_err(EngineError::Sqlite)?;
+                // sqlite3_stmt_readonly: false covers INSERT/UPDATE/DELETE,
+                // DDL and write-pragmas — the write side of the read/write
+                // split is sqlite's own verdict, not the endpoint used.
+                let readonly = st.readonly();
                 let cols: Vec<String> = st.column_names().iter().map(|s| s.to_string()).collect();
                 let params: Vec<Value> = params_input
                     .unwrap_or_default()
@@ -1342,20 +1354,44 @@ impl RusqliteEngine {
                     }
                     _ => serde_json::Value::Array(rows),
                 };
-                Ok((results, nrows))
+                Ok((results, nrows, readonly))
             })();
 
-            let (results, nrows) = run?;
+            let (results, nrows, readonly) = match run {
+                Ok(v) => v,
+                Err(e) => {
+                    // The statement did not complete: one error observation
+                    // by primary-code class, no latency/row fabrication.
+                    crate::qstats::record_error(
+                        &self.database_id,
+                        sql,
+                        crate::qstats::classify_error(&e),
+                    );
+                    return Err(e);
+                }
+            };
             let after_changes = tx.total_changes() as i64;
             let after_size = Self::size_after(&tx, &internal);
             let after_rowid = tx.last_insert_rowid();
             let changes = after_changes - before_changes;
+            let elapsed_secs = t0.elapsed().as_secs_f64();
+            // Per-database control-plane query metrics. The same numbers the
+            // wire meta reports, so the aggregate can never diverge from what
+            // the caller was told.
+            crate::qstats::record_statement(
+                &self.database_id,
+                sql,
+                readonly,
+                nrows.max(0) as u64,
+                changes.max(0) as u64,
+                elapsed_secs,
+            );
             Ok(QueryResult {
                 success: true,
                 results,
                 meta: Meta {
                     served_by: self.served_by.clone(),
-                    duration: t0.elapsed().as_secs_f64() * 1000.0,
+                    duration: elapsed_secs * 1000.0,
                     changes,
                     last_row_id: after_rowid,
                     changed_db: changes != 0
@@ -1377,6 +1413,14 @@ impl RusqliteEngine {
             // Text pre-check for `VACUUM`/`VACUUM INTO` statements (the authorizer has no VACUUM
             // action code; a bare VACUUM's internal Attach{''} is indistinguishable from a user ATTACH)
             if security::looks_like_vacuum(&q.sql) {
+                // Policy rejection before expansion: one error observation of
+                // class `other` for the entry, consistent with the
+                // transaction-control rejection inside run_statement.
+                crate::qstats::record_error(
+                    &self.database_id,
+                    &q.sql,
+                    crate::qstats::ErrorClass::Other,
+                );
                 failed = Some(EngineError::Message(
                     "not authorized: VACUUM is disabled".into(),
                 ));
@@ -1392,7 +1436,18 @@ impl RusqliteEngine {
                 let (consumed, has_statement) = match sqlite_first_statement_span(&tx, rest) {
                     Ok(span) => span,
                     Err(e) => {
-                        failed = Some(self.normalize_error(e));
+                        // Prepare/parse failures surface here (the span scan
+                        // compiles the first statement), never inside
+                        // run_statement — count them or syntax errors would
+                        // be invisible. `rest` leads with the failing
+                        // statement; the fingerprint caps the tail.
+                        let e = self.normalize_error(e);
+                        crate::qstats::record_error(
+                            &self.database_id,
+                            rest,
+                            crate::qstats::classify_error(&e),
+                        );
+                        failed = Some(e);
                         break 'batch;
                     }
                 };

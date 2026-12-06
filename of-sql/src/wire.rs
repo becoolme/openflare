@@ -1060,6 +1060,11 @@ struct StatsRequest {
     d1: Vec<String>,
     #[serde(default)]
     queues: Vec<String>,
+    /// Query Insights foundation (openflare-control #259): include the
+    /// bounded per-shape breakdown per database. Off by default so nothing
+    /// periodic carries shape text; only explicit consumers opt in.
+    #[serde(default)]
+    include_shapes: bool,
 }
 
 const STATS_MAX_IDS: usize = 500;
@@ -1150,6 +1155,7 @@ async fn stats_handler(State(state): State<AppState>, request: axum::extract::Re
     if !req.d1.is_empty() {
         let registry = state.registry.clone();
         let ids = req.d1.clone();
+        let include_shapes = req.include_shapes;
         let joined = tokio::task::spawn_blocking(move || {
             let mut out = Vec::with_capacity(ids.len());
             for id in ids {
@@ -1159,7 +1165,23 @@ async fn stats_handler(State(state): State<AppState>, request: axum::extract::Re
                 }
                 match registry.get(crate::paths::ResourceKind::D1, &id) {
                     Ok(engine) => match engine.stats_sync() {
-                        Ok(s) => out.push(json!({"databaseId": id, "stats": s})),
+                        Ok(s) => {
+                            let mut stats = serde_json::to_value(&s).unwrap_or_else(|_| json!({}));
+                            // Cumulative per-process query counters. Absent
+                            // (never observed a statement) is distinct from
+                            // zero: the consumer treats absence as "no data".
+                            if let Some(q) = crate::qstats::snapshot(&id) {
+                                stats["queries"] = serde_json::to_value(&q)
+                                    .unwrap_or_else(|_| json!(null));
+                            }
+                            if include_shapes {
+                                stats["queryShapes"] = serde_json::to_value(
+                                    crate::qstats::shapes_snapshot(&id),
+                                )
+                                .unwrap_or_else(|_| json!(null));
+                            }
+                            out.push(json!({"databaseId": id, "stats": stats}));
+                        }
                         Err(e) => out.push(json!({"databaseId": id, "error": error_body(&e)})),
                     },
                     Err(e) => out.push(json!({"databaseId": id, "error": error_body(&e)})),
@@ -1206,7 +1228,17 @@ async fn stats_handler(State(state): State<AppState>, request: axum::extract::Re
         .header(header::CONTENT_TYPE, "application/json")
         .header(header::CACHE_CONTROL, "no-store")
         .body(Body::from(
-            json!({"success": true, "databases": databases, "queues": queues}).to_string(),
+            json!({
+                "success": true,
+                "databases": databases,
+                "queues": queues,
+                // Counter-reset detection for the cumulative per-process
+                // query counters: constant within a process, always different
+                // across a restart (same role as the pods'
+                // processStartTimeSeconds in the cell report).
+                "processStartedAtMs": crate::qstats::process_started_at_ms(),
+            })
+            .to_string(),
         ))
         .unwrap()
 }

@@ -315,6 +315,47 @@ pub struct D1Stats {
     pub tables: Vec<String>,
     pub index_count: i64,
     pub user_version: i64,
+    /// Per-window query counters, absent when the data plane is too old to
+    /// count queries (vs. present-and-zero, which means observed-but-idle).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub queries: Option<D1QueryReport>,
+}
+
+/// Query errors by primary SQLite result-code class. Transaction-control and
+/// VACUUM rejections (which never execute) land in `other`.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct D1QueryErrors {
+    pub constraint: u64,
+    pub syntax: u64,
+    pub timeout: u64,
+    pub busy: u64,
+    pub other: u64,
+}
+
+/// One window's query counters for a database: deltas since the previous
+/// report, never process-lifetime values. The cell differences the data
+/// plane's cumulative counters so the control plane never has to guess a
+/// reset; a re-baseline (first sighting, vrt-sql restart, backwards counter)
+/// contributes the current value once, never a negative.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct D1QueryReport {
+    /// Statements SQLite's own `sqlite3_stmt_readonly` verdict classed as
+    /// read-only. Everything else (writes, DDL, write pragmas) is a write.
+    pub reads: u64,
+    pub writes: u64,
+    /// Rows materialized into result sets — not rows examined; SQLite does
+    /// not expose an examined count per statement.
+    pub rows_read: u64,
+    /// `total_changes` delta across the statement.
+    pub rows_written: u64,
+    /// Failed statements by class. Errors contribute no latency sample: the
+    /// statement did not complete, so a duration would be fabricated.
+    pub errors: D1QueryErrors,
+    /// Execution latency of completed statements, cumulative `le` buckets in
+    /// seconds — the same shape worker `requestDuration` consumers read.
+    pub latency: Histogram,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
@@ -766,6 +807,127 @@ struct TenantAcc {
     do_storage: BTreeMap<String, DoStorage>,
 }
 
+// ======================= d1 query counter deltas =======================
+
+/// Latency bucket entries trusted from one database document. The data plane
+/// emits a fixed 8-bound layout; anything beyond is junk input, dropped
+/// rather than propagated.
+const MAX_LATENCY_BUCKETS: usize = 64;
+
+/// Per-database query counter baselines plus the vrt-sql process identity
+/// they belong to.
+#[derive(Debug, Default)]
+struct D1QueryState {
+    process_started_at_ms: Option<i64>,
+    last: BTreeMap<String, OfDbQueryCounters>,
+}
+
+impl D1QueryState {
+    /// Difference one database's cumulative counters against its baseline and
+    /// commit the new baseline. A change in the vrt-sql process identity
+    /// re-baselines every database: post-restart counters can exceed
+    /// pre-restart ones inside one window, so a plain backwards check is not
+    /// enough.
+    fn diff_and_commit(
+        &mut self,
+        database_id: &str,
+        cur: &OfDbQueryCounters,
+        process_started_at_ms: Option<i64>,
+    ) -> D1QueryReport {
+        let same_process = self.process_started_at_ms == process_started_at_ms;
+        let prev = if same_process {
+            self.last.get(database_id)
+        } else {
+            None
+        };
+        let report = diff_query_counters(cur, prev);
+        self.process_started_at_ms = process_started_at_ms;
+        self.last.insert(database_id.to_string(), cur.clone());
+        report
+    }
+}
+
+/// Window delta between two cumulative snapshots. No usable baseline (first
+/// sighting, process restart) contributes the current value: per-database
+/// accumulators are born at zero with the database's first use in the
+/// process, so the lifetime value is the honest window contribution in every
+/// case but a runtime LRU eviction, which re-counts once and self-corrects.
+/// A backwards counter (manual reset/overflow) contributes the new value,
+/// bounded — the same rule pod counters use.
+fn diff_query_counters(
+    cur: &OfDbQueryCounters,
+    prev: Option<&OfDbQueryCounters>,
+) -> D1QueryReport {
+    let scalar = |pick: fn(&OfDbQueryCounters) -> u64| {
+        let c = pick(cur);
+        match prev {
+            Some(p) if c >= pick(p) => c - pick(p),
+            Some(_) => c,
+            None => c,
+        }
+    };
+    let sum_seconds = {
+        let c = cur.latency_sum_seconds;
+        let d = match prev {
+            Some(p) if c >= p.latency_sum_seconds => c - p.latency_sum_seconds,
+            _ => c,
+        };
+        // A non-finite sum cannot cross the wire (serde_json emits null,
+        // which the control plane's strict schema rejects — poisoning the
+        // whole report). Zero it instead; the data plane never produces one.
+        if d.is_finite() {
+            d
+        } else {
+            0.0
+        }
+    };
+    let mut buckets: Vec<Bucket> = Vec::new();
+    for b in cur.latency_buckets.iter().take(MAX_LATENCY_BUCKETS) {
+        if !b.le.is_finite() {
+            continue;
+        }
+        let prev_count = prev.and_then(|p| {
+            p.latency_buckets
+                .iter()
+                .find(|x| x.le == b.le)
+                .map(|x| x.count)
+        });
+        let count = match prev_count {
+            Some(p) if b.count >= p => b.count - p,
+            Some(_) => b.count,
+            None => b.count,
+        };
+        buckets.push(Bucket { le: b.le, count });
+    }
+    buckets.sort_by(|a, b| a.le.total_cmp(&b.le));
+    // Differencing two ascending cumulative histograms yields an ascending
+    // cumulative histogram; lift regardless so junk input cannot break the
+    // invariant the control plane's common-bounds merge relies on.
+    let mut lifted = 0u64;
+    for b in buckets.iter_mut() {
+        lifted = lifted.max(b.count);
+        b.count = lifted;
+    }
+    D1QueryReport {
+        reads: scalar(|c| c.reads),
+        writes: scalar(|c| c.writes),
+        rows_read: scalar(|c| c.rows_read),
+        rows_written: scalar(|c| c.rows_written),
+        errors: D1QueryErrors {
+            constraint: scalar(|c| c.errors.constraint),
+            syntax: scalar(|c| c.errors.syntax),
+            timeout: scalar(|c| c.errors.timeout),
+            busy: scalar(|c| c.errors.busy),
+            other: scalar(|c| c.errors.other),
+        },
+        latency: Histogram {
+            count: scalar(|c| c.latency_count),
+            sum_seconds,
+            buckets,
+        },
+    }
+}
+
 // ======================= collection IO =======================
 
 #[derive(Debug, Default, Deserialize)]
@@ -775,6 +937,10 @@ pub struct StatsPayload {
     pub databases: Vec<StatsDatabase>,
     #[serde(default)]
     pub queues: Vec<StatsQueue>,
+    /// vrt-sql process identity for counter-reset detection. Absent on data
+    /// planes too old to stamp it — which also never send query counters.
+    #[serde(default)]
+    pub process_started_at_ms: Option<i64>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -798,6 +964,35 @@ pub struct OfDbStats {
     pub tables: Vec<String>,
     pub index_count: i64,
     pub user_version: i64,
+    /// Cumulative process-lifetime query counters; absent when the database
+    /// was never observed executing a statement (and on old data planes).
+    #[serde(default)]
+    pub queries: Option<OfDbQueryCounters>,
+}
+
+/// The data plane's cumulative per-database counters, as served by
+/// `/internal/stats`. Every field defaults so a partial document still
+/// diffs; the latency bucket list is trusted to be ascending cumulative
+/// `le` counts (the differencing lifts each delta to monotonic regardless).
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OfDbQueryCounters {
+    #[serde(default)]
+    pub reads: u64,
+    #[serde(default)]
+    pub writes: u64,
+    #[serde(default)]
+    pub rows_read: u64,
+    #[serde(default)]
+    pub rows_written: u64,
+    #[serde(default)]
+    pub errors: D1QueryErrors,
+    #[serde(default)]
+    pub latency_count: u64,
+    #[serde(default)]
+    pub latency_sum_seconds: f64,
+    #[serde(default)]
+    pub latency_buckets: Vec<Bucket>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -963,6 +1158,7 @@ pub struct Reporter<T: ReportIo> {
     io: T,
     cell_id: String,
     state: BTreeMap<String, PodDelta>,
+    d1_queries: D1QueryState,
     last_tick_ms: Option<i64>,
     /// Optional Durable Object alarm index fed by the same pod scans.
     alarm_index: Option<Arc<AlarmIndex>>,
@@ -980,6 +1176,7 @@ impl<T: ReportIo> Reporter<T> {
             io,
             cell_id: cell_id.into(),
             state: BTreeMap::new(),
+            d1_queries: D1QueryState::default(),
             last_tick_ms: None,
             alarm_index: None,
             takeover: None,
@@ -1155,6 +1352,7 @@ impl<T: ReportIo> Reporter<T> {
         if !plan.d1.is_empty() || !plan.queues.is_empty() {
             match self.io.stats(&plan.d1, &plan.queues).await {
                 Ok(stats) => {
+                    let process_started_at_ms = stats.process_started_at_ms;
                     for entry in stats.databases {
                         match entry.stats {
                             Some(s) => {
@@ -1165,6 +1363,13 @@ impl<T: ReportIo> Reporter<T> {
                                     tables.truncate(allowed);
                                 }
                                 table_budget = table_budget.saturating_sub(tables.len());
+                                let queries = s.queries.as_ref().map(|q| {
+                                    self.d1_queries.diff_and_commit(
+                                        &entry.database_id,
+                                        q,
+                                        process_started_at_ms,
+                                    )
+                                });
                                 resources.d1.insert(
                                     entry.database_id,
                                     D1Stats {
@@ -1175,6 +1380,7 @@ impl<T: ReportIo> Reporter<T> {
                                         tables,
                                         index_count: s.index_count,
                                         user_version: s.user_version,
+                                        queries,
                                     },
                                 );
                             }
@@ -1219,6 +1425,13 @@ impl<T: ReportIo> Reporter<T> {
                 Err(e) => report.errors.push(format!("stats: {e}")),
             }
         }
+        // Baselines track the plan, not the stats response: a database whose
+        // stats errored keeps its baseline (counts accumulate across the gap
+        // and the next good sample diffs correctly), while one dropped from
+        // the desired state re-baselines if it is ever bound again.
+        self.d1_queries
+            .last
+            .retain(|id, _| plan.d1.iter().any(|d| d == id));
 
         let pod_of = |worker_id: &str| -> Option<String> {
             assignments
@@ -1894,6 +2107,7 @@ of_tenant_memory_rss_bytes{{tenant_id="team"}} 1024
         }
         async fn stats(&self, d1: &[String], queues: &[String]) -> Result<StatsPayload, String> {
             Ok(StatsPayload {
+                process_started_at_ms: Some(1_000),
                 databases: d1
                     .iter()
                     .map(|id| StatsDatabase {
@@ -1906,6 +2120,7 @@ of_tenant_memory_rss_bytes{{tenant_id="team"}} 1024
                             tables: vec!["t".into()],
                             index_count: 0,
                             user_version: 0,
+                            queries: None,
                         }),
                         error: None,
                     })
@@ -2210,5 +2425,296 @@ of_tenant_memory_rss_bytes{{tenant_id="team"}} 1024
         let tick = reporter.tick(&desired, &assignments, 1_000).await.unwrap();
         assert_eq!(tick.pods, 0);
         assert!(!tick.errors.is_empty());
+    }
+
+    fn query_counters(
+        reads: u64,
+        writes: u64,
+        rows_read: u64,
+        rows_written: u64,
+        latency_count: u64,
+        latency_sum_seconds: f64,
+        latency_buckets: &[(f64, u64)],
+    ) -> OfDbQueryCounters {
+        OfDbQueryCounters {
+            reads,
+            writes,
+            rows_read,
+            rows_written,
+            errors: D1QueryErrors::default(),
+            latency_count,
+            latency_sum_seconds,
+            latency_buckets: latency_buckets
+                .iter()
+                .map(|&(le, count)| Bucket { le, count })
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn d1_query_diff_without_baseline_contributes_lifetime() {
+        let cur = query_counters(9, 4, 90, 8, 13, 0.25, &[(0.05, 10), (5.0, 13)]);
+        let report = diff_query_counters(&cur, None);
+        assert_eq!(report.reads, 9);
+        assert_eq!(report.writes, 4);
+        assert_eq!(report.rows_read, 90);
+        assert_eq!(report.rows_written, 8);
+        assert_eq!(report.latency.count, 13);
+        assert!((report.latency.sum_seconds - 0.25).abs() < 1e-9);
+        assert_eq!(
+            report.latency.buckets,
+            vec![
+                Bucket { le: 0.05, count: 10 },
+                Bucket { le: 5.0, count: 13 },
+            ]
+        );
+    }
+
+    #[test]
+    fn d1_query_diff_against_baseline_is_window_delta() {
+        let prev = query_counters(9, 4, 90, 8, 13, 0.25, &[(0.05, 10), (5.0, 13)]);
+        let cur = query_counters(14, 4, 95, 8, 18, 0.5, &[(0.05, 14), (5.0, 18)]);
+        let report = diff_query_counters(&cur, Some(&prev));
+        assert_eq!(report.reads, 5);
+        assert_eq!(report.writes, 0);
+        assert_eq!(report.rows_read, 5);
+        assert_eq!(report.rows_written, 0);
+        assert_eq!(report.latency.count, 5);
+        assert!((report.latency.sum_seconds - 0.25).abs() < 1e-9);
+        // Bucket deltas stay cumulative-across-le.
+        assert_eq!(
+            report.latency.buckets,
+            vec![
+                Bucket { le: 0.05, count: 4 },
+                Bucket { le: 5.0, count: 5 },
+            ]
+        );
+    }
+
+    #[test]
+    fn d1_query_diff_backwards_counter_contributes_current() {
+        let prev = query_counters(100, 50, 0, 0, 150, 3.0, &[(5.0, 150)]);
+        let cur = query_counters(3, 1, 0, 0, 4, 0.01, &[(5.0, 4)]);
+        let report = diff_query_counters(&cur, Some(&prev));
+        assert_eq!(report.reads, 3);
+        assert_eq!(report.writes, 1);
+        assert_eq!(report.latency.count, 4);
+    }
+
+    #[test]
+    fn d1_query_diff_never_emits_negative_or_nonfinite() {
+        // Junk input: descending cumulative buckets and a NaN sum are
+        // clamped rather than propagated (a null on the wire would poison
+        // the control plane's strict schema validation).
+        let mut cur = query_counters(0, 0, 0, 0, 0, f64::NAN, &[(0.05, 5), (5.0, 2)]);
+        cur.latency_buckets.push(Bucket {
+            le: f64::INFINITY,
+            count: 9,
+        });
+        let report = diff_query_counters(&cur, None);
+        assert_eq!(report.latency.sum_seconds, 0.0);
+        assert_eq!(
+            report.latency.buckets,
+            vec![
+                Bucket { le: 0.05, count: 5 },
+                Bucket { le: 5.0, count: 5 },
+            ],
+            "monotone lift, non-finite bound dropped"
+        );
+    }
+
+    /// IO whose stats payload is re-scripted between ticks.
+    struct ScriptedIo {
+        pushes: std::sync::Arc<std::sync::Mutex<Vec<CellReport>>>,
+        stats: std::sync::Mutex<Vec<StatsPayload>>,
+    }
+
+    #[async_trait::async_trait]
+    impl ReportIo for ScriptedIo {
+        async fn scrape(&self, _: &str) -> Result<String, String> {
+            Ok("process_start_time_seconds 1000".into())
+        }
+        async fn instances(&self, _: &str, _: &InstanceTarget) -> Result<InstancesView, String> {
+            Err("unused".into())
+        }
+        async fn stats(&self, d1: &[String], _: &[String]) -> Result<StatsPayload, String> {
+            let mut script = self.stats.lock().unwrap();
+            if script.is_empty() {
+                return Err("script exhausted".into());
+            }
+            let mut payload = script.remove(0);
+            // The script only carries counters; ids follow the plan.
+            for entry in payload.databases.iter_mut() {
+                if entry.database_id.is_empty() {
+                    entry.database_id = d1.first().cloned().unwrap_or_default();
+                }
+            }
+            Ok(payload)
+        }
+        async fn push(&self, report: &CellReport) -> Result<(), String> {
+            self.pushes.lock().unwrap().push(report.clone());
+            Ok(())
+        }
+    }
+
+    fn scripted_stats(
+        process_started_at_ms: Option<i64>,
+        queries: Option<OfDbQueryCounters>,
+    ) -> StatsPayload {
+        StatsPayload {
+            process_started_at_ms,
+            databases: vec![StatsDatabase {
+                database_id: String::new(),
+                stats: Some(OfDbStats {
+                    database_bytes: 4096,
+                    page_count: 1,
+                    page_size: 4096,
+                    table_count: 1,
+                    tables: vec!["t".into()],
+                    index_count: 0,
+                    user_version: 0,
+                    queries,
+                }),
+                error: None,
+            }],
+            queues: vec![],
+        }
+    }
+
+    fn d1_desired() -> ComputeDesired {
+        serde_json::from_value(serde_json::json!({
+            "schemaVersion": 1,
+            "cellId": "cell-001",
+            "revision": 1,
+            "tenants": [{
+                "tenantId": "team",
+                "workers": [{
+                    "workerId": "worker-a",
+                    "name": "a",
+                    "activeVersion": {
+                        "versionId": "v", "artifactDigest": "a".repeat(64),
+                        "compatibilityDate": "2024-09-25", "compatibilityFlags": []
+                    },
+                    "bindings": [{"type":"d1","name":"DB","databaseId":"b".repeat(26),"epoch":1,"permissions":{"read":true,"write":true}}],
+                    "routes": [], "crons": [], "quotas": {
+                        "cpuMs":50,"memoryMb":128,"outboundConnections":16,"subrequests":50
+                    }
+                }]
+            }]
+        }))
+        .unwrap()
+    }
+
+    fn d1_assignments() -> BTreeMap<String, PodAssignment> {
+        BTreeMap::from([(
+            "pod-0".into(),
+            PodAssignment {
+                pod_id: "pod-0".into(),
+                revision: 1,
+                payload_digest: "a".repeat(64),
+                envelope_digest: String::new(),
+                generated_at: String::new(),
+                workers: vec![crate::assign::AssignedWorker {
+                    tenant_id: "team".into(),
+                    worker_id: "worker-a".into(),
+                }],
+            },
+        )])
+    }
+
+    fn pushed_queries(
+        pushes: &std::sync::Arc<std::sync::Mutex<Vec<CellReport>>>,
+        index: usize,
+    ) -> Option<D1QueryReport> {
+        let guard = pushes.lock().unwrap();
+        guard[index].resources.as_ref().unwrap().d1[&"b".repeat(26)]
+            .queries
+            .clone()
+    }
+
+    #[tokio::test]
+    async fn d1_query_counters_are_window_deltas_across_ticks() {
+        let db = "b".repeat(26);
+        let _ = db;
+        let script = vec![
+            // First sighting: the lifetime value is the window contribution.
+            scripted_stats(
+                Some(1_000),
+                Some(query_counters(10, 5, 100, 20, 15, 0.3, &[(0.05, 12), (5.0, 15)])),
+            ),
+            // Steady state: only the delta rides the report.
+            scripted_stats(
+                Some(1_000),
+                Some(query_counters(13, 5, 130, 20, 19, 0.5, &[(0.05, 15), (5.0, 19)])),
+            ),
+            // vrt-sql restart (new process identity): re-baseline, full value
+            // once, never a negative.
+            scripted_stats(
+                Some(2_000),
+                Some(query_counters(2, 1, 5, 1, 3, 0.01, &[(0.05, 3), (5.0, 3)])),
+            ),
+            // After the re-baseline, plain deltas again.
+            scripted_stats(
+                Some(2_000),
+                Some(query_counters(7, 1, 15, 1, 9, 0.05, &[(0.05, 8), (5.0, 9)])),
+            ),
+        ];
+        let pushes = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let io = ScriptedIo {
+            pushes: pushes.clone(),
+            stats: std::sync::Mutex::new(script),
+        };
+        let mut reporter = Reporter::new(io, "cell-001");
+        let desired = d1_desired();
+        let assignments = d1_assignments();
+        for now in [1_000_i64, 2_000, 3_000, 4_000] {
+            reporter.tick(&desired, &assignments, now).await.unwrap();
+        }
+        let first = pushed_queries(&pushes, 0).expect("counters ride the report");
+        assert_eq!((first.reads, first.writes, first.rows_read), (10, 5, 100));
+        assert_eq!(first.latency.count, 15);
+        let second = pushed_queries(&pushes, 1).unwrap();
+        assert_eq!((second.reads, second.writes, second.rows_read), (3, 0, 30));
+        assert_eq!(second.latency.count, 4);
+        assert_eq!(
+            second.latency.buckets,
+            vec![
+                Bucket { le: 0.05, count: 3 },
+                Bucket { le: 5.0, count: 4 },
+            ]
+        );
+        let restarted = pushed_queries(&pushes, 2).unwrap();
+        assert_eq!((restarted.reads, restarted.writes), (2, 1));
+        assert_eq!(restarted.latency.count, 3);
+        let after = pushed_queries(&pushes, 3).unwrap();
+        assert_eq!((after.reads, after.writes), (5, 0));
+        assert_eq!(after.latency.count, 6);
+    }
+
+    #[tokio::test]
+    async fn d1_queries_absent_when_data_plane_does_not_count() {
+        let script = vec![scripted_stats(None, None)];
+        let pushes = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let io = ScriptedIo {
+            pushes: pushes.clone(),
+            stats: std::sync::Mutex::new(script),
+        };
+        let mut reporter = Reporter::new(io, "cell-001");
+        reporter
+            .tick(&d1_desired(), &d1_assignments(), 1_000)
+            .await
+            .unwrap();
+        assert!(
+            pushed_queries(&pushes, 0).is_none(),
+            "old data plane: queries key absent, not zero"
+        );
+        // And the serialized report omits the key entirely.
+        let guard = pushes.lock().unwrap();
+        let json = serde_json::to_value(&guard[0]).unwrap();
+        let entry = &json["resources"]["d1"]["b".repeat(26).as_str()];
+        assert!(
+            !entry.as_object().unwrap().contains_key("queries"),
+            "queries key absent rather than null: {entry}"
+        );
     }
 }

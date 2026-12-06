@@ -15,6 +15,7 @@ pub mod metrics;
 pub mod paths;
 pub mod persist;
 pub mod promote_http;
+pub mod qstats;
 pub mod queue;
 pub mod replica;
 pub mod security;
