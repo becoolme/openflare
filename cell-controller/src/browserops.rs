@@ -388,7 +388,7 @@ impl HttpBrowserRunArtifactSink {
 
     fn url(&self, op_id: &str) -> String {
         format!(
-            "{}/api/internal/clusters/{}/vrt/browser-run-artifacts/{}",
+            "{}/api/internal/clusters/{}/of/browser-run-artifacts/{}",
             self.base_url, self.cell_id, op_id
         )
     }
