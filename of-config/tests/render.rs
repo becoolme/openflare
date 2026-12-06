@@ -1898,7 +1898,7 @@ fn system_workers_render_platform_cpu_budgets() {
     assert_eq!(
         out.matches("limits = (cpuMs = 1000, subRequests = 8),")
             .count(),
-        13
+        14
     );
     // `memoryMb = 128` legitimately survives on the cron dispatcher's
     // emit-site budget — the heavy/system tiers are the unique ones.

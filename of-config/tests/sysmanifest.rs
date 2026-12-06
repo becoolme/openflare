@@ -77,6 +77,7 @@ fn parses_generated_manifest_into_system_workers() {
         "facade-email",
         "facade-images",
         "facade-vectorize",
+        "facade-ai",
         "of-egress",
         "of-no-network",
     ] {
@@ -212,6 +213,7 @@ fn minimal() -> serde_json::Value {
         "facade-images",
         "facade-vectorize",
         "facade-browser",
+        "facade-ai",
         "of-egress",
         "of-no-network",
     ] {

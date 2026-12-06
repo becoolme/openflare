@@ -342,8 +342,9 @@ async fn stream_next(stream: &mut ByteStream) -> Option<Result<bytes::Bytes, AiS
 
 /// Translate one upstream SSE `data:` payload into CF-shaped output
 /// events appended to `out`. Returns true when the payload terminates
-/// the stream (`[DONE]`).
-fn translate_sse_data(payload: &str, out: &mut Vec<u8>) -> bool {
+/// the stream (`[DONE]`). Public for the translation unit suite — the
+/// stream driver (`sse_translate`) is the only production caller.
+pub fn translate_sse_data(payload: &str, out: &mut Vec<u8>) -> bool {
     if payload == "[DONE]" {
         out.extend_from_slice(b"data: [DONE]\n\n");
         return true;
