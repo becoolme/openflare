@@ -519,6 +519,7 @@ impl SqliteQueueBackend {
             epoch: engine.lease_epoch(),
             deadline: Instant::now() + std::time::Duration::from_millis(self.op_budget_ms),
             dedup: None,
+            query_source: crate::qstats::QuerySource::Internal,
         }
     }
 
@@ -1561,6 +1562,7 @@ mod tests {
             epoch: 1,
             deadline: Instant::now() + Duration::from_secs(30),
             dedup: None,
+            query_source: crate::qstats::QuerySource::Internal,
         }
     }
 

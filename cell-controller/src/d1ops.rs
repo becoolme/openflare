@@ -52,6 +52,11 @@ fn default_timeout_secs() -> u64 {
 
 /// One op row from the control plane (camelCase wire) — the LEGACY
 /// `/of/d1-ops` shape (kept for old-row drain; W4).
+/// Query Insights source attribution header consumed by of-sql. The
+/// signed service channel authenticates the cell; worker traffic never
+/// carries this header.
+const QUERY_SOURCE_HEADER: &str = "x-of-query-source";
+
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct D1Op {
@@ -438,20 +443,26 @@ impl D1OpsExecutor {
         let url = format!("{}{}", self.endpoint, path);
         let seq = engine_seq(op.seq, stmt_idx, op.chan);
         let auth = self.signer.sign("POST", &path, body, 1, seq);
-        let resp = tokio::time::timeout(
-            self.timeout,
-            self.http
-                .post(&url)
-                .header(of_provider::d1::SQL_AUTH_HEADER, auth)
-                .header(of_provider::d1::SQL_EPOCH_HEADER, "1")
-                .header(of_provider::d1::SQL_SEQ_HEADER, seq.to_string())
-                .header("content-type", "application/json")
-                .body(body.to_vec())
-                .send(),
-        )
-        .await
-        .map_err(|_| "request timeout".to_string())?
-        .map_err(|e| format!("transport: {e}"))?;
+        let source = match op.kind {
+            D1OpKind::Execute => Some("console"),
+            D1OpKind::MigrationsApply => Some("migration"),
+            _ => None,
+        };
+        let mut req = self
+            .http
+            .post(&url)
+            .header(of_provider::d1::SQL_AUTH_HEADER, auth)
+            .header(of_provider::d1::SQL_EPOCH_HEADER, "1")
+            .header(of_provider::d1::SQL_SEQ_HEADER, seq.to_string())
+            .header("content-type", "application/json")
+            .body(body.to_vec());
+        if let Some(source) = source {
+            req = req.header(QUERY_SOURCE_HEADER, source);
+        }
+        let resp = tokio::time::timeout(self.timeout, req.send())
+            .await
+            .map_err(|_| "request timeout".to_string())?
+            .map_err(|e| format!("transport: {e}"))?;
         Self::read_engine_body(resp).await
     }
 
@@ -585,10 +596,13 @@ impl D1OpsExecutor {
     pub async fn stats(
         &self,
         d1: &[String],
+        shape_d1: &[String],
         queues: &[String],
     ) -> Result<serde_json::Value, String> {
-        let body = serde_json::to_vec(&serde_json::json!({"d1": d1, "queues": queues}))
-            .map_err(|e| format!("stats body: {e}"))?;
+        let body = serde_json::to_vec(
+            &serde_json::json!({"d1": d1, "shapeD1": shape_d1, "queues": queues}),
+        )
+        .map_err(|e| format!("stats body: {e}"))?;
         let path = "/internal/stats";
         let url = format!("{}{}", self.endpoint, path);
         let seq = std::time::SystemTime::now()

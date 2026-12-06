@@ -779,6 +779,7 @@ mod tests {
                     epoch: 1,
                     deadline: std::time::Instant::now() + Duration::from_secs(30),
                     dedup: None,
+                    query_source: of_sql::qstats::QuerySource::Worker,
                 },
                 ResultsFormat::ArrayOfObjects,
             )

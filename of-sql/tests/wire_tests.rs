@@ -185,6 +185,7 @@ async fn dedup_replay_via_trusted_ctx() {
         epoch: 1,
         seq: Some(seq),
         deadline: Instant::now() + Duration::from_secs(30),
+        query_source: of_sql::qstats::QuerySource::Worker,
     };
     let body = json!({"sql": "INSERT INTO t VALUES(1)"}).to_string();
     wire::handle_d1(&st, DBID, None, mk(5), body.as_bytes(), false).await;

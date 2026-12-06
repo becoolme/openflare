@@ -228,6 +228,7 @@ fn exec(e: &of_sql::engine::RusqliteEngine, sql: &str) -> Result<serde_json::Val
         epoch: 1,
         deadline: Instant::now() + Duration::from_secs(30),
         dedup: None,
+        query_source: of_sql::qstats::QuerySource::Worker,
     };
     e.query_batch_sync(
         &[SqlStmt {

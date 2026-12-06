@@ -71,6 +71,7 @@ fn query(registry: &EngineRegistry, db: &str, statement: &str) -> serde_json::Va
         epoch: 1,
         deadline: Instant::now() + Duration::from_secs(5),
         dedup: None,
+        query_source: of_sql::qstats::QuerySource::Internal,
     };
     let results = engine
         .query_batch_sync(&[sql(statement)], &ctx, ResultsFormat::ArrayOfObjects)

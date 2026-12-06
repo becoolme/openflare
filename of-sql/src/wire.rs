@@ -31,6 +31,9 @@ pub const SEQ_HEADER: &str = "x-of-seq";
 /// missing / non-numeric / zero values are ignored and a value larger
 /// than `txn_budget` can never enlarge it.
 pub const DEADLINE_MS_HEADER: &str = "x-of-deadline-ms";
+/// Internal cell-operations source attribution for Query Insights. Untrusted
+/// worker traffic does not send it; unknown/absent values mean worker.
+pub const QUERY_SOURCE_HEADER: &str = "x-of-query-source";
 
 /// RV-R71: pure helper so the clamp rule is unit-testable.
 pub fn clamp_budget(own: Duration, header: Option<&str>) -> Duration {
@@ -52,6 +55,8 @@ pub struct TrustedCallCtx {
     pub seq: Option<u64>,
     /// Deadline for this batch.
     pub deadline: Instant,
+    /// Query Insights source attribution for this batch.
+    pub query_source: crate::qstats::QuerySource,
 }
 
 impl TrustedCallCtx {
@@ -61,6 +66,7 @@ impl TrustedCallCtx {
             epoch: 0,
             seq: None,
             deadline,
+            query_source: crate::qstats::QuerySource::Worker,
         }
     }
 }
@@ -168,10 +174,16 @@ fn trusted_ctx_from_headers(headers: &HeaderMap, deadline: Instant) -> Result<Tr
         }
         _ => return Err(()),
     };
+    let query_source = crate::qstats::QuerySource::parse(
+        headers
+            .get(QUERY_SOURCE_HEADER)
+            .and_then(|v| v.to_str().ok()),
+    );
     Ok(TrustedCallCtx {
         epoch,
         seq,
         deadline,
+        query_source,
     })
 }
 
@@ -319,6 +331,7 @@ pub async fn handle_d1(
         epoch: call.epoch,
         deadline: call.deadline,
         dedup: call.seq.map(|s| (call.epoch, s)),
+        query_source: call.query_source,
     };
     let format = ResultsFormat::parse(results_format);
 
@@ -458,6 +471,7 @@ pub async fn handle_d1_on_engine(
         epoch: call.epoch,
         deadline: call.deadline,
         dedup: None,
+        query_source: call.query_source,
     };
     let format = ResultsFormat::parse(results_format);
     let read_only = engine.is_read_only();
@@ -823,6 +837,7 @@ async fn dump_handler(State(state): State<AppState>, request: axum::extract::Req
                 epoch: call.epoch,
                 deadline: call.deadline,
                 dedup: None,
+                query_source: crate::qstats::QuerySource::Worker,
             };
             match engine.dump_sync(&ctx) {
                 Ok(bytes) => {
@@ -1065,6 +1080,11 @@ struct StatsRequest {
     /// periodic carries shape text; only explicit consumers opt in.
     #[serde(default)]
     include_shapes: bool,
+    /// Per-database Query Insights opt-in list. The legacy boolean remains
+    /// accepted for direct diagnostics; periodic collectors use this list so
+    /// one database never discloses shapes because another database opted in.
+    #[serde(default)]
+    shape_d1: Vec<String>,
 }
 
 const STATS_MAX_IDS: usize = 500;
@@ -1156,6 +1176,7 @@ async fn stats_handler(State(state): State<AppState>, request: axum::extract::Re
         let registry = state.registry.clone();
         let ids = req.d1.clone();
         let include_shapes = req.include_shapes;
+        let shape_d1: std::collections::HashSet<String> = req.shape_d1.into_iter().collect();
         let joined = tokio::task::spawn_blocking(move || {
             let mut out = Vec::with_capacity(ids.len());
             for id in ids {
@@ -1171,14 +1192,14 @@ async fn stats_handler(State(state): State<AppState>, request: axum::extract::Re
                             // (never observed a statement) is distinct from
                             // zero: the consumer treats absence as "no data".
                             if let Some(q) = crate::qstats::snapshot(&id) {
-                                stats["queries"] = serde_json::to_value(&q)
-                                    .unwrap_or_else(|_| json!(null));
+                                stats["queries"] =
+                                    serde_json::to_value(&q).unwrap_or_else(|_| json!(null));
                             }
-                            if include_shapes {
-                                stats["queryShapes"] = serde_json::to_value(
-                                    crate::qstats::shapes_snapshot(&id),
-                                )
-                                .unwrap_or_else(|_| json!(null));
+                            if include_shapes || shape_d1.contains(&id) {
+                                crate::qstats::enable_shape_capture(&id);
+                                stats["queryShapes"] =
+                                    serde_json::to_value(crate::qstats::shapes_snapshot(&id))
+                                        .unwrap_or_else(|_| json!(null));
                             }
                             out.push(json!({"databaseId": id, "stats": stats}));
                         }

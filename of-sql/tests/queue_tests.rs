@@ -471,6 +471,7 @@ async fn d1_db_rejected_by_queue_ops_and_internal_tables_hidden() {
         epoch: 1,
         deadline: Instant::now() + Duration::from_secs(30),
         dedup: None,
+        query_source: of_sql::qstats::QuerySource::Worker,
     };
     eng.query_batch_sync(
         &[SqlStmt {
@@ -708,6 +709,7 @@ fn sctx() -> TxnCtx {
         epoch: 1,
         deadline: Instant::now() + Duration::from_secs(30),
         dedup: None,
+        query_source: of_sql::qstats::QuerySource::Worker,
     }
 }
 

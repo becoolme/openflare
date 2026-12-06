@@ -1603,6 +1603,7 @@ pub fn assemble(
                     epoch: 1,
                     writer_addr: None,
                     permissions: read_write.clone(),
+                    query_insights: false,
                 },
             ));
         }

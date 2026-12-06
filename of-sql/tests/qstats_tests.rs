@@ -5,10 +5,10 @@
 
 use std::time::{Duration, Instant};
 
-use tempfile::TempDir;
 use of_sql::engine::{ResultsFormat, RusqliteEngine, SqlStmt, TxnCtx};
 use of_sql::qstats;
 use of_sql::wire::{self, AppState};
+use tempfile::TempDir;
 
 fn stmt(sql: &str) -> SqlStmt {
     SqlStmt {
@@ -22,6 +22,7 @@ fn ctx() -> TxnCtx {
         epoch: 1,
         deadline: Instant::now() + Duration::from_secs(30),
         dedup: None,
+        query_source: of_sql::qstats::QuerySource::Worker,
     }
 }
 
@@ -57,7 +58,10 @@ fn read_write_rows_and_latency_accumulate_per_database() {
     assert_eq!(counts.last(), Some(&5), "{counts:?}");
     assert!(counts.windows(2).all(|w| w[0] <= w[1]), "{counts:?}");
     assert!(
-        snap.latency_buckets.iter().map(|b| b.le).collect::<Vec<_>>()
+        snap.latency_buckets
+            .iter()
+            .map(|b| b.le)
+            .collect::<Vec<_>>()
             == qstats::LATENCY_BUCKETS.to_vec()
     );
 }
@@ -88,13 +92,21 @@ fn classification_is_sqlites_readonly_verdict() {
         (1, 0, 0),
         "WITH..SELECT is a read"
     );
-    assert_eq!(probe("EXPLAIN SELECT * FROM t"), (1, 0, 0), "EXPLAIN is a read");
+    assert_eq!(
+        probe("EXPLAIN SELECT * FROM t"),
+        (1, 0, 0),
+        "EXPLAIN is a read"
+    );
     assert_eq!(
         probe("INSERT INTO t SELECT * FROM t"),
         (0, 1, 0),
         "INSERT..SELECT is a write"
     );
-    assert_eq!(probe("DELETE FROM t WHERE 0"), (0, 1, 0), "DELETE is a write");
+    assert_eq!(
+        probe("DELETE FROM t WHERE 0"),
+        (0, 1, 0),
+        "DELETE is a write"
+    );
     assert_eq!(
         probe("CREATE INDEX idx_a ON t(a)"),
         (0, 1, 0),
@@ -120,10 +132,18 @@ fn errors_are_counted_by_class() {
     batch(&e, &["INSERT INTO t VALUES(1)"]);
 
     // constraint violation
-    let r = e.query_batch_sync(&[stmt("INSERT INTO t VALUES(1)")], &ctx(), ResultsFormat::ArrayOfObjects);
+    let r = e.query_batch_sync(
+        &[stmt("INSERT INTO t VALUES(1)")],
+        &ctx(),
+        ResultsFormat::ArrayOfObjects,
+    );
     assert!(r.is_err());
     // syntax error
-    let r = e.query_batch_sync(&[stmt("SELEC nonsense")], &ctx(), ResultsFormat::ArrayOfObjects);
+    let r = e.query_batch_sync(
+        &[stmt("SELEC nonsense")],
+        &ctx(),
+        ResultsFormat::ArrayOfObjects,
+    );
     assert!(r.is_err());
     // transaction control rejection -> other
     let r = e.query_batch_sync(&[stmt("BEGIN")], &ctx(), ResultsFormat::ArrayOfObjects);
@@ -147,13 +167,19 @@ fn rolled_back_batch_statements_are_still_counted() {
     // The insert executes, then the batch fails and rolls back. The statement
     // did run — the count is honest about the work done.
     let r = e.query_batch_sync(
-        &[stmt("INSERT INTO t VALUES(1); INSERT INTO missing VALUES(1);")],
+        &[stmt(
+            "INSERT INTO t VALUES(1); INSERT INTO missing VALUES(1);",
+        )],
         &ctx(),
         ResultsFormat::ArrayOfObjects,
     );
     assert!(r.is_err());
     let post = qstats::snapshot("qstats-it-d").unwrap();
-    assert_eq!(post.writes - pre.writes, 1, "the rolled-back insert still counts");
+    assert_eq!(
+        post.writes - pre.writes,
+        1,
+        "the rolled-back insert still counts"
+    );
     assert_eq!(post.rows_written - pre.rows_written, 1);
     assert_eq!(post.errors.syntax - pre.errors.syntax, 1);
 }
@@ -167,6 +193,7 @@ fn dedup_replays_do_not_double_count() {
         epoch: 1,
         deadline: Instant::now() + Duration::from_secs(30),
         dedup: Some((1, 42)),
+        query_source: of_sql::qstats::QuerySource::Worker,
     };
     let stmts = vec![stmt("INSERT INTO t VALUES(7)")];
     e.query_batch_sync(&stmts, &dedup_ctx(), ResultsFormat::ArrayOfObjects)
@@ -198,7 +225,10 @@ async fn oneshot(
     let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
         .await
         .unwrap();
-    (code, serde_json::from_slice(&bytes).unwrap_or(serde_json::json!(null)))
+    (
+        code,
+        serde_json::from_slice(&bytes).unwrap_or(serde_json::json!(null)),
+    )
 }
 
 #[tokio::test]
@@ -249,24 +279,57 @@ async fn internal_stats_reports_cumulative_queries_and_process_start() {
     // cumulative ascending buckets ending at latencyCount
     let buckets = q["latencyBuckets"].as_array().unwrap();
     assert_eq!(buckets.len(), 8, "{buckets:?}");
-    assert_eq!(buckets.last().unwrap()["count"].as_u64(), Some(4), "{buckets:?}");
+    assert_eq!(
+        buckets.last().unwrap()["count"].as_u64(),
+        Some(4),
+        "{buckets:?}"
+    );
     assert!(
         body["processStartedAtMs"].as_i64().unwrap() > 0,
         "process start stamp rides the response for reset detection"
     );
     // Shapes are opt-in: absent by default, present on demand, literal-free.
-    assert!(stats.get("queryShapes").is_none() || stats["queryShapes"].is_null(), "{stats}");
+    assert!(
+        stats.get("queryShapes").is_none() || stats["queryShapes"].is_null(),
+        "{stats}"
+    );
     let (code, body) = oneshot(
         app.clone(),
         "POST",
         "/internal/stats",
-        serde_json::json!({"d1":[db], "includeShapes": true}),
+        serde_json::json!({"d1":[db], "shapeD1":[db]}),
     )
     .await;
     assert_eq!(code, 200, "{body}");
-    let shapes = body["databases"][0]["stats"]["queryShapes"]
-        .as_array()
-        .unwrap();
+    let capture = &body["databases"][0]["stats"]["queryShapes"];
+    assert_eq!(capture["captureEnabled"].as_bool(), Some(true), "{body}");
+    assert_eq!(capture["intervalMs"].as_i64(), Some(60_000), "{body}");
+    // Capture starts at opt-in, not retroactively. Generate post-opt-in
+    // traffic; the renewal on the next stats call then returns its bucket.
+    for (path, sql) in [
+        ("execute", "INSERT INTO t VALUES('x2')"),
+        ("execute", "INSERT INTO t VALUES('y2')"),
+        ("query", "SELECT * FROM t"),
+    ] {
+        let (code, body) = oneshot(
+            app.clone(),
+            "POST",
+            &format!("/dbs/{db}/{path}"),
+            serde_json::json!({"sql": sql}),
+        )
+        .await;
+        assert_eq!(code, 200, "{body}");
+    }
+    let (code, body) = oneshot(
+        app.clone(),
+        "POST",
+        "/internal/stats",
+        serde_json::json!({"d1":[db], "shapeD1":[db]}),
+    )
+    .await;
+    assert_eq!(code, 200, "{body}");
+    let capture = &body["databases"][0]["stats"]["queryShapes"];
+    let shapes = capture["buckets"][0]["shapes"].as_array().unwrap();
     assert!(!shapes.is_empty(), "{body}");
     let select_shape = shapes
         .iter()
