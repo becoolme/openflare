@@ -120,11 +120,11 @@ pub fn validate_sql(sql: &str) -> Result<Statement, SqlRejection> {
 // ===================== object_store adapter =====================
 
 /// Bridge: datafusion wants `object_store::ObjectStore` (ranged parquet
-/// reads); the workspace standard is `vrt_objstore` (bounded retries, fs/s3
+/// reads); the workspace standard is `of_objstore` (bounded retries, fs/s3
 /// backends, one client implementation). Read-only adapter — the query path
 /// never writes, and the write methods error rather than silently diverging.
 pub struct ObjStoreBridge {
-    inner: std::sync::Arc<dyn vrt_objstore::ObjectStore>,
+    inner: std::sync::Arc<dyn of_objstore::ObjectStore>,
 }
 
 impl std::fmt::Debug for ObjStoreBridge {
@@ -135,19 +135,19 @@ impl std::fmt::Debug for ObjStoreBridge {
 
 impl std::fmt::Display for ObjStoreBridge {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "vrt-objstore bridge")
+        write!(f, "of-objstore bridge")
     }
 }
 
-fn err_of(e: vrt_objstore::StoreError, path: &object_store::path::Path) -> object_store::Error {
+fn err_of(e: of_objstore::StoreError, path: &object_store::path::Path) -> object_store::Error {
     object_store::Error::Generic {
-        store: "vrt-objstore",
+        store: "of-objstore",
         source: format!("{path}: {e}").into(),
     }
 }
 
 impl ObjStoreBridge {
-    pub fn new(inner: std::sync::Arc<dyn vrt_objstore::ObjectStore>) -> Self {
+    pub fn new(inner: std::sync::Arc<dyn of_objstore::ObjectStore>) -> Self {
         Self { inner }
     }
 
@@ -295,7 +295,7 @@ impl object_store::ObjectStore for ObjStoreBridge {
                     Err(e) => {
                         return Some((
                             Err(object_store::Error::Generic {
-                                store: "vrt-objstore",
+                                store: "of-objstore",
                                 source: e.to_string().into(),
                             }),
                             (inner, prefix, None, false),
@@ -378,7 +378,7 @@ fn valid_dataset(d: &str) -> bool {
 /// the same retry semantics inline execution has. After a successful
 /// ack the plane stops redelivering, so no seen entry is needed at all.
 pub struct AeQuerySpawner {
-    store: std::sync::Arc<dyn vrt_objstore::ObjectStore>,
+    store: std::sync::Arc<dyn of_objstore::ObjectStore>,
     sink: crate::wfops::HttpCellOpsAckSink,
     sem: std::sync::Arc<tokio::sync::Semaphore>,
     inflight: std::sync::Arc<std::sync::Mutex<std::collections::HashSet<String>>>,
@@ -389,7 +389,7 @@ pub const AE_QUERY_CONCURRENCY: usize = 2;
 
 impl AeQuerySpawner {
     pub fn new(
-        store: std::sync::Arc<dyn vrt_objstore::ObjectStore>,
+        store: std::sync::Arc<dyn of_objstore::ObjectStore>,
         sink: crate::wfops::HttpCellOpsAckSink,
     ) -> Self {
         Self {
@@ -463,7 +463,7 @@ impl AeQuerySpawner {
 }
 
 pub async fn execute_query_op(
-    store: &std::sync::Arc<dyn vrt_objstore::ObjectStore>,
+    store: &std::sync::Arc<dyn of_objstore::ObjectStore>,
     payload: serde_json::Value,
 ) -> Result<AeQueryResult, String> {
     let p: AeQueryPayload =
@@ -497,7 +497,7 @@ pub struct QueryOutput {
 /// (truncation reported, never silent). Memory is bounded by the result cap
 /// plus datafusion's per-operator batching; the object read path streams.
 pub async fn run_query(
-    store: std::sync::Arc<dyn vrt_objstore::ObjectStore>,
+    store: std::sync::Arc<dyn of_objstore::ObjectStore>,
     tenant: &str,
     dataset: &str,
     sql: &str,
@@ -516,20 +516,20 @@ pub async fn run_query(
 }
 
 async fn run_query_classified(
-    store: std::sync::Arc<dyn vrt_objstore::ObjectStore>,
+    store: std::sync::Arc<dyn of_objstore::ObjectStore>,
     tenant: &str,
     dataset: &str,
     sql: &str,
 ) -> Result<QueryOutput, QueryFail> {
     validate_sql(sql).map_err(|e| QueryFail::Failed(e.to_string()))?;
-    let seg = vrt_securefs::segment_encode(tenant);
+    let seg = of_securefs::segment_encode(tenant);
     let prefix = format!("ae/{seg}/{dataset}");
     let bridge: std::sync::Arc<dyn object_store::ObjectStore> =
         std::sync::Arc::new(ObjStoreBridge::new(store));
     run_query_inner(bridge, &prefix, dataset, sql, MAX_MEMORY_BYTES).await
 }
 
-/// The fixed AE parquet schema — must match `vrt-host/src/ae.rs` field for
+/// The fixed AE parquet schema — must match `of-host/src/ae.rs` field for
 /// field. Nullability mirrors the writer: index/doubles/blobs nullable,
 /// identity columns not.
 fn ae_schema() -> datafusion::arrow::datatypes::SchemaRef {
@@ -575,10 +575,10 @@ async fn run_query_inner(
         .map_err(|e| QueryFail::Failed(format!("runtime: {e}")))?;
     let ctx =
         SessionContext::new_with_config_rt(SessionConfig::new(), std::sync::Arc::new(runtime));
-    let url = url::Url::parse(&format!("vrt-objstore://store/{prefix}/"))
+    let url = url::Url::parse(&format!("of-objstore://store/{prefix}/"))
         .map_err(|e| QueryFail::Failed(format!("prefix url: {e}")))?;
     ctx.register_object_store(&url, store);
-    // The AE schema is fixed by construction (vrt-host writes it), so it is
+    // The AE schema is fixed by construction (of-host writes it), so it is
     // declared statically — inference would read part footers across the
     // dataset, an unbounded cost on large datasets for zero information.
     let listing_cfg = datafusion::datasource::listing::ListingTableConfig::new(
@@ -744,9 +744,9 @@ mod tests {
             w.write(&batch).unwrap();
             w.close().unwrap();
         }
-        let store: std::sync::Arc<dyn vrt_objstore::ObjectStore> =
-            std::sync::Arc::new(vrt_objstore::MemoryStore::new());
-        let seg = vrt_securefs::segment_encode("t1");
+        let store: std::sync::Arc<dyn of_objstore::ObjectStore> =
+            std::sync::Arc::new(of_objstore::MemoryStore::new());
+        let seg = of_securefs::segment_encode("t1");
         let key = format!("ae/{seg}/weather/dt=2026-01-02/part-abc-0.parquet");
         store.put(&key, &buf).await.unwrap();
 
@@ -802,9 +802,9 @@ mod tests {
             w.close().unwrap();
         }
         let tmp = tempfile::tempdir().unwrap();
-        let store: std::sync::Arc<dyn vrt_objstore::ObjectStore> =
-            std::sync::Arc::new(vrt_objstore::FsStore::new(tmp.path().to_path_buf()).unwrap());
-        let seg = vrt_securefs::segment_encode("t1");
+        let store: std::sync::Arc<dyn of_objstore::ObjectStore> =
+            std::sync::Arc::new(of_objstore::FsStore::new(tmp.path().to_path_buf()).unwrap());
+        let seg = of_securefs::segment_encode("t1");
         store
             .put(
                 &format!("ae/{seg}/weather/dt=2026-01-02/part-abc-0.parquet"),
@@ -849,8 +849,8 @@ mod tests {
 
     #[tokio::test]
     async fn spawner_dedups_inflight_op() {
-        let store: std::sync::Arc<dyn vrt_objstore::ObjectStore> =
-            std::sync::Arc::new(vrt_objstore::MemoryStore::new());
+        let store: std::sync::Arc<dyn of_objstore::ObjectStore> =
+            std::sync::Arc::new(of_objstore::MemoryStore::new());
         let sp = AeQuerySpawner::new(store, spawn_sink());
         sp.inflight.lock().unwrap().insert("op-1".to_string());
         assert!(
@@ -861,8 +861,8 @@ mod tests {
 
     #[tokio::test]
     async fn spawner_capacity_fails_closed() {
-        let store: std::sync::Arc<dyn vrt_objstore::ObjectStore> =
-            std::sync::Arc::new(vrt_objstore::MemoryStore::new());
+        let store: std::sync::Arc<dyn of_objstore::ObjectStore> =
+            std::sync::Arc::new(of_objstore::MemoryStore::new());
         let sp = AeQuerySpawner::new(store, spawn_sink());
         // Hold every permit — a saturated spawner refuses without
         // consuming the op (it stays PENDING for a later tick).
@@ -881,8 +881,8 @@ mod tests {
 
     #[tokio::test]
     async fn spawner_inflight_entry_removed_at_task_end() {
-        let store: std::sync::Arc<dyn vrt_objstore::ObjectStore> =
-            std::sync::Arc::new(vrt_objstore::MemoryStore::new());
+        let store: std::sync::Arc<dyn of_objstore::ObjectStore> =
+            std::sync::Arc::new(of_objstore::MemoryStore::new());
         let sp = AeQuerySpawner::new(store, spawn_sink());
         assert!(sp.try_spawn(&spawn_op("op-2", 2)));
         sp.quiesce().await;
@@ -935,9 +935,9 @@ mod tests {
             w.write(&batch).unwrap();
             w.close().unwrap();
         }
-        let store: std::sync::Arc<dyn vrt_objstore::ObjectStore> =
-            std::sync::Arc::new(vrt_objstore::MemoryStore::new());
-        let seg = vrt_securefs::segment_encode("t1");
+        let store: std::sync::Arc<dyn of_objstore::ObjectStore> =
+            std::sync::Arc::new(of_objstore::MemoryStore::new());
+        let seg = of_securefs::segment_encode("t1");
         store
             .put(
                 &format!("ae/{seg}/weather/dt=2026-01-02/part-abc-0.parquet"),
@@ -968,8 +968,8 @@ mod tests {
     async fn cross_tenant_table_is_unknown() {
         // The structural isolation test: even if SQL names another dataset,
         // only the tenant's own table exists — execution must fail.
-        let store: std::sync::Arc<dyn vrt_objstore::ObjectStore> =
-            std::sync::Arc::new(vrt_objstore::MemoryStore::new());
+        let store: std::sync::Arc<dyn of_objstore::ObjectStore> =
+            std::sync::Arc::new(of_objstore::MemoryStore::new());
         let err = run_query(store, "t1", "weather", "SELECT * FROM other_dataset")
             .await
             .unwrap_err();
@@ -981,8 +981,8 @@ mod tests {
 
     #[tokio::test]
     async fn op_payload_boundary() {
-        let store: std::sync::Arc<dyn vrt_objstore::ObjectStore> =
-            std::sync::Arc::new(vrt_objstore::MemoryStore::new());
+        let store: std::sync::Arc<dyn of_objstore::ObjectStore> =
+            std::sync::Arc::new(of_objstore::MemoryStore::new());
         // Unknown fields rejected (typed boundary).
         let bad =
             serde_json::json!({"tenant":"t1","dataset":"weather","sql":"SELECT 1","evil":true});

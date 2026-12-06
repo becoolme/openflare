@@ -1,5 +1,5 @@
 // R2 example (W5 e2e) — exercises the Cloudflare R2Bucket API served by the
-// VRT R2 binding: put/get plus the multipart chain (create → parts →
+// OF R2 binding: put/get plus the multipart chain (create → parts →
 // complete → get, abort, and signed-uploadId scope enforcement).
 //
 // NOTE: `env.BUCKET` is workerd's native `r2Bucket` binding. It is the

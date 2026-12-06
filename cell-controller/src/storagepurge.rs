@@ -4,7 +4,7 @@
 //! Design: the executor holds DIRECT backend handles built from
 //! `[storage_purge]` — the same `[kvrocks]`/`[s3]`/`[kv]`/`[r2]`
 //! config shapes the provider binary uses (fields reused verbatim
-//! from `vrt_provider::config`). The alternative (an HTTP hop through
+//! from `of_provider::config`). The alternative (an HTTP hop through
 //! the provider's internal binding API) would add an auth+route
 //! surface for a purely local cleanup; direct backend access keeps
 //! the trust boundary identical to the provider's.
@@ -12,9 +12,9 @@
 //! Safety invariants:
 //! - **identity, never a prefix**: the op payload carries
 //!   `{storage, storageId, tenantId}`; the physical prefix is derived
-//!   inside the provider backend (`vrt:kv:{t}:{ns}:*`,
-//!   `vrt/{t}/{bucket}/*`) — a forged payload can never name an
-//!   arbitrary prefix. `vrt_provider::purge::valid_*` rejects empty /
+//!   inside the provider backend (`of:kv:{t}:{ns}:*`,
+//!   `of/{t}/{bucket}/*`) — a forged payload can never name an
+//!   arbitrary prefix. `of_provider::purge::valid_*` rejects empty /
 //!   metachar / wrong-kind ids before any command runs.
 //! - **bounded passes**: one op = one bounded pass
 //!   (`max_items_per_op`, default 2000). `complete:false` tells the
@@ -33,10 +33,10 @@ use std::time::Duration;
 use serde::Deserialize;
 
 use crate::execset::{CellOp, CellOpAck};
-use vrt_provider::kv::kvrocks::KvrocksKvProvider;
-use vrt_provider::error::ProviderError;
-use vrt_provider::purge::PurgeOutcome;
-use vrt_provider::r2::s3::{S3Config, S3R2Provider, SecretString};
+use of_provider::error::ProviderError;
+use of_provider::kv::kvrocks::KvrocksKvProvider;
+use of_provider::purge::PurgeOutcome;
+use of_provider::r2::s3::{S3Config, S3R2Provider, SecretString};
 
 /// `[storage_purge]` — executor wiring. Absent ⇒ `storagePurge`
 /// capability false and purge ops are never pulled to this cell.
@@ -48,23 +48,23 @@ pub struct StoragePurgeConfig {
     /// Kvrocks backend (`[storage_purge.kvrocks]`) — same fields as
     /// the provider's `[kvrocks]` (url/urlEnv, timeouts).
     #[serde(default)]
-    pub kvrocks: Option<vrt_provider::config::KvrocksConfig>,
+    pub kvrocks: Option<of_provider::config::KvrocksConfig>,
     /// S3 backend (`[storage_purge.s3]`) — same fields as the
     /// provider's `[s3]` (creds via env vars only).
     #[serde(default)]
-    pub s3: Option<vrt_provider::config::S3Config>,
+    pub s3: Option<of_provider::config::S3Config>,
     /// Filesystem KV backend (`[storage_purge.kv]`) — the provider's
     /// standalone data root (`dir` shared with `[kv]`).
     #[serde(default)]
-    pub kv: Option<vrt_provider::config::FsKvConfig>,
+    pub kv: Option<of_provider::config::FsKvConfig>,
     /// Filesystem R2 backend (`[storage_purge.r2]`) — the provider's
     /// standalone data root (`dir` shared with `[r2]`).
     #[serde(default)]
-    pub r2: Option<vrt_provider::config::FsR2Config>,
+    pub r2: Option<of_provider::config::FsR2Config>,
     /// Filesystem Vectorize backend (`[storage_purge.vectorize]`) — the
     /// provider's index store root (`dir` shared with `[vectorize]`).
     #[serde(default)]
-    pub vectorize: Option<vrt_provider::config::FsVectorizeConfig>,
+    pub vectorize: Option<of_provider::config::FsVectorizeConfig>,
     /// Entries/objects bound per purge pass (default 2000, ≤10_000).
     /// Continuation is control-plane redispatch, not an in-op loop.
     #[serde(default = "default_max_items_per_op")]
@@ -96,20 +96,20 @@ struct PurgePayload {
 #[derive(Debug)]
 pub enum KvBackend {
     Kvrocks(KvrocksKvProvider),
-    Fs(vrt_provider::kv::fs::FsKvProvider),
+    Fs(of_provider::kv::fs::FsKvProvider),
 }
 
 /// KV1: both KV backends expose the namespace-scoped data-plane
 /// surface (provider `KvDataBackend`); the cell ops executor shares
 /// this via Arc — one connection, purge + data ops.
 #[async_trait::async_trait]
-impl vrt_provider::kv::KvDataBackend for KvBackend {
+impl of_provider::kv::KvDataBackend for KvBackend {
     async fn data_get(
         &self,
         tenant_id: &str,
         namespace_id: &str,
         key: &[u8],
-    ) -> Result<Option<vrt_provider::kv::KvEntry>, vrt_provider::error::ProviderError> {
+    ) -> Result<Option<of_provider::kv::KvEntry>, of_provider::error::ProviderError> {
         match self {
             KvBackend::Kvrocks(p) => p.data_get(tenant_id, namespace_id, key).await,
             KvBackend::Fs(p) => p.data_get(tenant_id, namespace_id, key).await,
@@ -121,11 +121,17 @@ impl vrt_provider::kv::KvDataBackend for KvBackend {
         namespace_id: &str,
         key: &[u8],
         value: &[u8],
-        options: &vrt_provider::kv::KvPutOptions,
-    ) -> Result<(), vrt_provider::error::ProviderError> {
+        options: &of_provider::kv::KvPutOptions,
+    ) -> Result<(), of_provider::error::ProviderError> {
         match self {
-            KvBackend::Kvrocks(p) => p.data_put(tenant_id, namespace_id, key, value, options).await,
-            KvBackend::Fs(p) => p.data_put(tenant_id, namespace_id, key, value, options).await,
+            KvBackend::Kvrocks(p) => {
+                p.data_put(tenant_id, namespace_id, key, value, options)
+                    .await
+            }
+            KvBackend::Fs(p) => {
+                p.data_put(tenant_id, namespace_id, key, value, options)
+                    .await
+            }
         }
     }
     async fn data_delete(
@@ -133,7 +139,7 @@ impl vrt_provider::kv::KvDataBackend for KvBackend {
         tenant_id: &str,
         namespace_id: &str,
         key: &[u8],
-    ) -> Result<(), vrt_provider::error::ProviderError> {
+    ) -> Result<(), of_provider::error::ProviderError> {
         match self {
             KvBackend::Kvrocks(p) => p.data_delete(tenant_id, namespace_id, key).await,
             KvBackend::Fs(p) => p.data_delete(tenant_id, namespace_id, key).await,
@@ -146,22 +152,28 @@ impl vrt_provider::kv::KvDataBackend for KvBackend {
         prefix: &str,
         after: Option<&[u8]>,
         limit: u16,
-    ) -> Result<vrt_provider::kv::KvListPage, vrt_provider::error::ProviderError> {
+    ) -> Result<of_provider::kv::KvListPage, of_provider::error::ProviderError> {
         match self {
-            KvBackend::Kvrocks(p) => p.data_list(tenant_id, namespace_id, prefix, after, limit).await,
-            KvBackend::Fs(p) => p.data_list(tenant_id, namespace_id, prefix, after, limit).await,
+            KvBackend::Kvrocks(p) => {
+                p.data_list(tenant_id, namespace_id, prefix, after, limit)
+                    .await
+            }
+            KvBackend::Fs(p) => {
+                p.data_list(tenant_id, namespace_id, prefix, after, limit)
+                    .await
+            }
         }
     }
 }
 #[derive(Debug)]
 pub enum R2Backend {
     S3(std::sync::Arc<S3R2Provider>),
-    Fs(std::sync::Arc<vrt_provider::r2::fs::FsR2Provider>),
+    Fs(std::sync::Arc<of_provider::r2::fs::FsR2Provider>),
 }
 
 impl R2Backend {
-    pub fn routed(&self) -> vrt_provider::r2::mounted::MountedR2 {
-        vrt_provider::r2::mounted::MountedR2::new(match self {
+    pub fn routed(&self) -> of_provider::r2::mounted::MountedR2 {
+        of_provider::r2::mounted::MountedR2::new(match self {
             Self::S3(p) => p.clone(),
             Self::Fs(p) => p.clone(),
         })
@@ -171,14 +183,14 @@ impl R2Backend {
 /// R2 data ops share this backend (one client, purge + data ops);
 /// every method delegates to the provider's validated `R2DataBackend`.
 #[async_trait::async_trait]
-impl vrt_provider::r2::R2DataBackend for R2Backend {
+impl of_provider::r2::R2DataBackend for R2Backend {
     async fn data_head(
         &self,
         tenant_id: &str,
         bucket_id: &str,
         key: &str,
         budget: Duration,
-    ) -> Result<Option<vrt_provider::r2::R2ObjectMetadata>, ProviderError> {
+    ) -> Result<Option<of_provider::r2::R2ObjectMetadata>, ProviderError> {
         match self {
             R2Backend::S3(p) => p.data_head(tenant_id, bucket_id, key, budget).await,
             R2Backend::Fs(p) => p.data_head(tenant_id, bucket_id, key, budget).await,
@@ -191,10 +203,16 @@ impl vrt_provider::r2::R2DataBackend for R2Backend {
         key: &str,
         max_bytes: u64,
         budget: Duration,
-    ) -> Result<vrt_provider::r2::R2GetResult, ProviderError> {
+    ) -> Result<of_provider::r2::R2GetResult, ProviderError> {
         match self {
-            R2Backend::S3(p) => p.data_get(tenant_id, bucket_id, key, max_bytes, budget).await,
-            R2Backend::Fs(p) => p.data_get(tenant_id, bucket_id, key, max_bytes, budget).await,
+            R2Backend::S3(p) => {
+                p.data_get(tenant_id, bucket_id, key, max_bytes, budget)
+                    .await
+            }
+            R2Backend::Fs(p) => {
+                p.data_get(tenant_id, bucket_id, key, max_bytes, budget)
+                    .await
+            }
         }
     }
     async fn data_put(
@@ -203,12 +221,18 @@ impl vrt_provider::r2::R2DataBackend for R2Backend {
         bucket_id: &str,
         key: &str,
         body: &[u8],
-        options: &vrt_provider::r2::R2PutOptions,
+        options: &of_provider::r2::R2PutOptions,
         budget: Duration,
-    ) -> Result<Option<vrt_provider::r2::R2ObjectMetadata>, ProviderError> {
+    ) -> Result<Option<of_provider::r2::R2ObjectMetadata>, ProviderError> {
         match self {
-            R2Backend::S3(p) => p.data_put(tenant_id, bucket_id, key, body, options, budget).await,
-            R2Backend::Fs(p) => p.data_put(tenant_id, bucket_id, key, body, options, budget).await,
+            R2Backend::S3(p) => {
+                p.data_put(tenant_id, bucket_id, key, body, options, budget)
+                    .await
+            }
+            R2Backend::Fs(p) => {
+                p.data_put(tenant_id, bucket_id, key, body, options, budget)
+                    .await
+            }
         }
     }
     async fn data_delete(
@@ -232,13 +256,19 @@ impl vrt_provider::r2::R2DataBackend for R2Backend {
         after: Option<&str>,
         limit: u16,
         budget: Duration,
-    ) -> Result<vrt_provider::r2::R2ListPage, ProviderError> {
+    ) -> Result<of_provider::r2::R2ListPage, ProviderError> {
         match self {
             R2Backend::S3(p) => {
-                p.data_list(tenant_id, bucket_id, prefix, delimiter, after, limit, budget).await
+                p.data_list(
+                    tenant_id, bucket_id, prefix, delimiter, after, limit, budget,
+                )
+                .await
             }
             R2Backend::Fs(p) => {
-                p.data_list(tenant_id, bucket_id, prefix, delimiter, after, limit, budget).await
+                p.data_list(
+                    tenant_id, bucket_id, prefix, delimiter, after, limit, budget,
+                )
+                .await
             }
         }
     }
@@ -276,7 +306,7 @@ impl StoragePurgeExecutor {
                 .map_err(|e| format!("storage_purge.kvrocks connect failed: {}", e.code()))?;
             kv = Some(std::sync::Arc::new(KvBackend::Kvrocks(provider)));
         } else if let Some(fsc) = &cfg.kv {
-            let provider = vrt_provider::kv::fs::FsKvProvider::new(fsc.dir.clone())
+            let provider = of_provider::kv::fs::FsKvProvider::new(fsc.dir.clone())
                 .map_err(|_| "storage_purge.kv dir is not a usable 0700 directory".to_string())?;
             kv = Some(std::sync::Arc::new(KvBackend::Fs(provider)));
         }
@@ -305,7 +335,7 @@ impl StoragePurgeExecutor {
             r2 = Some(std::sync::Arc::new(R2Backend::S3(provider.into())));
         } else if let Some(fsc) = &cfg.r2 {
             let provider =
-                vrt_provider::r2::fs::FsR2Provider::new(fsc.dir.clone(), fsc.max_object_bytes)
+                of_provider::r2::fs::FsR2Provider::new(fsc.dir.clone(), fsc.max_object_bytes)
                     .map_err(|_| {
                         "storage_purge.r2 dir is not a usable 0700 directory".to_string()
                     })?;
@@ -373,7 +403,7 @@ impl StoragePurgeExecutor {
         };
         let outcome = match payload.storage.as_str() {
             "kv" => {
-                if !vrt_provider::purge::valid_kv_purge_id(&payload.storage_id) {
+                if !of_provider::purge::valid_kv_purge_id(&payload.storage_id) {
                     return failed(op, "invalid kv storageId");
                 }
                 match self.kv.as_deref() {
@@ -389,7 +419,7 @@ impl StoragePurgeExecutor {
                 }
             }
             "r2" => {
-                if !vrt_provider::purge::valid_r2_purge_id(&payload.storage_id) {
+                if !of_provider::purge::valid_r2_purge_id(&payload.storage_id) {
                     return failed(op, "invalid r2 storageId");
                 }
                 match self.r2.as_deref() {
@@ -410,13 +440,13 @@ impl StoragePurgeExecutor {
                 }
             }
             "vectorize" => {
-                if !vrt_provider::purge::valid_purge_tenant(&payload.tenant_id)
-                    || !vrt_provider::purge::valid_purge_target_id(&payload.storage_id)
+                if !of_provider::purge::valid_purge_tenant(&payload.tenant_id)
+                    || !of_provider::purge::valid_purge_target_id(&payload.storage_id)
                 {
                     return failed(op, "invalid vectorize identity");
                 }
                 match self.vectorize.as_deref() {
-                    Some(root) => vrt_provider::vectorize::purge_index_files(
+                    Some(root) => of_provider::vectorize::purge_index_files(
                         root,
                         &payload.tenant_id,
                         &payload.storage_id,
@@ -468,7 +498,7 @@ mod tests {
             seq: 7,
             kind: "STORAGE_PURGE".into(),
             worker_id: String::new(),
-            resource_key: "vrtkv_t_ns".into(),
+            resource_key: "ofkv_t_ns".into(),
             payload,
             expires_at: None,
         }
@@ -477,10 +507,10 @@ mod tests {
     fn fs_executor(root: &std::path::Path) -> StoragePurgeExecutor {
         StoragePurgeExecutor {
             kv: Some(std::sync::Arc::new(KvBackend::Fs(
-                vrt_provider::kv::fs::FsKvProvider::new(root.join("kv")).unwrap(),
+                of_provider::kv::fs::FsKvProvider::new(root.join("kv")).unwrap(),
             ))),
             r2: Some(std::sync::Arc::new(R2Backend::Fs(
-                vrt_provider::r2::fs::FsR2Provider::new(root.join("r2"), 1024)
+                of_provider::r2::fs::FsR2Provider::new(root.join("r2"), 1024)
                     .unwrap()
                     .into(),
             ))),
@@ -498,12 +528,12 @@ mod tests {
         // Unknown fields are rejected (deny_unknown_fields).
         let ack = exec
             .execute(&op(serde_json::json!({
-                "storage": "kv", "storageId": "vrtkv_t_ns", "tenantId": "t", "x": 1
+                "storage": "kv", "storageId": "ofkv_t_ns", "tenantId": "t", "x": 1
             })))
             .await;
         assert_eq!(ack.status, "FAILED");
         // Empty / metachar / wrong-kind ids all reject before any I/O.
-        for id in ["", "vrtkv_t_ns:*", "vrtkv_", "vrt-abc", "vrtkv_a/b"] {
+        for id in ["", "ofkv_t_ns:*", "ofkv_", "of-abc", "ofkv_a/b"] {
             let ack = exec
                 .execute(&op(serde_json::json!({
                     "storage": "kv", "storageId": id, "tenantId": "t"
@@ -514,7 +544,7 @@ mod tests {
         // Unknown storage kind fails closed.
         let ack = exec
             .execute(&op(serde_json::json!({
-                "storage": "s3", "storageId": "vrtkv_x", "tenantId": "t"
+                "storage": "s3", "storageId": "ofkv_x", "tenantId": "t"
             })))
             .await;
         assert_eq!(ack.status, "FAILED");
@@ -559,20 +589,20 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("sp-kv-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let exec = fs_executor(&dir);
-        let ns_dir = dir.join("kv").join("t").join("vrtkv_t_ns");
+        let ns_dir = dir.join("kv").join("t").join("ofkv_t_ns");
         std::fs::create_dir_all(&ns_dir).unwrap();
         for i in 0..5 {
             std::fs::write(ns_dir.join(format!("k{i}")), b"v").unwrap();
         }
-        // Sibling namespace `vrtkv_t_nsab` must survive — boundary is
+        // Sibling namespace `ofkv_t_nsab` must survive — boundary is
         // the segment-encoded directory level.
-        let sibling = dir.join("kv").join("t").join("vrtkv_t_nsab");
+        let sibling = dir.join("kv").join("t").join("ofkv_t_nsab");
         std::fs::create_dir_all(&sibling).unwrap();
         let keep = sibling.join("k0");
         std::fs::write(&keep, b"v").unwrap();
 
         let good = serde_json::json!({
-            "storage": "kv", "storageId": "vrtkv_t_ns", "tenantId": "t"
+            "storage": "kv", "storageId": "ofkv_t_ns", "tenantId": "t"
         });
         // max_items=3 < 5 files — first pass incomplete.
         let ack = exec.execute(&op(good.clone())).await;
@@ -594,7 +624,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("sp-r2-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let exec = fs_executor(&dir);
-        let bucket = dir.join("r2").join("t").join("vrt-bkt1");
+        let bucket = dir.join("r2").join("t").join("of-bkt1");
         std::fs::create_dir_all(bucket.join(".multipart").join("u1")).unwrap();
         for i in 0..4 {
             std::fs::write(bucket.join(format!("o{i}")), b"v").unwrap();
@@ -602,7 +632,7 @@ mod tests {
         // 4 objects + `.multipart` = 5 entries > max_items(3) — the
         // first pass must report incomplete, the second completes.
         let payload = serde_json::json!({
-            "storage": "r2", "storageId": "vrt-bkt1", "tenantId": "t"
+            "storage": "r2", "storageId": "of-bkt1", "tenantId": "t"
         });
         let ack = exec.execute(&op(payload.clone())).await;
         assert_eq!(ack.status, "DONE");
@@ -621,7 +651,7 @@ mod tests {
     #[tokio::test]
     async fn connect_fails_closed_on_unreachable_kvrocks() {
         let cfg = StoragePurgeConfig {
-            kvrocks: Some(vrt_provider::config::KvrocksConfig {
+            kvrocks: Some(of_provider::config::KvrocksConfig {
                 url: Some("redis://127.0.0.1:1/0".to_string()),
                 url_env: None,
                 timeout_ms: 100,

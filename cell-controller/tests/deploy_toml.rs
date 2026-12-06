@@ -40,7 +40,7 @@ fn deploy_controller_tomls_load() {
             "run/render-inputs",
             "run/secrets",
             "cell-data",
-            // examples/platform-cell-controller.toml (`__VRT_ROOT__`).
+            // examples/platform-cell-controller.toml (`__OF_ROOT__`).
             "secrets",
             "state",
         ] {
@@ -53,11 +53,8 @@ fn deploy_controller_tomls_load() {
             use std::os::unix::fs::PermissionsExt;
             std::fs::set_permissions(&token, std::fs::Permissions::from_mode(0o600)).unwrap();
             for d in ["run/pod-delivery", "run/render-inputs", "run/secrets"] {
-                std::fs::set_permissions(
-                    root.0.join(d),
-                    std::fs::Permissions::from_mode(0o700),
-                )
-                .unwrap();
+                std::fs::set_permissions(root.0.join(d), std::fs::Permissions::from_mode(0o700))
+                    .unwrap();
             }
         }
         // examples/: `load_config` reads `token_file` at boot.
@@ -71,9 +68,9 @@ fn deploy_controller_tomls_load() {
         }
         let text = std::fs::read_to_string(&toml)
             .unwrap()
-            .replace("/run/vrt", &root.0.join("run").to_string_lossy())
+            .replace("/run/of", &root.0.join("run").to_string_lossy())
             .replace("/cell-data", &root.0.join("cell-data").to_string_lossy())
-            .replace("__VRT_ROOT__", &root.0.to_string_lossy())
+            .replace("__OF_ROOT__", &root.0.to_string_lossy())
             .replace("REPLACE_ME_CELL_ID", "cell-1")
             .replace("REPLACE_ME_CP_HOST", "cp.example.com")
             .replace("REPLACE_ME_KEY_ID", "deploy-key")

@@ -9,7 +9,7 @@ default-run = "cell-controller"
 [dependencies]
 datafusion = { version = "50", default-features = false, features = ["parquet", "unicode_expressions"] }
 object_store = { version = "0.12", default-features = false }
-vrt-objstore = { path = "../vrt-objstore" }
+of-objstore = { path = "../of-objstore" }
 bytes = "1"
 futures = "0.3"
 url = "2"
@@ -26,13 +26,13 @@ sha2 = "0.10"
 snapshot-protocol = { path = "../snapshot-protocol" }
 thiserror = "2"
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync", "time", "net"] }
-vrt-metrics = { path = "../vrt-metrics" }
-vrt-securefs = { path = "../vrt-securefs" }
+of-metrics = { path = "../of-metrics" }
+of-securefs = { path = "../of-securefs" }
 toml = "0.8"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
-vrt-config = { path = "../vrt-config" }
-vrt-provider = { path = "../vrt-provider" }
+of-config = { path = "../of-config" }
+of-provider = { path = "../of-provider" }
 
 [[bin]]
 name = "cell-controller"
@@ -42,4 +42,4 @@ path = "src/bin/cell-controller.rs"
 parquet = { version = "59", features = ["arrow"] }
 arrow = "59"
 tempfile = "3"
-vrt-sql = { path = "../vrt-sql" }
+of-sql = { path = "../of-sql" }

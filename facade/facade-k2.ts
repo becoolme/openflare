@@ -1,9 +1,9 @@
 // facade-k2 system worker — inner `fetcher` of the `cloudflare-internal:k2`
 // wrapped binding. Receives `POST /send` (JSON `{records:[{content:b64,
 // headers?}]}`) from the shim, injects signed props identity, and
-// forwards to the provider's k2 route (facade-k2 → provider → vrt-sql).
+// forwards to the provider's k2 route (facade-k2 → provider → of-sql).
 //
-// Trust boundary (K2, T37 precedent): every inbound `x-vrt-*`/
+// Trust boundary (K2, T37 precedent): every inbound `x-of-*`/
 // `x-open-compute-*` header is user-controlled and MUST be stripped;
 // identity comes only from host-injected ctx.props. The stream id
 // never rides the request — routing uses props.bindingId only; the

@@ -19,14 +19,14 @@
           "name": "facade/facade-kv.js",
           "dist": "facade/dist/facade/facade-kv.js",
           "source": "facade/facade-kv.ts",
-          "sourceSha256": "975939c118262a8618e649c1b7955c7e72be50c4e0a8a55549370949cc8ec98f",
+          "sourceSha256": "fc852758c568f7f2f57d18a0907563bb8bf90801a13bf11c807594fee4f716d9",
           "sha256": "8ace14ffc20a36cb70e19a8a0e0ac172c63a7d9d36270ab4c8eb834a13eeee29"
         },
         {
           "name": "facade/props.js",
           "dist": "facade/dist/facade/props.js",
           "source": "facade/props.ts",
-          "sourceSha256": "1fd29f8ddaea55911d86d9b32070e4aa9030ce4bbdbab8ff8c96298b1e297eb6",
+          "sourceSha256": "f63a71c31b046ca3c50445ffd3a5ae9221979cf980d64bd80482b4f4ac09f1d5",
           "sha256": "f89460a2990c7f42849f017de9e45e996b166a436ddc2916c6bb5f2e9f73e92c"
         },
         {
@@ -85,14 +85,14 @@
           "name": "facade/facade-r2.js",
           "dist": "facade/dist/facade/facade-r2.js",
           "source": "facade/facade-r2.ts",
-          "sourceSha256": "86176ae528a6955e02a4de61873f04009ec6c0c8b19897c9d9a6b84baf5fdd42",
+          "sourceSha256": "c26cccc13a517c03e8b2b2deed06eaf6627e059344763810682a2e0a3e8569b6",
           "sha256": "679ee5883d8e5fdcd5b7256184a42d9a8c7b0424494ae0888c27c8c9bb800035"
         },
         {
           "name": "facade/props.js",
           "dist": "facade/dist/facade/props.js",
           "source": "facade/props.ts",
-          "sourceSha256": "1fd29f8ddaea55911d86d9b32070e4aa9030ce4bbdbab8ff8c96298b1e297eb6",
+          "sourceSha256": "f63a71c31b046ca3c50445ffd3a5ae9221979cf980d64bd80482b4f4ac09f1d5",
           "sha256": "f89460a2990c7f42849f017de9e45e996b166a436ddc2916c6bb5f2e9f73e92c"
         },
         {
@@ -165,22 +165,22 @@
           "name": "facade/facade-assets.js",
           "dist": "facade/dist/facade/facade-assets.js",
           "source": "facade/facade-assets.ts",
-          "sourceSha256": "4aeeca80822b2c25f23032ac3f611567002aee1ed0a97f3a390674768179d42d",
-          "sha256": "022859b9f78333db380453fa953d92d9293f2524c2b5c8da8679ae5d21fb8f08"
+          "sourceSha256": "ca2686a858daae5a1f24ff024fbf5e3215c47efe32e7e72d989414e36b8ac463",
+          "sha256": "611911ba90fc3997c6b7a8d69c4d5c30a938b8d5b20ab92459e66855832dd818"
         },
         {
           "name": "facade/props.js",
           "dist": "facade/dist/facade/props.js",
           "source": "facade/props.ts",
-          "sourceSha256": "1fd29f8ddaea55911d86d9b32070e4aa9030ce4bbdbab8ff8c96298b1e297eb6",
+          "sourceSha256": "f63a71c31b046ca3c50445ffd3a5ae9221979cf980d64bd80482b4f4ac09f1d5",
           "sha256": "f89460a2990c7f42849f017de9e45e996b166a436ddc2916c6bb5f2e9f73e92c"
         },
         {
           "name": "facade/router-wire.js",
           "dist": "facade/dist/facade/router-wire.js",
           "source": "facade/router-wire.ts",
-          "sourceSha256": "11c1e8387f5656d07e5ebfebee16fc7b707599aeacb4f714df0cc47ea098a797",
-          "sha256": "e6dda1dd32f372b5ef8d1d092691a7dc9b6fb60e30cd71a9ab713c979e957ee9"
+          "sourceSha256": "189f400ecf6d466160c580ad610424a2f338ad2d0581950a77ae946a4c1c4f3d",
+          "sha256": "d310f6bb755e9a562d648cc220005ec50596483923f630b7d8d753ee2fdf728a"
         },
         {
           "name": "third_party/open-compute/facade/bindings/json-body.js",
@@ -224,21 +224,21 @@
           "name": "facade/deadline.js",
           "dist": "facade/dist/facade/deadline.js",
           "source": "facade/deadline.ts",
-          "sourceSha256": "804b555002c7e59ae39e0acebb5aea7bd55b5e894fdbe0ecba6f4fe460332285",
+          "sourceSha256": "fefd144730ae4004505faca3b577878c51283060e6e54c9926119bafdd8dce4e",
           "sha256": "e2179b8bad1a28e87f2fa5016361062adbb7a29c53183fcd9574bf6b2adc30ee"
         },
         {
           "name": "facade/facade-pg.js",
           "dist": "facade/dist/facade/facade-pg.js",
           "source": "facade/facade-pg.ts",
-          "sourceSha256": "ab123c18632a831339077ad6796e91b8768f9fc7158748c8cd2e1d328e4699da",
-          "sha256": "8633197cc0dad407103e5633ba1bc9a7b2a12998c540b2ad77e22dd275739b83"
+          "sourceSha256": "b941b1283c4f1b900ef300f11a49fc25744bea780cddd1395fe6a8766f54b693",
+          "sha256": "1bf70b59b4bd38dae249dcaa1badb8dcd6c59d73ed6b468cb4f9d8699362f30d"
         },
         {
           "name": "facade/props.js",
           "dist": "facade/dist/facade/props.js",
           "source": "facade/props.ts",
-          "sourceSha256": "1fd29f8ddaea55911d86d9b32070e4aa9030ce4bbdbab8ff8c96298b1e297eb6",
+          "sourceSha256": "f63a71c31b046ca3c50445ffd3a5ae9221979cf980d64bd80482b4f4ac09f1d5",
           "sha256": "f89460a2990c7f42849f017de9e45e996b166a436ddc2916c6bb5f2e9f73e92c"
         },
         {
@@ -283,28 +283,28 @@
           "name": "facade/d1-wire.js",
           "dist": "facade/dist/facade/d1-wire.js",
           "source": "facade/d1-wire.ts",
-          "sourceSha256": "5127b07d50475674b4528dbbe53676174c5c4cb25f64695cf1030de79a46cb4b",
-          "sha256": "6c946b92333e55e1acc70e860de50191471cf62e5cc926e6ba6ba45127164320"
+          "sourceSha256": "60ec055551d02b83c87fe83d102e8e6ab7622ffd55e50f926e4a48e1d9b130b8",
+          "sha256": "e9ab1aef653954222e499b92243fbe45e47b39b6460abd61aacf64870c85189b"
         },
         {
           "name": "facade/deadline.js",
           "dist": "facade/dist/facade/deadline.js",
           "source": "facade/deadline.ts",
-          "sourceSha256": "804b555002c7e59ae39e0acebb5aea7bd55b5e894fdbe0ecba6f4fe460332285",
+          "sourceSha256": "fefd144730ae4004505faca3b577878c51283060e6e54c9926119bafdd8dce4e",
           "sha256": "e2179b8bad1a28e87f2fa5016361062adbb7a29c53183fcd9574bf6b2adc30ee"
         },
         {
           "name": "facade/facade-d1.js",
           "dist": "facade/dist/facade/facade-d1.js",
           "source": "facade/facade-d1.ts",
-          "sourceSha256": "eb79f216b33f4d9105f670fee8d8cd4858d5caf805e9d9e0676c706efd8d903b",
+          "sourceSha256": "04c7eb38f2ebf43a64902361deea933a5ba57452b0af90c86d239aa9daa34f30",
           "sha256": "28bd5fe09b3ee764bd52342aa8d5ac6c16f616b88d63de113b66e01a32a37866"
         },
         {
           "name": "facade/props.js",
           "dist": "facade/dist/facade/props.js",
           "source": "facade/props.ts",
-          "sourceSha256": "1fd29f8ddaea55911d86d9b32070e4aa9030ce4bbdbab8ff8c96298b1e297eb6",
+          "sourceSha256": "f63a71c31b046ca3c50445ffd3a5ae9221979cf980d64bd80482b4f4ac09f1d5",
           "sha256": "f89460a2990c7f42849f017de9e45e996b166a436ddc2916c6bb5f2e9f73e92c"
         },
         {
@@ -349,29 +349,29 @@
           "name": "facade/deadline.js",
           "dist": "facade/dist/facade/deadline.js",
           "source": "facade/deadline.ts",
-          "sourceSha256": "804b555002c7e59ae39e0acebb5aea7bd55b5e894fdbe0ecba6f4fe460332285",
+          "sourceSha256": "fefd144730ae4004505faca3b577878c51283060e6e54c9926119bafdd8dce4e",
           "sha256": "e2179b8bad1a28e87f2fa5016361062adbb7a29c53183fcd9574bf6b2adc30ee"
         },
         {
           "name": "facade/facade-queue.js",
           "dist": "facade/dist/facade/facade-queue.js",
           "source": "facade/facade-queue.ts",
-          "sourceSha256": "dbbc3594163b6132420eda06dc3006fcf542db9a9234d3fbcbab5e5408de2246",
+          "sourceSha256": "30b6d43d486130f3d4f3ce65babc9d96c39f61f1b9b91e55da85d07fa142fa95",
           "sha256": "f1f5e707bb17e4a2fe208294a869735a08f36fc0539a827cfd3bf2e24393ac6d"
         },
         {
           "name": "facade/props.js",
           "dist": "facade/dist/facade/props.js",
           "source": "facade/props.ts",
-          "sourceSha256": "1fd29f8ddaea55911d86d9b32070e4aa9030ce4bbdbab8ff8c96298b1e297eb6",
+          "sourceSha256": "f63a71c31b046ca3c50445ffd3a5ae9221979cf980d64bd80482b4f4ac09f1d5",
           "sha256": "f89460a2990c7f42849f017de9e45e996b166a436ddc2916c6bb5f2e9f73e92c"
         },
         {
           "name": "facade/queue-wire.js",
           "dist": "facade/dist/facade/queue-wire.js",
           "source": "facade/queue-wire.ts",
-          "sourceSha256": "e1dc4563ebbaa5d7b0ecb3a3bf2025d257ba77f1e66c2ade7be6e41822c1c502",
-          "sha256": "03e39f43d67f734985a7ac5681d6c01f5790b568fddace60c9f0f4c6c0f72290"
+          "sourceSha256": "aba239a7c00fd5028a0beb6ecda0141dd0c67412e4dc70e54b9d7b8250d3c3a4",
+          "sha256": "db902d3459ea30fbeb5296ffcffc096cf9a7447758a3e396da10dc940847abef"
         },
         {
           "name": "third_party/open-compute/facade/bindings/json-body.js",
@@ -415,36 +415,36 @@
           "name": "facade/deadline.js",
           "dist": "facade/dist/facade/deadline.js",
           "source": "facade/deadline.ts",
-          "sourceSha256": "804b555002c7e59ae39e0acebb5aea7bd55b5e894fdbe0ecba6f4fe460332285",
+          "sourceSha256": "fefd144730ae4004505faca3b577878c51283060e6e54c9926119bafdd8dce4e",
           "sha256": "e2179b8bad1a28e87f2fa5016361062adbb7a29c53183fcd9574bf6b2adc30ee"
         },
         {
           "name": "facade/facade-k2.js",
           "dist": "facade/dist/facade/facade-k2.js",
           "source": "facade/facade-k2.ts",
-          "sourceSha256": "85a9ca3ea30835dc4b568f1a1853f14ddcd9097661e0f18ba368683ea9c1dd0a",
+          "sourceSha256": "0672cb74480075e738df53666d2d6b08564a609554f8ed3422c92df02657e058",
           "sha256": "750307159dcd7355ec31898877e4ae955a8a5302cb51a8a9a058f0bf0ab4f33c"
         },
         {
           "name": "facade/k2-wire.js",
           "dist": "facade/dist/facade/k2-wire.js",
           "source": "facade/k2-wire.ts",
-          "sourceSha256": "cb45fa4656de6c982c07141a8d0d08afd0ba031c4d2c5f6a255f5875221ae6f0",
-          "sha256": "cfb93e89e9ef7632aa6e714389e7a01d17e3622bbb1d6db85a059ab13d1f8df8"
+          "sourceSha256": "8005b50eae3fb515513b5b1d08a2d871ae415f47d39d28b4eda34132c9a31f5a",
+          "sha256": "3c9f375da84a973122b4c8d9004bb3016092eac126e0a43e3d320435f33f6b89"
         },
         {
           "name": "facade/props.js",
           "dist": "facade/dist/facade/props.js",
           "source": "facade/props.ts",
-          "sourceSha256": "1fd29f8ddaea55911d86d9b32070e4aa9030ce4bbdbab8ff8c96298b1e297eb6",
+          "sourceSha256": "f63a71c31b046ca3c50445ffd3a5ae9221979cf980d64bd80482b4f4ac09f1d5",
           "sha256": "f89460a2990c7f42849f017de9e45e996b166a436ddc2916c6bb5f2e9f73e92c"
         },
         {
           "name": "facade/queue-wire.js",
           "dist": "facade/dist/facade/queue-wire.js",
           "source": "facade/queue-wire.ts",
-          "sourceSha256": "e1dc4563ebbaa5d7b0ecb3a3bf2025d257ba77f1e66c2ade7be6e41822c1c502",
-          "sha256": "03e39f43d67f734985a7ac5681d6c01f5790b568fddace60c9f0f4c6c0f72290"
+          "sourceSha256": "aba239a7c00fd5028a0beb6ecda0141dd0c67412e4dc70e54b9d7b8250d3c3a4",
+          "sha256": "db902d3459ea30fbeb5296ffcffc096cf9a7447758a3e396da10dc940847abef"
         },
         {
           "name": "third_party/open-compute/facade/bindings/json-body.js",
@@ -488,36 +488,36 @@
           "name": "facade/deadline.js",
           "dist": "facade/dist/facade/deadline.js",
           "source": "facade/deadline.ts",
-          "sourceSha256": "804b555002c7e59ae39e0acebb5aea7bd55b5e894fdbe0ecba6f4fe460332285",
+          "sourceSha256": "fefd144730ae4004505faca3b577878c51283060e6e54c9926119bafdd8dce4e",
           "sha256": "e2179b8bad1a28e87f2fa5016361062adbb7a29c53183fcd9574bf6b2adc30ee"
         },
         {
           "name": "facade/email-wire.js",
           "dist": "facade/dist/facade/email-wire.js",
           "source": "facade/email-wire.ts",
-          "sourceSha256": "d2dfdf2fa37cdc31c0f477b289417873d021a33b373785f482d789cd2c822a68",
-          "sha256": "67f66ebe06fc962eaafabad383c18467d718fe29c97f768a9970bbe9d79e69d2"
+          "sourceSha256": "87ccb3a23754cf3685369ff9bb0fbe1e5a31f8b0069cef9185f2e1960c6dfac4",
+          "sha256": "e4e1c0344dc249c06b5bba4039c40e6d6a99108615320a5a253c5e3b8b80ad78"
         },
         {
           "name": "facade/facade-email.js",
           "dist": "facade/dist/facade/facade-email.js",
           "source": "facade/facade-email.ts",
-          "sourceSha256": "7de2f743ad2a2501285d70f15690c97716bdd0b05a7be84631646c6730c713f8",
+          "sourceSha256": "5b4b019ae062fa2e0c63c24403538e86281533c6b1232d0c14ac887f755ea2e8",
           "sha256": "4335174f6a26021f7bbe4a4f356c6a58382f354489c4b8bbfc3b0fc742db37b9"
         },
         {
           "name": "facade/props.js",
           "dist": "facade/dist/facade/props.js",
           "source": "facade/props.ts",
-          "sourceSha256": "1fd29f8ddaea55911d86d9b32070e4aa9030ce4bbdbab8ff8c96298b1e297eb6",
+          "sourceSha256": "f63a71c31b046ca3c50445ffd3a5ae9221979cf980d64bd80482b4f4ac09f1d5",
           "sha256": "f89460a2990c7f42849f017de9e45e996b166a436ddc2916c6bb5f2e9f73e92c"
         },
         {
           "name": "facade/queue-wire.js",
           "dist": "facade/dist/facade/queue-wire.js",
           "source": "facade/queue-wire.ts",
-          "sourceSha256": "e1dc4563ebbaa5d7b0ecb3a3bf2025d257ba77f1e66c2ade7be6e41822c1c502",
-          "sha256": "03e39f43d67f734985a7ac5681d6c01f5790b568fddace60c9f0f4c6c0f72290"
+          "sourceSha256": "aba239a7c00fd5028a0beb6ecda0141dd0c67412e4dc70e54b9d7b8250d3c3a4",
+          "sha256": "db902d3459ea30fbeb5296ffcffc096cf9a7447758a3e396da10dc940847abef"
         },
         {
           "name": "third_party/open-compute/facade/bindings/json-body.js",
@@ -610,7 +610,7 @@
           "name": "facade/text-spec.js",
           "dist": "facade/dist/facade/text-spec.js",
           "source": "facade/text-spec.ts",
-          "sourceSha256": "5b6182d4b039c59c2ffe253d00497118338b971998e1ef259f429355947f7b55",
+          "sourceSha256": "9c3c7c8dd48dad1d6b061654eaf47aca26aeeecabfc37e24428bb4379127b5dc",
           "sha256": "83e15c5309b09d2132cfde681bc15d89b7e40c69c1af8e7175bfb83f12013181"
         },
         {
@@ -762,36 +762,36 @@
           "name": "facade/deadline.js",
           "dist": "facade/dist/facade/deadline.js",
           "source": "facade/deadline.ts",
-          "sourceSha256": "804b555002c7e59ae39e0acebb5aea7bd55b5e894fdbe0ecba6f4fe460332285",
+          "sourceSha256": "fefd144730ae4004505faca3b577878c51283060e6e54c9926119bafdd8dce4e",
           "sha256": "e2179b8bad1a28e87f2fa5016361062adbb7a29c53183fcd9574bf6b2adc30ee"
         },
         {
           "name": "facade/facade-vectorize.js",
           "dist": "facade/dist/facade/facade-vectorize.js",
           "source": "facade/facade-vectorize.ts",
-          "sourceSha256": "17129abdce5fee279147d25a6baa63a1024c3255f8d5f9947e006d4279f7efd2",
+          "sourceSha256": "0d65ecc098a1235fb7878a04d7ef4df29d020d58ad28c76a26a01fd2bdefc467",
           "sha256": "f9f5dcfa6508f06789299954c87e689c72193606a88cd591f95171392c373853"
         },
         {
           "name": "facade/props.js",
           "dist": "facade/dist/facade/props.js",
           "source": "facade/props.ts",
-          "sourceSha256": "1fd29f8ddaea55911d86d9b32070e4aa9030ce4bbdbab8ff8c96298b1e297eb6",
+          "sourceSha256": "f63a71c31b046ca3c50445ffd3a5ae9221979cf980d64bd80482b4f4ac09f1d5",
           "sha256": "f89460a2990c7f42849f017de9e45e996b166a436ddc2916c6bb5f2e9f73e92c"
         },
         {
           "name": "facade/queue-wire.js",
           "dist": "facade/dist/facade/queue-wire.js",
           "source": "facade/queue-wire.ts",
-          "sourceSha256": "e1dc4563ebbaa5d7b0ecb3a3bf2025d257ba77f1e66c2ade7be6e41822c1c502",
-          "sha256": "03e39f43d67f734985a7ac5681d6c01f5790b568fddace60c9f0f4c6c0f72290"
+          "sourceSha256": "aba239a7c00fd5028a0beb6ecda0141dd0c67412e4dc70e54b9d7b8250d3c3a4",
+          "sha256": "db902d3459ea30fbeb5296ffcffc096cf9a7447758a3e396da10dc940847abef"
         },
         {
           "name": "facade/vectorize-wire.js",
           "dist": "facade/dist/facade/vectorize-wire.js",
           "source": "facade/vectorize-wire.ts",
-          "sourceSha256": "30940e7fd96ce7c30ede906b7b9d12d399d9233b48e179badaaa8ae987a95dbd",
-          "sha256": "14f85004360c33d0ae52c0638a51e8f2c8a3cd70fccf338f0180ff4c1b7e662a"
+          "sourceSha256": "d048f86929ca379d0c7dd83d924a0695e2596306842d46b95000fb6ea9a0dab0",
+          "sha256": "2d99121ee6ea90fa174d40bb2734e3f4a97e09a3f9447e39a9cbaf066aaa9550"
         },
         {
           "name": "third_party/open-compute/facade/bindings/json-body.js",
@@ -887,22 +887,22 @@
           "name": "facade/deadline.js",
           "dist": "facade/dist/facade/deadline.js",
           "source": "facade/deadline.ts",
-          "sourceSha256": "804b555002c7e59ae39e0acebb5aea7bd55b5e894fdbe0ecba6f4fe460332285",
+          "sourceSha256": "fefd144730ae4004505faca3b577878c51283060e6e54c9926119bafdd8dce4e",
           "sha256": "e2179b8bad1a28e87f2fa5016361062adbb7a29c53183fcd9574bf6b2adc30ee"
         },
         {
           "name": "facade/facade-qconsumer.js",
           "dist": "facade/dist/facade/facade-qconsumer.js",
           "source": "facade/facade-qconsumer.ts",
-          "sourceSha256": "8c5e08402ad26e938dc780929fb48d18aa534ec968038379f5940e7766c4c6b8",
-          "sha256": "adc62aff7c4026916e468e566a8c97931ed0c6bf55ecd0803d4f1a94af546afe"
+          "sourceSha256": "172736bff75bab0e0fb141bfa743bb7dd8f6d64c3aa3782742d5b58f6be291ed",
+          "sha256": "63bdbb511c9bdd59d23ccaa0825461fe293f3c67da790a028fe31180575be0d5"
         },
         {
           "name": "facade/queue-wire.js",
           "dist": "facade/dist/facade/queue-wire.js",
           "source": "facade/queue-wire.ts",
-          "sourceSha256": "e1dc4563ebbaa5d7b0ecb3a3bf2025d257ba77f1e66c2ade7be6e41822c1c502",
-          "sha256": "03e39f43d67f734985a7ac5681d6c01f5790b568fddace60c9f0f4c6c0f72290"
+          "sourceSha256": "aba239a7c00fd5028a0beb6ecda0141dd0c67412e4dc70e54b9d7b8250d3c3a4",
+          "sha256": "db902d3459ea30fbeb5296ffcffc096cf9a7447758a3e396da10dc940847abef"
         }
       ]
     },
@@ -918,26 +918,26 @@
           "name": "facade/facade-router.js",
           "dist": "facade/dist/facade/facade-router.js",
           "source": "facade/facade-router.ts",
-          "sourceSha256": "52e399dc9dd14fb88489e589cfd5a861ea4a3084dec09985237c1c70e0358230",
-          "sha256": "7ee6c1b34fcb1d9ce5430b147f5ad4b4ca5de46b9cc30e0bbfbb2376785df8fb"
+          "sourceSha256": "f36a866945aaa8b9fc8f888a873a9ec95361ace27f577a45fb551785deaa31b2",
+          "sha256": "dfcd663f50a121fea281901c399efb65f7b4aa6cc1076bdd4a3934257b01d7ff"
         },
         {
           "name": "facade/router-core.js",
           "dist": "facade/dist/facade/router-core.js",
           "source": "facade/router-core.ts",
-          "sourceSha256": "b34938a5ca51d7a551650107f2913ee633b047782474a439be1bd782bff5de97",
+          "sourceSha256": "e2c3ccb03b54a366199826ac50e07f40ba2aa8763a8405b6cde4feb436de03f9",
           "sha256": "652f1a4d841dbb3b82223baeed033f8382fbc5575dd7fff0b00163e113bd74bb"
         },
         {
           "name": "facade/router-wire.js",
           "dist": "facade/dist/facade/router-wire.js",
           "source": "facade/router-wire.ts",
-          "sourceSha256": "11c1e8387f5656d07e5ebfebee16fc7b707599aeacb4f714df0cc47ea098a797",
-          "sha256": "e6dda1dd32f372b5ef8d1d092691a7dc9b6fb60e30cd71a9ab713c979e957ee9"
+          "sourceSha256": "189f400ecf6d466160c580ad610424a2f338ad2d0581950a77ae946a4c1c4f3d",
+          "sha256": "d310f6bb755e9a562d648cc220005ec50596483923f630b7d8d753ee2fdf728a"
         }
       ]
     },
-    "vrt-egress": {
+    "of-egress": {
       "entrypoint": "EgressProxy",
       "needsBindingBackend": false,
       "mainModule": "facade/egress/egress.js",
@@ -956,36 +956,36 @@
           "name": "facade/egress/egress.js",
           "dist": "facade/dist/facade/egress/egress.js",
           "source": "facade/egress/egress.ts",
-          "sourceSha256": "bdcbc1fa1791ef081fcd91abc5e4315e63c4ca430b6a1b06e3f394128abb6613",
-          "sha256": "65241991ffa2cd2638e1bd980c5c8fa08c1753647a19ef579b74d429be745d9c"
+          "sourceSha256": "af9799d389e77f74d3e0acc0c41d51f0643cb57d1174a456c72fab0dbf74be2f",
+          "sha256": "f3fb6fc617a745a3faa9923d12668cb1a67820f3f1e6fddfa67cc3024dec7ae1"
         },
         {
           "name": "facade/egress/images-binding.js",
           "dist": "facade/dist/facade/egress/images-binding.js",
           "source": "facade/egress/images-binding.ts",
-          "sourceSha256": "97e7790c28281b4e16dfd027fb650687e784db25d6f3bff05be0ca396d714a49",
-          "sha256": "0eceb548ec9cce181e9cfd10f9cc8ce4582eef61459eb68676ffbadedc0c2c6b"
+          "sourceSha256": "6ecb6436d6d53ebbce537d7b0562a1729d1a9a4accbfad0129f71a62cc7f08f1",
+          "sha256": "ec1d3058454cde7f9f886e11e95b2b63d5b25067dfe961b027744b497a148c33"
         },
         {
           "name": "facade/egress/ip.js",
           "dist": "facade/dist/facade/egress/ip.js",
           "source": "facade/egress/ip.ts",
-          "sourceSha256": "225659a058dcd47bc2d670badcf6404a7fb3552196493d846aa69e3d6e278733",
+          "sourceSha256": "baa582e799c8545c6b7df0b693b4356dd2781dca75fa9703d38c3909caef11ac",
           "sha256": "6575c6e66245aebea369d5e97ae7ffc6783652044ed2adc2be462c9df3e7b97b"
         },
         {
           "name": "facade/egress/policy.js",
           "dist": "facade/dist/facade/egress/policy.js",
           "source": "facade/egress/policy.ts",
-          "sourceSha256": "ae4b86071042532afae424362459663bf25c15e18b50f9e0946d0e5e3a530e3f",
+          "sourceSha256": "327fea030d6bf083d1eb5eb46273e0bcf29c359f4a03ecf5f212aa527d1a8440",
           "sha256": "e6dc4ee5d55668354c4a180e570142fb0a0df195e6228baa038c4d7a96d72fef"
         },
         {
           "name": "facade/egress/shared.js",
           "dist": "facade/dist/facade/egress/shared.js",
           "source": "facade/egress/shared.ts",
-          "sourceSha256": "6bac714bdb28cfc5c0149ea64e4e4cc1968a0b8982746f716cb62b0c3636fb3c",
-          "sha256": "54fb1a8e57cfae7227ed25f2d87959fa9a05d2384e6d07663fb71baf8dd36310"
+          "sourceSha256": "3c4b4709c4f521e77b13eb275713ac8c70dfad42a09ae1130bb3b56f0db15a0e",
+          "sha256": "c2282ca3ae7a572b69f1683c0b7bebb9ef272f0583655a3eaa03890bb50c0076"
         },
         {
           "name": "facade/images-wire.js",
@@ -1005,12 +1005,12 @@
           "name": "facade/text-spec.js",
           "dist": "facade/dist/facade/text-spec.js",
           "source": "facade/text-spec.ts",
-          "sourceSha256": "5b6182d4b039c59c2ffe253d00497118338b971998e1ef259f429355947f7b55",
+          "sourceSha256": "9c3c7c8dd48dad1d6b061654eaf47aca26aeeecabfc37e24428bb4379127b5dc",
           "sha256": "83e15c5309b09d2132cfde681bc15d89b7e40c69c1af8e7175bfb83f12013181"
         }
       ]
     },
-    "vrt-no-network": {
+    "of-no-network": {
       "entrypoint": "DenyAll",
       "needsBindingBackend": false,
       "mainModule": "facade/egress/deny.js",
@@ -1022,15 +1022,15 @@
           "name": "facade/egress/deny.js",
           "dist": "facade/dist/facade/egress/deny.js",
           "source": "facade/egress/deny.ts",
-          "sourceSha256": "fe60119d0491644e1027eb558e0d86b82b29067d122aa73311fbbc0474e4b0fa",
-          "sha256": "a66f0364c5bfeaf8a039a25f2a6b9c4c56939886b592ddbfd332ca01331495af"
+          "sourceSha256": "854ae1fb2f482d80e98d80f895305327890ad6c6b3dec05528e3f8a43c82ccec",
+          "sha256": "0c26fa9cfd049f30e32c570d949576d7eb1aafb87e8474f9f10fc5e4d94540d0"
         },
         {
           "name": "facade/egress/shared.js",
           "dist": "facade/dist/facade/egress/shared.js",
           "source": "facade/egress/shared.ts",
-          "sourceSha256": "6bac714bdb28cfc5c0149ea64e4e4cc1968a0b8982746f716cb62b0c3636fb3c",
-          "sha256": "54fb1a8e57cfae7227ed25f2d87959fa9a05d2384e6d07663fb71baf8dd36310"
+          "sourceSha256": "3c4b4709c4f521e77b13eb275713ac8c70dfad42a09ae1130bb3b56f0db15a0e",
+          "sha256": "c2282ca3ae7a572b69f1683c0b7bebb9ef272f0583655a3eaa03890bb50c0076"
         }
       ]
     },
@@ -1278,7 +1278,7 @@
           "name": "facade/props.js",
           "dist": "facade/dist/facade/props.js",
           "source": "facade/props.ts",
-          "sourceSha256": "1fd29f8ddaea55911d86d9b32070e4aa9030ce4bbdbab8ff8c96298b1e297eb6",
+          "sourceSha256": "f63a71c31b046ca3c50445ffd3a5ae9221979cf980d64bd80482b4f4ac09f1d5",
           "sha256": "f89460a2990c7f42849f017de9e45e996b166a436ddc2916c6bb5f2e9f73e92c"
         },
         {

@@ -19,7 +19,7 @@ fn desired() -> ComputeDesired {
             "workers": [{
                 "workerId": "team-a:w1", "name": "w1",
                 "activeVersion": {
-                    "versionId": "vrt_v1",
+                    "versionId": "of_v1",
                     "artifactDigest": "a".repeat(64),
                     "compatibilityDate": "2024-01-01",
                     "compatibilityFlags": []
@@ -69,7 +69,7 @@ async fn host_trigger(
     Json(body): Json<serde_json::Value>,
 ) -> (StatusCode, Json<serde_json::Value>) {
     let key = headers
-        .get("x-vrt-cron-idempotency-key")
+        .get("x-of-cron-idempotency-key")
         .and_then(|v| v.to_str().ok())
         .unwrap_or("")
         .to_string();
@@ -157,7 +157,7 @@ async fn schedule_run_dispatches_real_trigger_with_independent_manual_slot() {
     let (body, key) = &hits[0];
     assert_eq!(body["tenantId"], "team-a");
     assert_eq!(body["workerId"], "team-a:w1");
-    assert_eq!(body["versionId"], "vrt_v1");
+    assert_eq!(body["versionId"], "of_v1");
     assert_eq!(body["cron"], "15 3 * * *");
     assert_eq!(body["scheduleId"], manual_schedule_slot("op-manual-1"));
     assert!(body["scheduleId"].as_str().unwrap().starts_with("manual!"));
@@ -344,7 +344,7 @@ async fn host_typed_not_delivered_defers_but_facade_exception_is_done() {
 
     let (host, _hits) = host_server(
         StatusCode::SERVICE_UNAVAILABLE,
-        json!({"error": {"code": "VRT_CRON_WORKER_NOT_READY"}}),
+        json!({"error": {"code": "OF_CRON_WORKER_NOT_READY"}}),
     )
     .await;
     let (exec, _lease) = executor(&host);
@@ -355,7 +355,7 @@ async fn host_typed_not_delivered_defers_but_facade_exception_is_done() {
 
     let (host, _hits) = host_server(
         StatusCode::BAD_GATEWAY,
-        json!({"error": {"code": "VRT_CRON_DELIVERY_FAILED"}, "outcome": "exception"}),
+        json!({"error": {"code": "OF_CRON_DELIVERY_FAILED"}, "outcome": "exception"}),
     )
     .await;
     let (exec, _lease) = executor(&host);
@@ -370,7 +370,7 @@ async fn host_typed_not_delivered_defers_but_facade_exception_is_done() {
 async fn ambiguous_delivery_failure_is_terminal_and_never_retried() {
     let (host, hits) = host_server(
         StatusCode::BAD_GATEWAY,
-        json!({"error": {"code": "VRT_CRON_DELIVERY_FAILED"}}),
+        json!({"error": {"code": "OF_CRON_DELIVERY_FAILED"}}),
     )
     .await;
     let (exec, _lease) = executor(&host);
@@ -409,9 +409,9 @@ async fn plane_server(ops: Vec<serde_json::Value>) -> (String, Arc<Mutex<Vec<ser
         acks: acks.clone(),
     };
     let app = Router::new()
-        .route("/api/internal/clusters/cell-1/vrt/cell-ops", get(plane_ops))
+        .route("/api/internal/clusters/cell-1/of/cell-ops", get(plane_ops))
         .route(
-            "/api/internal/clusters/cell-1/vrt/cell-ops/ack",
+            "/api/internal/clusters/cell-1/of/cell-ops/ack",
             post(plane_ack),
         )
         .with_state(state);

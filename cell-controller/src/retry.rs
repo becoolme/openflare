@@ -2,7 +2,7 @@
 //!
 //! No external RNG: jitter derives from a xorshift64 of `(seed, attempt)` so
 //! a fixed seed + fixed attempt sequence is fully reproducible — the same
-//! determinism contract `vrt-host::backoff` uses for restart jitter.
+//! determinism contract `of-host::backoff` uses for restart jitter.
 
 use std::time::Duration;
 

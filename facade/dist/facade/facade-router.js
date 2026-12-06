@@ -1,7 +1,7 @@
 import { WorkerEntrypoint } from "cloudflare:workers";
 import { compileCfg, cacheGet, cachePut, fetchRouteIndexDedup, normalizePath, intentFetchable, globMatch, withTimeout, RpcTimeoutError, RPC_BUDGET } from "./router-core.js";
 import { ROUTE_INDEX_REQUEST, canFetchInput, ROUTE_ERROR_HEADER } from "./router-wire.js";
-const ASSET_ROUTE_HEADER = "x-vrt-asset-route";
+const ASSET_ROUTE_HEADER = "x-of-asset-route";
 function routeError(code, digest, err) {
     const name = err instanceof Error ? err.name : typeof err;
     const detail = err instanceof Error && "code" in err && typeof err.code === "string" ? err.code : "";
@@ -51,9 +51,9 @@ const ROUTE_UNREACHABLE = (reason)=>{
 export class AssetsRouter extends WorkerEntrypoint {
     async fetch(request) {
         const env = this.env;
-        const cfg = compileCfg(env.VRT_ROUTER_CFG ?? "");
+        const cfg = compileCfg(env.OF_ROUTER_CFG ?? "");
         if (cfg === undefined) {
-            routeError("route_index_invalid", "", new Error(`VRT_ROUTER_CFG failed compile (len=${env.VRT_ROUTER_CFG?.length ?? 0})`));
+            routeError("route_index_invalid", "", new Error(`OF_ROUTER_CFG failed compile (len=${env.OF_ROUTER_CFG?.length ?? 0})`));
             return ROUTE_UNREACHABLE("route_index_invalid");
         }
         const hasStaticRouting = cfg.userWorker.length + cfg.assetWorker.length > 0;

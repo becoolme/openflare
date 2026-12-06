@@ -1,4 +1,4 @@
-# VRT standalone — one-compose quick start.
+# OF standalone — one-compose quick start.
 #
 #   WORKERD_SOURCE=file WORKERD_SHA256=$(shasum -a256 deploy/standalone/workerd | cut -d' ' -f1) \
 #     docker compose -f deploy/standalone/docker-compose.yml up --build
@@ -14,12 +14,12 @@
 # or use a pinned image: WORKERD_SOURCE=image WORKERD_IMAGE=repo/workerd@sha256:…
 # The stub smoke profile is docker-compose.stub.yml.
 
-name: vrt-standalone
+name: of-standalone
 
-x-vrt-common: &vrt-common
-  user: "${VRT_UID:-10001}:${VRT_GID:-10001}"
+x-of-common: &of-common
+  user: "${OF_UID:-10001}:${OF_GID:-10001}"
   volumes:
-    - vrt-data:/data
+    - of-data:/data
   restart: unless-stopped
   # Resource-limit examples (compose v3 keys; honored by docker run
   # --memory/--cpus equivalents under Swarm/k8s too):
@@ -27,21 +27,21 @@ x-vrt-common: &vrt-common
   #   resources:
   #     limits: { cpus: "2.0", memory: 512M }
 
-x-vrt-image: &vrt-image
-  # T24/K4: ONE build — vrt-init is the only service carrying `build:`;
+x-of-image: &of-image
+  # T24/K4: ONE build — of-init is the only service carrying `build:`;
   # every service shares the resulting local tag. `pull_policy: never`
   # fails fast instead of pulling a nonexistent registry image; the
   # builder overrides it with `build` so compose builds on demand.
-  image: vrt-standalone:${VRT_IMAGE_TAG:-local}
+  image: of-standalone:${OF_IMAGE_TAG:-local}
   pull_policy: never
 
 services:
-  vrt-init:
-    <<: [*vrt-common, *vrt-image]
+  of-init:
+    <<: [*of-common, *of-image]
     build:
       context: ../..
-      dockerfile: deploy/docker/Dockerfile.vrt-local
-      # T25/L10: prod image target — vrt-host WITHOUT dev-stub.
+      dockerfile: deploy/docker/Dockerfile.of-local
+      # T25/L10: prod image target — of-host WITHOUT dev-stub.
       target: runtime
       args:
         # T25/L10: NO stub default — a bare `up` must fail closed with
@@ -49,8 +49,8 @@ services:
         WORKERD_SOURCE: ${WORKERD_SOURCE:-unset-required}
         WORKERD_IMAGE: ${WORKERD_IMAGE:-debian:bookworm-slim}
         WORKERD_SHA256: ${WORKERD_SHA256:-}
-        VRT_UID: ${VRT_UID:-10001}
-        VRT_GID: ${VRT_GID:-10001}
+        OF_UID: ${OF_UID:-10001}
+        OF_GID: ${OF_GID:-10001}
     pull_policy: build
     restart: "no"
     entrypoint: ["/usr/local/bin/of"]
@@ -59,9 +59,9 @@ services:
       - --root
       - /data
       - --cell
-      - ${VRT_CELL:-local}
+      - ${OF_CELL:-local}
       - --tenant
-      - ${VRT_TENANT:-local}
+      - ${OF_TENANT:-local}
       # D5: no --mode — of init detects the runtime kind from
       # `workerd --version`; an explicit --mode must AGREE with it.
       # The path is the unique runtime layout (/usr/local/bin/workerd);
@@ -77,35 +77,35 @@ services:
       - 0.0.0.0:9494
       - --provider-metrics-listen
       - 0.0.0.0:9493
-      - --vrt-sql-metrics-listen
+      - --of-sql-metrics-listen
       - 0.0.0.0:9492
-      # DEV/CI ONLY: both named volumes (vrt-data + vrt-sql-objects)
-      # live on ONE Docker device, so vrt-sql's fail-closed durability
+      # DEV/CI ONLY: both named volumes (of-data + of-sql-objects)
+      # live on ONE Docker device, so of-sql's fail-closed durability
       # guard ("persistence root must be on a different device from
       # dbRoot") would reject the stack at boot. This flag opts into the
-      # dev exemption in the generated vrt-sql.toml. Production must NOT
+      # dev exemption in the generated of-sql.toml. Production must NOT
       # pass it: keep the object store on a separate device, or use the
       # s3 persistence backend.
       - --dev-allow-same-device-durability
 
-  vrt:
-    <<: [*vrt-common, *vrt-image]
+  of:
+    <<: [*of-common, *of-image]
     depends_on:
-      vrt-init:
+      of-init:
         condition: service_completed_successfully
-      # T37b-r4: the netns owner must exist before `vrt` joins it.
-      vrt-host:
+      # T37b-r4: the netns owner must exist before `of` joins it.
+      of-host:
         condition: service_started
-    # T37b-r4: `of serve` (queue dispatcher + cron) dials vrt-host's
+    # T37b-r4: `of serve` (queue dispatcher + cron) dials of-host's
     # control listener, which is LOOPBACK-only by design (config.rs
     # rejects non-loopback controlListen — it is unauthenticated).
-    # In the split-container topology loopback only resolves if `vrt`
-    # shares vrt-host's network namespace — the same reachability the
+    # In the split-container topology loopback only resolves if `of`
+    # shares of-host's network namespace — the same reachability the
     # bare-metal single-host layout has for free. `of serve` binds no
     # TCP listener — its mgmt is a unix socket under /data — so the shared
     # netns exposes nothing extra. Caveat: `force-recreate` of
-    # vrt-host orphans this netns — recreate `vrt` with it.
-    network_mode: "service:vrt-host"
+    # of-host orphans this netns — recreate `of` with it.
+    network_mode: "service:of-host"
     entrypoint: ["/usr/local/bin/of"]
     # Control plane only in compose mode — the host/provider run in
     # their own containers (supervision happens per-container).
@@ -118,15 +118,15 @@ services:
       retries: 6
       start_period: 5s
 
-  vrt-host:
-    <<: [*vrt-common, *vrt-image]
+  of-host:
+    <<: [*of-common, *of-image]
     depends_on:
-      vrt-init:
+      of-init:
         condition: service_completed_successfully
-    entrypoint: ["/usr/local/bin/vrt-host"]
-    command: ["--config", "/data/config/vrt-host.toml"]
+    entrypoint: ["/usr/local/bin/of-host"]
+    command: ["--config", "/data/config/of-host.toml"]
     ports:
-      - "${VRT_BIND:-127.0.0.1}:${VRT_PORT:-8080}:8080"
+      - "${OF_BIND:-127.0.0.1}:${OF_PORT:-8080}:8080"
     healthcheck:
       test: ["CMD", "/usr/local/bin/of", "probe", "--url", "http://127.0.0.1:9091/healthz"]
       interval: 10s
@@ -134,13 +134,13 @@ services:
       retries: 6
       start_period: 10s
 
-  vrt-provider:
-    <<: [*vrt-common, *vrt-image]
+  of-provider:
+    <<: [*of-common, *of-image]
     depends_on:
-      vrt-init:
+      of-init:
         condition: service_completed_successfully
-    entrypoint: ["/usr/local/bin/vrt-provider"]
-    command: ["--config", "/data/config/vrt-provider.toml"]
+    entrypoint: ["/usr/local/bin/of-provider"]
+    command: ["--config", "/data/config/of-provider.toml"]
     healthcheck:
       # D8: connect every listener socket — liveness, not file-exists.
       test: ["CMD", "/usr/local/bin/of", "probe", "--dir-sockets", "/data/provider/listeners"]
@@ -151,21 +151,21 @@ services:
 
   # T34: D1 data plane — persistence level is LOCAL FSYNC ONLY
   # (no replication, single writer, epoch=1). The provider reaches
-  # vrt-sql over the internal network with a signed-token HMAC;
+  # of-sql over the internal network with a signed-token HMAC;
   # rootfs is read-only, SQLite temp files go to a tmpfs, durable
   # data lives only on the /data volume.
-  vrt-sql:
-    <<: [*vrt-common, *vrt-image]
+  of-sql:
+    <<: [*of-common, *of-image]
     volumes:
-      - vrt-data:/data
+      - of-data:/data
       # T36: dedicated object-store volume — manifest/segments/snapshots
       # live here (fs backend), independent of the mutable db dir.
-      - vrt-sql-objects:/data/objstore
+      - of-sql-objects:/data/objstore
     depends_on:
-      vrt-init:
+      of-init:
         condition: service_completed_successfully
-    entrypoint: ["/usr/local/bin/vrt-sql"]
-    command: ["--config", "/data/config/vrt-sql.toml"]
+    entrypoint: ["/usr/local/bin/of-sql"]
+    command: ["--config", "/data/config/of-sql.toml"]
     read_only: true
     tmpfs:
       - /tmp:rw,nosuid,nodev,noexec,size=64m
@@ -176,13 +176,13 @@ services:
       retries: 6
       start_period: 5s
 
-  # Public TLS entry — `VRT_TLS_EMAIL=you@example.com docker compose --profile tls up`.
-  # Traefik owns :80/:443 and proxies every HTTPS request to vrt-host's
+  # Public TLS entry — `OF_TLS_EMAIL=you@example.com docker compose --profile tls up`.
+  # Traefik owns :80/:443 and proxies every HTTPS request to of-host's
   # ingress (which routes workers by Host header). ACME issues one
   # Let's Encrypt certificate per SNI hostname at first handshake —
   # `of hostnames add` hosts and `[preview] domain` subdomains need no
-  # reload. Point DNS A/AAAA records at this host; keep vrt-host's own
-  # port on VRT_BIND=127.0.0.1 for local `of`/conformance use.
+  # reload. Point DNS A/AAAA records at this host; keep of-host's own
+  # port on OF_BIND=127.0.0.1 for local `of`/conformance use.
   traefik:
     profiles: ["tls"]
     image: ${TRAEFIK_IMAGE:-traefik:v3.3}
@@ -196,20 +196,20 @@ services:
       - --providers.file.directory=/dynamic
       - --providers.file.watch=true
       - --certificatesresolvers.le.acme.tlschallenge=true
-      - --certificatesresolvers.le.acme.email=${VRT_TLS_EMAIL:-}
+      - --certificatesresolvers.le.acme.email=${OF_TLS_EMAIL:-}
       - --certificatesresolvers.le.acme.storage=/acme/acme.json
-      # VRT_TLS_CA=.../directory points at the LE staging CA for tests.
-      - --certificatesresolvers.le.acme.caserver=${VRT_TLS_CA:-https://acme-v02.api.letsencrypt.org/directory}
+      # OF_TLS_CA=.../directory points at the LE staging CA for tests.
+      - --certificatesresolvers.le.acme.caserver=${OF_TLS_CA:-https://acme-v02.api.letsencrypt.org/directory}
       - --api=false
       - --log.level=${TRAEFIK_LOG_LEVEL:-WARN}
     ports:
-      - "${VRT_TLS_BIND:-0.0.0.0}:80:80"
-      - "${VRT_TLS_BIND:-0.0.0.0}:443:443"
+      - "${OF_TLS_BIND:-0.0.0.0}:80:80"
+      - "${OF_TLS_BIND:-0.0.0.0}:443:443"
     volumes:
       - ./traefik/dynamic:/dynamic:ro
       - traefik-acme:/acme
     depends_on:
-      vrt-host:
+      of-host:
         condition: service_started
 
   # B12: optional monitoring — `docker compose --profile monitoring up`.
@@ -229,7 +229,7 @@ services:
     ports:
       - "${VM_BIND:-127.0.0.1}:${VM_PORT:-8428}:8428"
     depends_on:
-      vrt-host:
+      of-host:
         condition: service_started
 
   # B12: rule evaluation + notification for the monitoring profile.
@@ -278,11 +278,11 @@ services:
 
 volumes:
   # Plain named volume: Docker copies the image's /data ownership
-  # (vrt:vrt 0700) on first create — no manual chown needed.
-  vrt-data:
-  # T36: vrt-sql object persistence (fs backend) — separate volume so
+  # (of:of 0700) on first create — no manual chown needed.
+  of-data:
+  # T36: of-sql object persistence (fs backend) — separate volume so
   # manifest/segment data survives independently of db file churn.
-  vrt-sql-objects:
+  of-sql-objects:
   vm-data:
   alertmanager-data:
   # LE account key + issued certs (acme.json, mode 600 managed by Traefik).

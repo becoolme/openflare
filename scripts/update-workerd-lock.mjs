@@ -2,7 +2,7 @@
 //
 // The workerd fork publishes a manifest.json with every release:
 //
-//   { "tag": "vrt-20261121-abc1234",
+//   { "tag": "of-20261121-abc1234",
 //     "upstream": { "commit": "...", "tag": "v1.20261120.1" },
 //     "binaries": { "linux-x64": "<ELF sha256>", ... },
 //     "assets":   { "workerd-linux-x64.gz": "<sha256>", "workerd.capnp": "<sha256>", ... } }
@@ -10,12 +10,12 @@
 // This turns it into the lock the CI and `scripts/fetch-workerd.sh` read, so a pin bump is
 // mechanical and every digest is copied from the release instead of typed by hand.
 //
-//   gh release download vrt-20261121-abc1234 --pattern manifest.json --repo becoolme/workerd
+//   gh release download of-20261121-abc1234 --pattern manifest.json --repo becoolme/workerd
 //   node scripts/update-workerd-lock.mjs --manifest manifest.json
 //   node scripts/update-workerd-lock.mjs --manifest manifest.json --check   # CI/PR check
 //
 // `upstream.version` must be the workerd release the fork is based on (`1.YYYYMMDD.N`), because
-// consumers parse it as a workerd version (see `vrt-config/compat/gen_compat_flags.py`). When a
+// consumers parse it as a workerd version (see `of-config/compat/gen_compat_flags.py`). When a
 // release was cut from an upstream commit that carries no release tag yet, the manifest's
 // `upstream.tag` is empty and the version has to be named explicitly:
 //
@@ -69,8 +69,8 @@ function upstreamVersionOf(manifest, options) {
 export function buildLock(manifest, options = {}) {
   const repo = options.repo ?? DEFAULT_REPO;
   const tag = manifest?.tag;
-  if (typeof tag !== "string" || !/^vrt-\d{8}-[0-9a-f]{7,40}$/.test(tag)) {
-    fail(`manifest.tag is not a VRT release tag: ${JSON.stringify(tag)}`);
+  if (typeof tag !== "string" || !/^of-\d{8}-[0-9a-f]{7,40}$/.test(tag)) {
+    fail(`manifest.tag is not an OF release tag: ${JSON.stringify(tag)}`);
   }
   const upstreamCommit = manifest?.upstream?.commit;
   if (typeof upstreamCommit !== "string" || upstreamCommit.length < 7) {
@@ -112,7 +112,7 @@ export function buildLock(manifest, options = {}) {
     source: "github-release",
     version: tag,
     upstream: {
-      // Consumers (vrt-config compat checks) parse this as a workerd semver.
+      // Consumers (of-config compat checks) parse this as a workerd semver.
       version: upstreamVersion,
       commit: upstreamCommit,
     },

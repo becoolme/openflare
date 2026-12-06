@@ -1,10 +1,10 @@
 # D1 Time Travel
 
-`vrt-sql time-travel` restores a database to a historical commit. It reuses the existing
-`snapshot + vrt-seg + manifest` chain and adds a small commit timeline; it does not maintain
+`of-sql time-travel` restores a database to a historical commit. It reuses the existing
+`snapshot + of-seg + manifest` chain and adds a small commit timeline; it does not maintain
 per-minute snapshots.
 
-This is an **offline operator command**: stop `vrt-sql serve` for the database, run the restore,
+This is an **offline operator command**: stop `of-sql serve` for the database, run the restore,
 then restart the writer. An online API, platform cell-op and UI are follow-ups.
 
 ## Prerequisites
@@ -29,22 +29,22 @@ timeTravelRetentionMs = 604800000   # 7 days; default 0 = disabled
 
 ```bash
 # Resolve a wall-clock target (unix milliseconds) to the newest indexed commit at or before it.
-vrt-sql time-travel \
-  --config /etc/openflare/vrt-sql.toml \
+of-sql time-travel \
+  --config /etc/openflare/of-sql.toml \
   --db 01j2m8x4q9z7v3k6w5n1p0r8ta \
   --at 1799999999000
 
 # Restore a signed bookmark (undo path).
-vrt-sql time-travel ... --db <id> --bookmark 0000000000000002-000000000000002a-0123456789abcdef
+of-sql time-travel ... --db <id> --bookmark 0000000000000002-000000000000002a-0123456789abcdef
 
 # Inspect without changing anything; --json is machine-readable.
-vrt-sql time-travel ... --db <id> --at <ms> --dry-run --json
+of-sql time-travel ... --db <id> --at <ms> --dry-run --json
 ```
 
 The config is the same shape as the follower, minus `[follower]`:
 
 ```toml
-dbRoot = "/var/lib/vrt-sql/dbs"
+dbRoot = "/var/lib/of-sql/dbs"
 
 bookmarkSecretFile = "/etc/openflare/secrets/bookmark"  # for --bookmark / returned bookmarks
 
@@ -53,7 +53,7 @@ backend = "fs"
 timeTravelRetentionMs = 604800000
 
 [persistence.fs]
-root = "/var/lib/vrt-sql/persistence"
+root = "/var/lib/of-sql/persistence"
 ```
 
 `--at` is unix milliseconds. The resolved commit is the newest commit whose timeline timestamp is
@@ -144,7 +144,7 @@ but an operator running concurrent promotion and time travel can still race the 
 ## Tests
 
 
-`vrt-sql/tests/time_travel_tests.rs`:
+`of-sql/tests/time_travel_tests.rs`:
 
 - timeline flushes independently of checkpoints;
 - restore by time, by signed bookmark, and re-restore of the produced bookmark;
@@ -153,9 +153,9 @@ but an operator running concurrent promotion and time travel can still race the 
 - a live writer lock is refused;
 - retention keeps the in-window snapshots plus one baseline and replays from the right segment.
 
-`vrt-sql/tests/time_travel_cli.rs` runs the real binary against an fs store and asserts the JSON
+`of-sql/tests/time_travel_cli.rs` runs the real binary against an fs store and asserts the JSON
 output and the restored row count.
 
-`vrt-sql/tests/time_travel_http_tests.rs` drives the online endpoints end to end: live-writer
+`of-sql/tests/time_travel_http_tests.rs` drives the online endpoints end to end: live-writer
 dry run, gated restore with polling, cold-open at the restored image, resumed writes, bad-input
 rejection, and failure of a no-manifest restore with the gate cleared.

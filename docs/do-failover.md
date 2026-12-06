@@ -2,16 +2,16 @@
 
 Status: stages 1 to 5 are implemented; everything beyond the planned path is
 opt-in and default OFF. Takeover after lease expiry is covered by tests and a
-drill (`vrt-host/tests/do_failover.rs`, `docs/do-failover-drill.md`); manual
+drill (`of-host/tests/do_failover.rs`, `docs/do-failover-drill.md`); manual
 Pod exclusion (stage 2), automatic in-cell exclusion (`[pod_auto_failover]`,
-stage 3), the `vrt-host` liveness watchdog (`doLivenessMaxStallMs`, stage 4a)
+stage 3), the `of-host` liveness watchdog (`doLivenessMaxStallMs`, stage 4a)
 and the manual cross-cell fence (`of do-failover-fence`, stage 5) are
 implemented. Design only, not implemented: warm standby (stage 4b) and any
 automatic cross-cell failover.
 
 ## Goal
 
-When a `vrt-host` Pod (or its node or disk) is lost, move its Durable Object
+When a `of-host` Pod (or its node or disk) is lost, move its Durable Object
 classes to another Pod in the same cell automatically, without split-brain
 writes, losing at most the writes that had not yet been replicated to the
 object store.
@@ -33,13 +33,13 @@ object store.
 | Piece | Where | Role in failover |
 |---|---|---|
 | Rendezvous worker→Pod assignment | `cell-controller/src/assign.rs` | Picks the takeover Pod: removing a Pod moves only its workers, each to its next-highest choice |
-| Object-store CAS placement lease per class | `vrt-host/src/do_placement_store.rs` | `do/{uniqueKey}/placement` holds `{epoch, holder, expires_at_ms, snapshot}`; `acquire` takes `epoch+1` only after `expires + margin` |
-| Renew-or-die | `vrt-host/src/do_placement_store.rs`, supervisor | A holder that cannot renew kills its workerd at `expires - margin`: no lease, no writes |
-| Fence and frozen migration | `vrt-host/src/do_migration.rs` | Planned handoff: fence, wait writer dead, final snapshot, commit ref, target acquires `N+1` |
-| Per-class switch pipeline | `vrt-host/src/do_switch_pipeline.rs` | acquire → handoff → restore → claim → record, bounded concurrency |
-| Snapshots | `vrt-host/src/do_snapshot.rs` | Baseline referenced by the placement record |
-| Continuous WAL replication and replay | `vrt-host/src/do_wal.rs` | Shrinks RPO to the tail interval; `replay_for_restore` applies the post-baseline chain, fail closed |
-| Central alarm index and wake | `cell-controller/src/alarm_index.rs`, `vrt-host/src/do_alarm.rs` | Alarms are not tied to a Pod; a wake reaches whichever Pod now holds the tenant |
+| Object-store CAS placement lease per class | `of-host/src/do_placement_store.rs` | `do/{uniqueKey}/placement` holds `{epoch, holder, expires_at_ms, snapshot}`; `acquire` takes `epoch+1` only after `expires + margin` |
+| Renew-or-die | `of-host/src/do_placement_store.rs`, supervisor | A holder that cannot renew kills its workerd at `expires - margin`: no lease, no writes |
+| Fence and frozen migration | `of-host/src/do_migration.rs` | Planned handoff: fence, wait writer dead, final snapshot, commit ref, target acquires `N+1` |
+| Per-class switch pipeline | `of-host/src/do_switch_pipeline.rs` | acquire → handoff → restore → claim → record, bounded concurrency |
+| Snapshots | `of-host/src/do_snapshot.rs` | Baseline referenced by the placement record |
+| Continuous WAL replication and replay | `of-host/src/do_wal.rs` | Shrinks RPO to the tail interval; `replay_for_restore` applies the post-baseline chain, fail closed |
+| Central alarm index and wake | `cell-controller/src/alarm_index.rs`, `of-host/src/do_alarm.rs` | Alarms are not tied to a Pod; a wake reaches whichever Pod now holds the tenant |
 
 The planned path (migration) is complete. The unplanned path had these gaps;
 the notes say what now covers each (all opt-in):
@@ -51,7 +51,7 @@ the notes say what now covers each (all opt-in):
    turns repeated probe failures into "this Pod is gone".
 3. **Takeover after expiry** (stage 1, now tested). A target Pod acquiring an
    expired (not fenced) lease, then restoring the last committed snapshot plus
-   the dead holder's WAL chain, is covered by `vrt-host/tests/do_failover.rs`
+   the dead holder's WAL chain, is covered by `of-host/tests/do_failover.rs`
    and `docs/do-failover-drill.md`.
 4. **Renew-or-die only covers the lease loop** (stage 4a adds an opt-in
    watchdog). A wedged supervisor or a
@@ -159,7 +159,7 @@ comes back first, nothing is lost.
      `serving` (assigned pod ready, no failure), `failed` (any other tenant
      failure). Unreachable pods contribute nothing (status stays unknown).
      The status is per owning tenant, not per instance.
-   - vrt-host stale-dir guarantee (test
+   - of-host stale-dir guarantee (test
      `returning_pod_with_older_epoch_dir_is_replaced_from_store`): a pod
      whose local class dir is stamped (`<uniqueKey>.lease-epoch`) with an epoch
      older than the committed snapshot's epoch replaces the dir from the store
@@ -205,7 +205,7 @@ comes back first, nothing is lost.
      placement lease still prevents split brain.
    - Same shape as D1 stage 3 (`docs/d1-failover.md`).
 4. **Faster takeover (optional).**
-   - **(a) Liveness watchdog in `vrt-host`. Done, default OFF.**
+   - **(a) Liveness watchdog in `of-host`. Done, default OFF.**
      - Config: `supervisor.doLivenessMaxStallMs` (absent = off; otherwise
        `>= 3 * monitorIntervalMs` and `<= 600000`, else startup is refused).
        Maps to `SupervisorParams::do_liveness` (`DoLiveness { max_stall }`).
@@ -222,7 +222,7 @@ comes back first, nothing is lost.
        is armed, and past `kill_due` the writer is killed. A proof arriving
        before `kill_due` resumes renewal. The lease is never fenced early, so
        no other Pod acquires before `expires + margin` (the invariant holds).
-     - Metric: `vrt_host_do_liveness_withheld_total{tenant,signal}` counts
+     - Metric: `of_host_do_liveness_withheld_total{tenant,signal}` counts
        renewals actually withheld (inside the renew window), not stalled ticks.
      - Fail-open when blind: if the active generation renders neither a
        heartbeat nor a waitUntil endpoint, the watchdog has no signal, never
@@ -263,8 +263,8 @@ comes back first, nothing is lost.
      --class <uniqueKey> [--tenant <id>] --expect-epoch <n> --reserved-for
      <targetHolderId>` (`--tenant` defaults to `local`), next to `do-snapshot` / `do-migrate`. It POSTs
      `/v1/do/failover-fence` on the loopback control listener of a
-     surviving `vrt-host` that shares the placement object store with the
-     lost cell (`Migrator::failover_fence`, `vrt-host/src/do_migration.rs`).
+     surviving `of-host` that shares the placement object store with the
+     lost cell (`Migrator::failover_fence`, `of-host/src/do_migration.rs`).
    - Semantics are `fence_for_failover`: a dead-marker plus a reservation of
      `epoch+1` for the named holder, like `do-migrate`'s fence stage, but with
      no final snapshot, and the marker keeps the old lease's `expires_at_ms`.
@@ -280,7 +280,7 @@ comes back first, nothing is lost.
      respawning, gets `Reserved` until `reserve_ms` past that point (the
      reservation auto-releases, so an abandoned failover cannot wedge the
      class).
-   - HTTP statuses: 200 ok, 400 (idempotency header `x-vrt-do-migrate-key`
+   - HTTP statuses: 200 ok, 400 (idempotency header `x-of-do-migrate-key`
      does not equal `tenant:worker:class:expectEpoch`, or bad `reservedFor`),
      409 precondition (epoch moved, local holder, no record, other target),
      503 store error, 500 internal.
@@ -290,7 +290,7 @@ comes back first, nothing is lost.
      serving the request is refused (use `do-migrate`, which snapshots); an
      already fenced record is an idempotent no-op for the same target and a
      refusal for another unexpired target. The call is audited (warn log
-     `do failover FENCE by admin`, metric `vrt_do_failover_fence_total`).
+     `do failover FENCE by admin`, metric `of_do_failover_fence_total`).
    - If the "lost" holder is actually alive but partitioned, its next renew is
      `Fenced` and it stops its writer. Only run this for a cell you have
      declared lost. Fencing with the holder still serving is a split-brain
@@ -344,14 +344,14 @@ right default. A zero-RPO mode, if added, should be opt-in per class.
 - Exclusion persistence, shared state dir, fail-closed corrupt file, and the
   op executor round trip (`cell-controller/src/pod_exclusion.rs` unit tests).
 - Returning pod with an older-epoch local dir is replaced from the store
-  (stage 2, `vrt-host/tests/do_failover.rs`).
+  (stage 2, `of-host/tests/do_failover.rs`).
 - Flapping Pod: cooldown prevents assignment churn (stage 3,
   `pod_auto::tests::flapping_is_bounded_by_cooldown`).
 - `max_excluded` stops a controller partition from excluding the whole cell
   (stage 3, `pod_auto::tests::max_excluded_caps_exclusions_including_operator_ones`).
 - Failure threshold, streak reset, recovery threshold, operator exclusions left
   alone, last live Pod kept (stage 3, `pod_auto::tests`).
-- Manual cross-cell fence (stage 5, `vrt-host/tests/do_failover.rs`):
+- Manual cross-cell fence (stage 5, `of-host/tests/do_failover.rs`):
   `failover_fence_lets_target_take_over_before_expiry_and_restore` (target takes
   `N+1` mid-lease, restores snapshot plus WAL chain, third cell and source
   respawn get `Reserved`, source renew is `Fenced`, idempotent re-drive, wrong

@@ -23,7 +23,7 @@ name = "EMAIL"
 # allowed_sender_addresses      = ["hello@example.com"]
 ```
 
-Native `vrt.toml` equivalent — the restriction set is camelCase and
+Native `of.toml` equivalent — the restriction set is camelCase and
 signed into desired state:
 
 ```toml
@@ -109,12 +109,12 @@ export default {
 The binding renders as a workerd `wrapped` binding over
 `cloudflare-internal:send-email` whose inner `fetcher` service binding
 points at the `facade-email` system worker
-(`vrt-config/src/capnp.rs`, `facade/facade-email.ts`). Signed props
+(`of-config/src/capnp.rs`, `facade/facade-email.ts`). Signed props
 carry `bindingId` = `{workerId}~{name}` and the write permission; the
 facade is deny-routed and accepts only `POST /send`.
 
 The facade drains the body bounded, strips user-controllable
-`x-vrt-*` / `x-open-compute-*` headers, mints the provider request id,
+`x-of-*` / `x-open-compute-*` headers, mints the provider request id,
 and forwards to `/internal/bindings/v1/email/<bindingId>/send` on the
 provider socket — the same `BINDING_BACKEND` channel as d1/queue/k2.
 Replies pass through verbatim: `{success:true, messageId}` or
@@ -122,14 +122,14 @@ Replies pass through verbatim: `{success:true, messageId}` or
 
 ## Backends
 
-`vrt-provider`'s `email` route validates the message, applies the
+`of-provider`'s `email` route validates the message, applies the
 signed restriction set, then hands off to the upstream adapter
 selected by `[email] backend` in provider config:
 
 | `backend` | Behaviour |
 |---|---|
 | `log` | Dev adapter — logs the send, returns a local id, never delivers |
-| `resend` | `POST {endpoint}/emails` (default `https://api.resend.com`); key from `apiKeyEnv` (default `VRT_EMAIL_API_KEY`) |
+| `resend` | `POST {endpoint}/emails` (default `https://api.resend.com`); key from `apiKeyEnv` (default `OF_EMAIL_API_KEY`) |
 | `cf` | Cloudflare Email API send URL; requires `endpoint` + `apiKeyEnv` token |
 | `smtp` | SMTP relay — `host` required, `tls` = `plain`\|`starttls`\|`implicit` (ports 587/465), `usernameEnv`+`passwordEnv` together, `helo` |
 
@@ -141,9 +141,9 @@ Secrets are always env-var **names**, never inline values. Absent
 
 - `[[send_email]]` accepts `name`, `destination_address`,
   `allowed_destination_addresses`, `allowed_sender_addresses` only —
-  anything else → `VRT_CONFIG_UNSUPPORTED_FIELD` (`send_email[i].<key>`).
+  anything else → `OF_CONFIG_UNSUPPORTED_FIELD` (`send_email[i].<key>`).
 - Missing/invalid `name`, non-email addresses, or the
-  pin+allowlist combination → `VRT_CONFIG_INVALID`.
+  pin+allowlist combination → `OF_CONFIG_INVALID`.
 - Runtime codes: `E_VALIDATION_ERROR`, `E_TOO_MANY_RECIPIENTS`,
   `E_TOO_MANY_ATTACHMENTS`, `E_CONTENT_TOO_LARGE`,
   `E_HEADER_NAME_INVALID`/`E_HEADER_VALUE_INVALID`/
@@ -158,16 +158,16 @@ Secrets are always env-var **names**, never inline values. Absent
 
 - `facade/facade-email.ts` + `facade/email-wire.ts` — route allowlist,
   header strip + request-id mint, envelope pass-through.
-- `vrt-provider/src/email.rs` — message validation, restriction
+- `of-provider/src/email.rs` — message validation, restriction
   enforcement, the `log`/`resend`/`cf`/`smtp` adapters.
-- `vrt-provider/tests/email_send.rs` — provider suite: restrictions,
+- `of-provider/tests/email_send.rs` — provider suite: restrictions,
   limit edges, adapter outcomes and retryable mapping (14 tests).
-- `vrt-local/src/project_cfg.rs` — `[[send_email]]` normalize (key
+- `of-local/src/project_cfg.rs` — `[[send_email]]` normalize (key
   allowlist, mutual exclusion, address validation).
-- `vrt-host/tests/bindings_workerd.rs` —
+- `of-host/tests/bindings_workerd.rs` —
   `send_email_binding_traverses_shim_end_to_end`: real-workerd smoke
   through the `cloudflare-internal:send-email` shim
-  (`VRT_WORKERD_BIN` gated).
+  (`OF_WORKERD_BIN` gated).
 - `snapshot-protocol/src/compute_desired.rs` — `SendEmailBinding`
   desired model.
 

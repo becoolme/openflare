@@ -7,11 +7,11 @@ storage.
 
 ```
 tenant worker -- r2Bucket binding --> facade-r2 (R2Transport.fetch) --> native adapter
-   --> R2Transport methods --> BINDING_BACKEND --> vrt-provider /r2/* --> object store
+   --> R2Transport methods --> BINDING_BACKEND --> of-provider /r2/* --> object store
 ```
 
 - The tenant config renders the binding as a native workerd `r2Bucket`
-  binding (`vrt-config/src/capnp.rs`, `emit_r2_bucket_binding`). workerd then
+  binding (`of-config/src/capnp.rs`, `emit_r2_bucket_binding`). workerd then
   provides the tenant-facing `R2Bucket` / `R2ObjectBody` classes and option
   parsing, and speaks its native R2 wire (GET for head/get/list, PUT for
   put/delete/multipart, `cf-r2-request` header) to the facade.
@@ -38,9 +38,9 @@ tenant worker -- r2Bucket binding --> facade-r2 (R2Transport.fetch) --> native a
   when no workerd binary is available (`WORKERD_BIN` or `workerd` on PATH).
   It does not exercise the real Rust provider or the object store, nor
   multipart uploads.
-- `vrt-config/tests/golden/tenant.capnp` pins the rendered binding form.
+- `of-config/tests/golden/tenant.capnp` pins the rendered binding form.
 
-- `vrt-host/tests/r2_smoke.rs` (gated on `VRT_WORKERD_BIN`) renders the real
+- `of-host/tests/r2_smoke.rs` (gated on `OF_WORKERD_BIN`) renders the real
   tenant config and runs `examples/standalone-r2/main.js` against real workerd
   and the real in-process provider (fs backend): put/get, the multipart chain,
   abort-then-complete rejection, and cross-key signed-uploadId rejection.

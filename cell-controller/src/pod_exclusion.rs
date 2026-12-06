@@ -286,7 +286,7 @@ impl PodExclusions {
             if let Some(dir) = p.parent() {
                 let _ = std::fs::create_dir_all(dir);
             }
-            vrt_securefs::atomic_write(p, &bytes, 0o600)
+            of_securefs::atomic_write(p, &bytes, 0o600)
                 .map_err(|e| ExclusionError::Persist(e.to_string()))?;
         }
         *cache = next;

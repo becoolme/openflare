@@ -11,9 +11,9 @@
 //! object-store manifest CAS is the single-writer authority.
 
 use async_trait::async_trait;
+use of_provider::d1::SqlAuthSigner;
 use serde::{Deserialize, Serialize};
 use std::time::{Duration, Instant};
-use vrt_provider::d1::SqlAuthSigner;
 
 /// One database's automatic-failover policy.
 #[derive(Clone, Debug, Deserialize)]
@@ -98,7 +98,8 @@ pub struct Promotion {
 #[async_trait]
 pub trait AutoFailoverDeps: Send + Sync {
     async fn healthy(&self, writer_probe: &str) -> bool;
-    async fn promote(&self, promote_endpoint: &str, database_id: &str) -> Result<Promotion, String>;
+    async fn promote(&self, promote_endpoint: &str, database_id: &str)
+        -> Result<Promotion, String>;
     async fn report(
         &self,
         database_id: &str,
@@ -249,16 +250,20 @@ impl AutoFailoverDeps for HttpAutoDeps {
             .unwrap_or(false)
     }
 
-    async fn promote(&self, promote_endpoint: &str, database_id: &str) -> Result<Promotion, String> {
+    async fn promote(
+        &self,
+        promote_endpoint: &str,
+        database_id: &str,
+    ) -> Result<Promotion, String> {
         let path = format!("/internal/dbs/{database_id}/promote");
         let body = b"{}".to_vec();
         let auth = self.signer.sign("POST", &path, &body, 0, 0);
         let resp = self
             .client
             .post(format!("{}{path}", promote_endpoint.trim_end_matches('/')))
-            .header(vrt_provider::d1::SQL_AUTH_HEADER, auth)
-            .header(vrt_provider::d1::SQL_EPOCH_HEADER, "0")
-            .header(vrt_provider::d1::SQL_SEQ_HEADER, "0")
+            .header(of_provider::d1::SQL_AUTH_HEADER, auth)
+            .header(of_provider::d1::SQL_EPOCH_HEADER, "0")
+            .header(of_provider::d1::SQL_SEQ_HEADER, "0")
             .header("content-type", "application/json")
             .body(body)
             .send()
@@ -283,7 +288,7 @@ impl AutoFailoverDeps for HttpAutoDeps {
         writer_addr: &str,
     ) -> Result<(), String> {
         let url = format!(
-            "{}/api/internal/clusters/{}/vrt/d1-writer",
+            "{}/api/internal/clusters/{}/of/d1-writer",
             self.control_plane, self.cell_id
         );
         let resp = self

@@ -3,7 +3,7 @@
 // tests inject the upstream side through the global hook below, so the
 // fake decides what `opened` does and which streams the pipe sees.
 export function connect(target, options) {
-  const impl = globalThis.__vrtTestSocketConnect;
+  const impl = globalThis.__ofTestSocketConnect;
   if (typeof impl !== "function") {
     throw new Error("cloudflare:sockets connect() without test injection");
   }

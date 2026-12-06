@@ -9,7 +9,7 @@ const { resourceProps, wrapBindingBackend, identityHeaders } = await import(
   facadeModule("props.js"),
 );
 
-test("resourceProps accepts the full vrt props contract", () => {
+test("resourceProps accepts the full of props contract", () => {
   const props = resourceProps(makeProps());
   assert.equal(props.bindingId, "w-alpha-1~KV");
   assert.equal(props.namespaceResourceId, "ns-42");

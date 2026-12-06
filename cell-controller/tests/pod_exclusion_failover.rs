@@ -29,7 +29,7 @@ fn worker(id: &str) -> serde_json::Value {
         "workerId": id,
         "name": id,
         "activeVersion": {
-            "versionId": format!("vrt_{id}"),
+            "versionId": format!("of_{id}"),
             "artifactDigest": "a".repeat(64),
             "compatibilityDate": "2024-01-01",
             "compatibilityFlags": []

@@ -24,19 +24,19 @@ to the new writer.
 ## Stages
 
 1. **Manual promotion — implemented**
-   - `vrt-sql promote --config follower.toml` verifies the local generation,
+   - `of-sql promote --config follower.toml` verifies the local generation,
      CASes the manifest epoch, publishes it as the new epoch's baseline
      snapshot, and adopts it as the local writer image.
-   - The promote process releases the new lease; start `vrt-sql serve` with the
+   - The promote process releases the new lease; start `of-sql serve` with the
      same `[persistence]` and `dbRoot` (`--writer-db-root`) to serve.
    - A crash between CAS and adoption is resumable: the manifest carries the
      generation sha256, so a rerun only completes the local adoption.
    - Fencing test: old writer's next commit fails; new writer accepts.
-   - Tests: `vrt-sql/tests/follower_tests.rs` (`promote_*`).
+   - Tests: `of-sql/tests/follower_tests.rs` (`promote_*`).
 2. **Provider routing — implemented**
    - The signed D1 binding carries `epoch` and an optional `writerAddr`.
      The provider uses `writerAddr` for the writer attempt and falls back to
-     `[vrtSql].addr` when absent; replicas keep the existing bounded fallback.
+     `[ofSql].addr` when absent; replicas keep the existing bounded fallback.
    - The promoted epoch and address must be published together (one signed
      desired revision) after the new writer is serving.
    - The manifest CAS remains the writer authority: an old writer process is
@@ -47,7 +47,7 @@ to the new writer.
      follower promote endpoint and the new writer address.
    - After `failure_threshold` consecutive failed probes the cell calls the
      follower promote endpoint (lease-aware manifest CAS), then reports
-     `epoch/lsn/writerAddr` to the control plane's `/vrt/d1-writer` route,
+     `epoch/lsn/writerAddr` to the control plane's `/of/d1-writer` route,
      which republishes the signed desired document.
    - `cooldown_secs` bounds retries; a failed promotion never reports and never
      blocks on a hung endpoint.
@@ -59,9 +59,9 @@ zero-RPO failover. The current follower is asynchronous.
 
 ## Tests
 
-- Promotion CAS vs stale writer (`vrt-sql/tests/follower_tests.rs`).
+- Promotion CAS vs stale writer (`of-sql/tests/follower_tests.rs`).
 - Crash between CAS and baseline publish (resume idempotently).
 - Stale follower refused.
 - Provider writer-address override and replica fallback
-  (`vrt-provider/src/d1.rs` unit tests).
-- Stale writer epoch rejected at the wire (`vrt-sql/src/wire.rs`).
+  (`of-provider/src/d1.rs` unit tests).
+- Stale writer epoch rejected at the wire (`of-sql/src/wire.rs`).

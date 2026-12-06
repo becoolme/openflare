@@ -1,9 +1,9 @@
 //! Standalone containers — runner status upload (design §4.7).
 //!
-//! `vrt-container-runner` writes `<standalone.dir>/status.json` whenever its
+//! `of-container-runner` writes `<standalone.dir>/status.json` whenever its
 //! view of the converged containers changes. This shipper reads that file and
 //! pushes it to the control plane
-//! (`POST /api/internal/clusters/{cell}/vrt/containers/status`) over the same
+//! (`POST /api/internal/clusters/{cell}/of/containers/status`) over the same
 //! scoped cell token as every other cell->control-plane channel.
 //!
 //! Contract:
@@ -155,7 +155,7 @@ impl HttpStatusSink {
         Ok(Self {
             http,
             url: format!(
-                "{}/api/internal/clusters/{}/vrt/containers/status",
+                "{}/api/internal/clusters/{}/of/containers/status",
                 base_url.trim_end_matches('/'),
                 cell_id
             ),

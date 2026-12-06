@@ -2,7 +2,7 @@ import { evaluateTarget } from "./policy.js";
 import { SRC_MAX } from "./cf-image.js";
 import { policyFetch, readCappedBody, stripInternalHeaders } from "./shared.js";
 export const IMAGES_BINDING_HOST = "js.images.cloudflare.com";
-const FACADE_BASE = "http://vrt-images.internal";
+const FACADE_BASE = "http://of-images.internal";
 function bindingError(code, status) {
     return new Response(`ERROR ${code}\n`, {
         status,

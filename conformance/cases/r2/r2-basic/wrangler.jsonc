@@ -4,6 +4,6 @@
   "name": "conf-r2-basic",
   "main": "worker.js",
   "compatibility_date": "2024-09-25",
-  "routes": ["conf-r2-basic.vrt.local/*"],
+  "routes": ["conf-r2-basic.of.local/*"],
   "r2_buckets": [{ "binding": "BUCKET", "bucket_name": "conf-r2-basic" }],
 }

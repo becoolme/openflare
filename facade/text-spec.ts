@@ -8,7 +8,7 @@
 
 // EngineError lives in images-wire (the leaf) — importing it via
 // images-engine would drag the whole jSquash closure into workers
-// that only need spec validation (vrt-egress).
+// that only need spec validation (of-egress).
 import { EngineError } from "./images-wire.js";
 
 export const TEXT_MAX_CHARS = 1000;

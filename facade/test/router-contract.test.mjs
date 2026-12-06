@@ -1,7 +1,7 @@
 // T31f/F0 contract test: the REAL `AssetTransport` (facade-assets.js)
 // wired to the REAL `AssetsRouter` (facade-router.js). The ONLY stub
 // is BINDING_BACKEND, which answers in the provider's real wire
-// format (vrt-provider route-index / can-fetch / typed error codes).
+// format (of-provider route-index / can-fetch / typed error codes).
 // Each side's own tests stub the other end, so the RPC contract
 // itself was never executed end-to-end until this file.
 import "./shims/register.mjs";
@@ -80,7 +80,7 @@ function rig(handlers = {}) {
   );
   const userCalls = [];
   const env = {
-    VRT_ROUTER_CFG: JSON.stringify({ manifestDigest: DIGEST }),
+    OF_ROUTER_CFG: JSON.stringify({ manifestDigest: DIGEST }),
     USER_WORKER: {
       async fetch(req) {
         userCalls.push(req.url);
@@ -106,7 +106,7 @@ test("contract: index hit serves the asset THROUGH the real transport", async ()
   const res = await router(env).fetch(req("/app.js"));
   assert.equal(res.status, 200);
   assert.equal(await res.text(), "asset-body");
-  assert.equal(res.headers.get("x-vrt-asset-route"), "assets");
+  assert.equal(res.headers.get("x-of-asset-route"), "assets");
   // Backend saw exactly the route-index + fetch calls the provider
   // would — the real transport encoded them.
   assert.equal(calls[0].url, ROUTE_INDEX_URL);
@@ -147,7 +147,7 @@ test("contract: backend typed error → 503, never a silent worker fallback", as
   const body = JSON.parse(await res.text());
   assert.equal(body.error.code, "ASSETS_ROUTE_UNAVAILABLE");
   assert.equal(
-    res.headers.get("x-vrt-route-error"),
+    res.headers.get("x-of-route-error"),
     "route_index_rpc_failed",
   );
   assert.equal(userCalls.length, 0);
@@ -164,14 +164,14 @@ test("contract: digest-mismatched index → 503 with bounded reason", async () =
   });
   const res = await router(env).fetch(req("/app.js"));
   assert.equal(res.status, 503);
-  assert.equal(res.headers.get("x-vrt-route-error"), "route_index_digest_mismatch");
+  assert.equal(res.headers.get("x-of-route-error"), "route_index_digest_mismatch");
 });
 
 test("contract: invalid index body → 503 with bounded reason", async () => {
   const { env } = rig({ routeIndex: { htmlHandling: 42 } });
   const res = await router(env).fetch(req("/app.js"));
   assert.equal(res.status, 503);
-  assert.equal(res.headers.get("x-vrt-route-error"), "route_index_invalid");
+  assert.equal(res.headers.get("x-of-route-error"), "route_index_invalid");
 });
 
 test("contract: can-fetch RPC failure → 503 with bounded reason", async () => {
@@ -186,5 +186,5 @@ test("contract: can-fetch RPC failure → 503 with bounded reason", async () => 
   });
   const res = await router(env).fetch(req("/app.js"));
   assert.equal(res.status, 503);
-  assert.equal(res.headers.get("x-vrt-route-error"), "can_fetch_rpc_failed");
+  assert.equal(res.headers.get("x-of-route-error"), "can_fetch_rpc_failed");
 });

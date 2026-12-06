@@ -31,7 +31,7 @@ and `period` (10 or 60) before submission; malformed values fail before a
 worker is created or a version is uploaded. No separate rate-limit resource
 is provisioned — the counter remains owned by the cell runtime.
 
-Native `vrt.toml` equivalent:
+Native `of.toml` equivalent:
 
 ```toml
 [bindings.ratelimit]
@@ -68,18 +68,18 @@ None — counters live in the facade system worker's process memory
 ## Unsupported keys and error shape
 
 - `ratelimits[]` accepts only `name`, `namespace_id`, `simple` — e.g.
-  `ratelimits[0].extra` → `VRT_CONFIG_UNSUPPORTED_FIELD`.
+  `ratelimits[0].extra` → `OF_CONFIG_UNSUPPORTED_FIELD`.
 - `simple` accepts only `limit` and `period` — e.g.
-  `ratelimits[0].simple.burst` → `VRT_CONFIG_UNSUPPORTED_FIELD`.
+  `ratelimits[0].simple.burst` → `OF_CONFIG_UNSUPPORTED_FIELD`.
 - Non-digit / numeric / oversized `namespace_id`, `limit` outside
-  1–1,000,000, `period` outside {10, 60} → `VRT_CONFIG_INVALID`.
+  1–1,000,000, `period` outside {10, 60} → `OF_CONFIG_INVALID`.
 
 ## Examples and tests
 
 - `facade/test/ratelimit.test.mjs` — facade rate-limit contract tests.
-- `vrt-local/tests/local_ops.rs` — standalone Wrangler projection into
+- `of-local/tests/local_ops.rs` — standalone Wrangler projection into
   the signed rate limit binding.
-- `shared/vrt-project-config-vectors.json` — golden vectors covering
+- `shared/of-project-config-vectors.json` — golden vectors covering
   `ratelimits` normalization and every rejected field/bounds case.
 
 ## Changelog

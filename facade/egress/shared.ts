@@ -4,19 +4,19 @@
 // main module to be a handler (function / ExportedHandler class).
 // `export const` values in an entry module become invalid service-map
 // entries and the whole service fails to load:
-//   service vrt-egress: Incorrect type for map entry 'DENIED_HEADER'
+//   service of-egress: Incorrect type for map entry 'DENIED_HEADER'
 // Constants therefore live here, imported by the entry modules —
 // helper-module exports never reach the service map.
-export const POLICY_BINDING = "VRT_EGRESS_POLICY";
-export const DENIED_HEADER = "x-vrt-egress-denied";
-export const ERROR_HEADER = "x-vrt-egress-error";
+export const POLICY_BINDING = "OF_EGRESS_POLICY";
+export const DENIED_HEADER = "x-of-egress-denied";
+export const ERROR_HEADER = "x-of-egress-error";
 export const DENY_CODE = "no_outbound";
 
 // Platform-internal marker namespaces must never leave the pod: they
 // signal trusted identity to our own services, are meaningless outside,
 // and an external host must not be able to spoof them back at the
 // tenant either.
-const INTERNAL_PREFIXES = ["x-vrt-", "x-open-compute-"];
+const INTERNAL_PREFIXES = ["x-of-", "x-open-compute-"];
 
 export function stripInternalHeaders(headers: Headers): Headers {
   const out = new Headers();
@@ -103,7 +103,7 @@ export function logUpstreamError(
 /// The message carries the stable class code and nothing about the
 /// internal target (the tenant already knows its own URL).
 export function upstreamFetchError(cls: UpstreamErrorClass): Error {
-  const msg = `vrt egress upstream: ${cls}`;
+  const msg = `of egress upstream: ${cls}`;
   // Timeout stays TimeoutError — closest to CF's AbortError/timeout
   // rejection shape for `AbortSignal.timeout()` callers. `stableCode`
   // mirrors connect()'s marker so tenants can branch programmatically
@@ -147,7 +147,7 @@ export function logTcpClose(
  *  Same marker pair as the fetch deny body (`stableCode` + `denyCode`),
  *  surfaced on the socket's rejection and its `closed` promise. */
 export function tcpDenied(code: string, detail?: string): Error {
-  return Object.assign(new Error(`vrt egress denies connect(): ${code}`), {
+  return Object.assign(new Error(`of egress denies connect(): ${code}`), {
     stableCode: "EGRESS_DENIED",
     denyCode: code,
     ...(detail === undefined ? {} : { detail }),

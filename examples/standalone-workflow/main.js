@@ -1,7 +1,7 @@
 // W1 e2e — `OrderFlow` exports a WorkflowEntrypoint subclass in the
 // SAME worker (W1 same-worker constraint). Step "boom" throws on its
 // first attempt to exercise engine retry; `step.sleep` gives a ~2s
-// window the e2e uses to restart workerd/vrt-host and prove the
+// window the e2e uses to restart workerd/of-host and prove the
 // persisted engine state resumes the instance to completion.
 import { WorkflowEntrypoint } from "cloudflare:workers";
 

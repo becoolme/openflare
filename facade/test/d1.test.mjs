@@ -27,9 +27,9 @@ test("forwards /query preserving resultsFormat, body and session headers", async
     headers: {
       "content-type": "application/json",
       "x-cf-d1-session-commit-token": "bm-1",
-      "x-vrt-epoch": "9",
-      "x-vrt-seq": "9",
-      "x-vrt-evil": "1",
+      "x-of-epoch": "9",
+      "x-of-seq": "9",
+      "x-of-evil": "1",
     },
     body: '{"sql":"select 1"}',
   });
@@ -41,10 +41,10 @@ test("forwards /query preserving resultsFormat, body and session headers", async
   assert.equal(u.search, "?resultsFormat=NONE");
   const h = new Headers(seen.headers);
   assert.equal(h.get("x-cf-d1-session-commit-token"), "bm-1");
-  // Every inbound x-vrt-* is stripped.
-  assert.equal(h.get("x-vrt-epoch"), null);
-  assert.equal(h.get("x-vrt-seq"), null);
-  assert.equal(h.get("x-vrt-evil"), null);
+  // Every inbound x-of-* is stripped.
+  assert.equal(h.get("x-of-epoch"), null);
+  assert.equal(h.get("x-of-seq"), null);
+  assert.equal(h.get("x-of-evil"), null);
   // Identity headers come from props.
   assert.equal(h.get("x-open-compute-binding-id"), "w-alpha-1~KV");
   // T34d: provider's request-identity parse REQUIRES an RFC4122

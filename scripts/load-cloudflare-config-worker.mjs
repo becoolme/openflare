@@ -6,18 +6,18 @@
 //        [--bundler PATH] [--workerd PATH]
 //
 // Same stdout/stderr contract as `scripts/load-cloudflare-config.mjs`, so
-// `vrt-local/src/project_cfg.rs` consumes either path with one parser:
+// `of-local/src/project_cfg.rs` consumes either path with one parser:
 //
 // stdout (exit 0):
 //   {"raw": <wrangler RawConfig>, "dependencies": ["<abs path>", ...]}
 //
 // stderr (single-line JSON) + non-zero exit:
 //   2  the config did not parse against CloudflareConfigSchema
-//      ({"error":"VRT_CONFIG_INVALID","message":…,"issues":[…]})
+//      ({"error":"OF_CONFIG_INVALID","message":…,"issues":[…]})
 //   3  bundling, sandbox startup, evaluation or conversion failed
-//      ({"error":"VRT_CONFIG_LOADER_FAILED"|"VRT_CONFIG_LOADER_TIMEOUT",
+//      ({"error":"OF_CONFIG_LOADER_FAILED"|"OF_CONFIG_LOADER_TIMEOUT",
 //        "message":…,"phase":"bundle"|"startup"|"eval"|"convert"})
-//   64 invalid command line (never seen by vrt itself)
+//   64 invalid command line (never seen by of itself)
 //
 // Chain: of-bundler (alias @cloudflare/config → Workers-safe shim, and every
 // `with { type: "cf-worker" }` specifier → a module exporting the path) →
@@ -74,7 +74,7 @@ const BUNDLE_TIMEOUT_MS = 30_000;
 const STARTUP_TIMEOUT_MS = 15_000;
 const COMPAT_DATE = "2026-09-17";
 const CONFIG_EXTENSIONS = new Set([".ts", ".mts", ".cts", ".js", ".mjs", ".cjs"]);
-// Mirrors CF_CHILD_ENV_ALLOW in vrt-local/src/project_cfg.rs: the Node path
+// Mirrors CF_CHILD_ENV_ALLOW in of-local/src/project_cfg.rs: the Node path
 // hands the config exactly these variables. The worker gets the same map as
 // a frozen `process.env`, so both paths see one environment contract.
 const ENV_ALLOW = [
@@ -116,7 +116,7 @@ function truncate(message, max = MAX_MESSAGE_CHARS) {
 
 function emitError(error, message, extra = {}) {
   writeErr(`${JSON.stringify({ error, message: truncate(message), ...extra })}\n`);
-  process.exit(error === "VRT_CONFIG_INVALID" ? 2 : 3);
+  process.exit(error === "OF_CONFIG_INVALID" ? 2 : 3);
 }
 
 /** Last non-empty line of a bounded workerd log, for crash diagnostics. */
@@ -129,7 +129,7 @@ function lastLogLine(text) {
 }
 
 function usage(message) {
-  emitError("VRT_CONFIG_LOADER_USAGE", message);
+  emitError("OF_CONFIG_LOADER_USAGE", message);
 }
 
 // ── args ───────────────────────────────────────────────────────────────
@@ -141,7 +141,7 @@ function parseArgs(argv) {
     preview: false,
     timeoutMs: envInt("OF_CF_SANDBOX_TIMEOUT_MS", DEFAULT_TIMEOUT_MS),
     bundler: process.env.OF_BUNDLER || undefined,
-    workerd: process.env.VRT_WORKERD_BIN || process.env.OF_WORKERD_BIN || undefined,
+    workerd: process.env.OF_WORKERD_BIN || undefined,
   };
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
@@ -314,7 +314,7 @@ function cfWorkerAliases(source, projectDir, workDir) {
   const occurrences = (source.match(/type\s*:\s*["']cf-worker["']/g) ?? []).length;
   if (occurrences > matched) {
     throw Object.assign(new Error(`${occurrences - matched} cf-worker import(s) use an unsupported form`), {
-      code: "VRT_CONFIG_SANDBOX_CF_WORKER_IMPORT",
+      code: "OF_CONFIG_SANDBOX_CF_WORKER_IMPORT",
     });
   }
   return aliases;
@@ -329,7 +329,7 @@ function resolveSpecifier(spec, projectDir) {
     return realpathSync(requireFromProject.resolve(spec));
   } catch (e) {
     throw Object.assign(new Error(`cf-worker specifier cannot be resolved (${e?.code ?? e?.message ?? "error"})`), {
-      code: "VRT_CONFIG_SANDBOX_CF_WORKER_IMPORT",
+      code: "OF_CONFIG_SANDBOX_CF_WORKER_IMPORT",
     });
   }
 }
@@ -568,7 +568,7 @@ async function resolveConfig(input, ctx) {
 
 function jsonError(error) {
   return new Response(
-    JSON.stringify({ ok: false, code: "VRT_CONFIG_SANDBOX_EVAL_FAILED", message: String(error) }),
+    JSON.stringify({ ok: false, code: "OF_CONFIG_SANDBOX_EVAL_FAILED", message: String(error) }),
     { status: 500, headers: { "content-type": "application/json" } },
   );
 }
@@ -599,7 +599,7 @@ export default class extends WorkerEntrypoint {
       return new Response(
         JSON.stringify({
           ok: false,
-          code: "VRT_CONFIG_SANDBOX_PAYLOAD_TOO_LARGE",
+          code: "OF_CONFIG_SANDBOX_PAYLOAD_TOO_LARGE",
           message: "config payload exceeds ${MAX_PAYLOAD_BYTES} bytes",
         }),
         { status: 413, headers: { "content-type": "application/json" } },
@@ -659,7 +659,7 @@ export default {
       );
     } catch (e) {
       return new Response(
-        JSON.stringify({ ok: false, code: "VRT_CONFIG_SANDBOX_EVAL_FAILED", message: String(e) }),
+        JSON.stringify({ ok: false, code: "OF_CONFIG_SANDBOX_EVAL_FAILED", message: String(e) }),
         { status: 500, headers: { "content-type": "application/json" } },
       );
     }
@@ -821,7 +821,7 @@ async function trustedConvert(config, workerIssues) {
   } catch (e) {
     return {
       ok: false,
-      code: "VRT_CONFIG_LOADER_FAILED",
+      code: "OF_CONFIG_LOADER_FAILED",
       message: `@cloudflare/config is not resolvable next to the sandbox driver (${e?.code ?? e?.message ?? "import failed"})`,
     };
   }
@@ -831,7 +831,7 @@ async function trustedConvert(config, workerIssues) {
     const first = projected[0];
     return {
       ok: false,
-      code: "VRT_CONFIG_INVALID",
+      code: "OF_CONFIG_INVALID",
       issues: projected,
       message: first?.path ? `${first.path}: ${first.message}` : (first?.message ?? "config definition is not valid"),
     };
@@ -842,7 +842,7 @@ async function trustedConvert(config, workerIssues) {
     const first = projected[0];
     return {
       ok: false,
-      code: "VRT_CONFIG_INVALID",
+      code: "OF_CONFIG_INVALID",
       issues: projected,
       message: first?.path ? `${first.path}: ${first.message}` : (first?.message ?? "config did not parse"),
     };
@@ -850,7 +850,7 @@ async function trustedConvert(config, workerIssues) {
   try {
     return { ok: true, raw: api.convertToWranglerConfig(parsed.data) };
   } catch (e) {
-    return { ok: false, code: "VRT_CONFIG_LOADER_FAILED", message: `convertToWranglerConfig failed: ${e?.message ?? e}` };
+    return { ok: false, code: "OF_CONFIG_LOADER_FAILED", message: `convertToWranglerConfig failed: ${e?.message ?? e}` };
   }
 }
 
@@ -873,20 +873,20 @@ async function main() {
   if (statSync(configPath).size > MAX_CONFIG_BYTES) usage(`config file exceeds ${MAX_CONFIG_BYTES} bytes`);
 
   if (!args.bundler) {
-    emitError("VRT_CONFIG_LOADER_FAILED", "of-bundler is not available (set OF_BUNDLER)", { phase: "bundle" });
+    emitError("OF_CONFIG_LOADER_FAILED", "of-bundler is not available (set OF_BUNDLER)", { phase: "bundle" });
   }
   if (!existsSync(args.bundler)) {
-    emitError("VRT_CONFIG_LOADER_FAILED", "of-bundler is not available (set OF_BUNDLER)", { phase: "bundle" });
+    emitError("OF_CONFIG_LOADER_FAILED", "of-bundler is not available (set OF_BUNDLER)", { phase: "bundle" });
   }
   if (!args.workerd) {
     emitError(
-      "VRT_CONFIG_LOADER_FAILED",
-      "the config worker sandbox needs a workerd binary — set VRT_WORKERD_BIN (or use --config-sandbox=node)",
+      "OF_CONFIG_LOADER_FAILED",
+      "the config worker sandbox needs a workerd binary — set OF_WORKERD_BIN (or use --config-sandbox=node)",
       { phase: "startup" },
     );
   }
   if (!existsSync(args.workerd)) {
-    emitError("VRT_CONFIG_LOADER_FAILED", "VRT_WORKERD_BIN does not point at a file", { phase: "startup" });
+    emitError("OF_CONFIG_LOADER_FAILED", "OF_WORKERD_BIN does not point at a file", { phase: "startup" });
   }
 
   const keep = process.env.OF_CF_SANDBOX_KEEP === "1";
@@ -914,7 +914,7 @@ async function main() {
 
     const bundled = await bundle({ projectDir, configFile, bundler: args.bundler, workDir });
     if (!bundled.ok) {
-      emitError("VRT_CONFIG_LOADER_FAILED", bundled.error, {
+      emitError("OF_CONFIG_LOADER_FAILED", bundled.error, {
         phase: bundled.phase,
         ...(bundled.code ? { detail: bundled.code } : {}),
       });
@@ -944,10 +944,10 @@ async function main() {
     if (!evaluated.ok) {
       const timeoutHint =
         evaluated.phase === "eval" && evaluated.timedOut
-          ? ` — set VRT_CF_CONFIG_SANDBOX_TIMEOUT_MS to raise the ${args.timeoutMs} ms deadline`
+          ? ` — set OF_CF_CONFIG_SANDBOX_TIMEOUT_MS to raise the ${args.timeoutMs} ms deadline`
           : "";
       emitError(
-        evaluated.timedOut ? "VRT_CONFIG_LOADER_TIMEOUT" : "VRT_CONFIG_LOADER_FAILED",
+        evaluated.timedOut ? "OF_CONFIG_LOADER_TIMEOUT" : "OF_CONFIG_LOADER_FAILED",
         `${evaluated.error}${timeoutHint}`,
         { phase: evaluated.phase },
       );
@@ -961,7 +961,7 @@ async function main() {
         // non-JSON body — status alone is the diagnostic
       }
       emitError(
-        "VRT_CONFIG_LOADER_FAILED",
+        "OF_CONFIG_LOADER_FAILED",
         `config evaluation failed (HTTP ${evaluated.status})${detail}`,
         { phase: "eval" },
       );
@@ -971,11 +971,11 @@ async function main() {
     try {
       payload = JSON.parse(evaluated.body);
     } catch {
-      emitError("VRT_CONFIG_LOADER_FAILED", "the config worker returned non-JSON", { phase: "eval" });
+      emitError("OF_CONFIG_LOADER_FAILED", "the config worker returned non-JSON", { phase: "eval" });
     }
     if (!payload || payload.ok !== true) {
-      const code = typeof payload?.code === "string" ? payload.code : "VRT_CONFIG_SANDBOX_EVAL_FAILED";
-      emitError("VRT_CONFIG_LOADER_FAILED", truncate(payload?.message ?? "config evaluation failed"), {
+      const code = typeof payload?.code === "string" ? payload.code : "OF_CONFIG_SANDBOX_EVAL_FAILED";
+      emitError("OF_CONFIG_LOADER_FAILED", truncate(payload?.message ?? "config evaluation failed"), {
         phase: "eval",
         detail: code,
       });
@@ -983,10 +983,10 @@ async function main() {
 
     const converted = await trustedConvert(payload.config, payload.issues);
     if (!converted.ok) {
-      if (converted.code === "VRT_CONFIG_INVALID") {
-        emitError("VRT_CONFIG_INVALID", converted.message, { issues: converted.issues });
+      if (converted.code === "OF_CONFIG_INVALID") {
+        emitError("OF_CONFIG_INVALID", converted.message, { issues: converted.issues });
       }
-      emitError("VRT_CONFIG_LOADER_FAILED", converted.message, { phase: "convert" });
+      emitError("OF_CONFIG_LOADER_FAILED", converted.message, { phase: "convert" });
     }
 
     writeOut(`${JSON.stringify({ raw: converted.raw, dependencies: bundled.dependencies })}\n`);
@@ -997,7 +997,7 @@ async function main() {
 }
 
 main().catch((error) => {
-  emitError("VRT_CONFIG_LOADER_FAILED", `unexpected sandbox failure: ${error?.message ?? error}`, {
+  emitError("OF_CONFIG_LOADER_FAILED", `unexpected sandbox failure: ${error?.message ?? error}`, {
     phase: "driver",
   });
 });

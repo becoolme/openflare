@@ -15,20 +15,23 @@ fn load(extra: &str) -> Result<cell_controller::prod::ProdConfig, String> {
 
 #[test]
 fn canonical_cron_lease_table_parses() {
-    let cfg = load("replicas = 2\n[cron_lease]\ntype = \"kubernetes\"\nnamespace = \"vrt-system\"")
+    let cfg = load("replicas = 2\n[cron_lease]\ntype = \"kubernetes\"\nnamespace = \"of-system\"")
         .expect("canonical key loads");
     let lease = cfg.cron_lease.expect("lease configured");
     assert_eq!(lease.kind, "kubernetes");
-    assert_eq!(lease.namespace, "vrt-system");
+    assert_eq!(lease.namespace, "of-system");
 }
 
 #[test]
 fn dotted_cron_lease_is_rejected_with_hint() {
     // `[cron.lease]` must be placed after top-level keys; TOML makes it
     // a top-level `cron` table, an unknown field.
-    let err = load("[cron.lease]\ntype = \"kubernetes\"\nnamespace = \"vrt-system\"")
+    let err = load("[cron.lease]\ntype = \"kubernetes\"\nnamespace = \"of-system\"")
         .expect_err("old spelling must fail");
-    assert!(err.contains("cron_lease"), "hint names the right key: {err}");
+    assert!(
+        err.contains("cron_lease"),
+        "hint names the right key: {err}"
+    );
 }
 
 #[test]

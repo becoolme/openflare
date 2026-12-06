@@ -1,4 +1,4 @@
-// Shared ctx.props → x-open-compute-* identity plumbing for vrt facade system
+// Shared ctx.props → x-open-compute-* identity plumbing for of facade system
 // workers. Identity headers are built ONLY from host-injected props; nothing a
 // tenant can supply reaches them. Vendored transports validate a subset of the
 // props themselves; this layer applies the full ResourceBindingProps contract
@@ -109,7 +109,7 @@ interface FetchLike {
 }
 
 /**
- * Wrap env.BINDING_BACKEND so every outbound call carries the full vrt
+ * Wrap env.BINDING_BACKEND so every outbound call carries the full of
  * identity header set (vendored transports only send version/digest/request-id
  * upstream). Identity headers are applied after the caller's own headers, so a
  * caller-supplied `x-open-compute-*` value can never win. Props are validated

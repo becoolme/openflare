@@ -21,8 +21,8 @@
 #   WORKERD_SOURCE=image WORKERD_IMAGE=repo/workerd@sha256:… scripts/e2e-versioning.sh
 #
 # Knobs (all optional):
-#   VRT_PORT=18080       host ingress port (default 8080)
-#   VRT_IMAGE_TAG=local  image tag the stack builds/uses
+#   OF_PORT=18080       host ingress port (default 8080)
+#   OF_IMAGE_TAG=local  image tag the stack builds/uses
 #   COMPOSE_FILE=…       base compose file (default deploy/standalone/docker-compose.yml)
 #   KEEP_STACK=1         keep the stack (and its volume) for inspection
 #   E2E_PREVIEW_SLEEP=62 seconds to wait for a 60 s share token to expire
@@ -30,8 +30,8 @@
 # A real workerd is required (the stub profile cannot serve the preview
 # instances). Preview routing is OFF by default in the shipped host
 # config, so this script enables `[preview] domain` + `tokenSecretFile`
-# in the freshly initialized `/data/config/vrt-host.toml` BEFORE the
-# host starts — no restart of `vrt-host` (which would orphan the `vrt`
+# in the freshly initialized `/data/config/of-host.toml` BEFORE the
+# host starts — no restart of `of-host` (which would orphan the `of`
 # container's shared network namespace).
 #
 # Prerequisites: bash, docker compose, curl, and node (used only to age
@@ -53,12 +53,12 @@ done
 docker compose version >/dev/null 2>&1 || { echo "missing prerequisite: docker compose" >&2; exit 2; }
 
 COMPOSE_FILE="${COMPOSE_FILE:-$ROOT/deploy/standalone/docker-compose.yml}"
-PROJECT="vrt-versioning-e2e-$$"
-PORT="${VRT_PORT:-8080}"
+PROJECT="of-versioning-e2e-$$"
+PORT="${OF_PORT:-8080}"
 BASE_URL="http://127.0.0.1:${PORT}"
-PREVIEW_DOMAIN="preview.vrt.local"
+PREVIEW_DOMAIN="preview.of.local"
 WORKER="ver-e2e"
-PROD_HOST="ver.vrt.local"
+PROD_HOST="ver.of.local"
 WORKER_DIR="/tmp/e2e-versioning"
 PREVIEW_SLEEP="${E2E_PREVIEW_SLEEP:-62}"
 
@@ -81,9 +81,9 @@ case "${WORKERD_SOURCE:-}" in
     ;;
 esac
 export WORKERD_SOURCE WORKERD_SHA256="${WORKERD_SHA256:-}" \
-       WORKERD_IMAGE="${WORKERD_IMAGE:-}" VRT_PORT="$PORT"
-if [ -n "${VRT_IMAGE_TAG:-}" ]; then
-  export VRT_IMAGE_TAG
+       WORKERD_IMAGE="${WORKERD_IMAGE:-}" OF_PORT="$PORT"
+if [ -n "${OF_IMAGE_TAG:-}" ]; then
+  export OF_IMAGE_TAG
 fi
 
 DC=(docker compose -p "$PROJECT" -f "$COMPOSE_FILE")
@@ -94,7 +94,7 @@ HTTP_LOG=()
 # Preview URLs are bearer credentials: never print the token, never
 # write it to the failure dump.
 redact() {
-  sed -E 's/(__vrt_preview_token=)[^&"[:space:]]+/\1<redacted>/g'
+  sed -E 's/(__of_preview_token=)[^&"[:space:]]+/\1<redacted>/g'
 }
 
 cleanup() {
@@ -104,15 +104,15 @@ cleanup() {
     echo "--- recorded HTTP statuses ---" >&2
     printf '%s\n' "${HTTP_LOG[@]+"${HTTP_LOG[@]}"}" | redact >&2 || true
     echo "--- of versions list $WORKER ---" >&2
-    "${DC[@]}" exec -T vrt of versions list --root /data "$WORKER" 2>&1 \
+    "${DC[@]}" exec -T of of versions list --root /data "$WORKER" 2>&1 \
       | redact >&2 || echo "(versions unavailable)" >&2
     echo "--- of status ---" >&2
-    "${DC[@]}" exec -T vrt of status --root /data 2>&1 \
+    "${DC[@]}" exec -T of of status --root /data 2>&1 \
       | redact >&2 || echo "(of status unavailable)" >&2
     echo "--- state/retention policy ---" >&2
-    "${DC[@]}" exec -T vrt sh -c 'cat /data/state/retention.json 2>/dev/null || echo "(defaults)"' >&2 \
+    "${DC[@]}" exec -T of sh -c 'cat /data/state/retention.json 2>/dev/null || echo "(defaults)"' >&2 \
       || true
-    for svc in vrt-init vrt vrt-host; do
+    for svc in of-init of of-host; do
       echo "--- logs: $svc (last 120 lines) ---" >&2
       "${DC[@]}" logs --no-color --tail 120 "$svc" 2>&1 | redact >&2 || true
     done
@@ -217,14 +217,14 @@ wait_preview_body() { # url expected-version budget bodyfile
   local host="${rest%%/*}"
   for i in $(seq 1 "$budget"); do
     code="$(preview_get "$url" "$body")"
-    ver="$(header_value "$body.headers" x-vrt-preview-version)"
+    ver="$(header_value "$body.headers" x-of-preview-version)"
     if [ "$code" = "200" ] && [ "$ver" = "$want" ]; then
-      record "preview" "$host" / "$code" "x-vrt-preview-version=$ver"
+      record "preview" "$host" / "$code" "x-of-preview-version=$ver"
       return 0
     fi
     sleep 1
   done
-  record "preview" "$host" / "${code:-?}" "wanted x-vrt-preview-version=$want"
+  record "preview" "$host" / "${code:-?}" "wanted x-of-preview-version=$want"
   return 1
 }
 
@@ -245,10 +245,10 @@ wait_preview_code() { # url expected-code budget bodyfile
 }
 
 sha_state() {
-  "${DC[@]}" exec -T vrt sha256sum /data/state/state.json 2>/dev/null | awk '{print $1}'
+  "${DC[@]}" exec -T of sha256sum /data/state/state.json 2>/dev/null | awk '{print $1}'
 }
 oplog_lines() {
-  "${DC[@]}" exec -T vrt sh -c 'wc -l < /data/state/oplog.jsonl' 2>/dev/null | tr -d ' '
+  "${DC[@]}" exec -T of sh -c 'wc -l < /data/state/oplog.jsonl' 2>/dev/null | tr -d ' '
 }
 
 # ---- worker fixtures ----------------------------------------------------
@@ -257,7 +257,7 @@ stage_workers() {
   for v in 1 2 3 4 5; do
     dir="$TMP/worker-v$v"
     mkdir -p "$dir"
-    cat >"$dir/vrt.toml" <<EOF
+    cat >"$dir/of.toml" <<EOF
 name = "$WORKER"
 mainModule = "main.js"
 compatibilityDate = "2024-09-25"
@@ -266,18 +266,18 @@ EOF
     printf 'export default { fetch() { return new Response("v%s") } }\n' "$v" >"$dir/main.js"
   done
   chmod -R a+rX "$TMP"/worker-v*
-  "${DC[@]}" exec -T -u 0 vrt sh -c "rm -rf '$WORKER_DIR' && mkdir -p '$WORKER_DIR'"
+  "${DC[@]}" exec -T -u 0 of sh -c "rm -rf '$WORKER_DIR' && mkdir -p '$WORKER_DIR'"
   for v in 1 2 3 4 5; do
-    "${DC[@]}" cp "$TMP/worker-v$v" "vrt:$WORKER_DIR/"
+    "${DC[@]}" cp "$TMP/worker-v$v" "of:$WORKER_DIR/"
   done
 }
 
 # Age one stored preview so the retention AGE rule is reachable without
-# waiting a week. Mirrors `vrt-local/tests/retention.rs`: only
+# waiting a week. Mirrors `of-local/tests/retention.rs`: only
 # `createdAtUnixMs` changes; the state document stays otherwise intact.
 age_preview() { # versionId
   local id="$1"
-  "${DC[@]}" exec -T vrt sh -c 'cat /data/state/state.json' >"$TMP/state.json" \
+  "${DC[@]}" exec -T of sh -c 'cat /data/state/state.json' >"$TMP/state.json" \
     || fail "could not read state.json for aging"
   node - "$TMP/state.json" "$id" <<'NODE'
 const fs = require("node:fs")
@@ -297,24 +297,24 @@ fs.writeFileSync(file, JSON.stringify(doc, null, 2))
 NODE
   # Rewrite the existing inode as the service uid so ownership/mode
   # (0600) are preserved — no state-lock holder is active at this point.
-  "${DC[@]}" exec -T vrt sh -c 'cat > /data/state/state.json' <"$TMP/state.json" \
+  "${DC[@]}" exec -T of sh -c 'cat > /data/state/state.json' <"$TMP/state.json" \
     || fail "could not write aged state.json"
 }
 
 # ---- 1. init the root, enable previews, then start the stack ------------
 #
-# `of init` treats any hand-edit of `config/vrt-host.toml` as drift and
-# refuses to re-initialize, so the shipped compose `vrt-init` service
+# `of init` treats any hand-edit of `config/of-host.toml` as drift and
+# refuses to re-initialize, so the shipped compose `of-init` service
 # cannot run a second time after we fill in the `[preview]` table.
 # Bring-up is therefore: init once (same service image/command as
 # compose), fill the preview table in the generated config, then start
 # the long-running services without re-running the one-shot init. The
 # services, image, volume and config paths are exactly the compose
 # stack's.
-step "compose run vrt-init (project $PROJECT)"
-"${DC[@]}" run --rm --no-deps -T vrt-init
+step "compose run of-init (project $PROJECT)"
+"${DC[@]}" run --rm --no-deps -T of-init
 
-step "enable [preview] in /data/config/vrt-host.toml (before vrt-host starts)"
+step "enable [preview] in /data/config/of-host.toml (before of-host starts)"
 # The generated config already ends with a `[preview]` table whose two
 # keys are commented out (previews are OFF by default), so a second
 # `[preview]` header would be a duplicate-table TOML error. Fill the
@@ -325,21 +325,21 @@ step "enable [preview] in /data/config/vrt-host.toml (before vrt-host starts)"
 # plain container built from the SAME image and volume the stack uses.
 # Both are read back from Compose itself — no duplicated names.
 IMAGE="$("${DC[@]}" config --format json \
-  | node -e 'let s="";process.stdin.on("data",d=>s+=d).on("end",()=>process.stdout.write(JSON.parse(s).services["vrt-init"].image))')"
+  | node -e 'let s="";process.stdin.on("data",d=>s+=d).on("end",()=>process.stdout.write(JSON.parse(s).services["of-init"].image))')"
 VOLUME="$(docker volume ls -q \
   --filter "label=com.docker.compose.project=$PROJECT" \
-  --filter "label=com.docker.compose.volume=vrt-data" | head -1)"
+  --filter "label=com.docker.compose.volume=of-data" | head -1)"
 [ -n "$IMAGE" ] || fail "could not resolve the stack image from compose config"
-[ -n "$VOLUME" ] || fail "could not resolve the vrt-data volume for project $PROJECT"
+[ -n "$VOLUME" ] || fail "could not resolve the of-data volume for project $PROJECT"
 docker run --rm -i --user 10001:10001 -v "$VOLUME:/data" \
-  --entrypoint cat "$IMAGE" /data/config/vrt-host.toml >"$TMP/vrt-host.toml" \
-  || fail "could not read /data/config/vrt-host.toml"
-node - "$TMP/vrt-host.toml" "$PREVIEW_DOMAIN" <<'NODE'
+  --entrypoint cat "$IMAGE" /data/config/of-host.toml >"$TMP/of-host.toml" \
+  || fail "could not read /data/config/of-host.toml"
+node - "$TMP/of-host.toml" "$PREVIEW_DOMAIN" <<'NODE'
 const fs = require("node:fs")
 const [file, domain] = process.argv.slice(2)
 const text = fs.readFileSync(file, "utf8")
 const table = text.match(/^\[preview\][ \t]*$/m)
-if (!table) throw new Error("generated vrt-host.toml has no [preview] table")
+if (!table) throw new Error("generated of-host.toml has no [preview] table")
 const at = table.index + table[0].length
 const keys = `\ndomain = "${domain}"\ntokenSecretFile = "/data/keys/preview-token.secret"`
 fs.writeFileSync(file, text.slice(0, at) + keys + text.slice(at))
@@ -347,29 +347,29 @@ NODE
 # Rewrite the existing inode as the service uid so ownership and mode
 # (0600) are preserved.
 docker run --rm -i --user 10001:10001 -v "$VOLUME:/data" \
-  --entrypoint sh "$IMAGE" -c 'cat > /data/config/vrt-host.toml' <"$TMP/vrt-host.toml" \
-  || fail "could not write /data/config/vrt-host.toml"
+  --entrypoint sh "$IMAGE" -c 'cat > /data/config/of-host.toml' <"$TMP/of-host.toml" \
+  || fail "could not write /data/config/of-host.toml"
 
-step "start vrt-host / vrt-provider / vrt-sql / vrt"
-"${DC[@]}" up -d --wait --no-deps vrt-host vrt-provider vrt-sql
-# `vrt` shares vrt-host's network namespace, so it starts after the
-# host is up (and healthy) — a later forced recreate of vrt-host would
+step "start of-host / of-provider / of-sql / of"
+"${DC[@]}" up -d --wait --no-deps of-host of-provider of-sql
+# `of` shares of-host's network namespace, so it starts after the
+# host is up (and healthy) — a later forced recreate of of-host would
 # orphan this netns, which is why the preview config is in place
 # before either container is created.
-"${DC[@]}" up -d --wait --no-deps vrt
+"${DC[@]}" up -d --wait --no-deps of
 
 stage_workers
 
 # ---- 2. deploy v1: production serves v1 ---------------------------------
 step "deploy v1"
-j1="$("${DC[@]}" exec -T vrt of deploy --root /data "$WORKER_DIR/worker-v1")"
+j1="$("${DC[@]}" exec -T of of deploy --root /data "$WORKER_DIR/worker-v1")"
 V1="$(json_str versionId "$j1")"
-[[ "$V1" =~ ^vrt_[0-9a-f]+$ ]] || fail "deploy v1 returned no versionId" "$j1"
+[[ "$V1" =~ ^of_[0-9a-f]+$ ]] || fail "deploy v1 returned no versionId" "$j1"
 echo "v1 versionId=$V1"
 wait_prod_body v1 60 || fail "production never served v1"
 
 step "assert v1 is active"
-list="$("${DC[@]}" exec -T vrt of versions list --root /data "$WORKER")"
+list="$("${DC[@]}" exec -T of of versions list --root /data "$WORKER")"
 [ "$(json_str activeVersionId "$list")" = "$V1" ] \
   || fail "activeVersionId is not v1" "active=$(json_str activeVersionId "$list")"
 [ "$(version_status "$V1" "$list")" = "active" ] \
@@ -377,10 +377,10 @@ list="$("${DC[@]}" exec -T vrt of versions list --root /data "$WORKER")"
 
 # ---- 3. preview v2: production stays v1, preview URL serves v2 ----------
 step "deploy --preview v2"
-j2="$("${DC[@]}" exec -T vrt of deploy --root /data --preview "$WORKER_DIR/worker-v2")"
+j2="$("${DC[@]}" exec -T of of deploy --root /data --preview "$WORKER_DIR/worker-v2")"
 V2="$(json_str versionId "$j2")"
 P2_URL="$(json_str previewUrl "$j2")"
-[[ "$V2" =~ ^vrt_[0-9a-f]+$ ]] || fail "preview v2 returned no versionId" "$j2"
+[[ "$V2" =~ ^of_[0-9a-f]+$ ]] || fail "preview v2 returned no versionId" "$j2"
 [ "$V2" != "$V1" ] || fail "preview v2 reused the v1 version id (content did not change)"
 case "$P2_URL" in
   https://*) ;;
@@ -392,8 +392,8 @@ wait_preview_body "$P2_URL" "$V2" 60 "$TMP/p2.body" \
   || fail "v2 preview URL never served the v2 preview instance"
 [ "$(cat "$TMP/p2.body")" = "v2" ] \
   || fail "v2 preview URL served the wrong body" "body=$(cat "$TMP/p2.body")"
-[ "$(header_value "$TMP/p2.body.headers" x-vrt-preview)" = "1" ] \
-  || fail "preview response is missing x-vrt-preview: 1"
+[ "$(header_value "$TMP/p2.body.headers" x-of-preview)" = "1" ] \
+  || fail "preview response is missing x-of-preview: 1"
 wait_prod_body v1 30 || fail "production moved off v1 after a preview deploy"
 
 step "assert previews require a token"
@@ -402,14 +402,14 @@ record "preview-no-token" "$PREVIEW_HOST" / "$code"
 [ "$code" = "403" ] || fail "preview host without a token must be 403, got $code"
 
 step "assert v2 is a stored preview while v1 stays active"
-list="$("${DC[@]}" exec -T vrt of versions list --root /data "$WORKER")"
+list="$("${DC[@]}" exec -T of of versions list --root /data "$WORKER")"
 [ "$(json_str activeVersionId "$list")" = "$V1" ] || fail "preview deploy moved the active pointer"
 [ "$(version_status "$V2" "$list")" = "preview" ] \
   || fail "v2 is not stored as a preview" "status=$(version_status "$V2" "$list")"
 
 # ---- 4. promote v2: production moves, the v2 preview URL follows --------
 step "promote v2"
-jp="$("${DC[@]}" exec -T vrt of promote --root /data --worker "$WORKER" "$V2")"
+jp="$("${DC[@]}" exec -T of of promote --root /data --worker "$WORKER" "$V2")"
 [ "$(json_str versionId "$jp")" = "$V2" ] || fail "promote resolved another version" "$jp"
 [ "$(json_bool changed "$jp")" = "true" ] || fail "promote did not report changed=true" "$jp"
 echo "promote revision=$(json_num revision "$jp")"
@@ -422,19 +422,19 @@ wait_preview_body "$P2_URL" "$V2" 30 "$TMP/p2active.body" \
   || fail "active version's preview URL served the wrong body" "body=$(cat "$TMP/p2active.body")"
 
 step "assert promote is idempotent"
-jp2="$("${DC[@]}" exec -T vrt of promote --root /data --worker "$WORKER" "$V2")"
+jp2="$("${DC[@]}" exec -T of of promote --root /data --worker "$WORKER" "$V2")"
 [ "$(json_bool changed "$jp2")" = "false" ] \
   || fail "re-promoting the active version must report changed=false" "$jp2"
 
 # ---- 5. rollback v1: production returns to v1 ---------------------------
 step "rollback v1"
-rev="$("${DC[@]}" exec -T vrt of rollback --root /data "$WORKER" "$V1")"
+rev="$("${DC[@]}" exec -T of of rollback --root /data "$WORKER" "$V1")"
 [[ "$rev" =~ ^[0-9]+$ ]] || fail "rollback printed no revision" "$rev"
 echo "rollback revision=$rev"
 wait_prod_body v1 60 || fail "production did not return to v1 after rollback"
 
 step "assert rolled-back-from version is archived and its preview URL is gone"
-list="$("${DC[@]}" exec -T vrt of versions list --root /data "$WORKER")"
+list="$("${DC[@]}" exec -T of of versions list --root /data "$WORKER")"
 [ "$(json_str activeVersionId "$list")" = "$V1" ] || fail "activeVersionId is not v1 after rollback"
 [ "$(version_status "$V2" "$list")" = "archived" ] \
   || fail "v2 is not archived after rolling back to v1" "status=$(version_status "$V2" "$list")"
@@ -443,12 +443,12 @@ wait_preview_code "$P2_URL" 404 30 "$TMP/p2gone.body" \
 
 # ---- 6. prune: dry run writes nothing, real prune keeps active+newest ---
 step "deploy --preview v3 and v4"
-j3="$("${DC[@]}" exec -T vrt of deploy --root /data --preview "$WORKER_DIR/worker-v3")"
+j3="$("${DC[@]}" exec -T of of deploy --root /data --preview "$WORKER_DIR/worker-v3")"
 V3="$(json_str versionId "$j3")"
-j4="$("${DC[@]}" exec -T vrt of deploy --root /data --preview "$WORKER_DIR/worker-v4")"
+j4="$("${DC[@]}" exec -T of of deploy --root /data --preview "$WORKER_DIR/worker-v4")"
 V4="$(json_str versionId "$j4")"
-[[ "$V3" =~ ^vrt_[0-9a-f]+$ ]] || fail "preview v3 returned no versionId" "$j3"
-[[ "$V4" =~ ^vrt_[0-9a-f]+$ ]] || fail "preview v4 returned no versionId" "$j4"
+[[ "$V3" =~ ^of_[0-9a-f]+$ ]] || fail "preview v3 returned no versionId" "$j3"
+[[ "$V4" =~ ^of_[0-9a-f]+$ ]] || fail "preview v4 returned no versionId" "$j4"
 [ "$V3" != "$V4" ] || fail "preview v3 and v4 share a version id"
 echo "v3 versionId=$V3"
 echo "v4 versionId=$V4"
@@ -459,7 +459,7 @@ age_preview "$V3"
 step "versions prune --dry-run --max-age-days 1 (must write nothing)"
 before_sha="$(sha_state)"
 before_oplog="$(oplog_lines)"
-dry="$("${DC[@]}" exec -T vrt of versions prune --root /data "$WORKER" --dry-run --max-age-days 1)"
+dry="$("${DC[@]}" exec -T of of versions prune --root /data "$WORKER" --dry-run --max-age-days 1)"
 [ "$(json_bool dryRun "$dry")" = "true" ] || fail "prune --dry-run did not report dryRun=true" "$dry"
 [ "$(json_bool changed "$dry")" = "false" ] || fail "prune --dry-run reported a state change" "$dry"
 printf '%s' "$dry" | grep -q "\"versionId\": \"$V3\"" \
@@ -473,7 +473,7 @@ after_oplog="$(oplog_lines)"
 echo "dry run: state.json unchanged ($before_sha), oplog lines unchanged ($before_oplog)"
 
 step "versions prune --max-age-days 1 (real)"
-real="$("${DC[@]}" exec -T vrt of versions prune --root /data "$WORKER" --max-age-days 1)"
+real="$("${DC[@]}" exec -T of of versions prune --root /data "$WORKER" --max-age-days 1)"
 [ "$(json_bool changed "$real")" = "true" ] || fail "real prune reported no state change" "$real"
 printf '%s' "$real" | grep -q "\"versionId\": \"$V3\"" \
   || fail "real prune did not remove the aged preview v3" "$real"
@@ -485,7 +485,7 @@ printf '%s' "$real" | grep -q "\"versionId\": \"$V4\"" \
   && fail "real prune removed the newest preview v4" "$real"
 
 step "assert prune kept the active version and the newest preview"
-list="$("${DC[@]}" exec -T vrt of versions list --root /data "$WORKER")"
+list="$("${DC[@]}" exec -T of of versions list --root /data "$WORKER")"
 printf '%s' "$list" | grep -q "\"versionId\": \"$V3\"" \
   && fail "v3 is still stored after the real prune"
 [ "$(json_str activeVersionId "$list")" = "$V1" ] || fail "active pointer moved during prune"
@@ -494,10 +494,10 @@ printf '%s' "$list" | grep -q "\"versionId\": \"$V3\"" \
 [ "$(version_status "$V2" "$list")" = "archived" ] || fail "prune touched the archived history v2"
 
 step "deploy --preview v5 and prune --max-count 1"
-j5="$("${DC[@]}" exec -T vrt of deploy --root /data --preview "$WORKER_DIR/worker-v5")"
+j5="$("${DC[@]}" exec -T of of deploy --root /data --preview "$WORKER_DIR/worker-v5")"
 V5="$(json_str versionId "$j5")"
 P5_URL="$(json_str previewUrl "$j5")"
-[[ "$V5" =~ ^vrt_[0-9a-f]+$ ]] || fail "preview v5 returned no versionId" "$j5"
+[[ "$V5" =~ ^of_[0-9a-f]+$ ]] || fail "preview v5 returned no versionId" "$j5"
 case "$P5_URL" in
   https://*) ;;
   *) fail "preview v5 returned no signed previewUrl" "$j5" ;;
@@ -505,7 +505,7 @@ esac
 echo "v5 versionId=$V5"
 wait_preview_body "$P5_URL" "$V5" 60 "$TMP/p5.body" \
   || fail "v5 preview URL never served the v5 preview instance"
-count_prune="$("${DC[@]}" exec -T vrt of versions prune --root /data "$WORKER" --max-count 1)"
+count_prune="$("${DC[@]}" exec -T of of versions prune --root /data "$WORKER" --max-count 1)"
 [ "$(json_bool changed "$count_prune")" = "true" ] || fail "count prune reported no state change" "$count_prune"
 printf '%s' "$count_prune" | grep -q "\"versionId\": \"$V4\"" \
   || fail "count prune did not remove the older preview v4" "$count_prune"
@@ -513,7 +513,7 @@ printf '%s' "$count_prune" | grep -q '"reason": "count"' \
   || fail "count prune did not report the count reason" "$count_prune"
 printf '%s' "$count_prune" | grep -q "\"versionId\": \"$V5\"" \
   && fail "count prune removed the newest preview v5" "$count_prune"
-list="$("${DC[@]}" exec -T vrt of versions list --root /data "$WORKER")"
+list="$("${DC[@]}" exec -T of of versions list --root /data "$WORKER")"
 [ "$(version_status "$V5" "$list")" = "preview" ] || fail "v5 (newest preview) was not kept"
 printf '%s' "$list" | grep -q "\"versionId\": \"$V4\"" \
   && fail "v4 is still stored after the count prune"
@@ -525,7 +525,7 @@ wait_preview_body "$P5_URL" "$V5" 30 "$TMP/p5after.body" \
 
 # ---- 7. share: token-gated access, expiry -------------------------------
 step "versions share v5 --ttl-seconds 60"
-share="$("${DC[@]}" exec -T vrt of versions share --root /data --worker "$WORKER" --ttl-seconds 60 "$V5")"
+share="$("${DC[@]}" exec -T of of versions share --root /data --worker "$WORKER" --ttl-seconds 60 "$V5")"
 S_URL="$(json_str url "$share")"
 S_VERSION="$(json_str versionId "$share")"
 [ "$S_VERSION" = "$V5" ] || fail "share resolved another version" "$share"
@@ -544,7 +544,7 @@ code="$(preview_get "$S_URL" "$TMP/share.body")"
 record "share-token" "$SHARE_HOST" / "$code"
 [ "$code" = "200" ] || fail "shared token was rejected (got $code)"
 [ "$(cat "$TMP/share.body")" = "v5" ] || fail "shared token served the wrong body" "body=$(cat "$TMP/share.body")"
-[ "$(header_value "$TMP/share.body.headers" x-vrt-preview-version)" = "$V5" ] \
+[ "$(header_value "$TMP/share.body.headers" x-of-preview-version)" = "$V5" ] \
   || fail "shared token served another version"
 
 step "assert the same host without a token is 403"

@@ -1,7 +1,7 @@
 // T25/L12 contract: every system-worker's MAIN module may only export
 // handlers — workerd turns each named export into a service-map entry
 // and hard-fails on non-handler values:
-//   service vrt-egress: Incorrect type for map entry 'DENIED_HEADER':
+//   service of-egress: Incorrect type for map entry 'DENIED_HEADER':
 //   the provided value is not of type 'function or ExportedHandler'.
 // Constants/helpers MUST live in non-entry modules. This test imports
 // the published dist bytes (same as workerd embeds) and enforces it.

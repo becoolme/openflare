@@ -6,7 +6,7 @@
  *
  *   PLANE_ADMIN_TOKEN=... node scripts/test/control-plane-runtime-e2e.mjs
  *
- * Optional env: OF_BIN, PLANE_URL, INGRESS_URL, VRT_CELL_ID, OF_E2E_KEEP=1.
+ * Optional env: OF_BIN, PLANE_URL, INGRESS_URL, OF_CELL_ID, OF_E2E_KEEP=1.
  * The script never prints the test secret value; it only asserts whether the
  * runtime received it.
  */
@@ -21,7 +21,7 @@ import { join, resolve } from 'node:path'
 const OF_BIN = resolve(process.env.OF_BIN ?? 'target/debug/of')
 const PLANE_URL = process.env.PLANE_URL ?? 'http://127.0.0.1:8787'
 const INGRESS_URL = process.env.INGRESS_URL ?? 'http://127.0.0.1:8080'
-const CELL = process.env.VRT_CELL_ID ?? 'local'
+const CELL = process.env.OF_CELL_ID ?? 'local'
 const TOKEN = process.env.PLANE_ADMIN_TOKEN
 if (!TOKEN) throw new Error('PLANE_ADMIN_TOKEN is required')
 if (!/^[ -~]{32,256}$/.test(TOKEN)) throw new Error('PLANE_ADMIN_TOKEN shape is invalid')
@@ -123,7 +123,7 @@ try {
 } }\n`
   )
   writeFileSync(
-    join(workerDir, 'vrt.toml'),
+    join(workerDir, 'of.toml'),
     `name=${JSON.stringify(worker)}\nmainModule="main.js"\ncompatibilityDate="2024-09-25"\n\n[vars]\nE2E_VAR="present"\n\n[secrets]\nE2E_SECRET="E2E_SECRET_REF"\n`
   )
   writeFileSync(join(tmp, 'secrets.env'), `E2E_SECRET_REF=${secretValue}\n`)

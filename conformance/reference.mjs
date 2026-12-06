@@ -89,7 +89,7 @@ export function stripJsonc(text) {
 }
 
 /** Read the case's wrangler manifest. Returns null when the case uses
- * vrt.toml (no bundled reference mapping — decided in `referenceSupport`). */
+ * of.toml (no bundled reference mapping — decided in `referenceSupport`). */
 export function readReferenceManifest(dir) {
   for (const name of MANIFEST_NAMES) {
     const p = path.join(dir, name);
@@ -103,7 +103,7 @@ export function readReferenceManifest(dir) {
 /** Whether the manifest maps onto bundled modules, and why not. */
 export function referenceSupport(manifest) {
   if (!manifest) {
-    return { ok: false, reason: "no wrangler manifest (vrt.toml has no bundled reference mapping)" };
+    return { ok: false, reason: "no wrangler manifest (of.toml has no bundled reference mapping)" };
   }
   const doc = manifest.doc;
   const unknown = Object.keys(doc).filter((k) => !SUPPORTED_KEYS.has(k));
@@ -351,7 +351,7 @@ export async function runReferenceCase(entry, opts) {
 
     let stderr = "";
     // workerd gates every bundled module behind --experimental (the
-    // fork keeps the gate; vrt-host passes the same flag).
+    // fork keeps the gate; of-host passes the same flag).
     child = spawn(workerdBin, ["serve", "--experimental", configPath], { cwd: tmp, stdio: ["ignore", "pipe", "pipe"] });
     child.stdout.on("data", (b) => (stderr = (stderr + b.toString()).slice(-8192)));
     child.stderr.on("data", (b) => (stderr = (stderr + b.toString()).slice(-8192)));
@@ -403,14 +403,14 @@ export async function runReferenceCase(entry, opts) {
 // ── comparison ──────────────────────────────────────────────────────
 
 /**
- * Step-level comparison of a VRT report (`run.mjs` output) and a bundled
+ * Step-level comparison of an OF report (`run.mjs` output) and a bundled
  * reference report. `bundledOnly` is the signal that matters: workerd does
  * something our facade does not.
  */
-export function compareReports(vrt, bundled) {
+export function compareReports(of, bundled) {
   const byId = new Map((bundled?.cases ?? []).map((c) => [c.id, c]));
-  const out = { agreements: [], vrtOnly: [], bundledOnly: [], bothFail: [], missing: [] };
-  for (const c of vrt?.cases ?? []) {
+  const out = { agreements: [], ofOnly: [], bundledOnly: [], bothFail: [], missing: [] };
+  for (const c of of?.cases ?? []) {
     const ref = byId.get(c.id);
     if (!ref) {
       out.missing.push({ id: c.id, side: "bundled" });
@@ -424,9 +424,9 @@ export function compareReports(vrt, bundled) {
         out.missing.push({ id: c.id, step: s.name, side: "bundled" });
         continue;
       }
-      const rec = { id: c.id, step: s.name, vrt: s.status, bundled: status };
+      const rec = { id: c.id, step: s.name, of: s.status, bundled: status };
       if (s.status === "passed" && status === "passed") out.agreements.push(rec);
-      else if (s.status === "passed" && status !== "passed") out.vrtOnly.push(rec);
+      else if (s.status === "passed" && status !== "passed") out.ofOnly.push(rec);
       else if (s.status !== "passed" && status === "passed") out.bundledOnly.push(rec);
       else out.bothFail.push(rec);
     }
@@ -438,7 +438,7 @@ export function renderComparison(comparison) {
   const lines = ["## Reference comparison", ""];
   lines.push(
     `- agree: **${comparison.agreements.length}** steps`,
-    `- only VRT passes: **${comparison.vrtOnly.length}** (we are stricter or differ)`,
+    `- only OF passes: **${comparison.ofOnly.length}** (we are stricter or differ)`,
     `- only bundled passes: **${comparison.bundledOnly.length}** (workerd does something we do not)`,
     `- both fail: **${comparison.bothFail.length}**`,
     `- unmatched: **${comparison.missing.length}**`,
@@ -446,11 +446,11 @@ export function renderComparison(comparison) {
   );
   const table = (title, rows, note) => {
     if (!rows.length) return;
-    lines.push(`### ${title}`, "", note, "", "| case | step | VRT | bundled |", "| --- | --- | --- | --- |");
-    for (const r of rows) lines.push(`| ${r.id} | ${r.step} | ${r.vrt ?? "—"} | ${r.bundled ?? "—"} |`);
+    lines.push(`### ${title}`, "", note, "", "| case | step | OF | bundled |", "| --- | --- | --- | --- |");
+    for (const r of rows) lines.push(`| ${r.id} | ${r.step} | ${r.of ?? "—"} | ${r.bundled ?? "—"} |`);
     lines.push("");
   };
-  table("Only VRT passes", comparison.vrtOnly, "Behaviour we implement that the bundled module does not (or an error-shape difference).");
+  table("Only OF passes", comparison.ofOnly, "Behaviour we implement that the bundled module does not (or an error-shape difference).");
   table("Only bundled passes", comparison.bundledOnly, "Behaviour workerd implements that we are missing — fix or document.");
   table("Both fail", comparison.bothFail, "The expectation is wrong, or the case needs an OpenFlare-only binding.");
   return lines.join("\n");
@@ -568,8 +568,8 @@ export async function main(argv, { log = console.log, errlog = console.error } =
     },
   };
   if (opts.against) {
-    const vrt = JSON.parse(fs.readFileSync(opts.against, "utf8"));
-    report.comparison = compareReports(vrt, report);
+    const of = JSON.parse(fs.readFileSync(opts.against, "utf8"));
+    report.comparison = compareReports(of, report);
   }
 
   const dir = opts.resultsDir ?? path.join(here, "results");
@@ -593,7 +593,7 @@ export async function main(argv, { log = console.log, errlog = console.error } =
   if (report.comparison) {
     const c = report.comparison;
     log(
-      `comparison: ${c.agreements.length} agree, ${c.vrtOnly.length} VRT-only, ${c.bundledOnly.length} bundled-only, ${c.bothFail.length} both-fail`,
+      `comparison: ${c.agreements.length} agree, ${c.ofOnly.length} OF-only, ${c.bundledOnly.length} bundled-only, ${c.bothFail.length} both-fail`,
     );
   }
   return t.failed === 0 ? 0 : 1;

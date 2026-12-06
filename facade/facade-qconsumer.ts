@@ -1,5 +1,5 @@
 // facade-qconsumer system worker — T37b consumer delivery bridge.
-// vrt-host `/v1/queue/dispatch` proxies one batch here over
+// of-host `/v1/queue/dispatch` proxies one batch here over
 // `sock-qconsumer-<workerId>`; this worker forwards it to the
 // consumer's `queue(batch)` handler via the `CONSUMER` service
 // binding (`Fetcher.queue()` — the only workerd-internal way to
@@ -7,7 +7,7 @@
 // workerd.capnp :406 `queue @15 :ServiceDesignator` = producer only).
 //
 // Wire (dispatcher → facade, bounded at DISPATCH_BODY_MAX below):
-//   POST /vrt/queue-dispatch
+//   POST /of/queue-dispatch
 //   {"queue": "<queueName>",
 //    "messages": [{"id","contentType","timestampMs","attempts","bodyHex"}],
 //    "metadata": {"metrics": {...}}}
@@ -30,7 +30,7 @@ const DELIVERY_TIMEOUT_MS = 55_000;
 /// host subtracts the scale-to-zero wake time from the 55s budget.
 /// Fail safe — missing / non-numeric / out of range is the full
 /// default and the value can only SHRINK the timeout, never grow it.
-const DELIVERY_BUDGET_HEADER = "x-vrt-delivery-budget-ms";
+const DELIVERY_BUDGET_HEADER = "x-of-delivery-budget-ms";
 const DELIVERY_TIMEOUT_MIN_MS = 1_000;
 function deliveryTimeoutMs(raw: string | null): number {
   if (raw === null || !/^[0-9]{1,9}$/.test(raw)) return DELIVERY_TIMEOUT_MS;
@@ -95,7 +95,7 @@ function hexToBytes(hex: string): Uint8Array | null {
   return out;
 }
 
-/// Map a claimed vrt-sql message to the Fetcher.queue RPC shape —
+/// Map a claimed of-sql message to the Fetcher.queue RPC shape —
 /// byte-faithful per contentType (miniflare broker.worker.js:220-226:
 /// `v8` → serializedBody bytes; text/json/bytes → decoded `body`).
 function toQueueMessage(
@@ -189,7 +189,7 @@ export class QueueConsumerFacade extends WorkerEntrypoint {
         return dispatchError("dispatch body too large", 413);
       }
       const url = new URL(request.url);
-      if (request.method !== "POST" || url.pathname !== "/vrt/queue-dispatch") {
+      if (request.method !== "POST" || url.pathname !== "/of/queue-dispatch") {
         logReject("bad_route", {});
         return dispatchError("unsupported dispatch route", 404);
       }

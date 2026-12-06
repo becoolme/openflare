@@ -50,7 +50,7 @@ const CUSTOM_HEADER_DENY = new Set([
 ]);
 const CUSTOM_HEADER_NAME_RE = new RegExp("^[a-z0-9!#$%&'*+.^_\\x60|~-]+$");
 function isForwardableCustomHeader(name) {
-    return CUSTOM_HEADER_NAME_RE.test(name) && !name.startsWith("x-open-compute-") && !name.startsWith("x-vrt-") && !CUSTOM_HEADER_DENY.has(name);
+    return CUSTOM_HEADER_NAME_RE.test(name) && !name.startsWith("x-open-compute-") && !name.startsWith("x-of-") && !CUSTOM_HEADER_DENY.has(name);
 }
 function sanitizeErrorCode(value) {
     return value && ALLOWED_ERROR_CODES.has(value) ? value : "ASSET_STORAGE_UNAVAILABLE";

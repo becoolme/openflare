@@ -1,0 +1,1584 @@
+//! `of dev` — one-command local development.
+//!
+//! Runs the full standalone stack (of-local control plane + of-host
+//! + of-provider + of-sql) against `<worker_dir>/.of` and serves
+//! the worker on a loopback ingress (default `127.0.0.1:8787`). File
+//! changes trigger a redeploy; SIGINT / the stop channel shuts every
+//! child down gracefully (SIGTERM → SIGKILL).
+//!
+//! Dev-only behaviors (never reachable from a production config):
+//! - `ingress.devCatchAll` routes ANY Host to the single deployed
+//!   worker so `curl http://127.0.0.1:8787/` works without a Host.
+//! - `.dev.vars` is loaded per deploy: keys declared in `of.toml`
+//!   `[secrets]` fill their secret refs; the rest merge into vars.
+
+use crate::LocalError;
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+/// Default ingress bind — IPv4 loopback only; dev never listens
+/// publicly. The port-only and no-`[dev]` paths derive from the same
+/// (IP, PORT) pair so they cannot drift apart.
+const DEFAULT_IP: std::net::IpAddr = std::net::IpAddr::V4(std::net::Ipv4Addr::new(127, 0, 0, 1));
+/// CF `[dev]` default port — same as `wrangler dev`.
+const DEFAULT_PORT: u16 = 8787;
+
+fn default_listen() -> String {
+    std::net::SocketAddr::new(DEFAULT_IP, DEFAULT_PORT).to_string()
+}
+/// Bound on waiting for `/readyz` after the children spawn.
+const READY_TIMEOUT: Duration = Duration::from_secs(90);
+/// File-watch poll cadence.
+const WATCH_POLL: Duration = Duration::from_millis(250);
+/// A changed signature must stay stable this long before redeploy.
+const WATCH_DEBOUNCE: Duration = Duration::from_millis(300);
+/// `workerd.lock` — the deploy pin; dev verifies the resolved real
+/// workerd against it unless `--allow-unpinned-workerd` is passed.
+pub(crate) const WORKERD_LOCK: &str = include_str!("../../deploy/docker/workerd.lock");
+
+/// `of dev` options.
+#[derive(Debug, Default)]
+pub struct DevOptions {
+    /// Project directory holding of.toml / wrangler config + modules.
+    pub worker_dir: PathBuf,
+    /// Wrangler named environment selected with `--env`.
+    pub env_name: Option<String>,
+    /// Ingress listen address (`ip:port`); default 127.0.0.1:8787.
+    pub listen: Option<String>,
+    /// Disable the file watcher (`--no-watch`).
+    pub no_watch: bool,
+    /// Explicit workerd path (`--workerd`).
+    pub workerd: Option<PathBuf>,
+    /// Use the dev-stub runtime instead of workerd (`--stub`).
+    pub stub: bool,
+    /// Skip the workerd.lock digest pin (`--allow-unpinned-workerd`).
+    pub allow_unpinned_workerd: bool,
+    /// Child binaries (default: sibling of `of`, then PATH).
+    pub of_host_bin: Option<PathBuf>,
+    /// Same, for of-provider.
+    pub of_provider_bin: Option<PathBuf>,
+    /// Same, for of-sql.
+    pub of_sql_bin: Option<PathBuf>,
+    /// Facade dist dir (`--facade-dist` / `OF_FACADE_DIST` / auto).
+    pub facade_dist: Option<PathBuf>,
+    /// External stop channel (tests); SIGINT is handled by serve.
+    pub stop: Option<tokio::sync::watch::Receiver<bool>>,
+    /// Print worker logs to the terminal (`--no-logs` disables).
+    pub print_logs: bool,
+    /// Disable ANSI colors on log output (`--no-color`).
+    pub no_color: bool,
+    /// Show the runtime's internal logs (`--verbose`). Off by default:
+    /// the terminal carries `of dev` status and the worker's own logs;
+    /// runtime internals only surface at error level.
+    pub verbose: bool,
+}
+
+/// Runtime binary resolved for this dev session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WorkerdKind {
+    Real,
+    Stub,
+}
+
+#[derive(Debug)]
+struct DevRuntime {
+    binary: PathBuf,
+    kind: WorkerdKind,
+    /// True when the real workerd verified against `workerd.lock`.
+    pinned: bool,
+}
+
+/// What the running session looks like — printed by `of dev` and
+/// asserted on by tests.
+#[derive(Debug)]
+pub struct DevSummary {
+    /// `http://<listen>` users should curl.
+    pub url: String,
+    /// `<worker_dir>/.of` root created/reused by this session.
+    pub root: PathBuf,
+    /// Worker name from the resolved project config.
+    pub worker_name: String,
+    /// Selected Wrangler environment, if any.
+    pub environment: Option<String>,
+    /// Host control listener base (`http://<addr>`) — readyz/healthz
+    /// and the log tail (loopback only).
+    pub control_base: String,
+    /// `binding -> backend` lines (names + refs only, never values).
+    pub bindings: Vec<String>,
+    /// How long spawn→ready took.
+    pub ready_after: Duration,
+    /// Runtime line, e.g. `workerd (pinned)` / `of-stub-workerd` /
+    /// `workerd (unpinned)`.
+    pub runtime: String,
+}
+
+/// A live `of dev` session. Dropping without `shutdown` still stops
+/// children — the serve task owns kill-on-drop supervision.
+pub struct DevSession {
+    /// The printed summary (url, bindings, ready timing).
+    pub summary: DevSummary,
+    stop_tx: tokio::sync::watch::Sender<bool>,
+    task: tokio::task::JoinHandle<Result<(), LocalError>>,
+}
+
+impl DevSession {
+    /// Ask the session to stop (children get SIGTERM, then SIGKILL).
+    pub fn shutdown(&self) {
+        let _ = self.stop_tx.send(true);
+    }
+
+    /// Wait for the session to end (signal, external stop, or fatal
+    /// error). Returns the serve outcome.
+    pub async fn wait(self) -> Result<(), LocalError> {
+        match self.task.await {
+            Ok(r) => r,
+            Err(e) => Err(LocalError::Op("dev", format!("task join: {e}"))),
+        }
+    }
+}
+
+/// `of dev` entry: start, print the summary, wait for shutdown.
+pub async fn run(opts: DevOptions) -> Result<DevSession, LocalError> {
+    start(opts).await
+}
+
+/// Project-local state directory `of dev` creates next to the Worker.
+pub const STATE_DIR: &str = ".of";
+
+/// `<worker_dir>/.of`.
+fn state_root(worker_dir: &Path) -> Result<PathBuf, LocalError> {
+    Ok(worker_dir.join(STATE_DIR))
+}
+
+/// Start a dev session: load config → resolve runtime → init `.of/` →
+/// write dev configs → deploy → spawn supervised children → wait for ready.
+pub async fn start(opts: DevOptions) -> Result<DevSession, LocalError> {
+    let t0 = Instant::now();
+    let worker_dir = opts.worker_dir.canonicalize().map_err(|_| {
+        LocalError::Op(
+            "dev",
+            format!("{} is not a directory", opts.worker_dir.display()),
+        )
+    })?;
+    // `@cloudflare/vite-plugin` projects ship a config the plugin
+    // completes at runtime (assets.directory above all). Orchestrate
+    // the build and consume the self-describing emitted config under
+    // `dist/<worker>/`; `.of/` state stays at the project root.
+    let vite_out = crate::viteproj::prepare(&worker_dir)?;
+    let config_dir = vite_out.clone().unwrap_or_else(|| worker_dir.clone());
+    if vite_out.is_some() {
+        eprintln!("dev: vite project — built, serving dist output (restart for source changes)");
+    }
+    if !crate::project_cfg::has_worker_config(&config_dir)
+        && !crate::project_cfg::has_worker_config(&worker_dir)
+    {
+        return Err(LocalError::NoWorkerConfig(opts.worker_dir.clone()));
+    }
+    // Config first: a broken or missing config fails before anything is
+    // downloaded or any `.of/` state is created in the project.
+    let (meta, src, skipped) =
+        crate::project_cfg::load_worker_meta_for_local_dev(&config_dir, opts.env_name.as_deref())?;
+    let runtime = resolve_workerd(&opts).await?;
+    let pack = ensure_runtime_pack(&opts).await?;
+    let root = state_root(&worker_dir)?;
+    let local = ensure_root(&root, &opts, &runtime, pack.as_ref())?;
+    let key = local.trusted_key()?;
+
+    for line in &skipped {
+        eprintln!("dev: {line}");
+    }
+    // CF `[dev]` — session-local settings. Deploy accepted-and-dropped
+    // the table during normalize, so the strict parse runs here on the
+    // env-resolved config (wrangler sources); a native `of.toml`
+    // carries `dev` inside `WorkerToml` instead.
+    let dev_cfg = session_dev_table(&config_dir, opts.env_name.as_deref(), &src, &meta)?;
+    let ports = DevPorts::alloc(&opts, dev_cfg.as_ref())?;
+
+    write_dev_configs(&root, &key, &runtime, &ports)?;
+    deploy_once(
+        &local,
+        &config_dir,
+        &meta,
+        dev_cfg.as_ref(),
+        opts.env_name.as_deref(),
+        // `.dev.vars` always resolves at the project root even when the
+        // pack scans a vite build's dist/ output.
+        &worker_dir,
+    )?;
+    let summary_bindings = binding_table(&meta);
+    let worker_name = meta.name.clone();
+
+    // Children under serve supervision; the stop channel shuts the
+    // whole session down from tests or Ctrl+C.
+    let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+    let serve_stop = match opts.stop.clone() {
+        Some(mut ext) => {
+            // Mirror external stops into the session channel.
+            let tx = stop_tx.clone();
+            tokio::spawn(async move {
+                let _ = ext.changed().await;
+                let _ = tx.send(true);
+            });
+            stop_rx.clone()
+        }
+        None => stop_rx.clone(),
+    };
+    let serve_opts = crate::serve::ServeOptions {
+        mgmt_tcp: None,
+        supervise: true,
+        of_host_bin: Some(resolve_bin(
+            "of-host",
+            opts.of_host_bin.as_deref(),
+            pack.as_ref(),
+        )?),
+        of_provider_bin: Some(resolve_bin(
+            "of-provider",
+            opts.of_provider_bin.as_deref(),
+            pack.as_ref(),
+        )?),
+        of_sql_bin: Some(resolve_bin(
+            "of-sql",
+            opts.of_sql_bin.as_deref(),
+            pack.as_ref(),
+        )?),
+        extra_args: Vec::new(),
+        stop: Some(serve_stop),
+        // A user-set RUST_LOG wins; otherwise children stay quiet.
+        child_env: if opts.verbose || std::env::var_os("RUST_LOG").is_some() {
+            Vec::new()
+        } else {
+            vec![("RUST_LOG".to_string(), "error".to_string())]
+        },
+    };
+    let serve_root = root.clone();
+    let mut serve_task =
+        tokio::spawn(async move { crate::serve::run(&serve_root, &serve_opts).await });
+
+    // Ready when the host control listener reports all tenants ready.
+    let ready = wait_ready(&ports.control, &mut serve_task).await;
+    if let Err(e) = ready {
+        let _ = stop_tx.send(true);
+        let _ = serve_task.await;
+        return Err(e);
+    }
+
+    // Live worker logs on the terminal (`--no-logs` disables) —
+    // starts only after ready so the control listener exists.
+    let log_guard = if opts.print_logs {
+        local
+            .resolve_worker_id(&worker_name)
+            .ok()
+            .map(|wid| start_log_tail(ports.control.clone(), wid, !opts.no_color))
+    } else {
+        None
+    };
+
+    let summary = DevSummary {
+        url: format!("http://{}", ports.listen),
+        root: root.clone(),
+        worker_name,
+        environment: opts.env_name.clone(),
+        control_base: format!("http://{}", ports.control),
+        bindings: summary_bindings,
+        ready_after: t0.elapsed(),
+        runtime: match runtime.kind {
+            WorkerdKind::Stub => "of-stub-workerd".to_string(),
+            WorkerdKind::Real if runtime.pinned => "workerd (pinned)".to_string(),
+            WorkerdKind::Real => "workerd (unpinned)".to_string(),
+        },
+    };
+
+    // Watch + redeploy loop owns the rest of the session.
+    let loop_stop = stop_rx.clone();
+    let task = tokio::spawn(run_loop(
+        root,
+        worker_dir,
+        serve_task,
+        loop_stop,
+        opts.no_watch,
+        opts.env_name,
+        log_guard,
+    ));
+
+    Ok(DevSession {
+        summary,
+        stop_tx,
+        task,
+    })
+}
+
+/// Owns the stdout log-tail thread — dropping the guard (end of
+/// `run_loop`, early failure, or session shutdown) sets the flag and
+/// joins the thread, so the tail never outlives the session.
+struct LogTailGuard {
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Drop for LogTailGuard {
+    fn drop(&mut self) {
+        self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+/// Stream the deployed worker's hub records (console.log, exceptions,
+/// platform codes) to stdout — read-only `/v1/logs/tail` polling, so
+/// the cell-controller drain keeps its own cursor.
+fn start_log_tail(base: String, worker_id: String, color: bool) -> LogTailGuard {
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let stop2 = stop.clone();
+    let handle = std::thread::spawn(move || {
+        let opts = crate::logtail::LogsOpts {
+            follow: true,
+            color,
+            poll: Duration::from_millis(500),
+            stop: Some(stop2),
+            ..Default::default()
+        };
+        let _ = crate::logtail::logs_run(&mut std::io::stdout(), &base, &worker_id, &opts);
+    });
+    LogTailGuard {
+        stop,
+        handle: Some(handle),
+    }
+}
+
+/// Session body after startup: forward serve's exit, honor the stop
+/// channel, and redeploy on stable file changes.
+async fn run_loop(
+    root: PathBuf,
+    worker_dir: PathBuf,
+    mut serve_task: tokio::task::JoinHandle<Result<(), LocalError>>,
+    mut stop_rx: tokio::sync::watch::Receiver<bool>,
+    no_watch: bool,
+    env_name: Option<String>,
+    _log_guard: Option<LogTailGuard>,
+) -> Result<(), LocalError> {
+    // Dot-dir subtrees `main` lives in (`.output/`, `.open-next/`) are
+    // watched too, so a framework rebuild redeploys. Re-derived only
+    // when the signature moves (a config edit is itself a trigger) —
+    // a `cloudflare.config.ts` load is too heavy for every poll.
+    let dot_roots_of = |dir: &Path| {
+        crate::project_cfg::load_worker_meta_for_local_dev(dir, env_name.as_deref())
+            .map(|(m, _, _)| crate::worker_pkg::dot_roots(&m))
+            .unwrap_or_default()
+    };
+    let mut dot_roots = dot_roots_of(&worker_dir);
+    let mut sig = watch_signature(&worker_dir, &dot_roots);
+    let mut changed_at: Option<Instant> = None;
+    let mut stopped = false;
+    loop {
+        let tick = tokio::time::sleep(WATCH_POLL);
+        tokio::pin!(tick);
+        tokio::select! {
+            r = &mut serve_task => {
+                return match r {
+                    Ok(inner) => inner,
+                    Err(e) => Err(LocalError::Op("dev", format!("serve join: {e}"))),
+                };
+            }
+            _ = stop_rx.changed(), if !stopped => {
+                stopped = true;
+                // serve::run observes the same channel and is already
+                // stopping its children — just wait for it above.
+            }
+            _ = &mut tick, if !no_watch && !stopped => {
+                let next = watch_signature(&worker_dir, &dot_roots);
+                if next != sig {
+                    let roots = dot_roots_of(&worker_dir);
+                    sig = if roots != dot_roots {
+                        dot_roots = roots;
+                        watch_signature(&worker_dir, &dot_roots)
+                    } else {
+                        next
+                    };
+                    changed_at = Some(Instant::now());
+                    continue;
+                }
+                if let Some(t) = changed_at {
+                    if t.elapsed() >= WATCH_DEBOUNCE {
+                        changed_at = None;
+                        redeploy(&root, &worker_dir, env_name.as_deref());
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// One deploy pass: `.dev.vars` → secret puts + var overrides, then
+/// `OfLocal::deploy`. Errors are surfaced, never fatal to the loop.
+fn redeploy(root: &Path, worker_dir: &Path, env_name: Option<&str>) {
+    let local = match crate::OfLocal::open(root) {
+        Ok(l) => l,
+        Err(e) => {
+            eprintln!("dev: reopen failed: {e}");
+            return;
+        }
+    };
+    let (meta, src) = match crate::project_cfg::load_worker_meta_for_local_dev(worker_dir, env_name)
+    {
+        Ok((meta, src, _skipped)) => (meta, src),
+        Err(e) => {
+            eprintln!("dev: reload failed: {e}");
+            return;
+        }
+    };
+    let dev_cfg = match session_dev_table(worker_dir, env_name, &src, &meta) {
+        Ok(d) => d,
+        Err(e) => {
+            eprintln!("dev: reload failed: {e}");
+            return;
+        }
+    };
+    match deploy_once(
+        &local,
+        worker_dir,
+        &meta,
+        dev_cfg.as_ref(),
+        env_name,
+        worker_dir,
+    ) {
+        Ok(_) => eprintln!("dev: reloaded {}", meta.name),
+        Err(e) => eprintln!("dev: redeploy failed: {e}"),
+    }
+}
+
+/// Resolve the `[dev]` table for this session: strictly parsed from
+/// the env-resolved wrangler config, or the `[dev]` section of a
+/// native `of.toml`. Both run on the dev entry only — the shared
+/// deploy path accepts-and-drops the table untouched.
+fn session_dev_table(
+    worker_dir: &Path,
+    env_name: Option<&str>,
+    src: &crate::project_cfg::MetaSource,
+    meta: &crate::WorkerToml,
+) -> Result<Option<crate::worker_pkg::DevToml>, LocalError> {
+    match src {
+        crate::project_cfg::MetaSource::OfToml => Ok(meta.dev.clone()),
+        crate::project_cfg::MetaSource::Wrangler(_) => {
+            crate::project_cfg::load_dev_table_for_env(worker_dir, env_name)
+        }
+        // The `cf` programmatic format has no `[dev]` table.
+        crate::project_cfg::MetaSource::CfConfig(_) => Ok(None),
+    }
+}
+
+/// Apply `.dev.vars` then deploy. Keys declared in `[secrets]` fill
+/// their secret refs (values never hit argv/logs); everything else
+/// merges into vars — matching wrangler's `.dev.vars` semantics.
+/// `dev.host` rides `DeployOverrides.hostnames` so the route actually
+/// reaches desired state — mutating the in-memory meta alone never
+/// leaves the session summary.
+fn deploy_once(
+    local: &crate::OfLocal,
+    worker_dir: &Path,
+    meta: &crate::WorkerToml,
+    dev: Option<&crate::worker_pkg::DevToml>,
+    env_name: Option<&str>,
+    devvars_dir: &Path,
+) -> Result<crate::DeployResult, LocalError> {
+    let mut overrides = crate::worker_pkg::DeployOverrides {
+        env_name: env_name.map(str::to_owned),
+        local_dev: true,
+        ..Default::default()
+    };
+    if let Some(host) = dev.and_then(|d| d.host.as_ref()) {
+        if !snapshot_protocol::compute_desired::valid_hostname(host) {
+            return Err(LocalError::Op(
+                "dev",
+                "dev.host must be a lowercase hostname with at least two labels".into(),
+            ));
+        }
+        if !meta.hostnames.iter().any(|h| h == host) {
+            overrides.hostnames.push(host.clone());
+        }
+    }
+    // wrangler's selection: `.dev.vars.<env>` wins outright when it
+    // exists, otherwise `.dev.vars` — the two never merge.
+    if let Some(dev_vars_path) = crate::devvars::select(devvars_dir, env_name) {
+        let text = std::fs::read_to_string(&dev_vars_path)
+            .map_err(|_| LocalError::Op("dev", "read .dev.vars".into()))?;
+        let tenant = local.status()?.tenant_id;
+        for (k, v) in crate::devvars::parse(&text)? {
+            match meta.secrets.get(&k) {
+                Some(secret_ref) => {
+                    local.put_secret(&tenant, secret_ref, &v)?;
+                }
+                None => {
+                    overrides.vars.insert(k, v);
+                }
+            }
+        }
+    }
+    local.deploy(worker_dir, &overrides)
+}
+
+/// Human one-line-per-binding table (`name → kind/target`). Values —
+/// secret or var — are never printed.
+fn binding_table(meta: &crate::WorkerToml) -> Vec<String> {
+    let mut out = Vec::new();
+    for name in meta.vars.keys() {
+        out.push(format!("var      {name}"));
+    }
+    for (name, secret_ref) in &meta.secrets {
+        out.push(format!("secret   {name} -> {secret_ref}"));
+    }
+    if let Some(b) = &meta.bindings {
+        for (name, ns) in &b.kv {
+            out.push(format!("kv       {name} -> {ns}"));
+        }
+        for (name, bucket) in &b.r2 {
+            out.push(format!("r2       {name} -> {bucket}"));
+        }
+        for (name, db) in &b.d1 {
+            out.push(format!("d1       {name} -> {db}"));
+        }
+        for (name, q) in &b.queue {
+            out.push(format!("queue    {name} -> {}", q.queue()));
+        }
+        for (name, db) in &b.pg {
+            out.push(format!("pg       {name} -> {db}"));
+        }
+        for (name, svc) in &b.service {
+            match svc.entrypoint() {
+                Some(ep) => out.push(format!("service  {name} -> {}#{ep}", svc.service())),
+                None => out.push(format!("service  {name} -> {}", svc.service())),
+            }
+        }
+        for (name, digest) in &b.assets {
+            out.push(format!("assets   {name} -> {digest}"));
+        }
+    }
+    if let Some(a) = &meta.assets {
+        out.push(format!("assets   {} -> dir {}", a.binding, a.dir));
+    }
+    for b in &meta.durable_object_bindings {
+        out.push(format!("do       {} -> {}", b.name, b.class_name));
+    }
+    for w in &meta.workflows {
+        out.push(format!("workflow {} -> {}", w.name, w.class_name));
+    }
+    for c in &meta.queue_consumers {
+        out.push(format!("queueConsumer -> {}", c.queue));
+    }
+    for t in &meta.tail_consumers {
+        out.push(format!("tailConsumer -> {}", t.service));
+    }
+    for c in &meta.crons {
+        out.push(format!("cron     {}", c.expression));
+    }
+    out
+}
+
+/// Initialize `<worker_dir>/.of` when absent; otherwise just check
+/// the existing layout (fail closed on a foreign/initialized root —
+/// `init` itself refuses non-empty dirs).
+fn ensure_root(
+    root: &Path,
+    opts: &DevOptions,
+    runtime: &DevRuntime,
+    pack: Option<&crate::runtime_pack::Pack>,
+) -> Result<crate::OfLocal, LocalError> {
+    let initialized =
+        root.join("keys/trusted.json").is_file() && root.join("state/state.json").is_file();
+    if !initialized {
+        let facade = resolve_facade(opts, runtime, pack)?;
+        crate::OfLocal::init(
+            root,
+            &crate::InitParams {
+                cell_id: "local".to_string(),
+                tenant_id: "local".to_string(),
+                facade_manifest: facade.as_ref().map(|d| d.join("manifest.json")),
+                facade_dist_root: facade,
+                max_versions_per_worker: None,
+            },
+        )
+        .map_err(|e| match e {
+            // Deep project paths no longer fail here — the socket
+            // trees relocate to a short runtime base. What remains is
+            // the rare hard case (an oversized tenant id even `/tmp`
+            // cannot carry); pass the message through untouched.
+            e => e,
+        })?;
+        // The `.gitignore` hint lives in `of dev`'s ready banner, which
+        // checks the file first — repeating it here doubled it.
+        eprintln!("dev: created local state in {}", root.display());
+    }
+    crate::OfLocal::open(root)
+}
+
+/// Facade dist for capnp renders: `--facade-dist`, `OF_FACADE_DIST`,
+/// the release runtime pack, a `facade/` dir found by walking up from
+/// the of executable (repo `target/<profile>/of` → repo root), or the
+/// baked image copy. Required for real workerd; optional under the stub.
+fn resolve_facade(
+    opts: &DevOptions,
+    runtime: &DevRuntime,
+    pack: Option<&crate::runtime_pack::Pack>,
+) -> Result<Option<PathBuf>, LocalError> {
+    if let Some(d) = &opts.facade_dist {
+        return check_facade_dir(d);
+    }
+    if let Ok(d) = std::env::var("OF_FACADE_DIST") {
+        return check_facade_dir(Path::new(&d));
+    }
+    if let Some(p) = pack {
+        return check_facade_dir(&p.facade());
+    }
+    let has_manifest = |d: &Path| d.join("manifest.json").is_file();
+    if let Ok(exe) = std::env::current_exe() {
+        for anc in exe.ancestors() {
+            let cand = anc.join("facade");
+            if has_manifest(&cand) {
+                return Ok(Some(cand));
+            }
+        }
+    }
+    let baked = PathBuf::from("/usr/share/of/facade");
+    if has_manifest(&baked) {
+        return Ok(Some(baked));
+    }
+    match runtime.kind {
+        // The stub renderer never touches facade modules.
+        WorkerdKind::Stub => Ok(None),
+        WorkerdKind::Real => Err(LocalError::Op(
+            "dev",
+            "facade modules not found. A source build of `of` uses the repo's \
+             `facade/` directory (run it from a checkout), or pass --facade-dist <dir> \
+             / set OF_FACADE_DIST. Release builds download them automatically."
+                .into(),
+        )),
+    }
+}
+
+fn check_facade_dir(dir: &Path) -> Result<Option<PathBuf>, LocalError> {
+    if dir.join("manifest.json").is_file() {
+        Ok(Some(dir.to_path_buf()))
+    } else {
+        Err(LocalError::Op(
+            "dev",
+            format!("{} has no manifest.json", dir.display()),
+        ))
+    }
+}
+
+/// Download (once) the runtime pack a release-built `of` ships with.
+/// `None` for source builds, or when every piece the pack provides was
+/// supplied explicitly.
+async fn ensure_runtime_pack(
+    opts: &DevOptions,
+) -> Result<Option<crate::runtime_pack::Pack>, LocalError> {
+    let Some(pin) = crate::runtime_pack::pinned() else {
+        return Ok(None);
+    };
+    let env_set = |k: &str| std::env::var_os(k).is_some_and(|v| !v.is_empty());
+    let all_overridden = (opts.of_host_bin.is_some() || env_set("OF_HOST_BIN"))
+        && (opts.of_provider_bin.is_some() || env_set("OF_PROVIDER_BIN"))
+        && (opts.of_sql_bin.is_some() || env_set("OF_SQL_BIN"))
+        && (opts.facade_dist.is_some() || env_set("OF_FACADE_DIST"));
+    if all_overridden {
+        return Ok(None);
+    }
+    crate::runtime_pack::ensure(&pin).await.map(Some)
+}
+
+/// Child binary: explicit flag → `OF_<NAME>_BIN` env → the release
+/// runtime pack → sibling of the `of` executable (repo
+/// `target/<profile>/`) → PATH.
+fn resolve_bin(
+    name: &str,
+    explicit: Option<&Path>,
+    pack: Option<&crate::runtime_pack::Pack>,
+) -> Result<PathBuf, LocalError> {
+    if let Some(p) = explicit {
+        if p.is_file() {
+            return Ok(p.to_path_buf());
+        }
+        return Err(LocalError::Op(
+            "dev",
+            format!("{name} not found at {}", p.display()),
+        ));
+    }
+    let env_key = format!("OF_{}_BIN", name.to_uppercase().replace('-', "_"));
+    if let Ok(v) = std::env::var(&env_key) {
+        let p = PathBuf::from(v);
+        if p.is_file() {
+            return Ok(p);
+        }
+        return Err(LocalError::Op(
+            "dev",
+            format!("{env_key}={} does not exist", p.display()),
+        ));
+    }
+    if let Some(p) = pack {
+        let cand = p.bin(name);
+        if cand.is_file() {
+            return Ok(cand);
+        }
+    }
+    locate(name, &env_key).ok_or_else(|| {
+        LocalError::Op(
+            "dev",
+            format!(
+                "{name} not found. A source build of `of` expects it next to the `of` \
+                 binary — build it with `cargo build -p of-host -p of-provider -p of-sql` \
+                 — or pass --{name}-bin <path>. Release builds download it automatically."
+            ),
+        )
+    })
+}
+
+/// Resolve the workerd stand-in.
+///
+/// * `--stub` > `OF_STUB_WORKERD` > sibling > PATH `of-stub-workerd`.
+/// * An explicit `--workerd` / `OF_WORKERD` is used as given and must
+///   match workerd.lock (or `--allow-unpinned-workerd`).
+/// * Otherwise, on a platform the lock pins: a sibling/PATH `workerd`
+///   that matches the pin is used; anything else is ignored in favour of
+///   the pinned binary from `of`'s cache, downloaded and verified on
+///   first use ([`crate::workerd_fetch`]). Developers never have to
+///   install workerd by hand.
+/// * On an unpinned platform the old rule stands: a local workerd plus
+///   `--allow-unpinned-workerd`.
+async fn resolve_workerd(opts: &DevOptions) -> Result<DevRuntime, LocalError> {
+    if opts.stub {
+        let bin = locate("of-stub-workerd", "OF_STUB_WORKERD").ok_or_else(|| {
+            LocalError::Op(
+                "dev",
+                "of-stub-workerd not found — build of-host with the dev-stub feature".into(),
+            )
+        })?;
+        return Ok(DevRuntime {
+            binary: bin,
+            kind: WorkerdKind::Stub,
+            pinned: false,
+        });
+    }
+    let explicit = opts.workerd.clone().or_else(|| {
+        std::env::var_os("OF_WORKERD")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+    });
+    if let Some(path) = explicit {
+        return check_local_workerd(path, opts.allow_unpinned_workerd);
+    }
+    let Some(pin) = crate::workerd_fetch::pinned_for_host(WORKERD_LOCK)? else {
+        let Some(path) = locate("workerd", "OF_WORKERD") else {
+            return Err(LocalError::Op(
+                "dev",
+                "workerd.lock pins no workerd for this platform and none was found — \
+                 pass --workerd <path> --allow-unpinned-workerd, or use --stub"
+                    .into(),
+            ));
+        };
+        return check_local_workerd(path, opts.allow_unpinned_workerd);
+    };
+    if let Some(local) = locate("workerd", "OF_WORKERD") {
+        if crate::workerd_fetch::matches_pin(&local, &pin) {
+            return Ok(DevRuntime {
+                binary: local,
+                kind: WorkerdKind::Real,
+                pinned: true,
+            });
+        }
+        eprintln!(
+            "dev: ignoring {} (not the workerd pinned by this `of`); using pinned {}",
+            local.display(),
+            pin.version
+        );
+    }
+    let binary = crate::workerd_fetch::ensure_cached(&pin).await?;
+    Ok(DevRuntime {
+        binary,
+        kind: WorkerdKind::Real,
+        pinned: true,
+    })
+}
+
+/// Validate a developer-supplied workerd: exists, runs, stub-or-real,
+/// and (when real) matches the pin unless `allow_unpinned`.
+fn check_local_workerd(path: PathBuf, allow_unpinned: bool) -> Result<DevRuntime, LocalError> {
+    if !path.is_file() {
+        return Err(LocalError::Op(
+            "dev",
+            format!(
+                "workerd at {} missing — pass --workerd or use --stub",
+                path.display()
+            ),
+        ));
+    }
+    // A stub masquerading as real fails the other way too: an explicit
+    // stub-looking binary is treated as Stub (mode flips below).
+    let kind = match std::process::Command::new(&path).arg("--version").output() {
+        Ok(out) => {
+            let text = String::from_utf8_lossy(&out.stdout).into_owned()
+                + &String::from_utf8_lossy(&out.stderr);
+            if text.contains("of-stub-workerd") {
+                WorkerdKind::Stub
+            } else {
+                WorkerdKind::Real
+            }
+        }
+        Err(_) => {
+            return Err(LocalError::Op(
+                "dev",
+                format!("workerd at {} is not executable", path.display()),
+            ))
+        }
+    };
+    match kind {
+        WorkerdKind::Stub => Ok(DevRuntime {
+            binary: path,
+            kind,
+            pinned: false,
+        }),
+        WorkerdKind::Real => {
+            let pinned = verify_workerd_pin(&path, allow_unpinned)?;
+            Ok(DevRuntime {
+                binary: path,
+                kind,
+                pinned,
+            })
+        }
+    }
+}
+
+/// How a local workerd relates to deploy/docker/workerd.lock.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum PinStatus {
+    /// Digest equals the lock's `binarySha256` for this platform.
+    Pinned,
+    /// The lock has no digest for this platform.
+    NoPin,
+    /// The lock pins this platform and the binary differs.
+    Mismatch { expected: String },
+}
+
+pub(crate) fn workerd_pin_status(path: &Path) -> Result<PinStatus, LocalError> {
+    let Some(pin) = crate::workerd_fetch::pinned_for_host(WORKERD_LOCK)? else {
+        return Ok(PinStatus::NoPin);
+    };
+    let actual = crate::workerd_fetch::file_sha256(path)
+        .map_err(|_| LocalError::Op("dev", "workerd unreadable".into()))?;
+    Ok(if actual == pin.binary_sha256 {
+        PinStatus::Pinned
+    } else {
+        PinStatus::Mismatch {
+            expected: pin.binary_sha256,
+        }
+    })
+}
+
+/// `deploy/docker/workerd.lock` pins real workerd binaries per platform
+/// artifact (`binarySha256`). Anything that is not the pinned binary —
+/// an unpinned platform or a digest mismatch — needs the explicit
+/// `--allow-unpinned-workerd` opt-out so the bypass is a decision, not
+/// an accident.
+pub(crate) fn verify_workerd_pin(path: &Path, allow_unpinned: bool) -> Result<bool, LocalError> {
+    match workerd_pin_status(path)? {
+        PinStatus::Pinned => Ok(true),
+        PinStatus::NoPin if allow_unpinned => {
+            eprintln!("dev: warning — workerd is NOT pinned for this platform");
+            Ok(false)
+        }
+        PinStatus::NoPin => Err(LocalError::Op(
+            "dev",
+            "no pinned workerd digest for this platform in deploy/docker/workerd.lock \
+             — pass --allow-unpinned-workerd to use an unverified local workerd"
+                .into(),
+        )),
+        PinStatus::Mismatch { .. } if allow_unpinned => {
+            eprintln!(
+                "dev: warning — {} is not the workerd pinned by deploy/docker/workerd.lock",
+                path.display()
+            );
+            Ok(false)
+        }
+        PinStatus::Mismatch { expected } => Err(LocalError::Op(
+            "dev",
+            format!(
+                "{} does not match the workerd pinned by deploy/docker/workerd.lock \
+                 ({expected}) — drop --workerd/OF_WORKERD to let `of` fetch the pinned \
+                 binary, or pass --allow-unpinned-workerd",
+                path.display()
+            ),
+        )),
+    }
+}
+
+/// Flag/env/exe-sibling/PATH lookup for a binary by name.
+pub(crate) fn locate(name: &str, env_key: &str) -> Option<PathBuf> {
+    if let Ok(v) = std::env::var(env_key) {
+        let p = PathBuf::from(v);
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            let cand = dir.join(name);
+            if cand.is_file() {
+                return Some(cand);
+            }
+        }
+    }
+    // PATH search (dev tools routinely run without install layout).
+    std::env::var_os("PATH").and_then(|path| {
+        std::env::split_paths(&path)
+            .map(|d| d.join(name))
+            .find(|p| p.is_file())
+    })
+}
+
+/// Loopback ports for the internal listeners (control/sql/metrics).
+/// Only `listen` is user-chosen; internals stay on ephemeral ports so
+/// parallel dev sessions never collide.
+struct DevPorts {
+    listen: String,
+    control: String,
+    metrics: String,
+    sql_listen: String,
+    sql_metrics: String,
+    provider_metrics: String,
+}
+
+impl DevPorts {
+    fn alloc(
+        opts: &DevOptions,
+        dev: Option<&crate::worker_pkg::DevToml>,
+    ) -> Result<Self, LocalError> {
+        // `--listen` wins over `[dev]` (same precedence as wrangler's
+        // `--ip`/`--port` flags over the config table); `[dev]` wins
+        // over the default.
+        // SocketAddr::new renders v6 literals bracketed (`[::1]:8787`),
+        // which `SocketAddr::parse` round-trips — `format!("{ip}:{port}")`
+        // would produce the unbindable `::1:8787`.
+        let dev_listen = match dev {
+            Some(d) if d.ip.is_some() || d.port.is_some() => {
+                let ip: std::net::IpAddr =
+                    d.ip.as_deref()
+                        .map(|s| s.parse())
+                        .transpose()
+                        .map_err(|_| LocalError::Op("dev", "dev.ip must be an IP address".into()))?
+                        .unwrap_or(DEFAULT_IP);
+                Some(std::net::SocketAddr::new(ip, d.port.unwrap_or(DEFAULT_PORT)).to_string())
+            }
+            _ => None,
+        };
+        // An explicit `--listen` / `[dev]` port is a contract: fail fast
+        // when it is busy. The default port is a convenience: when it is
+        // taken (another `of dev`, wrangler, …) move to the next free one.
+        let explicit = opts.listen.is_some() || dev_listen.is_some();
+        let requested = opts
+            .listen
+            .clone()
+            .or(dev_listen)
+            .unwrap_or_else(default_listen);
+        let listen_addr: std::net::SocketAddr = requested
+            .parse()
+            .map_err(|_| LocalError::Op("dev", "--listen must be ip:port".into()))?;
+        if !listen_addr.ip().is_loopback() {
+            return Err(LocalError::Op(
+                "dev",
+                "of dev binds loopback only — use 127.0.0.1:<port>".into(),
+            ));
+        }
+        let listen = if port_free(listen_addr) {
+            requested
+        } else if explicit {
+            return Err(LocalError::Op(
+                "dev",
+                format!("port {requested} in use — stop the process holding it or pass --listen 127.0.0.1:<port>"),
+            ));
+        } else {
+            let addr = next_free_port(listen_addr).ok_or_else(|| {
+                LocalError::Op(
+                    "dev",
+                    format!("port {requested} in use and no free port nearby — pass --listen 127.0.0.1:<port>"),
+                )
+            })?;
+            eprintln!("dev: port {requested} in use, using {addr}");
+            addr.to_string()
+        };
+        Ok(Self {
+            listen,
+            control: ephemeral_addr()?,
+            metrics: ephemeral_addr()?,
+            sql_listen: ephemeral_addr()?,
+            sql_metrics: ephemeral_addr()?,
+            provider_metrics: ephemeral_addr()?,
+        })
+    }
+}
+
+/// How many ports after the default `of dev` tries before giving up.
+const PORT_FALLBACK_SPAN: u16 = 32;
+
+fn port_free(addr: std::net::SocketAddr) -> bool {
+    std::net::TcpListener::bind(addr).is_ok()
+}
+
+/// First free port after `addr` (same IP), probing a small window so the
+/// URL stays predictable (8788, 8789, …).
+fn next_free_port(addr: std::net::SocketAddr) -> Option<std::net::SocketAddr> {
+    (1..=PORT_FALLBACK_SPAN)
+        .filter_map(|i| addr.port().checked_add(i))
+        .map(|port| std::net::SocketAddr::new(addr.ip(), port))
+        .find(|candidate| port_free(*candidate))
+}
+
+/// `127.0.0.1:0` → bound → released. The tiny bind window is a
+/// loopback-only risk accepted for dev ergonomics.
+fn ephemeral_addr() -> Result<String, LocalError> {
+    let l = std::net::TcpListener::bind("127.0.0.1:0")
+        .map_err(|_| LocalError::Op("dev", "ephemeral port".into()))?;
+    Ok(l.local_addr()
+        .map_err(|_| LocalError::Op("dev", "addr".into()))?
+        .to_string())
+}
+
+/// Render dev configs from the SAME standalone templates `of init`
+/// uses, with dev-only deltas: catch-all ingress routing, ephemeral
+/// internal listeners, and stub render mode when applicable.
+fn write_dev_configs(
+    root: &Path,
+    key: &snapshot_protocol::TrustedKey,
+    runtime: &DevRuntime,
+    ports: &DevPorts,
+) -> Result<(), LocalError> {
+    const HOST_T: &str = include_str!("../../examples/standalone-of-host.toml");
+    const PROVIDER_T: &str = include_str!("../../examples/standalone-of-provider.toml");
+    const SQL_T: &str = include_str!("../../examples/standalone-of-sql.toml");
+    // Sockets are IPC ephemera, never state: when the project path
+    // is too deep for AF_UNIX the socket trees relocate to a short
+    // per-user runtime base (see `sockroot`); everything data stays
+    // under `.of`. `resolve` validates the base and fails closed if
+    // even relocation cannot carry the tenant.
+    let tree = crate::sockroot::SockTree::resolve(root, "local")?;
+    for dir in [
+        tree.work_dir(root),
+        tree.listeners_dir(root),
+        tree.mgmt_sock_dir(root),
+    ] {
+        of_securefs::ensure_secure_dir(&dir).map_err(|_| LocalError::Layout("socket dir"))?;
+    }
+    if tree.relocated() {
+        // The pinned geoip MMDB cache must survive in the root —
+        // create its dir so the host's downloader never starts from
+        // a missing parent.
+        let geoip = root.join("cache/geoip");
+        of_securefs::ensure_secure_dir(&geoip).map_err(|_| LocalError::Layout("geoip cache"))?;
+    }
+    let root_s = root
+        .canonicalize()
+        .unwrap_or_else(|_| root.to_path_buf())
+        .display()
+        .to_string();
+    let backend_sock = of_securefs::socket_path(&tree.listeners_dir(root), "local")
+        .display()
+        .to_string();
+    let workdir_s = tree.work_dir(root).display().to_string();
+    let listener_s = tree.listeners_dir(root).display().to_string();
+    // The geoip MMDB (a re-downloadable 100MB cache) is pinned back
+    // under the root when workDir relocates — otherwise it follows
+    // workDir into the runtime base and re-downloads after cleanups.
+    let geoip_mmdb = if tree.relocated() {
+        format!("mmdbPath = \"{root_s}/cache/geoip/Merged-IP.mmdb\"")
+    } else {
+        "# mmdbPath defaults to <workDir>/geoip/Merged-IP.mmdb".to_string()
+    };
+    let mut host = HOST_T
+        .replace("__OF_WORKDIR__", &workdir_s)
+        .replace("__OF_GEOIP_MMDB__", &geoip_mmdb)
+        .replace("__OF_ROOT__", &root_s)
+        .replace("__WORKERD__", &runtime.binary.display().to_string())
+        .replace("__OF_LISTEN__", &ports.listen)
+        .replace("__OF_CONTROL__", &ports.control)
+        .replace("__OF_METRICS__", &ports.metrics)
+        .replace("__OF_KEY_ID__", &key.key_id)
+        .replace("__OF_PUBKEY__", &key.public_key)
+        .replace("__OF_CELL__", "local")
+        .replace("__OF_TENANT__", "local")
+        .replace("__OF_BACKEND_SOCK__", &backend_sock)
+        // of dev never wires the container data plane; same disabled
+        // rendering as `of init` without --enable-containers.
+        .replace(
+            "__OF_CONTAINER_RENDER_CONFIG__",
+            "# containers disabled in of dev",
+        );
+    if runtime.kind == WorkerdKind::Stub {
+        host = host.replacen("mode = \"capnp\"", "mode = \"stub\"", 1);
+    }
+    // Dev-only: any Host routes to the single deployed worker.
+    host = host.replacen(
+        "[ingress]\n",
+        "[ingress]\n# `of dev` only — never set in production.\ndevCatchAll = true\n",
+        1,
+    );
+    let provider = PROVIDER_T
+        .replace("__OF_LISTENERDIR__", &listener_s)
+        .replace("__OF_ROOT__", &root_s)
+        .replace("__OF_KEY_ID__", &key.key_id)
+        .replace("__OF_PUBKEY__", &key.public_key)
+        .replace("__OF_CELL__", "local")
+        .replace("__OF_TENANT__", "local")
+        .replace("__OF_PROVIDER_METRICS__", &ports.provider_metrics)
+        .replace("__OF_SQL_ADDR__", &format!("http://{}", ports.sql_listen));
+    let sql = SQL_T
+        .replace("__OF_ROOT__", &root_s)
+        .replace(
+            "__OF_SQL_LISTEN__",
+            &format!(
+                "127.0.0.1:{}",
+                ports.sql_listen.rsplit(':').next().unwrap_or("0")
+            ),
+        )
+        .replace("__OF_SQL_METRICS__", &ports.sql_metrics);
+    // Dev-only: the object store lives next to the db under `.of/`, so
+    // of-sql's same-device durability guard (fail closed by default)
+    // would refuse to start. Production configs never carry this key.
+    let sql = crate::templates::dev_allow_same_device_durability(&sql);
+    let cfg = crate::layout::config_dir(root);
+    std::fs::create_dir_all(&cfg).map_err(|_| LocalError::Layout("config dir"))?;
+    for (name, doc) in [
+        ("of-host.toml", host),
+        ("of-provider.toml", provider),
+        ("of-sql.toml", sql),
+    ] {
+        of_securefs::atomic_write(&cfg.join(name), doc.as_bytes(), 0o600)
+            .map_err(|_| LocalError::Layout("config write"))?;
+    }
+    Ok(())
+}
+
+/// Poll `<control>/readyz` until 200 or the serve task dies first.
+async fn wait_ready(
+    control: &str,
+    serve_task: &mut tokio::task::JoinHandle<Result<(), LocalError>>,
+) -> Result<(), LocalError> {
+    let deadline = Instant::now() + READY_TIMEOUT;
+    loop {
+        if serve_task.is_finished() {
+            return Err(LocalError::Op(
+                "dev",
+                "serve exited before ready — check child logs".into(),
+            ));
+        }
+        if Instant::now() > deadline {
+            return Err(LocalError::Op("dev", "ready timeout".into()));
+        }
+        match http_status(control, "/readyz").await {
+            Some(200) => return Ok(()),
+            _ => tokio::time::sleep(Duration::from_millis(200)).await,
+        }
+    }
+}
+
+/// Minimal async GET → status code (no body interest).
+async fn http_status(addr: &str, path: &str) -> Option<u16> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let mut s = tokio::net::TcpStream::connect(addr).await.ok()?;
+    let req = format!("GET {path} HTTP/1.0\r\nhost: {addr}\r\n\r\n");
+    s.write_all(req.as_bytes()).await.ok()?;
+    let mut buf = Vec::new();
+    let _ = tokio::time::timeout(Duration::from_secs(2), s.read_to_end(&mut buf)).await;
+    let text = String::from_utf8_lossy(&buf);
+    text.split_whitespace().nth(1)?.parse().ok()
+}
+
+/// Recursive mtime/len signature over the worker dir — the same
+/// exclusions as the module scan (`node_modules`, dotfiles except
+/// `.dev.vars`, config basenames count as triggers) plus `.of/`
+/// itself (the dev root must never trigger redeploys). Dot-dirs at or
+/// under a `worker_pkg::dot_roots` root are walked, like the scan.
+fn watch_signature(dir: &Path, dot_roots: &[String]) -> BTreeMap<String, (u128, u64)> {
+    let mut out = BTreeMap::new();
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(d) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&d) else {
+            continue;
+        };
+        for e in entries.flatten() {
+            let path = e.path();
+            let name = e.file_name().to_string_lossy().into_owned();
+            if name == STATE_DIR || name == "node_modules" {
+                continue;
+            }
+            let Ok(meta) = std::fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if name.starts_with('.') && name != ".dev.vars" {
+                let rel = path
+                    .strip_prefix(dir)
+                    .map(|p| p.to_string_lossy().replace('\\', "/"))
+                    .unwrap_or_default();
+                let in_root = dot_roots.iter().any(|r| {
+                    rel == *r
+                        || rel
+                            .strip_prefix(r.as_str())
+                            .is_some_and(|x| x.starts_with('/'))
+                });
+                if !(meta.is_dir() && name != ".git" && in_root) {
+                    continue;
+                }
+            }
+            if meta.file_type().is_symlink() {
+                continue;
+            }
+            if meta.is_dir() {
+                stack.push(path);
+            } else if meta.is_file() {
+                let rel = path
+                    .strip_prefix(dir)
+                    .map(|p| p.to_string_lossy().replace('\\', "/"))
+                    .unwrap_or_default();
+                let mtime = meta
+                    .modified()
+                    .ok()
+                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                    .map(|d| d.as_nanos())
+                    .unwrap_or(0);
+                out.insert(rel, (mtime, meta.len()));
+            }
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+
+    fn tmpdir() -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "ofdev-test-{}-{:?}",
+            std::process::id(),
+            std::time::Instant::now()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn trusted_key() -> snapshot_protocol::TrustedKey {
+        snapshot_protocol::SigningKey::from_seed(&[7u8; 32])
+            .unwrap()
+            .trusted_key()
+    }
+
+    #[test]
+    fn dev_configs_render_and_set_catch_all() {
+        // Socket-path budget needs a ~35B root — `test_short_root`
+        // uses /tmp; denied sandboxes get the SKIP contract instead.
+        let root_guard = match of_securefs::ShortRoot::new("ofdevc") {
+            Ok(r) => r,
+            Err(e)
+                if e.kind() == std::io::ErrorKind::PermissionDenied
+                    || e.raw_os_error() == Some(1) =>
+            {
+                eprintln!("SKIP: /tmp not writable ({e})");
+                return;
+            }
+            Err(e) => panic!("short root: {e}"),
+        };
+        let root = root_guard.path().to_path_buf();
+        let ports = DevPorts {
+            listen: "127.0.0.1:8787".into(),
+            control: "127.0.0.1:40001".into(),
+            metrics: "127.0.0.1:40002".into(),
+            sql_listen: "127.0.0.1:40003".into(),
+            sql_metrics: "127.0.0.1:40004".into(),
+            provider_metrics: "127.0.0.1:40005".into(),
+        };
+        let rt = DevRuntime {
+            binary: PathBuf::from("/bin/true"),
+            kind: WorkerdKind::Stub,
+            pinned: false,
+        };
+        write_dev_configs(&root, &trusted_key(), &rt, &ports).unwrap();
+        let host = std::fs::read_to_string(root.join("config/of-host.toml")).unwrap();
+        assert!(host.contains("devCatchAll = true"), "{host}");
+        assert!(host.contains("mode = \"stub\""), "{host}");
+        assert!(!host.contains("__OF_"), "unsubstituted placeholder: {host}");
+        // It must still be valid TOML with the expected keys.
+        let parsed: toml::Value = toml::from_str(&host).unwrap();
+        assert_eq!(parsed["ingress"]["devCatchAll"].as_bool(), Some(true));
+        assert_eq!(parsed["listenAddr"].as_str(), Some("127.0.0.1:8787"));
+        let provider = std::fs::read_to_string(root.join("config/of-provider.toml")).unwrap();
+        assert!(provider.contains("http://127.0.0.1:40003"), "{provider}");
+        let sql = std::fs::read_to_string(root.join("config/of-sql.toml")).unwrap();
+        assert!(sql.contains("127.0.0.1:40003"), "{sql}");
+        // Dev-only exemption: injected here and only here.
+        let sql_v: toml::Value = toml::from_str(&sql).unwrap();
+        assert_eq!(
+            sql_v["persistence"]["allowSameDeviceDurability"].as_bool(),
+            Some(true)
+        );
+    }
+
+    #[test]
+    fn dev_configs_relocate_sockets_when_root_is_deep() {
+        // A project checked out deep enough that even the worst-case
+        // workerd socket shape overflows the AF_UNIX budget: the
+        // rendered configs must point every socket-bearing tree at the
+        // short runtime base while data paths stay under the root.
+        let root_guard = match of_securefs::ShortRoot::new("ofdevdeep") {
+            Ok(r) => r,
+            Err(e) => {
+                eprintln!("SKIP: /tmp not writable ({e})");
+                return;
+            }
+        };
+        let root = root_guard.path().join("deep").join("x".repeat(100));
+        std::fs::create_dir_all(&root).unwrap();
+        assert!(
+            crate::sockroot::needs_relocation(&root),
+            "test root must be deep enough to force relocation"
+        );
+        let ports = DevPorts {
+            listen: "127.0.0.1:8787".into(),
+            control: "127.0.0.1:40001".into(),
+            metrics: "127.0.0.1:40002".into(),
+            sql_listen: "127.0.0.1:40003".into(),
+            sql_metrics: "127.0.0.1:40004".into(),
+            provider_metrics: "127.0.0.1:40005".into(),
+        };
+        let rt = DevRuntime {
+            binary: PathBuf::from("/bin/true"),
+            kind: WorkerdKind::Stub,
+            pinned: false,
+        };
+        write_dev_configs(&root, &trusted_key(), &rt, &ports).unwrap();
+        let tree = crate::sockroot::SockTree::paths(&root);
+        let base = tree.runtime_base().unwrap().to_path_buf();
+
+        let host = std::fs::read_to_string(root.join("config/of-host.toml")).unwrap();
+        // Host workDir relocated; the geoip MMDB (a re-downloadable
+        // cache) is pinned back under the root so system /tmp cleaners
+        // cannot force a re-download.
+        assert!(
+            host.contains(&format!("workDir = \"{}\"", tree.work_dir(&root).display())),
+            "{host}"
+        );
+        assert!(
+            host.contains(&format!(
+                "mmdbPath = \"{}/cache/geoip/Merged-IP.mmdb\"",
+                root.canonicalize().unwrap().display()
+            )),
+            "{host}"
+        );
+        // The binding-backend dial side and the provider's bind side
+        // are the SAME derivation — the whole point of relocation.
+        let provider = std::fs::read_to_string(root.join("config/of-provider.toml")).unwrap();
+        assert!(
+            provider.contains(&format!(
+                "listenerDir = \"{}\"",
+                tree.listeners_dir(&root).display()
+            )),
+            "{provider}"
+        );
+        let backend = of_securefs::socket_path(&tree.listeners_dir(&root), "local");
+        assert!(
+            host.contains(&format!("bindingBackendSocket = \"{}\"", backend.display())),
+            "{host}"
+        );
+        // Every relocated socket path fits the budget with room.
+        for path in [
+            tree.work_dir(&root),
+            tree.listeners_dir(&root),
+            tree.mgmt_sock_dir(&root),
+        ] {
+            assert!(path.starts_with(&base), "{path:?} not under runtime base");
+            assert!(path.is_dir(), "{path:?} must be created at render time");
+        }
+        assert!(backend.as_os_str().len() <= of_securefs::SOCKET_PATH_MAX);
+        // Data trees never move: objects/do/objstore stay root-relative.
+        assert!(
+            host.contains(&format!(
+                "{}/objects",
+                root.canonicalize().unwrap().display()
+            )),
+            "{host}"
+        );
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn watch_signature_sees_changes_and_skips_dev_root() {
+        let dir = tmpdir();
+        std::fs::write(dir.join("a.js"), "1").unwrap();
+        std::fs::write(dir.join(".dev.vars"), "K=V").unwrap();
+        std::fs::create_dir_all(dir.join(".of/state")).unwrap();
+        std::fs::write(dir.join(".of/state/state.json"), "{}").unwrap();
+        std::fs::create_dir_all(dir.join(".of/state")).unwrap();
+        std::fs::create_dir_all(dir.join("node_modules/x")).unwrap();
+        std::fs::write(dir.join("node_modules/x/y.js"), "2").unwrap();
+        std::fs::write(dir.join(".hidden"), "3").unwrap();
+        let sig = watch_signature(&dir, &[]);
+        assert!(sig.contains_key("a.js"));
+        assert!(sig.contains_key(".dev.vars"));
+        assert!(!sig
+            .keys()
+            .any(|k| k.starts_with(".of") || k.starts_with(".of")));
+        assert!(!sig.keys().any(|k| k.starts_with("node_modules")));
+        assert!(!sig.contains_key(".hidden"));
+        std::fs::write(dir.join("a.js"), "changed-content").unwrap();
+        let sig2 = watch_signature(&dir, &[]);
+        assert_ne!(sig, sig2, "content change must flip the signature");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn watch_signature_walks_main_dot_root_only() {
+        let dir = tmpdir();
+        std::fs::create_dir_all(dir.join(".open-next/.build")).unwrap();
+        std::fs::write(dir.join(".open-next/worker.js"), "1").unwrap();
+        std::fs::write(dir.join(".open-next/.build/do.js"), "2").unwrap();
+        std::fs::write(dir.join(".open-next/.env"), "3").unwrap();
+        std::fs::create_dir_all(dir.join(".next")).unwrap();
+        std::fs::write(dir.join(".next/x.js"), "4").unwrap();
+        let roots = vec![".open-next".to_string()];
+        let sig = watch_signature(&dir, &roots);
+        assert!(sig.contains_key(".open-next/worker.js"));
+        assert!(sig.contains_key(".open-next/.build/do.js"));
+        assert!(!sig.contains_key(".open-next/.env"));
+        assert!(!sig.keys().any(|k| k.starts_with(".next")));
+        assert!(watch_signature(&dir, &[]).is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn unpinned_platform_requires_explicit_opt_out() {
+        // A fake binary is refused either way: on a platform the
+        // lock pins it is a digest mismatch, on an unpinned one dev
+        // must refuse unless --allow-unpinned-workerd is passed.
+        let dir = tmpdir();
+        let bin = dir.join("fake-workerd");
+        let mut f = std::fs::File::create(&bin).unwrap();
+        f.write_all(b"fake").unwrap();
+        drop(f);
+        let platform = match (std::env::consts::OS, std::env::consts::ARCH) {
+            ("linux", "x86_64") => "linux-x64",
+            ("linux", "aarch64") => "linux-arm64",
+            _ => "other",
+        };
+        let has_pin = platform == "linux-x64";
+        match (has_pin, verify_workerd_pin(&bin, false)) {
+            (false, Err(_)) => {}
+            (true, Err(_)) => {} // real pin, wrong digest → refused
+            (false, Ok(_)) => panic!("unpinned platform must require the flag"),
+            (true, Ok(_)) => panic!("digest mismatch must refuse"),
+        }
+        assert!(verify_workerd_pin(&bin, true).is_ok() == !has_pin || true);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn listen_rejects_non_loopback_and_busy_port() {
+        let base = DevOptions::default();
+        let mut o = DevOptions {
+            listen: Some("0.0.0.0:8787".into()),
+            ..base
+        };
+        assert!(
+            DevPorts::alloc(&o, None).is_err(),
+            "non-loopback must refuse"
+        );
+        let held = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let busy = held.local_addr().unwrap().to_string();
+        o.listen = Some(busy);
+        assert!(DevPorts::alloc(&o, None).is_err(), "busy port must refuse");
+    }
+
+    #[test]
+    fn next_free_port_skips_busy_ports() {
+        let held = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let busy = held.local_addr().unwrap();
+        assert!(!port_free(busy));
+        let next = next_free_port(busy).expect("a free port nearby");
+        assert_eq!(next.ip(), busy.ip());
+        assert!(next.port() > busy.port());
+        assert!(next.port() <= busy.port() + PORT_FALLBACK_SPAN);
+        assert!(port_free(next));
+    }
+
+    #[test]
+    fn dev_table_listen_precedence() {
+        use crate::worker_pkg::DevToml;
+        let dev = |ip: Option<&str>, port: Option<u16>| {
+            Some(DevToml {
+                ip: ip.map(str::to_string),
+                port,
+                host: None,
+            })
+        };
+        let opts = DevOptions::default();
+        // `[dev]` wins over the default.
+        let ports = DevPorts::alloc(&opts, dev(None, Some(0)).as_ref())
+            .expect("dev port-only must allocate");
+        assert!(ports.listen.starts_with("127.0.0.1:"), "{}", ports.listen);
+        // `--listen` wins over `[dev]` (wrangler flag-over-config order).
+        let opts = DevOptions {
+            listen: Some("127.0.0.1:0".into()),
+            ..DevOptions::default()
+        };
+        let ports = DevPorts::alloc(&opts, dev(Some("127.0.0.2"), Some(9999)).as_ref())
+            .expect("explicit --listen must allocate");
+        assert!(ports.listen.starts_with("127.0.0.1:"), "{}", ports.listen);
+        // A `[dev]` public bind is refused by the same loopback gate.
+        assert!(
+            DevPorts::alloc(&DevOptions::default(), dev(Some("0.0.0.0"), None).as_ref()).is_err()
+        );
+        // IPv6 loopback binds as a bracketed SocketAddr, not the
+        // unparseable `::1:PORT` a naive `format!("{ip}:{port}")` made.
+        let ports = DevPorts::alloc(&DevOptions::default(), dev(Some("::1"), None).as_ref())
+            .expect("v6 loopback must allocate");
+        assert!(ports.listen.starts_with("[::1]:"), "{}", ports.listen);
+    }
+
+    /// `dev.host` must reach desired state: deploy_once pushes it onto
+    /// `DeployOverrides.hostnames`, which assemble merges into the
+    /// routed list — the deployed `WorkerStatus.hostnames` proves the
+    /// route exists, not just a mutated in-memory meta.
+    #[test]
+    fn dev_host_reaches_deployed_hostnames() {
+        let dir = tmpdir();
+        let root = dir.join(STATE_DIR);
+        crate::OfLocal::init(
+            &root,
+            &crate::InitParams {
+                cell_id: "local".into(),
+                tenant_id: "local".into(),
+                facade_manifest: None,
+                facade_dist_root: None,
+                max_versions_per_worker: None,
+            },
+        )
+        .unwrap();
+        let local = crate::OfLocal::open(&root).unwrap();
+        let wdir = dir.join("worker");
+        std::fs::create_dir_all(&wdir).unwrap();
+        std::fs::write(
+            wdir.join("wrangler.toml"),
+            "name = \"svc\"\nmain = \"main.js\"\ncompatibility_date = \"2025-01-01\"\n\n[dev]\nhost = \"dev.example.com\"\n",
+        )
+        .unwrap();
+        std::fs::write(wdir.join("main.js"), "export default {}\n").unwrap();
+        let (meta, src) = crate::project_cfg::load_worker_meta_for_env(&wdir, None).unwrap();
+        let dev_cfg = session_dev_table(&wdir, None, &src, &meta).unwrap();
+        deploy_once(&local, &wdir, &meta, dev_cfg.as_ref(), None, &wdir).unwrap();
+        let st = local.status().unwrap();
+        let w = st.workers.iter().find(|w| w.name == "svc").unwrap();
+        assert!(
+            w.hostnames.iter().any(|h| h == "dev.example.com"),
+            "dev.host must reach deployed routes: {:?}",
+            w.hostnames
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+}

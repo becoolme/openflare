@@ -28,7 +28,7 @@ const POLICY = {
 const POLICY_JSON = JSON.stringify(POLICY);
 const PARSED_POLICY = parseEgressPolicy(POLICY_JSON);
 
-// OFL-licensed Kanit subset renamed "VRT Test Sans".
+// OFL-licensed Kanit subset renamed "OF Test Sans".
 const FONT_BYTES = new Uint8Array(
   (await import("node:fs")).readFileSync(
     new URL("./fixtures/test-sans.ttf", import.meta.url),
@@ -97,7 +97,7 @@ test("relay: non-transform posts forward untouched", async () => {
   );
   assert.equal(resp.status, 200);
   assert.equal(calls.length, 1);
-  assert.equal(calls[0].url, "http://vrt-images.internal/info");
+  assert.equal(calls[0].url, "http://of-images.internal/info");
   const body = await drainBody(calls[0].init);
   assert.equal(body.kind, "bytes");
   assert.match(body.contentType, /^multipart\/form-data; boundary=/);
@@ -112,7 +112,7 @@ test("relay: GET forwards with no body", async () => {
   );
   assert.equal(calls[0].init.method, "GET");
   assert.equal(calls[0].init.body, undefined);
-  assert.equal(calls[0].url, "http://vrt-images.internal/bogus");
+  assert.equal(calls[0].url, "http://of-images.internal/bogus");
 });
 
 test("relay: transform without text specs forwards raw bytes", async () => {
@@ -292,7 +292,7 @@ test("relay: facade errors pass through with binding header", async () => {
         status: 415,
         headers: {
           "cf-images-binding": "err=9420",
-          "x-vrt-internal": "drop-me",
+          "x-of-internal": "drop-me",
         },
       }),
   );
@@ -303,20 +303,20 @@ test("relay: facade errors pass through with binding header", async () => {
   );
   assert.equal(resp.status, 415);
   assert.equal(resp.headers.get("cf-images-binding"), "err=9420");
-  assert.equal(resp.headers.get("x-vrt-internal"), null);
+  assert.equal(resp.headers.get("x-of-internal"), null);
 });
 
 test("proxy: js.images host intercepts before the egress policy", async () => {
   // Even a fail-closed (absent) policy must not block the binding
   // channel — the synthetic host is never a tenant destination.
   const { svc, calls } = makeSvc();
-  const proxy = new EgressProxy({ props: {} }, { VRT_IMAGES: svc });
+  const proxy = new EgressProxy({ props: {} }, { OF_IMAGES: svc });
   const resp = await proxy.fetch(post("/info", { image: pngStub() }));
   assert.equal(resp.status, 200);
   assert.equal(calls.length, 1);
 });
 
-test("proxy: missing VRT_IMAGES surfaces err=9523 on the binding channel", async () => {
+test("proxy: missing OF_IMAGES surfaces err=9523 on the binding channel", async () => {
   const proxy = new EgressProxy({ props: {} }, {});
   const resp = await proxy.fetch(post("/info", { image: pngStub() }));
   assert.equal(resp.headers.get("cf-images-binding"), "err=9523");
@@ -512,10 +512,10 @@ test("proxy: relay e2e — injected font rasterizes through the facade", async (
   };
   const proxy = new EgressProxy(
     { props: {} },
-    { [POLICY_BINDING]: POLICY_JSON, VRT_IMAGES: svc },
+    { [POLICY_BINDING]: POLICY_JSON, OF_IMAGES: svc },
   );
   const restore = stubFetch(async (url) => {
-    assert.equal(String(url), "https://fonts.example/vrt-test-sans.ttf");
+    assert.equal(String(url), "https://fonts.example/of-test-sans.ttf");
     return new Response(FONT_BYTES);
   });
   try {
@@ -534,7 +534,7 @@ test("proxy: relay e2e — injected font rasterizes through the facade", async (
         image: new File([src.bytes], "src"),
         draw_text: JSON.stringify({
           text: "HI",
-          font: { url: "https://fonts.example/vrt-test-sans.ttf" },
+          font: { url: "https://fonts.example/of-test-sans.ttf" },
           size: 30,
           color: "#ff0000",
         }),

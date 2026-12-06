@@ -24,12 +24,12 @@ The standalone mode runs the whole stack with one `docker compose up`.
 | | Standalone | With a control plane |
 | --- | --- | --- |
 | Good for | local development, CI, a single owner on one machine | multi-cell, multi-team, production deployments |
-| Control plane | `vrt-local` in this repo (`of` CLI, `docker compose`) | [`openflare-control`](https://github.com/becoolme/openflare-control): web console, signed desired snapshots, Postgres store, cell API |
+| Control plane | `of-local` in this repo (`of` CLI, `docker compose`) | [`openflare-control`](https://github.com/becoolme/openflare-control): web console, signed desired snapshots, Postgres store, cell API |
 | State | a local directory or S3 | Postgres plus S3/filesystem |
 | Deploy | `docker compose up` or `of dev` | `of login` + `of deploy` against the control plane |
 | Trust | one trusted owner | one owner per control plane; cells verify Ed25519-signed snapshots |
 
-Both modes run the same `vrt-host`, `vrt-provider`, `vrt-sql` and
+Both modes run the same `of-host`, `of-provider`, `of-sql` and
 `cell-controller` components and the same signed-snapshot wire format.
 
 - **Standalone** — the fastest way to try the runtime: `docker compose -f
@@ -51,7 +51,7 @@ Both modes run the same `vrt-host`, `vrt-provider`, `vrt-sql` and
   bundle referenced by a signed, revision-fenced snapshot. Components verify
   signatures before applying anything and fail closed. A replayed or tampered
   envelope is rejected, not applied.
-- **Per-tenant isolation.** `vrt-host` supervises one workerd process per
+- **Per-tenant isolation.** `of-host` supervises one workerd process per
   tenant, with its own config, sockets and limits. Ingress routes by `Host`.
   Outbound `fetch` / `connect()` is filtered by a shared deny-range table:
   private, link-local and metadata ranges are blocked.
@@ -70,14 +70,14 @@ differences in [`docs/compatibility.md`](docs/compatibility.md).
 Legend: **Drop-in** — same API and configuration, differences limited to where
 the data lives. **Partial** — runs with the differences listed below.
 Anything not listed here is rejected at deploy with
-`VRT_CONFIG_UNSUPPORTED_FIELD`; the complete matrix (including unsupported
+`OF_CONFIG_UNSUPPORTED_FIELD`; the complete matrix (including unsupported
 bindings) is in [`docs/bindings/README.md`](docs/bindings/README.md).
 
 | Service / binding | Status | Notes |
 | --- | --- | --- |
 | [KV](docs/bindings/kv.md) | ✅ Drop-in | Full `KVNamespace` on filesystem or Kvrocks; `cacheTtl` is validated but there is no edge-cache tier. |
 | [R2](docs/bindings/r2.md) | 🟡 Partial | Objects, ranges, multipart, checksums; conditional writes depend on the S3 backend. `jurisdiction`/`storage_class` rejected; SSE-C on the S3 backend only (fs/memory fail closed). |
-| [D1](docs/bindings/d1.md) | 🟡 Partial | workerd's `d1-api` on `vrt-sql` (single-writer SQLite, fs/S3 persistence); opt-in read-only follower with bookmark-routed `/query` reads ([details](docs/d1-follower.md)); Time Travel restore by time/bookmark, online via `of d1 time-travel` or offline ([details](docs/d1-time-travel.md)); writes/`dump` stay on the writer; no failover. |
+| [D1](docs/bindings/d1.md) | 🟡 Partial | workerd's `d1-api` on `of-sql` (single-writer SQLite, fs/S3 persistence); opt-in read-only follower with bookmark-routed `/query` reads ([details](docs/d1-follower.md)); Time Travel restore by time/bookmark, online via `of d1 time-travel` or offline ([details](docs/d1-time-travel.md)); writes/`dump` stay on the writer; no failover. |
 | [Durable Objects](docs/bindings/durable-objects.md) | 🟡 Partial | SQLite + KV storage, alarms, RPC, WebSockets, same-tenant `script_name`; no hibernation, `transferred_classes` rejected. |
 | [Queues](docs/bindings/queues.md) | 🟡 Partial | Producers/consumers, retries, delay (including queue-level defaults), concurrency, DLQ; HTTP pull consumers with their own dead-letter forwarding. |
 | [Cron Triggers](docs/bindings/cron-triggers.md) | ✅ Drop-in | 5-field `triggers.crons` → `scheduled()`, at-most-once per `(worker, version, scheduledTime)`; wakes hibernated tenants. |
@@ -101,7 +101,7 @@ Also partially supported: [Browser Rendering](docs/bindings/browser.md),
 [Flagship](docs/bindings/flagship.md), [K2](docs/bindings/k2.md),
 [`unsafe_eval`](docs/bindings/unsafe.md) and
 [version metadata](docs/bindings/version-metadata.md) (drop-in). Containers
-(`ctx.container` on a Durable Object) run through `vrt-container-agent`; they
+(`ctx.container` on a Durable Object) run through `of-container-agent`; they
 are experimental and still closed for plain wrangler deploys — see
 [`docs/container-agent.md`](docs/container-agent.md).
 
@@ -117,16 +117,16 @@ control plane — is documented in [`docs/metering.md`](docs/metering.md).
 | crate / dir | role |
 | --- | --- |
 | `snapshot-protocol` | signed desired-state snapshot protocol (Ed25519, revision fencing) |
-| `vrt-config` | deploy manifest → workerd capnp config + content-addressed version bundles; wrangler config mapping |
-| `vrt-host` | per-tenant workerd supervisor, HTTP ingress, scale-to-zero wake, logs, cron/queue delivery |
-| `vrt-provider` | binding provider: KV, R2, Queues, rate limiting (memory / filesystem / Kvrocks / S3 backends) |
-| `vrt-sql` | D1 and Durable Object SQL storage service |
+| `of-config` | deploy manifest → workerd capnp config + content-addressed version bundles; wrangler config mapping |
+| `of-host` | per-tenant workerd supervisor, HTTP ingress, scale-to-zero wake, logs, cron/queue delivery |
+| `of-provider` | binding provider: KV, R2, Queues, rate limiting (memory / filesystem / Kvrocks / S3 backends) |
+| `of-sql` | D1 and Durable Object SQL storage service |
 | `cell-controller` | consumes signed desired state and orchestrates hosts (cron, queues, leases, assignment) |
-| `vrt-local` | standalone management plane and `of` CLI (init, dev, deploy, rollback, secrets, hostnames, logs, doctor) |
-| `vrt-container-agent` | per-tenant Docker API proxy that runs Durable Object containers (experimental) |
-| `vrt-container-gateway` | project-network DNS and container → Worker gateway for standalone containers (experimental) |
-| `vrt-securefs` | hardened shared-filesystem helpers (0700 dirs, atomic writes, safe path segments) |
-| `vrt-objstore`, `vrt-metrics` | shared object-store and metrics helpers |
+| `of-local` | standalone management plane and `of` CLI (init, dev, deploy, rollback, secrets, hostnames, logs, doctor) |
+| `of-container-agent` | per-tenant Docker API proxy that runs Durable Object containers (experimental) |
+| `of-container-gateway` | project-network DNS and container → Worker gateway for standalone containers (experimental) |
+| `of-securefs` | hardened shared-filesystem helpers (0700 dirs, atomic writes, safe path segments) |
+| `of-objstore`, `of-metrics` | shared object-store and metrics helpers |
 | `facade/` | TypeScript system workers that expose bindings to user code inside workerd |
 | `contract/` | cross-language contract fixtures (TS ⇄ Rust) and drift checks |
 | `third_party/open-compute` | vendored upstream code (Apache-2.0, see its `LICENSE` and `UPSTREAM.md`) |
@@ -162,7 +162,7 @@ daily; disable with `OF_NO_UPDATE_CHECK=1`).
 Or build from source (Rust stable):
 
 ```sh
-cargo build --release -p vrt-local --bin of
+cargo build --release -p of-local --bin of
 install -m0755 target/release/of /usr/local/bin/of
 ```
 
@@ -203,11 +203,11 @@ declares a secret binding, so seed the secret before deploying:
 
 ```sh
 dc="docker compose -f deploy/standalone/docker-compose.yml"
-$dc exec vrt mkdir -p /tmp/examples
-$dc cp examples/standalone-hello vrt:/tmp/examples/
-printf 'my-secret' | $dc exec -T vrt of secret put --root /data greeting-secret
-$dc exec vrt of deploy --root /data /tmp/examples/standalone-hello
-curl -H 'Host: hello.vrt.local' http://127.0.0.1:8080/
+$dc exec of mkdir -p /tmp/examples
+$dc cp examples/standalone-hello of:/tmp/examples/
+printf 'my-secret' | $dc exec -T of of secret put --root /data greeting-secret
+$dc exec of of deploy --root /data /tmp/examples/standalone-hello
+curl -H 'Host: hello.of.local' http://127.0.0.1:8080/
 ```
 
 To smoke-test without workerd, use the stub runtime:
@@ -224,25 +224,25 @@ and the end-to-end acceptance script `deploy/standalone/e2e.sh`.
 
 ## Local development and remote deploy
 
-`of dev` runs the whole stack (vrt-local + vrt-host + vrt-provider +
-vrt-sql) directly on your machine — no compose — with state under
-`<worker_dir>/.vrt` (add it to your `.gitignore`). It deploys on
+`of dev` runs the whole stack (of-local + of-host + of-provider +
+of-sql) directly on your machine — no compose — with state under
+`<worker_dir>/.of` (add it to your `.gitignore`). It deploys on
 start, redeploys on file changes, streams worker logs to the terminal,
 and binds a loopback ingress where any `Host` routes to your worker:
 
 ```sh
 of dev examples/standalone-hello        # real workerd, downloaded on first run
-of dev examples/standalone-hello --stub # vrt-stub-workerd, no binary needed
+of dev examples/standalone-hello --stub # of-stub-workerd, no binary needed
 curl http://127.0.0.1:8787/              # dev catch-all routes any Host
 ```
 
 A released `of` needs no source checkout and no Rust toolchain. On first
 run it downloads, verifies (sha256) and caches the pinned `workerd` and
 the local runtime pack for its own release (`of-runtime-<platform>.tar.gz`:
-vrt-host, vrt-provider, vrt-sql and the facade bundle). Later runs work
+of-host, of-provider, of-sql and the facade bundle). Later runs work
 offline. `of doctor` shows what is cached; `OF_WORKERD_DOWNLOAD=0`
-turns downloads off (then supply binaries via `--workerd`, `VRT_WORKERD`,
-`VRT_<NAME>_BIN` or `PATH`). Builds from source use the sibling binaries
+turns downloads off (then supply binaries via `--workerd`, `OF_WORKERD`,
+`OF_<NAME>_BIN` or `PATH`). Builds from source use the sibling binaries
 from the same `cargo build`.
 
 A real `workerd` is verified against `deploy/docker/workerd.lock`;
@@ -266,7 +266,7 @@ and `--dry-run` work in both modes:
 
 ```sh
 of deploy --root /data --dry-run ./my-worker      # pack + validate only
-of deploy --url http://127.0.0.1:9090 --token-file ~/.vrt-mgmt-token ./my-worker
+of deploy --url http://127.0.0.1:9090 --token-file ~/.of-mgmt-token ./my-worker
 ```
 
 To deploy to a control plane instead, sign in once with `of login`
@@ -294,7 +294,7 @@ npm test                  # facade + contract checks + cargo test --workspace
 
 Some integration tests need a real `workerd` binary, or `workerd.capnp` for
 the schema checks (`WORKERD_CAPNP=/path/to/workerd.capnp`). They skip
-when it is missing. To run the whole `VRT_WORKERD_BIN` batch locally
+when it is missing. To run the whole `OF_WORKERD_BIN` batch locally
 against a binary you already verified against `deploy/docker/workerd.lock`:
 
 ```sh
@@ -319,7 +319,7 @@ A `github-release` pin is generated from the release manifest, never typed by
 hand:
 
 ```sh
-gh release download <vrt-tag> --pattern manifest.json --repo becoolme/workerd -O manifest.json
+gh release download <of-tag> --pattern manifest.json --repo becoolme/workerd -O manifest.json
 node scripts/update-workerd-lock.mjs --manifest manifest.json
 node scripts/update-workerd-lock.mjs --manifest manifest.json --check  # what CI can verify
 ```
@@ -339,14 +339,14 @@ Cloudflare docs) executed against a running stack — see
 [`conformance/README.md`](conformance/README.md). Its manifest/report
 unit tests run as part of `npm test` and need no workerd.
 
-If you keep your own deployment manifests, point `VRT_DEPLOY_TOML_DIRS` at
+If you keep your own deployment manifests, point `OF_DEPLOY_TOML_DIRS` at
 them (one or more directories, separated like `PATH`). The `deploy_toml`
-tests then load every `vrt-host.toml`, `vrt-provider.toml`, `vrt-sql.toml`
+tests then load every `of-host.toml`, `of-provider.toml`, `of-sql.toml`
 and `cell-controller.toml` below those directories through the real config
 loaders:
 
 ```sh
-VRT_DEPLOY_TOML_DIRS=/path/to/your/manifests cargo test --workspace --offline --test deploy_toml
+OF_DEPLOY_TOML_DIRS=/path/to/your/manifests cargo test --workspace --offline --test deploy_toml
 ```
 
 ## Compatibility notes

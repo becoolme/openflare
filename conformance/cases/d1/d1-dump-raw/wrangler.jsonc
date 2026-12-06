@@ -4,7 +4,7 @@
   "name": "conf-d1-dump-raw",
   "main": "worker.js",
   "compatibility_date": "2024-09-25",
-  "routes": ["conf-d1-dump-raw.vrt.local/*"],
+  "routes": ["conf-d1-dump-raw.of.local/*"],
   "d1_databases": [
     { "binding": "DB", "database_name": "conf-d1-dump-raw-db", "database_id": "conf-d1-dump-raw" },
   ],

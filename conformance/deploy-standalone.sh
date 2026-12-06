@@ -8,7 +8,7 @@
 #   CASE_HOSTNAME Host the case will be requested under
 #
 # The management API deploys server-local paths, so the dir is copied
-# into the vrt container first (same flow as deploy/standalone/e2e.sh).
+# into the of container first (same flow as deploy/standalone/e2e.sh).
 #
 # Env knobs:
 #   COMPOSE_FILE       base compose file (default: ../deploy/standalone/docker-compose.yml)
@@ -29,7 +29,7 @@ remote="/tmp/conformance/$CASE_ID"
 
 # Fail fast with evidence when the stack is not healthy. `docker compose
 # up --wait` only reports "container ... is unhealthy"; without this the
-# runner would time out with no diagnostics. `vrt-init` exits 0 by
+# runner would time out with no diagnostics. `of-init` exits 0 by
 # design, so only unhealthy/non-zero services are reported.
 bad="$("${DC[@]}" ps -a --format '{{.Service}}|{{.Health}}|{{.ExitCode}}' 2>/dev/null \
   | awk -F'|' '$2 == "unhealthy" || ($3 != "" && $3 != "0") { print $1 }' || true)"
@@ -46,11 +46,11 @@ fi
 # A previous deploy may have left root-owned files (compose cp extracts
 # as root), so clean up as root: uid 10001 cannot unlink them under the
 # sticky /tmp.
-"${DC[@]}" exec -T -u 0 vrt sh -c "mkdir -p /tmp/conformance && rm -rf '$remote'"
+"${DC[@]}" exec -T -u 0 of sh -c "mkdir -p /tmp/conformance && rm -rf '$remote'"
 # The runner stages the case in a mkdtemp dir (0700). `docker compose cp`
 # extracts the archive as root inside the container, so the non-root
 # service uid could neither read the files nor traverse the dirs. The
 # staged tree is public repo fixtures — make it readable before copying.
 chmod -R a+rX "$CASE_DIR"
-"${DC[@]}" cp "$CASE_DIR" "vrt:$remote"
-"${DC[@]}" exec -T vrt of deploy --root /data "$remote"
+"${DC[@]}" cp "$CASE_DIR" "of:$remote"
+"${DC[@]}" exec -T of of deploy --root /data "$remote"

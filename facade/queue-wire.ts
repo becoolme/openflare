@@ -2,7 +2,7 @@
 // service) and the provider's queue producer route — BOTH sides import
 // these constants so the contract cannot silently fork (same discipline
 // as d1-wire.ts, T31f/F0 lesson).
-// Provider mirror: vrt-provider::server::parse_queue_path.
+// Provider mirror: of-provider::server::parse_queue_path.
 
 /// Provider route prefix: `/internal/bindings/v1/queue/{bindingId}/{op}`.
 export const QUEUE_PROVIDER_PREFIX = "/internal/bindings/v1/queue/";
@@ -15,10 +15,10 @@ export type QueueOp = (typeof QUEUE_OPS)[number];
 /// Everything under this prefix is host-controlled trusted context —
 /// a tenant must never inject it; facade-queue strips ALL of them from
 /// inbound requests before forwarding (S4 + T34 adversarial case).
-export const QUEUE_STRIP_HEADER_PREFIX = "x-vrt-";
+export const QUEUE_STRIP_HEADER_PREFIX = "x-of-";
 
 /// Broker message-delay header (workerd `X-Msg-Delay-Secs`), mirrored by
-/// `vrt-provider::queue::HDR_MSG_DELAY`. For `/message` it is the send
+/// `of-provider::queue::HDR_MSG_DELAY`. For `/message` it is the send
 /// delay; for `/batch` it is the batch-wide default, overridden by each
 /// item's `delaySecs`. The facade fills it from the queue-level props
 /// default only when workerd omitted it (the tenant specified no delay).
@@ -28,7 +28,7 @@ export const QUEUE_HDR_MSG_DELAY = "x-msg-delay-secs";
 /// same rule: host-injected only, inbound copies are stripped (T34d).
 export const OPEN_COMPUTE_PREFIX = "x-open-compute-";
 
-/// Inbound broker body cap — identical to vrt-sql `QUEUE_BODY_MAX`
+/// Inbound broker body cap — identical to of-sql `QUEUE_BODY_MAX`
 /// (2*288_000 + 100*256 + 256 = 601_856): every legal broker batch fits;
 /// anything larger is rejected at this layer instead of streaming
 /// through. §8.
@@ -41,7 +41,7 @@ export const QUEUE_BODY_MAX_BYTES = 601_856;
 /// cannot loop the drain forever. §8.
 export const QUEUE_DRAIN_MAX_BYTES = QUEUE_BODY_MAX_BYTES * 4;
 
-/// facade → provider call deadline (ms). Chosen above vrt-sql's 5s op
+/// facade → provider call deadline (ms). Chosen above of-sql's 5s op
 /// budget plus transport slack, and comfortably below any tenant
 /// request budget — a hung backend yields a queue error, never a
 /// dangling send (T37r2). §8.

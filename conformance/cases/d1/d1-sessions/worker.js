@@ -1,5 +1,5 @@
 // D1 Sessions probe — env.DB is the real workerd D1Database (wrapped
-// binding cloudflare-internal:d1-api → facade-d1 → provider → vrt-sql),
+// binding cloudflare-internal:d1-api → facade-d1 → provider → of-sql),
 // so `withSession()` / `getBookmark()` are workerd's own client code and
 // the bookmark token is the one our data plane minted.
 const DDL = "CREATE TABLE IF NOT EXISTS sess (id INTEGER PRIMARY KEY AUTOINCREMENT, v TEXT)";

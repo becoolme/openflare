@@ -286,17 +286,26 @@ mod tests {
         // proof timestamp in the future is not trusted
         let mut h = serving_cell();
         h.pods.get_mut("p0").unwrap().last_current_at = Some(at(50));
-        assert!(matches!(serving_readiness(&h, at(1)), ReadyState::NotReady(_)));
+        assert!(matches!(
+            serving_readiness(&h, at(1)),
+            ReadyState::NotReady(_)
+        ));
         // no loaded revision, or a revision newer than applied
         for loaded in [None, Some(9)] {
             let mut h = serving_cell();
             h.pods.get_mut("p0").unwrap().loaded_revision = loaded;
-            assert!(matches!(serving_readiness(&h, at(1)), ReadyState::NotReady(_)));
+            assert!(matches!(
+                serving_readiness(&h, at(1)),
+                ReadyState::NotReady(_)
+            ));
         }
         // stale AND not ready
         let mut h = serving_cell();
         h.pods.get_mut("p0").unwrap().ready = false;
-        assert!(matches!(serving_readiness(&h, at(1)), ReadyState::NotReady(_)));
+        assert!(matches!(
+            serving_readiness(&h, at(1)),
+            ReadyState::NotReady(_)
+        ));
         // probe failure, netpolicy, expired desired all win over grace
         let mut h = serving_cell();
         h.pods.get_mut("p0").unwrap().probe_failed = true;
@@ -306,7 +315,10 @@ mod tests {
         );
         let mut h = serving_cell();
         h.netpolicy_error = Some("apply-failed".into());
-        assert_eq!(serving_readiness(&h, at(1)), ReadyState::NotReady("netpolicy"));
+        assert_eq!(
+            serving_readiness(&h, at(1)),
+            ReadyState::NotReady("netpolicy")
+        );
         let h = serving_cell();
         assert_eq!(
             serving_readiness(&h, at(601)),

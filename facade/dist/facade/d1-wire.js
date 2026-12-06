@@ -5,5 +5,5 @@ export const D1_OPS = [
     "dump"
 ];
 export const D1_SESSION_HEADER_PREFIX = "x-cf-d1-";
-export const D1_STRIP_HEADER_PREFIX = "x-vrt-";
+export const D1_STRIP_HEADER_PREFIX = "x-of-";
 export const OPEN_COMPUTE_PREFIX = "x-open-compute-";

@@ -47,7 +47,7 @@ for d in *-template; do
         (cd "$d" && npm ci --silent --no-audit --no-fund >/dev/null 2>&1) ||
             (cd "$d" && npm install --silent --no-audit --no-fund >/dev/null 2>&1)
     fi
-    rm -rf "$d/.of" "$d/.vrt"
+    rm -rf "$d/.of" "$d/.of"
     log=$(mktemp)
     (cd "$d" && "$of_bin" dev > "$log" 2>&1 &)
     port=""

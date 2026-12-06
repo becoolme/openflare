@@ -1,6 +1,6 @@
 //! Cross-implementation contract: the signed `compute.desired` envelope
 //! produced by the TypeScript control plane
-//! (`server/src/services/workerRuntime/vrtContractFixture.test.ts`) must
+//! (`server/src/services/workerRuntime/ofContractFixture.test.ts`) must
 //! verify under this crate and decode as a valid [`ComputeDesired`].
 //!
 //! The fixture is committed at `fixtures/ts_compute_desired.json` and

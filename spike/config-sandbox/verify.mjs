@@ -34,12 +34,12 @@ import { fileURLToPath } from "node:url";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const REPO = resolve(HERE, "../..");
-const FIXTURE = join(REPO, "vrt-local/tests/fixtures/cf-config");
+const FIXTURE = join(REPO, "of-local/tests/fixtures/cf-config");
 const NODE_HELPER = join(REPO, "scripts/load-cloudflare-config.mjs");
 const WORKER_HELPER = join(REPO, "scripts/load-cloudflare-config-worker.mjs");
 const COMPAT = "2026-09-17";
 // Mirrors CF_CHILD_ENV_ALLOW: both production helpers run with a cleared
-// environment in `vrt-local/src/project_cfg.rs`, so the verification harness
+// environment in `of-local/src/project_cfg.rs`, so the verification harness
 // reproduces that instead of comparing against an unfiltered parent env.
 const ENV_ALLOW = [
   "PATH",
@@ -61,7 +61,6 @@ const ENV_ALLOW = [
   "COMSPEC",
   "PATHEXT",
   "OF_BUNDLER",
-  "VRT_WORKERD_BIN",
   "OF_WORKERD_BIN",
 ];
 
@@ -78,7 +77,7 @@ function sanitizedEnv(extra = {}) {
 const argv = process.argv.slice(2);
 const opts = {
   json: false,
-  workerd: process.env.VRT_WORKERD_BIN || process.env.OF_WORKERD_BIN,
+  workerd: process.env.OF_WORKERD_BIN,
   bundler: process.env.OF_BUNDLER || join(REPO, "of-bundler/target/debug/of-bundler"),
 };
 for (let i = 0; i < argv.length; i++) {
@@ -91,7 +90,7 @@ for (let i = 0; i < argv.length; i++) {
   }
 }
 if (!opts.workerd) {
-  console.error("workerd required: pass --workerd PATH or set VRT_WORKERD_BIN");
+  console.error("workerd required: pass --workerd PATH or set OF_WORKERD_BIN");
   process.exit(2);
 }
 try {
@@ -380,7 +379,7 @@ export default defineConfig(() => ({
     compatibilityDate: "${COMPAT}",
     env: {
       TZ: bindings.text(process.env.TZ ?? "absent"),
-      SECRET: bindings.text(process.env.VRT_SANDBOX_SECRET === undefined ? "absent" : "leaked"),
+      SECRET: bindings.text(process.env.OF_SANDBOX_SECRET === undefined ? "absent" : "leaked"),
     },
   },
 }));
@@ -395,7 +394,7 @@ export default defineConfig(() => ({
     // A variable the Rust parent never allowlists must not cross even if it
     // reaches the helper's own environment (defence in depth).
     const worker = await runWorker(join(dir, "cloudflare.config.ts"), [], {
-      env: { ...env, VRT_SANDBOX_SECRET: "must-not-cross" },
+      env: { ...env, OF_SANDBOX_SECRET: "must-not-cross" },
     });
     const vars = parseStdout(worker)?.raw?.vars;
     if (vars?.TZ !== "Asia/Shanghai") c.fail(`TZ not injected: ${JSON.stringify(vars)}`);
@@ -530,24 +529,24 @@ export default defineConfig(() => ({ worker: { name: 42 } }));
     c.fail = (m) => c.checks.push({ ok: false, message: m });
     expectFailure(c, await runWorker(join(fsRead, "cloudflare.config.ts")), {
       name: "host filesystem",
-      code: "VRT_CONFIG_LOADER_FAILED",
+      code: "OF_CONFIG_LOADER_FAILED",
       contains: "no such file",
     });
     expectFailure(c, await runWorker(join(network, "cloudflare.config.ts")), {
       name: "outbound fetch",
-      code: "VRT_CONFIG_LOADER_FAILED",
+      code: "OF_CONFIG_LOADER_FAILED",
     });
     expectFailure(c, await runWorker(join(socket, "cloudflare.config.ts")), {
       name: "cloudflare:sockets connect",
-      code: "VRT_CONFIG_LOADER_FAILED",
+      code: "OF_CONFIG_LOADER_FAILED",
     });
     expectFailure(c, await runWorker(join(oversized, "cloudflare.config.ts")), {
       name: "oversized payload",
-      code: "VRT_CONFIG_LOADER_FAILED",
+      code: "OF_CONFIG_LOADER_FAILED",
       contains: "exceeds",
     });
     const invalidResult = await runWorker(join(invalid, "cloudflare.config.ts"));
-    expectFailure(c, invalidResult, { name: "invalid config", code: "VRT_CONFIG_INVALID" });
+    expectFailure(c, invalidResult, { name: "invalid config", code: "OF_CONFIG_INVALID" });
     if (!invalidResult.diagnostic?.issues?.some((i) => i.path === "worker.name")) {
       c.fail(`invalid config issue path missing: ${invalidResult.stderr.trim()}`);
     } else {
@@ -572,7 +571,7 @@ export default defineConfig(() => { while (true) {} });
     });
     expectFailure(c, result, {
       name: "while(true)",
-      code: "VRT_CONFIG_LOADER_TIMEOUT",
+      code: "OF_CONFIG_LOADER_TIMEOUT",
       maxMs: 15_000,
     });
     cases.push(c);
@@ -586,11 +585,11 @@ export default defineConfig(() => { while (true) {} });
     const result = await run(
       WORKER_HELPER,
       [join(FIXTURE, "cloudflare.config.ts"), "--bundler", opts.bundler],
-      { env: { VRT_WORKERD_BIN: undefined, OF_WORKERD_BIN: undefined }, timeoutMs: 20_000 },
+      { env: { OF_WORKERD_BIN: undefined }, timeoutMs: 20_000 },
     );
     expectFailure(c, result, {
       name: "no workerd binary",
-      code: "VRT_CONFIG_LOADER_FAILED",
+      code: "OF_CONFIG_LOADER_FAILED",
       contains: "workerd",
     });
     cases.push(c);
@@ -694,8 +693,8 @@ export default defineConfig(() => {
       c.fail(`huge allocation hung and was killed after ${elapsed} ms`);
     } else if (result.code === 0) {
       c.fail(`huge allocation succeeded; expected a fail-closed error`);
-    } else if (result.diagnostic?.error !== "VRT_CONFIG_LOADER_FAILED") {
-      c.fail(`expected VRT_CONFIG_LOADER_FAILED, got ${JSON.stringify(result.diagnostic)}`);
+    } else if (result.diagnostic?.error !== "OF_CONFIG_LOADER_FAILED") {
+      c.fail(`expected OF_CONFIG_LOADER_FAILED, got ${JSON.stringify(result.diagnostic)}`);
     } else if (!/allocation|out of memory|\bOOM\b|workerd exited/i.test(message)) {
       c.fail(`diagnostic does not identify the memory failure: ${result.stderr.trim()}`);
     } else if (elapsed > 20_000) {
@@ -726,7 +725,7 @@ export default defineConfig(() => {
       c.fail(`example RawConfig has no name: ${staging.stderr.trim() || JSON.stringify(raw)}`);
     } else if (raw?.vars?.GREETING !== "hello from cloudflare.config.ts" || raw?.vars?.STAGE !== "staging") {
       c.fail(`example vars are not resolved: ${JSON.stringify(raw?.vars)}`);
-    } else if (raw?.routes?.[0] !== "config-ts.vrt.local/*") {
+    } else if (raw?.routes?.[0] !== "config-ts.of.local/*") {
       c.fail(`example trigger did not become a route: ${JSON.stringify(raw?.routes)}`);
     } else if (!String(raw?.main).endsWith("src/index.js")) {
       c.fail(`example entrypoint did not become main: ${JSON.stringify(raw?.main)}`);

@@ -17,7 +17,7 @@ passing the source bytes through.
 binding = "IMAGES"
 ```
 
-Native `vrt.toml` equivalent:
+Native `of.toml` equivalent:
 
 ```toml
 [bindings]
@@ -28,9 +28,9 @@ images = ["IMAGES"]
 `remote`, which is accepted and ignored — matching the local-dev
 precedent used by `kv`/`k2`/`analytics_engine_datasets` (Cloudflare
 uses `remote` to opt a binding into remote mode for `wrangler dev`;
-the VRT runtime is always local). Anything else fails closed:
-`VRT_CONFIG_UNSUPPORTED_FIELD` (`images.<key>`), and a missing or
-non-string `binding` is `VRT_CONFIG_INVALID` (`images.binding`).
+the OF runtime is always local). Anything else fails closed:
+`OF_CONFIG_UNSUPPORTED_FIELD` (`images.<key>`), and a missing or
+non-string `binding` is `OF_CONFIG_INVALID` (`images.binding`).
 
 ## Using it
 
@@ -57,7 +57,7 @@ export default {
 The binding renders as a workerd `wrapped` binding over
 `cloudflare-internal:images-api` — the upstream workerd shim, shipped
 unmodified in the pinned fork — whose inner `fetcher` service binding
-points at `vrt-egress` (`vrt-config/src/capnp.rs`). The shim POSTs to
+points at `of-egress` (`of-config/src/capnp.rs`). The shim POSTs to
 the synthetic host `js.images.cloudflare.com`; the egress worker
 intercepts that hostname ahead of its policy evaluation and relays to
 `facade-images` (`facade/egress/images-binding.ts`). For `/transform`
@@ -88,8 +88,8 @@ inside the system worker using vendored
 (24/32bpp uncompressed) decode in pure TS (`facade/images-decode.ts`).
 `.wasm` modules travel the same
 manifest → capnp `wasm = embed` pipeline as ES modules
-(`facade/tools/gen-manifest.mjs`, `vrt-config/src/capnp.rs`,
-`vrt-config/src/sysmanifest.rs`); Node tests load them through the
+(`facade/tools/gen-manifest.mjs`, `of-config/src/capnp.rs`,
+`of-config/src/sysmanifest.rs`); Node tests load them through the
 same `WebAssembly.Module` injection path workerd uses
 (`facade/test/shims/resolve-hooks.mjs`).
 
@@ -173,7 +173,7 @@ transform — works end to end. workerd serializes the tenant's whole
 `cf` object into the subrequest channel (`Request::serializeCfBlobJson`),
 so the egress worker receives `request.cf.image` verbatim, fetches the
 upstream as usual, then POSTs the response body to `facade-images` over
-a `VRT_IMAGES` service binding wired unconditionally on the egress
+a `OF_IMAGES` service binding wired unconditionally on the egress
 worker (`cf.image` is a fetch option, not a declared binding — it must
 transform even when the worker never declares `images`).
 
@@ -236,10 +236,10 @@ resource-identifying keys besides `binding`.
 ## Unsupported keys and error shape
 
 - `[images]` accepts `binding` and `remote` only — anything else →
-  `VRT_CONFIG_UNSUPPORTED_FIELD` (`images.<key>`).
-- Missing/non-string `binding` → `VRT_CONFIG_INVALID`
+  `OF_CONFIG_UNSUPPORTED_FIELD` (`images.<key>`).
+- Missing/non-string `binding` → `OF_CONFIG_INVALID`
   (`images.binding`); non-table `images` or non-boolean `remote` →
-  `VRT_CONFIG_INVALID` (`images`, `images.remote`).
+  `OF_CONFIG_INVALID` (`images`, `images.remote`).
 - A binding name colliding with another binding on the same worker →
   `DESIRED_DUPLICATE` (`bindingName`) at snapshot validation.
 - At runtime the facade answers non-2xx with the
@@ -325,9 +325,9 @@ resource-identifying keys besides `binding`.
 
 ## Examples and tests
 
-- `vrt-local/src/project_cfg.rs` — `[images]` normalization
+- `of-local/src/project_cfg.rs` — `[images]` normalization
   (accept `binding`/`remote`, reject everything else).
-- `vrt-host/src/cdn_cgi.rs` — `/cdn-cgi/image/` ingress interception:
+- `of-host/src/cdn_cgi.rs` — `/cdn-cgi/image/` ingress interception:
   option→transform JSON mapping (structured groups, percent-decoding,
   client-hints quality/width, dpr scaling), same-origin source
   resolution, `draw=((k=v,...))` group parsing with same-origin
@@ -341,7 +341,7 @@ resource-identifying keys besides `binding`.
   filtering. `facade/test/svg-hush.test.mjs` replays upstream's own
   unit-test vectors (urlfunc/css/url_filter/data:/VULN-144180) plus
   byte-exact filter outputs diffed against the crate's CLI.
-- `vrt-config/tests/render.rs` — `images_binding_renders_wrapped_images_api`
+- `of-config/tests/render.rs` — `images_binding_renders_wrapped_images_api`
   (wrapped module + inner fetcher service name).
 - `facade/test/images.test.mjs` — `/info` shape cases plus end-to-end
   `/transform` coverage: real PNG→WebP resize round-trip,
@@ -359,10 +359,10 @@ resource-identifying keys besides `binding`.
   `aspect-crop`/`scale-up` geometry, `flip`, percent borders.
 - `facade/test/images-metadata.test.mjs` — `metadata` keep/copyright/
   none across JPEG/PNG/WebP/AVIF containers incl. IPTC→XMP mapping.
-- `vrt-host/tests/images_workerd.rs` — real-workerd smoke (`VRT_WORKERD_BIN`
+- `of-host/tests/images_workerd.rs` — real-workerd smoke (`OF_WORKERD_BIN`
   gated): the rendered `wasm = embed` modules instantiate in the
   pinned binary and `env.IMAGES` info/transform round-trip through the
   actual shim + fetcher wiring.
-- `shared/vrt-project-config-vectors.json` — six golden vectors:
+- `shared/of-project-config-vectors.json` — six golden vectors:
   valid `[images]`, `remote = true` accepted-and-ignored, unknown
   sub-key, missing `binding`, non-boolean `remote`, non-table value.

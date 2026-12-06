@@ -1,20 +1,20 @@
 //! Queue consumer dispatcher (T37b, `doc/platform/workers-runtime-sql-storage.md` §8).
 //!
-//! The cell-controller is the dispatcher: it alone holds the vrt-sql
+//! The cell-controller is the dispatcher: it alone holds the of-sql
 //! ServiceAuth secret, the pod assignment table and the pod bases —
 //! a per-pod dispatcher could not route a queue to the pod that runs
-//! its consumer worker, and vrt-provider holds none of the lease/
+//! its consumer worker, and of-provider holds none of the lease/
 //! assignment machinery.
 //!
 //! Pipeline per queue (`queueConsumers` in `compute.desired`):
 //!   1. `claim` — the dispatch lease is CAS'd inside the SAME
-//!      transaction as the message claim (vrt-sql
-//!      `_vrt_q_dispatch`): at most one dispatcher per queue per
-//!      cell; a contender gets `VRT_QUEUE_DISPATCH_LEASE` + the
+//!      transaction as the message claim (of-sql
+//!      `_of_q_dispatch`): at most one dispatcher per queue per
+//!      cell; a contender gets `OF_QUEUE_DISPATCH_LEASE` + the
 //!      holder's expiry and backs off until then.
 //!   2. Batch assembly — messages accumulate until `maxBatchSize`
 //!      or `maxBatchTimeout` since the first pending message.
-//!   3. Delivery — `POST {pod}/v1/queue/dispatch` → vrt-host →
+//!   3. Delivery — `POST {pod}/v1/queue/dispatch` → of-host →
 //!      `sock-qconsumer-<workerId>` → `facade-qconsumer` →
 //!      `env.CONSUMER.queue()` (workerd `Fetcher.queue` RPC — the
 //!      only internal delivery channel; capnp :406 `queue @15` is a
@@ -41,6 +41,7 @@
 //! without the attempt budget the lease was meant to buy.
 
 use crate::assign::PodAssignment;
+use of_provider::d1::{SqlAuthSigner, SQL_AUTH_HEADER, SQL_EPOCH_HEADER, SQL_SEQ_HEADER};
 use serde::Deserialize;
 use snapshot_protocol::compute_desired::{ComputeDesired, QueueConsumerDesired};
 use std::collections::{BTreeMap, BTreeSet};
@@ -48,11 +49,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::Mutex;
-use vrt_provider::d1::{SqlAuthSigner, SQL_AUTH_HEADER, SQL_EPOCH_HEADER, SQL_SEQ_HEADER};
 
-// The vrt-sql epoch/seq header names reuse the vrt_provider::d1 constants (`x-vrt-epoch`/
-// `x-vrt-seq`) -- the signature covers the header values, so a wrong name fails verification with a 401 (T37b self-review
-// fix: an earlier version wrongly used an x-vrt-sql-* prefix). Queue ops have no per-db epoch,
+// The of-sql epoch/seq header names reuse the of_provider::d1 constants (`x-of-epoch`/
+// `x-of-seq`) -- the signature covers the header values, so a wrong name fails verification with a 401 (T37b self-review
+// fix: an earlier version wrongly used an x-of-sql-* prefix). Queue ops have no per-db epoch,
 // so it is always 1; seq must still be monotonic.
 
 /// Default global cap on in-flight batches -- a slow consumer must not starve the whole cell.
@@ -71,7 +71,7 @@ const DELIVERY_TIMEOUT_DEFAULT: Duration = Duration::from_secs(60);
 /// worst-case buffering is ~4.1MB x2 (hex) + envelope ~= 8.5MB, replacing the old
 /// 100x128KB ~= 25.7MB sizing.
 pub const CLAIM_BUDGET_DEFAULT_BYTES: u64 = 4 * 1024 * 1024;
-/// Upper bound of the budget -- aligned with vrt-sql `CLAIM_BYTES_MAX`; a larger budget has no
+/// Upper bound of the budget -- aligned with of-sql `CLAIM_BYTES_MAX`; a larger budget has no
 /// point (producer batch is 288KB, claim cap is 100x128KB=12.8MB).
 pub const CLAIM_BUDGET_MAX_BYTES: u64 = 32 * 1024 * 1024;
 fn unix_nanos() -> u64 {
@@ -89,8 +89,8 @@ fn unix_ms_now() -> i64 {
 /// `of serve` arguments (standalone); `validate` fails closed.
 #[derive(Clone, Debug)]
 pub struct DispatchConfig {
-    /// `_vrt_q_dispatch.holder` identity (`[a-zA-Z0-9_.:-]{1,64}` --
-    /// strictly validated on the vrt-sql side).
+    /// `_of_q_dispatch.holder` identity (`[a-zA-Z0-9_.:-]{1,64}` --
+    /// strictly validated on the of-sql side).
     pub holder_id: String,
     /// Dispatch lease TTL (written via CAS embedded in claim).
     pub dispatch_ttl_ms: i64,
@@ -156,15 +156,15 @@ impl DispatchConfig {
     }
 }
 
-/// vrt-sql call failure -- the classification decides dispatcher behavior (back off vs abandon the batch).
+/// of-sql call failure -- the classification decides dispatcher behavior (back off vs abandon the batch).
 #[derive(Debug)]
 pub enum SqlCallError {
-    /// `VRT_QUEUE_DISPATCH_LEASE` -- held by someone else; payload = lease expiry in ms.
+    /// `OF_QUEUE_DISPATCH_LEASE` -- held by someone else; payload = lease expiry in ms.
     DispatchHeld { expires_at_ms: i64 },
-    /// `VRT_QUEUE_LEASE_LOST` -- this batch's lease_id is invalid (the lease expired or, after
+    /// `OF_QUEUE_LEASE_LOST` -- this batch's lease_id is invalid (the lease expired or, after
     /// takeover, the messages were re-claimed); abandon settlement of this batch.
     LeaseLost,
-    /// Other wire codes such as `VRT_FENCED`/`VRT_QUEUE_DROPPED`/`VRT_UNAVAILABLE`
+    /// Other wire codes such as `OF_FENCED`/`OF_QUEUE_DROPPED`/`OF_UNAVAILABLE`
     /// (`retryable` passed through).
     Backend {
         code: String,
@@ -175,8 +175,8 @@ pub enum SqlCallError {
     Transport,
 }
 
-/// Signed client for `/queues/{id}/{op}` -- same wire as `vrt_provider::d1::D1Client`
-/// (`x-vrt-sql-auth` v1 signature + epoch + seq); queue ops
+/// Signed client for `/queues/{id}/{op}` -- same wire as `of_provider::d1::D1Client`
+/// (`x-of-sql-auth` v1 signature + epoch + seq); queue ops
 /// have no database epoch, so it is always 1.
 pub struct QueueSqlClient {
     http: reqwest::Client,
@@ -195,8 +195,8 @@ impl QueueSqlClient {
     }
 
     /// `require_loopback=false` is for standalone only: the compose internal
-    /// network hostname (e.g. `http://vrt-sql:8090`) is a trust boundary configured by the
-    /// operator, same channel / same signing model as provider->vrt-sql.
+    /// network hostname (e.g. `http://of-sql:8090`) is a trust boundary configured by the
+    /// operator, same channel / same signing model as provider->of-sql.
     pub fn with_policy(
         addr: &str,
         secret: Vec<u8>,
@@ -207,12 +207,12 @@ impl QueueSqlClient {
             // Shared shape check (loopback OR in-cluster Service name,
             // http only, explicit port) — same rule as D1OpsExecutor.
             crate::d1ops::validate_data_plane_endpoint(addr)
-                .map_err(|e| format!("vrt-sql addr {e}"))?;
+                .map_err(|e| format!("of-sql addr {e}"))?;
         } else {
-            let url = reqwest::Url::parse(addr).map_err(|e| format!("vrt-sql addr: {e}"))?;
-            url.host_str().ok_or("vrt-sql addr: no host")?;
+            let url = reqwest::Url::parse(addr).map_err(|e| format!("of-sql addr: {e}"))?;
+            url.host_str().ok_or("of-sql addr: no host")?;
             if url.scheme() != "http" && url.scheme() != "https" {
-                return Err("vrt-sql addr scheme must be http(s)".into());
+                return Err("of-sql addr scheme must be http(s)".into());
             }
         }
         let http = reqwest::Client::builder()
@@ -220,7 +220,7 @@ impl QueueSqlClient {
             .connect_timeout(timeout.min(Duration::from_secs(2)))
             .redirect(reqwest::redirect::Policy::none())
             .build()
-            .map_err(|e| format!("vrt-sql client: {e}"))?;
+            .map_err(|e| format!("of-sql client: {e}"))?;
         Ok(Self {
             http,
             addr: addr.trim_end_matches('/').to_string(),
@@ -286,7 +286,7 @@ impl QueueSqlClient {
             .and_then(|v| v.as_bool())
             .unwrap_or(false);
         match code.as_str() {
-            "VRT_QUEUE_DISPATCH_LEASE" => {
+            "OF_QUEUE_DISPATCH_LEASE" => {
                 // "queue dispatch lease held by <h> until <ms>"
                 let msg = doc.get("error").and_then(|v| v.as_str()).unwrap_or("");
                 let expires = msg
@@ -298,7 +298,7 @@ impl QueueSqlClient {
                     expires_at_ms: expires,
                 })
             }
-            "VRT_QUEUE_LEASE_LOST" => Err(SqlCallError::LeaseLost),
+            "OF_QUEUE_LEASE_LOST" => Err(SqlCallError::LeaseLost),
             _ => Err(SqlCallError::Backend {
                 code,
                 status,
@@ -403,7 +403,11 @@ impl QueueSqlClient {
     /// Control-plane publish path (Q-PUB): same signed `send` as the
     /// DLQ forward — the op executor owns id/shape validation, this is
     /// the transport only.
-    pub async fn send_for_op(&self, queue_id: &str, body: &serde_json::Value) -> Result<(), SqlCallError> {
+    pub async fn send_for_op(
+        &self,
+        queue_id: &str,
+        body: &serde_json::Value,
+    ) -> Result<(), SqlCallError> {
         self.call(queue_id, "send", body).await.map(|_| ())
     }
 
@@ -450,7 +454,7 @@ pub struct RetryMessage {
 }
 
 /// Delivery failure classification. `reason` only goes into metrics and logs (bounded 'static label);
-/// `detail` is a bounded diagnostic (HTTP status + <=256B sanitized snippet -- vrt-host's
+/// `detail` is a bounded diagnostic (HTTP status + <=256B sanitized snippet -- of-host's
 /// typed error body only contains code/message and never echoes the message body).
 /// Every DeliveryError is a platform-side failure: the consumer code did not run.
 #[derive(Debug)]
@@ -479,7 +483,7 @@ pub struct PendingMsg {
     pub timestamp_ms: i64,
 }
 
-/// Delivery request -- the vrt-host `/v1/queue/dispatch` body.
+/// Delivery request -- the of-host `/v1/queue/dispatch` body.
 #[derive(Debug)]
 pub struct DispatchRequest {
     pub tenant_id: String,
@@ -568,7 +572,7 @@ impl QueueInvoker for HttpQueueInvoker {
             reason: "transport",
             detail: Some(format!("status={status} body-read: {e}")),
         })?;
-        // Judge the vrt-host typed error first (the `{delivered:false,error:{code}}`
+        // Judge the of-host typed error first (the `{delivered:false,error:{code}}`
         // shape would also be swallowed by QueueOutcome's all-default parse -> it must be checked first).
         if let Some(code) = platform_error_code(&bytes) {
             return Err(DeliveryError {
@@ -583,7 +587,7 @@ impl QueueInvoker for HttpQueueInvoker {
     }
 }
 
-/// vrt-host `/v1/queue/dispatch` typed error body (queue_dispatch.rs::
+/// of-host `/v1/queue/dispatch` typed error body (queue_dispatch.rs::
 /// `err()`) -- `{delivered:false, error:{code}}` -> bounded code.
 fn platform_error_code(bytes: &[u8]) -> Option<String> {
     let doc: serde_json::Value = serde_json::from_slice(bytes).ok()?;
@@ -605,28 +609,28 @@ fn platform_error_code(bytes: &[u8]) -> Option<String> {
 /// code is normalized to `platform`, and the code itself goes in detail/log.
 fn platform_reason(code: &str) -> &'static str {
     match code {
-        "VRT_QDISP_NO_CONSUMER" => "no_consumer",
-        "VRT_QDISP_UNKNOWN_WORKER" => "unknown_worker",
-        "VRT_QDISP_WORKER_NOT_READY" => "not_ready",
+        "OF_QDISP_NO_CONSUMER" => "no_consumer",
+        "OF_QDISP_UNKNOWN_WORKER" => "unknown_worker",
+        "OF_QDISP_WORKER_NOT_READY" => "not_ready",
         // MIG-11: tenant mid-serialized-switch — platform error like
         // not_ready; the message leases release, attempts unspent.
-        "VRT_QDISP_SWITCHING" => "switching",
+        "OF_QDISP_SWITCHING" => "switching",
         // Scale-to-zero wake failures — all pre-delivery (consumer never
         // ran), platform errors with attempts unspent.
-        "VRT_QDISP_WAKE_TIMEOUT" => "wake_timeout",
-        "VRT_QDISP_WAKE_FAILED" => "wake_failed",
-        "VRT_QDISP_WAKE_CAPACITY" => "wake_capacity",
-        "VRT_QDISP_DELIVERY_FAILED" => "delivery_failed",
-        "VRT_QDISP_TIMEOUT" => "host_timeout",
-        "VRT_QDISP_OVERSIZED" => "oversized",
-        "VRT_QDISP_MALFORMED" => "bad_request",
-        "VRT_QDISP_INTERNAL" => "internal",
+        "OF_QDISP_WAKE_TIMEOUT" => "wake_timeout",
+        "OF_QDISP_WAKE_FAILED" => "wake_failed",
+        "OF_QDISP_WAKE_CAPACITY" => "wake_capacity",
+        "OF_QDISP_DELIVERY_FAILED" => "delivery_failed",
+        "OF_QDISP_TIMEOUT" => "host_timeout",
+        "OF_QDISP_OVERSIZED" => "oversized",
+        "OF_QDISP_MALFORMED" => "bad_request",
+        "OF_QDISP_INTERNAL" => "internal",
         _ => "platform",
     }
 }
 
 /// <=256B log snippet: keep printable ASCII only (control characters -> '.'). The response body is
-/// generated/passed through by vrt-host and does not contain the message body; still sanitized as untrusted input.
+/// generated/passed through by of-host and does not contain the message body; still sanitized as untrusted input.
 fn snippet(bytes: &[u8]) -> String {
     bytes
         .iter()
@@ -759,10 +763,10 @@ pub struct DispatchTickOutcome {
     pub dispatched: usize,
     /// Number of queues rejected this tick because someone else holds the lease.
     pub lease_lost: usize,
-    /// Number of claims with vrt-sql/transport errors.
+    /// Number of claims with of-sql/transport errors.
     pub claim_errors: usize,
     /// Number of queues where this side holds the lease (claim succeeded, including empty batches) -- basis for the T37b-r leader-election log /
-    /// `vrt_queue_dispatcher_lease`.
+    /// `of_queue_dispatcher_lease`.
     pub lease_held: usize,
 }
 
@@ -1574,7 +1578,7 @@ async fn settle(
 }
 
 // ---------------------------------------------------------------------------
-// Tests -- in-process fake vrt-sql (implements semantics per the wire.rs endpoint shapes: dispatch lease
+// Tests -- in-process fake of-sql (implements semantics per the wire.rs endpoint shapes: dispatch lease
 // CAS, message lease_id/attempts/lease_expiry, idempotent send) + memory invoker,
 // covering T37b acceptance: outcome branches / delay precedence / DLQ forwarding and unreachability /
 // dispatch lease exclusivity / stale settlement rejected / slow consumer fairness / redelivery after a crash before settlement.
@@ -1645,7 +1649,7 @@ mod tests {
                 axum::http::StatusCode::SERVICE_UNAVAILABLE,
                 Json(json!({
                     "success": false,
-                    "code": "VRT_UNAVAILABLE",
+                    "code": "OF_UNAVAILABLE",
                     "retryable": true
                 })),
             );
@@ -1656,7 +1660,7 @@ mod tests {
                 axum::http::StatusCode::SERVICE_UNAVAILABLE,
                 Json(json!({
                     "success": false,
-                    "code": "VRT_UNAVAILABLE",
+                    "code": "OF_UNAVAILABLE",
                     "retryable": true
                 })),
             );
@@ -1708,7 +1712,7 @@ mod tests {
                             axum::http::StatusCode::CONFLICT,
                             Json(json!({
                                 "success": false,
-                                "code": "VRT_QUEUE_DISPATCH_LEASE",
+                                "code": "OF_QUEUE_DISPATCH_LEASE",
                                 "error": format!("queue dispatch lease held by {h} until {exp}"),
                                 "retryable": false
                             })),
@@ -1786,7 +1790,7 @@ mod tests {
                             return (
                                 axum::http::StatusCode::CONFLICT,
                                 Json(
-                                    json!({"success": false, "code": "VRT_QUEUE_LEASE_LOST", "retryable": false}),
+                                    json!({"success": false, "code": "OF_QUEUE_LEASE_LOST", "retryable": false}),
                                 ),
                             )
                         }
@@ -1830,7 +1834,7 @@ mod tests {
             }
             _ => (
                 axum::http::StatusCode::NOT_FOUND,
-                Json(json!({"success": false, "code": "VRT_NOOP"})),
+                Json(json!({"success": false, "code": "OF_NOOP"})),
             ),
         }
     }
@@ -1885,7 +1889,7 @@ mod tests {
             }]
         }))
         .unwrap()
-}
+    }
 
     fn assignments() -> BTreeMap<String, PodAssignment> {
         let mut m = BTreeMap::new();
@@ -2027,16 +2031,19 @@ mod tests {
     #[test]
     fn bug2_sql_client_endpoint_policy() {
         let mk = |a: &str| QueueSqlClient::new(a, b"s".to_vec(), Duration::from_secs(1));
-        assert!(mk("http://vrt-sql.vrt-system.svc:8082").is_ok());
+        assert!(mk("http://of-sql.of-system.svc:8082").is_ok());
         assert!(mk("http://127.0.0.1:8082").is_ok());
         assert!(mk("http://example.com:8082").is_err());
         assert!(mk("http://127.0.0.1.evil.test:8082").is_err());
         assert!(mk("http://10.1.2.3:8082").is_err());
         // standalone policy unchanged (operator-configured internal name)
-        assert!(
-            QueueSqlClient::with_policy("http://vrt-sql:8090", b"s".to_vec(), Duration::from_secs(1), false)
-                .is_ok()
-        );
+        assert!(QueueSqlClient::with_policy(
+            "http://of-sql:8090",
+            b"s".to_vec(),
+            Duration::from_secs(1),
+            false
+        )
+        .is_ok());
     }
 
     fn dispatcher(
@@ -2949,14 +2956,14 @@ mod tests {
         assert_eq!(world.lock().unwrap().queues[QID].msgs["m1"].attempts, 0);
     }
 
-    /// T37b-r: dispatcher must recover after the vrt-sql process
+    /// T37b-r: dispatcher must recover after the of-sql process
     /// restarts — claim errors during the outage, delivery resumes
     /// with the SAME durable state once the listener is back.
     #[tokio::test]
     async fn recovers_after_sql_restart() {
         // Bind a fixed port once; the "process" is killed by dropping
         // the listener, then restarted on the same port with the SAME
-        // Shared world (vrt-sql persists queue state on disk).
+        // Shared world (of-sql persists queue state on disk).
         let world: Shared = Arc::new(StdMutex::new(FakeWorld::default()));
         let mk_app = |w: &Shared| {
             axum::Router::new()
@@ -3153,25 +3160,25 @@ mod tests {
         assert_eq!(inv.calls.load(Ordering::Relaxed), 1);
     }
 
-    /// T37b-r4: real vrt-sql process + SIGTERM restart -- e2e field timing:
-    /// dispatcher already holds the dispatch lease -> `restart vrt-sql` -> producer send ->
+    /// T37b-r4: real of-sql process + SIGTERM restart -- e2e field timing:
+    /// dispatcher already holds the dispatch lease -> `restart of-sql` -> producer send ->
     /// delivery within a bounded time. The fake in `recovers_after_sql_restart` only simulates the
     /// wire shape and does not cover the real engine/registry/lease file/ServiceAuth
     /// rebuild path -- this test assembles the production `QueueSqlClient` + `QueueDispatcher`
     /// (the host/workerd delivery side is covered separately by the real_workerd_queue_consumer
-    /// smoke). The vrt-sql binary is located with the same convention as d1_smoke
-    /// (`VRT_SQL_BIN` or ../target/debug/vrt-sql).
+    /// smoke). The of-sql binary is located with the same convention as d1_smoke
+    /// (`OF_SQL_BIN` or ../target/debug/of-sql).
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn real_vrt_sql_restart_mid_dispatch_recovers() {
+    async fn real_of_sql_restart_mid_dispatch_recovers() {
         use std::os::unix::process::CommandExt;
         use std::path::{Path, PathBuf};
         use std::process::{Child, Command, Stdio};
 
-        fn vrt_sql_bin() -> PathBuf {
-            if let Ok(p) = std::env::var("VRT_SQL_BIN") {
+        fn of_sql_bin() -> PathBuf {
+            if let Ok(p) = std::env::var("OF_SQL_BIN") {
                 return PathBuf::from(p);
             }
-            Path::new(env!("CARGO_MANIFEST_DIR")).join("../target/debug/vrt-sql")
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../target/debug/of-sql")
         }
         fn free_port() -> u16 {
             std::net::TcpListener::bind("127.0.0.1:0")
@@ -3209,9 +3216,9 @@ mod tests {
                     "allowSameDeviceDurability": true
                 }
             });
-            let cfg_path = dir.join("vrt-sql.json");
+            let cfg_path = dir.join("of-sql.json");
             std::fs::write(&cfg_path, cfg.to_string()).unwrap();
-            Command::new(vrt_sql_bin())
+            Command::new(of_sql_bin())
                 .args(["serve", "--config"])
                 .arg(&cfg_path)
                 .process_group(0)
@@ -3219,7 +3226,7 @@ mod tests {
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
                 .spawn()
-                .expect("spawn vrt-sql")
+                .expect("spawn of-sql")
         }
         fn wait_ready(port: u16) -> bool {
             for _ in 0..200 {
@@ -3240,10 +3247,10 @@ mod tests {
             }
         }
 
-        let bin = vrt_sql_bin();
+        let bin = of_sql_bin();
         assert!(
             bin.exists(),
-            "vrt-sql binary missing at {}; run `cargo build -p vrt-sql` or set VRT_SQL_BIN",
+            "of-sql binary missing at {}; run `cargo build -p of-sql` or set OF_SQL_BIN",
             bin.display()
         );
         let tmp = tempfile::TempDir::new().unwrap();
@@ -3253,20 +3260,28 @@ mod tests {
         let addr = format!("http://127.0.0.1:{port}");
 
         let mut sql1 = Reap(spawn_sql(&dir, port));
-        assert!(wait_ready(port), "vrt-sql never listened on {port}");
+        assert!(wait_ready(port), "of-sql never listened on {port}");
 
-        let client =
-            QueueSqlClient::new(&addr, b"test-secret-test-secret-test-secret-0002".to_vec(), Duration::from_secs(5)).unwrap();
+        let client = QueueSqlClient::new(
+            &addr,
+            b"test-secret-test-secret-test-secret-0002".to_vec(),
+            Duration::from_secs(5),
+        )
+        .unwrap();
         let inv = Arc::new(AlwaysOk {
             calls: AtomicU64::new(0),
         });
         let d = QueueDispatcher::new(
             Arc::new(
-                QueueSqlClient::new(&addr, b"test-secret-test-secret-test-secret-0002".to_vec(), Duration::from_secs(5))
-                    .unwrap(),
+                QueueSqlClient::new(
+                    &addr,
+                    b"test-secret-test-secret-test-secret-0002".to_vec(),
+                    Duration::from_secs(5),
+                )
+                .unwrap(),
             ),
             inv.clone(),
-            cfg("vrt-serve"),
+            cfg("of-serve"),
         )
         .unwrap();
         let desired = desired_with(json!([{"queueId": QID, "queueName": "q"}]));
@@ -3279,7 +3294,7 @@ mod tests {
             .await;
         assert_eq!(out.lease_held, 1, "first claim must acquire dispatch lease");
 
-        // 2) SIGTERM (e2e `restart vrt-sql`) -- ticks within the shutdown window may
+        // 2) SIGTERM (e2e `restart of-sql`) -- ticks within the shutdown window may
         //    fail, but after the process recovers the dispatcher must continue and not hang.
         unsafe { libc::kill(-(sql1.0.id() as i32), libc::SIGTERM) };
         let _ = sql1.0.wait();
@@ -3291,7 +3306,7 @@ mod tests {
             "claim during outage must not fake lease"
         );
         let mut sql2 = Reap(spawn_sql(&dir, port));
-        assert!(wait_ready(port), "vrt-sql never re-listened on {port}");
+        assert!(wait_ready(port), "of-sql never re-listened on {port}");
 
         // 3) producer send -- real signed wire (arrives after the restart).
         let send = client
@@ -3345,7 +3360,7 @@ mod tests {
             .call(
                 QID,
                 "claim",
-                &json!({"holderId":"vrt-serve","holderTtlMs":15000,
+                &json!({"holderId":"of-serve","holderTtlMs":15000,
                         "max":10,"leaseTtlMs":60000}),
             )
             .await
@@ -3365,7 +3380,7 @@ mod tests {
             .call(
                 QID,
                 "claim",
-                &json!({"holderId":"vrt-serve","holderTtlMs":15000,
+                &json!({"holderId":"of-serve","holderTtlMs":15000,
                         "max":10,"leaseTtlMs":60000}),
             )
             .await
@@ -3582,10 +3597,10 @@ mod tests {
 
     #[tokio::test]
     async fn typed_host_error_maps_to_platform_reason() {
-        // vrt-host typed error body ({delivered:false,error:{code}}) ->
+        // of-host typed error body ({delivered:false,error:{code}}) ->
         // bounded platform reason + detail carries the code -- not parsed as
         // QueueOutcome (the all-default parse would swallow the error body).
-        let code = "VRT_QDISP_NO_CONSUMER";
+        let code = "OF_QDISP_NO_CONSUMER";
         let app = axum::Router::new().route(
             "/v1/queue/dispatch",
             axum::routing::post(move || async move {
@@ -3617,7 +3632,7 @@ mod tests {
     }
 
     /// Contract vector: QueueOutcome classification table (consumer_ran vs platform) --
-    /// semantic drift between the dispatcher and the facade/vrt-host sides is caught by this table.
+    /// semantic drift between the dispatcher and the facade/of-host sides is caught by this table.
     #[test]
     fn outcome_classification_vectors() {
         // consumer ran -> normal settlement
@@ -3640,25 +3655,22 @@ mod tests {
         ] {
             assert!(!consumer_ran(&outcome(v.clone())), "{v}");
         }
-        // vrt-host typed error code -> bounded reason (closed label set)
-        assert_eq!(platform_reason("VRT_QDISP_NO_CONSUMER"), "no_consumer");
+        // of-host typed error code -> bounded reason (closed label set)
+        assert_eq!(platform_reason("OF_QDISP_NO_CONSUMER"), "no_consumer");
         // MIG-11: switching is classed as a platform error (attempts not consumed).
-        assert_eq!(platform_reason("VRT_QDISP_SWITCHING"), "switching");
-        assert_eq!(platform_reason("VRT_QDISP_WAKE_TIMEOUT"), "wake_timeout");
-        assert_eq!(platform_reason("VRT_QDISP_WAKE_FAILED"), "wake_failed");
-        assert_eq!(platform_reason("VRT_QDISP_WAKE_CAPACITY"), "wake_capacity");
-        assert_eq!(
-            platform_reason("VRT_QDISP_UNKNOWN_WORKER"),
-            "unknown_worker"
-        );
-        assert_eq!(platform_reason("VRT_QDISP_ANYTHING_ELSE"), "platform");
+        assert_eq!(platform_reason("OF_QDISP_SWITCHING"), "switching");
+        assert_eq!(platform_reason("OF_QDISP_WAKE_TIMEOUT"), "wake_timeout");
+        assert_eq!(platform_reason("OF_QDISP_WAKE_FAILED"), "wake_failed");
+        assert_eq!(platform_reason("OF_QDISP_WAKE_CAPACITY"), "wake_capacity");
+        assert_eq!(platform_reason("OF_QDISP_UNKNOWN_WORKER"), "unknown_worker");
+        assert_eq!(platform_reason("OF_QDISP_ANYTHING_ELSE"), "platform");
         // platform_error_code only recognizes the {delivered:false,error:{code}} shape
         assert_eq!(
             platform_error_code(
-                br#"{"delivered":false,"error":{"code":"VRT_QDISP_TIMEOUT","message":"x"}}"#
+                br#"{"delivered":false,"error":{"code":"OF_QDISP_TIMEOUT","message":"x"}}"#
             )
             .as_deref(),
-            Some("VRT_QDISP_TIMEOUT")
+            Some("OF_QDISP_TIMEOUT")
         );
         assert!(platform_error_code(br#"{"outcome":"ok","ackAll":true}"#).is_none());
         assert!(platform_error_code(b"not json").is_none());
@@ -3668,7 +3680,7 @@ mod tests {
         .is_none());
     }
 
-    /// MIG-11: vrt-host typed 503 `{code:"VRT_QDISP_SWITCHING"}` →
+    /// MIG-11: of-host typed 503 `{code:"OF_QDISP_SWITCHING"}` →
     /// `DeliveryError.reason == "switching"` -- platform error semantics,
     /// the dispatcher releases the lease without consuming attempts.
     #[tokio::test]
@@ -3681,7 +3693,7 @@ mod tests {
                     [("retry-after", "1")],
                     axum::Json(json!({
                         "delivered": false,
-                        "error": {"code": "VRT_QDISP_SWITCHING", "message": "switching"}
+                        "error": {"code": "OF_QDISP_SWITCHING", "message": "switching"}
                     })),
                 )
             }),
@@ -3702,7 +3714,7 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(err.reason, "switching");
-        assert!(err.detail.unwrap().contains("VRT_QDISP_SWITCHING"));
+        assert!(err.detail.unwrap().contains("OF_QDISP_SWITCHING"));
     }
 
     /// MIG-11: dispatcher-level proof -- a DeliveryError with `reason:"switching"`
@@ -3724,7 +3736,7 @@ mod tests {
                 if self.fail.load(Ordering::Relaxed) {
                     Err(DeliveryError {
                         reason: "switching",
-                        detail: Some("status=503 code=VRT_QDISP_SWITCHING".into()),
+                        detail: Some("status=503 code=OF_QDISP_SWITCHING".into()),
                     })
                 } else {
                     Ok(outcome(json!({"outcome":"ok","ackAll":true})))

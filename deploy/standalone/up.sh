@@ -2,7 +2,7 @@
 # up.sh — bring the standalone stack up, and on failure print WHY.
 #
 # Docker Compose's `up --wait` only reports
-#   Container vrt-standalone-vrt-sql-1 is unhealthy
+#   Container of-standalone-of-sql-1 is unhealthy
 # — the actual startup error lives in that container's logs. This
 # wrapper runs the same bring-up the conformance gate runs and, when it
 # fails, dumps `docker compose ps -a` plus the last 200 log lines of
@@ -32,7 +32,7 @@ if [ -n "${COMPOSE_EXTRA:-}" ]; then
 fi
 
 # `bad_services` prints the services that are unhealthy or exited
-# non-zero. `vrt-init` exits 0 by design and must not be reported.
+# non-zero. `of-init` exits 0 by design and must not be reported.
 bad_services() {
   "${DC[@]}" ps -a --format '{{.Service}}|{{.Health}}|{{.ExitCode}}' 2>/dev/null \
     | awk -F'|' '$2 == "unhealthy" || ($3 != "" && $3 != "0") { print $1 }'

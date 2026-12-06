@@ -7,7 +7,7 @@ set -euo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT="$(cd "$HERE/../.." && pwd)"
-PROJECT="${COMPOSE_PROJECT:-vrt-alerts-e2e-$$}"
+PROJECT="${COMPOSE_PROJECT:-of-alerts-e2e-$$}"
 DC=(docker compose -f "$HERE/docker-compose.yml" -p "$PROJECT")
 
 export VM_BIND=127.0.0.1 VM_PORT="${VM_PORT:-18428}"

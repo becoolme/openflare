@@ -17,10 +17,10 @@ pnpm install
 # impossible-allocation fail-closed, real-example parity
 node spike/config-sandbox/verify.mjs --workerd /path/to/workerd
 
-# Rust integration matrix (self-skips without VRT_WORKERD_BIN; CI sets
-# VRT_REQUIRE_WORKERD=1 so the real-workerd job fails instead of skipping)
-VRT_WORKERD_BIN=/path/to/workerd \
-  cargo test -p vrt-local --test config_sandbox
+# Rust integration matrix (self-skips without OF_WORKERD_BIN; CI sets
+# OF_REQUIRE_WORKERD=1 so the real-workerd job fails instead of skipping)
+OF_WORKERD_BIN=/path/to/workerd \
+  cargo test -p of-local --test config_sandbox
 ```
 
 `verify.mjs` drives the two production helpers directly

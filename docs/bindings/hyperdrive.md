@@ -11,36 +11,36 @@ proxy — real credentials never enter the isolate.
 ```toml
 [[hyperdrive]]
 binding = "DB"
-database_tenant = "my-db"   # required — a vrt database tenant name
+database_tenant = "my-db"   # required — a of database tenant name
 id = "cf-hyperdrive-id"     # accepted, never used as an identity
 ```
 
 `database_tenant` is an OpenFlare extension (not a Cloudflare key): it
-names a `vrt` DatabaseTenant resolved server-side — lowercase letters,
+names a `of` DatabaseTenant resolved server-side — lowercase letters,
 digits, `-`/`_`, ≤ 63 chars.
 
 ## Where it runs
 
 - The worker sees a `json` binding
   `{connectionString, host, port, user, password, database}` whose host
-  is a platform-minted unresolvable `hd<hex24>.hyperdrive.vrt.internal`
-  name (`vrt-config/src/capnp.rs`, MIG-15).
+  is a platform-minted unresolvable `hd<hex24>.hyperdrive.of.internal`
+  name (`of-config/src/capnp.rs`, MIG-15).
 - The tenant's egress policy gains the synthetic host as an internal TCP
-  target; `connect()`/`postgres` drivers land on `vrt-provider`'s
+  target; `connect()`/`postgres` drivers land on `of-provider`'s
   `pg_proxy` listener (loopback only — `pgproxy.listen` must be a
   loopback address or config load fails).
-- `vrt-provider` proxies the Postgres wire protocol to the real upstream
+- `of-provider` proxies the Postgres wire protocol to the real upstream
   using the credential payload held under `credentialRef`
-  (`vrtpgcred:<id>` in `secrets/pg-credentials.json`) — the isolate only
+  (`ofpgcred:<id>` in `secrets/pg-credentials.json`) — the isolate only
   ever sees placeholder credentials.
 
 ## Backends
 
-Postgres upstreams only, through `vrt-provider`'s `pg_proxy` listener.
+Postgres upstreams only, through `of-provider`'s `pg_proxy` listener.
 The listener plus per-session limits are configured in `[pgProxy]`
 (`connectTimeoutMs`, `idleTimeoutMs` 90 s, `maxSessionMs` 1 h,
 `maxSessions` 256, `maxSessionsPerBinding` 8 — defaults in
-`vrt-provider/src/config.rs`).
+`of-provider/src/config.rs`).
 
 ### Upstream TLS (`sslmode`)
 
@@ -67,7 +67,7 @@ root store (Mozilla roots, same source as the provider's other TLS
 egress) — it is never additive, or pinning would be meaningless. A
 present-but-unparseable pin fails the connection closed.
 
-Security properties enforced in `vrt-provider/src/pgwire.rs`:
+Security properties enforced in `of-provider/src/pgwire.rs`:
 
 - No silent downgrade. Once the server answers `S` to the SSLRequest,
   every TLS failure is terminal even under `prefer` — plaintext retry
@@ -86,7 +86,7 @@ Security properties enforced in `vrt-provider/src/pgwire.rs`:
 - `verify-full` uses the origin host verbatim as the expected name:
   IP literals match IP SANs, anything else must be a valid DNS name.
 - TLS failures surface as a typed session error
-  (`vrt pgproxy PG_UPSTREAM_TLS`), distinct from connect/auth failures
+  (`of pgproxy PG_UPSTREAM_TLS`), distinct from connect/auth failures
   — a mismatched origin TLS posture is debuggable at the client.
 - Pool keys include the sslmode and the CA pin: a `verify-full`
   session never inherits a plaintext or differently-verified parked
@@ -121,7 +121,7 @@ resetOnReturn = true              # DISCARD ALL before reuse
 Every value is validated at load: `maxConnections` must be 1..=1024,
 `acquireTimeoutMs`/`idleTimeoutMs` 100..=300000 ms, `maxLifetimeMs`
 1000..=2592000000 ms. A zero, negative, out-of-range or unknown key fails
-startup (`VRT_CONFIG_INVALID` or a TOML decode error) instead of falling
+startup (`OF_CONFIG_INVALID` or a TOML decode error) instead of falling
 back to a default, and `[hyperdrive]` without `[pgProxy]` (or `[pgProxy]`
 without `[pg]`) is refused.
 
@@ -132,7 +132,7 @@ Semantics:
   shared connection between sessions (no transaction pooling), and there
   is no query or result cache.
 - **`maxConnections` is per process.** Standalone runs one
-  `vrt-provider`, so there it is the global ceiling. With `N` replicas
+  `of-provider`, so there it is the global ceiling. With `N` replicas
   the cluster-wide ceiling is `N x maxConnections`, i.e. PostgreSQL sees
   up to that many backend sessions from the cell.
 - **Over the cap is queued, then denied.** A session that cannot get a
@@ -162,16 +162,16 @@ Semantics:
   closed by the same sweeper interval as live sessions (5 s).
 
 Pool metrics (internal metrics listener):
-`vrt_provider_pgproxy_pool_in_use`, `vrt_provider_pgproxy_pool_idle`,
-`vrt_provider_pgproxy_pool_acquire_wait_ms`,
-`vrt_provider_pgproxy_pool_acquire_timeout_total`,
-`vrt_provider_pgproxy_pool_reset_failed_total`,
-`vrt_provider_pgproxy_pool_reused_total`,
-`vrt_provider_pgproxy_pool_opened_total`,
-`vrt_provider_pgproxy_pool_closed_total{reason}` with reason in
+`of_provider_pgproxy_pool_in_use`, `of_provider_pgproxy_pool_idle`,
+`of_provider_pgproxy_pool_acquire_wait_ms`,
+`of_provider_pgproxy_pool_acquire_timeout_total`,
+`of_provider_pgproxy_pool_reset_failed_total`,
+`of_provider_pgproxy_pool_reused_total`,
+`of_provider_pgproxy_pool_opened_total`,
+`of_provider_pgproxy_pool_closed_total{reason}` with reason in
 `broken|idle|lifetime|tenant_revoked`.
 
-The related `[[pg]]` binding (vrt-native) exposes a Neon-compatible
+The related `[[pg]]` binding (of-native) exposes a Neon-compatible
 query surface — `env.DB.query/.execute/.transaction` plus a `fetch`
 adapter — over `facade-pg` and the provider's
 `/internal/bindings/v1/pg/{bindingId}/sql` route. `env.DB.connect()` is
@@ -181,7 +181,7 @@ explicitly `BINDING_CAPABILITY_UNSUPPORTED`.
 
 - `database_tenant` is required and is an OpenFlare key — Cloudflare's
   account `id` is accepted and type-checked but never used as an
-  identity (the server mints `vrthd:<tenant>:<name>` binding ids).
+  identity (the server mints `ofhd:<tenant>:<name>` binding ids).
 - `localConnectionString` and `remote` are dev-only keys accepted and
   dropped.
 - Postgres wire protocol only — no MySQL.
@@ -202,7 +202,7 @@ In that mode `database_tenant` is interpreted as a plane Hyperdrive resource
 **name or server-minted id** in the deploy team and cell. This differs from
 standalone mode, where the same key names a provider-side database tenant
 credential entry. The plane never accepts credential material in the worker
-version: the binding carries only `vrtdb:<server-id>`, and the upstream TCP
+version: the binding carries only `ofdb:<server-id>`, and the upstream TCP
 credential is delivered to the cell through the render-inputs channel.
 
 Manage resources with:
@@ -235,8 +235,8 @@ references the resource.
 
 `hyperdrive[]` accepts `binding`, `id`, `database_tenant`,
 `localConnectionString`, `remote` — anything else (e.g.
-`hyperdrive_id`) → `VRT_CONFIG_UNSUPPORTED_FIELD`. A missing or
-malformed `database_tenant` → `VRT_CONFIG_INVALID`.
+`hyperdrive_id`) → `OF_CONFIG_UNSUPPORTED_FIELD`. A missing or
+malformed `database_tenant` → `OF_CONFIG_INVALID`.
 
 Provider-side pool exhaustion is surfaced over the wire, not as a
 generic failure: `SQLSTATE 53300` with the message
@@ -246,23 +246,23 @@ error.
 
 ## Examples and tests
 
-- `shared/vrt-project-config-vectors.json` — golden vectors covering
+- `shared/of-project-config-vectors.json` — golden vectors covering
   `hyperdrive` normalization (`hyperdrive binds by database_tenant`,
   `hyperdrive external id is never identity`, rejected cases).
-- `vrt-local/tests/local_ops.rs` — standalone Wrangler projection and
+- `of-local/tests/local_ops.rs` — standalone Wrangler projection and
   server-minted binding identity/credential reference.
-- `vrt-host/tests/common/hyperdrive.rs` — e2e harness for Hyperdrive
+- `of-host/tests/common/hyperdrive.rs` — e2e harness for Hyperdrive
   paths.
-- `vrt-provider/tests/pgproxy_pool.rs` — session pool against a real
+- `of-provider/tests/pgproxy_pool.rs` — session pool against a real
   PostgreSQL 16: backend reuse via `pg_backend_pid()`, `DISCARD ALL`
   state reset, `maxConnections = 1` queue timeout and tenant isolation.
-- `vrt-provider/tests/pgproxy_tls.rs` — sslmode against a real
+- `of-provider/tests/pgproxy_tls.rs` — sslmode against a real
   SSL-enabled PostgreSQL 16: `pg_stat_ssl` proof of the negotiated
   transport per mode, verify-full CA pinning, SCRAM over TLS.
-- `vrt-provider/src/pgwire.rs` (tests) — the full sslmode negotiation
+- `of-provider/src/pgwire.rs` (tests) — the full sslmode negotiation
   matrix against TLS-capable mock upstreams, including the no-downgrade-
   after-`S` guarantee.
-- `vrt-provider/tests/startup_config_rv72.rs` — `[hyperdrive.pool]`
+- `of-provider/tests/startup_config_rv72.rs` — `[hyperdrive.pool]`
   bounds, unknown keys and orphan sections fail closed.
 - `facade/test/pg.test.mjs` — `pg` facade contract tests.
 

@@ -2,7 +2,7 @@
 # Load OpenFlare's own example deployment TOMLs through the real config
 # loaders (the `deploy_toml` integration tests in each component crate).
 #
-# `VRT_DEPLOY_TOML_DIRS` looks for files named literally `<component>.toml`,
+# `OF_DEPLOY_TOML_DIRS` looks for files named literally `<component>.toml`,
 # while the examples are named `platform-<component>.toml` and
 # `standalone-<component>.toml`. Materialize one directory per family with
 # the looked-up name so both deployment modes are exercised side by side:
@@ -23,7 +23,7 @@ copy_family() {
     comp="$(basename "$f")"
     comp="${comp#"${prefix}"-}"
     case "$comp" in
-      vrt-host.toml | vrt-provider.toml | vrt-sql.toml | cell-controller.toml) ;;
+      of-host.toml | of-provider.toml | of-sql.toml | cell-controller.toml) ;;
       *) continue ;;
     esac
     mkdir -p "$TMP/$family"
@@ -41,8 +41,8 @@ if ! find "$TMP" -name '*.toml' | grep -q .; then
   exit 1
 fi
 
-VRT_DEPLOY_TOML_DIRS="$TMP/platform:$TMP/standalone" cargo test --offline \
-  -p vrt-host --test deploy_toml \
-  -p vrt-provider --test deploy_toml \
-  -p vrt-sql --test deploy_toml \
+OF_DEPLOY_TOML_DIRS="$TMP/platform:$TMP/standalone" cargo test --offline \
+  -p of-host --test deploy_toml \
+  -p of-provider --test deploy_toml \
+  -p of-sql --test deploy_toml \
   -p cell-controller --test deploy_toml

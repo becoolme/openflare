@@ -1,0 +1,22 @@
+# TLS router — every HTTPS request lands on of-host's ingress, which
+# routes by Host header to the owning worker. certResolver issues one
+# Let's Encrypt certificate per SNI hostname at first handshake
+# (on-demand; covers `of hostnames add` hosts and `[preview] domain`
+# subdomains without reloads).
+#
+# To restrict issuance to your own base domain, replace the catch-all
+# rule with e.g.:
+#   rule: "HostSuffix(`.apps.example.com`) || Host(`example.com`)"
+http:
+  routers:
+    of-ingress:
+      rule: "PathPrefix(`/`)"
+      entryPoints: [websecure]
+      service: of-ingress
+      tls:
+        certResolver: le
+  services:
+    of-ingress:
+      loadBalancer:
+        servers:
+          - url: "http://of-host:8080"

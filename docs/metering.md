@@ -7,20 +7,20 @@ do not change the wire contract.
 
 ## Where it runs
 
-`cell-controller` scrapes each `[[pods]]` vrt-host's Prometheus text
+`cell-controller` scrapes each `[[pods]]` of-host's Prometheus text
 (`GET {base}/metrics`), computes deltas against the previous scrape, aggregates
 per worker, and pushes one batch per pod to
-`POST {control-plane}/api/internal/clusters/{cell}/vrt/meter/batch` with the
+`POST {control-plane}/api/internal/clusters/{cell}/of/meter/batch` with the
 same scoped cell token as the log shipper. See
 [`cell-controller/src/meter.rs`](../cell-controller/src/meter.rs).
 
 | Metric family | Meter field |
 | --- | --- |
-| `vrt_worker_requests_total` | `requests` (summed across `status_class`) |
-| `vrt_worker_request_bytes_total` / `vrt_worker_response_bytes_total` | `requestBytes` / `responseBytes` |
-| `vrt_worker_subrequests_total` | `subrequests.<binding_type>` |
-| `vrt_worker_cron_invocations_total` | `cronInvocations` |
-| `vrt_worker_exceptions_total` | `errors` |
+| `of_worker_requests_total` | `requests` (summed across `status_class`) |
+| `of_worker_request_bytes_total` / `of_worker_response_bytes_total` | `requestBytes` / `responseBytes` |
+| `of_worker_subrequests_total` | `subrequests.<binding_type>` |
+| `of_worker_cron_invocations_total` | `cronInvocations` |
+| `of_worker_exceptions_total` | `errors` |
 
 Counters are incremented on the platform-trusted path (host ingress proxy and
 provider dispatch); worker code cannot write them.
@@ -28,11 +28,11 @@ provider dispatch); worker code cannot write them.
 ## Delta semantics
 
 - The runtime sends **deltas**, never cumulative values.
-- A sample lower than the previous one is a **counter reset** (vrt-host
+- A sample lower than the previous one is a **counter reset** (of-host
   restart): its full value becomes the delta.
 - Series whose `worker_id` was folded to `_overflow` by the metrics registry's
   cardinality budget are **skipped** (their baseline still advances) and counted
-  in `vrt_cell_meter_overflow_dropped_total`. They are not attributable to a
+  in `of_cell_meter_overflow_dropped_total`. They are not attributable to a
   real worker.
 
 ## Batch contract
@@ -40,7 +40,7 @@ provider dispatch); worker code cannot write them.
 ```json
 {
   "schemaVersion": 1,
-  "podId": "vrt-host-…",
+  "podId": "of-host-…",
   "bootId": "cell-…-pid",
   "seq": 12,
   "windowStart": "2026-11-26T10:00:00.000Z",
@@ -78,9 +78,9 @@ worker row; the cell neither sends nor knows team ids. `cpuMs` is omitted
 
 | Metric | Meaning |
 | --- | --- |
-| `vrt_cell_meter_push_total{outcome}` | `pushed` / `scrape_failed` / `push_failed` |
-| `vrt_cell_meter_entries_total` | worker entries accepted by the control plane |
-| `vrt_cell_meter_overflow_dropped_total` | samples skipped because of `_overflow` folding |
+| `of_cell_meter_push_total{outcome}` | `pushed` / `scrape_failed` / `push_failed` |
+| `of_cell_meter_entries_total` | worker entries accepted by the control plane |
+| `of_cell_meter_overflow_dropped_total` | samples skipped because of `_overflow` folding |
 
 ## Limitations
 

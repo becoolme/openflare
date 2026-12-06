@@ -11,18 +11,18 @@
 //!   (kind/scope/expiry/signature/revision fence) with typed rejections.
 //! - [`assign`]: deterministic worker→Pod assignment (rendezvous hashing)
 //!   and per-Pod filtered `ComputeDesired` documents — the
-//!   `vrt-host` convergence contract consumes `&ComputeDesired` unchanged.
+//!   `of-host` convergence contract consumes `&ComputeDesired` unchanged.
 //! - [`pod`]: `PodChannel` — delivery + readiness probe boundary.
 //! - [`ack`]: `AckSink` — typed `{revision, payloadDigest, status}` reports.
 //! - [`lease`]/[`cron`]: Cron leader election (`LeaseStore`) and the
 //!   deduplicated, lease-gated trigger runner.
 //! - [`health`]: `/healthz` + `/readyz` surface (fail-closed readiness).
-//! - [`manifest`]: `ManifestApplier` — typed sink for `vrt-config`
+//! - [`manifest`]: `ManifestApplier` — typed sink for `of-config`
 //!   generated NetworkPolicy YAML (interface + memory impl only).
 //! - [`controller`]: the reconcile/cron/probe loops tying it together.
 
-pub mod ae_query;
 pub mod ack;
+pub mod ae_query;
 pub mod alarm_index;
 pub mod alarm_wake;
 pub mod assign;
@@ -37,12 +37,11 @@ pub mod cronrun;
 pub mod d1_auto;
 pub mod d1ops;
 pub mod execset;
-pub mod kvops;
-pub mod r2ops;
 pub mod fence;
 pub mod file_channel;
 pub mod health;
 pub mod host_metrics;
+pub mod kvops;
 pub mod lease;
 pub mod lease_k8s;
 pub mod logs;
@@ -55,6 +54,7 @@ pub mod pod_exclusion;
 pub mod prod;
 pub mod queue_dispatch;
 pub mod queueops;
+pub mod r2ops;
 pub mod report;
 pub mod retry;
 pub mod source;

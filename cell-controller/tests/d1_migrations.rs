@@ -1,11 +1,11 @@
-//! D1 migration execution against the real signed vrt-sql engine path.
+//! D1 migration execution against the real signed of-sql engine path.
 
 use std::time::{Duration, Instant};
 
 use cell_controller::d1ops::{D1Op, D1OpKind, D1OpsExecutor, D1SqlConfig};
-use vrt_sql::engine::{EngineRegistry, ResultsFormat, SqlStmt, TxnCtx};
-use vrt_sql::service::ServiceAuth;
-use vrt_sql::wire::{self, AppState};
+use of_sql::engine::{EngineRegistry, ResultsFormat, SqlStmt, TxnCtx};
+use of_sql::service::ServiceAuth;
+use of_sql::wire::{self, AppState};
 
 const SECRET: &[u8] = b"d1-migrations-test-secret-0123456789abcdef";
 const SUCCESS_DB: &str = "01jqqm3b4y6zq8f0v2w5x7k9af";
@@ -15,7 +15,7 @@ async fn start_executor(
     tmp: &tempfile::TempDir,
 ) -> (D1OpsExecutor, std::sync::Arc<EngineRegistry>) {
     let secret_file = tmp.path().join("service.secret");
-    vrt_securefs::atomic_write(&secret_file, SECRET, 0o600).unwrap();
+    of_securefs::atomic_write(&secret_file, SECRET, 0o600).unwrap();
 
     let mut state = AppState::new(tmp.path().join("dbs"), [7u8; 32]);
     state.auth = Some(ServiceAuth::new(SECRET.to_vec()));
@@ -62,7 +62,7 @@ fn sql(sql: &str) -> SqlStmt {
 fn query(registry: &EngineRegistry, db: &str, statement: &str) -> serde_json::Value {
     let engine = registry
         .get_until(
-            vrt_sql::paths::ResourceKind::D1,
+            of_sql::paths::ResourceKind::D1,
             db,
             Instant::now() + Duration::from_secs(5),
         )

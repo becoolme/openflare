@@ -22,7 +22,7 @@
 //!
 //! Key material is derived from the cell signing seed with a distinct
 //! label (and persisted as `keys/preview-token.secret`, `0600`, so
-//! `vrt-host` can verify without holding the seed). Rotating the signing
+//! `of-host` can verify without holding the seed). Rotating the signing
 //! key therefore invalidates every outstanding preview token, which is
 //! the intended revocation story: tokens are stateless and cannot be
 //! revoked individually before expiry.
@@ -30,7 +30,7 @@
 use std::fmt;
 
 /// Query parameter (and cookie name) carrying the token.
-pub const TOKEN_PARAM: &str = "__vrt_preview_token";
+pub const TOKEN_PARAM: &str = "__of_preview_token";
 /// Wire version prefix.
 pub const TOKEN_VERSION: &str = "v1";
 /// Default token lifetime for URLs printed by `of` (one hour).
@@ -286,9 +286,7 @@ pub fn bootstrap_cookie(token: &str, now_unix_s: u64) -> String {
     let max_age = token_expiry(token)
         .map(|exp| exp.saturating_sub(now_unix_s))
         .unwrap_or(0);
-    format!(
-        "{TOKEN_PARAM}={token}; Path=/; Max-Age={max_age}; Secure; HttpOnly; SameSite=Lax"
-    )
+    format!("{TOKEN_PARAM}={token}; Path=/; Max-Age={max_age}; Secure; HttpOnly; SameSite=Lax")
 }
 
 #[cfg(test)]
@@ -325,46 +323,38 @@ mod tests {
 
     #[test]
     fn mints_and_verifies_for_the_exact_version_and_worker() {
-        let token = key().mint("vrt_abc", "w_42", 2_000);
+        let token = key().mint("of_abc", "w_42", 2_000);
         assert!(token.starts_with("v1.2000."));
-        assert_eq!(key().verify("vrt_abc", "w_42", &token, 1_000), Ok(()));
+        assert_eq!(key().verify("of_abc", "w_42", &token, 1_000), Ok(()));
         // Bound to the pair: neither dimension can be swapped.
         assert_eq!(
-            key().verify("vrt_other", "w_42", &token, 1_000),
+            key().verify("of_other", "w_42", &token, 1_000),
             Err(PreviewTokenError::Mismatch)
         );
         assert_eq!(
-            key().verify("vrt_abc", "w_other", &token, 1_000),
+            key().verify("of_abc", "w_other", &token, 1_000),
             Err(PreviewTokenError::Mismatch)
         );
         // A different key cannot verify.
         assert_eq!(
-            PreviewTokenKey::from_signing_seed(&[9u8; 32]).verify(
-                "vrt_abc",
-                "w_42",
-                &token,
-                1_000
-            ),
+            PreviewTokenKey::from_signing_seed(&[9u8; 32]).verify("of_abc", "w_42", &token, 1_000),
             Err(PreviewTokenError::Mismatch)
         );
     }
 
     #[test]
     fn expiry_is_signed_and_enforced() {
-        let token = key().mint("vrt_abc", "w_42", 2_000);
+        let token = key().mint("of_abc", "w_42", 2_000);
         assert_eq!(
-            key().verify("vrt_abc", "w_42", &token, 2_000),
+            key().verify("of_abc", "w_42", &token, 2_000),
             Err(PreviewTokenError::Expired),
             "expiry is exclusive"
         );
-        assert_eq!(
-            key().verify("vrt_abc", "w_42", &token, 1_999),
-            Ok(())
-        );
+        assert_eq!(key().verify("of_abc", "w_42", &token, 1_999), Ok(()));
         // Extending the expiry in the token breaks the MAC.
         let tampered = token.replacen("2000", "9999", 1);
         assert_eq!(
-            key().verify("vrt_abc", "w_42", &tampered, 1_000),
+            key().verify("of_abc", "w_42", &tampered, 1_000),
             Err(PreviewTokenError::Mismatch)
         );
     }
@@ -382,7 +372,7 @@ mod tests {
             &format!("v1.1.{}", "z".repeat(64)),
             &"a".repeat(MAX_TOKEN_LEN + 1),
         ] {
-            let err = key().verify("vrt_abc", "w_42", bad, 1);
+            let err = key().verify("of_abc", "w_42", bad, 1);
             assert!(
                 matches!(err, Err(PreviewTokenError::Malformed)),
                 "{bad:?} -> {err:?}"
@@ -393,22 +383,22 @@ mod tests {
     #[test]
     fn correctly_signed_but_overlong_lifetime_is_refused() {
         let now = 1_000;
-        let token = key().mint("vrt_abc", "w_42", now + MAX_TTL_SECS + 10_000);
+        let token = key().mint("of_abc", "w_42", now + MAX_TTL_SECS + 10_000);
         assert_eq!(
-            key().verify("vrt_abc", "w_42", &token, now),
+            key().verify("of_abc", "w_42", &token, now),
             Err(PreviewTokenError::TooLong)
         );
-        let max = key().mint("vrt_abc", "w_42", now + MAX_TTL_SECS);
-        assert_eq!(key().verify("vrt_abc", "w_42", &max, now), Ok(()));
+        let max = key().mint("of_abc", "w_42", now + MAX_TTL_SECS);
+        assert_eq!(key().verify("of_abc", "w_42", &max, now), Ok(()));
     }
 
     #[test]
     fn query_extraction_removes_only_the_token_parameter() {
-        let (token, rest) = take_from_query("a=1&__vrt_preview_token=v1.2.00ff&b=2");
+        let (token, rest) = take_from_query("a=1&__of_preview_token=v1.2.00ff&b=2");
         assert_eq!(token.as_deref(), Some("v1.2.00ff"));
         assert_eq!(rest, "a=1&b=2");
 
-        let (token, rest) = take_from_query("__vrt_preview_token=v1.2.00ff");
+        let (token, rest) = take_from_query("__of_preview_token=v1.2.00ff");
         assert_eq!(token.as_deref(), Some("v1.2.00ff"));
         assert!(rest.is_empty());
 
@@ -417,9 +407,7 @@ mod tests {
         assert_eq!(rest, "a=1");
 
         // Ambiguous duplicates are refused, and both pairs are dropped.
-        let (token, rest) = take_from_query(
-            "__vrt_preview_token=one&a=1&__vrt_preview_token=two",
-        );
+        let (token, rest) = take_from_query("__of_preview_token=one&a=1&__of_preview_token=two");
         assert_eq!(token, None);
         assert_eq!(rest, "a=1");
     }
@@ -427,15 +415,15 @@ mod tests {
     #[test]
     fn cookies_are_read_exactly_and_stripped_from_forwarding() {
         assert_eq!(
-            take_from_cookie("a=1; __vrt_preview_token=v1.2.00ff; b=2").as_deref(),
+            take_from_cookie("a=1; __of_preview_token=v1.2.00ff; b=2").as_deref(),
             Some("v1.2.00ff")
         );
-        assert_eq!(take_from_cookie("__vrt_preview_tokens=no"), None);
+        assert_eq!(take_from_cookie("__of_preview_tokens=no"), None);
         assert_eq!(
-            strip_cookie("a=1; __vrt_preview_token=v1.2.00ff; b=2").as_deref(),
+            strip_cookie("a=1; __of_preview_token=v1.2.00ff; b=2").as_deref(),
             Some("a=1; b=2")
         );
-        assert_eq!(strip_cookie("__vrt_preview_token=x"), None);
+        assert_eq!(strip_cookie("__of_preview_token=x"), None);
         assert_eq!(
             strip_cookie("a=1").as_deref(),
             Some("a=1"),
@@ -448,7 +436,7 @@ mod tests {
         let cookie = bootstrap_cookie("v1.2000.00ff", 1_400);
         assert_eq!(
             cookie,
-            "__vrt_preview_token=v1.2000.00ff; Path=/; Max-Age=600; Secure; HttpOnly; SameSite=Lax"
+            "__of_preview_token=v1.2000.00ff; Path=/; Max-Age=600; Secure; HttpOnly; SameSite=Lax"
         );
         assert!(bootstrap_cookie("garbage", 1).contains("Max-Age=0"));
     }

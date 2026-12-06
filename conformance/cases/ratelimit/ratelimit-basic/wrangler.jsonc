@@ -2,7 +2,7 @@
   "name": "conf-ratelimit-basic",
   "main": "worker.js",
   "compatibility_date": "2025-01-01",
-  "routes": ["conf-ratelimit-basic.vrt.local/*"],
+  "routes": ["conf-ratelimit-basic.of.local/*"],
   "ratelimits": [
     {
       "name": "LIMITER",

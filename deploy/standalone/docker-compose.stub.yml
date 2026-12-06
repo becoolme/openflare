@@ -7,15 +7,15 @@
 # file deliberately has NO stub default (a bare `up` fails closed
 # instead of silently rebuilding a stub image).
 # This overlay builds target `runtime-stub` — the prod image plus a
-# vrt-host compiled WITH dev-stub (the prod host refuses mode=stub).
+# of-host compiled WITH dev-stub (the prod host refuses mode=stub).
 # A distinct image tag keeps stub/prod images apart — `up` without
 # the overlay can never reuse a stub build.
 x-stub-image: &stub-image
-  image: vrt-standalone-stub:${VRT_IMAGE_TAG:-local}
+  image: of-standalone-stub:${OF_IMAGE_TAG:-local}
 
 services:
-  # vrt-init owns the single build — one args override covers the image.
-  vrt-init:
+  # of-init owns the single build — one args override covers the image.
+  of-init:
     <<: *stub-image
     build:
       target: runtime-stub
@@ -26,9 +26,9 @@ services:
       - --root
       - /data
       - --cell
-      - ${VRT_CELL:-local}
+      - ${OF_CELL:-local}
       - --tenant
-      - ${VRT_TENANT:-local}
+      - ${OF_TENANT:-local}
       - --mode
       - stub
       - --workerd
@@ -38,7 +38,7 @@ services:
       # Same dev-only exemption as the base file: the stub smoke stack
       # also keeps db + object store on one Docker device.
       - --dev-allow-same-device-durability
-  vrt: {<<: *stub-image}
-  vrt-host: {<<: *stub-image}
-  vrt-provider: {<<: *stub-image}
-  vrt-sql: {<<: *stub-image}
+  of: {<<: *stub-image}
+  of-host: {<<: *stub-image}
+  of-provider: {<<: *stub-image}
+  of-sql: {<<: *stub-image}
