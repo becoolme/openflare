@@ -187,13 +187,33 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         Some(cfg) if config.pods.len() == 1 => {
             let pod = &config.pods[0];
             match cell_controller::browserops::BrowserRunExecutor::connect(cfg, &pod.id) {
-                Ok(e) => Some(std::sync::Arc::new(
-                    e.with_exclusions(pod_exclusions.clone()).with_lease(
-                        cron_lease.clone(),
-                        config.cron_holder.clone(),
-                        cron_lease_ttl,
-                    ),
-                )),
+                Ok(mut e) => {
+                    // The artifact side channel uses the same scoped cell token as
+                    // desired/op pull. If it cannot be constructed the executor still
+                    // serves inline results and truthfully fails oversized ones.
+                    if let Ok(token) = std::fs::read_to_string(&config.token_file) {
+                        match cell_controller::browserops::HttpBrowserRunArtifactSink::new(
+                            &config.control_plane_url,
+                            &config.cell_id,
+                            token.trim().to_string(),
+                            std::time::Duration::from_secs(30),
+                        ) {
+                            Ok(sink) => {
+                                e = e.with_artifact_sink(std::sync::Arc::new(sink));
+                            }
+                            Err(error) => {
+                                tracing::error!(%error, "browser artifact sink init failed")
+                            }
+                        }
+                    }
+                    Some(std::sync::Arc::new(
+                        e.with_exclusions(pod_exclusions.clone()).with_lease(
+                            cron_lease.clone(),
+                            config.cron_holder.clone(),
+                            cron_lease_ttl,
+                        ),
+                    ))
+                }
                 Err(e) => {
                     tracing::error!(%e, "browser_run executor init failed — capability off");
                     None
