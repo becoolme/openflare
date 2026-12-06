@@ -320,6 +320,55 @@ fn export_modes_and_table_subsets() {
     assert_eq!(scalar(&dst, "SELECT COUNT(*) AS c FROM a"), 1);
 }
 
+/// Subset validation fails closed BEFORE any bytes stream: a requested table
+/// that does not exist is an error naming the missing tables, and internal
+/// names (sqlite_, _of_, _cf_) never count as existing.
+#[test]
+fn export_subset_missing_tables_fail_closed() {
+    let tmp = TempDir::new().unwrap();
+    let src = open(&tmp, "missing.sqlite");
+    batch(&src, &["CREATE TABLE a (id INTEGER PRIMARY KEY)"]).unwrap();
+
+    let subset: HashSet<String> = ["a".to_string(), "nope".to_string(), "zz".to_string()]
+        .into_iter()
+        .collect();
+    let mut buf: Vec<u8> = Vec::new();
+    let err = src
+        .export_sql_streaming(
+            &ctx(),
+            &mut buf,
+            &DumpOptions {
+                mode: DumpMode::Full,
+                tables: Some(&subset),
+                max_bytes: 64 * 1024 * 1024,
+            },
+        )
+        .unwrap_err();
+    let msg = err.to_string();
+    assert!(msg.contains("nope"), "missing tables named sorted: {msg}");
+    assert!(msg.contains("zz"), "missing tables named sorted: {msg}");
+    assert!(msg.find("nope").unwrap() < msg.find("zz").unwrap(), "sorted: {msg}");
+    assert!(buf.is_empty(), "validation precedes streaming, no torn bytes");
+
+    // Internal bookkeeping tables exist physically in every database file
+    // (_of_dedup is created by the engine itself) yet must never satisfy a
+    // subset -- they are not user data, so the prefix filtering is what this
+    // assertion actually proves.
+    let internal: HashSet<String> = ["_of_dedup".to_string()].into_iter().collect();
+    let err = src
+        .export_sql_streaming(
+            &ctx(),
+            &mut buf,
+            &DumpOptions {
+                mode: DumpMode::Full,
+                tables: Some(&internal),
+                max_bytes: 64 * 1024 * 1024,
+            },
+        )
+        .unwrap_err();
+    assert!(err.to_string().contains("_of_dedup"), "internal names never exist: {err}");
+}
+
 /// Fail-closed cap: an export that would exceed max_bytes errors instead of
 /// producing a truncated artifact.
 #[test]
