@@ -1273,6 +1273,7 @@ fn gather_dir_with(
                 .filter(|p| p.starts_with(&worker_canonical))
         })
         .flatten();
+    let main_rel = meta.main_module.clone();
     let dot_roots = dot_roots(&meta);
     scan_dir(
         worker_dir,
@@ -1283,7 +1284,14 @@ fn gather_dir_with(
                 let canon = path
                     .canonicalize()
                     .unwrap_or_else(|_| worker_canonical.join(rel));
-                if canon.starts_with(root) {
+                // The entry itself is never "just an asset": framework
+                // adapters (astro `@astrojs/cloudflare`) legitimately
+                // place the worker inside the assets tree —
+                // `main = dist/_worker.js/index.js` with
+                // `assets.directory = dist` — so the exact entry path
+                // is exempt from the exclusion. Everything else under
+                // the assets root still scans as assets only.
+                if canon.starts_with(root) && rel != main_rel {
                     return Ok(());
                 }
             }

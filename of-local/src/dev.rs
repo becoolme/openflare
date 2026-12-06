@@ -196,7 +196,7 @@ pub async fn start(opts: DevOptions) -> Result<DevSession, LocalError> {
     let ports = DevPorts::alloc(&opts, dev_cfg.as_ref())?;
 
     write_dev_configs(&root, &key, &runtime, &ports)?;
-    deploy_once(
+    let first = deploy_once(
         &local,
         &config_dir,
         &meta,
@@ -205,7 +205,68 @@ pub async fn start(opts: DevOptions) -> Result<DevSession, LocalError> {
         // `.dev.vars` always resolves at the project root even when the
         // pack scans a vite build's dist/ output.
         &worker_dir,
-    )?;
+    );
+    // Framework adapters outside the vite-plugin family (astro's
+    // `@astrojs/cloudflare`) point `main` into build output that does
+    // not exist on a fresh checkout. When the entry is missing and the
+    // project carries a build script, build once and retry — the same
+    // convenience the vite path gets, without guessing at configs that
+    // were never going to build.
+    let first = match first {
+        Err(LocalError::Worker("main"))
+            if vite_out.is_none() && crate::viteproj::has_build_script(&worker_dir) =>
+        {
+            eprintln!("dev: entry not found — running project build (npm run build)");
+            crate::viteproj::run_build(&worker_dir)?;
+            deploy_once(
+                &local,
+                &config_dir,
+                &meta,
+                dev_cfg.as_ref(),
+                opts.env_name.as_deref(),
+                &worker_dir,
+            )
+        }
+        other => other,
+    };
+    first?;
+    // Watch integration for build-orchestrated projects: source edits
+    // must rebuild before redeploying, and the build output dir is
+    // excluded from the signature so the rebuild itself cannot loop
+    // the watcher.
+    let watch_build = if vite_out.is_some() {
+        let rel = config_dir
+            .strip_prefix(&worker_dir)
+            .ok()
+            .and_then(|r| r.components().next())
+            .map(|c| c.as_os_str().to_string_lossy().into_owned());
+        rel.map(|exclude| WatchBuild {
+            vite: true,
+            config_dir: config_dir.clone(),
+            exclude,
+        })
+    } else {
+        // Structural detection, independent of whether this boot
+        // needed the retry: a framework adapter project is
+        // build-orchestrated whenever `main` lives under a
+        // conventional output directory and a build script exists —
+        // otherwise a boot with a warm dist/ would silently redeploy
+        // stale output on every source edit.
+        const OUTPUT_DIRS: &[&str] = &["dist", "build", "out", ".output", ".open-next"];
+        let top = meta.main_module.split('/').next().unwrap_or("");
+        if crate::viteproj::has_build_script(&worker_dir)
+            && meta.main_module.contains('/')
+            && OUTPUT_DIRS.contains(&top)
+        {
+            Some(WatchBuild {
+                vite: false,
+                config_dir: worker_dir.clone(),
+                exclude: top.to_string(),
+            })
+        } else {
+            None
+        }
+    };
     let summary_bindings = binding_table(&meta);
     let worker_name = meta.name.clone();
 
@@ -294,6 +355,7 @@ pub async fn start(opts: DevOptions) -> Result<DevSession, LocalError> {
     let task = tokio::spawn(run_loop(
         root,
         worker_dir,
+        watch_build,
         serve_task,
         loop_stop,
         opts.no_watch,
@@ -349,9 +411,22 @@ fn start_log_tail(base: String, worker_id: String, color: bool) -> LogTailGuard 
 
 /// Session body after startup: forward serve's exit, honor the stop
 /// channel, and redeploy on stable file changes.
+/// Build-orchestrated projects (vite-plugin output, or a framework
+/// adapter whose `main` lives in build output): source edits rebuild
+/// before redeploying. `exclude` names the top-level output directory
+/// dropped from the watch signature so the rebuild cannot retrigger
+/// the watcher; `config_dir` is where config and pack inputs resolve
+/// after the build.
+struct WatchBuild {
+    vite: bool,
+    config_dir: PathBuf,
+    exclude: String,
+}
+
 async fn run_loop(
     root: PathBuf,
     worker_dir: PathBuf,
+    watch_build: Option<WatchBuild>,
     mut serve_task: tokio::task::JoinHandle<Result<(), LocalError>>,
     mut stop_rx: tokio::sync::watch::Receiver<bool>,
     no_watch: bool,
@@ -368,7 +443,11 @@ async fn run_loop(
             .unwrap_or_default()
     };
     let mut dot_roots = dot_roots_of(&worker_dir);
-    let mut sig = watch_signature(&worker_dir, &dot_roots);
+    let mut sig = sig_filtered(
+        &worker_dir,
+        &dot_roots,
+        watch_build.as_ref().map(|wb| wb.exclude.as_str()),
+    );
     let mut changed_at: Option<Instant> = None;
     let mut stopped = false;
     loop {
@@ -387,12 +466,13 @@ async fn run_loop(
                 // stopping its children — just wait for it above.
             }
             _ = &mut tick, if !no_watch && !stopped => {
-                let next = watch_signature(&worker_dir, &dot_roots);
+                let excl = watch_build.as_ref().map(|wb| wb.exclude.as_str());
+                let next = sig_filtered(&worker_dir, &dot_roots, excl);
                 if next != sig {
                     let roots = dot_roots_of(&worker_dir);
                     sig = if roots != dot_roots {
                         dot_roots = roots;
-                        watch_signature(&worker_dir, &dot_roots)
+                        sig_filtered(&worker_dir, &dot_roots, excl)
                     } else {
                         next
                     };
@@ -402,7 +482,23 @@ async fn run_loop(
                 if let Some(t) = changed_at {
                     if t.elapsed() >= WATCH_DEBOUNCE {
                         changed_at = None;
-                        redeploy(&root, &worker_dir, env_name.as_deref());
+                        // Build-orchestrated projects rebuild first —
+                        // the redeploy consumes the fresh output.
+                        let scan_dir = if let Some(wb) = &watch_build {
+                            let rebuilt = if wb.vite {
+                                crate::viteproj::prepare(&worker_dir).map(|_| ())
+                            } else {
+                                crate::viteproj::run_build(&worker_dir)
+                            };
+                            match rebuilt {
+                                Ok(()) => eprintln!("dev: rebuilt"),
+                                Err(e) => eprintln!("dev: rebuild failed: {e}"),
+                            }
+                            wb.config_dir.clone()
+                        } else {
+                            worker_dir.clone()
+                        };
+                        redeploy(&root, &scan_dir, env_name.as_deref(), &worker_dir);
                     }
                 }
             }
@@ -412,7 +508,7 @@ async fn run_loop(
 
 /// One deploy pass: `.dev.vars` → secret puts + var overrides, then
 /// `OfLocal::deploy`. Errors are surfaced, never fatal to the loop.
-fn redeploy(root: &Path, worker_dir: &Path, env_name: Option<&str>) {
+fn redeploy(root: &Path, worker_dir: &Path, env_name: Option<&str>, devvars_dir: &Path) {
     let local = match crate::OfLocal::open(root) {
         Ok(l) => l,
         Err(e) => {
@@ -441,7 +537,7 @@ fn redeploy(root: &Path, worker_dir: &Path, env_name: Option<&str>) {
         &meta,
         dev_cfg.as_ref(),
         env_name,
-        worker_dir,
+        devvars_dir,
     ) {
         Ok(_) => eprintln!("dev: reloaded {}", meta.name),
         Err(e) => eprintln!("dev: redeploy failed: {e}"),
@@ -1196,6 +1292,22 @@ async fn http_status(addr: &str, path: &str) -> Option<u16> {
 /// `.dev.vars`, config basenames count as triggers) plus `.of/`
 /// itself (the dev root must never trigger redeploys). Dot-dirs at or
 /// under a `worker_pkg::dot_roots` root are walked, like the scan.
+/// Watch signature with the build-output directory filtered out —
+/// for build-orchestrated projects the rebuild writes there, and
+/// without the filter the rebuild itself would retrigger the watcher.
+fn sig_filtered(
+    dir: &Path,
+    dot_roots: &[String],
+    exclude: Option<&str>,
+) -> BTreeMap<String, (u128, u64)> {
+    let mut m = watch_signature(dir, dot_roots);
+    if let Some(ex) = exclude {
+        let prefix = format!("{ex}/");
+        m.retain(|k, _| k != ex && !k.starts_with(&prefix));
+    }
+    m
+}
+
 fn watch_signature(dir: &Path, dot_roots: &[String]) -> BTreeMap<String, (u128, u64)> {
     let mut out = BTreeMap::new();
     let mut stack = vec![dir.to_path_buf()];
@@ -1430,6 +1542,27 @@ mod tests {
         std::fs::write(dir.join("a.js"), "changed-content").unwrap();
         let sig2 = watch_signature(&dir, &[]);
         assert_ne!(sig, sig2, "content change must flip the signature");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sig_filtered_drops_the_build_output_tree() {
+        let dir = tmpdir();
+        std::fs::write(dir.join("a.js"), "1").unwrap();
+        std::fs::create_dir_all(dir.join("dist/worker")).unwrap();
+        std::fs::write(dir.join("dist/worker/index.js"), "2").unwrap();
+        std::fs::create_dir_all(dir.join("distclient")).unwrap();
+        std::fs::write(dir.join("distclient/x.js"), "3").unwrap();
+        let sig = sig_filtered(&dir, &[], Some("dist"));
+        assert!(sig.contains_key("a.js"));
+        assert!(
+            sig.contains_key("distclient/x.js"),
+            "only the exact output dir is excluded, not same-prefix dirs"
+        );
+        assert!(!sig.keys().any(|k| k == "dist" || k.starts_with("dist/")));
+        // The unfiltered signature still sees the output — filtering is
+        // the only thing that drops it.
+        assert!(watch_signature(&dir, &[]).keys().any(|k| k.starts_with("dist/")));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

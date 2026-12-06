@@ -56,26 +56,7 @@ pub fn prepare(project_dir: &Path) -> Result<Option<PathBuf>, LocalError> {
     if !detect(project_dir) {
         return Ok(None);
     }
-    // The project's own build script is canonical — framework CLIs
-    // (react-router, next) wrap vite with required extra steps.
-    let out = std::process::Command::new("npm")
-        .arg("run")
-        .arg("build")
-        .arg("--silent")
-        .current_dir(project_dir)
-        .output()
-        .map_err(|e| LocalError::Op("dev", format!("vite build: cannot run npm: {e}")))?;
-    if !out.status.success() {
-        let tail = String::from_utf8_lossy(&out.stderr);
-        let tail = tail.lines().last().unwrap_or("build failed");
-        return Err(LocalError::Op(
-            "dev",
-            format!(
-                "vite project build failed: {}",
-                &tail[..tail.len().min(200)]
-            ),
-        ));
-    }
+    run_build(project_dir)?;
     locate_emitted_config(project_dir)
 }
 
@@ -231,6 +212,38 @@ fn hoist_emitted_config(dist: &Path, worker_dir: &Path) -> Result<(), LocalError
     std::fs::write(dist.join("wrangler.json"), out)
         .map_err(|e| LocalError::Op("dev", format!("write hoisted wrangler.json: {e}")))?;
     Ok(())
+}
+
+/// Run the project's own build script (`npm run build`). The script is
+/// canonical — framework CLIs (react-router, astro, next) wrap the
+/// underlying bundler with required extra steps. Shared by vite-plugin
+/// orchestration and the build-output retry path.
+pub fn run_build(project_dir: &Path) -> Result<(), LocalError> {
+    let out = std::process::Command::new("npm")
+        .arg("run")
+        .arg("build")
+        .arg("--silent")
+        .current_dir(project_dir)
+        .output()
+        .map_err(|e| LocalError::Op("dev", format!("build: cannot run npm: {e}")))?;
+    if !out.status.success() {
+        let tail = String::from_utf8_lossy(&out.stderr);
+        let tail = tail.lines().last().unwrap_or("build failed");
+        return Err(LocalError::Op(
+            "dev",
+            format!("project build failed: {}", &tail[..tail.len().min(200)]),
+        ));
+    }
+    Ok(())
+}
+
+/// `package.json` declares a `build` script.
+pub fn has_build_script(project_dir: &Path) -> bool {
+    std::fs::read_to_string(project_dir.join("package.json"))
+        .ok()
+        .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
+        .and_then(|pkg| pkg.get("scripts")?.get("build").map(|_| ()))
+        .is_some()
 }
 
 #[cfg(test)]
