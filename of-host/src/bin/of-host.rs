@@ -767,6 +767,7 @@ async fn run_async(
         &assembler,
         &ingress_state,
         &ctx,
+        Duration::ZERO,
     );
     of_host::status::write_status_file(
         &config.work_dir,
@@ -903,10 +904,12 @@ async fn run_async(
     loop {
         tokio::select! {
             _ = ticks.tick() => {
+                let tick_at = std::time::Instant::now();
                 if let Err(e) = desired_source2.reload().await {
                     tracing::warn!(error = %e, "snapshot reload failed; keeping previous");
                 }
-                converge_once(&mut host, desired_source2.as_ref(), &assembler, &ingress_state, &ctx);
+                let reload_elapsed = tick_at.elapsed();
+                converge_once(&mut host, desired_source2.as_ref(), &assembler, &ingress_state, &ctx, reload_elapsed);
                 host.reap_finished();
                 // T25/M2: snapshot the live tenant states to
                 // <workDir>/host-status.json so `of status` can see
@@ -964,6 +967,7 @@ fn converge_once(
     assembler: &Arc<dyn of_host::supervisor::TenantAssembler>,
     ingress_state: &Arc<IngressState>,
     ctx: &ConvergeCtx,
+    reload_elapsed: Duration,
 ) {
     match source.snapshot() {
         Ok(desired) => {
@@ -1032,7 +1036,9 @@ fn converge_once(
             // Converge BEFORE publishing the adopted revision: per-tenant
             // expected digests are updated synchronously inside converge,
             // so status.assigned never outruns the supervisor (T15/R2).
+            let converge_at = std::time::Instant::now();
             let outcome = host.converge(&effective, assembler);
+            let converge_elapsed = converge_at.elapsed();
             {
                 let mut st = ctx.status.write().unwrap_or_else(|e| e.into_inner());
                 st.revision = Some(desired.revision);
@@ -1048,6 +1054,8 @@ fn converge_once(
                     applied = outcome.applied.len(),
                     removed = outcome.removed.len(),
                     failed = outcome.failed.len(),
+                    reload_ms = reload_elapsed.as_millis() as u64,
+                    converge_ms = converge_elapsed.as_millis() as u64,
                     "converged"
                 );
             }

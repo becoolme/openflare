@@ -27,6 +27,48 @@ const DEFAULT_PORT: u16 = 8787;
 fn default_listen() -> String {
     std::net::SocketAddr::new(DEFAULT_IP, DEFAULT_PORT).to_string()
 }
+
+/// Per-phase wall-clock breakdown for the boot and redeploy paths.
+/// Printed under `--verbose` or `OF_DEV_TIMINGS=1` — the only way to
+/// tell which phase a slow boot or a slow swap is actually spending
+/// its time in (#300, #301).
+#[derive(Clone)]
+struct PhaseClock {
+    start: Instant,
+    last: Instant,
+    on: bool,
+}
+
+impl PhaseClock {
+    fn new(verbose: bool) -> Self {
+        let now = Instant::now();
+        Self {
+            start: now,
+            last: now,
+            on: verbose || timings_env(),
+        }
+    }
+
+    /// Close the current phase under `name`.
+    fn mark(&mut self, name: &str) {
+        let now = Instant::now();
+        if self.on {
+            eprintln!(
+                "dev: [timing] {name:<22} {:>7.3}s  (total {:.3}s)",
+                (now - self.last).as_secs_f64(),
+                (now - self.start).as_secs_f64()
+            );
+        }
+        self.last = now;
+    }
+}
+
+fn timings_env() -> bool {
+    matches!(
+        std::env::var("OF_DEV_TIMINGS").ok().as_deref(),
+        Some("1") | Some("true") | Some("yes") | Some("on")
+    )
+}
 /// Bound on waiting for `/readyz` after the children spawn.
 const READY_TIMEOUT: Duration = Duration::from_secs(90);
 /// File-watch poll cadence.
@@ -155,6 +197,7 @@ fn state_root(worker_dir: &Path) -> Result<PathBuf, LocalError> {
 /// write dev configs → deploy → spawn supervised children → wait for ready.
 pub async fn start(opts: DevOptions) -> Result<DevSession, LocalError> {
     let t0 = Instant::now();
+    let mut clock = PhaseClock::new(opts.verbose);
     let worker_dir = opts.worker_dir.canonicalize().map_err(|_| {
         LocalError::Op(
             "dev",
@@ -169,6 +212,7 @@ pub async fn start(opts: DevOptions) -> Result<DevSession, LocalError> {
     let config_dir = vite_out.clone().unwrap_or_else(|| worker_dir.clone());
     if vite_out.is_some() {
         eprintln!("dev: vite project — built, rebuilds on source change");
+        clock.mark("vite build");
     }
     if !crate::project_cfg::has_worker_config(&config_dir)
         && !crate::project_cfg::has_worker_config(&worker_dir)
@@ -179,11 +223,15 @@ pub async fn start(opts: DevOptions) -> Result<DevSession, LocalError> {
     // downloaded or any `.of/` state is created in the project.
     let (meta, src, skipped) =
         crate::project_cfg::load_worker_meta_for_local_dev(&config_dir, opts.env_name.as_deref())?;
+    clock.mark("load config");
     let runtime = resolve_workerd(&opts).await?;
+    clock.mark("resolve workerd");
     let pack = ensure_runtime_pack(&opts).await?;
+    clock.mark("runtime pack");
     let root = state_root(&worker_dir)?;
     let local = ensure_root(&root, &opts, &runtime, pack.as_ref())?;
     let key = local.trusted_key()?;
+    clock.mark("init state");
 
     for line in &skipped {
         eprintln!("dev: {line}");
@@ -203,13 +251,24 @@ pub async fn start(opts: DevOptions) -> Result<DevSession, LocalError> {
         if let Some(b) = &cb {
             eprintln!("dev: running custom build ({})", b.command);
             crate::custombuild::run(&worker_dir, b)?;
+            clock.mark("custom build");
         }
         cb
     } else {
         None
     };
     write_dev_configs(&root, &key, &runtime, &ports)?;
-    let first = deploy_once(
+    // Framework adapters outside the vite-plugin family point `main`
+    // into build output (opennext `.open-next/worker.js`, astro
+    // `dist/_worker.js`) or at a source shim importing it (remix
+    // `server.ts` → `./build/server`); neither exists on a fresh
+    // checkout. With a build script present, build once first — the
+    // same convenience the vite path gets, shared with
+    // check/build/deploy (#305).
+    if vite_out.is_none() && custom_build.is_none() {
+        crate::viteproj::build_if_output_missing(&worker_dir, &meta.main_module, "dev")?;
+    }
+    deploy_once(
         &local,
         &config_dir,
         &meta,
@@ -218,34 +277,8 @@ pub async fn start(opts: DevOptions) -> Result<DevSession, LocalError> {
         // `.dev.vars` always resolves at the project root even when the
         // pack scans a vite build's dist/ output.
         &worker_dir,
-    );
-    // Framework adapters outside the vite-plugin family (astro's
-    // `@astrojs/cloudflare`) point `main` into build output that does
-    // not exist on a fresh checkout. When the entry is missing and the
-    // project carries a build script, build once and retry — the same
-    // convenience the vite path gets, without guessing at configs that
-    // were never going to build.
-    let first = match first {
-        Err(LocalError::Worker("main"))
-            if vite_out.is_none() && crate::viteproj::has_build_script(&worker_dir) =>
-        {
-            eprintln!(
-                "dev: entry not found — running project build ({} run build)",
-                crate::viteproj::package_manager(&worker_dir)
-            );
-            crate::viteproj::run_build(&worker_dir)?;
-            deploy_once(
-                &local,
-                &config_dir,
-                &meta,
-                dev_cfg.as_ref(),
-                opts.env_name.as_deref(),
-                &worker_dir,
-            )
-        }
-        other => other,
-    };
-    first?;
+    )?;
+    clock.mark("first deploy");
     // Watch integration for build-orchestrated projects: source edits
     // must rebuild before redeploying, and the build output dir is
     // excluded from the signature so the rebuild itself cannot loop
@@ -264,43 +297,35 @@ pub async fn start(opts: DevOptions) -> Result<DevSession, LocalError> {
         })
     } else {
         // Structural detection, independent of whether this boot
-        // needed the retry: a framework adapter project is
-        // build-orchestrated whenever `main` lives under a
-        // conventional output directory and a build script exists —
-        // otherwise a boot with a warm dist/ would silently redeploy
+        // needed the build: a framework adapter project is
+        // build-orchestrated whenever its deploy input comes from a
+        // conventional output directory (`main` lives there, or a
+        // `main` shim imports from there) and a build script exists —
+        // otherwise a boot with warm output would silently redeploy
         // stale output on every source edit.
-        const OUTPUT_DIRS: &[&str] = &["dist", "build", "out", ".output", ".open-next"];
-        let top = meta.main_module.split('/').next().unwrap_or("");
+        let output_dir = crate::viteproj::build_output_dir(&worker_dir, &meta.main_module);
         // Explicit `[build] command` orchestrates whenever declared —
         // even if main is a plain source file (the command decides
         // what it produces). The npm-script fallback still requires
-        // main to live in a conventional output dir.
+        // the output dir.
         if let Some(cb) = custom_build.clone() {
-            let exclude = if meta.main_module.contains('/') && OUTPUT_DIRS.contains(&top) {
-                top.to_string()
-            } else {
-                // The output location is the command's business; the
-                // watch_dir scope is what keeps rebuilds bounded.
-                String::new()
-            };
             Some(WatchBuild {
                 vite: false,
                 config_dir: worker_dir.clone(),
-                exclude,
+                // Otherwise the output location is the command's
+                // business; the watch_dir scope keeps rebuilds bounded.
+                exclude: output_dir.unwrap_or_default(),
                 custom: Some(cb),
             })
-        } else if crate::viteproj::has_build_script(&worker_dir)
-            && meta.main_module.contains('/')
-            && OUTPUT_DIRS.contains(&top)
-        {
-            Some(WatchBuild {
-                vite: false,
-                config_dir: worker_dir.clone(),
-                exclude: top.to_string(),
-                custom: None,
-            })
         } else {
-            None
+            output_dir
+                .filter(|_| crate::viteproj::has_build_script(&worker_dir))
+                .map(|exclude| WatchBuild {
+                    vite: false,
+                    config_dir: worker_dir.clone(),
+                    exclude,
+                    custom: None,
+                })
         }
     };
     let summary_bindings = binding_table(&meta);
@@ -359,6 +384,7 @@ pub async fn start(opts: DevOptions) -> Result<DevSession, LocalError> {
         let _ = serve_task.await;
         return Err(e);
     }
+    clock.mark("children ready");
 
     // Live worker logs on the terminal (`--no-logs` disables) —
     // starts only after ready so the control listener exists.
@@ -397,6 +423,7 @@ pub async fn start(opts: DevOptions) -> Result<DevSession, LocalError> {
         opts.no_watch,
         opts.env_name,
         log_guard,
+        opts.verbose,
     ));
 
     Ok(DevSession {
@@ -462,6 +489,7 @@ struct WatchBuild {
     custom: Option<crate::custombuild::CustomBuild>,
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_loop(
     root: PathBuf,
     worker_dir: PathBuf,
@@ -471,6 +499,7 @@ async fn run_loop(
     no_watch: bool,
     env_name: Option<String>,
     _log_guard: Option<LogTailGuard>,
+    verbose: bool,
 ) -> Result<(), LocalError> {
     // Dot-dir subtrees `main` lives in (`.output/`, `.open-next/`) are
     // watched too, so a framework rebuild redeploys. Re-derived only
@@ -488,6 +517,9 @@ async fn run_loop(
         watch_build.as_ref().map(|wb| wb.exclude.as_str()),
     );
     let mut changed_at: Option<Instant> = None;
+    // First sighting of the current change burst — the edit→serving
+    // clock starts here, before the debounce.
+    let mut burst_at: Option<Instant> = None;
     // Latches once any non-`.dev.vars` change is seen; a secrets-only
     // edit redeploys without paying for a framework rebuild.
     let mut needs_rebuild = false;
@@ -531,11 +563,17 @@ async fn run_loop(
                     }
                     sig = effective;
                     changed_at = Some(Instant::now());
+                    burst_at.get_or_insert_with(Instant::now);
                     continue;
                 }
                 if let Some(t) = changed_at {
                     if t.elapsed() >= WATCH_DEBOUNCE {
                         changed_at = None;
+                        let mut clock = PhaseClock::new(verbose);
+                        if let Some(b) = burst_at.take() {
+                            clock.start = b;
+                        }
+                        clock.mark("change detected");
                         // Build-orchestrated projects rebuild first —
                         // the redeploy consumes the fresh output. A
                         // `.dev.vars`-only change skips the rebuild:
@@ -553,13 +591,14 @@ async fn run_loop(
                                     Ok(()) => eprintln!("dev: rebuilt"),
                                     Err(e) => eprintln!("dev: rebuild failed: {e}"),
                                 }
+                                clock.mark("rebuild");
                             }
                             wb.config_dir.clone()
                         } else {
                             worker_dir.clone()
                         };
                         needs_rebuild = false;
-                        redeploy(&root, &scan_dir, env_name.as_deref(), &worker_dir);
+                        redeploy(&root, &scan_dir, env_name.as_deref(), &worker_dir, clock);
                     }
                 }
             }
@@ -608,22 +647,36 @@ fn serving_digests(root: &Path) -> Vec<String> {
 /// refreshes into stale content with no hint. Silent on timeout: a
 /// missing flip is not an error worth crying wolf over (the redeploy
 /// itself already reported success/failure).
-fn spawn_swap_watcher(root: &Path, pre: Vec<String>) {
+fn spawn_swap_watcher(root: &Path, pre: Vec<String>, mut clock: PhaseClock) {
     let root = root.to_path_buf();
     std::thread::spawn(move || {
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(45);
         while std::time::Instant::now() < deadline {
-            std::thread::sleep(std::time::Duration::from_millis(700));
+            std::thread::sleep(SWAP_POLL);
             let cur = serving_digests(&root);
             if !cur.is_empty() && cur != pre {
-                eprintln!("dev: worker updated — new generation serving");
+                clock.mark("generation swap");
+                eprintln!(
+                    "dev: worker updated — new generation serving ({:.1}s after the edit)",
+                    clock.start.elapsed().as_secs_f64()
+                );
                 return;
             }
         }
     });
 }
 
-fn redeploy(root: &Path, worker_dir: &Path, env_name: Option<&str>, devvars_dir: &Path) {
+/// Swap-watcher poll period — the status file is cheap to read, and
+/// this bounds how late the "now serving" line can lag the flip.
+const SWAP_POLL: Duration = Duration::from_millis(100);
+
+fn redeploy(
+    root: &Path,
+    worker_dir: &Path,
+    env_name: Option<&str>,
+    devvars_dir: &Path,
+    mut clock: PhaseClock,
+) {
     let local = match crate::OfLocal::open(root) {
         Ok(l) => l,
         Err(e) => {
@@ -646,6 +699,7 @@ fn redeploy(root: &Path, worker_dir: &Path, env_name: Option<&str>, devvars_dir:
             return;
         }
     };
+    clock.mark("reload config");
     let pre_digests = serving_digests(root);
     match deploy_once(
         &local,
@@ -656,11 +710,12 @@ fn redeploy(root: &Path, worker_dir: &Path, env_name: Option<&str>, devvars_dir:
         devvars_dir,
     ) {
         Ok(_) => {
+            clock.mark("deploy write");
             eprintln!(
                 "dev: redeployed {} — generation swap converges in the background",
                 meta.name
             );
-            spawn_swap_watcher(root, pre_digests);
+            spawn_swap_watcher(root, pre_digests, clock);
         }
         Err(e) => eprintln!("dev: redeploy failed: {e}"),
     }
@@ -1338,6 +1393,10 @@ fn write_dev_configs(
         "[ingress]\n# `of dev` only — never set in production.\ndevCatchAll = true\n",
         1,
     );
+    // Dev-only: poll the desired envelope faster so an edit is picked up
+    // (and host-status.json refreshed) within ~250ms instead of up to 1s.
+    // A no-op tick is a stat + compare, so the extra polling is cheap.
+    host = host.replacen("reloadMs = 1000", "reloadMs = 250", 1);
     let provider = PROVIDER_T
         .replace("__OF_LISTENERDIR__", &listener_s)
         .replace("__OF_ROOT__", &root_s)
@@ -1557,6 +1616,7 @@ mod tests {
         // It must still be valid TOML with the expected keys.
         let parsed: toml::Value = toml::from_str(&host).unwrap();
         assert_eq!(parsed["ingress"]["devCatchAll"].as_bool(), Some(true));
+        assert_eq!(parsed["desired"]["reloadMs"].as_integer(), Some(250));
         assert_eq!(parsed["listenAddr"].as_str(), Some("127.0.0.1:8787"));
         let provider = std::fs::read_to_string(root.join("config/of-provider.toml")).unwrap();
         assert!(provider.contains("http://127.0.0.1:40003"), "{provider}");

@@ -265,6 +265,183 @@ pub fn has_build_script(project_dir: &Path) -> bool {
         .is_some()
 }
 
+/// Conventional top-level directories framework adapters build into.
+pub const OUTPUT_DIRS: &[&str] = &["dist", "build", "out", ".output", ".open-next"];
+
+/// Largest `main` source scanned for build-output imports — a shim is
+/// a few lines; anything this big is a bundle, not a shim.
+const SHIM_SCAN_MAX: u64 = 256 * 1024;
+
+/// The top-level build-output directory a framework-adapter project's
+/// deploy input comes from, if any:
+///
+/// * `main` itself lives there (opennext `.open-next/worker.js`, astro
+///   `dist/_worker.js/index.js`), or
+/// * `main` is a source shim importing from there (remix
+///   `server.ts` → `import * as build from "./build/server"`).
+///
+/// Structural only — whether the output currently exists is
+/// [`build_output_missing`]'s question.
+pub fn build_output_dir(project_dir: &Path, main_module: &str) -> Option<String> {
+    let main_module = main_module.strip_prefix("./").unwrap_or(main_module);
+    let top = main_module.split('/').next().unwrap_or("");
+    if main_module.contains('/') && OUTPUT_DIRS.contains(&top) {
+        return Some(top.to_string());
+    }
+    shim_output_imports(project_dir, main_module)
+        .into_iter()
+        .next()
+        .map(|(dir, _)| dir)
+}
+
+/// True when the deploy input is not there yet: `main` is missing, or
+/// `main` imports a build-output path that does not resolve. Either
+/// way a pack would fail before the project's own build has run.
+pub fn build_output_missing(project_dir: &Path, main_module: &str) -> bool {
+    let main_module = main_module.strip_prefix("./").unwrap_or(main_module);
+    if main_module == crate::worker_pkg::ASSETS_ONLY_MAIN {
+        return false;
+    }
+    if !project_dir.join(main_module).is_file() {
+        return true;
+    }
+    shim_output_imports(project_dir, main_module)
+        .iter()
+        .any(|(_, target)| !resolves(target))
+}
+
+/// Shared by `of dev` boot and `of check`/`build`/`deploy`: when the
+/// project has a build script and its deploy input is missing (fresh
+/// checkout of an opennext/astro/remix project), run the build once so
+/// the pack sees real output — what `wrangler deploy` users get from
+/// their framework's deploy script. Returns true when a build ran.
+pub fn build_if_output_missing(
+    project_dir: &Path,
+    main_module: &str,
+    who: &str,
+) -> Result<bool, LocalError> {
+    if !has_build_script(project_dir) || !build_output_missing(project_dir, main_module) {
+        return Ok(false);
+    }
+    eprintln!(
+        "{who}: build output not found — running project build ({} run build)",
+        package_manager(project_dir)
+    );
+    run_build(project_dir)?;
+    Ok(true)
+}
+
+/// [`build_if_output_missing`] for a worker dir whose meta is not loaded
+/// yet (`of check`/`build`/`deploy`). A config that does not load is
+/// left for the real pack to report — this only ever adds a build.
+pub fn build_if_output_missing_for(
+    project_dir: &Path,
+    env_name: Option<&str>,
+    who: &str,
+) -> Result<bool, LocalError> {
+    if !has_build_script(project_dir) {
+        return Ok(false);
+    }
+    let Ok((meta, _)) = crate::project_cfg::load_worker_meta_for_env(project_dir, env_name) else {
+        return Ok(false);
+    };
+    build_if_output_missing(project_dir, &meta.main_module, who)
+}
+
+/// Relative imports in the `main` source that land in a conventional
+/// output dir: `(output dir, resolved target path)` pairs.
+fn shim_output_imports(project_dir: &Path, main_module: &str) -> Vec<(String, PathBuf)> {
+    let main = project_dir.join(main_module);
+    let small = std::fs::metadata(&main).is_ok_and(|m| m.is_file() && m.len() <= SHIM_SCAN_MAX);
+    if !small {
+        return Vec::new();
+    }
+    let Ok(src) = std::fs::read_to_string(&main) else {
+        return Vec::new();
+    };
+    let main_dir = Path::new(main_module).parent().unwrap_or(Path::new(""));
+    let mut out = Vec::new();
+    for spec in relative_import_specifiers(&src) {
+        let Some(rel) = normalize_rel(&main_dir.join(&spec)) else {
+            continue;
+        };
+        let Some(first) = rel.components().next() else {
+            continue;
+        };
+        let first = first.as_os_str().to_string_lossy().into_owned();
+        if rel.components().count() > 1 && OUTPUT_DIRS.contains(&first.as_str()) {
+            out.push((first, project_dir.join(&rel)));
+        }
+    }
+    out
+}
+
+/// `./x` / `../x` specifiers of static imports, re-exports, dynamic
+/// `import()` and `require()` — a lexical scan, enough for shims.
+fn relative_import_specifiers(src: &str) -> Vec<String> {
+    let b = src.as_bytes();
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < b.len() {
+        let q = b[i];
+        if q != b'"' && q != b'\'' {
+            i += 1;
+            continue;
+        }
+        let Some(len) = src[i + 1..].find(q as char) else {
+            break;
+        };
+        let lit = &src[i + 1..i + 1 + len];
+        let before = src[..i].trim_end();
+        let is_import = before.ends_with("from")
+            || before.ends_with("import")
+            || before.ends_with("import(")
+            || before.ends_with("require(");
+        if is_import && (lit.starts_with("./") || lit.starts_with("../")) && !lit.contains('\n') {
+            out.push(lit.to_string());
+        }
+        i += len + 2;
+    }
+    out
+}
+
+/// Lexically normalize a project-relative path; `None` when it escapes
+/// the project root.
+fn normalize_rel(p: &Path) -> Option<PathBuf> {
+    use std::path::Component;
+    let mut out = PathBuf::new();
+    for c in p.components() {
+        match c {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !out.pop() {
+                    return None;
+                }
+            }
+            Component::Normal(s) => out.push(s),
+            _ => return None,
+        }
+    }
+    Some(out)
+}
+
+/// Bundler-style resolution of an extensionless import target.
+fn resolves(target: &Path) -> bool {
+    if target.is_file() {
+        return true;
+    }
+    const EXTS: &[&str] = &["js", "mjs", "cjs", "ts", "mts", "jsx", "tsx"];
+    let with_ext = |base: &Path| {
+        EXTS.iter().any(|e| {
+            let mut s = base.as_os_str().to_os_string();
+            s.push(".");
+            s.push(e);
+            Path::new(&s).is_file()
+        })
+    };
+    with_ext(target) || (target.is_dir() && with_ext(&target.join("index")))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -340,5 +517,112 @@ mod tests {
                 .is_some_and(|a| a.len() == 1),
             "non-empty user-declared bindings are preserved"
         );
+    }
+
+    fn write(dir: &Path, rel: &str, body: &str) {
+        let p = dir.join(rel);
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(p, body).unwrap();
+    }
+
+    #[test]
+    fn output_dir_from_main_location() {
+        let dir = tempfile::tempdir().unwrap();
+        let d = dir.path();
+        assert_eq!(
+            build_output_dir(d, ".open-next/worker.js").as_deref(),
+            Some(".open-next")
+        );
+        assert_eq!(
+            build_output_dir(d, "dist/_worker.js/index.js").as_deref(),
+            Some("dist")
+        );
+        assert_eq!(
+            build_output_dir(d, "./.open-next/worker.js").as_deref(),
+            Some(".open-next")
+        );
+        assert_eq!(build_output_dir(d, "src/index.ts"), None);
+        // A bare file literally named like an output dir is not one.
+        assert_eq!(build_output_dir(d, "build"), None);
+    }
+
+    #[test]
+    fn opennext_missing_main_is_missing_output() {
+        let dir = tempfile::tempdir().unwrap();
+        let d = dir.path();
+        assert!(build_output_missing(d, ".open-next/worker.js"));
+        write(d, ".open-next/worker.js", "export default {}");
+        assert!(!build_output_missing(d, ".open-next/worker.js"));
+        assert!(!build_output_missing(
+            d,
+            crate::worker_pkg::ASSETS_ONLY_MAIN
+        ));
+    }
+
+    #[test]
+    fn remix_shim_import_detected_and_resolved() {
+        let dir = tempfile::tempdir().unwrap();
+        let d = dir.path();
+        write(
+            d,
+            "server.ts",
+            "import { createRequestHandler } from \"@remix-run/cloudflare\";\n\
+             // @ts-ignore\n\
+             import * as build from \"./build/server\";\n\
+             export default { fetch: createRequestHandler(build) };\n",
+        );
+        assert_eq!(build_output_dir(d, "server.ts").as_deref(), Some("build"));
+        assert!(build_output_missing(d, "server.ts"));
+        write(d, "build/server/index.js", "export const x = 1;");
+        assert!(
+            !build_output_missing(d, "server.ts"),
+            "dir/index.js resolves"
+        );
+    }
+
+    #[test]
+    fn shim_scan_handles_nested_main_and_extensions() {
+        let dir = tempfile::tempdir().unwrap();
+        let d = dir.path();
+        write(
+            d,
+            "app/worker.mjs",
+            "export { default } from '../dist/server.mjs';\nconst m = await import('./local.js');\n",
+        );
+        assert_eq!(
+            build_output_dir(d, "app/worker.mjs").as_deref(),
+            Some("dist")
+        );
+        assert!(build_output_missing(d, "app/worker.mjs"));
+        write(d, "dist/server.mjs", "export default {}");
+        assert!(!build_output_missing(d, "app/worker.mjs"));
+    }
+
+    #[test]
+    fn plain_source_worker_is_not_a_build_project() {
+        let dir = tempfile::tempdir().unwrap();
+        let d = dir.path();
+        write(
+            d,
+            "src/index.ts",
+            "import { h } from './util';\nconst s = \"./build/x\";\nexport default { fetch() { return new Response(s) } };\n",
+        );
+        assert_eq!(
+            build_output_dir(d, "src/index.ts"),
+            None,
+            "string literal is not an import"
+        );
+        assert!(!build_output_missing(d, "src/index.ts"));
+        // Escaping the project root is ignored rather than resolved.
+        write(d, "w.js", "import x from '../../build/y';");
+        assert_eq!(build_output_dir(d, "w.js"), None);
+    }
+
+    #[test]
+    fn build_skipped_without_build_script() {
+        let dir = tempfile::tempdir().unwrap();
+        let d = dir.path();
+        write(d, "package.json", r#"{"scripts":{"dev":"x"}}"#);
+        assert!(!build_if_output_missing(d, ".open-next/worker.js", "of").unwrap());
     }
 }

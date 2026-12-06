@@ -1155,11 +1155,15 @@ impl Assembler {
             if let Some(parent) = path.parent() {
                 of_securefs::ensure_secure_dir(parent).map_err(AssembleError::Io)?;
             }
-            of_securefs::atomic_write(&path, &bytes, 0o600).map_err(AssembleError::Io)?;
+            // Generation dirs are ephemeral launch inputs — rebuilt
+            // from the verified desired + content-addressed cache on
+            // every assemble, never read back after a restart — so no
+            // fsync (on macOS ~80 F_FULLFSYNCs cost >1 s per deploy).
+            of_securefs::atomic_write_ephemeral(&path, &bytes, 0o600).map_err(AssembleError::Io)?;
         }
 
         let config_path = gen_dir.join("config.capnp");
-        of_securefs::atomic_write(&config_path, rendered.text.as_bytes(), 0o600)
+        of_securefs::atomic_write_ephemeral(&config_path, rendered.text.as_bytes(), 0o600)
             .map_err(AssembleError::Io)?;
 
         // W3-r2: workers excluded by the render dry-run get NO endpoint

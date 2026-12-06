@@ -509,7 +509,9 @@ pub fn write_status_file(
         Err(_) => return,
     };
     let path = work_dir.join("host-status.json");
-    if let Err(e) = of_securefs::atomic_write(&path, &body, 0o600) {
+    // A snapshot rewritten every tick — losing it on power failure is
+    // harmless, and a durable write here is two F_FULLFSYNCs per tick.
+    if let Err(e) = of_securefs::atomic_write_ephemeral(&path, &body, 0o600) {
         tracing::warn!(error = %e, "host-status.json write failed");
     }
 }

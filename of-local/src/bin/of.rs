@@ -1717,8 +1717,10 @@ fn cmd_check(args: &[String]) -> Result<(), String> {
 /// vite-plugin projects: run the project build and swap the worker
 /// dir for the emitted-config output root (`{dist,build}/`); anything
 /// else passes through unchanged. Applies to check/build/deploy —
-/// the vite build output IS the production artifact.
-fn vite_prepare_dir(dir: String) -> Result<String, String> {
+/// the vite build output IS the production artifact. Framework
+/// adapters whose build output is missing (opennext, astro, remix
+/// shims) get their `build` script run first, as `of dev` does.
+fn vite_prepare_dir(dir: String, env_name: Option<&str>) -> Result<String, String> {
     let path = std::path::Path::new(&dir);
     match of_local::viteproj::prepare(path) {
         Ok(Some(out)) => {
@@ -1732,7 +1734,10 @@ fn vite_prepare_dir(dir: String) -> Result<String, String> {
             // through unchanged.
             match of_local::custombuild::prepare(path) {
                 Ok(true) => eprintln!("of: custom build ran ([build] command)"),
-                Ok(false) => {}
+                Ok(false) => {
+                    of_local::viteproj::build_if_output_missing_for(path, env_name, "of")
+                        .map_err(|e| e.to_string())?;
+                }
                 Err(e) => return Err(e.to_string()),
             }
             Ok(dir)
@@ -1744,7 +1749,7 @@ fn vite_prepare_dir(dir: String) -> Result<String, String> {
 fn cmd_check_as(args: &[String], cmd: &str) -> Result<(), String> {
     use of_local::worker_pkg::DeployOverrides;
     let pos = positional(args);
-    let dir = vite_prepare_dir(worker_dir_arg(&pos, cmd)?)?;
+    let dir = vite_prepare_dir(worker_dir_arg(&pos, cmd)?, arg(args, "--env"))?;
     let dir = &dir;
     let overrides = DeployOverrides {
         env_name: arg(args, "--env").map(String::from),
@@ -1811,7 +1816,7 @@ fn cmd_build_openflare_artifact(args: &[String]) -> Result<(), String> {
         .filter(|v| !v.is_empty())
         .ok_or("--output <dir> required for --format openflare-artifact")?;
     let pos = positional(args);
-    let dir = vite_prepare_dir(worker_dir_arg(&pos, "of build")?)?;
+    let dir = vite_prepare_dir(worker_dir_arg(&pos, "of build")?, arg(args, "--env"))?;
     let dir = &dir;
     let overrides = DeployOverrides {
         name: arg(args, "--name").map(String::from),
@@ -4824,7 +4829,10 @@ fn verify_import_upload_attestation(
     local_sha256: &str,
     local_bytes: u64,
 ) -> Result<(), String> {
-    let attested_sha = uploaded.get("sha256").and_then(|v| v.as_str()).unwrap_or("");
+    let attested_sha = uploaded
+        .get("sha256")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
     let attested_bytes = uploaded.get("bytes").and_then(|v| v.as_u64()).unwrap_or(0);
     if attested_sha != local_sha256 || attested_bytes != local_bytes {
         return Err(
@@ -5070,7 +5078,9 @@ async fn cmd_d1_data(args: &[String], pos: &[String]) -> Result<(), String> {
             use sha2::Digest as _;
             let digest = hex::encode(sha2::Sha256::digest(&bytes));
             if digest != sha256 || bytes.len() as u64 != bytes_declared {
-                return Err("export artifact digest mismatch — refusing to write torn bytes".into());
+                return Err(
+                    "export artifact digest mismatch — refusing to write torn bytes".into(),
+                );
             }
             match output {
                 Some("-") | None => {
@@ -7115,7 +7125,7 @@ async fn cmd_deploy_plane_inner(
 async fn cmd_deploy(args: &[String]) -> Result<(), String> {
     use of_local::worker_pkg::{DeployOverrides, DeployUpload, UploadAssets};
     let pos = positional(args);
-    let dir = vite_prepare_dir(worker_dir_arg(&pos, "of deploy")?)?;
+    let dir = vite_prepare_dir(worker_dir_arg(&pos, "of deploy")?, arg(args, "--env"))?;
     let preview = args.iter().any(|a| a == "--preview");
     let overrides = DeployOverrides {
         name: arg(args, "--name").map(String::from),
@@ -8065,7 +8075,10 @@ mod tests {
             assert!(d1_data_plane_action(action), "{action} must be data-plane");
         }
         for action in ["list", "create", "delete", ""] {
-            assert!(!d1_data_plane_action(action), "{action} must not be data-plane");
+            assert!(
+                !d1_data_plane_action(action),
+                "{action} must not be data-plane"
+            );
         }
     }
 

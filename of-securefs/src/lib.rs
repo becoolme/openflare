@@ -473,6 +473,23 @@ fn tmp_entropy(seq: u64) -> u64 {
 /// same path still see last-writer-wins ordering — correct for
 /// content-addressed and last-write-wins data, wrong for counters.
 pub fn atomic_write(path: &Path, bytes: &[u8], mode: u32) -> io::Result<()> {
+    write_replace(path, bytes, mode, true)
+}
+
+/// [`atomic_write`] without the two fsyncs: same unique `O_EXCL` temp,
+/// owner-only-from-birth permissions and rename-over, so readers still
+/// never observe a partial file — but nothing is forced to stable
+/// storage. Only for ephemeral, regenerable outputs whose loss on power
+/// failure is harmless (of-host generation dirs: launch inputs rebuilt
+/// from the verified desired + content-addressed cache by every
+/// assemble, never read back after a restart). On macOS each fsync is
+/// an `F_FULLFSYNC` (~5–10 ms); a generation writes ~80 module files,
+/// so durable writes there cost >1 s per deploy.
+pub fn atomic_write_ephemeral(path: &Path, bytes: &[u8], mode: u32) -> io::Result<()> {
+    write_replace(path, bytes, mode, false)
+}
+
+fn write_replace(path: &Path, bytes: &[u8], mode: u32, durable: bool) -> io::Result<()> {
     use std::io::Write;
     let dir = path.parent().ok_or_else(|| {
         io::Error::new(io::ErrorKind::InvalidInput, "path has no parent directory")
@@ -509,7 +526,9 @@ pub fn atomic_write(path: &Path, bytes: &[u8], mode: u32) -> io::Result<()> {
     };
     let write_result = (|| -> io::Result<()> {
         file.write_all(bytes)?;
-        file.sync_all()?;
+        if durable {
+            file.sync_all()?;
+        }
         drop(file);
         std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(mode))?;
         std::fs::rename(&tmp, path)?;
@@ -519,6 +538,9 @@ pub fn atomic_write(path: &Path, bytes: &[u8], mode: u32) -> io::Result<()> {
         let _ = std::fs::remove_file(&tmp);
     }
     write_result?;
+    if !durable {
+        return Ok(());
+    }
     let dir_file = std::fs::File::open(dir)?;
     dir_file.sync_all()
 }
