@@ -1172,16 +1172,16 @@ async fn stats_handler(State(state): State<AppState>, request: axum::extract::Re
         );
     }
     let mut databases = Vec::with_capacity(req.d1.len());
+    // Expiry is independent of whether this particular collection names any
+    // databases at all: even a database that was unbound entirely must not
+    // retain schema-revealing shape text past its renewal TTL.
+    crate::qstats::expire_shape_captures();
     if !req.d1.is_empty() {
         let registry = state.registry.clone();
         let ids = req.d1.clone();
         let include_shapes = req.include_shapes;
         let shape_d1: std::collections::HashSet<String> = req.shape_d1.into_iter().collect();
         let joined = tokio::task::spawn_blocking(move || {
-            // Expiry is independent of the requested id set: even a database
-            // that was unbound entirely must not retain schema-revealing
-            // shape text past its renewal TTL.
-            crate::qstats::expire_shape_captures();
             let mut out = Vec::with_capacity(ids.len());
             for id in ids {
                 if crate::paths::validate_database_id(&id).is_err() {
