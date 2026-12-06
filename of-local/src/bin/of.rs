@@ -1712,10 +1712,26 @@ fn cmd_check(args: &[String]) -> Result<(), String> {
     cmd_check_as(args, "of check")
 }
 
+/// vite-plugin projects: run the project build and swap the worker
+/// dir for the emitted-config output root (`{dist,build}/`); anything
+/// else passes through unchanged. Applies to check/build/deploy —
+/// the vite build output IS the production artifact.
+fn vite_prepare_dir(dir: String) -> Result<String, String> {
+    match of_local::viteproj::prepare(std::path::Path::new(&dir)) {
+        Ok(Some(out)) => {
+            eprintln!("of: vite project — built, consuming emitted output");
+            Ok(out.to_string_lossy().into_owned())
+        }
+        Ok(None) => Ok(dir),
+        Err(e) => Err(e.to_string()),
+    }
+}
+
 fn cmd_check_as(args: &[String], cmd: &str) -> Result<(), String> {
     use of_local::worker_pkg::DeployOverrides;
     let pos = positional(args);
-    let dir = &worker_dir_arg(&pos, cmd)?;
+    let dir = vite_prepare_dir(worker_dir_arg(&pos, cmd)?)?;
+    let dir = &dir;
     let overrides = DeployOverrides {
         env_name: arg(args, "--env").map(String::from),
         vars: collect_vars(args)?,
@@ -1781,7 +1797,8 @@ fn cmd_build_openflare_artifact(args: &[String]) -> Result<(), String> {
         .filter(|v| !v.is_empty())
         .ok_or("--output <dir> required for --format openflare-artifact")?;
     let pos = positional(args);
-    let dir = &worker_dir_arg(&pos, "of build")?;
+    let dir = vite_prepare_dir(worker_dir_arg(&pos, "of build")?)?;
+    let dir = &dir;
     let overrides = DeployOverrides {
         name: arg(args, "--name").map(String::from),
         env_name: arg(args, "--env").map(String::from),
@@ -6862,7 +6879,7 @@ async fn cmd_deploy_plane_inner(
 async fn cmd_deploy(args: &[String]) -> Result<(), String> {
     use of_local::worker_pkg::{DeployOverrides, DeployUpload, UploadAssets};
     let pos = positional(args);
-    let dir = worker_dir_arg(&pos, "of deploy")?;
+    let dir = vite_prepare_dir(worker_dir_arg(&pos, "of deploy")?)?;
     let preview = args.iter().any(|a| a == "--preview");
     let overrides = DeployOverrides {
         name: arg(args, "--name").map(String::from),

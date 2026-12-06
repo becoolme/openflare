@@ -58,7 +58,7 @@ pub mod preview;
 mod project_cfg;
 pub mod retention;
 pub mod secret_bulk;
-mod viteproj;
+pub mod viteproj;
 pub use project_cfg::{
     d1_migration_create_matches, discover_d1_migration_files, find_nested_worker_configs,
     has_worker_config, load_cf_project_config, load_worker_meta, load_worker_meta_for_env,
