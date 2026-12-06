@@ -168,7 +168,7 @@ pub async fn start(opts: DevOptions) -> Result<DevSession, LocalError> {
     let vite_out = crate::viteproj::prepare(&worker_dir)?;
     let config_dir = vite_out.clone().unwrap_or_else(|| worker_dir.clone());
     if vite_out.is_some() {
-        eprintln!("dev: vite project — built, serving dist output (restart for source changes)");
+        eprintln!("dev: vite project — built, rebuilds on source change");
     }
     if !crate::project_cfg::has_worker_config(&config_dir)
         && !crate::project_cfg::has_worker_config(&worker_dir)
@@ -216,7 +216,10 @@ pub async fn start(opts: DevOptions) -> Result<DevSession, LocalError> {
         Err(LocalError::Worker("main"))
             if vite_out.is_none() && crate::viteproj::has_build_script(&worker_dir) =>
         {
-            eprintln!("dev: entry not found — running project build (npm run build)");
+            eprintln!(
+                "dev: entry not found — running project build ({} run build)",
+                crate::viteproj::package_manager(&worker_dir)
+            );
             crate::viteproj::run_build(&worker_dir)?;
             deploy_once(
                 &local,
@@ -449,6 +452,9 @@ async fn run_loop(
         watch_build.as_ref().map(|wb| wb.exclude.as_str()),
     );
     let mut changed_at: Option<Instant> = None;
+    // Latches once any non-`.dev.vars` change is seen; a secrets-only
+    // edit redeploys without paying for a framework rebuild.
+    let mut needs_rebuild = false;
     let mut stopped = false;
     loop {
         let tick = tokio::time::sleep(WATCH_POLL);
@@ -470,12 +476,16 @@ async fn run_loop(
                 let next = sig_filtered(&worker_dir, &dot_roots, excl);
                 if next != sig {
                     let roots = dot_roots_of(&worker_dir);
-                    sig = if roots != dot_roots {
+                    let effective = if roots != dot_roots {
                         dot_roots = roots;
                         sig_filtered(&worker_dir, &dot_roots, excl)
                     } else {
                         next
                     };
+                    if !devvars_only_change(&sig, &effective) {
+                        needs_rebuild = true;
+                    }
+                    sig = effective;
                     changed_at = Some(Instant::now());
                     continue;
                 }
@@ -483,21 +493,26 @@ async fn run_loop(
                     if t.elapsed() >= WATCH_DEBOUNCE {
                         changed_at = None;
                         // Build-orchestrated projects rebuild first —
-                        // the redeploy consumes the fresh output.
+                        // the redeploy consumes the fresh output. A
+                        // `.dev.vars`-only change skips the rebuild:
+                        // secrets feed in at redeploy time.
                         let scan_dir = if let Some(wb) = &watch_build {
-                            let rebuilt = if wb.vite {
-                                crate::viteproj::prepare(&worker_dir).map(|_| ())
-                            } else {
-                                crate::viteproj::run_build(&worker_dir)
-                            };
-                            match rebuilt {
-                                Ok(()) => eprintln!("dev: rebuilt"),
-                                Err(e) => eprintln!("dev: rebuild failed: {e}"),
+                            if needs_rebuild {
+                                let rebuilt = if wb.vite {
+                                    crate::viteproj::prepare(&worker_dir).map(|_| ())
+                                } else {
+                                    crate::viteproj::run_build(&worker_dir)
+                                };
+                                match rebuilt {
+                                    Ok(()) => eprintln!("dev: rebuilt"),
+                                    Err(e) => eprintln!("dev: rebuild failed: {e}"),
+                                }
                             }
                             wb.config_dir.clone()
                         } else {
                             worker_dir.clone()
                         };
+                        needs_rebuild = false;
                         redeploy(&root, &scan_dir, env_name.as_deref(), &worker_dir);
                     }
                 }
@@ -1308,6 +1323,19 @@ fn sig_filtered(
     m
 }
 
+/// True when the only differences between two watch signatures are
+/// the root `.dev.vars` file — secrets changes don't need a rebuild.
+fn devvars_only_change(
+    old: &BTreeMap<String, (u128, u64)>,
+    new: &BTreeMap<String, (u128, u64)>,
+) -> bool {
+    let meaningful = |k: &&String| k.as_str() != ".dev.vars";
+    old.keys()
+        .chain(new.keys())
+        .filter(|k| meaningful(k))
+        .all(|k| old.get(k) == new.get(k))
+}
+
 fn watch_signature(dir: &Path, dot_roots: &[String]) -> BTreeMap<String, (u128, u64)> {
     let mut out = BTreeMap::new();
     let mut stack = vec![dir.to_path_buf()];
@@ -1564,6 +1592,27 @@ mod tests {
         // the only thing that drops it.
         assert!(watch_signature(&dir, &[]).keys().any(|k| k.starts_with("dist/")));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn devvars_only_change_classifies_secret_edits() {
+        let base: BTreeMap<String, (u128, u64)> = [
+            ("a.js".to_string(), (1, 1)),
+            (".dev.vars".to_string(), (2, 5)),
+        ]
+        .into_iter()
+        .collect();
+        let mut secret_edit = base.clone();
+        secret_edit.insert(".dev.vars".to_string(), (3, 6));
+        assert!(devvars_only_change(&base, &secret_edit));
+        let mut src_edit = base.clone();
+        src_edit.insert("a.js".to_string(), (9, 1));
+        assert!(!devvars_only_change(&base, &src_edit));
+        let mut added = base.clone();
+        added.insert("b.js".to_string(), (4, 1));
+        assert!(!devvars_only_change(&base, &added));
+        // No meaningful keys at all — vacuously secrets-only.
+        assert!(devvars_only_change(&BTreeMap::new(), &BTreeMap::new()));
     }
 
     #[test]
