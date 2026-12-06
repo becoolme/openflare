@@ -195,6 +195,19 @@ pub async fn start(opts: DevOptions) -> Result<DevSession, LocalError> {
     let dev_cfg = session_dev_table(&config_dir, opts.env_name.as_deref(), &src, &meta)?;
     let ports = DevPorts::alloc(&opts, dev_cfg.as_ref())?;
 
+    // wrangler `[build] command` custom builds run before dev/deploy.
+    // Vite-plugin projects are documented as not applicable, and the
+    // vite path already built above — so this only fires otherwise.
+    let custom_build = if vite_out.is_none() {
+        let cb = crate::custombuild::parse(&worker_dir)?;
+        if let Some(b) = &cb {
+            eprintln!("dev: running custom build ({})", b.command);
+            crate::custombuild::run(&worker_dir, b)?;
+        }
+        cb
+    } else {
+        None
+    };
     write_dev_configs(&root, &key, &runtime, &ports)?;
     let first = deploy_once(
         &local,
@@ -247,6 +260,7 @@ pub async fn start(opts: DevOptions) -> Result<DevSession, LocalError> {
             vite: true,
             config_dir: config_dir.clone(),
             exclude,
+            custom: None,
         })
     } else {
         // Structural detection, independent of whether this boot
@@ -257,7 +271,25 @@ pub async fn start(opts: DevOptions) -> Result<DevSession, LocalError> {
         // stale output on every source edit.
         const OUTPUT_DIRS: &[&str] = &["dist", "build", "out", ".output", ".open-next"];
         let top = meta.main_module.split('/').next().unwrap_or("");
-        if crate::viteproj::has_build_script(&worker_dir)
+        // Explicit `[build] command` orchestrates whenever declared —
+        // even if main is a plain source file (the command decides
+        // what it produces). The npm-script fallback still requires
+        // main to live in a conventional output dir.
+        if let Some(cb) = custom_build.clone() {
+            let exclude = if meta.main_module.contains('/') && OUTPUT_DIRS.contains(&top) {
+                top.to_string()
+            } else {
+                // The output location is the command's business; the
+                // watch_dir scope is what keeps rebuilds bounded.
+                String::new()
+            };
+            Some(WatchBuild {
+                vite: false,
+                config_dir: worker_dir.clone(),
+                exclude,
+                custom: Some(cb),
+            })
+        } else if crate::viteproj::has_build_script(&worker_dir)
             && meta.main_module.contains('/')
             && OUTPUT_DIRS.contains(&top)
         {
@@ -265,6 +297,7 @@ pub async fn start(opts: DevOptions) -> Result<DevSession, LocalError> {
                 vite: false,
                 config_dir: worker_dir.clone(),
                 exclude: top.to_string(),
+                custom: None,
             })
         } else {
             None
@@ -424,6 +457,9 @@ struct WatchBuild {
     vite: bool,
     config_dir: PathBuf,
     exclude: String,
+    /// Explicit `[build] command` — takes precedence over the npm
+    /// build-script fallback when present.
+    custom: Option<crate::custombuild::CustomBuild>,
 }
 
 async fn run_loop(
@@ -482,7 +518,15 @@ async fn run_loop(
                     } else {
                         next
                     };
-                    if !devvars_only_change(&sig, &effective) {
+                    if rebuild_worthy_change(
+                        &sig,
+                        &effective,
+                        watch_build
+                            .as_ref()
+                            .and_then(|wb| wb.custom.as_ref())
+                            .map(|cb| cb.watch_dirs.as_slice())
+                            .unwrap_or(&[]),
+                    ) {
                         needs_rebuild = true;
                     }
                     sig = effective;
@@ -500,6 +544,8 @@ async fn run_loop(
                             if needs_rebuild {
                                 let rebuilt = if wb.vite {
                                     crate::viteproj::prepare(&worker_dir).map(|_| ())
+                                } else if let Some(cb) = &wb.custom {
+                                    crate::custombuild::run(&worker_dir, cb)
                                 } else {
                                     crate::viteproj::run_build(&worker_dir)
                                 };
@@ -554,7 +600,7 @@ fn redeploy(root: &Path, worker_dir: &Path, env_name: Option<&str>, devvars_dir:
         env_name,
         devvars_dir,
     ) {
-        Ok(_) => eprintln!("dev: reloaded {}", meta.name),
+        Ok(_) => eprintln!("dev: redeployed {} — generation swap converges in the background", meta.name),
         Err(e) => eprintln!("dev: redeploy failed: {e}"),
     }
 }
@@ -1323,17 +1369,19 @@ fn sig_filtered(
     m
 }
 
-/// True when the only differences between two watch signatures are
-/// the root `.dev.vars` file — secrets changes don't need a rebuild.
-fn devvars_only_change(
+/// True when a signature diff is worth a rebuild: some changed path
+/// is not the root `.dev.vars` (secrets feed in at redeploy time) and
+/// — when the build declares `watch_dir`s — sits inside one of them.
+/// Empty `watch_dirs` means the whole project tree counts.
+fn rebuild_worthy_change(
     old: &BTreeMap<String, (u128, u64)>,
     new: &BTreeMap<String, (u128, u64)>,
+    watch_dirs: &[String],
 ) -> bool {
-    let meaningful = |k: &&String| k.as_str() != ".dev.vars";
     old.keys()
         .chain(new.keys())
-        .filter(|k| meaningful(k))
-        .all(|k| old.get(k) == new.get(k))
+        .filter(|k| k.as_str() != ".dev.vars")
+        .any(|k| old.get(k) != new.get(k) && crate::custombuild::in_watch_dirs(k, watch_dirs))
 }
 
 fn watch_signature(dir: &Path, dot_roots: &[String]) -> BTreeMap<String, (u128, u64)> {
@@ -1595,7 +1643,7 @@ mod tests {
     }
 
     #[test]
-    fn devvars_only_change_classifies_secret_edits() {
+    fn rebuild_worthy_change_classifies_edits() {
         let base: BTreeMap<String, (u128, u64)> = [
             ("a.js".to_string(), (1, 1)),
             (".dev.vars".to_string(), (2, 5)),
@@ -1604,15 +1652,25 @@ mod tests {
         .collect();
         let mut secret_edit = base.clone();
         secret_edit.insert(".dev.vars".to_string(), (3, 6));
-        assert!(devvars_only_change(&base, &secret_edit));
+        assert!(!rebuild_worthy_change(&base, &secret_edit, &[]));
         let mut src_edit = base.clone();
         src_edit.insert("a.js".to_string(), (9, 1));
-        assert!(!devvars_only_change(&base, &src_edit));
+        assert!(rebuild_worthy_change(&base, &src_edit, &[]));
         let mut added = base.clone();
         added.insert("b.js".to_string(), (4, 1));
-        assert!(!devvars_only_change(&base, &added));
-        // No meaningful keys at all — vacuously secrets-only.
-        assert!(devvars_only_change(&BTreeMap::new(), &BTreeMap::new()));
+        assert!(rebuild_worthy_change(&base, &added, &[]));
+        // No keys at all — nothing to rebuild for.
+        assert!(!rebuild_worthy_change(&BTreeMap::new(), &BTreeMap::new(), &[]));
+        // watch_dir scoping: changes inside the declared dirs rebuild,
+        // changes outside don't.
+        let dirs = vec!["src".to_string()];
+        let mut inside = base.clone();
+        inside.insert("src/index.ts".to_string(), (5, 1));
+        assert!(rebuild_worthy_change(&base, &inside, &dirs));
+        let mut outside = base.clone();
+        outside.insert("scripts/gen.sh".to_string(), (5, 1));
+        assert!(rebuild_worthy_change(&base, &outside, &[]));
+        assert!(!rebuild_worthy_change(&base, &outside, &dirs));
     }
 
     #[test]

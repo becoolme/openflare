@@ -1717,12 +1717,24 @@ fn cmd_check(args: &[String]) -> Result<(), String> {
 /// else passes through unchanged. Applies to check/build/deploy —
 /// the vite build output IS the production artifact.
 fn vite_prepare_dir(dir: String) -> Result<String, String> {
-    match of_local::viteproj::prepare(std::path::Path::new(&dir)) {
+    let path = std::path::Path::new(&dir);
+    match of_local::viteproj::prepare(path) {
         Ok(Some(out)) => {
             eprintln!("of: vite project — built, consuming emitted output");
             Ok(out.to_string_lossy().into_owned())
         }
-        Ok(None) => Ok(dir),
+        Ok(None) => {
+            // wrangler `[build] command` custom builds run before
+            // deploy exactly like the vite build does — the output is
+            // already where `main` expects it, so the dir passes
+            // through unchanged.
+            match of_local::custombuild::prepare(path) {
+                Ok(true) => eprintln!("of: custom build ran ([build] command)"),
+                Ok(false) => {}
+                Err(e) => return Err(e.to_string()),
+            }
+            Ok(dir)
+        }
         Err(e) => Err(e.to_string()),
     }
 }
