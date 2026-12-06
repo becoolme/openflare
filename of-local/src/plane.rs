@@ -536,6 +536,58 @@ impl PlaneClient {
         parse_plane_response(res).await
     }
 
+    /// POST a raw byte body (transfer artifact upload). Same auth/error
+    /// shape as the JSON verbs.
+    pub async fn post_bytes(
+        &self,
+        path: &str,
+        bytes: &[u8],
+        content_type: &str,
+    ) -> Result<serde_json::Value, String> {
+        if !path.starts_with("/api/v1/") {
+            return Err("internal error: plane client path must stay under /api/v1/".into());
+        }
+        let url = format!("{}{path}", self.base);
+        let res = self
+            .http
+            .request(reqwest::Method::POST, &url)
+            .bearer_auth(&self.token)
+            .header("accept", "application/json")
+            .header(reqwest::header::CONTENT_TYPE, content_type)
+            .body(bytes.to_vec())
+            .send()
+            .await
+            .map_err(|e| format!("plane request failed: {e}"))?;
+        parse_plane_response(res).await
+    }
+
+    /// GET raw bytes from a signed download path. Signed transfer URLs
+    /// deliberately live OUTSIDE `/api/v1` (the expiring signature is the
+    /// credential, not the bearer token), so this is the one place the
+    /// client may address `/api/` paths beyond the v1 surface. No auth
+    /// header is sent — the signature must stand alone, and leaking the
+    /// bearer token onto a path whose access control is not the member
+    /// middleware would be a confused-deputy risk.
+    pub async fn get_signed_bytes(&self, path: &str) -> Result<Vec<u8>, String> {
+        if !path.starts_with("/api/") || path.starts_with("/api/v1/") {
+            return Err("internal error: signed download path must be /api/ outside v1".into());
+        }
+        let url = format!("{}{path}", self.base);
+        let res = self
+            .http
+            .request(reqwest::Method::GET, &url)
+            .send()
+            .await
+            .map_err(|e| format!("plane request failed: {e}"))?;
+        if !res.status().is_success() {
+            return Err(format!("signed download failed: HTTP {}", res.status().as_u16()));
+        }
+        res.bytes()
+            .await
+            .map(|b| b.to_vec())
+            .map_err(|e| format!("read signed download body: {e}"))
+    }
+
     pub async fn delete(&self, path: &str) -> Result<serde_json::Value, String> {
         self.request(reqwest::Method::DELETE, path, None).await
     }

@@ -207,6 +207,7 @@ fn desired_ack_fixture() {
             workflows: true,
             workflows_ops: true,
             d1_cell_ops: true,
+            d1_transfer: false,
             workflows_cross_worker: true,
             storage_purge: true,
             cache: true,

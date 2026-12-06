@@ -60,9 +60,34 @@ pub struct ServiceConfig {
     /// Request body cap (bytes) -- checked before reading the body.
     #[serde(default = "default_body_max")]
     pub body_max_bytes: usize,
+    /// D1 transfer (EXPORT/IMPORT) job deadline (ms). Deliberately generous:
+    /// an import executes the whole script in ONE transaction and the SQL
+    /// length limit is per-STATEMENT not per-script, so a 200 MiB script of
+    /// large INSERT rows legitimately takes minutes. Default 15 min.
+    #[serde(default = "default_transfer_deadline_ms")]
+    pub transfer_deadline_ms: u64,
+    /// D1 transfer byte cap both directions (default 256 MiB, fail closed).
+    /// Export generation stops at the cap; import ingress is bounded by it.
+    /// Import memory is the script size bounded by this cap -- the documented
+    /// trade-off for single-transaction atomicity.
+    #[serde(default = "default_transfer_max_bytes")]
+    pub transfer_max_bytes: usize,
+    /// Spool directory for transfer artifacts. Default: the `transfer-spool`
+    /// sibling of dbRoot (same derivation rule as queues/k2 roots). Job state
+    /// is memory-only, so the directory is swept at startup.
+    #[serde(default)]
+    pub transfer_spool_dir: Option<PathBuf>,
     /// T36 section 4: object-store persistence. **Required** (fail closed: missing -> startup
     /// failure). `backend="none"` is allowed only when `allowDevBackend=true` (RV-R72).
     pub persistence: PersistenceConfig,
+}
+
+fn default_transfer_deadline_ms() -> u64 {
+    15 * 60 * 1000
+}
+
+fn default_transfer_max_bytes() -> usize {
+    256 * 1024 * 1024
 }
 
 /// T36 `[persistence]` (section 4). Key names are camelCase, consistent with ServiceConfig.
@@ -432,6 +457,12 @@ impl ServiceConfig {
         }
         if self.body_max_bytes == 0 || self.body_max_bytes > 64 * 1024 * 1024 {
             return Err("bodyMaxBytes");
+        }
+        if !(10_000..=3_600_000).contains(&self.transfer_deadline_ms) {
+            return Err("transferDeadlineMs");
+        }
+        if self.transfer_max_bytes < 1024 * 1024 || self.transfer_max_bytes > 1024 * 1024 * 1024 {
+            return Err("transferMaxBytes");
         }
         if let Some(addr) = &self.listen_tcp {
             if addr.parse::<std::net::SocketAddr>().is_err() {

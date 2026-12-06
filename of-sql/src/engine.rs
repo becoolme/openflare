@@ -1887,6 +1887,52 @@ impl RusqliteEngine {
             .unchecked_transaction()
             .map_err(EngineError::Sqlite)?;
         security::arm_deadline(&tx, ctx.deadline);
+        // Subset validation inside the SAME snapshot as the generation: a
+        // named table that does not exist as a user table must fail the
+        // export closed. Silently skipping it would produce an artifact that
+        // is indistinguishable from "the table was empty/absent" — a partial
+        // migration the operator never asked for. Checked before any byte is
+        // written so a bad subset never leaves a spooled partial file.
+        if let Some(subset) = opts.tables {
+            // Only EXPORTABLE user tables count: internals (`sqlite_*`,
+            // `_of_*`, `_cf_*`) exist in sqlite_schema but never export, so
+            // naming one must fail exactly like a typo'd user table.
+            let existing: HashSet<String> = {
+                let mut st = tx
+                    .prepare("SELECT name FROM sqlite_schema WHERE type='table' AND sql NOT NULL")
+                    .map_err(EngineError::Sqlite)?;
+                let rows = st
+                    .query_map([], |r| r.get::<_, String>(0))
+                    .map_err(EngineError::Sqlite)?;
+                rows.collect::<Result<Vec<_>, _>>()
+                    .map_err(EngineError::Sqlite)?
+                    .into_iter()
+                    .filter(|name| {
+                        !name.starts_with("sqlite_")
+                            && !name.starts_with("_of_")
+                            && !name.starts_with("_cf_")
+                    })
+                    .collect()
+            };
+            let mut missing: Vec<&str> = subset
+                .iter()
+                .filter(|t| !existing.contains(t.as_str()))
+                .map(String::as_str)
+                .collect();
+            missing.sort_unstable();
+            if !missing.is_empty() {
+                let shown: Vec<&str> = missing.iter().take(8).copied().collect();
+                return Err(EngineError::Message(format!(
+                    "export tables not present in the database: {}{}",
+                    shown.join(", "),
+                    if missing.len() > 8 {
+                        format!(" (+{} more)", missing.len() - 8)
+                    } else {
+                        String::new()
+                    }
+                )));
+            }
+        }
         let result = dump_sql_into(&tx, ctx.deadline, out, opts);
         drop(tx); // read-only snapshot: always rolled back, never committed
         if self.dropped.load(Ordering::SeqCst) {

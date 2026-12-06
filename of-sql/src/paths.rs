@@ -373,3 +373,14 @@ mod tests {
         assert!(derive_db_file(&root, id()).is_err());
     }
 }
+
+/// Transfer spool root = `transfer-spool/` sibling of the D1 db_root (same
+/// derivation rule as `queue_root_for`). EXPORT artifacts and ingress IMPORT
+/// scripts live here transiently; job state is memory-only so a restart
+/// sweeps the whole tree.
+pub fn transfer_spool_root_for(db_root: &Path) -> PathBuf {
+    match db_root.parent() {
+        Some(p) => p.join("transfer-spool"),
+        None => db_root.join("transfer-spool"),
+    }
+}

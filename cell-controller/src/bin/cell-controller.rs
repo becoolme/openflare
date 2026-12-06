@@ -229,6 +229,31 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         None => None,
     };
+    // D1 transfer artifact channel — deterministic construction from the
+    // same control-plane URL/cell/token the op channel uses. Only the
+    // generic-channel d1 executor carries it; EXPORT/IMPORT never ride the
+    // legacy plane_d1_ops table.
+    let d1_transfer_plane: Option<std::sync::Arc<cell_controller::d1ops::D1TransferPlane>> =
+        if d1_capability {
+            let token = std::fs::read_to_string(&config.token_file)
+                .expect("token_file unreadable")
+                .trim()
+                .to_string();
+            match cell_controller::d1ops::D1TransferPlane::new(
+                &config.control_plane_url,
+                &config.cell_id,
+                token,
+                std::time::Duration::from_secs(300),
+            ) {
+                Ok(p) => Some(std::sync::Arc::new(p)),
+                Err(e) => {
+                    tracing::error!(%e, "d1 transfer plane init failed — d1Transfer disabled");
+                    None
+                }
+            }
+        } else {
+            None
+        };
     let capabilities = cell_controller::ack::AckCapabilities {
         cron: cron_capability,
         assets: true,
@@ -252,6 +277,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         // bit only requires d1sql. Absent ⇒ the control plane keeps
         // writing to the legacy `of_d1_ops` table (fail closed).
         d1_cell_ops: d1_capability,
+        // EXPORT/IMPORT need both the of-sql transfer endpoints (same
+        // `[d1sql]` generation) and the wired artifact channel.
+        d1_transfer: d1_capability && d1_transfer_plane.is_some(),
         // W7: `service_worker_id` render ships with this generation —
         // unconditionally on; pre-W7 cells keep `deny_unknown_fields`
         // rejecting the field, and the control plane gates on this bit.
@@ -640,7 +668,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             // failing executor never disables the other's kinds.
             let d1_exec = match &d1cfg_cell {
                 Some(c) => match cell_controller::d1ops::D1OpsExecutor::new(c) {
-                    Ok(e) => Some(e),
+                    Ok(e) => Some(match &d1_transfer_plane {
+                        Some(p) => e.with_transfer_plane(p.clone()),
+                        None => e,
+                    }),
                     Err(e) => {
                         tracing::error!(%e, "d1 executor init failed — d1 kinds disabled");
                         None

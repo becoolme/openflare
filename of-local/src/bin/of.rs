@@ -76,6 +76,8 @@ USAGE:
   of d1 time-travel (<name|database-id> | --database-id <id>) (--at <unix-ms> | --timestamp <unix-s|rfc3339> | --bookmark <bm>) [--dry-run] [--wait-ms <n>]
   of d1 promotions|stats (<name|database-id> | --database-id <id>)
   of d1 info (<name|database-id> | --database-id <id>)           (metadata + live stats)
+  of d1 export (<name|database-id> | --database-id <id>) [--mode full|schema|data] [--table <t>]... [--output <path|->] [--wait-ms <n>]
+  of d1 import (<name|database-id> | --database-id <id>) --file <path|-> [--wait-ms <n>]
   (d1 query/migrations apply/promote/time-travel accept [--wait-ms <n>] [--profile <name>])
   of queues list|create|delete [args] [--profile <name>]   (create accepts [--delivery-delay-seconds|--delivery-delay-secs <n>]; delete accepts [--wait-ms <n>])
   of queues update <name|queue-id> (--delivery-delay-seconds|--delivery-delay-secs) <n>
@@ -4149,9 +4151,12 @@ const D1_VALUE_OPTIONS: &[&str] = &[
     "--timestamp",
     "--bookmark",
     "--wait-ms",
+    "--mode",
+    "--table",
+    "--output",
 ];
 const D1_BARE_OPTIONS: &[&str] = &["--json", "--dry-run"];
-const D1_REPEATABLE_OPTIONS: &[&str] = &["--migration"];
+const D1_REPEATABLE_OPTIONS: &[&str] = &["--migration", "--table"];
 
 fn d1_option_args(args: &[String]) -> &[String] {
     resource_option_args(args)
@@ -4669,7 +4674,7 @@ fn d1_time_travel_payload(args: &[String]) -> Result<serde_json::Value, String> 
 }
 
 fn validate_d1_action_options(args: &[String], pos: &[String], action: &str) -> Result<(), String> {
-    let usage = "usage: of d1 query|execute|migrations list|status|apply|create|promote|promotions|stats|info|time-travel <name|database-id> [args]";
+    let usage = "usage: of d1 query|execute|migrations list|status|apply|create|promote|promotions|stats|info|time-travel|export|import <name|database-id> [args]";
     let allowed: &[&str] = match action {
         "query" | "execute" => &[
             "--database-id",
@@ -4710,6 +4715,14 @@ fn validate_d1_action_options(args: &[String], pos: &[String], action: &str) -> 
             "--wait-ms",
         ],
         "promotions" | "stats" | "info" => &["--database-id"],
+        "export" => &[
+            "--database-id",
+            "--mode",
+            "--table",
+            "--output",
+            "--wait-ms",
+        ],
+        "import" => &["--database-id", "--file", "--wait-ms"],
         _ => return Err(usage.into()),
     };
     validate_resource_action_options(args, allowed, usage)
@@ -4719,7 +4732,7 @@ fn validate_d1_arity(args: &[String], pos: &[String], action: &str) -> Result<()
     let database_position = usize::from(arg(args, "--database-id").is_none());
     let ok = match action {
         "query" | "execute" => pos.len() == 1 + database_position,
-        "promote" | "promotions" | "stats" | "info" | "time-travel" => {
+        "promote" | "promotions" | "stats" | "info" | "time-travel" | "export" | "import" => {
             pos.len() == 1 + database_position
         }
         "migrations" => {
@@ -4957,6 +4970,180 @@ async fn cmd_d1_data(args: &[String], pos: &[String]) -> Result<(), String> {
             let stats = client.get(&format!("{base}/{db_seg}/stats")).await?;
             let database = detail.get("database").cloned().unwrap_or(detail);
             print_json(&serde_json::json!({"database": database, "stats": stats}));
+        }
+        "export" => {
+            // M3a: strict flag validation BEFORE the op exists server-side —
+            // a typo must never mint an op the user did not mean.
+            let mode = match arg(options, "--mode") {
+                None => "full",
+                Some(m) if matches!(m, "full" | "schema" | "data") => m,
+                Some(_) => return Err("--mode must be full, schema, or data".into()),
+            };
+            let tables: Vec<&str> = repeated_flag(options, "--table")?;
+            if tables.len() > 256 {
+                return Err("--table may repeat at most 256 times".into());
+            }
+            for t in &tables {
+                if t.is_empty() || t.len() > 256 {
+                    return Err("--table names must be 1-256 bytes".into());
+                }
+            }
+            {
+                let mut seen = std::collections::HashSet::new();
+                if tables.iter().any(|t| !seen.insert(t)) {
+                    return Err("duplicate --table values".into());
+                }
+            }
+            let output = arg(options, "--output");
+            let mut body = serde_json::json!({"mode": mode});
+            if !tables.is_empty() {
+                body["tables"] = serde_json::json!(tables);
+            }
+            let wait_ms = cell_op_wait_ms(options)?;
+            let result = d1_scoped_op(
+                &client,
+                &cell,
+                &database_id,
+                "export",
+                body,
+                wait_ms,
+                "EXPORT",
+            )
+            .await?;
+            if result.get("success") == Some(&serde_json::json!(false)) {
+                let detail = result
+                    .get("error")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("D1 export failed");
+                return Err(format!("d1 EXPORT failed: {detail}"));
+            }
+            let sha256 = result
+                .get("sha256")
+                .and_then(|v| v.as_str())
+                .ok_or("export result missing sha256")?
+                .to_string();
+            let bytes_declared = result
+                .get("bytes")
+                .and_then(|v| v.as_u64())
+                .ok_or("export result missing bytes")?;
+            let op_id = result
+                .get("artifactRef")
+                .and_then(|r| r.get("opId"))
+                .and_then(|v| v.as_str())
+                .ok_or("export result missing artifactRef.opId")?
+                .to_string();
+            // Mint the short-lived signed download URL, then fetch the
+            // artifact and verify the digest BEFORE bytes touch disk/stdout.
+            let dl = client
+                .post(
+                    &format!("{base}/{db_seg}/exports/{op_id}/download-url"),
+                    serde_json::json!({}),
+                )
+                .await?;
+            let path = dl
+                .get("path")
+                .or_else(|| dl.get("url"))
+                .and_then(|v| v.as_str())
+                .ok_or("download-url response missing path")?;
+            let bytes = client.get_signed_bytes(path).await?;
+            use sha2::Digest as _;
+            let digest = hex::encode(sha2::Sha256::digest(&bytes));
+            if digest != sha256 || bytes.len() as u64 != bytes_declared {
+                return Err("export artifact digest mismatch — refusing to write torn bytes".into());
+            }
+            match output {
+                Some("-") | None => {
+                    use std::io::Write as _;
+                    let mut out = std::io::stdout().lock();
+                    out.write_all(&bytes)
+                        .map_err(|e| format!("write export to stdout: {e}"))?;
+                }
+                Some(path) => {
+                    of_securefs::atomic_write(Path::new(path), &bytes, 0o600)
+                        .map_err(|e| format!("write export '{path}': {e}"))?;
+                    print_json(&serde_json::json!({
+                        "status": "DONE",
+                        "output": path,
+                        "bytes": bytes.len(),
+                        "sha256": sha256,
+                        "tables": result.get("tables").cloned().unwrap_or(serde_json::json!(0)),
+                        "mode": result.get("mode").cloned().unwrap_or(serde_json::json!(mode)),
+                    }));
+                }
+            }
+        }
+        "import" => {
+            let file = match arg(options, "--file") {
+                Some(f) => f,
+                None => return Err("of d1 import requires --file <path|->".into()),
+            };
+            const IMPORT_CAP: usize = 256 * 1024 * 1024;
+            let script: Vec<u8> = if file == "-" {
+                let mut buf = Vec::new();
+                use std::io::Read as _;
+                std::io::stdin()
+                    .lock()
+                    .take((IMPORT_CAP + 1) as u64)
+                    .read_to_end(&mut buf)
+                    .map_err(|e| format!("read import sql from stdin: {e}"))?;
+                buf
+            } else {
+                let f = std::fs::File::open(file)
+                    .map_err(|e| format!("read import file '{file}': {e}"))?;
+                let mut buf = Vec::new();
+                use std::io::Read as _;
+                f.take((IMPORT_CAP + 1) as u64)
+                    .read_to_end(&mut buf)
+                    .map_err(|e| format!("read import file '{file}': {e}"))?;
+                buf
+            };
+            if script.is_empty() {
+                return Err("import script is empty".into());
+            }
+            if script.len() > IMPORT_CAP {
+                return Err(format!(
+                    "import script exceeds the {IMPORT_CAP}-byte transfer cap"
+                ));
+            }
+            use sha2::Digest as _;
+            let sha256 = hex::encode(sha2::Sha256::digest(&script));
+            // Upload the artifact bytes first — the op payload carries only
+            // the digest-checked reference, never the script itself.
+            let uploaded = client
+                .post_bytes(
+                    &format!("{base}/{db_seg}/import-assets"),
+                    &script,
+                    "application/octet-stream",
+                )
+                .await?;
+            let asset_id = uploaded
+                .get("assetId")
+                .and_then(|v| v.as_str())
+                .ok_or("import-assets response missing assetId")?;
+            let body = serde_json::json!({
+                "assetId": asset_id,
+                "sha256": sha256,
+                "bytes": script.len(),
+            });
+            let wait_ms = cell_op_wait_ms(options)?;
+            let result = d1_scoped_op(
+                &client,
+                &cell,
+                &database_id,
+                "import",
+                body,
+                wait_ms,
+                "IMPORT",
+            )
+            .await?;
+            if result.get("success") == Some(&serde_json::json!(false)) {
+                let detail = result
+                    .get("error")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("D1 import failed");
+                return Err(format!("d1 IMPORT failed: {detail}"));
+            }
+            print_json(&result);
         }
         _ => unreachable!("d1 arity validation rejects unknown actions"),
     }

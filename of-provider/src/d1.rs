@@ -85,6 +85,31 @@ impl SqlAuthSigner {
         let mac: [u8; 32] = h.finalize().into_bytes().into();
         format!("v1:{ts}:{}", hex::encode(mac))
     }
+
+    /// Sign with a pre-computed body digest — the streaming transfer paths
+    /// (D1 IMPORT scripts up to the 256 MiB cap) hash the spool file during
+    /// the download pass and must not buffer the body a second time just to
+    /// sign it. `body_sha256_hex` is exactly the hex digest the in-memory
+    /// variant would have computed; the rest of the signed string is
+    /// byte-identical.
+    pub fn sign_with_digest(
+        &self,
+        method: &str,
+        path_query: &str,
+        body_sha256_hex: &str,
+        epoch: u64,
+        seq: u64,
+    ) -> String {
+        let ts = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs() as i64;
+        let msg = format!("{ts}|{method}|{path_query}|{body_sha256_hex}|{epoch}|{seq}");
+        let mut h = <HmacSha256 as Mac>::new_from_slice(&self.secret).expect("hmac any len");
+        h.update(msg.as_bytes());
+        let mac: [u8; 32] = h.finalize().into_bytes().into();
+        format!("v1:{ts}:{}", hex::encode(mac))
+    }
 }
 
 /// of-sql downstream client.

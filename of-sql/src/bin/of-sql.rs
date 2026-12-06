@@ -132,10 +132,22 @@ async fn run() -> ExitCode {
     let mut key = [0u8; 32];
     key.copy_from_slice(&bookmark_key[..32]);
     drop(bookmark_key);
+    let transfer_spool = config
+        .transfer_spool_dir
+        .clone()
+        .unwrap_or_else(|| of_sql::paths::transfer_spool_root_for(&config.db_root));
     let mut state = AppState::new(config.db_root.clone(), key)
         .with_auth(ServiceAuth::new(auth_secret))
         .with_permits(config.global_concurrency)
-        .with_body_max(config.body_max_bytes);
+        .with_body_max(config.body_max_bytes)
+        .with_transfer(
+            std::time::Duration::from_millis(config.transfer_deadline_ms),
+            config.transfer_max_bytes,
+            transfer_spool.clone(),
+        );
+    // Transfer jobs are memory-only: every spool file from a previous run is
+    // orphaned, so the tree is swept before serving.
+    of_sql::wire::sweep_transfer_spool(&transfer_spool);
     state.txn_budget = std::time::Duration::from_millis(config.operation_timeout_ms);
     // T36: object-store persistence (section 4, fail closed -- config is already blocked in validate;
     // none is test/dev only, with a startup WARN).
