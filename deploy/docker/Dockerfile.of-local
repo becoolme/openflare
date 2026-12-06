@@ -50,10 +50,12 @@ RUN set -eux; \
       -p of-host --bin of-host \
       -p of-provider --bin of-provider \
       -p of-sql --bin of-sql \
-      -p of-container-agent --bin of-container-agent-supervisor; \
+      -p of-container-agent --bin of-container-agent-supervisor --bin of-container-runner \
+      -p of-container-gateway --bin of-container-gateway; \
     mkdir -p /out; \
     cp target/release/of target/release/of-host target/release/of-provider \
-       target/release/of-sql target/release/of-container-agent-supervisor /out/; \
+       target/release/of-sql target/release/of-container-agent-supervisor \
+       target/release/of-container-runner target/release/of-container-gateway /out/; \
     rm -rf target
 
 # The `of-bundler` helper: its own cargo workspace (rolldown's
@@ -128,7 +130,7 @@ RUN set -eux; \
     useradd --system --uid "${OF_UID}" --gid of --home-dir /data of; \
     install -d -o of -g of -m 0700 /data /tmp /data/objstore
 
-COPY --from=builder /out/of /out/of-host /out/of-provider /out/of-sql /out/of-container-agent-supervisor /usr/local/bin/
+COPY --from=builder /out/of /out/of-host /out/of-provider /out/of-sql /out/of-container-agent-supervisor /out/of-container-runner /out/of-container-gateway /usr/local/bin/
 # Co-install the bundler helper next to `of`: resolution step 4 of
 # of-local/src/bundle.rs, so `of deploy` bundles with no OF_BUNDLER
 # and no in-repo target dir. Fail the BUILD (not the first deploy) if
