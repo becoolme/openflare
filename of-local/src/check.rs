@@ -75,7 +75,18 @@ pub fn check_worker(
         .name
         .clone()
         .unwrap_or_else(|| g.meta.name.clone());
-    let pkg = assemble(g, overrides, CHECK_TENANT, &|_| None, None)?;
+    // DO/Workflow validation needs a key-derivation context for
+    // uniqueKeys and migration lineage. Check mints a synthetic one:
+    // the pepper never persists (the pack is validated and dropped),
+    // and the empty prior class set is exactly right for first-deploy
+    // validation — a rename/delete referencing already-deployed
+    // classes cannot be verified offline either way, and dev/deploy
+    // re-validate against live state.
+    let do_ctx = crate::worker_pkg::DoPackCtx {
+        pepper: [0x63; 32],
+        prior_classes: &[],
+    };
+    let pkg = assemble(g, overrides, CHECK_TENANT, &|_| None, Some(&do_ctx))?;
     validate_packed_worker(&pkg, overrides)?;
 
     let bindings = pkg.bindings.iter().map(binding_label).collect();

@@ -44,6 +44,68 @@ GREETING = "hi"
 }
 
 #[test]
+fn check_accepts_durable_objects_with_synthetic_context() {
+    let dir = std::env::temp_dir().join(format!("of-check-do-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    worker(
+        &dir,
+        r#"name = "do-worker"
+main = "index.js"
+compatibility_date = "2026-01-01"
+
+[[durable_objects.bindings]]
+name = "COUNTER"
+class_name = "Counter"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["Counter"]
+"#,
+    );
+    // Before the synthetic context, this failed with "Durable Objects
+    // and Workflows need a deploy target" — check is exactly the
+    // first-deploy validation the empty prior class set models.
+    let r = check_worker(&dir, &DeployOverrides::default()).unwrap();
+    assert!(r.ok);
+    assert!(
+        r.bindings.iter().any(|b| b.contains("COUNTER")),
+        "{:?}",
+        r.bindings
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn check_rejects_orphan_do_rename_offline() {
+    let dir = std::env::temp_dir().join(format!("of-check-do-rename-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    worker(
+        &dir,
+        r#"name = "do-worker"
+main = "index.js"
+compatibility_date = "2026-01-01"
+
+[[durable_objects.bindings]]
+name = "COUNTER"
+class_name = "New"
+
+[[migrations]]
+tag = "v2"
+renamed_classes = [{ from = "Old", to = "New" }]
+"#,
+    );
+    // Offline there is no deployed lineage: a rename `from` a class
+    // nothing declares must fail — dev/deploy re-validate against
+    // live state.
+    let err = check_worker(&dir, &DeployOverrides::default()).unwrap_err();
+    assert!(
+        err.to_string().contains("does not exist"),
+        "{err}"
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn check_fails_closed_on_unsupported_key() {
     let dir = std::env::temp_dir().join(format!("of-check-bad-{}", std::process::id()));
     let _ = fs::remove_dir_all(&dir);
