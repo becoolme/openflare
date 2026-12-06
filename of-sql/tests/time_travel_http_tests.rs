@@ -203,6 +203,10 @@ async fn online_restore_end_to_end_over_http() {
     }
     assert_eq!(outcome["dryRun"], false, "never completed: {outcome}");
     assert!(outcome["newBookmark"].is_string());
+    let undo_bookmark = outcome["previousBookmark"]
+        .as_str()
+        .expect("undo bookmark returned")
+        .to_string();
 
     // Cold-open at the restored state: the second insert is gone, writes resume.
     let e = fx.registry.get(D1, DB).unwrap();
@@ -214,6 +218,52 @@ async fn online_restore_end_to_end_over_http() {
     )
     .unwrap();
     assert_eq!(row_count(&fx.persister), 17);
+    drop(e);
+
+    // Issue #311: undo the restore through the same online endpoint. The undo bookmark
+    // points at the pre-restore head (rows 0..15 plus 99); the post-restore write (100)
+    // must disappear exactly.
+    let (code, body) = post(
+        app.clone(),
+        &format!("/internal/dbs/{DB}/time-travel"),
+        &serde_json::json!({"bookmark": undo_bookmark}),
+    )
+    .await;
+    assert_eq!(code, 202, "{body}");
+    let rid = body["restoreId"].as_str().unwrap().to_string();
+    let mut undo_outcome = serde_json::Value::Null;
+    for _ in 0..200 {
+        let (code, body) = get(
+            app.clone(),
+            &format!("/internal/dbs/{DB}/time-travel/{rid}"),
+        )
+        .await;
+        assert_eq!(code, 200, "{body}");
+        if body["status"] == "done" {
+            undo_outcome = body["outcome"].clone();
+            break;
+        }
+        if body["status"] == "failed" {
+            panic!("undo restore failed: {body}");
+        }
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+    assert_eq!(undo_outcome["dryRun"], false, "never completed: {undo_outcome}");
+
+    // The writer cold-opens the undo-restored head: 99 is back, 100 is gone.
+    let e = fx.registry.get(D1, DB).unwrap();
+    let conn = rusqlite::Connection::open(fx.persister.db_file_path(DB)).unwrap();
+    let n99: i64 = conn
+        .query_row("SELECT count(*) FROM t WHERE v = 99", [], |r| r.get(0))
+        .unwrap();
+    let n100: i64 = conn
+        .query_row("SELECT count(*) FROM t WHERE v = 100", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    assert_eq!((n99, n100, row_count(&fx.persister)), (1, 0, 17));
+    drop(conn);
+    drop(e);
 }
 
 #[tokio::test]
