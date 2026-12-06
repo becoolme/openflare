@@ -42,6 +42,7 @@ mod bundle_spec;
 pub mod check;
 mod desired;
 pub mod dev;
+pub mod custombuild;
 pub mod devvars;
 pub mod doctor;
 pub(crate) mod glob;

@@ -1312,6 +1312,12 @@ fn load_cf_project_config_inner(
 /// outside strings, and trailing commas (wrangler's `allowTrailingComma`).
 /// Two passes — comment stripping first so the comma lookahead only ever
 /// sees structural characters.
+/// `custombuild` reuses the jsonc scrubber for its independent read
+/// of the `[build]` table.
+pub(crate) fn jsonc_to_json_pub(src: &str) -> Result<String, String> {
+    jsonc_to_json(src).map_err(|e| e.to_string())
+}
+
 fn jsonc_to_json(src: &str) -> Result<String, ProjectConfigError> {
     let src = src.strip_prefix('\u{feff}').unwrap_or(src);
     // pass 1: comments
