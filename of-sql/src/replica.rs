@@ -368,6 +368,7 @@ async fn query_handler(
         epoch: applied.epoch,
         seq: None,
         deadline: Instant::now() + budget,
+        query_source: crate::qstats::QuerySource::Worker,
     };
     let r =
         wire::handle_d1_on_engine(engine, &db, params.results_format.as_deref(), call, &body).await;

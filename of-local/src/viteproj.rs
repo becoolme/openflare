@@ -232,7 +232,10 @@ pub fn run_build(project_dir: &Path) -> Result<(), LocalError> {
         let tail = tail.lines().last().unwrap_or("build failed");
         return Err(LocalError::Op(
             "build",
-            format!("project build failed ({pm} run build): {}", &tail[..tail.len().min(200)]),
+            format!(
+                "project build failed ({pm} run build): {}",
+                &tail[..tail.len().min(200)]
+            ),
         ));
     }
     Ok(())

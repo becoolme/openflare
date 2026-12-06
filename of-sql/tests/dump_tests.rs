@@ -27,6 +27,7 @@ fn ctx() -> TxnCtx {
         epoch: 1,
         deadline: Instant::now() + Duration::from_secs(60),
         dedup: None,
+        query_source: of_sql::qstats::QuerySource::Worker,
     }
 }
 

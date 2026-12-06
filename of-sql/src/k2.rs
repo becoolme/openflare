@@ -415,6 +415,7 @@ impl SqliteK2Backend {
             epoch: engine.lease_epoch(),
             deadline: Instant::now() + std::time::Duration::from_millis(self.op_budget_ms),
             dedup: None,
+            query_source: crate::qstats::QuerySource::Internal,
         }
     }
 
@@ -1147,6 +1148,7 @@ mod tests {
                     epoch: 0,
                     deadline: Instant::now() + std::time::Duration::from_secs(5),
                     dedup: None,
+                    query_source: crate::qstats::QuerySource::Internal,
                 },
                 |tx| ensure_k2_db(tx),
             )

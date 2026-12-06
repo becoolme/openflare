@@ -319,6 +319,11 @@ pub struct D1Stats {
     /// count queries (vs. present-and-zero, which means observed-but-idle).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub queries: Option<D1QueryReport>,
+    /// Explicit opt-in per-minute shape buckets passed through verbatim from
+    /// the data plane. Only databases present in signed `queryInsights`
+    /// desired state ever have this field populated.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub query_shapes: Option<serde_json::Value>,
 }
 
 /// Query errors by primary SQLite result-code class. Transaction-control and
@@ -445,6 +450,7 @@ pub struct InstanceTarget {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct ReportPlan {
     pub d1: Vec<String>,
+    pub d1_shapes: Vec<String>,
     pub queues: Vec<String>,
     pub workflows: Vec<InstanceTarget>,
     pub do_classes: Vec<InstanceTarget>,
@@ -456,6 +462,7 @@ impl ReportPlan {
     /// resource the control plane did not deploy here.
     pub fn from_desired(desired: &ComputeDesired) -> Self {
         let mut d1 = BTreeSet::new();
+        let mut d1_shapes = BTreeSet::new();
         let mut queues = BTreeSet::new();
         let mut workflows = Vec::new();
         let mut do_classes = Vec::new();
@@ -465,6 +472,9 @@ impl ReportPlan {
                     match binding {
                         BindingDesired::D1(b) => {
                             d1.insert(b.database_id.clone());
+                            if b.query_insights {
+                                d1_shapes.insert(b.database_id.clone());
+                            }
                         }
                         BindingDesired::Queue(b) => {
                             queues.insert(b.queue_id.clone());
@@ -505,6 +515,7 @@ impl ReportPlan {
         do_classes.dedup();
         Self {
             d1: d1.into_iter().collect(),
+            d1_shapes: d1_shapes.into_iter().collect(),
             queues: queues.into_iter().collect(),
             workflows,
             do_classes,
@@ -854,10 +865,7 @@ impl D1QueryState {
 /// case but a runtime LRU eviction, which re-counts once and self-corrects.
 /// A backwards counter (manual reset/overflow) contributes the new value,
 /// bounded — the same rule pod counters use.
-fn diff_query_counters(
-    cur: &OfDbQueryCounters,
-    prev: Option<&OfDbQueryCounters>,
-) -> D1QueryReport {
+fn diff_query_counters(cur: &OfDbQueryCounters, prev: Option<&OfDbQueryCounters>) -> D1QueryReport {
     let scalar = |pick: fn(&OfDbQueryCounters) -> u64| {
         let c = pick(cur);
         match prev {
@@ -968,6 +976,8 @@ pub struct OfDbStats {
     /// was never observed executing a statement (and on old data planes).
     #[serde(default)]
     pub queries: Option<OfDbQueryCounters>,
+    #[serde(default)]
+    pub query_shapes: Option<serde_json::Value>,
 }
 
 /// The data plane's cumulative per-database counters, as served by
@@ -1084,7 +1094,12 @@ pub trait ReportIo: Send + Sync {
     async fn alarms(&self, _pod_id: &str, _target: &InstanceTarget) -> Result<AlarmsView, String> {
         Err("alarm scan unsupported".into())
     }
-    async fn stats(&self, d1: &[String], queues: &[String]) -> Result<StatsPayload, String>;
+    async fn stats(
+        &self,
+        d1: &[String],
+        shape_d1: &[String],
+        queues: &[String],
+    ) -> Result<StatsPayload, String>;
     async fn push(&self, report: &CellReport) -> Result<(), String>;
     /// Push the tenant's DO alarm-sleep verdict to the pod. Default no-op:
     /// older hosts/tests simply keep DO tenants resident.
@@ -1350,7 +1365,7 @@ impl<T: ReportIo> Reporter<T> {
         let mut instance_budget = MAX_TOTAL_INSTANCES;
         let mut table_budget = MAX_TOTAL_TABLES;
         if !plan.d1.is_empty() || !plan.queues.is_empty() {
-            match self.io.stats(&plan.d1, &plan.queues).await {
+            match self.io.stats(&plan.d1, &plan.d1_shapes, &plan.queues).await {
                 Ok(stats) => {
                     let process_started_at_ms = stats.process_started_at_ms;
                     for entry in stats.databases {
@@ -1381,6 +1396,7 @@ impl<T: ReportIo> Reporter<T> {
                                         index_count: s.index_count,
                                         user_version: s.user_version,
                                         queries,
+                                        query_shapes: s.query_shapes,
                                     },
                                 );
                             }
@@ -1740,11 +1756,16 @@ impl ReportIo for HttpReportIo {
         Ok(())
     }
 
-    async fn stats(&self, d1: &[String], queues: &[String]) -> Result<StatsPayload, String> {
+    async fn stats(
+        &self,
+        d1: &[String],
+        shape_d1: &[String],
+        queues: &[String],
+    ) -> Result<StatsPayload, String> {
         let Some(stats) = &self.stats else {
             return Ok(StatsPayload::default());
         };
-        let value = stats.stats(d1, queues).await?;
+        let value = stats.stats(d1, shape_d1, queues).await?;
         serde_json::from_value(value).map_err(|e| format!("stats decode: {e}"))
     }
 
@@ -2061,6 +2082,32 @@ of_tenant_memory_rss_bytes{{tenant_id="team"}} 1024
             .any(|d| d.class_name == "Shared" && d.worker_id == "worker-b"));
         assert!(plan.d1.is_empty());
         assert!(plan.queues.is_empty());
+
+        // D1 Query Insights is per-database signed desired state: only the
+        // explicitly marked database id is passed to the stats collector's
+        // shape-renewal list.
+        let mut payload = envelope["payload"].clone();
+        payload["tenants"][0]["workers"][0]["bindings"] = serde_json::json!([
+            {
+                "type":"d1",
+                "name":"DB",
+                "databaseId":"b".repeat(26),
+                "epoch":1,
+                "permissions":{"read":true,"write":true},
+                "queryInsights":true
+            },
+            {
+                "type":"d1",
+                "name":"DB2",
+                "databaseId":"c".repeat(26),
+                "epoch":1,
+                "permissions":{"read":true,"write":true}
+            }
+        ]);
+        let desired: ComputeDesired = serde_json::from_value(payload).unwrap();
+        let plan = ReportPlan::from_desired(&desired);
+        assert_eq!(plan.d1, vec!["b".repeat(26), "c".repeat(26)]);
+        assert_eq!(plan.d1_shapes, vec!["b".repeat(26)]);
     }
 
     struct MemoryIo {
@@ -2105,7 +2152,12 @@ of_tenant_memory_rss_bytes{{tenant_id="team"}} 1024
                 sampled_at_ms: 1,
             })
         }
-        async fn stats(&self, d1: &[String], queues: &[String]) -> Result<StatsPayload, String> {
+        async fn stats(
+            &self,
+            d1: &[String],
+            _: &[String],
+            queues: &[String],
+        ) -> Result<StatsPayload, String> {
             Ok(StatsPayload {
                 process_started_at_ms: Some(1_000),
                 databases: d1
@@ -2121,6 +2173,7 @@ of_tenant_memory_rss_bytes{{tenant_id="team"}} 1024
                             index_count: 0,
                             user_version: 0,
                             queries: None,
+                            query_shapes: None,
                         }),
                         error: None,
                     })
@@ -2379,7 +2432,12 @@ of_tenant_memory_rss_bytes{{tenant_id="team"}} 1024
             ) -> Result<InstancesView, String> {
                 Err("boom".into())
             }
-            async fn stats(&self, _: &[String], _: &[String]) -> Result<StatsPayload, String> {
+            async fn stats(
+                &self,
+                _: &[String],
+                _: &[String],
+                _: &[String],
+            ) -> Result<StatsPayload, String> {
                 Err("boom".into())
             }
             async fn push(&self, _: &CellReport) -> Result<(), String> {
@@ -2464,7 +2522,10 @@ of_tenant_memory_rss_bytes{{tenant_id="team"}} 1024
         assert_eq!(
             report.latency.buckets,
             vec![
-                Bucket { le: 0.05, count: 10 },
+                Bucket {
+                    le: 0.05,
+                    count: 10
+                },
                 Bucket { le: 5.0, count: 13 },
             ]
         );
@@ -2484,10 +2545,7 @@ of_tenant_memory_rss_bytes{{tenant_id="team"}} 1024
         // Bucket deltas stay cumulative-across-le.
         assert_eq!(
             report.latency.buckets,
-            vec![
-                Bucket { le: 0.05, count: 4 },
-                Bucket { le: 5.0, count: 5 },
-            ]
+            vec![Bucket { le: 0.05, count: 4 }, Bucket { le: 5.0, count: 5 },]
         );
     }
 
@@ -2515,10 +2573,7 @@ of_tenant_memory_rss_bytes{{tenant_id="team"}} 1024
         assert_eq!(report.latency.sum_seconds, 0.0);
         assert_eq!(
             report.latency.buckets,
-            vec![
-                Bucket { le: 0.05, count: 5 },
-                Bucket { le: 5.0, count: 5 },
-            ],
+            vec![Bucket { le: 0.05, count: 5 }, Bucket { le: 5.0, count: 5 },],
             "monotone lift, non-finite bound dropped"
         );
     }
@@ -2537,7 +2592,12 @@ of_tenant_memory_rss_bytes{{tenant_id="team"}} 1024
         async fn instances(&self, _: &str, _: &InstanceTarget) -> Result<InstancesView, String> {
             Err("unused".into())
         }
-        async fn stats(&self, d1: &[String], _: &[String]) -> Result<StatsPayload, String> {
+        async fn stats(
+            &self,
+            d1: &[String],
+            _: &[String],
+            _: &[String],
+        ) -> Result<StatsPayload, String> {
             let mut script = self.stats.lock().unwrap();
             if script.is_empty() {
                 return Err("script exhausted".into());
@@ -2574,6 +2634,7 @@ of_tenant_memory_rss_bytes{{tenant_id="team"}} 1024
                     index_count: 0,
                     user_version: 0,
                     queries,
+                    query_shapes: None,
                 }),
                 error: None,
             }],
@@ -2640,12 +2701,28 @@ of_tenant_memory_rss_bytes{{tenant_id="team"}} 1024
             // First sighting: the lifetime value is the window contribution.
             scripted_stats(
                 Some(1_000),
-                Some(query_counters(10, 5, 100, 20, 15, 0.3, &[(0.05, 12), (5.0, 15)])),
+                Some(query_counters(
+                    10,
+                    5,
+                    100,
+                    20,
+                    15,
+                    0.3,
+                    &[(0.05, 12), (5.0, 15)],
+                )),
             ),
             // Steady state: only the delta rides the report.
             scripted_stats(
                 Some(1_000),
-                Some(query_counters(13, 5, 130, 20, 19, 0.5, &[(0.05, 15), (5.0, 19)])),
+                Some(query_counters(
+                    13,
+                    5,
+                    130,
+                    20,
+                    19,
+                    0.5,
+                    &[(0.05, 15), (5.0, 19)],
+                )),
             ),
             // vrt-sql restart (new process identity): re-baseline, full value
             // once, never a negative.
@@ -2678,10 +2755,7 @@ of_tenant_memory_rss_bytes{{tenant_id="team"}} 1024
         assert_eq!(second.latency.count, 4);
         assert_eq!(
             second.latency.buckets,
-            vec![
-                Bucket { le: 0.05, count: 3 },
-                Bucket { le: 5.0, count: 4 },
-            ]
+            vec![Bucket { le: 0.05, count: 3 }, Bucket { le: 5.0, count: 4 },]
         );
         let restarted = pushed_queries(&pushes, 2).unwrap();
         assert_eq!((restarted.reads, restarted.writes), (2, 1));

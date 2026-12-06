@@ -246,6 +246,8 @@ pub struct TxnCtx {
     pub deadline: Instant,
     /// `(epoch, seq)` dedup key; None = no dedup (compatible with direct-connect tests).
     pub dedup: Option<(u64, u64)>,
+    /// Query Insights source attribution; worker binding traffic is the default.
+    pub query_source: crate::qstats::QuerySource,
 }
 
 pub struct LtxSegment;
@@ -1290,9 +1292,10 @@ impl RusqliteEngine {
                 // Engine policy rejection before execution: counted as an
                 // errored statement of class `other` (the client did send a
                 // statement and it did not complete).
-                crate::qstats::record_error(
+                crate::qstats::record_error_sourced(
                     &self.database_id,
                     sql,
+                    ctx.query_source,
                     crate::qstats::ErrorClass::Other,
                 );
                 return Err(EngineError::Message(
@@ -1362,9 +1365,10 @@ impl RusqliteEngine {
                 Err(e) => {
                     // The statement did not complete: one error observation
                     // by primary-code class, no latency/row fabrication.
-                    crate::qstats::record_error(
+                    crate::qstats::record_error_sourced(
                         &self.database_id,
                         sql,
+                        ctx.query_source,
                         crate::qstats::classify_error(&e),
                     );
                     return Err(e);
@@ -1378,9 +1382,10 @@ impl RusqliteEngine {
             // Per-database control-plane query metrics. The same numbers the
             // wire meta reports, so the aggregate can never diverge from what
             // the caller was told.
-            crate::qstats::record_statement(
+            crate::qstats::record_statement_sourced(
                 &self.database_id,
                 sql,
+                ctx.query_source,
                 readonly,
                 nrows.max(0) as u64,
                 changes.max(0) as u64,
@@ -1416,9 +1421,10 @@ impl RusqliteEngine {
                 // Policy rejection before expansion: one error observation of
                 // class `other` for the entry, consistent with the
                 // transaction-control rejection inside run_statement.
-                crate::qstats::record_error(
+                crate::qstats::record_error_sourced(
                     &self.database_id,
                     &q.sql,
+                    ctx.query_source,
                     crate::qstats::ErrorClass::Other,
                 );
                 failed = Some(EngineError::Message(
@@ -1442,9 +1448,10 @@ impl RusqliteEngine {
                         // be invisible. `rest` leads with the failing
                         // statement; the fingerprint caps the tail.
                         let e = self.normalize_error(e);
-                        crate::qstats::record_error(
+                        crate::qstats::record_error_sourced(
                             &self.database_id,
                             rest,
+                            ctx.query_source,
                             crate::qstats::classify_error(&e),
                         );
                         failed = Some(e);

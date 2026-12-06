@@ -66,6 +66,7 @@ async fn report_stats_round_trip_through_of_sql_auth() {
     let value = exec
         .stats(
             &[DB.to_string(), "bad".into()],
+            &[],
             &[queue.to_string(), "short".into()],
         )
         .await
@@ -87,7 +88,8 @@ async fn report_stats_round_trip_through_of_sql_auth() {
     // The never-observed database reports no queries key at all (distinct
     // from observed-but-idle zeros).
     assert!(
-        value["databases"][1]["stats"].is_null() || value["databases"][1]["stats"]["queries"].is_null(),
+        value["databases"][1]["stats"].is_null()
+            || value["databases"][1]["stats"]["queries"].is_null(),
         "{value}"
     );
     assert_eq!(value["databases"][1]["error"]["code"], "OF_INVALID_REQUEST");

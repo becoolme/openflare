@@ -1132,6 +1132,11 @@ pub struct D1Binding {
     pub writer_addr: Option<String>,
     /// Access grant for this binding.
     pub permissions: BindingPermissions,
+    /// Operator-enabled D1 Query Insights detailed shape collection. Shape
+    /// text is literal-free but still schema-revealing, so it is explicit
+    /// signed desired state rather than an ambient periodic behavior.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub query_insights: bool,
 }
 
 fn default_d1_epoch() -> u64 {

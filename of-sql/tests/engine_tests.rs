@@ -18,6 +18,7 @@ fn ctx() -> TxnCtx {
         epoch: 1,
         deadline: Instant::now() + Duration::from_secs(30),
         dedup: None,
+        query_source: of_sql::qstats::QuerySource::Worker,
     }
 }
 
@@ -343,6 +344,7 @@ fn infinite_cte_interrupted() {
         epoch: 1,
         deadline: Instant::now() + Duration::from_millis(500),
         dedup: None,
+        query_source: of_sql::qstats::QuerySource::Worker,
     };
     let t0 = Instant::now();
     let r = e.query_batch_sync(
@@ -392,6 +394,7 @@ fn dedup_replay_returns_stored_result() {
         epoch: 1,
         deadline: Instant::now() + Duration::from_secs(5),
         dedup: Some((1, 42)),
+        query_source: of_sql::qstats::QuerySource::Worker,
     };
     let r1 = e
         .query_batch_sync(&stmts, &c, ResultsFormat::ArrayOfObjects)
@@ -408,6 +411,7 @@ fn dedup_replay_returns_stored_result() {
     // Different seq -> really executes
     let c2 = TxnCtx {
         dedup: Some((1, 43)),
+        query_source: of_sql::qstats::QuerySource::Worker,
         ..c
     };
     e.query_batch_sync(&stmts, &c2, ResultsFormat::ArrayOfObjects)
@@ -427,6 +431,7 @@ fn dedup_collision_different_payload_rejected() {
         epoch: 1,
         deadline: Instant::now() + Duration::from_secs(5),
         dedup: Some((1, 42)),
+        query_source: of_sql::qstats::QuerySource::Worker,
     };
     e.query_batch_sync(
         &[stmt("INSERT INTO t VALUES(9)")],
@@ -468,12 +473,14 @@ fn dedup_not_committed_on_business_failure() {
         epoch: 1,
         deadline: Instant::now() + Duration::from_secs(5),
         dedup: Some((1, 77)),
+        query_source: of_sql::qstats::QuerySource::Worker,
     };
     assert!(e
         .query_batch_sync(&stmts, &c, ResultsFormat::ArrayOfObjects)
         .is_err());
     let c2 = TxnCtx {
         dedup: Some((1, 77)),
+        query_source: of_sql::qstats::QuerySource::Worker,
         ..c
     };
     assert!(e
@@ -541,6 +548,7 @@ fn dedup_write_safe_against_trigger_bypass() {
         epoch: 1,
         deadline: Instant::now() + Duration::from_secs(5),
         dedup: Some((1, 1)),
+        query_source: of_sql::qstats::QuerySource::Worker,
     };
     e.query_batch_sync(
         &[stmt("INSERT INTO t VALUES(1)")],
@@ -767,6 +775,7 @@ fn dedup_epoch_mismatch_rejected() {
         epoch: 2,
         deadline: Instant::now() + Duration::from_secs(5),
         dedup: Some((1, 5)),
+        query_source: of_sql::qstats::QuerySource::Worker,
     };
     let r = e.query_batch_sync(
         &[stmt("INSERT INTO t VALUES(1)")],
