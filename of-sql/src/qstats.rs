@@ -621,6 +621,24 @@ pub fn enable_shape_capture(database_id: &str) -> bool {
     true
 }
 
+/// Opportunistically delete an expired capture even when the caller is not
+/// renewing it. Periodic stats still names every database, so disabling
+/// insights removes retained shape text on the next collection tick instead
+/// of merely stopping new observations.
+pub fn expire_shape_capture(database_id: &str) {
+    let now = now_ms();
+    let mut reg = lock();
+    if let Some(db) = reg.entries.get_mut(&key_for(database_id)) {
+        if db
+            .shape_capture
+            .as_ref()
+            .is_some_and(|capture| capture.enabled_until_ms <= now)
+        {
+            db.shape_capture = None;
+        }
+    }
+}
+
 fn record_shape(
     db: &mut DbEntry,
     shape: String,

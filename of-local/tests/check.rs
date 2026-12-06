@@ -98,10 +98,7 @@ renamed_classes = [{ from = "Old", to = "New" }]
     // nothing declares must fail — dev/deploy re-validate against
     // live state.
     let err = check_worker(&dir, &DeployOverrides::default()).unwrap_err();
-    assert!(
-        err.to_string().contains("does not exist"),
-        "{err}"
-    );
+    assert!(err.to_string().contains("does not exist"), "{err}");
     let _ = fs::remove_dir_all(&dir);
 }
 

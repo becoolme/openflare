@@ -656,7 +656,10 @@ fn redeploy(root: &Path, worker_dir: &Path, env_name: Option<&str>, devvars_dir:
         devvars_dir,
     ) {
         Ok(_) => {
-            eprintln!("dev: redeployed {} — generation swap converges in the background", meta.name);
+            eprintln!(
+                "dev: redeployed {} — generation swap converges in the background",
+                meta.name
+            );
             spawn_swap_watcher(root, pre_digests);
         }
         Err(e) => eprintln!("dev: redeploy failed: {e}"),
@@ -1696,7 +1699,9 @@ mod tests {
         assert!(!sig.keys().any(|k| k == "dist" || k.starts_with("dist/")));
         // The unfiltered signature still sees the output — filtering is
         // the only thing that drops it.
-        assert!(watch_signature(&dir, &[]).keys().any(|k| k.starts_with("dist/")));
+        assert!(watch_signature(&dir, &[])
+            .keys()
+            .any(|k| k.starts_with("dist/")));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1718,7 +1723,11 @@ mod tests {
         added.insert("b.js".to_string(), (4, 1));
         assert!(rebuild_worthy_change(&base, &added, &[]));
         // No keys at all — nothing to rebuild for.
-        assert!(!rebuild_worthy_change(&BTreeMap::new(), &BTreeMap::new(), &[]));
+        assert!(!rebuild_worthy_change(
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            &[]
+        ));
         // watch_dir scoping: changes inside the declared dirs rebuild,
         // changes outside don't.
         let dirs = vec!["src".to_string()];

@@ -1075,9 +1075,9 @@ struct StatsRequest {
     d1: Vec<String>,
     #[serde(default)]
     queues: Vec<String>,
-    /// Query Insights foundation (openflare-control #259): include the
-    /// bounded per-shape breakdown per database. Off by default so nothing
-    /// periodic carries shape text; only explicit consumers opt in.
+    /// Legacy direct-diagnostics switch: include the bounded per-shape
+    /// breakdown for every requested database. Periodic collectors use the
+    /// per-database list below instead.
     #[serde(default)]
     include_shapes: bool,
     /// Per-database Query Insights opt-in list. The legacy boolean remains
@@ -1195,6 +1195,7 @@ async fn stats_handler(State(state): State<AppState>, request: axum::extract::Re
                                 stats["queries"] =
                                     serde_json::to_value(&q).unwrap_or_else(|_| json!(null));
                             }
+                            crate::qstats::expire_shape_capture(&id);
                             if include_shapes || shape_d1.contains(&id) {
                                 crate::qstats::enable_shape_capture(&id);
                                 stats["queryShapes"] =

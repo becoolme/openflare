@@ -54,13 +54,15 @@ pub fn parse(worker_dir: &Path) -> Result<Option<CustomBuild>, LocalError> {
         break;
     }
     let Some(root) = value else { return Ok(None) };
-    let Some(build) = root.get("build") else { return Ok(None) };
+    let Some(build) = root.get("build") else {
+        return Ok(None);
+    };
     if build.is_null() {
         return Ok(None);
     }
-    let obj = build.as_object().ok_or_else(|| {
-        LocalError::Op("build", "`build` must be a table/object".into())
-    })?;
+    let obj = build
+        .as_object()
+        .ok_or_else(|| LocalError::Op("build", "`build` must be a table/object".into()))?;
     let get_str = |key: &str| -> Result<Option<String>, LocalError> {
         match obj.get(key) {
             None | Some(serde_json::Value::Null) => Ok(None),
@@ -195,7 +197,10 @@ mod tests {
         let b = parse(&dir).unwrap().expect("build table");
         assert_eq!(b.command, "make worker");
         assert_eq!(b.cwd.as_deref(), Some("sub"));
-        assert_eq!(b.watch_dirs, vec!["src".to_string(), "vendor/x".to_string()]);
+        assert_eq!(
+            b.watch_dirs,
+            vec!["src".to_string(), "vendor/x".to_string()]
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
