@@ -6569,23 +6569,27 @@ console.log("after the payload");
         assert!(db.kv.contains_key("KV"));
         assert!(db.analytics_engine.contains_key("STATS"), "AE deploys");
 
+        // `[ai]` deploys as a real binding now (provider-backed Workers AI).
+        assert!(db.ai.iter().any(|n| n == "AI"), "ai deploys: {:?}", db.ai);
+
         let (meta, _, skipped) = load_worker_meta_for_local_dev(dir.path(), None).unwrap();
         let b = meta.bindings.unwrap();
         assert!(b.kv.contains_key("KV"), "other bindings stay");
         assert!(b.analytics_engine.is_empty());
-        assert_eq!(skipped.len(), 2, "{skipped:?}");
-        assert!(skipped[0].starts_with("env.AI (Workers AI)"), "{skipped:?}");
+        assert!(b.ai.iter().any(|n| n == "AI"), "ai has a local implementation");
+        assert_eq!(skipped.len(), 1, "{skipped:?}");
         assert!(
-            skipped[1].starts_with("env.STATS (Analytics Engine)"),
+            skipped[0].starts_with("env.STATS (Analytics Engine)"),
             "{skipped:?}"
         );
         // The `[dev]` read on the same session must not trip on `[ai]`.
         assert!(load_dev_table_for_env(dir.path(), None).unwrap().is_none());
 
-        // An env block's `[ai]` is skipped after env resolution too.
+        // An env block's `[ai]` resolves after env resolution too.
         let env = wrangler_loader_body("[env.staging.ai]\nbinding=\"AI\"\n");
-        let (_, _, skipped) = load_worker_meta_for_local_dev(env.path(), Some("staging")).unwrap();
-        assert_eq!(skipped.len(), 1, "{skipped:?}");
+        let (meta, _, skipped) = load_worker_meta_for_local_dev(env.path(), Some("staging")).unwrap();
+        assert!(skipped.is_empty(), "{skipped:?}");
+        assert!(meta.bindings.unwrap().ai.iter().any(|n| n == "AI"));
     }
 
     #[test]

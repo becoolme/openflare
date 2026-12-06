@@ -2901,6 +2901,9 @@ pub fn summarize(g: &Gathered, overrides: &DeployOverrides) -> Result<DeploySumm
         for name in &b.browser {
             bindings.push(format!("browser:{name}"));
         }
+        for name in &b.ai {
+            bindings.push(format!("ai:{name}"));
+        }
         for name in b.analytics_engine.keys() {
             bindings.push(format!("analyticsEngine:{name}"));
         }

@@ -132,6 +132,34 @@ const USER_MODULE: &str = r#"export default {
         }
         return Response.json({ value, missing });
       }
+      if (p === "/ai") {
+        const out = await env.AI.run("@cf/meta/llama-3.1-8b-instruct", {
+          messages: [{ role: "user", content: "hi" }],
+        });
+        const streamResp = await env.AI.run("@cf/meta/llama-3.1-8b-instruct", {
+          messages: [{ role: "user", content: "hi" }],
+          stream: true,
+        });
+        const sseText = await new Response(streamResp).text();
+        const emb = await env.AI.run("@cf/baai/bge-base-en-v1.5", {
+          text: ["hello"],
+        });
+        let denied = "no-error";
+        try {
+          await env.AI.run("@cf/meta/llama-3.1-8b-instruct", {
+            messages: [{ role: "user", content: "x-mock-deny" }],
+          });
+        } catch (e) {
+          denied = "err:" + String(e.message).slice(0, 60);
+        }
+        return Response.json({
+          response: out.response,
+          sseText,
+          shape: emb.shape,
+          rows: emb.data.length,
+          denied,
+        });
+      }
       if (p === "/versionmeta") {
         const m = env.CF_VERSION_METADATA;
         return Response.json({ id: m.id, tag: m.tag, timestamp: m.timestamp });
@@ -198,6 +226,33 @@ const BACKEND_STUB: &str = r#"export default {
               message: "no lease", retryable: true } });
       }
       return Response.json({ success: true });
+    }
+    if (p.startsWith("/internal/bindings/v1/ai/")) {
+      const leaf = p.split("/").filter(Boolean).pop() ?? "";
+      if (leaf === "models") {
+        return Response.json({ models: [
+          { name: "@cf/meta/llama-3.1-8b-instruct" },
+        ]});
+      }
+      const body = await request.json().catch(() => null);
+      const prompt = body && body.inputs && body.inputs.messages
+        && body.inputs.messages[0] && body.inputs.messages[0].content;
+      if (prompt === "x-mock-deny") {
+        return Response.json(
+          { errors: [{ code: 5001, message: "inference denied" }] },
+          { status: 403 });
+      }
+      if (body && body.inputs && body.inputs.stream === true) {
+        const sse = 'data: {"response":"hel"}\n\n'
+          + 'data: {"response":"lo"}\n\n'
+          + 'data: [DONE]\n\n';
+        return new Response(sse, {
+          headers: { "content-type": "text/event-stream" } });
+      }
+      if (body && body.inputs && Array.isArray(body.inputs.text)) {
+        return Response.json({ shape: [1, 3], data: [[0.1, 0.2, 0.3]] });
+      }
+      return Response.json({ response: "smoke says hi" });
     }
     return Response.json({ error: "bad route" }, { status: 404 });
   }
@@ -594,6 +649,62 @@ fn k2_binding_traverses_shim_end_to_end() {
     assert_eq!(v["ok"], true, "send commit: {v}");
     assert_eq!(v["failCode"], "SLOTS_FULL", "typed failure code: {v}");
     assert_eq!(v["retryable"], true, "typed failure retryable: {v}");
+}
+
+/// `env.AI.run` traverses the upstream ai-api shim: the non-streaming
+/// chat answer parses as `{response}` JSON, the streaming answer is the
+/// raw SSE byte stream (the shim never parses it), embeddings resolve
+/// `{shape, data}`, and a non-200 `{errors:[{code,message}]}` throws
+/// `InferenceUpstreamError` carrying `<code>: <message>` — the shim's
+/// contracted surface. `cloudflare-internal:ai-api` is an upstream
+/// workerd module covered by the pin, so this test never skips.
+#[test]
+#[ignore = "needs OF_WORKERD_BIN"]
+fn ai_binding_traverses_shim_end_to_end() {
+    let Some(bin) = workerd_bin() else {
+        eprintln!("SKIP: OF_WORKERD_BIN unset — real workerd required");
+        return;
+    };
+    let Some(dir) = smoke_root("of-bindings-smoke") else {
+        return;
+    };
+    let port = free_port();
+    let cfg = render_and_write(
+        &dir,
+        port,
+        json!([{
+            "type": "ai", "name": "AI",
+            "permissions": {"read": true, "write": true}
+        }]),
+        json!([]),
+        &[],
+        &["moduleName = \"cloudflare-internal:ai-api\""],
+    );
+    let proc = spawn(&bin, &cfg, &dir);
+    assert!(
+        wait_ready(port),
+        "workerd did not start:\n{}",
+        log_text(&proc)
+    );
+
+    let (st, body) = try_get(port, "/ai").expect("ai route must answer");
+    assert_eq!(st, 200, "ai route: {body}");
+    let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(v["response"], "smoke says hi", "chat json: {v}");
+    let sse = v["sseText"].as_str().unwrap_or_default();
+    assert!(
+        sse.contains("data: {\"response\":\"hel\"}") && sse.contains("data: [DONE]"),
+        "streaming body must be the raw CF SSE bytes: {v}"
+    );
+    assert_eq!(v["shape"], json!([1, 3]), "embedding shape: {v}");
+    assert_eq!(v["rows"], 1, "embedding rows: {v}");
+    assert!(
+        v["denied"]
+            .as_str()
+            .unwrap_or_default()
+            .starts_with("err:5001: inference denied"),
+        "denied inference must surface the typed code: {v}"
+    );
 }
 
 /// `env.FLAGS` evaluates inside the isolate through the fork flagship

@@ -231,6 +231,7 @@ before they reach stderr, so config values are not echoed back.
 | `secrets_store_secrets` | supported — Secrets Store binding; per-entry keys `binding` (required), `store_id` (optional, CF default `"default"`), `secret_name` (required); unknown keys fail closed. `env.<binding>` is a read-only `SecretsStoreSecret` stub — `get()` resolves to the value served by the bundled `/workerd/secrets-store.js` worker via an `env:<secret_name>` `fromEnvironment` binding. The value resolves from the tenant secret map under the derived `secrets-store:{store_id}:{secret_name}` ref and never enters config text or digest. See [Secrets Store](bindings/secrets-store.md) | `project_cfg.rs:1279` |
 | `version_metadata` | supported — Version Metadata binding; table key `binding` (required) only — `id`/`tag`/`timestamp` are version facts, not config. `env.<binding>` is `{id, tag, timestamp}` (`WorkerVersionMetadata`) for the worker's active version: `id` = the content-addressed `versionId`, `tag` = the deploy's `--tag` (`""` untagged), `timestamp` = ISO 8601 record creation (deduped re-deploys keep the first upload's). Rendered as a `json` binding — no shim, no adapter. See [Version metadata](bindings/version-metadata.md) | `project_cfg.rs` `version_metadata` |
 | `browser` | partial — Browser Rendering binding; table keys `binding` (required) and `remote` (accepted and ignored — the engine always runs local). `env.<binding>` is the `Fetcher` `@cloudflare/puppeteer` drives (CF `/v1/*` protocol: `launch`/`connect`, `/v1/sessions`, `/v1/history`, `/v1/limits`). Renders a plain service binding → `facade-browser` (`BrowserBinding` entrypoint) → the vendored kitesurf engine worker; `?browser=kitesurf` is the only engine, others fail closed. Not Chromium — see [Browser](bindings/browser.md) | `project_cfg.rs` `browser` arm |
+| `ai` | partial — Workers AI binding; table keys `binding` (required) and `remote` (accepted and ignored — inference always relays to the cell's configured upstream). `env.<binding>` is the `Ai` class (`.run(model, inputs)`): chat + embeddings relay to the operator-configured OpenAI-compatible upstream with true SSE streaming. Renders `wrapped` → `cloudflare-internal:ai-api` → `facade-ai` → provider. See [Workers AI](bindings/ai.md) | `project_cfg.rs` `ai` arm |
 | `durable_objects` | supported — see [Durable Objects](bindings/durable-objects.md); `bindings[]` with `name`, `class_name`, `script_name` | `project_cfg.rs:1003` |
 | `migrations` | supported — `tag`, `new_classes`, `new_sqlite_classes`, `renamed_classes` (`{from,to}`), `deleted_classes`; **`transferred_classes` rejected** | `project_cfg.rs:1062` |
 | `triggers` | supported — `crons` only; see [Cron Triggers](bindings/cron-triggers.md) | `project_cfg.rs:1179` |
@@ -302,7 +303,7 @@ Any other top-level key → `OF_CONFIG_UNSUPPORTED_FIELD`
 [OF_CONFIG_UNSUPPORTED_FIELD] <key> is not supported by the OF runtime
 ```
 
-That includes, non-exhaustively: `ai`, `ai_search`,
+That includes, non-exhaustively: `ai_search`,
 `ai_search_namespaces`,
 `mtls_certificates`, `pipelines`, `dispatch_namespaces`,
 `containers` (internal typed render support exists, but user-facing wrangler deploys remain closed until agent lifecycle, signed identity, and image pinning are wired), `wasm_modules`, `text_blobs`, `data_blobs`,
