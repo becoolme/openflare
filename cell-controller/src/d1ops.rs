@@ -180,7 +180,7 @@ static PROMOTE_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 pub fn is_d1_kind(kind: &str) -> bool {
     matches!(
         kind,
-        "EXECUTE" | "MIGRATIONS_APPLY" | "DROP" | "PROMOTE" | "TIME_TRAVEL"
+        "EXECUTE" | "MIGRATIONS_APPLY" | "DROP" | "PROMOTE" | "TIME_TRAVEL" | "EXPORT" | "IMPORT"
     )
 }
 
@@ -216,6 +216,8 @@ impl D1Op {
             "DROP" => D1OpKind::Drop,
             "PROMOTE" => D1OpKind::Promote,
             "TIME_TRAVEL" => D1OpKind::TimeTravel,
+            "EXPORT" => D1OpKind::Export,
+            "IMPORT" => D1OpKind::Import,
             _ => return None,
         };
         Some(Self {
@@ -242,6 +244,10 @@ pub enum D1OpKind {
     Promote,
     #[serde(rename = "TIME_TRAVEL")]
     TimeTravel,
+    #[serde(rename = "EXPORT")]
+    Export,
+    #[serde(rename = "IMPORT")]
+    Import,
 }
 
 /// Terminal result of one op, ACKed back.
@@ -376,6 +382,11 @@ pub struct D1OpsExecutor {
     promote_endpoint: Option<String>,
     signer: of_provider::d1::SqlAuthSigner,
     timeout: Duration,
+    /// Control-plane transfer artifact channel. Present exactly when the
+    /// cell claims the `d1Transfer` capability: EXPORT/IMPORT ops can only
+    /// be dispatched to such a cell, so a missing client here is terminal
+    /// op failure, never a silent skip.
+    transfer_plane: Option<std::sync::Arc<D1TransferPlane>>,
 }
 
 impl std::fmt::Debug for D1OpsExecutor {
@@ -420,7 +431,15 @@ impl D1OpsExecutor {
             promote_endpoint,
             signer: of_provider::d1::SqlAuthSigner::new(secret),
             timeout,
+            transfer_plane: None,
         })
+    }
+
+    /// Attach the control-plane transfer artifact channel (EXPORT upload /
+    /// IMPORT download). Wired only on the generic-channel executor.
+    pub fn with_transfer_plane(mut self, plane: std::sync::Arc<D1TransferPlane>) -> Self {
+        self.transfer_plane = Some(plane);
+        self
     }
 
     /// Execute one batch against `/dbs/<id>/execute`. Returns the raw
@@ -750,6 +769,14 @@ impl D1OpsExecutor {
                 Err(e) => fail(op, &e),
             },
             D1OpKind::TimeTravel => match self.time_travel_db(op).await {
+                Ok(v) => done(op, v),
+                Err(e) => fail(op, &e),
+            },
+            D1OpKind::Export => match self.transfer_export(op).await {
+                Ok(v) => done(op, v),
+                Err(e) => fail(op, &e),
+            },
+            D1OpKind::Import => match self.transfer_import(op).await {
                 Ok(v) => done(op, v),
                 Err(e) => fail(op, &e),
             },
@@ -2405,5 +2432,523 @@ mod tests {
             !guard.is_blocked(&db),
             "all entries expired — evicted on read"
         );
+    }
+}
+
+/// ---------- D1 transfer (EXPORT/IMPORT) — bulk artifact transport.
+///
+/// EXPORT: of-sql streams the snapshot into a spool file; the cell
+/// downloads it (digest-verified against the status outcome, never
+/// in-memory), uploads the bytes to the control plane BEFORE the ack, and
+/// the ack carries only the digest-checked reference — the browser-run
+/// artifact pattern applied to database dumps.
+///
+/// IMPORT: the plane holds the user-uploaded script artifact; the cell
+/// downloads it (digest-verified), posts it to of-sql with the op-derived
+/// dedup (epoch, seq) — crash-redelivery replays the dedup-ledger outcome
+/// instead of double-applying — and acks the compact ImportOutcome.
+
+pub const D1_TRANSFER_ARTIFACT_KIND: &str = "plane-d1-transfer-artifact";
+pub const TRANSFER_SHA256_HEADER: &str = "x-openflare-d1-transfer-sha256";
+pub const TRANSFER_BYTES_HEADER: &str = "x-openflare-d1-transfer-bytes";
+/// Import scripts/export artifacts are bounded by the of-sql transfer cap
+/// (256 MiB default); the cell refuses payloads declaring more so a
+/// malformed op can never drive unbounded disk use.
+const TRANSFER_MAX_BYTES: u64 = 1024 * 1024 * 1024;
+
+fn valid_transfer_artifact_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 64
+        && id.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+}
+
+fn valid_digest_hex(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+}
+
+/// Temp spool guard — the file is deleted when the guard drops, whatever
+/// path the execution takes.
+struct TempSpool(std::path::PathBuf);
+impl TempSpool {
+    fn create(op_id: &str, tag: &str) -> Result<Self, String> {
+        let dir = std::env::temp_dir();
+        // op ids are validated UUID-shaped control-plane ids; tag is a
+        // fixed literal. A collision with a leftover from a crashed run is
+        // fine — the file is rewritten from scratch.
+        let safe_op: String = op_id
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || *c == '-')
+            .take(64)
+            .collect();
+        let path = dir.join(format!("of-d1transfer-{safe_op}-{tag}.sql"));
+        Ok(Self(path))
+    }
+    fn path(&self) -> &std::path::Path {
+        &self.0
+    }
+}
+impl Drop for TempSpool {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+/// Stream a reqwest response body into `dest` while sha256-hashing and
+/// counting. Returns (sha256_hex, bytes). Fails closed past `cap`.
+async fn stream_response_to_file(
+    resp: reqwest::Response,
+    dest: &std::path::Path,
+    cap: u64,
+) -> Result<(String, u64), String> {
+    use futures::StreamExt;
+    use sha2::Digest;
+    use tokio::io::AsyncWriteExt;
+    let mut file = tokio::fs::File::create(dest)
+        .await
+        .map_err(|e| format!("transfer temp file create: {e}"))?;
+    let mut hasher = sha2::Sha256::new();
+    let mut total: u64 = 0;
+    let mut stream = resp.bytes_stream();
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk.map_err(|e| format!("transfer download read: {e}"))?;
+        total = total.saturating_add(chunk.len() as u64);
+        if total > cap {
+            return Err("transfer artifact exceeds the byte cap".into());
+        }
+        hasher.update(&chunk);
+        file.write_all(&chunk)
+            .await
+            .map_err(|e| format!("transfer temp file write: {e}"))?;
+    }
+    file.flush()
+        .await
+        .map_err(|e| format!("transfer temp file flush: {e}"))?;
+    file.sync_all()
+        .await
+        .map_err(|e| format!("transfer temp file sync: {e}"))?;
+    Ok((hex::encode(hasher.finalize()), total))
+}
+
+/// Control-plane artifact channel for D1 transfer: EXPORT uploads,
+/// IMPORT downloads. Uses the same scoped cell token as op pull/ack —
+/// the plane validates the op binding server-side.
+pub struct D1TransferPlane {
+    base_url: String,
+    cell_id: String,
+    token: String,
+    http: reqwest::Client,
+}
+
+impl D1TransferPlane {
+    pub fn new(
+        base_url: &str,
+        cell_id: &str,
+        token: String,
+        timeout: Duration,
+    ) -> Result<Self, String> {
+        reqwest::Url::parse(base_url).map_err(|e| format!("d1 transfer base: {e}"))?;
+        // Cell ids are operator/plane-minted and looser than artifact ids;
+        // the hard requirement is URL-path safety (no separators/escapes).
+        let cell_id_safe = !cell_id.is_empty()
+            && cell_id.len() <= 128
+            && cell_id
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_' || b == b'.');
+        if !cell_id_safe {
+            return Err("d1 transfer cell id is invalid".into());
+        }
+        let http = reqwest::Client::builder()
+            .timeout(timeout)
+            .connect_timeout(timeout.min(Duration::from_secs(2)))
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .map_err(|e| format!("d1 transfer http client: {e}"))?;
+        Ok(Self {
+            base_url: base_url.trim_end_matches('/').to_string(),
+            cell_id: cell_id.to_string(),
+            token,
+            http,
+        })
+    }
+
+    /// Upload the export artifact bytes BEFORE the op ack may reference
+    /// them — streaming from the spool file, never in memory. The digest
+    /// headers let the plane verify what it stores against what the ack
+    /// will claim.
+    async fn upload_export(
+        &self,
+        op_id: &str,
+        path: &std::path::Path,
+        sha256: &str,
+        bytes: u64,
+    ) -> Result<(), String> {
+        let url = format!(
+            "{}/api/internal/clusters/{}/of/d1-transfer-artifacts/{}",
+            self.base_url, self.cell_id, op_id
+        );
+        let file = tokio::fs::File::open(path)
+            .await
+            .map_err(|e| format!("transfer artifact open: {e}"))?;
+        let resp = self
+            .http
+            .put(url)
+            .bearer_auth(&self.token)
+            .header(reqwest::header::CONTENT_TYPE, "application/octet-stream")
+            .header(TRANSFER_SHA256_HEADER, sha256)
+            .header(TRANSFER_BYTES_HEADER, bytes.to_string())
+            .body(reqwest::Body::from(file))
+            .send()
+            .await
+            .map_err(|e| format!("transfer artifact upload transport: {e}"))?;
+        let status = resp.status();
+        if !status.is_success() {
+            return Err(format!(
+                "transfer artifact upload rejected: HTTP {}",
+                status.as_u16()
+            ));
+        }
+        Ok(())
+    }
+
+    /// Download an import artifact into `dest`, returning its digest/byte
+    /// count as observed on the wire. The caller verifies them against the
+    /// op payload's attestation — a mismatch fails the op, never imports.
+    async fn download_artifact(
+        &self,
+        artifact_id: &str,
+        dest: &std::path::Path,
+        cap: u64,
+    ) -> Result<(String, u64), String> {
+        let url = format!(
+            "{}/api/internal/clusters/{}/of/d1-transfer-artifacts/{}",
+            self.base_url, self.cell_id, artifact_id
+        );
+        let resp = self
+            .http
+            .get(url)
+            .bearer_auth(&self.token)
+            .send()
+            .await
+            .map_err(|e| format!("transfer artifact download transport: {e}"))?;
+        let status = resp.status();
+        if !status.is_success() {
+            return Err(format!(
+                "transfer artifact download rejected: HTTP {}",
+                status.as_u16()
+            ));
+        }
+        stream_response_to_file(resp, dest, cap).await
+    }
+}
+
+impl D1OpsExecutor {
+    /// Signed JSON POST to an of-sql internal endpoint (epoch/seq 0 — the
+    /// internal no-dedup contract time travel uses).
+    async fn transfer_sql_post(
+        &self,
+        path_query: &str,
+        body: &[u8],
+    ) -> Result<(u16, serde_json::Value), String> {
+        let auth = self.signer.sign("POST", path_query, body, 0, 0);
+        let resp = tokio::time::timeout(
+            self.timeout,
+            self.http
+                .post(format!("{}{path_query}", self.endpoint))
+                .header(of_provider::d1::SQL_AUTH_HEADER, auth)
+                .header(of_provider::d1::SQL_EPOCH_HEADER, "0")
+                .header(of_provider::d1::SQL_SEQ_HEADER, "0")
+                .header("content-type", "application/json")
+                .body(body.to_vec())
+                .send(),
+        )
+        .await
+        .map_err(|_| "request timeout".to_string())?
+        .map_err(|e| format!("transport: {e}"))?;
+        let status = resp.status().as_u16();
+        let value = Self::read_engine_body(resp).await.unwrap_or_default();
+        Ok((status, value))
+    }
+
+    /// Signed GET on an of-sql internal endpoint.
+    async fn transfer_sql_get(&self, path_query: &str) -> Result<(u16, serde_json::Value), String> {
+        let auth = self.signer.sign("GET", path_query, b"", 0, 0);
+        let resp = tokio::time::timeout(
+            self.timeout,
+            self.http
+                .get(format!("{}{path_query}", self.endpoint))
+                .header(of_provider::d1::SQL_AUTH_HEADER, auth)
+                .header(of_provider::d1::SQL_EPOCH_HEADER, "0")
+                .header(of_provider::d1::SQL_SEQ_HEADER, "0")
+                .send(),
+        )
+        .await
+        .map_err(|_| "request timeout".to_string())?
+        .map_err(|e| format!("transport: {e}"))?;
+        let status = resp.status().as_u16();
+        let value = Self::read_engine_body(resp).await.unwrap_or_default();
+        Ok((status, value))
+    }
+
+    /// Poll a transfer job until terminal, bounded exactly like the
+    /// time-travel restore poll: the op's own dispatch deadline, capped.
+    async fn transfer_poll(
+        &self,
+        op: &D1Op,
+        poll_path: &str,
+    ) -> Result<serde_json::Value, String> {
+        let cap = std::time::Instant::now() + std::time::Duration::from_secs(20 * 60);
+        let deadline = op
+            .expires_at
+            .map(|secs| {
+                let now = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_secs() as i64;
+                let remaining = (secs - now).max(0) as u64;
+                std::time::Instant::now() + std::time::Duration::from_secs(remaining)
+            })
+            .map(|d| d.min(cap))
+            .unwrap_or(cap);
+        let mut pause = std::time::Duration::from_millis(250);
+        loop {
+            if std::time::Instant::now() >= deadline {
+                return Err(
+                    "transfer job did not finish within the op deadline; it may still complete of-sql-side (check database state before retrying)"
+                        .into(),
+                );
+            }
+            tokio::time::sleep(pause).await;
+            pause = (pause * 2).min(std::time::Duration::from_secs(2));
+            let value = match self.transfer_sql_get(poll_path).await {
+                Ok((_, v)) => v,
+                // Transient poll errors are not the job's outcome — keep polling.
+                Err(_) => continue,
+            };
+            match value.get("status").and_then(|v| v.as_str()) {
+                Some("done") => {
+                    return Ok(value.get("outcome").cloned().unwrap_or(value));
+                }
+                Some("failed") => {
+                    return Err(value
+                        .get("error")
+                        .and_then(|e| e.as_str())
+                        .unwrap_or("transfer job failed")
+                        .to_string());
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// EXPORT end-to-end: start/poll the of-sql job, download the spooled
+    /// artifact digest-verified, upload the bytes to the plane, THEN shape
+    /// the ack reference. Bytes are never held in memory.
+    pub async fn transfer_export(&self, op: &D1Op) -> Result<serde_json::Value, String> {
+        let Some(plane) = &self.transfer_plane else {
+            return Err("d1 transfer artifact channel not wired".into());
+        };
+        // Payload validation mirrors the wire contract exactly — a malformed
+        // op fails here, before any of-sql work starts.
+        let obj = op
+            .payload
+            .as_object()
+            .ok_or("export payload must be an object")?;
+        for key in obj.keys() {
+            if !matches!(key.as_str(), "mode" | "tables") {
+                return Err("export payload carries unknown fields".into());
+            }
+        }
+        let mode = match obj.get("mode") {
+            None => "full",
+            Some(v) => v
+                .as_str()
+                .filter(|m| matches!(*m, "full" | "schema" | "data"))
+                .ok_or("export mode must be full|schema|data")?,
+        };
+        let mut body = serde_json::json!({"jobId": op.id, "mode": mode});
+        if let Some(tables) = obj.get("tables") {
+            let list = tables.as_array().ok_or("export tables must be an array")?;
+            if list.is_empty() || list.len() > 256 {
+                return Err("export tables must be 1-256 entries".into());
+            }
+            if list.iter().any(|t| {
+                t.as_str().map_or(true, |s| s.is_empty() || s.len() > 256)
+            }) {
+                return Err("export table names must be strings of 1-256 bytes".into());
+            }
+            body["tables"] = tables.clone();
+        }
+        let body_bytes = serde_json::to_vec(&body).map_err(|e| format!("export body: {e}"))?;
+        let base_path = format!("/internal/dbs/{}/export", op.database_id);
+        let (status, value) = self.transfer_sql_post(&base_path, &body_bytes).await?;
+        // A terminal job state can come back inline when the jobId replays.
+        let outcome = match (status, value.get("status").and_then(|v| v.as_str())) {
+            (_, Some("done")) => value.get("outcome").cloned().unwrap_or(value),
+            (_, Some("failed")) => {
+                return Err(value
+                    .get("error")
+                    .and_then(|e| e.as_str())
+                    .unwrap_or("export failed")
+                    .to_string())
+            }
+            (202, Some("accepted")) => {
+                let poll_path = format!("{base_path}/{}", op.id);
+                self.transfer_poll(op, &poll_path).await?
+            }
+            (st, _) => {
+                let msg = value
+                    .get("error")
+                    .and_then(|e| e.as_str())
+                    .unwrap_or("export rejected");
+                return Err(format!("{msg} (HTTP {st})"));
+            }
+        };
+        let sha256 = outcome
+            .get("sha256")
+            .and_then(|v| v.as_str())
+            .filter(|s| valid_digest_hex(s))
+            .ok_or("export outcome missing sha256")?
+            .to_string();
+        let bytes = outcome
+            .get("bytes")
+            .and_then(|v| v.as_u64())
+            .ok_or("export outcome missing bytes")?;
+        let tables = outcome.get("tables").and_then(|v| v.as_u64()).unwrap_or(0);
+        if bytes > TRANSFER_MAX_BYTES {
+            return Err("export artifact exceeds the transfer byte cap".into());
+        }
+
+        // Download the spool file into a temp spool, hashing on the way —
+        // the digest at the end must be the outcome's digest or the op
+        // fails (never upload bytes that might be torn).
+        let spool = TempSpool::create(&op.id, "export")?;
+        let data_path = format!("{base_path}/{}/data", op.id);
+        let auth = self.signer.sign("GET", &data_path, b"", 0, 0);
+        let resp = tokio::time::timeout(
+            // The download of a large artifact can far exceed the op
+            // request timeout; give it the same headroom the job had.
+            self.timeout.max(Duration::from_secs(300)),
+            self.http
+                .get(format!("{}{data_path}", self.endpoint))
+                .header(of_provider::d1::SQL_AUTH_HEADER, auth)
+                .header(of_provider::d1::SQL_EPOCH_HEADER, "0")
+                .header(of_provider::d1::SQL_SEQ_HEADER, "0")
+                .send(),
+        )
+        .await
+        .map_err(|_| "export download timeout".to_string())?
+        .map_err(|e| format!("export download transport: {e}"))?;
+        if !resp.status().is_success() {
+            return Err(format!(
+                "export download rejected: HTTP {}",
+                resp.status().as_u16()
+            ));
+        }
+        let (digest, count) = stream_response_to_file(resp, spool.path(), bytes).await?;
+        if digest != sha256 || count != bytes {
+            return Err("export artifact digest mismatch on download".into());
+        }
+        // Bytes to the plane BEFORE the ack — the ack only carries the
+        // digest-checked reference (the plane verifies it independently).
+        plane.upload_export(&op.id, spool.path(), &sha256, bytes).await?;
+        Ok(serde_json::json!({
+            "bytes": bytes,
+            "sha256": sha256,
+            "tables": tables,
+            "mode": outcome.get("mode").cloned().unwrap_or(serde_json::json!(mode)),
+            "artifactRef": {
+                "kind": D1_TRANSFER_ARTIFACT_KIND,
+                "opId": op.id,
+            },
+        }))
+    }
+
+    /// IMPORT end-to-end: download the plane artifact digest-verified,
+    /// post it to of-sql with the op-derived dedup seq, poll the job, ack
+    /// the compact outcome.
+    pub async fn transfer_import(&self, op: &D1Op) -> Result<serde_json::Value, String> {
+        let Some(plane) = &self.transfer_plane else {
+            return Err("d1 transfer artifact channel not wired".into());
+        };
+        let obj = op
+            .payload
+            .as_object()
+            .ok_or("import payload must be an object")?;
+        for key in obj.keys() {
+            if !matches!(key.as_str(), "assetId" | "sha256" | "bytes") {
+                return Err("import payload carries unknown fields".into());
+            }
+        }
+        let asset_id = obj
+            .get("assetId")
+            .and_then(|v| v.as_str())
+            .filter(|s| valid_transfer_artifact_id(s))
+            .ok_or("import payload assetId invalid")?;
+        let sha256 = obj
+            .get("sha256")
+            .and_then(|v| v.as_str())
+            .filter(|s| valid_digest_hex(s))
+            .ok_or("import payload sha256 invalid")?
+            .to_string();
+        let bytes = obj
+            .get("bytes")
+            .and_then(|v| v.as_u64())
+            .filter(|n| *n > 0 && *n <= TRANSFER_MAX_BYTES)
+            .ok_or("import payload bytes invalid")?;
+
+        let spool = TempSpool::create(&op.id, "import")?;
+        let (digest, count) = plane
+            .download_artifact(asset_id, spool.path(), bytes)
+            .await?;
+        if digest != sha256 || count != bytes {
+            return Err("import artifact digest mismatch on download".into());
+        }
+
+        // Post the script streaming with the op-derived dedup seq. The
+        // signature covers the body sha256 — already verified above, so no
+        // second pass and never in memory.
+        let seq = engine_seq(op.seq, 0, op.chan);
+        let path_query = format!("/internal/dbs/{}/import?jobId={}", op.database_id, op.id);
+        let auth = self
+            .signer
+            .sign_with_digest("POST", &path_query, &sha256, 1, seq);
+        let file = tokio::fs::File::open(spool.path())
+            .await
+            .map_err(|e| format!("import spool open: {e}"))?;
+        let resp = tokio::time::timeout(
+            self.timeout.max(Duration::from_secs(300)),
+            self.http
+                .post(format!("{}{path_query}", self.endpoint))
+                .header(of_provider::d1::SQL_AUTH_HEADER, auth)
+                .header(of_provider::d1::SQL_EPOCH_HEADER, "1")
+                .header(of_provider::d1::SQL_SEQ_HEADER, seq.to_string())
+                .header("content-type", "application/octet-stream")
+                .body(reqwest::Body::from(file))
+                .send(),
+        )
+        .await
+        .map_err(|_| "import submit timeout".to_string())?
+        .map_err(|e| format!("import submit transport: {e}"))?;
+        let status = resp.status().as_u16();
+        let value = Self::read_engine_body(resp).await.unwrap_or_default();
+        match (status, value.get("status").and_then(|v| v.as_str())) {
+            (_, Some("done")) => Ok(value.get("outcome").cloned().unwrap_or(value)),
+            (_, Some("failed")) => Err(value
+                .get("error")
+                .and_then(|e| e.as_str())
+                .unwrap_or("import failed")
+                .to_string()),
+            (202, Some("accepted")) => {
+                let poll_path = format!("/internal/dbs/{}/import/{}", op.database_id, op.id);
+                self.transfer_poll(op, &poll_path).await
+            }
+            (st, _) => {
+                let msg = value
+                    .get("error")
+                    .and_then(|e| e.as_str())
+                    .unwrap_or("import rejected");
+                Err(format!("{msg} (HTTP {st})"))
+            }
+        }
     }
 }

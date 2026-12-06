@@ -19,13 +19,13 @@ axum = "0.8"
 chrono = { version = "0.4", features = ["serde"] }
 hex = "0.4"
 libc = "0.2"
-reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json"] }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "stream"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
 snapshot-protocol = { path = "../snapshot-protocol" }
 thiserror = "2"
-tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync", "time", "net"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync", "time", "net", "fs", "io-util"] }
 of-metrics = { path = "../of-metrics" }
 of-securefs = { path = "../of-securefs" }
 toml = "0.8"

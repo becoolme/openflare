@@ -98,6 +98,38 @@ pub struct AppState {
     pub inflight: Arc<tokio::sync::Semaphore>,
     /// D1 time travel: in-flight/recent restore outcomes keyed by (databaseId, restoreId).
     pub tt_status: Arc<std::sync::Mutex<std::collections::HashMap<(String, String), TtStatus>>>,
+    /// D1 transfer jobs keyed by (databaseId, kind, jobId). Memory-only by
+    /// design: a restart loses the jobs, so the spool tree is swept at
+    /// startup and clients re-submit (imports stay correct through the
+    /// engine dedup ledger).
+    pub transfer_jobs: Arc<std::sync::Mutex<std::collections::HashMap<(String, &'static str, String), TransferJob>>>,
+    /// Whole-job deadline for one export/import (configurable; the 30s
+    /// request budget is far too small for a 256 MiB single-transaction
+    /// import).
+    pub transfer_deadline: Duration,
+    /// Byte cap both directions (fail closed).
+    pub transfer_max_bytes: usize,
+    /// Spool root for export artifacts / ingress import scripts.
+    pub transfer_spool: std::path::PathBuf,
+}
+
+/// State of one transfer job. `fingerprint` makes a jobId replay with
+/// different input fail closed (409) instead of attaching the caller to an
+/// unrelated job.
+pub struct TransferJob {
+    pub status: TransferStatus,
+    pub fingerprint: String,
+    /// Export: the artifact file (kept for download). Import: the ingress
+    /// script (deleted when the job reaches a terminal state).
+    pub spool_path: std::path::PathBuf,
+    /// unix seconds — drives terminal eviction.
+    pub terminal_at: Option<i64>,
+}
+
+pub enum TransferStatus {
+    Running,
+    Done(serde_json::Value),
+    Failed(String),
 }
 
 /// D1 time travel restore state machine for the status endpoint.
@@ -109,6 +141,7 @@ pub enum TtStatus {
 
 impl AppState {
     pub fn new(db_root: std::path::PathBuf, hmac_key: [u8; 32]) -> Self {
+        let transfer_spool = crate::paths::transfer_spool_root_for(&db_root);
         Self {
             registry: Arc::new(EngineRegistry::new(db_root)),
             signer: BookmarkSigner::new(hmac_key),
@@ -119,7 +152,19 @@ impl AppState {
             db_labels: Arc::new(crate::service::DbLabels::default()),
             inflight: Arc::new(tokio::sync::Semaphore::new(Semaphore::MAX_PERMITS)),
             tt_status: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+            transfer_jobs: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+            transfer_deadline: Duration::from_secs(15 * 60),
+            transfer_max_bytes: 256 * 1024 * 1024,
+            transfer_spool,
         }
+    }
+
+    /// Transfer job tuning (production wiring reads the service config).
+    pub fn with_transfer(mut self, deadline: Duration, max_bytes: usize, spool: std::path::PathBuf) -> Self {
+        self.transfer_deadline = deadline;
+        self.transfer_max_bytes = max_bytes;
+        self.transfer_spool = spool;
+        self
     }
 
     /// Attach service-to-service auth (must be set on the production path).
@@ -1909,6 +1954,644 @@ async fn time_travel_status_handler(
     }
 }
 
+/// ---------- D1 transfer (EXPORT/IMPORT) — control-plane bulk transport.
+/// Both directions are async jobs: the POST validates + spools + starts a
+/// blocking task, the cell polls the status endpoint, exactly like online
+/// time travel. EXPORT streams generation into a spool file through a
+/// second-connection WAL snapshot (the writer never blocks); IMPORT spools
+/// the ingress script, then executes it in ONE transaction with the dedup
+/// ledger keyed by the signed (epoch, seq). Artifacts are never in memory:
+/// export generation streams, import memory is the script size bounded by
+/// the transfer cap (the documented single-transaction trade-off).
+const TRANSFER_JOB_CAP: usize = 64;
+/// Terminal jobs (and their export artifacts) are reaped one hour after
+/// completion — long enough for cell redelivery/crash recovery, short
+/// enough that spool disk stays bounded.
+const TRANSFER_TERMINAL_TTL_SECS: i64 = 3600;
+const TRANSFER_EXPORT_BODY_MAX: usize = 64 * 1024;
+
+fn transfer_now_secs() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs() as i64
+}
+
+fn valid_transfer_job_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 64
+        && id.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+}
+
+fn transfer_spool_dir(state: &AppState, db: &str) -> std::path::PathBuf {
+    state.transfer_spool.join(db)
+}
+
+/// Delete the job's spool artifact if present. Import scripts are removed
+/// at terminal time; export artifacts only when the job is evicted (the
+/// cell may need the download again after a crash mid-upload).
+fn transfer_remove_spool(path: &std::path::Path) {
+    let _ = std::fs::remove_file(path);
+}
+
+/// Lazily reap terminal jobs past the TTL, then enforce the cap by evicting
+/// oldest-terminal-first. Returns false when the map is still full of
+/// RUNNING jobs — the caller rejects the new submission with 429.
+fn transfer_evict(
+    map: &mut std::collections::HashMap<(String, &'static str, String), TransferJob>,
+) -> bool {
+    let now = transfer_now_secs();
+    let expired: Vec<(String, &'static str, String)> = map
+        .iter()
+        .filter(|(_, j)| j.terminal_at.is_some_and(|t| now - t > TRANSFER_TERMINAL_TTL_SECS))
+        .map(|(k, _)| k.clone())
+        .collect();
+    for k in expired {
+        if let Some(j) = map.remove(&k) {
+            transfer_remove_spool(&j.spool_path);
+        }
+    }
+    while map.len() >= TRANSFER_JOB_CAP {
+        let oldest = map
+            .iter()
+            .filter(|(_, j)| j.terminal_at.is_some())
+            .min_by_key(|(_, j)| j.terminal_at.unwrap_or(i64::MAX))
+            .map(|(k, _)| k.clone());
+        match oldest {
+            Some(k) => {
+                if let Some(j) = map.remove(&k) {
+                    transfer_remove_spool(&j.spool_path);
+                }
+            }
+            None => return false,
+        }
+    }
+    true
+}
+
+fn transfer_status_json(job: &TransferJob) -> serde_json::Value {
+    match &job.status {
+        TransferStatus::Running => json!({"status": "running"}),
+        TransferStatus::Done(outcome) => json!({"status": "done", "outcome": outcome}),
+        TransferStatus::Failed(msg) => json!({"status": "failed", "error": msg}),
+    }
+}
+
+/// Finish a job terminally, deleting import ingress scripts (they are
+/// never needed again — a redelivered op re-uploads through the deduped
+/// engine path).
+fn transfer_finish(
+    jobs: &std::sync::Mutex<std::collections::HashMap<(String, &'static str, String), TransferJob>>,
+    key: (String, &'static str, String),
+    status: TransferStatus,
+) {
+    let mut map = jobs.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(job) = map.get_mut(&key) {
+        if key.1 == "import" {
+            transfer_remove_spool(&job.spool_path);
+        }
+        job.status = status;
+        job.terminal_at = Some(transfer_now_secs());
+    }
+}
+
+/// Hashing byte counter sink for export generation: streams into the spool
+/// file while feeding sha256 — memory stays proportional to the largest
+/// row, the digest never requires a second pass over the artifact.
+struct HashingWriter {
+    file: std::fs::File,
+    hasher: sha2::Sha256,
+    bytes: u64,
+}
+
+impl std::io::Write for HashingWriter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        use sha2::Digest;
+        let n = self.file.write(buf)?;
+        self.hasher.update(&buf[..n]);
+        self.bytes = self.bytes.saturating_add(n as u64);
+        Ok(n)
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.file.flush()
+    }
+}
+
+fn transfer_open_spool_write(path: &std::path::Path) -> std::io::Result<std::fs::File> {
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    opts.open(path)
+}
+
+async fn transfer_export_handler(
+    State(state): State<AppState>,
+    axum::extract::Path((db_id,)): axum::extract::Path<(String,)>,
+    request: axum::extract::Request,
+) -> Response {
+    let method = request.method().clone();
+    let path_query = request
+        .uri()
+        .path_and_query()
+        .map(|pq| pq.as_str().to_string())
+        .unwrap_or_else(|| request.uri().path().to_string());
+    let headers = request.headers().clone();
+    if let Some(cl) = headers
+        .get(header::CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.parse::<usize>().ok())
+    {
+        if cl > TRANSFER_EXPORT_BODY_MAX {
+            return tt_json(StatusCode::PAYLOAD_TOO_LARGE, json!({"error": "request body too large"}));
+        }
+    }
+    let body = match axum::body::to_bytes(request.into_body(), TRANSFER_EXPORT_BODY_MAX).await {
+        Ok(b) => b,
+        Err(_) => {
+            return tt_json(StatusCode::PAYLOAD_TOO_LARGE, json!({"error": "request body too large"}))
+        }
+    };
+    if let Some(auth) = &state.auth {
+        if !auth.verify(&headers, &method, &path_query, &body) {
+            return tt_json(StatusCode::UNAUTHORIZED, json!({"error": "unauthorized"}));
+        }
+    }
+    if crate::paths::validate_database_id(&db_id).is_err() {
+        return tt_json(StatusCode::BAD_REQUEST, json!({"error": "invalid database id"}));
+    }
+    #[derive(serde::Deserialize)]
+    #[serde(rename_all = "camelCase", deny_unknown_fields)]
+    struct ExportBody {
+        job_id: String,
+        #[serde(default)]
+        mode: Option<String>,
+        #[serde(default)]
+        tables: Option<Vec<String>>,
+        #[serde(default)]
+        max_bytes: Option<u64>,
+    }
+    let parsed: ExportBody = match serde_json::from_slice(&body) {
+        Ok(b) => b,
+        Err(_) => return tt_json(StatusCode::BAD_REQUEST, json!({"error": "invalid json body"})),
+    };
+    if !valid_transfer_job_id(&parsed.job_id) {
+        return tt_json(StatusCode::BAD_REQUEST, json!({"error": "invalid jobId"}));
+    }
+    let mode = match parsed.mode.as_deref() {
+        None | Some("full") => crate::engine::DumpMode::Full,
+        Some("schema") => crate::engine::DumpMode::Schema,
+        Some("data") => crate::engine::DumpMode::Data,
+        Some(_) => return tt_json(StatusCode::BAD_REQUEST, json!({"error": "mode must be full|schema|data"})),
+    };
+    let mode_str = match mode {
+        crate::engine::DumpMode::Full => "full",
+        crate::engine::DumpMode::Schema => "schema",
+        crate::engine::DumpMode::Data => "data",
+    };
+    let tables: Option<std::collections::HashSet<String>> = match &parsed.tables {
+        None => None,
+        Some(list) => {
+            if list.is_empty() || list.len() > 256 {
+                return tt_json(StatusCode::BAD_REQUEST, json!({"error": "tables must be 1-256 entries"}));
+            }
+            if list.iter().any(|t| t.is_empty() || t.len() > 256) {
+                return tt_json(StatusCode::BAD_REQUEST, json!({"error": "table names must be 1-256 bytes"}));
+            }
+            let set: std::collections::HashSet<String> = list.iter().cloned().collect();
+            if set.len() != list.len() {
+                return tt_json(StatusCode::BAD_REQUEST, json!({"error": "duplicate table names"}));
+            }
+            Some(set)
+        }
+    };
+    let max_bytes = match parsed.max_bytes {
+        None => state.transfer_max_bytes,
+        Some(n) if n >= 1024 && n as usize <= state.transfer_max_bytes => n as usize,
+        Some(_) => {
+            return tt_json(StatusCode::BAD_REQUEST, json!({"error": "maxBytes out of range"}))
+        }
+    };
+    // Length-prefixed fingerprint: table names are arbitrary SQLite text,
+    // so a naive join could collide distinct subsets.
+    let fingerprint = {
+        let mut names: Vec<String> = tables
+            .as_ref()
+            .map(|t| t.iter().cloned().collect())
+            .unwrap_or_default();
+        names.sort();
+        let encoded = names
+            .iter()
+            .map(|n| format!("{}:{}", n.len(), n))
+            .collect::<Vec<_>>()
+            .join("|");
+        format!("{mode_str};{encoded};{max_bytes}")
+    };
+    let key = (db_id.clone(), "export", parsed.job_id.clone());
+    {
+        let mut map = state.transfer_jobs.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(existing) = map.get(&key) {
+            if existing.fingerprint != fingerprint {
+                return tt_json(
+                    StatusCode::CONFLICT,
+                    json!({"error": "jobId already used with a different export request"}),
+                );
+            }
+            return match &existing.status {
+                TransferStatus::Running => tt_json(
+                    StatusCode::ACCEPTED,
+                    json!({"status": "accepted", "jobId": key.2, "databaseId": db_id}),
+                ),
+                _ => tt_json(StatusCode::OK, transfer_status_json(existing)),
+            };
+        }
+        if !transfer_evict(&mut map) {
+            return tt_json(
+                StatusCode::TOO_MANY_REQUESTS,
+                json!({"error": "too many transfer jobs running"}),
+            );
+        }
+        let spool_dir = transfer_spool_dir(&state, &db_id);
+        let spool_path = spool_dir.join(format!("{}.export.sql", parsed.job_id));
+        map.insert(
+            key.clone(),
+            TransferJob {
+                status: TransferStatus::Running,
+                fingerprint,
+                spool_path,
+                terminal_at: None,
+            },
+        );
+    }
+
+    let registry = state.registry.clone();
+    let jobs = state.transfer_jobs.clone();
+    let spool_dir = transfer_spool_dir(&state, &db_id);
+    let deadline = Instant::now() + state.transfer_deadline;
+    let job_key = key.clone();
+    let job_id = parsed.job_id.clone();
+    tokio::task::spawn_blocking(move || {
+        let result = (|| -> Result<serde_json::Value, EngineError> {
+            use sha2::Digest as _;
+            let engine = registry.get_until(crate::paths::ResourceKind::D1, &db_id, deadline)?;
+            if of_securefs::ensure_secure_dir(&spool_dir).is_err() {
+                return Err(EngineError::Unavailable("transfer spool dir unusable"));
+            }
+            let part_path = spool_dir.join(format!("{job_id}.export.sql.part"));
+            let final_path = spool_dir.join(format!("{job_id}.export.sql"));
+            let file = transfer_open_spool_write(&part_path)
+                .map_err(|_| EngineError::Unavailable("transfer spool file create failed"))?;
+            let mut sink = HashingWriter {
+                file,
+                hasher: sha2::Sha256::new(),
+                bytes: 0,
+            };
+            let ctx = TxnCtx {
+                epoch: 0,
+                deadline,
+                dedup: None,
+                query_source: crate::qstats::QuerySource::Internal,
+};
+            let opts = crate::engine::DumpOptions {
+                mode,
+                tables: tables.as_ref(),
+                max_bytes,
+            };
+            let generated = engine.export_sql_streaming(&ctx, &mut sink, &opts);
+            match generated {
+                Ok(stats) => {
+                    use std::io::Write;
+                    sink.flush().map_err(EngineError::Io)?;
+                    sink.file.sync_all().map_err(EngineError::Io)?;
+                    drop(sink.file);
+                    use sha2::Digest;
+                    let sha256 = hex::encode(sink.hasher.finalize());
+                    std::fs::rename(&part_path, &final_path).map_err(EngineError::Io)?;
+                    Ok(json!({
+                        "bytes": stats.bytes,
+                        "sha256": sha256,
+                        "tables": stats.tables,
+                        "mode": mode_str,
+                    }))
+                }
+                Err(e) => {
+                    let _ = std::fs::remove_file(&part_path);
+                    Err(e)
+                }
+            }
+        })();
+        let status = match result {
+            Ok(outcome) => TransferStatus::Done(outcome),
+            Err(e) => TransferStatus::Failed(e.wire_message().to_string()),
+        };
+        transfer_finish(&jobs, job_key, status);
+    });
+
+    tt_json(
+        StatusCode::ACCEPTED,
+        json!({"status": "accepted", "jobId": key.2, "databaseId": key.0}),
+    )
+}
+
+async fn transfer_import_handler(
+    State(state): State<AppState>,
+    axum::extract::Path((db_id,)): axum::extract::Path<(String,)>,
+    request: axum::extract::Request,
+) -> Response {
+    let method = request.method().clone();
+    let path_query = request
+        .uri()
+        .path_and_query()
+        .map(|pq| pq.as_str().to_string())
+        .unwrap_or_else(|| request.uri().path().to_string());
+    let headers = request.headers().clone();
+    let cap = state.transfer_max_bytes;
+    if let Some(cl) = headers
+        .get(header::CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.parse::<usize>().ok())
+    {
+        if cl > cap {
+            return tt_json(StatusCode::PAYLOAD_TOO_LARGE, json!({"error": "import script exceeds the transfer byte cap"}));
+        }
+    }
+    let job_id = request
+        .uri()
+        .query()
+        .and_then(|q| {
+            q.split('&').find_map(|kv| {
+                let (k, v) = kv.split_once('=')?;
+                if k == "jobId" { Some(v.to_string()) } else { None }
+            })
+        })
+        .unwrap_or_default();
+    let body = match axum::body::to_bytes(request.into_body(), cap).await {
+        Ok(b) => b,
+        Err(_) => {
+            return tt_json(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                json!({"error": "import script exceeds the transfer byte cap"}),
+            )
+        }
+    };
+    if let Some(auth) = &state.auth {
+        if !auth.verify(&headers, &method, &path_query, &body) {
+            return tt_json(StatusCode::UNAUTHORIZED, json!({"error": "unauthorized"}));
+        }
+    }
+    if crate::paths::validate_database_id(&db_id).is_err() {
+        return tt_json(StatusCode::BAD_REQUEST, json!({"error": "invalid database id"}));
+    }
+    if !valid_transfer_job_id(&job_id) {
+        return tt_json(StatusCode::BAD_REQUEST, json!({"error": "invalid jobId"}));
+    }
+    if body.is_empty() {
+        return tt_json(StatusCode::BAD_REQUEST, json!({"error": "import script is empty"}));
+    }
+    // The dedup (epoch, seq) is mandatory: it is what makes a redelivered
+    // import idempotent after a crash between commit and ack. Signed
+    // headers, trusted only after auth — same rule as the query surface.
+    let deadline_probe = Instant::now() + state.transfer_deadline;
+    let call = match trusted_ctx_from_headers(&headers, deadline_probe) {
+        Ok(c) => c,
+        Err(()) => {
+            return tt_json(
+                StatusCode::BAD_REQUEST,
+                json!({"error": "x-of-epoch/x-of-seq must be a u64 pair"}),
+            )
+        }
+    };
+    let Some(seq) = call.seq else {
+        return tt_json(
+            StatusCode::BAD_REQUEST,
+            json!({"error": "import requires a dedup x-of-seq"}),
+        );
+    };
+    use sha2::Digest;
+    let script_sha256 = hex::encode(sha2::Sha256::digest(&body));
+    let fingerprint = format!("{}|{seq}|{script_sha256}", call.epoch);
+    let key = (db_id.clone(), "import", job_id.clone());
+    {
+        let mut map = state.transfer_jobs.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(existing) = map.get(&key) {
+            if existing.fingerprint != fingerprint {
+                return tt_json(
+                    StatusCode::CONFLICT,
+                    json!({"error": "jobId already used with a different import"}),
+                );
+            }
+            return match &existing.status {
+                TransferStatus::Running => tt_json(
+                    StatusCode::ACCEPTED,
+                    json!({"status": "accepted", "jobId": key.2, "databaseId": db_id}),
+                ),
+                _ => tt_json(StatusCode::OK, transfer_status_json(existing)),
+            };
+        }
+        if !transfer_evict(&mut map) {
+            return tt_json(
+                StatusCode::TOO_MANY_REQUESTS,
+                json!({"error": "too many transfer jobs running"}),
+            );
+        }
+    }
+    // Spool BEFORE accepting: a disk failure here means the import never
+    // started, surfaced synchronously instead of as a half-tracked job.
+    let spool_dir = transfer_spool_dir(&state, &db_id);
+    let spool_path = spool_dir.join(format!("{job_id}.import.sql"));
+    let spool_bytes = body.to_vec();
+    let spool_dir_c = spool_dir.clone();
+    let spool_path_c = spool_path.clone();
+    let written = tokio::task::spawn_blocking(move || -> std::io::Result<()> {
+        of_securefs::ensure_secure_dir(&spool_dir_c)?;
+        let mut f = transfer_open_spool_write(&spool_path_c)?;
+        use std::io::Write;
+        f.write_all(&spool_bytes)?;
+        f.sync_all()
+    })
+    .await;
+    match written {
+        Ok(Ok(())) => {}
+        _ => {
+            return tt_json(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                json!({"error": "transfer spool write failed"}),
+            )
+        }
+    }
+    {
+        let mut map = state.transfer_jobs.lock().unwrap_or_else(|e| e.into_inner());
+        map.insert(
+            key.clone(),
+            TransferJob {
+                status: TransferStatus::Running,
+                fingerprint,
+                spool_path: spool_path.clone(),
+                terminal_at: None,
+            },
+        );
+    }
+    let registry = state.registry.clone();
+    let jobs = state.transfer_jobs.clone();
+    let deadline = Instant::now() + state.transfer_deadline;
+    let epoch = call.epoch;
+    let job_key = key.clone();
+    tokio::task::spawn_blocking(move || {
+        let result = (|| -> Result<serde_json::Value, EngineError> {
+            let engine = registry.get_until(crate::paths::ResourceKind::D1, &db_id, deadline)?;
+            // Memory = script size bounded by the transfer cap: the
+            // documented trade-off for single-transaction atomicity.
+            let bytes = std::fs::read(&spool_path)
+                .map_err(|_| EngineError::Unavailable("transfer spool read failed"))?;
+            let script = String::from_utf8(bytes).map_err(|_| {
+                EngineError::Message("import script must be valid UTF-8".into())
+            })?;
+            let ctx = TxnCtx {
+                epoch,
+                deadline,
+                dedup: Some((epoch, seq)),
+                query_source: crate::qstats::QuerySource::Internal,
+};
+            let outcome = engine.import_sql_sync(&script, &ctx)?;
+            Ok(json!({
+                "statements": outcome.statements,
+                "rowsWritten": outcome.rows_written,
+                "skippedTransactionControl": outcome.skipped_transaction_control,
+                "skippedForeignKeysPragma": outcome.skipped_foreign_keys_pragma,
+                "bytes": script.len(),
+                "sha256": script_sha256,
+            }))
+        })();
+        let status = match result {
+            Ok(outcome) => TransferStatus::Done(outcome),
+            Err(e) => TransferStatus::Failed(e.wire_message().to_string()),
+        };
+        transfer_finish(&jobs, job_key, status);
+    });
+
+    tt_json(
+        StatusCode::ACCEPTED,
+        json!({"status": "accepted", "jobId": key.2, "databaseId": key.0}),
+    )
+}
+
+async fn transfer_status_handler(
+    State(state): State<AppState>,
+    axum::extract::Path((db_id, job_id)): axum::extract::Path<(String, String)>,
+    request: axum::extract::Request,
+) -> Response {
+    let method = request.method().clone();
+    let path_query = request
+        .uri()
+        .path_and_query()
+        .map(|pq| pq.as_str().to_string())
+        .unwrap_or_else(|| request.uri().path().to_string());
+    let headers = request.headers().clone();
+    if let Some(auth) = &state.auth {
+        if !auth.verify(&headers, &method, &path_query, b"") {
+            return tt_json(StatusCode::UNAUTHORIZED, json!({"error": "unauthorized"}));
+        }
+    }
+    let kind: &'static str = if request.uri().path().contains("/export/") {
+        "export"
+    } else {
+        "import"
+    };
+    let key = (db_id, kind, job_id);
+    let map = state.transfer_jobs.lock().unwrap_or_else(|e| e.into_inner());
+    match map.get(&key) {
+        Some(job) => tt_json(StatusCode::OK, transfer_status_json(job)),
+        None => tt_json(StatusCode::NOT_FOUND, json!({"error": "unknown jobId"})),
+    }
+}
+
+/// Stream the spooled export artifact. The digest/byte headers mirror the
+/// metadata the status endpoint reported so the cell verifies what it
+/// downloads before anything is uploaded onward — a truncated or torn
+/// spool can never masquerade as the real artifact.
+async fn transfer_data_handler(
+    State(state): State<AppState>,
+    axum::extract::Path((db_id, job_id)): axum::extract::Path<(String, String)>,
+    request: axum::extract::Request,
+) -> Response {
+    let method = request.method().clone();
+    let path_query = request
+        .uri()
+        .path_and_query()
+        .map(|pq| pq.as_str().to_string())
+        .unwrap_or_else(|| request.uri().path().to_string());
+    let headers = request.headers().clone();
+    if let Some(auth) = &state.auth {
+        if !auth.verify(&headers, &method, &path_query, b"") {
+            return tt_json(StatusCode::UNAUTHORIZED, json!({"error": "unauthorized"}));
+        }
+    }
+    let key = (db_id, "export", job_id);
+    let (spool_path, sha256, bytes) = {
+        let map = state.transfer_jobs.lock().unwrap_or_else(|e| e.into_inner());
+        match map.get(&key) {
+            Some(TransferJob {
+                status: TransferStatus::Done(outcome),
+                spool_path,
+                ..
+            }) => {
+                let sha = outcome
+                    .get("sha256")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                let n = outcome.get("bytes").and_then(|v| v.as_u64()).unwrap_or(0);
+                (spool_path.clone(), sha, n)
+            }
+            Some(_) => {
+                return tt_json(StatusCode::CONFLICT, json!({"error": "export is not complete"}))
+            }
+            None => return tt_json(StatusCode::NOT_FOUND, json!({"error": "unknown jobId"})),
+        }
+    };
+    let file = match tokio::fs::File::open(&spool_path).await {
+        Ok(f) => f,
+        Err(_) => {
+            return tt_json(
+                StatusCode::GONE,
+                json!({"error": "export artifact is no longer spooled"}),
+            )
+        }
+    };
+    let stream = tokio_util::io::ReaderStream::new(file);
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, "application/octet-stream")
+        .header(header::CACHE_CONTROL, "no-store")
+        .header("x-of-export-sha256", sha256)
+        .header("x-of-export-bytes", bytes.to_string())
+        .body(Body::from_stream(stream))
+        .unwrap()
+}
+
+/// Startup sweep: transfer job state is memory-only, so every spool file
+/// left behind by a previous process is orphaned garbage — exports nobody
+/// can download, import scripts nobody will execute. Clearing the tree at
+/// boot keeps the disk bounded; live jobs are never affected because none
+/// exist yet.
+pub fn sweep_transfer_spool(root: &std::path::Path) {
+    let Ok(entries) = std::fs::read_dir(root) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            let _ = std::fs::remove_dir_all(&path);
+        } else {
+            let _ = std::fs::remove_file(&path);
+        }
+    }
+}
+
 pub fn app(state: AppState) -> Router {
     Router::new()
         .route("/dbs/{id}/query", post(query_handler))
@@ -1948,6 +2631,20 @@ pub fn app(state: AppState) -> Router {
         .route(
             "/internal/dbs/{id}/time-travel/{restoreId}",
             axum::routing::get(time_travel_status_handler),
+        )
+        .route("/internal/dbs/{id}/export", post(transfer_export_handler))
+        .route(
+            "/internal/dbs/{id}/export/{jobId}",
+            axum::routing::get(transfer_status_handler),
+        )
+        .route(
+            "/internal/dbs/{id}/export/{jobId}/data",
+            axum::routing::get(transfer_data_handler),
+        )
+        .route("/internal/dbs/{id}/import", post(transfer_import_handler))
+        .route(
+            "/internal/dbs/{id}/import/{jobId}",
+            axum::routing::get(transfer_status_handler),
         )
         .route("/internal/stats", post(stats_handler))
         .route("/healthz", axum::routing::get(healthz))

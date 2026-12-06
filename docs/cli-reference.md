@@ -440,12 +440,29 @@ plus one, writes a top-level numbered `.sql` file, and fails closed if a
 custom nested `migrations_pattern` would not pick that file up.
 
 Wrangler features outside the plane contract are deliberately absent rather
-than emulated: `d1 export`, experimental `d1 insights`, local/preview database
+than emulated: experimental `d1 insights`, local/preview database
 modes, create `--location`/`--jurisdiction`/config-rewriting flags, and prompt
 shortcuts are unsupported and fail as unknown options. OpenFlare's time-travel
 surface is plane-native (`of d1 time-travel <db> --at <unix-ms>|--bookmark
 <bm>`) rather than wrangler's `time-travel info|restore` subcommands; the
 input timestamp spelling itself is wrangler-compatible through `--timestamp`.
+
+`export`/`import` are the plane-native bulk transfer surface (wrangler's
+export shape differs; the format itself is the standard SQLite dump). Export
+streams a consistent snapshot of the database — or a `--table` subset — as a
+SQL script loadable with any SQLite tooling: `--mode schema` emits only DDL,
+`--mode data` only INSERTs, and the default `full` round-trips both. Without
+`--output` the script goes to stdout; with `--output <path>` the bytes are
+written atomically after a sha256 verification against what the cell
+generated, so a torn download never lands on disk. Import applies a script in
+ONE transaction — either every statement lands or the database is untouched —
+bounded by the 256 MiB transfer cap, with foreign keys deferred to commit so
+dumps containing FK cycles round-trip cleanly. `--file -` reads the script
+from stdin. Both directions are digest-verified end to end, imports are
+idempotent under redelivery, and export reads are snapshot-isolated so writers
+keep working while the dump is generated. Like every asynchronous D1
+operation both are authorized as `d1:write` — export in particular reads every
+row in the database, so a read-scoped credential must never suffice.
 
 `promote` requires `--expected-epoch` and `--expected-lsn` together when either
 is supplied; both must be positive JSON safe integers. `--generation` must be

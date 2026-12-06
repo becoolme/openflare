@@ -120,6 +120,13 @@ pub struct AckCapabilities {
     /// (fail closed).
     #[serde(default)]
     pub d1_cell_ops: bool,
+    /// D1 EXPORT/IMPORT transfer executor wired (of-sql transfer endpoints
+    /// + the control-plane artifact channel). Absent on older cells ⇒ the
+    /// control plane refuses transfer ops onto this cell (409, fail
+    /// closed). Omitted while false so older strict control planes keep
+    /// accepting acks.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub d1_transfer: bool,
     /// W7: `WorkflowDesired.service_worker_id` understood — the
     /// control plane only admits cross-worker (`script_name`) workflow
     /// declarations onto cells that claim it. Absent ⇒ 409 (fail
