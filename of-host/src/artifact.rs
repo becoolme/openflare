@@ -215,8 +215,15 @@ impl BundleCache {
                 .clone()
         };
         let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
-        of_securefs::atomic_write(&self.kind_dir(kind).join(digest), bytes, 0o600)
-            .map_err(ArtifactError::Io)
+        let path = self.kind_dir(kind).join(digest);
+        // Content-addressed: an existing object with identical bytes is
+        // already the durable copy. Skipping the rewrite avoids an fsync
+        // pair per object (F_FULLFSYNC on macOS) — boot-time seeding
+        // re-puts every system module, so this dominated warm boot.
+        if std::fs::read(&path).is_ok_and(|existing| existing == bytes) {
+            return Ok(());
+        }
+        of_securefs::atomic_write(&path, bytes, 0o600).map_err(ArtifactError::Io)
     }
 
     fn fetch_or_cached(
