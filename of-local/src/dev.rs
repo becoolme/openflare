@@ -569,6 +569,60 @@ async fn run_loop(
 
 /// One deploy pass: `.dev.vars` → secret puts + var overrides, then
 /// `OfLocal::deploy`. Errors are surfaced, never fatal to the loop.
+/// The serving digests the host currently reports, per tenant — the
+/// baseline a swap watcher compares against. Empty when the host has
+/// not written its first status file yet.
+fn serving_digests(root: &Path) -> Vec<String> {
+    let tree = match crate::sockroot::SockTree::resolve(root, "local") {
+        Ok(t) => t,
+        Err(_) => return Vec::new(),
+    };
+    let status_path = tree.work_dir(root).join("host-status.json");
+    let raw = match std::fs::read_to_string(status_path) {
+        Ok(r) => r,
+        Err(_) => return Vec::new(),
+    };
+    let v: serde_json::Value = match serde_json::from_str(&raw) {
+        Ok(v) => v,
+        Err(_) => return Vec::new(),
+    };
+    v.get("tenants")
+        .and_then(|t| t.as_object())
+        .map(|tenants| {
+            tenants
+                .values()
+                .filter_map(|t| {
+                    t.get("servingDigest")
+                        .and_then(|d| d.as_str())
+                        .map(|d| d.to_string())
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Watch the host status file in the background and say when the
+/// redeploy actually starts serving. `redeployed` prints when the
+/// desired-state write lands, but the host's generation swap converges
+/// asynchronously (measured ~12s end-to-end) — without this the user
+/// refreshes into stale content with no hint. Silent on timeout: a
+/// missing flip is not an error worth crying wolf over (the redeploy
+/// itself already reported success/failure).
+fn spawn_swap_watcher(root: &Path, pre: Vec<String>) {
+    let root = root.to_path_buf();
+    std::thread::spawn(move || {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(45);
+        while std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(700));
+            let cur = serving_digests(&root);
+            if !cur.is_empty() && cur != pre {
+                eprintln!("dev: worker updated — new generation serving");
+                return;
+            }
+        }
+    });
+}
+
 fn redeploy(root: &Path, worker_dir: &Path, env_name: Option<&str>, devvars_dir: &Path) {
     let local = match crate::OfLocal::open(root) {
         Ok(l) => l,
@@ -592,6 +646,7 @@ fn redeploy(root: &Path, worker_dir: &Path, env_name: Option<&str>, devvars_dir:
             return;
         }
     };
+    let pre_digests = serving_digests(root);
     match deploy_once(
         &local,
         worker_dir,
@@ -600,7 +655,10 @@ fn redeploy(root: &Path, worker_dir: &Path, env_name: Option<&str>, devvars_dir:
         env_name,
         devvars_dir,
     ) {
-        Ok(_) => eprintln!("dev: redeployed {} — generation swap converges in the background", meta.name),
+        Ok(_) => {
+            eprintln!("dev: redeployed {} — generation swap converges in the background", meta.name);
+            spawn_swap_watcher(root, pre_digests);
+        }
         Err(e) => eprintln!("dev: redeploy failed: {e}"),
     }
 }
