@@ -4814,6 +4814,27 @@ fn d1_migration_create(args: &[String], pos: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+// Fail closed when the plane's upload attestation disagrees with the
+// digest the client computed locally: the bytes were torn in transit and
+// the script must never execute. The op body itself carries only the asset
+// id -- sha256/bytes are re-read server-side from the artifact row so a
+// client can never attest to bytes it did not upload.
+fn verify_import_upload_attestation(
+    uploaded: &serde_json::Value,
+    local_sha256: &str,
+    local_bytes: u64,
+) -> Result<(), String> {
+    let attested_sha = uploaded.get("sha256").and_then(|v| v.as_str()).unwrap_or("");
+    let attested_bytes = uploaded.get("bytes").and_then(|v| v.as_u64()).unwrap_or(0);
+    if attested_sha != local_sha256 || attested_bytes != local_bytes {
+        return Err(
+            "import asset upload attestation mismatch — the plane stored different bytes than were sent; refusing to execute"
+                .into(),
+        );
+    }
+    Ok(())
+}
+
 async fn cmd_d1_data(args: &[String], pos: &[String]) -> Result<(), String> {
     let action = pos.first().map(String::as_str).unwrap_or("");
     let options = d1_option_args(args);
@@ -5120,10 +5141,15 @@ async fn cmd_d1_data(args: &[String], pos: &[String]) -> Result<(), String> {
                 .get("assetId")
                 .and_then(|v| v.as_str())
                 .ok_or("import-assets response missing assetId")?;
+            // The op payload carries ONLY the asset id: the plane re-reads
+            // sha256/bytes from its own artifact row so a client can never
+            // attest to bytes it did not upload. What the client CAN and
+            // must do is compare the plane's upload attestation against the
+            // digest it computed locally — a mismatch means the bytes were
+            // torn in transit and the script must never execute.
+            verify_import_upload_attestation(&uploaded, &sha256, script.len() as u64)?;
             let body = serde_json::json!({
                 "assetId": asset_id,
-                "sha256": sha256,
-                "bytes": script.len(),
             });
             let wait_ms = cell_op_wait_ms(options)?;
             let result = d1_scoped_op(
@@ -5910,11 +5936,13 @@ async fn cmd_vectorize(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
-async fn cmd_d1(args: &[String]) -> Result<(), String> {
-    validate_d1_option_syntax(args)?;
-    let pos = positional(args);
-    let action = pos.first().map(String::as_str).unwrap_or("");
-    if matches!(
+// The dispatch decision that routes a d1 action into the data-plane path.
+// Kept as a pure function so the regression test can prove export/import
+// stay reachable -- when they were missing here the commands silently fell
+// through to the management usage error even though cmd_d1_data implemented
+// them.
+fn d1_data_plane_action(action: &str) -> bool {
+    matches!(
         action,
         "query"
             | "execute"
@@ -5924,7 +5952,16 @@ async fn cmd_d1(args: &[String]) -> Result<(), String> {
             | "stats"
             | "info"
             | "time-travel"
-    ) {
+            | "export"
+            | "import"
+    )
+}
+
+async fn cmd_d1(args: &[String]) -> Result<(), String> {
+    validate_d1_option_syntax(args)?;
+    let pos = positional(args);
+    let action = pos.first().map(String::as_str).unwrap_or("");
+    if d1_data_plane_action(action) {
         return cmd_d1_data(args, &pos).await;
     }
     let management_usage =
@@ -8017,6 +8054,33 @@ mod tests {
 
     fn argv(parts: &[&str]) -> Vec<String> {
         parts.iter().map(|part| part.to_string()).collect()
+    }
+
+    #[test]
+    fn d1_export_import_stay_on_the_data_plane_dispatch() {
+        // Regression: cmd_d1 once fell through to the management usage error
+        // for export/import because this list omitted them even though
+        // cmd_d1_data implemented both -- the commands were unreachable.
+        for action in ["export", "import", "query", "time-travel"] {
+            assert!(d1_data_plane_action(action), "{action} must be data-plane");
+        }
+        for action in ["list", "create", "delete", ""] {
+            assert!(!d1_data_plane_action(action), "{action} must not be data-plane");
+        }
+    }
+
+    #[test]
+    fn d1_import_upload_attestation_is_verified_fail_closed() {
+        let good = serde_json::json!({"assetId": "a".repeat(26), "sha256": "ab", "bytes": 3});
+        assert!(verify_import_upload_attestation(&good, "ab", 3).is_ok());
+        // Torn upload: the plane stored different bytes than were sent.
+        let torn = serde_json::json!({"assetId": "a".repeat(26), "sha256": "cd", "bytes": 3});
+        assert!(verify_import_upload_attestation(&torn, "ab", 3).is_err());
+        let short = serde_json::json!({"assetId": "a".repeat(26), "sha256": "ab", "bytes": 2});
+        assert!(verify_import_upload_attestation(&short, "ab", 3).is_err());
+        // Missing attestation fields are never a pass.
+        let bare = serde_json::json!({"assetId": "a".repeat(26)});
+        assert!(verify_import_upload_attestation(&bare, "ab", 3).is_err());
     }
 
     #[test]
