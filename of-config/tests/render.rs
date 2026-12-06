@@ -414,7 +414,7 @@ fn render_produces_expected_structure() {
     // (payload router — bindings only) + facade-browser (service
     // bindings only). facade-kitesurf itself is the
     // one `publicOnly` system worker and emits no globalOutbound.
-    assert_eq!(denied, 16, "all non-egress system workers are deny-routed");
+    assert_eq!(denied, 17, "all non-egress system workers are deny-routed");
     // No worker emits any other globalOutbound spelling.
     assert_eq!(
         out.matches("globalOutbound =").count(),
@@ -1820,8 +1820,8 @@ fn system_workers_render_platform_cpu_budgets() {
     assert_eq!(
         out.matches("limits = (cpuMs = 1000, memoryMb = 128, subRequests = 8),")
             .count(),
-        13,
-        "rendered thin facades + the deny stub + the kitesurf front router + facade-browser"
+        14,
+        "rendered thin facades + the deny stub + the kitesurf front router + facade-browser + facade-ai"
     );
     // facade-kitesurf (vendored engine) carries its own tier — the
     // largest envelope on the platform: page parse/layout/paint/boa.

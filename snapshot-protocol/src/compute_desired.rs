@@ -833,6 +833,16 @@ pub enum BindingDesired {
     /// version, and keeping it there preserves content-addressed
     /// version dedup.
     VersionMetadata(VersionMetadataBinding),
+    /// `{"type":"ai"}` — CF Workers AI binding (`env.<name>` is the
+    /// upstream `Ai` API: `run`/`models`). Rendered as `wrapped` →
+    /// `cloudflare-internal:ai-api` → `facade-ai` → the provider's AI
+    /// route, which relays inference through the configured upstream
+    /// adapter (OpenAI-compatible endpoint — OpenRouter, a Cloudflare
+    /// AI Gateway, or any compatible API). The binding carries no
+    /// resource reference and no upstream config: the upstream choice
+    /// and credentials live in provider config, never in signed
+    /// desired state (send-email precedent).
+    Ai(AiBinding),
     /// `{"type":"browser"}` — CF Browser Rendering (`env.<name>` is the
     /// `Fetcher` `@cloudflare/puppeteer` drives: `/v1/devtools/browser`
     /// acquire/attach, `/v1/sessions|history|limits`). Rendered as a
@@ -867,6 +877,20 @@ pub struct ContainerServiceBinding {
 pub struct BrowserBinding {
     /// Binding name (`env.<name>`), JS identifier.
     pub name: String,
+}
+
+/// `{"type":"ai"}` — see [`BindingDesired::Ai`]. The binding carries the
+/// CF access grant only: which upstream the inference relays to (and
+/// every credential for it) is provider/cell configuration, never part
+/// of the signed version — a worker can never redirect or rekey the
+/// upstream from a deploy.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct AiBinding {
+    /// Binding name (`env.<name>`), JS identifier.
+    pub name: String,
+    /// Access grant for this binding (`read` = inference permission).
+    pub permissions: BindingPermissions,
 }
 
 /// `{"type":"flagship"}` — see [`BindingDesired::Flagship`].
@@ -2962,6 +2986,10 @@ impl WorkerDesired {
                 // Browser carries no resource reference — `name` is the
                 // only field (sessions are tenant-scoped via props).
                 BindingDesired::Browser(_) => {}
+                // Ai carries no resource reference — `name` is the only
+                // field beyond the access grant; upstream selection and
+                // credentials are provider config, never signed state.
+                BindingDesired::Ai(_) => {}
                 BindingDesired::ContainerService(cs) => {
                     // Target/network checked in ComputeDesired::validate
                     // (needs tenant scope).
@@ -3294,6 +3322,7 @@ impl BindingDesired {
             Self::Flagship(b) => &b.name,
             Self::SecretsStore(b) => &b.name,
             Self::VersionMetadata(b) => &b.name,
+            Self::Ai(b) => &b.name,
             Self::Browser(b) => &b.name,
             Self::ContainerService(b) => &b.name,
         }
@@ -3314,6 +3343,7 @@ impl BindingDesired {
             Self::K2(b) => Some(&b.permissions),
             Self::SendEmail(b) => Some(&b.permissions),
             Self::Vectorize(b) => Some(&b.permissions),
+            Self::Ai(b) => Some(&b.permissions),
             Self::Var(_)
             | Self::Secret(_)
             | Self::Service(_)

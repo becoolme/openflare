@@ -1464,6 +1464,7 @@ fn validate_logical_bindings(manifest: &ArtifactManifest) -> Result<(), String> 
         .chain(bindings.unsafe_evals.iter())
         .chain(bindings.images.iter())
         .chain(bindings.browser.iter())
+        .chain(bindings.ai.iter())
     {
         note_binding(name, &mut resource_names)?;
     }

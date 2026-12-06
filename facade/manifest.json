@@ -224,8 +224,8 @@
           "name": "facade/deadline.js",
           "dist": "facade/dist/facade/deadline.js",
           "source": "facade/deadline.ts",
-          "sourceSha256": "fefd144730ae4004505faca3b577878c51283060e6e54c9926119bafdd8dce4e",
-          "sha256": "e2179b8bad1a28e87f2fa5016361062adbb7a29c53183fcd9574bf6b2adc30ee"
+          "sourceSha256": "be76c52747dfef0d83f1bbfddfeb3a41824f035ebcd8ca8b4b69540b2e1b5dbb",
+          "sha256": "d925263ef73d0ce4655b8fce395403cddc9f67db4f121dadf44cbe3d475dfb94"
         },
         {
           "name": "facade/facade-pg.js",
@@ -290,8 +290,8 @@
           "name": "facade/deadline.js",
           "dist": "facade/dist/facade/deadline.js",
           "source": "facade/deadline.ts",
-          "sourceSha256": "fefd144730ae4004505faca3b577878c51283060e6e54c9926119bafdd8dce4e",
-          "sha256": "e2179b8bad1a28e87f2fa5016361062adbb7a29c53183fcd9574bf6b2adc30ee"
+          "sourceSha256": "be76c52747dfef0d83f1bbfddfeb3a41824f035ebcd8ca8b4b69540b2e1b5dbb",
+          "sha256": "d925263ef73d0ce4655b8fce395403cddc9f67db4f121dadf44cbe3d475dfb94"
         },
         {
           "name": "facade/facade-d1.js",
@@ -349,8 +349,8 @@
           "name": "facade/deadline.js",
           "dist": "facade/dist/facade/deadline.js",
           "source": "facade/deadline.ts",
-          "sourceSha256": "fefd144730ae4004505faca3b577878c51283060e6e54c9926119bafdd8dce4e",
-          "sha256": "e2179b8bad1a28e87f2fa5016361062adbb7a29c53183fcd9574bf6b2adc30ee"
+          "sourceSha256": "be76c52747dfef0d83f1bbfddfeb3a41824f035ebcd8ca8b4b69540b2e1b5dbb",
+          "sha256": "d925263ef73d0ce4655b8fce395403cddc9f67db4f121dadf44cbe3d475dfb94"
         },
         {
           "name": "facade/facade-queue.js",
@@ -415,8 +415,8 @@
           "name": "facade/deadline.js",
           "dist": "facade/dist/facade/deadline.js",
           "source": "facade/deadline.ts",
-          "sourceSha256": "fefd144730ae4004505faca3b577878c51283060e6e54c9926119bafdd8dce4e",
-          "sha256": "e2179b8bad1a28e87f2fa5016361062adbb7a29c53183fcd9574bf6b2adc30ee"
+          "sourceSha256": "be76c52747dfef0d83f1bbfddfeb3a41824f035ebcd8ca8b4b69540b2e1b5dbb",
+          "sha256": "d925263ef73d0ce4655b8fce395403cddc9f67db4f121dadf44cbe3d475dfb94"
         },
         {
           "name": "facade/facade-k2.js",
@@ -488,8 +488,8 @@
           "name": "facade/deadline.js",
           "dist": "facade/dist/facade/deadline.js",
           "source": "facade/deadline.ts",
-          "sourceSha256": "fefd144730ae4004505faca3b577878c51283060e6e54c9926119bafdd8dce4e",
-          "sha256": "e2179b8bad1a28e87f2fa5016361062adbb7a29c53183fcd9574bf6b2adc30ee"
+          "sourceSha256": "be76c52747dfef0d83f1bbfddfeb3a41824f035ebcd8ca8b4b69540b2e1b5dbb",
+          "sha256": "d925263ef73d0ce4655b8fce395403cddc9f67db4f121dadf44cbe3d475dfb94"
         },
         {
           "name": "facade/email-wire.js",
@@ -762,8 +762,8 @@
           "name": "facade/deadline.js",
           "dist": "facade/dist/facade/deadline.js",
           "source": "facade/deadline.ts",
-          "sourceSha256": "fefd144730ae4004505faca3b577878c51283060e6e54c9926119bafdd8dce4e",
-          "sha256": "e2179b8bad1a28e87f2fa5016361062adbb7a29c53183fcd9574bf6b2adc30ee"
+          "sourceSha256": "be76c52747dfef0d83f1bbfddfeb3a41824f035ebcd8ca8b4b69540b2e1b5dbb",
+          "sha256": "d925263ef73d0ce4655b8fce395403cddc9f67db4f121dadf44cbe3d475dfb94"
         },
         {
           "name": "facade/facade-vectorize.js",
@@ -792,6 +792,79 @@
           "source": "facade/vectorize-wire.ts",
           "sourceSha256": "d048f86929ca379d0c7dd83d924a0695e2596306842d46b95000fb6ea9a0dab0",
           "sha256": "2d99121ee6ea90fa174d40bb2734e3f4a97e09a3f9447e39a9cbaf066aaa9550"
+        },
+        {
+          "name": "third_party/open-compute/facade/bindings/json-body.js",
+          "dist": "facade/dist/third_party/open-compute/facade/bindings/json-body.js",
+          "source": "third_party/open-compute/facade/bindings/json-body.ts",
+          "sourceSha256": "d825baf1890f95f520fa6b548b7f1487021e62e287e91670cf050b8bfdd862cd",
+          "sha256": "d1386702d201992e704b8218a5b37327d2ae27abd056076c1c942376be0e226c"
+        },
+        {
+          "name": "third_party/open-compute/facade/loader/python-snapshot.js",
+          "dist": "facade/dist/third_party/open-compute/facade/loader/python-snapshot.js",
+          "source": "third_party/open-compute/facade/loader/python-snapshot.ts",
+          "sourceSha256": "a69bc46cd34708e1b57848f60fde07d51b2a331f5c9ed5e5c23067a57bd8d292",
+          "sha256": "97154655cb68c44d37f225a18d0bf995387da9b48f0c27356eb3239553951d55"
+        },
+        {
+          "name": "third_party/open-compute/facade/loader/shared.js",
+          "dist": "facade/dist/third_party/open-compute/facade/loader/shared.js",
+          "source": "third_party/open-compute/facade/loader/shared.ts",
+          "sourceSha256": "0bcc1aef30a74df9d90237e4d2ef8276ab346bb0645207575746d9a0dd9feca5",
+          "sha256": "ad6ec6871acd01776f6fe414510e0126266f15f95480ce1172c3fa34babfef6e"
+        },
+        {
+          "name": "third_party/open-compute/facade/loader/snapshot.js",
+          "dist": "facade/dist/third_party/open-compute/facade/loader/snapshot.js",
+          "source": "third_party/open-compute/facade/loader/snapshot.ts",
+          "sourceSha256": "61cb57e3b0295e97d078553a321a5c3c6c88aeda66cdfb228de62fcb9cdb885b",
+          "sha256": "197e8b61660cae5b8829f707ea091adbc206f9ceec3a2bdb105ecbd65cde0a58"
+        }
+      ]
+    },
+    "facade-ai": {
+      "entrypoint": "AiFacade",
+      "needsBindingBackend": true,
+      "mainModule": "facade/facade-ai.js",
+      "cpuMs": 1000,
+      "memoryMb": 128,
+      "subRequests": 8,
+      "modules": [
+        {
+          "name": "facade/ai-wire.js",
+          "dist": "facade/dist/facade/ai-wire.js",
+          "source": "facade/ai-wire.ts",
+          "sourceSha256": "f3dd36e409bdc71e6a5ce55fb5870ef1783c138c93b30f65613d54da35b45cbe",
+          "sha256": "a67255589ee0b8870aae15793764657e7bdc50a8c12d70ec24217b1f0ebded2d"
+        },
+        {
+          "name": "facade/deadline.js",
+          "dist": "facade/dist/facade/deadline.js",
+          "source": "facade/deadline.ts",
+          "sourceSha256": "be76c52747dfef0d83f1bbfddfeb3a41824f035ebcd8ca8b4b69540b2e1b5dbb",
+          "sha256": "d925263ef73d0ce4655b8fce395403cddc9f67db4f121dadf44cbe3d475dfb94"
+        },
+        {
+          "name": "facade/facade-ai.js",
+          "dist": "facade/dist/facade/facade-ai.js",
+          "source": "facade/facade-ai.ts",
+          "sourceSha256": "643529a230229bf118e8cf222cc5bac8655701b76d2545c372af7fbf081eac20",
+          "sha256": "d53b2ef9e4658bd1e95d383a405a51ade9d0a67d88d59b8addd2950de069dd40"
+        },
+        {
+          "name": "facade/props.js",
+          "dist": "facade/dist/facade/props.js",
+          "source": "facade/props.ts",
+          "sourceSha256": "f63a71c31b046ca3c50445ffd3a5ae9221979cf980d64bd80482b4f4ac09f1d5",
+          "sha256": "f89460a2990c7f42849f017de9e45e996b166a436ddc2916c6bb5f2e9f73e92c"
+        },
+        {
+          "name": "facade/queue-wire.js",
+          "dist": "facade/dist/facade/queue-wire.js",
+          "source": "facade/queue-wire.ts",
+          "sourceSha256": "aba239a7c00fd5028a0beb6ecda0141dd0c67412e4dc70e54b9d7b8250d3c3a4",
+          "sha256": "db902d3459ea30fbeb5296ffcffc096cf9a7447758a3e396da10dc940847abef"
         },
         {
           "name": "third_party/open-compute/facade/bindings/json-body.js",
@@ -887,8 +960,8 @@
           "name": "facade/deadline.js",
           "dist": "facade/dist/facade/deadline.js",
           "source": "facade/deadline.ts",
-          "sourceSha256": "fefd144730ae4004505faca3b577878c51283060e6e54c9926119bafdd8dce4e",
-          "sha256": "e2179b8bad1a28e87f2fa5016361062adbb7a29c53183fcd9574bf6b2adc30ee"
+          "sourceSha256": "be76c52747dfef0d83f1bbfddfeb3a41824f035ebcd8ca8b4b69540b2e1b5dbb",
+          "sha256": "d925263ef73d0ce4655b8fce395403cddc9f67db4f121dadf44cbe3d475dfb94"
         },
         {
           "name": "facade/facade-qconsumer.js",

@@ -120,6 +120,63 @@ pub struct ProviderConfig {
     /// never a silent drop.
     #[serde(default)]
     pub email: Option<EmailConfig>,
+
+    /// `ai` bindings: the upstream inference adapter every run relays
+    /// through. Absent → the AI route 503s with a typed error — an
+    /// authorized inference is never silently dropped.
+    #[serde(default)]
+    pub ai: Option<AiConfig>,
+}
+
+/// `[ai]` — Workers AI upstream adapter. Secrets are always env-var
+/// NAMES (`apiKeyEnv`), never inline values.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct AiConfig {
+    /// `log` | `openai` | `openrouter` | `cf-ai-gateway` | `openai-compatible`.
+    pub backend: String,
+    /// OpenAI-compatible base URL. Defaults per backend (openai:
+    /// `https://api.openai.com/v1`, openrouter:
+    /// `https://openrouter.ai/api/v1`); REQUIRED for `cf-ai-gateway`
+    /// (e.g. `https://gateway.ai.cloudflare.com/v1/<account>/<gateway>/openai`)
+    /// and `openai-compatible`.
+    #[serde(default)]
+    pub endpoint: Option<String>,
+    /// Env var holding the upstream API key. Named cloud backends
+    /// require it at startup; `openai-compatible` sends no auth header
+    /// when unset (local inference servers).
+    #[serde(default = "default_ai_api_key_env")]
+    pub api_key_env: String,
+    /// Upstream time-to-response-headers bound. Streaming bodies then
+    /// run under `sseIdleTimeoutMs` per read.
+    #[serde(default = "default_ai_timeout_ms")]
+    pub timeout_ms: u64,
+    /// Idle bound for one upstream SSE read — a stalled stream ends
+    /// instead of holding the tenant permit forever.
+    #[serde(default = "default_ai_sse_idle_timeout_ms")]
+    pub sse_idle_timeout_ms: u64,
+    /// Inject `stream_options.include_usage` on streaming chat calls so
+    /// the CF usage chunk survives translation. Disable for upstreams
+    /// that reject unknown keys.
+    #[serde(default = "default_ai_include_usage")]
+    pub include_usage: bool,
+    /// `[ai.models]` — CF catalog id (or any alias) → upstream model
+    /// id. `*` is a catch-all; unmapped ids pass through verbatim.
+    #[serde(default)]
+    pub models: std::collections::BTreeMap<String, String>,
+}
+
+fn default_ai_api_key_env() -> String {
+    "OF_AI_API_KEY".to_string()
+}
+fn default_ai_timeout_ms() -> u64 {
+    60_000
+}
+fn default_ai_sse_idle_timeout_ms() -> u64 {
+    60_000
+}
+fn default_ai_include_usage() -> bool {
+    true
 }
 
 /// `[email]` — send_email upstream adapter. Secrets are always env-var

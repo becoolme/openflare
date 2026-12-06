@@ -50,6 +50,7 @@ fn service_fixture() -> (Fixture, Arc<TenantService>) {
         queue: None,
         k2: None,
         email: None,
+        ai: None,
         pg: None,
         vectorize: None,
     });
@@ -822,6 +823,7 @@ async fn missing_snapshot_fails_closed_over_http() {
         queue: None,
         k2: None,
         email: None,
+        ai: None,
         pg: None,
         vectorize: None,
     });
@@ -943,6 +945,7 @@ fn perm_service(bindings: Vec<BindingDesired>) -> Arc<TenantService> {
         queue: None,
         k2: None,
         email: None,
+        ai: None,
         pg: None,
         vectorize: None,
     })
@@ -1194,6 +1197,7 @@ async fn saturated_tenant_permits_answer_429() {
         queue: None,
         k2: None,
         email: None,
+        ai: None,
         pg: None,
         vectorize: None,
     });
@@ -1253,6 +1257,7 @@ fn service_fixture_mp() -> (Fixture, Arc<TenantService>) {
         queue: None,
         k2: None,
         email: None,
+        ai: None,
         pg: None,
         vectorize: None,
     });
@@ -1292,6 +1297,7 @@ fn service_fixture_readonly_r2() -> (Fixture, Arc<TenantService>) {
         queue: None,
         k2: None,
         email: None,
+        ai: None,
         pg: None,
         vectorize: None,
     });
@@ -1675,6 +1681,7 @@ async fn multipart_complete_outer_timeout_is_result_unknown() {
         queue: None,
         k2: None,
         email: None,
+        ai: None,
         pg: None,
         vectorize: None,
     });
@@ -1758,6 +1765,7 @@ fn tenant_svc(tenant_permits: usize, global: &Arc<tokio::sync::Semaphore>) -> Ar
         queue: None,
         k2: None,
         email: None,
+        ai: None,
         pg: None,
         vectorize: None,
     })
@@ -1867,6 +1875,7 @@ async fn kv_body_read_deadline_returns_typed_busy() {
         queue: None,
         k2: None,
         email: None,
+        ai: None,
         pg: None,
         vectorize: None,
     });

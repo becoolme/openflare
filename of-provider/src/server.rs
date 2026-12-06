@@ -67,6 +67,9 @@ pub struct TenantService {
     /// `BACKEND_UNAVAILABLE` — an authorized send is never dropped
     /// silently).
     pub email: Option<Arc<dyn crate::email::EmailBackend>>,
+    /// AI upstream adapter + knobs (`[ai]` config; absent -> run 503s
+    /// with the typed `{errors: [...]}` surface).
+    pub ai: Option<Arc<crate::ai::AiService>>,
     /// P1: PG HTTP data plane (absent → PG ops fail closed
     /// `PG_CREDENTIAL_UNAVAILABLE` — authorized but undeliverable).
     pub pg: Option<Arc<crate::pg::PgBackend>>,
@@ -183,6 +186,8 @@ async fn dispatch(State(svc): State<Arc<TenantService>>, request: Request) -> Re
         ("email", email_dispatch(svc, request).await)
     } else if path.starts_with("/internal/bindings/v1/vectorize/") {
         ("vectorize", vectorize_dispatch(svc, request).await)
+    } else if path.starts_with("/internal/bindings/v1/ai/") {
+        ("ai", ai_dispatch(svc, request).await)
     } else if path == "/internal/assets/v1/fetch" {
         ("assets", assets_dispatch(svc, request).await)
     } else if path == "/internal/assets/v1/route-index" || path == "/internal/assets/v1/can-fetch" {
@@ -2506,6 +2511,157 @@ async fn email_dispatch(svc: Arc<TenantService>, request: Request) -> Response<B
             &e.message,
             e.retryable,
         ),
+    }
+}
+
+/// `/internal/bindings/v1/ai/{bindingId}/{op}` — op `run` (POST) or
+/// `models` (GET). The response is the CF inference surface verbatim
+/// (JSON / `text/event-stream`), not an envelope; failures are non-200
+/// `{errors: [{code, message}]}` — the shape the upstream ai-api shim
+/// raises as `InferenceUpstreamError`.
+fn ai_wire_error(status: StatusCode, err: &crate::ai::AiError) -> Response<Body> {
+    Response::builder()
+        .status(status)
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(crate::ai::error_body(err)))
+        .unwrap()
+}
+
+fn parse_ai_path(path: &str) -> Option<(String, String)> {
+    let rest = path.strip_prefix("/internal/bindings/v1/ai/")?;
+    let (id, op) = rest.rsplit_once('/')?;
+    if id.is_empty() || !matches!(op, "run" | "models") {
+        return None;
+    }
+    Some((id.to_string(), op.to_string()))
+}
+
+async fn ai_dispatch(svc: Arc<TenantService>, request: Request) -> Response<Body> {
+    let wire = |e: &crate::ai::AiError| {
+        ai_wire_error(
+            StatusCode::from_u16(e.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR),
+            e,
+        )
+    };
+    let Some((binding_id, op)) = parse_ai_path(request.uri().path()) else {
+        return wire(&crate::ai::AiError::validation("bad ai route"));
+    };
+    if request
+        .headers()
+        .get(header::CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.parse::<usize>().ok())
+        .is_some_and(|n| n > crate::ai::AI_MAX_BODY_BYTES)
+    {
+        return wire(&crate::ai::AiError::new(
+            413,
+            5001,
+            "ai request too large",
+        ));
+    }
+    let identity = match parse_request_identity(&binding_id, request.headers()) {
+        Ok(identity) => identity,
+        Err(err) => {
+            return wire(&crate::ai::AiError::new(
+                err.status().as_u16(),
+                5001,
+                "identity rejected",
+            ));
+        }
+    };
+    let ctx = match svc
+        .authorizer
+        .authorize(&svc.tenant_id, &identity, &binding_id, ResourceKind::Ai)
+    {
+        Ok(ctx) => ctx,
+        Err(err) => {
+            return wire(&crate::ai::AiError::new(
+                err.status().as_u16(),
+                5001,
+                "authorization denied",
+            ));
+        }
+    };
+    // Inference is a non-mutating upstream relay — the `read` grant.
+    if !ctx.permissions().read {
+        return wire(&crate::ai::AiError::new(
+            403,
+            5001,
+            "binding lacks inference permission",
+        ));
+    }
+    let Some(ai) = svc.ai.clone() else {
+        return wire(&crate::ai::AiError::unavailable(
+            "ai backend unavailable (no [ai] provider config)",
+        ));
+    };
+    match op.as_str() {
+        "models" => {
+            if request.method() != Method::GET {
+                return wire(&crate::ai::AiError::validation("models is GET only"));
+            }
+            Response::builder()
+                .status(StatusCode::OK)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    crate::ai::models_catalog(&ai.model_map).to_string(),
+                ))
+                .unwrap()
+        }
+        _ => {
+            if request.method() != Method::POST {
+                return wire(&crate::ai::AiError::validation("run is POST only"));
+            }
+            let model_header = request
+                .headers()
+                .get("cf-consn-model-id")
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("")
+                .to_string();
+            let body = match tokio::time::timeout(
+                svc.body_read_timeout,
+                to_bytes(request.into_body(), crate::ai::AI_MAX_BODY_BYTES),
+            )
+            .await
+            {
+                Ok(Ok(b)) => b,
+                _ => {
+                    return wire(&crate::ai::AiError::new(
+                        413,
+                        5001,
+                        "failed to read request body",
+                    ));
+                }
+            };
+            let input = match crate::ai::parse_run(&model_header, &body) {
+                Ok(input) => input,
+                Err(e) => return wire(&e),
+            };
+            match crate::ai::run(
+                &ai.backend,
+                &ai.model_map,
+                ai.include_usage,
+                ai.sse_idle,
+                &input,
+            )
+            .await
+            {
+                Ok(crate::ai::AiOutcome::Json(value)) => Response::builder()
+                    .status(StatusCode::OK)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header("cf-ai-req-id", uuid::Uuid::new_v4().to_string())
+                    .body(Body::from(value.to_string()))
+                    .unwrap(),
+                Ok(crate::ai::AiOutcome::Sse(stream)) => Response::builder()
+                    .status(StatusCode::OK)
+                    .header(header::CONTENT_TYPE, "text/event-stream")
+                    .header(header::CACHE_CONTROL, "no-cache")
+                    .header("cf-ai-req-id", uuid::Uuid::new_v4().to_string())
+                    .body(Body::from_stream(stream))
+                    .unwrap(),
+                Err(e) => wire(&e),
+            }
+        }
     }
 }
 

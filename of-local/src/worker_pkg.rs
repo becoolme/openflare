@@ -377,6 +377,11 @@ pub(crate) struct BindingsToml {
     /// binding points at no resource (images precedent).
     #[serde(default)]
     pub(crate) browser: Vec<String>,
+    /// CF `[ai]` — binding names only; the upstream inference provider
+    /// is operator-level cell configuration, so the binding points at
+    /// no deploy-time resource (images precedent).
+    #[serde(default)]
+    pub(crate) ai: Vec<String>,
     /// CF `[[analytics_engine_datasets]]` — `binding name -> dataset`.
     /// The dataset is a logical namespace/path segment, not a provisioned
     /// resource id; control-plane deploy passes it through as the plane
@@ -1672,6 +1677,17 @@ pub fn assemble(
         for name in &b.browser {
             bindings.push(BindingDesired::Browser(
                 snapshot_protocol::compute_desired::BrowserBinding { name: name.clone() },
+            ));
+        }
+        for name in &b.ai {
+            // Inference is non-mutating upstream relay: the `read`
+            // grant gates `.run`; `write` rides along unused (same
+            // shape as vectorize's grant for future-proofing).
+            bindings.push(BindingDesired::Ai(
+                snapshot_protocol::compute_desired::AiBinding {
+                    name: name.clone(),
+                    permissions: read_write.clone(),
+                },
             ));
         }
         for (binding, spec) in &b.vectorize {

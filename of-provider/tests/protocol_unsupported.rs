@@ -51,6 +51,7 @@ fn svc() -> Arc<TenantService> {
         queue: None,
         k2: None,
         email: None,
+        ai: None,
         pg: None,
         vectorize: None,
     })
@@ -118,6 +119,7 @@ async fn assets_backend_reports_storage_unavailable() {
         queue: None,
         k2: None,
         email: None,
+        ai: None,
         pg: None,
         vectorize: None,
     });

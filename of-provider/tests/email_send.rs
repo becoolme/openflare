@@ -70,6 +70,7 @@ fn svc_with(
             queue: None,
             k2: None,
             email: backend,
+            ai: None,
             pg: None,
             vectorize: None,
         }),

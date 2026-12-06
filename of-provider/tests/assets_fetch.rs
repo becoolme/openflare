@@ -134,6 +134,7 @@ fn env_with_base(
         queue: None,
         k2: None,
         email: None,
+        ai: None,
         pg: None,
         vectorize: None,
     });
@@ -904,6 +905,7 @@ async fn route_index_over_limit_returns_too_large_flag() {
         queue: None,
         k2: None,
         email: None,
+        ai: None,
         pg: None,
         vectorize: None,
     });

@@ -110,6 +110,7 @@ fn spawn_provider(dir: &Path, digest: &str, port: u16) -> std::thread::JoinHandl
         queue: None,
         k2: None,
         email: None,
+        ai: None,
         pg: None,
         vectorize: None,
     });

@@ -29,6 +29,10 @@ export async function backendCallWithTimeout(
 ): Promise<BackendCallResult> {
   const ctrl = new AbortController();
   const timer = setTimeout(() => ctrl.abort("backend timeout"), timeoutMs);
+  // The race's own deadline timer must be cleared once the fetch
+  // settles — an un-cleared pending timer pins the event loop for the
+  // full timeout budget after every successful call.
+  let raceTimer: ReturnType<typeof setTimeout> | undefined;
   try {
     const raced = await Promise.race([
       Promise.resolve()
@@ -38,9 +42,9 @@ export async function backendCallWithTimeout(
           kind: "error" as const,
           value: e instanceof Error ? e : new Error(String(e)),
         })),
-      new Promise<{ kind: "timeout" }>((resolve) =>
-        setTimeout(() => resolve({ kind: "timeout" }), timeoutMs),
-      ),
+      new Promise<{ kind: "timeout" }>((resolve) => {
+        raceTimer = setTimeout(() => resolve({ kind: "timeout" }), timeoutMs);
+      }),
     ]);
     if (raced.kind === "timeout") return BACKEND_TIMEOUT;
     if (raced.kind === "error") return raced.value;
@@ -49,5 +53,6 @@ export async function backendCallWithTimeout(
       : new Error("backend returned non-Response");
   } finally {
     clearTimeout(timer);
+    if (raceTimer !== undefined) clearTimeout(raceTimer);
   }
 }

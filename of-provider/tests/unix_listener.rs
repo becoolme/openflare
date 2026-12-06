@@ -69,6 +69,7 @@ async fn unix_listener_serves_kv_protocol() {
         queue: None,
         k2: None,
         email: None,
+        ai: None,
         pg: None,
         vectorize: None,
     });

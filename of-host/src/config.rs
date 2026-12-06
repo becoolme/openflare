@@ -3108,6 +3108,8 @@ pub fn params_json_from_manifest(
             "vectorize": endpoint(&manifest.facades.vectorize),
             // Browser binding facade (REQUIRED_FACADES).
             "browser": endpoint(&manifest.facades.browser),
+            // Workers AI binding facade (REQUIRED_FACADES).
+            "ai": endpoint(&manifest.facades.ai),
         },
         "systemWorkers": manifest.system_workers.iter().map(|w| {
             serde_json::json!({
@@ -3300,6 +3302,7 @@ struct FacadeRefsToml {
     images: ServiceEndpointToml,
     vectorize: ServiceEndpointToml,
     browser: ServiceEndpointToml,
+    ai: ServiceEndpointToml,
 }
 
 impl From<FacadeRefsToml> for of_config::FacadeRefs {
@@ -3317,6 +3320,7 @@ impl From<FacadeRefsToml> for of_config::FacadeRefs {
             images: v.images.into(),
             vectorize: v.vectorize.into(),
             browser: v.browser.into(),
+            ai: v.ai.into(),
         }
     }
 }
