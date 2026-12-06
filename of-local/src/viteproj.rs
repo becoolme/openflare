@@ -219,22 +219,38 @@ fn hoist_emitted_config(dist: &Path, worker_dir: &Path) -> Result<(), LocalError
 /// underlying bundler with required extra steps. Shared by vite-plugin
 /// orchestration and the build-output retry path.
 pub fn run_build(project_dir: &Path) -> Result<(), LocalError> {
-    let out = std::process::Command::new("npm")
+    let pm = package_manager(project_dir);
+    let out = std::process::Command::new(pm)
         .arg("run")
         .arg("build")
         .arg("--silent")
         .current_dir(project_dir)
         .output()
-        .map_err(|e| LocalError::Op("dev", format!("build: cannot run npm: {e}")))?;
+        .map_err(|e| LocalError::Op("build", format!("cannot run {pm}: {e}")))?;
     if !out.status.success() {
         let tail = String::from_utf8_lossy(&out.stderr);
         let tail = tail.lines().last().unwrap_or("build failed");
         return Err(LocalError::Op(
-            "dev",
-            format!("project build failed: {}", &tail[..tail.len().min(200)]),
+            "build",
+            format!("project build failed ({pm} run build): {}", &tail[..tail.len().min(200)]),
         ));
     }
     Ok(())
+}
+
+/// The package manager the project uses, detected from its lockfile.
+/// `npm` is the fallback — including the no-lockfile case, where any
+/// pm would do. All four accept `<pm> run build`.
+pub fn package_manager(project_dir: &Path) -> &'static str {
+    if project_dir.join("pnpm-lock.yaml").exists() {
+        "pnpm"
+    } else if project_dir.join("yarn.lock").exists() {
+        "yarn"
+    } else if project_dir.join("bun.lock").exists() || project_dir.join("bun.lockb").exists() {
+        "bun"
+    } else {
+        "npm"
+    }
 }
 
 /// `package.json` declares a `build` script.
