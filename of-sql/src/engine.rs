@@ -1608,6 +1608,295 @@ impl RusqliteEngine {
         result
     }
 
+    /// IMPORT primitive: execute a whole `.sql` script in ONE transaction
+    /// with the exact same durability, fencing, lease, dedup-ledger and
+    /// persistence-before-ack invariants as `query_batch_sync`. Differs from
+    /// the batch path in three deliberate ways:
+    ///
+    /// - rows are never materialized (an import script's SELECTs/RETURNINGs
+    ///   are side-effect-free noise; only the counts matter), so memory is
+    ///   proportional to the script text, not its row output;
+    /// - the dedup ledger stores the compact [`ImportOutcome`] rather than
+    ///   per-statement results, so replaying a 200 MiB import does not
+    ///   resurrect a megabyte-large result JSON;
+    /// - transaction-control and `PRAGMA foreign_keys` lines are skipped
+    ///   (counted in the outcome) instead of rejected, so dumps produced by
+    ///   the sqlite3 shell — `BEGIN TRANSACTION;`/`COMMIT;`/`PRAGMA
+    ///   foreign_keys=OFF;` wrapper and all — import cleanly, while the
+    ///   atomicity the engine provides is never weaker than what the script
+    ///   asked for.
+    ///
+    /// `PRAGMA defer_foreign_keys=TRUE;` (the first line of every engine
+    /// export) is NOT skipped: it is the mechanism that lets FK-cyclic
+    /// schemas load in one pass, and SQLite still enforces the constraints
+    /// at `tx.commit()` — a violating script fails the whole import there.
+    ///
+    /// Statements run under the standard connection authorizer exactly like
+    /// user SQL (the internal bypass is raised only around `_of_dedup`
+    /// ledger reads/writes): `_of_*` tables are unreachable and write
+    /// pragmas stay forbidden inside an import.
+    pub fn import_sql_sync(&self, script: &str, ctx: &TxnCtx) -> Result<ImportOutcome, EngineError> {
+        if self.dropped.load(Ordering::SeqCst) {
+            return Err(EngineError::Dropped);
+        }
+        if self.fenced.load(Ordering::SeqCst) {
+            return Err(EngineError::Fenced(self.lease_epoch.load(Ordering::SeqCst)));
+        }
+        let mut inner = self.lock_inner(ctx.deadline)?;
+        self.ensure_lease(&mut inner, ctx.deadline)?;
+        let internal = inner.internal.clone();
+        let persist_intent = inner
+            .persist
+            .as_ref()
+            .map(|s| (s.persister.clone(), s.handle.lsn + 1));
+
+        if !is_nonempty_sql(script) {
+            return Err(EngineError::Message("No SQL statements detected.".into()));
+        }
+
+        // Same dedup-ledger idempotency contract as query_batch_sync: the
+        // request hash covers exactly one synthetic batch entry (the whole
+        // script), a hit replays the stored compact outcome without
+        // re-executing, a hash mismatch fails closed.
+        if let Some((depoch, _)) = ctx.dedup {
+            if depoch != ctx.epoch {
+                return Err(EngineError::Message(format!(
+                    "dedup epoch {depoch} != writer epoch {}",
+                    ctx.epoch
+                )));
+            }
+        }
+        let synthetic = SqlStmt {
+            sql: script.to_string(),
+            params: None,
+        };
+        let stmts: Vec<&SqlStmt> = vec![&synthetic];
+        let req_sha = ctx.dedup.map(|_| req_digest(&stmts));
+        if let Some((depoch, dseq)) = ctx.dedup {
+            internal.set(true);
+            let hit = inner.conn.query_row(
+                "SELECT result_json, req_sha FROM _of_dedup WHERE epoch=?1 AND seq=?2",
+                (depoch as i64, dseq as i64),
+                |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+            );
+            internal.set(false);
+            if let Ok((json, stored_sha)) = hit {
+                if stored_sha != *req_sha.as_ref().unwrap() {
+                    return Err(EngineError::Message(
+                        "dedup key collision: (epoch,seq) reused with different payload".into(),
+                    ));
+                }
+                return serde_json::from_str::<ImportOutcome>(&json)
+                    .map_err(|e: serde_json::Error| EngineError::Message(e.to_string()));
+            }
+        }
+
+        let tx = inner.conn.transaction().map_err(EngineError::Sqlite)?;
+        let deadline = ctx.deadline;
+        security::arm_deadline(&tx, deadline);
+
+        let before_changes = tx.total_changes();
+        let mut outcome = ImportOutcome {
+            statements: 0,
+            rows_written: 0,
+            skipped_transaction_control: 0,
+            skipped_foreign_keys_pragma: 0,
+        };
+        let mut failed: Option<EngineError> = None;
+        let mut rest = script;
+        while !rest.is_empty() {
+            if Instant::now() >= deadline {
+                failed = Some(EngineError::Timeout);
+                break;
+            }
+            let span = sqlite_first_statement_span(&tx, rest);
+            let (consumed, has_statement) = match span {
+                Ok(span) => span,
+                Err(e) => {
+                    // The authorizer rejects `PRAGMA foreign_keys=...` writes
+                    // at compile time — inside the boundary scan, before the
+                    // statement text is even known. Import policy skips that
+                    // exact statement (it is engine-managed and a documented
+                    // no-op inside a transaction), so on an authorization
+                    // denial whose leading statement is the foreign_keys
+                    // pragma, consume it textually through its terminating
+                    // semicolon and count the skip. The pragma grammar
+                    // (`name = token`) carries no string literal that could
+                    // embed a semicolon in well-formed use; a pathological
+                    // input merely fails to parse what follows — fail closed,
+                    // never silent, and execution of every non-skipped
+                    // statement still goes through the full authorizer.
+                    if is_auth_denial(&e) && is_foreign_keys_pragma(rest) {
+                        match rest.find(';') {
+                            Some(i) => {
+                                outcome.skipped_foreign_keys_pragma += 1;
+                                rest = &rest[i + 1..];
+                                continue;
+                            }
+                            None => {
+                                failed = Some(self.normalize_error(e));
+                                break;
+                            }
+                        }
+                    }
+                    failed = Some(self.normalize_error(e));
+                    break;
+                }
+            };
+            if consumed == 0 {
+                break;
+            }
+            let statement_sql = &rest[..consumed];
+            rest = &rest[consumed..];
+            if !has_statement {
+                continue;
+            }
+            if is_transaction_control_statement(statement_sql) {
+                outcome.skipped_transaction_control += 1;
+                continue;
+            }
+            if security::looks_like_vacuum(statement_sql) {
+                failed = Some(EngineError::Message(
+                    "not authorized: VACUUM is disabled".into(),
+                ));
+                break;
+            }
+            if is_foreign_keys_pragma(statement_sql) {
+                outcome.skipped_foreign_keys_pragma += 1;
+                continue;
+            }
+            let run = (|| -> Result<(), EngineError> {
+                let mut st = tx.prepare(statement_sql).map_err(EngineError::Sqlite)?;
+                // Consume and discard every row so INSERT...RETURNING and
+                // stray SELECTs fully execute without materializing.
+                let mut rows = st.query([]).map_err(EngineError::Sqlite)?;
+                while let Some(_row) = rows.next().map_err(EngineError::Sqlite)? {}
+                Ok(())
+            })();
+            if let Err(e) = run {
+                failed = Some(self.normalize_error(e));
+                break;
+            }
+            outcome.statements += 1;
+        }
+        outcome.rows_written = tx.total_changes().saturating_sub(before_changes);
+
+        let result = match failed {
+            Some(e) => {
+                // All-or-nothing: the whole script rolls back, the dedup
+                // ledger row is never written, the lsn does not advance.
+                drop(tx);
+                Err(e)
+            }
+            None => {
+                if let Some((depoch, dseq)) = ctx.dedup {
+                    let result_json = serde_json::to_string(&outcome)
+                        .map_err(|e| EngineError::Message(e.to_string()))?;
+                    internal.set(true);
+                    let r = tx.execute(
+                        "INSERT INTO _of_dedup(epoch,seq,result_json,req_sha,committed_at) VALUES(?,?,?,?,?)",
+                        (
+                            depoch as i64,
+                            dseq as i64,
+                            result_json,
+                            req_sha.clone().unwrap_or_default(),
+                            std::time::SystemTime::now()
+                                .duration_since(std::time::UNIX_EPOCH)
+                                .unwrap_or_default()
+                                .as_secs() as i64,
+                        ),
+                    );
+                    internal.set(false);
+                    if let Err(e) = r {
+                        drop(tx);
+                        return Err(EngineError::Sqlite(e));
+                    }
+                }
+                if self.dropped.load(Ordering::SeqCst) {
+                    drop(tx);
+                    return Err(EngineError::Dropped);
+                }
+                if let Some((p, lsn)) = &persist_intent {
+                    if p.mark_intent(&self.database_id, *lsn).is_err() {
+                        drop(tx);
+                        return Err(EngineError::Unavailable("local intent marker write failed"));
+                    }
+                }
+                match tx.commit() {
+                    Err(e) => Err(EngineError::Sqlite(e)),
+                    Ok(()) => {
+                        mark_committed();
+                        if inner.persist.is_some() {
+                            match self.persist_commit(&mut inner, ctx.deadline) {
+                                Ok(_) => Ok(outcome),
+                                Err(e) => Err(e),
+                            }
+                        } else if self.read_only {
+                            Ok(outcome)
+                        } else {
+                            self.commit_lsn.fetch_add(1, Ordering::SeqCst);
+                            Ok(outcome)
+                        }
+                    }
+                }
+            }
+        };
+        security::disarm_deadline(&mut inner.conn);
+        result
+    }
+
+    /// Streaming export primitive for the control-plane EXPORT op: reads the
+    /// database through a SECOND read-only connection's snapshot transaction
+    /// so a long export never holds the writer lock — concurrent writes
+    /// proceed normally and the export simply observes the snapshot it
+    /// started at. Streams generation into `out` (a spool file at the
+    /// caller), so memory stays proportional to the largest row rather than
+    /// the database. Fails closed (no truncated output) past `opts.max_bytes`.
+    ///
+    /// Consistency note: WAL gives the snapshot a consistent point-in-time
+    /// view. The second connection carries none of the engine bootstrap —
+    /// it only ever reads user tables through `dump_sql_into`, which
+    /// excludes `_of_*` internals by construction.
+    pub fn export_sql_streaming(
+        &self,
+        ctx: &TxnCtx,
+        out: &mut dyn std::io::Write,
+        opts: &DumpOptions<'_>,
+    ) -> Result<DumpStats, EngineError> {
+        if self.dropped.load(Ordering::SeqCst) {
+            return Err(EngineError::Dropped);
+        }
+        if self.fenced.load(Ordering::SeqCst) {
+            return Err(EngineError::Fenced(self.lease_epoch.load(Ordering::SeqCst)));
+        }
+        let db_file = {
+            let mut inner = self.lock_inner(ctx.deadline)?;
+            // The lease gate proves this writer still owns the database —
+            // exporting a fenced-away file would race its replacement.
+            self.ensure_lease(&mut inner, ctx.deadline)?;
+            self.db_file.clone()
+        };
+        let conn = Connection::open_with_flags(
+            &db_file,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )
+        .map_err(EngineError::Sqlite)?;
+        conn.busy_timeout(std::time::Duration::from_millis(500))
+            .map_err(EngineError::Sqlite)?;
+        let tx = conn
+            .unchecked_transaction()
+            .map_err(EngineError::Sqlite)?;
+        security::arm_deadline(&tx, ctx.deadline);
+        let result = dump_sql_into(&tx, ctx.deadline, out, opts);
+        drop(tx); // read-only snapshot: always rolled back, never committed
+        if self.dropped.load(Ordering::SeqCst) {
+            // A concurrent DROP mid-export must not yield a database artifact
+            // the control plane already removed.
+            return Err(EngineError::Dropped);
+        }
+        result
+    }
+
     /// T37: engine-internal transaction -- the only commit path for non-user-SQL surfaces
     /// such as QueueBackend (pub(crate): unreachable from the tenant `/query` path). Shares all invariants with
     /// `query_batch_sync`: dropped/fenced gate, lease
@@ -1773,6 +2062,105 @@ fn format_row(
     }
 }
 
+/// Export content selection for `dump()`/EXPORT dumps.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DumpMode {
+    /// Schema + data (the `dump()` default).
+    Full,
+    /// CREATE statements only, no INSERTs.
+    Schema,
+    /// INSERTs only, no CREATEs.
+    Data,
+}
+
+/// Optional shaping of a dump. The default (Full, no table filter) is
+/// exactly the workerd `dumpSql` byte shape pinned by the golden vectors.
+#[derive(Debug, Clone, Copy)]
+pub struct DumpOptions<'a> {
+    pub mode: DumpMode,
+    /// Table subset; `None` covers every user table. With a subset,
+    /// indexes/triggers follow their parent table and views are excluded
+    /// entirely — a view's table dependencies cannot be proven statically,
+    /// so exporting it could emit a schema referencing missing tables.
+    /// `sqlite_sequence` rows are restricted to the subset's AUTOINCREMENT
+    /// tables.
+    pub tables: Option<&'a HashSet<String>>,
+    /// Byte cap — exceeding it fails the dump closed; a dump is never
+    /// silently truncated.
+    pub max_bytes: usize,
+}
+
+impl<'a> Default for DumpOptions<'a> {
+    fn default() -> Self {
+        Self {
+            mode: DumpMode::Full,
+            tables: None,
+            max_bytes: D1_DUMP_MAX_BYTES,
+        }
+    }
+}
+
+fn dump_too_large(max_bytes: usize) -> EngineError {
+    if max_bytes == D1_DUMP_MAX_BYTES {
+        return EngineError::Message(D1_DUMP_TOO_LARGE.into());
+    }
+    if max_bytes % (1024 * 1024) == 0 {
+        return EngineError::Message(format!(
+            "D1 dump exceeded the local {} MiB export limit",
+            max_bytes / (1024 * 1024)
+        ));
+    }
+    EngineError::Message(format!(
+        "D1 dump exceeded the local {max_bytes} byte export limit"
+    ))
+}
+
+/// Counting dump sink: writes stream to `out` (a file in the EXPORT path,
+/// a Vec in the worker-facing `dump()` path); running over `max_bytes`
+/// fails closed instead of materializing an unbounded/truncated export.
+struct DumpSink<'a> {
+    out: &'a mut dyn std::io::Write,
+    written: usize,
+    max_bytes: usize,
+    /// Trailing `\n` suppression happens at finish (the last statement must
+    /// not keep its separator); emitting inserts the separator BEFORE the
+    /// next statement instead — byte-identical to the golden newline join.
+    first: bool,
+}
+
+impl<'a> DumpSink<'a> {
+    fn new(out: &'a mut dyn std::io::Write, max_bytes: usize) -> Self {
+        Self {
+            out,
+            written: 0,
+            max_bytes,
+            first: true,
+        }
+    }
+
+    /// Emit one statement: a newline separator is written between
+    /// statements, never after the last one (goldens end without it).
+    fn emit(&mut self, bytes: &[u8]) -> Result<(), EngineError> {
+        let sep: &[u8] = if self.first { b"" } else { b"\n" };
+        self.first = false;
+        let total = self
+            .written
+            .saturating_add(sep.len())
+            .saturating_add(bytes.len());
+        if total > self.max_bytes {
+            return Err(dump_too_large(self.max_bytes));
+        }
+        self.out.write_all(sep).map_err(EngineError::Io)?;
+        self.out.write_all(bytes).map_err(EngineError::Io)?;
+        self.written = total;
+        Ok(())
+    }
+
+    fn written(&self) -> usize {
+        self.written
+    }
+}
+
 /// `dump()`: a SQLite-compatible SQL script for the whole database.
 ///
 /// The statement order, quoting and escaping follow workerd's own D1
@@ -1783,7 +2171,25 @@ fn format_row(
 /// database and must never leak through an export.
 fn dump_sql(conn: &Connection, deadline: Instant) -> Result<Vec<u8>, EngineError> {
     let mut out: Vec<u8> = Vec::new();
-    out.extend_from_slice(b"PRAGMA defer_foreign_keys=TRUE;\n");
+    dump_sql_into(conn, deadline, &mut out, &DumpOptions::default())?;
+    Ok(out)
+}
+
+/// Streaming dump generation shared by the worker-facing `dump()` and the
+/// control-plane EXPORT op. Writes statements one at a time into `out`;
+/// memory stays proportional to the largest row, never the database.
+/// `conn` must already sit inside a snapshot transaction (deferred is
+/// enough — the generation only reads).
+pub fn dump_sql_into(
+    conn: &Connection,
+    deadline: Instant,
+    out: &mut dyn std::io::Write,
+    opts: &DumpOptions<'_>,
+) -> Result<DumpStats, EngineError> {
+    let mut sink = DumpSink::new(out, opts.max_bytes);
+    let with_schema = opts.mode != DumpMode::Data;
+    let with_data = opts.mode != DumpMode::Schema;
+    sink.emit(b"PRAGMA defer_foreign_keys=TRUE;")?;
     let tables: Vec<(String, String)> = {
         let mut st = conn
             .prepare(
@@ -1798,13 +2204,34 @@ fn dump_sql(conn: &Connection, deadline: Instant) -> Result<Vec<u8>, EngineError
         rows.collect::<Result<Vec<_>, _>>()
             .map_err(EngineError::Sqlite)?
     };
+    let mut exported_tables: usize = 0;
     for (table, sql) in tables {
         check_dump_deadline(deadline)?;
+        // Internal prefixes never export (they are not user data); the
+        // filter applies only to real user tables — sqlite_sequence and
+        // sqlite_statN are bookkeeping emitted on their own rules below.
+        let internal = table == "sqlite_sequence"
+            || table.starts_with("sqlite_stat")
+            || table.starts_with("_cf_")
+            || table.starts_with("sqlite_")
+            || table.starts_with("_of_");
+        if !internal && opts.tables.is_some_and(|set| !set.contains(&table)) {
+            continue;
+        }
+        if !internal {
+            exported_tables += 1;
+        }
         if table == "sqlite_sequence" {
-            out.extend_from_slice(b"DELETE FROM sqlite_sequence;\n");
+            // Sequence reset/restore is data, not schema — the CREATE is
+            // implicit in AUTOINCREMENT and never exports anyway.
+            if with_data && opts.tables.is_none() {
+                sink.emit(b"DELETE FROM sqlite_sequence;")?;
+            }
         } else if table.starts_with("sqlite_stat") {
             // As SQLite's shell dump: before the table's contents.
-            out.extend_from_slice(b"ANALYZE sqlite_schema;\n");
+            if with_schema {
+                sink.emit(b"ANALYZE sqlite_schema;")?;
+            }
         } else if sql.starts_with("CREATE VIRTUAL TABLE") {
             return Err(EngineError::Message(
                 "D1 Export error: cannot export databases with Virtual Tables (fts5)".into(),
@@ -1814,21 +2241,25 @@ fn dump_sql(conn: &Connection, deadline: Instant) -> Result<Vec<u8>, EngineError
             || table.starts_with("_of_")
         {
             continue;
-        } else if sql.starts_with("CREATE TABLE \"") || sql.starts_with("CREATE TABLE '") {
-            // As SQLite's dump: a quoted table name gets IF NOT EXISTS.
-            out.extend_from_slice(b"CREATE TABLE IF NOT EXISTS ");
-            out.extend_from_slice(sql[13..].as_bytes());
-            out.push(b';');
-            out.push(b'\n');
-        } else {
-            out.extend_from_slice(sql.as_bytes());
-            out.push(b';');
-            out.push(b'\n');
-        }
-        if out.len() > D1_DUMP_MAX_BYTES {
-            return Err(EngineError::Message(D1_DUMP_TOO_LARGE.into()));
+        } else if with_schema {
+            if sql.starts_with("CREATE TABLE \"") || sql.starts_with("CREATE TABLE '") {
+                // As SQLite's dump: a quoted table name gets IF NOT EXISTS.
+                sink.emit(format!("CREATE TABLE IF NOT EXISTS {};", &sql[13..]).as_bytes())?;
+            } else {
+                sink.emit(format!("{sql};").as_bytes())?;
+            }
         }
 
+        if !with_data {
+            continue;
+        }
+        // The schema-arms above already `continue`d `_cf_`/`sqlite_`/`_of_`
+        // tables away; sqlite_sequence and sqlite_statN reach the row export
+        // exactly as the byte-pinned full dump always emitted them.
+        // sqlite_sequence rows round-trip the AUTOINCREMENT watermark. A
+        // table subset restricts them to rows of exported tables — the
+        // unfiltered dump keeps the historical all-rows shape.
+        let sequence_filter = table == "sqlite_sequence" && opts.tables.is_some();
         let cols: Vec<String> = {
             let mut st = conn
                 .prepare(&format!("PRAGMA table_info={}", dump_escape_id(&table)))
@@ -1850,52 +2281,123 @@ fn dump_sql(conn: &Connection, deadline: Instant) -> Result<Vec<u8>, EngineError
         let mut it = st.query([]).map_err(EngineError::Sqlite)?;
         while let Some(row) = it.next().map_err(EngineError::Sqlite)? {
             check_dump_deadline(deadline)?;
+            if sequence_filter {
+                let seq_table: String = row.get(0).map_err(EngineError::Sqlite)?;
+                if opts.tables.is_some_and(|set| !set.contains(&seq_table)) {
+                    continue;
+                }
+            }
             let mut cells: Vec<String> = Vec::with_capacity(cols.len());
             for i in 0..cols.len() {
                 cells.push(dump_cell(row.get_ref(i).map_err(EngineError::Sqlite)?));
             }
-            out.extend_from_slice(
+            sink.emit(
                 format!(
-                    "INSERT INTO {} ({names}) VALUES({});\n",
+                    "INSERT INTO {} ({names}) VALUES({});",
                     dump_escape_id(&table),
                     cells.join(",")
                 )
                 .as_bytes(),
-            );
-            if out.len() > D1_DUMP_MAX_BYTES {
-                return Err(EngineError::Message(D1_DUMP_TOO_LARGE.into()));
-            }
+            )?;
         }
     }
 
-    let rest: Vec<String> = {
-        let mut st = conn
-            .prepare(
-                "SELECT sql FROM sqlite_schema AS o WHERE (true) AND sql NOT NULL \
-                 AND type IN ('index', 'trigger', 'view') ORDER BY type COLLATE NOCASE",
-            )
-            .map_err(EngineError::Sqlite)?;
-        let rows = st
-            .query_map([], |r| r.get::<_, String>(0))
-            .map_err(EngineError::Sqlite)?;
-        rows.collect::<Result<Vec<_>, _>>()
-            .map_err(EngineError::Sqlite)?
-    };
-    for sql in rest {
-        check_dump_deadline(deadline)?;
-        out.extend_from_slice(sql.as_bytes());
-        out.push(b';');
-        out.push(b'\n');
-        if out.len() > D1_DUMP_MAX_BYTES {
-            return Err(EngineError::Message(D1_DUMP_TOO_LARGE.into()));
+    if with_schema {
+        let rest: Vec<(String, String, String)> = {
+            let mut st = conn
+                .prepare(
+                    "SELECT type, tbl_name, sql FROM sqlite_schema AS o \
+                     WHERE (true) AND sql NOT NULL \
+                     AND type IN ('index', 'trigger', 'view') ORDER BY type COLLATE NOCASE",
+                )
+                .map_err(EngineError::Sqlite)?;
+            let rows = st
+                .query_map([], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                    ))
+                })
+                .map_err(EngineError::Sqlite)?;
+            rows.collect::<Result<Vec<_>, _>>()
+                .map_err(EngineError::Sqlite)?
+        };
+        for (kind, tbl_name, sql) in rest {
+            check_dump_deadline(deadline)?;
+            if let Some(set) = opts.tables {
+                // Indexes/triggers follow their parent table. Views are
+                // excluded under a subset: their dependencies cannot be
+                // proven statically (documented divergence, never silent).
+                if kind == "view" || !set.contains(&tbl_name) {
+                    continue;
+                }
+            }
+            sink.emit(format!("{sql};").as_bytes())?;
         }
     }
-    // Statements are newline-separated; drop the trailing separator so an
-    // empty database dumps exactly the leading pragma statement.
-    if out.last() == Some(&b'\n') {
-        out.pop();
+    let _ = exported_tables;
+    Ok(DumpStats {
+        bytes: sink.written(),
+        tables: exported_tables,
+    })
+}
+
+/// Outcome of a whole-script import — compact by design so the dedup
+/// ledger row stays small no matter how large the imported script was.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ImportOutcome {
+    /// Data/schema statements executed (INSERT/CREATE/ALTER/...).
+    pub statements: u64,
+    /// SQLite total-changes delta across the whole script.
+    pub rows_written: u64,
+    /// BEGIN/COMMIT/END/ROLLBACK lines skipped as no-ops: the engine's
+    /// own transaction already wraps the script atomically, so dropping
+    /// them never weakens atomicity — it can only widen it. Counted in
+    /// the outcome, never silent.
+    pub skipped_transaction_control: u64,
+    /// `PRAGMA foreign_keys=...` lines skipped: the pragma is
+    /// engine-managed and a documented no-op inside a transaction, and
+    /// sqlite3-shell dumps carry it. Counted, never silent.
+    pub skipped_foreign_keys_pragma: u64,
+}
+
+/// True when the failure is SQLite's statement-authorization denial — the
+/// shape the connection authorizer produces for forbidden statements.
+fn is_auth_denial(e: &EngineError) -> bool {
+    matches!(
+        e,
+        EngineError::Sqlite(sqlite)
+            if sqlite.sqlite_error_code() == Some(rusqlite::ErrorCode::AuthorizationForStatementDenied)
+    )
+}
+
+/// True for `PRAGMA foreign_keys` statements (any value form). Engine-managed
+/// and a no-op inside a transaction, so imports skip them — counted, never
+/// silent — letting sqlite3-shell dumps load unmodified.
+fn is_foreign_keys_pragma(sql: &str) -> bool {
+    if !first_sql_keyword(sql).is_some_and(|k| k.eq_ignore_ascii_case("pragma")) {
+        return false;
     }
-    Ok(out)
+    // Skip the leading keyword and any whitespace/comments-lite, then check
+    // the pragma name token. `first_sql_keyword` already established the
+    // first word is PRAGMA, so scanning the lowercase text for the name
+    // bounded by non-identifier characters is sufficient here.
+    let lower = sql.to_ascii_lowercase();
+    let after = match lower.find("pragma") {
+        Some(i) => &lower[i + "pragma".len()..],
+        None => return false,
+    };
+    let after = after.trim_start();
+    after.starts_with("foreign_keys")
+}
+
+/// Outcome metadata of a streaming dump — byte size and the number of user
+/// tables the export covered (internal bookkeeping tables never count).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DumpStats {
+    pub bytes: usize,
+    pub tables: usize,
 }
 
 fn check_dump_deadline(deadline: Instant) -> Result<(), EngineError> {
