@@ -400,3 +400,6 @@ The optional `dev` block on an entry tunes the run:
 | `env` | none | extra environment for install, build and `of dev` |
 | `ofArgs` | `[]` | extra `of dev` arguments, e.g. `["--env", "prod"]` for configs with named environments |
 | `readyTimeoutS` | 180 | how long to wait for `of dev` to start serving |
+
+Bundled-reference disagreements and their evidence are recorded in
+[reference triage](../docs/workerd-reference-triage.md).
