@@ -2671,11 +2671,33 @@ pub fn normalize_wrangler_config(cfg: &Value, file: &str) -> Result<Value, Proje
                 let mut rate_logs = None;
                 let mut logs_enabled = None;
                 let mut invocation_logs = None;
+                let mut traffic_collect_paths = None;
                 for (k, v) in t {
                     match k.as_str() {
                         "enabled" => enabled = opt_bool(Some(v), "observability.enabled")?,
                         "head_sampling_rate" => {
                             rate_top = opt_rate(Some(v), "observability.head_sampling_rate")?
+                        }
+                        "traffic_analytics" => {
+                            let tt = v.as_object().ok_or_else(|| {
+                                invalid("observability.traffic_analytics", "must be a table")
+                            })?;
+                            for (tk, tv) in tt {
+                                match tk.as_str() {
+                                    "collect_paths" => {
+                                        traffic_collect_paths = opt_bool(
+                                            Some(tv),
+                                            "observability.traffic_analytics.collect_paths",
+                                        )?
+                                    }
+                                    _ => {
+                                        return Err(unsupported(
+                                            &format!("observability.traffic_analytics.{tk}"),
+                                            None,
+                                        ))
+                                    }
+                                }
+                            }
                         }
                         "logs" => {
                             let lt = v
@@ -2738,6 +2760,11 @@ pub fn normalize_wrangler_config(cfg: &Value, file: &str) -> Result<Value, Proje
                     Value::from(invocation_logs.unwrap_or(true)),
                 );
                 o.insert("headSamplingRatePpm".into(), Value::from(ppm));
+                if let Some(collect_paths) = traffic_collect_paths {
+                    let mut traffic = Map::new();
+                    traffic.insert("collectPaths".into(), Value::from(collect_paths));
+                    o.insert("trafficAnalytics".into(), Value::Object(traffic));
+                }
                 out.insert("observability".into(), Value::Object(o));
             }
             "unsafe" => {
@@ -6697,7 +6724,7 @@ console.log("after the payload");
     #[test]
     fn observability_into_pack_shape() {
         let dir = wrangler_loader_body(
-            "[observability]\nenabled=true\nhead_sampling_rate=0.3\n[observability.logs]\ninvocation_logs=false\n",
+            "[observability]\nenabled=true\nhead_sampling_rate=0.3\n[observability.logs]\ninvocation_logs=false\n[observability.traffic_analytics]\ncollect_paths=true\n",
         );
         let (meta, _) = load_worker_meta(dir.path()).unwrap();
         let obs = meta.observability.expect("observability parsed");
@@ -6705,6 +6732,10 @@ console.log("after the payload");
         assert!(obs.logs_enabled);
         assert!(!obs.invocation_logs);
         assert_eq!(obs.head_sampling_rate_ppm, 300_000);
+        assert!(obs
+            .traffic_analytics
+            .as_ref()
+            .is_some_and(|traffic| traffic.collect_paths));
         // `logs.head_sampling_rate` is the modern slot; folded the same.
         let dir =
             wrangler_loader_body("[observability.logs]\nhead_sampling_rate=0.5\nenabled=false\n");

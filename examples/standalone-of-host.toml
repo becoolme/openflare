@@ -9,6 +9,8 @@ workDir = "__OF_WORKDIR__"
 cacheDir = "__OF_ROOT__/objects"                        # bundle cache directory (written by host)
 listenAddr = "__OF_LISTEN__"
 controlListen = "__OF_CONTROL__"                         # optional; for local observation
+# OF_TRAFFIC_ANALYTICS_TOKEN enables the authenticated read-and-delete
+# POST /internal/traffic/collect endpoint on this loopback listener.
 metricsListen = "__OF_METRICS__"                         # B12: /metrics only (internal, do not publish to the public internet)
 # P3c-1: Durable Object storage root -- <dir>/<seg(tenant)>/<workerId>/<uniqueKey>/.
 # Must be outside workDir (gen-* directories get swept); if missing, DO tenant assembly is refused.

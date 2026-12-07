@@ -784,6 +784,21 @@ pub struct ObservabilityDesired {
     /// drops only the `outcome` (invocation) record; console and
     /// exception records still collect.
     pub invocation_logs: bool,
+    /// Per-host traffic analytics gates. Absent keeps every gate at its
+    /// privacy-preserving default and snapshots byte-identical.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub traffic_analytics: Option<TrafficAnalyticsDesired>,
+}
+
+/// Traffic analytics collection gates for one worker. All dimensions
+/// that can reconstruct browsing behaviour are opt-in.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct TrafficAnalyticsDesired {
+    /// Include normalized paths (`:id` folding, no query string) in
+    /// per-host traffic analytics. Absent/false disables that dimension.
+    #[serde(default)]
+    pub collect_paths: bool,
 }
 
 /// An immutable, content-addressed worker version.

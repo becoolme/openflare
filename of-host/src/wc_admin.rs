@@ -48,7 +48,7 @@ pub fn router(state: AdminState) -> Router {
         .with_state(state)
 }
 
-fn token_ok(want: &str, got: &str) -> bool {
+pub(crate) fn token_ok(want: &str, got: &str) -> bool {
     if want.len() != got.len() {
         return false;
     }

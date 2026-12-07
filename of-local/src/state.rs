@@ -813,6 +813,7 @@ mod tests {
             logs_enabled: true,
             head_sampling_rate_ppm: rate_ppm,
             invocation_logs: true,
+            traffic_analytics: None,
         }
     }
 

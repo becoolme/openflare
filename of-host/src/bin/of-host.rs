@@ -834,6 +834,20 @@ async fn run_async(
                 }));
             }
         }
+        // Per-host traffic analytics collection (control-plane cell
+        // collector → cell). Same fail-closed control-listener model,
+        // with a distinct token so cache purge access does not imply
+        // analytics access.
+        if let Ok(token) = std::env::var("OF_TRAFFIC_ANALYTICS_TOKEN") {
+            if !token.is_empty() {
+                router = router.merge(of_host::traffic_admin::router(
+                    of_host::traffic_admin::TrafficAdminState {
+                        analytics: ingress_state.traffic(),
+                        token: std::sync::Arc::from(token.as_str()),
+                    },
+                ));
+            }
+        }
         tokio::spawn(async move {
             let _ = axum::serve(control_listener, router).await;
         });

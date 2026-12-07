@@ -1,7 +1,7 @@
 {
   "schemaVersion": 1,
   "source": "snapshot-protocol/src/compute_desired.rs",
-  "sourceSha256": "2d7c259491ec23c85e413f522e4911c19d3dd6c62b42f994ce386668ccd9aecf",
+  "sourceSha256": "efefea9be0dc8e9470e215e759945bc395a15087233ceb9d7e108860fb2d30bd",
   "structs": [
     {
       "name": "AiBinding",
@@ -1603,6 +1603,21 @@
             "denyUnknownFields": false,
             "tag": null
           }
+        },
+        {
+          "name": "traffic_analytics",
+          "wireName": "trafficAnalytics",
+          "type": "Option<TrafficAnalyticsDesired>",
+          "optional": true,
+          "serde": {
+            "renames": [],
+            "defaults": true,
+            "skipSerializingIf": [
+              "Option::is_none"
+            ],
+            "denyUnknownFields": false,
+            "tag": null
+          }
         }
       ]
     },
@@ -2569,6 +2584,24 @@
       ]
     },
     {
+      "name": "TrafficAnalyticsDesired",
+      "fields": [
+        {
+          "name": "collect_paths",
+          "wireName": "collectPaths",
+          "type": "bool",
+          "optional": false,
+          "serde": {
+            "renames": [],
+            "defaults": true,
+            "skipSerializingIf": [],
+            "denyUnknownFields": false,
+            "tag": null
+          }
+        }
+      ]
+    },
+    {
       "name": "UnsafeEvalBinding",
       "fields": [
         {
@@ -3269,6 +3302,7 @@
           "Vec::is_empty",
           "Option::is_none",
           "Vec::is_empty",
+          "Option::is_none",
           "Option::is_none",
           "Option::is_none",
           "Option::is_none",
