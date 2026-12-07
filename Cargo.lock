@@ -2680,6 +2680,7 @@ dependencies = [
  "serde",
  "serde_json",
  "snapshot-protocol",
+ "socket2",
  "tempfile",
  "tokio",
  "tracing",

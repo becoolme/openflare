@@ -1022,7 +1022,7 @@ impl CellController {
             // reason exceeds 256 units (RV-R68).
             reason: crate::ack::bounded_reason(reason.clone()),
             applied_at: now,
-            capabilities: Some(self.deps.capabilities),
+            capabilities: Some(self.deps.capabilities.clone()),
             tenant_failures,
         };
         let report = build(Some(tenant_failures));

@@ -334,6 +334,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         // Standalone containers run only where the operator configured
         // the runner delivery dir (`[standalone]`).
         standalone_containers: config.standalone.is_some(),
+        container_tcp_ports: config.standalone.is_some(),
+        standalone_containers_public_tcp: config
+            .standalone
+            .as_ref()
+            .and_then(|s| s.public_tcp.as_ref())
+            .map(|p| cell_controller::ack::PublicTcpCapability {
+                address: p.address.clone(),
+                port_range: [p.port_min, p.port_max],
+            }),
         // `[observability]` worker fields render with this
         // generation -- unconditionally on (same reasoning).
         observability: true,

@@ -100,6 +100,11 @@ pub const MAX_STANDALONE_ARG_BYTES: usize = 4096;
 pub const MAX_STANDALONE_ROUTES: usize = 64;
 /// Standalone containers: maximum volumes per container.
 pub const MAX_STANDALONE_VOLUMES: usize = 8;
+/// Standalone containers: maximum public TCP exposures per container.
+pub const MAX_STANDALONE_PUBLIC_TCP: usize = MAX_STANDALONE_PORTS;
+/// Standalone containers: maximum allow-list entries of one public TCP
+/// exposure.
+pub const MAX_PUBLIC_TCP_ALLOW_CIDRS: usize = 32;
 /// Standalone containers: maximum bytes of a mount path / health path.
 pub const MAX_STANDALONE_PATH_BYTES: usize = 256;
 
@@ -379,6 +384,13 @@ pub struct StandaloneContainerDesired {
     /// and container route in the snapshot.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub routes: Vec<ContainerRouteDesired>,
+    /// Ports exposed on the cell's public TCP address
+    /// (capability `standaloneContainersPublicTcp`). Entry-level errors
+    /// (wrong protocol, duplicate host port, bad CIDR) are NOT a payload
+    /// error: the runtime skips and reports that one entry so a single bad
+    /// exposure cannot take every container of the cell down.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub public_tcp: Vec<ContainerPublicTcpDesired>,
     /// Per-replica resources (same bounds as worker containers).
     pub instance: ContainerInstanceDesired,
     /// Replica count, 1..=8; must be 1 when `volumes` is non-empty.
@@ -437,6 +449,80 @@ pub struct ContainerPortDesired {
 pub enum ContainerPortProtocol {
     /// HTTP/1.1 (ingress, `containerService` bindings).
     Http,
+    /// Raw TCP (capability `containerTcpPorts`): reachable in-network and
+    /// through `publicTcp`; never routed by hostname or bound as a service.
+    Tcp,
+}
+
+/// One container port exposed on the cell's public TCP address.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ContainerPublicTcpDesired {
+    /// Exposed port name; must be a declared `tcp` port.
+    pub port_name: String,
+    /// Host port allocated by the plane from the cell's port pool.
+    pub host_port: u16,
+    /// Source allow-list, 1..=32 IPv4/IPv6 CIDRs.
+    pub allow_cidrs: Vec<String>,
+}
+
+impl ContainerPublicTcpDesired {
+    /// Entry-level validity (see [`StandaloneContainerDesired::public_tcp`]):
+    /// the referenced port is `tcp`, the host port is non-privileged and
+    /// the allow-list is 1..=32 well-formed CIDRs.
+    pub fn entry_error(&self, ports: &[ContainerPortDesired]) -> Option<&'static str> {
+        match ports.iter().find(|p| p.name == self.port_name) {
+            Some(p) if p.protocol == ContainerPortProtocol::Tcp => {}
+            Some(_) => return Some("port is not tcp"),
+            None => return Some("port not declared"),
+        }
+        if self.host_port < 1024 {
+            return Some("hostPort below 1024");
+        }
+        if self.allow_cidrs.is_empty() || self.allow_cidrs.len() > MAX_PUBLIC_TCP_ALLOW_CIDRS {
+            return Some("allowCidrs must have 1..=32 entries");
+        }
+        if self.allow_cidrs.iter().any(|c| parse_cidr(c).is_none()) {
+            return Some("allowCidrs entry is not a CIDR");
+        }
+        None
+    }
+}
+
+/// Parse `a.b.c.d/n` or `x::y/n` into (network address, prefix length).
+/// The address must have no bits set beyond the prefix.
+pub fn parse_cidr(value: &str) -> Option<(std::net::IpAddr, u8)> {
+    let (addr, prefix) = value.split_once('/')?;
+    let addr: std::net::IpAddr = addr.parse().ok()?;
+    if prefix.is_empty() || prefix.len() > 3 || !prefix.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let prefix: u8 = prefix.parse().ok()?;
+    let host_bits_clear = match addr {
+        std::net::IpAddr::V4(v4) => {
+            if prefix > 32 {
+                return None;
+            }
+            let mask = if prefix == 0 {
+                0
+            } else {
+                u32::MAX << (32 - prefix)
+            };
+            u32::from(v4) & !mask == 0
+        }
+        std::net::IpAddr::V6(v6) => {
+            if prefix > 128 {
+                return None;
+            }
+            let mask = if prefix == 0 {
+                0
+            } else {
+                u128::MAX << (128 - prefix)
+            };
+            u128::from(v6) & !mask == 0
+        }
+    };
+    host_bits_clear.then_some((addr, prefix))
 }
 
 /// One public hostname routed to a container port.
@@ -2497,8 +2583,23 @@ impl TenantDesired {
                 if !hostnames.insert(&route.hostname) {
                     return Err(DesiredError::Duplicate("hostname"));
                 }
-                if !port_names.contains(&route.port_name) {
+                if !c
+                    .ports
+                    .iter()
+                    .any(|p| p.name == route.port_name && p.protocol == ContainerPortProtocol::Http)
+                {
                     return Err(DesiredError::StandaloneContainer("routes.portName"));
+                }
+            }
+            // Public TCP: only the structural part is a payload error (an
+            // unknown port, a collection bound); entry-level problems are
+            // the runtime's skip-and-report (`entry_error`).
+            if c.public_tcp.len() > MAX_STANDALONE_PUBLIC_TCP {
+                return Err(DesiredError::Capacity("standaloneContainers.publicTcp"));
+            }
+            for exposure in &c.public_tcp {
+                if !port_names.contains(&exposure.port_name) {
+                    return Err(DesiredError::StandaloneContainer("publicTcp.portName"));
                 }
             }
             if !c.instance.valid() {
@@ -2509,6 +2610,13 @@ impl TenantDesired {
             }
             if let Some(hc) = &c.health_check {
                 if !port_names.contains(&hc.port_name) {
+                    return Err(DesiredError::StandaloneContainer("healthCheck.portName"));
+                }
+                if hc.kind == HealthCheckKind::Http
+                    && !c.ports.iter().any(|p| {
+                        p.name == hc.port_name && p.protocol == ContainerPortProtocol::Http
+                    })
+                {
                     return Err(DesiredError::StandaloneContainer("healthCheck.portName"));
                 }
                 match (hc.kind, &hc.path) {

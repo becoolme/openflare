@@ -7,6 +7,7 @@
 //! docker.sock and no write access to anything the runner owns.
 
 pub mod map;
+pub mod public_tcp;
 
 #[cfg(feature = "server")]
 pub mod dns;
@@ -14,3 +15,5 @@ pub mod dns;
 pub mod http;
 #[cfg(feature = "server")]
 pub mod server;
+#[cfg(feature = "server")]
+pub mod tcp_ingress;
