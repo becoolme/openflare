@@ -42,6 +42,11 @@ pub const EMAIL_HEADER_VALUE_MAX: usize = 2048;
 pub const EMAIL_HEADERS_MAX_BYTES: usize = 16 * 1024;
 /// Reply envelope is `{messageId}`-sized.
 pub const EMAIL_MAX_RESPONSE_BYTES: usize = 64 * 1024;
+/// Attachment header-parameter bounds.
+pub const EMAIL_ATTACHMENT_FILENAME_MAX: usize = 256;
+/// RFC 6838 caps type and subtype at 127 chars each.
+pub const EMAIL_MIME_TYPE_MAX: usize = 255;
+pub const EMAIL_CONTENT_ID_MAX: usize = 255;
 /// Upstream (CF) error codes passed through to the worker.
 const EMAIL_UPSTREAM_CODE_MAX: usize = 64;
 
@@ -151,6 +156,44 @@ impl EmailError {
 
 // ---- validation ----
 
+/// ASCII control byte (C0 range or DEL) — never allowed in a value
+/// that ends up inside a MIME header line.
+fn has_ctl(s: &str) -> bool {
+    s.bytes().any(|b| b < 0x20 || b == 0x7f)
+}
+
+/// RFC 2045 `token` byte: visible ASCII minus `tspecials`.
+fn is_mime_token_byte(b: u8) -> bool {
+    b.is_ascii_graphic() && !b"()<>@,;:\\\"/[]?=".contains(&b)
+}
+
+/// `type/subtype` per RFC 2045 §5.1 (no parameters).
+pub(crate) fn valid_mime_type(mt: &str) -> bool {
+    let Some((ty, sub)) = mt.split_once('/') else {
+        return false;
+    };
+    mt.len() <= EMAIL_MIME_TYPE_MAX
+        && (1..=127).contains(&ty.len())
+        && (1..=127).contains(&sub.len())
+        && ty.bytes().all(is_mime_token_byte)
+        && sub.bytes().all(is_mime_token_byte)
+}
+
+/// Content-ID body (emitted as `<id>`): visible ASCII without angle
+/// brackets, quotes, backslash or whitespace.
+pub(crate) fn valid_content_id(id: &str) -> bool {
+    (1..=EMAIL_CONTENT_ID_MAX).contains(&id.len())
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_graphic() && !matches!(b, b'<' | b'>' | b'"' | b'\\'))
+}
+
+/// Attachment filename: bounded, no control characters. Quotes and
+/// non-ASCII are allowed — the MIME writer escapes/encodes them.
+pub(crate) fn valid_filename(name: &str) -> bool {
+    !name.is_empty() && name.len() <= EMAIL_ATTACHMENT_FILENAME_MAX && !has_ctl(name)
+}
+
 fn valid_addr(addr: &Addr) -> bool {
     let (local, domain) = match addr.email.split_once('@') {
         Some(t) => t,
@@ -167,7 +210,7 @@ fn valid_addr(addr: &Addr) -> bool {
         && addr
             .name
             .as_ref()
-            .is_none_or(|n| n.len() <= 998 && !n.bytes().any(|b| b < 0x20 || b == 0x7f))
+            .is_none_or(|n| n.len() <= 998 && !has_ctl(n))
 }
 
 /// Headers the platform controls — CF rejects them in the custom
@@ -206,6 +249,12 @@ pub fn validate_send(body: &[u8]) -> Result<NormalizedEmail, EmailError> {
         return Err(EmailError::code(
             "E_VALIDATION_ERROR",
             "subject exceeds 998 bytes",
+        ));
+    }
+    if has_ctl(&req.subject) {
+        return Err(EmailError::code(
+            "E_VALIDATION_ERROR",
+            "subject contains control characters",
         ));
     }
     if req.html.is_none() && req.text.is_none() {
@@ -257,8 +306,7 @@ pub fn validate_send(body: &[u8]) -> Result<NormalizedEmail, EmailError> {
     }
     let mut attachments = Vec::with_capacity(req.attachments.len());
     for att in &req.attachments {
-        if att.filename.is_empty()
-            || att.filename.len() > 256
+        if !valid_filename(&att.filename)
             || !matches!(att.disposition.as_str(), "attachment" | "inline")
         {
             return Err(EmailError::code(
@@ -266,6 +314,29 @@ pub fn validate_send(body: &[u8]) -> Result<NormalizedEmail, EmailError> {
                 "attachment filename/disposition invalid",
             ));
         }
+        if !valid_mime_type(&att.mime_type) {
+            return Err(EmailError::code(
+                "E_VALIDATION_ERROR",
+                "attachment type must be a type/subtype MIME type",
+            ));
+        }
+        // Accept `<id>` as well as the bare id; store the bare form.
+        let content_id = match att.content_id.as_deref() {
+            None => None,
+            Some(raw) => {
+                let id = raw
+                    .strip_prefix('<')
+                    .and_then(|r| r.strip_suffix('>'))
+                    .unwrap_or(raw);
+                if !valid_content_id(id) {
+                    return Err(EmailError::code(
+                        "E_VALIDATION_ERROR",
+                        "attachment contentId invalid",
+                    ));
+                }
+                Some(id.to_string())
+            }
+        };
         let content = decode_base64(&att.content)
             .map_err(|_| EmailError::code("E_VALIDATION_ERROR", "attachment not base64"))?;
         total_bytes += content.len();
@@ -279,7 +350,7 @@ pub fn validate_send(body: &[u8]) -> Result<NormalizedEmail, EmailError> {
             filename: att.filename.clone(),
             mime_type: att.mime_type.clone(),
             disposition: att.disposition.clone(),
-            content_id: att.content_id.clone(),
+            content_id,
             content,
         });
     }
@@ -311,10 +382,7 @@ pub fn validate_send(body: &[u8]) -> Result<NormalizedEmail, EmailError> {
                     "reserved header must use its API field",
                 ));
             }
-            if value.is_empty()
-                || value.len() > EMAIL_HEADER_VALUE_MAX
-                || value.bytes().any(|b| b < 0x20 || b == 0x7f)
-            {
+            if value.is_empty() || value.len() > EMAIL_HEADER_VALUE_MAX || has_ctl(value) {
                 return Err(EmailError::code(
                     "E_HEADER_VALUE_INVALID",
                     "header value invalid",
@@ -784,4 +852,105 @@ pub fn adapter_from_config(
         }
     };
     Ok(backend)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn base() -> serde_json::Value {
+        serde_json::json!({
+            "from": {"email": "from@example.com", "name": "Sender"},
+            "to": [{"email": "to@example.com", "name": "Rcpt"}],
+            "subject": "hello",
+            "text": "body",
+            "attachments": [{
+                "filename": "a.pdf",
+                "type": "application/pdf",
+                "disposition": "inline",
+                "contentId": "logo@x",
+                "content": "YWJj",
+            }],
+            "headers": {"X-Tag": "v"},
+        })
+    }
+
+    fn validate(v: &serde_json::Value) -> Result<NormalizedEmail, EmailError> {
+        validate_send(v.to_string().as_bytes())
+    }
+
+    #[test]
+    fn baseline_is_valid() {
+        let m = validate(&base()).unwrap();
+        assert_eq!(m.attachments[0].content_id.as_deref(), Some("logo@x"));
+        assert_eq!(m.attachments[0].content, b"abc");
+    }
+
+    #[test]
+    fn rejects_line_breaks_in_every_header_bound_field() {
+        let cases: &[&str] = &[
+            "/subject",
+            "/from/name",
+            "/to/0/name",
+            "/attachments/0/filename",
+            "/attachments/0/type",
+            "/attachments/0/contentId",
+            "/headers/X-Tag",
+        ];
+        for ptr in cases {
+            for bad in ["\r\nX-Injected: 1", "\nX: 1", "a\rb", "a\u{0}b", "a\u{7f}b"] {
+                let mut v = base();
+                let field = v.pointer_mut(ptr).unwrap();
+                let orig = field.as_str().unwrap().to_string();
+                *field = serde_json::Value::String(format!("{orig}{bad}"));
+                let err = validate(&v).expect_err(&format!("{ptr} accepted {bad:?}"));
+                assert!(err.code.starts_with("E_"), "{ptr}: {}", err.code);
+            }
+        }
+    }
+
+    #[test]
+    fn mime_type_must_be_type_slash_subtype() {
+        for bad in [
+            "",
+            "pdf",
+            "application/",
+            "/pdf",
+            "application/pdf; name=x",
+            "application/pd\"f",
+            "a b/c",
+        ] {
+            let mut v = base();
+            v["attachments"][0]["type"] = bad.into();
+            assert!(validate(&v).is_err(), "accepted type {bad:?}");
+        }
+        let mut v = base();
+        v["attachments"][0]["type"] = format!("a/{}", "b".repeat(128)).into();
+        assert!(validate(&v).is_err(), "accepted oversized subtype");
+        for ok in ["image/svg+xml", "application/vnd.ms-excel", "text/x-c"] {
+            let mut v = base();
+            v["attachments"][0]["type"] = ok.into();
+            assert!(validate(&v).is_ok(), "rejected type {ok:?}");
+        }
+    }
+
+    #[test]
+    fn content_id_and_filename_bounds() {
+        let mut v = base();
+        v["attachments"][0]["contentId"] = "<logo@x>".into();
+        let m = validate(&v).unwrap();
+        assert_eq!(m.attachments[0].content_id.as_deref(), Some("logo@x"));
+        for bad in ["", "a>b", "a b", "a\"b", "<<x>>", &"x".repeat(256)] {
+            let mut v = base();
+            v["attachments"][0]["contentId"] = bad.into();
+            assert!(validate(&v).is_err(), "accepted contentId {bad:?}");
+        }
+        let mut v = base();
+        v["attachments"][0]["filename"] = "x".repeat(257).into();
+        assert!(validate(&v).is_err());
+        // Quotes and non-ASCII are legal filenames; the writer encodes them.
+        let mut v = base();
+        v["attachments"][0]["filename"] = "\"résumé\".pdf".into();
+        assert!(validate(&v).is_ok());
+    }
 }
