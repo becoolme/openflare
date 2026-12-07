@@ -4,7 +4,7 @@
  * **bundled modules** instead of the OpenFlare facades.
  *
  * This is the drift detector behind
- * `docs/bindings/workerd-bundled-modules.md`: every case that we reimplement
+ * `docs/workerd-bundled-modules.md`: every case that we reimplement
  * (`kv`, `d1`, `r2`, `ratelimits`) can also be served by workerd's own
  * `/workerd/<name>.js`, with a local disk. Running the same steps against both
  * stacks turns a semantic difference into a diff instead of a bug report.
