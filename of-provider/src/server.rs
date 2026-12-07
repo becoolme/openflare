@@ -134,8 +134,28 @@ async fn quota_dispatch(State(st): State<Arc<QuotaState>>, request: Request) -> 
     dispatch(State(st.svc.clone()), request).await
 }
 
+/// Binding protocols are POST-only on this internal hop except for the
+/// upstream GET-shaped endpoints that cannot be translated without
+/// changing their wire contract: vectorize `GET /info` (describe) and
+/// AI `GET /models` (model search). KV/R2 use POST for every operation
+/// in their facade transport, while assets and queue translate their
+/// GET-shaped public/broker operations onto POST before this dispatcher.
+/// Durable Object storage is served inside workerd and does not use
+/// this binding-backend dispatcher at all.
+fn binding_protocol_method_allowed(path: &str, method: &Method) -> bool {
+    let get_endpoint = parse_vectorize_path(path).is_some_and(|(_, op)| op == "info")
+        || parse_ai_path(path).is_some_and(|(_, op)| op == "models");
+    if method == Method::GET {
+        get_endpoint
+    } else if method == Method::POST {
+        !get_endpoint
+    } else {
+        false
+    }
+}
+
 async fn dispatch(State(svc): State<Arc<TenantService>>, request: Request) -> Response<Body> {
-    if request.method() != Method::POST {
+    if !binding_protocol_method_allowed(request.uri().path(), request.method()) {
         return error_response(
             "BINDING_PROTOCOL_ERROR",
             StatusCode::METHOD_NOT_ALLOWED,

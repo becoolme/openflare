@@ -147,10 +147,9 @@ export class QueueFacade extends WorkerEntrypoint {
         `${QUEUE_PROVIDER_PREFIX}${props.bindingId}/${op}${url.search}`,
         request.url,
       ).href;
-      // The provider's tenant dispatch is POST-only for all binding
-      // protocols (T13 gate) — broker `GET /metrics` is translated to
-      // POST on the provider hop; the wire contract (`{metadata…}` /
-      // metrics body) is unchanged.
+      // The queue provider protocol itself is POST-only: broker
+      // `GET /metrics` is translated to POST on the provider hop; the
+      // wire contract (`{metadata...}` / metrics body) is unchanged.
       const providerMethod = "POST";
       // Bounded backend call — a hung provider/of-sql yields a queue
       // error at QUEUE_BACKEND_TIMEOUT_MS (< tenant request budget),

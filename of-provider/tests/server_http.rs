@@ -4,6 +4,7 @@
 
 mod support;
 
+use of_provider::ai::{AiService, LogBackend};
 use of_provider::cursor::CursorSigner;
 use of_provider::desired::MemoryDesiredStore;
 use of_provider::kv::{self, MemoryKvProvider};
@@ -11,7 +12,10 @@ use of_provider::limits::{KV_FRAME_CONTENT_TYPE, R2_FRAME_CONTENT_TYPE, R2_JSON_
 use of_provider::r2::MemoryR2Provider;
 use of_provider::server::{tenant_router, TenantService};
 use of_provider::unixsock;
-use snapshot_protocol::compute_desired::BindingDesired;
+use of_provider::vectorize::VectorizeStore;
+use snapshot_protocol::compute_desired::{
+    AiBinding, BindingDesired, BindingPermissions, VectorizeBinding,
+};
 use std::sync::Arc;
 use support::*;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -917,7 +921,10 @@ async fn graceful_shutdown_drains() {
 
 /// Build a service whose worker carries the given bindings; used by the
 /// permission-enforcement tests where grants differ per binding.
-fn perm_service(bindings: Vec<BindingDesired>) -> Arc<TenantService> {
+fn perm_service_with_vectorize(
+    bindings: Vec<BindingDesired>,
+    vectorize: Option<Arc<VectorizeStore>>,
+) -> Arc<TenantService> {
     let f = fixture();
     let store = store_with(
         &f,
@@ -947,8 +954,111 @@ fn perm_service(bindings: Vec<BindingDesired>) -> Arc<TenantService> {
         email: None,
         ai: None,
         pg: None,
-        vectorize: None,
+        vectorize,
     })
+}
+
+fn perm_service(bindings: Vec<BindingDesired>) -> Arc<TenantService> {
+    perm_service_with_vectorize(bindings, None)
+}
+
+#[tokio::test]
+async fn vectorize_describe_info_get_reaches_dispatch() {
+    const INDEX_ID: &str = "abcdefghijklmnopqrstuvwxyz";
+
+    let dir = tempfile::tempdir().unwrap();
+    let store = VectorizeStore::new(dir.path().join("vx")).unwrap();
+    let svc = perm_service_with_vectorize(
+        vec![BindingDesired::Vectorize(VectorizeBinding {
+            name: "VECTOR".to_string(),
+            index_id: INDEX_ID.to_string(),
+            index_name: "test-index".to_string(),
+            dimensions: 3,
+            metric: "cosine".to_string(),
+            permissions: BindingPermissions {
+                read: true,
+                write: true,
+            },
+        })],
+        Some(Arc::new(store)),
+    );
+    let (socket, shutdown) = spawn_tenant(svc).await;
+
+    let binding = of_provider::identity::binding_id(WORKER, "VECTOR");
+    let headers = standard_headers(&binding, WORKER, VERSION, DIGEST, INDEX_ID, 7);
+    let path = |op: &str| format!("/internal/bindings/v1/vectorize/{WORKER}~VECTOR/{op}");
+
+    // Seed one vector through the normal POST mutation path, then ask
+    // the upstream shim's describe endpoint (`GET /info`) for metadata.
+    let insert = serde_json::to_vec(&serde_json::json!({
+        "vectors": [{"id": "a", "values": [1.0, 0.0, 0.0]}]
+    }))
+    .unwrap();
+    let (status, _, body) =
+        http_post(socket, &path("insert"), &header_ref(&headers), &insert).await;
+    assert_eq!(status, 200, "insert: {}", String::from_utf8_lossy(&body));
+
+    let (status, _, body) =
+        http_request(socket, "GET", &path("info"), &header_ref(&headers), &[]).await;
+    assert_eq!(status, 200, "info: {}", String::from_utf8_lossy(&body));
+    let info: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(info["vectorCount"], 1);
+    assert_eq!(info["dimensions"], 3);
+    assert_eq!(info["processedUpToMutation"], "1");
+
+    // Method-aware admission must not turn into a general GET/POST
+    // pass-through: the vectorize protocol still admits only GET /info
+    // and the POST mutation/query family.
+    let (status, _, _) =
+        http_request(socket, "POST", &path("info"), &header_ref(&headers), &[]).await;
+    assert_eq!(status, 405);
+    let (status, _, _) =
+        http_request(socket, "GET", &path("query"), &header_ref(&headers), &[]).await;
+    assert_eq!(status, 405);
+
+    let _ = shutdown.send(());
+}
+
+#[tokio::test]
+async fn ai_models_get_reaches_dispatch() {
+    let mut svc = perm_service(vec![BindingDesired::Ai(AiBinding {
+        name: "AI".to_string(),
+        permissions: BindingPermissions {
+            read: true,
+            write: false,
+        },
+    })]);
+    Arc::get_mut(&mut svc).unwrap().ai = Some(Arc::new(AiService {
+        backend: Arc::new(LogBackend),
+        model_map: std::collections::BTreeMap::from([(
+            "embed-model".to_string(),
+            "upstream-embed".to_string(),
+        )]),
+        include_usage: false,
+        sse_idle: std::time::Duration::from_secs(1),
+    }));
+    let (socket, shutdown) = spawn_tenant(svc).await;
+
+    let binding = of_provider::identity::binding_id(WORKER, "AI");
+    let headers = standard_headers(&binding, WORKER, VERSION, DIGEST, "AI", 7);
+    let path = |op: &str| format!("/internal/bindings/v1/ai/{WORKER}~AI/{op}");
+
+    let (status, _, body) =
+        http_request(socket, "GET", &path("models"), &header_ref(&headers), &[]).await;
+    assert_eq!(status, 200, "models: {}", String::from_utf8_lossy(&body));
+    let catalog: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(catalog["result"][0]["id"], "embed-model");
+
+    // Same audit shape as vectorize: the GET exception is endpoint
+    // exact, not a family-wide method pass-through.
+    let (status, _, _) =
+        http_request(socket, "POST", &path("models"), &header_ref(&headers), &[]).await;
+    assert_eq!(status, 405);
+    let (status, _, _) =
+        http_request(socket, "GET", &path("run"), &header_ref(&headers), &[]).await;
+    assert_eq!(status, 405);
+
+    let _ = shutdown.send(());
 }
 
 #[tokio::test]

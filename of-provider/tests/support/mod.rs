@@ -271,9 +271,22 @@ pub async fn http_post(
     headers: &[(&str, &str)],
     body: &[u8],
 ) -> (u16, Vec<(String, String)>, Vec<u8>) {
+    http_request(addr, "POST", path, headers, body).await
+}
+
+/// Minimal HTTP/1.1 request over loopback TCP for non-POST protocol
+/// endpoints (vectorize `GET /info`, AI `GET /models`). Returns
+/// (status, headers, body).
+pub async fn http_request(
+    addr: std::net::SocketAddr,
+    method: &str,
+    path: &str,
+    headers: &[(&str, &str)],
+    body: &[u8],
+) -> (u16, Vec<(String, String)>, Vec<u8>) {
     let mut stream = TcpStream::connect(addr).await.expect("connect");
     let mut request = format!(
-        "POST {path} HTTP/1.1\r\nHost: unix\r\nContent-Length: {}\r\nConnection: close\r\n",
+        "{method} {path} HTTP/1.1\r\nHost: unix\r\nContent-Length: {}\r\nConnection: close\r\n",
         body.len()
     );
     for (name, value) in headers {
