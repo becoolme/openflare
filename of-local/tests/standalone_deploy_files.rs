@@ -343,6 +343,49 @@ fn t25_dockerfile_installs_ca_certificates() {
 }
 
 #[test]
+fn container_agent_image_installs_standalone_firewall_tools() {
+    // The published openflare-container-agent image is Dockerfile.of-local's
+    // runtime stage. of-container-runner runs as the unprivileged `of` user
+    // there, so both firewall implementations it execs must exist AND carry
+    // the file capability that makes cap_add NET_ADMIN usable after exec.
+    let df = read("deploy/docker/Dockerfile.of-local");
+    let start = df.find("FROM debian:bookworm-slim AS runtime").unwrap();
+    let end = df.find("FROM runtime AS runtime-stub").unwrap();
+    let runtime = &df[start..end];
+    assert!(
+        runtime.contains("iptables nftables libcap2-bin"),
+        "runtime stage installs iptables plus the native nft binary"
+    );
+    assert!(
+        runtime.contains("update-alternatives --set iptables /usr/sbin/iptables-nft"),
+        "iptables uses the nftables backend"
+    );
+    assert!(
+        runtime.contains("setcap cap_net_admin+ep /usr/sbin/xtables-nft-multi"),
+        "iptables/iptables-restore can use the runtime-granted NET_ADMIN"
+    );
+    assert!(
+        runtime.contains("setcap cap_net_admin+ep /usr/sbin/nft"),
+        "native nft can use the runtime-granted NET_ADMIN"
+    );
+}
+
+#[test]
+fn container_agent_image_grants_gateway_bind_capability() {
+    // The standalone containers overlay runs of-container-gateway as uid 10001
+    // with cap_drop ALL plus cap_add NET_BIND_SERVICE. That runtime capability
+    // only survives exec when the binary carries the matching file capability.
+    let df = read("deploy/docker/Dockerfile.of-local");
+    let start = df.find("FROM debian:bookworm-slim AS runtime").unwrap();
+    let end = df.find("FROM runtime AS runtime-stub").unwrap();
+    let runtime = &df[start..end];
+    assert!(
+        runtime.contains("setcap cap_net_bind_service+ep /usr/local/bin/of-container-gateway"),
+        "of-container-gateway can bind DNS/HTTP ports as the unprivileged user"
+    );
+}
+
+#[test]
 fn t25_dockerfile_facade_layout_matches_seed_convention() {
     // L3+L4: the image ships a FACADE DIR = {manifest.json, dist/} —
     // the same layout `of init --facade-dist <repo>/facade` reads.
