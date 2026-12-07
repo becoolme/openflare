@@ -231,6 +231,7 @@ fn desired_ack_fixture() {
             unsafe_eval: true,
             observability: true,
             streaming_tail_consumers: true,
+            tail_consumers: false,
             flagship: true,
             k2: true,
             email: true,
@@ -405,4 +406,67 @@ fn kv_capability_wire_shape() {
     assert!(!back.quotas);
     assert!(!back.analytics_engine);
     assert!(!back.browser_run);
+}
+
+#[test]
+fn batched_tail_capability_is_optional_and_has_the_control_plane_wire_name() {
+    let definition: serde_json::Value = serde_json::from_str(include_str!(
+        "../../contract/definitions/runtime-ack-tail-capability.v1.json"
+    ))
+    .unwrap();
+    for case in definition["cases"].as_array().unwrap() {
+        let parsed =
+            serde_json::from_value::<cell_controller::ack::AckCapabilities>(case["input"].clone());
+        assert_eq!(
+            parsed.is_ok(),
+            case["accept"].as_bool().unwrap(),
+            "case {}",
+            case["id"]
+        );
+        if let Ok(caps) = parsed {
+            assert_eq!(caps.tail_consumers, case["value"].as_bool().unwrap());
+            let wire = serde_json::to_value(caps).unwrap();
+            assert_eq!(
+                wire.get("tailConsumers").is_some(),
+                case["emits"].as_bool().unwrap()
+            );
+            assert!(wire.get("tail_consumers").is_none());
+        }
+    }
+}
+
+#[tokio::test]
+async fn definition_driven_meter_sources() {
+    use cell_controller::{
+        file_channel::FilePodSpec,
+        meter::{HttpMeterSource, MeterSourceConfig},
+    };
+    use serde_json::Value;
+    use std::time::Duration;
+
+    let definition: Value = serde_json::from_str(include_str!(
+        "../../contract/definitions/runtime-meter-sources.v1.json"
+    ))
+    .unwrap();
+    for case in definition["cases"].as_array().unwrap() {
+        let parsed = serde_json::from_value::<Vec<MeterSourceConfig>>(case["sources"].clone());
+        if case["parseError"] == true {
+            assert!(parsed.is_err(), "{}", case["id"]);
+            continue;
+        }
+        let pods: Vec<FilePodSpec> =
+            serde_json::from_value(case.get("pods").cloned().unwrap_or(serde_json::json!([])))
+                .unwrap();
+        let result = HttpMeterSource::for_cell(&pods, &parsed.unwrap(), Duration::from_secs(1));
+        if let Some(error) = case["error"].as_str() {
+            assert!(result.err().unwrap().contains(error), "{}", case["id"]);
+        } else {
+            assert_eq!(
+                serde_json::json!(result.unwrap().pod_ids()),
+                case["expected"],
+                "{}",
+                case["id"]
+            );
+        }
+    }
 }

@@ -20,7 +20,8 @@
         "bodyContains": [
           "asset-conformance-ok"
         ]
-      }
+      },
+      "id": "s01-asset-binding-returns-packaged-bytes"
     }
   ]
 }

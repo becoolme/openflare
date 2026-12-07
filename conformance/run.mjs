@@ -13,6 +13,7 @@
  * See conformance/README.md for usage.
  */
 import { execFile } from "node:child_process";
+import { createHash } from "node:crypto";
 import fs from "node:fs";
 import http from "node:http";
 import https from "node:https";
@@ -96,14 +97,20 @@ function validateRequest(req, errors, where) {
 
 function validateExpect(exp, errors, where) {
   if (!isRecord(exp)) return err(errors, where, "expect must be an object");
-  const known = ["status", "headers", "body", "bodyContains", "bodyMatches", "json", "jsonEquals"];
+  const known = ["status", "headers", "body", "bodyContains", "bodyMatches", "json", "jsonEquals", "allowErrorField"];
   for (const k of Object.keys(exp))
     if (!known.includes(k)) err(errors, `${where}.${k}`, `unknown expect field (allowed: ${known.join(", ")})`);
   if (exp.status !== undefined) {
-    const list = Array.isArray(exp.status) ? exp.status : [exp.status];
-    if (list.length === 0 || !list.every((s) => Number.isInteger(s) && s >= 100 && s <= 599))
-      err(errors, `${where}.status`, "must be an HTTP status int or non-empty list of ints");
+    if (exp.status === "2xx") {
+      // generated/default probe assertion: any successful HTTP status
+    } else {
+      const list = Array.isArray(exp.status) ? exp.status : [exp.status];
+      if (list.length === 0 || !list.every((s) => Number.isInteger(s) && s >= 100 && s <= 599))
+        err(errors, `${where}.status`, "must be an HTTP status int, non-empty list of ints, or \"2xx\"");
+    }
   }
+  if (exp.allowErrorField !== undefined && typeof exp.allowErrorField !== "boolean")
+    err(errors, `${where}.allowErrorField`, "must be a boolean");
   if (exp.headers !== undefined) {
     if (!isRecord(exp.headers)) err(errors, `${where}.headers`, "must be an object");
     else
@@ -176,8 +183,10 @@ function validateRestart(restart, errors, where) {
 function validateStep(step, errors, where) {
   if (!isRecord(step)) return err(errors, where, "step must be an object");
   for (const k of Object.keys(step))
-    if (!["name", "request", "expect", "retry", "restart"].includes(k))
+    if (!["id", "name", "request", "expect", "retry", "restart"].includes(k))
       err(errors, `${where}.${k}`, "unknown step field");
+  if (step.id !== undefined && (typeof step.id !== "string" || !ID_RE.test(step.id)))
+    err(errors, `${where}.id`, `must match ${ID_RE}`);
   if (typeof step.name !== "string" || !step.name)
     err(errors, `${where}.name`, "required, non-empty string");
   if (step.restart !== undefined) {
@@ -245,7 +254,15 @@ export function validateCase(raw, dirname) {
     err(errors, "notes", "must be a string");
   if (!Array.isArray(raw.steps) || raw.steps.length === 0)
     err(errors, "steps", "required: non-empty array");
-  else raw.steps.forEach((s, i) => validateStep(s, errors, `steps[${i}]`));
+  else {
+    raw.steps.forEach((s, i) => validateStep(s, errors, `steps[${i}]`));
+    const stepIds = new Set();
+    raw.steps.forEach((s, i) => {
+      if (s.id === undefined) return;
+      if (stepIds.has(s.id)) err(errors, `steps[${i}].id`, `duplicate step id "${s.id}"`);
+      else stepIds.add(s.id);
+    });
+  }
   return { ok: errors.length === 0, errors, case: errors.length === 0 ? raw : null };
 }
 
@@ -312,6 +329,7 @@ export function resolveHostname(entry) {
 // ── expect matching ─────────────────────────────────────────────────
 
 function statusMatches(want, got) {
+  if (want === "2xx") return got >= 200 && got <= 299;
   return (Array.isArray(want) ? want : [want]).includes(got);
 }
 
@@ -361,7 +379,7 @@ function headerValue(headers, name) {
 export function matchExpect(expect, actual) {
   const diffs = [];
   const exp = expect ?? {};
-  const status = exp.status ?? 200;
+  const status = exp.status ?? "2xx";
   if (!statusMatches(status, actual.status))
     diffs.push(`status: expected ${JSON.stringify(status)}, got ${actual.status}`);
   if (exp.headers) {
@@ -391,20 +409,29 @@ export function matchExpect(expect, actual) {
       diffs.push(`body: missing substring ${JSON.stringify(s)} (body ${JSON.stringify(truncate(actual.bodyText))})`);
   if (exp.bodyMatches !== undefined && !new RegExp(exp.bodyMatches).test(actual.bodyText))
     diffs.push(`body: no match /${exp.bodyMatches}/ (body ${JSON.stringify(truncate(actual.bodyText))})`);
+  let parsed;
+  let parsedJson = false;
+  try {
+    parsed = JSON.parse(actual.bodyText);
+    parsedJson = true;
+  } catch {
+    parsed = undefined;
+  }
   if (exp.json !== undefined || exp.jsonEquals !== undefined) {
-    let parsed;
-    try {
-      parsed = JSON.parse(actual.bodyText);
-    } catch {
+    if (!parsedJson) {
       diffs.push(`body: not JSON (${JSON.stringify(truncate(actual.bodyText))})`);
-      parsed = undefined;
-    }
-    if (parsed !== undefined) {
+    } else {
       if (exp.json !== undefined) diffs.push(...subsetDiffs(exp.json, parsed));
       if (exp.jsonEquals !== undefined && JSON.stringify(sortKeys(exp.jsonEquals)) !== JSON.stringify(sortKeys(parsed)))
         diffs.push(`body json: expected exactly ${JSON.stringify(exp.jsonEquals)}, got ${JSON.stringify(truncateObj(parsed))}`);
     }
   }
+  // Probe workers conventionally return HTTP 200 with `{error,name}` when
+  // their own code throws. Unless the step explicitly declares that shape,
+  // an error field is a failed business probe even if a later broad matcher
+  // happens to fit the body.
+  if (parsedJson && isRecord(parsed) && Object.prototype.hasOwnProperty.call(parsed, "error") && exp.allowErrorField !== true)
+    diffs.push(`body json: unexpected top-level error field ${JSON.stringify(truncate(String(parsed.error)))}`);
   return diffs;
 }
 
@@ -578,7 +605,12 @@ async function deployCase(entry, deployCmd, timeoutMs, log) {
   // workers.dev) reports the per-case request host on stdout; it wins
   // over the manifest hostname but not over an explicit --host.
   const m = stdout.match(/^OF_CASE_HOSTNAME=(\S+)\s*$/m);
-  return { dir, hostname: m ? m[1] : null };
+  const rm = stdout.match(/^OF_DEPLOY_RESOURCES=(\{.*\})\s*$/m);
+  let resources = null;
+  if (rm) {
+    try { resources = JSON.parse(rm[1]); } catch { resources = null; }
+  }
+  return { dir, hostname: m ? m[1] : null, resources };
 }
 
 /** Run the caller-provided restart hook for an ordered service list.
@@ -644,6 +676,23 @@ async function runRestartStep(step, opts, host) {
   return { ok: true };
 }
 
+
+function substituteDeployedResources(value, resources) {
+  if (!resources || Object.keys(resources).length === 0) return value;
+  if (typeof value === "string") {
+    let out = value;
+    for (const [from, to] of Object.entries(resources).sort((a, b) => b[0].length - a[0].length))
+      out = out.split(from).join(to);
+    return out;
+  }
+  if (Array.isArray(value)) return value.map((item) => substituteDeployedResources(item, resources));
+  if (isRecord(value))
+    return Object.fromEntries(
+      Object.entries(value).map(([key, item]) => [key, substituteDeployedResources(item, resources)]),
+    );
+  return value;
+}
+
 /** Run one case end-to-end. Returns the case result record. */
 export async function runCase(entry, opts) {
   const c = entry.case;
@@ -678,12 +727,14 @@ export async function runCase(entry, opts) {
     try {
       const d = await deployCase(entry, opts.deployCmd, opts.deployTimeoutMs, opts.log);
       deployedHost = d.hostname;
+      if (d.resources) entry = { ...entry, case: substituteDeployedResources(c, d.resources) };
     } catch (e) {
       result.status = "failed";
       result.reason = `deploy failed: ${e.message}`;
       return result;
     }
   }
+  const effectiveCase = entry.case;
   const host = opts.host ?? deployedHost ?? resolveHostname(entry);
   if (!host) {
     result.status = "failed";
@@ -691,10 +742,11 @@ export async function runCase(entry, opts) {
     return result;
   }
   const readyTimeout = c.readyTimeoutMs ?? opts.readyTimeoutMs;
-  for (const [i, step] of c.steps.entries()) {
+  for (const [i, step] of effectiveCase.steps.entries()) {
     if (step.restart) {
       const r = await runRestartStep(step, { ...opts, caseId: entry.id }, host);
       const rec = {
+        id: step.id ?? null,
         name: step.name,
         status: r.ok ? "passed" : "failed",
         restart: step.restart.services,
@@ -716,6 +768,7 @@ export async function runCase(entry, opts) {
       step.retry ?? (i === 0 ? { timeoutMs: readyTimeout, intervalMs: 1500 } : null);
     const r = await runStepWithRetry(opts.url, host, step, opts.timeoutMs, retry);
     const rec = {
+      id: step.id ?? null,
       name: step.name,
       status: r.ok ? "passed" : "failed",
     };
@@ -763,12 +816,28 @@ export function conformanceExitCode(totals, { failOnSkip = false } = {}) {
   return 0;
 }
 
-export function buildReport({ url, stack, results }) {
+export function harnessDigest(files, root = process.cwd()) {
+  const hash = createHash("sha256");
+  for (const file of [...new Set(files)].sort()) {
+    hash.update(path.relative(root, file));
+    hash.update("\0");
+    try {
+      hash.update(fs.readFileSync(file));
+    } catch {
+      hash.update("<missing>");
+    }
+    hash.update("\0");
+  }
+  return hash.digest("hex");
+}
+
+export function buildReport({ url, stack, results, provenance = null }) {
   return {
     schemaVersion: SCHEMA_VERSION,
     generatedAt: new Date().toISOString(),
     url,
     stack,
+    provenance,
     cases: results,
     totals: summarize(results),
   };
@@ -1005,6 +1074,27 @@ export async function main(argv, { log = console.log, errlog = console.error } =
   const stack = opts.target ?? (opts.stub ? "stub" : "workerd");
   log(`conformance: ${wanted.length} case(s), stack=${stack}, url=${opts.url}`);
   log(`restart hook: ${restartCmd ?? "disabled (restart cases will skip)"}`);
+  const harnessFiles = [fileURLToPath(import.meta.url)];
+  for (const entry of wanted) {
+    harnessFiles.push(...fs.readdirSync(entry.dir, { recursive: true, withFileTypes: true })
+      .filter((item) => item.isFile())
+      .map((item) => path.join(item.parentPath, item.name)));
+  }
+  if (opts.deployCmd) {
+    const deployPath = path.resolve(process.cwd(), opts.deployCmd);
+    harnessFiles.push(deployPath);
+    if (deployPath.endsWith("deploy-plane.sh")) {
+      harnessFiles.push(path.join(path.dirname(deployPath), "deploy-plane.mjs"));
+      harnessFiles.push(path.join(path.dirname(deployPath), "publication-evidence.mjs"));
+    }
+  }
+  const provenance = {
+    sutRevision: process.env.OPENFLARE_SUT_REV ?? null,
+    runtimeSourcePatchSha256: process.env.OPENFLARE_RUNTIME_PATCH_SHA256 ?? null,
+    harnessDigest: harnessDigest(harnessFiles),
+    harnessFiles: harnessFiles.map((file) => path.relative(process.cwd(), file)),
+    imageProvenance: process.env.OPENFLARE_IMAGE_PROVENANCE ?? null,
+  };
   const results = [];
   for (const entry of wanted) {
     const r = await runCase(entry, {
@@ -1026,7 +1116,7 @@ export async function main(argv, { log = console.log, errlog = console.error } =
     log(`${mark} ${entry.id}${r.reason ? ` (${r.reason})` : ""}`);
     results.push(r);
   }
-  const report = buildReport({ url: opts.url, stack, results });
+  const report = buildReport({ url: opts.url, stack, results, provenance });
   const { jsonPath, mdPath } = writeReport(report, opts.resultsDir ?? path.join(here, "results"));
   const t = report.totals;
   log(`\n${t.passed} passed, ${t.failed} failed, ${t.skipped} skipped — ${jsonPath} + ${mdPath}`);

@@ -11,7 +11,7 @@
 //! a database that already has user tables (D1) calling a queue endpoint -> fail closed `NotAQueue`.
 
 use crate::engine::{EngineError, EngineRegistry, RusqliteEngine, TxnCtx};
-use rusqlite::params;
+use rusqlite::{params, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -107,6 +107,8 @@ pub struct ClaimedMsg {
 #[derive(Clone, Copy, Debug, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct QueueMetrics {
+    /// Successful ACKs, committed atomically with removal; survives restart.
+    pub delivered_count: u64,
     pub backlog_count: i64,
     pub backlog_bytes: i64,
     pub oldest_message_timestamp_ms: Option<i64>,
@@ -917,6 +919,7 @@ fn http_transaction(
                     }
                 }
             }
+            increment_delivered(tx, acked as u64)?;
             serde_json::json!({"ackCount":acked,"retryCount":retried})
         }
         _ => {
@@ -1008,6 +1011,38 @@ fn purge_expired(tx: &rusqlite::Transaction<'_>, now_ms: i64) -> Result<(), Engi
     Ok(())
 }
 
+fn delivered_counter(tx: &rusqlite::Transaction<'_>) -> Result<u64, EngineError> {
+    let raw: Option<String> = tx
+        .query_row("SELECT v FROM _of_q_meta WHERE k='delivered'", [], |r| {
+            r.get(0)
+        })
+        .optional()?;
+    let count = match raw {
+        Some(v) => v
+            .parse::<u64>()
+            .map_err(|_| EngineError::Message("invalid delivered counter".into()))?,
+        None => 0,
+    };
+    if count > 9_007_199_254_740_991 {
+        return Err(EngineError::Message(
+            "delivered counter outside safe range".into(),
+        ));
+    }
+    Ok(count)
+}
+
+/// Counter and message deletion share one SqlEngine transaction. Invalid or
+/// overflowing state aborts settlement; retries and stale ACKs never increment.
+fn increment_delivered(tx: &rusqlite::Transaction<'_>, count: u64) -> Result<(), EngineError> {
+    let old = delivered_counter(tx)?;
+    let next = old
+        .checked_add(count)
+        .filter(|n| *n <= 9_007_199_254_740_991)
+        .ok_or_else(|| EngineError::Message("delivered counter overflow".into()))?;
+    tx.execute("INSERT INTO _of_q_meta(k,v) VALUES('delivered',?1) ON CONFLICT(k) DO UPDATE SET v=excluded.v", [next.to_string()])?;
+    Ok(())
+}
+
 fn metrics_of(tx: &rusqlite::Transaction<'_>, now_ms: i64) -> Result<QueueMetrics, EngineError> {
     purge_expired(tx, now_ms)?;
     let cutoff = retention_cutoff(now_ms);
@@ -1041,7 +1076,9 @@ fn metrics_of(tx: &rusqlite::Transaction<'_>, now_ms: i64) -> Result<QueueMetric
             |r| r.get(0),
         )
         .map_err(EngineError::Sqlite)?;
+    let delivered_count = delivered_counter(tx)?;
     Ok(QueueMetrics {
+        delivered_count,
         backlog_count,
         backlog_bytes,
         oldest_message_timestamp_ms: oldest,
@@ -1314,6 +1351,7 @@ impl QueueBackend for SqliteQueueBackend {
             if settled != expected {
                 return Err(EngineError::Message(LEASE_LOST.into()));
             }
+            increment_delivered(tx, settled as u64)?;
             Ok(settled as u32)
         })
         .await
@@ -1710,5 +1748,31 @@ mod http_dlq_crash_tests {
         .unwrap();
         assert_eq!(be.metrics(&source, now + 4).await.unwrap().backlog_count, 0);
         assert_eq!(be.metrics(&target, now + 4).await.unwrap().backlog_count, 0);
+    }
+}
+
+#[cfg(test)]
+mod delivered_counter_tests {
+    use super::*;
+    #[test]
+    fn overflow_and_bad_values_do_not_commit_partial_settlement() {
+        let mut conn = rusqlite::Connection::open_in_memory().unwrap();
+        conn.execute_batch("CREATE TABLE _of_q_meta(k TEXT PRIMARY KEY,v TEXT); CREATE TABLE messages(id TEXT); INSERT INTO messages VALUES('m'); INSERT INTO _of_q_meta VALUES('delivered','9007199254740991');").unwrap();
+        {
+            let tx = conn.transaction().unwrap();
+            tx.execute("DELETE FROM messages", []).unwrap();
+            assert!(increment_delivered(&tx, 1).is_err());
+        }
+        assert_eq!(
+            conn.query_row("SELECT count(*) FROM messages", [], |r| r.get::<_, i64>(0))
+                .unwrap(),
+            1
+        );
+        for value in ["-1", "1.5", "garbage", "9007199254740992"] {
+            conn.execute("UPDATE _of_q_meta SET v=?1 WHERE k='delivered'", [value])
+                .unwrap();
+            let tx = conn.transaction().unwrap();
+            assert!(delivered_counter(&tx).is_err());
+        }
     }
 }

@@ -349,6 +349,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         // `streamingTailConsumers` renders with this generation --
         // unconditionally on (same reasoning).
         streaming_tail_consumers: true,
+        tail_consumers: true,
         // `flagship` bindings + `flagshipApps` render with this
         // generation (the pinned workerd ships
         // `cloudflare-internal:flagship`) -- unconditionally on.
@@ -858,25 +859,23 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
         }
     }
-    // Usage meter: scrape each pod's trusted counters and push per-window
-    // deltas to the control plane. Same scoped token + `[[pods]]` bases as
-    // the log shipper; commit-on-push keeps retries idempotent.
-    if !config.pods.is_empty() {
+    // Meter host requests and provider binding subrequests independently.
+    // Extra counter endpoints are not pods and never enter routing/log delivery.
+    if !config.pods.is_empty() || !config.meter_sources.is_empty() {
         let cp = config.control_plane_url.clone();
         let cell = config.cell_id.clone();
         let token = std::fs::read_to_string(&config.token_file)
             .expect("token_file unreadable")
             .trim()
             .to_string();
-        let pods: Vec<(String, String)> = config
-            .pods
-            .iter()
-            .map(|p| (p.id.clone(), p.readyz.clone()))
-            .collect();
         let timeout = std::time::Duration::from_secs(10);
         let tick_every = std::time::Duration::from_secs(10);
         match (
-            cell_controller::meter::HttpMeterSource::new(&pods, timeout),
+            cell_controller::meter::HttpMeterSource::for_cell(
+                &config.pods,
+                &config.meter_sources,
+                timeout,
+            ),
             cell_controller::meter::HttpMeterSink::new(&cp, &cell, token, timeout),
         ) {
             (Ok(src), Ok(sink)) => {
@@ -1175,6 +1174,27 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     loop {
         interval.tick().await;
         let now = Utc::now();
+        if let Some((source, dir)) = &render_inputs {
+            match source.fetch().await {
+                Ok(Some(fetched)) => {
+                    // B1: commit ONLY after the write lands — a failed
+                    // write must re-fetch next tick, never skip forever.
+                    match cell_controller::render_inputs::write_render_inputs(dir, &fetched.payload)
+                    {
+                        Ok(()) => source.commit(&fetched),
+                        Err(e) => tracing::warn!(
+                            error = %e,
+                            "render-inputs write failed — previous file kept, will retry"
+                        ),
+                    }
+                }
+                Ok(None) => {}
+                Err(e) => {
+                    cell_controller::metrics::poll_error("render_inputs");
+                    tracing::warn!(error = %e, "render-inputs pull failed — previous file kept")
+                }
+            }
+        }
         match controller.reconcile_once(now).await {
             ReconcileOutcome::Applied { revision, .. } => {
                 tracing::info!(revision, "desired applied")
@@ -1198,27 +1218,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 tracing::warn!(revision, "egress policy unconfirmed — tenants held back")
             }
             ReconcileOutcome::AlreadyApplied { .. } => {}
-        }
-        if let Some((source, dir)) = &render_inputs {
-            match source.fetch().await {
-                Ok(Some(fetched)) => {
-                    // B1: commit ONLY after the write lands — a failed
-                    // write must re-fetch next tick, never skip forever.
-                    match cell_controller::render_inputs::write_render_inputs(dir, &fetched.payload)
-                    {
-                        Ok(()) => source.commit(&fetched),
-                        Err(e) => tracing::warn!(
-                            error = %e,
-                            "render-inputs write failed — previous file kept, will retry"
-                        ),
-                    }
-                }
-                Ok(None) => {}
-                Err(e) => {
-                    cell_controller::metrics::poll_error("render_inputs");
-                    tracing::warn!(error = %e, "render-inputs pull failed — previous file kept")
-                }
-            }
         }
         controller.probe_tick(now).await;
         let cron_outcome = controller.cron_tick(&mut cron, now).await;

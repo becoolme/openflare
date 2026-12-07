@@ -40,7 +40,8 @@
             "origin": "conformance"
           }
         }
-      }
+      },
+      "id": "s01-multipart-round-trip-5mib-5mib-3b"
     },
     {
       "name": "abort leaves no object",
@@ -52,7 +53,8 @@
         "json": {
           "getAfterAbort": false
         }
-      }
+      },
+      "id": "s02-abort-leaves-no-object"
     },
     {
       "name": "undersized non-final part rejected",
@@ -64,7 +66,8 @@
         "json": {
           "threw": true
         }
-      }
+      },
+      "id": "s03-undersized-non-final-part-rejected"
     }
   ]
 }

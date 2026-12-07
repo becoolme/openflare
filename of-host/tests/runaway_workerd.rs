@@ -253,6 +253,7 @@ fn render_spec(fx: &Fixture, port: u16, hb_port: u16, gen: u64, runaway: Runaway
             .collect(),
         env: BTreeMap::new(),
         base_env: BTreeMap::new(),
+        images_endpoints: Default::default(),
         worker_endpoints: BTreeMap::from([(
             WORKER_ID.to_string(),
             WorkerEndpoint::Tcp(format!("127.0.0.1:{port}").parse().unwrap()),

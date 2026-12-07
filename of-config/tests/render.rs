@@ -90,6 +90,597 @@ fn queue_delivery_delay_props_only_when_declared() {
     );
 }
 
+#[derive(serde::Deserialize)]
+struct SentinelRegistry {
+    sentinels: Vec<SentinelCase>,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SentinelCase {
+    id: String,
+    mutator: String,
+    sentinel: serde_json::Value,
+    wrong_sentinel: serde_json::Value,
+    encoded_needle: Option<String>,
+    encoded_wrong_needle: Option<String>,
+    plain_needle: Option<String>,
+    plain_wrong_needle: Option<String>,
+}
+
+fn mutate_kv(
+    tenant: &mut TenantDesired,
+    f: impl FnOnce(&mut snapshot_protocol::compute_desired::KvBinding, &serde_json::Value),
+    value: &serde_json::Value,
+) {
+    let binding = tenant.workers[0]
+        .bindings
+        .iter_mut()
+        .find_map(|b| match b {
+            snapshot_protocol::compute_desired::BindingDesired::Kv(x) => Some(x),
+            _ => None,
+        })
+        .expect("fixture kv binding");
+    f(binding, value);
+}
+fn mutate_r2(
+    tenant: &mut TenantDesired,
+    f: impl FnOnce(&mut snapshot_protocol::compute_desired::R2Binding, &serde_json::Value),
+    value: &serde_json::Value,
+) {
+    let binding = tenant.workers[0]
+        .bindings
+        .iter_mut()
+        .find_map(|b| match b {
+            snapshot_protocol::compute_desired::BindingDesired::R2(x) => Some(x),
+            _ => None,
+        })
+        .expect("fixture r2 binding");
+    f(binding, value);
+}
+fn mutate_pg(
+    tenant: &mut TenantDesired,
+    f: impl FnOnce(&mut snapshot_protocol::compute_desired::PgBinding, &serde_json::Value),
+    value: &serde_json::Value,
+) {
+    let binding = tenant.workers[0]
+        .bindings
+        .iter_mut()
+        .find_map(|b| match b {
+            snapshot_protocol::compute_desired::BindingDesired::Pg(x) => Some(x),
+            _ => None,
+        })
+        .expect("fixture pg binding");
+    f(binding, value);
+}
+fn mutate_d1(
+    tenant: &mut TenantDesired,
+    f: impl FnOnce(&mut snapshot_protocol::compute_desired::D1Binding, &serde_json::Value),
+    value: &serde_json::Value,
+) {
+    let binding = tenant.workers[0]
+        .bindings
+        .iter_mut()
+        .find_map(|b| match b {
+            snapshot_protocol::compute_desired::BindingDesired::D1(x) => Some(x),
+            _ => None,
+        })
+        .expect("fixture d1 binding");
+    f(binding, value);
+}
+fn mutate_queue(
+    tenant: &mut TenantDesired,
+    f: impl FnOnce(&mut snapshot_protocol::compute_desired::QueueBinding, &serde_json::Value),
+    value: &serde_json::Value,
+) {
+    let binding = tenant.workers[0]
+        .bindings
+        .iter_mut()
+        .find_map(|b| match b {
+            snapshot_protocol::compute_desired::BindingDesired::Queue(x) => Some(x),
+            _ => None,
+        })
+        .expect("fixture queue binding");
+    f(binding, value);
+}
+fn mutate_ratelimit(
+    tenant: &mut TenantDesired,
+    f: impl FnOnce(&mut snapshot_protocol::compute_desired::RatelimitBinding, &serde_json::Value),
+    value: &serde_json::Value,
+) {
+    let binding = tenant.workers[0]
+        .bindings
+        .iter_mut()
+        .find_map(|b| match b {
+            snapshot_protocol::compute_desired::BindingDesired::Ratelimit(x) => Some(x),
+            _ => None,
+        })
+        .expect("fixture ratelimit binding");
+    f(binding, value);
+}
+fn mutate_assets(
+    tenant: &mut TenantDesired,
+    f: impl FnOnce(&mut snapshot_protocol::compute_desired::AssetsBinding, &serde_json::Value),
+    value: &serde_json::Value,
+) {
+    let binding = tenant.workers[0]
+        .bindings
+        .iter_mut()
+        .find_map(|b| match b {
+            snapshot_protocol::compute_desired::BindingDesired::Assets(x) => Some(x),
+            _ => None,
+        })
+        .expect("fixture assets binding");
+    f(binding, value);
+}
+
+/// C/pilot: sentinel values declared in the machine-readable registry must
+/// reach their final workerd artifact. The negative controls prove this is
+/// not a vacuous contains-check: neither the baseline nor a wrong sentinel
+/// may satisfy the obligation.
+#[test]
+fn sentinel_registry_values_reach_final_workerd_artifacts() {
+    let registry: SentinelRegistry =
+        serde_json::from_str(include_str!("../../contract/sentinel-reachability.v1.json"))
+            .expect("sentinel registry json");
+    assert_eq!(registry.sentinels.len(), 35, "sentinel registry drifted");
+    for case in registry.sentinels {
+        let mut tenant = tenant();
+        match case.mutator.as_str() {
+            "queue-delivery-delay" => {
+                let queue = tenant.workers[0]
+                    .bindings
+                    .iter_mut()
+                    .find_map(|b| match b {
+                        snapshot_protocol::compute_desired::BindingDesired::Queue(q) => Some(q),
+                        _ => None,
+                    })
+                    .expect("fixture queue binding");
+                queue.delivery_delay_seconds = Some(case.sentinel.as_u64().unwrap() as u32);
+            }
+            "service-entrypoint" => {
+                let service = tenant.workers[0]
+                    .bindings
+                    .iter_mut()
+                    .find_map(|b| match b {
+                        snapshot_protocol::compute_desired::BindingDesired::Service(s) => Some(s),
+                        _ => None,
+                    })
+                    .expect("fixture service binding");
+                service.entrypoint = Some(case.sentinel.as_str().unwrap().to_string());
+            }
+            "service-props" => {
+                let service = tenant.workers[0]
+                    .bindings
+                    .iter_mut()
+                    .find_map(|b| match b {
+                        snapshot_protocol::compute_desired::BindingDesired::Service(s) => Some(s),
+                        _ => None,
+                    })
+                    .expect("fixture service binding");
+                service.props = Some(case.sentinel.clone());
+            }
+            "service-worker-id" => {
+                let service = tenant.workers[0]
+                    .bindings
+                    .iter_mut()
+                    .find_map(|b| match b {
+                        snapshot_protocol::compute_desired::BindingDesired::Service(s) => Some(s),
+                        _ => None,
+                    })
+                    .expect("fixture service binding");
+                service.worker_id = case.sentinel.as_str().unwrap().to_string();
+            }
+            "var-name" | "secret-name" | "kv-name" | "r2-name" | "pg-name" | "service-name"
+            | "d1-name" | "queue-name" | "ratelimit-name" | "assets-name" => {
+                let target_type = match case.mutator.as_str() {
+                    "var-name" => "var",
+                    "secret-name" => "secret",
+                    "kv-name" => "kv",
+                    "r2-name" => "r2",
+                    "pg-name" => "pg",
+                    "service-name" => "service",
+                    "d1-name" => "d1",
+                    "queue-name" => "queue",
+                    "ratelimit-name" => "ratelimit",
+                    "assets-name" => "assets",
+                    _ => unreachable!(),
+                };
+                for binding in &mut tenant.workers[0].bindings {
+                    let (kind, name) = match binding {
+                        snapshot_protocol::compute_desired::BindingDesired::Var(x) => {
+                            ("var", &mut x.name)
+                        }
+                        snapshot_protocol::compute_desired::BindingDesired::Secret(x) => {
+                            ("secret", &mut x.name)
+                        }
+                        snapshot_protocol::compute_desired::BindingDesired::Kv(x) => {
+                            ("kv", &mut x.name)
+                        }
+                        snapshot_protocol::compute_desired::BindingDesired::R2(x) => {
+                            ("r2", &mut x.name)
+                        }
+                        snapshot_protocol::compute_desired::BindingDesired::Pg(x) => {
+                            ("pg", &mut x.name)
+                        }
+                        snapshot_protocol::compute_desired::BindingDesired::Service(x) => {
+                            ("service", &mut x.name)
+                        }
+                        snapshot_protocol::compute_desired::BindingDesired::D1(x) => {
+                            ("d1", &mut x.name)
+                        }
+                        snapshot_protocol::compute_desired::BindingDesired::Queue(x) => {
+                            ("queue", &mut x.name)
+                        }
+                        snapshot_protocol::compute_desired::BindingDesired::Ratelimit(x) => {
+                            ("ratelimit", &mut x.name)
+                        }
+                        snapshot_protocol::compute_desired::BindingDesired::Assets(x) => {
+                            ("assets", &mut x.name)
+                        }
+                        _ => continue,
+                    };
+                    if kind == target_type {
+                        *name = case.sentinel.as_str().unwrap().to_string();
+                    }
+                }
+            }
+            "kv-namespace-id" => mutate_kv(
+                &mut tenant,
+                |kv, value| {
+                    kv.namespace_id = value.as_str().unwrap().to_string();
+                },
+                &case.sentinel,
+            ),
+            "kv-permission-read" => mutate_kv(
+                &mut tenant,
+                |kv, value| {
+                    kv.permissions.read = value.as_bool().unwrap();
+                },
+                &case.sentinel,
+            ),
+            "kv-permission-write" => mutate_kv(
+                &mut tenant,
+                |kv, value| {
+                    kv.permissions.write = value.as_bool().unwrap();
+                },
+                &case.sentinel,
+            ),
+            "r2-bucket" => mutate_r2(
+                &mut tenant,
+                |r2, value| {
+                    r2.bucket = value.as_str().unwrap().to_string();
+                },
+                &case.sentinel,
+            ),
+            "pg-database-id" => mutate_pg(
+                &mut tenant,
+                |pg, value| {
+                    pg.database_id = value.as_str().unwrap().to_string();
+                },
+                &case.sentinel,
+            ),
+            "d1-database-id" => mutate_d1(
+                &mut tenant,
+                |d1, value| {
+                    d1.database_id = value.as_str().unwrap().to_string();
+                },
+                &case.sentinel,
+            ),
+            "queue-queue-id" => mutate_queue(
+                &mut tenant,
+                |queue, value| {
+                    queue.queue_id = value.as_str().unwrap().to_string();
+                },
+                &case.sentinel,
+            ),
+            "queue-queue-name" => mutate_queue(
+                &mut tenant,
+                |queue, value| {
+                    queue.queue_name = value.as_str().unwrap().to_string();
+                },
+                &case.sentinel,
+            ),
+            "ratelimit-namespace-id" => mutate_ratelimit(
+                &mut tenant,
+                |rate, value| {
+                    rate.namespace_id = value.as_str().unwrap().to_string();
+                },
+                &case.sentinel,
+            ),
+            "ratelimit-limit" => mutate_ratelimit(
+                &mut tenant,
+                |rate, value| {
+                    rate.limit = value.as_u64().unwrap();
+                },
+                &case.sentinel,
+            ),
+            "ratelimit-period" => mutate_ratelimit(
+                &mut tenant,
+                |rate, value| {
+                    rate.period = value.as_u64().unwrap();
+                },
+                &case.sentinel,
+            ),
+            "assets-manifest-digest" => mutate_assets(
+                &mut tenant,
+                |assets, value| {
+                    assets.manifest_digest = value.as_str().unwrap().to_string();
+                },
+                &case.sentinel,
+            ),
+            "assets-first" => mutate_assets(
+                &mut tenant,
+                |assets, value| {
+                    assets.assets_first = Some(value.as_bool().unwrap());
+                },
+                &case.sentinel,
+            ),
+            "assets-base-path" => mutate_assets(
+                &mut tenant,
+                |assets, value| {
+                    // basePath reaches the router artifact only once assets-first
+                    // routing is enabled; the wrong control uses the same activation.
+                    assets.assets_first = Some(true);
+                    assets.base_path = Some(value.as_str().unwrap().to_string());
+                },
+                &case.sentinel,
+            ),
+            "assets-run-worker-first-rules" => mutate_assets(
+                &mut tenant,
+                |assets, value| {
+                    assets.assets_first = Some(true);
+                    assets.run_worker_first =
+                        Some(snapshot_protocol::compute_desired::RunWorkerFirst::Rules(
+                            value
+                                .as_array()
+                                .unwrap()
+                                .iter()
+                                .map(|v| v.as_str().unwrap().to_string())
+                                .collect(),
+                        ));
+                },
+                &case.sentinel,
+            ),
+            "quota-cpu-ms" => {
+                tenant.workers[0].quotas.cpu_ms = case.sentinel.as_u64().unwrap() as u32
+            }
+            "quota-memory-mb" => {
+                tenant.workers[0].quotas.memory_mb = case.sentinel.as_u64().unwrap() as u32
+            }
+            "quota-subrequests" => {
+                tenant.workers[0].quotas.subrequests = case.sentinel.as_u64().unwrap() as u32
+            }
+            "quota-outbound-connections" => {
+                tenant.workers[0].quotas.outbound_connections =
+                    case.sentinel.as_u64().unwrap() as u32
+            }
+            "compat-date" => {
+                tenant.workers[0].active_version.compatibility_date =
+                    case.sentinel.as_str().unwrap().to_string()
+            }
+            "compat-flags" => {
+                tenant.workers[0].active_version.compatibility_flags = case
+                    .sentinel
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|v| v.as_str().unwrap().to_string())
+                    .collect();
+            }
+            other => panic!("{}: unknown sentinel mutator {other}", case.id),
+        }
+        let bs = bundles();
+        let params = runtime_params();
+        let rendered = render_tenant_config(&input(&tenant, &bs, &params))
+            .unwrap()
+            .text;
+        if let Some(needle) = &case.encoded_needle {
+            assert!(
+                rendered.contains(needle),
+                "{}: sentinel missing from final artifact",
+                case.id
+            );
+        }
+        if let Some(needle) = &case.plain_needle {
+            assert!(
+                rendered.contains(needle),
+                "{}: sentinel missing from final artifact",
+                case.id
+            );
+        }
+        if let Some(wrong) = &case.encoded_wrong_needle {
+            assert!(
+                !rendered.contains(wrong),
+                "{}: wrong sentinel positive control matched",
+                case.id
+            );
+        }
+        if let Some(wrong) = &case.plain_wrong_needle {
+            assert!(
+                !rendered.contains(wrong),
+                "{}: wrong sentinel positive control matched",
+                case.id
+            );
+        }
+        let baseline_tenant = common::tenant();
+        let baseline = render_tenant_config(&input(&baseline_tenant, &bs, &params))
+            .unwrap()
+            .text;
+        if let Some(needle) = &case.encoded_needle {
+            assert!(
+                !baseline.contains(needle),
+                "{}: baseline unexpectedly contains sentinel",
+                case.id
+            );
+        }
+        if let Some(needle) = &case.plain_needle {
+            assert!(
+                !baseline.contains(needle),
+                "{}: baseline unexpectedly contains sentinel",
+                case.id
+            );
+        }
+        assert_ne!(
+            case.sentinel, case.wrong_sentinel,
+            "{}: sentinel equals wrong control",
+            case.id
+        );
+    }
+}
+
+fn wildcard_match(pattern: &str, value: &str) -> bool {
+    if pattern == value {
+        return true;
+    }
+    if let Some(suffix) = pattern.strip_prefix("*.") {
+        return value.ends_with(&format!(".{suffix}")) || value == suffix;
+    }
+    if let Some(prefix) = pattern.strip_suffix(".*") {
+        return value.starts_with(&format!("{prefix}."));
+    }
+    false
+}
+
+/// Automatic C obligation discovery/gap guard: derive the candidate fields
+/// from the approved serde surface for the binding kinds present in the
+/// common render fixture, then require every leaf either to have a sentinel
+/// or an explicit non-obligation reason. A newly added field cannot drift in
+/// silently as an unclassified gap.
+#[test]
+fn sentinel_obligation_discovery_has_no_unclassified_gaps() {
+    #[derive(serde::Deserialize)]
+    struct Surface {
+        structs: Vec<StructSurface>,
+    }
+    #[derive(serde::Deserialize)]
+    struct StructSurface {
+        name: String,
+        fields: Vec<FieldSurface>,
+    }
+    #[derive(serde::Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct FieldSurface {
+        wire_name: String,
+        #[serde(rename = "type")]
+        ty: String,
+    }
+    #[derive(serde::Deserialize)]
+    struct RegistryDiscovery {
+        sentinels: Vec<SentinelField>,
+        discovery: DiscoveryDoc,
+    }
+    #[derive(serde::Deserialize)]
+    struct SentinelField {
+        field: String,
+    }
+    #[derive(serde::Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct DiscoveryDoc {
+        explicit_non_obligations: Vec<NonObligation>,
+    }
+    #[derive(serde::Deserialize)]
+    struct NonObligation {
+        field: String,
+        reason: String,
+    }
+
+    let surface: Surface = serde_json::from_str(include_str!(
+        "../../contract/derived/rust-serde-approved.v1.json"
+    ))
+    .unwrap();
+    let registry: RegistryDiscovery =
+        serde_json::from_str(include_str!("../../contract/sentinel-reachability.v1.json")).unwrap();
+    assert!(
+        registry
+            .discovery
+            .explicit_non_obligations
+            .iter()
+            .all(|row| !row.reason.is_empty()),
+        "every explicit non-obligation must carry a reason"
+    );
+
+    // Binding kinds present in the common fixture. Adding a kind to that
+    // fixture without adding it here is itself a test-maintenance failure;
+    // this map is deliberately explicit so discovery scope is reviewable.
+    let fixture_binding_structs = [
+        "VarBinding",
+        "SecretBinding",
+        "KvBinding",
+        "R2Binding",
+        "PgBinding",
+        "ServiceBinding",
+        "D1Binding",
+        "QueueBinding",
+        "RatelimitBinding",
+        "AssetsBinding",
+    ];
+    let mut obligations = Vec::new();
+    for name in fixture_binding_structs {
+        let row = surface
+            .structs
+            .iter()
+            .find(|row| row.name == name)
+            .unwrap_or_else(|| panic!("derived surface missing {name}"));
+        for field in &row.fields {
+            if field.ty == "BindingPermissions" {
+                obligations.push("BindingPermissions.read".to_string());
+                obligations.push("BindingPermissions.write".to_string());
+            } else {
+                obligations.push(format!("{name}.{}", field.wire_name));
+            }
+        }
+    }
+    // Worker/version fields in the same common fixture that render into the
+    // tenant workerd config. The rest of WorkerDesired is either module
+    // identity, scheduler/input-only state, or not part of the tenant workerd
+    // artifact and remains outside this approved discovery scope.
+    for field in ["compatibilityDate", "compatibilityFlags"] {
+        obligations.push(format!("VersionDesired.{field}"));
+    }
+    for field in ["cpuMs", "memoryMb", "subrequests", "outboundConnections"] {
+        obligations.push(format!("WorkerQuotas.{field}"));
+    }
+    obligations.sort();
+    obligations.dedup();
+
+    let covered: Vec<&str> = registry
+        .sentinels
+        .iter()
+        .map(|row| row.field.as_str())
+        .collect();
+    let mut unknown_sentinel_fields = Vec::new();
+    for field in &covered {
+        if !obligations.iter().any(|candidate| candidate == field) {
+            unknown_sentinel_fields.push((*field).to_string());
+        }
+    }
+    assert!(
+        unknown_sentinel_fields.is_empty(),
+        "sentinel registry fields outside the discovered approved surface: {unknown_sentinel_fields:?}"
+    );
+
+    let mut gaps = Vec::new();
+    for obligation in obligations {
+        if covered.iter().any(|field| *field == obligation) {
+            continue;
+        }
+        if registry
+            .discovery
+            .explicit_non_obligations
+            .iter()
+            .any(|row| wildcard_match(&row.field, &obligation))
+        {
+            continue;
+        }
+        gaps.push(obligation);
+    }
+    assert!(
+        gaps.is_empty(),
+        "unclassified sentinel obligations: {gaps:?}"
+    );
+}
+
 fn with_auth_entrypoint(ep: &str) -> snapshot_protocol::compute_desired::TenantDesired {
     let mut tenant = tenant();
     let auth = tenant.workers[0]

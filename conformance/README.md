@@ -91,6 +91,27 @@ per-case request Host (hostname-routed targets like workers.dev, where
 the manifest's `*.of.local` route does not exist). An explicit `--host`
 still wins.
 
+### Control-plane-backed all-in-one stack
+
+`conformance/deploy-plane.sh` deploys the reusable pilot manifest subset (KV, R2,
+D1, queues, and vars) through the all-in-one control plane instead of the standalone
+single-container management API. It creates scratch team-scoped resources per case,
+uses `deploy-source`, waits for the publication to be applied, and prints the managed
+worker hostname. Unsupported manifest keys fail closed rather than reducing the probe.
+
+```sh
+PLANE_URL=http://127.0.0.1:8787 OF_CELL_ID=local \
+node conformance/run.mjs \
+  --url http://127.0.0.1:8080 \
+  --deploy-cmd ./conformance/deploy-plane.sh \
+  --only '^(queues-binding-delay|kv-basic|r2-basic|d1-basic|vars-basic)$' \
+  --fail-on-skip --record --target openflare-plane
+```
+
+`PLANE_ADMIN_TOKEN` must be present in the environment. This hook is probe infrastructure
+only; it does not change the pinned runtime revision or claim coverage for manifest features
+outside the listed pilot families.
+
 Exit code: `0` when nothing failed (skips are fine unless
 `--fail-on-skip` is passed), `1` on any failed step (or on a skip with
 `--fail-on-skip`), `2` on usage/manifest errors.
@@ -379,3 +400,6 @@ The optional `dev` block on an entry tunes the run:
 | `env` | none | extra environment for install, build and `of dev` |
 | `ofArgs` | `[]` | extra `of dev` arguments, e.g. `["--env", "prod"]` for configs with named environments |
 | `readyTimeoutS` | 180 | how long to wait for `of dev` to start serving |
+
+Bundled-reference disagreements and their evidence are recorded in
+[reference triage](../docs/workerd-reference-triage.md).

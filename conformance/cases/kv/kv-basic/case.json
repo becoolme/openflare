@@ -26,7 +26,8 @@
         "json": {
           "ok": true
         }
-      }
+      },
+      "id": "s01-put-k1"
     },
     {
       "name": "get k1 (text)",
@@ -38,7 +39,8 @@
         "json": {
           "value": "v1"
         }
-      }
+      },
+      "id": "s02-get-k1-text"
     },
     {
       "name": "get missing \u2192 null",
@@ -50,7 +52,8 @@
         "json": {
           "value": null
         }
-      }
+      },
+      "id": "s03-get-missing-null"
     },
     {
       "name": "put json text + get type=json",
@@ -67,7 +70,8 @@
         "json": {
           "ok": true
         }
-      }
+      },
+      "id": "s04-put-json-text-get-type-json"
     },
     {
       "name": "get k2 as json",
@@ -81,7 +85,8 @@
             "a": 1
           }
         }
-      }
+      },
+      "id": "s05-get-k2-as-json"
     },
     {
       "name": "get k1 as arrayBuffer",
@@ -94,7 +99,8 @@
           "byteLength": 2,
           "text": "v1"
         }
-      }
+      },
+      "id": "s06-get-k1-as-arraybuffer"
     },
     {
       "name": "put k3 with metadata",
@@ -116,7 +122,8 @@
         "json": {
           "ok": true
         }
-      }
+      },
+      "id": "s07-put-k3-with-metadata"
     },
     {
       "name": "getWithMetadata k3",
@@ -131,7 +138,8 @@
             "m": 2
           }
         }
-      }
+      },
+      "id": "s08-getwithmetadata-k3"
     },
     {
       "name": "getWithMetadata missing \u2192 nulls",
@@ -144,7 +152,8 @@
           "value": null,
           "metadata": null
         }
-      }
+      },
+      "id": "s09-getwithmetadata-missing-nulls"
     },
     {
       "name": "bulk get (k1, missing, k3)",
@@ -166,7 +175,8 @@
           "missing": null,
           "k3": "v3"
         }
-      }
+      },
+      "id": "s10-bulk-get-k1-missing-k3"
     },
     {
       "name": "bulk getWithMetadata (k3, missing)",
@@ -191,7 +201,8 @@
           },
           "missing": null
         }
-      }
+      },
+      "id": "s11-bulk-getwithmetadata-k3-missing"
     },
     {
       "name": "delete k1",
@@ -207,7 +218,8 @@
         "json": {
           "ok": true
         }
-      }
+      },
+      "id": "s12-delete-k1"
     },
     {
       "name": "get deleted \u2192 null",
@@ -219,7 +231,8 @@
         "json": {
           "value": null
         }
-      }
+      },
+      "id": "s13-get-deleted-null"
     },
     {
       "name": "delete missing still ok",
@@ -235,7 +248,8 @@
         "json": {
           "ok": true
         }
-      }
+      },
+      "id": "s14-delete-missing-still-ok"
     },
     {
       "name": "put expirationTtl<60 rejected",
@@ -262,7 +276,8 @@
         "bodyContains": [
           "KV_INVALID_OPTIONS"
         ]
-      }
+      },
+      "id": "s15-put-expirationttl-60-rejected"
     },
     {
       "name": "list limit>1000 rejected",
@@ -287,7 +302,8 @@
         "bodyContains": [
           "KV_INVALID_OPTIONS"
         ]
-      }
+      },
+      "id": "s16-list-limit-1000-rejected"
     },
     {
       "name": "key >512B rejected",
@@ -311,7 +327,8 @@
         "bodyContains": [
           "KV_KEY_TOO_LARGE"
         ]
-      }
+      },
+      "id": "s17-key-512b-rejected"
     }
   ]
 }

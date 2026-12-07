@@ -144,7 +144,7 @@ const MAX_VALUE_LEN: usize = 64 * 1024;
 const MAX_FINGERPRINT_LEN: usize = 128;
 
 impl RenderInputsPayload {
-    fn validate(&self) -> Result<(), String> {
+    pub fn validate(&self) -> Result<(), String> {
         if self.fingerprint.is_empty() || self.fingerprint.len() > MAX_FINGERPRINT_LEN {
             return Err("fingerprint invalid".into());
         }
@@ -176,6 +176,9 @@ impl RenderInputsPayload {
                         // credential file stays small.
                         if pin.is_empty() || pin.len() > MAX_VALUE_LEN {
                             return Err("tcp sslrootcert outside bounds".into());
+                        }
+                        if !pin.contains("-----BEGIN CERTIFICATE-----") {
+                            return Err("tcp sslrootcert is not PEM certificate content".into());
                         }
                     }
                 }
@@ -796,6 +799,32 @@ mod tests {
             let doc = TPL.replace("MODE", bad);
             let payload: RenderInputsPayload = serde_json::from_str(&doc).unwrap();
             assert!(payload.validate().is_err(), "{bad:?} must fail closed");
+        }
+
+        // A file path or other non-PEM value is meaningless in this
+        // credential payload and must fail before it reaches the provider.
+        for bad_pin in ["/etc/ssl/ca.crt", "not-a-pem", ""] {
+            let doc = serde_json::json!({
+                "fingerprint": "fp",
+                "tenants": {"t": {"pg": {"r": {
+                    "token": "",
+                    "endpoint": "",
+                    "tcp": {
+                        "host": "h",
+                        "port": 5432,
+                        "user": "u",
+                        "password": "p",
+                        "database": "d",
+                        "sslmode": "verify-ca",
+                        "sslrootcert": bad_pin
+                    }
+                }}}}
+            });
+            let payload: RenderInputsPayload = serde_json::from_value(doc).unwrap();
+            assert!(
+                payload.validate().is_err(),
+                "sslrootcert {bad_pin:?} must fail closed"
+            );
         }
     }
 

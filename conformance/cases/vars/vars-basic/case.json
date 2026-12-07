@@ -20,7 +20,8 @@
         "json": {
           "value": "vars-conformance-ok"
         }
-      }
+      },
+      "id": "s01-configured-variable-is-available"
     }
   ]
 }

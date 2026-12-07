@@ -173,6 +173,8 @@ pub async fn wait_ready(
     let expected: BTreeSet<String> = spec.worker_endpoints.keys().cloned().collect();
     let expected_q: BTreeSet<String> = spec.qconsumer_endpoints.keys().cloned().collect();
     let expected_w: BTreeSet<String> = spec.wfops_endpoints.keys().cloned().collect();
+    let expected_i: BTreeSet<String> = spec.images_endpoints.keys().cloned().collect();
+    let mut seen_i: BTreeMap<String, WorkerEndpoint> = BTreeMap::new();
     let expected_c: BTreeSet<String> = spec.cron_endpoints.keys().cloned().collect();
     let mut seen: BTreeMap<String, WorkerEndpoint> = BTreeMap::new();
     let mut seen_q: BTreeMap<String, WorkerEndpoint> = BTreeMap::new();
@@ -194,6 +196,7 @@ pub async fn wait_ready(
             && seen_q.len() == expected_q.len()
             && seen_w.len() == expected_w.len()
             && seen_c.len() == expected_c.len()
+            && seen_i.len() == expected_i.len()
         {
             // All events seen — verify connectability per endpoint.
             let remain = end.saturating_duration_since(Instant::now());
@@ -204,6 +207,8 @@ pub async fn wait_ready(
             let wfops = probe_all(&seen_w, remain.min(probe_timeout)).await?;
             let remain = end.saturating_duration_since(Instant::now());
             let cron = probe_all(&seen_c, remain.min(probe_timeout)).await?;
+            let remain = end.saturating_duration_since(Instant::now());
+            probe_all(&seen_i, remain.min(probe_timeout)).await?;
             return Ok(ReadyEndpoints {
                 ingress,
                 qconsumer,
@@ -233,6 +238,15 @@ pub async fn wait_ready(
                     // T37b: `sock-qconsumer-` MUST be classified before
                     // `sock-` — the former contains the latter's payload
                     // as a suffix (`qconsumer-<id>` is not a worker).
+                    if let Some(worker_id) = event.socket.strip_prefix("sock-images-") {
+                        if !expected_i.contains(worker_id) {
+                            return Err(ReadyError::UnexpectedSocket);
+                        }
+                        let resolved =
+                            resolve_endpoint(worker_id, &spec.images_endpoints[worker_id], &event)?;
+                        seen_i.insert(worker_id.to_string(), resolved);
+                        continue;
+                    }
                     if let Some(worker_id) = socket_qconsumer_name(&event.socket) {
                         if !expected_q.contains(worker_id) {
                             return Err(ReadyError::UnexpectedSocket);

@@ -58,6 +58,20 @@ test("json parse failure is a diff", () => {
   assert.equal(matchExpect({ json: { ok: true } }, a).length, 1);
 });
 
+
+test("default probe assertions reject a top-level error field", () => {
+  const failed = { status: 200, headers: {}, bodyText: '{"error":"boom","name":"x"}' };
+  assert.equal(matchExpect({}, failed).length, 1);
+  assert.match(matchExpect({}, failed)[0], /unexpected top-level error/);
+  assert.deepEqual(matchExpect({ allowErrorField: true }, failed), []);
+});
+
+test("default probe status accepts any 2xx and rejects non-2xx", () => {
+  const created = { status: 201, headers: {}, bodyText: "ok" };
+  assert.deepEqual(matchExpect({}, created), []);
+  assert.equal(matchExpect({}, { ...created, status: 500 }).length, 1);
+});
+
 test("subsetDiffs reports paths", () => {
   const d = subsetDiffs({ a: { b: 1 }, c: 2 }, { a: { b: 9 }, c: 2 });
   assert.equal(d.length, 1);

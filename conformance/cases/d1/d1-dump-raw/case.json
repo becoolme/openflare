@@ -27,7 +27,8 @@
         "json": {
           "count": 1
         }
-      }
+      },
+      "id": "s01-reset-no-user-tables"
     },
     {
       "name": "dump() of an empty database is just the leading pragma",
@@ -40,7 +41,8 @@
           "isArrayBuffer": true,
           "text": "PRAGMA defer_foreign_keys=TRUE;"
         }
-      }
+      },
+      "id": "s02-dump-of-an-empty-database-is-just-the-le"
     },
     {
       "name": "setup: quoted, newline/CR, blob, NULL and infinite values",
@@ -53,7 +55,8 @@
         "json": {
           "count": 5
         }
-      }
+      },
+      "id": "s03-setup-quoted-newline-cr-blob-null-and-in"
     },
     {
       "name": "raw() default and columnNames:false agree; columnNames:true prepends names; duplicate columns and empty results",
@@ -96,7 +99,8 @@
             ]
           ]
         }
-      }
+      },
+      "id": "s04-raw-default-and-columnnames-false-agree-"
     },
     {
       "name": "dump() is restorable SQL with exact escaping",
@@ -118,7 +122,8 @@
           "roundTrip": true,
           "restoredRows": 3
         }
-      }
+      },
+      "id": "s05-dump-is-restorable-sql-with-exact-escapi"
     },
     {
       "name": "a result above 50 MB fails with the documented D1 error",
@@ -131,7 +136,8 @@
           "threw": true,
           "message": "D1_ERROR: D1 query result exceeded the maximum response size limit of 50 MB"
         }
-      }
+      },
+      "id": "s06-a-result-above-50-mb-fails-with-the-docu"
     }
   ]
 }

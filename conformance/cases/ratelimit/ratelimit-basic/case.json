@@ -20,7 +20,8 @@
         "json": {
           "ready": true
         }
-      }
+      },
+      "id": "s01-readiness-endpoint-does-not-consume-a-ra"
     },
     {
       "name": "limit returns a boolean success field",
@@ -32,7 +33,8 @@
         "json": {
           "success": true
         }
-      }
+      },
+      "id": "s02-limit-returns-a-boolean-success-field"
     }
   ]
 }

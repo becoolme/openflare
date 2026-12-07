@@ -95,7 +95,7 @@ fn facade_root() -> PathBuf {
 }
 
 /// Workflow that parks in a long `step.sleep` — the instance stays
-/// `running` long enough for pause/resume/terminate to land
+/// `waiting` long enough for pause/resume/terminate to land
 /// deterministically (no race with natural completion).
 const USER_MODULE: &str = r#"
 import { WorkflowEntrypoint } from "cloudflare:workers";
@@ -437,11 +437,14 @@ fn real_workerd_wfops_lifecycle() {
     assert_eq!(v["instanceId"].as_str(), Some("inst-w3-1"), "{v}");
     // W3-r4: create is durable-confirmed — the facade reports the
     // engine's COMMITTED status, never the pre-commit "queued" reply.
-    // A fresh instance's first committed status is "running"
-    // (setStatus(Running) lands before the workflow's first step).
-    assert_eq!(v["status"].as_str(), Some("running"), "{v}");
+    // Confirmation can observe initial Running or the committed durable
+    // sleep's Waiting state. Queued is never a durable confirmation.
+    assert!(
+        matches!(v["status"].as_str(), Some("running" | "waiting")),
+        "{v}"
+    );
 
-    wait_status(wf_port, &token, "inst-w3-1", "running", 30, &proc.log_path);
+    wait_status(wf_port, &token, "inst-w3-1", "waiting", 30, &proc.log_path);
 
     let (code, v) = wfop(
         wf_port,
@@ -457,7 +460,7 @@ fn real_workerd_wfops_lifecycle() {
         &json!({"op":"action","workflow":"order-flow","instanceId":"inst-w3-1","action":"resume"}),
     );
     assert_eq!(code, 200, "resume: {v}");
-    wait_status(wf_port, &token, "inst-w3-1", "running", 20, &proc.log_path);
+    wait_status(wf_port, &token, "inst-w3-1", "waiting", 20, &proc.log_path);
 
     let (code, v) = wfop(
         wf_port,

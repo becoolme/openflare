@@ -21,7 +21,8 @@
         "json": {
           "ok": true
         }
-      }
+      },
+      "id": "s01-reset-leftover-state"
     },
     {
       "name": "init via blockConcurrencyWhile",
@@ -33,7 +34,8 @@
         "json": {
           "initialized": true
         }
-      }
+      },
+      "id": "s02-init-via-blockconcurrencywhile"
     },
     {
       "name": "kv counter inc 1",
@@ -45,7 +47,8 @@
         "json": {
           "n": 1
         }
-      }
+      },
+      "id": "s03-kv-counter-inc-1"
     },
     {
       "name": "kv counter inc 2 (persists)",
@@ -57,7 +60,8 @@
         "json": {
           "n": 2
         }
-      }
+      },
+      "id": "s04-kv-counter-inc-2-persists"
     },
     {
       "name": "bulk kv ops + list prefix",
@@ -75,7 +79,8 @@
             "b"
           ]
         }
-      }
+      },
+      "id": "s05-bulk-kv-ops-list-prefix"
     },
     {
       "name": "sql exec + cursor + one()",
@@ -91,7 +96,8 @@
           "count": 1,
           "rowsReadIsNum": true
         }
-      }
+      },
+      "id": "s06-sql-exec-cursor-one"
     },
     {
       "name": "transaction rolls back on throw",
@@ -104,7 +110,8 @@
           "threw": true,
           "rolledBack": true
         }
-      }
+      },
+      "id": "s07-transaction-rolls-back-on-throw"
     }
   ]
 }

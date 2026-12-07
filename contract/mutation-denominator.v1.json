@@ -1,0 +1,30 @@
+{
+  "schemaVersion": 1,
+  "tool": "cargo-mutants",
+  "nightlySharding": { "shards": 8, "mode": "slice" },
+  "contractCoveredModules": [
+    {
+      "id": "wire-compute-desired",
+      "file": "snapshot-protocol/src/compute_desired.rs",
+      "package": "snapshot-protocol",
+      "contractBasis": "cross-repo signed compute.desired schema, queue delay/capability/wire validation"
+    },
+    {
+      "id": "tenant-render",
+      "file": "of-config/src/capnp.rs",
+      "package": "of-config",
+      "contractBasis": "tenant workerd render, sentinel reachability and tenant-scope isolation"
+    }
+  ],
+  "survivorClassifications": [
+    "caught",
+    "survived-contract-gap",
+    "survived-approved-equivalent",
+    "timeout",
+    "unviable"
+  ],
+  "survivorBaseline": {
+    "path": "contract/mutation-controls.v1.json#survivors",
+    "policy": "shrink-only; new survived-contract-gap entries are failures unless explicitly owner-approved as equivalent"
+  }
+}

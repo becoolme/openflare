@@ -408,10 +408,14 @@ impl Assembler {
     /// inputs (T17/F1). The inputs are loaded here — a provider
     /// failure makes the fingerprint uncomputable and converge fails
     /// closed (`render-inputs-unavailable`), never a stale digest.
-    fn fingerprint(&self) -> Result<String, AssembleError> {
-        let inputs = self.inputs.load().inspect_err(|_| {
+    fn fingerprint(&self, tenant_id: Option<&str>) -> Result<String, AssembleError> {
+        let mut inputs = self.inputs.load().inspect_err(|_| {
             crate::metrics::registry().inc("of_host_render_inputs_unavailable", &[], 1.0);
         })?;
+        if let Some(tenant_id) = tenant_id {
+            inputs.vars.retain(|id, _| id == tenant_id);
+            inputs.secrets.retain(|id, _| id == tenant_id);
+        }
         Ok(match &self.mode {
             #[cfg(feature = "dev-stub")]
             EmitMode::StubJson => {
@@ -516,7 +520,11 @@ impl TenantAssembler for Assembler {
     }
 
     fn params_fingerprint(&self) -> Result<String, AssembleError> {
-        self.fingerprint()
+        self.fingerprint(None)
+    }
+
+    fn tenant_params_fingerprint(&self, tenant_id: &str) -> Result<String, AssembleError> {
+        self.fingerprint(Some(tenant_id))
     }
 
     fn sweep_assets(
@@ -604,7 +612,7 @@ impl Assembler {
         };
         // Spec digest: semantic fingerprint of the tenant fragment +
         // params + FRESH inputs, generation-path independent.
-        spec.config_digest = spec_fingerprint(tenant, &self.fingerprint()?);
+        spec.config_digest = spec_fingerprint(tenant, &self.fingerprint(Some(&tenant.tenant_id))?);
         Ok(spec)
     }
 
@@ -827,6 +835,7 @@ impl Assembler {
             external_addrs: Vec::new(),
             env: spec_env,
             base_env: self.base_env.clone(),
+            images_endpoints: Default::default(),
             worker_endpoints: endpoints,
             qconsumer_endpoints,
             wfops_endpoints: BTreeMap::new(),
@@ -1191,6 +1200,7 @@ impl Assembler {
         let mut endpoints = BTreeMap::new();
         let mut qconsumer_endpoints = BTreeMap::new();
         let mut wfops_endpoints = BTreeMap::new();
+        let mut images_endpoints = BTreeMap::new();
         let mut cron_endpoints = BTreeMap::new();
         for worker in &tenant.workers {
             if rendered.skipped_workers.contains(&worker.worker_id) {
@@ -1200,6 +1210,20 @@ impl Assembler {
                 worker.worker_id.clone(),
                 WorkerEndpoint::Unix(of_securefs::socket_path(&socket_dir, &worker.worker_id)),
             );
+            if worker.bindings.iter().any(|b| {
+                matches!(
+                    b,
+                    snapshot_protocol::compute_desired::BindingDesired::Images(_)
+                )
+            }) {
+                images_endpoints.insert(
+                    worker.worker_id.clone(),
+                    WorkerEndpoint::Unix(of_securefs::socket_path(
+                        &socket_dir,
+                        &format!("{}-images", worker.worker_id),
+                    )),
+                );
+            }
             // T37b: `sock-qconsumer-<id>` — capnp binds
             // `<id>-qconsumer.sock`; `-` survives segment_encode.
             if !worker.queue_consumers.is_empty() {
@@ -1249,6 +1273,7 @@ impl Assembler {
             external_addrs: rendered.external_addrs,
             env: rendered.env,
             base_env: self.base_env.clone(),
+            images_endpoints,
             worker_endpoints: endpoints,
             qconsumer_endpoints,
             wfops_endpoints,

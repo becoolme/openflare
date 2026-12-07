@@ -16,6 +16,11 @@ name: Conformance diff vs Cloudflare
 
 on:
   workflow_dispatch:
+  schedule:
+    # Weekly credential-dependent differential. The fail-fast step below makes
+    # missing CF_API_TOKEN/CF_ACCOUNT_ID an explicit red scheduled job rather
+    # than silently pretending external evidence exists.
+    - cron: "17 5 * * 1"
 
 permissions:
   contents: read

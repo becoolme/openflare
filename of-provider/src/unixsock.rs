@@ -197,17 +197,18 @@ mod tests {
     /// The whole point of the bounded encoding: a tenant id far beyond
     /// the old unbounded percent-encoding budget now binds fine because
     /// its socket file name is a fixed-width hash.
-    #[test]
-    fn bind_listener_accepts_overlong_tenant_id() {
+    #[tokio::test]
+    async fn bind_listener_accepts_overlong_tenant_id() {
         if !unix_enabled() {
             return;
         }
-        let dir = std::env::temp_dir().join(format!("of-usock-{}", std::process::id()));
+        // Keep the parent short so this exercises tenant-name hashing.
+        // The directory-length limit has its own rejection test above.
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
         let tenant = "t".repeat(200);
-        let listener = super::bind_listener(&dir, &tenant)
+        let listener = super::bind_listener(&dir.path().join("sockets"), &tenant)
             .unwrap_or_else(|e| panic!("200-char tenant must bind under hashed names: {e}"));
         drop(listener);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// unix `bind()` is denied in the dev sandbox — same gate as the

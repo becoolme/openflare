@@ -60,6 +60,11 @@ pub struct ProdConfig {
     /// then `Unavailable` and every delivery fails loudly.
     #[serde(default)]
     pub pods: Vec<crate::file_channel::FilePodSpec>,
+    /// Extra trusted counter endpoints (e.g. provider subrequests), separate
+    /// from routable host pods. Every base must be loopback HTTP; ids and
+    /// bases must be unique across both sets to prevent double billing.
+    #[serde(default)]
+    pub meter_sources: Vec<crate::meter::MeterSourceConfig>,
     /// T21/F1: declared replica count for THIS controller deployment.
     /// Cron leadership needs a distributed lease; the in-memory lease
     /// only covers a single replica, so `replicas > 1` WITHOUT a

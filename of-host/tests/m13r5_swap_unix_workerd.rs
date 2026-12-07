@@ -333,6 +333,7 @@ fn unix_spec(
         external_addrs: vec![],
         env: BTreeMap::new(),
         base_env: BTreeMap::new(),
+        images_endpoints: Default::default(),
         worker_endpoints: BTreeMap::from([
             (
                 DO_WORKER.to_string(),

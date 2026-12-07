@@ -2,7 +2,7 @@
   "schemaVersion": 1,
   "id": "browser-basic",
   "binding": "browser",
-  "title": "Browser binding — puppeteer launch/connect over /v1/*, session registry incl. edge cases (404/409/410/429), concurrent sessions, screenshot golden, engine fail-closed",
+  "title": "Browser binding \u2014 puppeteer launch/connect over /v1/*, session registry incl. edge cases (404/409/410/429), concurrent sessions, screenshot golden, engine fail-closed",
   "requiresWorkerd": true,
   "evidence": [
     "https://developers.cloudflare.com/browser-rendering/reference/wrangler/#browser-bindings",
@@ -26,7 +26,8 @@
       "retry": {
         "timeoutMs": 60000,
         "intervalMs": 1000
-      }
+      },
+      "id": "s01-engine-select-rejects-arbitrary-unknown-"
     },
     {
       "name": "acquire reserves a 128-bit hex session id",
@@ -41,7 +42,8 @@
           "sessionIdLen": 32,
           "sessionIdHex": true
         }
-      }
+      },
+      "id": "s02-acquire-reserves-a-128-bit-hex-session-i"
     },
     {
       "name": "engine select rejects unknown engine",
@@ -53,7 +55,8 @@
         "json": {
           "status": 400
         }
-      }
+      },
+      "id": "s03-engine-select-rejects-unknown-engine"
     },
     {
       "name": "acquire rejects a non-integer keep_alive",
@@ -69,7 +72,8 @@
       "retry": {
         "timeoutMs": 60000,
         "intervalMs": 1000
-      }
+      },
+      "id": "s04-acquire-rejects-a-non-integer-keep-alive"
     },
     {
       "name": "ws connect rejects an unknown engine",
@@ -85,7 +89,8 @@
       "retry": {
         "timeoutMs": 60000,
         "intervalMs": 1000
-      }
+      },
+      "id": "s05-ws-connect-rejects-an-unknown-engine"
     },
     {
       "name": "limits surface reports the configured caps",
@@ -97,7 +102,8 @@
         "json": {
           "maxConcurrentSessions": 4
         }
-      }
+      },
+      "id": "s06-limits-surface-reports-the-configured-ca"
     },
     {
       "name": "launch + setContent + screenshot golden",
@@ -109,7 +115,8 @@
         "json": {
           "sha256": "2b1367f70a0285ab6cda38a23d23676a75fe63db04202226ff8285b457d4ec9d"
         }
-      }
+      },
+      "id": "s07-launch-setcontent-screenshot-golden"
     },
     {
       "name": "acquire + attach renders the same golden",
@@ -121,7 +128,8 @@
         "json": {
           "sha256": "2b1367f70a0285ab6cda38a23d23676a75fe63db04202226ff8285b457d4ec9d"
         }
-      }
+      },
+      "id": "s08-acquire-attach-renders-the-same-golden"
     },
     {
       "name": "attach to an unknown sessionId is 404",
@@ -137,7 +145,8 @@
       "retry": {
         "timeoutMs": 60000,
         "intervalMs": 1000
-      }
+      },
+      "id": "s09-attach-to-an-unknown-sessionid-is-404"
     },
     {
       "name": "attach without a websocket upgrade is 400",
@@ -153,7 +162,8 @@
       "retry": {
         "timeoutMs": 60000,
         "intervalMs": 1000
-      }
+      },
+      "id": "s10-attach-without-a-websocket-upgrade-is-40"
     },
     {
       "name": "attach to an expired pending session is 410",
@@ -169,7 +179,8 @@
       "retry": {
         "timeoutMs": 60000,
         "intervalMs": 1000
-      }
+      },
+      "id": "s11-attach-to-an-expired-pending-session-is-"
     },
     {
       "name": "browser.close() lands a closed/client_closed record in history",
@@ -187,7 +198,8 @@
       "retry": {
         "timeoutMs": 60000,
         "intervalMs": 1000
-      }
+      },
+      "id": "s12-browser-close-lands-a-closed-client-clos"
     },
     {
       "name": "engine discovery passthrough",
@@ -199,7 +211,8 @@
         "json": {
           "Browser": "Kitesurf/0.0.1"
         }
-      }
+      },
+      "id": "s13-engine-discovery-passthrough"
     },
     {
       "name": "re-attaching a closed session is 410",
@@ -215,7 +228,8 @@
       "retry": {
         "timeoutMs": 60000,
         "intervalMs": 1000
-      }
+      },
+      "id": "s14-re-attaching-a-closed-session-is-410"
     },
     {
       "name": "attaching an already-attached session is 409",
@@ -231,7 +245,8 @@
       "retry": {
         "timeoutMs": 60000,
         "intervalMs": 1000
-      }
+      },
+      "id": "s15-attaching-an-already-attached-session-is"
     },
     {
       "name": "two concurrent sessions render the same golden",
@@ -250,7 +265,8 @@
       "retry": {
         "timeoutMs": 60000,
         "intervalMs": 1000
-      }
+      },
+      "id": "s16-two-concurrent-sessions-render-the-same-"
     },
     {
       "name": "acquire past the concurrency cap is 429",
@@ -267,7 +283,8 @@
       "retry": {
         "timeoutMs": 60000,
         "intervalMs": 1000
-      }
+      },
+      "id": "s17-acquire-past-the-concurrency-cap-is-429"
     }
   ]
 }

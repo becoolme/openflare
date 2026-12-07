@@ -41,7 +41,7 @@ enum SegPattern {
 /// One compiled migration glob: the union of its brace-expansion
 /// alternatives, each pre-split into path segments.
 #[derive(Debug, Clone)]
-pub(crate) struct Minimatch {
+pub struct Minimatch {
     alternatives: Vec<Vec<SegPattern>>,
 }
 
@@ -54,7 +54,7 @@ const MAX_BRACE_ALTERNATIVES: usize = 4096;
 impl Minimatch {
     /// Compile a normalized (forward-slash, no `./` or duplicate-slash)
     /// glob. The error string is a user-facing reason for config validation.
-    pub(crate) fn compile(pattern: &str) -> Result<Minimatch, String> {
+    pub fn compile(pattern: &str) -> Result<Minimatch, String> {
         let alternatives_text = expand_braces(pattern)?;
         let mut alternatives = Vec::with_capacity(alternatives_text.len());
         for alt in &alternatives_text {
@@ -77,7 +77,7 @@ impl Minimatch {
     /// Whole-string anchored match of a normalized forward-slash relative
     /// path. Discovery only feeds real file paths: non-empty, no duplicate
     /// or trailing slashes.
-    pub(crate) fn is_match(&self, path: &str) -> bool {
+    pub fn is_match(&self, path: &str) -> bool {
         let string_segments: Vec<&str> = path.split('/').collect();
         self.alternatives
             .iter()
@@ -88,7 +88,7 @@ impl Minimatch {
     /// alternative has a globstar (unbounded). Used only to prune the
     /// discovery walk — it is the maximum over every alternative, so
     /// correctness never depends on it.
-    pub(crate) fn max_depth(&self) -> Option<usize> {
+    pub fn max_depth(&self) -> Option<usize> {
         let mut deepest = 0usize;
         for alt in &self.alternatives {
             if alt.iter().any(|seg| *seg == SegPattern::Globstar) {

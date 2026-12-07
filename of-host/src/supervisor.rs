@@ -2549,6 +2549,52 @@ impl Actor {
                             }
                             Err(e) => {
                                 crate::metrics::registry().inc(
+                                    "of_host_do_cleanup_skipped_total",
+                                    &[("tenant", &self.tenant_id)],
+                                    1.0,
+                                );
+                                continue;
+                            }
+                            Err(e) => {
+                                // Fail closed: an unreadable record must
+                                // never let us delete possibly-live data.
+                                tracing::warn!(
+                                    tenant = %self.tenant_id,
+                                    class = %key,
+                                    %e,
+                                    "placement record unreadable; skipping cleanup"
+                                );
+                                crate::metrics::registry().inc(
+                                    "of_host_do_cleanup_skipped_total",
+                                    &[("tenant", &self.tenant_id)],
+                                    1.0,
+                                );
+                                continue;
+                            }
+                            _ => {}
+                        }
+                        match crate::do_snapshot::cleanup_class_objects(&snap.store, key, 10_000) {
+                            Ok(o) => {
+                                crate::metrics::registry().inc(
+                                    "of_host_do_snap_objects_deleted_total",
+                                    &[("tenant", &self.tenant_id)],
+                                    o.deleted as f64,
+                                );
+                                if !o.complete {
+                                    crate::metrics::registry().inc(
+                                        "of_host_do_cleanup_failures_total",
+                                        &[("tenant", &self.tenant_id)],
+                                        1.0,
+                                    );
+                                    tracing::warn!(
+                                        tenant = %self.tenant_id,
+                                        class = %key,
+                                        "do object cleanup partial — no purge ledger configured; retried on next undeploy"
+                                    );
+                                }
+                            }
+                            Err(e) => {
+                                crate::metrics::registry().inc(
                                     "of_host_do_cleanup_failures_total",
                                     &[("tenant", &self.tenant_id)],
                                     1.0,
@@ -8686,6 +8732,15 @@ pub trait TenantAssembler: Send + Sync {
     /// treats that as `render-inputs-unavailable` for every tenant.
     fn params_fingerprint(&self) -> Result<String, crate::assemble::AssembleError>;
 
+    /// Render parameters affecting this tenant's generation.
+    /// Assemblers without tenant-specific inputs may share one fingerprint.
+    fn tenant_params_fingerprint(
+        &self,
+        _tenant_id: &str,
+    ) -> Result<String, crate::assemble::AssembleError> {
+        self.params_fingerprint()
+    }
+
     /// RV-R53.5: bounded asset-store mark-and-sweep. `keep` maps
     /// tenant → manifest digests still referenced by desired state.
     /// Default no-op (None) for assemblers without an asset store.
@@ -8784,12 +8839,12 @@ impl SupervisorHost {
                 .map(|t| t.tenant_id.clone())
                 .collect::<Vec<_>>(),
         );
-        let inputs_ok = assembler.params_fingerprint();
-        let params_fp = match &inputs_ok {
-            Ok(fp) => fp.clone(),
-            Err(_) => "render-inputs-unavailable".to_string(),
-        };
         for tenant in &desired.tenants {
+            let inputs_ok = assembler.tenant_params_fingerprint(&tenant.tenant_id);
+            let params_fp = match &inputs_ok {
+                Ok(fp) => fp.clone(),
+                Err(_) => "render-inputs-unavailable".to_string(),
+            };
             seen.insert(tenant.tenant_id.clone());
             // T15/R2: the expected fingerprint derives from the adopted
             // desired itself — computable WITHOUT a successful
@@ -9676,6 +9731,7 @@ mod tests {
             external_addrs: vec![],
             env: Default::default(),
             base_env: Default::default(),
+            images_endpoints: Default::default(),
             worker_endpoints: Default::default(),
             qconsumer_endpoints: Default::default(),
             wfops_endpoints: Default::default(),

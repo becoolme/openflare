@@ -1,0 +1,128 @@
+{
+  "schemaVersion": 1,
+  "description": "Meter sources stay distinct from routable pods; reject ambiguous billing and untrusted endpoints.",
+  "cases": [
+    {
+      "id": "host-only",
+      "pods": [
+        {
+          "id": "host",
+          "dir": "/unused",
+          "readyz": "http://127.0.0.1:9091"
+        }
+      ],
+      "sources": [],
+      "expected": [
+        "host"
+      ]
+    },
+    {
+      "id": "host-and-provider",
+      "pods": [
+        {
+          "id": "host",
+          "dir": "/unused",
+          "readyz": "http://127.0.0.1:9091"
+        }
+      ],
+      "sources": [
+        {
+          "id": "provider",
+          "base": "http://127.0.0.1:9493"
+        }
+      ],
+      "expected": [
+        "host",
+        "provider"
+      ]
+    },
+    {
+      "id": "duplicate-id",
+      "sources": [
+        {
+          "id": "a",
+          "base": "http://127.0.0.1:9091"
+        },
+        {
+          "id": "a",
+          "base": "http://127.0.0.1:9493"
+        }
+      ],
+      "error": "duplicate or empty"
+    },
+    {
+      "id": "duplicate-normalized-base",
+      "sources": [
+        {
+          "id": "a",
+          "base": "http://127.0.0.1:9091"
+        },
+        {
+          "id": "b",
+          "base": "http://127.0.0.1:9091/"
+        }
+      ],
+      "error": "duplicate meter source base"
+    },
+    {
+      "id": "non-loopback",
+      "sources": [
+        {
+          "id": "p",
+          "base": "http://provider:9493"
+        }
+      ],
+      "error": "not loopback"
+    },
+    {
+      "id": "https",
+      "sources": [
+        {
+          "id": "p",
+          "base": "https://127.0.0.1:9493"
+        }
+      ],
+      "error": "must be http"
+    },
+    {
+      "id": "credentials",
+      "sources": [
+        {
+          "id": "p",
+          "base": "http://u:p@127.0.0.1:9493"
+        }
+      ],
+      "error": "without credentials"
+    },
+    {
+      "id": "path",
+      "sources": [
+        {
+          "id": "p",
+          "base": "http://127.0.0.1:9493/extra"
+        }
+      ],
+      "error": "without credentials"
+    },
+    {
+      "id": "unknown-config",
+      "sources": [
+        {
+          "id": "p",
+          "base": "http://127.0.0.1:9493",
+          "token": "forbidden"
+        }
+      ],
+      "parseError": true
+    }
+  ],
+  "id": "runtime.meter.sources",
+  "version": 1,
+  "owner": "cell-controller",
+  "basis": {
+    "kind": "pinned-protocol",
+    "ref": "cell-controller/src/meter.rs#HttpMeterSource::for_cell"
+  },
+  "adapter": "meter-source-config",
+  "evidenceTest": "cell-controller/tests/wire_fixtures.rs#definition_driven_meter_sources"
+}

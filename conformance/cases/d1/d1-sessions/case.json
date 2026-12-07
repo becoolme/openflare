@@ -25,7 +25,8 @@
         "json": {
           "ok": true
         }
-      }
+      },
+      "id": "s01-reset-table-session-fixture"
     },
     {
       "name": "bookmark lifecycle: null before a query, resume, monotonic advance, constraints, session batch()",
@@ -59,7 +60,8 @@
             "stringAfter": true
           }
         }
-      }
+      },
+      "id": "s02-bookmark-lifecycle-null-before-a-query-r"
     }
   ]
 }

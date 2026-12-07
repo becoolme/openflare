@@ -28,7 +28,8 @@
       "retry": {
         "timeoutMs": 150000,
         "intervalMs": 5000
-      }
+      },
+      "id": "s01-scheduled-fires-within-one-tick"
     }
   ]
 }

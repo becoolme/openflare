@@ -20,7 +20,8 @@
         "json": {
           "ok": true
         }
-      }
+      },
+      "id": "s01-reset-leftover-state"
     },
     {
       "name": "seed pa/a1",
@@ -37,7 +38,8 @@
         "json": {
           "ok": true
         }
-      }
+      },
+      "id": "s02-seed-pa-a1"
     },
     {
       "name": "seed pa/a2",
@@ -54,7 +56,8 @@
         "json": {
           "ok": true
         }
-      }
+      },
+      "id": "s03-seed-pa-a2"
     },
     {
       "name": "seed pb/b1",
@@ -71,7 +74,8 @@
         "json": {
           "ok": true
         }
-      }
+      },
+      "id": "s04-seed-pb-b1"
     },
     {
       "name": "list prefix=pa/",
@@ -88,7 +92,8 @@
           "list_complete": true,
           "cursorPresent": false
         }
-      }
+      },
+      "id": "s05-list-prefix-pa"
     },
     {
       "name": "paginate all (limit=1)",
@@ -105,7 +110,8 @@
           ],
           "pages": 3
         }
-      }
+      },
+      "id": "s06-paginate-all-limit-1"
     },
     {
       "name": "truncated page carries cursor",
@@ -121,7 +127,8 @@
           "list_complete": false,
           "cursorNonEmpty": true
         }
-      }
+      },
+      "id": "s07-truncated-page-carries-cursor"
     },
     {
       "name": "seed metadata + expiring keys",
@@ -143,7 +150,8 @@
         "json": {
           "ok": true
         }
-      }
+      },
+      "id": "s08-seed-metadata-expiring-keys"
     },
     {
       "name": "seed expiring key",
@@ -163,7 +171,8 @@
         "json": {
           "ok": true
         }
-      }
+      },
+      "id": "s09-seed-expiring-key"
     },
     {
       "name": "list surfaces metadata + expiration",
@@ -204,7 +213,8 @@
           ],
           "list_complete": true
         }
-      }
+      },
+      "id": "s10-list-surfaces-metadata-expiration"
     },
     {
       "name": "prefix miss \u2192 empty complete page",
@@ -217,7 +227,8 @@
           "names": [],
           "list_complete": true
         }
-      }
+      },
+      "id": "s11-prefix-miss-empty-complete-page"
     }
   ]
 }

@@ -102,3 +102,5 @@ pub use endpoint::WorkerEndpoint;
 pub use launch::{LaunchedWorkerd, ProcessWorkerdLauncher, WorkerdLauncher};
 pub use spec::{ResourceLimits, TenantLaunchSpec};
 pub use state::TenantState;
+
+pub mod instance_stats;

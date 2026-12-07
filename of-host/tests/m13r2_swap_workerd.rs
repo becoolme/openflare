@@ -303,6 +303,7 @@ async fn watch_rename_swap_emits_marker_and_opens_real_storage() {
         external_addrs: vec![],
         env: BTreeMap::new(),
         base_env: BTreeMap::new(),
+        images_endpoints: Default::default(),
         worker_endpoints: BTreeMap::from([(
             WORKER_ID.to_string(),
             WorkerEndpoint::Tcp(format!("127.0.0.1:{}", ports[WORKER_ID]).parse().unwrap()),

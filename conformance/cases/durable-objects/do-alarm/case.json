@@ -19,7 +19,8 @@
         "json": {
           "armed": true
         }
-      }
+      },
+      "id": "s01-arm-alarm-in-300ms"
     },
     {
       "name": "getAlarm reports scheduled time",
@@ -32,7 +33,8 @@
           "isNumber": true
         },
         "bodyMatches": "\"scheduled\":1[0-9]{12}"
-      }
+      },
+      "id": "s02-getalarm-reports-scheduled-time"
     },
     {
       "name": "alarm() handler fires",
@@ -48,7 +50,8 @@
       "retry": {
         "timeoutMs": 30000,
         "intervalMs": 1000
-      }
+      },
+      "id": "s03-alarm-handler-fires"
     },
     {
       "name": "re-arm then disarm leaves nothing scheduled",
@@ -60,7 +63,8 @@
         "json": {
           "armed": true
         }
-      }
+      },
+      "id": "s04-re-arm-then-disarm-leaves-nothing-schedu"
     },
     {
       "name": "disarm",
@@ -72,7 +76,8 @@
         "json": {
           "after": null
         }
-      }
+      },
+      "id": "s05-disarm"
     }
   ]
 }

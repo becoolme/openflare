@@ -23,7 +23,8 @@
         "json": {
           "ok": true
         }
-      }
+      },
+      "id": "s01-reset-leftover-do-state"
     },
     {
       "name": "storage write before restart (1)",
@@ -36,7 +37,8 @@
         "json": {
           "value": 1
         }
-      }
+      },
+      "id": "s02-storage-write-before-restart-1"
     },
     {
       "name": "storage write before restart (2)",
@@ -49,7 +51,8 @@
         "json": {
           "value": 2
         }
-      }
+      },
+      "id": "s03-storage-write-before-restart-2"
     },
     {
       "name": "start a self re-arming alarm chain",
@@ -62,7 +65,8 @@
         "json": {
           "chain": true
         }
-      }
+      },
+      "id": "s04-start-a-self-re-arming-alarm-chain"
     },
     {
       "name": "alarm() fires before the restart in this process",
@@ -80,7 +84,8 @@
       "retry": {
         "timeoutMs": 20000,
         "intervalMs": 200
-      }
+      },
+      "id": "s05-alarm-fires-before-the-restart-in-this-p"
     },
     {
       "name": "mark pre-restart observations in storage",
@@ -93,7 +98,8 @@
         "json": {
           "marked": true
         }
-      }
+      },
+      "id": "s06-mark-pre-restart-observations-in-storage"
     },
     {
       "name": "restart the runtime process (of-host supervises workerd)",
@@ -109,7 +115,8 @@
           "timeoutMs": 90000,
           "intervalMs": 500
         }
-      }
+      },
+      "id": "s07-restart-the-runtime-process-vrt-host-sup"
     },
     {
       "name": "new process: pending alarm fired, storage survived",
@@ -128,7 +135,8 @@
       "retry": {
         "timeoutMs": 60000,
         "intervalMs": 500
-      }
+      },
+      "id": "s08-new-process-pending-alarm-fired-storage-"
     },
     {
       "name": "stop the alarm chain",
@@ -141,7 +149,8 @@
         "json": {
           "chain": false
         }
-      }
+      },
+      "id": "s09-stop-the-alarm-chain"
     }
   ]
 }

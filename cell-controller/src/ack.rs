@@ -258,6 +258,10 @@ pub struct AckCapabilities {
     /// cells that claim it. Omitted while false (rolling upgrade).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub streaming_tail_consumers: bool,
+    /// Batched Tail Workers render to `tails` on this generation. Omitted
+    /// while false so older strict control planes retain rolling compatibility.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub tail_consumers: bool,
     /// `{"type":"flagship"}` bindings + `flagshipApps` tenant entries
     /// render to a `wrapped` binding over the
     /// `cloudflare-internal:flagship` module — a cell whose workerd

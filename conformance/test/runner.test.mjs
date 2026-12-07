@@ -123,6 +123,22 @@ test("--stub skips requiresWorkerd cases", async () => {
   }
 });
 
+
+test("runCase report carries stable step ids", async () => {
+  const { srv, url } = await fakeStack((_req, res) => res.end('{"pong":true}'));
+  try {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "conf-test-"));
+    const c = baseCase();
+    c.steps[0].id = "s01-ping";
+    const e = entry(path.join(tmp, "t-case"), "t-case", c);
+    const r = await runCase(e, { url, noDeploy: true, readyTimeoutMs: 1000, timeoutMs: 2000, keepGoing: true, log: () => {} });
+    assert.equal(r.status, "passed");
+    assert.equal(r.steps[0].id, "s01-ping");
+  } finally {
+    srv.close();
+  }
+});
+
 test("--host overrides the manifest hostname", async () => {
   let seenHost;
   const { srv, url } = await fakeStack((req, res) => {

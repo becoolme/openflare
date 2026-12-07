@@ -1446,6 +1446,7 @@ fn t13_config(netpolicy: bool) -> cell_controller::prod::ProdConfig {
         objstore: None,
         health_listen: "0.0.0.0:9090".into(),
         metrics_listen: None,
+        meter_sources: vec![],
         poll_interval_secs: 10,
         cron_holder: "test".into(),
         fence_file: None,

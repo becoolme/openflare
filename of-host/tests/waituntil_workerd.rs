@@ -392,6 +392,7 @@ fn render_spec_with(
             .collect(),
         env: BTreeMap::new(),
         base_env: BTreeMap::new(),
+        images_endpoints: Default::default(),
         worker_endpoints: BTreeMap::from([
             (
                 W1.to_string(),

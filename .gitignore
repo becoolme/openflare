@@ -17,3 +17,9 @@ node_modules/
 # Generated conformance reports (conformance/run.mjs output)
 conformance/results/
 docs/backlog.md
+
+# Generated contract-matrix check reports
+contract/*-report.json
+
+# Per-run contract matrix execution evidence
+contract/reports/

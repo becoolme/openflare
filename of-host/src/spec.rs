@@ -53,6 +53,8 @@ pub struct TenantLaunchSpec {
     pub base_env: BTreeMap<String, String>,
     /// `workerId -> ingress socket` the process must open. Socket names
     /// on the wire are `sock-<workerId>`.
+    /// Images transform sockets, present only for declared Images bindings.
+    pub images_endpoints: BTreeMap<String, WorkerEndpoint>,
     pub worker_endpoints: BTreeMap<String, WorkerEndpoint>,
     /// T37b: `workerId -> queue-consumer dispatch socket` for workers
     /// carrying `queueConsumers` — wire name `sock-qconsumer-<workerId>`,

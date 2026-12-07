@@ -21,7 +21,8 @@
         "json": {
           "ok": true
         }
-      }
+      },
+      "id": "s01-reset-delivery-log"
     },
     {
       "name": "send message that always retries",
@@ -34,7 +35,8 @@
         "json": {
           "ok": true
         }
-      }
+      },
+      "id": "s02-send-message-that-always-retries"
     },
     {
       "name": "deliveries retry then dead-letter (max_retries=2)",
@@ -59,7 +61,8 @@
       "retry": {
         "timeoutMs": 90000,
         "intervalMs": 3000
-      }
+      },
+      "id": "s03-deliveries-retry-then-dead-letter-max-re"
     }
   ]
 }

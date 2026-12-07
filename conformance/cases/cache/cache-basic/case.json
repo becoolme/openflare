@@ -24,7 +24,8 @@
           "del": true,
           "after": true
         }
-      }
+      },
+      "id": "s01-default-cache-lifecycle"
     },
     {
       "name": "named cache isolated from default",
@@ -37,7 +38,8 @@
           "hit": "N",
           "defaultMiss": true
         }
-      }
+      },
+      "id": "s02-named-cache-isolated-from-default"
     },
     {
       "name": "request no-store is honored",
@@ -49,7 +51,8 @@
         "json": {
           "after": true
         }
-      }
+      },
+      "id": "s03-request-no-store-is-honored"
     },
     {
       "name": "cached response keeps headers",
@@ -62,7 +65,8 @@
           "body": "H",
           "xConf": "yes"
         }
-      }
+      },
+      "id": "s04-cached-response-keeps-headers"
     }
   ]
 }

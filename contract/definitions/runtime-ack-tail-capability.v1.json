@@ -1,0 +1,82 @@
+{
+  "schemaVersion": 1,
+  "id": "runtime.ack.tailConsumers",
+  "version": 1,
+  "owner": "cell-controller",
+  "basis": {
+    "kind": "pinned-protocol",
+    "ref": "cell-controller/src/ack.rs#AckCapabilities"
+  },
+  "adapter": "ack-capabilities-serde",
+  "evidenceTest": "cell-controller/tests/wire_fixtures.rs#batched_tail_capability_is_optional_and_has_the_control_plane_wire_name",
+  "cases": [
+    {
+      "id": "true",
+      "input": {
+        "cron": false,
+        "assets": false,
+        "tailConsumers": true
+      },
+      "accept": true,
+      "value": true,
+      "emits": true
+    },
+    {
+      "id": "false",
+      "input": {
+        "cron": false,
+        "assets": false,
+        "tailConsumers": false
+      },
+      "accept": true,
+      "value": false,
+      "emits": false
+    },
+    {
+      "id": "absent",
+      "input": {
+        "cron": false,
+        "assets": false
+      },
+      "accept": true,
+      "value": false,
+      "emits": false
+    },
+    {
+      "id": "null",
+      "input": {
+        "cron": false,
+        "assets": false,
+        "tailConsumers": null
+      },
+      "accept": false
+    },
+    {
+      "id": "string",
+      "input": {
+        "cron": false,
+        "assets": false,
+        "tailConsumers": "true"
+      },
+      "accept": false
+    },
+    {
+      "id": "number",
+      "input": {
+        "cron": false,
+        "assets": false,
+        "tailConsumers": 1
+      },
+      "accept": false
+    },
+    {
+      "id": "array",
+      "input": {
+        "cron": false,
+        "assets": false,
+        "tailConsumers": []
+      },
+      "accept": false
+    }
+  ]
+}

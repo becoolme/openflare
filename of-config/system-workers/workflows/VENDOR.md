@@ -193,3 +193,14 @@ the regression test still passes and drop ours.
    the version fields above.
 4. Re-run `cargo test -p of-config` (sha + capnp emit tests) and the
    `real_workerd_workflow` smoke with `OF_WORKERD_BIN`.
+
+## OF fork: committed activity status
+
+The OF fork writes Waiting (7) while durable sleep, retry delay or event waits
+are pending and no step closure is executing. Parallel executing steps keep
+Running (1); resuming restores Running. The status check/write is transactional
+and does not overwrite paused, pause-pending or terminal states. The in-memory
+wait count is rebuilt by normal replay after engine reload. Initial Running is
+committed before invoking user code. The original reference bundle is unchanged;
+this fork update is pinned by SHA256SUMS and tested by workflow-activity.test.mjs
+and the deployed definition-driven Workflow lifecycle matrix.

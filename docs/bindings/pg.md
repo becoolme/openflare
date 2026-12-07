@@ -39,8 +39,14 @@ the provider's internal binding route:
 - `query` / `execute` for one parameterized statement;
 - `transaction` for a bounded batch;
 - a `fetch` adapter for Neon-compatible callers;
-- `connect()` is explicitly `BINDING_CAPABILITY_UNSUPPORTED` — use
-  [Hyperdrive](hyperdrive.md) for Postgres wire-protocol sessions.
+- `prepare()` rejects with `BINDING_CAPABILITY_UNSUPPORTED`.
+- TCP `connect()` is unavailable — use [Hyperdrive](hyperdrive.md) for
+  Postgres wire-protocol sessions. The isolate binding is a Fetcher: its
+  native `connect(address)` socket entrypoint takes precedence over the
+  facade RPC method, so its rejection need not carry the facade stable code.
+  The native socket may resolve `opened` for the facade channel before
+  I/O fails. It does not provide a PostgreSQL wire session: an SSLRequest
+  write/read fails rather than negotiating with the database.
 
 The provider posts Neon-compatible SQL requests to
 `{endpoint}/v1/tenants/<tenantSlug>/sql` with the token from
