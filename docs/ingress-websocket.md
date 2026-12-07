@@ -67,8 +67,6 @@ idleTimeoutSecs = 300          # 1..=3600
 maxDurationSecs = 14400        # 1..=86400
 maxSessions = 4096             # 1..=65536
 maxSessionsPerTenant = 256     # 1..=maxSessions
-hibernation = false            # hold detached sessions across tenant sleep
-hibernationReplayBytes = 65536 # 1024..=1048576 bounded client-frame replay
 ```
 
 Values outside these ranges, and unknown keys, are rejected when the config is
@@ -99,20 +97,22 @@ the handshake completes, not when the session ends.
 
 ## Limitations
 
-- A tenant with an open Durable Object WebSocket session is never idle: the
+- A tenant with an open WebSocket session is never idle: the
   session holds the in-flight guard, so the tenant is not hibernated or
   scaled to zero while it is open. Close idle sessions on the client or rely
   on the idle timeout.
-- Cloudflare's hibernatable WebSocket eviction is not emulated by default. The
-  worker process stays resident while the session is open. With
-  `ingress.websocket.hibernation = true`, the ingress releases the tenant's
-  in-flight guard when workerd stops, holds the client socket, buffers client
-  frames up to `hibernationReplayBytes`, and on the next client frame wakes the
-  tenant, performs a fresh upstream WebSocket handshake and replays those
-  frames. Server frames emitted while the process was stopping are not
-  buffered, so applications must tolerate a resume handshake; overflow refuses
-  the sleep instead of truncating. The original request path/host is replayed,
-  so the worker must resolve the same session from its URL/headers.
+- Cloudflare's hibernatable WebSocket eviction is not emulated at the
+  ingress. The worker process stays resident while the session is open.
+  An experimental detach/reattach path (`ingress.websocket.hibernation`)
+  was removed: a transparent byte tunnel cannot checkpoint a WebSocket
+  stream, so frames in flight at the hibernation commit point were lost
+  silently in both directions while the client connection stayed open.
+  The configuration keys no longer exist and fail config loading as
+  unknown keys. Cloudflare-semantics hibernation (same logical
+  connection, attachments, runtime-answered ping/pong) is available
+  through workerd's native Durable-Object hibernation via
+  `ctx.acceptWebSocket`, which needs no host configuration — see
+  `docs/do-hibernation.md`.
 - When a deployment switches generations, the old generation is drained for a
   grace period. A session still open when the grace period expires is cut.
   Clients are expected to reconnect.

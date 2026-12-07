@@ -2,6 +2,15 @@
 
 Status: **spike only** — nothing here is wired into `of-host`.
 
+Decision (recorded in `docs/do-hibernation.md` stage 3): the ingress-level
+detach/reattach mechanism this spike explored was implemented behind
+`ingress.websocket.hibernation`, then REMOVED — a transparent byte tunnel
+cannot checkpoint a WebSocket stream, so frames in flight at the
+hibernation commit point were lost silently while the client connection
+stayed open. Cloudflare-semantics hibernation is workerd's native
+Durable-Object mechanism (`ctx.acceptWebSocket`). This spike is kept as
+the design-exploration record of that decision.
+
 The production ingress tunnels raw WebSocket bytes to the tenant workerd
 process and holds the in-flight guard for the whole session. Workerd has no API
 to hand an existing client socket to a new process, so the tenant cannot sleep

@@ -618,9 +618,6 @@ pub enum WakeSourceKind {
     /// already holds the alarm in workerd's class `metadata.sqlite`; starting
     /// the generation delivers it.
     Alarm,
-    /// A client WebSocket frame arrived on a detached hibernated session;
-    /// the ingress wakes the tenant and reattaches the tunnel.
-    WebSocket,
     /// A cell-controller workflow op (`/v1/wfops`). The workflow engine
     /// is a DO inside workerd, so workflow tenants never hibernate
     /// (`StructuralWorkflow` stays); this wakes a tenant that slept
@@ -643,7 +640,6 @@ impl WakeSourceKind {
             Self::Cron => "cron",
             Self::Queue => "queue",
             Self::Alarm => "alarm",
-            Self::WebSocket => "websocket",
             Self::Workflow => "workflow",
             Self::MaxSleep => "max-sleep",
         }
@@ -658,7 +654,6 @@ impl WakeSourceKind {
             | Self::Queue
             | Self::Workflow
             | Self::Alarm
-            | Self::WebSocket
             | Self::MaxSleep => 2,
         }
     }
@@ -671,7 +666,7 @@ impl WakeSourceKind {
     /// timeout, see that constant).
     pub fn max_wait(self, default: Duration) -> Duration {
         match self {
-            Self::Http | Self::Cron | Self::Alarm | Self::WebSocket | Self::MaxSleep => default,
+            Self::Http | Self::Cron | Self::Alarm | Self::MaxSleep => default,
             Self::Queue => default.min(QUEUE_WAKE_MAX_WAIT),
             Self::Workflow => default.min(WORKFLOW_WAKE_MAX_WAIT),
         }

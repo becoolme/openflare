@@ -49,13 +49,6 @@ groups:
         annotations:
           summary: Due DO alarms are not being acknowledged by a wake
           runbook: docs/runtime-alerts.md
-      - alert: OpenflareDoSessionsFailReattach
-        expr: increase(of_host_ws_session_end_total{reason=~"reattach_failed|replay_overflow|wake_failed"}[15m]) > 3
-        for: 15m
-        labels: { severity: warning }
-        annotations:
-          summary: Hibernated WebSocket sessions fail to reattach
-          runbook: docs/runtime-alerts.md
 
   - name: openflare-scale-to-zero
     rules:

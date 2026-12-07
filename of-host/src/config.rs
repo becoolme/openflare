@@ -1757,20 +1757,6 @@ pub struct WebsocketConfig {
     /// default 256 (or maxSessions when that is smaller).
     #[serde(default)]
     pub max_sessions_per_tenant: Option<usize>,
-    /// EXPERIMENTAL, non-Cloudflare semantics — see docs/do-hibernation.md
-    /// stage 3. The worker observes a brand-new connection after every wake
-    /// (attachments do not survive, no close events are synthesized, and
-    /// client ping/pong keepalives cause full cold-start wakes). Cloudflare-
-    /// consistent hibernation is workerd's native Durable-Object hibernation
-    /// via `ctx.acceptWebSocket`, which requires no host configuration.
-    /// Hold upgraded client sessions across tenant hibernation and reattach
-    /// them on the next client frame. Default false (existing behavior).
-    #[serde(default)]
-    pub hibernation: bool,
-    /// Bounded client-frame replay window for a detached session
-    /// (1024..=1 MiB, default 64 KiB).
-    #[serde(default)]
-    pub hibernation_replay_bytes: Option<usize>,
 }
 
 /// Resolved WebSocket limits (defaults applied, already validated).
@@ -1820,24 +1806,7 @@ impl WebsocketConfig {
                 ));
             }
         }
-        if let Some(v) = self.hibernation_replay_bytes {
-            if !(1024..=1024 * 1024).contains(&v) {
-                return Err(ConfigError::Invalid(
-                    "ingress.websocket.hibernationReplayBytes must be 1024..=1048576",
-                ));
-            }
-        }
-        if !self.hibernation && self.hibernation_replay_bytes.is_some() {
-            return Err(ConfigError::Invalid(
-                "ingress.websocket.hibernationReplayBytes requires hibernation = true",
-            ));
-        }
         Ok(())
-    }
-
-    /// Effective detached-session replay window.
-    pub fn hibernation_replay_bytes(&self) -> usize {
-        self.hibernation_replay_bytes.unwrap_or(64 * 1024)
     }
 
     /// The effective limits. Call after [`Self::validate`].
@@ -3931,25 +3900,15 @@ mod tests {
         small.validate().unwrap();
         assert_eq!(small.websocket_limits().max_sessions_per_tenant, 8);
 
-        // Hibernation is off by default and opt-in with a bounded window.
-        assert!(!d.websocket.hibernation);
-        assert_eq!(d.websocket.hibernation_replay_bytes(), 64 * 1024);
-        let h: IngressConfig =
-            toml::from_str("[websocket]\nhibernation = true\nhibernationReplayBytes = 2048\n")
-                .unwrap();
-        h.validate().unwrap();
-        assert!(h.websocket.hibernation);
-        assert_eq!(h.websocket.hibernation_replay_bytes(), 2048);
-        let bad: IngressConfig =
-            toml::from_str("[websocket]\nhibernationReplayBytes = 2048\n").unwrap();
+        // The experimental detached-session hibernation knobs were
+        // removed (docs/do-hibernation.md stage 3): they are unknown
+        // keys now, so a config that opted in fails closed instead of
+        // silently losing the behavior it asked for.
+        assert!(toml::from_str::<IngressConfig>("[websocket]\nhibernation = true\n").is_err());
         assert!(
-            bad.validate().is_err(),
-            "window without hibernation is a config error"
+            toml::from_str::<IngressConfig>("[websocket]\nhibernationReplayBytes = 2048\n")
+                .is_err()
         );
-        let bad: IngressConfig =
-            toml::from_str("[websocket]\nhibernation = true\nhibernationReplayBytes = 512\n")
-                .unwrap();
-        assert!(bad.validate().is_err());
 
         // Unknown keys rejected.
         assert!(toml::from_str::<IngressConfig>("[websocket]\nbogus = 1\n").is_err());
