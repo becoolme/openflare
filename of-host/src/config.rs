@@ -2787,12 +2787,7 @@ impl HostConfig {
                     .as_ref()
                     .ok_or(ConfigError::Invalid("bundles.baseUrl"))?
                     .trim_end_matches('/');
-                let https = url.starts_with("https://");
-                let loop_http = url.starts_with("http://")
-                    && ["127.0.0.1", "[::1]", "localhost"]
-                        .iter()
-                        .any(|h| url[7..].starts_with(h));
-                if !(https || loop_http) {
+                if !is_https_or_loopback_http(url) {
                     return Err(ConfigError::InsecureBundleUrl);
                 }
                 if b.token_file.is_none() {
@@ -3466,9 +3461,54 @@ impl From<SystemModuleToml> for of_config::SystemModuleRef {
     }
 }
 
+/// `https://…`, or plaintext `http://` whose host is exactly loopback.
+/// The URL is parsed and the host compared exactly: a textual prefix
+/// check would accept `http://localhost.evil.com` or
+/// `http://127.0.0.1@evil.com` as "loopback" and pull bundles in the
+/// clear from a remote host.
+fn is_https_or_loopback_http(url: &str) -> bool {
+    let Ok(u) = reqwest::Url::parse(url) else {
+        return false;
+    };
+    match u.scheme() {
+        "https" => u.host_str().is_some(),
+        "http" => {
+            u.username().is_empty()
+                && u.password().is_none()
+                && matches!(u.host_str(), Some("127.0.0.1" | "[::1]" | "localhost"))
+        }
+        _ => false,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bundle_base_url_loopback_host_is_exact() {
+        for ok in [
+            "https://cp.internal/api/internal/clusters/c1",
+            "http://127.0.0.1:8789/api",
+            "http://localhost:8789",
+            "http://[::1]:8789/api",
+        ] {
+            assert!(is_https_or_loopback_http(ok), "{ok}");
+        }
+        for bad in [
+            "http://localhost.evil.com",
+            "http://localhost.evil.com:8789/api",
+            "http://127.0.0.1.nip.io:8789",
+            "http://127.0.0.1@evil.com",
+            "http://localhost:x@evil.com",
+            "http://[::1].evil.com",
+            "http://10.0.0.5:8789",
+            "ftp://127.0.0.1",
+            "not a url",
+        ] {
+            assert!(!is_https_or_loopback_http(bad), "{bad}");
+        }
+    }
 
     /// PREVIEW: absent section = preview serving off; a configured
     /// domain is normalized and validated fail-closed.
