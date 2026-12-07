@@ -44,8 +44,11 @@ pub const EMAIL_HEADERS_MAX_BYTES: usize = 16 * 1024;
 pub const EMAIL_MAX_RESPONSE_BYTES: usize = 64 * 1024;
 /// Attachment header-parameter bounds.
 pub const EMAIL_ATTACHMENT_FILENAME_MAX: usize = 256;
-/// RFC 6838 caps type and subtype at 127 chars each.
+/// Whole attachment `type` value (including parameters); RFC 6838
+/// additionally caps type and subtype at 127 chars each.
 pub const EMAIL_MIME_TYPE_MAX: usize = 255;
+/// `; attribute=value` parameters allowed on an attachment `type`.
+pub const EMAIL_MIME_TYPE_MAX_PARAMS: usize = 8;
 pub const EMAIL_CONTENT_ID_MAX: usize = 255;
 /// Upstream (CF) error codes passed through to the worker.
 const EMAIL_UPSTREAM_CODE_MAX: usize = 64;
@@ -167,16 +170,88 @@ fn is_mime_token_byte(b: u8) -> bool {
     b.is_ascii_graphic() && !b"()<>@,;:\\\"/[]?=".contains(&b)
 }
 
-/// `type/subtype` per RFC 2045 §5.1 (no parameters).
-pub(crate) fn valid_mime_type(mt: &str) -> bool {
-    let Some((ty, sub)) = mt.split_once('/') else {
-        return false;
+fn is_mime_token(s: &str) -> bool {
+    !s.is_empty() && s.bytes().all(is_mime_token_byte)
+}
+
+/// Parse an RFC 2045 §5.1 content type —
+/// `type/subtype *(";" attribute "=" (token / quoted-string))` — and
+/// return it normalized: lowercase type/subtype/attribute, single
+/// `"; "` separators, token values verbatim, quoted-string values
+/// re-escaped. `None` for anything else (control characters, non-ASCII,
+/// bare `;`, missing `=`, unterminated quotes, too long / too many
+/// parameters).
+pub(crate) fn normalize_mime_type(mt: &str) -> Option<String> {
+    if mt.len() > EMAIL_MIME_TYPE_MAX || !mt.is_ascii() || has_ctl(mt) {
+        return None;
+    }
+    let (media, mut rest) = match mt.find(';') {
+        Some(i) => (&mt[..i], &mt[i..]),
+        None => (mt, ""),
     };
-    mt.len() <= EMAIL_MIME_TYPE_MAX
-        && (1..=127).contains(&ty.len())
-        && (1..=127).contains(&sub.len())
-        && ty.bytes().all(is_mime_token_byte)
-        && sub.bytes().all(is_mime_token_byte)
+    let (ty, sub) = media.trim_end_matches(' ').split_once('/')?;
+    if ty.len() > 127 || sub.len() > 127 || !is_mime_token(ty) || !is_mime_token(sub) {
+        return None;
+    }
+    let mut out = format!("{}/{}", ty.to_ascii_lowercase(), sub.to_ascii_lowercase());
+    let mut params = 0usize;
+    while !rest.is_empty() {
+        // rest = ";" *SP attribute "=" value *SP [";" ...]
+        rest = rest.strip_prefix(';')?.trim_start_matches(' ');
+        params += 1;
+        if params > EMAIL_MIME_TYPE_MAX_PARAMS {
+            return None;
+        }
+        let eq = rest.find('=')?;
+        let attr = &rest[..eq];
+        if !is_mime_token(attr) {
+            return None;
+        }
+        rest = &rest[eq + 1..];
+        let value = if let Some(q) = rest.strip_prefix('"') {
+            let mut val = String::new();
+            let mut chars = q.char_indices();
+            let mut end = None;
+            while let Some((i, c)) = chars.next() {
+                match c {
+                    '"' => {
+                        end = Some(i + 1);
+                        break;
+                    }
+                    '\\' => val.push(chars.next()?.1),
+                    c => val.push(c),
+                }
+            }
+            rest = &q[end?..];
+            let mut quoted = String::with_capacity(val.len() + 2);
+            quoted.push('"');
+            for c in val.chars() {
+                if matches!(c, '"' | '\\') {
+                    quoted.push('\\');
+                }
+                quoted.push(c);
+            }
+            quoted.push('"');
+            quoted
+        } else {
+            let end = rest.find([';', ' ']).unwrap_or(rest.len());
+            let tok = &rest[..end];
+            if !is_mime_token(tok) {
+                return None;
+            }
+            rest = &rest[end..];
+            tok.to_string()
+        };
+        rest = rest.trim_start_matches(' ');
+        if !rest.is_empty() && !rest.starts_with(';') {
+            return None;
+        }
+        out.push_str("; ");
+        out.push_str(&attr.to_ascii_lowercase());
+        out.push('=');
+        out.push_str(&value);
+    }
+    Some(out)
 }
 
 /// Content-ID body (emitted as `<id>`): visible ASCII without angle
@@ -314,12 +389,12 @@ pub fn validate_send(body: &[u8]) -> Result<NormalizedEmail, EmailError> {
                 "attachment filename/disposition invalid",
             ));
         }
-        if !valid_mime_type(&att.mime_type) {
+        let Some(mime_type) = normalize_mime_type(&att.mime_type) else {
             return Err(EmailError::code(
                 "E_VALIDATION_ERROR",
-                "attachment type must be a type/subtype MIME type",
+                "attachment type must be type/subtype with optional ; attribute=value parameters",
             ));
-        }
+        };
         // Accept `<id>` as well as the bare id; store the bare form.
         let content_id = match att.content_id.as_deref() {
             None => None,
@@ -348,7 +423,7 @@ pub fn validate_send(body: &[u8]) -> Result<NormalizedEmail, EmailError> {
         }
         attachments.push(NormalizedAttachment {
             filename: att.filename.clone(),
-            mime_type: att.mime_type.clone(),
+            mime_type,
             disposition: att.disposition.clone(),
             content_id,
             content,
@@ -916,7 +991,6 @@ mod tests {
             "pdf",
             "application/",
             "/pdf",
-            "application/pdf; name=x",
             "application/pd\"f",
             "a b/c",
         ] {
@@ -932,6 +1006,66 @@ mod tests {
             v["attachments"][0]["type"] = ok.into();
             assert!(validate(&v).is_ok(), "rejected type {ok:?}");
         }
+    }
+
+    fn att_type(t: &str) -> Result<String, EmailError> {
+        let mut v = base();
+        v["attachments"][0]["type"] = t.into();
+        validate(&v).map(|m| m.attachments[0].mime_type.clone())
+    }
+
+    #[test]
+    fn mime_type_parameters_are_accepted_and_normalized() {
+        assert_eq!(
+            att_type("text/plain; charset=utf-8").unwrap(),
+            "text/plain; charset=utf-8"
+        );
+        assert_eq!(
+            att_type("Text/Calendar;METHOD=REQUEST ;  charset=UTF-8").unwrap(),
+            "text/calendar; method=REQUEST; charset=UTF-8"
+        );
+        assert_eq!(
+            att_type(r#"application/x-thing; name="a; b=\"c\"\\d""#).unwrap(),
+            r#"application/x-thing; name="a; b=\"c\"\\d""#
+        );
+        assert_eq!(
+            att_type(r#"text/plain; x="\q""#).unwrap(),
+            r#"text/plain; x="q""#
+        );
+        assert_eq!(
+            att_type(r#"text/plain; x="""#).unwrap(),
+            r#"text/plain; x="""#
+        );
+    }
+
+    #[test]
+    fn mime_type_bad_parameters_rejected() {
+        let eight: String = (0..8).map(|i| format!("; p{i}=v")).collect();
+        assert!(att_type(&format!("text/plain{eight}")).is_ok());
+        for bad in [
+            "text/plain; charset=\"utf\r\nX-Injected: 1\"",
+            "text/plain; charset=utf-8\r\nX-Injected: 1",
+            "text/plain;",
+            "text/plain; ",
+            "text/plain;;charset=utf-8",
+            "text/plain; charset=utf-8;",
+            "text/plain; charset",
+            "text/plain; charset=",
+            "text/plain; =utf-8",
+            "text/plain; charset=\"utf-8",
+            "text/plain; charset=\"utf-8\"x",
+            "text/plain; charset=utf 8",
+            "text/plain; char set=utf-8",
+            "text/plain; charset=a/b",
+            "text/plain; name=\"é\"",
+            "text/plain charset=utf-8",
+        ] {
+            assert!(att_type(bad).is_err(), "accepted type {bad:?}");
+        }
+        let nine: String = (0..9).map(|i| format!("; p{i}=v")).collect();
+        assert!(att_type(&format!("text/plain{nine}")).is_err());
+        let long = format!("text/plain; x=\"{}\"", "a".repeat(250));
+        assert!(att_type(&long).is_err(), "over 255 bytes");
     }
 
     #[test]

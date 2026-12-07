@@ -258,11 +258,8 @@ fn boundary(role: &str) -> String {
 fn attachment_part(out: &mut String, b: &str, att: &NormalizedAttachment) {
     // Defensive: the validator already rejects bad values; never emit
     // one that slipped past it.
-    let mt = if crate::email::valid_mime_type(&att.mime_type) {
-        att.mime_type.as_str()
-    } else {
-        "application/octet-stream"
-    };
+    let mt = crate::email::normalize_mime_type(&att.mime_type)
+        .unwrap_or_else(|| "application/octet-stream".to_string());
     let disp = if att.disposition == "inline" {
         "inline"
     } else {
@@ -706,6 +703,23 @@ mod tests {
         assert!(raw.contains(r#"filename="q\"uo\\te.txt""#));
         assert!(raw.contains("filename*=UTF-8''r%C3%A9sum%C3%A9%201.pdf"));
         assert!(raw.contains("name*=UTF-8''r%C3%A9sum%C3%A9%201.pdf"));
+    }
+
+    #[test]
+    fn mime_type_parameters_reach_content_type() {
+        let raw = build_mime(&msg(
+            Some("t"),
+            None,
+            vec![att(
+                "invite.ics",
+                "text/calendar; method=REQUEST; charset=\"utf-8\"",
+                None,
+                b"BEGIN:VCALENDAR",
+            )],
+        ));
+        assert!(raw.contains(
+            "Content-Type: text/calendar; method=REQUEST; charset=\"utf-8\";\r\n name=\"invite.ics\""
+        ));
     }
 
     #[test]
