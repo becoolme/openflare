@@ -29,7 +29,7 @@
     "test:cli-runtime": "cargo build --locked -p of-local --bin of && node scripts/test/control-plane-runtime-e2e.mjs",
     "test:contract-matrix": "node contract/gen-contract-matrix.mjs --check && node contract/check-contract-matrix.mjs && node --test contract/test/*.test.mjs && npm run test:contract-state-model && npm run test:contract-reference-parser && cargo test -p of-config --test render sentinel_ --offline",
     "test:contract-state-model": "cargo test -p of-sql --test queue_model_clock --offline && node scripts/contract/queue-model-state-report.mjs",
-    "test:contract-reference-parser": "node scripts/contract/reference-parser-diff.mjs && node scripts/contract/reference-parser-diff.mjs --self-test && node scripts/contract/check-reference-divergences.mjs && cargo test -p of-local --test reference_parser_corpus --offline",
+    "test:contract-reference-parser": "node scripts/contract/reference-parser-diff.mjs && node scripts/contract/reference-parser-diff.mjs --self-test && cargo test -p of-local --test reference_parser_corpus --offline",
     "test:contract-workerd-loadcal": "node scripts/contract/workerd-load-calibration.mjs --self-test",
     "test:contract-connection-diff": "node scripts/contract/connection-string-diff.mjs"
   }

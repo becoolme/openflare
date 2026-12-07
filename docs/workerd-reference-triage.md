@@ -34,3 +34,7 @@ Source-backed classification:
 - workers-sdk Miniflare tests expect `Error` objects with the upstream `KV PUT failed` service-envelope message.
 
 Therefore the bundled result is **not sufficient evidence** that OpenFlare's TypeError/code contract is correct, and OpenFlare's current expectation is also **not yet externally proven**. This remains an open target-contract divergence requiring real Cloudflare edge evidence or stronger authoritative source evidence. The mismatch is intentionally kept visible rather than weakening assertions.
+
+The real-workerd CI job checks the divergence registry immediately after
+generating its bundled report. The offline parser matrix does not consume
+this runtime artifact; a missing report still fails the real-workerd check.

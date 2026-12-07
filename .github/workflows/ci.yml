@@ -268,6 +268,10 @@ jobs:
         continue-on-error: true
         run: |
           node conformance/reference.mjs             --workerd "$GITHUB_WORKSPACE/.ci/workerd/workerd"             --capnp "$GITHUB_WORKSPACE/.ci/workerd/workerd.capnp"
+      # This assertion needs the just-generated workerd report. Keep it strict
+      # here, rather than reading an absent/stale artifact in the offline gate.
+      - name: Declared reference divergences remain visible
+        run: node scripts/contract/check-reference-divergences.mjs
       - name: Upload bundled-reference report
         if: always()
         uses: actions/upload-artifact@v4
