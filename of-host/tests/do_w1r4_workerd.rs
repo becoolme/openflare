@@ -608,7 +608,7 @@ async fn workflow_resumes_when_restart_lands_past_sleep_deadline() {
         .expect("instance id 2")
         .to_string();
     // Instance is mid-sleep (20s). Prove the deadline cannot have
-    // passed in gen-1: status must still be running right before Stop.
+    // passed in gen-1: the durable sleep must still be waiting before Stop.
     tokio::time::sleep(Duration::from_millis(500)).await;
     let (_, _, body) = http_get(
         std::net::SocketAddr::from(([127, 0, 0, 1], port_a)),
@@ -617,9 +617,11 @@ async fn workflow_resumes_when_restart_lands_past_sleep_deadline() {
         &[],
     )
     .await;
-    assert!(
-        body.contains("\"status\":\"running\""),
-        "expected mid-sleep running before stop: {body}"
+    let mid_sleep: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(
+        mid_sleep["status"].as_str(),
+        Some("waiting"),
+        "expected a committed durable wait before stop: {body}"
     );
     h1.send(SupervisorCmd::Stop).await;
     wait_state(&rt1, TenantState::Stopped, Duration::from_secs(15)).await;
