@@ -77,7 +77,7 @@ USAGE:
   of d1 promotions|stats (<name|database-id> | --database-id <id>)
   of d1 info (<name|database-id> | --database-id <id>)           (metadata + live stats)
   of d1 export (<name|database-id> | --database-id <id>) [--mode full|schema|data] [--table <t>]... [--output <path|->] [--wait-ms <n>]
-  of d1 import (<name|database-id> | --database-id <id>) --file <path|-> [--wait-ms <n>]
+  of d1 import (<name|database-id> | --database-id <id>) --file <path|-> [--format sql|csv] [--table <t>] [--null-value <s>|--null-empty] [--wait-ms <n>]
   (d1 query/migrations apply/promote/time-travel accept [--wait-ms <n>] [--profile <name>])
   of queues list|create|delete [args] [--profile <name>]   (create accepts [--delivery-delay-seconds|--delivery-delay-secs <n>]; delete accepts [--wait-ms <n>])
   of queues update <name|queue-id> (--delivery-delay-seconds|--delivery-delay-secs) <n>
@@ -249,6 +249,7 @@ const BARE_FLAGS: &[&str] = &[
     "--stub",
     "--allow-unpinned-workerd",
     "--dry-run",
+    "--null-empty",
     "--json",
     "--pipe",
     "--follow",
@@ -4154,8 +4155,10 @@ const D1_VALUE_OPTIONS: &[&str] = &[
     "--mode",
     "--table",
     "--output",
+    "--format",
+    "--null-value",
 ];
-const D1_BARE_OPTIONS: &[&str] = &["--json", "--dry-run"];
+const D1_BARE_OPTIONS: &[&str] = &["--json", "--dry-run", "--null-empty"];
 const D1_REPEATABLE_OPTIONS: &[&str] = &["--migration", "--table"];
 
 fn d1_option_args(args: &[String]) -> &[String] {
@@ -4722,7 +4725,15 @@ fn validate_d1_action_options(args: &[String], pos: &[String], action: &str) -> 
             "--output",
             "--wait-ms",
         ],
-        "import" => &["--database-id", "--file", "--wait-ms"],
+        "import" => &[
+            "--database-id",
+            "--file",
+            "--wait-ms",
+            "--format",
+            "--table",
+            "--null-value",
+            "--null-empty",
+        ],
         _ => return Err(usage.into()),
     };
     validate_resource_action_options(args, allowed, usage)
@@ -4811,6 +4822,92 @@ fn d1_migration_create(args: &[String], pos: &[String]) -> Result<(), String> {
         },
         "migrationsDir": layout.migrations_dir.display().to_string(),
     }));
+    Ok(())
+}
+
+/// RFC 3986 unreserved-byte query encoding. Table/column names may be
+/// unicode; percent-encoding always operates on their UTF-8 bytes.
+fn query_escape(value: &str) -> String {
+    let mut out = String::new();
+    for b in value.as_bytes() {
+        if b.is_ascii_alphanumeric() || matches!(*b, b'-' | b'.' | b'_' | b'~') {
+            out.push(char::from(*b));
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
+/// Validate CSV-specific `of d1 import` flags. The return is
+/// `(table, null_marker)`; `Some("")` is the explicit empty-field-as-NULL
+/// mode, while `None` means CSV fields are never reinterpreted as NULL.
+fn d1_csv_import_options(args: &[String]) -> Result<Option<(String, Option<String>)>, String> {
+    let format = arg(args, "--format").unwrap_or("sql");
+    let tables = repeated_flag(args, "--table")?;
+    if format != "csv" {
+        if format != "sql" {
+            return Err("--format must be sql or csv".into());
+        }
+        if !tables.is_empty()
+            || arg(args, "--null-value").is_some()
+            || args.iter().any(|a| a == "--null-empty")
+        {
+            return Err("--table, --null-value and --null-empty require --format csv".into());
+        }
+        return Ok(None);
+    }
+    if tables.len() > 1 {
+        return Err("--table may be supplied at most once for CSV import".into());
+    }
+    let table = tables
+        .first()
+        .copied()
+        .ok_or("--format csv requires --table <existing-table>")?;
+    if table.is_empty() || utf16_units(table) > 256 || table.contains('\0') {
+        return Err("--table must be 1-256 UTF-16 code units and contain no NUL".into());
+    }
+    let marker_value = arg(args, "--null-value");
+    let null_empty = args.iter().any(|a| a == "--null-empty");
+    if marker_value.is_some() && null_empty {
+        return Err("use either --null-value or --null-empty, not both".into());
+    }
+    let marker = if null_empty {
+        Some(String::new())
+    } else {
+        marker_value.map(str::to_string)
+    };
+    if let Some(value) = &marker {
+        if utf16_units(value) > 128 {
+            return Err("--null-value must be at most 128 UTF-16 code units".into());
+        }
+    }
+    Ok(Some((table.to_string(), marker)))
+}
+
+/// Verify the plane's attestation of the raw CSV bytes it consumed. Unlike
+/// SQL import, the artifact digest itself covers server-generated SQL, so the
+/// client cannot recompute it; inputSha256/inputBytes are the fail-closed
+/// transport check for the bytes the client did upload.
+fn verify_csv_input_attestation(
+    uploaded: &serde_json::Value,
+    local_sha256: &str,
+    local_bytes: u64,
+) -> Result<(), String> {
+    let attested_sha = uploaded
+        .get("inputSha256")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    let attested_bytes = uploaded
+        .get("inputBytes")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0);
+    if attested_sha != local_sha256 || attested_bytes != local_bytes {
+        return Err(
+            "CSV conversion input attestation mismatch: the plane consumed different bytes than were sent; refusing to execute"
+                .into(),
+        );
+    }
     Ok(())
 }
 
@@ -5094,6 +5191,7 @@ async fn cmd_d1_data(args: &[String], pos: &[String]) -> Result<(), String> {
             }
         }
         "import" => {
+            let csv_import = d1_csv_import_options(options)?;
             let file = match arg(options, "--file") {
                 Some(f) => f,
                 None => return Err("of d1 import requires --file <path|->".into()),
@@ -5119,23 +5217,41 @@ async fn cmd_d1_data(args: &[String], pos: &[String]) -> Result<(), String> {
                 buf
             };
             if script.is_empty() {
-                return Err("import script is empty".into());
+                return Err(if csv_import.is_some() {
+                    "CSV file is empty".into()
+                } else {
+                    "import script is empty".into()
+                });
             }
             if script.len() > IMPORT_CAP {
                 return Err(format!(
-                    "import script exceeds the {IMPORT_CAP}-byte transfer cap"
+                    "import input exceeds the {IMPORT_CAP}-byte transfer cap"
                 ));
             }
             use sha2::Digest as _;
             let sha256 = hex::encode(sha2::Sha256::digest(&script));
-            // Upload the artifact bytes first — the op payload carries only
-            // the digest-checked reference, never the script itself.
-            let uploaded = client
-                .post_bytes(
-                    &format!("{base}/{db_seg}/import-assets"),
-                    &script,
+            let (upload_path, content_type) = if let Some((table, null_marker)) = &csv_import {
+                let mut path = format!(
+                    "{base}/{db_seg}/import-assets/csv?table={}",
+                    query_escape(table)
+                );
+                if let Some(marker) = null_marker {
+                    path.push_str("&nullValue=");
+                    path.push_str(&query_escape(marker));
+                }
+                (path, "text/csv; charset=utf-8")
+            } else {
+                (
+                    format!("{base}/{db_seg}/import-assets"),
                     "application/octet-stream",
                 )
+            };
+            // Upload the artifact bytes first: the op payload carries only
+            // the digest-checked reference, never the script itself. In CSV
+            // mode the plane converts these bytes into the SQL artifact; the
+            // execution dispatch below is deliberately the unchanged IMPORT path.
+            let uploaded = client
+                .post_bytes(&upload_path, &script, content_type)
                 .await?;
             let asset_id = uploaded
                 .get("assetId")
@@ -5147,7 +5263,11 @@ async fn cmd_d1_data(args: &[String], pos: &[String]) -> Result<(), String> {
             // must do is compare the plane's upload attestation against the
             // digest it computed locally — a mismatch means the bytes were
             // torn in transit and the script must never execute.
-            verify_import_upload_attestation(&uploaded, &sha256, script.len() as u64)?;
+            if csv_import.is_some() {
+                verify_csv_input_attestation(&uploaded, &sha256, script.len() as u64)?;
+            } else {
+                verify_import_upload_attestation(&uploaded, &sha256, script.len() as u64)?;
+            }
             let body = serde_json::json!({
                 "assetId": asset_id,
             });
@@ -5169,7 +5289,20 @@ async fn cmd_d1_data(args: &[String], pos: &[String]) -> Result<(), String> {
                     .unwrap_or("D1 import failed");
                 return Err(format!("d1 IMPORT failed: {detail}"));
             }
-            print_json(&result);
+            let mut output = result;
+            if csv_import.is_some() {
+                if let Some(object) = output.as_object_mut() {
+                    object.insert(
+                        "csvImport".into(),
+                        serde_json::json!({
+                            "rows": uploaded.get("rows").cloned().unwrap_or(serde_json::json!(0)),
+                            "columns": uploaded.get("columns").cloned().unwrap_or(serde_json::json!([])),
+                            "inputBytes": uploaded.get("inputBytes").cloned().unwrap_or(serde_json::json!(0)),
+                        }),
+                    );
+                }
+            }
+            print_json(&output);
         }
         _ => unreachable!("d1 arity validation rejects unknown actions"),
     }
@@ -8081,6 +8214,68 @@ mod tests {
         // Missing attestation fields are never a pass.
         let bare = serde_json::json!({"assetId": "a".repeat(26)});
         assert!(verify_import_upload_attestation(&bare, "ab", 3).is_err());
+    }
+
+    #[test]
+    fn d1_csv_import_options_and_input_attestation_are_fail_closed() {
+        let csv = argv(&[
+            "import",
+            "db",
+            "--file",
+            "in.csv",
+            "--format",
+            "csv",
+            "--table",
+            "users",
+            "--null-empty",
+        ]);
+        assert_eq!(
+            d1_csv_import_options(&csv).unwrap(),
+            Some(("users".to_string(), Some(String::new())))
+        );
+        let repeated = argv(&[
+            "import", "db", "--file", "x", "--format", "csv", "--table", "a", "--table", "b",
+        ]);
+        assert!(d1_csv_import_options(&repeated).unwrap_err().contains("at most once"));
+        let sql = argv(&["import", "db", "--file", "in.sql"]);
+        assert_eq!(d1_csv_import_options(&sql).unwrap(), None);
+        for (args, needle) in [
+            (
+                argv(&["import", "db", "--file", "x", "--format", "csv"]),
+                "requires --table",
+            ),
+            (
+                argv(&["import", "db", "--file", "x", "--table", "users"]),
+                "require --format csv",
+            ),
+            (
+                argv(&[
+                    "import",
+                    "db",
+                    "--file",
+                    "x",
+                    "--format",
+                    "csv",
+                    "--table",
+                    "users",
+                    "--null-value",
+                    "NULL",
+                    "--null-empty",
+                ]),
+                "not both",
+            ),
+        ] {
+            let err = d1_csv_import_options(&args).unwrap_err();
+            assert!(err.contains(needle), "{err}");
+        }
+
+        let good = serde_json::json!({"inputSha256": "ab", "inputBytes": 3});
+        assert!(verify_csv_input_attestation(&good, "ab", 3).is_ok());
+        let torn = serde_json::json!({"inputSha256": "cd", "inputBytes": 3});
+        assert!(verify_csv_input_attestation(&torn, "ab", 3).is_err());
+        let missing = serde_json::json!({"sha256": "ab", "bytes": 3});
+        assert!(verify_csv_input_attestation(&missing, "ab", 3).is_err());
+        assert_eq!(query_escape("a b/\u{2603}"), "a%20b%2F%E2%98%83");
     }
 
     #[test]
