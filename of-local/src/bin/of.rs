@@ -5547,7 +5547,7 @@ async fn cmd_containers(args: &[String]) -> Result<(), String> {
                 query.push(format!("limit={limit}"));
             }
             if let Some(level) = arg(args, "--level") {
-                query.push(format!("level={level}"));
+                query.push(format!("level={}", urlencoding_encode(level)));
             }
             if let Some(q) = arg(args, "--q") {
                 query.push(format!("q={}", urlencoding_encode(q)));
@@ -5652,9 +5652,9 @@ async fn cmd_containers(args: &[String]) -> Result<(), String> {
                 if !volumes.is_empty() {
                     object.insert("volumes".into(), serde_json::Value::Array(volumes));
                 }
-                if let Some(instance) = arg(args, "--instance") {
-                    object.insert("instance".into(), serde_json::json!(instance));
-                }
+                // The plane requires `instance`; default to the `basic` preset.
+                let instance = arg(args, "--instance").unwrap_or("basic");
+                object.insert("instance".into(), serde_json::json!(instance));
                 if let Some(replicas) = num_flag::<u32>(args, "--replicas")? {
                     object.insert("replicas".into(), serde_json::json!(replicas));
                 }

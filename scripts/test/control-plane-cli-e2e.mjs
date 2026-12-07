@@ -850,6 +850,8 @@ const server = http.createServer((req, res) => {
         if (!b.name || !/^[a-z0-9][a-z0-9-]{0,62}$/.test(b.name)) return json(res, 400, 'Invalid request: name')
         if (!b.image) return json(res, 400, 'Invalid request: image')
         if (!Array.isArray(b.ports) || b.ports.length === 0) return json(res, 400, 'Invalid request: ports')
+        // instance is required by the real plane (createContainerInput); the CLI must always send it
+        if (!b.instance) return json(res, 400, 'Invalid request: instance')
         if ([...containers.values()].some((x) => x.teamId === team && x.name === b.name)) {
           return json(res, 409, 'Container name already exists')
         }
@@ -859,7 +861,7 @@ const server = http.createServer((req, res) => {
           image: b.image,
           ports: b.ports,
           replicas: b.replicas ?? 1,
-          instance: b.instance ?? 'basic',
+          instance: b.instance,
           project: b.project ?? b.name,
           environment: b.environment ?? 'production',
           autoDomain: b.autoDomain === true,
@@ -2258,6 +2260,10 @@ new_classes=["KvCounter"]
     assert.equal(stored.project, 'site')
     assert.equal(stored.environment, 'prod')
     assert.equal(stored.autoDomain, true)
+    // without --instance the CLI sends the default preset
+    JSON.parse(await run(['containers', 'create', 'plain', '--image', 'nginx:latest', '--port', 'http:80', '--profile', 'e2e']))
+    assert.equal(containers.get('e2e/plain').instance, 'basic')
+    containers.delete('e2e/plain')
     assert.match(await runErr(['containers', 'create', 'web', '--image', 'nginx:latest', '--port', 'http:8080', '--profile', 'e2e']), /already exists/)
 
     const list = JSON.parse(await run(['containers', 'list', '--profile', 'e2e']))
@@ -2267,7 +2273,7 @@ new_classes=["KvCounter"]
 
     // --file mode: body passes through, name is filled in, conflicts rejected.
     const createFile = join(tmp, 'container-create.json')
-    writeFileSync(createFile, JSON.stringify({ image: 'redis:8', ports: [{ name: 'redis', containerPort: 6379, protocol: 'tcp' }], command: ['redis-server', '--appendonly', 'yes'] }))
+    writeFileSync(createFile, JSON.stringify({ image: 'redis:8', instance: 'lite', ports: [{ name: 'redis', containerPort: 6379, protocol: 'tcp' }], command: ['redis-server', '--appendonly', 'yes'] }))
     const fileCreated = JSON.parse(await run(['containers', 'create', 'cache', '--file', createFile, '--profile', 'e2e']))
     assert.equal(fileCreated.container.name, 'cache')
     assert.match(await runErr(['containers', 'create', 'cache2', '--file', createFile, '--image', 'redis:8', '--profile', 'e2e']), /--file cannot be combined with/)
