@@ -89,6 +89,17 @@ USAGE:
   of pg list|create|get|update|delete|credential [args] [--profile <name>] (control plane)
   of k2 list|create|get|delete [args] [--wait-ms <n>] [--profile <name>]      (control plane)
   of secrets-store list|put|delete|publish [args] [--profile <name>]     (control plane)
+  of containers list|info|templates [args] [--profile <name>]            (control plane)
+  of containers create <name> --image <ref> --port <name:port[:http|tcp]>...
+           [--env K=V]... [--secret K=V]... [--instance <preset>] [--replicas <n>]
+           [--volume <name:mount:sizeGb[:ro]>]... [--project <slug>] [--environment <slug>]
+           [--restart-policy always|onFailure] [--auto-domain] [--credential <ref>]
+           (or: of containers create <name> --file <json|->)             (control plane)
+  of containers delete <name> [--purge-volumes] [--profile <name>]
+  of containers restart <name> [--profile <name>]
+  of containers rollback <name> --deployment <id> [--profile <name>]
+  of containers deployments <name> [--profile <name>]
+  of containers logs <name> [--limit <n>] [--level <lvl>] [--q <text>] [--profile <name>]
   of analytics query <dataset> [--sql <sql>|--file <f|->] [--wait-ms <n>] [--profile <name>]
   of check [--env <name>] [--var K:V]… [--tag <t>] [--config-sandbox node|worker] [--json] [<worker_dir>]
   of build [--env <name>] [--var K:V]… [--tag <t>] [--config-sandbox node|worker] [--json] [<worker_dir>]
@@ -260,6 +271,8 @@ const BARE_FLAGS: &[&str] = &[
     "--no-caching",
     "--read-only",
     "--read-write",
+    "--auto-domain",
+    "--purge-volumes",
 ];
 
 /// Positional args (everything not consumed as a `--flag value` pair
@@ -388,6 +401,7 @@ async fn run(args: Vec<String>) -> Result<(), String> {
         "pg" => cmd_pg(&args[1..]).await,
         "k2" => cmd_k2(&args[1..]).await,
         "secrets-store" => cmd_secrets_store(&args[1..]).await,
+        "containers" | "container" => cmd_containers(&args[1..]).await,
         "durable-objects" => cmd_durable_objects_plane(&args[1..]).await,
         "deploy" => cmd_deploy(&args[1..]).await,
         "delete" => cmd_delete_plane(&args[1..]).await,
@@ -5344,6 +5358,372 @@ fn valid_secrets_store_identifier(value: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-'))
 }
 
+// ------------------------------------------------------------- containers
+//
+// Standalone container verbs over the plane REST API. The plane owns every
+// mutation as a signed publish transaction, so these verbs are thin,
+// strictly-validated client calls: no local state, no op waiting.
+const CONTAINERS_USAGE: &str = "usage: of containers list|info <name>|templates|create <name> --image <ref> --port <name:port[:http|tcp]>... [--env K=V]... [--secret K=V]... [--instance <preset>] [--replicas <n>] [--volume <name:mount:sizeGb[:ro]>]... [--project <slug>] [--environment <slug>] [--restart-policy always|onFailure] [--auto-domain] [--credential <ref>]|create <name> --file <json|->|delete <name> [--purge-volumes]|restart <name>|rollback <name> --deployment <id>|deployments <name>|logs <name> [--limit <n>] [--level <lvl>] [--q <text>] [--profile <name>]";
+
+/// repeatable `--port name:containerPort[:http|tcp]`; protocol defaults to http.
+fn parse_container_port(spec: &str) -> Result<serde_json::Value, String> {
+    let parts: Vec<&str> = spec.split(':').collect();
+    if !(2..=3).contains(&parts.len()) {
+        return Err(format!(
+            "--port '{spec}' must be name:containerPort[:http|tcp]"
+        ));
+    }
+    let (name, port, protocol) = (parts[0], parts[1], parts.get(2).copied().unwrap_or("http"));
+    if name.is_empty()
+        || name.len() > 32
+        || !name
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+    {
+        return Err(format!(
+            "--port '{spec}' has an invalid port name (lowercase kebab-case)"
+        ));
+    }
+    let container_port: u32 = port
+        .parse()
+        .map_err(|_| format!("--port '{spec}' has a non-numeric containerPort"))?;
+    if !(1..=65535).contains(&container_port) {
+        return Err(format!(
+            "--port '{spec}' containerPort must be within 1..=65535"
+        ));
+    }
+    if protocol != "http" && protocol != "tcp" {
+        return Err(format!("--port '{spec}' protocol must be http or tcp"));
+    }
+    Ok(serde_json::json!({
+        "name": name,
+        "containerPort": container_port,
+        "protocol": protocol,
+    }))
+}
+
+/// repeatable `--env`/`--secret` KEY=VALUE.
+fn parse_container_env(spec: &str, flag: &str) -> Result<serde_json::Value, String> {
+    let Some((name, value)) = spec.split_once('=') else {
+        return Err(format!("{flag} '{spec}' must be KEY=VALUE"));
+    };
+    if name.is_empty() {
+        return Err(format!("{flag} '{spec}' has an empty key"));
+    }
+    Ok(serde_json::json!({ "name": name, "value": value }))
+}
+
+/// repeatable `--volume name:mountPath:sizeGb[:ro]`.
+fn parse_container_volume(spec: &str) -> Result<serde_json::Value, String> {
+    let parts: Vec<&str> = spec.split(':').collect();
+    if !(3..=4).contains(&parts.len()) {
+        return Err(format!(
+            "--volume '{spec}' must be name:mountPath:sizeGb[:ro]"
+        ));
+    }
+    let read_only = match parts.get(3).copied() {
+        None => false,
+        Some("ro") => true,
+        Some(other) => {
+            return Err(format!(
+                "--volume '{spec}' has unknown modifier '{other}' (use 'ro')"
+            ))
+        }
+    };
+    let size_gb: u32 = parts[2]
+        .parse()
+        .map_err(|_| format!("--volume '{spec}' has a non-numeric sizeGb"))?;
+    Ok(serde_json::json!({
+        "name": parts[0],
+        "mountPath": parts[1],
+        "sizeGb": size_gb,
+        "readOnly": read_only,
+    }))
+}
+
+fn repeated_flags<'a>(args: &'a [String], name: &str) -> Vec<&'a str> {
+    let mut out = Vec::new();
+    let mut iter = args.iter().enumerate();
+    while let Some((index, token)) = iter.next() {
+        if token == "--" {
+            break;
+        }
+        if token == name {
+            if let Some(value) = args.get(index + 1) {
+                out.push(value.as_str());
+                iter.next();
+            }
+        } else if let Some(inline) = token.strip_prefix(name).and_then(|t| t.strip_prefix('=')) {
+            out.push(inline);
+        }
+    }
+    out
+}
+
+fn read_json_file_or_stdin(path: &str, label: &str) -> Result<serde_json::Value, String> {
+    let raw = if path == "-" {
+        let mut buf = String::new();
+        std::io::Read::read_to_string(&mut std::io::stdin(), &mut buf)
+            .map_err(|e| format!("read {label} from stdin: {e}"))?;
+        buf
+    } else {
+        std::fs::read_to_string(path).map_err(|e| format!("read {label} '{path}': {e}"))?
+    };
+    if raw.len() > 1024 * 1024 {
+        return Err(format!("{label} must be at most 1 MiB of JSON"));
+    }
+    serde_json::from_str(&raw).map_err(|e| format!("{label} is not valid JSON: {e}"))
+}
+
+async fn cmd_containers(args: &[String]) -> Result<(), String> {
+    let pos = positional(args);
+    let action = pos.first().map(String::as_str).unwrap_or("");
+    let arity_ok = match action {
+        "list" | "ls" | "templates" => pos.len() == 1,
+        "info" | "delete" | "rm" | "restart" | "deployments" | "logs" => pos.len() == 2,
+        "rollback" => pos.len() == 2,
+        "create" => pos.len() == 2,
+        _ => false,
+    };
+    if !arity_ok {
+        return Err(CONTAINERS_USAGE.into());
+    }
+    // Strict option syntax per action; everything else fails closed.
+    let (value_options, bare_options): (&[&str], &[&str]) = match action {
+        "create" => (
+            &[
+                "--profile",
+                "--file",
+                "--image",
+                "--port",
+                "--env",
+                "--var",
+                "--secret",
+                "--instance",
+                "--replicas",
+                "--volume",
+                "--project",
+                "--environment",
+                "--restart-policy",
+                "--credential",
+            ],
+            &["--auto-domain"],
+        ),
+        "delete" | "rm" => (&["--profile"], &["--purge-volumes"]),
+        "rollback" => (&["--profile", "--deployment"], &[]),
+        "logs" => (&["--profile", "--limit", "--level", "--q"], &[]),
+        _ => (&["--profile"], &[]),
+    };
+    validate_resource_option_syntax_repeatable(
+        resource_option_args(args),
+        value_options,
+        bare_options,
+        "of containers",
+        &["--port", "--env", "--var", "--secret", "--volume"],
+    )?;
+    let (client, cell, team) = plane_context(args).await?;
+    let base = format!("/api/v1/cells/{cell}/teams/{team}/containers");
+    match action {
+        "list" | "ls" => print_json(&client.get(&base).await?),
+        "templates" => print_json(
+            &client
+                .get(&format!(
+                    "/api/v1/cells/{cell}/teams/{team}/container-templates"
+                ))
+                .await?,
+        ),
+        "info" => {
+            let name = of_local::plane::id_segment(pos.get(1).expect("arity checked"))?;
+            print_json(&client.get(&format!("{base}/{name}")).await?)
+        }
+        "deployments" => {
+            let name = of_local::plane::id_segment(pos.get(1).expect("arity checked"))?;
+            print_json(&client.get(&format!("{base}/{name}/deployments")).await?)
+        }
+        "logs" => {
+            let name = of_local::plane::id_segment(pos.get(1).expect("arity checked"))?;
+            let mut query = Vec::new();
+            if let Some(limit) = num_flag::<u32>(args, "--limit")? {
+                query.push(format!("limit={limit}"));
+            }
+            if let Some(level) = arg(args, "--level") {
+                query.push(format!("level={}", urlencoding_encode(level)));
+            }
+            if let Some(q) = arg(args, "--q") {
+                query.push(format!("q={}", urlencoding_encode(q)));
+            }
+            let suffix = if query.is_empty() {
+                String::new()
+            } else {
+                format!("?{}", query.join("&"))
+            };
+            print_json(&client.get(&format!("{base}/{name}/logs{suffix}")).await?)
+        }
+        "create" => {
+            let name = pos.get(1).expect("arity checked");
+            let body = if let Some(file) = arg(args, "--file") {
+                let rejected: Vec<&str> = [
+                    "--image",
+                    "--port",
+                    "--env",
+                    "--var",
+                    "--secret",
+                    "--instance",
+                    "--replicas",
+                    "--volume",
+                    "--project",
+                    "--environment",
+                    "--restart-policy",
+                    "--credential",
+                ]
+                .into_iter()
+                .filter(|flag| arg(args, flag).is_some() || !repeated_flags(args, flag).is_empty())
+                .collect();
+                if !rejected.is_empty() {
+                    return Err(format!(
+                        "--file cannot be combined with {}",
+                        rejected.join(", ")
+                    ));
+                }
+                if args.iter().any(|a| a == "--auto-domain") {
+                    return Err("--file cannot be combined with --auto-domain".into());
+                }
+                let mut body = read_json_file_or_stdin(file, "container create file")?;
+                let object = body
+                    .as_object_mut()
+                    .ok_or("container create file must be a JSON object")?;
+                match object.get("name").and_then(|v| v.as_str()) {
+                    Some(existing) if existing != name => {
+                        return Err(format!(
+                            "container create file name '{existing}' does not match '{name}'"
+                        ));
+                    }
+                    Some(_) => {}
+                    None => {
+                        object.insert("name".into(), serde_json::Value::String(name.to_string()));
+                    }
+                }
+                body
+            } else {
+                let image = arg(args, "--image")
+                    .ok_or("containers create requires --image <ref> (or --file <json|->)")?;
+                let ports: Vec<serde_json::Value> = repeated_flags(args, "--port")
+                    .into_iter()
+                    .map(parse_container_port)
+                    .collect::<Result<_, _>>()?;
+                if ports.is_empty() {
+                    return Err(
+                        "containers create requires at least one --port <name:containerPort[:http|tcp]>"
+                            .into(),
+                    );
+                }
+                let env: Vec<serde_json::Value> = repeated_flags(args, "--env")
+                    .into_iter()
+                    .chain(repeated_flags(args, "--var"))
+                    .map(|spec| parse_container_env(spec, "--env"))
+                    .collect::<Result<_, _>>()?;
+                let secrets: Vec<serde_json::Value> = repeated_flags(args, "--secret")
+                    .into_iter()
+                    .map(|spec| parse_container_env(spec, "--secret"))
+                    .collect::<Result<_, _>>()?;
+                let volumes: Vec<serde_json::Value> = repeated_flags(args, "--volume")
+                    .into_iter()
+                    .map(parse_container_volume)
+                    .collect::<Result<_, _>>()?;
+                let restart_policy = match arg(args, "--restart-policy") {
+                    None => None,
+                    Some(policy @ ("always" | "onFailure")) => Some(policy),
+                    Some(_) => {
+                        return Err("--restart-policy must be always or onFailure".into());
+                    }
+                };
+                let mut body = serde_json::json!({
+                    "name": name,
+                    "image": image,
+                    "ports": ports,
+                });
+                let object = body.as_object_mut().expect("json object literal");
+                if !env.is_empty() {
+                    object.insert("env".into(), serde_json::Value::Array(env));
+                }
+                if !secrets.is_empty() {
+                    object.insert("secrets".into(), serde_json::Value::Array(secrets));
+                }
+                if !volumes.is_empty() {
+                    object.insert("volumes".into(), serde_json::Value::Array(volumes));
+                }
+                // The plane requires `instance`; default to the `basic` preset.
+                let instance = arg(args, "--instance").unwrap_or("basic");
+                object.insert("instance".into(), serde_json::json!(instance));
+                if let Some(replicas) = num_flag::<u32>(args, "--replicas")? {
+                    object.insert("replicas".into(), serde_json::json!(replicas));
+                }
+                if let Some(project) = arg(args, "--project") {
+                    object.insert("project".into(), serde_json::json!(project));
+                }
+                if let Some(environment) = arg(args, "--environment") {
+                    object.insert("environment".into(), serde_json::json!(environment));
+                }
+                if let Some(policy) = restart_policy {
+                    object.insert("restartPolicy".into(), serde_json::json!(policy));
+                }
+                if args.iter().any(|a| a == "--auto-domain") {
+                    object.insert("autoDomain".into(), serde_json::json!(true));
+                }
+                if let Some(credential) = arg(args, "--credential") {
+                    object.insert("imageCredentialRef".into(), serde_json::json!(credential));
+                }
+                body
+            };
+            print_json(&client.post(&base, body).await?)
+        }
+        "delete" | "rm" => {
+            let name = of_local::plane::id_segment(pos.get(1).expect("arity checked"))?;
+            let suffix = if args.iter().any(|a| a == "--purge-volumes") {
+                "?purgeVolumes=1"
+            } else {
+                ""
+            };
+            print_json(&client.delete(&format!("{base}/{name}{suffix}")).await?)
+        }
+        "restart" => {
+            let name = of_local::plane::id_segment(pos.get(1).expect("arity checked"))?;
+            print_json(
+                &client
+                    .post(&format!("{base}/{name}/restart"), serde_json::json!({}))
+                    .await?,
+            )
+        }
+        "rollback" => {
+            let name = of_local::plane::id_segment(pos.get(1).expect("arity checked"))?;
+            let deployment = arg(args, "--deployment")
+                .ok_or("containers rollback requires --deployment <id>")?;
+            print_json(
+                &client
+                    .post(
+                        &format!("{base}/{name}/rollback"),
+                        serde_json::json!({ "deploymentId": deployment }),
+                    )
+                    .await?,
+            )
+        }
+        _ => unreachable!("containers arity validation rejects unknown actions"),
+    }
+    Ok(())
+}
+
+fn urlencoding_encode(value: &str) -> String {
+    value
+        .bytes()
+        .map(|b| match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                (b as char).to_string()
+            }
+            _ => format!("%{b:02X}"),
+        })
+        .collect()
+}
+
 async fn cmd_secrets_store(args: &[String]) -> Result<(), String> {
     let pos = positional(args);
     let action = pos.first().map(String::as_str).unwrap_or("");
@@ -8249,7 +8629,9 @@ mod tests {
         let repeated = argv(&[
             "import", "db", "--file", "x", "--format", "csv", "--table", "a", "--table", "b",
         ]);
-        assert!(d1_csv_import_options(&repeated).unwrap_err().contains("at most once"));
+        assert!(d1_csv_import_options(&repeated)
+            .unwrap_err()
+            .contains("at most once"));
         let sql = argv(&["import", "db", "--file", "in.sql"]);
         assert_eq!(d1_csv_import_options(&sql).unwrap(), None);
         for (args, needle) in [
