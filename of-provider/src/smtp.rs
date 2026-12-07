@@ -49,7 +49,7 @@ fn io_err(e: io::Error) -> EmailError {
 fn smtp_reject(code: u16, line: &str) -> EmailError {
     let retryable = (400..500).contains(&code);
     EmailError {
-        code: "E_DELIVERY_FAILED",
+        code: "E_DELIVERY_FAILED".into(),
         message: format!("smtp rejected ({code}): {}", line.trim()),
         retryable,
     }

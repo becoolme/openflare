@@ -22,6 +22,7 @@
 
 use crate::context::BindingResource;
 use serde::{Deserialize, Serialize};
+use std::borrow::Cow;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -41,6 +42,8 @@ pub const EMAIL_HEADER_VALUE_MAX: usize = 2048;
 pub const EMAIL_HEADERS_MAX_BYTES: usize = 16 * 1024;
 /// Reply envelope is `{messageId}`-sized.
 pub const EMAIL_MAX_RESPONSE_BYTES: usize = 64 * 1024;
+/// Upstream (CF) error codes passed through to the worker.
+const EMAIL_UPSTREAM_CODE_MAX: usize = 64;
 
 // ---- inbound wire types ----
 
@@ -122,7 +125,9 @@ pub struct NormalizedAttachment {
 /// maps it to the `{success:false,error:{code,...}}` envelope.
 #[derive(Clone, Debug)]
 pub struct EmailError {
-    pub code: &'static str,
+    /// Static for every locally-raised error; owned only when an
+    /// upstream adapter passes its own code through.
+    pub code: Cow<'static, str>,
     pub message: String,
     pub retryable: bool,
 }
@@ -130,14 +135,14 @@ pub struct EmailError {
 impl EmailError {
     fn code(code: &'static str, message: impl Into<String>) -> Self {
         Self {
-            code,
+            code: Cow::Borrowed(code),
             message: message.into(),
             retryable: false,
         }
     }
     pub(crate) fn unavailable(message: impl Into<String>) -> Self {
         Self {
-            code: "E_INTERNAL_SERVER_ERROR",
+            code: Cow::Borrowed("E_INTERNAL_SERVER_ERROR"),
             message: message.into(),
             retryable: true,
         }
@@ -511,7 +516,7 @@ impl EmailBackend for ResendBackend {
             401 | 403 => EmailError::unavailable("resend credential rejected"),
             422 => EmailError::code("E_VALIDATION_ERROR", msg_up),
             429 => EmailError {
-                code: "E_RATE_LIMIT_EXCEEDED",
+                code: Cow::Borrowed("E_RATE_LIMIT_EXCEEDED"),
                 message: msg_up,
                 retryable: true,
             },
@@ -585,19 +590,26 @@ impl EmailBackend for CfEmailBackend {
                 .to_string();
             return Ok(id);
         }
-        // CF's own errors already carry codes — pass them through.
+        // CF's own errors already carry codes — pass them through
+        // (bounded, identifier-shaped; anything else falls back).
         let code = v
             .pointer("/errors/0/code_name")
             .and_then(|c| c.as_str())
             .or_else(|| v.pointer("/errors/0/code").and_then(|c| c.as_str()))
-            .unwrap_or("E_DELIVERY_FAILED");
+            .filter(|c| {
+                (1..=EMAIL_UPSTREAM_CODE_MAX).contains(&c.len())
+                    && c.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+            })
+            .map_or(Cow::Borrowed("E_DELIVERY_FAILED"), |c| {
+                Cow::Owned(c.to_string())
+            });
         let message = v
             .pointer("/errors/0/message")
             .and_then(|m| m.as_str())
             .unwrap_or("cloudflare email rejected the send")
             .to_string();
         Err(EmailError {
-            code: Box::leak(code.to_string().into_boxed_str()),
+            code,
             message,
             retryable: status.is_server_error() || status.as_u16() == 429,
         })
