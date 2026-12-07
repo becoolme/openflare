@@ -357,6 +357,158 @@
             }
           ]
         }
+      ],
+      "activityCases": [
+        {
+          "id": "workflow.activity.parallel-waits-and-step",
+          "actions": [
+            {
+              "type": "wait",
+              "id": "a",
+              "expected": 7
+            },
+            {
+              "type": "step",
+              "active": true,
+              "expected": 1
+            },
+            {
+              "type": "wait",
+              "id": "b",
+              "expected": 1
+            },
+            {
+              "type": "step",
+              "active": false,
+              "expected": 7
+            },
+            {
+              "type": "resolve",
+              "id": "a",
+              "expected": 7
+            },
+            {
+              "type": "resolve",
+              "id": "b",
+              "expected": 1
+            }
+          ]
+        },
+        {
+          "id": "workflow.activity.wait-rejection",
+          "actions": [
+            {
+              "type": "wait",
+              "id": "a",
+              "expected": 7
+            },
+            {
+              "type": "reject",
+              "id": "a",
+              "expected": 1
+            }
+          ]
+        },
+        {
+          "id": "workflow.activity.preserve-state-2",
+          "actions": [
+            {
+              "type": "wait",
+              "id": "a",
+              "expected": 7
+            },
+            {
+              "type": "status",
+              "status": 2,
+              "expected": 2
+            },
+            {
+              "type": "resolve",
+              "id": "a",
+              "expected": 2
+            }
+          ]
+        },
+        {
+          "id": "workflow.activity.preserve-state-3",
+          "actions": [
+            {
+              "type": "wait",
+              "id": "a",
+              "expected": 7
+            },
+            {
+              "type": "status",
+              "status": 3,
+              "expected": 3
+            },
+            {
+              "type": "resolve",
+              "id": "a",
+              "expected": 3
+            }
+          ]
+        },
+        {
+          "id": "workflow.activity.preserve-state-4",
+          "actions": [
+            {
+              "type": "wait",
+              "id": "a",
+              "expected": 7
+            },
+            {
+              "type": "status",
+              "status": 4,
+              "expected": 4
+            },
+            {
+              "type": "resolve",
+              "id": "a",
+              "expected": 4
+            }
+          ]
+        },
+        {
+          "id": "workflow.activity.preserve-state-5",
+          "actions": [
+            {
+              "type": "wait",
+              "id": "a",
+              "expected": 7
+            },
+            {
+              "type": "status",
+              "status": 5,
+              "expected": 5
+            },
+            {
+              "type": "resolve",
+              "id": "a",
+              "expected": 5
+            }
+          ]
+        },
+        {
+          "id": "workflow.activity.preserve-state-6",
+          "actions": [
+            {
+              "type": "wait",
+              "id": "a",
+              "expected": 7
+            },
+            {
+              "type": "status",
+              "status": 6,
+              "expected": 6
+            },
+            {
+              "type": "resolve",
+              "id": "a",
+              "expected": 6
+            }
+          ]
+        }
       ]
     },
     {
@@ -5477,7 +5629,220 @@
       },
       "owner": "runtime-metrics",
       "status": "supported"
+    },
+    {
+      "id": "runtime.metrics.live-state.workflow.activity.parallel-waits-and-step",
+      "actions": [
+        {
+          "type": "wait",
+          "id": "a",
+          "expected": 7
+        },
+        {
+          "type": "step",
+          "active": true,
+          "expected": 1
+        },
+        {
+          "type": "wait",
+          "id": "b",
+          "expected": 1
+        },
+        {
+          "type": "step",
+          "active": false,
+          "expected": 7
+        },
+        {
+          "type": "resolve",
+          "id": "a",
+          "expected": 7
+        },
+        {
+          "type": "resolve",
+          "id": "b",
+          "expected": 1
+        }
+      ],
+      "kind": "state-sequence",
+      "layer": "node-unit",
+      "evidenceTest": "scripts/test/workflow-activity.test.mjs",
+      "basis": {
+        "kind": "pinned-protocol",
+        "ref": "of-config/system-workers/workflows/binding.of.worker.js#instanceStatusName"
+      },
+      "owner": "runtime-metrics",
+      "status": "supported"
+    },
+    {
+      "id": "runtime.metrics.live-state.workflow.activity.preserve-state-2",
+      "actions": [
+        {
+          "type": "wait",
+          "id": "a",
+          "expected": 7
+        },
+        {
+          "type": "status",
+          "status": 2,
+          "expected": 2
+        },
+        {
+          "type": "resolve",
+          "id": "a",
+          "expected": 2
+        }
+      ],
+      "kind": "state-sequence",
+      "layer": "node-unit",
+      "evidenceTest": "scripts/test/workflow-activity.test.mjs",
+      "basis": {
+        "kind": "pinned-protocol",
+        "ref": "of-config/system-workers/workflows/binding.of.worker.js#instanceStatusName"
+      },
+      "owner": "runtime-metrics",
+      "status": "supported"
+    },
+    {
+      "id": "runtime.metrics.live-state.workflow.activity.preserve-state-3",
+      "actions": [
+        {
+          "type": "wait",
+          "id": "a",
+          "expected": 7
+        },
+        {
+          "type": "status",
+          "status": 3,
+          "expected": 3
+        },
+        {
+          "type": "resolve",
+          "id": "a",
+          "expected": 3
+        }
+      ],
+      "kind": "state-sequence",
+      "layer": "node-unit",
+      "evidenceTest": "scripts/test/workflow-activity.test.mjs",
+      "basis": {
+        "kind": "pinned-protocol",
+        "ref": "of-config/system-workers/workflows/binding.of.worker.js#instanceStatusName"
+      },
+      "owner": "runtime-metrics",
+      "status": "supported"
+    },
+    {
+      "id": "runtime.metrics.live-state.workflow.activity.preserve-state-4",
+      "actions": [
+        {
+          "type": "wait",
+          "id": "a",
+          "expected": 7
+        },
+        {
+          "type": "status",
+          "status": 4,
+          "expected": 4
+        },
+        {
+          "type": "resolve",
+          "id": "a",
+          "expected": 4
+        }
+      ],
+      "kind": "state-sequence",
+      "layer": "node-unit",
+      "evidenceTest": "scripts/test/workflow-activity.test.mjs",
+      "basis": {
+        "kind": "pinned-protocol",
+        "ref": "of-config/system-workers/workflows/binding.of.worker.js#instanceStatusName"
+      },
+      "owner": "runtime-metrics",
+      "status": "supported"
+    },
+    {
+      "id": "runtime.metrics.live-state.workflow.activity.preserve-state-5",
+      "actions": [
+        {
+          "type": "wait",
+          "id": "a",
+          "expected": 7
+        },
+        {
+          "type": "status",
+          "status": 5,
+          "expected": 5
+        },
+        {
+          "type": "resolve",
+          "id": "a",
+          "expected": 5
+        }
+      ],
+      "kind": "state-sequence",
+      "layer": "node-unit",
+      "evidenceTest": "scripts/test/workflow-activity.test.mjs",
+      "basis": {
+        "kind": "pinned-protocol",
+        "ref": "of-config/system-workers/workflows/binding.of.worker.js#instanceStatusName"
+      },
+      "owner": "runtime-metrics",
+      "status": "supported"
+    },
+    {
+      "id": "runtime.metrics.live-state.workflow.activity.preserve-state-6",
+      "actions": [
+        {
+          "type": "wait",
+          "id": "a",
+          "expected": 7
+        },
+        {
+          "type": "status",
+          "status": 6,
+          "expected": 6
+        },
+        {
+          "type": "resolve",
+          "id": "a",
+          "expected": 6
+        }
+      ],
+      "kind": "state-sequence",
+      "layer": "node-unit",
+      "evidenceTest": "scripts/test/workflow-activity.test.mjs",
+      "basis": {
+        "kind": "pinned-protocol",
+        "ref": "of-config/system-workers/workflows/binding.of.worker.js#instanceStatusName"
+      },
+      "owner": "runtime-metrics",
+      "status": "supported"
+    },
+    {
+      "id": "runtime.metrics.live-state.workflow.activity.wait-rejection",
+      "actions": [
+        {
+          "type": "wait",
+          "id": "a",
+          "expected": 7
+        },
+        {
+          "type": "reject",
+          "id": "a",
+          "expected": 1
+        }
+      ],
+      "kind": "state-sequence",
+      "layer": "node-unit",
+      "evidenceTest": "scripts/test/workflow-activity.test.mjs",
+      "basis": {
+        "kind": "pinned-protocol",
+        "ref": "of-config/system-workers/workflows/binding.of.worker.js#instanceStatusName"
+      },
+      "owner": "runtime-metrics",
+      "status": "supported"
     }
   ],
-  "planDigest": "714dd354c49b2ee7eb0bb5fa7ccac2ae8428f626e679d5ea0f6ad6d6a6b873c5"
+  "planDigest": "118c3b9fff115615041f440954a38f35a4565fc14b6d17f0b6e4dea6c0ca5ecd"
 }

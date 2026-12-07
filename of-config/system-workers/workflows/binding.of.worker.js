@@ -2376,9 +2376,9 @@ var defaultConfig = {
           let disableAllRetryDelays = await this.#state.storage.get(
             MODIFIER_KEYS.DISABLE_ALL_RETRY_DELAYS
           ), disableThisRetryDelay = await this.#state.storage.get(retryDelayDisableKey), disableRetryDelay = disableAllRetryDelays || disableThisRetryDelay;
-          await this.#engine.timeoutHandler.release(this.#engine), await scheduler.wait(
+          await this.#engine.timeoutHandler.release(this.#engine), await this.#engine.ofAwait(() => scheduler.wait(
             disableRetryDelay ? 0 : retryEntryPQ.targetTimestamp - Date.now()
-          ), await this.#engine.timeoutHandler.acquire(this.#engine), this.#engine.priorityQueue.remove({
+          )), await this.#engine.timeoutHandler.acquire(this.#engine), this.#engine.priorityQueue.remove({
             hash: priorityQueueHash,
             type: "retry"
           });
@@ -2680,10 +2680,10 @@ var defaultConfig = {
           }), await this.#engine.timeoutHandler.release(this.#engine);
           {
             let retryPauseSignal = this.#engine.pauseController.signal;
-            await raceAgainstAbort(
+            await this.#engine.ofAwait(() => raceAgainstAbort(
               scheduler.wait(effectiveDuration),
               retryPauseSignal
-            );
+            ));
             let retryStatus = await this.#engine.getStatus();
             if (retryStatus === 2 /* Paused */ || retryStatus === 6 /* WaitingForPause */)
               throw new Error(ABORT_REASONS.USER_PAUSE);
@@ -2750,9 +2750,9 @@ var defaultConfig = {
       let entryPQ = this.#engine.priorityQueue.getFirst(
         (a) => a.hash === cacheKey && a.type === "sleep"
       );
-      entryPQ !== void 0 && (await scheduler.wait(
+      entryPQ !== void 0 && (await this.#engine.ofAwait(() => scheduler.wait(
         disableSleep ? 0 : entryPQ.targetTimestamp - Date.now()
-      ), this.#engine.priorityQueue.remove({ hash: cacheKey, type: "sleep" })), await this.#state.storage.get(sleepLogWrittenKey) == null && (this.#engine.writeLog(
+      )), this.#engine.priorityQueue.remove({ hash: cacheKey, type: "sleep" })), await this.#state.storage.get(sleepLogWrittenKey) == null && (this.#engine.writeLog(
         9 /* SLEEP_COMPLETE */,
         cacheKey,
         sleepNameWithCounter,
@@ -2775,7 +2775,7 @@ var defaultConfig = {
       type: "sleep"
     });
     let pauseSignal = this.#engine.pauseController.signal, sleepDuration = disableSleep ? 0 : duration;
-    await raceAgainstAbort(scheduler.wait(sleepDuration), pauseSignal);
+    await this.#engine.ofAwait(() => raceAgainstAbort(scheduler.wait(sleepDuration), pauseSignal));
     let statusAfterSleep = await this.#engine.getStatus();
     if (statusAfterSleep === 2 /* Paused */ || statusAfterSleep === 6 /* WaitingForPause */)
       throw new Error(ABORT_REASONS.USER_PAUSE);
@@ -2867,13 +2867,13 @@ var defaultConfig = {
       }
       let callbacks = this.#engine.waiters.get(options.type) ?? [];
       callbacks.push([cacheKey, resolve]), this.#engine.waiters.set(options.type, callbacks);
-    }), pauseSignal = this.#engine.pauseController.signal, raceResult = await raceAgainstAbort(
+    }), pauseSignal = this.#engine.pauseController.signal, raceResult = await this.#engine.ofAwait(() => raceAgainstAbort(
       Promise.race([
         eventPromise,
         timeoutEntryPQ !== void 0 ? timeoutPromise(timeoutEntryPQ.targetTimestamp - Date.now(), !1) : timeoutPromise(r(options.timeout), !0)
       ]),
       pauseSignal
-    ).catch(async (error) => {
+    )).catch(async (error) => {
       let callbacks = this.#engine.waiters.get(options.type);
       if (callbacks) {
         let idx = callbacks.findIndex(([key]) => key === cacheKey);
@@ -2917,9 +2917,12 @@ var ENGINE_TIMEOUT = r("5 minutes"), latestGracePeriodTimestamp, GracePeriodSema
         rejectCallback: reject
       });
     }), this.#counter == 0 && (latestGracePeriodTimestamp = void 0), this.#counter += 1;
+    await _engine.ofRefreshActivityStatus();
   }
   async release(engine) {
-    if (this.#counter = Math.max(this.#counter - 1, 0), this.#counter == 0) {
+    this.#counter = Math.max(this.#counter - 1, 0);
+    await engine.ofRefreshActivityStatus();
+    if (this.#counter == 0) {
       this.callback(engine, this.timeoutMs);
       for (let promise of this.#waitingPromises)
         promise.resolveCallback(void 0);
@@ -3993,6 +3996,28 @@ var Engine = class extends DurableObject {
       }))
     };
   }
+  // OF live activity: pending durable waits yield Waiting only when no step
+  // is executing. State writes use the engine transaction, never the scraper.
+  ofPendingWaits = 0;
+  async ofRefreshActivityStatus() {
+    await this.ctx.storage.transaction(async () => {
+      const status = await this.ctx.storage.get(ENGINE_STATUS_KEY);
+      if (status !== 1 && status !== 7) return;
+      const next = this.ofPendingWaits > 0 && !this.timeoutHandler.isRunningStep() ? 7 : 1;
+      if (next !== status) await this.setStatus(this.accountId, this.instanceId, next);
+    });
+  }
+  async ofAwait(run) {
+    this.ofPendingWaits++;
+    try {
+      await this.ofRefreshActivityStatus();
+      return await run();
+    } finally {
+      this.ofPendingWaits--;
+      await this.ofRefreshActivityStatus();
+    }
+  }
+  // OF live activity end.
   async getStatus() {
     if (this.accountId === void 0) {
       let metadata = await this.ctx.storage.get(INSTANCE_METADATA);
@@ -4660,7 +4685,7 @@ ${i}`] = events[i];
     // deleted inside the claim, so this is a no-op there.)
     if (await this.ctx.storage.get(RESTART_PENDING_KEY) !== void 0)
       return;
-    this.isRunning = !0, workflowRunningHandler();
+    this.isRunning = !0, await workflowRunningHandler();
     try {
       let result = await this.env.USER_WORKFLOW.run(
         event,

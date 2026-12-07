@@ -61,6 +61,11 @@ for (const definition of definitions) {
     adapter:definition.adapter,evidenceTest:definition.evidenceTest,basis:row.basis??definition.basis,owner:definition.owner,status:'supported'
   })
 
+  for (const row of definition.activityCases ?? []) cases.push({
+    ...row, id: `${definition.id}.${row.id}`, kind:'state-sequence',layer:'node-unit',
+    evidenceTest:'scripts/test/workflow-activity.test.mjs',basis:definition.basis,owner:definition.owner,status:'supported'
+  })
+
   for (const item of definition.entries ?? []) {
     for (const value of [0, 1, 86399, 86400, -1, 86401, 1.5, '0']) {
       cases.push({

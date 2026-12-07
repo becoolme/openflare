@@ -270,5 +270,157 @@
         }
       ]
     }
+  ],
+  "activityCases": [
+    {
+      "id": "workflow.activity.parallel-waits-and-step",
+      "actions": [
+        {
+          "type": "wait",
+          "id": "a",
+          "expected": 7
+        },
+        {
+          "type": "step",
+          "active": true,
+          "expected": 1
+        },
+        {
+          "type": "wait",
+          "id": "b",
+          "expected": 1
+        },
+        {
+          "type": "step",
+          "active": false,
+          "expected": 7
+        },
+        {
+          "type": "resolve",
+          "id": "a",
+          "expected": 7
+        },
+        {
+          "type": "resolve",
+          "id": "b",
+          "expected": 1
+        }
+      ]
+    },
+    {
+      "id": "workflow.activity.wait-rejection",
+      "actions": [
+        {
+          "type": "wait",
+          "id": "a",
+          "expected": 7
+        },
+        {
+          "type": "reject",
+          "id": "a",
+          "expected": 1
+        }
+      ]
+    },
+    {
+      "id": "workflow.activity.preserve-state-2",
+      "actions": [
+        {
+          "type": "wait",
+          "id": "a",
+          "expected": 7
+        },
+        {
+          "type": "status",
+          "status": 2,
+          "expected": 2
+        },
+        {
+          "type": "resolve",
+          "id": "a",
+          "expected": 2
+        }
+      ]
+    },
+    {
+      "id": "workflow.activity.preserve-state-3",
+      "actions": [
+        {
+          "type": "wait",
+          "id": "a",
+          "expected": 7
+        },
+        {
+          "type": "status",
+          "status": 3,
+          "expected": 3
+        },
+        {
+          "type": "resolve",
+          "id": "a",
+          "expected": 3
+        }
+      ]
+    },
+    {
+      "id": "workflow.activity.preserve-state-4",
+      "actions": [
+        {
+          "type": "wait",
+          "id": "a",
+          "expected": 7
+        },
+        {
+          "type": "status",
+          "status": 4,
+          "expected": 4
+        },
+        {
+          "type": "resolve",
+          "id": "a",
+          "expected": 4
+        }
+      ]
+    },
+    {
+      "id": "workflow.activity.preserve-state-5",
+      "actions": [
+        {
+          "type": "wait",
+          "id": "a",
+          "expected": 7
+        },
+        {
+          "type": "status",
+          "status": 5,
+          "expected": 5
+        },
+        {
+          "type": "resolve",
+          "id": "a",
+          "expected": 5
+        }
+      ]
+    },
+    {
+      "id": "workflow.activity.preserve-state-6",
+      "actions": [
+        {
+          "type": "wait",
+          "id": "a",
+          "expected": 7
+        },
+        {
+          "type": "status",
+          "status": 6,
+          "expected": 6
+        },
+        {
+          "type": "resolve",
+          "id": "a",
+          "expected": 6
+        }
+      ]
+    }
   ]
 }
