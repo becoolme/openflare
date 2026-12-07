@@ -24,9 +24,9 @@ pub use snapshot_protocol::compute_desired::{
     ContainerDeletionDesired as ContainerDeletion, ContainerEnvDesired as EnvDesired,
     ContainerHealthCheckDesired as HealthCheckDesired, ContainerInstanceDesired as InstanceDesired,
     ContainerPortDesired as PortDesired, ContainerPortProtocol as PortProtocol,
-    ContainerRestartPolicy as RestartPolicy, ContainerRouteDesired as RouteDesired,
-    ContainerVolumeDesired as VolumeMountDesired, EgressMode as Egress, HealthCheckKind,
-    NetworkDesired, StandaloneContainerDesired,
+    ContainerPublicTcpDesired as PublicTcpDesired, ContainerRestartPolicy as RestartPolicy,
+    ContainerRouteDesired as RouteDesired, ContainerVolumeDesired as VolumeMountDesired,
+    EgressMode as Egress, HealthCheckKind, NetworkDesired, StandaloneContainerDesired,
 };
 
 /// `<standalone.dir>/assignment.json` — byte-for-byte the serde shape of
@@ -282,12 +282,27 @@ pub fn validate_container(
         }
     }
     for route in &c.routes {
-        if !port_names.contains(route.port_name.as_str()) {
-            return Err("route portName unknown".into());
+        if !c
+            .ports
+            .iter()
+            .any(|p| p.name == route.port_name && p.protocol == PortProtocol::Http)
+        {
+            return Err("route portName must name an http port".into());
         }
         if route.hostname.is_empty() || route.hostname.len() > 253 {
             return Err("route hostname invalid".into());
         }
+    }
+    // Public TCP: structural part only. Entry-level problems are skipped
+    // and reported by `public_tcp_plan`, never a whole-assignment reject.
+    if c.public_tcp.len() > MAX_PORTS {
+        return Err("too many publicTcp entries".into());
+    }
+    if c.public_tcp
+        .iter()
+        .any(|e| !port_names.contains(e.port_name.as_str()))
+    {
+        return Err("publicTcp portName unknown".into());
     }
     if !c.instance.valid() {
         return Err("instance outside platform bounds".into());
@@ -301,6 +316,13 @@ pub fn validate_container(
     if let Some(check) = &c.health_check {
         if !port_names.contains(check.port_name.as_str()) {
             return Err("healthCheck portName unknown".into());
+        }
+        if check.kind == HealthCheckKind::Http
+            && c.ports
+                .iter()
+                .any(|p| p.name == check.port_name && p.protocol != PortProtocol::Http)
+        {
+            return Err("http healthCheck must probe an http port".into());
         }
         match (check.kind, &check.path) {
             (HealthCheckKind::Http, Some(path)) => {
@@ -351,6 +373,71 @@ pub fn validate_container(
     Ok(())
 }
 
+/// One accepted public TCP exposure (`public-tcp.json` entry).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PublicTcpEntry {
+    pub host_port: u16,
+    pub tenant_id: String,
+    pub container_id: String,
+    pub port_name: String,
+    pub allow_cidrs: Vec<String>,
+}
+
+/// One skipped exposure and why (reported in container status).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PublicTcpRejection {
+    pub tenant_id: String,
+    pub container_id: String,
+    pub port_name: String,
+    pub host_port: u16,
+    pub reason: String,
+}
+
+/// Split every `publicTcp` entry of a validated assignment into accepted
+/// and skipped ones. Entry errors (see `PublicTcpDesired::entry_error`),
+/// a second exposure of the same port and a host port already claimed
+/// earlier in the assignment are skipped individually: one bad exposure
+/// never blocks the rest of the cell. Iteration order is the assignment
+/// order, so the first claimant of a host port keeps it deterministically.
+pub fn public_tcp_plan(assignment: &Assignment) -> (Vec<PublicTcpEntry>, Vec<PublicTcpRejection>) {
+    let mut accepted = Vec::new();
+    let mut rejected = Vec::new();
+    let mut host_ports = BTreeSet::new();
+    for tenant in &assignment.tenants {
+        for c in &tenant.standalone_containers {
+            let mut exposed = BTreeSet::new();
+            for e in &c.public_tcp {
+                let reason = if let Some(reason) = e.entry_error(&c.ports) {
+                    Some(reason)
+                } else if !exposed.insert(e.port_name.as_str()) {
+                    Some("port exposed twice")
+                } else if !host_ports.insert(e.host_port) {
+                    Some("hostPort already claimed in this assignment")
+                } else {
+                    None
+                };
+                match reason {
+                    Some(reason) => rejected.push(PublicTcpRejection {
+                        tenant_id: tenant.tenant_id.clone(),
+                        container_id: c.container_id.clone(),
+                        port_name: e.port_name.clone(),
+                        host_port: e.host_port,
+                        reason: reason.into(),
+                    }),
+                    None => accepted.push(PublicTcpEntry {
+                        host_port: e.host_port,
+                        tenant_id: tenant.tenant_id.clone(),
+                        container_id: c.container_id.clone(),
+                        port_name: e.port_name.clone(),
+                        allow_cidrs: e.allow_cidrs.clone(),
+                    }),
+                }
+            }
+        }
+    }
+    (accepted, rejected)
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
@@ -376,6 +463,7 @@ pub(crate) mod tests {
                 protocol: PortProtocol::Http,
             }],
             routes: vec![],
+            public_tcp: vec![],
             instance: InstanceDesired {
                 vcpu_micros: 1_000_000,
                 memory_mib: 512,
@@ -521,6 +609,83 @@ pub(crate) mod tests {
             mutate(&mut c);
             assert!(assignment(vec![c]).validate().is_err(), "{label}");
         }
+    }
+
+    fn tcp_container(id: &str, host_port: u16, cidrs: &[&str]) -> StandaloneContainerDesired {
+        let mut c = container(id, "d1");
+        c.name = id.replace('_', "-");
+        c.ports = vec![PortDesired {
+            name: "pg".into(),
+            container_port: 5432,
+            protocol: PortProtocol::Tcp,
+        }];
+        c.public_tcp = vec![PublicTcpDesired {
+            port_name: "pg".into(),
+            host_port,
+            allow_cidrs: cidrs.iter().map(|s| s.to_string()).collect(),
+        }];
+        c
+    }
+
+    #[test]
+    fn tcp_ports_cannot_be_routed_or_http_probed() {
+        let mut routed = tcp_container("c1", 20000, &["0.0.0.0/0"]);
+        routed.routes.push(RouteDesired {
+            hostname: "db.example.com".into(),
+            port_name: "pg".into(),
+        });
+        assert!(assignment(vec![routed]).validate().is_err());
+        let mut probed = tcp_container("c1", 20000, &["0.0.0.0/0"]);
+        probed.health_check = Some(HealthCheckDesired {
+            kind: HealthCheckKind::Http,
+            port_name: "pg".into(),
+            path: Some("/".into()),
+            interval_secs: 10,
+            timeout_secs: 5,
+            retries: 3,
+            start_period_secs: 0,
+        });
+        assert!(assignment(vec![probed]).validate().is_err());
+        let mut unknown = tcp_container("c1", 20000, &["0.0.0.0/0"]);
+        unknown.public_tcp[0].port_name = "nope".into();
+        assert!(assignment(vec![unknown]).validate().is_err());
+    }
+
+    #[test]
+    fn public_tcp_entries_are_skipped_individually() {
+        let good = tcp_container("c_a", 20000, &["198.51.100.7/32", "2001:db8::/32"]);
+        let dup_host = tcp_container("c_b", 20000, &["0.0.0.0/0"]);
+        let bad_cidr = tcp_container("c_c", 20001, &["198.51.100.7/24"]);
+        let low_port = tcp_container("c_d", 80, &["0.0.0.0/0"]);
+        let empty = tcp_container("c_e", 20002, &[]);
+        let mut http = container("c_f", "d1");
+        http.name = "c-f".into();
+        http.public_tcp = vec![PublicTcpDesired {
+            port_name: "http".into(),
+            host_port: 20003,
+            allow_cidrs: vec!["0.0.0.0/0".into()],
+        }];
+        let a = assignment(vec![good, dup_host, bad_cidr, low_port, empty, http]);
+        a.validate().unwrap();
+        let (accepted, rejected) = public_tcp_plan(&a);
+        assert_eq!(accepted.len(), 1);
+        assert_eq!(accepted[0].container_id, "c_a");
+        assert_eq!(accepted[0].host_port, 20000);
+        let mut reasons: Vec<(&str, &str)> = rejected
+            .iter()
+            .map(|r| (r.container_id.as_str(), r.reason.as_str()))
+            .collect();
+        reasons.sort();
+        assert_eq!(
+            reasons,
+            [
+                ("c_b", "hostPort already claimed in this assignment"),
+                ("c_c", "allowCidrs entry is not a CIDR"),
+                ("c_d", "hostPort below 1024"),
+                ("c_e", "allowCidrs must have 1..=32 entries"),
+                ("c_f", "port is not tcp"),
+            ]
+        );
     }
 
     #[test]

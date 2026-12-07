@@ -17,7 +17,8 @@ const USAGE: &str = "usage: of-container-runner --assignment-dir DIR --render-in
   [--docker-socket PATH (default /var/run/docker.sock)]
   [--runtime runsc|runc (default runsc)] [--allow-runc-single-owner]
   [--socket-gid GID] [--subnet-pool CIDR (default 10.200.0.0/16)]
-  [--dns IPV4]... [--gateway-map-dir DIR] [--enforce-disk-quota] [--reconcile-interval-secs N]
+  [--dns IPV4]... [--gateway-map-dir DIR]
+  [--public-tcp-dir DIR] [--public-tcp-status-file PATH] [--enforce-disk-quota] [--reconcile-interval-secs N]
   [--no-firewall (development only)]";
 
 enum Parsed {
@@ -36,6 +37,8 @@ fn parse_args(args: &[String]) -> Result<Parsed, String> {
     let mut subnet_pool = Pool::default();
     let mut dns = Vec::new();
     let mut gateway_map_dir: Option<PathBuf> = None;
+    let mut public_tcp_dir: Option<PathBuf> = None;
+    let mut public_tcp_status_file: Option<PathBuf> = None;
     let mut enforce_disk_quota = false;
     let mut manage_firewall = true;
     let mut reconcile_interval = Duration::from_secs(2);
@@ -69,6 +72,8 @@ fn parse_args(args: &[String]) -> Result<Parsed, String> {
                     .map_err(|_| "--dns must be an IPv4 address".to_string())?,
             ),
             "--gateway-map-dir" => gateway_map_dir = Some(value()?.into()),
+            "--public-tcp-dir" => public_tcp_dir = Some(value()?.into()),
+            "--public-tcp-status-file" => public_tcp_status_file = Some(value()?.into()),
             "--enforce-disk-quota" => enforce_disk_quota = true,
             "--no-firewall" => manage_firewall = false,
             "--reconcile-interval-secs" => {
@@ -106,6 +111,8 @@ fn parse_args(args: &[String]) -> Result<Parsed, String> {
         manage_firewall,
         dns,
         gateway_map_dir,
+        public_tcp_dir,
+        public_tcp_status_file,
         default_start_grace: Duration::from_secs(5),
     };
     config.validate()?;

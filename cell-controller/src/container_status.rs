@@ -59,6 +59,19 @@ pub struct ContainerStatus {
     pub error: Option<String>,
     #[serde(default)]
     pub instances: Vec<InstanceStatus>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub public_tcp: Vec<PublicTcpExposureStatus>,
+}
+
+/// One `publicTcp` exposure as the runner reports it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PublicTcpExposureStatus {
+    pub port_name: String,
+    pub host_port: u16,
+    pub state: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -322,8 +335,27 @@ mod tests {
                     started_at: Some(1_700_000_000),
                     last_exit: None,
                 }],
+                public_tcp: vec![],
             }],
         }
+    }
+
+    #[test]
+    fn relays_public_tcp_exposures() {
+        let raw = br#"{"revision":3,"containers":[{"tenantId":"t1","containerId":"c1",
+            "deploymentId":"d1","desiredReplicas":1,"readyReplicas":1,"instances":[],
+            "publicTcp":[{"portName":"pg","hostPort":20000,"state":"bind_failed",
+            "error":"in use"}]}]}"#;
+        let parsed: RunnerStatus = serde_json::from_slice(raw).unwrap();
+        let push = StatusPush {
+            observed_at_ms: 1,
+            status: &parsed,
+        };
+        let out = serde_json::to_value(&push).unwrap();
+        assert_eq!(out["containers"][0]["publicTcp"][0]["state"], "bind_failed");
+        assert_eq!(out["containers"][0]["publicTcp"][0]["hostPort"], 20000);
+        let quiet = serde_json::to_value(status(1)).unwrap();
+        assert!(quiet["containers"][0].get("publicTcp").is_none());
     }
 
     #[tokio::test]

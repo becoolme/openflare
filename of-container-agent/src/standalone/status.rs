@@ -27,6 +27,22 @@ pub struct ContainerStatus {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
     pub instances: Vec<InstanceStatus>,
+    /// One entry per `publicTcp` exposure of this container.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub public_tcp: Vec<PublicTcpExposureStatus>,
+}
+
+/// State of one public TCP exposure: `listening`, `pending` (ingress has
+/// not reported yet), `bind_failed`, `skipped` (entry rejected by the
+/// runner) or `unavailable` (public TCP not enabled on this cell).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PublicTcpExposureStatus {
+    pub port_name: String,
+    pub host_port: u16,
+    pub state: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -88,6 +104,7 @@ mod tests {
                 ready_replicas: 0,
                 error: None,
                 instances: vec![],
+                public_tcp: vec![],
             }],
         };
         assert!(writer.write(status.clone()).unwrap());

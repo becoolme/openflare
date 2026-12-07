@@ -226,6 +226,8 @@ fn desired_ack_fixture() {
             container_max_instances: true,
             container_registry_credentials: true,
             standalone_containers: false,
+            container_tcp_ports: false,
+            standalone_containers_public_tcp: None,
             unsafe_eval: true,
             observability: true,
             streaming_tail_consumers: true,
