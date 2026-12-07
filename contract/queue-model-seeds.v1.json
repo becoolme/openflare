@@ -1,0 +1,22 @@
+{
+  "schemaVersion": 1,
+  "description": "Deterministic replay seeds for vrt-sql/tests/queue_model_state.rs. Seeds are inputs to the documented splitmix generator in the test, not recorded implementation output.",
+  "seeds": [
+    {
+      "seed": 7,
+      "length": 120
+    },
+    {
+      "seed": 19,
+      "length": 140
+    },
+    {
+      "seed": 43,
+      "length": 160
+    },
+    {
+      "seed": 101,
+      "length": 130
+    }
+  ]
+}

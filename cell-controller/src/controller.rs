@@ -723,8 +723,7 @@ impl CellController {
         // MIG-4: a converged pod set whose probes still report tenant
         // failures is NOT `APPLIED` — the ack stays `PARTIAL` (fresh
         // revision state ⇒ `applied_landed` is always false here).
-        let failures_for_report =
-            crate::ack::bounded_tenant_failures(tenant_failures);
+        let failures_for_report = crate::ack::bounded_tenant_failures(tenant_failures);
         let status = ack_status(all_ok, &failures_for_report, false);
         let reason = match status {
             AckStatus::Applied => None,
@@ -778,8 +777,7 @@ impl CellController {
             // `probe_tick` re-reports only when the tenant-failure set
             // actually CHANGES; `applied_landed` latches the terminal
             // APPLIED the control plane recorded.
-            if let Some(applied) =
-                &mut self.state.lock().unwrap_or_else(|e| e.into_inner()).applied
+            if let Some(applied) = &mut self.state.lock().unwrap_or_else(|e| e.into_inner()).applied
             {
                 if applied.desired.revision == verified.revision {
                     applied.tenant_failures = failures_for_report.clone();
@@ -989,9 +987,7 @@ impl CellController {
                 }
             }
             Err(AckError::Status(code))
-                if (400..500).contains(&code)
-                    && status == AckStatus::Partial
-                    && pods_ok =>
+                if (400..500).contains(&code) && status == AckStatus::Partial && pods_ok =>
             {
                 self.applied_fallback(build, report.tenant_failures.clone())
                     .await
@@ -1137,7 +1133,7 @@ impl CellController {
                     Some("egress-policy-unavailable".to_string()),
                     Vec::new(),
                     false,
-                        now,
+                    now,
                 )
                 .await;
             self.set_error("egress-policy-unavailable");
@@ -1170,7 +1166,7 @@ impl CellController {
                     Some("egress-policy-unavailable".to_string()),
                     Vec::new(),
                     false,
-                        now,
+                    now,
                 )
                 .await;
             self.set_error("egress-policy-unavailable");
@@ -1343,7 +1339,8 @@ impl CellController {
                 }
             }
         }
-        self.report_tenant_failure_change(tenant_failures, now).await;
+        self.report_tenant_failure_change(tenant_failures, now)
+            .await;
     }
 
     /// MIG-1/MIG-4: re-report when the cell's tenant-failure set changed

@@ -179,8 +179,7 @@ fn sanitize_tenant_failures(raw: Vec<RawTenantFailure>) -> Vec<TenantFailure> {
                 !w.is_empty()
                     && w.len() <= 128
                     && w.bytes().all(|b| {
-                        b.is_ascii_alphanumeric()
-                            || matches!(b, b'_' | b'-' | b'.' | b':')
+                        b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b':')
                     })
             })
             .take(MAX_FAILURE_WORKER_IDS)

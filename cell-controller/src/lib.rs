@@ -21,8 +21,8 @@
 //!   generated NetworkPolicy YAML (interface + memory impl only).
 //! - [`controller`]: the reconcile/cron/probe loops tying it together.
 
-pub mod ae_query;
 pub mod ack;
+pub mod ae_query;
 pub mod alarm_index;
 pub mod alarm_wake;
 pub mod assign;
@@ -32,11 +32,10 @@ pub mod cron;
 pub mod d1_auto;
 pub mod d1ops;
 pub mod execset;
-pub mod kvops;
-pub mod r2ops;
 pub mod fence;
 pub mod file_channel;
 pub mod health;
+pub mod kvops;
 pub mod lease;
 pub mod lease_k8s;
 pub mod logs;
@@ -47,6 +46,7 @@ pub mod pod;
 pub mod prod;
 pub mod queue_dispatch;
 pub mod queueops;
+pub mod r2ops;
 pub mod report;
 pub mod retry;
 pub mod source;

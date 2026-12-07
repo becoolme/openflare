@@ -120,6 +120,13 @@ echo "== vrt-provider: pg-wire session pool (real PostgreSQL) =="
 cargo test --locked -p vrt-provider --test pgproxy_pool \
   -- --test-threads="$THREADS" --nocapture
 
+# sslmode against a real SSL-enabled PostgreSQL 16: pg_stat_ssl evidence
+# that require/disable/prefer produce the transport they promise, plus
+# verify-full CA pinning and SCRAM over TLS. Same skip rules as the pool.
+echo "== vrt-provider: sslmode upstream TLS (real PostgreSQL) =="
+cargo test --locked -p vrt-provider --test pgproxy_tls \
+  -- --test-threads="$THREADS" --nocapture
+
 echo "== tier 2: #[ignore]d test binaries (-- --ignored) =="
 # Each binary is invoked on its own: `--ignored` runs only the ignored
 # tests in it, and targets that need extra resources (PG16, node)

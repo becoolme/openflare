@@ -184,7 +184,8 @@ fn params(do_dir: &Path) -> RuntimeParams {
         deny_outbound: manifest.deny_outbound.clone(),
         facades: manifest.facades.clone(),
         system_workers: manifest.system_workers.clone(),
-        disk_services: vrt_config::resolve_disk_paths(&facade_root(), &manifest.disk_services).unwrap(),
+        disk_services: vrt_config::resolve_disk_paths(&facade_root(), &manifest.disk_services)
+            .unwrap(),
         system_compat_date: "2026-09-08".into(),
         system_compat_flags: vec![
             "experimental".into(),
@@ -287,9 +288,7 @@ fn render_wf_spec(fx: &Fixture, port: u16, gen: u64, module: &str, compat: &str)
                     .iter()
                     .find(|m| m["name"].as_str().unwrap() == module_name)
                     .unwrap_or_else(|| panic!("{service_name}/{module_name} not in manifest"));
-                let src = facade_root()
-                    .join("..")
-                    .join(m["dist"].as_str().unwrap());
+                let src = facade_root().join("..").join(m["dist"].as_str().unwrap());
                 let bytes =
                     std::fs::read(&src).unwrap_or_else(|e| panic!("read {}: {e}", src.display()));
                 let got = format!("{:x}", Sha256::digest(&bytes));
@@ -350,6 +349,7 @@ fn render_wf_spec(fx: &Fixture, port: u16, gen: u64, module: &str, compat: &str)
             .collect(),
         env: BTreeMap::new(),
         base_env: BTreeMap::new(),
+        images_endpoints: Default::default(),
         worker_endpoints: BTreeMap::from([(
             WORKER_ID.to_string(),
             WorkerEndpoint::Tcp(format!("127.0.0.1:{port}").parse().unwrap()),
@@ -974,7 +974,7 @@ async fn serialized_switch_holds_requests_until_new_gen_serves() {
             vec![common::worker(WORKER_ID, "wf.test", "d1")],
         )],
         deletions: vec![],
-};
+    };
     let state = vrt_host::ingress::IngressState::new(
         registry.clone(),
         Duration::from_secs(15),

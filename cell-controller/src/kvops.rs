@@ -301,7 +301,13 @@ impl KvOpsExecutor {
         };
         match self
             .backend
-            .data_put(&p.scope.tenant_id, &p.scope.namespace_id, &key, &value, &options)
+            .data_put(
+                &p.scope.tenant_id,
+                &p.scope.namespace_id,
+                &key,
+                &value,
+                &options,
+            )
             .await
         {
             Ok(()) => done(op, serde_json::json!({ "stored": true })),

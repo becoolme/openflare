@@ -1,0 +1,35 @@
+name: Runtime mutation controls
+
+on:
+  schedule:
+    - cron: '37 3 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  runtime-controls:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-node@v6
+        with: { node-version: 24 }
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-mutants
+      - name: Historical patch sensitivity controls
+        run: node scripts/contract/mutation-controls.mjs
+        env:
+          OPENFLARE_MUTATION_TARGET_DIR: /tmp/openflare-runtime-mutation-target
+      - name: Discover mutation denominator and execute configured sample
+        run: node scripts/contract/cargo-mutants-denominator.mjs --sample
+      - if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: runtime-mutation-reports
+          path: contract/reports/
+          if-no-files-found: error

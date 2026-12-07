@@ -1630,7 +1630,11 @@ vrt_tenant_memory_rss_bytes{{tenant_id="team"}} 1024
         let (_, state) = build_pod_report("pod-0", &exposition(10.0), None, 1_060_000);
         let (report, _) = build_pod_report("pod-0", &exposition(16.0), Some(&state), 1_090_000);
         let duration = &report.workers[0].request_duration;
-        assert!(duration.buckets.iter().all(|b| b.le.is_finite()), "{:?}", duration.buckets);
+        assert!(
+            duration.buckets.iter().all(|b| b.le.is_finite()),
+            "{:?}",
+            duration.buckets
+        );
         let wire = serde_json::to_string(&report).expect("report serializes");
         assert!(!wire.contains("\"le\":null"), "{wire}");
     }

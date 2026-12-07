@@ -44,7 +44,10 @@ pub fn decode_ops_page(rows: Vec<serde_json::Value>) -> DecodedOps {
     let mut out = DecodedOps::default();
     for row in rows {
         if let Some(obj) = row.as_object() {
-            if obj.keys().any(|k| !CELL_OP_KNOWN_KEYS.contains(&k.as_str())) {
+            if obj
+                .keys()
+                .any(|k| !CELL_OP_KNOWN_KEYS.contains(&k.as_str()))
+            {
                 out.unknown_field_rows += 1;
                 tracing::debug!("cell-ops row carries unknown fields — accepted");
             }

@@ -34,7 +34,8 @@
             "httpEtagOk": true
           }
         }
-      }
+      },
+      "id": "s01-put-o1"
     },
     {
       "name": "get o1",
@@ -51,7 +52,8 @@
             "size": 8
           }
         }
-      }
+      },
+      "id": "s02-get-o1"
     },
     {
       "name": "head o1",
@@ -67,7 +69,8 @@
             "etagLen": 32
           }
         }
-      }
+      },
+      "id": "s03-head-o1"
     },
     {
       "name": "get missing \u2192 null",
@@ -79,7 +82,8 @@
         "json": {
           "hit": false
         }
-      }
+      },
+      "id": "s04-get-missing-null"
     },
     {
       "name": "head missing \u2192 null",
@@ -91,7 +95,8 @@
         "json": {
           "meta": null
         }
-      }
+      },
+      "id": "s05-head-missing-null"
     },
     {
       "name": "range read offset=6 length=2",
@@ -108,7 +113,8 @@
             "length": 2
           }
         }
-      }
+      },
+      "id": "s06-range-read-offset-6-length-2"
     },
     {
       "name": "conditional put (if-not-exists) on missing \u2192 written",
@@ -120,7 +126,8 @@
         "json": {
           "written": true
         }
-      }
+      },
+      "id": "s07-conditional-put-if-not-exists-on-missing"
     },
     {
       "name": "conditional put (if-not-exists) on existing \u2192 rejected",
@@ -132,7 +139,8 @@
         "json": {
           "written": false
         }
-      }
+      },
+      "id": "s08-conditional-put-if-not-exists-on-existin"
     },
     {
       "name": "conditional put (if-exists) on existing \u2192 written",
@@ -144,7 +152,8 @@
         "json": {
           "written": true
         }
-      }
+      },
+      "id": "s09-conditional-put-if-exists-on-existing-wr"
     },
     {
       "name": "conditional put (if-exists) on missing \u2192 rejected",
@@ -156,7 +165,8 @@
         "json": {
           "written": false
         }
-      }
+      },
+      "id": "s10-conditional-put-if-exists-on-missing-rej"
     },
     {
       "name": "delete cond",
@@ -174,7 +184,8 @@
         "json": {
           "ok": true
         }
-      }
+      },
+      "id": "s11-delete-cond"
     },
     {
       "name": "seed dir/b1 + dir/sub/c1",
@@ -190,7 +201,8 @@
             "key": "dir/b1"
           }
         }
-      }
+      },
+      "id": "s12-seed-dir-b1-dir-sub-c1"
     },
     {
       "name": "seed dir/sub/c1",
@@ -206,7 +218,8 @@
             "key": "dir/sub/c1"
           }
         }
-      }
+      },
+      "id": "s13-seed-dir-sub-c1"
     },
     {
       "name": "list prefix=dir/",
@@ -222,7 +235,8 @@
           ],
           "truncated": false
         }
-      }
+      },
+      "id": "s14-list-prefix-dir"
     },
     {
       "name": "list delimiter folds subdir",
@@ -237,7 +251,8 @@
           ],
           "truncated": false
         }
-      }
+      },
+      "id": "s15-list-delimiter-folds-subdir"
     }
   ]
 }

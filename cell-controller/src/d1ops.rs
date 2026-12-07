@@ -338,11 +338,9 @@ pub(crate) fn validate_data_plane_endpoint(raw: &str) -> Result<String, String> 
         Err(_) => host == "localhost" || is_cluster_service_host(host),
     };
     if !ok {
-        return Err(
-            "host must be loopback or an in-cluster Service name \
+        return Err("host must be loopback or an in-cluster Service name \
              (<svc>.<ns>.svc[.cluster.local])"
-                .into(),
-        );
+            .into());
     }
     Ok(raw.trim_end_matches('/').to_string())
 }
@@ -353,7 +351,8 @@ fn is_dns1123_label(l: &str) -> bool {
         && b.len() <= 63
         && b[0] != b'-'
         && b[b.len() - 1] != b'-'
-        && b.iter().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || *c == b'-')
+        && b.iter()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || *c == b'-')
 }
 
 fn is_cluster_service_host(host: &str) -> bool {
@@ -814,7 +813,8 @@ impl D1OpsExecutor {
         if dry_run {
             // Dry runs are synchronous: 200 carries the resolved outcome, 409 the typed
             // resolution failure (no target / outside window / bad bookmark).
-            return if status.is_success() && value.get("status") == Some(&serde_json::json!("done")) {
+            return if status.is_success() && value.get("status") == Some(&serde_json::json!("done"))
+            {
                 Ok(value.get("outcome").cloned().unwrap_or(value))
             } else {
                 Err(value
@@ -1466,7 +1466,12 @@ mod tests {
             serde_json::json!({"atMs": 1, "bookmark": "x"}),
         ] {
             let ack = exec
-                .execute(&op(1, D1OpKind::TimeTravel, &"a".repeat(26), payload.clone()))
+                .execute(&op(
+                    1,
+                    D1OpKind::TimeTravel,
+                    &"a".repeat(26),
+                    payload.clone(),
+                ))
                 .await;
             assert_eq!(ack.status, "FAILED", "{payload:?}");
             assert!(
@@ -1497,19 +1502,21 @@ mod tests {
                 axum::Router::new()
                     .route(
                         "/internal/dbs/{id}/time-travel",
-                        axum::routing::post(move |axum::Json(body): axum::Json<serde_json::Value>| {
-                            let posts = posts2.clone();
-                            async move {
-                                assert_eq!(body["atMs"], serde_json::json!(1234));
-                                posts.fetch_add(1, Ordering::SeqCst);
-                                (
-                                    axum::http::StatusCode::ACCEPTED,
-                                    axum::Json(serde_json::json!({
-                                        "status": "accepted", "restoreId": "r1"
-                                    })),
-                                )
-                            }
-                        }),
+                        axum::routing::post(
+                            move |axum::Json(body): axum::Json<serde_json::Value>| {
+                                let posts = posts2.clone();
+                                async move {
+                                    assert_eq!(body["atMs"], serde_json::json!(1234));
+                                    posts.fetch_add(1, Ordering::SeqCst);
+                                    (
+                                        axum::http::StatusCode::ACCEPTED,
+                                        axum::Json(serde_json::json!({
+                                            "status": "accepted", "restoreId": "r1"
+                                        })),
+                                    )
+                                }
+                            },
+                        ),
                     )
                     .route(
                         "/internal/dbs/{id}/time-travel/{rid}",
@@ -1598,7 +1605,10 @@ mod tests {
             ))
             .await;
         assert_eq!(ack.status, "DONE", "{:?}", ack.error);
-        assert_eq!(ack.result.as_ref().unwrap()["resolvedLsn"], serde_json::json!(3));
+        assert_eq!(
+            ack.result.as_ref().unwrap()["resolvedLsn"],
+            serde_json::json!(3)
+        );
     }
 
     #[tokio::test]
@@ -1614,7 +1624,9 @@ mod tests {
                         axum::routing::post(|| async {
                             (
                                 axum::http::StatusCode::ACCEPTED,
-                                axum::Json(serde_json::json!({"status": "accepted", "restoreId": "r1"})),
+                                axum::Json(
+                                    serde_json::json!({"status": "accepted", "restoreId": "r1"}),
+                                ),
                             )
                         }),
                     )
@@ -1725,15 +1737,15 @@ mod tests {
             "",
             "https://vrt-sql.vrt-system.svc:8082", // scheme
             "ftp://vrt-sql.vrt-system.svc:8082",
-            "http://vrt-sql:8082",                  // short name: search-path dependent
+            "http://vrt-sql:8082", // short name: search-path dependent
             "http://vrt-sql.vrt-system:8082",
-            "http://vrt-sql.vrt-system.svc",       // no port
+            "http://vrt-sql.vrt-system.svc", // no port
             "http://vrt-sql.vrt-system.svc:0",
             "http://example.com:8082",
             "http://vrt-sql.vrt-system.svc.example.com:8082",
             "http://vrt-sql.vrt-system.svc.cluster.local.evil.test:8082",
             "http://evil.test/vrt-sql.vrt-system.svc:8082",
-            "http://127.0.0.1.evil.test:8082",       // prefix look-alike
+            "http://127.0.0.1.evil.test:8082", // prefix look-alike
             "http://localhost.evil.test:8082",
             "http://10.0.0.5:8082",
             "http://169.254.169.254:80",
@@ -1768,7 +1780,9 @@ mod tests {
             auto_failover: Vec::new(),
         };
         assert!(D1OpsExecutor::new(&mk("http://vrt-sql.vrt-system.svc:8082")).is_ok());
-        let err = D1OpsExecutor::new(&mk("http://example.com:8082")).err().unwrap();
+        let err = D1OpsExecutor::new(&mk("http://example.com:8082"))
+            .err()
+            .unwrap();
         assert!(err.starts_with("d1sql.endpoint"), "{err}");
         // Secret file stays mandatory for a cluster endpoint (fail closed).
         let missing = D1SqlConfig {
@@ -1974,7 +1988,10 @@ mod tests {
             "writerAddr": "http://vrt-sql-writer-1:8082"
         }))
         .unwrap();
-        assert!(with_addr.get("writerAddr").is_none(), "writerAddr is audit/routing data for the control plane");
+        assert!(
+            with_addr.get("writerAddr").is_none(),
+            "writerAddr is audit/routing data for the control plane"
+        );
         assert!(promote_payload(&serde_json::json!({"expectedEpoch": 2})).is_err());
         assert!(promote_payload(&serde_json::json!({"cmd": "rm"})).is_err());
         assert!(promote_payload(&serde_json::json!({

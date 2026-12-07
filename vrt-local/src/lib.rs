@@ -44,26 +44,27 @@ mod desired;
 pub mod dev;
 pub mod devvars;
 pub mod doctor;
-pub(crate) mod glob;
-pub(crate) mod minimatch;
-pub mod secret_bulk;
+pub mod glob;
 pub mod keys;
 pub mod layout;
 mod lock;
 pub mod logtail;
 pub mod mgmt;
-pub mod plane;
+pub mod minimatch;
 mod oplog;
+pub mod plane;
 mod preflight;
 pub mod preview;
 mod project_cfg;
 pub mod retention;
+pub mod secret_bulk;
 pub use project_cfg::{
-    load_cf_project_config, load_worker_meta, load_worker_meta_for_env,
-    load_worker_meta_for_env_preview, load_worker_meta_for_env_preview_sandbox,
-    load_wrangler_project_config, resolve_d1_migrations_config, resolve_d1_migrations_config_for_create,
-    discover_d1_migration_files, next_d1_migration_number, d1_migration_create_matches,
-    ConfigSandbox, D1MigrationsConfig, MetaSource, WRANGLER_CANDIDATES,
+    d1_migration_create_matches, discover_d1_migration_files, load_cf_project_config,
+    load_worker_meta, load_worker_meta_for_env, load_worker_meta_for_env_preview,
+    load_worker_meta_for_env_preview_sandbox, load_wrangler_project_config,
+    next_d1_migration_number, resolve_d1_migrations_config,
+    resolve_d1_migrations_config_for_create, ConfigSandbox, D1MigrationsConfig, MetaSource,
+    WRANGLER_CANDIDATES,
 };
 pub use worker_pkg::WorkerToml;
 pub mod serve;
@@ -750,11 +751,7 @@ impl VrtLocal {
         // published as a desired document the host cannot load (which
         // would latch the tenant's switch as failed and block the next
         // production deploy).
-        preflight::deploy_preflight(
-            &self.root,
-            &st,
-            Some((&pkg.digest, &pkg.stored_document)),
-        )?;
+        preflight::deploy_preflight(&self.root, &st, Some((&pkg.digest, &pkg.stored_document)))?;
         // 1. artifact(s) first — orphan objects are harmless.
         let object_path = layout::objects_dir(&self.root).join(&pkg.digest);
         vrt_securefs::atomic_write(&object_path, &pkg.stored_document, 0o644)?;
@@ -798,8 +795,7 @@ impl VrtLocal {
         } else {
             None
         };
-        let preview_url_expires_at_unix_s =
-            preview_url.as_ref().map(|u| u.expires_at_unix_s);
+        let preview_url_expires_at_unix_s = preview_url.as_ref().map(|u| u.expires_at_unix_s);
         oplog::append(
             &self.root,
             &oplog::entry(
@@ -1059,9 +1055,7 @@ impl VrtLocal {
                     created_by: v.created_by.clone(),
                     artifact_digest: v.artifact_digest.clone(),
                     config_hash: v.config_hash.clone(),
-                    preview_url_expires_at_unix_s: url
-                        .as_ref()
-                        .map(|u| u.expires_at_unix_s),
+                    preview_url_expires_at_unix_s: url.as_ref().map(|u| u.expires_at_unix_s),
                     preview_url: url.map(|u| u.url),
                 }
             })
@@ -1690,12 +1684,15 @@ fn seed_system_modules(
         let dst_root = out_facade.join(&disk.path);
         let mut stack = vec![src_root.clone()];
         while let Some(dir) = stack.pop() {
-            for entry in std::fs::read_dir(&dir)
-                .map_err(|e| LocalError::Op("seed diskServices", format!("{}: {e}", dir.display())))?
-            {
+            for entry in std::fs::read_dir(&dir).map_err(|e| {
+                LocalError::Op("seed diskServices", format!("{}: {e}", dir.display()))
+            })? {
                 let entry = entry.map_err(|e| LocalError::Io(e))?;
                 let meta = std::fs::symlink_metadata(entry.path()).map_err(|e| {
-                    LocalError::Op("seed diskServices", format!("{}: {e}", entry.path().display()))
+                    LocalError::Op(
+                        "seed diskServices",
+                        format!("{}: {e}", entry.path().display()),
+                    )
                 })?;
                 if meta.file_type().is_symlink() {
                     return Err(LocalError::Layout("diskServices symlink"));

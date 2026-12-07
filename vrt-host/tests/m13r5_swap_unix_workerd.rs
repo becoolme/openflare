@@ -99,7 +99,8 @@ fn params(do_dir: &Path, sock_dir: &Path) -> RuntimeParams {
         deny_outbound: manifest.deny_outbound.clone(),
         facades: manifest.facades.clone(),
         system_workers: manifest.system_workers.clone(),
-        disk_services: vrt_config::resolve_disk_paths(&facade_root(), &manifest.disk_services).unwrap(),
+        disk_services: vrt_config::resolve_disk_paths(&facade_root(), &manifest.disk_services)
+            .unwrap(),
         system_compat_date: "2026-09-08".into(),
         system_compat_flags: vec![
             "experimental".into(),
@@ -216,9 +217,7 @@ fn render_config(work_dir: &Path, tenant_dir: &Path, sock_dir: &Path) -> String 
                     .iter()
                     .find(|m| m["name"].as_str().unwrap() == module_name)
                     .unwrap_or_else(|| panic!("{service_name}/{module_name} not in manifest"));
-                let src = facade_root()
-                    .join("..")
-                    .join(m["dist"].as_str().unwrap());
+                let src = facade_root().join("..").join(m["dist"].as_str().unwrap());
                 let bytes =
                     std::fs::read(&src).unwrap_or_else(|e| panic!("read {}: {e}", src.display()));
                 assert_eq!(format!("{:x}", Sha256::digest(&bytes)), embed.digest);
@@ -333,6 +332,7 @@ fn unix_spec(
         external_addrs: vec![],
         env: BTreeMap::new(),
         base_env: BTreeMap::new(),
+        images_endpoints: Default::default(),
         worker_endpoints: BTreeMap::from([
             (
                 DO_WORKER.to_string(),
@@ -433,7 +433,12 @@ async fn watch_reload_unix_bind_failure_is_fatal_without_preclear() {
 
     let mut boot = boot_twin(&bin, "m13r5x").await;
     assert!(
-        await_marker(&mut boot.lines, "\"socket\":\"sock-", Duration::from_secs(20)).await,
+        await_marker(
+            &mut boot.lines,
+            "\"socket\":\"sock-",
+            Duration::from_secs(20)
+        )
+        .await,
         "twin worker sockets never listened"
     );
 
@@ -513,7 +518,12 @@ async fn watch_reload_unix_succeeds_after_preclear() {
     let sock_dir = boot.sock_dir.clone();
     let tenant_dir = boot.tenant_dir.clone();
     assert!(
-        await_marker(&mut boot.lines, "\"socket\":\"sock-", Duration::from_secs(20)).await,
+        await_marker(
+            &mut boot.lines,
+            "\"socket\":\"sock-",
+            Duration::from_secs(20)
+        )
+        .await,
         "twin worker sockets never listened"
     );
 
@@ -532,7 +542,8 @@ async fn watch_reload_unix_succeeds_after_preclear() {
 
     // Early-flip surface pre-swap: the non-DO worker already answers
     // on the warm gen's unix socket.
-    let (status, body) = http_get_unix(&sock_dir.join(format!("{QC_WORKER}.sock")), "qc.test").await;
+    let (status, body) =
+        http_get_unix(&sock_dir.join(format!("{QC_WORKER}.sock")), "qc.test").await;
     assert_eq!(status, 200, "early-flip worker must serve pre-swap: {body}");
     assert!(body.contains("ok-qc"), "{body}");
 
@@ -542,20 +553,30 @@ async fn watch_reload_unix_succeeds_after_preclear() {
     vrt_securefs::atomic_write(&boot.live_config, boot.final_text.as_bytes(), 0o600).unwrap();
 
     assert!(
-        await_marker(&mut boot.lines, "\"socket\":\"vrt-switch\"", Duration::from_secs(30)).await,
+        await_marker(
+            &mut boot.lines,
+            "\"socket\":\"vrt-switch\"",
+            Duration::from_secs(30)
+        )
+        .await,
         "no vrt-switch listen after pre-cleared swap"
     );
     assert!(pid_alive(pid), "same process survives the execve reload");
 
     // The early-flipped non-DO worker still serves — the reload
     // re-bound its socket and traffic resumes.
-    let (status, body) = http_get_unix(&sock_dir.join(format!("{QC_WORKER}.sock")), "qc.test").await;
-    assert_eq!(status, 200, "early-flip worker must serve post-swap: {body}");
+    let (status, body) =
+        http_get_unix(&sock_dir.join(format!("{QC_WORKER}.sock")), "qc.test").await;
+    assert_eq!(
+        status, 200,
+        "early-flip worker must serve post-swap: {body}"
+    );
     assert!(body.contains("ok-qc"), "{body}");
 
     // The DO worker answers on its re-bound socket and real storage
     // opened only after the marker (single-writer preserved).
-    let (status, body) = http_get_unix(&sock_dir.join(format!("{DO_WORKER}.sock")), "do.test").await;
+    let (status, body) =
+        http_get_unix(&sock_dir.join(format!("{DO_WORKER}.sock")), "do.test").await;
     assert_eq!(status, 200, "DO worker must serve post-marker: {body}");
     assert!(body.contains("ok"), "{body}");
     wait_for(
@@ -567,5 +588,7 @@ async fn watch_reload_unix_succeeds_after_preclear() {
 
     let _ = vrt_host::launch::terminate_child(&mut boot.child, pid, Duration::from_secs(2)).await;
     let _ = std::fs::remove_dir_all(&boot.root);
-    eprintln!("M13R5-UNIX-OK pre-cleared unix rebind: marker, both workers serve, storage split proven");
+    eprintln!(
+        "M13R5-UNIX-OK pre-cleared unix rebind: marker, both workers serve, storage split proven"
+    );
 }

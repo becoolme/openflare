@@ -223,12 +223,7 @@ impl MemoryPodChannel {
     /// pod still processes deliveries normally but PROVES nothing
     /// about the new revision (stuck on an older generation, digest
     /// mismatch). `clear_probe_loaded` restores the applied record.
-    pub fn set_probe_loaded(
-        &self,
-        pod_id: &str,
-        revision: Option<u64>,
-        digest: Option<String>,
-    ) {
+    pub fn set_probe_loaded(&self, pod_id: &str, revision: Option<u64>, digest: Option<String>) {
         self.probe_loaded
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -392,9 +387,15 @@ impl PodChannel for UnavailablePodChannel {
 mod tests {
     #[test]
     fn informational_reason_never_becomes_failure_reason() {
-        assert_eq!(super::failure_reason(Some("hibernated")), "pods-not-applied");
+        assert_eq!(
+            super::failure_reason(Some("hibernated")),
+            "pods-not-applied"
+        );
         assert_eq!(super::failure_reason(None), "pods-not-applied");
-        assert_eq!(super::failure_reason(Some("switch-failed")), "switch-failed");
+        assert_eq!(
+            super::failure_reason(Some("switch-failed")),
+            "switch-failed"
+        );
     }
 
     use super::*;

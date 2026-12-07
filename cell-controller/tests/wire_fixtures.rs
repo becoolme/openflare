@@ -39,12 +39,11 @@ fn check(name: &str, actual: Value) {
         .unwrap();
         return;
     }
-    let committed: Value = serde_json::from_str(
-        &std::fs::read_to_string(&path).unwrap_or_else(|_| {
+    let committed: Value =
+        serde_json::from_str(&std::fs::read_to_string(&path).unwrap_or_else(|_| {
             panic!("fixture {name} missing — run UPDATE_FIXTURES=1 (vrt-sql first)")
-        }),
-    )
-    .unwrap();
+        }))
+        .unwrap();
     assert_eq!(committed, actual, "wire fixture {name} drifted");
 }
 
@@ -83,7 +82,12 @@ fn cell_op_ack_fixtures() {
     check("cell-op-ack-failed.json", v);
 
     // EXPIRED.
-    let v = ack(9, "EXPIRED", None, Some("dispatch deadline passed".to_string()));
+    let v = ack(
+        9,
+        "EXPIRED",
+        None,
+        Some("dispatch deadline passed".to_string()),
+    );
     check("cell-op-ack-expired.json", v);
 
     // An old cell (pre-fix serde output) writes None as null -- that shape is
@@ -126,7 +130,10 @@ fn d1_ack_fixtures() {
         ("d1-wire-unavailable.json", "d1-ack-unavailable.json", 4),
     ] {
         let body = read_committed(wire).get("body").unwrap().clone();
-        check(name, ack(seq, "DONE", Some(normalize_execute_body(body)), None));
+        check(
+            name,
+            ack(seq, "DONE", Some(normalize_execute_body(body)), None),
+        );
     }
 }
 
@@ -149,7 +156,10 @@ fn wf_ack_fixtures() {
     assert_eq!(out["error"]["name"], "WorkflowFatalError");
     assert_eq!(out["error"]["message"], "step blew up");
     assert!(out["error"].get("extra").is_none());
-    check("wf-ack-errored-object.json", ack(6, "DONE", Some(out), None));
+    check(
+        "wf-ack-errored-object.json",
+        ack(6, "DONE", Some(out), None),
+    );
 }
 
 #[test]
@@ -197,6 +207,7 @@ fn desired_ack_fixture() {
             unsafe_eval: true,
             observability: true,
             streaming_tail_consumers: true,
+            tail_consumers: false,
             flagship: true,
             k2: true,
             email: true,
@@ -234,7 +245,10 @@ fn desired_ack_fixture() {
         },
     ]);
     let v = serde_json::to_value(&named).unwrap();
-    assert_eq!(v["tenantFailures"][0]["workerIds"], json!(["w-bad", "w-also-bad"]));
+    assert_eq!(
+        v["tenantFailures"][0]["workerIds"],
+        json!(["w-bad", "w-also-bad"])
+    );
     assert!(
         v["tenantFailures"][1].get("workerIds").is_none(),
         "tenant-wide failure must omit workerIds entirely"
@@ -246,10 +260,16 @@ fn desired_ack_fixture() {
     // is the one that disappears from the wire (used only for the pre-MIG-1 control plane 400 downgrade).
     let mut empty = report.clone();
     empty.tenant_failures = Some(Vec::new());
-    assert_eq!(serde_json::to_value(&empty).unwrap()["tenantFailures"], json!([]));
+    assert_eq!(
+        serde_json::to_value(&empty).unwrap()["tenantFailures"],
+        json!([])
+    );
     let mut stripped = report.clone();
     stripped.tenant_failures = None;
-    assert!(serde_json::to_value(&stripped).unwrap().get("tenantFailures").is_none());
+    assert!(serde_json::to_value(&stripped)
+        .unwrap()
+        .get("tenantFailures")
+        .is_none());
 
     // A reason over 256 UTF-16 units must be truncated -- otherwise the whole ack is
     // rejected with a server 400 and converge is stuck forever (companion fix of RV-R68).
@@ -269,7 +289,7 @@ fn truncation_is_utf16_units_and_never_splits_pairs() {
     assert!(truncated);
     assert_eq!(out.encode_utf16().count(), 64 * 1024); // exactly at the limit
     assert_eq!(out.chars().count(), 32_768); // exactly whole chars -- surrogate pairs are never split
-    // Odd boundary: the next char is 2 units -> not taken, output is under the limit but never mangled.
+                                             // Odd boundary: the next char is 2 units -> not taken, output is under the limit but never mangled.
     let (out, truncated) = truncate_utf16("ab😀cd", 3);
     assert!(truncated);
     assert_eq!(out, "ab");
@@ -350,4 +370,67 @@ fn kv_capability_wire_shape() {
     assert!(!back.worker_loader);
     assert!(!back.quotas);
     assert!(!back.analytics_engine);
+}
+
+#[test]
+fn batched_tail_capability_is_optional_and_has_the_control_plane_wire_name() {
+    let definition: serde_json::Value = serde_json::from_str(include_str!(
+        "../../contract/definitions/runtime-ack-tail-capability.v1.json"
+    ))
+    .unwrap();
+    for case in definition["cases"].as_array().unwrap() {
+        let parsed =
+            serde_json::from_value::<cell_controller::ack::AckCapabilities>(case["input"].clone());
+        assert_eq!(
+            parsed.is_ok(),
+            case["accept"].as_bool().unwrap(),
+            "case {}",
+            case["id"]
+        );
+        if let Ok(caps) = parsed {
+            assert_eq!(caps.tail_consumers, case["value"].as_bool().unwrap());
+            let wire = serde_json::to_value(caps).unwrap();
+            assert_eq!(
+                wire.get("tailConsumers").is_some(),
+                case["emits"].as_bool().unwrap()
+            );
+            assert!(wire.get("tail_consumers").is_none());
+        }
+    }
+}
+
+#[tokio::test]
+async fn definition_driven_meter_sources() {
+    use cell_controller::{
+        file_channel::FilePodSpec,
+        meter::{HttpMeterSource, MeterSourceConfig},
+    };
+    use serde_json::Value;
+    use std::time::Duration;
+
+    let definition: Value = serde_json::from_str(include_str!(
+        "../../contract/definitions/runtime-meter-sources.v1.json"
+    ))
+    .unwrap();
+    for case in definition["cases"].as_array().unwrap() {
+        let parsed = serde_json::from_value::<Vec<MeterSourceConfig>>(case["sources"].clone());
+        if case["parseError"] == true {
+            assert!(parsed.is_err(), "{}", case["id"]);
+            continue;
+        }
+        let pods: Vec<FilePodSpec> =
+            serde_json::from_value(case.get("pods").cloned().unwrap_or(serde_json::json!([])))
+                .unwrap();
+        let result = HttpMeterSource::for_cell(&pods, &parsed.unwrap(), Duration::from_secs(1));
+        if let Some(error) = case["error"].as_str() {
+            assert!(result.err().unwrap().contains(error), "{}", case["id"]);
+        } else {
+            assert_eq!(
+                serde_json::json!(result.unwrap().pod_ids()),
+                case["expected"],
+                "{}",
+                case["id"]
+            );
+        }
+    }
 }

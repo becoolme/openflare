@@ -151,7 +151,8 @@ fn render_spec(fx: &Fixture, port: u16, hb_port: u16, gen: u64, runaway: Runaway
         deny_outbound: manifest.deny_outbound.clone(),
         facades: manifest.facades.clone(),
         system_workers: manifest.system_workers.clone(),
-        disk_services: vrt_config::resolve_disk_paths(&facade_root(), &manifest.disk_services).unwrap(),
+        disk_services: vrt_config::resolve_disk_paths(&facade_root(), &manifest.disk_services)
+            .unwrap(),
         system_compat_date: "2026-09-08".into(),
         system_compat_flags: vec![
             "experimental".into(),
@@ -195,9 +196,7 @@ fn render_spec(fx: &Fixture, port: u16, hb_port: u16, gen: u64, runaway: Runaway
                     .iter()
                     .find(|m| m["name"].as_str().unwrap() == module_name)
                     .unwrap_or_else(|| panic!("{service_name}/{module_name} not in manifest"));
-                let src = facade_root()
-                    .join("..")
-                    .join(m["dist"].as_str().unwrap());
+                let src = facade_root().join("..").join(m["dist"].as_str().unwrap());
                 let bytes =
                     std::fs::read(&src).unwrap_or_else(|e| panic!("read {}: {e}", src.display()));
                 assert_eq!(
@@ -248,6 +247,7 @@ fn render_spec(fx: &Fixture, port: u16, hb_port: u16, gen: u64, runaway: Runaway
             .collect(),
         env: BTreeMap::new(),
         base_env: BTreeMap::new(),
+        images_endpoints: Default::default(),
         worker_endpoints: BTreeMap::from([(
             WORKER_ID.to_string(),
             WorkerEndpoint::Tcp(format!("127.0.0.1:{port}").parse().unwrap()),

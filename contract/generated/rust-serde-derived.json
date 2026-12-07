@@ -1,0 +1,2597 @@
+{
+  "schemaVersion": 1,
+  "source": "snapshot-protocol/src/compute_desired.rs",
+  "sourceRevision": "db73cc776a3968cc27f03db111cba8a73eaa0115",
+  "structs": [
+    {
+      "name": "AnalyticsEngineBinding",
+      "fields": [
+        {
+          "name": "name",
+          "wireName": "name",
+          "type": "String",
+          "optional": false,
+          "serde": {
+            "renames": [],
+            "defaults": false,
+            "skipSerializingIf": [],
+            "denyUnknownFields": false,
+            "tag": null
+          }
+        },
+        {
+          "name": "dataset",
+          "wireName": "dataset",
+          "type": "String",
+          "optional": false,
+          "serde": {
+            "renames": [],
+            "defaults": false,
+            "skipSerializingIf": [],
+            "denyUnknownFields": false,
+            "tag": null
+          }
+        }
+      ]
+    },
+    {
+      "name": "AssetsBinding",
+      "fields": [
+        {
+          "name": "name",
+          "wireName": "name",
+          "type": "String",
+          "optional": false,
+          "serde": {
+            "renames": [],
+            "defaults": false,
+            "skipSerializingIf": [],
+            "denyUnknownFields": false,
+            "tag": null
+          }
+        },
+        {
+          "name": "manifest_digest",
+          "wireName": "manifestDigest",
+          "type": "String",
+          "optional": false,
+          "serde": {
+            "renames": [],
+            "defaults": false,
+            "skipSerializingIf": [],
+            "denyUnknownFields": false,
+            "tag": null
+          }
+        },
+        {
+          "name": "permissions",
+          "wireName": "permissions",
+          "type": "BindingPermissions",
+          "optional": false,
+          "serde": {
+            "renames": [],
+            "defaults": false,
+            "skipSerializingIf": [],
+            "denyUnknownFields": false,
+            "tag": null
+          }
+        },
+        {
+          "name": "assets_first",
+          "wireName": "assetsFirst",
+          "type": "Option<bool>",
+          "optional": true,
+          "serde": {
+            "renames": [],
+            "defaults": true,
+            "skipSerializingIf": [
+              "Option::is_none"
+            ],
+            "denyUnknownFields": false,
+            "tag": null
+          }
+        },
+        {
+          "name": "run_worker_first",
+          "wireName": "runWorkerFirst",
+          "type": "Option<RunWorkerFirst>",
+          "optional": true,
+          "serde": {
+            "renames": [],
+            "defaults": true,
+            "skipSerializingIf": [
+              "Option::is_none"
+            ],
+            "denyUnknownFields": false,
+            "tag": null
+          }
+        },
+        {
+          "name": "base_path",
+          "wireName": "basePath",
+          "type": "Option<String>",
+          "optional": true,
+          "serde": {
+            "renames": [],
+            "defaults": true,
+            "skipSerializingIf": [
+              "Option::is_none"
+            ],
+            "denyUnknownFields": false,
+            "tag": null
+          }
+        }
+      ]
+    },
+    {
+      "name": "BindingPermissions",
+      "fields": [
+        {
+          "name": "read",
+          "wireName": "read",
+          "type": "bool",
+          "optional": false,
+          "serde": {
+            "renames": [],
+            "defaults": false,
+            "skipSerializingIf": [],
+            "denyUnknownFields": false,
+            "tag": null
+          }
+        },
+        {
+          "name": "write",
+          "wireName": "write",
+          "type": "bool",
+          "optional": false,
+          "serde": {
+            "renames": [],
+            "defaults": false,
+            "skipSerializingIf": [],
+            "denyUnknownFields": false,
+            "tag": null
+          }
+        }
+      ]
+    },
+    {
+      "name": "BrowserBinding",
+      "fields": [
+        {
+          "name": "name",
+          "wireName": "name",
+          "type": "String",
+          "optional": false,
+          "serde": {
+            "renames": [],
+            "defaults": false,
+            "skipSerializingIf": [],
+            "denyUnknownFields": false,
+            "tag": null
+          }
+        }
+      ]
+    },
+    {
+      "name": "CacheDesired",
+      "fields": [
+        {
+          "name": "enabled",
+          "wireName": "enabled",
+          "type": "bool",
+          "optional": false,
+          "serde": {
+            "renames": [],
+            "defaults": false,
+            "skipSerializingIf": [],
+            "denyUnknownFields": false,
+            "tag": null
+          }
+        },
+        {
+          "name": "cross_version_cache",
+          "wireName": "crossVersionCache",
+          "type": "bool",
+          "optional": false,
+          "serde": {
+            "renames": [],
+            "defaults": true,
+            "skipSerializingIf": [],
+            "denyUnknownFields": false,
+            "tag": null
+          }
+        },
+        {
+          "name": "key",
+          "wireName": "key",
+          "type": "Option<CacheKeyDesired>",
+          "optional": true,
+          "serde": {
+            "renames": [],
+            "defaults": true,
+            "skipSerializingIf": [
+              "Option::is_none"
+            ],
+            "denyUnknownFields": false,
+            "tag": null
+          }
+        }
+      ]
+    },
+    {
+      "name": "CacheKeyDesired",
+      "fields": [
+        {
+          "name": "include_query",
+          "wireName": "includeQuery",
+          "type": "Vec<String>",
+          "optional": false,
+          "serde": {
+            "renames": [],
+            "defaults": true,
+            "skipSerializingIf": [
+              "Vec::is_empty"
+            ],
+            "denyUnknownFields": false,
+            "tag": null
+          }
+        },
+        {
+          "name": "exclude_query",
+          "wireName": "excludeQuery",
+          "type": "Vec<String>",
+          "optional": false,
+          "serde": {
+            "renames": [],
+            "defaults": true,
+            "skipSerializingIf": [
+              "Vec::is_empty"
+            ],
+            "denyUnknownFields": false,
+            "tag": null
+          }
+        }
+      ]
+    },
+    {
+      "name": "ComputeDesired",
+      "fields": [
+        {
+          "name": "schema_version",
+          "wireName": "schemaVersion",
+          "type": "u8",
+          "optional": false,
+          "serde": {
+            "renames": [],
+            "defaults": false,
+            "skipSerializingIf": [],
+            "denyUnknownFields": false,
+            "tag": null
+          }
+        },
+        {
+          "name": "cell_id",
+          "wireName": "cellId",
+          "type": "String",
+          "optional": false,
+          "serde": {
+            "renames": [],
+            "defaults": false,
+            "skipSerializingIf": [],
+            "denyUnknownFields": false,
+            "tag": null
+          }
+        },
+        {
+          "name": "revision",
+          "wireName": "revision",
+          "type": "u64",
+          "optional": false,
+          "serde": {
+            "renames": [],
+            "defaults": false,
+            "skipSerializingIf": [],
+            "denyUnknownFields": false,
+            "tag": null
+          }
+        },
+        {
+          "name": "tenants",
+          "wireName": "tenants",
+          "type": "Vec<TenantDesired>",
+          "optional": false,
+          "serde": {
+            "renames": [],
+            "defaults": false,
+            "skipSerializingIf": [],
+            "denyUnknownFields": false,
+            "tag": null
+          }
+        },
+        {
+          "name": "deletions",
+          "wireName": "deletions",
+          "type": "Vec<DeletionDesired>",
+          "optional": false,
+          "serde": {
+            "renames": [],
+            "defaults": true,
+            "skipSerializingIf": [
+              "Vec::is_empty"
+            ],
+            "denyUnknownFields": false,
+            "tag": null
+          }
+        }
+      ]
+    },
+    {
+      "name": "ContainerDesired",
+      "fields": [
+        {
+          "name": "class_name",
+          "wireName": "className",
+          "type": "String",
+          "optional": false,
+          "serde": {
+            "renames": [],
+            "defaults": false,
+            "skipSerializingIf": [],
+            "denyUnknownFields": false,
+            "tag": null
+          }
+        },
+        {
+          "name": "scheduling_policy",
+          "wireName": "schedulingPolicy",
+          "type": "ContainerSchedulingPolicy",
+          "optional": false,
+          "serde": {
+            "renames": [],
+            "defaults": false,
+            "skipSerializingIf": [],
+            "denyUnknownFields": false,
+            "tag": null
+          }
+        },
+        {
+          "name": "instance",
+          "wireName": "instance",
+          "type": "Option<ContainerInstanceDesired>",
+          "optional": true,
+          "serde": {
+            "renames": [],
+            "defaults": true,
+            "skipSerializingIf": [
+              "Option::is_none"
+            ],
+            "denyUnknownFields": false,
+            "tag": null
+          }
+        },
+        {
+          "name": "max_instances",
+          "wireName": "maxInstances",
+          "type": "Option<u32>",
+          "optional": true,
+          "serde": {
+            "renames": [],
+            "defaults": true,
+            "skipSerializingIf": [
+              "Option::is_none"
+            ],
+            "denyUnknownFields": false,
+            "tag": null
+          }
+        },
+        {
+          "name": "image_name",
+          "wireName": "imageName",
+          "type": "Option<String>",
+          "optional": true,
+          "serde": {
+            "renames": [],
+            "defaults": true,
+            "skipSerializingIf": [
+              "Option::is_none"
+            ],
+            "denyUnknownFields": false,
+            "tag": null
+          }
+        },
+        {
+          "name": "image_credential_ref",
+          "wireName": "imageCredentialRef",
+          "type": "Option<String>",
+          "optional": true,
+          "serde": {
+            "renames": [],
+            "defaults": true,
+            "skipSerializingIf": [
+              "Option::is_none"
+            ],
+            "denyUnknownFields": false,
+            "tag": null
+          }
+        },
+        {
+          "name": "named_images",
+          "wireName": "namedImages",
+          "type": "Vec<ContainerNamedImageDesired>",
+          "optional": false,
+          "serde": {
+            "renames": [],
+            "defaults": true,
+            "skipSerializingIf": [
+              "Vec::is_empty"
+            ],
+            "denyUnknownFields": false,
+            "tag": null
+          }
+        }
+      ]
+    },
+    {
+      "name": "ContainerInstanceDesired",
+      "fields": [
+        {
+          "name": "vcpu_micros",
+          "wireName": "vcpuMicros",
+          "type": "u32",
+          "optional": false,
+          "serde": {
+            "renames": [],
+            "defaults": false,
+            "skipSerializingIf": [],
+            "denyUnknownFields": false,
+            "tag": null
+          }
+        },
+        {
+          "name": "memory_mib",
+          "wireName": "memoryMib",
+          "type": "u32",
+          "optional": false,
+          "serde": {
+            "renames": [],
+            "defaults": false,
+            "skipSerializingIf": [],
+            "denyUnknownFields": false,
+            "tag": null
+          }
+        },
+        {
+          "name": "disk_mb",
+          "wireName": "diskMb",
+          "type": "u32",
+          "optional": false,
+          "serde": {
+            "renames": [],
+            "defaults": false,
+            "skipSerializingIf": [],
+            "denyUnknownFields": false,
+            "tag": null
+          }
+        }
+      ]
+    },
+    {
+      "name": "ContainerNamedImageDesired",
+      "fields": [
+        {
+          "name": "name",
+          "wireName": "name",
+          "type": "String",
+          "optional": false,
+          "serde": {
+            "renames": [],
+            "defaults": false,
+            "skipSerializingIf": [],
+            "denyUnknownFields": false,
+            "tag": null
+          }
+        },
+        {
+          "name": "image",
+          "wireName": "image",
+          "type": "String",
+          "optional": false,
+          "serde": {
+            "renames": [],
+            "defaults": false,
+            "skipSerializingIf": [],
+            "denyUnknownFields": false,
+            "tag": null
+          }
+        },
+        {
+          "name": "credential_ref",
+          "wireName": "credentialRef",
+          "type": "Option<String>",
+          "optional": true,
+          "serde": {
+            "renames": [],
+            "defaults": true,
+            "skipSerializingIf": [
+              "Option::is_none"
+            ],
+            "denyUnknownFields": false,
+            "tag": null
+          }
+        }
+      ]
+    },
+    {
+      "name": "CronDesired",
+      "fields": [
+        {
+          "name": "schedule_id",
+          "wireName": "scheduleId",
+          "type": "String",
+          "optional": false,
+          "serde": {
+            "renames": [],
+            "defaults": false,
+            "skipSerializingIf": [],
+            "denyUnknownFields": false,
+            "tag": null
+          }
+        },
+        {
+          "name": "expression",
+          "wireName": "expression",
+          "type": "String",
+          "optional": false,
+          "serde": {
+            "renames": [],
+            "defaults": false,
+            "skipSerializingIf": [],
+            "denyUnknownFields": false,
+            "tag": null
+          }
+        }
+      ]
+    },
+    {
+      "name": "D1Binding",
+      "fields": [
+        {
+          "name": "name",
+          "wireName": "name",
+          "type": "String",
+          "optional": false,
+          "serde": {
+            "renames": [],
+            "defaults": false,
+            "skipSerializingIf": [],
+            "denyUnknownFields": false,
+            "tag": null
+          }
+        },
+        {
+          "name": "database_id",
+          "wireName": "databaseId",
+          "type": "String",
+          "optional": false,
+          "serde": {
+            "renames": [],
+            "defaults": false,
+            "skipSerializingIf": [],
+            "denyUnknownFields": false,
+            "tag": null
+          }
+        },
+        {
+          "name": "epoch",
+          "wireName": "epoch",
+          "type": "u64",
+          "optional": false,
+          "serde": {
+            "renames": [],
+            "defaults": true,
+            "skipSerializingIf": [],
+            "denyUnknownFields": false,
+            "tag": null
+          }
+        },
+        {
+          "name": "writer_addr",
+          "wireName": "writerAddr",
+          "type": "Option<String>",
+          "optional": true,
+          "serde": {
+            "renames": [],
+            "defaults": true,
+            "skipSerializingIf": [
+              "Option::is_none"
+            ],
+            "denyUnknownFields": false,
+            "tag": null
+          }
+        },
+        {
+          "name": "permissions",
+          "wireName": "permissions",
+          "type": "BindingPermissions",
+          "optional": false,
+          "serde": {
+            "renames": [],
+            "defaults": false,
+            "skipSerializingIf": [],
+            "denyUnknownFields": false,
+            "tag": null
+          }
+        }
+      ]
+    },
+    {
+      "name": "DeletionDesired",
+      "fields": [
+        {
+          "name": "tenant_id",
+          "wireName": "tenantId",
+          "type": "String",
+          "optional": false,
+          "serde": {
+            "renames": [],
+            "defaults": false,
+            "skipSerializingIf": [],
+            "denyUnknownFields": false,
+            "tag": null
+          }
+        },
+        {
+          "name": "worker_id",
+          "wireName": "workerId",
+          "type": "Option<String>",
+          "optional": true,
+          "serde": {
+            "renames": [],
+            "defaults": true,
+            "skipSerializingIf": [
+              "Option::is_none"
+            ],
+            "denyUnknownFields": false,
+            "tag": null
+          }
+        },
+        {
+          "name": "class_key",
+          "wireName": "classKey",
+          "type": "Option<String>",
+          "optional": true,
+          "serde": {
+            "renames": [],
+            "defaults": true,
+            "skipSerializingIf": [
+              "Option::is_none"
+            ],
+            "denyUnknownFields": false,
+            "tag": null
+          }
+        },
+        {
+          "name": "revision",
+          "wireName": "revision",
+          "type": "u64",
+          "optional": false,
+          "serde": {
+            "renames": [],
+            "defaults": false,
+            "skipSerializingIf": [],
+            "denyUnknownFields": false,
+            "tag": null
+          }
+        }
+      ]
+    },
+    {
+      "name": "DoBindingDesired",
+      "fields": [
+        {
+          "name": "name",
+          "wireName": "name",
+          "type": "String",
+          "optional": false,
+          "serde": {
+            "renames": [],
+            "defaults": false,
+            "skipSerializingIf": [],
+            "denyUnknownFields": false,
+            "tag": null
+          }
+        },
+        {
+          "name": "class_name",
+          "wireName": "className",
+          "type": "String",
+          "optional": false,
+          "serde": {
+            "renames": [],
+            "defaults": false,
+            "skipSerializingIf": [],
+            "denyUnknownFields": false,
+            "tag": null
+          }
+        },
+        {
+          "name": "service_worker_id",
+          "wireName": "serviceWorkerId",
+          "type": "Option<String>",
+          "optional": true,
+          "serde": {
+            "renames": [],
+            "defaults": true,
+            "skipSerializingIf": [
+              "Option::is_none"
+            ],
+            "denyUnknownFields": false,
+            "tag": null
+          }
+        }
+      ]
+    },
+    {
+      "name": "DoClassDesired",
+      "fields": [
+        {
+          "name": "class_name",
+          "wireName": "className",
+          "type": "String",
+          "optional": false,
+          "serde": {
+            "renames": [],
+            "defaults": false,
+            "skipSerializingIf": [],
+            "denyUnknownFields": false,
+            "tag": null
+          }
+        },
+        {
+          "name": "unique_key",
+          "wireName": "uniqueKey",
+          "type": "String",
+          "optional": false,
+          "serde": {
+            "renames": [],
+            "defaults": false,
+            "skipSerializingIf": [],
+            "denyUnknownFields": false,
+            "tag": null
+          }
+        },
+        {
+          "name": "enable_sql",
+          "wireName": "enableSql",
+          "type": "bool",
+          "optional": false,
+          "serde": {
+            "renames": [],
+            "defaults": false,
+            "skipSerializingIf": [],
+            "denyUnknownFields": false,
+            "tag": null
+          }
+        },
+        {
+          "name": "from_worker_id",
+          "wireName": "fromWorkerId",
+          "type": "Option<String>",
+          "optional": true,
+          "serde": {
+            "renames": [],
+            "defaults": true,
+            "skipSerializingIf": [
+              "Option::is_none"
+            ],
+            "denyUnknownFields": false,
+            "tag": null
+          }
+        }
+      ]
+    },
+    {
+      "name": "FlagshipAppDesired",
+      "fields": [
+        {
+          "name": "app_id",
+          "wireName": "appId",
+          "type": "String",
+          "optional": false,
+          "serde": {
+            "renames": [],
+            "defaults": false,
+            "skipSerializingIf": [],
+            "denyUnknownFields": false,
+            "tag": null
+          }
+        },
+        {
+          "name": "config",
+          "wireName": "config",
+          "type": "String",
+          "optional": false,
+          "serde": {
+            "renames": [],
+            "defaults": false,
+            "skipSerializingIf": [],
+            "denyUnknownFields": false,
+            "tag": null
+          }
+        }
+      ]
+    },
+    {
+      "name": "FlagshipBinding",
+      "fields": [
+        {
+          "name": "name",
+          "wireName": "name",
+          "type": "String",
+          "optional": false,
+          "serde": {
+            "renames": [],
+            "defaults": false,
+            "skipSerializingIf": [],
+            "denyUnknownFields": false,
+            "tag": null
+          }
+        },
+        {
+          "name": "app_id",
+          "wireName": "appId",
+          "type": "String",
+          "optional": false,
+          "serde": {
+            "renames": [],
+            "defaults": false,
+            "skipSerializingIf": [],
+            "denyUnknownFields": false,
+            "tag": null
+          }
+        }
+      ]
+    },
+    {
+      "name": "HyperdriveBinding",
+      "fields": [
+        {
+          "name": "name",
+          "wireName": "name",
+          "type": "String",
+          "optional": false,
+          "serde": {
+            "renames": [],
+            "defaults": false,
+            "skipSerializingIf": [],
+            "denyUnknownFields": false,
+            "tag": null
+          }
+        },
+        {
+          "name": "binding_id",
+          "wireName": "bindingId",
+          "type": "String",
+          "optional": false,
+          "serde": {
+            "renames": [],
+            "defaults": false,
+            "skipSerializingIf": [],
+            "denyUnknownFields": false,
+            "tag": null
+          }
+        },
+        {
+          "name": "synthetic_host",
+          "wireName": "syntheticHost",
+          "type": "String",
+          "optional": false,
+          "serde": {
+            "renames": [],
+            "defaults": false,
+            "skipSerializingIf": [],
+            "denyUnknownFields": false,
+            "tag": null
+          }
+        },
+        {
+          "name": "credential_ref",
+          "wireName": "credentialRef",
+          "type": "String",
+          "optional": false,
+          "serde": {
+            "renames": [],
+            "defaults": false,
+            "skipSerializingIf": [],
+            "denyUnknownFields": false,
+            "tag": null
+          }
+        },
+        {
+          "name": "permissions",
+          "wireName": "permissions",
+          "type": "BindingPermissions",
+          "optional": false,
+          "serde": {
+            "renames": [],
+            "defaults": false,
+            "skipSerializingIf": [],
+            "denyUnknownFields": false,
+            "tag": null
+          }
+        }
+      ]
+    },
+    {
+      "name": "ImagesBinding",
+      "fields": [
+        {
+          "name": "name",
+          "wireName": "name",
+          "type": "String",
+          "optional": false,
+          "serde": {
+            "renames": [],
+            "defaults": false,
+            "skipSerializingIf": [],
+            "denyUnknownFields": false,
+            "tag": null
+          }
+        }
+      ]
+    },
+    {
+      "name": "K2Binding",
+      "fields": [
+        {
+          "name": "name",
+          "wireName": "name",
+          "type": "String",
+          "optional": false,
+          "serde": {
+            "renames": [],
+            "defaults": false,
+            "skipSerializingIf": [],
+            "denyUnknownFields": false,
+            "tag": null
+          }
+        },
+        {
+          "name": "stream_id",
+          "wireName": "streamId",
+          "type": "String",
+          "optional": false,
+          "serde": {
+            "renames": [],
+            "defaults": false,
+            "skipSerializingIf": [],
+            "denyUnknownFields": false,
+            "tag": null
+          }
+        },
+        {
+          "name": "permissions",
+          "wireName": "permissions",
+          "type": "BindingPermissions",
+          "optional": false,
+          "serde": {
+            "renames": [],
+            "defaults": false,
+            "skipSerializingIf": [],
+            "denyUnknownFields": false,
+            "tag": null
+          }
+        }
+      ]
+    },
+    {
+      "name": "KvBinding",
+      "fields": [
+        {
+          "name": "name",
+          "wireName": "name",
+          "type": "String",
+          "optional": false,
+          "serde": {
+            "renames": [],
+            "defaults": false,
+            "skipSerializingIf": [],
+            "denyUnknownFields": false,
+            "tag": null
+          }
+        },
+        {
+          "name": "namespace_id",
+          "wireName": "namespaceId",
+          "type": "String",
+          "optional": false,
+          "serde": {
+            "renames": [],
+            "defaults": false,
+            "skipSerializingIf": [],
+            "denyUnknownFields": false,
+            "tag": null
+          }
+        },
+        {
+          "name": "permissions",
+          "wireName": "permissions",
+          "type": "BindingPermissions",
+          "optional": false,
+          "serde": {
+            "renames": [],
+            "defaults": false,
+            "skipSerializingIf": [],
+            "denyUnknownFields": false,
+            "tag": null
+          }
+        }
+      ]
+    },
+    {
+      "name": "ObservabilityDesired",
+      "fields": [
+        {
+          "name": "enabled",
+          "wireName": "enabled",
+          "type": "bool",
+          "optional": false,
+          "serde": {
+            "renames": [],
+            "defaults": false,
+            "skipSerializingIf": [],
+            "denyUnknownFields": false,
+            "tag": null
+          }
+        },
+        {
+          "name": "logs_enabled",
+          "wireName": "logsEnabled",
+          "type": "bool",
+          "optional": false,
+          "serde": {
+            "renames": [],
+            "defaults": false,
+            "skipSerializingIf": [],
+            "denyUnknownFields": false,
+            "tag": null
+          }
+        },
+        {
+          "name": "head_sampling_rate_ppm",
+          "wireName": "headSamplingRatePpm",
+          "type": "u32",
+          "optional": false,
+          "serde": {
+            "renames": [],
+            "defaults": false,
+            "skipSerializingIf": [],
+            "denyUnknownFields": false,
+            "tag": null
+          }
+        },
+        {
+          "name": "invocation_logs",
+          "wireName": "invocationLogs",
+          "type": "bool",
+          "optional": false,
+          "serde": {
+            "renames": [],
+            "defaults": false,
+            "skipSerializingIf": [],
+            "denyUnknownFields": false,
+            "tag": null
+          }
+        }
+      ]
+    },
+    {
+      "name": "PgBinding",
+      "fields": [
+        {
+          "name": "name",
+          "wireName": "name",
+          "type": "String",
+          "optional": false,
+          "serde": {
+            "renames": [],
+            "defaults": false,
+            "skipSerializingIf": [],
+            "denyUnknownFields": false,
+            "tag": null
+          }
+        },
+        {
+          "name": "database_id",
+          "wireName": "databaseId",
+          "type": "String",
+          "optional": false,
+          "serde": {
+            "renames": [],
+            "defaults": false,
+            "skipSerializingIf": [],
+            "denyUnknownFields": false,
+            "tag": null
+          }
+        },
+        {
+          "name": "credential_ref",
+          "wireName": "credentialRef",
+          "type": "String",
+          "optional": false,
+          "serde": {
+            "renames": [],
+            "defaults": true,
+            "skipSerializingIf": [],
+            "denyUnknownFields": false,
+            "tag": null
+          }
+        },
+        {
+          "name": "permissions",
+          "wireName": "permissions",
+          "type": "BindingPermissions",
+          "optional": false,
+          "serde": {
+            "renames": [],
+            "defaults": false,
+            "skipSerializingIf": [],
+            "denyUnknownFields": false,
+            "tag": null
+          }
+        }
+      ]
+    },
+    {
+      "name": "PreviewDesired",
+      "fields": [
+        {
+          "name": "worker_id",
+          "wireName": "workerId",
+          "type": "String",
+          "optional": false,
+          "serde": {
+            "renames": [],
+            "defaults": false,
+            "skipSerializingIf": [],
+            "denyUnknownFields": false,
+            "tag": null
+          }
+        },
+        {
+          "name": "version_id",
+          "wireName": "versionId",
+          "type": "String",
+          "optional": false,
+          "serde": {
+            "renames": [],
+            "defaults": false,
+            "skipSerializingIf": [],
+            "denyUnknownFields": false,
+            "tag": null
+          }
+        }
+      ]
+    },
+    {
+      "name": "QueueBinding",
+      "fields": [
+        {
+          "name": "name",
+          "wireName": "name",
+          "type": "String",
+          "optional": false,
+          "serde": {
+            "renames": [],
+            "defaults": false,
+            "skipSerializingIf": [],
+            "denyUnknownFields": false,
+            "tag": null
+          }
+        },
+        {
+          "name": "queue_id",
+          "wireName": "queueId",
+          "type": "String",
+          "optional": false,
+          "serde": {
+            "renames": [],
+            "defaults": false,
+            "skipSerializingIf": [],
+            "denyUnknownFields": false,
+            "tag": null
+          }
+        },
+        {
+          "name": "queue_name",
+          "wireName": "queueName",
+          "type": "String",
+          "optional": false,
+          "serde": {
+            "renames": [],
+            "defaults": false,
+            "skipSerializingIf": [],
+            "denyUnknownFields": false,
+            "tag": null
+          }
+        },
+        {
+          "name": "permissions",
+          "wireName": "permissions",
+          "type": "BindingPermissions",
+          "optional": false,
+          "serde": {
+            "renames": [],
+            "defaults": false,
+            "skipSerializingIf": [],
+            "denyUnknownFields": false,
+            "tag": null
+          }
+        },
+        {
+          "name": "delivery_delay_seconds",
+          "wireName": "deliveryDelaySeconds",
+          "type": "Option<u32>",
+          "optional": true,
+          "serde": {
+            "renames": [],
+            "defaults": true,
+            "skipSerializingIf": [
+              "Option::is_none"
+            ],
+            "denyUnknownFields": false,
+            "tag": null
+          }
+        }
+      ]
+    },
+    {
+      "name": "QueueConsumerDesired",
+      "fields": [
+        {
+          "name": "queue_id",
+          "wireName": "queueId",
+          "type": "String",
+          "optional": false,
+          "serde": {
+            "renames": [],
+            "defaults": false,
+            "skipSerializingIf": [],
+            "denyUnknownFields": false,
+            "tag": null
+          }
+        },
+        {
+          "name": "queue_name",
+          "wireName": "queueName",
+          "type": "String",
+          "optional": false,
+          "serde": {
+            "renames": [],
+            "defaults": false,
+            "skipSerializingIf": [],
+            "denyUnknownFields": false,
+            "tag": null
+          }
+        },
+        {
+          "name": "dead_letter_queue_id",
+          "wireName": "deadLetterQueueId",
+          "type": "Option<String>",
+          "optional": true,
+          "serde": {
+            "renames": [],
+            "defaults": false,
+            "skipSerializingIf": [],
+            "denyUnknownFields": false,
+            "tag": null
+          }
+        },
+        {
+          "name": "max_batch_size",
+          "wireName": "maxBatchSize",
+          "type": "Option<u32>",
+          "optional": true,
+          "serde": {
+            "renames": [],
+            "defaults": false,
+            "skipSerializingIf": [],
+            "denyUnknownFields": false,
+            "tag": null
+          }
+        },
+        {
+          "name": "max_batch_timeout_secs",
+          "wireName": "maxBatchTimeoutSecs",
+          "type": "Option<u32>",
+          "optional": true,
+          "serde": {
+            "renames": [],
+            "defaults": false,
+            "skipSerializingIf": [],
+            "denyUnknownFields": false,
+            "tag": null
+          }
+        },
+        {
+          "name": "max_retries",
+          "wireName": "maxRetries",
+          "type": "Option<u32>",
+          "optional": true,
+          "serde": {
+            "renames": [],
+            "defaults": false,
+            "skipSerializingIf": [],
+            "denyUnknownFields": false,
+            "tag": null
+          }
+        },
+        {
+          "name": "retry_delay_secs",
+          "wireName": "retryDelaySecs",
+          "type": "Option<u32>",
+          "optional": true,
+          "serde": {
+            "renames": [],
+            "defaults": false,
+            "skipSerializingIf": [],
+            "denyUnknownFields": false,
+            "tag": null
+          }
+        },
+        {
+          "name": "max_concurrency",
+          "wireName": "maxConcurrency",
+          "type": "Option<u32>",
+          "optional": true,
+          "serde": {
+            "renames": [],
+            "defaults": false,
+            "skipSerializingIf": [],
+            "denyUnknownFields": false,
+            "tag": null
+          }
+        }
+      ]
+    },
+    {
+      "name": "R2Binding",
+      "fields": [
+        {
+          "name": "name",
+          "wireName": "name",
+          "type": "String",
+          "optional": false,
+          "serde": {
+            "renames": [],
+            "defaults": false,
+            "skipSerializingIf": [],
+            "denyUnknownFields": false,
+            "tag": null
+          }
+        },
+        {
+          "name": "bucket",
+          "wireName": "bucket",
+          "type": "String",
+          "optional": false,
+          "serde": {
+            "renames": [],
+            "defaults": false,
+            "skipSerializingIf": [],
+            "denyUnknownFields": false,
+            "tag": null
+          }
+        },
+        {
+          "name": "permissions",
+          "wireName": "permissions",
+          "type": "BindingPermissions",
+          "optional": false,
+          "serde": {
+            "renames": [],
+            "defaults": false,
+            "skipSerializingIf": [],
+            "denyUnknownFields": false,
+            "tag": null
+          }
+        }
+      ]
+    },
+    {
+      "name": "RatelimitBinding",
+      "fields": [
+        {
+          "name": "name",
+          "wireName": "name",
+          "type": "String",
+          "optional": false,
+          "serde": {
+            "renames": [],
+            "defaults": false,
+            "skipSerializingIf": [],
+            "denyUnknownFields": false,
+            "tag": null
+          }
+        },
+        {
+          "name": "namespace_id",
+          "wireName": "namespaceId",
+          "type": "String",
+          "optional": false,
+          "serde": {
+            "renames": [],
+            "defaults": false,
+            "skipSerializingIf": [],
+            "denyUnknownFields": false,
+            "tag": null
+          }
+        },
+        {
+          "name": "limit",
+          "wireName": "limit",
+          "type": "u64",
+          "optional": false,
+          "serde": {
+            "renames": [],
+            "defaults": false,
+            "skipSerializingIf": [],
+            "denyUnknownFields": false,
+            "tag": null
+          }
+        },
+        {
+          "name": "period",
+          "wireName": "period",
+          "type": "u64",
+          "optional": false,
+          "serde": {
+            "renames": [],
+            "defaults": false,
+            "skipSerializingIf": [],
+            "denyUnknownFields": false,
+            "tag": null
+          }
+        }
+      ]
+    },
+    {
+      "name": "RouteDesired",
+      "fields": [
+        {
+          "name": "hostname",
+          "wireName": "hostname",
+          "type": "String",
+          "optional": false,
+          "serde": {
+            "renames": [],
+            "defaults": false,
+            "skipSerializingIf": [],
+            "denyUnknownFields": false,
+            "tag": null
+          }
+        }
+      ]
+    },
+    {
+      "name": "SecretBinding",
+      "fields": [
+        {
+          "name": "name",
+          "wireName": "name",
+          "type": "String",
+          "optional": false,
+          "serde": {
+            "renames": [],
+            "defaults": false,
+            "skipSerializingIf": [],
+            "denyUnknownFields": false,
+            "tag": null
+          }
+        },
+        {
+          "name": "secret_ref",
+          "wireName": "secretRef",
+          "type": "String",
+          "optional": false,
+          "serde": {
+            "renames": [],
+            "defaults": false,
+            "skipSerializingIf": [],
+            "denyUnknownFields": false,
+            "tag": null
+          }
+        }
+      ]
+    },
+    {
+      "name": "SecretsStoreBinding",
+      "fields": [
+        {
+          "name": "name",
+          "wireName": "name",
+          "type": "String",
+          "optional": false,
+          "serde": {
+            "renames": [],
+            "defaults": false,
+            "skipSerializingIf": [],
+            "denyUnknownFields": false,
+            "tag": null
+          }
+        },
+        {
+          "name": "store_id",
+          "wireName": "storeId",
+          "type": "String",
+          "optional": false,
+          "serde": {
+            "renames": [],
+            "defaults": false,
+            "skipSerializingIf": [],
+            "denyUnknownFields": false,
+            "tag": null
+          }
+        },
+        {
+          "name": "secret_name",
+          "wireName": "secretName",
+          "type": "String",
+          "optional": false,
+          "serde": {
+            "renames": [],
+            "defaults": false,
+            "skipSerializingIf": [],
+            "denyUnknownFields": false,
+            "tag": null
+          }
+        },
+        {
+          "name": "secret_ref",
+          "wireName": "secretRef",
+          "type": "String",
+          "optional": false,
+          "serde": {
+            "renames": [],
+            "defaults": false,
+            "skipSerializingIf": [],
+            "denyUnknownFields": false,
+            "tag": null
+          }
+        }
+      ]
+    },
+    {
+      "name": "SendEmailBinding",
+      "fields": [
+        {
+          "name": "name",
+          "wireName": "name",
+          "type": "String",
+          "optional": false,
+          "serde": {
+            "renames": [],
+            "defaults": false,
+            "skipSerializingIf": [],
+            "denyUnknownFields": false,
+            "tag": null
+          }
+        },
+        {
+          "name": "destination_address",
+          "wireName": "destinationAddress",
+          "type": "Option<String>",
+          "optional": true,
+          "serde": {
+            "renames": [],
+            "defaults": true,
+            "skipSerializingIf": [
+              "Option::is_none"
+            ],
+            "denyUnknownFields": false,
+            "tag": null
+          }
+        },
+        {
+          "name": "allowed_destination_addresses",
+          "wireName": "allowedDestinationAddresses",
+          "type": "Vec<String>",
+          "optional": false,
+          "serde": {
+            "renames": [],
+            "defaults": true,
+            "skipSerializingIf": [
+              "Vec::is_empty"
+            ],
+            "denyUnknownFields": false,
+            "tag": null
+          }
+        },
+        {
+          "name": "allowed_sender_addresses",
+          "wireName": "allowedSenderAddresses",
+          "type": "Vec<String>",
+          "optional": false,
+          "serde": {
+            "renames": [],
+            "defaults": true,
+            "skipSerializingIf": [
+              "Vec::is_empty"
+            ],
+            "denyUnknownFields": false,
+            "tag": null
+          }
+        },
+        {
+          "name": "permissions",
+          "wireName": "permissions",
+          "type": "BindingPermissions",
+          "optional": false,
+          "serde": {
+            "renames": [],
+            "defaults": false,
+            "skipSerializingIf": [],
+            "denyUnknownFields": false,
+            "tag": null
+          }
+        }
+      ]
+    },
+    {
+      "name": "ServiceBinding",
+      "fields": [
+        {
+          "name": "name",
+          "wireName": "name",
+          "type": "String",
+          "optional": false,
+          "serde": {
+            "renames": [],
+            "defaults": false,
+            "skipSerializingIf": [],
+            "denyUnknownFields": false,
+            "tag": null
+          }
+        },
+        {
+          "name": "worker_id",
+          "wireName": "workerId",
+          "type": "String",
+          "optional": false,
+          "serde": {
+            "renames": [],
+            "defaults": false,
+            "skipSerializingIf": [],
+            "denyUnknownFields": false,
+            "tag": null
+          }
+        },
+        {
+          "name": "entrypoint",
+          "wireName": "entrypoint",
+          "type": "Option<String>",
+          "optional": true,
+          "serde": {
+            "renames": [],
+            "defaults": true,
+            "skipSerializingIf": [
+              "Option::is_none"
+            ],
+            "denyUnknownFields": false,
+            "tag": null
+          }
+        },
+        {
+          "name": "props",
+          "wireName": "props",
+          "type": "Option<Value>",
+          "optional": true,
+          "serde": {
+            "renames": [],
+            "defaults": false,
+            "skipSerializingIf": [],
+            "denyUnknownFields": false,
+            "tag": null
+          }
+        }
+      ]
+    },
+    {
+      "name": "TailConsumerDesired",
+      "fields": [
+        {
+          "name": "worker_id",
+          "wireName": "workerId",
+          "type": "String",
+          "optional": false,
+          "serde": {
+            "renames": [],
+            "defaults": false,
+            "skipSerializingIf": [],
+            "denyUnknownFields": false,
+            "tag": null
+          }
+        }
+      ]
+    },
+    {
+      "name": "TenantDesired",
+      "fields": [
+        {
+          "name": "tenant_id",
+          "wireName": "tenantId",
+          "type": "String",
+          "optional": false,
+          "serde": {
+            "renames": [],
+            "defaults": false,
+            "skipSerializingIf": [],
+            "denyUnknownFields": false,
+            "tag": null
+          }
+        },
+        {
+          "name": "workers",
+          "wireName": "workers",
+          "type": "Vec<WorkerDesired>",
+          "optional": false,
+          "serde": {
+            "renames": [],
+            "defaults": false,
+            "skipSerializingIf": [],
+            "denyUnknownFields": false,
+            "tag": null
+          }
+        },
+        {
+          "name": "flagship_apps",
+          "wireName": "flagshipApps",
+          "type": "Vec<FlagshipAppDesired>",
+          "optional": false,
+          "serde": {
+            "renames": [],
+            "defaults": true,
+            "skipSerializingIf": [
+              "Vec::is_empty"
+            ],
+            "denyUnknownFields": false,
+            "tag": null
+          }
+        }
+      ]
+    },
+    {
+      "name": "UnsafeEvalBinding",
+      "fields": [
+        {
+          "name": "name",
+          "wireName": "name",
+          "type": "String",
+          "optional": false,
+          "serde": {
+            "renames": [],
+            "defaults": false,
+            "skipSerializingIf": [],
+            "denyUnknownFields": false,
+            "tag": null
+          }
+        }
+      ]
+    },
+    {
+      "name": "VarBinding",
+      "fields": [
+        {
+          "name": "name",
+          "wireName": "name",
+          "type": "String",
+          "optional": false,
+          "serde": {
+            "renames": [],
+            "defaults": false,
+            "skipSerializingIf": [],
+            "denyUnknownFields": false,
+            "tag": null
+          }
+        },
+        {
+          "name": "var_ref",
+          "wireName": "varRef",
+          "type": "String",
+          "optional": false,
+          "serde": {
+            "renames": [],
+            "defaults": false,
+            "skipSerializingIf": [],
+            "denyUnknownFields": false,
+            "tag": null
+          }
+        }
+      ]
+    },
+    {
+      "name": "VectorizeBinding",
+      "fields": [
+        {
+          "name": "name",
+          "wireName": "name",
+          "type": "String",
+          "optional": false,
+          "serde": {
+            "renames": [],
+            "defaults": false,
+            "skipSerializingIf": [],
+            "denyUnknownFields": false,
+            "tag": null
+          }
+        },
+        {
+          "name": "index_id",
+          "wireName": "indexId",
+          "type": "String",
+          "optional": false,
+          "serde": {
+            "renames": [],
+            "defaults": false,
+            "skipSerializingIf": [],
+            "denyUnknownFields": false,
+            "tag": null
+          }
+        },
+        {
+          "name": "index_name",
+          "wireName": "indexName",
+          "type": "String",
+          "optional": false,
+          "serde": {
+            "renames": [],
+            "defaults": false,
+            "skipSerializingIf": [],
+            "denyUnknownFields": false,
+            "tag": null
+          }
+        },
+        {
+          "name": "dimensions",
+          "wireName": "dimensions",
+          "type": "u32",
+          "optional": false,
+          "serde": {
+            "renames": [],
+            "defaults": false,
+            "skipSerializingIf": [],
+            "denyUnknownFields": false,
+            "tag": null
+          }
+        },
+        {
+          "name": "metric",
+          "wireName": "metric",
+          "type": "String",
+          "optional": false,
+          "serde": {
+            "renames": [],
+            "defaults": false,
+            "skipSerializingIf": [],
+            "denyUnknownFields": false,
+            "tag": null
+          }
+        },
+        {
+          "name": "permissions",
+          "wireName": "permissions",
+          "type": "BindingPermissions",
+          "optional": false,
+          "serde": {
+            "renames": [],
+            "defaults": false,
+            "skipSerializingIf": [],
+            "denyUnknownFields": false,
+            "tag": null
+          }
+        }
+      ]
+    },
+    {
+      "name": "VersionDesired",
+      "fields": [
+        {
+          "name": "version_id",
+          "wireName": "versionId",
+          "type": "String",
+          "optional": false,
+          "serde": {
+            "renames": [],
+            "defaults": false,
+            "skipSerializingIf": [],
+            "denyUnknownFields": false,
+            "tag": null
+          }
+        },
+        {
+          "name": "artifact_digest",
+          "wireName": "artifactDigest",
+          "type": "String",
+          "optional": false,
+          "serde": {
+            "renames": [],
+            "defaults": false,
+            "skipSerializingIf": [],
+            "denyUnknownFields": false,
+            "tag": null
+          }
+        },
+        {
+          "name": "compatibility_date",
+          "wireName": "compatibilityDate",
+          "type": "String",
+          "optional": false,
+          "serde": {
+            "renames": [],
+            "defaults": false,
+            "skipSerializingIf": [],
+            "denyUnknownFields": false,
+            "tag": null
+          }
+        },
+        {
+          "name": "compatibility_flags",
+          "wireName": "compatibilityFlags",
+          "type": "Vec<String>",
+          "optional": false,
+          "serde": {
+            "renames": [],
+            "defaults": false,
+            "skipSerializingIf": [],
+            "denyUnknownFields": false,
+            "tag": null
+          }
+        },
+        {
+          "name": "tag",
+          "wireName": "tag",
+          "type": "String",
+          "optional": false,
+          "serde": {
+            "renames": [],
+            "defaults": true,
+            "skipSerializingIf": [
+              "String::is_empty"
+            ],
+            "denyUnknownFields": false,
+            "tag": null
+          }
+        },
+        {
+          "name": "created_at",
+          "wireName": "createdAt",
+          "type": "String",
+          "optional": false,
+          "serde": {
+            "renames": [],
+            "defaults": true,
+            "skipSerializingIf": [
+              "String::is_empty"
+            ],
+            "denyUnknownFields": false,
+            "tag": null
+          }
+        }
+      ]
+    },
+    {
+      "name": "VersionMetadataBinding",
+      "fields": [
+        {
+          "name": "name",
+          "wireName": "name",
+          "type": "String",
+          "optional": false,
+          "serde": {
+            "renames": [],
+            "defaults": false,
+            "skipSerializingIf": [],
+            "denyUnknownFields": false,
+            "tag": null
+          }
+        }
+      ]
+    },
+    {
+      "name": "WorkerDesired",
+      "fields": [
+        {
+          "name": "worker_id",
+          "wireName": "workerId",
+          "type": "String",
+          "optional": false,
+          "serde": {
+            "renames": [],
+            "defaults": false,
+            "skipSerializingIf": [],
+            "denyUnknownFields": false,
+            "tag": null
+          }
+        },
+        {
+          "name": "name",
+          "wireName": "name",
+          "type": "String",
+          "optional": false,
+          "serde": {
+            "renames": [],
+            "defaults": false,
+            "skipSerializingIf": [],
+            "denyUnknownFields": false,
+            "tag": null
+          }
+        },
+        {
+          "name": "active_version",
+          "wireName": "activeVersion",
+          "type": "VersionDesired",
+          "optional": false,
+          "serde": {
+            "renames": [],
+            "defaults": false,
+            "skipSerializingIf": [],
+            "denyUnknownFields": false,
+            "tag": null
+          }
+        },
+        {
+          "name": "bindings",
+          "wireName": "bindings",
+          "type": "Vec<BindingDesired>",
+          "optional": false,
+          "serde": {
+            "renames": [],
+            "defaults": false,
+            "skipSerializingIf": [],
+            "denyUnknownFields": false,
+            "tag": null
+          }
+        },
+        {
+          "name": "routes",
+          "wireName": "routes",
+          "type": "Vec<RouteDesired>",
+          "optional": false,
+          "serde": {
+            "renames": [],
+            "defaults": false,
+            "skipSerializingIf": [],
+            "denyUnknownFields": false,
+            "tag": null
+          }
+        },
+        {
+          "name": "crons",
+          "wireName": "crons",
+          "type": "Vec<CronDesired>",
+          "optional": false,
+          "serde": {
+            "renames": [],
+            "defaults": false,
+            "skipSerializingIf": [],
+            "denyUnknownFields": false,
+            "tag": null
+          }
+        },
+        {
+          "name": "queue_consumers",
+          "wireName": "queueConsumers",
+          "type": "Vec<QueueConsumerDesired>",
+          "optional": false,
+          "serde": {
+            "renames": [],
+            "defaults": true,
+            "skipSerializingIf": [],
+            "denyUnknownFields": false,
+            "tag": null
+          }
+        },
+        {
+          "name": "durable_object_classes",
+          "wireName": "durableObjectClasses",
+          "type": "Vec<DoClassDesired>",
+          "optional": false,
+          "serde": {
+            "renames": [],
+            "defaults": true,
+            "skipSerializingIf": [],
+            "denyUnknownFields": false,
+            "tag": null
+          }
+        },
+        {
+          "name": "containers",
+          "wireName": "containers",
+          "type": "Vec<ContainerDesired>",
+          "optional": false,
+          "serde": {
+            "renames": [],
+            "defaults": true,
+            "skipSerializingIf": [
+              "Vec::is_empty"
+            ],
+            "denyUnknownFields": false,
+            "tag": null
+          }
+        },
+        {
+          "name": "workflows",
+          "wireName": "workflows",
+          "type": "Vec<WorkflowDesired>",
+          "optional": false,
+          "serde": {
+            "renames": [],
+            "defaults": true,
+            "skipSerializingIf": [
+              "Vec::is_empty"
+            ],
+            "denyUnknownFields": false,
+            "tag": null
+          }
+        },
+        {
+          "name": "tail_consumers",
+          "wireName": "tailConsumers",
+          "type": "Vec<TailConsumerDesired>",
+          "optional": false,
+          "serde": {
+            "renames": [],
+            "defaults": true,
+            "skipSerializingIf": [
+              "Vec::is_empty"
+            ],
+            "denyUnknownFields": false,
+            "tag": null
+          }
+        },
+        {
+          "name": "observability",
+          "wireName": "observability",
+          "type": "Option<ObservabilityDesired>",
+          "optional": true,
+          "serde": {
+            "renames": [],
+            "defaults": true,
+            "skipSerializingIf": [
+              "Option::is_none"
+            ],
+            "denyUnknownFields": false,
+            "tag": null
+          }
+        },
+        {
+          "name": "streaming_tail_consumers",
+          "wireName": "streamingTailConsumers",
+          "type": "Vec<TailConsumerDesired>",
+          "optional": false,
+          "serde": {
+            "renames": [],
+            "defaults": true,
+            "skipSerializingIf": [
+              "Vec::is_empty"
+            ],
+            "denyUnknownFields": false,
+            "tag": null
+          }
+        },
+        {
+          "name": "cache",
+          "wireName": "cache",
+          "type": "Option<CacheDesired>",
+          "optional": true,
+          "serde": {
+            "renames": [],
+            "defaults": true,
+            "skipSerializingIf": [
+              "Option::is_none"
+            ],
+            "denyUnknownFields": false,
+            "tag": null
+          }
+        },
+        {
+          "name": "quotas",
+          "wireName": "quotas",
+          "type": "WorkerQuotas",
+          "optional": false,
+          "serde": {
+            "renames": [],
+            "defaults": false,
+            "skipSerializingIf": [],
+            "denyUnknownFields": false,
+            "tag": null
+          }
+        },
+        {
+          "name": "preview",
+          "wireName": "preview",
+          "type": "Option<PreviewDesired>",
+          "optional": true,
+          "serde": {
+            "renames": [],
+            "defaults": true,
+            "skipSerializingIf": [
+              "Option::is_none"
+            ],
+            "denyUnknownFields": false,
+            "tag": null
+          }
+        }
+      ]
+    },
+    {
+      "name": "WorkerLoaderBinding",
+      "fields": [
+        {
+          "name": "name",
+          "wireName": "name",
+          "type": "String",
+          "optional": false,
+          "serde": {
+            "renames": [],
+            "defaults": false,
+            "skipSerializingIf": [],
+            "denyUnknownFields": false,
+            "tag": null
+          }
+        }
+      ]
+    },
+    {
+      "name": "WorkerQuotas",
+      "fields": [
+        {
+          "name": "cpu_ms",
+          "wireName": "cpuMs",
+          "type": "u32",
+          "optional": false,
+          "serde": {
+            "renames": [],
+            "defaults": false,
+            "skipSerializingIf": [],
+            "denyUnknownFields": false,
+            "tag": null
+          }
+        },
+        {
+          "name": "memory_mb",
+          "wireName": "memoryMb",
+          "type": "u32",
+          "optional": false,
+          "serde": {
+            "renames": [],
+            "defaults": false,
+            "skipSerializingIf": [],
+            "denyUnknownFields": false,
+            "tag": null
+          }
+        },
+        {
+          "name": "subrequests",
+          "wireName": "subrequests",
+          "type": "u32",
+          "optional": false,
+          "serde": {
+            "renames": [],
+            "defaults": false,
+            "skipSerializingIf": [],
+            "denyUnknownFields": false,
+            "tag": null
+          }
+        },
+        {
+          "name": "outbound_connections",
+          "wireName": "outboundConnections",
+          "type": "u32",
+          "optional": false,
+          "serde": {
+            "renames": [],
+            "defaults": false,
+            "skipSerializingIf": [],
+            "denyUnknownFields": false,
+            "tag": null
+          }
+        }
+      ]
+    },
+    {
+      "name": "WorkflowDesired",
+      "fields": [
+        {
+          "name": "name",
+          "wireName": "name",
+          "type": "String",
+          "optional": false,
+          "serde": {
+            "renames": [],
+            "defaults": false,
+            "skipSerializingIf": [],
+            "denyUnknownFields": false,
+            "tag": null
+          }
+        },
+        {
+          "name": "binding",
+          "wireName": "binding",
+          "type": "String",
+          "optional": false,
+          "serde": {
+            "renames": [],
+            "defaults": false,
+            "skipSerializingIf": [],
+            "denyUnknownFields": false,
+            "tag": null
+          }
+        },
+        {
+          "name": "class_name",
+          "wireName": "className",
+          "type": "String",
+          "optional": false,
+          "serde": {
+            "renames": [],
+            "defaults": false,
+            "skipSerializingIf": [],
+            "denyUnknownFields": false,
+            "tag": null
+          }
+        },
+        {
+          "name": "service_worker_id",
+          "wireName": "serviceWorkerId",
+          "type": "Option<String>",
+          "optional": true,
+          "serde": {
+            "renames": [],
+            "defaults": true,
+            "skipSerializingIf": [
+              "Option::is_none"
+            ],
+            "denyUnknownFields": false,
+            "tag": null
+          }
+        },
+        {
+          "name": "unique_key",
+          "wireName": "uniqueKey",
+          "type": "String",
+          "optional": false,
+          "serde": {
+            "renames": [],
+            "defaults": false,
+            "skipSerializingIf": [],
+            "denyUnknownFields": false,
+            "tag": null
+          }
+        },
+        {
+          "name": "limits_steps",
+          "wireName": "limitsSteps",
+          "type": "Option<u32>",
+          "optional": true,
+          "serde": {
+            "renames": [],
+            "defaults": true,
+            "skipSerializingIf": [
+              "Option::is_none"
+            ],
+            "denyUnknownFields": false,
+            "tag": null
+          }
+        },
+        {
+          "name": "success_retention_ms",
+          "wireName": "successRetentionMs",
+          "type": "Option<u64>",
+          "optional": true,
+          "serde": {
+            "renames": [],
+            "defaults": true,
+            "skipSerializingIf": [
+              "Option::is_none"
+            ],
+            "denyUnknownFields": false,
+            "tag": null
+          }
+        },
+        {
+          "name": "error_retention_ms",
+          "wireName": "errorRetentionMs",
+          "type": "Option<u64>",
+          "optional": true,
+          "serde": {
+            "renames": [],
+            "defaults": true,
+            "skipSerializingIf": [
+              "Option::is_none"
+            ],
+            "denyUnknownFields": false,
+            "tag": null
+          }
+        },
+        {
+          "name": "concurrency_limit",
+          "wireName": "concurrencyLimit",
+          "type": "Option<u32>",
+          "optional": true,
+          "serde": {
+            "renames": [],
+            "defaults": true,
+            "skipSerializingIf": [
+              "Option::is_none"
+            ],
+            "denyUnknownFields": false,
+            "tag": null
+          }
+        }
+      ]
+    }
+  ],
+  "enums": [
+    {
+      "serde": {
+        "renames": [],
+        "defaults": true,
+        "skipSerializingIf": [
+          "Vec::is_empty",
+          "Vec::is_empty",
+          "Option::is_none",
+          "Option::is_none",
+          "Option::is_none",
+          "Vec::is_empty",
+          "Vec::is_empty",
+          "Vec::is_empty",
+          "Vec::is_empty",
+          "Vec::is_empty",
+          "Option::is_none",
+          "Vec::is_empty",
+          "Option::is_none",
+          "Option::is_none",
+          "String::is_empty",
+          "String::is_empty"
+        ],
+        "denyUnknownFields": true,
+        "tag": "type"
+      },
+      "name": "BindingDesired",
+      "variants": [
+        "Var",
+        "Secret",
+        "Kv",
+        "R2",
+        "Pg",
+        "Hyperdrive",
+        "Ratelimit",
+        "Service",
+        "Assets",
+        "D1",
+        "Queue",
+        "K2",
+        "SendEmail",
+        "DurableObject",
+        "WorkerLoader",
+        "Images",
+        "Vectorize",
+        "AnalyticsEngine",
+        "UnsafeEval",
+        "Flagship",
+        "SecretsStore",
+        "VersionMetadata",
+        "Browser"
+      ]
+    },
+    {
+      "serde": {
+        "renames": [],
+        "defaults": false,
+        "skipSerializingIf": [],
+        "denyUnknownFields": false,
+        "tag": null
+      },
+      "name": "ComputeDesiredError",
+      "variants": [
+        "Snapshot",
+        "Payload"
+      ]
+    },
+    {
+      "serde": {
+        "renames": [],
+        "defaults": true,
+        "skipSerializingIf": [
+          "Option::is_none",
+          "Option::is_none",
+          "Option::is_none",
+          "Option::is_none",
+          "Option::is_none",
+          "Vec::is_empty",
+          "Vec::is_empty",
+          "Option::is_none",
+          "Option::is_none",
+          "Option::is_none",
+          "Option::is_none",
+          "Option::is_none",
+          "Option::is_none",
+          "Vec::is_empty"
+        ],
+        "denyUnknownFields": true,
+        "tag": null
+      },
+      "name": "ContainerSchedulingPolicy",
+      "variants": [
+        "Default",
+        "DurableObject"
+      ]
+    },
+    {
+      "serde": {
+        "renames": [],
+        "defaults": false,
+        "skipSerializingIf": [],
+        "denyUnknownFields": true,
+        "tag": null
+      },
+      "name": "DesiredError",
+      "variants": [
+        "SchemaVersion",
+        "InvalidRevision",
+        "Capacity",
+        "Identifier",
+        "WorkerName",
+        "BindingName",
+        "Hostname",
+        "Duplicate",
+        "Digest",
+        "CompatibilityDate",
+        "CompatibilityFlag",
+        "ServiceTarget",
+        "ServiceProps",
+        "ServiceCycle",
+        "DoClass",
+        "WorkflowTarget",
+        "TailConsumer",
+        "ObservabilityBounds",
+        "FlagshipApp",
+        "FlagshipConfig",
+        "CronExpression",
+        "QuotaBounds",
+        "EnvelopeBinding",
+        "DeletionScope",
+        "PreviewTarget",
+        "PreviewVersion",
+        "PreviewRoutes",
+        "PreviewSideEffects",
+        "PreviewSecretBinding"
+      ]
+    },
+    {
+      "serde": {
+        "renames": [],
+        "defaults": true,
+        "skipSerializingIf": [
+          "Option::is_none",
+          "Option::is_none",
+          "Option::is_none",
+          "Option::is_none",
+          "Option::is_none",
+          "Option::is_none",
+          "Option::is_none",
+          "Option::is_none",
+          "Option::is_none"
+        ],
+        "denyUnknownFields": true,
+        "tag": null
+      },
+      "name": "RunWorkerFirst",
+      "variants": [
+        "Bool",
+        "Rules"
+      ]
+    }
+  ]
+}

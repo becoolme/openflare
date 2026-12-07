@@ -609,8 +609,10 @@ impl TenantRuntime {
 
     /// Scale-to-zero: publish the host wake parameters (actor spawn).
     pub fn set_wake_params(&self, wait: Duration, cooldown: Duration) {
-        self.wake_wait_ms
-            .store(wait.as_millis().min(u64::MAX as u128) as u64, Ordering::Relaxed);
+        self.wake_wait_ms.store(
+            wait.as_millis().min(u64::MAX as u128) as u64,
+            Ordering::Relaxed,
+        );
         self.wake.set_cooldown(cooldown);
     }
 
@@ -683,9 +685,7 @@ impl TenantRuntime {
                     // it back to sleep.
                     self.set_alarm_gate(
                         false,
-                        Duration::from_millis(
-                            self.alarm_wake_grace_ms.load(Ordering::Relaxed),
-                        ),
+                        Duration::from_millis(self.alarm_wake_grace_ms.load(Ordering::Relaxed)),
                     );
                     self.touch();
                 }
@@ -1979,9 +1979,10 @@ pub fn spawn_supervisor(
         .s2z_budget_remaining
         .store(u64::MAX, Ordering::Relaxed);
     if let Some(cfg) = &params.scale_to_zero {
-        actor
-            .runtime
-            .set_wake_params(cfg.wake_deadline + Duration::from_secs(1), WAKE_FAIL_COOLDOWN);
+        actor.runtime.set_wake_params(
+            cfg.wake_deadline + Duration::from_secs(1),
+            WAKE_FAIL_COOLDOWN,
+        );
         actor.runtime.set_alarm_wake_grace(cfg.alarm_wake_grace);
     }
     let task = tokio::spawn(actor.run());
@@ -2426,66 +2427,75 @@ impl Actor {
                     crate::do_purge::DRAIN_MAX_ENTRIES,
                     crate::do_purge::DRAIN_MAX_KEYS,
                 );
-                crate::metrics::registry().set(
-                    "vrt_host_do_purge_pending",
-                    &[],
-                    d.pending as f64,
-                );
+                crate::metrics::registry().set("vrt_host_do_purge_pending", &[], d.pending as f64);
             }
             if self.deps.purge.is_none() {
-            if let Some(snap) = &self.deps.do_snap {
-                for key in &cleanup_keys {
-                    // P3c-2-r1: a migrated-away or mid-migration class
-                    // is NOT ours to delete — a live foreign holder
-                    // still reads its placement record + snapshots,
-                    // and a reserved dead-marker means a coordinator
-                    // owns the handoff. Deleting either splits the
-                    // class's fencing/restore state across cells.
-                    match snap.placement.record_for_class(key) {
-                        Ok(Some(rec))
-                            if (!rec.holder.is_empty()
-                                && rec.holder != snap.placement.holder())
-                                || rec.reserved_for.is_some() =>
-                        {
-                            tracing::warn!(
-                                tenant = %self.tenant_id,
-                                class = %key,
-                                holder = %rec.holder,
-                                "skipping object cleanup — class owned elsewhere or mid-migration"
-                            );
-                            crate::metrics::registry().inc(
-                                "vrt_host_do_cleanup_skipped_total",
-                                &[("tenant", &self.tenant_id)],
-                                1.0,
-                            );
-                            continue;
+                if let Some(snap) = &self.deps.do_snap {
+                    for key in &cleanup_keys {
+                        // P3c-2-r1: a migrated-away or mid-migration class
+                        // is NOT ours to delete — a live foreign holder
+                        // still reads its placement record + snapshots,
+                        // and a reserved dead-marker means a coordinator
+                        // owns the handoff. Deleting either splits the
+                        // class's fencing/restore state across cells.
+                        match snap.placement.record_for_class(key) {
+                            Ok(Some(rec))
+                                if (!rec.holder.is_empty()
+                                    && rec.holder != snap.placement.holder())
+                                    || rec.reserved_for.is_some() =>
+                            {
+                                tracing::warn!(
+                                    tenant = %self.tenant_id,
+                                    class = %key,
+                                    holder = %rec.holder,
+                                    "skipping object cleanup — class owned elsewhere or mid-migration"
+                                );
+                                crate::metrics::registry().inc(
+                                    "vrt_host_do_cleanup_skipped_total",
+                                    &[("tenant", &self.tenant_id)],
+                                    1.0,
+                                );
+                                continue;
+                            }
+                            Err(e) => {
+                                // Fail closed: an unreadable record must
+                                // never let us delete possibly-live data.
+                                tracing::warn!(
+                                    tenant = %self.tenant_id,
+                                    class = %key,
+                                    %e,
+                                    "placement record unreadable; skipping cleanup"
+                                );
+                                crate::metrics::registry().inc(
+                                    "vrt_host_do_cleanup_skipped_total",
+                                    &[("tenant", &self.tenant_id)],
+                                    1.0,
+                                );
+                                continue;
+                            }
+                            _ => {}
                         }
-                        Err(e) => {
-                            // Fail closed: an unreadable record must
-                            // never let us delete possibly-live data.
-                            tracing::warn!(
-                                tenant = %self.tenant_id,
-                                class = %key,
-                                %e,
-                                "placement record unreadable; skipping cleanup"
-                            );
-                            crate::metrics::registry().inc(
-                                "vrt_host_do_cleanup_skipped_total",
-                                &[("tenant", &self.tenant_id)],
-                                1.0,
-                            );
-                            continue;
-                        }
-                        _ => {}
-                    }
-                    match crate::do_snapshot::cleanup_class_objects(&snap.store, key, 10_000) {
-                        Ok(o) => {
-                            crate::metrics::registry().inc(
-                                "vrt_host_do_snap_objects_deleted_total",
-                                &[("tenant", &self.tenant_id)],
-                                o.deleted as f64,
-                            );
-                            if !o.complete {
+                        match crate::do_snapshot::cleanup_class_objects(&snap.store, key, 10_000) {
+                            Ok(o) => {
+                                crate::metrics::registry().inc(
+                                    "vrt_host_do_snap_objects_deleted_total",
+                                    &[("tenant", &self.tenant_id)],
+                                    o.deleted as f64,
+                                );
+                                if !o.complete {
+                                    crate::metrics::registry().inc(
+                                        "vrt_host_do_cleanup_failures_total",
+                                        &[("tenant", &self.tenant_id)],
+                                        1.0,
+                                    );
+                                    tracing::warn!(
+                                        tenant = %self.tenant_id,
+                                        class = %key,
+                                        "do object cleanup partial — no purge ledger configured; retried on next undeploy"
+                                    );
+                                }
+                            }
+                            Err(e) => {
                                 crate::metrics::registry().inc(
                                     "vrt_host_do_cleanup_failures_total",
                                     &[("tenant", &self.tenant_id)],
@@ -2494,26 +2504,13 @@ impl Actor {
                                 tracing::warn!(
                                     tenant = %self.tenant_id,
                                     class = %key,
-                                    "do object cleanup partial — no purge ledger configured; retried on next undeploy"
+                                    %e,
+                                    "do object cleanup incomplete; retried on next undeploy/host restart"
                                 );
                             }
                         }
-                        Err(e) => {
-                            crate::metrics::registry().inc(
-                                "vrt_host_do_cleanup_failures_total",
-                                &[("tenant", &self.tenant_id)],
-                                1.0,
-                            );
-                            tracing::warn!(
-                                tenant = %self.tenant_id,
-                                class = %key,
-                                %e,
-                                "do object cleanup incomplete; retried on next undeploy/host restart"
-                            );
-                        }
                     }
                 }
-            }
             }
             if let Some(dir) = self.do_tenant_dir.take() {
                 if dir.exists() {
@@ -2598,9 +2595,7 @@ impl Actor {
             if key.is_empty() {
                 // Whole-worker tombstone: enumerate its class dirs so
                 // object cleanup is queued for every class key.
-                if let (Some(purge), Some(dir)) =
-                    (&self.deps.purge, &self.do_tenant_dir)
-                {
+                if let (Some(purge), Some(dir)) = (&self.deps.purge, &self.do_tenant_dir) {
                     let worker_dir = dir.join(&d.worker_id);
                     if let Ok(entries) = std::fs::read_dir(&worker_dir) {
                         for e in entries.flatten() {
@@ -2738,18 +2733,14 @@ impl Actor {
             Ev::Launched { seq, result } => self.on_launched(seq, result),
             Ev::Exited { id } => self.on_exited(id),
             Ev::ProbeResult { gen, seq, ok } => self.on_probe_result(gen, seq, ok),
-            Ev::WuProbeResult { gen, seq, verdict } => {
-                self.on_wu_probe_result(gen, seq, verdict)
-            }
+            Ev::WuProbeResult { gen, seq, verdict } => self.on_wu_probe_result(gen, seq, verdict),
             Ev::PreflightDone {
                 seq,
                 result,
                 elapsed_ms,
             } => self.on_preflight_done(seq, result, elapsed_ms),
             Ev::PrewarmDone { seq, result } => self.on_prewarm_done(seq, result),
-            Ev::HibProbeResult { gen, seq, verdict } => {
-                self.on_hib_probe_result(gen, seq, verdict)
-            }
+            Ev::HibProbeResult { gen, seq, verdict } => self.on_hib_probe_result(gen, seq, verdict),
         }
         self.check_stopped();
     }
@@ -3310,10 +3301,7 @@ impl Actor {
         let _ = std::fs::remove_file(dir.join("config.preflight.capnp"));
         if let Ok(entries) = std::fs::read_dir(dir.join("sock")) {
             for e in entries.flatten() {
-                if e.file_name()
-                    .to_str()
-                    .is_some_and(|n| n.ends_with(".sock"))
-                {
+                if e.file_name().to_str().is_some_and(|n| n.ends_with(".sock")) {
                     let _ = std::fs::remove_file(e.path());
                 }
             }
@@ -3435,8 +3423,7 @@ impl Actor {
                 // MIG-1: key the latch by the desired content digest — an
                 // Apply of the same bytes stays latched, any other digest
                 // (fix, revert, deletion) re-arms.
-                self.latched_digest =
-                    self.desired_spec.as_ref().map(|s| s.config_digest.clone());
+                self.latched_digest = self.desired_spec.as_ref().map(|s| s.config_digest.clone());
                 self.transit(Transition::SwitchFailed);
                 // MIG-7: the sanitized stderr tail rides along — the
                 // 2026-11-16 incident needed pod-shell access only
@@ -4670,9 +4657,10 @@ impl Actor {
     /// turn rather than waiting out `WU_PROBE_INTERVAL`.
     fn on_wu_probe_result(&mut self, gen: u64, seq: u64, verdict: WuVerdict) {
         let now = Instant::now();
-        let found = self.draining.iter_mut().any(|g| {
-            g.id == gen && matches!(g.wu_probe, Some((s, _)) if s == seq)
-        });
+        let found = self
+            .draining
+            .iter_mut()
+            .any(|g| g.id == gen && matches!(g.wu_probe, Some((s, _)) if s == seq));
         if !found {
             return;
         }
@@ -4863,7 +4851,11 @@ impl Actor {
         // belong to it and stay untouched.
         self.revoke_early_routes();
         if !self.pending_do_leases.is_empty() {
-            Self::release_leases(&*self.deps.placement, &self.tenant_id, &self.pending_do_leases);
+            Self::release_leases(
+                &*self.deps.placement,
+                &self.tenant_id,
+                &self.pending_do_leases,
+            );
             self.pending_do_leases.clear();
         }
         // MIG-17-r2 (H2): an aborted pending also retires the
@@ -4994,7 +4986,11 @@ impl Actor {
         let binary = attempt.binary.clone();
         let external_addrs = attempt.external_addrs.clone();
         let extra_args = attempt.extra_args.clone();
-        let needles: Vec<String> = attempt.env.values().map(|v| v.expose().to_string()).collect();
+        let needles: Vec<String> = attempt
+            .env
+            .values()
+            .map(|v| v.expose().to_string())
+            .collect();
         let timeout = self.preflight_timeout;
         self.preflight = Some(PreflightCtx {
             seq,
@@ -5145,9 +5141,7 @@ impl Actor {
         };
         let mut added = false;
         for id in crate::exclusion::parse_failed_services(detail) {
-            if tenant.workers.iter().any(|w| w.worker_id == id)
-                && self.attributed.insert(id)
-            {
+            if tenant.workers.iter().any(|w| w.worker_id == id) && self.attributed.insert(id) {
                 added = true;
             }
         }
@@ -5539,11 +5533,7 @@ impl Actor {
                     }
                 }
                 if !forced_release.is_empty() {
-                    Self::release_leases(
-                        &*self.deps.placement,
-                        &self.tenant_id,
-                        &forced_release,
-                    );
+                    Self::release_leases(&*self.deps.placement, &self.tenant_id, &forced_release);
                 }
                 if !carried_map.is_empty() {
                     self.carried_leases = carried_map.into_values().collect();
@@ -5556,15 +5546,13 @@ impl Actor {
                         tenant: &self.tenant_id,
                         tenant_dir: &do_spec.tenant_dir,
                         placement: &*self.deps.placement,
-                        snap: self
-                            .deps
-                            .do_snap
-                            .as_deref()
-                            .map(|s| crate::do_switch_pipeline::SnapView {
+                        snap: self.deps.do_snap.as_deref().map(|s| {
+                            crate::do_switch_pipeline::SnapView {
                                 store: &s.store,
                                 placement: &s.placement,
                                 wal: s.wal.as_deref(),
-                            }),
+                            }
+                        }),
                         cfg: pipe_cfg,
                         t0: pipe_t0,
                     };
@@ -5603,9 +5591,10 @@ impl Actor {
                     // must own `last_error`.
                     crate::do_switch_pipeline::FailStage::Aborted,
                 ] {
-                    if let Some(pos) = outcomes.iter().position(|o| {
-                        o.result.as_ref().err().is_some_and(|f| f.stage() == want)
-                    }) {
+                    if let Some(pos) = outcomes
+                        .iter()
+                        .position(|o| o.result.as_ref().err().is_some_and(|f| f.stage() == want))
+                    {
                         first_fail = Some((pos, want));
                         break;
                     }
@@ -5650,12 +5639,10 @@ impl Actor {
                                         },
                                     )
                                     | crate::do_switch_pipeline::PipeFail::Acquire(
-                                        crate::do_placement::PlacementError::Reserved {
-                                            until_ms,
-                                        },
-                                    ) if *until_ms > 0 => Some(
-                                        until_ms.saturating_sub(wall_now_ms()) / 1000,
-                                    ),
+                                        crate::do_placement::PlacementError::Reserved { until_ms },
+                                    ) if *until_ms > 0 => {
+                                        Some(until_ms.saturating_sub(wall_now_ms()) / 1000)
+                                    }
                                     _ => None,
                                 };
                                 tracing::error!(
@@ -5668,8 +5655,7 @@ impl Actor {
                                 );
                                 let next = self.fenced_log.1.min(Duration::from_secs(60));
                                 self.fenced_log.0 = Some(now + next);
-                                self.fenced_log.1 =
-                                    (next * 2).min(Duration::from_secs(60));
+                                self.fenced_log.1 = (next * 2).min(Duration::from_secs(60));
                             }
                             self.runtime
                                 .set_last_error(Some("do-placement-unavailable".into()));
@@ -5742,8 +5728,7 @@ impl Actor {
                                     "do reaffirm epoch drift — outgoing tail drains under its own labels"
                                 );
                             }
-                            let seq_label =
-                                o.result.as_ref().map(|r| r.seq_label).unwrap_or(0);
+                            let seq_label = o.result.as_ref().map(|r| r.seq_label).unwrap_or(0);
                             wal.start(&o.scope, lease.epoch.0, seq_label);
                         }
                     }
@@ -5812,9 +5797,7 @@ impl Actor {
                 let swap_needed = warm.swap_needed;
                 // M2-r2: the pre-reload waitUntil bound — same cap the
                 // do-switch drain applies to the OLD generation.
-                let wu_grace = self
-                    .wait_until_grace
-                    .min(self.do_switch_wait_until_grace);
+                let wu_grace = self.wait_until_grace.min(self.do_switch_wait_until_grace);
                 crate::metrics::registry().observe(
                     "vrt_host_do_switch_stage_seconds",
                     &[("tenant", &self.tenant_id), ("stage", "warm_idle")],
@@ -6855,10 +6838,7 @@ impl Actor {
                     .carried_leases
                     .iter()
                     .any(|l| &l.scope.class_key == key)
-                || self
-                    .carried_lost
-                    .iter()
-                    .any(|(_, k)| k == key)
+                || self.carried_lost.iter().any(|(_, k)| k == key)
             {
                 kill_pending = true;
             }
@@ -6873,7 +6853,11 @@ impl Actor {
             // Pre-spawn lease entries belong to the same aborted
             // attempt — release them so the reserved lease is not
             // held by a generation that will never exist.
-            Self::release_leases(&*self.deps.placement, &self.tenant_id, &self.pending_do_leases);
+            Self::release_leases(
+                &*self.deps.placement,
+                &self.tenant_id,
+                &self.pending_do_leases,
+            );
             self.pending_do_leases.clear();
         }
         if kill_active {
@@ -6928,10 +6912,7 @@ impl Actor {
     /// MIG-17: is this class still desired under the SAME worker in
     /// the pending spec — the carry condition (same host, same
     /// worker, same class_key).
-    fn desired_still_wants(
-        &self,
-        scope: &crate::do_placement::PlacementScope,
-    ) -> bool {
+    fn desired_still_wants(&self, scope: &crate::do_placement::PlacementScope) -> bool {
         self.desired_spec
             .as_ref()
             .and_then(|s| s.do_storage.as_ref())
@@ -7187,15 +7168,25 @@ impl Actor {
 // (`IdlePolicy`, `BlockerChain`, `WakeFlight`, `WakeCoordinator`).
 impl Actor {
     fn gen_total_in_flight(gen: &LiveGen) -> usize {
-        [&gen.slots, &gen.qconsumer_slots, &gen.wfops_slots, &gen.cron_slots]
-            .iter()
-            .flat_map(|m| m.values())
-            .map(|s| s.in_flight())
-            .sum()
+        [
+            &gen.slots,
+            &gen.qconsumer_slots,
+            &gen.wfops_slots,
+            &gen.cron_slots,
+        ]
+        .iter()
+        .flat_map(|m| m.values())
+        .map(|s| s.in_flight())
+        .sum()
     }
 
     fn gen_slot_maps(gen: &LiveGen) -> [&Arc<BTreeMap<String, Arc<EndpointSlot>>>; 4] {
-        [&gen.slots, &gen.qconsumer_slots, &gen.wfops_slots, &gen.cron_slots]
+        [
+            &gen.slots,
+            &gen.qconsumer_slots,
+            &gen.wfops_slots,
+            &gen.cron_slots,
+        ]
     }
 
     fn structural_facts(&self, gen: &LiveGen) -> crate::hibernate::StructuralFacts {
@@ -7445,11 +7436,7 @@ impl Actor {
             .stats
             .hibernate_aborts
             .fetch_add(1, Ordering::Relaxed);
-        crate::metrics::registry().inc(
-            "vrt_host_hibernate_total",
-            &[("outcome", "aborted")],
-            1.0,
-        );
+        crate::metrics::registry().inc("vrt_host_hibernate_total", &[("outcome", "aborted")], 1.0);
         let recheck = self
             .s2z
             .as_ref()
@@ -8031,14 +8018,14 @@ async fn swap_finalize(
     // atomic writer — tmp-in-same-dir + rename (0600, dir fsync), the
     // same materialization the assembled configs get — then re-chown
     // to the tenant uid so the isolated child can re-read it.
-    if let Err(e) = vrt_securefs::atomic_write(&live_config, final_text.as_bytes(), 0o600)
-        .and_then(|()| {
-            crate::assemble::chown_isolated(&live_config, isolation)
-                .map_err(|e2| match e2 {
-                    crate::assemble::AssembleError::Io(io) => io,
-                    other => std::io::Error::new(std::io::ErrorKind::Other, format!("{other}")),
-                })
-        }) {
+    if let Err(e) =
+        vrt_securefs::atomic_write(&live_config, final_text.as_bytes(), 0o600).and_then(|()| {
+            crate::assemble::chown_isolated(&live_config, isolation).map_err(|e2| match e2 {
+                crate::assemble::AssembleError::Io(io) => io,
+                other => std::io::Error::new(std::io::ErrorKind::Other, format!("{other}")),
+            })
+        })
+    {
         let _ = terminate_child(&mut gen.child.inner, gen.pid, kill_grace).await;
         return Err(SpawnFailure {
             reason: "swap-io",
@@ -8188,10 +8175,7 @@ async fn swap_finalize(
 /// the warm child is terminated by the caller, the gen dir is
 /// retired with its stale sockets, and the burned-prewarm retry
 /// assembles a FRESH `gen-<n>` — no shared state leaks forward.
-pub fn clear_declared_sockets(
-    final_text: &str,
-    sock_dir: &std::path::Path,
-) -> std::io::Result<()> {
+pub fn clear_declared_sockets(final_text: &str, sock_dir: &std::path::Path) -> std::io::Result<()> {
     for path in vrt_config::check::unix_socket_bind_paths(final_text) {
         if path.parent() != Some(sock_dir) {
             return Err(std::io::Error::new(
@@ -8552,6 +8536,15 @@ pub trait TenantAssembler: Send + Sync {
     /// treats that as `render-inputs-unavailable` for every tenant.
     fn params_fingerprint(&self) -> Result<String, crate::assemble::AssembleError>;
 
+    /// Render parameters affecting this tenant's generation.
+    /// Assemblers without tenant-specific inputs may share one fingerprint.
+    fn tenant_params_fingerprint(
+        &self,
+        _tenant_id: &str,
+    ) -> Result<String, crate::assemble::AssembleError> {
+        self.params_fingerprint()
+    }
+
     /// RV-R53.5: bounded asset-store mark-and-sweep. `keep` maps
     /// tenant → manifest digests still referenced by desired state.
     /// Default no-op (None) for assemblers without an asset store.
@@ -8650,12 +8643,12 @@ impl SupervisorHost {
                 .map(|t| t.tenant_id.clone())
                 .collect::<Vec<_>>(),
         );
-        let inputs_ok = assembler.params_fingerprint();
-        let params_fp = match &inputs_ok {
-            Ok(fp) => fp.clone(),
-            Err(_) => "render-inputs-unavailable".to_string(),
-        };
         for tenant in &desired.tenants {
+            let inputs_ok = assembler.tenant_params_fingerprint(&tenant.tenant_id);
+            let params_fp = match &inputs_ok {
+                Ok(fp) => fp.clone(),
+                Err(_) => "render-inputs-unavailable".to_string(),
+            };
             seen.insert(tenant.tenant_id.clone());
             // T15/R2: the expected fingerprint derives from the adopted
             // desired itself — computable WITHOUT a successful
@@ -8815,11 +8808,7 @@ impl SupervisorHost {
                 if tomb_tenants.contains(tenant_id.as_str()) {
                     let _ = handle.try_send(SupervisorCmd::Undeploy);
                 } else {
-                    crate::metrics::registry().inc(
-                        "vrt_host_tenant_stop_retained_total",
-                        &[],
-                        1.0,
-                    );
+                    crate::metrics::registry().inc("vrt_host_tenant_stop_retained_total", &[], 1.0);
                     tracing::info!(
                         tenant = %tenant_id,
                         "tenant absent from desired — stopping, DO data retained (no deletion tombstone)"
@@ -8839,11 +8828,7 @@ impl SupervisorHost {
                 crate::do_purge::DRAIN_MAX_ENTRIES,
                 crate::do_purge::DRAIN_MAX_KEYS,
             );
-            crate::metrics::registry().set(
-                "vrt_host_do_purge_pending",
-                &[],
-                d.pending as f64,
-            );
+            crate::metrics::registry().set("vrt_host_do_purge_pending", &[], d.pending as f64);
             outcome.purges_pending = d.pending;
         }
         // RV-R53.5: mark-and-sweep cell asset storage. Keep-set =
@@ -8853,18 +8838,13 @@ impl SupervisorHost {
         // Deleting assets is NOT tenant data destruction: manifests
         // remain re-uploadable from the control plane.
         {
-            let mut keep: std::collections::BTreeMap<
-                String,
-                std::collections::BTreeSet<String>,
-            > = std::collections::BTreeMap::new();
+            let mut keep: std::collections::BTreeMap<String, std::collections::BTreeSet<String>> =
+                std::collections::BTreeMap::new();
             for tenant in &desired.tenants {
                 let set = keep.entry(tenant.tenant_id.clone()).or_default();
                 for w in &tenant.workers {
                     for b in &w.bindings {
-                        if let snapshot_protocol::compute_desired::BindingDesired::Assets(
-                            a,
-                        ) = b
-                        {
+                        if let snapshot_protocol::compute_desired::BindingDesired::Assets(a) = b {
                             set.insert(a.manifest_digest.clone());
                         }
                     }
@@ -8910,8 +8890,7 @@ impl SupervisorHost {
                     // Tenant-scope tombstone — actionable only while the
                     // tenant is absent and no actor owns it (an active
                     // actor gets `Undeploy` in the removed-tenants path).
-                    if !seen.contains(&d.tenant_id)
-                        && !self.supervisors.contains_key(&d.tenant_id)
+                    if !seen.contains(&d.tenant_id) && !self.supervisors.contains_key(&d.tenant_id)
                     {
                         self.purge_absent_tenant(&d.tenant_id);
                     }
@@ -8994,8 +8973,11 @@ impl SupervisorHost {
         if dir.exists() {
             match std::fs::remove_dir_all(&dir) {
                 Ok(()) => {
-                    crate::metrics::registry()
-                        .inc("vrt_host_do_dir_deletes_total", &[("kind", "tenant")], 1.0);
+                    crate::metrics::registry().inc(
+                        "vrt_host_do_dir_deletes_total",
+                        &[("kind", "tenant")],
+                        1.0,
+                    );
                     tracing::info!(tenant = %tenant_id, "do storage tenant dir removed (deletion tombstone)");
                 }
                 Err(e) => {
@@ -9016,8 +8998,11 @@ impl SupervisorHost {
         if wdir.exists() {
             match std::fs::remove_dir_all(&wdir) {
                 Ok(()) => {
-                    crate::metrics::registry()
-                        .inc("vrt_host_do_dir_deletes_total", &[("kind", "worker")], 1.0);
+                    crate::metrics::registry().inc(
+                        "vrt_host_do_dir_deletes_total",
+                        &[("kind", "worker")],
+                        1.0,
+                    );
                     tracing::info!(
                         tenant = %tenant_id,
                         worker = worker_id,
@@ -9070,8 +9055,11 @@ impl SupervisorHost {
                 };
                 match removed {
                     Ok(()) => {
-                        crate::metrics::registry()
-                            .inc("vrt_host_do_dir_deletes_total", &[("kind", "class")], 1.0);
+                        crate::metrics::registry().inc(
+                            "vrt_host_do_dir_deletes_total",
+                            &[("kind", "class")],
+                            1.0,
+                        );
                         tracing::info!(
                             tenant = %tenant_id,
                             worker = worker_id,
@@ -9080,7 +9068,11 @@ impl SupervisorHost {
                         );
                     }
                     Err(e) => {
-                        crate::metrics::registry().inc("vrt_host_do_sweep_failures_total", &[], 1.0);
+                        crate::metrics::registry().inc(
+                            "vrt_host_do_sweep_failures_total",
+                            &[],
+                            1.0,
+                        );
                         tracing::warn!(tenant = %tenant_id, worker = worker_id, %e, "do storage class entry removal failed");
                     }
                 }
@@ -9448,9 +9440,9 @@ mod tests {
         ) -> Result<u64, PlacementError> {
             Err(match &self.0 {
                 PlacementError::Fenced { current, until_ms } => PlacementError::Fenced {
-                current: *current,
-                until_ms: *until_ms,
-            },
+                    current: *current,
+                    until_ms: *until_ms,
+                },
                 PlacementError::Reserved { until_ms } => PlacementError::Reserved {
                     until_ms: *until_ms,
                 },
@@ -9547,6 +9539,7 @@ mod tests {
             external_addrs: vec![],
             env: Default::default(),
             base_env: Default::default(),
+            images_endpoints: Default::default(),
             worker_endpoints: Default::default(),
             qconsumer_endpoints: Default::default(),
             wfops_endpoints: Default::default(),
@@ -9554,7 +9547,7 @@ mod tests {
             wfop_tokens: Default::default(),
             limits: crate::spec::ResourceLimits::default(),
             heartbeat_endpoint: None,
-        waituntil_endpoint: None,
+            waituntil_endpoint: None,
             extra_args: vec![],
             generation: 1,
             isolation: None,
@@ -10551,9 +10544,13 @@ mod tests {
         let spec_dir = actor.desired_spec.as_ref().unwrap().work_dir.clone();
         std::fs::write(spec_dir.join("config.capnp"), b"(services = [])").unwrap();
         let bin = dir.join("wedged-workerd");
-        std::fs::write(&bin, "#!/bin/sh
+        std::fs::write(
+            &bin,
+            "#!/bin/sh
 sleep 10
-").unwrap();
+",
+        )
+        .unwrap();
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
         actor.desired_spec.as_mut().unwrap().binary = bin;
@@ -10701,9 +10698,13 @@ sleep 30 & echo $! > {}; wait
             let spec_dir = actor.desired_spec.as_ref().unwrap().work_dir.clone();
             std::fs::write(spec_dir.join("config.capnp"), b"(services = [])").unwrap();
             let bin = dir.join("wedged-workerd");
-            std::fs::write(&bin, "#!/bin/sh
+            std::fs::write(
+                &bin,
+                "#!/bin/sh
 sleep 10
-").unwrap();
+",
+            )
+            .unwrap();
             use std::os::unix::fs::PermissionsExt;
             std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
             actor.desired_spec.as_mut().unwrap().binary = bin;
@@ -10724,7 +10725,10 @@ sleep 10
         );
         let ea = a.runtime.last_error().unwrap_or_default();
         let eb = b.runtime.last_error().unwrap_or_default();
-        assert!(ea.contains("timeout") && eb.contains("timeout"), "{ea} / {eb}");
+        assert!(
+            ea.contains("timeout") && eb.contains("timeout"),
+            "{ea} / {eb}"
+        );
     }
 
     #[tokio::test]
@@ -11318,7 +11322,7 @@ sleep 10
                 flush_max_ms: 1_000,
                 gc_max_per_tick: 64,
                 replay_max_bytes: 1 << 30,
-            rebaseline_chain_bytes: 1 << 29,
+                rebaseline_chain_bytes: 1 << 29,
                 baseline_backoff_max_ms: 300_000,
             },
             store.clone(),
@@ -11489,8 +11493,7 @@ sleep 10
         std::fs::create_dir_all(&decoy).unwrap();
         std::fs::write(decoy.join("stale.bin"), b"stale").unwrap();
 
-        let store: Arc<dyn vrt_objstore::ObjectStore> =
-            Arc::new(vrt_objstore::MemoryStore::new());
+        let store: Arc<dyn vrt_objstore::ObjectStore> = Arc::new(vrt_objstore::MemoryStore::new());
         let plc = Arc::new(crate::do_placement_store::ManifestDoPlacement::new(
             store.clone(),
             "cell-test",
@@ -11597,8 +11600,7 @@ sleep 10
         let class_dir = wdir.join(&key);
         // class_dir intentionally absent.
 
-        let store: Arc<dyn vrt_objstore::ObjectStore> =
-            Arc::new(vrt_objstore::MemoryStore::new());
+        let store: Arc<dyn vrt_objstore::ObjectStore> = Arc::new(vrt_objstore::MemoryStore::new());
         let plc = Arc::new(crate::do_placement_store::ManifestDoPlacement::new(
             store.clone(),
             "cell-test",
@@ -11718,11 +11720,7 @@ sleep 10
             store.clone(),
             plc,
         )));
-        let host = SupervisorHost::new(
-            TenantRegistry::new(),
-            deps,
-            SupervisorParams::default(),
-        );
+        let host = SupervisorHost::new(TenantRegistry::new(), deps, SupervisorParams::default());
         (host, store)
     }
 
@@ -11785,9 +11783,11 @@ sleep 10
         // (not-tombstoned) class is untouched.
         assert_eq!(store.len(), 1);
         assert!(dir.join("t").join("w2").join(&keep).exists());
-        assert!(vrt_objstore::block_on_store(store.get(&format!("do/{keep}/obj")))
-            .unwrap()
-            .is_some());
+        assert!(
+            vrt_objstore::block_on_store(store.get(&format!("do/{keep}/obj")))
+                .unwrap()
+                .is_some()
+        );
     }
 
     /// A class-scope tombstone removes exactly that class dir + prefix;
@@ -11897,7 +11897,10 @@ sleep 10
         actor.maybe_sweep_do_dirs();
         assert!(!tenant_dir.join("w-live").join(&stale_key).exists());
         assert!(tenant_dir.join("w-live").join(&key).exists());
-        assert!(tenant_dir.join("w-gone").exists(), "still no worker tombstone");
+        assert!(
+            tenant_dir.join("w-gone").exists(),
+            "still no worker tombstone"
+        );
 
         actor
             .do_deletions
@@ -11937,7 +11940,9 @@ sleep 10
             crate::metrics::registry()
                 .render()
                 .lines()
-                .filter(|l| l.starts_with("vrt_host_do_sweep_retained_total") && l.contains("class"))
+                .filter(|l| {
+                    l.starts_with("vrt_host_do_sweep_retained_total") && l.contains("class")
+                })
                 .map(|l| l.rsplit(' ').next().unwrap().parse::<f64>().unwrap())
                 .sum()
         };
@@ -12082,10 +12087,7 @@ sleep 10
         let mut actor = test_actor(SupervisorDeps::default());
         let mut gen = fake_live_gen(&dir, wall_now_ms() + 120_000).await;
         gen.pid = DEAD_PID;
-        gen.spec = Box::new(wu_spec(
-            &dir,
-            crate::endpoint::WorkerEndpoint::Tcp(addr),
-        ));
+        gen.spec = Box::new(wu_spec(&dir, crate::endpoint::WorkerEndpoint::Tcp(addr)));
         let now = Instant::now();
         actor.enter_draining(gen, now, false);
         assert!(
@@ -12108,10 +12110,7 @@ sleep 10
         let mut actor = test_actor(SupervisorDeps::default());
         let mut gen = fake_live_gen(&dir, wall_now_ms() + 120_000).await;
         gen.pid = DEAD_PID;
-        gen.spec = Box::new(wu_spec(
-            &dir,
-            crate::endpoint::WorkerEndpoint::Tcp(addr),
-        ));
+        gen.spec = Box::new(wu_spec(&dir, crate::endpoint::WorkerEndpoint::Tcp(addr)));
         let now = Instant::now();
         actor.enter_draining(gen, now, false);
         let ev = next_wu_ev(&mut actor).await;
@@ -12160,10 +12159,7 @@ sleep 10
         actor.wait_until_grace = Duration::from_millis(200);
         let mut gen = fake_live_gen(&dir, wall_now_ms() + 120_000).await;
         gen.pid = DEAD_PID;
-        gen.spec = Box::new(wu_spec(
-            &dir,
-            crate::endpoint::WorkerEndpoint::Tcp(addr),
-        ));
+        gen.spec = Box::new(wu_spec(&dir, crate::endpoint::WorkerEndpoint::Tcp(addr)));
         let now = Instant::now();
         actor.enter_draining(gen, now, false);
         let ev = next_wu_ev(&mut actor).await;
@@ -12201,10 +12197,7 @@ sleep 10
         actor.probe_timeout = Duration::from_millis(80);
         let mut gen = fake_live_gen(&dir, wall_now_ms() + 120_000).await;
         gen.pid = DEAD_PID;
-        gen.spec = Box::new(wu_spec(
-            &dir,
-            crate::endpoint::WorkerEndpoint::Tcp(addr),
-        ));
+        gen.spec = Box::new(wu_spec(&dir, crate::endpoint::WorkerEndpoint::Tcp(addr)));
         let now = Instant::now();
         actor.enter_draining(gen, now, false);
         assert!(actor.draining[0].sigterm_at.is_none());
@@ -12250,10 +12243,7 @@ sleep 10
         actor.next_monitor = Instant::now() + Duration::from_secs(3600);
         let mut gen = fake_live_gen(&dir, wall_now_ms() + 120_000).await;
         gen.pid = DEAD_PID;
-        gen.spec = Box::new(wu_spec(
-            &dir,
-            crate::endpoint::WorkerEndpoint::Tcp(addr),
-        ));
+        gen.spec = Box::new(wu_spec(&dir, crate::endpoint::WorkerEndpoint::Tcp(addr)));
         let now = Instant::now();
         actor.enter_draining(gen, now, false);
         let wake = actor.next_wake();
@@ -12269,38 +12259,31 @@ sleep 10
     async fn wu_pending_probe_parse_contract() {
         let addr = wu_tcp_stub("{\"pending\":4,\"failed\":0}").await;
         let ep = crate::endpoint::WorkerEndpoint::Tcp(addr);
-        let n = tokio::task::spawn_blocking(move || {
-            wu_pending_probe(&ep, Duration::from_secs(2))
-        })
-        .await
-        .unwrap();
+        let n = tokio::task::spawn_blocking(move || wu_pending_probe(&ep, Duration::from_secs(2)))
+            .await
+            .unwrap();
         assert_eq!(n, Some(4));
 
         // `failed` fan-out counts as a failed probe — never trusted.
         let addr = wu_tcp_stub("{\"pending\":4,\"failed\":1}").await;
         let ep = crate::endpoint::WorkerEndpoint::Tcp(addr);
-        let n = tokio::task::spawn_blocking(move || {
-            wu_pending_probe(&ep, Duration::from_secs(2))
-        })
-        .await
-        .unwrap();
+        let n = tokio::task::spawn_blocking(move || wu_pending_probe(&ep, Duration::from_secs(2)))
+            .await
+            .unwrap();
         assert_eq!(n, None);
 
         // Malformed body → None. Connection refused → None.
         let addr = wu_tcp_stub("not json").await;
         let ep = crate::endpoint::WorkerEndpoint::Tcp(addr);
-        let n = tokio::task::spawn_blocking(move || {
-            wu_pending_probe(&ep, Duration::from_secs(2))
-        })
-        .await
-        .unwrap();
+        let n = tokio::task::spawn_blocking(move || wu_pending_probe(&ep, Duration::from_secs(2)))
+            .await
+            .unwrap();
         assert_eq!(n, None);
         let ep = crate::endpoint::WorkerEndpoint::Tcp("127.0.0.1:9".parse().unwrap());
-        let n = tokio::task::spawn_blocking(move || {
-            wu_pending_probe(&ep, Duration::from_millis(500))
-        })
-        .await
-        .unwrap();
+        let n =
+            tokio::task::spawn_blocking(move || wu_pending_probe(&ep, Duration::from_millis(500)))
+                .await
+                .unwrap();
         assert_eq!(n, None);
     }
 
@@ -12333,10 +12316,7 @@ sleep 10
         (dir, path)
     }
 
-    async fn wu_probe_unix(
-        path: std::path::PathBuf,
-        timeout: Duration,
-    ) -> (Option<u64>, Duration) {
+    async fn wu_probe_unix(path: std::path::PathBuf, timeout: Duration) -> (Option<u64>, Duration) {
         let ep = crate::endpoint::WorkerEndpoint::Unix(path);
         let t0 = Instant::now();
         let n = tokio::task::spawn_blocking(move || wu_pending_probe(&ep, timeout))
@@ -12476,10 +12456,7 @@ sleep 10
         actor.do_switch_wait_until_grace = Duration::from_millis(200);
         let mut gen = fake_live_gen(&dir, wall_now_ms() + 120_000).await;
         gen.pid = DEAD_PID;
-        gen.spec = Box::new(wu_spec(
-            &dir,
-            crate::endpoint::WorkerEndpoint::Tcp(addr),
-        ));
+        gen.spec = Box::new(wu_spec(&dir, crate::endpoint::WorkerEndpoint::Tcp(addr)));
         let now = Instant::now();
         actor.enter_draining(gen, now, true);
         assert!(actor.draining[0].do_switch);
@@ -12499,9 +12476,8 @@ sleep 10
         );
         let rendered = crate::metrics::registry().render();
         assert!(
-            rendered.contains(
-                "vrt_host_waituntil_dropped_total{reason=\"do_switch_grace_expired\"}"
-            ),
+            rendered
+                .contains("vrt_host_waituntil_dropped_total{reason=\"do_switch_grace_expired\"}"),
             "do_switch_grace_expired drop must be counted: {rendered}"
         );
         assert!(
@@ -12521,16 +12497,13 @@ sleep 10
         actor.do_switch_wait_until_grace = Duration::from_millis(100);
         let mut gen = fake_live_gen(&dir, wall_now_ms() + 120_000).await;
         gen.pid = DEAD_PID;
-        gen.spec = Box::new(wu_spec(
-            &dir,
-            crate::endpoint::WorkerEndpoint::Tcp(addr),
-        ));
+        gen.spec = Box::new(wu_spec(&dir, crate::endpoint::WorkerEndpoint::Tcp(addr)));
         let now = Instant::now();
         actor.enter_draining(gen, now, false);
         let ev = next_wu_ev(&mut actor).await;
         actor.on_ev(ev); // Pending(1)
-        // Past the 100 ms do-switch bound — irrelevant here; inside
-        // the 600 ms global grace, the gen must still be waiting.
+                         // Past the 100 ms do-switch bound — irrelevant here; inside
+                         // the 600 ms global grace, the gen must still be waiting.
         actor.service_draining(now + Duration::from_millis(300));
         assert!(
             actor.draining[0].sigterm_at.is_none(),
@@ -12555,10 +12528,7 @@ sleep 10
         actor.do_switch_wait_until_grace = Duration::ZERO;
         let mut gen = fake_live_gen(&dir, wall_now_ms() + 120_000).await;
         gen.pid = DEAD_PID;
-        gen.spec = Box::new(wu_spec(
-            &dir,
-            crate::endpoint::WorkerEndpoint::Tcp(addr),
-        ));
+        gen.spec = Box::new(wu_spec(&dir, crate::endpoint::WorkerEndpoint::Tcp(addr)));
         actor.enter_draining(gen, Instant::now(), true);
         assert!(
             actor.draining[0].sigterm_at.is_some(),
@@ -12599,7 +12569,7 @@ sleep 10
             }],
             crons: vec![],
             queue_consumers: vec![],
-                        observability: None,
+            observability: None,
             durable_object_classes: if has_do {
                 vec![DoClassDesired {
                     class_name: "C".into(),
@@ -12738,7 +12708,6 @@ sleep 10
         assert!(!tainted.contains("w1"), "unrelated worker untainted");
     }
 
-
     // ---- MIG-13-r2: prewarm hardening ----
 
     fn prewarm_ctx(dir: &Path, seq: u64, warm: Option<WarmGen>) -> PrewarmCtx {
@@ -12808,7 +12777,10 @@ sleep 10
         std::fs::write(&config_path, text).unwrap();
         let mut spec = test_spec(&dir);
         spec.config_path = config_path;
-        spec.isolation = Some(crate::spec::TenantIsolation { uid: 4242, gid: 4242 });
+        spec.isolation = Some(crate::spec::TenantIsolation {
+            uid: 4242,
+            gid: 4242,
+        });
         spec.do_storage = Some(crate::spec::DoStorageSpec {
             tenant_dir: dir.join("do"),
             worker_classes: Default::default(),
@@ -13076,7 +13048,11 @@ sleep 10
         assert_eq!(std::fs::read_to_string(&live_config).unwrap(), "FINAL");
         use std::os::unix::fs::PermissionsExt;
         assert_eq!(
-            std::fs::metadata(&live_config).unwrap().permissions().mode() & 0o777,
+            std::fs::metadata(&live_config)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
             0o600
         );
         let mut gen = gen;
@@ -13089,8 +13065,7 @@ sleep 10
     async fn swap_finalize_no_swap_fails_closed_on_dead_warm() {
         let dir = tmpdir("swap-dead");
         let mut warm = fake_warm_gen(&dir, false).await;
-        warm
-            .gen
+        warm.gen
             .endpoints
             .insert("w0".into(), WorkerEndpoint::Unix(dir.join("nope.sock")));
         signal_process_group(warm.gen.pid, libc::SIGKILL);
@@ -13181,8 +13156,14 @@ sleep 10
             actor.prewarm.is_some(),
             "ttl must not fire inside the gate window — the warm generation is load-bearing"
         );
-        assert!(!actor.runtime.routing.load().is_empty(), "early routes stay live");
-        assert!(crate::launch::pid_alive(warm_pid), "warm process still serving");
+        assert!(
+            !actor.runtime.routing.load().is_empty(),
+            "early routes stay live"
+        );
+        assert!(
+            crate::launch::pid_alive(warm_pid),
+            "warm process still serving"
+        );
         assert!(!actor.prewarm_burned);
         // The window closed (abandon or install elsewhere) — the cap
         // is the first thing the next tick enforces.
@@ -13236,7 +13217,10 @@ sleep 10
         actor.prewarm = Some(prewarm_ctx(&dir, 5, Some(warm)));
         actor.on_tick();
         assert!(actor.prewarm.is_none(), "dead warm gen dropped");
-        assert!(actor.prewarm_burned, "dead warm episode burns same-desired prewarm");
+        assert!(
+            actor.prewarm_burned,
+            "dead warm episode burns same-desired prewarm"
+        );
         assert!(!dir.exists(), "spent warm gen dir removed");
         assert_eq!(actor.switch_fail_streak, 1, "same bounded switch path");
         assert!(actor.retry_at.is_some());
@@ -13247,7 +13231,10 @@ sleep 10
             "vrt_host_prewarm_total",
             "outcome=\"failed\",tenant=\"t-warm-dead-r3\"",
         );
-        assert!(failed >= 1.0, "warm death counted as a failed prewarm episode");
+        assert!(
+            failed >= 1.0,
+            "warm death counted as a failed prewarm episode"
+        );
     }
 
     /// r3: a `!swap_needed` install that fails its re-probe leaves
@@ -13275,8 +13262,7 @@ sleep 10
             drain_notify: actor.runtime.drain_notify.clone(),
         });
         warm.early.routing = Arc::new(BTreeMap::from([("w0".to_string(), slot.clone())]));
-        warm
-            .gen
+        warm.gen
             .endpoints
             .insert("w0".into(), WorkerEndpoint::Unix(dir.join("nope.sock")));
         actor.prewarm = Some(prewarm_ctx(&dir, 4, Some(warm)));
@@ -13303,7 +13289,11 @@ sleep 10
             .await
             .expect("swap task finishes")
             .expect("event received");
-        let Ev::Launched { seq: ev_seq, result } = ev else {
+        let Ev::Launched {
+            seq: ev_seq,
+            result,
+        } = ev
+        else {
             panic!("expected Ev::Launched");
         };
         assert_eq!(ev_seq, seq);
@@ -13330,7 +13320,10 @@ sleep 10
             "vrt_host_prewarm_total",
             "outcome=\"failed\",tenant=\"t-swapfail-ns\"",
         );
-        assert!(failed >= 1.0, "failed install counted as a failed prewarm episode");
+        assert!(
+            failed >= 1.0,
+            "failed install counted as a failed prewarm episode"
+        );
     }
 
     /// r3: the `swap_needed` consume closes every early-flip slot
@@ -13398,7 +13391,10 @@ sleep 10
             result: result.map(|_| unreachable!()),
         });
         assert!(actor.pending.is_none());
-        assert!(actor.prewarm_burned, "failed swap burns same-desired prewarm");
+        assert!(
+            actor.prewarm_burned,
+            "failed swap burns same-desired prewarm"
+        );
         assert!(!actor.runtime.switch_gate.active(), "gate ended");
         assert!(!actor.runtime.serving());
         assert!(!dir.exists(), "spent warm gen dir retired");
@@ -13477,7 +13473,10 @@ sleep 10
         // The retry: classic serialized path end-to-end.
         actor.retry_at = Some(Instant::now() - Duration::from_millis(1));
         actor.on_tick();
-        assert!(actor.prewarm.is_none(), "no second prewarm for the same desired");
+        assert!(
+            actor.prewarm.is_none(),
+            "no second prewarm for the same desired"
+        );
         assert_eq!(actor.draining.len(), 1, "old generation draining");
         assert!(actor.runtime.switch_gate.active());
         actor.on_exited(1);
@@ -13537,7 +13536,10 @@ sleep 10
         assert!(actor.runtime.switch_gate.active());
         actor.on_exited(1);
         assert!(actor.draining.is_empty());
-        assert!(actor.prewarm.is_none(), "warm consumed once the old gen is dead");
+        assert!(
+            actor.prewarm.is_none(),
+            "warm consumed once the old gen is dead"
+        );
         let p = actor.pending.as_ref().expect("swap dispatched after drain");
         assert!(p.prewarm_swap);
         p.task.abort();
@@ -13717,7 +13719,10 @@ sleep 10
         );
         let e = clear_declared_sockets(&text, &sock_dir).unwrap_err();
         assert_eq!(e.kind(), std::io::ErrorKind::AlreadyExists, "{e}");
-        assert!(planted.exists(), "planted regular file must never be unlinked");
+        assert!(
+            planted.exists(),
+            "planted regular file must never be unlinked"
+        );
         // A directory entry is equally non-socket — same refusal.
         let subdir = sock_dir.join("w3.sock");
         std::fs::create_dir(&subdir).unwrap();
@@ -13956,7 +13961,11 @@ sleep 10
             .await
             .expect("swap task finishes fast on the dead child")
             .expect("event received");
-        let Ev::Launched { seq: ev_seq, result } = ev else {
+        let Ev::Launched {
+            seq: ev_seq,
+            result,
+        } = ev
+        else {
             panic!("expected Ev::Launched");
         };
         assert_eq!(ev_seq, seq);
@@ -14118,8 +14127,7 @@ sleep 10
         std::fs::create_dir_all(&class_dir).unwrap();
         std::fs::write(class_dir.join("data.sqlite"), b"x").unwrap();
         let spy = Arc::new(PipeSpy::default());
-        let (mut actor, _wal) =
-            launch_actor(spy.clone(), &dir, &tenant_dir, &tomb_dir, &leased);
+        let (mut actor, _wal) = launch_actor(spy.clone(), &dir, &tenant_dir, &tomb_dir, &leased);
         let expiry = wall_now_ms() + 60_000;
         let live = fake_live_gen(&dir, expiry).await;
         let gen_id = live.id;
@@ -14163,8 +14171,7 @@ sleep 10
         std::fs::write(class_dir.join("data.sqlite"), b"x").unwrap();
         let spy = Arc::new(PipeSpy::default());
         *spy.renew_err.lock().unwrap() = Some("store");
-        let (mut actor, _wal) =
-            launch_actor(spy.clone(), &dir, &tenant_dir, &tomb_dir, &leased);
+        let (mut actor, _wal) = launch_actor(spy.clone(), &dir, &tenant_dir, &tomb_dir, &leased);
         actor.carried_leases.push(DoLeaseEntry {
             scope: mig17_scope(&tenant_dir, "w", &leased),
             epoch: PlacementEpoch(7),
@@ -14204,8 +14211,7 @@ sleep 10
         let tomb_dir = dir.join("wf-del");
         let leased = "e6f7".repeat(16);
         let spy = Arc::new(PipeSpy::default());
-        let (mut actor, _wal) =
-            launch_actor(spy.clone(), &dir, &tenant_dir, &tomb_dir, &leased);
+        let (mut actor, _wal) = launch_actor(spy.clone(), &dir, &tenant_dir, &tomb_dir, &leased);
         let live = fake_live_gen(&dir, wall_now_ms() + 60_000).await;
         let gen_id = live.id;
         mig17_push_drain(
@@ -14232,8 +14238,7 @@ sleep 10
         let tomb_dir = dir.join("wf-del");
         let leased = "aabb".repeat(16);
         let spy = Arc::new(PipeSpy::default());
-        let (mut actor, _wal) =
-            launch_actor(spy.clone(), &dir, &tenant_dir, &tomb_dir, &leased);
+        let (mut actor, _wal) = launch_actor(spy.clone(), &dir, &tenant_dir, &tomb_dir, &leased);
         actor.carried_leases.push(DoLeaseEntry {
             scope: mig17_scope(&tenant_dir, "w", &leased),
             epoch: PlacementEpoch(4),
@@ -14268,8 +14273,7 @@ sleep 10
         let tomb_dir = dir.join("wf-del");
         let leased = "bbcc".repeat(16);
         let spy = Arc::new(PipeSpy::default());
-        let (mut actor, _wal) =
-            launch_actor(spy.clone(), &dir, &tenant_dir, &tomb_dir, &leased);
+        let (mut actor, _wal) = launch_actor(spy.clone(), &dir, &tenant_dir, &tomb_dir, &leased);
         // Desired wants the key under "w2"; the draining gen held "w".
         actor
             .desired_spec
@@ -14312,14 +14316,15 @@ sleep 10
         let tomb_dir = dir.join("wf-del");
         let leased = "dd01".repeat(16);
         let spy = Arc::new(PipeSpy::default());
-        let (mut actor, _wal) =
-            launch_actor(spy.clone(), &dir, &tenant_dir, &tomb_dir, &leased);
+        let (mut actor, _wal) = launch_actor(spy.clone(), &dir, &tenant_dir, &tomb_dir, &leased);
         actor.carried_leases.push(DoLeaseEntry {
             scope: mig17_scope(&tenant_dir, "w", &leased),
             epoch: PlacementEpoch(7),
             expires_at_ms: wall_now_ms() + 60_000,
         });
-        actor.carried_lost.insert(("w2".to_string(), "ef23".repeat(16)));
+        actor
+            .carried_lost
+            .insert(("w2".to_string(), "ef23".repeat(16)));
         actor.runtime.request_do_freeze(leased.clone());
         actor.service_do_freeze();
         assert!(actor.carried_leases.is_empty(), "carry drained on freeze");
@@ -14343,14 +14348,15 @@ sleep 10
         let tomb_dir = dir.join("wf-del");
         let leased = "ee02".repeat(16);
         let spy = Arc::new(PipeSpy::default());
-        let (mut actor, _wal) =
-            launch_actor(spy.clone(), &dir, &tenant_dir, &tomb_dir, &leased);
+        let (mut actor, _wal) = launch_actor(spy.clone(), &dir, &tenant_dir, &tomb_dir, &leased);
         actor.carried_leases.push(DoLeaseEntry {
             scope: mig17_scope(&tenant_dir, "w", &leased),
             epoch: PlacementEpoch(9),
             expires_at_ms: wall_now_ms() + 60_000,
         });
-        actor.carried_lost.insert(("w3".to_string(), "ab12".repeat(16)));
+        actor
+            .carried_lost
+            .insert(("w3".to_string(), "ab12".repeat(16)));
         actor.abort_pending();
         assert!(actor.carried_leases.is_empty());
         assert!(actor.carried_lost.is_empty());
@@ -14373,8 +14379,7 @@ sleep 10
         std::fs::create_dir_all(&class_dir).unwrap();
         std::fs::write(class_dir.join("data.sqlite"), b"x").unwrap();
         let spy = Arc::new(PipeSpy::default());
-        let (mut actor, _wal) =
-            launch_actor(spy.clone(), &dir, &tenant_dir, &tomb_dir, &leased);
+        let (mut actor, _wal) = launch_actor(spy.clone(), &dir, &tenant_dir, &tomb_dir, &leased);
         let sc = mig17_scope(&tenant_dir, "w", &leased);
         crate::do_snapshot::mark_replay_pending(
             &sc,
@@ -14402,4 +14407,3 @@ sleep 10
         );
     }
 }
-

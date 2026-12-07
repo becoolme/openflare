@@ -1,0 +1,31 @@
+{
+  "schemaVersion": 1,
+  "description": "Nightly mutation/historical sensitivity pilot. survivors is a shrink-only baseline: adding any survivor requires explicit review and removal of the survivor as soon as a contract test catches it.",
+  "survivors": [
+    {
+      "id": "snapshot-protocol.compute_desired.valid_queue_id.true",
+      "classification": "survived-contract-gap",
+      "owner": "queues",
+      "evidence": "cargo-mutants sample 2026-12-06: replace valid_queue_id -> bool with true MISSED in 13s build + 2s test",
+      "requiredAction": "add contract test proving malformed queue ids are rejected; until then this is a visible survivor, not a pass"
+    }
+  ],
+  "controls": [
+    {
+      "id": "e596992a-vars-scope",
+      "kind": "historical-patch-negative-control",
+      "patch": "contract/regressions/e596992a-vars-scope.patch",
+      "script": "scripts/contract/e596992a-vars-mutation-control.mjs",
+      "targetTest": "vrt-config/tests/render.rs::vars_are_tenant_scoped_cross_tenant_lookup_fails",
+      "requiredOutcome": "target test fails in the isolated mutated copy"
+    },
+    {
+      "id": "0b5532eb-outbound-cap",
+      "kind": "historical-patch-negative-control",
+      "patch": "contract/regressions/0b5532eb-outbound-cap.patch",
+      "script": "scripts/contract/0b5532eb-outbound-cap-mutation-control.mjs",
+      "targetTest": "snapshot-protocol validate_table_driven/quota-conns-high",
+      "requiredOutcome": "target test fails in the isolated mutated copy"
+    }
+  ]
+}

@@ -33,7 +33,7 @@ export default {
         return j({ isArrayBuffer: buf instanceof ArrayBuffer, text });
       }
       if (url.pathname === "/setup") {
-        const r = await env.DB.exec(SETUP.join("\n"));
+        const r = await env.DB.exec(SETUP.map((sql) => `${sql};`).join("\n"));
         return j({ count: r.count });
       }
       if (url.pathname === "/raw") {

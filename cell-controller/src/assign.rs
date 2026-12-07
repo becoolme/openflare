@@ -210,7 +210,7 @@ mod tests {
             "tenants": tenants.iter().map(|(id, ws)| json!({"tenantId": id, "workers": ws})).collect::<Vec<_>>()
         });
         serde_json::from_value(payload).unwrap()
-}
+    }
 
     #[test]
     fn deterministic_and_covers_every_worker() {

@@ -22,7 +22,8 @@
         "json": {
           "count": 2
         }
-      }
+      },
+      "id": "s01-exec-drop-create-table"
     },
     {
       "name": "prepare+bind+run insert",
@@ -37,7 +38,8 @@
           "lastRowIdIsInt": true,
           "durationIsNumber": true
         }
-      }
+      },
+      "id": "s02-prepare-bind-run-insert"
     },
     {
       "name": "all() rows",
@@ -52,7 +54,8 @@
             "alpha"
           ]
         }
-      }
+      },
+      "id": "s03-all-rows"
     },
     {
       "name": "first() object/scalar/null",
@@ -68,7 +71,8 @@
           "scalar": "alpha",
           "none": null
         }
-      }
+      },
+      "id": "s04-first-object-scalar-null"
     },
     {
       "name": "raw() rows + columnNames",
@@ -95,7 +99,8 @@
             ]
           ]
         }
-      }
+      },
+      "id": "s05-raw-rows-columnnames"
     },
     {
       "name": "batch() insert+select",
@@ -112,7 +117,8 @@
             "beta"
           ]
         }
-      }
+      },
+      "id": "s06-batch-insert-select"
     },
     {
       "name": "bad batch rolls back atomically",
@@ -127,7 +133,8 @@
         "bodyContains": [
           "D1_ERROR"
         ]
-      }
+      },
+      "id": "s07-bad-batch-rolls-back-atomically"
     },
     {
       "name": "bad SQL \u2192 D1_ERROR",
@@ -144,7 +151,8 @@
           "threw": true
         },
         "bodyMatches": "\"message\":\"D1_ERROR"
-      }
+      },
+      "id": "s08-bad-sql-d1-error"
     },
     {
       "name": "object bind param \u2192 D1 error",
@@ -164,7 +172,8 @@
           "threw": true
         },
         "bodyMatches": "D1_|not supported|invalid"
-      }
+      },
+      "id": "s09-object-bind-param-d1-error"
     },
     {
       "name": "over 100 params \u2192 D1 error",
@@ -283,7 +292,8 @@
         "json": {
           "threw": true
         }
-      }
+      },
+      "id": "s10-over-100-params-d1-error"
     }
   ]
 }

@@ -137,7 +137,8 @@ fn params(dir: &Path) -> RuntimeParams {
         deny_outbound: manifest.deny_outbound.clone(),
         facades: manifest.facades.clone(),
         system_workers: manifest.system_workers.clone(),
-        disk_services: vrt_config::resolve_disk_paths(&facade_root(), &manifest.disk_services).unwrap(),
+        disk_services: vrt_config::resolve_disk_paths(&facade_root(), &manifest.disk_services)
+            .unwrap(),
         system_compat_date: "2026-09-08".into(),
         system_compat_flags: vec![
             "experimental".into(),
@@ -192,7 +193,12 @@ fn render_spec_with(
     class_w1: bool,
     do_class: Option<&str>,
 ) -> Rendered {
-    let work_dir = fx.dir.path().join("work").join("t1").join(format!("gen-{gen}"));
+    let work_dir = fx
+        .dir
+        .path()
+        .join("work")
+        .join("t1")
+        .join(format!("gen-{gen}"));
     mkdir700(&work_dir);
     let mk = |module: &str| {
         VersionBundle::build(
@@ -223,41 +229,40 @@ fn render_spec_with(
     }
     let b1 = mk(mod_w1);
     let b2 = mk(MOD_W2);
-    let tenant: snapshot_protocol::compute_desired::TenantDesired =
-        serde_json::from_value(json!({
-            "tenantId": "t1",
-            "workers": [
-                {
-                    "workerId": W1, "name": "armed",
-                    "activeVersion": {
-                        "versionId": "v-w1-1",
-                        "artifactDigest": b1.digest(),
-                        "compatibilityDate": "2026-09-08",
-                        "compatibilityFlags": []
-                    },
-                    "bindings": w1_bindings,
-                    "routes": [{"hostname": "w1.test"}],
-                    "crons": [], "queueConsumers": [], "durableObjectClasses": w1_do,
-                    "quotas": {"cpuMs": 50, "memoryMb": 128,
-                               "subrequests": 100, "outboundConnections": 16}
+    let tenant: snapshot_protocol::compute_desired::TenantDesired = serde_json::from_value(json!({
+        "tenantId": "t1",
+        "workers": [
+            {
+                "workerId": W1, "name": "armed",
+                "activeVersion": {
+                    "versionId": "v-w1-1",
+                    "artifactDigest": b1.digest(),
+                    "compatibilityDate": "2026-09-08",
+                    "compatibilityFlags": []
                 },
-                {
-                    "workerId": W2, "name": "side",
-                    "activeVersion": {
-                        "versionId": "v-w2-1",
-                        "artifactDigest": b2.digest(),
-                        "compatibilityDate": "2026-09-08",
-                        "compatibilityFlags": []
-                    },
-                    "bindings": [],
-                    "routes": [{"hostname": "w2.test"}],
-                    "crons": [], "queueConsumers": [], "durableObjectClasses": [],
-                    "quotas": {"cpuMs": 50, "memoryMb": 128,
-                               "subrequests": 100, "outboundConnections": 16}
-                }
-            ]
-        }))
-        .unwrap();
+                "bindings": w1_bindings,
+                "routes": [{"hostname": "w1.test"}],
+                "crons": [], "queueConsumers": [], "durableObjectClasses": w1_do,
+                "quotas": {"cpuMs": 50, "memoryMb": 128,
+                           "subrequests": 100, "outboundConnections": 16}
+            },
+            {
+                "workerId": W2, "name": "side",
+                "activeVersion": {
+                    "versionId": "v-w2-1",
+                    "artifactDigest": b2.digest(),
+                    "compatibilityDate": "2026-09-08",
+                    "compatibilityFlags": []
+                },
+                "bindings": [],
+                "routes": [{"hostname": "w2.test"}],
+                "crons": [], "queueConsumers": [], "durableObjectClasses": [],
+                "quotas": {"cpuMs": 50, "memoryMb": 128,
+                           "subrequests": 100, "outboundConnections": 16}
+            }
+        ]
+    }))
+    .unwrap();
     let p = params(fx.dir.path());
     let out = render_tenant_config(&TenantRenderInput {
         tenant: &tenant,
@@ -284,11 +289,14 @@ fn render_spec_with(
                     .iter()
                     .find(|m| m["name"].as_str().unwrap() == module_name)
                     .unwrap_or_else(|| panic!("{service_name}/{module_name} not in manifest"));
-                let src = facade_root()
-                    .join("..")
-                    .join(m["dist"].as_str().unwrap());
-                let bytes = std::fs::read(&src).unwrap_or_else(|e| panic!("read {}: {e}", src.display()));
-                assert_eq!(format!("{:x}", Sha256::digest(&bytes)), embed.digest, "embed digest drift");
+                let src = facade_root().join("..").join(m["dist"].as_str().unwrap());
+                let bytes =
+                    std::fs::read(&src).unwrap_or_else(|e| panic!("read {}: {e}", src.display()));
+                assert_eq!(
+                    format!("{:x}", Sha256::digest(&bytes)),
+                    embed.digest,
+                    "embed digest drift"
+                );
                 std::fs::write(&dst, bytes).unwrap();
             }
             EmbedKind::BundleModule {
@@ -310,8 +318,14 @@ fn render_spec_with(
     // Isolation assertions on the rendered text — the probe surface
     // must be present and private.
     let mut text = out.text.clone();
-    assert!(text.contains("vrt-wu-probe"), "probe worker missing:\n{text}");
-    assert!(text.contains("VrtWaituntilProbe"), "probe entrypoint missing");
+    assert!(
+        text.contains("vrt-wu-probe"),
+        "probe worker missing:\n{text}"
+    );
+    assert!(
+        text.contains("VrtWaituntilProbe"),
+        "probe entrypoint missing"
+    );
     let wu_unix = "unix:sock/vrt-wu.sock";
     assert!(text.contains(wu_unix), "waituntil socket missing:\n{text}");
     for (sock, port) in [
@@ -366,6 +380,7 @@ fn render_spec_with(
             .collect(),
         env: BTreeMap::new(),
         base_env: BTreeMap::new(),
+        images_endpoints: Default::default(),
         worker_endpoints: BTreeMap::from([
             (
                 W1.to_string(),
@@ -479,7 +494,10 @@ async fn get_dbg(port: u16, path: &str, dbg: bool) -> Option<(u16, String)> {
             }
             Err(_) => {
                 if dbg {
-                    eprintln!("get {port}{path}: timeout, partial={}", String::from_utf8_lossy(&buf));
+                    eprintln!(
+                        "get {port}{path}: timeout, partial={}",
+                        String::from_utf8_lossy(&buf)
+                    );
                 }
                 return None;
             }
@@ -490,7 +508,10 @@ async fn get_dbg(port: u16, path: &str, dbg: bool) -> Option<(u16, String)> {
         Some(s) => s,
         None => {
             if dbg {
-                eprintln!("get {port}{path}: unparseable reply {:?}", &text[..text.len().min(300)]);
+                eprintln!(
+                    "get {port}{path}: unparseable reply {:?}",
+                    &text[..text.len().min(300)]
+                );
             }
             return None;
         }
@@ -586,7 +607,11 @@ async fn waituntil_side_effect_survives_generation_switch() {
         "switch must not wait for the old waitUntil ({switch_latency:?}): {body}"
     );
     let (_, early) = get(p1_w2, "/read").await.expect("side counter reachable");
-    assert_eq!(early.trim(), "0", "side effect landed before gen2 served ({switch_latency:?})");
+    assert_eq!(
+        early.trim(),
+        "0",
+        "side effect landed before gen2 served ({switch_latency:?})"
+    );
 
     // THE GATE: the deferred SIGTERM lets the waitUntil complete — the
     // side effect must land on w2 while gen1 is still alive. The tail
@@ -691,13 +716,24 @@ async fn waituntil_wrapper_is_transparent() {
     wait_state(&rt, TenantState::Ready, Duration::from_secs(20)).await;
 
     let (st, body) = get_dbg(p_w1, "/env", true).await.unwrap();
-    assert_eq!((st, body.as_str()), (200, "var=present"), "env must pass through");
+    assert_eq!(
+        (st, body.as_str()),
+        (200, "var=present"),
+        "env must pass through"
+    );
     let (st, body) = get(p_w1, "/ctx").await.unwrap();
     assert_eq!(st, 200);
-    assert!(body.contains("hasWait=true"), "ctx.waitUntil stays callable: {body}");
+    assert!(
+        body.contains("hasWait=true"),
+        "ctx.waitUntil stays callable: {body}"
+    );
     // passThroughOnException stays callable on the wrapped ctx.
     let (st, body) = get(p_w1, "/ptoe").await.unwrap();
-    assert_eq!((st, body.as_str()), (200, "ptoe-called"), "ptoe must pass through");
+    assert_eq!(
+        (st, body.as_str()),
+        (200, "ptoe-called"),
+        "ptoe must pass through"
+    );
     // The probe itself reports a successfully-wrapped export.
     let (st, body) = get(p_wu, "/vrt/waituntil").await.unwrap();
     assert_eq!(st, 200);
@@ -799,8 +835,7 @@ async fn waituntil_do_switch_truncates_within_hold() {
 
     let rendered = vrt_host::metrics::registry().render();
     assert!(
-        rendered
-            .contains("vrt_host_waituntil_dropped_total{reason=\"do_switch_grace_expired\"}"),
+        rendered.contains("vrt_host_waituntil_dropped_total{reason=\"do_switch_grace_expired\"}"),
         "do_switch_grace_expired drop must be counted: {rendered}"
     );
 

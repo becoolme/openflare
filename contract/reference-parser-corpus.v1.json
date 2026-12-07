@@ -1,0 +1,452 @@
+{
+  "schemaVersion": 1,
+  "id": "reference-parser-corpus-v1",
+  "growOnly": true,
+  "provenance": "Initial legal-input corpus. Entries are drawn from this repository's conformance manifests/tests, Cloudflare/Postgres documented connection-string shapes, and wrangler/minimatch/dotenv reference semantics. Dummy hosts and secrets are examples, not credentials. Entries may be added but never removed or changed; parser evolution must be represented by new entries.",
+  "globToRegexp": [
+    {
+      "id": "gtr-star-file",
+      "pattern": "*.js",
+      "path": "worker.js",
+      "expect": true,
+      "provenance": "module rule single-segment star"
+    },
+    {
+      "id": "gtr-star-no-slash",
+      "pattern": "*.js",
+      "path": "src/worker.js",
+      "expect": false,
+      "provenance": "glob-to-regexp star does not cross slash"
+    },
+    {
+      "id": "gtr-segment-star",
+      "pattern": "src/*.js",
+      "path": "src/worker.js",
+      "expect": true,
+      "provenance": "module rule literal prefix"
+    },
+    {
+      "id": "gtr-globstar-nested",
+      "pattern": "src/**/*.js",
+      "path": "src/nested/worker.js",
+      "expect": true,
+      "provenance": "globstar crosses segments"
+    },
+    {
+      "id": "gtr-globstar-zero",
+      "pattern": "src/**/*.js",
+      "path": "src/worker.js",
+      "expect": true,
+      "provenance": "middle globstar may consume zero segments"
+    },
+    {
+      "id": "gtr-question-literal",
+      "pattern": "src/?.js",
+      "path": "src/a.js",
+      "expect": false,
+      "provenance": "question mark is literal in glob-to-regexp without extended mode"
+    },
+    {
+      "id": "gtr-brace-literal",
+      "pattern": "src/{a,b}.js",
+      "path": "src/a.js",
+      "expect": false,
+      "provenance": "brace is literal in glob-to-regexp without extended mode"
+    }
+  ],
+  "minimatch": [
+    {
+      "id": "mm-star-file",
+      "pattern": "migrations/*.sql",
+      "path": "migrations/0001.sql",
+      "expect": true,
+      "provenance": "wrangler D1 migrations pattern"
+    },
+    {
+      "id": "mm-star-no-slash",
+      "pattern": "migrations/*.sql",
+      "path": "migrations/nested/0001.sql",
+      "expect": false,
+      "provenance": "minimatch star does not cross slash"
+    },
+    {
+      "id": "mm-globstar-nested",
+      "pattern": "migrations/**/*.sql",
+      "path": "migrations/nested/0001.sql",
+      "expect": true,
+      "provenance": "D1 migrations recursive globstar"
+    },
+    {
+      "id": "mm-question",
+      "pattern": "migrations/?000.sql",
+      "path": "migrations/1000.sql",
+      "expect": true,
+      "provenance": "minimatch question wildcard"
+    },
+    {
+      "id": "mm-brace",
+      "pattern": "migrations/{up,down}/*.sql",
+      "path": "migrations/up/0001.sql",
+      "expect": true,
+      "provenance": "minimatch brace expansion"
+    },
+    {
+      "id": "mm-hidden-star",
+      "pattern": "migrations/*.sql",
+      "path": "migrations/.hidden.sql",
+      "expect": false,
+      "provenance": "minimatch dot:false wildcard does not match dotfile"
+    },
+    {
+      "id": "mm-hidden-literal",
+      "pattern": "migrations/.hidden.sql",
+      "path": "migrations/.hidden.sql",
+      "expect": true,
+      "provenance": "literal dot still matches with dot:false"
+    }
+  ],
+  "dotenv": [
+    {
+      "id": "dotenv-basic",
+      "input": "A=1\nB=two\n",
+      "expect": {
+        "A": "1",
+        "B": "two"
+      },
+      "provenance": "ordinary .dev.vars assignments"
+    },
+    {
+      "id": "dotenv-comments-export",
+      "input": "# comment\nexport API_TOKEN=abc\nEMPTY=\n",
+      "expect": {
+        "API_TOKEN": "abc",
+        "EMPTY": ""
+      },
+      "provenance": "dotenv export prefix/comment/empty value; dummy secret"
+    },
+    {
+      "id": "dotenv-quoted-escapes",
+      "input": "A=\"x\\ny\"\nB='literal\\n'\n",
+      "expect": {
+        "A": "x\ny",
+        "B": "literal\\n"
+      },
+      "provenance": "double-quote newline escape and literal single quote"
+    }
+  ],
+  "legalRealUserInputs": [
+    {
+      "id": "conn-pgcheap-verify-full",
+      "kind": "postgres-connection-string",
+      "value": "postgres://ep-x.tcp.pgcheap.app:15435/tenant_db?sslmode=verify-full",
+      "provenance": "apps/plane/src/hyperdriveCredentials.e2e.test.ts provider-shaped example; dummy host"
+    },
+    {
+      "id": "conn-internal-connect-timeout",
+      "kind": "postgres-connection-string",
+      "value": "postgres://db.internal:5432/app?connect_timeout=10",
+      "provenance": "apps/plane/src/hyperdriveCredentials.e2e.test.ts supported query parameter example; dummy host"
+    },
+    {
+      "id": "conn-sslrootcert-urlencoded",
+      "kind": "postgres-connection-string",
+      "value": "postgres://db2.internal/app2?sslmode=verify-ca&sslrootcert=-----BEGIN%20CERTIFICATE-----%0Adummy%0A-----END%20CERTIFICATE-----",
+      "provenance": "hyperdrive certificate-pinning test shape with dummy certificate"
+    },
+    {
+      "id": "wrangler-kv-jsonc",
+      "kind": "wrangler-jsonc",
+      "value": "// Conformance-style legal user config\n{\n  \"name\": \"conf-kv-basic\",\n  \"main\": \"worker.js\",\n  \"compatibility_date\": \"2024-09-25\",\n  \"kv_namespaces\": [{ \"binding\": \"KV\", \"id\": \"conf-kv-basic\" }],\n}\n",
+      "provenance": "conformance/cases/kv/kv-basic/wrangler.jsonc shape, including comments/trailing comma"
+    },
+    {
+      "id": "wrangler-d1-jsonc",
+      "kind": "wrangler-jsonc",
+      "value": "// D1 legal user config\n{\n  \"name\": \"conf-d1-basic\",\n  \"main\": \"worker.js\",\n  \"compatibility_date\": \"2024-09-25\",\n  \"d1_databases\": [\n    { \"binding\": \"DB\", \"database_name\": \"conf-d1-basic-db\", \"database_id\": \"conf-d1-basic\" },\n  ],\n}\n",
+      "provenance": "conformance/cases/d1/d1-basic/wrangler.jsonc shape, including comments/trailing comma"
+    }
+  ],
+  "connectionStringCases": [
+    {
+      "id": "sslmode-disable",
+      "origin": "postgres://db.internal:5432/app?sslmode=disable",
+      "controlExpect": {
+        "ok": true,
+        "parts": {
+          "host": "db.internal",
+          "port": 5432,
+          "database": "app",
+          "sslmode": "disable"
+        }
+      },
+      "runtimeTcp": {
+        "host": "db.internal",
+        "port": 5432,
+        "user": "contract_user",
+        "password": "dummy-not-a-secret",
+        "database": "app",
+        "sslmode": "disable"
+      },
+      "runtimeExpect": "accept",
+      "targetBasis": "libpq sslmode vocabulary; runtime feature commit 798c1ecb declares these exact values the runtime contract"
+    },
+    {
+      "id": "sslmode-allow",
+      "origin": "postgres://db.internal:5432/app?sslmode=allow",
+      "controlExpect": {
+        "ok": true,
+        "parts": {
+          "host": "db.internal",
+          "port": 5432,
+          "database": "app",
+          "sslmode": "allow"
+        }
+      },
+      "runtimeTcp": {
+        "host": "db.internal",
+        "port": 5432,
+        "user": "contract_user",
+        "password": "dummy-not-a-secret",
+        "database": "app",
+        "sslmode": "allow"
+      },
+      "runtimeExpect": "accept",
+      "targetBasis": "libpq sslmode vocabulary; runtime feature commit 798c1ecb declares these exact values the runtime contract"
+    },
+    {
+      "id": "sslmode-prefer",
+      "origin": "postgres://db.internal:5432/app?sslmode=prefer",
+      "controlExpect": {
+        "ok": true,
+        "parts": {
+          "host": "db.internal",
+          "port": 5432,
+          "database": "app",
+          "sslmode": "prefer"
+        }
+      },
+      "runtimeTcp": {
+        "host": "db.internal",
+        "port": 5432,
+        "user": "contract_user",
+        "password": "dummy-not-a-secret",
+        "database": "app",
+        "sslmode": "prefer"
+      },
+      "runtimeExpect": "accept",
+      "targetBasis": "libpq sslmode vocabulary; runtime feature commit 798c1ecb declares these exact values the runtime contract"
+    },
+    {
+      "id": "sslmode-require",
+      "origin": "postgres://db.internal:5432/app?sslmode=require",
+      "controlExpect": {
+        "ok": true,
+        "parts": {
+          "host": "db.internal",
+          "port": 5432,
+          "database": "app",
+          "sslmode": "require"
+        }
+      },
+      "runtimeTcp": {
+        "host": "db.internal",
+        "port": 5432,
+        "user": "contract_user",
+        "password": "dummy-not-a-secret",
+        "database": "app",
+        "sslmode": "require"
+      },
+      "runtimeExpect": "accept",
+      "targetBasis": "libpq sslmode vocabulary; runtime feature commit 798c1ecb declares these exact values the runtime contract"
+    },
+    {
+      "id": "sslmode-verify-ca",
+      "origin": "postgres://db.internal:5432/app?sslmode=verify-ca",
+      "controlExpect": {
+        "ok": true,
+        "parts": {
+          "host": "db.internal",
+          "port": 5432,
+          "database": "app",
+          "sslmode": "verify-ca"
+        }
+      },
+      "runtimeTcp": {
+        "host": "db.internal",
+        "port": 5432,
+        "user": "contract_user",
+        "password": "dummy-not-a-secret",
+        "database": "app",
+        "sslmode": "verify-ca"
+      },
+      "runtimeExpect": "accept",
+      "targetBasis": "libpq sslmode vocabulary; runtime feature commit 798c1ecb declares these exact values the runtime contract"
+    },
+    {
+      "id": "sslmode-verify-full",
+      "origin": "postgres://db.internal:5432/app?sslmode=verify-full",
+      "controlExpect": {
+        "ok": true,
+        "parts": {
+          "host": "db.internal",
+          "port": 5432,
+          "database": "app",
+          "sslmode": "verify-full"
+        }
+      },
+      "runtimeTcp": {
+        "host": "db.internal",
+        "port": 5432,
+        "user": "contract_user",
+        "password": "dummy-not-a-secret",
+        "database": "app",
+        "sslmode": "verify-full"
+      },
+      "runtimeExpect": "accept",
+      "targetBasis": "libpq sslmode vocabulary; runtime feature commit 798c1ecb declares these exact values the runtime contract"
+    },
+    {
+      "id": "plain-postgres",
+      "origin": "postgres://db.internal:5432/app",
+      "controlExpect": {
+        "ok": true,
+        "parts": {
+          "host": "db.internal",
+          "port": 5432,
+          "database": "app"
+        }
+      },
+      "runtimeTcp": {
+        "host": "db.internal",
+        "port": 5432,
+        "user": "contract_user",
+        "password": "dummy-not-a-secret",
+        "database": "app"
+      },
+      "runtimeExpect": "accept",
+      "targetBasis": "baseline supported shape"
+    },
+    {
+      "id": "plain-postgresql-default-port",
+      "origin": "postgresql://db.internal/app",
+      "controlExpect": {
+        "ok": true,
+        "parts": {
+          "host": "db.internal",
+          "port": 5432,
+          "database": "app"
+        }
+      },
+      "runtimeTcp": {
+        "host": "db.internal",
+        "port": 5432,
+        "user": "contract_user",
+        "password": "dummy-not-a-secret",
+        "database": "app"
+      },
+      "runtimeExpect": "accept",
+      "targetBasis": "postgresql scheme alias and default port"
+    },
+    {
+      "id": "sslrootcert-pem-verify-ca",
+      "origin": "postgres://db.internal/app?sslmode=verify-ca&sslrootcert=-----BEGIN%20CERTIFICATE-----%0Adummy%0A-----END%20CERTIFICATE-----%0A",
+      "controlExpect": {
+        "ok": true,
+        "parts": {
+          "host": "db.internal",
+          "port": 5432,
+          "database": "app",
+          "sslmode": "verify-ca",
+          "sslrootcert": "-----BEGIN CERTIFICATE-----\ndummy\n-----END CERTIFICATE-----\n"
+        }
+      },
+      "runtimeTcp": {
+        "host": "db.internal",
+        "port": 5432,
+        "user": "contract_user",
+        "password": "dummy-not-a-secret",
+        "database": "app",
+        "sslmode": "verify-ca",
+        "sslrootcert": "-----BEGIN CERTIFICATE-----\ndummy\n-----END CERTIFICATE-----\n"
+      },
+      "runtimeExpect": "accept",
+      "targetBasis": "libpq sslrootcert is PEM pin content in this platform; runtime feature commit 798c1ecb declares verbatim pass-through and provider-side enforcement"
+    },
+    {
+      "id": "connect-timeout-unsupported",
+      "origin": "postgres://db.internal:5432/app?connect_timeout=10",
+      "controlExpect": {
+        "ok": false,
+        "errorContains": "connect_timeout"
+      },
+      "runtimeTcp": {
+        "host": "db.internal",
+        "port": 5432,
+        "user": "contract_user",
+        "password": "dummy-not-a-secret",
+        "database": "app",
+        "connectTimeout": "10"
+      },
+      "runtimeExpect": "reject",
+      "targetBasis": "unsupported parameters must not be silently ineffective"
+    },
+    {
+      "id": "sslmode-uppercase-reject",
+      "origin": "postgres://db.internal/app?sslmode=VERIFY-FULL",
+      "controlExpect": {
+        "ok": false,
+        "errorContains": "sslmode"
+      },
+      "runtimeTcp": {
+        "host": "db.internal",
+        "port": 5432,
+        "user": "contract_user",
+        "password": "dummy-not-a-secret",
+        "database": "app",
+        "sslmode": "VERIFY-FULL"
+      },
+      "runtimeExpect": "reject",
+      "targetBasis": "libpq vocabulary is lowercase and exact"
+    },
+    {
+      "id": "unknown-query-reject",
+      "origin": "postgres://db.internal/app?application_name=x",
+      "controlExpect": {
+        "ok": false,
+        "errorContains": "application_name"
+      },
+      "runtimeTcp": {
+        "host": "db.internal",
+        "port": 5432,
+        "user": "contract_user",
+        "password": "dummy-not-a-secret",
+        "database": "app",
+        "applicationName": "x"
+      },
+      "runtimeExpect": "reject",
+      "targetBasis": "unknown query/render fields fail closed"
+    },
+    {
+      "id": "duplicate-sslmode-reject",
+      "origin": "postgres://db.internal/app?sslmode=disable&sslmode=verify-full",
+      "controlExpect": {
+        "ok": false,
+        "errorContains": "twice"
+      },
+      "runtimeTcp": null,
+      "runtimeExpect": "not-applicable-control-boundary",
+      "targetBasis": "duplicate TLS posture must be unambiguous before render"
+    },
+    {
+      "id": "fragment-reject",
+      "origin": "postgres://db.internal/app#fragment",
+      "controlExpect": {
+        "ok": false,
+        "errorContains": "fragment"
+      },
+      "runtimeTcp": null,
+      "runtimeExpect": "not-applicable-control-boundary",
+      "targetBasis": "fragments are not postgres connection-string state"
+    }
+  ]
+}

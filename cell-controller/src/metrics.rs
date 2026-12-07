@@ -135,7 +135,11 @@ pub fn cron_tick(
 pub fn ae_query(outcome: &'static str, secs: f64) {
     let r = reg();
     r.inc("vrt_cell_ae_query_total", &[("outcome", outcome)], 1.0);
-    r.inc("vrt_cell_ae_query_seconds_total", &[("outcome", outcome)], secs);
+    r.inc(
+        "vrt_cell_ae_query_seconds_total",
+        &[("outcome", outcome)],
+        secs,
+    );
 }
 
 /// D1 manual PROMOTE outcome.

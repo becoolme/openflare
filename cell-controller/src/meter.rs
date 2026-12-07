@@ -235,6 +235,14 @@ pub trait MeterSink: Send + Sync {
     async fn push(&self, batch: &MeterBatch) -> Result<(), String>;
 }
 
+/// Additional trusted counters; these endpoints are never host routing targets.
+#[derive(Debug, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MeterSourceConfig {
+    pub id: String,
+    pub base: String,
+}
+
 /// Loopback-only HTTP source over `[[pods]]` bases, mirroring the log source.
 pub struct HttpMeterSource {
     pods: BTreeMap<String, String>,
@@ -242,9 +250,25 @@ pub struct HttpMeterSource {
 }
 
 impl HttpMeterSource {
+    pub fn for_cell(
+        pods: &[crate::file_channel::FilePodSpec],
+        extra: &[MeterSourceConfig],
+        timeout: Duration,
+    ) -> Result<Self, String> {
+        let mut sources: Vec<(String, String)> = pods
+            .iter()
+            .map(|p| (p.id.clone(), p.readyz.clone()))
+            .collect();
+        sources.extend(extra.iter().map(|s| (s.id.clone(), s.base.clone())));
+        Self::new(&sources, timeout)
+    }
     pub fn new(pods: &[(String, String)], timeout: Duration) -> Result<Self, String> {
         let mut map = BTreeMap::new();
+        let mut bases = std::collections::BTreeSet::new();
         for (id, base) in pods {
+            if id.is_empty() || map.contains_key(id) {
+                return Err(format!("duplicate or empty meter source id: {id}"));
+            }
             let url = reqwest::Url::parse(base).map_err(|e| format!("pod {id} base: {e}"))?;
             if url.scheme() != "http" {
                 return Err(format!("pod {id} base must be http"));
@@ -260,7 +284,21 @@ impl HttpMeterSource {
             if !loopback {
                 return Err(format!("pod {id} base {host} is not loopback"));
             }
-            map.insert(id.clone(), base.trim_end_matches('/').to_string());
+            if url.username() != ""
+                || url.password().is_some()
+                || url.query().is_some()
+                || url.fragment().is_some()
+                || url.path() != "/"
+            {
+                return Err(format!(
+                    "meter source {id} must be an origin without credentials"
+                ));
+            }
+            let normalized = url.to_string().trim_end_matches('/').to_string();
+            if !bases.insert(normalized.clone()) {
+                return Err(format!("duplicate meter source base: {normalized}"));
+            }
+            map.insert(id.clone(), normalized);
         }
         let http = reqwest::Client::builder()
             .timeout(timeout)

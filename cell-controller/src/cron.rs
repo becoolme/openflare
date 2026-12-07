@@ -381,8 +381,8 @@ impl<L: LeaseStore> CronRunner<L> {
         loop {
             if retries > 0 {
                 let elapsed = tick_started.elapsed();
-                let live_now =
-                    tick_live_now(tick_now, elapsed) + Duration::seconds(LEASE_DISPATCH_MARGIN_SECS);
+                let live_now = tick_live_now(tick_now, elapsed)
+                    + Duration::seconds(LEASE_DISPATCH_MARGIN_SECS);
                 if tick_deadline_exceeded(elapsed) || !self.lease.held(claim, live_now) {
                     return Err(CronError::NotDelivered);
                 }
@@ -416,7 +416,7 @@ impl<L: LeaseStore> CronRunner<L> {
     ) -> CronTickOutcome {
         let mut outcome = CronTickOutcome::default();
         let tick_started = std::time::Instant::now(); // RV-R56 (verified 2026-11-15)
-        // Lease first: renewal failure or contention both mean "not leader".
+                                                      // Lease first: renewal failure or contention both mean "not leader".
         let claim = match self.lease.claim(&self.holder, self.ttl, now).await {
             Ok(LeaseOutcome::Held(claim)) => claim,
             _ => {
@@ -507,8 +507,8 @@ impl<L: LeaseStore> CronRunner<L> {
                         outcome.skipped_deadline += 1;
                         continue;
                     }
-                    let live_now = tick_live_now(now, elapsed)
-                        + Duration::seconds(LEASE_DISPATCH_MARGIN_SECS);
+                    let live_now =
+                        tick_live_now(now, elapsed) + Duration::seconds(LEASE_DISPATCH_MARGIN_SECS);
                     if !self.lease.held(&claim, live_now) {
                         outcome.skipped_lease_lost += 1;
                         continue;
@@ -1044,7 +1044,10 @@ mod tests {
     #[test]
     fn tick_live_now_and_deadline() {
         let t0 = at("2026-11-08T12:00:00Z");
-        assert_eq!(tick_live_now(t0, std::time::Duration::from_secs(31)), at("2026-11-08T12:00:31Z"));
+        assert_eq!(
+            tick_live_now(t0, std::time::Duration::from_secs(31)),
+            at("2026-11-08T12:00:31Z")
+        );
         assert!(!tick_deadline_exceeded(std::time::Duration::from_secs(44)));
         assert!(tick_deadline_exceeded(std::time::Duration::from_secs(45)));
         assert!(TICK_DISPATCH_DEADLINE_SECS < 60);
@@ -1160,9 +1163,8 @@ mod tests {
             "2026-11-13T00:00:00Z", // Fri
             "2026-11-14T00:00:00Z", // Sat
         ];
-        let fired = |expr: &str| -> Vec<bool> {
-            days.iter().map(|d| cron_matches(expr, at(d))).collect()
-        };
+        let fired =
+            |expr: &str| -> Vec<bool> { days.iter().map(|d| cron_matches(expr, at(d))).collect() };
         // order: Sun Mon Tue Wed Thu Fri Sat; numeric 5-7 means Thu-Sat.
         assert_eq!(
             fired("0 0 * * 5-7"),
@@ -1245,11 +1247,13 @@ mod tests {
         let dom = [
             "*", "1", "15", "28", "L", "LW", "15W", "1W", "1-7", "1,15", "1-28/3",
         ];
-        let month = ["*", "1", "6", "12", "JAN", "dec", "*/3", "JAN-MAR", "2-11/2"];
+        let month = [
+            "*", "1", "6", "12", "JAN", "dec", "*/3", "JAN-MAR", "2-11/2",
+        ];
         let dow = [
             "*", "1", "2", "6", "7", "SUN", "MON", "*/2", "1-5", "MON-FRI", "5-7", "FRI-SUN",
-            "1-7/2", "1-7", "SUN-SUN", "6-7", "SAT-SUN", "1,7", "3-7/3", "6L", "FRIL",
-            "MON#2", "5#3",
+            "1-7/2", "1-7", "SUN-SUN", "6-7", "SAT-SUN", "1,7", "3-7/3", "6L", "FRIL", "MON#2",
+            "5#3",
         ];
         let mut accepted = 0;
         let mut seen = std::collections::HashSet::new();
@@ -1284,7 +1288,10 @@ mod tests {
             let date_ok = (0..366).any(|d| cron_matches(&date_expr, start + Duration::days(d)))
                 || (366..366 * 28).any(|d| cron_matches(&date_expr, start + Duration::days(d)));
             let fires = time_ok && date_ok;
-            assert!(fires, "validate accepted `{expr}` but it never fires in a 28-year cycle");
+            assert!(
+                fires,
+                "validate accepted `{expr}` but it never fires in a 28-year cycle"
+            );
         }
         assert!(accepted > 300, "generator accepted too few: {accepted}");
     }
@@ -1348,7 +1355,7 @@ mod tests {
             }]
         });
         serde_json::from_value(payload).unwrap()
-}
+    }
 
     fn assignments() -> BTreeMap<String, PodAssignment> {
         [(
@@ -2070,19 +2077,17 @@ mod tests {
     #[async_trait::async_trait]
     impl CronInvoker for ScriptInv {
         async fn trigger(&self, _pod: &str, _t: &CronTrigger) -> Result<(), CronError> {
-            self.calls
-                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            self.script
-                .lock()
-                .unwrap()
-                .pop_front()
-                .unwrap_or(Ok(()))
+            self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.script.lock().unwrap().pop_front().unwrap_or(Ok(()))
         }
     }
 
     fn script_inv(
         results: Vec<Result<(), CronError>>,
-    ) -> (Box<ScriptInv>, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+    ) -> (
+        Box<ScriptInv>,
+        std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    ) {
         let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
         (
             Box::new(ScriptInv {

@@ -163,10 +163,7 @@ impl CachePurgeExecutor {
     /// Build from config + the `[[pods]]` loopback bases. Returns Err
     /// when the token env is unset/empty or a pod base is not loopback
     /// http — the caller treats Err as capability-off (fail closed).
-    pub fn connect(
-        config: &CachePurgeConfig,
-        pods: &[(String, String)],
-    ) -> Result<Self, String> {
+    pub fn connect(config: &CachePurgeConfig, pods: &[(String, String)]) -> Result<Self, String> {
         if pods.is_empty() {
             return Err("cache purge requires [[pods]] loopback bases".to_string());
         }
@@ -335,7 +332,10 @@ mod tests {
             .and_then(|v| v.to_str().ok())
             .unwrap_or("");
         if got != state.token {
-            return (StatusCode::FORBIDDEN, Json(serde_json::json!({"error":"forbidden"})));
+            return (
+                StatusCode::FORBIDDEN,
+                Json(serde_json::json!({"error":"forbidden"})),
+            );
         }
         if state.status != StatusCode::OK {
             return (state.status, Json(serde_json::json!({"error":"x"})));
@@ -379,10 +379,7 @@ mod tests {
     async fn fans_out_to_all_pods_and_sums_purged() {
         let (base_a, hits_a) = spawn_stub("test-token", StatusCode::OK).await;
         let (base_b, hits_b) = spawn_stub("test-token", StatusCode::OK).await;
-        let pods = vec![
-            ("pod-a".to_string(), base_a),
-            ("pod-b".to_string(), base_b),
-        ];
+        let pods = vec![("pod-a".to_string(), base_a), ("pod-b".to_string(), base_b)];
         let exec = executor(&pods);
         let ack = exec
             .execute(&op(serde_json::json!({"tenantId":"t1","all":true})))
@@ -400,11 +397,15 @@ mod tests {
         let pods = vec![("pod-a".to_string(), base)];
         let exec = executor(&pods);
         // zero modes
-        let ack = exec.execute(&op(serde_json::json!({"tenantId":"t1"}))).await;
+        let ack = exec
+            .execute(&op(serde_json::json!({"tenantId":"t1"})))
+            .await;
         assert_eq!(ack.status, "FAILED");
         // two modes
         let ack = exec
-            .execute(&op(serde_json::json!({"tenantId":"t1","all":true,"tags":["x"]})))
+            .execute(&op(
+                serde_json::json!({"tenantId":"t1","all":true,"tags":["x"]}),
+            ))
             .await;
         assert_eq!(ack.status, "FAILED");
         // bad tenant charset
@@ -419,7 +420,9 @@ mod tests {
         assert_eq!(ack.status, "FAILED");
         // unknown key rejected by deny_unknown_fields
         let ack = exec
-            .execute(&op(serde_json::json!({"tenantId":"t1","all":true,"hack":1})))
+            .execute(&op(
+                serde_json::json!({"tenantId":"t1","all":true,"hack":1}),
+            ))
             .await;
         assert_eq!(ack.status, "FAILED");
         assert_eq!(hits.load(Ordering::SeqCst), 0);

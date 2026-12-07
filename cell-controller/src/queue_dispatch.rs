@@ -403,7 +403,11 @@ impl QueueSqlClient {
     /// Control-plane publish path (Q-PUB): same signed `send` as the
     /// DLQ forward — the op executor owns id/shape validation, this is
     /// the transport only.
-    pub async fn send_for_op(&self, queue_id: &str, body: &serde_json::Value) -> Result<(), SqlCallError> {
+    pub async fn send_for_op(
+        &self,
+        queue_id: &str,
+        body: &serde_json::Value,
+    ) -> Result<(), SqlCallError> {
         self.call(queue_id, "send", body).await.map(|_| ())
     }
 
@@ -1885,7 +1889,7 @@ mod tests {
             }]
         }))
         .unwrap()
-}
+    }
 
     fn assignments() -> BTreeMap<String, PodAssignment> {
         let mut m = BTreeMap::new();
@@ -2033,10 +2037,13 @@ mod tests {
         assert!(mk("http://127.0.0.1.evil.test:8082").is_err());
         assert!(mk("http://10.1.2.3:8082").is_err());
         // standalone policy unchanged (operator-configured internal name)
-        assert!(
-            QueueSqlClient::with_policy("http://vrt-sql:8090", b"s".to_vec(), Duration::from_secs(1), false)
-                .is_ok()
-        );
+        assert!(QueueSqlClient::with_policy(
+            "http://vrt-sql:8090",
+            b"s".to_vec(),
+            Duration::from_secs(1),
+            false
+        )
+        .is_ok());
     }
 
     fn dispatcher(
@@ -3255,15 +3262,23 @@ mod tests {
         let mut sql1 = Reap(spawn_sql(&dir, port));
         assert!(wait_ready(port), "vrt-sql never listened on {port}");
 
-        let client =
-            QueueSqlClient::new(&addr, b"test-secret-test-secret-test-secret-0002".to_vec(), Duration::from_secs(5)).unwrap();
+        let client = QueueSqlClient::new(
+            &addr,
+            b"test-secret-test-secret-test-secret-0002".to_vec(),
+            Duration::from_secs(5),
+        )
+        .unwrap();
         let inv = Arc::new(AlwaysOk {
             calls: AtomicU64::new(0),
         });
         let d = QueueDispatcher::new(
             Arc::new(
-                QueueSqlClient::new(&addr, b"test-secret-test-secret-test-secret-0002".to_vec(), Duration::from_secs(5))
-                    .unwrap(),
+                QueueSqlClient::new(
+                    &addr,
+                    b"test-secret-test-secret-test-secret-0002".to_vec(),
+                    Duration::from_secs(5),
+                )
+                .unwrap(),
             ),
             inv.clone(),
             cfg("vrt-serve"),

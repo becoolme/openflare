@@ -33,8 +33,8 @@ use std::time::Duration;
 use serde::Deserialize;
 
 use crate::execset::{CellOp, CellOpAck};
-use vrt_provider::kv::kvrocks::KvrocksKvProvider;
 use vrt_provider::error::ProviderError;
+use vrt_provider::kv::kvrocks::KvrocksKvProvider;
 use vrt_provider::purge::PurgeOutcome;
 use vrt_provider::r2::s3::{S3Config, S3R2Provider, SecretString};
 
@@ -124,8 +124,14 @@ impl vrt_provider::kv::KvDataBackend for KvBackend {
         options: &vrt_provider::kv::KvPutOptions,
     ) -> Result<(), vrt_provider::error::ProviderError> {
         match self {
-            KvBackend::Kvrocks(p) => p.data_put(tenant_id, namespace_id, key, value, options).await,
-            KvBackend::Fs(p) => p.data_put(tenant_id, namespace_id, key, value, options).await,
+            KvBackend::Kvrocks(p) => {
+                p.data_put(tenant_id, namespace_id, key, value, options)
+                    .await
+            }
+            KvBackend::Fs(p) => {
+                p.data_put(tenant_id, namespace_id, key, value, options)
+                    .await
+            }
         }
     }
     async fn data_delete(
@@ -148,8 +154,14 @@ impl vrt_provider::kv::KvDataBackend for KvBackend {
         limit: u16,
     ) -> Result<vrt_provider::kv::KvListPage, vrt_provider::error::ProviderError> {
         match self {
-            KvBackend::Kvrocks(p) => p.data_list(tenant_id, namespace_id, prefix, after, limit).await,
-            KvBackend::Fs(p) => p.data_list(tenant_id, namespace_id, prefix, after, limit).await,
+            KvBackend::Kvrocks(p) => {
+                p.data_list(tenant_id, namespace_id, prefix, after, limit)
+                    .await
+            }
+            KvBackend::Fs(p) => {
+                p.data_list(tenant_id, namespace_id, prefix, after, limit)
+                    .await
+            }
         }
     }
 }
@@ -193,8 +205,14 @@ impl vrt_provider::r2::R2DataBackend for R2Backend {
         budget: Duration,
     ) -> Result<vrt_provider::r2::R2GetResult, ProviderError> {
         match self {
-            R2Backend::S3(p) => p.data_get(tenant_id, bucket_id, key, max_bytes, budget).await,
-            R2Backend::Fs(p) => p.data_get(tenant_id, bucket_id, key, max_bytes, budget).await,
+            R2Backend::S3(p) => {
+                p.data_get(tenant_id, bucket_id, key, max_bytes, budget)
+                    .await
+            }
+            R2Backend::Fs(p) => {
+                p.data_get(tenant_id, bucket_id, key, max_bytes, budget)
+                    .await
+            }
         }
     }
     async fn data_put(
@@ -207,8 +225,14 @@ impl vrt_provider::r2::R2DataBackend for R2Backend {
         budget: Duration,
     ) -> Result<Option<vrt_provider::r2::R2ObjectMetadata>, ProviderError> {
         match self {
-            R2Backend::S3(p) => p.data_put(tenant_id, bucket_id, key, body, options, budget).await,
-            R2Backend::Fs(p) => p.data_put(tenant_id, bucket_id, key, body, options, budget).await,
+            R2Backend::S3(p) => {
+                p.data_put(tenant_id, bucket_id, key, body, options, budget)
+                    .await
+            }
+            R2Backend::Fs(p) => {
+                p.data_put(tenant_id, bucket_id, key, body, options, budget)
+                    .await
+            }
         }
     }
     async fn data_delete(
@@ -235,10 +259,16 @@ impl vrt_provider::r2::R2DataBackend for R2Backend {
     ) -> Result<vrt_provider::r2::R2ListPage, ProviderError> {
         match self {
             R2Backend::S3(p) => {
-                p.data_list(tenant_id, bucket_id, prefix, delimiter, after, limit, budget).await
+                p.data_list(
+                    tenant_id, bucket_id, prefix, delimiter, after, limit, budget,
+                )
+                .await
             }
             R2Backend::Fs(p) => {
-                p.data_list(tenant_id, bucket_id, prefix, delimiter, after, limit, budget).await
+                p.data_list(
+                    tenant_id, bucket_id, prefix, delimiter, after, limit, budget,
+                )
+                .await
             }
         }
     }

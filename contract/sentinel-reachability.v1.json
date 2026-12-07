@@ -1,0 +1,512 @@
+{
+  "schemaVersion": 1,
+  "description": "C sentinel reachability obligations. Every needle is independently approved against the renderer contract; baseline absence and wrong-value controls are mandatory. This batch covers the current common render fixture semantic fields; discovery gaps remain explicit in sentinel-coverage-report.",
+  "sentinels": [
+    {
+      "id": "sentinel.queue.deliveryDelaySeconds.workerd-props",
+      "field": "QueueBinding.deliveryDelaySeconds",
+      "mutator": "queue-delivery-delay",
+      "sentinel": 45,
+      "wrongSentinel": 46,
+      "finalArtifact": "workerd-capnp",
+      "finalPath": "tenant.workers[].bindings.queue.service.props.json.deliveryDelaySeconds",
+      "owner": "runtime-config",
+      "basis": "vrt-config emit contract plus independently approved sentinel registry",
+      "encodedNeedle": "\\\"deliveryDelaySeconds\\\":45",
+      "encodedWrongNeedle": "\\\"deliveryDelaySeconds\\\":46"
+    },
+    {
+      "id": "sentinel.service.entrypoint.workerd-service-designator",
+      "field": "ServiceBinding.entrypoint",
+      "mutator": "service-entrypoint",
+      "sentinel": "SentinelEntrypointZ9",
+      "wrongSentinel": "WrongEntrypointZ9",
+      "finalArtifact": "workerd-capnp",
+      "finalPath": "tenant.workers[].bindings.service.entrypoint",
+      "owner": "runtime-config",
+      "basis": "vrt-config emit contract plus independently approved sentinel registry",
+      "plainNeedle": "entrypoint = \"SentinelEntrypointZ9\"",
+      "plainWrongNeedle": "entrypoint = \"WrongEntrypointZ9\""
+    },
+    {
+      "id": "sentinel.service.workerId.workerd-service-designator",
+      "field": "ServiceBinding.workerId",
+      "mutator": "service-worker-id",
+      "sentinel": "w-alpha-1",
+      "wrongSentinel": "w-alpha-2",
+      "finalArtifact": "workerd-capnp",
+      "finalPath": "tenant.workers[].bindings.service.name",
+      "plainNeedle": "(name = \"AUTH\", service = (name = \"worker-w-alpha-1\"))",
+      "plainWrongNeedle": "(name = \"AUTH\", service = (name = \"worker-w-alpha-2\"))",
+      "owner": "runtime-config",
+      "basis": "vrt-config service target render contract"
+    },
+    {
+      "id": "sentinel.service.props.workerd-service-designator",
+      "field": "ServiceBinding.props",
+      "mutator": "service-props",
+      "sentinel": {
+        "sentinelZ9": "reach-me"
+      },
+      "wrongSentinel": {
+        "sentinelZ9": "wrong-value"
+      },
+      "finalArtifact": "workerd-capnp",
+      "finalPath": "tenant.workers[].bindings.service.props.json",
+      "owner": "runtime-config",
+      "basis": "vrt-config emit contract plus independently approved sentinel registry",
+      "encodedNeedle": "\\\"sentinelZ9\\\":\\\"reach-me\\\"",
+      "encodedWrongNeedle": "\\\"sentinelZ9\\\":\\\"wrong-value\\\""
+    },
+    {
+      "id": "sentinel.kv.namespaceId.workerd-props",
+      "field": "KvBinding.namespaceId",
+      "mutator": "kv-namespace-id",
+      "sentinel": "kvns-sentinel-z9",
+      "wrongSentinel": "kvns-wrong-z9",
+      "finalArtifact": "workerd-capnp",
+      "finalPath": "tenant.workers[].bindings.service.props.json.namespaceResourceId",
+      "owner": "runtime-config",
+      "basis": "vrt-config emit contract plus independently approved sentinel registry",
+      "encodedNeedle": "\\\"namespaceResourceId\\\":\\\"kvns-sentinel-z9\\\"",
+      "encodedWrongNeedle": "\\\"namespaceResourceId\\\":\\\"kvns-wrong-z9\\\""
+    },
+    {
+      "id": "sentinel.r2.bucket.workerd-props",
+      "field": "R2Binding.bucket",
+      "mutator": "r2-bucket",
+      "sentinel": "r2-sentinel-z9",
+      "wrongSentinel": "r2-wrong-z9",
+      "finalArtifact": "workerd-capnp",
+      "finalPath": "tenant.workers[].bindings.service.props.json.namespaceResourceId",
+      "owner": "runtime-config",
+      "basis": "vrt-config emit contract plus independently approved sentinel registry",
+      "encodedNeedle": "\\\"namespaceResourceId\\\":\\\"r2-sentinel-z9\\\"",
+      "encodedWrongNeedle": "\\\"namespaceResourceId\\\":\\\"r2-wrong-z9\\\""
+    },
+    {
+      "id": "sentinel.pg.databaseId.workerd-props",
+      "field": "PgBinding.databaseId",
+      "mutator": "pg-database-id",
+      "sentinel": "pg-sentinel-z9",
+      "wrongSentinel": "pg-wrong-z9",
+      "finalArtifact": "workerd-capnp",
+      "finalPath": "tenant.workers[].bindings.service.props.json.namespaceResourceId",
+      "owner": "runtime-config",
+      "basis": "vrt-config emit contract plus independently approved sentinel registry",
+      "encodedNeedle": "\\\"namespaceResourceId\\\":\\\"pg-sentinel-z9\\\"",
+      "encodedWrongNeedle": "\\\"namespaceResourceId\\\":\\\"pg-wrong-z9\\\""
+    },
+    {
+      "id": "sentinel.d1.databaseId.workerd-props",
+      "field": "D1Binding.databaseId",
+      "mutator": "d1-database-id",
+      "sentinel": "zzzzzzzzzzzzzzzzzzzzzzzzzz",
+      "wrongSentinel": "xxxxxxxxxxxxxxxxxxxxxxxxxx",
+      "finalArtifact": "workerd-capnp",
+      "finalPath": "tenant.workers[].bindings.d1.fetcher.props.json.namespaceResourceId",
+      "owner": "runtime-config",
+      "basis": "vrt-config emit contract plus independently approved sentinel registry",
+      "encodedNeedle": "\\\"namespaceResourceId\\\":\\\"zzzzzzzzzzzzzzzzzzzzzzzzzz\\\"",
+      "encodedWrongNeedle": "\\\"namespaceResourceId\\\":\\\"xxxxxxxxxxxxxxxxxxxxxxxxxx\\\""
+    },
+    {
+      "id": "sentinel.queue.queueId.workerd-props",
+      "field": "QueueBinding.queueId",
+      "mutator": "queue-queue-id",
+      "sentinel": "yyyyyyyyyyyyyyyyyyyyyyyyyy",
+      "wrongSentinel": "wwwwwwwwwwwwwwwwwwwwwwwwww",
+      "finalArtifact": "workerd-capnp",
+      "finalPath": "tenant.workers[].bindings.queue.props.json.namespaceResourceId",
+      "owner": "runtime-config",
+      "basis": "vrt-config emit contract plus independently approved sentinel registry",
+      "encodedNeedle": "\\\"namespaceResourceId\\\":\\\"yyyyyyyyyyyyyyyyyyyyyyyyyy\\\"",
+      "encodedWrongNeedle": "\\\"namespaceResourceId\\\":\\\"wwwwwwwwwwwwwwwwwwwwwwwwww\\\""
+    },
+    {
+      "id": "sentinel.queue.queueName.workerd-props",
+      "field": "QueueBinding.queueName",
+      "mutator": "queue-queue-name",
+      "sentinel": "sentinel-queue-z9",
+      "wrongSentinel": "wrong-queue-z9",
+      "finalArtifact": "workerd-capnp",
+      "finalPath": "tenant.workers[].bindings.queue.props.json.queueName",
+      "owner": "runtime-config",
+      "basis": "vrt-config emit contract plus independently approved sentinel registry",
+      "encodedNeedle": "\\\"queueName\\\":\\\"sentinel-queue-z9\\\"",
+      "encodedWrongNeedle": "\\\"queueName\\\":\\\"wrong-queue-z9\\\""
+    },
+    {
+      "id": "sentinel.permissions.read.false.workerd-props",
+      "field": "BindingPermissions.read",
+      "mutator": "kv-permission-read",
+      "sentinel": false,
+      "wrongSentinel": true,
+      "finalArtifact": "workerd-capnp",
+      "finalPath": "tenant.workers[].bindings.*.props.json.permissions.read",
+      "owner": "runtime-config",
+      "basis": "vrt-config emit contract plus independently approved sentinel registry",
+      "encodedNeedle": "\\\"namespaceResourceId\\\":\\\"kvns-01\\\",\\\"permissions\\\":{\\\"read\\\":false",
+      "encodedWrongNeedle": "\\\"namespaceResourceId\\\":\\\"kvns-01\\\",\\\"permissions\\\":{\\\"read\\\":true"
+    },
+    {
+      "id": "sentinel.permissions.write.true.workerd-props",
+      "field": "BindingPermissions.write",
+      "mutator": "kv-permission-write",
+      "sentinel": true,
+      "wrongSentinel": false,
+      "finalArtifact": "workerd-capnp",
+      "finalPath": "tenant.workers[].bindings.*.props.json.permissions.write",
+      "owner": "runtime-config",
+      "basis": "vrt-config emit contract plus independently approved sentinel registry",
+      "encodedNeedle": "\\\"namespaceResourceId\\\":\\\"kvns-01\\\",\\\"permissions\\\":{\\\"read\\\":true,\\\"write\\\":true",
+      "encodedWrongNeedle": "\\\"namespaceResourceId\\\":\\\"kvns-01\\\",\\\"permissions\\\":{\\\"read\\\":true,\\\"write\\\":false"
+    },
+    {
+      "id": "sentinel.ratelimit.namespaceId.workerd-props",
+      "field": "RatelimitBinding.namespaceId",
+      "mutator": "ratelimit-namespace-id",
+      "sentinel": "987654",
+      "wrongSentinel": "123456",
+      "finalArtifact": "workerd-capnp",
+      "finalPath": "tenant.workers[].bindings.ratelimit.props.json.namespaceId",
+      "owner": "runtime-config",
+      "basis": "vrt-config emit contract plus independently approved sentinel registry",
+      "encodedNeedle": "\\\"namespaceId\\\":\\\"987654\\\"",
+      "encodedWrongNeedle": "\\\"namespaceId\\\":\\\"123456\\\""
+    },
+    {
+      "id": "sentinel.ratelimit.limit.workerd-props",
+      "field": "RatelimitBinding.limit",
+      "mutator": "ratelimit-limit",
+      "sentinel": 97,
+      "wrongSentinel": 98,
+      "finalArtifact": "workerd-capnp",
+      "finalPath": "tenant.workers[].bindings.ratelimit.props.json.limit",
+      "owner": "runtime-config",
+      "basis": "vrt-config emit contract plus independently approved sentinel registry",
+      "encodedNeedle": "\\\"limit\\\":97",
+      "encodedWrongNeedle": "\\\"limit\\\":98"
+    },
+    {
+      "id": "sentinel.ratelimit.period.workerd-props",
+      "field": "RatelimitBinding.period",
+      "mutator": "ratelimit-period",
+      "sentinel": 10,
+      "wrongSentinel": 60,
+      "finalArtifact": "workerd-capnp",
+      "finalPath": "tenant.workers[].bindings.ratelimit.props.json.period",
+      "owner": "runtime-config",
+      "basis": "vrt-config emit contract plus independently approved sentinel registry",
+      "encodedNeedle": "\\\"period\\\":10",
+      "encodedWrongNeedle": "\\\"period\\\":60"
+    },
+    {
+      "id": "sentinel.assets.manifestDigest.workerd-props",
+      "field": "AssetsBinding.manifestDigest",
+      "mutator": "assets-manifest-digest",
+      "sentinel": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+      "wrongSentinel": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+      "finalArtifact": "workerd-capnp",
+      "finalPath": "tenant.workers[].bindings.assets.props.json.namespaceResourceId",
+      "owner": "runtime-config",
+      "basis": "vrt-config emit contract plus independently approved sentinel registry",
+      "encodedNeedle": "\\\"namespaceResourceId\\\":\\\"cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc\\\"",
+      "encodedWrongNeedle": "\\\"namespaceResourceId\\\":\\\"dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd\\\""
+    },
+    {
+      "id": "sentinel.assets.assetsFirst.router",
+      "field": "AssetsBinding.assetsFirst",
+      "mutator": "assets-first",
+      "sentinel": true,
+      "wrongSentinel": false,
+      "finalArtifact": "workerd-capnp",
+      "finalPath": "tenant.workers[].router service presence",
+      "owner": "runtime-config",
+      "basis": "vrt-config emit contract plus independently approved sentinel registry",
+      "plainNeedle": "(name = \"router-w-alpha-1\""
+    },
+    {
+      "id": "sentinel.assets.basePath.router-config",
+      "field": "AssetsBinding.basePath",
+      "mutator": "assets-base-path",
+      "sentinel": "/sentinel-base-z9",
+      "wrongSentinel": "/wrong-base-z9",
+      "finalArtifact": "workerd-capnp",
+      "finalPath": "tenant.workers[].router.cfg.json.basePath",
+      "owner": "runtime-config",
+      "basis": "vrt-config emit contract plus independently approved sentinel registry",
+      "encodedNeedle": "\\\"basePath\\\":\\\"/sentinel-base-z9\\\"",
+      "encodedWrongNeedle": "\\\"basePath\\\":\\\"/wrong-base-z9\\\""
+    },
+    {
+      "id": "sentinel.quotas.cpuMs.workerd-limits",
+      "field": "WorkerQuotas.cpuMs",
+      "mutator": "quota-cpu-ms",
+      "sentinel": 37,
+      "wrongSentinel": 38,
+      "finalArtifact": "workerd-capnp",
+      "finalPath": "tenant.workers[].worker.limits",
+      "owner": "runtime-config",
+      "basis": "vrt-config emit contract plus independently approved sentinel registry",
+      "plainNeedle": "cpuMs = 37",
+      "plainWrongNeedle": "cpuMs = 38"
+    },
+    {
+      "id": "sentinel.quotas.memoryMb.workerd-limits",
+      "field": "WorkerQuotas.memoryMb",
+      "mutator": "quota-memory-mb",
+      "sentinel": 97,
+      "wrongSentinel": 98,
+      "finalArtifact": "workerd-capnp",
+      "finalPath": "tenant.workers[].worker.limits",
+      "owner": "runtime-config",
+      "basis": "vrt-config emit contract plus independently approved sentinel registry",
+      "plainNeedle": "memoryMb = 97",
+      "plainWrongNeedle": "memoryMb = 98"
+    },
+    {
+      "id": "sentinel.quotas.subrequests.workerd-limits",
+      "field": "WorkerQuotas.subrequests",
+      "mutator": "quota-subrequests",
+      "sentinel": 73,
+      "wrongSentinel": 74,
+      "finalArtifact": "workerd-capnp",
+      "finalPath": "tenant.workers[].worker.limits",
+      "owner": "runtime-config",
+      "basis": "vrt-config emit contract plus independently approved sentinel registry",
+      "plainNeedle": "subRequests = 73",
+      "plainWrongNeedle": "subRequests = 74"
+    },
+    {
+      "id": "sentinel.quotas.outboundConnections.workerd-limits",
+      "field": "WorkerQuotas.outboundConnections",
+      "mutator": "quota-outbound-connections",
+      "sentinel": 23,
+      "wrongSentinel": 24,
+      "finalArtifact": "workerd-capnp",
+      "finalPath": "tenant.workers[].worker.limits",
+      "owner": "runtime-config",
+      "basis": "vrt-config emit contract plus independently approved sentinel registry",
+      "plainNeedle": "outboundConnections = 23",
+      "plainWrongNeedle": "outboundConnections = 24"
+    },
+    {
+      "id": "sentinel.version.compatibilityDate.workerd-worker",
+      "field": "VersionDesired.compatibilityDate",
+      "mutator": "compat-date",
+      "sentinel": "2026-10-01",
+      "wrongSentinel": "2026-10-02",
+      "finalArtifact": "workerd-capnp",
+      "finalPath": "tenant.workers[].worker.compatibilityDate",
+      "owner": "runtime-config",
+      "basis": "vrt-config emit contract plus independently approved sentinel registry",
+      "plainNeedle": "compatibilityDate = \"2026-10-01\"",
+      "plainWrongNeedle": "compatibilityDate = \"2026-10-02\""
+    },
+    {
+      "id": "sentinel.version.compatibilityFlags.workerd-worker",
+      "field": "VersionDesired.compatibilityFlags",
+      "mutator": "compat-flags",
+      "sentinel": [
+        "queue_consumer_no_wait_for_wait_until"
+      ],
+      "wrongSentinel": [
+        "queue_consumer_wait_for_wait_until"
+      ],
+      "finalArtifact": "workerd-capnp",
+      "finalPath": "tenant.workers[].worker.compatibilityFlags",
+      "owner": "runtime-config",
+      "basis": "vrt-config emit contract plus independently approved sentinel registry",
+      "plainNeedle": "compatibilityFlags = [\"queue_consumer_no_wait_for_wait_until\"]",
+      "plainWrongNeedle": "compatibilityFlags = [\"queue_consumer_wait_for_wait_until\"]"
+    },
+    {
+      "id": "sentinel.assets.runWorkerFirst.rules.router-config",
+      "field": "AssetsBinding.runWorkerFirst",
+      "mutator": "assets-run-worker-first-rules",
+      "sentinel": [
+        "/sentinel-user-z9/*",
+        "!/sentinel-asset-z9/*"
+      ],
+      "wrongSentinel": [
+        "/wrong-user-z9/*",
+        "!/wrong-asset-z9/*"
+      ],
+      "finalArtifact": "workerd-capnp",
+      "finalPath": "tenant.workers[].router.cfg.json.userWorker/assetWorker",
+      "encodedNeedle": "\\\"userWorker\\\":[\\\"/sentinel-user-z9/*\\\"]",
+      "encodedWrongNeedle": "\\\"userWorker\\\":[\\\"/wrong-user-z9/*\\\"]",
+      "owner": "runtime-config",
+      "basis": "T31c router cfg independently approved sentinel; assetsFirst activates the router in both correct and wrong controls"
+    },
+    {
+      "id": "sentinel.var.name.workerd-binding",
+      "field": "VarBinding.name",
+      "mutator": "var-name",
+      "sentinel": "VAR_SENTINEL_Z9",
+      "wrongSentinel": "VAR_WRONG_Z9",
+      "finalArtifact": "workerd-capnp",
+      "finalPath": "tenant.workers[].bindings[].name",
+      "plainNeedle": "(name = \"VAR_SENTINEL_Z9\", text =",
+      "plainWrongNeedle": "(name = \"VAR_WRONG_Z9\", text =",
+      "owner": "runtime-config",
+      "basis": "workerd binding object key must reach the final binding stanza"
+    },
+    {
+      "id": "sentinel.secret.name.workerd-binding",
+      "field": "SecretBinding.name",
+      "mutator": "secret-name",
+      "sentinel": "SECRET_SENTINEL_Z9",
+      "wrongSentinel": "SECRET_WRONG_Z9",
+      "finalArtifact": "workerd-capnp",
+      "finalPath": "tenant.workers[].bindings[].name",
+      "plainNeedle": "(name = \"SECRET_SENTINEL_Z9\", fromEnvironment =",
+      "plainWrongNeedle": "(name = \"SECRET_WRONG_Z9\", fromEnvironment =",
+      "owner": "runtime-config",
+      "basis": "workerd binding object key must reach the final binding stanza"
+    },
+    {
+      "id": "sentinel.kv.name.workerd-binding",
+      "field": "KvBinding.name",
+      "mutator": "kv-name",
+      "sentinel": "KV_SENTINEL_Z9",
+      "wrongSentinel": "KV_WRONG_Z9",
+      "finalArtifact": "workerd-capnp",
+      "finalPath": "tenant.workers[].bindings[].name",
+      "plainNeedle": "(name = \"KV_SENTINEL_Z9\", service =",
+      "plainWrongNeedle": "(name = \"KV_WRONG_Z9\", service =",
+      "owner": "runtime-config",
+      "basis": "workerd binding object key must reach the final binding stanza"
+    },
+    {
+      "id": "sentinel.r2.name.workerd-binding",
+      "field": "R2Binding.name",
+      "mutator": "r2-name",
+      "sentinel": "R2_SENTINEL_Z9",
+      "wrongSentinel": "R2_WRONG_Z9",
+      "finalArtifact": "workerd-capnp",
+      "finalPath": "tenant.workers[].bindings[].name",
+      "plainNeedle": "(name = \"R2_SENTINEL_Z9\", r2Bucket =",
+      "plainWrongNeedle": "(name = \"R2_WRONG_Z9\", r2Bucket =",
+      "owner": "runtime-config",
+      "basis": "workerd binding object key must reach the final binding stanza"
+    },
+    {
+      "id": "sentinel.pg.name.workerd-binding",
+      "field": "PgBinding.name",
+      "mutator": "pg-name",
+      "sentinel": "PG_SENTINEL_Z9",
+      "wrongSentinel": "PG_WRONG_Z9",
+      "finalArtifact": "workerd-capnp",
+      "finalPath": "tenant.workers[].bindings[].name",
+      "plainNeedle": "(name = \"PG_SENTINEL_Z9\", service =",
+      "plainWrongNeedle": "(name = \"PG_WRONG_Z9\", service =",
+      "owner": "runtime-config",
+      "basis": "workerd binding object key must reach the final binding stanza"
+    },
+    {
+      "id": "sentinel.service.name.workerd-binding",
+      "field": "ServiceBinding.name",
+      "mutator": "service-name",
+      "sentinel": "AUTH_SENTINEL_Z9",
+      "wrongSentinel": "AUTH_WRONG_Z9",
+      "finalArtifact": "workerd-capnp",
+      "finalPath": "tenant.workers[].bindings[].name",
+      "plainNeedle": "(name = \"AUTH_SENTINEL_Z9\", service =",
+      "plainWrongNeedle": "(name = \"AUTH_WRONG_Z9\", service =",
+      "owner": "runtime-config",
+      "basis": "workerd binding object key must reach the final binding stanza"
+    },
+    {
+      "id": "sentinel.d1.name.workerd-binding",
+      "field": "D1Binding.name",
+      "mutator": "d1-name",
+      "sentinel": "D1_SENTINEL_Z9",
+      "wrongSentinel": "D1_WRONG_Z9",
+      "finalArtifact": "workerd-capnp",
+      "finalPath": "tenant.workers[].bindings[].name",
+      "plainNeedle": "(name = \"D1_SENTINEL_Z9\", wrapped =",
+      "plainWrongNeedle": "(name = \"D1_WRONG_Z9\", wrapped =",
+      "owner": "runtime-config",
+      "basis": "workerd binding object key must reach the final binding stanza"
+    },
+    {
+      "id": "sentinel.queue.name.workerd-binding",
+      "field": "QueueBinding.name",
+      "mutator": "queue-name",
+      "sentinel": "Q_SENTINEL_Z9",
+      "wrongSentinel": "Q_WRONG_Z9",
+      "finalArtifact": "workerd-capnp",
+      "finalPath": "tenant.workers[].bindings[].name",
+      "plainNeedle": "(name = \"Q_SENTINEL_Z9\", queue =",
+      "plainWrongNeedle": "(name = \"Q_WRONG_Z9\", queue =",
+      "owner": "runtime-config",
+      "basis": "workerd binding object key must reach the final binding stanza"
+    },
+    {
+      "id": "sentinel.ratelimit.name.workerd-binding",
+      "field": "RatelimitBinding.name",
+      "mutator": "ratelimit-name",
+      "sentinel": "RATE_SENTINEL_Z9",
+      "wrongSentinel": "RATE_WRONG_Z9",
+      "finalArtifact": "workerd-capnp",
+      "finalPath": "tenant.workers[].bindings[].name",
+      "plainNeedle": "(name = \"RATE_SENTINEL_Z9\", service =",
+      "plainWrongNeedle": "(name = \"RATE_WRONG_Z9\", service =",
+      "owner": "runtime-config",
+      "basis": "workerd binding object key must reach the final binding stanza"
+    },
+    {
+      "id": "sentinel.assets.name.workerd-binding",
+      "field": "AssetsBinding.name",
+      "mutator": "assets-name",
+      "sentinel": "ASSETS_SENTINEL_Z9",
+      "wrongSentinel": "ASSETS_WRONG_Z9",
+      "finalArtifact": "workerd-capnp",
+      "finalPath": "tenant.workers[].bindings[].name",
+      "plainNeedle": "(name = \"ASSETS_SENTINEL_Z9\", service =",
+      "plainWrongNeedle": "(name = \"ASSETS_WRONG_Z9\", service =",
+      "owner": "runtime-config",
+      "basis": "workerd binding object key must reach the final binding stanza"
+    }
+  ],
+  "discovery": {
+    "fixture": "vrt-config/tests/common/mod.rs tenant()",
+    "scope": "semantic leaf fields present in the common render fixture and known to render into workerd capnp",
+    "explicitNonObligations": [
+      {
+        "field": "*.type",
+        "reason": "serde discriminant selects the branch rather than being a rendered value"
+      },
+      {
+        "field": "VarBinding.varRef",
+        "reason": "reference resolves to the var value; the ref itself intentionally does not render. Indirection coverage remains a separate gap because mutating params is not yet modeled"
+      },
+      {
+        "field": "SecretBinding.secretRef",
+        "reason": "secret values intentionally never enter capnp; only env indirection renders. Positive secret-channel sentinel requires vrt-host env artifact coverage"
+      },
+      {
+        "field": "D1Binding.epoch",
+        "reason": "not consumed by current capnp render path"
+      },
+      {
+        "field": "D1Binding.writerAddr",
+        "reason": "not consumed by current capnp render path"
+      },
+      {
+        "field": "RouteDesired.hostname",
+        "reason": "routing hostname is consumed by ingress/host layer outside tenant workerd capnp"
+      },
+      {
+        "field": "CronDesired.expression",
+        "reason": "cron expressions are consumed by the cell scheduler, not rendered into tenant workerd capnp"
+      },
+      {
+        "field": "PgBinding.credentialRef",
+        "reason": "reference keys provider-held pg-credentials.json and intentionally does not render into tenant workerd capnp; provider-artifact sentinel coverage remains separate"
+      }
+    ]
+  }
+}

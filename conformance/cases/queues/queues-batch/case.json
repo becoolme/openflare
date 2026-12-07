@@ -24,7 +24,8 @@
         "json": {
           "ok": true
         }
-      }
+      },
+      "id": "s01-reset-invocation-log"
     },
     {
       "name": "sendBatch with one oversize item is rejected and writes nothing",
@@ -42,7 +43,8 @@
       "retry": {
         "timeoutMs": 30000,
         "intervalMs": 1000
-      }
+      },
+      "id": "s02-sendbatch-with-one-oversize-item-is-reje"
     },
     {
       "name": "a legal batch does persist, so the sink itself is proven",
@@ -55,7 +57,8 @@
         "json": {
           "delta": 2
         }
-      }
+      },
+      "id": "s03-a-legal-batch-does-persist-so-the-sink-i"
     },
     {
       "name": "enqueue three messages for the max_concurrency=1 consumer",
@@ -68,7 +71,8 @@
         "json": {
           "ok": true
         }
-      }
+      },
+      "id": "s04-enqueue-three-messages-for-the-max-concu"
     },
     {
       "name": "all three deliver without two invocations overlapping",
@@ -80,13 +84,18 @@
         "json": {
           "deliveries": 3,
           "maxOverlap": 1,
-          "bodies": ["c0", "c1", "c2"]
+          "bodies": [
+            "c0",
+            "c1",
+            "c2"
+          ]
         }
       },
       "retry": {
         "timeoutMs": 90000,
         "intervalMs": 2000
-      }
+      },
+      "id": "s05-all-three-deliver-without-two-invocation"
     }
   ]
 }

@@ -28,7 +28,10 @@ fn dotted_cron_lease_is_rejected_with_hint() {
     // a top-level `cron` table, an unknown field.
     let err = load("[cron.lease]\ntype = \"kubernetes\"\nnamespace = \"vrt-system\"")
         .expect_err("old spelling must fail");
-    assert!(err.contains("cron_lease"), "hint names the right key: {err}");
+    assert!(
+        err.contains("cron_lease"),
+        "hint names the right key: {err}"
+    );
 }
 
 #[test]

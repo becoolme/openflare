@@ -128,7 +128,8 @@ fn params(dir: &Path) -> RuntimeParams {
         deny_outbound: manifest.deny_outbound.clone(),
         facades: manifest.facades.clone(),
         system_workers: manifest.system_workers.clone(),
-        disk_services: vrt_config::resolve_disk_paths(&facade_root(), &manifest.disk_services).unwrap(),
+        disk_services: vrt_config::resolve_disk_paths(&facade_root(), &manifest.disk_services)
+            .unwrap(),
         system_compat_date: "2026-09-08".into(),
         system_compat_flags: vec![
             "experimental".into(),
@@ -184,7 +185,12 @@ fn render_spec_with(
     do_class: Option<&str>,
     enable_sql: bool,
 ) -> Rendered {
-    let work_dir = fx.dir.path().join("work").join("t1").join(format!("gen-{gen}"));
+    let work_dir = fx
+        .dir
+        .path()
+        .join("work")
+        .join("t1")
+        .join(format!("gen-{gen}"));
     mkdir700(&work_dir);
     let mk = |module: &str| {
         VersionBundle::build(
@@ -215,41 +221,40 @@ fn render_spec_with(
     }
     let b1 = mk(mod_w1);
     let b2 = mk(MOD_W2);
-    let tenant: snapshot_protocol::compute_desired::TenantDesired =
-        serde_json::from_value(json!({
-            "tenantId": "t1",
-            "workers": [
-                {
-                    "workerId": W1, "name": "armed",
-                    "activeVersion": {
-                        "versionId": "v-w1-1",
-                        "artifactDigest": b1.digest(),
-                        "compatibilityDate": "2026-09-08",
-                        "compatibilityFlags": []
-                    },
-                    "bindings": w1_bindings,
-                    "routes": [{"hostname": "w1.test"}],
-                    "crons": [], "queueConsumers": [], "durableObjectClasses": w1_do,
-                    "quotas": {"cpuMs": 50, "memoryMb": 128,
-                               "subrequests": 100, "outboundConnections": 16}
+    let tenant: snapshot_protocol::compute_desired::TenantDesired = serde_json::from_value(json!({
+        "tenantId": "t1",
+        "workers": [
+            {
+                "workerId": W1, "name": "armed",
+                "activeVersion": {
+                    "versionId": "v-w1-1",
+                    "artifactDigest": b1.digest(),
+                    "compatibilityDate": "2026-09-08",
+                    "compatibilityFlags": []
                 },
-                {
-                    "workerId": W2, "name": "side",
-                    "activeVersion": {
-                        "versionId": "v-w2-1",
-                        "artifactDigest": b2.digest(),
-                        "compatibilityDate": "2026-09-08",
-                        "compatibilityFlags": []
-                    },
-                    "bindings": [],
-                    "routes": [{"hostname": "w2.test"}],
-                    "crons": [], "queueConsumers": [], "durableObjectClasses": [],
-                    "quotas": {"cpuMs": 50, "memoryMb": 128,
-                               "subrequests": 100, "outboundConnections": 16}
-                }
-            ]
-        }))
-        .unwrap();
+                "bindings": w1_bindings,
+                "routes": [{"hostname": "w1.test"}],
+                "crons": [], "queueConsumers": [], "durableObjectClasses": w1_do,
+                "quotas": {"cpuMs": 50, "memoryMb": 128,
+                           "subrequests": 100, "outboundConnections": 16}
+            },
+            {
+                "workerId": W2, "name": "side",
+                "activeVersion": {
+                    "versionId": "v-w2-1",
+                    "artifactDigest": b2.digest(),
+                    "compatibilityDate": "2026-09-08",
+                    "compatibilityFlags": []
+                },
+                "bindings": [],
+                "routes": [{"hostname": "w2.test"}],
+                "crons": [], "queueConsumers": [], "durableObjectClasses": [],
+                "quotas": {"cpuMs": 50, "memoryMb": 128,
+                           "subrequests": 100, "outboundConnections": 16}
+            }
+        ]
+    }))
+    .unwrap();
     let p = params(fx.dir.path());
     let out = render_tenant_config(&TenantRenderInput {
         tenant: &tenant,
@@ -276,11 +281,14 @@ fn render_spec_with(
                     .iter()
                     .find(|m| m["name"].as_str().unwrap() == module_name)
                     .unwrap_or_else(|| panic!("{service_name}/{module_name} not in manifest"));
-                let src = facade_root()
-                    .join("..")
-                    .join(m["dist"].as_str().unwrap());
-                let bytes = std::fs::read(&src).unwrap_or_else(|e| panic!("read {}: {e}", src.display()));
-                assert_eq!(format!("{:x}", Sha256::digest(&bytes)), embed.digest, "embed digest drift");
+                let src = facade_root().join("..").join(m["dist"].as_str().unwrap());
+                let bytes =
+                    std::fs::read(&src).unwrap_or_else(|e| panic!("read {}: {e}", src.display()));
+                assert_eq!(
+                    format!("{:x}", Sha256::digest(&bytes)),
+                    embed.digest,
+                    "embed digest drift"
+                );
                 std::fs::write(&dst, bytes).unwrap();
             }
             EmbedKind::BundleModule {
@@ -302,8 +310,14 @@ fn render_spec_with(
     // Isolation assertions on the rendered text — the probe surface
     // must be present and private.
     let mut text = out.text.clone();
-    assert!(text.contains("vrt-wu-probe"), "probe worker missing:\n{text}");
-    assert!(text.contains("VrtWaituntilProbe"), "probe entrypoint missing");
+    assert!(
+        text.contains("vrt-wu-probe"),
+        "probe worker missing:\n{text}"
+    );
+    assert!(
+        text.contains("VrtWaituntilProbe"),
+        "probe entrypoint missing"
+    );
     let wu_unix = "unix:sock/vrt-wu.sock";
     assert!(text.contains(wu_unix), "waituntil socket missing:\n{text}");
     for (sock, port) in [
@@ -358,6 +372,7 @@ fn render_spec_with(
             .collect(),
         env: BTreeMap::new(),
         base_env: BTreeMap::new(),
+        images_endpoints: Default::default(),
         worker_endpoints: BTreeMap::from([
             (
                 W1.to_string(),
@@ -385,7 +400,6 @@ fn render_spec_with(
     };
     Rendered { spec }
 }
-
 
 // ---------------------------------------------------------------- s2z
 
@@ -480,11 +494,23 @@ async fn s2z_idle_pure_fetch_hibernates_and_process_exits() {
     wait_state(&rt, TenantState::Hibernated, Duration::from_secs(20)).await;
     assert!(rt.state().is_asleep());
     assert_eq!(rt.stats().hibernations.load(Ordering::Relaxed), 1);
-    assert_eq!(rt.stats().crashes.load(Ordering::Relaxed), 0, "expected exit, not crash");
+    assert_eq!(
+        rt.stats().crashes.load(Ordering::Relaxed),
+        0,
+        "expected exit, not crash"
+    );
     assert!(rt.stats().hibernated_at_ms.load(Ordering::Relaxed) > 0);
-    wait_for(|| !pid_alive(pid), Duration::from_secs(5), "workerd pid exited").await;
+    wait_for(
+        || !pid_alive(pid),
+        Duration::from_secs(5),
+        "workerd pid exited",
+    )
+    .await;
     assert_eq!(rt.active_pid(), 0);
-    assert!(get(a, "/").await.is_none(), "w1 socket must be closed while asleep");
+    assert!(
+        get(a, "/").await.is_none(),
+        "w1 socket must be closed while asleep"
+    );
 
     let rendered = vrt_host::metrics::registry().render();
     assert!(rendered.contains("vrt_host_hibernate_total"), "{rendered}");
@@ -563,7 +589,10 @@ async fn s2z_durable_object_tenant_never_hibernates() {
     tokio::time::sleep(Duration::from_secs(4)).await;
     assert_eq!(rt.state(), TenantState::Ready);
     assert_eq!(rt.stats().hibernations.load(Ordering::Relaxed), 0);
-    assert!(rt.stats().hibernate_blocked.load(Ordering::Relaxed) >= 1, "structural block counted");
+    assert!(
+        rt.stats().hibernate_blocked.load(Ordering::Relaxed) >= 1,
+        "structural block counted"
+    );
     assert!(pid_alive(pid), "workerd must stay alive");
     assert_eq!(get(a, "/").await.map(|x| x.0), Some(200));
     let rendered = vrt_host::metrics::registry().render();
@@ -607,7 +636,12 @@ async fn s2z_do_alarm_wakes_a_hibernated_tenant() {
     // generation is stopped.
     tokio::time::sleep(Duration::from_secs(2)).await;
     wait_state(&rt, TenantState::Hibernated, Duration::from_secs(10)).await;
-    wait_for(|| !pid_alive(pid), Duration::from_secs(5), "workerd pid exited").await;
+    wait_for(
+        || !pid_alive(pid),
+        Duration::from_secs(5),
+        "workerd pid exited",
+    )
+    .await;
     dump_alarm_rows(&do_dir, "after hibernate");
 
     // The controller's alarm waker asks the host to start the generation.
@@ -662,7 +696,12 @@ async fn s2z_websocket_reattaches_after_hibernation() {
 
     // No frames -> idle -> the tenant sleeps while the client socket stays open.
     wait_state(&rt, TenantState::Hibernated, Duration::from_secs(15)).await;
-    wait_for(|| !pid_alive(pid), Duration::from_secs(5), "workerd pid exited").await;
+    wait_for(
+        || !pid_alive(pid),
+        Duration::from_secs(5),
+        "workerd pid exited",
+    )
+    .await;
 
     // A client frame wakes the tenant and is replayed to a fresh generation.
     s.write_all(&ws_text_frame("after-sleep")).await.unwrap();
@@ -744,7 +783,10 @@ async fn s2z_pending_waituntil_defers_hibernate() {
     assert_eq!((st, body.as_str()), (200, "armed"));
 
     tokio::time::sleep(Duration::from_millis(2_000)).await;
-    assert!(!rt.state().is_asleep(), "hibernated with a pending waitUntil");
+    assert!(
+        !rt.state().is_asleep(),
+        "hibernated with a pending waitUntil"
+    );
     assert!(pid_alive(pid));
 
     wait_state(&rt, TenantState::Hibernated, Duration::from_secs(30)).await;
@@ -753,7 +795,10 @@ async fn s2z_pending_waituntil_defers_hibernate() {
         "hibernated before waitUntil finished: {:?}",
         armed_at.elapsed()
     );
-    eprintln!("S2Z hibernated {:?} after arming 4s waitUntil", armed_at.elapsed());
+    eprintln!(
+        "S2Z hibernated {:?} after arming 4s waitUntil",
+        armed_at.elapsed()
+    );
     wait_for(|| !pid_alive(pid), Duration::from_secs(5), "pid exit").await;
     assert_eq!(rt.stats().crashes.load(Ordering::Relaxed), 0);
     shutdown(&rt, h).await;
@@ -787,7 +832,10 @@ async fn s2z_never_ending_waituntil_backs_off() {
     let mut stamps: Vec<Duration> = Vec::new();
     while stamps.len() < WANT && started.elapsed() < Duration::from_secs(10) {
         tokio::time::sleep(Duration::from_millis(20)).await;
-        assert!(!rt.state().is_asleep(), "hibernated with a never-ending waitUntil");
+        assert!(
+            !rt.state().is_asleep(),
+            "hibernated with a never-ending waitUntil"
+        );
         let n = rt.stats().hibernate_aborts.load(Ordering::Relaxed);
         if n > seen {
             // One stamp per observed increment (poll granularity 20ms).
@@ -811,10 +859,7 @@ async fn s2z_never_ending_waituntil_backs_off() {
         gaps[3] >= gaps[0] * 3,
         "abort interval did not back off: {gaps:?}"
     );
-    assert!(
-        gaps[3] > gaps[1],
-        "abort intervals not growing: {gaps:?}"
-    );
+    assert!(gaps[3] > gaps[1], "abort intervals not growing: {gaps:?}");
     // A fixed 200ms cadence would have fit span/200ms further aborts.
     let span = stamps[WANT - 1] - stamps[0];
     let fixed_count = span.as_millis() / 200;
@@ -838,20 +883,18 @@ async fn get(port: u16, path: &str) -> Option<(u16, String)> {
 
 async fn get_dbg(port: u16, path: &str, dbg: bool) -> Option<(u16, String)> {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    let mut s = match tokio::net::TcpStream::connect(std::net::SocketAddr::from((
-        [127, 0, 0, 1],
-        port,
-    )))
-    .await
-    {
-        Ok(s) => s,
-        Err(e) => {
-            if dbg {
-                eprintln!("get {port}{path}: connect {e}");
+    let mut s =
+        match tokio::net::TcpStream::connect(std::net::SocketAddr::from(([127, 0, 0, 1], port)))
+            .await
+        {
+            Ok(s) => s,
+            Err(e) => {
+                if dbg {
+                    eprintln!("get {port}{path}: connect {e}");
+                }
+                return None;
             }
-            return None;
-        }
-    };
+        };
     let req = format!("GET {path} HTTP/1.1\r\nhost: x\r\nconnection: close\r\n\r\n");
     if let Err(e) = s.write_all(req.as_bytes()).await {
         if dbg {
@@ -902,7 +945,10 @@ async fn get_dbg(port: u16, path: &str, dbg: bool) -> Option<(u16, String)> {
             }
             Err(_) => {
                 if dbg {
-                    eprintln!("get {port}{path}: timeout, partial={}", String::from_utf8_lossy(&buf));
+                    eprintln!(
+                        "get {port}{path}: timeout, partial={}",
+                        String::from_utf8_lossy(&buf)
+                    );
                 }
                 return None;
             }
@@ -913,7 +959,10 @@ async fn get_dbg(port: u16, path: &str, dbg: bool) -> Option<(u16, String)> {
         Some(s) => s,
         None => {
             if dbg {
-                eprintln!("get {port}{path}: unparseable reply {:?}", &text[..text.len().min(300)]);
+                eprintln!(
+                    "get {port}{path}: unparseable reply {:?}",
+                    &text[..text.len().min(300)]
+                );
             }
             return None;
         }
@@ -922,14 +971,10 @@ async fn get_dbg(port: u16, path: &str, dbg: bool) -> Option<(u16, String)> {
     Some((status, body))
 }
 
-
 /// DO extending the native `DurableObject` base (the production
 /// regression: a Proxy ctx fails workerd's constructor type check).
 fn dump_alarm_rows(do_dir: &Path, when: &str) {
-    let path = do_dir
-        .join(W1)
-        .join("e".repeat(64))
-        .join("metadata.sqlite");
+    let path = do_dir.join(W1).join("e".repeat(64)).join("metadata.sqlite");
     let Ok(conn) = rusqlite::Connection::open(&path) else {
         eprintln!("alarm probe {when}: cannot open {}", path.display());
         return;

@@ -25,7 +25,8 @@
         "json": {
           "ok": true
         }
-      }
+      },
+      "id": "s01-reset-delivery-log"
     },
     {
       "name": "send one json message",
@@ -38,7 +39,8 @@
         "json": {
           "ok": true
         }
-      }
+      },
+      "id": "s02-send-one-json-message"
     },
     {
       "name": "delivery lands with full message shape",
@@ -70,7 +72,8 @@
       "retry": {
         "timeoutMs": 60000,
         "intervalMs": 2000
-      }
+      },
+      "id": "s03-delivery-lands-with-full-message-shape"
     },
     {
       "name": "sendBatch of two",
@@ -83,7 +86,8 @@
         "json": {
           "ok": true
         }
-      }
+      },
+      "id": "s04-sendbatch-of-two"
     },
     {
       "name": "batch delivers as one batch",
@@ -118,7 +122,8 @@
       "retry": {
         "timeoutMs": 60000,
         "intervalMs": 2000
-      }
+      },
+      "id": "s05-batch-delivers-as-one-batch"
     },
     {
       "name": "oversize message rejected",
@@ -131,7 +136,8 @@
         "json": {
           "threw": true
         }
-      }
+      },
+      "id": "s06-oversize-message-rejected"
     },
     {
       "name": "delaySeconds below the floor (-1) is rejected",
@@ -144,7 +150,8 @@
         "json": {
           "threw": true
         }
-      }
+      },
+      "id": "s07-delayseconds-below-the-floor-1-is-reject"
     },
     {
       "name": "delaySeconds above the ceiling (86401) is rejected",
@@ -157,7 +164,8 @@
         "json": {
           "threw": true
         }
-      }
+      },
+      "id": "s08-delayseconds-above-the-ceiling-86401-is-"
     },
     {
       "name": "delaySeconds 0 (the floor) is accepted and send() resolves with QueueSendResult",
@@ -173,7 +181,8 @@
           "backlogIsNumber": true,
           "backlogBytesIsNumber": true
         }
-      }
+      },
+      "id": "s09-delayseconds-0-the-floor-is-accepted-and"
     },
     {
       "name": "delaySeconds 5 is accepted",
@@ -187,7 +196,8 @@
           "ok": true,
           "threw": false
         }
-      }
+      },
+      "id": "s10-delayseconds-5-is-accepted"
     },
     {
       "name": "delayed message is delivered only after the requested delay",
@@ -205,7 +215,8 @@
       "retry": {
         "timeoutMs": 60000,
         "intervalMs": 2000
-      }
+      },
+      "id": "s11-delayed-message-is-delivered-only-after-"
     }
   ]
 }

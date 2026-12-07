@@ -247,3 +247,30 @@ fn inputs_material_binds_vars_to_tenant_identity() {
     vrt_host::render_inputs::inputs_material(&mk("t1", "v2"), &pepper, &mut m3);
     assert_ne!(m1, m3, "value changes still move the fingerprint");
 }
+
+#[test]
+fn tenant_fingerprint_ignores_other_tenants_inputs() {
+    let dir = tempfile::tempdir().unwrap();
+    let vars = tmpfile(&dir, "vars.json", br#"{"t1":{"key":"one"},"t2":{"key":"two"}}"#);
+    let secrets = tmpfile(&dir, "secrets.json", br#"{"t1":{"key":"secret-one"},"t2":{"key":"secret-two"}}"#);
+    let fx = common::Fixture::new();
+    let asm = stub_assembler(
+        &fx,
+        Arc::new(FileRenderInputs::new(Some(vars.clone()), Some(secrets.clone()))),
+    );
+    let original = asm.tenant_params_fingerprint("t1").unwrap();
+    let other = asm.tenant_params_fingerprint("t2").unwrap();
+    write_mode(&vars, br#"{"t1":{"key":"one"},"t2":{"key":"changed"}}"#, 0o600);
+    write_mode(&secrets, br#"{"t1":{"key":"secret-one"},"t2":{"key":"rotated"}}"#, 0o600);
+    assert_eq!(original, asm.tenant_params_fingerprint("t1").unwrap());
+    assert_ne!(other, asm.tenant_params_fingerprint("t2").unwrap());
+
+    write_mode(&vars, br#"{"t1":{"key":"changed"},"t2":{"key":"changed"}}"#, 0o600);
+    let changed_var = asm.tenant_params_fingerprint("t1").unwrap();
+    assert_ne!(original, changed_var);
+    write_mode(&secrets, br#"{"t1":{"key":"rotated"},"t2":{"key":"rotated"}}"#, 0o600);
+    assert_ne!(changed_var, asm.tenant_params_fingerprint("t1").unwrap());
+
+    write_mode(&secrets, b"invalid", 0o600);
+    assert!(asm.tenant_params_fingerprint("t1").is_err());
+}

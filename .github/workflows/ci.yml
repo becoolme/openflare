@@ -96,6 +96,19 @@ jobs:
           CARGO_PROFILE_TEST_DEBUG: '0'
         run: scripts/ci-deploy-tomls.sh
 
+
+  contract-matrix:
+    name: Contract matrix and binding inventory
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
+        with:
+          node-version: '24.22.1'
+      - name: Check deterministic runtime plan, inventory, and drift anchors
+        run: npm run test:contract-matrix
+
   clippy:
     name: Unsafe blocks are documented
     runs-on: ubuntu-24.04

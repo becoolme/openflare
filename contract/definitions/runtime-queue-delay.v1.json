@@ -1,0 +1,52 @@
+{
+  "schemaVersion": 1,
+  "id": "runtime-queue-delay",
+  "version": 1,
+  "owner": "queues",
+  "domain": {
+    "id": "queue.delay-seconds",
+    "type": "integer",
+    "unit": "seconds",
+    "min": 0,
+    "max": 86400,
+    "basis": { "kind": "pinned-protocol", "ref": "snapshot-protocol/src/compute_desired.rs#MAX_QUEUE_DELIVERY_DELAY_SECS" }
+  },
+  "entries": [
+    {
+      "id": "cli.wrangler.queues.producers.delivery_delay",
+      "adapter": "cargo-project-config",
+      "layer": "rust-unit",
+      "onOmit": "legacy-string-shape",
+      "invalid": "reject-with-field-path",
+      "evidenceTest": "vrt-local/src/project_cfg.rs#wrangler_queue_delivery_delay_normalizes_and_validates",
+      "basis": { "kind": "status-quo" },
+      "owner": "cli"
+    },
+    {
+      "id": "runtime.binding.deliveryDelaySeconds",
+      "adapter": "snapshot-protocol-serde",
+      "layer": "rust-unit",
+      "onOmit": "absent",
+      "onNull": "not-representable",
+      "invalid": "reject-over-86400-and-unknown-fields",
+      "evidenceTest": "snapshot-protocol/src/compute_desired.rs#queue delivery delay tests",
+      "basis": { "kind": "pinned-protocol" },
+      "owner": "runtime"
+    }
+  ],
+  "relations": [
+    {
+      "id": "queue.delay.send-over-binding",
+      "kind": "precedence",
+      "effectiveValueOrder": ["message.delaySeconds", "binding.deliveryDelaySeconds", "fallback.zero"],
+      "cases": [
+        { "id": "binding-inherited", "messageDelay": "absent", "bindingDelay": 5, "expected": 5, "conformanceStep": "queues-binding-delay/s06-observe-precedence-and-fallback" },
+        { "id": "explicit-zero-wins", "messageDelay": 0, "bindingDelay": 5, "expected": 0, "conformanceStep": "queues-binding-delay/s06-observe-precedence-and-fallback" },
+        { "id": "explicit-one-wins", "messageDelay": 1, "bindingDelay": 5, "expected": 1, "conformanceStep": "queues-binding-delay/s06-observe-precedence-and-fallback" },
+        { "id": "fallback-zero", "messageDelay": "absent", "bindingDelay": "absent", "expected": 0, "conformanceStep": "queues-binding-delay/s06-observe-precedence-and-fallback" }
+      ],
+      "basis": { "kind": "pinned-protocol", "ref": "snapshot-protocol QueueBinding delivery_delay_seconds comment" },
+      "owner": "queues"
+    }
+  ]
+}

@@ -53,11 +53,8 @@ fn deploy_controller_tomls_load() {
             use std::os::unix::fs::PermissionsExt;
             std::fs::set_permissions(&token, std::fs::Permissions::from_mode(0o600)).unwrap();
             for d in ["run/pod-delivery", "run/render-inputs", "run/secrets"] {
-                std::fs::set_permissions(
-                    root.0.join(d),
-                    std::fs::Permissions::from_mode(0o700),
-                )
-                .unwrap();
+                std::fs::set_permissions(root.0.join(d), std::fs::Permissions::from_mode(0o700))
+                    .unwrap();
             }
         }
         // examples/: `load_config` reads `token_file` at boot.

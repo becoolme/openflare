@@ -1,0 +1,4259 @@
+{
+  "schemaVersion": 1,
+  "generatedAt": "deterministic-generated-artifact",
+  "source": "contract/derived/rust-serde-approved.v1.json",
+  "cases": [
+    {
+      "id": "serde.binding.analyticsEngine.valid-fixture",
+      "structName": "AnalyticsEngineBinding",
+      "input": {
+        "type": "analyticsEngine",
+        "name": "valid",
+        "dataset": "valid"
+      },
+      "expect": "accept",
+      "basis": "contract/derived/rust-serde-approved.v1.json",
+      "owner": "derived-rust-serde"
+    },
+    {
+      "id": "serde.binding.analyticsEngine.unknown-field",
+      "structName": "AnalyticsEngineBinding",
+      "input": {
+        "type": "analyticsEngine",
+        "name": "valid",
+        "dataset": "valid",
+        "contractUnknownField": true
+      },
+      "expect": "reject",
+      "basis": "deny_unknown_fields in approved serde snapshot",
+      "owner": "derived-rust-serde"
+    },
+    {
+      "id": "serde.binding.analyticsEngine.name.omit",
+      "structName": "AnalyticsEngineBinding",
+      "field": "name",
+      "input": {
+        "type": "analyticsEngine",
+        "dataset": "valid"
+      },
+      "expect": "reject",
+      "basis": "approved serde optional/default metadata",
+      "owner": "derived-rust-serde"
+    },
+    {
+      "id": "serde.binding.analyticsEngine.name.null",
+      "structName": "AnalyticsEngineBinding",
+      "field": "name",
+      "input": {
+        "type": "analyticsEngine",
+        "name": null,
+        "dataset": "valid"
+      },
+      "expect": "reject",
+      "basis": "approved serde Option metadata",
+      "owner": "derived-rust-serde"
+    },
+    {
+      "id": "serde.binding.analyticsEngine.name.wrong-type",
+      "structName": "AnalyticsEngineBinding",
+      "field": "name",
+      "input": {
+        "type": "analyticsEngine",
+        "name": 1,
+        "dataset": "valid"
+      },
+      "expect": "reject",
+      "basis": "approved serde field type",
+      "owner": "derived-rust-serde"
+    },
+    {
+      "id": "serde.binding.analyticsEngine.dataset.omit",
+      "structName": "AnalyticsEngineBinding",
+      "field": "dataset",
+      "input": {
+        "type": "analyticsEngine",
+        "name": "valid"
+      },
+      "expect": "reject",
+      "basis": "approved serde optional/default metadata",
+      "owner": "derived-rust-serde"
+    },
+    {
+      "id": "serde.binding.analyticsEngine.dataset.null",
+      "structName": "AnalyticsEngineBinding",
+      "field": "dataset",
+      "input": {
+        "type": "analyticsEngine",
+        "name": "valid",
+        "dataset": null
+      },
+      "expect": "reject",
+      "basis": "approved serde Option metadata",
+      "owner": "derived-rust-serde"
+    },
+    {
+      "id": "serde.binding.analyticsEngine.dataset.wrong-type",
+      "structName": "AnalyticsEngineBinding",
+      "field": "dataset",
+      "input": {
+        "type": "analyticsEngine",
+        "name": "valid",
+        "dataset": 1
+      },
+      "expect": "reject",
+      "basis": "approved serde field type",
+      "owner": "derived-rust-serde"
+    },
+    {
+      "id": "serde.binding.assets.valid-fixture",
+      "structName": "AssetsBinding",
+      "input": {
+        "type": "assets",
+        "name": "valid",
+        "manifestDigest": "valid",
+        "permissions": {
+          "read": true,
+          "write": true
+        },
+        "assetsFirst": true,
+        "basePath": "optional-valid"
+      },
+      "expect": "accept",
+      "basis": "contract/derived/rust-serde-approved.v1.json",
+      "owner": "derived-rust-serde"
+    },
+    {
+      "id": "serde.binding.assets.unknown-field",
+      "structName": "AssetsBinding",
+      "input": {
+        "type": "assets",
+        "name": "valid",
+        "manifestDigest": "valid",
+        "permissions": {
+          "read": true,
+          "write": true
+        },
+        "assetsFirst": true,
+        "basePath": "optional-valid",
+        "contractUnknownField": true
+      },
+      "expect": "reject",
+      "basis": "deny_unknown_fields in approved serde snapshot",
+      "owner": "derived-rust-serde"
+    },
+    {
+      "id": "serde.binding.assets.name.omit",
+      "structName": "AssetsBinding",
+      "field": "name",
+      "input": {
+        "type": "assets",
+        "manifestDigest": "valid",
+        "permissions": {
+          "read": true,
+          "write": true
+        },
+        "assetsFirst": true,
+        "basePath": "optional-valid"
+      },
+      "expect": "reject",
+      "basis": "approved serde optional/default metadata",
+      "owner": "derived-rust-serde"
+    },
+    {
+      "id": "serde.binding.assets.name.null",
+      "structName": "AssetsBinding",
+      "field": "name",
+      "input": {
+        "type": "assets",
+        "name": null,
+        "manifestDigest": "valid",
+        "permissions": {
+          "read": true,
+          "write": true
+        },
+        "assetsFirst": true,
+        "basePath": "optional-valid"
+      },
+      "expect": "reject",
+      "basis": "approved serde Option metadata",
+      "owner": "derived-rust-serde"
+    },
+    {
+      "id": "serde.binding.assets.name.wrong-type",
+      "structName": "AssetsBinding",
+      "field": "name",
+      "input": {
+        "type": "assets",
+        "name": 1,
+        "manifestDigest": "valid",
+        "permissions": {
+          "read": true,
+          "write": true
+        },
+        "assetsFirst": true,
+        "basePath": "optional-valid"
+      },
+      "expect": "reject",
+      "basis": "approved serde field type",
+      "owner": "derived-rust-serde"
+    },
+    {
+      "id": "serde.binding.assets.manifestDigest.omit",
+      "structName": "AssetsBinding",
+      "field": "manifestDigest",
+      "input": {
+        "type": "assets",
+        "name": "valid",
+        "permissions": {
+          "read": true,
+          "write": true
+        },
+        "assetsFirst": true,
+        "basePath": "optional-valid"
+      },
+      "expect": "reject",
+      "basis": "approved serde optional/default metadata",
+      "owner": "derived-rust-serde"
+    },
+    {
+      "id": "serde.binding.assets.manifestDigest.null",
+      "structName": "AssetsBinding",
+      "field": "manifestDigest",
+      "input": {
+        "type": "assets",
+        "name": "valid",
+        "manifestDigest": null,
+        "permissions": {
+          "read": true,
+          "write": true
+        },
+        "assetsFirst": true,
+        "basePath": "optional-valid"
+      },
+      "expect": "reject",
+      "basis": "approved serde Option metadata",
+      "owner": "derived-rust-serde"
+    },
+    {
+      "id": "serde.binding.assets.manifestDigest.wrong-type",
+      "structName": "AssetsBinding",
+      "field": "manifestDigest",
+      "input": {
+        "type": "assets",
+        "name": "valid",
+        "manifestDigest": 1,
+        "permissions": {
+          "read": true,
+          "write": true
+        },
+        "assetsFirst": true,
+        "basePath": "optional-valid"
+      },
+      "expect": "reject",
+      "basis": "approved serde field type",
+      "owner": "derived-rust-serde"
+    },
+    {
+      "id": "serde.binding.assets.permissions.omit",
+      "structName": "AssetsBinding",
+      "field": "permissions",
+      "input": {
+        "type": "assets",
+        "name": "valid",
+        "manifestDigest": "valid",
+        "assetsFirst": true,
+        "basePath": "optional-valid"
+      },
+      "expect": "reject",
+      "basis": "approved serde optional/default metadata",
+      "owner": "derived-rust-serde"
+    },
+    {
+      "id": "serde.binding.assets.permissions.null",
+      "structName": "AssetsBinding",
+      "field": "permissions",
+      "input": {
+        "type": "assets",
+        "name": "valid",
+        "manifestDigest": "valid",
+        "permissions": null,
+        "assetsFirst": true,
+        "basePath": "optional-valid"
+      },
+      "expect": "reject",
+      "basis": "approved serde Option metadata",
+      "owner": "derived-rust-serde"
+    },
+    {
+      "id": "serde.binding.assets.permissions.wrong-type",
+      "structName": "AssetsBinding",
+      "field": "permissions",
+      "input": {
+        "type": "assets",
+        "name": "valid",
+        "manifestDigest": "valid",
+        "permissions": 1,
+        "assetsFirst": true,
+        "basePath": "optional-valid"
+      },
+      "expect": "reject",
+      "basis": "approved serde field type",
+      "owner": "derived-rust-serde"
+    },
+    {
+      "id": "serde.binding.assets.assetsFirst.omit",
+      "structName": "AssetsBinding",
+      "field": "assetsFirst",
+      "input": {
+        "type": "assets",
+        "name": "valid",
+        "manifestDigest": "valid",
+        "permissions": {
+          "read": true,
+          "write": true
+        },
+        "basePath": "optional-valid"
+      },
+      "expect": "accept",
+      "basis": "approved serde optional/default metadata",
+      "owner": "derived-rust-serde"
+    },
+    {
+      "id": "serde.binding.assets.assetsFirst.null",
+      "structName": "AssetsBinding",
+      "field": "assetsFirst",
+      "input": {
+        "type": "assets",
+        "name": "valid",
+        "manifestDigest": "valid",
+        "permissions": {
+          "read": true,
+          "write": true
+        },
+        "assetsFirst": null,
+        "basePath": "optional-valid"
+      },
+      "expect": "accept",
+      "basis": "approved serde Option metadata",
+      "owner": "derived-rust-serde"
+    },
+    {
+      "id": "serde.binding.assets.assetsFirst.wrong-type",
+      "structName": "AssetsBinding",
+      "field": "assetsFirst",
+      "input": {
+        "type": "assets",
+        "name": "valid",
+        "manifestDigest": "valid",
+        "permissions": {
+          "read": true,
+          "write": true
+        },
+        "assetsFirst": "wrong",
+        "basePath": "optional-valid"
+      },
+      "expect": "reject",
+      "basis": "approved serde field type",
+      "owner": "derived-rust-serde"
+    },
+    {
+      "id": "serde.binding.assets.runWorkerFirst.omit",
+      "structName": "AssetsBinding",
+      "field": "runWorkerFirst",
+      "input": {
+        "type": "assets",
+        "name": "valid",
+        "manifestDigest": "valid",
+        "permissions": {
+          "read": true,
+          "write": true
+        },
+        "assetsFirst": true,
+        "basePath": "optional-valid"
+      },
+      "expect": "accept",
+      "basis": "approved serde optional/default metadata",
+      "owner": "derived-rust-serde"
+    },
+    {
+      "id": "serde.binding.assets.runWorkerFirst.null",
+      "structName": "AssetsBinding",
+      "field": "runWorkerFirst",
+      "input": {
+        "type": "assets",
+        "name": "valid",
+        "manifestDigest": "valid",
+        "permissions": {
+          "read": true,
+          "write": true
+        },
+        "assetsFirst": true,
+        "basePath": "optional-valid",
+        "runWorkerFirst": null
+      },
+      "expect": "accept",
+      "basis": "approved serde Option metadata",
+      "owner": "derived-rust-serde"
+    },
+    {
+      "id": "serde.binding.assets.runWorkerFirst.wrong-type",
+      "structName": "AssetsBinding",
+      "field": "runWorkerFirst",
+      "input": {
+        "type": "assets",
+        "name": "valid",
+        "manifestDigest": "valid",
+        "permissions": {
+          "read": true,
+          "write": true
+        },
+        "assetsFirst": true,
+        "basePath": "optional-valid",
+        "runWorkerFirst": 1
+      },
+      "expect": "reject",
+      "basis": "approved serde field type",
+      "owner": "derived-rust-serde"
+    },
+    {
+      "id": "serde.binding.assets.basePath.omit",
+      "structName": "AssetsBinding",
+      "field": "basePath",
+      "input": {
+        "type": "assets",
+        "name": "valid",
+        "manifestDigest": "valid",
+        "permissions": {
+          "read": true,
+          "write": true
+        },
+        "assetsFirst": true
+      },
+      "expect": "accept",
+      "basis": "approved serde optional/default metadata",
+      "owner": "derived-rust-serde"
+    },
+    {
+      "id": "serde.binding.assets.basePath.null",
+      "structName": "AssetsBinding",
+      "field": "basePath",
+      "input": {
+        "type": "assets",
+        "name": "valid",
+        "manifestDigest": "valid",
+        "permissions": {
+          "read": true,
+          "write": true
+        },
+        "assetsFirst": true,
+        "basePath": null
+      },
+      "expect": "accept",
+      "basis": "approved serde Option metadata",
+      "owner": "derived-rust-serde"
+    },
+    {
+      "id": "serde.binding.assets.basePath.wrong-type",
+      "structName": "AssetsBinding",
+      "field": "basePath",
+      "input": {
+        "type": "assets",
+        "name": "valid",
+        "manifestDigest": "valid",
+        "permissions": {
+          "read": true,
+          "write": true
+        },
+        "assetsFirst": true,
+        "basePath": 1
+      },
+      "expect": "reject",
+      "basis": "approved serde field type",
+      "owner": "derived-rust-serde"
+    },
+    {
+      "id": "serde.binding.browser.valid-fixture",
+      "structName": "BrowserBinding",
+      "input": {
+        "type": "browser",
+        "name": "valid"
+      },
+      "expect": "accept",
+      "basis": "contract/derived/rust-serde-approved.v1.json",
+      "owner": "derived-rust-serde"
+    },
+    {
+      "id": "serde.binding.browser.unknown-field",
+      "structName": "BrowserBinding",
+      "input": {
+        "type": "browser",
+        "name": "valid",
+        "contractUnknownField": true
+      },
+      "expect": "reject",
+      "basis": "deny_unknown_fields in approved serde snapshot",
+      "owner": "derived-rust-serde"
+    },
+    {
+      "id": "serde.binding.browser.name.omit",
+      "structName": "BrowserBinding",
+      "field": "name",
+      "input": {
+        "type": "browser"
+      },
+      "expect": "reject",
+      "basis": "approved serde optional/default metadata",
+      "owner": "derived-rust-serde"
+    },
+    {
+      "id": "serde.binding.browser.name.null",
+      "structName": "BrowserBinding",
+      "field": "name",
+      "input": {
+        "type": "browser",
+        "name": null
+      },
+      "expect": "reject",
+      "basis": "approved serde Option metadata",
+      "owner": "derived-rust-serde"
+    },
+    {
+      "id": "serde.binding.browser.name.wrong-type",
+      "structName": "BrowserBinding",
+      "field": "name",
+      "input": {
+        "type": "browser",
+        "name": 1
+      },
+      "expect": "reject",
+      "basis": "approved serde field type",
+      "owner": "derived-rust-serde"
+    },
+    {
+      "id": "serde.binding.d1.valid-fixture",
+      "structName": "D1Binding",
+      "input": {
+        "type": "d1",
+        "name": "valid",
+        "databaseId": "valid",
+        "epoch": 1,
+        "writerAddr": "optional-valid",
+        "permissions": {
+          "read": true,
+          "write": true
+        }
+      },
+      "expect": "accept",
+      "basis": "contract/derived/rust-serde-approved.v1.json",
+      "owner": "derived-rust-serde"
+    },
+    {
+      "id": "serde.binding.d1.unknown-field",
+      "structName": "D1Binding",
+      "input": {
+        "type": "d1",
+        "name": "valid",
+        "databaseId": "valid",
+        "epoch": 1,
+        "writerAddr": "optional-valid",
+        "permissions": {
+          "read": true,
+          "write": true
+        },
+        "contractUnknownField": true
+      },
+      "expect": "reject",
+      "basis": "deny_unknown_fields in approved serde snapshot",
+      "owner": "derived-rust-serde"
+    },
+    {
+      "id": "serde.binding.d1.name.omit",
+      "structName": "D1Binding",
+      "field": "name",
+      "input": {
+        "type": "d1",
+        "databaseId": "valid",
+        "epoch": 1,
+        "writerAddr": "optional-valid",
+        "permissions": {
+          "read": true,
+          "write": true
+        }
+      },
+      "expect": "reject",
+      "basis": "approved serde optional/default metadata",
+      "owner": "derived-rust-serde"
+    },
+    {
+      "id": "serde.binding.d1.name.null",
+      "structName": "D1Binding",
+      "field": "name",
+      "input": {
+        "type": "d1",
+        "name": null,
+        "databaseId": "valid",
+        "epoch": 1,
+        "writerAddr": "optional-valid",
+        "permissions": {
+          "read": true,
+          "write": true
+        }
+      },
+      "expect": "reject",
+      "basis": "approved serde Option metadata",
+      "owner": "derived-rust-serde"
+    },
+    {
+      "id": "serde.binding.d1.name.wrong-type",
+      "structName": "D1Binding",
+      "field": "name",
+      "input": {
+        "type": "d1",
+        "name": 1,
+        "databaseId": "valid",
+        "epoch": 1,
+        "writerAddr": "optional-valid",
+        "permissions": {
+          "read": true,
+          "write": true
+        }
+      },
+      "expect": "reject",
+      "basis": "approved serde field type",
+      "owner": "derived-rust-serde"
+    },
+    {
+      "id": "serde.binding.d1.databaseId.omit",
+      "structName": "D1Binding",
+      "field": "databaseId",
+      "input": {
+        "type": "d1",
+        "name": "valid",
+        "epoch": 1,
+        "writerAddr": "optional-valid",
+        "permissions": {
+          "read": true,
+          "write": true
+        }
+      },
+      "expect": "reject",
+      "basis": "approved serde optional/default metadata",
+      "owner": "derived-rust-serde"
+    },
+    {
+      "id": "serde.binding.d1.databaseId.null",
+      "structName": "D1Binding",
+      "field": "databaseId",
+      "input": {
+        "type": "d1",
+        "name": "valid",
+        "databaseId": null,
+        "epoch": 1,
+        "writerAddr": "optional-valid",
+        "permissions": {
+          "read": true,
+          "write": true
+        }
+      },
+      "expect": "reject",
+      "basis": "approved serde Option metadata",
+      "owner": "derived-rust-serde"
+    },
+    {
+      "id": "serde.binding.d1.databaseId.wrong-type",
+      "structName": "D1Binding",
+      "field": "databaseId",
+      "input": {
+        "type": "d1",
+        "name": "valid",
+        "databaseId": 1,
+        "epoch": 1,
+        "writerAddr": "optional-valid",
+        "permissions": {
+          "read": true,
+          "write": true
+        }
+      },
+      "expect": "reject",
+      "basis": "approved serde field type",
+      "owner": "derived-rust-serde"
+    },
+    {
+      "id": "serde.binding.d1.epoch.omit",
+      "structName": "D1Binding",
+      "field": "epoch",
+      "input": {
+        "type": "d1",
+        "name": "valid",
+        "databaseId": "valid",
+        "writerAddr": "optional-valid",
+        "permissions": {
+          "read": true,
+          "write": true
+        }
+      },
+      "expect": "accept",
+      "basis": "approved serde optional/default metadata",
+      "owner": "derived-rust-serde"
+    },
+    {
+      "id": "serde.binding.d1.epoch.null",
+      "structName": "D1Binding",
+      "field": "epoch",
+      "input": {
+        "type": "d1",
+        "name": "valid",
+        "databaseId": "valid",
+        "epoch": null,
+        "writerAddr": "optional-valid",
+        "permissions": {
+          "read": true,
+          "write": true
+        }
+      },
+      "expect": "reject",
+      "basis": "approved serde Option metadata",
+      "owner": "derived-rust-serde"
+    },
+    {
+      "id": "serde.binding.d1.epoch.wrong-type",
+      "structName": "D1Binding",
+      "field": "epoch",
+      "input": {
+        "type": "d1",
+        "name": "valid",
+        "databaseId": "valid",
+        "epoch": "wrong",
+        "writerAddr": "optional-valid",
+        "permissions": {
+          "read": true,
+          "write": true
+        }
+      },
+      "expect": "reject",
+      "basis": "approved serde field type",
+      "owner": "derived-rust-serde"
+    },
+    {
+      "id": "serde.binding.d1.writerAddr.omit",
+      "structName": "D1Binding",
+      "field": "writerAddr",
+      "input": {
+        "type": "d1",
+        "name": "valid",
+        "databaseId": "valid",
+        "epoch": 1,
+        "permissions": {
+          "read": true,
+          "write": true
+        }
+      },
+      "expect": "accept",
+      "basis": "approved serde optional/default metadata",
+      "owner": "derived-rust-serde"
+    },
+    {
+      "id": "serde.binding.d1.writerAddr.null",
+      "structName": "D1Binding",
+      "field": "writerAddr",
+      "input": {
+        "type": "d1",
+        "name": "valid",
+        "databaseId": "valid",
+        "epoch": 1,
+        "writerAddr": null,
+        "permissions": {
+          "read": true,
+          "write": true
+        }
+      },
+      "expect": "accept",
+      "basis": "approved serde Option metadata",
+      "owner": "derived-rust-serde"
+    },
+    {
+      "id": "serde.binding.d1.writerAddr.wrong-type",
+      "structName": "D1Binding",
+      "field": "writerAddr",
+      "input": {
+        "type": "d1",
+        "name": "valid",
+        "databaseId": "valid",
+        "epoch": 1,
+        "writerAddr": 1,
+        "permissions": {
+          "read": true,
+          "write": true
+        }
+      },
+      "expect": "reject",
+      "basis": "approved serde field type",
+      "owner": "derived-rust-serde"
+    },
+    {
+      "id": "serde.binding.d1.permissions.omit",
+      "structName": "D1Binding",
+      "field": "permissions",
+      "input": {
+        "type": "d1",
+        "name": "valid",
+        "databaseId": "valid",
+        "epoch": 1,
+        "writerAddr": "optional-valid"
+      },
+      "expect": "reject",
+      "basis": "approved serde optional/default metadata",
+      "owner": "derived-rust-serde"
+    },
+    {
+      "id": "serde.binding.d1.permissions.null",
+      "structName": "D1Binding",
+      "field": "permissions",
+      "input": {
+        "type": "d1",
+        "name": "valid",
+        "databaseId": "valid",
+        "epoch": 1,
+        "writerAddr": "optional-valid",
+        "permissions": null
+      },
+      "expect": "reject",
+      "basis": "approved serde Option metadata",
+      "owner": "derived-rust-serde"
+    },
+    {
+      "id": "serde.binding.d1.permissions.wrong-type",
+      "structName": "D1Binding",
+      "field": "permissions",
+      "input": {
+        "type": "d1",
+        "name": "valid",
+        "databaseId": "valid",
+        "epoch": 1,
+        "writerAddr": "optional-valid",
+        "permissions": 1
+      },
+      "expect": "reject",
+      "basis": "approved serde field type",
+      "owner": "derived-rust-serde"
+    },
+    {
+      "id": "serde.binding.durableObject.valid-fixture",
+      "structName": "DoBindingDesired",
+      "input": {
+        "type": "durableObject",
+        "name": "valid",
+        "className": "valid",
+        "serviceWorkerId": "optional-valid"
+      },
+      "expect": "accept",
+      "basis": "contract/derived/rust-serde-approved.v1.json",
+      "owner": "derived-rust-serde"
+    },
+    {
+      "id": "serde.binding.durableObject.unknown-field",
+      "structName": "DoBindingDesired",
+      "input": {
+        "type": "durableObject",
+        "name": "valid",
+        "className": "valid",
+        "serviceWorkerId": "optional-valid",
+        "contractUnknownField": true
+      },
+      "expect": "reject",
+      "basis": "deny_unknown_fields in approved serde snapshot",
+      "owner": "derived-rust-serde"
+    },
+    {
+      "id": "serde.binding.durableObject.name.omit",
+      "structName": "DoBindingDesired",
+      "field": "name",
+      "input": {
+        "type": "durableObject",
+        "className": "valid",
+        "serviceWorkerId": "optional-valid"
+      },
+      "expect": "reject",
+      "basis": "approved serde optional/default metadata",
+      "owner": "derived-rust-serde"
+    },
+    {
+      "id": "serde.binding.durableObject.name.null",
+      "structName": "DoBindingDesired",
+      "field": "name",
+      "input": {
+        "type": "durableObject",
+        "name": null,
+        "className": "valid",
+        "serviceWorkerId": "optional-valid"
+      },
+      "expect": "reject",
+      "basis": "approved serde Option metadata",
+      "owner": "derived-rust-serde"
+    },
+    {
+      "id": "serde.binding.durableObject.name.wrong-type",
+      "structName": "DoBindingDesired",
+      "field": "name",
+      "input": {
+        "type": "durableObject",
+        "name": 1,
+        "className": "valid",
+        "serviceWorkerId": "optional-valid"
+      },
+      "expect": "reject",
+      "basis": "approved serde field type",
+      "owner": "derived-rust-serde"
+    },
+    {
+      "id": "serde.binding.durableObject.className.omit",
+      "structName": "DoBindingDesired",
+      "field": "className",
+      "input": {
+        "type": "durableObject",
+        "name": "valid",
+        "serviceWorkerId": "optional-valid"
+      },
+      "expect": "reject",
+      "basis": "approved serde optional/default metadata",
+      "owner": "derived-rust-serde"
+    },
+    {
+      "id": "serde.binding.durableObject.className.null",
+      "structName": "DoBindingDesired",
+      "field": "className",
+      "input": {
+        "type": "durableObject",
+        "name": "valid",
+        "className": null,
+        "serviceWorkerId": "optional-valid"
+      },
+      "expect": "reject",
+      "basis": "approved serde Option metadata",
+      "owner": "derived-rust-serde"
+    },
+    {
+      "id": "serde.binding.durableObject.className.wrong-type",
+      "structName": "DoBindingDesired",
+      "field": "className",
+      "input": {
+        "type": "durableObject",
+        "name": "valid",
+        "className": 1,
+        "serviceWorkerId": "optional-valid"
+      },
+      "expect": "reject",
+      "basis": "approved serde field type",
+      "owner": "derived-rust-serde"
+    },
+    {
+      "id": "serde.binding.durableObject.serviceWorkerId.omit",
+      "structName": "DoBindingDesired",
+      "field": "serviceWorkerId",
+      "input": {
+        "type": "durableObject",
+        "name": "valid",
+        "className": "valid"
+      },
+      "expect": "accept",
+      "basis": "approved serde optional/default metadata",
+      "owner": "derived-rust-serde"
+    },
+    {
+      "id": "serde.binding.durableObject.serviceWorkerId.null",
+      "structName": "DoBindingDesired",
+      "field": "serviceWorkerId",
+      "input": {
+        "type": "durableObject",
+        "name": "valid",
+        "className": "valid",
+        "serviceWorkerId": null
+      },
+      "expect": "accept",
+      "basis": "approved serde Option metadata",
+      "owner": "derived-rust-serde"
+    },
+    {
+      "id": "serde.binding.durableObject.serviceWorkerId.wrong-type",
+      "structName": "DoBindingDesired",
+      "field": "serviceWorkerId",
+      "input": {
+        "type": "durableObject",
+        "name": "valid",
+        "className": "valid",
+        "serviceWorkerId": 1
+      },
+      "expect": "reject",
+      "basis": "approved serde field type",
+      "owner": "derived-rust-serde"
+    },
+    {
+      "id": "serde.binding.flagship.valid-fixture",
+      "structName": "FlagshipBinding",
+      "input": {
+        "type": "flagship",
+        "name": "valid",
+        "appId": "valid"
+      },
+      "expect": "accept",
+      "basis": "contract/derived/rust-serde-approved.v1.json",
+      "owner": "derived-rust-serde"
+    },
+    {
+      "id": "serde.binding.flagship.unknown-field",
+      "structName": "FlagshipBinding",
+      "input": {
+        "type": "flagship",
+        "name": "valid",
+        "appId": "valid",
+        "contractUnknownField": true
+      },
+      "expect": "reject",
+      "basis": "deny_unknown_fields in approved serde snapshot",
+      "owner": "derived-rust-serde"
+    },
+    {
+      "id": "serde.binding.flagship.name.omit",
+      "structName": "FlagshipBinding",
+      "field": "name",
+      "input": {
+        "type": "flagship",
+        "appId": "valid"
+      },
+      "expect": "reject",
+      "basis": "approved serde optional/default metadata",
+      "owner": "derived-rust-serde"
+    },
+    {
+      "id": "serde.binding.flagship.name.null",
+      "structName": "FlagshipBinding",
+      "field": "name",
+      "input": {
+        "type": "flagship",
+        "name": null,
+        "appId": "valid"
+      },
+      "expect": "reject",
+      "basis": "approved serde Option metadata",
+      "owner": "derived-rust-serde"
+    },
+    {
+      "id": "serde.binding.flagship.name.wrong-type",
+      "structName": "FlagshipBinding",
+      "field": "name",
+      "input": {
+        "type": "flagship",
+        "name": 1,
+        "appId": "valid"
+      },
+      "expect": "reject",
+      "basis": "approved serde field type",
+      "owner": "derived-rust-serde"
+    },
+    {
+      "id": "serde.binding.flagship.appId.omit",
+      "structName": "FlagshipBinding",
+      "field": "appId",
+      "input": {
+        "type": "flagship",
+        "name": "valid"
+      },
+      "expect": "reject",
+      "basis": "approved serde optional/default metadata",
+      "owner": "derived-rust-serde"
+    },
+    {
+      "id": "serde.binding.flagship.appId.null",
+      "structName": "FlagshipBinding",
+      "field": "appId",
+      "input": {
+        "type": "flagship",
+        "name": "valid",
+        "appId": null
+      },
+      "expect": "reject",
+      "basis": "approved serde Option metadata",
+      "owner": "derived-rust-serde"
+    },
+    {
+      "id": "serde.binding.flagship.appId.wrong-type",
+      "structName": "FlagshipBinding",
+      "field": "appId",
+      "input": {
+        "type": "flagship",
+        "name": "valid",
+        "appId": 1
+      },
+      "expect": "reject",
+      "basis": "approved serde field type",
+      "owner": "derived-rust-serde"
+    },
+    {
+      "id": "serde.binding.hyperdrive.valid-fixture",
+      "structName": "HyperdriveBinding",
+      "input": {
+        "type": "hyperdrive",
+        "name": "valid",
+        "bindingId": "valid",
+        "syntheticHost": "valid",
+        "credentialRef": "valid",
+        "permissions": {
+          "read": true,
+          "write": true
+        }
+      },
+      "expect": "accept",
+      "basis": "contract/derived/rust-serde-approved.v1.json",
+      "owner": "derived-rust-serde"
+    },
+    {
+      "id": "serde.binding.hyperdrive.unknown-field",
+      "structName": "HyperdriveBinding",
+      "input": {
+        "type": "hyperdrive",
+        "name": "valid",
+        "bindingId": "valid",
+        "syntheticHost": "valid",
+        "credentialRef": "valid",
+        "permissions": {
+          "read": true,
+          "write": true
+        },
+        "contractUnknownField": true
+      },
+      "expect": "reject",
+      "basis": "deny_unknown_fields in approved serde snapshot",
+      "owner": "derived-rust-serde"
+    },
+    {
+      "id": "serde.binding.hyperdrive.name.omit",
+      "structName": "HyperdriveBinding",
+      "field": "name",
+      "input": {
+        "type": "hyperdrive",
+        "bindingId": "valid",
+        "syntheticHost": "valid",
+        "credentialRef": "valid",
+        "permissions": {
+          "read": true,
+          "write": true
+        }
+      },
+      "expect": "reject",
+      "basis": "approved serde optional/default metadata",
+      "owner": "derived-rust-serde"
+    },
+    {
+      "id": "serde.binding.hyperdrive.name.null",
+      "structName": "HyperdriveBinding",
+      "field": "name",
+      "input": {
+        "type": "hyperdrive",
+        "name": null,
+        "bindingId": "valid",
+        "syntheticHost": "valid",
+        "credentialRef": "valid",
+        "permissions": {
+          "read": true,
+          "write": true
+        }
+      },
+      "expect": "reject",
+      "basis": "approved serde Option metadata",
+      "owner": "derived-rust-serde"
+    },
+    {
+      "id": "serde.binding.hyperdrive.name.wrong-type",
+      "structName": "HyperdriveBinding",
+      "field": "name",
+      "input": {
+        "type": "hyperdrive",
+        "name": 1,
+        "bindingId": "valid",
+        "syntheticHost": "valid",
+        "credentialRef": "valid",
+        "permissions": {
+          "read": true,
+          "write": true
+        }
+      },
+      "expect": "reject",
+      "basis": "approved serde field type",
+      "owner": "derived-rust-serde"
+    },
+    {
+      "id": "serde.binding.hyperdrive.bindingId.omit",
+      "structName": "HyperdriveBinding",
+      "field": "bindingId",
+      "input": {
+        "type": "hyperdrive",
+        "name": "valid",
+        "syntheticHost": "valid",
+        "credentialRef": "valid",
+        "permissions": {
+          "read": true,
+          "write": true
+        }
+      },
+      "expect": "reject",
+      "basis": "approved serde optional/default metadata",
+      "owner": "derived-rust-serde"
+    },
+    {
+      "id": "serde.binding.hyperdrive.bindingId.null",
+      "structName": "HyperdriveBinding",
+      "field": "bindingId",
+      "input": {
+        "type": "hyperdrive",
+        "name": "valid",
+        "bindingId": null,
+        "syntheticHost": "valid",
+        "credentialRef": "valid",
+        "permissions": {
+          "read": true,
+          "write": true
+        }
+      },
+      "expect": "reject",
+      "basis": "approved serde Option metadata",
+      "owner": "derived-rust-serde"
+    },
+    {
+      "id": "serde.binding.hyperdrive.bindingId.wrong-type",
+      "structName": "HyperdriveBinding",
+      "field": "bindingId",
+      "input": {
+        "type": "hyperdrive",
+        "name": "valid",
+        "bindingId": 1,
+        "syntheticHost": "valid",
+        "credentialRef": "valid",
+        "permissions": {
+          "read": true,
+          "write": true
+        }
+      },
+      "expect": "reject",
+      "basis": "approved serde field type",
+      "owner": "derived-rust-serde"
+    },
+    {
+      "id": "serde.binding.hyperdrive.syntheticHost.omit",
+      "structName": "HyperdriveBinding",
+      "field": "syntheticHost",
+      "input": {
+        "type": "hyperdrive",
+        "name": "valid",
+        "bindingId": "valid",
+        "credentialRef": "valid",
+        "permissions": {
+          "read": true,
+          "write": true
+        }
+      },
+      "expect": "reject",
+      "basis": "approved serde optional/default metadata",
+      "owner": "derived-rust-serde"
+    },
+    {
+      "id": "serde.binding.hyperdrive.syntheticHost.null",
+      "structName": "HyperdriveBinding",
+      "field": "syntheticHost",
+      "input": {
+        "type": "hyperdrive",
+        "name": "valid",
+        "bindingId": "valid",
+        "syntheticHost": null,
+        "credentialRef": "valid",
+        "permissions": {
+          "read": true,
+          "write": true
+        }
+      },
+      "expect": "reject",
+      "basis": "approved serde Option metadata",
+      "owner": "derived-rust-serde"
+    },
+    {
+      "id": "serde.binding.hyperdrive.syntheticHost.wrong-type",
+      "structName": "HyperdriveBinding",
+      "field": "syntheticHost",
+      "input": {
+        "type": "hyperdrive",
+        "name": "valid",
+        "bindingId": "valid",
+        "syntheticHost": 1,
+        "credentialRef": "valid",
+        "permissions": {
+          "read": true,
+          "write": true
+        }
+      },
+      "expect": "reject",
+      "basis": "approved serde field type",
+      "owner": "derived-rust-serde"
+    },
+    {
+      "id": "serde.binding.hyperdrive.credentialRef.omit",
+      "structName": "HyperdriveBinding",
+      "field": "credentialRef",
+      "input": {
+        "type": "hyperdrive",
+        "name": "valid",
+        "bindingId": "valid",
+        "syntheticHost": "valid",
+        "permissions": {
+          "read": true,
+          "write": true
+        }
+      },
+      "expect": "reject",
+      "basis": "approved serde optional/default metadata",
+      "owner": "derived-rust-serde"
+    },
+    {
+      "id": "serde.binding.hyperdrive.credentialRef.null",
+      "structName": "HyperdriveBinding",
+      "field": "credentialRef",
+      "input": {
+        "type": "hyperdrive",
+        "name": "valid",
+        "bindingId": "valid",
+        "syntheticHost": "valid",
+        "credentialRef": null,
+        "permissions": {
+          "read": true,
+          "write": true
+        }
+      },
+      "expect": "reject",
+      "basis": "approved serde Option metadata",
+      "owner": "derived-rust-serde"
+    },
+    {
+      "id": "serde.binding.hyperdrive.credentialRef.wrong-type",
+      "structName": "HyperdriveBinding",
+      "field": "credentialRef",
+      "input": {
+        "type": "hyperdrive",
+        "name": "valid",
+        "bindingId": "valid",
+        "syntheticHost": "valid",
+        "credentialRef": 1,
+        "permissions": {
+          "read": true,
+          "write": true
+        }
+      },
+      "expect": "reject",
+      "basis": "approved serde field type",
+      "owner": "derived-rust-serde"
+    },
+    {
+      "id": "serde.binding.hyperdrive.permissions.omit",
+      "structName": "HyperdriveBinding",
+      "field": "permissions",
+      "input": {
+        "type": "hyperdrive",
+        "name": "valid",
+        "bindingId": "valid",
+        "syntheticHost": "valid",
+        "credentialRef": "valid"
+      },
+      "expect": "reject",
+      "basis": "approved serde optional/default metadata",
+      "owner": "derived-rust-serde"
+    },
+    {
+      "id": "serde.binding.hyperdrive.permissions.null",
+      "structName": "HyperdriveBinding",
+      "field": "permissions",
+      "input": {
+        "type": "hyperdrive",
+        "name": "valid",
+        "bindingId": "valid",
+        "syntheticHost": "valid",
+        "credentialRef": "valid",
+        "permissions": null
+      },
+      "expect": "reject",
+      "basis": "approved serde Option metadata",
+      "owner": "derived-rust-serde"
+    },
+    {
+      "id": "serde.binding.hyperdrive.permissions.wrong-type",
+      "structName": "HyperdriveBinding",
+      "field": "permissions",
+      "input": {
+        "type": "hyperdrive",
+        "name": "valid",
+        "bindingId": "valid",
+        "syntheticHost": "valid",
+        "credentialRef": "valid",
+        "permissions": 1
+      },
+      "expect": "reject",
+      "basis": "approved serde field type",
+      "owner": "derived-rust-serde"
+    },
+    {
+      "id": "serde.binding.images.valid-fixture",
+      "structName": "ImagesBinding",
+      "input": {
+        "type": "images",
+        "name": "valid"
+      },
+      "expect": "accept",
+      "basis": "contract/derived/rust-serde-approved.v1.json",
+      "owner": "derived-rust-serde"
+    },
+    {
+      "id": "serde.binding.images.unknown-field",
+      "structName": "ImagesBinding",
+      "input": {
+        "type": "images",
+        "name": "valid",
+        "contractUnknownField": true
+      },
+      "expect": "reject",
+      "basis": "deny_unknown_fields in approved serde snapshot",
+      "owner": "derived-rust-serde"
+    },
+    {
+      "id": "serde.binding.images.name.omit",
+      "structName": "ImagesBinding",
+      "field": "name",
+      "input": {
+        "type": "images"
+      },
+      "expect": "reject",
+      "basis": "approved serde optional/default metadata",
+      "owner": "derived-rust-serde"
+    },
+    {
+      "id": "serde.binding.images.name.null",
+      "structName": "ImagesBinding",
+      "field": "name",
+      "input": {
+        "type": "images",
+        "name": null
+      },
+      "expect": "reject",
+      "basis": "approved serde Option metadata",
+      "owner": "derived-rust-serde"
+    },
+    {
+      "id": "serde.binding.images.name.wrong-type",
+      "structName": "ImagesBinding",
+      "field": "name",
+      "input": {
+        "type": "images",
+        "name": 1
+      },
+      "expect": "reject",
+      "basis": "approved serde field type",
+      "owner": "derived-rust-serde"
+    },
+    {
+      "id": "serde.binding.k2.valid-fixture",
+      "structName": "K2Binding",
+      "input": {
+        "type": "k2",
+        "name": "valid",
+        "streamId": "valid",
+        "permissions": {
+          "read": true,
+          "write": true
+        }
+      },
+      "expect": "accept",
+      "basis": "contract/derived/rust-serde-approved.v1.json",
+      "owner": "derived-rust-serde"
+    },
+    {
+      "id": "serde.binding.k2.unknown-field",
+      "structName": "K2Binding",
+      "input": {
+        "type": "k2",
+        "name": "valid",
+        "streamId": "valid",
+        "permissions": {
+          "read": true,
+          "write": true
+        },
+        "contractUnknownField": true
+      },
+      "expect": "reject",
+      "basis": "deny_unknown_fields in approved serde snapshot",
+      "owner": "derived-rust-serde"
+    },
+    {
+      "id": "serde.binding.k2.name.omit",
+      "structName": "K2Binding",
+      "field": "name",
+      "input": {
+        "type": "k2",
+        "streamId": "valid",
+        "permissions": {
+          "read": true,
+          "write": true
+        }
+      },
+      "expect": "reject",
+      "basis": "approved serde optional/default metadata",
+      "owner": "derived-rust-serde"
+    },
+    {
+      "id": "serde.binding.k2.name.null",
+      "structName": "K2Binding",
+      "field": "name",
+      "input": {
+        "type": "k2",
+        "name": null,
+        "streamId": "valid",
+        "permissions": {
+          "read": true,
+          "write": true
+        }
+      },
+      "expect": "reject",
+      "basis": "approved serde Option metadata",
+      "owner": "derived-rust-serde"
+    },
+    {
+      "id": "serde.binding.k2.name.wrong-type",
+      "structName": "K2Binding",
+      "field": "name",
+      "input": {
+        "type": "k2",
+        "name": 1,
+        "streamId": "valid",
+        "permissions": {
+          "read": true,
+          "write": true
+        }
+      },
+      "expect": "reject",
+      "basis": "approved serde field type",
+      "owner": "derived-rust-serde"
+    },
+    {
+      "id": "serde.binding.k2.streamId.omit",
+      "structName": "K2Binding",
+      "field": "streamId",
+      "input": {
+        "type": "k2",
+        "name": "valid",
+        "permissions": {
+          "read": true,
+          "write": true
+        }
+      },
+      "expect": "reject",
+      "basis": "approved serde optional/default metadata",
+      "owner": "derived-rust-serde"
+    },
+    {
+      "id": "serde.binding.k2.streamId.null",
+      "structName": "K2Binding",
+      "field": "streamId",
+      "input": {
+        "type": "k2",
+        "name": "valid",
+        "streamId": null,
+        "permissions": {
+          "read": true,
+          "write": true
+        }
+      },
+      "expect": "reject",
+      "basis": "approved serde Option metadata",
+      "owner": "derived-rust-serde"
+    },
+    {
+      "id": "serde.binding.k2.streamId.wrong-type",
+      "structName": "K2Binding",
+      "field": "streamId",
+      "input": {
+        "type": "k2",
+        "name": "valid",
+        "streamId": 1,
+        "permissions": {
+          "read": true,
+          "write": true
+        }
+      },
+      "expect": "reject",
+      "basis": "approved serde field type",
+      "owner": "derived-rust-serde"
+    },
+    {
+      "id": "serde.binding.k2.permissions.omit",
+      "structName": "K2Binding",
+      "field": "permissions",
+      "input": {
+        "type": "k2",
+        "name": "valid",
+        "streamId": "valid"
+      },
+      "expect": "reject",
+      "basis": "approved serde optional/default metadata",
+      "owner": "derived-rust-serde"
+    },
+    {
+      "id": "serde.binding.k2.permissions.null",
+      "structName": "K2Binding",
+      "field": "permissions",
+      "input": {
+        "type": "k2",
+        "name": "valid",
+        "streamId": "valid",
+        "permissions": null
+      },
+      "expect": "reject",
+      "basis": "approved serde Option metadata",
+      "owner": "derived-rust-serde"
+    },
+    {
+      "id": "serde.binding.k2.permissions.wrong-type",
+      "structName": "K2Binding",
+      "field": "permissions",
+      "input": {
+        "type": "k2",
+        "name": "valid",
+        "streamId": "valid",
+        "permissions": 1
+      },
+      "expect": "reject",
+      "basis": "approved serde field type",
+      "owner": "derived-rust-serde"
+    },
+    {
+      "id": "serde.binding.kv.valid-fixture",
+      "structName": "KvBinding",
+      "input": {
+        "type": "kv",
+        "name": "valid",
+        "namespaceId": "valid",
+        "permissions": {
+          "read": true,
+          "write": true
+        }
+      },
+      "expect": "accept",
+      "basis": "contract/derived/rust-serde-approved.v1.json",
+      "owner": "derived-rust-serde"
+    },
+    {
+      "id": "serde.binding.kv.unknown-field",
+      "structName": "KvBinding",
+      "input": {
+        "type": "kv",
+        "name": "valid",
+        "namespaceId": "valid",
+        "permissions": {
+          "read": true,
+          "write": true
+        },
+        "contractUnknownField": true
+      },
+      "expect": "reject",
+      "basis": "deny_unknown_fields in approved serde snapshot",
+      "owner": "derived-rust-serde"
+    },
+    {
+      "id": "serde.binding.kv.name.omit",
+      "structName": "KvBinding",
+      "field": "name",
+      "input": {
+        "type": "kv",
+        "namespaceId": "valid",
+        "permissions": {
+          "read": true,
+          "write": true
+        }
+      },
+      "expect": "reject",
+      "basis": "approved serde optional/default metadata",
+      "owner": "derived-rust-serde"
+    },
+    {
+      "id": "serde.binding.kv.name.null",
+      "structName": "KvBinding",
+      "field": "name",
+      "input": {
+        "type": "kv",
+        "name": null,
+        "namespaceId": "valid",
+        "permissions": {
+          "read": true,
+          "write": true
+        }
+      },
+      "expect": "reject",
+      "basis": "approved serde Option metadata",
+      "owner": "derived-rust-serde"
+    },
+    {
+      "id": "serde.binding.kv.name.wrong-type",
+      "structName": "KvBinding",
+      "field": "name",
+      "input": {
+        "type": "kv",
+        "name": 1,
+        "namespaceId": "valid",
+        "permissions": {
+          "read": true,
+          "write": true
+        }
+      },
+      "expect": "reject",
+      "basis": "approved serde field type",
+      "owner": "derived-rust-serde"
+    },
+    {
+      "id": "serde.binding.kv.namespaceId.omit",
+      "structName": "KvBinding",
+      "field": "namespaceId",
+      "input": {
+        "type": "kv",
+        "name": "valid",
+        "permissions": {
+          "read": true,
+          "write": true
+        }
+      },
+      "expect": "reject",
+      "basis": "approved serde optional/default metadata",
+      "owner": "derived-rust-serde"
+    },
+    {
+      "id": "serde.binding.kv.namespaceId.null",
+      "structName": "KvBinding",
+      "field": "namespaceId",
+      "input": {
+        "type": "kv",
+        "name": "valid",
+        "namespaceId": null,
+        "permissions": {
+          "read": true,
+          "write": true
+        }
+      },
+      "expect": "reject",
+      "basis": "approved serde Option metadata",
+      "owner": "derived-rust-serde"
+    },
+    {
+      "id": "serde.binding.kv.namespaceId.wrong-type",
+      "structName": "KvBinding",
+      "field": "namespaceId",
+      "input": {
+        "type": "kv",
+        "name": "valid",
+        "namespaceId": 1,
+        "permissions": {
+          "read": true,
+          "write": true
+        }
+      },
+      "expect": "reject",
+      "basis": "approved serde field type",
+      "owner": "derived-rust-serde"
+    },
+    {
+      "id": "serde.binding.kv.permissions.omit",
+      "structName": "KvBinding",
+      "field": "permissions",
+      "input": {
+        "type": "kv",
+        "name": "valid",
+        "namespaceId": "valid"
+      },
+      "expect": "reject",
+      "basis": "approved serde optional/default metadata",
+      "owner": "derived-rust-serde"
+    },
+    {
+      "id": "serde.binding.kv.permissions.null",
+      "structName": "KvBinding",
+      "field": "permissions",
+      "input": {
+        "type": "kv",
+        "name": "valid",
+        "namespaceId": "valid",
+        "permissions": null
+      },
+      "expect": "reject",
+      "basis": "approved serde Option metadata",
+      "owner": "derived-rust-serde"
+    },
+    {
+      "id": "serde.binding.kv.permissions.wrong-type",
+      "structName": "KvBinding",
+      "field": "permissions",
+      "input": {
+        "type": "kv",
+        "name": "valid",
+        "namespaceId": "valid",
+        "permissions": 1
+      },
+      "expect": "reject",
+      "basis": "approved serde field type",
+      "owner": "derived-rust-serde"
+    },
+    {
+      "id": "serde.binding.pg.valid-fixture",
+      "structName": "PgBinding",
+      "input": {
+        "type": "pg",
+        "name": "valid",
+        "databaseId": "valid",
+        "credentialRef": "valid",
+        "permissions": {
+          "read": true,
+          "write": true
+        }
+      },
+      "expect": "accept",
+      "basis": "contract/derived/rust-serde-approved.v1.json",
+      "owner": "derived-rust-serde"
+    },
+    {
+      "id": "serde.binding.pg.unknown-field",
+      "structName": "PgBinding",
+      "input": {
+        "type": "pg",
+        "name": "valid",
+        "databaseId": "valid",
+        "credentialRef": "valid",
+        "permissions": {
+          "read": true,
+          "write": true
+        },
+        "contractUnknownField": true
+      },
+      "expect": "reject",
+      "basis": "deny_unknown_fields in approved serde snapshot",
+      "owner": "derived-rust-serde"
+    },
+    {
+      "id": "serde.binding.pg.name.omit",
+      "structName": "PgBinding",
+      "field": "name",
+      "input": {
+        "type": "pg",
+        "databaseId": "valid",
+        "credentialRef": "valid",
+        "permissions": {
+          "read": true,
+          "write": true
+        }
+      },
+      "expect": "reject",
+      "basis": "approved serde optional/default metadata",
+      "owner": "derived-rust-serde"
+    },
+    {
+      "id": "serde.binding.pg.name.null",
+      "structName": "PgBinding",
+      "field": "name",
+      "input": {
+        "type": "pg",
+        "name": null,
+        "databaseId": "valid",
+        "credentialRef": "valid",
+        "permissions": {
+          "read": true,
+          "write": true
+        }
+      },
+      "expect": "reject",
+      "basis": "approved serde Option metadata",
+      "owner": "derived-rust-serde"
+    },
+    {
+      "id": "serde.binding.pg.name.wrong-type",
+      "structName": "PgBinding",
+      "field": "name",
+      "input": {
+        "type": "pg",
+        "name": 1,
+        "databaseId": "valid",
+        "credentialRef": "valid",
+        "permissions": {
+          "read": true,
+          "write": true
+        }
+      },
+      "expect": "reject",
+      "basis": "approved serde field type",
+      "owner": "derived-rust-serde"
+    },
+    {
+      "id": "serde.binding.pg.databaseId.omit",
+      "structName": "PgBinding",
+      "field": "databaseId",
+      "input": {
+        "type": "pg",
+        "name": "valid",
+        "credentialRef": "valid",
+        "permissions": {
+          "read": true,
+          "write": true
+        }
+      },
+      "expect": "reject",
+      "basis": "approved serde optional/default metadata",
+      "owner": "derived-rust-serde"
+    },
+    {
+      "id": "serde.binding.pg.databaseId.null",
+      "structName": "PgBinding",
+      "field": "databaseId",
+      "input": {
+        "type": "pg",
+        "name": "valid",
+        "databaseId": null,
+        "credentialRef": "valid",
+        "permissions": {
+          "read": true,
+          "write": true
+        }
+      },
+      "expect": "reject",
+      "basis": "approved serde Option metadata",
+      "owner": "derived-rust-serde"
+    },
+    {
+      "id": "serde.binding.pg.databaseId.wrong-type",
+      "structName": "PgBinding",
+      "field": "databaseId",
+      "input": {
+        "type": "pg",
+        "name": "valid",
+        "databaseId": 1,
+        "credentialRef": "valid",
+        "permissions": {
+          "read": true,
+          "write": true
+        }
+      },
+      "expect": "reject",
+      "basis": "approved serde field type",
+      "owner": "derived-rust-serde"
+    },
+    {
+      "id": "serde.binding.pg.credentialRef.omit",
+      "structName": "PgBinding",
+      "field": "credentialRef",
+      "input": {
+        "type": "pg",
+        "name": "valid",
+        "databaseId": "valid",
+        "permissions": {
+          "read": true,
+          "write": true
+        }
+      },
+      "expect": "accept",
+      "basis": "approved serde optional/default metadata",
+      "owner": "derived-rust-serde"
+    },
+    {
+      "id": "serde.binding.pg.credentialRef.null",
+      "structName": "PgBinding",
+      "field": "credentialRef",
+      "input": {
+        "type": "pg",
+        "name": "valid",
+        "databaseId": "valid",
+        "credentialRef": null,
+        "permissions": {
+          "read": true,
+          "write": true
+        }
+      },
+      "expect": "reject",
+      "basis": "approved serde Option metadata",
+      "owner": "derived-rust-serde"
+    },
+    {
+      "id": "serde.binding.pg.credentialRef.wrong-type",
+      "structName": "PgBinding",
+      "field": "credentialRef",
+      "input": {
+        "type": "pg",
+        "name": "valid",
+        "databaseId": "valid",
+        "credentialRef": 1,
+        "permissions": {
+          "read": true,
+          "write": true
+        }
+      },
+      "expect": "reject",
+      "basis": "approved serde field type",
+      "owner": "derived-rust-serde"
+    },
+    {
+      "id": "serde.binding.pg.permissions.omit",
+      "structName": "PgBinding",
+      "field": "permissions",
+      "input": {
+        "type": "pg",
+        "name": "valid",
+        "databaseId": "valid",
+        "credentialRef": "valid"
+      },
+      "expect": "reject",
+      "basis": "approved serde optional/default metadata",
+      "owner": "derived-rust-serde"
+    },
+    {
+      "id": "serde.binding.pg.permissions.null",
+      "structName": "PgBinding",
+      "field": "permissions",
+      "input": {
+        "type": "pg",
+        "name": "valid",
+        "databaseId": "valid",
+        "credentialRef": "valid",
+        "permissions": null
+      },
+      "expect": "reject",
+      "basis": "approved serde Option metadata",
+      "owner": "derived-rust-serde"
+    },
+    {
+      "id": "serde.binding.pg.permissions.wrong-type",
+      "structName": "PgBinding",
+      "field": "permissions",
+      "input": {
+        "type": "pg",
+        "name": "valid",
+        "databaseId": "valid",
+        "credentialRef": "valid",
+        "permissions": 1
+      },
+      "expect": "reject",
+      "basis": "approved serde field type",
+      "owner": "derived-rust-serde"
+    },
+    {
+      "id": "serde.binding.queue.valid-fixture",
+      "structName": "QueueBinding",
+      "input": {
+        "type": "queue",
+        "name": "valid",
+        "queueId": "valid",
+        "queueName": "valid",
+        "permissions": {
+          "read": true,
+          "write": true
+        }
+      },
+      "expect": "accept",
+      "basis": "contract/derived/rust-serde-approved.v1.json",
+      "owner": "derived-rust-serde"
+    },
+    {
+      "id": "serde.binding.queue.unknown-field",
+      "structName": "QueueBinding",
+      "input": {
+        "type": "queue",
+        "name": "valid",
+        "queueId": "valid",
+        "queueName": "valid",
+        "permissions": {
+          "read": true,
+          "write": true
+        },
+        "contractUnknownField": true
+      },
+      "expect": "reject",
+      "basis": "deny_unknown_fields in approved serde snapshot",
+      "owner": "derived-rust-serde"
+    },
+    {
+      "id": "serde.binding.queue.name.omit",
+      "structName": "QueueBinding",
+      "field": "name",
+      "input": {
+        "type": "queue",
+        "queueId": "valid",
+        "queueName": "valid",
+        "permissions": {
+          "read": true,
+          "write": true
+        }
+      },
+      "expect": "reject",
+      "basis": "approved serde optional/default metadata",
+      "owner": "derived-rust-serde"
+    },
+    {
+      "id": "serde.binding.queue.name.null",
+      "structName": "QueueBinding",
+      "field": "name",
+      "input": {
+        "type": "queue",
+        "name": null,
+        "queueId": "valid",
+        "queueName": "valid",
+        "permissions": {
+          "read": true,
+          "write": true
+        }
+      },
+      "expect": "reject",
+      "basis": "approved serde Option metadata",
+      "owner": "derived-rust-serde"
+    },
+    {
+      "id": "serde.binding.queue.name.wrong-type",
+      "structName": "QueueBinding",
+      "field": "name",
+      "input": {
+        "type": "queue",
+        "name": 1,
+        "queueId": "valid",
+        "queueName": "valid",
+        "permissions": {
+          "read": true,
+          "write": true
+        }
+      },
+      "expect": "reject",
+      "basis": "approved serde field type",
+      "owner": "derived-rust-serde"
+    },
+    {
+      "id": "serde.binding.queue.queueId.omit",
+      "structName": "QueueBinding",
+      "field": "queueId",
+      "input": {
+        "type": "queue",
+        "name": "valid",
+        "queueName": "valid",
+        "permissions": {
+          "read": true,
+          "write": true
+        }
+      },
+      "expect": "reject",
+      "basis": "approved serde optional/default metadata",
+      "owner": "derived-rust-serde"
+    },
+    {
+      "id": "serde.binding.queue.queueId.null",
+      "structName": "QueueBinding",
+      "field": "queueId",
+      "input": {
+        "type": "queue",
+        "name": "valid",
+        "queueId": null,
+        "queueName": "valid",
+        "permissions": {
+          "read": true,
+          "write": true
+        }
+      },
+      "expect": "reject",
+      "basis": "approved serde Option metadata",
+      "owner": "derived-rust-serde"
+    },
+    {
+      "id": "serde.binding.queue.queueId.wrong-type",
+      "structName": "QueueBinding",
+      "field": "queueId",
+      "input": {
+        "type": "queue",
+        "name": "valid",
+        "queueId": 1,
+        "queueName": "valid",
+        "permissions": {
+          "read": true,
+          "write": true
+        }
+      },
+      "expect": "reject",
+      "basis": "approved serde field type",
+      "owner": "derived-rust-serde"
+    },
+    {
+      "id": "serde.binding.queue.queueName.omit",
+      "structName": "QueueBinding",
+      "field": "queueName",
+      "input": {
+        "type": "queue",
+        "name": "valid",
+        "queueId": "valid",
+        "permissions": {
+          "read": true,
+          "write": true
+        }
+      },
+      "expect": "reject",
+      "basis": "approved serde optional/default metadata",
+      "owner": "derived-rust-serde"
+    },
+    {
+      "id": "serde.binding.queue.queueName.null",
+      "structName": "QueueBinding",
+      "field": "queueName",
+      "input": {
+        "type": "queue",
+        "name": "valid",
+        "queueId": "valid",
+        "queueName": null,
+        "permissions": {
+          "read": true,
+          "write": true
+        }
+      },
+      "expect": "reject",
+      "basis": "approved serde Option metadata",
+      "owner": "derived-rust-serde"
+    },
+    {
+      "id": "serde.binding.queue.queueName.wrong-type",
+      "structName": "QueueBinding",
+      "field": "queueName",
+      "input": {
+        "type": "queue",
+        "name": "valid",
+        "queueId": "valid",
+        "queueName": 1,
+        "permissions": {
+          "read": true,
+          "write": true
+        }
+      },
+      "expect": "reject",
+      "basis": "approved serde field type",
+      "owner": "derived-rust-serde"
+    },
+    {
+      "id": "serde.binding.queue.permissions.omit",
+      "structName": "QueueBinding",
+      "field": "permissions",
+      "input": {
+        "type": "queue",
+        "name": "valid",
+        "queueId": "valid",
+        "queueName": "valid"
+      },
+      "expect": "reject",
+      "basis": "approved serde optional/default metadata",
+      "owner": "derived-rust-serde"
+    },
+    {
+      "id": "serde.binding.queue.permissions.null",
+      "structName": "QueueBinding",
+      "field": "permissions",
+      "input": {
+        "type": "queue",
+        "name": "valid",
+        "queueId": "valid",
+        "queueName": "valid",
+        "permissions": null
+      },
+      "expect": "reject",
+      "basis": "approved serde Option metadata",
+      "owner": "derived-rust-serde"
+    },
+    {
+      "id": "serde.binding.queue.permissions.wrong-type",
+      "structName": "QueueBinding",
+      "field": "permissions",
+      "input": {
+        "type": "queue",
+        "name": "valid",
+        "queueId": "valid",
+        "queueName": "valid",
+        "permissions": 1
+      },
+      "expect": "reject",
+      "basis": "approved serde field type",
+      "owner": "derived-rust-serde"
+    },
+    {
+      "id": "serde.binding.queue.deliveryDelaySeconds.omit",
+      "structName": "QueueBinding",
+      "field": "deliveryDelaySeconds",
+      "input": {
+        "type": "queue",
+        "name": "valid",
+        "queueId": "valid",
+        "queueName": "valid",
+        "permissions": {
+          "read": true,
+          "write": true
+        }
+      },
+      "expect": "accept",
+      "basis": "approved serde optional/default metadata",
+      "owner": "derived-rust-serde"
+    },
+    {
+      "id": "serde.binding.queue.deliveryDelaySeconds.null",
+      "structName": "QueueBinding",
+      "field": "deliveryDelaySeconds",
+      "input": {
+        "type": "queue",
+        "name": "valid",
+        "queueId": "valid",
+        "queueName": "valid",
+        "permissions": {
+          "read": true,
+          "write": true
+        },
+        "deliveryDelaySeconds": null
+      },
+      "expect": "accept",
+      "basis": "approved serde Option metadata",
+      "owner": "derived-rust-serde"
+    },
+    {
+      "id": "serde.binding.queue.deliveryDelaySeconds.wrong-type",
+      "structName": "QueueBinding",
+      "field": "deliveryDelaySeconds",
+      "input": {
+        "type": "queue",
+        "name": "valid",
+        "queueId": "valid",
+        "queueName": "valid",
+        "permissions": {
+          "read": true,
+          "write": true
+        },
+        "deliveryDelaySeconds": "wrong"
+      },
+      "expect": "reject",
+      "basis": "approved serde field type",
+      "owner": "derived-rust-serde"
+    },
+    {
+      "id": "serde.binding.r2.valid-fixture",
+      "structName": "R2Binding",
+      "input": {
+        "type": "r2",
+        "name": "valid",
+        "bucket": "valid",
+        "permissions": {
+          "read": true,
+          "write": true
+        }
+      },
+      "expect": "accept",
+      "basis": "contract/derived/rust-serde-approved.v1.json",
+      "owner": "derived-rust-serde"
+    },
+    {
+      "id": "serde.binding.r2.unknown-field",
+      "structName": "R2Binding",
+      "input": {
+        "type": "r2",
+        "name": "valid",
+        "bucket": "valid",
+        "permissions": {
+          "read": true,
+          "write": true
+        },
+        "contractUnknownField": true
+      },
+      "expect": "reject",
+      "basis": "deny_unknown_fields in approved serde snapshot",
+      "owner": "derived-rust-serde"
+    },
+    {
+      "id": "serde.binding.r2.name.omit",
+      "structName": "R2Binding",
+      "field": "name",
+      "input": {
+        "type": "r2",
+        "bucket": "valid",
+        "permissions": {
+          "read": true,
+          "write": true
+        }
+      },
+      "expect": "reject",
+      "basis": "approved serde optional/default metadata",
+      "owner": "derived-rust-serde"
+    },
+    {
+      "id": "serde.binding.r2.name.null",
+      "structName": "R2Binding",
+      "field": "name",
+      "input": {
+        "type": "r2",
+        "name": null,
+        "bucket": "valid",
+        "permissions": {
+          "read": true,
+          "write": true
+        }
+      },
+      "expect": "reject",
+      "basis": "approved serde Option metadata",
+      "owner": "derived-rust-serde"
+    },
+    {
+      "id": "serde.binding.r2.name.wrong-type",
+      "structName": "R2Binding",
+      "field": "name",
+      "input": {
+        "type": "r2",
+        "name": 1,
+        "bucket": "valid",
+        "permissions": {
+          "read": true,
+          "write": true
+        }
+      },
+      "expect": "reject",
+      "basis": "approved serde field type",
+      "owner": "derived-rust-serde"
+    },
+    {
+      "id": "serde.binding.r2.bucket.omit",
+      "structName": "R2Binding",
+      "field": "bucket",
+      "input": {
+        "type": "r2",
+        "name": "valid",
+        "permissions": {
+          "read": true,
+          "write": true
+        }
+      },
+      "expect": "reject",
+      "basis": "approved serde optional/default metadata",
+      "owner": "derived-rust-serde"
+    },
+    {
+      "id": "serde.binding.r2.bucket.null",
+      "structName": "R2Binding",
+      "field": "bucket",
+      "input": {
+        "type": "r2",
+        "name": "valid",
+        "bucket": null,
+        "permissions": {
+          "read": true,
+          "write": true
+        }
+      },
+      "expect": "reject",
+      "basis": "approved serde Option metadata",
+      "owner": "derived-rust-serde"
+    },
+    {
+      "id": "serde.binding.r2.bucket.wrong-type",
+      "structName": "R2Binding",
+      "field": "bucket",
+      "input": {
+        "type": "r2",
+        "name": "valid",
+        "bucket": 1,
+        "permissions": {
+          "read": true,
+          "write": true
+        }
+      },
+      "expect": "reject",
+      "basis": "approved serde field type",
+      "owner": "derived-rust-serde"
+    },
+    {
+      "id": "serde.binding.r2.permissions.omit",
+      "structName": "R2Binding",
+      "field": "permissions",
+      "input": {
+        "type": "r2",
+        "name": "valid",
+        "bucket": "valid"
+      },
+      "expect": "reject",
+      "basis": "approved serde optional/default metadata",
+      "owner": "derived-rust-serde"
+    },
+    {
+      "id": "serde.binding.r2.permissions.null",
+      "structName": "R2Binding",
+      "field": "permissions",
+      "input": {
+        "type": "r2",
+        "name": "valid",
+        "bucket": "valid",
+        "permissions": null
+      },
+      "expect": "reject",
+      "basis": "approved serde Option metadata",
+      "owner": "derived-rust-serde"
+    },
+    {
+      "id": "serde.binding.r2.permissions.wrong-type",
+      "structName": "R2Binding",
+      "field": "permissions",
+      "input": {
+        "type": "r2",
+        "name": "valid",
+        "bucket": "valid",
+        "permissions": 1
+      },
+      "expect": "reject",
+      "basis": "approved serde field type",
+      "owner": "derived-rust-serde"
+    },
+    {
+      "id": "serde.binding.ratelimit.valid-fixture",
+      "structName": "RatelimitBinding",
+      "input": {
+        "type": "ratelimit",
+        "name": "valid",
+        "namespaceId": "valid",
+        "limit": 1,
+        "period": 1
+      },
+      "expect": "accept",
+      "basis": "contract/derived/rust-serde-approved.v1.json",
+      "owner": "derived-rust-serde"
+    },
+    {
+      "id": "serde.binding.ratelimit.unknown-field",
+      "structName": "RatelimitBinding",
+      "input": {
+        "type": "ratelimit",
+        "name": "valid",
+        "namespaceId": "valid",
+        "limit": 1,
+        "period": 1,
+        "contractUnknownField": true
+      },
+      "expect": "reject",
+      "basis": "deny_unknown_fields in approved serde snapshot",
+      "owner": "derived-rust-serde"
+    },
+    {
+      "id": "serde.binding.ratelimit.name.omit",
+      "structName": "RatelimitBinding",
+      "field": "name",
+      "input": {
+        "type": "ratelimit",
+        "namespaceId": "valid",
+        "limit": 1,
+        "period": 1
+      },
+      "expect": "reject",
+      "basis": "approved serde optional/default metadata",
+      "owner": "derived-rust-serde"
+    },
+    {
+      "id": "serde.binding.ratelimit.name.null",
+      "structName": "RatelimitBinding",
+      "field": "name",
+      "input": {
+        "type": "ratelimit",
+        "name": null,
+        "namespaceId": "valid",
+        "limit": 1,
+        "period": 1
+      },
+      "expect": "reject",
+      "basis": "approved serde Option metadata",
+      "owner": "derived-rust-serde"
+    },
+    {
+      "id": "serde.binding.ratelimit.name.wrong-type",
+      "structName": "RatelimitBinding",
+      "field": "name",
+      "input": {
+        "type": "ratelimit",
+        "name": 1,
+        "namespaceId": "valid",
+        "limit": 1,
+        "period": 1
+      },
+      "expect": "reject",
+      "basis": "approved serde field type",
+      "owner": "derived-rust-serde"
+    },
+    {
+      "id": "serde.binding.ratelimit.namespaceId.omit",
+      "structName": "RatelimitBinding",
+      "field": "namespaceId",
+      "input": {
+        "type": "ratelimit",
+        "name": "valid",
+        "limit": 1,
+        "period": 1
+      },
+      "expect": "reject",
+      "basis": "approved serde optional/default metadata",
+      "owner": "derived-rust-serde"
+    },
+    {
+      "id": "serde.binding.ratelimit.namespaceId.null",
+      "structName": "RatelimitBinding",
+      "field": "namespaceId",
+      "input": {
+        "type": "ratelimit",
+        "name": "valid",
+        "namespaceId": null,
+        "limit": 1,
+        "period": 1
+      },
+      "expect": "reject",
+      "basis": "approved serde Option metadata",
+      "owner": "derived-rust-serde"
+    },
+    {
+      "id": "serde.binding.ratelimit.namespaceId.wrong-type",
+      "structName": "RatelimitBinding",
+      "field": "namespaceId",
+      "input": {
+        "type": "ratelimit",
+        "name": "valid",
+        "namespaceId": 1,
+        "limit": 1,
+        "period": 1
+      },
+      "expect": "reject",
+      "basis": "approved serde field type",
+      "owner": "derived-rust-serde"
+    },
+    {
+      "id": "serde.binding.ratelimit.limit.omit",
+      "structName": "RatelimitBinding",
+      "field": "limit",
+      "input": {
+        "type": "ratelimit",
+        "name": "valid",
+        "namespaceId": "valid",
+        "period": 1
+      },
+      "expect": "reject",
+      "basis": "approved serde optional/default metadata",
+      "owner": "derived-rust-serde"
+    },
+    {
+      "id": "serde.binding.ratelimit.limit.null",
+      "structName": "RatelimitBinding",
+      "field": "limit",
+      "input": {
+        "type": "ratelimit",
+        "name": "valid",
+        "namespaceId": "valid",
+        "limit": null,
+        "period": 1
+      },
+      "expect": "reject",
+      "basis": "approved serde Option metadata",
+      "owner": "derived-rust-serde"
+    },
+    {
+      "id": "serde.binding.ratelimit.limit.wrong-type",
+      "structName": "RatelimitBinding",
+      "field": "limit",
+      "input": {
+        "type": "ratelimit",
+        "name": "valid",
+        "namespaceId": "valid",
+        "limit": "wrong",
+        "period": 1
+      },
+      "expect": "reject",
+      "basis": "approved serde field type",
+      "owner": "derived-rust-serde"
+    },
+    {
+      "id": "serde.binding.ratelimit.period.omit",
+      "structName": "RatelimitBinding",
+      "field": "period",
+      "input": {
+        "type": "ratelimit",
+        "name": "valid",
+        "namespaceId": "valid",
+        "limit": 1
+      },
+      "expect": "reject",
+      "basis": "approved serde optional/default metadata",
+      "owner": "derived-rust-serde"
+    },
+    {
+      "id": "serde.binding.ratelimit.period.null",
+      "structName": "RatelimitBinding",
+      "field": "period",
+      "input": {
+        "type": "ratelimit",
+        "name": "valid",
+        "namespaceId": "valid",
+        "limit": 1,
+        "period": null
+      },
+      "expect": "reject",
+      "basis": "approved serde Option metadata",
+      "owner": "derived-rust-serde"
+    },
+    {
+      "id": "serde.binding.ratelimit.period.wrong-type",
+      "structName": "RatelimitBinding",
+      "field": "period",
+      "input": {
+        "type": "ratelimit",
+        "name": "valid",
+        "namespaceId": "valid",
+        "limit": 1,
+        "period": "wrong"
+      },
+      "expect": "reject",
+      "basis": "approved serde field type",
+      "owner": "derived-rust-serde"
+    },
+    {
+      "id": "serde.binding.secret.valid-fixture",
+      "structName": "SecretBinding",
+      "input": {
+        "type": "secret",
+        "name": "valid",
+        "secretRef": "valid"
+      },
+      "expect": "accept",
+      "basis": "contract/derived/rust-serde-approved.v1.json",
+      "owner": "derived-rust-serde"
+    },
+    {
+      "id": "serde.binding.secret.unknown-field",
+      "structName": "SecretBinding",
+      "input": {
+        "type": "secret",
+        "name": "valid",
+        "secretRef": "valid",
+        "contractUnknownField": true
+      },
+      "expect": "reject",
+      "basis": "deny_unknown_fields in approved serde snapshot",
+      "owner": "derived-rust-serde"
+    },
+    {
+      "id": "serde.binding.secret.name.omit",
+      "structName": "SecretBinding",
+      "field": "name",
+      "input": {
+        "type": "secret",
+        "secretRef": "valid"
+      },
+      "expect": "reject",
+      "basis": "approved serde optional/default metadata",
+      "owner": "derived-rust-serde"
+    },
+    {
+      "id": "serde.binding.secret.name.null",
+      "structName": "SecretBinding",
+      "field": "name",
+      "input": {
+        "type": "secret",
+        "name": null,
+        "secretRef": "valid"
+      },
+      "expect": "reject",
+      "basis": "approved serde Option metadata",
+      "owner": "derived-rust-serde"
+    },
+    {
+      "id": "serde.binding.secret.name.wrong-type",
+      "structName": "SecretBinding",
+      "field": "name",
+      "input": {
+        "type": "secret",
+        "name": 1,
+        "secretRef": "valid"
+      },
+      "expect": "reject",
+      "basis": "approved serde field type",
+      "owner": "derived-rust-serde"
+    },
+    {
+      "id": "serde.binding.secret.secretRef.omit",
+      "structName": "SecretBinding",
+      "field": "secretRef",
+      "input": {
+        "type": "secret",
+        "name": "valid"
+      },
+      "expect": "reject",
+      "basis": "approved serde optional/default metadata",
+      "owner": "derived-rust-serde"
+    },
+    {
+      "id": "serde.binding.secret.secretRef.null",
+      "structName": "SecretBinding",
+      "field": "secretRef",
+      "input": {
+        "type": "secret",
+        "name": "valid",
+        "secretRef": null
+      },
+      "expect": "reject",
+      "basis": "approved serde Option metadata",
+      "owner": "derived-rust-serde"
+    },
+    {
+      "id": "serde.binding.secret.secretRef.wrong-type",
+      "structName": "SecretBinding",
+      "field": "secretRef",
+      "input": {
+        "type": "secret",
+        "name": "valid",
+        "secretRef": 1
+      },
+      "expect": "reject",
+      "basis": "approved serde field type",
+      "owner": "derived-rust-serde"
+    },
+    {
+      "id": "serde.binding.secretsStore.valid-fixture",
+      "structName": "SecretsStoreBinding",
+      "input": {
+        "type": "secretsStore",
+        "name": "valid",
+        "storeId": "valid",
+        "secretName": "valid",
+        "secretRef": "valid"
+      },
+      "expect": "accept",
+      "basis": "contract/derived/rust-serde-approved.v1.json",
+      "owner": "derived-rust-serde"
+    },
+    {
+      "id": "serde.binding.secretsStore.unknown-field",
+      "structName": "SecretsStoreBinding",
+      "input": {
+        "type": "secretsStore",
+        "name": "valid",
+        "storeId": "valid",
+        "secretName": "valid",
+        "secretRef": "valid",
+        "contractUnknownField": true
+      },
+      "expect": "reject",
+      "basis": "deny_unknown_fields in approved serde snapshot",
+      "owner": "derived-rust-serde"
+    },
+    {
+      "id": "serde.binding.secretsStore.name.omit",
+      "structName": "SecretsStoreBinding",
+      "field": "name",
+      "input": {
+        "type": "secretsStore",
+        "storeId": "valid",
+        "secretName": "valid",
+        "secretRef": "valid"
+      },
+      "expect": "reject",
+      "basis": "approved serde optional/default metadata",
+      "owner": "derived-rust-serde"
+    },
+    {
+      "id": "serde.binding.secretsStore.name.null",
+      "structName": "SecretsStoreBinding",
+      "field": "name",
+      "input": {
+        "type": "secretsStore",
+        "name": null,
+        "storeId": "valid",
+        "secretName": "valid",
+        "secretRef": "valid"
+      },
+      "expect": "reject",
+      "basis": "approved serde Option metadata",
+      "owner": "derived-rust-serde"
+    },
+    {
+      "id": "serde.binding.secretsStore.name.wrong-type",
+      "structName": "SecretsStoreBinding",
+      "field": "name",
+      "input": {
+        "type": "secretsStore",
+        "name": 1,
+        "storeId": "valid",
+        "secretName": "valid",
+        "secretRef": "valid"
+      },
+      "expect": "reject",
+      "basis": "approved serde field type",
+      "owner": "derived-rust-serde"
+    },
+    {
+      "id": "serde.binding.secretsStore.storeId.omit",
+      "structName": "SecretsStoreBinding",
+      "field": "storeId",
+      "input": {
+        "type": "secretsStore",
+        "name": "valid",
+        "secretName": "valid",
+        "secretRef": "valid"
+      },
+      "expect": "reject",
+      "basis": "approved serde optional/default metadata",
+      "owner": "derived-rust-serde"
+    },
+    {
+      "id": "serde.binding.secretsStore.storeId.null",
+      "structName": "SecretsStoreBinding",
+      "field": "storeId",
+      "input": {
+        "type": "secretsStore",
+        "name": "valid",
+        "storeId": null,
+        "secretName": "valid",
+        "secretRef": "valid"
+      },
+      "expect": "reject",
+      "basis": "approved serde Option metadata",
+      "owner": "derived-rust-serde"
+    },
+    {
+      "id": "serde.binding.secretsStore.storeId.wrong-type",
+      "structName": "SecretsStoreBinding",
+      "field": "storeId",
+      "input": {
+        "type": "secretsStore",
+        "name": "valid",
+        "storeId": 1,
+        "secretName": "valid",
+        "secretRef": "valid"
+      },
+      "expect": "reject",
+      "basis": "approved serde field type",
+      "owner": "derived-rust-serde"
+    },
+    {
+      "id": "serde.binding.secretsStore.secretName.omit",
+      "structName": "SecretsStoreBinding",
+      "field": "secretName",
+      "input": {
+        "type": "secretsStore",
+        "name": "valid",
+        "storeId": "valid",
+        "secretRef": "valid"
+      },
+      "expect": "reject",
+      "basis": "approved serde optional/default metadata",
+      "owner": "derived-rust-serde"
+    },
+    {
+      "id": "serde.binding.secretsStore.secretName.null",
+      "structName": "SecretsStoreBinding",
+      "field": "secretName",
+      "input": {
+        "type": "secretsStore",
+        "name": "valid",
+        "storeId": "valid",
+        "secretName": null,
+        "secretRef": "valid"
+      },
+      "expect": "reject",
+      "basis": "approved serde Option metadata",
+      "owner": "derived-rust-serde"
+    },
+    {
+      "id": "serde.binding.secretsStore.secretName.wrong-type",
+      "structName": "SecretsStoreBinding",
+      "field": "secretName",
+      "input": {
+        "type": "secretsStore",
+        "name": "valid",
+        "storeId": "valid",
+        "secretName": 1,
+        "secretRef": "valid"
+      },
+      "expect": "reject",
+      "basis": "approved serde field type",
+      "owner": "derived-rust-serde"
+    },
+    {
+      "id": "serde.binding.secretsStore.secretRef.omit",
+      "structName": "SecretsStoreBinding",
+      "field": "secretRef",
+      "input": {
+        "type": "secretsStore",
+        "name": "valid",
+        "storeId": "valid",
+        "secretName": "valid"
+      },
+      "expect": "reject",
+      "basis": "approved serde optional/default metadata",
+      "owner": "derived-rust-serde"
+    },
+    {
+      "id": "serde.binding.secretsStore.secretRef.null",
+      "structName": "SecretsStoreBinding",
+      "field": "secretRef",
+      "input": {
+        "type": "secretsStore",
+        "name": "valid",
+        "storeId": "valid",
+        "secretName": "valid",
+        "secretRef": null
+      },
+      "expect": "reject",
+      "basis": "approved serde Option metadata",
+      "owner": "derived-rust-serde"
+    },
+    {
+      "id": "serde.binding.secretsStore.secretRef.wrong-type",
+      "structName": "SecretsStoreBinding",
+      "field": "secretRef",
+      "input": {
+        "type": "secretsStore",
+        "name": "valid",
+        "storeId": "valid",
+        "secretName": "valid",
+        "secretRef": 1
+      },
+      "expect": "reject",
+      "basis": "approved serde field type",
+      "owner": "derived-rust-serde"
+    },
+    {
+      "id": "serde.binding.sendEmail.valid-fixture",
+      "structName": "SendEmailBinding",
+      "input": {
+        "type": "sendEmail",
+        "name": "valid",
+        "destinationAddress": "optional-valid",
+        "allowedDestinationAddresses": [
+          "valid"
+        ],
+        "allowedSenderAddresses": [
+          "valid"
+        ],
+        "permissions": {
+          "read": true,
+          "write": true
+        }
+      },
+      "expect": "accept",
+      "basis": "contract/derived/rust-serde-approved.v1.json",
+      "owner": "derived-rust-serde"
+    },
+    {
+      "id": "serde.binding.sendEmail.unknown-field",
+      "structName": "SendEmailBinding",
+      "input": {
+        "type": "sendEmail",
+        "name": "valid",
+        "destinationAddress": "optional-valid",
+        "allowedDestinationAddresses": [
+          "valid"
+        ],
+        "allowedSenderAddresses": [
+          "valid"
+        ],
+        "permissions": {
+          "read": true,
+          "write": true
+        },
+        "contractUnknownField": true
+      },
+      "expect": "reject",
+      "basis": "deny_unknown_fields in approved serde snapshot",
+      "owner": "derived-rust-serde"
+    },
+    {
+      "id": "serde.binding.sendEmail.name.omit",
+      "structName": "SendEmailBinding",
+      "field": "name",
+      "input": {
+        "type": "sendEmail",
+        "destinationAddress": "optional-valid",
+        "allowedDestinationAddresses": [
+          "valid"
+        ],
+        "allowedSenderAddresses": [
+          "valid"
+        ],
+        "permissions": {
+          "read": true,
+          "write": true
+        }
+      },
+      "expect": "reject",
+      "basis": "approved serde optional/default metadata",
+      "owner": "derived-rust-serde"
+    },
+    {
+      "id": "serde.binding.sendEmail.name.null",
+      "structName": "SendEmailBinding",
+      "field": "name",
+      "input": {
+        "type": "sendEmail",
+        "name": null,
+        "destinationAddress": "optional-valid",
+        "allowedDestinationAddresses": [
+          "valid"
+        ],
+        "allowedSenderAddresses": [
+          "valid"
+        ],
+        "permissions": {
+          "read": true,
+          "write": true
+        }
+      },
+      "expect": "reject",
+      "basis": "approved serde Option metadata",
+      "owner": "derived-rust-serde"
+    },
+    {
+      "id": "serde.binding.sendEmail.name.wrong-type",
+      "structName": "SendEmailBinding",
+      "field": "name",
+      "input": {
+        "type": "sendEmail",
+        "name": 1,
+        "destinationAddress": "optional-valid",
+        "allowedDestinationAddresses": [
+          "valid"
+        ],
+        "allowedSenderAddresses": [
+          "valid"
+        ],
+        "permissions": {
+          "read": true,
+          "write": true
+        }
+      },
+      "expect": "reject",
+      "basis": "approved serde field type",
+      "owner": "derived-rust-serde"
+    },
+    {
+      "id": "serde.binding.sendEmail.destinationAddress.omit",
+      "structName": "SendEmailBinding",
+      "field": "destinationAddress",
+      "input": {
+        "type": "sendEmail",
+        "name": "valid",
+        "allowedDestinationAddresses": [
+          "valid"
+        ],
+        "allowedSenderAddresses": [
+          "valid"
+        ],
+        "permissions": {
+          "read": true,
+          "write": true
+        }
+      },
+      "expect": "accept",
+      "basis": "approved serde optional/default metadata",
+      "owner": "derived-rust-serde"
+    },
+    {
+      "id": "serde.binding.sendEmail.destinationAddress.null",
+      "structName": "SendEmailBinding",
+      "field": "destinationAddress",
+      "input": {
+        "type": "sendEmail",
+        "name": "valid",
+        "destinationAddress": null,
+        "allowedDestinationAddresses": [
+          "valid"
+        ],
+        "allowedSenderAddresses": [
+          "valid"
+        ],
+        "permissions": {
+          "read": true,
+          "write": true
+        }
+      },
+      "expect": "accept",
+      "basis": "approved serde Option metadata",
+      "owner": "derived-rust-serde"
+    },
+    {
+      "id": "serde.binding.sendEmail.destinationAddress.wrong-type",
+      "structName": "SendEmailBinding",
+      "field": "destinationAddress",
+      "input": {
+        "type": "sendEmail",
+        "name": "valid",
+        "destinationAddress": 1,
+        "allowedDestinationAddresses": [
+          "valid"
+        ],
+        "allowedSenderAddresses": [
+          "valid"
+        ],
+        "permissions": {
+          "read": true,
+          "write": true
+        }
+      },
+      "expect": "reject",
+      "basis": "approved serde field type",
+      "owner": "derived-rust-serde"
+    },
+    {
+      "id": "serde.binding.sendEmail.allowedDestinationAddresses.omit",
+      "structName": "SendEmailBinding",
+      "field": "allowedDestinationAddresses",
+      "input": {
+        "type": "sendEmail",
+        "name": "valid",
+        "destinationAddress": "optional-valid",
+        "allowedSenderAddresses": [
+          "valid"
+        ],
+        "permissions": {
+          "read": true,
+          "write": true
+        }
+      },
+      "expect": "accept",
+      "basis": "approved serde optional/default metadata",
+      "owner": "derived-rust-serde"
+    },
+    {
+      "id": "serde.binding.sendEmail.allowedDestinationAddresses.null",
+      "structName": "SendEmailBinding",
+      "field": "allowedDestinationAddresses",
+      "input": {
+        "type": "sendEmail",
+        "name": "valid",
+        "destinationAddress": "optional-valid",
+        "allowedDestinationAddresses": null,
+        "allowedSenderAddresses": [
+          "valid"
+        ],
+        "permissions": {
+          "read": true,
+          "write": true
+        }
+      },
+      "expect": "reject",
+      "basis": "approved serde Option metadata",
+      "owner": "derived-rust-serde"
+    },
+    {
+      "id": "serde.binding.sendEmail.allowedDestinationAddresses.wrong-type",
+      "structName": "SendEmailBinding",
+      "field": "allowedDestinationAddresses",
+      "input": {
+        "type": "sendEmail",
+        "name": "valid",
+        "destinationAddress": "optional-valid",
+        "allowedDestinationAddresses": 1,
+        "allowedSenderAddresses": [
+          "valid"
+        ],
+        "permissions": {
+          "read": true,
+          "write": true
+        }
+      },
+      "expect": "reject",
+      "basis": "approved serde field type",
+      "owner": "derived-rust-serde"
+    },
+    {
+      "id": "serde.binding.sendEmail.allowedSenderAddresses.omit",
+      "structName": "SendEmailBinding",
+      "field": "allowedSenderAddresses",
+      "input": {
+        "type": "sendEmail",
+        "name": "valid",
+        "destinationAddress": "optional-valid",
+        "allowedDestinationAddresses": [
+          "valid"
+        ],
+        "permissions": {
+          "read": true,
+          "write": true
+        }
+      },
+      "expect": "accept",
+      "basis": "approved serde optional/default metadata",
+      "owner": "derived-rust-serde"
+    },
+    {
+      "id": "serde.binding.sendEmail.allowedSenderAddresses.null",
+      "structName": "SendEmailBinding",
+      "field": "allowedSenderAddresses",
+      "input": {
+        "type": "sendEmail",
+        "name": "valid",
+        "destinationAddress": "optional-valid",
+        "allowedDestinationAddresses": [
+          "valid"
+        ],
+        "allowedSenderAddresses": null,
+        "permissions": {
+          "read": true,
+          "write": true
+        }
+      },
+      "expect": "reject",
+      "basis": "approved serde Option metadata",
+      "owner": "derived-rust-serde"
+    },
+    {
+      "id": "serde.binding.sendEmail.allowedSenderAddresses.wrong-type",
+      "structName": "SendEmailBinding",
+      "field": "allowedSenderAddresses",
+      "input": {
+        "type": "sendEmail",
+        "name": "valid",
+        "destinationAddress": "optional-valid",
+        "allowedDestinationAddresses": [
+          "valid"
+        ],
+        "allowedSenderAddresses": 1,
+        "permissions": {
+          "read": true,
+          "write": true
+        }
+      },
+      "expect": "reject",
+      "basis": "approved serde field type",
+      "owner": "derived-rust-serde"
+    },
+    {
+      "id": "serde.binding.sendEmail.permissions.omit",
+      "structName": "SendEmailBinding",
+      "field": "permissions",
+      "input": {
+        "type": "sendEmail",
+        "name": "valid",
+        "destinationAddress": "optional-valid",
+        "allowedDestinationAddresses": [
+          "valid"
+        ],
+        "allowedSenderAddresses": [
+          "valid"
+        ]
+      },
+      "expect": "reject",
+      "basis": "approved serde optional/default metadata",
+      "owner": "derived-rust-serde"
+    },
+    {
+      "id": "serde.binding.sendEmail.permissions.null",
+      "structName": "SendEmailBinding",
+      "field": "permissions",
+      "input": {
+        "type": "sendEmail",
+        "name": "valid",
+        "destinationAddress": "optional-valid",
+        "allowedDestinationAddresses": [
+          "valid"
+        ],
+        "allowedSenderAddresses": [
+          "valid"
+        ],
+        "permissions": null
+      },
+      "expect": "reject",
+      "basis": "approved serde Option metadata",
+      "owner": "derived-rust-serde"
+    },
+    {
+      "id": "serde.binding.sendEmail.permissions.wrong-type",
+      "structName": "SendEmailBinding",
+      "field": "permissions",
+      "input": {
+        "type": "sendEmail",
+        "name": "valid",
+        "destinationAddress": "optional-valid",
+        "allowedDestinationAddresses": [
+          "valid"
+        ],
+        "allowedSenderAddresses": [
+          "valid"
+        ],
+        "permissions": 1
+      },
+      "expect": "reject",
+      "basis": "approved serde field type",
+      "owner": "derived-rust-serde"
+    },
+    {
+      "id": "serde.binding.service.valid-fixture",
+      "structName": "ServiceBinding",
+      "input": {
+        "type": "service",
+        "name": "valid",
+        "workerId": "valid",
+        "entrypoint": "optional-valid",
+        "props": {
+          "probe": true
+        }
+      },
+      "expect": "accept",
+      "basis": "contract/derived/rust-serde-approved.v1.json",
+      "owner": "derived-rust-serde"
+    },
+    {
+      "id": "serde.binding.service.unknown-field",
+      "structName": "ServiceBinding",
+      "input": {
+        "type": "service",
+        "name": "valid",
+        "workerId": "valid",
+        "entrypoint": "optional-valid",
+        "props": {
+          "probe": true
+        },
+        "contractUnknownField": true
+      },
+      "expect": "reject",
+      "basis": "deny_unknown_fields in approved serde snapshot",
+      "owner": "derived-rust-serde"
+    },
+    {
+      "id": "serde.binding.service.name.omit",
+      "structName": "ServiceBinding",
+      "field": "name",
+      "input": {
+        "type": "service",
+        "workerId": "valid",
+        "entrypoint": "optional-valid",
+        "props": {
+          "probe": true
+        }
+      },
+      "expect": "reject",
+      "basis": "approved serde optional/default metadata",
+      "owner": "derived-rust-serde"
+    },
+    {
+      "id": "serde.binding.service.name.null",
+      "structName": "ServiceBinding",
+      "field": "name",
+      "input": {
+        "type": "service",
+        "name": null,
+        "workerId": "valid",
+        "entrypoint": "optional-valid",
+        "props": {
+          "probe": true
+        }
+      },
+      "expect": "reject",
+      "basis": "approved serde Option metadata",
+      "owner": "derived-rust-serde"
+    },
+    {
+      "id": "serde.binding.service.name.wrong-type",
+      "structName": "ServiceBinding",
+      "field": "name",
+      "input": {
+        "type": "service",
+        "name": 1,
+        "workerId": "valid",
+        "entrypoint": "optional-valid",
+        "props": {
+          "probe": true
+        }
+      },
+      "expect": "reject",
+      "basis": "approved serde field type",
+      "owner": "derived-rust-serde"
+    },
+    {
+      "id": "serde.binding.service.workerId.omit",
+      "structName": "ServiceBinding",
+      "field": "workerId",
+      "input": {
+        "type": "service",
+        "name": "valid",
+        "entrypoint": "optional-valid",
+        "props": {
+          "probe": true
+        }
+      },
+      "expect": "reject",
+      "basis": "approved serde optional/default metadata",
+      "owner": "derived-rust-serde"
+    },
+    {
+      "id": "serde.binding.service.workerId.null",
+      "structName": "ServiceBinding",
+      "field": "workerId",
+      "input": {
+        "type": "service",
+        "name": "valid",
+        "workerId": null,
+        "entrypoint": "optional-valid",
+        "props": {
+          "probe": true
+        }
+      },
+      "expect": "reject",
+      "basis": "approved serde Option metadata",
+      "owner": "derived-rust-serde"
+    },
+    {
+      "id": "serde.binding.service.workerId.wrong-type",
+      "structName": "ServiceBinding",
+      "field": "workerId",
+      "input": {
+        "type": "service",
+        "name": "valid",
+        "workerId": 1,
+        "entrypoint": "optional-valid",
+        "props": {
+          "probe": true
+        }
+      },
+      "expect": "reject",
+      "basis": "approved serde field type",
+      "owner": "derived-rust-serde"
+    },
+    {
+      "id": "serde.binding.service.entrypoint.omit",
+      "structName": "ServiceBinding",
+      "field": "entrypoint",
+      "input": {
+        "type": "service",
+        "name": "valid",
+        "workerId": "valid",
+        "props": {
+          "probe": true
+        }
+      },
+      "expect": "accept",
+      "basis": "approved serde optional/default metadata",
+      "owner": "derived-rust-serde"
+    },
+    {
+      "id": "serde.binding.service.entrypoint.null",
+      "structName": "ServiceBinding",
+      "field": "entrypoint",
+      "input": {
+        "type": "service",
+        "name": "valid",
+        "workerId": "valid",
+        "entrypoint": null,
+        "props": {
+          "probe": true
+        }
+      },
+      "expect": "accept",
+      "basis": "approved serde Option metadata",
+      "owner": "derived-rust-serde"
+    },
+    {
+      "id": "serde.binding.service.entrypoint.wrong-type",
+      "structName": "ServiceBinding",
+      "field": "entrypoint",
+      "input": {
+        "type": "service",
+        "name": "valid",
+        "workerId": "valid",
+        "entrypoint": 1,
+        "props": {
+          "probe": true
+        }
+      },
+      "expect": "reject",
+      "basis": "approved serde field type",
+      "owner": "derived-rust-serde"
+    },
+    {
+      "id": "serde.binding.service.props.omit",
+      "structName": "ServiceBinding",
+      "field": "props",
+      "input": {
+        "type": "service",
+        "name": "valid",
+        "workerId": "valid",
+        "entrypoint": "optional-valid"
+      },
+      "expect": "accept",
+      "basis": "approved serde optional/default metadata",
+      "owner": "derived-rust-serde"
+    },
+    {
+      "id": "serde.binding.service.props.null",
+      "structName": "ServiceBinding",
+      "field": "props",
+      "input": {
+        "type": "service",
+        "name": "valid",
+        "workerId": "valid",
+        "entrypoint": "optional-valid",
+        "props": null
+      },
+      "expect": "accept",
+      "basis": "approved serde Option metadata",
+      "owner": "derived-rust-serde"
+    },
+    {
+      "id": "serde.binding.unsafeEval.valid-fixture",
+      "structName": "UnsafeEvalBinding",
+      "input": {
+        "type": "unsafeEval",
+        "name": "valid"
+      },
+      "expect": "accept",
+      "basis": "contract/derived/rust-serde-approved.v1.json",
+      "owner": "derived-rust-serde"
+    },
+    {
+      "id": "serde.binding.unsafeEval.unknown-field",
+      "structName": "UnsafeEvalBinding",
+      "input": {
+        "type": "unsafeEval",
+        "name": "valid",
+        "contractUnknownField": true
+      },
+      "expect": "reject",
+      "basis": "deny_unknown_fields in approved serde snapshot",
+      "owner": "derived-rust-serde"
+    },
+    {
+      "id": "serde.binding.unsafeEval.name.omit",
+      "structName": "UnsafeEvalBinding",
+      "field": "name",
+      "input": {
+        "type": "unsafeEval"
+      },
+      "expect": "reject",
+      "basis": "approved serde optional/default metadata",
+      "owner": "derived-rust-serde"
+    },
+    {
+      "id": "serde.binding.unsafeEval.name.null",
+      "structName": "UnsafeEvalBinding",
+      "field": "name",
+      "input": {
+        "type": "unsafeEval",
+        "name": null
+      },
+      "expect": "reject",
+      "basis": "approved serde Option metadata",
+      "owner": "derived-rust-serde"
+    },
+    {
+      "id": "serde.binding.unsafeEval.name.wrong-type",
+      "structName": "UnsafeEvalBinding",
+      "field": "name",
+      "input": {
+        "type": "unsafeEval",
+        "name": 1
+      },
+      "expect": "reject",
+      "basis": "approved serde field type",
+      "owner": "derived-rust-serde"
+    },
+    {
+      "id": "serde.binding.var.valid-fixture",
+      "structName": "VarBinding",
+      "input": {
+        "type": "var",
+        "name": "valid",
+        "varRef": "valid"
+      },
+      "expect": "accept",
+      "basis": "contract/derived/rust-serde-approved.v1.json",
+      "owner": "derived-rust-serde"
+    },
+    {
+      "id": "serde.binding.var.unknown-field",
+      "structName": "VarBinding",
+      "input": {
+        "type": "var",
+        "name": "valid",
+        "varRef": "valid",
+        "contractUnknownField": true
+      },
+      "expect": "reject",
+      "basis": "deny_unknown_fields in approved serde snapshot",
+      "owner": "derived-rust-serde"
+    },
+    {
+      "id": "serde.binding.var.name.omit",
+      "structName": "VarBinding",
+      "field": "name",
+      "input": {
+        "type": "var",
+        "varRef": "valid"
+      },
+      "expect": "reject",
+      "basis": "approved serde optional/default metadata",
+      "owner": "derived-rust-serde"
+    },
+    {
+      "id": "serde.binding.var.name.null",
+      "structName": "VarBinding",
+      "field": "name",
+      "input": {
+        "type": "var",
+        "name": null,
+        "varRef": "valid"
+      },
+      "expect": "reject",
+      "basis": "approved serde Option metadata",
+      "owner": "derived-rust-serde"
+    },
+    {
+      "id": "serde.binding.var.name.wrong-type",
+      "structName": "VarBinding",
+      "field": "name",
+      "input": {
+        "type": "var",
+        "name": 1,
+        "varRef": "valid"
+      },
+      "expect": "reject",
+      "basis": "approved serde field type",
+      "owner": "derived-rust-serde"
+    },
+    {
+      "id": "serde.binding.var.varRef.omit",
+      "structName": "VarBinding",
+      "field": "varRef",
+      "input": {
+        "type": "var",
+        "name": "valid"
+      },
+      "expect": "reject",
+      "basis": "approved serde optional/default metadata",
+      "owner": "derived-rust-serde"
+    },
+    {
+      "id": "serde.binding.var.varRef.null",
+      "structName": "VarBinding",
+      "field": "varRef",
+      "input": {
+        "type": "var",
+        "name": "valid",
+        "varRef": null
+      },
+      "expect": "reject",
+      "basis": "approved serde Option metadata",
+      "owner": "derived-rust-serde"
+    },
+    {
+      "id": "serde.binding.var.varRef.wrong-type",
+      "structName": "VarBinding",
+      "field": "varRef",
+      "input": {
+        "type": "var",
+        "name": "valid",
+        "varRef": 1
+      },
+      "expect": "reject",
+      "basis": "approved serde field type",
+      "owner": "derived-rust-serde"
+    },
+    {
+      "id": "serde.binding.vectorize.valid-fixture",
+      "structName": "VectorizeBinding",
+      "input": {
+        "type": "vectorize",
+        "name": "valid",
+        "indexId": "valid",
+        "indexName": "valid",
+        "dimensions": 1,
+        "metric": "valid",
+        "permissions": {
+          "read": true,
+          "write": true
+        }
+      },
+      "expect": "accept",
+      "basis": "contract/derived/rust-serde-approved.v1.json",
+      "owner": "derived-rust-serde"
+    },
+    {
+      "id": "serde.binding.vectorize.unknown-field",
+      "structName": "VectorizeBinding",
+      "input": {
+        "type": "vectorize",
+        "name": "valid",
+        "indexId": "valid",
+        "indexName": "valid",
+        "dimensions": 1,
+        "metric": "valid",
+        "permissions": {
+          "read": true,
+          "write": true
+        },
+        "contractUnknownField": true
+      },
+      "expect": "reject",
+      "basis": "deny_unknown_fields in approved serde snapshot",
+      "owner": "derived-rust-serde"
+    },
+    {
+      "id": "serde.binding.vectorize.name.omit",
+      "structName": "VectorizeBinding",
+      "field": "name",
+      "input": {
+        "type": "vectorize",
+        "indexId": "valid",
+        "indexName": "valid",
+        "dimensions": 1,
+        "metric": "valid",
+        "permissions": {
+          "read": true,
+          "write": true
+        }
+      },
+      "expect": "reject",
+      "basis": "approved serde optional/default metadata",
+      "owner": "derived-rust-serde"
+    },
+    {
+      "id": "serde.binding.vectorize.name.null",
+      "structName": "VectorizeBinding",
+      "field": "name",
+      "input": {
+        "type": "vectorize",
+        "name": null,
+        "indexId": "valid",
+        "indexName": "valid",
+        "dimensions": 1,
+        "metric": "valid",
+        "permissions": {
+          "read": true,
+          "write": true
+        }
+      },
+      "expect": "reject",
+      "basis": "approved serde Option metadata",
+      "owner": "derived-rust-serde"
+    },
+    {
+      "id": "serde.binding.vectorize.name.wrong-type",
+      "structName": "VectorizeBinding",
+      "field": "name",
+      "input": {
+        "type": "vectorize",
+        "name": 1,
+        "indexId": "valid",
+        "indexName": "valid",
+        "dimensions": 1,
+        "metric": "valid",
+        "permissions": {
+          "read": true,
+          "write": true
+        }
+      },
+      "expect": "reject",
+      "basis": "approved serde field type",
+      "owner": "derived-rust-serde"
+    },
+    {
+      "id": "serde.binding.vectorize.indexId.omit",
+      "structName": "VectorizeBinding",
+      "field": "indexId",
+      "input": {
+        "type": "vectorize",
+        "name": "valid",
+        "indexName": "valid",
+        "dimensions": 1,
+        "metric": "valid",
+        "permissions": {
+          "read": true,
+          "write": true
+        }
+      },
+      "expect": "reject",
+      "basis": "approved serde optional/default metadata",
+      "owner": "derived-rust-serde"
+    },
+    {
+      "id": "serde.binding.vectorize.indexId.null",
+      "structName": "VectorizeBinding",
+      "field": "indexId",
+      "input": {
+        "type": "vectorize",
+        "name": "valid",
+        "indexId": null,
+        "indexName": "valid",
+        "dimensions": 1,
+        "metric": "valid",
+        "permissions": {
+          "read": true,
+          "write": true
+        }
+      },
+      "expect": "reject",
+      "basis": "approved serde Option metadata",
+      "owner": "derived-rust-serde"
+    },
+    {
+      "id": "serde.binding.vectorize.indexId.wrong-type",
+      "structName": "VectorizeBinding",
+      "field": "indexId",
+      "input": {
+        "type": "vectorize",
+        "name": "valid",
+        "indexId": 1,
+        "indexName": "valid",
+        "dimensions": 1,
+        "metric": "valid",
+        "permissions": {
+          "read": true,
+          "write": true
+        }
+      },
+      "expect": "reject",
+      "basis": "approved serde field type",
+      "owner": "derived-rust-serde"
+    },
+    {
+      "id": "serde.binding.vectorize.indexName.omit",
+      "structName": "VectorizeBinding",
+      "field": "indexName",
+      "input": {
+        "type": "vectorize",
+        "name": "valid",
+        "indexId": "valid",
+        "dimensions": 1,
+        "metric": "valid",
+        "permissions": {
+          "read": true,
+          "write": true
+        }
+      },
+      "expect": "reject",
+      "basis": "approved serde optional/default metadata",
+      "owner": "derived-rust-serde"
+    },
+    {
+      "id": "serde.binding.vectorize.indexName.null",
+      "structName": "VectorizeBinding",
+      "field": "indexName",
+      "input": {
+        "type": "vectorize",
+        "name": "valid",
+        "indexId": "valid",
+        "indexName": null,
+        "dimensions": 1,
+        "metric": "valid",
+        "permissions": {
+          "read": true,
+          "write": true
+        }
+      },
+      "expect": "reject",
+      "basis": "approved serde Option metadata",
+      "owner": "derived-rust-serde"
+    },
+    {
+      "id": "serde.binding.vectorize.indexName.wrong-type",
+      "structName": "VectorizeBinding",
+      "field": "indexName",
+      "input": {
+        "type": "vectorize",
+        "name": "valid",
+        "indexId": "valid",
+        "indexName": 1,
+        "dimensions": 1,
+        "metric": "valid",
+        "permissions": {
+          "read": true,
+          "write": true
+        }
+      },
+      "expect": "reject",
+      "basis": "approved serde field type",
+      "owner": "derived-rust-serde"
+    },
+    {
+      "id": "serde.binding.vectorize.dimensions.omit",
+      "structName": "VectorizeBinding",
+      "field": "dimensions",
+      "input": {
+        "type": "vectorize",
+        "name": "valid",
+        "indexId": "valid",
+        "indexName": "valid",
+        "metric": "valid",
+        "permissions": {
+          "read": true,
+          "write": true
+        }
+      },
+      "expect": "reject",
+      "basis": "approved serde optional/default metadata",
+      "owner": "derived-rust-serde"
+    },
+    {
+      "id": "serde.binding.vectorize.dimensions.null",
+      "structName": "VectorizeBinding",
+      "field": "dimensions",
+      "input": {
+        "type": "vectorize",
+        "name": "valid",
+        "indexId": "valid",
+        "indexName": "valid",
+        "dimensions": null,
+        "metric": "valid",
+        "permissions": {
+          "read": true,
+          "write": true
+        }
+      },
+      "expect": "reject",
+      "basis": "approved serde Option metadata",
+      "owner": "derived-rust-serde"
+    },
+    {
+      "id": "serde.binding.vectorize.dimensions.wrong-type",
+      "structName": "VectorizeBinding",
+      "field": "dimensions",
+      "input": {
+        "type": "vectorize",
+        "name": "valid",
+        "indexId": "valid",
+        "indexName": "valid",
+        "dimensions": "wrong",
+        "metric": "valid",
+        "permissions": {
+          "read": true,
+          "write": true
+        }
+      },
+      "expect": "reject",
+      "basis": "approved serde field type",
+      "owner": "derived-rust-serde"
+    },
+    {
+      "id": "serde.binding.vectorize.metric.omit",
+      "structName": "VectorizeBinding",
+      "field": "metric",
+      "input": {
+        "type": "vectorize",
+        "name": "valid",
+        "indexId": "valid",
+        "indexName": "valid",
+        "dimensions": 1,
+        "permissions": {
+          "read": true,
+          "write": true
+        }
+      },
+      "expect": "reject",
+      "basis": "approved serde optional/default metadata",
+      "owner": "derived-rust-serde"
+    },
+    {
+      "id": "serde.binding.vectorize.metric.null",
+      "structName": "VectorizeBinding",
+      "field": "metric",
+      "input": {
+        "type": "vectorize",
+        "name": "valid",
+        "indexId": "valid",
+        "indexName": "valid",
+        "dimensions": 1,
+        "metric": null,
+        "permissions": {
+          "read": true,
+          "write": true
+        }
+      },
+      "expect": "reject",
+      "basis": "approved serde Option metadata",
+      "owner": "derived-rust-serde"
+    },
+    {
+      "id": "serde.binding.vectorize.metric.wrong-type",
+      "structName": "VectorizeBinding",
+      "field": "metric",
+      "input": {
+        "type": "vectorize",
+        "name": "valid",
+        "indexId": "valid",
+        "indexName": "valid",
+        "dimensions": 1,
+        "metric": 1,
+        "permissions": {
+          "read": true,
+          "write": true
+        }
+      },
+      "expect": "reject",
+      "basis": "approved serde field type",
+      "owner": "derived-rust-serde"
+    },
+    {
+      "id": "serde.binding.vectorize.permissions.omit",
+      "structName": "VectorizeBinding",
+      "field": "permissions",
+      "input": {
+        "type": "vectorize",
+        "name": "valid",
+        "indexId": "valid",
+        "indexName": "valid",
+        "dimensions": 1,
+        "metric": "valid"
+      },
+      "expect": "reject",
+      "basis": "approved serde optional/default metadata",
+      "owner": "derived-rust-serde"
+    },
+    {
+      "id": "serde.binding.vectorize.permissions.null",
+      "structName": "VectorizeBinding",
+      "field": "permissions",
+      "input": {
+        "type": "vectorize",
+        "name": "valid",
+        "indexId": "valid",
+        "indexName": "valid",
+        "dimensions": 1,
+        "metric": "valid",
+        "permissions": null
+      },
+      "expect": "reject",
+      "basis": "approved serde Option metadata",
+      "owner": "derived-rust-serde"
+    },
+    {
+      "id": "serde.binding.vectorize.permissions.wrong-type",
+      "structName": "VectorizeBinding",
+      "field": "permissions",
+      "input": {
+        "type": "vectorize",
+        "name": "valid",
+        "indexId": "valid",
+        "indexName": "valid",
+        "dimensions": 1,
+        "metric": "valid",
+        "permissions": 1
+      },
+      "expect": "reject",
+      "basis": "approved serde field type",
+      "owner": "derived-rust-serde"
+    },
+    {
+      "id": "serde.binding.versionMetadata.valid-fixture",
+      "structName": "VersionMetadataBinding",
+      "input": {
+        "type": "versionMetadata",
+        "name": "valid"
+      },
+      "expect": "accept",
+      "basis": "contract/derived/rust-serde-approved.v1.json",
+      "owner": "derived-rust-serde"
+    },
+    {
+      "id": "serde.binding.versionMetadata.unknown-field",
+      "structName": "VersionMetadataBinding",
+      "input": {
+        "type": "versionMetadata",
+        "name": "valid",
+        "contractUnknownField": true
+      },
+      "expect": "reject",
+      "basis": "deny_unknown_fields in approved serde snapshot",
+      "owner": "derived-rust-serde"
+    },
+    {
+      "id": "serde.binding.versionMetadata.name.omit",
+      "structName": "VersionMetadataBinding",
+      "field": "name",
+      "input": {
+        "type": "versionMetadata"
+      },
+      "expect": "reject",
+      "basis": "approved serde optional/default metadata",
+      "owner": "derived-rust-serde"
+    },
+    {
+      "id": "serde.binding.versionMetadata.name.null",
+      "structName": "VersionMetadataBinding",
+      "field": "name",
+      "input": {
+        "type": "versionMetadata",
+        "name": null
+      },
+      "expect": "reject",
+      "basis": "approved serde Option metadata",
+      "owner": "derived-rust-serde"
+    },
+    {
+      "id": "serde.binding.versionMetadata.name.wrong-type",
+      "structName": "VersionMetadataBinding",
+      "field": "name",
+      "input": {
+        "type": "versionMetadata",
+        "name": 1
+      },
+      "expect": "reject",
+      "basis": "approved serde field type",
+      "owner": "derived-rust-serde"
+    },
+    {
+      "id": "serde.binding.workerLoader.valid-fixture",
+      "structName": "WorkerLoaderBinding",
+      "input": {
+        "type": "workerLoader",
+        "name": "valid"
+      },
+      "expect": "accept",
+      "basis": "contract/derived/rust-serde-approved.v1.json",
+      "owner": "derived-rust-serde"
+    },
+    {
+      "id": "serde.binding.workerLoader.unknown-field",
+      "structName": "WorkerLoaderBinding",
+      "input": {
+        "type": "workerLoader",
+        "name": "valid",
+        "contractUnknownField": true
+      },
+      "expect": "reject",
+      "basis": "deny_unknown_fields in approved serde snapshot",
+      "owner": "derived-rust-serde"
+    },
+    {
+      "id": "serde.binding.workerLoader.name.omit",
+      "structName": "WorkerLoaderBinding",
+      "field": "name",
+      "input": {
+        "type": "workerLoader"
+      },
+      "expect": "reject",
+      "basis": "approved serde optional/default metadata",
+      "owner": "derived-rust-serde"
+    },
+    {
+      "id": "serde.binding.workerLoader.name.null",
+      "structName": "WorkerLoaderBinding",
+      "field": "name",
+      "input": {
+        "type": "workerLoader",
+        "name": null
+      },
+      "expect": "reject",
+      "basis": "approved serde Option metadata",
+      "owner": "derived-rust-serde"
+    },
+    {
+      "id": "serde.binding.workerLoader.name.wrong-type",
+      "structName": "WorkerLoaderBinding",
+      "field": "name",
+      "input": {
+        "type": "workerLoader",
+        "name": 1
+      },
+      "expect": "reject",
+      "basis": "approved serde field type",
+      "owner": "derived-rust-serde"
+    }
+  ],
+  "missing": []
+}

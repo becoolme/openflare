@@ -88,7 +88,8 @@ fn params(do_dir: &Path) -> RuntimeParams {
         deny_outbound: manifest.deny_outbound.clone(),
         facades: manifest.facades.clone(),
         system_workers: manifest.system_workers.clone(),
-        disk_services: vrt_config::resolve_disk_paths(&facade_root(), &manifest.disk_services).unwrap(),
+        disk_services: vrt_config::resolve_disk_paths(&facade_root(), &manifest.disk_services)
+            .unwrap(),
         system_compat_date: "2026-09-08".into(),
         system_compat_flags: vec![
             "experimental".into(),
@@ -178,9 +179,7 @@ fn render_do_config(fx: &Fixture, work_dir: &Path) -> (String, PathBuf) {
                     .iter()
                     .find(|m| m["name"].as_str().unwrap() == module_name)
                     .unwrap_or_else(|| panic!("{service_name}/{module_name} not in manifest"));
-                let src = facade_root()
-                    .join("..")
-                    .join(m["dist"].as_str().unwrap());
+                let src = facade_root().join("..").join(m["dist"].as_str().unwrap());
                 let bytes =
                     std::fs::read(&src).unwrap_or_else(|e| panic!("read {}: {e}", src.display()));
                 assert_eq!(format!("{:x}", Sha256::digest(&bytes)), embed.digest);
@@ -301,6 +300,7 @@ async fn watch_rename_swap_emits_marker_and_opens_real_storage() {
         external_addrs: vec![],
         env: BTreeMap::new(),
         base_env: BTreeMap::new(),
+        images_endpoints: Default::default(),
         worker_endpoints: BTreeMap::from([(
             WORKER_ID.to_string(),
             WorkerEndpoint::Tcp(format!("127.0.0.1:{}", ports[WORKER_ID]).parse().unwrap()),
@@ -362,7 +362,12 @@ async fn watch_rename_swap_emits_marker_and_opens_real_storage() {
 
     // The marker lands iff --watch reloaded on the rename.
     assert!(
-        await_marker(&mut lines, "\"socket\":\"vrt-switch\"", Duration::from_secs(20)).await,
+        await_marker(
+            &mut lines,
+            "\"socket\":\"vrt-switch\"",
+            Duration::from_secs(20)
+        )
+        .await,
         "no vrt-switch listen after rename swap — --watch missed it"
     );
     assert!(pid_alive(pid), "same process must survive the reload");

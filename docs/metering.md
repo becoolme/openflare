@@ -25,6 +25,29 @@ same scoped cell token as the log shipper. See
 Counters are incremented on the platform-trusted path (host ingress proxy and
 provider dispatch); worker code cannot write them.
 
+## Provider subrequest counters
+
+Provider binding calls are counted by the provider process, separately from
+host ingress requests. Enable its trusted metrics origin explicitly:
+
+```toml
+[[meter_sources]]
+id = "provider-0"
+base = "http://127.0.0.1:9493"
+```
+
+Extra sources do not enter host routing, readiness or log delivery. The source
+ID and normalized origin must be unique across host pods and extra sources.
+Only loopback HTTP origins without credentials, paths, query or fragment are
+accepted. Do not configure the same process under two aliases: that would
+count its counters twice. Each source keeps its own counter baseline.
+
+This optional field requires a controller that supports `meter_sources`;
+older strict config parsers reject it. Upgrade the binary before enabling the
+section. Without the provider source, host requests still meter but provider
+subrequests do not reach the usage ledger. The definition and real constructor
+negative cases are in `contract/definitions/runtime-meter-sources.v1.json`.
+
 ## Delta semantics
 
 - The runtime sends **deltas**, never cumulative values.

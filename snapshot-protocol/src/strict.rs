@@ -425,4 +425,46 @@ mod tests {
         assert!(StrictValue::parse(b"[-9007199254740992]").is_err());
         assert!(StrictValue::parse(b"[9007199254740992]").is_err());
     }
+
+    /// Mechanism D byte corpus. The fixture is shared verbatim with the
+    /// TypeScript control-plane corpus test; expectations are independently
+    /// declared in the fixture rather than learned from this implementation.
+    #[test]
+    fn strict_byte_corpus_matches_declared_expectations() {
+        fn hex_bytes(hex: &str) -> Vec<u8> {
+            assert_eq!(hex.len() % 2, 0);
+            (0..hex.len())
+                .step_by(2)
+                .map(|index| u8::from_str_radix(&hex[index..index + 2], 16).unwrap())
+                .collect()
+        }
+
+        let corpus: serde_json::Value =
+            serde_json::from_str(include_str!("../fixtures/strict-byte-corpus.json")).unwrap();
+        let cases = corpus["cases"].as_array().unwrap();
+        assert!(cases.len() >= 20, "byte corpus unexpectedly small");
+        for case in cases {
+            let id = case["id"].as_str().unwrap();
+            let bytes = match case["encoding"].as_str().unwrap() {
+                "utf8" => case["bytes"].as_str().unwrap().as_bytes().to_vec(),
+                "hex" => hex_bytes(case["bytes"].as_str().unwrap()),
+                other => panic!("case {id}: unknown encoding {other}"),
+            };
+            let parsed = StrictValue::parse(&bytes);
+            match case["strictSnapshot"]["parse"].as_str().unwrap() {
+                "accept" => {
+                    let value = parsed.unwrap_or_else(|error| panic!("case {id}: {error}"));
+                    if let Some(expected) = case["strictSnapshot"].get("canonical") {
+                        assert_eq!(
+                            value.canonical(),
+                            expected.as_str().unwrap(),
+                            "case {id} canonical bytes"
+                        );
+                    }
+                }
+                "reject" => assert!(parsed.is_err(), "case {id}: strict parser accepted"),
+                other => panic!("case {id}: unknown strict expectation {other}"),
+            }
+        }
+    }
 }

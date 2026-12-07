@@ -1,0 +1,53 @@
+{
+  "schemaVersion": 1,
+  "id": "openflare-binding-inventory",
+  "version": 1,
+  "sourceOfTruth": [
+    "docs/bindings/README.md",
+    "docs/wrangler-config.md",
+    "conformance/cases",
+    "conformance/UNVERIFIED.md"
+  ],
+  "bindings": [
+    { "id": "kv", "status": "drop-in", "smoke": { "state": "covered", "cases": ["kv-basic", "kv-list"] }, "obligation": "write/read/delete one key with namespace isolation" },
+    { "id": "r2", "status": "partial", "smoke": { "state": "covered", "cases": ["r2-basic", "r2-multipart"] }, "obligation": "upload/read/delete bytes and multipart round trip" },
+    { "id": "d1", "status": "partial", "smoke": { "state": "covered", "cases": ["d1-basic", "d1-sessions", "d1-dump-raw"] }, "obligation": "insert and query by primary key" },
+    { "id": "durable-objects", "status": "partial", "smoke": { "state": "covered", "cases": ["do-storage", "do-alarm"] }, "obligation": "two requests to one object observe durable state" },
+    { "id": "queues", "status": "partial", "smoke": { "state": "covered", "cases": ["queues-basic", "queues-batch", "queues-retry-dlq", "queues-binding-delay"] }, "obligation": "send a unique message and consume/ack it; delay precedence is separately required" },
+    { "id": "cron", "status": "drop-in", "smoke": { "state": "covered", "cases": ["cron-basic"] }, "obligation": "scheduled event reaches the worker" },
+    { "id": "cache", "status": "partial", "smoke": { "state": "covered", "cases": ["cache-basic"] }, "obligation": "cache write/read behavior" },
+    { "id": "assets", "status": "partial", "smoke": { "state": "covered", "cases": ["assets-basic", "assets-routes-json"] }, "obligation": "ASSETS.fetch returns deterministic bytes" },
+    { "id": "ratelimit", "status": "partial", "smoke": { "state": "covered", "cases": ["ratelimit-basic"] }, "obligation": "limiter returns the documented result for an isolated key" },
+    { "id": "vars", "status": "partial", "smoke": { "state": "covered", "cases": ["vars-basic"] }, "obligation": "injected value matches; secret rotation/redaction is separate" },
+    { "id": "browser", "status": "partial", "smoke": { "state": "covered", "cases": ["browser-basic"] }, "obligation": "launch/connect and screenshot or PDF shape" },
+    { "id": "service-bindings", "status": "partial", "smoke": { "state": "blocked", "owner": "runtime-runner", "reason": "standalone conformance harness deploys one project at a time and cannot provision the target worker", "unverifiedRef": 9 }, "obligation": "call a marked target worker through default and named entrypoints" },
+    { "id": "hyperdrive", "status": "partial", "smoke": { "state": "blocked", "owner": "runtime-runner", "reason": "requires isolated PostgreSQL provisioning and credential rotation lifecycle", "unverifiedRef": 10 }, "obligation": "execute a read-only query through the binding" },
+    { "id": "secrets", "status": "partial", "smoke": { "state": "blocked", "owner": "runtime-runner", "reason": "harness lacks isolated secret provisioning/rotation and redaction probes", "unverifiedRef": 12 }, "obligation": "injected secret matches without leaking the fixture value" },
+    { "id": "websockets", "status": "partial", "smoke": { "state": "blocked", "owner": "runtime-runner", "reason": "HTTP-only runner cannot drive a WebSocket client or hibernation lifecycle", "unverifiedRef": 13 }, "obligation": "upgrade, bidirectional message, close code" },
+    { "id": "workflows", "status": "partial", "smoke": { "state": "blocked", "owner": "runtime-runner", "reason": "workflow orchestration is not connected to the standalone runner persistent store", "unverifiedRef": 14 }, "obligation": "create a run, persist a step, reach terminal state" },
+    { "id": "pg", "status": "partial", "smoke": { "state": "unverified", "owner": "facade-pg", "reason": "facade unit coverage exists but no deployable worker smoke case" }, "obligation": "typed read-only query against isolated Postgres" },
+    { "id": "vectorize", "status": "partial", "smoke": { "state": "unverified", "owner": "facade-vectorize", "reason": "no conformance worker case yet" }, "obligation": "query a preloaded vector index and observe the known id" },
+    { "id": "analytics-engine", "status": "partial", "smoke": { "state": "unverified", "owner": "analytics", "reason": "write path exists but no query/readback fixture in conformance" }, "obligation": "write a tagged data point and, where supported, query it back" },
+    { "id": "worker-loader", "status": "partial", "smoke": { "state": "unverified", "owner": "worker-loader", "reason": "no conformance worker case yet" }, "obligation": "load a fixed module and receive the contract value" },
+    { "id": "unsafe-eval", "status": "partial", "smoke": { "state": "unverified", "owner": "unsafe-bindings", "reason": "no conformance worker case yet" }, "obligation": "evaluate a fixed pure expression" },
+    { "id": "flagship", "status": "partial", "smoke": { "state": "unverified", "owner": "flagship", "reason": "no conformance worker case yet" }, "obligation": "evaluate a known flag fixture" },
+    { "id": "images", "status": "partial", "smoke": { "state": "unverified", "owner": "facade-images", "reason": "no conformance worker case yet" }, "obligation": "transform a fixed image and check output format/dimensions" },
+    { "id": "send-email", "status": "partial", "smoke": { "state": "unverified", "owner": "facade-email", "reason": "requires isolated outbound recipient adapter fixture" }, "obligation": "deliver a tagged message to an isolated recipient" },
+    { "id": "k2", "status": "partial", "smoke": { "state": "unverified", "owner": "facade-k2", "reason": "produce-only surface has facade tests but no worker smoke case" }, "obligation": "send a batch and inspect the commit success result" },
+    { "id": "secrets-store", "status": "partial", "smoke": { "state": "unverified", "owner": "secrets-store", "reason": "no isolated store provisioning fixture in the runner" }, "obligation": "get() resolves a fixture secret without exposing it in logs" },
+    { "id": "tail-workers", "status": "partial", "smoke": { "state": "unverified", "owner": "tail-workers", "reason": "harness cannot deploy/observe a second tail worker" }, "obligation": "tail worker observes a tagged event" },
+    { "id": "version-metadata", "status": "drop-in", "smoke": { "state": "unverified", "owner": "deploy", "reason": "no conformance worker case yet" }, "obligation": "binding returns id/tag/timestamp shape for the active version" }
+  ],
+  "unsupported": [
+    { "id": "ai", "keys": ["ai"], "reason": "unsupported field fails deploy in this runtime revision" },
+    { "id": "ai-search", "keys": ["ai_search", "ai_search_namespaces"], "reason": "unsupported field fails deploy in this runtime revision" },
+    { "id": "mtls-certificates", "keys": ["mtls_certificates"], "reason": "unsupported field fails deploy" },
+    { "id": "pipelines", "keys": ["pipelines"], "reason": "unsupported field fails deploy" },
+    { "id": "dispatch-namespaces", "keys": ["dispatch_namespaces"], "reason": "user deploys fail closed" },
+    { "id": "containers", "keys": ["containers"], "reason": "user deploys fail closed" },
+    { "id": "wasm-modules", "keys": ["wasm_modules"], "reason": "unsupported field fails deploy" },
+    { "id": "text-blobs", "keys": ["text_blobs"], "reason": "unsupported field fails deploy" },
+    { "id": "data-blobs", "keys": ["data_blobs"], "reason": "unsupported field fails deploy" },
+    { "id": "placement-mode", "keys": ["placement.mode"], "reason": "unsupported field fails deploy" }
+  ]
+}

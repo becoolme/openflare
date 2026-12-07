@@ -18,7 +18,7 @@ enum GlobTok {
 /// `{a,b}` are LITERAL characters; `\` escapes the next char into a
 /// literal. Whole-string anchored match, memoized so `**` chains
 /// cannot backtrack exponentially.
-pub(crate) fn glob_match(pattern: &str, path: &str) -> bool {
+pub fn glob_match(pattern: &str, path: &str) -> bool {
     let p: Vec<char> = pattern.chars().collect();
     let mut toks: Vec<GlobTok> = Vec::with_capacity(p.len());
     let mut i = 0usize;

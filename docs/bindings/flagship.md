@@ -91,7 +91,7 @@ sync does not have that bootstrap limitation.
 ```js
 export default {
   async fetch(req, env) {
-    const on = await env.FLAGS.getBoolean("new-checkout", false, {
+    const on = await env.FLAGS.getBooleanValue("new-checkout", false, {
       userId: "u-1",
       plan: "pro",
     });
@@ -104,8 +104,8 @@ export default {
 };
 ```
 
-`get(flagKey, context?, default?)`, `getBoolean/getString/getNumber/
-getJson` and their `...Details` counterparts follow the Cloudflare
+`get(flagKey, default?, context?)`, `getBooleanValue/getStringValue/getNumberValue/
+getObjectValue` and their `...Details` counterparts follow the Cloudflare
 contract:
 
 - A **missing flag** resolves to the caller-supplied default
@@ -179,7 +179,7 @@ the documented binding surface):
   answer the default, never throw.
 - Valid `Date` context values normalize to ISO 8601 strings before
   evaluation.
-- `get(key, ctx)` with no default throws/`FLAG_NOT_FOUND` on a missing
+- `get(key)` with no default throws/`FLAG_NOT_FOUND` on a missing
   flag; with a default it resolves the default (`reason: "DEFAULT"`).
 - `remote` is a local-dev-only knob on Cloudflare; VRT accepts and
   ignores it (same as AE/KV `remote`).

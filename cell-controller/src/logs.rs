@@ -264,9 +264,7 @@ pub struct TickReport {
 
 fn backoff_ticks(failures: u32, tick_every: Duration) -> u64 {
     let shift = failures.saturating_sub(1).min(6);
-    let d = BACKOFF_BASE
-        .saturating_mul(1u32 << shift)
-        .min(BACKOFF_MAX);
+    let d = BACKOFF_BASE.saturating_mul(1u32 << shift).min(BACKOFF_MAX);
     let t = tick_every.as_millis().max(1);
     ((d.as_millis() + t - 1) / t).max(1) as u64
 }
@@ -448,10 +446,10 @@ mod tests {
             if *self.fail.lock().unwrap() {
                 return Err("cp down".into());
             }
-            self.pushed
-                .lock()
-                .unwrap()
-                .push((b.boot_id.to_string(), b.records.iter().map(|r| r.seq).collect()));
+            self.pushed.lock().unwrap().push((
+                b.boot_id.to_string(),
+                b.records.iter().map(|r| r.seq).collect(),
+            ));
             Ok(())
         }
     }
@@ -517,9 +515,18 @@ mod tests {
         let logged: Vec<u32> = (1..=100).filter(|n| should_log_failure(*n)).collect();
         assert_eq!(logged, vec![1, 2, 4, 8, 16, 32, 64]);
         assert!(!should_log_failure(0));
-        assert_eq!(drain_error_class("drain json: invalid type: string \"SECRET\""), "decode");
-        assert_eq!(drain_error_class("drain status 500 Internal Server Error"), "status");
-        assert_eq!(drain_error_class("drain: error sending request"), "transport");
+        assert_eq!(
+            drain_error_class("drain json: invalid type: string \"SECRET\""),
+            "decode"
+        );
+        assert_eq!(
+            drain_error_class("drain status 500 Internal Server Error"),
+            "status"
+        );
+        assert_eq!(
+            drain_error_class("drain: error sending request"),
+            "transport"
+        );
         assert_eq!(drain_error_class("drain body too large"), "too_large");
         assert_eq!(drain_error_class("weird SECRET"), "other");
     }

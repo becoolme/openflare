@@ -98,7 +98,8 @@ pub struct Promotion {
 #[async_trait]
 pub trait AutoFailoverDeps: Send + Sync {
     async fn healthy(&self, writer_probe: &str) -> bool;
-    async fn promote(&self, promote_endpoint: &str, database_id: &str) -> Result<Promotion, String>;
+    async fn promote(&self, promote_endpoint: &str, database_id: &str)
+        -> Result<Promotion, String>;
     async fn report(
         &self,
         database_id: &str,
@@ -249,7 +250,11 @@ impl AutoFailoverDeps for HttpAutoDeps {
             .unwrap_or(false)
     }
 
-    async fn promote(&self, promote_endpoint: &str, database_id: &str) -> Result<Promotion, String> {
+    async fn promote(
+        &self,
+        promote_endpoint: &str,
+        database_id: &str,
+    ) -> Result<Promotion, String> {
         let path = format!("/internal/dbs/{database_id}/promote");
         let body = b"{}".to_vec();
         let auth = self.signer.sign("POST", &path, &body, 0, 0);
