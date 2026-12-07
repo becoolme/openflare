@@ -93,10 +93,10 @@ async function waitFor(fn, label, timeoutMs = 180_000) {
   throw new Error(`${label} timed out${last ? `: ${last.message ?? last}` : ''}`)
 }
 
-const manifestFile = ['wrangler.jsonc', 'wrangler.json', 'vrt.toml'].find((name) => fs.existsSync(path.join(CASE_DIR, name)))
-if (!manifestFile) throw new Error('deploy-plane hook supports wrangler.json/jsonc and simple vrt.toml cases only')
+const manifestFile = ['wrangler.jsonc', 'wrangler.json', 'of.toml', 'vrt.toml'].find((name) => fs.existsSync(path.join(CASE_DIR, name)))
+if (!manifestFile) throw new Error('deploy-plane hook supports wrangler.json/jsonc and simple of.toml/vrt.toml cases only')
 let manifest
-if (manifestFile === 'vrt.toml') {
+if (manifestFile.endsWith('.toml')) {
   const text = fs.readFileSync(path.join(CASE_DIR, manifestFile), 'utf8')
   const scalar = (key) => text.match(new RegExp(`^${key}\\s*=\\s*["']([^"']+)["']`, 'm'))?.[1]
   manifest = {
@@ -116,7 +116,7 @@ const supported = new Set([
 const unsupported = Object.keys(manifest).filter((key) => !supported.has(key))
 if (unsupported.length) throw new Error(`unsupported manifest keys for plane conformance deploy: ${unsupported.join(', ')}`)
 if (manifest.__vrtKeys?.some((key) => !['name', 'mainModule', 'compatibilityDate', 'hostnames'].includes(key))) {
-  throw new Error(`unsupported vrt.toml keys for plane conformance deploy: ${manifest.__vrtKeys.join(', ')}`)
+  throw new Error(`unsupported ${manifestFile} keys for plane conformance deploy: ${manifest.__vrtKeys.join(', ')}`)
 }
 
 const root = `/api/v1/cells/${CELL}`
