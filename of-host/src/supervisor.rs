@@ -2549,52 +2549,6 @@ impl Actor {
                             }
                             Err(e) => {
                                 crate::metrics::registry().inc(
-                                    "of_host_do_cleanup_skipped_total",
-                                    &[("tenant", &self.tenant_id)],
-                                    1.0,
-                                );
-                                continue;
-                            }
-                            Err(e) => {
-                                // Fail closed: an unreadable record must
-                                // never let us delete possibly-live data.
-                                tracing::warn!(
-                                    tenant = %self.tenant_id,
-                                    class = %key,
-                                    %e,
-                                    "placement record unreadable; skipping cleanup"
-                                );
-                                crate::metrics::registry().inc(
-                                    "of_host_do_cleanup_skipped_total",
-                                    &[("tenant", &self.tenant_id)],
-                                    1.0,
-                                );
-                                continue;
-                            }
-                            _ => {}
-                        }
-                        match crate::do_snapshot::cleanup_class_objects(&snap.store, key, 10_000) {
-                            Ok(o) => {
-                                crate::metrics::registry().inc(
-                                    "of_host_do_snap_objects_deleted_total",
-                                    &[("tenant", &self.tenant_id)],
-                                    o.deleted as f64,
-                                );
-                                if !o.complete {
-                                    crate::metrics::registry().inc(
-                                        "of_host_do_cleanup_failures_total",
-                                        &[("tenant", &self.tenant_id)],
-                                        1.0,
-                                    );
-                                    tracing::warn!(
-                                        tenant = %self.tenant_id,
-                                        class = %key,
-                                        "do object cleanup partial — no purge ledger configured; retried on next undeploy"
-                                    );
-                                }
-                            }
-                            Err(e) => {
-                                crate::metrics::registry().inc(
                                     "of_host_do_cleanup_failures_total",
                                     &[("tenant", &self.tenant_id)],
                                     1.0,
