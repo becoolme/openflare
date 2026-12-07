@@ -67,6 +67,7 @@ let d1Creates = 0
 let queueCreates = 0
 const hyperdriveCredentialPuts = []
 const pgCredentialPuts = []
+const containers = new Map()
 const secretsStoreRows = new Map()
 const secretsStorePuts = []
 const doClasses = new Map()
@@ -827,6 +828,76 @@ const server = http.createServer((req, res) => {
         })
         vectorizeIndexes.delete(indexId)
         return json(res, 202, { opId, channel: 'cell', status: 'PURGE_PENDING' })
+      }
+    }
+    if (parts[3] === 'local' && parts[4] === 'teams' && parts[6] === 'container-templates' && req.method === 'GET') {
+      return json(res, 200, {
+        templates: [
+          { id: 'postgres', name: 'PostgreSQL', available: true, versions: [{ major: '18', image: 'postgres:18', default: true }] },
+          { id: 'redis', name: 'Redis', available: true, versions: [{ major: '8', image: 'redis:8', default: true }] },
+        ],
+        publicTcp: true,
+      })
+    }
+    if (parts[3] === 'local' && parts[4] === 'teams' && parts[6] === 'containers') {
+      const team = decodeURIComponent(parts[5] ?? '')
+      const name = parts[7] ? decodeURIComponent(parts[7]) : null
+      const sub = parts[8] ?? ''
+      if (!name && req.method === 'GET') {
+        return json(res, 200, { containers: [...containers.values()].filter((x) => x.teamId === team) })
+      }
+      if (!name && req.method === 'POST') {
+        if (!b.name || !/^[a-z0-9][a-z0-9-]{0,62}$/.test(b.name)) return json(res, 400, 'Invalid request: name')
+        if (!b.image) return json(res, 400, 'Invalid request: image')
+        if (!Array.isArray(b.ports) || b.ports.length === 0) return json(res, 400, 'Invalid request: ports')
+        if ([...containers.values()].some((x) => x.teamId === team && x.name === b.name)) {
+          return json(res, 409, 'Container name already exists')
+        }
+        const row = {
+          teamId: team,
+          name: b.name,
+          image: b.image,
+          ports: b.ports,
+          replicas: b.replicas ?? 1,
+          instance: b.instance ?? 'basic',
+          project: b.project ?? b.name,
+          environment: b.environment ?? 'production',
+          autoDomain: b.autoDomain === true,
+          activeDeploymentId: `dep-${containers.size + 1}`,
+          createdAt: new Date().toISOString(),
+        }
+        containers.set(`${team}/${b.name}`, row)
+        return json(res, 201, { container: row, deployment: { deploymentId: row.activeDeploymentId, cause: 'CREATE' }, revision: 42 })
+      }
+      const row = containers.get(`${team}/${name}`)
+      if (!row) return json(res, 404, 'Container not found')
+      if (!sub && req.method === 'GET') return json(res, 200, { container: row })
+      if (!sub && req.method === 'DELETE') {
+        containers.delete(`${team}/${name}`)
+        return json(res, 200, { deleted: true, revision: 43, purgedVolumes: u.searchParams.get('purgeVolumes') === '1' })
+      }
+      if (sub === 'restart' && req.method === 'POST') {
+        return json(res, 200, { container: row, deployment: { deploymentId: 'dep-restart', cause: 'RESTART' }, revision: 44 })
+      }
+      if (sub === 'rollback' && req.method === 'POST') {
+        if (!b.deploymentId) return json(res, 400, 'Invalid request: deploymentId')
+        if (b.deploymentId === 'missing-dep') return json(res, 404, 'Deployment not found')
+        return json(res, 200, { container: row, deployment: { deploymentId: b.deploymentId, cause: 'ROLLBACK' }, revision: 45 })
+      }
+      if (sub === 'deployments' && req.method === 'GET') {
+        return json(res, 200, {
+          deployments: [
+            { deploymentId: row.activeDeploymentId, cause: 'CREATE', active: true, createdAt: row.createdAt },
+            { deploymentId: 'dep-older', cause: 'CREATE', active: false, createdAt: row.createdAt },
+          ],
+        })
+      }
+      if (sub === 'logs' && req.method === 'GET') {
+        return json(res, 200, {
+          logs: [{ id: '1', tsMs: 1, level: 'info', kind: 'stdout', message: `log line for ${name} q=${u.searchParams.get('q') ?? ''}` }],
+          hasMore: false,
+          nextCursor: null,
+        })
       }
     }
     if (parts[3] === 'local' && parts[4] === 'teams' && parts[6] === 'secrets-store') {
@@ -2162,6 +2233,65 @@ new_classes=["KvCounter"]
 
   assert.equal(JSON.parse(await run(['queues', 'consumer', 'http', 'remove', 'cli-queue', '--profile', 'e2e'])).enabled, false)
 
+
+  // ---------------------------------------------------------------- containers
+  assert.match(await runErr(['containers', 'create', 'web', '--image', 'nginx:latest', '--profile', 'e2e']), /at least one --port/)
+  assert.match(await runErr(['containers', 'create', 'web', '--port', 'http:8080', '--profile', 'e2e']), /requires --image/)
+  assert.match(await runErr(['containers', 'create', 'web', '--image', 'nginx:latest', '--port', 'bad', '--profile', 'e2e']), /must be name:containerPort/)
+  assert.match(await runErr(['containers', 'create', 'web', '--image', 'nginx:latest', '--port', 'http:99999', '--profile', 'e2e']), /1..=65535/)
+  assert.match(await runErr(['containers', 'create', 'web', '--image', 'nginx:latest', '--port', 'http:80:udp', '--profile', 'e2e']), /protocol must be http or tcp/)
+  assert.match(await runErr(['containers', 'create', 'web', '--image', 'nginx:latest', '--port', 'http:80', '--restart-policy', 'never', '--profile', 'e2e']), /--restart-policy must be/)
+  assert.match(await runErr(['containers', 'create', 'web', '--image', 'nginx:latest', '--port', 'http:80', '--env', 'NOEQUALS', '--profile', 'e2e']), /must be KEY=VALUE/)
+  assert.match(await runErr(['containers', 'create', 'web', '--image', 'nginx:latest', '--port', 'http:80', '--volume', 'data', '--profile', 'e2e']), /must be name:mountPath:sizeGb/)
+
+  {
+    const created = JSON.parse(await run(['containers', 'create', 'web', '--image', 'nginx:latest', '--port', 'http:8080', '--port', 'metrics:9090:tcp', '--env', 'MODE=prod', '--secret', 'TOKEN=shh', '--instance', 'basic', '--replicas', '2', '--volume', 'data:/data:10:ro', '--project', 'site', '--environment', 'prod', '--restart-policy', 'onFailure', '--auto-domain', '--profile', 'e2e']))
+    assert.equal(created.container.name, 'web')
+    assert.equal(created.replication, undefined)
+    const stored = containers.get('e2e/web')
+    assert.equal(stored.image, 'nginx:latest')
+    assert.deepEqual(stored.ports, [
+      { name: 'http', containerPort: 8080, protocol: 'http' },
+      { name: 'metrics', containerPort: 9090, protocol: 'tcp' },
+    ])
+    assert.equal(stored.replicas, 2)
+    assert.equal(stored.project, 'site')
+    assert.equal(stored.environment, 'prod')
+    assert.equal(stored.autoDomain, true)
+    assert.match(await runErr(['containers', 'create', 'web', '--image', 'nginx:latest', '--port', 'http:8080', '--profile', 'e2e']), /already exists/)
+
+    const list = JSON.parse(await run(['containers', 'list', '--profile', 'e2e']))
+    assert.equal(list.containers.length, 1)
+    const info = JSON.parse(await run(['containers', 'info', 'web', '--profile', 'e2e']))
+    assert.equal(info.container.name, 'web')
+
+    // --file mode: body passes through, name is filled in, conflicts rejected.
+    const createFile = join(tmp, 'container-create.json')
+    writeFileSync(createFile, JSON.stringify({ image: 'redis:8', ports: [{ name: 'redis', containerPort: 6379, protocol: 'tcp' }], command: ['redis-server', '--appendonly', 'yes'] }))
+    const fileCreated = JSON.parse(await run(['containers', 'create', 'cache', '--file', createFile, '--profile', 'e2e']))
+    assert.equal(fileCreated.container.name, 'cache')
+    assert.match(await runErr(['containers', 'create', 'cache2', '--file', createFile, '--image', 'redis:8', '--profile', 'e2e']), /--file cannot be combined with/)
+    writeFileSync(createFile, JSON.stringify({ name: 'other', image: 'redis:8', ports: [{ name: 'redis', containerPort: 6379 }] }))
+    assert.match(await runErr(['containers', 'create', 'cache2', '--file', createFile, '--profile', 'e2e']), /does not match/)
+
+    const restart = JSON.parse(await run(['containers', 'restart', 'web', '--profile', 'e2e']))
+    assert.equal(restart.deployment.cause, 'RESTART')
+    const rollback = JSON.parse(await run(['containers', 'rollback', 'web', '--deployment', 'dep-older', '--profile', 'e2e']))
+    assert.equal(rollback.deployment.deploymentId, 'dep-older')
+    assert.match(await runErr(['containers', 'rollback', 'web', '--profile', 'e2e']), /requires --deployment/)
+    assert.match(await runErr(['containers', 'rollback', 'web', '--deployment', 'missing-dep', '--profile', 'e2e']), /Deployment not found/)
+    const deployments = JSON.parse(await run(['containers', 'deployments', 'web', '--profile', 'e2e']))
+    assert.equal(deployments.deployments.length, 2)
+    const logs = JSON.parse(await run(['containers', 'logs', 'web', '--limit', '5', '--q', 'hello', '--profile', 'e2e']))
+    assert.match(logs.logs[0].message, /q=hello/)
+    const templates = JSON.parse(await run(['containers', 'templates', '--profile', 'e2e']))
+    assert.equal(templates.templates.length, 2)
+    const deleted = JSON.parse(await run(['containers', 'delete', 'cache', '--purge-volumes', '--profile', 'e2e']))
+    assert.equal(deleted.deleted, true)
+    assert.equal(deleted.purgedVolumes, true)
+    assert.match(await runErr(['containers', 'info', 'cache', '--profile', 'e2e']), /Container not found/)
+    assert.match(await runErr(['containers', 'delete', 'web', '--wat', 'x', '--profile', 'e2e']), /unknown of containers option/)
+  }
 
   const createdIndex = JSON.parse(await run(['vectorize', 'create', 'docs-index', '--dimensions', '3', '--metric', 'cosine', '--profile', 'e2e'])).index
   assert.equal(createdIndex.name, 'docs-index')
