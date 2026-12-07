@@ -317,7 +317,7 @@ async fn send_backend_retryable_maps_503() {
     let (_f, svc) = svc_with(
         vec![email_binding("EMAIL")],
         Some(Arc::new(StubBackend(Err(EmailError {
-            code: "E_INTERNAL_SERVER_ERROR",
+            code: "E_INTERNAL_SERVER_ERROR".into(),
             message: "upstream down".to_string(),
             retryable: true,
         })))),
@@ -338,7 +338,7 @@ async fn send_backend_failure_maps_502() {
     let (_f, svc) = svc_with(
         vec![email_binding("EMAIL")],
         Some(Arc::new(StubBackend(Err(EmailError {
-            code: "E_DELIVERY_FAILED",
+            code: "E_DELIVERY_FAILED".into(),
             message: "relay rejected".to_string(),
             retryable: false,
         })))),

@@ -103,6 +103,13 @@ export default {
 | Total message size (decoded) | 25 MiB |
 | Custom headers | ≤ 20 entries, ≤ 16 KiB total |
 | Header name / value | 100 B / 2048 B |
+| Attachment `filename` | ≤ 256 B, no control characters |
+| Attachment `type` | `type/subtype` (RFC 2045 tokens) plus ≤ 8 `; attribute=value` parameters (value: token or quoted-string), ≤ 255 B total; emitted normalized |
+| Attachment `contentId` | ≤ 255 B visible ASCII, no `<>"\` or spaces (`<id>` accepted) |
+
+Subjects, display names and header values must not contain control
+characters (CR, LF, NUL, DEL, …); such sends fail with
+`E_VALIDATION_ERROR` / `E_HEADER_VALUE_INVALID`.
 
 ## Where it runs
 
