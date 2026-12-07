@@ -3,6 +3,7 @@
 use super::s3::{S3Config, SecretString};
 use super::*;
 use crate::context::BindingResource;
+use crate::egress_guard::PublicOnlyResolver;
 use serde::Deserialize;
 use std::{
     collections::HashMap,
@@ -35,7 +36,16 @@ pub struct MountedR2 {
     url: Option<String>,
     http: reqwest::Client,
     clients: Mutex<HashMap<String, (String, Arc<S3R2Provider>)>>,
+    /// Single-part object cap for mounted buckets — the provider's
+    /// configured R2 cap, never larger.
+    max_object_bytes: u64,
+    /// Connect-time guard for tenant-supplied mount endpoints.
+    resolver: Arc<PublicOnlyResolver>,
 }
+
+/// Default mounted-bucket object cap (matches the provider's default
+/// `max_object_bytes`).
+pub const DEFAULT_MOUNT_MAX_OBJECT_BYTES: u64 = 256 * 1024 * 1024;
 impl std::fmt::Debug for MountedR2 {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("MountedR2")
@@ -51,7 +61,16 @@ impl MountedR2 {
                 .build()
                 .expect("HTTP client"),
             clients: Mutex::default(),
+            max_object_bytes: DEFAULT_MOUNT_MAX_OBJECT_BYTES,
+            resolver: Arc::new(PublicOnlyResolver::system()),
         }
+    }
+
+    /// Cap mounted-bucket objects at the provider's configured R2
+    /// object size (bodies are buffered in memory up to this size).
+    pub fn with_max_object_bytes(mut self, max_object_bytes: u64) -> Self {
+        self.max_object_bytes = max_object_bytes;
+        self
     }
     async fn resolve(&self, ctx: &BindingContext) -> Result<Arc<dyn R2Provider>, ProviderError> {
         let BindingResource::R2Bucket { name } = ctx.resource() else {
@@ -102,6 +121,14 @@ impl MountedR2 {
             None
         };
         let scan_uploads_locally = custom_endpoint.is_some();
+        // The operator override is trusted as configured (it may be an
+        // in-cluster store); a tenant-supplied endpoint is held to the
+        // public-only policy on every connection.
+        let guard = if custom_endpoint.is_some() {
+            None
+        } else {
+            Some(self.resolver.clone())
+        };
         let mut provider = S3R2Provider::mounted(
             S3Config {
                 endpoint: custom_endpoint.unwrap_or(m.endpoint),
@@ -110,12 +137,13 @@ impl MountedR2 {
                 access_key: m.access_key_id,
                 secret_key: SecretString::new(m.secret_access_key),
                 timeout: Duration::from_secs(30),
-                max_object_bytes: 5 * 1024 * 1024 * 1024,
+                max_object_bytes: self.max_object_bytes,
                 conditional_writes: true,
                 multipart_ttl_ms: 604800000,
             },
             m.prefix,
             scan_uploads_locally,
+            guard,
         )?;
         if let Some((_, previous)) = cache.get(name) {
             provider.retain_uploads_from(previous);
@@ -235,5 +263,20 @@ impl R2Provider for MountedR2 {
             .await?
             .abort_multipart(ctx, key, upload_id)
             .await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mount_object_cap_follows_provider_config() {
+        let backend: Arc<dyn R2Provider> = Arc::new(super::super::memory::MemoryR2Provider::new());
+        let m = MountedR2::new(backend.clone());
+        assert_eq!(m.max_object_bytes, DEFAULT_MOUNT_MAX_OBJECT_BYTES);
+        assert!(m.max_object_bytes < 5 * 1024 * 1024 * 1024);
+        let m = MountedR2::new(backend).with_max_object_bytes(8 * 1024 * 1024);
+        assert_eq!(m.max_object_bytes, 8 * 1024 * 1024);
     }
 }
