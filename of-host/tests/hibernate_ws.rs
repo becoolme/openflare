@@ -1,16 +1,12 @@
-//! Scale-to-zero WebSocket hibernation (P0 ingress detached sessions):
-//! real supervisor + of-stub-workerd behind the real ingress.
+//! Scale-to-zero WebSocket pinning: real supervisor + of-stub-workerd
+//! behind the real ingress.
 //!
-//! Pins the detached-session contract:
-//! - an open websocket does not pin the tenant resident once
-//!   `[ingress.websocket] hibernation` is on — the tenant hibernates and
-//!   the client socket stays open across the process exit;
-//! - the first client frame after sleep wakes the tenant and is replayed
-//!   byte-for-byte behind a fresh replayed handshake;
-//! - with hibernation off the same session pins the tenant awake
-//!   (in-flight guard held for the session);
-//! - a first frame beyond `replay_bytes` closes the session instead of
-//!   silently truncating.
+//! Pins the resident-session contract: an open websocket holds the
+//! tenant's in-flight guard for its whole lifetime, so the tenant is
+//! never hibernated or scaled to zero while it is open, and hibernation
+//! becomes possible again once the client leaves. (The experimental
+//! detached-session reattach path was removed — see
+//! `docs/do-hibernation.md` stage 3.)
 
 mod common;
 
@@ -23,7 +19,6 @@ use of_host::supervisor::{
     SupervisorCmd, SupervisorDeps, SupervisorHandle, TenantRegistry, TenantRuntime,
 };
 use of_host::TenantState;
-use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -50,15 +45,13 @@ struct WsEnv {
     rt: Arc<TenantRuntime>,
     handle: SupervisorHandle,
     ig: IngressGuard,
-    rec: std::path::PathBuf,
     /// Owns the fixture tempdir — the spec's gen dirs and the record dir
     /// must outlive every relaunch the wake path performs.
     _fx: Fixture,
 }
 
-/// Supervisor + ingress over one stub worker `w1` (host app.example.com),
-/// with the given detached-session policy on the ingress.
-async fn spawn_ws_env(idle_ms: u64, hibernation: bool, replay_bytes: usize) -> WsEnv {
+/// Supervisor + ingress over one stub worker `w1` (host app.example.com).
+async fn spawn_ws_env(idle_ms: u64) -> WsEnv {
     let mut fx = Fixture::new();
     let rec = fx.dir.path().join("rec");
     std::fs::create_dir_all(&rec).unwrap();
@@ -79,8 +72,7 @@ async fn spawn_ws_env(idle_ms: u64, hibernation: bool, replay_bytes: usize) -> W
         Duration::from_millis(500),
         1024,
     )
-    .with_ws_limits(Duration::from_secs(30), Duration::from_secs(120), 64, 16)
-    .with_ws_hibernation(hibernation, replay_bytes);
+    .with_ws_limits(Duration::from_secs(30), Duration::from_secs(120), 64, 16);
     let desired = snapshot_protocol::compute_desired::ComputeDesired {
         container_deletions: Vec::new(),
         schema_version: 1,
@@ -95,7 +87,6 @@ async fn spawn_ws_env(idle_ms: u64, hibernation: bool, replay_bytes: usize) -> W
         rt,
         handle,
         ig,
-        rec,
         _fx: fx,
     }
 }
@@ -146,89 +137,10 @@ async fn read_exact_or_die(s: &mut tokio::net::TcpStream, want: usize, what: &st
     out
 }
 
-/// Count of `GET /chat` handshakes the stub recorded across all
-/// generations (the record dir is per-spec, so relaunches append to the
-/// same log family).
-fn handshakes(rec: &std::path::Path) -> usize {
-    let mut total = 0;
-    if let Ok(entries) = std::fs::read_dir(rec) {
-        for e in entries.flatten() {
-            if e.file_name().to_string_lossy().starts_with("sock-w1")
-                && e.file_name().to_string_lossy().ends_with(".log")
-            {
-                if let Ok(s) = std::fs::read_to_string(e.path()) {
-                    total += s.lines().filter(|l| l.starts_with("GET /chat")).count();
-                }
-            }
-        }
-    }
-    total
-}
-
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn ws_session_detaches_survives_sleep_and_replays() {
+async fn ws_session_pins_tenant_resident() {
     init_logs();
-    let env = spawn_ws_env(600, true, 64 * 1024).await;
-    wait_state(&env.rt, TenantState::Ready, Duration::from_secs(15)).await;
-
-    let (mut s, head) = ws_handshake(env.ig.addr).await;
-    assert!(head.contains("101"), "upgrade answered 101: {head:?}");
-    s.write_all(b"pre-sleep").await.unwrap();
-    let echo = read_exact_or_die(&mut s, 9, "pre-sleep echo").await;
-    assert_eq!(echo, b"pre-sleep", "tunnel echoes while resident");
-    assert_eq!(
-        handshakes(&env.rec),
-        1,
-        "exactly one upstream handshake so far"
-    );
-
-    // Idle out the tenant. The process exits underneath the open session.
-    wait_state(&env.rt, TenantState::Hibernated, Duration::from_secs(20)).await;
-    assert_eq!(env.rt.active_pid(), 0, "generation process exited");
-
-    // The client socket must still be open: a read times out instead of
-    // returning EOF.
-    let mut probe = [0u8; 1];
-    let probe_result = tokio::time::timeout(Duration::from_millis(400), s.read(&mut probe)).await;
-    assert!(
-        probe_result.is_err(),
-        "client socket must survive tenant hibernation (no EOF)"
-    );
-
-    // First frame after sleep: wakes the tenant, is replayed behind a
-    // fresh handshake, and echoes back byte-for-byte.
-    s.write_all(b"post-sleep").await.unwrap();
-    let echo = read_exact_or_die(&mut s, 10, "post-sleep echo").await;
-    assert_eq!(echo, b"post-sleep", "first frame replayed byte-for-byte");
-    wait_state(&env.rt, TenantState::Ready, Duration::from_secs(10)).await;
-    assert_eq!(
-        env.rt.stats().wakes.load(Ordering::Relaxed),
-        1,
-        "exactly one wake"
-    );
-    assert_eq!(
-        handshakes(&env.rec),
-        2,
-        "the reattach replays the handshake upstream"
-    );
-
-    // The tunnel is fully resumed — subsequent frames flow normally.
-    s.write_all(b"again").await.unwrap();
-    let echo = read_exact_or_die(&mut s, 5, "resumed echo").await;
-    assert_eq!(echo, b"again");
-    assert_eq!(
-        handshakes(&env.rec),
-        2,
-        "no further handshakes after reattach"
-    );
-
-    stop(env).await;
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn ws_session_pins_tenant_when_hibernation_disabled() {
-    init_logs();
-    let env = spawn_ws_env(600, false, 64 * 1024).await;
+    let env = spawn_ws_env(600).await;
     wait_state(&env.rt, TenantState::Ready, Duration::from_secs(15)).await;
 
     let (mut s, head) = ws_handshake(env.ig.addr).await;
@@ -242,7 +154,7 @@ async fn ws_session_pins_tenant_when_hibernation_disabled() {
     assert_ne!(
         env.rt.state(),
         TenantState::Hibernated,
-        "hibernation-disabled session pins the tenant resident"
+"an open websocket session pins the tenant resident"
     );
 
     // Once the client is gone the guard releases and the tenant may sleep.
@@ -252,41 +164,3 @@ async fn ws_session_pins_tenant_when_hibernation_disabled() {
     stop(env).await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn ws_replay_overflow_closes_session() {
-    init_logs();
-    // Minimum legal replay budget: the first frame after sleep must fit whole.
-    let env = spawn_ws_env(600, true, 1024).await;
-    wait_state(&env.rt, TenantState::Ready, Duration::from_secs(15)).await;
-
-    let (mut s, head) = ws_handshake(env.ig.addr).await;
-    assert!(head.contains("101"), "upgrade answered 101: {head:?}");
-    s.write_all(b"pre").await.unwrap();
-    let _ = read_exact_or_die(&mut s, 3, "resident echo").await;
-
-    wait_state(&env.rt, TenantState::Hibernated, Duration::from_secs(20)).await;
-
-    // 2048 bytes against the 1024-byte replay budget: the session must
-    // close (EOF) rather than truncate or hang. `Hibernated` is a supervisor
-    // bookkeeping state, not proof that the tunnel task has detached -- the
-    // old generation may still be moving through reaping -- so this write
-    // also exercises the simultaneous client-input/upstream-EOF relay race.
-    // The write is one burst so the whole frame is either preserved by the
-    // relay or waits in the kernel buffer when the detach read runs.
-    s.write_all(&vec![b'x'; 2048]).await.unwrap();
-    let mut buf = [0u8; 64];
-    let n = tokio::time::timeout(Duration::from_secs(10), s.read(&mut buf))
-        .await
-        .expect("overflow close must not hang")
-        .unwrap_or(0);
-    assert_eq!(n, 0, "replay overflow closes the session");
-    // And the tenant never woke for a frame it cannot honestly deliver.
-    tokio::time::sleep(Duration::from_millis(800)).await;
-    assert_eq!(
-        env.rt.stats().wakes.load(Ordering::Relaxed),
-        0,
-        "an undeliverable first frame must not wake the tenant"
-    );
-
-    stop(env).await;
-}

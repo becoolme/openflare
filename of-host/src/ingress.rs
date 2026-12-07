@@ -612,8 +612,6 @@ pub struct IngressState {
     /// Live + reserved sessions per tenant. A key is removed when its
     /// count reaches zero, so the map is bounded by live tenants.
     ws_tenant_active: Arc<Mutex<HashMap<String, usize>>>,
-    /// Detached-session hibernation policy (default off).
-    ws_hibernation: Arc<WsHibernation>,
     /// Worker-log hub: host-observed routing failures are recorded as
     /// `level=platform` records. Set once after construction; unset =
     /// log collection disabled (zero overhead).
@@ -674,7 +672,6 @@ impl IngressState {
             ws_active: Arc::new(AtomicUsize::new(0)),
             ws_tenant_active: Arc::new(Mutex::new(HashMap::new())),
             ws_max_per_tenant: WS_DEFAULT_MAX_PER_TENANT,
-            ws_hibernation: Arc::new(WsHibernation::default()),
             logs: std::sync::OnceLock::new(),
             dev_catch_all: Arc::new(AtomicBool::new(false)),
             preview_auth: std::sync::OnceLock::new(),
@@ -759,49 +756,6 @@ impl IngressState {
             ws_active: self.ws_active.clone(),
             ws_tenant_active: self.ws_tenant_active.clone(),
             ws_max_per_tenant: self.ws_max_per_tenant,
-            ws_hibernation: self.ws_hibernation.clone(),
-            panic_once: std::sync::atomic::AtomicBool::new(false),
-            logs: match self.logs.get() {
-                Some(h) => {
-                    let c = std::sync::OnceLock::new();
-                    let _ = c.set(h.clone());
-                    c
-                }
-                None => std::sync::OnceLock::new(),
-            },
-            dev_catch_all: self.dev_catch_all.clone(),
-            preview_auth: copy_once_lock(&self.preview_auth),
-            wc: self.wc.clone(),
-            flights: self.flights.clone(),
-            container_runtime_dir: copy_once_lock(&self.container_runtime_dir),
-        })
-    }
-
-    /// Enable/disable holding detached WebSocket sessions across tenant
-    /// hibernation. Off by default; zero bytes clamps to 1 KiB.
-    pub fn with_ws_hibernation(self: &Arc<Self>, enabled: bool, replay_bytes: usize) -> Arc<Self> {
-        Arc::new(IngressState {
-            routes: ArcSwap::new(self.routes.load_full()),
-            registry: self.registry.clone(),
-            request_timeout: self.request_timeout,
-            connect_timeout: self.connect_timeout,
-            max_body_bytes: self.max_body_bytes,
-            switch_hold_budget: self.switch_hold_budget,
-            switch_hold_max_reqs: self.switch_hold_max_reqs,
-            switch_hold_max_bytes: self.switch_hold_max_bytes,
-            forwarded_proto: self.forwarded_proto.clone(),
-            client_ip: self.client_ip.clone(),
-            geoip: self.geoip.clone(),
-            ws_idle_timeout: self.ws_idle_timeout,
-            ws_max_duration: self.ws_max_duration,
-            ws_max_sessions: self.ws_max_sessions,
-            ws_active: self.ws_active.clone(),
-            ws_tenant_active: self.ws_tenant_active.clone(),
-            ws_max_per_tenant: self.ws_max_per_tenant,
-            ws_hibernation: Arc::new(WsHibernation {
-                enabled,
-                replay_bytes: replay_bytes.max(1024),
-            }),
             panic_once: std::sync::atomic::AtomicBool::new(false),
             logs: match self.logs.get() {
                 Some(h) => {
@@ -841,7 +795,6 @@ impl IngressState {
             ws_active: self.ws_active.clone(),
             ws_tenant_active: self.ws_tenant_active.clone(),
             ws_max_per_tenant: self.ws_max_per_tenant,
-            ws_hibernation: self.ws_hibernation.clone(),
             panic_once: std::sync::atomic::AtomicBool::new(false),
             logs: match self.logs.get() {
                 Some(h) => {
@@ -881,7 +834,6 @@ impl IngressState {
             ws_active: self.ws_active.clone(),
             ws_tenant_active: self.ws_tenant_active.clone(),
             ws_max_per_tenant: self.ws_max_per_tenant,
-            ws_hibernation: self.ws_hibernation.clone(),
             panic_once: std::sync::atomic::AtomicBool::new(false),
             logs: match self.logs.get() {
                 Some(h) => {
@@ -922,7 +874,6 @@ impl IngressState {
             ws_active: self.ws_active.clone(),
             ws_tenant_active: self.ws_tenant_active.clone(),
             ws_max_per_tenant: self.ws_max_per_tenant,
-            ws_hibernation: self.ws_hibernation.clone(),
             panic_once: std::sync::atomic::AtomicBool::new(false),
             logs: match self.logs.get() {
                 Some(h) => {
@@ -969,7 +920,6 @@ impl IngressState {
             ws_active: self.ws_active.clone(),
             ws_tenant_active: self.ws_tenant_active.clone(),
             ws_max_per_tenant: max_per_tenant.max(1),
-            ws_hibernation: self.ws_hibernation.clone(),
             panic_once: std::sync::atomic::AtomicBool::new(false),
             logs: match self.logs.get() {
                 Some(h) => {
@@ -2090,12 +2040,6 @@ async fn handle_routed(
             .insert(INTERNAL_CALLER_HEADER, caller.clone());
     }
 
-    let ws_resume = is_ws.then(|| ReconnectRequest {
-        method: upstream_req.method().clone(),
-        uri: upstream_req.uri().clone(),
-        headers: upstream_req.headers().clone(),
-        version: upstream_req.version(),
-    });
     let endpoint = slot.endpoint().clone();
     let log_hub = state.logs.get().cloned();
     // `request_timeout` bounds connect + response headers only; a
@@ -2120,8 +2064,6 @@ async fn handle_routed(
                 guard,
                 ws_permit,
                 &target.worker_id,
-                runtime.clone(),
-                ws_resume,
                 metric,
             );
         }
@@ -2601,8 +2543,6 @@ fn finish_ws_upgrade(
     guard: InFlightGuard,
     permit: Option<WsPermit>,
     worker_id: &str,
-    runtime: Arc<crate::supervisor::TenantRuntime>,
-    reconnect: Option<ReconnectRequest>,
     metric: &mut crate::metrics::RequestMetric,
 ) -> Result<Response, IngressError> {
     let (Some(client_upgrade), Some(mut permit)) = (client_upgrade, permit) else {
@@ -2627,14 +2567,9 @@ fn finish_ws_upgrade(
     metric.finish(Some(StatusCode::SWITCHING_PROTOCOLS), None);
     let tunnel = WsTunnel {
         worker_id: worker_id.to_string(),
-        runtime,
         idle_timeout: state.ws_idle_timeout,
         max_duration: state.ws_max_duration,
         upgrade_wait: state.request_timeout,
-        hibernation: (*state.ws_hibernation).clone(),
-        reconnect,
-        switch_hold_max_reqs: state.switch_hold_max_reqs,
-        switch_hold_max_bytes: state.switch_hold_max_bytes,
     };
     tokio::spawn(tunnel.run(client_upgrade, upstream_upgrade, guard, permit));
 
@@ -2712,118 +2647,6 @@ impl<T: AsyncWrite + Unpin> AsyncWrite for ActivityIo<T> {
     }
 }
 
-/// Whether the tenant has committed to hibernation. `Hibernating` does NOT
-/// count: quiescence can still abort, in which case the resident upstream
-/// remains the authoritative connection. Once the state reaches `Hibernated`
-/// (or the subsequent `Waking`) the commit is irreversible, so newly read
-/// client bytes belong to the replay path rather than to the dying upstream.
-fn tenant_sleep_committed(runtime: &crate::supervisor::TenantRuntime) -> bool {
-    runtime.state().is_asleep()
-}
-
-/// Result of one resident relay pass. `replay_prefix` is client input the
-/// pump had already read when committed hibernation became visible, but
-/// which it did NOT write upstream. Ownership returns to the detached-session
-/// logic; dropping those bytes would make the reattach wait for input that
-/// can never arrive.
-struct PumpOutcome {
-    reason: &'static str,
-    replay_prefix: Vec<u8>,
-}
-
-impl PumpOutcome {
-    fn plain(reason: &'static str) -> Self {
-        Self {
-            reason,
-            replay_prefix: Vec::new(),
-        }
-    }
-
-    fn hibernating_with(replay_prefix: &[u8]) -> Self {
-        Self {
-            reason: "hibernating",
-            replay_prefix: replay_prefix.to_vec(),
-        }
-    }
-}
-
-/// One duplex relay pass over the resident upstream. Returns the same
-/// reason vocabulary the session loop always used. Terminal on a close or
-/// error in either direction -- crucially, unlike
-/// `copy_bidirectional`, an upstream EOF ends the pump outright instead
-/// of only halting the upstream-to-client half.
-///
-/// Readiness order is not event order: when the task is descheduled across
-/// the worker's exit, client input and the upstream EOF can both be pending
-/// and `select!` may poll the client first. Therefore every client read is
-/// revalidated against the hibernation state BEFORE its bytes are written
-/// upstream. Input read after that commit is handed back in
-/// `replay_prefix` instead of disappearing into the dying socket.
-///
-/// The websocket close handshake needs no half-close nuance here: close
-/// frames are ordinary bytes that forward like any other, and whoever
-/// closes TCP first ends the relay; the kernel flushes already-written
-/// bytes either way.
-async fn pump_relay<T, U>(
-    client: &mut T,
-    up: &mut U,
-    runtime: &crate::supervisor::TenantRuntime,
-    started: Instant,
-    last_ms: Arc<AtomicU64>,
-    idle_ms: u64,
-    max_at: tokio::time::Instant,
-) -> PumpOutcome
-where
-    T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
-    U: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
-{
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    let mut cbuf = [0u8; 8192];
-    let mut ubuf = [0u8; 8192];
-    loop {
-        if tenant_sleep_committed(runtime) {
-            return PumpOutcome::plain("hibernating");
-        }
-        tokio::select! {
-            r = client.read(&mut cbuf) => match r {
-                Ok(0) => return PumpOutcome::plain("closed"),
-                Ok(n) => {
-                    if tenant_sleep_committed(runtime) {
-                        return PumpOutcome::hibernating_with(&cbuf[..n]);
-                    }
-                    if up.write_all(&cbuf[..n]).await.is_err() || up.flush().await.is_err() {
-                        return PumpOutcome::plain("error");
-                    }
-                }
-                Err(_) => return PumpOutcome::plain("error"),
-            },
-            r = up.read(&mut ubuf) => match r {
-                Ok(0) => return PumpOutcome::plain("closed"),
-                Ok(n) => {
-                    if client.write_all(&ubuf[..n]).await.is_err() || client.flush().await.is_err() {
-                        return PumpOutcome::plain("error");
-                    }
-                }
-                Err(_) => return PumpOutcome::plain("error"),
-            },
-            _ = wait_idle(started, last_ms.clone(), idle_ms) => return PumpOutcome::plain("idle_timeout"),
-            _ = tokio::time::sleep_until(max_at) => return PumpOutcome::plain("max_duration"),
-            _ = wait_sleeping(runtime) => return PumpOutcome::plain("hibernating"),
-        }
-    }
-}
-
-/// Completes as soon as the tenant commits to hibernation, so a WebSocket
-/// relay can detach while the client half is still usable.
-async fn wait_sleeping(runtime: &crate::supervisor::TenantRuntime) {
-    loop {
-        if tenant_sleep_committed(runtime) {
-            return;
-        }
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
-}
-
 async fn wait_idle(started: Instant, last_ms: Arc<AtomicU64>, idle_ms: u64) {
     loop {
         let last = last_ms.load(Ordering::Relaxed);
@@ -2836,79 +2659,70 @@ async fn wait_idle(started: Instant, last_ms: Arc<AtomicU64>, idle_ms: u64) {
     }
 }
 
-/// Detached-session hibernation policy.
-#[derive(Clone, Debug)]
-struct WsHibernation {
-    enabled: bool,
-    replay_bytes: usize,
-}
-
-impl Default for WsHibernation {
-    fn default() -> Self {
-        Self {
-            enabled: false,
-            replay_bytes: 64 * 1024,
+/// One duplex relay pass over the upstream half of a session. Terminal on
+/// a close or error in either direction -- crucially, unlike
+/// `copy_bidirectional`, an upstream EOF ends the pump outright instead
+/// of only halting the upstream-to-client half (which would keep
+/// consuming client bytes into a dead socket), and no shutdown is
+/// propagated to either peer: dropping the session halves flush-then-FINs
+/// all the same, so close semantics are unchanged.
+///
+/// The websocket close handshake needs no half-close nuance here: close
+/// frames are ordinary bytes that forward like any other, and whoever
+/// closes TCP first ends the relay; the kernel flushes already-written
+/// bytes either way.
+async fn pump_relay<T, U>(
+    client: &mut T,
+    up: &mut U,
+    started: Instant,
+    last_ms: Arc<AtomicU64>,
+    idle_ms: u64,
+    max_at: tokio::time::Instant,
+) -> &'static str
+where
+    T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+    U: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let mut cbuf = [0u8; 8192];
+    let mut ubuf = [0u8; 8192];
+    loop {
+        tokio::select! {
+            r = client.read(&mut cbuf) => match r {
+                Ok(0) => return "closed",
+                Ok(n) => {
+                    if up.write_all(&cbuf[..n]).await.is_err() || up.flush().await.is_err() {
+                        return "error";
+                    }
+                }
+                Err(_) => return "error",
+            },
+            r = up.read(&mut ubuf) => match r {
+                Ok(0) => return "closed",
+                Ok(n) => {
+                    if client.write_all(&ubuf[..n]).await.is_err() || client.flush().await.is_err() {
+                        return "error";
+                    }
+                }
+                Err(_) => return "error",
+            },
+            _ = wait_idle(started, last_ms.clone(), idle_ms) => return "idle_timeout",
+            _ = tokio::time::sleep_until(max_at) => return "max_duration",
         }
     }
-}
-
-/// The original upgrade request, replayed as a fresh upstream handshake when
-/// a detached session reattaches to a new generation.
-#[derive(Clone)]
-struct ReconnectRequest {
-    method: Method,
-    uri: axum::http::Uri,
-    headers: HeaderMap,
-    version: axum::http::Version,
 }
 
 /// Bounded byte tunnel between the two upgraded halves.
 struct WsTunnel {
     worker_id: String,
-    runtime: Arc<crate::supervisor::TenantRuntime>,
     idle_timeout: Duration,
     max_duration: Duration,
     /// Bound on awaiting each side's upgrade (the client side completes
     /// only after our 101 is flushed).
     upgrade_wait: Duration,
-    hibernation: WsHibernation,
-    reconnect: Option<ReconnectRequest>,
-    switch_hold_max_reqs: usize,
-    switch_hold_max_bytes: usize,
 }
 
 impl WsTunnel {
-    /// Open a fresh upstream WebSocket handshake against the current serving
-    /// generation, replaying the original upgrade request.
-    async fn reconnect(&self) -> Option<hyper_util::rt::TokioIo<hyper::upgrade::Upgraded>> {
-        use http_body_util::BodyExt;
-        use hyper_util::rt::TokioIo;
-        let req = self.reconnect.as_ref()?;
-        let slot = self.runtime.endpoint_slot(&self.worker_id)?;
-        let endpoint = slot.endpoint().clone();
-        let io = endpoint.connect().await.ok()?;
-        let body = http_body_util::Full::new(bytes::Bytes::new())
-            .map_err(axum::Error::new)
-            .boxed_unsync();
-        let mut upstream = hyper::Request::builder()
-            .method(req.method.clone())
-            .uri(req.uri.clone())
-            .version(req.version)
-            .body(body)
-            .ok()?;
-        *upstream.headers_mut() = req.headers.clone();
-        let mut response = upstream_call(io, upstream).await.ok()?;
-        if response.status() != StatusCode::SWITCHING_PROTOCOLS {
-            return None;
-        }
-        let upgrade = hyper::upgrade::on(&mut response);
-        let upgrade = tokio::time::timeout(self.upgrade_wait, upgrade)
-            .await
-            .ok()?
-            .ok()?;
-        Some(TokioIo::new(upgrade))
-    }
-
     /// Owns `guard` and `permit` for the whole session, so tenant
     /// hibernation / drain observe it and the session cap is exact.
     /// Every exit, including a panic unwind, drops both.
@@ -2922,11 +2736,6 @@ impl WsTunnel {
         use hyper_util::rt::TokioIo;
         let reg = crate::metrics::registry();
         let w = self.worker_id.as_str();
-        // A hibernation-enabled session must not pin the tenant resident from
-        // the moment the upstream 101 is relayed. Release the in-flight guard
-        // BEFORE awaiting the upgraded halves: the server has already answered
-        // the request, and a slow upgrade future must not block sleep.
-        let mut guard = (!self.hibernation.enabled).then_some(guard);
         let client = match tokio::time::timeout(self.upgrade_wait, client).await {
             Ok(Ok(u)) => TokioIo::new(u),
             _ => {
@@ -2935,7 +2744,7 @@ impl WsTunnel {
             }
         };
         let mut upstream = match tokio::time::timeout(self.upgrade_wait, upstream).await {
-            Ok(Ok(u)) => Some(TokioIo::new(u)),
+            Ok(Ok(u)) => TokioIo::new(u),
             _ => {
                 ws_outcome(w, "upstream_upgrade_failed");
                 return;
@@ -2955,108 +2764,15 @@ impl WsTunnel {
 
         let idle_ms = self.idle_timeout.as_millis() as u64;
         let max_at = tokio::time::Instant::now() + self.max_duration;
-        let reason = 'session: loop {
-            let up = match upstream.as_mut() {
-                Some(up) => up,
-                None => break "closed",
-            };
-            // Hibernation-aware manual relay -- NOT copy_bidirectional.
-            // copy_bidirectional keeps the client-to-upstream direction
-            // alive after the upstream EOFs, so client bytes written
-            // around the tenant's death get consumed and dropped into
-            // the dead socket before the detach logic can buffer them.
-            // The manual pump ends the instant either side closes and,
-            // for the simultaneous-readiness race, returns any client
-            // bytes it had already read when hibernation became visible.
-            let pump = pump_relay(
-                &mut client,
-                up,
-                &self.runtime,
-                started,
-                last_ms.clone(),
-                idle_ms,
-                max_at,
-            )
-            .await;
-            let reason = pump.reason;
-            let asleep = tenant_sleep_committed(&self.runtime);
-            // Hibernation stops workerd underneath the tunnel, so the relay
-            // usually ends with `closed`/`error` rather than the idle timer.
-            // When the tenant is asleep and can be reconnected, keep the
-            // client session and wait for its next frame instead of closing.
-            if reason == "max_duration"
-                || !self.hibernation.enabled
-                || !asleep
-                || self.reconnect.is_none()
-            {
-                break reason;
-            }
-            // Workerd stopped: release the in-flight guard so the tenant can
-            // finish hibernating, but keep the client socket and session slot.
-            drop(guard.take());
-            ws_outcome(w, "detached");
-            // Bytes the pump had already pulled out of the client socket in
-            // the hibernation race are the start of the replay window. They
-            // never reached upstream, so leaving them uncounted would both
-            // corrupt the replay and (when they were the whole first frame)
-            // leave this read waiting forever.
-            let mut buffered = pump.replay_prefix;
-            if buffered.is_empty() {
-                let mut buf = [0u8; 8192];
-                let n = tokio::select! {
-                    r = tokio::io::AsyncReadExt::read(&mut client, &mut buf) => match r {
-                        Ok(n) => n,
-                        Err(_) => break 'session "error",
-                    },
-                    _ = wait_idle(started, last_ms.clone(), idle_ms) => break 'session "idle_timeout",
-                    _ = tokio::time::sleep_until(max_at) => break 'session "max_duration",
-                };
-                if n == 0 {
-                    break 'session "closed";
-                }
-                buffered.extend_from_slice(&buf[..n]);
-            }
-            if buffered.len() > self.hibernation.replay_bytes {
-                ws_outcome(w, "replay_overflow");
-                break 'session "replay_overflow";
-            }
-            if self
-                .runtime
-                .await_wake(
-                    0,
-                    self.switch_hold_max_reqs,
-                    self.switch_hold_max_bytes,
-                    crate::hibernate::WakeSourceKind::WebSocket,
-                )
-                .await
-                .is_err()
-            {
-                break 'session "wake_failed";
-            }
-            let Some(mut new_up) = self.reconnect().await else {
-                break 'session "reattach_failed";
-            };
-            if tokio::io::AsyncWriteExt::write_all(&mut new_up, &buffered)
-                .await
-                .is_err()
-                || tokio::io::AsyncWriteExt::flush(&mut new_up).await.is_err()
-            {
-                break 'session "reattach_failed";
-            }
-            if !self.hibernation.enabled {
-                let Some(next_guard) = self
-                    .runtime
-                    .endpoint_slot(&self.worker_id)
-                    .and_then(|slot| slot.acquire())
-                else {
-                    break 'session "reattach_guard";
-                };
-                guard = Some(next_guard);
-            }
-            upstream = Some(new_up);
-            ws_outcome(w, "reattached");
-            continue 'session;
-        };
+        let reason = pump_relay(
+            &mut client,
+            &mut upstream,
+            started,
+            last_ms.clone(),
+            idle_ms,
+            max_at,
+        )
+        .await;
         // Dropping both halves closes the sockets.
         drop(client);
         drop(upstream);
@@ -4249,89 +3965,32 @@ mod ws_tests {
         )
     }
 
-    #[test]
-    fn ws_hibernation_defaults_off_and_clamps_the_window() {
-        let base = st(8, 4);
-        assert!(!base.ws_hibernation.enabled);
-        assert_eq!(base.ws_hibernation.replay_bytes, 64 * 1024);
-        let on = base.with_ws_hibernation(true, 1);
-        assert!(on.ws_hibernation.enabled);
-        assert_eq!(on.ws_hibernation.replay_bytes, 1024);
-    }
-
-    /// Test-only client half that proves the pump is parked in `read` before
-    /// the hibernation race is injected. Without that handshake the test
-    /// would only measure whichever branch happened to be polled first.
-    struct ParkedRead {
-        inner: tokio::io::DuplexStream,
-        parked: Arc<tokio::sync::Notify>,
-    }
-
-    impl AsyncRead for ParkedRead {
-        fn poll_read(
-            self: Pin<&mut Self>,
-            cx: &mut Context<'_>,
-            buf: &mut ReadBuf<'_>,
-        ) -> Poll<io::Result<()>> {
-            let this = self.get_mut();
-            let poll = Pin::new(&mut this.inner).poll_read(cx, buf);
-            if poll.is_pending() {
-                this.parked.notify_one();
-            }
-            poll
-        }
-    }
-
-    impl AsyncWrite for ParkedRead {
-        fn poll_write(
-            self: Pin<&mut Self>,
-            cx: &mut Context<'_>,
-            buf: &[u8],
-        ) -> Poll<io::Result<usize>> {
-            Pin::new(&mut self.get_mut().inner).poll_write(cx, buf)
-        }
-
-        fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-            Pin::new(&mut self.get_mut().inner).poll_flush(cx)
-        }
-
-        fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-            Pin::new(&mut self.get_mut().inner).poll_shutdown(cx)
-        }
-    }
-
+    /// The manual relay is terminal on the FIRST close in either
+    /// direction: an upstream EOF must end the pump even while the client
+    /// stays open. `copy_bidirectional` would keep consuming client bytes
+    /// into the dead upstream until the client left or the idle timer
+    /// fired; this pins why the pump is not copy_bidirectional.
     #[tokio::test(flavor = "current_thread")]
-    async fn pump_relay_preserves_bytes_read_as_hibernation_commits() {
-        use tokio::io::AsyncWriteExt;
-
-        let runtime = crate::supervisor::TenantRuntime::new("t");
-        runtime.test_set_state(crate::state::TenantState::Ready);
-        let (inner, mut client_peer) = tokio::io::duplex(64);
-        let parked = Arc::new(tokio::sync::Notify::new());
-        let mut client = ParkedRead {
-            inner,
-            parked: parked.clone(),
-        };
-        let (mut up, _up_peer) = tokio::io::duplex(64);
+    async fn pump_relay_upstream_eof_ends_the_session() {
+        let (mut client, _client_peer) = tokio::io::duplex(64);
+        let (mut up, up_peer) = tokio::io::duplex(64);
         let started = Instant::now();
         let last_ms = Arc::new(AtomicU64::new(0));
         let pump = pump_relay(
             &mut client,
             &mut up,
-            &runtime,
             started,
             last_ms,
             30_000,
             tokio::time::Instant::now() + Duration::from_secs(30),
         );
-        let inject_race = async {
-            parked.notified().await;
-            runtime.test_set_state(crate::state::TenantState::Hibernated);
-            client_peer.write_all(b"after-sleep").await.unwrap();
-        };
-        let (outcome, ()) = tokio::join!(pump, inject_race);
-        assert_eq!(outcome.reason, "hibernating");
-        assert_eq!(outcome.replay_prefix, b"after-sleep");
+        // The client never writes and never closes; only the upstream EOF
+        // may end the pump.
+        drop(up_peer);
+        let reason = tokio::time::timeout(Duration::from_secs(5), pump)
+            .await
+            .expect("pump outlived the upstream EOF");
+        assert_eq!(reason, "closed");
     }
 
     #[test]

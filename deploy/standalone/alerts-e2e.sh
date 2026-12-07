@@ -68,7 +68,7 @@ curl -fsS "http://127.0.0.1:${VMALERT_PORT}/api/v1/rules" |
       if (JSON.stringify(names) !== JSON.stringify(expected)) {
         throw new Error(`unexpected rule groups: ${JSON.stringify(names)}`)
       }
-      if (rules.length !== 8) throw new Error(`expected 8 rules, got ${rules.length}`)
+      if (rules.length !== 7) throw new Error(`expected 7 rules, got ${rules.length}`)
       const alerts = rules.map((r) => r.name).sort()
       for (const name of [
         "OpenflareD1PromoteFailures",
@@ -77,7 +77,6 @@ curl -fsS "http://127.0.0.1:${VMALERT_PORT}/api/v1/rules" |
         "OpenflareDoAlarmWakeFailures",
         "OpenflareDoAlarmUnassigned",
         "OpenflareDoAlarmsStuckDue",
-        "OpenflareDoSessionsFailReattach",
         "OpenflareAlarmWakeSlow",
       ]) {
         if (!alerts.includes(name)) throw new Error(`missing rule ${name}`)

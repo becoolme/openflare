@@ -35,8 +35,11 @@ SQLite state, or WebSocket sessions, and wake them from:
    also counts active `alarm()` handlers (`pending + alarms`), so a handler that
    already cleared its alarm but is still running blocks sleep. Open sockets and
    storage transactions still keep the tenant resident.
-4. **WebSocket detach/re-attach**: either reject sleep with open sockets
-   (stage 1) or persist session metadata and reattach on wake (stage 2).
+4. **WebSocket and sleep**: reject sleep with open sockets — an open
+   socket holds the in-flight guard, so the tenant never hibernates while
+   a session is live. Ingress-level detach/reattach was implemented as an
+   experiment and removed (stage 3 below); Cloudflare-semantics
+   hibernation is workerd's native DO mechanism, not a host feature.
 5. **Workflow engine special case**: workflow DOs must wake on alarms/ops, and
    terminal retention alarms must survive sleep.
 
@@ -48,27 +51,32 @@ SQLite state, or WebSocket sessions, and wake them from:
    reads and have no alarm inside the 60s lead window. A missing/expired gate
    keeps the tenant resident.
 2. **Alarm wake**: persist earliest alarm, wake via cell-controller, re-arm.
-3. **WebSocket hibernation — implemented, opt-in, NON-CF SEMANTICS.**
-   This is connection *resurrection*, not Cloudflare hibernation: the worker
-   sees a brand-new connection after a wake (the original upgrade handshake
-   is replayed), `serializeAttachment` state does not survive, no close
-   events are synthesized for connections that die in their sleep, and —
-   because the tunnel is raw bytes — a client ping/pong keepalive causes a
-   full cold-start wake every interval, which can make the feature
-   counterproductive for real clients. Cloudflare semantics (same logical
-   connection, attachments, runtime-answered ping/pong) require the host
-   process to stay alive and are already available today through workerd's
-   NATIVE Durable-Object hibernation (`ctx.acceptWebSocket`) — that path is
-   the product direction; this ingress-level mechanism remains experimental
-   and may be removed. With
-   `ingress.websocket.hibernation = true`, the ingress holds the client socket
-   while workerd stops, releases the in-flight guard, buffers client frames up
-   to `hibernationReplayBytes`, and on the next frame wakes the tenant and
-   reattaches through a fresh upstream handshake. Overflow refuses the sleep
-   (fail safe). Server frames emitted during the stop window are not buffered.
-   The replay/detach state machine is unit-tested and
-   `of-host/tests/s2z_hibernate_workerd.rs` covers a real-workerd
-   sleep → client-frame reattach round trip.
+3. **WebSocket hibernation — REMOVED (decision: the experimental
+   detach/reattach path is gone).** The ingress-level mechanism held the
+   client socket across tenant sleep and reattached through a replayed
+   upstream handshake. It was excised because a transparent byte tunnel
+   cannot meet the platform's correctness bar for a proxied WebSocket:
+   frames in flight in EITHER direction at the commit point are silently
+   lost (the pump stops forwarding the instant hibernation commits, so
+   server frames already written are dropped, and client frames already
+   written into the dying upstream may never be consumed), while the
+   client connection stays open — the loss is invisible to both peers,
+   breaking the reliable-ordered-transport contract a WebSocket client is
+   entitled to assume. WebSocket has no acknowledgement layer a tunnel
+   could use to checkpoint the stream, so the defect is architectural,
+   not implementational; the resurrected upstream was also a brand-new
+   connection with none of the application's state (non-Cloudflare
+   semantics by design), and a client ping/pong keepalive forced a full
+   cold-start wake every interval. Cloudflare semantics (same logical
+   connection, attachments, runtime-answered ping/pong) are available
+   today through workerd's NATIVE Durable-Object hibernation
+   (`ctx.acceptWebSocket`), which needs no host configuration — that is
+   the product direction. The `ingress.websocket.hibernation` and
+   `hibernationReplayBytes` config keys no longer exist; a config that
+   still carries them fails to load (unknown key) rather than silently
+   downgrading to resident sessions. An open WebSocket now always pins
+   the tenant resident for the session's lifetime (the in-flight guard
+   is held), and `of-host/tests/hibernate_ws.rs` pins exactly that.
 4. **Automatic policy — implemented, opt-in** via `[scaleToZero.auto]`
    (`of-host/src/config.rs`, mechanisms in `of-host/src/hibernate.rs`):
    - **Adaptive idle window**: `AutoState` doubles the window after a
@@ -106,5 +114,5 @@ SQLite state, or WebSocket sessions, and wake them from:
 
 - Alarm during sleep fires after wake exactly once.
 - HTTP/cron/queue wake races with alarm wake (single generation).
-- Open WebSocket prevents sleep in stage 1.
+- Open WebSocket prevents sleep (in-flight guard held for the session).
 - Workflow retention alarm still deletes state after sleep/wake.

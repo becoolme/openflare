@@ -1,8 +1,9 @@
 //! Native workerd Durable Object WebSocket hibernation, end to end.
 //!
-//! This is the CF-semantics path: the ingress websocket hibernation
-//! experiment stays OFF, so the open client websocket pins the tenant
-//! through the normal in-flight guard. Inside that resident workerd
+//! This is the CF-semantics path: the open client websocket pins the
+//! tenant through the normal in-flight guard (the ingress-level
+//! detach/reattach experiment was removed — see `docs/do-hibernation.md`
+//! stage 3). Inside that resident workerd
 //! process, however, `ctx.acceptWebSocket` must let the Durable Object
 //! itself hibernate after workerd's roughly ten second inactivity window.
 //! A later application message must rerun the constructor, restore the
@@ -651,9 +652,10 @@ async fn native_do_ws_hibernates_in_process_while_tenant_stays_resident() {
     let pid = rt.active_pid();
     assert!(pid > 0 && pid_alive(pid), "workerd up, pid={pid}");
 
-    // Deliberately no `.with_ws_hibernation(true, ...)`: the ingress keeps
-    // its default CF-incompatible experimental path OFF. The tunnel holds
-    // the ordinary in-flight guard for the whole websocket session.
+    // The ingress holds the ordinary in-flight guard for the whole
+    // websocket session (the experimental detach/reattach path was
+    // removed — see docs/do-hibernation.md stage 3), so the tenant stays
+    // resident and only workerd's NATIVE in-process eviction runs here.
     let ingress = ingress_for(&rt);
     let ig = start_ingress(&ingress).await;
     let mut ws = WsClient::connect(ig.addr).await;

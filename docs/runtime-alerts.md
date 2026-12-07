@@ -23,11 +23,6 @@ Rules live in `deploy/alerts/openflare-runtime.yaml`; the drill for D1 is
 - **AlarmsStuckDue**: the index still has due entries but no successful wake.
   Check the pod control listener, the `WakeSourceKind::Alarm` wake metric and
   the class `_cf_ALARM` scan.
-- **DoSessionsFailReattach**: check
-  `of_host_ws_session_end_total{reason=...}` and ingress logs; a replay
-  overflow means the bounded window is too small for that workload, not that
-  data was truncated. Increase `hibernationReplayBytes` or keep those tenants
-  resident.
 
 ## Scale-to-zero / alarm wake latency
 
