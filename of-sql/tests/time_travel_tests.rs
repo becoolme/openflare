@@ -394,3 +394,230 @@ fn dry_run_does_not_need_writer_stopped() {
     assert!(outcome.dry_run);
     assert!(outcome.resolved_lsn > 0);
 }
+
+fn rows(path: &std::path::Path) -> Vec<i64> {
+    let conn = rusqlite::Connection::open(path).unwrap();
+    let mut st = conn.prepare("SELECT v FROM t ORDER BY v").unwrap();
+    st.query_map([], |r| r.get::<_, i64>(0))
+        .unwrap()
+        .map(|r| r.unwrap())
+        .collect()
+}
+
+/// Issue #311 regression: after a time-travel restore republishes the database image under a
+/// fresh epoch, restoring the undo bookmark (`previousBookmark`, pointing at the pre-restore
+/// head written under the earlier epoch) must reproduce the pre-restore state exactly. The
+/// segments anchoring the undo chain are committed history inside the retention window --
+/// the restore must not collect them as orphans, and replay must follow the epoch chain
+/// across the boundary.
+#[test]
+fn undo_bookmark_restores_the_pre_restore_head_across_epochs() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store: Arc<MemoryStore> = Arc::new(MemoryStore::new());
+    let clock = Arc::new(TestClock::new(1_000_000));
+    let root = tmp.path().join("writer");
+    // No checkpoints: every restore replays the raw segment chain, so segment retention
+    // is strictly necessary for undo to work (the strongest form of the invariant).
+    let p = Arc::new(
+        Persister::new(
+            store.clone() as Arc<dyn ObjectStore>,
+            cfg(0),
+            clock.clone(),
+            root.clone(),
+            D1,
+        )
+        .with_time_travel_retention(7 * 24 * 60 * 60 * 1000),
+    );
+    let reg = registry(root.clone(), p.clone());
+    let e = reg.get(D1, DB).unwrap();
+    write(&e, "CREATE TABLE t(v INTEGER)"); // lsn 1
+    write(&e, "INSERT INTO t VALUES (1)"); // lsn 2
+    write(&e, "INSERT INTO t VALUES (2)"); // lsn 3 -- state A
+    let a_lsn = e.commit_lsn();
+    write(&e, "INSERT INTO t VALUES (3)"); // lsn 4
+    write(&e, "INSERT INTO t VALUES (4)"); // lsn 5
+    write(&e, "INSERT INTO t VALUES (5)"); // lsn 6 -- state B
+    let b_lsn = e.commit_lsn();
+    let b_epoch = e.lease_epoch();
+    assert_eq!((a_lsn, b_lsn, b_epoch), (3, 6, 1));
+    e.release_lease();
+    drop(e);
+    drop(reg);
+
+    // Restore to state A through the real chain.
+    let signer = BookmarkSigner::new([9u8; 32]);
+    let bookmark_a = signer.sign(DB, b_epoch, a_lsn);
+    let first = restore(&p, DB, None, Some(&bookmark_a), Some(&signer), false).unwrap();
+    assert_eq!(first.resolved_lsn, a_lsn);
+    assert_eq!(rows(&p.db_file_path(DB)), vec![1, 2]);
+    let undo = first.previous_bookmark.expect("signer configured");
+    assert_eq!(undo, signer.sign(DB, b_epoch, b_lsn));
+
+    // The undo chain is committed history: the segments behind the pre-restore head must
+    // survive the restore inside the retention window.
+    for lsn in (a_lsn + 1)..=b_lsn {
+        assert!(
+            store_get(&store, &seg::seg_key(D1, DB, b_epoch, lsn)).is_some(),
+            "segment lsn {lsn} must survive the restore (undo chain)"
+        );
+    }
+
+    // Post-restore write: state C = A + c1.
+    let reg2 = registry(root.clone(), p.clone());
+    let e2 = reg2.get(D1, DB).unwrap();
+    write(&e2, "INSERT INTO t VALUES (99)");
+    assert_eq!(rows(&p.db_file_path(DB)), vec![1, 2, 99]);
+    let c_epoch = e2.lease_epoch();
+    let c_lsn = e2.commit_lsn();
+    e2.release_lease();
+    drop(e2);
+    drop(reg2);
+
+    // The undo restore: exact pre-restore head B; the post-restore write disappears.
+    let second = restore(&p, DB, None, Some(&undo), Some(&signer), false).unwrap();
+    assert_eq!(second.resolved_lsn, b_lsn);
+    assert_eq!(
+        rows(&p.db_file_path(DB)),
+        vec![1, 2, 3, 4, 5],
+        "undo restores state B exactly"
+    );
+
+    // Writer-side cold open (the failure mode of issue #311): with the local image wiped,
+    // the next writer claim must rebuild exactly state B from the object store alone and
+    // resume writes on top of the undo-restored head.
+    let db_dir = p.db_file_path(DB).parent().unwrap().to_path_buf();
+    std::fs::remove_dir_all(&db_dir).unwrap();
+    let reg3 = registry(root.clone(), p.clone());
+    let e3 = reg3.get(D1, DB).unwrap();
+    assert_eq!(
+        rows(&p.db_file_path(DB)),
+        vec![1, 2, 3, 4, 5],
+        "writer cold-opens state B from the object store"
+    );
+    e3.release_lease();
+    drop(e3);
+    drop(reg3);
+
+    // Undo-of-undo: the undo restore's own previous bookmark points at state C, whose
+    // head segment was written under a later epoch than the undo target -- replay must
+    // resolve epoch per lsn across multiple epoch boundaries.
+    let redo = second.previous_bookmark.expect("signer configured");
+    assert_eq!(redo, signer.sign(DB, c_epoch, c_lsn));
+    let third = restore(&p, DB, None, Some(&redo), Some(&signer), false).unwrap();
+    assert_eq!(third.resolved_lsn, c_lsn);
+    assert_eq!(
+        rows(&p.db_file_path(DB)),
+        vec![1, 2, 99],
+        "undo-of-undo restores state C exactly"
+    );
+}
+
+/// Same undo chain with checkpoints enabled: the undo target is reached by a snapshot
+/// baseline plus a segment tail that crosses the epoch boundary.
+#[test]
+fn undo_bookmark_with_checkpoint_baselines() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store: Arc<MemoryStore> = Arc::new(MemoryStore::new());
+    let clock = Arc::new(TestClock::new(1_000_000));
+    let root = tmp.path().join("writer");
+    let p = Arc::new(
+        Persister::new(
+            store.clone() as Arc<dyn ObjectStore>,
+            cfg(2),
+            clock.clone(),
+            root.clone(),
+            D1,
+        )
+        .with_time_travel_retention(7 * 24 * 60 * 60 * 1000),
+    );
+    let reg = registry(root.clone(), p.clone());
+    let e = reg.get(D1, DB).unwrap();
+    write(&e, "CREATE TABLE t(v INTEGER)"); // lsn 1
+    write(&e, "INSERT INTO t VALUES (1)"); // lsn 2 (checkpoint)
+    write(&e, "INSERT INTO t VALUES (2)"); // lsn 3 -- state A
+    let a_lsn = e.commit_lsn();
+    write(&e, "INSERT INTO t VALUES (3)"); // lsn 4 (checkpoint)
+    write(&e, "INSERT INTO t VALUES (4)"); // lsn 5
+    write(&e, "INSERT INTO t VALUES (5)"); // lsn 6 (checkpoint)
+    write(&e, "INSERT INTO t VALUES (6)"); // lsn 7 -- state B, needs the lsn-7 segment tail
+    let b_lsn = e.commit_lsn();
+    let b_epoch = e.lease_epoch();
+    assert_eq!((a_lsn, b_lsn), (3, 7));
+    e.release_lease();
+    drop(e);
+    drop(reg);
+
+    let signer = BookmarkSigner::new([11u8; 32]);
+    let bookmark_a = signer.sign(DB, b_epoch, a_lsn);
+    let first = restore(&p, DB, None, Some(&bookmark_a), Some(&signer), false).unwrap();
+    assert_eq!(rows(&p.db_file_path(DB)), vec![1, 2]);
+    let undo = first.previous_bookmark.expect("signer configured");
+
+    // Undo: baseline snapshot at lsn 6 plus the epoch-1 segment at lsn 7.
+    let second = restore(&p, DB, None, Some(&undo), Some(&signer), false).unwrap();
+    assert_eq!(second.resolved_lsn, b_lsn);
+    assert_eq!(rows(&p.db_file_path(DB)), vec![1, 2, 3, 4, 5, 6]);
+}
+
+/// Replay must follow the epoch chain across a writer-takeover boundary inside one restore:
+/// segments written under epoch 1 and epoch 2 with no snapshot in between are one contiguous
+/// chain, and the undo bookmark of a restore to before the takeover resolves across it.
+#[test]
+fn undo_replays_a_chain_split_across_a_takeover_boundary() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store: Arc<MemoryStore> = Arc::new(MemoryStore::new());
+    let clock = Arc::new(TestClock::new(1_000_000));
+    let root = tmp.path().join("writer");
+    let p = Arc::new(
+        Persister::new(
+            store.clone() as Arc<dyn ObjectStore>,
+            cfg(0),
+            clock.clone(),
+            root.clone(),
+            D1,
+        )
+        .with_time_travel_retention(7 * 24 * 60 * 60 * 1000),
+    );
+    let reg = registry(root.clone(), p.clone());
+    let e = reg.get(D1, DB).unwrap();
+    write(&e, "CREATE TABLE t(v INTEGER)"); // lsn 1, epoch 1
+    write(&e, "INSERT INTO t VALUES (1)"); // lsn 2
+    write(&e, "INSERT INTO t VALUES (2)"); // lsn 3 -- state A (epoch 1)
+    let a_lsn = e.commit_lsn();
+    write(&e, "INSERT INTO t VALUES (3)"); // lsn 4 -- last epoch-1 commit
+    e.release_lease();
+    drop(e);
+    drop(reg);
+
+    // Writer restart: takeover epoch 2, segments continue at lsn 5 under the new epoch.
+    let reg2 = registry(root.clone(), p.clone());
+    let e2 = reg2.get(D1, DB).unwrap();
+    let epoch2 = e2.lease_epoch();
+    assert_eq!(epoch2, 2);
+    write(&e2, "INSERT INTO t VALUES (4)"); // lsn 5, epoch 2
+    write(&e2, "INSERT INTO t VALUES (5)"); // lsn 6, epoch 2 -- state B
+    let b_lsn = e2.commit_lsn();
+    assert_eq!(b_lsn, 6);
+    e2.release_lease();
+    drop(e2);
+    drop(reg2);
+
+    // Restore to state A (before the takeover), then undo: replaying to B crosses the
+    // epoch boundary mid-chain (segments 1-4 under epoch 1, 5-6 under epoch 2, no
+    // snapshot in between).
+    let signer = BookmarkSigner::new([13u8; 32]);
+    let bookmark_a = signer.sign(DB, 1, a_lsn);
+    let first = restore(&p, DB, None, Some(&bookmark_a), Some(&signer), false).unwrap();
+    assert_eq!(rows(&p.db_file_path(DB)), vec![1, 2]);
+    let undo = first.previous_bookmark.expect("signer configured");
+    assert_eq!(undo, signer.sign(DB, epoch2, b_lsn));
+
+    let second = restore(&p, DB, None, Some(&undo), Some(&signer), false).unwrap();
+    assert_eq!(second.resolved_lsn, b_lsn);
+    assert_eq!(second.resolved_epoch, epoch2);
+    assert_eq!(
+        rows(&p.db_file_path(DB)),
+        vec![1, 2, 3, 4, 5],
+        "cross-epoch chain replay restores state B exactly"
+    );
+}

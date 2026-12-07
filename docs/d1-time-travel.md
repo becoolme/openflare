@@ -149,6 +149,10 @@ but an operator running concurrent promotion and time travel can still race the 
 - timeline flushes independently of checkpoints;
 - restore by time, by signed bookmark, and re-restore of the produced bookmark;
 - continuation after restore uses `newLsn + 1` and the new epoch;
+- undo of a restore through `previousBookmark` reproduces the pre-restore head exactly
+  (including undo-of-undo, checkpoint baselines, chains split across a takeover boundary,
+  and the writer cold-open from a bare local root) -- the segments behind the pre-restore
+  head survive the restore inside the retention window (issue #311);
 - dry run leaves the manifest and local image untouched;
 - a live writer lock is refused;
 - retention keeps the in-window snapshots plus one baseline and replays from the right segment.

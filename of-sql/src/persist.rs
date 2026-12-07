@@ -1298,11 +1298,28 @@ impl Persister {
             },
         )?;
         // Lazy orphan segment GC (best-effort).
+        //
+        // Committed-history invariant: the GC watermark/chain/baseline are the **manifest
+        // state** (the lease handle), never the restore plan. The plan target `up_to_lsn`
+        // is a replay position, not a durability statement: a Time Travel restore replays
+        // to a historical lsn while the committed head `handle.lsn` stays put (the lsn
+        // never rolls back -- the restored image is later published as a NEW commit).
+        // Every segment in `(target, head]` remains committed history that bookmarks and
+        // time-based restores inside the retention window can still point at -- most
+        // immediately `previousBookmark`, the undo of this very restore. Watermarking GC
+        // with the target would misclassify all of it as "beyond committed" orphans and
+        // destroy the undo chain inside the retention window (issue #311). In the writer
+        // recovery path `handle.lsn == plan.up_to_lsn`, so this is exactly the old
+        // behaviour there; the paths differ only for Time Travel.
+        debug_assert!(
+            handle.lsn >= plan.up_to_lsn,
+            "restore target never exceeds the committed head"
+        );
         self.gc_orphans(
             database_id,
-            plan.up_to_lsn,
-            &plan.chain,
-            plan.snapshot.as_ref().map(|s| s.lsn).unwrap_or(0),
+            handle.lsn,
+            &handle.chain,
+            handle.snapshot.as_ref().map(|s| s.lsn).unwrap_or(0),
         );
         Ok(())
     }
