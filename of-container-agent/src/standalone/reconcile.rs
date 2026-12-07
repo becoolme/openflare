@@ -35,11 +35,18 @@ use super::health::{Probe, Prober};
 use super::inputs::Inputs;
 use super::ipam::Ipam;
 use super::model::{
-    Assignment, Egress, HealthCheckDesired, RestartPolicy, StandaloneContainerDesired,
+    public_tcp_plan, Assignment, Egress, HealthCheckDesired, RestartPolicy,
+    StandaloneContainerDesired,
 };
 use super::naming;
 use super::proxy::{PortKey, ProxyRegistry};
-use super::status::{ContainerStatus, InstanceStatus, StatusFile, StatusWriter};
+use super::public_tcp::{
+    exposure_status, read_ingress_status, PublicTcpMap, PublicTcpMapEntry, PublicTcpMapWriter,
+    PUBLIC_TCP_VERSION,
+};
+use super::status::{
+    ContainerStatus, InstanceStatus, PublicTcpExposureStatus, StatusFile, StatusWriter,
+};
 use super::tar::{self, TarFile};
 use super::{Mode, RunnerConfig, ASSIGNMENT_FILE, IPAM_FILE, STATUS_FILE};
 use crate::firewall::standalone::{FirewallApi, FirewallNetwork};
@@ -115,6 +122,7 @@ pub struct Runner<D, F, P> {
     proxy: ProxyRegistry,
     status: StatusWriter,
     gateway: Option<GatewayMapWriter>,
+    public_tcp: Option<PublicTcpMapWriter>,
     assignment: Option<Assignment>,
     assignment_error: Option<String>,
     inputs: Inputs,
@@ -142,6 +150,10 @@ impl<D: DockerApi, F: FirewallApi, P: Prober> Runner<D, F, P> {
         let proxy = ProxyRegistry::new(config.runtime_dir.clone(), config.socket_gid);
         let status = StatusWriter::new(&config.standalone_dir.join(STATUS_FILE));
         let gateway = config.gateway_map_dir.as_deref().map(GatewayMapWriter::new);
+        let public_tcp = config
+            .public_tcp_dir
+            .as_deref()
+            .map(PublicTcpMapWriter::new);
         Self {
             config,
             docker,
@@ -151,6 +163,7 @@ impl<D: DockerApi, F: FirewallApi, P: Prober> Runner<D, F, P> {
             proxy,
             status,
             gateway,
+            public_tcp,
             assignment: None,
             assignment_error: None,
             inputs: Inputs::default(),
@@ -301,7 +314,8 @@ impl<D: DockerApi, F: FirewallApi, P: Prober> Runner<D, F, P> {
         if let Err(error) = self.sync_firewall(&egress).await {
             tracing::warn!(%error, "firewall sync failed");
         }
-        self.write_status_for(&assignment, &desired);
+        let exposures = self.write_public_tcp_map(&assignment);
+        self.write_status_for(&assignment, &desired, exposures);
         self.write_gateway_map(&assignment, &desired);
     }
 
@@ -1010,6 +1024,7 @@ impl<D: DockerApi, F: FirewallApi, P: Prober> Runner<D, F, P> {
         &mut self,
         assignment: &Assignment,
         desired: &BTreeMap<Key, &StandaloneContainerDesired>,
+        mut exposures: BTreeMap<Key, Vec<PublicTcpExposureStatus>>,
     ) {
         let containers = desired
             .iter()
@@ -1042,6 +1057,7 @@ impl<D: DockerApi, F: FirewallApi, P: Prober> Runner<D, F, P> {
                     ready_replicas: ready,
                     error: state.and_then(|s| s.error.clone()),
                     instances,
+                    public_tcp: exposures.remove(key).unwrap_or_default(),
                 }
             })
             .collect();
@@ -1121,6 +1137,41 @@ impl<D: DockerApi, F: FirewallApi, P: Prober> Runner<D, F, P> {
             version: MAP_VERSION,
             networks,
         }
+    }
+
+    /// Writes `public-tcp.json` (when public TCP is enabled on this cell)
+    /// and returns each container's exposure states for the status file.
+    fn write_public_tcp_map(
+        &mut self,
+        assignment: &Assignment,
+    ) -> BTreeMap<Key, Vec<PublicTcpExposureStatus>> {
+        let (accepted, rejected) = public_tcp_plan(assignment);
+        if let Some(writer) = self.public_tcp.as_mut() {
+            let entries = accepted
+                .iter()
+                .map(|e| PublicTcpMapEntry {
+                    host_port: e.host_port,
+                    tenant_id: e.tenant_id.clone(),
+                    container_id: e.container_id.clone(),
+                    port_name: e.port_name.clone(),
+                    socket: self.proxy.socket_path(&PortKey {
+                        tenant_id: e.tenant_id.clone(),
+                        container_id: e.container_id.clone(),
+                        port_name: e.port_name.clone(),
+                    }),
+                    allow_cidrs: e.allow_cidrs.clone(),
+                })
+                .collect();
+            let map = PublicTcpMap {
+                version: PUBLIC_TCP_VERSION,
+                entries,
+            };
+            if let Err(error) = writer.write(map) {
+                tracing::warn!(%error, "public tcp map write failed");
+            }
+        }
+        let ingress = read_ingress_status(self.config.public_tcp_status_file.as_deref());
+        exposure_status(self.public_tcp.is_some(), &accepted, &rejected, &ingress)
     }
 
     fn write_gateway_map(
@@ -1378,6 +1429,81 @@ mod tests {
             .set_assignment(assignment(vec![]), Inputs::default());
         h.tick(Duration::ZERO).await;
         assert!(read().networks.is_empty());
+    }
+
+    #[tokio::test]
+    async fn public_tcp_map_and_status() {
+        use crate::standalone::model::{PortDesired, PortProtocol, PublicTcpDesired};
+        use crate::standalone::public_tcp::PUBLIC_TCP_MAP_FILE;
+        use of_container_gateway::public_tcp::{PublicTcpStatus, PublicTcpStatusEntry};
+        let map_dir = tempfile::tempdir().unwrap();
+        let status_file = map_dir.path().join("ingress-status.json");
+        let (dir, file) = (map_dir.path().to_path_buf(), status_file.clone());
+        let mut h = Harness::with_config(|config| {
+            config.public_tcp_dir = Some(dir);
+            config.public_tcp_status_file = Some(file);
+        });
+        let mut pg = container("c1", "d1");
+        pg.ports.push(PortDesired {
+            name: "pg".into(),
+            container_port: 5432,
+            protocol: PortProtocol::Tcp,
+        });
+        pg.public_tcp = vec![
+            PublicTcpDesired {
+                port_name: "pg".into(),
+                host_port: 20000,
+                allow_cidrs: vec!["0.0.0.0/0".into()],
+            },
+            PublicTcpDesired {
+                port_name: "http".into(),
+                host_port: 20001,
+                allow_cidrs: vec!["0.0.0.0/0".into()],
+            },
+        ];
+        h.runner
+            .set_assignment(assignment(vec![pg]), Inputs::default());
+        h.tick(Duration::ZERO).await;
+
+        let bytes = std::fs::read(map_dir.path().join(PUBLIC_TCP_MAP_FILE)).unwrap();
+        let map = PublicTcpMap::parse(&bytes).unwrap();
+        assert_eq!(map.entries.len(), 1);
+        let entry = &map.entries[0];
+        assert_eq!((entry.host_port, entry.port_name.as_str()), (20000, "pg"));
+        assert!(
+            entry.socket.exists(),
+            "per-port socket exists for tcp ports"
+        );
+
+        let status = |h: &Harness| -> serde_json::Value {
+            let path = h.runner.config.standalone_dir.join(STATUS_FILE);
+            serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap()
+        };
+        let exposures = status(&h)["containers"][0]["publicTcp"].clone();
+        assert_eq!(exposures[0]["portName"], "http");
+        assert_eq!(exposures[0]["state"], "skipped");
+        assert_eq!(exposures[1]["state"], "pending");
+
+        let ingress = PublicTcpStatus {
+            version: PUBLIC_TCP_VERSION,
+            entries: vec![PublicTcpStatusEntry {
+                host_port: 20000,
+                state: "listening".into(),
+                error: None,
+            }],
+        };
+        std::fs::write(&status_file, serde_json::to_vec(&ingress).unwrap()).unwrap();
+        h.tick(Duration::from_secs(1)).await;
+        assert_eq!(
+            status(&h)["containers"][0]["publicTcp"][1]["state"],
+            "listening"
+        );
+
+        h.runner
+            .set_assignment(assignment(vec![]), Inputs::default());
+        h.tick(Duration::ZERO).await;
+        let bytes = std::fs::read(map_dir.path().join(PUBLIC_TCP_MAP_FILE)).unwrap();
+        assert!(PublicTcpMap::parse(&bytes).unwrap().entries.is_empty());
     }
 
     #[tokio::test]

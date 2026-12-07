@@ -26,6 +26,7 @@ pub mod logs;
 pub mod model;
 pub mod naming;
 pub mod proxy;
+pub mod public_tcp;
 pub mod reconcile;
 pub mod status;
 pub mod tar;
@@ -82,6 +83,11 @@ pub struct RunnerConfig {
     pub dns: Vec<std::net::Ipv4Addr>,
     /// Directory for `of-container-gateway`'s map (`None` = no gateway).
     pub gateway_map_dir: Option<PathBuf>,
+    /// Directory for `of-tcp-ingress`'s `public-tcp.json` (`None` = public
+    /// TCP not enabled on this cell; exposures report `unavailable`).
+    pub public_tcp_dir: Option<PathBuf>,
+    /// `of-tcp-ingress`'s `public-tcp-status.json` (read-only here).
+    pub public_tcp_status_file: Option<PathBuf>,
     /// Readiness delay for containers without a health check.
     pub default_start_grace: Duration,
 }
@@ -109,6 +115,16 @@ impl RunnerConfig {
             self.gateway_map_dir
                 .as_ref()
                 .map(|dir| ("gateway map dir", dir)),
+        )
+        .chain(
+            self.public_tcp_dir
+                .as_ref()
+                .map(|dir| ("public tcp dir", dir)),
+        )
+        .chain(
+            self.public_tcp_status_file
+                .as_ref()
+                .map(|file| ("public tcp status file", file)),
         ) {
             if !path.is_absolute() {
                 return Err(format!("{label} must be absolute"));
@@ -202,6 +218,8 @@ pub mod tests {
             manage_firewall: true,
             dns: vec![],
             gateway_map_dir: None,
+            public_tcp_dir: None,
+            public_tcp_status_file: None,
             default_start_grace: Duration::from_secs(5),
         }
     }

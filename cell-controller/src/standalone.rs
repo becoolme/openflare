@@ -25,6 +25,49 @@ use std::path::PathBuf;
 pub struct StandaloneConfig {
     /// Runner delivery dir (`assignment.json` is written here).
     pub dir: PathBuf,
+    /// `[standalone.public_tcp]`: set only where `of-tcp-ingress` runs.
+    #[serde(default)]
+    pub public_tcp: Option<PublicTcpConfig>,
+}
+
+/// Largest host port pool a cell may declare (one listener per port).
+pub const MAX_PUBLIC_TCP_POOL: u32 = 8192;
+
+/// `[standalone.public_tcp]`: what clients connect to and which host ports
+/// the control plane may hand out.
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct PublicTcpConfig {
+    /// Public IP or DNS-only host name.
+    pub address: String,
+    pub port_min: u16,
+    pub port_max: u16,
+}
+
+impl PublicTcpConfig {
+    pub fn validate(&self) -> Result<(), String> {
+        let address = self.address.trim();
+        let host_ok = address.parse::<std::net::IpAddr>().is_ok()
+            || (!address.is_empty()
+                && address.len() <= 253
+                && address.split('.').all(|l| {
+                    !l.is_empty()
+                        && l.len() <= 63
+                        && l.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+                }));
+        if !host_ok || address != self.address {
+            return Err("[standalone.public_tcp] address must be an IP or host name".into());
+        }
+        if self.port_min < 1024 || self.port_min > self.port_max {
+            return Err("[standalone.public_tcp] needs 1024 <= port_min <= port_max".into());
+        }
+        if u32::from(self.port_max - self.port_min) + 1 > MAX_PUBLIC_TCP_POOL {
+            return Err(format!(
+                "[standalone.public_tcp] pool larger than {MAX_PUBLIC_TCP_POOL} ports"
+            ));
+        }
+        Ok(())
+    }
 }
 
 /// File name inside [`StandaloneConfig::dir`].
@@ -278,5 +321,32 @@ mod tests {
         let ok: StandaloneConfig = toml::from_str("dir = \"/run/openflare/standalone\"").unwrap();
         assert_eq!(ok.dir, PathBuf::from("/run/openflare/standalone"));
         assert!(toml::from_str::<StandaloneConfig>("dir = \"/x\"\nextra = 1").is_err());
+    }
+
+    #[test]
+    fn public_tcp_config_parses_and_validates() {
+        let config: StandaloneConfig = toml::from_str(
+            "dir = \"/var/lib/s\"\n[public_tcp]\naddress = \"203.0.113.10\"\nport_min = 20000\nport_max = 20999\n",
+        )
+        .unwrap();
+        let public_tcp = config.public_tcp.unwrap();
+        assert!(public_tcp.validate().is_ok());
+        let bad = |address: &str, min: u16, max: u16| {
+            PublicTcpConfig {
+                address: address.into(),
+                port_min: min,
+                port_max: max,
+            }
+            .validate()
+            .is_err()
+        };
+        assert!(!bad("db.example.com", 20000, 20000));
+        assert!(bad("", 20000, 20999));
+        assert!(bad("a b", 20000, 20999));
+        assert!(bad("203.0.113.10", 80, 20999));
+        assert!(bad("203.0.113.10", 21000, 20999));
+        assert!(bad("203.0.113.10", 20000, 40000));
+        let plain: StandaloneConfig = toml::from_str("dir = \"/var/lib/s\"\n").unwrap();
+        assert!(plain.public_tcp.is_none());
     }
 }

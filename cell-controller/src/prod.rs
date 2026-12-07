@@ -455,6 +455,13 @@ pub fn build_controller(
     manifests: Option<Arc<dyn ManifestApplier>>,
     capabilities: crate::ack::AckCapabilities,
 ) -> Result<CellController, String> {
+    if let Some(public_tcp) = config
+        .standalone
+        .as_ref()
+        .and_then(|s| s.public_tcp.as_ref())
+    {
+        public_tcp.validate()?;
+    }
     let (fence, verifier) = restore_fence(config)?;
     // T14/S3: MVP escape hatch — running WITHOUT an egress NetworkPolicy
     // is a documented, opt-in configuration, never a silent default.

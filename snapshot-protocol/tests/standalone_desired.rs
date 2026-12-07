@@ -415,3 +415,119 @@ fn container_deletions_are_validated() {
     p["containerDeletions"][0]["containerId"] = json!("bad id/");
     assert!(check(&p).is_err());
 }
+
+fn with_tcp_port(p: &mut Value) {
+    ctr(p)["ports"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"name": "pg", "containerPort": 5432, "protocol": "tcp"}));
+}
+
+#[test]
+fn public_tcp_roundtrips_and_is_omitted_when_empty() {
+    let mut p = payload();
+    with_tcp_port(&mut p);
+    ctr(&mut p)["publicTcp"] = json!([
+        {"portName": "pg", "hostPort": 20003, "allowCidrs": ["198.51.100.7/32", "2001:db8::/32"]}
+    ]);
+    let d = check(&p).unwrap();
+    let c = &d.tenants[0].standalone_containers[0];
+    assert_eq!(c.public_tcp[0].host_port, 20003);
+    assert_eq!(c.public_tcp[0].entry_error(&c.ports), None);
+    assert_eq!(serde_json::to_value(&d).unwrap(), p);
+    let plain = serde_json::to_value(check(&payload()).unwrap()).unwrap();
+    assert!(plain["tenants"][0]["standaloneContainers"][0]
+        .get("publicTcp")
+        .is_none());
+}
+
+#[test]
+fn tcp_ports_are_never_routed_bound_or_http_probed() {
+    let cases: Vec<(&str, Mutation)> = vec![
+        (
+            "route to tcp port",
+            Box::new(|p| {
+                ctr(p)["routes"][0]["portName"] = json!("pg");
+            }),
+        ),
+        (
+            "http probe on tcp port",
+            Box::new(|p| {
+                ctr(p)["healthCheck"]["portName"] = json!("pg");
+            }),
+        ),
+        (
+            "containerService on tcp port",
+            Box::new(|p| {
+                p["tenants"][0]["workers"][0]["bindings"][0]["portName"] = json!("pg");
+            }),
+        ),
+        (
+            "publicTcp on undeclared port",
+            Box::new(|p| {
+                ctr(p)["publicTcp"] =
+                    json!([{"portName": "nope", "hostPort": 20000, "allowCidrs": ["0.0.0.0/0"]}]);
+            }),
+        ),
+    ];
+    for (label, mutate) in cases {
+        let mut p = payload();
+        with_tcp_port(&mut p);
+        mutate(&mut p);
+        assert!(check(&p).is_err(), "{label} must be rejected");
+    }
+    // A tcp probe on a tcp port is fine.
+    let mut p = payload();
+    with_tcp_port(&mut p);
+    ctr(&mut p)["healthCheck"] = json!({
+        "kind": "tcp", "portName": "pg",
+        "intervalSecs": 10, "timeoutSecs": 5, "retries": 3, "startPeriodSecs": 30
+    });
+    check(&p).unwrap();
+}
+
+#[test]
+fn public_tcp_entry_errors_do_not_reject_the_payload() {
+    // Entry-level problems are the runtime's skip-and-report, not a
+    // payload rejection that would stop every container of the cell.
+    for entry in [
+        json!({"portName": "http", "hostPort": 20000, "allowCidrs": ["0.0.0.0/0"]}),
+        json!({"portName": "pg", "hostPort": 80, "allowCidrs": ["0.0.0.0/0"]}),
+        json!({"portName": "pg", "hostPort": 20000, "allowCidrs": []}),
+        json!({"portName": "pg", "hostPort": 20000, "allowCidrs": ["10.0.0.1/8"]}),
+        json!({"portName": "pg", "hostPort": 20000, "allowCidrs": ["nope"]}),
+    ] {
+        let mut p = payload();
+        with_tcp_port(&mut p);
+        ctr(&mut p)["publicTcp"] = json!([entry.clone()]);
+        let d = check(&p).unwrap();
+        let c = &d.tenants[0].standalone_containers[0];
+        assert!(c.public_tcp[0].entry_error(&c.ports).is_some(), "{entry}");
+    }
+}
+
+#[test]
+fn cidr_parsing() {
+    use snapshot_protocol::compute_desired::parse_cidr;
+    for ok in [
+        "0.0.0.0/0",
+        "198.51.100.7/32",
+        "10.0.0.0/8",
+        "::/0",
+        "2001:db8::/32",
+        "::1/128",
+    ] {
+        assert!(parse_cidr(ok).is_some(), "{ok}");
+    }
+    for bad in [
+        "10.0.0.1/8",
+        "10.0.0.0",
+        "10.0.0.0/33",
+        "::/129",
+        "a/1",
+        "1.2.3.4/+1",
+        "1.2.3.4/",
+    ] {
+        assert!(parse_cidr(bad).is_none(), "{bad}");
+    }
+}

@@ -9,7 +9,7 @@ license = "MIT"
 default = ["server"]
 # The listeners and the binary. The runner depends on this crate with
 # `default-features = false` for the map types only.
-server = ["dep:bytes", "dep:http-body-util", "dep:hyper", "dep:hyper-util", "dep:tokio", "dep:tracing", "dep:tracing-subscriber"]
+server = ["dep:bytes", "dep:http-body-util", "dep:hyper", "dep:hyper-util", "dep:socket2", "dep:tokio", "dep:tracing", "dep:tracing-subscriber"]
 
 [dependencies]
 serde = { version = "1", features = ["derive"] }
@@ -19,6 +19,7 @@ bytes = { version = "1", optional = true }
 http-body-util = { version = "0.1", optional = true }
 hyper = { version = "1", features = ["client", "http1", "server"], optional = true }
 hyper-util = { version = "0.1", features = ["tokio"], optional = true }
+socket2 = { version = "0.6", features = ["all"], optional = true }
 tokio = { version = "1", features = ["io-util", "macros", "net", "rt-multi-thread", "signal", "sync", "time"], optional = true }
 tracing = { version = "0.1", optional = true }
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json"], optional = true }
@@ -30,4 +31,9 @@ tokio = { version = "1", features = ["full"] }
 [[bin]]
 name = "of-container-gateway"
 path = "src/bin/of-container-gateway.rs"
+required-features = ["server"]
+
+[[bin]]
+name = "of-tcp-ingress"
+path = "src/bin/of-tcp-ingress.rs"
 required-features = ["server"]
