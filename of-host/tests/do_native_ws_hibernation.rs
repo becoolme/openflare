@@ -307,6 +307,7 @@ fn render_spec(fx: &Fixture, p_w1: u16, p_wu: u16, gen: u64) -> Rendered {
         )]),
         qconsumer_endpoints: BTreeMap::new(),
         wfops_endpoints: BTreeMap::new(),
+        images_endpoints: BTreeMap::new(),
         cron_endpoints: BTreeMap::from([(
             W1.to_string(),
             WorkerEndpoint::Tcp(format!("127.0.0.1:{cron_port}").parse().unwrap()),
