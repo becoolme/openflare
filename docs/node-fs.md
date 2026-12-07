@@ -49,7 +49,7 @@ compatibility_flags = ["nodejs_compat", "enable_nodejs_fs_module"]
 
 Both flag names are ordinary stable compatibility flags — they pass
 the control-plane allow-list (`isTenantAllowedCompatFlag`) and the
-emit-layer validation (`vrt-config/src/compat_flags.rs`) like any
+emit-layer validation (`of-config/src/compat_flags.rs`) like any
 other stable flag.
 
 When the module is not enabled, `import('node:fs')` and
@@ -178,8 +178,8 @@ as production cells:
 | `/tmp/init.txt` written at module top level | write succeeds, **absent** in every request |
 | `readSync` on `/dev/random` | fills requested bytes |
 
-Regression coverage: `vrt-host/tests/workerd_entry_smoke.rs` —
-`real_workerd_node_fs` (`VRT_WORKERD_BIN`-gated, runs in the external
+Regression coverage: `of-host/tests/workerd_entry_smoke.rs` —
+`real_workerd_node_fs` (`OF_WORKERD_BIN`-gated, runs in the external
 real-workerd e2e). The test asserts the exact probe payload above —
 including both cross-request and top-level invisibility — plus the
 two negative modes.

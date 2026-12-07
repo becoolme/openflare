@@ -1,20 +1,20 @@
 //! Real signed e2e for the report's data-plane stats fetch: the production
-//! `D1OpsExecutor::stats` calls a real `vrt-sql` app with ServiceAuth on,
+//! `D1OpsExecutor::stats` calls a real `of-sql` app with ServiceAuth on,
 //! seeds one D1 table + one queue message, and verifies the returned shape.
 
+use of_sql::queue::{IncomingMsg, QueueBackend, QueueId, SqliteQueueBackend};
+use of_sql::service::ServiceAuth;
+use of_sql::wire::{self, AppState, TrustedCallCtx};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
-use vrt_sql::queue::{IncomingMsg, QueueBackend, QueueId, SqliteQueueBackend};
-use vrt_sql::service::ServiceAuth;
-use vrt_sql::wire::{self, AppState, TrustedCallCtx};
 
 const SECRET: &[u8] = b"cell-report-stats-secret-0123456789abcdef";
 const DB: &str = "01jqqm3b4y6zq8f0v2w5x7k9ae";
 
 #[tokio::test]
-async fn report_stats_round_trip_through_vrt_sql_auth() {
+async fn report_stats_round_trip_through_of_sql_auth() {
     let tmp = tempfile::tempdir().unwrap();
     let secret_file = tmp.path().join("service.secret");
-    vrt_securefs::atomic_write(&secret_file, SECRET, 0o600).unwrap();
+    of_securefs::atomic_write(&secret_file, SECRET, 0o600).unwrap();
 
     let mut state = AppState::new(tmp.path().join("dbs"), [7u8; 32]);
     state.auth = Some(ServiceAuth::new(SECRET.to_vec()));
@@ -24,7 +24,7 @@ async fn report_stats_round_trip_through_vrt_sql_auth() {
     for sql in ["CREATE TABLE t(a TEXT)", "INSERT INTO t VALUES('x')"] {
         let ctx = TrustedCallCtx::test(Instant::now() + Duration::from_secs(10));
         let body = serde_json::json!({"sql": sql});
-        let r = wire::handle_d1(&state, DB, None, ctx, body.to_string().as_bytes()).await;
+        let r = wire::handle_d1(&state, DB, None, ctx, body.to_string().as_bytes(), false).await;
         assert_eq!(r.status, axum::http::StatusCode::OK, "{:?}", r.body);
     }
     let queue = QueueId::parse(&"q".repeat(26)).unwrap();
@@ -66,6 +66,7 @@ async fn report_stats_round_trip_through_vrt_sql_auth() {
     let value = exec
         .stats(
             &[DB.to_string(), "bad".into()],
+            &[],
             &[queue.to_string(), "short".into()],
         )
         .await
@@ -73,10 +74,25 @@ async fn report_stats_round_trip_through_vrt_sql_auth() {
     assert_eq!(value["success"], true, "{value}");
     assert_eq!(value["databases"][0]["stats"]["tableCount"], 1, "{value}");
     assert_eq!(value["databases"][0]["stats"]["tables"][0], "t", "{value}");
-    assert_eq!(
-        value["databases"][1]["error"]["code"],
-        "VRT_INVALID_REQUEST"
+    // The seeded DDL+INSERT funnel through the instrumented engine path:
+    // both are writes by SQLite's readonly verdict, one row written.
+    let queries = &value["databases"][0]["stats"]["queries"];
+    assert_eq!(queries["writes"], 2, "{value}");
+    assert_eq!(queries["reads"], 0, "{value}");
+    assert_eq!(queries["rowsWritten"], 1, "{value}");
+    assert_eq!(queries["latencyCount"], 2, "{value}");
+    assert!(
+        value["processStartedAtMs"].as_i64().unwrap_or(0) > 0,
+        "process identity rides the response for reset detection: {value}"
     );
+    // The never-observed database reports no queries key at all (distinct
+    // from observed-but-idle zeros).
+    assert!(
+        value["databases"][1]["stats"].is_null()
+            || value["databases"][1]["stats"]["queries"].is_null(),
+        "{value}"
+    );
+    assert_eq!(value["databases"][1]["error"]["code"], "OF_INVALID_REQUEST");
     assert_eq!(value["queues"][0]["metrics"]["backlogCount"], 1, "{value}");
-    assert_eq!(value["queues"][1]["error"]["code"], "VRT_INVALID_REQUEST");
+    assert_eq!(value["queues"][1]["error"]["code"], "OF_INVALID_REQUEST");
 }

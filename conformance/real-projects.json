@@ -11,7 +11,10 @@
         "assets"
       ],
       "expect": "unknown",
-      "notes": "Official KV todo template; assets + KV only \u2014 should be fully compatible."
+      "notes": "Official KV todo template; assets + KV only — should be fully compatible.",
+      "dev": {
+        "build": "npm run build"
+      }
     },
     {
       "name": "cloudflare-templates-d1",
@@ -21,8 +24,8 @@
       "bindings": [
         "d1"
       ],
-      "expect": "unknown",
-      "notes": "Official D1 comments template."
+      "expect": "fails",
+      "notes": "Official D1 comments template. of dev gap: `of dev` does not apply D1 migrations, so `/` queries a missing table and returns 500."
     },
     {
       "name": "cloudflare-templates-do",
@@ -44,7 +47,10 @@
         "workflows"
       ],
       "expect": "unknown",
-      "notes": null
+      "notes": null,
+      "dev": {
+        "build": "npm run build"
+      }
     },
     {
       "name": "cloudflare-templates-durable-chat",
@@ -56,7 +62,10 @@
         "websockets"
       ],
       "expect": "unknown",
-      "notes": "DO + WebSocket hibernation-style chat; ingress upgrade is HTTP/1.1 only (docs/ingress-websocket.md)."
+      "notes": "DO + WebSocket hibernation-style chat; ingress upgrade is HTTP/1.1 only (docs/ingress-websocket.md).",
+      "dev": {
+        "build": "npx esbuild src/client/index.tsx --bundle --splitting --format=esm --platform=browser --outdir=public/dist"
+      }
     },
     {
       "name": "cloudflare-workers-chat-demo",
@@ -67,8 +76,8 @@
         "durable-objects",
         "websockets"
       ],
-      "expect": "unknown",
-      "notes": "Classic DO chat; rate limiting inside the DO."
+      "expect": "fails",
+      "notes": "Classic DO chat; rate limiting inside the DO. of dev gap: legacy wrangler.toml module rules/format are rejected (`worker: module type`)."
     },
     {
       "name": "tldraw-sync-cloudflare",
@@ -80,8 +89,8 @@
         "r2",
         "websockets"
       ],
-      "expect": "unknown",
-      "notes": "DO sync server + R2 snapshot persistence."
+      "expect": "fails",
+      "notes": "DO sync server + R2 snapshot persistence. of dev gap: `preview_urls` is an unsupported config field."
     },
     {
       "name": "outerbase-starbasedb",
@@ -91,8 +100,8 @@
       "bindings": [
         "durable-objects"
       ],
-      "expect": "unknown",
-      "notes": "DO-hosted sqlite database; may use nodejs_compat surface not yet verified."
+      "expect": "fails",
+      "notes": "DO-hosted sqlite database; may use nodejs_compat surface not yet verified. of dev gap: bundling fails: `require()` of bson.mjs, which uses top-level await."
     },
     {
       "name": "napolab-y-durableobjects",
@@ -131,7 +140,7 @@
         "websockets"
       ],
       "expect": "fails",
-      "notes": "Agents SDK MCP example \u2014 openflare has no Workers AI binding (deploy-time typed error); recorded as expected-failure until ai support lands."
+      "notes": "Agents SDK MCP example — openflare has no Workers AI binding (`ai` is dropped with a warning, env.AI is undefined); recorded as expected-failure until ai support lands."
     },
     {
       "name": "threepointone-durable-chat",
@@ -142,8 +151,189 @@
         "durable-objects",
         "websockets"
       ],
+      "expect": "fails",
+      "notes": "of dev gap: the `ai` binding is unsupported."
+    },
+    {
+      "name": "cloudflare-templates-nodejs-http-server",
+      "repo": "https://github.com/cloudflare/templates",
+      "commit": "dfdf14099a81a08cfe1ffc78f8463605670ae513",
+      "path": "nodejs-http-server-template",
+      "bindings": [],
       "expect": "unknown",
-      "notes": null
+      "notes": "node:http createServer via nodejs_compat (httpServerHandler).",
+      "dev": {}
+    },
+    {
+      "name": "cloudflare-templates-chanfana-openapi",
+      "repo": "https://github.com/cloudflare/templates",
+      "commit": "dfdf14099a81a08cfe1ffc78f8463605670ae513",
+      "path": "chanfana-openapi-template",
+      "bindings": [
+        "d1"
+      ],
+      "expect": "unknown",
+      "notes": "Hono + chanfana OpenAPI; / serves the Swagger UI.",
+      "dev": {}
+    },
+    {
+      "name": "cloudflare-templates-openauth",
+      "repo": "https://github.com/cloudflare/templates",
+      "commit": "dfdf14099a81a08cfe1ffc78f8463605670ae513",
+      "path": "openauth-template",
+      "bindings": [
+        "kv",
+        "d1"
+      ],
+      "expect": "unknown",
+      "notes": "OpenAuth issuer (nodejs_compat).",
+      "dev": {
+        "checks": [
+          {
+            "path": "/.well-known/oauth-authorization-server",
+            "status": 200
+          }
+        ]
+      }
+    },
+    {
+      "name": "cloudflare-templates-r2-explorer",
+      "repo": "https://github.com/cloudflare/templates",
+      "commit": "dfdf14099a81a08cfe1ffc78f8463605670ae513",
+      "path": "r2-explorer-template",
+      "bindings": [
+        "r2",
+        "assets"
+      ],
+      "expect": "fails",
+      "notes": "Assets served out of node_modules/r2-explorer/dashboard. of dev gap: `r2_buckets[].preview_bucket_name` is unsupported.",
+      "dev": {}
+    },
+    {
+      "name": "cloudflare-templates-multiplayer-globe",
+      "repo": "https://github.com/cloudflare/templates",
+      "commit": "dfdf14099a81a08cfe1ffc78f8463605670ae513",
+      "path": "multiplayer-globe-template",
+      "bindings": [
+        "durable-objects",
+        "websockets",
+        "assets"
+      ],
+      "expect": "unknown",
+      "notes": "PartyServer DO; client bundle comes from wrangler build.command.",
+      "dev": {
+        "build": "npx esbuild src/client/index.tsx --bundle --outdir=public/dist --splitting --sourcemap --format=esm"
+      }
+    },
+    {
+      "name": "cloudflare-templates-astro-blog",
+      "repo": "https://github.com/cloudflare/templates",
+      "commit": "dfdf14099a81a08cfe1ffc78f8463605670ae513",
+      "path": "astro-blog-starter-template",
+      "bindings": [
+        "assets"
+      ],
+      "expect": "fails",
+      "notes": "Astro SSR build (dist/_worker.js). of dev gap: `main = \"./dist/_worker.js/index.js\"` (Astro Cloudflare adapter output) is rejected with a bare `worker: main` error.",
+      "dev": {
+        "build": "npm run build"
+      }
+    },
+    {
+      "name": "cloudflare-templates-next-starter",
+      "repo": "https://github.com/cloudflare/templates",
+      "commit": "dfdf14099a81a08cfe1ffc78f8463605670ae513",
+      "path": "next-starter-template",
+      "bindings": [
+        "assets"
+      ],
+      "expect": "fails",
+      "notes": "Next.js via OpenNext (.open-next/worker.js). of dev gap: bundling fails on `*.wasm?module` imports (next/og yoga.wasm, resvg.wasm).",
+      "dev": {
+        "build": "npx opennextjs-cloudflare build",
+        "readyTimeoutS": 300
+      }
+    },
+    {
+      "name": "yusukebe-ramen-api",
+      "repo": "https://github.com/yusukebe/ramen-api",
+      "commit": "1ecdf86e7e9750b0ae4c43f2b3451108d6d33f63",
+      "path": null,
+      "bindings": [
+        "assets"
+      ],
+      "expect": "unknown",
+      "notes": "Hono REST API over static JSON/images. content/shops.json comes from `tools/generate-shops.ts`, which needs full git history, so only `/` is checked.",
+      "dev": {
+        "checks": [
+          {
+            "path": "/",
+            "status": "<500"
+          }
+        ]
+      }
+    },
+    {
+      "name": "honojs-examples-blog",
+      "repo": "https://github.com/honojs/examples",
+      "commit": "3b0b62875a0e1265763fea1c6388866d5697ef81",
+      "path": "blog",
+      "bindings": [
+        "kv"
+      ],
+      "expect": "fails",
+      "notes": "Hono KV blog; ships only wrangler.example.toml. of dev gap: with compatibility_date 2024-04-01 (no `rpc` flag), `KV.list()` fails because the local KV binding is a service/RPC stub; `/` serves, `/api/posts` returns 500.",
+      "dev": {
+        "install": "npm install --no-audit --no-fund",
+        "build": "(echo 'main = \"src/index.ts\"'; cat wrangler.example.toml) > wrangler.toml",
+        "checks": [
+          {
+            "path": "/",
+            "status": 200,
+            "bodyIncludes": "Pretty Blog API"
+          },
+          {
+            "path": "/api/posts",
+            "status": 200
+          }
+        ]
+      }
+    },
+    {
+      "name": "serverless-dns",
+      "repo": "https://github.com/serverless-dns/serverless-dns",
+      "commit": "b0b7fe52ecc053562d1fc425f9c5c6f984d37e11",
+      "path": null,
+      "bindings": [],
+      "expect": "fails",
+      "notes": "RethinkDNS resolver; webpack-built dist/worker.js (wrangler build.command). of dev gap: per-environment `name` (`[env.prod] name = ...`) is rejected as top-level only; without `--env`, named environments are refused.",
+      "dev": {
+        "install": "npm install --no-audit --no-fund",
+        "build": "npm run build",
+        "ofArgs": [
+          "--env",
+          "prod"
+        ]
+      }
+    },
+    {
+      "name": "ccbikai-sink",
+      "repo": "https://github.com/ccbikai/Sink",
+      "commit": "6718f0a5eeaddd9b0347cd18b4ff9f2de48e6fea",
+      "path": null,
+      "bindings": [
+        "kv",
+        "d1",
+        "ai",
+        "analytics-engine",
+        "assets"
+      ],
+      "expect": "fails",
+      "notes": "Nuxt link shortener (.output/server/index.mjs). Gap: no Workers AI — `ai` is dropped with a warning and env.AI is undefined.",
+      "dev": {
+        "build": "pnpm build",
+        "readyTimeoutS": 300
+      }
     }
   ]
 }

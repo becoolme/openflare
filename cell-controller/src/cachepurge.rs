@@ -1,5 +1,5 @@
 //! `CACHE_PURGE` cell-op executor — fan-out Workers Cache invalidation
-//! to every vrt-host pod's loopback purge endpoint.
+//! to every of-host pod's loopback purge endpoint.
 //!
 //! Why fan-out instead of rendezvous: cache entries are pod-local and
 //! ingress routing may serve the same worker from any pod, so a purge
@@ -9,7 +9,7 @@
 //!
 //! Trust boundary (same shape as STORAGE_PURGE): the payload carries
 //! `{tenantId, workerId?|tags?|pathPrefix?|all?}` — identities and
-//! bounds are re-validated here with the same rules the vrt-host
+//! bounds are re-validated here with the same rules the of-host
 //! endpoint applies (`wc_admin.rs`), so a malformed op is FAILED
 //! before any network IO and a forged payload can never reach the
 //! wire in a shape the host would accept.
@@ -28,7 +28,7 @@ use crate::execset::{CellOp, CellOpAck};
 pub const CACHE_PURGE_KIND: &str = "CACHE_PURGE";
 
 /// `[cache_purge]` — executor wiring. The token is the SAME secret the
-/// pods' vrt-host processes read from `VRT_CACHE_PURGE_TOKEN` (in k8s
+/// pods' of-host processes read from `OF_CACHE_PURGE_TOKEN` (in k8s
 /// one Secret mounted into both containers of the cell pod). Absent
 /// section or empty/unset token ⇒ `cachePurge` capability false and
 /// purge ops are never dispatched to this cell.
@@ -36,7 +36,7 @@ pub const CACHE_PURGE_KIND: &str = "CACHE_PURGE";
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct CachePurgeConfig {
     /// Env var holding the shared purge token. Default
-    /// `VRT_CACHE_PURGE_TOKEN` — the same name vrt-host reads, so one
+    /// `OF_CACHE_PURGE_TOKEN` — the same name of-host reads, so one
     /// Secret projection serves both containers.
     #[serde(default = "default_token_env")]
     pub token_env: String,
@@ -47,7 +47,7 @@ pub struct CachePurgeConfig {
 }
 
 fn default_token_env() -> String {
-    "VRT_CACHE_PURGE_TOKEN".to_string()
+    "OF_CACHE_PURGE_TOKEN".to_string()
 }
 
 fn default_timeout_ms() -> u64 {
@@ -103,7 +103,7 @@ fn validate(payload: &PurgePayload) -> Result<serde_json::Value, &'static str> {
         }
     }
     if let Some(tags) = &payload.tags {
-        // Mirror vrt_host::wc bounds — a tag set the host would reject
+        // Mirror of_host::wc bounds — a tag set the host would reject
         // must never leave this process.
         if tags.is_empty() || tags.len() > 1000 {
             return Err("invalid tags");
@@ -222,7 +222,7 @@ impl CachePurgeExecutor {
             set.spawn(async move {
                 let result = http
                     .post(&url)
-                    .header("x-vrt-cache-token", token.as_ref())
+                    .header("x-of-cache-token", token.as_ref())
                     .json(&body)
                     .send()
                     .await;
@@ -328,7 +328,7 @@ mod tests {
     ) -> impl IntoResponse {
         state.hits.fetch_add(1, Ordering::SeqCst);
         let got = headers
-            .get("x-vrt-cache-token")
+            .get("x-of-cache-token")
             .and_then(|v| v.to_str().ok())
             .unwrap_or("");
         if got != state.token {
@@ -364,10 +364,10 @@ mod tests {
     }
 
     fn executor(pods: &[(String, String)]) -> CachePurgeExecutor {
-        std::env::set_var("VRT_CACHE_PURGE_TOKEN", "test-token");
+        std::env::set_var("OF_CACHE_PURGE_TOKEN", "test-token");
         CachePurgeExecutor::connect(
             &CachePurgeConfig {
-                token_env: "VRT_CACHE_PURGE_TOKEN".to_string(),
+                token_env: "OF_CACHE_PURGE_TOKEN".to_string(),
                 timeout_ms: 3_000,
             },
             pods,
@@ -459,19 +459,19 @@ mod tests {
 
     #[tokio::test]
     async fn connect_fails_closed_without_token_or_loopback() {
-        std::env::remove_var("VRT_CACHE_PURGE_TOKEN_UNSET_TEST");
+        std::env::remove_var("OF_CACHE_PURGE_TOKEN_UNSET_TEST");
         let result = CachePurgeExecutor::connect(
             &CachePurgeConfig {
-                token_env: "VRT_CACHE_PURGE_TOKEN_UNSET_TEST".to_string(),
+                token_env: "OF_CACHE_PURGE_TOKEN_UNSET_TEST".to_string(),
                 timeout_ms: 1_000,
             },
             &[("pod-a".to_string(), "http://127.0.0.1:9091".to_string())],
         );
         assert!(result.is_err());
-        std::env::set_var("VRT_CACHE_PURGE_TOKEN_UNSET_TEST", "x");
+        std::env::set_var("OF_CACHE_PURGE_TOKEN_UNSET_TEST", "x");
         let result = CachePurgeExecutor::connect(
             &CachePurgeConfig {
-                token_env: "VRT_CACHE_PURGE_TOKEN_UNSET_TEST".to_string(),
+                token_env: "OF_CACHE_PURGE_TOKEN_UNSET_TEST".to_string(),
                 timeout_ms: 1_000,
             },
             &[("pod-a".to_string(), "http://10.0.0.1:9091".to_string())],
@@ -479,12 +479,12 @@ mod tests {
         assert!(result.is_err());
         let result = CachePurgeExecutor::connect(
             &CachePurgeConfig {
-                token_env: "VRT_CACHE_PURGE_TOKEN_UNSET_TEST".to_string(),
+                token_env: "OF_CACHE_PURGE_TOKEN_UNSET_TEST".to_string(),
                 timeout_ms: 1_000,
             },
             &[],
         );
         assert!(result.is_err());
-        std::env::remove_var("VRT_CACHE_PURGE_TOKEN_UNSET_TEST");
+        std::env::remove_var("OF_CACHE_PURGE_TOKEN_UNSET_TEST");
     }
 }

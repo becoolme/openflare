@@ -6,15 +6,15 @@
 //!   `Option::None` for `result`/`error` must be omitted (never null);
 //! - `cell-op-ack-done-legacy-null.json`: the real on-the-wire shape of an old cell
 //!   (serde output before the fix); the control plane must still accept it during a rolling upgrade;
-//! - `d1-ack-*.json`: the committed `d1-wire-*.json` (real vrt-sql
+//! - `d1-ack-*.json`: the committed `d1-wire-*.json` (real of-sql
 //!   output) normalized by `normalize_execute_body` and wrapped into `CellOpAck`;
 //! - `wf-ack-*.json`: the real normalization of facade results by `whitelist()`;
 //! - `desired-ack-partial.json`: the real serialization of `AckReport`
 //!   (PARTIAL + bounded reason + capabilities).
 //!
-//! `UPDATE_FIXTURES=1` rewrites `server/src/test/fixtures/vrt-wire/`;
+//! `UPDATE_FIXTURES=1` rewrites `server/src/test/fixtures/of-wire/`;
 //! otherwise values are compared against the committed fixtures. `d1-ack-*` depends on `d1-wire-*`
-//! being generated first (`UPDATE_FIXTURES=1 cargo test -p vrt-sql`).
+//! being generated first (`UPDATE_FIXTURES=1 cargo test -p of-sql`).
 
 use cell_controller::ack::{AckCapabilities, AckReport, AckStatus};
 use cell_controller::d1ops::normalize_execute_body;
@@ -25,7 +25,7 @@ use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 
 fn fixture_dir() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("../fixtures/vrt-wire")
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../fixtures/of-wire")
 }
 
 fn check(name: &str, actual: Value) {
@@ -41,7 +41,7 @@ fn check(name: &str, actual: Value) {
     }
     let committed: Value =
         serde_json::from_str(&std::fs::read_to_string(&path).unwrap_or_else(|_| {
-            panic!("fixture {name} missing — run UPDATE_FIXTURES=1 (vrt-sql first)")
+            panic!("fixture {name} missing — run UPDATE_FIXTURES=1 (of-sql first)")
         }))
         .unwrap();
     assert_eq!(committed, actual, "wire fixture {name} drifted");
@@ -50,7 +50,7 @@ fn check(name: &str, actual: Value) {
 fn read_committed(name: &str) -> Value {
     serde_json::from_str(
         &std::fs::read_to_string(fixture_dir().join(name)).unwrap_or_else(|_| {
-            panic!("fixture {name} missing — first run UPDATE_FIXTURES=1 cargo test -p vrt-sql")
+            panic!("fixture {name} missing — first run UPDATE_FIXTURES=1 cargo test -p of-sql")
         }),
     )
     .unwrap()
@@ -104,7 +104,7 @@ fn cell_op_ack_fixtures() {
 
 #[test]
 fn d1_ack_fixtures() {
-    // Success: vrt-sql bare array -> normalized {results:[...]} -> DONE ack.
+    // Success: of-sql bare array -> normalized {results:[...]} -> DONE ack.
     for (wire, name) in [
         ("d1-wire-execute.json", "d1-ack-execute.json"),
         ("d1-wire-execute-batch.json", "d1-ack-execute-batch.json"),
@@ -163,6 +163,26 @@ fn wf_ack_fixtures() {
 }
 
 #[test]
+fn cron_run_ack_fixtures() {
+    // CRON_RUN terminal success: real bounded result constructor + real
+    // CellOpAck serialization. The same shape is used for outcome:"ok"
+    // and outcome:"exception" — a throwing scheduled() handler is still
+    // a delivered manual trigger, not a transport failure.
+    for (outcome, name) in [
+        ("ok", "cron-run-ack-done-ok.json"),
+        ("exception", "cron-run-ack-done-exception.json"),
+    ] {
+        let result = cell_controller::cronrun::manual_run_result(
+            true,
+            outcome,
+            "*/5 * * * *",
+            "2026-01-01T00:20:00.000Z",
+        );
+        check(name, ack(10, "DONE", Some(result), None));
+    }
+}
+
+#[test]
 fn desired_ack_fixture() {
     // PARTIAL: real AckReport serialization (reason bounded, capabilities all bits).
     let report = AckReport {
@@ -187,6 +207,7 @@ fn desired_ack_fixture() {
             workflows: true,
             workflows_ops: true,
             d1_cell_ops: true,
+            d1_transfer: false,
             workflows_cross_worker: true,
             storage_purge: true,
             cache: true,
@@ -204,6 +225,7 @@ fn desired_ack_fixture() {
             container_instance_types: true,
             container_max_instances: true,
             container_registry_credentials: true,
+            standalone_containers: false,
             unsafe_eval: true,
             observability: true,
             streaming_tail_consumers: true,
@@ -216,6 +238,7 @@ fn desired_ack_fixture() {
             version_metadata: true,
             vectorize: true,
             browser: true,
+            browser_run: false,
         }),
     };
     check(
@@ -363,6 +386,16 @@ fn kv_capability_wire_shape() {
     })
     .unwrap();
     assert_eq!(ae_on["analyticsEngine"], serde_json::json!(true));
+    // Browser Run execution: same omit-while-false rolling-upgrade shape,
+    // separate from the browser-binding capability.
+    assert!(off.get("browserRun").is_none());
+    let br_on = serde_json::to_value(AckCapabilities {
+        browser_run: true,
+        ..Default::default()
+    })
+    .unwrap();
+    assert_eq!(br_on["browserRun"], serde_json::json!(true));
+    assert!(br_on.get("browser").is_none());
     let back: AckCapabilities =
         serde_json::from_value(serde_json::json!({"cron": true, "assets": true})).unwrap();
     assert!(!back.kv);
@@ -370,6 +403,7 @@ fn kv_capability_wire_shape() {
     assert!(!back.worker_loader);
     assert!(!back.quotas);
     assert!(!back.analytics_engine);
+    assert!(!back.browser_run);
 }
 
 #[test]

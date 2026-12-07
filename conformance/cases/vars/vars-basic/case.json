@@ -7,7 +7,7 @@
   "evidence": [
     "https://developers.cloudflare.com/workers/configuration/environment-variables/",
     "docs/wrangler-config.md",
-    "vrt-local/src/project_cfg.rs"
+    "of-local/src/project_cfg.rs"
   ],
   "steps": [
     {

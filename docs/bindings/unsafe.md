@@ -25,7 +25,7 @@ type = "unsafe_eval"
 ```
 
 `type = "unsafe_eval"` is the only accepted binding type — every other
-value fails closed (`VRT_CONFIG_UNSUPPORTED_FIELD`,
+value fails closed (`OF_CONFIG_UNSUPPORTED_FIELD`,
 `unsafe.bindings[0].type`), because every other binding kind either
 has a first-class wrangler key or has no runtime support at all. Only
 `name` and `type` may appear in an entry; any other per-entry key is
@@ -66,26 +66,26 @@ binding and nothing to migrate or persist.
 ## Unsupported keys and error shape
 
 - `[[unsafe.bindings]]` accepts only `name` and `type`; anything else →
-  `VRT_CONFIG_UNSUPPORTED_FIELD` (`unsafe.bindings[0].<key>`).
-- `type` other than `"unsafe_eval"` → `VRT_CONFIG_UNSUPPORTED_FIELD`
+  `OF_CONFIG_UNSUPPORTED_FIELD` (`unsafe.bindings[0].<key>`).
+- `type` other than `"unsafe_eval"` → `OF_CONFIG_UNSUPPORTED_FIELD`
   (`unsafe.bindings[0].type`).
 - Other `[unsafe]` keys (`capnp`, `metadata`, …) →
-  `VRT_CONFIG_UNSUPPORTED_FIELD` (`unsafe.<key>`).
-- Missing/non-string `name` or `type` → `VRT_CONFIG_INVALID`
+  `OF_CONFIG_UNSUPPORTED_FIELD` (`unsafe.<key>`).
+- Missing/non-string `name` or `type` → `OF_CONFIG_INVALID`
   (`unsafe.bindings[0].name` / `.type`).
 - A binding name colliding with another binding on the same worker →
   `DESIRED_DUPLICATE` (`bindingName`) at snapshot validation.
 
 ## Examples and tests
 
-- `vrt-local/src/project_cfg.rs` — `unsafe_eval_bindings_fail_closed`
+- `of-local/src/project_cfg.rs` — `unsafe_eval_bindings_fail_closed`
   (unknown type, non-table, missing keys, unknown per-entry key).
-- `shared/vrt-project-config-vectors.json` — `unsafe_eval` accept
+- `shared/of-project-config-vectors.json` — `unsafe_eval` accept
   vector plus reject vectors for a non-eval `type`, a raw `[unsafe]`
   injection key, and an unknown per-entry key (Rust/TS parity).
-- `vrt-config/tests/render.rs` — capnp `unsafeEval` group emission.
-- `vrt-host/tests/workerd_entry_smoke.rs` — `real_workerd_unsafe_eval`
-  (real binary, `VRT_WORKERD_BIN`-gated): the bound worker answers
+- `of-config/tests/render.rs` — capnp `unsafeEval` group emission.
+- `of-host/tests/workerd_entry_smoke.rs` — `real_workerd_unsafe_eval`
+  (real binary, `OF_WORKERD_BIN`-gated): the bound worker answers
   `{"eval":"2","fn":"3","wasm":"true"}` and the unbound sibling answers
   all-`denied`. Verified against the pinned fork vrt-20261125-31ed629
   (upstream 1.20261123.1) on linux/arm64, 2026-11-28 — both shapes

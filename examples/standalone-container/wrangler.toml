@@ -4,7 +4,7 @@ name = "container-demo"
 main = "main.js"
 compatibility_date = "2026-04-01"
 no_bundle = true
-routes = ["container.vrt.local/*"]
+routes = ["container.of.local/*"]
 
 [durable_objects]
 bindings = [{ name = "CONTAINER_ACTOR", class_name = "ContainerActor" }]

@@ -16,7 +16,7 @@
       "kind": "historical-patch-negative-control",
       "patch": "contract/regressions/e596992a-vars-scope.patch",
       "script": "scripts/contract/e596992a-vars-mutation-control.mjs",
-      "targetTest": "vrt-config/tests/render.rs::vars_are_tenant_scoped_cross_tenant_lookup_fails",
+      "targetTest": "of-config/tests/render.rs::vars_are_tenant_scoped_cross_tenant_lookup_fails",
       "requiredOutcome": "target test fails in the isolated mutated copy"
     },
     {

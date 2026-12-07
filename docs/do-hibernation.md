@@ -5,7 +5,7 @@ DO tenants without a fresh safe gate still stay resident.
 
 ## Current blocker
 
-`vrt-host` scalps idle tenants to zero, but a worker declaring DO classes (or
+`of-host` scalps idle tenants to zero, but a worker declaring DO classes (or
 workflows) is marked `StructuralDurableObject` and never sleeps. A DO alarm
 cannot wake the host process, and an open WebSocket holds the in-flight guard.
 Keeping the tenant resident is the current fail-safe.
@@ -48,17 +48,29 @@ SQLite state, or WebSocket sessions, and wake them from:
    reads and have no alarm inside the 60s lead window. A missing/expired gate
    keeps the tenant resident.
 2. **Alarm wake**: persist earliest alarm, wake via cell-controller, re-arm.
-3. **WebSocket hibernation — implemented, opt-in.** With
+3. **WebSocket hibernation — implemented, opt-in, NON-CF SEMANTICS.**
+   This is connection *resurrection*, not Cloudflare hibernation: the worker
+   sees a brand-new connection after a wake (the original upgrade handshake
+   is replayed), `serializeAttachment` state does not survive, no close
+   events are synthesized for connections that die in their sleep, and —
+   because the tunnel is raw bytes — a client ping/pong keepalive causes a
+   full cold-start wake every interval, which can make the feature
+   counterproductive for real clients. Cloudflare semantics (same logical
+   connection, attachments, runtime-answered ping/pong) require the host
+   process to stay alive and are already available today through workerd's
+   NATIVE Durable-Object hibernation (`ctx.acceptWebSocket`) — that path is
+   the product direction; this ingress-level mechanism remains experimental
+   and may be removed. With
    `ingress.websocket.hibernation = true`, the ingress holds the client socket
    while workerd stops, releases the in-flight guard, buffers client frames up
    to `hibernationReplayBytes`, and on the next frame wakes the tenant and
    reattaches through a fresh upstream handshake. Overflow refuses the sleep
    (fail safe). Server frames emitted during the stop window are not buffered.
    The replay/detach state machine is unit-tested and
-   `vrt-host/tests/s2z_hibernate_workerd.rs` covers a real-workerd
+   `of-host/tests/s2z_hibernate_workerd.rs` covers a real-workerd
    sleep → client-frame reattach round trip.
 4. **Automatic policy — implemented, opt-in** via `[scaleToZero.auto]`
-   (`vrt-host/src/config.rs`, mechanisms in `vrt-host/src/hibernate.rs`):
+   (`of-host/src/config.rs`, mechanisms in `of-host/src/hibernate.rs`):
    - **Adaptive idle window**: `AutoState` doubles the window after a
      sleep shorter than `prematureWakeMs` (the wake cost outran the
      residency saving) and halves it after a sleep at least
@@ -74,11 +86,11 @@ SQLite state, or WebSocket sessions, and wake them from:
      hibernated; at expiry the actor joins a `MaxSleep` wake flight
      through the normal coordinator path so spec/alarm-index state
      refreshes.
-   - **Metrics**: `vrt_host_tenant_idle_window_seconds` (adapted
-     window), `vrt_host_tenant_wake_budget` (remaining tokens, Inf =
-     unlimited), `vrt_host_s2z_budget_deferred_total` (budget-denied
+   - **Metrics**: `of_host_tenant_idle_window_seconds` (adapted
+     window), `of_host_tenant_wake_budget` (remaining tokens, Inf =
+     unlimited), `of_host_s2z_budget_deferred_total` (budget-denied
      evaluations); max-sleep wakes surface as
-     `vrt_host_wake_total{source="max-sleep"}`.
+     `of_host_wake_total{source="max-sleep"}`.
 
    All knobs are bounds-checked at startup (fail closed); absent
    `[scaleToZero.auto]` keeps the fixed `idleMs` policy byte-identical.

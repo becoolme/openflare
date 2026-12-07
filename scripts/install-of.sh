@@ -26,6 +26,11 @@ need awk
 need sed
 need grep
 need mktemp
+need cat
+need cp
+need chmod
+need mv
+need rm
 
 if [ -z "${OF_PLATFORM:-}" ]; then
   os=$(uname -s)
@@ -58,8 +63,25 @@ if [ -z "$tag" ]; then
   api=${OF_RELEASES_API_URL:-https://api.github.com/repos/$repo/releases?per_page=30}
   curl -fsSL --retry 3 -H 'Accept: application/vnd.github+json' "$api" -o "$tmp/releases.json" ||
     fail "could not list releases for $repo"
-  tag=$(sed -n 's/[[:space:]]*"tag_name"[[:space:]]*:[[:space:]]*"\(of-v[A-Za-z0-9._-]*\)".*/\1/p' "$tmp/releases.json" | head -n 1)
-  [ -n "$tag" ] || fail "no of-v* release found for $repo"
+  # Pick the highest stable of-vX.Y.Z release, not merely the first
+  # release object. GitHub's API is one compact JSON line; split at
+  # tag_name so each release prefix can be filtered without depending on
+  # key order. Drafts and prereleases must not become the default install.
+  tag=$(
+    tr '\n' ' ' < "$tmp/releases.json" |
+      sed -e 's/"tag_name"[[:space:]]*:[[:space:]]*/\n"tag_name":/g' \
+          -e 's/"draft"[[:space:]]*:[[:space:]]*/"draft":/g' \
+          -e 's/"prerelease"[[:space:]]*:[[:space:]]*/"prerelease":/g' |
+      grep '^"tag_name":"of-v' |
+      grep '"draft":false' |
+      grep '"prerelease":false' |
+      sed -n 's/^"tag_name":"\(of-v[0-9][0-9]*\.[0-9][0-9]*\.[0-9][0-9]*\)".*/\1/p' |
+      awk '{ v=substr($1, 5); split(v, a, "."); printf "%010d %010d %010d %s\n", a[1], a[2], a[3], $1 }' |
+      sort |
+      tail -n 1 |
+      awk '{ print $4 }'
+  )
+  [ -n "$tag" ] || fail "no stable of-vX.Y.Z release found for $repo"
 fi
 
 asset="of-$platform"
@@ -67,8 +89,8 @@ base=${OF_RELEASE_BASE:-https://github.com/$repo/releases/download/$tag}
 curl -fsSL --retry 3 "$base/$asset" -o "$tmp/$asset" || fail "download failed: $base/$asset"
 curl -fsSL --retry 3 "$base/$asset.sha256" -o "$tmp/$asset.sha256" || fail "checksum download failed: $base/$asset.sha256"
 
-expected=$(awk 'NF { print $1; exit }' "$tmp/$asset.sha256")
-printf '%s' "$expected" | grep -Eq '^[0-9a-fA-F]{64}$' || fail "checksum file does not contain a sha256"
+expected=$(awk 'NF { print tolower($1); exit }' "$tmp/$asset.sha256")
+printf '%s' "$expected" | grep -Eq '^[0-9a-f]{64}$' || fail "checksum file does not contain a sha256"
 if command -v sha256sum >/dev/null 2>&1; then
   actual=$(sha256sum "$tmp/$asset" | awk '{print $1}')
 elif command -v shasum >/dev/null 2>&1; then
@@ -81,13 +103,34 @@ fi
 chmod 0755 "$tmp/$asset"
 "$tmp/$asset" --version >/dev/null 2>&1 || fail "downloaded binary did not execute on this host"
 
+# Copy beside the destination first, then rename. `install(1)` is not
+# atomic on every supported platform: a failed or interrupted copy may
+# otherwise leave an existing `of` missing or truncated.
+cat > "$tmp/install-atomic.sh" <<'EOF'
+#!/bin/sh
+set -eu
+src=$1
+dst=$2
+tmpdst=$(mktemp "$dst.install.XXXXXX")
+cleanup() {
+  rm -f "$tmpdst" 2>/dev/null || true
+}
+trap cleanup EXIT
+trap 'exit 1' HUP INT TERM
+cp "$src" "$tmpdst"
+chmod 0755 "$tmpdst"
+mv -f "$tmpdst" "$dst"
+EOF
+
 if [ ! -d "$prefix" ]; then
   mkdir -p "$prefix" 2>/dev/null || fail "cannot create install prefix: $prefix"
 fi
 if [ -w "$prefix" ]; then
-  install -m 0755 "$tmp/$asset" "$prefix/of"
+  sh "$tmp/install-atomic.sh" "$tmp/$asset" "$prefix/of" ||
+    fail "install failed: $prefix/of (target was not replaced)"
 elif command -v sudo >/dev/null 2>&1; then
-  sudo install -m 0755 "$tmp/$asset" "$prefix/of"
+  sudo sh "$tmp/install-atomic.sh" "$tmp/$asset" "$prefix/of" ||
+    fail "install failed: $prefix/of (target was not replaced)"
 else
   fail "$prefix is not writable and sudo is unavailable"
 fi

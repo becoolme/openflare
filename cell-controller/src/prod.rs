@@ -22,8 +22,8 @@ pub struct ProdConfig {
     pub cell_id: String,
     pub control_plane_url: String,
     /// B7: render-inputs dir (FileRenderInputs contract). When set,
-    /// the controller pulls /vrt/render-inputs each tick and writes
-    /// `vars.json`/`secrets.json` (0600) for vrt-host. Absent → no
+    /// the controller pulls /of/render-inputs each tick and writes
+    /// `vars.json`/`secrets.json` (0600) for of-host. Absent → no
     /// pull (cells without secret/var bindings need nothing).
     #[serde(default)]
     pub render_inputs_dir: Option<std::path::PathBuf>,
@@ -53,7 +53,7 @@ pub struct ProdConfig {
     /// T13/H1: runtime-pod NetworkPolicy spec, validated at load via
     /// `render_network_policy` (invalid config → startup failure).
     #[serde(default)]
-    pub netpolicy: Option<vrt_config::netpolicy::RuntimeNetPolicy>,
+    pub netpolicy: Option<of_config::netpolicy::RuntimeNetPolicy>,
     pub trusted_keys: Vec<TrustedKey>,
     /// T14/B1: pod delivery dirs (`[[pods]]` in TOML). Empty list is
     /// legal only for a control-plane-only/drain cell — the channel is
@@ -89,7 +89,7 @@ pub struct ProdConfig {
     pub d1sql: Option<crate::d1ops::D1SqlConfig>,
     /// T37b: `[queue_dispatch]` — consumer dispatch tuning. The
     /// dispatcher only runs when `[d1sql]` is configured (queues and
-    /// D1 share the one vrt-sql data plane); absent section ⇒
+    /// D1 share the one of-sql data plane); absent section ⇒
     /// defaults, absent `[d1sql]` ⇒ no dispatcher (fail closed).
     #[serde(default)]
     pub queue_dispatch: Option<QueueDispatchToml>,
@@ -103,12 +103,16 @@ pub struct ProdConfig {
     /// capability false and CACHE_PURGE ops are never dispatched here.
     #[serde(default)]
     pub cache_purge: Option<crate::cachepurge::CachePurgeConfig>,
+    /// `[browser_run]` — tenant-ingress runner bridge for control-plane
+    /// Browser Run quick actions. Absent ⇒ `browserRun` capability false.
+    #[serde(default)]
+    pub browser_run: Option<crate::browserops::BrowserRunConfig>,
     /// Per-worker quotas capability (ACK bit `quotas`): the cell's
-    /// vrt-host renders the workerd `limits` block. Default `false`:
+    /// of-host renders the workerd `limits` block. Default `false`:
     /// the bit is OMITTED from the ACK while false, so a control plane
     /// whose strict schema does not know `quotas` yet keeps accepting
     /// acks. Enable it only after the control plane ships the key (the
-    /// pinned workerd and vrt-host already support it; leave
+    /// pinned workerd and of-host already support it; leave
     /// `[render] quotas` at its default on the hosts). With the bit
     /// absent, the control plane rejects deploys that declare a
     /// non-default quota (409, fail closed).
@@ -120,21 +124,40 @@ pub struct ProdConfig {
     /// of rendering an inert container declaration.
     #[serde(default)]
     pub containers: bool,
+    /// Whole-host metrics in the cell report. Absent → on, except under
+    /// Kubernetes (`KUBERNETES_SERVICE_HOST` set) where it must be `true`.
+    #[serde(default)]
+    pub host_metrics: Option<bool>,
+    /// Extra mounts to report disk usage for (besides `/`; max 8 total).
+    #[serde(default)]
+    pub host_metrics_mounts: Vec<std::path::PathBuf>,
     /// Container registry credential provenance capability. Default false:
-    /// enable only after vrt-host has `containerRegistryCredentialsFile` +
+    /// enable only after of-host has `containerRegistryCredentialsFile` +
     /// `containerAgentRegistryCredentialDir` and the co-located supervisor is
     /// launched with the same `--registry-credential-dir`.
     #[serde(default)]
     pub container_registry_credentials: bool,
+    /// Standalone containers: `[standalone] dir = "..."` — the runner
+    /// delivery dir. Present ⇒ the cell claims ACK bit
+    /// `standaloneContainers` and writes `<dir>/assignment.json` after
+    /// every verified snapshot. Absent ⇒ feature off (a snapshot that
+    /// still carries standalone content ACKs `PARTIAL`).
+    #[serde(default)]
+    pub standalone: Option<crate::standalone::StandaloneConfig>,
     /// Periodic cell report (pod metrics + D1/queue stats + Workflow/DO
     /// instance listings). Absent → enabled with defaults when pods or
     /// `[d1sql]` are configured; `enabled = false` opts out.
     #[serde(default)]
     pub report: Option<ReportToml>,
+    /// DO failover stage 3: `[pod_auto_failover]` — opt-in automatic
+    /// exclusion/readmission of Pods from probe failures. Absent or
+    /// `enabled = false` ⇒ no loop runs (default OFF).
+    #[serde(default)]
+    pub pod_auto_failover: Option<crate::pod_auto::PodAutoFailoverConfig>,
 }
 
 /// `[objstore]` — object-store access for the Analytics Engine query
-/// executor. Same backend shapes as vrt-host's `[placement]` (one store
+/// executor. Same backend shapes as of-host's `[placement]` (one store
 /// per cell, operators mount the same credentials into both processes);
 /// absent ⇒ the AE_QUERY kind simply has no executor and ops stay
 /// PENDING (fail closed).
@@ -206,7 +229,7 @@ impl Default for ReportToml {
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct QueueDispatchToml {
-    /// `_vrt_q_dispatch.holder` — defaults to `cron_holder`.
+    /// `_of_q_dispatch.holder` — defaults to `cron_holder`.
     #[serde(default)]
     pub holder_id: Option<String>,
     /// Dispatch lease TTL in ms (5s..300s).
@@ -260,7 +283,7 @@ fn default_k8s_api() -> String {
     "https://kubernetes.default.svc".into()
 }
 fn default_lease_name() -> String {
-    "vrt-cron-leader".into()
+    "of-cron-leader".into()
 }
 fn default_sa_token() -> String {
     crate::lease_k8s::DEFAULT_TOKEN_PATH.into()
@@ -308,11 +331,11 @@ pub fn load_config(path: &str) -> Result<ProdConfig, String> {
         };
         format!("parse {path}: {e}{hint}")
     })?;
-    // T28/H2: `VRT_CELL_ID` env (k8s shared `vrt-cell` ConfigMap —
+    // T28/H2: `OF_CELL_ID` env (k8s shared `of-cell` ConfigMap —
     // the single manifest source) overrides the toml value so every
     // downstream use — desired URL, verifier, metrics `cell_id`
     // const label — sees ONE identity.
-    if let Ok(v) = std::env::var("VRT_CELL_ID") {
+    if let Ok(v) = std::env::var("OF_CELL_ID") {
         if !v.is_empty() {
             config.cell_id = v;
         }
@@ -320,7 +343,7 @@ pub fn load_config(path: &str) -> Result<ProdConfig, String> {
     fence::validate_control_plane_url(&config.control_plane_url, config.allow_insecure_http)
         .map_err(|e| format!("invalid control_plane_url: {e}"))?;
     if let Some(spec) = &config.netpolicy {
-        vrt_config::netpolicy::render_network_policy(spec)
+        of_config::netpolicy::render_network_policy(spec)
             .map_err(|e| format!("invalid netpolicy spec: {e}"))?;
     }
     if let Some(lease) = &config.cron_lease {
@@ -352,10 +375,7 @@ pub fn http_deps(
         .trim()
         .to_string();
     let base = config.control_plane_url.trim_end_matches('/');
-    let desired_url = format!(
-        "{base}/api/internal/clusters/{}/vrt/desired",
-        config.cell_id
-    );
+    let desired_url = format!("{base}/api/internal/clusters/{}/of/desired", config.cell_id);
     let ack_url = format!("{desired_url}/ack");
     let retry = RetryPlan::default();
     let source = HttpDesiredSource::new(
@@ -451,7 +471,7 @@ pub fn build_controller(
             "egress_required=false — NO NetworkPolicy enforcement:              MVP/local config only; tenants have unrestricted egress"
         );
     }
-    Ok(CellController::new(
+    let controller = CellController::new(
         config.cell_id.clone(),
         verifier,
         CellControllerDeps {
@@ -466,7 +486,13 @@ pub fn build_controller(
             fence,
             capabilities,
         },
-    ))
+    );
+    Ok(match &config.standalone {
+        Some(standalone) => controller.with_standalone(Arc::new(
+            crate::standalone::FileStandaloneSink::new(standalone.dir.clone()),
+        )),
+        None => controller,
+    })
 }
 
 /// T21: cron construction — durable claim log + delivery invoker.
@@ -487,7 +513,7 @@ pub fn cron_deps(
     (
         Box<dyn crate::cron::TriggerLog>,
         Box<dyn crate::cron::CronInvoker>,
-        Box<dyn crate::lease::LeaseStore>,
+        std::sync::Arc<dyn crate::lease::LeaseStore>,
         chrono::Duration,
         bool,
     ),
@@ -496,7 +522,7 @@ pub fn cron_deps(
     // B9: lease selection is decided before the replicas gate — a
     // configured kubernetes lease makes multi-replica legal.
     let (lease, lease_ttl, distributed): (
-        Box<dyn crate::lease::LeaseStore>,
+        std::sync::Arc<dyn crate::lease::LeaseStore>,
         chrono::Duration,
         bool,
     ) = match &config.cron_lease {
@@ -512,13 +538,13 @@ pub fn cron_deps(
                     allow_insecure: false,
                 })?;
             (
-                Box::new(store),
+                std::sync::Arc::new(store),
                 chrono::Duration::seconds(l.lease_seconds.max(5) as i64),
                 true,
             )
         }
         None => (
-            Box::new(crate::lease::MemoryLeaseStore::default()),
+            std::sync::Arc::new(crate::lease::MemoryLeaseStore::default()),
             chrono::Duration::minutes(3),
             false,
         ),
@@ -565,7 +591,7 @@ pub fn cron_deps(
         .iter()
         .map(|p| (p.id.clone(), p.readyz.clone()))
         .collect();
-    // CR1: must exceed vrt-host's cron DISPATCH_TIMEOUT (30s) — a
+    // CR1: must exceed of-host's cron DISPATCH_TIMEOUT (30s) — a
     // shorter client timeout misreports a still-running scheduled()
     // as a delivery failure (the claim is consumed either way; the
     // report must reflect the facade's real verdict).
@@ -591,7 +617,7 @@ impl crate::cron::CronInvoker for UnavailableCronInvoker {
 }
 
 /// T37b: dispatcher construction — `[d1sql]` supplies the shared
-/// vrt-sql endpoint + auth secret; `[[pods]]` readyz bases carry the
+/// of-sql endpoint + auth secret; `[[pods]]` readyz bases carry the
 /// dispatch HTTP surface (`/v1/queue/dispatch` on the same listener).
 /// `None` ⇒ no `[d1sql]` — dispatcher disabled (fail closed).
 pub fn queue_dispatch_deps(
@@ -601,9 +627,9 @@ pub fn queue_dispatch_deps(
         return Ok(None);
     };
     let toml_cfg = config.queue_dispatch.as_ref();
-    let secret = vrt_securefs::load_service_secret(
+    let secret = of_securefs::load_service_secret(
         std::path::Path::new(&d1cfg.auth_secret_file),
-        vrt_securefs::SecretPurpose::ServiceHmac,
+        of_securefs::SecretPurpose::ServiceHmac,
     )
     .map_err(|e| format!("queue_dispatch: auth_secret_file unusable: {e}"))?
     .into_bytes();

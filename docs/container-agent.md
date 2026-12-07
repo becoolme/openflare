@@ -3,12 +3,12 @@
 Status: M1 complete locally; M2 render, signed version wiring, per-tenant provisioning, standalone strict deploys, and digest-pinned end-to-end validation are implemented. Production runsc/network isolation, image build/pinning supply chain, sizing/quotas/metering, and control-plane rollout remain pending.
 
 Source of truth: the pinned workerd fork `vrt-20261125-31ed629`
-(upstream workerd `1.20261123.1` plus the fork's vrt patches), especially
+(upstream workerd `1.20261123.1` plus the fork's of patches), especially
 `src/workerd/server/docker-api.capnp`, `src/workerd/server/container-client.c++`,
 `src/workerd/server/container-client.h`, and
 `src/workerd/server/factory/worker-factory-actor.c++`.
 
-This document is the compatibility contract for `vrt-container-agent`. It lists
+This document is the compatibility contract for `of-container-agent`. It lists
 every Docker daemon endpoint the pinned workerd client can call, what the client
 expects from it, whether the operation is idempotent, and where the agent must
 authenticate, rewrite, or reject the request in a multi-tenant deployment.
@@ -544,7 +544,7 @@ deliberately replace this companion surface even though it is outside
 ## 6. Wire-visible gaps and non-goals
 
 These semantics exist above the Docker client (or in `docker-api.capnp`) but do
-not arrive as useful Docker API input. They must be carried by the vrt control
+not arrive as useful Docker API input. They must be carried by the of control
 plane/shim or explicitly designed later; the agent cannot infer them by
 inspecting Docker traffic.
 
@@ -564,7 +564,7 @@ inspecting Docker traffic.
    for `inspect()`; they are not Docker labels. The only Docker label normally
    emitted is `dev.workerd.session`.
 6. **DO placement lease / migration ownership**: absent from the wire. Lease
-   invalidation and migration-triggered destruction must come from vrt-host or
+   invalidation and migration-triggered destruction must come from of-host or
    the control plane.
 7. **`listenTcp()`**: present in the RPC interface but unimplemented in the
    Docker backend.
@@ -617,7 +617,7 @@ cancel cleanup, and race a new client with an old deletion.
 
 ## 9. M1.3 policy-enforcement implementation
 
-`vrt-container-agent` keeps M1.2 transparent byte forwarding as the default.
+`of-container-agent` keeps M1.2 transparent byte forwarding as the default.
 Policy enforcement is explicit (`AgentConfig::policy` / CLI `--enforce-policy`)
 because unauthenticated local development and the initial compatibility proof
 must remain distinguishable from a hardened deployment.
@@ -765,7 +765,7 @@ Transitional limitations that must be resolved in later milestones:
   use agent-issued opaque object IDs.
 - As documented in the platform design, the first implementation approximates
   DO inactivity by the last facade/container activity report. Exact DO
-  hibernation signals require vrt-host integration.
+  hibernation signals require of-host integration.
 
 ## 11. M1.5 placement-lease-linked reclamation
 
@@ -774,7 +774,7 @@ moves to another cell, the old cell must destroy the container pair even if
 tenant traffic recently kept it active. The agent therefore supports a second,
 independent enforcement path scoped by the same exact workerd session label.
 
-The implementation reads the vrt-host placement object-store key surface
+The implementation reads the of-host placement object-store key surface
 (`do/<uniqueKey>/placement`) read-only through the shared typed `ObjectStore`
 interface. Both the fs backend and S3-compatible backends use the same lease
 projection. The watcher never writes or consensus-mutates a lease. A container
@@ -815,8 +815,8 @@ CLI shape:
 ```
 
 Exactly one holder source is required. Production uses the file form because
-vrt-host mints a process-generation-unique holder (`cell:host:pid:nanos`) on
-every startup. vrt-host writes that current value to
+of-host mints a process-generation-unique holder (`cell:host:pid:nanos`) on
+every startup. of-host writes that current value to
 `<containerAgentDescriptorDir>/lease-holder` with owner-only `0600` permissions;
 the agent re-reads and revalidates it on every sweep, so a host restart cannot
 leave the agent pinned to a dead holder generation. A missing, loose, or
@@ -830,15 +830,15 @@ planes are configured they remain separate enforcement paths; lease loss stops a
 group even if it was recently active.
 
 Exactly one backend (`--lease-store-fs-root` or the complete `--lease-store-s3-*`
-set) may be configured. S3 endpoints use the same endpoint policy as vrt-host:
+set) may be configured. S3 endpoints use the same endpoint policy as of-host:
 HTTPS, loopback HTTP for development, or an in-cluster Service HTTP endpoint;
 credentials are loaded only from owner-only `0600` files. The deployment should
 issue credentials whose bucket policy is read-only for the agent even though the
 agent implementation itself never writes. Production k8s projection is
 implemented by the openflare `containers-lease-projection` opt-in component:
 endpoint/region/bucket are overlay-injected literals pinned equal to the host's
-`[placement].s3` values by `vrt-k8s-check`, and the read-only credential files
-are copied out of the operator-managed `vrt-lease-store` Secret by a root init
+`[placement].s3` values by `of-k8s-check`, and the read-only credential files
+are copied out of the operator-managed `of-lease-store` Secret by a root init
 container into the shared emptyDir as uid 10001 `0600` regular files (direct
 secret projections are always root-owned and can never satisfy the owner-only
 check). The standalone overlay continues to use the fs backend.
@@ -855,11 +855,11 @@ validated: the renderer emits the platform constant empty
 `privileges = (capabilities = [], devices = [], securityOpt = [])` into every
 container-enabled namespace, so tenant input can never widen Docker HostConfig.
 
-`vrt-config` renders `containerEngine.localDocker` only for workers declaring
-containers. The socket is the per-tenant `vrt-container-agent` unix socket, never
+`of-config` renders `containerEngine.localDocker` only for workers declaring
+containers. The socket is the per-tenant `of-container-agent` unix socket, never
 the host Docker socket; the egress interceptor image must be digest-pinned; and
 `sessionId` is `session_id_for_tenant(tenantId)`, shared by renderer and reaper.
-`vrt-host` derives both the socket (`<containerAgentDir>/<seg(tenant)>.sock`) and
+`of-host` derives both the socket (`<containerAgentDir>/<seg(tenant)>.sock`) and
 session per tenant. A tenant declaring containers with missing or partial runtime
 configuration fails closed before a generation is written.
 
@@ -874,7 +874,7 @@ standalone live acceptance captures the original application container id before
 triggering quota denial and requires that exact instance to remain running,
 rather than inferring non-destruction merely from the surviving container count.
 
-Current boundary: render/control-plane wiring now includes the vrt-host writer
+Current boundary: render/control-plane wiring now includes the of-host writer
 for per-tenant descriptors and activity secrets (below), and standalone
 `of deploy`/`of check` parse wrangler/native `[[containers]]` into the same
 signed-wire shape. That deploy path is deliberately narrow: only same-worker
@@ -882,7 +882,7 @@ SQLite Durable Object classes with a same-worker binding, immutable
 digest-pinned registry references, `default` image/static-instance/max-instance
 declarations, and `durable_object` named-image declarations are accepted.
 Dockerfile sources, mutable tags, application names, rollout/constraints/SSH,
-runtime-selected durable-object instances, and unknown fields fail closed. vrt-host still does
+runtime-selected durable-object instances, and unknown fields fail closed. of-host still does
 not spawn the supervisor itself, truthful activity reporting is still pending,
 and the image build/pinning supply chain is a later M2/M4 item, so this is a
 deploy-producer slice rather than a completed end-to-end containers feature.
@@ -891,7 +891,7 @@ deploy-producer slice rather than a completed end-to-end containers feature.
 
 The reaper control socket no longer treats filesystem reachability as proof of
 infrastructure identity. `POST /v1/activity` requires exactly one
-`X-Vrt-Activity-Sha256` header containing lowercase-hex HMAC-SHA256 over the
+`X-Of-Activity-Sha256` header containing lowercase-hex HMAC-SHA256 over the
 exact bounded request body. The body is a typed schema-v1 claim with
 `tenantId`, `workerId`, `className`, `uniqueKey`, `actorId`, `container`, and
 `expiresAtUnixMs`.
@@ -905,7 +905,7 @@ future, so a captured claim cannot indefinitely refresh activity. Expiry is a
 replay bound only — receipt time at the agent remains the sole last-active
 timestamp.
 
-The HMAC secret is loaded with the shared `vrt_securefs::load_service_secret`
+The HMAC secret is loaded with the shared `of_securefs::load_service_secret`
 rules: regular file, owner-only `0600`, correct owner, bounded size, printable
 non-space ASCII, minimum 32 bytes, no known placeholder or repeated-byte key.
 CLI wiring requires `--control-tenant-id` and `--control-auth-secret-file`
@@ -920,13 +920,13 @@ digests rather than shape alone.
 
 ## Dynamic per-tenant provisioning
 
-`vrt-container-agent-supervisor` is the node-local lifecycle owner for tenant
+`of-container-agent-supervisor` is the node-local lifecycle owner for tenant
 agents. It polls a host-owned descriptor directory and starts one independent
 agent runtime per tenant. The descriptor is deliberately small and typed:
 
 ```json
 {
-  "schema": "vrt-container-tenant/v5",
+  "schema": "of-container-tenant/v5",
   "tenantId": "tenant:alpha",
   "imageDigests": ["sha256:<64 lowercase hex>"],
   "imageReferences": {
@@ -948,7 +948,7 @@ supervisor derives all security-sensitive paths itself:
 - workerd-facing Docker API socket: `<socketDir>/<seg(tenant)>.sock`
 - control socket: `<controlSocketDir>/<seg(tenant)>.sock`
 - HMAC secret: `<secretDir>/<seg(tenant)>`
-- workerd session: `vrt_config::session_id_for_tenant(tenantId)`
+- workerd session: `of_config::session_id_for_tenant(tenantId)`
 
 Descriptors therefore cannot choose arbitrary paths, sessions, secrets,
 runtimes, privileges, or resource limits. `imageDigests` is the signed desired
@@ -968,7 +968,7 @@ Optional `imageCredentials` is a digest → `credentialRef` authorization map,
 not a secret store. Keys must be authorized `imageDigests`; values are bounded
 opaque references resolved only by the supervisor in a dedicated owner-only
 registry credential directory (`--registry-credential-dir`). Each credential
-file is typed `vrt-container-registry-credential/v1` JSON (`registry`,
+file is typed `of-container-registry-credential/v1` JSON (`registry`,
 `username`, `password`), regular owner-only `0600`, at most 4 KiB, and its
 `registry` must exactly match the Docker-normalized registry identity of the
 authorized image reference. The supervisor converts it in memory to Docker's
@@ -988,7 +988,7 @@ singleflight cannot distinguish them. cell-controller materializes the
 control plane's host-only `containerRegistry` render-inputs projection into
 `container-registry-credentials.json` (0600, atomic, separate from the
 isolate-facing render-inputs file), preserving `repositoryPrefix` and
-`credentialRevision` as distribution metadata. vrt-host re-reads that artifact
+`credentialRevision` as distribution metadata. of-host re-reads that artifact
 on every reconcile, requires the artifact registry plus `/`-terminated
 repository prefix to cover each signed reference, writes only the narrow
 runtime schema into the supervisor's dedicated credential directory, emits
@@ -1004,7 +1004,7 @@ change, a second-valid-credential rekey of the healthy tenant agent, exact
 private `RepoDigest` evidence before and after that rotation, and log redaction
 assertions. That acceptance intentionally injects only the supervisor-facing
 runtime credential and v5 descriptor; it proves the live Docker/registry
-boundary but does not replace end-to-end control-plane → vrt-host artifact
+boundary but does not replace end-to-end control-plane → of-host artifact
 acceptance.
 
 Before binding the workerd-facing socket, each tenant agent task prepares every
@@ -1033,7 +1033,7 @@ control-secret content rotation rekey the tenant agent. Descriptor removal
 stops it and removes both sockets. Tenant tasks that exit are restarted on the
 bounded scan cadence; a hung shutdown is aborted after the configured grace.
 
-When vrt-host per-tenant uid isolation is enabled, the supervisor must be
+When of-host per-tenant uid isolation is enabled, the supervisor must be
 configured with the same uid base/span. The workerd-facing socket root is
 `0711` (traversable but not listable), and each socket is chowned to exactly
 that tenant's derived uid/gid while remaining mode `0600`. Control sockets and
@@ -1042,7 +1042,7 @@ requires the descriptor writer, secret writer, control reporter, and supervisor
 to share the runtime user or an explicitly provisioned equivalent; cross-user
 secret distribution is not yet implemented.
 
-vrt-host is the writer side of this contract. On every verified, assignment-
+of-host is the writer side of this contract. On every verified, assignment-
 filtered snapshot convergence it extracts the tenant digest union and signed
 credential provenance from `workers[].containers` declarations, writes the
 tenant descriptor, and generates
@@ -1074,10 +1074,10 @@ activity reporter. Secret rotation remains the content-rekey mechanism: replacin
 a valid secret restarts that tenant agent, and because restart recovery is
 fail-closed that restart can stop the tenant's existing container generation.
 
-vrt-host does not spawn `vrt-container-agent-supervisor`; deployment must run
+of-host does not spawn `of-container-agent-supervisor`; deployment must run
 it as a co-located platform component with the same runtime user and the three
 dedicated directories. Credential-capable deployments additionally configure
-vrt-host `containerRegistryCredentialsFile` +
+of-host `containerRegistryCredentialsFile` +
 `containerAgentRegistryCredentialDir` and pass the same runtime directory to
 supervisor `--registry-credential-dir`; the cell ACK sub-bit
 `containerRegistryCredentials` remains a separate operator opt-in and must not
@@ -1090,8 +1090,8 @@ remains open.
 
 The standalone compose overlay `deploy/standalone/docker-compose.containers.yml`
 is the reference development wiring. `of init --enable-containers` renders the
-three directories and digest-pinned interceptor image into `vrt-host.toml`; only
-the supervisor service mounts the real `/var/run/docker.sock`, while vrt-host
+three directories and digest-pinned interceptor image into `of-host.toml`; only
+the supervisor service mounts the real `/var/run/docker.sock`, while of-host
 and workerd see only derived per-tenant sockets. The overlay defaults to `runc`
 because local Docker Desktop/Orbstack lacks runsc; that is an explicit development
 exception guarded by `--allow-runc-dev`, not the production isolation posture. Secret rotation remains the
@@ -1104,7 +1104,9 @@ Production runtime packaging is now explicit. `deploy/docker/Dockerfile.containe
 builds the pod-local Docker API daemon image: pinned dockerd base, pinned gVisor
 `runsc` plus the complete `gvisor-bin/` tree, and a daemon config that registers
 `runsc` with `--network=host`. `deploy/docker/Dockerfile.container-agent` builds
-the non-root `vrt-container-agent-supervisor` image. The runtime image is a
+the non-root image for `of-container-agent-supervisor` and the standalone
+`of-container-runner` (iptables-nft and nft carry a `cap_net_admin` file
+capability, effective only when the runtime grants `NET_ADMIN`). The runtime image is a
 high-privilege infrastructure container by necessity; the raw Docker API socket
 it creates must be visible only to that supervisor container.
 
@@ -1149,7 +1151,7 @@ declaration on a host without its data plane.
   healthy tenant agent through the credential content hash, a second valid
   credential authenticates a fresh pull after exact local evidence is removed,
   and registry passwords stay out of logs.
-- 2026-12-05: complete host-only registry credential distribution. vrt-host
+- 2026-12-05: complete host-only registry credential distribution. of-host
   consumes the cell-controller credential artifact, re-reads it on every
   reconcile for rotation, enforces registry plus namespace-prefix scope against
   signed provenance, emits descriptor `imageCredentials`, synchronizes narrow
@@ -1182,7 +1184,7 @@ declaration on a host without its data plane.
   `container-registry-credentials.json` as owner-only `0600`. The artifact
   preserves `repositoryPrefix`/`credentialRevision` for host-side scoped
   authorization while remaining separate from isolate-facing
-  `render-inputs.json`; absent credentials produce an empty map. vrt-host
+  `render-inputs.json`; absent credentials produce an empty map. of-host
   consumption, descriptor `imageCredentials` generation, and supervisor
   wiring remain open.
 - 2026-12-01: implement descriptor-driven unauthenticated image preparation.
@@ -1196,22 +1198,22 @@ declaration on a host without its data plane.
   current. Private registry credentials, control-plane readiness feedback,
   image-size/disk accounting, and platform-cache air-gap support are still not
   implemented.
-- 2026-12-01: implement descriptor schema `vrt-container-tenant/v5` and the
+- 2026-12-01: implement descriptor schema `of-container-tenant/v5` and the
   agent-local registry credential broker primitive. `imageCredentials` maps an
   authorized digest only to a bounded credentialRef; typed owner-only credential
   files are validated against the image's exact Docker-normalized registry,
   used solely as upstream preparation-pull `X-Registry-Auth`, and fingerprinted
   by content hash for rotation-driven rekeying. Crash restart now preserves
-  reaper control secrets instead of consuming them. Control-plane/vrt-host
+  reaper control secrets instead of consuming them. Control-plane/of-host
   credential distribution, tenant-owned registry credential APIs, and readiness
   feedback remain unimplemented.
-- 2026-12-01: implement descriptor schema `vrt-container-tenant/v4` image
+- 2026-12-01: implement descriptor schema `of-container-tenant/v4` image
   reference projection. `imageDigests` remains the enforcement key, while the
   new exact `imageReferences` map preserves registry/repository identity needed
   for future authenticated image preparation. Conflicting repositories for one
   digest fail closed; no pull or registry credential brokering is implemented yet.
-- 2026-12-01: implement descriptor schema `vrt-container-tenant/v3` and local
-  default-policy `maxInstances` admission. vrt-host projects quotas by
+- 2026-12-01: implement descriptor schema `of-container-tenant/v3` and local
+  default-policy `maxInstances` admission. of-host projects quotas by
   server-minted DO `uniqueKey` plus governed image digest; the agent recognizes
   exact `workerd-<session>-<uniqueKey>-<actorId>` app names, excludes `-proxy`
   sidecars, counts only `created/running/restarting/paused`, and serializes
@@ -1232,18 +1234,18 @@ declaration on a host without its data plane.
   ceilings (defaulting to `lite`), rejects out-of-range/non-micro-precision
   custom sizes, and keeps durable-object runtime-selected instances plus
   `max_instances` fail closed.
-- 2026-12-01: define descriptor schema `vrt-container-tenant/v2`. vrt-host now
+- 2026-12-01: define descriptor schema `of-container-tenant/v2`. of-host now
   projects signed default-policy instance ceilings as digest-keyed
   `imageResources` (`vcpuMicros`, `memoryMib`, `diskMb`); the agent enforces the
   CPU/memory portion at Docker create. `diskMb` remains declared metering
   intent, not an enforcement claim, because Docker/local overlay filesystems do
   not provide a portable per-container disk quota boundary. If the same digest
-  is used by multiple declarations, vrt-host conservatively projects the
+  is used by multiple declarations, of-host conservatively projects the
   per-resource maximum; runtime-selected durable-object `start({instance})`
   remains unsupported/fail-closed because the upstream Docker wire does not
   carry it.
 
-- 2026-11-29: recorded the container `enableInternet` trust-boundary finding: workerd's upstream Docker backend stores the tenant-controlled start option in `ContainerClient` and, when no explicit egress mapping matches, `passThroughConnection()` uses the factory/root `kj::Network` to dial the destination directly. That path is not the tenant worker's `globalOutbound`/`vrt-egress` service-binding path, so host/NP controls can still bound ports and IP ranges but cannot enforce the tenant hostname-level egress policy. The current default remains fail closed only because `enableInternet` defaults false; a tenant can nevertheless pass `enableInternet:true` at runtime. Closing M3.3 therefore requires a pinned workerd fork/runtime boundary that rejects or disables tenant-controlled passthrough (or an equivalent runtime-enforced redirect), plus acceptance that an explicit true start fails closed. Docker-agent rewrites, sidecar configuration, and host firewall rules alone cannot close this gap.
+- 2026-11-29: recorded the container `enableInternet` trust-boundary finding: workerd's upstream Docker backend stores the tenant-controlled start option in `ContainerClient` and, when no explicit egress mapping matches, `passThroughConnection()` uses the factory/root `kj::Network` to dial the destination directly. That path is not the tenant worker's `globalOutbound`/`of-egress` service-binding path, so host/NP controls can still bound ports and IP ranges but cannot enforce the tenant hostname-level egress policy. The current default remains fail closed only because `enableInternet` defaults false; a tenant can nevertheless pass `enableInternet:true` at runtime. Closing M3.3 therefore requires a pinned workerd fork/runtime boundary that rejects or disables tenant-controlled passthrough (or an equivalent runtime-enforced redirect), plus acceptance that an explicit true start fails closed. Docker-agent rewrites, sidecar configuration, and host firewall rules alone cannot close this gap.
 - 2026-11-29: implemented host forward-path tenant network isolation: after proving that cross-bridge traffic is source-NATed and therefore indistinguishable inside the destination netns, the supervisor now reconciles exact owned `DOCKER-USER` DROP rules for each agent-owned bridge (`-o br+` and `-o docker0`), inserts rules before exposing a tenant socket, retries reconciliation every scan, removes owned rules only after the corresponding bridge disappears, and fail-closed quarantines exact session containers plus tenant agents when active firewall reconciliation cannot be verified. The proxy also rejects every Docker network API other than workerd’s exact bridge inspect probe so tenants cannot forge or alter supposedly ownership-labelled bridges. The standalone agent runs in the host network namespace with scoped NET_ADMIN; the runtime image installs iptables and uses a file capability so the non-root agent can reconcile firewall rules without privileged mode or a permissive root fallback. Direct peer-tenant negative connectivity, peer-to-host and host-origin positive controls, and network lifecycle assertions are wired into the standalone e2e. The same acceptance exposed that workerd does not automatically open monitor RPCs, so the example now starts `container.monitor()` explicitly; applications that never monitor do not receive monitor-based reaper protection.
 - 2026-11-29: recorded a critical network-isolation negative result: on the current Orbstack Docker development topology, two independently created bridge networks can still reach each other over TCP, and `com.docker.network.bridge.enable_icc=false` did not block that cross-bridge traffic. Session-scoped bridges are therefore a namespace/scoping primitive, not a sufficient cross-tenant firewall boundary; sidecar/netns or host firewall enforcement must be implemented and proven before claiming tenant network isolation.
 - 2026-11-29: documented session-scoped tenant bridge provisioning: the supervisor creates a labelled per-session bridge network before starting a tenant agent, the create policy moves workerd sidecars from the default bridge onto that network, and the transport rewrites workerd's exact `/networks/bridge` inspect probe to the scoped network so gateway/subnet-dependent egress setup remains truthful. Same-name networks without exact ownership labels fail closed. Reconcile also scans agent-labelled networks and deletes only exact canonical session-shaped networks that are no longer desired, using immutable Docker network IDs to avoid delete/recreate races; in-use deletes are retried by later scans. Direct cross-tenant reachability acceptance remains open.
@@ -1252,13 +1254,13 @@ declaration on a host without its data plane.
 - 2026-11-29: documented the explicit runsc/runc boundary: production accepts only runsc, runc requires `--allow-runc-dev`, other runtime names fail closed, and the standalone overlay carries the development acknowledgement explicitly rather than making runc an accidental default.
 - 2026-11-29: documented S3/shared placement lease projection: fs and S3-compatible backends now share the same read-only typed object-store watcher, truncation/malformed-record fail-closed behavior, endpoint/credential validation, CLI backend mutual exclusion, and a mock-S3 wire regression. Control-plane deployment projection and read-only bucket credentials remain operator/control-plane responsibilities.
 - 2026-11-29: documented the first clean standalone containers acceptance: digest-pinned nginx deployed through `of deploy`, workerd `startAndWaitForPort`/`getTcpPort(80).fetch` returned the nginx body through the per-tenant agent and egress sidecar, exactly one app+sidecar pair existed in the invocation-isolated session, and the preflight isolated variant was fixed to rewrite the container Docker endpoint without corrupting capnp. The deploy producer now also rejects compatibility configurations that would request the legacy host PID namespace; containers require `containers_pid_namespace` semantics (date `2026-04-01` or explicit enable, without the disable flag).
-- 2026-11-29: documented the standalone deploy-preflight container projection fix: the workerd load check now derives the same per-tenant agent socket/session and carries the digest-pinned interceptor image from `vrt-host.toml`, while partial container runtime wiring fails closed before publish.
+- 2026-11-29: documented the standalone deploy-preflight container projection fix: the workerd load check now derives the same per-tenant agent socket/session and carries the digest-pinned interceptor image from `of-host.toml`, while partial container runtime wiring fails closed before publish.
 - 2026-11-29: documented the standalone strict `[[containers]]` deploy producer: wrangler/native parsing, digest-only images, same-worker SQLite DO/binding validation, rollback-preserving version state, check projection, and explicit fail-closed exclusions for build/sizing/rollout semantics.
 - 2026-11-29: documented standalone containers compose wiring: the image carries the supervisor, `of init --enable-containers` renders the host triple/image config, only the supervisor sees the real Docker socket, and lease watching consumes the dynamic holder file; runc is explicitly a local-development exception, with runsc still required for production.
-- 2026-11-29: documented decoupled lease/inactivity reclamation: lease-only mode needs no control secret, dynamic vrt-host holder identities are distributed through `<descriptorDir>/lease-holder` and re-read every sweep, and `reaper=false` now means only the inactivity backstop is disabled while lease enforcement remains independently deployable.
+- 2026-11-29: documented decoupled lease/inactivity reclamation: lease-only mode needs no control secret, dynamic of-host holder identities are distributed through `<descriptorDir>/lease-holder` and re-read every sweep, and `reaper=false` now means only the inactivity backstop is disabled while lease enforcement remains independently deployable.
 - 2026-11-29: documented platform-digest-bound sidecar NET_ADMIN authorization: tenant digests cannot mimic the sidecar shape, named applications cannot adopt the platform interceptor image, unnamed workerd control helpers remain compatible, and Docker HTTP still requires deployment-level prevention of direct tenant socket access.
-- 2026-11-29: documented vrt-host descriptor/secret generation from verified assigned state, fail-closed snapshot adoption, drain-budgeted deprovisioning, and why platform wiring emits `reaper=false` until truthful activity reporting exists.
-- 2026-11-29: documented dynamic per-tenant agent provisioning: typed digest-authorizing descriptors, derived sockets/secrets/session, uid-isolation ownership handoff, digest/secret rekeying, fail-closed deprovisioning, and the remaining vrt-host descriptor generation boundary.
+- 2026-11-29: documented of-host descriptor/secret generation from verified assigned state, fail-closed snapshot adoption, drain-budgeted deprovisioning, and why platform wiring emits `reaper=false` until truthful activity reporting exists.
+- 2026-11-29: documented dynamic per-tenant agent provisioning: typed digest-authorizing descriptors, derived sockets/secrets/session, uid-isolation ownership handoff, digest/secret rekeying, fail-closed deprovisioning, and the remaining of-host descriptor generation boundary.
 - 2026-11-29: documented the explicit `containers` cell capability bit: default false, operator-enabled only after per-tenant agent provisioning, so container deploys fail closed on unprovisioned cells.
 - 2026-11-29: documented M2.3 authenticated activity claims: exact-body HMAC, typed tenant/worker/class/container identity, canonical container binding, bounded replay expiry, 0600 secret loading, and the remaining shim provisioning boundary.
 - 2026-11-29: documented the M2.2 typed render protocol, per-tenant agent socket/session derivation, digest-only image invariant, and platform-owned empty container privileges.

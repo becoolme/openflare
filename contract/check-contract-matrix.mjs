@@ -50,14 +50,14 @@ for (const testCase of plan.cases) {
   if (!testCase.basis?.kind) fail(`${testCase.id}: machine-readable basis missing`)
 }
 
-const projectCfg = read('vrt-local/src/project_cfg.rs')
+const projectCfg = read('of-local/src/project_cfg.rs')
 if (!projectCfg.includes('wrangler_queue_delivery_delay_normalizes_and_validates')) {
   fail('CLI wrangler delivery_delay evidence test missing')
 }
 for (const anchor of ['86401', String.raw`\"5\"`, 'queues.producers[0].delivery_delay']) {
   if (!projectCfg.includes(anchor)) warn(`CLI delivery_delay negative anchor not literal: ${anchor}`)
 }
-const workerPkg = read('vrt-local/src/worker_pkg.rs')
+const workerPkg = read('of-local/src/worker_pkg.rs')
 if (!workerPkg.includes('delivery_delay_seconds') || !workerPkg.includes('deny_unknown_fields')) {
   fail('worker package queue target does not carry/fail-close delivery_delay_seconds')
 }

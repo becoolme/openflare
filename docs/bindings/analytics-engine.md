@@ -30,7 +30,7 @@ service. If the target cell does not advertise the `analyticsEngine`
 capability, the plane rejects the version at admission rather than rendering a
 half-wired worker.
 
-Native `vrt.toml` equivalent:
+Native `of.toml` equivalent:
 
 ```toml
 [bindings.analyticsEngine]
@@ -54,7 +54,7 @@ export default {
 
 The call is fire-and-forget like Cloudflare's: it resolves `void` and a
 failed ingest never throws into tenant code — failures surface as
-`vrt_host_ae_errors_total` metrics and the actor `last_error`, not as
+`of_host_ae_errors_total` metrics and the actor `last_error`, not as
 silent fake success. A tenant whose AE socket failed to bind gets an
 explicitly degraded launch: `writeDataPoint()` then fails inside
 workerd rather than pretending to ingest.
@@ -133,7 +133,7 @@ GROUP BY 1
 ## Object-store sync (durability)
 
 When an object-store backend is configured (the `[placement]` store —
-the cell's one object store), every vrt-host pod runs a bounded sync
+the cell's one object store), every of-host pod runs a bounded sync
 loop that lifts immutable parquet parts into the store under the
 byte-identical key layout `ae/<seg>/<dataset>/dt=<day>/<part-name>`:
 
@@ -144,8 +144,8 @@ byte-identical key layout `ae/<seg>/<dataset>/dt=<day>/<part-name>`:
   only the missing ones. A crash anywhere just re-heads next pass; a
   rewritten part (same bytes, content-derived name) needs no compare.
 - Upload failures are logged + counted
-  (`vrt_host_ae_sync_errors_total`) and retried next pass; parts over
-  256 MiB are skipped with `vrt_host_ae_sync_oversize_total` rather
+  (`of_host_ae_sync_errors_total`) and retried next pass; parts over
+  256 MiB are skipped with `of_host_ae_sync_oversize_total` rather
   than buffered in memory.
 - Local part files are kept after upload — they are the read cache
   until TTL/compaction lands.
@@ -180,11 +180,11 @@ part downloads) and returns rows inline (JSON). Boundaries:
   silent. Intermediate executor state (aggregation hash tables, sort
   buffers) is bounded by a per-query 128 MiB memory pool — exhaustion
   fails the query, never the cell. Outcomes and wall-clock seconds are
-  counted in `vrt_cell_ae_query_total` / `vrt_cell_ae_query_seconds_total`
+  counted in `of_cell_ae_query_total` / `of_cell_ae_query_seconds_total`
   by outcome (`ok|failed|timeout`).
 - Pure read: ops are not journaled, re-execution on redelivery is safe.
 - The cell needs `[objstore]` configured (same backend shapes as
-  vrt-host `[placement]`); cells without it leave ops PENDING rather
+  of-host `[placement]`); cells without it leave ops PENDING rather
   than faking outcomes.
 - The parquet schema is declared statically (identical to the writer's)
   — no per-query schema inference cost.
@@ -219,8 +219,8 @@ cost stay bounded by the window. Rules:
 - Sync/retention races self-heal: a part uploaded for an expired day
   after the sweep passed is deleted by the next hourly pass.
 - Deletions are counted in
-  `vrt_host_ae_retention_deleted_total{location=local|store}`; sweep
-  errors in `vrt_host_ae_retention_errors_total`.
+  `of_host_ae_retention_deleted_total{location=local|store}`; sweep
+  errors in `of_host_ae_retention_errors_total`.
 
 ## Known differences from Cloudflare
 
@@ -229,7 +229,7 @@ Identical to Cloudflare (enforced by workerd itself, same code):
 - ≤ 20 `doubles`, ≤ 20 `blobs`, ≤ 1 `index` per call — `TypeError`.
 - `indexes[0]` ≤ 96 bytes; cumulative blob bytes ≤ 16000 — `TypeError`.
 - ≤ 250 `writeDataPoint` calls per invocation — the fork's
-  `VrtLimitEnforcer::newAnalyticsEngineRequest` mirrors CF's fixed cap
+  `OfLimitEnforcer::newAnalyticsEngineRequest` mirrors CF's fixed cap
   and throws `Too many Analytics Engine data points.` on the 251st.
 
 Deliberate differences:
@@ -245,11 +245,11 @@ Deliberate differences:
 ## Unsupported keys and error shape
 
 - `analytics_engine_datasets[]` accepts `binding`, `dataset`, `remote` —
-  anything else → `VRT_CONFIG_UNSUPPORTED_FIELD`
+  anything else → `OF_CONFIG_UNSUPPORTED_FIELD`
   (`analytics_engine_datasets[0].<key>`).
-- Missing/non-string `binding` → `VRT_CONFIG_INVALID`
+- Missing/non-string `binding` → `OF_CONFIG_INVALID`
   (`analytics_engine_datasets[0].binding`); a `dataset` outside
-  `[A-Za-z0-9_]{1,256}` → `VRT_CONFIG_INVALID`
+  `[A-Za-z0-9_]{1,256}` → `OF_CONFIG_INVALID`
   (`analytics_engine_datasets[0].dataset`). The same charset is
   re-checked at desired-state validation and again at the ingest
   socket (defense in depth — it becomes a path segment).
@@ -257,24 +257,24 @@ Deliberate differences:
   `DESIRED_DUPLICATE` at snapshot validation.
 - A malformed event body (wrong types, oversized, missing
   `dataset`/`timestamp`) → `400`; spool over its byte cap → `503` —
-  both count in `vrt_host_ae_errors_total`, never a fake 2xx.
+  both count in `of_host_ae_errors_total`, never a fake 2xx.
 - A cell not claiming the `analyticsEngine` capability bit is never
   assigned a dataset binding — the deploy is rejected at admission,
   not half-rendered.
 
 ## Examples and tests
 
-- `vrt-host/src/ae.rs` — wire-shape decode (capnp Int64-as-string,
+- `of-host/src/ae.rs` — wire-shape decode (capnp Int64-as-string,
   `Data` byte arrays), reject paths, spool cap, Parquet roundtrip,
   append/flush/recover lifecycle, partition-window bounds, the
   per-pass byte budget + tail restore, and 0700 dir creation/healing
   (including the listener-created tenant dir that used to block every
   append).
-- `vrt-config/tests/ae_emit.rs` — binding + per-dataset external
+- `of-config/tests/ae_emit.rs` — binding + per-dataset external
   service + `--external-addr` emit, missing-address fail-closed,
   multi-dataset and shared-dataset render.
-- `vrt-host/tests/ae_smoke.rs` — gated real-workerd end to end:
+- `of-host/tests/ae_smoke.rs` — gated real-workerd end to end:
   `writeDataPoint` → socket → spool → Parquet → Arrow column asserts
-  (`VRT_WORKERD_BIN`, registered in `scripts/ci-real-workerd.sh`).
-- `vrt-local/src/project_cfg.rs` — `[[analytics_engine_datasets]]`
+  (`OF_WORKERD_BIN`, registered in `scripts/ci-real-workerd.sh`).
+- `of-local/src/project_cfg.rs` — `[[analytics_engine_datasets]]`
   vectors (default dataset name, charset, unknown-key fail-closed).

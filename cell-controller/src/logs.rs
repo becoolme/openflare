@@ -1,6 +1,6 @@
-//! Worker log shipper: drains each vrt-host pod's bounded log ring
+//! Worker log shipper: drains each of-host pod's bounded log ring
 //! (`POST {base}/v1/logs/drain`) and pushes the records to the control
-//! plane (`POST /api/internal/clusters/{cell}/vrt/logs`) over the same
+//! plane (`POST /api/internal/clusters/{cell}/of/logs`) over the same
 //! scoped cell token as every other cell->control-plane channel.
 //!
 //! Delivery contract (`doc/platform/workers-runtime-logs.md`):
@@ -203,7 +203,7 @@ impl HttpLogSink {
         Ok(Self {
             http,
             url: format!(
-                "{}/api/internal/clusters/{}/vrt/logs",
+                "{}/api/internal/clusters/{}/of/logs",
                 base_url.trim_end_matches('/'),
                 cell_id
             ),

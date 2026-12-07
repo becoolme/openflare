@@ -11,7 +11,7 @@
       "finalArtifact": "workerd-capnp",
       "finalPath": "tenant.workers[].bindings.queue.service.props.json.deliveryDelaySeconds",
       "owner": "runtime-config",
-      "basis": "vrt-config emit contract plus independently approved sentinel registry",
+      "basis": "of-config emit contract plus independently approved sentinel registry",
       "encodedNeedle": "\\\"deliveryDelaySeconds\\\":45",
       "encodedWrongNeedle": "\\\"deliveryDelaySeconds\\\":46"
     },
@@ -24,7 +24,7 @@
       "finalArtifact": "workerd-capnp",
       "finalPath": "tenant.workers[].bindings.service.entrypoint",
       "owner": "runtime-config",
-      "basis": "vrt-config emit contract plus independently approved sentinel registry",
+      "basis": "of-config emit contract plus independently approved sentinel registry",
       "plainNeedle": "entrypoint = \"SentinelEntrypointZ9\"",
       "plainWrongNeedle": "entrypoint = \"WrongEntrypointZ9\""
     },
@@ -39,7 +39,7 @@
       "plainNeedle": "(name = \"AUTH\", service = (name = \"worker-w-alpha-1\"))",
       "plainWrongNeedle": "(name = \"AUTH\", service = (name = \"worker-w-alpha-2\"))",
       "owner": "runtime-config",
-      "basis": "vrt-config service target render contract"
+      "basis": "of-config service target render contract"
     },
     {
       "id": "sentinel.service.props.workerd-service-designator",
@@ -54,7 +54,7 @@
       "finalArtifact": "workerd-capnp",
       "finalPath": "tenant.workers[].bindings.service.props.json",
       "owner": "runtime-config",
-      "basis": "vrt-config emit contract plus independently approved sentinel registry",
+      "basis": "of-config emit contract plus independently approved sentinel registry",
       "encodedNeedle": "\\\"sentinelZ9\\\":\\\"reach-me\\\"",
       "encodedWrongNeedle": "\\\"sentinelZ9\\\":\\\"wrong-value\\\""
     },
@@ -67,7 +67,7 @@
       "finalArtifact": "workerd-capnp",
       "finalPath": "tenant.workers[].bindings.service.props.json.namespaceResourceId",
       "owner": "runtime-config",
-      "basis": "vrt-config emit contract plus independently approved sentinel registry",
+      "basis": "of-config emit contract plus independently approved sentinel registry",
       "encodedNeedle": "\\\"namespaceResourceId\\\":\\\"kvns-sentinel-z9\\\"",
       "encodedWrongNeedle": "\\\"namespaceResourceId\\\":\\\"kvns-wrong-z9\\\""
     },
@@ -80,7 +80,7 @@
       "finalArtifact": "workerd-capnp",
       "finalPath": "tenant.workers[].bindings.service.props.json.namespaceResourceId",
       "owner": "runtime-config",
-      "basis": "vrt-config emit contract plus independently approved sentinel registry",
+      "basis": "of-config emit contract plus independently approved sentinel registry",
       "encodedNeedle": "\\\"namespaceResourceId\\\":\\\"r2-sentinel-z9\\\"",
       "encodedWrongNeedle": "\\\"namespaceResourceId\\\":\\\"r2-wrong-z9\\\""
     },
@@ -93,7 +93,7 @@
       "finalArtifact": "workerd-capnp",
       "finalPath": "tenant.workers[].bindings.service.props.json.namespaceResourceId",
       "owner": "runtime-config",
-      "basis": "vrt-config emit contract plus independently approved sentinel registry",
+      "basis": "of-config emit contract plus independently approved sentinel registry",
       "encodedNeedle": "\\\"namespaceResourceId\\\":\\\"pg-sentinel-z9\\\"",
       "encodedWrongNeedle": "\\\"namespaceResourceId\\\":\\\"pg-wrong-z9\\\""
     },
@@ -106,7 +106,7 @@
       "finalArtifact": "workerd-capnp",
       "finalPath": "tenant.workers[].bindings.d1.fetcher.props.json.namespaceResourceId",
       "owner": "runtime-config",
-      "basis": "vrt-config emit contract plus independently approved sentinel registry",
+      "basis": "of-config emit contract plus independently approved sentinel registry",
       "encodedNeedle": "\\\"namespaceResourceId\\\":\\\"zzzzzzzzzzzzzzzzzzzzzzzzzz\\\"",
       "encodedWrongNeedle": "\\\"namespaceResourceId\\\":\\\"xxxxxxxxxxxxxxxxxxxxxxxxxx\\\""
     },
@@ -119,7 +119,7 @@
       "finalArtifact": "workerd-capnp",
       "finalPath": "tenant.workers[].bindings.queue.props.json.namespaceResourceId",
       "owner": "runtime-config",
-      "basis": "vrt-config emit contract plus independently approved sentinel registry",
+      "basis": "of-config emit contract plus independently approved sentinel registry",
       "encodedNeedle": "\\\"namespaceResourceId\\\":\\\"yyyyyyyyyyyyyyyyyyyyyyyyyy\\\"",
       "encodedWrongNeedle": "\\\"namespaceResourceId\\\":\\\"wwwwwwwwwwwwwwwwwwwwwwwwww\\\""
     },
@@ -132,7 +132,7 @@
       "finalArtifact": "workerd-capnp",
       "finalPath": "tenant.workers[].bindings.queue.props.json.queueName",
       "owner": "runtime-config",
-      "basis": "vrt-config emit contract plus independently approved sentinel registry",
+      "basis": "of-config emit contract plus independently approved sentinel registry",
       "encodedNeedle": "\\\"queueName\\\":\\\"sentinel-queue-z9\\\"",
       "encodedWrongNeedle": "\\\"queueName\\\":\\\"wrong-queue-z9\\\""
     },
@@ -145,7 +145,7 @@
       "finalArtifact": "workerd-capnp",
       "finalPath": "tenant.workers[].bindings.*.props.json.permissions.read",
       "owner": "runtime-config",
-      "basis": "vrt-config emit contract plus independently approved sentinel registry",
+      "basis": "of-config emit contract plus independently approved sentinel registry",
       "encodedNeedle": "\\\"namespaceResourceId\\\":\\\"kvns-01\\\",\\\"permissions\\\":{\\\"read\\\":false",
       "encodedWrongNeedle": "\\\"namespaceResourceId\\\":\\\"kvns-01\\\",\\\"permissions\\\":{\\\"read\\\":true"
     },
@@ -158,7 +158,7 @@
       "finalArtifact": "workerd-capnp",
       "finalPath": "tenant.workers[].bindings.*.props.json.permissions.write",
       "owner": "runtime-config",
-      "basis": "vrt-config emit contract plus independently approved sentinel registry",
+      "basis": "of-config emit contract plus independently approved sentinel registry",
       "encodedNeedle": "\\\"namespaceResourceId\\\":\\\"kvns-01\\\",\\\"permissions\\\":{\\\"read\\\":true,\\\"write\\\":true",
       "encodedWrongNeedle": "\\\"namespaceResourceId\\\":\\\"kvns-01\\\",\\\"permissions\\\":{\\\"read\\\":true,\\\"write\\\":false"
     },
@@ -171,7 +171,7 @@
       "finalArtifact": "workerd-capnp",
       "finalPath": "tenant.workers[].bindings.ratelimit.props.json.namespaceId",
       "owner": "runtime-config",
-      "basis": "vrt-config emit contract plus independently approved sentinel registry",
+      "basis": "of-config emit contract plus independently approved sentinel registry",
       "encodedNeedle": "\\\"namespaceId\\\":\\\"987654\\\"",
       "encodedWrongNeedle": "\\\"namespaceId\\\":\\\"123456\\\""
     },
@@ -184,7 +184,7 @@
       "finalArtifact": "workerd-capnp",
       "finalPath": "tenant.workers[].bindings.ratelimit.props.json.limit",
       "owner": "runtime-config",
-      "basis": "vrt-config emit contract plus independently approved sentinel registry",
+      "basis": "of-config emit contract plus independently approved sentinel registry",
       "encodedNeedle": "\\\"limit\\\":97",
       "encodedWrongNeedle": "\\\"limit\\\":98"
     },
@@ -197,7 +197,7 @@
       "finalArtifact": "workerd-capnp",
       "finalPath": "tenant.workers[].bindings.ratelimit.props.json.period",
       "owner": "runtime-config",
-      "basis": "vrt-config emit contract plus independently approved sentinel registry",
+      "basis": "of-config emit contract plus independently approved sentinel registry",
       "encodedNeedle": "\\\"period\\\":10",
       "encodedWrongNeedle": "\\\"period\\\":60"
     },
@@ -210,7 +210,7 @@
       "finalArtifact": "workerd-capnp",
       "finalPath": "tenant.workers[].bindings.assets.props.json.namespaceResourceId",
       "owner": "runtime-config",
-      "basis": "vrt-config emit contract plus independently approved sentinel registry",
+      "basis": "of-config emit contract plus independently approved sentinel registry",
       "encodedNeedle": "\\\"namespaceResourceId\\\":\\\"cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc\\\"",
       "encodedWrongNeedle": "\\\"namespaceResourceId\\\":\\\"dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd\\\""
     },
@@ -223,7 +223,7 @@
       "finalArtifact": "workerd-capnp",
       "finalPath": "tenant.workers[].router service presence",
       "owner": "runtime-config",
-      "basis": "vrt-config emit contract plus independently approved sentinel registry",
+      "basis": "of-config emit contract plus independently approved sentinel registry",
       "plainNeedle": "(name = \"router-w-alpha-1\""
     },
     {
@@ -235,7 +235,7 @@
       "finalArtifact": "workerd-capnp",
       "finalPath": "tenant.workers[].router.cfg.json.basePath",
       "owner": "runtime-config",
-      "basis": "vrt-config emit contract plus independently approved sentinel registry",
+      "basis": "of-config emit contract plus independently approved sentinel registry",
       "encodedNeedle": "\\\"basePath\\\":\\\"/sentinel-base-z9\\\"",
       "encodedWrongNeedle": "\\\"basePath\\\":\\\"/wrong-base-z9\\\""
     },
@@ -248,7 +248,7 @@
       "finalArtifact": "workerd-capnp",
       "finalPath": "tenant.workers[].worker.limits",
       "owner": "runtime-config",
-      "basis": "vrt-config emit contract plus independently approved sentinel registry",
+      "basis": "of-config emit contract plus independently approved sentinel registry",
       "plainNeedle": "cpuMs = 37",
       "plainWrongNeedle": "cpuMs = 38"
     },
@@ -261,7 +261,7 @@
       "finalArtifact": "workerd-capnp",
       "finalPath": "tenant.workers[].worker.limits",
       "owner": "runtime-config",
-      "basis": "vrt-config emit contract plus independently approved sentinel registry",
+      "basis": "of-config emit contract plus independently approved sentinel registry",
       "plainNeedle": "memoryMb = 97",
       "plainWrongNeedle": "memoryMb = 98"
     },
@@ -274,7 +274,7 @@
       "finalArtifact": "workerd-capnp",
       "finalPath": "tenant.workers[].worker.limits",
       "owner": "runtime-config",
-      "basis": "vrt-config emit contract plus independently approved sentinel registry",
+      "basis": "of-config emit contract plus independently approved sentinel registry",
       "plainNeedle": "subRequests = 73",
       "plainWrongNeedle": "subRequests = 74"
     },
@@ -287,7 +287,7 @@
       "finalArtifact": "workerd-capnp",
       "finalPath": "tenant.workers[].worker.limits",
       "owner": "runtime-config",
-      "basis": "vrt-config emit contract plus independently approved sentinel registry",
+      "basis": "of-config emit contract plus independently approved sentinel registry",
       "plainNeedle": "outboundConnections = 23",
       "plainWrongNeedle": "outboundConnections = 24"
     },
@@ -300,7 +300,7 @@
       "finalArtifact": "workerd-capnp",
       "finalPath": "tenant.workers[].worker.compatibilityDate",
       "owner": "runtime-config",
-      "basis": "vrt-config emit contract plus independently approved sentinel registry",
+      "basis": "of-config emit contract plus independently approved sentinel registry",
       "plainNeedle": "compatibilityDate = \"2026-10-01\"",
       "plainWrongNeedle": "compatibilityDate = \"2026-10-02\""
     },
@@ -317,7 +317,7 @@
       "finalArtifact": "workerd-capnp",
       "finalPath": "tenant.workers[].worker.compatibilityFlags",
       "owner": "runtime-config",
-      "basis": "vrt-config emit contract plus independently approved sentinel registry",
+      "basis": "of-config emit contract plus independently approved sentinel registry",
       "plainNeedle": "compatibilityFlags = [\"queue_consumer_no_wait_for_wait_until\"]",
       "plainWrongNeedle": "compatibilityFlags = [\"queue_consumer_wait_for_wait_until\"]"
     },
@@ -472,7 +472,7 @@
     }
   ],
   "discovery": {
-    "fixture": "vrt-config/tests/common/mod.rs tenant()",
+    "fixture": "of-config/tests/common/mod.rs tenant()",
     "scope": "semantic leaf fields present in the common render fixture and known to render into workerd capnp",
     "explicitNonObligations": [
       {
@@ -485,7 +485,7 @@
       },
       {
         "field": "SecretBinding.secretRef",
-        "reason": "secret values intentionally never enter capnp; only env indirection renders. Positive secret-channel sentinel requires vrt-host env artifact coverage"
+        "reason": "secret values intentionally never enter capnp; only env indirection renders. Positive secret-channel sentinel requires of-host env artifact coverage"
       },
       {
         "field": "D1Binding.epoch",

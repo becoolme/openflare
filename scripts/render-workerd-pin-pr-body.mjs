@@ -6,7 +6,7 @@
 // lock itself so the table can never disagree with the committed pin.
 //
 //   node scripts/render-workerd-pin-pr-body.mjs --lock deploy/docker/workerd.lock \
-//     --tag vrt-20261121-abc1234 --previous vrt-20261120-2d52b58 --upstream-version 1.20261120.1
+//     --tag of-20261121-abc1234 --previous of-20261120-2d52b58 --upstream-version 1.20261120.1
 
 import { readFileSync } from "node:fs";
 import { pathToFileURL } from "node:url";
@@ -58,7 +58,7 @@ export function renderBody({ lock, tag, previousVersion, upstreamVersion, upstre
     "### Verification",
     "",
     "- `real-workerd` re-downloads both release assets, re-checks the archive and binary digests,",
-    "  then runs the full `VRT_WORKERD_BIN` suite against the new binary.",
+    "  then runs the full `OF_WORKERD_BIN` suite against the new binary.",
     "- `Rust tests` fetches the new `workerd.capnp` and checks the generated configs against it.",
     "",
     "Reproduce the lock locally:",
@@ -95,8 +95,8 @@ function parseArgs(argv) {
       args.upstreamVersion = arg.slice("--upstream-version=".length);
     } else fail(`unknown argument: ${arg}`);
   }
-  if (!args.tag) fail("--tag <vrt-tag> is required");
-  if (!args.previous) fail("--previous <vrt-tag> is required");
+  if (!args.tag) fail("--tag <of-tag> is required");
+  if (!args.previous) fail("--previous <of-tag> is required");
   return args;
 }
 

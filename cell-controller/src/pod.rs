@@ -1,9 +1,9 @@
 //! `PodChannel` — delivery + probe boundary between the controller and
-//! the cell's `vrt-host` Pods.
+//! the cell's `of-host` Pods.
 //!
 //! The control contract (T14/B1): the controller delivers the RAW
 //! signed `compute.desired` envelope bytes plus a typed
-//! [`PodAssignment`]; the pod (vrt-host) re-verifies the signature
+//! [`PodAssignment`]; the pod (of-host) re-verifies the signature
 //! itself and runs only the workers named in its assignment — the
 //! controller's filtering is advisory, never authoritative.
 

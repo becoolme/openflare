@@ -1,4 +1,4 @@
-// facade-assets system worker entry: minimal AssetTransport (vrt-owned, not
+// facade-assets system worker entry: minimal AssetTransport (of-owned, not
 // vendored). Reads version-scoped static assets from binding-backend;
 // GET/HEAD only in Phase 1 — any other method is an explicit
 // BINDING_CAPABILITY_UNSUPPORTED, never a silent pass.
@@ -87,7 +87,7 @@ function isForwardableCustomHeader(name: string): boolean {
   return (
     CUSTOM_HEADER_NAME_RE.test(name) &&
     !name.startsWith("x-open-compute-") &&
-    !name.startsWith("x-vrt-") &&
+    !name.startsWith("x-of-") &&
     !CUSTOM_HEADER_DENY.has(name)
   );
 }

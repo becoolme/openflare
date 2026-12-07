@@ -1,9 +1,9 @@
 //! Locates operator deployment TOMLs for the `deploy_toml` integration
-//! tests (vrt-host, vrt-provider, vrt-sql, cell-controller).
+//! tests (of-host, of-provider, of-sql, cell-controller).
 //!
 //! OpenFlare does not ship cluster manifests. A deployment that keeps its
 //! own manifests (for example a Kubernetes kustomize tree) points
-//! `VRT_DEPLOY_TOML_DIRS` at one or more directories, separated like
+//! `OF_DEPLOY_TOML_DIRS` at one or more directories, separated like
 //! `PATH`. Every file named `<component>.toml` below them is then loaded
 //! through the component's real config loader, so a config the binary
 //! cannot parse fails in CI instead of as a pod that cannot start.
@@ -16,7 +16,7 @@
 //! lookup rule has one implementation.
 use std::path::{Path, PathBuf};
 
-pub const ENV: &str = "VRT_DEPLOY_TOML_DIRS";
+pub const ENV: &str = "OF_DEPLOY_TOML_DIRS";
 
 pub fn deploy_tomls(file_name: &str) -> Option<Vec<PathBuf>> {
     let raw = match std::env::var_os(ENV) {

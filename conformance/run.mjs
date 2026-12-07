@@ -20,6 +20,7 @@ import https from "node:https";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import { validateDev } from "./real-projects-dev.mjs";
 
 export const SCHEMA_VERSION = 1;
 
@@ -54,7 +55,7 @@ const ID_RE = /^[a-z0-9][a-z0-9-]{0,63}$/;
 // this is a shape check, not a topology allowlist.
 const SERVICE_RE = /^[a-z0-9][a-z0-9_.-]{0,63}$/;
 const MANIFEST_FILES = [
-  "vrt.toml",
+  "of.toml",
   "wrangler.json",
   "wrangler.jsonc",
   "wrangler.toml",
@@ -308,7 +309,7 @@ export function loadCases(casesDir) {
 }
 
 /** Hostname for a case: explicit field wins; else parse the manifest
- * (vrt.toml `hostnames = [...]` first entry / wrangler `routes` first
+ * (of.toml `hostnames = [...]` first entry / wrangler `routes` first
  * entry stripped of its `/*` suffix). */
 export function resolveHostname(entry) {
   if (entry.case?.hostname) return entry.case.hostname;
@@ -555,7 +556,7 @@ function copyTree(src, dest) {
 export function stageCaseDir(entry) {
   // Stage a deployable worker dir: every module and asset subtree, minus
   // the top-level case metadata and docs (case.json would deploy as a
-  // stray json module; `vrt deploy` rejects markdown extensions). Nested
+  // stray json module; `of deploy` rejects markdown extensions). Nested
   // directories are copied recursively — `assets-basic` deploys its
   // `assets.directory = "public"`, which must reach CASE_DIR.
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), `conformance-${entry.id}-`));
@@ -603,8 +604,8 @@ async function deployCase(entry, deployCmd, timeoutMs, log) {
   // A hook that deploys somewhere hostname-routed (real Cloudflare,
   // workers.dev) reports the per-case request host on stdout; it wins
   // over the manifest hostname but not over an explicit --host.
-  const m = stdout.match(/^VRT_CASE_HOSTNAME=(\S+)\s*$/m);
-  const rm = stdout.match(/^VRT_DEPLOY_RESOURCES=(\{.*\})\s*$/m);
+  const m = stdout.match(/^OF_CASE_HOSTNAME=(\S+)\s*$/m);
+  const rm = stdout.match(/^OF_DEPLOY_RESOURCES=(\{.*\})\s*$/m);
   let resources = null;
   if (rm) {
     try { resources = JSON.parse(rm[1]); } catch { resources = null; }
@@ -737,7 +738,7 @@ export async function runCase(entry, opts) {
   const host = opts.host ?? deployedHost ?? resolveHostname(entry);
   if (!host) {
     result.status = "failed";
-    result.reason = "no hostname (case.hostname/manifest missing, no --host, no VRT_CASE_HOSTNAME from deploy hook)";
+    result.reason = "no hostname (case.hostname/manifest missing, no --host, no OF_CASE_HOSTNAME from deploy hook)";
     return result;
   }
   const readyTimeout = c.readyTimeoutMs ?? opts.readyTimeoutMs;
@@ -905,7 +906,7 @@ export function validateProjects(raw) {
     const at = `projects[${i}]`;
     if (!isRecord(p)) return err(errors, at, "must be an object");
     for (const k of Object.keys(p))
-      if (!["name", "repo", "commit", "path", "bindings", "expect", "notes"].includes(k))
+      if (!["name", "repo", "commit", "path", "bindings", "expect", "notes", "dev"].includes(k))
         err(errors, `${at}.${k}`, "unknown field");
     if (typeof p.name !== "string" || !p.name) err(errors, `${at}.name`, "required");
     else if (seen.has(p.name)) err(errors, `${at}.name`, `duplicate "${p.name}"`);
@@ -922,6 +923,7 @@ export function validateProjects(raw) {
       err(errors, `${at}.expect`, `must be one of ${EXPECT_STATES.join("|")}`);
     if (p.notes !== null && p.notes !== undefined && typeof p.notes !== "string")
       err(errors, `${at}.notes`, "must be a string or null");
+    for (const e of validateDev(p.dev, `${at}.dev`)) errors.push(e);
   });
   return { ok: errors.length === 0, errors, projects: raw.projects };
 }

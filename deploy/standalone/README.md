@@ -1,14 +1,14 @@
-# VRT standalone — one-compose quick start
+# OF standalone — one-compose quick start
 
 One `docker compose up` runs the whole standalone runtime:
 
 ```
-vrt-init ──▶ vrt (mgmt API + renewal on unix socket)
-         └─▶ vrt-host (workerd supervisor + ingress :8080)
-         └─▶ vrt-provider (KV/R2 bindings on local FS)
+of-init ──▶ of (mgmt API + renewal on unix socket)
+         └─▶ of-host (workerd supervisor + ingress :8080)
+         └─▶ of-provider (KV/R2 bindings on local FS)
 ```
 
-All four services share the `vrt-data` named volume (`0700`, same
+All four services share the `of-data` named volume (`0700`, same
 non-root uid — Docker seeds it from the image's `/data`, no manual
 chown). Only the ingress port is published — bound to `127.0.0.1`
 by default; the management socket never leaves the container.
@@ -26,30 +26,30 @@ It calls `docker compose up --build --wait`; on failure it prints
 `docker compose ps -a` plus the last 200 log lines of every unhealthy
 or non-zero-exit service. Compose itself only reports
 `container ... is unhealthy` — the real error (for example a rejected
-`vrt-sql.toml`) is in that service's logs. Knobs: `COMPOSE_FILE`,
+`of-sql.toml`) is in that service's logs. Knobs: `COMPOSE_FILE`,
 `COMPOSE_PROJECT`, `COMPOSE_EXTRA` (overlays), `LOG_TAIL`.
 
 ## Durability in this stack (dev/CI only)
 
-`vrt-sql` fails closed when the fs persistence root (`/data/objstore`)
+`of-sql` fails closed when the fs persistence root (`/data/objstore`)
 shares a device with `dbRoot` (`/data/sql/data`): one disk loss would
 destroy the db and its backup copy together. All Docker named volumes
 live on one device, so this quick-start stack passes
 `of init --dev-allow-same-device-durability`, which writes
 `persistence.allowSameDeviceDurability = true` into the generated
-`vrt-sql.toml`.
+`of-sql.toml`.
 
-- Both `of init` and `vrt-sql` print a warning (“durability is NOT
+- Both `of init` and `of-sql` print a warning (“durability is NOT
   guaranteed”); the generated file carries a `DEV ONLY` comment.
 - **Production must not pass this flag.** Put the persistence root on a
   genuinely separate device, or use `backend = "s3"`. Nothing else in
   the repo injects the key (enforced by
-  `vrt-sql/tests/startup_config_rv66.rs`).
-- Upgrading a pre-existing volume: the old `vrt-sql.toml` has no
+  `of-sql/tests/startup_config_rv66.rs`).
+- Upgrading a pre-existing volume: the old `of-sql.toml` has no
   exemption, so `of init` now reports `config differs on: …` and
-  asks for `--reconfigure`. Add `--reconfigure` to the `vrt-init`
+  asks for `--reconfigure`. Add `--reconfigure` to the `of-init`
   service `command:` once (or recreate the volume) — otherwise
-  `vrt-sql` exits with `VRT_SQL_DURABILITY_SAME_DEVICE`.
+  `of-sql` exits with `OF_SQL_DURABILITY_SAME_DEVICE`.
 
 ## Experimental containers overlay
 
@@ -57,7 +57,7 @@ live on one device, so this quick-start stack passes
 into the standalone stack without exposing the real Docker socket to workerd:
 
 ```sh
-VRT_CONTAINER_INTERCEPTOR_IMAGE=example/proxy@sha256:<64 hex> \
+OF_CONTAINER_INTERCEPTOR_IMAGE=example/proxy@sha256:<64 hex> \
 WORKERD_SOURCE=file WORKERD_SHA256=$WORKERD_SHA256 \
 docker compose \
   -f deploy/standalone/docker-compose.yml \
@@ -66,19 +66,19 @@ docker compose \
 ```
 
 The overlay makes `of init` render the three container-agent directories plus
-the digest-pinned interceptor image into `vrt-host.toml`. Only the
-`vrt-container-agent` service mounts `/var/run/docker.sock`; vrt-host and
+the digest-pinned interceptor image into `of-host.toml`. Only the
+`of-container-agent` service mounts `/var/run/docker.sock`; of-host and
 workerd see only derived per-tenant agent sockets in the shared `/data` volume.
-The supervisor reads vrt-host's dynamic placement holder from
+The supervisor reads of-host's dynamic placement holder from
 `/data/container-agent/descriptors/lease-holder` and watches the fs placement
 root `/data/objstore/do` for lease-linked reclamation.
 
-The overlay also puts `vrt-host` on Docker host networking. This is not a
+The overlay also puts `of-host` on Docker host networking. This is not a
 cosmetic simplification: workerd discovers the sidecar's published ingress port
 but dials it as `127.0.0.1:<port>`, so workerd must share the Docker host
 network namespace for `getTcpPort()` to be truthful. Compose port publishing is
-disabled in the overlay and the ingress binds directly on `VRT_PORT` (default
-8080; the e2e uses 18089 to avoid collisions). Production already runs vrt-host
+disabled in the overlay and the ingress binds directly on `OF_PORT` (default
+8080; the e2e uses 18089 to avoid collisions). Production already runs of-host
 on the host network; do not treat the bridge-network base compose topology as a
 valid containers topology.
 
@@ -98,9 +98,9 @@ application rather than assuming those warm sidecars cannot exist. It also
 verifies the ownership-aware reaper end to end: the tenant
 descriptor must enable `reaper`, the managed pair must survive past the
 short development backstop timeout while workerd's automatic monitor wait is
-open, and an abrupt SIGKILL of vrt-host must cause the orphaned pair to be
-reclaimed. The development defaults are `VRT_REAPER_INACTIVITY_TIMEOUT_MS=5000`
-and `VRT_REAPER_SWEEP_INTERVAL_MS=1000`; operator overrides intentionally make
+open, and an abrupt SIGKILL of of-host must cause the orphaned pair to be
+reclaimed. The development defaults are `OF_REAPER_INACTIVITY_TIMEOUT_MS=5000`
+and `OF_REAPER_SWEEP_INTERVAL_MS=1000`; operator overrides intentionally make
 the acceptance wait longer. Container workers must enable the
 `containers_pid_namespace` compatibility semantics (compatibility date
 `2026-04-01` or newer, or the explicit enable flag); the legacy host PID
@@ -119,23 +119,23 @@ hash, removes exact local evidence so the rotated credential must authenticate
 a fresh pull, and asserts that no password appears in logs. The test is
 deliberately supervisor-only descriptor injection: it validates live registry
 auth, pull evidence, rotation and redaction, but it is not a full control-plane
-or vrt-host artifact-distribution acceptance. Its default path is a full
-`up --build` acceptance; `VRT_PRIVATE_PULL_USE_EXISTING_IMAGE=1` (compose
+or of-host artifact-distribution acceptance. Its default path is a full
+`up --build` acceptance; `OF_PRIVATE_PULL_USE_EXISTING_IMAGE=1` (compose
 `--no-build`) is only a same-source development iteration hook after that image
 has already been built.
 
 The script's default path is a full zero-injection `up --build` acceptance.
-`VRT_USE_EXISTING_IMAGE=1` plus `VRT_OF_BINARY`, `VRT_HOST_BINARY`, or
-`VRT_AGENT_SUPERVISOR_BINARY` are explicit development iteration hooks only;
+`OF_USE_EXISTING_IMAGE=1` plus `OF_BINARY`, `OF_HOST_BINARY`, or
+`OF_AGENT_SUPERVISOR_BINARY` are explicit development iteration hooks only;
 they are useful when debugging one same-source binary without rebuilding the
 whole image, but they are not the final acceptance posture.
 
 This is development wiring, not production isolation: the default container
 runtime is `runc` because Docker Desktop/Orbstack does not install `runsc`;
 the overlay passes `--allow-runc-dev` as an explicit development acknowledgement.
-Set `VRT_CONTAINER_RUNTIME=runsc` only on a host where runsc is installed;
+Set `OF_CONTAINER_RUNTIME=runsc` only on a host where runsc is installed;
 production must use runsc or fail closed. On Linux set
-`VRT_DOCKER_SOCKET_GID` to the host docker socket group instead of the
+`OF_DOCKER_SOCKET_GID` to the host docker socket group instead of the
 Orbstack/Desktop root-group default. The interceptor image must be pinned by
 digest; the supervisor derives the bare policy digest from the same full
 reference at process start so the two authorities cannot diverge.
@@ -197,7 +197,7 @@ Failures dump every service's logs.
 
 The deploy-version lifecycle has its own real-machine gate. It uses the
 same compose stack and the same pinned workerd, enables
-`[preview] domain` + `tokenSecretFile` before `vrt-host` starts, and
+`[preview] domain` + `tokenSecretFile` before `of-host` starts, and
 then drives one worker through deploy v1 → `--preview` v2 → `promote`
 v2 → `rollback` v1 → `versions prune` (dry run and real) →
 `versions share` (200 with a token, 403 without or after expiry):
@@ -223,19 +223,19 @@ WORKERD_SOURCE=stub docker compose \
 # `of init` publishes a SIGNED EMPTY envelope, so all services go
 # healthy before the first deploy — deploy whenever ready:
 docker compose -f deploy/standalone/docker-compose.yml \
-  -f deploy/standalone/docker-compose.stub.yml exec vrt \
+  -f deploy/standalone/docker-compose.stub.yml exec of \
   of status --root /data
 ```
 
 The stub overlay pins `WORKERD_SOURCE=stub` + `--mode stub`; `of
-init` verifies the binary is really `vrt-stub-workerd` (`--version`
+init` verifies the binary is really `of-stub-workerd` (`--version`
 marker) — a mode/binary mismatch fails closed instead of silently
 running the wrong runtime.
 
 To deploy the hello worker, copy `examples/standalone-hello/` into
 the container volume first (the management API takes a server-local
 path), or mount it: add `- ../examples:/examples:ro` under the
-`vrt` service volumes, then `of deploy --root /data
+`of` service volumes, then `of deploy --root /data
 /examples/standalone-hello`. You can also deploy straight from the
 host — see "Remote deploy over TCP" below.
 
@@ -243,9 +243,9 @@ host — see "Remote deploy over TCP" below.
 
 workerd is **never** downloaded or built by this repo — bring a
 pinned artifact. The image builds from the single canonical
-`deploy/docker/Dockerfile.vrt-local` (`deploy/standalone/Dockerfile`
+`deploy/docker/Dockerfile.of-local` (`deploy/standalone/Dockerfile`
 is a pointer to it; one build shared by all four services via
-`vrt-standalone:local`, `pull_policy: never` on consumers):
+`of-standalone:local`, `pull_policy: never` on consumers):
 
 1. `cp /path/to/fixed-version-workerd deploy/standalone/workerd`
    (git-ignored — never commit it)
@@ -258,7 +258,7 @@ Or keep your own pinned image with `/usr/local/bin/workerd` and set
 `WORKERD_SOURCE=image` + `WORKERD_IMAGE=ref@sha256:...`.
 
 The image ships `facade/dist` + `facade/manifest.json` under
-`/usr/share/vrt/facade` — `of init` seeds system modules from
+`/usr/share/of/facade` — `of init` seeds system modules from
 there automatically (manifest digests are verified at seed time;
 bare-metal installs can pass `--facade-dist`).
 
@@ -272,7 +272,7 @@ closed if the helper is ever missing from that path.
 
 With the real-workerd stack up, the binding-layer conformance suite
 can run against it — it deploys each case worker through `of deploy`
-inside the `vrt` container and checks responses at the ingress:
+inside the `of` container and checks responses at the ingress:
 
 ```sh
 node conformance/run.mjs \
@@ -287,7 +287,7 @@ and report format.
 ## Day-2 ops
 
 ```sh
-compose="docker compose -f deploy/standalone/docker-compose.yml exec vrt"
+compose="docker compose -f deploy/standalone/docker-compose.yml exec of"
 $compose of status --root /data
 $compose of deploy --root /data <dir>
 $compose of deploy --root /data --env staging <dir>
@@ -304,9 +304,9 @@ $compose of doctor --root /data          # add --json or --strict
 `deploy --preview` stores an immutable version without moving traffic;
 `promote` switches the worker's active version through the same signed
 desired revision path as `rollback`. With `[preview] domain` AND
-`tokenSecretFile` set in `/data/config/vrt-host.toml`, the preview is
+`tokenSecretFile` set in `/data/config/of-host.toml`, the preview is
 reachable at
-`https://<versionId>--<worker>.<domain>/?__vrt_preview_token=…` (off by
+`https://<versionId>--<worker>.<domain>/?__of_preview_token=…` (off by
 default → `previewUrl` is `null`; the returned URL is signed and expires
 after an hour; `of versions share` mints a longer one). See
 [deploy versions](../../docs/versioning.md) for lifecycle, preview
@@ -318,11 +318,11 @@ It never consumes the cell-controller drain cursor — `--follow`
 polls the `controlListen` endpoint, `--since`/`--level` filter
 client-side, `--json` prints one record per line.
 
-`vrt-init` is idempotent: rerunning `up` with unchanged settings is
-a no-op. If settings drifted (e.g. you changed `VRT_CELL`), `of
+`of-init` is idempotent: rerunning `up` with unchanged settings is
+a no-op. If settings drifted (e.g. you changed `OF_CELL`), `of
 init` exits non-zero and names the differing config fields — apply
 the change with `--reconfigure` (rewrites `config/` only; keys and
-state are never regenerated). `vrt-init` compose service: edit its
+state are never regenerated). `of-init` compose service: edit its
 `command:` to add `--reconfigure`, or exec it manually.
 
 ## Remote deploy over TCP
@@ -332,10 +332,10 @@ The management API normally lives on the container's unix socket.
 CLI can deploy a local directory without copying it in:
 
 ```sh
-printf '%s' "$(openssl rand -hex 32)" > /etc/vrt-mgmt-token && chmod 600 /etc/vrt-mgmt-token
-docker compose -f deploy/standalone/docker-compose.yml exec vrt   of serve --root /data --supervise     --mgmt-tcp-listen 127.0.0.1:9090 --mgmt-tcp-token-file /etc/vrt-mgmt-token
+printf '%s' "$(openssl rand -hex 32)" > /etc/of-mgmt-token && chmod 600 /etc/of-mgmt-token
+docker compose -f deploy/standalone/docker-compose.yml exec of   of serve --root /data --supervise     --mgmt-tcp-listen 127.0.0.1:9090 --mgmt-tcp-token-file /etc/of-mgmt-token
 
-of deploy --url http://127.0.0.1:9090 --token-file /etc/vrt-mgmt-token --env staging ./my-worker
+of deploy --url http://127.0.0.1:9090 --token-file /etc/of-mgmt-token --env staging ./my-worker
 ```
 
 The client packs the bundle locally (same validation, digests and
@@ -366,31 +366,31 @@ without calling the API.
 ## Public TLS: the `tls` profile
 
 `--profile tls` adds Traefik owning `:80`/`:443` in front of the
-vrt-host ingress — the same shape Dokploy uses:
+of-host ingress — the same shape Dokploy uses:
 
 ```sh
 docker compose -f deploy/standalone/docker-compose.yml --profile tls up -d
-# VRT_TLS_EMAIL=you@example.com is optional — it only enables LE expiry notices.
+# OF_TLS_EMAIL=you@example.com is optional — it only enables LE expiry notices.
 ```
 
 - DNS: point every worker hostname (and `[preview] domain` wildcard)
   at this host. Traefik issues one **Let's Encrypt cert per SNI
   hostname at first handshake** — `of hostnames add` and preview
   subdomains need no reloads, no extra config.
-- The catch-all router (`deploy/standalone/traefik/dynamic/vrt-ingress.yml`)
-  forwards any Host to `vrt-host:8080`, which keeps doing the
+- The catch-all router (`deploy/standalone/traefik/dynamic/of-ingress.yml`)
+  forwards any Host to `of-host:8080`, which keeps doing the
   hostname→worker routing itself. To restrict certificate issuance to
   your own base domain, narrow the rule to
   `HostSuffix(`.apps.example.com`)`.
-- `VRT_TLS_CA=https://acme-staging-v02.api.letsencrypt.org/directory`
+- `OF_TLS_CA=https://acme-staging-v02.api.letsencrypt.org/directory`
   exercises the flow against the LE staging CA.
-- vrt-host's own port stays on `VRT_BIND=127.0.0.1` for local
+- of-host's own port stays on `OF_BIND=127.0.0.1` for local
   `of`/conformance; the public path is Traefik → 443 → ingress.
 - Certs + the LE account key persist in the `traefik-acme` volume.
 
 ## Bare-metal dev without compose: `of dev`
 
-On a machine with the `vrt-*` binaries on PATH (or `--vrt-*-bin`
+On a machine with the `of-*` binaries on PATH (or `--of-*-bin`
 flags):
 
 ```sh
@@ -399,17 +399,17 @@ of dev ./my-worker --env staging     # select wrangler env.staging
 of dev ./my-worker --stub --no-watch  # stub runtime, redeploy by hand
 ```
 
-State lands in `./my-worker/.vrt` (add it to `.gitignore`), ingress
+State lands in `./my-worker/.of` (add it to `.gitignore`), ingress
 is loopback-only, and any `Host` routes to the one deployed worker —
 `of dev` writes `ingress.devCatchAll` into the generated config for
 this. The flag exists only to make `of dev` work; production
-`vrt-host.toml` files must not set it (ingress keeps strict
+`of-host.toml` files must not set it (ingress keeps strict
 exact-Host routing). Ctrl+C SIGTERMs every child
-(vrt-host/provider/sql) before exiting.
+(of-host/provider/sql) before exiting.
 
 ## Backup
 
-Back up the whole `vrt-data` volume — it contains the signing seed
+Back up the whole `of-data` volume — it contains the signing seed
 and secrets (`0600`, owner-only). Restoring the volume restores the
 full control plane; revision fencing makes replayed envelopes
 harmless.
@@ -420,7 +420,7 @@ Prefer a host dir over a named volume? Docker will NOT chown it —
 create and own it yourself, then use the overlay:
 
 ```sh
-sudo mkdir -p /srv/vrt-data && sudo chown 10001:10001 /srv/vrt-data
+sudo mkdir -p /srv/of-data && sudo chown 10001:10001 /srv/of-data
 docker compose -f deploy/standalone/docker-compose.yml \
   -f deploy/standalone/docker-compose.host-dir.yml up --build
 ```
@@ -428,5 +428,5 @@ docker compose -f deploy/standalone/docker-compose.yml \
 ## Upgrades
 
 Rebuild the image, `up -d` — the same volume carries all state; the
-first `vrt-init` pass is a no-op. Roll back by restoring a volume
+first `of-init` pass is a no-op. Roll back by restoring a volume
 backup.

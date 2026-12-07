@@ -4,7 +4,7 @@
 //! ```toml
 //! cell_id = "cluster-abc"
 //! control_plane_url = "http://openflare-control.internal"
-//! token_file = "/var/run/secrets/vrt/cell-token"
+//! token_file = "/var/run/secrets/of/cell-token"
 //! health_listen = "0.0.0.0:9090"
 //! poll_interval_secs = 10
 //! cron_holder = "cell-controller-0"
@@ -16,7 +16,7 @@
 //! ```
 //!
 //! The token file carries the scoped cluster ingest token
-//! (`vrt.cell-controller` scope — `deriveClusterEventIngestScopedToken`).
+//! (`of.cell-controller` scope — `deriveClusterEventIngestScopedToken`).
 //! Production pod transport + k8s Lease are unverified here -- the binary uses
 //! `UnavailablePodChannel` (fails loud → PARTIAL, never fake APPLIED) and
 //! an in-memory lease (single replica).
@@ -61,6 +61,71 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         eprintln!("{e}");
         std::process::exit(2);
     });
+    // DO failover: operator pod exclusion persisted in the cell state dir
+    // (fence_file's parent, else cron_state_dir). The live pod set seen by
+    // assignment, delivery and probes is `pods()` minus the excluded set.
+    // A corrupt exclusion file refuses to start (fail closed).
+    let exclusion_path = config
+        .fence_file
+        .as_ref()
+        .and_then(|f| std::path::Path::new(f).parent().map(|d| d.to_path_buf()))
+        .or_else(|| config.cron_state_dir.clone())
+        .map(|d| cell_controller::pod_exclusion::exclusion_path(&d));
+    if exclusion_path.is_none() {
+        tracing::warn!("no cell state dir — pod exclusions are in-memory only (lost on restart)");
+    }
+    let pod_exclusions = std::sync::Arc::new(
+        cell_controller::pod_exclusion::PodExclusions::open(exclusion_path).unwrap_or_else(|e| {
+            eprintln!("pod exclusion state unreadable — refusing to start: {e}");
+            std::process::exit(2);
+        }),
+    );
+    let configured_pod_ids: Vec<String> = config.pods.iter().map(|p| p.id.clone()).collect();
+    let pod_exclusion_exec = if configured_pod_ids.is_empty() {
+        None
+    } else {
+        Some(cell_controller::pod_exclusion::PodExclusionExecutor::new(
+            pod_exclusions.clone(),
+            configured_pod_ids,
+        ))
+    };
+    // DO failover stage 3: opt-in automatic exclusion. The loop probes the
+    // RAW channel (so excluded pods can be judged for recovery) and drives
+    // the same exclusion set as the operator ops.
+    if let Some(auto_cfg) = config.pod_auto_failover.clone().filter(|c| c.enabled) {
+        if let Err(e) = auto_cfg.validate() {
+            eprintln!("{e}");
+            std::process::exit(2);
+        }
+        if config.pods.len() < 2 {
+            tracing::warn!("pod auto-failover needs at least 2 [[pods]] — not started");
+        } else {
+            let raw = channel.clone();
+            let ex = pod_exclusions.clone();
+            let probe = auto_cfg.probe_interval();
+            tracing::warn!(
+                failure_threshold = auto_cfg.failure_threshold,
+                recovery_threshold = auto_cfg.recovery_threshold,
+                cooldown_secs = auto_cfg.cooldown_secs,
+                max_excluded = auto_cfg.max_excluded,
+                "pod automatic failover enabled"
+            );
+            tokio::spawn(async move {
+                let mut auto = cell_controller::pod_auto::PodAutoFailover::new(auto_cfg);
+                let mut tick = tokio::time::interval(probe);
+                tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                loop {
+                    tick.tick().await;
+                    for event in auto.tick(&*raw, &ex, std::time::Instant::now()).await {
+                        tracing::warn!(?event, "pod auto-failover");
+                    }
+                }
+            });
+        }
+    }
+    let channel: std::sync::Arc<dyn cell_controller::pod::PodChannel> = std::sync::Arc::new(
+        cell_controller::pod_exclusion::ExcludingPodChannel::new(channel, pod_exclusions.clone()),
+    );
     // T21: cron capability is decided by cron_deps (pods + replicas);
     // assets capability is reported statically — the T21 host/provider
     // binaries implement the asset fetch contract.
@@ -69,6 +134,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             eprintln!("{e}");
             std::process::exit(2);
         });
+    // Manual CRON_RUN execution must share the automatic cron lease —
+    // same holder/epoch authority — while living in the faster cell-ops
+    // task. Clone the trait-object handle before CronRunner consumes it.
+    let cronrun_lease = cron_lease.clone();
     // T35: `d1` only when `[d1sql]` configured — ops executor below.
     let d1_capability = config.d1sql.is_some();
     // RV-R70: `storagePurge` claims a WIRED executor, not merely a
@@ -108,29 +177,109 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         None => None,
     };
+    // BROWSER_RUN: control-plane quick-action bridge through tenant ingress.
+    // The bit is separate from `browser`: serving tenant CDP bindings does
+    // not imply this cell accepts control-plane-initiated execution. One
+    // loopback ingress base can name exactly one co-located host pod; on a
+    // multi-pod cell there is no honest rendezvous target, so the capability
+    // stays off rather than guessing (fail closed).
+    let browser_run_exec = match &config.browser_run {
+        Some(cfg) if config.pods.len() == 1 => {
+            let pod = &config.pods[0];
+            match cell_controller::browserops::BrowserRunExecutor::connect(cfg, &pod.id) {
+                Ok(mut e) => {
+                    // The artifact side channel uses the same scoped cell token as
+                    // desired/op pull. If it cannot be constructed the executor still
+                    // serves inline results and truthfully fails oversized ones.
+                    if let Ok(token) = std::fs::read_to_string(&config.token_file) {
+                        match cell_controller::browserops::HttpBrowserRunArtifactSink::new(
+                            &config.control_plane_url,
+                            &config.cell_id,
+                            token.trim().to_string(),
+                            std::time::Duration::from_secs(30),
+                        ) {
+                            Ok(sink) => {
+                                e = e.with_artifact_sink(std::sync::Arc::new(sink));
+                            }
+                            Err(error) => {
+                                tracing::error!(%error, "browser artifact sink init failed")
+                            }
+                        }
+                    }
+                    Some(std::sync::Arc::new(
+                        e.with_exclusions(pod_exclusions.clone()).with_lease(
+                            cron_lease.clone(),
+                            config.cron_holder.clone(),
+                            cron_lease_ttl,
+                        ),
+                    ))
+                }
+                Err(e) => {
+                    tracing::error!(%e, "browser_run executor init failed — capability off");
+                    None
+                }
+            }
+        }
+        Some(_) => {
+            tracing::error!(
+                pods = config.pods.len(),
+                "browser_run requires exactly one [[pods]] entry — capability off"
+            );
+            None
+        }
+        None => None,
+    };
+    // D1 transfer artifact channel — deterministic construction from the
+    // same control-plane URL/cell/token the op channel uses. Only the
+    // generic-channel d1 executor carries it; EXPORT/IMPORT never ride the
+    // legacy plane_d1_ops table.
+    let d1_transfer_plane: Option<std::sync::Arc<cell_controller::d1ops::D1TransferPlane>> =
+        if d1_capability {
+            let token = std::fs::read_to_string(&config.token_file)
+                .expect("token_file unreadable")
+                .trim()
+                .to_string();
+            match cell_controller::d1ops::D1TransferPlane::new(
+                &config.control_plane_url,
+                &config.cell_id,
+                token,
+                std::time::Duration::from_secs(300),
+            ) {
+                Ok(p) => Some(std::sync::Arc::new(p)),
+                Err(e) => {
+                    tracing::error!(%e, "d1 transfer plane init failed — d1Transfer disabled");
+                    None
+                }
+            }
+        } else {
+            None
+        };
     let capabilities = cell_controller::ack::AckCapabilities {
         cron: cron_capability,
         assets: true,
         d1: d1_capability,
-        // T37b: queue dispatcher shares the `[d1sql]` vrt-sql authority;
+        // T37b: queue dispatcher shares the `[d1sql]` of-sql authority;
         // deps construction below fails closed (exit 2) when present-but-
         // broken, so `d1sql.is_some()` ⇔ dispatcher runs.
         queue: d1_capability,
         queue_http_pull: d1_capability,
         queue_http_dlq: d1_capability,
-        // W2: workflow render support ships with vrt-config/vrt-local —
+        // W2: workflow render support ships with of-config/of-local —
         // unconditionally on for this binary generation.
         workflows: true,
         // W3: wfops executor requires `[[pods]]` loopback bases (the
-        // op path posts to the pod's vrt-host `/v1/wfops`). No pods ⇒
+        // op path posts to the pod's of-host `/v1/wfops`). No pods ⇒
         // ops can never be delivered ⇒ report not-capable (fail closed).
         workflows_ops: !config.pods.is_empty(),
-        // W4: D1 ops ride the generic `/vrt/cell-ops` channel when the
+        // W4: D1 ops ride the generic `/of/cell-ops` channel when the
         // data plane is wired — the cell-ops pull loop below runs
         // whenever `[d1sql]` OR pods are configured, so claiming this
         // bit only requires d1sql. Absent ⇒ the control plane keeps
-        // writing to the legacy `vrt_d1_ops` table (fail closed).
+        // writing to the legacy `of_d1_ops` table (fail closed).
         d1_cell_ops: d1_capability,
+        // EXPORT/IMPORT need both the of-sql transfer endpoints (same
+        // `[d1sql]` generation) and the wired artifact channel.
+        d1_transfer: d1_capability && d1_transfer_plane.is_some(),
         // W7: `service_worker_id` render ships with this generation —
         // unconditionally on; pre-W7 cells keep `deny_unknown_fields`
         // rejecting the field, and the control plane gates on this bit.
@@ -157,13 +306,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         // unconditionally on.
         worker_loader: true,
         // Per-worker quotas: the workerd pin carries the fork's `limits`
-        // (cpuMs/memoryMb/subRequests) and this vrt-host generation
+        // (cpuMs/memoryMb/subRequests) and this of-host generation
         // renders it. Opt-in (`quotas = true` in the controller config)
         // so the ACK key is off the wire until the control plane's
         // strict schema knows it; until then declared quota overrides
         // are refused by the control plane (409, fail closed).
         quotas: config.quotas,
-        // `analyticsEngine` bindings render AND vrt-host's AeService
+        // `analyticsEngine` bindings render AND of-host's AeService
         // ships in this release -- unconditionally on (same reasoning
         // as `worker_loader`).
         analytics_engine: true,
@@ -182,6 +331,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         container_instance_types: config.containers,
         container_max_instances: config.containers,
         container_registry_credentials: config.container_registry_credentials,
+        // Standalone containers run only where the operator configured
+        // the runner delivery dir (`[standalone]`).
+        standalone_containers: config.standalone.is_some(),
         // `[observability]` worker fields render with this
         // generation -- unconditionally on (same reasoning).
         observability: true,
@@ -215,6 +367,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         // sysmanifest requires `facade-browser` and the kitesurf engine
         // payload ships in every pinned image) -- unconditionally on.
         browser: true,
+        browser_run: browser_run_exec.is_some(),
     };
     let mut controller = cell_controller::prod::build_controller(
         &config,
@@ -379,9 +532,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .expect("token_file unreadable")
                 .trim()
                 .to_string();
-            let secret = match vrt_securefs::load_service_secret(
+            let secret = match of_securefs::load_service_secret(
                 std::path::Path::new(&d1cfg.auth_secret_file),
-                vrt_securefs::SecretPurpose::ServiceHmac,
+                of_securefs::SecretPurpose::ServiceHmac,
             ) {
                 Ok(s) => s.into_bytes(),
                 Err(e) => {
@@ -434,9 +587,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // (W4) D1 ops. Enabled whenever the cell can reach a pod (same
     // `[[pods]]` bases) OR has a `[d1sql]` data plane; each kind is
     // routed inside `wfops_tick` to whichever executor is wired.
-    // Disabled cells simply never pull `/vrt/cell-ops` — ops expire
+    // Disabled cells simply never pull `/of/cell-ops` — ops expire
     // server-side (fail closed).
-    if !config.pods.is_empty() || config.d1sql.is_some() || storage_purge_exec.is_some() {
+    if !config.pods.is_empty()
+        || config.d1sql.is_some()
+        || storage_purge_exec.is_some()
+        || browser_run_exec.is_some()
+    {
         let cp = config.control_plane_url.clone();
         let cell = config.cell_id.clone();
         let token = std::fs::read_to_string(&config.token_file)
@@ -461,6 +618,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             .map(|d| d.join("wfops-executed.json"));
         let ctl = controller.dispatch_handle();
         let objstore_cfg = config.objstore.clone();
+        let cronrun_holder = config.cron_holder.clone();
+        let cronrun_ttl = cron_lease_ttl;
+        let cronrun_lease = cronrun_lease.clone();
         tokio::spawn(async move {
             let mut executed = match &dedup_path {
                 Some(p) => cell_controller::wfops::ExecutedSet::load(p.clone()),
@@ -476,19 +636,43 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 None
             } else {
                 match cell_controller::wfops::WfOpsExecutor::new(&pods, timeout) {
-                    Ok(e) => Some(e),
+                    Ok(e) => Some(e.with_exclusions(pod_exclusions.clone())),
                     Err(e) => {
                         tracing::error!(%e, "wfops executor init failed — wf kinds disabled");
                         None
                     }
                 }
             };
+            // CRON_RUN rides the same generic ops channel but shares
+            // the automatic cron lease. Capability is the same wired-
+            // not-just-configured rule: no valid pods/distributed lease,
+            // no manual executor, ops stay PENDING for expiry.
+            let cronrun_exec = if cron_capability && !pods.is_empty() {
+                match cell_controller::cronrun::CronRunExecutor::new(
+                    &pods,
+                    std::time::Duration::from_secs(35),
+                    cronrun_lease.clone(),
+                    cronrun_holder.clone(),
+                    cronrun_ttl,
+                ) {
+                    Ok(e) => Some(e.with_exclusions(pod_exclusions.clone())),
+                    Err(e) => {
+                        tracing::error!(%e, "cron-run executor init failed — CRON_RUN disabled");
+                        None
+                    }
+                }
+            } else {
+                None
+            };
             // W4: D1 executor for the generic channel — same `[d1sql]`
             // config as the legacy task, independent wiring so one
             // failing executor never disables the other's kinds.
             let d1_exec = match &d1cfg_cell {
                 Some(c) => match cell_controller::d1ops::D1OpsExecutor::new(c) {
-                    Ok(e) => Some(e),
+                    Ok(e) => Some(match &d1_transfer_plane {
+                        Some(p) => e.with_transfer_plane(p.clone()),
+                        None => e,
+                    }),
                     Err(e) => {
                         tracing::error!(%e, "d1 executor init failed — d1 kinds disabled");
                         None
@@ -505,7 +689,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .and_then(|s| s.kv_backend())
                 .map(|b| {
                     cell_controller::kvops::KvOpsExecutor::new(
-                        b as std::sync::Arc<dyn vrt_provider::kv::KvDataBackend>,
+                        b as std::sync::Arc<dyn of_provider::kv::KvDataBackend>,
                     )
                 });
             let r2_exec = storage_purge_exec
@@ -513,15 +697,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .and_then(|s| s.r2_backend())
                 .map(|b| {
                     cell_controller::r2ops::R2OpsExecutor::new(std::sync::Arc::new(b.routed())
-                        as std::sync::Arc<dyn vrt_provider::r2::R2DataBackend>)
+                        as std::sync::Arc<dyn of_provider::r2::R2DataBackend>)
                 });
             // Q-PUB: publish executor shares the dispatcher's signed
-            // vrt-sql client shape; built independently so a missing
+            // of-sql client shape; built independently so a missing
             // [d1sql] disables publish exactly as it disables consume.
             let queue_exec = d1cfg_cell.as_ref().and_then(|d1c| {
-                vrt_securefs::load_service_secret(
+                of_securefs::load_service_secret(
                     std::path::Path::new(&d1c.auth_secret_file),
-                    vrt_securefs::SecretPurpose::ServiceHmac,
+                    of_securefs::SecretPurpose::ServiceHmac,
                 )
                 .ok()
                 .and_then(|sec| {
@@ -537,7 +721,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             // AE_QUERY: object store for the analytics query executor —
             // read-only by construction (the bridge refuses writes).
             // Absent/invalid config ⇒ no executor, ops stay PENDING.
-            let ae_store: Option<std::sync::Arc<dyn vrt_objstore::ObjectStore>> =
+            let ae_store: Option<std::sync::Arc<dyn of_objstore::ObjectStore>> =
                 match build_objstore_sections(objstore_cfg.as_ref()) {
                     Ok(s) => s,
                     Err(e) => {
@@ -546,10 +730,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     }
                 };
             if wf_exec.is_none()
+                && cronrun_exec.is_none()
                 && d1_exec.is_none()
                 && storage_purge_exec.is_none()
+                && pod_exclusion_exec.is_none()
                 && kv_exec.is_none()
                 && r2_exec.is_none()
+                && browser_run_exec.is_none()
             {
                 tracing::error!("no executor wired — cell-ops channel disabled");
                 return;
@@ -586,7 +773,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 tick.tick().await;
                 // Signed-desired snapshot per tick — the authority for
                 // worker→tenant resolution + workflow declaration.
-                let (desired, _, _) = ctl.snapshot();
+                let (desired, desired_expires_at, _) = ctl.snapshot();
                 match cell_controller::wfops::wfops_tick(
                     &src,
                     &sink,
@@ -594,13 +781,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     d1_exec.as_ref(),
                     storage_purge_exec.as_deref(),
                     cache_purge_exec.as_deref(),
+                    pod_exclusion_exec.as_ref(),
                     kv_exec.as_ref(),
                     r2_exec.as_ref(),
                     queue_exec.as_ref(),
                     ae_spawner.as_ref(),
+                    cronrun_exec.as_ref(),
+                    browser_run_exec.as_deref(),
                     &mut seen,
                     &mut executed,
                     desired.as_ref(),
+                    desired_expires_at,
                     &d1_order,
                     64,
                 )
@@ -708,6 +899,85 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
         }
     }
+    // Standalone containers status: relay the runner's `status.json` from
+    // the `[standalone]` delivery dir to the control plane (design §4.7).
+    // Observational only — decoupled from the desired/ack channel.
+    if let Some(standalone) = config.standalone.as_ref() {
+        let token = std::fs::read_to_string(&config.token_file)
+            .expect("token_file unreadable")
+            .trim()
+            .to_string();
+        let timeout = std::time::Duration::from_secs(10);
+        let tick_every = std::time::Duration::from_secs(5);
+        match cell_controller::container_status::HttpStatusSink::new(
+            &config.control_plane_url,
+            &config.cell_id,
+            token,
+            timeout,
+        ) {
+            Ok(sink) => {
+                let src = cell_controller::container_status::FileStatusSource::new(
+                    standalone.dir.clone(),
+                );
+                tokio::spawn(async move {
+                    let mut shipper =
+                        cell_controller::container_status::StatusShipper::new(src, sink);
+                    let mut tick = tokio::time::interval(tick_every);
+                    loop {
+                        tick.tick().await;
+                        let r = shipper
+                            .tick(
+                                std::time::Instant::now(),
+                                chrono::Utc::now().timestamp_millis(),
+                            )
+                            .await;
+                        if r.pushed {
+                            tracing::debug!("standalone container status pushed");
+                        }
+                    }
+                });
+                tracing::info!("standalone container status shipper enabled");
+            }
+            Err(e) => {
+                tracing::error!(%e, "standalone container status shipper init failed");
+            }
+        }
+        // Container stdout/stderr: the runner spools it under `<dir>/logs`,
+        // this ships it through the Worker log pipeline.
+        let token = std::fs::read_to_string(&config.token_file)
+            .expect("token_file unreadable")
+            .trim()
+            .to_string();
+        match cell_controller::logs::HttpLogSink::new(
+            &config.control_plane_url,
+            &config.cell_id,
+            token,
+            timeout,
+        ) {
+            Ok(sink) => {
+                let dir = standalone.dir.clone();
+                tokio::spawn(async move {
+                    let mut shipper =
+                        cell_controller::container_logs::ContainerLogShipper::new(&dir, sink);
+                    let mut tick = tokio::time::interval(std::time::Duration::from_secs(3));
+                    loop {
+                        tick.tick().await;
+                        let r = shipper.tick(std::time::Instant::now()).await;
+                        if r.shipped > 0 {
+                            tracing::debug!(
+                                shipped = r.shipped,
+                                "standalone container logs pushed"
+                            );
+                        }
+                    }
+                });
+                tracing::info!("standalone container log shipper enabled");
+            }
+            Err(e) => {
+                tracing::error!(%e, "standalone container log shipper init failed");
+            }
+        }
+    }
     // Periodic cell report: pod metrics + D1/queue stats + Workflow/DO
     // instance listings. Enabled by default when there is anything to
     // report on; `[report] enabled = false` opts out.
@@ -760,9 +1030,31 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 let cell = config.cell_id.clone();
                 let every = std::time::Duration::from_secs(report_cfg.interval_secs);
                 let report_index = alarm_index.clone();
+                let takeover_view = controller.takeover_view();
+                let host_sampler = cell_controller::host_metrics::host_metrics_enabled(
+                    config.host_metrics,
+                    std::env::var("KUBERNETES_SERVICE_HOST").ok().as_deref(),
+                )
+                .then(|| {
+                    cell_controller::host_metrics::HostSampler::new(
+                        cell_controller::host_metrics::LinuxProc,
+                        config.cell_id.chars().take(128).collect(),
+                        config.host_metrics_mounts.clone(),
+                    )
+                });
+                let container_usage = config.standalone.as_ref().map(|s| {
+                    cell_controller::container_usage::ContainerUsageReader::new(s.dir.clone())
+                });
                 tokio::spawn(async move {
                     let mut reporter = cell_controller::report::Reporter::new(io, cell)
-                        .with_alarm_index(report_index);
+                        .with_alarm_index(report_index)
+                        .with_takeover(takeover_view);
+                    if let Some(reader) = container_usage {
+                        reporter = reporter.with_container_usage(reader);
+                    }
+                    if let Some(sampler) = host_sampler {
+                        reporter = reporter.with_host_sampler(sampler);
+                    }
                     let mut tick = tokio::time::interval(every);
                     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
                     loop {
@@ -931,38 +1223,38 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 /// then has no executor (fail closed by omission, not by error).
 fn build_objstore_sections(
     objstore: Option<&cell_controller::prod::ObjstoreToml>,
-) -> Result<Option<std::sync::Arc<dyn vrt_objstore::ObjectStore>>, String> {
+) -> Result<Option<std::sync::Arc<dyn of_objstore::ObjectStore>>, String> {
     let Some(o) = objstore else {
         return Ok(None);
     };
     match o.backend.as_deref() {
         Some("fs") => {
             let fs = o.fs.as_ref().ok_or("objstore.fs missing")?;
-            let store = vrt_objstore::FsStore::new(fs.root.clone())
+            let store = of_objstore::FsStore::new(fs.root.clone())
                 .map_err(|e| format!("objstore fs: {e}"))?;
             tracing::info!(root = %fs.root.display(), "objstore backend = fs");
             Ok(Some(std::sync::Arc::new(store)))
         }
         Some("s3") => {
             let s3 = o.s3.as_ref().ok_or("objstore.s3 missing")?;
-            let access = vrt_securefs::load_service_secret(
+            let access = of_securefs::load_service_secret(
                 &s3.access_key_file,
-                vrt_securefs::SecretPurpose::Credential,
+                of_securefs::SecretPurpose::Credential,
             )
             .map_err(|e| format!("objstore s3 access key file: {e}"))?;
-            let secret = vrt_securefs::load_service_secret(
+            let secret = of_securefs::load_service_secret(
                 &s3.secret_key_file,
-                vrt_securefs::SecretPurpose::Credential,
+                of_securefs::SecretPurpose::Credential,
             )
             .map_err(|e| format!("objstore s3 secret key file: {e}"))?;
-            let cfg = vrt_objstore::S3StoreConfig {
+            let cfg = of_objstore::S3StoreConfig {
                 endpoint: s3.endpoint.clone(),
                 region: s3.region.clone(),
                 bucket: s3.bucket.clone(),
                 access_key: String::from_utf8_lossy(&access.into_bytes())
                     .trim()
                     .to_string(),
-                secret_key: vrt_objstore::sigv4::SecretString::new(
+                secret_key: of_objstore::sigv4::SecretString::new(
                     String::from_utf8_lossy(&secret.into_bytes())
                         .trim()
                         .to_string(),
@@ -972,7 +1264,7 @@ fn build_objstore_sections(
                 retries: 2,
                 prefix: s3.prefix.clone().unwrap_or_default(),
             };
-            let store = vrt_objstore::S3Store::new(cfg).map_err(|e| format!("objstore s3: {e}"))?;
+            let store = of_objstore::S3Store::new(cfg).map_err(|e| format!("objstore s3: {e}"))?;
             tracing::info!(endpoint = %s3.endpoint, bucket = %s3.bucket, "objstore backend = s3");
             Ok(Some(std::sync::Arc::new(store)))
         }

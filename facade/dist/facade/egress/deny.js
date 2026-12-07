@@ -18,7 +18,7 @@ export class DenyAll extends WorkerEntrypoint {
         try {
             await socket?.close?.();
         } catch  {}
-        throw Object.assign(new Error("vrt-no-network denies connect()"), {
+        throw Object.assign(new Error("of-no-network denies connect()"), {
             stableCode: "EGRESS_DENIED",
             denyCode: "connect"
         });

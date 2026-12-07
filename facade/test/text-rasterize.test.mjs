@@ -1,6 +1,6 @@
 // Text-overlay spec validation + resvg-backed rasterization units.
 // The fixture font is an OFL-licensed Kanit subset renamed to
-// "VRT Test Sans" (license records retained in its name table).
+// "OF Test Sans" (license records retained in its name table).
 import "./shims/register.mjs";
 import test from "node:test";
 import assert from "node:assert/strict";

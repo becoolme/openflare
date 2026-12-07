@@ -1,6 +1,6 @@
 # Queues
 
-Queue producers and consumers backed by `vrt-sql`, delivered to
+Queue producers and consumers backed by `of-sql`, delivered to
 `queue(batch, env, ctx)` handlers through a lease-gated dispatcher.
 
 **Status: Partial**
@@ -32,7 +32,7 @@ LEGACY = "e2e-queue"
 Q = { queue = "e2e-queue", deliveryDelaySeconds = 30 }
 ```
 
-`delivery_delay` (wrangler) / `deliveryDelaySeconds` (native `vrt.toml`) is a
+`delivery_delay` (wrangler) / `deliveryDelaySeconds` (native `of.toml`) is a
 queue-level default send delay: a `send()`/`sendBatch()` call that does not
 pass its own `delaySeconds` inherits it. The queue-level value only applies
 when the caller omits a delay — workerd only emits `X-Msg-Delay-Secs` when
@@ -45,12 +45,12 @@ are rejected at config load.
 ## Where it runs
 
 - Producer: `env.Q.send(...)` / `sendBatch(...)` go through the native
-  workerd `queue` binding into `facade-queue`, then `vrt-provider`'s
+  workerd `queue` binding into `facade-queue`, then `of-provider`'s
   `/internal/bindings/v1/queue/{bindingId}/{message|batch|metrics}`
-  route and `vrt-sql`'s `QueueBackend` — one SQLite database per queue.
+  route and `of-sql`'s `QueueBackend` — one SQLite database per queue.
 - Consumer: the dispatcher (`of serve` standalone, `cell-controller`
-  on a cell) claims batches from `vrt-sql` inside the same transaction
-  as its dispatch lease, posts to `vrt-host` `/v1/queue/dispatch`, which
+  on a cell) claims batches from `of-sql` inside the same transaction
+  as its dispatch lease, posts to `of-host` `/v1/queue/dispatch`, which
   reaches `facade-qconsumer` over `sock-qconsumer-<workerId>` and calls
   the worker's `queue(batch)` handler via `Fetcher.queue()`.
 - Settlement mirrors Cloudflare's per-message precedence: an explicit
@@ -66,14 +66,14 @@ are rejected at config load.
 
 ## Backends
 
-`vrt-sql` queue storage only. The dispatcher is `cell-controller`'s
+`of-sql` queue storage only. The dispatcher is `cell-controller`'s
 lease-gated dispatcher on a cell (at most one per queue per cell) or the
 standalone `of serve` loop (1 s cadence).
 
 ## Known differences from Cloudflare
 
 - `queue` and `dead_letter_queue` are **display names**. Real queue ids
-  are derived at pack time (`sha256("vrt-q:{tenant}:{name}")[:26]`) and
+  are derived at pack time (`sha256("of-q:{tenant}:{name}")[:26]`) and
   covered by the signed snapshot — a client can never name an arbitrary
   queue id. Producers in the same instance that name the same queue
   share it, matching Cloudflare semantics.
@@ -97,7 +97,7 @@ standalone `of serve` loop (1 s cadence).
   Cloudflare's exact consumer wall-clock limits are not replicated.
 - Wire/message bounds mirror the miniflare broker: ≤ 128,000 B per
   message, ≤ 100 messages and ≤ 288,000 B per batch, delay 0–86,400 s,
-  content types `text | json | bytes | v8` (`vrt-sql/src/queue.rs`).
+  content types `text | json | bytes | v8` (`of-sql/src/queue.rs`).
   `delaySeconds` (and the `X-Msg-Delay-Secs` / per-item `delaySecs`
   wire field) follows the documented range: a negative or >86,400 value
   fails the send with a queue error, `0` is the floor and means "no
@@ -105,14 +105,14 @@ standalone `of serve` loop (1 s cadence).
   time, so the delivery lag is the applied delay
   (`conformance/cases/queues/queues-basic`).
 - Queue-level default delay: `delivery_delay` (wrangler) /
-  `deliveryDelaySeconds` (native `vrt.toml`) rides in the signed queue
+  `deliveryDelaySeconds` (native `of.toml`) rides in the signed queue
   binding and `facade-queue` applies it only when workerd sent no
   `X-Msg-Delay-Secs` header. Explicit `send`/`sendBatch` delays always
   win, including an explicit `0`.
 - `sendBatch` is all-or-nothing. The provider validates every item
   (message count, per-message and batch bytes, content type, delay,
-  client-supplied id/timestamp) before it renders the single vrt-sql
-  send request, and `vrt-sql` validates the whole batch before opening
+  client-supplied id/timestamp) before it renders the single of-sql
+  send request, and `of-sql` validates the whole batch before opening
   the transaction. One invalid item rejects the call and enqueues
   nothing, matching the single `sendBatch` promise (a resolved call has
   written the whole batch). See `conformance/cases/queues/queues-batch`.
@@ -146,7 +146,7 @@ name is idempotent while the row exists; after a completed delete, creating
 the same name mints a fresh id rather than reopening tombstoned storage.
 `delete` is rejected while any worker version references the queue as a
 producer binding, consumer target, or dead-letter queue. For an unreferenced
-queue it submits a kind-scoped vrt-sql `DROP` op and waits up to `--wait-ms`
+queue it submits a kind-scoped of-sql `DROP` op and waits up to `--wait-ms`
 (default 10000, maximum 30000) for the terminal result. A timeout means the
 outcome is unknown, not failure; repeating `of queues delete` is the recovery
 path because the plane reuses the pending op. New producer/consumer/DLQ
@@ -173,14 +173,14 @@ like other version-scoped config.
 ## Unsupported keys and error shape
 
 - `queues` may only contain `producers` and `consumers` — anything else
-  → `VRT_CONFIG_UNSUPPORTED_FIELD`.
+  → `OF_CONFIG_UNSUPPORTED_FIELD`.
 - Producer entries accept `binding`, `queue`, and `delivery_delay`
   (0–86,400 seconds; anything else, e.g. `max_ack`, →
-  `VRT_CONFIG_UNSUPPORTED_FIELD`).
+  `OF_CONFIG_UNSUPPORTED_FIELD`).
 - Consumer entries accept only `queue`, `max_batch_size`,
   `max_batch_timeout`, `max_retries`, `dead_letter_queue`,
   `retry_delay`, `max_concurrency` — anything else (e.g. `max_ack`) →
-  `VRT_CONFIG_UNSUPPORTED_FIELD`.
+  `OF_CONFIG_UNSUPPORTED_FIELD`.
 
 ## Examples and tests
 
@@ -190,17 +190,17 @@ like other version-scoped config.
 - `conformance/cases/queues/queues-batch` — sendBatch atomicity and
   `max_concurrency` serialization.
 - `facade/test/queue.test.mjs` — facade queue contract tests.
-- `vrt-provider/tests/queue_wire.rs`, `vrt-provider/tests/queue_e2e.rs`
+- `of-provider/tests/queue_wire.rs`, `of-provider/tests/queue_e2e.rs`
   — provider wire and end-to-end tests.
-- `vrt-sql/tests/queue_tests.rs` — queue backend tests.
-- `vrt-host/tests/delivery_e2e.rs` — dispatch/delivery end-to-end tests.
+- `of-sql/tests/queue_tests.rs` — queue backend tests.
+- `of-host/tests/delivery_e2e.rs` — dispatch/delivery end-to-end tests.
 
 
 ## HTTP pull consumers
 
 The control plane can attach an HTTP pull consumer to a queue. A queue
 cannot simultaneously select a Worker consumer. The cell advertises
-`queueHttpPull` when the vrt-sql executor is available; dead-letter configuration
+`queueHttpPull` when the of-sql executor is available; dead-letter configuration
 requires the additional `queueHttpDlq` capability.
 
 `POST /api/v1/cells/{cell}/queues/{id}/consumer/http` accepts

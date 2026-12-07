@@ -14,7 +14,7 @@ out of it — the Dynamic Workers surface of Workers for Platforms.
 binding = "LOADER"
 ```
 
-Native `vrt.toml` equivalent:
+Native `of.toml` equivalent:
 
 ```toml
 [bindings]
@@ -22,7 +22,7 @@ workerLoaders = ["LOADER"]
 ```
 
 `binding` is the only accepted key — anything else fails closed
-(`VRT_CONFIG_UNSUPPORTED_FIELD`, `worker_loaders[0].<key>`). The loader
+(`OF_CONFIG_UNSUPPORTED_FIELD`, `worker_loaders[0].<key>`). The loader
 points at no platform resource; all code comes from the worker itself.
 
 ## Using it
@@ -51,7 +51,7 @@ of the `worker_loader` API, including the fork additions below.
 ## Where it runs
 
 The binding renders workerd's own `workerLoader` group
-(`vrt-config/src/capnp.rs`) and the tenant process gets
+(`of-config/src/capnp.rs`) and the tenant process gets
 `--experimental` (assemble adds it when any tenant *or system* worker
 declares a loader — `facade-kitesurf`'s PageScript loader needs it too).
 Dynamic workers run **inside the same tenant workerd process** — the
@@ -80,7 +80,7 @@ semantics plus a platform guard:
   group. A dynamic worker can never exceed its loader's ceiling.
 - **Live-worker quota** — each loader may hold at most **32** live
   workers (a platform constant, `WORKER_LOADER_MAX_WORKERS` in
-  `vrt-config/src/capnp.rs`, emitted as `maxWorkers` to the pinned
+  `of-config/src/capnp.rs`, emitted as `maxWorkers` to the pinned
   fork binary). Named cache entries and one-shot `load()` workers
   count alike; `get()`/`load()` past the bound throws until a held
   stub/entrypoint releases a worker. Cloudflare exposes no tenant knob
@@ -119,8 +119,8 @@ semantics plus a platform guard:
 ## Unsupported keys and error shape
 
 - `worker_loaders[]` accepts only `binding` — anything else →
-  `VRT_CONFIG_UNSUPPORTED_FIELD` (`worker_loaders[0].<key>`).
-- Missing/non-string `binding` → `VRT_CONFIG_INVALID`
+  `OF_CONFIG_UNSUPPORTED_FIELD` (`worker_loaders[0].<key>`).
+- Missing/non-string `binding` → `OF_CONFIG_INVALID`
   (`worker_loaders[0].binding`).
 - A binding name colliding with another binding on the same worker →
   `DESIRED_DUPLICATE` (`bindingName`) at snapshot validation.
@@ -133,19 +133,19 @@ semantics plus a platform guard:
 
 ## Examples and tests
 
-- `vrt-local/src/project_cfg.rs` — `worker_loaders_into_pack_shape`,
+- `of-local/src/project_cfg.rs` — `worker_loaders_into_pack_shape`,
   `worker_loaders_fail_closed` (unknown key / missing binding /
   non-string / wrong shape).
-- `vrt-config/tests/render.rs` —
+- `of-config/tests/render.rs` —
   `worker_loader_binding_renders_native_loader` (capnp group +
   quota emission, no service/socket wired).
-- `vrt-host/src/supervisor.rs` — `taint_marks_worker_loader_holders`
+- `of-host/src/supervisor.rs` — `taint_marks_worker_loader_holders`
   (DO-reachability taint for early-flip exclusion).
 - workerd fork (`becoolme/workerd`, `feat/loader-quotas`) —
   `worker-loader-quota-test.wd-test` exercises the `maxWorkers`
   accounting in the runtime itself.
-- `vrt-host/tests/workerd_entry_smoke.rs` —
-  `real_workerd_worker_loader` (real binary, `VRT_WORKERD_BIN`-gated):
+- `of-host/tests/workerd_entry_smoke.rs` —
+  `real_workerd_worker_loader` (real binary, `OF_WORKERD_BIN`-gated):
   `env.LOADER.get()`/`load()` serve, the named cache runs the code
   callback once, and a held-stub loop hits the `maxWorkers` bound.
   Verified against the pinned fork vrt-20261125-31ed629 (upstream

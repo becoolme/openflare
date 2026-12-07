@@ -6,7 +6,7 @@
  * `of-bundler` helper subprocess. A source-built `of` does NOT embed
  * the helper (only release.yml sets OF_EMBED_BUNDLER), so the image
  * must co-install it next to `of` — resolution step 4 in
- * vrt-local/src/bundle.rs. When that COPY was missing the stack booted
+ * of-local/src/bundle.rs. When that COPY was missing the stack booted
  * fine and every bundle-backed case failed with
  * "of-bundler helper not found".
  *
@@ -22,14 +22,14 @@ import { fileURLToPath } from "node:url";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(HERE, "../..");
-const DOCKERFILE = path.join(ROOT, "deploy/docker/Dockerfile.vrt-local");
+const DOCKERFILE = path.join(ROOT, "deploy/docker/Dockerfile.of-local");
 
 const dockerfile = fs.readFileSync(DOCKERFILE, "utf8");
 
 function stage(name) {
   const lines = dockerfile.split("\n");
   const start = lines.findIndex((l) => new RegExp(`^FROM\\s+.*\\sAS\\s+${name}$`).test(l));
-  assert.notEqual(start, -1, `Dockerfile.vrt-local has no stage ${name}`);
+  assert.notEqual(start, -1, `Dockerfile.of-local has no stage ${name}`);
   const rest = lines.slice(start + 1);
   const end = rest.findIndex((l) => l.startsWith("FROM "));
   return (end === -1 ? rest : rest.slice(0, end)).join("\n");
@@ -50,7 +50,7 @@ test("builder stage compiles the of-bundler helper", () => {
   // Sequential in one stage: the two target trees must never coexist
   // (the runner's free disk cannot hold both at once).
   assert.ok(
-    body.indexOf("--manifest-path of-bundler") > body.indexOf("-p vrt-local --bin of"),
+    body.indexOf("--manifest-path of-bundler") > body.indexOf("-p of-local --bin of"),
     "helper build runs after the service builds",
   );
 });

@@ -3,7 +3,7 @@
 //!
 //! The production implementation (`HttpDesiredSource`) is a bounded,
 //! jittered GET against the internal cluster endpoint:
-//! `GET /api/internal/clusters/<clusterId>/vrt/desired` authenticated with
+//! `GET /api/internal/clusters/<clusterId>/of/desired` authenticated with
 //! the per-cluster ingest-scoped bearer token (the same mechanism the
 //! tenant-usage / cluster-events collectors use — see
 //! `server/src/modules/clusters/clusterEvents.ts`). `404` means "no
@@ -143,14 +143,14 @@ impl HttpDesiredSource {
             let fence_attestation = {
                 let attestation = response
                     .headers()
-                    .get("x-vrt-fence-attestation")
+                    .get("x-of-fence-attestation")
                     .and_then(|v| v.to_str().ok())
                     .map(str::trim)
                     .filter(|v| !v.is_empty() && v.len() <= 512)
                     .map(str::to_string);
                 let revision = response
                     .headers()
-                    .get("x-vrt-fence-revision")
+                    .get("x-of-fence-revision")
                     .and_then(|v| v.to_str().ok())
                     .and_then(|v| v.trim().parse::<u64>().ok())
                     .filter(|v| *v >= 1);

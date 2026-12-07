@@ -2,7 +2,7 @@
 //! runs rolldown on `entry` inside `root`, writes one `BundleOutcome`
 //! JSON object on stdout. Lives in its own cargo workspace so
 //! rolldown's serde_json feature flags cannot leak into the main
-//! workspace — see `vrt-local/src/bundle_spec.rs` for why.
+//! workspace — see `of-local/src/bundle_spec.rs` for why.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{Read, Write};
@@ -13,14 +13,32 @@ use rolldown::{
     Bundler, BundlerOptions, BundlerTransformOptions, ChunkFilenamesOutputOption, InputItem,
     IsExternal, OutputFormat, Platform, RawMinifyOptions, ResolveOptions, TypeScriptOptions,
 };
-use rolldown_common::Output;
+use rolldown::plugin::{
+    HookLoadArgs, HookLoadOutput, HookLoadReturn, HookResolveIdArgs, HookResolveIdOutput,
+    HookResolveIdReturn, HookTransformArgs, HookTransformOutput, HookTransformReturn, HookUsage,
+    Plugin, PluginContext, SharedLoadPluginContext, SharedTransformPluginContext,
+};
+use rolldown_common::{ImportKind, ModuleType, Output, ResolvedExternal};
 
-#[path = "../../vrt-local/src/bundle_spec.rs"]
+#[path = "../../of-local/src/bundle_spec.rs"]
 mod spec;
-#[path = "../../vrt-local/src/glob.rs"]
+#[path = "../../of-local/src/glob.rs"]
 mod glob;
+mod unenv;
 
 use spec::{BundleSpec, BundledSpec, BundleOutcome};
+
+/// Rolldown resolves `input` like an import specifier, so a project-
+/// relative entry under a dot-dir (`.output/server/index.mjs`,
+/// `.open-next/worker.js`) would read as a bare package name. Anchor
+/// relative entries with `./`.
+fn entry_import(entry: &str) -> String {
+    if Path::new(entry).is_absolute() || entry.starts_with("./") || entry.starts_with("../") {
+        entry.to_string()
+    } else {
+        format!("./{entry}")
+    }
+}
 
 fn main() {
     let mut input = String::new();
@@ -85,6 +103,194 @@ impl ExtTracker {
     }
 }
 
+/// Id prefix of the virtual CJS facade a `require(<builtin>)` resolves
+/// to. `\0` keeps it out of the file graph (no `dependencies` entry).
+const BUILTIN_REQUIRE_PREFIX: &str = "\0of-node-builtin-require:";
+/// Virtual module the entry imports first: unenv global injects
+/// (`process`, `console`) and side-effect polyfills (`performance`).
+const UNENV_PRELUDE_ID: &str = "\0of-unenv-prelude";
+/// Id prefix of the CJS facade a `require()` of an unenv `npm/`/`mock/`
+/// module resolves to (wrangler `handleUnenvAliasedPackages`).
+const UNENV_CJS_PREFIX: &str = "\0of-unenv-cjs:";
+
+/// `node:x` / `cloudflare:x` / (with `nodejs_compat`) bare Node
+/// built-in — a runtime-provided module, never a file.
+fn is_runtime_builtin(spec: &str, nodejs: bool) -> bool {
+    spec.starts_with("node:")
+        || spec.starts_with("cloudflare:")
+        || (nodejs
+            && nodejs_built_in_modules::BUILTINS
+                .contains(&spec.split('/').next().unwrap_or(spec)))
+}
+
+/// Runtime built-ins, wrangler `nodejs-compat` plugin semantics:
+/// `import`/`import()` stay external under their written specifier;
+/// a CJS `require(<builtin>)` resolves to a virtual CJS module that
+/// static-imports `node:<builtin>` and assigns it to `module.exports`.
+/// Without this, rolldown's ESM output routes the call through its
+/// `__require` shim, which throws in workerd ("Calling `require` for
+/// \"fs\" in an environment that doesn't expose the `require`
+/// function") — every CJS dependency touching a Node built-in breaks.
+///
+/// With nodejs_compat v2 and a compat date, `unenv` additionally routes
+/// built-ins workerd lacks at that date to vendored polyfills.
+#[derive(Debug)]
+struct RuntimeBuiltins {
+    nodejs: bool,
+    unenv: Option<UnenvCtx>,
+}
+
+#[derive(Debug)]
+struct UnenvCtx {
+    env: unenv::UnenvEnv,
+    /// Materialized vendor dir (holds `node_modules/unenv`, ...).
+    root: PathBuf,
+    /// Canonical entry file — receives the prelude import.
+    entry: PathBuf,
+}
+
+impl UnenvCtx {
+    fn needs_prelude(&self) -> bool {
+        !self.env.inject.is_empty() || !self.env.polyfill.is_empty()
+    }
+
+    fn file(&self, module: &str) -> anyhow::Result<PathBuf> {
+        unenv::module_file(&self.root, module)
+            .ok_or_else(|| anyhow::anyhow!("unenv: no vendored module {module}"))
+    }
+
+    fn prelude(&self) -> anyhow::Result<String> {
+        let mut code = String::new();
+        for p in &self.env.polyfill {
+            let lit = serde_json::to_string(&self.file(p)?.to_string_lossy())?;
+            code.push_str(&format!("import {lit};\n"));
+        }
+        for (i, inj) in self.env.inject.iter().enumerate() {
+            let lit = serde_json::to_string(&self.file(&inj.module)?.to_string_lossy())?;
+            let export = inj.export.as_deref().unwrap_or("default");
+            let export = serde_json::to_string(export)?;
+            let global = serde_json::to_string(&inj.global)?;
+            code.push_str(&format!(
+                "import {{ {export} as __of_inject{i} }} from {lit};\nglobalThis[{global}] = __of_inject{i};\n"
+            ));
+        }
+        Ok(code)
+    }
+}
+
+
+impl Plugin for RuntimeBuiltins {
+    fn name(&self) -> std::borrow::Cow<'static, str> {
+        "of:runtime-builtins".into()
+    }
+
+    fn register_hook_usage(&self) -> HookUsage {
+        HookUsage::ResolveId | HookUsage::Load | HookUsage::Transform
+    }
+
+    async fn resolve_id(
+        &self,
+        _ctx: &PluginContext,
+        args: &HookResolveIdArgs<'_>,
+    ) -> HookResolveIdReturn {
+        let spec = args.specifier;
+        if let Some(u) = &self.unenv {
+            if spec == UNENV_PRELUDE_ID {
+                return Ok(Some(HookResolveIdOutput::from_id(spec)));
+            }
+            if let Some(unenv::Alias::Module(module)) = u.env.lookup(spec) {
+                let file = u.file(module)?;
+                // A `require()` of an ESM shim/mock needs its exports
+                // spread onto `module.exports` (wrangler's CJS wrapper).
+                if matches!(args.kind, ImportKind::Require)
+                    && (module.starts_with("unenv/npm/") || module.starts_with("unenv/mock/"))
+                {
+                    return Ok(Some(HookResolveIdOutput::from_id(format!(
+                        "{UNENV_CJS_PREFIX}{}",
+                        file.to_string_lossy()
+                    ))));
+                }
+                return Ok(Some(HookResolveIdOutput::from_id(
+                    file.to_string_lossy().into_owned(),
+                )));
+            }
+        }
+        if !is_runtime_builtin(spec, self.nodejs) {
+            return Ok(None);
+        }
+        if matches!(args.kind, ImportKind::Require) && !spec.starts_with("cloudflare:") {
+            let name = spec.strip_prefix("node:").unwrap_or(spec);
+            return Ok(Some(HookResolveIdOutput::from_id(format!(
+                "{BUILTIN_REQUIRE_PREFIX}{name}"
+            ))));
+        }
+        Ok(Some(HookResolveIdOutput {
+            id: spec.into(),
+            external: Some(ResolvedExternal::Bool(true)),
+            normalize_external_id: Some(false),
+            ..Default::default()
+        }))
+    }
+
+    async fn load(&self, _ctx: SharedLoadPluginContext, args: &HookLoadArgs<'_>) -> HookLoadReturn {
+        if let Some(u) = &self.unenv {
+            let code = if args.id == UNENV_PRELUDE_ID {
+                Some(u.prelude()?)
+            } else if let Some(file) = args.id.strip_prefix(UNENV_CJS_PREFIX) {
+                let lit = serde_json::to_string(file)?;
+                Some(format!(
+                    "import * as esm from {lit};\nmodule.exports = Object.entries(esm).filter(([k]) => k !== \"default\").reduce((cjs, [k, value]) => Object.defineProperty(cjs, k, {{ value, enumerable: true }}), \"default\" in esm ? esm.default : {{}});\n"
+                ))
+            } else {
+                None
+            };
+            if let Some(code) = code {
+                return Ok(Some(HookLoadOutput {
+                    code: code.into(),
+                    module_type: Some(ModuleType::Js),
+                    ..Default::default()
+                }));
+            }
+        }
+        let Some(name) = args.id.strip_prefix(BUILTIN_REQUIRE_PREFIX) else {
+            return Ok(None);
+        };
+        // `name` passed `is_runtime_builtin`, so it is a plain module
+        // path; JSON-quote it anyway so it can never break out of the
+        // string literal. `default ?? namespace` covers a built-in
+        // without a default export.
+        let lit = serde_json::to_string(&format!("node:{name}"))?;
+        Ok(Some(HookLoadOutput {
+            code: format!(
+                "import * as ns from {lit};\nmodule.exports = ns.default ?? ns;\n"
+            )
+            .into(),
+            module_type: Some(ModuleType::Js),
+            ..Default::default()
+        }))
+    }
+
+    /// Prepend the unenv prelude to the entry so injected globals exist
+    /// before any user module evaluates (esbuild `inject` in wrangler).
+    async fn transform(
+        &self,
+        _ctx: SharedTransformPluginContext,
+        args: &HookTransformArgs<'_>,
+    ) -> HookTransformReturn {
+        let Some(u) = &self.unenv else {
+            return Ok(None);
+        };
+        if !u.needs_prelude() || Path::new(args.id) != u.entry {
+            return Ok(None);
+        }
+        let lit = serde_json::to_string(UNENV_PRELUDE_ID)?;
+        Ok(Some(HookTransformOutput {
+            code: Some(format!("import {lit};\n{}", args.code)),
+            ..Default::default()
+        }))
+    }
+}
+
 async fn run(spec: &BundleSpec) -> Result<BundledSpec, String> {
     let root = PathBuf::from(&spec.root);
     let root_c = root.canonicalize().unwrap_or(root);
@@ -95,12 +301,34 @@ async fn run(spec: &BundleSpec) -> Result<BundledSpec, String> {
     let rule_prefix = spec.rule_prefix.clone();
     let rule_globs: Arc<Vec<String>> = Arc::new(spec.rule_globs.clone());
     let globs = rule_globs.clone();
-    let nodejs = spec.opts.nodejs_compat;
+    let date = spec.opts.compatibility_date.as_str();
+    let flags = &spec.opts.compatibility_flags;
+    let (nodejs_by_date, nodejs_v2) = unenv::nodejs_compat(date, flags);
+    let nodejs = spec.opts.nodejs_compat || nodejs_by_date;
+    // Polyfills need a compat date to pick from; callers without one
+    // keep the plain externalize-every-built-in behavior.
+    let unenv_ctx = if nodejs_v2 && !date.is_empty() {
+        let entry_abs = root_c.join(spec.entry.as_str());
+        Some(UnenvCtx {
+            env: unenv::cloudflare_env(date, flags),
+            root: unenv::vendor_root()?,
+            entry: entry_abs.canonicalize().unwrap_or(entry_abs),
+        })
+    } else {
+        None
+    };
+    let vendor_dir = unenv_ctx.as_ref().map(|u| u.root.clone());
     let root_cb = root_c.clone();
     let is_rule = move |rel: &str| -> bool {
-        rel.strip_prefix(&rule_prefix).is_some_and(|eval| {
-            globs.iter().any(|g| glob::glob_match(g, eval))
-        })
+        // Rule globs evaluate the module-root-relative path, but a
+        // rule file can escape the module root (`../index_bg.wasm`
+        // from an entry in a subdirectory — the workers-rs layout).
+        // Falling back to the full project-relative path keeps such
+        // files external; `**/` globs match either spelling the same.
+        let eval = rel.strip_prefix(&rule_prefix).unwrap_or(rel);
+        globs
+            .iter()
+            .any(|g| glob::glob_match(g, eval) || glob::glob_match(g, rel))
     };
     let rule = Arc::new(is_rule);
     let external = IsExternal::Fn(Some(Arc::new(move |spec, importer, _resolved| {
@@ -110,14 +338,10 @@ async fn run(spec: &BundleSpec) -> Result<BundledSpec, String> {
         let rule = rule.clone();
         let root_cb = root_cb.clone();
         Box::pin(async move {
-            if spec.starts_with("node:") || spec.starts_with("cloudflare:") {
-                return Ok(true);
-            }
-            if nodejs
-                && nodejs_built_in_modules::BUILTINS
-                    .contains(&spec.split('/').next().unwrap_or(&spec))
-            {
-                return Ok(true);
+            // Runtime built-ins are decided by `RuntimeBuiltins`,
+            // which sees the import kind (this hook does not).
+            if is_runtime_builtin(&spec, nodejs) {
+                return Ok(false);
             }
             // Rule-typed file? Resolve the specifier to a project-rel
             // path, then let the caller's rule table decide.
@@ -186,7 +410,7 @@ async fn run(spec: &BundleSpec) -> Result<BundledSpec, String> {
     let opts_rolldown = BundlerOptions {
         input: Some(vec![InputItem {
             name: None,
-            import: entry.to_string(),
+            import: entry_import(entry),
         }]),
         cwd: Some(root_c.clone()),
         external: Some(external),
@@ -239,11 +463,13 @@ async fn run(spec: &BundleSpec) -> Result<BundledSpec, String> {
                 (".mjs".into(), vec![".mts".into(), ".mjs".into()]),
                 (".cjs".into(), vec![".cts".into(), ".cjs".into()]),
             ]),
+            // No `import`/`require` here: rolldown adds the right one per
+            // import kind. Listing `import` made `require()` of a dual
+            // package resolve to its ESM build (not callable from CJS).
             condition_names: Some(vec![
                 "workerd".into(),
                 "worker".into(),
                 "browser".into(),
-                "import".into(),
                 "module".into(),
                 "default".into(),
             ]),
@@ -265,7 +491,14 @@ async fn run(spec: &BundleSpec) -> Result<BundledSpec, String> {
         }),
         ..Default::default()
     };
-    let mut bundler = Bundler::new(opts_rolldown).map_err(|e| format!("bundle init: {e}"))?;
+    let mut bundler = Bundler::with_plugins(
+        opts_rolldown,
+        vec![RuntimeBuiltins::new_shared(RuntimeBuiltins {
+            nodejs,
+            unenv: unenv_ctx,
+        })],
+    )
+    .map_err(|e| format!("bundle init: {e}"))?;
     let out = bundler
         .generate()
         .await
@@ -292,6 +525,10 @@ async fn run(spec: &BundleSpec) -> Result<BundledSpec, String> {
             // Virtual modules (`\0...`) and builtins are not files the
             // caller can watch or reload.
             if raw.starts_with('\0') || !Path::new(raw).is_absolute() {
+                continue;
+            }
+            // Vendored polyfills are part of `of`, not the project.
+            if vendor_dir.as_ref().is_some_and(|v| Path::new(raw).starts_with(v)) {
                 continue;
             }
             dependencies.insert(raw.to_string());
@@ -342,12 +579,28 @@ async fn run(spec: &BundleSpec) -> Result<BundledSpec, String> {
             // under the emitted name (rolldown may emit a same-dir
             // `./x` import as bare `x`; the tracker keys on the source
             // spelling).
+            // A rule file imported from inside a package (`./lib/x.wasm`
+            // in node_modules) comes back as its project-relative path,
+            // so also match on the resolved file itself.
             let rel = map
                 .get(s)
                 .or_else(|| map.get(&format!("./{s}")))
-                .or_else(|| map.get(&format!("../{s}")));
+                .or_else(|| map.get(&format!("../{s}")))
+                .or_else(|| cand.as_ref().and_then(|c| map.values().find(|r| *r == c)));
             if let Some(rel) = rel {
-                externals.entry(s.to_string()).or_insert(rel.clone());
+                // workerd resolves the emitted import text: `./x` in
+                // the chunk resolves against `main_dir`, a bare name
+                // is an absolute module name. Rolldown can report a
+                // same-dir emitted `./x` import as bare `x` in chunk
+                // metadata while the emitted text keeps `./x` — when
+                // the `main_dir` resolution lands exactly on the
+                // recorded file, key the module by that resolution so
+                // workerd's lookup hits.
+                let key = match &cand {
+                    Some(c) if c == rel => c.clone(),
+                    _ => s.to_string(),
+                };
+                externals.entry(key).or_insert(rel.clone());
                 continue;
             }
             if nodejs
@@ -455,6 +708,118 @@ mod tests {
     }
 
     #[test]
+    fn package_relative_wasm_import_is_a_rule_external() {
+        // `@cf-wasm/photon`'s workerd build does
+        // `import m from "./lib/photon_rs_bg.wasm"` inside the package;
+        // rolldown re-emits that external as a project-relative bare
+        // path, which must still map to the recorded rule file.
+        let dir = tempfile::tempdir().unwrap();
+        let pkg = dir.path().join("node_modules/pkg");
+        fs::create_dir_all(pkg.join("dist/lib")).unwrap();
+        fs::write(pkg.join("dist/lib/x.wasm"), [0u8, 97, 115, 109]).unwrap();
+        fs::write(
+            pkg.join("package.json"),
+            r#"{"name":"pkg","exports":{".":{"workerd":"./dist/index.js","default":"./dist/index.js"}}}"#,
+        )
+        .unwrap();
+        fs::write(
+            pkg.join("dist/index.js"),
+            "import m from './lib/x.wasm';\nexport const mod = m;",
+        )
+        .unwrap();
+        fs::write(
+            dir.path().join("index.js"),
+            "import { mod } from 'pkg';\nexport default { fetch() { return new Response(String(mod)) } };",
+        )
+        .unwrap();
+        let b = run_spec(dir.path(), "index.js", "", &["**/*.wasm"]);
+        assert_eq!(b.externals.len(), 1, "{:?}", b.externals);
+        let (name, rel) = &b.externals[0];
+        assert_eq!(rel, "node_modules/pkg/dist/lib/x.wasm");
+        assert!(b.main_source.contains(name.as_str()), "{}", b.main_source);
+    }
+
+    #[test]
+    fn escaping_wasm_external_keyed_by_chunk_resolution() {
+        // workers-rs layout: entry `build/worker/shim.mjs` re-exports
+        // `../index.js`, which imports `./index_bg.wasm` — a rule file
+        // OUTSIDE the entry's module root (`build/worker/`). The
+        // emitted chunk re-relativizes the import to `../index_bg.wasm`,
+        // which workerd resolves to `build/index_bg.wasm` — the module
+        // must be keyed by exactly that, not the bare metadata specifier.
+        let dir = tempfile::tempdir().unwrap();
+        fs::create_dir_all(dir.path().join("build/worker")).unwrap();
+        fs::write(dir.path().join("build/index_bg.wasm"), [0u8, 97, 115, 109]).unwrap();
+        fs::write(
+            dir.path().join("build/index.js"),
+            "import m from './index_bg.wasm';\nexport default { fetch() { return new Response('ok') } };\nexport { m };",
+        )
+        .unwrap();
+        fs::write(
+            dir.path().join("build/worker/shim.mjs"),
+            "export * from '../index.js';\nexport { default } from '../index.js';",
+        )
+        .unwrap();
+        let spec = BundleSpec {
+            root: dir.path().to_string_lossy().into_owned(),
+            entry: "build/worker/shim.mjs".into(),
+            main_dir: "build/worker".into(),
+            rule_prefix: "build/worker/".into(),
+            rule_globs: vec!["**/*.wasm".to_string()],
+            opts: BundleOptsSpec::default(),
+        };
+        let b = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(run(&spec))
+            .unwrap();
+        assert_eq!(b.externals.len(), 1, "{:?}", b.externals);
+        let (name, rel) = &b.externals[0];
+        assert_eq!(rel, "build/index_bg.wasm");
+        // `../index_bg.wasm` from `build/worker/shim.mjs` resolves here.
+        assert_eq!(name, "build/index_bg.wasm", "{}", b.main_source);
+    }
+
+    #[test]
+    fn require_picks_the_require_export_condition() {
+        // `markdown-it` ships `exports: {import: index.mjs, require:
+        // index.cjs.js}`; a CommonJS `require()` must get the CJS build
+        // (callable `module.exports`), an ESM `import` the ESM one.
+        let dir = tempfile::tempdir().unwrap();
+        let pkg = dir.path().join("node_modules/pkg");
+        fs::create_dir_all(&pkg).unwrap();
+        fs::write(
+            pkg.join("package.json"),
+            r#"{"name":"pkg","exports":{".":{"import":"./index.mjs","require":"./index.cjs"}}}"#,
+        )
+        .unwrap();
+        fs::write(pkg.join("index.mjs"), "export default () => 'esm-marker';").unwrap();
+        fs::write(pkg.join("index.cjs"), "module.exports = () => 'cjs-marker';").unwrap();
+        fs::write(
+            dir.path().join("lib.cjs"),
+            "const f = require('pkg');\nmodule.exports = f();",
+        )
+        .unwrap();
+        fs::write(
+            dir.path().join("index.js"),
+            "import v from './lib.cjs';\nexport default { fetch() { return new Response(v) } };",
+        )
+        .unwrap();
+        let b = run_spec(dir.path(), "index.js", "", &[]);
+        assert!(b.main_source.contains("cjs-marker"), "{}", b.main_source);
+        assert!(!b.main_source.contains("esm-marker"), "{}", b.main_source);
+
+        fs::write(
+            dir.path().join("index.js"),
+            "import f from 'pkg';\nexport default { fetch() { return new Response(f()) } };",
+        )
+        .unwrap();
+        let b = run_spec(dir.path(), "index.js", "", &[]);
+        assert!(b.main_source.contains("esm-marker"), "{}", b.main_source);
+    }
+
+    #[test]
     fn dynamic_import_emits_lazy_chunk() {
         let dir = tempfile::tempdir().unwrap();
         fs::create_dir_all(dir.path().join("src")).unwrap();
@@ -534,5 +899,149 @@ mod tests {
         );
         assert!(b.main_source.contains("/project/src/index.js"));
         assert!(b.externals.is_empty());
+    }
+
+    #[test]
+    fn entry_under_dot_dir_resolves_as_relative() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::create_dir_all(dir.path().join(".output/server/chunks")).unwrap();
+        fs::write(
+            dir.path().join(".output/server/chunks/a.mjs"),
+            "export const a = 'dot-chunk';\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.path().join(".output/server/index.mjs"),
+            "import { a } from './chunks/a.mjs';\nexport default { fetch() { return new Response(a) } };\n",
+        )
+        .unwrap();
+        let out = run_spec(dir.path(), ".output/server/index.mjs", ".output/server", &[]);
+        assert!(out.main_source.contains("dot-chunk"), "{}", out.main_source);
+    }
+
+    #[test]
+    fn cjs_require_of_builtins_becomes_static_import() {
+        // A CJS dependency calling `require(<builtin>)` (OpenNext's
+        // server handler, most Node-era npm packages) must not go
+        // through rolldown's throwing `__require` shim.
+        let dir = tempfile::tempdir().unwrap();
+        fs::create_dir_all(dir.path().join("node_modules/legacy")).unwrap();
+        fs::write(
+            dir.path().join("node_modules/legacy/package.json"),
+            r#"{"name":"legacy","main":"index.js"}"#,
+        )
+        .unwrap();
+        fs::write(
+            dir.path().join("node_modules/legacy/index.js"),
+            "const fs = require('fs');\nconst { createHash } = require('node:crypto');\nconst EventEmitter = require('events');\nmodule.exports = () => typeof fs.readFileSync + createHash('sha256').update('x').digest('hex') + typeof new EventEmitter().on;\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.path().join("index.js"),
+            "import legacy from 'legacy';\nimport path from 'node:path';\nexport default { async fetch() { const os = await import('os'); return new Response(legacy() + path.sep + typeof os) } };",
+        )
+        .unwrap();
+        let b = run_spec_with(
+            dir.path(),
+            "index.js",
+            "",
+            &[],
+            BundleOptsSpec {
+                nodejs_compat: true,
+                ..Default::default()
+            },
+        );
+        let src = &b.main_source;
+        assert!(!src.contains("__require"), "{src}");
+        assert!(!src.contains("require("), "{src}");
+        for m in ["\"node:fs\"", "\"node:crypto\"", "\"node:events\"", "\"node:path\""] {
+            assert!(src.contains(m), "missing {m}: {src}");
+        }
+        // `import()` of a bare built-in keeps its written specifier.
+        assert!(src.contains("import(\"os\")"), "{src}");
+        assert!(b.externals.is_empty(), "{:?}", b.externals);
+        assert!(b.dependencies.iter().all(|d| !d.contains("of-node-builtin")));
+    }
+
+    #[test]
+    fn require_of_node_prefixed_builtin_without_nodejs_compat() {
+        // `node:` specifiers are runtime modules regardless of the flag
+        // (workerd ships a subset unflagged) — `require` must not throw.
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("dep.cjs"), "module.exports = require('node:buffer').Buffer;\n").unwrap();
+        fs::write(
+            dir.path().join("index.js"),
+            "import B from './dep.cjs';\nexport default { fetch() { return new Response(String(typeof B)) } };",
+        )
+        .unwrap();
+        let b = run_spec(dir.path(), "index.js", "", &[]);
+        assert!(!b.main_source.contains("__require"), "{}", b.main_source);
+        assert!(b.main_source.contains("\"node:buffer\""), "{}", b.main_source);
+    }
+
+    fn unenv_fixture() -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        fs::create_dir_all(dir.path().join("node_modules/legacy")).unwrap();
+        fs::write(
+            dir.path().join("node_modules/legacy/package.json"),
+            r#"{"name":"legacy","main":"index.js"}"#,
+        )
+        .unwrap();
+        fs::write(
+            dir.path().join("node_modules/legacy/index.js"),
+            "const inspector = require('inspector');\nconst fetch = require('node-fetch');\nmodule.exports = () => typeof inspector.url + typeof fetch;\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.path().join("index.js"),
+            "import legacy from 'legacy';\nimport { readFileSync } from 'node:fs';\nimport { createHash } from 'crypto';\nexport default { fetch() { return new Response(legacy() + typeof readFileSync + typeof createHash + process.version) } };",
+        )
+        .unwrap();
+        dir
+    }
+
+    fn unenv_opts(date: &str) -> BundleOptsSpec {
+        BundleOptsSpec {
+            nodejs_compat: true,
+            compatibility_date: date.into(),
+            compatibility_flags: vec!["nodejs_compat".into()],
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn unenv_polyfills_builtins_missing_at_compat_date() {
+        let dir = unenv_fixture();
+        let b = run_spec_with(dir.path(), "index.js", "", &[], unenv_opts("2025-09-01"));
+        let src = &b.main_source;
+        // fs / inspector are not in workerd before 2025-09-15 /
+        // 2026-01-29: bundled from unenv, never imported.
+        for m in ["\"node:fs\"", "\"fs\"", "\"inspector\"", "\"node:inspector\"", "node-fetch"] {
+            assert!(!src.contains(&format!("from {m}")), "{m} imported: {src}");
+        }
+        assert!(!src.contains("__require"), "{src}");
+        // crypto is native: still external.
+        assert!(src.contains("from \"crypto\""), "{src}");
+        // Injected globals run before user code.
+        assert!(src.contains("globalThis[\"process\"]"), "{src}");
+        assert!(src.contains("globalThis[\"console\"]"), "{src}");
+        assert!(b.externals.is_empty(), "{:?}", b.externals);
+        assert!(
+            b.dependencies.iter().all(|d| !d.contains("of-unenv-")),
+            "{:?}",
+            b.dependencies
+        );
+    }
+
+    #[test]
+    fn unenv_keeps_native_builtins_external_at_recent_date() {
+        let dir = unenv_fixture();
+        let b = run_spec_with(dir.path(), "index.js", "", &[], unenv_opts("2026-11-01"));
+        let src = &b.main_source;
+        assert!(src.contains("from \"node:fs\""), "{src}");
+        assert!(src.contains("\"node:inspector\""), "{src}");
+        assert!(!src.contains("globalThis[\"process\"]"), "{src}");
+        // npm shims apply regardless of date (wrangler parity).
+        assert!(!src.contains("from \"node-fetch\""), "{src}");
     }
 }

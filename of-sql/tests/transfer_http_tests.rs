@@ -1,0 +1,369 @@
+//! D1 transfer HTTP endpoints: EXPORT spools a digest-hashed artifact the
+//! cell downloads, IMPORT spools the ingress script and executes it in one
+//! deduped transaction. Job ids are idempotent-start keys; mismatched
+//! replays fail closed.
+
+use of_sql::engine::{EngineRegistry, ResultsFormat, SqlStmt, TxnCtx};
+use of_sql::paths::ResourceKind::D1;
+use of_sql::wire::{self, AppState};
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use tempfile::TempDir;
+
+const KEY: [u8; 32] = [3u8; 32];
+const DB: &str = "abcdefghijklmnopqrstuvwxyz";
+
+fn ctx() -> TxnCtx {
+    TxnCtx {
+        epoch: 1,
+        deadline: Instant::now() + Duration::from_secs(30),
+        dedup: None,
+        query_source: of_sql::qstats::QuerySource::Internal,
+}
+}
+
+fn state(root: &std::path::Path) -> (AppState, EngineRegistry) {
+    let registry = EngineRegistry::new(root.to_path_buf());
+    let mut st = AppState::new(root.to_path_buf(), KEY);
+    st.registry = Arc::new(registry.clone());
+    let spool = root.join("spool");
+    st = st.with_transfer(Duration::from_secs(60), 4 * 1024 * 1024, spool);
+    (st, registry)
+}
+
+fn write(registry: &EngineRegistry, sqls: &[&str]) {
+    let engine = registry.get_until(D1, DB, Instant::now() + Duration::from_secs(10)).unwrap();
+    let stmts: Vec<SqlStmt> = sqls
+        .iter()
+        .map(|s| SqlStmt {
+            sql: s.to_string(),
+            params: None,
+        })
+        .collect();
+    engine
+        .query_batch_sync(&stmts, &ctx(), ResultsFormat::ArrayOfObjects)
+        .unwrap();
+}
+
+async fn post(app: &axum::Router, uri: &str, body: axum::body::Body) -> (u16, serde_json::Value) {
+    use tower::ServiceExt;
+    let req = axum::http::Request::builder()
+        .method("POST")
+        .uri(uri)
+        .header("content-type", "application/octet-stream")
+        .body(body)
+        .unwrap();
+    let res = app.clone().oneshot(req).await.unwrap();
+    let status = res.status().as_u16();
+    let bytes = axum::body::to_bytes(res.into_body(), 1 << 20).await.unwrap();
+    (status, serde_json::from_slice(&bytes).unwrap_or_default())
+}
+
+async fn get(app: &axum::Router, uri: &str) -> (u16, serde_json::Value) {
+    use tower::ServiceExt;
+    let req = axum::http::Request::builder()
+        .method("GET")
+        .uri(uri)
+        .body(axum::body::Body::empty())
+        .unwrap();
+    let res = app.clone().oneshot(req).await.unwrap();
+    let status = res.status().as_u16();
+    let bytes = axum::body::to_bytes(res.into_body(), 1 << 20).await.unwrap();
+    (status, serde_json::from_slice(&bytes).unwrap_or_default())
+}
+
+async fn get_bytes(app: &axum::Router, uri: &str) -> (u16, axum::http::HeaderMap, Vec<u8>) {
+    use tower::ServiceExt;
+    let req = axum::http::Request::builder()
+        .method("GET")
+        .uri(uri)
+        .body(axum::body::Body::empty())
+        .unwrap();
+    let res = app.clone().oneshot(req).await.unwrap();
+    let status = res.status().as_u16();
+    let headers = res.headers().clone();
+    let bytes = axum::body::to_bytes(res.into_body(), 8 << 20).await.unwrap();
+    (status, headers, bytes.to_vec())
+}
+
+async fn wait_job(app: &axum::Router, uri: &str) -> serde_json::Value {
+    for _ in 0..200 {
+        let (_, v) = get(app, uri).await;
+        match v.get("status").and_then(|s| s.as_str()) {
+            Some("done") | Some("failed") => return v,
+            _ => tokio::time::sleep(Duration::from_millis(15)).await,
+        }
+    }
+    panic!("job did not reach a terminal state")
+}
+
+fn export_uri(job: &str) -> String {
+    format!("/internal/dbs/{DB}/export/{job}")
+}
+
+#[tokio::test]
+async fn export_job_spools_and_downloads_a_digest_matching_artifact() {
+    let tmp = TempDir::new().unwrap();
+    let (st, registry) = state(tmp.path());
+    write(
+        &registry,
+        &[
+            "CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT)",
+            "INSERT INTO t VALUES (1, 'alpha'), (2, 'beta')",
+        ],
+    );
+    let app = wire::app(st);
+    let body = serde_json::json!({"jobId": "job-1"}).to_string();
+    let (status, v) = post(&app, &format!("/internal/dbs/{DB}/export"), axum::body::Body::from(body)).await;
+    assert_eq!(status, 202, "{v}");
+    let done = wait_job(&app, &export_uri("job-1")).await;
+    assert_eq!(done["status"], "done", "{done}");
+    let outcome = &done["outcome"];
+    let bytes = outcome["bytes"].as_u64().unwrap();
+    let sha = outcome["sha256"].as_str().unwrap().to_string();
+    assert!(bytes > 0);
+    assert_eq!(outcome["tables"], 1);
+    assert_eq!(outcome["mode"], "full");
+
+    let (status, headers, data) = get_bytes(&app, &format!("{}/data", export_uri("job-1"))).await;
+    assert_eq!(status, 200);
+    assert_eq!(data.len() as u64, bytes);
+    use sha2::Digest;
+    assert_eq!(hex::encode(sha2::Sha256::digest(&data)), sha);
+    assert_eq!(headers.get("x-of-export-sha256").unwrap(), &sha);
+    let text = String::from_utf8(data).unwrap();
+    assert!(text.starts_with("PRAGMA defer_foreign_keys=TRUE;"), "{text}");
+    assert!(text.contains("INSERT INTO \"t\""), "{text}");
+    assert!(text.contains("alpha"), "{text}");
+
+    // Idempotent start: replaying the same job id returns the terminal state.
+    let body = serde_json::json!({"jobId": "job-1"}).to_string();
+    let (status, v) = post(&app, &format!("/internal/dbs/{DB}/export"), axum::body::Body::from(body)).await;
+    assert_eq!(status, 200, "{v}");
+    assert_eq!(v["status"], "done");
+    // A replay with different input fails closed.
+    let body = serde_json::json!({"jobId": "job-1", "mode": "schema"}).to_string();
+    let (status, _) = post(&app, &format!("/internal/dbs/{DB}/export"), axum::body::Body::from(body)).await;
+    assert_eq!(status, 409);
+}
+
+#[tokio::test]
+async fn export_subset_validation_and_missing_table_failure() {
+    let tmp = TempDir::new().unwrap();
+    let (st, registry) = state(tmp.path());
+    write(&registry, &["CREATE TABLE real (id INTEGER PRIMARY KEY)"]);
+    let app = wire::app(st);
+    // Missing table -> the job fails closed, never an empty artifact.
+    let body = serde_json::json!({"jobId": "bad-subset", "tables": ["real", "ghost"]}).to_string();
+    let (status, _) = post(&app, &format!("/internal/dbs/{DB}/export"), axum::body::Body::from(body)).await;
+    assert_eq!(status, 202);
+    let done = wait_job(&app, &export_uri("bad-subset")).await;
+    assert_eq!(done["status"], "failed", "{done}");
+    assert!(done["error"].as_str().unwrap().contains("ghost"), "{done}");
+    // And no downloadable artifact exists for it.
+    let (status, _, _) = get_bytes(&app, &format!("{}/data", export_uri("bad-subset"))).await;
+    assert_eq!(status, 409);
+    // Valid subset succeeds.
+    let body = serde_json::json!({"jobId": "good-subset", "tables": ["real"]}).to_string();
+    let (status, _) = post(&app, &format!("/internal/dbs/{DB}/export"), axum::body::Body::from(body)).await;
+    assert_eq!(status, 202);
+    let done = wait_job(&app, &export_uri("good-subset")).await;
+    assert_eq!(done["status"], "done", "{done}");
+}
+
+#[tokio::test]
+async fn import_job_executes_and_dedups_by_seq() {
+    let tmp = TempDir::new().unwrap();
+    let (st, registry) = state(tmp.path());
+    write(&registry, &["CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT)"]);
+    let app = wire::app(st);
+    let script = "INSERT INTO t VALUES (1, 'one');\nINSERT INTO t VALUES (2, 'two');";
+    // Dedup headers are mandatory.
+    let (status, v) = post(
+        &app,
+        &format!("/internal/dbs/{DB}/import?jobId=imp-1"),
+        axum::body::Body::from(script.to_string()),
+    )
+    .await;
+    assert_eq!(status, 400, "{v}");
+
+    // Signed request shape: the test app carries no ServiceAuth, so the
+    // headers are simply trusted pass-through (unit-test mode).
+    use tower::ServiceExt;
+    let req = axum::http::Request::builder()
+        .method("POST")
+        .uri(format!("/internal/dbs/{DB}/import?jobId=imp-1"))
+        .header("x-of-epoch", "1")
+        .header("x-of-seq", "4242")
+        .body(axum::body::Body::from(script.to_string()))
+        .unwrap();
+    let res = app.clone().oneshot(req).await.unwrap();
+    assert_eq!(res.status().as_u16(), 202);
+    let done = wait_job(&app, &format!("/internal/dbs/{DB}/import/imp-1")).await;
+    assert_eq!(done["status"], "done", "{done}");
+    assert_eq!(done["outcome"]["statements"], 2);
+    assert_eq!(done["outcome"]["rowsWritten"], 2);
+
+    // The rows really landed.
+    let engine = registry.get_until(D1, DB, Instant::now() + Duration::from_secs(10)).unwrap();
+    let out = engine
+        .query_batch_sync(
+            &[SqlStmt {
+                sql: "SELECT COUNT(*) AS c FROM t".into(),
+                params: None,
+            }],
+            &ctx(),
+            ResultsFormat::ArrayOfObjects,
+        )
+        .unwrap();
+    assert_eq!(out[0].results[0]["c"], 2);
+
+    // Replay same job id + same script -> same stored outcome, no double-apply.
+    use tower::ServiceExt as _;
+    let req = axum::http::Request::builder()
+        .method("POST")
+        .uri(format!("/internal/dbs/{DB}/import?jobId=imp-1"))
+        .header("x-of-epoch", "1")
+        .header("x-of-seq", "4242")
+        .body(axum::body::Body::from(script.to_string()))
+        .unwrap();
+    let res = app.clone().oneshot(req).await.unwrap();
+    assert_eq!(res.status().as_u16(), 200);
+    let out = engine
+        .query_batch_sync(
+            &[SqlStmt {
+                sql: "SELECT COUNT(*) AS c FROM t".into(),
+                params: None,
+            }],
+            &ctx(),
+            ResultsFormat::ArrayOfObjects,
+        )
+        .unwrap();
+    assert_eq!(out[0].results[0]["c"], 2, "replay must not double-apply");
+
+    // A NEW job id but the same dedup seq + same script: executes through the
+    // engine ledger, which replays the stored outcome (still no double-apply).
+    let req = axum::http::Request::builder()
+        .method("POST")
+        .uri(format!("/internal/dbs/{DB}/import?jobId=imp-2"))
+        .header("x-of-epoch", "1")
+        .header("x-of-seq", "4242")
+        .body(axum::body::Body::from(script.to_string()))
+        .unwrap();
+    let res = app.clone().oneshot(req).await.unwrap();
+    assert_eq!(res.status().as_u16(), 202);
+    let done = wait_job(&app, &format!("/internal/dbs/{DB}/import/imp-2")).await;
+    assert_eq!(done["status"], "done", "{done}");
+    let out = engine
+        .query_batch_sync(
+            &[SqlStmt {
+                sql: "SELECT COUNT(*) AS c FROM t".into(),
+                params: None,
+            }],
+            &ctx(),
+            ResultsFormat::ArrayOfObjects,
+        )
+        .unwrap();
+    assert_eq!(out[0].results[0]["c"], 2, "ledger replay must not double-apply");
+
+    // Same dedup seq with a DIFFERENT script fails closed (collision).
+    let req = axum::http::Request::builder()
+        .method("POST")
+        .uri(format!("/internal/dbs/{DB}/import?jobId=imp-3"))
+        .header("x-of-epoch", "1")
+        .header("x-of-seq", "4242")
+        .body(axum::body::Body::from("INSERT INTO t VALUES (9, 'nine');".to_string()))
+        .unwrap();
+    let res = app.clone().oneshot(req).await.unwrap();
+    assert_eq!(res.status().as_u16(), 202);
+    let done = wait_job(&app, &format!("/internal/dbs/{DB}/import/imp-3")).await;
+    assert_eq!(done["status"], "failed", "{done}");
+    assert!(done["error"].as_str().unwrap().contains("dedup key collision"), "{done}");
+}
+
+#[tokio::test]
+async fn export_import_roundtrip_through_the_wire() {
+    let tmp = TempDir::new().unwrap();
+    let (st, registry) = state(tmp.path());
+    write(
+        &registry,
+        &[
+            "CREATE TABLE t (id INTEGER PRIMARY KEY AUTOINCREMENT, v TEXT)",
+            "INSERT INTO t (v) VALUES ('x'), ('y')",
+        ],
+    );
+    let app = wire::app(st);
+    let body = serde_json::json!({"jobId": "rt"}).to_string();
+    post(&app, &format!("/internal/dbs/{DB}/export"), axum::body::Body::from(body)).await;
+    let done = wait_job(&app, &export_uri("rt")).await;
+    assert_eq!(done["status"], "done");
+    let (_, _, data) = get_bytes(&app, &format!("{}/data", export_uri("rt"))).await;
+    let script = String::from_utf8(data).unwrap();
+
+    // Import into a second database on the same service.
+    const DB2: &str = "zzzzzzzzzzzzzzzzzzzzzzzzzz";
+    use tower::ServiceExt as _;
+    let req = axum::http::Request::builder()
+        .method("POST")
+        .uri(format!("/internal/dbs/{DB2}/import?jobId=rt-import"))
+        .header("x-of-epoch", "1")
+        .header("x-of-seq", "77")
+        .body(axum::body::Body::from(script))
+        .unwrap();
+    let res = app.clone().oneshot(req).await.unwrap();
+    assert_eq!(res.status().as_u16(), 202);
+    let done = wait_job(&app, &format!("/internal/dbs/{DB2}/import/rt-import")).await;
+    assert_eq!(done["status"], "done", "{done}");
+    let engine = registry.get_until(D1, DB2, Instant::now() + Duration::from_secs(10)).unwrap();
+    let out = engine
+        .query_batch_sync(
+            &[SqlStmt {
+                sql: "SELECT COUNT(*) AS c FROM t".into(),
+                params: None,
+            }],
+            &ctx(),
+            ResultsFormat::ArrayOfObjects,
+        )
+        .unwrap();
+    assert_eq!(out[0].results[0]["c"], 2);
+}
+
+#[tokio::test]
+async fn startup_sweep_removes_orphaned_spool() {
+    let tmp = TempDir::new().unwrap();
+    let spool = tmp.path().join("spool");
+    std::fs::create_dir_all(spool.join("somedb")).unwrap();
+    std::fs::write(spool.join("somedb").join("x.export.sql"), b"data").unwrap();
+    std::fs::write(spool.join("loose.part"), b"partial").unwrap();
+    wire::sweep_transfer_spool(&spool);
+    assert!(!spool.join("somedb").exists());
+    assert!(!spool.join("loose.part").exists());
+    // The root itself is preserved.
+    assert!(spool.exists());
+}
+
+#[tokio::test]
+async fn import_cap_fails_closed() {
+    let tmp = TempDir::new().unwrap();
+    let (st, registry) = state(tmp.path());
+    write(&registry, &["CREATE TABLE t (id INTEGER PRIMARY KEY)"]);
+    // Shrink the cap for the test.
+    let spool = tmp.path().join("spool");
+    let mut st2 = AppState::new(tmp.path().to_path_buf(), KEY);
+    st2.registry = Arc::new(registry);
+    st2 = st2.with_transfer(Duration::from_secs(60), 128, spool);
+    let app = wire::app(st2);
+    let big = "INSERT INTO t VALUES (1);".repeat(20);
+    use tower::ServiceExt as _;
+    let req = axum::http::Request::builder()
+        .method("POST")
+        .uri(format!("/internal/dbs/{DB}/import?jobId=too-big"))
+        .header("x-of-epoch", "1")
+        .header("x-of-seq", "5")
+        .header("content-length", big.len().to_string())
+        .body(axum::body::Body::from(big))
+        .unwrap();
+    let res = app.clone().oneshot(req).await.unwrap();
+    assert_eq!(res.status().as_u16(), 413);
+}

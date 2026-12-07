@@ -1,6 +1,6 @@
 name: Pin workerd
 
-# Keeps `deploy/docker/workerd.lock` on the newest `becoolme/workerd` VRT release.
+# Keeps `deploy/docker/workerd.lock` on the newest `becoolme/workerd` OF release.
 #
 # The lock is the pin of record: `scripts/fetch-workerd.sh` turns it into the
 # binary CI and local runs verify, and the `real-workerd` job re-downloads the
@@ -8,9 +8,9 @@ name: Pin workerd
 # workflow proposes it as a PR instead of pushing to main: the PR runs the
 # normal CI (against the new binary) and a person merges it.
 #
-# "Newer" is not a version range. A VRT release is immutable and its tag
+# "Newer" is not a version range. An OF release is immutable and its tag
 # carries the sync date and the upstream commit, so the newest published
-# `vrt-*` release whose tag differs from the lock's `version` *is* the bump.
+# `of-*` release whose tag differs from the lock's `version` *is* the bump.
 # No such release means nothing happened and the run exits quietly. A
 # deliberate downgrade (the lock pinned to an older release) would be
 # re-proposed; closing the PR for that tag records the decision, because an
@@ -73,7 +73,7 @@ jobs:
             echo "::notice::workerd.lock is pinned from '$source'; this workflow only manages fork releases"
           fi
 
-      - name: Find the newest VRT release
+      - name: Find the newest OF release
         id: release
         if: steps.source.outputs.name == 'github-release'
         run: |
@@ -87,7 +87,7 @@ jobs:
           latest="$(jq -r '
             [.[]
               | select(.draft == false and .prerelease == false)
-              | select(.tag_name | startswith("vrt-"))]
+              | select(.tag_name | startswith("of-"))]
             | sort_by(.published_at)
             | reverse
             | .[0]
@@ -96,7 +96,7 @@ jobs:
 
           if [ -z "$latest" ]; then
             echo "changed=false" >> "$GITHUB_OUTPUT"
-            echo "::notice::no published vrt-* release in $FORK_REPO yet; nothing to pin"
+            echo "::notice::no published of-* release in $FORK_REPO yet; nothing to pin"
             exit 0
           fi
           tag="${latest%% *}"
@@ -212,7 +212,7 @@ jobs:
           # same tag produces the same commit, so a retry is a no-op push
           # rather than a force-push over an unmerged branch.
           GIT_AUTHOR_DATE="$PUBLISHED" GIT_COMMITTER_DATE="$PUBLISHED" \
-            git commit -m "chore(pin): pin workerd to VRT $TAG"
+            git commit -m "chore(pin): pin workerd to OF $TAG"
           if ! git push origin "$branch" 2> "$RUNNER_TEMP/pin/push-err"; then
             # The same tag always produces the same commit, so a rejected push
             # means main moved under an unmerged branch or a person pushed to
@@ -226,7 +226,7 @@ jobs:
             --repo "$GITHUB_REPOSITORY" \
             --base main \
             --head "$branch" \
-            --title "chore(pin): pin workerd to VRT $TAG" \
+            --title "chore(pin): pin workerd to OF $TAG" \
             --body-file "$RUNNER_TEMP/pin/pr-body.md" > "$RUNNER_TEMP/pin/pr-url" 2> "$RUNNER_TEMP/pin/pr-err"; then
             # Lost a race with another run that created the same PR: accept it.
             cat "$RUNNER_TEMP/pin/pr-err" >&2

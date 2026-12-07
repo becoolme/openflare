@@ -18,7 +18,7 @@
       "layer": "rust-unit",
       "onOmit": "legacy-string-shape",
       "invalid": "reject-with-field-path",
-      "evidenceTest": "vrt-local/src/project_cfg.rs#wrangler_queue_delivery_delay_normalizes_and_validates",
+      "evidenceTest": "of-local/src/project_cfg.rs#wrangler_queue_delivery_delay_normalizes_and_validates",
       "basis": { "kind": "status-quo" },
       "owner": "cli"
     },

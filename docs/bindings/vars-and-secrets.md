@@ -17,9 +17,9 @@ From `examples/standalone-wrangler/wrangler.jsonc`:
 }
 ```
 
-Secret values never appear in any config file. In a `vrt.toml` project
+Secret values never appear in any config file. In a `of.toml` project
 the `[secrets]` table maps binding name → secretRef, and the value is
-stored separately (`examples/standalone-hello/vrt.toml`):
+stored separately (`examples/standalone-hello/of.toml`):
 
 ```toml
 [vars]
@@ -33,20 +33,20 @@ GREETING_SECRET = "greeting-secret"   # secretRef; value via:
 ## Where it runs
 
 - `vars` → `BindingDesired::Var` in the signed snapshot, resolved to
-  workerd `text` bindings by `vrt-config` (`vrt-config/src/capnp.rs`).
+  workerd `text` bindings by `of-config` (`of-config/src/capnp.rs`).
   Standalone `var_ref` is `var:{name}:{vhash8}:{binding}` — the value is
-  part of the version identity (`vrt-local/src/worker_pkg.rs`).
+  part of the version identity (`of-local/src/worker_pkg.rs`).
 - `[secrets]` → `BindingDesired::Secret`; the capnp emitter renders a
   `fromEnvironment` binding named
-  `VRT_S_<enc(workerId)>__<enc(bindingName)>` and hands `vrt-host` a
+  `OF_S_<enc(workerId)>__<enc(bindingName)>` and hands `of-host` a
   sealed env map — the value is injected into the workerd process
   environment at launch, never into the config text or its digest
-  (`vrt-config/src/capnp.rs`).
+  (`of-config/src/capnp.rs`).
 
 ## Backends
 
 In standalone mode, secret values live in `secrets/secrets.json` (mode
-`0600`, `vrt-local/src/layout.rs`), managed by `of secret put|ls|rm` with
+`0600`, `of-local/src/layout.rs`), managed by `of secret put|ls|rm` with
 `--root`. `put` reads the value from stdin only — never argv.
 
 Against a control-plane profile, `of secret put|ls|rm --worker <name>`
@@ -85,7 +85,7 @@ in either the upload input or the existing control-plane worker secrets.
   non-string `vars` (numbers, booleans, objects) as typed JSON values;
   standalone OpenFlare JSON-encodes them into text bindings, so `env.NUM` is
   `"42"` not `42` — read with `JSON.parse` or coercion
-  (`vrt-local/src/project_cfg.rs` standalone var conversion). Control-plane
+  (`of-local/src/project_cfg.rs` standalone var conversion). Control-plane
   deploys preserve the typed values as version-scoped `jsonVars`, so
   `env.NUM` is `42` there; `--var` overrides are still strings because that
   is the CLI input shape.
@@ -114,7 +114,7 @@ in either the upload input or the existing control-plane worker secrets.
 
 - `examples/standalone-hello` — one `vars` entry + one `secretRef`.
 - `examples/standalone-wrangler` — `vars` in `wrangler.jsonc`.
-- `vrt-local/src/project_cfg.rs` — wrangler `vars` normalization.
-- `vrt-local/src/worker_pkg.rs` — `var:`/`secret:` ref derivation.
-- `vrt-local/src/bin/of.rs` — `of secret put|ls|rm|bulk` implementation.
-- `vrt-local/src/secret_bulk.rs` — bulk input parsing/validation (JSON + dotenv).
+- `of-local/src/project_cfg.rs` — wrangler `vars` normalization.
+- `of-local/src/worker_pkg.rs` — `var:`/`secret:` ref derivation.
+- `of-local/src/bin/of.rs` — `of secret put|ls|rm|bulk` implementation.
+- `of-local/src/secret_bulk.rs` — bulk input parsing/validation (JSON + dotenv).

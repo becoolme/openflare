@@ -63,9 +63,9 @@ test("referenceSupport names every key it cannot map", () => {
   assert.match(support.reason, /queues/);
 });
 
-test("vrt.toml-only cases report why they cannot run as reference", () => {
+test("of.toml-only cases report why they cannot run as reference", () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "conf-ref-toml-"));
-  fs.writeFileSync(path.join(dir, "vrt.toml"), 'name = "c"\n');
+  fs.writeFileSync(path.join(dir, "of.toml"), 'name = "c"\n');
   assert.equal(referenceSupport(readReferenceManifest(dir)).ok, false);
   assert.match(referenceSupport(readReferenceManifest(dir)).reason, /wrangler manifest/);
 });
@@ -149,8 +149,8 @@ test("supportsBundledModules reads the schema, not a version string", () => {
   assert.equal(supportsBundledModules(null), false);
 });
 
-test("compareReports separates VRT-only from bundled-only", () => {
-  const vrt = {
+test("compareReports separates OF-only from bundled-only", () => {
+  const of = {
     cases: [
       {
         id: "c1",
@@ -177,11 +177,11 @@ test("compareReports separates VRT-only from bundled-only", () => {
       },
     ],
   };
-  const c = compareReports(vrt, bundled);
+  const c = compareReports(of, bundled);
   assert.deepEqual(c.agreements.map((r) => r.step), ["s-pass"]);
   assert.deepEqual(c.bundledOnly.map((r) => r.step), ["s-fail"]);
   assert.deepEqual(c.bothFail.map((r) => r.step), ["s-bothfail"]);
-  assert.equal(c.vrtOnly.length, 0);
+  assert.equal(c.ofOnly.length, 0);
   const md = renderComparison(c);
   assert.match(md, /only bundled passes/);
   assert.match(md, /s-fail/);

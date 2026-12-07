@@ -32,9 +32,9 @@ import {
 
 const PG_PROVIDER_PREFIX = "/internal/bindings/v1/pg/";
 const OPEN_COMPUTE_PREFIX = "x-open-compute-";
-// Inbound `x-vrt-*` (provider-internal channel) is likewise forgery
+// Inbound `x-of-*` (provider-internal channel) is likewise forgery
 // here — the provider mints what it needs.
-const VRT_PREFIX = "x-vrt-";
+const OF_PREFIX = "x-of-";
 
 const MAX_BODY_BYTES = 256 * 1024;
 const MAX_SQL_CHARS = 64 * 1024;

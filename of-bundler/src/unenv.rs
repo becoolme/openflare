@@ -1,0 +1,441 @@
+//! Node.js compat polyfills, wrangler `nodejs_compat_v2` semantics.
+//!
+//! workerd implements Node built-ins progressively behind compat
+//! dates/flags (`node:fs` from 2025-09-15, `node:inspector` from
+//! 2026-01-29, ...). Wrangler bundles with `unenv` +
+//! `@cloudflare/unenv-preset`: built-ins workerd provides stay external,
+//! the rest are aliased to unenv polyfills, and a few globals
+//! (`process`, `console`, `performance`) are injected. This module is a
+//! port of that environment (unenv `defineEnv({ nodeCompat, npmShims,
+//! presets: [getCloudflarePreset(..), { alias: { debug: "debug" } }] })`)
+//! plus the vendored runtime it points at (`vendor/pkgs`, embedded by
+//! build.rs and written to a content-addressed cache dir on first use).
+//!
+//! Pinned to unenv 2.0.0-rc.24 / @cloudflare/unenv-preset 2.16.2 —
+//! bump the table below together with `vendor/update.sh`.
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+
+mod vendor {
+    include!(concat!(env!("OUT_DIR"), "/unenv_vendor.rs"));
+}
+
+/// Built-ins workerd implements natively for every nodejs_compat date.
+const DEFAULT_NATIVE: &[&str] = &[
+    "_stream_duplex",
+    "_stream_passthrough",
+    "_stream_readable",
+    "_stream_transform",
+    "_stream_writable",
+    "_tls_common",
+    "_tls_wrap",
+    "assert",
+    "assert/strict",
+    "async_hooks",
+    "buffer",
+    "constants",
+    "crypto",
+    "diagnostics_channel",
+    "dns",
+    "dns/promises",
+    "events",
+    "net",
+    "path",
+    "path/posix",
+    "path/win32",
+    "querystring",
+    "module",
+    "stream",
+    "stream/consumers",
+    "stream/promises",
+    "stream/web",
+    "string_decoder",
+    "sys",
+    "timers",
+    "timers/promises",
+    "tls",
+    "url",
+    "util",
+    "util/types",
+    "zlib",
+];
+
+/// `(modules, enable date, flag stem)`: native once
+/// `(enable_<stem> || date >= enable date) && !disable_<stem>`.
+/// `getCloudflarePreset` overrides, minus the special cases handled in
+/// [`cloudflare_env`] (http server, console, process, perf_hooks).
+const DATED_NATIVE: &[(&[&str], &str, &str)] = &[
+    (&["http2"], "2025-09-01", "nodejs_http2_module"),
+    (&["os"], "2025-09-15", "nodejs_os_module"),
+    (&["fs/promises", "fs"], "2025-09-15", "nodejs_fs_module"),
+    (&["punycode"], "2025-12-04", "nodejs_punycode_module"),
+    (&["cluster"], "2025-12-04", "nodejs_cluster_module"),
+    (&["trace_events"], "2025-12-04", "nodejs_trace_events_module"),
+    (&["domain"], "2025-12-04", "nodejs_domain_module"),
+    (&["wasi"], "2025-12-04", "nodejs_wasi_module"),
+    (&["vm"], "2025-10-01", "nodejs_vm_module"),
+    (&["inspector/promises", "inspector"], "2026-01-29", "nodejs_inspector_module"),
+    (&["sqlite"], "2026-01-29", "nodejs_sqlite_module"),
+    (&["dgram"], "2026-01-29", "nodejs_dgram_module"),
+    (&["_stream_wrap"], "2026-01-29", "nodejs_stream_wrap_module"),
+    (&["repl"], "2026-03-17", "nodejs_repl_module"),
+    (&["v8"], "2026-03-17", "nodejs_v8_module"),
+    (&["tty"], "2026-03-17", "nodejs_tty_module"),
+    (&["child_process"], "2026-03-17", "nodejs_child_process_module"),
+    (&["worker_threads"], "2026-03-17", "nodejs_worker_threads_module"),
+    (&["readline", "readline/promises"], "2026-03-17", "nodejs_readline_module"),
+];
+
+/// unenv base `nodeCompatAliases` (bare name → polyfill module); each
+/// also applies to its `node:` form.
+const BASE_ALIASES: &[(&str, &str)] = &[
+    ("_http_agent", "unenv/mock/proxy-cjs"),
+    ("_http_client", "unenv/mock/proxy-cjs"),
+    ("_http_common", "unenv/mock/proxy-cjs"),
+    ("_http_incoming", "unenv/mock/proxy-cjs"),
+    ("_http_outgoing", "unenv/mock/proxy-cjs"),
+    ("_http_server", "unenv/mock/proxy-cjs"),
+    ("_stream_duplex", "unenv/mock/proxy-cjs"),
+    ("_stream_passthrough", "unenv/mock/proxy-cjs"),
+    ("_stream_readable", "unenv/mock/proxy-cjs"),
+    ("_stream_transform", "unenv/mock/proxy-cjs"),
+    ("_stream_wrap", "unenv/mock/proxy-cjs"),
+    ("_stream_writable", "unenv/mock/proxy-cjs"),
+    ("_tls_common", "unenv/mock/proxy-cjs"),
+    ("_tls_wrap", "unenv/mock/proxy-cjs"),
+    ("assert", "unenv/node/assert"),
+    ("assert/strict", "unenv/node/assert/strict"),
+    ("async_hooks", "unenv/node/async_hooks"),
+    ("buffer", "unenv/node/buffer"),
+    ("child_process", "unenv/node/child_process"),
+    ("cluster", "unenv/node/cluster"),
+    ("console", "unenv/node/console"),
+    ("constants", "unenv/node/constants"),
+    ("crypto", "unenv/node/crypto"),
+    ("dgram", "unenv/node/dgram"),
+    ("diagnostics_channel", "unenv/node/diagnostics_channel"),
+    ("dns", "unenv/node/dns"),
+    ("dns/promises", "unenv/node/dns/promises"),
+    ("domain", "unenv/node/domain"),
+    ("events", "unenv/node/events"),
+    ("fs", "unenv/node/fs"),
+    ("fs/promises", "unenv/node/fs/promises"),
+    ("http", "unenv/node/http"),
+    ("http2", "unenv/node/http2"),
+    ("https", "unenv/node/https"),
+    ("inspector", "unenv/node/inspector"),
+    ("inspector/promises", "unenv/node/inspector/promises"),
+    ("module", "unenv/node/module"),
+    ("net", "unenv/node/net"),
+    ("os", "unenv/node/os"),
+    ("path", "unenv/node/path"),
+    ("path/posix", "unenv/node/path"),
+    ("path/win32", "unenv/node/path"),
+    ("perf_hooks", "unenv/node/perf_hooks"),
+    ("process", "unenv/node/process"),
+    ("punycode", "unenv/node/punycode"),
+    ("querystring", "unenv/node/querystring"),
+    ("readline", "unenv/node/readline"),
+    ("readline/promises", "unenv/node/readline/promises"),
+    ("repl", "unenv/node/repl"),
+    ("stream", "unenv/node/stream"),
+    ("stream/consumers", "unenv/node/stream/consumers"),
+    ("stream/promises", "unenv/node/stream/promises"),
+    ("stream/web", "unenv/node/stream/web"),
+    ("string_decoder", "unenv/node/string_decoder"),
+    ("sys", "unenv/node/util"),
+    ("timers", "unenv/node/timers"),
+    ("timers/promises", "unenv/node/timers/promises"),
+    ("tls", "unenv/node/tls"),
+    ("trace_events", "unenv/node/trace_events"),
+    ("tty", "unenv/node/tty"),
+    ("url", "unenv/node/url"),
+    ("util", "unenv/node/util"),
+    ("util/types", "unenv/node/util/types"),
+    ("v8", "unenv/node/v8"),
+    ("vm", "unenv/node/vm"),
+    ("wasi", "unenv/node/wasi"),
+    ("worker_threads", "unenv/node/worker_threads"),
+    ("zlib", "unenv/node/zlib"),
+];
+
+/// unenv `npmShims` (wrangler keeps `debug` as the real package).
+const NPM_SHIMS: &[(&str, &str)] = &[
+    ("cross-fetch", "unenv/npm/cross-fetch"),
+    ("fsevents", "unenv/npm/fsevents"),
+    ("inherits", "unenv/npm/inherits"),
+    ("node-fetch", "unenv/npm/node-fetch"),
+    ("node-fetch-native", "unenv/npm/node-fetch"),
+    ("whatwg-url", "unenv/npm/whatwg-url/index"),
+    ("whatwg-url/webidl2js-wrapper", "unenv/npm/whatwg-url/webidl2js-wrapper"),
+    ("cross-fetch/polyfill", "unenv/mock/empty"),
+    ("node-fetch-native/polyfill", "unenv/mock/empty"),
+    ("isomorphic-fetch", "unenv/mock/empty"),
+];
+
+/// Where a specifier goes under the merged environment.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Alias {
+    /// Implemented by workerd: stays an external import.
+    Native,
+    /// Polyfilled: bundle this vendored module (`unenv/node/fs`, ...).
+    Module(String),
+}
+
+/// `globalThis.<global> = (await import(<module>))[<export>]`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Inject {
+    pub global: String,
+    pub module: String,
+    /// `None` = default export.
+    pub export: Option<String>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct UnenvEnv {
+    pub alias: BTreeMap<String, Alias>,
+    pub inject: Vec<Inject>,
+    pub polyfill: Vec<String>,
+}
+
+impl UnenvEnv {
+    pub fn lookup(&self, spec: &str) -> Option<&Alias> {
+        self.alias.get(spec)
+    }
+}
+
+fn has(flags: &[String], f: &str) -> bool {
+    flags.iter().any(|x| x == f)
+}
+
+/// workerd/wrangler `nodejs_compat` resolution: `(enabled, v2)`.
+/// `nodejs_compat` is default-on from 2026-08-04; v2 (the unenv
+/// hybrid mode) from 2024-09-23.
+pub fn nodejs_compat(date: &str, flags: &[String]) -> (bool, bool) {
+    let default_on = !date.is_empty() && date >= "2026-08-04";
+    let enabled = has(flags, "nodejs_compat") || (default_on && !has(flags, "no_nodejs_compat"));
+    let v2 = has(flags, "nodejs_compat_v2")
+        || (!has(flags, "no_nodejs_compat_v2")
+            && (default_on || (enabled && date >= "2024-09-23")));
+    (enabled, v2)
+}
+
+fn enabled(date: &str, flags: &[String], on: &str, stem: &str) -> bool {
+    (has(flags, &format!("enable_{stem}")) || date >= on) && !has(flags, &format!("disable_{stem}"))
+}
+
+/// `@cloudflare/unenv-preset` `hasFetchIterableFixes` — gates the
+/// native `process` (v2) global.
+fn has_fetch_iterable_fixes(date: &str, flags: &[String]) -> bool {
+    let support = (date >= "2026-02-19" || has(flags, "fetch_iterable_type_support"))
+        && !has(flags, "no_fetch_iterable_type_support");
+    support
+        && (has(flags, "fetch_iterable_type_support_override_adjustment") || date >= "2026-01-15")
+        && !has(flags, "no_fetch_iterable_type_support_override_adjustment")
+}
+
+/// The merged wrangler environment for `date`/`flags`. Callers only
+/// use it in nodejs_compat v2 mode.
+pub fn cloudflare_env(date: &str, flags: &[String]) -> UnenvEnv {
+    let mut native: Vec<&str> = DEFAULT_NATIVE.to_vec();
+    let mut hybrid: Vec<&str> = Vec::new();
+    // Base unenv injects, then the preset's overrides (`false` drops).
+    let mut inject: BTreeMap<&str, (String, Option<String>)> = BTreeMap::new();
+    inject.insert("process", ("unenv/node/process".into(), None));
+    let mut polyfill = Vec::new();
+
+    if enabled(date, flags, "2025-08-15", "nodejs_http_modules") {
+        native.extend([
+            "_http_agent",
+            "_http_client",
+            "_http_common",
+            "_http_incoming",
+            "_http_outgoing",
+        ]);
+        if enabled(date, flags, "2025-09-01", "nodejs_http_server_modules") {
+            native.push("_http_server");
+        }
+        native.extend(["http", "https"]);
+    }
+    for (mods, on, stem) in DATED_NATIVE {
+        if enabled(date, flags, on, stem) {
+            native.extend(mods.iter().copied());
+        }
+    }
+    if enabled(date, flags, "2025-09-21", "nodejs_console_module") {
+        native.push("console");
+    } else {
+        hybrid.push("console");
+        inject.insert("console", ("@cloudflare/unenv-preset/node/console".into(), None));
+    }
+    let process_v2 = has_fetch_iterable_fixes(date, flags)
+        && (has(flags, "enable_nodejs_process_v2") || date >= "2025-09-15")
+        && !has(flags, "disable_nodejs_process_v2");
+    if process_v2 {
+        native.push("process");
+        inject.remove("process");
+    } else {
+        hybrid.push("process");
+        inject.insert("process", ("@cloudflare/unenv-preset/node/process".into(), None));
+    }
+    if enabled(date, flags, "2026-03-17", "nodejs_perf_hooks_module") {
+        native.push("perf_hooks");
+    } else {
+        polyfill.push("@cloudflare/unenv-preset/polyfill/performance".to_string());
+    }
+
+    let mut alias = BTreeMap::new();
+    for (from, to) in BASE_ALIASES {
+        alias.insert(from.to_string(), Alias::Module(to.to_string()));
+        alias.insert(format!("node:{from}"), Alias::Module(to.to_string()));
+    }
+    alias.insert("node:sqlite".into(), Alias::Module("unenv/node/sqlite".into()));
+    for (from, to) in NPM_SHIMS {
+        alias.insert(from.to_string(), Alias::Module(to.to_string()));
+    }
+    for m in &native {
+        alias.insert(m.to_string(), Alias::Native);
+        alias.insert(format!("node:{m}"), Alias::Native);
+    }
+    for m in &hybrid {
+        let to = format!("@cloudflare/unenv-preset/node/{m}");
+        alias.insert(m.to_string(), Alias::Module(to.clone()));
+        alias.insert(format!("node:{m}"), Alias::Module(to));
+    }
+
+    UnenvEnv {
+        alias,
+        inject: inject
+            .into_iter()
+            .map(|(global, (module, export))| Inject {
+                global: global.to_string(),
+                module,
+                export,
+            })
+            .collect(),
+        polyfill,
+    }
+}
+
+/// Absolute file a vendored module specifier resolves to, following
+/// the packages' `exports` maps (`./*` → `dist/runtime/*.mjs`).
+pub fn module_file(root: &Path, spec: &str) -> Option<PathBuf> {
+    let nm = root.join("node_modules");
+    if spec == "unenv/mock/proxy-cjs" || spec.starts_with("unenv/mock/proxy-cjs/") {
+        return Some(nm.join("unenv/lib/mock.cjs"));
+    }
+    let (pkg, sub) = if let Some(sub) = spec.strip_prefix("unenv/") {
+        ("unenv", sub)
+    } else if let Some(sub) = spec.strip_prefix("@cloudflare/unenv-preset/") {
+        ("@cloudflare/unenv-preset", sub)
+    } else {
+        return None;
+    };
+    let p = nm.join(pkg).join("dist/runtime").join(format!("{sub}.mjs"));
+    p.is_file().then_some(p)
+}
+
+/// Directory holding `node_modules/{unenv,@cloudflare/unenv-preset,pathe}`
+/// — the embedded runtime, written once per content hash (temp dir +
+/// rename, so concurrent helpers never see a partial tree).
+pub fn vendor_root() -> Result<PathBuf, String> {
+    let base = std::env::temp_dir().join("openflare");
+    let dir = base.join(format!("of-unenv-{}", vendor::HASH));
+    // Canonical, so it compares equal to the ids rolldown's resolver
+    // produces (macOS /var → /private/var).
+    let canon = |d: &Path| d.canonicalize().map_err(|e| format!("unenv cache: {e}"));
+    if dir.join(".complete").is_file() {
+        return canon(&dir);
+    }
+    std::fs::create_dir_all(&base).map_err(|e| format!("unenv cache: {e}"))?;
+    let tmp = base.join(format!(
+        ".of-unenv-{}-{}",
+        vendor::HASH,
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&tmp);
+    for (rel, bytes) in vendor::FILES {
+        let p = tmp.join("node_modules").join(rel);
+        if let Some(parent) = p.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| format!("unenv cache: {e}"))?;
+        }
+        std::fs::write(&p, bytes).map_err(|e| format!("unenv cache: {e}"))?;
+    }
+    std::fs::write(tmp.join(".complete"), b"").map_err(|e| format!("unenv cache: {e}"))?;
+    match std::fs::rename(&tmp, &dir) {
+        Ok(()) => {}
+        // Lost the race to another helper: theirs is identical.
+        Err(_) if dir.join(".complete").is_file() => {
+            let _ = std::fs::remove_dir_all(&tmp);
+        }
+        Err(e) => {
+            let _ = std::fs::remove_dir_all(&tmp);
+            return Err(format!("unenv cache: {e}"));
+        }
+    }
+    canon(&dir)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn flags(f: &[&str]) -> Vec<String> {
+        f.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn env_follows_compat_date() {
+        let old = cloudflare_env("2025-09-01", &flags(&["nodejs_compat"]));
+        assert_eq!(old.lookup("node:fs"), Some(&Alias::Module("unenv/node/fs".into())));
+        assert_eq!(old.lookup("fs/promises"), Some(&Alias::Module("unenv/node/fs/promises".into())));
+        assert_eq!(old.lookup("http"), Some(&Alias::Native));
+        assert_eq!(old.lookup("crypto"), Some(&Alias::Native));
+        assert_eq!(
+            old.lookup("node:process"),
+            Some(&Alias::Module("@cloudflare/unenv-preset/node/process".into()))
+        );
+        let globals: Vec<_> = old.inject.iter().map(|i| i.global.as_str()).collect();
+        assert_eq!(globals, ["console", "process"]);
+        assert_eq!(old.polyfill, ["@cloudflare/unenv-preset/polyfill/performance"]);
+
+        let new = cloudflare_env("2026-11-01", &flags(&["nodejs_compat"]));
+        for m in ["fs", "node:inspector", "process", "perf_hooks", "console"] {
+            assert_eq!(new.lookup(m), Some(&Alias::Native), "{m}");
+        }
+        assert!(new.inject.is_empty());
+        assert!(new.polyfill.is_empty());
+
+        let flagged = cloudflare_env("2025-09-01", &flags(&["enable_nodejs_fs_module"]));
+        assert_eq!(flagged.lookup("fs"), Some(&Alias::Native));
+        let disabled = cloudflare_env("2026-11-01", &flags(&["disable_nodejs_fs_module"]));
+        assert_eq!(disabled.lookup("fs"), Some(&Alias::Module("unenv/node/fs".into())));
+    }
+
+    #[test]
+    fn nodejs_compat_modes() {
+        assert_eq!(nodejs_compat("2025-09-01", &flags(&["nodejs_compat"])), (true, true));
+        assert_eq!(nodejs_compat("2024-09-01", &flags(&["nodejs_compat"])), (true, false));
+        assert_eq!(nodejs_compat("2025-09-01", &[]), (false, false));
+        assert_eq!(nodejs_compat("2026-09-01", &[]), (true, true));
+        assert_eq!(nodejs_compat("", &flags(&["nodejs_compat"])), (true, false));
+    }
+
+    #[test]
+    fn every_alias_target_is_vendored() {
+        let root = vendor_root().unwrap();
+        let env = cloudflare_env("2000-01-01", &flags(&["nodejs_compat"]));
+        for (from, a) in &env.alias {
+            if let Alias::Module(m) = a {
+                assert!(module_file(&root, m).is_some(), "{from} -> {m}");
+            }
+        }
+        for i in &env.inject {
+            assert!(module_file(&root, &i.module).is_some(), "{}", i.module);
+        }
+        for p in &env.polyfill {
+            assert!(module_file(&root, p).is_some(), "{p}");
+        }
+    }
+}

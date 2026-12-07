@@ -1,8 +1,8 @@
 # Platform log codes
 
-When the ingress (`vrt-host`) fails a request on behalf of a worker it emits a
+When the ingress (`of-host`) fails a request on behalf of a worker it emits a
 `level = "platform"` log record with a stable `code`. Codes are append-only;
-`vrt-host` has a unit test that checks every code in `PlatformCode::ALL` is
+`of-host` has a unit test that checks every code in `PlatformCode::ALL` is
 listed here.
 
 | code | status | meaning |

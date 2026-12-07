@@ -2,9 +2,9 @@
 
 How `of` reads a Cloudflare wrangler file and what it does with every
 key. The parser is `normalize_wrangler_config` in
-[`vrt-local/src/project_cfg.rs`](../vrt-local/src/project_cfg.rs); every
-rejection is a typed `ProjectConfigError` — `VRT_CONFIG_UNSUPPORTED_FIELD`
-for a key the runtime does not implement, `VRT_CONFIG_INVALID` for a
+[`of-local/src/project_cfg.rs`](../of-local/src/project_cfg.rs); every
+rejection is a typed `ProjectConfigError` — `OF_CONFIG_UNSUPPORTED_FIELD`
+for a key the runtime does not implement, `OF_CONFIG_INVALID` for a
 supported key with a bad value. Secret-looking values are redacted from
 error messages.
 
@@ -17,7 +17,7 @@ error messages.
 2. `wrangler.jsonc`
 3. `wrangler.toml`
 
-A `vrt.toml` in the project root takes precedence — it is treated as
+A `of.toml` in the project root takes precedence — it is treated as
 native standalone configuration and the wrangler file is not read. After
 that, Cloudflare's programmatic `cloudflare.config.ts` / `.js` wins over
 the wrangler family (see the next section). `wrangler.config.ts` / `.js`
@@ -32,7 +32,7 @@ at top level (`TOP_LEVEL_ONLY_ENV_KEYS`, `project_cfg.rs:82`).
 Select a named environment with `--env` when deploying or running locally:
 
 ```sh
-of deploy --root .vrt --env staging ./worker
+of deploy --root .of --env staging ./worker
 of dev --env staging ./worker
 of doctor --env staging
 ```
@@ -40,7 +40,7 @@ of doctor --env staging
 The same option applies to remote `of deploy --url` and `of deploy --dry-run`.
 If named environments exist and `--env` is omitted, the command fails with
 the available environment names instead of using the base config. `--env`
-with a higher-precedence `vrt.toml` is rejected because that format has no
+with a higher-precedence `of.toml` is rejected because that format has no
 environment blocks.
 
 ## Programmatic `cloudflare.config.ts` / `.js`
@@ -57,7 +57,7 @@ own loader instead of shipping an evaluator:
    `wrangler.toml` takes. There is no second mapping table: every key,
    bound and error code below applies unchanged.
 
-Selection order is `vrt.toml` > `cloudflare.config.ts` >
+Selection order is `of.toml` > `cloudflare.config.ts` >
 `cloudflare.config.js` > `wrangler.json` > `wrangler.jsonc` >
 `wrangler.toml`. A `wrangler.config.*` file next to them still fails
 closed with the "programmatic config file" message.
@@ -65,15 +65,15 @@ closed with the "programmatic config file" message.
 ### Requirements
 
 - **Node.js must be installed** and on `PATH` (override with
-  `VRT_NODE_BIN`). The helper needs `module.registerHooks`
+  `OF_NODE_BIN`). The helper needs `module.registerHooks`
   (Node >= 22.15) and, for a `.ts` config, Node's built-in TypeScript
   type stripping (Node >= 22.18; this repo pins Node 24).
 - **`@cloudflare/config` must be resolvable from the config file**, i.e.
   installed in the project, exactly like the `cf` CLI expects. The repo
   root carries it as a devDependency for tests and local use; standalone
   installs must ship `node_modules` next to the project or the loader
-  fails with `VRT_CONFIG_LOADER_FAILED`.
-- The helper script itself is resolved from `VRT_CF_CONFIG_LOADER`, then
+  fails with `OF_CONFIG_LOADER_FAILED`.
+- The helper script itself is resolved from `OF_CF_CONFIG_LOADER`, then
   a `scripts/load-cloudflare-config.mjs` found by walking up from the
   `of` executable (repo `target/<profile>/of` → repo root).
 
@@ -104,7 +104,7 @@ The flag is derived from the deploy **mode**, never from a caller
 override, so a production deploy can only ever evaluate the production
 branch. The branch is baked into the stored version at pack time:
 `promote` later serves exactly what the preview stored, and a preview
-can never write the active pointer. `vrt.toml` and the wrangler family
+can never write the active pointer. `of.toml` and the wrangler family
 have no preview branch, so they ignore the flag.
 
 The helper maps `--preview` onto Cloudflare's own
@@ -119,7 +119,7 @@ A `cf-worker` import attribute gives `convertToWranglerConfig` an absolute
 `main` path; `of` rebases it onto the worker directory and refuses an
 entrypoint that resolves outside it (including through a symlink). The
 referenced module is never loaded or executed by the loader — the test
-fixture at [`vrt-local/tests/fixtures/cf-config`](../vrt-local/tests/fixtures/cf-config)
+fixture at [`of-local/tests/fixtures/cf-config`](../of-local/tests/fixtures/cf-config)
 throws at its top level on purpose.
 
 Only the helper's final JSON object line on stdout is read, so a config
@@ -139,9 +139,9 @@ with:
 - a fixed working directory (the worker project) and no shell involved;
 - a **cleared environment**: only a small allowlist is forwarded
   (`PATH`, `HOME`, `TMPDIR`, `LANG`, `TZ`, ...), so `NODE_OPTIONS`,
-  `NODE_PATH`, `NODE_EXTRA_CA_CERTS`, cloud credentials and `VRT_*`
+  `NODE_PATH`, `NODE_EXTRA_CA_CERTS`, cloud credentials and `OF_*`
   never reach the config;
-- a wall-clock deadline of 60 s (`VRT_CF_CONFIG_LOADER_TIMEOUT_MS`,
+- a wall-clock deadline of 60 s (`OF_CF_CONFIG_LOADER_TIMEOUT_MS`,
   bounded to 100..600000 ms); on timeout the child's whole process group
   is killed, so a config that spawned helpers does not leave them behind;
 - bounded stdout (4 MiB) and stderr (64 KiB) — an oversized helper is
@@ -162,18 +162,18 @@ validation/`convertToWranglerConfig` stay on the trusted side. The
 resulting `RawConfig` and the wrangler normalization below are identical.
 
 ```sh
-VRT_WORKERD_BIN=/path/to/workerd \
-  of deploy --root .vrt --config-sandbox=worker ./worker
+OF_WORKERD_BIN=/path/to/workerd \
+  of deploy --root .of --config-sandbox=worker ./worker
 of check --config-sandbox=worker ./worker
 ```
 
 `node` stays the default. The sandbox needs a workerd binary
-(`VRT_WORKERD_BIN`, then `OF_WORKERD_BIN`) and fails closed without one.
+(`OF_WORKERD_BIN`) and fails closed without one.
 One evaluation has a 5 s wall-clock deadline
-(`VRT_CF_CONFIG_SANDBOX_TIMEOUT_MS`, 100..30000 ms); on timeout the whole
+(`OF_CF_CONFIG_SANDBOX_TIMEOUT_MS`, 100..30000 ms); on timeout the whole
 workerd process group is killed and the command exits with
-`VRT_CONFIG_LOADER_TIMEOUT`. The outer helper deadline
-(`VRT_CF_CONFIG_LOADER_TIMEOUT_MS`, 60 s default) still bounds bundling +
+`OF_CONFIG_LOADER_TIMEOUT`. The outer helper deadline
+(`OF_CF_CONFIG_LOADER_TIMEOUT_MS`, 60 s default) still bounds bundling +
 startup. Full design, isolation results, semantic differences and the
 test matrix: [config-sandbox-spike.md](config-sandbox-spike.md).
 
@@ -181,14 +181,14 @@ test matrix: [config-sandbox-spike.md](config-sandbox-spike.md).
 
 | Failure | Error |
 | --- | --- |
-| zod parse of the config (helper exit 2) | `VRT_CONFIG_INVALID`, message carries the first `path: message` |
-| thrown import / missing `@cloudflare/config` / unsupported Node (exit 3) | `VRT_CONFIG_LOADER_FAILED` |
-| helper exceeded the deadline | `VRT_CONFIG_LOADER_TIMEOUT` |
-| helper printed invalid JSON or no `raw` object | `VRT_CONFIG_LOADER_FAILED` |
-| helper script or `VRT_CF_CONFIG_LOADER` target missing | `VRT_CONFIG_LOADER_FAILED` |
-| sandbox bundle/startup/evaluation/payload failure | `VRT_CONFIG_LOADER_FAILED` (message carries the phase) |
-| sandbox evaluation exceeded `VRT_CF_CONFIG_SANDBOX_TIMEOUT_MS` | `VRT_CONFIG_LOADER_TIMEOUT` |
-| sandbox missing workerd (`--config-sandbox=worker`) | `VRT_CONFIG_LOADER_FAILED` (install workerd or use `node`) |
+| zod parse of the config (helper exit 2) | `OF_CONFIG_INVALID`, message carries the first `path: message` |
+| thrown import / missing `@cloudflare/config` / unsupported Node (exit 3) | `OF_CONFIG_LOADER_FAILED` |
+| helper exceeded the deadline | `OF_CONFIG_LOADER_TIMEOUT` |
+| helper printed invalid JSON or no `raw` object | `OF_CONFIG_LOADER_FAILED` |
+| helper script or `OF_CF_CONFIG_LOADER` target missing | `OF_CONFIG_LOADER_FAILED` |
+| sandbox bundle/startup/evaluation/payload failure | `OF_CONFIG_LOADER_FAILED` (message carries the phase) |
+| sandbox evaluation exceeded `OF_CF_CONFIG_SANDBOX_TIMEOUT_MS` | `OF_CONFIG_LOADER_TIMEOUT` |
+| sandbox missing workerd (`--config-sandbox=worker`) | `OF_CONFIG_LOADER_FAILED` (install workerd or use `node`) |
 
 Nothing is silently ignored: a broken programmatic config fails the
 command. Zod issues are projected to `code`/`path`/`message` (capped at 20)
@@ -200,8 +200,8 @@ before they reach stderr, so config values are not echoed back.
 - **accepted and ignored** — parsed (type-checked where noted) then
   dropped; mirrors wrangler's own `IGNORED_TOP_LEVEL`
   (`project_cfg.rs:31`).
-- **rejected** — `VRT_CONFIG_UNSUPPORTED_FIELD` (or
-  `VRT_CONFIG_INVALID` where marked); the deploy fails.
+- **rejected** — `OF_CONFIG_UNSUPPORTED_FIELD` (or
+  `OF_CONFIG_INVALID` where marked); the deploy fails.
 
 ## Top-level keys
 
@@ -220,21 +220,22 @@ before they reach stderr, so config values are not echoed back.
 | `services` | supported — see [Service bindings](bindings/service-bindings.md); `binding`, `service`, `entrypoint` (named entrypoint), `props` (JSON object for `ctx.props`, max 8 KiB); validated at pack | `project_cfg.rs:788` |
 | `worker_loaders` | supported — see [Worker loaders](bindings/worker-loaders.md); per-entry key `binding` only | `project_cfg.rs:820` |
 | `analytics_engine_datasets` | supported — see [Analytics Engine](bindings/analytics-engine.md); per-entry keys `binding`, `dataset`, `remote` | `project_cfg.rs:821` |
-| `pg` | supported — vrt-native Postgres binding (`binding`, `id`, `endpoint`, `tenant_slug`, `read_only`); credentials never in toml. Control-plane deploy resolves `id` as a plane PG tenant resource name/id; the provider credential payload remains authoritative for endpoint/slug/readOnly. See [PG](bindings/pg.md) | `project_cfg.rs:846` |
+| `pg` | supported — of-native Postgres binding (`binding`, `id`, `endpoint`, `tenant_slug`, `read_only`); credentials never in toml. Control-plane deploy resolves `id` as a plane PG tenant resource name/id; the provider credential payload remains authoritative for endpoint/slug/readOnly. See [PG](bindings/pg.md) | `project_cfg.rs:846` |
 | `queues` | supported — see [Queues](bindings/queues.md); `producers` (`binding`, `queue`, `delivery_delay`) and `consumers` (`queue`, `max_batch_size`, `max_batch_timeout`, `max_retries`, `dead_letter_queue`, `retry_delay`, `max_concurrency`) | `project_cfg.rs:875` |
 | `unsafe` | partial — `[[unsafe.bindings]]` with `type = "unsafe_eval"` only: `env.<name>` is workerd's `UnsafeEval` object (`.eval`, `.newFunction`, `.newAsyncFunction`, `.newWasmModule`); global `eval`/`new Function` stay blocked in request handlers. Other `type` values fail closed (every other binding kind has a first-class key or no runtime support); other `[unsafe]` keys (`capnp`, `metadata`, …) inject raw workerd/upload structures and are refused | `project_cfg.rs:972` |
-| `observability` | partial — Worker Logs gates + head sampling applied by the platform `vrt-tail` collector: `enabled`/`logs.enabled` `false` renders NO collector (nothing collected); `logs.head_sampling_rate` (or the deprecated top-level `head_sampling_rate` alias; when both are present `logs.*` wins, matching CF's authoritative slot) keeps that fraction of INVOCATIONS whole, decided per invocation (a dropped invocation keeps none of its records; deterministic FNV-1a over `scriptName`+`eventTimestamp`+`durableObjectId`); the rate crosses the signed wire as integer ppm `headSamplingRatePpm` (0..1_000_000 — canonical JSON is safe-integer-only), so effective granularity is 1e-6; `logs.invocation_logs` `false` drops only the outcome record. The table inherits into `[env.*]` like upstream wrangler (it is NOT in `NON_INHERITABLE_ENV_KEYS`) and an env block deep-merges onto the inherited table, so a top-level `enabled = false` or `logs.invocation_logs = false` stays in force in every named environment unless that environment overrides the exact key. `traces`, `persist`, `destinations` and other keys fail closed | `project_cfg.rs:991` |
+| `observability` | partial — Worker Logs gates + head sampling applied by the platform `of-tail` collector: `enabled`/`logs.enabled` `false` renders NO collector (nothing collected); `logs.head_sampling_rate` (or the deprecated top-level `head_sampling_rate` alias; when both are present `logs.*` wins, matching CF's authoritative slot) keeps that fraction of INVOCATIONS whole, decided per invocation (a dropped invocation keeps none of its records; deterministic FNV-1a over `scriptName`+`eventTimestamp`+`durableObjectId`); the rate crosses the signed wire as integer ppm `headSamplingRatePpm` (0..1_000_000 — canonical JSON is safe-integer-only), so effective granularity is 1e-6; `logs.invocation_logs` `false` drops only the outcome record. The table inherits into `[env.*]` like upstream wrangler (it is NOT in `NON_INHERITABLE_ENV_KEYS`) and an env block deep-merges onto the inherited table, so a top-level `enabled = false` or `logs.invocation_logs = false` stays in force in every named environment unless that environment overrides the exact key. `traces`, `persist`, `destinations` and other keys fail closed | `project_cfg.rs:991` |
 | `flagship` | partial — Flagship feature flags; per-entry keys `binding`, `app_id`, `remote` (`remote` accepted and ignored — no remote/local split; evaluation always uses the propagated app config). App definitions are tenant-level `flagshipApps` on the signed snapshot — standalone supplies them via `flagship.json` (bound-but-undeclared apps get an empty store); see [Flagship](bindings/flagship.md) | `project_cfg.rs:923` |
 | `images` | partial — CF Images binding (`env.<binding>`); table keys `binding` and `remote` (`remote` accepted and ignored — no remote/local split; see [Images](bindings/images.md)). `info()` works via in-facade header sniffing; `transform()` runs the vendored jSquash WASM engine (PNG/JPEG/WebP/AVIF/GIF-first-frame/BMP decode, JPEG/PNG/WebP/AVIF encode — coverage details in the binding doc). Renders `wrapped` → `cloudflare-internal:images-api` → the `facade-images` system worker | `project_cfg.rs` `images` arm |
-| `k2` | partial — K2 durable event log produce binding; per-entry keys `binding`, `stream`, `remote` (`remote` accepted and ignored). `stream` is the user-side stream name (`[A-Za-z0-9_-]{1,256}`); the 32-hex `streamId` is derived server-side (`vrt-k2:{tenant}:{name}` standalone; server-minted row platform-side) — routing always uses the signed id. `env.<binding>.send(records)` resolves `{success:true}` or `{success:false,error:{code,retryable}}` and never throws (CF produce contract). Consumption is not a binding — it rides the platform subscription surface | `project_cfg.rs:1095` |
-| `send_email` | supported — Email Sending binding; per-entry keys `name` (required), `destination_address`, `allowed_destination_addresses`, `allowed_sender_addresses` (`destination_address` and `allowed_destination_addresses` are mutually exclusive — both set fails closed; every address format-validated; unknown keys `VRT_CONFIG_UNSUPPORTED_FIELD`). `env.<name>.send(message)` validates the CF Workers Email Sending contract provider-side (from required, ≥1 of to/cc/bcc, subject required, ≤50 recipients, ≤32 attachments, ≤25MiB total) and resolves `{messageId}` on success or throws an `Error` carrying the CF `E_*` code in `.code`. Restrictions are signed into desired state and enforced on every send. Delivery is NOT self-hosted — the provider `[email]` config selects an adapter: `cf`, `resend`, `smtp`, or `log` | `project_cfg.rs:1179` |
+| `k2` | partial — K2 durable event log produce binding; per-entry keys `binding`, `stream`, `remote` (`remote` accepted and ignored). `stream` is the user-side stream name (`[A-Za-z0-9_-]{1,256}`); the 32-hex `streamId` is derived server-side (`of-k2:{tenant}:{name}` standalone; server-minted row platform-side) — routing always uses the signed id. `env.<binding>.send(records)` resolves `{success:true}` or `{success:false,error:{code,retryable}}` and never throws (CF produce contract). Consumption is not a binding — it rides the platform subscription surface | `project_cfg.rs:1095` |
+| `send_email` | supported — Email Sending binding; per-entry keys `name` (required), `destination_address`, `allowed_destination_addresses`, `allowed_sender_addresses` (`destination_address` and `allowed_destination_addresses` are mutually exclusive — both set fails closed; every address format-validated; unknown keys `OF_CONFIG_UNSUPPORTED_FIELD`). `env.<name>.send(message)` validates the CF Workers Email Sending contract provider-side (from required, ≥1 of to/cc/bcc, subject required, ≤50 recipients, ≤32 attachments, ≤25MiB total) and resolves `{messageId}` on success or throws an `Error` carrying the CF `E_*` code in `.code`. Restrictions are signed into desired state and enforced on every send. Delivery is NOT self-hosted — the provider `[email]` config selects an adapter: `cf`, `resend`, `smtp`, or `log` | `project_cfg.rs:1179` |
 | `secrets_store_secrets` | supported — Secrets Store binding; per-entry keys `binding` (required), `store_id` (optional, CF default `"default"`), `secret_name` (required); unknown keys fail closed. `env.<binding>` is a read-only `SecretsStoreSecret` stub — `get()` resolves to the value served by the bundled `/workerd/secrets-store.js` worker via an `env:<secret_name>` `fromEnvironment` binding. The value resolves from the tenant secret map under the derived `secrets-store:{store_id}:{secret_name}` ref and never enters config text or digest. See [Secrets Store](bindings/secrets-store.md) | `project_cfg.rs:1279` |
 | `version_metadata` | supported — Version Metadata binding; table key `binding` (required) only — `id`/`tag`/`timestamp` are version facts, not config. `env.<binding>` is `{id, tag, timestamp}` (`WorkerVersionMetadata`) for the worker's active version: `id` = the content-addressed `versionId`, `tag` = the deploy's `--tag` (`""` untagged), `timestamp` = ISO 8601 record creation (deduped re-deploys keep the first upload's). Rendered as a `json` binding — no shim, no adapter. See [Version metadata](bindings/version-metadata.md) | `project_cfg.rs` `version_metadata` |
 | `browser` | partial — Browser Rendering binding; table keys `binding` (required) and `remote` (accepted and ignored — the engine always runs local). `env.<binding>` is the `Fetcher` `@cloudflare/puppeteer` drives (CF `/v1/*` protocol: `launch`/`connect`, `/v1/sessions`, `/v1/history`, `/v1/limits`). Renders a plain service binding → `facade-browser` (`BrowserBinding` entrypoint) → the vendored kitesurf engine worker; `?browser=kitesurf` is the only engine, others fail closed. Not Chromium — see [Browser](bindings/browser.md) | `project_cfg.rs` `browser` arm |
+| `ai` | partial — Workers AI binding; table keys `binding` (required) and `remote` (accepted and ignored — inference always relays to the cell's configured upstream). `env.<binding>` is the `Ai` class (`.run(model, inputs)`): chat + embeddings relay to the operator-configured OpenAI-compatible upstream with true SSE streaming. Renders `wrapped` → `cloudflare-internal:ai-api` → `facade-ai` → provider. See [Workers AI](bindings/ai.md) | `project_cfg.rs` `ai` arm |
 | `durable_objects` | supported — see [Durable Objects](bindings/durable-objects.md); `bindings[]` with `name`, `class_name`, `script_name` | `project_cfg.rs:1003` |
 | `migrations` | supported — `tag`, `new_classes`, `new_sqlite_classes`, `renamed_classes` (`{from,to}`), `deleted_classes`; **`transferred_classes` rejected** | `project_cfg.rs:1062` |
 | `triggers` | supported — `crons` only; see [Cron Triggers](bindings/cron-triggers.md) | `project_cfg.rs:1179` |
-| `route` / `routes` | supported — pattern strings or `{ pattern }` → `routeHostnames`; `{ pattern, custom_domain = true }` → `customDomains` (bare FQDN claim, `enabled = false` drops it); `zone_name`/`zone_id`/`previews_enabled` accepted and ignored; `route` and `routes` are mutually exclusive (`VRT_CONFIG_INVALID`) | `project_cfg.rs:1591`, `route_to_hostname` `:555` |
+| `route` / `routes` | supported — pattern strings or `{ pattern }` → `routeHostnames`; `{ pattern, custom_domain = true }` → `customDomains` (bare FQDN claim, `enabled = false` drops it); `zone_name`/`zone_id`/`previews_enabled` accepted and ignored; `route` and `routes` are mutually exclusive (`OF_CONFIG_INVALID`) | `project_cfg.rs:1591`, `route_to_hostname` `:555` |
 | `assets` | supported — see [Static assets](bindings/static-assets.md); `directory`, `binding`, `html_handling`, `not_found_handling`, `run_worker_first`, `base_path` | `project_cfg.rs:1235` |
 | `workflows` | supported — see [Workflows](bindings/workflows.md); `name`, `binding`, `class_name`, `script_name`, `limits.steps` | `project_cfg.rs:1269` |
 | `tail_consumers` | supported — see [Tail Workers](bindings/tail-workers.md); `service` table or legacy string entries; distinct same-tenant already-deployed consumers, deduped, max 16; empty list valid | `project_cfg.rs:1352` |
@@ -284,7 +285,7 @@ Also type-checked then dropped inside supported blocks:
   rendered into the signed workerd service designator as `ctx.props`.
 - `routes[].custom_domain` — merges into the worker's wire `hostnames`
   (standalone: same as `of hostnames add`). Standalone has no DNS/TLS
-  pipeline: the operator must point the domain at the vrt-host listener
+  pipeline: the operator must point the domain at the of-host listener
   and terminate TLS in front (Caddy/nginx) or serve plain HTTP — same
   responsibility CF assigns to a zone it does not manage. Control-plane
   deploy additionally preserves the route provenance in process: custom
@@ -295,14 +296,14 @@ Also type-checked then dropped inside supported blocks:
 
 ## Rejected
 
-Any other top-level key → `VRT_CONFIG_UNSUPPORTED_FIELD`
+Any other top-level key → `OF_CONFIG_UNSUPPORTED_FIELD`
 (`project_cfg.rs:1355`):
 
 ```
-[VRT_CONFIG_UNSUPPORTED_FIELD] <key> is not supported by the VRT runtime
+[OF_CONFIG_UNSUPPORTED_FIELD] <key> is not supported by the OF runtime
 ```
 
-That includes, non-exhaustively: `ai`, `ai_search`,
+That includes, non-exhaustively: `ai_search`,
 `ai_search_namespaces`,
 `mtls_certificates`, `pipelines`, `dispatch_namespaces`,
 `containers` (internal typed render support exists, but user-facing wrangler deploys remain closed until agent lifecycle, signed identity, and image pinning are wired), `wasm_modules`, `text_blobs`, `data_blobs`,
@@ -311,13 +312,13 @@ That includes, non-exhaustively: `ai`, `ai_search`,
 `node_compat`. Inside `routes[]` objects, CF carries `custom_domain`,
 `enabled`, `previews_enabled` and zone refs — all handled above;
 wildcard `custom_domain` patterns (`*.example.com`) are rejected
-(`VRT_CONFIG_UNSUPPORTED_FIELD`).
+(`OF_CONFIG_UNSUPPORTED_FIELD`).
 
 Inside supported blocks the rule is the same — an unrecognized nested
 key names the path, e.g. `queues.consumers[0].max_ack`,
 `ratelimits[0].simple.burst`, `migrations[0].transferred_classes`.
 
-Normalized keys with no projection into the `vrt.toml` wire document
+Normalized keys with no projection into the `of.toml` wire document
 are also rejected rather than silently dropped — the projection
 whitelist is `CARRIED` in `wrangler_config_to_worker_toml`
 (`project_cfg.rs:1585`), the fail-closed check that produced the
@@ -342,8 +343,8 @@ whitelist is `CARRIED` in `wrangler_config_to_worker_toml`
   normalized by the existing wrangler path (one mapping table, not two).
   `--env` doubles as the loader `mode`; `cf-worker` entrypoints are
   rebased onto the worker directory; loader failures map to
-  `VRT_CONFIG_INVALID` / `VRT_CONFIG_LOADER_FAILED` /
-  `VRT_CONFIG_LOADER_TIMEOUT`. `wrangler.config.*` still fails closed.
+  `OF_CONFIG_INVALID` / `OF_CONFIG_LOADER_FAILED` /
+  `OF_CONFIG_LOADER_TIMEOUT`. `wrangler.config.*` still fails closed.
   The child process is restricted (fixed cwd, cleared env allowlist,
   timeout, output caps) but **not** sandboxed — see the section above.
 - 2026-11-21: `tail_consumers` is accepted (table or legacy string
@@ -385,11 +386,11 @@ whitelist is `CARRIED` in `wrangler_config_to_worker_toml`
   forwarded-`Host` hostname for the session. On the `of dev` entry
   `dev.ip` must be loopback: wrangler permits `0.0.0.0` to share a
   session on the LAN, but `of dev` never binds publicly, so a
-  non-loopback value is `VRT_CONFIG_INVALID` there (same gate as
+  non-loopback value is `OF_CONFIG_INVALID` there (same gate as
   `--listen`). Keys naming dev machinery `of` does not implement
   (`inspector_*`, `upstream_protocol`, `remote`, `experimental_remote`,
   `enable_containers`, `container_engine`, `generate_types`) fail closed
-  as `VRT_CONFIG_UNSUPPORTED_FIELD` on that entry; `local_protocol` is
+  as `OF_CONFIG_UNSUPPORTED_FIELD` on that entry; `local_protocol` is
   accepted only as `"http"`, the sole mode served. `of deploy` accepts
   and drops the table (see the r2 entry above), matching wrangler where
   `[dev]` configures only `wrangler dev`.
@@ -407,7 +408,7 @@ whitelist is `CARRIED` in `wrangler_config_to_worker_toml`
   retryable}}` envelope. The stream name validates
   `[A-Za-z0-9_-]{1,256}`; the wire `streamId` (`^[0-9a-f]{32}$`) is
   derived/minted server-side — a client can never supply it. Storage
-  is the vrt-sql K2 append log (per-stream namespace, ≤30-day TTL,
+  is the of-sql K2 append log (per-stream namespace, ≤30-day TTL,
   subscription+lease consume surface on the provider side). Admission
   requires the `k2` cell capability.
 - 2026-11-21: `send_email` is supported — `[[send_email]] {name,

@@ -1,0 +1,930 @@
+//! Docker container-create policy enforcement.
+//!
+//! The policy operates on Docker's JSON object semantics rather than Rust
+//! structs because Docker's Go JSON decoder accepts case-insensitive field
+//! names and unknown fields. Unknown fields are preserved; known dangerous
+//! fields are rejected or rewritten below.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use serde_json::{Map, Value};
+
+mod standalone;
+pub(crate) use standalone::{
+    assert_standalone_create, StandaloneCreateExpectation, STANDALONE_CAP_ADD,
+};
+
+/// The current platform egress interceptor manipulates rtnetlink/netfilter in
+/// its network namespace. gVisor does not implement those host-netlink
+/// operations, so the trusted sidecar must stay on the host runtime. Tenant
+/// application containers still use `PolicyConfig::runtime` (normally runsc);
+/// this exception applies only to an exact platform image digest in the exact
+/// workerd sidecar shape below.
+const PLATFORM_SIDECAR_RUNTIME: &str = "runc";
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ImageResourceCeiling {
+    pub nano_cpus: u64,
+    pub memory_bytes: u64,
+}
+
+/// Signed per-application concurrency quota. `unique_key` is implicit in the
+/// enclosing map key; the image digest links the quota to the default-policy
+/// image so malformed Docker names cannot bypass admission for a governed image.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ContainerInstanceQuota {
+    pub max_instances: u32,
+    pub image_digest: String,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct ContainerQuotaLocks {
+    locks: std::sync::Arc<
+        std::sync::Mutex<std::collections::HashMap<String, std::sync::Arc<tokio::sync::Mutex<()>>>>,
+    >,
+}
+
+impl ContainerQuotaLocks {
+    pub fn lock_for(&self, key: &str) -> std::sync::Arc<tokio::sync::Mutex<()>> {
+        let mut locks = self.locks.lock().unwrap_or_else(|error| error.into_inner());
+        locks
+            .entry(key.to_string())
+            .or_insert_with(|| std::sync::Arc::new(tokio::sync::Mutex::new(())))
+            .clone()
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct PolicyConfig {
+    /// Runtime forced into tenant application containers, normally `runsc`.
+    /// The trusted platform interceptor sidecar is the sole narrow exception.
+    pub runtime: String,
+    /// Exact allowed `sha256:<64 lowercase hex>` image digests.
+    pub allowed_image_digests: BTreeSet<String>,
+    /// CPU limit in Docker NanoCpus units (1 CPU = 1_000_000_000).
+    pub nano_cpus: u64,
+    /// Memory limit in bytes.
+    pub memory_bytes: u64,
+    /// Per-image ceilings derived from signed worker declarations. Missing
+    /// entries (notably the platform sidecar) use the supervisor-wide clamp.
+    pub image_resource_ceilings: BTreeMap<String, ImageResourceCeiling>,
+    /// Maximum create JSON body accepted for inspection.
+    pub max_create_body_bytes: usize,
+    /// Exact digests of platform-owned egress-interceptor images. NET_ADMIN is
+    /// never authorized by request shape alone: the create must also use one of
+    /// these digests. Tenant image authority and platform sidecar authority
+    /// therefore remain distinct even though both are admitted at the Docker
+    /// create boundary.
+    pub platform_sidecar_image_digests: BTreeSet<String>,
+    /// Default-policy application concurrency quotas keyed by server-minted
+    /// DO uniqueKey. Empty means no signed quota enforcement is provisioned.
+    pub container_instance_quotas: BTreeMap<String, ContainerInstanceQuota>,
+    /// Process-local admission serializers for `container_instance_quotas`.
+    pub container_quota_locks: ContainerQuotaLocks,
+    /// Workerd session used to recognize `workerd-<session>-<uniqueKey>-<actorId>`.
+    pub container_quota_session_id: Option<String>,
+    /// Agent-owned bridge network into which the platform sidecar is rewritten.
+    /// workerd still asks for the default bridge; this value must be derived
+    /// from the workerd session by the supervisor and is never tenant input.
+    pub tenant_network: Option<String>,
+}
+
+impl PolicyConfig {
+    pub fn new(
+        runtime: String,
+        allowed_image_digests: BTreeSet<String>,
+        nano_cpus: u64,
+        memory_bytes: u64,
+    ) -> Self {
+        Self {
+            runtime,
+            allowed_image_digests,
+            nano_cpus,
+            memory_bytes,
+            max_create_body_bytes: 1024 * 1024,
+            image_resource_ceilings: BTreeMap::new(),
+            container_instance_quotas: BTreeMap::new(),
+            container_quota_locks: ContainerQuotaLocks::default(),
+            container_quota_session_id: None,
+            platform_sidecar_image_digests: BTreeSet::new(),
+            tenant_network: None,
+        }
+    }
+
+    /// Bind the sidecar network rewrite to a supervisor-derived network name.
+    pub fn with_tenant_network(mut self, network: String) -> Self {
+        self.tenant_network = Some(network);
+        self
+    }
+
+    /// Bind NET_ADMIN authorization to the platform-owned sidecar image set.
+    /// The digests must also be present in the create allowlist (normally by
+    /// the supervisor unioning tenant and platform digests).
+    pub fn with_platform_sidecar_digests(mut self, digests: BTreeSet<String>) -> Self {
+        self.platform_sidecar_image_digests = digests;
+        self
+    }
+
+    pub fn with_image_resource_ceilings(
+        mut self,
+        ceilings: BTreeMap<String, ImageResourceCeiling>,
+    ) -> Self {
+        self.image_resource_ceilings = ceilings;
+        self
+    }
+
+    pub fn with_container_instance_quotas(
+        mut self,
+        quotas: BTreeMap<String, ContainerInstanceQuota>,
+        session_id: String,
+    ) -> Self {
+        self.container_instance_quotas = quotas;
+        self.container_quota_session_id = Some(session_id);
+        self
+    }
+
+    pub fn validate(&self) -> Result<(), PolicyError> {
+        if self.runtime.trim().is_empty() {
+            return Err(PolicyError::invalid_config("runtime must not be empty"));
+        }
+        if self.allowed_image_digests.is_empty() {
+            return Err(PolicyError::invalid_config(
+                "at least one image digest is required",
+            ));
+        }
+        for digest in &self.allowed_image_digests {
+            if !valid_sha256_digest(digest) {
+                return Err(PolicyError::invalid_config(
+                    "allowed digests must be sha256:<64 lowercase hex>",
+                ));
+            }
+        }
+        if self.nano_cpus == 0 || self.memory_bytes == 0 {
+            return Err(PolicyError::invalid_config(
+                "resource clamps must be greater than zero",
+            ));
+        }
+        if self.image_resource_ceilings.len() > 1024 {
+            return Err(PolicyError::invalid_config(
+                "too many image resource ceilings",
+            ));
+        }
+        for (digest, ceiling) in &self.image_resource_ceilings {
+            if !valid_sha256_digest(digest) {
+                return Err(PolicyError::invalid_config(
+                    "image resource ceiling keys must be sha256:<64 lowercase hex>",
+                ));
+            }
+            if ceiling.nano_cpus == 0 || ceiling.memory_bytes == 0 {
+                return Err(PolicyError::invalid_config(
+                    "image resource ceilings must be greater than zero",
+                ));
+            }
+            if !self.allowed_image_digests.contains(digest) {
+                return Err(PolicyError::invalid_config(
+                    "image resource ceiling keys must be in the create allowlist",
+                ));
+            }
+        }
+        if self.container_instance_quotas.len() > 1024 {
+            return Err(PolicyError::invalid_config(
+                "too many container instance quotas",
+            ));
+        }
+        if !self.container_instance_quotas.is_empty()
+            && self
+                .container_quota_session_id
+                .as_deref()
+                .is_none_or(|session| session.is_empty() || session.len() > 128)
+        {
+            return Err(PolicyError::invalid_config(
+                "container quotas require a bounded workerd session id",
+            ));
+        }
+        for (unique_key, quota) in &self.container_instance_quotas {
+            if unique_key.len() != 64
+                || !unique_key
+                    .bytes()
+                    .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
+            {
+                return Err(PolicyError::invalid_config(
+                    "container quota keys must be 64 lowercase hex uniqueKeys",
+                ));
+            }
+            if quota.max_instances > 1024 || !valid_sha256_digest(&quota.image_digest) {
+                return Err(PolicyError::invalid_config(
+                    "container quota values outside platform bounds",
+                ));
+            }
+            if !self.allowed_image_digests.contains(&quota.image_digest) {
+                return Err(PolicyError::invalid_config(
+                    "container quota image digests must be in the create allowlist",
+                ));
+            }
+        }
+        for digest in &self.platform_sidecar_image_digests {
+            if !valid_sha256_digest(digest) {
+                return Err(PolicyError::invalid_config(
+                    "platform sidecar digests must be sha256:<64 lowercase hex>",
+                ));
+            }
+            if !self.allowed_image_digests.contains(digest) {
+                return Err(PolicyError::invalid_config(
+                    "platform sidecar digests must be in the create allowlist",
+                ));
+            }
+        }
+        if self.max_create_body_bytes == 0 {
+            return Err(PolicyError::invalid_config(
+                "max create body bytes must be greater than zero",
+            ));
+        }
+        if let Some(network) = &self.tenant_network {
+            if !valid_session_network_name(network) {
+                return Err(PolicyError::invalid_config(
+                    "tenant network must be a supervisor-derived workerd session name",
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PolicyError {
+    pub reason: String,
+    pub invalid_config: bool,
+}
+
+impl PolicyError {
+    fn rejected(reason: impl Into<String>) -> Self {
+        Self {
+            reason: reason.into(),
+            invalid_config: false,
+        }
+    }
+
+    fn invalid_config(reason: impl Into<String>) -> Self {
+        Self {
+            reason: reason.into(),
+            invalid_config: true,
+        }
+    }
+}
+
+/// Extract the sha256 digest from a create body's image reference. The body is
+/// already bounded by the caller; malformed input simply yields no identity.
+pub fn create_body_image_digest(body: &[u8]) -> Option<String> {
+    let value: serde_json::Value = serde_json::from_slice(body).ok()?;
+    let image = value.as_object()?.get("Image")?.as_str()?;
+    let digest = image.rsplit_once('@')?.1;
+    valid_sha256_digest(digest).then(|| digest.to_string())
+}
+
+/// Return the quota key encoded by an exact workerd app container name.
+/// Sidecars (`-proxy`) are platform infrastructure and never count as app
+/// instances. The actor id must be exactly 64 lowercase hex chars.
+pub fn quota_key_for_container_name<'a>(
+    name: &str,
+    session_id: &str,
+    quotas: &'a BTreeMap<String, ContainerInstanceQuota>,
+) -> Option<&'a str> {
+    if name.ends_with("-proxy") {
+        return None;
+    }
+    let prefix = format!("workerd-{session_id}-");
+    let rest = name.strip_prefix(&prefix)?;
+    if rest.len() != 64 + 1 + 64 {
+        return None;
+    }
+    let (key, actor) = rest.split_at(64);
+    let actor = actor.strip_prefix('-')?;
+    if actor.len() != 64
+        || !actor
+            .bytes()
+            .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
+    {
+        return None;
+    }
+    quotas.get_key_value(key).map(|(key, _)| key.as_str())
+}
+
+/// Conservative CF-style "concurrent instance" states. `created` counts even
+/// before start because Docker create is the admission boundary; `exited`,
+/// `dead`, and `removing` do not count as running capacity.
+pub fn container_state_counts_toward_quota(state: &str) -> bool {
+    matches!(state, "created" | "running" | "restarting" | "paused")
+}
+
+/// Enforce the M1.3 create policy. `name` is the Docker `name` query parameter,
+/// already exactly as received on the wire; it is metadata, not identity.
+pub fn enforce_create_policy(
+    body: &[u8],
+    name: Option<&str>,
+    config: &PolicyConfig,
+) -> Result<Vec<u8>, PolicyError> {
+    let mut value: Value = serde_json::from_slice(body)
+        .map_err(|_| PolicyError::rejected("container create body must be valid JSON"))?;
+    let object = value
+        .as_object_mut()
+        .ok_or_else(|| PolicyError::rejected("container create body must be a JSON object"))?;
+    reject_case_insensitive_duplicates(object)?;
+
+    let image_digest = enforce_image_digest(object, config)?;
+    let host_config = ensure_host_config(object)?;
+    reject_case_insensitive_duplicates(host_config)?;
+    let sidecar_shape = is_workerd_sidecar_shape(host_config, name);
+    enforce_dangerous_host_config(host_config, name, config, &image_digest)?;
+    enforce_resources(host_config, config, &image_digest)?;
+    if sidecar_shape {
+        remove_ci(host_config, "PublishAllPorts");
+        let mut binding = Map::new();
+        binding.insert("HostIp".to_string(), Value::String("127.0.0.1".to_string()));
+        binding.insert("HostPort".to_string(), Value::String(String::new()));
+        let mut bindings = Map::new();
+        bindings.insert(
+            "39001/tcp".to_string(),
+            Value::Array(vec![Value::Object(binding)]),
+        );
+        set_ci(host_config, "PortBindings", Value::Object(bindings));
+        if let Some(network) = &config.tenant_network {
+            set_ci(host_config, "NetworkMode", Value::String(network.clone()));
+        }
+    }
+    let platform_sidecar_image = config
+        .platform_sidecar_image_digests
+        .contains(&image_digest);
+    let runtime = if sidecar_shape && platform_sidecar_image {
+        PLATFORM_SIDECAR_RUNTIME
+    } else {
+        config.runtime.as_str()
+    };
+    set_ci(host_config, "Runtime", Value::String(runtime.to_string()));
+
+    serde_json::to_vec(&value)
+        .map_err(|_| PolicyError::invalid_config("failed to serialize rewritten create body"))
+}
+
+fn enforce_image_digest(
+    object: &mut Map<String, Value>,
+    config: &PolicyConfig,
+) -> Result<String, PolicyError> {
+    let image = get_ci(object, "Image")
+        .and_then(Value::as_str)
+        .ok_or_else(|| PolicyError::rejected("container create Image must be a string"))?;
+    let digest = image
+        .rsplit_once('@')
+        .map(|(_, digest)| digest)
+        .ok_or_else(|| {
+            PolicyError::rejected("container image must use an immutable digest reference")
+        })?;
+    if !valid_sha256_digest(digest) {
+        return Err(PolicyError::rejected(
+            "container image digest must be sha256:<64 lowercase hex>",
+        ));
+    }
+    if !config.allowed_image_digests.contains(digest) {
+        return Err(PolicyError::rejected(
+            "container image digest is not in the agent allowlist",
+        ));
+    }
+    Ok(digest.to_string())
+}
+
+fn ensure_host_config(
+    object: &mut Map<String, Value>,
+) -> Result<&mut Map<String, Value>, PolicyError> {
+    if get_ci(object, "HostConfig").is_none() {
+        object.insert("HostConfig".to_string(), Value::Object(Map::new()));
+    }
+    let host_config = get_ci_mut(object, "HostConfig")
+        .ok_or_else(|| PolicyError::rejected("HostConfig must be a JSON object"))?;
+    host_config
+        .as_object_mut()
+        .ok_or_else(|| PolicyError::rejected("HostConfig must be a JSON object"))
+}
+
+fn enforce_dangerous_host_config(
+    host_config: &mut Map<String, Value>,
+    name: Option<&str>,
+    config: &PolicyConfig,
+    image_digest: &str,
+) -> Result<(), PolicyError> {
+    if bool_field(host_config, "Privileged") {
+        return Err(PolicyError::rejected("privileged containers are forbidden"));
+    }
+    remove_ci(host_config, "Privileged");
+
+    for field in [
+        "PidMode",
+        "UsernsMode",
+        "IpcMode",
+        "UTSMode",
+        "CgroupnsMode",
+    ] {
+        if let Some(value) = get_ci(host_config, field) {
+            if !value.is_null() && value.as_str() != Some("") {
+                return Err(PolicyError::rejected(format!(
+                    "host or shared namespace field {field} is forbidden"
+                )));
+            }
+        }
+        remove_ci(host_config, field);
+    }
+
+    if let Some(network_mode) = get_ci(host_config, "NetworkMode") {
+        let network_mode = network_mode
+            .as_str()
+            .ok_or_else(|| PolicyError::rejected("NetworkMode must be a string"))?;
+        if network_mode.eq_ignore_ascii_case("host") {
+            return Err(PolicyError::rejected("host network mode is forbidden"));
+        }
+        if let Some(target) = network_mode.strip_prefix("container:") {
+            let expected = name.map(|name| format!("{name}-proxy")).ok_or_else(|| {
+                PolicyError::rejected(
+                    "unnamed containers cannot join a container network namespace",
+                )
+            })?;
+            if target != expected {
+                return Err(PolicyError::rejected(
+                    "containers may only join their paired workerd sidecar network namespace",
+                ));
+            }
+        } else if network_mode != "bridge" {
+            return Err(PolicyError::rejected(
+                "NetworkMode must be bridge or the paired workerd sidecar namespace",
+            ));
+        }
+    }
+    if let Some(port_bindings) = get_ci(host_config, "PortBindings") {
+        let empty = port_bindings
+            .as_object()
+            .is_some_and(|bindings| bindings.is_empty())
+            || port_bindings.is_null();
+        if !empty {
+            return Err(PolicyError::rejected(
+                "tenant-controlled host port bindings are forbidden",
+            ));
+        }
+    }
+
+    let sidecar_shape = is_workerd_sidecar_shape(host_config, name);
+    let platform_sidecar_image = config.platform_sidecar_image_digests.contains(image_digest);
+    // The platform interceptor image is infrastructure, not tenant runtime
+    // input. Named application containers must never adopt it merely because
+    // the supervisor's create allowlist includes it for workerd's sidecar.
+    // Unnamed snapshot/copy helpers are exempt: workerd intentionally uses the
+    // same image for those short-lived control operations, without NET_ADMIN.
+    if platform_sidecar_image && name.is_some() && !sidecar_shape {
+        return Err(PolicyError::rejected(
+            "platform sidecar images may not be used as named application containers",
+        ));
+    }
+    enforce_string_list_field(host_config, "CapAdd", |values| {
+        if values.is_empty() {
+            return Ok(());
+        }
+        if values.len() == 1
+            && values[0].eq_ignore_ascii_case("NET_ADMIN")
+            && sidecar_shape
+            && platform_sidecar_image
+        {
+            return Ok(());
+        }
+        Err(PolicyError::rejected(
+            "tenant-controlled CapAdd is forbidden",
+        ))
+    })?;
+    enforce_string_list_field(host_config, "SecurityOpt", |values| {
+        if values.is_empty() {
+            Ok(())
+        } else {
+            Err(PolicyError::rejected(
+                "tenant-controlled SecurityOpt is forbidden",
+            ))
+        }
+    })?;
+
+    for field in ["Devices", "DeviceRequests"] {
+        if let Some(value) = get_ci(host_config, field) {
+            let empty = value.as_array().is_some_and(Vec::is_empty) || value.is_null();
+            if !empty {
+                return Err(PolicyError::rejected(format!(
+                    "tenant-controlled {field} is forbidden"
+                )));
+            }
+        }
+    }
+
+    reject_host_path_binds(host_config)?;
+    Ok(())
+}
+
+fn is_workerd_sidecar_shape(host_config: &Map<String, Value>, name: Option<&str>) -> bool {
+    let named_proxy = name.is_some_and(|name| name.ends_with("-proxy"));
+    let bridge = get_ci(host_config, "NetworkMode").and_then(Value::as_str) == Some("bridge");
+    let publish_all = bool_field(host_config, "PublishAllPorts");
+    named_proxy && bridge && publish_all
+}
+
+fn enforce_string_list_field(
+    host_config: &mut Map<String, Value>,
+    field: &str,
+    validate: impl FnOnce(&[String]) -> Result<(), PolicyError>,
+) -> Result<(), PolicyError> {
+    let mut values = Vec::new();
+    if let Some(value) = get_ci(host_config, field) {
+        if value.is_null() {
+            remove_ci(host_config, field);
+            return Ok(());
+        }
+        let array = value
+            .as_array()
+            .ok_or_else(|| PolicyError::rejected(format!("{field} must be an array")))?;
+        for item in array {
+            values.push(
+                item.as_str()
+                    .ok_or_else(|| {
+                        PolicyError::rejected(format!("{field} entries must be strings"))
+                    })?
+                    .to_string(),
+            );
+        }
+    }
+    validate(&values)
+}
+
+fn enforce_resources(
+    host_config: &mut Map<String, Value>,
+    config: &PolicyConfig,
+    image_digest: &str,
+) -> Result<(), PolicyError> {
+    let ceiling = config
+        .image_resource_ceilings
+        .get(image_digest)
+        .copied()
+        .unwrap_or(ImageResourceCeiling {
+            nano_cpus: config.nano_cpus,
+            memory_bytes: config.memory_bytes,
+        });
+    enforce_numeric_clamp(host_config, "NanoCpus", ceiling.nano_cpus)?;
+    enforce_numeric_clamp(host_config, "Memory", ceiling.memory_bytes)?;
+    // Relative or host-pinning CPU controls are deliberately not tenant
+    // controls. NanoCpus is the single hard CPU clamp at this layer.
+    for field in [
+        "CpuShares",
+        "CpuQuota",
+        "CpuPeriod",
+        "CpusetCpus",
+        "CpusetMems",
+    ] {
+        remove_ci(host_config, field);
+    }
+    Ok(())
+}
+
+fn enforce_numeric_clamp(
+    host_config: &mut Map<String, Value>,
+    field: &str,
+    limit: u64,
+) -> Result<(), PolicyError> {
+    let existing = get_ci(host_config, field).cloned();
+    match existing {
+        None | Some(Value::Null) => set_ci(host_config, field, Value::from(limit)),
+        Some(value) => {
+            let number = value
+                .as_i64()
+                .ok_or_else(|| PolicyError::rejected(format!("{field} must be an integer")))?;
+            if number < 0 {
+                return Err(PolicyError::rejected(format!(
+                    "{field} must not be negative"
+                )));
+            }
+            if number == 0 {
+                // Cap'n Proto JSON emits primitive zero values even when they were
+                // not tenant intent. Treat zero as unset and install the strict clamp.
+                set_ci(host_config, field, Value::from(limit));
+            } else if number as u64 > limit {
+                return Err(PolicyError::rejected(format!(
+                    "{field} exceeds the agent resource clamp"
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn reject_host_path_binds(host_config: &Map<String, Value>) -> Result<(), PolicyError> {
+    if let Some(binds) = get_ci(host_config, "Binds").and_then(Value::as_array) {
+        for bind in binds {
+            let spec = bind
+                .as_str()
+                .ok_or_else(|| PolicyError::rejected("Binds entries must be strings"))?;
+            let source = spec.split(':').next().unwrap_or("");
+            if source.starts_with('/') || source.starts_with('~') || source.starts_with('.') {
+                return Err(PolicyError::rejected("host path bind mounts are forbidden"));
+            }
+        }
+    }
+    if let Some(mounts) = get_ci(host_config, "Mounts").and_then(Value::as_array) {
+        for mount in mounts {
+            let object = mount
+                .as_object()
+                .ok_or_else(|| PolicyError::rejected("Mounts entries must be objects"))?;
+            if get_ci(object, "Type").and_then(Value::as_str) == Some("bind") {
+                return Err(PolicyError::rejected("host path bind mounts are forbidden"));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn reject_case_insensitive_duplicates(object: &Map<String, Value>) -> Result<(), PolicyError> {
+    let mut keys = object.keys().collect::<Vec<_>>();
+    keys.sort_by_key(|key| key.to_ascii_lowercase());
+    for pair in keys.windows(2) {
+        if pair[0].eq_ignore_ascii_case(pair[1]) {
+            return Err(PolicyError::rejected(
+                "duplicate JSON object keys with different case are forbidden",
+            ));
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn valid_session_network_name(value: &str) -> bool {
+    value.strip_prefix("of-").is_some_and(|hex| {
+        hex.len() == 64
+            && hex
+                .bytes()
+                .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
+    })
+}
+
+fn valid_sha256_digest(digest: &str) -> bool {
+    let Some(hex) = digest.strip_prefix("sha256:") else {
+        return false;
+    };
+    hex.len() == 64
+        && hex
+            .bytes()
+            .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
+}
+
+fn bool_field(object: &Map<String, Value>, field: &str) -> bool {
+    get_ci(object, field)
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+}
+
+fn get_ci<'a>(object: &'a Map<String, Value>, field: &str) -> Option<&'a Value> {
+    object
+        .iter()
+        .find(|(key, _)| key.eq_ignore_ascii_case(field))
+        .map(|(_, value)| value)
+}
+
+fn get_ci_mut<'a>(object: &'a mut Map<String, Value>, field: &str) -> Option<&'a mut Value> {
+    object
+        .iter_mut()
+        .find(|(key, _)| key.eq_ignore_ascii_case(field))
+        .map(|(_, value)| value)
+}
+
+fn set_ci(object: &mut Map<String, Value>, field: &str, value: Value) {
+    if let Some((key, _)) = object
+        .iter()
+        .find(|(key, _)| key.eq_ignore_ascii_case(field))
+        .map(|(key, _)| (key.clone(), ()))
+    {
+        object.insert(key, value);
+    } else {
+        object.insert(field.to_string(), value);
+    }
+}
+
+fn remove_ci(object: &mut Map<String, Value>, field: &str) {
+    let keys = object
+        .keys()
+        .filter(|key| key.eq_ignore_ascii_case(field))
+        .cloned()
+        .collect::<Vec<_>>();
+    for key in keys {
+        object.remove(&key);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn digest(byte: char) -> String {
+        format!("sha256:{}", byte.to_string().repeat(64))
+    }
+
+    fn policy() -> PolicyConfig {
+        let mut allowed = BTreeSet::new();
+        allowed.insert(digest('a'));
+        allowed.insert(digest('f'));
+        let mut sidecar = BTreeSet::new();
+        sidecar.insert(digest('f'));
+        PolicyConfig::new(
+            "runsc".to_string(),
+            allowed,
+            1_000_000_000,
+            256 * 1024 * 1024,
+        )
+        .with_platform_sidecar_digests(sidecar)
+    }
+
+    fn create(image_digest: &str, host_config: &str) -> Vec<u8> {
+        format!(
+            "{{\"Image\":\"registry.example/image@{image_digest}\",\"HostConfig\":{host_config}}}"
+        )
+        .into_bytes()
+    }
+
+    #[test]
+    fn per_image_resource_ceiling_tightens_create_resources() {
+        let mut ceilings = BTreeMap::new();
+        ceilings.insert(
+            digest('a'),
+            ImageResourceCeiling {
+                nano_cpus: 62_500_000,
+                memory_bytes: 256 * 1024 * 1024,
+            },
+        );
+        let policy = policy().with_image_resource_ceilings(ceilings);
+        let rewritten = enforce_create_policy(&create(&digest('a'), "{}"), None, &policy).unwrap();
+        let json: Value = serde_json::from_slice(&rewritten).unwrap();
+        assert_eq!(json["HostConfig"]["NanoCpus"], 62_500_000);
+        assert_eq!(json["HostConfig"]["Memory"], 256 * 1024 * 1024);
+
+        let escalated = create(&digest('a'), "{}");
+        let mut value: Value = serde_json::from_slice(&escalated).unwrap();
+        value["HostConfig"]
+            .as_object_mut()
+            .unwrap()
+            .insert("NanoCpus".into(), Value::from(1_000_000_000u64));
+        let error =
+            enforce_create_policy(&serde_json::to_vec(&value).unwrap(), None, &policy).unwrap_err();
+        assert!(error.reason.contains("exceeds"));
+    }
+
+    #[test]
+    fn net_admin_requires_platform_sidecar_digest_and_shape() {
+        let host_config =
+            "{\"NetworkMode\":\"bridge\",\"PublishAllPorts\":true,\"CapAdd\":[\"NET_ADMIN\"]}";
+        let accepted = create(&digest('f'), host_config);
+        let rewritten = enforce_create_policy(&accepted, Some("app-proxy"), &policy()).unwrap();
+        let json: Value = serde_json::from_slice(&rewritten).unwrap();
+        assert_eq!(json["HostConfig"]["Runtime"], "runc");
+        assert!(json["HostConfig"].get("PublishAllPorts").is_none());
+        assert_eq!(
+            json["HostConfig"]["PortBindings"]["39001/tcp"][0]["HostIp"],
+            "127.0.0.1"
+        );
+        assert_eq!(
+            json["HostConfig"]["PortBindings"]["39001/tcp"][0]["HostPort"],
+            ""
+        );
+
+        let network = format!("of-{}", "1".repeat(64));
+        let networked = enforce_create_policy(
+            &accepted,
+            Some("app-proxy"),
+            &policy().with_tenant_network(network.clone()),
+        )
+        .unwrap();
+        let json: Value = serde_json::from_slice(&networked).unwrap();
+        assert_eq!(json["HostConfig"]["NetworkMode"], network);
+
+        // A tenant image may mimic the outer sidecar shape, but without the
+        // platform image digest it never receives NET_ADMIN.
+        let tenant_spoof = create(&digest('a'), host_config);
+        let error = enforce_create_policy(&tenant_spoof, Some("app-proxy"), &policy()).unwrap_err();
+        assert!(error.reason.contains("tenant-controlled CapAdd"));
+    }
+
+    #[test]
+    fn only_exact_platform_sidecar_uses_host_runtime() {
+        let app = create(&digest('a'), "{}");
+        let rewritten = enforce_create_policy(&app, Some("app"), &policy()).unwrap();
+        let json: Value = serde_json::from_slice(&rewritten).unwrap();
+        assert_eq!(json["HostConfig"]["Runtime"], "runsc");
+
+        // A tenant image can mimic the outer sidecar shape, but without the
+        // exact platform digest it must not receive the host-runtime exception.
+        let spoof = create(
+            &digest('a'),
+            "{\"NetworkMode\":\"bridge\",\"PublishAllPorts\":true}",
+        );
+        let rewritten = enforce_create_policy(&spoof, Some("app-proxy"), &policy()).unwrap();
+        let json: Value = serde_json::from_slice(&rewritten).unwrap();
+        assert_eq!(json["HostConfig"]["Runtime"], "runsc");
+    }
+
+    #[test]
+    fn platform_image_cannot_be_adopted_as_named_application() {
+        let app = create(
+            &digest('f'),
+            "{\"NetworkMode\":\"container:app-proxy\",\"CapAdd\":[]}",
+        );
+        let error = enforce_create_policy(&app, Some("app"), &policy()).unwrap_err();
+        assert!(error.reason.contains("platform sidecar images"));
+    }
+
+    #[test]
+    fn unnamed_platform_control_helpers_remain_compatible() {
+        // workerd uses the interceptor image for unnamed snapshot copy/tar
+        // helpers. They receive no NET_ADMIN and are not application containers.
+        let helper = create(&digest('f'), "{\"NetworkMode\":\"bridge\"}");
+        enforce_create_policy(&helper, None, &policy()).unwrap();
+    }
+
+    #[test]
+    fn sidecar_digest_must_be_inside_create_allowlist() {
+        let mut allowed = BTreeSet::new();
+        allowed.insert(digest('a'));
+        let mut sidecar = BTreeSet::new();
+        sidecar.insert(digest('f'));
+        let policy = PolicyConfig::new(
+            "runsc".to_string(),
+            allowed,
+            1_000_000_000,
+            256 * 1024 * 1024,
+        )
+        .with_platform_sidecar_digests(sidecar);
+        assert!(policy.validate().is_err());
+    }
+
+    #[test]
+    fn tenant_network_must_be_session_derived() {
+        assert!(policy()
+            .with_tenant_network("bridge".to_string())
+            .validate()
+            .is_err());
+        assert!(policy()
+            .with_tenant_network(format!("of-{}", "a".repeat(64)))
+            .validate()
+            .is_ok());
+    }
+
+    #[test]
+    fn non_empty_host_port_bindings_are_still_rejected_before_rewrite() {
+        let sidecar = create(
+            &digest('f'),
+            r#"{"NetworkMode":"bridge","PublishAllPorts":true,"CapAdd":["NET_ADMIN"],"PortBindings":{"39001/tcp":[{"HostIp":"0.0.0.0","HostPort":"39001"}]}}"#,
+        );
+        let error = enforce_create_policy(&sidecar, Some("app-proxy"), &policy()).unwrap_err();
+        assert!(error.reason.contains("host port bindings"));
+    }
+}
+
+#[cfg(test)]
+mod quota_identity_tests {
+    use super::*;
+    use std::collections::BTreeMap;
+
+    #[test]
+    fn workerd_container_name_maps_exact_unique_key_and_actor_shape() {
+        let key = "a".repeat(64);
+        let actor = "b".repeat(64);
+        let quotas = BTreeMap::from([(
+            key.clone(),
+            ContainerInstanceQuota {
+                max_instances: 1,
+                image_digest: format!("sha256:{}", "c".repeat(64)),
+            },
+        )]);
+        let name = format!("workerd-of-session-{key}-{actor}");
+        assert_eq!(
+            quota_key_for_container_name(&name, "of-session", &quotas),
+            Some(key.as_str())
+        );
+        assert_eq!(
+            quota_key_for_container_name(&format!("{name}-proxy"), "of-session", &quotas),
+            None
+        );
+        assert_eq!(quota_key_for_container_name(&name, "other", &quotas), None);
+        assert_eq!(
+            quota_key_for_container_name(
+                &format!("workerd-of-session-{key}-nothex"),
+                "of-session",
+                &quotas
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn only_admission_states_count_toward_quota() {
+        assert!(container_state_counts_toward_quota("created"));
+        assert!(container_state_counts_toward_quota("running"));
+        assert!(container_state_counts_toward_quota("restarting"));
+        assert!(container_state_counts_toward_quota("paused"));
+        assert!(!container_state_counts_toward_quota("exited"));
+        assert!(!container_state_counts_toward_quota("dead"));
+        assert!(!container_state_counts_toward_quota("removing"));
+    }
+}

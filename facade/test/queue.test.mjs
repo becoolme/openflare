@@ -47,7 +47,7 @@ test("forwards buffered body (not the stream) with broker headers + identity", a
       headers: {
         "x-msg-fmt": "text",
         "x-msg-delay-secs": "0",
-        "x-vrt-evil": "1",
+        "x-of-evil": "1",
         "x-open-compute-binding-id": "forged",
       },
       body: "hello-queue",
@@ -61,7 +61,7 @@ test("forwards buffered body (not the stream) with broker headers + identity", a
   assert.equal(new TextDecoder().decode(seen.body), "hello-queue");
   const h = new Headers(seen.headers);
   assert.equal(h.get("x-msg-fmt"), "text");
-  assert.equal(h.get("x-vrt-evil"), null);
+  assert.equal(h.get("x-of-evil"), null);
   assertIdentityHeaders(
     Object.fromEntries(new Headers(seen.headers).entries()),
     makeProps(),

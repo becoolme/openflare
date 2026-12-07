@@ -6,8 +6,8 @@
 //! registry and resolves `(tenantId, queueId)` from the signed row; the
 //! cell NEVER takes queue identity from the payload — it validates the
 //! shape only and uses the op's `resource_key` (the physical queue id)
-//! as the vrt-sql routing key. Message ids are deterministic per
-//! (op, index): a redelivered op re-sends the SAME ids, and vrt-sql
+//! as the of-sql routing key. Message ids are deterministic per
+//! (op, index): a redelivered op re-sends the SAME ids, and of-sql
 //! dedupe makes the replay idempotent — at-least-once at the channel
 //! becomes effectively-once at the queue.
 //!
@@ -60,7 +60,7 @@ struct SendMessage {
     delay_secs: u64,
 }
 
-/// Queue publish executor — wraps the signed vrt-sql client shared
+/// Queue publish executor — wraps the signed of-sql client shared
 /// shape with the dispatcher. Every call returns a TERMINAL ack.
 pub struct QueueOpsExecutor {
     sql: QueueSqlClient,
@@ -159,7 +159,7 @@ impl QueueOpsExecutor {
                 return failed(op, "delaySecs out of bounds");
             }
             // Deterministic id: sha256(opId | index) hex — a re-pulled
-            // op re-sends identical ids and vrt-sql dedupes the replay.
+            // op re-sends identical ids and of-sql dedupes the replay.
             let digest = hex::encode(sha2_256(format!("{}:{}", op.id, i).as_bytes()));
             msgs.push(serde_json::json!({
                 "id": digest,
@@ -217,7 +217,7 @@ mod tests {
     }
 
     // Validation paths run before any sql call, so the executor need
-    // not reach vrt-sql: construct it against a loopback nothing and
+    // not reach of-sql: construct it against a loopback nothing and
     // exercise the fail-fast shapes.
     fn exec() -> QueueOpsExecutor {
         QueueOpsExecutor::new(

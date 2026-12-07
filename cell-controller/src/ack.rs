@@ -1,5 +1,5 @@
 //! `AckSink` — the typed acknowledgement the cell reports back to the
-//! control plane (`POST /api/internal/clusters/<clusterId>/vrt/desired/ack`).
+//! control plane (`POST /api/internal/clusters/<clusterId>/of/desired/ack`).
 //!
 //! Wire shape (zod-validated server-side):
 //! `{revision, payloadDigest, status: APPLIED|REJECTED|PARTIAL, reason?,
@@ -109,17 +109,24 @@ pub struct AckCapabilities {
     /// Absent on pre-W2 cells ⇒ workflow deploys 409 (fail closed).
     #[serde(default)]
     pub workflows: bool,
-    /// W3: workflow instance-op executor wired (`/vrt/cell-ops` →
-    /// vrt-host `/v1/wfops` → facade). Absent on pre-W3 cells (and on
+    /// W3: workflow instance-op executor wired (`/of/cell-ops` →
+    /// of-host `/v1/wfops` → facade). Absent on pre-W3 cells (and on
     /// cells without `[[pods]]`) ⇒ instance ops 409 (fail closed).
     #[serde(default)]
     pub workflows_ops: bool,
     /// W4: D1 ops (EXECUTE/MIGRATIONS_APPLY/DROP) pulled from the
-    /// generic `/vrt/cell-ops` channel instead of `/vrt/d1-ops`.
-    /// Absent on pre-W4 cells ⇒ dispatch stays on `vrt_d1_ops`
+    /// generic `/of/cell-ops` channel instead of `/of/d1-ops`.
+    /// Absent on pre-W4 cells ⇒ dispatch stays on `of_d1_ops`
     /// (fail closed).
     #[serde(default)]
     pub d1_cell_ops: bool,
+    /// D1 EXPORT/IMPORT transfer executor wired (of-sql transfer endpoints
+    /// + the control-plane artifact channel). Absent on older cells ⇒ the
+    /// control plane refuses transfer ops onto this cell (409, fail
+    /// closed). Omitted while false so older strict control planes keep
+    /// accepting acks.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub d1_transfer: bool,
     /// W7: `WorkflowDesired.service_worker_id` understood — the
     /// control plane only admits cross-worker (`script_name`) workflow
     /// declarations onto cells that claim it. Absent ⇒ 409 (fail
@@ -152,14 +159,14 @@ pub struct AckCapabilities {
     pub vectorize_purge: bool,
     /// KV backend wired on this cell (`[storage_purge]` carries the KV
     /// backend config mirroring the provider's `[kv]`/`[kvrocks]`). The
-    /// control plane rejects KV bindings (409 VRT_CAPABILITY_UNSUPPORTED)
+    /// control plane rejects KV bindings (409 OF_CAPABILITY_UNSUPPORTED)
     /// unless this is claimed. Omitted from the wire while false so an
     /// older strict control plane keeps accepting acks (rolling upgrade).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub kv: bool,
     /// R2 backend wired on this cell (`R2_LIST/HEAD/GET/PUT/DELETE`
     /// object data ops). The control plane rejects R2 object data ops
-    /// (409 VRT_CAPABILITY_UNSUPPORTED) unless claimed. Omitted from the
+    /// (409 OF_CAPABILITY_UNSUPPORTED) unless claimed. Omitted from the
     /// wire while false (rolling-upgrade compatibility, like `kv`).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub r2: bool,
@@ -188,18 +195,18 @@ pub struct AckCapabilities {
     /// it. Omitted while false (rolling upgrade).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub worker_loader: bool,
-    /// Per-worker quotas: this cell's vrt-host renders the workerd
+    /// Per-worker quotas: this cell's of-host renders the workerd
     /// `limits` block (`cpuMs`/`memoryMb`/`subRequests`) for declared
-    /// quotas, i.e. its workerd is the VRT fork with the limits patch.
+    /// quotas, i.e. its workerd is the OF fork with the limits patch.
     /// The control plane rejects deploys that declare a non-default
-    /// quota (409 `VRT_CAPABILITY_UNSUPPORTED`) unless this is claimed.
+    /// quota (409 `OF_CAPABILITY_UNSUPPORTED`) unless this is claimed.
     /// Omitted while false so an older strict control plane keeps
     /// accepting acks (rolling upgrade); the control plane must learn
     /// the bit BEFORE any cell enables it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub quotas: bool,
     /// `analyticsEngine` bindings render AND the per-tenant AE ingest
-    /// socket is served by this generation's vrt-host (`AeService`
+    /// socket is served by this generation's of-host (`AeService`
     /// ships in the same release). A pre-AE cell would reject the
     /// `analyticsEngine` wire field via `deny_unknown_fields` — the
     /// control plane only admits dataset bindings onto cells that
@@ -230,7 +237,7 @@ pub struct AckCapabilities {
     /// M5: default-policy maxInstances admission is enforced by tenant agents.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub container_max_instances: bool,
-    /// Signed registry credential provenance is consumed by vrt-host and the
+    /// Signed registry credential provenance is consumed by of-host and the
     /// co-located supervisor runtime credential directory. This is a separate
     /// operator opt-in from `containers`: enabling it before both sides are
     /// wired would admit deploys whose descriptors cannot be provisioned.
@@ -238,7 +245,7 @@ pub struct AckCapabilities {
     pub container_registry_credentials: bool,
     /// `observability` per-worker settings (CF `[observability]`) —
     /// collection gates + head sampling applied by the rendered
-    /// `vrt-tail` collector. A pre-observability cell rejects the
+    /// `of-tail` collector. A pre-observability cell rejects the
     /// unknown worker field via `deny_unknown_fields`, so the control
     /// plane only admits observability-bearing workers onto cells
     /// that claim it. Omitted while false (rolling upgrade).
@@ -278,7 +285,7 @@ pub struct AckCapabilities {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub email: bool,
     /// `{"type":"images"}` bindings render a `wrapped` binding over
-    /// `cloudflare-internal:images-api` routed through the `vrt-egress`
+    /// `cloudflare-internal:images-api` routed through the `of-egress`
     /// relay into `facade-images`
     /// — a cell predating either fails the snapshot parse
     /// (`deny_unknown_fields` on the binding variant) or the whole
@@ -317,6 +324,20 @@ pub struct AckCapabilities {
     /// it. Omitted while false (rolling upgrade).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub browser: bool,
+    /// `BROWSER_RUN` control-plane execution ops are wired through the
+    /// tenant-ingress runner bridge. Separate from `browser`: a cell can
+    /// serve tenant CDP bindings without accepting control-plane actions.
+    /// Omitted while false so older strict control planes keep accepting acks.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub browser_run: bool,
+    /// Standalone containers (tenant `networks` / `standaloneContainers`,
+    /// worker `networkId`, `containerService` bindings, top-level
+    /// `containerDeletions`). Claimed only when the operator configured a
+    /// `[standalone]` runner delivery dir — a cell without it would verify
+    /// the snapshot but never run the containers, so the control plane
+    /// refuses to publish them there (fail closed). Omitted while false.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub standalone_containers: bool,
 }
 
 /// Server-side bound for `reason` (zod `.max(256)`) — an oversized
@@ -600,6 +621,23 @@ mod tests {
         let wire = serde_json::to_value(&report).unwrap();
         assert_eq!(
             wire["capabilities"]["containerRegistryCredentials"],
+            serde_json::json!(true)
+        );
+    }
+
+    #[test]
+    fn standalone_containers_bit_is_explicit_and_camel_cased() {
+        let mut capabilities = AckCapabilities::default();
+        let mut report = report(None);
+        report.capabilities = Some(capabilities);
+        let wire = serde_json::to_value(&report).unwrap();
+        assert!(wire["capabilities"].get("standaloneContainers").is_none());
+
+        capabilities.standalone_containers = true;
+        report.capabilities = Some(capabilities);
+        let wire = serde_json::to_value(&report).unwrap();
+        assert_eq!(
+            wire["capabilities"]["standaloneContainers"],
             serde_json::json!(true)
         );
     }

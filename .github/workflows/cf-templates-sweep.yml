@@ -1,0 +1,40 @@
+name: cloudflare/templates sweep
+
+# Weekly ecosystem-compatibility sweep: boot every template from the
+# official cloudflare/templates repository under the latest released
+# `of` and record the compatibility matrix. Informational — not a
+# pass/fail gate; the report is uploaded as an artifact.
+#
+# Manual dispatch produces a report on demand (e.g. before a release).
+
+on:
+  schedule:
+    # Tuesday 03:00 UTC (offset from the Monday conformance run).
+    - cron: "0 3 * * 2"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  sweep:
+    name: Boot all templates under of dev
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
+        with:
+          node-version: "24.22.1"
+      - name: Install the latest released of
+        run: |
+          sudo env OF_PREFIX=/usr/local/bin scripts/install-of.sh
+          of --version
+      - name: Run the sweep
+        run: scripts/cf-templates-sweep.sh of cf-templates-report.md
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: cf-templates-report
+          path: cf-templates-report.md
+          retention-days: 90

@@ -7,7 +7,7 @@ export default {
     const u = new URL(request.url);
     try {
       if (u.pathname === "/flow") {
-        const key = "https://c.vrt.local/flow";
+        const key = "https://c.of.local/flow";
         await caches.default.put(
           key,
           new Response("F", { headers: { "Cache-Control": "max-age=60" } }),
@@ -24,7 +24,7 @@ export default {
       }
       if (u.pathname === "/named") {
         const c = await caches.open("demo-ns");
-        const key = "https://c.vrt.local/named";
+        const key = "https://c.of.local/named";
         await c.put(
           key,
           new Response("N", { headers: { "Cache-Control": "max-age=60" } }),

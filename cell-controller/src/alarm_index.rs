@@ -418,7 +418,7 @@ impl AlarmIndex {
         };
         let bytes =
             serde_json::to_vec_pretty(doc).map_err(|e| format!("alarm index encode: {e}"))?;
-        vrt_securefs::atomic_write(path, &bytes, 0o600)
+        of_securefs::atomic_write(path, &bytes, 0o600)
             .map_err(|e| format!("alarm index write {}: {e}", path.display()))
     }
 }

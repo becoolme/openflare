@@ -59,7 +59,7 @@ async function connectAuthority(s) {
     }
 }
 const INTERNAL_TCP_PREAMBLES = {
-    "pg-v1": (host)=>new TextEncoder().encode(`VRT-PG1 ${host.split(".")[0] ?? ""}\n`)
+    "pg-v1": (host)=>new TextEncoder().encode(`OF-PG1 ${host.split(".")[0] ?? ""}\n`)
 };
 const sleep = (ms)=>new Promise((resolve)=>setTimeout(resolve, ms));
 async function pumpTcp(inbound, upstream, idleMs, counters, session) {
@@ -181,7 +181,7 @@ export class EgressProxy extends WorkerEntrypoint {
         });
     }
     async #imagesBinding(request) {
-        const svc = this.#env?.["VRT_IMAGES"];
+        const svc = this.#env?.["OF_IMAGES"];
         if (svc === undefined || typeof svc.fetch !== "function") {
             return new Response("ERROR 9523\n", {
                 status: 500,
@@ -201,7 +201,7 @@ export class EgressProxy extends WorkerEntrypoint {
                     location: url.toString()
                 }
             });
-        const svc = this.#env?.["VRT_IMAGES"];
+        const svc = this.#env?.["OF_IMAGES"];
         if (svc === undefined || typeof svc.fetch !== "function") {
             return new Response(`ERROR 9490\n`, {
                 status: 500,
@@ -276,7 +276,7 @@ export class EgressProxy extends WorkerEntrypoint {
                 }
                 payloads.push(bytes);
             }
-            out = await svc.fetch("http://vrt-images.internal/transform", {
+            out = await svc.fetch("http://of-images.internal/transform", {
                 method: "POST",
                 body: cfImageBody(src, plan, payloads)
             });

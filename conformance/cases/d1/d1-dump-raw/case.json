@@ -13,7 +13,7 @@
     "https://developers.cloudflare.com/d1/platform/limits/ (maximum query result size: 50 MB)",
     "https://developers.cloudflare.com/changelog/post/2026-10-30-query-result-size-limit/ (the 50 MB limit is enforced from 2026-11-04; exact error text: \"D1 query result exceeded the maximum response size limit of 50 MB\")",
     "https://developers.cloudflare.com/d1/observability/debug-d1/#error-list (the oversized-result entry under D1_ERROR types; d1-api adds the D1_ERROR: prefix)",
-    "vrt-sql/tests/dump_tests.rs (byte-for-byte match against the workerd golden vectors, empty dump, restore round-trip, 50 MB rejection)"
+    "of-sql/tests/dump_tests.rs (byte-for-byte match against the workerd golden vectors, empty dump, restore round-trip, 50 MB rejection)"
   ],
   "steps": [
     {

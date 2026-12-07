@@ -18,16 +18,16 @@ timeout_secs = 10       # 1..=60, per HTTP call
 
 Each tick:
 
-1. Scrapes every assigned pod's loopback `GET /metrics` (the `vrt-host`
+1. Scrapes every assigned pod's loopback `GET /metrics` (the `of-host`
    Prometheus exposition).
 2. Diffs counters against the previous scrape and sends **window deltas**.
    A newly seen series after the first sample contributes `0` (unknown
    baseline), never its lifetime value; a process restart sets `reset`.
-3. Queries `vrt-sql` `POST /internal/stats` (signed service auth) for the D1
+3. Queries `of-sql` `POST /internal/stats` (signed service auth) for the D1
    databases and queues declared by the signed desired.
 4. Calls each pod's `POST /v1/introspect/instances` for the declared
    Workflow/DO class dirs and lists `<hex>.sqlite` instance files.
-5. `POST /api/internal/clusters/<cell>/vrt/metrics` with one document.
+5. `POST /api/internal/clusters/<cell>/of/metrics` with one document.
 
 A failed pod/data-plane/class scan only adds an entry to `resources.errors`;
 the rest of the report is still pushed. Failed pushes keep the delta state, so
@@ -37,7 +37,7 @@ double-count a window.
 
 ## Wire shape
 
-`fixtures/vrt-wire/cell-report.json` is the canonical example (the control
+`fixtures/of-wire/cell-report.json` is the canonical example (the control
 plane validates it with `apps/plane/src/cellReport.ts`).
 
 - `pods[]`: `workers[]` (requests/errors/bytes/inflight/duration histogram),
@@ -49,6 +49,11 @@ plane validates it with `apps/plane/src/cellReport.ts`).
   `resources.durableObjects[workerId][className]`: instance ids/bytes,
   count, storage bytes, truncation. Only 64-lowercase-hex `.sqlite` stems are
   instances; symlinks and legacy scratch files are neither counted nor listed.
+  A durable-object class entry may carry `takeover`
+  (`waiting-for-lease` | `restoring` | `serving` | `failed`): the owning
+  tenant's failover state derived from the pod probe (`last_error`
+  `do-placement-unavailable` = waiting for the old holder's lease to lapse).
+  Absent when unknown.
 
 R2 bucket stats are **not** in the desired (the physical bucket id is
 control-plane knowledge), so the control plane requests them on demand with a

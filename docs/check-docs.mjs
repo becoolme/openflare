@@ -10,7 +10,7 @@
 //    binding page `**Status:` line must match the overview table row.
 // 4. Platform codes referenced in docs ("platform code `x`" or
 //    "code `x`") must be documented in docs/log-codes.md — the same
-//    consistency rule the vrt-host tests enforce.
+//    consistency rule the of-host tests enforce.
 
 import { existsSync, readFileSync, readdirSync } from "node:fs";
 import { dirname, join } from "node:path";
@@ -38,7 +38,7 @@ const REQUIRED_SECTIONS = [
 
 // Repo-relative path prefixes worth existence-checking.
 const PATH_RE =
-  /`((?:examples|vrt-[a-z]+|cell-controller|facade|snapshot-protocol|shared|third_party|deploy|docs|site)\/[\w./-]+?)`/g;
+  /`((?:examples|of-[a-z]+|cell-controller|facade|snapshot-protocol|shared|third_party|deploy|docs|site)\/[\w./-]+?)`/g;
 
 function checkPaths(file, text) {
   for (const m of text.matchAll(PATH_RE)) {

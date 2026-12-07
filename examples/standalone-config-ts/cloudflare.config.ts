@@ -13,7 +13,7 @@ export default defineConfig(({ mode, isPreview }) => ({
     name: "config-ts",
     compatibilityDate: "2026-09-17",
     entrypoint,
-    triggers: [triggers.fetch({ pattern: "config-ts.vrt.local/*" })],
+    triggers: [triggers.fetch({ pattern: "config-ts.of.local/*" })],
     env: {
       GREETING: bindings.text("hello from cloudflare.config.ts"),
       STAGE: mode === "staging" ? bindings.text("staging") : undefined,

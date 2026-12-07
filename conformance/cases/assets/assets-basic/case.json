@@ -7,7 +7,7 @@
   "evidence": [
     "https://developers.cloudflare.com/workers/static-assets/binding/",
     "docs/bindings/static-assets.md",
-    "vrt-provider/tests/assets_fetch.rs"
+    "of-provider/tests/assets_fetch.rs"
   ],
   "steps": [
     {

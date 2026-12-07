@@ -17,7 +17,7 @@ flags in `flagship.json`, platform apps come from the control plane.
 [[flagship]]
 binding = "FLAGS"
 app_id  = "my-app"
-# remote = true        # accepted and ignored — VRT has no remote/local
+# remote = true        # accepted and ignored — OF has no remote/local
                        # split; evaluation always uses the propagated
                        # config (same treatment as `remote` on other
                        # bindings)
@@ -52,7 +52,7 @@ The deploy uses deliberate non-destructive store semantics:
 - The version deploy publishes the cell, so successfully deployed app
   updates ride the same publication as the worker version.
 
-Native `vrt.toml` equivalent:
+Native `of.toml` equivalent:
 
 ```toml
 [bindings.flagship]
@@ -181,7 +181,7 @@ the documented binding surface):
   evaluation.
 - `get(key)` with no default throws/`FLAG_NOT_FOUND` on a missing
   flag; with a default it resolves the default (`reason: "DEFAULT"`).
-- `remote` is a local-dev-only knob on Cloudflare; VRT accepts and
+- `remote` is a local-dev-only knob on Cloudflare; OF accepts and
   ignores it (same as AE/KV `remote`).
 
 Deliberate differences:
@@ -195,10 +195,10 @@ Deliberate differences:
 ## Unsupported keys and error shape
 
 - `[[flagship]]` accepts exactly `binding`, `app_id`, `remote` —
-  anything else is `VRT_CONFIG_UNSUPPORTED_FIELD` naming
+  anything else is `OF_CONFIG_UNSUPPORTED_FIELD` naming
   `flagship[<i>].<key>`; a missing/non-string `binding`/`app_id`, an
   `app_id` over 128 chars or a non-boolean `remote` is
-  `VRT_CONFIG_INVALID` naming the field.
+  `OF_CONFIG_INVALID` naming the field.
 - A malformed `flagship.json` (non-object, oversized, non-model flag)
   fails the deploy as `flagship.json`-named errors before anything
   publishes.
@@ -236,14 +236,14 @@ app_id  = "storefront"
 
 Coverage:
 
-- `vrt-local` — `[[flagship]]` normalization + fail-closed keys
+- `of-local` — `[[flagship]]` normalization + fail-closed keys
   (`project_cfg` pack-shape test), shared golden vectors
-  (`shared/vrt-project-config-vectors.json`), end-to-end
+  (`shared/of-project-config-vectors.json`), end-to-end
   deploy/merge/synthetic-empty/fail-closed (`local_ops` flagship
   suite).
 - `snapshot-protocol` — wire shape, appId scoping, duplicate and
   malformed-config rejection.
-- `vrt-config` — `flagship_emit` covers wrapped-binding emit, multi-app
+- `of-config` — `flagship_emit` covers wrapped-binding emit, multi-app
   binding, and worker exclusion on an unresolvable `appId`.
 - `workerd-fork` — `flagship-api-test.wd-test` drives the internal
   module across raw/typed/details getters, contexts, operators, groups

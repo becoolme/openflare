@@ -1,10 +1,10 @@
 //! W3: workflow cell-op executor.
 //!
-//! Pulls `vrt_cell_ops` rows (kinds `WF_*`) from the control plane over
-//! `GET /vrt/cell-ops` and executes them against the tenant workerd's
+//! Pulls `of_cell_ops` rows (kinds `WF_*`) from the control plane over
+//! `GET /of/cell-ops` and executes them against the tenant workerd's
 //! platform wfops facade:
 //!
-//!   POST {pod}/v1/wfops → vrt-host → sock-wfops-<workerId> unix socket
+//!   POST {pod}/v1/wfops → of-host → sock-wfops-<workerId> unix socket
 //!   → facade-wfops-<workerId> → engine `WorkflowBinding` JSRPC.
 //!
 //! W3-r2 trust boundary: the op payload carries ONLY `{workflow,
@@ -13,7 +13,7 @@
 //! `compute.desired` (the same document the supervisor serves): an
 //! undeclared workflow name or undeployed worker fails closed before
 //! any network call. The op channel carries NO token material at all —
-//! `x-vrt-wfop-token` is injected by vrt-host at the `/v1/wfops` hop
+//! `x-of-wfop-token` is injected by of-host at the `/v1/wfops` hop
 //! from the serving spec's map (HMAC-SHA256 with the host's
 //! in-process pepper); the facade re-verifies it against its own env.
 //!
@@ -30,6 +30,7 @@
 //! at 64KiB / `error` at 2KiB with `truncated: true`; unknown fields
 //! never propagate to the control plane.
 
+use chrono::{DateTime, Utc};
 use serde::Deserialize;
 use std::collections::BTreeMap;
 use std::time::Duration;
@@ -229,15 +230,28 @@ pub fn whitelist(v: &serde_json::Value, allowed: &[&str]) -> serde_json::Value {
 }
 
 /// Executor — posts `{tenantId, workerId, token, op}` to the pod's
-/// vrt-host `/v1/wfops`. One bounded retry on transport errors only.
+/// of-host `/v1/wfops`. One bounded retry on transport errors only.
 pub struct WfOpsExecutor {
     /// `podId → loopback base` (same `[[pods]]` map as queue dispatch).
     pods: BTreeMap<String, String>,
     http: reqwest::Client,
     timeout: Duration,
+    /// DO failover: operator/auto-excluded pods are skipped so the op
+    /// lands on the pod the (exclusion-aware) assignment actually chose.
+    exclusions: Option<std::sync::Arc<crate::pod_exclusion::PodExclusions>>,
 }
 
 impl WfOpsExecutor {
+    /// Route ops with the live (non-excluded) pod set — identical to
+    /// `assign_workers` over `ExcludingPodChannel::pods()`.
+    pub fn with_exclusions(
+        mut self,
+        exclusions: std::sync::Arc<crate::pod_exclusion::PodExclusions>,
+    ) -> Self {
+        self.exclusions = Some(exclusions);
+        self
+    }
+
     pub fn new(pods: &[(String, String)], timeout: Duration) -> Result<Self, String> {
         let mut map = BTreeMap::new();
         for (id, base) in pods {
@@ -267,14 +281,25 @@ impl WfOpsExecutor {
             pods: map,
             http,
             timeout,
+            exclusions: None,
         })
     }
 
     /// Rendezvous pod for this tenant/worker — identical to the
     /// delivery assignment (`assign.rs`), so the call lands on the
-    /// vrt-host actually serving this generation.
+    /// of-host actually serving this generation.
     fn pod_for(&self, tenant_id: &str, worker_id: &str) -> Option<String> {
-        let ids: Vec<String> = self.pods.keys().cloned().collect();
+        let excluded = self
+            .exclusions
+            .as_ref()
+            .map(|e| e.excluded())
+            .unwrap_or_default();
+        let ids: Vec<String> = self
+            .pods
+            .keys()
+            .filter(|p| !excluded.contains(*p))
+            .cloned()
+            .collect();
         crate::assign::rendezvous_pick(tenant_id, worker_id, &ids).map(|s| s.to_string())
     }
 
@@ -490,7 +515,7 @@ impl WfOpsExecutor {
         let Some(base) = self.pods.get(&pod_id).cloned() else {
             return fail(op, "no pod available");
         };
-        // No token crosses this channel — vrt-host injects it at the
+        // No token crosses this channel — of-host injects it at the
         // `/v1/wfops` hop from the serving spec's HMAC map.
         let req = serde_json::json!({
             "tenantId": tenant_id,
@@ -519,7 +544,7 @@ impl WfOpsExecutor {
     }
 }
 
-/// HTTP source/sink for `/vrt/cell-ops` — same auth and page shape as
+/// HTTP source/sink for `/of/cell-ops` — same auth and page shape as
 /// the D1 ops channel (re-declared here because the row shape differs:
 /// `workerId` instead of `databaseId`, TEXT kind).
 pub struct HttpCellOpsSource {
@@ -548,7 +573,7 @@ impl HttpCellOpsSource {
     ) -> Result<Self, String> {
         let url = reqwest::Url::parse(base_url)
             .map_err(|e| format!("cell-ops base: {e}"))?
-            .join(&format!("api/internal/clusters/{cell_id}/vrt/cell-ops"))
+            .join(&format!("api/internal/clusters/{cell_id}/of/cell-ops"))
             .map_err(|e| format!("cell-ops url: {e}"))?
             .to_string();
         let http = reqwest::Client::builder()
@@ -592,7 +617,7 @@ impl HttpCellOpsAckSink {
     ) -> Result<Self, String> {
         let url = reqwest::Url::parse(base_url)
             .map_err(|e| format!("cell-ops base: {e}"))?
-            .join(&format!("api/internal/clusters/{cell_id}/vrt/cell-ops/ack"))
+            .join(&format!("api/internal/clusters/{cell_id}/of/cell-ops/ack"))
             .map_err(|e| format!("cell-ops url: {e}"))?
             .to_string();
         let http = reqwest::Client::builder()
@@ -643,6 +668,17 @@ pub fn is_pure_read_kind(kind: &str) -> bool {
         || kind == crate::ae_query::AE_QUERY_KIND
 }
 
+/// Explicit workflow-op kind set. Anything outside this list is unknown
+/// to the workflow engine and must stay PENDING for a newer cell rather
+/// than fall into `WfOpsExecutor`'s honest-but-terminal "unknown op
+/// kind" failure.
+pub fn is_wf_kind(kind: &str) -> bool {
+    matches!(
+        kind,
+        "WF_CREATE" | "WF_GET" | "WF_ACTION" | "WF_DELETE" | "WF_EVENT"
+    )
+}
+
 pub async fn wfops_tick(
     source: &HttpCellOpsSource,
     sink: &HttpCellOpsAckSink,
@@ -650,13 +686,17 @@ pub async fn wfops_tick(
     d1_exec: Option<&crate::d1ops::D1OpsExecutor>,
     storage_exec: Option<&crate::storagepurge::StoragePurgeExecutor>,
     cache_exec: Option<&crate::cachepurge::CachePurgeExecutor>,
+    pod_exec: Option<&crate::pod_exclusion::PodExclusionExecutor>,
     kv_exec: Option<&crate::kvops::KvOpsExecutor>,
     r2_exec: Option<&crate::r2ops::R2OpsExecutor>,
     queue_exec: Option<&crate::queueops::QueueOpsExecutor>,
     ae_spawner: Option<&crate::ae_query::AeQuerySpawner>,
+    cronrun_exec: Option<&crate::cronrun::CronRunExecutor>,
+    browser_run_exec: Option<&crate::browserops::BrowserRunExecutor>,
     seen: &mut crate::execset::SeenSet,
     executed: &mut ExecutedSet,
     desired: Option<&snapshot_protocol::compute_desired::ComputeDesired>,
+    desired_expires_at: Option<DateTime<Utc>>,
     order: &crate::d1ops::D1OrderGuard,
     limit: u32,
 ) -> Result<usize, String> {
@@ -736,6 +776,12 @@ pub async fn wfops_tick(
                     Some(x) => x.execute(op).await,
                     None => continue,
                 },
+                // DO failover: operator pod exclusion/readmission. No
+                // executor ⇒ stays PENDING (fail closed).
+                k if crate::pod_exclusion::is_pod_exclusion_kind(k) => match pod_exec {
+                    Some(x) => x.execute(op),
+                    None => continue,
+                },
                 // KV1: namespace data ops — routed to the shared
                 // KvDataBackend executor; never to the wf fallback.
                 k if crate::kvops::is_kv_kind(k) => match kv_exec {
@@ -748,10 +794,21 @@ pub async fn wfops_tick(
                     Some(x) => x.execute(op).await,
                     None => continue,
                 },
-                // Q-PUB: control-plane queue publish — signed vrt-sql
+                // Q-PUB: control-plane queue publish — signed of-sql
                 // send with deterministic ids; never the wf fallback.
                 k if crate::queueops::is_queueop_kind(k) => match queue_exec {
                     Some(x) => x.execute(op).await,
+                    None => continue,
+                },
+                // BROWSER_RUN: tenant-ingress runner bridge. No executor ⇒
+                // remains pending; never fall into the workflow fallback.
+                // `Defer` likewise proves no browser action was consumed
+                // (authority or loopback ingress not yet converged).
+                k if crate::browserops::is_browser_run_kind(k) => match browser_run_exec {
+                    Some(x) => match x.execute(op, desired, desired_expires_at).await {
+                        crate::browserops::BrowserRunExecution::Terminal(a) => a,
+                        crate::browserops::BrowserRunExecution::Defer => continue,
+                    },
                     None => continue,
                 },
                 // K2 stream data ops — same signed data plane as D1
@@ -769,10 +826,26 @@ pub async fn wfops_tick(
                     }
                     None => continue,
                 },
-                _ => match wf_exec {
+                // CRON_RUN: manual "Run now" — lease-gated, journaled
+                // like every mutating op. `Defer` means the executor
+                // proved nothing was consumed (not leader / host not yet
+                // dispatchable), so the op is re-pulled until expiry.
+                crate::cronrun::CRON_RUN_KIND => match cronrun_exec {
+                    Some(x) => match x.execute(op, desired, desired_expires_at).await {
+                        crate::cronrun::CronRunExecution::Terminal(a) => a,
+                        crate::cronrun::CronRunExecution::Defer => continue,
+                    },
+                    None => continue,
+                },
+                // Workflow kinds are explicit. Any other unknown/future
+                // kind remains PENDING untouched — old cells must not
+                // consume a newer control plane's op merely because a
+                // workflow executor happens to be wired.
+                k if is_wf_kind(k) => match wf_exec {
                     Some(w) => w.execute(op, desired).await,
                     None => continue,
                 },
+                _ => continue,
             };
             // record() is per-op durable (journal append + sync_data) —
             // a crash anywhere after this line replays the stored
@@ -879,9 +952,9 @@ mod tests {
             w.write(&batch).unwrap();
             w.close().unwrap();
         }
-        let store: std::sync::Arc<dyn vrt_objstore::ObjectStore> =
-            std::sync::Arc::new(vrt_objstore::MemoryStore::new());
-        let seg = vrt_securefs::segment_encode("t1");
+        let store: std::sync::Arc<dyn of_objstore::ObjectStore> =
+            std::sync::Arc::new(of_objstore::MemoryStore::new());
+        let seg = of_securefs::segment_encode("t1");
         store
             .put(
                 &format!("ae/{seg}/weather/dt=2026-01-02/part-abc-0.parquet"),
@@ -971,9 +1044,13 @@ mod tests {
             None,
             None,
             None,
+            None,
             Some(&spawner),
+            None,
+            None,
             &mut seen,
             &mut executed,
+            None,
             None,
             &guard,
             8,
@@ -1062,7 +1139,7 @@ mod tests {
                     "workerId": WORKER,
                     "name": "orders",
                     "activeVersion": {
-                        "versionId": "vrt_v1",
+                        "versionId": "of_v1",
                         "artifactDigest": "a".repeat(64),
                         "compatibilityDate": "2024-01-01",
                         "compatibilityFlags": []
@@ -1101,6 +1178,32 @@ mod tests {
             Duration::from_millis(400),
         )
         .unwrap()
+    }
+
+    #[test]
+    fn pod_for_skips_excluded_pods() {
+        let pods: Vec<(String, String)> = (0..3)
+            .map(|i| (format!("pod-{i}"), "http://127.0.0.1:1".to_string()))
+            .collect();
+        let ex = std::sync::Arc::new(crate::pod_exclusion::PodExclusions::open(None).unwrap());
+        let exec = WfOpsExecutor::new(&pods, Duration::from_millis(400))
+            .unwrap()
+            .with_exclusions(ex.clone());
+        let ids: Vec<String> = pods.iter().map(|p| p.0.clone()).collect();
+        for w in 0..20 {
+            let w = format!("w{w}");
+            let before = exec.pod_for("t", &w).unwrap();
+            ex.exclude(&before, &ids).unwrap();
+            let after = exec.pod_for("t", &w).unwrap();
+            assert_ne!(before, after);
+            // Matches what assignment picks over the live set.
+            let live: Vec<String> = ids.iter().filter(|p| **p != before).cloned().collect();
+            assert_eq!(
+                after,
+                crate::assign::rendezvous_pick("t", &w, &live).unwrap()
+            );
+            ex.readmit(&before, &ids).unwrap();
+        }
     }
 
     #[test]
@@ -1570,7 +1673,7 @@ mod tests {
     /// W3-r4: the facade's 504 `{error:"instance.create_unconfirmed"}`
     /// (confirm budget exhausted) must surface as a FAILED ack whose
     /// error carries the typed code verbatim — the control plane maps
-    /// it to VRT_WF_CREATE_UNCONFIRMED. Typed errors never transport-
+    /// it to OF_WF_CREATE_UNCONFIRMED. Typed errors never transport-
     /// retry (only one stub accept is wired).
     #[tokio::test]
     async fn create_unconfirmed_maps_to_failed_ack() {
@@ -1597,15 +1700,15 @@ mod tests {
     }
 
     /// Scale-to-zero: the host's typed wake failures (503 +
-    /// `VRT_WFOPS_WAKE_*`) are terminal FAILED acks, never transport
+    /// `OF_WFOPS_WAKE_*`) are terminal FAILED acks, never transport
     /// retries (only one stub accept is wired, so a retry would surface
     /// as a `transport:` error instead of the code).
     #[tokio::test]
     async fn typed_wake_errors_are_not_retried() {
         for code in [
-            "VRT_WFOPS_WAKE_TIMEOUT",
-            "VRT_WFOPS_WAKE_FAILED",
-            "VRT_WFOPS_WAKE_CAPACITY",
+            "OF_WFOPS_WAKE_TIMEOUT",
+            "OF_WFOPS_WAKE_FAILED",
+            "OF_WFOPS_WAKE_CAPACITY",
         ] {
             let body: &'static str = Box::leak(
                 format!(r#"{{"error":{{"code":"{code}","message":"m"}}}}"#).into_boxed_str(),

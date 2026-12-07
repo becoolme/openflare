@@ -9,7 +9,7 @@
 // ── bounded in-isolate index cache (per manifestDigest) ─────────────
 export const MAX_INDEX_ENTRIES = 8;
 export const MAX_INDEX_BYTES = 4 * 1024 * 1024;
-// Wire pairing with vrt-provider `MAX_ROUTE_INDEX_PATHS`
+// Wire pairing with of-provider `MAX_ROUTE_INDEX_PATHS`
 // (assets.rs): both sides apply the same 4096-path bound — the
 // provider short-circuits with `tooLarge` instead of streaming a
 // multi-MB path list, and this side treats any index exceeding the
@@ -18,7 +18,7 @@ export const MAX_INDEX_PATHS = 4096;
 /// `_redirects` cap (2,000 static + 100 dynamic).
 export const MAX_REDIRECTS = 2100;
 /// `_routes.json` cap: 100 include+exclude rules, 100 characters each
-/// (Cloudflare Pages limits; mirrored by `vrt-provider/assets_routes.rs`).
+/// (Cloudflare Pages limits; mirrored by `of-provider/assets_routes.rs`).
 export const MAX_ROUTES_RULES = 100;
 export const MAX_ROUTE_RULE_CHARS = 100;
 
@@ -248,7 +248,7 @@ export function globMatch(rules: RegExp[], path: string): boolean {
 }
 
 // Percent-decode one path segment — mirror of Miniflare `decodePath`
-// (assets.worker.js:1057–1062) and vrt-provider `decode_segment`:
+// (assets.worker.js:1057–1062) and of-provider `decode_segment`:
 // malformed escapes or non-UTF-8 decodes keep the raw segment.
 export function decodeSegment(seg: string): string {
   try {
@@ -258,7 +258,7 @@ export function decodeSegment(seg: string): string {
   }
 }
 
-// Mirror of vrt-provider normalize_asset_path — identical byte rules:
+// Mirror of of-provider normalize_asset_path — identical byte rules:
 // decode each segment FIRST (manifest stores decoded file paths), then
 // structural checks.
 export function normalizePath(raw: string): string | null {
@@ -293,7 +293,7 @@ export function validBasePath(value: string): boolean {
     .every((seg) => seg !== "" && seg !== "." && seg !== "..");
 }
 
-// Mirror of vrt-provider `strip_base` (workers-shared
+// Mirror of of-provider `strip_base` (workers-shared
 // `asset-worker/src/utils/base-path.ts`). `base` is always canonical.
 // Out-of-base paths return null; the base root maps to `/`.
 export function stripBase(publicDecoded: string, base: string): string | null {
@@ -308,7 +308,7 @@ export function stripBase(publicDecoded: string, base: string): string | null {
   return null;
 }
 
-// Mirror of vrt-provider `html_intent`: the per-mode candidate order
+// Mirror of of-provider `html_intent`: the per-mode candidate order
 // plus `safeRedirect` validation, so the router's existence decision
 // matches what the provider actually serves. Asset identity is the
 // request path (the route index carries no digests): a canonical
@@ -652,7 +652,7 @@ function compileRule(rule: string): RegExp | undefined {
   }
 }
 
-/// Compile `VRT_ROUTER_CFG` once per value. Returns undefined for ANY
+/// Compile `OF_ROUTER_CFG` once per value. Returns undefined for ANY
 /// malformed cfg — unreadable JSON, bad rule shapes, or a missing/
 /// non-sha256 `manifestDigest` (config corruption — the router is only
 /// emitted for manifests carrying the digest, so absence is never

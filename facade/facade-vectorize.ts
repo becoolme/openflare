@@ -4,7 +4,7 @@
 // deleteByIds), injects signed props identity, and forwards to the
 // provider's vectorize route (facade → provider → sqlite-vec index).
 //
-// Trust boundary (T37 precedent): every inbound `x-vrt-*`/
+// Trust boundary (T37 precedent): every inbound `x-of-*`/
 // `x-open-compute-*` header is user-controlled and MUST be stripped;
 // identity comes only from host-injected ctx.props. The index id
 // never rides the request — routing uses props.bindingId only; the

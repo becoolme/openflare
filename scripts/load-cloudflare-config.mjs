@@ -9,9 +9,9 @@
 // stderr (single-line JSON) + non-zero exit:
 //   2  the config did not parse against CloudflareConfigSchema
 //   3  loading/evaluating the config failed (bad import, unsupported Node)
-//   64 invalid command line (never seen by vrt itself)
+//   64 invalid command line (never seen by of itself)
 //
-// The caller (`vrt-local/src/project_cfg.rs`) runs this as a restricted
+// The caller (`of-local/src/project_cfg.rs`) runs this as a restricted
 // child process: fixed cwd, cleared environment allowlist, timeout, and a
 // stdout cap. This script never logs the config's values -- zod issues are
 // projected to `code`/`path`/`message` only, and messages are truncated.
@@ -33,7 +33,7 @@ const CONFIG_EXTENSIONS = new Set([".ts", ".mts", ".cts", ".js", ".mjs", ".cjs"]
 // anything older instead of silently falling back to an unsupported path.
 const MIN_NODE = [22, 15];
 
-// stdout/stderr are read by vrt's Rust side, so they must be fully written
+// stdout/stderr are read by of's Rust side, so they must be fully written
 // before exit: `process.exit()` can drop queued stream writes, while
 // `writeSync` cannot.
 function writeOut(text) {
@@ -59,7 +59,7 @@ function truncate(message) {
 }
 
 function usage(message) {
-  emitError("VRT_CONFIG_LOADER_USAGE", message);
+  emitError("OF_CONFIG_LOADER_USAGE", message);
   process.exit(64);
 }
 
@@ -129,7 +129,7 @@ async function main() {
   }
   if (!nodeIsSupported()) {
     emitError(
-      "VRT_CONFIG_LOADER_FAILED",
+      "OF_CONFIG_LOADER_FAILED",
       `cloudflare.config evaluation needs Node >= ${MIN_NODE.join(".")} (module.registerHooks); running ${process.versions.node}`,
     );
     process.exit(3);
@@ -140,7 +140,7 @@ async function main() {
     api = await import("@cloudflare/config");
   } catch (error) {
     emitError(
-      "VRT_CONFIG_LOADER_FAILED",
+      "OF_CONFIG_LOADER_FAILED",
       `@cloudflare/config is not resolvable from ${absolute} -- install it in the project (${error?.code ?? error?.message ?? "import failed"})`,
     );
     process.exit(3);
@@ -149,7 +149,7 @@ async function main() {
   try {
     api.registerConfigHooks();
   } catch (error) {
-    emitError("VRT_CONFIG_LOADER_FAILED", `registerConfigHooks failed: ${error?.message ?? error}`);
+    emitError("OF_CONFIG_LOADER_FAILED", `registerConfigHooks failed: ${error?.message ?? error}`);
     process.exit(3);
   }
 
@@ -157,7 +157,7 @@ async function main() {
   try {
     loaded = await api.loadAndParseConfig(absolute, { mode, isPreview });
   } catch (error) {
-    emitError("VRT_CONFIG_LOADER_FAILED", `loading the config failed: ${error?.message ?? error}`);
+    emitError("OF_CONFIG_LOADER_FAILED", `loading the config failed: ${error?.message ?? error}`);
     process.exit(3);
   }
 
@@ -165,7 +165,7 @@ async function main() {
     const issues = projectIssues(loaded?.result?.error);
     const first = issues[0];
     emitError(
-      "VRT_CONFIG_INVALID",
+      "OF_CONFIG_INVALID",
       first?.path ? `${first.path}: ${first.message}` : (first?.message ?? "config did not parse"),
       issues,
     );
@@ -176,17 +176,17 @@ async function main() {
   try {
     raw = api.convertToWranglerConfig(loaded.result.data);
   } catch (error) {
-    emitError("VRT_CONFIG_LOADER_FAILED", `convertToWranglerConfig failed: ${error?.message ?? error}`);
+    emitError("OF_CONFIG_LOADER_FAILED", `convertToWranglerConfig failed: ${error?.message ?? error}`);
     process.exit(3);
   }
 
-  // Sorted for deterministic output: vrt ignores the list today, but a
+  // Sorted for deterministic output: of ignores the list today, but a
   // stable order keeps the helper's contract testable.
   const dependencies = [...(loaded.dependencies ?? [])].map(String).sort();
   writeOut(`${JSON.stringify({ raw, dependencies })}\n`);
 }
 
 main().catch((error) => {
-  emitError("VRT_CONFIG_LOADER_FAILED", `unexpected loader failure: ${error?.message ?? error}`);
+  emitError("OF_CONFIG_LOADER_FAILED", `unexpected loader failure: ${error?.message ?? error}`);
   process.exit(3);
 });

@@ -30,7 +30,7 @@ fn worker(worker_id: &str, cron_expr: Option<&str>) -> serde_json::Value {
         "workerId": worker_id,
         "name": worker_id,
         "activeVersion": {
-            "versionId": format!("vrt_{worker_id}"),
+            "versionId": format!("of_{worker_id}"),
             "artifactDigest": "a".repeat(64),
             "compatibilityDate": "2024-01-01",
             "compatibilityFlags": []
@@ -1398,8 +1398,8 @@ async fn terminal_4xx_ack_latches_observable_error_and_stops_retrying() {
 // ---------- T13/H1: netpolicy enforced inside reconcile, via the REAL
 // production construction path (`prod::build_controller`) ----------
 
-fn t13_policy() -> vrt_config::netpolicy::RuntimeNetPolicy {
-    use vrt_config::netpolicy::*;
+fn t13_policy() -> of_config::netpolicy::RuntimeNetPolicy {
+    use of_config::netpolicy::*;
     let peer = |ns: &str, k: &str, v: &str| SelectorPeer {
         namespace_labels: [("kubernetes.io/metadata.name".to_string(), ns.to_string())]
             .into_iter()
@@ -1407,9 +1407,9 @@ fn t13_policy() -> vrt_config::netpolicy::RuntimeNetPolicy {
         pod_labels: [(k.to_string(), v.to_string())].into_iter().collect(),
     };
     RuntimeNetPolicy {
-        policy_name: "vrt-runtime-egress".into(),
-        namespace: "vrt-runtime".into(),
-        pod_selector: [("app".to_string(), "vrt-host".to_string())]
+        policy_name: "of-runtime-egress".into(),
+        namespace: "of-runtime".into(),
+        pod_selector: [("app".to_string(), "of-host".to_string())]
             .into_iter()
             .collect(),
         ingress_peers: vec![peer("traefik", "app.kubernetes.io/name", "traefik")],
@@ -1419,7 +1419,7 @@ fn t13_policy() -> vrt_config::netpolicy::RuntimeNetPolicy {
         },
         dns_peer: peer("kube-system", "k8s-app", "kube-dns"),
         backends: vec![EgressBackend::Selector {
-            peer: peer("vrt-system", "app", "kvrocks"),
+            peer: peer("of-system", "app", "kvrocks"),
             port: NetPort {
                 protocol: Protocol::Tcp,
                 port: 6666,
@@ -1429,9 +1429,9 @@ fn t13_policy() -> vrt_config::netpolicy::RuntimeNetPolicy {
             protocol: Protocol::Tcp,
             port: 443,
         }],
-        pod_cidrs: vec![vrt_config::netpolicy::Cidr::parse("10.42.0.0/16").unwrap()],
-        service_cidrs: vec![vrt_config::netpolicy::Cidr::parse("10.43.0.0/16").unwrap()],
-        node_excepts: vec![vrt_config::netpolicy::Cidr::parse("203.0.113.10/32").unwrap()],
+        pod_cidrs: vec![of_config::netpolicy::Cidr::parse("10.42.0.0/16").unwrap()],
+        service_cidrs: vec![of_config::netpolicy::Cidr::parse("10.43.0.0/16").unwrap()],
+        node_excepts: vec![of_config::netpolicy::Cidr::parse("203.0.113.10/32").unwrap()],
         extra_excepts: vec![],
         ipv6_enabled: false,
     }
@@ -1461,10 +1461,15 @@ fn t13_config(netpolicy: bool) -> cell_controller::prod::ProdConfig {
         queue_dispatch: None,
         storage_purge: None,
         cache_purge: None,
+        browser_run: None,
         quotas: true,
         containers: false,
+        host_metrics: None,
+        host_metrics_mounts: vec![],
         container_registry_credentials: false,
+        standalone: None,
         report: None,
+        pod_auto_failover: None,
     }
 }
 
@@ -1551,7 +1556,7 @@ async fn egress_unconfirmed_blocks_delivery_and_never_acks_applied() {
 }
 
 /// MIG-8: a pod that PROVED tenant failures and then becomes
-/// UNOBSERVABLE (vrt-host restart → probe unreachable) must not be
+/// UNOBSERVABLE (of-host restart → probe unreachable) must not be
 /// read as "failures cleared" — the aggregate keeps the pod's last
 /// proven contribution, no false `APPLIED + tenantFailures: []` goes
 /// out, and the control plane's marks stay (2026-11-17 incident: the
@@ -1579,7 +1584,7 @@ async fn unobservable_pod_retains_failures_no_false_recovery() {
     assert_eq!(rig.ack.sent()[0].status, AckStatus::Partial);
     assert_eq!(rig.ack.sent()[0].reason.as_deref(), Some("tenant-failed"));
 
-    // vrt-host restarts — p1 is in the inventory but probes fail.
+    // of-host restarts — p1 is in the inventory but probes fail.
     rig.channel.set_probe_error("p1", PodError::Unreachable);
     rig.controller.probe_tick(now()).await;
     // The retained set is unchanged ⇒ NO report at all — critically

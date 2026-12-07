@@ -1,5 +1,5 @@
 /target
-# per-crate target dirs (test scratch, e.g. vrt-host/target/tmp-*)
+# per-crate target dirs (test scratch, e.g. of-host/target/tmp-*)
 */target/
 
 # Operator-provided workerd binaries consumed by Docker build context

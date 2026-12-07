@@ -63,7 +63,7 @@ pub const MAX_PREVIEWS_PER_WORKER: usize = 4;
 /// CF `limits.steps` bound — wrangler accepts positive ints; we cap
 /// conservatively (engine default is effectively unbounded).
 const MAX_WORKFLOW_STEPS: u32 = 100_000;
-/// 26-char lowercase alphanumeric id shared by queue/databaseId (vrt-sql path rules).
+/// 26-char lowercase alphanumeric id shared by queue/databaseId (of-sql path rules).
 fn valid_queue_id(id: &str) -> bool {
     id.len() == 26
         && id
@@ -77,6 +77,31 @@ pub const MAX_COMPAT_FLAGS: usize = 32;
 /// re-emit until the cell ACKs their revision, so a full list simply
 /// extends cleanup across revisions.
 pub const MAX_DELETIONS: usize = 256;
+/// Standalone containers: maximum container tombstones in one snapshot.
+pub const MAX_CONTAINER_DELETIONS: usize = 256;
+/// Standalone containers: maximum private networks (project
+/// environments) per tenant.
+pub const MAX_NETWORKS_PER_TENANT: usize = 64;
+/// Standalone containers: maximum standalone containers per tenant.
+pub const MAX_STANDALONE_CONTAINERS_PER_TENANT: usize = 128;
+/// Standalone containers: maximum replicas of one container.
+pub const MAX_STANDALONE_REPLICAS: u32 = 8;
+/// Standalone containers: maximum exposed ports per container.
+pub const MAX_STANDALONE_PORTS: usize = 16;
+/// Standalone containers: maximum env entries per container.
+pub const MAX_STANDALONE_ENV: usize = 128;
+/// Standalone containers: maximum bytes of one plaintext env value.
+pub const MAX_STANDALONE_ENV_VALUE_BYTES: usize = 32 * 1024;
+/// Standalone containers: maximum `command` + `args` entries.
+pub const MAX_STANDALONE_ARGV: usize = 64;
+/// Standalone containers: maximum bytes of one `command`/`args` entry.
+pub const MAX_STANDALONE_ARG_BYTES: usize = 4096;
+/// Standalone containers: maximum public routes per container.
+pub const MAX_STANDALONE_ROUTES: usize = 64;
+/// Standalone containers: maximum volumes per container.
+pub const MAX_STANDALONE_VOLUMES: usize = 8;
+/// Standalone containers: maximum bytes of a mount path / health path.
+pub const MAX_STANDALONE_PATH_BYTES: usize = 256;
 
 /// Maximum platform identifier length (same charset/length rule as the
 /// gateway's `valid_identifier`).
@@ -124,7 +149,7 @@ pub const MAX_OUTBOUND_CONNECTIONS: u32 = 1000;
 
 /// Platform default CPU budget (ms) — the value a worker that never
 /// declared `limits` carries. One source of truth for the control
-/// plane, `vrt-local` and `vrt-config` (a default that disagreed
+/// plane, `of-local` and `of-config` (a default that disagreed
 /// between them would silently turn into an enforced limit).
 pub const DEFAULT_CPU_MS: u32 = 50;
 /// Platform default isolate memory (MiB); matches Cloudflare's 128 MB
@@ -167,6 +192,15 @@ pub struct ComputeDesired {
     /// delayed until the cell binary understands tombstones).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub deletions: Vec<DeletionDesired>,
+
+    /// Standalone containers: signed container tombstones. Kept apart
+    /// from `deletions` on purpose — a `deletions` entry without
+    /// `workerId` is a WHOLE-TENANT DO purge, so a container tombstone
+    /// must never be expressible there. Omitted when empty so snapshots
+    /// without standalone containers stay byte-identical; old cells
+    /// reject the field (`deny_unknown_fields`, fail closed).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub container_deletions: Vec<ContainerDeletionDesired>,
 }
 
 /// Desired state for one tenant (platform team) on the cell.
@@ -189,6 +223,19 @@ pub struct TenantDesired {
     /// `deny_unknown_fields` (fail closed).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub flagship_apps: Vec<FlagshipAppDesired>,
+
+    /// Standalone containers: private networks (one per project
+    /// environment) this tenant runs on the cell. Workers opt in via
+    /// `WorkerDesired.networkId`; every standalone container names one.
+    /// Omitted when empty (old cells reject the field — fail closed).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub networks: Vec<NetworkDesired>,
+
+    /// Standalone containers: long-running image deployments (not DO
+    /// backed). Run by the cell's standalone runner, never by of-host.
+    /// Omitted when empty (old cells reject the field — fail closed).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub standalone_containers: Vec<StandaloneContainerDesired>,
 }
 
 /// One Flagship app — the `app_id` a `flagship` binding resolves to.
@@ -229,6 +276,232 @@ pub struct DeletionDesired {
     /// confirmed the deletion — lets cells ignore tombstones
     /// replayed from snapshots older than their last applied one.
     pub revision: u64,
+}
+
+/// Standalone containers: one signed container tombstone.
+/// - `volumeId` absent → stop and remove the container's instances and
+///   sockets; its named volumes are RETAINED;
+/// - `volumeId` present → purge exactly that named volume.
+///
+/// A container merely absent from `standaloneContainers` is stopped but
+/// never has data destroyed — only a tombstone may delete a volume.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ContainerDeletionDesired {
+    /// Tenant (team) the container belonged to.
+    pub tenant_id: String,
+    /// Standalone container identifier.
+    pub container_id: String,
+    /// Named volume to purge; absent = container-only removal.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub volume_id: Option<String>,
+    /// Revision in which the control plane confirmed the deletion.
+    pub revision: u64,
+}
+
+/// Standalone containers: one tenant private network (a project
+/// environment). Workers and containers sharing a `networkId` may reach
+/// each other; nothing else can.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct NetworkDesired {
+    /// Network identifier, identifier charset; unique per tenant.
+    pub network_id: String,
+    /// Outbound policy for containers on this network.
+    pub egress: EgressMode,
+}
+
+/// File name of one network's internal ingress socket
+/// (containers-unified-design §5.3): `net-<20 hex>.sock`.
+///
+/// of-host listens on it (under its ingress dir) and dispatches only to the
+/// tenant's Workers on that network; `of-container-gateway` connects to it
+/// for container → Worker calls. A hash keeps tenant input out of the path
+/// and the full path under the 108-byte `sun_path` limit.
+pub fn network_ingress_socket_name(tenant_id: &str, network_id: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let mut hasher = Sha256::new();
+    for part in ["network-ingress", tenant_id, network_id] {
+        hasher.update(part.as_bytes());
+        hasher.update([0u8]);
+    }
+    format!("net-{}.sock", &hex::encode(hasher.finalize())[..20])
+}
+
+/// Container egress policy for one network.
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub enum EgressMode {
+    /// Public internet only — private/link-local/metadata ranges stay
+    /// blocked by the runner's firewall regardless.
+    Internet,
+    /// No outbound connectivity beyond the network itself.
+    None,
+}
+
+/// Standalone containers: one long-running image deployment.
+///
+/// Privileges are deliberately NOT representable: there is no field for
+/// capabilities, privileged mode, devices, host paths, host ports,
+/// pid/ipc/uts/cgroup namespaces, runtime or user. The runner applies
+/// the platform's fixed hardened profile to every container.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct StandaloneContainerDesired {
+    /// Stable container identifier, identifier charset; unique per cell.
+    pub container_id: String,
+    /// DNS label (`^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$`), unique per
+    /// `networkId` — the in-network service name.
+    pub name: String,
+    /// Network the container joins; must be declared in the tenant's
+    /// `networks`.
+    pub network_id: String,
+    /// Opaque deployment identifier — any change triggers a rolling
+    /// replace (a restart is a new deployment id).
+    pub deployment_id: String,
+    /// Image reference pinned by `@sha256:<64 hex>` digest.
+    pub image: String,
+    /// Registry credential reference (render-inputs credentials).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image_credential_ref: Option<String>,
+    /// Entrypoint override; absent = image default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command: Option<Vec<String>>,
+    /// Command arguments override; absent = image default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub args: Option<Vec<String>>,
+    /// Environment: plaintext values or secret references.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub env: Vec<ContainerEnvDesired>,
+    /// Exposed ports (1..=16), names unique.
+    pub ports: Vec<ContainerPortDesired>,
+    /// Public hostnames routed to a port; unique across every worker
+    /// and container route in the snapshot.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub routes: Vec<ContainerRouteDesired>,
+    /// Per-replica resources (same bounds as worker containers).
+    pub instance: ContainerInstanceDesired,
+    /// Replica count, 1..=8; must be 1 when `volumes` is non-empty.
+    pub replicas: u32,
+    /// Readiness/liveness probe; absent = running counts as ready.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub health_check: Option<ContainerHealthCheckDesired>,
+    /// Named persistent volumes.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub volumes: Vec<ContainerVolumeDesired>,
+    /// Restart behaviour after the process exits.
+    pub restart_policy: ContainerRestartPolicy,
+    /// Mount the image root filesystem read-only.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub readonly_rootfs: bool,
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
+/// One container env entry: exactly one of `value` / `secretRef`.
+/// `asFile` (secret only) mounts the secret at `/run/secrets/<NAME>`
+/// (tmpfs, 0400) instead of exporting it as a variable.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ContainerEnvDesired {
+    /// POSIX env name `[A-Za-z_][A-Za-z0-9_]*`.
+    pub name: String,
+    /// Plaintext value.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub value: Option<String>,
+    /// Secret reference into render-inputs (`ctrsec:<containerId>:<NAME>`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub secret_ref: Option<String>,
+    /// Deliver the secret as a file instead of a variable.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub as_file: bool,
+}
+
+/// One exposed container port.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ContainerPortDesired {
+    /// Port name, lowercase DNS label; unique per container.
+    pub name: String,
+    /// Port inside the container, 1..=65535.
+    pub container_port: u16,
+    /// Application protocol.
+    pub protocol: ContainerPortProtocol,
+}
+
+/// Application protocol of an exposed port.
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub enum ContainerPortProtocol {
+    /// HTTP/1.1 (ingress, `containerService` bindings).
+    Http,
+}
+
+/// One public hostname routed to a container port.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ContainerRouteDesired {
+    /// Public hostname.
+    pub hostname: String,
+    /// Target port name (must be declared in `ports`).
+    pub port_name: String,
+}
+
+/// Container health probe.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ContainerHealthCheckDesired {
+    /// Probe kind.
+    pub kind: HealthCheckKind,
+    /// Probed port name (must be declared in `ports`).
+    pub port_name: String,
+    /// HTTP path (http only), must start with `/`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    /// Seconds between probes, 1..=300.
+    pub interval_secs: u32,
+    /// Probe timeout seconds, 1..=60 and <= interval.
+    pub timeout_secs: u32,
+    /// Consecutive failures before unhealthy, 1..=10.
+    pub retries: u32,
+    /// Grace period after start, 0..=600.
+    pub start_period_secs: u32,
+}
+
+/// Health probe kind.
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub enum HealthCheckKind {
+    /// `GET <path>` expecting 2xx/3xx.
+    Http,
+    /// TCP connect succeeds.
+    Tcp,
+}
+
+/// One named persistent volume mount.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ContainerVolumeDesired {
+    /// Volume identifier, identifier charset; unique per container.
+    pub volume_id: String,
+    /// Absolute, normalized mount path; not `/` and not under
+    /// `/proc`, `/sys`, `/dev` or `/run/secrets`.
+    pub mount_path: String,
+    /// Mount read-only.
+    #[serde(default)]
+    pub read_only: bool,
+}
+
+/// Restart policy for a standalone container.
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub enum ContainerRestartPolicy {
+    /// Always restart.
+    Always,
+    /// Restart only on non-zero exit.
+    OnFailure,
 }
 
 /// Workers Cache enablement for one worker (Cloudflare `[cache]`).
@@ -331,7 +604,7 @@ pub struct WorkerDesired {
     pub tail_consumers: Vec<TailConsumerDesired>,
 
     /// Observability (`[observability]`) — Worker Logs gates +
-    /// head sampling applied by the platform `vrt-tail` collector.
+    /// head sampling applied by the platform `of-tail` collector.
     /// Skipped when absent so snapshots without the table stay
     /// byte-identical (old cells reject the field via
     /// `deny_unknown_fields` — fail closed).
@@ -379,6 +652,13 @@ pub struct WorkerDesired {
     /// as production).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub preview: Option<PreviewDesired>,
+
+    /// Standalone containers: the tenant network (project environment)
+    /// this worker belongs to. Required for `containerService` bindings.
+    /// Absent = legacy project-less worker; omitted when absent so
+    /// snapshots stay byte-identical (old cells reject it — fail closed).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub network_id: Option<String>,
 }
 
 /// PREVIEW: identity of the production worker a preview instance
@@ -405,7 +685,7 @@ pub struct ObservabilityDesired {
     pub enabled: bool,
     /// Logs sub-gate (`observability.logs.enabled`, default true).
     /// `enabled && logsEnabled == false` => no collection at all —
-    /// the cell emits no `vrt-tail` collector for the worker.
+    /// the cell emits no `of-tail` collector for the worker.
     pub logs_enabled: bool,
     /// Head sampling rate in parts-per-million [0,1_000_000]
     /// (`logs.headSamplingRate`, with the deprecated top-level alias
@@ -479,11 +759,11 @@ pub enum BindingDesired {
     Service(ServiceBinding),
     /// Static assets manifest, content-addressed by digest.
     Assets(AssetsBinding),
-    /// D1-style SQLite database (vrt-sql data plane, T34).
+    /// D1-style SQLite database (of-sql data plane, T34).
     D1(D1Binding),
-    /// Queue producer binding (vrt-sql QueueBackend, T37).
+    /// Queue producer binding (of-sql QueueBackend, T37).
     Queue(QueueBinding),
-    /// K2 durable event-log produce binding (vrt-sql K2Backend) —
+    /// K2 durable event-log produce binding (of-sql K2Backend) —
     /// `env.<name>.send(records)` per the CF K2 public contract.
     K2(K2Binding),
     /// `{"type":"sendEmail"}` — Email Sending binding
@@ -553,6 +833,16 @@ pub enum BindingDesired {
     /// version, and keeping it there preserves content-addressed
     /// version dedup.
     VersionMetadata(VersionMetadataBinding),
+    /// `{"type":"ai"}` — CF Workers AI binding (`env.<name>` is the
+    /// upstream `Ai` API: `run`/`models`). Rendered as `wrapped` →
+    /// `cloudflare-internal:ai-api` → `facade-ai` → the provider's AI
+    /// route, which relays inference through the configured upstream
+    /// adapter (OpenAI-compatible endpoint — OpenRouter, a Cloudflare
+    /// AI Gateway, or any compatible API). The binding carries no
+    /// resource reference and no upstream config: the upstream choice
+    /// and credentials live in provider config, never in signed
+    /// desired state (send-email precedent).
+    Ai(AiBinding),
     /// `{"type":"browser"}` — CF Browser Rendering (`env.<name>` is the
     /// `Fetcher` `@cloudflare/puppeteer` drives: `/v1/devtools/browser`
     /// acquire/attach, `/v1/sessions|history|limits`). Rendered as a
@@ -560,6 +850,23 @@ pub enum BindingDesired {
     /// `BrowserBinding`), which bridges the protocol onto the vendored
     /// kitesurf engine — no provider resource.
     Browser(BrowserBinding),
+    /// `{"type":"containerService"}` — HTTP fetcher to a standalone
+    /// container port on the SAME tenant network. Rendered as an
+    /// `external` service to the runner's per-port unix socket.
+    ContainerService(ContainerServiceBinding),
+}
+
+/// `{"type":"containerService"}` — see [`BindingDesired::ContainerService`].
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ContainerServiceBinding {
+    /// Binding name (`env.<name>`), JS identifier.
+    pub name: String,
+    /// Target standalone container; same tenant AND same `networkId`.
+    pub container_id: String,
+    /// Target port name; absent = the container's first http port.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub port_name: Option<String>,
 }
 
 /// `{"type":"browser"}` — see [`BindingDesired::Browser`]. `name` is the
@@ -570,6 +877,20 @@ pub enum BindingDesired {
 pub struct BrowserBinding {
     /// Binding name (`env.<name>`), JS identifier.
     pub name: String,
+}
+
+/// `{"type":"ai"}` — see [`BindingDesired::Ai`]. The binding carries the
+/// CF access grant only: which upstream the inference relays to (and
+/// every credential for it) is provider/cell configuration, never part
+/// of the signed version — a worker can never redirect or rekey the
+/// upstream from a deploy.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct AiBinding {
+    /// Binding name (`env.<name>`), JS identifier.
+    pub name: String,
+    /// Access grant for this binding (`read` = inference permission).
+    pub permissions: BindingPermissions,
 }
 
 /// `{"type":"flagship"}` — see [`BindingDesired::Flagship`].
@@ -682,10 +1003,10 @@ pub struct R2Binding {
 pub struct PgBinding {
     /// Binding name (`env.<name>`), JS identifier.
     pub name: String,
-    /// `vrtpg:<databaseTenantId>` — server-minted tenant reference;
+    /// `ofpg:<databaseTenantId>` — server-minted tenant reference;
     /// ownership is assigned control-plane-side, never by the worker.
     pub database_id: String,
-    /// P1: render-inputs credential key (`vrtpgcred:<id>`). Reference
+    /// P1: render-inputs credential key (`ofpgcred:<id>`). Reference
     /// only — the token travels out-of-band in pg-credentials.json.
     /// Cells predating P1 reject this field via `deny_unknown_fields`
     /// (fail closed); serde default keeps pre-P1 snapshots loadable.
@@ -701,18 +1022,18 @@ pub struct PgBinding {
 /// host is the platform-minted `syntheticHost` — an unresolvable name
 /// routed by the egress layer to the internal TCP target provider.
 /// Real credentials never enter the isolate; `credentialRef` keys the
-/// provider-held credential payload (same `vrtpgcred:` channel as PG).
+/// provider-held credential payload (same `ofpgcred:` channel as PG).
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct HyperdriveBinding {
     /// Binding name (`env.<name>`), JS identifier.
     pub name: String,
-    /// Server-minted binding identity (`vrthd:<tenantId>:<name>`).
+    /// Server-minted binding identity (`ofhd:<tenantId>:<name>`).
     pub binding_id: String,
-    /// Synthetic internal hostname (`hd<hex24>.hyperdrive.vrt.internal`)
+    /// Synthetic internal hostname (`hd<hex24>.hyperdrive.of.internal`)
     /// the egress policy routes to the internal TCP provider.
     pub synthetic_host: String,
-    /// Render-inputs credential key (`vrtpgcred:<id>`). Reference only.
+    /// Render-inputs credential key (`ofpgcred:<id>`). Reference only.
     pub credential_ref: String,
     /// Access grant for this binding.
     pub permissions: BindingPermissions,
@@ -753,7 +1074,7 @@ pub struct ServiceBinding {
     /// Named `WorkerEntrypoint` export of the target worker (wrangler
     /// `services[].entrypoint`). Absent = the default export; absent is
     /// also omitted on the wire, so legacy snapshots keep their bytes.
-    /// JS identifier; `default` and the platform-reserved `Vrt`/`vrt`
+    /// JS identifier; `default` and the platform-reserved `Of`/`of`
     /// prefix are rejected (one canonical form for the default export,
     /// and no tenant binding onto a platform-injected entrypoint).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -794,15 +1115,23 @@ pub fn valid_service_props(props: &Value) -> bool {
 
 /// Prefix of entrypoint names the platform injects into tenant workers
 /// (e.g. the waitUntil probe). A tenant service binding may not name one.
-pub const RESERVED_ENTRYPOINT_PREFIXES: [&str; 2] = ["Vrt", "vrt"];
+/// The prefix is only reserved as a whole word: `OfWaituntilProbe`,
+/// `of_x` and bare `Of` are reserved, while ordinary words that merely
+/// start with the letters (`offer`, `Office`) stay available.
+pub const RESERVED_ENTRYPOINT_PREFIXES: [&str; 2] = ["Of", "of"];
+
+/// Whether `ep` starts with a reserved prefix used as a whole word, i.e.
+/// the prefix is not followed by a lowercase ASCII letter.
+pub fn is_reserved_entrypoint(ep: &str) -> bool {
+    RESERVED_ENTRYPOINT_PREFIXES.iter().any(|p| {
+        ep.strip_prefix(p)
+            .is_some_and(|rest| !rest.starts_with(|c: char| c.is_ascii_lowercase()))
+    })
+}
 
 /// Whether `ep` is an entrypoint a tenant service binding may target.
 pub fn valid_service_entrypoint(ep: &str) -> bool {
-    valid_binding_name(ep)
-        && ep != "default"
-        && !RESERVED_ENTRYPOINT_PREFIXES
-            .iter()
-            .any(|p| ep.starts_with(p))
+    valid_binding_name(ep) && ep != "default" && !is_reserved_entrypoint(ep)
 }
 
 /// `{"type":"d1"}` — server-assigned database identity + writer epoch.
@@ -813,20 +1142,25 @@ pub fn valid_service_entrypoint(ep: &str) -> bool {
 pub struct D1Binding {
     /// Binding name (`env.<name>`), JS identifier.
     pub name: String,
-    /// Server-side database id (`^[a-z0-9]{26}$`, validated in vrt-sql).
+    /// Server-side database id (`^[a-z0-9]{26}$`, validated in of-sql).
     pub database_id: String,
     /// Current writer epoch (advances on a manual promotion; providers sign
     /// every request with it and the writer rejects stale epochs).
     #[serde(default = "default_d1_epoch")]
     pub epoch: u64,
     /// Optional writer endpoint for this database. When present the provider
-    /// routes the writer attempt here instead of its static `vrtSql.addr`.
+    /// routes the writer attempt here instead of its static `ofSql.addr`.
     /// Published atomically with `epoch` so a promoted writer moves traffic in
     /// one signed revision.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub writer_addr: Option<String>,
     /// Access grant for this binding.
     pub permissions: BindingPermissions,
+    /// Operator-enabled D1 Query Insights detailed shape collection. Shape
+    /// text is literal-free but still schema-revealing, so it is explicit
+    /// signed desired state rather than an ambient periodic behavior.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub query_insights: bool,
 }
 
 fn default_d1_epoch() -> u64 {
@@ -1121,7 +1455,7 @@ pub struct ContainerNamedImageDesired {
 /// workflows Engine is a Durable Object class named `Engine` owned by
 /// an internal per-workflow service worker; `unique_key` is its
 /// server-minted storage identity (same HMAC domain as DO classes,
-/// `vrt-wf:` prefix) — NEVER user input. W7: `script_name` may
+/// `of-wf:` prefix) — NEVER user input. W7: `script_name` may
 /// point at ANOTHER same-tenant worker (`service_worker_id`,
 /// resolved server-side like [`DoBindingDesired::service_worker_id`]);
 /// the engine service, DO storage, loopback and ops facade then live
@@ -1259,7 +1593,7 @@ pub const MAX_RUN_WORKER_FIRST_RULES: usize = 100;
 pub const MAX_RUN_WORKER_FIRST_RULE_LEN: usize = 100;
 
 /// `base_path` canonical-form check — the desired protocol stores the
-/// workers-shared `normalizeBasePath` OUTPUT (vrt-local performs the
+/// workers-shared `normalizeBasePath` OUTPUT (of-local performs the
 /// normalization; anything malformed here is a corrupt snapshot):
 /// exactly `/`, or `/seg/…/seg/` with no empty/dot/dotdot segments,
 /// no `\`, no `?`/`#`, no `%`, no control bytes, ≤1024 bytes. Unicode
@@ -1568,6 +1902,22 @@ pub enum DesiredError {
     /// the serving version's secret values.
     #[error("preview instance must not bind secrets")]
     PreviewSecretBinding,
+
+    /// Standalone containers: a field of a standalone container (or
+    /// network) is outside its contract; payload is the field name.
+    #[error("invalid standalone container field: {0}")]
+    StandaloneContainer(&'static str),
+
+    /// Standalone containers: a `networkId` reference (worker or
+    /// container) names a network the tenant does not declare.
+    #[error("network is not declared by the tenant")]
+    NetworkScope,
+
+    /// Standalone containers: a `containerService` binding targets a
+    /// container outside the worker's tenant or network, a worker
+    /// without `networkId`, or an undeclared/non-http port.
+    #[error("container service binding target is not on the worker's network")]
+    ContainerServiceTarget,
 }
 
 impl DesiredError {
@@ -1603,6 +1953,9 @@ impl DesiredError {
             Self::PreviewRoutes => "DESIRED_PREVIEW_ROUTES",
             Self::PreviewSideEffects => "DESIRED_PREVIEW_SIDE_EFFECTS",
             Self::PreviewSecretBinding => "DESIRED_PREVIEW_SECRET_BINDING",
+            Self::StandaloneContainer(_) => "DESIRED_STANDALONE_CONTAINER",
+            Self::NetworkScope => "DESIRED_NETWORK_SCOPE",
+            Self::ContainerServiceTarget => "DESIRED_CONTAINER_SERVICE_TARGET",
         }
     }
 }
@@ -1694,6 +2047,7 @@ impl ComputeDesired {
         // too: queueId is a platform-wide unique namespace, so two teams' consumer
         // relations pointing at the same queueId must be a config error).
         let mut consumed_queues = HashSet::new();
+        let mut container_ids = HashSet::new();
         for tenant in &self.tenants {
             if !tenant_ids.insert(&tenant.tenant_id) {
                 return Err(DesiredError::Duplicate("tenantId"));
@@ -1735,6 +2089,22 @@ impl ComputeDesired {
                 worker.validate_crons()?;
                 worker.quotas.validate()?;
             }
+
+            // Standalone containers: networks, containers, their routes
+            // (sharing the snapshot-wide hostname set), and worker
+            // network membership.
+            let networks = tenant.validate_networks()?;
+            for worker in &tenant.workers {
+                if let Some(network_id) = &worker.network_id {
+                    if !valid_identifier(network_id, MAX_IDENTIFIER_LEN) {
+                        return Err(DesiredError::Identifier("networkId"));
+                    }
+                    if !networks.contains(network_id) {
+                        return Err(DesiredError::NetworkScope);
+                    }
+                }
+            }
+            tenant.validate_standalone_containers(&networks, &mut container_ids, &mut hostnames)?;
 
             // PREVIEW: preview instances ride in the same worker list (so
             // the renderer/supervisor/provider see a complete tenant), but
@@ -1861,6 +2231,9 @@ impl ComputeDesired {
                             return Err(DesiredError::ServiceTarget);
                         }
                     }
+                    if let BindingDesired::ContainerService(cs) = binding {
+                        tenant.validate_container_service_target(worker, cs)?;
+                    }
                     // P3c-1: DO bindings resolve to a class DECLARED by
                     // the target worker (self unless `serviceWorkerId`
                     // names a same-tenant worker — cross-tenant targets
@@ -1903,7 +2276,7 @@ impl ComputeDesired {
                 }
             }
             // T21/F4: reject cyclic service graphs (length ≥ 2). The
-            // dispatch happens inside workerd's isolate — vrt cannot
+            // dispatch happens inside workerd's isolate — of cannot
             // inject a depth header or per-hop timeout there — so the
             // only honest bound is structural: a cyclic graph never
             // ships. Self-loops (length 1) are already rejected at
@@ -1986,8 +2359,335 @@ impl ComputeDesired {
                 return Err(DesiredError::Duplicate("deletions"));
             }
         }
+        if self.container_deletions.len() > MAX_CONTAINER_DELETIONS {
+            return Err(DesiredError::Capacity("containerDeletions"));
+        }
+        let mut seen_container_deletions = HashSet::new();
+        for d in &self.container_deletions {
+            if !valid_identifier(&d.tenant_id, MAX_IDENTIFIER_LEN) {
+                return Err(DesiredError::Identifier("containerDeletions.tenantId"));
+            }
+            if !valid_identifier(&d.container_id, MAX_IDENTIFIER_LEN) {
+                return Err(DesiredError::Identifier("containerDeletions.containerId"));
+            }
+            if let Some(v) = &d.volume_id {
+                if !valid_identifier(v, MAX_IDENTIFIER_LEN) {
+                    return Err(DesiredError::Identifier("containerDeletions.volumeId"));
+                }
+            }
+            if d.revision == 0 || d.revision > MAX_SAFE_INTEGER {
+                return Err(DesiredError::InvalidRevision);
+            }
+            if !seen_container_deletions.insert((&d.tenant_id, &d.container_id, &d.volume_id)) {
+                return Err(DesiredError::Duplicate("containerDeletions"));
+            }
+        }
         Ok(())
     }
+}
+
+impl TenantDesired {
+    /// Network ids unique and well-formed; returns the declared set.
+    fn validate_networks(&self) -> Result<HashSet<&String>, DesiredError> {
+        if self.networks.len() > MAX_NETWORKS_PER_TENANT {
+            return Err(DesiredError::Capacity("networks"));
+        }
+        let mut ids = HashSet::new();
+        for network in &self.networks {
+            if !valid_identifier(&network.network_id, MAX_IDENTIFIER_LEN) {
+                return Err(DesiredError::Identifier("networks.networkId"));
+            }
+            if !ids.insert(&network.network_id) {
+                return Err(DesiredError::Duplicate("networks.networkId"));
+            }
+        }
+        Ok(ids)
+    }
+
+    fn validate_standalone_containers<'a>(
+        &'a self,
+        networks: &HashSet<&String>,
+        container_ids: &mut HashSet<&'a String>,
+        hostnames: &mut HashSet<&'a String>,
+    ) -> Result<(), DesiredError> {
+        if self.standalone_containers.len() > MAX_STANDALONE_CONTAINERS_PER_TENANT {
+            return Err(DesiredError::Capacity("standaloneContainers"));
+        }
+        let mut names_per_network = HashSet::new();
+        for c in &self.standalone_containers {
+            if !valid_identifier(&c.container_id, MAX_IDENTIFIER_LEN) {
+                return Err(DesiredError::Identifier("standaloneContainers.containerId"));
+            }
+            if !container_ids.insert(&c.container_id) {
+                return Err(DesiredError::Duplicate("standaloneContainers.containerId"));
+            }
+            if !valid_dns_label(&c.name) {
+                return Err(DesiredError::StandaloneContainer("name"));
+            }
+            if !valid_identifier(&c.network_id, MAX_IDENTIFIER_LEN) {
+                return Err(DesiredError::Identifier("standaloneContainers.networkId"));
+            }
+            if !networks.contains(&c.network_id) {
+                return Err(DesiredError::NetworkScope);
+            }
+            if !names_per_network.insert((&c.network_id, &c.name)) {
+                return Err(DesiredError::Duplicate("standaloneContainers.name"));
+            }
+            if !valid_identifier(&c.deployment_id, MAX_IDENTIFIER_LEN) {
+                return Err(DesiredError::Identifier(
+                    "standaloneContainers.deploymentId",
+                ));
+            }
+            if !valid_container_image_reference(&c.image) {
+                return Err(DesiredError::StandaloneContainer("image"));
+            }
+            if let Some(credential_ref) = &c.image_credential_ref {
+                if !valid_identifier(credential_ref, MAX_IDENTIFIER_LEN) {
+                    return Err(DesiredError::Identifier(
+                        "standaloneContainers.imageCredentialRef",
+                    ));
+                }
+            }
+            let argv_len =
+                c.command.as_ref().map_or(0, Vec::len) + c.args.as_ref().map_or(0, Vec::len);
+            if argv_len > MAX_STANDALONE_ARGV {
+                return Err(DesiredError::Capacity("standaloneContainers.argv"));
+            }
+            if c.command.as_ref().is_some_and(Vec::is_empty) {
+                return Err(DesiredError::StandaloneContainer("command"));
+            }
+            for arg in c.command.iter().chain(c.args.iter()).flatten() {
+                if arg.len() > MAX_STANDALONE_ARG_BYTES || arg.contains('\0') {
+                    return Err(DesiredError::StandaloneContainer("argv"));
+                }
+            }
+            c.validate_env()?;
+            // Ports.
+            if c.ports.is_empty() || c.ports.len() > MAX_STANDALONE_PORTS {
+                return Err(DesiredError::Capacity("standaloneContainers.ports"));
+            }
+            let mut port_names = HashSet::new();
+            let mut port_numbers = HashSet::new();
+            for port in &c.ports {
+                if !valid_dns_label(&port.name) {
+                    return Err(DesiredError::Identifier("standaloneContainers.ports.name"));
+                }
+                if !port_names.insert(&port.name) {
+                    return Err(DesiredError::Duplicate("standaloneContainers.ports.name"));
+                }
+                if port.container_port == 0 {
+                    return Err(DesiredError::StandaloneContainer("ports.containerPort"));
+                }
+                if !port_numbers.insert(port.container_port) {
+                    return Err(DesiredError::Duplicate(
+                        "standaloneContainers.ports.containerPort",
+                    ));
+                }
+            }
+            // Routes share the snapshot-wide hostname domain with workers.
+            if c.routes.len() > MAX_STANDALONE_ROUTES {
+                return Err(DesiredError::Capacity("standaloneContainers.routes"));
+            }
+            for route in &c.routes {
+                if !valid_hostname(&route.hostname) {
+                    return Err(DesiredError::Hostname(
+                        "standaloneContainers.routes.hostname",
+                    ));
+                }
+                if !hostnames.insert(&route.hostname) {
+                    return Err(DesiredError::Duplicate("hostname"));
+                }
+                if !port_names.contains(&route.port_name) {
+                    return Err(DesiredError::StandaloneContainer("routes.portName"));
+                }
+            }
+            if !c.instance.valid() {
+                return Err(DesiredError::StandaloneContainer("instance"));
+            }
+            if !(1..=MAX_STANDALONE_REPLICAS).contains(&c.replicas) {
+                return Err(DesiredError::StandaloneContainer("replicas"));
+            }
+            if let Some(hc) = &c.health_check {
+                if !port_names.contains(&hc.port_name) {
+                    return Err(DesiredError::StandaloneContainer("healthCheck.portName"));
+                }
+                match (hc.kind, &hc.path) {
+                    (HealthCheckKind::Http, Some(path)) if valid_http_probe_path(path) => {}
+                    (HealthCheckKind::Tcp, None) => {}
+                    _ => return Err(DesiredError::StandaloneContainer("healthCheck.path")),
+                }
+                if !(1..=300).contains(&hc.interval_secs)
+                    || !(1..=60).contains(&hc.timeout_secs)
+                    || hc.timeout_secs > hc.interval_secs
+                    || !(1..=10).contains(&hc.retries)
+                    || hc.start_period_secs > 600
+                {
+                    return Err(DesiredError::StandaloneContainer("healthCheck.timing"));
+                }
+            }
+            if c.volumes.len() > MAX_STANDALONE_VOLUMES {
+                return Err(DesiredError::Capacity("standaloneContainers.volumes"));
+            }
+            if !c.volumes.is_empty() && c.replicas != 1 {
+                return Err(DesiredError::StandaloneContainer("replicas"));
+            }
+            let mut volume_ids = HashSet::new();
+            let mut mount_paths = HashSet::new();
+            for v in &c.volumes {
+                if !valid_identifier(&v.volume_id, MAX_IDENTIFIER_LEN) {
+                    return Err(DesiredError::Identifier(
+                        "standaloneContainers.volumes.volumeId",
+                    ));
+                }
+                if !volume_ids.insert(&v.volume_id) {
+                    return Err(DesiredError::Duplicate(
+                        "standaloneContainers.volumes.volumeId",
+                    ));
+                }
+                if !valid_container_mount_path(&v.mount_path) {
+                    return Err(DesiredError::StandaloneContainer("volumes.mountPath"));
+                }
+                if !mount_paths.insert(&v.mount_path) {
+                    return Err(DesiredError::Duplicate(
+                        "standaloneContainers.volumes.mountPath",
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// `containerService` target: worker on a network, container of the
+    /// same tenant on the SAME network, port declared and http.
+    fn validate_container_service_target(
+        &self,
+        worker: &WorkerDesired,
+        binding: &ContainerServiceBinding,
+    ) -> Result<(), DesiredError> {
+        let Some(network_id) = &worker.network_id else {
+            return Err(DesiredError::ContainerServiceTarget);
+        };
+        let container = self
+            .standalone_containers
+            .iter()
+            .find(|c| c.container_id == binding.container_id)
+            .filter(|c| &c.network_id == network_id)
+            .ok_or(DesiredError::ContainerServiceTarget)?;
+        let port_ok = match &binding.port_name {
+            Some(name) => container
+                .ports
+                .iter()
+                .any(|p| &p.name == name && p.protocol == ContainerPortProtocol::Http),
+            None => container
+                .ports
+                .iter()
+                .any(|p| p.protocol == ContainerPortProtocol::Http),
+        };
+        if !port_ok {
+            return Err(DesiredError::ContainerServiceTarget);
+        }
+        Ok(())
+    }
+}
+
+impl StandaloneContainerDesired {
+    fn validate_env(&self) -> Result<(), DesiredError> {
+        if self.env.len() > MAX_STANDALONE_ENV {
+            return Err(DesiredError::Capacity("standaloneContainers.env"));
+        }
+        let mut names = HashSet::new();
+        for e in &self.env {
+            if !valid_env_name(&e.name) {
+                return Err(DesiredError::StandaloneContainer("env.name"));
+            }
+            if !names.insert(&e.name) {
+                return Err(DesiredError::Duplicate("standaloneContainers.env.name"));
+            }
+            match (&e.value, &e.secret_ref) {
+                (Some(value), None) => {
+                    if e.as_file {
+                        return Err(DesiredError::StandaloneContainer("env.asFile"));
+                    }
+                    if value.len() > MAX_STANDALONE_ENV_VALUE_BYTES || value.contains('\0') {
+                        return Err(DesiredError::StandaloneContainer("env.value"));
+                    }
+                }
+                (None, Some(secret_ref)) => {
+                    if !valid_identifier(secret_ref, MAX_REF_LEN) {
+                        return Err(DesiredError::Identifier(
+                            "standaloneContainers.env.secretRef",
+                        ));
+                    }
+                }
+                _ => return Err(DesiredError::StandaloneContainer("env")),
+            }
+        }
+        Ok(())
+    }
+
+    /// The port a `containerService` binding / route resolves to:
+    /// the named port, or the first http port when unnamed.
+    pub fn resolve_port(&self, port_name: Option<&str>) -> Option<&ContainerPortDesired> {
+        match port_name {
+            Some(name) => self.ports.iter().find(|p| p.name == name),
+            None => self
+                .ports
+                .iter()
+                .find(|p| p.protocol == ContainerPortProtocol::Http),
+        }
+    }
+}
+
+/// Lowercase RFC 1123 DNS label: `^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$`.
+pub fn valid_dns_label(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 63
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+        && !value.starts_with('-')
+        && !value.ends_with('-')
+}
+
+/// POSIX environment variable name `[A-Za-z_][A-Za-z0-9_]*`, <= 128.
+fn valid_env_name(value: &str) -> bool {
+    let mut bytes = value.bytes();
+    matches!(bytes.next(), Some(b) if b.is_ascii_alphabetic() || b == b'_')
+        && value.len() <= MAX_IDENTIFIER_LEN
+        && bytes.all(|b| b.is_ascii_alphanumeric() || b == b'_')
+}
+
+/// HTTP probe path: starts with `/`, printable ASCII, bounded.
+fn valid_http_probe_path(value: &str) -> bool {
+    value.starts_with('/')
+        && value.len() <= MAX_STANDALONE_PATH_BYTES
+        && value.bytes().all(|b| (0x21..0x7f).contains(&b))
+}
+
+/// Container mount path: absolute, normalized (no empty, `.` or `..`
+/// segments, no trailing slash), not `/`, and not under a kernel or
+/// platform-owned tree.
+pub fn valid_container_mount_path(value: &str) -> bool {
+    if !value.starts_with('/') || value == "/" || value.len() > MAX_STANDALONE_PATH_BYTES {
+        return false;
+    }
+    let rest = &value[1..];
+    if rest
+        .split('/')
+        .any(|seg| seg.is_empty() || seg == "." || seg == "..")
+    {
+        return false;
+    }
+    if !value
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'/' | b'_' | b'-' | b'.' | b'@' | b'+'))
+    {
+        return false;
+    }
+    const FORBIDDEN: [&str; 4] = ["/proc", "/sys", "/dev", "/run/secrets"];
+    !FORBIDDEN
+        .iter()
+        .any(|root| value == *root || value.starts_with(&format!("{root}/")))
 }
 
 impl VersionDesired {
@@ -2101,7 +2801,7 @@ impl WorkerDesired {
                     // oversized name into the egress policy.
                     let h = &hd.synthetic_host;
                     if !(h.len() <= 253
-                        && h.ends_with(".hyperdrive.vrt.internal")
+                        && h.ends_with(".hyperdrive.of.internal")
                         && h.chars().all(|c| {
                             c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-' || c == '.'
                         }))
@@ -2156,7 +2856,7 @@ impl WorkerDesired {
                 }
                 BindingDesired::D1(d1) => {
                     // databaseId is server-minted; the charset bound here
-                    // mirrors vrt-sql::paths::is_valid_db_id (26 lowercase
+                    // mirrors of-sql::paths::is_valid_db_id (26 lowercase
                     // alnum). A malformed id fails the snapshot itself.
                     if d1.database_id.len() != 26
                         || !d1
@@ -2286,6 +2986,22 @@ impl WorkerDesired {
                 // Browser carries no resource reference — `name` is the
                 // only field (sessions are tenant-scoped via props).
                 BindingDesired::Browser(_) => {}
+                // Ai carries no resource reference — `name` is the only
+                // field beyond the access grant; upstream selection and
+                // credentials are provider config, never signed state.
+                BindingDesired::Ai(_) => {}
+                BindingDesired::ContainerService(cs) => {
+                    // Target/network checked in ComputeDesired::validate
+                    // (needs tenant scope).
+                    if !valid_identifier(&cs.container_id, MAX_IDENTIFIER_LEN) {
+                        return Err(DesiredError::Identifier("bindings.containerId"));
+                    }
+                    if let Some(port) = &cs.port_name {
+                        if !valid_dns_label(port) {
+                            return Err(DesiredError::Identifier("bindings.portName"));
+                        }
+                    }
+                }
                 BindingDesired::AnalyticsEngine(ae) => {
                     // `dataset` is emitted as a workerd service name
                     // AND used as a spool/parquet path segment —
@@ -2606,7 +3322,9 @@ impl BindingDesired {
             Self::Flagship(b) => &b.name,
             Self::SecretsStore(b) => &b.name,
             Self::VersionMetadata(b) => &b.name,
+            Self::Ai(b) => &b.name,
             Self::Browser(b) => &b.name,
+            Self::ContainerService(b) => &b.name,
         }
     }
 
@@ -2625,6 +3343,7 @@ impl BindingDesired {
             Self::K2(b) => Some(&b.permissions),
             Self::SendEmail(b) => Some(&b.permissions),
             Self::Vectorize(b) => Some(&b.permissions),
+            Self::Ai(b) => Some(&b.permissions),
             Self::Var(_)
             | Self::Secret(_)
             | Self::Service(_)
@@ -2637,7 +3356,8 @@ impl BindingDesired {
             | Self::Flagship(_)
             | Self::SecretsStore(_)
             | Self::VersionMetadata(_)
-            | Self::Browser(_) => None,
+            | Self::Browser(_)
+            | Self::ContainerService(_) => None,
         }
     }
 }
@@ -2804,8 +3524,12 @@ fn valid_compat_flag(value: &str) -> bool {
 /// `minute hour day-of-month month day-of-week`. Supports `*`, lists,
 /// ranges, steps, JAN–DEC / SUN–SAT names, DOM `L`/`LW`/`nW`, and DOW
 /// `dL`/`d#n` modifiers; numeric weekdays use 1=Sunday through 7=Saturday.
-fn valid_cron_expression(value: &str) -> bool {
-    if value.is_empty() || value.len() > MAX_CRON_EXPR_LEN {
+///
+/// Public so runtime op executors validate ad hoc expressions against the
+/// exact grammar the signed desired accepts (never a second, drifting cron
+/// parser). The input is ASCII-only and bounded to [`MAX_CRON_EXPR_LEN`].
+pub fn valid_cron_expression(value: &str) -> bool {
+    if value.is_empty() || value.len() > MAX_CRON_EXPR_LEN || !value.is_ascii() {
         return false;
     }
     let fields: Vec<&str> = value.split_ascii_whitespace().collect();
@@ -3247,6 +3971,21 @@ mod tests {
 
     fn key() -> SigningKey {
         SigningKey::from_seed(&[0x42; 32]).unwrap()
+    }
+
+    #[test]
+    fn network_ingress_socket_name_is_stable_and_scoped() {
+        let name = network_ingress_socket_name("team_a", "env_1");
+        assert_eq!(name, network_ingress_socket_name("team_a", "env_1"));
+        assert!(name.starts_with("net-") && name.ends_with(".sock"));
+        assert_eq!(name.len(), "net-.sock".len() + 20);
+        assert_ne!(name, network_ingress_socket_name("team_b", "env_1"));
+        assert_ne!(name, network_ingress_socket_name("team_a", "env_2"));
+        // Separator: ("ab","c") and ("a","bc") must not collide.
+        assert_ne!(
+            network_ingress_socket_name("ab", "c"),
+            network_ingress_socket_name("a", "bc")
+        );
     }
 
     fn now() -> DateTime<Utc> {
@@ -3691,14 +4430,14 @@ mod tests {
                 "service-entrypoint-reserved-probe",
                 Box::new(|v| {
                     v["tenants"][0]["workers"][0]["bindings"][5]["entrypoint"] =
-                        json!("VrtWaituntilProbe")
+                        json!("OfWaituntilProbe")
                 }),
                 "DESIRED_INVALID_IDENTIFIER",
             ),
             (
                 "service-entrypoint-reserved-lower",
                 Box::new(|v| {
-                    v["tenants"][0]["workers"][0]["bindings"][5]["entrypoint"] = json!("vrtX")
+                    v["tenants"][0]["workers"][0]["bindings"][5]["entrypoint"] = json!("ofX")
                 }),
                 "DESIRED_INVALID_IDENTIFIER",
             ),
@@ -4235,7 +4974,7 @@ mod tests {
     #[test]
     fn shared_boundary_vectors() {
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../shared/vrt-desired-boundary-vectors.json");
+            .join("../shared/of-desired-boundary-vectors.json");
         let raw = std::fs::read_to_string(&path)
             .unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
         let doc: serde_json::Value = serde_json::from_str(&raw).unwrap();
@@ -4420,7 +5159,17 @@ mod tests {
 
     #[test]
     fn service_entrypoint_rules() {
-        for ok in ["Greeter", "_x", "$y", "Admin2", "VRT"] {
+        for ok in [
+            "Greeter",
+            "_x",
+            "$y",
+            "Admin2",
+            "OF",
+            "offer",
+            "Office",
+            "OfficeHours",
+            "often",
+        ] {
             assert!(valid_service_entrypoint(ok), "{ok}");
         }
         for bad in [
@@ -4429,9 +5178,13 @@ mod tests {
             "1A",
             "a-b",
             "a.b",
-            "VrtWaituntilProbe",
-            "vrtX",
-            "Vrt",
+            "OfWaituntilProbe",
+            "ofX",
+            "Of",
+            "of",
+            "of_x",
+            "Of2",
+            "Of$",
         ] {
             assert!(!valid_service_entrypoint(bad), "{bad}");
         }
@@ -4899,7 +5652,7 @@ mod tests {
     #[test]
     fn containers_validation_accepts_digest_and_rejects_unsafe_shapes() {
         let key64 = "a".repeat(64);
-        let image = format!("registry.example.com/vrt/app@sha256:{}", "c".repeat(64));
+        let image = format!("registry.example.com/of/app@sha256:{}", "c".repeat(64));
 
         // Valid default-policy declaration on a same-worker SQLite class.
         let mut v = valid_payload();
@@ -4917,7 +5670,7 @@ mod tests {
             json!([{"className":"Counter","uniqueKey":"a".repeat(64),"enableSql":true}]);
         bad["tenants"][0]["workers"][0]["containers"] = json!([{
             "className":"Counter","schedulingPolicy":"default",
-            "imageName":"registry.example.com/vrt/app:latest"
+            "imageName":"registry.example.com/of/app:latest"
         }]);
         assert_eq!(
             desired(&bad).unwrap().validate(),
@@ -4927,7 +5680,7 @@ mod tests {
         let mut bad = valid_payload();
         bad["tenants"][0]["workers"][0]["containers"] = json!([{
             "className":"Counter","schedulingPolicy":"default",
-            "imageName":format!("registry.example.com/vrt/app@sha256:{}","c".repeat(64))
+            "imageName":format!("registry.example.com/of/app@sha256:{}","c".repeat(64))
         }]);
         assert_eq!(
             desired(&bad).unwrap().validate(),
@@ -4939,7 +5692,7 @@ mod tests {
             json!([{"className":"Counter","uniqueKey":"a".repeat(64),"enableSql":false}]);
         bad["tenants"][0]["workers"][0]["containers"] = json!([{
             "className":"Counter","schedulingPolicy":"default",
-            "imageName":format!("registry.example.com/vrt/app@sha256:{}","c".repeat(64))
+            "imageName":format!("registry.example.com/of/app@sha256:{}","c".repeat(64))
         }]);
         assert_eq!(
             desired(&bad).unwrap().validate(),
@@ -4949,7 +5702,7 @@ mod tests {
         let mut raw = serde_json::to_value(valid_payload()).unwrap();
         raw["tenants"][0]["workers"][0]["containers"] = json!([{
             "className":"Counter","schedulingPolicy":"default",
-            "imageName":format!("registry.example.com/vrt/app@sha256:{}","c".repeat(64)),
+            "imageName":format!("registry.example.com/of/app@sha256:{}","c".repeat(64)),
             "privileges":{"capabilities":["SYS_ADMIN"]}
         }]);
         assert!(desired(&raw).is_err());
@@ -4959,7 +5712,7 @@ mod tests {
             json!([{"className":"Counter","uniqueKey":"a".repeat(64),"enableSql":true}]);
         valid["tenants"][0]["workers"][0]["containers"] = json!([{
             "className":"Counter","schedulingPolicy":"default",
-            "imageName":format!("registry.example.com/vrt/app@sha256:{}","c".repeat(64)),
+            "imageName":format!("registry.example.com/of/app@sha256:{}","c".repeat(64)),
             "maxInstances":0
         }]);
         assert!(desired(&valid).unwrap().validate().is_ok());
@@ -4981,7 +5734,7 @@ mod tests {
     #[test]
     fn container_credential_refs_validate_and_roundtrip() {
         let key64 = "a".repeat(64);
-        let image = format!("registry.example.com/vrt/app@sha256:{}", "c".repeat(64));
+        let image = format!("registry.example.com/of/app@sha256:{}", "c".repeat(64));
         let mut valid = valid_payload();
         valid["tenants"][0]["workers"][0]["durableObjectClasses"] =
             json!([{"className":"Counter","uniqueKey":key64,"enableSql":true}]);

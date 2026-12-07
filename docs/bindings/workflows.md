@@ -20,25 +20,25 @@ class_name = "OrderFlow"
 
 - `env.WF` is a workerd `wrapped` binding that forwards to an internal
   `wf-engine-*` service's `WorkflowBinding` entrypoint
-  (`vrt-config/src/capnp.rs`).
+  (`of-config/src/capnp.rs`).
 - The engine is the vendored Cloudflare Workflows engine (miniflare
-  `5.20260916.0-alpha` lineage, MIT — `vrt-config/system-workers/
-  workflows/`, bytes embedded into `vrt-config`), running as a Durable
+  `5.20260916.0-alpha` lineage, MIT — `of-config/system-workers/
+  workflows/`, bytes embedded into `of-config`), running as a Durable
   Object in the tenant's workerd under the same `doStorageDir` as user
   DO classes.
 - `create()` / `createBatch()` confirm engine durability (bounded status
   poll) before resolving; a timeout throws a typed
   `instance.create_unconfirmed` error instead of handing out phantom ids
-  (`vrt-config/system-workers/workflows/wrapped-binding.vrt.worker.js`).
+  (`of-config/system-workers/workflows/wrapped-binding.of.worker.js`).
 - `of workflows` lists declared workflows; `of wfop` exposes engine
   operations; `of do-snapshot` / `of do-migrate` cover the engine's
   storage like any DO class.
 
 ## Backends
 
-The engine's storage is `localDisk` SQLite (`vrt-host` `doStorageDir`),
+The engine's storage is `localDisk` SQLite (`of-host` `doStorageDir`),
 same as Durable Objects — its `uniqueKey` is server-minted
-(`HMAC(pepper, "vrt-wf:{tenant}:{definingWorker}:{wfName}")`), never
+(`HMAC(pepper, "of-wf:{tenant}:{definingWorker}:{wfName}")`), never
 client input.
 
 ## Control-plane deploy and operations
@@ -104,13 +104,13 @@ never reported as success.
   config validation instead of being accepted without effect.
 - **Terminal-instance retention.** Completed, terminated and errored
   instances are deleted seven days after reaching the terminal status by
-  default (`binding.vrt.worker.js` alarm). `default_retention`
+  default (`binding.of.worker.js` alarm). `default_retention`
   (`successRetention` / `errorRetention`, max 30 days) can override this
   through the signed workflow declaration. `create({retention: {successRetention,
   errorRetention}})` overrides it per instance (max 30 days).
 - Deploy-time static gate: for same-worker classes, `class_name` must
   be a named export AND lexically `extends` a chain rooted at
-  `WorkflowEntrypoint` (`vrt-local/src/wf_scan.rs`). Unresolvable shapes
+  `WorkflowEntrypoint` (`of-local/src/wf_scan.rs`). Unresolvable shapes
   (`export *`, `export default`, computed bases, decorators, non-ESM
   exports) fail closed. See `examples/standalone-workflow-bad-class`.
 - `script_name` may name an already-deployed worker of the same tenant
@@ -127,15 +127,15 @@ never reported as success.
   worker; `limits.steps` is 1–100,000.
 - A workflow-declaring worker never hibernates or scales to zero — the
   engine is a DO and its alarms cannot wake the host
-  (`vrt-host/src/hibernate.rs`, `StructuralWorkflow`).
+  (`of-host/src/hibernate.rs`, `StructuralWorkflow`).
 - `[[workflows]]` entries accept only `name`, `binding`, `class_name`,
   `script_name` and `limits.steps` — anything else fails closed.
 
 ## Unsupported keys and error shape
 
-- Unknown `workflows[]` keys → `VRT_CONFIG_UNSUPPORTED_FIELD`
+- Unknown `workflows[]` keys → `OF_CONFIG_UNSUPPORTED_FIELD`
   (`workflows[0].<key>`), including `limits.<other>` than `steps`.
-- `limits.steps` outside 1–100,000 → `VRT_CONFIG_INVALID`.
+- `limits.steps` outside 1–100,000 → `OF_CONFIG_INVALID`.
 - A `class_name` that is not an exported `WorkflowEntrypoint` subclass
   fails the deploy with a typed worker error (not a wrangler schema
   error).
@@ -146,8 +146,8 @@ never reported as success.
   engine.
 - `examples/standalone-workflow-bad-class` — the deploy gate rejecting a
   non-`WorkflowEntrypoint` class.
-- `vrt-config/tests/workflows_emit.rs` — capnp emission tests.
-- `vrt-config/tests/workflows_vendor.rs` — vendored-engine drift check.
-- `vrt-local/tests/workflows.rs` — pack/declaration tests.
-- `vrt-host/tests/workflows_smoke.rs` — end-to-end smoke test (skips
+- `of-config/tests/workflows_emit.rs` — capnp emission tests.
+- `of-config/tests/workflows_vendor.rs` — vendored-engine drift check.
+- `of-local/tests/workflows.rs` — pack/declaration tests.
+- `of-host/tests/workflows_smoke.rs` — end-to-end smoke test (skips
   without a real workerd).

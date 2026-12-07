@@ -10,7 +10,7 @@
       "sourceBasis": "Pinned VRT workerd.capnp types cpuMs/memoryMb/subRequests as UInt32 and documents 0 as unlimited. No smaller binary upper bound is documented there; Control/runtime maxima are platform policy and are compared separately rather than assumed."
     },
     "compatibility": {
-      "sourceBasis": "workerd --version and its load diagnostics are the executable authority for the pinned binary. The generated repository constants come from vrt-config/compat/compatibility-date.capnp and are compared, not treated as the authority."
+      "sourceBasis": "workerd --version and its load diagnostics are the executable authority for the pinned binary. The generated repository constants come from of-config/compat/compatibility-date.capnp and are compared, not treated as the authority."
     },
     "unixSocketPath": {
       "sourceBasis": "Linux Unix-domain socket sun_path limit: 108 bytes including the terminating NUL, so 107 pathname bytes is the final accepted length. The pinned binary emits `path must be shorter than SUN_LEN` at 108 bytes."

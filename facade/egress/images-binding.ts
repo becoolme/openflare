@@ -1,5 +1,5 @@
 // Relay for the images binding's inner `fetcher`. The upstream
-// images-api shim POSTs to https://js.images.cloudflare.com/*; vrt-
+// images-api shim POSTs to https://js.images.cloudflare.com/*; of-
 // config points the wrapped binding's fetcher at this egress worker
 // instead of facade-images directly so that `/transform` bodies
 // carrying `text_input`/`draw_text` JSON specs can have their
@@ -29,7 +29,7 @@ import {
 } from "./shared.js";
 
 export const IMAGES_BINDING_HOST = "js.images.cloudflare.com";
-const FACADE_BASE = "http://vrt-images.internal";
+const FACADE_BASE = "http://of-images.internal";
 
 export interface ImagesFacade {
   fetch(input: string, init?: RequestInit): Promise<Response>;

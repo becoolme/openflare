@@ -64,7 +64,7 @@ const OUT_FILE = resolve(FACADE_DIR, "manifest.json");
 const NODE_MAJOR = process.versions.node.split(".")[0];
 
 // Per-invocation budgets for system workers — rendered as
-// `Worker.limits.{cpuMs,memoryMb}` by vrt-config (0/absent would mean
+// `Worker.limits.{cpuMs,memoryMb}` by of-config (0/absent would mean
 // unlimited on that dimension). Only JS-turn CPU counts; I/O wait is
 // free. Memory accounts V8 heap + external bytes (ArrayBuffer and WASM
 // backing stores), so decode bitmaps and buffered payloads are counted.
@@ -138,7 +138,7 @@ const WORKERS = [
   { serviceName: "facade-d1", entrypoint: "D1Facade", entry: "facade-d1.ts", needsBindingBackend: true },
   { serviceName: "facade-queue", entrypoint: "QueueFacade", entry: "facade-queue.ts", needsBindingBackend: true },
   // K2 durable event log — inner `fetcher` of the k2 wrapped binding
-  // (produce-only: POST /send → provider → vrt-sql K2Backend).
+  // (produce-only: POST /send → provider → of-sql K2Backend).
   { serviceName: "facade-k2", entrypoint: "K2Facade", entry: "facade-k2.ts", needsBindingBackend: true },
   { serviceName: "facade-email", entrypoint: "EmailFacade", entry: "facade-email.ts", needsBindingBackend: true },
   // CF Images binding — inner `fetcher` of `cloudflare-internal:images-api`.
@@ -147,6 +147,10 @@ const WORKERS = [
   // CF Vectorize binding — inner `fetcher` of `cloudflare-internal:vectorize-api`
   // (v2 GA wire); forwards ops to the provider's sqlite-vec backend.
   { serviceName: "facade-vectorize", entrypoint: "VectorizeFacade", entry: "facade-vectorize.ts", needsBindingBackend: true },
+  // CF Workers AI binding — inner `fetcher` of `cloudflare-internal:ai-api`;
+  // forwards inference calls to the provider's configured upstream adapter
+  // (responses stream through — no buffered drain).
+  { serviceName: "facade-ai", entrypoint: "AiFacade", entry: "facade-ai.ts", needsBindingBackend: true },
   // MIG-16: in-process Rate Limiting binding — pure RPC entrypoint, no
   // binding-backend (state is local to the workerd process).
   { serviceName: "facade-ratelimit", entrypoint: "RateLimiter", entry: "facade-ratelimit.ts", needsBindingBackend: false },
@@ -156,10 +160,10 @@ const WORKERS = [
   { serviceName: "facade-router", entrypoint: "AssetsRouter", entry: "facade-router.ts", needsBindingBackend: false },
   // T6: tenant egress gate. No binding-backend — it talks only to the
   // outside world through `outbound-network`, never to platform APIs.
-  { serviceName: "vrt-egress", entrypoint: "EgressProxy", entry: "egress/egress.ts", needsBindingBackend: false, cpuMs: EGRESS_CPU_MS, memoryMb: EGRESS_MEMORY_MB, subRequests: HEAVY_SUBREQUESTS },
+  { serviceName: "of-egress", entrypoint: "EgressProxy", entry: "egress/egress.ts", needsBindingBackend: false, cpuMs: EGRESS_CPU_MS, memoryMb: EGRESS_MEMORY_MB, subRequests: HEAVY_SUBREQUESTS },
   // Deny-all globalOutbound target for system workers that must never
   // reach a network at all (facades only talk to BINDING_BACKEND).
-  { serviceName: "vrt-no-network", entrypoint: "DenyAll", entry: "egress/deny.ts", needsBindingBackend: false },
+  { serviceName: "of-no-network", entrypoint: "DenyAll", entry: "egress/deny.ts", needsBindingBackend: false },
   // ── kitesurf: vendored browser engine (third_party/kitesurf/UPSTREAM.md).
   // The engine worker is a PREBUILT upstream `:dist` — page HTML/CSS/JS,
   // layout and paint all run inside it; per-page JS runs in LOADER-spawned

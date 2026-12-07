@@ -33,7 +33,7 @@ test("e2e-versioning.sh covers the whole version lifecycle", () => {
   assert.match(source, /\[ "\$code" = "403" \]/, "missing 403 assertion");
   assert.match(source, /preview_token_expired/, "missing expired-token assertion");
   assert.match(source, /wait_preview_code "\$P2_URL" 404/, "missing archived-preview 404 assertion");
-  assert.match(source, /x-vrt-preview-version/, "missing preview marker assertion");
+  assert.match(source, /x-of-preview-version/, "missing preview marker assertion");
   assert.match(source, /sha_state/, "missing dry-run zero-write assertion");
 });
 
@@ -42,7 +42,7 @@ test("e2e-versioning.sh never leaks a preview token", () => {
   // script tears the stack down even on failure.
   assert.match(source, /redact\(\)/, "missing token redaction helper");
   assert.match(source, /down -v/, "missing stack teardown");
-  assert.match(source, /__vrt_preview_token=\)\[\^&"\[:space:\]\]\+/, "redaction must cover the token");
+  assert.match(source, /__of_preview_token=\)\[\^&"\[:space:\]\]\+/, "redaction must cover the token");
   assert.doesNotMatch(source, /echo "\$S_URL"/, "the share URL must never be printed");
   assert.doesNotMatch(source, /echo "\$P2_URL"/, "the preview URL must never be printed");
 });
@@ -58,11 +58,11 @@ test("e2e-versioning.sh refuses the stub runtime", () => {
 });
 
 // Opt-in real-machine run (needs docker + a pinned workerd):
-//   VRT_E2E_VERSIONING=1 WORKERD_SOURCE=file WORKERD_SHA256=<hex> \
+//   OF_E2E_VERSIONING=1 WORKERD_SOURCE=file WORKERD_SHA256=<hex> \
 //     node --test scripts/test/e2e-versioning.test.mjs
 test(
   "e2e-versioning.sh passes on the standalone compose stack",
-  { skip: process.env.VRT_E2E_VERSIONING !== "1" ? "set VRT_E2E_VERSIONING=1 to run" : false },
+  { skip: process.env.OF_E2E_VERSIONING !== "1" ? "set OF_E2E_VERSIONING=1 to run" : false },
   () => {
     const result = spawnSync("bash", [script], { env: process.env, stdio: "inherit" });
     assert.equal(result.status, 0);

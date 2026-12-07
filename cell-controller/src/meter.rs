@@ -1,14 +1,14 @@
-//! Worker usage meter: scrapes each vrt-host pod's Prometheus text
+//! Worker usage meter: scrapes each of-host pod's Prometheus text
 //! (`GET {base}/metrics`), computes per-scrape deltas, and pushes a bounded
 //! batch to the control plane
-//! (`POST /api/internal/clusters/{cell}/vrt/meter/batch`) over the same scoped
+//! (`POST /api/internal/clusters/{cell}/of/meter/batch`) over the same scoped
 //! cell token as every other cell->control-plane channel.
 //!
 //! See `doc/platform/workers-runtime-metering.md`.
 //!
 //! Delivery contract:
 //! - **Delta, not cumulative**: counters are process-local and reset on
-//!   vrt-host restart. A sample lower than the previous one is treated as a
+//!   of-host restart. A sample lower than the previous one is treated as a
 //!   reset and its full value becomes the delta; otherwise `new - old`.
 //! - **Commit-on-push**: the previous sample is only advanced after the
 //!   control plane accepts the batch. A failed push replays the same delta on
@@ -19,7 +19,7 @@
 //! - **Fail soft**: nothing here touches the tenant request path.
 //!
 //! Trust boundary: the counters are incremented on the platform-trusted path
-//! (vrt-host ingress proxy + provider dispatch), never by worker code. Only
+//! (of-host ingress proxy + provider dispatch), never by worker code. Only
 //! `worker_id`/binding labels are read; tenant/version attribution is done by
 //! the control plane.
 
@@ -37,12 +37,12 @@ pub const MAX_ENTRIES: usize = 5_000;
 /// Binding types tracked per worker (defensive; the control plane caps too).
 pub const MAX_BINDINGS: usize = 32;
 
-const M_REQUESTS: &str = "vrt_worker_requests_total";
-const M_REQ_BYTES: &str = "vrt_worker_request_bytes_total";
-const M_RESP_BYTES: &str = "vrt_worker_response_bytes_total";
-const M_SUBREQ: &str = "vrt_worker_subrequests_total";
-const M_CRON: &str = "vrt_worker_cron_invocations_total";
-const M_ERRORS: &str = "vrt_worker_exceptions_total";
+const M_REQUESTS: &str = "of_worker_requests_total";
+const M_REQ_BYTES: &str = "of_worker_request_bytes_total";
+const M_RESP_BYTES: &str = "of_worker_response_bytes_total";
+const M_SUBREQ: &str = "of_worker_subrequests_total";
+const M_CRON: &str = "of_worker_cron_invocations_total";
+const M_ERRORS: &str = "of_worker_exceptions_total";
 
 /// One parsed Prometheus text sample.
 #[derive(Clone, Debug, PartialEq)]
@@ -367,7 +367,7 @@ impl HttpMeterSink {
         Ok(Self {
             http,
             url: format!(
-                "{}/api/internal/clusters/{}/vrt/meter/batch",
+                "{}/api/internal/clusters/{}/of/meter/batch",
                 base_url.trim_end_matches('/'),
                 cell_id
             ),
@@ -404,7 +404,7 @@ pub fn accumulate(out: &mut BTreeMap<String, WorkerUsage>, sample: &Sample, delt
     let Some(worker) = sample.labels.get("worker_id") else {
         return;
     };
-    // vrt-metrics folds cardinality overflow into the literal `_overflow`
+    // of-metrics folds cardinality overflow into the literal `_overflow`
     // worker id; it is not a real worker, so it must never reach the control
     // plane as a usage entry.
     if worker.is_empty() || worker == "_overflow" || !delta.is_finite() || delta <= 0.0 {
@@ -507,7 +507,7 @@ impl<S: MeterSource, K: MeterSink> MeterShipper<S, K> {
                 let delta = if sample.value >= old {
                     sample.value - old
                 } else {
-                    // Counter reset (vrt-host restart): the new value is the delta.
+                    // Counter reset (of-host restart): the new value is the delta.
                     sample.value
                 };
                 accumulate(&mut usage, sample, delta);
@@ -579,12 +579,12 @@ mod tests {
     #[test]
     fn parses_names_labels_escapes_and_comments() {
         let text = r#"
-# HELP vrt_worker_requests_total x
-vrt_worker_requests_total{worker_id="w1",status_class="2xx"} 12
-vrt_worker_request_bytes_total{worker_id="w1"} 1024
-vrt_worker_subrequests_total{worker_id="w1",binding_type="kv"} 3
+# HELP of_worker_requests_total x
+of_worker_requests_total{worker_id="w1",status_class="2xx"} 12
+of_worker_request_bytes_total{worker_id="w1"} 1024
+of_worker_subrequests_total{worker_id="w1",binding_type="kv"} 3
 bad_metric{worker_id="x" 5
-vrt_worker_requests_total{worker_id="w2",status_class="5xx"} NaN
+of_worker_requests_total{worker_id="w2",status_class="5xx"} NaN
 "#;
         let samples = parse_metrics(text);
         assert_eq!(samples.len(), 3);

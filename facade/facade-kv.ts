@@ -1,5 +1,5 @@
 // facade-kv system worker entry: vendored KVNamespace entrypoint plus the
-// vrt props → identity-header adapter (see props.ts). This VRT subclass also
+// of props → identity-header adapter (see props.ts). This OF subclass also
 // adds a bounded process-local read cache for explicit `cacheTtl` reads; it is
 // not the distributed Cloudflare edge cache.
 import type { KvEntry, KvReadOptions, SingleReadOperation } from "../third_party/open-compute/facade/kv/transport.js";

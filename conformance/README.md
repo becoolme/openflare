@@ -17,7 +17,7 @@ does not claim the entire binding API is covered.
 OpenFlare runs unmodified workerd, so the workerd runtime itself does
 not need re-testing. What this suite proves is the **binding layer**:
 facade (vendored `KVNamespace` / `R2Transport` / d1-api / queue-broker
-shims), `vrt-provider`, `vrt-sql`, DO storage, the queue dispatcher,
+shims), `of-provider`, `of-sql`, DO storage, the queue dispatcher,
 and the cron runner behave the way Cloudflare documents.
 
 Cases are **golden-behavior fixtures**: every `expect` must cite where
@@ -35,7 +35,7 @@ conformance/
   cases/<binding>/<id>/   one deployable worker project per case
     case.json             declarative steps + expected responses + evidence
     worker.js             the probe worker
-    wrangler.jsonc|vrt.toml  deploy manifest (bindings + hostnames/routes)
+    wrangler.jsonc|of.toml  deploy manifest (bindings + hostnames/routes)
   real-projects.json      pinned OSS Workers projects for manual regression
   results/                generated reports (latest.json + latest.md)
   test/                   node:test unit tests (no workerd needed)
@@ -86,9 +86,9 @@ Options (`node conformance/run.mjs --help`):
 | `--list` | print `real-projects.json` entries and exit |
 | `--validate` | validate all manifests and exit |
 
-A deploy hook may print `VRT_CASE_HOSTNAME=<host>` on stdout to set the
+A deploy hook may print `OF_CASE_HOSTNAME=<host>` on stdout to set the
 per-case request Host (hostname-routed targets like workers.dev, where
-the manifest's `*.vrt.local` route does not exist). An explicit `--host`
+the manifest's `*.of.local` route does not exist). An explicit `--host`
 still wins.
 
 ### Control-plane-backed all-in-one stack
@@ -139,10 +139,10 @@ does not say why. Two layers now surface the cause:
 
 The weekly workflow file is maintained separately; switching its
 bring-up step to `deploy/standalone/up.sh` gives the job log the same
-diagnostics. `vrt-sql` exiting with `VRT_SQL_DURABILITY_SAME_DEVICE`
+diagnostics. `of-sql` exiting with `OF_SQL_DURABILITY_SAME_DEVICE`
 means the dev-only exemption documented in
 [`deploy/standalone/README.md`](../deploy/standalone/README.md#durability-in-this-stack-devci-only)
-is missing from the generated `vrt-sql.toml`.
+is missing from the generated `of-sql.toml`.
 
 ## Differential vs Cloudflare
 
@@ -177,9 +177,9 @@ How the Cloudflare pass works:
 - `cf-deploy.mjs` provisions the bindings each case's `wrangler.jsonc`
   names (KV namespaces → real ids, D1 → real `database_id`, R2 buckets,
   queues — all `conf-*` named, idempotent on reruns), drops the
-  `*.vrt.local` routes for `workers_dev`, `wrangler deploy`s, and
+  `*.of.local` routes for `workers_dev`, `wrangler deploy`s, and
   reports `<worker>.<subdomain>.workers.dev` back via
-  `VRT_CASE_HOSTNAME`. `--url https://workers.dev` reaches the CF edge;
+  `OF_CASE_HOSTNAME`. `--url https://workers.dev` reaches the CF edge;
   the per-case Host header selects the worker.
 - Everything created is appended to `conformance/results/cf-state.json`;
   `cf-teardown.mjs` deletes exactly that ledger (run leftovers stay
@@ -190,7 +190,7 @@ How the Cloudflare pass works:
 - Cases report `skipped` (never silently "pass") when they cannot run:
   `case.cloudflare=false` under `--target cloudflare` (e.g.
   `cache-basic` — `caches.default` needs a custom zone, and the case
-  only has a `vrt.toml` manifest), and every restart-step case under
+  only has a `of.toml` manifest), and every restart-step case under
   `--no-restart` since real Cloudflare cannot be restarted by the suite.
 
 `.github/workflows/conformance-diff.yml` wires both passes +
@@ -224,10 +224,10 @@ node conformance/reference.mjs \
   services), so it is the real bundled wiring.
 - Supported manifests: `kv_namespaces`, `d1_databases`, `r2_buckets`,
   `ratelimits`, `vars`. Anything else (queues, cron, DO classes,
-  workflows, assets, `vrt.toml`) reports `skipped` with the unmapped
+  workflows, assets, `of.toml`) reports `skipped` with the unmapped
   keys — never a silently reduced stack.
 - workerd gates bundled modules behind `--experimental`; the runner
-  passes it (the fork keeps the gate, and vrt-host does the same).
+  passes it (the fork keeps the gate, and of-host does the same).
 - The run is a detector, not a gate: steps where the bundled module
   diverges from the case expectation (client-side validation shapes,
   `dump()`, response-size limits) are findings to triage, so CI runs it
@@ -239,7 +239,7 @@ node conformance/reference.mjs \
    equal `case.json`'s `id`; the `<binding>` dir name must equal the
    case's `binding` field.
 2. Write `worker.js` (the probe) and a manifest (`wrangler.jsonc` or
-   `vrt.toml`) with a unique `name` and a `*.vrt.local` route/hostname.
+   `of.toml`) with a unique `name` and a `*.of.local` route/hostname.
    The manifest's first route/hostname is used for the `Host` header
    unless `case.json` sets `hostname` or `--host` is given.
 3. Write `case.json`: `schemaVersion: 1`, `id`, `binding`, `title`,
@@ -295,7 +295,7 @@ readiness probe until it matches:
 {
   "name": "restart the runtime process",
   "restart": {
-    "services": ["vrt-host", "vrt"],
+    "services": ["of-host", "of"],
     "waitReady": {
       "request": { "path": "/state" },
       "expect": { "status": 200 },
@@ -307,9 +307,9 @@ readiness probe until it matches:
 ```
 
 - `services` is an ordered list handed to the hook verbatim. On the
-  standalone stack the order matters: `vrt-host` supervises workerd and
-  `vrt` joins its network namespace, so `vrt` is restarted after
-  `vrt-host`.
+  standalone stack the order matters: `of-host` supervises workerd and
+  `of` joins its network namespace, so `of` is restarted after
+  `of-host`.
 - `waitReady` is **required**. The runner probes it after the hook
   returns, with no fixed sleeps; a probe that never matches within
   `timeoutMs` fails the step.
@@ -339,7 +339,7 @@ stack), not that it passed.
 
 - 2026-11-21: Standalone bring-up now opts into the dev-only
   `allowSameDeviceDurability` exemption (Docker named volumes share one
-  device), so the weekly gate can actually boot `vrt-sql`; added
+  device), so the weekly gate can actually boot `of-sql`; added
   `deploy/standalone/up.sh` and a health preflight in
   `deploy-standalone.sh` that dump the failing service's logs instead of
   only `container … is unhealthy`.
@@ -359,10 +359,44 @@ stack), not that it passed.
 
 ## real-projects.json
 
-Pinned public Workers projects for manual regression. The runner does
-not fetch them automatically; to run one: clone at the listed commit,
-drop it onto a stack (`of deploy` in the compose `vrt` container —
-see `deploy/standalone/README.md`), and compare behavior against the
-recorded `expect` (`works|partial|fails|unknown`). Update the entry's
-`expect`/`notes` when verified. `node conformance/run.mjs --list`
-prints the manifest.
+Pinned public Workers projects (Cloudflare templates and community
+apps) used as a real-world regression set. `expect` records the known
+state (`works|partial|fails|unknown`); update it, and `notes`, when a
+run changes the picture. `node conformance/run.mjs --list` prints the
+manifest.
+
+### `of dev` smoke run
+
+`real-projects-dev.mjs` clones every project at its pinned commit,
+installs it, runs its build, starts `of dev` on it and probes its
+routes:
+
+```sh
+cargo build --release -p of-local --bin of
+node conformance/real-projects-dev.mjs                 # all projects
+node conformance/real-projects-dev.mjs --only serverless-dns,ccbikai-sink
+```
+
+Checkouts, installs and per-project logs (`setup.log`, `dev.log`) are
+cached under `~/.cache/openflare/real-projects` (`--cache`,
+`$OF_REAL_CACHE`); `--skip-install` reuses them. `--of-arg` passes
+extra flags to `of dev` (for example `--allow-unpinned-workerd`).
+Needs node, git and whatever package manager a project's lockfile
+names (npm, pnpm, yarn, bun).
+
+Each project ends as PASS, FAIL, XFAIL (failed, `expect: "fails"`)
+or XPASS (passed despite `expect: "fails"`). The exit code is 1 when
+any project FAILs, so a project that is not supposed to work yet must
+say `expect: "fails"` with the reason in `notes`.
+
+The optional `dev` block on an entry tunes the run:
+
+| field | default | meaning |
+|---|---|---|
+| `install` | from the lockfile (`npm ci`, `pnpm install --frozen-lockfile`, …) | install command run in the project dir; `false` skips it |
+| `build` | none | command run after install, for example `npm run build` or a wrangler `build.command`, which `of` does not run itself |
+| `dir` | `.` | directory, relative to `path`, that `of dev` runs in |
+| `checks` | `[{"path": "/", "status": "<500"}]` | requests made once the worker serves; `status` is a number, `"2xx"`, `"<500"` or an array of those, `bodyIncludes` an optional substring |
+| `env` | none | extra environment for install, build and `of dev` |
+| `ofArgs` | `[]` | extra `of dev` arguments, e.g. `["--env", "prod"]` for configs with named environments |
+| `readyTimeoutS` | 180 | how long to wait for `of dev` to start serving |

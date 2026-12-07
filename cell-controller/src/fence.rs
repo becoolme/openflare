@@ -264,11 +264,7 @@ mod tests {
     use super::*;
 
     fn tmp_path(tag: &str) -> PathBuf {
-        std::env::temp_dir().join(format!(
-            "vrt-fence-test-{}-{}.json",
-            std::process::id(),
-            tag
-        ))
+        std::env::temp_dir().join(format!("of-fence-test-{}-{}.json", std::process::id(), tag))
     }
 
     #[test]

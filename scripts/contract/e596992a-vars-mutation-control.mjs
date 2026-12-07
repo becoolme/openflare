@@ -34,7 +34,7 @@ const report = {
   startedAt: new Date(started).toISOString(),
   mutation:
     'resolve_var ignores tenant_id and searches the first tenant namespace containing the varRef',
-  targetTest: 'vrt-config/tests/render.rs::vars_are_tenant_scoped_cross_tenant_lookup_fails',
+  targetTest: 'of-config/tests/render.rs::vars_are_tenant_scoped_cross_tenant_lookup_fails',
   copyRoot,
 }
 try {
@@ -60,12 +60,12 @@ try {
   for (const anchor of ['vars.get(tenant_id)', 'vars.values()', 'find_map(|m| m.get(var_ref))']) {
     if (!patchText.includes(anchor)) throw new Error(`regression patch is missing anchor ${anchor}`)
   }
-  const sourcePath = path.join(copyRoot, 'vrt-config/src/capnp.rs')
+  const sourcePath = path.join(copyRoot, 'of-config/src/capnp.rs')
   const source = readFileSync(sourcePath, 'utf8')
   if (!source.includes(fixed)) throw new Error('fixed tenant-scoped lookup anchor not found')
   const targetDir = process.env.OPENFLARE_MUTATION_TARGET_DIR ?? path.join(copyRoot, '.cargo-target')
   mkdirSync(targetDir, { recursive: true })
-  const baseline = spawnSync('cargo', ["test", "-p", "vrt-config", "--test", "render", "vars_are_tenant_scoped_cross_tenant_lookup_fails", "--offline"], {
+  const baseline = spawnSync('cargo', ["test", "-p", "of-config", "--test", "render", "vars_are_tenant_scoped_cross_tenant_lookup_fails", "--offline"], {
     cwd: copyRoot, env: { ...process.env, CARGO_TARGET_DIR: targetDir }, encoding: 'utf8', maxBuffer: 20 * 1024 * 1024,
   })
   report.baselinePassed = historicalRunPassed(baseline, 'vars_are_tenant_scoped_cross_tenant_lookup_fails')
@@ -84,7 +84,7 @@ try {
     [
       'test',
       '-p',
-      'vrt-config',
+      'of-config',
       '--test',
       'render',
       'vars_are_tenant_scoped_cross_tenant_lookup_fails',
@@ -97,7 +97,7 @@ try {
       maxBuffer: 20 * 1024 * 1024,
     }
   )
-  report.command = 'cargo test -p vrt-config --test render vars_are_tenant_scoped_cross_tenant_lookup_fails --offline'
+  report.command = 'cargo test -p of-config --test render vars_are_tenant_scoped_cross_tenant_lookup_fails --offline'
   report.exitCode = run.status
   report.durationMs = Date.now() - started
   report.outputTail = `${run.stdout ?? ''}${run.stderr ?? ''}`.split('\n').slice(-40).join('\n')

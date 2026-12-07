@@ -32,7 +32,7 @@ block (the example keeps the default `auto-trailing-slash`):
 }
 ```
 
-Native `vrt.toml` equivalent (`examples/standalone-kv-assets/vrt.toml`):
+Native `of.toml` equivalent (`examples/standalone-kv-assets/of.toml`):
 
 ```toml
 [assets]
@@ -61,7 +61,7 @@ input are rejected.
 
 - At deploy, `[assets]` is scanned into a canonical manifest plus
   per-file sha256 objects in the content-addressed store shared by
-  `vrt-local` and `vrt-provider` (`vrt-local/src/worker_pkg.rs`).
+  `of-local` and `of-provider` (`of-local/src/worker_pkg.rs`).
 - `facade-assets` (`AssetTransport`) serves `env.<binding>.fetch()` —
   GET/HEAD only — from the provider's `/internal/assets/v1/fetch`,
   `route-index` and `can-fetch` routes.
@@ -73,8 +73,8 @@ input are rejected.
 
 ## Backends
 
-Content-addressed fs store (`[assets] dir` on both `vrt-provider` and
-`vrt-host`): `<dir>/<tenant>/manifests/<digest>.json` and
+Content-addressed fs store (`[assets] dir` on both `of-provider` and
+`of-host`): `<dir>/<tenant>/manifests/<digest>.json` and
 `<dir>/<tenant>/objects/<sha256>`. Deploy writes are verified — a digest
 that does not match the bytes is never committed.
 
@@ -90,7 +90,7 @@ is safe.
 
 The control-plane ingress is stricter than the standalone packer: at most
 8192 files, 8 MiB per object, a 1 MiB manifest body, and the plane's 512 MiB
-team asset quota. `VRT_ASSET_MAX_*` overrides do not widen those plane limits.
+team asset quota. `OF_ASSET_MAX_*` overrides do not widen those plane limits.
 The CLI also validates the plane's decoded request-path rules before upload
 (for example, a literal `%2e%2e` path component is rejected because the plane
 decodes it as `..`).
@@ -162,7 +162,7 @@ content may have pre-existed or may be shared by another concurrent deploy.
   the names the provider marks as `_headers`-touched, so
   backend-internal headers can never leak.
 - `_headers`/`_redirects` are validated at pack time
-  (`vrt-local/src/worker_pkg.rs`, both the directory scan and the
+  (`of-local/src/worker_pkg.rs`, both the directory scan and the
   upload path): ≤ 512 KiB, valid UTF-8, and — for `_headers` — at most
   256 distinct / 4 KiB of forwarded header names. The provider reads
   these files with those smaller caps, so shipping an unusable one
@@ -203,7 +203,7 @@ content may have pre-existed or may be shared by another concurrent deploy.
   `run_worker_first: false`/absent leaves `_routes.json` in control.
   Non-GET/HEAD requests keep the existing worker-first rule (assets only
   serve GET/HEAD), so an excluded POST still reaches the Worker.
-  Native `vrt.toml` deployments that never opt into `assetsFirst` have
+  Native `of.toml` deployments that never opt into `assetsFirst` have
   no router, so the file only applies to assets-first deployments.
 - `run_worker_first`: `true`/`false` or a list of `/`-prefixed globs
   with `!` asset-first exclusions — at most 100 rules × 100 bytes, no
@@ -211,15 +211,15 @@ content may have pre-existed or may be shared by another concurrent deploy.
   packer and the snapshot validator).
 - Routing defaults differ by config source: a wrangler-family deploy
   behaves like Cloudflare (assets-first, `run_worker_first` overrides);
-  native `vrt.toml` defaults to worker-first unless `assetsFirst = true`
+  native `of.toml` defaults to worker-first unless `assetsFirst = true`
   — preserving pre-T31c standalone behavior.
-- Pack-time caps: ≤ 20,000 files and ≤ 25 MiB per file (Cloudflare's free-plan limits). Cloudflare documents no total-size limit; the packer keeps a 512 MiB total guard for memory safety. Override any dimension with `VRT_ASSET_MAX_FILES`, `VRT_ASSET_MAX_FILE_BYTES`, `VRT_ASSET_MAX_TOTAL_BYTES` (invalid or zero values fall back to the default).
-  (`vrt-local/src/worker_pkg.rs`). Symlinks are rejected; dotfiles are
+- Pack-time caps: ≤ 20,000 files and ≤ 25 MiB per file (Cloudflare's free-plan limits). Cloudflare documents no total-size limit; the packer keeps a 512 MiB total guard for memory safety. Override any dimension with `OF_ASSET_MAX_FILES`, `OF_ASSET_MAX_FILE_BYTES`, `OF_ASSET_MAX_TOTAL_BYTES` (invalid or zero values fall back to the default).
+  (`of-local/src/worker_pkg.rs`). Symlinks are rejected; dotfiles are
   skipped.
 - MIME types come from a fixed extension table; unknown extensions map
   to `application/octet-stream`.
 - `_headers`/`_redirects`/`_routes.json` are validated at pack time
-  (`vrt-local/src/worker_pkg.rs`, both the directory scan and the
+  (`of-local/src/worker_pkg.rs`, both the directory scan and the
   upload path) so an unusable configuration fails the deploy instead of
   503ing every asset/routed request afterwards.
 
@@ -227,21 +227,21 @@ content may have pre-existed or may be shared by another concurrent deploy.
 
 `assets` accepts only `directory`, `binding`, `html_handling`,
 `not_found_handling`, `run_worker_first`, `base_path` — anything else →
-`VRT_CONFIG_UNSUPPORTED_FIELD` (`assets.<key>`). A missing `directory` →
-`VRT_CONFIG_INVALID`; invalid `run_worker_first` rules →
-`VRT_CONFIG_INVALID` (`assets.run_worker_first`); a `base_path` that is
-not a plain pathname → `VRT_CONFIG_INVALID` (`assets.base_path`).
+`OF_CONFIG_UNSUPPORTED_FIELD` (`assets.<key>`). A missing `directory` →
+`OF_CONFIG_INVALID`; invalid `run_worker_first` rules →
+`OF_CONFIG_INVALID` (`assets.run_worker_first`); a `base_path` that is
+not a plain pathname → `OF_CONFIG_INVALID` (`assets.base_path`).
 
 ## Examples and tests
 
 - `examples/standalone-kv-assets` — assets dir + SPA fallback on
-  `vrt.toml`.
+  `of.toml`.
 - `examples/standalone-wrangler` — `assets` block in `wrangler.jsonc`
   with `404-page` handling.
 - `facade/test/assets.test.mjs`, `facade/test/router.test.mjs`,
   `facade/test/router-contract.test.mjs` — facade asset/router contract
   tests.
-- `vrt-provider/tests/assets_fetch.rs` — provider assets route tests,
+- `of-provider/tests/assets_fetch.rs` — provider assets route tests,
   including `_routes.json` policies and fail-closed invalid config.
 - `conformance/cases/assets/assets-routes-json` — end-to-end
   include/exclude routing on the standalone stack.

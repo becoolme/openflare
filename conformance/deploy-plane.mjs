@@ -277,5 +277,5 @@ await waitFor(async () => {
 const detail = await api('GET', base)
 const host = detail.hostnames.find((item) => item.kind === 'MANAGED')?.hostname
 if (!host) throw new Error('managed worker hostname missing')
-console.log(`VRT_DEPLOY_RESOURCES=${JSON.stringify(resourceNames)}`)
-console.log(`VRT_CASE_HOSTNAME=${host}`)
+console.log(`OF_DEPLOY_RESOURCES=${JSON.stringify(resourceNames)}`)
+console.log(`OF_CASE_HOSTNAME=${host}`)

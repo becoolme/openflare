@@ -4,7 +4,7 @@
 // parsing, JSON unwrapping, and secret redaction without needing Docker.
 import http from 'node:http'
 import { spawn } from 'node:child_process'
-import { existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { chmodSync, existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import assert from 'node:assert/strict'
@@ -19,6 +19,32 @@ const buckets = new Map()
 const r2Ops = new Map()
 const databases = new Map()
 const d1Ops = new Map()
+
+// Match the plane/runtime migration ordering contract closely enough for the
+// ASCII fixture names: numeric leading path segments order numerically before
+// unnumbered segments, then fall back lexicographically.
+function compareD1MigrationPaths(a, b) {
+  const numeric = (segment) => {
+    const match = /^\s*([+-]?)(\d+)/.exec(segment)
+    if (!match) return null
+    return { negative: match[1] === '-', magnitude: BigInt(match[2]) }
+  }
+  const as = String(a).split('/')
+  const bs = String(b).split('/')
+  for (let i = 0; i < Math.min(as.length, bs.length); i += 1) {
+    const an = numeric(as[i])
+    const bn = numeric(bs[i])
+    if (an && bn) {
+      if (an.negative !== bn.negative) return an.negative ? -1 : 1
+      const cmp = an.magnitude < bn.magnitude ? -1 : an.magnitude > bn.magnitude ? 1 : 0
+      const ordered = an.negative ? -cmp : cmp
+      if (ordered !== 0) return ordered
+    } else if (an) return -1
+    else if (bn) return 1
+    if (as[i] !== bs[i]) return as[i] < bs[i] ? -1 : 1
+  }
+  return as.length - bs.length
+}
 const d1MigrationLedger = new Map()
 const queues = new Map()
 const queueOps = new Map()
@@ -60,17 +86,95 @@ const workerOf = (parts) => {
   const i = parts.indexOf('workers')
   return workers.get(wid(parts[parts.indexOf('teams') + 1], decodeURIComponent(parts[i + 1] ?? '')))
 }
+// Scoped API keys mirror the real plane's model: `<resource>:read|write`
+// scopes or `*`, derived from the LAST resource segment of the path.
+// Surface outside that matrix is refused to keys outright — authentication
+// passes, authorization denies. `/api/v1/identity` is the one exception
+// post-openflare-control#228: introspection is read-only self-knowledge,
+// so every authenticated key is admitted there and reads its own row.
+const apiKeys = new Map()
+// Optional per-key metadata for the introspection response; tests that do
+// not care about rendering get deterministic defaults like any real row.
+const apiKeyDetails = new Map()
+// Flip off to simulate planes that predate key introspection: scoped keys
+// are then authenticated at `/api/v1/identity` and refused with 403.
+let identityIntrospection = true
+const KEY_RESOURCES = ['workers', 'kv', 'd1', 'r2', 'queues', 'hyperdrive', 'workflows', 'durable-objects', 'domains', 'cells', 'teams', 'backups', 'edge', 'git-deploy', 'assets']
+const opScope = (opId) => {
+  if (d1Ops.has(opId)) return 'd1:write'
+  const kv = kvOps.get(opId)
+  if (kv) return ['KV_GET', 'KV_LIST'].includes(kv.kind) ? 'kv:read' : 'kv:write'
+  const r2 = r2Ops.get(opId)
+  if (r2) return ['R2_LIST', 'R2_HEAD', 'R2_GET', 'R2_STATS'].includes(r2.kind) ? 'r2:read' : 'r2:write'
+  if (queueOps.has(opId)) return 'queues:write'
+  const workflow = workflowOps.get(opId)
+  if (workflow) return workflow.kind === 'WF_GET' ? 'workflows:read' : 'workflows:write'
+  if (aeOps.has(opId)) return 'cells:read'
+  return null
+}
+const requiredScope = (method, pathname, body = {}) => {
+  const segments = pathname.split('/').filter(Boolean)
+  // Post-openflare-control#216: unified polling is authorized by the stored
+  // op's originating kind, never by a blanket cells:read classification.
+  if (segments.length === 6 && segments[2] === 'cells' && segments[4] === 'ops' && (method === 'GET' || method === 'HEAD')) {
+    return opScope(decodeURIComponent(segments[5]))
+  }
+  // Resource op submission admits either resource direction at the outer
+  // boundary and the route then requires the exact op kind. The net effect
+  // for this mock is the exact kind requirement.
+  if (method === 'POST' && segments.length === 8 && segments[2] === 'cells' && segments[7] === 'ops') {
+    if (segments[4] === 'kv') return ['KV_GET', 'KV_LIST'].includes(body.kind) ? 'kv:read' : 'kv:write'
+    if (segments[4] === 'r2') return ['R2_LIST', 'R2_HEAD', 'R2_GET', 'R2_STATS'].includes(body.kind) ? 'r2:read' : 'r2:write'
+  }
+  const resource = [...segments].reverse().find((s) => KEY_RESOURCES.includes(s))
+  if (!resource) return null
+  return `${resource}:${method === 'GET' || method === 'HEAD' ? 'read' : 'write'}`
+}
 const server = http.createServer((req, res) => {
   const u = new URL(req.url, 'http://x')
   const parts = u.pathname.split('/').filter(Boolean)
   requests.push(`${req.method} ${u.pathname}${u.search}`)
-  if (req.headers.authorization !== `Bearer ${token}`) return json(res, 401, 'bad token')
+  const bearer = (req.headers.authorization ?? '').replace(/^Bearer /, '')
+  const isMaster = bearer === token
+  const keyScopes = apiKeys.get(bearer)
+  if (req.method === 'GET' && u.pathname === '/api/v1/identity') {
+    if (!isMaster && !keyScopes) return json(res, 401, 'bad token')
+    if (keyScopes) {
+      if (!identityIntrospection) {
+        return json(res, 403, 'API keys may not use this part of the management surface')
+      }
+      const details = apiKeyDetails.get(bearer) ?? {}
+      const label = details.label ?? 'e2e key'
+      return json(res, 200, {
+        login: `api-key:${label}`,
+        authType: 'api-key',
+        key: {
+          id: details.id ?? 'e2ekeyid00000001',
+          label,
+          scopes: keyScopes,
+          createdAt: details.createdAt ?? '2026-01-01T00:00:00.000Z',
+          expiresAt: Object.hasOwn(details, 'expiresAt') ? details.expiresAt : null,
+          lastUsedAt: details.lastUsedAt ?? null,
+        },
+      })
+    }
+    // Pre-introspection planes know nothing of authType either: with the
+    // simulation flipped off, the master answer degrades to the bare login.
+    return json(res, 200, identityIntrospection ? { login: 'admin', authType: 'master' } : { login: 'admin' })
+  }
   const chunks = []
   req.on('data', (c) => chunks.push(c))
   req.on('end', () => {
     const rawBody = Buffer.concat(chunks)
     const assetUpload = parts[3] === 'local' && parts[4] === 'teams' && parts[6] === 'assets'
     const b = rawBody.length && !assetUpload ? JSON.parse(rawBody.toString('utf8')) : {}
+    if (!isMaster && !keyScopes) return json(res, 401, 'bad token')
+    if (keyScopes) {
+      const need = requiredScope(req.method, u.pathname, b)
+      if (!need || (!keyScopes.includes('*') && !keyScopes.includes(need))) {
+        return json(res, 403, need ? `API key lacks the required scope '${need}'` : 'API keys may not use this part of the management surface')
+      }
+    }
     if (req.method === 'GET' && u.pathname === '/api/v1/cells') return json(res, 200, { cells: [{ cellId: 'local' }] })
     if (req.method === 'GET' && u.pathname === '/api/v1/teams') return json(res, 200, { teams: [] })
     if (req.method === 'POST' && u.pathname === '/api/v1/teams') return json(res, 201, { team: { teamId: b.teamId } })
@@ -189,12 +293,14 @@ const server = http.createServer((req, res) => {
         const opId = `queue-op-${queueOps.size + 1}`
         const status = httpAction === 'messages/pull' && b.batch_size === 99 ? 'FAILED'
           : httpAction === 'messages/pull' && b.batch_size === 100 ? 'PENDING' : 'DONE'
+        const dlq = b.dead_letter_queue ? [...queues.values()].find((x) => x.name === b.dead_letter_queue) : null
         const result = httpAction === 'consumer/http'
-          ? { enabled: b.enabled, max_retries: b.max_retries, dead_letter_queue: b.dead_letter_queue }
+          ? { enabled: b.enabled, max_retries: b.max_retries, deadLetterQueueId: b.enabled && dlq ? dlq.queue_id : null }
           : httpAction === 'messages/pull'
             ? { messages: [{ id: 'message-1', body: 'hello', lease_id: 'lease-1', attempts: 1 }], message_backlog_count: 1 }
             : { ackCount: b.acks.length, retryCount: b.retries.length }
-        queueOps.set(opId, { id: opId, kind: httpAction, payload: b, status, result: status === 'DONE' ? result : null, error: status === 'FAILED' ? 'forced HTTP pull failure' : null })
+        const kind = httpAction === 'consumer/http' ? 'QUEUE_HTTP_CONFIG' : httpAction === 'messages/pull' ? 'QUEUE_PULL' : 'QUEUE_ACK'
+        queueOps.set(opId, { id: opId, kind, payload: b, status, result: status === 'DONE' ? result : null, error: status === 'FAILED' ? 'forced HTTP pull failure' : null })
         return json(res, 202, { opId, channel: 'cell' })
       }
       if (parts[6] === 'messages' && req.method === 'POST') {
@@ -288,7 +394,7 @@ const server = http.createServer((req, res) => {
       if (!db) return json(res, 404, 'D1 database not found')
       const action = parts[7]
       if (action === 'migrations' && req.method === 'GET') {
-        const applied = [...(d1MigrationLedger.get(dbId) ?? [])].sort().map((name) => ({ name, opId: null, appliedAt: '2026-01-01T00:00:00.000Z' }))
+        const applied = [...(d1MigrationLedger.get(dbId) ?? [])].sort(compareD1MigrationPaths).map((name) => ({ name, opId: null, appliedAt: '2026-01-01T00:00:00.000Z' }))
         if (parts[8] === 'status') {
           return json(res, 200, { applied, pending: [...d1Ops.values()].filter((x) => x.kind === 'MIGRATIONS_APPLY' && x.status === 'PENDING') })
         }
@@ -300,7 +406,9 @@ const server = http.createServer((req, res) => {
         let alreadyApplied = []
         let payload = b
         if (kind === 'EXECUTE') {
-          result = { results: [{ success: true, results: [], meta: { changes: b.sql.startsWith('insert') ? 1 : 0 } }] }
+          result = String(b.sql).includes('sql-error')
+            ? { success: false, error: 'near "missing": syntax error', code: 'OF_SQL_ERROR', retryable: false }
+            : { results: [{ success: true, results: [], meta: { changes: b.sql.startsWith('insert') ? 1 : 0 } }] }
         } else if (kind === 'MIGRATIONS_APPLY') {
           const ledger = d1MigrationLedger.get(dbId) ?? new Set()
           d1MigrationLedger.set(dbId, ledger)
@@ -326,18 +434,28 @@ const server = http.createServer((req, res) => {
           result = { success: true, promoted: true, epoch: (b.expectedEpoch ?? 1) + 1 }
         }
         const opId = `d1-op-${d1Ops.size + 1}`
-        const marker = kind === 'EXECUTE' ? b.sql : kind === 'MIGRATIONS_APPLY' ? (payload.migrations?.[0]?.name ?? '') : (b.reason ?? '')
+        const migrationFailureIndex = kind === 'MIGRATIONS_APPLY'
+          ? (payload.migrations ?? []).findIndex((x) => String(x.name).includes('force-fail'))
+          : -1
+        const marker = kind === 'EXECUTE'
+          ? b.sql
+          : kind === 'MIGRATIONS_APPLY'
+            ? (payload.migrations ?? []).map((x) => x.name).join('\n')
+            : (b.reason ?? '')
         const status = marker.includes('force-fail') ? 'FAILED' : marker.includes('force-pending') ? 'PENDING' : 'DONE'
-        if (kind === 'MIGRATIONS_APPLY' && status === 'DONE') {
+        if (kind === 'MIGRATIONS_APPLY' && status === 'FAILED' && migrationFailureIndex >= 0) {
+          result = { applied: payload.migrations.slice(0, migrationFailureIndex).map((x) => x.name) }
+        }
+        if (kind === 'MIGRATIONS_APPLY') {
           const ledger = d1MigrationLedger.get(dbId)
-          for (const name of result.applied) ledger.add(name)
+          for (const name of result.applied ?? []) ledger.add(name)
         }
         d1Ops.set(opId, {
           id: opId,
           kind,
           payload,
           status,
-          result: status === 'DONE' ? result : null,
+          result,
           error: status === 'FAILED' ? 'forced failure' : null,
         })
         return json(res, 202, { opId, channel: 'd1', alreadyApplied })
@@ -385,7 +503,7 @@ const server = http.createServer((req, res) => {
         return json(res, 200, { buckets: [...buckets.values()].filter((x) => !team || x.team_id === team).map((x) => ({ bucket_name: x.bucket_name, bucket_id: x.bucket_id, team_id: x.team_id })) })
       }
       if (!bucketName && req.method === 'POST') {
-        const bucket = { bucket_name: b.bucketName, bucket_id: `vrt-${b.bucketName}`, team_id: b.teamId, data: new Map() }
+        const bucket = { bucket_name: b.bucketName, bucket_id: `of-${b.bucketName}`, team_id: b.teamId, data: new Map() }
         buckets.set(bucket.bucket_name, bucket)
         return json(res, 201, { bucket: { bucket_name: bucket.bucket_name, bucket_id: bucket.bucket_id, team_id: bucket.team_id } })
       }
@@ -457,6 +575,19 @@ const server = http.createServer((req, res) => {
         return json(res, 202, { opId, channel: 'cell' })
       }
       if (!parts[7] && req.method === 'DELETE') {
+        if (bucketName === 'proxy-detach') {
+          const opId = `r2-detach-${r2Ops.size + 1}`
+          r2Ops.set(opId, {
+            id: opId,
+            kind: 'R2_PROXY_DETACH',
+            payload: {},
+            status: 'DONE',
+            result: { emptyUploads: true },
+            error: null,
+          })
+          buckets.delete(bucketName)
+          return json(res, 202, { opId, channel: 'cell' })
+        }
         buckets.delete(bucketName)
         return json(res, 200, { deleted: true })
       }
@@ -489,7 +620,7 @@ const server = http.createServer((req, res) => {
       if (!row) return json(res, 404, 'Hyperdrive not found')
       if (!parts[6] && req.method === 'GET') return json(res, 200, { hyperdrive: publicHd(row) })
       if (!parts[6] && req.method === 'DELETE') {
-        const resourceId = `vrtdb:${hdId}`
+        const resourceId = `ofdb:${hdId}`
         const referenced = [...workers.values()].some((w) => w.versions.some((v) => (v.bindings ?? []).some((binding) => binding.type === 'HYPERDRIVE' && binding.resourceId === resourceId)))
         if (referenced) return json(res, 409, 'Hyperdrive is referenced by a version')
         hyperdrives.delete(hdId)
@@ -503,7 +634,7 @@ const server = http.createServer((req, res) => {
       }
       if (parts[6] === 'binding' && req.method === 'GET') {
         return json(res, 200, {
-          binding: { type: 'HYPERDRIVE', resourceId: `vrtdb:${hdId}` },
+          binding: { type: 'HYPERDRIVE', resourceId: `ofdb:${hdId}` },
           credentialConfigured: row.credential_user != null,
           credentialNote: 'connection credentials are write-only in the plane and delivered only to the cell provider',
         })
@@ -545,7 +676,7 @@ const server = http.createServer((req, res) => {
         return json(res, 200, { pgTenant: publicPg(row) })
       }
       if (!parts[6] && req.method === 'DELETE') {
-        const resourceId = `vrtpg:${pgId}`
+        const resourceId = `ofpg:${pgId}`
         const referenced = [...workers.values()].some((w) => w.versions.some((v) => (v.bindings ?? []).some((binding) => binding.type === 'PG' && binding.resourceId === resourceId)))
         if (referenced) return json(res, 409, 'PG tenant is referenced by a version')
         pgTenants.delete(pgId)
@@ -558,7 +689,7 @@ const server = http.createServer((req, res) => {
       }
       if (parts[6] === 'binding' && req.method === 'GET') {
         return json(res, 200, {
-          binding: { type: 'PG', resourceId: `vrtpg:${pgId}` },
+          binding: { type: 'PG', resourceId: `ofpg:${pgId}` },
           credentialConfigured: row.credential_token != null,
           credentialNote: 'PG tokens are write-only in the plane and delivered only to the cell provider',
         })
@@ -984,8 +1115,8 @@ const env = { ...process.env, OF_CONFIG_HOME: join(tmp, 'cfg') }
 const target = process.env.CARGO_TARGET_DIR || 'target'
 const exe = process.platform === 'win32' ? 'of.exe' : 'of'
 const of = resolve(process.env.OF_BIN || join(target, 'debug', exe))
-const spawnOf = (args, input = '', cwd) => new Promise((resolve, reject) => {
-  const child = spawn(of, args, { env, ...(cwd ? { cwd } : {}) })
+const spawnOf = (args, input = '', cwd, extraEnv = {}) => new Promise((resolve, reject) => {
+  const child = spawn(of, args, { env: { ...env, ...extraEnv }, ...(cwd ? { cwd } : {}) })
   let stdout = ''
   let stderr = ''
   child.stdout.on('data', (c) => (stdout += c))
@@ -997,15 +1128,15 @@ const spawnOf = (args, input = '', cwd) => new Promise((resolve, reject) => {
   })
   child.stdin.end(input)
 })
-const run = async (args, input = '', cwd) => {
-  const r = await spawnOf(args, input, cwd)
+const run = async (args, input = '', cwd, extraEnv) => {
+  const r = await spawnOf(args, input, cwd, extraEnv)
   if (r.status !== 0) {
     throw new Error(`of ${args.join(' ')} failed\nstdout:${r.stdout}\nstderr:${r.stderr}`)
   }
   return r.stdout
 }
-const runErr = async (args, input = '', cwd) => {
-  const r = await spawnOf(args, input, cwd)
+const runErr = async (args, input = '', cwd, extraEnv) => {
+  const r = await spawnOf(args, input, cwd, extraEnv)
   if (r.status === 0) throw new Error(`of ${args.join(' ')} unexpectedly succeeded\nstdout:${r.stdout}`)
   return r.stderr || r.stdout
 }
@@ -1013,12 +1144,20 @@ const runErr = async (args, input = '', cwd) => {
 try {
   mkdirSync(join(tmp, 'w'))
   writeFileSync(join(tmp, 'w', 'main.js'), 'export default { async fetch() { return new Response("ok") } }\n')
-  writeFileSync(join(tmp, 'w', 'vrt.toml'), 'name="e2e"\nmainModule="main.js"\ncompatibilityDate="2024-09-25"\n\n[secrets]\nAPI_KEY="API_REF"\n')
+  writeFileSync(join(tmp, 'w', 'of.toml'), 'name="e2e"\nmainModule="main.js"\ncompatibilityDate="2024-09-25"\n\n[secrets]\nAPI_KEY="API_REF"\n')
+  mkdirSync(join(tmp, 'defaultw'))
+  writeFileSync(join(tmp, 'defaultw', 'main.js'), 'export default { async fetch() { return new Response("ok") } }\n')
+  writeFileSync(join(tmp, 'defaultw', 'of.toml'), 'name="default-worker"\nmainModule="main.js"\ncompatibilityDate="2024-09-25"\n')
   writeFileSync(join(tmp, 'secrets'), 'API_REF=super-secret-value\nDIRECT=other-secret\n')
   writeFileSync(join(tmp, 'kv-file.txt'), 'file-value\n')
   writeFileSync(join(tmp, 'r2-binary.bin'), Buffer.from([0, 1, 2, 255]))
+  const r2Large = Buffer.alloc(4 * 1024 * 1024)
+  for (let i = 0; i < r2Large.length; i++) r2Large[i] = (i * 131 + 17) % 256
+  writeFileSync(join(tmp, 'r2-large.bin'), r2Large)
+  writeFileSync(join(tmp, 'r2-oversize.bin'), Buffer.alloc(4 * 1024 * 1024 + 1, 0x5a))
   writeFileSync(join(tmp, 'query.sql'), 'select 1')
   writeFileSync(join(tmp, '001.sql'), 'create table t (id integer primary key)')
+  writeFileSync(join(tmp, '002.sql'), 'insert into t values (1)')
   writeFileSync(join(tmp, 'migrations.json'), JSON.stringify([{ name: '002_json', sql: 'insert into t values (1)' }]))
   mkdirSync(join(tmp, 'd1proj', 'migrations'), { recursive: true })
   writeFileSync(join(tmp, 'd1proj', 'main.js'), 'export default {}\n')
@@ -1029,6 +1168,10 @@ try {
   mkdirSync(join(tmp, 'd1proj', 'migrations', '10_nested'), { recursive: true })
   writeFileSync(join(tmp, 'd1proj', 'migrations', '9_nested', 'migration.sql'), 'create table nested_nine (id integer)')
   writeFileSync(join(tmp, 'd1proj', 'migrations', '10_nested', 'migration.sql'), 'create table nested_ten (id integer)')
+  mkdirSync(join(tmp, 'd1proj', 'migrations', 'deep', '11_deepest'), { recursive: true })
+  mkdirSync(join(tmp, 'd1proj', 'migrations', 'deep', '12_later'), { recursive: true })
+  writeFileSync(join(tmp, 'd1proj', 'migrations', 'deep', '11_deepest', 'migration.sql'), 'create table deep_eleven (id integer)')
+  writeFileSync(join(tmp, 'd1proj', 'migrations', 'deep', '12_later', 'migration.sql'), 'create table deep_twelve (id integer)')
   // minimatch `dot: false`: wildcards never match dot segments, so neither
   // file is discovered in the flat (*.sql) or nested (*/migration.sql)
   // phase. The exact applied-name assertions below fail if either leaks in.
@@ -1043,7 +1186,7 @@ try {
   writeFileSync(join(tmp, 'd1whitespace', 'migrations', '000_blank.sql'), '  \n\t\n')
   mkdirSync(join(tmp, 'qc'))
   writeFileSync(join(tmp, 'qc', 'main.js'), 'export default { async fetch() { return new Response("ok") }, async queue() {} }\n')
-  writeFileSync(join(tmp, 'qc', 'vrt.toml'), 'name="qc-worker"\nmainModule="main.js"\ncompatibilityDate="2024-09-25"\n\n[[queueConsumers]]\nqueue="cli-queue"\ndeadLetterQueue="cli-dlq"\nmaxBatchSize=5\nmaxBatchTimeoutMs=1000\nmaxRetries=2\nretryDelaySeconds=3\nmaxConcurrency=4\n\n[bindings]\nversionMetadata="CF_VERSION_METADATA"\nworkerLoaders=["LOADER"]\nunsafeEvals=["UNSAFE"]\nimages=["IMAGES"]\nbrowser=["BROWSER"]\n\n[bindings.analyticsEngine]\nAE="weather"\n\n[bindings.ratelimit]\nRL={namespaceId="1001",limit=1500,period=60}\n\n[bindings.sendEmail]\nEMAIL={allowedSenderAddresses=["ops@example.com"],allowedDestinationAddresses=["a@example.com","b@example.com"]}\nPIN={destinationAddress="test@example.com"}\n\n[bindings.flagship]\nFLAGS="checkout"\n\n[bindings.vectorize]\nVECTORIZE={index_name="docs-index",dimensions=3,metric="cosine"}\n\n[bindings.hyperdrive]\nDB="edge-db"\n\n[bindings.pg]\nPG="edge-pg"\n\n[bindings.k2]\nSTREAM="events_01"\n\n[bindings.secretsStore]\nSECRET={storeId="default",secretName="api-key"}\n\n[observability]\nenabled=true\nlogsEnabled=true\nheadSamplingRatePpm=250000\ninvocationLogs=false\n\n[[tailConsumers]]\nservice="tail-target"\n\n[[streamingTailConsumers]]\nservice="stream-target"\n\n[quotas]\ncpuMs=100\nmemoryMb=128\nsubrequests=50\noutboundConnections=8\n\n[bindings.service]\nSVC="tail-target"\nRPC={service="stream-target",entrypoint="Api",props={z=1,region="test"}}\n')
+  writeFileSync(join(tmp, 'qc', 'of.toml'), 'name="qc-worker"\nmainModule="main.js"\ncompatibilityDate="2024-09-25"\n\n[[queueConsumers]]\nqueue="cli-queue"\ndeadLetterQueue="cli-dlq"\nmaxBatchSize=5\nmaxBatchTimeoutMs=1000\nmaxRetries=2\nretryDelaySeconds=3\nmaxConcurrency=4\n\n[bindings]\nversionMetadata="CF_VERSION_METADATA"\nworkerLoaders=["LOADER"]\nunsafeEvals=["UNSAFE"]\nimages=["IMAGES"]\nbrowser=["BROWSER"]\n\n[bindings.analyticsEngine]\nAE="weather"\n\n[bindings.ratelimit]\nRL={namespaceId="1001",limit=1500,period=60}\n\n[bindings.sendEmail]\nEMAIL={allowedSenderAddresses=["ops@example.com"],allowedDestinationAddresses=["a@example.com","b@example.com"]}\nPIN={destinationAddress="test@example.com"}\n\n[bindings.flagship]\nFLAGS="checkout"\n\n[bindings.vectorize]\nVECTORIZE={index_name="docs-index",dimensions=3,metric="cosine"}\n\n[bindings.hyperdrive]\nDB="edge-db"\n\n[bindings.pg]\nPG="edge-pg"\n\n[bindings.k2]\nSTREAM="events_01"\n\n[bindings.secretsStore]\nSECRET={storeId="default",secretName="api-key"}\n\n[observability]\nenabled=true\nlogsEnabled=true\nheadSamplingRatePpm=250000\ninvocationLogs=false\n\n[[tailConsumers]]\nservice="tail-target"\n\n[[streamingTailConsumers]]\nservice="stream-target"\n\n[quotas]\ncpuMs=100\nmemoryMb=128\nsubrequests=50\noutboundConnections=8\n\n[bindings.service]\nSVC="tail-target"\nRPC={service="stream-target",entrypoint="Api",props={z=1,region="test"}}\n')
   writeFileSync(join(tmp, 'qc', 'flagship.json'), JSON.stringify({
     checkout: {
       flags: {
@@ -1059,20 +1202,20 @@ try {
   for (const target of ['tail-target', 'stream-target']) {
     mkdirSync(join(tmp, target))
     writeFileSync(join(tmp, target, 'main.js'), 'export default {}\n')
-    writeFileSync(join(tmp, target, 'vrt.toml'), `name="${target}"\nmainModule="main.js"\ncompatibilityDate="2024-09-25"\n`)
+    writeFileSync(join(tmp, target, 'of.toml'), `name="${target}"\nmainModule="main.js"\ncompatibilityDate="2024-09-25"\n`)
   }
   mkdirSync(join(tmp, 'wf'))
   writeFileSync(join(tmp, 'wf', 'main.js'), 'import { WorkflowEntrypoint } from "cloudflare:workers";\nexport class OrderFlow extends WorkflowEntrypoint { async run() {} }\nexport default { async fetch() { return new Response("ok") } }\n')
-  writeFileSync(join(tmp, 'wf', 'vrt.toml'), 'name="wf-worker"\nmainModule="main.js"\ncompatibilityDate="2024-09-25"\n\n[[workflows]]\nname="order-flow"\nbinding="WF"\nclassName="OrderFlow"\nlimitsSteps=10\n')
+  writeFileSync(join(tmp, 'wf', 'of.toml'), 'name="wf-worker"\nmainModule="main.js"\ncompatibilityDate="2024-09-25"\n\n[[workflows]]\nname="order-flow"\nbinding="WF"\nclassName="OrderFlow"\nlimitsSteps=10\n')
   mkdirSync(join(tmp, 'wf-bad'))
   writeFileSync(join(tmp, 'wf-bad', 'main.js'), 'export class OrderFlow { async run() {} }\nexport default {}\n')
-  writeFileSync(join(tmp, 'wf-bad', 'vrt.toml'), 'name="wf-bad-worker"\nmainModule="main.js"\ncompatibilityDate="2024-09-25"\n\n[[workflows]]\nname="order-flow"\nbinding="WF"\nclassName="OrderFlow"\n')
+  writeFileSync(join(tmp, 'wf-bad', 'of.toml'), 'name="wf-bad-worker"\nmainModule="main.js"\ncompatibilityDate="2024-09-25"\n\n[[workflows]]\nname="order-flow"\nbinding="WF"\nclassName="OrderFlow"\n')
   mkdirSync(join(tmp, 'wf-missing-target'))
   writeFileSync(join(tmp, 'wf-missing-target', 'main.js'), 'export default {}\n')
-  writeFileSync(join(tmp, 'wf-missing-target', 'vrt.toml'), 'name="wf-missing-target-worker"\nmainModule="main.js"\ncompatibilityDate="2024-09-25"\n\n[[workflows]]\nname="order-flow"\nbinding="WF"\nclassName="OrderFlow"\nscriptName="missing-target"\n')
+  writeFileSync(join(tmp, 'wf-missing-target', 'of.toml'), 'name="wf-missing-target-worker"\nmainModule="main.js"\ncompatibilityDate="2024-09-25"\n\n[[workflows]]\nname="order-flow"\nbinding="WF"\nclassName="OrderFlow"\nscriptName="missing-target"\n')
   mkdirSync(join(tmp, 'wf-collide'))
   writeFileSync(join(tmp, 'wf-collide', 'main.js'), 'import { WorkflowEntrypoint } from "cloudflare:workers";\nexport class OrderFlow extends WorkflowEntrypoint { async run() {} }\nexport default {}\n')
-  writeFileSync(join(tmp, 'wf-collide', 'vrt.toml'), 'name="wf-collide-worker"\nmainModule="main.js"\ncompatibilityDate="2024-09-25"\n\n[vars]\nWF="x"\n\n[[workflows]]\nname="order-flow"\nbinding="WF"\nclassName="OrderFlow"\n')
+  writeFileSync(join(tmp, 'wf-collide', 'of.toml'), 'name="wf-collide-worker"\nmainModule="main.js"\ncompatibilityDate="2024-09-25"\n\n[vars]\nWF="x"\n\n[[workflows]]\nname="order-flow"\nbinding="WF"\nclassName="OrderFlow"\n')
   mkdirSync(join(tmp, 'do-provider'))
   writeFileSync(join(tmp, 'do-provider', 'main.js'), `export class ProvidedDO {}
 export default {}
@@ -1123,18 +1266,18 @@ new_classes=["KvCounter"]
   writeFileSync(join(tmp, 'assetsw', 'main.js'), 'export default { async fetch() { return new Response("worker") } }\n')
   writeFileSync(join(tmp, 'assetsw', 'public', 'index.html'), '<h1>asset</h1>\n')
   writeFileSync(join(tmp, 'assetsw', 'public', 'app.js'), 'console.log("asset")\n')
-  writeFileSync(join(tmp, 'assetsw', 'vrt.toml'), 'name="assets-worker"\nmainModule="main.js"\ncompatibilityDate="2024-09-25"\n\n[assets]\ndir="public"\nbinding="ASSETS"\nassetsFirst=true\nbasePath="/blog/"\nrunWorkerFirst=["/api/*","!/assets/*"]\nhtmlHandling="none"\nnotFoundHandling="404-page"\n')
+  writeFileSync(join(tmp, 'assetsw', 'of.toml'), 'name="assets-worker"\nmainModule="main.js"\ncompatibilityDate="2024-09-25"\n\n[assets]\ndir="public"\nbinding="ASSETS"\nassetsFirst=true\nbasePath="/blog/"\nrunWorkerFirst=["/api/*","!/assets/*"]\nhtmlHandling="none"\nnotFoundHandling="404-page"\n')
   mkdirSync(join(tmp, 'assetpre'))
   writeFileSync(join(tmp, 'assetpre', 'main.js'), 'export default {}\n')
-  writeFileSync(join(tmp, 'assetpre', 'vrt.toml'), `name="asset-pre-worker"\nmainModule="main.js"\ncompatibilityDate="2024-09-25"\n\n[bindings.assets]\nPRECOMPUTED="${'d'.repeat(64)}"\n`)
+  writeFileSync(join(tmp, 'assetpre', 'of.toml'), `name="asset-pre-worker"\nmainModule="main.js"\ncompatibilityDate="2024-09-25"\n\n[bindings.assets]\nPRECOMPUTED="${'d'.repeat(64)}"\n`)
   mkdirSync(join(tmp, 'assetmissing'))
   writeFileSync(join(tmp, 'assetmissing', 'main.js'), 'export default {}\n')
-  writeFileSync(join(tmp, 'assetmissing', 'vrt.toml'), `name="asset-missing-worker"\nmainModule="main.js"\ncompatibilityDate="2024-09-25"\n\n[bindings.assets]\nMISSING="${'e'.repeat(64)}"\n`)
+  writeFileSync(join(tmp, 'assetmissing', 'of.toml'), `name="asset-missing-worker"\nmainModule="main.js"\ncompatibilityDate="2024-09-25"\n\n[bindings.assets]\nMISSING="${'e'.repeat(64)}"\n`)
   mkdirSync(join(tmp, 'assetcombo'))
   mkdirSync(join(tmp, 'assetcombo', 'public'))
   writeFileSync(join(tmp, 'assetcombo', 'main.js'), 'export default {}\n')
   writeFileSync(join(tmp, 'assetcombo', 'public', 'index.html'), 'combo\n')
-  writeFileSync(join(tmp, 'assetcombo', 'vrt.toml'), `name="asset-combo-worker"\nmainModule="main.js"\ncompatibilityDate="2024-09-25"\n\n[assets]\ndir="public"\nbinding="ASSETS"\nassetsFirst=true\n\n[bindings.assets]\nPRECOMPUTED="${'d'.repeat(64)}"\n`)
+  writeFileSync(join(tmp, 'assetcombo', 'of.toml'), `name="asset-combo-worker"\nmainModule="main.js"\ncompatibilityDate="2024-09-25"\n\n[assets]\ndir="public"\nbinding="ASSETS"\nassetsFirst=true\n\n[bindings.assets]\nPRECOMPUTED="${'d'.repeat(64)}"\n`)
   mkdirSync(join(tmp, 'typedvars'))
   writeFileSync(join(tmp, 'typedvars', 'main.js'), 'export default {}\n')
   writeFileSync(join(tmp, 'typedvars', 'wrangler.json'), JSON.stringify({
@@ -1163,13 +1306,13 @@ new_classes=["KvCounter"]
   writeFileSync(join(tmp, 'hostauto', 'wrangler.toml'), 'name="host-auto-worker"\nmain="main.js"\ncompatibility_date="2024-09-25"\nno_bundle=true\nroutes=[{pattern="first.example.com",custom_domain=true}]\n')
   mkdirSync(join(tmp, 'hostnative'))
   writeFileSync(join(tmp, 'hostnative', 'main.js'), 'export default {}\n')
-  writeFileSync(join(tmp, 'hostnative', 'vrt.toml'), 'name="host-native-worker"\nmainModule="main.js"\ncompatibilityDate="2024-09-25"\nhostnames=["native.example.com"]\n')
+  writeFileSync(join(tmp, 'hostnative', 'of.toml'), 'name="host-native-worker"\nmainModule="main.js"\ncompatibilityDate="2024-09-25"\nhostnames=["native.example.com"]\n')
   mkdirSync(join(tmp, 'hostconflict'))
   writeFileSync(join(tmp, 'hostconflict', 'main.js'), 'export default {}\n')
   writeFileSync(join(tmp, 'hostconflict', 'wrangler.toml'), 'name="host-conflict-worker"\nmain="main.js"\ncompatibility_date="2024-09-25"\nno_bundle=true\nroutes=[{pattern="first.example.com",custom_domain=true}]\n')
   mkdirSync(join(tmp, 'missing'))
   writeFileSync(join(tmp, 'missing', 'main.js'), 'export default {}\n')
-  writeFileSync(join(tmp, 'missing', 'vrt.toml'), 'name="e2e-missing"\nmainModule="main.js"\ncompatibilityDate="2024-09-25"\n\n[secrets]\nAPI_KEY="API_REF"\n')
+  writeFileSync(join(tmp, 'missing', 'of.toml'), 'name="e2e-missing"\nmainModule="main.js"\ncompatibilityDate="2024-09-25"\n\n[secrets]\nAPI_KEY="API_REF"\n')
   const badToken = 'bad-token-0123456789abcdef0123456789abcdef0123456789'
   await runErr(['login', '--url', `http://127.0.0.1:${port}`, '--profile', 'e2e', '--cell', 'local', '--team', 'e2e'], `${badToken}\n`)
   assert.equal(existsSync(join(tmp, 'cfg', 'config.json')), false)
@@ -1177,7 +1320,226 @@ new_classes=["KvCounter"]
   const configPath = join(tmp, 'cfg', 'config.json')
   assert.equal(statSync(configPath).mode & 0o777, 0o600)
   assert.equal(JSON.parse(readFileSync(configPath, 'utf8')).profiles.e2e.token, token)
-  const deploy = JSON.parse(await run(['deploy', '--profile', 'e2e', '--tag', 'release-7', '--secrets-file', join(tmp, 'secrets'), join(tmp, 'w')]))
+
+  // ── deploy target resolution (milestone 2) ─────────────────────────
+  // With no target flags at all, deploy uses the current profile (e2e)
+  // rather than falling back to a guessed local or standalone target.
+  const defaultDeploy = JSON.parse(await run(['deploy', '--json', join(tmp, 'defaultw')]))
+  assert.equal(defaultDeploy.cellId, 'local')
+  assert.equal(defaultDeploy.teamId, 'e2e')
+  assert.equal(defaultDeploy.worker, 'default-worker')
+  // Without --json the same deploy prints a short human summary.
+  const humanDeploy = await run(['deploy', join(tmp, 'defaultw')])
+  assert.match(humanDeploy, /^✓ Deployed default-worker\n {2}version {4}\S+/)
+  assert.doesNotMatch(humanDeploy, /cellId|bundleDigest/)
+
+  // With no profile store, the same invocation fails before any network
+  // I/O and points at login plus the fully explicit escape hatch.
+  const emptyCfg = join(tmp, 'empty-cfg')
+  const requestsBeforeNoProfile = requests.length
+  const noProfile = await runErr(['deploy', join(tmp, 'defaultw')], '', undefined, { OF_CONFIG_HOME: emptyCfg, OF_PROFILE: '' })
+  assert.match(noProfile, /run `of login` first/)
+  assert.match(noProfile, /--site/)
+  assert.match(noProfile, /--token-file/)
+  assert.match(noProfile, /--cell/)
+  assert.match(noProfile, /--team/)
+  assert.equal(requests.length, requestsBeforeNoProfile)
+
+  // ── login/profile credential surface (milestone 1) ──────────────────
+  // `--site` is the target-site alias of `--url`; the master token gets
+  // full identity introspection back in the login output.
+  const aliasedLogin = JSON.parse(await run(['login', '--site', `http://127.0.0.1:${port}`, '--profile', 'aliased', '--cell', 'local', '--team', 'alias-team'], `${token}\n`))
+  assert.equal(aliasedLogin.identity, 'admin')
+  assert.equal(aliasedLogin.credentialShape, 'opaque')
+  assert.match(await runErr(['login', '--site', `http://127.0.0.1:${port}`, '--url', 'http://127.0.0.1:1', '--profile', 'x'], `${token}\n`), /disagree/)
+
+  // whoami verifies the master token and reports the honest identity.
+  const masterWho = JSON.parse(await run(['whoami', '--profile', 'e2e']))
+  assert.equal(masterWho.credential.kind, 'master-token')
+  assert.equal(masterWho.credential.valid, true)
+  assert.equal(masterWho.credential.identity, 'admin')
+  assert.equal(masterWho.credential.introspection, 'full')
+  assert.deepEqual(masterWho.cells, ['local'])
+
+  // Selection precedence: the flag beats OF_PROFILE, which beats the
+  // config's current profile (whoami reports the profile it used).
+  assert.equal(JSON.parse(await run(['whoami'], '', undefined, { OF_PROFILE: 'aliased' })).profile, 'aliased')
+  assert.equal(JSON.parse(await run(['whoami', '--profile', 'e2e'], '', undefined, { OF_PROFILE: 'aliased' })).profile, 'e2e')
+
+  // Deploy uses the same profile precedence. The aliased profile points
+  // at a different team, so the winning profile is visible in the result.
+  const envProfileDeploy = JSON.parse(await run(['deploy', '--json', '--name', 'profile-env-worker', join(tmp, 'defaultw')], '', undefined, { OF_PROFILE: 'aliased' }))
+  assert.equal(envProfileDeploy.teamId, 'alias-team')
+  const flagProfileDeploy = JSON.parse(await run(['deploy', '--json', '--profile', 'e2e', '--name', 'profile-flag-worker', join(tmp, 'defaultw')], '', undefined, { OF_PROFILE: 'aliased' }))
+  assert.equal(flagProfileDeploy.teamId, 'e2e')
+
+  // Explicit context flags win over the selected profile's login-time
+  // defaults without editing the stored profile.
+  const teamOverrideDeploy = JSON.parse(await run(['deploy', '--json', '--profile', 'e2e', '--team', 'override-team', '--name', 'team-override-worker', join(tmp, 'defaultw')]))
+  assert.equal(teamOverrideDeploy.cellId, 'local')
+  assert.equal(teamOverrideDeploy.teamId, 'override-team')
+
+  // `--url` keeps its documented standalone-management meaning. A plane
+  // profile flag in the same invocation is rejected rather than ignored.
+  const requestsBeforeMixedMode = requests.length
+  assert.match(
+    await runErr(['deploy', '--url', 'http://127.0.0.1:9090', '--profile', 'e2e', join(tmp, 'defaultw')]),
+    /standalone management endpoint/,
+  )
+  assert.equal(requests.length, requestsBeforeMixedMode)
+
+  // A wildcard scoped API key logs in normally. Post-openflare-control#228
+  // the identity endpoint introspects keys: login already reports the
+  // composite key identity, and whoami renders the key row the plane
+  // volunteers — label, scopes, and the expiry with its relative rendering.
+  const starKey = `ofk_${'a'.repeat(48)}`
+  apiKeys.set(starKey, ['*'])
+  const starExpires = new Date(Date.now() + (90 * 86_400 + 2 * 3_600) * 1000).toISOString()
+  apiKeyDetails.set(starKey, {
+    id: 'starkeyid00000001',
+    label: 'e2e star key',
+    createdAt: '2026-01-02T03:04:05.000Z',
+    expiresAt: starExpires,
+  })
+  const starLogin = JSON.parse(await run(['login', '--url', `http://127.0.0.1:${port}`, '--profile', 'starkey', '--cell', 'local', '--team', 'e2e'], `${starKey}\n`))
+  assert.equal(starLogin.credentialShape, 'api-key')
+  assert.equal(starLogin.identity, 'api-key:e2e star key')
+  const starWho = JSON.parse(await run(['whoami', '--profile', 'starkey']))
+  assert.equal(starWho.credential.kind, 'api-key')
+  assert.equal(starWho.credential.valid, true)
+  assert.equal(starWho.credential.identity, 'api-key:e2e star key')
+  assert.equal(starWho.credential.introspection, 'full')
+  assert.deepEqual(starWho.cells, ['local'])
+  assert.equal(starWho.credential.key.id, 'starkeyid00000001')
+  assert.equal(starWho.credential.key.label, 'e2e star key')
+  assert.deepEqual(starWho.credential.key.scopes, ['*'])
+  assert.equal(starWho.credential.key.createdAt, '2026-01-02T03:04:05.000Z')
+  assert.equal(starWho.credential.key.expiresAt, starExpires)
+  assert.equal(starWho.credential.key.expiresIn, 'in 90 days')
+  assert.equal(starWho.credential.key.lastUsedAt, null)
+
+  // A narrow CI-style key (workers:write only) cannot enumerate cells or
+  // teams. Without --cell the error names the missing scope; with both
+  // explicit the profile is saved with unverified-context warnings —
+  // the credential itself is still verified through the identity probe.
+  // Introspection is self-knowledge: the narrow key reads its own row
+  // although it cannot read a single resource listing. No expiry was
+  // minted, and the rendering says exactly that rather than inventing one.
+  const narrowKey = `ofk_${'b'.repeat(48)}`
+  apiKeys.set(narrowKey, ['workers:write'])
+  apiKeyDetails.set(narrowKey, { label: 'e2e narrow ci' })
+  assert.match(await runErr(['login', '--url', `http://127.0.0.1:${port}`, '--profile', 'narrowkey', '--team', 'e2e'], `${narrowKey}\n`), /cells:read/)
+  const narrowLogin = await spawnOf(['login', '--url', `http://127.0.0.1:${port}`, '--profile', 'narrowkey', '--cell', 'local', '--team', 'e2e'], `${narrowKey}\n`)
+  assert.equal(narrowLogin.status, 0, narrowLogin.stderr)
+  assert.match(narrowLogin.stderr, /trusting unverified --cell/)
+  assert.match(narrowLogin.stderr, /trusting unverified --team/)
+  assert.equal(JSON.parse(readFileSync(configPath, 'utf8')).profiles.narrowkey.cellId, 'local')
+  const narrowWho = JSON.parse(await run(['whoami', '--profile', 'narrowkey']))
+  assert.equal(narrowWho.credential.valid, true)
+  assert.equal(narrowWho.credential.kind, 'api-key')
+  assert.equal(narrowWho.cells, null)
+  assert.equal(narrowWho.credential.introspection, 'full')
+  assert.equal(narrowWho.credential.key.label, 'e2e narrow ci')
+  assert.deepEqual(narrowWho.credential.key.scopes, ['workers:write'])
+  assert.equal(narrowWho.credential.key.expiresAt, null)
+  assert.equal(narrowWho.credential.key.expiresIn, null)
+
+  // Pre-introspection planes refuse keys at the identity endpoint and
+  // know nothing of authType. whoami degrades honestly against them: the
+  // 403 still proves the credential, the kind falls back to the token
+  // shape, and no key object is invented. The master token keeps its
+  // login-based classification there as well.
+  identityIntrospection = false
+  try {
+    const legacyKeyWho = JSON.parse(await run(['whoami', '--profile', 'narrowkey']))
+    assert.equal(legacyKeyWho.credential.valid, true)
+    assert.equal(legacyKeyWho.credential.kind, 'api-key')
+    assert.equal(legacyKeyWho.credential.introspection, 'denied')
+    assert.equal(legacyKeyWho.credential.identity, null)
+    assert.equal(legacyKeyWho.credential.key, null)
+    const legacyMasterWho = JSON.parse(await run(['whoami', '--profile', 'e2e']))
+    assert.equal(legacyMasterWho.credential.kind, 'master-token')
+    assert.equal(legacyMasterWho.credential.identity, 'admin')
+    assert.equal(legacyMasterWho.credential.key, null)
+  } finally {
+    identityIntrospection = true
+  }
+
+  // Scoped-key deploy is honest about the exact authorization failure:
+  // workers:write alone cannot read the existing-worker state deploy
+  // needs. The error names the missing scope and the remediation instead
+  // of surfacing a bare 403. Widening the same key makes deploy succeed.
+  const missingScope = await runErr(['deploy', '--profile', 'narrowkey', '--name', 'scoped-worker', join(tmp, 'defaultw')])
+  assert.match(missingScope, /missing permission/)
+  assert.match(missingScope, /workers:read/)
+  assert.equal(workers.has('e2e:scoped-worker'), false)
+  apiKeys.set(narrowKey, ['workers:read', 'workers:write'])
+  const scopedDeploy = JSON.parse(await run(['deploy', '--json', '--profile', 'narrowkey', '--name', 'scoped-worker', join(tmp, 'defaultw')]))
+  assert.equal(scopedDeploy.worker, 'scoped-worker')
+  assert.equal(scopedDeploy.teamId, 'e2e')
+  assert.equal(workers.get('e2e:scoped-worker').versions.length, 1)
+
+  // A forged ofk-shaped token never reaches discovery and is never
+  // written: the probe's 401 fails the login before any config write.
+  const forgedKey = `ofk_${'f'.repeat(48)}`
+  assert.match(await runErr(['login', '--url', `http://127.0.0.1:${port}`, '--profile', 'forged', '--cell', 'local', '--team', 'e2e'], `${forgedKey}\n`), /rejected/)
+  assert.equal(JSON.parse(readFileSync(configPath, 'utf8')).profiles.forged, undefined)
+
+  // Revocation is honest: the key disappears plane-side, whoami reports
+  // valid:false in machine-readable form and exits non-zero.
+  apiKeys.delete(narrowKey)
+  const revokedWho = await spawnOf(['whoami', '--profile', 'narrowkey'])
+  assert.notEqual(revokedWho.status, 0)
+  assert.equal(JSON.parse(revokedWho.stdout).credential.valid, false)
+
+  // Deploy gets the same honest rejection with a login remediation, and
+  // the stored credential is never echoed back. A per-invocation plane
+  // token file then overrides that revoked profile credential.
+  const revokedDeploy = await runErr(['deploy', '--profile', 'narrowkey', '--name', 'revoked-worker', join(tmp, 'defaultw')])
+  assert.match(revokedDeploy, /rejected this credential/)
+  assert.match(revokedDeploy, /of login/)
+  assert(!revokedDeploy.includes(narrowKey))
+  const overrideKey = `ofk_${'c'.repeat(48)}`
+  apiKeys.set(overrideKey, ['workers:read', 'workers:write'])
+  const overrideKeyPath = join(tmp, 'plane-key.override')
+  writeFileSync(overrideKeyPath, `${overrideKey}\n`)
+  chmodSync(overrideKeyPath, 0o600)
+  const tokenOverrideDeploy = JSON.parse(await run(['deploy', '--json', '--profile', 'narrowkey', '--token-file', overrideKeyPath, '--name', 'token-override-worker', join(tmp, 'defaultw')]))
+  assert.equal(tokenOverrideDeploy.worker, 'token-override-worker')
+  assert.equal(tokenOverrideDeploy.teamId, 'e2e')
+
+  // All four target fields explicit need no profile store at all. This is
+  // the CI escape hatch; absent fields still fail closed as tested above.
+  const explicitDeploy = JSON.parse(await run(
+    ['deploy', '--json', '--site', `http://127.0.0.1:${port}`, '--token-file', overrideKeyPath, '--cell', 'local', '--team', 'explicit-team', '--name', 'explicit-worker', join(tmp, 'defaultw')],
+    '',
+    undefined,
+    { OF_CONFIG_HOME: emptyCfg, OF_PROFILE: '' },
+  ))
+  assert.equal(explicitDeploy.cellId, 'local')
+  assert.equal(explicitDeploy.teamId, 'explicit-team')
+  assert.equal(explicitDeploy.worker, 'explicit-worker')
+
+  // An unreachable profile target is a transport error with a checkable
+  // site/network remediation, not a credential or validation failure.
+  const cfgWithUnreachable = JSON.parse(readFileSync(configPath, 'utf8'))
+  cfgWithUnreachable.profiles.unreachable = {
+    ...cfgWithUnreachable.profiles.e2e,
+    url: 'http://127.0.0.1:1',
+  }
+  writeFileSync(configPath, JSON.stringify(cfgWithUnreachable))
+  const unreachable = await runErr(['deploy', '--profile', 'unreachable', '--name', 'unreachable-worker', join(tmp, 'defaultw')])
+  assert.match(unreachable, /could not reach the plane/)
+  assert.match(unreachable, /target site and network/)
+
+  // `of profiles` lists what is stored; `of logout` removes exactly one
+  // profile and re-login state for the rest is untouched.
+  const listing = await run(['profiles'])
+  for (const name of ['e2e', 'aliased', 'starkey', 'narrowkey']) assert.match(listing, new RegExp(name))
+  await run(['logout', '--profile', 'aliased'])
+  assert.equal(JSON.parse(readFileSync(configPath, 'utf8')).profiles.aliased, undefined)
+  assert.match(await runErr(['whoami', '--profile', 'aliased']), /does not exist|no profile/)
+  const deploy = JSON.parse(await run(['deploy', '--json', '--profile', 'e2e', '--tag', 'release-7', '--secrets-file', join(tmp, 'secrets'), join(tmp, 'w')]))
   assert.equal(deploy.secretsUploaded, 2)
   assert(!JSON.stringify(deploy).includes('super-secret-value'))
   assert(!JSON.stringify(deployBodies.at(-1)).includes('super-secret-value'))
@@ -1297,7 +1659,7 @@ new_classes=["KvCounter"]
   assert.equal(createdNs.title, 'cache')
   assert.equal(JSON.parse(await run(['kv', 'namespace', 'list', '--profile', 'e2e'])).namespaces.length, 1)
   assert.equal(
-    JSON.parse(await run(['kv', 'key', 'put', 'alpha', 'value-one', '--namespace', 'cache', '--profile', 'e2e', '--expiration-ttl', '60', '--metadata', '{"purpose":"e2e"}'])).stored,
+    JSON.parse(await run(['kv', 'key', 'put', 'alpha', 'value-one', '--namespace', 'cache', '--profile', 'e2e', '--ttl', '60', '--metadata', '{"purpose":"e2e"}'])).stored,
     true
   )
   const got = JSON.parse(await run(['kv', 'key', 'get', 'alpha', '--namespace', 'cache', '--profile', 'e2e']))
@@ -1331,12 +1693,12 @@ new_classes=["KvCounter"]
   assert.match(await runErr(['kv', 'key', 'put', 'alpha', 'x', 'extra', '--namespace', 'cache', '--profile', 'e2e']), /usage: of kv key list\|get\|put\|delete/)
   assert.equal(kvOps.size, opsBeforeValidation)
   const bulkPutInput = JSON.stringify([
-    { key: 'bulk-a', value: 'value-a', expirationTtl: 60, metadata: { batch: 'one' } },
+    { key: 'bulk-a', value: 'value-a', expiration_ttl: 60, base64: false, metadata: { batch: 'one' } },
     { key: 'bulk-b', value: 'value-b' },
   ])
   assert.equal(JSON.parse(await run(['kv', 'bulk', 'put', '--namespace', 'cache', '--profile', 'e2e'], bulkPutInput)).stored, 2)
   assert.equal(JSON.parse(await run(['kv', 'key', 'get', 'bulk-a', '--namespace', 'cache', '--profile', 'e2e'])).value, 'value-a')
-  assert.equal(JSON.parse(await run(['kv', 'bulk', 'delete', '--namespace', 'cache', '--profile', 'e2e'], '["bulk-a",{"key":"bulk-b"}]')).deleted, 2)
+  assert.equal(JSON.parse(await run(['kv', 'bulk', 'delete', '--namespace', 'cache', '--profile', 'e2e'], '["bulk-a",{"name":"bulk-b"}]')).deleted, 2)
   const bulkPutOp = [...kvOps.values()].find((x) => x.kind === 'KV_BULK_PUT')
   assert.equal(bulkPutOp.payload.entries[0].expirationTtl, 60)
   assert.deepEqual(bulkPutOp.payload.entries[0].metadata, { batch: 'one' })
@@ -1351,6 +1713,49 @@ new_classes=["KvCounter"]
   assert.match(await runErr(['kv', 'bulk', 'delete', '--namespace', 'cache', '--profile', 'e2e'], '[{"key":"x","extra":true}]'), /may only contain key/)
   assert.match(await runErr(['kv', 'bulk', 'put', '--namespace', 'cache', '--profile', 'e2e'], JSON.stringify([{ key: 'oversize', value: 'x'.repeat(1024 * 1024) }])), /plane JSON body limit/)
   assert.equal(kvOps.size, bulkOpsBeforeValidation)
+
+  // Wrangler-compatible spellings and machine output: --ttl is an alias for
+  // the plane's expirationTtl, bulk input accepts expiration_ttl/name, and
+  // --json is an explicit opt-in to the same stable JSON stdout shape.
+  assert.equal(JSON.parse(await run(['kv', 'namespace', 'list', '--profile', 'e2e', '--json'])).namespaces.length, 1)
+  assert.equal(
+    JSON.parse(await run(['kv', 'key', 'put', '--namespace', 'cache', '--profile', 'e2e', '--', '--dash-key', 'dash-value'])).stored,
+    true,
+  )
+  assert.equal(JSON.parse(await run(['kv', 'key', 'get', '--namespace', 'cache', '--profile', 'e2e', '--json', '--', '--dash-key'])).value, 'dash-value')
+
+  // Malformed and irrelevant options fail before any op is submitted. The
+  // legacy generic parser used to ignore every one of these silently.
+  const opsBeforeArgValidation = kvOps.size
+  assert.match(await runErr(['kv', 'key', 'get', 'alpha', '--namespace', 'cache', '--namespaec-id', 'x', '--profile', 'e2e']), /unknown kv option/)
+  assert.match(await runErr(['kv', 'key', 'get', 'alpha', '--namespace', 'cache', '--expiration', '9999999999', '--profile', 'e2e']), /--expiration is not valid/)
+  assert.match(await runErr(['kv', 'key', 'get', 'alpha', '--namespace', 'cache', '--namespace', 'cache', '--profile', 'e2e']), /duplicate --namespace/)
+  assert.match(await runErr(['kv', 'key', 'get', 'alpha', '--namespace', '--profile', 'e2e']), /--namespace requires a value/)
+  assert.match(await runErr(['kv', 'key', 'get', 'alpha', '--namespace-id', 'cache', '--profile', 'e2e']), /26-character lowercase id/)
+  assert.match(await runErr(['kv', 'namespace', 'create', 'cache', 'extra', '--profile', 'e2e']), /usage: of kv namespace/)
+  assert.match(await runErr(['kv', 'namespace', 'list', 'extra', '--profile', 'e2e']), /usage: of kv namespace/)
+  assert.equal(kvOps.size, opsBeforeArgValidation)
+
+  // Post-openflare-control#216 scoped keys are kind-aware end to end:
+  // KV_PUT submission and polling are kv:write, KV_GET is kv:read, and no
+  // blanket cells:read grant participates in unified op polling.
+  const kvDataKey = `ofk_${'d'.repeat(48)}`
+  apiKeys.set(kvDataKey, ['kv:read', 'kv:write'])
+  await run(['login', '--url', `http://127.0.0.1:${port}`, '--profile', 'kvdata', '--cell', 'local', '--team', 'e2e'], `${kvDataKey}
+`)
+  assert.equal(JSON.parse(await run(['kv', 'namespace', 'list', '--profile', 'kvdata'])).namespaces.length, 1)
+  assert.equal(JSON.parse(await run(['kv', 'key', 'put', 'scoped-write', 'v', '--namespace', 'cache', '--profile', 'kvdata'])).stored, true)
+  assert.equal(JSON.parse(await run(['kv', 'key', 'get', 'scoped-write', '--namespace', 'cache', '--profile', 'kvdata'])).value, 'v')
+
+  const kvReadKey = `ofk_${'e'.repeat(48)}`
+  apiKeys.set(kvReadKey, ['kv:read'])
+  await run(['login', '--url', `http://127.0.0.1:${port}`, '--profile', 'kvread', '--cell', 'local', '--team', 'e2e'], `${kvReadKey}
+`)
+  assert.equal(JSON.parse(await run(['kv', 'namespace', 'list', '--profile', 'kvread'])).namespaces.length, 1)
+  assert.equal(JSON.parse(await run(['kv', 'key', 'get', 'scoped-write', '--namespace', 'cache', '--profile', 'kvread'])).value, 'v')
+  assert.match(await runErr(['kv', 'key', 'put', 'read-only-denied', 'x', '--namespace', 'cache', '--profile', 'kvread']), /kv:write/)
+  assert.match(await runErr(['kv', 'namespace', 'create', 'read-only-denied', '--profile', 'kvread']), /kv:write/)
+
   assert.equal(JSON.parse(await run(['kv', 'namespace', 'delete', 'cache', '--profile', 'e2e'])).deleted, true)
 
   const createdBucket = JSON.parse(await run(['r2', 'bucket', 'create', 'e2e-bucket', '--profile', 'e2e'])).bucket
@@ -1377,12 +1782,54 @@ new_classes=["KvCounter"]
   assert.equal(outResult.bytesWritten, 4)
   assert.deepEqual(readFileSync(outPath), Buffer.from([0, 1, 2, 255]))
   assert.equal(await run(['r2', 'object', 'get', 'hello.txt', '--bucket', 'e2e-bucket', '--output', '-', '--profile', 'e2e']), 'hello-r2')
+
+  // Wrangler object-path form, explicit pipe modes, and `--file` as the get
+  // destination alias all preserve the same remote object contract.
+  assert.equal(JSON.parse(await run(['r2', 'object', 'put', 'e2e-bucket/pipe.txt', '--pipe', '--profile', 'e2e'], 'pipe-text')).stored, true)
+  assert.equal(await run(['r2', 'object', 'get', 'e2e-bucket/pipe.txt', '--pipe', '--profile', 'e2e']), 'pipe-text')
+  const aliasOut = join(tmp, 'r2-alias-out.bin')
+  JSON.parse(await run(['r2', 'object', 'get', 'e2e-bucket/bin.dat', '--file', aliasOut, '--profile', 'e2e']))
+  assert.deepEqual(readFileSync(aliasOut), Buffer.from([0, 1, 2, 255]))
+
+  // Exactly the cell inline maximum crosses the 6 MiB R2 op ingress route and
+  // round-trips byte-for-byte, including NUL and non-UTF-8 bytes.
+  assert.equal(
+    JSON.parse(await run(['r2', 'object', 'put', 'large.bin', '--bucket', 'e2e-bucket', '--file', join(tmp, 'r2-large.bin'), '--content-type', 'application/octet-stream', '--profile', 'e2e'])).size,
+    r2Large.length
+  )
+  const largeOut = join(tmp, 'r2-large-out.bin')
+  const largeResult = JSON.parse(await run(['r2', 'object', 'get', 'large.bin', '--bucket', 'e2e-bucket', '--output', largeOut, '--profile', 'e2e']))
+  assert.equal(largeResult.bytesWritten, r2Large.length)
+  assert.equal(readFileSync(largeOut).equals(r2Large), true)
+
+  // POSIX end-of-options makes hyphen-leading object keys and bodies explicit.
+  assert.equal(JSON.parse(await run(['r2', 'object', 'put', '--bucket', 'e2e-bucket', '--profile', 'e2e', '--', '--dash-key', '--dash-value'])).stored, true)
+  assert.equal(JSON.parse(await run(['r2', 'object', 'get', '--bucket', 'e2e-bucket', '--profile', 'e2e', '--', '--dash-key'])).body, '--dash-value')
+  assert.equal(JSON.parse(await run(['r2', 'object', 'put', 'scoped.txt', 'scoped-value', '--bucket', 'e2e-bucket', '--profile', 'e2e'])).stored, true)
+
   const r2List = JSON.parse(await run(['r2', 'object', 'list', '--bucket', 'e2e-bucket', '--prefix', 'hello', '--limit', '10', '--profile', 'e2e']))
   assert.deepEqual(r2List.objects.map((x) => x.key), ['hello.txt'])
   const r2PutOps = [...r2Ops.values()].filter((x) => x.kind === 'R2_PUT')
   assert.equal(r2PutOps.find((x) => x.payload.key === 'hello.txt')?.payload.contentType, 'text/plain')
   assert.equal(r2PutOps.find((x) => x.payload.key === 'bin.dat')?.payload.bodyBase64, Buffer.from([0, 1, 2, 255]).toString('base64'))
-  assert.equal(JSON.parse(await run(['r2', 'object', 'delete', 'hello.txt', 'bin.dat', '--bucket', 'e2e-bucket', '--profile', 'e2e'])).deleted, 2)
+  assert.equal(r2PutOps.find((x) => x.payload.key === 'large.bin')?.payload.bodyBase64?.length, r2Large.toString('base64').length)
+
+  // Post-openflare-control#216, object-op submission and polling are scoped
+  // by the op kind: R2_GET/R2_LIST/R2_HEAD/R2_STATS use r2:read, mutations use
+  // r2:write, and cells:read is not part of the polling rule.
+  const r2DataKey = `ofk_${'f'.repeat(48)}`
+  apiKeys.set(r2DataKey, ['r2:read', 'r2:write'])
+  await run(['login', '--url', `http://127.0.0.1:${port}`, '--profile', 'r2data', '--cell', 'local', '--team', 'e2e'], `${r2DataKey}\n`)
+  assert.equal(JSON.parse(await run(['r2', 'bucket', 'list', '--profile', 'r2data'])).buckets.length, 1)
+  assert.equal(JSON.parse(await run(['r2', 'object', 'get', 'scoped.txt', '--bucket', 'e2e-bucket', '--profile', 'r2data'])).body, 'scoped-value')
+  const r2ReadKey = `ofk_${'a'.repeat(48)}`
+  apiKeys.set(r2ReadKey, ['r2:read'])
+  await run(['login', '--url', `http://127.0.0.1:${port}`, '--profile', 'r2read', '--cell', 'local', '--team', 'e2e'], `${r2ReadKey}\n`)
+  assert.equal(JSON.parse(await run(['r2', 'object', 'get', 'scoped.txt', '--bucket', 'e2e-bucket', '--profile', 'r2read'])).body, 'scoped-value')
+  assert.match(await runErr(['r2', 'object', 'put', 'read-only-denied.txt', 'x', '--bucket', 'e2e-bucket', '--profile', 'r2read']), /r2:write/)
+  assert.match(await runErr(['r2', 'bucket', 'create', 'read-only-denied', '--profile', 'r2read']), /r2:write/)
+
+  assert.equal(JSON.parse(await run(['r2', 'object', 'delete', '--bucket', 'e2e-bucket', '--profile', 'e2e', '--', 'hello.txt', 'bin.dat', 'pipe.txt', '--dash-key'])).deleted, 4)
   assert.equal(JSON.parse(await run(['r2', 'object', 'head', 'hello.txt', '--bucket', 'e2e-bucket', '--profile', 'e2e'])).found, false)
   assert.match(await runErr(['r2', 'object', 'get', 'force-fail', '--bucket', 'e2e-bucket', '--profile', 'e2e']), /r2 R2_GET op r2-op-\d+ FAILED: forced failure/)
   assert.match(await runErr(['r2', 'object', 'get', 'force-pending', '--bucket', 'e2e-bucket', '--profile', 'e2e']), /still PENDING/)
@@ -1391,9 +1838,19 @@ new_classes=["KvCounter"]
   assert.match(await runErr(['r2', 'object', 'get', 'a/../b', '--bucket', 'e2e-bucket', '--profile', 'e2e']), /path segments/)
   assert.match(await runErr(['r2', 'object', 'put', 'x', 'x', '--bucket', 'e2e-bucket', '--metadata', '{"n":1}', '--profile', 'e2e']), /--metadata values must be strings/)
   assert.match(await runErr(['r2', 'object', 'put', 'x', 'x', 'extra', '--bucket', 'e2e-bucket', '--profile', 'e2e']), /usage: of r2 object/)
-  assert.match(await runErr(['r2', 'object', 'get', 'hello.txt', '--bucket', 'e2e-bucket', '--file', join(tmp, 'r2-binary.bin'), '--profile', 'e2e']), /--file is only valid for r2 object put/)
+  assert.match(await runErr(['r2', 'object', 'put', 'x', 'x', '--bucket', 'e2e-bucket', '--output', 'out', '--profile', 'e2e']), /--output is not valid for of r2 object put/)
+  assert.match(await runErr(['r2', 'object', 'get', 'x', '--bucket', 'e2e-bucket', '--buckt', 'typo', '--profile', 'e2e']), /unknown r2 option/)
+  assert.match(await runErr(['r2', 'object', 'get', 'x', '--bucket', 'e2e-bucket', '--bucket', 'e2e-bucket', '--profile', 'e2e']), /duplicate --bucket/)
+  assert.match(await runErr(['r2', 'object', 'delete', 'x', 'x', '--bucket', 'e2e-bucket', '--profile', 'e2e']), /duplicate r2 object key/)
+  assert.match(await runErr(['r2', 'object', 'put', 'x', '--bucket', 'e2e-bucket', '--file', join(tmp, 'r2-oversize.bin'), '--profile', 'e2e']), /at most 4 MiB/)
+  assert.match(await runErr(['r2', 'bucket', 'create', 'extra-bucket', 'extra', '--profile', 'e2e']), /usage: of r2 bucket/)
   assert.equal(r2Ops.size, r2OpsBeforeValidation)
+  assert.equal(JSON.parse(await run(['r2', 'object', 'delete', 'large.bin', 'scoped.txt', '--bucket', 'e2e-bucket', '--profile', 'e2e'])).deleted, 2)
   assert.equal(JSON.parse(await run(['r2', 'bucket', 'delete', 'e2e-bucket', '--profile', 'e2e'])).deleted, true)
+
+  JSON.parse(await run(['r2', 'bucket', 'create', 'proxy-detach', '--profile', 'e2e']))
+  assert.equal(JSON.parse(await run(['r2', 'bucket', 'delete', 'proxy-detach', '--wait-ms', '10', '--profile', 'e2e'])).emptyUploads, true)
+  assert.equal(JSON.parse(await run(['r2', 'bucket', 'list', '--profile', 'e2e'])).buckets.length, 0)
 
   const createdDb = JSON.parse(await run(['d1', 'create', 'cli-db', '--profile', 'e2e'])).database
   assert.equal(createdDb.name, 'cli-db')
@@ -1403,10 +1860,15 @@ new_classes=["KvCounter"]
   assert.equal(query.results[0].meta.changes, 1)
   const queryFile = JSON.parse(await run(['d1', 'query', '--database-id', createdDb.database_id, '--file', join(tmp, 'query.sql'), '--profile', 'e2e']))
   assert.equal(queryFile.results[0].success, true)
+  const executeAlias = JSON.parse(await run(['d1', 'execute', 'cli-db', '--command', 'select 1', '--profile', 'e2e']))
+  assert.equal(executeAlias.results[0].success, true)
   const applied = JSON.parse(await run(['d1', 'migrations', 'apply', 'cli-db', '--migration', `001_init=${join(tmp, '001.sql')}`, '--profile', 'e2e']))
   assert.deepEqual(applied.applied, ['001_init'])
   const appliedJson = JSON.parse(await run(['d1', 'migrations', 'apply', '--database-id', createdDb.database_id, '--file', join(tmp, 'migrations.json'), '--profile', 'e2e']))
   assert.deepEqual(appliedJson.applied, ['002_json'])
+  const repeatedFlagsNoop = JSON.parse(await run(['d1', 'migrations', 'apply', 'cli-db', '--migration', `001_init=${join(tmp, '001.sql')}`, '--migration', `002_json=${join(tmp, '002.sql')}`, '--profile', 'e2e']))
+  assert.equal(repeatedFlagsNoop.status, 'NOOP')
+  assert.deepEqual(repeatedFlagsNoop.alreadyApplied, ['001_init', '002_json'])
   const dirApplied = JSON.parse(await run(['d1', 'migrations', 'apply', 'cli-db', '--profile', 'e2e'], '', join(tmp, 'd1proj')))
   assert.deepEqual(dirApplied.applied, ['003_dir.sql'])
   const dirReplay = JSON.parse(await run(['d1', 'migrations', 'apply', 'cli-db', '--profile', 'e2e'], '', join(tmp, 'd1proj')))
@@ -1433,6 +1895,8 @@ new_classes=["KvCounter"]
   writeFileSync(join(tmp, 'd1new', 'wrangler.toml'), 'name="d1new"\nmain="main.js"\ncompatibility_date="2024-09-25"\n\n[[d1_databases]]\nbinding="DB"\ndatabase_name="cli-db"\n')
   const freshMigration = JSON.parse(await run(['d1', 'migrations', 'create', 'DB', 'fresh start'], '', join(tmp, 'd1new')))
   assert.equal(freshMigration.migration.name, '0001_fresh_start.sql')
+  const dashMigration = JSON.parse(await run(['d1', 'migrations', 'create', '--', 'DB', '--dash message'], '', join(tmp, 'd1new')))
+  assert.equal(dashMigration.migration.name, '0002_--dash_message.sql')
   assert.match(readFileSync(join(tmp, 'd1new', 'migrations', '0001_fresh_start.sql'), 'utf8'), /^-- Migration number: 0001 /)
 
   writeFileSync(join(tmp, 'd1proj', 'wrangler.toml'), 'name="d1proj"\nmain="main.js"\ncompatibility_date="2024-09-25"\n\n[[d1_databases]]\nbinding="DB"\ndatabase_name="cli-db"\nmigrations_dir="migrations"\nmigrations_pattern="migrations/*/migration.sql"\n')
@@ -1442,14 +1906,41 @@ new_classes=["KvCounter"]
   const nestedReplay = JSON.parse(await run(['d1', 'migrations', 'apply', 'cli-db', '--profile', 'e2e'], '', join(tmp, 'd1proj')))
   assert.equal(nestedReplay.status, 'NOOP')
   assert.deepEqual(nestedReplay.alreadyApplied, ['9_nested/migration.sql', '10_nested/migration.sql'])
+  // globstar discovery: ** reaches layouts single-star cannot — the deep
+  // files apply in numeric order while the shallow ones replay by ledger name
+  writeFileSync(join(tmp, 'd1proj', 'wrangler.toml'), 'name="d1proj"\nmain="main.js"\ncompatibility_date="2024-09-25"\n\n[[d1_databases]]\nbinding="DB"\ndatabase_name="cli-db"\nmigrations_dir="migrations"\nmigrations_pattern="migrations/**/migration.sql"\n')
+  const globstarApplied = JSON.parse(await run(['d1', 'migrations', 'apply', 'cli-db', '--profile', 'e2e'], '', join(tmp, 'd1proj')))
+  assert.deepEqual(globstarApplied.applied, ['deep/11_deepest/migration.sql', 'deep/12_later/migration.sql'])
+  assert.deepEqual(globstarApplied.alreadyApplied, ['9_nested/migration.sql', '10_nested/migration.sql'])
   writeFileSync(join(tmp, 'd1proj', 'wrangler.toml'), 'name="d1proj"\nmain="main.js"\ncompatibility_date="2024-09-25"\n\n[[d1_databases]]\nbinding="DB"\ndatabase_name="cli-db"\nmigrations_dir="migrations"\nmigrations_pattern="other/**/*.sql"\n')
   assert.match(await runErr(['d1', 'migrations', 'apply', 'cli-db', '--profile', 'e2e'], '', join(tmp, 'd1proj')), /must start with 'migrations\/'/)
 
   const migrationList = JSON.parse(await run(['d1', 'migrations', 'list', 'cli-db', '--profile', 'e2e']))
-  assert.deepEqual(migrationList.migrations.map((x) => x.name), ['001_init', '002_json', '003_dir.sql', '10_nested/migration.sql', '9_nested/migration.sql'])
+  assert.deepEqual(migrationList.migrations.map((x) => x.name), ['001_init', '002_json', '003_dir.sql', '9_nested/migration.sql', '10_nested/migration.sql', 'deep/11_deepest/migration.sql', 'deep/12_later/migration.sql'])
   const migrationStatus = JSON.parse(await run(['d1', 'migrations', 'status', 'cli-db', '--profile', 'e2e']))
-  assert.deepEqual(migrationStatus.applied.map((x) => x.name), ['001_init', '002_json', '003_dir.sql', '10_nested/migration.sql', '9_nested/migration.sql'])
+  assert.deepEqual(migrationStatus.applied.map((x) => x.name), ['001_init', '002_json', '003_dir.sql', '9_nested/migration.sql', '10_nested/migration.sql', 'deep/11_deepest/migration.sql', 'deep/12_later/migration.sql'])
   assert.deepEqual(migrationStatus.pending, [])
+
+  // failure injection on the apply channel: a failed migration op surfaces
+  // the error — and must NOT land in the ledger, because a retry that
+  // NOOP-skips a never-applied migration strands the schema permanently
+  mkdirSync(join(tmp, 'd1fail', 'migrations'), { recursive: true })
+  writeFileSync(join(tmp, 'd1fail', 'main.js'), 'export default {}\n')
+  writeFileSync(join(tmp, 'd1fail', 'wrangler.toml'), 'name="d1fail"\nmain="main.js"\ncompatibility_date="2024-09-25"\n\n[[d1_databases]]\nbinding="DB"\ndatabase_name="cli-db"\nmigrations_dir="migrations"\n')
+  writeFileSync(join(tmp, 'd1fail', 'migrations', '001_force-fail.sql'), 'create table never_landed (id integer)')
+  assert.match(await runErr(['d1', 'migrations', 'apply', 'cli-db', '--profile', 'e2e'], '', join(tmp, 'd1fail')), /MIGRATIONS_APPLY op d1-op-\d+ FAILED: forced failure/)
+  // the retry failing again — rather than returning NOOP — is the proof the
+  // failed migration was never ledgered
+  assert.match(await runErr(['d1', 'migrations', 'apply', 'cli-db', '--profile', 'e2e'], '', join(tmp, 'd1fail')), /MIGRATIONS_APPLY op d1-op-\d+ FAILED/)
+  rmSync(join(tmp, 'd1fail', 'migrations', '001_force-fail.sql'))
+  writeFileSync(join(tmp, 'd1fail', 'migrations', '001_commits.sql'), 'create table partial_landed (id integer)')
+  writeFileSync(join(tmp, 'd1fail', 'migrations', '002_force-fail.sql'), 'create table partial_never_landed (id integer)')
+  const partialFailure = await runErr(['d1', 'migrations', 'apply', 'cli-db', '--profile', 'e2e'], '', join(tmp, 'd1fail'))
+  assert.match(partialFailure, /committed migration prefix before failure: \["001_commits\.sql"\]/)
+  rmSync(join(tmp, 'd1fail', 'migrations', '001_commits.sql'))
+  rmSync(join(tmp, 'd1fail', 'migrations', '002_force-fail.sql'))
+  writeFileSync(join(tmp, 'd1fail', 'migrations', '002_force-pending.sql'), 'create table never_done (id integer)')
+  assert.match(await runErr(['d1', 'migrations', 'apply', 'cli-db', '--profile', 'e2e'], '', join(tmp, 'd1fail')), /still PENDING/)
   const generation = 'gen-0123456789abcdef-0123456789abcdef.sqlite'
   const promoted = JSON.parse(await run(['d1', 'promote', 'cli-db', '--expected-epoch', '1', '--expected-lsn', '41', '--generation', generation, '--writer-addr', 'http://127.0.0.1:8092', '--reason', 'e2e', '--profile', 'e2e']))
   assert.equal(promoted.promoted, true)
@@ -1478,40 +1969,71 @@ new_classes=["KvCounter"]
   assert.equal(tt.previousBookmark, 'pb-e2e')
   const ttOp = [...d1Ops.values()].find((x) => x.kind === 'TIME_TRAVEL' && x.payload.atMs === 1700000000000)
   assert.equal(ttOp?.kind, 'TIME_TRAVEL')
+  const ttTimestamp = JSON.parse(await run(['d1', 'time-travel', 'cli-db', '--timestamp', '2023-11-14T22:13:20Z', '--dry-run', '--profile', 'e2e']))
+  assert.equal(ttTimestamp.dryRun, true)
+  assert.equal([...d1Ops.values()].filter((x) => x.kind === 'TIME_TRAVEL').find((x) => x.payload.atMs === 1700000000000 && x.payload.dryRun === true)?.kind, 'TIME_TRAVEL')
   const ttDry = JSON.parse(await run(['d1', 'time-travel', 'cli-db', '--bookmark', 'pb-e2e', '--dry-run', '--profile', 'e2e']))
   assert.equal(ttDry.dryRun, true)
   assert.equal(ttDry.newBookmark, null)
-  const ttDryOp = [...d1Ops.values()].filter((x) => x.kind === 'TIME_TRAVEL').find((x) => x.payload.dryRun === true)
+  const ttDryOp = [...d1Ops.values()].filter((x) => x.kind === 'TIME_TRAVEL').find((x) => x.payload.dryRun === true && x.payload.bookmark === 'pb-e2e')
   assert.equal(ttDryOp?.payload.bookmark, 'pb-e2e')
   assert.match(await runErr(['d1', 'time-travel', 'cli-db', '--profile', 'e2e']), /exactly one of --at/)
   assert.match(await runErr(['d1', 'time-travel', 'cli-db', '--at', '1', '--bookmark', 'x', '--profile', 'e2e']), /exactly one of --at/)
   assert.match(await runErr(['d1', 'time-travel', 'cli-db', '--at', '0', '--profile', 'e2e']), /--at must be a positive/)
+  assert.match(await runErr(['d1', 'time-travel', 'cli-db', '--timestamp', 'not-a-time', '--profile', 'e2e']), /--timestamp must be unix seconds or RFC3339/)
   assert.match(await runErr(['d1', 'query', 'cli-db', '--sql', 'force-fail', '--profile', 'e2e']), /d1 EXECUTE op d1-op-\d+ FAILED: forced failure/)
   assert.match(await runErr(['d1', 'query', 'cli-db', '--sql', 'force-pending', '--profile', 'e2e']), /still PENDING/)
+  assert.match(await runErr(['d1', 'execute', 'cli-db', '--command', 'sql-error select missing', '--profile', 'e2e']), /d1 EXECUTE failed \(OF_SQL_ERROR\): near "missing": syntax error/)
+  // D1 scoped data keys need no cells:read after openflare-control#216.
+  // Name resolution is d1:read; every execution-channel op, even read-only
+  // SQL, is d1:write and polling inherits that originating scope.
+  const d1DataKey = `ofk_${'d'.repeat(47)}e`
+  apiKeys.set(d1DataKey, ['d1:read', 'd1:write'])
+  await run(['login', '--url', `http://127.0.0.1:${port}`, '--profile', 'd1data', '--cell', 'local', '--team', 'e2e'], `${d1DataKey}\n`)
+  assert.equal(JSON.parse(await run(['d1', 'query', 'cli-db', '--sql', 'select 1', '--profile', 'd1data'])).results[0].success, true)
+  const d1ReadKey = `ofk_${'e'.repeat(47)}f`
+  apiKeys.set(d1ReadKey, ['d1:read'])
+  await run(['login', '--url', `http://127.0.0.1:${port}`, '--profile', 'd1read', '--cell', 'local', '--team', 'e2e'], `${d1ReadKey}\n`)
+  assert.equal(JSON.parse(await run(['d1', 'list', '--profile', 'd1read'])).databases.length, 1)
+  assert.match(await runErr(['d1', 'query', 'cli-db', '--sql', 'select 1', '--profile', 'd1read']), /d1:write/)
+
   const d1OpsBeforeValidation = d1Ops.size
   assert.match(await runErr(['d1', 'query', 'cli-db', '--sql', 'select 1', '--params', '{}', '--profile', 'e2e']), /--params must be a JSON array/)
+  assert.match(await runErr(['d1', 'query', 'cli-db', '--sql', 'select 1', '--params', '[true]', '--profile', 'e2e']), /--params\[0\] must be null, a number, a string, or a byte array/)
+  assert.match(await runErr(['d1', 'query', 'cli-db', '--sql', 'select 1', '--params', '[[256]]', '--profile', 'e2e']), /--params\[0\]\[0\] must be an integer byte 0-255/)
+  assert.match(await runErr(['d1', 'query', 'cli-db', '--sql', 'select 1', '--sql', 'select 2', '--profile', 'e2e']), /duplicate --sql/)
+  assert.match(await runErr(['d1', 'query', 'cli-db', '--sql', 'select 1', '--command', 'select 2', '--profile', 'e2e']), /use either --sql or --command/)
+  assert.match(await runErr(['d1', 'query', 'cli-db', '--sql', 'select 1', '--dry-run', '--profile', 'e2e']), /is not valid for usage: of d1 query/)
+  assert.match(await runErr(['d1', 'query', 'cli-db', '--sql', 'select 1', '--wat', 'x', '--profile', 'e2e']), /unknown d1 option '--wat'/)
+  assert.match(await runErr(['d1', 'query', 'cli-db', '--sql', '--profile', 'e2e']), /--sql requires a value/)
+  assert.match(await runErr(['d1', 'create', 'extra-db', 'ignored', '--profile', 'e2e']), /usage: of d1 list\|create/)
+  assert.match(await runErr(['d1', 'migrations', 'list', 'cli-db', '--sql', 'select 1', '--profile', 'e2e']), /is not valid for usage: of d1 query/)
   assert.match(await runErr(['d1', 'promote', 'cli-db', '--expected-epoch', '1', '--profile', 'e2e']), /must be supplied together/)
   assert.match(await runErr(['d1', 'promote', 'cli-db', '--generation', 'gen-xyz', '--profile', 'e2e']), /--generation must be/)
   assert.match(await runErr(['d1', 'promote', 'cli-db', '--expected-epoch', '9007199254740992', '--expected-lsn', '1', '--profile', 'e2e']), /JSON safe integers/)
   assert.match(await runErr(['d1', 'migrations', 'apply', 'cli-db', '--file', '-', '--profile', 'e2e'], '[{"name":"x","sql":"select 1"},{"name":"x","sql":"select 2"}]'), /duplicate d1 migration name/)
   assert.match(await runErr(['d1', 'migrations', 'apply', 'cli-db', '--file', '-', '--profile', 'e2e'], '[]'), /accepts 1-512 migrations/)
   assert.match(await runErr(['d1', 'migrations', 'apply', 'cli-db', '--profile', 'e2e']), /run inside a worker project|no wrangler config/)
-  assert.match(await runErr(['d1', 'query', 'cli-db', 'extra', '--sql', 'select 1', '--profile', 'e2e']), /usage: of d1 query\|migrations list\|status\|apply\|create\|promote\|promotions\|stats/)
+  assert.match(await runErr(['d1', 'query', 'cli-db', 'extra', '--sql', 'select 1', '--profile', 'e2e']), /usage: of d1 query\|execute\|migrations list\|status\|apply\|create\|promote\|promotions\|stats/)
   assert.equal(d1Ops.size, d1OpsBeforeValidation)
   assert.deepEqual(JSON.parse(await run(['d1', 'delete', 'cli-db', '--profile', 'e2e'])), { success: true, dropped: true })
 
-  const createdQueue = JSON.parse(await run(['queues', 'create', 'cli-queue', '--profile', 'e2e'])).queue
+  const createdQueue = JSON.parse(await run(['queues', 'create', 'cli-queue', '--delivery-delay-secs', '2', '--profile', 'e2e'])).queue
   assert.equal(createdQueue.name, 'cli-queue')
+  assert.equal(createdQueue.delivery_delay_seconds, 2)
   const createdDlq = JSON.parse(await run(['queues', 'create', 'cli-dlq', '--profile', 'e2e'])).queue
   assert.equal(createdDlq.name, 'cli-dlq')
   const updatedQueue = JSON.parse(await run(['queues', 'update', 'cli-queue', '--delivery-delay-seconds', '7', '--profile', 'e2e'])).queue
   assert.equal(updatedQueue.delivery_delay_seconds, 7)
+  assert.equal(JSON.parse(await run(['queues', 'update', 'cli-queue', '--delivery-delay-secs', '8', '--profile', 'e2e'])).queue.delivery_delay_seconds, 8)
   assert.equal(JSON.parse(await run(['queues', 'send', 'cli-queue', 'hello-queue', '--content-type', 'text', '--delay-secs', '3', '--profile', 'e2e'])).sent, 1)
   assert.equal(JSON.parse(await run(['queues', 'send', 'cli-queue', '--content-type', 'json', '--profile', 'e2e'], '{"ok":true}')).sent, 1)
+  assert.equal(JSON.parse(await run(['queues', 'send', '--content-type', 'text', '--profile', 'e2e', '--', 'cli-queue', '--dash-body'])).sent, 1)
   const qStats = JSON.parse(await run(['queues', 'stats', 'cli-queue', '--profile', 'e2e']))
   assert.equal(qStats.queueId, createdQueue.queue_id)
-  assert.equal(qStats.deliveryDelaySeconds, 7)
+  assert.equal(qStats.deliveryDelaySeconds, 8)
   const firstSend = [...queueOps.values()][0]
+  assert.equal(firstSend.kind, 'QUEUE_SEND')
   assert.equal(firstSend.payload.messages[0].body, 'hello-queue')
   assert.equal(firstSend.payload.messages[0].contentType, 'text')
   assert.equal(firstSend.payload.messages[0].delaySecs, 3)
@@ -1520,14 +2042,26 @@ new_classes=["KvCounter"]
   const queueOpsBeforeValidation = queueOps.size
   assert.match(await runErr(['queues', 'send', 'cli-queue', '{bad', '--content-type', 'json', '--profile', 'e2e']), /not valid JSON/)
   assert.match(await runErr(['queues', 'send', 'cli-queue', 'x', '--content-type', 'octet-stream', '--profile', 'e2e']), /--content-type must be/)
+  assert.match(await runErr(['queues', 'send', 'cli-queue', 'x', '--delay-secs', '86401', '--profile', 'e2e']), /--delay-secs must be 0-86400/)
+  assert.match(await runErr(['queues', 'send', 'cli-queue', 'x', '--content-type', '--profile', 'e2e']), /requires a value/)
   assert.match(await runErr(['queues', 'update', 'cli-queue', '--delivery-delay-seconds', '86401', '--profile', 'e2e']), /0-86400/)
-  assert.match(await runErr(['queues', 'send', 'cli-queue', 'x', 'extra', '--profile', 'e2e']), /usage: of queues update\|send\|stats/)
+  assert.match(await runErr(['queues', 'update', 'cli-queue', '--delivery-delay-seconds', '1', '--delivery-delay-secs', '1', '--profile', 'e2e']), /not both/)
+  assert.match(await runErr(['queues', 'send', 'cli-queue', 'x', 'extra', '--profile', 'e2e']), /usage: of queues/)
+  assert.match(await runErr(['queues', 'send', 'cli-queue', '--wat', 'x', '--profile', 'e2e']), /unknown queues option/)
+  assert.match(await runErr(['queues', 'stats', 'cli-queue', '--wait-ms', '1', '--profile', 'e2e']), /--wait-ms is not valid/)
+  const oversizedQueueBody = join(tmp, 'queue-oversized.txt')
+  writeFileSync(oversizedQueueBody, 'x'.repeat(128001))
+  assert.match(await runErr(['queues', 'send', 'cli-queue', '--file', oversizedQueueBody, '--profile', 'e2e']), /128000-byte input bound/)
   assert.equal(queueOps.size, queueOpsBeforeValidation)
 
-  const httpConsumer = JSON.parse(await run(['queues', 'consumer', 'http', 'add', 'cli-queue', '--max-retries', '2', '--dead-letter-queue', 'cli-dlq', '--profile', 'e2e']))
-  assert.deepEqual(httpConsumer, { enabled: true, max_retries: 2, dead_letter_queue: 'cli-dlq' })
+  const httpConsumer = JSON.parse(await run(['queues', 'consumer', 'http', 'add', 'cli-queue', '--message-retries', '2', '--dead-letter-queue', 'cli-dlq', '--profile', 'e2e']))
+  assert.deepEqual(httpConsumer, { enabled: true, max_retries: 2, deadLetterQueueId: createdDlq.queue_id })
+  const consumerOp = [...queueOps.values()].at(-1)
+  assert.equal(consumerOp.kind, 'QUEUE_HTTP_CONFIG')
+  assert.deepEqual(consumerOp.payload, { enabled: true, max_retries: 2, dead_letter_queue: 'cli-dlq' })
   const pulled = JSON.parse(await run(['queues', 'pull', createdQueue.queue_id, '--batch-size', '4', '--visibility-timeout-ms', '12000', '--profile', 'e2e']))
   assert.equal(pulled.messages[0].lease_id, 'lease-1')
+  assert.equal([...queueOps.values()].at(-1).kind, 'QUEUE_PULL')
   assert.deepEqual([...queueOps.values()].at(-1).payload, { batch_size: 4, visibility_timeout_ms: 12000 })
   await run(['queues', 'pull', 'cli-queue', '--profile', 'e2e'])
   assert.deepEqual([...queueOps.values()].at(-1).payload, { batch_size: 5, visibility_timeout_ms: 30000 })
@@ -1536,17 +2070,46 @@ new_classes=["KvCounter"]
   writeFileSync(ackFile, JSON.stringify(acknowledgements))
   assert.deepEqual(JSON.parse(await run(['queues', 'ack', 'cli-queue', '--file', ackFile, '--profile', 'e2e'])), { ackCount: 1, retryCount: 1 })
   assert.deepEqual([...queueOps.values()].at(-1).payload, acknowledgements)
+  assert.deepEqual(JSON.parse(await run(['queues', 'ack', 'cli-queue', '--file', '-', '--profile', 'e2e'], JSON.stringify({ acks: [{ lease_id: 'lease-3' }] }))), { ackCount: 1, retryCount: 0 })
+  assert.deepEqual([...queueOps.values()].at(-1).payload, { acks: [{ lease_id: 'lease-3' }], retries: [] })
   assert.match(await runErr(['queues', 'pull', 'cli-queue', '--batch-size', '99', '--profile', 'e2e']), /FAILED: forced HTTP pull failure/)
   assert.match(await runErr(['queues', 'pull', 'cli-queue', '--batch-size', '100', '--wait-ms', '1', '--profile', 'e2e']), /still PENDING/)
   const beforeHttpValidation = queueOps.size
-  assert.match(await runErr(['queues', 'ack', 'cli-queue', '--profile', 'e2e']), /--file required/)
+  assert.match(await runErr(['queues', 'ack', 'cli-queue', '--profile', 'e2e']), /requires --file/)
   assert.match(await runErr(['queues', 'pull', 'cli-queue', '--batch-size', 'invalid', '--profile', 'e2e']), /--batch-size/)
+  assert.match(await runErr(['queues', 'pull', 'cli-queue', '--batch-size', '0', '--profile', 'e2e']), /--batch-size must be 1-100/)
+  assert.match(await runErr(['queues', 'pull', 'cli-queue', '--batch-size', '101', '--profile', 'e2e']), /--batch-size must be 1-100/)
+  assert.match(await runErr(['queues', 'pull', 'cli-queue', '--visibility-timeout-ms', '43200001', '--profile', 'e2e']), /--visibility-timeout-ms must be 1-43200000/)
+  assert.match(await runErr(['queues', 'consumer', 'http', 'add', 'cli-queue', '--max-retries', '101', '--profile', 'e2e']), /--max-retries\/--message-retries must be 0-100/)
+  assert.match(await runErr(['queues', 'consumer', 'http', 'add', 'cli-queue', '--max-retries', '1', '--message-retries', '1', '--profile', 'e2e']), /not both/)
+  assert.match(await runErr(['queues', 'consumer', 'http', 'remove', 'cli-queue', '--max-retries', '1', '--profile', 'e2e']), /--max-retries is not valid/)
   writeFileSync(ackFile, '{broken')
   assert.match(await runErr(['queues', 'ack', 'cli-queue', '--file', ackFile, '--profile', 'e2e']), /acknowledgements JSON/)
-  writeFileSync(ackFile, 'x'.repeat(128 * 1024 + 1))
-  assert.match(await runErr(['queues', 'ack', 'cli-queue', '--file', ackFile, '--profile', 'e2e']), /exceed 128 KiB/)
+  writeFileSync(ackFile, JSON.stringify({ acks: [{ lease_id: 'lease-1', unexpected: true }] }))
+  assert.match(await runErr(['queues', 'ack', 'cli-queue', '--file', ackFile, '--profile', 'e2e']), /unknown field/)
+  writeFileSync(ackFile, 'x'.repeat(1024 * 1024 + 1))
+  assert.match(await runErr(['queues', 'ack', 'cli-queue', '--file', ackFile, '--profile', 'e2e']), /1048576-byte input bound/)
   assert.equal(queueOps.size, beforeHttpValidation)
+  // Scoped queue data keys need no cells:read after openflare-control#216:
+  // queues:write submits and polls all four queue op kinds (QUEUE_PULL is a
+  // write because it leases messages), while queues:read covers catalog and
+  // stats reads but cannot mutate.
+  const queueDataKey = `ofk_${'b'.repeat(47)}1`
+  apiKeys.set(queueDataKey, ['queues:read', 'queues:write'])
+  await run(['login', '--url', `http://127.0.0.1:${port}`, '--profile', 'queuedata', '--cell', 'local', '--team', 'e2e'], `${queueDataKey}\n`)
+  await run(['queues', 'consumer', 'http', 'add', 'cli-queue', '--profile', 'e2e'])
+  assert.equal(JSON.parse(await run(['queues', 'pull', 'cli-queue', '--batch-size', '4', '--profile', 'queuedata'])).messages.length, 1)
+  assert.equal(JSON.parse(await run(['queues', 'stats', 'cli-queue', '--profile', 'queuedata'])).queueId, createdQueue.queue_id)
+  const queueReadKey = `ofk_${'c'.repeat(47)}2`
+  apiKeys.set(queueReadKey, ['queues:read'])
+  await run(['login', '--url', `http://127.0.0.1:${port}`, '--profile', 'queueread', '--cell', 'local', '--team', 'e2e'], `${queueReadKey}\n`)
+  assert.equal(JSON.parse(await run(['queues', 'list', '--profile', 'queueread'])).queues.length, 2)
+  assert.equal(JSON.parse(await run(['queues', 'stats', 'cli-queue', '--profile', 'queueread'])).queueId, createdQueue.queue_id)
+  assert.match(await runErr(['queues', 'send', 'cli-queue', 'denied', '--profile', 'queueread']), /queues:write/)
+  assert.match(await runErr(['queues', 'pull', 'cli-queue', '--profile', 'queueread']), /queues:write/)
+
   assert.equal(JSON.parse(await run(['queues', 'consumer', 'http', 'remove', 'cli-queue', '--profile', 'e2e'])).enabled, false)
+
 
   const createdIndex = JSON.parse(await run(['vectorize', 'create', 'docs-index', '--dimensions', '3', '--metric', 'cosine', '--profile', 'e2e'])).index
   assert.equal(createdIndex.name, 'docs-index')
@@ -1634,7 +2197,7 @@ new_classes=["KvCounter"]
   assert.match(await runErr(['secrets-store', 'put', 'default', 'empty', '--profile', 'e2e'], '\n'), /1 byte to 64 KiB/)
   assert.match(await runErr(['secrets-store', 'put', 'bad/store', 'x', '--profile', 'e2e'], 'x'), /store-id and secret-name/)
   assert.equal(secretsStorePuts.length, secretPutsBeforeInvalid)
-  const wfDeploy = JSON.parse(await run(['deploy', '--profile', 'e2e', join(tmp, 'wf')]))
+  const wfDeploy = JSON.parse(await run(['deploy', '--json', '--profile', 'e2e', join(tmp, 'wf')]))
   assert.equal(wfDeploy.workflowsSynced, 1)
   assert.equal(workflowPosts.at(-1).body.name, 'order-flow')
   assert.equal(workflowPosts.at(-1).body.limitsSteps, 10)
@@ -1642,12 +2205,12 @@ new_classes=["KvCounter"]
   assert.equal(JSON.parse(await run(['workflows', 'list', '--worker', 'wf-worker', '--profile', 'e2e'])).workflows.length, 1)
   const wfUpsert = JSON.parse(await run(['workflows', 'upsert', 'order-flow', '--worker', 'wf-worker', '--class-name', 'OrderFlow', '--binding', 'WF', '--limits-steps', '20', '--profile', 'e2e']))
   assert.equal(wfUpsert.workflow.limits_steps, 20)
-  writeFileSync(join(tmp, 'wf', 'vrt.toml'), 'name="wf-worker"\nmainModule="main.js"\ncompatibilityDate="2024-09-25"\n\n[vars]\nWF="conflict"\n')
+  writeFileSync(join(tmp, 'wf', 'of.toml'), 'name="wf-worker"\nmainModule="main.js"\ncompatibilityDate="2024-09-25"\n\n[vars]\nWF="conflict"\n')
   const wfDeployBodiesBeforeConflict = deployBodies.length
   assert.match(await runErr(['deploy', '--profile', 'e2e', join(tmp, 'wf')]), /existing workflow declaration 'order-flow' uses binding 'WF'/)
   assert.equal(deployBodies.length, wfDeployBodiesBeforeConflict)
-  writeFileSync(join(tmp, 'wf', 'vrt.toml'), 'name="wf-worker"\nmainModule="main.js"\ncompatibilityDate="2024-09-25"\n')
-  assert.equal(JSON.parse(await run(['deploy', '--profile', 'e2e', join(tmp, 'wf')])).workflowsSynced, 0)
+  writeFileSync(join(tmp, 'wf', 'of.toml'), 'name="wf-worker"\nmainModule="main.js"\ncompatibilityDate="2024-09-25"\n')
+  assert.equal(JSON.parse(await run(['deploy', '--json', '--profile', 'e2e', join(tmp, 'wf')])).workflowsSynced, 0)
   assert.equal(JSON.parse(await run(['workflows', 'list', '--worker', 'wf-worker', '--profile', 'e2e'])).workflows.length, 1)
   const wfStats = JSON.parse(await run(['workflows', 'stats', 'order-flow', '--worker', 'wf-worker', '--profile', 'e2e']))
   assert.equal(wfStats.workflow, 'order-flow')
@@ -1683,10 +2246,10 @@ new_classes=["KvCounter"]
   assert.match(await runErr(['workflows', 'upsert', 'bad space', '--worker', 'wf-worker', '--class-name', 'OrderFlow', '--binding', 'WF', '--profile', 'e2e']), /workflow name must match/)
   assert.equal(workflowPosts.length, wfPostsBeforeInvalid)
 
-  const providerDeploy = JSON.parse(await run(['deploy', '--profile', 'e2e', join(tmp, 'do-provider')]))
+  const providerDeploy = JSON.parse(await run(['deploy', '--json', '--profile', 'e2e', join(tmp, 'do-provider')]))
   assert.equal(providerDeploy.durableObjectClassesDeclared, 1)
   assert.deepEqual(deployBodies.at(-1).durableObjectClasses, [{ className: 'ProvidedDO', enableSql: true }])
-  const ownerDeploy = JSON.parse(await run(['deploy', '--profile', 'e2e', join(tmp, 'do-owner')]))
+  const ownerDeploy = JSON.parse(await run(['deploy', '--json', '--profile', 'e2e', join(tmp, 'do-owner')]))
   assert.equal(ownerDeploy.durableObjectClassesDeclared, 2)
   assert.deepEqual(deployBodies.at(-1).durableObjectClasses, [
     { className: 'Counter', enableSql: true },
@@ -1695,7 +2258,7 @@ new_classes=["KvCounter"]
   assert.deepEqual(deployBodies.at(-1).bindings, [
     { name: 'COUNTER', type: 'DO', resourceId: 'e2e:do-owner:Counter', permissionRead: true, permissionWrite: true },
   ])
-  const consumerDeploy = JSON.parse(await run(['deploy', '--profile', 'e2e', join(tmp, 'do-consumer')]))
+  const consumerDeploy = JSON.parse(await run(['deploy', '--json', '--profile', 'e2e', join(tmp, 'do-consumer')]))
   assert.equal(consumerDeploy.durableObjectClassesDeclared, 0)
   assert.equal(Object.hasOwn(deployBodies.at(-1), 'durableObjectClasses'), false)
   assert.deepEqual(deployBodies.at(-1).bindings, [
@@ -1711,7 +2274,7 @@ no_bundle=true
 [durable_objects]
 bindings=[{name="COUNTER",class_name="Counter"}]
 `)
-  const ownerRedeploy = JSON.parse(await run(['deploy', '--profile', 'e2e', join(tmp, 'do-owner')]))
+  const ownerRedeploy = JSON.parse(await run(['deploy', '--json', '--profile', 'e2e', join(tmp, 'do-owner')]))
   assert.equal(ownerRedeploy.durableObjectClassesDeclared, 0)
   assert.equal(Object.hasOwn(deployBodies.at(-1), 'durableObjectClasses'), false)
   assert.deepEqual(deployBodies.at(-1).bindings, [
@@ -1853,7 +2416,7 @@ deleted_classes=["OldDO"]
   assert.equal(workers.has('e2e:qc-bad-worker'), false)
   rmSync(join(tmp, 'qc-bad', 'wrangler.toml'), { force: true })
 
-  const qcDeploy = JSON.parse(await run(['deploy', '--profile', 'e2e', join(tmp, 'qc')]))
+  const qcDeploy = JSON.parse(await run(['deploy', '--json', '--profile', 'e2e', join(tmp, 'qc')]))
   assert.equal(qcDeploy.worker, 'qc-worker')
   assert.equal(qcDeploy.flagshipAppsSynced, 1)
   assert.equal(flagshipPuts.at(-1).appId, 'checkout')
@@ -1905,12 +2468,12 @@ deleted_classes=["OldDO"]
   assert.deepEqual(qcBody.bindings, [
     { name: 'AE', type: 'ANALYTICS_ENGINE', resourceId: 'weather' },
     { name: 'BROWSER', type: 'BROWSER', resourceId: 'browser' },
-    { name: 'DB', type: 'HYPERDRIVE', resourceId: `vrtdb:${createdHyperdrive.hyperdrive_id}`, permissionRead: true, permissionWrite: true },
+    { name: 'DB', type: 'HYPERDRIVE', resourceId: `ofdb:${createdHyperdrive.hyperdrive_id}`, permissionRead: true, permissionWrite: true },
     { name: 'EMAIL', type: 'SEND_EMAIL', resourceId: 'EMAIL', allowedDestinationAddresses: ['a@example.com', 'b@example.com'], allowedSenderAddresses: ['ops@example.com'] },
     { name: 'FLAGS', type: 'FLAGSHIP', resourceId: 'checkout' },
     { name: 'IMAGES', type: 'IMAGES', resourceId: 'images' },
     { name: 'LOADER', type: 'WORKER_LOADER', resourceId: 'loader' },
-    { name: 'PG', type: 'PG', resourceId: `vrtpg:${createdPg.pg_id}`, permissionRead: true, permissionWrite: true },
+    { name: 'PG', type: 'PG', resourceId: `ofpg:${createdPg.pg_id}`, permissionRead: true, permissionWrite: true },
     { name: 'PIN', type: 'SEND_EMAIL', resourceId: 'PIN', destinationAddress: 'test@example.com' },
     { name: 'RL', type: 'RATELIMIT', resourceId: '1001:1500:60' },
     { name: 'RPC', type: 'SERVICE', resourceId: 'e2e:stream-target', entrypoint: 'Api', props: '{"region":"test","z":1}' },
@@ -1936,64 +2499,64 @@ deleted_classes=["OldDO"]
   assert.deepEqual(deployBodies.at(-1).vars, { STR: 'x', NUM: 'override', OBJ: { nested: true }, ARR: [1, 'x'], NIL: null })
   assert.match(await runErr(['deploy', '--profile', 'e2e', join(tmp, 'typedvars-bad')]), /exceeds the plane 16 KiB JSON binding limit/)
   assert.equal(workers.has('e2e:typed-vars-bad'), false)
-  writeFileSync(join(tmp, 'qc-bad', 'vrt.toml'), 'name="qc-bad-worker"\nmainModule="main.js"\ncompatibilityDate="2024-09-25"\n\n[[queueConsumers]]\nqueue="cli-queue"\ndeadLetterQueue="cli-queue"\n')
+  writeFileSync(join(tmp, 'qc-bad', 'of.toml'), 'name="qc-bad-worker"\nmainModule="main.js"\ncompatibilityDate="2024-09-25"\n\n[[queueConsumers]]\nqueue="cli-queue"\ndeadLetterQueue="cli-queue"\n')
   assert.match(await runErr(['deploy', '--profile', 'e2e', join(tmp, 'qc-bad')]), /deadLetterQueue must differ/)
   assert.equal(workers.has('e2e:qc-bad-worker'), false)
-  writeFileSync(join(tmp, 'qc-bad', 'vrt.toml'), 'name="qc-bad-worker"\nmainModule="main.js"\ncompatibilityDate="2024-09-25"\n\n[[queueConsumers]]\nqueue="cli-queue"\nmaxBatchTimeoutMs=1500\n')
+  writeFileSync(join(tmp, 'qc-bad', 'of.toml'), 'name="qc-bad-worker"\nmainModule="main.js"\ncompatibilityDate="2024-09-25"\n\n[[queueConsumers]]\nqueue="cli-queue"\nmaxBatchTimeoutMs=1500\n')
   assert.match(await runErr(['deploy', '--profile', 'e2e', join(tmp, 'qc-bad')]), /maxBatchTimeoutMs must be whole seconds/)
   assert.equal(workers.has('e2e:qc-bad-worker'), false)
-  writeFileSync(join(tmp, 'qc-bad', 'vrt.toml'), 'name="qc-bad-worker"\nmainModule="main.js"\ncompatibilityDate="2024-09-25"\n\n[[queueConsumers]]\nqueue="missing-queue"\n')
+  writeFileSync(join(tmp, 'qc-bad', 'of.toml'), 'name="qc-bad-worker"\nmainModule="main.js"\ncompatibilityDate="2024-09-25"\n\n[[queueConsumers]]\nqueue="missing-queue"\n')
   assert.match(await runErr(['deploy', '--profile', 'e2e', join(tmp, 'qc-bad')]), /queue 'missing-queue' not found/)
   assert.equal(workers.has('e2e:qc-bad-worker'), false)
-  writeFileSync(join(tmp, 'qc-bad', 'vrt.toml'), 'name="qc-bad-worker"\nmainModule="main.js"\ncompatibilityDate="2024-09-25"\n\n[bindings]\nversionMetadata="1BAD"\n')
+  writeFileSync(join(tmp, 'qc-bad', 'of.toml'), 'name="qc-bad-worker"\nmainModule="main.js"\ncompatibilityDate="2024-09-25"\n\n[bindings]\nversionMetadata="1BAD"\n')
   assert.match(await runErr(['deploy', '--profile', 'e2e', join(tmp, 'qc-bad')]), /valid env identifier/)
   assert.equal(workers.has('e2e:qc-bad-worker'), false)
-  writeFileSync(join(tmp, 'qc-bad', 'vrt.toml'), 'name="qc-bad-worker"\nmainModule="main.js"\ncompatibilityDate="2024-09-25"\n\n[bindings.k2]\nSTREAM="stream"\n')
+  writeFileSync(join(tmp, 'qc-bad', 'of.toml'), 'name="qc-bad-worker"\nmainModule="main.js"\ncompatibilityDate="2024-09-25"\n\n[bindings.k2]\nSTREAM="stream"\n')
   const deployBodiesBeforeMissingK2 = deployBodies.length
   assert.match(await runErr(['deploy', '--profile', 'e2e', join(tmp, 'qc-bad')]), /stream 'stream' not found/)
   assert.equal(workers.has('e2e:qc-bad-worker'), false)
   assert.equal(deployBodies.length, deployBodiesBeforeMissingK2)
-  writeFileSync(join(tmp, 'qc-bad', 'vrt.toml'), 'name="qc-bad-worker"\nmainModule="main.js"\ncompatibilityDate="2024-09-25"\n\n[bindings.hyperdrive]\nDB="no-credential-db"\n')
+  writeFileSync(join(tmp, 'qc-bad', 'of.toml'), 'name="qc-bad-worker"\nmainModule="main.js"\ncompatibilityDate="2024-09-25"\n\n[bindings.hyperdrive]\nDB="no-credential-db"\n')
   const deployBodiesBeforeNoCredential = deployBodies.length
   assert.match(await runErr(['deploy', '--profile', 'e2e', join(tmp, 'qc-bad')]), /has no credential/)
   assert.equal(workers.has('e2e:qc-bad-worker'), false)
   assert.equal(deployBodies.length, deployBodiesBeforeNoCredential)
-  writeFileSync(join(tmp, 'qc-bad', 'vrt.toml'), 'name="qc-bad-worker"\nmainModule="main.js"\ncompatibilityDate="2024-09-25"\n\n[bindings.pg]\nPG="no-credential-pg"\n')
+  writeFileSync(join(tmp, 'qc-bad', 'of.toml'), 'name="qc-bad-worker"\nmainModule="main.js"\ncompatibilityDate="2024-09-25"\n\n[bindings.pg]\nPG="no-credential-pg"\n')
   const deployBodiesBeforeNoPgCredential = deployBodies.length
   assert.match(await runErr(['deploy', '--profile', 'e2e', join(tmp, 'qc-bad')]), /has no credential/)
   assert.equal(workers.has('e2e:qc-bad-worker'), false)
   assert.equal(deployBodies.length, deployBodiesBeforeNoPgCredential)
-  writeFileSync(join(tmp, 'qc-bad', 'vrt.toml'), 'name="qc-bad-worker"\nmainModule="main.js"\ncompatibilityDate="2024-09-25"\n\n[bindings.ratelimit]\nRL={namespaceId="1001",limit=1500,period=30}\n')
+  writeFileSync(join(tmp, 'qc-bad', 'of.toml'), 'name="qc-bad-worker"\nmainModule="main.js"\ncompatibilityDate="2024-09-25"\n\n[bindings.ratelimit]\nRL={namespaceId="1001",limit=1500,period=30}\n')
   assert.match(await runErr(['deploy', '--profile', 'e2e', join(tmp, 'qc-bad')]), /period must be 10 or 60/)
   assert.equal(workers.has('e2e:qc-bad-worker'), false)
-  writeFileSync(join(tmp, 'qc-bad', 'vrt.toml'), 'name="qc-bad-worker"\nmainModule="main.js"\ncompatibilityDate="2024-09-25"\n\n[bindings.vectorize]\nVECTORIZE={index_name="docs-index",dimensions=4,metric="cosine"}\n')
+  writeFileSync(join(tmp, 'qc-bad', 'of.toml'), 'name="qc-bad-worker"\nmainModule="main.js"\ncompatibilityDate="2024-09-25"\n\n[bindings.vectorize]\nVECTORIZE={index_name="docs-index",dimensions=4,metric="cosine"}\n')
   assert.match(await runErr(['deploy', '--profile', 'e2e', join(tmp, 'qc-bad')]), /immutable dimensions\/metric/)
   assert.equal(workers.has('e2e:qc-bad-worker'), false)
-  writeFileSync(join(tmp, 'qc-bad', 'vrt.toml'), 'name="qc-bad-worker"\nmainModule="main.js"\ncompatibilityDate="2024-09-25"\n\n[bindings.flagship]\nFLAGS="missing-app"\n')
+  writeFileSync(join(tmp, 'qc-bad', 'of.toml'), 'name="qc-bad-worker"\nmainModule="main.js"\ncompatibilityDate="2024-09-25"\n\n[bindings.flagship]\nFLAGS="missing-app"\n')
   assert.match(await runErr(['deploy', '--profile', 'e2e', join(tmp, 'qc-bad')]), /Flagship app 'missing-app' is not declared/)
   assert.equal(workers.has('e2e:qc-bad-worker'), false)
-  writeFileSync(join(tmp, 'qc-bad', 'vrt.toml'), 'name="qc-bad-worker"\nmainModule="main.js"\ncompatibilityDate="2024-09-25"\n\n[bindings.sendEmail]\nEMAIL={destinationAddress="not-an-email"}\n')
+  writeFileSync(join(tmp, 'qc-bad', 'of.toml'), 'name="qc-bad-worker"\nmainModule="main.js"\ncompatibilityDate="2024-09-25"\n\n[bindings.sendEmail]\nEMAIL={destinationAddress="not-an-email"}\n')
   assert.match(await runErr(['deploy', '--profile', 'e2e', join(tmp, 'qc-bad')]), /invalid email address/)
   assert.equal(workers.has('e2e:qc-bad-worker'), false)
-  writeFileSync(join(tmp, 'qc-bad', 'vrt.toml'), 'name="qc-bad-worker"\nmainModule="main.js"\ncompatibilityDate="2024-09-25"\n\n[observability]\nenabled=true\nlogsEnabled=true\ninvocationLogs=true\nheadSamplingRatePpm=1000001\n')
+  writeFileSync(join(tmp, 'qc-bad', 'of.toml'), 'name="qc-bad-worker"\nmainModule="main.js"\ncompatibilityDate="2024-09-25"\n\n[observability]\nenabled=true\nlogsEnabled=true\ninvocationLogs=true\nheadSamplingRatePpm=1000001\n')
   assert.match(await runErr(['deploy', '--profile', 'e2e', join(tmp, 'qc-bad')]), /headSamplingRatePpm must be at most/)
   assert.equal(workers.has('e2e:qc-bad-worker'), false)
-  writeFileSync(join(tmp, 'qc-bad', 'vrt.toml'), 'name="qc-bad-worker"\nmainModule="main.js"\ncompatibilityDate="2024-09-25"\n\n[quotas]\ncpuMs=0\n')
+  writeFileSync(join(tmp, 'qc-bad', 'of.toml'), 'name="qc-bad-worker"\nmainModule="main.js"\ncompatibilityDate="2024-09-25"\n\n[quotas]\ncpuMs=0\n')
   assert.match(await runErr(['deploy', '--profile', 'e2e', join(tmp, 'qc-bad')]), /quotas.cpuMs must be within/)
   assert.equal(workers.has('e2e:qc-bad-worker'), false)
-  writeFileSync(join(tmp, 'qc-bad', 'vrt.toml'), 'name="qc-bad-worker"\nmainModule="main.js"\ncompatibilityDate="2024-09-25"\n\n[bindings.service]\nSVC="missing-service"\n')
+  writeFileSync(join(tmp, 'qc-bad', 'of.toml'), 'name="qc-bad-worker"\nmainModule="main.js"\ncompatibilityDate="2024-09-25"\n\n[bindings.service]\nSVC="missing-service"\n')
   assert.match(await runErr(['deploy', '--profile', 'e2e', join(tmp, 'qc-bad')]), /target worker 'missing-service' not found/)
   assert.equal(workers.has('e2e:qc-bad-worker'), false)
-  writeFileSync(join(tmp, 'qc-bad', 'vrt.toml'), 'name="qc-bad-worker"\nmainModule="main.js"\ncompatibilityDate="2024-09-25"\n\n[bindings.service]\nSVC={service="tail-target",entrypoint="default"}\n')
+  writeFileSync(join(tmp, 'qc-bad', 'of.toml'), 'name="qc-bad-worker"\nmainModule="main.js"\ncompatibilityDate="2024-09-25"\n\n[bindings.service]\nSVC={service="tail-target",entrypoint="default"}\n')
   assert.match(await runErr(['deploy', '--profile', 'e2e', join(tmp, 'qc-bad')]), /invalid entrypoint/)
   assert.equal(workers.has('e2e:qc-bad-worker'), false)
-  writeFileSync(join(tmp, 'qc-bad', 'vrt.toml'), 'name="qc-bad-worker"\nmainModule="main.js"\ncompatibilityDate="2024-09-25"\n\n[[tailConsumers]]\nservice="missing-tail"\n')
+  writeFileSync(join(tmp, 'qc-bad', 'of.toml'), 'name="qc-bad-worker"\nmainModule="main.js"\ncompatibilityDate="2024-09-25"\n\n[[tailConsumers]]\nservice="missing-tail"\n')
   assert.match(await runErr(['deploy', '--profile', 'e2e', join(tmp, 'qc-bad')]), /target worker 'missing-tail' not found/)
   assert.equal(workers.has('e2e:qc-bad-worker'), false)
-  writeFileSync(join(tmp, 'qc-bad', 'vrt.toml'), 'name="qc-bad-worker"\nmainModule="main.js"\ncompatibilityDate="2024-09-25"\n\n[[tailConsumers]]\nservice="tail-target"\n\n[[streamingTailConsumers]]\nservice="tail-target"\n')
+  writeFileSync(join(tmp, 'qc-bad', 'of.toml'), 'name="qc-bad-worker"\nmainModule="main.js"\ncompatibilityDate="2024-09-25"\n\n[[tailConsumers]]\nservice="tail-target"\n\n[[streamingTailConsumers]]\nservice="tail-target"\n')
   assert.match(await runErr(['deploy', '--profile', 'e2e', join(tmp, 'qc-bad')]), /cannot be both a tail consumer and a streaming tail consumer/)
   assert.equal(workers.has('e2e:qc-bad-worker'), false)
-  const assetsDeploy = JSON.parse(await run(['deploy', '--profile', 'e2e', join(tmp, 'assetsw')]))
+  const assetsDeploy = JSON.parse(await run(['deploy', '--json', '--profile', 'e2e', join(tmp, 'assetsw')]))
   assert.equal(typeof assetsDeploy.assetManifest, 'string')
   const assetsBody = deployBodies.at(-1)
   const assetsBinding = assetsBody.bindings.find((x) => x.type === 'ASSETS')
@@ -2011,7 +2574,7 @@ deleted_classes=["OldDO"]
     assert.equal(assetObjects.has(file.sha256), true)
     assert.equal(assetObjects.get(file.sha256).length, file.size)
   }
-  writeFileSync(join(tmp, 'assetpre', 'vrt.toml'), `name="asset-pre-worker"\nmainModule="main.js"\ncompatibilityDate="2024-09-25"\n\n[bindings.assets]\nPRECOMPUTED="${assetsDeploy.assetManifest}"\n`)
+  writeFileSync(join(tmp, 'assetpre', 'of.toml'), `name="asset-pre-worker"\nmainModule="main.js"\ncompatibilityDate="2024-09-25"\n\n[bindings.assets]\nPRECOMPUTED="${assetsDeploy.assetManifest}"\n`)
   const assetObjectUploadsBeforePrecomputed = assetObjectUploads
   const assetManifestUploadsBeforePrecomputed = assetManifestUploads
   await run(['deploy', '--profile', 'e2e', join(tmp, 'assetpre')])
@@ -2041,17 +2604,17 @@ deleted_classes=["OldDO"]
   workers.get('e2e:host-worker').hostnames.push({ hostname: 'host-worker.managed.example.com', status: 'VERIFIED', kind: 'MANAGED' })
   await run(['hostnames', 'add', '--profile', 'e2e', '--worker', 'host-worker', 'routehost.example.com'])
   writeFileSync(join(tmp, 'hostw', 'wrangler.toml'), 'name="host-worker"\nmain="main.js"\ncompatibility_date="2024-09-25"\nno_bundle=true\nroutes=[{pattern="routehost.example.com/*",zone_name="example.com"},{pattern="auto.example.com",custom_domain=true}]\n')
-  const hostDeploy = JSON.parse(await run(['deploy', '--profile', 'e2e', join(tmp, 'hostw')]))
+  const hostDeploy = JSON.parse(await run(['deploy', '--json', '--profile', 'e2e', join(tmp, 'hostw')]))
   assert.equal(hostDeploy.hostnamesAttached, 1)
   assert.deepEqual(
     JSON.parse(await run(['hostnames', 'ls', '--profile', 'e2e', '--worker', 'host-worker'])).hostnames.map((x) => `${x.kind}:${x.hostname}`).sort(),
     ['CUSTOM:auto.example.com', 'CUSTOM:routehost.example.com', 'MANAGED:host-worker.managed.example.com']
   )
-  const hostRedeploy = JSON.parse(await run(['deploy', '--profile', 'e2e', join(tmp, 'hostw')]))
+  const hostRedeploy = JSON.parse(await run(['deploy', '--json', '--profile', 'e2e', join(tmp, 'hostw')]))
   assert.equal(hostRedeploy.hostnamesAttached, 0)
-  const autoDeploy = JSON.parse(await run(['deploy', '--profile', 'e2e', join(tmp, 'hostauto')]))
+  const autoDeploy = JSON.parse(await run(['deploy', '--json', '--profile', 'e2e', join(tmp, 'hostauto')]))
   assert.equal(autoDeploy.hostnamesAttached, 1)
-  const nativeDeploy = JSON.parse(await run(['deploy', '--profile', 'e2e', join(tmp, 'hostnative')]))
+  const nativeDeploy = JSON.parse(await run(['deploy', '--json', '--profile', 'e2e', join(tmp, 'hostnative')]))
   assert.equal(nativeDeploy.hostnamesAttached, 1)
   const deployBodiesBeforeHostnameConflict = deployBodies.length
   assert.match(await runErr(['deploy', '--profile', 'e2e', join(tmp, 'hostconflict')]), /Hostname already claimed/)
@@ -2065,7 +2628,7 @@ deleted_classes=["OldDO"]
   writeFileSync(join(tmp, 'hostw', 'wrangler.toml'), 'name="host-worker"\nmain="main.js"\ncompatibility_date="2024-09-25"\nno_bundle=true\nroutes=[{pattern="routehost.example.com/*",zone_name="example.com"}]\n')
   assert.match(await runErr(['deploy', '--profile', 'e2e', join(tmp, 'hostw')]), /custom hostnames not declared in config/)
   await run(['hostnames', 'rm', '--profile', 'e2e', '--worker', 'host-worker', 'auto.example.com'])
-  const hostConverged = JSON.parse(await run(['deploy', '--profile', 'e2e', join(tmp, 'hostw')]))
+  const hostConverged = JSON.parse(await run(['deploy', '--json', '--profile', 'e2e', join(tmp, 'hostw')]))
   assert.equal(hostConverged.hostnamesAttached, 0)
   assert.equal(JSON.parse(await run(['delete', '--profile', 'e2e', '--worker', 'host-worker'])).deleted, true)
   assert.equal(JSON.parse(await run(['delete', '--profile', 'e2e', '--worker', 'host-auto-worker'])).deleted, true)
@@ -2087,6 +2650,11 @@ deleted_classes=["OldDO"]
   assert.match(await runErr(['logs', '--profile', 'e2e', '--worker', 'e2e', '--follow']), /do not support --follow/)
   assert.equal(requests.length, beforeFollow)
   assert(!requests.some((x) => x.includes('super-secret-value')))
+  const allCliOutput = cliOutput.join('')
+  for (const credential of [token, badToken, starKey, narrowKey, forgedKey, overrideKey]) {
+    assert(!allCliOutput.includes(credential), 'CLI output must not echo a credential')
+  }
+  assert(!allCliOutput.includes('super-secret-value'), 'CLI output must not echo secret values')
   console.log(`control-plane CLI contract e2e ok (${requests.length} requests)`)
 } finally {
   server.close()

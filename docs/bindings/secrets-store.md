@@ -21,7 +21,7 @@ store_id    = "default"      # optional — CF default "default"
 secret_name = "api-key"
 ```
 
-Native `vrt.toml` equivalent — `name -> {storeId?, secretName}`:
+Native `of.toml` equivalent — `name -> {storeId?, secretName}`:
 
 ```toml
 [bindings.secretsStore]
@@ -31,7 +31,7 @@ OTHER = { storeId = "prod", secretName = "other-key" }
 
 `binding` and `secret_name` are required; `store_id` defaults to
 `"default"`. Unknown keys fail closed
-(`VRT_CONFIG_UNSUPPORTED_FIELD secrets_store_secrets[i].<key>`).
+(`OF_CONFIG_UNSUPPORTED_FIELD secrets_store_secrets[i].<key>`).
 
 ## Provisioning the value
 
@@ -140,28 +140,28 @@ is out of scope.
 Only `binding`, `store_id`, `secret_name` are accepted. Unknown keys:
 
 ```
-[VRT_CONFIG_UNSUPPORTED_FIELD] secrets_store_secrets[0].remote is not supported by the VRT runtime
+[OF_CONFIG_UNSUPPORTED_FIELD] secrets_store_secrets[0].remote is not supported by the OF runtime
 ```
 
-Missing `binding`/`secret_name` fails `VRT_CONFIG_INVALID`.
+Missing `binding`/`secret_name` fails `OF_CONFIG_INVALID`.
 
 ## Examples and tests
 
-- `vrt-config/tests/secrets_store_emit.rs` — service-binding +
+- `of-config/tests/secrets_store_emit.rs` — service-binding +
   bundled-worker emission, env wiring, value absence from config,
   same-name dedup, divergent-ref and missing-ref exclusion,
   `resolve_tenant_env` stub-path parity.
-- `vrt-host/tests/bindings_workerd.rs::
+- `of-host/tests/bindings_workerd.rs::
   secrets_store_binding_serves_env_backed_value` — real-workerd smoke:
   `get()` returns the env-injected value; unset `env:` variable
-  surfaces `Secret "<name>" not found` (`VRT_WORKERD_BIN` gated).
+  surfaces `Secret "<name>" not found` (`OF_WORKERD_BIN` gated).
 
 ## Known differences from Cloudflare
 
-- Cloudflare stores are account resources synced to the edge; VRT
+- Cloudflare stores are account resources synced to the edge; OF
   resolves the derived ref from the tenant's local secret map — the
   operator provisions `secrets-store:{store_id}:{secret_name}`.
 - Upstream `wrangler` reads `WORKERD_SECRET_<NAME>` process envs;
-  VRT derives a per-worker env name
-  (`VRT_S_<workerId>__secrets-store:<secret_name>`) so two workers'
+  OF derives a per-worker env name
+  (`OF_S_<workerId>__secrets-store:<secret_name>`) so two workers'
   same-named secrets never collide in the one generation process.

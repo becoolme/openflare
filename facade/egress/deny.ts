@@ -1,4 +1,4 @@
-// vrt-no-network system worker (T6 review): the explicit deny-all
+// of-no-network system worker (T6 review): the explicit deny-all
 // `globalOutbound` target for system workers that must never reach a
 // network at all — facades talk only to BINDING_BACKEND over unix, so
 // anything reaching this worker is by definition a misroute.
@@ -30,7 +30,7 @@ export class DenyAll extends WorkerEntrypoint {
     } catch {
       // best-effort close; the denial below is authoritative
     }
-    throw Object.assign(new Error("vrt-no-network denies connect()"), {
+    throw Object.assign(new Error("of-no-network denies connect()"), {
       stableCode: "EGRESS_DENIED",
       denyCode: "connect",
     });

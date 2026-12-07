@@ -19,8 +19,8 @@ binding = "VECTORIZE"
 index_name = "docs-index"
 ```
 
-Native `vrt.toml` equivalent (the platform derives `indexId` from
-`vrt-vx:{tenant}:{index_name}` — first 26 hex chars of sha256):
+Native `of.toml` equivalent (the platform derives `indexId` from
+`of-vx:{tenant}:{index_name}` — first 26 hex chars of sha256):
 
 ```toml
 [bindings.vectorize.VECTORIZE]
@@ -36,7 +36,7 @@ state must be exactly 26 lowercase alphanumeric characters.
 
 CF's `wrangler.toml` `[[vectorize]]` accepts `{binding, index_name}`
 only — dimensions and metric live on the provisioned index there.
-The VRT spec is signed at deploy, so `dimensions` and `metric` are
+The OF spec is signed at deploy, so `dimensions` and `metric` are
 required extra keys here (a documented deviation). Standalone derives
 a deterministic local index id at pack time; control-plane deploy
 resolves a server-minted index row instead. `remote` is accepted and
@@ -124,14 +124,14 @@ export default {
 The binding renders as a workerd `wrapped` binding over
 `cloudflare-internal:vectorize-api` — the upstream workerd shim,
 shipped unmodified — whose inner `fetcher` service binding points at
-the `facade-vectorize` system worker (`vrt-config/src/capnp.rs`,
+the `facade-vectorize` system worker (`of-config/src/capnp.rs`,
 `facade/facade-vectorize.ts`). `indexId` and `indexVersion = "v2"`
 ride inner text bindings; signed props (bindingId, workerId,
 `namespaceResourceId` = indexId, permissions) pin the index to the
 deploy revision. The facade is deny-routed and only receives the ops
 the shim posts.
 
-The facade validates the route, strips user-controllable `x-vrt-*` /
+The facade validates the route, strips user-controllable `x-of-*` /
 `x-open-compute-*` headers, mints the provider request id, and
 forwards to `/internal/bindings/v1/vectorize/<bindingId>/<op>` on the
 provider socket — the same BINDING_BACKEND channel as d1/queue/k2.
@@ -140,7 +140,7 @@ upstream shim translates into `<OP>_ERROR (code = N)` errors.
 
 ## Backends
 
-`vrt-provider`'s `vectorize` store: one SQLite file per index at
+`of-provider`'s `vectorize` store: one SQLite file per index at
 `<vectorize.dir>/<tenant>/<indexId>.vec.db`, registered with
 sqlite-vec's `vec0` virtual table for the cosine/euclidean fast path
 plus an f32-blob side table that owns ids, namespaces, metadata and
@@ -153,9 +153,9 @@ enables the backend; absent → ops fail closed (`code: 3100`).
 
 - `[[vectorize]]` accepts `binding`, `index_name`, `dimensions`,
   `metric`, `remote` only — anything else →
-  `VRT_CONFIG_UNSUPPORTED_FIELD` (`vectorize[i].<key>`).
+  `OF_CONFIG_UNSUPPORTED_FIELD` (`vectorize[i].<key>`).
 - Missing/invalid `binding`, `index_name` (kebab-case, ≤64 B),
-  `dimensions` (`1..=1536`) or `metric` → `VRT_CONFIG_INVALID`.
+  `dimensions` (`1..=1536`) or `metric` → `OF_CONFIG_INVALID`.
 - A binding name colliding with another binding on the same worker →
   `DESIRED_DUPLICATE` (`bindingName`) at snapshot validation.
 - At runtime, ops map to typed errors: bad route/body → `3000`,
@@ -169,16 +169,16 @@ enables the backend; absent → ops fail closed (`code: 3100`).
 - `snapshot-protocol/src/compute_desired.rs` — `VectorizeBinding`
   desired model + validation (index id charset, kebab-case name,
   dims/metric bounds).
-- `vrt-local/src/project_cfg.rs` — `[[vectorize]]` normalize (key
+- `of-local/src/project_cfg.rs` — `[[vectorize]]` normalize (key
   allowlist, dims/metric/index-name validation).
-- `vrt-local/src/worker_pkg.rs` — `derive_index_id`
-  (`vrt-vx:{tenant}:{index_name}` → 26-hex id).
-- `vrt-config/tests/render.rs` —
+- `of-local/src/worker_pkg.rs` — `derive_index_id`
+  (`of-vx:{tenant}:{index_name}` → 26-hex id).
+- `of-config/tests/render.rs` —
   `vectorize_binding_renders_wrapped_vectorize_api` (wrapped module,
   `fetcher`/`indexId`/`indexVersion` inner bindings, signed props).
 - `facade/test/vectorize.test.mjs` — route validation, identity-header
   strip + mint, `{code,error}` envelope pass-through (5 tests).
-- `vrt-provider/src/vectorize.rs` — backend unit tests: cosine/euclidean
+- `of-provider/src/vectorize.rs` — backend unit tests: cosine/euclidean
   ordering, negative-dot-product scores, namespace + metadata filters,
   insert/upsert/delete/getByIds round-trips, dims/spec-drift
   fail-closed (8 tests).

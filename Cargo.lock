@@ -766,6 +766,12 @@ dependencies = [
  "hex",
  "libc",
  "object_store",
+ "of-config",
+ "of-metrics",
+ "of-objstore",
+ "of-provider",
+ "of-securefs",
+ "of-sql",
  "parquet 59.3.3",
  "reqwest",
  "serde",
@@ -779,12 +785,6 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "url",
- "vrt-config",
- "vrt-metrics",
- "vrt-objstore",
- "vrt-provider",
- "vrt-securefs",
- "vrt-sql",
 ]
 
 [[package]]
@@ -1689,6 +1689,16 @@ name = "fastrand"
 version = "2.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "da7c62ceae207dd37ea5b845da6a0696c799f85e97da1ab5b7910be3c1c80223"
+
+[[package]]
+name = "filetime"
+version = "0.2.30"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e1255e7a9f1902190d4c10a75f2f7f495d3d3ce13e9ba26e6c48683a0f4dbed7"
+dependencies = [
+ "cfg-if",
+ "libc",
+]
 
 [[package]]
 name = "find-msvc-tools"
@@ -2617,6 +2627,244 @@ dependencies = [
  "walkdir",
  "wasm-bindgen-futures",
  "web-time",
+]
+
+[[package]]
+name = "of-config"
+version = "0.1.0"
+dependencies = [
+ "base64 0.22.1",
+ "chrono",
+ "hex",
+ "libc",
+ "serde",
+ "serde_json",
+ "sha2",
+ "snapshot-protocol",
+ "thiserror",
+]
+
+[[package]]
+name = "of-container-agent"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "base64 0.22.1",
+ "hex",
+ "hmac",
+ "httparse",
+ "libc",
+ "of-config",
+ "of-container-gateway",
+ "of-objstore",
+ "of-securefs",
+ "serde",
+ "serde_json",
+ "sha2",
+ "snapshot-protocol",
+ "tempfile",
+ "thiserror",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
+name = "of-container-gateway"
+version = "0.1.0"
+dependencies = [
+ "bytes",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "serde",
+ "serde_json",
+ "snapshot-protocol",
+ "tempfile",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
+name = "of-host"
+version = "0.1.0"
+dependencies = [
+ "arc-swap",
+ "arrow 59.3.3",
+ "async-trait",
+ "axum",
+ "base64 0.22.1",
+ "bytes",
+ "cell-controller",
+ "chrono",
+ "futures-util",
+ "hex",
+ "http",
+ "http-body",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "libc",
+ "maxminddb",
+ "of-config",
+ "of-host",
+ "of-local",
+ "of-metrics",
+ "of-objstore",
+ "of-provider",
+ "of-securefs",
+ "of-sql",
+ "parquet 59.3.3",
+ "redis",
+ "reqwest",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "sha2",
+ "snapshot-protocol",
+ "svg-hush",
+ "tempfile",
+ "thiserror",
+ "tokio",
+ "toml",
+ "tower",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
+name = "of-local"
+version = "0.1.0"
+dependencies = [
+ "axum",
+ "base64 0.22.1",
+ "cell-controller",
+ "chrono",
+ "flate2",
+ "hex",
+ "libc",
+ "of-config",
+ "of-metrics",
+ "of-provider",
+ "of-securefs",
+ "reqwest",
+ "ring",
+ "serde",
+ "serde_json",
+ "sha2",
+ "snapshot-protocol",
+ "subtle",
+ "tar",
+ "tempfile",
+ "thiserror",
+ "tokio",
+ "toml",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
+name = "of-metrics"
+version = "0.1.0"
+
+[[package]]
+name = "of-objstore"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "chrono",
+ "futures-util",
+ "hex",
+ "hmac",
+ "libc",
+ "quick-xml",
+ "reqwest",
+ "serde",
+ "sha2",
+ "tempfile",
+ "thiserror",
+ "tokio",
+ "tracing",
+ "url",
+]
+
+[[package]]
+name = "of-provider"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "axum",
+ "base64 0.22.1",
+ "bytes",
+ "chrono",
+ "futures-core",
+ "hex",
+ "hmac",
+ "http-body",
+ "http-body-util",
+ "libc",
+ "md5",
+ "of-metrics",
+ "of-objstore",
+ "of-securefs",
+ "of-sql",
+ "quick-xml",
+ "rcgen",
+ "redis",
+ "reqwest",
+ "rusqlite",
+ "rustls",
+ "serde",
+ "serde_json",
+ "sha1",
+ "sha2",
+ "snapshot-protocol",
+ "sqlite-vec",
+ "tempfile",
+ "thiserror",
+ "tokio",
+ "tokio-rustls",
+ "toml",
+ "tower",
+ "tracing",
+ "tracing-subscriber",
+ "uuid",
+ "webpki-roots",
+]
+
+[[package]]
+name = "of-securefs"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "sha2",
+]
+
+[[package]]
+name = "of-sql"
+version = "0.0.0"
+dependencies = [
+ "async-trait",
+ "axum",
+ "hex",
+ "hmac",
+ "libc",
+ "of-metrics",
+ "of-objstore",
+ "of-securefs",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "thiserror",
+ "tokio",
+ "tokio-util",
+ "toml",
+ "tower",
+ "tracing",
+ "tracing-subscriber",
 ]
 
 [[package]]
@@ -3567,6 +3815,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "tar"
+version = "0.4.46"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3f6221d9a6003c78398e3b239969f352578258df48c8eb051caadae0015bc840"
+dependencies = [
+ "filetime",
+ "libc",
+]
+
+[[package]]
 name = "tempfile"
 version = "3.27.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3975,221 +4233,6 @@ name = "version_check"
 version = "0.9.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
-
-[[package]]
-name = "vrt-config"
-version = "0.1.0"
-dependencies = [
- "base64 0.22.1",
- "chrono",
- "hex",
- "libc",
- "serde",
- "serde_json",
- "sha2",
- "snapshot-protocol",
- "thiserror",
-]
-
-[[package]]
-name = "vrt-container-agent"
-version = "0.1.0"
-dependencies = [
- "async-trait",
- "base64 0.22.1",
- "hex",
- "hmac",
- "httparse",
- "libc",
- "serde",
- "serde_json",
- "sha2",
- "tempfile",
- "thiserror",
- "tokio",
- "tracing",
- "tracing-subscriber",
- "vrt-config",
- "vrt-objstore",
- "vrt-securefs",
-]
-
-[[package]]
-name = "vrt-host"
-version = "0.1.0"
-dependencies = [
- "arc-swap",
- "arrow 59.3.3",
- "async-trait",
- "axum",
- "base64 0.22.1",
- "bytes",
- "cell-controller",
- "chrono",
- "futures-util",
- "hex",
- "http",
- "http-body",
- "http-body-util",
- "hyper",
- "hyper-util",
- "libc",
- "maxminddb",
- "parquet 59.3.3",
- "redis",
- "reqwest",
- "rusqlite",
- "serde",
- "serde_json",
- "sha2",
- "snapshot-protocol",
- "svg-hush",
- "tempfile",
- "thiserror",
- "tokio",
- "toml",
- "tower",
- "tracing",
- "tracing-subscriber",
- "vrt-config",
- "vrt-host",
- "vrt-local",
- "vrt-metrics",
- "vrt-objstore",
- "vrt-provider",
- "vrt-securefs",
- "vrt-sql",
-]
-
-[[package]]
-name = "vrt-local"
-version = "0.1.0"
-dependencies = [
- "axum",
- "base64 0.22.1",
- "cell-controller",
- "chrono",
- "hex",
- "libc",
- "reqwest",
- "ring",
- "serde",
- "serde_json",
- "sha2",
- "snapshot-protocol",
- "subtle",
- "tempfile",
- "thiserror",
- "tokio",
- "toml",
- "tracing",
- "tracing-subscriber",
- "vrt-config",
- "vrt-metrics",
- "vrt-provider",
- "vrt-securefs",
-]
-
-[[package]]
-name = "vrt-metrics"
-version = "0.1.0"
-
-[[package]]
-name = "vrt-objstore"
-version = "0.1.0"
-dependencies = [
- "async-trait",
- "chrono",
- "futures-util",
- "hex",
- "hmac",
- "libc",
- "quick-xml",
- "reqwest",
- "serde",
- "sha2",
- "tempfile",
- "thiserror",
- "tokio",
- "tracing",
- "url",
-]
-
-[[package]]
-name = "vrt-provider"
-version = "0.1.0"
-dependencies = [
- "async-trait",
- "axum",
- "base64 0.22.1",
- "bytes",
- "chrono",
- "hex",
- "hmac",
- "http-body",
- "http-body-util",
- "libc",
- "md5",
- "quick-xml",
- "rcgen",
- "redis",
- "reqwest",
- "rusqlite",
- "rustls",
- "serde",
- "serde_json",
- "sha1",
- "sha2",
- "snapshot-protocol",
- "sqlite-vec",
- "tempfile",
- "thiserror",
- "tokio",
- "tokio-rustls",
- "toml",
- "tower",
- "tracing",
- "tracing-subscriber",
- "uuid",
- "vrt-metrics",
- "vrt-objstore",
- "vrt-securefs",
- "vrt-sql",
- "webpki-roots",
-]
-
-[[package]]
-name = "vrt-securefs"
-version = "0.1.0"
-dependencies = [
- "libc",
- "sha2",
-]
-
-[[package]]
-name = "vrt-sql"
-version = "0.0.0"
-dependencies = [
- "async-trait",
- "axum",
- "hex",
- "hmac",
- "libc",
- "rusqlite",
- "serde",
- "serde_json",
- "sha2",
- "tempfile",
- "thiserror",
- "tokio",
- "toml",
- "tower",
- "tracing",
- "tracing-subscriber",
- "vrt-metrics",
- "vrt-objstore",
- "vrt-securefs",
-]
 
 [[package]]
 name = "walkdir"

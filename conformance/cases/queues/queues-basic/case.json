@@ -10,8 +10,8 @@
     "https://developers.cloudflare.com/queues/configuration/javascript-apis/#message (Message.timestamp is \"a timestamp when the message was sent\", so the delivery lag measures the applied delay)",
     "https://developers.cloudflare.com/queues/configuration/javascript-apis/#queuesendresult (send() resolves to {metadata:{metrics:{backlogCount,backlogBytes,oldestMessageTimestamp}}})",
     "facade/facade-qconsumer.ts (wire: {id,timestamp:Date,attempts>=1,body} \u2192 Fetcher.queue)",
-    "vrt-provider/src/queue.rs (128_000B per-message cap, 100-msg batch cap, X-Msg-Delay-Secs parsed as u32 and capped at 86_400s, so -1 and 86_401 are refused)",
-    "vrt-sql/src/queue.rs (visible_at = now + delaySecs*1000; the delivered timestamp is COALESCE(client_ts, created_at), i.e. the send time)"
+    "of-provider/src/queue.rs (128_000B per-message cap, 100-msg batch cap, X-Msg-Delay-Secs parsed as u32 and capped at 86_400s, so -1 and 86_401 are refused)",
+    "of-sql/src/queue.rs (visible_at = now + delaySecs*1000; the delivered timestamp is COALESCE(client_ts, created_at), i.e. the send time)"
   ],
   "steps": [
     {

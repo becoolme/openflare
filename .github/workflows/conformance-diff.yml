@@ -91,7 +91,7 @@ jobs:
             --record \
             --results conformance/results/openflare
       # requests hit the CF edge at workers.dev; the deploy hook reports
-      # each case's <worker>.<sub>.workers.dev Host via VRT_CASE_HOSTNAME.
+      # each case's <worker>.<sub>.workers.dev Host via OF_CASE_HOSTNAME.
       # --no-restart: real Cloudflare cannot be restarted by the suite.
       - name: Record the Cloudflare pass
         run: |

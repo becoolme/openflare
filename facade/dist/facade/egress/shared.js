@@ -1,9 +1,9 @@
-export const POLICY_BINDING = "VRT_EGRESS_POLICY";
-export const DENIED_HEADER = "x-vrt-egress-denied";
-export const ERROR_HEADER = "x-vrt-egress-error";
+export const POLICY_BINDING = "OF_EGRESS_POLICY";
+export const DENIED_HEADER = "x-of-egress-denied";
+export const ERROR_HEADER = "x-of-egress-error";
 export const DENY_CODE = "no_outbound";
 const INTERNAL_PREFIXES = [
-    "x-vrt-",
+    "x-of-",
     "x-open-compute-"
 ];
 export function stripInternalHeaders(headers) {
@@ -53,7 +53,7 @@ export function logUpstreamError(cls, url, elapsedMs, err) {
     }));
 }
 export function upstreamFetchError(cls) {
-    const msg = `vrt egress upstream: ${cls}`;
+    const msg = `of egress upstream: ${cls}`;
     const err = cls === "timeout" ? new DOMException(msg, "TimeoutError") : new Error(msg);
     return Object.assign(err, {
         stableCode: "EGRESS_UPSTREAM",
@@ -78,7 +78,7 @@ export function logTcpClose(port, upBytes, downBytes, elapsedMs, reason) {
     }));
 }
 export function tcpDenied(code, detail) {
-    return Object.assign(new Error(`vrt egress denies connect(): ${code}`), {
+    return Object.assign(new Error(`of egress denies connect(): ${code}`), {
         stableCode: "EGRESS_DENIED",
         denyCode: code,
         ...detail === undefined ? {} : {

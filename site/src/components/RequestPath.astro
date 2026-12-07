@@ -12,7 +12,7 @@ const { steps } = content;
 <p style="flex: 1 1 380px; margin: 0; max-width: 460px; font-size: 17px; color: #334055">Seven steps between a client and your <code style="font-family: 'JetBrains Mono', monospace; font-size: 15px">fetch()</code> handler. Every hop is a small Rust service you can read, run and replace.</p>
 </div>
 <div style="overflow-x: auto; border: 1px solid #D5DAE3; border-radius: 16px; background-color: #FCFCFA; background-image: linear-gradient(#F1F2F5 1px, transparent 1px), linear-gradient(90deg, #F1F2F5 1px, transparent 1px); background-size: 20px 20px">
-<svg role="img" aria-label="Request path: a client request enters the vrt-host ingress, which strips trust headers, routes by Host and wakes an idle tenant, then forwards over a unix socket to the tenant's workerd. Binding calls go through facade workers to vrt-provider and vrt-sql. Outbound calls pass the vrt-egress filter. A signed snapshot feeds the ingress." viewBox="0 0 1160 380" style="display: block; width: 100%; min-width: 960px; height: auto" fill="none" stroke-linecap="round" stroke-linejoin="round" font-family="JetBrains Mono, monospace">
+<svg role="img" aria-label="Request path: a client request enters the of-host ingress, which strips trust headers, routes by Host and wakes an idle tenant, then forwards over a unix socket to the tenant's workerd. Binding calls go through facade workers to of-provider and of-sql. Outbound calls pass the of-egress filter. A signed snapshot feeds the ingress." viewBox="0 0 1160 380" style="display: block; width: 100%; min-width: 960px; height: auto" fill="none" stroke-linecap="round" stroke-linejoin="round" font-family="JetBrains Mono, monospace">
 <defs>
 <marker id="of3-arr-a" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="8" markerHeight="8" orient="auto"><path d="M0 0.5L7 4L0 7.5Z" fill="#2450E6"></path></marker>
 <marker id="of3-arr-t" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="8" markerHeight="8" orient="auto"><path d="M0 0.5L7 4L0 7.5Z" fill="#0E8A7A"></path></marker>
@@ -46,7 +46,7 @@ const { steps } = content;
 <text x="40" y="184" fill="#5B6678" font-size="10" stroke="none">HTTP · WS</text>
 <!-- ingress -->
 <rect x="228" y="116" width="242" height="114" rx="8" fill="#FFFFFF" stroke="#0F1A2E" stroke-width="1"></rect>
-<text x="244" y="142" fill="#0F1A2E" font-size="13" stroke="none">vrt-host ingress</text>
+<text x="244" y="142" fill="#0F1A2E" font-size="13" stroke="none">of-host ingress</text>
 <path d="M244 152H454" stroke="#E6E7EB" stroke-width="1"></path>
 <text x="244" y="172" fill="#334055" font-size="10.5" stroke="none">strip trust headers</text>
 <text x="244" y="192" fill="#334055" font-size="10.5" stroke="none">route by Host</text>
@@ -60,17 +60,17 @@ const { steps } = content;
 <text x="674" y="202" fill="#334055" font-size="10" text-anchor="middle" stroke="none">facade workers → bindings</text>
 <!-- egress -->
 <rect x="878" y="116" width="234" height="108" rx="8" fill="#FFFFFF" stroke="#6B7587" stroke-width="1" stroke-dasharray="5 4"></rect>
-<text x="894" y="142" fill="#0F1A2E" font-size="13" stroke="none">vrt-egress</text>
+<text x="894" y="142" fill="#0F1A2E" font-size="13" stroke="none">of-egress</text>
 <path d="M894 152H1096" stroke="#E6E7EB" stroke-width="1"></path>
 <text x="894" y="172" fill="#334055" font-size="10.5" stroke="none">fetch() · connect()</text>
 <text x="894" y="192" fill="#334055" font-size="10.5" stroke="none">check resolved address</text>
 <text x="894" y="212" fill="#B4311F" font-size="10.5" stroke="none">✕ private · link-local · metadata</text>
 <!-- storage -->
 <rect x="548" y="290" width="124" height="64" rx="8" fill="#FFFFFF" stroke="#0E8A7A" stroke-width="1"></rect>
-<text x="564" y="316" fill="#0F1A2E" font-size="12" stroke="none">vrt-provider</text>
+<text x="564" y="316" fill="#0F1A2E" font-size="12" stroke="none">of-provider</text>
 <text x="564" y="336" fill="#5B6678" font-size="9.5" stroke="none">KV · R2 · Queues</text>
 <rect x="680" y="290" width="120" height="64" rx="8" fill="#FFFFFF" stroke="#0E8A7A" stroke-width="1"></rect>
-<text x="696" y="316" fill="#0F1A2E" font-size="12" stroke="none">vrt-sql</text>
+<text x="696" y="316" fill="#0F1A2E" font-size="12" stroke="none">of-sql</text>
 <text x="696" y="336" fill="#5B6678" font-size="9.5" stroke="none">D1 · DO SQL</text>
 <!-- snapshot -->
 <rect x="228" y="290" width="242" height="64" rx="8" fill="#FFFFFF" stroke="#0F1A2E" stroke-width="1"></rect>

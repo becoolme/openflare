@@ -7,7 +7,7 @@ import { facadeModule } from "./helpers.mjs";
 
 const { AssetsRouter } = await import(facadeModule("facade-router.js"));
 
-const HDR = "x-vrt-asset-route";
+const HDR = "x-of-asset-route";
 
 function userWorker(calls, body = "worker") {
   return {
@@ -61,7 +61,7 @@ function env(cfg, user, assets) {
   }
   if (assets && assets.__digest === undefined) assets.__digest = digest;
   return {
-    VRT_ROUTER_CFG: JSON.stringify({ ...cfg, manifestDigest: digest }),
+    OF_ROUTER_CFG: JSON.stringify({ ...cfg, manifestDigest: digest }),
     USER_WORKER: user,
     ASSETS: assets,
   };
@@ -144,7 +144,7 @@ test("drop-trailing-slash: every HTML form still routes to assets", async () => 
 test("dotted HTML stems route to their .html alias", async () => {
   // `/release-1.2` → `/release-1.2.html`: a dot does not make the
   // path a concrete asset, and the redirect destination must stay
-  // fetchable (matches vrt-provider resolve()).
+  // fetchable (matches of-provider resolve()).
   const idx = { ...INDEX, paths: ["/release-1.2.html", "/app.js"] };
   for (const p of ["/release-1.2", "/release-1.2.html"]) {
     const res = await hit(env({}, userWorker([]), assetsWorker([], idx)), req(p));
@@ -505,7 +505,7 @@ test("provider tooLarge flag degrades the same way", async () => {
 test("missing manifestDigest fails closed (config corruption)", async () => {
   const u = [];
   const e = {
-    VRT_ROUTER_CFG: JSON.stringify({ invokeUserWorkerAhead: false }), // no digest
+    OF_ROUTER_CFG: JSON.stringify({ invokeUserWorkerAhead: false }), // no digest
     USER_WORKER: userWorker(u),
     ASSETS: assetsWorker([], INDEX),
   };
@@ -518,7 +518,7 @@ test("missing manifestDigest fails closed (config corruption)", async () => {
 test("non-hex manifestDigest fails closed the same way", async () => {
   const u = [];
   const e = {
-    VRT_ROUTER_CFG: JSON.stringify({ manifestDigest: "not-hex" }),
+    OF_ROUTER_CFG: JSON.stringify({ manifestDigest: "not-hex" }),
     USER_WORKER: userWorker(u),
     ASSETS: assetsWorker([], INDEX),
   };
@@ -527,10 +527,10 @@ test("non-hex manifestDigest fails closed the same way", async () => {
   assert.equal(u.length, 0);
 });
 
-test("malformed VRT_ROUTER_CFG JSON → typed 503 not 500", async () => {
+test("malformed OF_ROUTER_CFG JSON → typed 503 not 500", async () => {
   const u = [];
   const e = {
-    VRT_ROUTER_CFG: "{not json",
+    OF_ROUTER_CFG: "{not json",
     USER_WORKER: userWorker(u),
     ASSETS: assetsWorker([], INDEX),
   };
@@ -576,7 +576,7 @@ test("malformed percent escape keeps raw segment (no crash, no match)", async ()
 
 // ── T31e: E1 shared decode table, E2 tooLarge cache, E3 digest pin, E4 enums ──
 
-// E1: identical case list to vrt-provider assets.rs
+// E1: identical case list to of-provider assets.rs
 // percent_decode_before_normalize — decodeURIComponent parity.
 const DECODE_TABLE = [
   ["/my%20file.txt", "/my file.txt"],
@@ -792,7 +792,7 @@ test("route-index RPC timeout → 503 route_index_timeout", async () => {
     const res = await hit(e, req("http://w/app.js"));
     assert.equal(res.status, 503);
     assert.equal(
-      res.headers.get("x-vrt-route-error"),
+      res.headers.get("x-of-route-error"),
       "route_index_timeout",
     );
   } finally {
@@ -826,7 +826,7 @@ test("can-fetch RPC timeout → 503 can_fetch_timeout", async () => {
   try {
     const res = await hit(e, req("http://w/app.js"));
     assert.equal(res.status, 503);
-    assert.equal(res.headers.get("x-vrt-route-error"), "can_fetch_timeout");
+    assert.equal(res.headers.get("x-of-route-error"), "can_fetch_timeout");
   } finally {
     core.RPC_BUDGET.probeMs = prev;
   }

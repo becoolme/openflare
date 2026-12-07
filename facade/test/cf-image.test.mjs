@@ -1,6 +1,6 @@
 // `cf.image` egress handling — the option parser, multipart body, and
 // the EgressProxy fetch path's transform branch (stubbed upstream +
-// stubbed VRT_IMAGES service binding).
+// stubbed OF_IMAGES service binding).
 import "./shims/register.mjs";
 import test from "node:test";
 import assert from "node:assert/strict";
@@ -43,7 +43,7 @@ const POLICY = {
 function egressEnv(imagesFetcher) {
   return {
     [POLICY_BINDING]: JSON.stringify(POLICY),
-    ...(imagesFetcher ? { VRT_IMAGES: imagesFetcher } : {}),
+    ...(imagesFetcher ? { OF_IMAGES: imagesFetcher } : {}),
   };
 }
 
@@ -292,7 +292,7 @@ test("cf.image end-to-end: structured options through real facade", async () => 
   });
 });
 
-test("cf.image missing VRT_IMAGES binding → typed 9490 (never silent)", async () => {
+test("cf.image missing OF_IMAGES binding → typed 9490 (never silent)", async () => {
   const proxy = makeProxy(egressEnv(undefined));
   await withStubbedUpstream(await sourcePng(), async () => {
     const resp = await proxy.fetch(pngReq({ width: 2, format: "webp" }));
@@ -321,7 +321,7 @@ const SVG_SRC =
   '<script>alert(1)</script><rect width="4"/></svg>';
 const enc = new TextEncoder();
 
-test("cf.image SVG source → sanitized image/svg+xml, VRT_IMAGES untouched", async () => {
+test("cf.image SVG source → sanitized image/svg+xml, OF_IMAGES untouched", async () => {
   let called = 0;
   const countingFetcher = {
     fetch: (input, init) => {

@@ -68,7 +68,7 @@ pub struct CellControllerDeps {
     /// policy is applied AND read-back verified — otherwise the cell
     /// ACKs `PARTIAL egress-policy-unavailable` and no tenant is
     /// delivered. `None` is only legal when egress is not required.
-    pub netpolicy: Option<vrt_config::netpolicy::RuntimeNetPolicy>,
+    pub netpolicy: Option<of_config::netpolicy::RuntimeNetPolicy>,
     /// Durable revision fence — `None` is permitted for tests but
     /// production must persist (restart without it re-opens the replay
     /// window). Persist failures are transient rejections, never ACKed
@@ -209,7 +209,7 @@ struct ControllerState {
     /// not-ready, wrong generation) is "unknown", NEVER "cleared":
     /// its previously-proven failures keep riding the aggregate until
     /// it proves the new state or leaves the inventory. Without this
-    /// a vrt-host restart made the reported set shrink to [] and the
+    /// a of-host restart made the reported set shrink to [] and the
     /// control plane recorded a false clean recovery (2026-11-17).
     last_pod_failures: BTreeMap<String, Vec<TenantFailure>>,
     /// The (revision, payload_digest) `last_pod_failures` is scoped to
@@ -225,6 +225,13 @@ pub struct CellController {
     deps: CellControllerDeps,
     state: Arc<Mutex<ControllerState>>,
     health: SharedHealth,
+    /// Per-tenant DO takeover status, refreshed by every probe tick and
+    /// read by the cell reporter.
+    takeover: Arc<crate::pod_exclusion::TakeoverView>,
+    /// Standalone containers runner delivery (`[standalone]`). `None` ⇒
+    /// the cell does not run standalone containers; a snapshot that still
+    /// carries them ACKs `PARTIAL standalone-unsupported` (fail closed).
+    standalone: Option<Arc<dyn crate::standalone::StandaloneSink>>,
 }
 
 impl CellController {
@@ -249,7 +256,40 @@ impl CellController {
             deps,
             state: Arc::new(Mutex::new(ControllerState::default())),
             health,
+            takeover: Arc::new(crate::pod_exclusion::TakeoverView::default()),
+            standalone: None,
         }
+    }
+
+    /// Attach the standalone-containers runner delivery sink.
+    pub fn with_standalone(mut self, sink: Arc<dyn crate::standalone::StandaloneSink>) -> Self {
+        self.standalone = Some(sink);
+        self
+    }
+
+    /// Hand the verified snapshot's standalone projection to the runner.
+    /// `Some(reason)` when the revision cannot be fully applied here.
+    fn deliver_standalone(
+        &self,
+        desired: &ComputeDesired,
+        envelope_digest: &str,
+    ) -> Option<&'static str> {
+        match &self.standalone {
+            Some(sink) => sink
+                .deliver(&crate::standalone::project(desired, envelope_digest))
+                .err()
+                .map(|_| "standalone-delivery-failed"),
+            None if crate::standalone::has_standalone_content(desired) => {
+                Some("standalone-unsupported")
+            }
+            None => None,
+        }
+    }
+
+    /// Shared per-tenant takeover status (`waiting-for-lease` /
+    /// `restoring` / `serving` / `failed`) for the cell reporter.
+    pub fn takeover_view(&self) -> Arc<crate::pod_exclusion::TakeoverView> {
+        self.takeover.clone()
     }
 
     /// Shared `/healthz` + `/readyz` view.
@@ -433,11 +473,25 @@ impl CellController {
                 /// Not an identical replay, or backoff not yet reached.
                 Skip,
             }
+            // DO failover: an operator exclusion/readmission changes the
+            // live pod set without a new revision — an identical replay
+            // may only short-circuit while the recorded assignment table
+            // still covers exactly the live pods; otherwise re-converge
+            // (per-pod delivered marks keep unchanged pods a no-op).
+            let live_pods: std::collections::BTreeSet<String> =
+                self.deps.channel.pods().into_iter().collect();
             let verdict = {
                 let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                let table_matches = state
+                    .assignments
+                    .keys()
+                    .cloned()
+                    .collect::<std::collections::BTreeSet<String>>()
+                    == live_pods;
                 match &state.applied {
                     Some(applied)
-                        if applied.fully_applied
+                        if table_matches
+                            && applied.fully_applied
                             && applied.desired.revision == verified.revision
                             && applied.envelope_digest == verified.envelope_digest =>
                     {
@@ -503,6 +557,12 @@ impl CellController {
             .iter()
             .any(|t| !t.workers.is_empty());
         let mut table = assign_workers(&verified.payload, &pods);
+        // Standalone containers do not depend on of-host pods: hand the
+        // runner its projection first (also when there are zero pods).
+        let standalone_failure = self.deliver_standalone(
+            &verified.payload,
+            &crate::file_channel::envelope_digest_of(envelope_raw),
+        );
         for assignment in table.values_mut() {
             assignment.payload_digest = verified.payload_digest.clone();
             // T14/B1: the host pairs envelope+assignment by this digest.
@@ -673,10 +733,22 @@ impl CellController {
                     tenant_failures.extend(known.iter().cloned());
                 }
             }
-            if failed.is_empty() {
+            // A standalone delivery gap keeps the revision un-converged so
+            // the next tick re-delivers instead of short-circuiting.
+            if failed.is_empty() && standalone_failure.is_none() {
                 if let Some(applied) = &mut state.applied {
                     applied.fully_applied = true;
                 }
+            }
+        }
+        if failed.is_empty() {
+            if let Some(standalone_reason) = standalone_failure {
+                return (
+                    false,
+                    Vec::new(),
+                    Some(standalone_reason.to_string()),
+                    tenant_failures,
+                );
             }
         }
         (failed.is_empty(), failed, reason, tenant_failures)
@@ -962,7 +1034,7 @@ impl CellController {
             // shape ONCE (bounded — the stripped report either lands
             // or returns the verdict the retry would have produced
             // anyway). The strip is gated on EXACTLY 400: a 409 is
-            // `VRT_ACK_TERMINAL`/digest mismatch — dropping the
+            // `OF_ACK_TERMINAL`/digest mismatch — dropping the
             // diagnostics there would fail open and lose the real
             // failure set.
             Err(AckError::Status(400)) if report.tenant_failures.is_some() => {
@@ -1109,7 +1181,7 @@ impl CellController {
             }
             return Ok(());
         };
-        let manifest = match vrt_config::netpolicy::render_network_policy(spec) {
+        let manifest = match of_config::netpolicy::render_network_policy(spec) {
             Ok(m) => m,
             Err(_) => {
                 // Spec is validated at config load; a render failure here
@@ -1222,6 +1294,43 @@ impl CellController {
         }
     }
 
+    /// Fold this tick's probe results into the per-tenant takeover view.
+    /// Tenant failures classify by their `detail` (the tenant
+    /// `last_error`: `do-placement-unavailable` ⇒ waiting-for-lease,
+    /// anything else ⇒ failed); an assigned tenant with no failure is
+    /// `serving` on a ready pod and `restoring` otherwise. An
+    /// unreachable pod contributes nothing (status unknown, never
+    /// guessed).
+    fn refresh_takeover(&self, results: &[(String, Result<PodProbeResult, crate::pod::PodError>)]) {
+        use crate::pod_exclusion::{classify_failure_detail, merge_takeover, TakeoverStatus};
+        let assignments = {
+            let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            state.assignments.clone()
+        };
+        let mut next: std::collections::BTreeMap<String, TakeoverStatus> = Default::default();
+        for (pod_id, result) in results {
+            let Ok(probe) = result else { continue };
+            if let Some(assignment) = assignments.get(pod_id) {
+                for w in &assignment.workers {
+                    let status = if probe.ready {
+                        TakeoverStatus::Serving
+                    } else {
+                        TakeoverStatus::Restoring
+                    };
+                    merge_takeover(&mut next, &w.tenant_id, status);
+                }
+            }
+            for f in &probe.tenant_failures {
+                merge_takeover(
+                    &mut next,
+                    &f.tenant,
+                    classify_failure_detail(f.detail.as_deref()),
+                );
+            }
+        }
+        self.takeover.replace(next);
+    }
+
     /// Probe every known pod and refresh the shared health view.
     /// MIG-1: also folds each pod's tenant-failure set into the cell
     /// aggregate — when it CHANGES for a fully-applied, ack-delivered
@@ -1243,6 +1352,7 @@ impl CellController {
         for pod_id in &pod_ids {
             results.push((pod_id.clone(), self.deps.channel.probe(pod_id).await));
         }
+        self.refresh_takeover(&results);
         // `Some(set)` = the pod PROVED the applied revision this tick
         // (its fresh failure set is authoritative); `None` = the pod
         // is unobservable — probe error, not-ready, or still on an
@@ -1297,7 +1407,7 @@ impl CellController {
         }
         // MIG-8: fold confirmed + retained sets into the aggregate —
         // an unconfirmed pod contributes its LAST PROVEN set, so a
-        // restarting vrt-host can never masquerade as "failures
+        // restarting of-host can never masquerade as "failures
         // cleared" (false APPLIED + tenantFailures: [] cleared real
         // exclusion marks in the incident).
         let mut tenant_failures = Vec::new();

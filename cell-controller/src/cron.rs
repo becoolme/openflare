@@ -60,10 +60,10 @@ pub struct TriggerKey {
 impl TriggerKey {
     /// The transport-level dedupe identity —
     /// `<workerId>:<versionId>:<scheduleId>:<scheduledTimeRFC3339>`. Production
-    /// transports send it as the `x-vrt-cron-idempotency-key` header so
+    /// transports send it as the `x-of-cron-idempotency-key` header so
     /// the pod-side scheduled-event path can drop a redelivery the
     /// controller could not observe (e.g. response lost in failover).
-    /// Passthrough through vrt-host into the workerd `scheduled()`
+    /// Passthrough through of-host into the workerd `scheduled()`
     /// event payload is unverified -- the key is defined now so any
     /// conforming transport can carry it.
     pub fn idempotency_key(&self) -> String {
@@ -119,7 +119,7 @@ pub enum CronError {
     #[error("cron trigger delivery failed")]
     Delivery,
     /// MIG-11: the host PROVED no delivery happened — a typed 503 with
-    /// `VRT_CRON_SWITCHING` / `VRT_CRON_WORKER_NOT_READY` means the
+    /// `OF_CRON_SWITCHING` / `OF_CRON_WORKER_NOT_READY` means the
     /// tenant was mid-serialized-switch (route map empty) or the
     /// generation was draining; no facade dispatch was attempted and
     /// the idempotency slot was never consumed. Retrying with the same
@@ -361,7 +361,7 @@ impl<L: LeaseStore> CronRunner<L> {
 
     /// MIG-11: dispatch ONE claimed trigger, retrying ONLY provably
     /// undelivered rejections. `CronError::NotDelivered` carries the
-    /// host's typed 503 (VRT_CRON_SWITCHING / VRT_CRON_WORKER_NOT_READY)
+    /// host's typed 503 (OF_CRON_SWITCHING / OF_CRON_WORKER_NOT_READY)
     /// which proves no facade dispatch was attempted and no dedupe key
     /// was consumed — re-sending the same idempotency key is safe.
     /// `Delivery`/`Unassigned` are ambiguous or final and return
@@ -795,7 +795,7 @@ const MAX_CLAIM_STREAMS: usize = 16_384;
 /// Durable per-stream claim log at `<dir>/cron-claims.json` (T21/F2).
 ///
 /// Every `claim` persists the full map atomically (tmp + fsync +
-/// rename via `vrt_securefs::atomic_write`), so a crash between
+/// rename via `of_securefs::atomic_write`), so a crash between
 /// dispatch and response still never re-fires the minute — the claim
 /// landed first. Load failures fail closed: a corrupt claim file
 /// means the "which minutes already fired" record is unverifiable,
@@ -883,7 +883,7 @@ impl FileTriggerLog {
         let body = serde_json::json!({ "schemaVersion": 1, "streams": streams });
         let bytes = serde_json::to_vec(&body).map_err(|e| e.to_string())?;
         drop(guard);
-        vrt_securefs::atomic_write(&self.path, &bytes, 0o600)
+        of_securefs::atomic_write(&self.path, &bytes, 0o600)
             .map_err(|e| format!("cron claims persist failed: {e}"))
     }
 }
@@ -906,7 +906,7 @@ impl TriggerLog for FileTriggerLog {
 
 /// Production trigger transport (T21/F1): POST the typed trigger to the
 /// pod's loopback control listener `POST /v1/cron/trigger` carrying the
-/// `x-vrt-cron-idempotency-key` header. The host dedupes by key (a lost
+/// `x-of-cron-idempotency-key` header. The host dedupes by key (a lost
 /// response retried at the TCP/HTTP layer can never double-deliver).
 ///
 /// Pod bases reuse the `[[pods]]` `readyz` loopback endpoints — every
@@ -950,11 +950,40 @@ impl HttpCronInvoker {
     }
 }
 
-#[async_trait::async_trait]
-impl CronInvoker for HttpCronInvoker {
-    async fn trigger(&self, pod_id: &str, trigger: &CronTrigger) -> Result<(), CronError> {
+/// One HTTP response from `/v1/cron/trigger`, preserved for callers
+/// (manual runs) that must report the host/facade outcome rather than
+/// the automatic runner's coarse delivered/undelivered split.
+#[derive(Clone, Debug)]
+pub struct CronTriggerWireResponse {
+    /// HTTP status returned by of-host.
+    pub status: reqwest::StatusCode,
+    /// Parsed JSON body, when the body was JSON.
+    pub body: Option<serde_json::Value>,
+}
+
+/// Transport-level outcome of a trigger call. Any HTTP status — even a
+/// typed failure — is a response the caller can inspect; `Transport`
+/// means the request/response boundary is ambiguous and must never be
+/// blindly retried.
+#[derive(Clone, Debug)]
+pub enum CronTriggerWireError {
+    /// The pod id is not configured on this invoker.
+    Unassigned,
+    /// No HTTP response arrived (connect/write/read/timeout failure).
+    Transport,
+}
+
+impl HttpCronInvoker {
+    /// POST one trigger and preserve the typed wire response. This is
+    /// the same serialization, header and endpoint used by automatic
+    /// cron dispatch; `/v1/cron/trigger` remains the sole host path.
+    pub async fn trigger_wire(
+        &self,
+        pod_id: &str,
+        trigger: &CronTrigger,
+    ) -> Result<CronTriggerWireResponse, CronTriggerWireError> {
         let Some(base) = self.pods.get(pod_id) else {
-            return Err(CronError::Unassigned);
+            return Err(CronTriggerWireError::Unassigned);
         };
         let url = format!("{base}/v1/cron/trigger");
         let body = serde_json::json!({
@@ -969,35 +998,52 @@ impl CronInvoker for HttpCronInvoker {
         let resp = self
             .client
             .post(&url)
-            .header("x-vrt-cron-idempotency-key", trigger.idempotency_key())
+            .header("x-of-cron-idempotency-key", trigger.idempotency_key())
             .json(&body)
             .send()
             .await
-            .map_err(|_| CronError::Delivery)?;
+            .map_err(|_| CronTriggerWireError::Transport)?;
+        let status = resp.status();
+        let body = resp
+            .bytes()
+            .await
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok());
+        Ok(CronTriggerWireResponse { status, body })
+    }
+}
+
+fn confirmed_not_delivered(resp: &CronTriggerWireResponse) -> bool {
+    resp.status == reqwest::StatusCode::SERVICE_UNAVAILABLE
+        && resp
+            .body
+            .as_ref()
+            .and_then(|j| j.pointer("/error/code"))
+            .and_then(|c| c.as_str())
+            .is_some_and(|c| c == "OF_CRON_SWITCHING" || c == "OF_CRON_WORKER_NOT_READY")
+}
+
+#[async_trait::async_trait]
+impl CronInvoker for HttpCronInvoker {
+    async fn trigger(&self, pod_id: &str, trigger: &CronTrigger) -> Result<(), CronError> {
+        let resp = match self.trigger_wire(pod_id, trigger).await {
+            Ok(r) => r,
+            Err(CronTriggerWireError::Unassigned) => return Err(CronError::Unassigned),
+            Err(CronTriggerWireError::Transport) => return Err(CronError::Delivery),
+        };
         // Any 2xx = delivered (200 delivered, 200 duplicate — the host
         // reports `duplicate:true` on replays which is still "done").
-        if resp.status().is_success() {
+        if resp.status.is_success() {
             return Ok(());
         }
         // MIG-11: the ONLY retryable failure is a typed 503 proving the
-        // host never dispatched — VRT_CRON_SWITCHING (route map empty
-        // during a serialized DO switch) or VRT_CRON_WORKER_NOT_READY
+        // host never dispatched — OF_CRON_SWITCHING (route map empty
+        // during a serialized DO switch) or OF_CRON_WORKER_NOT_READY
         // (generation draining) — both surface BEFORE the dedupe slot
         // is consumed. Everything else (404 absent, 409 epoch, 5xx
         // upstream, transport errors in `send()` above) is ambiguous
         // or final → `Delivery`, never retried.
-        let retryable = resp.status() == reqwest::StatusCode::SERVICE_UNAVAILABLE
-            && resp
-                .json::<serde_json::Value>()
-                .await
-                .ok()
-                .and_then(|j| {
-                    j.pointer("/error/code")
-                        .and_then(|c| c.as_str())
-                        .map(str::to_string)
-                })
-                .is_some_and(|c| c == "VRT_CRON_SWITCHING" || c == "VRT_CRON_WORKER_NOT_READY");
-        Err(if retryable {
+        Err(if confirmed_not_delivered(&resp) {
             CronError::NotDelivered
         } else {
             CronError::Delivery
@@ -1343,7 +1389,7 @@ mod tests {
                 "workers": [{
                     "workerId": "w1", "name": "w1",
                     "activeVersion": {
-                        "versionId": "vrt_v1",
+                        "versionId": "of_v1",
                         "artifactDigest": "a".repeat(64),
                         "compatibilityDate": "2024-01-01",
                         "compatibilityFlags": []
@@ -1659,7 +1705,7 @@ mod tests {
                 "workers": [{
                     "workerId": "w1", "name": "w1",
                     "activeVersion": {
-                        "versionId": "vrt_v1",
+                        "versionId": "of_v1",
                         "artifactDigest": "a".repeat(64),
                         "compatibilityDate": "2024-01-01",
                         "compatibilityFlags": []
@@ -1725,11 +1771,11 @@ mod tests {
         // their 12:34 slot — c-1 fired, c-2 claimed-then-failed
         // (at-most-once: the failed slot is NOT retryable).
         assert_eq!(
-            log.watermark("w1", "vrt_v1", "c-1").as_deref(),
+            log.watermark("w1", "of_v1", "c-1").as_deref(),
             Some("2026-11-08T12:34:00Z")
         );
         assert_eq!(
-            log.watermark("w1", "vrt_v1", "c-2").as_deref(),
+            log.watermark("w1", "of_v1", "c-2").as_deref(),
             Some("2026-11-08T12:34:00Z")
         );
         // Replay: both deduped — a claimed-but-undelivered minute is
@@ -1802,15 +1848,15 @@ mod tests {
     fn trigger_idempotency_key_is_stable_and_complete() {
         let key = TriggerKey {
             worker_id: "w-1".into(),
-            version_id: "vrt_v1".into(),
+            version_id: "of_v1".into(),
             schedule_id: "c1".into(),
             scheduled_time: "2026-11-08T12:34:00Z".into(),
         };
-        assert_eq!(key.idempotency_key(), "w-1:vrt_v1:c1:2026-11-08T12:34:00Z");
+        assert_eq!(key.idempotency_key(), "w-1:of_v1:c1:2026-11-08T12:34:00Z");
         let trigger = CronTrigger {
             tenant_id: "team-a".into(),
             worker_id: "w-1".into(),
-            version_id: "vrt_v1".into(),
+            version_id: "of_v1".into(),
             schedule_id: "c1".into(),
             scheduled_time: "2026-11-08T12:34:00Z".into(),
             expression: "* * * * *".into(),
@@ -1850,7 +1896,7 @@ mod tests {
     #[tokio::test]
     async fn file_log_claim_survives_restart_and_blocks_redelivery() {
         let dir = std::env::temp_dir().join(format!(
-            "vrt-cronlog-{}-{}",
+            "of-cronlog-{}-{}",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -1939,7 +1985,7 @@ mod tests {
     #[tokio::test]
     async fn claim_then_crash_never_delivers_or_retries() {
         let dir = std::env::temp_dir().join(format!(
-            "vrt-cronlog2-{}-{}",
+            "of-cronlog2-{}-{}",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -1985,7 +2031,7 @@ mod tests {
             let log = FileTriggerLog::open(&dir).unwrap();
             // Claim survived: watermark already at 12:40.
             assert_eq!(
-                log.watermark("w1", "vrt_v1", "c1").as_deref(),
+                log.watermark("w1", "of_v1", "c1").as_deref(),
                 Some("2026-11-08T12:40:00Z")
             );
             let inv = std::sync::Arc::new(MemoryCronInvoker::default());
@@ -2033,7 +2079,7 @@ mod tests {
     #[test]
     fn file_log_corrupt_claims_fails_closed() {
         let dir = std::env::temp_dir().join(format!(
-            "vrt-cronlog3-{}-{}",
+            "of-cronlog3-{}-{}",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -2098,8 +2144,8 @@ mod tests {
         )
     }
 
-    /// MIG-11: a confirmed-undelivered 503 (VRT_CRON_SWITCHING /
-    /// VRT_CRON_WORKER_NOT_READY → `CronError::NotDelivered`) retries
+    /// MIG-11: a confirmed-undelivered 503 (OF_CRON_SWITCHING /
+    /// OF_CRON_WORKER_NOT_READY → `CronError::NotDelivered`) retries
     /// inside the minute — first attempt refused, second delivers.
     /// One `fired`, zero `failed`: at-most-once preserved because the
     /// host never consumed the idempotency key on a SWITCHING reject.
@@ -2225,7 +2271,7 @@ mod tests {
     }
 
     /// MIG-11: `HttpCronInvoker` maps ONLY a typed 503 carrying
-    /// VRT_CRON_SWITCHING / VRT_CRON_WORKER_NOT_READY to
+    /// OF_CRON_SWITCHING / OF_CRON_WORKER_NOT_READY to
     /// `NotDelivered`; 404 absence, other 503 codes and malformed
     /// bodies stay ambiguous `Delivery` (never retried).
     #[tokio::test]
@@ -2259,10 +2305,10 @@ content-length: {}
             expression: "* * * * *".into(),
             lease_epoch: 1,
         };
-        // 503 + VRT_CRON_SWITCHING → NotDelivered (retry-safe)
+        // 503 + OF_CRON_SWITCHING → NotDelivered (retry-safe)
         let base = serve_once(
             "503 Service Unavailable",
-            r#"{"delivered":false,"error":{"code":"VRT_CRON_SWITCHING","message":"switching"}}"#,
+            r#"{"delivered":false,"error":{"code":"OF_CRON_SWITCHING","message":"switching"}}"#,
         )
         .await;
         let inv = HttpCronInvoker::new(
@@ -2274,10 +2320,10 @@ content-length: {}
             inv.trigger("p", &trig).await.unwrap_err(),
             CronError::NotDelivered
         );
-        // 503 + VRT_CRON_WORKER_NOT_READY → NotDelivered
+        // 503 + OF_CRON_WORKER_NOT_READY → NotDelivered
         let base = serve_once(
             "503 Service Unavailable",
-            r#"{"delivered":false,"error":{"code":"VRT_CRON_WORKER_NOT_READY","message":"draining"}}"#,
+            r#"{"delivered":false,"error":{"code":"OF_CRON_WORKER_NOT_READY","message":"draining"}}"#,
         )
         .await;
         let inv = HttpCronInvoker::new(
@@ -2292,7 +2338,7 @@ content-length: {}
         // 404 genuine absence → Delivery (never retried)
         let base = serve_once(
             "404 Not Found",
-            r#"{"delivered":false,"error":{"code":"VRT_CRON_UNKNOWN_WORKER","message":"absent"}}"#,
+            r#"{"delivered":false,"error":{"code":"OF_CRON_UNKNOWN_WORKER","message":"absent"}}"#,
         )
         .await;
         let inv = HttpCronInvoker::new(
@@ -2307,7 +2353,7 @@ content-length: {}
         // 503 with an unrelated code → Delivery
         let base = serve_once(
             "503 Service Unavailable",
-            r#"{"delivered":false,"error":{"code":"VRT_CRON_WHATEVER","message":"x"}}"#,
+            r#"{"delivered":false,"error":{"code":"OF_CRON_WHATEVER","message":"x"}}"#,
         )
         .await;
         let inv = HttpCronInvoker::new(

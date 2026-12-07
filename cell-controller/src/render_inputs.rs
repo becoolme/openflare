@@ -1,6 +1,6 @@
 //! B7 — platform render-inputs pull (vars + secrets) for the cell.
 //!
-//! Contract with `vrt-host`'s `FileRenderInputs` (combined mode): ONE
+//! Contract with `of-host`'s `FileRenderInputs` (combined mode): ONE
 //! file `render-inputs.json` under a private dir —
 //! `{ "vars": {tenantId: {varRef: value}}, "secrets": {tenantId:
 //! {secretRef: value}} }`, 0600, atomically replaced. A single file is the only
@@ -103,7 +103,7 @@ pub struct PgCredential {
 }
 
 /// Upstream pg-wire target + real login — trusted-side only; mirrors
-/// `vrt_provider::pg::PgTcpCredential` field for field.
+/// `of_provider::pg::PgTcpCredential` field for field.
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PgTcpCredential {
@@ -193,7 +193,7 @@ impl RenderInputsPayload {
             {
                 return Err("container registry credential ref invalid".into());
             }
-            if credential.schema != "vrt-container-registry-credential/v1" {
+            if credential.schema != "of-container-registry-credential/v1" {
                 return Err("container registry credential schema mismatch".into());
             }
             for (value, max) in [
@@ -263,7 +263,7 @@ impl HttpRenderInputsSource {
         max_body_bytes: usize,
     ) -> Result<Self, String> {
         let url = reqwest::Url::parse(&format!(
-            "{}/api/internal/clusters/{}/vrt/render-inputs",
+            "{}/api/internal/clusters/{}/of/render-inputs",
             base.trim_end_matches('/'),
             cell_id
         ))
@@ -370,7 +370,7 @@ impl HttpRenderInputsSource {
 /// The single combined file the host reads (B4).
 pub const RENDER_INPUTS_FILE: &str = "render-inputs.json";
 /// Host-only worker-container registry credential artifact. This file is
-/// consumed by vrt-host/descriptor provisioning only; it is never part of
+/// consumed by of-host/descriptor provisioning only; it is never part of
 /// the isolate-facing render-inputs document.
 pub const CONTAINER_REGISTRY_CREDENTIALS_FILE: &str = "container-registry-credentials.json";
 
@@ -416,7 +416,7 @@ pub fn write_render_inputs(dir: &Path, payload: &RenderInputsPayload) -> Result<
         }
     }
     let doc = serde_json::json!({ "vars": vars, "secrets": secrets });
-    vrt_securefs::atomic_write(
+    of_securefs::atomic_write(
         &dir.join(RENDER_INPUTS_FILE),
         serde_json::to_string(&doc).unwrap_or_default().as_bytes(),
         0o600,
@@ -468,7 +468,7 @@ pub fn write_render_inputs(dir: &Path, payload: &RenderInputsPayload) -> Result<
         }
     }
     let pg_doc = serde_json::json!({ "tenants": pg });
-    vrt_securefs::atomic_write(
+    of_securefs::atomic_write(
         &dir.join(PG_CREDENTIALS_FILE),
         serde_json::to_string(&pg_doc)
             .unwrap_or_default()
@@ -493,7 +493,7 @@ pub fn write_render_inputs(dir: &Path, payload: &RenderInputsPayload) -> Result<
         },
     ));
     let registry_doc = serde_json::json!({ "credentials": registry_credentials });
-    vrt_securefs::atomic_write(
+    of_securefs::atomic_write(
         &dir.join(CONTAINER_REGISTRY_CREDENTIALS_FILE),
         serde_json::to_string(&registry_doc)
             .unwrap_or_default()
@@ -518,7 +518,7 @@ mod tests {
         // output let t2's value overwrite t1's (cross-tenant leak);
         // the scoped shape must keep both.
         serde_json::from_str(
-            r#"{"fingerprint":"abc","tenants":{"t1":{"vars":{"vrtvar:w:k":"val"},"secrets":{"vrtsec:w:s":"pw"}},"t2":{"vars":{"vrtvar:w:k":"val-t2"},"secrets":{"vrtsec:w2:s2":"x"}}}}"#,
+            r#"{"fingerprint":"abc","tenants":{"t1":{"vars":{"ofvar:w:k":"val"},"secrets":{"ofsec:w:s":"pw"}},"t2":{"vars":{"ofvar:w:k":"val-t2"},"secrets":{"ofsec:w2:s2":"x"}}}}"#,
         )
         .unwrap()
     }
@@ -536,10 +536,10 @@ mod tests {
         let doc: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(dir.join(RENDER_INPUTS_FILE)).unwrap())
                 .unwrap();
-        assert_eq!(doc["vars"]["t1"]["vrtvar:w:k"], "val");
-        assert_eq!(doc["vars"]["t2"]["vrtvar:w:k"], "val-t2");
-        assert_eq!(doc["secrets"]["t1"]["vrtsec:w:s"], "pw");
-        assert_eq!(doc["secrets"]["t2"]["vrtsec:w2:s2"], "x");
+        assert_eq!(doc["vars"]["t1"]["ofvar:w:k"], "val");
+        assert_eq!(doc["vars"]["t2"]["ofvar:w:k"], "val-t2");
+        assert_eq!(doc["secrets"]["t1"]["ofsec:w:s"], "pw");
+        assert_eq!(doc["secrets"]["t2"]["ofsec:w2:s2"], "x");
         // exactly ONE file — no vars.json/secrets.json split (B4)
         assert!(!dir.join("vars.json").exists());
         assert!(!dir.join("secrets.json").exists());
@@ -562,7 +562,7 @@ mod tests {
     fn unavailable_tenant_secrets_are_omitted() {
         let dir = tmp("unavail");
         let p: RenderInputsPayload = serde_json::from_str(
-            r#"{"fingerprint":"fp","tenants":{"bad":{"vars":{"vrtvar:w:k":"v"},"secrets":{"vrtsec:w:s":"pw"},"unavailable":["secret-decrypt-failed"]},"good":{"vars":{},"secrets":{"vrtsec:g:s":"ok"}}}}"#,
+            r#"{"fingerprint":"fp","tenants":{"bad":{"vars":{"ofvar:w:k":"v"},"secrets":{"ofsec:w:s":"pw"},"unavailable":["secret-decrypt-failed"]},"good":{"vars":{},"secrets":{"ofsec:g:s":"ok"}}}}"#,
         )
         .unwrap();
         write_render_inputs(&dir, &p).unwrap();
@@ -570,8 +570,8 @@ mod tests {
             serde_json::from_str(&std::fs::read_to_string(dir.join(RENDER_INPUTS_FILE)).unwrap())
                 .unwrap();
         assert!(doc["secrets"].get("bad").is_none());
-        assert_eq!(doc["secrets"]["good"]["vrtsec:g:s"], "ok");
-        assert_eq!(doc["vars"]["bad"]["vrtvar:w:k"], "v");
+        assert_eq!(doc["secrets"]["good"]["ofsec:g:s"], "ok");
+        assert_eq!(doc["vars"]["bad"]["ofvar:w:k"], "v");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -588,7 +588,7 @@ mod tests {
             use std::os::unix::fs::PermissionsExt;
             std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o500)).unwrap();
             let changed: RenderInputsPayload = serde_json::from_str(
-                r#"{"fingerprint":"new","tenants":{"t1":{"vars":{"vrtvar:w:k":"v2"},"secrets":{}}}}"#,
+                r#"{"fingerprint":"new","tenants":{"t1":{"vars":{"ofvar:w:k":"v2"},"secrets":{}}}}"#,
             )
             .unwrap();
             let res = write_render_inputs(&dir, &changed);
@@ -659,10 +659,10 @@ mod tests {
         let dir = tmp("pgcred");
         let p: RenderInputsPayload = serde_json::from_str(
             r#"{"fingerprint":"fp","tenants":{"good":{"vars":{},"secrets":{},
-               "pg":{"vrtpgcred:t-1":{"token":"jwt","endpoint":"http://gw",
+               "pg":{"ofpgcred:t-1":{"token":"jwt","endpoint":"http://gw",
                  "tenantSlug":"good-x","credentialVersion":3,"readOnly":false}}},
                "bad":{"vars":{},"secrets":{},"unavailable":["decrypt-failed"],
-               "pg":{"vrtpgcred:t-2":{"token":"jwt2","endpoint":"http://gw2",
+               "pg":{"ofpgcred:t-2":{"token":"jwt2","endpoint":"http://gw2",
                  "tenantSlug":"bad-x","credentialVersion":1,"readOnly":false}}}}}"#,
         )
         .unwrap();
@@ -671,7 +671,7 @@ mod tests {
             serde_json::from_str(&std::fs::read_to_string(dir.join(PG_CREDENTIALS_FILE)).unwrap())
                 .unwrap();
         // available tenant lands with full payload
-        let cred = &doc["tenants"]["good"]["vrtpgcred:t-1"];
+        let cred = &doc["tenants"]["good"]["ofpgcred:t-1"];
         assert_eq!(cred["token"], "jwt");
         assert_eq!(cred["endpoint"], "http://gw");
         assert_eq!(cred["tenantSlug"], "good-x");
@@ -704,11 +704,11 @@ mod tests {
         let dir = tmp("pgtcp");
         let p: RenderInputsPayload = serde_json::from_str(
             r#"{"fingerprint":"fp","tenants":{"t":{"vars":{},"secrets":{},
-               "pg":{"vrtdbcred:db-1":{"token":"","endpoint":"",
+               "pg":{"ofdbcred:db-1":{"token":"","endpoint":"",
                  "credentialVersion":7,"readOnly":false,
                  "tcp":{"host":"c-rw.ns.svc.cluster.local","port":5432,
                         "user":"app","password":"pw-xyz","database":"app"}},
-                     "vrtpgcred:t-1":{"token":"jwt","endpoint":"http://gw",
+                     "ofpgcred:t-1":{"token":"jwt","endpoint":"http://gw",
                  "tcpBlocked":"migration_read_only"}}}}}"#,
         )
         .unwrap();
@@ -716,20 +716,17 @@ mod tests {
         let doc: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(dir.join(PG_CREDENTIALS_FILE)).unwrap())
                 .unwrap();
-        let tcp = &doc["tenants"]["t"]["vrtdbcred:db-1"]["tcp"];
+        let tcp = &doc["tenants"]["t"]["ofdbcred:db-1"]["tcp"];
         assert_eq!(tcp["host"], "c-rw.ns.svc.cluster.local");
         assert_eq!(tcp["port"], 5432);
         assert_eq!(tcp["user"], "app");
         assert_eq!(tcp["password"], "pw-xyz");
         assert_eq!(tcp["database"], "app");
-        assert_eq!(
-            doc["tenants"]["t"]["vrtdbcred:db-1"]["credentialVersion"],
-            7
-        );
+        assert_eq!(doc["tenants"]["t"]["ofdbcred:db-1"]["credentialVersion"], 7);
         // a ref without tcp carries no tcp key; the block marker survives
-        assert!(doc["tenants"]["t"]["vrtpgcred:t-1"].get("tcp").is_none());
+        assert!(doc["tenants"]["t"]["ofpgcred:t-1"].get("tcp").is_none());
         assert_eq!(
-            doc["tenants"]["t"]["vrtpgcred:t-1"]["tcpBlocked"],
+            doc["tenants"]["t"]["ofpgcred:t-1"]["tcpBlocked"],
             "migration_read_only"
         );
         // the password never enters the isolate-facing render file
@@ -753,13 +750,13 @@ mod tests {
         let dir = tmp("pgsslmode");
         let p: RenderInputsPayload = serde_json::from_str(
             r#"{"fingerprint":"fp","tenants":{"t":{"vars":{},"secrets":{},
-               "pg":{"vrtdbcred:db-1":{"token":"","endpoint":"",
+               "pg":{"ofdbcred:db-1":{"token":"","endpoint":"",
                  "credentialVersion":7,"readOnly":false,
                  "tcp":{"host":"db.example.com","port":5432,
                         "user":"app","password":"pw-xyz","database":"app",
                         "sslmode":"verify-full",
                         "sslrootcert":"-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----\n"}},
-                     "vrtdbcred:db-2":{"token":"","endpoint":"",
+                     "ofdbcred:db-2":{"token":"","endpoint":"",
                  "tcp":{"host":"c-rw.ns.svc.cluster.local","port":5432,
                         "user":"app","password":"pw-xyz","database":"app"}}}}}}"#,
         )
@@ -770,14 +767,14 @@ mod tests {
             serde_json::from_str(&std::fs::read_to_string(dir.join(PG_CREDENTIALS_FILE)).unwrap())
                 .unwrap();
         // sslmode + the CA pin ride the tcp payload verbatim…
-        let tcp = &doc["tenants"]["t"]["vrtdbcred:db-1"]["tcp"];
+        let tcp = &doc["tenants"]["t"]["ofdbcred:db-1"]["tcp"];
         assert_eq!(tcp["sslmode"], "verify-full");
         assert!(tcp["sslrootcert"]
             .as_str()
             .unwrap()
             .contains("BEGIN CERTIFICATE"));
         // …and are absent entirely when not rendered.
-        let plain = &doc["tenants"]["t"]["vrtdbcred:db-2"]["tcp"];
+        let plain = &doc["tenants"]["t"]["ofdbcred:db-2"]["tcp"];
         assert!(plain.get("sslmode").is_none());
         assert!(plain.get("sslrootcert").is_none());
         let _ = std::fs::remove_dir_all(&dir);
@@ -836,9 +833,9 @@ mod tests {
         let dir = tmp("registrycred");
         let p: RenderInputsPayload = serde_json::from_str(
             r#"{"fingerprint":"fp","containerRegistry":{"platform-registry-credential":{
-               "schema":"vrt-container-registry-credential/v1","registry":"ghcr.io",
+               "schema":"of-container-registry-credential/v1","registry":"ghcr.io",
                "username":"builder","password":"registry-secret",
-               "repositoryPrefix":"vibeploy/vrt-containers/","credentialRevision":7}},
+               "repositoryPrefix":"vibeploy/of-containers/","credentialRevision":7}},
                "tenants":{"t":{"vars":{},"secrets":{}}}}"#,
         )
         .unwrap();
@@ -851,7 +848,7 @@ mod tests {
         let credential = &doc["credentials"]["platform-registry-credential"];
         assert_eq!(credential["registry"], "ghcr.io");
         assert_eq!(credential["password"], "registry-secret");
-        assert_eq!(credential["repositoryPrefix"], "vibeploy/vrt-containers/");
+        assert_eq!(credential["repositoryPrefix"], "vibeploy/of-containers/");
         assert_eq!(credential["credentialRevision"], 7);
         let ri = std::fs::read_to_string(dir.join(RENDER_INPUTS_FILE)).unwrap();
         assert!(!ri.contains("registry-secret"));
@@ -884,20 +881,20 @@ mod tests {
         let bad_schema: RenderInputsPayload = serde_json::from_str(
             r#"{"fingerprint":"fp","containerRegistry":{"platform-registry-credential":{
                "schema":"wrong","registry":"ghcr.io","username":"u","password":"p",
-               "repositoryPrefix":"vibeploy/vrt-containers/","credentialRevision":1}},"tenants":{}}"#,
+               "repositoryPrefix":"vibeploy/of-containers/","credentialRevision":1}},"tenants":{}}"#,
         )
         .unwrap();
         assert!(bad_schema.validate().is_err());
         let bad_ref: RenderInputsPayload = serde_json::from_str(
             r#"{"fingerprint":"fp","containerRegistry":{"bad/ref":{
-               "schema":"vrt-container-registry-credential/v1","registry":"ghcr.io",
+               "schema":"of-container-registry-credential/v1","registry":"ghcr.io",
                "username":"u","password":"p","repositoryPrefix":"x/","credentialRevision":1}},"tenants":{}}"#,
         )
         .unwrap();
         assert!(bad_ref.validate().is_err());
         let unknown: Result<RenderInputsPayload, _> = serde_json::from_str(
             r#"{"fingerprint":"fp","containerRegistry":{"platform-registry-credential":{
-               "schema":"vrt-container-registry-credential/v1","registry":"ghcr.io",
+               "schema":"of-container-registry-credential/v1","registry":"ghcr.io",
                "username":"u","password":"p","repositoryPrefix":"x/","credentialRevision":1,
                "extra":true}},"tenants":{}}"#,
         );

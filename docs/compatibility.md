@@ -47,7 +47,7 @@ in [`docs/wrangler-config.md`](wrangler-config.md).
 | Images | Partial | [bindings/images.md](bindings/images.md) |
 | Browser Rendering | Partial | [bindings/browser.md](bindings/browser.md) |
 | Version metadata | Drop-in | [bindings/version-metadata.md](bindings/version-metadata.md) |
-| PG (vrt-native typed SQL) | vrt-native | [bindings/pg.md](bindings/pg.md) |
+| PG (of-native typed SQL) | of-native | [bindings/pg.md](bindings/pg.md) |
 | Workers AI, AI Search, Pipelines, mTLS, Workers for Platforms/dispatch, Containers | Unsupported | [wrangler-config.md](wrangler-config.md) |
 
 ## Known platform differences
@@ -60,16 +60,16 @@ These are not tied to one binding.
   `compute.desired` snapshot covers the derived values — a worker bundle
   can never name an arbitrary resource id. Cloudflare ids supplied in
   wrangler (`id`, `database_id`, `bucket_name`) are treated as
-  user-side display names. (`vrt-local/src/worker_pkg.rs`)
+  user-side display names. (`of-local/src/worker_pkg.rs`)
 - **Scale-to-zero is structural, not behavioral.** Idle tenants are
   frozen (workerd process kept, suspended) rather than Cloudflare's
   "always warm" model — first request after an idle period pays a wake
-  (`vrt-host/src/hibernate.rs`). Cron triggers and ingress wake a frozen
+  (`of-host/src/hibernate.rs`). Cron triggers and ingress wake a frozen
   tenant; DO alarms cannot, so DO/workflow tenants never freeze.
 - **Tenancy.** Deployments, bindings and service targets are scoped to
   one tenant. There is no cross-account registry; `script_name` and
   `service` targets resolve inside the same tenant only.
-- **No edge network.** One `vrt-host` is one ingress — no Cloudflare
+- **No edge network.** One `of-host` is one ingress — no Cloudflare
   global anycast, no edge cache tier for `cacheTtl`, no Smart Placement
   (`placement` is ignored).
 - **`request.cf` is a whitelist, synthesized from two sources.**
@@ -87,7 +87,7 @@ These are not tied to one binding.
   client) and stays upstream-only; `botManagement` and the `tls*`
   fields stay absent rather than being guessed. The MMDB is the
   merged `NetworkCats/Merged-IP-Data` release — see `[geoip]` in
-  `examples/*-vrt-host.toml` for mirror/disable options and the
+  `examples/*-of-host.toml` for mirror/disable options and the
   attribution note.
 
 ## Known limitations
@@ -98,7 +98,7 @@ These are not tied to one binding.
   exhaustion. WebSocket hibernation is not emulated — an open socket
   keeps the tenant awake. [`docs/ingress-websocket.md`](ingress-websocket.md)
 - **Durable Object `transferred_classes` rejected** at deploy
-  (`VRT_CONFIG_UNSUPPORTED_FIELD`) — deploy cannot infer safe lifecycle
+  (`OF_CONFIG_UNSUPPORTED_FIELD`) — deploy cannot infer safe lifecycle
   ordering. Standalone has no control-plane lineage and keeps storage pinned
   to `(tenant, worker, class)`. Control-plane deployments use the explicit
   `of durable-objects transfer` lifecycle command instead. Control-plane
@@ -121,7 +121,7 @@ These are not tied to one binding.
 - **R2 `onlyIf`** depends on the backend (`s3.conditionalWrites`);
   `jurisdiction`/`storage_class` rejected. SSE-C works on the S3 backend
   only; the fs/memory backends fail closed with `R2_SSEC_INVALID`.
-- **Static assets** caps: 20,000 files and 25 MiB per file (Cloudflare's free-plan limits; overridable with `VRT_ASSET_MAX_FILES` / `VRT_ASSET_MAX_FILE_BYTES`), plus a 512 MiB total guard by default (Cloudflare documents no total; override with `VRT_ASSET_MAX_TOTAL_BYTES`).
+- **Static assets** caps: 20,000 files and 25 MiB per file (Cloudflare's free-plan limits; overridable with `OF_ASSET_MAX_FILES` / `OF_ASSET_MAX_FILE_BYTES`), plus a 512 MiB total guard by default (Cloudflare documents no total; override with `OF_ASSET_MAX_TOTAL_BYTES`).
   all four `html_handling` modes, with Cloudflare's per-request-form
   candidate order and 307 canonical redirects.
 - **Standalone `vars` non-string values arrive as JSON-encoded strings**,
@@ -182,7 +182,7 @@ These are not tied to one binding.
 ## Unsupported bindings
 
 Any unrecognized wrangler key fails the deploy with
-`VRT_CONFIG_UNSUPPORTED_FIELD` — see
+`OF_CONFIG_UNSUPPORTED_FIELD` — see
 [`docs/wrangler-config.md`](wrangler-config.md) for the full table.
 Notable Cloudflare features with no OpenFlare counterpart: Workers AI
 (`ai`), AI Search (`ai_search`,
@@ -198,20 +198,20 @@ replacement — `rules` module typing with `Text`/`Data`/`CompiledWasm`
 
 ## Error taxonomy
 
-All deploy-time rejections are typed (`vrt-local/src/project_cfg.rs`):
+All deploy-time rejections are typed (`of-local/src/project_cfg.rs`):
 
-- `VRT_CONFIG_INVALID` — a supported key with a malformed value.
-- `VRT_CONFIG_UNSUPPORTED_FIELD` — a key OpenFlare does not implement.
-- `VRT_CONFIG_LOADER_FAILED` — the helper for `cloudflare.config.*`
+- `OF_CONFIG_INVALID` — a supported key with a malformed value.
+- `OF_CONFIG_UNSUPPORTED_FIELD` — a key OpenFlare does not implement.
+- `OF_CONFIG_LOADER_FAILED` — the helper for `cloudflare.config.*`
   could not run, exited non-zero for a reason other than a config-parse
   rejection, or printed an unusable document. In worker-sandbox mode this
   also covers bundling, workerd startup, evaluation and payload-size
   failures.
-- `VRT_CONFIG_LOADER_TIMEOUT` — evaluating a `cloudflare.config.*`
-  exceeded the child-process deadline (`VRT_CF_CONFIG_LOADER_TIMEOUT_MS`,
+- `OF_CONFIG_LOADER_TIMEOUT` — evaluating a `cloudflare.config.*`
+  exceeded the child-process deadline (`OF_CF_CONFIG_LOADER_TIMEOUT_MS`,
   default 60 s) or the sandbox's wall-clock deadline
-  (`VRT_CF_CONFIG_SANDBOX_TIMEOUT_MS`, default 5 s).
-- `VRT_CONFIG_IO`, `VRT_CONFIG_PARSE`, `VRT_CONFIG_ENV` — file and
+  (`OF_CF_CONFIG_SANDBOX_TIMEOUT_MS`, default 5 s).
+- `OF_CONFIG_IO`, `OF_CONFIG_PARSE`, `OF_CONFIG_ENV` — file and
   environment resolution failures.
 
 Runtime failures visible at ingress carry platform codes documented in
@@ -229,7 +229,7 @@ Runtime failures visible at ingress carry platform codes documented in
   — `/bundle` read-only, `/tmp` scoped to the
   requesting IoContext (invisible across requests AND across the
   module-top-level/request boundary, silently), `/dev` devices —
-  and `vrt-host/tests/workerd_entry_smoke.rs::real_workerd_node_fs`
+  and `of-host/tests/workerd_entry_smoke.rs::real_workerd_node_fs`
   joins the external real-workerd e2e suite. Same pass re-verified
   `unsafe_eval` and `workerLoader` against the pinned fork
   vrt-20261125-31ed629 (linux/arm64): all existing smoke assertions
@@ -246,7 +246,7 @@ Runtime failures visible at ingress carry platform codes documented in
   and normalized by the same wrangler path; `--env` maps to the loader
   `mode`, `cf-worker` entrypoints are rebased, and the helper is a
   restricted (not sandboxed) Node child process. Loader failures surface
-  as `VRT_CONFIG_LOADER_FAILED` / `VRT_CONFIG_LOADER_TIMEOUT`.
+  as `OF_CONFIG_LOADER_FAILED` / `OF_CONFIG_LOADER_TIMEOUT`.
 - 2026-11-21: Tail Workers (`tail_consumers`) are supported as native
   workerd `tails` designators; `streaming_tail_consumers` render as
   `streamingTails` designators delivering `tailStream()` events. User
@@ -265,7 +265,7 @@ Runtime failures visible at ingress carry platform codes documented in
   dynamic workers per loader.
 
 - 2026-11-20: Re-vendored the compatibility flag schema
-  (`vrt-config/compat/compatibility-date.capnp`) from the pinned workerd
+  (`of-config/compat/compatibility-date.capnp`) from the pinned workerd
   release in `workerd.lock` and added a CI check that loads every
   generated stable and experimental flag in the checksum-verified pinned
   binary, so a flag the runtime does not know fails the build instead of

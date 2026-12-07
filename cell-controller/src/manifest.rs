@@ -1,4 +1,4 @@
-//! `ManifestApplier` — typed sink for `vrt-config` generated
+//! `ManifestApplier` — typed sink for `of-config` generated
 //! NetworkPolicy YAML (T6 output lands here -- "delivered by T8").
 //!
 //! This task ships only the trait + in-memory implementation; the

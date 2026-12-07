@@ -3,7 +3,7 @@
 //! semantics without a copy-pasted journal.
 //!
 //! Components:
-//!  - [`CellOp`] / [`CellOpAck`]: the generic `vrt_cell_ops` wire types.
+//!  - [`CellOp`] / [`CellOpAck`]: the generic `of_cell_ops` wire types.
 //!    `resourceKey` scopes resource-bound kinds (D1 carries the
 //!    databaseId); it is absent/'' for worker-scoped kinds (WF_*).
 //!  - [`SeenSet`]: in-memory pull dedup — ids are marked only after
@@ -67,7 +67,7 @@ pub fn decode_ops_page(rows: Vec<serde_json::Value>) -> DecodedOps {
     out
 }
 
-/// One op row from `GET /vrt/cell-ops`. RV-R58: unknown fields are
+/// One op row from `GET /of/cell-ops`. RV-R58: unknown fields are
 /// ACCEPTED (counted by [`decode_ops_page`]) so a newer control plane
 /// cannot stall an older cell; forward-compat kinds arrive as strings.
 #[derive(Debug, Clone, Deserialize)]

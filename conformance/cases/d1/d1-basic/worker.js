@@ -1,6 +1,6 @@
 // D1 conformance probe — env.DB is the real workerd D1Database
 // (wrapped binding cloudflare-internal:d1-api → facade-d1 → provider
-// → vrt-sql), so every documented method is exercised verbatim.
+// → of-sql), so every documented method is exercised verbatim.
 export default {
   async fetch(request, env) {
     const url = new URL(request.url);

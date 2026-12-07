@@ -2,7 +2,7 @@
 // binding's inner `fetcher` service) and the provider's email route —
 // BOTH sides import these constants so the contract cannot silently
 // fork (same discipline as k2-wire.ts / queue-wire.ts).
-// Provider mirror: vrt-provider::server::parse_email_path.
+// Provider mirror: of-provider::server::parse_email_path.
 
 /// Provider route prefix: `/internal/bindings/v1/email/{bindingId}/{op}`.
 export const EMAIL_PROVIDER_PREFIX = "/internal/bindings/v1/email/";
@@ -14,7 +14,7 @@ export type EmailOp = (typeof EMAIL_OPS)[number];
 
 /// Host-controlled trusted context prefixes — a tenant must never
 /// inject them; facade-email strips ALL of them inbound (S4 + T34d).
-export const EMAIL_STRIP_HEADER_PREFIX = "x-vrt-";
+export const EMAIL_STRIP_HEADER_PREFIX = "x-of-";
 export const OPEN_COMPUTE_PREFIX = "x-open-compute-";
 
 /// Inbound body cap. CF: total message ≤25MiB; base64 attachments

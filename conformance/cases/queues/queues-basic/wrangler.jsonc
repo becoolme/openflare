@@ -6,7 +6,7 @@
   "name": "conf-queues-basic",
   "main": "worker.js",
   "compatibility_date": "2024-09-25",
-  "routes": ["conf-queues-basic.vrt.local/*"],
+  "routes": ["conf-queues-basic.of.local/*"],
   "queues": {
     "producers": [{ "binding": "Q", "queue": "conf-q" }],
     "consumers": [

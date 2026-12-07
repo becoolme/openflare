@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // Generate contract/facade-requests.json — the cross-component protocol
-// fixture replayed by vrt-provider/tests/contract_replay.rs.
+// fixture replayed by of-provider/tests/contract_replay.rs.
 //
 // What it captures: the REAL requests the published facade bytes send to
 // binding-backend for KV put/get/list/delete and R2 put/head/get/list/
@@ -32,7 +32,7 @@ import {
 const HERE = dirname(fileURLToPath(import.meta.url));
 const OUT_FILE = resolve(HERE, "facade-requests.json");
 
-// Props mirror what vrt-config renders into capnp service props
+// Props mirror what of-config renders into capnp service props
 // (`<workerId>~<bindingName>`, permissions from compute.desired).
 const KV_PROPS = {
   bindingId: "w-contract-1~KV",

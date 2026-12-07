@@ -13,7 +13,7 @@
 //!   report are capped; bad input never panics.
 //!
 //! The wire shape is mirrored by `plane/src/routes.ts` and
-//! `apps/console/app/pages/kit/api.vue`; see `fixtures/vrt-wire/cell-report.json`.
+//! `apps/console/app/pages/kit/api.vue`; see `fixtures/of-wire/cell-report.json`.
 
 use crate::alarm_index::{AlarmClass, AlarmIndex, AlarmObservation, AlarmSnapshot};
 use crate::assign::PodAssignment;
@@ -63,7 +63,7 @@ pub struct Sample {
     pub value: f64,
 }
 
-/// Parse the Prometheus text exposition used by `vrt-host` `/metrics`.
+/// Parse the Prometheus text exposition used by `of-host` `/metrics`.
 /// Comments/blank lines are skipped; malformed lines are ignored (one bad
 /// line must never drop the whole scrape).
 pub fn parse_exposition(text: &str) -> Vec<Sample> {
@@ -199,12 +199,12 @@ fn sample_key(s: &Sample) -> String {
 fn is_gauge(name: &str) -> bool {
     matches!(
         name,
-        "vrt_worker_inflight_requests"
-            | "vrt_tenant_memory_rss_bytes"
-            | "vrt_host_tenant_hibernated_seconds"
-            | "vrt_host_do_objects"
-            | "vrt_host_do_storage_bytes"
-            | "vrt_metrics_unsupported"
+        "of_worker_inflight_requests"
+            | "of_tenant_memory_rss_bytes"
+            | "of_host_tenant_hibernated_seconds"
+            | "of_host_do_objects"
+            | "of_host_do_storage_bytes"
+            | "of_metrics_unsupported"
             | "process_start_time_seconds"
     )
 }
@@ -236,7 +236,7 @@ pub struct WorkerReport {
     pub error_requests: u64,
     /// 5xx responses only.
     pub server_errors: u64,
-    /// `vrt_worker_exceptions_total` (proxy/upstream failures).
+    /// `of_worker_exceptions_total` (proxy/upstream failures).
     pub exceptions: u64,
     pub request_bytes: u64,
     pub response_bytes: u64,
@@ -258,7 +258,7 @@ pub struct TenantReport {
     pub tenant_id: String,
     pub cpu_seconds: f64,
     pub memory_rss_bytes: u64,
-    /// Point-in-time gauge from `vrt_host_tenant_hibernated_seconds`:
+    /// Point-in-time gauge from `of_host_tenant_hibernated_seconds`:
     /// `> 0` means the tenant is asleep (scale-to-zero). Emitted for
     /// every registered tenant at scrape time, so `0` is a real
     /// "awake" answer — not "not reported". Older planes tolerate the
@@ -315,6 +315,52 @@ pub struct D1Stats {
     pub tables: Vec<String>,
     pub index_count: i64,
     pub user_version: i64,
+    /// Per-window query counters, absent when the data plane is too old to
+    /// count queries (vs. present-and-zero, which means observed-but-idle).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub queries: Option<D1QueryReport>,
+    /// Explicit opt-in per-minute shape buckets passed through verbatim from
+    /// the data plane. Only databases present in signed `queryInsights`
+    /// desired state ever have this field populated.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub query_shapes: Option<serde_json::Value>,
+}
+
+/// Query errors by primary SQLite result-code class. Transaction-control and
+/// VACUUM rejections (which never execute) land in `other`.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct D1QueryErrors {
+    pub constraint: u64,
+    pub syntax: u64,
+    pub timeout: u64,
+    pub busy: u64,
+    pub other: u64,
+}
+
+/// One window's query counters for a database: deltas since the previous
+/// report, never process-lifetime values. The cell differences the data
+/// plane's cumulative counters so the control plane never has to guess a
+/// reset; a re-baseline (first sighting, vrt-sql restart, backwards counter)
+/// contributes the current value once, never a negative.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct D1QueryReport {
+    /// Statements SQLite's own `sqlite3_stmt_readonly` verdict classed as
+    /// read-only. Everything else (writes, DDL, write pragmas) is a write.
+    pub reads: u64,
+    pub writes: u64,
+    /// Rows materialized into result sets — not rows examined; SQLite does
+    /// not expose an examined count per statement.
+    pub rows_read: u64,
+    /// `total_changes` delta across the statement.
+    pub rows_written: u64,
+    /// Failed statements by class. Errors contribute no latency sample: the
+    /// statement did not complete, so a duration would be fabricated.
+    pub errors: D1QueryErrors,
+    /// Execution latency of completed statements, cumulative `le` buckets in
+    /// seconds — the same shape worker `requestDuration` consumers read.
+    pub latency: Histogram,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
@@ -346,6 +392,11 @@ pub struct InstanceSet {
     pub storage_bytes: u64,
     pub truncated: bool,
     pub sampled_at_ms: i64,
+    /// DO classes only: owning tenant's takeover status after a pod
+    /// failover (`waiting-for-lease` | `restoring` | `serving` |
+    /// `failed`). Absent while unknown (and for non-DO sets).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub takeover: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
@@ -377,6 +428,12 @@ pub struct CellReport {
     pub pods: Vec<PodReport>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub resources: Option<ResourcesReport>,
+    /// Whole-host sample; omitted when sampling is off or unsupported.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host: Option<crate::host_metrics::HostReport>,
+    /// Standalone container usage (cpu/net/blk window deltas, memory gauges).
+    #[serde(skip_serializing_if = "Vec::is_empty", default)]
+    pub containers: Vec<crate::container_usage::ContainerUsageReport>,
 }
 
 // ======================= desired → plan =======================
@@ -393,6 +450,7 @@ pub struct InstanceTarget {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct ReportPlan {
     pub d1: Vec<String>,
+    pub d1_shapes: Vec<String>,
     pub queues: Vec<String>,
     pub workflows: Vec<InstanceTarget>,
     pub do_classes: Vec<InstanceTarget>,
@@ -404,6 +462,7 @@ impl ReportPlan {
     /// resource the control plane did not deploy here.
     pub fn from_desired(desired: &ComputeDesired) -> Self {
         let mut d1 = BTreeSet::new();
+        let mut d1_shapes = BTreeSet::new();
         let mut queues = BTreeSet::new();
         let mut workflows = Vec::new();
         let mut do_classes = Vec::new();
@@ -413,6 +472,9 @@ impl ReportPlan {
                     match binding {
                         BindingDesired::D1(b) => {
                             d1.insert(b.database_id.clone());
+                            if b.query_insights {
+                                d1_shapes.insert(b.database_id.clone());
+                            }
                         }
                         BindingDesired::Queue(b) => {
                             queues.insert(b.queue_id.clone());
@@ -453,6 +515,7 @@ impl ReportPlan {
         do_classes.dedup();
         Self {
             d1: d1.into_iter().collect(),
+            d1_shapes: d1_shapes.into_iter().collect(),
             queues: queues.into_iter().collect(),
             workflows,
             do_classes,
@@ -532,7 +595,7 @@ pub fn build_pod_report(
 
     for (s, delta) in values {
         match s.name.as_str() {
-            "vrt_worker_requests_total" => {
+            "of_worker_requests_total" => {
                 let Some(w) = s.labels.get("worker_id") else {
                     continue;
                 };
@@ -547,27 +610,27 @@ pub fn build_pod_report(
                     _ => {}
                 }
             }
-            "vrt_worker_exceptions_total" => {
+            "of_worker_exceptions_total" => {
                 if let Some(w) = s.labels.get("worker_id") {
                     workers.entry(w.clone()).or_default().exceptions += delta;
                 }
             }
-            "vrt_worker_request_bytes_total" => {
+            "of_worker_request_bytes_total" => {
                 if let Some(w) = s.labels.get("worker_id") {
                     workers.entry(w.clone()).or_default().request_bytes += delta;
                 }
             }
-            "vrt_worker_response_bytes_total" => {
+            "of_worker_response_bytes_total" => {
                 if let Some(w) = s.labels.get("worker_id") {
                     workers.entry(w.clone()).or_default().response_bytes += delta;
                 }
             }
-            "vrt_worker_inflight_requests" => {
+            "of_worker_inflight_requests" => {
                 if let Some(w) = s.labels.get("worker_id") {
                     workers.entry(w.clone()).or_default().inflight += delta;
                 }
             }
-            "vrt_worker_request_duration_seconds_bucket" => {
+            "of_worker_request_duration_seconds_bucket" => {
                 if let (Some(w), Some(le)) = (s.labels.get("worker_id"), s.labels.get("le")) {
                     if let Ok(le) = le.parse::<f64>() {
                         workers
@@ -578,32 +641,32 @@ pub fn build_pod_report(
                     }
                 }
             }
-            "vrt_worker_request_duration_seconds_sum" => {
+            "of_worker_request_duration_seconds_sum" => {
                 if let Some(w) = s.labels.get("worker_id") {
                     workers.entry(w.clone()).or_default().duration.sum += delta;
                 }
             }
-            "vrt_worker_request_duration_seconds_count" => {
+            "of_worker_request_duration_seconds_count" => {
                 if let Some(w) = s.labels.get("worker_id") {
                     workers.entry(w.clone()).or_default().duration.count += delta;
                 }
             }
-            "vrt_tenant_cpu_seconds_total" => {
+            "of_tenant_cpu_seconds_total" => {
                 if let Some(t) = s.labels.get("tenant_id") {
                     tenants.entry(t.clone()).or_default().cpu_seconds += delta;
                 }
             }
-            "vrt_tenant_memory_rss_bytes" => {
+            "of_tenant_memory_rss_bytes" => {
                 if let Some(t) = s.labels.get("tenant_id") {
                     tenants.entry(t.clone()).or_default().memory_rss_bytes += delta;
                 }
             }
-            "vrt_host_tenant_hibernated_seconds" => {
+            "of_host_tenant_hibernated_seconds" => {
                 if let Some(t) = s.labels.get("tenant_id") {
                     tenants.entry(t.clone()).or_default().hibernated_seconds = delta;
                 }
             }
-            "vrt_host_do_objects" | "vrt_host_do_storage_bytes" => {
+            "of_host_do_objects" | "of_host_do_storage_bytes" => {
                 let (Some(t), Some(w)) = (s.labels.get("tenant"), s.labels.get("worker")) else {
                     continue;
                 };
@@ -615,33 +678,33 @@ pub fn build_pod_report(
                         worker_id: w.clone(),
                         ..Default::default()
                     });
-                if s.name == "vrt_host_do_objects" {
+                if s.name == "of_host_do_objects" {
                     entry.objects = delta.round().max(0.0) as u64;
                 } else {
                     entry.storage_bytes = delta.round().max(0.0) as u64;
                 }
             }
-            "vrt_host_launches_total" => {
+            "of_host_launches_total" => {
                 if s.labels.get("outcome").map(String::as_str) == Some("ready") {
                     launches.ready += delta.round().max(0.0) as u64;
                 } else {
                     launches.failed += delta.round().max(0.0) as u64;
                 }
             }
-            "vrt_host_wake_total" => {
+            "of_host_wake_total" => {
                 if s.labels.get("outcome").map(String::as_str) == Some("ok") {
                     wakes.ok += delta.round().max(0.0) as u64;
                 } else {
                     wakes.failed += delta.round().max(0.0) as u64;
                 }
             }
-            "vrt_host_wake_seconds_bucket" => {
+            "of_host_wake_seconds_bucket" => {
                 if let Some(le) = s.labels.get("le").and_then(|l| l.parse::<f64>().ok()) {
                     wake_seconds.bucket(le, delta);
                 }
             }
-            "vrt_host_wake_seconds_sum" => wake_seconds.sum += delta,
-            "vrt_host_wake_seconds_count" => wake_seconds.count += delta,
+            "of_host_wake_seconds_sum" => wake_seconds.sum += delta,
+            "of_host_wake_seconds_count" => wake_seconds.count += delta,
             _ => {}
         }
     }
@@ -755,6 +818,124 @@ struct TenantAcc {
     do_storage: BTreeMap<String, DoStorage>,
 }
 
+// ======================= d1 query counter deltas =======================
+
+/// Latency bucket entries trusted from one database document. The data plane
+/// emits a fixed 8-bound layout; anything beyond is junk input, dropped
+/// rather than propagated.
+const MAX_LATENCY_BUCKETS: usize = 64;
+
+/// Per-database query counter baselines plus the vrt-sql process identity
+/// they belong to.
+#[derive(Debug, Default)]
+struct D1QueryState {
+    process_started_at_ms: Option<i64>,
+    last: BTreeMap<String, OfDbQueryCounters>,
+}
+
+impl D1QueryState {
+    /// Difference one database's cumulative counters against its baseline and
+    /// commit the new baseline. A change in the vrt-sql process identity
+    /// re-baselines every database: post-restart counters can exceed
+    /// pre-restart ones inside one window, so a plain backwards check is not
+    /// enough.
+    fn diff_and_commit(
+        &mut self,
+        database_id: &str,
+        cur: &OfDbQueryCounters,
+        process_started_at_ms: Option<i64>,
+    ) -> D1QueryReport {
+        let same_process = self.process_started_at_ms == process_started_at_ms;
+        let prev = if same_process {
+            self.last.get(database_id)
+        } else {
+            None
+        };
+        let report = diff_query_counters(cur, prev);
+        self.process_started_at_ms = process_started_at_ms;
+        self.last.insert(database_id.to_string(), cur.clone());
+        report
+    }
+}
+
+/// Window delta between two cumulative snapshots. No usable baseline (first
+/// sighting, process restart) contributes the current value: per-database
+/// accumulators are born at zero with the database's first use in the
+/// process, so the lifetime value is the honest window contribution in every
+/// case but a runtime LRU eviction, which re-counts once and self-corrects.
+/// A backwards counter (manual reset/overflow) contributes the new value,
+/// bounded — the same rule pod counters use.
+fn diff_query_counters(cur: &OfDbQueryCounters, prev: Option<&OfDbQueryCounters>) -> D1QueryReport {
+    let scalar = |pick: fn(&OfDbQueryCounters) -> u64| {
+        let c = pick(cur);
+        match prev {
+            Some(p) if c >= pick(p) => c - pick(p),
+            Some(_) => c,
+            None => c,
+        }
+    };
+    let sum_seconds = {
+        let c = cur.latency_sum_seconds;
+        let d = match prev {
+            Some(p) if c >= p.latency_sum_seconds => c - p.latency_sum_seconds,
+            _ => c,
+        };
+        // A non-finite sum cannot cross the wire (serde_json emits null,
+        // which the control plane's strict schema rejects — poisoning the
+        // whole report). Zero it instead; the data plane never produces one.
+        if d.is_finite() {
+            d
+        } else {
+            0.0
+        }
+    };
+    let mut buckets: Vec<Bucket> = Vec::new();
+    for b in cur.latency_buckets.iter().take(MAX_LATENCY_BUCKETS) {
+        if !b.le.is_finite() {
+            continue;
+        }
+        let prev_count = prev.and_then(|p| {
+            p.latency_buckets
+                .iter()
+                .find(|x| x.le == b.le)
+                .map(|x| x.count)
+        });
+        let count = match prev_count {
+            Some(p) if b.count >= p => b.count - p,
+            Some(_) => b.count,
+            None => b.count,
+        };
+        buckets.push(Bucket { le: b.le, count });
+    }
+    buckets.sort_by(|a, b| a.le.total_cmp(&b.le));
+    // Differencing two ascending cumulative histograms yields an ascending
+    // cumulative histogram; lift regardless so junk input cannot break the
+    // invariant the control plane's common-bounds merge relies on.
+    let mut lifted = 0u64;
+    for b in buckets.iter_mut() {
+        lifted = lifted.max(b.count);
+        b.count = lifted;
+    }
+    D1QueryReport {
+        reads: scalar(|c| c.reads),
+        writes: scalar(|c| c.writes),
+        rows_read: scalar(|c| c.rows_read),
+        rows_written: scalar(|c| c.rows_written),
+        errors: D1QueryErrors {
+            constraint: scalar(|c| c.errors.constraint),
+            syntax: scalar(|c| c.errors.syntax),
+            timeout: scalar(|c| c.errors.timeout),
+            busy: scalar(|c| c.errors.busy),
+            other: scalar(|c| c.errors.other),
+        },
+        latency: Histogram {
+            count: scalar(|c| c.latency_count),
+            sum_seconds,
+            buckets,
+        },
+    }
+}
+
 // ======================= collection IO =======================
 
 #[derive(Debug, Default, Deserialize)]
@@ -764,6 +945,10 @@ pub struct StatsPayload {
     pub databases: Vec<StatsDatabase>,
     #[serde(default)]
     pub queues: Vec<StatsQueue>,
+    /// vrt-sql process identity for counter-reset detection. Absent on data
+    /// planes too old to stamp it — which also never send query counters.
+    #[serde(default)]
+    pub process_started_at_ms: Option<i64>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -771,14 +956,14 @@ pub struct StatsPayload {
 pub struct StatsDatabase {
     pub database_id: String,
     #[serde(default)]
-    pub stats: Option<VrtDbStats>,
+    pub stats: Option<OfDbStats>,
     #[serde(default)]
     pub error: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct VrtDbStats {
+pub struct OfDbStats {
     pub database_bytes: i64,
     pub page_count: i64,
     pub page_size: i64,
@@ -787,6 +972,37 @@ pub struct VrtDbStats {
     pub tables: Vec<String>,
     pub index_count: i64,
     pub user_version: i64,
+    /// Cumulative process-lifetime query counters; absent when the database
+    /// was never observed executing a statement (and on old data planes).
+    #[serde(default)]
+    pub queries: Option<OfDbQueryCounters>,
+    #[serde(default)]
+    pub query_shapes: Option<serde_json::Value>,
+}
+
+/// The data plane's cumulative per-database counters, as served by
+/// `/internal/stats`. Every field defaults so a partial document still
+/// diffs; the latency bucket list is trusted to be ascending cumulative
+/// `le` counts (the differencing lifts each delta to monotonic regardless).
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OfDbQueryCounters {
+    #[serde(default)]
+    pub reads: u64,
+    #[serde(default)]
+    pub writes: u64,
+    #[serde(default)]
+    pub rows_read: u64,
+    #[serde(default)]
+    pub rows_written: u64,
+    #[serde(default)]
+    pub errors: D1QueryErrors,
+    #[serde(default)]
+    pub latency_count: u64,
+    #[serde(default)]
+    pub latency_sum_seconds: f64,
+    #[serde(default)]
+    pub latency_buckets: Vec<Bucket>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -794,14 +1010,14 @@ pub struct VrtDbStats {
 pub struct StatsQueue {
     pub queue_id: String,
     #[serde(default)]
-    pub metrics: Option<VrtQueueMetrics>,
+    pub metrics: Option<OfQueueMetrics>,
     #[serde(default)]
     pub error: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct VrtQueueMetrics {
+pub struct OfQueueMetrics {
     pub backlog_count: i64,
     pub backlog_bytes: i64,
     #[serde(default)]
@@ -878,7 +1094,12 @@ pub trait ReportIo: Send + Sync {
     async fn alarms(&self, _pod_id: &str, _target: &InstanceTarget) -> Result<AlarmsView, String> {
         Err("alarm scan unsupported".into())
     }
-    async fn stats(&self, d1: &[String], queues: &[String]) -> Result<StatsPayload, String>;
+    async fn stats(
+        &self,
+        d1: &[String],
+        shape_d1: &[String],
+        queues: &[String],
+    ) -> Result<StatsPayload, String>;
     async fn push(&self, report: &CellReport) -> Result<(), String>;
     /// Push the tenant's DO alarm-sleep verdict to the pod. Default no-op:
     /// older hosts/tests simply keep DO tenants resident.
@@ -904,6 +1125,7 @@ fn instance_set(mut view: InstancesView, budget: usize) -> InstanceSet {
         storage_bytes: view.storage_bytes,
         truncated: view.truncated,
         sampled_at_ms: view.sampled_at_ms,
+        takeover: None,
     }
 }
 
@@ -915,6 +1137,7 @@ fn bounded_error(value: impl std::fmt::Display) -> String {
 }
 
 fn shrink_report(mut report: CellReport) -> CellReport {
+    report.containers.clear();
     if let Some(resources) = &mut report.resources {
         for classes in resources
             .workflows
@@ -950,9 +1173,16 @@ pub struct Reporter<T: ReportIo> {
     io: T,
     cell_id: String,
     state: BTreeMap<String, PodDelta>,
+    d1_queries: D1QueryState,
     last_tick_ms: Option<i64>,
     /// Optional Durable Object alarm index fed by the same pod scans.
     alarm_index: Option<Arc<AlarmIndex>>,
+    /// Per-tenant DO takeover status fed by the controller probe tick.
+    takeover: Option<Arc<crate::pod_exclusion::TakeoverView>>,
+    /// Optional whole-host sampler (CPU/mem/load/disks).
+    host_sampler: Option<crate::host_metrics::HostSampler<crate::host_metrics::LinuxProc>>,
+    /// Optional standalone container usage reader (`usage.json` deltas).
+    container_usage: Option<crate::container_usage::ContainerUsageReader>,
 }
 
 impl<T: ReportIo> Reporter<T> {
@@ -961,9 +1191,37 @@ impl<T: ReportIo> Reporter<T> {
             io,
             cell_id: cell_id.into(),
             state: BTreeMap::new(),
+            d1_queries: D1QueryState::default(),
             last_tick_ms: None,
             alarm_index: None,
+            takeover: None,
+            host_sampler: None,
+            container_usage: None,
         }
+    }
+
+    /// Attach a whole-host sampler; each tick's report carries its sample.
+    pub fn with_host_sampler(
+        mut self,
+        sampler: crate::host_metrics::HostSampler<crate::host_metrics::LinuxProc>,
+    ) -> Self {
+        self.host_sampler = Some(sampler);
+        self
+    }
+
+    /// Attach the standalone container usage reader.
+    pub fn with_container_usage(
+        mut self,
+        reader: crate::container_usage::ContainerUsageReader,
+    ) -> Self {
+        self.container_usage = Some(reader);
+        self
+    }
+
+    /// Stamp each DO class's report entry with its tenant's takeover status.
+    pub fn with_takeover(mut self, view: Arc<crate::pod_exclusion::TakeoverView>) -> Self {
+        self.takeover = Some(view);
+        self
     }
 
     /// Fold DO alarm scans into the persistent cell index on every tick.
@@ -1107,8 +1365,9 @@ impl<T: ReportIo> Reporter<T> {
         let mut instance_budget = MAX_TOTAL_INSTANCES;
         let mut table_budget = MAX_TOTAL_TABLES;
         if !plan.d1.is_empty() || !plan.queues.is_empty() {
-            match self.io.stats(&plan.d1, &plan.queues).await {
+            match self.io.stats(&plan.d1, &plan.d1_shapes, &plan.queues).await {
                 Ok(stats) => {
+                    let process_started_at_ms = stats.process_started_at_ms;
                     for entry in stats.databases {
                         match entry.stats {
                             Some(s) => {
@@ -1119,6 +1378,13 @@ impl<T: ReportIo> Reporter<T> {
                                     tables.truncate(allowed);
                                 }
                                 table_budget = table_budget.saturating_sub(tables.len());
+                                let queries = s.queries.as_ref().map(|q| {
+                                    self.d1_queries.diff_and_commit(
+                                        &entry.database_id,
+                                        q,
+                                        process_started_at_ms,
+                                    )
+                                });
                                 resources.d1.insert(
                                     entry.database_id,
                                     D1Stats {
@@ -1129,6 +1395,8 @@ impl<T: ReportIo> Reporter<T> {
                                         tables,
                                         index_count: s.index_count,
                                         user_version: s.user_version,
+                                        queries,
+                                        query_shapes: s.query_shapes,
                                     },
                                 );
                             }
@@ -1173,6 +1441,13 @@ impl<T: ReportIo> Reporter<T> {
                 Err(e) => report.errors.push(format!("stats: {e}")),
             }
         }
+        // Baselines track the plan, not the stats response: a database whose
+        // stats errored keeps its baseline (counts accumulate across the gap
+        // and the next good sample diffs correctly), while one dropped from
+        // the desired state re-baselines if it is ever bound again.
+        self.d1_queries
+            .last
+            .retain(|id, _| plan.d1.iter().any(|d| d == id));
 
         let pod_of = |worker_id: &str| -> Option<String> {
             assignments
@@ -1223,7 +1498,12 @@ impl<T: ReportIo> Reporter<T> {
             };
             match self.io.instances(&pod, target).await {
                 Ok(view) => {
-                    let set = instance_set(view, instance_budget);
+                    let mut set = instance_set(view, instance_budget);
+                    set.takeover = self
+                        .takeover
+                        .as_ref()
+                        .and_then(|v| v.get(&target.tenant_id))
+                        .map(|s| s.as_str().to_string());
                     instance_budget = instance_budget.saturating_sub(set.instances.len());
                     report.do_classes += 1;
                     resources
@@ -1259,6 +1539,12 @@ impl<T: ReportIo> Reporter<T> {
             window_ms,
             pods,
             resources: Some(resources),
+            host: self.host_sampler.as_mut().and_then(|s| s.sample(now_ms)),
+            containers: self
+                .container_usage
+                .as_mut()
+                .map(|r| r.read(now_ms))
+                .unwrap_or_default(),
         };
         let mut bytes =
             serde_json::to_vec(&report_body).map_err(|e| format!("encode report: {e}"))?;
@@ -1449,7 +1735,7 @@ impl ReportIo for HttpReportIo {
 
     async fn push_alarms(&self, snapshot: &AlarmSnapshot) -> Result<(), String> {
         let url = format!(
-            "{}/api/internal/clusters/{}/vrt/alarms",
+            "{}/api/internal/clusters/{}/of/alarms",
             self.control_plane_url.trim_end_matches('/'),
             self.cell_id
         );
@@ -1470,17 +1756,22 @@ impl ReportIo for HttpReportIo {
         Ok(())
     }
 
-    async fn stats(&self, d1: &[String], queues: &[String]) -> Result<StatsPayload, String> {
+    async fn stats(
+        &self,
+        d1: &[String],
+        shape_d1: &[String],
+        queues: &[String],
+    ) -> Result<StatsPayload, String> {
         let Some(stats) = &self.stats else {
             return Ok(StatsPayload::default());
         };
-        let value = stats.stats(d1, queues).await?;
+        let value = stats.stats(d1, shape_d1, queues).await?;
         serde_json::from_value(value).map_err(|e| format!("stats decode: {e}"))
     }
 
     async fn push(&self, report: &CellReport) -> Result<(), String> {
         let url = format!(
-            "{}/api/internal/clusters/{}/vrt/metrics",
+            "{}/api/internal/clusters/{}/of/metrics",
             self.control_plane_url, self.cell_id
         );
         let bytes = serde_json::to_vec(report).map_err(|e| format!("encode: {e}"))?;
@@ -1517,16 +1808,16 @@ mod tests {
     #[test]
     fn parses_labels_escapes_and_values() {
         let text = r#"
-# HELP vrt_worker_requests_total Requests
-vrt_worker_requests_total{cell_id="c",worker_id="team:w",status_class="2xx"} 12
-vrt_worker_request_duration_seconds_bucket{le="0.005",worker_id="team:w"} 3
-vrt_host_build_info{version="1.2.3"} 1 1760000000
+# HELP of_worker_requests_total Requests
+of_worker_requests_total{cell_id="c",worker_id="team:w",status_class="2xx"} 12
+of_worker_request_duration_seconds_bucket{le="0.005",worker_id="team:w"} 3
+of_host_build_info{version="1.2.3"} 1 1760000000
 bad line
-vrt_worker_inflight_requests{worker_id="a\"b"} 2
+of_worker_inflight_requests{worker_id="a\"b"} 2
 "#;
         let samples = parse_exposition(text);
         assert_eq!(samples.len(), 4, "{samples:?}");
-        assert_eq!(samples[0].name, "vrt_worker_requests_total");
+        assert_eq!(samples[0].name, "of_worker_requests_total");
         assert_eq!(samples[0].labels["status_class"], "2xx");
         assert_eq!(samples[0].value, 12.0);
         assert_eq!(samples[1].labels["le"], "0.005");
@@ -1539,24 +1830,24 @@ vrt_worker_inflight_requests{worker_id="a\"b"} 2
         parse_exposition(&format!(
             r#"
 process_start_time_seconds 1000
-vrt_worker_requests_total{{worker_id="team:w",status_class="2xx"}} {counter}
-vrt_worker_requests_total{{worker_id="team:w",status_class="5xx"}} 1
-vrt_worker_exceptions_total{{worker_id="team:w",reason="upstream_timeout"}} 1
-vrt_worker_request_duration_seconds_bucket{{worker_id="team:w",le="0.005"}} 2
-vrt_worker_request_duration_seconds_bucket{{worker_id="team:w",le="0.05"}} 3
-vrt_worker_request_duration_seconds_sum{{worker_id="team:w"}} 0.06
-vrt_worker_request_duration_seconds_count{{worker_id="team:w"}} 3
-vrt_worker_inflight_requests{{worker_id="team:w"}} 2
-vrt_tenant_cpu_seconds_total{{tenant_id="team"}} {counter}
-vrt_tenant_memory_rss_bytes{{tenant_id="team"}} 1024
-vrt_host_tenant_hibernated_seconds{{tenant_id="team"}} 45.5
-vrt_host_do_objects{{tenant="team",worker="team:w"}} 4
-vrt_host_do_storage_bytes{{tenant="team",worker="team:w"}} 8192
-vrt_host_launches_total{{outcome="ready",reason="none"}} 2
-vrt_host_wake_total{{source="request",outcome="ok"}} 1
-vrt_host_wake_seconds_bucket{{le="0.05"}} 1
-vrt_host_wake_seconds_sum 0.02
-vrt_host_wake_seconds_count 1
+of_worker_requests_total{{worker_id="team:w",status_class="2xx"}} {counter}
+of_worker_requests_total{{worker_id="team:w",status_class="5xx"}} 1
+of_worker_exceptions_total{{worker_id="team:w",reason="upstream_timeout"}} 1
+of_worker_request_duration_seconds_bucket{{worker_id="team:w",le="0.005"}} 2
+of_worker_request_duration_seconds_bucket{{worker_id="team:w",le="0.05"}} 3
+of_worker_request_duration_seconds_sum{{worker_id="team:w"}} 0.06
+of_worker_request_duration_seconds_count{{worker_id="team:w"}} 3
+of_worker_inflight_requests{{worker_id="team:w"}} 2
+of_tenant_cpu_seconds_total{{tenant_id="team"}} {counter}
+of_tenant_memory_rss_bytes{{tenant_id="team"}} 1024
+of_host_tenant_hibernated_seconds{{tenant_id="team"}} 45.5
+of_host_do_objects{{tenant="team",worker="team:w"}} 4
+of_host_do_storage_bytes{{tenant="team",worker="team:w"}} 8192
+of_host_launches_total{{outcome="ready",reason="none"}} 2
+of_host_wake_total{{source="request",outcome="ok"}} 1
+of_host_wake_seconds_bucket{{le="0.05"}} 1
+of_host_wake_seconds_sum 0.02
+of_host_wake_seconds_count 1
 "#
         ))
     }
@@ -1617,13 +1908,13 @@ vrt_host_wake_seconds_count 1
             parse_exposition(&format!(
                 r#"
 process_start_time_seconds 1000
-vrt_worker_requests_total{{worker_id="team:w",status_class="2xx"}} {counter}
-vrt_worker_request_duration_seconds_bucket{{worker_id="team:w",le="0.005"}} 2
-vrt_worker_request_duration_seconds_bucket{{worker_id="team:w",le="+Inf"}} 3
-vrt_worker_request_duration_seconds_sum{{worker_id="team:w"}} 0.06
-vrt_worker_request_duration_seconds_count{{worker_id="team:w"}} 3
-vrt_tenant_cpu_seconds_total{{tenant_id="team"}} {counter}
-vrt_tenant_memory_rss_bytes{{tenant_id="team"}} 1024
+of_worker_requests_total{{worker_id="team:w",status_class="2xx"}} {counter}
+of_worker_request_duration_seconds_bucket{{worker_id="team:w",le="0.005"}} 2
+of_worker_request_duration_seconds_bucket{{worker_id="team:w",le="+Inf"}} 3
+of_worker_request_duration_seconds_sum{{worker_id="team:w"}} 0.06
+of_worker_request_duration_seconds_count{{worker_id="team:w"}} 3
+of_tenant_cpu_seconds_total{{tenant_id="team"}} {counter}
+of_tenant_memory_rss_bytes{{tenant_id="team"}} 1024
 "#
             ))
         };
@@ -1644,7 +1935,7 @@ vrt_tenant_memory_rss_bytes{{tenant_id="team"}} 1024
         let (_, state) = build_pod_report("pod-0", &samples(10.0), None, 1_060_000);
         let mut later = samples(10.0);
         later.push(Sample {
-            name: "vrt_worker_requests_total".into(),
+            name: "of_worker_requests_total".into(),
             labels: BTreeMap::from([
                 ("worker_id".into(), "team:new".into()),
                 ("status_class".into(), "2xx".into()),
@@ -1663,7 +1954,7 @@ vrt_tenant_memory_rss_bytes{{tenant_id="team"}} 1024
     #[test]
     fn wire_fixture_matches_types_exactly() {
         let fixture: serde_json::Value =
-            serde_json::from_str(include_str!("../../fixtures/vrt-wire/cell-report.json")).unwrap();
+            serde_json::from_str(include_str!("../../fixtures/of-wire/cell-report.json")).unwrap();
         let report: CellReport = serde_json::from_value(fixture.clone()).unwrap();
         assert_eq!(report.schema_version, REPORT_SCHEMA_VERSION);
         assert_eq!(serde_json::to_value(&report).unwrap(), fixture);
@@ -1706,7 +1997,7 @@ vrt_tenant_memory_rss_bytes{{tenant_id="team"}} 1024
     #[test]
     fn shrink_report_clears_point_in_time_lists() {
         let report: CellReport =
-            serde_json::from_str(include_str!("../../fixtures/vrt-wire/cell-report.json")).unwrap();
+            serde_json::from_str(include_str!("../../fixtures/of-wire/cell-report.json")).unwrap();
         let shrunk = shrink_report(report);
         let resources = shrunk.resources.unwrap();
         for set in resources
@@ -1722,6 +2013,51 @@ vrt_tenant_memory_rss_bytes{{tenant_id="team"}} 1024
         for stats in resources.d1.values() {
             assert!(stats.tables.is_empty());
         }
+    }
+
+    fn usage_row(i: usize) -> crate::container_usage::ContainerUsageReport {
+        crate::container_usage::ContainerUsageReport {
+            container_id: format!("c{i}"),
+            team_id: "t".into(),
+            instance: format!("i{i}"),
+            sampled_at_ms: 1,
+            cpu_seconds: Some(1.0),
+            memory_bytes: Some(1),
+            memory_max_bytes: None,
+            net_rx_bytes: Some(1),
+            net_tx_bytes: Some(1),
+            blk_read_bytes: Some(1),
+            blk_write_bytes: Some(1),
+        }
+    }
+
+    #[test]
+    fn report_omits_empty_containers() {
+        let report: CellReport =
+            serde_json::from_str(include_str!("../../fixtures/of-wire/cell-report.json")).unwrap();
+        assert!(report.containers.is_empty());
+        let v = serde_json::to_value(&report).unwrap();
+        assert!(v.get("containers").is_none());
+    }
+
+    #[test]
+    fn shrink_drops_containers_first() {
+        let mut report: CellReport =
+            serde_json::from_str(include_str!("../../fixtures/of-wire/cell-report.json")).unwrap();
+        report.host = Some(crate::host_metrics::HostReport {
+            node: "n".into(),
+            sampled_at_ms: 1,
+            cpu_usage_ratio: None,
+            mem_total_bytes: None,
+            mem_available_bytes: None,
+            load1: None,
+            disks: vec![],
+        });
+        report.containers = (0..2000).map(usage_row).collect();
+        assert!(serde_json::to_vec(&report).unwrap().len() > 100_000);
+        let shrunk = shrink_report(report);
+        assert!(shrunk.containers.is_empty());
+        assert!(shrunk.host.is_some());
     }
 
     #[test]
@@ -1746,6 +2082,32 @@ vrt_tenant_memory_rss_bytes{{tenant_id="team"}} 1024
             .any(|d| d.class_name == "Shared" && d.worker_id == "worker-b"));
         assert!(plan.d1.is_empty());
         assert!(plan.queues.is_empty());
+
+        // D1 Query Insights is per-database signed desired state: only the
+        // explicitly marked database id is passed to the stats collector's
+        // shape-renewal list.
+        let mut payload = envelope["payload"].clone();
+        payload["tenants"][0]["workers"][0]["bindings"] = serde_json::json!([
+            {
+                "type":"d1",
+                "name":"DB",
+                "databaseId":"b".repeat(26),
+                "epoch":1,
+                "permissions":{"read":true,"write":true},
+                "queryInsights":true
+            },
+            {
+                "type":"d1",
+                "name":"DB2",
+                "databaseId":"c".repeat(26),
+                "epoch":1,
+                "permissions":{"read":true,"write":true}
+            }
+        ]);
+        let desired: ComputeDesired = serde_json::from_value(payload).unwrap();
+        let plan = ReportPlan::from_desired(&desired);
+        assert_eq!(plan.d1, vec!["b".repeat(26), "c".repeat(26)]);
+        assert_eq!(plan.d1_shapes, vec!["b".repeat(26)]);
     }
 
     struct MemoryIo {
@@ -1756,7 +2118,7 @@ vrt_tenant_memory_rss_bytes{{tenant_id="team"}} 1024
     #[async_trait::async_trait]
     impl ReportIo for MemoryIo {
         async fn scrape(&self, _pod_id: &str) -> Result<String, String> {
-            Ok("process_start_time_seconds 1000\nvrt_worker_requests_total{worker_id=\"team:w\",status_class=\"2xx\"} 3".into())
+            Ok("process_start_time_seconds 1000\nof_worker_requests_total{worker_id=\"team:w\",status_class=\"2xx\"} 3".into())
         }
         async fn instances(
             &self,
@@ -1790,13 +2152,19 @@ vrt_tenant_memory_rss_bytes{{tenant_id="team"}} 1024
                 sampled_at_ms: 1,
             })
         }
-        async fn stats(&self, d1: &[String], queues: &[String]) -> Result<StatsPayload, String> {
+        async fn stats(
+            &self,
+            d1: &[String],
+            _: &[String],
+            queues: &[String],
+        ) -> Result<StatsPayload, String> {
             Ok(StatsPayload {
+                process_started_at_ms: Some(1_000),
                 databases: d1
                     .iter()
                     .map(|id| StatsDatabase {
                         database_id: id.clone(),
-                        stats: Some(VrtDbStats {
+                        stats: Some(OfDbStats {
                             database_bytes: 4096,
                             page_count: 1,
                             page_size: 4096,
@@ -1804,6 +2172,8 @@ vrt_tenant_memory_rss_bytes{{tenant_id="team"}} 1024
                             tables: vec!["t".into()],
                             index_count: 0,
                             user_version: 0,
+                            queries: None,
+                            query_shapes: None,
                         }),
                         error: None,
                     })
@@ -1812,7 +2182,7 @@ vrt_tenant_memory_rss_bytes{{tenant_id="team"}} 1024
                     .iter()
                     .map(|id| StatsQueue {
                         queue_id: id.clone(),
-                        metrics: Some(VrtQueueMetrics {
+                        metrics: Some(OfQueueMetrics {
                             backlog_count: 2,
                             backlog_bytes: 20,
                             oldest_message_timestamp_ms: Some(1000),
@@ -1901,6 +2271,91 @@ vrt_tenant_memory_rss_bytes{{tenant_id="team"}} 1024
     }
 
     #[tokio::test]
+    async fn do_class_entries_carry_takeover_status_only_when_known() {
+        use crate::pod_exclusion::{TakeoverStatus, TakeoverView};
+        let desired = {
+            let fixture: serde_json::Value = serde_json::from_str(include_str!(
+                "../../snapshot-protocol/fixtures/ts_compute_desired.json"
+            ))
+            .unwrap();
+            let envelope: serde_json::Value =
+                serde_json::from_str(fixture["envelope"].as_str().unwrap()).unwrap();
+            serde_json::from_value::<ComputeDesired>(envelope["payload"].clone()).unwrap()
+        };
+        let assignments = BTreeMap::from([(
+            "pod-0".to_string(),
+            PodAssignment {
+                pod_id: "pod-0".into(),
+                revision: 1,
+                payload_digest: "a".repeat(64),
+                envelope_digest: String::new(),
+                generated_at: String::new(),
+                workers: ["worker-a", "worker-b"]
+                    .iter()
+                    .map(|w| crate::assign::AssignedWorker {
+                        tenant_id: "team-001".into(),
+                        worker_id: (*w).into(),
+                    })
+                    .collect(),
+            },
+        )]);
+        let run = |view: Option<std::sync::Arc<TakeoverView>>| {
+            let desired = desired.clone();
+            let assignments = assignments.clone();
+            async move {
+                let pushes = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+                let mut reporter = Reporter::new(
+                    MemoryIo {
+                        pushes: pushes.clone(),
+                        gates: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+                    },
+                    "cell-001",
+                );
+                if let Some(v) = view {
+                    reporter = reporter.with_takeover(v);
+                }
+                reporter
+                    .tick(&desired, &assignments, 1_060_000)
+                    .await
+                    .unwrap();
+                let report = pushes.lock().unwrap()[0].clone();
+                report
+            }
+        };
+
+        // No view: field absent from the wire.
+        let report = run(None).await;
+        let json = serde_json::to_string(&report).unwrap();
+        assert!(!json.contains("takeover"), "{json}");
+
+        // View that knows nothing about the tenant: still absent.
+        let report = run(Some(std::sync::Arc::new(TakeoverView::default()))).await;
+        assert!(!serde_json::to_string(&report).unwrap().contains("takeover"));
+
+        // Known status: every DO class set carries it, camelCase wire.
+        let view = std::sync::Arc::new(TakeoverView::default());
+        view.replace(BTreeMap::from([(
+            "team-001".to_string(),
+            TakeoverStatus::WaitingForLease,
+        )]));
+        let report = run(Some(view)).await;
+        let sets: Vec<&InstanceSet> = report
+            .resources
+            .as_ref()
+            .unwrap()
+            .durable_objects
+            .values()
+            .flat_map(|m| m.values())
+            .collect();
+        assert!(!sets.is_empty());
+        assert!(sets
+            .iter()
+            .all(|s| s.takeover.as_deref() == Some("waiting-for-lease")));
+        let v = serde_json::to_value(sets[0]).unwrap();
+        assert_eq!(v["takeover"], "waiting-for-lease");
+    }
+
+    #[tokio::test]
     async fn reporter_feeds_the_persistent_do_alarm_index() {
         let desired = {
             let fixture: serde_json::Value = serde_json::from_str(include_str!(
@@ -1977,7 +2432,12 @@ vrt_tenant_memory_rss_bytes{{tenant_id="team"}} 1024
             ) -> Result<InstancesView, String> {
                 Err("boom".into())
             }
-            async fn stats(&self, _: &[String], _: &[String]) -> Result<StatsPayload, String> {
+            async fn stats(
+                &self,
+                _: &[String],
+                _: &[String],
+                _: &[String],
+            ) -> Result<StatsPayload, String> {
                 Err("boom".into())
             }
             async fn push(&self, _: &CellReport) -> Result<(), String> {
@@ -2023,5 +2483,312 @@ vrt_tenant_memory_rss_bytes{{tenant_id="team"}} 1024
         let tick = reporter.tick(&desired, &assignments, 1_000).await.unwrap();
         assert_eq!(tick.pods, 0);
         assert!(!tick.errors.is_empty());
+    }
+
+    fn query_counters(
+        reads: u64,
+        writes: u64,
+        rows_read: u64,
+        rows_written: u64,
+        latency_count: u64,
+        latency_sum_seconds: f64,
+        latency_buckets: &[(f64, u64)],
+    ) -> OfDbQueryCounters {
+        OfDbQueryCounters {
+            reads,
+            writes,
+            rows_read,
+            rows_written,
+            errors: D1QueryErrors::default(),
+            latency_count,
+            latency_sum_seconds,
+            latency_buckets: latency_buckets
+                .iter()
+                .map(|&(le, count)| Bucket { le, count })
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn d1_query_diff_without_baseline_contributes_lifetime() {
+        let cur = query_counters(9, 4, 90, 8, 13, 0.25, &[(0.05, 10), (5.0, 13)]);
+        let report = diff_query_counters(&cur, None);
+        assert_eq!(report.reads, 9);
+        assert_eq!(report.writes, 4);
+        assert_eq!(report.rows_read, 90);
+        assert_eq!(report.rows_written, 8);
+        assert_eq!(report.latency.count, 13);
+        assert!((report.latency.sum_seconds - 0.25).abs() < 1e-9);
+        assert_eq!(
+            report.latency.buckets,
+            vec![
+                Bucket {
+                    le: 0.05,
+                    count: 10
+                },
+                Bucket { le: 5.0, count: 13 },
+            ]
+        );
+    }
+
+    #[test]
+    fn d1_query_diff_against_baseline_is_window_delta() {
+        let prev = query_counters(9, 4, 90, 8, 13, 0.25, &[(0.05, 10), (5.0, 13)]);
+        let cur = query_counters(14, 4, 95, 8, 18, 0.5, &[(0.05, 14), (5.0, 18)]);
+        let report = diff_query_counters(&cur, Some(&prev));
+        assert_eq!(report.reads, 5);
+        assert_eq!(report.writes, 0);
+        assert_eq!(report.rows_read, 5);
+        assert_eq!(report.rows_written, 0);
+        assert_eq!(report.latency.count, 5);
+        assert!((report.latency.sum_seconds - 0.25).abs() < 1e-9);
+        // Bucket deltas stay cumulative-across-le.
+        assert_eq!(
+            report.latency.buckets,
+            vec![Bucket { le: 0.05, count: 4 }, Bucket { le: 5.0, count: 5 },]
+        );
+    }
+
+    #[test]
+    fn d1_query_diff_backwards_counter_contributes_current() {
+        let prev = query_counters(100, 50, 0, 0, 150, 3.0, &[(5.0, 150)]);
+        let cur = query_counters(3, 1, 0, 0, 4, 0.01, &[(5.0, 4)]);
+        let report = diff_query_counters(&cur, Some(&prev));
+        assert_eq!(report.reads, 3);
+        assert_eq!(report.writes, 1);
+        assert_eq!(report.latency.count, 4);
+    }
+
+    #[test]
+    fn d1_query_diff_never_emits_negative_or_nonfinite() {
+        // Junk input: descending cumulative buckets and a NaN sum are
+        // clamped rather than propagated (a null on the wire would poison
+        // the control plane's strict schema validation).
+        let mut cur = query_counters(0, 0, 0, 0, 0, f64::NAN, &[(0.05, 5), (5.0, 2)]);
+        cur.latency_buckets.push(Bucket {
+            le: f64::INFINITY,
+            count: 9,
+        });
+        let report = diff_query_counters(&cur, None);
+        assert_eq!(report.latency.sum_seconds, 0.0);
+        assert_eq!(
+            report.latency.buckets,
+            vec![Bucket { le: 0.05, count: 5 }, Bucket { le: 5.0, count: 5 },],
+            "monotone lift, non-finite bound dropped"
+        );
+    }
+
+    /// IO whose stats payload is re-scripted between ticks.
+    struct ScriptedIo {
+        pushes: std::sync::Arc<std::sync::Mutex<Vec<CellReport>>>,
+        stats: std::sync::Mutex<Vec<StatsPayload>>,
+    }
+
+    #[async_trait::async_trait]
+    impl ReportIo for ScriptedIo {
+        async fn scrape(&self, _: &str) -> Result<String, String> {
+            Ok("process_start_time_seconds 1000".into())
+        }
+        async fn instances(&self, _: &str, _: &InstanceTarget) -> Result<InstancesView, String> {
+            Err("unused".into())
+        }
+        async fn stats(
+            &self,
+            d1: &[String],
+            _: &[String],
+            _: &[String],
+        ) -> Result<StatsPayload, String> {
+            let mut script = self.stats.lock().unwrap();
+            if script.is_empty() {
+                return Err("script exhausted".into());
+            }
+            let mut payload = script.remove(0);
+            // The script only carries counters; ids follow the plan.
+            for entry in payload.databases.iter_mut() {
+                if entry.database_id.is_empty() {
+                    entry.database_id = d1.first().cloned().unwrap_or_default();
+                }
+            }
+            Ok(payload)
+        }
+        async fn push(&self, report: &CellReport) -> Result<(), String> {
+            self.pushes.lock().unwrap().push(report.clone());
+            Ok(())
+        }
+    }
+
+    fn scripted_stats(
+        process_started_at_ms: Option<i64>,
+        queries: Option<OfDbQueryCounters>,
+    ) -> StatsPayload {
+        StatsPayload {
+            process_started_at_ms,
+            databases: vec![StatsDatabase {
+                database_id: String::new(),
+                stats: Some(OfDbStats {
+                    database_bytes: 4096,
+                    page_count: 1,
+                    page_size: 4096,
+                    table_count: 1,
+                    tables: vec!["t".into()],
+                    index_count: 0,
+                    user_version: 0,
+                    queries,
+                    query_shapes: None,
+                }),
+                error: None,
+            }],
+            queues: vec![],
+        }
+    }
+
+    fn d1_desired() -> ComputeDesired {
+        serde_json::from_value(serde_json::json!({
+            "schemaVersion": 1,
+            "cellId": "cell-001",
+            "revision": 1,
+            "tenants": [{
+                "tenantId": "team",
+                "workers": [{
+                    "workerId": "worker-a",
+                    "name": "a",
+                    "activeVersion": {
+                        "versionId": "v", "artifactDigest": "a".repeat(64),
+                        "compatibilityDate": "2024-09-25", "compatibilityFlags": []
+                    },
+                    "bindings": [{"type":"d1","name":"DB","databaseId":"b".repeat(26),"epoch":1,"permissions":{"read":true,"write":true}}],
+                    "routes": [], "crons": [], "quotas": {
+                        "cpuMs":50,"memoryMb":128,"outboundConnections":16,"subrequests":50
+                    }
+                }]
+            }]
+        }))
+        .unwrap()
+    }
+
+    fn d1_assignments() -> BTreeMap<String, PodAssignment> {
+        BTreeMap::from([(
+            "pod-0".into(),
+            PodAssignment {
+                pod_id: "pod-0".into(),
+                revision: 1,
+                payload_digest: "a".repeat(64),
+                envelope_digest: String::new(),
+                generated_at: String::new(),
+                workers: vec![crate::assign::AssignedWorker {
+                    tenant_id: "team".into(),
+                    worker_id: "worker-a".into(),
+                }],
+            },
+        )])
+    }
+
+    fn pushed_queries(
+        pushes: &std::sync::Arc<std::sync::Mutex<Vec<CellReport>>>,
+        index: usize,
+    ) -> Option<D1QueryReport> {
+        let guard = pushes.lock().unwrap();
+        guard[index].resources.as_ref().unwrap().d1[&"b".repeat(26)]
+            .queries
+            .clone()
+    }
+
+    #[tokio::test]
+    async fn d1_query_counters_are_window_deltas_across_ticks() {
+        let db = "b".repeat(26);
+        let _ = db;
+        let script = vec![
+            // First sighting: the lifetime value is the window contribution.
+            scripted_stats(
+                Some(1_000),
+                Some(query_counters(
+                    10,
+                    5,
+                    100,
+                    20,
+                    15,
+                    0.3,
+                    &[(0.05, 12), (5.0, 15)],
+                )),
+            ),
+            // Steady state: only the delta rides the report.
+            scripted_stats(
+                Some(1_000),
+                Some(query_counters(
+                    13,
+                    5,
+                    130,
+                    20,
+                    19,
+                    0.5,
+                    &[(0.05, 15), (5.0, 19)],
+                )),
+            ),
+            // vrt-sql restart (new process identity): re-baseline, full value
+            // once, never a negative.
+            scripted_stats(
+                Some(2_000),
+                Some(query_counters(2, 1, 5, 1, 3, 0.01, &[(0.05, 3), (5.0, 3)])),
+            ),
+            // After the re-baseline, plain deltas again.
+            scripted_stats(
+                Some(2_000),
+                Some(query_counters(7, 1, 15, 1, 9, 0.05, &[(0.05, 8), (5.0, 9)])),
+            ),
+        ];
+        let pushes = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let io = ScriptedIo {
+            pushes: pushes.clone(),
+            stats: std::sync::Mutex::new(script),
+        };
+        let mut reporter = Reporter::new(io, "cell-001");
+        let desired = d1_desired();
+        let assignments = d1_assignments();
+        for now in [1_000_i64, 2_000, 3_000, 4_000] {
+            reporter.tick(&desired, &assignments, now).await.unwrap();
+        }
+        let first = pushed_queries(&pushes, 0).expect("counters ride the report");
+        assert_eq!((first.reads, first.writes, first.rows_read), (10, 5, 100));
+        assert_eq!(first.latency.count, 15);
+        let second = pushed_queries(&pushes, 1).unwrap();
+        assert_eq!((second.reads, second.writes, second.rows_read), (3, 0, 30));
+        assert_eq!(second.latency.count, 4);
+        assert_eq!(
+            second.latency.buckets,
+            vec![Bucket { le: 0.05, count: 3 }, Bucket { le: 5.0, count: 4 },]
+        );
+        let restarted = pushed_queries(&pushes, 2).unwrap();
+        assert_eq!((restarted.reads, restarted.writes), (2, 1));
+        assert_eq!(restarted.latency.count, 3);
+        let after = pushed_queries(&pushes, 3).unwrap();
+        assert_eq!((after.reads, after.writes), (5, 0));
+        assert_eq!(after.latency.count, 6);
+    }
+
+    #[tokio::test]
+    async fn d1_queries_absent_when_data_plane_does_not_count() {
+        let script = vec![scripted_stats(None, None)];
+        let pushes = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let io = ScriptedIo {
+            pushes: pushes.clone(),
+            stats: std::sync::Mutex::new(script),
+        };
+        let mut reporter = Reporter::new(io, "cell-001");
+        reporter
+            .tick(&d1_desired(), &d1_assignments(), 1_000)
+            .await
+            .unwrap();
+        assert!(
+            pushed_queries(&pushes, 0).is_none(),
+            "old data plane: queries key absent, not zero"
+        );
+        // And the serialized report omits the key entirely.
+        let guard = pushes.lock().unwrap();
+        let json = serde_json::to_value(&guard[0]).unwrap();
+        let entry = &json["resources"]["d1"]["b".repeat(26).as_str()];
+        assert!(
+            !entry.as_object().unwrap().contains_key("queries"),
+            "queries key absent rather than null: {entry}"
+        );
     }
 }

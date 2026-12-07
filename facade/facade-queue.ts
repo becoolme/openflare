@@ -2,11 +2,11 @@
 // `queue` binding. Receives `/message` + `/batch` (POST) and `/metrics`
 // (GET) broker requests from workerd's queue producer implementation,
 // injects signed props identity, and forwards to the provider's queue
-// route (facade-queue → provider → vrt-sql).
+// route (facade-queue → provider → of-sql).
 //
 // Trust boundary (T37): the request originates INSIDE workerd's queue
 // producer path, which relays the tenant Worker's `env.Q.send*` call —
-// so every inbound `x-vrt-*`/`x-open-compute-*` header is user-controlled
+// so every inbound `x-of-*`/`x-open-compute-*` header is user-controlled
 // and MUST be stripped before forwarding; identity comes only from
 // host-injected ctx.props (props.ts). Routing uses props.bindingId ONLY —
 // broker headers (`x-msg-*`, `cf-queue-*`) are forwarded verbatim to the
@@ -54,7 +54,7 @@ const MAX_DELIVERY_DELAY_SECS = 86_400;
  * (`deliveryDelaySeconds`, rendered only when the queue declares
  * `delivery_delay`). `null` = no queue-level default.
  *
- * The value is part of the signed snapshot and rendered by vrt-config; a
+ * The value is part of the signed snapshot and rendered by of-config; a
  * malformed value means the props contract is broken, so it fails closed
  * with a typed binding error instead of silently changing delivery
  * semantics.
@@ -152,7 +152,7 @@ export class QueueFacade extends WorkerEntrypoint {
       // POST on the provider hop; the wire contract (`{metadata…}` /
       // metrics body) is unchanged.
       const providerMethod = "POST";
-      // Bounded backend call — a hung provider/vrt-sql yields a queue
+      // Bounded backend call — a hung provider/of-sql yields a queue
       // error at QUEUE_BACKEND_TIMEOUT_MS (< tenant request budget),
       // never a dangling send. §8.
       const resp = await backendCallWithTimeout(

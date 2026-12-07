@@ -34,5 +34,5 @@ export const VECTORIZE_BACKEND_TIMEOUT_MS = 15_000;
 
 /// Trusted-context prefixes that must never ride into the provider —
 /// inbound copies are user-controlled forgery (T34d).
-export const VECTORIZE_STRIP_HEADER_PREFIX = "x-vrt-";
+export const VECTORIZE_STRIP_HEADER_PREFIX = "x-of-";
 export const OPEN_COMPUTE_PREFIX = "x-open-compute-";

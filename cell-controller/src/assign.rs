@@ -2,7 +2,7 @@
 //!
 //! The cell's signed `compute.desired` names every (tenant, worker) that
 //! may run on the cell; the controller partitions them across the cell's
-//! `vrt-host` Pods. Placement uses rendezvous (highest-random-weight)
+//! `of-host` Pods. Placement uses rendezvous (highest-random-weight)
 //! hashing keyed on `sha256(podId \0 tenantId \0 workerId)`:
 //!
 //! - deterministic input → deterministic output (no RNG, no clock);
@@ -125,7 +125,7 @@ pub fn rendezvous_pick<'a>(
 
 /// The `ComputeDesired` a Pod should converge to: same cell/revision,
 /// only its assigned `(tenant, worker)` pairs. Empty tenants are dropped.
-/// The result re-uses `vrt-host`'s convergence contract unchanged — a pod
+/// The result re-uses `of-host`'s convergence contract unchanged — a pod
 /// treats it exactly like a whole-cell snapshot.
 pub fn filter_desired(desired: &ComputeDesired, assignment: &PodAssignment) -> ComputeDesired {
     let wanted: BTreeSet<(&str, &str)> = assignment
@@ -147,6 +147,13 @@ pub fn filter_desired(desired: &ComputeDesired, assignment: &PodAssignment) -> C
                 tenant_id: tenant.tenant_id.clone(),
                 workers,
                 flagship_apps: tenant.flagship_apps.clone(),
+                // Standalone containers: a pod renders `containerService`
+                // bindings and container routes from the tenant's
+                // networks/containers, and re-validates the filtered
+                // document — so both ride along unfiltered (they are
+                // tenant-scoped, like `flagship_apps`).
+                networks: tenant.networks.clone(),
+                standalone_containers: tenant.standalone_containers.clone(),
             })
         })
         .collect();
@@ -160,6 +167,9 @@ pub fn filter_desired(desired: &ComputeDesired, assignment: &PodAssignment) -> C
         // deleted worker/class/tenant data. Narrowing them to the pod's
         // assignment would strand deleted data on unassigned pods.
         deletions: desired.deletions.clone(),
+        // Container tombstones are executed by the standalone runner
+        // (via its own assignment file), never by of-host pods.
+        container_deletions: Vec::new(),
     }
 }
 
@@ -192,7 +202,7 @@ mod tests {
                 "workerId": worker,
                 "name": worker,
                 "activeVersion": {
-                    "versionId": format!("vrt_{worker}"),
+                    "versionId": format!("of_{worker}"),
                     "artifactDigest": "a".repeat(64),
                     "compatibilityDate": "2024-01-01",
                     "compatibilityFlags": []
@@ -287,6 +297,32 @@ mod tests {
         assert_eq!(filtered.tenants.len(), 2);
         assert_eq!(filtered.tenants[0].workers[0].worker_id, "w2");
         assert_eq!(filtered.tenants[1].workers[0].worker_id, "w3");
+    }
+
+    #[test]
+    fn filtered_desired_carries_tenant_networks_but_not_container_tombstones() {
+        let mut d = desired(&[("team-a", "w1")]);
+        d.tenants[0].networks =
+            serde_json::from_value(json!([{"networkId": "env_a", "egress": "internet"}])).unwrap();
+        d.container_deletions = serde_json::from_value(
+            json!([{"tenantId": "team-a", "containerId": "ctr_1", "revision": 2}]),
+        )
+        .unwrap();
+        let assignment = PodAssignment {
+            pod_id: "pod-0".into(),
+            revision: 3,
+            payload_digest: String::new(),
+            envelope_digest: String::new(),
+            generated_at: String::new(),
+            workers: vec![AssignedWorker {
+                tenant_id: "team-a".into(),
+                worker_id: "w1".into(),
+            }],
+        };
+        let filtered = filter_desired(&d, &assignment);
+        assert_eq!(filtered.tenants[0].networks, d.tenants[0].networks);
+        assert!(filtered.container_deletions.is_empty());
+        filtered.validate().unwrap();
     }
 
     #[test]

@@ -11,8 +11,8 @@
     },
     {
       "id": "tenant-render",
-      "file": "vrt-config/src/capnp.rs",
-      "package": "vrt-config",
+      "file": "of-config/src/capnp.rs",
+      "package": "of-config",
       "contractBasis": "tenant workerd render, sentinel reachability and tenant-scope isolation"
     }
   ],

@@ -7,10 +7,10 @@ async fn main() {
     let root = tempfile::TempDir::new().unwrap();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
-    let state = vrt_sql::wire::AppState::new(root.path().join("dbs"), [7; 32]);
+    let state = of_sql::wire::AppState::new(root.path().join("dbs"), [7; 32]);
     let sweeper =
-        vrt_sql::queue::spawn_http_dlq_sweeper(state.registry.clone(), root.path().join("dbs"));
-    let app = vrt_sql::wire::app(state);
+        of_sql::queue::spawn_http_dlq_sweeper(state.registry.clone(), root.path().join("dbs"));
+    let app = of_sql::wire::app(state);
     let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
     let executor = Arc::new(cell_controller::queueops::QueueOpsExecutor::new(
         cell_controller::queue_dispatch::QueueSqlClient::new(

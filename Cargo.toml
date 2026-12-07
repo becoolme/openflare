@@ -1,26 +1,27 @@
 # OpenFlare Rust workspace.
 #
 # snapshot-protocol: signed desired-state snapshot protocol shared by every
-# runtime component. vrt-config: deploy manifest -> workerd capnp config and
-# content-addressed version bundles. vrt-provider: binding provider (KV, R2,
-# queues, ...). vrt-securefs: hardened shared-filesystem helpers. vrt-host:
+# runtime component. of-config: deploy manifest -> workerd capnp config and
+# content-addressed version bundles. of-provider: binding provider (KV, R2,
+# queues, ...). of-securefs: hardened shared-filesystem helpers. of-host:
 # per-tenant workerd supervisor + ingress. cell-controller: desired-state
-# consumer / orchestrator. vrt-local: standalone (Docker) management plane.
-# vrt-sql: D1 / Durable Object SQL storage. vrt-objstore, vrt-metrics: shared
-# object-store and metrics helpers. vrt-container-agent: workerd-facing Docker
+# consumer / orchestrator. of-local: standalone (Docker) management plane.
+# of-sql: D1 / Durable Object SQL storage. of-objstore, of-metrics: shared
+# object-store and metrics helpers. of-container-agent: workerd-facing Docker
 # API compatibility agent.
 [workspace]
 resolver = "2"
 members = [
     "snapshot-protocol",
-    "vrt-config",
-    "vrt-provider",
-    "vrt-securefs",
-    "vrt-host",
+    "of-config",
+    "of-provider",
+    "of-securefs",
+    "of-host",
     "cell-controller",
-    "vrt-local",
-    "vrt-metrics",
-    "vrt-objstore",
-    "vrt-sql",
-    "vrt-container-agent",
+    "of-local",
+    "of-metrics",
+    "of-objstore",
+    "of-sql",
+    "of-container-agent",
+    "of-container-gateway",
 ]

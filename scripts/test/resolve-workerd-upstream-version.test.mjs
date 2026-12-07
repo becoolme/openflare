@@ -115,7 +115,7 @@ test("fails closed when the manifest has no upstream commit", async () => {
 
 test("fails closed when the manifest's tag is not a workerd release", async () => {
   await assert.rejects(
-    resolveUpstreamVersion({ upstream: { commit: COMMIT, tag: "vrt-20261120-2d52b58" } }),
+    resolveUpstreamVersion({ upstream: { commit: COMMIT, tag: "of-20261120-2d52b58" } }),
     /not a workerd release tag/,
   );
 });
