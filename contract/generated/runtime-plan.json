@@ -85,6 +85,281 @@
       ]
     },
     {
+      "file": "runtime-live-metrics.v1.json",
+      "schemaVersion": 1,
+      "id": "runtime.metrics.live-state",
+      "version": 1,
+      "owner": "runtime-metrics",
+      "basis": {
+        "kind": "pinned-protocol",
+        "ref": "of-config/system-workers/workflows/binding.of.worker.js#instanceStatusName"
+      },
+      "adapter": "runtime-live-state",
+      "evidenceTest": "of-host/tests/live_instance_metrics.rs;of-sql/tests/queue_delivered_metrics.rs",
+      "cases": [
+        {
+          "id": "queued",
+          "hex": "ff0f4900",
+          "state": 0,
+          "counts": {
+            "running": 0,
+            "waiting": 0,
+            "completed": 0,
+            "errored": 0
+          }
+        },
+        {
+          "id": "running",
+          "hex": "ff0f4902",
+          "state": 1,
+          "counts": {
+            "running": 1,
+            "waiting": 0,
+            "completed": 0,
+            "errored": 0
+          }
+        },
+        {
+          "id": "paused",
+          "hex": "ff0f4904",
+          "state": 2,
+          "counts": {
+            "running": 0,
+            "waiting": 0,
+            "completed": 0,
+            "errored": 0
+          }
+        },
+        {
+          "id": "errored",
+          "hex": "ff0f4906",
+          "state": 3,
+          "counts": {
+            "running": 0,
+            "waiting": 0,
+            "completed": 0,
+            "errored": 1
+          }
+        },
+        {
+          "id": "terminated",
+          "hex": "ff0f4908",
+          "state": 4,
+          "counts": {
+            "running": 0,
+            "waiting": 0,
+            "completed": 0,
+            "errored": 0
+          }
+        },
+        {
+          "id": "complete",
+          "hex": "ff0f490a",
+          "state": 5,
+          "counts": {
+            "running": 0,
+            "waiting": 0,
+            "completed": 1,
+            "errored": 0
+          }
+        },
+        {
+          "id": "waitingForPause",
+          "hex": "ff0f490c",
+          "state": 6,
+          "counts": {
+            "running": 0,
+            "waiting": 0,
+            "completed": 0,
+            "errored": 0
+          }
+        },
+        {
+          "id": "waiting",
+          "hex": "ff0f490e",
+          "state": 7,
+          "counts": {
+            "running": 0,
+            "waiting": 1,
+            "completed": 0,
+            "errored": 0
+          }
+        },
+        {
+          "id": "truncated",
+          "hex": "ff0f49",
+          "reject": true
+        },
+        {
+          "id": "negative",
+          "hex": "ff0f4901",
+          "reject": true
+        },
+        {
+          "id": "unknown",
+          "hex": "ff0f4910",
+          "reject": true
+        },
+        {
+          "id": "version-drift",
+          "hex": "ff104902",
+          "reject": true
+        },
+        {
+          "id": "trailing",
+          "hex": "ff0f490200",
+          "reject": true
+        }
+      ],
+      "queueCases": [
+        {
+          "id": "ack-and-restart",
+          "steps": [
+            {
+              "op": "send",
+              "n": 2
+            },
+            {
+              "op": "claim",
+              "n": 2
+            },
+            {
+              "op": "ack",
+              "expected": 2
+            },
+            {
+              "op": "reopen",
+              "expected": 2
+            }
+          ]
+        },
+        {
+          "id": "retry-is-not-delivery",
+          "steps": [
+            {
+              "op": "send",
+              "n": 1
+            },
+            {
+              "op": "claim",
+              "n": 1
+            },
+            {
+              "op": "retry",
+              "expected": 0
+            },
+            {
+              "op": "claim",
+              "n": 1
+            },
+            {
+              "op": "ack",
+              "expected": 1
+            }
+          ]
+        },
+        {
+          "id": "duplicate-ack",
+          "steps": [
+            {
+              "op": "send",
+              "n": 1
+            },
+            {
+              "op": "claim",
+              "n": 1
+            },
+            {
+              "op": "ack",
+              "expected": 1
+            },
+            {
+              "op": "ack",
+              "reject": true,
+              "expected": 1
+            },
+            {
+              "op": "reopen",
+              "expected": 1
+            }
+          ]
+        },
+        {
+          "id": "stale-lease",
+          "steps": [
+            {
+              "op": "send",
+              "n": 1
+            },
+            {
+              "op": "claim",
+              "n": 1
+            },
+            {
+              "op": "advance",
+              "ms": 30001
+            },
+            {
+              "op": "ack",
+              "reject": true,
+              "expected": 0
+            },
+            {
+              "op": "claim",
+              "n": 1
+            },
+            {
+              "op": "ack",
+              "expected": 1
+            }
+          ]
+        },
+        {
+          "id": "partial-batch-rolls-back",
+          "steps": [
+            {
+              "op": "send",
+              "n": 2
+            },
+            {
+              "op": "claim",
+              "n": 2
+            },
+            {
+              "op": "invalid-ack",
+              "reject": true,
+              "expected": 0
+            },
+            {
+              "op": "ack",
+              "expected": 2
+            }
+          ]
+        },
+        {
+          "id": "dead-letter-is-not-delivery",
+          "steps": [
+            {
+              "op": "send",
+              "n": 1
+            },
+            {
+              "op": "claim",
+              "n": 1
+            },
+            {
+              "op": "dead",
+              "expected": 0
+            },
+            {
+              "op": "reopen",
+              "expected": 0
+            }
+          ]
+        }
+      ]
+    },
+    {
       "file": "runtime-meter-sources.v1.json",
       "schemaVersion": 1,
       "description": "Meter sources stay distinct from routable pods; reject ambiguous billing and untrusted endpoints.",
@@ -1996,7 +2271,7 @@
         "evidence": [
           "https://developers.cloudflare.com/durable-objects/api/alarms/ (an alarm is persisted: setAlarm stores it durably and it is delivered even after the object/process restarts; getAlarm reports the armed time)",
           "https://developers.cloudflare.com/durable-objects/api/storage-api/ (storage is durable and outlives the runtime process)",
-          "deploy/standalone/e2e.sh (arms an alarm, restarts vrt/of-host, asserts the alarm still fires and storage survives on the standalone stack)",
+          "deploy/standalone/e2e.sh (arms an alarm, restarts of/of-host, asserts the alarm still fires and storage survives on the standalone stack)",
           "examples/standalone-do/main.js (alarm handler + localDisk storage on the standalone stack)"
         ]
       },
@@ -2020,7 +2295,7 @@
         "evidence": [
           "https://developers.cloudflare.com/durable-objects/api/alarms/ (an alarm is persisted: setAlarm stores it durably and it is delivered even after the object/process restarts; getAlarm reports the armed time)",
           "https://developers.cloudflare.com/durable-objects/api/storage-api/ (storage is durable and outlives the runtime process)",
-          "deploy/standalone/e2e.sh (arms an alarm, restarts vrt/of-host, asserts the alarm still fires and storage survives on the standalone stack)",
+          "deploy/standalone/e2e.sh (arms an alarm, restarts of/of-host, asserts the alarm still fires and storage survives on the standalone stack)",
           "examples/standalone-do/main.js (alarm handler + localDisk storage on the standalone stack)"
         ]
       },
@@ -2044,7 +2319,7 @@
         "evidence": [
           "https://developers.cloudflare.com/durable-objects/api/alarms/ (an alarm is persisted: setAlarm stores it durably and it is delivered even after the object/process restarts; getAlarm reports the armed time)",
           "https://developers.cloudflare.com/durable-objects/api/storage-api/ (storage is durable and outlives the runtime process)",
-          "deploy/standalone/e2e.sh (arms an alarm, restarts vrt/of-host, asserts the alarm still fires and storage survives on the standalone stack)",
+          "deploy/standalone/e2e.sh (arms an alarm, restarts of/of-host, asserts the alarm still fires and storage survives on the standalone stack)",
           "examples/standalone-do/main.js (alarm handler + localDisk storage on the standalone stack)"
         ]
       },
@@ -2068,7 +2343,7 @@
         "evidence": [
           "https://developers.cloudflare.com/durable-objects/api/alarms/ (an alarm is persisted: setAlarm stores it durably and it is delivered even after the object/process restarts; getAlarm reports the armed time)",
           "https://developers.cloudflare.com/durable-objects/api/storage-api/ (storage is durable and outlives the runtime process)",
-          "deploy/standalone/e2e.sh (arms an alarm, restarts vrt/of-host, asserts the alarm still fires and storage survives on the standalone stack)",
+          "deploy/standalone/e2e.sh (arms an alarm, restarts of/of-host, asserts the alarm still fires and storage survives on the standalone stack)",
           "examples/standalone-do/main.js (alarm handler + localDisk storage on the standalone stack)"
         ]
       },
@@ -2092,7 +2367,7 @@
         "evidence": [
           "https://developers.cloudflare.com/durable-objects/api/alarms/ (an alarm is persisted: setAlarm stores it durably and it is delivered even after the object/process restarts; getAlarm reports the armed time)",
           "https://developers.cloudflare.com/durable-objects/api/storage-api/ (storage is durable and outlives the runtime process)",
-          "deploy/standalone/e2e.sh (arms an alarm, restarts vrt/of-host, asserts the alarm still fires and storage survives on the standalone stack)",
+          "deploy/standalone/e2e.sh (arms an alarm, restarts of/of-host, asserts the alarm still fires and storage survives on the standalone stack)",
           "examples/standalone-do/main.js (alarm handler + localDisk storage on the standalone stack)"
         ]
       },
@@ -2116,7 +2391,7 @@
         "evidence": [
           "https://developers.cloudflare.com/durable-objects/api/alarms/ (an alarm is persisted: setAlarm stores it durably and it is delivered even after the object/process restarts; getAlarm reports the armed time)",
           "https://developers.cloudflare.com/durable-objects/api/storage-api/ (storage is durable and outlives the runtime process)",
-          "deploy/standalone/e2e.sh (arms an alarm, restarts vrt/of-host, asserts the alarm still fires and storage survives on the standalone stack)",
+          "deploy/standalone/e2e.sh (arms an alarm, restarts of/of-host, asserts the alarm still fires and storage survives on the standalone stack)",
           "examples/standalone-do/main.js (alarm handler + localDisk storage on the standalone stack)"
         ]
       },
@@ -2124,12 +2399,12 @@
       "status": "supported"
     },
     {
-      "id": "conformance.do-alarm-restart.s07-restart-the-runtime-process-of-host-sup",
+      "id": "conformance.do-alarm-restart.s07-restart-the-runtime-process-vrt-host-sup",
       "kind": "conformance-step",
       "layer": "runtime-conformance",
       "binding": "durable-objects",
       "caseId": "do-alarm-restart",
-      "stepId": "s07-restart-the-runtime-process-of-host-sup",
+      "stepId": "s07-restart-the-runtime-process-vrt-host-sup",
       "name": "restart the runtime process (of-host supervises workerd)",
       "defaultAssertions": [
         "restart hook succeeds",
@@ -2140,7 +2415,7 @@
         "evidence": [
           "https://developers.cloudflare.com/durable-objects/api/alarms/ (an alarm is persisted: setAlarm stores it durably and it is delivered even after the object/process restarts; getAlarm reports the armed time)",
           "https://developers.cloudflare.com/durable-objects/api/storage-api/ (storage is durable and outlives the runtime process)",
-          "deploy/standalone/e2e.sh (arms an alarm, restarts vrt/of-host, asserts the alarm still fires and storage survives on the standalone stack)",
+          "deploy/standalone/e2e.sh (arms an alarm, restarts of/of-host, asserts the alarm still fires and storage survives on the standalone stack)",
           "examples/standalone-do/main.js (alarm handler + localDisk storage on the standalone stack)"
         ]
       },
@@ -2164,7 +2439,7 @@
         "evidence": [
           "https://developers.cloudflare.com/durable-objects/api/alarms/ (an alarm is persisted: setAlarm stores it durably and it is delivered even after the object/process restarts; getAlarm reports the armed time)",
           "https://developers.cloudflare.com/durable-objects/api/storage-api/ (storage is durable and outlives the runtime process)",
-          "deploy/standalone/e2e.sh (arms an alarm, restarts vrt/of-host, asserts the alarm still fires and storage survives on the standalone stack)",
+          "deploy/standalone/e2e.sh (arms an alarm, restarts of/of-host, asserts the alarm still fires and storage survives on the standalone stack)",
           "examples/standalone-do/main.js (alarm handler + localDisk storage on the standalone stack)"
         ]
       },
@@ -2188,7 +2463,7 @@
         "evidence": [
           "https://developers.cloudflare.com/durable-objects/api/alarms/ (an alarm is persisted: setAlarm stores it durably and it is delivered even after the object/process restarts; getAlarm reports the armed time)",
           "https://developers.cloudflare.com/durable-objects/api/storage-api/ (storage is durable and outlives the runtime process)",
-          "deploy/standalone/e2e.sh (arms an alarm, restarts vrt/of-host, asserts the alarm still fires and storage survives on the standalone stack)",
+          "deploy/standalone/e2e.sh (arms an alarm, restarts of/of-host, asserts the alarm still fires and storage survives on the standalone stack)",
           "examples/standalone-do/main.js (alarm handler + localDisk storage on the standalone stack)"
         ]
       },
@@ -3561,8 +3836,8 @@
           "https://developers.cloudflare.com/queues/configuration/javascript-apis/#queuesendoptions (delaySeconds 0 explicitly prevents a delay)",
           "https://developers.cloudflare.com/queues/configuration/producer-configuration/ (delivery_delay is the queue-level default delay)",
           "snapshot-protocol/src/compute_desired.rs (QueueBinding delivery_delay_seconds contract: per-message delay always wins, including 0; absent means no queue-level default)",
-          "of-local/src/project_cfg.rs (wrangler queues.producers[].delivery_delay parsed and bounded)",
-          "of-sql/src/queue.rs (visible_at = now + delaySecs*1000)"
+          "vrt-local/src/project_cfg.rs (wrangler queues.producers[].delivery_delay parsed and bounded)",
+          "vrt-sql/src/queue.rs (visible_at = now + delaySecs*1000)"
         ]
       },
       "owner": "queues",
@@ -3586,8 +3861,8 @@
           "https://developers.cloudflare.com/queues/configuration/javascript-apis/#queuesendoptions (delaySeconds 0 explicitly prevents a delay)",
           "https://developers.cloudflare.com/queues/configuration/producer-configuration/ (delivery_delay is the queue-level default delay)",
           "snapshot-protocol/src/compute_desired.rs (QueueBinding delivery_delay_seconds contract: per-message delay always wins, including 0; absent means no queue-level default)",
-          "of-local/src/project_cfg.rs (wrangler queues.producers[].delivery_delay parsed and bounded)",
-          "of-sql/src/queue.rs (visible_at = now + delaySecs*1000)"
+          "vrt-local/src/project_cfg.rs (wrangler queues.producers[].delivery_delay parsed and bounded)",
+          "vrt-sql/src/queue.rs (visible_at = now + delaySecs*1000)"
         ]
       },
       "owner": "queues",
@@ -3611,8 +3886,8 @@
           "https://developers.cloudflare.com/queues/configuration/javascript-apis/#queuesendoptions (delaySeconds 0 explicitly prevents a delay)",
           "https://developers.cloudflare.com/queues/configuration/producer-configuration/ (delivery_delay is the queue-level default delay)",
           "snapshot-protocol/src/compute_desired.rs (QueueBinding delivery_delay_seconds contract: per-message delay always wins, including 0; absent means no queue-level default)",
-          "of-local/src/project_cfg.rs (wrangler queues.producers[].delivery_delay parsed and bounded)",
-          "of-sql/src/queue.rs (visible_at = now + delaySecs*1000)"
+          "vrt-local/src/project_cfg.rs (wrangler queues.producers[].delivery_delay parsed and bounded)",
+          "vrt-sql/src/queue.rs (visible_at = now + delaySecs*1000)"
         ]
       },
       "owner": "queues",
@@ -3636,8 +3911,8 @@
           "https://developers.cloudflare.com/queues/configuration/javascript-apis/#queuesendoptions (delaySeconds 0 explicitly prevents a delay)",
           "https://developers.cloudflare.com/queues/configuration/producer-configuration/ (delivery_delay is the queue-level default delay)",
           "snapshot-protocol/src/compute_desired.rs (QueueBinding delivery_delay_seconds contract: per-message delay always wins, including 0; absent means no queue-level default)",
-          "of-local/src/project_cfg.rs (wrangler queues.producers[].delivery_delay parsed and bounded)",
-          "of-sql/src/queue.rs (visible_at = now + delaySecs*1000)"
+          "vrt-local/src/project_cfg.rs (wrangler queues.producers[].delivery_delay parsed and bounded)",
+          "vrt-sql/src/queue.rs (visible_at = now + delaySecs*1000)"
         ]
       },
       "owner": "queues",
@@ -3661,8 +3936,8 @@
           "https://developers.cloudflare.com/queues/configuration/javascript-apis/#queuesendoptions (delaySeconds 0 explicitly prevents a delay)",
           "https://developers.cloudflare.com/queues/configuration/producer-configuration/ (delivery_delay is the queue-level default delay)",
           "snapshot-protocol/src/compute_desired.rs (QueueBinding delivery_delay_seconds contract: per-message delay always wins, including 0; absent means no queue-level default)",
-          "of-local/src/project_cfg.rs (wrangler queues.producers[].delivery_delay parsed and bounded)",
-          "of-sql/src/queue.rs (visible_at = now + delaySecs*1000)"
+          "vrt-local/src/project_cfg.rs (wrangler queues.producers[].delivery_delay parsed and bounded)",
+          "vrt-sql/src/queue.rs (visible_at = now + delaySecs*1000)"
         ]
       },
       "owner": "queues",
@@ -3686,8 +3961,8 @@
           "https://developers.cloudflare.com/queues/configuration/javascript-apis/#queuesendoptions (delaySeconds 0 explicitly prevents a delay)",
           "https://developers.cloudflare.com/queues/configuration/producer-configuration/ (delivery_delay is the queue-level default delay)",
           "snapshot-protocol/src/compute_desired.rs (QueueBinding delivery_delay_seconds contract: per-message delay always wins, including 0; absent means no queue-level default)",
-          "of-local/src/project_cfg.rs (wrangler queues.producers[].delivery_delay parsed and bounded)",
-          "of-sql/src/queue.rs (visible_at = now + delaySecs*1000)"
+          "vrt-local/src/project_cfg.rs (wrangler queues.producers[].delivery_delay parsed and bounded)",
+          "vrt-sql/src/queue.rs (visible_at = now + delaySecs*1000)"
         ]
       },
       "owner": "queues",
@@ -4754,7 +5029,455 @@
       },
       "owner": "cell-controller",
       "status": "supported"
+    },
+    {
+      "id": "runtime.metrics.live-state.ack-and-restart",
+      "steps": [
+        {
+          "op": "send",
+          "n": 2
+        },
+        {
+          "op": "claim",
+          "n": 2
+        },
+        {
+          "op": "ack",
+          "expected": 2
+        },
+        {
+          "op": "reopen",
+          "expected": 2
+        }
+      ],
+      "kind": "state-sequence",
+      "layer": "rust-unit",
+      "adapter": "runtime-live-state",
+      "evidenceTest": "of-host/tests/live_instance_metrics.rs;of-sql/tests/queue_delivered_metrics.rs",
+      "basis": {
+        "kind": "pinned-protocol",
+        "ref": "of-config/system-workers/workflows/binding.of.worker.js#instanceStatusName"
+      },
+      "owner": "runtime-metrics",
+      "status": "supported"
+    },
+    {
+      "id": "runtime.metrics.live-state.complete",
+      "hex": "ff0f490a",
+      "state": 5,
+      "counts": {
+        "running": 0,
+        "waiting": 0,
+        "completed": 1,
+        "errored": 0
+      },
+      "kind": "serde-wire-input",
+      "layer": "rust-unit",
+      "adapter": "runtime-live-state",
+      "evidenceTest": "of-host/tests/live_instance_metrics.rs;of-sql/tests/queue_delivered_metrics.rs",
+      "basis": {
+        "kind": "pinned-protocol",
+        "ref": "of-config/system-workers/workflows/binding.of.worker.js#instanceStatusName"
+      },
+      "owner": "runtime-metrics",
+      "status": "supported"
+    },
+    {
+      "id": "runtime.metrics.live-state.dead-letter-is-not-delivery",
+      "steps": [
+        {
+          "op": "send",
+          "n": 1
+        },
+        {
+          "op": "claim",
+          "n": 1
+        },
+        {
+          "op": "dead",
+          "expected": 0
+        },
+        {
+          "op": "reopen",
+          "expected": 0
+        }
+      ],
+      "kind": "state-sequence",
+      "layer": "rust-unit",
+      "adapter": "runtime-live-state",
+      "evidenceTest": "of-host/tests/live_instance_metrics.rs;of-sql/tests/queue_delivered_metrics.rs",
+      "basis": {
+        "kind": "pinned-protocol",
+        "ref": "of-config/system-workers/workflows/binding.of.worker.js#instanceStatusName"
+      },
+      "owner": "runtime-metrics",
+      "status": "supported"
+    },
+    {
+      "id": "runtime.metrics.live-state.duplicate-ack",
+      "steps": [
+        {
+          "op": "send",
+          "n": 1
+        },
+        {
+          "op": "claim",
+          "n": 1
+        },
+        {
+          "op": "ack",
+          "expected": 1
+        },
+        {
+          "op": "ack",
+          "reject": true,
+          "expected": 1
+        },
+        {
+          "op": "reopen",
+          "expected": 1
+        }
+      ],
+      "kind": "state-sequence",
+      "layer": "rust-unit",
+      "adapter": "runtime-live-state",
+      "evidenceTest": "of-host/tests/live_instance_metrics.rs;of-sql/tests/queue_delivered_metrics.rs",
+      "basis": {
+        "kind": "pinned-protocol",
+        "ref": "of-config/system-workers/workflows/binding.of.worker.js#instanceStatusName"
+      },
+      "owner": "runtime-metrics",
+      "status": "supported"
+    },
+    {
+      "id": "runtime.metrics.live-state.errored",
+      "hex": "ff0f4906",
+      "state": 3,
+      "counts": {
+        "running": 0,
+        "waiting": 0,
+        "completed": 0,
+        "errored": 1
+      },
+      "kind": "serde-wire-input",
+      "layer": "rust-unit",
+      "adapter": "runtime-live-state",
+      "evidenceTest": "of-host/tests/live_instance_metrics.rs;of-sql/tests/queue_delivered_metrics.rs",
+      "basis": {
+        "kind": "pinned-protocol",
+        "ref": "of-config/system-workers/workflows/binding.of.worker.js#instanceStatusName"
+      },
+      "owner": "runtime-metrics",
+      "status": "supported"
+    },
+    {
+      "id": "runtime.metrics.live-state.negative",
+      "hex": "ff0f4901",
+      "reject": true,
+      "kind": "serde-wire-input",
+      "layer": "rust-unit",
+      "adapter": "runtime-live-state",
+      "evidenceTest": "of-host/tests/live_instance_metrics.rs;of-sql/tests/queue_delivered_metrics.rs",
+      "basis": {
+        "kind": "pinned-protocol",
+        "ref": "of-config/system-workers/workflows/binding.of.worker.js#instanceStatusName"
+      },
+      "owner": "runtime-metrics",
+      "status": "supported"
+    },
+    {
+      "id": "runtime.metrics.live-state.partial-batch-rolls-back",
+      "steps": [
+        {
+          "op": "send",
+          "n": 2
+        },
+        {
+          "op": "claim",
+          "n": 2
+        },
+        {
+          "op": "invalid-ack",
+          "reject": true,
+          "expected": 0
+        },
+        {
+          "op": "ack",
+          "expected": 2
+        }
+      ],
+      "kind": "state-sequence",
+      "layer": "rust-unit",
+      "adapter": "runtime-live-state",
+      "evidenceTest": "of-host/tests/live_instance_metrics.rs;of-sql/tests/queue_delivered_metrics.rs",
+      "basis": {
+        "kind": "pinned-protocol",
+        "ref": "of-config/system-workers/workflows/binding.of.worker.js#instanceStatusName"
+      },
+      "owner": "runtime-metrics",
+      "status": "supported"
+    },
+    {
+      "id": "runtime.metrics.live-state.paused",
+      "hex": "ff0f4904",
+      "state": 2,
+      "counts": {
+        "running": 0,
+        "waiting": 0,
+        "completed": 0,
+        "errored": 0
+      },
+      "kind": "serde-wire-input",
+      "layer": "rust-unit",
+      "adapter": "runtime-live-state",
+      "evidenceTest": "of-host/tests/live_instance_metrics.rs;of-sql/tests/queue_delivered_metrics.rs",
+      "basis": {
+        "kind": "pinned-protocol",
+        "ref": "of-config/system-workers/workflows/binding.of.worker.js#instanceStatusName"
+      },
+      "owner": "runtime-metrics",
+      "status": "supported"
+    },
+    {
+      "id": "runtime.metrics.live-state.queued",
+      "hex": "ff0f4900",
+      "state": 0,
+      "counts": {
+        "running": 0,
+        "waiting": 0,
+        "completed": 0,
+        "errored": 0
+      },
+      "kind": "serde-wire-input",
+      "layer": "rust-unit",
+      "adapter": "runtime-live-state",
+      "evidenceTest": "of-host/tests/live_instance_metrics.rs;of-sql/tests/queue_delivered_metrics.rs",
+      "basis": {
+        "kind": "pinned-protocol",
+        "ref": "of-config/system-workers/workflows/binding.of.worker.js#instanceStatusName"
+      },
+      "owner": "runtime-metrics",
+      "status": "supported"
+    },
+    {
+      "id": "runtime.metrics.live-state.retry-is-not-delivery",
+      "steps": [
+        {
+          "op": "send",
+          "n": 1
+        },
+        {
+          "op": "claim",
+          "n": 1
+        },
+        {
+          "op": "retry",
+          "expected": 0
+        },
+        {
+          "op": "claim",
+          "n": 1
+        },
+        {
+          "op": "ack",
+          "expected": 1
+        }
+      ],
+      "kind": "state-sequence",
+      "layer": "rust-unit",
+      "adapter": "runtime-live-state",
+      "evidenceTest": "of-host/tests/live_instance_metrics.rs;of-sql/tests/queue_delivered_metrics.rs",
+      "basis": {
+        "kind": "pinned-protocol",
+        "ref": "of-config/system-workers/workflows/binding.of.worker.js#instanceStatusName"
+      },
+      "owner": "runtime-metrics",
+      "status": "supported"
+    },
+    {
+      "id": "runtime.metrics.live-state.running",
+      "hex": "ff0f4902",
+      "state": 1,
+      "counts": {
+        "running": 1,
+        "waiting": 0,
+        "completed": 0,
+        "errored": 0
+      },
+      "kind": "serde-wire-input",
+      "layer": "rust-unit",
+      "adapter": "runtime-live-state",
+      "evidenceTest": "of-host/tests/live_instance_metrics.rs;of-sql/tests/queue_delivered_metrics.rs",
+      "basis": {
+        "kind": "pinned-protocol",
+        "ref": "of-config/system-workers/workflows/binding.of.worker.js#instanceStatusName"
+      },
+      "owner": "runtime-metrics",
+      "status": "supported"
+    },
+    {
+      "id": "runtime.metrics.live-state.stale-lease",
+      "steps": [
+        {
+          "op": "send",
+          "n": 1
+        },
+        {
+          "op": "claim",
+          "n": 1
+        },
+        {
+          "op": "advance",
+          "ms": 30001
+        },
+        {
+          "op": "ack",
+          "reject": true,
+          "expected": 0
+        },
+        {
+          "op": "claim",
+          "n": 1
+        },
+        {
+          "op": "ack",
+          "expected": 1
+        }
+      ],
+      "kind": "state-sequence",
+      "layer": "rust-unit",
+      "adapter": "runtime-live-state",
+      "evidenceTest": "of-host/tests/live_instance_metrics.rs;of-sql/tests/queue_delivered_metrics.rs",
+      "basis": {
+        "kind": "pinned-protocol",
+        "ref": "of-config/system-workers/workflows/binding.of.worker.js#instanceStatusName"
+      },
+      "owner": "runtime-metrics",
+      "status": "supported"
+    },
+    {
+      "id": "runtime.metrics.live-state.terminated",
+      "hex": "ff0f4908",
+      "state": 4,
+      "counts": {
+        "running": 0,
+        "waiting": 0,
+        "completed": 0,
+        "errored": 0
+      },
+      "kind": "serde-wire-input",
+      "layer": "rust-unit",
+      "adapter": "runtime-live-state",
+      "evidenceTest": "of-host/tests/live_instance_metrics.rs;of-sql/tests/queue_delivered_metrics.rs",
+      "basis": {
+        "kind": "pinned-protocol",
+        "ref": "of-config/system-workers/workflows/binding.of.worker.js#instanceStatusName"
+      },
+      "owner": "runtime-metrics",
+      "status": "supported"
+    },
+    {
+      "id": "runtime.metrics.live-state.trailing",
+      "hex": "ff0f490200",
+      "reject": true,
+      "kind": "serde-wire-input",
+      "layer": "rust-unit",
+      "adapter": "runtime-live-state",
+      "evidenceTest": "of-host/tests/live_instance_metrics.rs;of-sql/tests/queue_delivered_metrics.rs",
+      "basis": {
+        "kind": "pinned-protocol",
+        "ref": "of-config/system-workers/workflows/binding.of.worker.js#instanceStatusName"
+      },
+      "owner": "runtime-metrics",
+      "status": "supported"
+    },
+    {
+      "id": "runtime.metrics.live-state.truncated",
+      "hex": "ff0f49",
+      "reject": true,
+      "kind": "serde-wire-input",
+      "layer": "rust-unit",
+      "adapter": "runtime-live-state",
+      "evidenceTest": "of-host/tests/live_instance_metrics.rs;of-sql/tests/queue_delivered_metrics.rs",
+      "basis": {
+        "kind": "pinned-protocol",
+        "ref": "of-config/system-workers/workflows/binding.of.worker.js#instanceStatusName"
+      },
+      "owner": "runtime-metrics",
+      "status": "supported"
+    },
+    {
+      "id": "runtime.metrics.live-state.unknown",
+      "hex": "ff0f4910",
+      "reject": true,
+      "kind": "serde-wire-input",
+      "layer": "rust-unit",
+      "adapter": "runtime-live-state",
+      "evidenceTest": "of-host/tests/live_instance_metrics.rs;of-sql/tests/queue_delivered_metrics.rs",
+      "basis": {
+        "kind": "pinned-protocol",
+        "ref": "of-config/system-workers/workflows/binding.of.worker.js#instanceStatusName"
+      },
+      "owner": "runtime-metrics",
+      "status": "supported"
+    },
+    {
+      "id": "runtime.metrics.live-state.version-drift",
+      "hex": "ff104902",
+      "reject": true,
+      "kind": "serde-wire-input",
+      "layer": "rust-unit",
+      "adapter": "runtime-live-state",
+      "evidenceTest": "of-host/tests/live_instance_metrics.rs;of-sql/tests/queue_delivered_metrics.rs",
+      "basis": {
+        "kind": "pinned-protocol",
+        "ref": "of-config/system-workers/workflows/binding.of.worker.js#instanceStatusName"
+      },
+      "owner": "runtime-metrics",
+      "status": "supported"
+    },
+    {
+      "id": "runtime.metrics.live-state.waiting",
+      "hex": "ff0f490e",
+      "state": 7,
+      "counts": {
+        "running": 0,
+        "waiting": 1,
+        "completed": 0,
+        "errored": 0
+      },
+      "kind": "serde-wire-input",
+      "layer": "rust-unit",
+      "adapter": "runtime-live-state",
+      "evidenceTest": "of-host/tests/live_instance_metrics.rs;of-sql/tests/queue_delivered_metrics.rs",
+      "basis": {
+        "kind": "pinned-protocol",
+        "ref": "of-config/system-workers/workflows/binding.of.worker.js#instanceStatusName"
+      },
+      "owner": "runtime-metrics",
+      "status": "supported"
+    },
+    {
+      "id": "runtime.metrics.live-state.waitingForPause",
+      "hex": "ff0f490c",
+      "state": 6,
+      "counts": {
+        "running": 0,
+        "waiting": 0,
+        "completed": 0,
+        "errored": 0
+      },
+      "kind": "serde-wire-input",
+      "layer": "rust-unit",
+      "adapter": "runtime-live-state",
+      "evidenceTest": "of-host/tests/live_instance_metrics.rs;of-sql/tests/queue_delivered_metrics.rs",
+      "basis": {
+        "kind": "pinned-protocol",
+        "ref": "of-config/system-workers/workflows/binding.of.worker.js#instanceStatusName"
+      },
+      "owner": "runtime-metrics",
+      "status": "supported"
     }
   ],
-  "planDigest": "403acb58894747d46ef0a7718a1efe656185226c4213782dd2bf08c9164fa85d"
+  "planDigest": "714dd354c49b2ee7eb0bb5fa7ccac2ae8428f626e679d5ea0f6ad6d6a6b873c5"
 }

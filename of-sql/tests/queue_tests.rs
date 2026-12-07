@@ -1903,3 +1903,88 @@ async fn http_dlq_visibility_expiry_forwards_after_service_restart_without_sourc
         0
     );
 }
+
+#[tokio::test]
+async fn ack_persistence_failure_preserves_message_and_delivered_counter() {
+    let tmp = TempDir::new().unwrap();
+    let store = Arc::new(MemoryStore::new());
+    let reg = Arc::new(
+        EngineRegistry::new(tmp.path().join("dbs")).with_persisters(pair(
+            store.clone(),
+            PersistConfig {
+                lease_ms: 10_000,
+                clock_skew_margin_ms: 500,
+                holder: "h1".into(),
+                checkpoint_every_commits: 0,
+                retention_ms: 60_000,
+                snapshot_max_bytes: 1 << 30,
+            },
+            Arc::new(SystemClock),
+            &tmp.path().join("dbs"),
+        )),
+    );
+    let be = SqliteQueueBackend::new(reg.clone());
+    let q = qid();
+    assert!(be.send(&q, &[msg(b"ok", "text")], NOW).await.is_ok());
+    let claimed = be
+        .claim(&q, "holder", 300000, 1, None, 60000, NOW)
+        .await
+        .unwrap();
+    assert_eq!(be.metrics(&q, NOW).await.unwrap().delivered_count, 0);
+    store.inject_put_failures(vec![StoreError::Unavailable {
+        retryable: true,
+        reason: "injected ACK persistence failure".into(),
+    }]);
+    let err = be
+        .ack(
+            &q,
+            &claimed.lease_id,
+            &[claimed.messages[0].id.clone()],
+            NOW,
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            err,
+            QueueError::Unavailable {
+                retryable: true,
+                ..
+            } | QueueError::Fenced(_)
+        ),
+        "{err:?}"
+    );
+    // Crash semantics: the h1 process vanishes -- the engine's drop releases the flock (the manifest lease
+    // is not released; it expires naturally as h2 advances the clock = the takeover path).
+    drop(be);
+    drop(reg);
+    // h2's clock advances past h1's lease expiry (crash takeover path) -> take over immediately.
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64;
+    let clock2: Arc<dyn Clock> = Arc::new(TestClock::new(now_ms + 11_000));
+    // After the new engine takes over: only the first ok message, p1/p2 are absent.
+    let reg2 = Arc::new(
+        EngineRegistry::new(tmp.path().join("dbs")).with_persisters(pair(
+            store.clone(),
+            PersistConfig {
+                lease_ms: 10_000,
+                clock_skew_margin_ms: 500,
+                holder: "h2".into(),
+                checkpoint_every_commits: 0,
+                retention_ms: 60_000,
+                snapshot_max_bytes: 1 << 30,
+            },
+            clock2,
+            &tmp.path().join("dbs"),
+        )),
+    );
+    let be2 = SqliteQueueBackend::new(reg2);
+    let m = be2.metrics(&q, NOW).await.unwrap();
+    assert_eq!(m.backlog_count, 1, "a failed ACK must not lose the message");
+    assert_eq!(
+        m.delivered_count, 0,
+        "a failed ACK must not become a delivery"
+    );
+}

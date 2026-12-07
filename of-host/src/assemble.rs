@@ -1214,7 +1214,7 @@ impl Assembler {
             }) {
                 images_endpoints.insert(
                     worker.worker_id.clone(),
-                    WorkerEndpoint::Unix(vrt_securefs::socket_path(
+                    WorkerEndpoint::Unix(of_securefs::socket_path(
                         &socket_dir,
                         &format!("{}-images", worker.worker_id),
                     )),

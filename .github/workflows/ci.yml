@@ -100,12 +100,24 @@ jobs:
   contract-matrix:
     name: Contract matrix and binding inventory
     runs-on: ubuntu-24.04
-    timeout-minutes: 10
+    timeout-minutes: 45
+    env:
+      CARGO_INCREMENTAL: '0'
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_PROFILE_TEST_DEBUG: '0'
     steps:
       - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 9.15.3
       - uses: actions/setup-node@v5
         with:
           node-version: '24.22.1'
+      - run: pnpm install --frozen-lockfile
+      - name: Fetch locked Rust dependencies before offline contract checks
+        run: cargo fetch --locked
       - name: Check deterministic runtime plan, inventory, and drift anchors
         run: npm run test:contract-matrix
 

@@ -5,7 +5,7 @@
  */
 import fs from 'node:fs'
 import path from 'node:path'
-import { execFileSync } from 'node:child_process'
+import { createHash } from 'node:crypto'
 
 const root = process.cwd()
 const sourcePath = path.join(root, 'snapshot-protocol/src/compute_desired.rs')
@@ -65,7 +65,7 @@ const enums = blocks('enum').map(({ name, attrs, body }) => ({
 const snapshot = {
   schemaVersion: 1,
   source: 'snapshot-protocol/src/compute_desired.rs',
-  sourceRevision: execFileSync('git', ['rev-parse', 'HEAD'], { cwd: root, encoding: 'utf8' }).trim(),
+  sourceSha256: createHash('sha256').update(source).digest('hex'),
   structs: structs.sort((a, b) => a.name.localeCompare(b.name)),
   enums: enums.sort((a, b) => a.name.localeCompare(b.name)),
 }

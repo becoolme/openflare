@@ -1,8 +1,39 @@
 {
   "schemaVersion": 1,
   "source": "snapshot-protocol/src/compute_desired.rs",
-  "sourceRevision": "db73cc776a3968cc27f03db111cba8a73eaa0115",
+  "sourceSha256": "b07fca07baa580cc119cee2dde0a489f3026b9eb3026799619805980fcf9072c",
   "structs": [
+    {
+      "name": "AiBinding",
+      "fields": [
+        {
+          "name": "name",
+          "wireName": "name",
+          "type": "String",
+          "optional": false,
+          "serde": {
+            "renames": [],
+            "defaults": false,
+            "skipSerializingIf": [],
+            "denyUnknownFields": false,
+            "tag": null
+          }
+        },
+        {
+          "name": "permissions",
+          "wireName": "permissions",
+          "type": "BindingPermissions",
+          "optional": false,
+          "serde": {
+            "renames": [],
+            "defaults": false,
+            "skipSerializingIf": [],
+            "denyUnknownFields": false,
+            "tag": null
+          }
+        }
+      ]
+    },
     {
       "name": "AnalyticsEngineBinding",
       "fields": [
@@ -322,6 +353,80 @@
             "denyUnknownFields": false,
             "tag": null
           }
+        },
+        {
+          "name": "container_deletions",
+          "wireName": "containerDeletions",
+          "type": "Vec<ContainerDeletionDesired>",
+          "optional": false,
+          "serde": {
+            "renames": [],
+            "defaults": true,
+            "skipSerializingIf": [
+              "Vec::is_empty"
+            ],
+            "denyUnknownFields": false,
+            "tag": null
+          }
+        }
+      ]
+    },
+    {
+      "name": "ContainerDeletionDesired",
+      "fields": [
+        {
+          "name": "tenant_id",
+          "wireName": "tenantId",
+          "type": "String",
+          "optional": false,
+          "serde": {
+            "renames": [],
+            "defaults": false,
+            "skipSerializingIf": [],
+            "denyUnknownFields": false,
+            "tag": null
+          }
+        },
+        {
+          "name": "container_id",
+          "wireName": "containerId",
+          "type": "String",
+          "optional": false,
+          "serde": {
+            "renames": [],
+            "defaults": false,
+            "skipSerializingIf": [],
+            "denyUnknownFields": false,
+            "tag": null
+          }
+        },
+        {
+          "name": "volume_id",
+          "wireName": "volumeId",
+          "type": "Option<String>",
+          "optional": true,
+          "serde": {
+            "renames": [],
+            "defaults": true,
+            "skipSerializingIf": [
+              "Option::is_none"
+            ],
+            "denyUnknownFields": false,
+            "tag": null
+          }
+        },
+        {
+          "name": "revision",
+          "wireName": "revision",
+          "type": "u64",
+          "optional": false,
+          "serde": {
+            "renames": [],
+            "defaults": false,
+            "skipSerializingIf": [],
+            "denyUnknownFields": false,
+            "tag": null
+          }
         }
       ]
     },
@@ -432,6 +537,167 @@
       ]
     },
     {
+      "name": "ContainerEnvDesired",
+      "fields": [
+        {
+          "name": "name",
+          "wireName": "name",
+          "type": "String",
+          "optional": false,
+          "serde": {
+            "renames": [],
+            "defaults": false,
+            "skipSerializingIf": [],
+            "denyUnknownFields": false,
+            "tag": null
+          }
+        },
+        {
+          "name": "value",
+          "wireName": "value",
+          "type": "Option<String>",
+          "optional": true,
+          "serde": {
+            "renames": [],
+            "defaults": true,
+            "skipSerializingIf": [
+              "Option::is_none"
+            ],
+            "denyUnknownFields": false,
+            "tag": null
+          }
+        },
+        {
+          "name": "secret_ref",
+          "wireName": "secretRef",
+          "type": "Option<String>",
+          "optional": true,
+          "serde": {
+            "renames": [],
+            "defaults": true,
+            "skipSerializingIf": [
+              "Option::is_none"
+            ],
+            "denyUnknownFields": false,
+            "tag": null
+          }
+        },
+        {
+          "name": "as_file",
+          "wireName": "asFile",
+          "type": "bool",
+          "optional": false,
+          "serde": {
+            "renames": [],
+            "defaults": true,
+            "skipSerializingIf": [
+              "is_false"
+            ],
+            "denyUnknownFields": false,
+            "tag": null
+          }
+        }
+      ]
+    },
+    {
+      "name": "ContainerHealthCheckDesired",
+      "fields": [
+        {
+          "name": "kind",
+          "wireName": "kind",
+          "type": "HealthCheckKind",
+          "optional": false,
+          "serde": {
+            "renames": [],
+            "defaults": false,
+            "skipSerializingIf": [],
+            "denyUnknownFields": false,
+            "tag": null
+          }
+        },
+        {
+          "name": "port_name",
+          "wireName": "portName",
+          "type": "String",
+          "optional": false,
+          "serde": {
+            "renames": [],
+            "defaults": false,
+            "skipSerializingIf": [],
+            "denyUnknownFields": false,
+            "tag": null
+          }
+        },
+        {
+          "name": "path",
+          "wireName": "path",
+          "type": "Option<String>",
+          "optional": true,
+          "serde": {
+            "renames": [],
+            "defaults": true,
+            "skipSerializingIf": [
+              "Option::is_none"
+            ],
+            "denyUnknownFields": false,
+            "tag": null
+          }
+        },
+        {
+          "name": "interval_secs",
+          "wireName": "intervalSecs",
+          "type": "u32",
+          "optional": false,
+          "serde": {
+            "renames": [],
+            "defaults": false,
+            "skipSerializingIf": [],
+            "denyUnknownFields": false,
+            "tag": null
+          }
+        },
+        {
+          "name": "timeout_secs",
+          "wireName": "timeoutSecs",
+          "type": "u32",
+          "optional": false,
+          "serde": {
+            "renames": [],
+            "defaults": false,
+            "skipSerializingIf": [],
+            "denyUnknownFields": false,
+            "tag": null
+          }
+        },
+        {
+          "name": "retries",
+          "wireName": "retries",
+          "type": "u32",
+          "optional": false,
+          "serde": {
+            "renames": [],
+            "defaults": false,
+            "skipSerializingIf": [],
+            "denyUnknownFields": false,
+            "tag": null
+          }
+        },
+        {
+          "name": "start_period_secs",
+          "wireName": "startPeriodSecs",
+          "type": "u32",
+          "optional": false,
+          "serde": {
+            "renames": [],
+            "defaults": false,
+            "skipSerializingIf": [],
+            "denyUnknownFields": false,
+            "tag": null
+          }
+        }
+      ]
+    },
+    {
       "name": "ContainerInstanceDesired",
       "fields": [
         {
@@ -515,6 +781,171 @@
             "skipSerializingIf": [
               "Option::is_none"
             ],
+            "denyUnknownFields": false,
+            "tag": null
+          }
+        }
+      ]
+    },
+    {
+      "name": "ContainerPortDesired",
+      "fields": [
+        {
+          "name": "name",
+          "wireName": "name",
+          "type": "String",
+          "optional": false,
+          "serde": {
+            "renames": [],
+            "defaults": false,
+            "skipSerializingIf": [],
+            "denyUnknownFields": false,
+            "tag": null
+          }
+        },
+        {
+          "name": "container_port",
+          "wireName": "containerPort",
+          "type": "u16",
+          "optional": false,
+          "serde": {
+            "renames": [],
+            "defaults": false,
+            "skipSerializingIf": [],
+            "denyUnknownFields": false,
+            "tag": null
+          }
+        },
+        {
+          "name": "protocol",
+          "wireName": "protocol",
+          "type": "ContainerPortProtocol",
+          "optional": false,
+          "serde": {
+            "renames": [],
+            "defaults": false,
+            "skipSerializingIf": [],
+            "denyUnknownFields": false,
+            "tag": null
+          }
+        }
+      ]
+    },
+    {
+      "name": "ContainerRouteDesired",
+      "fields": [
+        {
+          "name": "hostname",
+          "wireName": "hostname",
+          "type": "String",
+          "optional": false,
+          "serde": {
+            "renames": [],
+            "defaults": false,
+            "skipSerializingIf": [],
+            "denyUnknownFields": false,
+            "tag": null
+          }
+        },
+        {
+          "name": "port_name",
+          "wireName": "portName",
+          "type": "String",
+          "optional": false,
+          "serde": {
+            "renames": [],
+            "defaults": false,
+            "skipSerializingIf": [],
+            "denyUnknownFields": false,
+            "tag": null
+          }
+        }
+      ]
+    },
+    {
+      "name": "ContainerServiceBinding",
+      "fields": [
+        {
+          "name": "name",
+          "wireName": "name",
+          "type": "String",
+          "optional": false,
+          "serde": {
+            "renames": [],
+            "defaults": false,
+            "skipSerializingIf": [],
+            "denyUnknownFields": false,
+            "tag": null
+          }
+        },
+        {
+          "name": "container_id",
+          "wireName": "containerId",
+          "type": "String",
+          "optional": false,
+          "serde": {
+            "renames": [],
+            "defaults": false,
+            "skipSerializingIf": [],
+            "denyUnknownFields": false,
+            "tag": null
+          }
+        },
+        {
+          "name": "port_name",
+          "wireName": "portName",
+          "type": "Option<String>",
+          "optional": true,
+          "serde": {
+            "renames": [],
+            "defaults": true,
+            "skipSerializingIf": [
+              "Option::is_none"
+            ],
+            "denyUnknownFields": false,
+            "tag": null
+          }
+        }
+      ]
+    },
+    {
+      "name": "ContainerVolumeDesired",
+      "fields": [
+        {
+          "name": "volume_id",
+          "wireName": "volumeId",
+          "type": "String",
+          "optional": false,
+          "serde": {
+            "renames": [],
+            "defaults": false,
+            "skipSerializingIf": [],
+            "denyUnknownFields": false,
+            "tag": null
+          }
+        },
+        {
+          "name": "mount_path",
+          "wireName": "mountPath",
+          "type": "String",
+          "optional": false,
+          "serde": {
+            "renames": [],
+            "defaults": false,
+            "skipSerializingIf": [],
+            "denyUnknownFields": false,
+            "tag": null
+          }
+        },
+        {
+          "name": "read_only",
+          "wireName": "readOnly",
+          "type": "bool",
+          "optional": false,
+          "serde": {
+            "renames": [],
+            "defaults": true,
+            "skipSerializingIf": [],
             "denyUnknownFields": false,
             "tag": null
           }
@@ -618,6 +1049,21 @@
             "renames": [],
             "defaults": false,
             "skipSerializingIf": [],
+            "denyUnknownFields": false,
+            "tag": null
+          }
+        },
+        {
+          "name": "query_insights",
+          "wireName": "queryInsights",
+          "type": "bool",
+          "optional": false,
+          "serde": {
+            "renames": [],
+            "defaults": true,
+            "skipSerializingIf": [
+              "std::ops::Not::not"
+            ],
             "denyUnknownFields": false,
             "tag": null
           }
@@ -1017,6 +1463,37 @@
           "name": "permissions",
           "wireName": "permissions",
           "type": "BindingPermissions",
+          "optional": false,
+          "serde": {
+            "renames": [],
+            "defaults": false,
+            "skipSerializingIf": [],
+            "denyUnknownFields": false,
+            "tag": null
+          }
+        }
+      ]
+    },
+    {
+      "name": "NetworkDesired",
+      "fields": [
+        {
+          "name": "network_id",
+          "wireName": "networkId",
+          "type": "String",
+          "optional": false,
+          "serde": {
+            "renames": [],
+            "defaults": false,
+            "skipSerializingIf": [],
+            "denyUnknownFields": false,
+            "tag": null
+          }
+        },
+        {
+          "name": "egress",
+          "wireName": "egress",
+          "type": "EgressMode",
           "optional": false,
           "serde": {
             "renames": [],
@@ -1697,6 +2174,248 @@
       ]
     },
     {
+      "name": "StandaloneContainerDesired",
+      "fields": [
+        {
+          "name": "container_id",
+          "wireName": "containerId",
+          "type": "String",
+          "optional": false,
+          "serde": {
+            "renames": [],
+            "defaults": false,
+            "skipSerializingIf": [],
+            "denyUnknownFields": false,
+            "tag": null
+          }
+        },
+        {
+          "name": "name",
+          "wireName": "name",
+          "type": "String",
+          "optional": false,
+          "serde": {
+            "renames": [],
+            "defaults": false,
+            "skipSerializingIf": [],
+            "denyUnknownFields": false,
+            "tag": null
+          }
+        },
+        {
+          "name": "network_id",
+          "wireName": "networkId",
+          "type": "String",
+          "optional": false,
+          "serde": {
+            "renames": [],
+            "defaults": false,
+            "skipSerializingIf": [],
+            "denyUnknownFields": false,
+            "tag": null
+          }
+        },
+        {
+          "name": "deployment_id",
+          "wireName": "deploymentId",
+          "type": "String",
+          "optional": false,
+          "serde": {
+            "renames": [],
+            "defaults": false,
+            "skipSerializingIf": [],
+            "denyUnknownFields": false,
+            "tag": null
+          }
+        },
+        {
+          "name": "image",
+          "wireName": "image",
+          "type": "String",
+          "optional": false,
+          "serde": {
+            "renames": [],
+            "defaults": false,
+            "skipSerializingIf": [],
+            "denyUnknownFields": false,
+            "tag": null
+          }
+        },
+        {
+          "name": "image_credential_ref",
+          "wireName": "imageCredentialRef",
+          "type": "Option<String>",
+          "optional": true,
+          "serde": {
+            "renames": [],
+            "defaults": true,
+            "skipSerializingIf": [
+              "Option::is_none"
+            ],
+            "denyUnknownFields": false,
+            "tag": null
+          }
+        },
+        {
+          "name": "command",
+          "wireName": "command",
+          "type": "Option<Vec<String>>",
+          "optional": true,
+          "serde": {
+            "renames": [],
+            "defaults": true,
+            "skipSerializingIf": [
+              "Option::is_none"
+            ],
+            "denyUnknownFields": false,
+            "tag": null
+          }
+        },
+        {
+          "name": "args",
+          "wireName": "args",
+          "type": "Option<Vec<String>>",
+          "optional": true,
+          "serde": {
+            "renames": [],
+            "defaults": true,
+            "skipSerializingIf": [
+              "Option::is_none"
+            ],
+            "denyUnknownFields": false,
+            "tag": null
+          }
+        },
+        {
+          "name": "env",
+          "wireName": "env",
+          "type": "Vec<ContainerEnvDesired>",
+          "optional": false,
+          "serde": {
+            "renames": [],
+            "defaults": true,
+            "skipSerializingIf": [
+              "Vec::is_empty"
+            ],
+            "denyUnknownFields": false,
+            "tag": null
+          }
+        },
+        {
+          "name": "ports",
+          "wireName": "ports",
+          "type": "Vec<ContainerPortDesired>",
+          "optional": false,
+          "serde": {
+            "renames": [],
+            "defaults": false,
+            "skipSerializingIf": [],
+            "denyUnknownFields": false,
+            "tag": null
+          }
+        },
+        {
+          "name": "routes",
+          "wireName": "routes",
+          "type": "Vec<ContainerRouteDesired>",
+          "optional": false,
+          "serde": {
+            "renames": [],
+            "defaults": true,
+            "skipSerializingIf": [
+              "Vec::is_empty"
+            ],
+            "denyUnknownFields": false,
+            "tag": null
+          }
+        },
+        {
+          "name": "instance",
+          "wireName": "instance",
+          "type": "ContainerInstanceDesired",
+          "optional": false,
+          "serde": {
+            "renames": [],
+            "defaults": false,
+            "skipSerializingIf": [],
+            "denyUnknownFields": false,
+            "tag": null
+          }
+        },
+        {
+          "name": "replicas",
+          "wireName": "replicas",
+          "type": "u32",
+          "optional": false,
+          "serde": {
+            "renames": [],
+            "defaults": false,
+            "skipSerializingIf": [],
+            "denyUnknownFields": false,
+            "tag": null
+          }
+        },
+        {
+          "name": "health_check",
+          "wireName": "healthCheck",
+          "type": "Option<ContainerHealthCheckDesired>",
+          "optional": true,
+          "serde": {
+            "renames": [],
+            "defaults": true,
+            "skipSerializingIf": [
+              "Option::is_none"
+            ],
+            "denyUnknownFields": false,
+            "tag": null
+          }
+        },
+        {
+          "name": "volumes",
+          "wireName": "volumes",
+          "type": "Vec<ContainerVolumeDesired>",
+          "optional": false,
+          "serde": {
+            "renames": [],
+            "defaults": true,
+            "skipSerializingIf": [
+              "Vec::is_empty"
+            ],
+            "denyUnknownFields": false,
+            "tag": null
+          }
+        },
+        {
+          "name": "restart_policy",
+          "wireName": "restartPolicy",
+          "type": "ContainerRestartPolicy",
+          "optional": false,
+          "serde": {
+            "renames": [],
+            "defaults": false,
+            "skipSerializingIf": [],
+            "denyUnknownFields": false,
+            "tag": null
+          }
+        },
+        {
+          "name": "readonly_rootfs",
+          "wireName": "readonlyRootfs",
+          "type": "bool",
+          "optional": false,
+          "serde": {
+            "renames": [],
+            "defaults": true,
+            "skipSerializingIf": [
+              "is_false"
+            ],
+            "denyUnknownFields": false,
+            "tag": null
+          }
+        }
+      ]
+    },
+    {
       "name": "TailConsumerDesired",
       "fields": [
         {
@@ -1747,6 +2466,36 @@
           "name": "flagship_apps",
           "wireName": "flagshipApps",
           "type": "Vec<FlagshipAppDesired>",
+          "optional": false,
+          "serde": {
+            "renames": [],
+            "defaults": true,
+            "skipSerializingIf": [
+              "Vec::is_empty"
+            ],
+            "denyUnknownFields": false,
+            "tag": null
+          }
+        },
+        {
+          "name": "networks",
+          "wireName": "networks",
+          "type": "Vec<NetworkDesired>",
+          "optional": false,
+          "serde": {
+            "renames": [],
+            "defaults": true,
+            "skipSerializingIf": [
+              "Vec::is_empty"
+            ],
+            "denyUnknownFields": false,
+            "tag": null
+          }
+        },
+        {
+          "name": "standalone_containers",
+          "wireName": "standaloneContainers",
+          "type": "Vec<StandaloneContainerDesired>",
           "optional": false,
           "serde": {
             "renames": [],
@@ -2221,6 +2970,21 @@
             "denyUnknownFields": false,
             "tag": null
           }
+        },
+        {
+          "name": "network_id",
+          "wireName": "networkId",
+          "type": "Option<String>",
+          "optional": true,
+          "serde": {
+            "renames": [],
+            "defaults": true,
+            "skipSerializingIf": [
+              "Option::is_none"
+            ],
+            "denyUnknownFields": false,
+            "tag": null
+          }
         }
       ]
     },
@@ -2438,10 +3202,6 @@
         "renames": [],
         "defaults": true,
         "skipSerializingIf": [
-          "Vec::is_empty",
-          "Vec::is_empty",
-          "Option::is_none",
-          "Option::is_none",
           "Option::is_none",
           "Vec::is_empty",
           "Vec::is_empty",
@@ -2450,6 +3210,7 @@
           "Vec::is_empty",
           "Option::is_none",
           "Vec::is_empty",
+          "Option::is_none",
           "Option::is_none",
           "Option::is_none",
           "String::is_empty",
@@ -2482,7 +3243,9 @@
         "Flagship",
         "SecretsStore",
         "VersionMetadata",
-        "Browser"
+        "Ai",
+        "Browser",
+        "ContainerService"
       ]
     },
     {
@@ -2507,6 +3270,47 @@
           "Option::is_none",
           "Option::is_none",
           "Option::is_none",
+          "Vec::is_empty",
+          "Vec::is_empty",
+          "Option::is_none",
+          "Vec::is_empty",
+          "is_false",
+          "Option::is_none",
+          "Option::is_none",
+          "is_false"
+        ],
+        "denyUnknownFields": true,
+        "tag": null
+      },
+      "name": "ContainerPortProtocol",
+      "variants": [
+        "Http"
+      ]
+    },
+    {
+      "serde": {
+        "renames": [],
+        "defaults": true,
+        "skipSerializingIf": [],
+        "denyUnknownFields": true,
+        "tag": null
+      },
+      "name": "ContainerRestartPolicy",
+      "variants": [
+        "Always",
+        "OnFailure"
+      ]
+    },
+    {
+      "serde": {
+        "renames": [],
+        "defaults": true,
+        "skipSerializingIf": [
+          "Option::is_none",
+          "Option::is_none",
+          "Option::is_none",
+          "Option::is_none",
+          "std::ops::Not::not",
           "Option::is_none",
           "Option::is_none",
           "Vec::is_empty",
@@ -2566,7 +3370,49 @@
         "PreviewVersion",
         "PreviewRoutes",
         "PreviewSideEffects",
-        "PreviewSecretBinding"
+        "PreviewSecretBinding",
+        "StandaloneContainer",
+        "NetworkScope",
+        "ContainerServiceTarget"
+      ]
+    },
+    {
+      "serde": {
+        "renames": [],
+        "defaults": true,
+        "skipSerializingIf": [
+          "Vec::is_empty",
+          "Vec::is_empty",
+          "Vec::is_empty",
+          "Vec::is_empty",
+          "Vec::is_empty",
+          "Option::is_none",
+          "Option::is_none",
+          "Option::is_none"
+        ],
+        "denyUnknownFields": true,
+        "tag": null
+      },
+      "name": "EgressMode",
+      "variants": [
+        "Internet",
+        "None"
+      ]
+    },
+    {
+      "serde": {
+        "renames": [],
+        "defaults": true,
+        "skipSerializingIf": [
+          "Option::is_none"
+        ],
+        "denyUnknownFields": true,
+        "tag": null
+      },
+      "name": "HealthCheckKind",
+      "variants": [
+        "Http",
+        "Tcp"
       ]
     },
     {

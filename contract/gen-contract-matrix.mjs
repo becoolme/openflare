@@ -56,9 +56,9 @@ for (const entry of conformance) {
   }
 }
 for (const definition of definitions) {
-  for (const row of definition.cases ?? []) cases.push({
-    ...row, id: `${definition.id}.${row.id}`, kind:'serde-wire-input',layer:'rust-unit',
-    adapter:definition.adapter,evidenceTest:definition.evidenceTest,basis:definition.basis,owner:definition.owner,status:'supported'
+  for (const row of [...(definition.cases ?? []), ...(definition.queueCases ?? [])]) cases.push({
+    ...row, id: `${definition.id}.${row.id}`, kind:row.steps?'state-sequence':'serde-wire-input',layer:'rust-unit',
+    adapter:definition.adapter,evidenceTest:definition.evidenceTest,basis:row.basis??definition.basis,owner:definition.owner,status:'supported'
   })
 
   for (const item of definition.entries ?? []) {

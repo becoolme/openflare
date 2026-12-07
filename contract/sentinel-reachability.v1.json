@@ -506,6 +506,10 @@
       {
         "field": "PgBinding.credentialRef",
         "reason": "reference keys provider-held pg-credentials.json and intentionally does not render into tenant workerd capnp; provider-artifact sentinel coverage remains separate"
+      },
+      {
+        "field": "D1Binding.queryInsights",
+        "reason": "Signed desired opt-in is consumed by cell-controller ReportPlan::from_desired to select d1_shapes, not emitted into tenant workerd capnp; positive and omitted-false cases are asserted by cell-controller report::tests::plan_derives_resources_from_desired."
       }
     ]
   }

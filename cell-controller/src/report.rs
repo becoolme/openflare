@@ -366,6 +366,8 @@ pub struct D1QueryReport {
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct QueueStats {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delivered: Option<u64>,
     pub backlog: i64,
     pub backlog_bytes: i64,
     pub oldest_message_timestamp_ms: Option<i64>,
@@ -384,7 +386,20 @@ pub struct Instance {
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
+pub struct WorkflowStateCounts {
+    pub running: u64,
+    pub waiting: u64,
+    pub completed: u64,
+    pub errored: u64,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
 pub struct InstanceSet {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_instances: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workflow_states: Option<WorkflowStateCounts>,
     /// `false` when the pod's serving desired does not declare the class.
     pub declared: bool,
     pub instances: Vec<Instance>,
@@ -1018,6 +1033,8 @@ pub struct StatsQueue {
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct OfQueueMetrics {
+    #[serde(default)]
+    pub delivered_count: Option<u64>,
     pub backlog_count: i64,
     pub backlog_bytes: i64,
     #[serde(default)]
@@ -1035,6 +1052,10 @@ pub struct OfQueueMetrics {
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct InstancesView {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_instances: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workflow_states: Option<WorkflowStateCounts>,
     pub declared: bool,
     #[serde(default)]
     pub instances: Vec<Instance>,
@@ -1089,6 +1110,14 @@ pub trait ReportIo: Send + Sync {
         pod_id: &str,
         target: &InstanceTarget,
     ) -> Result<InstancesView, String>;
+    async fn workflow_instances(
+        &self,
+        pod_id: &str,
+        target: &InstanceTarget,
+    ) -> Result<InstancesView, String> {
+        self.instances(pod_id, target).await
+    }
+
     /// Alarm scan for the persistent cell alarm index. Defaults to
     /// unsupported so older hosts/tests fail closed (class marked unknown).
     async fn alarms(&self, _pod_id: &str, _target: &InstanceTarget) -> Result<AlarmsView, String> {
@@ -1113,14 +1142,17 @@ pub trait ReportIo: Send + Sync {
 }
 
 fn instance_set(mut view: InstancesView, budget: usize) -> InstanceSet {
+    let instance_count = view.instances.len() as u64;
     let limit = budget.min(MAX_INSTANCES_PER_CLASS);
     if view.instances.len() > limit {
         view.instances.truncate(limit);
         view.truncated = true;
     }
     InstanceSet {
+        active_instances: view.active_instances,
+        workflow_states: view.workflow_states,
         declared: view.declared,
-        instance_count: view.instances.len() as u64,
+        instance_count,
         instances: view.instances,
         storage_bytes: view.storage_bytes,
         truncated: view.truncated,
@@ -1146,7 +1178,6 @@ fn shrink_report(mut report: CellReport) -> CellReport {
         {
             for set in classes.values_mut() {
                 set.instances.clear();
-                set.instance_count = 0;
                 set.truncated = true;
             }
         }
@@ -1417,6 +1448,7 @@ impl<T: ReportIo> Reporter<T> {
                                 resources.queues.insert(
                                     entry.queue_id,
                                     QueueStats {
+                                        delivered: m.delivered_count,
                                         backlog: m.backlog_count,
                                         backlog_bytes: m.backlog_bytes,
                                         oldest_message_timestamp_ms: m.oldest_message_timestamp_ms,
@@ -1468,7 +1500,7 @@ impl<T: ReportIo> Reporter<T> {
                     .push(format!("workflow {}: worker not assigned", target.name));
                 continue;
             };
-            match self.io.instances(&pod, target).await {
+            match self.io.workflow_instances(&pod, target).await {
                 Ok(view) => {
                     let set = instance_set(view, instance_budget);
                     instance_budget = instance_budget.saturating_sub(set.instances.len());
@@ -1651,35 +1683,14 @@ impl ReportIo for HttpReportIo {
         pod_id: &str,
         target: &InstanceTarget,
     ) -> Result<InstancesView, String> {
-        let url = format!("{}/v1/introspect/instances", self.pod(pod_id)?);
-        let body = serde_json::json!({
-            "tenantId": target.tenant_id,
-            "workerId": target.worker_id,
-            "classKey": target.class_key,
-        });
-        let resp = tokio::time::timeout(
-            self.timeout,
-            self.http
-                .post(&url)
-                .header("content-type", "application/json")
-                .json(&body)
-                .send(),
-        )
-        .await
-        .map_err(|_| "instances timeout".to_string())?
-        .map_err(|e| format!("instances transport: {e}"))?;
-        let status = resp.status();
-        let bytes = resp
-            .bytes()
-            .await
-            .map_err(|e| format!("instances body: {e}"))?;
-        if !status.is_success() {
-            return Err(format!("instances status {status}"));
-        }
-        if bytes.len() > MAX_INSTANCE_BYTES {
-            return Err("instances body too large".into());
-        }
-        serde_json::from_slice(&bytes).map_err(|e| format!("instances decode: {e}"))
+        self.read_instances(pod_id, target, false).await
+    }
+    async fn workflow_instances(
+        &self,
+        pod_id: &str,
+        target: &InstanceTarget,
+    ) -> Result<InstancesView, String> {
+        self.read_instances(pod_id, target, true).await
     }
 
     async fn alarms(&self, pod_id: &str, target: &InstanceTarget) -> Result<AlarmsView, String> {
@@ -1963,6 +1974,8 @@ of_tenant_memory_rss_bytes{{tenant_id="team"}} 1024
     #[test]
     fn instance_budget_truncates_and_marks_the_set() {
         let view = InstancesView {
+            active_instances: None,
+            workflow_states: None,
             declared: true,
             instances: vec![
                 Instance {
@@ -1983,7 +1996,7 @@ of_tenant_memory_rss_bytes{{tenant_id="team"}} 1024
             sampled_at_ms: 1,
         };
         let set = instance_set(view, 2);
-        assert_eq!(set.instance_count, 2);
+        assert_eq!(set.instance_count, 3);
         assert_eq!(set.instances.len(), 2);
         assert!(set.truncated);
     }
@@ -1998,16 +2011,25 @@ of_tenant_memory_rss_bytes{{tenant_id="team"}} 1024
     fn shrink_report_clears_point_in_time_lists() {
         let report: CellReport =
             serde_json::from_str(include_str!("../../fixtures/of-wire/cell-report.json")).unwrap();
+        let original = report.resources.clone().unwrap();
+        let counts: Vec<u64> = original
+            .workflows
+            .values()
+            .flat_map(|m| m.values())
+            .chain(original.durable_objects.values().flat_map(|m| m.values()))
+            .map(|s| s.instance_count)
+            .collect();
         let shrunk = shrink_report(report);
         let resources = shrunk.resources.unwrap();
-        for set in resources
+        for (i, set) in resources
             .workflows
             .values()
             .flat_map(|m| m.values())
             .chain(resources.durable_objects.values().flat_map(|m| m.values()))
+            .enumerate()
         {
             assert!(set.instances.is_empty());
-            assert_eq!(set.instance_count, 0);
+            assert_eq!(set.instance_count, counts[i]);
             assert!(set.truncated);
         }
         for stats in resources.d1.values() {
@@ -2126,6 +2148,8 @@ of_tenant_memory_rss_bytes{{tenant_id="team"}} 1024
             _target: &InstanceTarget,
         ) -> Result<InstancesView, String> {
             Ok(InstancesView {
+                active_instances: None,
+                workflow_states: None,
                 declared: true,
                 instances: vec![Instance {
                     id: "a".repeat(64),
@@ -2183,6 +2207,7 @@ of_tenant_memory_rss_bytes{{tenant_id="team"}} 1024
                     .map(|id| StatsQueue {
                         queue_id: id.clone(),
                         metrics: Some(OfQueueMetrics {
+                            delivered_count: None,
                             backlog_count: 2,
                             backlog_bytes: 20,
                             oldest_message_timestamp_ms: Some(1000),
@@ -2790,5 +2815,47 @@ of_tenant_memory_rss_bytes{{tenant_id="team"}} 1024
             !entry.as_object().unwrap().contains_key("queries"),
             "queries key absent rather than null: {entry}"
         );
+    }
+}
+
+impl HttpReportIo {
+    async fn read_instances(
+        &self,
+        pod_id: &str,
+        target: &InstanceTarget,
+        workflow: bool,
+    ) -> Result<InstancesView, String> {
+        let url = format!(
+            "{}/v1/introspect/instances?workflow={workflow}",
+            self.pod(pod_id)?
+        );
+        let body = serde_json::json!({
+            "tenantId": target.tenant_id,
+            "workerId": target.worker_id,
+            "classKey": target.class_key,
+        });
+        let resp = tokio::time::timeout(
+            self.timeout,
+            self.http
+                .post(&url)
+                .header("content-type", "application/json")
+                .json(&body)
+                .send(),
+        )
+        .await
+        .map_err(|_| "instances timeout".to_string())?
+        .map_err(|e| format!("instances transport: {e}"))?;
+        let status = resp.status();
+        let bytes = resp
+            .bytes()
+            .await
+            .map_err(|e| format!("instances body: {e}"))?;
+        if !status.is_success() {
+            return Err(format!("instances status {status}"));
+        }
+        if bytes.len() > MAX_INSTANCE_BYTES {
+            return Err("instances body too large".into());
+        }
+        serde_json::from_slice(&bytes).map_err(|e| format!("instances decode: {e}"))
     }
 }

@@ -12,7 +12,7 @@
 //! `DoStorageView`, never from a path in the request. A class that is not
 //! declared for that worker answers `declared:false` (not a filesystem probe).
 
-use axum::extract::State;
+use axum::extract::{Query, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::routing::post;
@@ -48,6 +48,10 @@ fn is_false(value: &bool) -> bool {
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct InstancesView {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_instances: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workflow_states: Option<crate::instance_stats::WorkflowStateCounts>,
     pub tenant_id: String,
     pub worker_id: String,
     pub class_key: String,
@@ -121,24 +125,32 @@ pub fn router(registry: Arc<TenantRegistry>) -> axum::Router {
         .with_state(registry)
 }
 
+#[derive(Deserialize, Default)]
+struct ScanMode {
+    #[serde(default)]
+    workflow: bool,
+}
+
 async fn instances(
     State(registry): State<Arc<TenantRegistry>>,
+    Query(mode): Query<ScanMode>,
     Json(query): Json<InstancesQuery>,
 ) -> Response {
-    scan_response(registry, query, false)
+    scan_response(registry, query, false, mode.workflow)
 }
 
 async fn alarms(
     State(registry): State<Arc<TenantRegistry>>,
     Json(query): Json<InstancesQuery>,
 ) -> Response {
-    scan_response(registry, query, true)
+    scan_response(registry, query, true, false)
 }
 
 fn scan_response(
     registry: Arc<TenantRegistry>,
     query: InstancesQuery,
     with_alarms: bool,
+    with_workflows: bool,
 ) -> Response {
     if !valid_tenant(&query.tenant_id)
         || !valid_worker(&query.worker_id)
@@ -165,7 +177,12 @@ fn scan_response(
     let root = match std::fs::canonicalize(&view.tenant_dir) {
         Ok(root) => root,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            return Json(empty(&query, true)).into_response()
+            let mut view = empty(&query, true);
+            if with_workflows {
+                view.workflow_states = Some(Default::default());
+                view.active_instances = None;
+            }
+            return Json(view).into_response();
         }
         Err(error) => return (
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -176,7 +193,12 @@ fn scan_response(
     let dir = match std::fs::canonicalize(&dir) {
         Ok(dir) => dir,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            return Json(empty(&query, true)).into_response()
+            let mut view = empty(&query, true);
+            if with_workflows {
+                view.workflow_states = Some(Default::default());
+                view.active_instances = None;
+            }
+            return Json(view).into_response();
         }
         Err(error) => return (
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -192,17 +214,49 @@ fn scan_response(
             .into_response();
     }
     match scan_class_dir(&dir, with_alarms) {
-        Ok((instances, storage_bytes, truncated)) => Json(InstancesView {
-            tenant_id: query.tenant_id,
-            worker_id: query.worker_id,
-            class_key: query.class_key,
-            declared: true,
-            instances,
-            storage_bytes,
-            truncated,
-            sampled_at_ms: now_ms(),
-        })
-        .into_response(),
+        Ok((mut instances, storage_bytes, truncated)) => {
+            let mut workflow_states = None;
+            if with_workflows && !truncated {
+                let mut states = crate::instance_stats::WorkflowStateCounts::default();
+                let mut live = Vec::new();
+                for instance in instances {
+                    match crate::instance_stats::workflow_state(&dir.join(format!("{}.sqlite",instance.id))) {
+                        Ok(Some(state))=>{states.observe(state);live.push(instance)},
+                        Ok(None)=>{},
+                        Err(e)=>return (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({"error":{"code":"workflow_state_unavailable","message":e}}))).into_response(),
+                    }
+                }
+                instances = live;
+                workflow_states = Some(states);
+            }
+            let pid = runtime.active_pid();
+            let active_instances = if with_workflows || with_alarms || truncated {
+                None
+            } else {
+                crate::instance_stats::active_instances(pid, &dir)
+                    .ok()
+                    .flatten()
+            };
+            let active_instances = active_instances.filter(|n| *n <= instances.len() as u64);
+            let active_instances = if runtime.active_pid() == pid {
+                active_instances
+            } else {
+                None
+            };
+            Json(InstancesView {
+                active_instances,
+                workflow_states,
+                tenant_id: query.tenant_id,
+                worker_id: query.worker_id,
+                class_key: query.class_key,
+                declared: true,
+                instances,
+                storage_bytes,
+                truncated,
+                sampled_at_ms: now_ms(),
+            })
+            .into_response()
+        }
         Err(error) => (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(serde_json::json!({"error": {"code": "scan_failed", "error": error}})),
@@ -213,6 +267,8 @@ fn scan_response(
 
 fn empty(query: &InstancesQuery, declared: bool) -> InstancesView {
     InstancesView {
+        active_instances: Some(0),
+        workflow_states: None,
         tenant_id: query.tenant_id.clone(),
         worker_id: query.worker_id.clone(),
         class_key: query.class_key.clone(),
