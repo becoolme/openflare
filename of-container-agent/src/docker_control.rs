@@ -611,6 +611,184 @@ impl DockerControl {
             .await
     }
 
+    /// `GET` whose 200 body is forwarded, de-framed, to `tx` in bounded
+    /// chunks (the bounded channel is the back-pressure). The response head
+    /// and any non-200 body stay bounded. `idle` limits every single read, so
+    /// an arbitrarily large but progressing body never times out while a
+    /// stalled one does. Returns the status; for a non-200 status nothing is
+    /// sent.
+    pub(crate) async fn stream_get(
+        &mut self,
+        path: &str,
+        idle: Duration,
+        tx: &tokio::sync::mpsc::Sender<Vec<u8>>,
+    ) -> io::Result<u16> {
+        use tokio::io::AsyncBufReadExt;
+        const CHUNK: usize = 64 * 1024;
+        const MAX_HEAD: usize = 16 * 1024;
+        let connect = UnixStream::connect(&self.upstream_path);
+        let mut stream = match tokio::time::timeout(self.connect_timeout, connect).await {
+            Ok(result) => result?,
+            Err(_) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "timed out connecting to Docker control socket",
+                ));
+            }
+        };
+        let request = format!(
+            "GET {path} HTTP/1.1\r\nHost: docker\r\nUser-Agent: of-container-agent\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"
+        );
+        stream.write_all(request.as_bytes()).await?;
+        let timed_out = || io::Error::new(io::ErrorKind::TimedOut, "Docker stream stalled");
+        let mut reader = tokio::io::BufReader::with_capacity(CHUNK, stream);
+
+        // Head, line by line, bounded.
+        let mut head = Vec::new();
+        loop {
+            let before = head.len();
+            let read = tokio::time::timeout(idle, reader.read_until(b'\n', &mut head))
+                .await
+                .map_err(|_| timed_out())??;
+            if read == 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "Docker stream closed before response head",
+                ));
+            }
+            if head.len() > MAX_HEAD {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "Docker stream response head exceeded bounded size",
+                ));
+            }
+            if &head[before..] == b"\r\n" {
+                break;
+            }
+        }
+        let status = parse_status(&head)?;
+        if status != 200 {
+            let mut rest = Vec::new();
+            let mut limited = (&mut reader).take(MAX_CONTROL_RESPONSE_BYTES as u64);
+            let _ = tokio::time::timeout(idle, limited.read_to_end(&mut rest)).await;
+            return Ok(status);
+        }
+        let head_text = std::str::from_utf8(&head)
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "response head not UTF-8"))?;
+        let mut content_length: Option<u64> = None;
+        let mut chunked = false;
+        for line in head_text.split("\r\n").skip(1) {
+            let Some((name, value)) = line.split_once(':') else {
+                continue;
+            };
+            if name.trim().eq_ignore_ascii_case("content-length") {
+                content_length = Some(value.trim().parse().map_err(|_| {
+                    io::Error::new(io::ErrorKind::InvalidData, "invalid content-length")
+                })?);
+            } else if name.trim().eq_ignore_ascii_case("transfer-encoding") {
+                if !value.trim().eq_ignore_ascii_case("chunked") {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "unsupported response transfer-encoding",
+                    ));
+                }
+                chunked = true;
+            }
+        }
+        if chunked && content_length.is_some() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "conflicting response body framing",
+            ));
+        }
+        let mut buffer = vec![0u8; CHUNK];
+        // Copies exactly `remaining` bytes (or to EOF when `None`).
+        async fn pump<R: tokio::io::AsyncRead + Unpin>(
+            reader: &mut R,
+            mut remaining: Option<u64>,
+            buffer: &mut [u8],
+            idle: Duration,
+            tx: &tokio::sync::mpsc::Sender<Vec<u8>>,
+        ) -> io::Result<()> {
+            loop {
+                let want = match remaining {
+                    Some(0) => return Ok(()),
+                    Some(left) => buffer.len().min(left as usize),
+                    None => buffer.len(),
+                };
+                let read = tokio::time::timeout(idle, reader.read(&mut buffer[..want]))
+                    .await
+                    .map_err(|_| {
+                        io::Error::new(io::ErrorKind::TimedOut, "Docker stream stalled")
+                    })??;
+                if read == 0 {
+                    return match remaining {
+                        None => Ok(()),
+                        Some(_) => Err(io::Error::new(
+                            io::ErrorKind::UnexpectedEof,
+                            "short Docker stream body",
+                        )),
+                    };
+                }
+                if let Some(left) = remaining.as_mut() {
+                    *left -= read as u64;
+                }
+                tx.send(buffer[..read].to_vec())
+                    .await
+                    .map_err(|_| io::Error::other("stream consumer went away"))?;
+            }
+        }
+        if !chunked {
+            pump(&mut reader, content_length, &mut buffer, idle, tx).await?;
+            return Ok(status);
+        }
+        loop {
+            let mut line = Vec::new();
+            let read =
+                tokio::time::timeout(idle, (&mut reader).take(1024).read_until(b'\n', &mut line))
+                    .await
+                    .map_err(|_| timed_out())??;
+            if read == 0 || !line.ends_with(b"\r\n") {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "unterminated chunk size",
+                ));
+            }
+            let text = std::str::from_utf8(&line[..line.len() - 2])
+                .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid chunk size"))?;
+            let size = u64::from_str_radix(text.split(';').next().unwrap_or_default().trim(), 16)
+                .map_err(|_| {
+                io::Error::new(io::ErrorKind::InvalidData, "invalid chunk size")
+            })?;
+            if size == 0 {
+                // Trailers (normally none) end with an empty line.
+                loop {
+                    let mut trailer = Vec::new();
+                    let read = tokio::time::timeout(
+                        idle,
+                        (&mut reader).take(8 * 1024).read_until(b'\n', &mut trailer),
+                    )
+                    .await
+                    .map_err(|_| timed_out())??;
+                    if read == 0 || trailer == b"\r\n" {
+                        return Ok(status);
+                    }
+                }
+            }
+            pump(&mut reader, Some(size), &mut buffer, idle, tx).await?;
+            let mut crlf = [0u8; 2];
+            tokio::time::timeout(idle, reader.read_exact(&mut crlf))
+                .await
+                .map_err(|_| timed_out())??;
+            if &crlf != b"\r\n" {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "chunk missing terminating CRLF",
+                ));
+            }
+        }
+    }
+
     async fn request_typed(
         &mut self,
         method: &str,

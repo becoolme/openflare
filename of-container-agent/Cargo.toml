@@ -25,6 +25,8 @@ of-config = { path = "../of-config" }
 snapshot-protocol = { path = "../snapshot-protocol" }
 of-container-gateway = { path = "../of-container-gateway", default-features = false }
 libc = "0.2"
+age = "0.11"
+zstd = "0.13"
 
 [[bin]]
 name = "of-container-agent"

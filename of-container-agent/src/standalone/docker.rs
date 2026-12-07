@@ -124,8 +124,31 @@ pub trait DockerApi: Send {
         let _ = (name, since_ns, tail);
         Ok(Some(Vec::new()))
     }
+    /// Labels of a volume; `Ok(None)` = no such volume.
+    async fn volume_labels(&mut self, name: &str) -> io::Result<Option<BTreeMap<String, String>>> {
+        let _ = name;
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "volume inspect not supported",
+        ))
+    }
+    /// Stream `GET /containers/{name}/archive?path=` (a tar of `path`,
+    /// available while the container is stopped) into `tx`.
+    async fn archive_to(
+        &mut self,
+        name: &str,
+        path: &str,
+        tx: &tokio::sync::mpsc::Sender<Vec<u8>>,
+    ) -> io::Result<()> {
+        let _ = (name, path, tx);
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "archive get not supported",
+        ))
+    }
 }
 
+#[derive(Clone)]
 pub struct RealDocker {
     control: DockerControl,
     pull_timeout: Duration,
@@ -511,6 +534,50 @@ impl DockerApi for RealDocker {
         Ok(())
     }
 
+    async fn volume_labels(&mut self, name: &str) -> io::Result<Option<BTreeMap<String, String>>> {
+        let (status, body) = self
+            .call("GET", &format!("/volumes/{}", enc(name)), None)
+            .await?;
+        match status {
+            200 => {}
+            404 => return Ok(None),
+            _ => return Err(status_error("volume inspect", status)),
+        }
+        let value = parse(&body, "volume inspect")?;
+        Ok(Some(
+            value
+                .get("Labels")
+                .and_then(Value::as_object)
+                .map(|labels| {
+                    labels
+                        .iter()
+                        .filter_map(|(k, v)| v.as_str().map(|v| (k.clone(), v.to_string())))
+                        .collect()
+                })
+                .unwrap_or_default(),
+        ))
+    }
+
+    async fn archive_to(
+        &mut self,
+        name: &str,
+        path: &str,
+        tx: &tokio::sync::mpsc::Sender<Vec<u8>>,
+    ) -> io::Result<()> {
+        let status = self
+            .control
+            .stream_get(
+                &format!("/containers/{}/archive?path={}", enc(name), enc(path)),
+                Duration::from_secs(300),
+                tx,
+            )
+            .await?;
+        if status != 200 {
+            return Err(status_error("archive get", status));
+        }
+        Ok(())
+    }
+
     async fn stats(&mut self, name: &str) -> io::Result<Option<RawStats>> {
         let (status, body) = self
             .call(
@@ -556,6 +623,12 @@ pub mod mock {
         /// Raw logs body per container (returned whatever `since` is, as
         /// Docker's inclusive `since` may repeat entries).
         pub logs: BTreeMap<String, Vec<u8>>,
+        /// Tar body served by `archive_to`, per (container, path).
+        pub archive_out: BTreeMap<(String, String), Vec<u8>>,
+        /// `archive_to` fails after sending its first chunk.
+        pub fail_archive: bool,
+        /// `archive_to` never finishes (deadline tests).
+        pub archive_hang: bool,
     }
 
     /// Shared so the test can inspect and mutate state while the runner owns
@@ -721,6 +794,47 @@ pub mod mock {
                 return Err(io::Error::other("stats failed"));
             }
             Ok(state.stats.get(name).cloned())
+        }
+        async fn volume_labels(
+            &mut self,
+            name: &str,
+        ) -> io::Result<Option<BTreeMap<String, String>>> {
+            Ok(self.state().volumes.get(name).cloned())
+        }
+        async fn archive_to(
+            &mut self,
+            name: &str,
+            path: &str,
+            tx: &tokio::sync::mpsc::Sender<Vec<u8>>,
+        ) -> io::Result<()> {
+            self.log(format!("archive-get {name} {path}"));
+            let (body, fail, hang) = {
+                let state = self.state();
+                if !state.containers.contains_key(name) {
+                    return Err(status_error("archive get", 404));
+                }
+                (
+                    state
+                        .archive_out
+                        .get(&(name.to_string(), path.to_string()))
+                        .cloned()
+                        .unwrap_or_default(),
+                    state.fail_archive,
+                    state.archive_hang,
+                )
+            };
+            if hang {
+                std::future::pending::<()>().await;
+            }
+            for chunk in body.chunks(7000) {
+                tx.send(chunk.to_vec())
+                    .await
+                    .map_err(|_| io::Error::other("closed"))?;
+                if fail {
+                    return Err(io::Error::other("mock archive failure"));
+                }
+            }
+            Ok(())
         }
         async fn logs(
             &mut self,

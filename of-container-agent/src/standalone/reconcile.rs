@@ -48,6 +48,7 @@ use super::status::{
     ContainerStatus, InstanceStatus, PublicTcpExposureStatus, StatusFile, StatusWriter,
 };
 use super::tar::{self, TarFile};
+use super::volume_backup::{self, Archived, BackupRequest, BackupResult};
 use super::{Mode, RunnerConfig, ASSIGNMENT_FILE, IPAM_FILE, STATUS_FILE};
 use crate::firewall::standalone::{FirewallApi, FirewallNetwork};
 
@@ -130,6 +131,20 @@ pub struct Runner<D, F, P> {
     applied_firewall: Option<Vec<FirewallNetwork>>,
     purged_volumes: BTreeSet<(String, u64)>,
     adopted: bool,
+    /// In-flight volume backups by op id. A `stopContainer` job holds its
+    /// container: reconcile neither supervises nor rolls it.
+    backups: BTreeMap<String, BackupJob>,
+    free_space: volume_backup::FreeSpace,
+}
+
+struct BackupJob {
+    key: Key,
+    request: BackupRequest,
+    deadline: Instant,
+    started: Instant,
+    /// Instances this job stopped (and must start again).
+    stopped: Vec<String>,
+    handle: tokio::task::JoinHandle<Result<Archived, (String, String)>>,
 }
 
 fn unix_now() -> u64 {
@@ -171,6 +186,8 @@ impl<D: DockerApi, F: FirewallApi, P: Prober> Runner<D, F, P> {
             applied_firewall: None,
             purged_volumes: BTreeSet::new(),
             adopted: false,
+            backups: BTreeMap::new(),
+            free_space: volume_backup::free_bytes,
         }
     }
 
@@ -289,11 +306,17 @@ impl<D: DockerApi, F: FirewallApi, P: Prober> Runner<D, F, P> {
         // 3. Supervise existing instances (exits, restarts, health).
         let keys: Vec<Key> = self.containers.keys().cloned().collect();
         for key in &keys {
+            if self.held(key) {
+                continue;
+            }
             self.supervise(key, now).await;
         }
 
         // 4. Roll every desired container towards its target.
         for (key, spec) in &desired {
+            if self.held(key) {
+                continue;
+            }
             let net_egress = egress
                 .get(&spec.network_id)
                 .copied()
@@ -317,6 +340,13 @@ impl<D: DockerApi, F: FirewallApi, P: Prober> Runner<D, F, P> {
         let exposures = self.write_public_tcp_map(&assignment);
         self.write_status_for(&assignment, &desired, exposures);
         self.write_gateway_map(&assignment, &desired);
+    }
+
+    /// A `stopContainer` backup is running for this container.
+    fn held(&self, key: &Key) -> bool {
+        self.backups
+            .values()
+            .any(|job| job.request.stop_container && &job.key == key)
     }
 
     async fn adopt(&mut self, now: Instant) -> std::io::Result<()> {
@@ -1204,6 +1234,309 @@ impl<D: DockerApi, F: FirewallApi, P: Prober> Runner<D, F, P> {
     }
 }
 
+impl<D: DockerApi + Clone + 'static, F: FirewallApi, P: Prober> Runner<D, F, P> {
+    /// Drive volume backups (see [`volume_backup`]): finish completed or
+    /// expired jobs (releasing their holds), then start pending requests.
+    pub async fn tick_backups(&mut self, now: Instant) {
+        let dir = volume_backup::dir(&self.config.standalone_dir);
+        let ids: Vec<String> = self.backups.keys().cloned().collect();
+        for id in ids {
+            let (finished, expired) = {
+                let job = &self.backups[&id];
+                (job.handle.is_finished(), now >= job.deadline)
+            };
+            if !finished && !expired {
+                continue;
+            }
+            let Some(job) = self.backups.remove(&id) else {
+                continue;
+            };
+            let outcome = if finished {
+                job.handle.await.unwrap_or_else(|error| {
+                    Err((volume_backup::E_IO.into(), format!("backup task: {error}")))
+                })
+            } else {
+                let handle = job.handle;
+                handle.abort();
+                let _ = handle.await;
+                let _ = std::fs::remove_file(
+                    dir.join(format!("{id}{}", volume_backup::PARTIAL_SUFFIX)),
+                );
+                Err((
+                    volume_backup::E_TIMEOUT.into(),
+                    "backup exceeded its deadline".into(),
+                ))
+            };
+            self.finish_backup(
+                &dir,
+                &job.key,
+                &job.request,
+                &job.stopped,
+                job.started,
+                outcome,
+                now,
+            )
+            .await;
+        }
+        for id in volume_backup::pending_requests(&dir) {
+            if self.backups.len() >= volume_backup::MAX_JOBS {
+                break;
+            }
+            if self.backups.contains_key(&id) {
+                continue;
+            }
+            self.start_backup(&dir, &id, now).await;
+        }
+    }
+
+    fn backup_failed(dir: &std::path::Path, op_id: &str, code: &str, message: String) {
+        tracing::warn!(op_id, code, %message, "volume backup failed");
+        let result = BackupResult::failed(op_id, code, message);
+        if let Err(error) = volume_backup::write_result(dir, &result) {
+            tracing::warn!(%error, op_id, "writing volume backup result failed");
+        }
+    }
+
+    async fn start_backup(&mut self, dir: &std::path::Path, id: &str, now: Instant) {
+        let path = dir.join(format!("{id}{}", volume_backup::REQUEST_SUFFIX));
+        let request: BackupRequest = match std::fs::read(&path)
+            .map_err(|error| error.to_string())
+            .and_then(|bytes| serde_json::from_slice(&bytes).map_err(|error| error.to_string()))
+        {
+            Ok(request) => request,
+            Err(error) => {
+                return Self::backup_failed(
+                    dir,
+                    id,
+                    volume_backup::E_INVALID,
+                    format!("unreadable request: {error}"),
+                )
+            }
+        };
+        if request.op_id != id {
+            return Self::backup_failed(
+                dir,
+                id,
+                volume_backup::E_INVALID,
+                "request opId does not match its file".into(),
+            );
+        }
+        if let Err(error) = request.validate() {
+            return Self::backup_failed(dir, id, volume_backup::E_INVALID, error);
+        }
+        if request.deadline_unix_ms <= volume_backup::unix_ms() {
+            return Self::backup_failed(
+                dir,
+                id,
+                volume_backup::E_TIMEOUT,
+                "request deadline passed".into(),
+            );
+        }
+        let deployment_id =
+            match volume_backup::check_assignment(self.assignment.as_ref(), &request) {
+                Ok(spec) => spec.deployment_id.clone(),
+                Err((code, message)) => return Self::backup_failed(dir, id, code, message),
+            };
+        let key: Key = (request.tenant.clone(), request.container_id.clone());
+        if self.backups.values().any(|job| job.key == key) {
+            // One backup per container at a time; this one waits.
+            return;
+        }
+        let volume = naming::volume_name(&request.tenant, &request.volume_id);
+        match self.docker.volume_labels(&volume).await {
+            Ok(labels) => {
+                if let Err((code, message)) = volume_backup::check_labels(labels.as_ref(), &request)
+                {
+                    return Self::backup_failed(dir, id, code, message);
+                }
+            }
+            Err(error) => {
+                return Self::backup_failed(
+                    dir,
+                    id,
+                    volume_backup::E_ARCHIVE,
+                    format!("volume inspect: {error}"),
+                )
+            }
+        }
+        match (self.free_space)(dir) {
+            Ok(free) if free >= volume_backup::MIN_FREE_BYTES => {}
+            Ok(free) => {
+                return Self::backup_failed(
+                    dir,
+                    id,
+                    volume_backup::E_VOLUME_BACKUP_NO_SPACE,
+                    format!(
+                        "spool filesystem has {free} bytes free, need at least {}",
+                        volume_backup::MIN_FREE_BYTES
+                    ),
+                )
+            }
+            Err(error) => {
+                return Self::backup_failed(
+                    dir,
+                    id,
+                    volume_backup::E_IO,
+                    format!("free space check: {error}"),
+                )
+            }
+        }
+        let names: Vec<(String, bool)> = self
+            .containers
+            .get(&key)
+            .map(|state| {
+                state
+                    .instances
+                    .iter()
+                    .map(|i| (i.name.clone(), i.deployment_id == deployment_id))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let Some(source) = names
+            .iter()
+            .find(|(_, active)| *active)
+            .or_else(|| names.first())
+            .map(|(name, _)| name.clone())
+        else {
+            return Self::backup_failed(
+                dir,
+                id,
+                volume_backup::E_NOT_FOUND,
+                "container has no instance on this cell".into(),
+            );
+        };
+        let started = now;
+        let mut stopped = Vec::new();
+        if request.stop_container {
+            for (name, _) in &names {
+                let running = match self.docker.inspect(name).await {
+                    Ok(inspected) => inspected.is_some_and(|i| i.running),
+                    Err(error) => {
+                        let message = format!("inspect before stop: {error}");
+                        self.restore_instances(&key, &stopped, now).await;
+                        return Self::backup_failed(dir, id, volume_backup::E_STOP, message);
+                    }
+                };
+                if !running {
+                    continue;
+                }
+                // Mark first: a failed stop may still have stopped it.
+                stopped.push(name.clone());
+                if let Err(error) = self.docker.stop(name, self.config.stop_grace).await {
+                    let message = format!("stop: {error}");
+                    self.restore_instances(&key, &stopped, now).await;
+                    return Self::backup_failed(dir, id, volume_backup::E_STOP, message);
+                }
+            }
+        }
+        let recipients = match volume_backup::parse_recipients(&request.recipients) {
+            Ok(recipients) => recipients,
+            Err(error) => {
+                self.restore_instances(&key, &stopped, now).await;
+                return Self::backup_failed(dir, id, volume_backup::E_INVALID, error);
+            }
+        };
+        tracing::info!(
+            op_id = id,
+            tenant = %request.tenant,
+            container = %request.container_id,
+            volume = %request.volume_id,
+            stopped = stopped.len(),
+            "volume backup started"
+        );
+        let handle = tokio::spawn(volume_backup::archive(
+            self.docker.clone(),
+            source,
+            request.mount_path.clone(),
+            recipients,
+            dir.to_path_buf(),
+            id.to_string(),
+            self.free_space,
+        ));
+        self.backups.insert(
+            id.to_string(),
+            BackupJob {
+                key,
+                deadline: volume_backup::hold_until(now, &request),
+                request,
+                started,
+                stopped,
+                handle,
+            },
+        );
+    }
+
+    /// Start again exactly the instances a backup stopped.
+    async fn restore_instances(&mut self, key: &Key, stopped: &[String], now: Instant) {
+        for name in stopped {
+            let result = self.docker.start(name).await;
+            let Some(instance) = self
+                .containers
+                .get_mut(key)
+                .and_then(|state| state.instances.iter_mut().find(|i| &i.name == name))
+            else {
+                continue;
+            };
+            match result {
+                Ok(()) => {
+                    instance.state = InstanceState::Starting;
+                    instance.started_at = now;
+                    instance.started_unix = Some(unix_now());
+                    instance.next_probe = now;
+                    instance.failures = 0;
+                    instance.next_restart = None;
+                }
+                Err(error) => {
+                    // Supervise retries through the normal backoff.
+                    tracing::warn!(%error, instance = %name, "restart after backup failed");
+                    instance.state = InstanceState::Backoff;
+                    instance.next_restart = Some(now);
+                }
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn finish_backup(
+        &mut self,
+        dir: &std::path::Path,
+        key: &Key,
+        request: &BackupRequest,
+        stopped: &[String],
+        started: Instant,
+        outcome: Result<Archived, (String, String)>,
+        now: Instant,
+    ) {
+        self.restore_instances(key, stopped, now).await;
+        let duration_ms = now.saturating_duration_since(started).as_millis() as u64;
+        let result = match outcome {
+            Ok(archived) => BackupResult {
+                op_id: request.op_id.clone(),
+                status: "DONE".into(),
+                spool_file: Some(archived.spool_file),
+                bytes: Some(archived.bytes),
+                sha256: Some(archived.sha256),
+                stopped_container: request.stop_container,
+                duration_ms,
+                code: None,
+                message: None,
+            },
+            Err((code, message)) => {
+                tracing::warn!(op_id = %request.op_id, %code, %message, "volume backup failed");
+                BackupResult {
+                    stopped_container: request.stop_container,
+                    duration_ms,
+                    ..BackupResult::failed(&request.op_id, &code, message)
+                }
+            }
+        };
+        tracing::info!(op_id = %request.op_id, status = %result.status, "volume backup finished");
+        if let Err(error) = volume_backup::write_result(dir, &result) {
+            tracing::warn!(%error, op_id = %request.op_id, "writing volume backup result failed");
+        }
+    }
+}
+
 /// Owner and mode of secret files from the image's `User`: numeric
 /// `uid[:gid]` gets `0400` owned by that user; a named user cannot be
 /// resolved without reading the image's passwd, so the file is `0444`
@@ -1847,5 +2180,293 @@ mod tests {
         assert_eq!(secret_owner("1000"), (1000, 1000, 0o400));
         assert_eq!(secret_owner("1000:50"), (1000, 50, 0o400));
         assert_eq!(secret_owner("app"), (0, 0, 0o444));
+    }
+
+    // ---- volume backups -------------------------------------------------
+
+    fn plenty(_: &std::path::Path) -> std::io::Result<u64> {
+        Ok(u64::MAX)
+    }
+
+    fn scarce(_: &std::path::Path) -> std::io::Result<u64> {
+        Ok(10 * 1024 * 1024)
+    }
+
+    /// A running `c1` mounting `vol_1` at `/data`, with a 100 KiB tar body
+    /// served for its instance. Returns (harness, instance name, payload,
+    /// identity).
+    async fn backup_harness() -> (Harness, String, Vec<u8>, age::x25519::Identity) {
+        let mut h = Harness::new();
+        h.runner.free_space = plenty;
+        let mut spec = container("c1", "d1");
+        spec.volumes.push(VolumeMountDesired {
+            volume_id: "vol_1".into(),
+            mount_path: "/data".into(),
+            read_only: false,
+        });
+        h.runner
+            .set_assignment(assignment(vec![spec]), Inputs::default());
+        h.tick(Duration::ZERO).await;
+        h.tick(Duration::from_secs(5)).await;
+        let instance = h.runner.containers[&("t1".to_string(), "c1".to_string())].instances[0]
+            .name
+            .clone();
+        assert!(h.docker.state().containers[&instance].running);
+        let payload: Vec<u8> = (0..25_000u32).flat_map(|i| i.to_be_bytes()).collect();
+        h.docker
+            .state()
+            .archive_out
+            .insert((instance.clone(), "/data".into()), payload.clone());
+        (h, instance, payload, age::x25519::Identity::generate())
+    }
+
+    fn request(op: &str, stop: bool, id: &age::x25519::Identity) -> BackupRequest {
+        BackupRequest {
+            op_id: op.into(),
+            backup_id: format!("bk_{op}"),
+            tenant: "t1".into(),
+            container_id: "c1".into(),
+            volume_id: "vol_1".into(),
+            mount_path: "/data".into(),
+            stop_container: stop,
+            recipients: vec![id.to_public().to_string()],
+            compression: "zstd".into(),
+            deadline_unix_ms: volume_backup::unix_ms() + 60_000,
+        }
+    }
+
+    fn drop_request(h: &Harness, request: &BackupRequest) -> std::path::PathBuf {
+        let dir = volume_backup::dir(&h.runner.config.standalone_dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join(format!(
+                "{}{}",
+                request.op_id,
+                volume_backup::REQUEST_SUFFIX
+            )),
+            serde_json::to_vec(request).unwrap(),
+        )
+        .unwrap();
+        dir
+    }
+
+    /// Drive `tick_backups` (real time, so the archive task progresses)
+    /// until the op's result exists.
+    async fn settle(h: &mut Harness, dir: &std::path::Path, op: &str) -> BackupResult {
+        let path = dir.join(format!("{op}{}", volume_backup::RESULT_SUFFIX));
+        for _ in 0..500 {
+            h.runner.tick_backups(h.now).await;
+            if path.exists() {
+                return serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        panic!("backup {op} never finished");
+    }
+
+    #[tokio::test]
+    async fn stop_backup_holds_container_and_restores_it() {
+        let (mut h, instance, payload, id) = backup_harness().await;
+        h.docker.state().archive_hang = true;
+        let req = request("op_1", true, &id);
+        let dir = drop_request(&h, &req);
+        h.docker.take_calls();
+        h.runner.tick_backups(h.now).await;
+        let calls = h.docker.take_calls();
+        assert!(calls.contains(&format!("stop {instance}")), "{calls:?}");
+        assert!(!h.docker.state().containers[&instance].running);
+
+        // Held: neither supervise nor roll restarts the stopped instance,
+        // however long the hold lasts.
+        for _ in 0..3 {
+            let calls = h.tick(Duration::from_secs(30)).await;
+            assert!(
+                !calls
+                    .iter()
+                    .any(|c| c.starts_with("start ") || c.starts_with("remove ")),
+                "{calls:?}"
+            );
+        }
+        // Wait for the producer to reach the hang, then let it finish.
+        for _ in 0..100 {
+            if h.docker
+                .state()
+                .calls
+                .iter()
+                .any(|c| c.starts_with("archive-get"))
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+        h.runner.backups.get_mut("op_1").unwrap().handle.abort();
+        // An aborted task counts as finished: restore + failed result.
+        let result = settle(&mut h, &dir, "op_1").await;
+        assert_eq!(result.status, "FAILED");
+        assert!(result.stopped_container);
+        assert!(h.docker.state().containers[&instance].running);
+        assert!(h.runner.backups.is_empty());
+
+        // The same container now backs up successfully end to end.
+        h.docker.state().archive_hang = false;
+        let req = request("op_2", true, &id);
+        drop_request(&h, &req);
+        h.docker.take_calls();
+        let result = settle(&mut h, &dir, "op_2").await;
+        let calls = h.docker.take_calls();
+        let stop = index_of(&calls, &format!("stop {instance}"));
+        let archive = index_of(&calls, &format!("archive-get {instance} /data"));
+        let start = index_of(&calls, &format!("start {instance}"));
+        assert!(stop < archive && archive < start, "{calls:?}");
+        assert_eq!(result.status, "DONE", "{result:?}");
+        assert!(result.stopped_container);
+        let spool = dir.join(result.spool_file.as_deref().unwrap());
+        let on_disk = std::fs::read(&spool).unwrap();
+        assert_eq!(result.bytes, Some(on_disk.len() as u64));
+        assert_eq!(
+            result.sha256.as_deref(),
+            Some(hex::encode(sha2::Sha256::digest(&on_disk)).as_str())
+        );
+        assert_eq!(volume_backup::tests::decrypt(&spool, &id), payload);
+        assert!(!dir.join("op_2.tar.zst.age.part").exists());
+        assert!(h.docker.state().containers[&instance].running);
+        // Supervision resumes normally after the hold.
+        let calls = h.tick(Duration::from_secs(5)).await;
+        assert!(!calls.iter().any(|c| c.starts_with("stop ")), "{calls:?}");
+    }
+
+    #[tokio::test]
+    async fn online_backup_never_stops_the_container() {
+        let (mut h, instance, payload, id) = backup_harness().await;
+        let dir = drop_request(&h, &request("op_1", false, &id));
+        h.docker.take_calls();
+        let result = settle(&mut h, &dir, "op_1").await;
+        let calls = h.docker.take_calls();
+        assert!(
+            !calls
+                .iter()
+                .any(|c| c.starts_with("stop ") || c.starts_with("start ")),
+            "{calls:?}"
+        );
+        assert_eq!(result.status, "DONE");
+        assert!(!result.stopped_container);
+        let spool = dir.join(result.spool_file.unwrap());
+        assert_eq!(volume_backup::tests::decrypt(&spool, &id), payload);
+        assert!(h.docker.state().containers[&instance].running);
+    }
+
+    #[tokio::test]
+    async fn failed_archive_restarts_and_leaves_no_partial() {
+        let (mut h, instance, _, id) = backup_harness().await;
+        h.docker.state().fail_archive = true;
+        let dir = drop_request(&h, &request("op_1", true, &id));
+        let result = settle(&mut h, &dir, "op_1").await;
+        assert_eq!(result.status, "FAILED");
+        assert_eq!(result.code.as_deref(), Some(volume_backup::E_ARCHIVE));
+        assert!(result.stopped_container);
+        assert!(h.docker.state().containers[&instance].running);
+        let leftovers: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n.contains(".tar.zst.age"))
+            .collect();
+        assert!(leftovers.is_empty(), "{leftovers:?}");
+    }
+
+    #[tokio::test]
+    async fn expired_backup_is_aborted_and_restored() {
+        let (mut h, instance, _, id) = backup_harness().await;
+        h.docker.state().archive_hang = true;
+        let dir = drop_request(&h, &request("op_1", true, &id));
+        h.runner.tick_backups(h.now).await;
+        assert!(!h.docker.state().containers[&instance].running);
+        // Past the request deadline (60 s).
+        h.now += Duration::from_secs(61);
+        let result = settle(&mut h, &dir, "op_1").await;
+        assert_eq!(result.code.as_deref(), Some(volume_backup::E_TIMEOUT));
+        assert!(h.docker.state().containers[&instance].running);
+        assert!(h.runner.backups.is_empty());
+    }
+
+    #[tokio::test]
+    async fn refused_backups_never_touch_the_container() {
+        let (mut h, _, _, id) = backup_harness().await;
+        let check = |h: &Harness| {
+            let calls = h.docker.take_calls();
+            assert!(
+                !calls
+                    .iter()
+                    .any(|c| c.starts_with("stop ") || c.starts_with("archive-get")),
+                "{calls:?}"
+            );
+        };
+        h.docker.take_calls();
+
+        // Volume not mounted by the container.
+        let mut req = request("op_a", true, &id);
+        req.volume_id = "vol_other".into();
+        let dir = drop_request(&h, &req);
+        let r = settle(&mut h, &dir, "op_a").await;
+        assert_eq!(r.code.as_deref(), Some(volume_backup::E_FORBIDDEN));
+        check(&h);
+
+        // Mount path mismatch.
+        let mut req = request("op_b", true, &id);
+        req.mount_path = "/etc".into();
+        drop_request(&h, &req);
+        let r = settle(&mut h, &dir, "op_b").await;
+        assert_eq!(r.code.as_deref(), Some(volume_backup::E_FORBIDDEN));
+        check(&h);
+
+        // Another tenant's container.
+        let mut req = request("op_c", true, &id);
+        req.tenant = "t2".into();
+        drop_request(&h, &req);
+        let r = settle(&mut h, &dir, "op_c").await;
+        assert_eq!(r.code.as_deref(), Some(volume_backup::E_NOT_FOUND));
+        check(&h);
+
+        // Volume labels not ours.
+        let volume = naming::volume_name("t1", "vol_1");
+        h.docker
+            .state()
+            .volumes
+            .get_mut(&volume)
+            .unwrap()
+            .insert(naming::LABEL_TENANT.into(), "t2".into());
+        drop_request(&h, &request("op_d", true, &id));
+        let r = settle(&mut h, &dir, "op_d").await;
+        assert_eq!(r.code.as_deref(), Some(volume_backup::E_FORBIDDEN));
+        check(&h);
+        h.docker
+            .state()
+            .volumes
+            .get_mut(&volume)
+            .unwrap()
+            .insert(naming::LABEL_TENANT.into(), "t1".into());
+
+        // Not enough spool space: refused before stopping anything.
+        h.runner.free_space = scarce;
+        drop_request(&h, &request("op_e", true, &id));
+        let r = settle(&mut h, &dir, "op_e").await;
+        assert_eq!(
+            r.code.as_deref(),
+            Some(volume_backup::E_VOLUME_BACKUP_NO_SPACE)
+        );
+        check(&h);
+        h.runner.free_space = plenty;
+
+        // Request file name and opId disagree.
+        let mut req = request("op_f", true, &id);
+        req.op_id = "op_g".into();
+        std::fs::write(
+            dir.join("op_f.request.json"),
+            serde_json::to_vec(&req).unwrap(),
+        )
+        .unwrap();
+        let r = settle(&mut h, &dir, "op_f").await;
+        assert_eq!(r.code.as_deref(), Some(volume_backup::E_INVALID));
+        check(&h);
     }
 }

@@ -1,0 +1,14 @@
+{
+  "backupId": "bk_01",
+  "compression": "zstd",
+  "containerId": "ct_01",
+  "deadlineUnixMs": 1767225600000,
+  "mountPath": "/data",
+  "opId": "op_01",
+  "recipients": [
+    "age1ql3z7hjy54pw3hyww5ayyfg7zqgvc7w3j2elw8zmrj2kg5sfn9aqmcac8p"
+  ],
+  "stopContainer": true,
+  "tenant": "tn_01",
+  "volumeId": "vol_01"
+}

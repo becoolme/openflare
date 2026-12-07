@@ -1,0 +1,605 @@
+use super::*;
+
+use axum::body::Bytes;
+use axum::extract::State;
+use axum::http::{HeaderMap, Method, StatusCode, Uri};
+use axum::response::{IntoResponse, Response};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+
+const CELL: &str = "cell-1";
+const TOKEN: &str = "cell-token-xyz";
+const SIGNATURE: &str = "X-Amz-Signature=SECRETSIGNATURE";
+const RECIPIENT: &str = "age1ql3z7hjy54pw3hyww5ayyfg7zqgvc7w3j2elw8zmrj2kg5sfn9aqmcac8p";
+
+#[derive(Default)]
+struct Mock {
+    /// `(path, body)` of every plane call, in order.
+    calls: Mutex<Vec<(String, serde_json::Value)>>,
+    /// Part bodies received by the fake S3, by part number.
+    puts: Mutex<BTreeMap<u32, Vec<u8>>>,
+    s3_base: Mutex<String>,
+    /// Part URLs point at a closed port (transport errors).
+    dead_s3: AtomicBool,
+    /// The fake S3 never answers.
+    hang_s3: AtomicBool,
+    bad_auth: AtomicU32,
+}
+
+impl Mock {
+    fn paths(&self) -> Vec<String> {
+        self.calls
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|c| c.0.clone())
+            .collect()
+    }
+    fn body(&self, suffix: &str) -> serde_json::Value {
+        self.calls
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|c| c.0.ends_with(suffix))
+            .map(|c| c.1.clone())
+            .unwrap_or_else(|| panic!("no call ending in {suffix}"))
+    }
+}
+
+async fn handler(
+    State(mock): State<Arc<Mock>>,
+    method: Method,
+    uri: Uri,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let path = uri.path().to_string();
+    if method == Method::PUT && path.starts_with("/s3/") {
+        assert!(
+            uri.query().unwrap_or_default().contains(SIGNATURE),
+            "part PUT must use the presigned URL as given"
+        );
+        if mock.hang_s3.load(Ordering::SeqCst) {
+            std::future::pending::<()>().await;
+        }
+        let n: u32 = path.trim_start_matches("/s3/").parse().unwrap();
+        mock.puts.lock().unwrap().insert(n, body.to_vec());
+        return (StatusCode::OK, [("etag", format!("\"etag-{n}\""))]).into_response();
+    }
+    let prefix = format!("/api/internal/clusters/{CELL}/of/volume-backups/");
+    assert!(path.starts_with(&prefix), "unexpected path {path}");
+    if headers.get("authorization").and_then(|v| v.to_str().ok())
+        != Some(&format!("Bearer {TOKEN}"))
+    {
+        mock.bad_auth.fetch_add(1, Ordering::SeqCst);
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    let rest = path[prefix.len()..].to_string();
+    let json: serde_json::Value = serde_json::from_slice(&body).unwrap_or_default();
+    mock.calls.lock().unwrap().push((rest.clone(), json));
+    let segments: Vec<&str> = rest.split('/').collect();
+    match segments.as_slice() {
+        // Enveloped, like the real API.
+        [_, "start"] => axum::Json(serde_json::json!({
+            "data": {"objectKey": "t1/backups/b1.tar.zst.age"}
+        }))
+        .into_response(),
+        [_, "parts", n] => {
+            let base = if mock.dead_s3.load(Ordering::SeqCst) {
+                "http://127.0.0.1:1".to_string()
+            } else {
+                mock.s3_base.lock().unwrap().clone()
+            };
+            // Bare object: also accepted.
+            axum::Json(serde_json::json!({
+                "url": format!("{base}/s3/{n}?X-Amz-Expires=900&{SIGNATURE}")
+            }))
+            .into_response()
+        }
+        [_, "complete"] | [_, "abort"] => {
+            axum::Json(serde_json::json!({"ok": true})).into_response()
+        }
+        _ => StatusCode::NOT_FOUND.into_response(),
+    }
+}
+
+struct Harness {
+    _tmp: tempfile::TempDir,
+    dir: PathBuf,
+    mock: Arc<Mock>,
+    exec: VolumeBackupExecutor,
+}
+
+async fn harness() -> Harness {
+    let mock = Arc::new(Mock::default());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    *mock.s3_base.lock().unwrap() = base.clone();
+    let app = axum::Router::new()
+        .fallback(handler)
+        .layer(axum::extract::DefaultBodyLimit::disable())
+        .with_state(mock.clone());
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().to_path_buf();
+    let plane = BackupPlane::new(
+        &format!("{base}/"),
+        CELL,
+        TOKEN.into(),
+        Duration::from_secs(5),
+        Duration::from_secs(30),
+    )
+    .unwrap();
+    let exec = VolumeBackupExecutor::new(&root, Arc::new(plane)).unwrap();
+    Harness {
+        dir: root.join(DIR),
+        _tmp: tmp,
+        mock,
+        exec,
+    }
+}
+
+impl Harness {
+    fn mark_runner(&self) {
+        std::fs::write(self.dir.join(RUNNER_MARKER), b"{}").unwrap();
+    }
+    fn files(&self) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(&self.dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .filter(|n| n != RUNNER_MARKER)
+            .collect();
+        names.sort();
+        names
+    }
+    fn write_result(&self, op_id: &str, result: &RunnerResult) {
+        std::fs::write(
+            self.dir.join(format!("{op_id}{RESULT_SUFFIX}")),
+            serde_json::to_vec(result).unwrap(),
+        )
+        .unwrap();
+    }
+    /// A spool file of `len` bytes; returns its sha256.
+    fn write_spool(&self, op_id: &str, len: usize) -> (Vec<u8>, String) {
+        let data: Vec<u8> = (0..len).map(|i| (i * 31 % 251) as u8).collect();
+        std::fs::write(self.dir.join(format!("{op_id}{SPOOL_SUFFIX}")), &data).unwrap();
+        let sha = hex::encode(Sha256::digest(&data));
+        (data, sha)
+    }
+    /// Drive `execute` until terminal (the upload runs in a task).
+    async fn settle(&self, op: &CellOp) -> CellOpAck {
+        for _ in 0..400 {
+            if let VolumeBackupExecution::Terminal(ack) = self.exec.execute(op).await {
+                return ack;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        panic!("volume backup op never settled");
+    }
+}
+
+fn now_secs() -> i64 {
+    (now_ms() / 1000) as i64
+}
+
+fn payload() -> serde_json::Value {
+    serde_json::json!({
+        "backupId": "b1",
+        "tenant": "t1",
+        "containerId": "c1",
+        "volumeId": "vol1",
+        "mountPath": "/data",
+        "stopContainer": true,
+        "recipients": [RECIPIENT],
+        "compression": "zstd",
+        "partSizeBytes": MIN_PART_BYTES,
+    })
+}
+
+fn op_with(id: &str, payload: serde_json::Value, expires_at: Option<i64>) -> CellOp {
+    CellOp {
+        id: id.into(),
+        seq: 42,
+        kind: VOLUME_BACKUP_KIND.into(),
+        worker_id: String::new(),
+        resource_key: "vol1".into(),
+        payload,
+        expires_at,
+    }
+}
+
+fn mkop(id: &str) -> CellOp {
+    op_with(id, payload(), Some(now_secs() + 6 * 3600))
+}
+
+fn done_result(op_id: &str, bytes: u64, sha256: &str) -> RunnerResult {
+    RunnerResult {
+        op_id: op_id.into(),
+        status: "DONE".into(),
+        spool_file: Some(format!("{op_id}{SPOOL_SUFFIX}")),
+        bytes: Some(bytes),
+        sha256: Some(sha256.into()),
+        stopped_container: true,
+        duration_ms: 1234,
+        code: None,
+        message: None,
+    }
+}
+
+fn failed_code(exec: VolumeBackupExecution) -> String {
+    match exec {
+        VolumeBackupExecution::Terminal(ack) => {
+            assert_eq!(ack.status, "FAILED");
+            assert!(ack.result.is_none());
+            ack.error.unwrap()
+        }
+        other => panic!("expected terminal FAILED, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn invalid_payloads_fail_fast_without_touching_the_runner() {
+    let h = harness().await;
+    h.mark_runner();
+    let mut cases: Vec<(&str, CellOp)> = Vec::new();
+    let with = |field: &str, value: serde_json::Value| {
+        let mut p = payload();
+        p[field] = value;
+        op_with("op1", p, Some(now_secs() + 3600))
+    };
+    cases.push(("unknown field", with("extra", serde_json::json!(1))));
+    cases.push(("bad tenant", with("tenant", serde_json::json!("../t"))));
+    cases.push((
+        "relative mount",
+        with("mountPath", serde_json::json!("data")),
+    ));
+    cases.push((
+        "dotdot mount",
+        with("mountPath", serde_json::json!("/a/../b")),
+    ));
+    cases.push((
+        "compression",
+        with("compression", serde_json::json!("gzip")),
+    ));
+    cases.push(("no recipients", with("recipients", serde_json::json!([]))));
+    cases.push((
+        "ssh recipient",
+        with("recipients", serde_json::json!(["ssh-ed25519 AAAA"])),
+    ));
+    cases.push(("tiny parts", with("partSizeBytes", serde_json::json!(1024))));
+    cases.push((
+        "huge parts",
+        with("partSizeBytes", serde_json::json!(MAX_PART_BYTES + 1)),
+    ));
+    let mut mismatch = mkop("op1");
+    mismatch.resource_key = "other".into();
+    cases.push(("resourceKey", mismatch));
+    cases.push(("no expiry", op_with("op1", payload(), None)));
+    cases.push((
+        "bad op id",
+        op_with("../op", payload(), Some(now_secs() + 60)),
+    ));
+    for (label, case) in cases {
+        let error = failed_code(h.exec.execute(&case).await);
+        assert!(error.starts_with(E_INVALID), "{label}: {error}");
+    }
+    assert!(h.files().is_empty(), "no request may be written");
+    assert!(h.mock.paths().is_empty());
+}
+
+#[tokio::test]
+async fn waits_for_the_runner_marker() {
+    let h = harness().await;
+    let op = mkop("op1");
+    assert_eq!(h.exec.execute(&op).await, VolumeBackupExecution::Defer);
+    assert!(h.files().is_empty());
+    assert!(!h.exec.runner_ready());
+    h.mark_runner();
+    assert!(h.exec.runner_ready());
+    assert_eq!(h.exec.execute(&op).await, VolumeBackupExecution::Defer);
+    assert_eq!(h.files(), vec!["op1.request.json".to_string()]);
+}
+
+#[tokio::test]
+async fn hands_the_request_to_the_runner_once() {
+    let h = harness().await;
+    h.mark_runner();
+    let expires = now_secs() + 4 * 3600;
+    let op = op_with("op1", payload(), Some(expires));
+    let before = now_ms();
+    assert_eq!(h.exec.execute(&op).await, VolumeBackupExecution::Defer);
+    let path = h.dir.join("op1.request.json");
+    let request: RunnerRequest = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    assert_eq!(request.op_id, "op1");
+    assert_eq!(request.backup_id, "b1");
+    assert_eq!(request.tenant, "t1");
+    assert_eq!(request.container_id, "c1");
+    assert_eq!(request.volume_id, "vol1");
+    assert_eq!(request.mount_path, "/data");
+    assert!(request.stop_container);
+    assert_eq!(request.recipients, vec![RECIPIENT.to_string()]);
+    // A quarter of what is left (just under four hours here) is kept for
+    // the upload.
+    let expires_ms = expires as u64 * 1000;
+    assert!(request.deadline_unix_ms <= expires_ms - (expires_ms - before) / 4);
+    assert!(request.deadline_unix_ms >= expires_ms - 3600 * 1000);
+    assert!(request.deadline_unix_ms > before);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+    }
+    // Re-pulls while the runner works never rewrite the request.
+    std::fs::write(&path, b"sentinel").unwrap();
+    assert_eq!(h.exec.execute(&op).await, VolumeBackupExecution::Defer);
+    assert_eq!(std::fs::read(&path).unwrap(), b"sentinel");
+    assert!(h.mock.paths().is_empty());
+}
+
+#[tokio::test]
+async fn runner_failure_becomes_a_failed_ack_and_cleans_up() {
+    let h = harness().await;
+    h.mark_runner();
+    let op = mkop("op1");
+    assert_eq!(h.exec.execute(&op).await, VolumeBackupExecution::Defer);
+    std::fs::write(h.dir.join("op1.tar.zst.age.part"), b"partial").unwrap();
+    h.write_result(
+        "op1",
+        &RunnerResult {
+            op_id: "op1".into(),
+            status: "FAILED".into(),
+            spool_file: None,
+            bytes: None,
+            sha256: None,
+            stopped_container: true,
+            duration_ms: 10,
+            code: Some("E_VOLUME_BACKUP_NO_SPACE".into()),
+            message: Some("need 10 GiB".into()),
+        },
+    );
+    let error = failed_code(h.exec.execute(&op).await);
+    assert_eq!(error, "E_VOLUME_BACKUP_NO_SPACE: need 10 GiB");
+    assert!(h.files().is_empty(), "left behind: {:?}", h.files());
+
+    // A code outside the backup namespace is not forwarded verbatim.
+    let op2 = mkop("op2");
+    h.write_result(
+        "op2",
+        &RunnerResult {
+            op_id: "op2".into(),
+            status: "FAILED".into(),
+            spool_file: None,
+            bytes: None,
+            sha256: None,
+            stopped_container: false,
+            duration_ms: 10,
+            code: Some("E_SOMETHING_ELSE".into()),
+            message: Some("boom".into()),
+        },
+    );
+    assert_eq!(
+        failed_code(h.exec.execute(&op2).await),
+        format!("{E_RUNNER}: boom")
+    );
+
+    // A result for another op is refused.
+    let op3 = mkop("op3");
+    h.write_result("op3", &done_result("op9", 1, &"a".repeat(64)));
+    assert!(failed_code(h.exec.execute(&op3).await).starts_with(E_RUNNER));
+    assert!(h.files().is_empty());
+    assert!(h.mock.paths().is_empty());
+}
+
+#[tokio::test]
+async fn done_result_is_uploaded_in_parts() {
+    let h = harness().await;
+    h.mark_runner();
+    let op = mkop("op1");
+    assert_eq!(h.exec.execute(&op).await, VolumeBackupExecution::Defer);
+    let len = 2 * MIN_PART_BYTES as usize + 1000;
+    let (data, sha) = h.write_spool("op1", len);
+    h.write_result("op1", &done_result("op1", len as u64, &sha));
+
+    let ack = h.settle(&op).await;
+    assert_eq!(ack.status, "DONE", "{:?}", ack.error);
+    assert_eq!(ack.seq, 42);
+    assert!(ack.error.is_none());
+    assert_eq!(
+        ack.result.unwrap(),
+        serde_json::json!({
+            "bytes": len,
+            "sha256": sha,
+            "stoppedContainer": true,
+            "durationMs": 1234,
+        })
+    );
+    assert_eq!(
+        h.mock.paths(),
+        vec![
+            "op1/start",
+            "op1/parts/1",
+            "op1/parts/2",
+            "op1/parts/3",
+            "op1/complete"
+        ]
+    );
+    assert_eq!(
+        h.mock.body("start"),
+        serde_json::json!({"bytes": len, "sha256": sha, "parts": 3})
+    );
+    assert_eq!(
+        h.mock.body("complete"),
+        serde_json::json!({
+            "parts": [
+                {"n": 1, "etag": "\"etag-1\""},
+                {"n": 2, "etag": "\"etag-2\""},
+                {"n": 3, "etag": "\"etag-3\""},
+            ],
+            "bytes": len,
+            "sha256": sha,
+        })
+    );
+    let puts = h.mock.puts.lock().unwrap().clone();
+    assert_eq!(puts[&1].len(), MIN_PART_BYTES as usize);
+    assert_eq!(puts[&3].len(), 1000);
+    let joined: Vec<u8> = puts.into_values().flatten().collect();
+    assert_eq!(joined, data);
+    assert_eq!(h.mock.bad_auth.load(Ordering::SeqCst), 0);
+    assert!(h.files().is_empty(), "left behind: {:?}", h.files());
+}
+
+#[tokio::test]
+async fn empty_spool_is_one_empty_part() {
+    let h = harness().await;
+    h.mark_runner();
+    let op = mkop("op1");
+    let (_, sha) = h.write_spool("op1", 0);
+    h.write_result("op1", &done_result("op1", 0, &sha));
+    let ack = h.settle(&op).await;
+    assert_eq!(ack.status, "DONE", "{:?}", ack.error);
+    assert_eq!(h.mock.body("start")["parts"], 1);
+    assert_eq!(h.mock.puts.lock().unwrap()[&1].len(), 0);
+}
+
+#[tokio::test]
+async fn spool_mismatch_fails_before_any_upload() {
+    let h = harness().await;
+    h.mark_runner();
+    let op = mkop("op1");
+    let (_, _sha) = h.write_spool("op1", 4096);
+    h.write_result("op1", &done_result("op1", 4096, &"0".repeat(64)));
+    let ack = h.settle(&op).await;
+    assert_eq!(ack.status, "FAILED");
+    assert!(ack.error.unwrap().starts_with(E_INTEGRITY));
+    assert!(h.mock.paths().is_empty());
+    assert!(h.files().is_empty());
+
+    // Malformed DONE results never start an upload either.
+    let op2 = mkop("op2");
+    let mut bad = done_result("op2", 1, "not-a-sha");
+    h.write_result("op2", &bad);
+    assert!(failed_code(h.exec.execute(&op2).await).starts_with(E_RUNNER));
+    let op3 = mkop("op3");
+    bad = done_result("op3", 1, &"a".repeat(64));
+    bad.spool_file = Some("../etc/passwd".into());
+    h.write_result("op3", &bad);
+    assert!(failed_code(h.exec.execute(&op3).await).starts_with(E_RUNNER));
+    assert!(h.mock.paths().is_empty());
+}
+
+#[tokio::test]
+async fn upload_failure_aborts_and_never_leaks_the_signature() {
+    let h = harness().await;
+    h.mark_runner();
+    h.mock.dead_s3.store(true, Ordering::SeqCst);
+    let op = mkop("op1");
+    let (_, sha) = h.write_spool("op1", 1024);
+    h.write_result("op1", &done_result("op1", 1024, &sha));
+    let ack = h.settle(&op).await;
+    assert_eq!(ack.status, "FAILED");
+    let error = ack.error.unwrap();
+    assert!(error.starts_with(E_UPLOAD), "{error}");
+    assert!(error.contains("part 1"), "{error}");
+    assert!(!error.contains("SECRET"), "signature leaked: {error}");
+    assert!(!error.contains("X-Amz"), "query leaked: {error}");
+    let paths = h.mock.paths();
+    assert_eq!(paths.first().map(String::as_str), Some("op1/start"));
+    // Every attempt gets a fresh presigned URL.
+    assert_eq!(
+        paths.iter().filter(|p| p.as_str() == "op1/parts/1").count(),
+        PART_ATTEMPTS as usize
+    );
+    assert_eq!(paths.last().map(String::as_str), Some("op1/abort"));
+    assert!(!paths.iter().any(|p| p.ends_with("complete")));
+    assert!(h.files().is_empty());
+}
+
+#[tokio::test]
+async fn expired_ops_are_terminal_and_abort_running_uploads() {
+    let h = harness().await;
+    h.mark_runner();
+    // Already past expiry: nothing is handed to the runner.
+    let late = op_with("op0", payload(), Some(now_secs() - 1));
+    match h.exec.execute(&late).await {
+        VolumeBackupExecution::Terminal(ack) => assert_eq!(ack.status, "EXPIRED"),
+        other => panic!("{other:?}"),
+    }
+    assert!(h.files().is_empty());
+
+    // Expiry while the upload hangs: the task is dropped and the plane
+    // upload aborted.
+    h.mock.hang_s3.store(true, Ordering::SeqCst);
+    let op = op_with("op1", payload(), Some(now_secs() + 2));
+    let (_, sha) = h.write_spool("op1", 1024);
+    h.write_result("op1", &done_result("op1", 1024, &sha));
+    assert_eq!(h.exec.execute(&op).await, VolumeBackupExecution::Defer);
+    let ack = h.settle(&op).await;
+    assert_eq!(ack.status, "EXPIRED");
+    assert_eq!(h.mock.paths().last().map(String::as_str), Some("op1/abort"));
+    assert!(h.files().is_empty());
+    assert!(h.exec.uploads.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn concurrent_uploads_are_bounded() {
+    let h = harness().await;
+    h.mark_runner();
+    h.mock.hang_s3.store(true, Ordering::SeqCst);
+    for i in 0..=MAX_UPLOADS {
+        let id = format!("op{i}");
+        let (_, sha) = h.write_spool(&id, 128);
+        h.write_result(&id, &done_result(&id, 128, &sha));
+        assert_eq!(
+            h.exec.execute(&mkop(&id)).await,
+            VolumeBackupExecution::Defer
+        );
+    }
+    assert_eq!(h.exec.uploads.lock().unwrap().len(), MAX_UPLOADS);
+    // The over-limit op keeps its result for a later pull.
+    assert!(h
+        .dir
+        .join(format!("op{MAX_UPLOADS}{RESULT_SUFFIX}"))
+        .exists());
+}
+
+#[test]
+fn redact_strips_secrets() {
+    assert_eq!(
+        redact("https://user:pw@bucket.s3.example.com/k/obj?X-Amz-Signature=abc&x=1#frag"),
+        "https://bucket.s3.example.com/k/obj"
+    );
+    assert_eq!(redact("not a url ?sig=1"), "<invalid url>");
+    let url =
+        PresignedUrl(reqwest::Url::parse("https://s3.example.com/o?X-Amz-Signature=abc").unwrap());
+    assert!(!format!("{url:?}").contains("abc"));
+    assert!(!format!("{url}").contains("abc"));
+}
+
+#[test]
+fn runner_deadline_keeps_a_quarter_up_to_an_hour() {
+    let h = 3600 * 1000;
+    assert_eq!(runner_deadline_ms(0, 6 * h), 5 * h);
+    assert_eq!(runner_deadline_ms(0, 2 * h), 2 * h - h / 2);
+    assert_eq!(runner_deadline_ms(10, 10), 10);
+    assert_eq!(runner_deadline_ms(20, 10), 10);
+}
+
+#[test]
+fn plane_rejects_bad_config() {
+    assert!(BackupPlane::new(
+        "not a url",
+        CELL,
+        "t".into(),
+        Duration::from_secs(1),
+        Duration::from_secs(1)
+    )
+    .is_err());
+    assert!(BackupPlane::new(
+        "http://x",
+        "../c",
+        "t".into(),
+        Duration::from_secs(1),
+        Duration::from_secs(1)
+    )
+    .is_err());
+}
