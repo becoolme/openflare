@@ -1,7 +1,7 @@
 {
   "schemaVersion": 1,
   "source": "snapshot-protocol/src/compute_desired.rs",
-  "sourceSha256": "b07fca07baa580cc119cee2dde0a489f3026b9eb3026799619805980fcf9072c",
+  "sourceSha256": "2d7c259491ec23c85e413f522e4911c19d3dd6c62b42f994ce386668ccd9aecf",
   "structs": [
     {
       "name": "AiBinding",
@@ -820,6 +820,50 @@
           "name": "protocol",
           "wireName": "protocol",
           "type": "ContainerPortProtocol",
+          "optional": false,
+          "serde": {
+            "renames": [],
+            "defaults": false,
+            "skipSerializingIf": [],
+            "denyUnknownFields": false,
+            "tag": null
+          }
+        }
+      ]
+    },
+    {
+      "name": "ContainerPublicTcpDesired",
+      "fields": [
+        {
+          "name": "port_name",
+          "wireName": "portName",
+          "type": "String",
+          "optional": false,
+          "serde": {
+            "renames": [],
+            "defaults": false,
+            "skipSerializingIf": [],
+            "denyUnknownFields": false,
+            "tag": null
+          }
+        },
+        {
+          "name": "host_port",
+          "wireName": "hostPort",
+          "type": "u16",
+          "optional": false,
+          "serde": {
+            "renames": [],
+            "defaults": false,
+            "skipSerializingIf": [],
+            "denyUnknownFields": false,
+            "tag": null
+          }
+        },
+        {
+          "name": "allow_cidrs",
+          "wireName": "allowCidrs",
+          "type": "Vec<String>",
           "optional": false,
           "serde": {
             "renames": [],
@@ -2330,6 +2374,21 @@
           }
         },
         {
+          "name": "public_tcp",
+          "wireName": "publicTcp",
+          "type": "Vec<ContainerPublicTcpDesired>",
+          "optional": false,
+          "serde": {
+            "renames": [],
+            "defaults": true,
+            "skipSerializingIf": [
+              "Vec::is_empty"
+            ],
+            "denyUnknownFields": false,
+            "tag": null
+          }
+        },
+        {
           "name": "instance",
           "wireName": "instance",
           "type": "ContainerInstanceDesired",
@@ -3272,6 +3331,7 @@
           "Option::is_none",
           "Vec::is_empty",
           "Vec::is_empty",
+          "Vec::is_empty",
           "Option::is_none",
           "Vec::is_empty",
           "is_false",
@@ -3284,7 +3344,8 @@
       },
       "name": "ContainerPortProtocol",
       "variants": [
-        "Http"
+        "Http",
+        "Tcp"
       ]
     },
     {
