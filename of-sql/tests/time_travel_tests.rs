@@ -1,16 +1,17 @@
 //! Offline Time Travel: timeline indexing, restore by time/bookmark, dry run, writer lock and
 //! retention-window GC.
 
-use of_objstore::{MemoryStore, ObjectStore};
+use of_objstore::{MemoryStore, ObjectStore, StoreError};
 use of_sql::bookmark::BookmarkSigner;
 use of_sql::clock::{Clock, TestClock};
 use of_sql::engine::{EngineRegistry, PersisterPair, ResultsFormat, SqlStmt, TxnCtx};
 use of_sql::paths::queue_root_for;
 use of_sql::paths::ResourceKind::D1;
-use of_sql::persist::{PersistConfig, Persister};
+use of_sql::persist::{PersistConfig, PersistError, Persister, SnapshotMeta};
 use of_sql::seg;
 use of_sql::time_travel::{restore, TimeTravelError};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -402,6 +403,470 @@ fn rows(path: &std::path::Path) -> Vec<i64> {
         .unwrap()
         .map(|r| r.unwrap())
         .collect()
+}
+
+/// A timeline with the shape issue #315 isolates:
+///
+/// ```text
+/// lsn 1..6   original writes, checkpoints at 2/4/6
+/// lsn 7      time-travel republish of lsn 3 (snapshot only; no segment 7)
+/// lsn 8      post-republish write -- the restore target, before the next checkpoint
+/// lsn 9      next checkpoint, so the manifest baseline is beyond the target
+/// ```
+///
+/// Restoring lsn 8 after the lsn-9 checkpoint must therefore find the lsn-7
+/// republish snapshot through its metadata sidecar and replay only segment 8.
+struct RepublishWindowFixture {
+    _tmp: tempfile::TempDir,
+    store: Arc<MemoryStore>,
+    persister: Arc<Persister>,
+    signer: BookmarkSigner,
+    republish_epoch: u64,
+    republish_lsn: u64,
+    target_epoch: u64,
+    target_lsn: u64,
+    target_bookmark: String,
+    post_checkpoint_lsn: u64,
+}
+
+impl RepublishWindowFixture {
+    fn republish_meta_key(&self) -> String {
+        seg::snap_meta_key(D1, DB, self.republish_epoch, self.republish_lsn)
+    }
+}
+
+fn republish_window_fixture() -> RepublishWindowFixture {
+    let tmp = tempfile::tempdir().unwrap();
+    let store: Arc<MemoryStore> = Arc::new(MemoryStore::new());
+    let clock = Arc::new(TestClock::new(1_000_000));
+    let root = tmp.path().join("writer");
+    let p = Arc::new(
+        Persister::new(
+            store.clone() as Arc<dyn ObjectStore>,
+            cfg(2),
+            clock,
+            root.clone(),
+            D1,
+        )
+        .with_time_travel_retention(7 * 24 * 60 * 60 * 1000),
+    );
+    let reg = registry(root.clone(), p.clone());
+    let e = reg.get(D1, DB).unwrap();
+    write(&e, "CREATE TABLE t(v INTEGER)"); // lsn 1
+    write(&e, "INSERT INTO t VALUES (1)"); // lsn 2 (checkpoint)
+    write(&e, "INSERT INTO t VALUES (2)"); // lsn 3 -- state A
+    let a_lsn = e.commit_lsn();
+    write(&e, "INSERT INTO t VALUES (3)"); // lsn 4 (checkpoint)
+    write(&e, "INSERT INTO t VALUES (4)"); // lsn 5
+    write(&e, "INSERT INTO t VALUES (5)"); // lsn 6 (checkpoint)
+    let b_epoch = e.lease_epoch();
+    assert_eq!((a_lsn, e.commit_lsn(), b_epoch), (3, 6, 1));
+    e.release_lease();
+    drop(e);
+    drop(reg);
+
+    // Republish state A as lsn 7. That point is a snapshot object, not a segment.
+    let signer = BookmarkSigner::new([17u8; 32]);
+    let bookmark_a = signer.sign(DB, b_epoch, a_lsn);
+    let first = restore(&p, DB, None, Some(&bookmark_a), Some(&signer), false).unwrap();
+    assert_eq!(first.resolved_lsn, a_lsn);
+    assert_eq!(rows(&p.db_file_path(DB)), vec![1, 2]);
+    let republish_epoch = first.new_epoch;
+    let republish_lsn = first.new_lsn;
+    assert_eq!(republish_lsn, 7);
+    assert!(
+        store_get(
+            &store,
+            &seg::seg_key(D1, DB, republish_epoch, republish_lsn),
+        )
+        .is_none(),
+        "the republish point must not have a segment object"
+    );
+    assert!(
+        store_get(
+            &store,
+            &seg::snap_meta_key(D1, DB, republish_epoch, republish_lsn)
+        )
+        .is_some(),
+        "test setup requires the republish snapshot metadata sidecar"
+    );
+
+    // Restart the writer, write the target lsn 8 before any post-republish
+    // checkpoint, then write lsn 9 which checkpoints beyond the target.
+    let reg2 = registry(root.clone(), p.clone());
+    let e2 = reg2.get(D1, DB).unwrap();
+    assert_eq!(e2.commit_lsn(), republish_lsn);
+    let target_epoch = e2.lease_epoch();
+    write(&e2, "INSERT INTO t VALUES (10)"); // lsn 8 -- target
+    let target_lsn = e2.commit_lsn();
+    assert_eq!(target_lsn, republish_lsn + 1);
+    assert_eq!(
+        p.read_manifest_doc(DB)
+            .unwrap()
+            .unwrap()
+            .snapshot
+            .unwrap()
+            .lsn,
+        republish_lsn,
+        "the target must sit before the next post-republish checkpoint"
+    );
+    let target_bookmark = signer.sign(DB, target_epoch, target_lsn);
+    write(&e2, "INSERT INTO t VALUES (11)"); // lsn 9 -- checkpoint beyond the target
+    let post_checkpoint_lsn = e2.commit_lsn();
+    assert_eq!(post_checkpoint_lsn, target_lsn + 1);
+    assert_eq!(
+        p.read_manifest_doc(DB)
+            .unwrap()
+            .unwrap()
+            .snapshot
+            .unwrap()
+            .lsn,
+        post_checkpoint_lsn,
+        "test setup requires a later checkpoint beyond the target"
+    );
+    assert_eq!(rows(&p.db_file_path(DB)), vec![1, 2, 10, 11]);
+    e2.release_lease();
+    drop(e2);
+    drop(reg2);
+
+    RepublishWindowFixture {
+        _tmp: tmp,
+        store,
+        persister: p,
+        signer,
+        republish_epoch,
+        republish_lsn,
+        target_epoch,
+        target_lsn,
+        target_bookmark,
+        post_checkpoint_lsn,
+    }
+}
+
+/// Object-store wrapper that fails only snapshot-metadata writes while the
+/// switch is on. Snapshot object uploads and manifest CAS operations still use
+/// the real backend, isolating the republish durability ordering.
+struct FailSnapMetaStore {
+    inner: Arc<MemoryStore>,
+    fail: Arc<AtomicBool>,
+}
+
+#[async_trait::async_trait]
+impl ObjectStore for FailSnapMetaStore {
+    async fn get(&self, key: &str) -> Result<Option<of_objstore::StoredObject>, StoreError> {
+        self.inner.get(key).await
+    }
+    async fn head(&self, key: &str) -> Result<Option<of_objstore::ObjectMeta>, StoreError> {
+        self.inner.head(key).await
+    }
+    async fn put_if_none_match(&self, key: &str, body: &[u8]) -> Result<String, StoreError> {
+        self.inner.put_if_none_match(key, body).await
+    }
+    async fn put_if_match(
+        &self,
+        key: &str,
+        expected: &str,
+        body: &[u8],
+    ) -> Result<String, StoreError> {
+        self.inner.put_if_match(key, expected, body).await
+    }
+    async fn put(&self, key: &str, body: &[u8]) -> Result<String, StoreError> {
+        if self.fail.load(Ordering::SeqCst) && key.contains("/snap-") && key.ends_with(".json") {
+            return Err(StoreError::unavailable(
+                true,
+                "injected snapshot metadata failure",
+            ));
+        }
+        self.inner.put(key, body).await
+    }
+    async fn list(&self, prefix: &str) -> Result<of_objstore::ListPage, StoreError> {
+        self.inner.list(prefix).await
+    }
+    async fn delete(&self, key: &str) -> Result<(), StoreError> {
+        self.inner.delete(key).await
+    }
+    async fn put_file(
+        &self,
+        key: &str,
+        src: &std::path::Path,
+        if_none_match: bool,
+    ) -> Result<of_objstore::FilePutOutcome, StoreError> {
+        self.inner.put_file(key, src, if_none_match).await
+    }
+}
+
+/// The republish snapshot is the only representation of its lsn (there is no
+/// segment to replay through). Its metadata sidecar is therefore part of the
+/// durable publish: if the sidecar write fails, the manifest must not publish
+/// the republish point; a later retry after the transient failure must succeed.
+#[test]
+fn republish_sidecar_write_is_durable_before_manifest_publish() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mem = Arc::new(MemoryStore::new());
+    let fail = Arc::new(AtomicBool::new(false));
+    let store = Arc::new(FailSnapMetaStore {
+        inner: mem.clone(),
+        fail: fail.clone(),
+    });
+    let clock = Arc::new(TestClock::new(1_000_000));
+    let root = tmp.path().join("writer");
+    let p = Arc::new(
+        Persister::new(
+            store.clone() as Arc<dyn ObjectStore>,
+            cfg(0),
+            clock,
+            root.clone(),
+            D1,
+        )
+        .with_time_travel_retention(7 * 24 * 60 * 60 * 1000),
+    );
+    let reg = registry(root.clone(), p.clone());
+    let e = reg.get(D1, DB).unwrap();
+    write(&e, "CREATE TABLE t(v INTEGER)"); // lsn 1
+    write(&e, "INSERT INTO t VALUES (1)"); // lsn 2 -- state A
+    let a_lsn = e.commit_lsn();
+    write(&e, "INSERT INTO t VALUES (2)"); // lsn 3 -- head B
+    let head = e.commit_lsn();
+    let epoch = e.lease_epoch();
+    assert_eq!((a_lsn, head, epoch), (2, 3, 1));
+    e.release_lease();
+    drop(e);
+    drop(reg);
+
+    let signer = BookmarkSigner::new([19u8; 32]);
+    let bookmark_a = signer.sign(DB, epoch, a_lsn);
+    fail.store(true, Ordering::SeqCst);
+    let err = restore(&p, DB, None, Some(&bookmark_a), Some(&signer), false).unwrap_err();
+    match err {
+        TimeTravelError::Persist(PersistError::Store(StoreError::Unavailable {
+            reason, ..
+        })) => {
+            assert!(
+                reason.contains("injected snapshot metadata failure"),
+                "unexpected store failure: {reason}"
+            );
+        }
+        other => panic!("metadata write failure must be typed, got {other:?}"),
+    }
+    let manifest = p.read_manifest_doc(DB).unwrap().unwrap();
+    assert_eq!(
+        manifest.lsn, head,
+        "the failed sidecar write must not publish the republish lsn"
+    );
+    assert_ne!(
+        manifest.snapshot.as_ref().map(|s| s.lsn),
+        Some(head + 1),
+        "the manifest must not adopt the republish snapshot without metadata"
+    );
+    let failed_epoch = epoch + 1;
+    assert!(
+        store_get(&mem, &seg::snap_meta_key(D1, DB, failed_epoch, head + 1)).is_none(),
+        "the injected failure really means no metadata sidecar"
+    );
+
+    fail.store(false, Ordering::SeqCst);
+    let retried = restore(&p, DB, None, Some(&bookmark_a), Some(&signer), false).unwrap();
+    assert_eq!(retried.new_lsn, head + 1);
+    assert_eq!(rows(&p.db_file_path(DB)), vec![1]);
+    assert!(
+        store_get(
+            &mem,
+            &seg::snap_meta_key(D1, DB, retried.new_epoch, retried.new_lsn)
+        )
+        .is_some(),
+        "the successful retry publishes the durable metadata sidecar"
+    );
+}
+
+/// Issue #315 positive control: once the manifest baseline has advanced beyond
+/// the target, restore_plan still resolves the republish snapshot through its
+/// sidecar and replays only the post-republish segment tail.
+#[test]
+fn restore_plan_resolves_post_republish_target_after_later_checkpoint() {
+    let f = republish_window_fixture();
+    let before = f.persister.read_manifest_doc(DB).unwrap().unwrap();
+    assert_eq!(
+        before.snapshot.as_ref().map(|s| s.lsn),
+        Some(f.post_checkpoint_lsn),
+        "the manifest baseline must have advanced beyond the target"
+    );
+    let plan = f
+        .persister
+        .restore_plan(DB, f.target_lsn, &before.chain)
+        .unwrap();
+    assert_eq!(plan.snapshot.as_ref().map(|s| s.lsn), Some(f.republish_lsn));
+    let expected_key = seg::snap_key(D1, DB, f.republish_epoch, f.republish_lsn);
+    assert_eq!(
+        plan.snapshot.as_ref().map(|s| s.key.as_str()),
+        Some(expected_key.as_str())
+    );
+
+    let outcome = restore(
+        &f.persister,
+        DB,
+        None,
+        Some(&f.target_bookmark),
+        Some(&f.signer),
+        false,
+    )
+    .unwrap();
+    assert_eq!(outcome.resolved_lsn, f.target_lsn);
+    assert_eq!(outcome.resolved_epoch, f.target_epoch);
+    assert_eq!(outcome.snapshot_lsn, Some(f.republish_lsn));
+    assert_eq!(
+        outcome.segments_replayed,
+        f.target_lsn - f.republish_lsn,
+        "only the post-republish segment tail is replayed"
+    );
+    assert_eq!(rows(&f.persister.db_file_path(DB)), vec![1, 2, 10]);
+}
+
+/// Issue #315 negative control: if the republish sidecar is absent, the restore
+/// must fail typed -- it must not silently replay the pre-republish chain across
+/// a snapshot-only republish point and produce the wrong database.
+#[test]
+fn missing_republish_sidecar_fails_closed_instead_of_replaying_across_it() {
+    let f = republish_window_fixture();
+    let meta_key = f.republish_meta_key();
+    assert!(store_get(&f.store, &meta_key).is_some());
+    of_objstore::block_on_store(f.store.delete(&meta_key)).unwrap();
+
+    let err = restore(
+        &f.persister,
+        DB,
+        None,
+        Some(&f.target_bookmark),
+        Some(&f.signer),
+        false,
+    )
+    .unwrap_err();
+    match err {
+        TimeTravelError::Persist(PersistError::Corrupt(msg)) => {
+            assert!(
+                msg.contains("segment lsn") && msg.contains("missing"),
+                "unexpected corruption message: {msg}"
+            );
+        }
+        other => panic!("missing sidecar must fail typed, got {other:?}"),
+    }
+    assert_eq!(
+        rows(&f.persister.db_file_path(DB)),
+        vec![1, 2, 10, 11],
+        "the failed restore must not replace the pre-restore image"
+    );
+}
+
+/// Issue #315 negative control: an unreadable sidecar is corruption at plan
+/// time, never a fallback that can resurrect the wrong pre-republish history.
+#[test]
+fn corrupt_republish_sidecar_fails_closed_at_plan_time() {
+    let f = republish_window_fixture();
+    f.store
+        .corrupt(&f.republish_meta_key(), b"not-json".to_vec());
+
+    let err = restore(
+        &f.persister,
+        DB,
+        None,
+        Some(&f.target_bookmark),
+        Some(&f.signer),
+        false,
+    )
+    .unwrap_err();
+    match err {
+        TimeTravelError::Persist(PersistError::Corrupt(msg)) => {
+            assert!(
+                msg.contains("snapshot meta json"),
+                "unexpected corruption message: {msg}"
+            );
+        }
+        other => panic!("corrupt sidecar must fail typed, got {other:?}"),
+    }
+    assert_eq!(
+        rows(&f.persister.db_file_path(DB)),
+        vec![1, 2, 10, 11],
+        "the failed restore must not replace the pre-restore image"
+    );
+}
+
+/// Issue #315 negative control: the sidecar lsn is part of the integrity
+/// contract, not user-editable metadata. If it is advanced from the republish
+/// lsn 7 to the target lsn 8, restore_plan must reject the key/body mismatch;
+/// otherwise the lsn-7 image would be accepted as lsn 8 with zero replay and
+/// the post-republish write would silently disappear.
+#[test]
+fn lsn_tampered_republish_sidecar_fails_closed_instead_of_shifting_the_baseline() {
+    let f = republish_window_fixture();
+    let meta_key = f.republish_meta_key();
+    let raw = store_get(&f.store, &meta_key).unwrap();
+    let mut meta: SnapshotMeta = serde_json::from_slice(&raw).unwrap();
+    assert_eq!(meta.lsn, f.republish_lsn);
+    meta.lsn = f.target_lsn;
+    f.store
+        .corrupt(&meta_key, serde_json::to_vec(&meta).unwrap());
+
+    let err = restore(
+        &f.persister,
+        DB,
+        None,
+        Some(&f.target_bookmark),
+        Some(&f.signer),
+        false,
+    )
+    .unwrap_err();
+    match err {
+        TimeTravelError::Persist(PersistError::Corrupt(msg)) => {
+            assert!(
+                msg.contains("snapshot meta key mismatch"),
+                "unexpected corruption message: {msg}"
+            );
+        }
+        other => panic!("lsn-tampered sidecar must fail typed, got {other:?}"),
+    }
+    assert_eq!(
+        rows(&f.persister.db_file_path(DB)),
+        vec![1, 2, 10, 11],
+        "the failed restore must not replace the pre-restore image"
+    );
+}
+
+/// Issue #315 negative control: a syntactically valid sidecar whose hash no
+/// longer matches the snapshot object must fail at restore verification. A
+/// valid SQLite image from the wrong point in history must never be accepted
+/// just because the sidecar itself parsed.
+#[test]
+fn tampered_republish_sidecar_hash_fails_closed_at_restore_verification() {
+    let f = republish_window_fixture();
+    let meta_key = f.republish_meta_key();
+    let raw = store_get(&f.store, &meta_key).unwrap();
+    let mut meta: SnapshotMeta = serde_json::from_slice(&raw).unwrap();
+    meta.sha256 = "0".repeat(64);
+    f.store
+        .corrupt(&meta_key, serde_json::to_vec(&meta).unwrap());
+
+    let err = restore(
+        &f.persister,
+        DB,
+        None,
+        Some(&f.target_bookmark),
+        Some(&f.signer),
+        false,
+    )
+    .unwrap_err();
+    match err {
+        TimeTravelError::Persist(PersistError::Corrupt(msg)) => {
+            assert!(
+                msg.contains("snapshot sha256 mismatch"),
+                "unexpected corruption message: {msg}"
+            );
+        }
+        other => panic!("tampered sidecar must fail typed, got {other:?}"),
+    }
+    assert_eq!(
+        rows(&f.persister.db_file_path(DB)),
+        vec![1, 2, 10, 11],
+        "the failed restore must not replace the pre-restore image"
+    );
 }
 
 /// Issue #311 regression: after a time-travel restore republishes the database image under a

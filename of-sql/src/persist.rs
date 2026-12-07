@@ -1072,7 +1072,7 @@ impl Persister {
         lsn: u64,
         db_file: &Path,
     ) -> Result<SnapshotRef, PersistError> {
-        self.upload_snapshot_dl(database_id, epoch, lsn, db_file, None)
+        self.upload_snapshot_impl(database_id, epoch, lsn, db_file, None, false)
     }
 
     fn upload_snapshot_dl(
@@ -1082,6 +1082,33 @@ impl Persister {
         lsn: u64,
         db_file: &Path,
         dl: Option<std::time::Instant>,
+    ) -> Result<SnapshotRef, PersistError> {
+        self.upload_snapshot_impl(database_id, epoch, lsn, db_file, dl, false)
+    }
+
+    /// Upload a snapshot whose metadata sidecar is structurally required for
+    /// later restore-plan resolution. Used only for Time Travel republishes:
+    /// unlike a checkpoint, a republish lsn has no segment object, so losing
+    /// the sidecar makes post-republish targets unreachable even though every
+    /// byte of the snapshot itself is present.
+    fn upload_snapshot_durable_meta(
+        &self,
+        database_id: &str,
+        epoch: u64,
+        lsn: u64,
+        db_file: &Path,
+    ) -> Result<SnapshotRef, PersistError> {
+        self.upload_snapshot_impl(database_id, epoch, lsn, db_file, None, true)
+    }
+
+    fn upload_snapshot_impl(
+        &self,
+        database_id: &str,
+        epoch: u64,
+        lsn: u64,
+        db_file: &Path,
+        dl: Option<std::time::Instant>,
+        require_meta: bool,
     ) -> Result<SnapshotRef, PersistError> {
         // T36b: stat first to judge the cap -- over the cap the file is not read (the pitfall of pathologically re-reading the whole db,
         // section 4.5); the fs backend's put_file streams the copy and does not materialize either.
@@ -1099,8 +1126,11 @@ impl Persister {
                 other => PersistError::Store(other),
             })?;
         let committed_at_ms = self.clock.now_ms();
-        // Time Travel sidecar. Best-effort: the snapshot+manifest path does not depend on it, but
-        // without it an older snapshot is not eligible as a Time Travel baseline.
+        // Time Travel sidecar. Ordinary checkpoints keep it best-effort: their
+        // segment chain remains replayable without it, so a transient metadata
+        // failure must not fail the write path. A republish snapshot is different:
+        // its lsn has no segment, so the caller sets `require_meta` and a write
+        // failure aborts before the manifest can publish that snapshot point.
         let meta = SnapshotMeta {
             v: 1,
             database_id: database_id.into(),
@@ -1110,12 +1140,15 @@ impl Persister {
             size: out.len,
             committed_at_ms,
         };
-        if let Ok(bytes) = serde_json::to_vec(&meta) {
-            let meta_key = seg::snap_meta_key(self.kind, database_id, epoch, lsn);
-            if let Err(e) = self.store_put(&meta_key, &bytes) {
-                tracing::warn!(db = %database_id, lsn, error = %e,
-                    "snapshot metadata write failed; Time Travel cannot use this baseline");
+        let bytes = serde_json::to_vec(&meta)
+            .map_err(|e| PersistError::Corrupt(format!("snapshot meta json: {e}")))?;
+        let meta_key = seg::snap_meta_key(self.kind, database_id, epoch, lsn);
+        if let Err(e) = self.store_put(&meta_key, &bytes) {
+            if require_meta {
+                return Err(e);
             }
+            tracing::warn!(db = %database_id, lsn, error = %e,
+                "snapshot metadata write failed; Time Travel cannot use this baseline");
         }
         Ok(SnapshotRef {
             key,
@@ -1774,6 +1807,12 @@ impl Persister {
             if !e.key.ends_with(".json") || !e.key.contains("/snap-") {
                 continue;
             }
+            let Some((key_epoch, key_lsn)) = parse_snap_meta_key(&e.key) else {
+                return Err(PersistError::Corrupt(format!(
+                    "snapshot meta key malformed: {}",
+                    e.key
+                )));
+            };
             let Some(obj) = self.store_get(&e.key)? else {
                 continue;
             };
@@ -1781,6 +1820,17 @@ impl Persister {
                 .map_err(|e| PersistError::Corrupt(format!("snapshot meta json: {e}")))?;
             if meta.v != 1 || meta.database_id != database_id {
                 continue;
+            }
+            // The object key is the binding of the metadata to the immutable snapshot
+            // object. Trusting a self-declared epoch/lsn that disagrees with it can shift
+            // a snapshot-only republish baseline forward and restore the wrong image with
+            // zero segment replay (issue #315). Treat that as corruption, never as a
+            // reason to fall back to an older chain.
+            if meta.epoch != key_epoch || meta.lsn != key_lsn {
+                return Err(PersistError::Corrupt(format!(
+                    "snapshot meta key mismatch: key epoch {key_epoch} lsn {key_lsn}, body epoch {} lsn {}",
+                    meta.epoch, meta.lsn
+                )));
             }
             let snap_key = format!("{}.snap", e.key.trim_end_matches(".json"));
             out.push((snap_key, meta));
@@ -1845,7 +1895,8 @@ impl Persister {
         db_file: &Path,
         new_lsn: u64,
     ) -> Result<(), PersistError> {
-        let snap = self.upload_snapshot(database_id, handle.epoch, new_lsn, db_file)?;
+        let snap =
+            self.upload_snapshot_durable_meta(database_id, handle.epoch, new_lsn, db_file)?;
         let mut next = handle.clone();
         next.lsn = new_lsn;
         next.snapshot = Some(snap.clone());
@@ -2072,11 +2123,22 @@ fn parse_snap_name(key: &str) -> Option<u64> {
     u64::from_str_radix(lsn, 16).ok()
 }
 
-fn parse_snap_meta_lsn(key: &str) -> Option<u64> {
-    let name = key.rsplit('/').next()?;
+/// Parse the epoch/lsn of `{kind}/{id}/{epoch:016x}/snap-{lsn:016x}.json`.
+/// The metadata body repeats both values and must agree with them: the key is
+/// the only binding to the immutable snapshot object path.
+fn parse_snap_meta_key(key: &str) -> Option<(u64, u64)> {
+    let mut it = key.rsplit('/');
+    let name = it.next()?;
+    let epoch = it.next()?;
+    let epoch = u64::from_str_radix(epoch, 16).ok()?;
     let rest = name.strip_prefix("snap-")?;
     let lsn = rest.strip_suffix(".json")?;
-    u64::from_str_radix(lsn, 16).ok()
+    let lsn = u64::from_str_radix(lsn, 16).ok()?;
+    Some((epoch, lsn))
+}
+
+fn parse_snap_meta_lsn(key: &str) -> Option<u64> {
+    parse_snap_meta_key(key).map(|(_, lsn)| lsn)
 }
 
 fn parse_seg_name(key: &str) -> Option<(u64, u64)> {

@@ -71,7 +71,9 @@ root = "/var/lib/of-sql/persistence"
   1. the historical image is rebuilt in `.restore.tmp` and integrity-checked;
   2. it is renamed over `db.sqlite`;
   3. the new snapshot is uploaded;
-  4. the manifest CAS publishes `newLsn`.
+  4. its snapshot-metadata sidecar is written (required for a republish point, which has no
+     segment object of its own);
+  5. the manifest CAS publishes `newLsn`.
   A crash before the CAS leaves the local sidecar behind the manifest lsn, so the next writer
   restores the old head (the failed attempt is discarded); a crash after the CAS leaves the
   published state.
@@ -153,6 +155,10 @@ but an operator running concurrent promotion and time travel can still race the 
   (including undo-of-undo, checkpoint baselines, chains split across a takeover boundary,
   and the writer cold-open from a bare local root) -- the segments behind the pre-restore
   head survive the restore inside the retention window (issue #311);
+- a target after a snapshot-only republish but before the next checkpoint still resolves
+  through the republish snapshot sidecar after the manifest baseline advances; the sidecar
+  write is part of the durable republish protocol, and a missing, malformed, key/lsn-tampered,
+  or hash-tampered sidecar fails closed instead of restoring the wrong image (issue #315);
 - dry run leaves the manifest and local image untouched;
 - a live writer lock is refused;
 - retention keeps the in-window snapshots plus one baseline and replays from the right segment.
