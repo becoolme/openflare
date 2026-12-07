@@ -924,7 +924,8 @@ fn real_workerd_wf_lifecycle() {
         .as_str()
         .unwrap()
         .to_string();
-    wait_status_any(port, &id_term, &["running", "queued"], 20, &proc.log_path);
+    // The fixture parks in a durable sleep before termination.
+    wait_status(port, &id_term, "waiting", 20, &proc.log_path);
     let (code, body) = http(port, &format!("/action?id={id_term}&op=terminate"));
     assert_eq!(code, 200, "terminate: {body}");
     wait_status(port, &id_term, "terminated", 20, &proc.log_path);
@@ -1233,7 +1234,7 @@ fn real_workerd_wf_delete_get_race_loses_recreate() {
     wait_status_any(
         port,
         &id,
-        &["running", "queued", "complete"],
+        &["running", "queued", "waiting", "complete"],
         20,
         &proc.log_path,
     );
