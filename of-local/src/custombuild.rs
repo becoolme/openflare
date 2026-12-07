@@ -174,9 +174,13 @@ mod tests {
     use super::*;
 
     fn tmpdir() -> PathBuf {
+        // Counter, not just the clock: macOS timestamps are µs-granular,
+        // so parallel tests could otherwise share (and clobber) a dir.
+        static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let dir = std::env::temp_dir().join(format!(
-            "ofcustombuild-{}-{}",
+            "ofcustombuild-{}-{}-{}",
             std::process::id(),
+            SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .unwrap()
