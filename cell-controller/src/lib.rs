@@ -61,6 +61,7 @@ pub mod source;
 pub mod standalone;
 pub mod storagepurge;
 pub mod verify;
+pub mod volume_backup;
 pub mod wfops;
 
 pub use ack::{AckReport, AckSink, AckStatus};

@@ -344,6 +344,12 @@ pub struct AckCapabilities {
     /// port pool the control plane allocates from. Omitted when absent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub standalone_containers_public_tcp: Option<PublicTcpCapability>,
+    /// `CONTAINER_VOLUME_BACKUP` ops are executed here: the operator opted
+    /// in (`[standalone] volume_backup = true`, i.e. the co-located runner
+    /// ships the backup half) and the upload executor was built. Omitted
+    /// while false.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub container_volume_backup: bool,
 }
 
 /// `standaloneContainersPublicTcp` capability body.

@@ -1,0 +1,5 @@
+{
+  "error": "E_VOLUME_BACKUP_UPLOAD: part 2: part upload rejected: HTTP 403",
+  "seq": 12,
+  "status": "FAILED"
+}

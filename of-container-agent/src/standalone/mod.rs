@@ -31,6 +31,7 @@ pub mod reconcile;
 pub mod status;
 pub mod tar;
 pub mod usage;
+pub mod volume_backup;
 
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
@@ -186,10 +187,14 @@ async fn serve<F: FirewallApi>(
     shutdown: impl std::future::Future<Output = ()>,
 ) -> Result<(), String> {
     let interval = config.reconcile_interval;
+    if let Err(error) = volume_backup::write_marker(&config.standalone_dir) {
+        tracing::warn!(%error, "volume backup support marker not written");
+    }
     let mut runner = reconcile::Runner::new(config, docker, firewall, health::NetProber)?;
     tokio::pin!(shutdown);
     loop {
         runner.tick(Instant::now()).await;
+        runner.tick_backups(Instant::now()).await;
         tokio::select! {
             _ = &mut shutdown => return Ok(()),
             _ = tokio::time::sleep(interval) => {}

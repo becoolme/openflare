@@ -254,6 +254,43 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         } else {
             None
         };
+    // Container volume backups: opt-in per cell (`[standalone]
+    // volume_backup = true`) because the runner must ship the backup half.
+    // The capability is the executor actually built (fail closed).
+    let volume_backup_exec: Option<
+        std::sync::Arc<cell_controller::volume_backup::VolumeBackupExecutor>,
+    > = match config.standalone.as_ref().filter(|s| s.volume_backup) {
+        Some(standalone) => {
+            let token = std::fs::read_to_string(&config.token_file)
+                .expect("token_file unreadable")
+                .trim()
+                .to_string();
+            cell_controller::volume_backup::BackupPlane::new(
+                &config.control_plane_url,
+                &config.cell_id,
+                token,
+                std::time::Duration::from_secs(30),
+                std::time::Duration::from_secs(30 * 60),
+            )
+            .and_then(|plane| {
+                cell_controller::volume_backup::VolumeBackupExecutor::new(
+                    &standalone.dir,
+                    std::sync::Arc::new(plane),
+                )
+            })
+            .map(std::sync::Arc::new)
+            .map_err(|e| tracing::error!(%e, "volume backup executor init failed — capability off"))
+            .ok()
+        }
+        None => None,
+    };
+    if let Some(exec) = &volume_backup_exec {
+        if !exec.runner_ready() {
+            tracing::warn!(
+                "volume backups enabled but the runner has not advertised support yet; ops wait for it"
+            );
+        }
+    }
     let capabilities = cell_controller::ack::AckCapabilities {
         cron: cron_capability,
         assets: true,
@@ -376,6 +413,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         // payload ships in every pinned image) -- unconditionally on.
         browser: true,
         browser_run: browser_run_exec.is_some(),
+        container_volume_backup: volume_backup_exec.is_some(),
     };
     let mut controller = cell_controller::prod::build_controller(
         &config,
@@ -601,6 +639,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         || config.d1sql.is_some()
         || storage_purge_exec.is_some()
         || browser_run_exec.is_some()
+        || volume_backup_exec.is_some()
     {
         let cp = config.control_plane_url.clone();
         let cell = config.cell_id.clone();
@@ -745,6 +784,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 && kv_exec.is_none()
                 && r2_exec.is_none()
                 && browser_run_exec.is_none()
+                && volume_backup_exec.is_none()
             {
                 tracing::error!("no executor wired — cell-ops channel disabled");
                 return;
@@ -796,6 +836,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     ae_spawner.as_ref(),
                     cronrun_exec.as_ref(),
                     browser_run_exec.as_deref(),
+                    volume_backup_exec.as_deref(),
                     &mut seen,
                     &mut executed,
                     desired.as_ref(),

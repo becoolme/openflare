@@ -28,6 +28,11 @@ pub struct StandaloneConfig {
     /// `[standalone.public_tcp]`: set only where `of-tcp-ingress` runs.
     #[serde(default)]
     pub public_tcp: Option<PublicTcpConfig>,
+    /// Opt-in: execute `CONTAINER_VOLUME_BACKUP` ops through the runner
+    /// (`<dir>/volume-backups/`). Only set where the runner generation
+    /// ships volume backups; claims the `containerVolumeBackup` capability.
+    #[serde(default)]
+    pub volume_backup: bool,
 }
 
 /// Largest host port pool a cell may declare (one listener per port).

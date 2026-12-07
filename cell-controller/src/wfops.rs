@@ -693,6 +693,7 @@ pub async fn wfops_tick(
     ae_spawner: Option<&crate::ae_query::AeQuerySpawner>,
     cronrun_exec: Option<&crate::cronrun::CronRunExecutor>,
     browser_run_exec: Option<&crate::browserops::BrowserRunExecutor>,
+    volume_backup_exec: Option<&crate::volume_backup::VolumeBackupExecutor>,
     seen: &mut crate::execset::SeenSet,
     executed: &mut ExecutedSet,
     desired: Option<&snapshot_protocol::compute_desired::ComputeDesired>,
@@ -834,6 +835,16 @@ pub async fn wfops_tick(
                     Some(x) => match x.execute(op, desired, desired_expires_at).await {
                         crate::cronrun::CronRunExecution::Terminal(a) => a,
                         crate::cronrun::CronRunExecution::Defer => continue,
+                    },
+                    None => continue,
+                },
+                // CONTAINER_VOLUME_BACKUP: long-running (runner archive +
+                // multipart upload) — the executor never blocks this loop;
+                // `Defer` until the backup reaches a terminal outcome.
+                k if crate::volume_backup::is_volume_backup_kind(k) => match volume_backup_exec {
+                    Some(x) => match x.execute(op).await {
+                        crate::volume_backup::VolumeBackupExecution::Terminal(a) => a,
+                        crate::volume_backup::VolumeBackupExecution::Defer => continue,
                     },
                     None => continue,
                 },
@@ -1046,6 +1057,7 @@ mod tests {
             None,
             None,
             Some(&spawner),
+            None,
             None,
             None,
             &mut seen,

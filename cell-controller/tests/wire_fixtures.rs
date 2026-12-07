@@ -182,6 +182,93 @@ fn cron_run_ack_fixtures() {
     }
 }
 
+/// CONTAINER_VOLUME_BACKUP: terminal acks, the plane upload bodies, and the
+/// controller<->runner file protocol (the runner parses the same files in
+/// `of-container-agent`'s tests).
+#[test]
+fn volume_backup_fixtures() {
+    use cell_controller::volume_backup::{
+        complete_body, done_ack, failed_ack, start_body, CompletedPart, RunnerRequest,
+        RunnerResult, E_UPLOAD,
+    };
+    let sha = "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08";
+    check(
+        "volume-backup-ack-done.json",
+        serde_json::to_value(done_ack(11, 15_728_640, sha, true, 48_211)).unwrap(),
+    );
+    check(
+        "volume-backup-ack-failed.json",
+        serde_json::to_value(failed_ack(
+            12,
+            E_UPLOAD,
+            "part 2: part upload rejected: HTTP 403",
+        ))
+        .unwrap(),
+    );
+    check(
+        "volume-backup-start-body.json",
+        start_body(15_728_640, sha, 3),
+    );
+    let parts: Vec<CompletedPart> = (1..=3)
+        .map(|n| CompletedPart {
+            n,
+            etag: format!("\"etag-{n}\""),
+        })
+        .collect();
+    check(
+        "volume-backup-complete-body.json",
+        complete_body(&parts, 15_728_640, sha),
+    );
+    check(
+        "volume-backup-runner-request.json",
+        serde_json::to_value(RunnerRequest {
+            op_id: "op_01".into(),
+            backup_id: "bk_01".into(),
+            tenant: "tn_01".into(),
+            container_id: "ct_01".into(),
+            volume_id: "vol_01".into(),
+            mount_path: "/data".into(),
+            stop_container: true,
+            recipients: vec![
+                "age1ql3z7hjy54pw3hyww5ayyfg7zqgvc7w3j2elw8zmrj2kg5sfn9aqmcac8p".into(),
+            ],
+            compression: "zstd".into(),
+            deadline_unix_ms: 1_767_225_600_000,
+        })
+        .unwrap(),
+    );
+    check(
+        "volume-backup-runner-result-done.json",
+        serde_json::to_value(RunnerResult {
+            op_id: "op_01".into(),
+            status: "DONE".into(),
+            spool_file: Some("op_01.tar.zst.age".into()),
+            bytes: Some(15_728_640),
+            sha256: Some(sha.into()),
+            stopped_container: true,
+            duration_ms: 48_211,
+            code: None,
+            message: None,
+        })
+        .unwrap(),
+    );
+    check(
+        "volume-backup-runner-result-failed.json",
+        serde_json::to_value(RunnerResult {
+            op_id: "op_01".into(),
+            status: "FAILED".into(),
+            spool_file: None,
+            bytes: None,
+            sha256: None,
+            stopped_container: false,
+            duration_ms: 12,
+            code: Some("E_VOLUME_BACKUP_NO_SPACE".into()),
+            message: Some("need 2147483648 bytes, 1073741824 free".into()),
+        })
+        .unwrap(),
+    );
+}
+
 #[test]
 fn desired_ack_fixture() {
     // PARTIAL: real AckReport serialization (reason bounded, capabilities all bits).
@@ -240,6 +327,7 @@ fn desired_ack_fixture() {
             vectorize: true,
             browser: true,
             browser_run: false,
+            container_volume_backup: false,
         }),
     };
     check(
@@ -397,6 +485,14 @@ fn kv_capability_wire_shape() {
     .unwrap();
     assert_eq!(br_on["browserRun"], serde_json::json!(true));
     assert!(br_on.get("browser").is_none());
+    // Container volume backup: same omit-while-false shape.
+    assert!(off.get("containerVolumeBackup").is_none());
+    let vb_on = serde_json::to_value(AckCapabilities {
+        container_volume_backup: true,
+        ..Default::default()
+    })
+    .unwrap();
+    assert_eq!(vb_on["containerVolumeBackup"], serde_json::json!(true));
     let back: AckCapabilities =
         serde_json::from_value(serde_json::json!({"cron": true, "assets": true})).unwrap();
     assert!(!back.kv);
@@ -405,4 +501,5 @@ fn kv_capability_wire_shape() {
     assert!(!back.quotas);
     assert!(!back.analytics_engine);
     assert!(!back.browser_run);
+    assert!(!back.container_volume_backup);
 }
