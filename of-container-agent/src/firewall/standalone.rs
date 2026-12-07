@@ -15,8 +15,10 @@
 //! the future of-container-gateway, everything else from X is dropped.
 //!
 //! Anti-spoof (nft bridge family): a frame entering bridge X from a port
-//! must carry a leased (MAC, IPv4) pair; IPv6 frames are dropped (IPv6 is
-//! also disabled on the bridge).
+//! must carry a leased (MAC, IPv4) pair; IPv6 frames are dropped. The
+//! bridge's IPv6 sysctl is also disabled where the deployment permits it,
+//! but containerized runners normally cannot write `/proc/sys` and rely on
+//! the nftables drop as the enforcement layer.
 //!
 //! The chains are runner-owned and replaced atomically with
 //! `iptables-restore --noflush`; Docker's and the agent's own rules are
@@ -212,7 +214,12 @@ impl StandaloneFirewall {
             .stdout(Stdio::null())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
-        let mut child = command.spawn()?;
+        let mut child = command.spawn().map_err(|error| {
+            io::Error::new(
+                error.kind(),
+                format!("spawn {}: {error}", program.display()),
+            )
+        })?;
         if let (Some(input), Some(mut pipe)) = (stdin, child.stdin.take()) {
             pipe.write_all(input.as_bytes()).await?;
             drop(pipe);
@@ -270,7 +277,18 @@ impl FirewallApi for StandaloneFirewall {
             match std::fs::write(&path, b"1") {
                 Ok(()) => {}
                 Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-                Err(error) => return Err(error),
+                Err(error) => {
+                    // Container deployments mount /proc/sys read-only even when
+                    // the runner holds NET_ADMIN. IPv6 remains blocked by the
+                    // nftables bridge rules above, so this hardening sysctl is
+                    // best-effort rather than a reason to reject an otherwise
+                    // successfully applied firewall.
+                    tracing::info!(
+                        %error,
+                        %path,
+                        "bridge IPv6 sysctl unavailable; relying on nftables IPv6 drop"
+                    );
+                }
             }
         }
         Ok(())
@@ -340,5 +358,17 @@ pub mod tests {
         let mut bad = network(Egress::Internet);
         bad.endpoints[0].1 = "x; drop".into();
         assert!(validate(&[bad]).is_err());
+    }
+
+    #[tokio::test]
+    async fn spawn_errors_name_the_missing_program() {
+        let firewall = StandaloneFirewall::default();
+        let missing = PathBuf::from("/definitely-not-present/of-nft");
+        let error = firewall.run(&missing, &[], None).await.unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::NotFound);
+        assert!(
+            error.to_string().contains(missing.to_str().unwrap()),
+            "error names the program: {error}"
+        );
     }
 }
