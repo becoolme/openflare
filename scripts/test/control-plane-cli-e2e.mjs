@@ -46,6 +46,7 @@ function compareD1MigrationPaths(a, b) {
   return as.length - bs.length
 }
 const d1MigrationLedger = new Map()
+const d1ImportAssets = new Map()
 const queues = new Map()
 const queueOps = new Map()
 const assetObjects = new Map()
@@ -167,7 +168,8 @@ const server = http.createServer((req, res) => {
   req.on('end', () => {
     const rawBody = Buffer.concat(chunks)
     const assetUpload = parts[3] === 'local' && parts[4] === 'teams' && parts[6] === 'assets'
-    const b = rawBody.length && !assetUpload ? JSON.parse(rawBody.toString('utf8')) : {}
+    const d1TransferUpload = parts[3] === 'local' && parts[4] === 'd1' && parts[5] === 'databases' && parts[7] === 'import-assets'
+    const b = rawBody.length && !assetUpload && !d1TransferUpload ? JSON.parse(rawBody.toString('utf8')) : {}
     if (!isMaster && !keyScopes) return json(res, 401, 'bad token')
     if (keyScopes) {
       const need = requiredScope(req.method, u.pathname, b)
@@ -399,6 +401,42 @@ const server = http.createServer((req, res) => {
           return json(res, 200, { applied, pending: [...d1Ops.values()].filter((x) => x.kind === 'MIGRATIONS_APPLY' && x.status === 'PENDING') })
         }
         return json(res, 200, { migrations: applied })
+      }
+      if (action === 'import-assets' && req.method === 'POST') {
+        const inputSha256 = createHash('sha256').update(rawBody).digest('hex')
+        if (parts[8] === 'csv') {
+          const table = u.searchParams.get('table') ?? ''
+          const rows = rawBody.toString('utf8').trim().split(/\r?\n/).length - 1
+          const columns = rawBody.toString('utf8').split(/\r?\n/, 1)[0].split(',')
+          const generated = Buffer.from(`INSERT INTO "${table}" VALUES (1);\n`)
+          const assetId = `csvasset${String(d1ImportAssets.size + 1).padStart(18, '0')}`
+          const asset = {
+            table,
+            rows,
+            columns,
+            inputBytes: rawBody.length,
+            inputSha256: table === 'torn' ? '0'.repeat(64) : inputSha256,
+            sha256: createHash('sha256').update(generated).digest('hex'),
+            bytes: generated.length,
+          }
+          d1ImportAssets.set(assetId, asset)
+          return json(res, 201, { assetId, ...asset })
+        }
+        return json(res, 404, 'not found')
+      }
+      if (action === 'import' && req.method === 'POST') {
+        const asset = d1ImportAssets.get(b.assetId)
+        if (!asset) return json(res, 404, 'D1 transfer asset not found')
+        const opId = `d1-op-${d1Ops.size + 1}`
+        d1Ops.set(opId, {
+          id: opId,
+          kind: 'IMPORT',
+          payload: { assetId: b.assetId, sha256: asset.sha256, bytes: asset.bytes },
+          status: 'DONE',
+          result: { success: true, statements: asset.rows, rowsWritten: asset.rows },
+          error: null,
+        })
+        return json(res, 202, { opId, channel: 'cell' })
       }
       if ((action === 'query' || action === 'migrations' || action === 'promote' || action === 'time-travel') && req.method === 'POST') {
         const kind = action === 'query' ? 'EXECUTE' : action === 'migrations' ? 'MIGRATIONS_APPLY' : action === 'time-travel' ? 'TIME_TRAVEL' : 'PROMOTE'
@@ -1984,6 +2022,20 @@ new_classes=["KvCounter"]
   assert.match(await runErr(['d1', 'query', 'cli-db', '--sql', 'force-fail', '--profile', 'e2e']), /d1 EXECUTE op d1-op-\d+ FAILED: forced failure/)
   assert.match(await runErr(['d1', 'query', 'cli-db', '--sql', 'force-pending', '--profile', 'e2e']), /still PENDING/)
   assert.match(await runErr(['d1', 'execute', 'cli-db', '--command', 'sql-error select missing', '--profile', 'e2e']), /d1 EXECUTE failed \(OF_SQL_ERROR\): near "missing": syntax error/)
+  writeFileSync(join(tmp, 'import.csv'), 'id,name\n1,alpha\n2,beta\n')
+  const csvImport = JSON.parse(await run(['d1', 'import', 'cli-db', '--file', join(tmp, 'import.csv'), '--format', 'csv', '--table', 'users', '--null-empty', '--profile', 'e2e']))
+  assert.equal(csvImport.success, true)
+  assert.equal(csvImport.rowsWritten, 2)
+  assert.equal(csvImport.csvImport.rows, 2)
+  assert.deepEqual(csvImport.csvImport.columns, ['id', 'name'])
+  const importOp = [...d1Ops.values()].find((x) => x.kind === 'IMPORT')
+  assert.equal(importOp?.payload.bytes > 0, true)
+  assert.match(importOp?.payload.sha256 ?? '', /^[0-9a-f]{64}$/)
+  const opsBeforeTornCsv = d1Ops.size
+  assert.match(await runErr(['d1', 'import', 'cli-db', '--file', join(tmp, 'import.csv'), '--format', 'csv', '--table', 'torn', '--profile', 'e2e']), /CSV conversion input attestation mismatch/)
+  assert.equal(d1Ops.size, opsBeforeTornCsv)
+  assert.match(await runErr(['d1', 'import', 'cli-db', '--file', join(tmp, 'import.csv'), '--format', 'csv', '--profile', 'e2e']), /requires --table/)
+
   // D1 scoped data keys need no cells:read after openflare-control#216.
   // Name resolution is d1:read; every execution-channel op, even read-only
   // SQL, is d1:write and polling inherits that originating scope.
