@@ -1448,6 +1448,7 @@ fn t13_config(netpolicy: bool) -> cell_controller::prod::ProdConfig {
         metrics_listen: None,
         meter_sources: vec![],
         poll_interval_secs: 10,
+        settle_grace_secs: 60,
         cron_holder: "test".into(),
         fence_file: None,
         allow_insecure_http: false,
@@ -1798,4 +1799,228 @@ async fn fence_attestation_is_persisted_and_echoed_when_fence_leads() {
     assert_eq!(proof.attestation, "sig-7");
     assert_eq!(proof.payload_digest, snapshot7.payload_digest);
     assert_eq!(proof.envelope_digest, envelope7);
+}
+
+// ------------------------------------------------------------------
+// Settle grace: a pod that is only mid-switch is not a rollout failure
+// ------------------------------------------------------------------
+
+/// Rig whose controller holds the ack for up to 60 s while pods switch.
+fn settle_rig(pods: &[&str]) -> Rig {
+    let mut rig = rig(pods);
+    rig.controller = rig
+        .controller
+        .with_settle_grace(std::time::Duration::from_secs(60));
+    rig
+}
+
+/// Applies rev-7 cleanly, then rolls out rev-8 with `p1` still serving
+/// rev-7 (the pod has not picked the new files up yet).
+async fn roll_rev8_with_lagging_p1(rig: &mut Rig) -> SignedSnapshot {
+    let snap7 = publish("cell-1", 7, &[worker("w1", None)], 3600);
+    rig.source.push(Ok(Some(snap7.bytes.clone())));
+    assert_eq!(
+        rig.controller.reconcile_once(now()).await,
+        ReconcileOutcome::Applied {
+            revision: 7,
+            acked: true
+        }
+    );
+    rig.channel
+        .set_probe_loaded("p1", Some(7), Some(snap7.payload_digest.clone()));
+    publish("cell-1", 8, &[worker("w1", None), worker("w2", None)], 3600)
+}
+
+/// The probe right after delivery races the pod's async load. Within the
+/// grace that race sends NO ack (the publication stays pending upstream);
+/// once the pod catches up the single ack for the revision is APPLIED —
+/// no transient `PARTIAL pods-not-applied` ever reaches the control plane.
+#[tokio::test]
+async fn settle_grace_holds_ack_while_pod_switches() {
+    let mut rig = settle_rig(&["p0", "p1"]);
+    let snap8 = roll_rev8_with_lagging_p1(&mut rig).await;
+
+    rig.source.push(Ok(Some(snap8.bytes.clone())));
+    assert_eq!(
+        rig.controller.reconcile_once(now()).await,
+        ReconcileOutcome::Converging {
+            revision: 8,
+            pending_pods: vec!["p1".to_string()],
+        }
+    );
+    assert_eq!(rig.ack.sent().len(), 1, "no ack while the pod switches");
+
+    // Still switching on the next tick: still held.
+    rig.source.push(Ok(Some(snap8.bytes.clone())));
+    let t = now() + Duration::seconds(10);
+    assert!(matches!(
+        rig.controller.reconcile_once(t).await,
+        ReconcileOutcome::Converging { revision: 8, .. }
+    ));
+    assert_eq!(rig.ack.sent().len(), 1);
+
+    // The pod finishes loading rev-8 → APPLIED, without re-delivery.
+    rig.channel.clear_probe_loaded("p1");
+    rig.source.push(Ok(Some(snap8.bytes.clone())));
+    let t = now() + Duration::seconds(20);
+    assert_eq!(
+        rig.controller.reconcile_once(t).await,
+        ReconcileOutcome::Applied {
+            revision: 8,
+            acked: true
+        }
+    );
+    let rev8: Vec<_> = rig
+        .ack
+        .sent()
+        .into_iter()
+        .filter(|a| a.revision == 8)
+        .collect();
+    assert_eq!(rev8.len(), 1, "exactly one ack for rev-8: {rev8:?}");
+    assert_eq!(rev8[0].status, AckStatus::Applied);
+    assert_eq!(rig.channel.apply_calls("p1"), 2, "rev-7 + rev-8, once each");
+}
+
+/// A pod that never switches is still surfaced: once the grace elapses
+/// the honest `PARTIAL pods-not-applied` goes out as before.
+#[tokio::test]
+async fn settle_grace_elapsed_reports_partial() {
+    let mut rig = settle_rig(&["p0", "p1"]);
+    let snap8 = roll_rev8_with_lagging_p1(&mut rig).await;
+
+    rig.source.push(Ok(Some(snap8.bytes.clone())));
+    assert!(matches!(
+        rig.controller.reconcile_once(now()).await,
+        ReconcileOutcome::Converging { revision: 8, .. }
+    ));
+    rig.source.push(Ok(Some(snap8.bytes.clone())));
+    let late = now() + Duration::seconds(60);
+    let outcome = rig.controller.reconcile_once(late).await;
+    let ReconcileOutcome::Partial {
+        revision,
+        failed_pods,
+        acked,
+    } = outcome
+    else {
+        panic!("expected PARTIAL after the grace, got {outcome:?}")
+    };
+    assert_eq!(revision, 8);
+    assert_eq!(failed_pods, vec!["p1".to_string()]);
+    assert!(acked);
+    let last = rig.ack.sent().last().cloned().unwrap();
+    assert_eq!(last.status, AckStatus::Partial);
+    assert_eq!(last.reason.as_deref(), Some("pods-not-applied:p1"));
+}
+
+/// The grace window is anchored per revision: a newer revision restarts
+/// it instead of inheriting an older revision's (already elapsed) start.
+#[tokio::test]
+async fn settle_grace_restarts_for_a_new_revision() {
+    let mut rig = settle_rig(&["p0", "p1"]);
+    let snap8 = roll_rev8_with_lagging_p1(&mut rig).await;
+    rig.source.push(Ok(Some(snap8.bytes.clone())));
+    assert!(matches!(
+        rig.controller.reconcile_once(now()).await,
+        ReconcileOutcome::Converging { revision: 8, .. }
+    ));
+
+    let snap9 = publish("cell-1", 9, &[worker("w1", None)], 3600);
+    rig.source.push(Ok(Some(snap9.bytes.clone())));
+    let t = now() + Duration::seconds(90);
+    assert!(matches!(
+        rig.controller.reconcile_once(t).await,
+        ReconcileOutcome::Converging { revision: 9, .. }
+    ));
+}
+
+/// `workers-not-ready` is the pod's own "still launching" state — held
+/// like a pod on the previous generation.
+#[tokio::test]
+async fn settle_grace_treats_workers_not_ready_as_switching() {
+    let mut rig = settle_rig(&["p0"]);
+    rig.channel.set_ready("p0", false);
+    rig.channel.set_probe_reason("p0", "workers-not-ready");
+    rig.source.push(Ok(Some(
+        publish("cell-1", 7, &[worker("w1", None)], 3600).bytes,
+    )));
+    assert_eq!(
+        rig.controller.reconcile_once(now()).await,
+        ReconcileOutcome::Converging {
+            revision: 7,
+            pending_pods: vec!["p0".to_string()],
+        }
+    );
+    assert!(rig.ack.sent().is_empty());
+}
+
+/// Real failures are never held: a typed failure reason, a parked pod,
+/// a probe error, a failed delivery or a tenant failure on a converged
+/// pod all report `PARTIAL` on the first pass, grace or not.
+#[tokio::test]
+async fn settle_grace_never_holds_real_failures() {
+    use cell_controller::pod::{PodError, TenantFailure};
+
+    for reason in ["switch-failed", "hibernated"] {
+        let mut rig = settle_rig(&["p0"]);
+        rig.channel.set_ready("p0", false);
+        rig.channel.set_probe_reason("p0", reason);
+        rig.source.push(Ok(Some(
+            publish("cell-1", 7, &[worker("w1", None)], 3600).bytes,
+        )));
+        let outcome = rig.controller.reconcile_once(now()).await;
+        assert!(
+            matches!(outcome, ReconcileOutcome::Partial { .. }),
+            "{reason}: {outcome:?}"
+        );
+        assert_eq!(rig.ack.sent()[0].status, AckStatus::Partial);
+    }
+
+    // Probe error on one pod while the other is merely lagging.
+    let mut rig = settle_rig(&["p0", "p1"]);
+    let snap8 = roll_rev8_with_lagging_p1(&mut rig).await;
+    rig.channel.set_probe_error("p0", PodError::Unreachable);
+    rig.source.push(Ok(Some(snap8.bytes.clone())));
+    let outcome = rig.controller.reconcile_once(now()).await;
+    assert!(
+        matches!(outcome, ReconcileOutcome::Partial { revision: 8, .. }),
+        "{outcome:?}"
+    );
+
+    // Delivery failure.
+    let mut rig = settle_rig(&["p0", "p1"]);
+    rig.channel.fail_next_applies("p1", 99);
+    rig.source.push(Ok(Some(
+        publish("cell-1", 7, &[worker("w1", None)], 3600).bytes,
+    )));
+    let outcome = rig.controller.reconcile_once(now()).await;
+    assert!(
+        matches!(outcome, ReconcileOutcome::Partial { .. }),
+        "{outcome:?}"
+    );
+
+    // A converged pod's tenant failure while another pod still switches.
+    let mut rig = settle_rig(&["p0", "p1"]);
+    let snap8 = roll_rev8_with_lagging_p1(&mut rig).await;
+    rig.channel.set_tenant_failures(
+        "p0",
+        vec![TenantFailure {
+            tenant: "team-a".to_string(),
+            worker_ids: vec!["w2".to_string()],
+            code: "config-load".to_string(),
+            detail: None,
+        }],
+    );
+    rig.source.push(Ok(Some(snap8.bytes.clone())));
+    let outcome = rig.controller.reconcile_once(now()).await;
+    assert!(
+        matches!(outcome, ReconcileOutcome::Partial { revision: 8, .. }),
+        "{outcome:?}"
+    );
+    let last = rig.ack.sent().last().cloned().unwrap();
+    assert!(last
+        .tenant_failures
+        .as_deref()
+        .unwrap_or(&[])
+        .iter()
+        .any(|f| f.code == "config-load"));
 }

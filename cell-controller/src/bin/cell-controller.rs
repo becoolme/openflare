@@ -1240,6 +1240,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             ReconcileOutcome::Applied { revision, .. } => {
                 tracing::info!(revision, "desired applied")
             }
+            ReconcileOutcome::Converging {
+                revision,
+                ref pending_pods,
+            } => {
+                tracing::info!(
+                    revision,
+                    ?pending_pods,
+                    "desired delivered; pods still switching"
+                )
+            }
             ReconcileOutcome::Partial {
                 revision,
                 ref failed_pods,
