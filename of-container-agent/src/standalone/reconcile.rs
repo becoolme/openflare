@@ -135,6 +135,9 @@ pub struct Runner<D, F, P> {
     /// container: reconcile neither supervises nor rolls it.
     backups: BTreeMap<String, BackupJob>,
     free_space: volume_backup::FreeSpace,
+    /// How old a file of an op without a live job must be before
+    /// [`volume_backup::sweep_orphans`] removes it.
+    orphan_ttl: Duration,
 }
 
 struct BackupJob {
@@ -188,6 +191,7 @@ impl<D: DockerApi, F: FirewallApi, P: Prober> Runner<D, F, P> {
             adopted: false,
             backups: BTreeMap::new(),
             free_space: volume_backup::free_bytes,
+            orphan_ttl: volume_backup::ORPHAN_TTL,
         }
     }
 
@@ -1236,7 +1240,8 @@ impl<D: DockerApi, F: FirewallApi, P: Prober> Runner<D, F, P> {
 
 impl<D: DockerApi + Clone + 'static, F: FirewallApi, P: Prober> Runner<D, F, P> {
     /// Drive volume backups (see [`volume_backup`]): finish completed or
-    /// expired jobs (releasing their holds), then start pending requests.
+    /// expired jobs (releasing their holds), sweep orphans, then start
+    /// pending requests.
     pub async fn tick_backups(&mut self, now: Instant) {
         let dir = volume_backup::dir(&self.config.standalone_dir);
         let ids: Vec<String> = self.backups.keys().cloned().collect();
@@ -1251,21 +1256,28 @@ impl<D: DockerApi + Clone + 'static, F: FirewallApi, P: Prober> Runner<D, F, P> 
             let Some(job) = self.backups.remove(&id) else {
                 continue;
             };
-            let outcome = if finished {
-                job.handle.await.unwrap_or_else(|error| {
-                    Err((volume_backup::E_IO.into(), format!("backup task: {error}")))
-                })
-            } else {
+            // A job past its deadline is abandoned even when its archive
+            // task already finished: the controller stopped waiting at the
+            // runner deadline, so a DONE result would only strand a full
+            // spool file that nothing uploads.
+            let outcome = if expired {
                 let handle = job.handle;
                 handle.abort();
                 let _ = handle.await;
-                let _ = std::fs::remove_file(
-                    dir.join(format!("{id}{}", volume_backup::PARTIAL_SUFFIX)),
+                volume_backup::remove_file_quietly(
+                    &dir.join(format!("{id}{}", volume_backup::PARTIAL_SUFFIX)),
+                );
+                volume_backup::remove_file_quietly(
+                    &dir.join(format!("{id}{}", volume_backup::SPOOL_SUFFIX)),
                 );
                 Err((
                     volume_backup::E_TIMEOUT.into(),
                     "backup exceeded its deadline".into(),
                 ))
+            } else {
+                job.handle.await.unwrap_or_else(|error| {
+                    Err((volume_backup::E_IO.into(), format!("backup task: {error}")))
+                })
             };
             self.finish_backup(
                 &dir,
@@ -1277,6 +1289,14 @@ impl<D: DockerApi + Clone + 'static, F: FirewallApi, P: Prober> Runner<D, F, P> 
                 now,
             )
             .await;
+        }
+        // Files of an op no job owns any more (an expired op whose archive
+        // finished late, a runner that crashed mid-archive) are never read
+        // again; bound the spool instead of filling the filesystem.
+        let live: BTreeSet<String> = self.backups.keys().cloned().collect();
+        let removed = volume_backup::sweep_orphans(&dir, SystemTime::now(), self.orphan_ttl, &live);
+        if removed > 0 {
+            tracing::info!(removed, "removed orphaned volume backup files");
         }
         for id in volume_backup::pending_requests(&dir) {
             if self.backups.len() >= volume_backup::MAX_JOBS {
@@ -1291,6 +1311,15 @@ impl<D: DockerApi + Clone + 'static, F: FirewallApi, P: Prober> Runner<D, F, P> 
 
     fn backup_failed(dir: &std::path::Path, op_id: &str, code: &str, message: String) {
         tracing::warn!(op_id, code, %message, "volume backup failed");
+        // Without the request the controller has abandoned the op (expiry
+        // cleanup); its result would never be read.
+        if !dir
+            .join(format!("{op_id}{}", volume_backup::REQUEST_SUFFIX))
+            .exists()
+        {
+            tracing::debug!(op_id, "volume backup abandoned by the controller");
+            return;
+        }
         let result = BackupResult::failed(op_id, code, message);
         if let Err(error) = volume_backup::write_result(dir, &result) {
             tracing::warn!(%error, op_id, "writing volume backup result failed");
@@ -1509,6 +1538,28 @@ impl<D: DockerApi + Clone + 'static, F: FirewallApi, P: Prober> Runner<D, F, P> 
     ) {
         self.restore_instances(key, stopped, now).await;
         let duration_ms = now.saturating_duration_since(started).as_millis() as u64;
+        // The controller removes the request when it stops waiting for the
+        // op (terminal ack or expiry). A result written after that is never
+        // read, so drop the archive instead of leaving it in the spool.
+        if !dir
+            .join(format!(
+                "{}{}",
+                request.op_id,
+                volume_backup::REQUEST_SUFFIX
+            ))
+            .exists()
+        {
+            match &outcome {
+                Ok(archived) => volume_backup::remove_file_quietly(&dir.join(&archived.spool_file)),
+                Err(_) => volume_backup::remove_file_quietly(&dir.join(format!(
+                    "{}{}",
+                    request.op_id,
+                    volume_backup::PARTIAL_SUFFIX
+                ))),
+            }
+            tracing::debug!(op_id = %request.op_id, "volume backup abandoned by the controller");
+            return;
+        }
         let result = match outcome {
             Ok(archived) => BackupResult {
                 op_id: request.op_id.clone(),
@@ -2386,6 +2437,119 @@ mod tests {
         let result = settle(&mut h, &dir, "op_1").await;
         assert_eq!(result.code.as_deref(), Some(volume_backup::E_TIMEOUT));
         assert!(h.docker.state().containers[&instance].running);
+        assert!(h.runner.backups.is_empty());
+    }
+
+    /// Set a file's modification time `age` in the past.
+    fn age(path: &std::path::Path, age: Duration) {
+        let file = std::fs::OpenOptions::new().write(true).open(path).unwrap();
+        file.set_times(std::fs::FileTimes::new().set_modified(SystemTime::now() - age))
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn archive_finished_past_the_deadline_times_out_and_removes_the_spool() {
+        let (mut h, instance, _, id) = backup_harness().await;
+        let dir = drop_request(&h, &request("op_1", true, &id));
+        h.runner.tick_backups(h.now).await;
+        // Let the archive finish (and rename its spool file) before the next
+        // tick, then run that tick after the hold deadline.
+        let spool = dir.join("op_1.tar.zst.age");
+        for _ in 0..200 {
+            if h.runner
+                .backups
+                .get("op_1")
+                .is_some_and(|job| job.handle.is_finished())
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(spool.exists(), "archive did not finish before the check");
+        h.now += Duration::from_secs(61);
+        h.runner.tick_backups(h.now).await;
+
+        let result: BackupResult =
+            serde_json::from_slice(&std::fs::read(dir.join("op_1.result.json")).unwrap()).unwrap();
+        assert_eq!(result.status, "FAILED");
+        assert_eq!(result.code.as_deref(), Some(volume_backup::E_TIMEOUT));
+        assert!(!spool.exists(), "late archive left its spool behind");
+        assert!(!dir.join("op_1.tar.zst.age.part").exists());
+        assert!(h.runner.backups.is_empty());
+        assert!(h.docker.state().containers[&instance].running);
+    }
+
+    #[tokio::test]
+    async fn controller_expired_op_files_are_swept() {
+        let (mut h, _, _, _) = backup_harness().await;
+        let dir = volume_backup::dir(&h.runner.config.standalone_dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let spool = dir.join("op_gone.tar.zst.age");
+        let result = dir.join("op_gone.result.json");
+        std::fs::write(&spool, b"archive").unwrap();
+        std::fs::write(&result, b"{}").unwrap();
+        // The controller expired the op and removed its request; the runner
+        // had already written a result nothing will read.
+        let stale = volume_backup::ORPHAN_TTL + Duration::from_secs(60);
+        age(&spool, stale);
+        age(&result, stale);
+
+        h.runner.tick_backups(h.now).await;
+        assert!(!spool.exists(), "stale spool kept");
+        assert!(!result.exists(), "stale result kept");
+    }
+
+    #[tokio::test]
+    async fn sweep_removes_stale_orphans_but_keeps_live_jobs() {
+        let (mut h, _, _, id) = backup_harness().await;
+        let dir = volume_backup::dir(&h.runner.config.standalone_dir);
+        h.docker.state().archive_hang = true;
+        drop_request(&h, &request("op_live", true, &id));
+        h.runner.tick_backups(h.now).await;
+        let live_partial = dir.join("op_live.tar.zst.age.part");
+        for _ in 0..200 {
+            if live_partial.exists() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(live_partial.exists(), "live archive wrote no partial");
+
+        let stale = volume_backup::ORPHAN_TTL + Duration::from_secs(60);
+        age(&dir.join("op_live.request.json"), stale);
+        age(&live_partial, stale);
+        let orphans = [
+            "op_old.request.json",
+            "op_old.result.json",
+            "op_old.tar.zst.age",
+            "op_old.tar.zst.age.part",
+        ];
+        for name in orphans {
+            let path = dir.join(name);
+            std::fs::write(&path, b"orphan").unwrap();
+            age(&path, stale);
+        }
+        // Fresh files belong to the controller until the TTL passes.
+        let fresh = dir.join("op_new.result.json");
+        std::fs::write(&fresh, b"{}").unwrap();
+
+        h.runner.tick_backups(h.now).await;
+        for name in orphans {
+            assert!(!dir.join(name).exists(), "stale {name} kept");
+        }
+        assert!(dir.join("op_live.request.json").exists());
+        assert!(live_partial.exists(), "in-flight partial removed");
+        assert!(fresh.exists(), "fresh file removed");
+
+        // Release the hanging archive.
+        h.runner.backups.get_mut("op_live").unwrap().handle.abort();
+        for _ in 0..200 {
+            h.runner.tick_backups(h.now).await;
+            if h.runner.backups.is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
         assert!(h.runner.backups.is_empty());
     }
 
