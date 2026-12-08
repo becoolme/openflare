@@ -23,7 +23,14 @@ services:
   # Docker host network namespace. The base bridge topology cannot represent
   # that upstream assumption. This is intentionally local-development wiring:
   # production of-host already runs on the host network. Compose port
-  # publishing is therefore disabled here and the ingress remains port 8080.
+  # publishing is therefore disabled here.
+  #
+  # Under host networking every listener address is a real host interface, so
+  # the overlay must not reuse the base file's 0.0.0.0 binds (those are only
+  # reachable inside the compose bridge network there). The ingress and the
+  # unauthenticated metrics endpoints default to loopback, matching the base
+  # file's OF_BIND default. Set OF_BIND=0.0.0.0 or OF_METRICS_BIND=0.0.0.0 to
+  # expose them deliberately.
   of-host:
     network_mode: host
     ports: !reset []
@@ -40,13 +47,17 @@ services:
       - --workerd
       - /usr/local/bin/workerd
       - --ingress-listen
-      - 0.0.0.0:${OF_PORT:-8080}
+      - ${OF_BIND:-127.0.0.1}:${OF_PORT:-8080}
+      # The optional monitoring profile scrapes these ports from the compose
+      # bridge network, which cannot reach loopback-bound listeners here.
+      # Opting in means setting OF_METRICS_BIND=0.0.0.0 and pointing the
+      # scrape targets at the host; the default keeps them off the network.
       - --metrics-listen
-      - 0.0.0.0:9494
+      - ${OF_METRICS_BIND:-127.0.0.1}:9494
       - --provider-metrics-listen
-      - 0.0.0.0:9493
+      - ${OF_METRICS_BIND:-127.0.0.1}:9493
       - --of-sql-metrics-listen
-      - 0.0.0.0:9492
+      - ${OF_METRICS_BIND:-127.0.0.1}:9492
       - --dev-allow-same-device-durability
       - --enable-containers
       - --container-egress-interceptor-image

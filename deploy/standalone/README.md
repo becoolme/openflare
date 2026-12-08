@@ -77,8 +77,17 @@ The overlay also puts `of-host` on Docker host networking. This is not a
 cosmetic simplification: workerd discovers the sidecar's published ingress port
 but dials it as `127.0.0.1:<port>`, so workerd must share the Docker host
 network namespace for `getTcpPort()` to be truthful. Compose port publishing is
-disabled in the overlay and the ingress binds directly on `OF_PORT` (default
-8080; the e2e uses 18089 to avoid collisions). Production already runs of-host
+disabled in the overlay and the ingress binds directly on
+`${OF_BIND:-127.0.0.1}:${OF_PORT}` (default 8080; the e2e uses 18089 to avoid
+collisions). Host networking makes every listen address a real host interface,
+so the ingress and the three unauthenticated metrics listeners (`9494`, `9493`
+and `9492`) default to loopback instead of the base file's bridge-internal
+`0.0.0.0` binds. Set `OF_BIND=0.0.0.0` to expose the ingress, or
+`OF_METRICS_BIND=0.0.0.0` to expose the metrics ports, only when that is
+deliberate. The optional `monitoring` profile runs on the compose bridge
+network, so it cannot scrape loopback-bound listeners from this overlay: using
+it needs that metrics opt-in plus scrape targets that point at the host rather
+than the usual `of-host:9494` service name. Production already runs of-host
 on the host network; do not treat the bridge-network base compose topology as a
 valid containers topology.
 
