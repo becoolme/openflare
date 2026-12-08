@@ -779,6 +779,15 @@ mod tests {
         let wire = b"250-STARTTLS.example.com\r\n250 SIZE\r\n";
         let rep = read_reply(&mut BufReader::new(&wire[..])).await.unwrap();
         assert!(!rep.has_extension("STARTTLS"));
+        // A keyword is the first token after the "250-"/"250 " prefix,
+        // compared case-insensitively: substring matches do not count.
+        let wire =
+            b"250-host\r\n250-XSTARTTLSX\r\n250-STARTTLSX\r\n250-starttls\r\n250 CHUNKING\r\n";
+        let rep = read_reply(&mut BufReader::new(&wire[..])).await.unwrap();
+        assert!(rep.has_extension("STARTTLS"));
+        let wire = b"250-host\r\n250-XSTARTTLSX\r\n250-STARTTLSX\r\n250 CHUNKING\r\n";
+        let rep = read_reply(&mut BufReader::new(&wire[..])).await.unwrap();
+        assert!(!rep.has_extension("STARTTLS"));
     }
 
     #[tokio::test]
@@ -856,7 +865,7 @@ mod tests {
         let (port, server) = mock_server(vec![
             (
                 "EHLO",
-                "250-mock\r\n250-SIZE 1000\r\n250-STARTTLS\r\n250 SMTPUTF8\r\n",
+                "250-host\r\n250-PIPELINING\r\n250-STARTTLS\r\n250 CHUNKING\r\n",
             ),
             ("STARTTLS", "220 ready\r\n"),
         ])
@@ -877,6 +886,68 @@ mod tests {
         assert!(!err.message.contains("lacks STARTTLS"), "{}", err.message);
         let seen = server.await.unwrap();
         assert_eq!(seen.last().map(String::as_str), Some("STARTTLS\r\n"));
+    }
+
+    #[tokio::test]
+    async fn starttls_missing_from_all_lines_fails_closed() {
+        let (port, server) = mock_server(vec![(
+            "EHLO",
+            "250-host\r\n250-PIPELINING\r\n250 CHUNKING\r\n",
+        )])
+        .await;
+        let err = relay(
+            "127.0.0.1",
+            port,
+            SmtpTls::StartTls,
+            None,
+            None,
+            "client.test",
+            std::time::Duration::from_secs(5),
+            &msg(Some("t"), None, vec![]),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            err.message.contains("smtp server lacks STARTTLS"),
+            "{}",
+            err.message
+        );
+        let seen = server.await.unwrap();
+        assert!(
+            !seen.iter().any(|l| l.starts_with("STARTTLS")),
+            "no upgrade without an advertised capability: {seen:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn starttls_substring_is_not_an_advertised_keyword() {
+        let (port, server) = mock_server(vec![(
+            "EHLO",
+            "250-host\r\n250-XSTARTTLSX\r\n250-STARTTLSX\r\n250 CHUNKING\r\n",
+        )])
+        .await;
+        let err = relay(
+            "127.0.0.1",
+            port,
+            SmtpTls::StartTls,
+            None,
+            None,
+            "client.test",
+            std::time::Duration::from_secs(5),
+            &msg(Some("t"), None, vec![]),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            err.message.contains("smtp server lacks STARTTLS"),
+            "{}",
+            err.message
+        );
+        let seen = server.await.unwrap();
+        assert!(
+            !seen.iter().any(|l| l.starts_with("STARTTLS")),
+            "substring match must not trigger STARTTLS: {seen:?}"
+        );
     }
 
     #[tokio::test]
