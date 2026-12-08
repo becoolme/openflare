@@ -50,8 +50,36 @@ pub const EMAIL_MIME_TYPE_MAX: usize = 255;
 /// `; attribute=value` parameters allowed on an attachment `type`.
 pub const EMAIL_MIME_TYPE_MAX_PARAMS: usize = 8;
 pub const EMAIL_CONTENT_ID_MAX: usize = 255;
-/// Upstream (CF) error codes passed through to the worker.
-const EMAIL_UPSTREAM_CODE_MAX: usize = 64;
+/// Error codes the Cloudflare Email Service API may return. The
+/// worker-visible `.code` is a fixed contract, so the CF adapter only
+/// passes through codes on this list; anything else collapses to
+/// `E_DELIVERY_FAILED`.
+const EMAIL_UPSTREAM_CODES: &[&str] = &[
+    "E_ACCOUNT_SUSPENDED",
+    "E_CONTENT_TOO_LARGE",
+    "E_DAILY_LIMIT_EXCEEDED",
+    "E_DELIVERY_FAILED",
+    "E_EMAIL_SENDING_NOT_READY",
+    "E_FIELD_MISSING",
+    "E_HEADER_NAME_INVALID",
+    "E_HEADER_NOT_ALLOWED",
+    "E_HEADER_USE_API_FIELD",
+    "E_HEADER_VALUE_INVALID",
+    "E_HEADER_VALUE_TOO_LONG",
+    "E_HEADERS_TOO_LARGE",
+    "E_HEADERS_TOO_MANY",
+    "E_INTERNAL_SERVER_ERROR",
+    "E_RATE_LIMIT_EXCEEDED",
+    "E_RECIPIENT_NOT_ALLOWED",
+    "E_RECIPIENT_PLAN_RESTRICTED",
+    "E_RECIPIENT_SUPPRESSED",
+    "E_SENDER_DOMAIN_NOT_AVAILABLE",
+    "E_SENDER_DOMAIN_NOT_CONFIGURED",
+    "E_SENDER_NOT_VERIFIED",
+    "E_TOO_MANY_ATTACHMENTS",
+    "E_TOO_MANY_RECIPIENTS",
+    "E_VALIDATION_ERROR",
+];
 
 // ---- inbound wire types ----
 
@@ -690,6 +718,40 @@ impl CfEmailBackend {
     }
 }
 
+/// Read a response body with a hard cap (chunked, so a lying
+/// content-length cannot grow the buffer). An over-cap or failed read
+/// yields an empty body: the status still decides success, and error
+/// parsing falls back to the generic code/message.
+async fn read_response_capped(mut resp: reqwest::Response, cap: usize) -> bytes::Bytes {
+    if resp.content_length().is_some_and(|n| n as usize > cap) {
+        return bytes::Bytes::new();
+    }
+    let mut out = bytes::BytesMut::new();
+    loop {
+        match resp.chunk().await {
+            Ok(Some(chunk)) => {
+                if out.len() + chunk.len() > cap {
+                    return bytes::Bytes::new();
+                }
+                out.extend_from_slice(&chunk);
+            }
+            Ok(None) => return out.freeze(),
+            Err(_) => return bytes::Bytes::new(),
+        }
+    }
+}
+
+/// Pick the upstream code from the CF error envelope, keeping only
+/// codes on the fixed allowlist. Unknown, malformed or over-long
+/// values fall back to `E_DELIVERY_FAILED`.
+fn upstream_code(v: &serde_json::Value) -> &'static str {
+    v.pointer("/errors/0/code_name")
+        .and_then(|c| c.as_str())
+        .or_else(|| v.pointer("/errors/0/code").and_then(|c| c.as_str()))
+        .and_then(|c| EMAIL_UPSTREAM_CODES.iter().copied().find(|k| *k == c))
+        .unwrap_or("E_DELIVERY_FAILED")
+}
+
 #[async_trait::async_trait]
 impl EmailBackend for CfEmailBackend {
     async fn send(&self, msg: &NormalizedEmail) -> Result<String, EmailError> {
@@ -721,7 +783,7 @@ impl EmailBackend for CfEmailBackend {
             .await
             .map_err(|e| EmailError::unavailable(format!("cf email unreachable: {e}")))?;
         let status = resp.status();
-        let bytes = resp.bytes().await.unwrap_or_default();
+        let bytes = read_response_capped(resp, EMAIL_MAX_RESPONSE_BYTES).await;
         let v: serde_json::Value = serde_json::from_slice(&bytes).unwrap_or_default();
         if status.is_success() {
             let id = v
@@ -733,26 +795,17 @@ impl EmailBackend for CfEmailBackend {
                 .to_string();
             return Ok(id);
         }
-        // CF's own errors already carry codes — pass them through
-        // (bounded, identifier-shaped; anything else falls back).
-        let code = v
-            .pointer("/errors/0/code_name")
-            .and_then(|c| c.as_str())
-            .or_else(|| v.pointer("/errors/0/code").and_then(|c| c.as_str()))
-            .filter(|c| {
-                (1..=EMAIL_UPSTREAM_CODE_MAX).contains(&c.len())
-                    && c.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
-            })
-            .map_or(Cow::Borrowed("E_DELIVERY_FAILED"), |c| {
-                Cow::Owned(c.to_string())
-            });
+        // Upstream codes are attacker-influenced response data: only
+        // the documented CF E_* allowlist reaches the worker, never the
+        // raw string (and never as a leaked allocation).
+        let code = upstream_code(&v);
         let message = v
             .pointer("/errors/0/message")
             .and_then(|m| m.as_str())
             .unwrap_or("cloudflare email rejected the send")
             .to_string();
         Err(EmailError {
-            code,
+            code: Cow::Borrowed(code),
             message,
             retryable: status.is_server_error() || status.as_u16() == 429,
         })
