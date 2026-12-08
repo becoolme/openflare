@@ -177,3 +177,83 @@ async fn alarm_introspection_reads_the_device_alarm_over_http() {
     assert_eq!(body["instances"][0]["alarmAtMs"], 1_700_000_000_123u64);
     assert_eq!(body["instances"][0]["alarmKnown"], true);
 }
+
+/// A scan that blocks on locked SQLite files must not occupy the tokio worker
+/// thread that also serves `/readyz`. The test uses a current-thread runtime so
+/// an inline scan would delay `/readyz` by the whole scan; with the scan on the
+/// blocking pool, `/readyz` answers while the scan is still waiting.
+#[tokio::test]
+async fn a_blocked_scan_does_not_stall_readyz() {
+    use of_host::status::{control_router, new_status};
+    use of_host::supervisor::SwitchHoldParams;
+    use std::time::{Duration, Instant};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let key = "a".repeat(64);
+    let dir = tmp.path().join("team:w").join(&key);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    // EXCLUSIVE locks make every read-only alarm probe wait out its 100 ms
+    // busy timeout. Six files keep the scan blocked for roughly 600 ms.
+    let mut locks = Vec::new();
+    for prefix in ["a", "b", "c", "d", "e", "f"] {
+        let conn =
+            rusqlite::Connection::open(dir.join(format!("{}.sqlite", prefix.repeat(64)))).unwrap();
+        conn.execute_batch("CREATE TABLE _cf_METADATA (key INTEGER PRIMARY KEY, value BLOB);")
+            .unwrap();
+        conn.execute_batch("BEGIN EXCLUSIVE").unwrap();
+        locks.push(conn);
+    }
+
+    let registry = TenantRegistry::new();
+    let rt = TenantRuntime::new("team");
+    rt.set_do_storage_view(Some(DoStorageView {
+        tenant_dir: tmp.path().to_path_buf(),
+        worker_classes: BTreeMap::from([("team:w".to_string(), vec![key.clone()])]),
+    }));
+    registry.insert("team".into(), rt);
+
+    let status = new_status();
+    status.write().unwrap().revision = Some(1);
+    let app = control_router(status, registry, SwitchHoldParams::default());
+
+    let scan_req = Request::builder()
+        .method("POST")
+        .uri("/v1/introspect/alarms")
+        .header("content-type", "application/json")
+        .body(Body::from(
+            serde_json::json!({"tenantId": "team", "workerId": "team:w", "classKey": key})
+                .to_string(),
+        ))
+        .unwrap();
+    let started = Instant::now();
+    let scan = tokio::spawn({
+        let app = app.clone();
+        async move { app.oneshot(scan_req).await }
+    });
+    // Give the scan a moment to reach the blocking pool and hit a lock.
+    tokio::time::sleep(Duration::from_millis(20)).await;
+
+    let ready = Request::builder()
+        .uri("/readyz")
+        .body(Body::empty())
+        .unwrap();
+    let res = tokio::time::timeout(Duration::from_millis(300), app.clone().oneshot(ready))
+        .await
+        .expect("readyz stalled behind the scan")
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    assert!(
+        started.elapsed() < Duration::from_millis(300),
+        "readyz answered only after {:?}",
+        started.elapsed()
+    );
+
+    let res = scan.await.unwrap().unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let body: serde_json::Value =
+        serde_json::from_slice(&res.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(body["instances"].as_array().unwrap().len(), 6);
+
+    drop(locks);
+}
