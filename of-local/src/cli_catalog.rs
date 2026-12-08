@@ -111,16 +111,6 @@ pub fn parse(usage: &str) -> Catalog {
     }
     commands.sort_by(|a, b| a.command.cmp(&b.command));
     for command in &mut commands {
-        for (name, takes_value) in supplemental_flags(&command.command) {
-            if !command.flags.iter().any(|flag| flag.name == *name) {
-                command.flags.push(FlagSpec {
-                    name: (*name).to_string(),
-                    takes_value: *takes_value,
-                    enum_values: Vec::new(),
-                    default: None,
-                });
-            }
-        }
         if is_destructive(&command.command)
             && !command.flags.iter().any(|flag| flag.name == "--yes")
         {
@@ -202,23 +192,6 @@ fn render_flag(flag: &FlagSpec) -> String {
         out.push_str(&format!(" (default: `{default}`)"));
     }
     out
-}
-
-/// Options described by the banner's "(all ... commands accept ...)" notes
-/// instead of each command line. Keep these aligned with `of.rs`.
-fn supplemental_flags(command: &str) -> &'static [(&'static str, bool)] {
-    match command {
-        command if command.starts_with("kv key ") || command.starts_with("kv bulk ") => {
-            &[("--profile", true), ("--wait-ms", true)]
-        }
-        command if command.starts_with("r2 object ") => &[("--profile", true), ("--wait-ms", true)],
-        "r2 bucket delete" => &[("--wait-ms", true)],
-        "d1 query" | "d1 execute" | "d1 promote" => &[("--profile", true), ("--wait-ms", true)],
-        "d1 migrations apply" | "d1 time-travel" => &[("--profile", true), ("--wait-ms", true)],
-        "queues delete" => &[("--wait-ms", true)],
-        "queues stats" | "queues update" => &[("--profile", true)],
-        _ => &[],
-    }
 }
 
 /// Known defaults, keyed by the command path where the default is defined.

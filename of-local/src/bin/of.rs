@@ -50,51 +50,81 @@ USAGE:
   of profiles
   of whoami [--profile <name>]
   of delete [--profile <name>] --worker <name>                 (control plane)
-  of kv namespace list|create|delete [args] [--profile <name>]
-  of kv key list (--namespace-id <id> | --namespace <title|id>) [--prefix <p>] [--cursor <c>] [--limit <n>]
-  of kv key get|delete <key> (--namespace-id <id> | --namespace <title|id>)
+  of kv namespace list [--profile <name>]
+  of kv namespace create <title> [--profile <name>]
+  of kv namespace delete <title|namespace-id> [--profile <name>]
+  of kv key list (--namespace-id <id> | --namespace <title|id>) [--prefix <p>] [--cursor <c>] [--limit <n>] [--wait-ms <n>] [--profile <name>]
+  of kv key get|delete <key> (--namespace-id <id> | --namespace <title|id>) [--wait-ms <n>] [--profile <name>]
   of kv key put <key> [value] (--namespace-id <id> | --namespace <title|id>) [--path <f|->]
                                   [--expiration <unix-s>] [--expiration-ttl|--ttl <s>] [--metadata <json>]
-  of kv bulk put|delete [json-file|-] (--namespace-id <id> | --namespace <title|id>)
-  (all kv key/bulk commands accept [--wait-ms <n>] [--profile <name>])
-  of r2 bucket list|create|delete [args] [--profile <name>]   (delete accepts [--wait-ms <n>])
-  of r2 object list --bucket <name> [--prefix <p>] [--cursor <c>] [--limit <n>] [--delimiter <d>]
-  of r2 object head (<key> --bucket <name>|<bucket>/<key>)
-  of r2 object get (<key> --bucket <name>|<bucket>/<key>) [--output <f|->|--file <f|->|--pipe]
+                                  [--wait-ms <n>] [--profile <name>]
+  of kv bulk put|delete [json-file|-] (--namespace-id <id> | --namespace <title|id>) [--wait-ms <n>] [--profile <name>]
+  of r2 bucket list|create <name> [--profile <name>]
+  of r2 bucket delete <name> [--wait-ms <n>] [--profile <name>]
+  of r2 object list --bucket <name> [--prefix <p>] [--cursor <c>] [--limit <n>] [--delimiter <d>] [--wait-ms <n>] [--profile <name>]
+  of r2 object head (<key> --bucket <name>|<bucket>/<key>) [--wait-ms <n>] [--profile <name>]
+  of r2 object get (<key> --bucket <name>|<bucket>/<key>) [--output <f|->|--file <f|->|--pipe] [--wait-ms <n>] [--profile <name>]
   of r2 object put (<key> --bucket <name>|<bucket>/<key>) [body] [--file <f|->|--pipe]
-                                   [--content-type <type>] [--metadata <json>]
-  of r2 object delete (<key> [key...] --bucket <name>|<bucket>/<key>)
-  (all r2 object commands accept [--wait-ms <n>] [--profile <name>])
-  of d1 list|create|delete [args] [--profile <name>]
-  of d1 query|execute (<name|database-id> | --database-id <id>) [--sql <sql>|--command <sql>|--file <f|->] [--params <json-array>]
-  of d1 migrations list|status (<name|database-id> | --database-id <id>)
+                                   [--content-type <type>] [--metadata <json>] [--wait-ms <n>] [--profile <name>]
+  of r2 object delete (<key> [key...] --bucket <name>|<bucket>/<key>) [--wait-ms <n>] [--profile <name>]
+  of d1 list [--profile <name>]
+  of d1 create <name> [--profile <name>]
+  of d1 delete <name|database-id> [--wait-ms <n>] [--profile <name>]
+  of d1 query|execute (<name|database-id> | --database-id <id>) [--sql <sql>|--command <sql>|--file <f|->] [--params <json-array>] [--wait-ms <n>] [--profile <name>]
+  of d1 migrations list|status (<name|database-id> | --database-id <id>) [--profile <name>]
   of d1 migrations apply (<name|database-id> | --database-id <id>)
                               [--file <json|->] [--migration <name=path>]... [--config <wrangler-file>] [--env <name>]
-  of d1 migrations create <name|binding> <message> [--config <wrangler-file>] [--env <name>]
+                              [--wait-ms <n>] [--profile <name>]
+  of d1 migrations create <name|binding> <message> [--config <wrangler-file>] [--env <name>] [--profile <name>]
   of d1 promote (<name|database-id> | --database-id <id>) [--expected-epoch <n> --expected-lsn <n>]
                [--generation <gen-hex.sqlite>] [--writer-addr <url>] [--reason <text>]
-  of d1 time-travel (<name|database-id> | --database-id <id>) (--at <unix-ms> | --timestamp <unix-s|rfc3339> | --bookmark <bm>) [--dry-run] [--wait-ms <n>]
-  of d1 promotions|stats (<name|database-id> | --database-id <id>)
-  of d1 info (<name|database-id> | --database-id <id>)           (metadata + live stats)
-  of d1 export (<name|database-id> | --database-id <id>) [--mode full|schema|data] [--table <t>]... [--output <path|->] [--wait-ms <n>]
-  of d1 import (<name|database-id> | --database-id <id>) --file <path|-> [--format sql|csv] [--table <t>] [--null-value <s>|--null-empty] [--wait-ms <n>]
-  (d1 query/migrations apply/promote/time-travel accept [--wait-ms <n>] [--profile <name>])
-  of queues list|create|delete [args] [--profile <name>]   (create accepts [--delivery-delay-seconds|--delivery-delay-secs <n>]; delete accepts [--wait-ms <n>])
-  of queues update <name|queue-id> (--delivery-delay-seconds|--delivery-delay-secs) <n>
-  of queues send <name|queue-id> [body] [--file <f|->] [--content-type text|json|bytes] [--delay-secs <n>] [--wait-ms <n>]
-  of queues stats <name|queue-id>
-  of flagship list|get|put|delete|publish [args] [--profile <name>]   (control plane)
-  of vectorize list|create|delete [args] [--profile <name>]            (control plane)
-  of hyperdrive list|create|get|delete|credential [args] [--profile <name>] (control plane)
-  of pg list|create|get|update|delete|credential [args] [--profile <name>] (control plane)
-  of k2 list|create|get|delete [args] [--wait-ms <n>] [--profile <name>]      (control plane)
-  of secrets-store list|put|delete|publish [args] [--profile <name>]     (control plane)
-  of containers list|info|templates [args] [--profile <name>]            (control plane)
+               [--wait-ms <n>] [--profile <name>]
+  of d1 time-travel (<name|database-id> | --database-id <id>) (--at <unix-ms> | --timestamp <unix-s|rfc3339> | --bookmark <bm>) [--dry-run] [--wait-ms <n>] [--profile <name>]
+  of d1 promotions|stats (<name|database-id> | --database-id <id>) [--profile <name>]
+  of d1 info (<name|database-id> | --database-id <id>) [--profile <name>]   (metadata + live stats)
+  of d1 export (<name|database-id> | --database-id <id>) [--mode full|schema|data] [--table <t>]... [--output <path|->] [--wait-ms <n>] [--profile <name>]
+  of d1 import (<name|database-id> | --database-id <id>) --file <path|-> [--format sql|csv] [--table <t>] [--null-value <s>|--null-empty] [--wait-ms <n>] [--profile <name>]
+  of queues list [--profile <name>]
+  of queues create <name> [--delivery-delay-seconds|--delivery-delay-secs <n>] [--profile <name>]
+  of queues delete <name|queue-id> [--wait-ms <n>] [--profile <name>]
+  of queues update <name|queue-id> (--delivery-delay-seconds|--delivery-delay-secs) <n> [--profile <name>]
+  of queues send <name|queue-id> [body] [--file <f|->] [--content-type text|json|bytes] [--delay-secs <n>] [--wait-ms <n>] [--profile <name>]
+  of queues stats <name|queue-id> [--profile <name>]
+  of flagship list [--profile <name>]
+  of flagship get <app-id> [--profile <name>]
+  of flagship put <app-id> <config-file|-> [--profile <name>]
+  of flagship delete <app-id> [--profile <name>]
+  of flagship publish [--profile <name>]
+  of vectorize list [--profile <name>]
+  of vectorize create <name> --dimensions <n> --metric cosine|euclidean|dot-product [--profile <name>]
+  of vectorize delete <name|index-id> [--wait-ms <n>] [--profile <name>]
+  of hyperdrive list [--profile <name>]
+  of hyperdrive create <name> --origin <url> --user <user> [--no-caching] [--profile <name>]
+  of hyperdrive get <name|id> [--profile <name>]
+  of hyperdrive delete <name|id> [--profile <name>]
+  of hyperdrive credential <name|id> --user <user> [--profile <name>]
+  of pg list [--profile <name>]
+  of pg create <name> --endpoint <url> --tenant-slug <slug> [--read-only] [--profile <name>]
+  of pg get <name|id> [--profile <name>]
+  of pg update <name|id> [--endpoint <url>] [--tenant-slug <slug>] [--read-only|--read-write] [--profile <name>]
+  of pg delete <name|id> [--profile <name>]
+  of pg credential <name|id> [--profile <name>]
+  of k2 list [--profile <name>]
+  of k2 create <stream> [--profile <name>]
+  of k2 get <name|stream-id> [--profile <name>]
+  of k2 delete <name|stream-id> [--wait-ms <n>] [--profile <name>]
+  of secrets-store list [--profile <name>]
+  of secrets-store put <store-id> <secret-name> [--profile <name>]
+  of secrets-store delete <store-id> <secret-name> [--profile <name>]
+  of secrets-store publish [--profile <name>]
+  of containers list [--profile <name>]
+  of containers info <name> [--profile <name>]
+  of containers templates [--profile <name>]
   of containers create <name> --image <ref> --port <name:port[:http|tcp]>...
-           [--env K=V]... [--secret K=V]... [--instance <preset>] [--replicas <n>]
+           [--env K=V]... [--var K=V]... [--secret K=V]... [--instance <preset>] [--replicas <n>]
            [--volume <name:mount:sizeGb[:ro]>]... [--project <slug>] [--environment <slug>]
-           [--restart-policy always|onFailure] [--auto-domain] [--credential <ref>]
-           (or: of containers create <name> --file <json|->)             (control plane)
+           [--restart-policy always|onFailure] [--auto-domain] [--credential <ref>] [--profile <name>]
+           (or: of containers create <name> --file <json|-> [--profile <name>])   (control plane)
   of containers delete <name> [--purge-volumes] [--profile <name>]
   of containers restart <name> [--profile <name>]
   of containers rollback <name> --deployment <id> [--profile <name>]
@@ -142,8 +172,18 @@ USAGE:
   of worker-id --root <dir> <name|workerId>      (print workerId, one line)
   of do-key    --root <dir> <name|workerId> <className>  (print class uniqueKey)
   of workflows --root <dir> <name|workerId>      (print declared workflows JSON)
-  of workflows list|upsert|delete|stats|instances [args] [--profile <name>]   (control plane)
-  of durable-objects list|transfer|rename|delete|stats|instances [args] [--profile <name>]   (control plane)
+  of workflows list --worker <name> [--profile <name>]
+  of workflows upsert <workflow> --worker <name> --class-name <class> --binding <env>
+                   [--limits-steps <n>] [--script-name <worker>] [--profile <name>]
+  of workflows delete <workflow> --worker <name> [--profile <name>]
+  of workflows stats <workflow> --worker <name> [--profile <name>]
+  of workflows instances <workflow> [--profile <name>]
+  of durable-objects list --worker <name> [--profile <name>]
+  of durable-objects transfer --worker <name> --from-script <worker> --from <class> --to <class> [--profile <name>]
+  of durable-objects rename --worker <name> --from <class> --to <class> [--profile <name>]
+  of durable-objects delete --worker <name> --class <class> [--profile <name>]
+  of durable-objects stats <class> [--profile <name>]
+  of durable-objects instances <class> [--profile <name>]
   of wfop --root <dir> --worker <name|id> --workflow <name> --op <create|get|action|delete|sendEvent>
             [--instance <id>] [--action <pause|resume|restart|terminate>]
             [--params <json>] [--event-type <t>] [--payload <json>] [--tenant <id>]
@@ -8698,8 +8738,24 @@ mod tests {
         assert!(u.contains("--facade-dist"), "continuation lines kept");
         assert!(!u.contains("of deploy"));
         let kv = command_usage("kv").unwrap();
-        assert!(kv.contains("--wait-ms"), "trailing (…) note kept");
+        assert!(kv.contains("--wait-ms"), "kv options kept");
         assert!(command_usage("nope").is_none());
+    }
+
+    #[test]
+    fn usage_banner_spells_out_every_option() {
+        // The generated catalog only knows flags named in the banner. A group
+        // written as `[args]` or behind an "(all ... accept ...)" note hides
+        // its real options from the docs drift check, so require every line
+        // to be explicit.
+        assert!(
+            !USAGE.contains("[args]"),
+            "replace [args] with the command's real flags"
+        );
+        assert!(
+            !USAGE.contains("commands accept"),
+            "list shared flags on every command line instead of a note"
+        );
     }
 
     fn argv(parts: &[&str]) -> Vec<String> {
