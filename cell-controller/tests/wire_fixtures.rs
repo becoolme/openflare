@@ -64,7 +64,7 @@ fn check_contract(name: &str, actual: Value) {
     }
     let committed: Value = serde_json::from_str(
         &std::fs::read_to_string(&path)
-            .unwrap_or_else(|_| panic!("contract fixture {name} missing — run UPDATE_FIXTURES=1")),
+            .unwrap_or_else(|_| panic!("contract fixture {name} missing - run UPDATE_FIXTURES=1")),
     )
     .unwrap();
     assert_eq!(committed, actual, "contract fixture {name} drifted");

@@ -7965,7 +7965,7 @@ async fn cmd_delete_plane(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
-/// `of tail` — foreground live tail against the control-plane SSE
+/// `of tail` - foreground live tail against the control-plane SSE
 /// endpoint. Unlike `of logs`, this command is plane-only: local
 /// standalone semantics remain on `of logs --root`.
 async fn cmd_tail(args: &[String]) -> Result<(), String> {
