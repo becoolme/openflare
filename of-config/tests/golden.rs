@@ -8,7 +8,9 @@ mod common;
 
 use common::*;
 use of_config::render_tenant_config;
-use snapshot_protocol::compute_desired::{TailConsumerDesired, TenantDesired};
+use snapshot_protocol::compute_desired::{
+    BindingDesired, JsonBinding, TailConsumerDesired, TenantDesired,
+};
 
 const GOLDEN: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/golden/tenant.capnp");
 const GOLDEN_TAILS: &str = concat!(
@@ -20,9 +22,20 @@ const GOLDEN_TAILS_DIGEST: &str = concat!(
     "/tests/golden/tenant-tails.digest"
 );
 
+fn golden_tenant() -> TenantDesired {
+    let mut tenant = tenant();
+    tenant.workers[0]
+        .bindings
+        .push(BindingDesired::Json(JsonBinding {
+            name: "N".into(),
+            value: "42".into(),
+        }));
+    tenant
+}
+
 #[test]
 fn golden_capnp_matches_byte_for_byte() {
-    let tenant = tenant();
+    let tenant = golden_tenant();
     let bundles = vec![bundle_main(), bundle_aux()];
     let params = runtime_params();
     let rendered = render_tenant_config(&input(&tenant, &bundles, &params)).unwrap();
@@ -37,7 +50,7 @@ fn golden_capnp_matches_byte_for_byte() {
 
 #[test]
 fn golden_digest_is_stable() {
-    let tenant = tenant();
+    let tenant = golden_tenant();
     let bundles = vec![bundle_main(), bundle_aux()];
     let params = runtime_params();
     let rendered = render_tenant_config(&input(&tenant, &bundles, &params)).unwrap();

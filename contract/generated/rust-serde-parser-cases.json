@@ -1531,6 +1531,107 @@
       "owner": "derived-rust-serde"
     },
     {
+      "id": "serde.binding.json.valid-fixture",
+      "structName": "JsonBinding",
+      "input": {
+        "type": "json",
+        "name": "valid",
+        "value": "valid"
+      },
+      "expect": "accept",
+      "basis": "contract/derived/rust-serde-approved.v1.json",
+      "owner": "derived-rust-serde"
+    },
+    {
+      "id": "serde.binding.json.unknown-field",
+      "structName": "JsonBinding",
+      "input": {
+        "type": "json",
+        "name": "valid",
+        "value": "valid",
+        "contractUnknownField": true
+      },
+      "expect": "reject",
+      "basis": "deny_unknown_fields in approved serde snapshot",
+      "owner": "derived-rust-serde"
+    },
+    {
+      "id": "serde.binding.json.name.omit",
+      "structName": "JsonBinding",
+      "field": "name",
+      "input": {
+        "type": "json",
+        "value": "valid"
+      },
+      "expect": "reject",
+      "basis": "approved serde optional/default metadata",
+      "owner": "derived-rust-serde"
+    },
+    {
+      "id": "serde.binding.json.name.null",
+      "structName": "JsonBinding",
+      "field": "name",
+      "input": {
+        "type": "json",
+        "name": null,
+        "value": "valid"
+      },
+      "expect": "reject",
+      "basis": "approved serde Option metadata",
+      "owner": "derived-rust-serde"
+    },
+    {
+      "id": "serde.binding.json.name.wrong-type",
+      "structName": "JsonBinding",
+      "field": "name",
+      "input": {
+        "type": "json",
+        "name": 1,
+        "value": "valid"
+      },
+      "expect": "reject",
+      "basis": "approved serde field type",
+      "owner": "derived-rust-serde"
+    },
+    {
+      "id": "serde.binding.json.value.omit",
+      "structName": "JsonBinding",
+      "field": "value",
+      "input": {
+        "type": "json",
+        "name": "valid"
+      },
+      "expect": "reject",
+      "basis": "approved serde optional/default metadata",
+      "owner": "derived-rust-serde"
+    },
+    {
+      "id": "serde.binding.json.value.null",
+      "structName": "JsonBinding",
+      "field": "value",
+      "input": {
+        "type": "json",
+        "name": "valid",
+        "value": null
+      },
+      "expect": "reject",
+      "basis": "approved serde Option metadata",
+      "owner": "derived-rust-serde"
+    },
+    {
+      "id": "serde.binding.json.value.wrong-type",
+      "structName": "JsonBinding",
+      "field": "value",
+      "input": {
+        "type": "json",
+        "name": "valid",
+        "value": 1
+      },
+      "expect": "reject",
+      "basis": "approved serde field type",
+      "owner": "derived-rust-serde"
+    },
+    {
       "id": "serde.binding.k2.valid-fixture",
       "structName": "K2Binding",
       "input": {

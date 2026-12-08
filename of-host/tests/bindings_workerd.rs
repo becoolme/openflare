@@ -160,6 +160,9 @@ const USER_MODULE: &str = r#"export default {
           denied,
         });
       }
+      if (p === "/jsonvars") {
+        return Response.json({ typeOf: typeof env.N, value: env.N });
+      }
       if (p === "/versionmeta") {
         const m = env.CF_VERSION_METADATA;
         return Response.json({ id: m.id, tag: m.tag, timestamp: m.timestamp });
@@ -897,4 +900,38 @@ fn version_metadata_binding_serves_active_version_json() {
                 "timestamp": "2026-11-23T01:02:03Z" }),
         "version metadata must mirror the active version"
     );
+}
+
+/// `{"type":"json"}` typed vars land in workerd's native `json` binding:
+/// `env.N` is the number `42`, not the string `"42"`. This is the runtime
+/// half of control-plane typed wrangler `[vars]`; the upload side already
+/// submits them as version-scoped `jsonVars`.
+#[test]
+#[ignore = "needs OF_WORKERD_BIN"]
+fn json_binding_serves_typed_value() {
+    let Some(bin) = workerd_bin() else {
+        eprintln!("SKIP: OF_WORKERD_BIN unset — real workerd required");
+        return;
+    };
+    let Some(dir) = smoke_root("of-bindings-smoke") else {
+        return;
+    };
+    let port = free_port();
+    let cfg = render_and_write(
+        &dir,
+        port,
+        json!([{ "type": "json", "name": "N", "value": "42" }]),
+        json!([]),
+        &[],
+        &["(name = \"N\", json = \"42\")"],
+    );
+    let proc = spawn(&bin, &cfg, &dir);
+    assert!(
+        wait_ready(port),
+        "workerd did not start:\n{}",
+        log_text(&proc)
+    );
+
+    let v = http_json(port, "/jsonvars");
+    assert_eq!(v, json!({ "typeOf": "number", "value": 42 }));
 }

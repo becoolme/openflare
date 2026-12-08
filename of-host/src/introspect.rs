@@ -21,6 +21,8 @@ use rusqlite::OpenFlags;
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
+use tokio::sync::Semaphore;
 
 use crate::supervisor::TenantRegistry;
 
@@ -60,7 +62,9 @@ pub struct InstancesView {
     pub instances: Vec<InstanceFile>,
     /// All regular-file bytes in the class dir (main + wal/shm sidecars).
     pub storage_bytes: u64,
-    /// Set when the directory scan hit [`MAX_SCAN_ENTRIES`]/[`MAX_INSTANCES`].
+    /// Set when the scan is incomplete: it hit [`MAX_SCAN_ENTRIES`]/
+    /// [`MAX_INSTANCES`], or the [`READ_BUDGET`] ran out before every
+    /// per-instance SQLite read finished.
     pub truncated: bool,
     pub sampled_at_ms: i64,
 }
@@ -78,6 +82,18 @@ pub struct InstancesQuery {
 /// Bounds: a runaway class dir must never stall the control listener.
 pub const MAX_SCAN_ENTRIES: usize = 50_000;
 pub const MAX_INSTANCES: usize = 10_000;
+
+/// Concurrent scans allowed per control listener. Scans run on the blocking
+/// pool, not on tokio workers; the cap keeps a burst of stats requests from
+/// occupying that pool while still allowing the controller to pipeline them.
+pub const MAX_CONCURRENT_SCANS: usize = 2;
+
+/// Wall-clock budget for the per-instance SQLite reads (alarm and workflow
+/// state). Every read waits up to 100 ms on a locked file, so thousands of
+/// locked instances would otherwise hold a blocking thread for minutes. When
+/// the budget is spent, the remaining entries stay unknown and the response
+/// is marked `truncated`.
+pub const READ_BUDGET: Duration = Duration::from_millis(2_000);
 
 fn valid_tenant(id: &str) -> bool {
     !id.is_empty()
@@ -118,11 +134,21 @@ fn now_ms() -> i64 {
         .as_millis() as i64
 }
 
+#[derive(Clone)]
+struct ScanState {
+    registry: Arc<TenantRegistry>,
+    permits: Arc<Semaphore>,
+}
+
 pub fn router(registry: Arc<TenantRegistry>) -> axum::Router {
+    let state = ScanState {
+        registry,
+        permits: Arc::new(Semaphore::new(MAX_CONCURRENT_SCANS)),
+    };
     axum::Router::new()
         .route("/v1/introspect/instances", post(instances))
         .route("/v1/introspect/alarms", post(alarms))
-        .with_state(registry)
+        .with_state(state)
 }
 
 #[derive(Deserialize, Default)]
@@ -132,18 +158,54 @@ struct ScanMode {
 }
 
 async fn instances(
-    State(registry): State<Arc<TenantRegistry>>,
+    State(state): State<ScanState>,
     Query(mode): Query<ScanMode>,
     Json(query): Json<InstancesQuery>,
 ) -> Response {
-    scan_response(registry, query, false, mode.workflow)
+    scan(state, query, false, mode.workflow).await
 }
 
-async fn alarms(
-    State(registry): State<Arc<TenantRegistry>>,
-    Json(query): Json<InstancesQuery>,
+async fn alarms(State(state): State<ScanState>, Json(query): Json<InstancesQuery>) -> Response {
+    scan(state, query, true, false).await
+}
+
+/// A scan canonicalizes paths, walks a class directory and opens up to
+/// [`MAX_INSTANCES`] SQLite files, so it must never run on a tokio worker
+/// thread. The semaphore is acquired asynchronously and bounds how many
+/// scans occupy the blocking pool at once.
+async fn scan(
+    state: ScanState,
+    query: InstancesQuery,
+    with_alarms: bool,
+    with_workflows: bool,
 ) -> Response {
-    scan_response(registry, query, true, false)
+    let Ok(permit) = state.permits.clone().acquire_owned().await else {
+        return scan_failed("scan limiter closed");
+    };
+    let registry = state.registry;
+    // The permit moves into the blocking task: if the client disconnects and
+    // this future is dropped, the scan keeps running and must keep its slot.
+    match tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        scan_response(registry, query, with_alarms, with_workflows)
+    })
+    .await
+    {
+        Ok(response) => response,
+        Err(error) => scan_failed(error),
+    }
+}
+
+fn scan_failed(error: impl std::fmt::Display) -> Response {
+    (
+        StatusCode::INTERNAL_SERVER_ERROR,
+        Json(serde_json::json!({"error": {"code": "scan_failed", "error": error.to_string()}})),
+    )
+        .into_response()
+}
+
+fn deadline_expired(deadline: Option<Instant>) -> bool {
+    deadline.is_some_and(|deadline| Instant::now() >= deadline)
 }
 
 fn scan_response(
@@ -213,21 +275,50 @@ fn scan_response(
         )
             .into_response();
     }
-    match scan_class_dir(&dir, with_alarms) {
-        Ok((mut instances, storage_bytes, truncated)) => {
+    let deadline = Instant::now() + READ_BUDGET;
+    match scan_class_dir(&dir, with_alarms, Some(deadline)) {
+        Ok((mut instances, storage_bytes, mut truncated)) => {
             let mut workflow_states = None;
             if with_workflows && !truncated {
                 let mut states = crate::instance_stats::WorkflowStateCounts::default();
-                let mut live = Vec::new();
-                for instance in instances {
-                    match crate::instance_stats::workflow_state(&dir.join(format!("{}.sqlite",instance.id))) {
-                        Ok(Some(state))=>{states.observe(state);live.push(instance)},
-                        Ok(None)=>{},
-                        Err(e)=>return (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({"error":{"code":"workflow_state_unavailable","message":e}}))).into_response(),
+                let mut live = vec![true; instances.len()];
+                let mut complete = true;
+                for (index, instance) in instances.iter().enumerate() {
+                    if deadline_expired(Some(deadline)) {
+                        complete = false;
+                        break;
+                    }
+                    let path = dir.join(format!("{}.sqlite", instance.id));
+                    match crate::instance_stats::workflow_state(&path) {
+                        Ok(Some(state)) => states.observe(state),
+                        Ok(None) => live[index] = false,
+                        Err(e) => {
+                            return (
+                                StatusCode::INTERNAL_SERVER_ERROR,
+                                Json(serde_json::json!({
+                                    "error": {
+                                        "code": "workflow_state_unavailable",
+                                        "message": e,
+                                    }
+                                })),
+                            )
+                                .into_response()
+                        }
                     }
                 }
-                instances = live;
-                workflow_states = Some(states);
+                if complete {
+                    instances = instances
+                        .into_iter()
+                        .zip(live)
+                        .filter_map(|(instance, keep)| keep.then_some(instance))
+                        .collect();
+                    workflow_states = Some(states);
+                } else {
+                    // Partial counts would understate live objects. Keep the
+                    // full file list and report the listing as incomplete
+                    // instead of fabricating a split.
+                    truncated = true;
+                }
             }
             let pid = runtime.active_pid();
             let active_instances = if with_workflows || with_alarms || truncated {
@@ -281,8 +372,14 @@ fn empty(query: &InstancesQuery, declared: bool) -> InstancesView {
 }
 
 /// Scan one class dir. Hard bounds keep a runaway directory from holding the
-/// listener; a missing dir is an empty class, not an error.
-fn scan_class_dir(dir: &Path, with_alarms: bool) -> Result<(Vec<InstanceFile>, u64, bool), String> {
+/// listener; a missing dir is an empty class, not an error. Once `deadline`
+/// passes, remaining alarm reads are skipped (reported unknown) rather than
+/// waiting out one 100 ms busy timeout per file.
+fn scan_class_dir(
+    dir: &Path,
+    with_alarms: bool,
+    deadline: Option<Instant>,
+) -> Result<(Vec<InstanceFile>, u64, bool), String> {
     let rd = match std::fs::read_dir(dir) {
         Ok(rd) => rd,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok((Vec::new(), 0, false)),
@@ -292,6 +389,7 @@ fn scan_class_dir(dir: &Path, with_alarms: bool) -> Result<(Vec<InstanceFile>, u
     let mut storage_bytes = 0u64;
     let mut seen = 0usize;
     let mut truncated = false;
+    let mut budget_exhausted = false;
     for entry in rd.flatten() {
         seen += 1;
         if seen > MAX_SCAN_ENTRIES {
@@ -318,12 +416,17 @@ fn scan_class_dir(dir: &Path, with_alarms: bool) -> Result<(Vec<InstanceFile>, u
                 continue;
             }
             let (alarm_at_ms, alarm_known) = if with_alarms {
-                match read_alarm_at_ms(&entry.path()) {
-                    Ok(at) => (at, true),
-                    Err(e) => {
-                        tracing::debug!(path = %entry.path().display(), error = %e,
-                            "durable object alarm read failed; reporting unknown");
-                        (None, false)
+                if budget_exhausted || deadline_expired(deadline) {
+                    budget_exhausted = true;
+                    (None, false)
+                } else {
+                    match read_alarm_at_ms(&entry.path()) {
+                        Ok(at) => (at, true),
+                        Err(e) => {
+                            tracing::debug!(path = %entry.path().display(), error = %e,
+                                "durable object alarm read failed; reporting unknown");
+                            (None, false)
+                        }
                     }
                 }
             } else {
@@ -336,6 +439,9 @@ fn scan_class_dir(dir: &Path, with_alarms: bool) -> Result<(Vec<InstanceFile>, u
                 alarm_known,
             });
         }
+    }
+    if budget_exhausted {
+        truncated = true;
     }
     instances.sort_by(|a, b| a.id.cmp(&b.id));
     Ok((instances, storage_bytes, truncated))
@@ -399,7 +505,7 @@ mod tests {
         std::fs::write(dir.join("notes.txt"), b"x").unwrap();
         std::fs::write(dir.join("legacy.sqlite"), b"legacy").unwrap();
 
-        let (instances, bytes, truncated) = scan_class_dir(&dir, false).unwrap();
+        let (instances, bytes, truncated) = scan_class_dir(&dir, false, None).unwrap();
         assert_eq!(instances.len(), 2);
         assert_eq!(instances[0].id, "a".repeat(64));
         assert_eq!(instances[0].bytes, 3);
@@ -408,7 +514,7 @@ mod tests {
         // main files + wal + notes + the non-instance legacy sqlite
         assert_eq!(bytes, 3 + 5 + 3 + 1 + 6);
         // missing dir is an empty class, never an error
-        let (none, zero, _) = scan_class_dir(&tmp.path().join("absent"), false).unwrap();
+        let (none, zero, _) = scan_class_dir(&tmp.path().join("absent"), false, None).unwrap();
         assert!(none.is_empty());
         assert_eq!(zero, 0);
     }
@@ -423,7 +529,7 @@ mod tests {
         std::fs::write(&outside, b"secret").unwrap();
         std::os::unix::fs::symlink(&outside, dir.join(format!("{}.sqlite", "e".repeat(64))))
             .unwrap();
-        let (instances, bytes, _) = scan_class_dir(&dir, false).unwrap();
+        let (instances, bytes, _) = scan_class_dir(&dir, false, None).unwrap();
         assert!(instances.is_empty());
         assert_eq!(bytes, 0);
     }
@@ -449,7 +555,7 @@ mod tests {
             .unwrap();
         std::fs::write(dir.join(&corrupt), b"not a database").unwrap();
 
-        let (instances, _, _) = scan_class_dir(&dir, true).unwrap();
+        let (instances, _, _) = scan_class_dir(&dir, true, None).unwrap();
         let by_id = |prefix: &str| {
             instances
                 .iter()
@@ -462,6 +568,29 @@ mod tests {
         assert!(by_id("b").alarm_known);
         assert_eq!(by_id("c").alarm_at_ms, None);
         assert!(!by_id("c").alarm_known);
+    }
+
+    #[test]
+    fn exhausted_read_budget_marks_remaining_alarms_unknown() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("class");
+        std::fs::create_dir_all(&dir).unwrap();
+        let armed = format!("{}.sqlite", "a".repeat(64));
+        let conn = rusqlite::Connection::open(dir.join(&armed)).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE _cf_METADATA (key INTEGER PRIMARY KEY, value BLOB);\
+             INSERT INTO _cf_METADATA VALUES (1, 1700000000123000000);",
+        )
+        .unwrap();
+        drop(conn);
+
+        // An already-expired budget must not open the file at all.
+        let expired = Some(Instant::now() - Duration::from_secs(1));
+        let (instances, _, truncated) = scan_class_dir(&dir, true, expired).unwrap();
+        assert_eq!(instances.len(), 1);
+        assert_eq!(instances[0].alarm_at_ms, None);
+        assert!(!instances[0].alarm_known);
+        assert!(truncated);
     }
 
     #[test]

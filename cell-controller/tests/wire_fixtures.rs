@@ -412,6 +412,7 @@ fn desired_ack_fixture() {
             images: true,
             secrets_store: true,
             version_metadata: true,
+            json_bindings: true,
             vectorize: true,
             browser: true,
             ai: true,
@@ -583,6 +584,14 @@ fn kv_capability_wire_shape() {
     })
     .unwrap();
     assert_eq!(vb_on["containerVolumeBackup"], serde_json::json!(true));
+    // Typed JSON vars: same omit-while-false rolling-upgrade shape.
+    assert!(off.get("jsonBindings").is_none());
+    let json_on = serde_json::to_value(AckCapabilities {
+        json_bindings: true,
+        ..Default::default()
+    })
+    .unwrap();
+    assert_eq!(json_on["jsonBindings"], serde_json::json!(true));
     // Mediated read-only container exec: same omit-while-false shape.
     assert!(off.get("containerExec").is_none());
     let ce_on = serde_json::to_value(AckCapabilities {
@@ -600,6 +609,7 @@ fn kv_capability_wire_shape() {
     assert!(!back.analytics_engine);
     assert!(!back.browser_run);
     assert!(!back.container_volume_backup);
+    assert!(!back.json_bindings);
     assert!(!back.container_exec);
 }
 
