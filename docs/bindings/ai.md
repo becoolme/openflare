@@ -44,6 +44,13 @@ capability: it points at no deploy-time resource because the upstream
 provider, model map and credentials are operator-level cell
 configuration. Admission requires the cell's `ai` capability bit.
 
+The bit is operator opt-in: set `ai = true` in `cell-controller.toml`
+only when the of-provider serving the same cell has a working `[ai]`
+upstream adapter. The facade chain ships in the current runtime, but an
+admitted worker whose provider has no `[ai]` configuration would render
+and then fail every inference call closed; the capability exists to keep
+that state unschedulable.
+
 ## Using it
 
 ```js
@@ -101,9 +108,11 @@ then:
 
 - one inference call body is capped at 8 MiB (prompt-sized JSON;
   larger posts fail typed before authorization);
-- `timeout_ms` (default 60 s) bounds the upstream time-to-response-
-  headers; `sse_idle_timeout_ms` (default 30 s) bounds any single
-  stalled read on a streaming body;
+- `timeout_ms` (default 60 s) bounds a buffered upstream exchange —
+  time-to-response-headers plus the body read — so an upstream that
+  sends headers and then stalls fails with a typed 504 instead of
+  holding dispatch permits; `sse_idle_timeout_ms` (default 30 s)
+  bounds any single stalled read on a streaming body;
 - the facade adds its own bounded call deadline just above the
   provider timeout, so a wedged adapter surfaces as a typed timeout
   rather than a hanging tenant call.
