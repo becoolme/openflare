@@ -28,6 +28,7 @@ const config :Workerd.Config = (
         (name = "JOBS", queue = (name = "facade-queue", entrypoint = "QueueFacade", props = (json = "{\"bindingId\":\"w-alpha-1~JOBS\",\"descriptorSha256\":\"daa8eaa80a45398cae9a6f07666c0bda8c4e2a8c4288e732e0a36e083aa9f6a4\",\"instanceId\":\"team-alpha\",\"namespaceResourceId\":\"qqqqqqqqqqqqqqqqqqqqqqqqqq\",\"permissions\":{\"read\":true,\"write\":true},\"queueName\":\"jobs\",\"resourceSpecGeneration\":7,\"versionId\":\"v-2026-11-08-1\",\"workerId\":\"w-alpha-1\"}"))),
         (name = "RATE_LIMITER", service = (name = "facade-ratelimit", entrypoint = "RateLimiter", props = (json = "{\"instanceId\":\"team-alpha\",\"limit\":40,\"namespaceId\":\"1001\",\"period\":60,\"workerId\":\"w-alpha-1\"}"))),
         (name = "ASSETS", service = (name = "facade-assets", entrypoint = "AssetTransport", props = (json = "{\"bindingId\":\"w-alpha-1~ASSETS\",\"descriptorSha256\":\"daa8eaa80a45398cae9a6f07666c0bda8c4e2a8c4288e732e0a36e083aa9f6a4\",\"instanceId\":\"team-alpha\",\"namespaceResourceId\":\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\",\"permissions\":{\"read\":true,\"write\":false},\"resourceSpecGeneration\":7,\"versionId\":\"v-2026-11-08-1\",\"workerId\":\"w-alpha-1\"}"))),
+        (name = "N", json = "42"),
       ],
       globalOutbound = (name = "of-egress", entrypoint = "EgressProxy"),
     )),

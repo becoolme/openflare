@@ -405,6 +405,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         // pinned binary — upstream, no fork shim) -- unconditionally on.
         secrets_store: true,
         version_metadata: true,
+        // `json` bindings decode/render with this generation — the
+        // workerd `json` binding kind is native upstream and needs no
+        // operator-provided backend.
+        json_bindings: true,
         // `vectorize` bindings render with this generation (the pinned
         // workerd ships `cloudflare-internal:vectorize-api` and the
         // sysmanifest requires `facade-vectorize`) -- unconditionally on.

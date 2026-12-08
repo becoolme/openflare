@@ -309,6 +309,13 @@ pub struct AckCapabilities {
     /// claim it. Omitted while false (rolling upgrade).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub version_metadata: bool,
+    /// `{"type":"json"}` bindings decode, validate, and render as
+    /// workerd `json` bindings — typed non-string wrangler `[vars]`.
+    /// A pre-json cell rejects the unknown binding variant at snapshot
+    /// parse, so the control plane admits typed vars only onto cells
+    /// claiming it. Omitted while false (rolling upgrade).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub json_bindings: bool,
     /// `{"type":"vectorize"}` bindings render to a `wrapped` binding over
     /// `cloudflare-internal:vectorize-api` + `facade-vectorize` — a cell
     /// predating either fails the snapshot parse (`deny_unknown_fields`) or
