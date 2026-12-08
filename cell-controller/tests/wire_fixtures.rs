@@ -182,6 +182,92 @@ fn cron_run_ack_fixtures() {
     }
 }
 
+/// CONTAINER_EXEC: terminal ack and controller<->runner file protocol.
+/// The command template is fixed; output bytes are always base64.
+#[test]
+fn container_exec_fixtures() {
+    use cell_controller::container_exec::{ExecCommand, RunnerRequest, RunnerResult};
+    use cell_controller::execset::CellOpAck;
+
+    check(
+        "container-exec-ack-done.json",
+        serde_json::to_value(CellOpAck {
+            seq: 13,
+            status: "DONE",
+            result: Some(json!({
+                "instance": "ofc-0123456789abcdef-abcdef12-r0-g0",
+                "exitCode": 0,
+                "stdoutBase64": "TkFNRT1wb3N0Z2lzCg==",
+                "stderrBase64": "",
+                "stdoutBytes": 13,
+                "stderrBytes": 0,
+                "stdoutTruncated": false,
+                "stderrTruncated": false,
+                "durationMs": 42
+            })),
+            error: None,
+        })
+        .unwrap(),
+    );
+    check(
+        "container-exec-runner-request.json",
+        serde_json::to_value(RunnerRequest {
+            op_id: "op_exec_01".into(),
+            exec_id: "cex_01".into(),
+            tenant: "tn_01".into(),
+            container_id: "ct_01".into(),
+            replica: Some(0),
+            command: ExecCommand {
+                kind: "readFile".into(),
+                path: Some("/etc/os-release".into()),
+                database: None,
+                user: None,
+            },
+            timeout_ms: 5_000,
+            deadline_unix_ms: 1_767_225_600_000,
+        })
+        .unwrap(),
+    );
+    check(
+        "container-exec-runner-result-done.json",
+        serde_json::to_value(RunnerResult {
+            op_id: "op_exec_01".into(),
+            status: "DONE".into(),
+            instance: Some("ofc-0123456789abcdef-abcdef12-r0-g0".into()),
+            exit_code: Some(0),
+            stdout_base64: Some("TkFNRT1wb3N0Z2lzCg==".into()),
+            stderr_base64: Some(String::new()),
+            stdout_bytes: Some(13),
+            stderr_bytes: Some(0),
+            stdout_truncated: false,
+            stderr_truncated: false,
+            duration_ms: 42,
+            code: None,
+            message: None,
+        })
+        .unwrap(),
+    );
+    check(
+        "container-exec-runner-result-failed.json",
+        serde_json::to_value(RunnerResult {
+            op_id: "op_exec_01".into(),
+            status: "FAILED".into(),
+            instance: None,
+            exit_code: None,
+            stdout_base64: None,
+            stderr_base64: None,
+            stdout_bytes: None,
+            stderr_bytes: None,
+            stdout_truncated: false,
+            stderr_truncated: false,
+            duration_ms: 3,
+            code: Some("E_CONTAINER_EXEC_INVALID".into()),
+            message: Some("invalid path".into()),
+        })
+        .unwrap(),
+    );
+}
+
 /// CONTAINER_VOLUME_BACKUP: terminal acks, the plane upload bodies, and the
 /// controller<->runner file protocol (the runner parses the same files in
 /// `of-container-agent`'s tests).
@@ -329,6 +415,7 @@ fn desired_ack_fixture() {
             browser: true,
             browser_run: false,
             container_volume_backup: false,
+            container_exec: false,
         }),
     };
     check(
@@ -494,6 +581,14 @@ fn kv_capability_wire_shape() {
     })
     .unwrap();
     assert_eq!(vb_on["containerVolumeBackup"], serde_json::json!(true));
+    // Mediated read-only container exec: same omit-while-false shape.
+    assert!(off.get("containerExec").is_none());
+    let ce_on = serde_json::to_value(AckCapabilities {
+        container_exec: true,
+        ..Default::default()
+    })
+    .unwrap();
+    assert_eq!(ce_on["containerExec"], serde_json::json!(true));
     let back: AckCapabilities =
         serde_json::from_value(serde_json::json!({"cron": true, "assets": true})).unwrap();
     assert!(!back.kv);
@@ -503,6 +598,7 @@ fn kv_capability_wire_shape() {
     assert!(!back.analytics_engine);
     assert!(!back.browser_run);
     assert!(!back.container_volume_backup);
+    assert!(!back.container_exec);
 }
 
 #[test]

@@ -18,6 +18,7 @@
 
 pub mod create;
 pub mod docker;
+pub mod exec;
 pub mod gateway;
 pub mod health;
 pub mod inputs;
@@ -190,11 +191,15 @@ async fn serve<F: FirewallApi>(
     if let Err(error) = volume_backup::write_marker(&config.standalone_dir) {
         tracing::warn!(%error, "volume backup support marker not written");
     }
+    if let Err(error) = exec::write_marker(&config.standalone_dir) {
+        tracing::warn!(%error, "container exec support marker not written");
+    }
     let mut runner = reconcile::Runner::new(config, docker, firewall, health::NetProber)?;
     tokio::pin!(shutdown);
     loop {
         runner.tick(Instant::now()).await;
         runner.tick_backups(Instant::now()).await;
+        runner.tick_execs(Instant::now()).await;
         tokio::select! {
             _ = &mut shutdown => return Ok(()),
             _ = tokio::time::sleep(interval) => {}
