@@ -92,6 +92,16 @@ jobs:
       - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
+      # Upstream email error codes must stay borrowed or owned, never
+      # leaked; the adapter is on a failure path an untrusted sender can
+      # drive repeatedly.
+      - name: No Box::leak in of-provider/src
+        run: |
+          set -euo pipefail
+          if grep -rn --include='*.rs' 'Box::leak' of-provider/src; then
+            echo "::error::Box::leak is not allowed in of-provider/src"
+            exit 1
+          fi
       # of-config/tests/workerd_schema.rs checks generated configs against
       # the workerd.capnp of the pinned workerd version. The lock knows where
       # that schema lives for either pin source (npm, or a GitHub release of
