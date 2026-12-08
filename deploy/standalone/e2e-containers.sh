@@ -63,6 +63,27 @@ trap cleanup EXIT
 
 step() { echo "== $*"; }
 
+# Host networking turns every listen address into a real host interface. The
+# overlay must keep the ingress and the unauthenticated metrics endpoints on
+# loopback by default, while still honoring an explicit OF_BIND opt-in.
+assert_loopback_listeners() {
+  local rendered
+  rendered="$("${DC[@]}" config)"
+  if printf '%s\n' "$rendered" | grep -Eq '0\.0\.0\.0:(9492|9493|9494)'; then
+    echo "containers overlay: metrics listeners must default to loopback" >&2
+    return 1
+  fi
+  if ! printf '%s\n' "$rendered" | grep -Fq -- "- 127.0.0.1:${PORT}"; then
+    echo "containers overlay: ingress must default to 127.0.0.1:${PORT}" >&2
+    return 1
+  fi
+  rendered="$(OF_BIND=0.0.0.0 "${DC[@]}" config)"
+  if ! printf '%s\n' "$rendered" | grep -Fq -- "- 0.0.0.0:${PORT}"; then
+    echo "containers overlay: OF_BIND=0.0.0.0 must restore the all-interfaces ingress" >&2
+    return 1
+  fi
+}
+
 session_names() {
   docker ps --filter "label=dev.workerd.session=$SESSION" --format '{{.Names}}' 2>/dev/null || true
 }
@@ -103,6 +124,9 @@ wait_firewall_rule_absent() {
 # Remove containers abandoned by a previous crashed invocation of THIS
 # tenant before starting; normal cleanup below removes them on every exit.
 remove_session_containers "$TENANT_SESSION"
+
+step "assert host-network listeners default to loopback"
+assert_loopback_listeners
 
 step "pull auxiliary probe image"
 # Tenant and egress-interceptor images are intentionally NOT pre-pulled here:
