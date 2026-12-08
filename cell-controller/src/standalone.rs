@@ -33,6 +33,11 @@ pub struct StandaloneConfig {
     /// ships volume backups; claims the `containerVolumeBackup` capability.
     #[serde(default)]
     pub volume_backup: bool,
+    /// Opt-in: execute mediated read-only `CONTAINER_EXEC` ops through the
+    /// runner (`<dir>/container-exec/`). Only set where the runner generation
+    /// ships mediated exec; claims the `containerExec` capability.
+    #[serde(default)]
+    pub exec: bool,
 }
 
 /// Largest host port pool a cell may declare (one listener per port).

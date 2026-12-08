@@ -28,6 +28,7 @@ pub mod alarm_wake;
 pub mod assign;
 pub mod browserops;
 pub mod cachepurge;
+pub mod container_exec;
 pub mod container_logs;
 pub mod container_status;
 pub mod container_usage;

@@ -28,6 +28,7 @@ use sha2::{Digest, Sha256};
 
 use super::create::{self, InstancePlan, SECRETS_MOUNT};
 use super::docker::DockerApi;
+use super::exec::{self, ExecRequest, ExecResult};
 use super::gateway::{
     ContainerEntry, GatewayMap, GatewayMapWriter, InstanceEntry, NetworkEntry, MAP_VERSION,
 };
@@ -134,7 +135,21 @@ pub struct Runner<D, F, P> {
     /// In-flight volume backups by op id. A `stopContainer` job holds its
     /// container: reconcile neither supervises nor rolls it.
     backups: BTreeMap<String, BackupJob>,
+    /// In-flight mediated exec jobs by op id.
+    execs: BTreeMap<String, ExecJob>,
     free_space: volume_backup::FreeSpace,
+    /// How old a file of an op without a live job must be before
+    /// [`volume_backup::sweep_orphans`] removes it.
+    orphan_ttl: Duration,
+}
+
+struct ExecJob {
+    request: ExecRequest,
+    deadline: Instant,
+    started: Instant,
+    handle:
+        tokio::task::JoinHandle<Result<crate::standalone::docker::ExecOutput, (String, String)>>,
+    handle_instance: Option<String>,
 }
 
 struct BackupJob {
@@ -187,7 +202,9 @@ impl<D: DockerApi, F: FirewallApi, P: Prober> Runner<D, F, P> {
             purged_volumes: BTreeSet::new(),
             adopted: false,
             backups: BTreeMap::new(),
+            execs: BTreeMap::new(),
             free_space: volume_backup::free_bytes,
+            orphan_ttl: volume_backup::ORPHAN_TTL,
         }
     }
 
@@ -1236,7 +1253,8 @@ impl<D: DockerApi, F: FirewallApi, P: Prober> Runner<D, F, P> {
 
 impl<D: DockerApi + Clone + 'static, F: FirewallApi, P: Prober> Runner<D, F, P> {
     /// Drive volume backups (see [`volume_backup`]): finish completed or
-    /// expired jobs (releasing their holds), then start pending requests.
+    /// expired jobs (releasing their holds), sweep orphans, then start
+    /// pending requests.
     pub async fn tick_backups(&mut self, now: Instant) {
         let dir = volume_backup::dir(&self.config.standalone_dir);
         let ids: Vec<String> = self.backups.keys().cloned().collect();
@@ -1251,21 +1269,28 @@ impl<D: DockerApi + Clone + 'static, F: FirewallApi, P: Prober> Runner<D, F, P> 
             let Some(job) = self.backups.remove(&id) else {
                 continue;
             };
-            let outcome = if finished {
-                job.handle.await.unwrap_or_else(|error| {
-                    Err((volume_backup::E_IO.into(), format!("backup task: {error}")))
-                })
-            } else {
+            // A job past its deadline is abandoned even when its archive
+            // task already finished: the controller stopped waiting at the
+            // runner deadline, so a DONE result would only strand a full
+            // spool file that nothing uploads.
+            let outcome = if expired {
                 let handle = job.handle;
                 handle.abort();
                 let _ = handle.await;
-                let _ = std::fs::remove_file(
-                    dir.join(format!("{id}{}", volume_backup::PARTIAL_SUFFIX)),
+                volume_backup::remove_file_quietly(
+                    &dir.join(format!("{id}{}", volume_backup::PARTIAL_SUFFIX)),
+                );
+                volume_backup::remove_file_quietly(
+                    &dir.join(format!("{id}{}", volume_backup::SPOOL_SUFFIX)),
                 );
                 Err((
                     volume_backup::E_TIMEOUT.into(),
                     "backup exceeded its deadline".into(),
                 ))
+            } else {
+                job.handle.await.unwrap_or_else(|error| {
+                    Err((volume_backup::E_IO.into(), format!("backup task: {error}")))
+                })
             };
             self.finish_backup(
                 &dir,
@@ -1277,6 +1302,14 @@ impl<D: DockerApi + Clone + 'static, F: FirewallApi, P: Prober> Runner<D, F, P> 
                 now,
             )
             .await;
+        }
+        // Files of an op no job owns any more (an expired op whose archive
+        // finished late, a runner that crashed mid-archive) are never read
+        // again; bound the spool instead of filling the filesystem.
+        let live: BTreeSet<String> = self.backups.keys().cloned().collect();
+        let removed = volume_backup::sweep_orphans(&dir, SystemTime::now(), self.orphan_ttl, &live);
+        if removed > 0 {
+            tracing::info!(removed, "removed orphaned volume backup files");
         }
         for id in volume_backup::pending_requests(&dir) {
             if self.backups.len() >= volume_backup::MAX_JOBS {
@@ -1291,6 +1324,15 @@ impl<D: DockerApi + Clone + 'static, F: FirewallApi, P: Prober> Runner<D, F, P> 
 
     fn backup_failed(dir: &std::path::Path, op_id: &str, code: &str, message: String) {
         tracing::warn!(op_id, code, %message, "volume backup failed");
+        // Without the request the controller has abandoned the op (expiry
+        // cleanup); its result would never be read.
+        if !dir
+            .join(format!("{op_id}{}", volume_backup::REQUEST_SUFFIX))
+            .exists()
+        {
+            tracing::debug!(op_id, "volume backup abandoned by the controller");
+            return;
+        }
         let result = BackupResult::failed(op_id, code, message);
         if let Err(error) = volume_backup::write_result(dir, &result) {
             tracing::warn!(%error, op_id, "writing volume backup result failed");
@@ -1509,6 +1551,28 @@ impl<D: DockerApi + Clone + 'static, F: FirewallApi, P: Prober> Runner<D, F, P> 
     ) {
         self.restore_instances(key, stopped, now).await;
         let duration_ms = now.saturating_duration_since(started).as_millis() as u64;
+        // The controller removes the request when it stops waiting for the
+        // op (terminal ack or expiry). A result written after that is never
+        // read, so drop the archive instead of leaving it in the spool.
+        if !dir
+            .join(format!(
+                "{}{}",
+                request.op_id,
+                volume_backup::REQUEST_SUFFIX
+            ))
+            .exists()
+        {
+            match &outcome {
+                Ok(archived) => volume_backup::remove_file_quietly(&dir.join(&archived.spool_file)),
+                Err(_) => volume_backup::remove_file_quietly(&dir.join(format!(
+                    "{}{}",
+                    request.op_id,
+                    volume_backup::PARTIAL_SUFFIX
+                ))),
+            }
+            tracing::debug!(op_id = %request.op_id, "volume backup abandoned by the controller");
+            return;
+        }
         let result = match outcome {
             Ok(archived) => BackupResult {
                 op_id: request.op_id.clone(),
@@ -1534,6 +1598,181 @@ impl<D: DockerApi + Clone + 'static, F: FirewallApi, P: Prober> Runner<D, F, P> 
         if let Err(error) = volume_backup::write_result(dir, &result) {
             tracing::warn!(%error, op_id = %request.op_id, "writing volume backup result failed");
         }
+    }
+
+    /// Drive mediated read-only exec requests. Jobs are independent and
+    /// bounded; unlike volume backups they never stop or hold a container.
+    pub async fn tick_execs(&mut self, now: Instant) {
+        let dir = exec::dir(&self.config.standalone_dir);
+        let ids: Vec<String> = self.execs.keys().cloned().collect();
+        for id in ids {
+            let (finished, expired) = {
+                let job = &self.execs[&id];
+                (job.handle.is_finished(), now >= job.deadline)
+            };
+            if !finished && !expired {
+                continue;
+            }
+            let Some(job) = self.execs.remove(&id) else {
+                continue;
+            };
+            let outcome = if finished {
+                job.handle
+                    .await
+                    .unwrap_or_else(|error| Err((exec::E_IO.into(), format!("exec task: {error}"))))
+            } else {
+                let handle = job.handle;
+                handle.abort();
+                let _ = handle.await;
+                Err((exec::E_TIMEOUT.into(), "exec exceeded its deadline".into()))
+            };
+            let duration_ms = now.saturating_duration_since(job.started).as_millis() as u64;
+            let result = match outcome {
+                Ok(output) => {
+                    let instance = job
+                        .handle_instance
+                        .clone()
+                        .unwrap_or_else(|| "unknown".into());
+                    exec::done_result(&job.request.op_id, &instance, output, duration_ms)
+                }
+                Err((code, message)) => ExecResult {
+                    duration_ms,
+                    ..ExecResult::failed(&job.request.op_id, &code, message)
+                },
+            };
+            if let Err(error) = exec::write_result(&dir, &result) {
+                tracing::warn!(%error, op_id = %job.request.op_id, "writing exec result failed");
+            }
+        }
+        for id in exec::pending_requests(&dir) {
+            if self.execs.len() >= exec::MAX_JOBS {
+                break;
+            }
+            if self.execs.contains_key(&id) {
+                continue;
+            }
+            self.start_exec(&dir, &id, now).await;
+        }
+    }
+
+    fn exec_failed(dir: &std::path::Path, op_id: &str, code: &str, message: String) {
+        tracing::warn!(op_id, code, %message, "container exec failed");
+        let result = ExecResult::failed(op_id, code, message);
+        if let Err(error) = exec::write_result(dir, &result) {
+            tracing::warn!(%error, op_id, "writing exec result failed");
+        }
+    }
+
+    async fn start_exec(&mut self, dir: &std::path::Path, id: &str, now: Instant) {
+        let path = dir.join(format!("{id}{}", exec::REQUEST_SUFFIX));
+        let request: ExecRequest = match std::fs::read(&path)
+            .map_err(|error| error.to_string())
+            .and_then(|bytes| serde_json::from_slice(&bytes).map_err(|error| error.to_string()))
+        {
+            Ok(request) => request,
+            Err(error) => {
+                return Self::exec_failed(
+                    dir,
+                    id,
+                    exec::E_INVALID,
+                    format!("unreadable request: {error}"),
+                )
+            }
+        };
+        if request.op_id != id {
+            return Self::exec_failed(
+                dir,
+                id,
+                exec::E_INVALID,
+                "request opId does not match its file".into(),
+            );
+        }
+        if let Err(error) = request.validate() {
+            return Self::exec_failed(dir, id, exec::E_INVALID, error);
+        }
+        let now_unix_ms = exec::unix_ms();
+        if request.deadline_unix_ms <= now_unix_ms {
+            return Self::exec_failed(dir, id, exec::E_TIMEOUT, "request deadline passed".into());
+        }
+        if let Err((code, message)) = exec::check_assignment(self.assignment.as_ref(), &request) {
+            return Self::exec_failed(dir, id, &code, message);
+        }
+        let argv = match request.command.argv() {
+            Ok(argv) => argv,
+            Err(error) => return Self::exec_failed(dir, id, exec::E_INVALID, error),
+        };
+        let key: Key = (request.tenant.clone(), request.container_id.clone());
+        let mut candidates: Vec<Instance> = self
+            .containers
+            .get(&key)
+            .map(|state| state.instances.clone())
+            .unwrap_or_default();
+        candidates.sort_by_key(|instance| (instance.replica, instance.name.clone()));
+        let mut target: Option<String> = None;
+        for instance in candidates {
+            if let Some(replica) = request.replica {
+                if instance.replica != replica {
+                    continue;
+                }
+            }
+            if matches!(
+                instance.state,
+                InstanceState::Backoff | InstanceState::Exited
+            ) {
+                continue;
+            }
+            match self.docker.inspect(&instance.name).await {
+                Ok(Some(inspected)) if inspected.running => {
+                    target = Some(instance.name.clone());
+                    break;
+                }
+                Ok(_) => {}
+                Err(error) => {
+                    return Self::exec_failed(
+                        dir,
+                        id,
+                        exec::E_EXEC,
+                        format!("inspect target instance: {error}"),
+                    )
+                }
+            }
+        }
+        let Some(instance) = target else {
+            return Self::exec_failed(
+                dir,
+                id,
+                exec::E_NOT_FOUND,
+                "container has no running instance on this cell".into(),
+            );
+        };
+        let budget_ms = request
+            .timeout_ms
+            .min(request.deadline_unix_ms.saturating_sub(now_unix_ms))
+            .max(1);
+        tracing::info!(
+            op_id = id,
+            tenant = %request.tenant,
+            container = %request.container_id,
+            instance = %instance,
+            command = %request.command.kind,
+            "container exec started"
+        );
+        let handle = tokio::spawn(exec::run(
+            self.docker.clone(),
+            instance.clone(),
+            argv,
+            Duration::from_millis(budget_ms),
+        ));
+        self.execs.insert(
+            id.to_string(),
+            ExecJob {
+                request,
+                deadline: now + Duration::from_millis(budget_ms + 1_000),
+                started: now,
+                handle,
+                handle_instance: Some(instance),
+            },
+        );
     }
 }
 
@@ -2182,6 +2421,132 @@ mod tests {
         assert_eq!(secret_owner("app"), (0, 0, 0o444));
     }
 
+    // ---- mediated exec ---------------------------------------------------
+
+    fn exec_request(op: &str) -> exec::ExecRequest {
+        exec::ExecRequest {
+            op_id: op.into(),
+            exec_id: format!("cex_{op}"),
+            tenant: "t1".into(),
+            container_id: "c1".into(),
+            replica: None,
+            command: exec::ExecCommand {
+                kind: exec::T_READ_FILE.into(),
+                path: Some("/etc/os-release".into()),
+                database: None,
+                user: None,
+            },
+            timeout_ms: 5_000,
+            deadline_unix_ms: exec::unix_ms() + 30_000,
+        }
+    }
+
+    fn drop_exec_request(h: &Harness, request: &exec::ExecRequest) -> std::path::PathBuf {
+        let dir = exec::dir(&h.runner.config.standalone_dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join(format!("{}{}", request.op_id, exec::REQUEST_SUFFIX)),
+            serde_json::to_vec(request).unwrap(),
+        )
+        .unwrap();
+        dir
+    }
+
+    async fn settle_exec(h: &mut Harness, dir: &std::path::Path, op: &str) -> exec::ExecResult {
+        let path = dir.join(format!("{op}{}", exec::RESULT_SUFFIX));
+        for _ in 0..200 {
+            h.runner.tick_execs(h.now).await;
+            if path.exists() {
+                return serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        panic!("exec {op} never finished");
+    }
+
+    #[tokio::test]
+    async fn exec_runs_fixed_argv_in_owned_running_instance() {
+        let mut h = Harness::new();
+        h.runner
+            .set_assignment(assignment(vec![container("c1", "d1")]), Inputs::default());
+        h.tick(Duration::ZERO).await;
+        let instance = h.runner.containers[&("t1".to_string(), "c1".to_string())].instances[0]
+            .name
+            .clone();
+        h.docker.state().exec_result = Some(crate::standalone::docker::ExecOutput {
+            exit_code: 0,
+            stdout: b"NAME=postgis\n".to_vec(),
+            stderr: Vec::new(),
+            stdout_bytes: 13,
+            stderr_bytes: 0,
+            stdout_truncated: false,
+            stderr_truncated: false,
+        });
+        let req = exec_request("op_exec_1");
+        let dir = drop_exec_request(&h, &req);
+        h.docker.take_calls();
+        let result = settle_exec(&mut h, &dir, "op_exec_1").await;
+        assert_eq!(result.status, "DONE");
+        assert_eq!(result.instance.as_deref(), Some(instance.as_str()));
+        assert_eq!(result.exit_code, Some(0));
+        let stdout = base64::Engine::decode(
+            &base64::engine::general_purpose::STANDARD,
+            result.stdout_base64.unwrap(),
+        )
+        .unwrap();
+        assert_eq!(stdout, b"NAME=postgis\n");
+        assert_eq!(
+            h.docker.state().execs[0].1,
+            vec![
+                "cat".to_string(),
+                "--".to_string(),
+                "/etc/os-release".to_string()
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn exec_rejects_secret_paths_and_foreign_containers_before_docker() {
+        let mut h = Harness::new();
+        h.runner
+            .set_assignment(assignment(vec![container("c1", "d1")]), Inputs::default());
+        h.tick(Duration::ZERO).await;
+        h.docker.take_calls();
+
+        let mut secret = exec_request("op_exec_secret");
+        secret.command.path = Some("/run/secrets/db-password".into());
+        let dir = drop_exec_request(&h, &secret);
+        let result = settle_exec(&mut h, &dir, "op_exec_secret").await;
+        assert_eq!(result.status, "FAILED");
+        assert_eq!(result.code.as_deref(), Some(exec::E_INVALID));
+
+        let mut foreign = exec_request("op_exec_foreign");
+        foreign.container_id = "other".into();
+        drop_exec_request(&h, &foreign);
+        let result = settle_exec(&mut h, &dir, "op_exec_foreign").await;
+        assert_eq!(result.status, "FAILED");
+        assert_eq!(result.code.as_deref(), Some(exec::E_NOT_FOUND));
+        assert!(h.docker.state().execs.is_empty());
+    }
+
+    #[tokio::test]
+    async fn exec_reports_no_running_instance() {
+        let mut h = Harness::new();
+        h.runner
+            .set_assignment(assignment(vec![container("c1", "d1")]), Inputs::default());
+        h.tick(Duration::ZERO).await;
+        let instance = h.runner.containers[&("t1".to_string(), "c1".to_string())].instances[0]
+            .name
+            .clone();
+        h.docker.exit(&instance, 1);
+        let req = exec_request("op_exec_down");
+        let dir = drop_exec_request(&h, &req);
+        let result = settle_exec(&mut h, &dir, "op_exec_down").await;
+        assert_eq!(result.status, "FAILED");
+        assert_eq!(result.code.as_deref(), Some(exec::E_NOT_FOUND));
+        assert!(h.docker.state().execs.is_empty());
+    }
+
     // ---- volume backups -------------------------------------------------
 
     fn plenty(_: &std::path::Path) -> std::io::Result<u64> {
@@ -2386,6 +2751,119 @@ mod tests {
         let result = settle(&mut h, &dir, "op_1").await;
         assert_eq!(result.code.as_deref(), Some(volume_backup::E_TIMEOUT));
         assert!(h.docker.state().containers[&instance].running);
+        assert!(h.runner.backups.is_empty());
+    }
+
+    /// Set a file's modification time `age` in the past.
+    fn age(path: &std::path::Path, age: Duration) {
+        let file = std::fs::OpenOptions::new().write(true).open(path).unwrap();
+        file.set_times(std::fs::FileTimes::new().set_modified(SystemTime::now() - age))
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn archive_finished_past_the_deadline_times_out_and_removes_the_spool() {
+        let (mut h, instance, _, id) = backup_harness().await;
+        let dir = drop_request(&h, &request("op_1", true, &id));
+        h.runner.tick_backups(h.now).await;
+        // Let the archive finish (and rename its spool file) before the next
+        // tick, then run that tick after the hold deadline.
+        let spool = dir.join("op_1.tar.zst.age");
+        for _ in 0..200 {
+            if h.runner
+                .backups
+                .get("op_1")
+                .is_some_and(|job| job.handle.is_finished())
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(spool.exists(), "archive did not finish before the check");
+        h.now += Duration::from_secs(61);
+        h.runner.tick_backups(h.now).await;
+
+        let result: BackupResult =
+            serde_json::from_slice(&std::fs::read(dir.join("op_1.result.json")).unwrap()).unwrap();
+        assert_eq!(result.status, "FAILED");
+        assert_eq!(result.code.as_deref(), Some(volume_backup::E_TIMEOUT));
+        assert!(!spool.exists(), "late archive left its spool behind");
+        assert!(!dir.join("op_1.tar.zst.age.part").exists());
+        assert!(h.runner.backups.is_empty());
+        assert!(h.docker.state().containers[&instance].running);
+    }
+
+    #[tokio::test]
+    async fn controller_expired_op_files_are_swept() {
+        let (mut h, _, _, _) = backup_harness().await;
+        let dir = volume_backup::dir(&h.runner.config.standalone_dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let spool = dir.join("op_gone.tar.zst.age");
+        let result = dir.join("op_gone.result.json");
+        std::fs::write(&spool, b"archive").unwrap();
+        std::fs::write(&result, b"{}").unwrap();
+        // The controller expired the op and removed its request; the runner
+        // had already written a result nothing will read.
+        let stale = volume_backup::ORPHAN_TTL + Duration::from_secs(60);
+        age(&spool, stale);
+        age(&result, stale);
+
+        h.runner.tick_backups(h.now).await;
+        assert!(!spool.exists(), "stale spool kept");
+        assert!(!result.exists(), "stale result kept");
+    }
+
+    #[tokio::test]
+    async fn sweep_removes_stale_orphans_but_keeps_live_jobs() {
+        let (mut h, _, _, id) = backup_harness().await;
+        let dir = volume_backup::dir(&h.runner.config.standalone_dir);
+        h.docker.state().archive_hang = true;
+        drop_request(&h, &request("op_live", true, &id));
+        h.runner.tick_backups(h.now).await;
+        let live_partial = dir.join("op_live.tar.zst.age.part");
+        for _ in 0..200 {
+            if live_partial.exists() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(live_partial.exists(), "live archive wrote no partial");
+
+        let stale = volume_backup::ORPHAN_TTL + Duration::from_secs(60);
+        age(&dir.join("op_live.request.json"), stale);
+        age(&live_partial, stale);
+        let orphans = [
+            "op_old.request.json",
+            "op_old.result.json",
+            "op_old.tar.zst.age",
+            "op_old.tar.zst.age.part",
+        ];
+        for name in orphans {
+            let path = dir.join(name);
+            std::fs::write(&path, b"orphan").unwrap();
+            age(&path, stale);
+        }
+        // Fresh files belong to the controller until the TTL passes.
+        let fresh = dir.join("op_new.result.json");
+        std::fs::write(&fresh, b"{}").unwrap();
+
+        h.runner.tick_backups(h.now).await;
+        for name in orphans {
+            assert!(!dir.join(name).exists(), "stale {name} kept");
+        }
+        assert!(dir.join("op_live.request.json").exists());
+        assert!(live_partial.exists(), "in-flight partial removed");
+        assert!(fresh.exists(), "fresh file removed");
+
+        // Release the hanging archive.
+        h.runner.backups.get_mut("op_live").unwrap().handle.abort();
+        for _ in 0..200 {
+            h.runner.tick_backups(h.now).await;
+            if h.runner.backups.is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
         assert!(h.runner.backups.is_empty());
     }
 
