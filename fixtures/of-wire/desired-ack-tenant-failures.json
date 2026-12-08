@@ -1,6 +1,7 @@
 {
   "appliedAt": "2026-01-01T00:00:00Z",
   "capabilities": {
+    "ai": true,
     "analyticsEngine": true,
     "assets": true,
     "browser": true,
@@ -22,6 +23,7 @@
     "queueHttpDlq": true,
     "queueHttpPull": true,
     "quotas": true,
+    "quotasOutboundConnections": true,
     "secretsStore": true,
     "serviceEntrypoint": true,
     "serviceProps": true,

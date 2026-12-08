@@ -7,11 +7,13 @@ use of_sql::clock::{Clock, TestClock};
 use of_sql::engine::{EngineRegistry, PersisterPair, ResultsFormat, SqlStmt, TxnCtx};
 use of_sql::paths::queue_root_for;
 use of_sql::paths::ResourceKind::D1;
-use of_sql::persist::{PersistConfig, PersistError, Persister, SnapshotMeta};
+use of_sql::persist::{
+    epoch_for_lsn, EpochSpan, Manifest, PersistConfig, PersistError, Persister, SnapshotMeta,
+};
 use of_sql::seg;
 use of_sql::time_travel::{restore, TimeTravelError};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -595,6 +597,270 @@ impl ObjectStore for FailSnapMetaStore {
     }
 }
 
+/// Manifest-focused probe store used by the issue #336 regression tests. It
+/// observes manifest CAS bodies, can fail the lease-release CAS, and can
+/// simulate a remote writer advancing the manifest in the small window between
+/// time travel's initial read and its claim.
+struct ManifestProbeStore {
+    inner: Arc<MemoryStore>,
+    clock: Arc<TestClock>,
+    fail_release: Arc<AtomicBool>,
+    release_failures: Arc<AtomicUsize>,
+    manifests: Arc<std::sync::Mutex<Vec<Manifest>>>,
+    advance_after_second_get: Arc<AtomicBool>,
+    manifest_gets: Arc<AtomicUsize>,
+}
+
+impl ManifestProbeStore {
+    fn new(inner: Arc<MemoryStore>, clock: Arc<TestClock>) -> Self {
+        Self {
+            inner,
+            clock,
+            fail_release: Arc::new(AtomicBool::new(false)),
+            release_failures: Arc::new(AtomicUsize::new(0)),
+            manifests: Arc::new(std::sync::Mutex::new(Vec::new())),
+            advance_after_second_get: Arc::new(AtomicBool::new(false)),
+            manifest_gets: Arc::new(AtomicUsize::new(0)),
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl ObjectStore for ManifestProbeStore {
+    async fn get(&self, key: &str) -> Result<Option<of_objstore::StoredObject>, StoreError> {
+        let out = self.inner.get(key).await?;
+        if self.advance_after_second_get.load(Ordering::SeqCst) && key == seg::manifest_key(D1, DB)
+        {
+            let gets = self.manifest_gets.fetch_add(1, Ordering::SeqCst) + 1;
+            if gets == 2 {
+                let Some(obj) = &out else {
+                    return Ok(out);
+                };
+                let mut m: Manifest = serde_json::from_slice(&obj.body)
+                    .map_err(|e| StoreError::Corrupt(format!("probe manifest json: {e}")))?;
+                // A remote writer takes over at the current head, commits one lsn, and
+                // then lets its lease lapse. Only the manifest is needed here: the
+                // restore must notice the changed head before it would replay anything.
+                let remote_epoch = m.epoch + 1;
+                let remote_lsn = m.lsn + 1;
+                m.epoch = remote_epoch;
+                m.lsn = remote_lsn;
+                m.holder = "remote-writer".into();
+                m.expires_at_ms = 0;
+                m.chain.push(EpochSpan {
+                    epoch: remote_epoch,
+                    first_lsn: remote_lsn,
+                });
+                let body = serde_json::to_vec(&m)
+                    .map_err(|e| StoreError::Corrupt(format!("probe manifest encode: {e}")))?;
+                self.inner.put(key, &body).await?;
+            }
+        }
+        Ok(out)
+    }
+
+    async fn head(&self, key: &str) -> Result<Option<of_objstore::ObjectMeta>, StoreError> {
+        self.inner.head(key).await
+    }
+
+    async fn put_if_none_match(&self, key: &str, body: &[u8]) -> Result<String, StoreError> {
+        self.inner.put_if_none_match(key, body).await
+    }
+
+    async fn put_if_match(
+        &self,
+        key: &str,
+        expected: &str,
+        body: &[u8],
+    ) -> Result<String, StoreError> {
+        if key == seg::manifest_key(D1, DB) {
+            if let Ok(m) = serde_json::from_slice::<Manifest>(body) {
+                self.manifests.lock().unwrap().push(m.clone());
+                // `release` is the only manifest write that deliberately moves expiry
+                // into the past; claims and publish CASes extend it into the future.
+                if self.fail_release.load(Ordering::SeqCst) && m.expires_at_ms < self.clock.now_ms()
+                {
+                    self.release_failures.fetch_add(1, Ordering::SeqCst);
+                    return Err(StoreError::unavailable(true, "injected release failure"));
+                }
+            }
+        }
+        self.inner.put_if_match(key, expected, body).await
+    }
+
+    async fn put(&self, key: &str, body: &[u8]) -> Result<String, StoreError> {
+        self.inner.put(key, body).await
+    }
+
+    async fn list(&self, prefix: &str) -> Result<of_objstore::ListPage, StoreError> {
+        self.inner.list(prefix).await
+    }
+
+    async fn delete(&self, key: &str) -> Result<(), StoreError> {
+        self.inner.delete(key).await
+    }
+
+    async fn put_file(
+        &self,
+        key: &str,
+        src: &std::path::Path,
+        if_none_match: bool,
+    ) -> Result<of_objstore::FilePutOutcome, StoreError> {
+        self.inner.put_file(key, src, if_none_match).await
+    }
+}
+
+fn assert_chain_prefix_preserved(before: &[EpochSpan], after: &[EpochSpan]) {
+    assert!(
+        after.len() >= before.len(),
+        "published chain must not drop existing spans: before={before:?} after={after:?}"
+    );
+    for (idx, old) in before.iter().enumerate() {
+        let new = &after[idx];
+        assert_eq!(
+            (new.epoch, new.first_lsn),
+            (old.epoch, old.first_lsn),
+            "span {idx} was rewritten"
+        );
+    }
+}
+
+struct SameHolderFixture {
+    _tmp: tempfile::TempDir,
+    store: Arc<ManifestProbeStore>,
+    persister: Arc<Persister>,
+    signer: BookmarkSigner,
+    bookmark_a: String,
+    before_chain: Vec<EpochSpan>,
+    head: u64,
+}
+
+fn same_holder_fixture() -> SameHolderFixture {
+    let tmp = tempfile::tempdir().unwrap();
+    let mem = Arc::new(MemoryStore::new());
+    let clock = Arc::new(TestClock::new(1_000_000));
+    let probe = Arc::new(ManifestProbeStore::new(mem, clock.clone()));
+    let root = tmp.path().join("writer");
+    let p = Arc::new(
+        Persister::new(
+            probe.clone() as Arc<dyn ObjectStore>,
+            cfg(0),
+            clock.clone(),
+            root.clone(),
+            D1,
+        )
+        .with_time_travel_retention(7 * 24 * 60 * 60 * 1000),
+    );
+    let reg = registry(root, p.clone());
+    let e = reg.get(D1, DB).unwrap();
+    write(&e, "CREATE TABLE t(v INTEGER)"); // lsn 1
+    write(&e, "INSERT INTO t VALUES (1)"); // lsn 2 -- restore target
+    let epoch = e.lease_epoch();
+    let target_lsn = e.commit_lsn();
+    let signer = BookmarkSigner::new([23u8; 32]);
+    let bookmark_a = signer.sign(DB, epoch, target_lsn);
+    write(&e, "INSERT INTO t VALUES (2)"); // lsn 3 -- head
+    let head = e.commit_lsn();
+    let before = p.read_manifest_doc(DB).unwrap().unwrap();
+    assert!(
+        before.expires_at_ms > clock.now_ms() + 500,
+        "test setup requires the same-holder lease to still be usable"
+    );
+    // Deliberately do not release the lease. Dropping the engine closes the
+    // local flock while leaving a still-valid same-holder lease in the store.
+    drop(e);
+    drop(reg);
+    SameHolderFixture {
+        _tmp: tmp,
+        store: probe,
+        persister: p,
+        signer,
+        bookmark_a,
+        before_chain: before.chain,
+        head,
+    }
+}
+
+/// Issue #336: in a same-holder renewal the publish CAS must not rewrite the
+/// existing epoch's first_lsn. The assertion reads the actual publish body
+/// captured before the release CAS, so a successful release cannot mask it.
+#[test]
+fn same_holder_restore_publish_preserves_existing_epoch_spans() {
+    let f = same_holder_fixture();
+    f.store.manifests.lock().unwrap().clear();
+
+    let outcome = restore(
+        &f.persister,
+        DB,
+        None,
+        Some(&f.bookmark_a),
+        Some(&f.signer),
+        false,
+    )
+    .unwrap();
+    assert_eq!(outcome.previous_lsn, f.head);
+    assert_eq!(outcome.new_lsn, f.head + 1);
+
+    let published = {
+        let recorded = f.store.manifests.lock().unwrap();
+        recorded
+            .iter()
+            .find(|m| m.lsn == outcome.new_lsn)
+            .cloned()
+            .expect("publish manifest CAS was recorded")
+    };
+    assert_chain_prefix_preserved(&f.before_chain, &published.chain);
+    for lsn in 1..=f.head {
+        assert_eq!(
+            epoch_for_lsn(&published.chain, lsn),
+            epoch_for_lsn(&f.before_chain, lsn),
+            "lsn {lsn} changed epoch ownership in the publish"
+        );
+    }
+
+    let after = f.persister.read_manifest_doc(DB).unwrap().unwrap();
+    assert_chain_prefix_preserved(&f.before_chain, &after.chain);
+}
+
+/// Issue #336: release is intentionally best-effort after publish. If that
+/// release write fails, the already published manifest must still carry the
+/// correct chain rather than the mutated copy that only existed in `next`.
+#[test]
+fn same_holder_restore_chain_survives_a_release_failure() {
+    let f = same_holder_fixture();
+    f.store.fail_release.store(true, Ordering::SeqCst);
+
+    let outcome = restore(
+        &f.persister,
+        DB,
+        None,
+        Some(&f.bookmark_a),
+        Some(&f.signer),
+        false,
+    )
+    .unwrap();
+    assert_eq!(
+        f.store.release_failures.load(Ordering::SeqCst),
+        1,
+        "the release CAS really was made to fail"
+    );
+
+    let after = f.persister.read_manifest_doc(DB).unwrap().unwrap();
+    assert_eq!(after.lsn, outcome.new_lsn);
+    assert!(
+        after.expires_at_ms > f.store.clock.now_ms(),
+        "the failed release must not wind the lease expiry back"
+    );
+    assert_chain_prefix_preserved(&f.before_chain, &after.chain);
+    for lsn in 1..=f.head {
+        assert_eq!(
+            epoch_for_lsn(&after.chain, lsn),
+            epoch_for_lsn(&f.before_chain, lsn),
+            "lsn {lsn} changed epoch ownership after the failed release"
+        );
+    }
+}
+
 /// The republish snapshot is the only representation of its lsn (there is no
 /// segment to replay through). Its metadata sidecar is therefore part of the
 /// durable publish: if the sidecar write fails, the manifest must not publish
@@ -1085,4 +1351,70 @@ fn undo_replays_a_chain_split_across_a_takeover_boundary() {
         vec![1, 2, 3, 4, 5],
         "cross-epoch chain replay restores state B exactly"
     );
+}
+
+/// Issue #336 TOCTOU regression: a remote writer can land a commit and lose
+/// its lease between time travel's initial manifest read and its claim. The
+/// restore must not publish an lsn derived from the stale first read.
+#[test]
+fn restore_aborts_when_manifest_head_advances_before_claim() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mem = Arc::new(MemoryStore::new());
+    let clock = Arc::new(TestClock::new(1_000_000));
+    let probe = Arc::new(ManifestProbeStore::new(mem, clock.clone()));
+    let root = tmp.path().join("writer");
+    let p = Arc::new(
+        Persister::new(
+            probe.clone() as Arc<dyn ObjectStore>,
+            cfg(0),
+            clock.clone(),
+            root.clone(),
+            D1,
+        )
+        .with_time_travel_retention(7 * 24 * 60 * 60 * 1000),
+    );
+    let reg = registry(root, p.clone());
+    let e = reg.get(D1, DB).unwrap();
+    write(&e, "CREATE TABLE t(v INTEGER)"); // lsn 1
+    write(&e, "INSERT INTO t VALUES (1)"); // lsn 2 -- restore target
+    let epoch = e.lease_epoch();
+    let target_lsn = e.commit_lsn();
+    let signer = BookmarkSigner::new([29u8; 32]);
+    let bookmark_a = signer.sign(DB, epoch, target_lsn);
+    write(&e, "INSERT INTO t VALUES (2)"); // lsn 3 -- head at the first read
+    let head = e.commit_lsn();
+    e.release_lease();
+    drop(e);
+    drop(reg);
+
+    probe.manifest_gets.store(0, Ordering::SeqCst);
+    probe.advance_after_second_get.store(true, Ordering::SeqCst);
+    let err = restore(&p, DB, None, Some(&bookmark_a), Some(&signer), false).unwrap_err();
+    assert!(
+        matches!(
+            err,
+            TimeTravelError::HeadChanged {
+                expected_lsn,
+                actual_lsn,
+            } if expected_lsn == head && actual_lsn == head + 1
+        ),
+        "unexpected head-change error: {err:?}"
+    );
+    assert!(
+        probe.manifest_gets.load(Ordering::SeqCst) >= 2,
+        "test setup requires the injection window to be reached"
+    );
+
+    // The injected remote commit remains the head. In particular, no snapshot
+    // publish at a stale/restored lsn replaced it.
+    let after = p.read_manifest_doc(DB).unwrap().unwrap();
+    assert_eq!(after.lsn, head + 1);
+    assert_eq!(rows(&p.db_file_path(DB)), vec![1, 2]);
+
+    // The error is safe to retry: resolution now starts from the advanced
+    // head, so the retry publishes strictly above it.
+    let retry = restore(&p, DB, None, Some(&bookmark_a), Some(&signer), false).unwrap();
+    assert_eq!(retry.previous_lsn, head + 1);
+    assert_eq!(retry.new_lsn, head + 2);
+    assert_eq!(rows(&p.db_file_path(DB)), vec![1]);
 }
