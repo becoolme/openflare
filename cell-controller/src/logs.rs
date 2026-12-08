@@ -356,7 +356,13 @@ impl<S: LogSource, K: LogSink> LogShipper<S, K> {
     }
 
     async fn tick_inner(&mut self, fast_only: bool) -> TickReport {
-        self.tick_no += 1;
+        // Backoff is specified in normal-tick units. Fast ticks must not
+        // advance that clock: merely having a live tail elsewhere in the
+        // cell would otherwise shorten failure backoff even when the
+        // fastDrain field is absent.
+        if !fast_only {
+            self.tick_no += 1;
+        }
         let now = std::time::Instant::now();
         let mut rep = TickReport::default();
         for pod in self.pods.clone() {
@@ -662,6 +668,19 @@ mod tests {
         let r = sh.tick_fast().await;
         assert_eq!(r.shipped, 1);
         assert_eq!(sink.pushed.lock().unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn inactive_fast_ticks_do_not_shorten_failure_backoff() {
+        let (src, _sink, mut sh) = setup();
+        *src.fail.lock().unwrap() = true;
+        assert_eq!(sh.tick().await.failed_pods, 1);
+        // Inactive fast ticks are no-ops and do not advance the backoff
+        // clock; the next normal tick still skips exactly as before.
+        for _ in 0..10 {
+            assert_eq!(sh.tick_fast().await, TickReport::default());
+        }
+        assert_eq!(sh.tick().await.skipped_backoff, 1);
     }
 
     #[tokio::test]

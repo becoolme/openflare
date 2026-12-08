@@ -56,6 +56,7 @@ of hostnames add|rm|ls [--profile <p>] --worker <name> [hostname]   (control pla
 of delete [--profile <p>] --worker <name>                 (control plane)
 of status [--profile <p>] --worker <name>                 (control plane)
 of logs [--profile <p>] --worker <name> [--limit <n>]   (control plane)
+of tail [--profile <p>] <worker> [--format json|pretty] [--status <status>] [--search <text>] [--level <lvl>]   (control-plane live tail)
 of kv namespace list|create|delete [args] [--profile <name>]
 of kv key list (--namespace-id <id> | --namespace <title|id>) [--prefix <p>] [--cursor <c>] [--limit <n>] [--wait-ms <n>]
 of kv key get|delete <key> (--namespace-id <id> | --namespace <title|id>) [--wait-ms <n>]
