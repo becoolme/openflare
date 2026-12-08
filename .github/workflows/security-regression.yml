@@ -1,0 +1,81 @@
+name: Runtime security regression
+
+# Replays published workerd/V8/Brotli vulnerability reproductions against
+# the workerd pinned in `deploy/docker/workerd.lock`, nightly and on demand.
+#
+# The same suite runs inside the required `real-workerd` CI job, so every
+# pull request -- including an automated pin bump -- is already gated by it.
+# This workflow exists so a change that is not a PR (a fork release, a base
+# image update on the runner) still produces a dated report, and so an
+# operator can rerun the corpus without pushing a branch.
+
+on:
+  schedule:
+    # Nightly, after the pin audit. A failing run is visible even when no
+    # pin bump was proposed.
+    - cron: "17 4 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: security-regression
+  cancel-in-progress: true
+
+jobs:
+  security:
+    name: Runtime CVE regression
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
+        with:
+          node-version: "24.22.1"
+      # The lock is the pin of record: read the digest from it, then verify
+      # the fetched binary before it is allowed to run a reproduction.
+      - name: Read pinned workerd digest
+        id: lock
+        run: |
+          set -euo pipefail
+          node -e '
+            const fs = require("fs");
+            const lock = JSON.parse(fs.readFileSync("deploy/docker/workerd.lock", "utf8"));
+            const art = lock.artifacts && lock.artifacts["linux-x64"];
+            if (!lock.version || !art || !art.binarySha256) {
+              console.error("workerd.lock has no linux-x64.binarySha256; update the lock and retry");
+              process.exit(1);
+            }
+            fs.appendFileSync(process.env.GITHUB_OUTPUT,
+              `version=${lock.version}\nsha256=${art.binarySha256}\n`);
+          '
+      - name: Cache workerd binary
+        id: cache
+        uses: actions/cache@v4
+        with:
+          path: .ci/workerd
+          key: security-workerd-linux-x64-${{ steps.lock.outputs.sha256 }}
+      - name: Fetch pinned workerd
+        if: steps.cache.outputs.cache-hit != 'true'
+        run: scripts/fetch-workerd.sh --out .ci/workerd --platform linux-x64
+      - name: Verify binary digest
+        run: |
+          set -euo pipefail
+          echo "${{ steps.lock.outputs.sha256 }}  .ci/workerd/workerd" | sha256sum -c -
+          .ci/workerd/workerd --version
+      - name: Replay the vulnerability corpus
+        run: |
+          node conformance/security/run.mjs \
+            --workerd "$GITHUB_WORKSPACE/.ci/workerd/workerd" \
+            --fail-on-skip
+      - name: Upload the report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: security-regression-report
+          path: |
+            conformance/results/security.json
+            conformance/results/security.md
+          if-no-files-found: ignore
+          retention-days: 30

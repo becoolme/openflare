@@ -18,3 +18,8 @@ Scope notes: standalone mode assumes one trusted owner; tenant isolation,
 egress policy, signed snapshots and the `of` CLI's credential handling are in
 scope. Findings that need an already-compromised host or a leaked master token
 are generally out of scope.
+
+The pinned runtime is also replayed against published workerd/V8/Brotli
+vulnerability reproductions; see
+[`docs/security-regression.md`](docs/security-regression.md) for the suite
+and how to add a case.
