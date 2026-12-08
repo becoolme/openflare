@@ -179,11 +179,14 @@ async fn scan(
     with_alarms: bool,
     with_workflows: bool,
 ) -> Response {
-    let Ok(_permit) = state.permits.clone().acquire_owned().await else {
+    let Ok(permit) = state.permits.clone().acquire_owned().await else {
         return scan_failed("scan limiter closed");
     };
     let registry = state.registry;
+    // The permit moves into the blocking task: if the client disconnects and
+    // this future is dropped, the scan keeps running and must keep its slot.
     match tokio::task::spawn_blocking(move || {
+        let _permit = permit;
         scan_response(registry, query, with_alarms, with_workflows)
     })
     .await
