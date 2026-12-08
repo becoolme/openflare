@@ -1466,6 +1466,18 @@ impl RusqliteEngine {
                 if !has_statement {
                     continue;
                 }
+                if security::looks_like_vacuum(statement_sql) {
+                    crate::qstats::record_error_sourced(
+                        &self.database_id,
+                        statement_sql,
+                        ctx.query_source,
+                        crate::qstats::ErrorClass::Other,
+                    );
+                    failed = Some(EngineError::Message(
+                        "not authorized: VACUUM is disabled".into(),
+                    ));
+                    break 'batch;
+                }
                 if statement_count > 0
                     && q.params.as_deref().is_some_and(|params| !params.is_empty())
                 {

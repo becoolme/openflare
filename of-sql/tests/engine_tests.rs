@@ -319,6 +319,11 @@ fn vacuum_all_forms_denied() {
     assert!(batch(&e, &["  VACUUM INTO 'x'"]).is_err());
     assert!(batch(&e, &["/*c*/ VACUUM"]).is_err());
     assert!(batch(&e, &["-- c\nVACUUM"]).is_err());
+    // Every statement of a multi-statement entry is checked, not only the first.
+    let err = batch(&e, &["SELECT 1; VACUUM"]).unwrap_err();
+    assert!(err.to_string().contains("VACUUM is disabled"), "{err}");
+    let err = batch(&e, &["SELECT 1;\n/*c*/ vacuum INTO 'x'"]).unwrap_err();
+    assert!(err.to_string().contains("VACUUM is disabled"), "{err}");
 }
 
 #[test]
