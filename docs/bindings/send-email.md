@@ -158,8 +158,9 @@ Secrets are always env-var **names**, never inline values. Absent
   `E_SENDER_NOT_VERIFIED`, `E_RECIPIENT_NOT_ALLOWED`,
   `E_RATE_LIMIT_EXCEEDED`, `E_DELIVERY_FAILED`,
   `E_INTERNAL_SERVER_ERROR`, `BACKEND_UNAVAILABLE`. Adapter failures
-  surface as `E_DELIVERY_FAILED`/`E_RATE_LIMIT_EXCEEDED` with
-  `retryable` mapped from the upstream status.
+  pass through a documented upstream `E_*` code when there is one and
+  otherwise surface as `E_DELIVERY_FAILED`, with `retryable` mapped
+  from the upstream status.
 
 ## Examples and tests
 
@@ -169,6 +170,8 @@ Secrets are always env-var **names**, never inline values. Absent
   enforcement, the `log`/`resend`/`cf`/`smtp` adapters.
 - `of-provider/tests/email_send.rs` — provider suite: restrictions,
   limit edges, adapter outcomes and retryable mapping (14 tests).
+- `of-provider/tests/email_cf.rs` — CF adapter: upstream error-code
+  allowlist and capped response body (5 tests).
 - `of-local/src/project_cfg.rs` — `[[send_email]]` normalize (key
   allowlist, mutual exclusion, address validation).
 - `of-host/tests/bindings_workerd.rs` —
