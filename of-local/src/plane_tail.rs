@@ -69,10 +69,8 @@ impl SseParser {
         match field {
             "data" => self.data.push(value.to_string()),
             "event" => self.event = Some(value.to_string()),
-            "id" => {
-                if !value.contains('\0') {
-                    self.id = Some(value.to_string());
-                }
+            "id" if !value.contains('\0') => {
+                self.id = Some(value.to_string());
             }
             _ => {}
         }
