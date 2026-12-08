@@ -131,6 +131,78 @@ fn docs_catalog_matches_the_binary() {
 }
 
 #[test]
+fn catalog_documents_resource_and_control_plane_flags() {
+    let sandbox = Sandbox::new();
+    let catalog = catalog_json(&sandbox);
+    let commands = catalog["commands"].as_array().expect("commands");
+    let expected: &[(&str, &[&str])] = &[
+        ("kv namespace delete", &["--profile", "--yes"]),
+        ("r2 bucket delete", &["--wait-ms", "--profile", "--yes"]),
+        ("d1 delete", &["--wait-ms", "--profile", "--yes"]),
+        (
+            "queues create",
+            &["--delivery-delay-seconds", "--delivery-delay-secs", "--profile"],
+        ),
+        ("vectorize delete", &["--wait-ms", "--profile", "--yes"]),
+        (
+            "workflows upsert",
+            &[
+                "--worker",
+                "--class-name",
+                "--binding",
+                "--limits-steps",
+                "--script-name",
+                "--profile",
+            ],
+        ),
+        (
+            "durable-objects transfer",
+            &[
+                "--worker",
+                "--from-script",
+                "--from",
+                "--to",
+                "--profile",
+                "--yes",
+            ],
+        ),
+        (
+            "hyperdrive create",
+            &["--origin", "--user", "--no-caching", "--profile"],
+        ),
+        (
+            "pg update",
+            &[
+                "--endpoint",
+                "--tenant-slug",
+                "--read-only",
+                "--read-write",
+                "--profile",
+            ],
+        ),
+        ("containers templates", &["--profile"]),
+    ];
+    for (command, flags) in expected {
+        let spec = commands
+            .iter()
+            .find(|entry| entry["command"] == *command)
+            .unwrap_or_else(|| panic!("{command} missing from catalog"));
+        let names: Vec<&str> = spec["flags"]
+            .as_array()
+            .expect("flags")
+            .iter()
+            .filter_map(|flag| flag["name"].as_str())
+            .collect();
+        for flag in *flags {
+            assert!(
+                names.contains(flag),
+                "{command} does not document {flag}: {names:?}"
+            );
+        }
+    }
+}
+
+#[test]
 fn catalog_is_hidden_from_user_help() {
     for args in [vec!["--help"], vec!["help", "--all"]] {
         let out = run(
