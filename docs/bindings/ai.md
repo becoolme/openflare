@@ -44,6 +44,13 @@ capability: it points at no deploy-time resource because the upstream
 provider, model map and credentials are operator-level cell
 configuration. Admission requires the cell's `ai` capability bit.
 
+The bit is operator opt-in: set `ai = true` in `cell-controller.toml`
+only when the of-provider serving the same cell has a working `[ai]`
+upstream adapter. The facade chain ships in the current runtime, but an
+admitted worker whose provider has no `[ai]` configuration would render
+and then fail every inference call closed; the capability exists to keep
+that state unschedulable.
+
 ## Using it
 
 ```js
