@@ -1844,14 +1844,23 @@ fn emit_tail_worker(
             )
         })
         .unwrap_or_default();
+    let cell_binding = if input.params.log_tail.cell_id.is_empty() {
+        String::new()
+    } else {
+        format!(
+            "        (name = \"CELL_ID\", text = {}),\n",
+            capnp_text(&input.params.log_tail.cell_id)
+        )
+    };
     out.push_str(&format!(
-        "    (name = {}, worker = (\n      compatibilityDate = {},\n      modules = [\n        (name = \"of-tail.mjs\", esModule = {}),\n      ],\n      bindings = [\n        (name = \"SINK\", service = {}),\n        (name = \"WORKER_ID\", text = {}),\n        (name = \"TOKEN\", text = {}),\n{}      ],\n      globalOutbound = (name = {}, entrypoint = {}),\n    )),\n",
+        "    (name = {}, worker = (\n      compatibilityDate = {},\n      modules = [\n        (name = \"of-tail.mjs\", esModule = {}),\n      ],\n      bindings = [\n        (name = \"SINK\", service = {}),\n        (name = \"WORKER_ID\", text = {}),\n        (name = \"TOKEN\", text = {}),\n{}{}      ],\n      globalOutbound = (name = {}, entrypoint = {}),\n    )),\n",
         capnp_text(&crate::logs::tail_service_name(&worker.worker_id)),
         capnp_text(&input.params.system_compat_date),
         capnp_text(crate::logs::TAIL_WORKER_JS),
         capnp_text(crate::logs::LOGSINK_SERVICE),
         capnp_text(&worker.worker_id),
         capnp_text(&token),
+        cell_binding,
         obs_binding,
         capnp_text(&input.params.deny_outbound.service),
         capnp_text(&input.params.deny_outbound.entrypoint),

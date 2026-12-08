@@ -390,7 +390,7 @@ async fn run_async(
     if let Some(control) = &config.control_listen {
         assembler = assembler.with_wf_delete_addr(control.clone());
         if let Some(hub) = &log_hub {
-            assembler = assembler.with_log_hub(hub.clone());
+            assembler = assembler.with_log_hub(hub.clone(), config.effective_cell_id());
         }
     }
     // C1: `[cache]` — per-tenant Cache API unix sockets under
