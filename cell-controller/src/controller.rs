@@ -108,6 +108,18 @@ pub enum ReconcileOutcome {
         /// Whether the ACK was delivered.
         acked: bool,
     },
+    /// Every pod took the delivery but ≥1 has not loaded the revision
+    /// yet (still serving the previous generation, or its workers are
+    /// still starting) and the settle grace has not elapsed — NO ack was
+    /// sent; the next reconcile tick probes again. A pod that is merely
+    /// mid-switch is not a rollout failure, so it must not surface as a
+    /// `PARTIAL` verdict upstream.
+    Converging {
+        /// Attempted revision.
+        revision: u64,
+        /// Pods that have not proved the revision yet.
+        pending_pods: Vec<String>,
+    },
     /// ≥1 pod failed delivery — `PARTIAL` ACK attempted; succeeded pods
     /// converged, failed pods keep their previous state.
     Partial {
@@ -216,6 +228,40 @@ struct ControllerState {
     /// — a new desired revision resets it so an older generation's
     /// failures are never attributed to the new one (MIG-6 invariant).
     last_pod_failures_key: Option<(u64, String)>,
+    /// `(revision, payload_digest, first converge time)` — anchors the
+    /// settle grace for the revision being rolled out. Scoped by key so
+    /// a new revision gets a fresh window and a stuck one is bounded.
+    settle_started: Option<(u64, String, DateTime<Utc>)>,
+}
+
+/// Result of one convergence pass over the pod set.
+struct Convergence {
+    /// Every assigned pod proved the revision (and standalone delivery
+    /// succeeded).
+    all_ok: bool,
+    /// Pods that did not prove the revision.
+    failed_pods: Vec<String>,
+    /// Typed reason for the not-applied pods, if any.
+    reason: Option<String>,
+    /// MIG-1 tenant-level failures attributable to this revision.
+    tenant_failures: Vec<TenantFailure>,
+    /// Every not-applied pod answered its probe and is only behind —
+    /// still on an older generation (no failure reason) or reporting
+    /// `workers-not-ready` while its workers start. Any delivery
+    /// failure, probe error, typed failure reason, missing pod set or
+    /// standalone gap clears it: those are reported immediately.
+    settling: bool,
+}
+
+/// Pod probe reasons that mean "still switching", not "failed": the pod
+/// is reachable, took the delivery and is making progress. `None` is a
+/// pod still serving an older generation; `workers-not-ready` is the
+/// of-host pod-level pending state, bounded by its launch/ready timeouts
+/// (after which it turns into tenant failures or ready). Anything else
+/// — a typed failure, or `hibernated` (a parked pod will not load on
+/// its own) — is reported at once.
+fn is_settling_reason(reason: Option<&str>) -> bool {
+    matches!(reason, None | Some("workers-not-ready"))
 }
 
 /// The cell-side orchestrator.
@@ -232,6 +278,10 @@ pub struct CellController {
     /// the cell does not run standalone containers; a snapshot that still
     /// carries them ACKs `PARTIAL standalone-unsupported` (fail closed).
     standalone: Option<Arc<dyn crate::standalone::StandaloneSink>>,
+    /// How long a freshly delivered revision may stay "settling" (pods
+    /// reachable but not yet switched) before the cell reports `PARTIAL`.
+    /// Zero disables the grace: every unconverged pass is acked at once.
+    settle_grace: std::time::Duration,
 }
 
 impl CellController {
@@ -258,7 +308,19 @@ impl CellController {
             health,
             takeover: Arc::new(crate::pod_exclusion::TakeoverView::default()),
             standalone: None,
+            settle_grace: std::time::Duration::ZERO,
         }
+    }
+
+    /// Hold back the `PARTIAL` ack while pods are only mid-switch, for
+    /// at most `grace` after a revision's first convergence pass. Pods
+    /// load a delivered snapshot asynchronously, so the probe right after
+    /// delivery almost always sees the previous generation; acking that
+    /// as `PARTIAL pods-not-applied` told the control plane a healthy
+    /// rollout had failed. Real failures still report immediately.
+    pub fn with_settle_grace(mut self, grace: std::time::Duration) -> Self {
+        self.settle_grace = grace;
+        self
     }
 
     /// Attach the standalone-containers runner delivery sink.
@@ -531,15 +593,76 @@ impl CellController {
         }
 
         let outcome = self.converge(&verified, &raw, now).await;
-        self.apply_ack(&verified, outcome.0, outcome.1, outcome.2, outcome.3, now)
-            .await
+        if let Some(held) = self.hold_while_settling(&verified, &outcome, now) {
+            return held;
+        }
+        self.apply_ack(
+            &verified,
+            outcome.all_ok,
+            outcome.failed_pods,
+            outcome.reason,
+            outcome.tenant_failures,
+            now,
+        )
+        .await
+    }
+
+    /// Settle grace: while every unconverged pod is only behind (see
+    /// [`Convergence::settling`]) and the revision's first pass is
+    /// younger than `settle_grace`, send NO ack — the publication stays
+    /// PENDING upstream ("not applied yet", which is true) and the next
+    /// tick re-probes. `fully_applied` stays false, so that tick
+    /// re-enters convergence (per-pod delivery marks keep it free of
+    /// pod calls). Once the grace elapses the honest `PARTIAL` goes out
+    /// exactly as before, so a pod that never switches is still
+    /// surfaced — just not a few seconds into a healthy rollout.
+    fn hold_while_settling(
+        &self,
+        verified: &Verified<ComputeDesired>,
+        outcome: &Convergence,
+        now: DateTime<Utc>,
+    ) -> Option<ReconcileOutcome> {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let started = match &state.settle_started {
+            Some((revision, digest, at))
+                if *revision == verified.revision && *digest == verified.payload_digest =>
+            {
+                *at
+            }
+            _ => {
+                state.settle_started =
+                    Some((verified.revision, verified.payload_digest.clone(), now));
+                now
+            }
+        };
+        drop(state);
+        if outcome.all_ok
+            || !outcome.settling
+            || !outcome.tenant_failures.is_empty()
+            || self.settle_grace.is_zero()
+        {
+            return None;
+        }
+        let grace = chrono::Duration::from_std(self.settle_grace).ok()?;
+        if now.signed_duration_since(started) >= grace {
+            return None;
+        }
+        tracing::info!(
+            revision = verified.revision,
+            pending_pods = ?outcome.failed_pods,
+            "pods still switching to the new revision — ack held within settle grace"
+        );
+        Some(ReconcileOutcome::Converging {
+            revision: verified.revision,
+            pending_pods: outcome.failed_pods.clone(),
+        })
     }
 
     /// Deliver the verified snapshot's assignment to every pod, then
-    /// probe each pod for confirmation. Returns `(all_ok, failed_pods,
-    /// reason, tenant_failures)` — T14/B1: APPLIED requires every
-    /// assigned pod to report `ready && loaded_revision == target &&
-    /// loaded_digest == payloadDigest`; delivery alone never suffices.
+    /// probe each pod for confirmation. Returns a [`Convergence`] —
+    /// T14/B1: APPLIED requires every assigned pod to report
+    /// `ready && loaded_revision == target && loaded_digest ==
+    /// payloadDigest`; delivery alone never suffices.
     /// MIG-1: `tenant_failures` aggregates every probe's tenant-level
     /// diagnostics (bounded + sanitized at the channel) — a ready pod
     /// can carry them.
@@ -548,7 +671,7 @@ impl CellController {
         verified: &Verified<ComputeDesired>,
         envelope_raw: &[u8],
         _now: DateTime<Utc>,
-    ) -> (bool, Vec<String>, Option<String>, Vec<TenantFailure>) {
+    ) -> Convergence {
         let mut pods = self.deps.channel.pods();
         pods.sort();
         let has_workers = verified
@@ -609,15 +732,19 @@ impl CellController {
         if pods.is_empty() && has_workers {
             // Zero pods can never run the desired workers — report
             // PARTIAL honestly instead of a vacuous APPLIED.
-            return (
-                false,
-                vec!["<no-pods>".to_string()],
-                Some("pods-not-applied".to_string()),
-                Vec::new(),
-            );
+            return Convergence {
+                all_ok: false,
+                failed_pods: vec!["<no-pods>".to_string()],
+                reason: Some("pods-not-applied".to_string()),
+                tenant_failures: Vec::new(),
+                settling: false,
+            };
         }
 
         let mut failed = Vec::new();
+        // Cleared by anything that is a real failure rather than a pod
+        // that is still switching (see `Convergence::settling`).
+        let mut settling = true;
         for (pod_id, assignment) in &table {
             let fingerprint = pod_fingerprint(assignment);
             {
@@ -648,7 +775,10 @@ impl CellController {
                             },
                         );
                 }
-                Err(_) => failed.push(pod_id.clone()),
+                Err(_) => {
+                    failed.push(pod_id.clone());
+                    settling = false;
+                }
             }
         }
         // T14/B1: even a fully delivered cell is not APPLIED until
@@ -702,6 +832,9 @@ impl CellController {
                         );
                     }
                     failed.push(pod_id.clone());
+                    if !is_settling_reason(result.reason.as_deref()) {
+                        settling = false;
+                    }
                     // An informational reason (`hibernated`, ready=true)
                     // never masks the real failure: it collapses to
                     // `pods-not-applied`, and a later typed failure
@@ -713,6 +846,7 @@ impl CellController {
                 }
                 Err(_) => {
                     failed.push(pod_id.clone());
+                    settling = false;
                     reason.get_or_insert_with(|| "pods-not-applied".to_string());
                 }
             }
@@ -743,15 +877,22 @@ impl CellController {
         }
         if failed.is_empty() {
             if let Some(standalone_reason) = standalone_failure {
-                return (
-                    false,
-                    Vec::new(),
-                    Some(standalone_reason.to_string()),
+                return Convergence {
+                    all_ok: false,
+                    failed_pods: Vec::new(),
+                    reason: Some(standalone_reason.to_string()),
                     tenant_failures,
-                );
+                    settling: false,
+                };
             }
         }
-        (failed.is_empty(), failed, reason, tenant_failures)
+        Convergence {
+            all_ok: failed.is_empty(),
+            settling: settling && !failed.is_empty() && standalone_failure.is_none(),
+            failed_pods: failed,
+            reason,
+            tenant_failures,
+        }
     }
 
     async fn deliver(

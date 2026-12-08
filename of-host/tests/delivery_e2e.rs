@@ -222,6 +222,7 @@ async fn rig_with_opts(
         metrics_listen: None,
         meter_sources: vec![],
         poll_interval_secs: 10,
+        settle_grace_secs: 60,
         cron_holder: "test".into(),
         fence_file: None,
         allow_insecure_http: false,
@@ -342,8 +343,9 @@ async fn delivery_end_to_end_applied_switch_and_rollback() {
     );
 
     // Revision 2 → switch → APPLIED again. The first converge races
-    // the pod's load (PARTIAL); the same publication is re-offered
-    // until the pod reports rev-2 loaded and the APPLIED ack lands.
+    // the pod's load (held within the settle grace — no ack); the same
+    // publication is re-offered until the pod reports rev-2 loaded and
+    // the APPLIED ack lands.
     let snap2 = publish("cell-1", 2, &[worker("w1")]);
     let applied2 = drive_published(&mut rig, snap2.bytes.clone(), |r| {
         r.ack
@@ -497,6 +499,7 @@ async fn probe_failure_never_acks_applied() {
         metrics_listen: None,
         meter_sources: vec![],
         poll_interval_secs: 10,
+        settle_grace_secs: 60,
         cron_holder: "test".into(),
         fence_file: None,
         allow_insecure_http: false,
@@ -761,9 +764,10 @@ async fn bundle_pull_verify_and_fail_closed() {
     .await;
     assert!(degraded, "{:?}", readyz_view(&rig.status, &rig.registry));
     // The first converge raced the bundle fetch (pod still converging →
-    // PARTIAL). Once the tenant verdict lands, re-delivering the same
-    // publication reports the tenant failure — MIG-4: a non-empty
-    // tenant_failures set can NEVER ride an APPLIED verdict; the ack
+    // ack held within the settle grace). Once the tenant verdict lands,
+    // re-delivering the same publication reports the tenant failure —
+    // MIG-4: a non-empty tenant_failures set can NEVER ride an APPLIED
+    // verdict; the ack
     // stays PARTIAL until the tenant recovers (it never does here:
     // the digest keeps mismatching). `bundle-unavailable` is a
     // whole-tenant assemble failure — `workerIds` stays absent so the

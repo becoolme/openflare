@@ -5,6 +5,7 @@ control_plane_url = "https://cp.internal"
 token_file = "__OF_ROOT__/secrets/cell-token"       # 0600, scoped ingest token (of.cell-controller)
 health_listen = "0.0.0.0:9090"
 poll_interval_secs = 10
+settle_grace_secs = 60                                # hold PARTIAL while pods are still switching (0 = off)
 fence_file = "__OF_ROOT__/state/fence.json"          # persisted revision fence (required)
 # Per-worker quotas: the ACK capability bit. Enable ONLY after the control
 # plane's ACK schema knows `quotas` (the key is omitted from the wire while
