@@ -123,6 +123,58 @@ pub fn netpol_embedded_excepts() -> impl Iterator<Item = &'static str> {
         .filter(|p| !NETPOL_UNREPRESENTABLE_PREFIXES.contains(p))
 }
 
+/// Deny code for a resolved address, `None` when it is public.
+///
+/// Rust mirror of the worker's `ipv4DenyCode`/`ipv6DenyCode`
+/// (`facade/egress/ip.ts`), driven by the same tables
+/// ([`IPV4_DENY_RANGES`], [`IPV6_DENY_RANGES`],
+/// [`EMBEDDED_IPV4_PREFIXES`]): an embedded-IPv4 form is unwrapped and
+/// reported as `ip_embedded` when the inner address is denied. Used by
+/// native clients that dial tenant-supplied hosts and must apply the
+/// policy to the address actually connected to.
+pub fn ip_deny_code(ip: std::net::IpAddr) -> Option<&'static str> {
+    use crate::netpolicy::Cidr;
+    use std::net::IpAddr;
+    use std::sync::OnceLock;
+    type Table = Vec<(Cidr, &'static str)>;
+    static TABLES: OnceLock<(Table, Table, Vec<Cidr>)> = OnceLock::new();
+    let (v4, v6, embedded) = TABLES.get_or_init(|| {
+        let parse = |rows: &'static [(&'static str, &'static str)]| -> Table {
+            rows.iter()
+                .map(|(cidr, code)| (Cidr::parse(cidr).expect("builtin deny CIDR"), *code))
+                .collect()
+        };
+        (
+            parse(IPV4_DENY_RANGES),
+            parse(IPV6_DENY_RANGES),
+            EMBEDDED_IPV4_PREFIXES
+                .iter()
+                .map(|cidr| Cidr::parse(cidr).expect("builtin embedded CIDR"))
+                .collect(),
+        )
+    });
+    let lookup = |table: &Table, ip: &IpAddr| {
+        table
+            .iter()
+            .find(|(cidr, _)| cidr.contains(ip))
+            .map(|(_, code)| *code)
+    };
+    match ip {
+        IpAddr::V4(_) => lookup(v4, &ip),
+        IpAddr::V6(v6addr) => {
+            if let Some(code) = lookup(v6, &ip) {
+                return Some(code);
+            }
+            if embedded.iter().any(|cidr| cidr.contains(&ip)) {
+                let low = (u128::from(v6addr) & 0xffff_ffff) as u32;
+                let inner = IpAddr::V4(std::net::Ipv4Addr::from(low));
+                return lookup(v4, &inner).map(|_| "ip_embedded");
+            }
+            None
+        }
+    }
+}
+
 /// Whitelist `(host, port)` — the only path to internal endpoints.
 /// `host` may be a DNS name, an IPv4 literal, or a `[v6]` literal; the
 /// worker canonicalizes it through WHATWG URL parsing.
@@ -432,6 +484,46 @@ impl EgressPolicy {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ip_deny_code_mirrors_worker_tables() {
+        let code = |s: &str| ip_deny_code(s.parse().unwrap());
+        for (ip, want) in [
+            ("0.1.2.3", "ip_this_net"),
+            ("10.1.2.3", "ip_private"),
+            ("100.64.0.1", "ip_cgnat"),
+            ("127.0.0.1", "ip_loopback"),
+            ("169.254.169.254", "ip_link_local"),
+            ("172.16.0.1", "ip_private"),
+            ("172.31.255.255", "ip_private"),
+            ("192.168.1.1", "ip_private"),
+            ("198.18.0.1", "ip_reserved"),
+            ("224.0.0.1", "ip_multicast"),
+            ("255.255.255.255", "ip_reserved"),
+            ("::", "ip_unspecified"),
+            ("::1", "ip_loopback"),
+            ("fd00:ec2::254", "ip_ula"),
+            ("fe80::1", "ip_link_local"),
+            ("ff02::1", "ip_multicast"),
+            ("2002:7f00:1::", "ip_reserved"),
+            ("::ffff:127.0.0.1", "ip_embedded"),
+            ("::ffff:169.254.169.254", "ip_embedded"),
+            ("64:ff9b::10.0.0.1", "ip_embedded"),
+            ("::10.0.0.1", "ip_embedded"),
+        ] {
+            assert_eq!(code(ip), Some(want), "{ip}");
+        }
+        for ip in [
+            "1.1.1.1",
+            "8.8.8.8",
+            "172.32.0.1",
+            "2606:4700::1111",
+            "::ffff:8.8.8.8",
+            "64:ff9b::8.8.8.8",
+        ] {
+            assert_eq!(code(ip), None, "{ip}");
+        }
+    }
 
     #[test]
     fn default_policy_is_restrictive_and_valid() {

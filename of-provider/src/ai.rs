@@ -650,6 +650,7 @@ impl OpenAiCompatBackend {
         // send() await (headers) and per-read in the SSE pump.
         let client = reqwest::Client::builder()
             .connect_timeout(Duration::from_secs(15))
+            .redirect(reqwest::redirect::Policy::none())
             .build()
             .map_err(|e| AiError::unavailable(format!("ai upstream client: {e}")))?;
         Ok(Self {

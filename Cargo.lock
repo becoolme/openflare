@@ -3174,6 +3174,7 @@ dependencies = [
  "http-body-util",
  "libc",
  "md5",
+ "of-config",
  "of-metrics",
  "of-objstore",
  "of-securefs",
