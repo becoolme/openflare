@@ -77,8 +77,17 @@ The overlay also puts `of-host` on Docker host networking. This is not a
 cosmetic simplification: workerd discovers the sidecar's published ingress port
 but dials it as `127.0.0.1:<port>`, so workerd must share the Docker host
 network namespace for `getTcpPort()` to be truthful. Compose port publishing is
-disabled in the overlay and the ingress binds directly on `OF_PORT` (default
-8080; the e2e uses 18089 to avoid collisions). Production already runs of-host
+disabled in the overlay and the ingress binds directly on
+`${OF_BIND:-127.0.0.1}:${OF_PORT}` (default 8080; the e2e uses 18089 to avoid
+collisions). Host networking makes every listen address a real host interface,
+so the ingress and the three unauthenticated metrics listeners (`9494`, `9493`
+and `9492`) default to loopback instead of the base file's bridge-internal
+`0.0.0.0` binds. Set `OF_BIND=0.0.0.0` to expose the ingress, or
+`OF_METRICS_BIND=0.0.0.0` to expose the metrics ports, only when that is
+deliberate. The optional `monitoring` profile runs on the compose bridge
+network, so it cannot scrape loopback-bound listeners from this overlay: using
+it needs that metrics opt-in plus scrape targets that point at the host rather
+than the usual `of-host:9494` service name. Production already runs of-host
 on the host network; do not treat the bridge-network base compose topology as a
 valid containers topology.
 
@@ -139,6 +148,23 @@ production must use runsc or fail closed. On Linux set
 Orbstack/Desktop root-group default. The interceptor image must be pinned by
 digest; the supervisor derives the bare policy digest from the same full
 reference at process start so the two authorities cannot diverge.
+
+## Third-party image pins
+
+The optional TLS and monitoring profiles pin third-party images as
+`tag@sha256:<digest>`. The digest is the registry manifest-list/index digest,
+not a local image ID. Resolve it without pulling the image:
+
+```sh
+docker buildx imagetools inspect traefik:v3.3 --format '{{.Manifest.Digest}}'
+```
+
+When refreshing one of these dependencies, update the compose reference and
+`scripts/test/image-pinning.test.mjs` in the same commit, then run
+`npm run test:pin`. Operator-supplied `TRAEFIK_IMAGE`, `VM_IMAGE`,
+`ALERTMANAGER_IMAGE`, or `VMALERT_IMAGE` overrides must be digest-pinned to
+preserve the same supply-chain property; the regression test covers the
+shipped defaults.
 
 ## Monitoring and alerting (`--profile monitoring`)
 
