@@ -116,23 +116,20 @@ fn worker_dir(base: &Path, tag: &str, name: &str, code: &str, vars: &[(&str, &st
 // management listener (real HTTP, real bearer auth)
 // ---------------------------------------------------------------------
 
-/// Bind the TCP management router exactly like `of serve
-/// --mgmt-tcp-listen` does (separate token, per-IP rate limit) and
-/// return the address, token, and serve task.
+/// Serve the management router over loopback TCP and return the
+/// address, token, and serve task. This is the unix-socket route table
+/// (the only one that exposes server-local-path `/v1/deploy`) behind
+/// its real bearer auth; the TCP listener's route subset and rate
+/// limit are covered by `of-local/tests/remote_deploy.rs`.
 async fn spawn_mgmt(root: &Path) -> (SocketAddr, String, tokio::task::JoinHandle<()>) {
     let token = String::from_utf8(std::fs::read(root.join("mgmt/token")).unwrap()).unwrap();
-    let (_unix_router, api) = of_local::mgmt::router(root.to_path_buf()).unwrap();
-    let tcp = of_local::mgmt::tcp_router(
-        api,
-        token.clone().into_bytes(),
-        of_local::mgmt::RateLimit::new(),
-    );
+    let (router, _api) = of_local::mgmt::router(root.to_path_buf()).unwrap();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let task = tokio::spawn(async move {
         let _ = axum::serve(
             listener,
-            tcp.into_make_service_with_connect_info::<SocketAddr>(),
+            router.into_make_service_with_connect_info::<SocketAddr>(),
         )
         .await;
     });

@@ -1876,6 +1876,16 @@ fn emit_binding(
                 capnp_text(value),
             ));
         }
+        BindingDesired::Json(json) => {
+            // Typed wrangler var: the signed value is JSON text already
+            // validated and bounded by compute.desired; workerd parses it
+            // once and exposes the real JS value on `env`.
+            out.push_str(&format!(
+                "        (name = {}, json = {}),\n",
+                capnp_text(&json.name),
+                capnp_text(&json.value),
+            ));
+        }
         BindingDesired::Secret(secret) => {
             // T13/M6: resolve ONLY inside this tenant's namespace —
             // another tenant's ref never resolves (fail closed).

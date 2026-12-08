@@ -16,6 +16,7 @@
     "email": true,
     "flagship": true,
     "images": true,
+    "jsonBindings": true,
     "k2": true,
     "observability": true,
     "queue": true,
