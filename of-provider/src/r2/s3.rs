@@ -44,6 +44,8 @@ use super::wire::{
     R2SsecKey, R2UploadedPart,
 };
 use super::{R2GetResult, R2Provider};
+use crate::egress_guard::{check_endpoint_host, is_egress_denied, PublicOnlyResolver};
+use crate::upstream_body::read_body_capped;
 use of_objstore::sigv4::{self, SignedRequest, Signer};
 
 /// T36: SecretString/SignedRequest/SigV4 are shared from of-objstore (extracted,
@@ -53,6 +55,14 @@ pub use of_objstore::sigv4::SecretString;
 const META_PREFIX: &str = "x-amz-meta-of-";
 const LIST_FETCH_BOUND: usize = 4;
 const LIST_KEY_BOUND: usize = 4000;
+
+/// Cap on a buffered S3 control-plane XML response (list pages,
+/// multipart and delete results). A 1000-entry page with maximal keys
+/// stays well below this; anything larger is refused rather than
+/// buffered.
+const S3_MAX_XML_BODY_BYTES: usize = 16 * 1024 * 1024;
+/// Cap on a buffered S3 error body; larger bodies classify by status.
+const S3_MAX_ERROR_BODY_BYTES: usize = 64 * 1024;
 
 /// Tail of the request budget reserved for the post-Complete
 /// confirmation HEAD (see `complete_multipart`).
@@ -150,35 +160,72 @@ fn now_ms() -> i64 {
 impl S3R2Provider {
     /// Build a provider from a prepared reqwest client + config.
     pub fn new(config: S3Config) -> Result<Self, ProviderError> {
-        let client = Client::builder()
-            .timeout(config.timeout)
+        let client = Self::client_builder(config.timeout)
             .build()
             .map_err(|_| ProviderError::Internal)?;
+        Ok(Self::with_client(config, client))
+    }
+
+    /// Redirects are never followed: a signed request (and its body)
+    /// must only ever reach the configured endpoint.
+    fn client_builder(timeout: Duration) -> reqwest::ClientBuilder {
+        Client::builder()
+            .timeout(timeout)
+            .redirect(reqwest::redirect::Policy::none())
+    }
+
+    fn with_client(config: S3Config, client: Client) -> Self {
         let signer = Signer {
             endpoint: config.endpoint.trim_end_matches('/').to_string(),
             region: config.region.clone(),
             access_key: config.access_key.clone(),
             secret_key: config.secret_key.clone(),
         };
-        Ok(Self {
+        Self {
             mount_prefix: None,
             scan_uploads_locally: false,
             client,
             config,
             signer,
             multipart_ssec: Arc::default(),
-        })
+        }
     }
 
-    pub(crate) fn mounted(
+    /// Provider for an externally mounted bucket. With `guard` set the
+    /// endpoint is tenant-supplied: IP-literal / `localhost` hosts are
+    /// refused here, and every connection resolves through the
+    /// public-only resolver, so a name that later resolves to a
+    /// non-public address is refused at connect time. `None` is only
+    /// for an operator-configured endpoint (`OF_R2_MOUNT_S3_ENDPOINT`).
+    pub fn mounted(
         config: S3Config,
         prefix: String,
         scan_uploads_locally: bool,
+        guard: Option<Arc<PublicOnlyResolver>>,
     ) -> Result<Self, ProviderError> {
-        let mut provider = Self::new(config)?;
+        let client = match guard {
+            Some(resolver) => {
+                check_endpoint_host(&config.endpoint)
+                    .map_err(|_| Self::transport_error("egress_denied"))?;
+                Self::client_builder(config.timeout)
+                    .no_proxy()
+                    .dns_resolver(resolver)
+                    .build()
+                    .map_err(|_| ProviderError::Internal)?
+            }
+            None => Self::client_builder(config.timeout)
+                .build()
+                .map_err(|_| ProviderError::Internal)?,
+        };
+        let mut provider = Self::with_client(config, client);
         provider.mount_prefix = Some(prefix);
         provider.scan_uploads_locally = scan_uploads_locally;
         Ok(provider)
+    }
+
+    /// Single-part object byte cap this provider enforces.
+    pub fn max_object_bytes(&self) -> u64 {
+        self.config.max_object_bytes
     }
 
     pub(crate) fn retain_uploads_from(&mut self, previous: &Self) {
@@ -260,7 +307,9 @@ impl S3R2Provider {
             .await
             .map_err(|_| Self::transport_error("timeout"))?
             .map_err(|e| {
-                Self::transport_error(if e.is_timeout() {
+                Self::transport_error(if is_egress_denied(&e) {
+                    "egress_denied"
+                } else if e.is_timeout() {
                     "timeout"
                 } else if e.is_connect() {
                     "connect"
@@ -544,10 +593,11 @@ impl S3R2Provider {
             if !response.status().is_success() {
                 return Err(self.s3_error(response, deadline).await);
             }
-            let bytes = tokio::time::timeout(deadline, response.bytes())
-                .await
-                .map_err(|_| ProviderError::R2ProviderUnavailable(None))?
-                .map_err(|_| ProviderError::R2ProviderUnavailable(None))?;
+            let bytes =
+                tokio::time::timeout(deadline, read_body_capped(response, S3_MAX_XML_BODY_BYTES))
+                    .await
+                    .map_err(|_| ProviderError::R2ProviderUnavailable(None))?
+                    .map_err(|_| ProviderError::R2ProviderUnavailable(None))?;
             let page: ListPartsResult = xml_from_str(
                 std::str::from_utf8(&bytes)
                     .map_err(|_| ProviderError::R2ProviderUnavailable(None))?,
@@ -655,7 +705,12 @@ impl S3R2Provider {
     /// unreadable body still classifies by status.
     async fn s3_error(&self, response: reqwest::Response, deadline: Duration) -> ProviderError {
         let status = response.status().as_u16();
-        let bytes = match tokio::time::timeout(deadline, response.bytes()).await {
+        let bytes = match tokio::time::timeout(
+            deadline,
+            read_body_capped(response, S3_MAX_ERROR_BODY_BYTES),
+        )
+        .await
+        {
             Ok(Ok(b)) => b,
             _ => {
                 return Self::classify_upstream_error(
@@ -737,10 +792,13 @@ impl R2Provider for S3R2Provider {
             if !response.status().is_success() {
                 return Err(self.s3_error(response, ctx.remaining()).await);
             }
-            let body = tokio::time::timeout(ctx.remaining(), response.bytes())
-                .await
-                .map_err(|_| ProviderError::R2ProviderUnavailable(None))?
-                .map_err(|_| ProviderError::R2ProviderUnavailable(None))?;
+            let body = tokio::time::timeout(
+                ctx.remaining(),
+                read_body_capped(response, S3_MAX_XML_BODY_BYTES),
+            )
+            .await
+            .map_err(|_| ProviderError::R2ProviderUnavailable(None))?
+            .map_err(|_| ProviderError::R2ProviderUnavailable(None))?;
             let page: UploadPage = xml_from_str(
                 std::str::from_utf8(&body)
                     .map_err(|_| ProviderError::R2ProviderUnavailable(None))?,
@@ -1077,10 +1135,13 @@ impl R2Provider for S3R2Provider {
             // the object was not deleted.
             return Err(self.s3_error(response, ctx.remaining()).await);
         }
-        let bytes = tokio::time::timeout(ctx.remaining(), response.bytes())
-            .await
-            .map_err(|_| ProviderError::R2ResultUnknown(None))?
-            .map_err(|_| ProviderError::R2ResultUnknown(None))?;
+        let bytes = tokio::time::timeout(
+            ctx.remaining(),
+            read_body_capped(response, S3_MAX_XML_BODY_BYTES),
+        )
+        .await
+        .map_err(|_| ProviderError::R2ResultUnknown(None))?
+        .map_err(|_| ProviderError::R2ResultUnknown(None))?;
         let parsed: DeleteResult = xml_from_str(
             std::str::from_utf8(&bytes).map_err(|_| ProviderError::R2ProviderUnavailable(None))?,
         )
@@ -1157,10 +1218,13 @@ impl R2Provider for S3R2Provider {
             if !response.status().is_success() {
                 return Err(self.s3_error(response, ctx.remaining()).await);
             }
-            let bytes = tokio::time::timeout(ctx.remaining(), response.bytes())
-                .await
-                .map_err(|_| ProviderError::R2ProviderUnavailable(None))?
-                .map_err(|_| ProviderError::R2ProviderUnavailable(None))?;
+            let bytes = tokio::time::timeout(
+                ctx.remaining(),
+                read_body_capped(response, S3_MAX_XML_BODY_BYTES),
+            )
+            .await
+            .map_err(|_| ProviderError::R2ProviderUnavailable(None))?
+            .map_err(|_| ProviderError::R2ProviderUnavailable(None))?;
             let page: ListBucketResult = xml_from_str(
                 std::str::from_utf8(&bytes)
                     .map_err(|_| ProviderError::R2ProviderUnavailable(None))?,
@@ -1323,10 +1387,13 @@ impl R2Provider for S3R2Provider {
             }
             return Err(self.s3_error(response, ctx.remaining()).await);
         }
-        let bytes = tokio::time::timeout(ctx.remaining(), response.bytes())
-            .await
-            .map_err(|_| ProviderError::R2ProviderUnavailable(None))?
-            .map_err(|_| ProviderError::R2ProviderUnavailable(None))?;
+        let bytes = tokio::time::timeout(
+            ctx.remaining(),
+            read_body_capped(response, S3_MAX_XML_BODY_BYTES),
+        )
+        .await
+        .map_err(|_| ProviderError::R2ProviderUnavailable(None))?
+        .map_err(|_| ProviderError::R2ProviderUnavailable(None))?;
         let parsed: InitiateResult = xml_from_str(
             std::str::from_utf8(&bytes).map_err(|_| ProviderError::R2ProviderUnavailable(None))?,
         )
@@ -1534,10 +1601,13 @@ impl R2Provider for S3R2Provider {
             }
         };
         let status = response.status().as_u16();
-        let bytes = tokio::time::timeout(ctx.remaining(), response.bytes())
-            .await
-            .map_err(|_| ProviderError::R2ResultUnknown(None))?
-            .map_err(|_| ProviderError::R2ResultUnknown(None))?;
+        let bytes = tokio::time::timeout(
+            ctx.remaining(),
+            read_body_capped(response, S3_MAX_XML_BODY_BYTES),
+        )
+        .await
+        .map_err(|_| ProviderError::R2ResultUnknown(None))?
+        .map_err(|_| ProviderError::R2ResultUnknown(None))?;
         let text = std::str::from_utf8(&bytes).unwrap_or("");
         // Commit semantics on Complete (W5-r3/P0-1): AWS documents that
         // InternalError — AND its 200-embedded variant — may still have
@@ -1731,10 +1801,11 @@ impl S3R2Provider {
             if !response.status().is_success() {
                 return Err(self.s3_error(response, deadline).await);
             }
-            let bytes = tokio::time::timeout(deadline, response.bytes())
-                .await
-                .map_err(|_| ProviderError::R2ProviderUnavailable(None))?
-                .map_err(|_| ProviderError::R2ProviderUnavailable(None))?;
+            let bytes =
+                tokio::time::timeout(deadline, read_body_capped(response, S3_MAX_XML_BODY_BYTES))
+                    .await
+                    .map_err(|_| ProviderError::R2ProviderUnavailable(None))?
+                    .map_err(|_| ProviderError::R2ProviderUnavailable(None))?;
             let page: ListBucketResult = xml_from_str(
                 std::str::from_utf8(&bytes)
                     .map_err(|_| ProviderError::R2ProviderUnavailable(None))?,
@@ -1829,10 +1900,11 @@ impl S3R2Provider {
         if !response.status().is_success() {
             return Err(self.s3_error(response, deadline).await);
         }
-        let bytes = tokio::time::timeout(deadline, response.bytes())
-            .await
-            .map_err(|_| ProviderError::R2ResultUnknown(None))?
-            .map_err(|_| ProviderError::R2ResultUnknown(None))?;
+        let bytes =
+            tokio::time::timeout(deadline, read_body_capped(response, S3_MAX_XML_BODY_BYTES))
+                .await
+                .map_err(|_| ProviderError::R2ResultUnknown(None))?
+                .map_err(|_| ProviderError::R2ResultUnknown(None))?;
         let parsed: DeleteResult = xml_from_str(
             std::str::from_utf8(&bytes).map_err(|_| ProviderError::R2ProviderUnavailable(None))?,
         )
@@ -1899,10 +1971,11 @@ impl S3R2Provider {
             if !response.status().is_success() {
                 return Err(self.s3_error(response, deadline).await);
             }
-            let bytes = tokio::time::timeout(deadline, response.bytes())
-                .await
-                .map_err(|_| ProviderError::R2ProviderUnavailable(None))?
-                .map_err(|_| ProviderError::R2ProviderUnavailable(None))?;
+            let bytes =
+                tokio::time::timeout(deadline, read_body_capped(response, S3_MAX_XML_BODY_BYTES))
+                    .await
+                    .map_err(|_| ProviderError::R2ProviderUnavailable(None))?
+                    .map_err(|_| ProviderError::R2ProviderUnavailable(None))?;
             let page: ListUploadsResult = xml_from_str(
                 std::str::from_utf8(&bytes)
                     .map_err(|_| ProviderError::R2ProviderUnavailable(None))?,

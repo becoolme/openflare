@@ -171,9 +171,17 @@ async fn run() -> ExitCode {
         Ok(backend) => backend,
         Err(code) => return code,
     };
+    let mount_max_object_bytes = config
+        .s3
+        .as_ref()
+        .map(|s| s.max_object_bytes)
+        .or_else(|| config.r2.as_ref().map(|f| f.max_object_bytes))
+        .unwrap_or(of_provider::r2::mounted::DEFAULT_MOUNT_MAX_OBJECT_BYTES);
     let r2_backend = r2_backend.map(|backend| {
-        Arc::new(of_provider::r2::mounted::MountedR2::new(backend))
-            as Arc<dyn of_provider::r2::R2Provider>
+        Arc::new(
+            of_provider::r2::mounted::MountedR2::new(backend)
+                .with_max_object_bytes(mount_max_object_bytes),
+        ) as Arc<dyn of_provider::r2::R2Provider>
     });
     let d1_client = match &config.of_sql {
         Some(sql) => {

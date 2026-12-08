@@ -1,9 +1,17 @@
 name: CI
 
-# Markdown-only changes (README and other prose) skip CI. Markdown under
-# docs/, conformance/, deploy/ and examples/ still runs it: check-docs.mjs,
-# the log-code tests, the conformance manifest and the standalone deploy
-# tests read those files.
+# Markdown-only changes (README and other prose) skip the heavy jobs. Markdown
+# under docs/, conformance/, deploy/ and examples/ still runs them:
+# check-docs.mjs, the log-code tests, the conformance manifest and the
+# standalone deploy tests read those files.
+#
+# main is protected and requires every job below as a status check. A
+# workflow skipped by a `paths` filter never reports, which would leave a
+# docs-only PR waiting forever, so pull requests always start this workflow and
+# the `changes` job decides instead. Jobs skipped by its `if:` report as
+# skipped, which satisfies a required check. `changes` is itself required, so
+# a failure there blocks the merge instead of silently skipping everything.
+# Pushes to main keep the paths filter: nothing waits on them.
 on:
   push:
     branches: [main]
@@ -15,13 +23,6 @@ on:
       - "deploy/**"
       - "examples/**"
   pull_request:
-    paths:
-      - "**"
-      - "!**/*.md"
-      - "docs/**"
-      - "conformance/**"
-      - "deploy/**"
-      - "examples/**"
   workflow_dispatch:
 
 permissions:
@@ -32,6 +33,46 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  changes:
+    name: Detect code changes
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      code: ${{ steps.filter.outputs.code }}
+    steps:
+      - id: filter
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT: ${{ github.event_name }}
+          REPO: ${{ github.repository }}
+          PR: ${{ github.event.pull_request.number }}
+        run: |
+          set -euo pipefail
+          if [ "$EVENT" != "pull_request" ]; then
+            echo "code=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          # Both sides of a rename count, so renaming code to .md still runs CI.
+          files=$(gh api --paginate "repos/$REPO/pulls/$PR/files" \
+            --jq '.[] | .filename, (.previous_filename // empty)')
+          if [ -z "$files" ]; then
+            echo "no changed files reported for PR $PR" >&2
+            exit 1
+          fi
+          code=false
+          while IFS= read -r f; do
+            case "$f" in
+              docs/* | conformance/* | deploy/* | examples/*) code=true ;;
+              *.md) ;;
+              *) code=true ;;
+            esac
+          done <<< "$files"
+          echo "code=$code" >> "$GITHUB_OUTPUT"
+          echo "code changes: $code"
+
   no-cjk:
     name: No CJK in tracked files
     runs-on: ubuntu-24.04
@@ -42,6 +83,8 @@ jobs:
         run: python3 scripts/check-no-cjk.py
 
   rust:
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
     name: Rust tests
     runs-on: ubuntu-24.04
     timeout-minutes: 60
@@ -98,6 +141,8 @@ jobs:
 
 
   contract-matrix:
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
     name: Contract matrix and binding inventory
     runs-on: ubuntu-24.04
     timeout-minutes: 45
@@ -122,6 +167,8 @@ jobs:
         run: npm run test:contract-matrix
 
   clippy:
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
     name: Unsafe blocks are documented
     runs-on: ubuntu-24.04
     timeout-minutes: 30
@@ -152,6 +199,8 @@ jobs:
   # scripts/ci-real-workerd.sh. Any digest mismatch fails the job —
   # the lock is the pin of record, never worked around.
   real-workerd:
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
     name: Real-workerd tests
     runs-on: ubuntu-24.04
     timeout-minutes: 90
@@ -303,6 +352,8 @@ jobs:
           retention-days: 14
 
   runtime-alerts:
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v5
@@ -310,6 +361,8 @@ jobs:
         run: deploy/standalone/alerts-e2e.sh
 
   persistence-fuzz:
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
     name: Persistence fuzz (repeated kill -9)
     runs-on: ubuntu-24.04
     timeout-minutes: 30
@@ -334,6 +387,8 @@ jobs:
             -- --ignored --nocapture
 
   node:
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
     name: Facade and contract checks
     runs-on: ubuntu-24.04
     timeout-minutes: 15
