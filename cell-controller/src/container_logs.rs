@@ -252,7 +252,7 @@ mod tests {
 
     #[async_trait]
     impl LogSink for Sink {
-        async fn push(&self, batch: &PushBatch<'_>) -> Result<(), String> {
+        async fn push(&self, batch: &PushBatch<'_>) -> Result<crate::logs::PushAck, String> {
             if *self.fail.lock().unwrap() {
                 return Err("down".into());
             }
@@ -261,7 +261,7 @@ mod tests {
                 batch.boot_id.to_string(),
                 batch.records.iter().map(|record| record.seq).collect(),
             ));
-            Ok(())
+            Ok(crate::logs::PushAck::default())
         }
     }
 

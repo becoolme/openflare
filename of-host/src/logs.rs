@@ -192,6 +192,15 @@ pub struct LogRecord {
     /// log | exception | outcome | cron | platform
     pub kind: String,
     pub message: String,
+    /// Per-invocation correlation id minted by the platform tail worker.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub invocation_id: Option<String>,
+    /// Structured invocation metadata (outcome/cron records only).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub meta: Option<serde_json::Value>,
+    /// Structured fields extracted from one plain-object console.log.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fields: Option<serde_json::Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub outcome: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -204,7 +213,17 @@ pub struct LogRecord {
 
 impl LogRecord {
     fn cost(&self) -> usize {
-        self.message.len() + RECORD_OVERHEAD
+        let attachment_len = |v: &Option<serde_json::Value>| {
+            v.as_ref()
+                .and_then(|v| serde_json::to_string(v).ok())
+                .map(|s| s.len())
+                .unwrap_or(0)
+        };
+        self.message.len()
+            + self.invocation_id.as_deref().map(str::len).unwrap_or(0)
+            + attachment_len(&self.meta)
+            + attachment_len(&self.fields)
+            + RECORD_OVERHEAD
     }
 }
 
@@ -354,6 +373,56 @@ pub fn redact(text: &str, secrets: &[String]) -> String {
     out
 }
 
+/// Recursively redact and bound every string VALUE in a structured log
+/// attachment. Object keys are field names, not log payloads; values are
+/// untrusted tenant text and get the same redaction-before-truncation rule
+/// as `message`.
+fn sanitize_json_attachment(
+    value: &serde_json::Value,
+    secrets: &[String],
+    string_bytes: usize,
+) -> (serde_json::Value, bool) {
+    use serde_json::Value;
+    match value {
+        Value::String(s) => {
+            let mut s = redact(&strip_control_nul(s), secrets);
+            let truncated = truncate_utf8(&mut s, string_bytes);
+            (Value::String(s), truncated)
+        }
+        Value::Array(items) => {
+            let mut truncated = false;
+            let items = items
+                .iter()
+                .take(256)
+                .map(|v| {
+                    let (v, t) = sanitize_json_attachment(v, secrets, string_bytes);
+                    truncated |= t;
+                    v
+                })
+                .collect();
+            (
+                Value::Array(items),
+                truncated || value.as_array().map(|a| a.len() > 256).unwrap_or(false),
+            )
+        }
+        Value::Object(map) => {
+            let mut truncated = false;
+            let mut out = serde_json::Map::new();
+            for (k, v) in map.iter().take(256) {
+                let (v, t) = sanitize_json_attachment(v, secrets, string_bytes);
+                truncated |= t;
+                out.insert(k.clone(), v);
+            }
+            (Value::Object(out), truncated || map.len() > 256)
+        }
+        _ => (value.clone(), false),
+    }
+}
+
+fn object_attachment(value: Option<serde_json::Value>) -> Option<serde_json::Value> {
+    value.filter(|v| v.is_object())
+}
+
 fn norm_level(level: &str) -> &'static str {
     match level {
         "debug" => "debug",
@@ -384,11 +453,15 @@ struct IngestBody {
 }
 
 #[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct InRecord {
     kind: Option<String>,
     level: Option<String>,
     ts: Option<f64>,
     message: Option<String>,
+    invocation_id: Option<String>,
+    meta: Option<serde_json::Value>,
+    fields: Option<serde_json::Value>,
     outcome: Option<String>,
     status: Option<f64>,
 }
@@ -550,6 +623,9 @@ impl LogHub {
         level: &str,
         kind: &str,
         message: &str,
+        invocation_id: Option<String>,
+        meta: Option<serde_json::Value>,
+        fields: Option<serde_json::Value>,
         outcome: Option<String>,
         status: Option<u16>,
         code: Option<String>,
@@ -562,7 +638,17 @@ impl LogHub {
         // Redact BEFORE truncation so a secret straddling the cut
         // cannot leak as a prefix.
         let mut msg = redact(&strip_control_nul(message), &secrets);
-        let truncated = truncate_utf8(&mut msg, self.limits.message_bytes);
+        let mut truncated = truncate_utf8(&mut msg, self.limits.message_bytes);
+        let meta = meta.map(|v| {
+            let (v, t) = sanitize_json_attachment(&v, &secrets, 2048);
+            truncated |= t;
+            v
+        });
+        let fields = fields.map(|v| {
+            let (v, t) = sanitize_json_attachment(&v, &secrets, 256);
+            truncated |= t;
+            v
+        });
         if truncated {
             g.drops.truncated += 1;
             counter("of_host_logs_truncated_total", &[], 1.0);
@@ -575,6 +661,13 @@ impl LogHub {
             level: level.to_string(),
             kind: kind.to_string(),
             message: msg,
+            invocation_id: invocation_id.map(|id| {
+                let mut id = redact(&strip_control_nul(&id), &secrets);
+                truncate_utf8(&mut id, 128);
+                id
+            }),
+            meta,
+            fields,
             outcome: outcome.map(|o| {
                 let mut o = strip_control_nul(&o);
                 truncate_utf8(&mut o, 64);
@@ -664,6 +757,9 @@ impl LogHub {
                         "log rate limit exceeded: records are being dropped",
                         None,
                         None,
+                        None,
+                        None,
+                        None,
                         Some(PlatformCode::LogsRateLimited.as_str().into()),
                     );
                 }
@@ -691,6 +787,9 @@ impl LogHub {
                 norm_level(rec.level.as_deref().unwrap_or("log")),
                 norm_kind(rec.kind.as_deref().unwrap_or("log")),
                 rec.message.as_deref().unwrap_or(""),
+                rec.invocation_id,
+                object_attachment(rec.meta),
+                object_attachment(rec.fields),
                 rec.outcome,
                 status,
                 None,
@@ -769,6 +868,9 @@ impl LogHub {
             "platform",
             "platform",
             &msg,
+            None,
+            None,
+            None,
             None,
             status,
             Some(code_str.to_string()),
@@ -1274,6 +1376,62 @@ mod tests {
         assert_eq!(d.records[1].code.as_deref(), Some("upstream_timeout"));
         assert_eq!(d.records[1].status, Some(504));
         assert_eq!(d.records[0].status, Some(503));
+    }
+
+    #[test]
+    fn enriched_fields_roundtrip_and_are_redacted_before_truncation() {
+        let h = LogHub::with_pepper(small(), "pep");
+        h.register_tenant(&["w1".into()], &["s3cr3t-value".into()]);
+        let long = "x".repeat(2100);
+        let b = serde_json::to_vec(&serde_json::json!({"records":[{
+            "kind":"outcome",
+            "level":"info",
+            "message":"GET /",
+            "invocationId":"inv-1",
+            "outcome":"ok",
+            "status":200,
+            "meta":{
+                "trigger":"fetch",
+                "url":"https://e/?token=[REDACTED]",
+                "nested":{"secret":"s3cr3t-value"},
+                "long": long,
+            },
+            "fields":{"password":"s3cr3t-value","nested":{"secret":"s3cr3t-value"}}
+        }]}))
+        .unwrap();
+        h.ingest("w1", &tok("w1"), &b).unwrap();
+        let r = h.drain(None, 0, 10).records.remove(0);
+        assert_eq!(r.invocation_id.as_deref(), Some("inv-1"));
+        let meta = r.meta.as_ref().unwrap();
+        assert_eq!(meta["nested"]["secret"], REDACTED);
+        assert_eq!(meta["long"].as_str().unwrap().len(), 2048);
+        let fields = r.fields.as_ref().unwrap();
+        assert_eq!(fields["password"], REDACTED);
+        assert_eq!(fields["nested"]["secret"], REDACTED);
+        assert!(
+            r.truncated,
+            "long field string must mark the record truncated"
+        );
+        let encoded = serde_json::to_string(&r).unwrap();
+        assert!(encoded.contains("\"invocationId\":\"inv-1\""), "{encoded}");
+        assert!(encoded.contains("\"meta\""), "{encoded}");
+        assert!(encoded.contains("\"fields\""), "{encoded}");
+        let attachment_len = serde_json::to_string(meta).unwrap().len()
+            + serde_json::to_string(fields).unwrap().len();
+        assert!(r.cost() >= r.message.len() + attachment_len + RECORD_OVERHEAD);
+    }
+
+    #[test]
+    fn non_object_meta_and_fields_are_dropped_fail_closed() {
+        let h = hub(small());
+        let b = serde_json::to_vec(&serde_json::json!({"records":[{
+            "kind":"log","message":"m","meta":["not","object"],"fields":"bad"
+        }]}))
+        .unwrap();
+        h.ingest("w1", &tok("w1"), &b).unwrap();
+        let r = &h.drain(None, 0, 10).records[0];
+        assert!(r.meta.is_none());
+        assert!(r.fields.is_none());
     }
 
     #[test]
