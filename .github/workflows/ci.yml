@@ -310,6 +310,27 @@ jobs:
           scripts/ci-real-workerd.sh \
             "$GITHUB_WORKSPACE/.ci/workerd/workerd" \
             "$GITHUB_WORKSPACE/.ci/workerd/workerd.capnp"
+      # Published workerd/V8/Brotli vulnerability reproductions. Each case is
+      # its own workerd process under the tenant sandbox policy (egress deny
+      # private/local, quota limits) with CPU-time/wall-clock/fd bounds; a
+      # crash, hang or unexpected outcome fails this required check, so a
+      # pin-bump PR cannot merge with a runtime regression.
+      - name: Runtime CVE regression suite
+        timeout-minutes: 10
+        run: |
+          node conformance/security/run.mjs \
+            --workerd "$GITHUB_WORKSPACE/.ci/workerd/workerd" \
+            --fail-on-skip
+      - name: Upload runtime CVE report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: security-regression-report
+          path: |
+            conformance/results/security.json
+            conformance/results/security.md
+          if-no-files-found: ignore
+          retention-days: 14
       # The config sandbox is Node + workerd + the of-bundler helper. It
       # runs the two production helpers (Node baseline and the workerd
       # dynamic-worker path) against parity and hostile-config cases.
