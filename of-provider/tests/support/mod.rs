@@ -329,6 +329,45 @@ pub async fn http_request(
     (status, headers, body)
 }
 
+/// Spawn a loopback HTTP upstream that answers every connection with
+/// `response_head` and then keeps the socket open without sending the
+/// body those headers promise. Used by the AI buffered-body deadline
+/// tests; the task ends with the test runtime.
+pub async fn spawn_stalling_upstream(response_head: &str) -> String {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind upstream");
+    let addr = listener.local_addr().expect("upstream addr");
+    let head = response_head.to_string();
+    tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            let head = head.clone();
+            tokio::spawn(async move {
+                // Consume the request head before answering so the
+                // client is never racing an early response.
+                let mut buf = Vec::new();
+                let mut chunk = [0u8; 1024];
+                while !buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                    match stream.read(&mut chunk).await {
+                        Ok(0) | Err(_) => return,
+                        Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                    }
+                    if buf.len() > 64 * 1024 {
+                        return;
+                    }
+                }
+                if stream.write_all(head.as_bytes()).await.is_err() {
+                    return;
+                }
+                let _ = stream.flush().await;
+                // Hold the connection open: the body never arrives.
+                tokio::time::sleep(std::time::Duration::from_secs(120)).await;
+            });
+        }
+    });
+    format!("http://{addr}")
+}
+
 pub fn standard_headers(
     binding_id: &str,
     worker: &str,
