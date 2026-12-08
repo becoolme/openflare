@@ -205,6 +205,15 @@ pub struct AckCapabilities {
     /// the bit BEFORE any cell enables it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub quotas: bool,
+    /// Simultaneous outbound-connection quotas
+    /// (`limits.outboundConnections`) render and are enforced by this
+    /// cell's workerd. This is a sub-bit of `quotas`: an older fork can
+    /// render the other dimensions while rejecting the outbound field at
+    /// config load, so the control plane requires both bits for an
+    /// outbound-connections deviation. The control-plane schema already
+    /// knows this key, so the current cell serializes `false` explicitly.
+    #[serde(default)]
+    pub quotas_outbound_connections: bool,
     /// `analyticsEngine` bindings render AND the per-tenant AE ingest
     /// socket is served by this generation's of-host (`AeService`
     /// ships in the same release). A pre-AE cell would reject the
@@ -324,6 +333,17 @@ pub struct AckCapabilities {
     /// it. Omitted while false (rolling upgrade).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub browser: bool,
+    /// `{"type":"ai"}` bindings render a `wrapped` binding over
+    /// `cloudflare-internal:ai-api` through `facade-ai`, and the cell's
+    /// provider AI relay has an upstream configured. The upstream is
+    /// operator-level cell configuration rather than signed desired state,
+    /// so this bit is an explicit operator opt-in: without it the control
+    /// plane refuses AI bindings here instead of deploying a worker whose
+    /// inference calls can only fail closed. The control-plane schema
+    /// already knows this key, so the current cell serializes `false`
+    /// explicitly.
+    #[serde(default)]
+    pub ai: bool,
     /// `BROWSER_RUN` control-plane execution ops are wired through the
     /// tenant-ingress runner bridge. Separate from `browser`: a cell can
     /// serve tenant CDP bindings without accepting control-plane actions.

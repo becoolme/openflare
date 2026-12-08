@@ -370,6 +370,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         // strict schema knows it; until then declared quota overrides
         // are refused by the control plane (409, fail closed).
         quotas: config.quotas,
+        // Outbound-connection limits ride the same operator opt-in: this
+        // cell generation's pinned workerd renders and enforces
+        // `limits.outboundConnections` whenever quota rendering is on. An
+        // older quotas-capable cell never carries this key, which is how
+        // the control plane tells the two fork generations apart.
+        quotas_outbound_connections: config.quotas,
         // `analyticsEngine` bindings render AND of-host's AeService
         // ships in this release -- unconditionally on (same reasoning
         // as `worker_loader`).
@@ -434,6 +440,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         // sysmanifest requires `facade-browser` and the kitesurf engine
         // payload ships in every pinned image) -- unconditionally on.
         browser: true,
+        // The facade chain ships in this generation, but AI serving also
+        // needs the provider upstream relay; the operator opt-in is the
+        // cell-level attestation that both halves are configured.
+        ai: config.ai,
         browser_run: browser_run_exec.is_some(),
         container_volume_backup: volume_backup_exec.is_some(),
         container_exec: container_exec_exec.is_some(),

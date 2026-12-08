@@ -393,6 +393,7 @@ fn desired_ack_fixture() {
             queue_delivery_delay: true,
             worker_loader: true,
             quotas: true,
+            quotas_outbound_connections: true,
             analytics_engine: true,
             containers: true,
             container_instance_types: true,
@@ -413,6 +414,7 @@ fn desired_ack_fixture() {
             version_metadata: true,
             vectorize: true,
             browser: true,
+            ai: true,
             browser_run: false,
             container_volume_backup: false,
             container_exec: false,
@@ -599,6 +601,31 @@ fn kv_capability_wire_shape() {
     assert!(!back.browser_run);
     assert!(!back.container_volume_backup);
     assert!(!back.container_exec);
+}
+
+/// `ai` and `quotasOutboundConnections` are explicit booleans on the
+/// current wire (the control plane schema already knows both keys), parse
+/// as false when an older cell omits them, and keep their camelCase names.
+#[test]
+fn ai_and_outbound_quota_capabilities_wire_shape() {
+    let off = serde_json::to_value(AckCapabilities::default()).unwrap();
+    assert_eq!(off["ai"], serde_json::json!(false));
+    assert_eq!(off["quotasOutboundConnections"], serde_json::json!(false));
+    assert!(off.get("quotas_outbound_connections").is_none());
+
+    let on = serde_json::to_value(AckCapabilities {
+        ai: true,
+        quotas_outbound_connections: true,
+        ..Default::default()
+    })
+    .unwrap();
+    assert_eq!(on["ai"], serde_json::json!(true));
+    assert_eq!(on["quotasOutboundConnections"], serde_json::json!(true));
+
+    let back: AckCapabilities =
+        serde_json::from_value(serde_json::json!({"cron": true, "assets": true})).unwrap();
+    assert!(!back.ai);
+    assert!(!back.quotas_outbound_connections);
 }
 
 #[test]

@@ -12,6 +12,13 @@ fence_file = "__OF_ROOT__/state/fence.json"          # persisted revision fence 
 # false). Then: quotas = true. Deploys declaring a non-default quota are 409
 # until then (the host renders `limits` by default with the pinned workerd).
 # quotas = true
+# The same `quotas` opt-in also reports `quotasOutboundConnections` in this
+# runtime generation: the pinned fork renders and enforces
+# `limits.outboundConnections` whenever quota rendering is on.
+# Workers AI: enable only when this cell's of-provider has a working [ai]
+# upstream adapter; otherwise admitted workers would render but inference
+# calls would fail closed.
+# ai = true
 
 # egress_required = true is the default and must stay true in production: tenants are not delivered until the
 # NetworkPolicy apply + read-back is confirmed. Only set it to false explicitly for local development (it emits a

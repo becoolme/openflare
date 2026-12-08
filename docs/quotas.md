@@ -141,6 +141,14 @@ ON because the pinned workerd
 ([`deploy/docker/workerd.lock`](../deploy/docker/workerd.lock)) carries the
 patch; set it to `false` only for a stock-workerd host.
 
+`quotasOutboundConnections` is a separate sub-bit for rolling workerd
+upgrades: the original `quotas` bit proves the first three dimensions render,
+while only the newer pinned fork accepts and enforces
+`limits.outboundConnections`. A cell running this runtime generation reports
+the sub-bit whenever `quotas = true`; older cells never carry the key, so the
+control plane can tell the two fork generations apart. A worker declaring an
+outbound-connections deviation needs both capability bits at admission.
+
 Fail-closed layers, in order:
 
 1. control plane: capability missing + declared non-default quota → 409;
