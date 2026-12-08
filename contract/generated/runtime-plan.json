@@ -512,6 +512,123 @@
       ]
     },
     {
+      "file": "runtime-logs-enriched-record.v1.json",
+      "schemaVersion": 1,
+      "id": "runtime.logs.enrichedRecord",
+      "version": 1,
+      "owner": "cell-controller",
+      "basis": {
+        "kind": "pinned-protocol",
+        "ref": "cell-controller/src/logs.rs#LogRecord"
+      },
+      "adapter": "runtime-log-record-serde",
+      "evidenceTest": "cell-controller/tests/wire_fixtures.rs#runtime_log_enriched_record_fixture",
+      "cases": [
+        {
+          "id": "outcome-with-meta",
+          "input": {
+            "kind": "outcome",
+            "invocationId": "inv-1",
+            "meta": {
+              "trigger": "fetch",
+              "method": "GET",
+              "url": "https://example.com/?token=[REDACTED]",
+              "status": 200,
+              "outcome": "ok",
+              "cpuMs": 3,
+              "wallMs": 8,
+              "scriptVersion": "version-1",
+              "entrypoint": "default",
+              "colo": "cell-a",
+              "clientIp": "203.0.113.7",
+              "geo": {
+                "country": "US"
+              },
+              "headers": {
+                "user-agent": "ua"
+              },
+              "cron": null,
+              "queue": null,
+              "batchSize": null
+            },
+            "fields": null
+          },
+          "expectFixture": "runtime-log-record-enriched.json"
+        },
+        {
+          "id": "log-with-fields",
+          "input": {
+            "kind": "log",
+            "invocationId": "inv-1",
+            "fields": {
+              "userId": "u1",
+              "nested.depth2": "v"
+            }
+          },
+          "expect": "optional fields use camelCase and absent optional fields are omitted"
+        }
+      ]
+    },
+    {
+      "file": "runtime-logs-fast-drain.v1.json",
+      "schemaVersion": 1,
+      "id": "runtime.logs.fastDrain",
+      "version": 1,
+      "owner": "cell-controller",
+      "basis": {
+        "kind": "pinned-protocol",
+        "ref": "cell-controller/src/logs.rs#parse_fast_drain_response"
+      },
+      "adapter": "runtime-log-push-response-fast-drain",
+      "evidenceTest": "cell-controller/tests/wire_fixtures.rs#runtime_log_fast_drain_fixture",
+      "cases": [
+        {
+          "id": "direct-response",
+          "input": {
+            "fastDrain": [
+              "team:worker"
+            ]
+          },
+          "accept": true,
+          "value": [
+            "team:worker"
+          ],
+          "expectFixture": "runtime-log-push-fast-drain.json"
+        },
+        {
+          "id": "envelope-response",
+          "input": {
+            "data": {
+              "fastDrain": [
+                "team:worker"
+              ]
+            }
+          },
+          "accept": true,
+          "value": [
+            "team:worker"
+          ]
+        },
+        {
+          "id": "absent",
+          "input": {
+            "data": {}
+          },
+          "accept": true,
+          "value": null,
+          "expect": "legacy fixed-cadence behavior"
+        },
+        {
+          "id": "wrong-type",
+          "input": {
+            "fastDrain": "team:worker"
+          },
+          "accept": false,
+          "expect": "ignored as absent; the accepted push is never retried because advisory metadata is malformed"
+        }
+      ]
+    },
+    {
       "file": "runtime-meter-sources.v1.json",
       "schemaVersion": 1,
       "description": "Meter sources stay distinct from routable pods; reject ambiguous billing and untrusted endpoints.",
@@ -4980,6 +5097,153 @@
       "status": "supported"
     },
     {
+      "id": "runtime.logs.enrichedRecord.log-with-fields",
+      "input": {
+        "kind": "log",
+        "invocationId": "inv-1",
+        "fields": {
+          "userId": "u1",
+          "nested.depth2": "v"
+        }
+      },
+      "expect": "optional fields use camelCase and absent optional fields are omitted",
+      "kind": "serde-wire-input",
+      "layer": "rust-unit",
+      "adapter": "runtime-log-record-serde",
+      "evidenceTest": "cell-controller/tests/wire_fixtures.rs#runtime_log_enriched_record_fixture",
+      "basis": {
+        "kind": "pinned-protocol",
+        "ref": "cell-controller/src/logs.rs#LogRecord"
+      },
+      "owner": "cell-controller",
+      "status": "supported"
+    },
+    {
+      "id": "runtime.logs.enrichedRecord.outcome-with-meta",
+      "input": {
+        "kind": "outcome",
+        "invocationId": "inv-1",
+        "meta": {
+          "trigger": "fetch",
+          "method": "GET",
+          "url": "https://example.com/?token=[REDACTED]",
+          "status": 200,
+          "outcome": "ok",
+          "cpuMs": 3,
+          "wallMs": 8,
+          "scriptVersion": "version-1",
+          "entrypoint": "default",
+          "colo": "cell-a",
+          "clientIp": "203.0.113.7",
+          "geo": {
+            "country": "US"
+          },
+          "headers": {
+            "user-agent": "ua"
+          },
+          "cron": null,
+          "queue": null,
+          "batchSize": null
+        },
+        "fields": null
+      },
+      "expectFixture": "runtime-log-record-enriched.json",
+      "kind": "serde-wire-input",
+      "layer": "rust-unit",
+      "adapter": "runtime-log-record-serde",
+      "evidenceTest": "cell-controller/tests/wire_fixtures.rs#runtime_log_enriched_record_fixture",
+      "basis": {
+        "kind": "pinned-protocol",
+        "ref": "cell-controller/src/logs.rs#LogRecord"
+      },
+      "owner": "cell-controller",
+      "status": "supported"
+    },
+    {
+      "id": "runtime.logs.fastDrain.absent",
+      "input": {
+        "data": {}
+      },
+      "accept": true,
+      "value": null,
+      "expect": "legacy fixed-cadence behavior",
+      "kind": "serde-wire-input",
+      "layer": "rust-unit",
+      "adapter": "runtime-log-push-response-fast-drain",
+      "evidenceTest": "cell-controller/tests/wire_fixtures.rs#runtime_log_fast_drain_fixture",
+      "basis": {
+        "kind": "pinned-protocol",
+        "ref": "cell-controller/src/logs.rs#parse_fast_drain_response"
+      },
+      "owner": "cell-controller",
+      "status": "supported"
+    },
+    {
+      "id": "runtime.logs.fastDrain.direct-response",
+      "input": {
+        "fastDrain": [
+          "team:worker"
+        ]
+      },
+      "accept": true,
+      "value": [
+        "team:worker"
+      ],
+      "expectFixture": "runtime-log-push-fast-drain.json",
+      "kind": "serde-wire-input",
+      "layer": "rust-unit",
+      "adapter": "runtime-log-push-response-fast-drain",
+      "evidenceTest": "cell-controller/tests/wire_fixtures.rs#runtime_log_fast_drain_fixture",
+      "basis": {
+        "kind": "pinned-protocol",
+        "ref": "cell-controller/src/logs.rs#parse_fast_drain_response"
+      },
+      "owner": "cell-controller",
+      "status": "supported"
+    },
+    {
+      "id": "runtime.logs.fastDrain.envelope-response",
+      "input": {
+        "data": {
+          "fastDrain": [
+            "team:worker"
+          ]
+        }
+      },
+      "accept": true,
+      "value": [
+        "team:worker"
+      ],
+      "kind": "serde-wire-input",
+      "layer": "rust-unit",
+      "adapter": "runtime-log-push-response-fast-drain",
+      "evidenceTest": "cell-controller/tests/wire_fixtures.rs#runtime_log_fast_drain_fixture",
+      "basis": {
+        "kind": "pinned-protocol",
+        "ref": "cell-controller/src/logs.rs#parse_fast_drain_response"
+      },
+      "owner": "cell-controller",
+      "status": "supported"
+    },
+    {
+      "id": "runtime.logs.fastDrain.wrong-type",
+      "input": {
+        "fastDrain": "team:worker"
+      },
+      "accept": false,
+      "expect": "ignored as absent; the accepted push is never retried because advisory metadata is malformed",
+      "kind": "serde-wire-input",
+      "layer": "rust-unit",
+      "adapter": "runtime-log-push-response-fast-drain",
+      "evidenceTest": "cell-controller/tests/wire_fixtures.rs#runtime_log_fast_drain_fixture",
+      "basis": {
+        "kind": "pinned-protocol",
+        "ref": "cell-controller/src/logs.rs#parse_fast_drain_response"
+      },
+      "owner": "cell-controller",
+      "status": "supported"
+    },
+    {
       "id": "runtime.meter.sources.credentials",
       "sources": [
         {
@@ -5844,5 +6108,5 @@
       "status": "supported"
     }
   ],
-  "planDigest": "118c3b9fff115615041f440954a38f35a4565fc14b6d17f0b6e4dea6c0ca5ecd"
+  "planDigest": "255b54719d01b5db7b88cd799adca27a4e4bb2fd9222fa57a7e5b4a30edcadcc"
 }
