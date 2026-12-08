@@ -113,6 +113,14 @@ pub struct ProdConfig {
     /// Browser Run quick actions. Absent ⇒ `browserRun` capability false.
     #[serde(default)]
     pub browser_run: Option<crate::browserops::BrowserRunConfig>,
+    /// Workers AI capability (ACK bit `ai`). Default false: enable only
+    /// when the cell's of-provider has a working `[ai]` upstream adapter.
+    /// The facade chain ships in this runtime generation, but inference
+    /// without that provider configuration fails closed, so the control
+    /// plane must keep AI bindings off the cell until the operator makes
+    /// the relay real.
+    #[serde(default)]
+    pub ai: bool,
     /// Per-worker quotas capability (ACK bit `quotas`): the cell's
     /// of-host renders the workerd `limits` block. Default `false`:
     /// the bit is OMITTED from the ACK while false, so a control plane
