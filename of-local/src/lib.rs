@@ -54,6 +54,7 @@ pub mod mgmt;
 pub mod minimatch;
 mod oplog;
 pub mod plane;
+pub mod plane_tail;
 mod preflight;
 pub mod preview;
 mod project_cfg;

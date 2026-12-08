@@ -109,6 +109,8 @@ USAGE:
   of promote --root <dir> [--worker <name|workerId>] <version_id>
   of logs --root <dir> <worker> [--follow] [--since <dur>] [--level <lvl>] [--json]
   of logs [--profile <p>] --worker <name> [--limit <n>]   (control plane)
+  of tail [--profile <p>] <worker> [--format json|pretty] [--status <status>] [--search <text>]
+                              [--level <lvl>]   (control-plane live tail)
   of doctor [--root <dir>] [--env <name>] [--json] [--strict]
   of rollback --root <dir> <worker> <version_id>
   of rollback [--profile <p>] --worker <name> <version_id>   (control plane)
@@ -166,6 +168,7 @@ Deploy
   of login               sign in to an OpenFlare control plane
   of deploy [dir]        deploy the Worker
   of logs --worker <n>   show recent logs
+  of tail <worker>       live-tail logs from the control plane
   of versions            list, roll back, share versions (also: of rollback)
   of secret              manage Worker secrets
   of status --worker <n> show a deployed Worker
@@ -409,6 +412,7 @@ async fn run(args: Vec<String>) -> Result<(), String> {
         "build" => cmd_build(&args[1..]),
         "artifact" => cmd_artifact(&args[1..]),
         "logs" => cmd_logs(&args[1..]).await,
+        "tail" => cmd_tail(&args[1..]).await,
         "doctor" => cmd_doctor(&args[1..]),
         "rollback" => {
             if arg(&args[1..], "--root").is_none() {
@@ -7959,6 +7963,45 @@ async fn cmd_delete_plane(args: &[String]) -> Result<(), String> {
     let (client, base) = plane_worker_base(args).await?;
     print_json(&client.delete(&base).await?);
     Ok(())
+}
+
+/// `of tail` — foreground live tail against the control-plane SSE
+/// endpoint. Unlike `of logs`, this command is plane-only: local
+/// standalone semantics remain on `of logs --root`.
+async fn cmd_tail(args: &[String]) -> Result<(), String> {
+    if arg(args, "--root").is_some() {
+        return Err(
+            "of tail is a control-plane command; use `of logs --root` for local logs".into(),
+        );
+    }
+    let pos = positional(args);
+    if pos.len() != 1 {
+        return Err("of tail requires exactly one <worker> positional argument".into());
+    }
+    let worker = &pos[0];
+    of_local::plane::valid_plane_id("worker name", worker)?;
+    let level = arg(args, "--level").map(String::from);
+    if let Some(l) = &level {
+        if !matches!(
+            l.as_str(),
+            "debug" | "info" | "log" | "warn" | "error" | "platform"
+        ) {
+            return Err("--level must be debug|info|log|warn|error|platform".into());
+        }
+    }
+    let format = of_local::plane_tail::TailFormat::parse(arg(args, "--format"))?;
+    let status = arg(args, "--status").map(String::from);
+    let search = arg(args, "--search").map(String::from);
+    let (client, _cell, team) = plane_context(args).await?;
+    let worker_id = format!("{team}:{worker}");
+    let path = of_local::plane_tail::tail_path(
+        &worker_id,
+        level.as_deref(),
+        status.as_deref(),
+        search.as_deref(),
+    );
+    let mut out = std::io::stdout().lock();
+    of_local::plane_tail::tail_run(&mut out, &client, &path, format).await
 }
 
 async fn cmd_logs_plane(args: &[String]) -> Result<(), String> {

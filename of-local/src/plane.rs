@@ -403,6 +403,7 @@ pub struct PlaneClient {
     base: String,
     token: String,
     http: reqwest::Client,
+    stream_http: reqwest::Client,
 }
 
 impl PlaneClient {
@@ -416,10 +417,19 @@ impl PlaneClient {
             .user_agent(concat!("of/", env!("CARGO_PKG_VERSION")))
             .build()
             .map_err(|e| format!("build http client: {e}"))?;
+        // SSE is a long-lived response by design. It must not inherit the
+        // 60 second whole-request timeout used for ordinary REST calls.
+        let stream_http = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .connect_timeout(Duration::from_secs(10))
+            .user_agent(concat!("of/", env!("CARGO_PKG_VERSION")))
+            .build()
+            .map_err(|e| format!("build streaming http client: {e}"))?;
         Ok(Self {
             base,
             token: profile.token.clone(),
             http,
+            stream_http,
         })
     }
 
@@ -586,6 +596,50 @@ impl PlaneClient {
             .await
             .map(|b| b.to_vec())
             .map_err(|e| format!("read signed download body: {e}"))
+    }
+
+    /// Open one Server-Sent Events response. The caller owns reconnects;
+    /// `last_event_id` is sent through the standard `Last-Event-ID`
+    /// header so the plane can resume without replaying already seen rows.
+    pub async fn open_sse(
+        &self,
+        path: &str,
+        last_event_id: Option<&str>,
+    ) -> Result<reqwest::Response, String> {
+        if !path.starts_with("/api/v1/") {
+            return Err("internal error: plane client path must stay under /api/v1/".into());
+        }
+        let url = format!("{}{path}", self.base);
+        let mut req = self
+            .stream_http
+            .request(reqwest::Method::GET, &url)
+            .bearer_auth(&self.token)
+            .header("accept", "text/event-stream");
+        if let Some(id) = last_event_id {
+            req = req.header("last-event-id", id);
+        }
+        let res = req
+            .send()
+            .await
+            .map_err(|e| format!("plane SSE request failed: {e}"))?;
+        if res.status().is_success() {
+            return Ok(res);
+        }
+        let status = res.status().as_u16();
+        let body = res.text().await.unwrap_or_default();
+        let detail = serde_json::from_str::<serde_json::Value>(&body)
+            .ok()
+            .and_then(|v| {
+                v.get("error")
+                    .and_then(|e| e.get("message").or_else(|| e.get("code")))
+                    .and_then(|m| m.as_str().map(str::to_string))
+                    .or_else(|| {
+                        v.get("message")
+                            .and_then(|m| m.as_str().map(str::to_string))
+                    })
+            })
+            .unwrap_or_else(|| body.chars().take(200).collect());
+        Err(format!("plane SSE failed: HTTP {status}: {detail}"))
     }
 
     pub async fn delete(&self, path: &str) -> Result<serde_json::Value, String> {
