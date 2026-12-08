@@ -374,6 +374,11 @@ pub struct AckCapabilities {
     /// while false.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub container_volume_backup: bool,
+    /// `CONTAINER_EXEC` mediated read-only ops are executed here: the
+    /// operator opted in (`[standalone] exec = true`) and the runner
+    /// generation advertises the fixed command templates. Omitted while false.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub container_exec: bool,
 }
 
 /// `standaloneContainersPublicTcp` capability body.

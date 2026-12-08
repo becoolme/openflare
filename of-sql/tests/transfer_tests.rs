@@ -100,6 +100,19 @@ fn user_schema(e: &RusqliteEngine) -> Vec<String> {
         .collect()
 }
 
+fn hex_values(e: &RusqliteEngine, sql: &str) -> Vec<String> {
+    let out = e
+        .query_batch_sync(&[stmt(sql)], &ctx(), ResultsFormat::ArrayOfObjects)
+        .unwrap();
+    out[0]
+        .results
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r["h"].as_str().unwrap().to_string())
+        .collect()
+}
+
 /// Acceptance: export → import round-trip yields identical schema and row
 /// counts in a fresh database.
 #[test]
@@ -136,6 +149,32 @@ fn export_import_roundtrip_is_identical() {
     // AUTOINCREMENT watermark round-trips through sqlite_sequence rows.
     let seq_q = "SELECT COUNT(*) AS c FROM sqlite_sequence";
     assert_eq!(scalar(&src, seq_q), scalar(&dst, seq_q));
+}
+
+/// The exported TEXT encoding must survive the real import path too: a
+/// literal `\n`/`\r` next to a real control character, a NUL, and invalid
+/// UTF-8 all stay byte-identical.
+#[test]
+fn export_import_roundtrip_preserves_escaped_text() {
+    let tmp = TempDir::new().unwrap();
+    let src = open(&tmp, "src-text.sqlite");
+    batch(
+        &src,
+        &[
+            "CREATE TABLE t (id INTEGER PRIMARY KEY, s TEXT)",
+            "INSERT INTO t VALUES (1, 'real'||char(10)||'literal '||char(92)||'n')",
+            "INSERT INTO t VALUES (2, 'real'||char(13)||'literal '||char(92)||'r')",
+            "INSERT INTO t VALUES (3, 'nul'||char(0)||'inside')",
+            "INSERT INTO t VALUES (4, CAST(X'80ff00' AS TEXT))",
+        ],
+    )
+    .unwrap();
+    let script = export(&src);
+    let dst = open(&tmp, "dst-text.sqlite");
+    import(&dst, &script).unwrap();
+
+    let q = "SELECT hex(s) AS h FROM t ORDER BY id";
+    assert_eq!(hex_values(&src, q), hex_values(&dst, q));
 }
 
 /// Acceptance: an FK cycle imports cleanly in one pass because the leading
@@ -255,6 +294,21 @@ fn import_cannot_touch_internal_tables() {
     let fine = "PRAGMA defer_foreign_keys=TRUE;
 INSERT INTO u VALUES (1);";
     assert!(import(&dst, fine).is_ok());
+}
+
+/// The control-plane CSV import submits ordinary `INSERT ... VALUES('...')`
+/// statements; data or identifiers that merely contain the word "vacuum"
+/// must not be mistaken for a VACUUM statement.
+#[test]
+fn import_accepts_vacuum_word_in_data_and_identifiers() {
+    let tmp = TempDir::new().unwrap();
+    let dst = open(&tmp, "vacuum.sqlite");
+    let script = "CREATE TABLE vacuum_log (id INTEGER PRIMARY KEY, name TEXT);
+INSERT INTO vacuum_log (id, name) VALUES (1, 'Dyson Vacuum');
+";
+    let outcome = import(&dst, script).unwrap();
+    assert_eq!(outcome.statements, 2);
+    assert_eq!(scalar(&dst, "SELECT COUNT(*) AS c FROM vacuum_log"), 1);
 }
 
 /// Mode shaping: schema-only carries no INSERTs, data-only carries no
