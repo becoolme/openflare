@@ -149,6 +149,23 @@ Orbstack/Desktop root-group default. The interceptor image must be pinned by
 digest; the supervisor derives the bare policy digest from the same full
 reference at process start so the two authorities cannot diverge.
 
+## Third-party image pins
+
+The optional TLS and monitoring profiles pin third-party images as
+`tag@sha256:<digest>`. The digest is the registry manifest-list/index digest,
+not a local image ID. Resolve it without pulling the image:
+
+```sh
+docker buildx imagetools inspect traefik:v3.3 --format '{{.Manifest.Digest}}'
+```
+
+When refreshing one of these dependencies, update the compose reference and
+`scripts/test/image-pinning.test.mjs` in the same commit, then run
+`npm run test:pin`. Operator-supplied `TRAEFIK_IMAGE`, `VM_IMAGE`,
+`ALERTMANAGER_IMAGE`, or `VMALERT_IMAGE` overrides must be digest-pinned to
+preserve the same supply-chain property; the regression test covers the
+shipped defaults.
+
 ## Monitoring and alerting (`--profile monitoring`)
 
 `docker compose --profile monitoring up` adds VictoriaMetrics, vmalert
