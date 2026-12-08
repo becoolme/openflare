@@ -694,6 +694,7 @@ pub async fn wfops_tick(
     cronrun_exec: Option<&crate::cronrun::CronRunExecutor>,
     browser_run_exec: Option<&crate::browserops::BrowserRunExecutor>,
     volume_backup_exec: Option<&crate::volume_backup::VolumeBackupExecutor>,
+    container_exec_exec: Option<&crate::container_exec::ContainerExecExecutor>,
     seen: &mut crate::execset::SeenSet,
     executed: &mut ExecutedSet,
     desired: Option<&snapshot_protocol::compute_desired::ComputeDesired>,
@@ -848,6 +849,15 @@ pub async fn wfops_tick(
                     },
                     None => continue,
                 },
+                k if crate::container_exec::is_container_exec_kind(k) => {
+                    match container_exec_exec {
+                        Some(x) => match x.execute(op).await {
+                            crate::container_exec::ContainerExecExecution::Terminal(a) => a,
+                            crate::container_exec::ContainerExecExecution::Defer => continue,
+                        },
+                        None => continue,
+                    }
+                }
                 // Workflow kinds are explicit. Any other unknown/future
                 // kind remains PENDING untouched — old cells must not
                 // consume a newer control plane's op merely because a
@@ -1057,6 +1067,7 @@ mod tests {
             None,
             None,
             Some(&spawner),
+            None,
             None,
             None,
             None,
