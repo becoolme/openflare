@@ -83,7 +83,7 @@ export default {
           row1: lines.find((l) => l.includes("VALUES(1,")),
           quoteEscaped: text.includes("'it''s'"),
           newlineEscaped: text.includes(
-            "replace(replace('line1\\nline2\\rend','\\r',char(13)),'\\n',char(10))",
+            "'line1'||char(10)||'line2'||char(13)||'end'",
           ),
           inf: text.includes("9e999") && text.includes("-9e999"),
           blobHex: text.includes("X'00ff10'") && text.includes("X''"),
