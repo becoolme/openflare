@@ -173,10 +173,12 @@ pub enum R2Backend {
 
 impl R2Backend {
     pub fn routed(&self) -> of_provider::r2::mounted::MountedR2 {
-        of_provider::r2::mounted::MountedR2::new(match self {
-            Self::S3(p) => p.clone(),
-            Self::Fs(p) => p.clone(),
-        })
+        let (backend, max_object_bytes): (std::sync::Arc<dyn of_provider::r2::R2Provider>, u64) =
+            match self {
+                Self::S3(p) => (p.clone(), p.max_object_bytes()),
+                Self::Fs(p) => (p.clone(), p.max_object_bytes()),
+            };
+        of_provider::r2::mounted::MountedR2::new(backend).with_max_object_bytes(max_object_bytes)
     }
 }
 

@@ -266,6 +266,11 @@ impl FsR2Provider {
         })
     }
 
+    /// Single-part object byte cap this provider enforces.
+    pub fn max_object_bytes(&self) -> u64 {
+        self.inner.max_object_bytes
+    }
+
     /// Override the unfinished-upload TTL (GC horizon).
     pub fn with_upload_ttl_ms(mut self, ttl_ms: i64) -> Self {
         Arc::get_mut(&mut self.inner)
