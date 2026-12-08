@@ -1886,8 +1886,9 @@ impl Persister {
 
     /// Publish the restored image as a **new** commit at `new_lsn` on the current epoch.
     ///
-    /// The restored content becomes a fresh snapshot; lsn never rolls back. The epoch span is
-    /// adjusted so the next commit is `new_lsn + 1`.
+    /// The restored content becomes a fresh snapshot; lsn never rolls back. Existing epoch
+    /// spans are immutable: a same-holder renewal must not move the epoch's original
+    /// `first_lsn` forward and thereby take ownership of its earlier committed segments.
     pub fn publish_restored_state(
         &self,
         database_id: &str,
@@ -1895,27 +1896,62 @@ impl Persister {
         db_file: &Path,
         new_lsn: u64,
     ) -> Result<(), PersistError> {
+        if new_lsn <= handle.lsn {
+            return Err(PersistError::Corrupt(format!(
+                "restored lsn {new_lsn} does not advance claimed lsn {}",
+                handle.lsn
+            )));
+        }
+        let mut next = handle.clone();
+        let push_span = match next.chain.last() {
+            Some(last) if last.epoch == handle.epoch => {
+                if last.first_lsn > new_lsn {
+                    return Err(PersistError::Corrupt(format!(
+                        "epoch {} chain starts at lsn {} beyond restored lsn {new_lsn}",
+                        handle.epoch, last.first_lsn
+                    )));
+                }
+                false
+            }
+            Some(last) if last.epoch > handle.epoch => {
+                return Err(PersistError::Corrupt(format!(
+                    "manifest chain epoch {} exceeds claimed epoch {}",
+                    last.epoch, handle.epoch
+                )))
+            }
+            Some(last) => {
+                if last.first_lsn > new_lsn {
+                    return Err(PersistError::Corrupt(format!(
+                        "epoch {} chain starts at lsn {} beyond restored lsn {new_lsn}",
+                        last.epoch, last.first_lsn
+                    )));
+                }
+                true
+            }
+            None => true,
+        };
+        if push_span {
+            let first_lsn = if handle.epoch == 1 && next.chain.is_empty() {
+                1
+            } else {
+                new_lsn
+            };
+            next.chain.push(EpochSpan {
+                epoch: handle.epoch,
+                first_lsn,
+            });
+        }
         let snap =
             self.upload_snapshot_durable_meta(database_id, handle.epoch, new_lsn, db_file)?;
-        let mut next = handle.clone();
         next.lsn = new_lsn;
         next.snapshot = Some(snap.clone());
         next.commits_since_ckpt = 0;
         next.expires_at_ms = self.clock.now_ms() + self.cfg.lease_ms;
-        match next.chain.last_mut() {
-            Some(last) if last.epoch == handle.epoch => {
-                // The restored state itself belongs to the new epoch; the next commit is new_lsn+1.
-                last.first_lsn = new_lsn;
-            }
-            _ => next.chain.push(EpochSpan {
-                epoch: handle.epoch,
-                first_lsn: new_lsn,
-            }),
-        }
         match self.write_manifest_im(database_id, &handle.etag, &next.to_manifest(false)) {
             Ok(etag) => {
                 handle.lsn = new_lsn;
                 handle.snapshot = Some(snap);
+                handle.chain = next.chain.clone();
                 handle.commits_since_ckpt = 0;
                 handle.expires_at_ms = next.expires_at_ms;
                 handle.etag = etag;
