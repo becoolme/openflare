@@ -12,7 +12,7 @@ use rusqlite::{params, Connection, OptionalExtension};
 use serde_json::{json, Map, Value};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, Once};
+use std::sync::{Arc, Mutex, MutexGuard, Once};
 
 use crate::purge::PurgeOutcome;
 
@@ -26,6 +26,10 @@ const MAX_NAMESPACE_BYTES: usize = 63;
 const MAX_TOP_K: u32 = 10_000;
 /// Bounded conn cache: one index db per entry, closed on store drop.
 const MAX_OPEN_CONNS: usize = 64;
+/// sqlite-vec caps a single KNN query at 4096 rows.
+const MAX_VEC0_K: usize = 4096;
+const VEC0_KNN_SQL: &str = "SELECT rowid, distance FROM vecs \
+     WHERE embedding MATCH ?1 AND k = ?2 ORDER BY distance";
 
 // `sqlite3_auto_extension` — declared directly rather than via
 // `rusqlite::ffi`: with `loadable_extension` enabled rusqlite's
@@ -71,12 +75,59 @@ impl Metric {
             _ => None,
         }
     }
+
+    fn parse_stored(s: &str) -> Option<Self> {
+        Self::parse(s).or(match s {
+            "Cosine" => Some(Self::Cosine),
+            "Euclidean" => Some(Self::Euclidean),
+            "DotProduct" => Some(Self::DotProduct),
+            _ => None,
+        })
+    }
+
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Cosine => "cosine",
+            Self::Euclidean => "euclidean",
+            Self::DotProduct => "dot-product",
+        }
+    }
 }
 
 struct Index {
     conn: Connection,
     dims: u32,
     metric: Metric,
+}
+
+/// Cache entry whose signed spec is immutable, so spec validation never
+/// needs the per-index mutex.
+struct CachedIndex {
+    dims: u32,
+    metric: Metric,
+    inner: Mutex<Index>,
+}
+
+fn lock_recoverable<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn cached_index(
+    conns: &HashMap<String, Arc<CachedIndex>>,
+    key: &str,
+    dims: u32,
+    metric: Metric,
+) -> Option<Result<Arc<CachedIndex>, (u16, Value)>> {
+    conns.get(key).map(|ix| {
+        if ix.dims == dims && ix.metric == metric {
+            Ok(ix.clone())
+        } else {
+            Err(vec_err(
+                3101,
+                "index spec drifted from signed desired state",
+            ))
+        }
+    })
 }
 
 /// Remove one index's SQLite files (db + WAL/SHM) with a bounded
@@ -119,7 +170,8 @@ pub fn purge_index_files(
 /// Per-tenant store: lazily-opened sqlite files keyed `tenant/indexId`.
 pub struct VectorizeStore {
     root: PathBuf,
-    conns: Mutex<HashMap<String, std::sync::Arc<Mutex<Index>>>>,
+    conns: Mutex<HashMap<String, Arc<CachedIndex>>>,
+    init_lock: Mutex<()>,
 }
 
 /// `{code,error}` wire envelope — the upstream shim turns a non-200
@@ -135,6 +187,7 @@ impl VectorizeStore {
         Ok(Self {
             root,
             conns: Mutex::new(HashMap::new()),
+            init_lock: Mutex::new(()),
         })
     }
 
@@ -144,21 +197,19 @@ impl VectorizeStore {
         id: &str,
         dims: u32,
         metric: Metric,
-    ) -> Result<std::sync::Arc<Mutex<Index>>, (u16, Value)> {
+    ) -> Result<Arc<CachedIndex>, (u16, Value)> {
         let key = format!("{tenant}/{id}");
         {
-            let conns = self.conns.lock().unwrap();
-            if let Some(ix) = conns.get(&key) {
-                let ix_guard = ix.lock().unwrap();
-                if ix_guard.dims == dims && ix_guard.metric == metric {
-                    drop(ix_guard);
-                    return Ok(ix.clone());
-                }
-                drop(ix_guard);
-                return Err(vec_err(
-                    3101,
-                    "index spec drifted from signed desired state",
-                ));
+            let conns = lock_recoverable(&self.conns);
+            if let Some(ix) = cached_index(&conns, &key, dims, metric) {
+                return ix;
+            }
+        }
+        let _init_guard = lock_recoverable(&self.init_lock);
+        {
+            let conns = lock_recoverable(&self.conns);
+            if let Some(ix) = cached_index(&conns, &key, dims, metric) {
+                return ix;
             }
         }
         let dir = self.root.join(tenant);
@@ -181,23 +232,30 @@ impl VectorizeStore {
         // Signed spec is the source of truth; the on-disk index must
         // agree — a rebuilt file with the wrong dims would corrupt
         // ranking silently otherwise.
+        let dims_string = dims.to_string();
+        conn.execute(
+            "INSERT OR IGNORE INTO meta(key,value) VALUES('dims',?1),
+             ('metric',?2),('mut_seq','0')",
+            params![dims_string, metric.as_str()],
+        )
+        .map_err(|_| vec_err(3100, "index init failed"))?;
         let stored_dims: Option<String> = conn
             .query_row("SELECT value FROM meta WHERE key='dims'", [], |r| r.get(0))
             .optional()
             .map_err(|_| vec_err(3100, "index init failed"))?;
-        match stored_dims.as_deref() {
-            Some(v) if v != dims.to_string() => {
-                return Err(vec_err(3101, "index dimensions mismatch"))
-            }
-            None => {
-                conn.execute(
-                    "INSERT INTO meta(key,value) VALUES('dims',?1),
-                     ('metric',?2),('mut_seq','0')",
-                    params![dims.to_string(), format!("{:?}", metric)],
-                )
-                .map_err(|_| vec_err(3100, "index init failed"))?;
-            }
-            _ => {}
+        let stored_metric: Option<String> = conn
+            .query_row("SELECT value FROM meta WHERE key='metric'", [], |r| {
+                r.get(0)
+            })
+            .optional()
+            .map_err(|_| vec_err(3100, "index init failed"))?;
+        if stored_dims.as_deref() != Some(dims_string.as_str())
+            || stored_metric.as_deref().and_then(Metric::parse_stored) != Some(metric)
+        {
+            return Err(vec_err(
+                3101,
+                "index spec drifted from signed desired state",
+            ));
         }
         // vec0 has no dot-product metric — dot indexes rank via the
         // Rust exact scan over `ids.vals` instead.
@@ -213,11 +271,31 @@ impl VectorizeStore {
             ))
             .map_err(|_| vec_err(3100, "vector index init failed"))?;
         }
-        let mut conns = self.conns.lock().unwrap();
-        if conns.len() >= MAX_OPEN_CONNS {
-            conns.clear();
+        let mut conns = lock_recoverable(&self.conns);
+        if let Some(ix) = cached_index(&conns, &key, dims, metric) {
+            return ix;
         }
-        let ix = std::sync::Arc::new(Mutex::new(Index { conn, dims, metric }));
+        if conns.len() >= MAX_OPEN_CONNS {
+            let idle: Vec<String> = conns
+                .iter()
+                .filter(|(_, ix)| Arc::strong_count(ix) == 1)
+                .map(|(key, _)| key.clone())
+                .collect();
+            for idle_key in idle {
+                if conns.len() < MAX_OPEN_CONNS {
+                    break;
+                }
+                conns.remove(&idle_key);
+            }
+            if conns.len() >= MAX_OPEN_CONNS {
+                return Err(vec_err(3100, "too many open vectorize indexes"));
+            }
+        }
+        let ix = Arc::new(CachedIndex {
+            dims,
+            metric,
+            inner: Mutex::new(Index { conn, dims, metric }),
+        });
         conns.insert(key, ix.clone());
         Ok(ix)
     }
@@ -239,7 +317,7 @@ impl VectorizeStore {
             Ok(ix) => ix,
             Err(e) => return e,
         };
-        let mut ix = ix.lock().unwrap();
+        let mut ix = lock_recoverable(&ix.inner);
         let r = match op {
             "info" => ix.info(),
             "query" => ix.query(body),
@@ -263,6 +341,49 @@ fn decode_vals(blob: &[u8]) -> Vec<f32> {
 
 fn encode_vals(v: &[f32]) -> Vec<u8> {
     v.iter().flat_map(|f| f.to_le_bytes()).collect()
+}
+
+type ScoredRow = (f64, i64, String, String, Vec<u8>);
+
+fn vector_score(metric: Metric, qvec: &[f32], vals: &[f32]) -> f64 {
+    match metric {
+        Metric::Cosine => {
+            let dot: f64 = qvec
+                .iter()
+                .zip(vals)
+                .map(|(a, b)| (*a as f64) * (*b as f64))
+                .sum();
+            let qa: f64 = qvec.iter().map(|x| (*x as f64).powi(2)).sum::<f64>().sqrt();
+            let va: f64 = vals.iter().map(|x| (*x as f64).powi(2)).sum::<f64>().sqrt();
+            if qa == 0.0 || va == 0.0 {
+                0.0
+            } else {
+                dot / (qa * va)
+            }
+        }
+        Metric::Euclidean => qvec
+            .iter()
+            .zip(vals)
+            .map(|(a, b)| ((*a as f64) - (*b as f64)).powi(2))
+            .sum::<f64>()
+            .sqrt(),
+        Metric::DotProduct => -qvec
+            .iter()
+            .zip(vals)
+            .map(|(a, b)| (*a as f64) * (*b as f64))
+            .sum::<f64>(),
+    }
+}
+
+fn sort_scored(metric: Metric, scored: &mut [ScoredRow]) {
+    match metric {
+        Metric::Cosine => {
+            scored.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal))
+        }
+        Metric::Euclidean | Metric::DotProduct => {
+            scored.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal))
+        }
+    }
 }
 
 fn parse_vec(v: &Value, dims: u32) -> Result<Vec<f32>, (u16, Value)> {
@@ -450,6 +571,90 @@ impl Index {
         Ok((200, json!({ "mutationId": mutation_id })))
     }
 
+    fn vec0_candidates(&self, qvec: &[f32], top_k: usize) -> Result<Vec<ScoredRow>, (u16, Value)> {
+        let query_json = serde_json::to_string(qvec).unwrap();
+        let mut stmt = self
+            .conn
+            .prepare(VEC0_KNN_SQL)
+            .map_err(|_| vec_err(3100, "index read failed"))?;
+        let hits: Vec<(i64, f64)> = stmt
+            .query_map(params![query_json, top_k as i64], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })
+            .map_err(|_| vec_err(3100, "index read failed"))?
+            .collect::<Result<_, _>>()
+            .map_err(|_| vec_err(3100, "index read failed"))?;
+        drop(stmt);
+
+        let mut scored = Vec::with_capacity(hits.len());
+        for (rowid, _) in hits {
+            let (vid, meta, vals): (String, String, Vec<u8>) = self
+                .conn
+                .query_row(
+                    "SELECT vid, meta, vals FROM ids WHERE rowid=?1",
+                    params![rowid],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+                .map_err(|_| vec_err(3100, "index read failed"))?;
+            let decoded = decode_vals(&vals);
+            scored.push((
+                vector_score(self.metric, qvec, &decoded),
+                rowid,
+                vid,
+                meta,
+                vals,
+            ));
+        }
+        Ok(scored)
+    }
+
+    fn exact_candidates(
+        &self,
+        qvec: &[f32],
+        ns: Option<&str>,
+        filter: Option<&Value>,
+    ) -> Result<Vec<ScoredRow>, (u16, Value)> {
+        // Candidates = namespace filter (if any), else the full index.
+        let mut stmt = self
+            .conn
+            .prepare(if ns.is_some() {
+                "SELECT rowid, vid, meta, vals FROM ids WHERE ns=?1"
+            } else {
+                "SELECT rowid, vid, meta, vals FROM ids"
+            })
+            .map_err(|_| vec_err(3100, "index read failed"))?;
+        let rows: Vec<(i64, String, String, Vec<u8>)> = match ns {
+            Some(n) => stmt
+                .query_map(params![n], |r| {
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+                })
+                .map_err(|_| vec_err(3100, "index read failed"))?
+                .collect::<Result<_, _>>()
+                .map_err(|_| vec_err(3100, "index read failed"))?,
+            None => stmt
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+                .map_err(|_| vec_err(3100, "index read failed"))?
+                .collect::<Result<_, _>>()
+                .map_err(|_| vec_err(3100, "index read failed"))?,
+        };
+        drop(stmt);
+
+        Ok(rows
+            .into_iter()
+            .filter(|(_, _, meta, _)| meta_matches(meta, filter))
+            .map(|(rowid, vid, meta, vals)| {
+                let decoded = decode_vals(&vals);
+                (
+                    vector_score(self.metric, qvec, &decoded),
+                    rowid,
+                    vid,
+                    meta,
+                    vals,
+                )
+            })
+            .collect())
+    }
+
     fn query(&self, body: &[u8]) -> Result<(u16, Value), (u16, Value)> {
         let parsed: Value =
             serde_json::from_slice(body).map_err(|_| vec_err(3000, "malformed request body"))?;
@@ -490,78 +695,18 @@ impl Index {
             return Err(vec_err(3000, "missing query vector"));
         };
 
-        // Candidates = namespace filter (if any), else the full index.
-        let mut stmt = self
-            .conn
-            .prepare(if ns.is_some() {
-                "SELECT rowid, vid, meta, vals FROM ids WHERE ns=?1"
-            } else {
-                "SELECT rowid, vid, meta, vals FROM ids"
-            })
-            .map_err(|_| vec_err(3100, "index read failed"))?;
-        let rows: Vec<(i64, String, String, Vec<u8>)> = match ns {
-            Some(n) => stmt
-                .query_map(params![n], |r| {
-                    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
-                })
-                .map_err(|_| vec_err(3100, "index read failed"))?
-                .collect::<Result<_, _>>()
-                .map_err(|_| vec_err(3100, "index read failed"))?,
-            None => stmt
-                .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
-                .map_err(|_| vec_err(3100, "index read failed"))?
-                .collect::<Result<_, _>>()
-                .map_err(|_| vec_err(3100, "index read failed"))?,
+        let use_vec0 = self.metric != Metric::DotProduct
+            && ns.is_none()
+            && filter.is_none()
+            && top_k <= MAX_VEC0_K;
+        let mut scored = if use_vec0 {
+            self.vec0_candidates(&qvec, top_k)?
+        } else {
+            self.exact_candidates(&qvec, ns, filter)?
         };
-        drop(stmt);
-
         // Score = CF semantics: cosine → similarity in [-1,1];
         // euclidean → L2 distance; dot-product → NEGATIVE dot.
-        let mut scored: Vec<(f64, i64, String, String, Vec<u8>)> = rows
-            .into_iter()
-            .filter(|(_, _, meta, _)| meta_matches(meta, filter))
-            .map(|(rowid, vid, meta, vals)| {
-                let v = decode_vals(&vals);
-                let score = match self.metric {
-                    Metric::Cosine => {
-                        let dot: f64 = qvec
-                            .iter()
-                            .zip(&v)
-                            .map(|(a, b)| (*a as f64) * (*b as f64))
-                            .sum();
-                        let qa: f64 = qvec.iter().map(|x| (*x as f64).powi(2)).sum::<f64>().sqrt();
-                        let va: f64 = v.iter().map(|x| (*x as f64).powi(2)).sum::<f64>().sqrt();
-                        if qa == 0.0 || va == 0.0 {
-                            0.0
-                        } else {
-                            dot / (qa * va)
-                        }
-                    }
-                    Metric::Euclidean => qvec
-                        .iter()
-                        .zip(&v)
-                        .map(|(a, b)| ((*a as f64) - (*b as f64)).powi(2))
-                        .sum::<f64>()
-                        .sqrt(),
-                    Metric::DotProduct => -qvec
-                        .iter()
-                        .zip(&v)
-                        .map(|(a, b)| (*a as f64) * (*b as f64))
-                        .sum::<f64>(),
-                };
-                (score, rowid, vid, meta, vals)
-            })
-            .collect();
-        match self.metric {
-            // Similarity metrics: higher score first.
-            Metric::Cosine => {
-                scored.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal))
-            }
-            // Distance / negative-dot: lower score first.
-            Metric::Euclidean | Metric::DotProduct => {
-                scored.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal))
-            }
-        }
+        sort_scored(self.metric, &mut scored);
         scored.truncate(top_k);
         let count = scored.len();
         let matches: Vec<Value> = scored
@@ -722,6 +867,8 @@ fn cmp_meta(op: &str, field: &Value, target: &Value) -> bool {
 mod tests {
     use super::*;
     use serde_json::json;
+    use std::sync::{Arc, Barrier};
+    use std::thread;
 
     fn store() -> (tempfile::TempDir, VectorizeStore) {
         let dir = tempfile::tempdir().unwrap();
@@ -868,6 +1015,36 @@ mod tests {
     }
 
     #[test]
+    fn euclidean_query_uses_l2_ordering() {
+        let (_dir, store) = store();
+        let (s, _) = store.op(
+            "t1",
+            "abcdefghijklmnopqrstuvwxyz",
+            3,
+            "euclidean",
+            "insert",
+            &body(json!({"vectors":[
+              {"id":"near","values":[1.0,0.0,0.0]},
+              {"id":"far","values":[2.0,0.0,0.0]}
+            ]})),
+        );
+        assert_eq!(s, 200);
+        let (s, out) = store.op(
+            "t1",
+            "abcdefghijklmnopqrstuvwxyz",
+            3,
+            "euclidean",
+            "query",
+            &body(json!({"vector":[0.0,0.0,0.0],"topK":2})),
+        );
+        assert_eq!(s, 200);
+        assert_eq!(out["matches"][0]["id"], "near");
+        assert_eq!(out["matches"][0]["score"], 1.0);
+        assert_eq!(out["matches"][1]["id"], "far");
+        assert_eq!(out["matches"][1]["score"], 2.0);
+    }
+
+    #[test]
     fn dot_product_negative_score_ordering() {
         let (_dir, store) = store();
         store.op(
@@ -944,6 +1121,208 @@ mod tests {
         assert_eq!(s, 200);
         assert_eq!(out["vectorCount"], 1);
         assert_eq!(out["dimensions"], 3);
+    }
+
+    #[test]
+    fn concurrent_first_open_caches_one_connection() {
+        let (_dir, store) = store();
+        const THREADS: usize = 16;
+        let barrier = Arc::new(Barrier::new(THREADS));
+        let results: Vec<Result<Arc<CachedIndex>, (u16, Value)>> = thread::scope(|scope| {
+            let handles: Vec<_> = (0..THREADS)
+                .map(|_| {
+                    let barrier = Arc::clone(&barrier);
+                    let store = &store;
+                    scope.spawn(move || {
+                        barrier.wait();
+                        store.index("t1", "abcdefghijklmnopqrstuvwxyz", 3, Metric::Cosine)
+                    })
+                })
+                .collect();
+            handles.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+
+        let errors: Vec<&Value> = results
+            .iter()
+            .filter_map(|r| r.as_ref().err().map(|e| &e.1))
+            .collect();
+        assert!(errors.is_empty(), "open errors: {errors:?}");
+        let first = results[0].as_ref().unwrap();
+        assert!(results
+            .iter()
+            .all(|r| Arc::ptr_eq(r.as_ref().unwrap(), first)));
+        assert_eq!(lock_recoverable(&store.conns).len(), 1);
+
+        let ix = lock_recoverable(&first.inner);
+        let mut stmt = ix
+            .conn
+            .prepare("SELECT key, value FROM meta ORDER BY key")
+            .unwrap();
+        let rows: Vec<(String, String)> = stmt
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(rows.len(), 3);
+        assert_eq!(
+            rows.iter().filter(|(k, v)| k == "dims" && v == "3").count(),
+            1
+        );
+        assert_eq!(
+            rows.iter()
+                .filter(|(k, v)| k == "metric" && v == "cosine")
+                .count(),
+            1
+        );
+        assert_eq!(rows.iter().filter(|(k, _)| k == "mut_seq").count(), 1);
+    }
+
+    #[test]
+    fn stored_metric_mismatch_fails_closed() {
+        let (dir, store) = store();
+        insert(&store, json!([{"id":"a","values":[1.0,0.0,0.0]}]));
+        let root = dir.path().join("vx");
+        drop(store);
+
+        let reopened = VectorizeStore::new(root).unwrap();
+        let (s, e) = reopened.op(
+            "t1",
+            "abcdefghijklmnopqrstuvwxyz",
+            3,
+            "euclidean",
+            "info",
+            b"",
+        );
+        assert_eq!(s, 400);
+        assert_eq!(e["code"], 3101);
+    }
+
+    #[test]
+    fn legacy_debug_metric_name_is_accepted() {
+        let (dir, store) = store();
+        insert(&store, json!([{"id":"a","values":[1.0,0.0,0.0]}]));
+        let ix = store
+            .index("t1", "abcdefghijklmnopqrstuvwxyz", 3, Metric::Cosine)
+            .unwrap();
+        lock_recoverable(&ix.inner)
+            .conn
+            .execute("UPDATE meta SET value='Cosine' WHERE key='metric'", [])
+            .unwrap();
+        let root = dir.path().join("vx");
+        drop(ix);
+        drop(store);
+
+        let reopened = VectorizeStore::new(root).unwrap();
+        let (s, _) = reopened.op("t1", "abcdefghijklmnopqrstuvwxyz", 3, "cosine", "info", b"");
+        assert_eq!(s, 200);
+    }
+
+    #[test]
+    fn poisoned_index_mutex_does_not_poison_store() {
+        let (_dir, store) = store();
+        let ix = store
+            .index("t1", "abcdefghijklmnopqrstuvwxyz", 3, Metric::Cosine)
+            .unwrap();
+        let poisoned = Arc::clone(&ix);
+        let panicked = thread::spawn(move || {
+            let _guard = poisoned.inner.lock().unwrap();
+            panic!("forced mutex poisoning");
+        })
+        .join();
+        assert!(panicked.is_err());
+
+        let (s, _) = store.op(
+            "t1",
+            "bcdefghijklmnopqrstuvwxyza",
+            3,
+            "cosine",
+            "insert",
+            &body(json!({"vectors":[{"id":"a","values":[1.0,0.0,0.0]}]})),
+        );
+        assert_eq!(s, 200);
+        let (s, _) = store.op(
+            "t2",
+            "abcdefghijklmnopqrstuvwxyz",
+            3,
+            "cosine",
+            "insert",
+            &body(json!({"vectors":[{"id":"a","values":[1.0,0.0,0.0]}]})),
+        );
+        assert_eq!(s, 200);
+        let (s, _) = store.op("t1", "abcdefghijklmnopqrstuvwxyz", 3, "cosine", "info", b"");
+        assert_eq!(s, 200);
+    }
+
+    #[test]
+    fn full_cache_does_not_evict_in_flight_index() {
+        let (_dir, store) = store();
+        let first = store.index("t1", "idx-000", 3, Metric::Cosine).unwrap();
+        let _in_flight = lock_recoverable(&first.inner);
+        for i in 1..MAX_OPEN_CONNS {
+            store
+                .index("t1", &format!("idx-{i:03}"), 3, Metric::Cosine)
+                .unwrap();
+        }
+        assert_eq!(lock_recoverable(&store.conns).len(), MAX_OPEN_CONNS);
+
+        store.index("t1", "idx-new", 3, Metric::Cosine).unwrap();
+        let conns = lock_recoverable(&store.conns);
+        assert!(conns.len() <= MAX_OPEN_CONNS);
+        assert!(conns.contains_key("t1/idx-000"));
+    }
+
+    #[test]
+    fn cosine_100k_unfiltered_query_uses_vec0_knn_plan() {
+        let (_dir, store) = store();
+        let ix = store
+            .index("t1", "abcdefghijklmnopqrstuvwxyz", 3, Metric::Cosine)
+            .unwrap();
+        {
+            let ix = lock_recoverable(&ix.inner);
+            ix.conn
+                .execute_batch(
+                    "WITH RECURSIVE seq(x) AS (
+                       SELECT 1
+                       UNION ALL SELECT x+1 FROM seq WHERE x < 100000
+                     )
+                     INSERT INTO ids(vid, vals)
+                     SELECT 'v' || x, x'0000803f0000000000000000' FROM seq;
+                     INSERT INTO vecs(rowid, embedding)
+                     SELECT rowid, x'0000803f0000000000000000' FROM ids;",
+                )
+                .unwrap();
+        }
+
+        let (s, out) = store.op(
+            "t1",
+            "abcdefghijklmnopqrstuvwxyz",
+            3,
+            "cosine",
+            "query",
+            &body(json!({"vector":[1.0,0.0,0.0],"topK":10})),
+        );
+        assert_eq!(s, 200);
+        assert_eq!(out["count"], 10);
+
+        let ix = store
+            .index("t1", "abcdefghijklmnopqrstuvwxyz", 3, Metric::Cosine)
+            .unwrap();
+        let ix = lock_recoverable(&ix.inner);
+        let mut stmt = ix
+            .conn
+            .prepare(&format!("EXPLAIN QUERY PLAN {VEC0_KNN_SQL}"))
+            .unwrap();
+        let query_json = serde_json::to_string(&[1.0f32, 0.0, 0.0]).unwrap();
+        let plan: Vec<String> = stmt
+            .query_map(params![query_json, 10i64], |r| r.get::<_, String>(3))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert!(
+            plan.iter()
+                .any(|detail| detail.contains("SCAN vecs VIRTUAL TABLE INDEX 0:3")),
+            "plan: {plan:?}"
+        );
     }
 
     #[test]
