@@ -106,7 +106,7 @@ let deleteAttempted = false
 async function cleanup() {
   if (!deleteAttempted) {
     deleteAttempted = true
-    await spawnOf(['delete', '--profile', 'runtime-e2e', '--worker', worker]).catch(() => {})
+    await spawnOf(['delete', '--profile', 'runtime-e2e', '--worker', worker, '--yes']).catch(() => {})
   }
   if (process.env.OF_E2E_KEEP !== '1') rmSync(tmp, { recursive: true, force: true })
 }

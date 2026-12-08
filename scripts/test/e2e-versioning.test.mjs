@@ -22,8 +22,8 @@ test("e2e-versioning.sh covers the whole version lifecycle", () => {
     ["promote", /of promote --root \/data --worker "\$WORKER" "\$V2"/],
     ["rollback", /of rollback --root \/data "\$WORKER" "\$V1"/],
     ["dry-run prune", /of versions prune --root \/data "\$WORKER" --dry-run --max-age-days 1/],
-    ["real prune", /of versions prune --root \/data "\$WORKER" --max-age-days 1/],
-    ["count prune", /of versions prune --root \/data "\$WORKER" --max-count 1/],
+    ["real prune", /of versions prune --root \/data "\$WORKER" --max-age-days 1 --yes/],
+    ["count prune", /of versions prune --root \/data "\$WORKER" --max-count 1 --yes/],
     ["share", /of versions share --root \/data --worker "\$WORKER" --ttl-seconds 60/],
   ];
   for (const [name, pattern] of steps) {

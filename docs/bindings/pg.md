@@ -87,7 +87,7 @@ of pg update edge-pg --read-only --profile prod
 of pg update edge-pg --read-write --endpoint https://pg2.example.com \
   --tenant-slug tenant-prod --profile prod
 printf '%s\n' "$NEW_PG_TOKEN" | of pg credential edge-pg --profile prod
-of pg delete edge-pg --profile prod
+of pg delete edge-pg --profile prod --yes
 ```
 
 Tokens are read from stdin only and are never printed back. `create` requires

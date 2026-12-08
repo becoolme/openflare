@@ -148,6 +148,8 @@ USAGE:
             [--instance <id>] [--action <pause|resume|restart|terminate>]
             [--params <json>] [--event-type <t>] [--payload <json>] [--tenant <id>]
   of wfop [--profile <p>] --worker <name> --workflow <name> --op <create|get|action|delete|sendEvent>  (control plane)
+  of metrics --root <dir>                        (Prometheus text off the mgmt socket)
+  of queue-metrics --root <dir> (--queue-id <26 chars> | --queue-name <name> [--tenant <id>])
 ";
 
 /// `of` / `of --help`: the everyday commands only. The full reference
@@ -262,6 +264,7 @@ const BARE_FLAGS: &[&str] = &[
     "--dry-run",
     "--null-empty",
     "--json",
+    "--yes",
     "--pipe",
     "--follow",
     "--strict",
@@ -371,6 +374,7 @@ async fn run(args: Vec<String>) -> Result<(), String> {
     if matches!(args.get(1).map(String::as_str), Some("--help" | "-h")) {
         return print_command_help(cmd);
     }
+    confirm_destructive(&args)?;
     match cmd {
         "--version" | "-V" | "version" => {
             // `OF_RELEASE_TAG` is stamped at release-build time by
@@ -528,10 +532,15 @@ async fn run(args: Vec<String>) -> Result<(), String> {
                 }
                 // Stored policy: print it, or apply a partial update.
                 Some("retention") => {
+                    let auto = args.iter().any(|a| a == "--auto");
+                    let no_auto = args.iter().any(|a| a == "--no-auto");
+                    if auto && no_auto {
+                        return Err("use either --auto or --no-auto, not both".into());
+                    }
                     let update = of_local::RetentionUpdate {
-                        enabled: if args.iter().any(|a| a == "--no-auto") {
+                        enabled: if no_auto {
                             Some(false)
-                        } else if args.iter().any(|a| a == "--auto") {
+                        } else if auto {
                             Some(true)
                         } else {
                             None
@@ -667,6 +676,10 @@ async fn run(args: Vec<String>) -> Result<(), String> {
         "do-snapshot" => cmd_do_admin(&args[1..], "snapshot"),
         "do-migrate" => cmd_do_admin(&args[1..], "migrate"),
         "do-failover-fence" => cmd_do_admin(&args[1..], "failover-fence"),
+        // Hidden machine-readable command tree. Kept out of HELP/USAGE so it
+        // does not become part of the user-facing surface; the docs drift test
+        // reads it through `--markdown`.
+        "__catalog" => cmd_catalog(&args[1..]),
         "key" => {
             let root = root_of(&args[1..])?;
             let l = OfLocal::open(&root).map_err(|e| e.to_string())?;
@@ -682,6 +695,67 @@ async fn run(args: Vec<String>) -> Result<(), String> {
         }
         _ => Err(unknown_command(cmd)),
     }
+}
+
+/// Hidden `of __catalog`: publish the parsed command tree for docs drift and
+/// tooling. `--markdown` emits the block embedded in `docs/cli-reference.md`.
+fn cmd_catalog(args: &[String]) -> Result<(), String> {
+    let json = args.iter().any(|a| a == "--json");
+    let markdown = args.iter().any(|a| a == "--markdown");
+    if args.iter().any(|a| a != "--json" && a != "--markdown") || (json && markdown) {
+        return Err("usage: of __catalog --json|--markdown".into());
+    }
+    if markdown {
+        print!("{}", of_local::cli_catalog::to_markdown(USAGE));
+        return Ok(());
+    }
+    if json {
+        let out = of_local::cli_catalog::to_json(USAGE).map_err(|e| e.to_string())?;
+        println!("{out}");
+        return Ok(());
+    }
+    Err("usage: of __catalog --json|--markdown".into())
+}
+
+/// Destructive commands must be confirmed with `--yes` unless a person
+/// answers an interactive prompt. Non-TTY stdin and `--json` never imply
+/// consent. A read-only `--dry-run` of prune/time-travel stays allowed.
+fn confirm_destructive(args: &[String]) -> Result<(), String> {
+    let Some(command) = of_local::cli_catalog::destructive_command(args) else {
+        if args.iter().any(|a| a == "--yes")
+            && args
+                .first()
+                .is_some_and(|cmd| usage_commands().contains(&cmd.as_str()))
+        {
+            return Err("--yes only applies to destructive commands".into());
+        }
+        return Ok(());
+    };
+    if args.iter().any(|a| a == "--yes") {
+        return Ok(());
+    }
+    if args.iter().any(|a| a == "--dry-run")
+        && matches!(command.as_str(), "versions prune" | "d1 time-travel")
+    {
+        return Ok(());
+    }
+    if !args.iter().any(|a| a == "--json") && std::io::IsTerminal::is_terminal(&std::io::stdin()) {
+        use std::io::Write;
+        eprint!("of {command} is destructive; type 'yes' to continue: ");
+        let _ = std::io::stderr().flush();
+        let mut answer = String::new();
+        std::io::stdin()
+            .read_line(&mut answer)
+            .map_err(|e| format!("read confirmation: {e}"))?;
+        if answer.trim() == "yes" {
+            return Ok(());
+        }
+        return Err(format!("of {command} aborted"));
+    }
+    Err(format!(
+        "of {command} is destructive; pass --yes to confirm \
+         (stdin is not a terminal or --json is set)"
+    ))
 }
 
 /// Top-level command names, as they appear in USAGE (`  of <name> ...`).
@@ -723,6 +797,12 @@ fn print_command_help(cmd: &str) -> Result<(), String> {
     match command_usage(cmd) {
         Some(u) => {
             print!("USAGE:\n{u}");
+            if of_local::cli_catalog::is_destructive(cmd) {
+                print!(
+                    "  --yes  confirm this destructive command (required when stdin is not a \
+                     terminal or --json is set)\n"
+                );
+            }
             Ok(())
         }
         None => Err(unknown_command(cmd)),
@@ -2888,7 +2968,7 @@ const KV_VALUE_OPTIONS: &[&str] = &[
     "--ttl",
     "--metadata",
 ];
-const KV_BARE_OPTIONS: &[&str] = &["--json"];
+const KV_BARE_OPTIONS: &[&str] = &["--json", "--yes"];
 
 fn split_resource_option(token: &str) -> (&str, bool) {
     match token.split_once('=') {
@@ -2946,6 +3026,11 @@ fn validate_resource_option_syntax_repeatable(
             continue;
         }
         let (name, has_inline_value) = split_resource_option(token);
+        // Destructive commands are confirmed once at dispatch; individual
+        // resource parsers must not reject the confirmation flag.
+        if name == "--yes" {
+            continue;
+        }
         if bare_options.contains(&name) {
             if has_inline_value {
                 return Err(format!("{name} does not take a value"));
@@ -2990,7 +3075,7 @@ fn validate_resource_action_options(
             continue;
         }
         let (name, _) = split_resource_option(token);
-        if matches!(name, "--profile" | "--json") || allowed.contains(&name) {
+        if matches!(name, "--profile" | "--json" | "--yes") || allowed.contains(&name) {
             continue;
         }
         return Err(format!("{name} is not valid for {usage}"));
@@ -3794,7 +3879,7 @@ const R2_VALUE_OPTIONS: &[&str] = &[
     "--metadata",
     "--wait-ms",
 ];
-const R2_BARE_OPTIONS: &[&str] = &["--json", "--pipe"];
+const R2_BARE_OPTIONS: &[&str] = &["--json", "--yes", "--pipe"];
 
 fn r2_option_args(args: &[String]) -> &[String] {
     resource_option_args(args)
@@ -4219,7 +4304,7 @@ const D1_VALUE_OPTIONS: &[&str] = &[
     "--format",
     "--null-value",
 ];
-const D1_BARE_OPTIONS: &[&str] = &["--json", "--dry-run", "--null-empty"];
+const D1_BARE_OPTIONS: &[&str] = &["--json", "--yes", "--dry-run", "--null-empty"];
 const D1_REPEATABLE_OPTIONS: &[&str] = &["--migration", "--table"];
 
 fn d1_option_args(args: &[String]) -> &[String] {
@@ -6609,7 +6694,7 @@ const QUEUE_VALUE_OPTIONS: &[&str] = &[
     "--batch-size",
     "--visibility-timeout-ms",
 ];
-const QUEUE_BARE_OPTIONS: &[&str] = &["--json"];
+const QUEUE_BARE_OPTIONS: &[&str] = &["--json", "--yes"];
 const QUEUE_MESSAGE_MAX_BYTES: usize = 128_000;
 const QUEUE_MAX_DELAY_SECS: u32 = 86_400;
 const QUEUE_MAX_BATCH_SIZE: u32 = 100;
