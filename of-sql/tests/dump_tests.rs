@@ -6,6 +6,13 @@
 //! Miniflare's `dumpSql` answers for the same fixture. Keeping the exact
 //! bytes here means a Rust-side change cannot silently drift from the
 //! format Cloudflare's runtime produces.
+//!
+//! One deliberate divergence: workerd encodes a real newline/CR as the
+//! literal text `\n`/`\r` and restores it with `replace()`, which corrupts
+//! values that already contain those two characters. This implementation
+//! emits `char(10)`/`char(13)` concatenation instead so the export is
+//! round-trip safe (issue #343); `round_trip_preserves_escaped_text` below
+//! pins that guarantee.
 
 use std::time::{Duration, Instant};
 
@@ -66,7 +73,7 @@ const GOLDEN: &[&str] = &[
     "PRAGMA defer_foreign_keys=TRUE;",
     "CREATE TABLE plain (id INTEGER PRIMARY KEY, t TEXT, r REAL, b BLOB, n);",
     "INSERT INTO \"plain\" (\"id\",\"t\",\"r\",\"b\",\"n\") VALUES(1,'it''s',1.5,X'00ff10',NULL);",
-    "INSERT INTO \"plain\" (\"id\",\"t\",\"r\",\"b\",\"n\") VALUES(2,replace(replace('line1\\nline2\\rend','\\r',char(13)),'\\n',char(10)),9e999,X'','x');",
+    "INSERT INTO \"plain\" (\"id\",\"t\",\"r\",\"b\",\"n\") VALUES(2,'line1'||char(10)||'line2'||char(13)||'end',9e999,X'','x');",
     "INSERT INTO \"plain\" (\"id\",\"t\",\"r\",\"b\",\"n\") VALUES(3,'',-9e999,NULL,42);",
     "CREATE TABLE IF NOT EXISTS \"Quoted \"\"T\"\"\" (id INTEGER PRIMARY KEY AUTOINCREMENT, \"select\" TEXT);",
     "INSERT INTO \"Quoted \"\"T\"\"\" (\"id\",\"select\") VALUES(1,'a');",
@@ -126,6 +133,58 @@ fn dump_executes_back_into_a_fresh_database() {
 
     let after = e
         .query_batch_sync(&[stmt(SELECT_ROWS)], &ctx(), ResultsFormat::RowsAndColumns)
+        .unwrap();
+    assert_eq!(
+        serde_json::to_value(&before[0].results).unwrap(),
+        serde_json::to_value(&after[0].results).unwrap()
+    );
+}
+
+#[test]
+fn round_trip_preserves_escaped_text() {
+    let tmp = tempfile::tempdir().unwrap();
+    let e = open(&tmp);
+    batch(
+        &e,
+        &[
+            "CREATE TABLE rt (id INTEGER PRIMARY KEY, s TEXT)",
+            // Real LF next to a literal two-character `\n`.
+            "INSERT INTO rt VALUES (1, 'real'||char(10)||'newline and literal '||char(92)||'n')",
+            // Real CR next to a literal two-character `\r`.
+            "INSERT INTO rt VALUES (2, 'real'||char(13)||'cr and literal '||char(92)||'r')",
+            // NUL inside TEXT: emitted raw it would end SQLite's tokenizer.
+            "INSERT INTO rt VALUES (3, 'nul'||char(0)||'inside')",
+            // Invalid UTF-8 must survive byte-for-byte (not lossy-decoded).
+            "INSERT INTO rt VALUES (4, CAST(X'80ff00' AS TEXT))",
+        ],
+    )
+    .unwrap();
+    let before = e
+        .query_batch_sync(
+            &[stmt("SELECT id, hex(s) AS h FROM rt ORDER BY id")],
+            &ctx(),
+            ResultsFormat::RowsAndColumns,
+        )
+        .unwrap();
+    let script = dump(&e);
+    assert!(script.contains("char(10)"), "{script}");
+    assert!(script.contains("char(13)"), "{script}");
+    assert!(script.contains("char(0)"), "{script}");
+    assert!(script.contains("CAST(X'80ff00' AS TEXT)"), "{script}");
+
+    batch(&e, &["DROP TABLE rt"]).unwrap();
+    let restore: Vec<&str> = script
+        .split('\n')
+        .filter(|l| !l.is_empty() && *l != "PRAGMA defer_foreign_keys=TRUE;")
+        .collect();
+    batch(&e, &restore).unwrap();
+
+    let after = e
+        .query_batch_sync(
+            &[stmt("SELECT id, hex(s) AS h FROM rt ORDER BY id")],
+            &ctx(),
+            ResultsFormat::RowsAndColumns,
+        )
         .unwrap();
     assert_eq!(
         serde_json::to_value(&before[0].results).unwrap(),
