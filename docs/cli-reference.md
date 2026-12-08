@@ -1,8 +1,10 @@
-# CLI reference (placeholder)
+# CLI reference
 
-A fuller `of` CLI reference will be added by the CLI work. This page
-only lists commands that exist on the current tree — the usage string in
-`of-local/src/bin/of.rs` is the source of truth.
+The command catalog below is generated from the `of` usage table in
+`of-local/src/bin/of.rs` and checked by the `cli_contract` integration test, so
+a command or flag that is added to the CLI without updating this page fails
+CI. The prose after the catalog covers cross-command behaviour; per-command
+details live in the binding pages.
 
 Ops talk to `of serve` over its management unix socket while it is
 live; with serve down they open the root directly (the writer lock
@@ -35,90 +37,147 @@ system temp cleanup — acceptable for dev and standalone-on-macOS, which
 is the only place relocation triggers (production cells run at `/data`,
 well inside the budget).
 
-```text
-of init --root <dir> --cell <id> --tenant <id> [--mode capnp|stub]
-         [--facade-dist <dir>] [--workerd <path>] [--ingress-listen <addr>]
-         [--enable-containers --container-egress-interceptor-image <ref@sha256:...>]
-of serve --root <dir> [--supervise] [--of-host-bin <p>] [--of-provider-bin <p>]
-of deploy --root <dir> <worker_dir>
-of deploy --preview --root <dir> <worker_dir>
-of deploy [--config-sandbox node|worker] --root <dir> <worker_dir>
-of deploy --url <http://host:port> --token-file <p> <worker_dir>   (standalone management endpoint)
-of deploy [--profile <name>] [--site <plane-api>] [--token-file <p>] [--cell <id>] [--team <id>] <worker_dir>   (control plane)
-of check [--env <name>] [--var K:V]… [--tag <t>] [--config-sandbox node|worker] <worker_dir>
-of promote --root <dir> [--worker <name|workerId>] <version_id>
-of rollback --root <dir> <worker> <version_id>
-of rollback [--profile <p>] --worker <name> <version_id>   (control plane)
-of hostnames add --root <dir> <worker> <hostname>
-of hostnames rm  --root <dir> <worker> <hostname>
-of hostnames ls  --root <dir> <worker>
-of hostnames add|rm|ls [--profile <p>] --worker <name> [hostname]   (control plane)
-of delete [--profile <p>] --worker <name>                 (control plane)
-of status [--profile <p>] --worker <name>                 (control plane)
-of logs [--profile <p>] --worker <name> [--limit <n>]   (control plane)
-of kv namespace list|create|delete [args] [--profile <name>]
-of kv key list (--namespace-id <id> | --namespace <title|id>) [--prefix <p>] [--cursor <c>] [--limit <n>] [--wait-ms <n>]
-of kv key get|delete <key> (--namespace-id <id> | --namespace <title|id>) [--wait-ms <n>]
-of kv key put <key> [value] (--namespace-id <id> | --namespace <title|id>) [--path <f|->]
-                             [--expiration <unix-s>] [--expiration-ttl|--ttl <s>] [--metadata <json>]
-                             [--wait-ms <n>] [--profile <name>]
-of kv bulk put|delete [json-file|-] (--namespace-id <id> | --namespace <title|id>) [--wait-ms <n>]
-of r2 bucket list|create|delete [args] [--profile <name>]   (delete accepts [--wait-ms <n>])
-of r2 object list --bucket <name> [--prefix <p>] [--cursor <c>] [--limit <n>] [--delimiter <d>] [--wait-ms <n>]
-of r2 object head (<key> --bucket <name>|<bucket>/<key>) [--wait-ms <n>]
-of r2 object get (<key> --bucket <name>|<bucket>/<key>) [--output <f|->|--file <f|->|--pipe] [--wait-ms <n>]
-of r2 object put (<key> --bucket <name>|<bucket>/<key>) [body] [--file <f|->|--pipe]
-                             [--content-type <type>] [--metadata <json>] [--wait-ms <n>]
-of r2 object delete (<key> [key...] --bucket <name>|<bucket>/<key>) [--wait-ms <n>]
-of d1 list|create|delete [args] [--profile <name>]   (delete accepts [--wait-ms <n>])
-of d1 query|execute (<name|database-id> | --database-id <id>) [--sql <sql>|--command <sql>|--file <f|->] [--params <json-array>]
-of d1 migrations list|status (<name|database-id> | --database-id <id>)
-of d1 migrations apply (<name|database-id> | --database-id <id>) [--file <json|->] [--migration <name=path>]... [--config <wrangler-file>] [--env <name>]
-of d1 migrations create <name|binding> <message> [--config <wrangler-file>] [--env <name>]
-of d1 promote (<name|database-id> | --database-id <id>) [--expected-epoch <n> --expected-lsn <n>]
-             [--generation <gen-hex.sqlite>] [--writer-addr <url>] [--reason <text>]
-of d1 time-travel (<name|database-id> | --database-id <id>) (--at <unix-ms> | --timestamp <unix-s|rfc3339> | --bookmark <bm>) [--dry-run] [--wait-ms <n>]
-of d1 promotions|stats (<name|database-id> | --database-id <id>)
-of d1 info (<name|database-id> | --database-id <id>)           (metadata + live stats)
-of queues list|create|delete [args] [--profile <name>]   (create accepts [--delivery-delay-seconds|--delivery-delay-secs <n>]; delete accepts [--wait-ms <n>])
-of queues update <name|queue-id> (--delivery-delay-seconds|--delivery-delay-secs) <n>
-of queues send <name|queue-id> [body] [--file <f|->] [--content-type text|json|bytes] [--delay-secs <n>] [--wait-ms <n>]
-of queues consumer http add <name|queue-id> [--max-retries <n>|--message-retries <n>] [--dead-letter-queue <name>] [--wait-ms <n>]
-of queues consumer http remove <name|queue-id> [--wait-ms <n>]
-of queues pull <name|queue-id> [--batch-size <n>] [--visibility-timeout-ms <n>] [--wait-ms <n>]
-of queues ack <name|queue-id> --file <json|-> [--wait-ms <n>]
-of queues stats <name|queue-id>
-of k2 list|create|get|delete [args] [--wait-ms <n>] [--profile <name>]      (control plane)
-of secret put --root <dir> <secret_ref>        (standalone; value on stdin)
-of secret rm  --root <dir> <secret_ref>
-of secret ls  --root <dir>
-of secret put [--profile <p>] --worker <name> <KEY>   (control plane; value on stdin; --name also accepted)
-of secret rm  [--profile <p>] --worker <name> <KEY>
-of secret ls  [--profile <p>] --worker <name>
-of secret bulk [--profile <p>] --worker <name> [file|-] [--format json|dotenv]
-of status  --root <dir>
-of versions --root <dir> <worker>
-of versions list --root <dir> <worker>
-of versions list [--profile <p>] --worker <name>           (control plane)
-of versions prune --root <dir> [<worker>] [--dry-run] [--max-age-days <n>] [--max-count <n>]
-of versions retention --root <dir> [--auto|--no-auto] [--max-age-days <n>] [--max-count <n>]
-of versions share --root <dir> [--worker <name|workerId>] [--ttl-seconds <n>] <version_id>
-of renew   --root <dir>
-of key     --root <dir>                        (print trusted public key)
-of health  --root <dir>                        (mgmt /healthz → exit code)
-of probe   --url <http://host:port/path> | --file <path>
-of do-snapshot --root <dir> --worker <name> --class <uniqueKey> --tenant <id>
-of do-migrate  --root <dir> --worker <name> --class <uniqueKey> --tenant <id> --target-epoch <n>
-of worker-id --root <dir> <name|workerId>      (print workerId, one line)
-of do-key    --root <dir> <name|workerId> <className>  (print class uniqueKey)
-of workflows --root <dir> <name|workerId>      (print declared workflows JSON)
-of workflows list|upsert|delete|stats|instances [args] [--profile <name>]   (control plane)
-of durable-objects list|transfer|rename|delete|stats|instances [args] [--profile <name>]   (control plane)
-of wfop --root <dir> --worker <name|id> --workflow <name> --op <create|get|action|delete|sendEvent>
-         [--instance <id>] [--action <pause|resume|restart|terminate>]
-         [--params <json>] [--event-type <t>] [--payload <json>] [--tenant <id>]
-of wfop [--profile <p>] --worker <name> --workflow <name> --op <create|get|action|delete|sendEvent>  (control plane)
-```
+<!-- BEGIN OF CLI CATALOG -->
+_Generated from the `of` usage table. Do not edit by hand; run_
+_`cargo run -p of-local --bin of -- __catalog --markdown` and replace this block._
+
+| Command | Flags |
+| --- | --- |
+| `of analytics query` | `--file <value>` `--profile <value>` `--sql <value>` `--wait-ms <value>` (default: `10000`) |
+| `of artifact verify` | `--json` |
+| `of build` | `--config-sandbox <node\|worker>` (default: `node`) `--env <value>` `--format <openflare-artifact>` `--json` `--name <value>` `--output <value>` `--tag <value>` `--var <value>` |
+| `of check` | `--config-sandbox <node\|worker>` (default: `node`) `--env <value>` `--json` `--tag <value>` `--var <value>` |
+| `of containers create` | `--auto-domain` `--credential <value>` `--env <value>` `--environment <value>` `--image <value>` `--instance <value>` (default: `basic`) `--port <value>` `--project <value>` `--replicas <value>` `--restart-policy <always\|onFailure>` `--secret <value>` `--volume <value>` |
+| `of containers delete` (destructive) | `--profile <value>` `--purge-volumes` `--yes` |
+| `of containers deployments` | `--profile <value>` |
+| `of containers info` | `--profile <value>` |
+| `of containers list` | `--profile <value>` |
+| `of containers logs` | `--level <value>` `--limit <value>` `--profile <value>` `--q <value>` |
+| `of containers restart` | `--profile <value>` |
+| `of containers rollback` | `--deployment <value>` `--profile <value>` |
+| `of containers templates` | `--profile <value>` |
+| `of d1 create` | `--profile <value>` |
+| `of d1 delete` (destructive) | `--profile <value>` `--yes` |
+| `of d1 execute` | `--command <value>` `--database-id <value>` `--file <value>` `--params <value>` `--profile <value>` `--sql <value>` `--wait-ms <value>` (default: `10000`) |
+| `of d1 export` | `--database-id <value>` `--mode <full\|schema\|data>` (default: `full`) `--output <value>` `--table <value>` `--wait-ms <value>` (default: `10000`) |
+| `of d1 import` (destructive) | `--database-id <value>` `--file <value>` `--format <sql\|csv>` (default: `sql`) `--null-empty` `--null-value <value>` `--table <value>` `--wait-ms <value>` (default: `10000`) `--yes` |
+| `of d1 info` | `--database-id <value>` |
+| `of d1 list` | `--profile <value>` |
+| `of d1 migrations apply` (destructive) | `--config <value>` `--database-id <value>` `--env <value>` `--file <value>` `--migration <value>` `--profile <value>` `--wait-ms <value>` (default: `10000`) `--yes` |
+| `of d1 migrations create` | `--config <value>` `--env <value>` |
+| `of d1 migrations list` | `--database-id <value>` |
+| `of d1 migrations status` | `--database-id <value>` |
+| `of d1 promote` | `--database-id <value>` `--expected-epoch <value>` `--expected-lsn <value>` `--generation <value>` `--profile <value>` `--reason <value>` `--wait-ms <value>` (default: `10000`) `--writer-addr <value>` |
+| `of d1 promotions` | `--database-id <value>` |
+| `of d1 query` | `--command <value>` `--database-id <value>` `--file <value>` `--params <value>` `--profile <value>` `--sql <value>` `--wait-ms <value>` (default: `10000`) |
+| `of d1 stats` | `--database-id <value>` |
+| `of d1 time-travel` (destructive) | `--at <value>` `--bookmark <value>` `--database-id <value>` `--dry-run` `--profile <value>` `--timestamp <value>` `--wait-ms <value>` (default: `10000`) `--yes` |
+| `of delete` (destructive) | `--profile <value>` `--worker <value>` `--yes` |
+| `of deploy` | `--cell <value>` `--config-sandbox <node\|worker>` (default: `node`) `--dry-run` `--env <value>` `--json` `--name <value>` `--preview` `--profile <value>` `--root <value>` `--secrets-file <value>` `--site <value>` `--tag <value>` `--team <value>` `--token-file <value>` `--url <value>` `--var <value>` |
+| `of dev` | `--allow-unpinned-workerd` `--env <value>` `--facade-dist <value>` `--listen <value>` `--no-color` `--no-logs` `--no-watch` `--of-host-bin <value>` `--of-provider-bin <value>` `--of-sql-bin <value>` `--stub` `--verbose` `--workerd <value>` |
+| `of do-failover-fence` | `--class <value>` `--expect-epoch <value>` `--reserved-for <value>` `--root <value>` `--tenant <value>` `--worker <value>` |
+| `of do-key` | `--root <value>` |
+| `of do-migrate` | `--class <value>` `--root <value>` `--target-epoch <value>` `--tenant <value>` `--worker <value>` |
+| `of do-snapshot` | `--class <value>` `--root <value>` `--tenant <value>` `--worker <value>` |
+| `of doctor` | `--env <value>` `--json` `--root <value>` `--strict` |
+| `of durable-objects delete` (destructive) | `--profile <value>` `--yes` |
+| `of durable-objects instances` | `--profile <value>` |
+| `of durable-objects list` | `--profile <value>` |
+| `of durable-objects rename` (destructive) | `--profile <value>` `--yes` |
+| `of durable-objects stats` | `--profile <value>` |
+| `of durable-objects transfer` (destructive) | `--profile <value>` `--yes` |
+| `of flagship delete` (destructive) | `--profile <value>` `--yes` |
+| `of flagship get` | `--profile <value>` |
+| `of flagship list` | `--profile <value>` |
+| `of flagship publish` | `--profile <value>` |
+| `of flagship put` | `--profile <value>` |
+| `of health` | `--root <value>` |
+| `of hostnames add` | `--profile <value>` `--root <value>` `--worker <value>` |
+| `of hostnames ls` | `--profile <value>` `--root <value>` `--worker <value>` |
+| `of hostnames rm` (destructive) | `--profile <value>` `--root <value>` `--worker <value>` `--yes` |
+| `of hyperdrive create` | `--profile <value>` |
+| `of hyperdrive credential` | `--profile <value>` |
+| `of hyperdrive delete` (destructive) | `--profile <value>` `--yes` |
+| `of hyperdrive get` | `--profile <value>` |
+| `of hyperdrive list` | `--profile <value>` |
+| `of init` | `--cell <value>` `--container-egress-interceptor-image <value>` `--dev-allow-same-device-durability` `--enable-containers` `--facade-dist <value>` `--ingress-listen <value>` `--mode <capnp\|stub>` `--root <value>` `--tenant <value>` `--workerd <value>` |
+| `of k2 create` | `--profile <value>` `--wait-ms <value>` (default: `10000`) |
+| `of k2 delete` (destructive) | `--profile <value>` `--wait-ms <value>` (default: `10000`) `--yes` |
+| `of k2 get` | `--profile <value>` `--wait-ms <value>` (default: `10000`) |
+| `of k2 list` | `--profile <value>` `--wait-ms <value>` (default: `10000`) |
+| `of key` | `--root <value>` |
+| `of kv bulk delete` (destructive) | `--namespace <value>` `--namespace-id <value>` `--profile <value>` `--wait-ms <value>` (default: `10000`) `--yes` |
+| `of kv bulk put` | `--namespace <value>` `--namespace-id <value>` `--profile <value>` `--wait-ms <value>` (default: `10000`) |
+| `of kv key delete` (destructive) | `--namespace <value>` `--namespace-id <value>` `--profile <value>` `--wait-ms <value>` (default: `10000`) `--yes` |
+| `of kv key get` | `--namespace <value>` `--namespace-id <value>` `--profile <value>` `--wait-ms <value>` (default: `10000`) |
+| `of kv key list` | `--cursor <value>` `--limit <value>` `--namespace <value>` `--namespace-id <value>` `--prefix <value>` `--profile <value>` `--wait-ms <value>` (default: `10000`) |
+| `of kv key put` | `--expiration <value>` `--expiration-ttl <value>` `--metadata <value>` `--namespace <value>` `--namespace-id <value>` `--path <value>` `--profile <value>` `--ttl <value>` `--wait-ms <value>` (default: `10000`) |
+| `of kv namespace create` | `--profile <value>` |
+| `of kv namespace delete` (destructive) | `--profile <value>` `--yes` |
+| `of kv namespace list` | `--profile <value>` |
+| `of login` | `--browser` `--cell <value>` `--console-url <value>` `--profile <value>` `--site <value>` `--team <value>` `--token-file <value>` `--url <value>` |
+| `of logout` | `--profile <value>` |
+| `of logs` | `--follow` `--json` `--level <value>` `--limit <value>` (default: `100`) `--profile <value>` `--root <value>` `--since <value>` `--worker <value>` |
+| `of metrics` | `--root <value>` |
+| `of pg create` | `--profile <value>` |
+| `of pg credential` | `--profile <value>` |
+| `of pg delete` (destructive) | `--profile <value>` `--yes` |
+| `of pg get` | `--profile <value>` |
+| `of pg list` | `--profile <value>` |
+| `of pg update` | `--profile <value>` |
+| `of probe` | `--file <value>` `--url <value>` |
+| `of profiles` | - |
+| `of promote` | `--root <value>` `--worker <value>` |
+| `of queue-metrics` | `--queue-id <value>` `--queue-name <value>` `--root <value>` `--tenant <value>` |
+| `of queues ack` | `--file <value>` `--profile <value>` `--wait-ms <value>` (default: `10000`) |
+| `of queues consumer http add` | `--dead-letter-queue <value>` `--max-retries <value>` (default: `3`) `--message-retries <value>` `--profile <value>` `--wait-ms <value>` (default: `10000`) |
+| `of queues consumer http remove` | `--profile <value>` `--wait-ms <value>` (default: `10000`) |
+| `of queues create` | `--profile <value>` |
+| `of queues delete` (destructive) | `--profile <value>` `--wait-ms <value>` (default: `10000`) `--yes` |
+| `of queues list` | `--profile <value>` |
+| `of queues pull` | `--batch-size <value>` (default: `5`) `--profile <value>` `--visibility-timeout-ms <value>` (default: `30000`) `--wait-ms <value>` (default: `10000`) |
+| `of queues send` | `--content-type <text\|json\|bytes>` (default: `text`) `--delay-secs <value>` `--file <value>` `--wait-ms <value>` (default: `10000`) |
+| `of queues stats` | `--profile <value>` |
+| `of queues update` | `--delivery-delay-seconds <value>` `--delivery-delay-secs <value>` `--profile <value>` |
+| `of r2 bucket create` | `--profile <value>` |
+| `of r2 bucket delete` (destructive) | `--profile <value>` `--wait-ms <value>` (default: `10000`) `--yes` |
+| `of r2 bucket list` | `--profile <value>` |
+| `of r2 object delete` (destructive) | `--bucket <value>` `--profile <value>` `--wait-ms <value>` (default: `10000`) `--yes` |
+| `of r2 object get` | `--bucket <value>` `--file <value>` `--output <value>` `--pipe` `--profile <value>` `--wait-ms <value>` (default: `10000`) |
+| `of r2 object head` | `--bucket <value>` `--profile <value>` `--wait-ms <value>` (default: `10000`) |
+| `of r2 object list` | `--bucket <value>` `--cursor <value>` `--delimiter <value>` `--limit <value>` `--prefix <value>` `--profile <value>` `--wait-ms <value>` (default: `10000`) |
+| `of r2 object put` | `--bucket <value>` `--content-type <value>` `--file <value>` `--metadata <value>` `--pipe` `--profile <value>` `--wait-ms <value>` (default: `10000`) |
+| `of renew` | `--root <value>` |
+| `of rollback` | `--profile <value>` `--root <value>` `--worker <value>` |
+| `of secret bulk` | `--format <json\|dotenv>` `--profile <value>` `--worker <value>` |
+| `of secret ls` | `--profile <value>` `--root <value>` `--worker <value>` |
+| `of secret put` | `--profile <value>` `--root <value>` `--worker <value>` |
+| `of secret rm` (destructive) | `--profile <value>` `--root <value>` `--worker <value>` `--yes` |
+| `of secrets-store delete` (destructive) | `--profile <value>` `--yes` |
+| `of secrets-store list` | `--profile <value>` |
+| `of secrets-store publish` | `--profile <value>` |
+| `of secrets-store put` | `--profile <value>` |
+| `of serve` | `--mgmt-tcp-listen <value>` `--mgmt-tcp-token-file <value>` `--of-host-bin <value>` `--of-provider-bin <value>` `--of-sql-bin <value>` `--root <value>` `--supervise` |
+| `of status` | `--profile <value>` `--root <value>` `--worker <value>` |
+| `of upgrade` | `--check` `--force` |
+| `of vectorize create` | `--profile <value>` |
+| `of vectorize delete` (destructive) | `--profile <value>` `--yes` |
+| `of vectorize list` | `--profile <value>` |
+| `of versions` | `--root <value>` |
+| `of versions list` | `--profile <value>` `--root <value>` `--worker <value>` |
+| `of versions prune` (destructive) | `--dry-run` `--max-age-days <value>` `--max-count <value>` `--root <value>` `--yes` |
+| `of versions retention` | `--auto` `--max-age-days <value>` `--max-count <value>` `--no-auto` `--root <value>` |
+| `of versions share` | `--root <value>` `--ttl-seconds <value>` (default: `86400`) `--worker <value>` |
+| `of wfop` | `--action <value>` `--event-type <value>` `--instance <value>` `--op <value>` `--params <value>` `--payload <value>` `--profile <value>` `--root <value>` `--tenant <value>` `--worker <value>` `--workflow <value>` |
+| `of whoami` | `--profile <value>` |
+| `of worker-id` | `--root <value>` |
+| `of workflows` | `--root <value>` |
+| `of workflows delete` (destructive) | `--profile <value>` `--yes` |
+| `of workflows instances` | `--profile <value>` |
+| `of workflows list` | `--profile <value>` |
+| `of workflows stats` | `--profile <value>` |
+| `of workflows upsert` | `--profile <value>` |
+<!-- END OF CLI CATALOG -->
 
 ## Control-plane login and profiles
 
@@ -286,8 +345,13 @@ so keys and values beginning with hyphens can be written or read. Wrangler's
 supported: these commands operate on the selected remote control-plane
 cell/team context, not on a local wrangler project binding. OpenFlare likewise
 uses direct title/id resolution rather than Cloudflare account binding lookup.
-Destructive namespace/key deletes do not prompt; `of` is non-interactive and
-machine-first, so there is no `--force`/`--skip-confirmation` mode.
+Destructive commands (deletes, removes, renames/transfers, non-dry-run
+`versions prune`, `d1 time-travel`, `d1 import`, and `d1 migrations apply`)
+require explicit confirmation with `--yes` when stdin is not a terminal or
+when `--json` is set. On an interactive terminal the CLI asks for `yes`
+instead. `--yes` is rejected on non-destructive commands, and the read-only
+`--dry-run` forms of prune and time-travel do not require it. There is no
+`--force`/`--skip-confirmation` alias.
 
 Namespace catalog output keeps the plane's stable snake_case rows inside
 `{"namespaces": [...]}` rather than Cloudflare's `{id,title}` array. Creating
@@ -674,7 +738,7 @@ Same-worker rename and delete are also explicit lifecycle operations:
 
 ```sh
 of durable-objects rename --worker <worker> --from <oldClass> --to <newClass>
-of durable-objects delete --worker <worker> --class <class>
+of durable-objects delete --worker <worker> --class <class> --yes
 ```
 
 Rename carries the same `uniqueKey` forward. Delete uses the plane's direct
@@ -792,7 +856,7 @@ existing control-plane secret. Secret uploads use the plane's per-key API, so
 a failed multi-secret deploy can leave earlier keys updated; retrying the same
 deploy is idempotent.
 
-Two root-level ops are implemented but not in the usage banner:
+Two root-level ops are machine-oriented diagnostics and print raw text/JSON:
 
 ```text
 of metrics       --root <dir>                    (Prometheus text off the mgmt socket)

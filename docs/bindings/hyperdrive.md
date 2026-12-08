@@ -272,7 +272,7 @@ of hyperdrive get edge-db --profile prod
 printf '%s
 ' "$NEW_PGPASSWORD" | of hyperdrive credential edge-db \
   --user app_user --profile prod
-of hyperdrive delete edge-db --profile prod
+of hyperdrive delete edge-db --profile prod --yes
 ```
 
 Passwords are read from stdin only and are never printed back. `create`
