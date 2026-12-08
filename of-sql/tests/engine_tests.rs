@@ -314,7 +314,38 @@ fn vacuum_all_forms_denied() {
     // T33: VACUUM entirely banned (internal Attach{''} is indistinguishable from the user's ATTACH)
     assert!(batch(&e, &["VACUUM INTO '/tmp/escape.db'"]).is_err());
     assert!(batch(&e, &["VACUUM"]).is_err());
+    assert!(batch(&e, &["vacuum;"]).is_err());
     assert!(batch(&e, &["vacuum main"]).is_err());
+    assert!(batch(&e, &["  VACUUM INTO 'x'"]).is_err());
+    assert!(batch(&e, &["/*c*/ VACUUM"]).is_err());
+    assert!(batch(&e, &["-- c\nVACUUM"]).is_err());
+    // Every statement of a multi-statement entry is checked, not only the first.
+    let err = batch(&e, &["SELECT 1; VACUUM"]).unwrap_err();
+    assert!(err.to_string().contains("VACUUM is disabled"), "{err}");
+    let err = batch(&e, &["SELECT 1;\n/*c*/ vacuum INTO 'x'"]).unwrap_err();
+    assert!(err.to_string().contains("VACUUM is disabled"), "{err}");
+}
+
+#[test]
+fn vacuum_word_in_values_and_identifiers_is_not_the_statement() {
+    let tmp = tempfile::tempdir().unwrap();
+    let e = open(&tmp);
+    assert!(batch(&e, &["SELECT 'vacuum'"]).is_ok());
+    assert!(batch(
+        &e,
+        &["CREATE TABLE vacuum_log (id INTEGER PRIMARY KEY, name TEXT)"]
+    )
+    .is_ok());
+    assert!(batch(
+        &e,
+        &["INSERT INTO vacuum_log (name) VALUES ('Dyson Vacuum')"]
+    )
+    .is_ok());
+    assert!(batch(
+        &e,
+        &["SELECT name FROM vacuum_log WHERE name LIKE '%vacuum%'"]
+    )
+    .is_ok());
 }
 
 // ---------- limits and timeout ----------
