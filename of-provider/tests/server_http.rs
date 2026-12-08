@@ -4,7 +4,7 @@
 
 mod support;
 
-use of_provider::ai::{AiService, LogBackend};
+use of_provider::ai::{AiService, LogBackend, OpenAiCompatBackend};
 use of_provider::cursor::CursorSigner;
 use of_provider::desired::MemoryDesiredStore;
 use of_provider::kv::{self, MemoryKvProvider};
@@ -1057,6 +1057,70 @@ async fn ai_models_get_reaches_dispatch() {
     let (status, _, _) =
         http_request(socket, "GET", &path("run"), &header_ref(&headers), &[]).await;
     assert_eq!(status, 405);
+
+    let _ = shutdown.send(());
+}
+
+/// An upstream that sends JSON headers and then stalls the body must
+/// not pin the request's tenant and global dispatch permits: the
+/// provider answers 504 and the guard body releases both slots once the
+/// error response has been read.
+#[tokio::test]
+async fn ai_stalled_json_body_times_out_and_releases_permits() {
+    let endpoint = spawn_stalling_upstream(
+        "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: 4096\r\n\r\n",
+    )
+    .await;
+
+    let mut svc = perm_service(vec![BindingDesired::Ai(AiBinding {
+        name: "AI".to_string(),
+        permissions: BindingPermissions {
+            read: true,
+            write: false,
+        },
+    })]);
+    // The fixture starts with the default 64 tenant / 512 global slots;
+    // those are the counts the timeout must restore.
+    let tenant_permits = svc.permits.clone();
+    let global_permits = svc.global_permits.clone();
+    Arc::get_mut(&mut svc).unwrap().ai = Some(Arc::new(AiService {
+        backend: Arc::new(
+            OpenAiCompatBackend::new(endpoint, None, std::time::Duration::from_millis(200))
+                .unwrap(),
+        ),
+        model_map: std::collections::BTreeMap::new(),
+        include_usage: false,
+        sse_idle: std::time::Duration::from_secs(1),
+    }));
+    let (socket, shutdown) = spawn_tenant(svc).await;
+
+    let binding = of_provider::identity::binding_id(WORKER, "AI");
+    let mut headers = standard_headers(&binding, WORKER, VERSION, DIGEST, "AI", 7);
+    headers.push(("cf-consn-model-id".to_string(), "test-model".to_string()));
+    headers.push(("content-type".to_string(), "application/json".to_string()));
+    let path = format!("/internal/bindings/v1/ai/{WORKER}~AI/run");
+    let body = serde_json::to_vec(&serde_json::json!({
+        "inputs": {"messages": [{"role": "user", "content": "hi"}]}
+    }))
+    .unwrap();
+
+    let (status, _, body) = http_post(socket, &path, &header_ref(&headers), &body).await;
+    assert_eq!(status, 504, "body: {}", String::from_utf8_lossy(&body));
+    let err: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(err["errors"][0]["code"], 5004);
+
+    // The response is read to EOF by http_post; allow the guard body's
+    // final poll to release both permits before asserting.
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+    while tenant_permits.available_permits() != 64 || global_permits.available_permits() != 512 {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "permits not released: tenant={} global={}",
+            tenant_permits.available_permits(),
+            global_permits.available_permits()
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
 
     let _ = shutdown.send(());
 }

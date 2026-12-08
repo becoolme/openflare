@@ -365,7 +365,7 @@ fn strip_comment_lines(sql: &str) -> Vec<u8> {
 /// and comments. Transaction control is deliberately rejected on the user path:
 /// the engine owns the surrounding transaction and a user COMMIT/ROLLBACK would
 /// otherwise end it early and defeat whole-batch atomicity.
-fn first_sql_keyword(sql: &str) -> Option<&str> {
+pub(crate) fn first_sql_keyword(sql: &str) -> Option<&str> {
     let bytes = sql.as_bytes();
     let mut i = 0usize;
     loop {
@@ -1466,6 +1466,18 @@ impl RusqliteEngine {
                 if !has_statement {
                     continue;
                 }
+                if security::looks_like_vacuum(statement_sql) {
+                    crate::qstats::record_error_sourced(
+                        &self.database_id,
+                        statement_sql,
+                        ctx.query_source,
+                        crate::qstats::ErrorClass::Other,
+                    );
+                    failed = Some(EngineError::Message(
+                        "not authorized: VACUUM is disabled".into(),
+                    ));
+                    break 'batch;
+                }
                 if statement_count > 0
                     && q.params.as_deref().is_some_and(|params| !params.is_empty())
                 {
@@ -2119,8 +2131,10 @@ pub enum DumpMode {
     Data,
 }
 
-/// Optional shaping of a dump. The default (Full, no table filter) is
-/// exactly the workerd `dumpSql` byte shape pinned by the golden vectors.
+/// Optional shaping of a dump. The default (Full, no table filter) keeps
+/// the workerd `dumpSql` statement shape pinned by the golden vectors;
+/// control characters in TEXT are emitted as round-trip-safe `char()`
+/// concatenation (see `dump_quote`).
 #[derive(Debug, Clone, Copy)]
 pub struct DumpOptions<'a> {
     pub mode: DumpMode,
@@ -2464,10 +2478,10 @@ fn dump_cell(v: rusqlite::types::ValueRef<'_>) -> String {
         ValueRef::Null => "NULL".into(),
         ValueRef::Integer(i) => i.to_string(),
         ValueRef::Real(f) => dump_real(f),
-        // shell.c.in output_quoted_escaped_string: a literal newline/CR
-        // cannot be embedded in a dump line, so they are written as
-        // `\n`/`\r` and restored with replace(...,char(10|13)).
-        ValueRef::Text(t) => dump_quote(&String::from_utf8_lossy(t)),
+        // Text may hold invalid UTF-8 (SQLite stores TEXT bytes verbatim);
+        // those values are emitted as a byte-exact CAST instead of being
+        // lossy-decoded.
+        ValueRef::Text(t) => dump_text(t),
         ValueRef::Blob(b) => {
             let mut s = String::with_capacity(3 + b.len() * 2);
             s.push_str("X'");
@@ -2490,33 +2504,48 @@ fn dump_real(f: f64) -> String {
     }
 }
 
-fn dump_quote(text: &str) -> String {
-    let mut lf = false;
-    let mut cr = false;
-    let mut quoted = String::with_capacity(text.len() + 2);
-    quoted.push('\'');
-    for ch in text.chars() {
-        match ch {
-            '\'' => quoted.push_str("''"),
-            '\n' => {
-                lf = true;
-                quoted.push_str("\\n");
+fn dump_text(bytes: &[u8]) -> String {
+    match std::str::from_utf8(bytes) {
+        Ok(text) => dump_quote(text),
+        Err(_) => {
+            let mut s = String::with_capacity(17 + bytes.len() * 2);
+            s.push_str("CAST(X'");
+            for byte in bytes {
+                s.push_str(&format!("{byte:02x}"));
             }
-            '\r' => {
-                cr = true;
-                quoted.push_str("\\r");
-            }
-            _ => quoted.push(ch),
+            s.push_str("' AS TEXT)");
+            s
         }
     }
-    quoted.push('\'');
-    if cr {
-        quoted = format!("replace({quoted},'\\r',char(13))");
+}
+
+/// Quote a TEXT value so the dump re-imports it byte-for-byte.
+///
+/// Newline, carriage return and NUL cannot be embedded in a dump line as
+/// literal bytes (NUL also ends SQLite's tokenizer), so they are emitted as
+/// `char(10)`, `char(13)` and `char(0)` joined with `||`. Unlike shell.c's
+/// `\n`/`\r` escape + `replace()` form, concatenation has no escape sequence
+/// to collide with: a value that already contains the literal two-character
+/// text `\n` stays that text on re-import.
+fn dump_quote(text: &str) -> String {
+    let mut segments: Vec<String> = Vec::new();
+    let mut literal = String::new();
+    for ch in text.chars() {
+        match ch {
+            '\'' => literal.push_str("''"),
+            '\n' | '\r' | '\0' => {
+                if !literal.is_empty() {
+                    segments.push(format!("'{}'", std::mem::take(&mut literal)));
+                }
+                segments.push(format!("char({})", ch as u32));
+            }
+            _ => literal.push(ch),
+        }
     }
-    if lf {
-        quoted = format!("replace({quoted},'\\n',char(10))");
+    if !literal.is_empty() || segments.is_empty() {
+        segments.push(format!("'{literal}'"));
     }
-    quoted
+    segments.join("||")
 }
 
 fn value_to_json(v: rusqlite::types::ValueRef) -> Result<serde_json::Value, EngineError> {

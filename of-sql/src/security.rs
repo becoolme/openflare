@@ -505,29 +505,17 @@ fn authorize_internal(ctx: AuthContext) -> Authorization {
     }
 }
 
-/// `VACUUM` statement-text precheck: strip line comments + collapse whitespace, then match in lowercase.
+/// `VACUUM` statement-text precheck: only the statement's first keyword is
+/// inspected, so string literals and identifiers that merely contain the word
+/// ("Robot Vacuum", `vacuum_log`) stay legal. Leading whitespace and comments
+/// are skipped by the tokenizer, so `/*c*/ VACUUM` is still caught.
 /// T33 decided to [ban VACUUM entirely] (deviating from section 3, which allowed bare VACUUM): bundled 3.53.2's
 /// authorizer has no VACUUM action code; a bare VACUUM was observed to go internally through
 /// `Attach{filename:""}`, indistinguishable at the authorizer layer from the user's `ATTACH ''`,
 /// and ATTACH must be rejected wholesale -- so both VACUUM forms are banned, to be refined once replication lands.
 pub fn looks_like_vacuum(sql: &str) -> bool {
-    let normalized: String = sql
-        .lines()
-        .map(|l| {
-            let t = l.trim_start();
-            if t.starts_with("--") {
-                ""
-            } else {
-                t
-            }
-        })
-        .collect::<Vec<_>>()
-        .join(" ")
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
-        .to_ascii_lowercase();
-    normalized.contains("vacuum")
+    crate::engine::first_sql_keyword(sql)
+        .is_some_and(|keyword| keyword.eq_ignore_ascii_case("vacuum"))
 }
 
 /// Deadline-aware progress handler: checks every ~10k VDBE ops,
