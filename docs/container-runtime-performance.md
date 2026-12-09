@@ -44,9 +44,11 @@ generator's own JSON output. Startup includes the harness's Docker CLI
 overhead, which is the same on both legs.
 
 fio uses direct I/O and invalidates the file cache between runs. Even so,
-gVisor can satisfy reads and fsync-off writes from its Sentry cache, so those
-rows are cache-sensitive. The fsync-on write rows are the disk-path
-comparison; do not read the random-read ratio as a raw device benchmark.
+gVisor can satisfy reads and fsync-off writes from its Sentry cache, and its
+container rootfs is served by the sandbox filesystem rather than the host
+disk. Those rows are cache-sensitive. The named-volume fsync-on write rows are
+the host-disk comparison; do not read the random-read or rootfs ratio as a raw
+device benchmark.
 
 The io_uring probe runs twice per runtime: once with the runner's exact
 security shape and once with `seccomp=unconfined`. The second run separates a
@@ -149,14 +151,70 @@ conclusions.
 ## CI
 
 `.github/workflows/runtime-bench.yml` installs a pinned gVisor release,
-registers `runsc` with `--network=host`, runs the quick harness, and uploads
-`bench-results/` as an artifact. It runs on manual dispatch and only on pull
-requests that touch the harness, its parser test, this page or the workflow
-itself. It is not a required check and does not run on every pull request.
+registers `runsc` with `--network=host --platform=systrap`, runs the quick
+harness, and uploads `bench-results/` as an artifact. It runs on manual
+dispatch and only on pull requests that touch the harness, its parser test or
+the workflow itself. It is not a required check and does not run on every pull
+request.
 
 ## Results from CI
 
-<!-- CI_RESULTS -->
+The first run is a **quick-mode** benchmark on a GitHub-hosted
+`ubuntu-24.04` runner (Azure), with 4 vCPU of an AMD EPYC 7763, 15.9 GiB RAM,
+Docker 28.0.4, overlay2 on extfs, and gVisor `release-20261207.1` installed
+with `--platform=systrap`. The same host and images ran both legs. Hosted
+runners are noisy and quick mode is short, so use these numbers to sanity
+check the harness and the shape of the gap, not to set a default.
+
+### Throughput and latency
+
+| Workload | Metric | runc | runsc | runsc / runc |
+| --- | --- | --- | --- | --- |
+| PostgreSQL pgbench TPC-B | TPS | 1132 | 375.3 | 0.332 |
+| PostgreSQL pgbench TPC-B | latency p50 / p95 / p99 (ms) | 2.931 / 4.932 / 19.16 | 6.319 / 45.81 / 48.26 | 2.156 / 9.288 / 2.519 |
+| PostgreSQL pgbench select-only | TPS | 6050 | 1936 | 0.320 |
+| PostgreSQL pgbench select-only | latency p50 / p95 / p99 (ms) | 0.434 / 0.865 / 1.348 | 1.134 / 1.695 / 44.95 | 2.613 / 1.960 / 33.349 |
+| HTTP, keep-alive | requests/s | 13290 | 2267 | 0.171 |
+| HTTP, keep-alive | p99 latency (ms) | 46.52 | 63.64 | 1.368 |
+| HTTP, connection close | requests/s | 5298 | 1280 | 0.242 |
+| HTTP, connection close | p99 latency (ms) | 43.32 | 62.95 | 1.453 |
+| nginx startup to first TCP connect | p50 / p95 (ms) | 177.1 / 188.0 | 290.4 / 300.6 | 1.640 |
+| Idle nginx | host RSS (MiB) | 15.84 | 77.38 | 4.886 |
+
+The PostgreSQL tail is the largest latency gap: TPC-B p95 is 45.8 ms under
+runsc against 4.9 ms under runc, and select-only p99 is 45.0 ms against
+1.3 ms. Median TPS is roughly a third of runc, and the HTTP keep-alive case
+is about a sixth. Startup is around 1.6x and one idle sandbox holds about
+61 MiB more RSS than one idle container.
+
+### Disk I/O, selected rows
+
+| fio test | runc | runsc | runsc / runc |
+| --- | --- | --- | --- |
+| 4k random read, volume | 7109 IOPS | 67949 IOPS | 9.558 |
+| 4k random write, volume | 12435 IOPS | 58760 IOPS | 4.726 |
+| 1M sequential write, volume | 508.4 MiB/s | 6900 MiB/s | 13.572 |
+| 4k random write, fsync on, volume | 4822 IOPS | 3663 IOPS | 0.760 |
+| 1M sequential write, fsync on, volume | 491.5 MiB/s | 484.8 MiB/s | 0.986 |
+| 1M sequential write, fsync on, rootfs | 495.6 MiB/s | 6457 MiB/s | 13.029 |
+
+Only the fsync-on named-volume rows reach the host disk in a comparable way;
+the others are answering from the gVisor Sentry cache or its sandbox-backed
+rootfs. On the disk path, large sequential writes are effectively at parity
+and random writes with fsync are somewhat slower. The complete 24-row fio
+table and the raw observations are in the workflow artifact.
+
+### Compatibility
+
+With the runner's default Docker seccomp profile, `io_uring_setup` returns
+`EPERM` under both runtimes. With `seccomp=unconfined`, runc succeeds and
+runsc returns `ENOSYS` ("Function not implemented"). Images that require
+io_uring cannot run under runsc with the current gVisor release and this
+container shape.
+
+The complete report for this run is uploaded as the
+`runtime-bench-<run id>` artifact by `.github/workflows/runtime-bench.yml`.
+
 
 ## Known limits
 

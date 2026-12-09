@@ -305,8 +305,9 @@ export function renderMarkdown(results) {
     "- Latency percentiles in the PostgreSQL and HTTP workloads are measured by the load " +
       "generator on the server workload, not by a web dashboard.",
     "- fio uses direct I/O with cache invalidation. gVisor can still satisfy reads and " +
-      "fsync-off writes from the Sentry cache, so those rows are cache-sensitive; the " +
-      "fsync-on write rows are the disk-path comparison.",
+      "fsync-off writes from the Sentry cache, and its rootfs is sandbox-backed, so those " +
+      "rows are cache-sensitive; the named-volume fsync-on write rows are the disk-path " +
+      "comparison.",
     "- Failed runs are listed above and excluded from medians; the harness exits non-zero when a " +
       "workload has no successful sample for a requested runtime.",
   );

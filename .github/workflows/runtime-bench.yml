@@ -23,7 +23,6 @@ on:
     paths:
       - "scripts/bench/**"
       - "scripts/test/runtime-bench.test.mjs"
-      - "docs/container-runtime-performance.md"
       - ".github/workflows/runtime-bench.yml"
 
 permissions:
