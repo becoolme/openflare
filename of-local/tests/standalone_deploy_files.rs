@@ -136,6 +136,28 @@ fn stub_overlay_and_host_dir_overlay() {
 }
 
 #[test]
+fn sql_cap_overlay_defaults_to_engine_cap() {
+    // The overlay must pass OF_SQL_MAX_PAGE_COUNT through without changing
+    // the default when the operator leaves it unset.
+    let overlay = read("deploy/standalone/docker-compose.sql-cap.yml");
+    let engine = read("of-sql/src/engine.rs");
+    let default = engine
+        .lines()
+        .find_map(|l| {
+            l.trim()
+                .strip_prefix("pub const D1_DEFAULT_MAX_PAGE_COUNT: u32 = ")
+        })
+        .expect("engine declares D1_DEFAULT_MAX_PAGE_COUNT")
+        .trim_end_matches(';')
+        .replace('_', "");
+    assert!(
+        overlay.contains("  of-sql:")
+            && overlay.contains(&format!("\"${{OF_SQL_MAX_PAGE_COUNT:-{default}}}\"")),
+        "sql-cap overlay defaults OF_SQL_MAX_PAGE_COUNT to the engine default {default}"
+    );
+}
+
+#[test]
 fn readme_commands_match_compose_files() {
     let readme = read("deploy/standalone/README.md");
     // Every `-f <file>` referenced in README code blocks must exist.

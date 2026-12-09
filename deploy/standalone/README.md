@@ -357,18 +357,12 @@ state are never regenerated). `of-init` compose service: edit its
 max_page_count` of 2,621,440 pages at 4 KiB), matching Cloudflare D1's
 per-database limit. To change it, set `OF_SQL_MAX_PAGE_COUNT` (in pages,
 at least 16; invalid values fall back to the default) on the `of-sql`
-service. The base compose file sets no environment for `of-sql`, so add
-it in an overlay:
-
-```yaml
-# deploy/standalone/docker-compose.sql-cap.yml
-services:
-  of-sql:
-    environment:
-      OF_SQL_MAX_PAGE_COUNT: "5242880" # 20 GiB at 4 KiB pages
-```
+service. The base compose file sets no environment for `of-sql`; the
+`docker-compose.sql-cap.yml` overlay passes the variable through (unset,
+it keeps the 10 GiB default):
 
 ```sh
+export OF_SQL_MAX_PAGE_COUNT=5242880 # 20 GiB at 4 KiB pages
 docker compose -f deploy/standalone/docker-compose.yml \
   -f deploy/standalone/docker-compose.sql-cap.yml up -d of-sql
 # or: COMPOSE_EXTRA="-f deploy/standalone/docker-compose.sql-cap.yml" deploy/standalone/up.sh
@@ -376,8 +370,9 @@ docker compose -f deploy/standalone/docker-compose.yml \
 
 - The value is read when a database is opened, so it only applies after
   the `of-sql` container is recreated. `docker compose restart` keeps the
-  old environment; use `up -d` as above. Keep passing the overlay on
-  every later `up`, or the next recreate drops the setting.
+  old environment; use `up -d` as above. Keep passing the overlay and
+  the variable on every later `up` (a `.env` file next to the compose
+  files works), or the next recreate drops the setting.
 - Recreating `of-sql` is a short D1 outage: queries fail until the
   container is healthy again. Plan it like an `of-sql` upgrade.
 - Raising the cap is safe. Lowering it below a database's current size
