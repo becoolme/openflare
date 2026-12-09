@@ -23,12 +23,15 @@ use tokio::process::Command;
 pub(crate) mod standalone;
 
 const CHAIN: &str = "DOCKER-USER";
+const INPUT_CHAIN: &str = "INPUT";
+const IPV6_FORWARD_CHAIN: &str = "FORWARD";
 const COMMENT: &str = "of-container-agent-tenant-isolation";
-const BRIDGE_OUTPUTS: [&str; 2] = ["br+", "docker0"];
+const BRIDGE_OUTPUTS: [&str; 3] = ["br+", "docker0", "ofn+"];
 
 #[derive(Clone, Debug)]
 pub struct HostFirewall {
     program: PathBuf,
+    ip6_program: PathBuf,
     command_timeout: Duration,
 }
 
@@ -42,30 +45,32 @@ impl HostFirewall {
     pub fn new() -> Self {
         Self {
             program: PathBuf::from("/usr/sbin/iptables"),
+            ip6_program: PathBuf::from("/usr/sbin/ip6tables"),
             command_timeout: Duration::from_secs(3),
         }
     }
 
-    /// Ensure every desired tenant bridge has both isolation rules and remove
-    /// owned rules for bridges that are no longer desired. Unknown or foreign
-    /// rules are never adopted or deleted, even if they carry a similar shape.
+    /// Ensure every desired tenant bridge has all isolation rules (DOCKER-USER
+    /// bridge + deny-range drops, INPUT host-namespace isolation, and IPv6
+    /// drops) and remove owned rules for bridges that are no longer desired.
+    /// Unknown or foreign rules are never adopted or deleted.
     pub async fn reconcile_interfaces(&self, interfaces: &BTreeSet<String>) -> io::Result<()> {
         for interface in interfaces {
             validate_bridge_interface(interface)?;
         }
-        let desired = desired_rule_specs(interfaces);
-        let existing = self.owned_rules().await?;
-        for spec in desired.iter().filter(|spec| !existing.contains(*spec)) {
-            self.insert_rule(spec).await?;
-        }
-        let desired_canonical: BTreeSet<String> =
-            desired.iter().map(|spec| canonical(spec)).collect();
-        for spec in existing
-            .iter()
-            .filter(|spec| !desired_canonical.contains(&canonical(spec)))
-        {
-            self.delete_rule(spec).await?;
-        }
+        self.reconcile_chain(&self.program, CHAIN, &desired_rule_specs(interfaces))
+            .await?;
+        self.reconcile_chain_ordered(
+            &self.program,
+            INPUT_CHAIN,
+            &desired_input_rule_specs(interfaces),
+        )
+        .await?;
+        let ipv6_specs = desired_ipv6_rule_specs(interfaces);
+        self.reconcile_chain(&self.ip6_program, INPUT_CHAIN, &ipv6_specs)
+            .await?;
+        self.reconcile_chain(&self.ip6_program, IPV6_FORWARD_CHAIN, &ipv6_specs)
+            .await?;
         Ok(())
     }
 
@@ -75,41 +80,116 @@ impl HostFirewall {
     /// in the window between network creation and the next cleanup scan.
     pub async fn ensure_interface(&self, interface: &str) -> io::Result<()> {
         validate_bridge_interface(interface)?;
-        let existing = self.owned_rules().await?;
-        for output in BRIDGE_OUTPUTS {
-            let spec = rule_spec(interface, output);
-            if !existing.contains(&spec) {
-                self.insert_rule(&spec).await?;
-            }
+        let one = BTreeSet::from([interface.to_string()]);
+        self.ensure_chain(&self.program, CHAIN, &desired_rule_specs(&one))
+            .await?;
+        self.ensure_chain_ordered(
+            &self.program,
+            INPUT_CHAIN,
+            &desired_input_rule_specs(&one),
+        )
+        .await?;
+        let ipv6_specs = desired_ipv6_rule_specs(&one);
+        self.ensure_chain(&self.ip6_program, INPUT_CHAIN, &ipv6_specs)
+            .await?;
+        self.ensure_chain(&self.ip6_program, IPV6_FORWARD_CHAIN, &ipv6_specs)
+            .await?;
+        Ok(())
+    }
+
+    async fn reconcile_chain(
+        &self,
+        program: &PathBuf,
+        chain: &str,
+        desired: &BTreeSet<Vec<String>>,
+    ) -> io::Result<()> {
+        let existing = self.owned_rules(program, chain).await?;
+        for spec in desired.iter().filter(|spec| !existing.contains(*spec)) {
+            self.insert_rule(program, chain, spec).await?;
+        }
+        let desired_canonical: BTreeSet<String> =
+            desired.iter().map(|spec| canonical(spec)).collect();
+        for spec in existing
+            .iter()
+            .filter(|spec| !desired_canonical.contains(&canonical(spec)))
+        {
+            self.delete_rule(program, chain, spec).await?;
         }
         Ok(())
     }
 
-    async fn owned_rules(&self) -> io::Result<BTreeSet<Vec<String>>> {
+    async fn reconcile_chain_ordered(
+        &self,
+        program: &PathBuf,
+        chain: &str,
+        desired: &[Vec<String>],
+    ) -> io::Result<()> {
+        let existing = self.owned_rules(program, chain).await?;
+        for spec in desired.iter().filter(|spec| !existing.contains(*spec)) {
+            self.insert_rule(program, chain, spec).await?;
+        }
+        let desired_canonical: BTreeSet<String> =
+            desired.iter().map(|spec| canonical(spec)).collect();
+        for spec in existing
+            .iter()
+            .filter(|spec| !desired_canonical.contains(&canonical(spec)))
+        {
+            self.delete_rule(program, chain, spec).await?;
+        }
+        Ok(())
+    }
+
+    async fn ensure_chain(
+        &self,
+        program: &PathBuf,
+        chain: &str,
+        desired: &BTreeSet<Vec<String>>,
+    ) -> io::Result<()> {
+        let existing = self.owned_rules(program, chain).await?;
+        for spec in desired.iter().filter(|spec| !existing.contains(*spec)) {
+            self.insert_rule(program, chain, spec).await?;
+        }
+        Ok(())
+    }
+
+    async fn ensure_chain_ordered(
+        &self,
+        program: &PathBuf,
+        chain: &str,
+        desired: &[Vec<String>],
+    ) -> io::Result<()> {
+        let existing = self.owned_rules(program, chain).await?;
+        for spec in desired.iter().filter(|spec| !existing.contains(*spec)) {
+            self.insert_rule(program, chain, spec).await?;
+        }
+        Ok(())
+    }
+
+    async fn owned_rules(&self, program: &PathBuf, chain: &str) -> io::Result<BTreeSet<Vec<String>>> {
         let output = self
-            .run(&["-w".to_string(), "-S".to_string(), CHAIN.to_string()])
+            .run(program, &["-w".to_string(), "-S".to_string(), chain.to_string()])
             .await?;
         if !output.status.success() {
-            return Err(command_error("iptables list DOCKER-USER", &output));
+            return Err(command_error(&format!("iptables list {chain}"), &output));
         }
         let stdout = String::from_utf8(output.stdout).map_err(|_| {
             io::Error::new(io::ErrorKind::InvalidData, "iptables output was not UTF-8")
         })?;
         Ok(stdout
             .lines()
-            .filter_map(parse_owned_rule)
+            .filter_map(|line| parse_owned_rule_for_chain(chain, line))
             .collect::<BTreeSet<_>>())
     }
 
-    async fn insert_rule(&self, spec: &[String]) -> io::Result<()> {
+    async fn insert_rule(&self, program: &PathBuf, chain: &str, spec: &[String]) -> io::Result<()> {
         let mut args = vec![
             "-w".to_string(),
             "-I".to_string(),
-            CHAIN.to_string(),
+            chain.to_string(),
             "1".to_string(),
         ];
         args.extend_from_slice(spec);
-        let output = self.run(&args).await?;
+        let output = self.run(program, &args).await?;
         if output.status.success() {
             Ok(())
         } else {
@@ -117,10 +197,10 @@ impl HostFirewall {
         }
     }
 
-    async fn delete_rule(&self, spec: &[String]) -> io::Result<()> {
-        let mut args = vec!["-w".to_string(), "-D".to_string(), CHAIN.to_string()];
+    async fn delete_rule(&self, program: &PathBuf, chain: &str, spec: &[String]) -> io::Result<()> {
+        let mut args = vec!["-w".to_string(), "-D".to_string(), chain.to_string()];
         args.extend_from_slice(spec);
-        let output = self.run(&args).await?;
+        let output = self.run(program, &args).await?;
         if output.status.success() {
             Ok(())
         } else {
@@ -128,10 +208,10 @@ impl HostFirewall {
         }
     }
 
-    async fn run(&self, args: &[String]) -> io::Result<std::process::Output> {
+    async fn run(&self, program: &PathBuf, args: &[String]) -> io::Result<std::process::Output> {
         tokio::time::timeout(
             self.command_timeout,
-            Command::new(&self.program).args(args).output(),
+            Command::new(program).args(args).output(),
         )
         .await
         .map_err(|_| {
@@ -182,8 +262,29 @@ fn desired_rule_specs(interfaces: &BTreeSet<String>) -> BTreeSet<Vec<String>> {
         for output in BRIDGE_OUTPUTS {
             out.insert(rule_spec(interface, output));
         }
+        for (cidr, _code) in of_config::egress::IPV4_DENY_RANGES {
+            out.insert(deny_cidr_rule_spec(interface, cidr));
+        }
     }
     out
+}
+
+/// Ordered INPUT rules for insertion with `-I INPUT 1`: DROP is inserted first
+/// and ACCEPT for RELATED,ESTABLISHED second so ACCEPT evaluates before DROP.
+fn desired_input_rule_specs(interfaces: &BTreeSet<String>) -> Vec<Vec<String>> {
+    let mut out = Vec::new();
+    for interface in interfaces {
+        out.push(input_drop_rule_spec(interface));
+        out.push(input_established_rule_spec(interface));
+    }
+    out
+}
+
+fn desired_ipv6_rule_specs(interfaces: &BTreeSet<String>) -> BTreeSet<Vec<String>> {
+    interfaces
+        .iter()
+        .map(|interface| input_drop_rule_spec(interface))
+        .collect()
 }
 
 fn rule_spec(interface: &str, output: &str) -> Vec<String> {
@@ -204,28 +305,136 @@ fn rule_spec(interface: &str, output: &str) -> Vec<String> {
     .collect()
 }
 
+fn deny_cidr_rule_spec(interface: &str, cidr: &str) -> Vec<String> {
+    [
+        "-i",
+        interface,
+        "-d",
+        cidr,
+        "-m",
+        "comment",
+        "--comment",
+        COMMENT,
+        "-j",
+        "DROP",
+    ]
+    .iter()
+    .map(|part| part.to_string())
+    .collect()
+}
+
+fn input_established_rule_spec(interface: &str) -> Vec<String> {
+    [
+        "-i",
+        interface,
+        "-m",
+        "conntrack",
+        "--ctstate",
+        "RELATED,ESTABLISHED",
+        "-m",
+        "comment",
+        "--comment",
+        COMMENT,
+        "-j",
+        "ACCEPT",
+    ]
+    .iter()
+    .map(|part| part.to_string())
+    .collect()
+}
+
+fn input_drop_rule_spec(interface: &str) -> Vec<String> {
+    [
+        "-i",
+        interface,
+        "-m",
+        "comment",
+        "--comment",
+        COMMENT,
+        "-j",
+        "DROP",
+    ]
+    .iter()
+    .map(|part| part.to_string())
+    .collect()
+}
+
 fn canonical(spec: &[String]) -> String {
     spec.join(" ")
 }
 
+#[cfg(test)]
 fn parse_owned_rule(line: &str) -> Option<Vec<String>> {
-    let rest = line.strip_prefix("-A DOCKER-USER ")?;
+    parse_owned_rule_for_chain(CHAIN, line)
+}
+
+fn parse_owned_rule_for_chain(chain: &str, line: &str) -> Option<Vec<String>> {
+    let prefix = format!("-A {chain} ");
+    let rest = line.strip_prefix(&prefix)?;
     let tokens: Vec<String> = rest.split_whitespace().map(str::to_string).collect();
-    if tokens.len() != 10
-        || tokens[0] != "-i"
-        || tokens[2] != "-o"
-        || !BRIDGE_OUTPUTS.contains(&tokens[3].as_str())
-        || tokens[4] != "-m"
-        || tokens[5] != "comment"
-        || tokens[6] != "--comment"
-        || tokens[7] != COMMENT
-        || tokens[8] != "-j"
-        || tokens[9] != "DROP"
-        || validate_bridge_interface(&tokens[1]).is_err()
+    // Shape 1: -i br-<12hex> -o <bridge> -m comment --comment <COMMENT> -j DROP
+    if tokens.len() == 10
+        && tokens[0] == "-i"
+        && validate_bridge_interface(&tokens[1]).is_ok()
+        && tokens[2] == "-o"
+        && BRIDGE_OUTPUTS.contains(&tokens[3].as_str())
+        && tokens[4] == "-m"
+        && tokens[5] == "comment"
+        && tokens[6] == "--comment"
+        && tokens[7] == COMMENT
+        && tokens[8] == "-j"
+        && tokens[9] == "DROP"
     {
-        return None;
+        return Some(tokens);
     }
-    Some(tokens)
+    // Shape 2: -i br-<12hex> -d <cidr> -m comment --comment <COMMENT> -j DROP
+    if tokens.len() == 10
+        && tokens[0] == "-i"
+        && validate_bridge_interface(&tokens[1]).is_ok()
+        && tokens[2] == "-d"
+        && of_config::egress::IPV4_DENY_RANGES
+            .iter()
+            .any(|(cidr, _)| *cidr == tokens[3])
+        && tokens[4] == "-m"
+        && tokens[5] == "comment"
+        && tokens[6] == "--comment"
+        && tokens[7] == COMMENT
+        && tokens[8] == "-j"
+        && tokens[9] == "DROP"
+    {
+        return Some(tokens);
+    }
+    // Shape 3: -i br-<12hex> -m comment --comment <COMMENT> -j DROP
+    if tokens.len() == 8
+        && tokens[0] == "-i"
+        && validate_bridge_interface(&tokens[1]).is_ok()
+        && tokens[2] == "-m"
+        && tokens[3] == "comment"
+        && tokens[4] == "--comment"
+        && tokens[5] == COMMENT
+        && tokens[6] == "-j"
+        && tokens[7] == "DROP"
+    {
+        return Some(tokens);
+    }
+    // Shape 4: -i br-<12hex> -m conntrack --ctstate RELATED,ESTABLISHED -m comment --comment <COMMENT> -j ACCEPT
+    if tokens.len() == 12
+        && tokens[0] == "-i"
+        && validate_bridge_interface(&tokens[1]).is_ok()
+        && tokens[2] == "-m"
+        && tokens[3] == "conntrack"
+        && tokens[4] == "--ctstate"
+        && tokens[5] == "RELATED,ESTABLISHED"
+        && tokens[6] == "-m"
+        && tokens[7] == "comment"
+        && tokens[8] == "--comment"
+        && tokens[9] == COMMENT
+        && tokens[10] == "-j"
+        && tokens[11] == "ACCEPT"
+    {
+        return Some(tokens);
+    }
+    None
 }
 
 fn command_error(operation: &str, output: &std::process::Output) -> io::Error {
@@ -258,6 +467,15 @@ mod tests {
         let specs = desired_rule_specs(&interfaces());
         assert!(specs.contains(&rule_spec("br-0123456789ab", "br+")));
         assert!(specs.contains(&rule_spec("br-0123456789ab", "docker0")));
+        assert!(specs.contains(&rule_spec("br-0123456789ab", "ofn+")));
+        assert!(
+            specs.iter().any(|spec| spec.iter().any(|s| s == "169.254.0.0/16")),
+            "DOCKER-USER rules must block cloud IMDS 169.254.0.0/16"
+        );
+        assert!(
+            specs.iter().any(|spec| spec.iter().any(|s| s == "10.0.0.0/8")),
+            "DOCKER-USER rules must block RFC1918 10.0.0.0/8"
+        );
     }
 
     #[test]
@@ -275,5 +493,33 @@ mod tests {
             "-A DOCKER-USER -i br-0123456789ab -o br+ -m comment --comment other -j DROP"
         )
         .is_none());
+    }
+
+    #[test]
+    fn input_and_ipv6_rules_block_host_namespace_and_ipv6() {
+        let input_specs = desired_input_rule_specs(&interfaces());
+        assert_eq!(input_specs.len(), 2);
+        // DROP is inserted first, ACCEPT RELATED,ESTABLISHED second so ACCEPT lands at index 1.
+        assert_eq!(input_specs[0], input_drop_rule_spec("br-0123456789ab"));
+        assert_eq!(
+            input_specs[1],
+            input_established_rule_spec("br-0123456789ab")
+        );
+        assert_eq!(
+            parse_owned_rule_for_chain(
+                INPUT_CHAIN,
+                "-A INPUT -i br-0123456789ab -m conntrack --ctstate RELATED,ESTABLISHED -m comment --comment of-container-agent-tenant-isolation -j ACCEPT"
+            ),
+            Some(input_established_rule_spec("br-0123456789ab"))
+        );
+        assert_eq!(
+            parse_owned_rule_for_chain(
+                INPUT_CHAIN,
+                "-A INPUT -i br-0123456789ab -m comment --comment of-container-agent-tenant-isolation -j DROP"
+            ),
+            Some(input_drop_rule_spec("br-0123456789ab"))
+        );
+        let ipv6_specs = desired_ipv6_rule_specs(&interfaces());
+        assert!(ipv6_specs.contains(&input_drop_rule_spec("br-0123456789ab")));
     }
 }

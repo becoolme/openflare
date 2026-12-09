@@ -79,30 +79,82 @@ fn embedded_path() -> Result<PathBuf, LocalError> {
     for &b in EMBEDDED {
         h = (h ^ b as u64).wrapping_mul(0x100000001b3);
     }
-    let path = std::env::temp_dir()
-        .join("openflare")
-        .join(format!("of-bundler-{h:016x}"));
-    if !path.is_file() {
-        let dir = path.parent().unwrap();
-        std::fs::create_dir_all(dir).map_err(|_| LocalError::Worker("of-bundler cache"))?;
+    let dir = private_bundler_cache_dir()?;
+    let path = dir.join(format!("of-bundler-{h:016x}"));
+    if !verified_cached_bundler(&path) {
         let tmp = dir.join(format!(".of-bundler-{}", std::process::id()));
+        let _ = std::fs::remove_file(&tmp);
         {
-            let mut f =
-                std::fs::File::create(&tmp).map_err(|_| LocalError::Worker("of-bundler cache"))?;
-            f.write_all(EMBEDDED)
+            #[cfg(unix)]
+            let mut f = {
+                use std::os::unix::fs::OpenOptionsExt;
+                std::fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .mode(0o700)
+                    .open(&tmp)
+                    .map_err(|_| LocalError::Worker("of-bundler cache"))?
+            };
+            #[cfg(not(unix))]
+            let mut f = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&tmp)
                 .map_err(|_| LocalError::Worker("of-bundler cache"))?;
-        }
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o700))
+            f.write_all(EMBEDDED)
                 .map_err(|_| LocalError::Worker("of-bundler cache"))?;
         }
         // Atomic publish; a racing same-version helper is byte-identical.
         let _ = std::fs::rename(&tmp, &path);
         let _ = std::fs::remove_file(&tmp);
+        if !verified_cached_bundler(&path) {
+            return Err(LocalError::Worker("of-bundler cache verification failed"));
+        }
     }
     Ok(path)
+}
+
+fn private_bundler_cache_dir() -> Result<PathBuf, LocalError> {
+    #[cfg(unix)]
+    let uid = {
+        // SAFETY: geteuid(2) is always safe and has no preconditions.
+        unsafe { libc::geteuid() }
+    };
+    #[cfg(not(unix))]
+    let uid = 0u32;
+    let dir = std::env::temp_dir().join(format!("openflare-{uid}"));
+    std::fs::create_dir_all(&dir).map_err(|_| LocalError::Worker("of-bundler cache"))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let meta = std::fs::symlink_metadata(&dir)
+            .map_err(|_| LocalError::Worker("of-bundler cache"))?;
+        if meta.file_type().is_symlink() || !meta.is_dir() || meta.uid() != uid {
+            return Err(LocalError::Worker("of-bundler cache dir unsafe"));
+        }
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))
+            .map_err(|_| LocalError::Worker("of-bundler cache"))?;
+    }
+    Ok(dir)
+}
+
+fn verified_cached_bundler(path: &std::path::Path) -> bool {
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+        return false;
+    };
+    if meta.file_type().is_symlink() || !meta.is_file() || meta.len() != EMBEDDED.len() as u64 {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        // SAFETY: geteuid(2) is always safe and has no preconditions.
+        let uid = unsafe { libc::geteuid() };
+        if meta.uid() != uid || (meta.permissions().mode() & 0o022) != 0 {
+            return false;
+        }
+    }
+    std::fs::read(path).is_ok_and(|bytes| bytes == EMBEDDED)
 }
 
 /// Resolve the `of-bundler` helper (`$OF_BUNDLER`, embedded bytes,

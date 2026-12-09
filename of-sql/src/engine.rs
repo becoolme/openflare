@@ -121,6 +121,14 @@ pub const D1_RESULT_TOO_LARGE: &str =
 pub const D1_DUMP_MAX_BYTES: usize = 64 * 1024 * 1024;
 const D1_DUMP_TOO_LARGE: &str = "D1 dump exceeded the local 64 MiB export limit";
 
+/// Default `PRAGMA max_page_count` for every opened database: 10 GiB at
+/// SQLite's default 4096-byte page, matching Cloudflare D1's documented
+/// per-database size limit. `OF_SQL_MAX_PAGE_COUNT` overrides it (values
+/// below 16 or unparsable fall back to this default); the value is read
+/// when a database is opened, so a change takes effect after `of-sql`
+/// restarts.
+pub const D1_DEFAULT_MAX_PAGE_COUNT: u32 = 2_621_440;
+
 #[derive(Debug, Serialize, Deserialize)]
 pub struct Meta {
     pub served_by: String,
@@ -602,13 +610,24 @@ impl RusqliteEngine {
         // WAL tail is lost while the marker remains -> at claim time the missing data is trusted (fail
         // closed: switched to FULL; the cost is one fsync per commit, far below the object-store RTT of
         // synchronously uploading a segment). Dbs without persistence make no such promise and are untouched.
+        // Bound database growth and keep temporary B-trees in memory so a
+        // malicious query (e.g. zeroblob/recursive CTE) cannot exhaust host disk.
+        let max_pages: u32 = std::env::var("OF_SQL_MAX_PAGE_COUNT")
+            .ok()
+            .and_then(|v| v.parse::<u32>().ok())
+            .filter(|&n| n >= 16)
+            .unwrap_or(D1_DEFAULT_MAX_PAGE_COUNT);
         let init_sql = if wal_capture {
-            "PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0; PRAGMA synchronous=FULL;"
+            format!(
+                "PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0; PRAGMA synchronous=FULL; PRAGMA temp_store=MEMORY; PRAGMA max_page_count={max_pages};"
+            )
         } else {
-            "PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;"
+            format!(
+                "PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA temp_store=MEMORY; PRAGMA max_page_count={max_pages};"
+            )
         };
         let init = conn
-            .execute_batch(init_sql)
+            .execute_batch(&init_sql)
             .and_then(|_| conn.execute_batch(DEDUP_DDL));
         let page_size = conn
             .query_row("PRAGMA page_size", [], |r| r.get::<_, u32>(0))

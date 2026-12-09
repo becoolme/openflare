@@ -622,6 +622,14 @@ pub fn active_sessions() -> f64 {
         .unwrap_or(0.0)
 }
 
+/// The throwaway PG16 listens on loopback, which the pgproxy dialer
+/// rejects by default. Opt this test process in once, before the
+/// proxy is built, mirroring the of-provider pgproxy integration tests.
+fn allow_loopback_pg_origin() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| std::env::set_var("OF_ALLOW_PRIVATE_PG_ORIGIN", "1"));
+}
+
 /// pgproxy on its own runtime (the test body is blocking). Returns the
 /// bound port; the serve task is spawned onto `rt`.
 pub fn spawn_pgproxy(
@@ -633,6 +641,7 @@ pub fn spawn_pgproxy(
     omit: &[&str],
     creds_path: PathBuf,
 ) -> u16 {
+    allow_loopback_pg_origin();
     let desired = signed_desired_store(dir, spec, digest, bindings, omit);
     let creds = Arc::new(PgCredentialStore::new(creds_path));
     let proxy = PgProxy::new(

@@ -1428,9 +1428,8 @@ fn gather_bundled(
         let bytes = match scanned.remove(&rel) {
             Some(b) => b,
             // External resolved inside a scan-excluded tree
-            // (`node_modules/`) — read it straight off disk.
-            None => std::fs::read(worker_dir.join(&rel))
-                .map_err(|_| LocalError::Worker("external module"))?,
+            // (`node_modules/`) — reject symlinks and paths escaping worker_dir.
+            None => read_confined_external(worker_dir, &rel)?,
         };
         // Two different files emitted under the same specifier would
         // silently overwrite — fail closed instead.
@@ -1450,6 +1449,24 @@ fn gather_bundled(
     // `main`'s name).
     meta.modules.insert(main, "esModule".into());
     Ok(out)
+}
+
+/// Read an external module resolved inside `worker_dir` (e.g. `node_modules/`),
+/// refusing symlinks and any path that escapes the canonicalized `worker_dir`.
+fn read_confined_external(worker_dir: &Path, rel: &str) -> Result<Vec<u8>, LocalError> {
+    let root_canon =
+        std::fs::canonicalize(worker_dir).map_err(|_| LocalError::Worker("external module"))?;
+    let full = worker_dir.join(rel);
+    let meta =
+        std::fs::symlink_metadata(&full).map_err(|_| LocalError::Worker("external module"))?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return Err(LocalError::Worker("external module symlink forbidden"));
+    }
+    let canon = std::fs::canonicalize(&full).map_err(|_| LocalError::Worker("external module"))?;
+    if !canon.starts_with(&root_canon) {
+        return Err(LocalError::Worker("external module escapes project root"));
+    }
+    std::fs::read(&canon).map_err(|_| LocalError::Worker("external module"))
 }
 
 /// `flagship.json` cap — a standalone flag store stays small;
@@ -4209,6 +4226,32 @@ mod dot_dir_scan_tests {
         let roots = dot_roots(&g.meta);
         for rel in g.files.keys() {
             assert!(valid_module_rel(rel, &roots), "{rel}");
+        }
+    }
+
+    #[test]
+    fn read_confined_external_rejects_symlinks_and_parent_escape() {
+        let outside = tempfile::tempdir().unwrap();
+        let secret = outside.path().join("secret.txt");
+        std::fs::write(&secret, b"host-secret").unwrap();
+
+        let proj = tempfile::tempdir().unwrap();
+        let nm = proj.path().join("node_modules/pkg");
+        std::fs::create_dir_all(&nm).unwrap();
+        std::fs::write(nm.join("ok.txt"), b"safe").unwrap();
+        assert_eq!(
+            read_confined_external(proj.path(), "node_modules/pkg/ok.txt").unwrap(),
+            b"safe"
+        );
+        assert!(read_confined_external(proj.path(), "../secret.txt").is_err());
+
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&secret, nm.join("link.txt")).unwrap();
+            assert!(
+                read_confined_external(proj.path(), "node_modules/pkg/link.txt").is_err(),
+                "symlink inside node_modules must be rejected"
+            );
         }
     }
 }

@@ -981,14 +981,13 @@ fn render_produces_expected_structure() {
     ));
     assert!(out.contains("globalOutbound = (name = \"of-egress\", entrypoint = \"EgressProxy\")"));
     assert!(out.contains("globalOutbound = \"outbound-network\""));
-    // Outbound split (T6 review): tenant workers → of-egress; EVERY
-    // non-egress system worker → the deny-all of-no-network (worker
-    // globalOutbound defaults to "internet" so it must be explicit);
-    // ONLY of-egress may hold outbound-network.
+    // Outbound split: tenant workers -> of-egress; non-egress/non-publicOnly
+    // system workers -> deny-all of-no-network; only of-egress and publicOnly
+    // fetch engines (facade-kitesurf) bind explicitly to outbound-network.
     assert_eq!(
         out.matches("globalOutbound = \"outbound-network\"").count(),
-        1,
-        "exactly one worker may reach the raw network"
+        2,
+        "only of-egress and publicOnly fetch engines may reach outbound-network"
     );
     let tenants = out
         .matches("globalOutbound = (name = \"of-egress\", entrypoint = \"EgressProxy\")")
@@ -1006,11 +1005,12 @@ fn render_produces_expected_structure() {
     // bindings only). facade-kitesurf itself is the
     // one `publicOnly` system worker and emits no globalOutbound.
     assert_eq!(denied, 17, "all non-egress system workers are deny-routed");
-    // No worker emits any other globalOutbound spelling.
+    // No worker emits any other globalOutbound spelling (tenants + denied +
+    // of-egress + publicOnly facade-kitesurf).
     assert_eq!(
         out.matches("globalOutbound =").count(),
-        tenants + denied + 1,
-        "every worker carries exactly one of the three outbound forms"
+        tenants + denied + 2,
+        "every worker carries an explicit globalOutbound form"
     );
     // T6: the egress worker carries the typed policy as a text binding.
     assert!(out.contains("(name = \"OF_EGRESS_POLICY\", text = \"{"));
@@ -2582,10 +2582,10 @@ fn system_worker_v3_bindings_flags_and_outbound() {
     assert!(block.contains(".glue.js\", text = embed"));
     assert!(block.contains(".css\", text = embed"));
     assert!(block.contains(".dat\", text = embed"));
-    // publicOnly: NO globalOutbound inside this worker's block.
+    // publicOnly binds explicitly to outbound-network (allow public, deny private/local/unix).
     assert!(
-        !block.contains("globalOutbound"),
-        "publicOnly must emit no globalOutbound:\n{block}"
+        block.contains("globalOutbound = \"outbound-network\""),
+        "publicOnly must bind explicitly to outbound-network:\n{block}"
     );
 
     // The front worker: service bindings without entrypoints (a `disk`

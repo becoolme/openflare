@@ -92,8 +92,17 @@ fn mint_server_material() -> (String, String, String) {
     (ca_pem, leaf_cert.pem(), leaf_key.serialize_pem())
 }
 
+/// These tests dial a throwaway PostgreSQL on loopback, which the provider's
+/// public-only egress policy refuses by default. Opt this test process into
+/// the operator escape hatch once, before any dial reads the variable.
+fn allow_loopback_pg_origin() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| std::env::set_var("OF_ALLOW_PRIVATE_PG_ORIGIN", "1"));
+}
+
 /// Start a throwaway PG16 with ssl=on. `None` = no PostgreSQL (skip).
 fn start_pg_ssl() -> Option<(TempPg, String)> {
+    allow_loopback_pg_origin();
     let bin = pg_bin_dir()?;
     let root = of_securefs::test_short_root("of-pgtls").ok()?;
     let data = root.join("data");

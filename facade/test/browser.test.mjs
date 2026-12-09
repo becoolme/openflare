@@ -273,3 +273,15 @@ test("/json/* proxies to ENGINE; unknown paths 404", async () => {
   assert.deepEqual(seen, ["/json/version"]);
   assert.equal((await b.fetch(new Request("https://b/nope"))).status, 404);
 });
+
+test("direct attach enforces maxConcurrentSessions limit", () => {
+  const reg = new SessionRegistry(() => 1000);
+  const limits = { ...DEFAULT_LIMITS, maxConcurrentSessions: 2 };
+  const a = reg.attach(undefined, "kitesurf", limits, ID);
+  const b = reg.attach(undefined, "kitesurf", limits, ID);
+  assert.equal(a.ok, true);
+  assert.equal(b.ok, true);
+  const c = reg.attach(undefined, "kitesurf", limits, ID);
+  assert.equal(c.ok, false);
+  assert.equal(c.status, 429);
+});

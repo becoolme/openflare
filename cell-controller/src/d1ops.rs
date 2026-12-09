@@ -2475,16 +2475,17 @@ fn valid_digest_hex(s: &str) -> bool {
 struct TempSpool(std::path::PathBuf);
 impl TempSpool {
     fn create(op_id: &str, tag: &str) -> Result<Self, String> {
-        let dir = std::env::temp_dir();
-        // op ids are validated UUID-shaped control-plane ids; tag is a
-        // fixed literal. A collision with a leftover from a crashed run is
-        // fine — the file is rewritten from scratch.
+        static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let dir = std::env::temp_dir().join(format!("of-d1transfer-{}", std::process::id()));
+        of_securefs::ensure_secure_dir(&dir)
+            .map_err(|e| format!("transfer spool dir setup: {e}"))?;
         let safe_op: String = op_id
             .chars()
             .filter(|c| c.is_ascii_alphanumeric() || *c == '-')
             .take(64)
             .collect();
-        let path = dir.join(format!("of-d1transfer-{safe_op}-{tag}.sql"));
+        let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let path = dir.join(format!("of-d1transfer-{safe_op}-{tag}-{seq}.sql"));
         Ok(Self(path))
     }
     fn path(&self) -> &std::path::Path {
@@ -2507,7 +2508,12 @@ async fn stream_response_to_file(
     use futures::StreamExt;
     use sha2::Digest;
     use tokio::io::AsyncWriteExt;
-    let mut file = tokio::fs::File::create(dest)
+    let mut opts = tokio::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    opts.mode(0o600);
+    let mut file = opts
+        .open(dest)
         .await
         .map_err(|e| format!("transfer temp file create: {e}"))?;
     let mut hasher = sha2::Sha256::new();
@@ -2953,6 +2959,30 @@ impl D1OpsExecutor {
                     .unwrap_or("import rejected");
                 Err(format!("{msg} (HTTP {st})"))
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod temp_spool_security_tests {
+    use super::*;
+
+    #[test]
+    fn temp_spool_uses_private_directory_and_unique_path() {
+        let a = TempSpool::create("op-123", "export").unwrap();
+        let b = TempSpool::create("op-123", "export").unwrap();
+        assert_ne!(a.path(), b.path(), "spool paths must not be predictable/colliding");
+        let parent = a.path().parent().unwrap();
+        assert_ne!(
+            parent,
+            std::env::temp_dir().as_path(),
+            "spool must live inside a private subdirectory, not directly in /tmp"
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(parent).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o700, "spool directory must be mode 0700");
         }
     }
 }

@@ -40,7 +40,15 @@ async function pipeToEngine(env, reg, sessionId) {
     const [client, server] = Object.values(pair);
     server.accept();
     const deadline = ()=>reg.deadline(sessionId);
+    let finished = false;
+    let timer;
     const finish = (reason)=>{
+        if (finished) return;
+        finished = true;
+        if (timer !== undefined) {
+            clearTimeout(timer);
+            timer = undefined;
+        }
         try {
             server.close(1000, reason);
         } catch  {}
@@ -53,6 +61,10 @@ async function pipeToEngine(env, reg, sessionId) {
         const d = deadline();
         return d !== 0 && Date.now() > d;
     };
+    const d0 = deadline();
+    if (d0 !== 0) {
+        timer = setTimeout(()=>finish("session_duration_limit"), Math.max(0, d0 - Date.now()));
+    }
     server.addEventListener("message", (event)=>{
         try {
             if (expired()) {

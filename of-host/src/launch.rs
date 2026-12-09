@@ -289,8 +289,8 @@ impl WorkerdLauncher for ProcessWorkerdLauncher {
                 if let Some(iso) = isolation {
                     // Fail closed: any error aborts the exec — the
                     // child never runs with host privileges.
-                    let empty = libc::gid_t::MAX;
-                    if libc::setgroups(1, &empty) != 0 {
+                    // Clear all supplementary groups before dropping GID/UID.
+                    if libc::setgroups(0, std::ptr::null()) != 0 {
                         return Err(io::Error::last_os_error());
                     }
                     if libc::setgid(iso.gid) != 0 {
@@ -299,14 +299,23 @@ impl WorkerdLauncher for ProcessWorkerdLauncher {
                     if libc::setuid(iso.uid) != 0 {
                         return Err(io::Error::last_os_error());
                     }
-                    #[cfg(target_os = "linux")]
-                    {
-                        if libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0 {
-                            return Err(io::Error::last_os_error());
-                        }
-                        if libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0) != 0 {
-                            return Err(io::Error::last_os_error());
-                        }
+                }
+                // Disable core dumps unconditionally so tenant worker memory
+                // (secrets, tokens) is never written to host disk on crash.
+                let zero_core = libc::rlimit {
+                    rlim_cur: 0,
+                    rlim_max: 0,
+                };
+                if libc::setrlimit(libc::RLIMIT_CORE, &zero_core) != 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                #[cfg(target_os = "linux")]
+                {
+                    if libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0 {
+                        return Err(io::Error::last_os_error());
+                    }
+                    if libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0) != 0 {
+                        return Err(io::Error::last_os_error());
                     }
                 }
                 Ok(())
@@ -484,10 +493,14 @@ async fn drain_pipe_tailed<R: tokio::io::AsyncRead + Unpin>(
         }
         *emitted += 1;
         let bounded = if trimmed.len() > LOG_STDERR_LINE_MAX {
+            let mut end = LOG_STDERR_LINE_MAX;
+            while end > 0 && !trimmed.is_char_boundary(end) {
+                end -= 1;
+            }
             format!(
                 "{}…(+{}B)",
-                &trimmed[..LOG_STDERR_LINE_MAX],
-                trimmed.len() - LOG_STDERR_LINE_MAX
+                &trimmed[..end],
+                trimmed.len() - end
             )
         } else {
             trimmed.to_string()
@@ -632,4 +645,32 @@ pub fn pid_alive(pid: u32) -> bool {
         }
     }
     io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+}
+
+#[cfg(test)]
+mod launch_security_tests {
+    use super::*;
+    use std::sync::atomic::AtomicU64;
+    use std::sync::Arc;
+
+    #[tokio::test]
+    async fn drain_pipe_tailed_handles_multibyte_utf8_across_line_cap() {
+        // 399 ASCII bytes + a 3-byte UTF-8 char straddles byte index 400 (LOG_STDERR_LINE_MAX).
+        let mut line = "a".repeat(LOG_STDERR_LINE_MAX - 1);
+        line.push('\u{2014}'); // 3-byte em-dash (bytes 399..402)
+        line.push_str("tail\n");
+
+        let counter = Arc::new(AtomicU64::new(0));
+        let tail = Some(Arc::new(LogTail::new(vec![])));
+        let reader = std::io::Cursor::new(line.into_bytes());
+        let handle = tokio::spawn(drain_pipe_tailed(
+            reader,
+            counter,
+            tail,
+            "tenant-utf8".to_string(),
+        ));
+        handle
+            .await
+            .expect("drain_pipe_tailed must not panic on multi-byte UTF-8 boundary");
+    }
 }
