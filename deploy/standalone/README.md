@@ -149,6 +149,16 @@ Orbstack/Desktop root-group default. The interceptor image must be pinned by
 digest; the supervisor derives the bare policy digest from the same full
 reference at process start so the two authorities cannot diverge.
 
+## Container persistence during recreation
+
+`of-container-runner` recreates long-lived container instances for ordinary
+deploys and for host-level runtime or disk-quota rollouts. Every recreate
+discards the container's writable layer. Declared data volumes are preserved
+and reattached to the replacement; they are not removed or recreated during a
+rollout. Only the runner-owned per-instance secret volume is replaced. Store
+persistent application state in declared data volumes, never in the writable
+container filesystem.
+
 ## Third-party image pins
 
 The optional TLS and monitoring profiles pin third-party images as

@@ -43,8 +43,26 @@ pub struct RunnerStatus {
     pub revision: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub assignment_error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_rollout: Option<HostRolloutStatus>,
     #[serde(default)]
     pub containers: Vec<ContainerStatus>,
+}
+
+/// Host-level runtime/quota rollout state mirrored from the runner.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HostRolloutStatus {
+    pub state: String,
+    pub runtime: String,
+    pub enforce_disk_quota: bool,
+    pub in_flight: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failing_tenant_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failing_container_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -320,6 +338,7 @@ mod tests {
         RunnerStatus {
             revision: 7,
             assignment_error: None,
+            host_rollout: None,
             containers: vec![ContainerStatus {
                 tenant_id: "t1".into(),
                 container_id: "t1:web".into(),
@@ -356,6 +375,22 @@ mod tests {
         assert_eq!(out["containers"][0]["publicTcp"][0]["hostPort"], 20000);
         let quiet = serde_json::to_value(status(1)).unwrap();
         assert!(quiet["containers"][0].get("publicTcp").is_none());
+    }
+
+    #[test]
+    fn relays_host_rollout_state() {
+        let raw = br#"{"revision":3,"hostRollout":{"state":"halted","runtime":"runsc",
+            "enforceDiskQuota":false,"inFlight":1,"failingTenantId":"t1",
+            "failingContainerId":"db","error":"did not become ready"},"containers":[]}"#;
+        let parsed: RunnerStatus = serde_json::from_slice(raw).unwrap();
+        let push = StatusPush {
+            observed_at_ms: 1,
+            status: &parsed,
+        };
+        let out = serde_json::to_value(&push).unwrap();
+        assert_eq!(out["hostRollout"]["state"], "halted");
+        assert_eq!(out["hostRollout"]["failingContainerId"], "db");
+        assert_eq!(out["hostRollout"]["inFlight"], 1);
     }
 
     #[tokio::test]
