@@ -188,10 +188,16 @@ a login profile. `of login` creates one:
 of login                                   # http://127.0.0.1:8787 (local all-in-one)
 of login --site https://plane.example.com  # a self-hosted plane
 of login --browser --console-url https://console.example.com
+of login --browser --console-url https://console.example.com --url https://api.example.com
 ```
 
 `--site` and `--url` are the same flag; `OF_PLANE_URL` is the env
-fallback and `http://127.0.0.1:8787` the default. Plain HTTP is accepted
+fallback and `http://127.0.0.1:8787` the default. For `--browser` login,
+when neither `--url` nor `OF_PLANE_URL` is set, the plane API defaults to
+the console origin (`--console-url` or `OF_CONSOLE_URL`), since the console
+and the plane API usually share one origin; pass `--url` when the console
+is hosted apart from the plane API. The CLI prints the resolved plane URL
+and checks its `/healthz` before opening the browser. Plain HTTP is accepted
 for loopback targets only — remote sites must be HTTPS (or reached
 through an SSH/TLS tunnel exposed on loopback), so bearer credentials
 never cross a network boundary in plaintext. Three ways to authenticate:

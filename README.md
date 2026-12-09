@@ -273,9 +273,9 @@ of deploy --url http://127.0.0.1:9090 --token-file ~/.of-mgmt-token ./my-worker
 ```
 
 To deploy to a control plane instead, sign in once with `of login`
-(`of login --browser` opens a browser sign-in; `--site <url>` targets a
-self-hosted plane, default is the local all-in-one at
-http://127.0.0.1:8787) and then run
+(`of login --browser --console-url <url>` opens a browser sign-in and
+targets that console's origin; `--site <url>` targets a self-hosted plane,
+default is the local all-in-one at http://127.0.0.1:8787) and then run
 `of deploy <worker_dir>`; the [CLI reference](docs/cli-reference.md) covers
 login profiles, hostnames, secrets, logs and analytics queries.
 
