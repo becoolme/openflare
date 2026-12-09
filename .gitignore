@@ -27,3 +27,6 @@ contract/*-report.json
 
 # Per-run contract matrix execution evidence
 contract/reports/
+
+# Runtime comparison harness output (scripts/bench/runtime-compare.sh)
+bench-results/
