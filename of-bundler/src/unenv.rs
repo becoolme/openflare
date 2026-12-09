@@ -336,45 +336,94 @@ pub fn module_file(root: &Path, spec: &str) -> Option<PathBuf> {
     p.is_file().then_some(p)
 }
 
+/// Bumped whenever the on-disk layout or validity rules of the cache
+/// change, so a tree written by an older `of` is never reused (the
+/// content hash alone only covers the vendored bytes).
+const CACHE_LAYOUT: u32 = 2;
+
 /// Directory holding `node_modules/{unenv,@cloudflare/unenv-preset,pathe}`
 /// — the embedded runtime, written once per content hash (temp dir +
 /// rename, so concurrent helpers never see a partial tree).
 pub fn vendor_root() -> Result<PathBuf, String> {
-    let base = std::env::temp_dir().join("openflare");
-    let dir = base.join(format!("of-unenv-{}", vendor::HASH));
+    materialize(&std::env::temp_dir().join("openflare")).map_err(|e| format!("unenv cache: {e}"))
+}
+
+/// Ensures `base/of-unenv-v{layout}-{hash}` holds a complete copy of the
+/// vendored files and returns its canonical path.
+///
+/// The tree lives under `$TMPDIR`, which the OS prunes behind our back
+/// (macOS deletes files untouched for days but keeps the directories),
+/// so an existing dir is only trusted when its stamp matches and every
+/// file is present with the right size. Anything else is rebuilt: a
+/// fresh tree is extracted to a private temp dir and renamed into
+/// place; a stale tree in the way is first renamed aside, then deleted.
+/// Repairs run under an exclusive lock so racing helpers never swap a
+/// tree out from under each other; the valid-cache fast path is
+/// lock-free.
+fn materialize(base: &Path) -> std::io::Result<PathBuf> {
+    let name = format!("of-unenv-v{CACHE_LAYOUT}-{}", vendor::HASH);
+    let dir = base.join(&name);
     // Canonical, so it compares equal to the ids rolldown's resolver
     // produces (macOS /var → /private/var).
-    let canon = |d: &Path| d.canonicalize().map_err(|e| format!("unenv cache: {e}"));
-    if dir.join(".complete").is_file() {
-        return canon(&dir);
+    if is_complete(&dir) {
+        return dir.canonicalize();
     }
-    std::fs::create_dir_all(&base).map_err(|e| format!("unenv cache: {e}"))?;
-    let tmp = base.join(format!(
-        ".of-unenv-{}-{}",
-        vendor::HASH,
-        std::process::id()
-    ));
-    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(base)?;
+    let lock = std::fs::File::create(base.join(format!(".{name}.lock")))?;
+    lock.lock()?;
+    // Another helper may have finished while we waited for the lock.
+    if !is_complete(&dir) {
+        let tmp = base.join(format!(".{name}-tmp-{}", unique()));
+        let res = extract(&tmp).and_then(|()| install(&tmp, &dir, base, &name));
+        let _ = std::fs::remove_dir_all(&tmp);
+        res?;
+    }
+    drop(lock);
+    dir.canonicalize()
+}
+
+/// Stamp file, written last: its content names the hash it vouches for.
+const STAMP: &str = ".complete";
+
+fn is_complete(dir: &Path) -> bool {
+    let stamp_ok = std::fs::read(dir.join(STAMP)).is_ok_and(|s| s == vendor::HASH.as_bytes());
+    stamp_ok
+        && vendor::FILES.iter().all(|(rel, bytes)| {
+            std::fs::metadata(dir.join("node_modules").join(rel))
+                .is_ok_and(|m| m.is_file() && m.len() == bytes.len() as u64)
+        })
+}
+
+fn extract(tmp: &Path) -> std::io::Result<()> {
+    let _ = std::fs::remove_dir_all(tmp);
     for (rel, bytes) in vendor::FILES {
         let p = tmp.join("node_modules").join(rel);
         if let Some(parent) = p.parent() {
-            std::fs::create_dir_all(parent).map_err(|e| format!("unenv cache: {e}"))?;
+            std::fs::create_dir_all(parent)?;
         }
-        std::fs::write(&p, bytes).map_err(|e| format!("unenv cache: {e}"))?;
+        std::fs::write(&p, bytes)?;
     }
-    std::fs::write(tmp.join(".complete"), b"").map_err(|e| format!("unenv cache: {e}"))?;
-    match std::fs::rename(&tmp, &dir) {
-        Ok(()) => {}
-        // Lost the race to another helper: theirs is identical.
-        Err(_) if dir.join(".complete").is_file() => {
-            let _ = std::fs::remove_dir_all(&tmp);
-        }
-        Err(e) => {
-            let _ = std::fs::remove_dir_all(&tmp);
-            return Err(format!("unenv cache: {e}"));
-        }
+    std::fs::write(tmp.join(STAMP), vendor::HASH)
+}
+
+/// Renames the freshly extracted `tmp` onto `dir`, moving an existing
+/// (incomplete or pruned) `dir` aside first. Caller holds the lock.
+fn install(tmp: &Path, dir: &Path, base: &Path, name: &str) -> std::io::Result<()> {
+    if std::fs::symlink_metadata(dir).is_ok() {
+        let aside = base.join(format!(".{name}-stale-{}", unique()));
+        std::fs::rename(dir, &aside)?;
+        let _ = std::fs::remove_dir_all(&aside);
     }
-    canon(&dir)
+    std::fs::rename(tmp, dir)
+}
+
+/// Per-call suffix for scratch dirs: pid + clock, so neither two
+/// processes nor two calls in one process collide.
+fn unique() -> String {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    format!("{}-{nanos}", std::process::id())
 }
 
 #[cfg(test)]
@@ -437,5 +486,75 @@ mod tests {
         for p in &env.polyfill {
             assert!(module_file(&root, p).is_some(), "{p}");
         }
+    }
+
+    fn cache_dir(base: &Path) -> PathBuf {
+        base.join(format!("of-unenv-v{CACHE_LAYOUT}-{}", vendor::HASH))
+    }
+
+    /// What macOS's `$TMPDIR` pruning leaves behind: the directory
+    /// skeleton with every file (stamp included) deleted. Used to fail
+    /// with `Directory not empty` on the final rename.
+    #[test]
+    fn rebuilds_over_pruned_skeleton() {
+        let base = tempfile::tempdir().unwrap();
+        let dir = cache_dir(base.path());
+        for (rel, _) in vendor::FILES {
+            let p = dir.join("node_modules").join(rel);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        }
+        let root = materialize(base.path()).unwrap();
+        assert!(is_complete(&root));
+        assert!(module_file(&root, "unenv/node/fs").is_some());
+        // No scratch dirs left behind (only the dir and its lock file).
+        let leftovers: Vec<_> = std::fs::read_dir(base.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .filter(|n| n.contains("-tmp-") || n.contains("-stale-"))
+            .collect();
+        assert!(leftovers.is_empty(), "{leftovers:?}");
+    }
+
+    /// A stamp that survived while files were pruned (or a truncated
+    /// file) is not trusted.
+    #[test]
+    fn rebuilds_when_files_missing_despite_stamp() {
+        let base = tempfile::tempdir().unwrap();
+        let root = materialize(base.path()).unwrap();
+        let (rel, _) = vendor::FILES[0];
+        std::fs::remove_file(root.join("node_modules").join(rel)).unwrap();
+        let (rel2, _) = vendor::FILES[1];
+        std::fs::write(root.join("node_modules").join(rel2), b"").unwrap();
+        assert!(!is_complete(&root));
+        let again = materialize(base.path()).unwrap();
+        assert_eq!(again, root);
+        assert!(is_complete(&again));
+    }
+
+    /// An existing complete tree is a hit: not rewritten.
+    #[test]
+    fn reuses_complete_cache() {
+        let base = tempfile::tempdir().unwrap();
+        let root = materialize(base.path()).unwrap();
+        let marker = root.join("keep-me");
+        std::fs::write(&marker, b"").unwrap();
+        assert_eq!(materialize(base.path()).unwrap(), root);
+        assert!(marker.exists());
+    }
+
+    /// Many helpers racing on a pruned skeleton all succeed and all
+    /// see a complete tree.
+    #[test]
+    fn concurrent_materialize() {
+        let base = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(cache_dir(base.path()).join("node_modules/unenv")).unwrap();
+        let roots: Vec<_> = std::thread::scope(|s| {
+            let hs: Vec<_> = (0..8).map(|_| s.spawn(|| materialize(base.path()).unwrap())).collect();
+            hs.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+        for r in &roots {
+            assert_eq!(r, &roots[0]);
+        }
+        assert!(is_complete(&roots[0]));
     }
 }
