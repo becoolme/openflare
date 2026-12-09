@@ -774,6 +774,7 @@ async function runFioTests({ runtime, repetition, network, config, recorder }) {
                   // cache; buffered random reads otherwise measure the
                   // Sentry cache rather than the disk path.
                   "--direct=1",
+                  "--invalidate=1",
                   `--fsync=${fsync}`,
                   "--unlink=1",
                   "--time_based",

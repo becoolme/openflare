@@ -43,6 +43,11 @@ records, not from a dashboard. HTTP and fio numbers come from the load
 generator's own JSON output. Startup includes the harness's Docker CLI
 overhead, which is the same on both legs.
 
+fio uses direct I/O and invalidates the file cache between runs. Even so,
+gVisor can satisfy reads and fsync-off writes from its Sentry cache, so those
+rows are cache-sensitive. The fsync-on write rows are the disk-path
+comparison; do not read the random-read ratio as a raw device benchmark.
+
 The io_uring probe runs twice per runtime: once with the runner's exact
 security shape and once with `seccomp=unconfined`. The second run separates a
 runtime limitation from the default Docker seccomp policy, which also blocks
@@ -164,6 +169,10 @@ itself. It is not a required check and does not run on every pull request.
   `runsc` that includes the sandbox processes in that cgroup; it excludes page
   cache, which is the point. If cgroup v2 is unavailable the harness falls back
   to `docker stats` and that is an approximation.
+- Disk I/O under gVisor is cache-sensitive. Direct I/O and cache invalidation
+  reduce the effect, but the Sentry can still answer reads and fsync-off writes
+  from its own cache. Compare the fsync-on write rows when the question is the
+  raw disk path.
 - Disk quota enforcement under gVisor (`StorageOpt.size` on an XFS pquota
   backing store) is not part of this harness. It can be added as a follow-up
   step.
