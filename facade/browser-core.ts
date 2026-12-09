@@ -193,6 +193,13 @@ export class SessionRegistry {
     this.#sweep();
     const now = this.#now();
     if (sessionId === undefined) {
+      let live = 0;
+      for (const s of this.#sessions.values()) {
+        if (s.state !== "closed") live++;
+      }
+      if (live >= limits.maxConcurrentSessions) {
+        return { ok: false, status: 429, error: "active sessions limit reached" };
+      }
       const rec: SessionRec = {
         sessionId: newId(),
         engine,

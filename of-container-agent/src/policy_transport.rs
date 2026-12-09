@@ -65,13 +65,26 @@ pub async fn proxy_with_policy(
     }
 
     let Some(create_name) = create_name_from_path(&head.path) else {
-        upstream.write_all(&head.raw).await?;
+        if is_upgrade_request(&head) {
+            upstream.write_all(&head.raw).await?;
+            return copy_bidirectional(&mut client, &mut upstream).await;
+        }
         // An application may open one long-lived monitor RPC after a
         // successful start/adoption. Ownership of that exact connection is a
         // truthful lifecycle signal; `/wait?condition=removed` cleanup probes
         // and malformed/alias names are deliberately not ownership.
         if head.method == "POST" {
             if let Some(container_name) = monitor_wait_name(&head.path) {
+                if head.raw.len() > head.head_len {
+                    write_simple_error(
+                        &mut client,
+                        400,
+                        "pipelined requests on Docker proxy connection are not allowed",
+                    )
+                    .await?;
+                    return Ok((0, 0));
+                }
+                upstream.write_all(&reframe_request_head_close(&head)).await?;
                 return copy_monitor_bidirectional(
                     &mut client,
                     &mut upstream,
@@ -81,10 +94,19 @@ pub async fn proxy_with_policy(
                 .await;
             }
         }
-        return copy_bidirectional(&mut client, &mut upstream).await;
+        return forward_single_non_create_request(&mut client, &mut upstream, &head).await;
     };
 
     let framed = read_create_body(&mut client, head, policy.max_create_body_bytes).await?;
+    if !framed.trailing.is_empty() {
+        write_simple_error(
+            &mut client,
+            400,
+            "pipelined requests on create connection are not allowed",
+        )
+        .await?;
+        return Ok((0, 0));
+    }
     let rewritten = match enforce_create_policy(&framed.body, create_name.as_deref(), policy) {
         Ok(body) => body,
         Err(error) => {
@@ -162,22 +184,21 @@ pub async fn proxy_with_policy(
         None
     };
 
-    if rewritten == framed.body {
-        upstream.write_all(&framed.original_wire).await?;
-    } else {
-        upstream
-            .write_all(&reframe_request(&framed.head, &rewritten))
-            .await?;
-    }
-    upstream.write_all(&framed.trailing).await?;
+    let wire = reframe_request(&framed.head, &rewritten);
+    upstream.write_all(&wire).await?;
+    upstream.shutdown().await?;
+    let mut response_bytes = 0u64;
     if quota_key.is_some() {
         // Admission must cover acceptance by Docker, not merely the pre-create
         // list. Read the first bounded response head while still holding the
         // per-key mutex; subsequent bytes (including error bodies) are opaque.
         let response_head = read_response_head(&mut upstream).await?;
         client.write_all(&response_head).await?;
+        response_bytes += response_head.len() as u64;
     }
-    copy_bidirectional(&mut client, &mut upstream).await
+    response_bytes += tokio::io::copy(&mut upstream, &mut client).await?;
+    let _ = client.shutdown().await;
+    Ok((wire.len() as u64, response_bytes))
 }
 
 struct RequestHead {
@@ -204,9 +225,23 @@ async fn copy_monitor_bidirectional(
     let (mut upstream_read, mut upstream_write) = upstream.split();
     let client_to_upstream = async {
         let _guard = ownership.acquire(container_name);
-        let copied = tokio::io::copy(&mut client_read, &mut upstream_write).await;
+        let mut probe = [0u8; 1];
+        // `/wait` carries no request body; never forward additional client bytes
+        // (which could smuggle a second HTTP/1.1 request) to Docker. Wait only
+        // for EOF to release container ownership when workerd disconnects.
+        let res = client_read.read(&mut probe).await;
         let shutdown = upstream_write.shutdown().await;
-        (copied, shutdown)
+        match res {
+            Ok(0) => (Ok(0u64), shutdown),
+            Ok(_) => (
+                Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "unexpected trailing bytes on monitor wait connection",
+                )),
+                shutdown,
+            ),
+            Err(err) => (Err(err), shutdown),
+        }
     };
     let upstream_to_client = async {
         let copied = tokio::io::copy(&mut upstream_read, &mut client_write).await;
@@ -340,11 +375,8 @@ fn rewrite_request_target(mut head: RequestHead, target: &str) -> io::Result<Req
 struct FramedCreateRequest {
     head: RequestHead,
     body: Vec<u8>,
-    /// Original bytes from the start of the request through the end of the
-    /// complete body framing. Used when policy makes no semantic rewrite.
-    original_wire: Vec<u8>,
-    /// Bytes already read after the body (normally HTTP pipelining). They are
-    /// opaque and must be forwarded unchanged.
+    /// Bytes already read after the body (normally HTTP pipelining). Rejected
+    /// fail-closed so no second HTTP request can be smuggled over the socket.
     trailing: Vec<u8>,
 }
 
@@ -487,12 +519,9 @@ async fn read_fixed_body(
     }
     let body = rest[..content_length].to_vec();
     let trailing = rest[content_length..].to_vec();
-    let mut original_wire = head.raw[..head.head_len].to_vec();
-    original_wire.extend_from_slice(&rest[..content_length]);
     Ok(FramedCreateRequest {
         head,
         body,
-        original_wire,
         trailing,
     })
 }
@@ -508,12 +537,9 @@ async fn read_chunked_body(
         match decode_chunked(&rest, max_body) {
             Ok(Some((body, consumed))) => {
                 let trailing = rest[consumed..].to_vec();
-                let mut original_wire = head.raw[..head.head_len].to_vec();
-                original_wire.extend_from_slice(&rest[..consumed]);
                 return Ok(FramedCreateRequest {
                     head,
                     body,
-                    original_wire,
                     trailing,
                 });
             }
@@ -587,11 +613,115 @@ fn decode_chunked(input: &[u8], max_body: usize) -> io::Result<Option<(Vec<u8>, 
     }
 }
 
+fn is_upgrade_request(head: &RequestHead) -> bool {
+    head.headers
+        .iter()
+        .any(|(name, value)| name.eq_ignore_ascii_case("upgrade") && !value.trim().is_empty())
+}
+
+fn reframe_request_head_close(head: &RequestHead) -> Vec<u8> {
+    let mut out = format!("{} {} HTTP/1.{}\r\n", head.method, head.path, head.version).into_bytes();
+    for (name, value) in &head.headers {
+        if name.eq_ignore_ascii_case("connection") {
+            continue;
+        }
+        out.extend_from_slice(name.as_bytes());
+        out.extend_from_slice(b": ");
+        out.extend_from_slice(value.as_bytes());
+        out.extend_from_slice(b"\r\n");
+    }
+    out.extend_from_slice(b"Connection: close\r\n\r\n");
+    out
+}
+
+async fn forward_single_non_create_request(
+    client: &mut UnixStream,
+    upstream: &mut UnixStream,
+    head: &RequestHead,
+) -> io::Result<(u64, u64)> {
+    let chunked = head.headers.iter().any(|(name, value)| {
+        name.eq_ignore_ascii_case("transfer-encoding")
+            && value.to_ascii_lowercase().contains("chunked")
+    });
+    let content_length = head
+        .headers
+        .iter()
+        .find(|(name, _)| name.eq_ignore_ascii_case("content-length"))
+        .and_then(|(_, value)| value.trim().parse::<usize>().ok());
+
+    let buffered = &head.raw[head.head_len..];
+    let rewritten_head = reframe_request_head_close(head);
+
+    if chunked {
+        // Only one HTTP request is allowed per connection; reject pipelined
+        // bytes after the terminating zero-length chunk is forwarded.
+        upstream.write_all(&rewritten_head).await?;
+        let mut sent = rewritten_head.len() as u64;
+        if !buffered.is_empty() {
+            upstream.write_all(buffered).await?;
+            sent += buffered.len() as u64;
+        }
+        // Half-close once the client closes its write side; Connection: close
+        // instructs Docker to close after this single response.
+        let (mut c_rd, mut c_wr) = client.split();
+        let (mut u_rd, mut u_wr) = upstream.split();
+        let c2u = async {
+            let n = tokio::io::copy(&mut c_rd, &mut u_wr).await;
+            let _ = u_wr.shutdown().await;
+            n
+        };
+        let u2c = async {
+            let n = tokio::io::copy(&mut u_rd, &mut c_wr).await;
+            let _ = c_wr.shutdown().await;
+            n
+        };
+        let (c_res, u_res) = tokio::join!(c2u, u2c);
+        return Ok((sent + c_res.unwrap_or(0), u_res?));
+    }
+
+    let expected_body = content_length.unwrap_or(0);
+    if buffered.len() > expected_body {
+        write_simple_error(
+            client,
+            400,
+            "pipelined requests on Docker proxy connection are not allowed",
+        )
+        .await?;
+        return Ok((0, 0));
+    }
+
+    upstream.write_all(&rewritten_head).await?;
+    let mut sent = rewritten_head.len() as u64;
+    if !buffered.is_empty() {
+        upstream.write_all(buffered).await?;
+        sent += buffered.len() as u64;
+    }
+    let remaining = expected_body - buffered.len();
+    if remaining > 0 {
+        let mut limited = client.take(remaining as u64);
+        let copied = tokio::io::copy(&mut limited, upstream).await?;
+        sent += copied;
+        if copied < remaining as u64 {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "truncated request body on Docker proxy connection",
+            ));
+        }
+    }
+    // Half-close write side to Docker so no second HTTP/1.1 keep-alive request
+    // can ever reach the Docker daemon on this connection.
+    upstream.shutdown().await?;
+    let received = tokio::io::copy(upstream, client).await?;
+    let _ = client.shutdown().await;
+    Ok((sent, received))
+}
+
 fn reframe_request(head: &RequestHead, body: &[u8]) -> Vec<u8> {
     let mut out = format!("{} {} HTTP/1.{}\r\n", head.method, head.path, head.version).into_bytes();
     for (name, value) in &head.headers {
         if name.eq_ignore_ascii_case("content-length")
             || name.eq_ignore_ascii_case("transfer-encoding")
+            || name.eq_ignore_ascii_case("connection")
         {
             continue;
         }
@@ -600,19 +730,16 @@ fn reframe_request(head: &RequestHead, body: &[u8]) -> Vec<u8> {
         out.extend_from_slice(value.as_bytes());
         out.extend_from_slice(b"\r\n");
     }
+    out.extend_from_slice(b"Connection: close\r\n");
     out.extend_from_slice(format!("Content-Length: {}\r\n\r\n", body.len()).as_bytes());
     out.extend_from_slice(body);
     out
 }
 
 fn create_name_from_path(path: &str) -> Option<Option<String>> {
-    let (path_only, query) = path.split_once('?').unwrap_or((path, ""));
-    let is_create = path_only == "/containers/create"
-        || (path_only.starts_with("/v")
-            && path_only.ends_with("/containers/create")
-            && path_only[2..path_only.len() - "/containers/create".len()]
-                .bytes()
-                .all(|byte| byte.is_ascii_digit() || byte == b'.'));
+    let (_path_only, query) = path.split_once('?').unwrap_or((path, ""));
+    let segments = versionless_api_decoded_segments(path);
+    let is_create = segments.len() == 2 && segments[0] == "containers" && segments[1] == "create";
     if !is_create {
         return None;
     }

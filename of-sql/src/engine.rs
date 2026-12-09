@@ -602,13 +602,24 @@ impl RusqliteEngine {
         // WAL tail is lost while the marker remains -> at claim time the missing data is trusted (fail
         // closed: switched to FULL; the cost is one fsync per commit, far below the object-store RTT of
         // synchronously uploading a segment). Dbs without persistence make no such promise and are untouched.
+        // Bound database growth and keep temporary B-trees in memory so a
+        // malicious query (e.g. zeroblob/recursive CTE) cannot exhaust host disk.
+        let max_pages: u32 = std::env::var("OF_SQL_MAX_PAGE_COUNT")
+            .ok()
+            .and_then(|v| v.parse::<u32>().ok())
+            .filter(|&n| n >= 16)
+            .unwrap_or(262_144);
         let init_sql = if wal_capture {
-            "PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0; PRAGMA synchronous=FULL;"
+            format!(
+                "PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0; PRAGMA synchronous=FULL; PRAGMA temp_store=MEMORY; PRAGMA max_page_count={max_pages};"
+            )
         } else {
-            "PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;"
+            format!(
+                "PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA temp_store=MEMORY; PRAGMA max_page_count={max_pages};"
+            )
         };
         let init = conn
-            .execute_batch(init_sql)
+            .execute_batch(&init_sql)
             .and_then(|_| conn.execute_batch(DEDUP_DDL));
         let page_size = conn
             .query_row("PRAGMA page_size", [], |r| r.get::<_, u32>(0))

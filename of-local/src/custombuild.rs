@@ -118,9 +118,22 @@ pub fn parse(worker_dir: &Path) -> Result<Option<CustomBuild>, LocalError> {
 /// Run the command in `sh -c` (wrangler's documented shell on
 /// Linux/macOS), in `cwd` when set else the project root.
 pub fn run(worker_dir: &Path, build: &CustomBuild) -> Result<(), LocalError> {
+    let root_canon = std::fs::canonicalize(worker_dir)
+        .map_err(|e| LocalError::Op("build", format!("cannot resolve worker dir: {e}")))?;
     let cwd = match &build.cwd {
-        Some(c) => worker_dir.join(c),
-        None => worker_dir.to_path_buf(),
+        Some(c) => {
+            let candidate = worker_dir.join(c);
+            let canon = std::fs::canonicalize(&candidate)
+                .map_err(|e| LocalError::Op("build", format!("cannot resolve build cwd: {e}")))?;
+            if !canon.starts_with(&root_canon) {
+                return Err(LocalError::Op(
+                    "build",
+                    "custom build cwd must stay inside the project root".to_string(),
+                ));
+            }
+            canon
+        }
+        None => root_canon,
     };
     let out = std::process::Command::new("sh")
         .arg("-c")
@@ -258,5 +271,20 @@ mod tests {
         assert!(!in_watch_dirs("dist/index.js", &dirs));
         // Empty means everything.
         assert!(in_watch_dirs("anything/at.all", &[]));
+    }
+
+    #[test]
+    fn run_rejects_cwd_escaping_project_root() {
+        let dir = tmpdir();
+        let build = CustomBuild {
+            command: "true".to_string(),
+            cwd: Some("..".to_string()),
+            watch_dirs: vec![],
+        };
+        assert!(
+            run(&dir, &build).is_err(),
+            "custom build cwd outside worker_dir must be rejected"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

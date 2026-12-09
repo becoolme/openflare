@@ -446,6 +446,8 @@ fn authorize_internal(ctx: AuthContext) -> Authorization {
                     | "synchronous"
                     | "page_count"
                     | "page_size"
+                    | "max_page_count"
+                    | "temp_store"
                     | "user_version"
                     | "wal_checkpoint"
                     | "wal_autocheckpoint"

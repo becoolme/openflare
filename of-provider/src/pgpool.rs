@@ -186,6 +186,8 @@ pub struct ConnectionPool {
     /// signal).
     notify: tokio::sync::Notify,
     state: Mutex<PoolState>,
+    #[cfg(test)]
+    allow_private_origin: bool,
 }
 
 impl ConnectionPool {
@@ -199,6 +201,23 @@ impl ConnectionPool {
             sem,
             notify: tokio::sync::Notify::new(),
             state: Mutex::new(PoolState::default()),
+            #[cfg(test)]
+            allow_private_origin: false,
+        });
+        pool.publish();
+        pool
+    }
+
+    #[cfg(test)]
+    pub(crate) fn new_unrestricted_for_test(cfg: PoolConfig, io_timeout: Duration) -> Arc<Self> {
+        let sem = Arc::new(Semaphore::new(cfg.max_connections));
+        let pool = Arc::new(Self {
+            cfg,
+            io_timeout,
+            sem,
+            notify: tokio::sync::Notify::new(),
+            state: Mutex::new(PoolState::default()),
+            allow_private_origin: true,
         });
         pool.publish();
         pool
@@ -422,7 +441,15 @@ impl ConnectionPool {
         started: Instant,
     ) -> Result<PooledConn, AcquireError> {
         let connect_started = Instant::now();
-        match pgwire::connect(tcp, self.io_timeout).await {
+        #[cfg(test)]
+        let dialed = if self.allow_private_origin {
+            pgwire::connect_unrestricted_for_test(tcp, self.io_timeout).await
+        } else {
+            pgwire::connect(tcp, self.io_timeout).await
+        };
+        #[cfg(not(test))]
+        let dialed = pgwire::connect(tcp, self.io_timeout).await;
+        match dialed {
             Ok(conn) => {
                 reg().observe(
                     "of_provider_pgproxy_upstream_connect_ms",
@@ -672,7 +699,7 @@ mod tests {
     async fn reuses_the_backend_socket_of_the_same_key() {
         let (port, mock) = mock_backend().await;
         let cred = tcp(port);
-        let pool = ConnectionPool::new(cfg(4, 1_000, 30_000, 60_000), Duration::from_secs(2));
+        let pool = ConnectionPool::new_unrestricted_for_test(cfg(4, 1_000, 30_000, 60_000), Duration::from_secs(2));
         let key = PoolKey::new("team-a", &cred);
 
         let conn = pool.acquire(&key, &cred).await.expect("first dial");
@@ -690,7 +717,7 @@ mod tests {
     async fn a_different_tenant_never_reuses_the_socket() {
         let (port, mock) = mock_backend().await;
         let cred = tcp(port);
-        let pool = ConnectionPool::new(cfg(4, 1_000, 30_000, 60_000), Duration::from_secs(2));
+        let pool = ConnectionPool::new_unrestricted_for_test(cfg(4, 1_000, 30_000, 60_000), Duration::from_secs(2));
         let a = PoolKey::new("team-a", &cred);
         let b = PoolKey::new("team-b", &cred);
         let conn = pool.acquire(&a, &cred).await.expect("dial");
@@ -704,7 +731,7 @@ mod tests {
     async fn capacity_denies_after_the_acquire_timeout() {
         let (port, _mock) = mock_backend().await;
         let cred = tcp(port);
-        let pool = ConnectionPool::new(cfg(1, 150, 30_000, 60_000), Duration::from_secs(2));
+        let pool = ConnectionPool::new_unrestricted_for_test(cfg(1, 150, 30_000, 60_000), Duration::from_secs(2));
         let key = PoolKey::new("team-a", &cred);
         let held = pool.acquire(&key, &cred).await.expect("first");
 
@@ -725,7 +752,7 @@ mod tests {
     async fn a_queued_acquire_is_served_when_the_socket_returns() {
         let (port, mock) = mock_backend().await;
         let cred = tcp(port);
-        let pool = ConnectionPool::new(cfg(1, 2_000, 30_000, 60_000), Duration::from_secs(2));
+        let pool = ConnectionPool::new_unrestricted_for_test(cfg(1, 2_000, 30_000, 60_000), Duration::from_secs(2));
         let key = PoolKey::new("team-a", &cred);
         let held = pool.acquire(&key, &cred).await.expect("first");
 
@@ -745,7 +772,7 @@ mod tests {
     async fn a_socket_that_dies_while_idle_is_replaced() {
         let (port, mock) = mock_backend().await;
         let cred = tcp(port);
-        let pool = ConnectionPool::new(cfg(4, 1_000, 30_000, 60_000), Duration::from_secs(2));
+        let pool = ConnectionPool::new_unrestricted_for_test(cfg(4, 1_000, 30_000, 60_000), Duration::from_secs(2));
         let key = PoolKey::new("team-a", &cred);
         pool.checkin(pool.acquire(&key, &cred).await.expect("dial"), CLEAN)
             .await;
@@ -764,7 +791,7 @@ mod tests {
         let key = PoolKey::new("team-a", &cred);
         let io = Duration::from_secs(2);
 
-        let idle_pool = ConnectionPool::new(cfg(4, 1_000, 120, 60_000), io);
+        let idle_pool = ConnectionPool::new_unrestricted_for_test(cfg(4, 1_000, 120, 60_000), io);
         idle_pool
             .checkin(idle_pool.acquire(&key, &cred).await.expect("dial"), CLEAN)
             .await;
@@ -773,7 +800,7 @@ mod tests {
         idle_pool.acquire(&key, &cred).await.expect("redial");
         assert_eq!(mock.accepted(), 2, "idle_timeout_ms reclaimed the socket");
 
-        let lifetime_pool = ConnectionPool::new(cfg(4, 1_000, 60_000, 120), io);
+        let lifetime_pool = ConnectionPool::new_unrestricted_for_test(cfg(4, 1_000, 60_000, 120), io);
         lifetime_pool
             .checkin(
                 lifetime_pool.acquire(&key, &cred).await.expect("dial"),
@@ -790,7 +817,7 @@ mod tests {
     async fn a_failed_reset_discards_the_socket() {
         let (port, mock) = mock_backend().await;
         let cred = tcp(port);
-        let pool = ConnectionPool::new(cfg(4, 1_000, 30_000, 60_000), Duration::from_secs(2));
+        let pool = ConnectionPool::new_unrestricted_for_test(cfg(4, 1_000, 30_000, 60_000), Duration::from_secs(2));
         let key = PoolKey::new("team-a", &cred);
         let conn = pool.acquire(&key, &cred).await.expect("dial");
         mock.fail_reset(true);
@@ -807,7 +834,7 @@ mod tests {
     async fn a_dirty_boundary_is_never_pooled() {
         let (port, mock) = mock_backend().await;
         let cred = tcp(port);
-        let pool = ConnectionPool::new(cfg(4, 1_000, 30_000, 60_000), Duration::from_secs(2));
+        let pool = ConnectionPool::new_unrestricted_for_test(cfg(4, 1_000, 30_000, 60_000), Duration::from_secs(2));
         let key = PoolKey::new("team-a", &cred);
         let conn = pool.acquire(&key, &cred).await.expect("dial");
         pool.checkin(conn, Checkin::discard()).await;
@@ -820,7 +847,7 @@ mod tests {
     async fn another_keys_idle_socket_is_evicted_for_capacity() {
         let (port, mock) = mock_backend().await;
         let cred = tcp(port);
-        let pool = ConnectionPool::new(cfg(1, 200, 30_000, 60_000), Duration::from_secs(2));
+        let pool = ConnectionPool::new_unrestricted_for_test(cfg(1, 200, 30_000, 60_000), Duration::from_secs(2));
         let a = PoolKey::new("team-a", &cred);
         let b = PoolKey::new("team-b", &cred);
         pool.checkin(pool.acquire(&a, &cred).await.expect("dial a"), CLEAN)
@@ -834,7 +861,7 @@ mod tests {
     async fn revoked_tenants_lose_their_idle_sockets() {
         let (port, mock) = mock_backend().await;
         let cred = tcp(port);
-        let pool = ConnectionPool::new(cfg(4, 1_000, 30_000, 60_000), Duration::from_secs(2));
+        let pool = ConnectionPool::new_unrestricted_for_test(cfg(4, 1_000, 30_000, 60_000), Duration::from_secs(2));
         let key = PoolKey::new("team-a", &cred);
         pool.checkin(pool.acquire(&key, &cred).await.expect("dial"), CLEAN)
             .await;

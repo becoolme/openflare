@@ -120,6 +120,8 @@ pub struct PgProxy {
     active: AtomicU64,
     #[cfg(test)]
     test_routes: Mutex<Option<HashMap<String, (String, String)>>>,
+    #[cfg(test)]
+    allow_private_origin: bool,
 }
 
 impl PgProxy {
@@ -142,6 +144,31 @@ impl PgProxy {
             active: AtomicU64::new(0),
             #[cfg(test)]
             test_routes: Mutex::new(None),
+            #[cfg(test)]
+            allow_private_origin: false,
+        })
+    }
+
+    #[cfg(test)]
+    fn new_unrestricted_for_test(
+        cfg: PgProxyConfig,
+        pool: Option<PoolConfig>,
+        creds: Arc<crate::pg::PgCredentialStore>,
+        desired: Arc<FileDesiredStore>,
+    ) -> Arc<Self> {
+        let io_timeout = Duration::from_millis(cfg.connect_timeout_ms);
+        Arc::new(Self {
+            global: Arc::new(Semaphore::new(cfg.max_sessions)),
+            pool: pool.map(|p| ConnectionPool::new_unrestricted_for_test(p, io_timeout)),
+            cfg,
+            creds,
+            desired,
+            sessions: Mutex::new(HashMap::new()),
+            per_binding: Mutex::new(HashMap::new()),
+            next_id: AtomicU64::new(1),
+            active: AtomicU64::new(0),
+            test_routes: Mutex::new(None),
+            allow_private_origin: true,
         })
     }
 
@@ -559,9 +586,16 @@ impl PgProxy {
             }
             None => {
                 let started = Instant::now();
-                match pgwire::connect(&tcp, Duration::from_millis(self.cfg.connect_timeout_ms))
-                    .await
-                {
+                let timeout = Duration::from_millis(self.cfg.connect_timeout_ms);
+                #[cfg(test)]
+                let dialed = if self.allow_private_origin {
+                    pgwire::connect_unrestricted_for_test(&tcp, timeout).await
+                } else {
+                    pgwire::connect(&tcp, timeout).await
+                };
+                #[cfg(not(test))]
+                let dialed = pgwire::connect(&tcp, timeout).await;
+                match dialed {
                     Ok(conn) => {
                         reg().observe(
                             "of_provider_pgproxy_upstream_connect_ms",
@@ -1121,7 +1155,7 @@ mod tests {
             vec![],
             1,
         ));
-        let p = PgProxy::new(cfg, pool, creds, desired);
+        let p = PgProxy::new_unrestricted_for_test(cfg, pool, creds, desired);
         p.set_routes(
             routes
                 .iter()

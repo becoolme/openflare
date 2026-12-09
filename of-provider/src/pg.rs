@@ -328,18 +328,41 @@ pub struct PgResponse {
 pub struct PgBackend {
     client: reqwest::Client,
     creds: std::sync::Arc<PgCredentialStore>,
+    enforce_public: bool,
 }
 
 impl PgBackend {
     /// Build a backend over `creds`. The reqwest client carries no
-    /// default headers and follows no redirects.
+    /// default headers, follows no redirects, and enforces public-only
+    /// connect-time egress resolution by default.
     pub fn new(creds: std::sync::Arc<PgCredentialStore>) -> Self {
-        let client = reqwest::Client::builder()
+        let enforce_public =
+            std::env::var("OF_ALLOW_PRIVATE_PG_ORIGIN").ok().as_deref() != Some("1");
+        Self::with_egress_policy(creds, enforce_public)
+    }
+
+    #[cfg(test)]
+    fn new_unrestricted_for_test(creds: std::sync::Arc<PgCredentialStore>) -> Self {
+        Self::with_egress_policy(creds, false)
+    }
+
+    fn with_egress_policy(creds: std::sync::Arc<PgCredentialStore>, enforce_public: bool) -> Self {
+        let mut builder = reqwest::Client::builder()
             .timeout(PG_REQUEST_TIMEOUT)
-            .redirect(reqwest::redirect::Policy::none())
-            .build()
-            .unwrap_or_else(|_| reqwest::Client::new());
-        Self { client, creds }
+            .redirect(reqwest::redirect::Policy::none());
+        if enforce_public {
+            builder = builder
+                .no_proxy()
+                .dns_resolver(std::sync::Arc::new(
+                    crate::egress_guard::PublicOnlyResolver::system(),
+                ));
+        }
+        let client = builder.build().unwrap_or_else(|_| reqwest::Client::new());
+        Self {
+            client,
+            creds,
+            enforce_public,
+        }
     }
 
     /// Authorize + forward one Neon `/sql` request. `body` is the
@@ -377,6 +400,9 @@ impl PgBackend {
                 .chars()
                 .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_');
         if !endpoint_ok || !slug_ok {
+            return Err(ProviderError::PgCredentialUnavailable);
+        }
+        if self.enforce_public && crate::egress_guard::check_endpoint_host(endpoint).is_err() {
             return Err(ProviderError::PgCredentialUnavailable);
         }
         let target = format!("{endpoint}/v1/tenants/{}/sql", cred.tenant_slug);
@@ -667,7 +693,7 @@ mod tests {
     }
 
     fn backend(file: &std::path::Path) -> PgBackend {
-        PgBackend::new(Arc::new(PgCredentialStore::new(file.to_path_buf())))
+        PgBackend::new_unrestricted_for_test(Arc::new(PgCredentialStore::new(file.to_path_buf())))
     }
 
     fn tenants(endpoint: &str, extra: serde_json::Value) -> serde_json::Value {
@@ -1021,5 +1047,43 @@ mod tests {
             r#"{"host":"h","port":5432,"user":"u","password":"p","database":"d","sslcert":"x"}"#
         )
         .is_err());
+    }
+
+    #[tokio::test]
+    async fn pg_backend_rejects_loopback_imds_and_private_endpoints() {
+        let canary = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = canary.local_addr().unwrap().port();
+        let hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let hits_bg = std::sync::Arc::clone(&hits);
+        let bg = tokio::spawn(async move {
+            while let Ok((_sock, _)) = canary.accept().await {
+                hits_bg.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
+        });
+
+        for endpoint in [
+            format!("http://127.0.0.1:{port}"),
+            format!("http://localhost:{port}"),
+            "http://169.254.169.254".to_string(),
+            "http://10.0.0.1:5432".to_string(),
+        ] {
+            let (_d, path) = creds_file(tenants(&endpoint, serde_json::json!({})));
+            let be = PgBackend::new(Arc::new(PgCredentialStore::new(path)));
+            let res = be
+                .execute(
+                    &ctx(true, "ofpgcred:t-1"),
+                    br#"{"query":"SELECT 1","params":[]}"#,
+                    &[],
+                )
+                .await;
+            assert!(res.is_err(), "expected egress denial for {endpoint}");
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        bg.abort();
+        assert_eq!(
+            hits.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "loopback canary must receive zero HTTP requests"
+        );
     }
 }

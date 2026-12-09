@@ -1065,3 +1065,23 @@ fn registry_new_sweeps_stale_trash() {
     let _reg = EngineRegistry::new(root.clone());
     assert!(!stale.exists());
 }
+
+#[test]
+fn db_enforces_max_page_count_against_zeroblob_disk_amplification() {
+    let tmp = tempfile::tempdir().unwrap();
+    // SAFETY: unit test sets an isolated env var read only by RusqliteEngine::open.
+    unsafe {
+        std::env::set_var("OF_SQL_MAX_PAGE_COUNT", "64");
+    }
+    let e = open(&tmp);
+    // SAFETY: unit test restores the isolated env var immediately after open().
+    unsafe {
+        std::env::remove_var("OF_SQL_MAX_PAGE_COUNT");
+    }
+    batch(&e, &["CREATE TABLE blob_bomb(b BLOB)"]).unwrap();
+    let res = batch(&e, &["INSERT INTO blob_bomb VALUES (zeroblob(512 * 1024))"]);
+    assert!(
+        res.is_err(),
+        "zeroblob exceeding max_page_count must fail with database full, got: {res:?}"
+    );
+}

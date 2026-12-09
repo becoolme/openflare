@@ -55,6 +55,42 @@ pub fn check_endpoint_host(endpoint: &str) -> Result<(), EgressDenied> {
     Ok(())
 }
 
+/// Resolve a tenant-supplied TCP `host:port` under the public-only policy and
+/// return the verified [`SocketAddr`]s to dial directly (preventing DNS
+/// rebinding between validation and connect).
+pub async fn resolve_public_tcp(host: &str, port: u16) -> Result<Vec<SocketAddr>, EgressDenied> {
+    let bare = host
+        .strip_prefix('[')
+        .and_then(|h| h.strip_suffix(']'))
+        .unwrap_or(host);
+    if bare.is_empty() {
+        return Err(EgressDenied { code: "invalid" });
+    }
+    if let Ok(ip) = bare.parse::<IpAddr>() {
+        return match deny_code(ip) {
+            Some(code) => Err(EgressDenied { code }),
+            None => Ok(vec![SocketAddr::new(ip, port)]),
+        };
+    }
+    let name = bare.trim_end_matches('.').to_ascii_lowercase();
+    if name == "localhost" || name.ends_with(".localhost") {
+        return Err(EgressDenied {
+            code: "ip_loopback",
+        });
+    }
+    let addrs: Vec<SocketAddr> = tokio::net::lookup_host((bare, port))
+        .await
+        .map_err(|_| EgressDenied { code: "no_address" })?
+        .collect();
+    if addrs.is_empty() {
+        return Err(EgressDenied { code: "no_address" });
+    }
+    if let Some(code) = addrs.iter().find_map(|a| deny_code(a.ip())) {
+        return Err(EgressDenied { code });
+    }
+    Ok(addrs)
+}
+
 /// True when `err` (or anything in its source chain) is an
 /// [`EgressDenied`] refusal.
 pub fn is_egress_denied(err: &(dyn std::error::Error + 'static)) -> bool {
