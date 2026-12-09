@@ -45,7 +45,8 @@ USAGE:
   of login [--site|--url <http://127.0.0.1:8787|https://plane>] [--profile <name>]
            [--token-file <p>] [--cell <id>] [--team <id>]      (token file, stdin, or paste)
   of login --browser --console-url <https://console> [--url <plane api>] [...]
-           (approve in the browser, like `wrangler login`; admin only; OF_CONSOLE_URL works too)
+           (approve in the browser, like `wrangler login`; admin only; OF_CONSOLE_URL works too;
+            the plane API defaults to the console origin unless --url or OF_PLANE_URL is set)
   of logout [--profile <name>]
   of profiles
   of whoami [--profile <name>]
@@ -2333,6 +2334,154 @@ async fn browser_login(args: &[String], plane_url: &str) -> Result<String, Strin
     .await
 }
 
+/// Which page the loopback listener shows the browser after the console
+/// redirects back to `of login --browser`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CallbackPage {
+    /// The console approved; the CLI is redeeming the one-time code.
+    Approved,
+    /// The user pressed Deny in the console.
+    Denied,
+    /// The callback did not carry this login's state nonce.
+    Mismatch,
+}
+
+fn html_escape(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for c in raw.chars() {
+        match c {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#39;"),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// Self-contained page (inline CSS and SVG, no external assets) for the
+/// browser-login callback. Colors, type and radii follow the console's
+/// design tokens (`apps/console/app/assets/css/shell.css` in
+/// openflare-control) so approval and callback read as one flow: dark by
+/// default like the console, light under `prefers-color-scheme: light`.
+fn callback_page_html(page: CallbackPage, console_host: &str, profile: &str) -> String {
+    let host = html_escape(console_host);
+    let profile = html_escape(profile);
+    let (title, tone, icon, heading, detail) = match page {
+        CallbackPage::Approved => (
+            "Signed in",
+            "ok",
+            r#"<path d="M7 12.5l3.2 3.2L17 9" />"#,
+            "You're signed in".to_string(),
+            format!(
+                "Approved <code>of</code> for <strong>{host}</strong> as profile \
+                 <code>{profile}</code>. Your terminal is finishing up; \
+                 you can close this tab."
+            ),
+        ),
+        CallbackPage::Denied => (
+            "Sign-in denied",
+            "err",
+            r#"<path d="M8.5 8.5l7 7M15.5 8.5l-7 7" />"#,
+            "Sign-in denied".to_string(),
+            format!(
+                "No key was created for <strong>{host}</strong>. \
+                 You can close this tab; run <code>of login --browser</code> again to retry."
+            ),
+        ),
+        CallbackPage::Mismatch => (
+            "Sign-in not completed",
+            "err",
+            r#"<path d="M12 7.5v5.5M12 16.5v.01" />"#,
+            "Sign-in not completed".to_string(),
+            "This approval does not match the <code>of login</code> waiting in your \
+             terminal. Return to your terminal and run <code>of login --browser</code> again."
+                .to_string(),
+        ),
+    };
+    format!(
+        r##"<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="dark light">
+<title>{title} · OpenFlare</title>
+<style>
+:root {{
+  --bg: #09090b; --s1: #111113; --b1: #232327; --t1: #fafafa; --t2: #c9c9cf;
+  --t3: #8a8a93; --t4: #6b6b73; --ok: #3dd68c; --err: #ff5c57;
+  --logo-ring: #fafaf8; --logo-flame: #ff7a45;
+}}
+@media (prefers-color-scheme: light) {{
+  :root {{
+    --bg: #fafaf8; --s1: #ffffff; --b1: #e3e3de; --t1: #0e0e10; --t2: #3a3a40;
+    --t3: #66666e; --t4: #8a8a92; --ok: #138a50; --err: #d3302b;
+    --logo-ring: #0e0e10; --logo-flame: #f6501e;
+  }}
+}}
+* {{ box-sizing: border-box; }}
+html, body {{ margin: 0; min-height: 100%; }}
+body {{
+  background: var(--bg); color: var(--t1);
+  font: 14px/1.55 Geist, Inter, system-ui, -apple-system, "Segoe UI", sans-serif;
+  display: flex; align-items: center; justify-content: center;
+  min-height: 100vh; padding: 24px 16px;
+  -webkit-font-smoothing: antialiased;
+}}
+main {{ width: 100%; max-width: 440px; display: flex; flex-direction: column; gap: 18px; }}
+.brand {{ display: flex; align-items: center; gap: 10px; font-weight: 600; letter-spacing: -0.01em; }}
+.gl {{
+  font-family: "Geist Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 10.5px; letter-spacing: 0.06em; text-transform: uppercase; color: var(--t4);
+}}
+.card {{
+  background: var(--s1); border: 1px solid var(--b1); border-radius: 12px;
+  padding: 22px 22px 20px; display: flex; flex-direction: column; gap: 12px;
+}}
+.icon {{
+  width: 36px; height: 36px; border-radius: 999px; display: grid; place-items: center;
+  border: 1px solid currentColor;
+}}
+.icon svg {{ width: 20px; height: 20px; fill: none; stroke: currentColor; stroke-width: 2;
+  stroke-linecap: round; stroke-linejoin: round; }}
+.ok {{ color: var(--ok); }}
+.err {{ color: var(--err); }}
+h1 {{ margin: 0; font-size: 22px; font-weight: 600; letter-spacing: -0.03em; color: var(--t1); }}
+p {{ margin: 0; color: var(--t2); overflow-wrap: anywhere; }}
+strong {{ color: var(--t1); font-weight: 500; }}
+code {{
+  font-family: "Geist Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 12.5px; color: var(--t1);
+}}
+.foot {{ font-size: 12.5px; color: var(--t3); }}
+</style>
+</head>
+<body>
+<main>
+  <div class="brand">
+    <svg width="26" height="26" viewBox="0 0 64 64" aria-hidden="true">
+      <path d="M44.62 17.98A22 22 0 1 1 19.38 17.98" fill="none" style="stroke: var(--logo-ring)" stroke-width="7" stroke-linecap="round"/>
+      <path d="M34 4C35.5 15 43 22 43 36A11 11 0 0 1 21 36C21 27.5 25.5 22 28 16C29 20.5 30.6 22.6 32 23.6C32.4 17 33 10.5 34 4Z" style="fill: var(--logo-flame)"/>
+    </svg>
+    <span>OpenFlare</span>
+  </div>
+  <section class="card" role="status">
+    <div class="icon {tone}"><svg viewBox="0 0 24 24" aria-hidden="true">{icon}</svg></div>
+    <div class="gl">CLI login</div>
+    <h1>{heading}</h1>
+    <p>{detail}</p>
+  </section>
+  <div class="foot">Return to your terminal to continue.</div>
+</main>
+</body>
+</html>
+"##
+    )
+}
+
 /// Browser-login implementation with the opener seam separated so tests
 /// can drive the loopback callback without starting a desktop browser.
 async fn browser_login_with_opener<F>(
@@ -2346,11 +2495,17 @@ where
     use base64::Engine;
     use sha2::{Digest, Sha256};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    let console_raw = arg(args, "--console-url")
-        .map(str::to_string)
-        .or_else(|| std::env::var("OF_CONSOLE_URL").ok())
+    let console_raw = login_console_url(args)
         .ok_or("--browser needs --console-url <console origin> (or OF_CONSOLE_URL)")?;
     let console = of_local::plane::validate_plane_url(&console_raw)?;
+    let console_host = reqwest::Url::parse(&console)
+        .ok()
+        .and_then(|u| {
+            u.host_str()
+                .map(|h| u.port().map_or(h.to_string(), |p| format!("{h}:{p}")))
+        })
+        .unwrap_or_else(|| console.clone());
+    let profile_name = arg(args, "--profile").unwrap_or("default");
     let b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD;
     let rand = ring::rand::SystemRandom::new();
     let mut raw = [0u8; 48];
@@ -2398,24 +2553,20 @@ where
                 continue;
             }
             let q: std::collections::HashMap<_, _> = u.query_pairs().into_owned().collect();
-            let respond = |ok: bool| {
-                let body = if ok {
-                    "<h3>openflare: signed in. You can close this tab and return to your terminal.</h3>"
-                } else {
-                    "<h3>openflare: login was not completed. Return to your terminal.</h3>"
-                };
-                format!("HTTP/1.1 200 OK\r\ncontent-type: text/html; charset=utf-8\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len())
+            let respond = |page: CallbackPage| {
+                let body = callback_page_html(page, &console_host, profile_name);
+                format!("HTTP/1.1 200 OK\r\ncontent-type: text/html; charset=utf-8\r\ncontent-length: {}\r\ncache-control: no-store\r\nconnection: close\r\n\r\n{body}", body.len())
             };
             if q.get("state").map(String::as_str) != Some(state.as_str()) {
-                let _ = sock.write_all(respond(false).as_bytes()).await;
+                let _ = sock.write_all(respond(CallbackPage::Mismatch).as_bytes()).await;
                 continue; // wrong/forged state: keep waiting for the real callback
             }
             if let Some(err) = q.get("error") {
-                let _ = sock.write_all(respond(false).as_bytes()).await;
+                let _ = sock.write_all(respond(CallbackPage::Denied).as_bytes()).await;
                 return Err(format!("login denied in browser ({err})"));
             }
             if let Some(code) = q.get("code") {
-                let _ = sock.write_all(respond(true).as_bytes()).await;
+                let _ = sock.write_all(respond(CallbackPage::Approved).as_bytes()).await;
                 return Ok::<String, String>(code.clone());
             }
         }
@@ -2524,6 +2675,30 @@ async fn discovery_ids(
     }
 }
 
+/// Console origin for `of login --browser`: `--console-url`, then
+/// `OF_CONSOLE_URL`.
+fn login_console_url(args: &[String]) -> Option<String> {
+    arg(args, "--console-url")
+        .map(str::to_string)
+        .or_else(|| std::env::var("OF_CONSOLE_URL").ok())
+}
+
+/// Plane API target for `of login`: an explicit `--url`/`--site`, then
+/// `OF_PLANE_URL`, then (browser login only) the console origin, then the
+/// local all-in-one. Explicit targets always win so a console hosted apart
+/// from its plane API still works.
+fn resolve_login_plane_url(
+    url_flag: Option<&str>,
+    env_plane: Option<String>,
+    browser_console: Option<&str>,
+) -> String {
+    url_flag
+        .map(str::to_string)
+        .or(env_plane)
+        .or_else(|| browser_console.map(str::to_string))
+        .unwrap_or_else(|| "http://127.0.0.1:8787".to_string())
+}
+
 async fn cmd_login(args: &[String]) -> Result<(), String> {
     if !positional(args).is_empty() {
         return Err("of login takes no positional arguments".into());
@@ -2539,13 +2714,34 @@ async fn cmd_login(args: &[String]) -> Result<(), String> {
         (Some(u), _) => Some(u),
         (None, s) => s,
     };
-    let raw_url = url_flag
-        .map(str::to_string)
-        .or_else(|| std::env::var("OF_PLANE_URL").ok())
-        .unwrap_or_else(|| "http://127.0.0.1:8787".to_string());
-    let url = of_local::plane::validate_plane_url(&raw_url)?;
     let browser = args.iter().any(|a| a == "--browser");
+    // Browser login: the console and the plane API usually share one
+    // origin, so a console URL with no explicit plane target means "sign
+    // in to that site", not the local all-in-one.
+    let console = if browser {
+        login_console_url(args)
+            .map(|raw| of_local::plane::validate_plane_url(&raw))
+            .transpose()?
+    } else {
+        None
+    };
+    let url_source = if url_flag.is_some() {
+        "--url"
+    } else if std::env::var("OF_PLANE_URL").is_ok() {
+        "OF_PLANE_URL"
+    } else if console.is_some() {
+        "console origin"
+    } else {
+        "default"
+    };
+    let raw_url = resolve_login_plane_url(
+        url_flag,
+        std::env::var("OF_PLANE_URL").ok(),
+        console.as_deref(),
+    );
+    let url = of_local::plane::validate_plane_url(&raw_url)?;
     let token = if browser {
+        eprintln!("Plane API: {url} (from {url_source})");
         // Fail fast on a wrong --url before the user approves anything;
         // approval mints a 90-day key that would otherwise be wasted.
         plane_preflight(&url).await?;
@@ -8885,6 +9081,64 @@ mod tests {
             rig.target_hits.load(std::sync::atomic::Ordering::SeqCst),
             0,
             "redirect target received the credential-bearing exchange"
+        );
+    }
+
+    #[test]
+    fn callback_pages_escape_and_mark_their_state() {
+        let ok = callback_page_html(CallbackPage::Approved, "dash.example.com", "prod");
+        assert!(ok.starts_with("<!doctype html>"));
+        assert!(ok.contains("You're signed in"));
+        assert!(ok.contains("<strong>dash.example.com</strong>"));
+        assert!(ok.contains("<code>prod</code>"));
+        assert!(ok.contains("prefers-color-scheme: light"));
+        // Self-contained: no external stylesheets, scripts, images or fonts.
+        for needle in ["<link", "<script", "src=", "@import", "url("] {
+            assert!(!ok.contains(needle), "callback page references {needle}");
+        }
+
+        let hostile =
+            callback_page_html(CallbackPage::Denied, "<script>alert(1)</script>", "a\"b'&");
+        assert!(!hostile.contains("<script>alert"));
+        assert!(hostile.contains("&lt;script&gt;alert(1)&lt;/script&gt;"));
+        assert!(hostile.contains("Sign-in denied"));
+
+        let mismatch = callback_page_html(CallbackPage::Mismatch, "h", "p");
+        assert!(mismatch.contains("Sign-in not completed"));
+        assert!(mismatch.contains("class=\"icon err\""));
+        assert!(html_escape("a\"b'&<>") == "a&quot;b&#39;&amp;&lt;&gt;");
+    }
+
+    #[test]
+    fn login_plane_url_resolution_order() {
+        let console = Some("https://dash.example.com");
+        // Browser login with only a console URL: plane = console origin.
+        assert_eq!(
+            resolve_login_plane_url(None, None, console),
+            "https://dash.example.com"
+        );
+        // An explicit --url always wins over the console origin.
+        assert_eq!(
+            resolve_login_plane_url(Some("https://api.example.com"), None, console),
+            "https://api.example.com"
+        );
+        // So does OF_PLANE_URL.
+        assert_eq!(
+            resolve_login_plane_url(None, Some("https://env.example.com".into()), console),
+            "https://env.example.com"
+        );
+        assert_eq!(
+            resolve_login_plane_url(
+                Some("https://api.example.com"),
+                Some("https://env.example.com".into()),
+                console
+            ),
+            "https://api.example.com"
+        );
+        // No console (non-browser login): the local all-in-one default.
+        assert_eq!(
+            resolve_login_plane_url(None, None, None),
+            "http://127.0.0.1:8787"
         );
     }
 

@@ -592,3 +592,87 @@ fn destructive_commands_require_explicit_confirmation() {
     assert!(!out.status.success());
     assert!(text(&out.stderr).contains("--yes only applies to destructive commands"));
 }
+
+/// Minimal plane stand-in: answers every request with 503 and records the
+/// request lines, so `of login --browser` stops at the health preflight
+/// (before any browser opens) and the test can see which origin it probed.
+fn unhealthy_plane() -> (String, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+    use std::io::{BufRead, BufReader, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+    let origin = format!("http://{}", listener.local_addr().expect("addr"));
+    let hits = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let seen = hits.clone();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { continue };
+            let mut line = String::new();
+            let _ = BufReader::new(&stream).read_line(&mut line);
+            seen.lock().unwrap().push(line.trim().to_string());
+            let _ = stream.write_all(
+                b"HTTP/1.1 503 Service Unavailable\r\ncontent-length: 0\r\nconnection: close\r\n\r\n",
+            );
+        }
+    });
+    (origin, hits)
+}
+
+fn browser_login(sandbox: &Sandbox, args: &[&str]) -> Output {
+    let mut command = Command::new(of());
+    command
+        .arg("login")
+        .arg("--browser")
+        .args(args)
+        .stdin(Stdio::null())
+        .env("OF_CONFIG_HOME", sandbox.config_home())
+        .env_remove("OF_PLANE_URL")
+        .env_remove("OF_CONSOLE_URL");
+    command.output().expect("run of login")
+}
+
+#[test]
+fn browser_login_defaults_the_plane_to_the_console_origin() {
+    let sandbox = Sandbox::new();
+    let (console, hits) = unhealthy_plane();
+    let output = browser_login(&sandbox, &["--console-url", &console]);
+    let stderr = text(&output.stderr);
+    assert!(!output.status.success(), "{stderr}");
+    assert!(
+        stderr.contains(&format!("Plane API: {console} (from console origin)")),
+        "{stderr}"
+    );
+    assert!(stderr.contains(&format!("plane at {console}")), "{stderr}");
+    assert!(
+        hits.lock()
+            .unwrap()
+            .iter()
+            .any(|l| l.starts_with("GET /healthz ")),
+        "preflight did not reach the console origin: {:?}",
+        hits.lock().unwrap()
+    );
+}
+
+#[test]
+fn browser_login_explicit_url_beats_the_console_origin() {
+    let sandbox = Sandbox::new();
+    let (console, console_hits) = unhealthy_plane();
+    let (plane, plane_hits) = unhealthy_plane();
+    let output = browser_login(&sandbox, &["--console-url", &console, "--url", &plane]);
+    let stderr = text(&output.stderr);
+    assert!(!output.status.success(), "{stderr}");
+    assert!(
+        stderr.contains(&format!("Plane API: {plane} (from --url)")),
+        "{stderr}"
+    );
+    assert!(
+        plane_hits
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|l| l.starts_with("GET /healthz ")),
+        "{stderr}"
+    );
+    assert!(
+        console_hits.lock().unwrap().is_empty(),
+        "console origin was probed despite --url"
+    );
+}
