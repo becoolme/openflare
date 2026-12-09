@@ -121,6 +121,14 @@ pub const D1_RESULT_TOO_LARGE: &str =
 pub const D1_DUMP_MAX_BYTES: usize = 64 * 1024 * 1024;
 const D1_DUMP_TOO_LARGE: &str = "D1 dump exceeded the local 64 MiB export limit";
 
+/// Default `PRAGMA max_page_count` for every opened database: 10 GiB at
+/// SQLite's default 4096-byte page, matching Cloudflare D1's documented
+/// per-database size limit. `OF_SQL_MAX_PAGE_COUNT` overrides it (values
+/// below 16 or unparsable fall back to this default); the value is read
+/// when a database is opened, so a change takes effect after `of-sql`
+/// restarts.
+pub const D1_DEFAULT_MAX_PAGE_COUNT: u32 = 2_621_440;
+
 #[derive(Debug, Serialize, Deserialize)]
 pub struct Meta {
     pub served_by: String,
@@ -608,7 +616,7 @@ impl RusqliteEngine {
             .ok()
             .and_then(|v| v.parse::<u32>().ok())
             .filter(|&n| n >= 16)
-            .unwrap_or(262_144);
+            .unwrap_or(D1_DEFAULT_MAX_PAGE_COUNT);
         let init_sql = if wal_capture {
             format!(
                 "PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0; PRAGMA synchronous=FULL; PRAGMA temp_store=MEMORY; PRAGMA max_page_count={max_pages};"
