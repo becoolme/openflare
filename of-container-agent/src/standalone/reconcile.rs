@@ -23,6 +23,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::net::{Ipv4Addr, SocketAddrV4};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sha2::{Digest, Sha256};
 
@@ -46,7 +47,8 @@ use super::public_tcp::{
     PUBLIC_TCP_VERSION,
 };
 use super::status::{
-    ContainerStatus, InstanceStatus, PublicTcpExposureStatus, StatusFile, StatusWriter,
+    ContainerStatus, HostRolloutStatus, InstanceStatus, PublicTcpExposureStatus, StatusFile,
+    StatusWriter,
 };
 use super::tar::{self, TarFile};
 use super::volume_backup::{self, Archived, BackupRequest, BackupResult};
@@ -54,12 +56,159 @@ use super::{Mode, RunnerConfig, ASSIGNMENT_FILE, IPAM_FILE, STATUS_FILE};
 use crate::firewall::standalone::{FirewallApi, FirewallNetwork};
 
 pub const BACKOFF_CAP: Duration = Duration::from_secs(300);
+/// Upper bound for a host-settings migration to become ready. The per-app
+/// deadline is the smaller of this cap and the app's own start/health window.
+pub const HOST_ROLLOUT_TIMEOUT_CAP: Duration = Duration::from_secs(300);
+const HOST_SETTINGS_FILE: &str = "host-settings.json";
+const HOST_ROLLOUT_FILE: &str = "host-rollout.json";
+const HOST_MIGRATIONS_FILE: &str = "host-migrations.json";
 
 pub fn backoff(step: u32) -> Duration {
     Duration::from_secs(1u64 << step.min(9)).min(BACKOFF_CAP)
 }
 
 type Key = (String, String);
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct HostSettings {
+    runtime: String,
+    enforce_disk_quota: bool,
+}
+
+impl HostSettings {
+    fn current(config: &RunnerConfig) -> Self {
+        Self {
+            runtime: config.runtime.clone(),
+            enforce_disk_quota: config.enforce_disk_quota,
+        }
+    }
+
+    fn hash(&self) -> String {
+        host_settings_hash(&self.runtime, self.enforce_disk_quota)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct HostRolloutFile {
+    version: u8,
+    target_host_hash: String,
+    tenant_id: String,
+    container_id: String,
+    deployment_id: String,
+    app_hash: String,
+    error: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct HostMigrationsFile {
+    version: u8,
+    migrations: Vec<HostMigrationRecord>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct HostMigrationRecord {
+    tenant_id: String,
+    container_id: String,
+    deployment_id: String,
+    app_hash: String,
+    target_host_hash: String,
+    started_unix: u64,
+    timeout_secs: u64,
+    has_volumes: bool,
+}
+
+impl HostMigrationRecord {
+    fn new(key: &Key, migration: &HostMigration) -> Self {
+        Self {
+            tenant_id: key.0.clone(),
+            container_id: key.1.clone(),
+            deployment_id: migration.deployment_id.clone(),
+            app_hash: migration.app_hash.clone(),
+            target_host_hash: migration.target_host_hash.clone(),
+            started_unix: migration.started_unix,
+            timeout_secs: migration.timeout.as_secs(),
+            has_volumes: migration.has_volumes,
+        }
+    }
+
+    fn key(&self) -> Key {
+        (self.tenant_id.clone(), self.container_id.clone())
+    }
+
+    fn matches(
+        &self,
+        key: &Key,
+        spec: &StandaloneContainerDesired,
+        target: &TargetFingerprint,
+    ) -> bool {
+        self.tenant_id == key.0
+            && self.container_id == key.1
+            && self.deployment_id == spec.deployment_id
+            && self.app_hash == target.app_hash
+            && self.target_host_hash == target.host_hash
+    }
+
+    fn migration(&self, now: Instant) -> HostMigration {
+        let elapsed = Duration::from_secs(unix_now().saturating_sub(self.started_unix));
+        HostMigration {
+            deployment_id: self.deployment_id.clone(),
+            app_hash: self.app_hash.clone(),
+            target_host_hash: self.target_host_hash.clone(),
+            started_at: now.checked_sub(elapsed).unwrap_or(now),
+            started_unix: self.started_unix,
+            timeout: Duration::from_secs(self.timeout_secs),
+            has_volumes: self.has_volumes,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct HostHalt {
+    target_host_hash: String,
+    key: Key,
+    deployment_id: String,
+    app_hash: String,
+    error: String,
+}
+
+#[derive(Clone, Debug)]
+struct TargetFingerprint {
+    /// Existing combined replacement hash (create inputs plus host settings).
+    hash: String,
+    /// Create inputs with runtime/quota excluded.
+    app_hash: String,
+    /// Runtime/quota only.
+    host_hash: String,
+}
+
+#[derive(Clone, Debug)]
+struct HostMigration {
+    deployment_id: String,
+    app_hash: String,
+    target_host_hash: String,
+    started_at: Instant,
+    started_unix: u64,
+    timeout: Duration,
+    has_volumes: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HostMigrationNeed {
+    None,
+    New,
+    Existing,
+}
+
+fn host_settings_hash(runtime: &str, enforce_disk_quota: bool) -> String {
+    naming::spec_hash(&json!({
+        "runtime": runtime,
+        "quota": enforce_disk_quota,
+    }))
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum InstanceState {
@@ -95,6 +244,10 @@ struct Instance {
     health: Option<HealthCheckDesired>,
     restart_policy: RestartPolicy,
     state: InstanceState,
+    /// Readiness observed by this runner process. Adoption conservatively
+    /// starts unconfirmed even though the container is serving, so a host
+    /// migration cannot complete before a post-restart health observation.
+    readiness_confirmed: bool,
     restarts: u32,
     backoff_step: u32,
     started_at: Instant,
@@ -104,6 +257,8 @@ struct Instance {
     next_probe: Instant,
     failures: u32,
     secret_volume: Option<String>,
+    app_hash: Option<String>,
+    host_hash: Option<String>,
 }
 
 #[derive(Default)]
@@ -113,6 +268,11 @@ struct ContainerState {
     error: Option<String>,
     create_failures: u32,
     next_create: Option<Instant>,
+    /// A host-runtime/quota migration admitted by the rollout limiter. The
+    /// entry remains while its replacement is created, supervised and retried;
+    /// it is cleared only when the target replica set is ready or a user
+    /// deploy/superseding host setting makes it obsolete.
+    host_migration: Option<HostMigration>,
 }
 
 pub struct Runner<D, F, P> {
@@ -141,6 +301,19 @@ pub struct Runner<D, F, P> {
     /// How old a file of an op without a live job must be before
     /// [`volume_backup::sweep_orphans`] removes it.
     orphan_ttl: Duration,
+    /// Host settings recorded before the current runner invocation. They let
+    /// pre-label instances be classified as host-only migrations after a
+    /// runtime/quota flip.
+    recorded_host_settings: Option<HostSettings>,
+    /// In-flight migrations recovered before their desired entries are
+    /// reconciled. Entries are consumed by the first matching rollout pass.
+    recovered_host_migrations: BTreeMap<Key, HostMigrationRecord>,
+    host_migrations_persisted: Vec<HostMigrationRecord>,
+    host_files_loaded: bool,
+    host_halt: Option<HostHalt>,
+    /// Failed migration to service first when the operator reverses the host
+    /// setting that caused the halt.
+    host_rollout_priority: Option<Key>,
 }
 
 struct ExecJob {
@@ -205,6 +378,12 @@ impl<D: DockerApi, F: FirewallApi, P: Prober> Runner<D, F, P> {
             execs: BTreeMap::new(),
             free_space: volume_backup::free_bytes,
             orphan_ttl: volume_backup::ORPHAN_TTL,
+            recorded_host_settings: None,
+            recovered_host_migrations: BTreeMap::new(),
+            host_migrations_persisted: Vec::new(),
+            host_files_loaded: false,
+            host_halt: None,
+            host_rollout_priority: None,
         }
     }
 
@@ -274,6 +453,17 @@ impl<D: DockerApi, F: FirewallApi, P: Prober> Runner<D, F, P> {
             self.write_status();
             return;
         };
+        self.load_host_files();
+        let current_host = host_settings_hash(&self.config.runtime, self.config.enforce_disk_quota);
+        if let Some(halt) = self
+            .host_halt
+            .as_ref()
+            .filter(|halt| halt.target_host_hash != current_host)
+            .cloned()
+        {
+            self.host_rollout_priority = Some(halt.key);
+            self.clear_host_halt();
+        }
         if !self.adopted {
             match self.adopt(now).await {
                 Ok(()) => self.adopted = true,
@@ -329,8 +519,14 @@ impl<D: DockerApi, F: FirewallApi, P: Prober> Runner<D, F, P> {
             self.supervise(key, now).await;
         }
 
-        // 4. Roll every desired container towards its target.
-        for (key, spec) in &desired {
+        // 4. Roll every desired container towards its target. After a halt,
+        // reverse the failed migration before spending migration slots on
+        // already migrated apps.
+        let mut rolling: Vec<_> = desired.iter().collect();
+        if let Some(priority) = &self.host_rollout_priority {
+            rolling.sort_by_key(|(key, _)| *key != priority);
+        }
+        for (key, spec) in rolling {
             if self.held(key) {
                 continue;
             }
@@ -354,9 +550,222 @@ impl<D: DockerApi, F: FirewallApi, P: Prober> Runner<D, F, P> {
         if let Err(error) = self.sync_firewall(&egress).await {
             tracing::warn!(%error, "firewall sync failed");
         }
+        self.sync_host_migrations_file();
+        self.reconcile_host_halt();
+        self.sync_host_settings_file();
         let exposures = self.write_public_tcp_map(&assignment);
         self.write_status_for(&assignment, &desired, exposures);
         self.write_gateway_map(&assignment, &desired);
+    }
+
+    fn host_settings_path(&self) -> std::path::PathBuf {
+        self.config.standalone_dir.join(HOST_SETTINGS_FILE)
+    }
+
+    fn host_rollout_path(&self) -> std::path::PathBuf {
+        self.config.standalone_dir.join(HOST_ROLLOUT_FILE)
+    }
+
+    fn host_migrations_path(&self) -> std::path::PathBuf {
+        self.config.standalone_dir.join(HOST_MIGRATIONS_FILE)
+    }
+
+    /// Load runner-owned host rollout state once per process. The assignment
+    /// and containers are inputs owned by other actors; these files are the
+    /// runner's own memory across the restart that applies a host flag.
+    fn load_host_files(&mut self) {
+        if self.host_files_loaded {
+            return;
+        }
+        self.host_files_loaded = true;
+        match std::fs::read(self.host_settings_path()) {
+            Ok(bytes) => match serde_json::from_slice::<HostSettings>(&bytes) {
+                Ok(settings) => self.recorded_host_settings = Some(settings),
+                Err(error) => {
+                    tracing::warn!(%error, "host settings state unreadable; legacy host migrations are unclassified")
+                }
+            },
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                // First runner generation carrying this state file (or a fresh
+                // install). The current settings are the only possible baseline
+                // for instances created before host/app hash labels existed.
+                let current = HostSettings::current(&self.config);
+                self.persist_host_settings(&current);
+                self.recorded_host_settings = Some(current);
+            }
+            Err(error) => tracing::warn!(%error, "host settings state unreadable"),
+        }
+
+        match std::fs::read(self.host_rollout_path()) {
+            Ok(bytes) => match serde_json::from_slice::<HostRolloutFile>(&bytes) {
+                Ok(file) if file.version == 1 => {
+                    self.host_halt = Some(HostHalt {
+                        target_host_hash: file.target_host_hash,
+                        key: (file.tenant_id, file.container_id),
+                        deployment_id: file.deployment_id,
+                        app_hash: file.app_hash,
+                        error: file.error,
+                    });
+                }
+                Ok(_) => tracing::warn!("unsupported host rollout state version ignored"),
+                Err(error) => tracing::warn!(%error, "host rollout state unreadable"),
+            },
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => tracing::warn!(%error, "host rollout state unreadable"),
+        }
+
+        match std::fs::read(self.host_migrations_path()) {
+            Ok(bytes) => match serde_json::from_slice::<HostMigrationsFile>(&bytes) {
+                Ok(file) if file.version == 1 => {
+                    self.recovered_host_migrations = file
+                        .migrations
+                        .iter()
+                        .map(|migration| (migration.key(), migration.clone()))
+                        .collect();
+                    self.host_migrations_persisted = file.migrations;
+                }
+                Ok(_) => tracing::warn!("unsupported host migrations state version ignored"),
+                Err(error) => tracing::warn!(%error, "host migrations state unreadable"),
+            },
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => tracing::warn!(%error, "host migrations state unreadable"),
+        }
+    }
+
+    fn persist_host_settings(&mut self, settings: &HostSettings) {
+        match serde_json::to_vec_pretty(settings) {
+            Ok(bytes) => {
+                if let Err(error) =
+                    of_securefs::atomic_write(&self.host_settings_path(), &bytes, 0o600)
+                {
+                    tracing::warn!(%error, "host settings state write failed");
+                }
+            }
+            Err(error) => tracing::warn!(%error, "host settings state encode failed"),
+        }
+    }
+
+    fn persist_host_halt(&self, halt: &HostHalt) {
+        let file = HostRolloutFile {
+            version: 1,
+            target_host_hash: halt.target_host_hash.clone(),
+            tenant_id: halt.key.0.clone(),
+            container_id: halt.key.1.clone(),
+            deployment_id: halt.deployment_id.clone(),
+            app_hash: halt.app_hash.clone(),
+            error: halt.error.clone(),
+        };
+        match serde_json::to_vec_pretty(&file) {
+            Ok(bytes) => {
+                if let Err(error) =
+                    of_securefs::atomic_write(&self.host_rollout_path(), &bytes, 0o600)
+                {
+                    tracing::warn!(%error, "host rollout state write failed");
+                }
+            }
+            Err(error) => tracing::warn!(%error, "host rollout state encode failed"),
+        }
+    }
+
+    fn sync_host_migrations_file(&mut self) {
+        let migrations = self
+            .containers
+            .iter()
+            .filter_map(|(key, state)| {
+                state
+                    .host_migration
+                    .as_ref()
+                    .map(|migration| HostMigrationRecord::new(key, migration))
+            })
+            .collect::<Vec<_>>();
+        if migrations == self.host_migrations_persisted {
+            return;
+        }
+        let persisted = if migrations.is_empty() {
+            match std::fs::remove_file(self.host_migrations_path()) {
+                Ok(()) => true,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => true,
+                Err(error) => {
+                    tracing::warn!(%error, "host migrations state removal failed");
+                    false
+                }
+            }
+        } else {
+            let file = HostMigrationsFile {
+                version: 1,
+                migrations: migrations.clone(),
+            };
+            match serde_json::to_vec_pretty(&file) {
+                Ok(bytes) => {
+                    match of_securefs::atomic_write(&self.host_migrations_path(), &bytes, 0o600) {
+                        Ok(()) => true,
+                        Err(error) => {
+                            tracing::warn!(%error, "host migrations state write failed");
+                            false
+                        }
+                    }
+                }
+                Err(error) => {
+                    tracing::warn!(%error, "host migrations state encode failed");
+                    false
+                }
+            }
+        };
+        if persisted {
+            self.host_migrations_persisted = migrations;
+        }
+    }
+
+    fn set_host_halt(&mut self, halt: HostHalt) {
+        if self.host_halt.as_ref() == Some(&halt) {
+            return;
+        }
+        self.persist_host_halt(&halt);
+        self.host_halt = Some(halt);
+    }
+
+    fn clear_host_halt(&mut self) {
+        self.host_halt = None;
+        match std::fs::remove_file(self.host_rollout_path()) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => tracing::warn!(%error, "host rollout state removal failed"),
+        }
+    }
+
+    /// A halt is latched until an operator changes the host setting or the
+    /// failed deployment is superseded/removed. In particular, a replacement
+    /// that becomes ready after its deadline does not silently resume the
+    /// rollout: the readiness deadline has already been violated.
+    fn reconcile_host_halt(&mut self) {
+        let Some(halt) = self.host_halt.clone() else {
+            return;
+        };
+        let current = host_settings_hash(&self.config.runtime, self.config.enforce_disk_quota);
+        let still_present =
+            halt.target_host_hash == current && self.containers.contains_key(&halt.key);
+        if !still_present {
+            self.clear_host_halt();
+        }
+    }
+
+    /// Keep the pre-label baseline at the settings that created unlabeled
+    /// instances. Once every live instance carries split labels (or none are
+    /// left), the file can advance to the active host settings.
+    fn sync_host_settings_file(&mut self) {
+        let current = HostSettings::current(&self.config);
+        if self.recorded_host_settings.as_ref() == Some(&current) {
+            return;
+        }
+        let legacy = self
+            .containers
+            .values()
+            .flat_map(|state| state.instances.iter())
+            .any(|instance| instance.host_hash.is_none());
+        if !legacy {
+            self.persist_host_settings(&current);
+            self.recorded_host_settings = Some(current);
+        }
     }
 
     /// A `stopContainer` backup is running for this container.
@@ -395,6 +804,8 @@ impl<D: DockerApi, F: FirewallApi, P: Prober> Runner<D, F, P> {
             let ports = label(naming::LABEL_PORTS)
                 .map(|value| naming::decode_ports(&value))
                 .unwrap_or_default();
+            let app_hash = label(naming::LABEL_APP_SPEC);
+            let host_hash = label(naming::LABEL_HOST_SPEC);
             let secret_volume = Some(naming::secret_volume_name(&item.name));
             state.instances.push(Instance {
                 name: item.name.clone(),
@@ -410,6 +821,7 @@ impl<D: DockerApi, F: FirewallApi, P: Prober> Runner<D, F, P> {
                 } else {
                     InstanceState::Backoff
                 },
+                readiness_confirmed: false,
                 restarts: 0,
                 backoff_step: 0,
                 started_at: now,
@@ -419,6 +831,8 @@ impl<D: DockerApi, F: FirewallApi, P: Prober> Runner<D, F, P> {
                 next_probe: now,
                 failures: 0,
                 secret_volume,
+                app_hash,
+                host_hash,
             });
         }
         Ok(())
@@ -470,11 +884,26 @@ impl<D: DockerApi, F: FirewallApi, P: Prober> Runner<D, F, P> {
         Ok(())
     }
 
-    fn target_hash(
+    fn target_fingerprint(
         &self,
         tenant: &str,
         spec: &StandaloneContainerDesired,
-    ) -> Result<String, String> {
+    ) -> Result<TargetFingerprint, String> {
+        self.target_fingerprint_with(
+            tenant,
+            spec,
+            &self.config.runtime,
+            self.config.enforce_disk_quota,
+        )
+    }
+
+    fn target_fingerprint_with(
+        &self,
+        tenant: &str,
+        spec: &StandaloneContainerDesired,
+        runtime: &str,
+        enforce_disk_quota: bool,
+    ) -> Result<TargetFingerprint, String> {
         let (env, files) = create::resolve_env(tenant, spec, &self.inputs)?;
         let mut secrets = Sha256::new();
         for entry in &env {
@@ -495,11 +924,12 @@ impl<D: DockerApi, F: FirewallApi, P: Prober> Runner<D, F, P> {
         body_spec.routes.clear();
         body_spec.health_check = None;
         body_spec.restart_policy = RestartPolicy::Always;
+        let resolved = hex::encode(secrets.finalize());
         let mut hashed = json!({
             "spec": body_spec,
-            "resolved": hex::encode(secrets.finalize()),
-            "runtime": self.config.runtime,
-            "quota": self.config.enforce_disk_quota,
+            "resolved": resolved,
+            "runtime": runtime,
+            "quota": enforce_disk_quota,
             "dns": self.config.dns,
         });
         // Only present with the gateway on, so enabling it replaces
@@ -507,7 +937,16 @@ impl<D: DockerApi, F: FirewallApi, P: Prober> Runner<D, F, P> {
         if self.gateway.is_some() {
             hashed["gatewayDns"] = json!(true);
         }
-        Ok(naming::spec_hash(&hashed))
+        let mut app = hashed.clone();
+        if let Some(object) = app.as_object_mut() {
+            object.remove("runtime");
+            object.remove("quota");
+        }
+        Ok(TargetFingerprint {
+            hash: naming::spec_hash(&hashed),
+            app_hash: naming::spec_hash(&app),
+            host_hash: host_settings_hash(runtime, enforce_disk_quota),
+        })
     }
 
     async fn supervise(&mut self, key: &Key, now: Instant) {
@@ -549,6 +988,7 @@ impl<D: DockerApi, F: FirewallApi, P: Prober> Runner<D, F, P> {
                         self.docker.start(&instance.name).await?;
                         instance.restarts += 1;
                         instance.state = InstanceState::Starting;
+                        instance.readiness_confirmed = false;
                         instance.started_at = now;
                         instance.started_unix = Some(unix_now());
                         instance.next_probe = now;
@@ -582,11 +1022,15 @@ impl<D: DockerApi, F: FirewallApi, P: Prober> Runner<D, F, P> {
         // Running: readiness / liveness.
         match &instance.health {
             None => {
-                if instance.state == InstanceState::Starting
-                    && now.saturating_duration_since(instance.started_at)
-                        >= self.config.default_start_grace
+                if now.saturating_duration_since(instance.started_at)
+                    >= self.config.default_start_grace
                 {
-                    instance.state = InstanceState::Ready;
+                    if instance.state == InstanceState::Starting {
+                        instance.state = InstanceState::Ready;
+                    }
+                    if instance.state == InstanceState::Ready {
+                        instance.readiness_confirmed = true;
+                    }
                 }
             }
             Some(check) => {
@@ -611,6 +1055,7 @@ impl<D: DockerApi, F: FirewallApi, P: Prober> Runner<D, F, P> {
                 if ok {
                     instance.failures = 0;
                     instance.state = InstanceState::Ready;
+                    instance.readiness_confirmed = true;
                 } else {
                     let in_start_period = instance.state == InstanceState::Starting
                         && now.saturating_duration_since(instance.started_at)
@@ -627,6 +1072,195 @@ impl<D: DockerApi, F: FirewallApi, P: Prober> Runner<D, F, P> {
         Ok(true)
     }
 
+    /// True when replacing `instance` is needed only because the host-level
+    /// runtime/quota fingerprint differs. Split labels are the normal proof;
+    /// the recorded pre-label host settings are the migration path for
+    /// instances created by an older runner.
+    fn host_only_replacement(
+        &self,
+        tenant: &str,
+        spec: &StandaloneContainerDesired,
+        instance: &Instance,
+        target: &TargetFingerprint,
+    ) -> bool {
+        if instance.deployment_id != spec.deployment_id {
+            return false;
+        }
+        if let (Some(app), Some(host)) =
+            (instance.app_hash.as_deref(), instance.host_hash.as_deref())
+        {
+            return app == target.app_hash && host != target.host_hash;
+        }
+        let Some(recorded) = &self.recorded_host_settings else {
+            return false;
+        };
+        if recorded.hash() == target.host_hash {
+            return false;
+        }
+        let Ok(previous) = self.target_fingerprint_with(
+            tenant,
+            spec,
+            &recorded.runtime,
+            recorded.enforce_disk_quota,
+        ) else {
+            return false;
+        };
+        instance.spec_hash == previous.hash
+    }
+
+    fn host_migration_need(
+        &self,
+        key: &Key,
+        spec: &StandaloneContainerDesired,
+        state: &ContainerState,
+        target: &TargetFingerprint,
+    ) -> HostMigrationNeed {
+        if let Some(migration) = &state.host_migration {
+            if migration.deployment_id == spec.deployment_id
+                && migration.app_hash == target.app_hash
+                && migration.target_host_hash == target.host_hash
+            {
+                return HostMigrationNeed::Existing;
+            }
+        }
+        let mut host_only = 0usize;
+        let mut other = false;
+        for instance in state.instances.iter().filter(|instance| {
+            !(instance.deployment_id == spec.deployment_id && instance.spec_hash == target.hash)
+        }) {
+            if self.host_only_replacement(&key.0, spec, instance, target) {
+                host_only += 1;
+            } else {
+                other = true;
+                break;
+            }
+        }
+        if host_only > 0 && !other {
+            HostMigrationNeed::New
+        } else {
+            HostMigrationNeed::None
+        }
+    }
+
+    /// The app's own start grace plus one bounded health-check failure window.
+    /// Probing itself is asynchronous, so one extra interval is included.
+    fn host_migration_timeout(&self, spec: &StandaloneContainerDesired) -> Duration {
+        let seconds = match &spec.health_check {
+            None => self.config.default_start_grace.as_secs(),
+            Some(check) => {
+                u64::from(check.start_period_secs)
+                    + u64::from(check.retries.max(1))
+                        * (u64::from(check.interval_secs.max(1))
+                            + u64::from(check.timeout_secs.max(1)))
+                    + u64::from(check.interval_secs.max(1))
+            }
+        };
+        Duration::from_secs(seconds.max(1)).min(HOST_ROLLOUT_TIMEOUT_CAP)
+    }
+
+    /// Volume migrations are serialized because their writer is stopped before
+    /// the replacement exists. They also consume part of the same global wave
+    /// width as stateless migrations. The current container is already removed
+    /// from the map by `roll`, so counting the map never counts the migration
+    /// being admitted.
+    fn host_rollout_capacity_available(&self, has_volumes: bool) -> bool {
+        let mut volume_in_flight = 0usize;
+        let mut stateless_in_flight = 0usize;
+        for state in self.containers.values() {
+            let Some(migration) = &state.host_migration else {
+                continue;
+            };
+            if migration.has_volumes {
+                volume_in_flight += 1;
+            } else {
+                stateless_in_flight += 1;
+            }
+        }
+        let total_in_flight = volume_in_flight + stateless_in_flight;
+        if has_volumes {
+            volume_in_flight == 0 && total_in_flight < self.config.host_rollout_concurrency
+        } else {
+            total_in_flight < self.config.host_rollout_concurrency
+        }
+    }
+
+    fn update_host_migration(
+        &mut self,
+        key: &Key,
+        spec: &StandaloneContainerDesired,
+        state: &mut ContainerState,
+        target: &TargetFingerprint,
+        now: Instant,
+    ) {
+        let Some(migration) = state.host_migration.clone() else {
+            return;
+        };
+        if migration.deployment_id != spec.deployment_id
+            || migration.app_hash != target.app_hash
+            || migration.target_host_hash != target.host_hash
+        {
+            state.host_migration = None;
+            if self.host_rollout_priority.as_ref() == Some(key) {
+                self.host_rollout_priority = None;
+            }
+            return;
+        }
+        let ready = state
+            .instances
+            .iter()
+            .filter(|instance| {
+                instance.deployment_id == spec.deployment_id
+                    && instance.spec_hash == target.hash
+                    && instance.state == InstanceState::Ready
+                    && instance.readiness_confirmed
+            })
+            .count() as u32;
+        if ready >= spec.replicas {
+            state.host_migration = None;
+            if self.host_rollout_priority.as_ref() == Some(key) {
+                self.host_rollout_priority = None;
+            }
+            return;
+        }
+        if now.saturating_duration_since(migration.started_at) < migration.timeout {
+            return;
+        }
+        let timeout_secs = migration.timeout.as_secs();
+        let error = match state.error.clone() {
+            Some(error) => {
+                format!("{error}; host migration did not become ready within {timeout_secs}s")
+            }
+            None => {
+                let states = state
+                    .instances
+                    .iter()
+                    .filter(|instance| {
+                        instance.deployment_id == migration.deployment_id
+                            && instance.spec_hash == target.hash
+                    })
+                    .map(|instance| instance.state.as_str())
+                    .collect::<BTreeSet<_>>()
+                    .into_iter()
+                    .collect::<Vec<_>>()
+                    .join(",");
+                if states.is_empty() {
+                    format!("host migration did not become ready within {timeout_secs}s")
+                } else {
+                    format!(
+                        "host migration did not become ready within {timeout_secs}s (replacement state: {states})"
+                    )
+                }
+            }
+        };
+        self.set_host_halt(HostHalt {
+            target_host_hash: migration.target_host_hash.clone(),
+            key: key.clone(),
+            deployment_id: migration.deployment_id.clone(),
+            app_hash: migration.app_hash.clone(),
+            error,
+        });
+    }
+
     async fn roll(
         &mut self,
         key: &Key,
@@ -637,7 +1271,7 @@ impl<D: DockerApi, F: FirewallApi, P: Prober> Runner<D, F, P> {
     ) {
         let _ = net_egress;
         let mut state = self.containers.remove(key).unwrap_or_default();
-        let target = match self.target_hash(&key.0, spec) {
+        let target = match self.target_fingerprint(&key.0, spec) {
             Ok(target) => target,
             Err(error) => {
                 // Keep whatever runs; never start with a missing secret.
@@ -647,7 +1281,7 @@ impl<D: DockerApi, F: FirewallApi, P: Prober> Runner<D, F, P> {
             }
         };
         let is_active = |instance: &Instance| {
-            instance.deployment_id == spec.deployment_id && instance.spec_hash == target
+            instance.deployment_id == spec.deployment_id && instance.spec_hash == target.hash
         };
         // Active instances adopt the current spec's runtime settings.
         for instance in state.instances.iter_mut().filter(|i| is_active(i)) {
@@ -659,6 +1293,87 @@ impl<D: DockerApi, F: FirewallApi, P: Prober> Runner<D, F, P> {
                 .map(|port| (port.name.clone(), port.container_port))
                 .collect();
         }
+
+        if state.host_migration.is_none() {
+            if let Some(record) = self.recovered_host_migrations.remove(key) {
+                if record.matches(key, spec, &target) {
+                    state.host_migration = Some(record.migration(now));
+                }
+            }
+        }
+
+        let superseded_halt = self.host_halt.as_ref().is_some_and(|halt| {
+            halt.key.0 == key.0
+                && halt.key.1 == key.1
+                && (halt.deployment_id != spec.deployment_id || halt.app_hash != target.app_hash)
+        });
+        if superseded_halt {
+            self.clear_host_halt();
+        }
+
+        // A halted migration is runner-owned state and must survive a
+        // restart. In-memory migration entries do not; reconstruct only the
+        // exact halted deployment/app fingerprint so a user deploy still
+        // supersedes and clears the halt through the normal path.
+        if state.host_migration.is_none()
+            && self.host_halt.as_ref().is_some_and(|halt| {
+                halt.key.0 == key.0
+                    && halt.key.1 == key.1
+                    && halt.target_host_hash == target.host_hash
+                    && halt.deployment_id == spec.deployment_id
+                    && halt.app_hash == target.app_hash
+            })
+        {
+            state.host_migration = Some(HostMigration {
+                deployment_id: spec.deployment_id.clone(),
+                app_hash: target.app_hash.clone(),
+                target_host_hash: target.host_hash.clone(),
+                started_at: now,
+                started_unix: unix_now(),
+                timeout: self.host_migration_timeout(spec),
+                has_volumes: !spec.volumes.is_empty(),
+            });
+        }
+
+        // Host-level runtime/quota changes are admitted by the rollout
+        // limiter. Anything else (a new deployment, image, secret or create
+        // shape change) keeps the normal unthrottled deploy behavior.
+        let migration_need = self.host_migration_need(key, spec, &state, &target);
+        let mut host_migrating = false;
+        match migration_need {
+            HostMigrationNeed::Existing => host_migrating = true,
+            HostMigrationNeed::New => {
+                let has_volumes = !spec.volumes.is_empty();
+                let halted = self
+                    .host_halt
+                    .as_ref()
+                    .is_some_and(|halt| halt.target_host_hash == target.host_hash);
+                if halted || !self.host_rollout_capacity_available(has_volumes) {
+                    self.containers.insert(key.clone(), state);
+                    return;
+                }
+                state.host_migration = Some(HostMigration {
+                    deployment_id: spec.deployment_id.clone(),
+                    app_hash: target.app_hash.clone(),
+                    target_host_hash: target.host_hash.clone(),
+                    started_at: now,
+                    started_unix: unix_now(),
+                    timeout: self.host_migration_timeout(spec),
+                    has_volumes,
+                });
+                host_migrating = true;
+            }
+            HostMigrationNeed::None => {
+                // A user deploy or a reversed host setting supersedes an older
+                // migration decision. The normal rollout logic below owns it.
+                state.host_migration = None;
+            }
+        }
+        let retire_grace = if host_migrating && !spec.volumes.is_empty() {
+            self.config.volume_stop_grace
+        } else {
+            self.config.stop_grace
+        };
 
         // Scale down / duplicates: active replicas outside 0..replicas, or a
         // second active instance for the same replica.
@@ -684,7 +1399,8 @@ impl<D: DockerApi, F: FirewallApi, P: Prober> Runner<D, F, P> {
             retire.extend(old);
         }
         for instance in &retire {
-            self.retire_from_container(key, &mut state, instance).await;
+            self.retire_from_container(key, &mut state, instance, retire_grace)
+                .await;
         }
 
         // Create missing replicas.
@@ -734,10 +1450,15 @@ impl<D: DockerApi, F: FirewallApi, P: Prober> Runner<D, F, P> {
 
         // Switch: once every desired replica of the target is ready, the
         // old set leaves the sockets and is stopped.
+        let host_migrating = state.host_migration.is_some();
         let ready = state
             .instances
             .iter()
-            .filter(|i| is_active(i) && i.state == InstanceState::Ready)
+            .filter(|i| {
+                is_active(i)
+                    && i.state == InstanceState::Ready
+                    && (!host_migrating || i.readiness_confirmed)
+            })
             .count() as u32;
         if ready >= spec.replicas {
             let (old, active): (Vec<_>, Vec<_>) =
@@ -748,10 +1469,11 @@ impl<D: DockerApi, F: FirewallApi, P: Prober> Runner<D, F, P> {
                 self.update_proxy(key, spec);
                 state = self.containers.remove(key).unwrap_or_default();
                 for instance in &old {
-                    self.retire(instance).await;
+                    self.retire_with_grace(instance, retire_grace).await;
                 }
             }
         }
+        self.update_host_migration(key, spec, &mut state, &target, now);
         self.containers.insert(key.clone(), state);
     }
 
@@ -761,6 +1483,7 @@ impl<D: DockerApi, F: FirewallApi, P: Prober> Runner<D, F, P> {
         key: &Key,
         state: &mut ContainerState,
         instance: &Instance,
+        grace: Duration,
     ) {
         for port in instance.ports.keys() {
             let port_key = PortKey {
@@ -777,15 +1500,16 @@ impl<D: DockerApi, F: FirewallApi, P: Prober> Runner<D, F, P> {
             self.proxy.set_backends(&port_key, remaining);
         }
         let _ = state;
-        self.retire(instance).await;
+        self.retire_with_grace(instance, grace).await;
     }
 
     async fn retire(&mut self, instance: &Instance) {
-        if let Err(error) = self
-            .docker
-            .stop(&instance.name, self.config.stop_grace)
-            .await
-        {
+        self.retire_with_grace(instance, self.config.stop_grace)
+            .await;
+    }
+
+    async fn retire_with_grace(&mut self, instance: &Instance, grace: Duration) {
+        if let Err(error) = self.docker.stop(&instance.name, grace).await {
             tracing::warn!(%error, instance = %instance.name, "stop failed");
         }
         self.release(instance).await;
@@ -811,7 +1535,7 @@ impl<D: DockerApi, F: FirewallApi, P: Prober> Runner<D, F, P> {
         &mut self,
         key: &Key,
         spec: &StandaloneContainerDesired,
-        target: &str,
+        target: &TargetFingerprint,
         replica: u32,
         generation: u64,
         egress: &BTreeMap<String, Egress>,
@@ -839,7 +1563,9 @@ impl<D: DockerApi, F: FirewallApi, P: Prober> Runner<D, F, P> {
                 multi_tenant: self.config.mode == Mode::MultiTenant,
                 enforce_disk_quota: self.config.enforce_disk_quota,
                 dns: &dns,
-                spec_hash: target,
+                spec_hash: &target.hash,
+                app_hash: &target.app_hash,
+                host_hash: &target.host_hash,
             },
             &self.inputs,
         );
@@ -863,7 +1589,7 @@ impl<D: DockerApi, F: FirewallApi, P: Prober> Runner<D, F, P> {
             name,
             replica,
             deployment_id: spec.deployment_id.clone(),
-            spec_hash: target.to_string(),
+            spec_hash: target.hash.clone(),
             ip,
             ports: spec
                 .ports
@@ -873,6 +1599,7 @@ impl<D: DockerApi, F: FirewallApi, P: Prober> Runner<D, F, P> {
             health: spec.health_check.clone(),
             restart_policy: spec.restart_policy,
             state: InstanceState::Starting,
+            readiness_confirmed: false,
             restarts: 0,
             backoff_step: 0,
             started_at: now,
@@ -882,6 +1609,8 @@ impl<D: DockerApi, F: FirewallApi, P: Prober> Runner<D, F, P> {
             next_probe: now,
             failures: 0,
             secret_volume: built.secret_volume.clone(),
+            app_hash: Some(target.app_hash.clone()),
+            host_hash: Some(target.host_hash.clone()),
         })
     }
 
@@ -962,8 +1691,26 @@ impl<D: DockerApi, F: FirewallApi, P: Prober> Runner<D, F, P> {
             .iter()
             .filter(|i| i.deployment_id == spec.deployment_id && i.state == InstanceState::Ready)
             .collect();
-        // Before the switch the previous deployment keeps serving.
-        let serving: Vec<&Instance> = if target_ready.is_empty() {
+        // Before the switch the previous deployment keeps serving. A
+        // host-settings migration reuses the same deployment id, so identify
+        // its replacement by the split labels and keep it out of the serving
+        // set until the migration as a whole is ready. Volume apps have no
+        // old serving set during their deliberate stop-before-start window.
+        let migration = state.host_migration.clone();
+        let migration_target = |instance: &Instance| {
+            migration.as_ref().is_some_and(|migration| {
+                instance.deployment_id == migration.deployment_id
+                    && instance.app_hash.as_deref() == Some(migration.app_hash.as_str())
+                    && instance.host_hash.as_deref() == Some(migration.target_host_hash.as_str())
+            })
+        };
+        let serving: Vec<&Instance> = if migration.is_some() {
+            state
+                .instances
+                .iter()
+                .filter(|i| i.state == InstanceState::Ready && !migration_target(i))
+                .collect()
+        } else if target_ready.is_empty() {
             state
                 .instances
                 .iter()
@@ -1056,10 +1803,35 @@ impl<D: DockerApi, F: FirewallApi, P: Prober> Runner<D, F, P> {
         }
     }
 
+    fn host_rollout_status(&self) -> Option<HostRolloutStatus> {
+        let in_flight = self
+            .containers
+            .values()
+            .filter(|state| state.host_migration.is_some())
+            .count() as u32;
+        if in_flight == 0 && self.host_halt.is_none() {
+            return None;
+        }
+        Some(HostRolloutStatus {
+            state: if self.host_halt.is_some() {
+                "halted"
+            } else {
+                "rolling"
+            },
+            runtime: self.config.runtime.clone(),
+            enforce_disk_quota: self.config.enforce_disk_quota,
+            in_flight,
+            failing_tenant_id: self.host_halt.as_ref().map(|halt| halt.key.0.clone()),
+            failing_container_id: self.host_halt.as_ref().map(|halt| halt.key.1.clone()),
+            error: self.host_halt.as_ref().map(|halt| halt.error.clone()),
+        })
+    }
+
     fn write_status(&mut self) {
         let status = StatusFile {
             revision: 0,
             assignment_error: self.assignment_error.clone(),
+            host_rollout: None,
             containers: vec![],
         };
         if let Err(error) = self.status.write(status) {
@@ -1111,6 +1883,7 @@ impl<D: DockerApi, F: FirewallApi, P: Prober> Runner<D, F, P> {
         let status = StatusFile {
             revision: assignment.revision,
             assignment_error: self.assignment_error.clone(),
+            host_rollout: self.host_rollout_status(),
             containers,
         };
         if let Err(error) = self.status.write(status) {
@@ -1522,6 +2295,7 @@ impl<D: DockerApi + Clone + 'static, F: FirewallApi, P: Prober> Runner<D, F, P> 
             match result {
                 Ok(()) => {
                     instance.state = InstanceState::Starting;
+                    instance.readiness_confirmed = false;
                     instance.started_at = now;
                     instance.started_unix = Some(unix_now());
                     instance.next_probe = now;
@@ -1869,6 +2643,32 @@ mod tests {
             }
         }
 
+        /// Restart the runner over the same Docker/mock IPAM state, optionally
+        /// changing host-level settings exactly as a process restart would.
+        fn restart(&mut self, edit: impl FnOnce(&mut RunnerConfig)) {
+            let ipam = self.runner.ipam.state().clone();
+            let mut config = self.runner.config.clone();
+            edit(&mut config);
+            let pool = config.subnet_pool;
+            let old = std::mem::replace(
+                &mut self.runner,
+                Runner::with_ipam(
+                    config,
+                    self.docker.clone(),
+                    MockFirewall(self.docker.clone()),
+                    self.healthy.clone(),
+                    Ipam::in_memory(pool),
+                ),
+            );
+            drop(old);
+            for network in ipam.networks.keys() {
+                self.runner.ipam.ensure_network(network).unwrap();
+            }
+            for (name, lease) in &ipam.instances {
+                self.runner.ipam.allocate(name, &lease.network_id).unwrap();
+            }
+        }
+
         async fn tick(&mut self, advance: Duration) -> Vec<String> {
             self.now += advance;
             self.runner.converge(self.now).await;
@@ -1895,6 +2695,75 @@ mod tests {
                 port_name: "http".into(),
             })
         }
+    }
+
+    fn count_calls(calls: &[String], prefix: &str) -> usize {
+        calls.iter().filter(|call| call.starts_with(prefix)).count()
+    }
+
+    fn use_runc(config: &mut RunnerConfig) {
+        config.runtime = "runc".into();
+        config.mode = Mode::SingleOwner;
+    }
+
+    fn use_runsc(config: &mut RunnerConfig) {
+        config.runtime = "runsc".into();
+        config.mode = Mode::MultiTenant;
+    }
+
+    fn named(mut spec: StandaloneContainerDesired, index: usize) -> StandaloneContainerDesired {
+        spec.name = format!("api{index}");
+        spec
+    }
+
+    fn stateless(index: usize) -> StandaloneContainerDesired {
+        named(container(&format!("c{index}"), "d1"), index)
+    }
+
+    fn with_volume(mut spec: StandaloneContainerDesired) -> StandaloneContainerDesired {
+        spec.volumes.push(VolumeMountDesired {
+            volume_id: format!("vol_{}", spec.container_id),
+            mount_path: "/data".into(),
+            read_only: false,
+        });
+        spec
+    }
+
+    fn live_containers(h: &Harness, container_id: &str) -> Vec<String> {
+        h.docker
+            .state()
+            .containers
+            .iter()
+            .filter(|(_, container)| {
+                container.body["Labels"][naming::LABEL_CONTAINER].as_str() == Some(container_id)
+            })
+            .map(|(name, _)| name.clone())
+            .collect()
+    }
+
+    fn runtime_of(h: &Harness, name: &str) -> String {
+        h.docker.state().containers[name].body["HostConfig"]["Runtime"]
+            .as_str()
+            .unwrap_or("")
+            .to_string()
+    }
+
+    fn status_json(h: &Harness) -> serde_json::Value {
+        let path = h.runner.config.standalone_dir.join(STATUS_FILE);
+        serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap()
+    }
+
+    fn with_fast_health(mut spec: StandaloneContainerDesired) -> StandaloneContainerDesired {
+        spec.health_check = Some(HealthCheckDesired {
+            kind: HealthCheckKind::Tcp,
+            port_name: "http".into(),
+            path: None,
+            interval_secs: 1,
+            timeout_secs: 1,
+            retries: 1,
+            start_period_secs: 0,
+        });
+        spec
     }
 
     fn with_health(mut spec: StandaloneContainerDesired) -> StandaloneContainerDesired {
@@ -2161,6 +3030,495 @@ mod tests {
         let start = index_of(&calls, "start ofc-");
         assert!(stop < start, "{calls:?}");
         assert!(!calls.iter().any(|c| c.starts_with("volume-remove")));
+    }
+
+    #[tokio::test]
+    async fn host_runtime_change_rolls_stateless_apps_in_waves() {
+        let mut h = Harness::with_config(|config| config.host_rollout_concurrency = 2);
+        let specs: Vec<_> = (1..=5).map(stateless).collect();
+        h.runner
+            .set_assignment(assignment(specs.clone()), Inputs::default());
+        h.tick(Duration::ZERO).await;
+        h.tick(Duration::from_secs(5)).await;
+        let old_hashes: BTreeMap<String, String> = h
+            .runner
+            .containers
+            .iter()
+            .map(|((_, container), state)| {
+                assert_eq!(state.instances.len(), 1);
+                (container.clone(), state.instances[0].spec_hash.clone())
+            })
+            .collect();
+
+        // The operational shape is a runner restart with a different trust
+        // tier/runtime. Adoption must recover the split hash labels.
+        h.restart(use_runc);
+        h.runner
+            .set_assignment(assignment(specs.clone()), Inputs::default());
+        let calls = h.tick(Duration::from_secs(1)).await;
+        assert_eq!(count_calls(&calls, "create ofc-"), 2, "{calls:?}");
+        assert_eq!(count_calls(&calls, "stop ofc-"), 0, "{calls:?}");
+        assert_eq!(
+            h.runner
+                .containers
+                .values()
+                .filter(|state| state.host_migration.is_some())
+                .count(),
+            2
+        );
+        for index in 3..=5 {
+            let state = &h.runner.containers[&("t1".into(), format!("c{index}"))];
+            assert_eq!(state.instances.len(), 1);
+            assert_eq!(
+                state.instances[0].spec_hash,
+                old_hashes[&format!("c{index}")]
+            );
+        }
+
+        // First wave ready => their old instances retire and the next wave is
+        // admitted in the same reconcile pass.
+        let calls = h.tick(Duration::from_secs(5)).await;
+        assert_eq!(count_calls(&calls, "stop ofc-"), 2, "{calls:?}");
+        assert_eq!(count_calls(&calls, "create ofc-"), 2, "{calls:?}");
+        let migrating: Vec<_> = h
+            .runner
+            .containers
+            .iter()
+            .filter(|(_, state)| state.host_migration.is_some())
+            .map(|((_, container), _)| container.clone())
+            .collect();
+        assert_eq!(migrating, vec!["c3".to_string(), "c4".to_string()]);
+        let c5 = &h.runner.containers[&("t1".into(), "c5".into())];
+        assert_eq!(c5.instances.len(), 1);
+        assert_eq!(c5.instances[0].spec_hash, old_hashes["c5"]);
+
+        let calls = h.tick(Duration::from_secs(5)).await;
+        assert_eq!(count_calls(&calls, "stop ofc-"), 2, "{calls:?}");
+        assert_eq!(count_calls(&calls, "create ofc-"), 1, "{calls:?}");
+        assert!(h.runner.containers[&("t1".into(), "c5".into())]
+            .host_migration
+            .is_some());
+
+        let calls = h.tick(Duration::from_secs(5)).await;
+        assert_eq!(count_calls(&calls, "stop ofc-"), 1, "{calls:?}");
+        assert!(h
+            .runner
+            .containers
+            .values()
+            .all(|state| state.host_migration.is_none()));
+        for index in 1..=5 {
+            let names = live_containers(&h, &format!("c{index}"));
+            assert_eq!(names.len(), 1);
+            assert_eq!(runtime_of(&h, &names[0]), "runc");
+        }
+        assert!(status_json(&h).get("hostRollout").is_none());
+    }
+
+    #[tokio::test]
+    async fn pre_label_instances_use_recorded_host_settings_for_throttling() {
+        let mut h = Harness::with_config(|config| config.host_rollout_concurrency = 1);
+        let specs: Vec<_> = (1..=2).map(stateless).collect();
+        h.runner
+            .set_assignment(assignment(specs.clone()), Inputs::default());
+        h.tick(Duration::ZERO).await;
+        h.tick(Duration::from_secs(5)).await;
+
+        // Simulate containers created before the split hash labels existed.
+        // The recorded host-settings file is the migration evidence left by
+        // the previous runner generation.
+        for container in h.docker.state().containers.values_mut() {
+            let labels = container.body["Labels"].as_object_mut().unwrap();
+            labels.remove(naming::LABEL_APP_SPEC);
+            labels.remove(naming::LABEL_HOST_SPEC);
+        }
+        h.restart(use_runc);
+        h.runner
+            .set_assignment(assignment(specs), Inputs::default());
+        let calls = h.tick(Duration::from_secs(1)).await;
+        assert_eq!(count_calls(&calls, "create ofc-"), 1, "{calls:?}");
+        assert_eq!(
+            h.runner
+                .containers
+                .values()
+                .filter(|state| state.host_migration.is_some())
+                .count(),
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn disk_quota_change_is_a_throttled_host_migration() {
+        let mut h = Harness::with_config(|config| config.enforce_disk_quota = false);
+        h.runner.set_assignment(
+            assignment(vec![with_fast_health(stateless(1))]),
+            Inputs::default(),
+        );
+        h.tick(Duration::ZERO).await;
+        h.mark_all_healthy();
+        h.tick(Duration::from_secs(1)).await;
+        let old = live_containers(&h, "c1")[0].clone();
+
+        h.restart(|config| config.enforce_disk_quota = true);
+        h.runner.set_assignment(
+            assignment(vec![with_fast_health(stateless(1))]),
+            Inputs::default(),
+        );
+        let calls = h.tick(Duration::from_secs(1)).await;
+        assert_eq!(count_calls(&calls, "create ofc-"), 1, "{calls:?}");
+        assert_eq!(count_calls(&calls, "stop ofc-"), 0, "{calls:?}");
+        assert!(h.docker.state().containers[&old].running);
+        assert_eq!(status_json(&h)["hostRollout"]["state"], "rolling");
+    }
+
+    #[tokio::test]
+    async fn user_image_deploy_is_not_throttled_by_host_rollout() {
+        let mut h = Harness::with_config(|config| config.host_rollout_concurrency = 1);
+        let specs: Vec<_> = (1..=2).map(stateless).collect();
+        h.runner
+            .set_assignment(assignment(specs.clone()), Inputs::default());
+        h.tick(Duration::ZERO).await;
+        h.tick(Duration::from_secs(5)).await;
+
+        h.restart(use_runc);
+        h.runner
+            .set_assignment(assignment(specs.clone()), Inputs::default());
+        let calls = h.tick(Duration::from_secs(1)).await;
+        assert_eq!(count_calls(&calls, "create ofc-"), 1, "{calls:?}");
+        assert!(h.runner.containers[&("t1".into(), "c1".into())]
+            .host_migration
+            .is_some());
+        assert!(h.runner.containers[&("t1".into(), "c2".into())]
+            .host_migration
+            .is_none());
+
+        // An image change is a user deploy even when the host migration wave
+        // is full: it must neither wait for nor consume a host rollout slot.
+        let mut user_specs = specs.clone();
+        user_specs[1].image = format!("ghcr.io/acme/api@sha256:{}", "b".repeat(64));
+        h.runner
+            .set_assignment(assignment(user_specs), Inputs::default());
+        let calls = h.tick(Duration::from_secs(1)).await;
+        assert_eq!(count_calls(&calls, "create ofc-"), 1, "{calls:?}");
+        let c2 = live_containers(&h, "c2")
+            .into_iter()
+            .map(|name| {
+                let state = h.docker.state();
+                (name.clone(), state.containers[&name].body.clone())
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(c2.len(), 2, "old c2 plus replacement: {c2:?}");
+        assert!(c2.iter().any(|(_, body)| body["Image"].as_str()
+            == Some(&format!("ghcr.io/acme/api@sha256:{}", "b".repeat(64)))));
+        assert!(h.runner.containers[&("t1".into(), "c2".into())]
+            .host_migration
+            .is_none());
+    }
+
+    #[tokio::test]
+    async fn unready_stateless_host_replacement_leaves_old_set_serving() {
+        let mut h = Harness::new();
+        let specs = vec![with_fast_health(stateless(1))];
+        h.runner
+            .set_assignment(assignment(specs.clone()), Inputs::default());
+        h.tick(Duration::ZERO).await;
+        h.mark_all_healthy();
+        h.tick(Duration::from_secs(1)).await;
+        let old = live_containers(&h, "c1")[0].clone();
+        let old_backends = h.backends("c1");
+        assert_eq!(old_backends.len(), 1);
+
+        h.restart(use_runc);
+        h.runner
+            .set_assignment(assignment(specs), Inputs::default());
+        h.tick(Duration::from_secs(1)).await;
+        assert!(h.docker.state().containers[&old].running);
+        assert_eq!(live_containers(&h, "c1").len(), 2);
+        assert_eq!(h.backends("c1"), old_backends);
+
+        // Even after the bounded migration window halts the host rollout,
+        // the unready replacement has not displaced the old stateless backend.
+        for _ in 0..3 {
+            h.tick(Duration::from_secs(1)).await;
+        }
+        assert_eq!(h.backends("c1"), old_backends);
+        assert!(h.docker.state().containers[&old].running);
+        assert_eq!(status_json(&h)["hostRollout"]["state"], "halted");
+    }
+
+    #[tokio::test]
+    async fn volume_host_migration_failure_halts_rollout_and_preserves_data_volumes() {
+        let mut h =
+            Harness::with_config(|config| config.volume_stop_grace = Duration::from_secs(75));
+        let mut inputs = Inputs::default();
+        let specs: Vec<_> = (1..=2)
+            .map(|index| {
+                let mut spec = with_fast_health(with_volume(stateless(index)));
+                spec.env.push(EnvDesired {
+                    name: "DB".into(),
+                    value: None,
+                    secret_ref: Some(format!("ctrsec:c{index}:DB")),
+                    as_file: true,
+                });
+                inputs = inputs.clone().with_secret(
+                    "t1",
+                    &format!("ctrsec:c{index}:DB"),
+                    &format!("secret-{index}"),
+                );
+                spec
+            })
+            .collect();
+        h.runner
+            .set_assignment(assignment(specs.clone()), inputs.clone());
+        let mut all_calls = h.tick(Duration::ZERO).await;
+        h.mark_all_healthy();
+        all_calls.extend(h.tick(Duration::from_secs(1)).await);
+        let old_c1 = live_containers(&h, "c1")[0].clone();
+        let old_c2 = live_containers(&h, "c2")[0].clone();
+        let old_c1_ip = h.runner.containers[&("t1".into(), "c1".into())].instances[0].ip;
+
+        h.restart(use_runc);
+        h.runner
+            .set_assignment(assignment(specs.clone()), inputs.clone());
+        all_calls.extend(h.tick(Duration::from_secs(1)).await);
+        // The first volume migration stopped its old writer with the long
+        // grace; the second volume app is untouched because migrations are serial.
+        {
+            let state = h.docker.state();
+            assert_eq!(state.stops.len(), 1);
+            assert_eq!(state.stops[0].0, old_c1);
+            assert_eq!(state.stops[0].1, Duration::from_secs(75));
+            assert!(state.containers[&old_c2].running);
+        }
+        assert!(live_containers(&h, "c1").iter().all(|name| *name != old_c1));
+        // The replacement may reuse the just-released lease. Remove that old
+        // lease from the healthy set so the replacement itself never passes.
+        h.healthy.0.lock().unwrap().remove(&old_c1_ip);
+
+        // Never probe the replacement healthy. At the bounded start+health
+        // deadline the rollout halts without touching the next volume app.
+        for _ in 0..3 {
+            all_calls.extend(h.tick(Duration::from_secs(1)).await);
+        }
+        {
+            let state = h.docker.state();
+            assert_eq!(state.stops.len(), 1, "stops: {:?}", state.stops);
+            assert!(state.containers[&old_c2].running);
+        }
+        let rollout = status_json(&h)["hostRollout"].clone();
+        assert_eq!(rollout["state"], "halted");
+        assert_eq!(rollout["failingContainerId"], "c1");
+        assert_eq!(rollout["inFlight"], 1);
+        assert!(rollout["error"]
+            .as_str()
+            .unwrap_or("")
+            .contains("host migration did not become ready"));
+        assert!(h.runner.containers[&("t1".into(), "c2".into())]
+            .host_migration
+            .is_none());
+
+        // A runner restart without an operator revert must not silently
+        // resume the rollout: the persisted halt reconstructs the failed
+        // migration entry and keeps every not-yet-migrated app untouched.
+        h.restart(|_| {});
+        h.runner.set_assignment(assignment(specs), inputs);
+        all_calls.extend(h.tick(Duration::from_secs(1)).await);
+        assert_eq!(status_json(&h)["hostRollout"]["state"], "halted");
+        assert_eq!(status_json(&h)["hostRollout"]["inFlight"], 1);
+        assert!(h.docker.state().containers[&old_c2].running);
+        assert_eq!(h.docker.state().stops.len(), 1);
+
+        // Data volumes are neither removed nor recreated. Secret volumes are
+        // per-instance and may churn; that is the only volume removal allowed.
+        assert_eq!(
+            all_calls
+                .iter()
+                .filter(|call| call.starts_with("volume-remove ofv-"))
+                .count(),
+            0,
+            "{all_calls:?}"
+        );
+        assert_eq!(
+            all_calls
+                .iter()
+                .filter(|call| call.starts_with("volume-create ofv-"))
+                .count(),
+            2,
+            "{all_calls:?}"
+        );
+        assert!(all_calls
+            .iter()
+            .any(|call| call.starts_with("volume-remove ofs-")));
+    }
+
+    #[tokio::test]
+    async fn stateless_migration_restart_waits_for_post_restart_readiness() {
+        let mut h = Harness::new();
+        h.runner.set_assignment(
+            assignment(vec![with_fast_health(stateless(1))]),
+            Inputs::default(),
+        );
+        h.tick(Duration::ZERO).await;
+        h.mark_all_healthy();
+        h.tick(Duration::from_secs(1)).await;
+        let old = live_containers(&h, "c1")[0].clone();
+        let old_backends = h.backends("c1");
+
+        h.restart(use_runc);
+        h.runner.set_assignment(
+            assignment(vec![with_fast_health(stateless(1))]),
+            Inputs::default(),
+        );
+        h.tick(Duration::from_secs(1)).await;
+        h.mark_all_healthy();
+        assert_eq!(live_containers(&h, "c1").len(), 2);
+
+        // Adoption conservatively treats a running replacement as serving but
+        // not migration-ready. The old backend remains alone until the first
+        // post-restart probe confirms the replacement.
+        h.restart(|_| {});
+        h.runner.set_assignment(
+            assignment(vec![with_fast_health(stateless(1))]),
+            Inputs::default(),
+        );
+        h.tick(Duration::from_secs(1)).await;
+        assert!(h.docker.state().containers[&old].running);
+        assert_eq!(h.backends("c1"), old_backends);
+        assert!(h.runner.containers[&("t1".into(), "c1".into())]
+            .host_migration
+            .is_some());
+
+        h.tick(Duration::from_secs(1)).await;
+        assert!(!h.docker.state().containers.contains_key(&old));
+        let live = live_containers(&h, "c1");
+        assert_eq!(live.len(), 1);
+        assert_eq!(runtime_of(&h, &live[0]), "runc");
+        assert_ne!(h.backends("c1"), old_backends);
+    }
+
+    #[tokio::test]
+    async fn in_flight_volume_migration_survives_runner_restart() {
+        let mut h = Harness::new();
+        let specs: Vec<_> = (1..=2)
+            .map(|index| with_fast_health(with_volume(stateless(index))))
+            .collect();
+        h.runner
+            .set_assignment(assignment(specs.clone()), Inputs::default());
+        h.tick(Duration::ZERO).await;
+        h.mark_all_healthy();
+        h.tick(Duration::from_secs(1)).await;
+        let old_c2 = live_containers(&h, "c2")[0].clone();
+
+        h.restart(use_runc);
+        h.runner
+            .set_assignment(assignment(specs.clone()), Inputs::default());
+        h.tick(Duration::from_secs(1)).await;
+        assert!(h.runner.containers[&("t1".into(), "c1".into())]
+            .host_migration
+            .is_some());
+        let stops_before_restart = h.docker.state().stops.len();
+        assert_eq!(stops_before_restart, 1);
+
+        // Restarting the runner must not lose the serialized volume migration
+        // slot. c1's replacement still needs a post-restart health observation,
+        // and c2 must remain untouched until that migration completes.
+        h.restart(|_| {});
+        h.runner
+            .set_assignment(assignment(specs), Inputs::default());
+        h.tick(Duration::from_secs(1)).await;
+        assert!(h.runner.containers[&("t1".into(), "c1".into())]
+            .host_migration
+            .is_some());
+        assert_eq!(h.docker.state().stops.len(), stops_before_restart);
+        assert!(h.docker.state().containers[&old_c2].running);
+        assert_eq!(status_json(&h)["hostRollout"]["state"], "rolling");
+        assert_eq!(status_json(&h)["hostRollout"]["inFlight"], 1);
+    }
+
+    #[tokio::test]
+    async fn reverting_host_setting_after_halt_restores_failed_volume_app() {
+        let mut h = Harness::with_config(|config| {
+            config.volume_stop_grace = Duration::from_secs(75);
+        });
+        let specs: Vec<_> = (1..=2)
+            .map(|index| with_fast_health(with_volume(stateless(index))))
+            .collect();
+        h.runner
+            .set_assignment(assignment(specs.clone()), Inputs::default());
+        let mut all_calls = h.tick(Duration::ZERO).await;
+        h.mark_all_healthy();
+        all_calls.extend(h.tick(Duration::from_secs(1)).await);
+        let old_c2_ip = h.runner.containers[&("t1".into(), "c2".into())].instances[0].ip;
+
+        // Migrate c1 successfully, then admit c2. c2's replacement must not
+        // inherit the old lease's healthy probe result if the lease is reused.
+        h.restart(use_runc);
+        h.runner
+            .set_assignment(assignment(specs.clone()), Inputs::default());
+        all_calls.extend(h.tick(Duration::from_secs(1)).await);
+        h.mark_all_healthy();
+        h.healthy.0.lock().unwrap().remove(&old_c2_ip);
+        let calls = h.tick(Duration::from_secs(1)).await;
+        all_calls.extend(calls.iter().cloned());
+        assert_eq!(count_calls(&calls, "stop ofc-"), 1, "{calls:?}");
+        assert_eq!(count_calls(&calls, "create ofc-"), 1, "{calls:?}");
+        assert_eq!(runtime_of(&h, &live_containers(&h, "c1")[0]), "runc");
+        for _ in 0..3 {
+            all_calls.extend(h.tick(Duration::from_secs(1)).await);
+        }
+        assert_eq!(status_json(&h)["hostRollout"]["state"], "halted");
+        assert_eq!(status_json(&h)["hostRollout"]["failingContainerId"], "c2");
+        let migrated_c1 = live_containers(&h, "c1")[0].clone();
+        assert_eq!(runtime_of(&h, &migrated_c1), "runc");
+        assert_eq!(live_containers(&h, "c2").len(), 1);
+
+        // Restore the original host setting in the same way an operator does:
+        // restart the runner with the previous runtime. The failed app is
+        // rolled back first; the already migrated app waits for the volume
+        // migration slot instead of being stopped at the same time.
+        h.restart(use_runsc);
+        h.runner
+            .set_assignment(assignment(specs.clone()), Inputs::default());
+        let calls = h.tick(Duration::from_secs(1)).await;
+        all_calls.extend(calls.iter().cloned());
+        assert_eq!(count_calls(&calls, "stop ofc-"), 1, "{calls:?}");
+        assert_eq!(count_calls(&calls, "create ofc-"), 1, "{calls:?}");
+        assert!(h.docker.state().containers[&migrated_c1].running);
+        assert_eq!(runtime_of(&h, &live_containers(&h, "c2")[0]), "runsc");
+
+        h.mark_all_healthy();
+        let calls = h.tick(Duration::from_secs(1)).await;
+        all_calls.extend(calls.iter().cloned());
+        assert_eq!(count_calls(&calls, "stop ofc-"), 1, "{calls:?}");
+        assert_eq!(count_calls(&calls, "create ofc-"), 1, "{calls:?}");
+        assert_eq!(runtime_of(&h, &live_containers(&h, "c1")[0]), "runsc");
+
+        h.mark_all_healthy();
+        all_calls.extend(h.tick(Duration::from_secs(1)).await);
+        assert!(status_json(&h).get("hostRollout").is_none());
+        for id in ["c1", "c2"] {
+            let names = live_containers(&h, id);
+            assert_eq!(names.len(), 1);
+            assert_eq!(runtime_of(&h, &names[0]), "runsc");
+            let state = &h.runner.containers[&("t1".into(), id.into())];
+            assert_eq!(state.instances.len(), 1);
+            assert_eq!(state.instances[0].state, InstanceState::Ready);
+        }
+        assert_eq!(
+            all_calls
+                .iter()
+                .filter(|call| call.starts_with("volume-remove ofv-"))
+                .count(),
+            0,
+            "{all_calls:?}"
+        );
+        assert_eq!(
+            all_calls
+                .iter()
+                .filter(|call| call.starts_with("volume-create ofv-"))
+                .count(),
+            2,
+            "{all_calls:?}"
+        );
     }
 
     #[tokio::test]

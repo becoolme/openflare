@@ -19,6 +19,7 @@ const USAGE: &str = "usage: of-container-runner --assignment-dir DIR --render-in
   [--socket-gid GID] [--subnet-pool CIDR (default 10.200.0.0/16)]
   [--dns IPV4]... [--gateway-map-dir DIR]
   [--public-tcp-dir DIR] [--public-tcp-status-file PATH] [--enforce-disk-quota] [--reconcile-interval-secs N]
+  [--host-rollout-concurrency N (default 4)] [--volume-stop-grace-secs N (default 60)]
   [--no-firewall (development only)]";
 
 enum Parsed {
@@ -42,6 +43,8 @@ fn parse_args(args: &[String]) -> Result<Parsed, String> {
     let mut enforce_disk_quota = false;
     let mut manage_firewall = true;
     let mut reconcile_interval = Duration::from_secs(2);
+    let mut host_rollout_concurrency = 4usize;
+    let mut volume_stop_grace = Duration::from_secs(60);
 
     let mut iter = args.iter().skip(1);
     while let Some(flag) = iter.next() {
@@ -84,6 +87,21 @@ fn parse_args(args: &[String]) -> Result<Parsed, String> {
                     .ok_or("--reconcile-interval-secs must be 1..=60")?;
                 reconcile_interval = Duration::from_secs(secs);
             }
+            "--host-rollout-concurrency" => {
+                host_rollout_concurrency = value()?
+                    .parse::<usize>()
+                    .ok()
+                    .filter(|n| (1..=64).contains(n))
+                    .ok_or("--host-rollout-concurrency must be 1..=64")?;
+            }
+            "--volume-stop-grace-secs" => {
+                let secs = value()?
+                    .parse::<u64>()
+                    .ok()
+                    .filter(|s| (1..=3600).contains(s))
+                    .ok_or("--volume-stop-grace-secs must be 1..=3600")?;
+                volume_stop_grace = Duration::from_secs(secs);
+            }
             other => return Err(format!("unknown argument {other}")),
         }
     }
@@ -108,6 +126,8 @@ fn parse_args(args: &[String]) -> Result<Parsed, String> {
         reconcile_interval,
         pull_timeout: Duration::from_secs(600),
         stop_grace: Duration::from_secs(10),
+        volume_stop_grace,
+        host_rollout_concurrency,
         manage_firewall,
         dns,
         gateway_map_dir,
@@ -219,6 +239,30 @@ mod tests {
             Some(PathBuf::from("/run/openflare/gateway"))
         );
         assert!(parse_args(&args(&["--gateway-map-dir", "gateway"])).is_err());
+    }
+
+    #[test]
+    fn host_rollout_flags_parse_with_defaults_and_bounds() {
+        let Ok(Parsed::Run(config)) = parse_args(&args(&[])) else {
+            panic!("parse failed");
+        };
+        assert_eq!(config.host_rollout_concurrency, 4);
+        assert_eq!(config.volume_stop_grace, Duration::from_secs(60));
+
+        let Ok(Parsed::Run(config)) = parse_args(&args(&[
+            "--host-rollout-concurrency",
+            "2",
+            "--volume-stop-grace-secs",
+            "90",
+        ])) else {
+            panic!("parse failed");
+        };
+        assert_eq!(config.host_rollout_concurrency, 2);
+        assert_eq!(config.volume_stop_grace, Duration::from_secs(90));
+        assert!(parse_args(&args(&["--host-rollout-concurrency", "0"])).is_err());
+        assert!(parse_args(&args(&["--host-rollout-concurrency", "65"])).is_err());
+        assert!(parse_args(&args(&["--volume-stop-grace-secs", "0"])).is_err());
+        assert!(parse_args(&args(&["--volume-stop-grace-secs", "3601"])).is_err());
     }
 
     #[test]

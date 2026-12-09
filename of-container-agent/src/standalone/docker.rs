@@ -807,6 +807,9 @@ pub mod mock {
     #[derive(Default, Debug)]
     pub struct MockState {
         pub calls: Vec<String>,
+        /// `(container, grace)` for every stop call, including containers
+        /// that no longer exist.
+        pub stops: Vec<(String, Duration)>,
         pub containers: BTreeMap<String, MockContainer>,
         pub networks: BTreeMap<String, String>,
         pub volumes: BTreeMap<String, BTreeMap<String, String>>,
@@ -925,8 +928,9 @@ pub mod mock {
             container.running = true;
             Ok(())
         }
-        async fn stop(&mut self, name: &str, _grace: Duration) -> io::Result<()> {
+        async fn stop(&mut self, name: &str, grace: Duration) -> io::Result<()> {
             self.log(format!("stop {name}"));
+            self.state().stops.push((name.to_string(), grace));
             if let Some(container) = self.state().containers.get_mut(name) {
                 container.running = false;
             }

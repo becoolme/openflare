@@ -15,6 +15,12 @@ pub const LABEL_DEPLOYMENT: &str = "openflare.deployment";
 pub const LABEL_REPLICA: &str = "openflare.replica";
 pub const LABEL_ROLE: &str = "openflare.role";
 pub const LABEL_SPEC: &str = "openflare.spec";
+/// Hash of the deployment-specific create inputs, excluding host-level
+/// runtime/quota settings. Paired with [`LABEL_HOST_SPEC`] so a restart can
+/// tell a host-settings migration from a user deploy.
+pub const LABEL_APP_SPEC: &str = "openflare.spec.app";
+/// Hash of the host-level runtime/quota settings used to create the instance.
+pub const LABEL_HOST_SPEC: &str = "openflare.spec.host";
 pub const LABEL_IP: &str = "openflare.ip";
 /// `name=port,…` so an instance adopted after a runner restart can still be
 /// proxied while its deployment is being replaced.
