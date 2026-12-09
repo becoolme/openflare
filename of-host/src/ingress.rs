@@ -630,6 +630,9 @@ pub struct IngressState {
     wc: Arc<crate::wc::Store>,
     /// Single-flight collapsing for cache misses (per pod).
     flights: crate::wc::Flights,
+    /// Per-host traffic analytics minute counters. The store is immutable
+    /// after startup and shared across policy rebuilds.
+    traffic: Arc<crate::traffic::TrafficAnalytics>,
     /// Standalone containers: runner socket root. Unset =
     /// [`DEFAULT_CONTAINER_RUNTIME_DIR`].
     container_runtime_dir: std::sync::OnceLock<std::path::PathBuf>,
@@ -639,6 +642,11 @@ impl IngressState {
     /// Workers Cache store (control-plane purge + diagnostics).
     pub fn cache_store(&self) -> &Arc<crate::wc::Store> {
         &self.wc
+    }
+
+    /// Shared per-host traffic analytics store.
+    pub fn traffic(&self) -> Arc<crate::traffic::TrafficAnalytics> {
+        self.traffic.clone()
     }
 
     /// New state. `routes` is replaced wholesale on each converge.
@@ -677,6 +685,7 @@ impl IngressState {
             preview_auth: std::sync::OnceLock::new(),
             wc: Arc::new(crate::wc::Store::new()),
             flights: crate::wc::Flights::default(),
+            traffic: crate::traffic::TrafficAnalytics::new(Default::default()),
             container_runtime_dir: std::sync::OnceLock::new(),
         })
     }
@@ -769,6 +778,7 @@ impl IngressState {
             preview_auth: copy_once_lock(&self.preview_auth),
             wc: self.wc.clone(),
             flights: self.flights.clone(),
+            traffic: self.traffic.clone(),
             container_runtime_dir: copy_once_lock(&self.container_runtime_dir),
         })
     }
@@ -808,6 +818,7 @@ impl IngressState {
             preview_auth: copy_once_lock(&self.preview_auth),
             wc: self.wc.clone(),
             flights: self.flights.clone(),
+            traffic: self.traffic.clone(),
             container_runtime_dir: copy_once_lock(&self.container_runtime_dir),
         })
     }
@@ -847,6 +858,7 @@ impl IngressState {
             preview_auth: copy_once_lock(&self.preview_auth),
             wc: self.wc.clone(),
             flights: self.flights.clone(),
+            traffic: self.traffic.clone(),
             container_runtime_dir: copy_once_lock(&self.container_runtime_dir),
         })
     }
@@ -887,6 +899,7 @@ impl IngressState {
             preview_auth: copy_once_lock(&self.preview_auth),
             wc: self.wc.clone(),
             flights: self.flights.clone(),
+            traffic: self.traffic.clone(),
             container_runtime_dir: copy_once_lock(&self.container_runtime_dir),
         })
     }
@@ -933,6 +946,7 @@ impl IngressState {
             preview_auth: copy_once_lock(&self.preview_auth),
             wc: self.wc.clone(),
             flights: self.flights.clone(),
+            traffic: self.traffic.clone(),
             container_runtime_dir: copy_once_lock(&self.container_runtime_dir),
         })
     }
@@ -1143,10 +1157,61 @@ pub async fn serve(
 
 type UpstreamBody = http_body_util::combinators::UnsyncBoxBody<Bytes, axum::Error>;
 
+/// Build the immutable traffic-analytics dimensions for a routable
+/// request. This intentionally repeats the lightweight host/route lookup
+/// done by `proxy_inner`: it never influences routing, and an atomic route
+/// swap can only make one boundary sample missing or attributed to the
+/// older route's path gate.
+fn traffic_exchange_for(
+    state: &Arc<IngressState>,
+    peer: &SocketAddr,
+    req: &Request,
+) -> Option<Arc<crate::traffic::TrafficExchange>> {
+    let host_raw = req
+        .headers()
+        .get(header::HOST)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string)
+        .or_else(|| req.uri().authority().map(|a| a.as_str().to_string()))?;
+    let host = normalize_host(&host_raw)?;
+    let routes = state.routes.load();
+    let target = routes.lookup(&host).or_else(|| {
+        state
+            .dev_catch_all
+            .load(std::sync::atomic::Ordering::Relaxed)
+            .then(|| routes.catch_all())
+            .flatten()
+    })?;
+    let collect_paths = target
+        .as_worker()
+        .is_some_and(|worker| worker.traffic_collect_paths);
+    let path = collect_paths.then(|| crate::traffic::normalize_path(req.uri().path()));
+    let client_ip = geoip_lookup_ip(&state.client_ip, &peer.ip(), req.headers());
+    let country = client_ip.and_then(|ip| {
+        state
+            .geoip
+            .as_deref()
+            .and_then(|geo| geo.lookup(ip))
+            .and_then(|record| record.country)
+    });
+    let user_agent = req
+        .headers()
+        .get(header::USER_AGENT)
+        .map(|value| value.as_bytes());
+    Some(state.traffic().begin_exchange(
+        &host,
+        req.method(),
+        path,
+        country.as_deref(),
+        client_ip,
+        user_agent,
+    ))
+}
+
 async fn proxy(
     State(state): State<Arc<IngressState>>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
-    req: Request,
+    mut req: Request,
 ) -> Result<Response, IngressError> {
     // Hard boundary: a panic inside the handler must surface as a typed
     // 500 — never as an aborted connection task (which shows up client-
@@ -1160,6 +1225,10 @@ async fn proxy(
         .get(header::HOST)
         .and_then(|v| v.to_str().ok())
         .map(str::to_owned);
+    let traffic = traffic_exchange_for(&state, &peer, &req);
+    if let Some(exchange) = &traffic {
+        req.extensions_mut().insert(exchange.clone());
+    }
     let inner = std::panic::AssertUnwindSafe(proxy_inner(state, peer, req));
     let result = match inner.catch_unwind().await {
         Ok(result) => result,
@@ -1169,8 +1238,17 @@ async fn proxy(
         }
     };
     match result {
-        Ok(response) => Ok(response),
-        Err(err) => Ok(error_response(err, html, host_hint.as_deref())),
+        Ok(response) => Ok(match traffic {
+            Some(exchange) => crate::traffic::wrap_response(response, exchange),
+            None => response,
+        }),
+        Err(err) => {
+            let response = error_response(err, html, host_hint.as_deref());
+            Ok(match traffic {
+                Some(exchange) => crate::traffic::wrap_response(response, exchange),
+                None => response,
+            })
+        }
     }
 }
 
@@ -2010,6 +2088,13 @@ async fn handle_routed(
         target.worker_id.clone(),
         crate::metrics::ByteDir::Request,
     );
+    let counted = match parts
+        .extensions
+        .get::<Arc<crate::traffic::TrafficExchange>>()
+    {
+        Some(exchange) => counted.with_traffic_counter(exchange.request_counter()),
+        None => counted,
+    };
     let upstream_body: UpstreamBody = counted.map_err(axum::Error::new).boxed_unsync();
 
     let mut upstream_req = hyper::Request::builder()
@@ -2253,9 +2338,18 @@ async fn proxy_container_inner(
         None
     };
     let (parts, body) = req.into_parts();
-    let upstream_body: UpstreamBody = Limited::new(body, state.max_body_bytes)
-        .map_err(axum::Error::new)
-        .boxed_unsync();
+    let limited = Limited::new(body, state.max_body_bytes);
+    let upstream_body: UpstreamBody = match parts
+        .extensions
+        .get::<Arc<crate::traffic::TrafficExchange>>()
+    {
+        Some(exchange) => {
+            crate::traffic::TrafficRequestBody::new(limited, exchange.request_counter())
+                .map_err(axum::Error::new)
+                .boxed_unsync()
+        }
+        None => limited.map_err(axum::Error::new).boxed_unsync(),
+    };
     let mut upstream_req = hyper::Request::builder()
         .method(parts.method.clone())
         .uri(path_and_query(&parts.uri))
@@ -3408,6 +3502,7 @@ mod cf_blob_tests {
             preview: None,
             version_id: "v-test".into(),
             cache: None,
+            traffic_collect_paths: false,
         };
         let inbound = cf_inbound(&[
             ("cf-ipcountry", "JP"),
@@ -3641,6 +3736,7 @@ mod ws_tests {
             preview: None,
             version_id: "v-test".into(),
             cache: None,
+            traffic_collect_paths: false,
         };
         scrubbed_headers(
             inbound,
@@ -3774,6 +3870,7 @@ mod ws_tests {
             preview: None,
             version_id: "v".into(),
             cache: None,
+            traffic_collect_paths: false,
         };
         let out = scrub_for(Some(&target));
         assert_public_ingress_scrubbed(&out);
@@ -4094,6 +4191,7 @@ mod ws_tests {
             preview: None,
             version_id: "v-test".into(),
             cache: None,
+            traffic_collect_paths: false,
         };
         scrubbed_headers(
             inbound,

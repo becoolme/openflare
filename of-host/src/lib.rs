@@ -90,6 +90,8 @@ pub mod state;
 pub mod status;
 pub mod supervisor;
 pub mod system_seed;
+pub mod traffic;
+pub mod traffic_admin;
 pub mod trust_store;
 pub mod wc;
 pub mod wc_admin;

@@ -1,0 +1,1307 @@
+//! Per-hostname traffic analytics counters.
+//!
+//! Request-path accounting uses atomics plus immutable lock-free hash
+//! chains. Completed responses are aggregated into minute tables. The
+//! authenticated collection endpoint swaps a completed table out, seals
+//! it, waits for recorders already inside it, and exports it; collecting
+//! is therefore read-and-delete while concurrent collectors cannot
+//! duplicate a window. Client IPs are inputs to the visitor hash only —
+//! they are never stored in a key or exported.
+
+use arc_swap::ArcSwap;
+use axum::body::Body;
+use bytes::Bytes;
+use http_body::Frame;
+use serde::Serialize;
+use sha2::Digest;
+use std::collections::{BTreeMap, BTreeSet};
+use std::hash::{BuildHasher, Hash};
+use std::io::Read;
+use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, AtomicUsize, Ordering};
+use std::sync::Arc;
+use std::task::{Context, Poll};
+
+/// Completed minute tables kept before slot reuse. Uncollected older
+/// tables are dropped so memory stays bounded when a collector is down.
+pub const WINDOW_SLOTS: usize = 8;
+/// Hard path cardinality cap required by the analytics contract.
+pub const MAX_PATHS_PER_HOST_WINDOW: usize = 2000;
+/// Exported hashes also bound response size; overflow is approximate.
+pub const MAX_VISITORS_PER_HOST_WINDOW: usize = 4096;
+/// Default memory budgets. They count conservative key/node estimates,
+/// not live allocator RSS.
+pub const PER_HOST_MEMORY_BUDGET_BYTES: usize = 768 * 1024;
+pub const WINDOW_MEMORY_BUDGET_BYTES: usize = 4 * 1024 * 1024;
+const MAP_BUCKETS: usize = 1024;
+const APPROXIMATE_FLAG: u64 = 1;
+
+/// Runtime bounds used by every minute table.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TrafficLimits {
+    pub max_paths_per_host: usize,
+    pub max_visitors_per_host: usize,
+    pub per_host_memory_bytes: usize,
+    pub window_memory_bytes: usize,
+}
+
+impl Default for TrafficLimits {
+    fn default() -> Self {
+        Self {
+            max_paths_per_host: MAX_PATHS_PER_HOST_WINDOW,
+            max_visitors_per_host: MAX_VISITORS_PER_HOST_WINDOW,
+            per_host_memory_bytes: PER_HOST_MEMORY_BUDGET_BYTES,
+            window_memory_bytes: WINDOW_MEMORY_BUDGET_BYTES,
+        }
+    }
+}
+
+/// Fixed method dimension. Less common methods fold into `OTHER` so the
+/// method dimension itself can never be a cardinality source.
+#[derive(Clone, Copy, Debug, Hash, PartialEq, Eq, PartialOrd, Ord)]
+pub enum MethodKey {
+    Get,
+    Head,
+    Post,
+    Put,
+    Patch,
+    Delete,
+    Options,
+    Other,
+}
+
+impl MethodKey {
+    pub fn parse(method: &http::Method) -> Self {
+        match *method {
+            http::Method::GET => Self::Get,
+            http::Method::HEAD => Self::Head,
+            http::Method::POST => Self::Post,
+            http::Method::PUT => Self::Put,
+            http::Method::PATCH => Self::Patch,
+            http::Method::DELETE => Self::Delete,
+            http::Method::OPTIONS => Self::Options,
+            _ => Self::Other,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Get => "GET",
+            Self::Head => "HEAD",
+            Self::Post => "POST",
+            Self::Put => "PUT",
+            Self::Patch => "PATCH",
+            Self::Delete => "DELETE",
+            Self::Options => "OPTIONS",
+            Self::Other => "OTHER",
+        }
+    }
+}
+
+/// Fixed status-class dimension.
+#[derive(Clone, Copy, Debug, Hash, PartialEq, Eq, PartialOrd, Ord)]
+pub enum StatusClassKey {
+    S1xx,
+    S2xx,
+    S3xx,
+    S4xx,
+    S5xx,
+}
+
+impl StatusClassKey {
+    pub fn new(status: http::StatusCode) -> Self {
+        match status.as_u16() {
+            100..=199 => Self::S1xx,
+            200..=299 => Self::S2xx,
+            300..=399 => Self::S3xx,
+            400..=499 => Self::S4xx,
+            _ => Self::S5xx,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::S1xx => "1xx",
+            Self::S2xx => "2xx",
+            Self::S3xx => "3xx",
+            Self::S4xx => "4xx",
+            Self::S5xx => "5xx",
+        }
+    }
+}
+
+/// Country dimension. Lookup failures and malformed values fold to
+/// `unknown`.
+#[derive(Clone, Copy, Debug, Hash, PartialEq, Eq, PartialOrd, Ord)]
+pub enum CountryKey {
+    Unknown,
+    Code([u8; 2]),
+}
+
+impl CountryKey {
+    pub fn parse(value: Option<&str>) -> Self {
+        let Some(value) = value else {
+            return Self::Unknown;
+        };
+        let bytes = value.as_bytes();
+        if bytes.len() == 2 && bytes.iter().all(|b| b.is_ascii_uppercase()) {
+            Self::Code([bytes[0], bytes[1]])
+        } else {
+            Self::Unknown
+        }
+    }
+
+    fn as_string(self) -> String {
+        match self {
+            Self::Unknown => "unknown".to_string(),
+            Self::Code(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
+        }
+    }
+}
+
+/// One flat series key. Flat keys avoid nested map locks; hostnames are
+/// already validated by the signed route table before reaching this type.
+#[derive(Clone, Debug, Hash, PartialEq, Eq)]
+struct TrafficKey {
+    host: Arc<str>,
+    dimension: Dimension,
+}
+
+#[derive(Clone, Debug, Hash, PartialEq, Eq)]
+enum Dimension {
+    Total,
+    Status(StatusClassKey),
+    Method(MethodKey),
+    Path(Arc<str>),
+    Country(CountryKey),
+    Visitor(u64),
+    HostState,
+}
+
+impl TrafficKey {
+    fn new(host: &Arc<str>, dimension: Dimension) -> Self {
+        Self {
+            host: host.clone(),
+            dimension,
+        }
+    }
+
+    /// Conservative allocation estimate for memory-budget accounting.
+    fn estimated_bytes(&self) -> usize {
+        let path = match &self.dimension {
+            Dimension::Path(path) => path.len(),
+            _ => 0,
+        };
+        192 + self.host.len() + path
+    }
+}
+
+/// Atomic counters for one series. Under `HostState`, `path_count`,
+/// `visitor_count`, `memory_bytes` and `flags` are per-host metadata.
+struct Series {
+    requests: AtomicU64,
+    bytes_in: AtomicU64,
+    bytes_out: AtomicU64,
+    path_count: AtomicU64,
+    visitor_count: AtomicU64,
+    memory_bytes: AtomicUsize,
+    flags: AtomicU64,
+}
+
+impl Series {
+    fn new() -> Self {
+        Self {
+            requests: AtomicU64::new(0),
+            bytes_in: AtomicU64::new(0),
+            bytes_out: AtomicU64::new(0),
+            path_count: AtomicU64::new(0),
+            visitor_count: AtomicU64::new(0),
+            memory_bytes: AtomicUsize::new(0),
+            flags: AtomicU64::new(0),
+        }
+    }
+
+    fn add(&self, bytes_in: u64, bytes_out: u64) {
+        self.requests.fetch_add(1, Ordering::Relaxed);
+        self.bytes_in.fetch_add(bytes_in, Ordering::Relaxed);
+        self.bytes_out.fetch_add(bytes_out, Ordering::Relaxed);
+    }
+}
+
+struct LfNode<K, V> {
+    key: K,
+    value: V,
+    next: *mut LfNode<K, V>,
+}
+
+/// Append-only separate-chained concurrent map. Nodes are never removed
+/// or mutated after publication. The owning minute table drops chains
+/// only after collection has sealed it and no recorder can still use it.
+struct LfMap<K, V> {
+    buckets: Box<[std::sync::atomic::AtomicPtr<LfNode<K, V>>]>,
+    hasher: std::hash::RandomState,
+}
+
+// SAFETY: a published node's key, value and next pointer are immutable
+// for the lifetime of the map. Insertion publishes with release ordering
+// and readers pair it with acquire loads; deallocation happens only in
+// `Drop`, when no shared map reference can exist.
+unsafe impl<K: Send + Sync, V: Send + Sync> Send for LfMap<K, V> {}
+// SAFETY: as above; concurrent readers never observe mutable node state.
+unsafe impl<K: Send + Sync, V: Send + Sync> Sync for LfMap<K, V> {}
+
+impl<K: Hash + Eq + Clone, V> LfMap<K, V> {
+    fn new(bucket_count: usize) -> Self {
+        let mut buckets = Vec::with_capacity(bucket_count);
+        for _ in 0..bucket_count {
+            buckets.push(std::sync::atomic::AtomicPtr::new(std::ptr::null_mut()));
+        }
+        Self {
+            buckets: buckets.into_boxed_slice(),
+            hasher: std::hash::RandomState::new(),
+        }
+    }
+
+    fn bucket_index(&self, key: &K) -> usize {
+        (self.hasher.hash_one(key) as usize) % self.buckets.len()
+    }
+
+    fn get<'a>(&'a self, key: &K) -> Option<&'a V> {
+        let index = self.bucket_index(key);
+        let mut current = self.buckets[index].load(Ordering::Acquire);
+        while !current.is_null() {
+            // SAFETY: nodes in a live chain are immutable and cannot be
+            // deallocated while `self` is alive.
+            let node = unsafe { &*current };
+            if node.key == *key {
+                return Some(&node.value);
+            }
+            current = node.next;
+        }
+        None
+    }
+
+    fn get_or_insert_with<'a>(&'a self, key: &K, make: impl Fn() -> V) -> (&'a V, bool) {
+        let index = self.bucket_index(key);
+        loop {
+            let mut current = self.buckets[index].load(Ordering::Acquire);
+            while !current.is_null() {
+                // SAFETY: nodes in a live chain are immutable and cannot be
+                // deallocated while `self` is alive.
+                let node = unsafe { &*current };
+                if node.key == *key {
+                    return (&node.value, false);
+                }
+                current = node.next;
+            }
+
+            let head = self.buckets[index].load(Ordering::Acquire);
+            let node = Box::new(LfNode {
+                key: key.clone(),
+                value: make(),
+                next: head,
+            });
+            let ptr = Box::into_raw(node);
+            match self.buckets[index].compare_exchange(
+                head,
+                ptr,
+                Ordering::Release,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => {
+                    // SAFETY: the compare-exchange published exactly this
+                    // node, which is immutable and owned by the map.
+                    return (unsafe { &(*ptr).value }, true);
+                }
+                Err(_) => {
+                    // SAFETY: the failed node was never published and this
+                    // thread uniquely owns it.
+                    drop(unsafe { Box::from_raw(ptr) });
+                }
+            }
+        }
+    }
+
+    fn for_each(&self, mut f: impl FnMut(&K, &V)) {
+        for bucket in self.buckets.iter() {
+            let mut current = bucket.load(Ordering::Acquire);
+            while !current.is_null() {
+                // SAFETY: nodes are immutable and remain allocated for the
+                // lifetime of the map. Export calls this only after sealing
+                // and draining active recorders.
+                let node = unsafe { &*current };
+                f(&node.key, &node.value);
+                current = node.next;
+            }
+        }
+    }
+}
+
+impl<K, V> Drop for LfMap<K, V> {
+    fn drop(&mut self) {
+        for bucket in self.buckets.iter_mut() {
+            let mut current = *bucket.get_mut();
+            while !current.is_null() {
+                // SAFETY: drop has exclusive ownership. Every pointer was
+                // created by Box::into_raw, published at most once, and is
+                // deallocated exactly here.
+                let node = unsafe { Box::from_raw(current) };
+                current = node.next;
+            }
+        }
+    }
+}
+
+struct MinuteTable {
+    minute: u64,
+    entries: LfMap<TrafficKey, Series>,
+    memory_bytes: AtomicUsize,
+    active_recorders: AtomicUsize,
+    sealed: AtomicBool,
+    approximate: AtomicBool,
+    has_traffic: AtomicBool,
+}
+
+impl MinuteTable {
+    fn new(minute: u64) -> Self {
+        Self {
+            minute,
+            entries: LfMap::new(MAP_BUCKETS),
+            memory_bytes: AtomicUsize::new(0),
+            active_recorders: AtomicUsize::new(0),
+            sealed: AtomicBool::new(false),
+            approximate: AtomicBool::new(false),
+            has_traffic: AtomicBool::new(false),
+        }
+    }
+}
+
+struct ActiveRecorder<'a> {
+    table: &'a MinuteTable,
+}
+
+impl<'a> ActiveRecorder<'a> {
+    fn begin(table: &'a MinuteTable) -> Option<Self> {
+        // SeqCst on both sides: this is a store-then-load handshake with
+        // `collect` (which stores `sealed`, then loads `active_recorders`).
+        // With acquire/release alone both sides may read the stale value,
+        // and collection could export a window a recorder is still filling.
+        table.active_recorders.fetch_add(1, Ordering::SeqCst);
+        if table.sealed.load(Ordering::SeqCst) {
+            table.active_recorders.fetch_sub(1, Ordering::AcqRel);
+            return None;
+        }
+        Some(Self { table })
+    }
+}
+
+impl Drop for ActiveRecorder<'_> {
+    fn drop(&mut self) {
+        self.table.active_recorders.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+/// Immutable request dimensions plus completion state shared by the
+/// upstream request-body counter and the downstream response wrapper.
+pub struct TrafficExchange {
+    analytics: Arc<TrafficAnalytics>,
+    host: Arc<str>,
+    method: MethodKey,
+    path: Option<Arc<str>>,
+    country: CountryKey,
+    visitor_hash: u64,
+    status: AtomicU16,
+    request_bytes: AtomicU64,
+    response_bytes: AtomicU64,
+    request_tracked: AtomicBool,
+    request_done: AtomicBool,
+    response_done: AtomicBool,
+    recorded: AtomicBool,
+}
+
+impl TrafficExchange {
+    pub fn request_counter(self: &Arc<Self>) -> TrafficRequestCounter {
+        self.request_tracked.store(true, Ordering::Release);
+        TrafficRequestCounter {
+            exchange: self.clone(),
+        }
+    }
+
+    pub fn set_status(&self, status: http::StatusCode) {
+        self.status.store(status.as_u16(), Ordering::Relaxed);
+    }
+
+    pub fn add_response_bytes(&self, bytes: u64) {
+        self.response_bytes.fetch_add(bytes, Ordering::Relaxed);
+    }
+
+    pub fn finish_response(self: &Arc<Self>) {
+        self.response_done.store(true, Ordering::Release);
+        self.maybe_record();
+    }
+
+    fn finish_request(self: &Arc<Self>) {
+        self.request_done.store(true, Ordering::Release);
+        self.maybe_record();
+    }
+
+    fn maybe_record(self: &Arc<Self>) {
+        if !self.response_done.load(Ordering::Acquire) {
+            return;
+        }
+        if self.request_tracked.load(Ordering::Acquire)
+            && !self.request_done.load(Ordering::Acquire)
+        {
+            return;
+        }
+        if self
+            .recorded
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return;
+        }
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        self.analytics.record(self, now);
+    }
+}
+
+/// Shared counter installed in the upstream request body. Its drop marks
+/// the request byte count final even when upstream closes the body early.
+pub struct TrafficRequestCounter {
+    exchange: Arc<TrafficExchange>,
+}
+
+impl TrafficRequestCounter {
+    pub fn add(&self, bytes: u64) {
+        self.exchange
+            .request_bytes
+            .fetch_add(bytes, Ordering::Relaxed);
+    }
+}
+
+impl Drop for TrafficRequestCounter {
+    fn drop(&mut self) {
+        self.exchange.clone().finish_request();
+    }
+}
+
+/// Process-wide minute-slot aggregator. The salt exists only in memory;
+/// the day number is mixed into every hash, so identifiers are unlinkable
+/// across UTC days and disappear with process memory.
+pub struct TrafficAnalytics {
+    slots: Vec<ArcSwap<MinuteTable>>,
+    salt: [u8; 32],
+    limits: TrafficLimits,
+    collection_lock: tokio::sync::Mutex<()>,
+}
+
+impl TrafficAnalytics {
+    pub fn new(limits: TrafficLimits) -> Arc<Self> {
+        let mut salt = [0u8; 32];
+        if std::fs::File::open("/dev/urandom")
+            .and_then(|mut file| file.read_exact(&mut salt))
+            .is_err()
+        {
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0);
+            let seed = format!("of-traffic-analytics:{now}:{}", std::process::id());
+            salt.copy_from_slice(&sha2::Sha256::digest(seed.as_bytes())[..32]);
+        }
+        let slots = (0..WINDOW_SLOTS)
+            .map(|_| ArcSwap::from_pointee(MinuteTable::new(u64::MAX)))
+            .collect();
+        Arc::new(Self {
+            slots,
+            salt,
+            limits,
+            collection_lock: tokio::sync::Mutex::new(()),
+        })
+    }
+
+    /// Build the immutable exchange dimensions for one routed request.
+    /// `country` is the already-validated local GeoIP result, if any.
+    pub fn begin_exchange(
+        self: &Arc<Self>,
+        host: &str,
+        method: &http::Method,
+        path: Option<String>,
+        country: Option<&str>,
+        client_ip: Option<std::net::IpAddr>,
+        user_agent: Option<&[u8]>,
+    ) -> Arc<TrafficExchange> {
+        let host: Arc<str> = Arc::from(host);
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let visitor_hash = client_ip
+            .map(|ip| self.visitor_hash(ip, user_agent.unwrap_or(&[]), &host, now))
+            .unwrap_or(0);
+        Arc::new(TrafficExchange {
+            analytics: self.clone(),
+            host,
+            method: MethodKey::parse(method),
+            path: path.map(Arc::from),
+            country: CountryKey::parse(country),
+            visitor_hash,
+            status: AtomicU16::new(500),
+            request_bytes: AtomicU64::new(0),
+            response_bytes: AtomicU64::new(0),
+            request_tracked: AtomicBool::new(false),
+            request_done: AtomicBool::new(false),
+            response_done: AtomicBool::new(false),
+            recorded: AtomicBool::new(false),
+        })
+    }
+
+    fn visitor_hash(
+        &self,
+        ip: std::net::IpAddr,
+        user_agent: &[u8],
+        host: &str,
+        now_secs: u64,
+    ) -> u64 {
+        let day = now_secs / 86_400;
+        let mut h = sha2::Sha256::new();
+        h.update(b"of-traffic-visitor-v1");
+        h.update(self.salt);
+        h.update(day.to_be_bytes());
+        match ip {
+            std::net::IpAddr::V4(v4) => h.update(v4.octets()),
+            std::net::IpAddr::V6(v6) => h.update(v6.octets()),
+        }
+        h.update([0]);
+        h.update(user_agent);
+        h.update([0]);
+        h.update(host.as_bytes());
+        let digest = h.finalize();
+        u64::from_be_bytes(digest[..8].try_into().unwrap_or([0; 8]))
+    }
+
+    fn minute_table(&self, minute: u64) -> Arc<MinuteTable> {
+        let slot_index = (minute as usize) % WINDOW_SLOTS;
+        let slot = &self.slots[slot_index];
+        loop {
+            let current = slot.load_full();
+            if current.minute == minute {
+                return current;
+            }
+            if current.minute != u64::MAX && current.has_traffic.load(Ordering::Relaxed) {
+                crate::metrics::registry().inc(
+                    "of_host_traffic_analytics_dropped_windows_total",
+                    &[],
+                    1.0,
+                );
+            }
+            let fresh = Arc::new(MinuteTable::new(minute));
+            // Compare-and-swap is essential: two first requests of a new
+            // minute must never overwrite each other's already-populated
+            // table. On a lost race the reloaded table is either the winner
+            // for this minute or a newer rotation input for the next loop.
+            slot.compare_and_swap(&current, fresh);
+            let winner = slot.load_full();
+            if winner.minute == minute {
+                return winner;
+            }
+        }
+    }
+
+    fn series<'a>(
+        &self,
+        table: &'a MinuteTable,
+        host: &Arc<str>,
+        dimension: Dimension,
+    ) -> &'a Series {
+        let key = TrafficKey::new(host, dimension);
+        table.entries.get_or_insert_with(&key, Series::new).0
+    }
+
+    /// Reserve memory for a host-scoped key. A failed reservation is
+    /// rolled back; concurrent overshoot is small and self-correcting.
+    fn reserve_memory(&self, table: &MinuteTable, host_state: &Series, bytes: usize) -> bool {
+        let host_before = host_state.memory_bytes.fetch_add(bytes, Ordering::Relaxed);
+        let table_before = table.memory_bytes.fetch_add(bytes, Ordering::Relaxed);
+        if host_before + bytes <= self.limits.per_host_memory_bytes
+            && table_before + bytes <= self.limits.window_memory_bytes
+        {
+            return true;
+        }
+        host_state.memory_bytes.fetch_sub(bytes, Ordering::Relaxed);
+        table.memory_bytes.fetch_sub(bytes, Ordering::Relaxed);
+        false
+    }
+
+    fn unreserve_memory(&self, table: &MinuteTable, host_state: &Series, bytes: usize) {
+        host_state.memory_bytes.fetch_sub(bytes, Ordering::Relaxed);
+        table.memory_bytes.fetch_sub(bytes, Ordering::Relaxed);
+    }
+
+    fn mark_approximate(&self, table: &MinuteTable, host_state: &Series) {
+        host_state
+            .flags
+            .fetch_or(APPROXIMATE_FLAG, Ordering::Relaxed);
+        table.approximate.store(true, Ordering::Relaxed);
+    }
+
+    fn record(&self, exchange: &TrafficExchange, now_secs: u64) {
+        let minute = now_secs / 60;
+        let table = self.minute_table(minute);
+        let Some(_active) = ActiveRecorder::begin(&table) else {
+            return;
+        };
+        table.has_traffic.store(true, Ordering::Relaxed);
+        let host = &exchange.host;
+        let bytes_in = exchange.request_bytes.load(Ordering::Relaxed);
+        let bytes_out = exchange.response_bytes.load(Ordering::Relaxed);
+        let host_state = self.series(&table, host, Dimension::HostState);
+
+        for dimension in [
+            Dimension::Total,
+            Dimension::Status(StatusClassKey::new(
+                http::StatusCode::from_u16(exchange.status.load(Ordering::Relaxed))
+                    .unwrap_or(http::StatusCode::INTERNAL_SERVER_ERROR),
+            )),
+            Dimension::Method(exchange.method),
+            Dimension::Country(exchange.country),
+        ] {
+            self.series(&table, host, dimension)
+                .add(bytes_in, bytes_out);
+        }
+
+        if let Some(path) = &exchange.path {
+            let path_key = TrafficKey::new(host, Dimension::Path(path.clone()));
+            if let Some(series) = table.entries.get(&path_key) {
+                series.add(bytes_in, bytes_out);
+            } else {
+                let path_no = host_state.path_count.fetch_add(1, Ordering::Relaxed) + 1;
+                let estimate = path_key.estimated_bytes();
+                let mut key_to_insert = (path_key, estimate);
+                if path_no > self.limits.max_paths_per_host as u64 {
+                    // Tickets are monotonic: never hand a path ticket back.
+                    // That is what makes the hard cap race-safe; a duplicate
+                    // insertion race can burn a slot, but can never exceed it.
+                    self.mark_approximate(&table, host_state);
+                    key_to_insert = (
+                        TrafficKey::new(host, Dimension::Path(Arc::from("other"))),
+                        0,
+                    );
+                } else if !self.reserve_memory(&table, host_state, estimate) {
+                    self.mark_approximate(&table, host_state);
+                    key_to_insert = (
+                        TrafficKey::new(host, Dimension::Path(Arc::from("other"))),
+                        0,
+                    );
+                }
+                let reserved_bytes = key_to_insert.1;
+                let (series, created) = table
+                    .entries
+                    .get_or_insert_with(&key_to_insert.0, Series::new);
+                if !created && reserved_bytes != 0 {
+                    // Another thread won insertion for the same path.
+                    // Roll back only the speculative memory reservation.
+                    self.unreserve_memory(&table, host_state, reserved_bytes);
+                    // A lost same-key race burned one path ticket. That can
+                    // only reduce capacity below the hard cap, never exceed it.
+                    self.mark_approximate(&table, host_state);
+                }
+                series.add(bytes_in, bytes_out);
+            }
+        }
+
+        let visitor_key = TrafficKey::new(host, Dimension::Visitor(exchange.visitor_hash));
+        if let Some(series) = table.entries.get(&visitor_key) {
+            series.add(bytes_in, bytes_out);
+        } else {
+            let visitor_no = host_state.visitor_count.fetch_add(1, Ordering::Relaxed) + 1;
+            let estimate = visitor_key.estimated_bytes();
+            if visitor_no > self.limits.max_visitors_per_host as u64
+                || !self.reserve_memory(&table, host_state, estimate)
+            {
+                self.mark_approximate(&table, host_state);
+            } else {
+                let (series, created) = table.entries.get_or_insert_with(&visitor_key, Series::new);
+                if !created {
+                    self.unreserve_memory(&table, host_state, estimate);
+                    self.mark_approximate(&table, host_state);
+                }
+                series.add(bytes_in, bytes_out);
+            }
+        }
+    }
+
+    /// Collect and delete every completed minute table. A one-minute grace
+    /// period lets responses that began near the boundary finish; tables
+    /// not collected before slot reuse are dropped and counted.
+    pub async fn collect(&self) -> TrafficCollection {
+        let _collector = self.collection_lock.lock().await;
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let current_minute = now / 60;
+        let mut windows = Vec::new();
+        for slot in &self.slots {
+            let candidate = slot.load_full();
+            if candidate.minute == u64::MAX || candidate.minute + 1 >= current_minute {
+                continue;
+            }
+            let observed = slot.compare_and_swap(&candidate, Arc::new(MinuteTable::new(u64::MAX)));
+            if !Arc::ptr_eq(&observed, &candidate) {
+                // A rotation won the race. The compare-and-swap did not
+                // replace it, so the active table is untouched.
+                continue;
+            }
+            let old = candidate.clone();
+            old.sealed.store(true, Ordering::SeqCst);
+            while old.active_recorders.load(Ordering::SeqCst) != 0 {
+                tokio::task::yield_now().await;
+            }
+            windows.push(export_window(&old));
+        }
+        windows.sort_by_key(|w| w.minute_start);
+        TrafficCollection {
+            version: 1,
+            collected_at: now,
+            windows,
+        }
+    }
+}
+
+fn export_window(table: &MinuteTable) -> MinuteWindow {
+    let mut hosts: BTreeMap<String, HostBuilder> = BTreeMap::new();
+    table.entries.for_each(|key, series| {
+        let host = hosts
+            .entry(key.host.to_string())
+            .or_insert_with(HostBuilder::default);
+        match &key.dimension {
+            Dimension::Total => {
+                host.requests = series.requests.load(Ordering::Relaxed);
+                host.bytes_in = series.bytes_in.load(Ordering::Relaxed);
+                host.bytes_out = series.bytes_out.load(Ordering::Relaxed);
+            }
+            Dimension::Status(status) => host
+                .statuses
+                .entry(status.as_str().to_string())
+                .or_default()
+                .add(series),
+            Dimension::Method(method) => host
+                .methods
+                .entry(method.as_str().to_string())
+                .or_default()
+                .add(series),
+            Dimension::Path(path) => host.paths.entry(path.to_string()).or_default().add(series),
+            Dimension::Country(country) => host
+                .countries
+                .entry(country.as_string())
+                .or_default()
+                .add(series),
+            Dimension::Visitor(hash) => {
+                host.visitor_hashes.insert(format!("{hash:016x}"));
+            }
+            Dimension::HostState => {
+                if series.flags.load(Ordering::Relaxed) & APPROXIMATE_FLAG != 0 {
+                    host.approximate = true;
+                }
+            }
+        }
+    });
+    MinuteWindow {
+        minute_start: table.minute * 60,
+        approximate: table.approximate.load(Ordering::Relaxed),
+        hosts: hosts
+            .into_iter()
+            .filter(|(_, h)| h.requests != 0)
+            .map(|(hostname, h)| h.finish(hostname))
+            .collect(),
+    }
+}
+
+#[derive(Default)]
+struct HostBuilder {
+    requests: u64,
+    bytes_in: u64,
+    bytes_out: u64,
+    approximate: bool,
+    statuses: BTreeMap<String, ExportSeries>,
+    methods: BTreeMap<String, ExportSeries>,
+    paths: BTreeMap<String, ExportSeries>,
+    countries: BTreeMap<String, ExportSeries>,
+    visitor_hashes: BTreeSet<String>,
+}
+
+impl HostBuilder {
+    fn finish(self, hostname: String) -> HostTrafficExport {
+        let unique_visitors = self.visitor_hashes.len() as u64;
+        let mut paths = self.paths;
+        if self.approximate {
+            // Cardinality/memory overflow is explicitly approximate. Fold
+            // one-hit paths into `other` in the exported representation so
+            // the payload cannot remain dominated by low-volume keys.
+            let low_volume: Vec<String> = paths
+                .iter()
+                .filter(|(path, series)| path.as_str() != "other" && series.requests <= 1)
+                .map(|(path, _)| path.clone())
+                .collect();
+            if !low_volume.is_empty() {
+                let mut folded = ExportSeries::default();
+                for key in low_volume {
+                    if let Some(series) = paths.remove(&key) {
+                        folded.requests += series.requests;
+                        folded.bytes_in += series.bytes_in;
+                        folded.bytes_out += series.bytes_out;
+                    }
+                }
+                let other = paths.entry("other".to_string()).or_default();
+                other.requests += folded.requests;
+                other.bytes_in += folded.bytes_in;
+                other.bytes_out += folded.bytes_out;
+            }
+        }
+        HostTrafficExport {
+            hostname,
+            requests: self.requests,
+            bytes_in: self.bytes_in,
+            bytes_out: self.bytes_out,
+            approximate: self.approximate,
+            statuses: self.statuses,
+            methods: self.methods,
+            paths,
+            countries: self.countries,
+            unique_visitors,
+            visitor_hashes: self.visitor_hashes.into_iter().collect(),
+        }
+    }
+}
+
+/// One exported dimension counter.
+#[derive(Clone, Debug, Default, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ExportSeries {
+    pub requests: u64,
+    pub bytes_in: u64,
+    pub bytes_out: u64,
+}
+
+impl ExportSeries {
+    fn add(&mut self, series: &Series) {
+        self.requests += series.requests.load(Ordering::Relaxed);
+        self.bytes_in += series.bytes_in.load(Ordering::Relaxed);
+        self.bytes_out += series.bytes_out.load(Ordering::Relaxed);
+    }
+}
+
+/// Per-host traffic in one minute window.
+#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct HostTrafficExport {
+    pub hostname: String,
+    pub requests: u64,
+    pub bytes_in: u64,
+    pub bytes_out: u64,
+    pub approximate: bool,
+    pub statuses: BTreeMap<String, ExportSeries>,
+    pub methods: BTreeMap<String, ExportSeries>,
+    pub paths: BTreeMap<String, ExportSeries>,
+    pub countries: BTreeMap<String, ExportSeries>,
+    pub unique_visitors: u64,
+    pub visitor_hashes: Vec<String>,
+}
+
+/// One minute of read-and-delete traffic data.
+#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct MinuteWindow {
+    pub minute_start: u64,
+    pub approximate: bool,
+    pub hosts: Vec<HostTrafficExport>,
+}
+
+/// Collection response consumed by the cell traffic collector.
+#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct TrafficCollection {
+    pub version: u32,
+    pub collected_at: u64,
+    pub windows: Vec<MinuteWindow>,
+}
+
+/// Request-body wrapper for targets that do not already use the
+/// Prometheus byte-counting body. It counts streaming frames and its
+/// drop marks the count final (including early upstream closure).
+pub struct TrafficRequestBody<B> {
+    inner: B,
+    counter: Option<TrafficRequestCounter>,
+}
+
+impl<B> TrafficRequestBody<B> {
+    pub fn new(inner: B, counter: TrafficRequestCounter) -> Self {
+        Self {
+            inner,
+            counter: Some(counter),
+        }
+    }
+}
+
+impl<B: http_body::Body + Unpin> http_body::Body for TrafficRequestBody<B>
+where
+    B::Data: bytes::Buf,
+{
+    type Data = B::Data;
+    type Error = B::Error;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
+        use bytes::Buf;
+        let poll = Pin::new(&mut self.inner).poll_frame(cx);
+        match &poll {
+            Poll::Ready(Some(Ok(frame))) => {
+                if let (Some(data), Some(counter)) = (frame.data_ref(), &self.counter) {
+                    counter.add(data.remaining() as u64);
+                }
+            }
+            Poll::Ready(Some(Err(_))) | Poll::Ready(None) => {
+                // Taking the counter drops it, finalizing the byte count as
+                // soon as upstream reaches a terminal frame state.
+                self.counter.take();
+            }
+            Poll::Pending => {}
+        }
+        poll
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.inner.is_end_stream()
+    }
+
+    fn size_hint(&self) -> http_body::SizeHint {
+        self.inner.size_hint()
+    }
+}
+
+impl<B> Drop for TrafficRequestBody<B> {
+    fn drop(&mut self) {
+        self.counter.take();
+    }
+}
+
+/// Response-body wrapper that records final bytes and completion even
+/// when the downstream client disconnects. The record is emitted exactly
+/// once, after the response is complete (or dropped) and the upstream
+/// request body counter is final.
+pub struct TrafficBody {
+    inner: Pin<Box<Body>>,
+    exchange: Arc<TrafficExchange>,
+    finished: bool,
+}
+
+impl TrafficBody {
+    pub fn new(body: Body, exchange: Arc<TrafficExchange>) -> Self {
+        Self {
+            inner: Box::pin(body),
+            exchange,
+            finished: false,
+        }
+    }
+
+    fn finish(&mut self) {
+        if !self.finished {
+            self.finished = true;
+            self.exchange.clone().finish_response();
+        }
+    }
+}
+
+impl http_body::Body for TrafficBody {
+    type Data = Bytes;
+    type Error = axum::Error;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
+        let poll = self.inner.as_mut().poll_frame(cx);
+        match poll {
+            Poll::Ready(Some(Ok(frame))) => {
+                if let Some(data) = frame.data_ref() {
+                    self.exchange.add_response_bytes(data.len() as u64);
+                }
+                Poll::Ready(Some(Ok(frame)))
+            }
+            Poll::Ready(Some(Err(err))) => {
+                self.finish();
+                Poll::Ready(Some(Err(err)))
+            }
+            Poll::Ready(None) => {
+                self.finish();
+                Poll::Ready(None)
+            }
+            Poll::Pending => Poll::Pending,
+        }
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.inner.is_end_stream()
+    }
+
+    fn size_hint(&self) -> http_body::SizeHint {
+        self.inner.size_hint()
+    }
+}
+
+impl Drop for TrafficBody {
+    fn drop(&mut self) {
+        self.finish();
+    }
+}
+
+/// Wrap an axum response body for traffic completion tracking.
+pub fn wrap_response(
+    response: axum::response::Response,
+    exchange: Arc<TrafficExchange>,
+) -> axum::response::Response {
+    exchange.set_status(response.status());
+    let (parts, body) = response.into_parts();
+    axum::response::Response::from_parts(parts, Body::new(TrafficBody::new(body, exchange)))
+}
+
+/// Normalize a request path for analytics. Queries never reach this
+/// function. Numeric, UUID/hash-like and long opaque segments fold to
+/// `:id`; output is capped so a pathological URI cannot dominate memory.
+pub fn normalize_path(path: &str) -> String {
+    let input = if path.is_empty() { "/" } else { path };
+    let mut out = String::with_capacity(input.len().min(512));
+    for (index, segment) in input.split('/').enumerate() {
+        if index > 0 {
+            out.push('/');
+        }
+        if segment.is_empty() {
+            continue;
+        }
+        if is_opaque_segment(segment) {
+            out.push_str(":id");
+        } else {
+            out.push_str(segment);
+        }
+        if out.len() > 512 {
+            out.truncate(512);
+            out.push_str(":truncated");
+            break;
+        }
+    }
+    if out.is_empty() {
+        "/".to_string()
+    } else {
+        out
+    }
+}
+
+fn is_opaque_segment(segment: &str) -> bool {
+    if segment.bytes().all(|b| b.is_ascii_digit()) {
+        return true;
+    }
+    let hexish = segment.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-');
+    if hexish && segment.len() >= 16 {
+        return true;
+    }
+    segment.len() >= 32
+        && segment
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~'))
+        && segment.bytes().any(|b| b.is_ascii_digit())
+        && segment.bytes().any(|b| b.is_ascii_alphabetic())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn now_secs() -> u64 {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs()
+    }
+
+    fn exchange_for(
+        analytics: &Arc<TrafficAnalytics>,
+        path: Option<String>,
+        ip: std::net::IpAddr,
+    ) -> Arc<TrafficExchange> {
+        let exchange = analytics.begin_exchange(
+            "example.com",
+            &http::Method::GET,
+            path,
+            Some("US"),
+            Some(ip),
+            Some(b"agent"),
+        );
+        exchange.set_status(http::StatusCode::OK);
+        exchange.request_bytes.store(11, Ordering::Relaxed);
+        exchange.response_bytes.store(23, Ordering::Relaxed);
+        exchange
+    }
+
+    #[test]
+    fn normalizes_numeric_uuid_hash_and_query_free_paths() {
+        assert_eq!(normalize_path("/users/123"), "/users/:id");
+        assert_eq!(
+            normalize_path("/users/550e8400-e29b-41d4-a716-446655440000"),
+            "/users/:id"
+        );
+        assert_eq!(normalize_path("/objects/0123456789abcdef"), "/objects/:id");
+        assert_eq!(normalize_path("/users/alice"), "/users/alice");
+        assert_eq!(normalize_path("/"), "/");
+    }
+
+    #[test]
+    fn lock_free_map_handles_many_keys() {
+        let map = LfMap::<String, AtomicU64>::new(64);
+        for i in 0..10_000 {
+            let key = format!("k{i}");
+            let (value, _) = map.get_or_insert_with(&key, || AtomicU64::new(0));
+            value.fetch_add(1, Ordering::Relaxed);
+        }
+        let mut count = 0usize;
+        map.for_each(|_, _| count += 1);
+        assert_eq!(count, 10_000);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn one_million_random_paths_stay_cardinality_and_memory_bounded() {
+        let analytics = TrafficAnalytics::new(TrafficLimits {
+            max_paths_per_host: MAX_PATHS_PER_HOST_WINDOW,
+            max_visitors_per_host: MAX_VISITORS_PER_HOST_WINDOW,
+            per_host_memory_bytes: PER_HOST_MEMORY_BUDGET_BYTES,
+            window_memory_bytes: WINDOW_MEMORY_BUDGET_BYTES,
+        });
+        let at = now_secs() - 180;
+        let mut tasks = Vec::new();
+        for worker in 0..8usize {
+            let analytics = analytics.clone();
+            tasks.push(tokio::spawn(async move {
+                for i in 0..125_000usize {
+                    // The `u` prefix keeps these outside the numeric/hash
+                    // folding rules, so they are genuinely distinct paths.
+                    let n = worker * 125_000 + i;
+                    let exchange = exchange_for(
+                        &analytics,
+                        Some(format!("/p/u{n}")),
+                        std::net::IpAddr::from([203, 0, 113, (n % 250) as u8]),
+                    );
+                    analytics.record(&exchange, at);
+                }
+            }));
+        }
+        for task in tasks {
+            task.await.unwrap();
+        }
+        let minute = at / 60;
+        let table = analytics.minute_table(minute);
+        let mut paths = 0usize;
+        table.entries.for_each(|key, _| {
+            if matches!(key.dimension, Dimension::Path(_)) {
+                paths += 1;
+            }
+        });
+        assert!(paths <= MAX_PATHS_PER_HOST_WINDOW + 1, "paths={paths}");
+        assert!(table.memory_bytes.load(Ordering::Relaxed) <= WINDOW_MEMORY_BUDGET_BYTES);
+        assert!(table.approximate.load(Ordering::Relaxed));
+    }
+
+    #[tokio::test]
+    async fn response_completion_waits_for_request_counter_drop() {
+        use http_body_util::BodyExt;
+        let analytics = TrafficAnalytics::new(TrafficLimits::default());
+        let exchange = exchange_for(
+            &analytics,
+            Some("/users/:id".to_string()),
+            std::net::IpAddr::from([203, 0, 113, 9]),
+        );
+        exchange.response_bytes.store(0, Ordering::Relaxed);
+        let counter = exchange.request_counter();
+        let response = wrap_response(
+            axum::response::Response::new(Body::from("hello")),
+            exchange.clone(),
+        );
+        let collected = response.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(collected.len(), 5);
+        let minute = now_secs() / 60;
+        let table = analytics.minute_table(minute);
+        let host: Arc<str> = Arc::from("example.com");
+        let total_key = TrafficKey::new(&host, Dimension::Total);
+        assert!(table.entries.get(&total_key).is_none());
+        counter.add(11);
+        drop(counter);
+        let total = table.entries.get(&total_key).unwrap();
+        assert_eq!(total.requests.load(Ordering::Relaxed), 1);
+        assert_eq!(total.bytes_out.load(Ordering::Relaxed), 5);
+    }
+
+    #[tokio::test]
+    async fn collection_is_read_and_delete_under_concurrent_collectors() {
+        let analytics = TrafficAnalytics::new(TrafficLimits::default());
+        let at = now_secs() - 180;
+        let exchange = exchange_for(
+            &analytics,
+            Some("/users/:id".to_string()),
+            std::net::IpAddr::from([203, 0, 113, 9]),
+        );
+        analytics.record(&exchange, at);
+
+        let (one, two) = tokio::join!(analytics.collect(), analytics.collect());
+        let windows_one = one.windows.len();
+        let windows_two = two.windows.len();
+        assert_eq!(windows_one + windows_two, 1);
+        let collected = if windows_one == 1 { one } else { two };
+        assert_eq!(collected.windows[0].hosts.len(), 1);
+        let host = &collected.windows[0].hosts[0];
+        assert_eq!(host.hostname, "example.com");
+        assert_eq!(host.requests, 1);
+        assert_eq!(host.bytes_in, 11);
+        assert_eq!(host.bytes_out, 23);
+        assert_eq!(host.statuses["2xx"].requests, 1);
+        assert_eq!(host.methods["GET"].requests, 1);
+        assert_eq!(host.paths["/users/:id"].requests, 1);
+        assert_eq!(host.countries["US"].requests, 1);
+        assert_eq!(host.unique_visitors, 1);
+
+        let empty = analytics.collect().await;
+        assert!(empty.windows.is_empty());
+    }
+
+    #[tokio::test]
+    async fn exported_data_contains_no_raw_ip_or_user_agent() {
+        let analytics = TrafficAnalytics::new(TrafficLimits::default());
+        let at = now_secs() - 180;
+        let exchange = exchange_for(
+            &analytics,
+            Some("/users/:id".to_string()),
+            std::net::IpAddr::from([203, 0, 113, 9]),
+        );
+        analytics.record(&exchange, at);
+        let collection = analytics.collect().await;
+        let json = serde_json::to_string(&collection).unwrap();
+        assert!(!json.contains("203.0.113.9"));
+        assert!(!json.contains("agent"));
+    }
+
+    #[test]
+    fn visitor_hash_changes_by_input_and_day() {
+        let analytics = TrafficAnalytics::new(TrafficLimits::default());
+        let ip = std::net::IpAddr::from([203, 0, 113, 9]);
+        let one = analytics.visitor_hash(ip, b"a", "example.com", 86_400);
+        let two = analytics.visitor_hash(ip, b"b", "example.com", 86_400);
+        let other_day = analytics.visitor_hash(ip, b"a", "example.com", 172_800);
+        assert_ne!(one, two);
+        assert_ne!(one, other_day);
+        assert_ne!(one, u64::from_be_bytes([203, 0, 113, 9, 0, 0, 0, 0]));
+    }
+}

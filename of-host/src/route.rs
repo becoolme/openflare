@@ -78,6 +78,9 @@ pub struct WorkerRoute {
     /// Workers Cache config (absent = cache off). Resolved from the
     /// signed snapshot per worker; never from a client header.
     pub cache: Option<snapshot_protocol::compute_desired::CacheDesired>,
+    /// Include normalized paths in per-host traffic analytics for this
+    /// worker. Off unless the signed observability config opts in.
+    pub traffic_collect_paths: bool,
 }
 
 /// What a preview route is authorized to serve. `worker_id` is the
@@ -314,6 +317,11 @@ impl RouteTable {
             preview: None,
             version_id: worker.active_version.version_id.clone(),
             cache: worker.cache.clone(),
+            traffic_collect_paths: worker
+                .observability
+                .as_ref()
+                .and_then(|o| o.traffic_analytics.as_ref())
+                .is_some_and(|t| t.collect_paths),
         }
     }
 
@@ -772,6 +780,35 @@ mod tests {
     /// Assignment mode: a pod serves only its assigned workers, but every
     /// container hostname — including a container-only tenant's, which no
     /// assignment ever names.
+    #[test]
+    fn traffic_path_collection_is_snapshot_opt_in() {
+        let mut desired = standalone_desired();
+        assert!(
+            !RouteTable::from_desired(&desired)
+                .lookup_worker("web.example.com")
+                .unwrap()
+                .traffic_collect_paths
+        );
+        desired.tenants[0].workers[0].observability =
+            Some(snapshot_protocol::compute_desired::ObservabilityDesired {
+                enabled: true,
+                logs_enabled: true,
+                head_sampling_rate_ppm: 1_000_000,
+                invocation_logs: true,
+                traffic_analytics: Some(
+                    snapshot_protocol::compute_desired::TrafficAnalyticsDesired {
+                        collect_paths: true,
+                    },
+                ),
+            });
+        assert!(
+            RouteTable::from_desired(&desired)
+                .lookup_worker("web.example.com")
+                .unwrap()
+                .traffic_collect_paths
+        );
+    }
+
     #[test]
     fn container_routes_come_from_the_full_verified_snapshot() {
         let verified = standalone_desired();

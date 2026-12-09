@@ -7,6 +7,8 @@ workDir = "__OF_ROOT__/pods/pod-0/work"                # 0700
 cacheDir = "__OF_ROOT__/pods/pod-0/cache"              # 0700
 listenAddr = "127.0.0.1:8080"
 controlListen = "127.0.0.1:9091"                        # readyz/healthz (loopback enforced)
+# OF_TRAFFIC_ANALYTICS_TOKEN enables the authenticated read-and-delete
+# POST /internal/traffic/collect endpoint on this loopback listener.
 # P3c-1: DO storage root -- on K8s this must be a persistent volume (data survives pod recreation;
 # cross-cell placement/fencing is P3c-2; until that lands, DO is usable on this pod only).
 doStorageDir = "__OF_ROOT__/pods/pod-0/do"

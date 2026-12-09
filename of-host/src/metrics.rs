@@ -79,6 +79,10 @@ fn declare_all(r: &Registry) {
         "of_host_geoip_last_sync_unix",
         "Unix time of the last successful GeoIP database update.",
     );
+    r.declare_counter(
+        "of_host_traffic_analytics_dropped_windows_total",
+        "Traffic analytics minute windows dropped before collection because their slot was reused.",
+    );
     // ---- per-worker ----
     r.declare_counter(
         "of_worker_requests_total",
@@ -782,6 +786,7 @@ pub struct CountedBody<B> {
     inner: B,
     worker_id: String,
     dir: ByteDir,
+    traffic: Option<crate::traffic::TrafficRequestCounter>,
 }
 
 impl<B> CountedBody<B> {
@@ -791,7 +796,14 @@ impl<B> CountedBody<B> {
             inner,
             worker_id,
             dir,
+            traffic: None,
         }
+    }
+
+    /// Also count request bytes into one traffic analytics exchange.
+    pub fn with_traffic_counter(mut self, counter: crate::traffic::TrafficRequestCounter) -> Self {
+        self.traffic = Some(counter);
+        self
     }
 }
 
@@ -813,8 +825,22 @@ impl<B: http_body::Body + Unpin> http_body::Body for CountedBody<B> {
                         ByteDir::Response => "of_worker_response_bytes_total",
                     };
                     registry().inc(name, &[("worker_id", &self.worker_id)], n);
+                    if matches!(self.dir, ByteDir::Request) {
+                        if let Some(counter) = &self.traffic {
+                            counter.add(n as u64);
+                        }
+                    }
                 }
             }
+        }
+        if matches!(
+            poll,
+            std::task::Poll::Ready(Some(Err(_))) | std::task::Poll::Ready(None)
+        ) {
+            // Dropping the counter finalizes the exchange as soon as the
+            // upstream request body reaches its terminal state, rather than
+            // waiting for the connection task to release the body object.
+            self.traffic.take();
         }
         poll
     }
