@@ -7845,17 +7845,22 @@ async fn cmd_deploy_plane_inner(
             ));
         }
     }
-    client
-        .post(
-            &format!("/api/v1/cells/{cell}/workers"),
-            serde_json::json!({
-                "teamId": team,
-                "name": name,
-                "entrypoint": main_module,
-                "compatibilityDate": body["compatibilityDate"],
-            }),
-        )
-        .await?;
+    // The plane answers a repeat create with 409 OF_WORKER_CONFLICT, so only
+    // create a worker the lookup above did not find; a redeploy goes straight
+    // to deploy-source, which uploads and activates a new version.
+    if !worker_exists {
+        client
+            .post(
+                &format!("/api/v1/cells/{cell}/workers"),
+                serde_json::json!({
+                    "teamId": team,
+                    "name": name,
+                    "entrypoint": main_module,
+                    "compatibilityDate": body["compatibilityDate"],
+                }),
+            )
+            .await?;
+    }
     let mut hostnames_attached = 0usize;
     let mut hostnames_pending: Vec<&String> = hostnames_to_claim.iter().collect();
     // With no active version there is no old deployment that could start
