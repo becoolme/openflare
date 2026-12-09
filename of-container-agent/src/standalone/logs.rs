@@ -37,6 +37,7 @@ pub const MAX_MESSAGE_CHARS: usize = 4096;
 pub const ROTATE_BYTES: u64 = 1024 * 1024;
 pub const ORPHAN_GRACE: Duration = Duration::from_secs(600);
 const MIN_REDACT_LEN: usize = 4;
+const LEVEL_INFER_BYTES: usize = 200;
 const INPUTS_REFRESH: Duration = Duration::from_secs(30);
 pub const WORKER_PREFIX: &str = "ctr:";
 
@@ -237,7 +238,7 @@ fn build_records(
             worker_id: worker_id.to_string(),
             ts_ms: (entry.ts_ns / 1_000_000) as i64,
             ts_ns: entry.ts_ns,
-            level: if entry.stderr { "error" } else { "info" }.into(),
+            level: infer_level(&message).into(),
             kind: if entry.stderr { "stderr" } else { "stdout" }.into(),
             message,
             truncated,
@@ -279,6 +280,276 @@ fn clean_message(text: &str, secrets: &[String]) -> (String, bool) {
         }
         None => (message, false),
     }
+}
+
+fn infer_level(message: &str) -> &'static str {
+    let prefix = bounded_prefix(message, LEVEL_INFER_BYTES);
+    infer_json_level(prefix, prefix.len() < message.len())
+        .or_else(|| infer_logfmt_level(prefix))
+        .or_else(|| infer_prefix_level(prefix))
+        .unwrap_or("info")
+}
+
+fn bounded_prefix(message: &str, max_bytes: usize) -> &str {
+    if message.len() <= max_bytes {
+        return message;
+    }
+    let mut end = max_bytes;
+    while !message.is_char_boundary(end) {
+        end -= 1;
+    }
+    &message[..end]
+}
+
+fn json_string_end(bytes: &[u8], start: usize) -> Option<usize> {
+    if bytes.get(start) != Some(&b'"') {
+        return None;
+    }
+    let mut index = start + 1;
+    while index < bytes.len() {
+        match bytes[index] {
+            b'\\' => {
+                if index + 1 >= bytes.len() {
+                    return None;
+                }
+                index += 2;
+            }
+            b'"' => return Some(index + 1),
+            0x00..=0x1f => return None,
+            _ => index += 1,
+        }
+    }
+    None
+}
+
+fn json_string_value(bytes: &[u8], start: usize, end: usize) -> Option<String> {
+    serde_json::from_slice::<String>(&bytes[start..end]).ok()
+}
+
+fn json_skip_ws(bytes: &[u8], mut pos: usize) -> usize {
+    while bytes.get(pos).is_some_and(|b| b.is_ascii_whitespace()) {
+        pos += 1;
+    }
+    pos
+}
+
+fn json_level_value_at(bytes: &[u8], pos: usize) -> Option<&'static str> {
+    match *bytes.get(pos)? {
+        b'"' => {
+            let end = json_string_end(bytes, pos)?;
+            let value = json_string_value(bytes, pos, end)?;
+            canonical_level(&value)
+        }
+        b'-' | b'0'..=b'9' => {
+            let end = bytes[pos..]
+                .iter()
+                .position(|b| b.is_ascii_whitespace() || matches!(b, b',' | b'}' | b']'))
+                .map_or(bytes.len(), |offset| pos + offset);
+            let token = std::str::from_utf8(&bytes[pos..end]).ok()?;
+            numeric_level(token)
+        }
+        _ => None,
+    }
+}
+
+fn scan_json_level(bytes: &[u8]) -> Option<&'static str> {
+    let mut pos = json_skip_ws(bytes, 0);
+    if bytes.get(pos) != Some(&b'{') {
+        return None;
+    }
+    pos += 1;
+    let mut depth = 1usize;
+    let mut log_depth = None;
+    while pos < bytes.len() {
+        match bytes[pos] {
+            b'"' => {
+                let end = json_string_end(bytes, pos)?;
+                let after = json_skip_ws(bytes, end);
+                if bytes.get(after) == Some(&b':') {
+                    let key = json_string_value(bytes, pos, end)?;
+                    let value_pos = json_skip_ws(bytes, after + 1);
+                    let recognized = if depth == 1 {
+                        is_json_level_key(&key)
+                    } else {
+                        log_depth == Some(depth) && key.eq_ignore_ascii_case("level")
+                    };
+                    if recognized {
+                        if let Some(level) = json_level_value_at(bytes, value_pos) {
+                            return Some(level);
+                        }
+                    }
+                    if depth == 1
+                        && key.eq_ignore_ascii_case("log")
+                        && bytes.get(value_pos) == Some(&b'{')
+                    {
+                        log_depth = Some(depth + 1);
+                    }
+                }
+                pos = end;
+            }
+            b'{' | b'[' => {
+                depth += 1;
+                pos += 1;
+            }
+            b'}' | b']' => {
+                if bytes[pos] == b'}' && log_depth == Some(depth) {
+                    log_depth = None;
+                }
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    break;
+                }
+                pos += 1;
+            }
+            _ => pos += 1,
+        }
+    }
+    None
+}
+
+fn infer_json_level(prefix: &str, truncated: bool) -> Option<&'static str> {
+    let prefix = prefix.trim_start();
+    if !prefix.starts_with('{') {
+        return None;
+    }
+    let bytes = prefix.as_bytes();
+    match serde_json::from_slice::<serde_json::Value>(bytes) {
+        Ok(_) => {}
+        Err(error) if error.is_eof() && truncated => {}
+        Err(_) => return None,
+    }
+    scan_json_level(bytes)
+}
+
+fn is_json_level_key(key: &str) -> bool {
+    key.eq_ignore_ascii_case("level")
+        || key.eq_ignore_ascii_case("severity")
+        || key.eq_ignore_ascii_case("lvl")
+        || key.eq_ignore_ascii_case("log.level")
+}
+
+fn infer_logfmt_level(prefix: &str) -> Option<&'static str> {
+    for token in prefix.split_ascii_whitespace() {
+        let Some((key, value)) = token.split_once('=') else {
+            continue;
+        };
+        if !key.eq_ignore_ascii_case("level") && !key.eq_ignore_ascii_case("lvl") {
+            continue;
+        }
+        if let Some(level) = canonical_level(value.trim_matches('"')) {
+            return Some(level);
+        }
+    }
+    None
+}
+
+fn infer_prefix_level(prefix: &str) -> Option<&'static str> {
+    let mut tokens = prefix.split_ascii_whitespace().take(8);
+    let first = tokens.next()?;
+    if let Some(level) = level_token(first) {
+        return Some(level);
+    }
+    if !is_timestamp_start(first) {
+        return None;
+    }
+    for token in tokens {
+        if let Some(level) = level_token(token) {
+            return Some(level);
+        }
+        if is_time_token(token) || is_timezone_token(token) || is_pid_token(token) {
+            continue;
+        }
+        return None;
+    }
+    None
+}
+
+fn level_token(token: &str) -> Option<&'static str> {
+    let token = token.trim_end_matches(':');
+    let token = match token.as_bytes().first() {
+        Some(b'[') => token.find(']').map_or(token, |close| &token[1..close]),
+        Some(b'(') => token.find(')').map_or(token, |close| &token[1..close]),
+        _ => token,
+    };
+    canonical_level(token.split(':').next().unwrap_or(token))
+}
+
+fn canonical_level(value: &str) -> Option<&'static str> {
+    match value.to_ascii_lowercase().as_str() {
+        "trace" | "debug" => Some("debug"),
+        "info" | "notice" | "log" => Some("info"),
+        "warn" | "warning" => Some("warn"),
+        "error" | "err" | "fatal" | "panic" | "critical" | "crit" | "alert" | "emerg" => {
+            Some("error")
+        }
+        _ => None,
+    }
+}
+
+fn numeric_level(value: &str) -> Option<&'static str> {
+    match value {
+        "10" | "20" => Some("debug"),
+        "30" => Some("info"),
+        "40" => Some("warn"),
+        "50" | "60" => Some("error"),
+        _ => None,
+    }
+}
+
+fn is_timestamp_start(token: &str) -> bool {
+    let token = token.trim_start_matches('[').trim_end_matches(']');
+    is_date_token(token) || parse_rfc3339_ns(token).is_some()
+}
+
+fn is_date_token(token: &str) -> bool {
+    let bytes = token.as_bytes();
+    bytes.len() == 10
+        && bytes[4] == bytes[7]
+        && matches!(bytes[4], b'-' | b'/')
+        && bytes
+            .iter()
+            .enumerate()
+            .all(|(index, b)| index == 4 || index == 7 || b.is_ascii_digit())
+}
+
+fn is_time_token(token: &str) -> bool {
+    let bytes = token.as_bytes();
+    bytes.len() >= 8
+        && bytes[..2].iter().all(u8::is_ascii_digit)
+        && bytes[2] == b':'
+        && bytes[3..5].iter().all(u8::is_ascii_digit)
+        && bytes[5] == b':'
+        && bytes[6..8].iter().all(u8::is_ascii_digit)
+        && (bytes.len() == 8
+            || (matches!(bytes[8], b'.' | b',') && bytes[9..].iter().all(u8::is_ascii_digit)))
+}
+
+fn is_timezone_token(token: &str) -> bool {
+    if token.eq_ignore_ascii_case("utc")
+        || token.eq_ignore_ascii_case("gmt")
+        || token.eq_ignore_ascii_case("z")
+    {
+        return true;
+    }
+    let bytes = token.as_bytes();
+    if matches!(bytes.first(), Some(b'+') | Some(b'-')) {
+        let rest = &bytes[1..];
+        return (matches!(rest.len(), 2 | 4) && rest.iter().all(u8::is_ascii_digit))
+            || (rest.len() == 5
+                && rest[2] == b':'
+                && rest
+                    .iter()
+                    .enumerate()
+                    .all(|(index, b)| index == 2 || b.is_ascii_digit()));
+    }
+    (2..=5).contains(&bytes.len()) && bytes.iter().all(|b| b.is_ascii_uppercase())
+}
+
+fn is_pid_token(token: &str) -> bool {
+    token
+        .strip_prefix('[')
+        .and_then(|token| token.strip_suffix(']'))
+        .is_some_and(|pid| !pid.is_empty() && pid.bytes().all(|b| b.is_ascii_digit()))
 }
 
 /// Split a Docker logs body into entries. Multiplexed (non-TTY) bodies are
@@ -582,6 +853,190 @@ mod tests {
         assert!(truncated);
     }
 
+    #[test]
+    fn infers_json_levels() {
+        let cases = [
+            (r#"{"level":"error"}"#, "error"),
+            (r#"{"severity":"warning"}"#, "warn"),
+            (r#"{"lvl":"debug"}"#, "debug"),
+            (r#"{"log.level":"info"}"#, "info"),
+            (r#"{"log":{"level":"fatal"}}"#, "error"),
+            (r#"{"LEVEL":"WaRn"}"#, "warn"),
+        ];
+        for (line, want) in cases {
+            assert_eq!(infer_level(line), want, "{line}");
+        }
+        for (number, want) in [
+            (10, "debug"),
+            (20, "debug"),
+            (30, "info"),
+            (40, "warn"),
+            (50, "error"),
+            (60, "error"),
+        ] {
+            let line = format!(r#"{{"level":{number}}}"#);
+            assert_eq!(infer_level(&line), want, "{line}");
+        }
+        assert_eq!(infer_level(r#"{"lvl":40}"#), "warn");
+        assert_eq!(infer_level(r#"{"level":15}"#), "info");
+        assert_eq!(infer_level(r#"{"meta":{"level":"error"}}"#), "info");
+        assert_eq!(
+            infer_level(r#"{"meta":{"level":"error"},"level":"warn"}"#),
+            "warn"
+        );
+    }
+
+    #[test]
+    fn infers_logfmt_levels() {
+        let cases = [
+            ("level=error write failed", "error"),
+            ("ts=2026-12-05T10:00:00Z lvl=warn cache stale", "warn"),
+            (r#"level="debug" request complete"#, "debug"),
+            ("msg=started level=INFO", "info"),
+        ];
+        for (line, want) in cases {
+            assert_eq!(infer_level(line), want, "{line}");
+        }
+    }
+
+    #[test]
+    fn infers_common_prefix_levels() {
+        let cases = [
+            ("ERROR boot failed", "error"),
+            ("ERROR:boot failed", "error"),
+            ("ERR boot failed", "error"),
+            ("FATAL boot failed", "error"),
+            ("PANIC boot failed", "error"),
+            ("CRITICAL boot failed", "error"),
+            ("WARN boot may fail", "warn"),
+            ("WARNING boot may fail", "warn"),
+            ("INFO booted", "info"),
+            ("DEBUG boot detail", "debug"),
+            ("TRACE boot detail", "debug"),
+            ("[error] boot failed", "error"),
+            ("[ERROR]:boot failed", "error"),
+            ("(warning) boot may fail", "warn"),
+            ("2026-12-05T10:00:00Z INFO booted", "info"),
+            ("2026-12-05T10:00:00.123Z [error] boot failed", "error"),
+        ];
+        for (line, want) in cases {
+            assert_eq!(infer_level(line), want, "{line}");
+        }
+        assert_eq!(infer_level("40 users connected"), "info");
+    }
+
+    #[test]
+    fn infers_postgres_and_nginx_levels() {
+        let cases = [
+            (
+                "2026-12-05 10:00:00.000 UTC [123] LOG: database system is ready",
+                "info",
+            ),
+            (
+                "2026-12-05 10:00:00 UTC [123] ERROR: duplicate key value",
+                "error",
+            ),
+            (
+                "2026-12-05 10:00:00 UTC [123] FATAL: password authentication failed",
+                "error",
+            ),
+            (
+                "2026-12-05 10:00:00 UTC [123] PANIC: could not write to file",
+                "error",
+            ),
+            (
+                "2026/12/05 10:00:00 [error] 123#123: *1 open() failed",
+                "error",
+            ),
+            (
+                "2026/12/05 10:00:00 [notice] 123#123: signal process started",
+                "info",
+            ),
+            (
+                "2026/12/05 10:00:00 [emerg] 123#123: bind() failed",
+                "error",
+            ),
+        ];
+        for (line, want) in cases {
+            assert_eq!(infer_level(line), want, "{line}");
+        }
+    }
+
+    #[test]
+    fn malformed_json_falls_through_without_panicking() {
+        for line in [
+            "{",
+            r#"{"level":"#,
+            r#"{"level":"error""#,
+            r#"{"level":"error" broken"#,
+            r#"{"level":error}"#,
+        ] {
+            assert_eq!(infer_level(line), "info", "{line}");
+        }
+        assert_eq!(infer_level(r#"{"broken":true} level=warn"#), "warn");
+    }
+
+    #[test]
+    fn level_inference_is_bounded() {
+        let far_prefix = format!("{} ERROR too late", "x".repeat(LEVEL_INFER_BYTES + 10));
+        assert_eq!(infer_level(&far_prefix), "info");
+        let json_near = format!(
+            r#"{{"level":"error","message":"{}"}}"#,
+            "x".repeat(MAX_MESSAGE_CHARS)
+        );
+        assert_eq!(infer_level(&json_near), "error");
+        let json_far = format!(
+            r#"{{"message":"{}","level":"error"}}"#,
+            "x".repeat(MAX_MESSAGE_CHARS)
+        );
+        assert_eq!(infer_level(&json_far), "info");
+    }
+
+    #[test]
+    fn streams_fall_back_to_info_and_keep_their_kind() {
+        let mut stderr_info = entry(20, "INFO stderr health check");
+        stderr_info.stderr = true;
+        let mut stderr_plain = entry(40, "plain stderr line");
+        stderr_plain.stderr = true;
+        let entries = [
+            entry(10, "ERROR stdout failure"),
+            stderr_info,
+            entry(30, "plain stdout line"),
+            stderr_plain,
+        ];
+        let (records, _) = build_records(Cursor::default(), &entries, TAIL, "ctr:c1", &[]);
+        let observed: Vec<_> = records
+            .iter()
+            .map(|record| {
+                (
+                    record.level.as_str(),
+                    record.kind.as_str(),
+                    record.message.as_str(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            observed,
+            [
+                ("error", "stdout", "ERROR stdout failure"),
+                ("info", "stderr", "INFO stderr health check"),
+                ("info", "stdout", "plain stdout line"),
+                ("info", "stderr", "plain stderr line"),
+            ]
+        );
+    }
+
+    #[test]
+    fn level_inference_uses_the_redacted_message() {
+        let secrets = redaction_list(vec!["ERROR".into()]);
+        let mut stderr = entry(10, "ERROR failed");
+        stderr.stderr = true;
+        let (records, _) = build_records(Cursor::default(), &[stderr], TAIL, "ctr:c1", &secrets);
+        assert_eq!(records[0].message, "[REDACTED] failed");
+        assert_eq!(records[0].level, "info");
+        assert_eq!(records[0].kind, "stderr");
+    }
+
     fn entry(ts_ns: u64, text: &str) -> Entry {
         Entry {
             stderr: false,
@@ -638,6 +1093,7 @@ mod tests {
         let (records, next) = build_records(cursor, &entries, 2, "ctr:c1", &[]);
         assert_eq!(records.len(), 3);
         assert_eq!(records[0].kind, "system");
+        assert_eq!(records[0].level, "warn");
         assert_eq!(records[0].seq, 8);
         assert_eq!(records[2].seq, 10);
         assert_eq!(next.seq, 10);
@@ -762,7 +1218,14 @@ mod tests {
         assert_eq!(records.len(), 2);
         assert_eq!(records[0].worker_id, "ctr:c1");
         assert_eq!(records[0].message, "connecting with [REDACTED]");
-        assert_eq!((records[1].seq, records[1].kind.as_str()), (2, "stderr"));
+        assert_eq!(
+            (
+                records[1].seq,
+                records[1].kind.as_str(),
+                records[1].level.as_str()
+            ),
+            (2, "stderr", "info")
+        );
         let dir_mode = std::fs::metadata(standalone.path().join(LOGS_DIR))
             .unwrap()
             .permissions()
