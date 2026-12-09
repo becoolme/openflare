@@ -141,7 +141,11 @@ fn catalog_documents_resource_and_control_plane_flags() {
         ("d1 delete", &["--wait-ms", "--profile", "--yes"]),
         (
             "queues create",
-            &["--delivery-delay-seconds", "--delivery-delay-secs", "--profile"],
+            &[
+                "--delivery-delay-seconds",
+                "--delivery-delay-secs",
+                "--profile",
+            ],
         ),
         ("vectorize delete", &["--wait-ms", "--profile", "--yes"]),
         (
@@ -674,5 +678,132 @@ fn browser_login_explicit_url_beats_the_console_origin() {
     assert!(
         console_hits.lock().unwrap().is_empty(),
         "console origin was probed despite --url"
+    );
+}
+
+/// Plane stand-in for `of deploy` against a worker that already exists.
+/// The worker lookup succeeds, and a create POST gets the real plane's
+/// answer for a duplicate (409 OF_WORKER_CONFLICT); everything else is a
+/// minimal success. Records `METHOD path` for every request.
+fn existing_worker_plane(
+    worker: &'static str,
+) -> (String, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+    use std::io::{BufRead, BufReader, Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+    let origin = format!("http://{}", listener.local_addr().expect("addr"));
+    let hits = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let seen = hits.clone();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { continue };
+            let mut reader = BufReader::new(stream.try_clone().expect("clone"));
+            let mut request_line = String::new();
+            if reader.read_line(&mut request_line).is_err() {
+                continue;
+            }
+            let mut content_length = 0usize;
+            loop {
+                let mut header = String::new();
+                if reader.read_line(&mut header).unwrap_or(0) == 0 || header.trim().is_empty() {
+                    break;
+                }
+                if let Some((k, v)) = header.split_once(':') {
+                    if k.eq_ignore_ascii_case("content-length") {
+                        content_length = v.trim().parse().unwrap_or(0);
+                    }
+                }
+            }
+            let mut body = vec![0u8; content_length];
+            let _ = reader.read_exact(&mut body);
+            let mut parts = request_line.split_whitespace();
+            let method = parts.next().unwrap_or("").to_string();
+            let path = parts
+                .next()
+                .unwrap_or("")
+                .split('?')
+                .next()
+                .unwrap_or("")
+                .to_string();
+            seen.lock().unwrap().push(format!("{method} {path}"));
+            let worker_path = format!("/api/v1/cells/local/teams/default/workers/{worker}");
+            let (status, payload) = if method == "GET" && path == worker_path {
+                (
+                    "200 OK",
+                    format!(
+                        r#"{{"data":{{"worker":{{"name":"{worker}","status":"ACTIVE","activeVersionId":null}},"hostnames":[],"versions":[]}}}}"#
+                    ),
+                )
+            } else if method == "POST" && path == "/api/v1/cells/local/workers" {
+                (
+                    "409 Conflict",
+                    r#"{"error":{"code":"OF_WORKER_CONFLICT","message":"Worker already exists"}}"#
+                        .to_string(),
+                )
+            } else if path.ends_with("/deploy-source") {
+                (
+                    "200 OK",
+                    r#"{"data":{"version":{"versionId":"v-redeploy"},"activated":true,"revision":2}}"#
+                        .to_string(),
+                )
+            } else {
+                ("200 OK", r#"{"data":{}}"#.to_string())
+            };
+            let _ = stream.write_all(
+                format!(
+                    "HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{payload}",
+                    payload.len()
+                )
+                .as_bytes(),
+            );
+        }
+    });
+    (origin, hits)
+}
+
+#[test]
+fn plane_deploy_redeploys_an_existing_worker_without_recreating_it() {
+    let sandbox = Sandbox::new();
+    let dir = sandbox.worker(
+        "redeploy-me",
+        "index.js",
+        "export default { fetch() { return new Response('ok') } }\n",
+    );
+    let token = sandbox.path().join("token");
+    std::fs::write(&token, "a".repeat(64)).expect("token");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&token, std::fs::Permissions::from_mode(0o600)).expect("chmod");
+    }
+    let (plane, hits) = existing_worker_plane("redeploy-me");
+    let output = Command::new(of())
+        .arg("deploy")
+        .args(["--site", &plane, "--cell", "local", "--team", "default"])
+        .arg("--token-file")
+        .arg(&token)
+        .arg(&dir)
+        .stdin(Stdio::null())
+        .env("OF_CONFIG_HOME", sandbox.config_home())
+        .env_remove("OF_PROFILE")
+        .env_remove("OF_PLANE_URL")
+        .output()
+        .expect("run of deploy");
+    let stderr = text(&output.stderr);
+    let requests = hits.lock().unwrap().clone();
+    assert!(
+        output.status.success(),
+        "redeploy failed: {stderr}\nrequests: {requests:?}"
+    );
+    assert!(
+        !requests
+            .iter()
+            .any(|r| r == "POST /api/v1/cells/local/workers"),
+        "redeploy tried to create the existing worker: {requests:?}"
+    );
+    assert!(
+        requests.iter().any(
+            |r| r == "POST /api/v1/cells/local/teams/default/workers/redeploy-me/deploy-source"
+        ),
+        "redeploy never uploaded a version: {requests:?}"
     );
 }
