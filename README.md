@@ -104,7 +104,9 @@ Also partially supported: [Browser Rendering](docs/bindings/browser.md),
 [version metadata](docs/bindings/version-metadata.md) (drop-in). Containers
 (`ctx.container` on a Durable Object) run through `of-container-agent`; they
 are experimental and still closed for plain wrangler deploys — see
-[`docs/container-agent.md`](docs/container-agent.md).
+[`docs/container-agent.md`](docs/container-agent.md). The runtime-comparison
+benchmark and its methodology are in
+[`docs/container-runtime-performance.md`](docs/container-runtime-performance.md).
 
 Platform-wide differences (no edge network, server-minted resource ids,
 structural scale-to-zero, a whitelisted `request.cf`, WebSocket session
