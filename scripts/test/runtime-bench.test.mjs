@@ -209,6 +209,7 @@ test("markdown includes environment, ratio, failures and compatibility", () => {
   assert.match(summary.markdown, /0\.800/);
   assert.match(summary.markdown, /Failed runs/);
   assert.match(summary.markdown, /Compatibility smoke/);
+  assert.match(summary.markdown, /\| Probe \| runc \| runsc \|/);
   assert.match(summary.markdown, /works/);
   assert.match(summary.markdown, /unsupported/);
 });

@@ -254,9 +254,11 @@ export function renderMarkdown(results) {
   if (summary.compatibility.length > 0) {
     lines.push("", "## Compatibility smoke", "");
     const probes = [...new Set(summary.compatibility.map((item) => item.probe ?? "probe"))];
-    const runtimes = [
-      ...new Set(summary.compatibility.map((item) => item.runtime).filter(Boolean)),
-    ];
+    const observed = [...new Set(summary.compatibility.map((item) => item.runtime).filter(Boolean))];
+    const runtimes = [baseline, candidate, ...observed].filter(
+      (runtime, index, all) =>
+        runtime && all.indexOf(runtime) === index && observed.includes(runtime),
+    );
     lines.push(
       `| Probe | ${runtimes.join(" | ")} |`,
       `| --- | ${runtimes.map(() => "---").join(" | ")} |`,

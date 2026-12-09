@@ -68,7 +68,7 @@ jobs:
           sudo install -m 0755 "$work/runsc" /usr/local/bin/runsc
           sudo install -m 0755 "$work/containerd-shim-runsc-v1" /usr/local/bin/containerd-shim-runsc-v1
           sudo cp -a "$work/gvisor-bin" /usr/local/bin/gvisor-bin
-          sudo runsc install -- --network=host
+          sudo runsc install -- --network=host --platform=systrap
           sudo systemctl restart docker
           docker info --format '{{json .Runtimes}}'
           runsc --version

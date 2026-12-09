@@ -770,6 +770,10 @@ async function runFioTests({ runtime, repetition, network, config, recorder }) {
                   // runtime paths, not to saturate a queue.
                   "--iodepth=1",
                   "--numjobs=1",
+                  // Direct I/O keeps the result off gVisor's sandbox page
+                  // cache; buffered random reads otherwise measure the
+                  // Sentry cache rather than the disk path.
+                  "--direct=1",
                   `--fsync=${fsync}`,
                   "--unlink=1",
                   "--time_based",

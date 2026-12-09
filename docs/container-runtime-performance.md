@@ -33,7 +33,7 @@ runtime.
 | PostgreSQL select-only | `postgres:16-alpine` | `pgbench -S` | TPS, latency p50/p95/p99 |
 | HTTP | `nginx:1.27-alpine` static page | `fortio` | requests/s, p99 latency |
 | HTTP without keep-alive | `nginx:1.27-alpine` static page | `fortio -keepalive=false` | requests/s, p99 latency |
-| Disk I/O | `xridge/fio` | `fio` | buffered 4k random read/write IOPS and 1M sequential write MiB/s, fsync on and off, named volume and container rootfs |
+| Disk I/O | `xridge/fio` | `fio` | direct 4k random read/write IOPS and 1M sequential write MiB/s, fsync on and off, named volume and container rootfs |
 | Startup | `nginx:1.27-alpine` | harness TCP probe | milliseconds from `docker create` to first successful connect |
 | Memory | idle `nginx:1.27-alpine` | cgroup v2 RSS sampling | host RSS attributable to one idle container |
 | Compatibility | static io_uring probe | probe binary | syscall result under each runtime |
@@ -60,10 +60,12 @@ under gVisor), `blocked` (`EPERM`, usually seccomp) or `failed`.
 - `nproc`, `fio`, `pgbench` and the other tools stay inside the pinned
   containers; only Docker and Node are host dependencies.
 
-Hosted CI runners have no `/dev/kvm`, so `runsc` uses the `systrap` platform.
-Numbers from that environment are a systrap baseline, not a KVM comparison.
-For KVM numbers, use a bare-metal or nested-virtualization host with
-`/dev/kvm`, install `runsc` with `--platform=kvm`:
+Hosted CI runners have no usable KVM by default, so the workflow explicitly
+installs `runsc` with `--platform=systrap`. Numbers from that environment are a
+systrap baseline, not a KVM comparison. Some runners expose `/dev/kvm`; the
+report records whether the device exists, but a present device does not mean
+KVM was used. For KVM numbers, use a bare-metal or nested-virtualization host
+with a usable `/dev/kvm`, install `runsc` with `--platform=kvm`:
 
 ```sh
 sudo runsc install -- --network=host --platform=kvm
