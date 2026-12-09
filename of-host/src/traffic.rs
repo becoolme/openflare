@@ -382,8 +382,12 @@ struct ActiveRecorder<'a> {
 
 impl<'a> ActiveRecorder<'a> {
     fn begin(table: &'a MinuteTable) -> Option<Self> {
-        table.active_recorders.fetch_add(1, Ordering::Acquire);
-        if table.sealed.load(Ordering::Acquire) {
+        // SeqCst on both sides: this is a store-then-load handshake with
+        // `collect` (which stores `sealed`, then loads `active_recorders`).
+        // With acquire/release alone both sides may read the stale value,
+        // and collection could export a window a recorder is still filling.
+        table.active_recorders.fetch_add(1, Ordering::SeqCst);
+        if table.sealed.load(Ordering::SeqCst) {
             table.active_recorders.fetch_sub(1, Ordering::AcqRel);
             return None;
         }
@@ -754,8 +758,8 @@ impl TrafficAnalytics {
                 continue;
             }
             let old = candidate.clone();
-            old.sealed.store(true, Ordering::Release);
-            while old.active_recorders.load(Ordering::Acquire) != 0 {
+            old.sealed.store(true, Ordering::SeqCst);
+            while old.active_recorders.load(Ordering::SeqCst) != 0 {
                 tokio::task::yield_now().await;
             }
             windows.push(export_window(&old));
