@@ -2195,13 +2195,13 @@
         "evidence": [
           "https://developers.cloudflare.com/d1/worker-api/d1-database/#dump (dump() takes no parameters and returns the entire database as a SQLite-compatible file in an ArrayBuffer)",
           "https://developers.cloudflare.com/d1/worker-api/prepared-statements/#raw (raw() returns an array of arrays without column names by default; raw({columnNames:true}) prepends one row of column names)",
-          "https://github.com/cloudflare/workerd/blob/7545be644952d71d76b904b37ae71b10c0ba8cad/src/workerd/server/tests/d1/d1-export-test.js (golden dump vectors: PRAGMA defer_foreign_keys=TRUE, CREATE TABLE IF NOT EXISTS for quoted names, INSERT INTO \"t\" (\"c\",...) VALUES(...), ''/\\n/\\r/X'..'/NULL/9e999 escaping, sqlite_sequence handling)",
+          "https://github.com/cloudflare/workerd/blob/7545be644952d71d76b904b37ae71b10c0ba8cad/src/workerd/server/tests/d1/d1-export-test.js (golden dump vectors: PRAGMA defer_foreign_keys=TRUE, CREATE TABLE IF NOT EXISTS for quoted names, INSERT INTO \"t\" (\"c\",...) VALUES(...), ''/char(10)/char(13)/X'..'/NULL/9e999 escaping, sqlite_sequence handling; OpenFlare uses round-trip-safe char() concatenation instead of the \\n/\\r replace() form)",
           "https://github.com/cloudflare/workerd/blob/7545be644952d71d76b904b37ae71b10c0ba8cad/src/workerd/server/d1/d1.js (dumpSql implementation: statement order, identifier/string escaping; skipped _cf_/sqlite_ tables)",
           "https://github.com/cloudflare/workerd/blob/7545be644952d71d76b904b37ae71b10c0ba8cad/src/cloudflare/internal/d1-api.ts (dump() POSTs /dump and returns response.arrayBuffer(); raw() maps columns+rows; a non-200 /dump response throws D1_DUMP_ERROR)",
           "https://developers.cloudflare.com/d1/platform/limits/ (maximum query result size: 50 MB)",
           "https://developers.cloudflare.com/changelog/post/2026-10-30-query-result-size-limit/ (the 50 MB limit is enforced from 2026-11-04; exact error text: \"D1 query result exceeded the maximum response size limit of 50 MB\")",
           "https://developers.cloudflare.com/d1/observability/debug-d1/#error-list (the oversized-result entry under D1_ERROR types; d1-api adds the D1_ERROR: prefix)",
-          "of-sql/tests/dump_tests.rs (byte-for-byte match against the workerd golden vectors, empty dump, restore round-trip, 50 MB rejection)"
+          "of-sql/tests/dump_tests.rs (golden statement order/shape, empty dump, TEXT round-trip with literal escape sequences and invalid UTF-8, 50 MB rejection)"
         ]
       },
       "owner": "d1",
@@ -2224,13 +2224,13 @@
         "evidence": [
           "https://developers.cloudflare.com/d1/worker-api/d1-database/#dump (dump() takes no parameters and returns the entire database as a SQLite-compatible file in an ArrayBuffer)",
           "https://developers.cloudflare.com/d1/worker-api/prepared-statements/#raw (raw() returns an array of arrays without column names by default; raw({columnNames:true}) prepends one row of column names)",
-          "https://github.com/cloudflare/workerd/blob/7545be644952d71d76b904b37ae71b10c0ba8cad/src/workerd/server/tests/d1/d1-export-test.js (golden dump vectors: PRAGMA defer_foreign_keys=TRUE, CREATE TABLE IF NOT EXISTS for quoted names, INSERT INTO \"t\" (\"c\",...) VALUES(...), ''/\\n/\\r/X'..'/NULL/9e999 escaping, sqlite_sequence handling)",
+          "https://github.com/cloudflare/workerd/blob/7545be644952d71d76b904b37ae71b10c0ba8cad/src/workerd/server/tests/d1/d1-export-test.js (golden dump vectors: PRAGMA defer_foreign_keys=TRUE, CREATE TABLE IF NOT EXISTS for quoted names, INSERT INTO \"t\" (\"c\",...) VALUES(...), ''/char(10)/char(13)/X'..'/NULL/9e999 escaping, sqlite_sequence handling; OpenFlare uses round-trip-safe char() concatenation instead of the \\n/\\r replace() form)",
           "https://github.com/cloudflare/workerd/blob/7545be644952d71d76b904b37ae71b10c0ba8cad/src/workerd/server/d1/d1.js (dumpSql implementation: statement order, identifier/string escaping; skipped _cf_/sqlite_ tables)",
           "https://github.com/cloudflare/workerd/blob/7545be644952d71d76b904b37ae71b10c0ba8cad/src/cloudflare/internal/d1-api.ts (dump() POSTs /dump and returns response.arrayBuffer(); raw() maps columns+rows; a non-200 /dump response throws D1_DUMP_ERROR)",
           "https://developers.cloudflare.com/d1/platform/limits/ (maximum query result size: 50 MB)",
           "https://developers.cloudflare.com/changelog/post/2026-10-30-query-result-size-limit/ (the 50 MB limit is enforced from 2026-11-04; exact error text: \"D1 query result exceeded the maximum response size limit of 50 MB\")",
           "https://developers.cloudflare.com/d1/observability/debug-d1/#error-list (the oversized-result entry under D1_ERROR types; d1-api adds the D1_ERROR: prefix)",
-          "of-sql/tests/dump_tests.rs (byte-for-byte match against the workerd golden vectors, empty dump, restore round-trip, 50 MB rejection)"
+          "of-sql/tests/dump_tests.rs (golden statement order/shape, empty dump, TEXT round-trip with literal escape sequences and invalid UTF-8, 50 MB rejection)"
         ]
       },
       "owner": "d1",
@@ -2253,13 +2253,13 @@
         "evidence": [
           "https://developers.cloudflare.com/d1/worker-api/d1-database/#dump (dump() takes no parameters and returns the entire database as a SQLite-compatible file in an ArrayBuffer)",
           "https://developers.cloudflare.com/d1/worker-api/prepared-statements/#raw (raw() returns an array of arrays without column names by default; raw({columnNames:true}) prepends one row of column names)",
-          "https://github.com/cloudflare/workerd/blob/7545be644952d71d76b904b37ae71b10c0ba8cad/src/workerd/server/tests/d1/d1-export-test.js (golden dump vectors: PRAGMA defer_foreign_keys=TRUE, CREATE TABLE IF NOT EXISTS for quoted names, INSERT INTO \"t\" (\"c\",...) VALUES(...), ''/\\n/\\r/X'..'/NULL/9e999 escaping, sqlite_sequence handling)",
+          "https://github.com/cloudflare/workerd/blob/7545be644952d71d76b904b37ae71b10c0ba8cad/src/workerd/server/tests/d1/d1-export-test.js (golden dump vectors: PRAGMA defer_foreign_keys=TRUE, CREATE TABLE IF NOT EXISTS for quoted names, INSERT INTO \"t\" (\"c\",...) VALUES(...), ''/char(10)/char(13)/X'..'/NULL/9e999 escaping, sqlite_sequence handling; OpenFlare uses round-trip-safe char() concatenation instead of the \\n/\\r replace() form)",
           "https://github.com/cloudflare/workerd/blob/7545be644952d71d76b904b37ae71b10c0ba8cad/src/workerd/server/d1/d1.js (dumpSql implementation: statement order, identifier/string escaping; skipped _cf_/sqlite_ tables)",
           "https://github.com/cloudflare/workerd/blob/7545be644952d71d76b904b37ae71b10c0ba8cad/src/cloudflare/internal/d1-api.ts (dump() POSTs /dump and returns response.arrayBuffer(); raw() maps columns+rows; a non-200 /dump response throws D1_DUMP_ERROR)",
           "https://developers.cloudflare.com/d1/platform/limits/ (maximum query result size: 50 MB)",
           "https://developers.cloudflare.com/changelog/post/2026-10-30-query-result-size-limit/ (the 50 MB limit is enforced from 2026-11-04; exact error text: \"D1 query result exceeded the maximum response size limit of 50 MB\")",
           "https://developers.cloudflare.com/d1/observability/debug-d1/#error-list (the oversized-result entry under D1_ERROR types; d1-api adds the D1_ERROR: prefix)",
-          "of-sql/tests/dump_tests.rs (byte-for-byte match against the workerd golden vectors, empty dump, restore round-trip, 50 MB rejection)"
+          "of-sql/tests/dump_tests.rs (golden statement order/shape, empty dump, TEXT round-trip with literal escape sequences and invalid UTF-8, 50 MB rejection)"
         ]
       },
       "owner": "d1",
@@ -2282,13 +2282,13 @@
         "evidence": [
           "https://developers.cloudflare.com/d1/worker-api/d1-database/#dump (dump() takes no parameters and returns the entire database as a SQLite-compatible file in an ArrayBuffer)",
           "https://developers.cloudflare.com/d1/worker-api/prepared-statements/#raw (raw() returns an array of arrays without column names by default; raw({columnNames:true}) prepends one row of column names)",
-          "https://github.com/cloudflare/workerd/blob/7545be644952d71d76b904b37ae71b10c0ba8cad/src/workerd/server/tests/d1/d1-export-test.js (golden dump vectors: PRAGMA defer_foreign_keys=TRUE, CREATE TABLE IF NOT EXISTS for quoted names, INSERT INTO \"t\" (\"c\",...) VALUES(...), ''/\\n/\\r/X'..'/NULL/9e999 escaping, sqlite_sequence handling)",
+          "https://github.com/cloudflare/workerd/blob/7545be644952d71d76b904b37ae71b10c0ba8cad/src/workerd/server/tests/d1/d1-export-test.js (golden dump vectors: PRAGMA defer_foreign_keys=TRUE, CREATE TABLE IF NOT EXISTS for quoted names, INSERT INTO \"t\" (\"c\",...) VALUES(...), ''/char(10)/char(13)/X'..'/NULL/9e999 escaping, sqlite_sequence handling; OpenFlare uses round-trip-safe char() concatenation instead of the \\n/\\r replace() form)",
           "https://github.com/cloudflare/workerd/blob/7545be644952d71d76b904b37ae71b10c0ba8cad/src/workerd/server/d1/d1.js (dumpSql implementation: statement order, identifier/string escaping; skipped _cf_/sqlite_ tables)",
           "https://github.com/cloudflare/workerd/blob/7545be644952d71d76b904b37ae71b10c0ba8cad/src/cloudflare/internal/d1-api.ts (dump() POSTs /dump and returns response.arrayBuffer(); raw() maps columns+rows; a non-200 /dump response throws D1_DUMP_ERROR)",
           "https://developers.cloudflare.com/d1/platform/limits/ (maximum query result size: 50 MB)",
           "https://developers.cloudflare.com/changelog/post/2026-10-30-query-result-size-limit/ (the 50 MB limit is enforced from 2026-11-04; exact error text: \"D1 query result exceeded the maximum response size limit of 50 MB\")",
           "https://developers.cloudflare.com/d1/observability/debug-d1/#error-list (the oversized-result entry under D1_ERROR types; d1-api adds the D1_ERROR: prefix)",
-          "of-sql/tests/dump_tests.rs (byte-for-byte match against the workerd golden vectors, empty dump, restore round-trip, 50 MB rejection)"
+          "of-sql/tests/dump_tests.rs (golden statement order/shape, empty dump, TEXT round-trip with literal escape sequences and invalid UTF-8, 50 MB rejection)"
         ]
       },
       "owner": "d1",
@@ -2311,13 +2311,13 @@
         "evidence": [
           "https://developers.cloudflare.com/d1/worker-api/d1-database/#dump (dump() takes no parameters and returns the entire database as a SQLite-compatible file in an ArrayBuffer)",
           "https://developers.cloudflare.com/d1/worker-api/prepared-statements/#raw (raw() returns an array of arrays without column names by default; raw({columnNames:true}) prepends one row of column names)",
-          "https://github.com/cloudflare/workerd/blob/7545be644952d71d76b904b37ae71b10c0ba8cad/src/workerd/server/tests/d1/d1-export-test.js (golden dump vectors: PRAGMA defer_foreign_keys=TRUE, CREATE TABLE IF NOT EXISTS for quoted names, INSERT INTO \"t\" (\"c\",...) VALUES(...), ''/\\n/\\r/X'..'/NULL/9e999 escaping, sqlite_sequence handling)",
+          "https://github.com/cloudflare/workerd/blob/7545be644952d71d76b904b37ae71b10c0ba8cad/src/workerd/server/tests/d1/d1-export-test.js (golden dump vectors: PRAGMA defer_foreign_keys=TRUE, CREATE TABLE IF NOT EXISTS for quoted names, INSERT INTO \"t\" (\"c\",...) VALUES(...), ''/char(10)/char(13)/X'..'/NULL/9e999 escaping, sqlite_sequence handling; OpenFlare uses round-trip-safe char() concatenation instead of the \\n/\\r replace() form)",
           "https://github.com/cloudflare/workerd/blob/7545be644952d71d76b904b37ae71b10c0ba8cad/src/workerd/server/d1/d1.js (dumpSql implementation: statement order, identifier/string escaping; skipped _cf_/sqlite_ tables)",
           "https://github.com/cloudflare/workerd/blob/7545be644952d71d76b904b37ae71b10c0ba8cad/src/cloudflare/internal/d1-api.ts (dump() POSTs /dump and returns response.arrayBuffer(); raw() maps columns+rows; a non-200 /dump response throws D1_DUMP_ERROR)",
           "https://developers.cloudflare.com/d1/platform/limits/ (maximum query result size: 50 MB)",
           "https://developers.cloudflare.com/changelog/post/2026-10-30-query-result-size-limit/ (the 50 MB limit is enforced from 2026-11-04; exact error text: \"D1 query result exceeded the maximum response size limit of 50 MB\")",
           "https://developers.cloudflare.com/d1/observability/debug-d1/#error-list (the oversized-result entry under D1_ERROR types; d1-api adds the D1_ERROR: prefix)",
-          "of-sql/tests/dump_tests.rs (byte-for-byte match against the workerd golden vectors, empty dump, restore round-trip, 50 MB rejection)"
+          "of-sql/tests/dump_tests.rs (golden statement order/shape, empty dump, TEXT round-trip with literal escape sequences and invalid UTF-8, 50 MB rejection)"
         ]
       },
       "owner": "d1",
@@ -2340,13 +2340,13 @@
         "evidence": [
           "https://developers.cloudflare.com/d1/worker-api/d1-database/#dump (dump() takes no parameters and returns the entire database as a SQLite-compatible file in an ArrayBuffer)",
           "https://developers.cloudflare.com/d1/worker-api/prepared-statements/#raw (raw() returns an array of arrays without column names by default; raw({columnNames:true}) prepends one row of column names)",
-          "https://github.com/cloudflare/workerd/blob/7545be644952d71d76b904b37ae71b10c0ba8cad/src/workerd/server/tests/d1/d1-export-test.js (golden dump vectors: PRAGMA defer_foreign_keys=TRUE, CREATE TABLE IF NOT EXISTS for quoted names, INSERT INTO \"t\" (\"c\",...) VALUES(...), ''/\\n/\\r/X'..'/NULL/9e999 escaping, sqlite_sequence handling)",
+          "https://github.com/cloudflare/workerd/blob/7545be644952d71d76b904b37ae71b10c0ba8cad/src/workerd/server/tests/d1/d1-export-test.js (golden dump vectors: PRAGMA defer_foreign_keys=TRUE, CREATE TABLE IF NOT EXISTS for quoted names, INSERT INTO \"t\" (\"c\",...) VALUES(...), ''/char(10)/char(13)/X'..'/NULL/9e999 escaping, sqlite_sequence handling; OpenFlare uses round-trip-safe char() concatenation instead of the \\n/\\r replace() form)",
           "https://github.com/cloudflare/workerd/blob/7545be644952d71d76b904b37ae71b10c0ba8cad/src/workerd/server/d1/d1.js (dumpSql implementation: statement order, identifier/string escaping; skipped _cf_/sqlite_ tables)",
           "https://github.com/cloudflare/workerd/blob/7545be644952d71d76b904b37ae71b10c0ba8cad/src/cloudflare/internal/d1-api.ts (dump() POSTs /dump and returns response.arrayBuffer(); raw() maps columns+rows; a non-200 /dump response throws D1_DUMP_ERROR)",
           "https://developers.cloudflare.com/d1/platform/limits/ (maximum query result size: 50 MB)",
           "https://developers.cloudflare.com/changelog/post/2026-10-30-query-result-size-limit/ (the 50 MB limit is enforced from 2026-11-04; exact error text: \"D1 query result exceeded the maximum response size limit of 50 MB\")",
           "https://developers.cloudflare.com/d1/observability/debug-d1/#error-list (the oversized-result entry under D1_ERROR types; d1-api adds the D1_ERROR: prefix)",
-          "of-sql/tests/dump_tests.rs (byte-for-byte match against the workerd golden vectors, empty dump, restore round-trip, 50 MB rejection)"
+          "of-sql/tests/dump_tests.rs (golden statement order/shape, empty dump, TEXT round-trip with literal escape sequences and invalid UTF-8, 50 MB rejection)"
         ]
       },
       "owner": "d1",
@@ -5844,5 +5844,5 @@
       "status": "supported"
     }
   ],
-  "planDigest": "118c3b9fff115615041f440954a38f35a4565fc14b6d17f0b6e4dea6c0ca5ecd"
+  "planDigest": "da04e5033e61ab886f8c331dd9e111e36af3b17311c48f987fd8f2f0bdf96a8d"
 }

@@ -17,7 +17,7 @@ Cloudflare's full version and preview-routing model.
 of deploy --preview --root <dir> [--name <n>] <worker_dir>
 of promote --root <dir> [--worker <name|workerId>] <version_id>
 of versions list --root <dir> <worker>
-of versions prune --root <dir> [<worker>] [--dry-run] [--max-age-days <n>] [--max-count <n>]
+of versions prune --root <dir> [<worker>] [--dry-run] [--max-age-days <n>] [--max-count <n>] [--yes]
 of versions retention --root <dir> [--auto|--no-auto] [--max-age-days <n>] [--max-count <n>]
 of versions share --root <dir> [--worker <name|workerId>] [--ttl-seconds <n>] <version_id>
 ```
@@ -323,10 +323,12 @@ in the same millisecond as an older one still counts as newer.
 - **Manual**: `of versions prune [<worker>] [--dry-run]
   [--max-age-days <n>] [--max-count <n>]`. Worker is optional (all
   workers by default); CLI overrides are one-off and never persisted.
-  `--dry-run` lists candidates and writes nothing.
+  `--dry-run` lists candidates and writes nothing. A real prune needs
+  `--yes` when stdin is not a terminal or `--json` is set; on an
+  interactive terminal it asks for `yes`.
 - **Disable**: `of versions retention --no-auto` (or
   `"enabled": false`). With automatic pruning off nothing is deleted
-  automatically; run `of versions prune` or re-enable the policy.
+  automatically; run `of versions prune --yes` or re-enable the policy.
 
 Policy edits are not versioned state: `of versions retention` writes the
 policy file and appends a `versions-retention` oplog event, but does not

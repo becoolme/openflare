@@ -706,6 +706,7 @@ fn cli_prune_and_retention() {
         .arg("prune")
         .arg("--root")
         .arg(root.as_os_str())
+        .arg("--yes")
         .output()
         .unwrap();
     assert!(

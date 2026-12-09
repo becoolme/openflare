@@ -32,10 +32,13 @@ GREETING_SECRET = "greeting-secret"   # secretRef; value via:
 
 ## Where it runs
 
-- `vars` → `BindingDesired::Var` in the signed snapshot, resolved to
-  workerd `text` bindings by `of-config` (`of-config/src/capnp.rs`).
-  Standalone `var_ref` is `var:{name}:{vhash8}:{binding}` — the value is
-  part of the version identity (`of-local/src/worker_pkg.rs`).
+- Standalone `vars` → `BindingDesired::Var` in the signed snapshot,
+  resolved to workerd `text` bindings by `of-config`
+  (`of-config/src/capnp.rs`). Standalone `var_ref` is
+  `var:{name}:{vhash8}:{binding}` — the value is part of the version
+  identity (`of-local/src/worker_pkg.rs`). Control-plane typed non-string
+  vars instead arrive as `BindingDesired::Json` and render as workerd
+  `json` bindings, so the runtime exposes their original JavaScript types.
 - `[secrets]` → `BindingDesired::Secret`; the capnp emitter renders a
   `fromEnvironment` binding named
   `OF_S_<enc(workerId)>__<enc(bindingName)>` and hands `of-host` a

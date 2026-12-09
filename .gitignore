@@ -14,6 +14,10 @@ deploy/docker/workerd
 .cargo-home/
 node_modules/
 
+# Python bytecode (written when scripts/check-no-cjk.py is imported)
+__pycache__/
+*.pyc
+
 # Generated conformance reports (conformance/run.mjs output)
 conformance/results/
 docs/backlog.md

@@ -1239,7 +1239,52 @@ const spawnOf = (args, input = '', cwd, extraEnv = {}) => new Promise((resolve, 
   })
   child.stdin.end(input)
 })
+// Keep the contract fixtures focused on plane behaviour: destructive
+// commands are exercised explicitly by the Rust cli_contract test, so the
+// helper supplies the non-interactive --yes confirmation here.
+const DESTRUCTIVE_PREFIXES = [
+  'containers delete',
+  'd1 delete',
+  'd1 import',
+  'd1 migrations apply',
+  'd1 time-travel',
+  'delete',
+  'durable-objects delete',
+  'durable-objects rename',
+  'durable-objects transfer',
+  'flagship delete',
+  'hostnames rm',
+  'hyperdrive delete',
+  'k2 delete',
+  'kv bulk delete',
+  'kv key delete',
+  'kv namespace delete',
+  'pg delete',
+  'queues delete',
+  'r2 bucket delete',
+  'r2 object delete',
+  'secret rm',
+  'secrets-store delete',
+  'vectorize delete',
+  'versions prune',
+  'workflows delete',
+]
+const withConfirmation = (args) => {
+  let prefix = ''
+  let destructive = false
+  for (const arg of args) {
+    if (arg === '--' || arg.startsWith('-')) break
+    prefix = prefix ? `${prefix} ${arg}` : arg
+    if (DESTRUCTIVE_PREFIXES.includes(prefix)) destructive = true
+  }
+  if (!destructive || args.includes('--yes')) return args
+  const endOfOptions = args.indexOf('--')
+  return endOfOptions === -1
+    ? [...args, '--yes']
+    : [...args.slice(0, endOfOptions), '--yes', ...args.slice(endOfOptions)]
+}
 const run = async (args, input = '', cwd, extraEnv) => {
+  args = withConfirmation(args)
   const r = await spawnOf(args, input, cwd, extraEnv)
   if (r.status !== 0) {
     throw new Error(`of ${args.join(' ')} failed\nstdout:${r.stdout}\nstderr:${r.stderr}`)
@@ -1247,6 +1292,7 @@ const run = async (args, input = '', cwd, extraEnv) => {
   return r.stdout
 }
 const runErr = async (args, input = '', cwd, extraEnv) => {
+  args = withConfirmation(args)
   const r = await spawnOf(args, input, cwd, extraEnv)
   if (r.status === 0) throw new Error(`of ${args.join(' ')} unexpectedly succeeded\nstdout:${r.stdout}`)
   return r.stderr || r.stdout

@@ -147,8 +147,9 @@ pub struct AiConfig {
     /// when unset (local inference servers).
     #[serde(default = "default_ai_api_key_env")]
     pub api_key_env: String,
-    /// Upstream time-to-response-headers bound. Streaming bodies then
-    /// run under `sseIdleTimeoutMs` per read.
+    /// Overall bound for a buffered upstream exchange: time-to-response-
+    /// headers plus the body read. Streaming bodies are exempt from the
+    /// body half and run under `sseIdleTimeoutMs` per read.
     #[serde(default = "default_ai_timeout_ms")]
     pub timeout_ms: u64,
     /// Idle bound for one upstream SSE read — a stalled stream ends

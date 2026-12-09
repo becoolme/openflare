@@ -2507,11 +2507,11 @@ async fn email_dispatch(svc: Arc<TenantService>, request: Request) -> Response<B
     let msg = match crate::email::validate_send(&body) {
         Ok(m) => m,
         Err(e) => {
-            return email_wire_error(StatusCode::BAD_REQUEST, e.code, &e.message, false);
+            return email_wire_error(StatusCode::BAD_REQUEST, &e.code, &e.message, false);
         }
     };
     if let Err(e) = crate::email::enforce_restrictions(ctx.resource(), &msg) {
-        return email_wire_error(StatusCode::FORBIDDEN, e.code, &e.message, false);
+        return email_wire_error(StatusCode::FORBIDDEN, &e.code, &e.message, false);
     }
     match backend.send(&msg).await {
         Ok(message_id) => Response::builder()
@@ -2527,7 +2527,7 @@ async fn email_dispatch(svc: Arc<TenantService>, request: Request) -> Response<B
             } else {
                 StatusCode::BAD_GATEWAY
             },
-            e.code,
+            &e.code,
             &e.message,
             e.retryable,
         ),

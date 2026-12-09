@@ -26,6 +26,7 @@ pub mod cursor;
 pub mod d1;
 pub mod desired;
 pub mod desired_file;
+pub mod egress_guard;
 pub mod email;
 pub mod encoding;
 pub mod error;

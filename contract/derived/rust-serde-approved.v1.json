@@ -1,7 +1,7 @@
 {
   "schemaVersion": 1,
   "source": "snapshot-protocol/src/compute_desired.rs",
-  "sourceSha256": "efefea9be0dc8e9470e215e759945bc395a15087233ceb9d7e108860fb2d30bd",
+  "sourceSha256": "9b9de01bde9dab167df2ad1fd8184397e27ea251f27c52be973b621bb5abb7b3",
   "structs": [
     {
       "name": "AiBinding",
@@ -1418,6 +1418,37 @@
         {
           "name": "name",
           "wireName": "name",
+          "type": "String",
+          "optional": false,
+          "serde": {
+            "renames": [],
+            "defaults": false,
+            "skipSerializingIf": [],
+            "denyUnknownFields": false,
+            "tag": null
+          }
+        }
+      ]
+    },
+    {
+      "name": "JsonBinding",
+      "fields": [
+        {
+          "name": "name",
+          "wireName": "name",
+          "type": "String",
+          "optional": false,
+          "serde": {
+            "renames": [],
+            "defaults": false,
+            "skipSerializingIf": [],
+            "denyUnknownFields": false,
+            "tag": null
+          }
+        },
+        {
+          "name": "value",
+          "wireName": "value",
           "type": "String",
           "optional": false,
           "serde": {
@@ -3315,6 +3346,7 @@
       "name": "BindingDesired",
       "variants": [
         "Var",
+        "Json",
         "Secret",
         "Kv",
         "R2",
@@ -3443,6 +3475,7 @@
         "Identifier",
         "WorkerName",
         "BindingName",
+        "JsonBinding",
         "Hostname",
         "Duplicate",
         "Digest",

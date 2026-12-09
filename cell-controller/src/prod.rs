@@ -37,6 +37,12 @@ pub struct ProdConfig {
     pub metrics_listen: Option<String>,
     #[serde(default = "default_poll")]
     pub poll_interval_secs: u64,
+    /// How long a freshly delivered revision may stay unconverged while
+    /// every lagging pod is merely mid-switch (reachable, no failure
+    /// reason) before the cell acks `PARTIAL`. Real failures are never
+    /// held. `0` disables the grace.
+    #[serde(default = "default_settle_grace")]
+    pub settle_grace_secs: u64,
     #[serde(default = "default_holder")]
     pub cron_holder: String,
     /// Durable revision-fence file (L10) — required in production.
@@ -107,6 +113,14 @@ pub struct ProdConfig {
     /// Browser Run quick actions. Absent ⇒ `browserRun` capability false.
     #[serde(default)]
     pub browser_run: Option<crate::browserops::BrowserRunConfig>,
+    /// Workers AI capability (ACK bit `ai`). Default false: enable only
+    /// when the cell's of-provider has a working `[ai]` upstream adapter.
+    /// The facade chain ships in this runtime generation, but inference
+    /// without that provider configuration fails closed, so the control
+    /// plane must keep AI bindings off the cell until the operator makes
+    /// the relay real.
+    #[serde(default)]
+    pub ai: bool,
     /// Per-worker quotas capability (ACK bit `quotas`): the cell's
     /// of-host renders the workerd `limits` block. Default `false`:
     /// the bit is OMITTED from the ACK while false, so a control plane
@@ -304,6 +318,9 @@ fn default_listen() -> String {
 fn default_poll() -> u64 {
     10
 }
+fn default_settle_grace() -> u64 {
+    60
+}
 fn default_holder() -> String {
     "cell-controller".into()
 }
@@ -493,7 +510,8 @@ pub fn build_controller(
             fence,
             capabilities,
         },
-    );
+    )
+    .with_settle_grace(std::time::Duration::from_secs(config.settle_grace_secs));
     Ok(match &config.standalone {
         Some(standalone) => controller.with_standalone(Arc::new(
             crate::standalone::FileStandaloneSink::new(standalone.dir.clone()),

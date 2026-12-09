@@ -36,6 +36,8 @@ pub enum TimeTravelError {
     OutsideWindow(String),
     #[error("bookmark invalid")]
     Bookmark,
+    #[error("database head advanced during restore (was {expected_lsn}, now {actual_lsn}); retry the restore")]
+    HeadChanged { expected_lsn: u64, actual_lsn: u64 },
     #[error("inconsistent state: {0}")]
     Inconsistent(String),
     #[error("persistence: {0}")]
@@ -182,18 +184,30 @@ pub fn restore(
         crate::persist::ClaimOutcome::Tombstoned => return Err(TimeTravelError::Tombstoned),
     };
     let new_epoch = handle.epoch;
-    let new_lsn = previous_lsn.saturating_add(1);
 
     // Rebuild the historical image into the local db, then publish it as a new commit.
-    let result = (|| -> Result<(), TimeTravelError> {
+    // The first manifest read is necessarily outside the lease. If a remote writer
+    // committed and its lease lapsed before our claim, the claimed head is newer than
+    // the head used to resolve the target; abort so neither the published lsn nor the
+    // undo bookmark is derived from stale metadata. The release below still runs.
+    let result = (|| -> Result<u64, TimeTravelError> {
+        if handle.lsn != previous_lsn {
+            return Err(TimeTravelError::HeadChanged {
+                expected_lsn: previous_lsn,
+                actual_lsn: handle.lsn,
+            });
+        }
+        let new_lsn = handle.lsn.checked_add(1).ok_or_else(|| {
+            TimeTravelError::Inconsistent("manifest lsn cannot advance further".into())
+        })?;
         persister.restore(database_id, &plan, &mut handle)?;
         let db_file = persister.db_file_path(database_id);
         persister.publish_restored_state(database_id, &mut handle, &db_file, new_lsn)?;
-        Ok(())
+        Ok(new_lsn)
     })();
     let now = persister.clock().now_ms();
     let _ = persister.release(database_id, &mut handle, now);
-    result?;
+    let new_lsn = result?;
 
     Ok(TimeTravelOutcome {
         database_id: database_id.into(),

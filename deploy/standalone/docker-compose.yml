@@ -185,7 +185,7 @@ services:
   # port on OF_BIND=127.0.0.1 for local `of`/conformance use.
   traefik:
     profiles: ["tls"]
-    image: ${TRAEFIK_IMAGE:-traefik:v3.3}
+    image: ${TRAEFIK_IMAGE:-traefik:v3.3@sha256:2cd5cc75530c8d07ae0587c743d23eb30cae2436d07017a5ff78498b1a43d09f}
     restart: unless-stopped
     command:
       - --entrypoints.web.address=:80
@@ -217,7 +217,7 @@ services:
   # every 30s (7d retention); query UI on ${VM_BIND:-127.0.0.1}:8428.
   victoria-metrics:
     profiles: ["monitoring"]
-    image: ${VM_IMAGE:-victoriametrics/victoria-metrics:v1.108.0}
+    image: ${VM_IMAGE:-victoriametrics/victoria-metrics:v1.108.0@sha256:6a0455ed68c1877cd6d9a81b12f51ca1855ee92d34ff4645cd9d9d2a403deb32}
     restart: unless-stopped
     command:
       - -promscrape.config=/etc/vm/promscrape.yml
@@ -239,7 +239,7 @@ services:
   # real route. Both listen on loopback by default.
   alertmanager:
     profiles: ["monitoring"]
-    image: ${ALERTMANAGER_IMAGE:-prom/alertmanager:v0.28.1}
+    image: ${ALERTMANAGER_IMAGE:-prom/alertmanager:v0.28.1@sha256:27c475db5fb156cab31d5c18a4251ac7ed567746a2483ff264516437a39b15ba}
     restart: unless-stopped
     command:
       - --config.file=/etc/alertmanager/alertmanager.yml
@@ -256,7 +256,7 @@ services:
 
   vmalert:
     profiles: ["monitoring"]
-    image: ${VMALERT_IMAGE:-victoriametrics/vmalert:v1.108.0}
+    image: ${VMALERT_IMAGE:-victoriametrics/vmalert:v1.108.0@sha256:54676dc11dfe323d8b015a6fa8730b7e24bf8ba5a49b0fd8ad80212602e7fc9b}
     restart: unless-stopped
     command:
       - -rule=/etc/vmalert/openflare-runtime.yaml

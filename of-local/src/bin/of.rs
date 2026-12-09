@@ -50,51 +50,81 @@ USAGE:
   of profiles
   of whoami [--profile <name>]
   of delete [--profile <name>] --worker <name>                 (control plane)
-  of kv namespace list|create|delete [args] [--profile <name>]
-  of kv key list (--namespace-id <id> | --namespace <title|id>) [--prefix <p>] [--cursor <c>] [--limit <n>]
-  of kv key get|delete <key> (--namespace-id <id> | --namespace <title|id>)
+  of kv namespace list [--profile <name>]
+  of kv namespace create <title> [--profile <name>]
+  of kv namespace delete <title|namespace-id> [--profile <name>]
+  of kv key list (--namespace-id <id> | --namespace <title|id>) [--prefix <p>] [--cursor <c>] [--limit <n>] [--wait-ms <n>] [--profile <name>]
+  of kv key get|delete <key> (--namespace-id <id> | --namespace <title|id>) [--wait-ms <n>] [--profile <name>]
   of kv key put <key> [value] (--namespace-id <id> | --namespace <title|id>) [--path <f|->]
                                   [--expiration <unix-s>] [--expiration-ttl|--ttl <s>] [--metadata <json>]
-  of kv bulk put|delete [json-file|-] (--namespace-id <id> | --namespace <title|id>)
-  (all kv key/bulk commands accept [--wait-ms <n>] [--profile <name>])
-  of r2 bucket list|create|delete [args] [--profile <name>]   (delete accepts [--wait-ms <n>])
-  of r2 object list --bucket <name> [--prefix <p>] [--cursor <c>] [--limit <n>] [--delimiter <d>]
-  of r2 object head (<key> --bucket <name>|<bucket>/<key>)
-  of r2 object get (<key> --bucket <name>|<bucket>/<key>) [--output <f|->|--file <f|->|--pipe]
+                                  [--wait-ms <n>] [--profile <name>]
+  of kv bulk put|delete [json-file|-] (--namespace-id <id> | --namespace <title|id>) [--wait-ms <n>] [--profile <name>]
+  of r2 bucket list|create <name> [--profile <name>]
+  of r2 bucket delete <name> [--wait-ms <n>] [--profile <name>]
+  of r2 object list --bucket <name> [--prefix <p>] [--cursor <c>] [--limit <n>] [--delimiter <d>] [--wait-ms <n>] [--profile <name>]
+  of r2 object head (<key> --bucket <name>|<bucket>/<key>) [--wait-ms <n>] [--profile <name>]
+  of r2 object get (<key> --bucket <name>|<bucket>/<key>) [--output <f|->|--file <f|->|--pipe] [--wait-ms <n>] [--profile <name>]
   of r2 object put (<key> --bucket <name>|<bucket>/<key>) [body] [--file <f|->|--pipe]
-                                   [--content-type <type>] [--metadata <json>]
-  of r2 object delete (<key> [key...] --bucket <name>|<bucket>/<key>)
-  (all r2 object commands accept [--wait-ms <n>] [--profile <name>])
-  of d1 list|create|delete [args] [--profile <name>]
-  of d1 query|execute (<name|database-id> | --database-id <id>) [--sql <sql>|--command <sql>|--file <f|->] [--params <json-array>]
-  of d1 migrations list|status (<name|database-id> | --database-id <id>)
+                                   [--content-type <type>] [--metadata <json>] [--wait-ms <n>] [--profile <name>]
+  of r2 object delete (<key> [key...] --bucket <name>|<bucket>/<key>) [--wait-ms <n>] [--profile <name>]
+  of d1 list [--profile <name>]
+  of d1 create <name> [--profile <name>]
+  of d1 delete <name|database-id> [--wait-ms <n>] [--profile <name>]
+  of d1 query|execute (<name|database-id> | --database-id <id>) [--sql <sql>|--command <sql>|--file <f|->] [--params <json-array>] [--wait-ms <n>] [--profile <name>]
+  of d1 migrations list|status (<name|database-id> | --database-id <id>) [--profile <name>]
   of d1 migrations apply (<name|database-id> | --database-id <id>)
                               [--file <json|->] [--migration <name=path>]... [--config <wrangler-file>] [--env <name>]
-  of d1 migrations create <name|binding> <message> [--config <wrangler-file>] [--env <name>]
+                              [--wait-ms <n>] [--profile <name>]
+  of d1 migrations create <name|binding> <message> [--config <wrangler-file>] [--env <name>] [--profile <name>]
   of d1 promote (<name|database-id> | --database-id <id>) [--expected-epoch <n> --expected-lsn <n>]
                [--generation <gen-hex.sqlite>] [--writer-addr <url>] [--reason <text>]
-  of d1 time-travel (<name|database-id> | --database-id <id>) (--at <unix-ms> | --timestamp <unix-s|rfc3339> | --bookmark <bm>) [--dry-run] [--wait-ms <n>]
-  of d1 promotions|stats (<name|database-id> | --database-id <id>)
-  of d1 info (<name|database-id> | --database-id <id>)           (metadata + live stats)
-  of d1 export (<name|database-id> | --database-id <id>) [--mode full|schema|data] [--table <t>]... [--output <path|->] [--wait-ms <n>]
-  of d1 import (<name|database-id> | --database-id <id>) --file <path|-> [--format sql|csv] [--table <t>] [--null-value <s>|--null-empty] [--wait-ms <n>]
-  (d1 query/migrations apply/promote/time-travel accept [--wait-ms <n>] [--profile <name>])
-  of queues list|create|delete [args] [--profile <name>]   (create accepts [--delivery-delay-seconds|--delivery-delay-secs <n>]; delete accepts [--wait-ms <n>])
-  of queues update <name|queue-id> (--delivery-delay-seconds|--delivery-delay-secs) <n>
-  of queues send <name|queue-id> [body] [--file <f|->] [--content-type text|json|bytes] [--delay-secs <n>] [--wait-ms <n>]
-  of queues stats <name|queue-id>
-  of flagship list|get|put|delete|publish [args] [--profile <name>]   (control plane)
-  of vectorize list|create|delete [args] [--profile <name>]            (control plane)
-  of hyperdrive list|create|get|delete|credential [args] [--profile <name>] (control plane)
-  of pg list|create|get|update|delete|credential [args] [--profile <name>] (control plane)
-  of k2 list|create|get|delete [args] [--wait-ms <n>] [--profile <name>]      (control plane)
-  of secrets-store list|put|delete|publish [args] [--profile <name>]     (control plane)
-  of containers list|info|templates [args] [--profile <name>]            (control plane)
+               [--wait-ms <n>] [--profile <name>]
+  of d1 time-travel (<name|database-id> | --database-id <id>) (--at <unix-ms> | --timestamp <unix-s|rfc3339> | --bookmark <bm>) [--dry-run] [--wait-ms <n>] [--profile <name>]
+  of d1 promotions|stats (<name|database-id> | --database-id <id>) [--profile <name>]
+  of d1 info (<name|database-id> | --database-id <id>) [--profile <name>]   (metadata + live stats)
+  of d1 export (<name|database-id> | --database-id <id>) [--mode full|schema|data] [--table <t>]... [--output <path|->] [--wait-ms <n>] [--profile <name>]
+  of d1 import (<name|database-id> | --database-id <id>) --file <path|-> [--format sql|csv] [--table <t>] [--null-value <s>|--null-empty] [--wait-ms <n>] [--profile <name>]
+  of queues list [--profile <name>]
+  of queues create <name> [--delivery-delay-seconds|--delivery-delay-secs <n>] [--profile <name>]
+  of queues delete <name|queue-id> [--wait-ms <n>] [--profile <name>]
+  of queues update <name|queue-id> (--delivery-delay-seconds|--delivery-delay-secs) <n> [--profile <name>]
+  of queues send <name|queue-id> [body] [--file <f|->] [--content-type text|json|bytes] [--delay-secs <n>] [--wait-ms <n>] [--profile <name>]
+  of queues stats <name|queue-id> [--profile <name>]
+  of flagship list [--profile <name>]
+  of flagship get <app-id> [--profile <name>]
+  of flagship put <app-id> <config-file|-> [--profile <name>]
+  of flagship delete <app-id> [--profile <name>]
+  of flagship publish [--profile <name>]
+  of vectorize list [--profile <name>]
+  of vectorize create <name> --dimensions <n> --metric cosine|euclidean|dot-product [--profile <name>]
+  of vectorize delete <name|index-id> [--wait-ms <n>] [--profile <name>]
+  of hyperdrive list [--profile <name>]
+  of hyperdrive create <name> --origin <url> --user <user> [--no-caching] [--profile <name>]
+  of hyperdrive get <name|id> [--profile <name>]
+  of hyperdrive delete <name|id> [--profile <name>]
+  of hyperdrive credential <name|id> --user <user> [--profile <name>]
+  of pg list [--profile <name>]
+  of pg create <name> --endpoint <url> --tenant-slug <slug> [--read-only] [--profile <name>]
+  of pg get <name|id> [--profile <name>]
+  of pg update <name|id> [--endpoint <url>] [--tenant-slug <slug>] [--read-only|--read-write] [--profile <name>]
+  of pg delete <name|id> [--profile <name>]
+  of pg credential <name|id> [--profile <name>]
+  of k2 list [--profile <name>]
+  of k2 create <stream> [--profile <name>]
+  of k2 get <name|stream-id> [--profile <name>]
+  of k2 delete <name|stream-id> [--wait-ms <n>] [--profile <name>]
+  of secrets-store list [--profile <name>]
+  of secrets-store put <store-id> <secret-name> [--profile <name>]
+  of secrets-store delete <store-id> <secret-name> [--profile <name>]
+  of secrets-store publish [--profile <name>]
+  of containers list [--profile <name>]
+  of containers info <name> [--profile <name>]
+  of containers templates [--profile <name>]
   of containers create <name> --image <ref> --port <name:port[:http|tcp]>...
-           [--env K=V]... [--secret K=V]... [--instance <preset>] [--replicas <n>]
+           [--env K=V]... [--var K=V]... [--secret K=V]... [--instance <preset>] [--replicas <n>]
            [--volume <name:mount:sizeGb[:ro]>]... [--project <slug>] [--environment <slug>]
-           [--restart-policy always|onFailure] [--auto-domain] [--credential <ref>]
-           (or: of containers create <name> --file <json|->)             (control plane)
+           [--restart-policy always|onFailure] [--auto-domain] [--credential <ref>] [--profile <name>]
+           (or: of containers create <name> --file <json|-> [--profile <name>])   (control plane)
   of containers delete <name> [--purge-volumes] [--profile <name>]
   of containers restart <name> [--profile <name>]
   of containers rollback <name> --deployment <id> [--profile <name>]
@@ -142,12 +172,24 @@ USAGE:
   of worker-id --root <dir> <name|workerId>      (print workerId, one line)
   of do-key    --root <dir> <name|workerId> <className>  (print class uniqueKey)
   of workflows --root <dir> <name|workerId>      (print declared workflows JSON)
-  of workflows list|upsert|delete|stats|instances [args] [--profile <name>]   (control plane)
-  of durable-objects list|transfer|rename|delete|stats|instances [args] [--profile <name>]   (control plane)
+  of workflows list --worker <name> [--profile <name>]
+  of workflows upsert <workflow> --worker <name> --class-name <class> --binding <env>
+                   [--limits-steps <n>] [--script-name <worker>] [--profile <name>]
+  of workflows delete <workflow> --worker <name> [--profile <name>]
+  of workflows stats <workflow> --worker <name> [--profile <name>]
+  of workflows instances <workflow> [--profile <name>]
+  of durable-objects list --worker <name> [--profile <name>]
+  of durable-objects transfer --worker <name> --from-script <worker> --from <class> --to <class> [--profile <name>]
+  of durable-objects rename --worker <name> --from <class> --to <class> [--profile <name>]
+  of durable-objects delete --worker <name> --class <class> [--profile <name>]
+  of durable-objects stats <class> [--profile <name>]
+  of durable-objects instances <class> [--profile <name>]
   of wfop --root <dir> --worker <name|id> --workflow <name> --op <create|get|action|delete|sendEvent>
             [--instance <id>] [--action <pause|resume|restart|terminate>]
             [--params <json>] [--event-type <t>] [--payload <json>] [--tenant <id>]
   of wfop [--profile <p>] --worker <name> --workflow <name> --op <create|get|action|delete|sendEvent>  (control plane)
+  of metrics --root <dir>                        (Prometheus text off the mgmt socket)
+  of queue-metrics --root <dir> (--queue-id <26 chars> | --queue-name <name> [--tenant <id>])
 ";
 
 /// `of` / `of --help`: the everyday commands only. The full reference
@@ -262,6 +304,7 @@ const BARE_FLAGS: &[&str] = &[
     "--dry-run",
     "--null-empty",
     "--json",
+    "--yes",
     "--pipe",
     "--follow",
     "--strict",
@@ -371,6 +414,7 @@ async fn run(args: Vec<String>) -> Result<(), String> {
     if matches!(args.get(1).map(String::as_str), Some("--help" | "-h")) {
         return print_command_help(cmd);
     }
+    confirm_destructive(&args)?;
     match cmd {
         "--version" | "-V" | "version" => {
             // `OF_RELEASE_TAG` is stamped at release-build time by
@@ -528,10 +572,15 @@ async fn run(args: Vec<String>) -> Result<(), String> {
                 }
                 // Stored policy: print it, or apply a partial update.
                 Some("retention") => {
+                    let auto = args.iter().any(|a| a == "--auto");
+                    let no_auto = args.iter().any(|a| a == "--no-auto");
+                    if auto && no_auto {
+                        return Err("use either --auto or --no-auto, not both".into());
+                    }
                     let update = of_local::RetentionUpdate {
-                        enabled: if args.iter().any(|a| a == "--no-auto") {
+                        enabled: if no_auto {
                             Some(false)
-                        } else if args.iter().any(|a| a == "--auto") {
+                        } else if auto {
                             Some(true)
                         } else {
                             None
@@ -667,6 +716,10 @@ async fn run(args: Vec<String>) -> Result<(), String> {
         "do-snapshot" => cmd_do_admin(&args[1..], "snapshot"),
         "do-migrate" => cmd_do_admin(&args[1..], "migrate"),
         "do-failover-fence" => cmd_do_admin(&args[1..], "failover-fence"),
+        // Hidden machine-readable command tree. Kept out of HELP/USAGE so it
+        // does not become part of the user-facing surface; the docs drift test
+        // reads it through `--markdown`.
+        "__catalog" => cmd_catalog(&args[1..]),
         "key" => {
             let root = root_of(&args[1..])?;
             let l = OfLocal::open(&root).map_err(|e| e.to_string())?;
@@ -682,6 +735,67 @@ async fn run(args: Vec<String>) -> Result<(), String> {
         }
         _ => Err(unknown_command(cmd)),
     }
+}
+
+/// Hidden `of __catalog`: publish the parsed command tree for docs drift and
+/// tooling. `--markdown` emits the block embedded in `docs/cli-reference.md`.
+fn cmd_catalog(args: &[String]) -> Result<(), String> {
+    let json = args.iter().any(|a| a == "--json");
+    let markdown = args.iter().any(|a| a == "--markdown");
+    if args.iter().any(|a| a != "--json" && a != "--markdown") || (json && markdown) {
+        return Err("usage: of __catalog --json|--markdown".into());
+    }
+    if markdown {
+        print!("{}", of_local::cli_catalog::to_markdown(USAGE));
+        return Ok(());
+    }
+    if json {
+        let out = of_local::cli_catalog::to_json(USAGE).map_err(|e| e.to_string())?;
+        println!("{out}");
+        return Ok(());
+    }
+    Err("usage: of __catalog --json|--markdown".into())
+}
+
+/// Destructive commands must be confirmed with `--yes` unless a person
+/// answers an interactive prompt. Non-TTY stdin and `--json` never imply
+/// consent. A read-only `--dry-run` of prune/time-travel stays allowed.
+fn confirm_destructive(args: &[String]) -> Result<(), String> {
+    let Some(command) = of_local::cli_catalog::destructive_command(args) else {
+        if args.iter().any(|a| a == "--yes")
+            && args
+                .first()
+                .is_some_and(|cmd| usage_commands().contains(&cmd.as_str()))
+        {
+            return Err("--yes only applies to destructive commands".into());
+        }
+        return Ok(());
+    };
+    if args.iter().any(|a| a == "--yes") {
+        return Ok(());
+    }
+    if args.iter().any(|a| a == "--dry-run")
+        && matches!(command.as_str(), "versions prune" | "d1 time-travel")
+    {
+        return Ok(());
+    }
+    if !args.iter().any(|a| a == "--json") && std::io::IsTerminal::is_terminal(&std::io::stdin()) {
+        use std::io::Write;
+        eprint!("of {command} is destructive; type 'yes' to continue: ");
+        let _ = std::io::stderr().flush();
+        let mut answer = String::new();
+        std::io::stdin()
+            .read_line(&mut answer)
+            .map_err(|e| format!("read confirmation: {e}"))?;
+        if answer.trim() == "yes" {
+            return Ok(());
+        }
+        return Err(format!("of {command} aborted"));
+    }
+    Err(format!(
+        "of {command} is destructive; pass --yes to confirm \
+         (stdin is not a terminal or --json is set)"
+    ))
 }
 
 /// Top-level command names, as they appear in USAGE (`  of <name> ...`).
@@ -723,6 +837,12 @@ fn print_command_help(cmd: &str) -> Result<(), String> {
     match command_usage(cmd) {
         Some(u) => {
             print!("USAGE:\n{u}");
+            if of_local::cli_catalog::is_destructive(cmd) {
+                print!(
+                    "  --yes  confirm this destructive command (required when stdin is not a \
+                     terminal or --json is set)\n"
+                );
+            }
             Ok(())
         }
         None => Err(unknown_command(cmd)),
@@ -2198,6 +2318,31 @@ fn json_ids(data: &serde_json::Value, list_key: &str, id_key: &str) -> Vec<Strin
 /// page; on approval the browser is redirected to 127.0.0.1 with a one-time
 /// code that only this process (holder of the PKCE verifier) can redeem.
 async fn browser_login(args: &[String], plane_url: &str) -> Result<String, String> {
+    browser_login_with_opener(args, plane_url, |auth_url| {
+        let opener = if cfg!(target_os = "macos") {
+            "open"
+        } else {
+            "xdg-open"
+        };
+        let _ = std::process::Command::new(opener)
+            .arg(auth_url.as_str())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn();
+    })
+    .await
+}
+
+/// Browser-login implementation with the opener seam separated so tests
+/// can drive the loopback callback without starting a desktop browser.
+async fn browser_login_with_opener<F>(
+    args: &[String],
+    plane_url: &str,
+    open_auth_url: F,
+) -> Result<String, String>
+where
+    F: FnOnce(&reqwest::Url),
+{
     use base64::Engine;
     use sha2::{Digest, Sha256};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -2235,16 +2380,7 @@ async fn browser_login(args: &[String], plane_url: &str) -> Result<String, Strin
     eprintln!(
         "Opening your browser to authorize the CLI.\nIf it does not open, visit:\n  {auth_url}\n"
     );
-    let opener = if cfg!(target_os = "macos") {
-        "open"
-    } else {
-        "xdg-open"
-    };
-    let _ = std::process::Command::new(opener)
-        .arg(auth_url.as_str())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .spawn();
+    open_auth_url(&auth_url);
 
     let code = tokio::time::timeout(std::time::Duration::from_secs(300), async {
         loop {
@@ -2287,27 +2423,7 @@ async fn browser_login(args: &[String], plane_url: &str) -> Result<String, Strin
     .await
     .map_err(|_| "timed out waiting for browser approval (5 minutes)".to_string())??;
 
-    let http = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(30))
-        .build()
-        .map_err(|e| e.to_string())?;
-    let resp = http
-        .post(format!("{plane_url}/api/v1/cli-auth/exchange"))
-        .json(&serde_json::json!({"code": code, "verifier": verifier}))
-        .send()
-        .await
-        .map_err(|e| format!("exchange request: {e}"))?;
-    let status = resp.status();
-    let body: serde_json::Value = resp
-        .json()
-        .await
-        .map_err(|e| format!("exchange response: {e}"))?;
-    if !status.is_success() {
-        return Err(format!(
-            "exchange failed ({status}): {}",
-            body["error"]["message"].as_str().unwrap_or("unknown error")
-        ));
-    }
+    let body = cli_auth_exchange(plane_url, &code, &verifier).await?;
     let token = body["data"]["token"]
         .as_str()
         .ok_or("exchange returned no token")?
@@ -2320,17 +2436,63 @@ async fn browser_login(args: &[String], plane_url: &str) -> Result<String, Strin
     Ok(token)
 }
 
+/// Redeem the browser login's one-time code. Redirects are never
+/// followed: a 307/308 would otherwise replay the code and PKCE
+/// verifier to a different origin.
+async fn cli_auth_exchange(
+    plane_url: &str,
+    code: &str,
+    verifier: &str,
+) -> Result<serde_json::Value, String> {
+    let http = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(std::time::Duration::from_secs(30))
+        .build()
+        .map_err(|e| e.to_string())?;
+    let resp = http
+        .post(format!("{plane_url}/api/v1/cli-auth/exchange"))
+        .json(&serde_json::json!({"code": code, "verifier": verifier}))
+        .send()
+        .await
+        .map_err(|e| format!("exchange request: {e}"))?;
+    let status = resp.status();
+    if status.is_redirection() {
+        return Err(format!(
+            "exchange endpoint returned {status}; refusing to follow redirects"
+        ));
+    }
+    let body: serde_json::Value = resp
+        .json()
+        .await
+        .map_err(|e| format!("exchange response: {e}"))?;
+    if !status.is_success() {
+        return Err(format!(
+            "exchange failed ({status}): {}",
+            body["error"]["message"].as_str().unwrap_or("unknown error")
+        ));
+    }
+    Ok(body)
+}
+
 /// Reachability probe for the plane before a browser login starts.
 async fn plane_preflight(plane_url: &str) -> Result<(), String> {
     let http = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
         .timeout(std::time::Duration::from_secs(10))
         .build()
         .map_err(|e| e.to_string())?;
-    http.get(format!("{plane_url}/healthz"))
+    let resp = http
+        .get(format!("{plane_url}/healthz"))
         .send()
         .await
-        .map_err(|e| format!("cannot reach plane at {plane_url}: {e} (check --url)"))?
-        .error_for_status()
+        .map_err(|e| format!("cannot reach plane at {plane_url}: {e} (check --url)"))?;
+    if resp.status().is_redirection() {
+        return Err(format!(
+            "plane at {plane_url} returned {}; refusing to follow redirects (check --url)",
+            resp.status()
+        ));
+    }
+    resp.error_for_status()
         .map_err(|e| format!("plane at {plane_url} is not healthy: {e} (check --url)"))?;
     Ok(())
 }
@@ -2846,7 +3008,7 @@ const KV_VALUE_OPTIONS: &[&str] = &[
     "--ttl",
     "--metadata",
 ];
-const KV_BARE_OPTIONS: &[&str] = &["--json"];
+const KV_BARE_OPTIONS: &[&str] = &["--json", "--yes"];
 
 fn split_resource_option(token: &str) -> (&str, bool) {
     match token.split_once('=') {
@@ -2904,6 +3066,11 @@ fn validate_resource_option_syntax_repeatable(
             continue;
         }
         let (name, has_inline_value) = split_resource_option(token);
+        // Destructive commands are confirmed once at dispatch; individual
+        // resource parsers must not reject the confirmation flag.
+        if name == "--yes" {
+            continue;
+        }
         if bare_options.contains(&name) {
             if has_inline_value {
                 return Err(format!("{name} does not take a value"));
@@ -2948,7 +3115,7 @@ fn validate_resource_action_options(
             continue;
         }
         let (name, _) = split_resource_option(token);
-        if matches!(name, "--profile" | "--json") || allowed.contains(&name) {
+        if matches!(name, "--profile" | "--json" | "--yes") || allowed.contains(&name) {
             continue;
         }
         return Err(format!("{name} is not valid for {usage}"));
@@ -3752,7 +3919,7 @@ const R2_VALUE_OPTIONS: &[&str] = &[
     "--metadata",
     "--wait-ms",
 ];
-const R2_BARE_OPTIONS: &[&str] = &["--json", "--pipe"];
+const R2_BARE_OPTIONS: &[&str] = &["--json", "--yes", "--pipe"];
 
 fn r2_option_args(args: &[String]) -> &[String] {
     resource_option_args(args)
@@ -4177,7 +4344,7 @@ const D1_VALUE_OPTIONS: &[&str] = &[
     "--format",
     "--null-value",
 ];
-const D1_BARE_OPTIONS: &[&str] = &["--json", "--dry-run", "--null-empty"];
+const D1_BARE_OPTIONS: &[&str] = &["--json", "--yes", "--dry-run", "--null-empty"];
 const D1_REPEATABLE_OPTIONS: &[&str] = &["--migration", "--table"];
 
 fn d1_option_args(args: &[String]) -> &[String] {
@@ -6567,7 +6734,7 @@ const QUEUE_VALUE_OPTIONS: &[&str] = &[
     "--batch-size",
     "--visibility-timeout-ms",
 ];
-const QUEUE_BARE_OPTIONS: &[&str] = &["--json"];
+const QUEUE_BARE_OPTIONS: &[&str] = &["--json", "--yes"];
 const QUEUE_MESSAGE_MAX_BYTES: usize = 128_000;
 const QUEUE_MAX_DELAY_SECS: u32 = 86_400;
 const QUEUE_MAX_BATCH_SIZE: u32 = 100;
@@ -8571,12 +8738,166 @@ mod tests {
         assert!(u.contains("--facade-dist"), "continuation lines kept");
         assert!(!u.contains("of deploy"));
         let kv = command_usage("kv").unwrap();
-        assert!(kv.contains("--wait-ms"), "trailing (…) note kept");
+        assert!(kv.contains("--wait-ms"), "kv options kept");
         assert!(command_usage("nope").is_none());
+    }
+
+    #[test]
+    fn usage_banner_spells_out_every_option() {
+        // The generated catalog only knows flags named in the banner. A group
+        // written as `[args]` or behind an "(all ... accept ...)" note hides
+        // its real options from the docs drift check, so require every line
+        // to be explicit.
+        assert!(
+            !USAGE.contains("[args]"),
+            "replace [args] with the command's real flags"
+        );
+        assert!(
+            !USAGE.contains("commands accept"),
+            "list shared flags on every command line instead of a note"
+        );
     }
 
     fn argv(parts: &[&str]) -> Vec<String> {
         parts.iter().map(|part| part.to_string()).collect()
+    }
+
+    struct RedirectRig {
+        plane_url: String,
+        target_hits: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    /// One origin that always redirects and one redirect target that
+    /// counts requests. The raw loopback servers keep this test focused
+    /// on reqwest's redirect behavior rather than on another framework.
+    async fn redirect_rig(status: &str) -> RedirectRig {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        async fn read_request(socket: &mut tokio::net::TcpStream) {
+            let mut buf = [0u8; 8192];
+            let mut used = 0;
+            let mut header_end = None;
+            let mut content_length = 0usize;
+            while used < buf.len() {
+                let read = tokio::time::timeout(
+                    std::time::Duration::from_secs(2),
+                    socket.read(&mut buf[used..]),
+                )
+                .await;
+                let n = match read {
+                    Ok(Ok(n)) => n,
+                    _ => break,
+                };
+                if n == 0 {
+                    break;
+                }
+                used += n;
+                if header_end.is_none() {
+                    if let Some(pos) = buf[..used].windows(4).position(|w| w == b"\r\n\r\n") {
+                        let head = String::from_utf8_lossy(&buf[..pos]).to_ascii_lowercase();
+                        content_length = head
+                            .lines()
+                            .find_map(|line| line.strip_prefix("content-length:"))
+                            .and_then(|value| value.trim().parse().ok())
+                            .unwrap_or(0);
+                        header_end = Some(pos + 4);
+                    }
+                }
+                if header_end.is_some_and(|end| used >= end + content_length) {
+                    break;
+                }
+            }
+        }
+
+        let target_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let target_addr = target_listener.local_addr().unwrap();
+        let target_hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let hits = target_hits.clone();
+        tokio::spawn(async move {
+            if let Ok((mut socket, _)) = target_listener.accept().await {
+                hits.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                read_request(&mut socket).await;
+                let _ = socket
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: 2\r\nconnection: close\r\n\r\n{}",
+                    )
+                    .await;
+            }
+        });
+
+        let origin_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin_addr = origin_listener.local_addr().unwrap();
+        let location = format!("http://{target_addr}/redirected");
+        let response = format!(
+            "HTTP/1.1 {status}\r\nlocation: {location}\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
+        );
+        tokio::spawn(async move {
+            if let Ok((mut socket, _)) = origin_listener.accept().await {
+                read_request(&mut socket).await;
+                let _ = socket.write_all(response.as_bytes()).await;
+            }
+        });
+        RedirectRig {
+            plane_url: format!("http://{origin_addr}"),
+            target_hits,
+        }
+    }
+
+    /// Drive the real browser-login state machine: capture the console
+    /// URL instead of opening a browser, then complete the loopback
+    /// callback. The plane exchange answers 307 elsewhere; login must
+    /// fail and the credential-bearing POST must never be replayed.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn browser_login_rejects_exchange_redirect_without_replaying_body() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let rig = redirect_rig("307 Temporary Redirect").await;
+        let args = argv(&["--console-url", "http://127.0.0.1:9"]);
+        let (auth_tx, mut auth_rx) = tokio::sync::mpsc::unbounded_channel();
+        let login = browser_login_with_opener(&args, &rig.plane_url, move |url| {
+            auth_tx.send(url.clone()).unwrap();
+        });
+        let callback = async move {
+            let auth_url = auth_rx.recv().await.unwrap();
+            let query: std::collections::HashMap<_, _> =
+                auth_url.query_pairs().into_owned().collect();
+            let port = query["port"].parse::<u16>().unwrap();
+            let state = &query["state"];
+            let mut socket = tokio::net::TcpStream::connect(("127.0.0.1", port))
+                .await
+                .unwrap();
+            let request = format!(
+                "GET /callback?state={state}&code=one-time-code HTTP/1.1\r\nhost: 127.0.0.1\r\nconnection: close\r\n\r\n"
+            );
+            socket.write_all(request.as_bytes()).await.unwrap();
+            let mut response = Vec::new();
+            socket.read_to_end(&mut response).await.unwrap();
+            assert!(String::from_utf8_lossy(&response).contains("200 OK"));
+        };
+        let (login_result, ()) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            tokio::join!(login, callback)
+        })
+        .await
+        .expect("browser-login redirect test timed out");
+        let err = login_result.unwrap_err();
+        assert!(err.contains("refusing to follow redirects"), "{err}");
+        assert_eq!(
+            rig.target_hits.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "redirect target received the credential-bearing exchange"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn plane_preflight_rejects_redirect_without_following_it() {
+        let rig = redirect_rig("308 Permanent Redirect").await;
+        let err = plane_preflight(&rig.plane_url).await.unwrap_err();
+        assert!(err.contains("refusing to follow redirects"), "{err}");
+        assert_eq!(
+            rig.target_hits.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "redirect target received the preflight request"
+        );
     }
 
     #[test]

@@ -36,6 +36,10 @@ conformance/
     case.json             declarative steps + expected responses + evidence
     worker.js             the probe worker
     wrangler.jsonc|of.toml  deploy manifest (bindings + hostnames/routes)
+  security/               published runtime vulnerability reproductions
+    run.mjs               one resource-limited workerd process per case
+    sandbox.json          egress/quota policy shared with the parity test
+    cases/<id>/           case.json + worker.js (+ optional script/wasm)
   real-projects.json      pinned OSS Workers projects for manual regression
   results/                generated reports (latest.json + latest.md)
   test/                   node:test unit tests (no workerd needed)
@@ -43,6 +47,17 @@ conformance/
 
 `conformance/` is deliberately **not** a workspace member — nothing
 here affects `cargo test --workspace`.
+
+## Runtime security regression
+
+`conformance/security/` replays published workerd/V8/Brotli vulnerability
+reproductions against the pinned binary, in the same egress/quota sandbox
+shape `of-config` renders for a tenant. Each case runs in its own
+resource-limited process; a crash, hang or unexpected result fails it.
+The `real-workerd` CI job runs the corpus, and a nightly workflow keeps a
+dated report. See
+[`docs/security-regression.md`](../docs/security-regression.md) for the
+case format, the sandbox parity test and the process for adding a case.
 
 ## Running
 
@@ -337,6 +352,11 @@ stack), not that it passed.
 
 ## Changelog
 
+- 2026-12-08: Added `conformance/security/`: a resource-limited suite that
+  replays published workerd/V8/Brotli vulnerability reproductions against
+  the pinned runtime, with a parity test against the production sandbox
+  render and a nightly CI report (see
+  [`docs/security-regression.md`](../docs/security-regression.md)).
 - 2026-11-21: Standalone bring-up now opts into the dev-only
   `allowSameDeviceDurability` exemption (Docker named volumes share one
   device), so the weekly gate can actually boot `of-sql`; added

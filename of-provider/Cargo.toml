@@ -35,6 +35,7 @@ tower = { version = "0.5", features = ["util"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
 uuid = { version = "1", features = ["v4", "v7"] }
+of-config = { path = "../of-config" }
 of-metrics = { path = "../of-metrics" }
 of-objstore = { path = "../of-objstore" }
 of-securefs = { path = "../of-securefs" }

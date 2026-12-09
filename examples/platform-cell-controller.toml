@@ -5,12 +5,20 @@ control_plane_url = "https://cp.internal"
 token_file = "__OF_ROOT__/secrets/cell-token"       # 0600, scoped ingest token (of.cell-controller)
 health_listen = "0.0.0.0:9090"
 poll_interval_secs = 10
+settle_grace_secs = 60                                # hold PARTIAL while pods are still switching (0 = off)
 fence_file = "__OF_ROOT__/state/fence.json"          # persisted revision fence (required)
 # Per-worker quotas: the ACK capability bit. Enable ONLY after the control
 # plane's ACK schema knows `quotas` (the key is omitted from the wire while
 # false). Then: quotas = true. Deploys declaring a non-default quota are 409
 # until then (the host renders `limits` by default with the pinned workerd).
 # quotas = true
+# The same `quotas` opt-in also reports `quotasOutboundConnections` in this
+# runtime generation: the pinned fork renders and enforces
+# `limits.outboundConnections` whenever quota rendering is on.
+# Workers AI: enable only when this cell's of-provider has a working [ai]
+# upstream adapter; otherwise admitted workers would render but inference
+# calls would fail closed.
+# ai = true
 
 # egress_required = true is the default and must stay true in production: tenants are not delivered until the
 # NetworkPolicy apply + read-back is confirmed. Only set it to false explicitly for local development (it emits a

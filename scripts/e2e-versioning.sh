@@ -473,7 +473,7 @@ after_oplog="$(oplog_lines)"
 echo "dry run: state.json unchanged ($before_sha), oplog lines unchanged ($before_oplog)"
 
 step "versions prune --max-age-days 1 (real)"
-real="$("${DC[@]}" exec -T of of versions prune --root /data "$WORKER" --max-age-days 1)"
+real="$("${DC[@]}" exec -T of of versions prune --root /data "$WORKER" --max-age-days 1 --yes)"
 [ "$(json_bool changed "$real")" = "true" ] || fail "real prune reported no state change" "$real"
 printf '%s' "$real" | grep -q "\"versionId\": \"$V3\"" \
   || fail "real prune did not remove the aged preview v3" "$real"
@@ -505,7 +505,7 @@ esac
 echo "v5 versionId=$V5"
 wait_preview_body "$P5_URL" "$V5" 60 "$TMP/p5.body" \
   || fail "v5 preview URL never served the v5 preview instance"
-count_prune="$("${DC[@]}" exec -T of of versions prune --root /data "$WORKER" --max-count 1)"
+count_prune="$("${DC[@]}" exec -T of of versions prune --root /data "$WORKER" --max-count 1 --yes)"
 [ "$(json_bool changed "$count_prune")" = "true" ] || fail "count prune reported no state change" "$count_prune"
 printf '%s' "$count_prune" | grep -q "\"versionId\": \"$V4\"" \
   || fail "count prune did not remove the older preview v4" "$count_prune"

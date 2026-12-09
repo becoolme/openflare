@@ -135,6 +135,18 @@ async fn tcp_serve(root: &Path, token: &[u8]) -> std::net::SocketAddr {
     addr
 }
 
+/// Spin a router without ConnectInfo on ephemeral loopback TCP. This is
+/// a transport convenience for exercising the unix-socket route table in
+/// tests; production still binds that router only to the unix socket.
+async fn plain_serve(router: axum::Router) -> std::net::SocketAddr {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, router).await;
+    });
+    addr
+}
+
 async fn post(
     addr: std::net::SocketAddr,
     token: Option<&[u8]>,
@@ -169,6 +181,48 @@ async fn post(
 }
 
 const TOKEN: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
+/// The TCP listener never exposes server-local-path deploys; the unix
+/// route table keeps them for local callers. Both return 404 for an
+/// unknown path, so the unix side is distinguished by the typed
+/// `notFound` response from the mounted handler.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tcp_hides_local_path_deploy() {
+    let root = root();
+    let _local = init(&root);
+    let (unix_router, api) = of_local::mgmt::router(root.to_path_buf()).unwrap();
+    let unix_addr = plain_serve(unix_router).await;
+    let tcp = of_local::mgmt::tcp_router(
+        api,
+        TOKEN.as_bytes().to_vec(),
+        of_local::mgmt::RateLimit::new(),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let tcp_addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(
+            listener,
+            tcp.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+        )
+        .await;
+    });
+
+    let unix_token = std::fs::read(of_local::keys::mgmt_token_path(&root)).unwrap();
+    let body = br#"{"workerDir":"/definitely-missing-openflare-worker"}"#;
+    let (tcp_status, tcp_body) = post(tcp_addr, Some(TOKEN.as_bytes()), "/v1/deploy", body).await;
+    assert_eq!(tcp_status, 404);
+    assert!(
+        !tcp_body.contains("notFound"),
+        "TCP local-path deploy handler is mounted: {tcp_body}"
+    );
+
+    let (unix_status, unix_body) = post(unix_addr, Some(&unix_token), "/v1/deploy", body).await;
+    assert_eq!(unix_status, 404);
+    assert!(
+        unix_body.contains("notFound"),
+        "unix local-path deploy handler missing: {unix_body}"
+    );
+}
 
 /// End-to-end over the TCP listener: upload → deploy lands → secrets
 /// and vars written → second identical upload still 200 (idempotent).
@@ -261,15 +315,15 @@ async fn body_limits() {
     // small well-formed body reaches the handler and fails cleanly —
     // together they prove the cap, not just a syntax rejection.
     let pad = "x".repeat(70 * 1024);
-    let big = format!("{{\"workerDir\":\"/nonexistent-{pad}\"}}");
-    let (s2, b2) = post(addr, Some(TOKEN.as_bytes()), "/v1/deploy", big.as_bytes()).await;
+    let big = format!("{{\"worker\":\"missing\",\"versionId\":\"{pad}\"}}");
+    let (s2, b2) = post(addr, Some(TOKEN.as_bytes()), "/v1/rollback", big.as_bytes()).await;
     assert_eq!(s2, 400);
     assert!(b2.contains("\"body\""), "expected body rejection, got {b2}");
     let (s3, b3) = post(
         addr,
         Some(TOKEN.as_bytes()),
-        "/v1/deploy",
-        b"{\"workerDir\":\"/nonexistent-x\"}",
+        "/v1/rollback",
+        b"{\"worker\":\"missing\",\"versionId\":\"missing\"}",
     )
     .await;
     assert_eq!(s3, 404);

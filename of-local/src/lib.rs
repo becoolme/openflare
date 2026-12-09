@@ -40,6 +40,7 @@ pub mod artifact;
 mod bundle;
 mod bundle_spec;
 pub mod check;
+pub mod cli_catalog;
 pub mod custombuild;
 mod desired;
 pub mod dev;

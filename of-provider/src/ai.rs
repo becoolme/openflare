@@ -632,8 +632,9 @@ pub struct OpenAiCompatBackend {
     client: reqwest::Client,
     endpoint: String,
     api_key: Option<String>,
-    /// Time-to-response-headers bound (streaming bodies then run under
-    /// the per-read idle timeout in [`sse_translate`]).
+    /// Overall bound for a buffered exchange: time-to-response-headers
+    /// plus the body read. Streaming replies are exempt from the body
+    /// half and run under the per-read idle timeout in [`sse_translate`].
     headers_timeout: Duration,
     /// Largest upstream body accepted in the buffered path.
     max_response_bytes: usize,
@@ -647,9 +648,11 @@ impl OpenAiCompatBackend {
     ) -> Result<Self, AiError> {
         // NOTE: no client-level total timeout — it would cover body
         // streaming and kill long generations. Deadlines apply at the
-        // send() await (headers) and per-read in the SSE pump.
+        // send() await (headers plus the buffered body read) and
+        // per-read in the SSE pump.
         let client = reqwest::Client::builder()
             .connect_timeout(Duration::from_secs(15))
+            .redirect(reqwest::redirect::Policy::none())
             .build()
             .map_err(|e| AiError::unavailable(format!("ai upstream client: {e}")))?;
         Ok(Self {
@@ -670,15 +673,29 @@ impl AiBackend for OpenAiCompatBackend {
         if let Some(key) = &self.api_key {
             req = req.bearer_auth(key);
         }
+        // One budget covers the buffered exchange: `headers_timeout`
+        // bounds time-to-headers, and whatever remains bounds the body
+        // read. Without the body half, an upstream that sends headers
+        // and then stalls would pin both dispatch permits until the
+        // facade (or the tenant) gives up.
+        let started = tokio::time::Instant::now();
         let resp = match tokio::time::timeout(self.headers_timeout, req.json(payload).send()).await
         {
             Ok(Ok(resp)) => resp,
             Ok(Err(e)) => return Err(AiError::upstream(format!("ai upstream unreachable: {e}"))),
             Err(_) => return Err(AiError::timeout("ai upstream response headers timeout")),
         };
+        let remaining = self.headers_timeout.saturating_sub(started.elapsed());
         let status = resp.status();
         if !status.is_success() {
-            let text = read_upstream_text(resp, AI_UPSTREAM_ERROR_TEXT_MAX).await;
+            // A stalled error body must not hold the request open: drop
+            // it and surface the status-only message instead.
+            let text = tokio::time::timeout(
+                remaining,
+                read_upstream_text(resp, AI_UPSTREAM_ERROR_TEXT_MAX),
+            )
+            .await
+            .unwrap_or_default();
             let message = if text.is_empty() {
                 format!("ai upstream rejected the request (HTTP {status})")
             } else {
@@ -700,7 +717,15 @@ impl AiBackend for OpenAiCompatBackend {
                 inner: Box::pin(resp.bytes_stream()),
             })));
         }
-        let bytes = read_upstream_capped(resp, self.max_response_bytes).await?;
+        let bytes = match tokio::time::timeout(
+            remaining,
+            read_upstream_capped(resp, self.max_response_bytes),
+        )
+        .await
+        {
+            Ok(result) => result?,
+            Err(_) => return Err(AiError::timeout("ai upstream response body timeout")),
+        };
         let value: Value = serde_json::from_slice(&bytes)
             .map_err(|_| AiError::upstream("upstream reply is not valid JSON"))?;
         Ok(UpstreamResult::Json(value))

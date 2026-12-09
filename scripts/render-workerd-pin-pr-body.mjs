@@ -59,6 +59,8 @@ export function renderBody({ lock, tag, previousVersion, upstreamVersion, upstre
     "",
     "- `real-workerd` re-downloads both release assets, re-checks the archive and binary digests,",
     "  then runs the full `OF_WORKERD_BIN` suite against the new binary.",
+    "- The same job replays the published workerd/V8/Brotli vulnerability reproductions in",
+    "  `conformance/security/` (see `docs/security-regression.md`); a regression blocks this PR.",
     "- `Rust tests` fetches the new `workerd.capnp` and checks the generated configs against it.",
     "",
     "Reproduce the lock locally:",

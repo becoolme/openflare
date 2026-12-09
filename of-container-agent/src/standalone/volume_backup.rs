@@ -22,9 +22,12 @@
 //! [`MAX_HOLD`]): a runner restart drops them and the next runner adopts the
 //! stopped instances as exited, i.e. restarts them through the usual backoff.
 //! The controller owns the request, result and spool files after the result
-//! is written (it uploads, then deletes them).
+//! is written (it uploads, then deletes them). Files the controller never
+//! reads (an op it expired, a runner that crashed mid-archive) are removed
+//! by [`sweep_orphans`] from the reconcile loop once they are older than
+//! [`ORPHAN_TTL`].
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
@@ -59,6 +62,11 @@ pub const E_IO: &str = "E_VOLUME_BACKUP_IO";
 
 /// Upper bound for a hold whatever the request says.
 pub const MAX_HOLD: Duration = Duration::from_secs(6 * 3600);
+/// Age after which files of an op with no live job are orphans. It is
+/// [`MAX_HOLD`] plus a margin: the controller aborts the upload and removes
+/// the op's files at the op expiry, which is at most one hour after the
+/// runner deadline, so two hours of slack cover a slow controller.
+pub const ORPHAN_TTL: Duration = Duration::from_secs(MAX_HOLD.as_secs() + 2 * 3600);
 /// Free space required before a backup starts.
 pub const MIN_FREE_BYTES: u64 = 1024 * 1024 * 1024;
 /// Free space kept while writing; below it the backup fails as no-space.
@@ -441,6 +449,69 @@ pub fn pending_requests(dir: &Path) -> Vec<String> {
     ids
 }
 
+/// Split an op file name into its op id and suffix. Anything else (the
+/// runner marker, an unrelated name, a name whose stem is not a safe id) is
+/// not ours to touch.
+fn op_file(name: &str) -> Option<(&str, &'static str)> {
+    const SUFFIXES: [&str; 4] = [PARTIAL_SUFFIX, SPOOL_SUFFIX, RESULT_SUFFIX, REQUEST_SUFFIX];
+    SUFFIXES.iter().find_map(|suffix| {
+        name.strip_suffix(suffix)
+            .filter(|id| safe_id(id))
+            .map(|id| (id, *suffix))
+    })
+}
+
+/// Remove request, result, spool and partial files of ops that have no live
+/// job and were last written more than `ttl` ago. `live` holds the op ids of
+/// in-flight jobs, whose files must survive however old they look.
+///
+/// Returns the number of files removed.
+pub fn sweep_orphans(dir: &Path, now: SystemTime, ttl: Duration, live: &BTreeSet<String>) -> usize {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return 0;
+    };
+    let mut removed = 0;
+    for entry in entries.filter_map(Result::ok) {
+        let name = entry.file_name();
+        let Some((id, _)) = name.to_str().and_then(op_file) else {
+            continue;
+        };
+        if live.contains(id) {
+            continue;
+        }
+        let stale = entry
+            .metadata()
+            .and_then(|meta| meta.modified())
+            .ok()
+            .and_then(|modified| now.duration_since(modified).ok())
+            .is_some_and(|age| age >= ttl);
+        if !stale {
+            continue;
+        }
+        match std::fs::remove_file(entry.path()) {
+            Ok(()) => removed += 1,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => {
+                tracing::warn!(
+                    file = %name.to_string_lossy(),
+                    %error,
+                    "removing orphaned volume backup file failed"
+                );
+            }
+        }
+    }
+    removed
+}
+
+/// Remove one backup file, ignoring a file that is already gone.
+pub fn remove_file_quietly(path: &Path) {
+    if let Err(error) = std::fs::remove_file(path) {
+        if error.kind() != io::ErrorKind::NotFound {
+            tracing::warn!(path = %path.display(), %error, "removing volume backup file failed");
+        }
+    }
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
@@ -504,6 +575,26 @@ pub(crate) mod tests {
             std::fs::metadata(&partial).unwrap().permissions().mode() & 0o777,
             0o600
         );
+    }
+
+    #[test]
+    fn op_file_names_are_parsed_conservatively() {
+        assert_eq!(
+            op_file("op_1.tar.zst.age.part"),
+            Some(("op_1", PARTIAL_SUFFIX))
+        );
+        assert_eq!(op_file("op_1.tar.zst.age"), Some(("op_1", SPOOL_SUFFIX)));
+        assert_eq!(op_file("op_1.result.json"), Some(("op_1", RESULT_SUFFIX)));
+        assert_eq!(op_file("op_1.request.json"), Some(("op_1", REQUEST_SUFFIX)));
+        for name in [
+            RUNNER_MARKER,
+            "notes.txt",
+            ".request.json",
+            "../op.request.json",
+            "op_1/result.json",
+        ] {
+            assert_eq!(op_file(name), None, "{name}");
+        }
     }
 
     #[test]
