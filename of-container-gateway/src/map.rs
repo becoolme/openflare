@@ -109,7 +109,19 @@ impl GatewayMap {
                 return Err(format!("network {}: gateway reused", network.network_id));
             }
             containers += network.containers.len();
+            // DNS lowercases query names, so container names compare
+            // case-insensitively within a network. Instance addresses must
+            // also be unique within a network: otherwise caller identity
+            // (address -> container) is ambiguous.
+            let mut names = BTreeSet::new();
+            let mut instance_ips = BTreeSet::new();
             for container in &network.containers {
+                if !names.insert(container.name.to_ascii_lowercase()) {
+                    return Err(format!(
+                        "network {}: duplicate container name {}",
+                        network.network_id, container.name
+                    ));
+                }
                 if !valid_dns_label(&container.name) {
                     return Err(format!("network {}: invalid name", network.network_id));
                 }
@@ -119,6 +131,12 @@ impl GatewayMap {
                 for instance in &container.instances {
                     if !in_subnet(network.subnet, instance.ip) || instance.ip == network.gateway {
                         return Err(format!("{}: instance outside subnet", container.name));
+                    }
+                    if !instance_ips.insert(instance.ip) {
+                        return Err(format!(
+                            "network {}: duplicate instance address {} in container {}",
+                            network.network_id, instance.ip, container.name
+                        ));
                     }
                 }
             }
@@ -277,5 +295,81 @@ pub(crate) mod tests {
         assert!(version.validate().is_err());
 
         assert!(GatewayMap::parse(br#"{"version":1,"networks":[],"extra":1}"#).is_err());
+    }
+
+    #[test]
+    fn validate_rejects_duplicate_container_name_in_one_network() {
+        let mut map = sample();
+        map.networks[0].containers.push(ContainerEntry {
+            name: "api".into(),
+            instances: vec![InstanceEntry {
+                ip: Ipv4Addr::new(10, 200, 0, 5),
+                ready: true,
+            }],
+        });
+        let error = map.validate().unwrap_err();
+        assert!(error.contains("env_1"), "{error}");
+        assert!(error.contains("api"), "{error}");
+        assert!(error.contains("duplicate"), "{error}");
+        // The serialized form is rejected the same way on parse.
+        let bytes = serde_json::to_vec(&map).unwrap();
+        assert!(GatewayMap::parse(&bytes).is_err());
+    }
+
+    #[test]
+    fn validate_rejects_case_variant_duplicate_container_name() {
+        let mut map = sample();
+        map.networks[0].containers.push(ContainerEntry {
+            name: "API".into(),
+            instances: vec![InstanceEntry {
+                ip: Ipv4Addr::new(10, 200, 0, 5),
+                ready: true,
+            }],
+        });
+        let error = map.validate().unwrap_err();
+        assert!(error.contains("env_1"), "{error}");
+        assert!(error.contains("API"), "{error}");
+        assert!(error.contains("duplicate"), "{error}");
+    }
+
+    #[test]
+    fn validate_accepts_same_container_name_in_different_networks() {
+        let mut map = sample();
+        map.networks.push(NetworkEntry {
+            tenant_id: "team_b".into(),
+            network_id: "env_2".into(),
+            subnet: Ipv4Addr::new(10, 201, 0, 0),
+            gateway: Ipv4Addr::new(10, 201, 0, 1),
+            egress: EgressMode::Internet,
+            containers: vec![ContainerEntry {
+                name: "api".into(),
+                instances: vec![InstanceEntry {
+                    ip: Ipv4Addr::new(10, 201, 0, 2),
+                    ready: true,
+                }],
+            }],
+        });
+        assert!(map.validate().is_ok());
+        let bytes = serde_json::to_vec(&map).unwrap();
+        assert!(GatewayMap::parse(&bytes).is_ok());
+    }
+
+    #[test]
+    fn validate_rejects_duplicate_instance_address() {
+        // Across containers in one network.
+        let mut across = sample();
+        across.networks[0].containers[1].instances[0].ip = Ipv4Addr::new(10, 200, 0, 2);
+        let error = across.validate().unwrap_err();
+        assert!(error.contains("env_1"), "{error}");
+        assert!(error.contains("10.200.0.2"), "{error}");
+        assert!(error.contains("duplicate"), "{error}");
+
+        // Within a single container.
+        let mut within = sample();
+        within.networks[0].containers[0].instances[1].ip = Ipv4Addr::new(10, 200, 0, 2);
+        let error = within.validate().unwrap_err();
+        assert!(error.contains("env_1"), "{error}");
+        assert!(error.contains("10.200.0.2"), "{error}");
+        assert!(error.contains("duplicate"), "{error}");
     }
 }
