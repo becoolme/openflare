@@ -274,30 +274,47 @@ pub async fn serve_http(listener: TcpListener, gateway: Ipv4Addr, shared: Arc<Sh
     }
 }
 
-struct Listeners(Vec<JoinHandle<()>>);
+struct Listeners {
+    dns: Vec<JoinHandle<()>>,
+    http: Option<JoinHandle<()>>,
+    /// Last distinct HTTP bind error already logged for this network.
+    http_error: Option<String>,
+}
 
 impl Drop for Listeners {
     fn drop(&mut self) {
-        for task in &self.0 {
+        for task in &self.dns {
+            task.abort();
+        }
+        if let Some(task) = &self.http {
             task.abort();
         }
     }
 }
 
-async fn bind(
+/// Bind the DNS pair as one unit: UDP without TCP (or vice versa) is a
+/// partial resolver and must not be left behind when the second bind fails.
+async fn bind_dns(
     gateway: Ipv4Addr,
     config: &Config,
     shared: &Arc<Shared>,
-) -> std::io::Result<Listeners> {
+) -> std::io::Result<Vec<JoinHandle<()>>> {
     let dns_addr = SocketAddrV4::new(gateway, config.dns_port);
     let udp = UdpSocket::bind(dns_addr).await?;
     let tcp = TcpListener::bind(dns_addr).await?;
-    let http = TcpListener::bind(SocketAddrV4::new(gateway, config.http_port)).await?;
-    Ok(Listeners(vec![
+    Ok(vec![
         tokio::spawn(serve_dns_udp(udp, gateway, shared.clone())),
         tokio::spawn(serve_dns_tcp(tcp, gateway, shared.clone())),
-        tokio::spawn(serve_http(http, gateway, shared.clone())),
-    ]))
+    ])
+}
+
+async fn bind_http(
+    gateway: Ipv4Addr,
+    config: &Config,
+    shared: &Arc<Shared>,
+) -> std::io::Result<JoinHandle<()>> {
+    let http = TcpListener::bind(SocketAddrV4::new(gateway, config.http_port)).await?;
+    Ok(tokio::spawn(serve_http(http, gateway, shared.clone())))
 }
 
 fn read_map(path: &std::path::Path) -> Result<Option<Vec<u8>>, String> {
@@ -321,6 +338,7 @@ pub async fn run(config: Config, shutdown: impl std::future::Future<Output = ()>
         config.upstreams.clone(),
     ));
     let mut listeners: BTreeMap<Ipv4Addr, Listeners> = BTreeMap::new();
+    let mut dns_errors: BTreeMap<Ipv4Addr, String> = BTreeMap::new();
     let mut last: Option<Vec<u8>> = None;
     tokio::pin!(shutdown);
     loop {
@@ -345,17 +363,68 @@ pub async fn run(config: Config, shutdown: impl std::future::Future<Output = ()>
         }
         let index = shared.index();
         listeners.retain(|gateway, _| index.by_gateway.contains_key(gateway));
+        dns_errors.retain(|gateway, _| index.by_gateway.contains_key(gateway));
         for gateway in index.by_gateway.keys() {
-            if listeners.contains_key(gateway) {
+            if !listeners.contains_key(gateway) {
+                match bind_dns(*gateway, &config, &shared).await {
+                    Ok(dns) => {
+                        tracing::info!(%gateway, port = config.dns_port, "gateway dns listening");
+                        dns_errors.remove(gateway);
+                        listeners.insert(
+                            *gateway,
+                            Listeners {
+                                dns,
+                                http: None,
+                                http_error: None,
+                            },
+                        );
+                    }
+                    Err(error) => {
+                        // The bridge may not carry its address yet; retry next
+                        // poll. This is operator-visible because a persistent
+                        // conflict or missing address otherwise looks like a
+                        // DNS outage with no log at the default level.
+                        let error_text = error.to_string();
+                        if dns_errors.get(gateway) != Some(&error_text) {
+                            tracing::warn!(
+                                %gateway,
+                                port = config.dns_port,
+                                %error,
+                                "gateway dns bind failed; internal name resolution is unavailable on this network; retrying"
+                            );
+                        }
+                        dns_errors.insert(*gateway, error_text);
+                        continue;
+                    }
+                }
+            }
+            let Some(set) = listeners.get_mut(gateway) else {
+                continue;
+            };
+            if set.http.is_some() {
                 continue;
             }
-            match bind(*gateway, &config, &shared).await {
-                Ok(set) => {
-                    tracing::info!(%gateway, "gateway listening");
-                    listeners.insert(*gateway, set);
+            match bind_http(*gateway, &config, &shared).await {
+                Ok(http) => {
+                    tracing::info!(%gateway, port = config.http_port, "gateway http listening");
+                    set.http = Some(http);
+                    set.http_error = None;
                 }
-                // The bridge may not carry its address yet; retry next poll.
-                Err(error) => tracing::debug!(%gateway, %error, "gateway bind failed"),
+                Err(error) => {
+                    // HTTP is degraded mode, not a reason to sacrifice DNS.
+                    // Keep retrying; log only when the distinct error changes
+                    // so a permanent conflict does not flood every poll.
+                    let error_text = error.to_string();
+                    if set.http_error.as_deref() != Some(error_text.as_str()) {
+                        tracing::warn!(
+                            %gateway,
+                            port = config.http_port,
+                            %error,
+                            "gateway http bind failed; container-to-worker traffic is unavailable on this network; dns remains available; retrying"
+                        );
+                    }
+                    set.http_error = Some(error_text);
+                }
             }
         }
         tokio::select! {
@@ -424,6 +493,49 @@ mod tests {
         shared
     }
 
+    fn loopback_map() -> GatewayMap {
+        let mut map = sample();
+        let network = &mut map.networks[0];
+        network.subnet = Ipv4Addr::new(127, 0, 0, 0);
+        network.gateway = Ipv4Addr::LOCALHOST;
+        let mut octet = 2;
+        for container in &mut network.containers {
+            for instance in &mut container.instances {
+                instance.ip = Ipv4Addr::new(127, 0, 0, octet);
+                octet += 1;
+            }
+        }
+        map
+    }
+
+    /// A port free for both DNS transports. TCP and UDP allocation are
+    /// independent, so the usual TCP-only ephemeral probe is not enough.
+    fn free_dns_port() -> u16 {
+        for _ in 0..100 {
+            let probe = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+            let port = probe.local_addr().unwrap().port();
+            drop(probe);
+            if let Ok(udp) = std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, port)) {
+                drop(udp);
+                return port;
+            }
+        }
+        panic!("no loopback port free for both udp and tcp")
+    }
+
+    async fn wait_for_tcp_listener(port: u16) {
+        for _ in 0..200 {
+            if TcpStream::connect((Ipv4Addr::LOCALHOST, port))
+                .await
+                .is_ok()
+            {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("tcp listener on port {port} did not appear")
+    }
+
     #[tokio::test]
     async fn udp_dns_answers_and_forwards() {
         // Fake upstream: answers everything with a fixed reply header.
@@ -462,6 +574,94 @@ mod tests {
             .unwrap();
         let _ = client.recv(&mut buf).await.unwrap();
         assert_eq!(buf[3], 0x83, "relayed upstream reply");
+    }
+
+    #[tokio::test]
+    async fn http_bind_conflict_does_not_stop_dns_and_http_recovers() {
+        let dir = tempfile::tempdir().unwrap();
+        let map_path = dir.path().join("map.json");
+        std::fs::write(&map_path, serde_json::to_vec(&loopback_map()).unwrap()).unwrap();
+        let dns_port = free_dns_port();
+        // Simulate a host process already owning this network's HTTP port.
+        let conflict = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let http_port = conflict.local_addr().unwrap().port();
+        let config = Config {
+            map_path,
+            ingress_dir: dir.path().join("ingress"),
+            upstreams: vec![],
+            poll_interval: Duration::from_millis(20),
+            dns_port,
+            http_port,
+        };
+        let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
+        let task = tokio::spawn(run(config, async {
+            let _ = stop_rx.await;
+        }));
+
+        // UDP and TCP DNS are the atomic unit and both answer while HTTP is
+        // still blocked by the conflicting listener.
+        wait_for_tcp_listener(dns_port).await;
+        let packet = query("redis.internal", dns::TYPE_A);
+        let udp = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        udp.connect((Ipv4Addr::LOCALHOST, dns_port)).await.unwrap();
+        udp.send(&packet).await.unwrap();
+        let mut udp_buf = [0u8; 512];
+        let n = tokio::time::timeout(Duration::from_secs(1), udp.recv(&mut udp_buf))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(udp_buf[3] & 0x0f, 0);
+        assert_eq!(&udp_buf[n - 4..n], &[127, 0, 0, 4]);
+
+        let mut tcp = TcpStream::connect((Ipv4Addr::LOCALHOST, dns_port))
+            .await
+            .unwrap();
+        tcp.write_all(&(packet.len() as u16).to_be_bytes())
+            .await
+            .unwrap();
+        tcp.write_all(&packet).await.unwrap();
+        let len = tcp.read_u16().await.unwrap() as usize;
+        let mut tcp_buf = vec![0u8; len];
+        tcp.read_exact(&mut tcp_buf).await.unwrap();
+        assert_eq!(tcp_buf[3] & 0x0f, 0);
+        assert_eq!(&tcp_buf[len - 4..len], &[127, 0, 0, 4]);
+        assert!(!task.is_finished(), "gateway exited with DNS still useful");
+
+        // HTTP is independently retried: once the conflicting process goes
+        // away, the gateway binds the port without losing the DNS listeners.
+        drop(conflict);
+        let mut recovered = false;
+        for _ in 0..150 {
+            if let Ok(mut stream) = TcpStream::connect((Ipv4Addr::LOCALHOST, http_port)).await {
+                let mut out = Vec::new();
+                if stream
+                    .write_all(b"GET / HTTP/1.1\r\nHost: web.internal\r\nConnection: close\r\n\r\n")
+                    .await
+                    .is_ok()
+                {
+                    let _ = tokio::time::timeout(
+                        Duration::from_millis(200),
+                        stream.read_to_end(&mut out),
+                    )
+                    .await;
+                    if out.starts_with(b"HTTP/1.1 ") {
+                        recovered = true;
+                        break;
+                    }
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(
+            recovered,
+            "http listener did not recover after the conflict ended"
+        );
+
+        drop(stop_tx);
+        tokio::time::timeout(Duration::from_secs(2), task)
+            .await
+            .unwrap()
+            .unwrap();
     }
 
     #[tokio::test]
