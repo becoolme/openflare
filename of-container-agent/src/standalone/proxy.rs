@@ -188,6 +188,17 @@ impl ProxyRegistry {
             .unwrap_or_default()
     }
 
+    /// A handle that reads the live backend count for `key`, for tests that
+    /// must observe the serving set in the middle of a reconcile pass.
+    #[cfg(test)]
+    pub(crate) fn backend_count_probe(
+        &self,
+        key: &PortKey,
+    ) -> Option<impl Fn() -> usize + Send + 'static> {
+        let backends = self.proxies.get(key)?.backends.clone();
+        Some(move || backends.addrs.read().expect("backends lock").len())
+    }
+
     pub fn remove(&mut self, key: &PortKey) {
         if let Some(proxy) = self.proxies.remove(key) {
             proxy.task.abort();

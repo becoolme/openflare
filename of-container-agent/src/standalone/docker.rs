@@ -804,12 +804,30 @@ pub mod mock {
         pub archives: Vec<(String, Vec<u8>)>,
     }
 
+    /// Called on every stop with the stopping container still running, so a
+    /// test can observe external state (such as proxy backends) mid-retire.
+    #[derive(Default)]
+    pub struct StopProbe(pub Option<Box<dyn Fn() -> usize + Send>>);
+
+    impl std::fmt::Debug for StopProbe {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str(if self.0.is_some() {
+                "StopProbe(set)"
+            } else {
+                "StopProbe(none)"
+            })
+        }
+    }
+
     #[derive(Default, Debug)]
     pub struct MockState {
         pub calls: Vec<String>,
         /// `(container, grace)` for every stop call, including containers
         /// that no longer exist.
         pub stops: Vec<(String, Duration)>,
+        pub stop_probe: StopProbe,
+        /// `(container, probe result)` for every stop while `stop_probe` is set.
+        pub backends_at_stop: Vec<(String, usize)>,
         pub containers: BTreeMap<String, MockContainer>,
         pub networks: BTreeMap<String, String>,
         pub volumes: BTreeMap<String, BTreeMap<String, String>>,
@@ -930,7 +948,12 @@ pub mod mock {
         }
         async fn stop(&mut self, name: &str, grace: Duration) -> io::Result<()> {
             self.log(format!("stop {name}"));
-            self.state().stops.push((name.to_string(), grace));
+            let mut state = self.state();
+            state.stops.push((name.to_string(), grace));
+            if let Some(count) = state.stop_probe.0.as_ref().map(|probe| probe()) {
+                state.backends_at_stop.push((name.to_string(), count));
+            }
+            drop(state);
             if let Some(container) = self.state().containers.get_mut(name) {
                 container.running = false;
             }

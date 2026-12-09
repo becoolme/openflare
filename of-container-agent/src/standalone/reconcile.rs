@@ -153,12 +153,15 @@ impl HostMigrationRecord {
     }
 
     fn migration(&self, now: Instant) -> HostMigration {
-        let elapsed = Duration::from_secs(unix_now().saturating_sub(self.started_unix));
+        // The readiness window restarts at adoption: time the runner spent
+        // down is not time the replacements had to become ready, and adopted
+        // replicas must be re-confirmed before they count. Counting the
+        // downtime would latch a host-rollout halt on the first pass.
         HostMigration {
             deployment_id: self.deployment_id.clone(),
             app_hash: self.app_hash.clone(),
             target_host_hash: self.target_host_hash.clone(),
-            started_at: now.checked_sub(elapsed).unwrap_or(now),
+            started_at: now,
             started_unix: self.started_unix,
             timeout: Duration::from_secs(self.timeout_secs),
             has_volumes: self.has_volumes,
@@ -1464,6 +1467,11 @@ impl<D: DockerApi, F: FirewallApi, P: Prober> Runner<D, F, P> {
             let (old, active): (Vec<_>, Vec<_>) =
                 state.instances.drain(..).partition(|i| !is_active(i));
             state.instances = active;
+            // Settle the host migration first: while it is still recorded,
+            // `update_proxy` keeps its replacements out of the serving set,
+            // and with the old set drained that would leave no backends for
+            // as long as the old replicas take to stop.
+            self.update_host_migration(key, spec, &mut state, &target, now);
             if !old.is_empty() {
                 self.containers.insert(key.clone(), state);
                 self.update_proxy(key, spec);
@@ -2572,7 +2580,7 @@ pub fn secret_owner(user: &str) -> (u32, u32, u32) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::standalone::docker::mock::MockDocker;
+    use crate::standalone::docker::mock::{MockDocker, StopProbe};
     use crate::standalone::model::tests::{assignment, container};
     use crate::standalone::model::{
         ContainerDeletion, EnvDesired, HealthCheckKind, VolumeMountDesired,
@@ -3393,6 +3401,89 @@ mod tests {
         assert_eq!(live.len(), 1);
         assert_eq!(runtime_of(&h, &live[0]), "runc");
         assert_ne!(h.backends("c1"), old_backends);
+    }
+
+    #[tokio::test]
+    async fn stateless_host_migration_switch_keeps_backends_while_old_set_stops() {
+        let mut h = Harness::new();
+        let specs = vec![with_fast_health(stateless(1))];
+        h.runner
+            .set_assignment(assignment(specs.clone()), Inputs::default());
+        h.tick(Duration::ZERO).await;
+        h.mark_all_healthy();
+        h.tick(Duration::from_secs(1)).await;
+        let old = live_containers(&h, "c1")[0].clone();
+
+        h.restart(use_runc);
+        h.runner
+            .set_assignment(assignment(specs), Inputs::default());
+        h.tick(Duration::from_secs(1)).await;
+        h.mark_all_healthy();
+        let probe = h
+            .runner
+            .proxy
+            .backend_count_probe(&PortKey {
+                tenant_id: "t1".into(),
+                container_id: "c1".into(),
+                port_name: "http".into(),
+            })
+            .expect("c1 socket");
+        h.docker.state().stop_probe = StopProbe(Some(Box::new(probe)));
+        for _ in 0..2 {
+            h.tick(Duration::from_secs(1)).await;
+        }
+
+        assert!(!h.docker.state().containers.contains_key(&old));
+        let observed: Vec<usize> = h
+            .docker
+            .state()
+            .backends_at_stop
+            .iter()
+            .filter(|(name, _)| *name == old)
+            .map(|(_, count)| *count)
+            .collect();
+        assert!(!observed.is_empty(), "old replica was never stopped");
+        // The ready replacement serves while the old replica drains.
+        assert!(observed.iter().all(|count| *count > 0), "{observed:?}");
+        assert_eq!(h.backends("c1").len(), 1);
+    }
+
+    #[tokio::test]
+    async fn recovered_migration_window_excludes_runner_downtime() {
+        let mut h = Harness::new();
+        let specs = vec![with_fast_health(stateless(1))];
+        h.runner
+            .set_assignment(assignment(specs.clone()), Inputs::default());
+        h.tick(Duration::ZERO).await;
+        h.mark_all_healthy();
+        h.tick(Duration::from_secs(1)).await;
+        let old = live_containers(&h, "c1")[0].clone();
+
+        h.restart(use_runc);
+        h.runner
+            .set_assignment(assignment(specs.clone()), Inputs::default());
+        h.tick(Duration::from_secs(1)).await;
+        assert_eq!(status_json(&h)["hostRollout"]["state"], "rolling");
+
+        // The runner then stays down for an hour, far past the migration
+        // timeout, before it comes back and adopts the in-flight migration.
+        let path = h.runner.host_migrations_path();
+        let mut file: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        for migration in file["migrations"].as_array_mut().unwrap() {
+            let started = migration["startedUnix"].as_u64().unwrap();
+            migration["startedUnix"] = (started - 3600).into();
+        }
+        std::fs::write(&path, serde_json::to_vec(&file).unwrap()).unwrap();
+        h.restart(|_| {});
+        h.runner
+            .set_assignment(assignment(specs), Inputs::default());
+        h.tick(Duration::from_secs(1)).await;
+
+        // The adopted replacement gets a full readiness window instead of a
+        // latched halt for time that passed while nothing could probe it.
+        assert_eq!(status_json(&h)["hostRollout"]["state"], "rolling");
+        assert!(h.docker.state().containers[&old].running);
     }
 
     #[tokio::test]
