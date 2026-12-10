@@ -1449,6 +1449,13 @@ struct DrainingGen {
     id: u64,
     pid: u32,
     slots: Arc<BTreeMap<String, Arc<EndpointSlot>>>,
+    /// #407: the non-HTTP slot maps ride along into draining so the
+    /// drain waits for in-flight cron / queue / workflow work before
+    /// SIGTERM, exactly as it already did for HTTP requests. Dropping
+    /// them here made that work invisible to the idle check.
+    qconsumer_slots: Arc<BTreeMap<String, Arc<EndpointSlot>>>,
+    wfops_slots: Arc<BTreeMap<String, Arc<EndpointSlot>>>,
+    cron_slots: Arc<BTreeMap<String, Arc<EndpointSlot>>>,
     /// MIG-11: when the generation entered draining — the
     /// `drain → SIGTERM` stage anchor for the switch histogram.
     entered_at: Instant,
@@ -1471,9 +1478,9 @@ struct DrainingGen {
     leases: Vec<DoLeaseEntry>,
     /// MIG-12: this generation's `of-wu-probe` endpoint (from its
     /// launch spec) — `None` = no waitUntil accounting, the drain
-    /// SIGTERMs at HTTP idle exactly as before.
+    /// SIGTERMs at all-slot idle exactly as before.
     waituntil: Option<WorkerEndpoint>,
-    /// First tick HTTP idle was observed — anchors `wait_until_grace`
+    /// First tick all-slot idle was observed — anchors `wait_until_grace`
     /// (cleared if the gen goes busy again, though slots stay closed
     /// so this can only flap through in-flight stragglers).
     wu_idle_since: Option<Instant>,
@@ -4570,10 +4577,10 @@ impl Actor {
                 continue;
             }
             if gen.sigterm_at.is_none() {
-                let idle = gen
-                    .slots
-                    .values()
-                    .all(|s| s.in_flight.load(Ordering::SeqCst) == 0);
+                // #407: idle means EVERY slot map is quiet — a busy
+                // cron / qconsumer / wfops slot holds the drain open
+                // (until the deadline SIGKILLs) just like HTTP does.
+                let idle = Self::draining_idle(gen);
                 if !idle {
                     gen.wu_idle_since = None;
                     if now >= gen.deadline {
@@ -4594,7 +4601,7 @@ impl Actor {
                     }
                     continue;
                 }
-                // HTTP idle. Without a probe surface (or with the
+                // All-slot idle. Without a probe surface (or with the
                 // grace disabled) the generation SIGTERMs exactly as
                 // before — same-turn, zero added latency (MIG-11).
                 // MIG-12-r2: a serialized-DO-switch generation's wait
@@ -4858,10 +4865,10 @@ impl Actor {
             match gen.sigterm_at {
                 Some(t) => consider(t + self.kill_grace),
                 None => {
-                    let idle = gen
-                        .slots
-                        .values()
-                        .all(|s| s.in_flight.load(Ordering::SeqCst) == 0);
+                    // #407: same all-slot idle accounting as
+                    // `service_draining` — a cron/queue/workflow-busy
+                    // gen must not spin this wake immediate.
+                    let idle = Self::draining_idle(gen);
                     if !idle {
                         continue;
                     }
@@ -7283,8 +7290,14 @@ impl Actor {
     }
 
     fn push_draining(&mut self, gen: LiveGen, now: Instant, do_switch: bool) {
-        for slot in gen.slots.values() {
-            slot.close();
+        // #407: close EVERY slot map (cron / qconsumer / wfops too) so
+        // no new scheduled work lands on the dying generation, and
+        // keep the maps in the DrainingGen so `service_draining` can
+        // wait for that in-flight work to finish.
+        for m in Self::gen_slot_maps(&gen) {
+            for slot in m.values() {
+                slot.close();
+            }
         }
         // DO1-r2 P0-1: NO final snapshot here — closing the slots only
         // stops NEW requests; in-flight handlers and workerd's alarm
@@ -7295,6 +7308,9 @@ impl Actor {
             id: gen.id,
             pid: gen.pid,
             slots: gen.slots,
+            qconsumer_slots: gen.qconsumer_slots,
+            wfops_slots: gen.wfops_slots,
+            cron_slots: gen.cron_slots,
             entered_at: now,
             deadline: now + self.drain_timeout,
             sigterm_at: None,
@@ -7351,6 +7367,25 @@ impl Actor {
             &gen.wfops_slots,
             &gen.cron_slots,
         ]
+    }
+
+    /// #407: the draining counterpart of `gen_slot_maps` — the drain
+    /// is only idle when HTTP, cron, queue-consumer and workflow-op
+    /// slots are ALL quiet.
+    fn draining_slot_maps(gen: &DrainingGen) -> [&Arc<BTreeMap<String, Arc<EndpointSlot>>>; 4] {
+        [
+            &gen.slots,
+            &gen.qconsumer_slots,
+            &gen.wfops_slots,
+            &gen.cron_slots,
+        ]
+    }
+
+    fn draining_idle(gen: &DrainingGen) -> bool {
+        Self::draining_slot_maps(gen)
+            .iter()
+            .flat_map(|m| m.values())
+            .all(|s| s.in_flight() == 0)
     }
 
     fn structural_facts(&self, gen: &LiveGen) -> crate::hibernate::StructuralFacts {
@@ -10263,6 +10298,9 @@ mod tests {
             id: live.id,
             pid: live.pid,
             slots: live.slots.clone(),
+            qconsumer_slots: live.qconsumer_slots.clone(),
+            wfops_slots: live.wfops_slots.clone(),
+            cron_slots: live.cron_slots.clone(),
             entered_at: Instant::now(),
             deadline: Instant::now() + Duration::from_secs(60),
             sigterm_at: None,
@@ -11015,6 +11053,114 @@ sleep 10
         );
         // In-flight 1→0 — the actor's drain_notify wake services the
         // queue; the next service turn signals.
+        drop(guard);
+        actor.service_draining(Instant::now());
+        assert!(
+            actor.draining[0].sigterm_at.is_some(),
+            "idle-again gen gets SIGTERM on service"
+        );
+    }
+
+    /// #407: a busy cron slot must hold the drain open exactly like a
+    /// busy HTTP slot — closing only `slots` would SIGTERM the old
+    /// generation mid-cron-tick (the minute's dedupe key is already
+    /// spent, so the work is lost, not retried).
+    #[tokio::test]
+    async fn enter_draining_busy_cron_generation_waits_for_idle() {
+        let dir = tmpdir("mig11-busy-cron-wait");
+        let mut actor = test_actor(SupervisorDeps::default());
+        // Push the monitor wake out so the wake assertion measures the
+        // draining generation alone.
+        actor.next_monitor = Instant::now() + Duration::from_secs(3600);
+        let mut gen = fake_live_gen(&dir, wall_now_ms() + 120_000).await;
+        gen.pid = DEAD_PID;
+        let slot = busy_slot(&actor.runtime);
+        let guard = slot.acquire().unwrap();
+        gen.cron_slots = Arc::new(BTreeMap::from([("w1".to_string(), slot.clone())]));
+        actor.enter_draining(gen, Instant::now(), false);
+        assert!(slot.is_closed(), "draining must refuse new cron work");
+        assert!(
+            slot.acquire().is_none(),
+            "closed cron slot must not acquire"
+        );
+        assert!(
+            actor.draining[0].sigterm_at.is_none(),
+            "busy cron gen must NOT be SIGTERMed while in-flight"
+        );
+        assert!(
+            actor.next_wake().duration_since(Instant::now()) >= Duration::from_secs(1),
+            "busy cron gen must not spin the actor wake"
+        );
+        drop(guard);
+        actor.service_draining(Instant::now());
+        assert!(
+            actor.draining[0].sigterm_at.is_some(),
+            "idle-again gen gets SIGTERM on service"
+        );
+    }
+
+    /// #407: a busy qconsumer slot must hold the drain open — batches
+    /// in flight on the old generation must finish (or hit the drain
+    /// deadline) instead of being SIGTERMed mid-batch.
+    #[tokio::test]
+    async fn enter_draining_busy_qconsumer_generation_waits_for_idle() {
+        let dir = tmpdir("mig11-busy-qconsumer-wait");
+        let mut actor = test_actor(SupervisorDeps::default());
+        actor.next_monitor = Instant::now() + Duration::from_secs(3600);
+        let mut gen = fake_live_gen(&dir, wall_now_ms() + 120_000).await;
+        gen.pid = DEAD_PID;
+        let slot = busy_slot(&actor.runtime);
+        let guard = slot.acquire().unwrap();
+        gen.qconsumer_slots = Arc::new(BTreeMap::from([("w1".to_string(), slot.clone())]));
+        actor.enter_draining(gen, Instant::now(), false);
+        assert!(slot.is_closed(), "draining must refuse new queue work");
+        assert!(
+            slot.acquire().is_none(),
+            "closed qconsumer slot must not acquire"
+        );
+        assert!(
+            actor.draining[0].sigterm_at.is_none(),
+            "busy qconsumer gen must NOT be SIGTERMed while in-flight"
+        );
+        assert!(
+            actor.next_wake().duration_since(Instant::now()) >= Duration::from_secs(1),
+            "busy qconsumer gen must not spin the actor wake"
+        );
+        drop(guard);
+        actor.service_draining(Instant::now());
+        assert!(
+            actor.draining[0].sigterm_at.is_some(),
+            "idle-again gen gets SIGTERM on service"
+        );
+    }
+
+    /// #407: a busy wfops slot must hold the drain open — workflow
+    /// steps in flight on the old generation must not be interrupted
+    /// by a SIGTERM that only looked at HTTP slots.
+    #[tokio::test]
+    async fn enter_draining_busy_wfops_generation_waits_for_idle() {
+        let dir = tmpdir("mig11-busy-wfops-wait");
+        let mut actor = test_actor(SupervisorDeps::default());
+        actor.next_monitor = Instant::now() + Duration::from_secs(3600);
+        let mut gen = fake_live_gen(&dir, wall_now_ms() + 120_000).await;
+        gen.pid = DEAD_PID;
+        let slot = busy_slot(&actor.runtime);
+        let guard = slot.acquire().unwrap();
+        gen.wfops_slots = Arc::new(BTreeMap::from([("w1".to_string(), slot.clone())]));
+        actor.enter_draining(gen, Instant::now(), false);
+        assert!(slot.is_closed(), "draining must refuse new workflow work");
+        assert!(
+            slot.acquire().is_none(),
+            "closed wfops slot must not acquire"
+        );
+        assert!(
+            actor.draining[0].sigterm_at.is_none(),
+            "busy wfops gen must NOT be SIGTERMed while in-flight"
+        );
+        assert!(
+            actor.next_wake().duration_since(Instant::now()) >= Duration::from_secs(1),
+            "busy wfops gen must not spin the actor wake"
+        );
         drop(guard);
         actor.service_draining(Instant::now());
         assert!(
@@ -14430,6 +14576,9 @@ sleep 10
             id: live.id,
             pid: live.pid,
             slots: live.slots.clone(),
+            qconsumer_slots: live.qconsumer_slots.clone(),
+            wfops_slots: live.wfops_slots.clone(),
+            cron_slots: live.cron_slots.clone(),
             entered_at: Instant::now(),
             deadline: Instant::now() + Duration::from_secs(60),
             sigterm_at: Some(Instant::now()),
