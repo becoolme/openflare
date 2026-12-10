@@ -96,8 +96,65 @@ the control plane with an explicitly smaller migration subset:
   row. This mirrors the storage-owning nature of migrations: deploy never
   garbage-collects unreferenced Durable Object state.
 
+## Redeploys and the switch hold
+
+A worker with no Durable Object classes is redeployed blue/green: the new
+generation becomes ready before traffic moves, so clients see no gap.
+
+A tenant that declares Durable Object classes cannot run two generations over
+the same SQLite files at once, so `of-host` performs a **serialized switch**:
+the old generation drains, its placement leases and snapshots are handed over,
+the class directories are checked and restored if needed, and the new
+generation launches. Requests that arrive during that window are **held** at
+ingress and released to the new generation once it is ready. A held request
+that cannot be served returns `503` with `x-of-error: worker_unavailable` and
+`Retry-After: 1`, and increments
+`of_host_switch_hold_rejects_total{reason="timeout"|"capacity"}`.
+
+The hold is configured in the `[ingress]` section of `of-host.toml`:
+
+```toml
+[ingress]
+switchHoldMs = 10000          # per-request wait budget during a switch
+switchHoldMaxReqs = 256       # per-tenant cap on simultaneously held requests
+switchHoldMaxBytes = 33554432 # per-tenant cap on held request bodies (declared bytes)
+
+[supervisor]
+doSwitchWaitUntilGraceMs = 2000 # waitUntil drain on the switch path; must be < switchHoldMs
+```
+
+| Key | Default | Range | Meaning |
+| --- | --- | --- | --- |
+| `ingress.switchHoldMs` | `10000` | `0`-`300000` | How long one request may wait for the switch to finish. `0` disables holding: every request that arrives mid-switch gets an immediate `503` (`reason="timeout"`). |
+| `ingress.switchHoldMaxReqs` | `256` | `1`-`1000000` | Held requests per tenant. Beyond it, new arrivals get an immediate `503` (`reason="capacity"`). |
+| `ingress.switchHoldMaxBytes` | `33554432` (32 MiB) | `1`-`17179869184` | Sum of the declared body sizes (`Content-Length`) of held requests per tenant. Beyond it, an immediate `503` (`reason="capacity"`). |
+| `supervisor.doSwitchWaitUntilGraceMs` | `2000` | `0`-`30000` | How long a draining old generation may keep running pending `ctx.waitUntil` work on the switch path. Must be strictly less than `switchHoldMs` (when holding is on), or the host refuses to start. |
+
+The same request and byte caps also bound requests held while a hibernated
+tenant wakes.
+
+Sizing guidance:
+
+- `switchHoldMs` must cover the old generation's drain plus the new
+  generation's cold start. A switch typically takes a few seconds, so the
+  default leaves margin. Raise it if `reason="timeout"` rejects appear during
+  deploys and clients tolerate the extra latency. Keep it below your upstream
+  proxy and client timeouts, or the client gives up before the host answers.
+- In-flight requests on the old generation drain for up to
+  `supervisor.drainTimeoutMs` (default `30000`). Long-running requests extend
+  the switch, and held requests are judged against `switchHoldMs`, not the
+  drain timeout.
+- Raise `switchHoldMaxReqs` / `switchHoldMaxBytes` if `reason="capacity"`
+  rejects appear under deploy-time bursts. Held requests stay in host memory,
+  so the byte cap is the memory bound.
+- Set `switchHoldMs = 0` only if clients retry `503` themselves and you prefer
+  fast failure over latency.
+
 ## Known differences from Cloudflare
 
+- Redeploying a tenant with Durable Object classes is not instantaneous:
+  requests are held for the duration of a serialized switch (see
+  [Redeploys and the switch hold](#redeploys-and-the-switch-hold)).
 - Standalone `transferred_classes` is **rejected at deploy time**. Standalone
   derives a class's storage identity from `(tenant, worker, class)`, so
   a cross-worker transfer would silently point it at an empty directory;
@@ -157,6 +214,10 @@ the control plane with an explicitly smaller migration subset:
 
 ## Changelog
 
+- 2026-12-10: Documented the serialized redeploy switch for DO tenants and
+  how to configure the request hold (`ingress.switchHoldMs`,
+  `switchHoldMaxReqs`, `switchHoldMaxBytes`,
+  `supervisor.doSwitchWaitUntilGraceMs`). No behavior change.
 - 2026-12-01: Documented explicit control-plane `of durable-objects rename` and
   `delete` lifecycle commands and their signed-tombstone storage semantics.
 - 2026-12-01: Documented explicit control-plane `of durable-objects transfer`

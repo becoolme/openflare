@@ -137,6 +137,11 @@ __OF_GEOIP_MMDB__
 requestTimeoutMs = 30000
 connectTimeoutMs = 500
 maxBodyBytes = 1048576
+# Request hold during a Durable Object redeploy switch (defaults shown;
+# see docs/bindings/durable-objects.md "Redeploys and the switch hold").
+# switchHoldMs = 10000
+# switchHoldMaxReqs = 256
+# switchHoldMaxBytes = 33554432
 # MIG-7: standalone is reached directly over plaintext — the
 # `fixed-http` default is correct here (client headers are always
 # stripped; nothing promotes the scheme).
