@@ -12,11 +12,11 @@ use of_local::cli::hyperdrive::cmd_hyperdrive;
 use of_local::cli::k2::cmd_k2;
 use of_local::cli::output::print_json;
 use of_local::cli::pg::cmd_pg;
-use of_local::cli::secrets_store::cmd_secrets_store;
 use of_local::cli::plane::{
     cell_op_wait_ms, load_plane_config, plane_config_path, plane_context, resource_list,
     selected_plane_profile, wait_plane_op,
 };
+use of_local::cli::secrets_store::cmd_secrets_store;
 use of_local::cli::vectorize::cmd_vectorize;
 use of_local::{InitParams, LocalError, OfLocal};
 use std::io::{Read, Write};

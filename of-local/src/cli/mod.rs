@@ -8,6 +8,6 @@ pub mod hyperdrive;
 pub mod k2;
 pub mod output;
 pub mod pg;
-pub mod secrets_store;
 pub mod plane;
+pub mod secrets_store;
 pub mod vectorize;
