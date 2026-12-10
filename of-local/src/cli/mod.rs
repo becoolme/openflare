@@ -9,4 +9,5 @@ pub mod k2;
 pub mod output;
 pub mod pg;
 pub mod plane;
+pub mod secrets_store;
 pub mod vectorize;
