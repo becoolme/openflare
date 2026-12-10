@@ -284,7 +284,12 @@ impl<K: Hash + Eq + Clone, V> LfMap<K, V> {
     fn get_or_insert_with<'a>(&'a self, key: &K, make: impl Fn() -> V) -> (&'a V, bool) {
         let index = self.bucket_index(key);
         loop {
-            let mut current = self.buckets[index].load(Ordering::Acquire);
+            // Scan from the same head the compare-exchange below expects.
+            // Reloading the head after the scan would let a node for `key`
+            // that another thread published in between go unseen, and the
+            // exchange would then succeed and publish a duplicate key.
+            let head = self.buckets[index].load(Ordering::Acquire);
+            let mut current = head;
             while !current.is_null() {
                 // SAFETY: nodes in a live chain are immutable and cannot be
                 // deallocated while `self` is alive.
@@ -295,7 +300,6 @@ impl<K: Hash + Eq + Clone, V> LfMap<K, V> {
                 current = node.next;
             }
 
-            let head = self.buckets[index].load(Ordering::Acquire);
             let node = Box::new(LfNode {
                 key: key.clone(),
                 value: make(),
@@ -1122,6 +1126,34 @@ fn is_opaque_segment(segment: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn concurrent_get_or_insert_never_publishes_duplicate_keys() {
+        // One bucket forces every insertion to race on the same head.
+        for _ in 0..50 {
+            let map: Arc<LfMap<u32, ()>> = Arc::new(LfMap::new(1));
+            let barrier = Arc::new(std::sync::Barrier::new(8));
+            let threads: Vec<_> = (0..8)
+                .map(|_| {
+                    let map = map.clone();
+                    let barrier = barrier.clone();
+                    std::thread::spawn(move || {
+                        barrier.wait();
+                        let mut created = 0usize;
+                        for key in 0..64u32 {
+                            created += usize::from(map.get_or_insert_with(&key, || ()).1);
+                        }
+                        created
+                    })
+                })
+                .collect();
+            let created: usize = threads.into_iter().map(|t| t.join().unwrap()).sum();
+            let mut seen = 0usize;
+            map.for_each(|_, _| seen += 1);
+            assert_eq!(created, 64, "each key is created exactly once");
+            assert_eq!(seen, 64, "the map holds each key exactly once");
+        }
+    }
 
     fn now_secs() -> u64 {
         std::time::SystemTime::now()
