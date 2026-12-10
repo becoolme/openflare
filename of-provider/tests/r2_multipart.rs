@@ -1810,6 +1810,80 @@ fn logged_header<'a>(
         .map(|(_, v)| v.as_str())
 }
 
+/// Remembered SSE-C upload keys are released when uploads complete or
+/// abort, and many keyed uploads from one owner never touch another
+/// owner's remembered key.
+#[tokio::test]
+async fn s3_multipart_ssec_keys_released_and_partitioned_per_owner() {
+    let (addr, _state) = mock_s3();
+    let p = s3_provider(addr);
+    let a = ctx_for(TENANT, BUCKET);
+    let b = ctx_for(OTHER_TENANT, BUCKET);
+    let b_key = R2SsecKey::parse(&"0b".repeat(32)).unwrap();
+    let b_up = p
+        .create_multipart(
+            &b,
+            "mp/b",
+            &R2MultipartCreateOptions {
+                ssec_key: Some(b_key.clone()),
+                ..create_opts()
+            },
+        )
+        .await
+        .unwrap();
+
+    let mut uploads = Vec::new();
+    for i in 0..40u8 {
+        let key = R2SsecKey::parse(&format!("{:02x}", i + 0x40).repeat(32)).unwrap();
+        let name = format!("mp/a{i}");
+        let up = p
+            .create_multipart(
+                &a,
+                &name,
+                &R2MultipartCreateOptions {
+                    ssec_key: Some(key.clone()),
+                    ..create_opts()
+                },
+            )
+            .await
+            .unwrap();
+        uploads.push((name, up.upload_id, key));
+    }
+    let keys = p.upload_keys();
+    assert_eq!(keys.owner_len(TENANT), 40);
+    assert_eq!(keys.owner_len(OTHER_TENANT), 1);
+
+    for (i, (name, upload_id, key)) in uploads.iter().enumerate() {
+        if i % 2 == 0 {
+            let part = p
+                .upload_part(&a, name, upload_id, 1, b"payload", Some(key))
+                .await
+                .unwrap();
+            p.complete_multipart(&a, name, upload_id, &[part])
+                .await
+                .unwrap()
+                .unwrap();
+        } else {
+            p.abort_multipart(&a, name, upload_id).await.unwrap();
+        }
+    }
+    assert_eq!(keys.owner_len(TENANT), 0);
+    assert_eq!(keys.owner_len(OTHER_TENANT), 1);
+
+    // The other owner's upload still completes with its remembered key.
+    let part = p
+        .upload_part(&b, "mp/b", &b_up.upload_id, 1, b"other", Some(&b_key))
+        .await
+        .unwrap();
+    let meta = p
+        .complete_multipart(&b, "mp/b", &b_up.upload_id, &[part])
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(meta.ssec_key_md5.as_deref(), Some(b_key.md5_hex().as_str()));
+    assert!(keys.is_empty());
+}
+
 /// SSE-C on the S3 multipart chain: create → uploadPart → complete all
 /// present the customer key, metadata round-trips the key MD5, and a
 /// later keyed get still reads the object. ListParts is not an SSE-C

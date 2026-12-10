@@ -1,6 +1,6 @@
 //! Resolve managed bucket incarnations through the cell-authenticated plane.
 //! Ordinary buckets keep using the configured cell backend without a network lookup.
-use super::s3::{S3Config, SecretString};
+use super::s3::{S3Config, SecretString, SsecUploadKeys};
 use super::*;
 use crate::context::BindingResource;
 use crate::egress_guard::PublicOnlyResolver;
@@ -35,12 +35,138 @@ pub struct MountedR2 {
     default: Arc<dyn R2Provider>,
     url: Option<String>,
     http: reqwest::Client,
-    clients: Mutex<HashMap<String, (String, Arc<S3R2Provider>)>>,
+    clients: Mutex<ClientCache<Arc<S3R2Provider>>>,
+    /// SSE-C keys of unfinished multipart uploads, shared by every
+    /// mounted client so replacing or dropping a cached client never
+    /// loses a key (partitioned and capped per bucket owner).
+    upload_keys: Arc<SsecUploadKeys>,
     /// Single-part object cap for mounted buckets — the provider's
     /// configured R2 cap, never larger.
     max_object_bytes: u64,
     /// Connect-time guard for tenant-supplied mount endpoints.
     resolver: Arc<PublicOnlyResolver>,
+}
+
+/// Most mounted-bucket clients cached on one host.
+const MAX_CACHED_CLIENTS: usize = 1024;
+/// Most mounted-bucket clients cached for one bucket owner.
+const MAX_CACHED_CLIENTS_PER_OWNER: usize = 64;
+
+/// Mounted-bucket clients keyed by (owner, mount id).
+///
+/// Each owner has its own cap with least-recently-used eviction inside
+/// that owner. When the host-wide cap is reached, the least recently
+/// used client of the owner holding the most entries is dropped, and
+/// only when that owner holds more entries than the requesting owner;
+/// otherwise the requester's own oldest client goes. Heavy use by one
+/// owner therefore never pushes out a lighter owner's clients. Clients
+/// carry no state that outlives them (upload keys live in
+/// [`SsecUploadKeys`]), so dropping one is always safe and inserting
+/// never fails.
+struct ClientCache<T> {
+    entries: HashMap<(String, String), CachedClient<T>>,
+    max_total: usize,
+    max_per_owner: usize,
+    tick: u64,
+}
+
+struct CachedClient<T> {
+    version: String,
+    client: T,
+    last_used: u64,
+}
+
+impl<T> Default for ClientCache<T> {
+    fn default() -> Self {
+        Self::new(MAX_CACHED_CLIENTS, MAX_CACHED_CLIENTS_PER_OWNER)
+    }
+}
+
+impl<T> ClientCache<T> {
+    fn new(max_total: usize, max_per_owner: usize) -> Self {
+        Self {
+            entries: HashMap::new(),
+            max_total: max_total.max(1),
+            max_per_owner: max_per_owner.max(1),
+            tick: 0,
+        }
+    }
+}
+
+impl<T: Clone> ClientCache<T> {
+    fn next_tick(&mut self) -> u64 {
+        self.tick += 1;
+        self.tick
+    }
+
+    /// The cached client for this mount at `version`, marking it used.
+    fn get(&mut self, owner: &str, mount: &str, version: &str) -> Option<T> {
+        let tick = self.next_tick();
+        let entry = self
+            .entries
+            .get_mut(&(owner.to_string(), mount.to_string()))?;
+        if entry.version != version {
+            return None;
+        }
+        entry.last_used = tick;
+        Some(entry.client.clone())
+    }
+
+    fn owner_len(&self, owner: &str) -> usize {
+        self.entries.keys().filter(|(o, _)| o == owner).count()
+    }
+
+    /// Least recently used entry of `owner`.
+    fn owner_lru(&self, owner: &str) -> Option<(String, String)> {
+        self.entries
+            .iter()
+            .filter(|((o, _), _)| o == owner)
+            .min_by_key(|(_, e)| e.last_used)
+            .map(|(k, _)| k.clone())
+    }
+
+    fn insert(&mut self, owner: &str, mount: &str, version: String, client: T) {
+        let key = (owner.to_string(), mount.to_string());
+        let tick = self.next_tick();
+        if !self.entries.contains_key(&key) {
+            let own = self.owner_len(owner);
+            let victim = if own >= self.max_per_owner {
+                self.owner_lru(owner)
+            } else if self.entries.len() >= self.max_total {
+                let mut counts: HashMap<&str, usize> = HashMap::new();
+                for (o, _) in self.entries.keys() {
+                    *counts.entry(o.as_str()).or_default() += 1;
+                }
+                let heaviest = counts
+                    .into_iter()
+                    .max_by(|a, b| a.1.cmp(&b.1).then_with(|| b.0.cmp(a.0)))
+                    .filter(|(_, n)| *n > own)
+                    .map(|(o, _)| o.to_string());
+                match heaviest {
+                    Some(heaviest) => self.owner_lru(&heaviest),
+                    None => self.owner_lru(owner),
+                }
+            } else {
+                None
+            };
+            if let Some(victim) = victim {
+                self.entries.remove(&victim);
+            }
+        }
+        self.entries.insert(
+            key,
+            CachedClient {
+                version,
+                client,
+                last_used: tick,
+            },
+        );
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.entries.len()
+    }
 }
 
 /// Default mounted-bucket object cap (matches the provider's default
@@ -61,6 +187,7 @@ impl MountedR2 {
                 .build()
                 .expect("HTTP client"),
             clients: Mutex::default(),
+            upload_keys: Arc::default(),
             max_object_bytes: DEFAULT_MOUNT_MAX_OBJECT_BYTES,
             resolver: Arc::new(PublicOnlyResolver::system()),
         }
@@ -109,11 +236,10 @@ impl MountedR2 {
             return Err(unavailable());
         }
         let m: Mount = res.json().await.map_err(|_| unavailable())?;
+        let owner = ctx.tenant_id();
         let mut cache = self.clients.lock().map_err(|_| unavailable())?;
-        if let Some((version, provider)) = cache.get(name) {
-            if version == &m.version {
-                return Ok(provider.clone());
-            }
+        if let Some(provider) = cache.get(owner, name, &m.version) {
+            return Ok(provider);
         }
         let custom_endpoint = if m.kind == "s3" {
             std::env::var("OF_R2_MOUNT_S3_ENDPOINT").ok()
@@ -129,7 +255,7 @@ impl MountedR2 {
         } else {
             Some(self.resolver.clone())
         };
-        let mut provider = S3R2Provider::mounted(
+        let provider = S3R2Provider::mounted(
             S3Config {
                 endpoint: custom_endpoint.unwrap_or(m.endpoint),
                 region: m.region,
@@ -144,22 +270,12 @@ impl MountedR2 {
             m.prefix,
             scan_uploads_locally,
             guard,
-        )?;
-        if let Some((_, previous)) = cache.get(name) {
-            provider.retain_uploads_from(previous);
-        }
+        )?
+        .with_upload_keys(self.upload_keys.clone());
         let provider = Arc::new(provider);
         // Probe ids are single-use and carry candidate credentials.
         if !name.starts_with("ofp_probe_") {
-            if cache.len() >= 1024 && !cache.contains_key(name) {
-                cache.retain(|_, (_, client)| {
-                    Arc::strong_count(client) > 1 || client.has_encrypted_uploads()
-                });
-            }
-            if cache.len() >= 1024 && !cache.contains_key(name) {
-                return Err(unavailable());
-            }
-            cache.insert(name.clone(), (m.version, provider.clone()));
+            cache.insert(owner, name, m.version, provider.clone());
         }
         Ok(provider)
     }
@@ -269,6 +385,53 @@ impl R2Provider for MountedR2 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn one_owner_filling_the_cache_keeps_other_owners_clients() {
+        let mut cache: ClientCache<u32> = ClientCache::new(8, 4);
+        cache.insert("owner-b", "ofp-b", "v1".into(), 7);
+        for i in 0..2_000u32 {
+            cache.insert("owner-a", &format!("ofp-a{i}"), "v1".into(), i);
+        }
+        assert_eq!(cache.get("owner-b", "ofp-b", "v1"), Some(7));
+        assert_eq!(cache.owner_len("owner-a"), 4);
+        assert!(cache.len() <= 8);
+        // Least recently used within the owner goes first.
+        assert_eq!(cache.get("owner-a", "ofp-a1999", "v1"), Some(1999));
+        assert_eq!(cache.get("owner-a", "ofp-a0", "v1"), None);
+    }
+
+    #[test]
+    fn full_cache_takes_room_from_the_heaviest_owner_and_never_refuses() {
+        let mut cache: ClientCache<u32> = ClientCache::new(6, 4);
+        for i in 0..4u32 {
+            cache.insert("heavy", &format!("ofp-h{i}"), "v1".into(), i);
+        }
+        cache.insert("light", "ofp-l0", "v1".into(), 100);
+        cache.insert("light", "ofp-l1", "v1".into(), 101);
+        assert_eq!(cache.len(), 6);
+        // A new owner gets in; room comes from the heaviest owner's
+        // least recently used client, not from the light owner.
+        cache.get("heavy", "ofp-h0", "v1");
+        cache.insert("new", "ofp-n0", "v1".into(), 200);
+        assert_eq!(cache.get("new", "ofp-n0", "v1"), Some(200));
+        assert_eq!(cache.get("heavy", "ofp-h1", "v1"), None);
+        assert_eq!(cache.get("heavy", "ofp-h0", "v1"), Some(0));
+        assert_eq!(cache.get("light", "ofp-l0", "v1"), Some(100));
+        assert_eq!(cache.get("light", "ofp-l1", "v1"), Some(101));
+        assert_eq!(cache.len(), 6);
+    }
+
+    #[test]
+    fn cache_entries_are_scoped_by_owner_and_version() {
+        let mut cache: ClientCache<u32> = ClientCache::new(8, 4);
+        cache.insert("owner-a", "ofp-x", "v1".into(), 1);
+        assert_eq!(cache.get("owner-b", "ofp-x", "v1"), None);
+        assert_eq!(cache.get("owner-a", "ofp-x", "v2"), None);
+        cache.insert("owner-a", "ofp-x", "v2".into(), 2);
+        assert_eq!(cache.get("owner-a", "ofp-x", "v2"), Some(2));
+        assert_eq!(cache.len(), 1);
+    }
 
     #[test]
     fn mount_object_cap_follows_provider_config() {
