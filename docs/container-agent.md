@@ -1038,16 +1038,20 @@ accounting, and platform-cache air-gap support remain open.
 
 Provisioning is fail closed. Malformed descriptors, descriptor/file-name
 mismatch, invalid digest shape, capacity overflow, invalid or missing control
-secrets, and per-tenant uid collisions remove or refuse the affected tenant
+secrets, and tenants without a registered isolation uid remove or refuse the affected tenant
 instead of keeping a stale authority boundary. Descriptor digest changes and
 control-secret content rotation rekey the tenant agent. Descriptor removal
 stops it and removes both sockets. Tenant tasks that exit are restarted on the
 bounded scan cadence; a hung shutdown is aborted after the configured grace.
 
 When of-host per-tenant uid isolation is enabled, the supervisor must be
-configured with the same uid base/span. The workerd-facing socket root is
-`0711` (traversable but not listable), and each socket is chowned to exactly
-that tenant's derived uid/gid while remaining mode `0600`. Control sockets and
+configured with the same uid base/span and the same uid registry file
+(`--isolation-uid-registry`, of-host's `isolation.uidRegistry`). of-host
+allocates every tenant's uid into that registry before launching it; the
+supervisor only reads it and does not provision a tenant that holds no uid
+yet. The workerd-facing socket root is `0711` (traversable but not listable),
+and each socket is chowned to exactly that tenant's registered uid/gid while
+remaining mode `0600`. Control sockets and
 secret/descriptor directories stay owner-only. The current contract therefore
 requires the descriptor writer, secret writer, control reporter, and supervisor
 to share the runtime user or an explicitly provisioned equivalent; cross-user

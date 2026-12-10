@@ -67,9 +67,9 @@ pub enum AssembleError {
     /// typed `render-inputs-unavailable` on readyz/ACK.
     #[error("render inputs: {0}")]
     Inputs(#[from] crate::render_inputs::RenderInputsError),
-    /// H5-r2: the tenant's derived isolation uid collides with another
-    /// desired tenant (or the collision set was never synced) — typed
-    /// `isolation-uid-collision` on readyz/ACK.
+    /// The tenant holds no isolation uid: the uid range is full, the
+    /// uid registry is unusable, or the desired set was never synced —
+    /// typed `isolation-uid-collision` on readyz/ACK.
     #[error("isolation: {0}")]
     Isolation(String),
     /// T31g/G1.4: launch-time flag consistency — the rendered config
@@ -96,15 +96,16 @@ pub struct Assembler {
     /// — restart rotates every rendered token; the op channel never
     /// carries token material.
     wfop_pepper: [u8; 32],
-    /// T13/M2: per-tenant uid/gid isolation policy (`None` = dev mode,
-    /// children run with host ids — production must configure a range).
-    isolation: Option<IsolationPolicy>,
-    /// H5-r2: tenants whose derived uid is claimed by ≥2 tenants in
-    /// the CURRENT desired set — recomputed every converge via
-    /// [`Self::sync_desired_tenants`]. `None` = never synced: with an
-    /// isolation policy configured, a collision verdict that was never
-    /// computed cannot be trusted — every tenant fails closed.
-    collided_tenants: std::sync::Mutex<Option<std::collections::BTreeSet<String>>>,
+    /// T13/M2: per-tenant uid/gid isolation (`None` = dev mode,
+    /// children run with host ids — production must configure a
+    /// range). `Err` = the configured registry could not be opened;
+    /// every tenant then fails closed.
+    uid_registry: Option<Result<of_securefs::UidRegistry, String>>,
+    /// The uid of every desired tenant, allocated from the registry by
+    /// [`Self::sync_desired_tenants`] once per converge. `None` = never
+    /// synced and `Some(Err)` = the registry failed: with isolation
+    /// configured either way every tenant fails closed.
+    tenant_uids: std::sync::Mutex<Option<Result<of_securefs::UidAllocation, String>>>,
     /// T17/F1: hot render inputs (vars + secrets), re-read per
     /// converge — never a startup snapshot.
     inputs: Arc<dyn RenderInputsProvider>,
@@ -162,26 +163,21 @@ pub struct Assembler {
     quotas: bool,
 }
 
-/// T13/M2: deterministic per-tenant uid/gid assignment from a
-/// configured range. `uid = base + fnv(tenant) % span`, gid = uid.
-/// Two tenants hashing to the same uid fail closed at assemble
-/// (collision), never silently sharing an identity.
-#[derive(Clone, Copy, Debug)]
+/// T13/M2: per-tenant uid/gid assignment from a configured range,
+/// gid = uid. Uids come from the persistent registry at
+/// `uid_registry` ([`of_securefs::UidRegistry`]): a tenant keeps the
+/// uid it was first given, and two distinct tenants never hold the
+/// same uid. The host is the registry's only writer; the provider and
+/// the container agent read the same file.
+#[derive(Clone, Debug)]
 pub struct IsolationPolicy {
     /// First allocatable uid/gid.
     pub base: u32,
     /// Range size — the uid space is `[base, base + span)`.
     pub span: u32,
-}
-
-impl IsolationPolicy {
-    /// Deterministic uid for `tenant` inside the range — delegates to
-    /// `of_securefs::tenant_uid` so the provider's socket peer gate
-    /// derives the SAME uid for the same tenant (one derivation, or
-    /// the two sides silently disagree).
-    fn uid_for(&self, tenant: &str) -> u32 {
-        of_securefs::tenant_uid(self.base, self.span, tenant)
-    }
+    /// Registry file (tenant -> uid), shared read-only with the
+    /// provider and the container agent.
+    pub uid_registry: std::path::PathBuf,
 }
 
 impl Assembler {
@@ -237,8 +233,8 @@ impl Assembler {
             extra_args,
             inputs,
             asset_sync,
-            isolation: None,
-            collided_tenants: std::sync::Mutex::new(None),
+            uid_registry: None,
+            tenant_uids: std::sync::Mutex::new(None),
             // T13/L3: per-process keyed pepper — secret values are
             // hashed `pepper || tenant || ref || value`, so a leaked
             // digest can never be used to dictionary-check secret
@@ -333,74 +329,89 @@ impl Assembler {
     /// T13/M2: enable per-tenant uid/gid isolation. Must be called
     /// before the first `assemble` — production startup requires it.
     pub fn with_isolation(mut self, policy: IsolationPolicy) -> Self {
-        self.isolation = Some(policy);
+        self.uid_registry = Some(
+            of_securefs::UidRegistry::new(policy.uid_registry, policy.base, policy.span)
+                .map_err(|e| e.to_string()),
+        );
         self
     }
 
-    /// H5-r2: recompute the colliding-tenant set from the CURRENT
-    /// desired set — called once per converge (and in tests). The
-    /// verdict is order-independent and identical to the provider's:
-    /// both sides run the same `of_securefs::colliding_tenants` over
-    /// the same tenant ids. Removal frees the uid automatically —
-    /// next converge's set no longer contains the deleted tenant.
+    /// Allocate (or look up) the uid of every tenant in the CURRENT
+    /// desired set — called once per converge, before any assembly.
+    /// New tenants are registered under the registry lock; registered
+    /// tenants keep their uid whatever else is in the set, so a newly
+    /// added tenant can never take an existing tenant's uid or make it
+    /// unavailable. Tenants that leave the set keep their uid reserved.
     pub fn sync_desired_tenants(&self, tenant_ids: &[String]) {
-        let Some(policy) = self.isolation else {
+        let Some(registry) = &self.uid_registry else {
             return;
         };
-        let collided = of_securefs::colliding_tenants(policy.base, policy.span, tenant_ids);
-        if !collided.is_empty() {
-            crate::metrics::registry().inc(
-                "of_host_isolation_uid_collisions",
-                &[],
-                collided.len() as f64,
-            );
-            let mut by_uid: std::collections::BTreeMap<u32, Vec<&String>> =
-                std::collections::BTreeMap::new();
-            for t in &collided {
-                by_uid.entry(policy.uid_for(t)).or_default().push(t);
-            }
-            for (uid, group) in &by_uid {
-                tracing::warn!(
-                    uid,
-                    tenants = ?group,
-                    "isolation uid collision — refusing ALL tenants in the group (order-independent)"
+        let verdict = match registry {
+            Err(e) => Err(format!("uid registry unusable: {e}")),
+            Ok(registry) => registry
+                .allocate(tenant_ids)
+                .map_err(|e| format!("uid registry {}: {e}", registry.path().display())),
+        };
+        match &verdict {
+            Ok(allocation) if !allocation.exhausted.is_empty() => {
+                crate::metrics::registry().inc(
+                    "of_host_isolation_uid_refusals",
+                    &[],
+                    allocation.exhausted.len() as f64,
+                );
+                tracing::error!(
+                    tenants = ?allocation.exhausted,
+                    "isolation uid range full — refusing tenants that hold no uid"
                 );
             }
+            Ok(_) => {}
+            Err(error) => {
+                crate::metrics::registry().inc(
+                    "of_host_isolation_uid_refusals",
+                    &[],
+                    tenant_ids.len() as f64,
+                );
+                tracing::error!(%error, "isolation uid registry failed — refusing every tenant");
+            }
         }
-        if let Ok(mut slot) = self.collided_tenants.lock() {
-            *slot = Some(collided);
+        if let Ok(mut slot) = self.tenant_uids.lock() {
+            *slot = Some(verdict);
         }
     }
 
-    /// Resolve the per-tenant uid for `tenant`; fails closed when the
-    /// tenant's uid is claimed by another desired tenant (collision
-    /// set is derived per converge — never first-come-first-served) or
-    /// when the desired set was never synced under an isolation policy
-    /// (a verdict that was never computed cannot be trusted).
+    /// Resolve the per-tenant uid for `tenant` from the allocation of
+    /// the last [`Self::sync_desired_tenants`]; fails closed when the
+    /// tenant holds no uid (range full, registry failed) or when the
+    /// desired set was never synced under an isolation policy.
     fn isolation_for(
         &self,
         tenant: &str,
     ) -> Result<Option<crate::spec::TenantIsolation>, AssembleError> {
-        let Some(policy) = self.isolation else {
+        if self.uid_registry.is_none() {
             return Ok(None);
-        };
-        let uid = policy.uid_for(tenant);
-        let collided = self.collided_tenants.lock().map_err(|_| {
-            AssembleError::Io(std::io::Error::new(
-                std::io::ErrorKind::Other,
-                "isolation collision set",
-            ))
-        })?;
-        let Some(collided) = &*collided else {
-            return Err(AssembleError::Isolation(format!(
-                "isolation desired set never synced — refusing {tenant}"
-            )));
-        };
-        if collided.contains(tenant) {
-            return Err(AssembleError::Isolation(format!(
-                "isolation uid {uid} collision: {tenant} shares uid with other desired tenants"
-            )));
         }
+        let uids = self
+            .tenant_uids
+            .lock()
+            .map_err(|_| AssembleError::Io(std::io::Error::other("isolation uid allocation")))?;
+        let allocation = match &*uids {
+            None => {
+                return Err(AssembleError::Isolation(format!(
+                    "isolation desired set never synced — refusing {tenant}"
+                )));
+            }
+            Some(Err(error)) => {
+                return Err(AssembleError::Isolation(format!(
+                    "{error} — refusing {tenant}"
+                )));
+            }
+            Some(Ok(allocation)) => allocation,
+        };
+        let Some(&uid) = allocation.uids.get(tenant) else {
+            return Err(AssembleError::Isolation(format!(
+                "isolation uid range full: {tenant} holds no uid"
+            )));
+        };
         Ok(Some(crate::spec::TenantIsolation { uid, gid: uid }))
     }
 

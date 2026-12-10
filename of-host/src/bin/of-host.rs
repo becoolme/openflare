@@ -371,10 +371,11 @@ async fn run_async(
     );
     // T13/M2: `[isolation]` — per-tenant uid/gid; requires euid 0 at
     // launch (the launcher fails closed otherwise — see launch.rs).
-    if let Some(iso) = config.isolation {
+    if let Some(iso) = &config.isolation {
         assembler = assembler.with_isolation(of_host::assemble::IsolationPolicy {
             base: iso.base,
             span: iso.span,
+            uid_registry: iso.uid_registry.clone(),
         });
     }
     // W6: workflow-storage deletion endpoint lives on this same

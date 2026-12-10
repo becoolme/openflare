@@ -105,11 +105,11 @@ pub struct ProviderConfig {
     /// of-host's `[isolation]`. When set, each tenant socket is
     /// bound world-connectable (`0666`) inside a traverse-only
     /// (`0711`) `listenerDir`, and every accepted connection is
-    /// gated by SO_PEERCRED: the peer uid must equal
-    /// `of_securefs::tenant_uid(base, span, tenant)` — the SAME
-    /// derivation the host uses to setuid the tenant's workerd.
-    /// base/span MUST equal the host's values — a mismatch rejects
-    /// every tenant connection (fail closed, loud). Absent → the
+    /// gated by SO_PEERCRED: the peer uid must equal the tenant's uid
+    /// in the `uidRegistry` file the host allocates into — the SAME
+    /// uid the host setuids the tenant's workerd to. base/span and
+    /// the registry path MUST equal the host's values; a tenant not
+    /// yet in the registry gets no listener (fail closed). Absent → the
     /// shared-uid model: `0700` dir + `0600` sockets, peer uid must
     /// equal the provider's own euid.
     #[serde(default)]
@@ -227,15 +227,18 @@ fn default_email_timeout_ms() -> u64 {
 }
 
 /// T13/M2: `[isolation]` — uid/gid assignment range (mirrors
-/// `of-host::config::IsolationConfig`; both derive tenant uids via
-/// `of_securefs::tenant_uid`).
-#[derive(Clone, Copy, Debug, Deserialize)]
+/// `of-host::config::IsolationConfig`; tenant uids are read from the
+/// registry the host writes, `of_securefs::UidRegistry`).
+#[derive(Clone, Debug, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct IsolationConfig {
     /// First allocatable tenant uid/gid.
     pub base: u32,
     /// Range size — uids are `[base, base + span)`.
     pub span: u32,
+    /// Absolute path of the host's tenant -> uid registry file (the
+    /// host's `isolation.uidRegistry`). Read only.
+    pub uid_registry: std::path::PathBuf,
 }
 
 fn default_cursor_secret_env() -> String {
@@ -662,6 +665,9 @@ impl ProviderConfig {
         if let Some(iso) = &self.isolation {
             if iso.base == 0 || iso.span == 0 || iso.base.checked_add(iso.span).is_none() {
                 return Err(ConfigError::Invalid("isolation.base/span"));
+            }
+            if !iso.uid_registry.is_absolute() {
+                return Err(ConfigError::Invalid("isolation.uidRegistry"));
             }
         }
         Ok(())
