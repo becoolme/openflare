@@ -185,6 +185,21 @@ fn catalog_documents_resource_and_control_plane_flags() {
             ],
         ),
         ("containers templates", &["--profile"]),
+        (
+            "containers source connect",
+            &[
+                "--installation",
+                "--repo",
+                "--branch",
+                "--root",
+                "--dockerfile",
+                "--target",
+                "--build-arg",
+                "--profile",
+            ],
+        ),
+        ("containers source show", &["--profile"]),
+        ("containers source disconnect", &["--profile"]),
     ];
     for (command, flags) in expected {
         let spec = commands
