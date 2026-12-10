@@ -955,6 +955,48 @@ impl IngressState {
     pub fn set_routes(&self, table: RouteTable) {
         self.routes.store(Arc::new(table));
     }
+
+    /// Converge-time publication (issue #411).
+    ///
+    /// `served`/`verified` are the snapshot pair [`RouteTable::from_snapshot`]
+    /// takes. `routes_ready` answers whether a tenant's currently
+    /// expected generation is live: when it is not, that tenant's
+    /// PREVIOUS worker routes stay published — a new hostname never
+    /// goes live before the generation that serves it, and a switch
+    /// that latches `SwitchFailed` leaves the old table in place.
+    /// Container routes and tenants without workers are published as
+    /// they converge (no worker readiness applies).
+    pub fn publish_converged_routes(
+        &self,
+        served: &snapshot_protocol::compute_desired::ComputeDesired,
+        verified: &snapshot_protocol::compute_desired::ComputeDesired,
+        preview_domain: Option<&str>,
+        routes_ready: impl Fn(&str) -> bool,
+    ) {
+        let next = RouteTable::from_snapshot(served, verified, preview_domain);
+        self.publish_routes(next, |tenant_id| {
+            served
+                .tenants
+                .iter()
+                .find(|t| t.tenant_id == tenant_id)
+                .is_some_and(|t| !t.workers.is_empty() && !routes_ready(tenant_id))
+        });
+    }
+
+    /// Publish `next`, holding back the worker routes of every tenant
+    /// `hold_back` names (see [`RouteTable::publish_when_ready`]). The
+    /// swap itself is atomic: a request sees either the previous table
+    /// or the merged one, never a half-written map.
+    pub fn publish_routes(&self, next: RouteTable, hold_back: impl Fn(&str) -> bool) {
+        let previous = self.routes.load_full();
+        let merged = RouteTable::publish_when_ready(&previous, next, hold_back);
+        self.routes.store(Arc::new(merged));
+    }
+
+    /// Currently published route table — diagnostics and tests.
+    pub fn route_table(&self) -> Arc<RouteTable> {
+        self.routes.load_full()
+    }
 }
 
 /// Copy a set-once value into a rebuilt [`IngressState`] (the

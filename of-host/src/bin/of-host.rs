@@ -7,8 +7,9 @@
 //!    (signature/revision/scope/expiry — verification lives in
 //!    `snapshot-protocol`, never re-implemented here). A host with no
 //!    valid snapshot refuses to start.
-//! 4. Assembler + `SupervisorHost` converge tenants; ingress route
-//!    table swaps atomically.
+//! 4. Assembler + `SupervisorHost` converge tenants; each tenant's
+//!    ingress routes go live only once its generation is ready (a
+//!    switching or `SwitchFailed` tenant keeps its previous routes).
 //! 5. Poll loop: snapshot reload → converge → route swap. Reload
 //!    failures keep the last good snapshot (logged, never fatal).
 //! 6. SIGTERM/SIGINT → stop accepting ingress requests → per-tenant
@@ -22,7 +23,6 @@ use of_host::assemble::Assembler;
 use of_host::config::HostConfig;
 use of_host::desired::{DesiredSource, HostDesiredStore};
 use of_host::ingress::{self, IngressState};
-use of_host::route::RouteTable;
 use of_host::supervisor::{SupervisorDeps, SupervisorHost, TenantRegistry};
 use of_provider::FileDesiredStore;
 use std::path::PathBuf;
@@ -741,6 +741,7 @@ async fn run_async(
         .network_ingress_dir
         .clone()
         .map(|dir| of_host::network_ingress::NetworkIngress::new(dir, ingress_state.clone()));
+    let route_wake = std::sync::Arc::new(tokio::sync::Notify::new());
     let ctx = ConvergeCtx {
         assignment_file: config.desired.assignment_file.as_deref(),
         container_provisioner,
@@ -751,6 +752,9 @@ async fn run_async(
         // disabled (every preview host 404s).
         preview_domain: preview_routing.as_ref().map(|r| r.domain.clone()),
         network_ingress,
+        // Issue #411: an install fires this so withheld routes publish
+        // at readiness, not on the next reload tick.
+        route_wake: route_wake.clone(),
     };
     // T34f2/R1: startup-only orphan sweep — at this point the process
     // provably owns NO children, so a verified workerd whose owning
@@ -933,6 +937,13 @@ async fn run_async(
                     config.render.quotas,
                 );
             }
+            // Issue #411: a generation installed between ticks may have
+            // made routes the converger held back publishable. Republish
+            // now (no snapshot reload — this is the same desired) instead
+            // of leaving them withheld until the next tick.
+            _ = route_wake.notified() => {
+                converge_once(&mut host, desired_source2.as_ref(), &assembler, &ingress_state, &ctx, Duration::ZERO);
+            }
             _ = sigterm.recv() => break,
             _ = sigint.recv() => break,
         }
@@ -968,6 +979,10 @@ struct ConvergeCtx<'a> {
     preview_domain: Option<String>,
     /// Container -> Worker per-network sockets (`render.networkIngressDir`).
     network_ingress: Option<of_host::network_ingress::NetworkIngress>,
+    /// Issue #411: fired by a tenant actor when a generation installs,
+    /// so the converge loop republishes routes held back during the
+    /// switch without waiting for the next reload tick.
+    route_wake: std::sync::Arc<tokio::sync::Notify>,
 }
 
 /// Reload-visible convergence: verified snapshot → supervisor specs +
@@ -1049,6 +1064,9 @@ fn converge_once(
             // so status.assigned never outruns the supervisor (T15/R2).
             let converge_at = std::time::Instant::now();
             let outcome = host.converge(&effective, assembler);
+            // Issue #411: runtimes created by this converge (new
+            // tenants) must also fire the route-republish wake.
+            host.attach_route_wake(ctx.route_wake.clone());
             let converge_elapsed = converge_at.elapsed();
             {
                 let mut st = ctx.status.write().unwrap_or_else(|e| e.into_inner());
@@ -1073,11 +1091,17 @@ fn converge_once(
             // Worker routes follow this pod's assignment; container routes
             // come from the full verified snapshot (container-only tenants
             // are never in an assignment) — see `RouteTable::from_snapshot`.
-            ingress_state.set_routes(RouteTable::from_snapshot(
+            // Issue #411: a tenant's new routes go live only after the
+            // generation serving them is ready; until then (and after a
+            // latched SwitchFailed) the previously published table stays,
+            // so traffic can never reach the old generation on a new
+            // hostname or 404 a route the old generation still serves.
+            ingress_state.publish_converged_routes(
                 &effective,
                 &desired,
                 ctx.preview_domain.as_deref(),
-            ));
+                |tenant_id| host.routes_ready(tenant_id),
+            );
             if let Some(network_ingress) = &ctx.network_ingress {
                 network_ingress.apply(of_host::network_ingress::NetworkRoutes::from_desired(
                     &effective,

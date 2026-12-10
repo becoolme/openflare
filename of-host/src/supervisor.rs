@@ -577,6 +577,12 @@ pub struct TenantRuntime {
     /// Wakes the actor when the gate changes so a structural backoff does
     /// not delay the re-evaluation.
     pub gate_notify: Notify,
+    /// Issue #411: converge-loop wake for hostname-route publication.
+    /// The actor fires it once a generation installs, so routes held
+    /// back while the switch was in flight publish at readiness
+    /// instead of on the next reload tick. Unset in unit tests / any
+    /// host that does not publish routes.
+    route_wake: std::sync::OnceLock<Arc<Notify>>,
 }
 
 impl TenantRuntime {
@@ -613,7 +619,22 @@ impl TenantRuntime {
             alarm_gate: std::sync::Mutex::new(None),
             alarm_wake_grace_ms: AtomicU64::new(60_000),
             gate_notify: Notify::new(),
+            route_wake: std::sync::OnceLock::new(),
         })
+    }
+
+    /// Issue #411: register the converge loop's route-republish wake.
+    /// Set once; later registrations are ignored.
+    pub fn set_route_wake(&self, wake: Arc<Notify>) {
+        let _ = self.route_wake.set(wake);
+    }
+
+    /// Actor write side: a generation install may have made routes the
+    /// converger held back publishable.
+    pub(crate) fn notify_route_wake(&self) {
+        if let Some(wake) = self.route_wake.get() {
+            wake.notify_one();
+        }
     }
 
     /// Scale-to-zero: record a request arrival (ingress, before slot
@@ -3473,6 +3494,9 @@ impl Actor {
         self.runtime
             .set_serving_digest(live.spec.config_digest.clone());
         self.runtime.mark_served();
+        // Issue #411: a generation that was switching is now the serving
+        // one — let the converge loop publish the routes it held back.
+        self.runtime.notify_route_wake();
         self.runtime.set_active_pid(live.pid);
         // MIG-4: publish which desired workers this generation does
         // NOT serve (empty for a full generation) — readyz reports
@@ -9375,6 +9399,49 @@ impl SupervisorHost {
             supervisors: std::collections::HashMap::new(),
             applied: std::collections::HashMap::new(),
             deletion_presence_rev: std::collections::BTreeMap::new(),
+        }
+    }
+
+    /// Issue #411: may this tenant's routes for the CURRENT expected
+    /// spec go live? True only once the generation serving it is live:
+    ///
+    /// - `Ready` with a live generation whose serving digest equals the
+    ///   digest the converger last enqueued. During a switch the state
+    ///   stays `Ready` (the old generation keeps serving), so the
+    ///   digest comparison is what holds new routes back; a latched
+    ///   `SwitchFailed` never matches either.
+    /// - `Hibernated`/`Waking` have no old generation to misroute to:
+    ///   the wake path launches the newest desired, and withholding the
+    ///   routes would make the tenant unreachable (nothing would ever
+    ///   wake it).
+    ///
+    /// Every other state (starting, crashed, circuit open, draining)
+    /// answers `false` — the previous route table stays published.
+    pub fn routes_ready(&self, tenant_id: &str) -> bool {
+        let Some(runtime) = self.registry.get(tenant_id) else {
+            return false;
+        };
+        match runtime.state() {
+            TenantState::Hibernated | TenantState::Waking => true,
+            TenantState::Ready => {
+                runtime.serving()
+                    && matches!(
+                        (runtime.serving_digest(), runtime.expected_digest()),
+                        (Some(serving), Some(expected)) if serving == expected
+                    )
+            }
+            _ => false,
+        }
+    }
+
+    /// Issue #411: attach the converge loop's route-republish wake to
+    /// every tenant runtime that exists now. Called after each converge
+    /// so runtimes created by that converge are covered too.
+    pub fn attach_route_wake(&self, wake: Arc<tokio::sync::Notify>) {
+        for tenant_id in self.registry.tenant_ids() {
+            if let Some(runtime) = self.registry.get(&tenant_id) {
+                runtime.set_route_wake(wake.clone());
+            }
         }
     }
 
