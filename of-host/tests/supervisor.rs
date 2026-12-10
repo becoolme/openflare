@@ -1086,6 +1086,14 @@ async fn empty_tenant_converges_as_explicit_empty_state() {
     let outcome = host.converge(&desired, &assembler);
     assert_eq!(outcome.applied, vec!["t-empty".to_string()]);
     assert!(outcome.failed.is_empty(), "empty state is not a failure");
+    // A steady zero-worker tenant is not re-reported every tick — that
+    // used to log `converged` once per second forever (issue #396).
+    let again = host.converge(&desired, &assembler);
+    assert!(
+        again.applied.is_empty(),
+        "unchanged empty tenant must not be re-applied"
+    );
+    assert_eq!(again.unchanged, vec!["t-empty".to_string()]);
     // Give the (non-existent) launcher a moment to misbehave — nothing
     // should spawn for a zero-worker tenant.
     tokio::time::sleep(Duration::from_millis(300)).await;
