@@ -40,10 +40,10 @@ pub struct SupervisorConfig {
     /// are host-only input to image preparation, never tenant-visible config.
     pub registry_credential_dir: Option<PathBuf>,
     pub upstream_path: PathBuf,
-    /// Optional per-tenant uid isolation range shared with of-host.
-    /// `(base, span)`; gid equals uid. The workerd-facing socket is chowned
-    /// to exactly that tenant identity and the socket root is 0711.
-    pub isolation: Option<(u32, u32)>,
+    /// Optional per-tenant uid isolation shared with of-host; gid equals
+    /// uid. The workerd-facing socket is chowned to exactly that tenant
+    /// identity and the socket root is 0711.
+    pub isolation: Option<IsolationConfig>,
     pub scan_interval: Duration,
     pub max_tenants: usize,
     pub max_connections_per_tenant: usize,
@@ -79,6 +79,17 @@ pub struct SupervisorConfig {
     pub max_concurrent_image_pulls: usize,
 }
 
+/// Per-tenant uid isolation: the range and the tenant -> uid registry
+/// of-host allocates into (`of_securefs::UidRegistry`). The supervisor
+/// only reads the registry; a tenant the host has not registered yet is
+/// not provisioned.
+#[derive(Clone, Debug)]
+pub struct IsolationConfig {
+    pub base: u32,
+    pub span: u32,
+    pub uid_registry: PathBuf,
+}
+
 impl SupervisorConfig {
     pub fn validate(&self) -> Result<(), String> {
         for (name, path) in [
@@ -110,8 +121,16 @@ impl SupervisorConfig {
         if self.max_connections_per_tenant == 0 {
             return Err("max connections per tenant must be greater than zero".to_string());
         }
-        if self.isolation.is_some_and(|(_, span)| span == 0) {
-            return Err("isolation uid span must be greater than zero".to_string());
+        if let Some(isolation) = &self.isolation {
+            if isolation.span == 0 {
+                return Err("isolation uid span must be greater than zero".to_string());
+            }
+            if isolation.base.checked_add(isolation.span).is_none() {
+                return Err("isolation uid range overflows".to_string());
+            }
+            if !isolation.uid_registry.is_absolute() {
+                return Err("isolation uid registry must be an absolute path".to_string());
+            }
         }
         if self.policy_runtime.trim().is_empty() {
             return Err("policy runtime must not be empty".to_string());
@@ -513,6 +532,10 @@ impl ImagePullCoordinator {
 
 pub struct Supervisor {
     config: SupervisorConfig,
+    /// Last successfully read isolation registry (tenant -> uid). Entries
+    /// never change once written, so on a failed read the previous map is
+    /// still exact for every tenant it holds.
+    tenant_uids: BTreeMap<String, u32>,
     tenants: BTreeMap<String, TenantRuntime>,
     image_pull_permits: Arc<Semaphore>,
     image_pull_coordinator: ImagePullCoordinator,
@@ -524,6 +547,7 @@ impl Supervisor {
         let image_pull_permits = Arc::new(Semaphore::new(config.max_concurrent_image_pulls));
         Ok(Self {
             config,
+            tenant_uids: BTreeMap::new(),
             tenants: BTreeMap::new(),
             image_pull_permits,
             image_pull_coordinator: ImagePullCoordinator::default(),
@@ -683,10 +707,14 @@ impl Supervisor {
         config.max_connections = self.config.max_connections_per_tenant;
         config.upstream_connect_timeout = self.config.upstream_connect_timeout;
         config.shutdown_timeout = self.config.shutdown_timeout;
-        config.socket_owner = self.config.isolation.map(|(base, span)| {
-            let uid = of_securefs::tenant_uid(base, span, &provision.tenant_id);
-            (uid, uid)
-        });
+        if self.config.isolation.is_some() {
+            let uid = self
+                .tenant_uids
+                .get(&provision.tenant_id)
+                .copied()
+                .ok_or_else(|| "tenant holds no isolation uid".to_string())?;
+            config.socket_owner = Some((uid, uid));
+        }
         config.policy = Some(policy);
         if provision.reaper || self.config.lease_watch.is_some() {
             let control = if provision.reaper {
@@ -888,12 +916,26 @@ impl Supervisor {
         }
 
         let mut desired = report.desired;
-        if let Some((base, span)) = self.config.isolation {
-            let ids: Vec<String> = desired.keys().cloned().collect();
-            for tenant in of_securefs::colliding_tenants(base, span, &ids) {
-                tracing::warn!(tenant = %tenant, "container tenant uid collision; refusing provisioning");
-                desired.remove(&tenant);
+        if let Some(isolation) = &self.config.isolation {
+            match of_securefs::UidRegistry::new(
+                isolation.uid_registry.clone(),
+                isolation.base,
+                isolation.span,
+            )
+            .and_then(|registry| registry.load())
+            {
+                Ok(uids) => self.tenant_uids = uids,
+                Err(error) => {
+                    tracing::warn!(error = %error, "isolation uid registry unreadable; keeping last read");
+                }
             }
+            desired.retain(|tenant, _| {
+                let registered = self.tenant_uids.contains_key(tenant);
+                if !registered {
+                    tracing::warn!(tenant = %tenant, "container tenant holds no isolation uid yet; not provisioning");
+                }
+                registered
+            });
         }
         for (tenant, reason) in image_credential_conflicts(&desired) {
             tracing::warn!(tenant = %tenant, reason = %reason, "container tenant registry credential authority conflict");
@@ -1520,6 +1562,57 @@ mod tests {
         let reaper = agent.reaper.expect("lease watch must enable reaper");
         assert!(reaper.control.is_none());
         assert!(reaper.lease_watch.is_some());
+    }
+
+    #[test]
+    fn isolation_socket_owner_comes_from_the_uid_registry() {
+        let root = of_securefs::ShortRoot::new("of-agent-uids").unwrap();
+        let mut config = test_config(root.path());
+        let isolation = IsolationConfig {
+            base: 60_000,
+            span: 2_000,
+            uid_registry: root.path().join("uids").join("registry"),
+        };
+        config.isolation = Some(isolation.clone());
+        let mut bad = config.clone();
+        bad.isolation = Some(IsolationConfig {
+            uid_registry: PathBuf::from("relative/registry"),
+            ..isolation.clone()
+        });
+        assert!(bad.validate().is_err());
+
+        let host = of_securefs::UidRegistry::new(
+            isolation.uid_registry.clone(),
+            isolation.base,
+            isolation.span,
+        )
+        .unwrap();
+        let allocation = host.allocate(&["tenant:alpha".to_string()]).unwrap();
+        let mut supervisor = Supervisor::new(config).unwrap();
+        supervisor.tenant_uids = host.load().unwrap();
+        let digest = format!("sha256:{}", "d".repeat(64));
+        let provision = |tenant: &str| TenantProvision {
+            tenant_id: tenant.to_string(),
+            image_digests: BTreeSet::from([digest.clone()]),
+            image_references: BTreeMap::from([(
+                digest.clone(),
+                format!("registry.example/app@{digest}"),
+            )]),
+            image_credentials: BTreeMap::new(),
+            image_resource_ceilings: BTreeMap::new(),
+            container_instance_quotas: BTreeMap::new(),
+            reaper: false,
+        };
+
+        let uid = allocation.uids["tenant:alpha"];
+        let agent = supervisor
+            .agent_config(&provision("tenant:alpha"), None)
+            .unwrap();
+        assert_eq!(agent.socket_owner, Some((uid, uid)));
+        // A tenant the host has not registered gets no socket owner.
+        assert!(supervisor
+            .agent_config(&provision("tenant:beta"), None)
+            .is_err());
     }
 
     #[test]

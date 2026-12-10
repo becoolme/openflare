@@ -119,32 +119,59 @@ pub fn cleanup_socket(dir: &std::path::Path, tenant_id: &str) {
     let _ = std::fs::remove_file(crate::unixsock::socket_path(dir, tenant_id));
 }
 
-/// H5-r2: split `wanted` into `(serveable, collided)` under an
-/// isolation range `(base, span)`. Every tenant in a uid-colliding
-/// group is withheld from binding — the group as a whole fails closed
-/// on BOTH sides (the host refuses to launch the same tenants via the
-/// same `of_securefs::colliding_tenants` over the same desired set).
-///
-/// Feeding `serveable` into [`ListenerSet::reconcile`] also unbinds a
-/// previously-live tenant that just became colliding (it is absent
-/// from wanted → drained + socket unlinked), and rebinds the survivor
-/// automatically once the collision resolves — no special-casing in
-/// the reconcile loop. When `isolation` is `None` every tenant is
-/// serveable (no uid semantics exist to collide over).
-pub fn partition_colliding(
-    isolation: Option<(u32, u32)>,
+/// Tenant isolation uids as the provider sees them: the tenant -> uid
+/// map of the registry the host allocates into
+/// (`of_securefs::UidRegistry`). The provider only ever reads it, so
+/// its SO_PEERCRED gate expects exactly the uid the host setuids the
+/// tenant's workerd to.
+#[derive(Debug)]
+pub struct TenantUids {
+    registry: of_securefs::UidRegistry,
+    current: std::sync::Mutex<std::collections::BTreeMap<String, u32>>,
+}
+
+impl TenantUids {
+    /// Empty until the first successful [`Self::refresh`] — every
+    /// tenant is withheld until then.
+    pub fn new(registry: of_securefs::UidRegistry) -> Self {
+        Self {
+            registry,
+            current: Default::default(),
+        }
+    }
+
+    /// Re-read the registry. On error the last successfully read map
+    /// is kept: registry entries never change once written, so it is
+    /// still exact for every tenant it holds, and tenants registered
+    /// since stay withheld until a read succeeds.
+    pub fn refresh(&self) -> std::io::Result<()> {
+        let map = self.registry.load()?;
+        if let Ok(mut current) = self.current.lock() {
+            *current = map;
+        }
+        Ok(())
+    }
+
+    /// The registered uid of `tenant`, if any.
+    pub fn uid(&self, tenant: &str) -> Option<u32> {
+        self.current.lock().ok()?.get(tenant).copied()
+    }
+}
+
+/// Split `wanted` into `(serveable, unregistered)`. Under
+/// `[isolation]` a tenant is serveable only once the host has
+/// registered its uid — without one there is no uid to gate its
+/// socket on, so it gets no listener until a later reconcile finds it
+/// registered (the host registers every desired tenant before it
+/// launches any). When `isolation` is `None` every tenant is serveable.
+pub fn partition_registered(
+    isolation: Option<&TenantUids>,
     wanted: &[String],
 ) -> (Vec<String>, std::collections::BTreeSet<String>) {
-    let Some((base, span)) = isolation else {
+    let Some(uids) = isolation else {
         return (wanted.to_vec(), Default::default());
     };
-    let collided = of_securefs::colliding_tenants(base, span, wanted);
-    (
-        wanted
-            .iter()
-            .filter(|t| !collided.contains(*t))
-            .cloned()
-            .collect(),
-        collided,
-    )
+    let (serveable, unregistered): (Vec<String>, Vec<String>) =
+        wanted.iter().cloned().partition(|t| uids.uid(t).is_some());
+    (serveable, unregistered.into_iter().collect())
 }

@@ -110,12 +110,13 @@ pub struct HostConfig {
     pub cache_upper: Option<CacheUpperConfig>,
     /// T13/M2: `[isolation]` — per-tenant uid/gid process isolation.
     /// Presence enables `Assembler::with_isolation`: tenant workerd
-    /// children setuid to `of_securefs::tenant_uid(base, span,
-    /// tenantId)` at launch — requires the host process to run as
-    /// euid 0 (setuid/setgid), so deployments that run the container
-    /// non-root MUST leave this unset. The provider authenticates
-    /// connecting peers with the SAME derivation (`[isolation]`
-    /// in of-provider.toml must carry identical base/span).
+    /// children setuid to the tenant's uid from the `uidRegistry`
+    /// file (`of_securefs::UidRegistry`) at launch — requires the host
+    /// process to run as euid 0 (setuid/setgid), so deployments that
+    /// run the container non-root MUST leave this unset. The provider
+    /// authenticates connecting peers against the SAME registry
+    /// (`[isolation]` in of-provider.toml must carry identical
+    /// base/span and the same `uidRegistry` path).
     #[serde(default)]
     pub isolation: Option<IsolationConfig>,
     /// Scale to zero (host-local; NOT part of the signed snapshot or
@@ -532,13 +533,20 @@ impl S2zAutoConfig {
 
 /// T13/M2: `[isolation]` — uid/gid assignment range for per-tenant
 /// process isolation (see `HostConfig::isolation`).
-#[derive(Clone, Copy, Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct IsolationConfig {
     /// First allocatable tenant uid/gid (gid == uid per tenant).
     pub base: u32,
     /// Range size — uids are `[base, base + span)`.
     pub span: u32,
+    /// Absolute path of the tenant -> uid registry file. The host
+    /// allocates uids into it (creating it and its directory, `0755`,
+    /// when missing); of-provider and of-container-agent-supervisor
+    /// must be pointed at the SAME file and only read it. Keep it on
+    /// persistent storage: a tenant keeps its uid only as long as the
+    /// file does.
+    pub uid_registry: PathBuf,
 }
 
 /// A4: shared upper cache tier wiring. The URL itself comes from the process
@@ -2453,6 +2461,9 @@ impl HostConfig {
         if let Some(iso) = &self.isolation {
             if iso.base == 0 || iso.span == 0 || iso.base.checked_add(iso.span).is_none() {
                 return Err(ConfigError::Parse("isolation.base/span"));
+            }
+            if !iso.uid_registry.is_absolute() {
+                return Err(ConfigError::Parse("isolation.uidRegistry"));
             }
         }
         check_emit_mode(&self.render.mode, DEV_STUB_ENABLED)?;

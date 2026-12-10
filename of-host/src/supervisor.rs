@@ -8666,9 +8666,10 @@ impl TenantRegistry {
 /// Per-tenant assembly abstraction — turns a desired tenant fragment into
 /// a launch spec (the concrete implementation is [`crate::assemble`]).
 pub trait TenantAssembler: Send + Sync {
-    /// H5-r2: refresh the per-desired-set uid collision verdict.
-    /// Called once per converge BEFORE any tenant assembly — default
-    /// no-op so non-isolating assemblers need no state.
+    /// Allocate the isolation uid of every desired tenant (see
+    /// `of_securefs::UidRegistry`). Called once per converge BEFORE any
+    /// tenant assembly — default no-op so non-isolating assemblers
+    /// need no state.
     fn sync_desired_tenants(&self, _tenant_ids: &[String]) {}
 
     /// Render + materialize one generation for `tenant`.
@@ -8783,9 +8784,9 @@ impl SupervisorHost {
         // while secrets are broken (a second "received ≠ loaded" lie).
         // Instead every tenant's expected spec is bound to a sentinel
         // it can never match, with the typed reason surfaced.
-        // H5-r2: uid-collision verdict is a SET property — recomputed
-        // every converge so a deleted tenant frees its uid and the
-        // refusal set matches the provider's exactly.
+        // Register every desired tenant's isolation uid before any
+        // assembly, so new tenants are in the registry the provider
+        // and container agent read before they are launched.
         assembler.sync_desired_tenants(
             &desired
                 .tenants

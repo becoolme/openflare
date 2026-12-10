@@ -9,14 +9,18 @@
 //!   checks (real dir, owned by our euid, mode `0700`).
 //! - [`socket_path`]: `<dir>/<enc(segment)>.sock` helper shared by the
 //!   provider listener layout and of-host's per-tenant socket naming.
+//! - [`UidRegistry`]: persistent, collision-free tenant -> uid allocation
+//!   for per-tenant process isolation.
 //! - [`atomic_write`]: write-temp-fsync-rename file updates used by the
 //!   bundle cache and config materialization.
 
 pub mod limits;
 pub mod secret;
+pub mod uid_registry;
 pub use secret::{
     load_service_secret, parse_service_secret, SecretError, SecretPurpose, ServiceSecret,
 };
+pub use uid_registry::{UidAllocation, UidRegistry};
 
 use std::io;
 use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt};
@@ -103,13 +107,13 @@ pub fn socket_file_name(segment: &str) -> String {
     hashed
 }
 
-/// Deterministic per-tenant uid inside `[base, base + span)` — THE
-/// derivation shared by of-host's launch isolation (which setuids
-/// the workerd child) and of-provider's socket peer gate (which
-/// verifies the connecting peer is exactly that uid). FNV-1a —
-/// stable across processes and versions; a uid claimed by two
-/// tenants must be rejected upstream (host's isolation_map), never
-/// silently shared.
+/// Preferred per-tenant uid inside `[base, base + span)` (FNV-1a of the
+/// tenant id, stable across processes and versions). This is NOT the
+/// uid a tenant runs as: distinct tenant ids can map to the same value.
+/// The authoritative assignment is [`UidRegistry`], which hands out
+/// this value when no other registered tenant holds it (so tenants
+/// that never collided keep the uid they had before the registry
+/// existed) and otherwise probes to a free uid.
 pub fn tenant_uid(base: u32, span: u32, tenant: &str) -> u32 {
     let mut h: u64 = 0xcbf29ce484222325;
     for b in tenant.as_bytes() {
@@ -117,36 +121,6 @@ pub fn tenant_uid(base: u32, span: u32, tenant: &str) -> u32 {
         h = h.wrapping_mul(0x100000001b3);
     }
     base + (h % span as u64) as u32
-}
-
-/// H5-r2: tenants whose derived uid is claimed by two or more tenants
-/// in the CURRENT desired set. The answer is a SET property — every
-/// tenant in a colliding group must be refused on BOTH sides (host
-/// declines to launch the workerd, provider declines to bind the
-/// listener), independent of iteration order. First-come-first-served
-/// is wrong twice over: it lets a survivor keep a uid another tenant
-/// also claims (that survivor's workerd can then dial the refused
-/// tenant's socket), and it makes the verdict depend on map order.
-/// Both binaries call this one helper — never reimplement per side.
-pub fn colliding_tenants(
-    base: u32,
-    span: u32,
-    tenants: &[String],
-) -> std::collections::BTreeSet<String> {
-    let mut by_uid: std::collections::BTreeMap<u32, Vec<&String>> =
-        std::collections::BTreeMap::new();
-    for tenant in tenants {
-        by_uid
-            .entry(tenant_uid(base, span, tenant))
-            .or_default()
-            .push(tenant);
-    }
-    by_uid
-        .into_values()
-        .filter(|group| group.len() > 1)
-        .flatten()
-        .cloned()
-        .collect()
 }
 
 /// Validate that `dir` is a real directory owned by our euid with mode
@@ -616,63 +590,6 @@ pub fn remove_stale_socket(path: &Path) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    // ---- H5-r2: set-derived uid collision verdicts ----
-
-    fn ids(tenants: &[&str]) -> Vec<String> {
-        tenants.iter().map(|t| t.to_string()).collect()
-    }
-
-    /// Brute-force a real colliding pair inside a realistic range —
-    /// keeps the test honest instead of only exercising span=1.
-    fn colliding_pair(base: u32, span: u32) -> (String, String) {
-        let mut seen = std::collections::HashMap::new();
-        for i in 0..(span as u64 * 4) {
-            let t = format!("tenant-{i}");
-            let uid = tenant_uid(base, span, &t);
-            if let Some(other) = seen.insert(uid, t.clone()) {
-                return (other, t);
-            }
-        }
-        panic!("no collision found in span {span}");
-    }
-
-    #[test]
-    fn colliding_tenants_span_one_refuses_everyone() {
-        // span=1: every tenant derives the same uid — ALL are refused,
-        // never a first-come winner.
-        let wanted = ids(&["ta", "tb", "tc"]);
-        let collided = colliding_tenants(60_000, 1, &wanted);
-        assert_eq!(collided.len(), 3);
-        // Order-independent: reversed input, same verdict.
-        let mut rev = wanted.clone();
-        rev.reverse();
-        assert_eq!(collided, colliding_tenants(60_000, 1, &rev));
-    }
-
-    #[test]
-    fn colliding_tenants_real_pair_only() {
-        let (a, b) = colliding_pair(60_000, 2_000);
-        let mut wanted = ids(&["solo-1", "solo-2", "solo-3"]);
-        wanted.push(a.clone());
-        wanted.push(b.clone());
-        let collided = colliding_tenants(60_000, 2_000, &wanted);
-        assert_eq!(collided, [a.clone(), b.clone()].into_iter().collect());
-        // Reversed order → identical verdict.
-        let mut rev = wanted.clone();
-        rev.reverse();
-        assert_eq!(collided, colliding_tenants(60_000, 2_000, &rev));
-        // Removing one of the pair frees the survivor.
-        let reduced = ids(&["solo-1", "solo-2", "solo-3", a.as_str()]);
-        assert!(colliding_tenants(60_000, 2_000, &reduced).is_empty());
-    }
-
-    #[test]
-    fn colliding_tenants_empty_when_all_distinct() {
-        let wanted = ids(&["alpha", "beta", "gamma"]);
-        assert!(colliding_tenants(60_000, 2_000, &wanted).is_empty());
-        assert!(colliding_tenants(60_000, 2_000, &[]).is_empty());
-    }
 
     #[test]
     fn round_trip_and_injection_safety() {

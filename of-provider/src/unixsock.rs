@@ -125,9 +125,9 @@ impl axum::serve::Listener for PeerGuardListener {
 ///
 /// `expected_uid = Some(uid)` — isolation mode (T13/M2): the dir is
 /// `0711` (traverse, never list), the socket `0666`, and accepted
-/// peers must carry exactly `uid` — pass
-/// `of_securefs::tenant_uid(iso.base, iso.span, tenant_id)` so the
-/// gate derives the SAME uid the host setuids the tenant to.
+/// peers must carry exactly `uid` — pass the tenant's uid from the
+/// host's registry (`listeners::TenantUids`) so the gate expects the
+/// SAME uid the host setuids the tenant to.
 /// `None` — shared-uid model: `0700` dir + `0600` socket, peers must
 /// equal our own euid (pod-uid deployments).
 pub fn bind_listener_guarded(

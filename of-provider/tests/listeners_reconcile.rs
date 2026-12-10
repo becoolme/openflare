@@ -2,7 +2,7 @@
 //! listeners, drains removed ones, isolates per-tenant bind failures.
 //! Spawn is injected so tests drive real TcpListeners.
 
-use of_provider::listeners::{partition_colliding, ListenerSet};
+use of_provider::listeners::{partition_registered, ListenerSet, TenantUids};
 use std::collections::HashSet;
 use std::io;
 use std::sync::{Arc, Mutex};
@@ -113,8 +113,8 @@ async fn reconcile_isolates_bind_failures() {
 }
 
 // ------------------------------------------------------------------
-// H5-r2: uid-collision — colliding tenants never reach bind, both
-// orders, released on removal.
+// Isolation: only tenants the host has registered a uid for are bound;
+// colliding tenant ids each get their own uid from the registry.
 // ------------------------------------------------------------------
 
 /// Brute-force a real colliding pair inside a production-sized span.
@@ -130,54 +130,108 @@ fn colliding_pair(base: u32, span: u32) -> (String, String) {
     panic!("no collision found in span {span}");
 }
 
-#[test]
-fn partition_colliding_span_one_refuses_all() {
-    // span=1: every tenant derives the same uid — ALL refused, order-
-    // independent (forward AND reversed verdicts identical).
-    let wanted = ids(&["ta", "tb", "tc"]);
-    let (serveable, collided) = partition_colliding(Some((60_000, 1)), &wanted);
-    assert!(serveable.is_empty());
-    assert_eq!(collided.len(), 3);
-    let mut rev = wanted.clone();
-    rev.reverse();
-    let (serveable2, collided2) = partition_colliding(Some((60_000, 1)), &rev);
-    assert_eq!(serveable, serveable2);
-    assert_eq!(collided, collided2);
+/// A registry in a fresh directory (removed on drop).
+struct RegistryDir(std::path::PathBuf);
+
+impl RegistryDir {
+    fn new(name: &str) -> Self {
+        let dir =
+            std::env::temp_dir().join(format!("of-provider-uids-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        Self(dir)
+    }
+
+    fn registry(&self, base: u32, span: u32) -> of_securefs::UidRegistry {
+        of_securefs::UidRegistry::new(self.0.join("registry"), base, span).unwrap()
+    }
+}
+
+impl Drop for RegistryDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
 }
 
 #[test]
-fn partition_colliding_no_isolation_serves_all() {
+fn partition_no_isolation_serves_all() {
     let wanted = ids(&["ta", "tb"]);
-    let (serveable, collided) = partition_colliding(None, &wanted);
+    let (serveable, unregistered) = partition_registered(None, &wanted);
     assert_eq!(serveable, wanted);
-    assert!(collided.is_empty());
+    assert!(unregistered.is_empty());
 }
 
 #[test]
-fn partition_colliding_real_pair_only() {
+fn partition_withholds_tenants_without_a_registered_uid() {
+    let dir = RegistryDir::new("withhold");
+    let host = dir.registry(60_000, 2_000);
+    let uids = TenantUids::new(dir.registry(60_000, 2_000));
+
+    // No registry file yet: nothing is serveable.
+    uids.refresh().unwrap();
+    let wanted = ids(&["ta", "tb"]);
+    let (serveable, unregistered) = partition_registered(Some(&uids), &wanted);
+    assert!(serveable.is_empty());
+    assert_eq!(unregistered, wanted.iter().cloned().collect());
+
+    // The host registers ta only.
+    host.allocate(&ids(&["ta"])).unwrap();
+    uids.refresh().unwrap();
+    let (serveable, unregistered) = partition_registered(Some(&uids), &wanted);
+    assert_eq!(serveable, ids(&["ta"]));
+    assert_eq!(unregistered, ids(&["tb"]).into_iter().collect());
+    assert_eq!(
+        uids.uid("ta"),
+        Some(of_securefs::tenant_uid(60_000, 2_000, "ta"))
+    );
+}
+
+#[test]
+fn colliding_tenant_ids_are_served_under_distinct_uids() {
     let (a, b) = colliding_pair(60_000, 2_000);
+    let dir = RegistryDir::new("colliding");
+    let host = dir.registry(60_000, 2_000);
+    let allocation = host.allocate(&ids(&["solo", &a, &b])).unwrap();
+    let uids = TenantUids::new(dir.registry(60_000, 2_000));
+    uids.refresh().unwrap();
+
     let wanted = ids(&["solo", &a, &b]);
-    let (serveable, collided) = partition_colliding(Some((60_000, 2_000)), &wanted);
-    assert_eq!(serveable, ids(&["solo"]));
-    assert_eq!(collided, [a.clone(), b.clone()].into_iter().collect());
-    // Removing one collider frees the survivor.
-    let wanted = ids(&["solo", &a]);
-    let (serveable, collided) = partition_colliding(Some((60_000, 2_000)), &wanted);
-    assert_eq!(serveable.len(), 2);
-    assert!(collided.is_empty());
+    let (serveable, unregistered) = partition_registered(Some(&uids), &wanted);
+    assert_eq!(serveable, wanted);
+    assert!(unregistered.is_empty());
+    // The provider expects exactly the uids the host allocated.
+    for t in &wanted {
+        assert_eq!(uids.uid(t), allocation.uids.get(t).copied(), "{t}");
+    }
+    assert_ne!(uids.uid(&a), uids.uid(&b));
+}
+
+#[test]
+fn unreadable_registry_keeps_the_last_read_uids() {
+    let dir = RegistryDir::new("keep");
+    let host = dir.registry(60_000, 2_000);
+    host.allocate(&ids(&["ta"])).unwrap();
+    let uids = TenantUids::new(dir.registry(60_000, 2_000));
+    uids.refresh().unwrap();
+    let ta = uids.uid("ta").unwrap();
+
+    std::fs::write(dir.0.join("registry"), "garbage\n").unwrap();
+    assert!(uids.refresh().is_err());
+    assert_eq!(uids.uid("ta"), Some(ta));
 }
 
 #[tokio::test]
-async fn reconcile_never_binds_colliding_tenants() {
-    // Driving the REAL reconcile path with the filtered wanted set:
-    // colliding tenants get no spawn call at all, a live tenant that
-    // becomes colliding is drained + cleaned, and the survivor rebinds
-    // once the collision resolves.
-    let _bound = Arc::new(Mutex::new(HashSet::<String>::new()));
+async fn reconcile_binds_tenants_once_registered() {
+    // Driving the REAL reconcile path with the filtered wanted set: an
+    // unregistered tenant gets no spawn call, then binds on the first
+    // reconcile after the host registers it; a colliding newcomer
+    // never displaces the live tenant.
+    let (a, b) = colliding_pair(60_000, 2_000);
+    let dir = RegistryDir::new("reconcile");
+    let host = dir.registry(60_000, 2_000);
+    let uids = TenantUids::new(dir.registry(60_000, 2_000));
     let spawned = Arc::new(Mutex::new(Vec::<String>::new()));
     let cleaned = Arc::new(Mutex::new(Vec::<String>::new()));
     let mut set = ListenerSet::new();
-    let iso = Some((60_000, 1u32)); // span=1: any pair collides
 
     let spawn = {
         let spawned = spawned.clone();
@@ -185,52 +239,34 @@ async fn reconcile_never_binds_colliding_tenants() {
             spawned.lock().unwrap().push(tenant.to_string());
             tcp_spawn_noop()
         }
-        // wrap: record then delegate to a trivial listener
+    };
+    let mut tick = |wanted: &[String]| {
+        uids.refresh().unwrap();
+        let (serveable, _) = partition_registered(Some(&uids), wanted);
+        let cl = cleaned.clone();
+        set.reconcile(&serveable, &spawn, |t| {
+            cl.lock().unwrap().push(t.to_string())
+        })
     };
 
-    // Desired {ta, tb}: both collide → neither is ever spawned.
-    let wanted = ids(&["ta", "tb"]);
-    let (serveable, _) = partition_colliding(iso, &wanted);
-    let cl = cleaned.clone();
-    let (added, _removed, _failed) = set.reconcile(&serveable, &spawn, |t| {
-        cl.lock().unwrap().push(t.to_string())
-    });
-    assert!(added.is_empty());
-    assert!(spawned.lock().unwrap().is_empty());
-    assert!(set.tenants().is_empty());
-
-    // Desired {ta, tb, tc}: still all colliding → nothing bound.
-    let wanted = ids(&["ta", "tb", "tc"]);
-    let (serveable, _) = partition_colliding(iso, &wanted);
-    let cl = cleaned.clone();
-    let (added, _r, _f) = set.reconcile(&serveable, &spawn, |t| {
-        cl.lock().unwrap().push(t.to_string())
-    });
+    // Desired {a}, not yet registered: nothing bound.
+    let (added, _r, _f) = tick(&ids(&[&a]));
     assert!(added.is_empty());
     assert!(spawned.lock().unwrap().is_empty());
 
-    // tb,tc leave: ta alone no longer collides → bound on next tick.
-    let wanted = ids(&["ta"]);
-    let (serveable, _) = partition_colliding(iso, &wanted);
-    let cl = cleaned.clone();
-    let (added, _r, _f) = set.reconcile(&serveable, &spawn, |t| {
-        cl.lock().unwrap().push(t.to_string())
-    });
-    assert_eq!(added, ids(&["ta"]));
-    assert_eq!(set.tenants(), ids(&["ta"]));
+    // Host registers a → bound on the next tick.
+    host.allocate(&ids(&[&a])).unwrap();
+    let (added, _r, _f) = tick(&ids(&[&a]));
+    assert_eq!(added, ids(&[&a]));
 
-    // tc arrives → collides with ta: BOTH withheld — the live ta is
-    // drained + its socket cleaned, nothing new binds.
-    let wanted = ids(&["ta", "tc"]);
-    let (serveable, _) = partition_colliding(iso, &wanted);
-    let cl = cleaned.clone();
-    let (added, removed, _f) = set.reconcile(&serveable, &spawn, |t| {
-        cl.lock().unwrap().push(t.to_string())
-    });
-    assert!(added.is_empty());
-    assert_eq!(removed, ids(&["ta"]));
-    assert_eq!(cleaned.lock().unwrap().clone(), ids(&["ta"]));
-    assert!(set.tenants().is_empty());
+    // b (same hashed uid) arrives and is registered: both served, a
+    // is never drained.
+    host.allocate(&ids(&[&a, &b])).unwrap();
+    let (added, removed, _f) = tick(&ids(&[&a, &b]));
+    assert_eq!(added, ids(&[&b]));
+    assert!(removed.is_empty());
+    assert!(cleaned.lock().unwrap().is_empty());
+    assert_ne!(uids.uid(&a), uids.uid(&b));
 
     set.shutdown_all().await;
 }
