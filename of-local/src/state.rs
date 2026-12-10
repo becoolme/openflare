@@ -54,6 +54,19 @@ pub struct LocalState {
     /// keeps pre-feature state files loadable.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub flagship_apps: Vec<snapshot_protocol::compute_desired::FlagshipAppDesired>,
+    /// #416: signed DO deletion tombstones accumulated from explicit
+    /// `deleted_classes` migrations on activating deploys. Projected
+    /// into every desired document (`to_desired`) so the host purges
+    /// exactly those storage directories -- without them the sweep
+    /// retains deleted classes' data forever, and a later re-add of
+    /// the name would resurrect it. Standalone has no control-plane
+    /// ack channel to prune consumed tombstones with, so the list is
+    /// retained; projection caps it at the protocol maximum (host
+    /// tombstones union monotonically, so earlier revisions already
+    /// carried the dropped tail to any host that applied them).
+    /// `#[serde(default)]` keeps pre-feature state files loadable.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub do_deletions: Vec<snapshot_protocol::compute_desired::DeletionDesired>,
 }
 
 fn default_max_versions() -> u32 {
@@ -289,6 +302,7 @@ impl LocalState {
             system_objects: BTreeSet::new(),
             workers: BTreeMap::new(),
             flagship_apps: Vec::new(),
+            do_deletions: Vec::new(),
         }
     }
 
@@ -483,6 +497,31 @@ impl LocalState {
                     }
                 }
                 None => record.versions.push(new_record),
+            }
+        }
+        // #416: an activating deploy that explicitly deleted DO
+        // classes records signed tombstones for their keys (deduped
+        // by worker+key; idempotent across redeploys of the same
+        // content). Preview never records: it does not serve, and
+        // preview deploys with DO classes are refused upstream.
+        if activate && !pkg.deleted_do_unique_keys.is_empty() {
+            if let Some(worker_id) = self.workers.get(&pkg.name).map(|w| w.worker_id.clone()) {
+                for key in &pkg.deleted_do_unique_keys {
+                    let tombstone = snapshot_protocol::compute_desired::DeletionDesired {
+                        tenant_id: self.tenant_id.clone(),
+                        worker_id: Some(worker_id.clone()),
+                        class_key: Some(key.clone()),
+                        revision: self.revision,
+                    };
+                    let retained = self.do_deletions.iter().any(|d| {
+                        d.tenant_id == tombstone.tenant_id
+                            && d.worker_id == tombstone.worker_id
+                            && d.class_key == tombstone.class_key
+                    });
+                    if !retained {
+                        self.do_deletions.push(tombstone);
+                    }
+                }
             }
         }
         Ok((version_id, pkg.digest.clone()))
@@ -688,6 +727,63 @@ impl LocalState {
                 workers.push(preview_worker_desired(w, name, version));
             }
         }
+        // #416: project accumulated DO deletion tombstones. A
+        // tombstone whose key is live again (rollback/promote
+        // re-declared that exact class generation) is suppressed:
+        // the host sweep keeps live classes regardless, and
+        // re-emitting would queue purges for a serving class. A
+        // re-added class name mints a FRESH key at pack time, so its
+        // tombstone (for the dead key) correctly stays.
+        let live_keys: BTreeSet<(&str, &str)> = workers
+            .iter()
+            .flat_map(|w| {
+                w.durable_object_classes
+                    .iter()
+                    .map(move |c| (w.worker_id.as_str(), c.unique_key.as_str()))
+            })
+            .collect();
+        let mut deletions: Vec<snapshot_protocol::compute_desired::DeletionDesired> = self
+            .do_deletions
+            .iter()
+            .filter(|d| {
+                let live = d
+                    .worker_id
+                    .as_deref()
+                    .zip(d.class_key.as_deref())
+                    .is_some_and(|pair| live_keys.contains(&pair));
+                !live
+            })
+            .cloned()
+            .collect();
+        for d in &mut deletions {
+            if d.revision == 0 {
+                d.revision = self.revision;
+            }
+        }
+        // Newest first (the cap below keeps the newest), deterministic
+        // tie-break, triples deduplicated (storage dedupes already;
+        // this also covers hand-edited state files).
+        deletions.sort_by(|a, b| {
+            b.revision
+                .cmp(&a.revision)
+                .then_with(|| a.worker_id.cmp(&b.worker_id))
+                .then_with(|| a.class_key.cmp(&b.class_key))
+        });
+        let mut seen_deletions: BTreeSet<(String, Option<String>, Option<String>)> =
+            BTreeSet::new();
+        deletions.retain(|d| {
+            seen_deletions.insert((
+                d.tenant_id.clone(),
+                d.worker_id.clone(),
+                d.class_key.clone(),
+            ))
+        });
+        // Protocol bound: keep the newest MAX_DELETIONS tombstones.
+        // Older ones rode earlier revisions to any host that applied
+        // them (the host unions tombstones monotonically); a host
+        // that never applied them retains the data -- the safe
+        // failure direction, never a spurious purge.
+        deletions.truncate(snapshot_protocol::compute_desired::MAX_DELETIONS);
         Ok(ComputeDesired {
             container_deletions: Vec::new(),
             schema_version: snapshot_protocol::compute_desired::SCHEMA_VERSION,
@@ -700,7 +796,7 @@ impl LocalState {
                 workers,
                 flagship_apps: self.flagship_apps.clone(),
             }],
-            deletions: vec![],
+            deletions,
         })
     }
 
@@ -841,6 +937,7 @@ mod tests {
             streaming_tail_consumers: vec![],
             flagship_apps: vec![],
             durable_object_classes: vec![],
+            deleted_do_unique_keys: vec![],
             containers: Vec::new(),
             workflows: vec![],
             hostnames: vec![],
@@ -1197,6 +1294,80 @@ mod tests {
         assert_eq!(
             LocalState::version_id(&pkg()),
             LocalState::version_id(&pkg())
+        );
+    }
+
+    fn do_class(name: &str, key: &str) -> snapshot_protocol::compute_desired::DoClassDesired {
+        snapshot_protocol::compute_desired::DoClassDesired {
+            class_name: name.into(),
+            unique_key: key.into(),
+            enable_sql: true,
+            from_worker_id: None,
+        }
+    }
+
+    /// #416: an activating deploy that retired a DO class (the pack's
+    /// `deleted_classes` fold) records a signed tombstone for exactly
+    /// that key, projected into every later desired document. A
+    /// re-added class lives under a FRESH key, so the old tombstone
+    /// stays published; a rollback that re-declares the tombstoned
+    /// key suppresses it while the class is live.
+    #[test]
+    fn delete_deploy_records_tombstone_and_readd_keeps_it() {
+        let key_a = "a".repeat(64);
+        let key_new = "b".repeat(64);
+        let mut st = LocalState::new("local", "local");
+        st.revision = 1;
+
+        let mut v1 = pkg();
+        v1.durable_object_classes = vec![do_class("Counter", &key_a)];
+        st.apply_deploy(&v1, 1).unwrap();
+        assert!(st.to_desired().unwrap().deletions.is_empty());
+        let v1_id = LocalState::version_id(&v1);
+
+        // v2: Counter deleted -- the pack retired `key_a`.
+        st.revision = 2;
+        let mut v2 = pkg();
+        v2.deleted_do_unique_keys = vec![key_a.clone()];
+        st.apply_deploy(&v2, 2).unwrap();
+        let desired = st.to_desired().unwrap();
+        desired.validate().unwrap();
+        assert_eq!(desired.deletions.len(), 1, "exactly the deleted class");
+        let d = &desired.deletions[0];
+        assert_eq!(d.tenant_id, "local");
+        assert_eq!(d.class_key.as_deref(), Some(key_a.as_str()));
+        assert_eq!(
+            d.worker_id.as_deref(),
+            Some(st.workers["svc"].worker_id.as_str())
+        );
+        assert_eq!(d.revision, 2, "confirmed at the deleting deploy's revision");
+
+        // Redeploying the same delete at a later revision is idempotent.
+        st.revision = 3;
+        st.apply_deploy(&v2, 3).unwrap();
+        assert_eq!(st.to_desired().unwrap().deletions.len(), 1);
+
+        // v3: Counter re-added under a fresh key (pack-minted). The
+        // old key's tombstone stays -- it names dead storage only.
+        st.revision = 4;
+        let mut v3 = pkg();
+        v3.durable_object_classes = vec![do_class("Counter", &key_new)];
+        v3.deleted_do_unique_keys = vec![key_a.clone()];
+        st.apply_deploy(&v3, 4).unwrap();
+        let desired = st.to_desired().unwrap();
+        desired.validate().unwrap();
+        assert_eq!(desired.deletions.len(), 1);
+        assert_eq!(
+            desired.deletions[0].class_key.as_deref(),
+            Some(key_a.as_str())
+        );
+
+        // Rollback to v1 re-declares `key_a`: while it is live the
+        // tombstone is suppressed (never purge a serving class).
+        st.promote("svc", &v1_id).unwrap();
+        assert!(
+            st.to_desired().unwrap().deletions.is_empty(),
+            "live key must not be tombstoned"
         );
     }
 

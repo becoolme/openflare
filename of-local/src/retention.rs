@@ -327,6 +327,7 @@ mod tests {
             streaming_tail_consumers: vec![],
             flagship_apps: vec![],
             durable_object_classes: vec![],
+            deleted_do_unique_keys: vec![],
             containers: Vec::new(),
             workflows: vec![],
             hostnames: vec![],

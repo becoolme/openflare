@@ -69,7 +69,7 @@ use snapshot_protocol::compute_desired::{
     DoClassDesired, HyperdriveBinding, KvBinding, PgBinding, R2Binding, RatelimitBinding,
     RunWorkerFirst, SecretBinding, ServiceBinding, VarBinding, WorkerQuotas,
 };
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 /// One `rules[]` entry — `{type, globs, fallthrough?}`. `type` holds
@@ -764,6 +764,11 @@ pub struct DoPackCtx<'a> {
     pub pepper: [u8; 32],
     /// The class set declared by the currently active version (source for resolving rename `from`).
     pub prior_classes: &'a [DoClassDesired],
+    /// Storage keys already retired by explicit `deleted_classes` in
+    /// earlier deploys of this worker (the persisted tombstone set).
+    /// A re-added class name must never re-mint one of these keys --
+    /// that would resurrect the deleted class's data directory.
+    pub deleted_unique_keys: &'a [String],
 }
 
 /// Caller-side augmentations applied on top of of.toml (API surface —
@@ -835,6 +840,14 @@ pub struct PackedWorker {
     /// P3c-1: DO class declarations -- the result of evaluating migrations, `uniqueKey`
     /// already derived by HMAC with the deploy key, rename lineage resolved.
     pub durable_object_classes: Vec<DoClassDesired>,
+    /// `uniqueKey`s retired by `deleted_classes` during this pack's
+    /// migration fold (in deletion order, deduplicated; only keys a
+    /// prior active version actually served -- fold-phantom keys are
+    /// burnt for this pack but never recorded). State records them as
+    /// signed deletion tombstones so the host purges exactly those
+    /// storage directories; projection suppresses a tombstone whose
+    /// key the new version still declares (rename lineage).
+    pub deleted_do_unique_keys: Vec<String>,
     /// Version-scoped container declarations, already resolved to immutable
     /// digest-pinned signed-wire form.
     pub containers: Vec<snapshot_protocol::compute_desired::ContainerDesired>,
@@ -1925,22 +1938,70 @@ pub fn assemble(
     // stable server-side; rename inherits `from`'s key so the directory survives renames).
     let worker_id = format!("w_{}", &id_material[..16]);
     let mut durable_object_classes: Vec<DoClassDesired> = Vec::new();
+    let mut deleted_do_unique_keys: Vec<String> = Vec::new();
     let has_do_cfg =
         !meta.durable_object_bindings.is_empty() || !meta.durable_object_migrations.is_empty();
     if has_do_cfg {
         let ctx = do_ctx.ok_or(LocalError::Worker("durable objects require deploy context"))?;
         let mut declared: BTreeMap<String, DoClassDesired> = BTreeMap::new();
+        // Generation-aware minting (#416). The plain name derivation is
+        // only the FIRST generation of a class name: after a rename or
+        // delete frees the name, a re-added class is a NEW class and
+        // must mint a fresh generation-salted key -- deriving purely
+        // from the name again would collide with the rename target
+        // (two live classes, one storage directory) or resurrect the
+        // deleted class's data. Keys retired by earlier deploys
+        // (`ctx.deleted_unique_keys`) and by earlier steps of THIS fold
+        // are burnt: a mint never reuses them at any generation.
+        // Cumulative migration lists refold deterministically (same
+        // tags, same generations), so a redeploy reproduces the exact
+        // keys the previous deploy published.
+        let mut burnt_keys: BTreeSet<String> = ctx.deleted_unique_keys.iter().cloned().collect();
+        let mut deleted_names: BTreeSet<String> = BTreeSet::new();
+        let mut mint_gens: BTreeMap<String, u32> = BTreeMap::new();
+        let prior_keys: BTreeSet<&str> = ctx
+            .prior_classes
+            .iter()
+            .map(|c| c.unique_key.as_str())
+            .collect();
         macro_rules! mint {
-            ($class:expr, $sql:expr) => {{
+            ($class:expr, $sql:expr, $tag:expr) => {{
                 let class: &str = $class;
+                let tag: Option<&str> = $tag;
                 if declared.contains_key(class) {
                     return Err(LocalError::Worker("do class redeclared"));
                 }
+                let mut gen = mint_gens.get(class).copied().unwrap_or(0);
+                let unique_key = loop {
+                    let candidate = if gen == 0 {
+                        derive_do_unique_key(&ctx.pepper, tenant_id, &worker_id, class)
+                    } else {
+                        // Salted by the introducing migration's tag when
+                        // present (stable across cumulative refolds and
+                        // trimmed-history deploys of the same step), else
+                        // by generation number alone.
+                        let salt = match tag {
+                            Some(t) => format!("{t}#{gen}"),
+                            None => format!("g{gen}"),
+                        };
+                        derive_do_unique_key_fresh(&ctx.pepper, tenant_id, &worker_id, class, &salt)
+                    };
+                    let claimed = burnt_keys.contains(&candidate)
+                        || declared.values().any(|c| c.unique_key == candidate);
+                    if !claimed {
+                        break candidate;
+                    }
+                    gen += 1;
+                    if gen > 1024 {
+                        return Err(LocalError::Worker("do uniqueKey collision"));
+                    }
+                };
+                mint_gens.insert(class.to_string(), gen + 1);
                 declared.insert(
                     class.to_string(),
                     DoClassDesired {
                         class_name: class.to_string(),
-                        unique_key: derive_do_unique_key(&ctx.pepper, tenant_id, &worker_id, class),
+                        unique_key,
                         enable_sql: $sql,
                         from_worker_id: None,
                     },
@@ -1953,17 +2014,24 @@ pub fn assemble(
             }
             for class in &mig.new_classes {
                 valid_do_name(class)?;
-                mint!(class, false);
+                mint!(class, false, mig.tag.as_deref());
             }
             for class in &mig.new_sqlite_classes {
                 valid_do_name(class)?;
-                mint!(class, true);
+                mint!(class, true, mig.tag.as_deref());
             }
             for rename in &mig.renamed_classes {
                 valid_do_name(&rename.from)?;
                 valid_do_name(&rename.to)?;
                 if declared.contains_key(&rename.to) {
                     return Err(LocalError::Worker("do rename target declared"));
+                }
+                // A name deleted earlier in this fold no longer exists;
+                // falling back to the prior version's entry would
+                // resurrect its (retired) storage identity under the
+                // new name.
+                if deleted_names.contains(&rename.from) {
+                    return Err(LocalError::Worker("do rename from deleted class"));
                 }
                 // `from`'s storage identity = the value already declared in this deploy, otherwise look up the current
                 // active version; if neither has it -> the rename points at a nonexistent class,
@@ -1989,14 +2057,44 @@ pub fn assemble(
             }
             for class in &mig.deleted_classes {
                 valid_do_name(class)?;
-                let known = declared.remove(class).is_some()
-                    || ctx.prior_classes.iter().any(|c| c.class_name == *class);
-                if !known {
+                let entry = declared.remove(class).or_else(|| {
+                    ctx.prior_classes
+                        .iter()
+                        .find(|c| c.class_name == *class)
+                        .cloned()
+                });
+                let Some(entry) = entry else {
                     return Err(LocalError::Worker("do delete unknown class"));
+                };
+                deleted_names.insert(class.clone());
+                burnt_keys.insert(entry.unique_key.clone());
+                // Only a key that actually SERVED (declared by the
+                // prior active version, under any name -- rename
+                // lineage included) has a storage directory to purge.
+                // Fold-phantom keys (minted and deleted inside this
+                // same pack, never published) are burnt above but must
+                // not become tombstones: recording them would feed
+                // back into the next deploy's burnt set and shift the
+                // refolded generations on every redeploy.
+                if prior_keys.contains(entry.unique_key.as_str())
+                    && !deleted_do_unique_keys.contains(&entry.unique_key)
+                {
+                    deleted_do_unique_keys.push(entry.unique_key);
                 }
             }
         }
         durable_object_classes = declared.into_values().collect();
+        // Defense in depth (the protocol validator rejects this too):
+        // mints and rename lineage must never leave two live classes
+        // sharing one storage directory.
+        {
+            let mut seen: BTreeSet<&str> = BTreeSet::new();
+            for c in &durable_object_classes {
+                if !seen.insert(c.unique_key.as_str()) {
+                    return Err(LocalError::Worker("do uniqueKey collision"));
+                }
+            }
+        }
         // bindings declared but no class declaration: this worker has at least one
         // non-script_name binding -> fail closed (same direction as snapshot validation).
         for b in &meta.durable_object_bindings {
@@ -2339,6 +2437,7 @@ pub fn assemble(
         observability: meta.observability,
         streaming_tail_consumers,
         durable_object_classes,
+        deleted_do_unique_keys,
         containers,
         workflows,
         tail_consumers,
@@ -2691,6 +2790,28 @@ pub fn derive_do_unique_key(
     let tag = ring::hmac::sign(
         &key,
         format!("of-do:{tenant_id}:{worker_id}:{class_name}").as_bytes(),
+    );
+    hex::encode(tag.as_ref())
+}
+
+/// #416: fresh-generation DO `uniqueKey` for a class name that was
+/// already used by an earlier generation (renamed away or deleted,
+/// then re-added). Salted HMAC domain (`of-do-gen:`) so a fresh key
+/// can never equal the plain name-derived key of any class; the salt
+/// is the introducing migration's tag plus generation (or the
+/// generation alone when the migration carries no tag), keeping
+/// cumulative refolds deterministic.
+pub fn derive_do_unique_key_fresh(
+    pepper: &[u8; 32],
+    tenant_id: &str,
+    worker_id: &str,
+    class_name: &str,
+    salt: &str,
+) -> String {
+    let key = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, pepper);
+    let tag = ring::hmac::sign(
+        &key,
+        format!("of-do-gen:{tenant_id}:{worker_id}:{class_name}:{salt}").as_bytes(),
     );
     hex::encode(tag.as_ref())
 }
@@ -3744,6 +3865,7 @@ image = "{image}"
         let ctx = DoPackCtx {
             pepper: [7; 32],
             prior_classes: &[],
+            deleted_unique_keys: &[],
         };
         assemble(
             Gathered {
