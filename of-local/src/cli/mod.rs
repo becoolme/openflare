@@ -5,6 +5,7 @@
 
 pub mod args;
 pub mod hyperdrive;
+pub mod k2;
 pub mod output;
 pub mod pg;
 pub mod plane;
