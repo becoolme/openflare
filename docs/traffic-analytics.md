@@ -1,0 +1,67 @@
+# Traffic analytics (cell → control plane)
+
+of-host counts every completed tenant response into per-minute,
+per-hostname tables (requests, bytes, status classes, methods,
+normalized paths, countries, salted visitor hashes). The cell-controller
+collector drains those tables and pushes them to the control plane, which
+serves the console's analytics views.
+
+## Where it runs
+
+- **of-host** exposes `POST /internal/traffic/collect` on the loopback
+  control listener, mounted only when `OF_TRAFFIC_ANALYTICS_TOKEN` is set
+  and non-empty. Requests must carry the same value in
+  `x-of-traffic-token`. The endpoint is read-and-delete and only returns
+  completed minutes. A pod keeps 8 minute slots; minutes that are not
+  collected in time are dropped.
+- **cell-controller** runs the collector (`cell-controller/src/traffic.rs`)
+  when `[traffic_analytics]` is present, `OF_TRAFFIC_ANALYTICS_TOKEN` is
+  set in its environment and `[[pods]]` lists loopback bases. A missing
+  token or a non-loopback base logs an error and leaves the collector off;
+  the rest of the controller keeps running.
+
+```toml
+[traffic_analytics]
+tokenEnv = "OF_TRAFFIC_ANALYTICS_TOKEN" # default
+intervalSecs = 30                       # default; minimum 5
+timeoutMs = 10000                       # default; per pod request and per push
+```
+
+Both containers must read the token from the same secret.
+
+## Delivery semantics
+
+- Each tick drains every pod, then merges all pods' data for one
+  hostname and minute into a single snapshot.
+- The control plane stores a host-minute by replacing the bucket, so the
+  collector always pushes the merged total, never a delta. Buckets are
+  kept for 15 minutes; if a pod hands out a minute in a later tick, the
+  collector re-pushes the larger snapshot.
+- A bucket stays pending until a push that contains it succeeds. Pending
+  buckets are kept for up to 60 minutes while the control plane is
+  unreachable, then dropped (`of_cell_traffic_push_total{outcome="dropped"}`).
+- Windows are clamped to the control-plane schema before they leave the
+  cell: invalid hostnames (IP literals, single labels, ports) are skipped,
+  the runtime's `other` overflow path and invalid paths become `/*`, paths
+  are capped at 2000, visitors at 4096 and countries at 250 per window
+  (the window is then marked `approximate`).
+- Pushes are chunked at 2000 windows / about 6 MiB per request.
+
+## Limitations
+
+- **One collector per cell.** The pod endpoint is read-and-delete, so two
+  cell-controller replicas would each push a partial snapshot for the same
+  minute and overwrite each other upstream. Run a single replica (the
+  default) for cells with analytics enabled.
+- **Unique visitors across pods are approximate.** Each of-host process
+  salts visitor hashes with its own random key, so one visitor reaching
+  two pods in the same minute is counted twice.
+
+## Observability
+
+- `of_cell_traffic_push_total{outcome}`: `pushed`, `push_failed`,
+  `collect_failed`, `dropped`.
+- `of_cell_traffic_windows_total{outcome}`: host-minute windows pushed or
+  dropped.
+- `of_cell_traffic_skipped_total`: windows skipped before merge (invalid
+  hostname or older than the merge horizon).
