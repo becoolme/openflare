@@ -68,6 +68,7 @@ let queueCreates = 0
 const hyperdriveCredentialPuts = []
 const pgCredentialPuts = []
 const containers = new Map()
+const containerBuildDeployments = new Map()
 const containerGitBindings = new Map()
 const containerGitBindingPuts = []
 const secretsStoreRows = new Map()
@@ -877,7 +878,7 @@ const server = http.createServer((req, res) => {
         return json(res, 201, { container: row, deployment: { deploymentId: row.activeDeploymentId, cause: 'CREATE' }, revision: 42 })
       }
       const row = containers.get(`${team}/${name}`)
-      if (!row) return json(res, 404, 'Container not found')
+      if (!row) return json(res, 404, 'Container not found', 'OF_CONTAINER_NOT_FOUND')
       if (sub === 'git-deploy' && parts[9] === 'binding') {
         const key = `${team}/${name}`
         if (req.method === 'GET') {
@@ -960,12 +961,53 @@ const server = http.createServer((req, res) => {
         return json(res, 200, { container: row, deployment: { deploymentId: b.deploymentId, cause: 'ROLLBACK' }, revision: 45 })
       }
       if (sub === 'deployments' && req.method === 'GET') {
-        return json(res, 200, {
-          deployments: [
-            { deploymentId: row.activeDeploymentId, cause: 'CREATE', active: true, createdAt: row.createdAt },
-            { deploymentId: 'dep-older', cause: 'CREATE', active: false, createdAt: row.createdAt },
-          ],
-        })
+        const deployments = containerBuildDeployments.get(`${team}/${name}`) ?? [
+          { deploymentId: row.activeDeploymentId, cause: 'CREATE', active: true, createdAt: row.createdAt },
+          { deploymentId: 'dep-older', cause: 'CREATE', active: false, createdAt: row.createdAt },
+        ]
+        const deploymentId = parts[9] ? decodeURIComponent(parts[9]) : null
+        // A follow fixture turns terminal on the second deployment poll, so the
+        // CLI has to keep polling and only print stages that exist by then.
+        if (!deploymentId) {
+          for (const deployment of deployments) {
+            if (!deployment.followBuildId) continue
+            deployment.followPolls = (deployment.followPolls ?? 0) + 1
+            if (deployment.followPolls >= 2) {
+              deployment.status = 'ACTIVE'
+              deployment.imageDigest = `sha256:${'f'.repeat(64)}`
+              deployment.build.status = 'SUCCEEDED'
+              deployment.stageLogs = deployment.followStageLogs ?? []
+            }
+          }
+        }
+        if (deploymentId && parts[10] === 'logs') {
+          const deployment = deployments.find((entry) => entry.deploymentId === deploymentId)
+          if (!deployment) return json(res, 404, 'Deployment not found', 'OF_DEPLOYMENT_NOT_FOUND')
+          if (!deployment.build) return json(res, 404, 'Image build not found for this deployment', 'OF_BUILD_NOT_FOUND')
+          const stages = deployment.stageLogs ?? []
+          if (!parts[11]) {
+            return json(res, 200, {
+              logs: stages.map((stage) => ({
+                attempt: stage.attempt,
+                stage: stage.stage,
+                truncated: stage.truncated,
+                bytes: Buffer.byteLength(stage.stdout ?? '') + Buffer.byteLength(stage.stderr ?? ''),
+                createdAt: stage.createdAt,
+              })),
+            })
+          }
+          const attempt = Number(parts[11])
+          const stage = parts[12]
+          const log = stages.find((entry) => entry.attempt === attempt && entry.stage === stage)
+          if (!log) return json(res, 404, 'Stage log not available', 'OF_BUILD_STAGE_LOG_NOT_FOUND')
+          return json(res, 200, {
+            log: {
+              ...log,
+              bytes: Buffer.byteLength(log.stdout ?? '') + Buffer.byteLength(log.stderr ?? ''),
+            },
+          })
+        }
+        return json(res, 200, { deployments })
       }
       if (sub === 'logs' && req.method === 'GET') {
         return json(res, 200, {
@@ -2385,6 +2427,49 @@ new_classes=["KvCounter"]
     containers.delete('e2e/plain')
     assert.match(await runErr(['containers', 'create', 'web', '--image', 'nginx:latest', '--port', 'http:8080', '--profile', 'e2e']), /already exists/)
 
+    const succeededBuildId = `bld_${'a'.repeat(24)}`
+    const failedBuildId = `bld_${'b'.repeat(24)}`
+    const sourceRef = 'c'.repeat(64)
+    const sourceCommit = '0123456789abcdef0123456789abcdef01234567'
+    containerBuildDeployments.set('e2e/web', [
+      {
+        deploymentId: 'dep-web-succeeded', cause: 'DEPLOY', active: true,
+        createdAt: '2026-12-10T03:00:00.000Z', status: 'ACTIVE', source: 'github',
+        sourceRef, buildId: succeededBuildId, imageDigest: `sha256:${'d'.repeat(64)}`,
+        sourceCommit, error: null,
+        build: {
+          buildId: succeededBuildId, status: 'SUCCEEDED', strategy: 'dockerfile',
+          strategyVersion: 'dockerfile-v1', strategyPreference: 'dockerfile',
+          sourceKind: 'github', sourceRef, sourceCommit, sourceBytes: 2048,
+        },
+        stageLogs: [
+          { attempt: 1, stage: 'prepare', truncated: false, createdAt: '2026-12-10T03:00:01.000Z', stdout: 'prepared context\n', stderr: '' },
+          { attempt: 1, stage: 'build', truncated: true, createdAt: '2026-12-10T03:00:02.000Z', stdout: 'installing dependencies\nAuthorization: [redacted]\n', stderr: 'warning: cache miss\n' },
+          { attempt: 1, stage: 'push', truncated: false, createdAt: '2026-12-10T03:00:03.000Z', stdout: 'pushed image\n', stderr: '' },
+        ],
+      },
+      {
+        deploymentId: 'dep-web-failed', cause: 'DEPLOY', active: false,
+        createdAt: '2026-12-09T03:00:00.000Z', status: 'FAILED', source: 'github',
+        sourceRef, buildId: failedBuildId, imageDigest: null, sourceCommit,
+        error: { code: 'OF_BUILD_FAILED', message: 'build failed' },
+        build: {
+          buildId: failedBuildId, status: 'FAILED', strategy: 'dockerfile',
+          strategyVersion: 'dockerfile-v1', strategyPreference: 'dockerfile',
+          sourceKind: 'github', sourceRef, sourceCommit, sourceBytes: 2048,
+        },
+        stageLogs: [
+          { attempt: 1, stage: 'build', truncated: false, createdAt: '2026-12-09T03:00:02.000Z', stdout: '', stderr: 'compiler exited with status 1\n' },
+        ],
+      },
+      {
+        deploymentId: 'dep-older', cause: 'CREATE', active: false,
+        createdAt: '2026-12-08T03:00:00.000Z', status: 'ACTIVE', source: 'image',
+        sourceRef: null, buildId: null, imageDigest: `sha256:${'e'.repeat(64)}`,
+        error: null, build: null,
+      },
+    ])
+
     const list = JSON.parse(await run(['containers', 'list', '--profile', 'e2e']))
     assert.equal(list.containers.length, 1)
     const info = JSON.parse(await run(['containers', 'info', 'web', '--profile', 'e2e']))
@@ -2406,9 +2491,74 @@ new_classes=["KvCounter"]
     assert.match(await runErr(['containers', 'rollback', 'web', '--profile', 'e2e']), /requires --deployment/)
     assert.match(await runErr(['containers', 'rollback', 'web', '--deployment', 'missing-dep', '--profile', 'e2e']), /Deployment not found/)
     const deployments = JSON.parse(await run(['containers', 'deployments', 'web', '--profile', 'e2e']))
-    assert.equal(deployments.deployments.length, 2)
+    assert.equal(deployments.deployments.length, 3)
     const logs = JSON.parse(await run(['containers', 'logs', 'web', '--limit', '5', '--q', 'hello', '--profile', 'e2e']))
     assert.match(logs.logs[0].message, /q=hello/)
+
+    const builds = JSON.parse(await run(['containers', 'builds', 'web', '--profile', 'e2e']))
+    assert.equal(builds.builds.length, 2)
+    assert.equal(builds.builds[0].buildId, succeededBuildId)
+    assert.equal(builds.builds[0].deploymentId, 'dep-web-succeeded')
+    assert.equal(builds.builds[0].status, 'SUCCEEDED')
+    assert.equal(builds.builds[0].active, true)
+    assert.equal(builds.builds[0].sourceKind, 'github')
+    assert.equal(builds.builds[0].sourceRef, sourceRef)
+    assert.equal(builds.builds[0].sourceCommit, sourceCommit)
+    assert.equal(builds.builds[0].createdAt, '2026-12-10T03:00:00.000Z')
+    assert.equal(builds.builds[0].imageDigest, `sha256:${'d'.repeat(64)}`)
+    assert.equal(builds.builds[1].buildId, failedBuildId)
+    assert.equal(builds.builds[1].status, 'FAILED')
+    assert.equal(builds.builds[1].error.code, 'OF_BUILD_FAILED')
+    const limitedBuilds = JSON.parse(await run(['containers', 'builds', 'web', '--limit', '1', '--profile', 'e2e']))
+    assert.equal(limitedBuilds.builds.length, 1)
+    assert.equal(limitedBuilds.builds[0].buildId, succeededBuildId)
+    assert.match(await runErr(['containers', 'builds', 'web', '--limit', '0', '--profile', 'e2e']), /--limit must be within 1..=100/)
+    assert.match(await runErr(['containers', 'builds', 'ghost', '--profile', 'e2e']), /not on this control plane/)
+
+    const buildLog = await run(['containers', 'builds', 'logs', 'web', succeededBuildId, '--profile', 'e2e'])
+    assert.match(buildLog, /==> attempt 1 prepare/)
+    assert.match(buildLog, /prepared context/)
+    assert.match(buildLog, /==> attempt 1 build \(truncated\)/)
+    assert.match(buildLog, /installing dependencies/)
+    assert.match(buildLog, /warning: cache miss/)
+    assert.match(buildLog, /==> attempt 1 push/)
+    assert.match(buildLog, /pushed image/)
+    const followedLog = await run(['containers', 'builds', 'logs', 'web', succeededBuildId, '--follow', '--profile', 'e2e'])
+    assert.match(followedLog, /==> attempt 1 build \(truncated\)/)
+    assert.match(await runErr(['containers', 'builds', 'logs', 'web', 'bld_missing', '--profile', 'e2e']), /was not found under container 'web'/)
+    assert.match(await runErr(['containers', 'builds', 'logs', 'web', succeededBuildId, '--limit', '1', '--profile', 'e2e']), /unknown of containers option/)
+    assert.match(await runErr(['containers', 'builds', 'logs', 'web', 'bad/id', '--profile', 'e2e']), /build id/)
+    const failedLog = await run(['containers', 'builds', 'logs', 'web', failedBuildId, '--profile', 'e2e'])
+    assert.match(failedLog, /compiler exited with status 1/)
+
+    // --follow keeps polling a non-terminal build and prints the stages that
+    // appear before the build turns SUCCEEDED.
+    JSON.parse(await run(['containers', 'create', 'slow', '--image', 'nginx:latest', '--port', 'http:80', '--profile', 'e2e']))
+    const followBuildId = `bld_${'f'.repeat(24)}`
+    const followStart = Date.now()
+    containerBuildDeployments.set('e2e/slow', [{
+      deploymentId: 'dep-slow', cause: 'DEPLOY', active: false,
+      createdAt: '2026-12-10T04:00:00.000Z', status: 'BUILDING', source: 'github',
+      sourceRef, buildId: followBuildId, imageDigest: null, sourceCommit, error: null,
+      build: {
+        buildId: followBuildId, status: 'BUILDING', strategy: 'dockerfile',
+        strategyVersion: 'dockerfile-v1', strategyPreference: 'dockerfile',
+        sourceKind: 'github', sourceRef, sourceCommit, sourceBytes: 2048,
+      },
+      followBuildId,
+      followStageLogs: [
+        { attempt: 1, stage: 'prepare', truncated: false, createdAt: '2026-12-10T04:00:01.000Z', stdout: 'followed prepare\n', stderr: '' },
+        { attempt: 1, stage: 'build', truncated: false, createdAt: '2026-12-10T04:00:02.000Z', stdout: 'followed build output\n', stderr: '' },
+      ],
+      stageLogs: [],
+    }])
+    const followedSlow = await run(['containers', 'builds', 'logs', 'slow', followBuildId, '--follow', '--profile', 'e2e'])
+    assert.match(followedSlow, /followed prepare/)
+    assert.match(followedSlow, /followed build output/)
+    assert.ok(Date.now() - followStart >= 900, '--follow should wait for the terminal state')
+    const slowBuilds = JSON.parse(await run(['containers', 'builds', 'slow', '--profile', 'e2e']))
+    assert.equal(slowBuilds.builds[0].status, 'SUCCEEDED')
+    assert.equal(slowBuilds.builds[0].imageDigest, `sha256:${'f'.repeat(64)}`)
     const templates = JSON.parse(await run(['containers', 'templates', '--profile', 'e2e']))
     assert.equal(templates.templates.length, 2)
 
