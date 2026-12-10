@@ -85,6 +85,7 @@ pub fn check_worker(
     let do_ctx = crate::worker_pkg::DoPackCtx {
         pepper: [0x63; 32],
         prior_classes: &[],
+        deleted_unique_keys: &[],
     };
     let pkg = assemble(g, overrides, CHECK_TENANT, &|_| None, Some(&do_ctx))?;
     validate_packed_worker(&pkg, overrides)?;
