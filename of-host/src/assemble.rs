@@ -1372,7 +1372,9 @@ impl Assembler {
 /// no consumer can drift into its own subset. Engine namespace
 /// `uniqueKey`s are emitted by capnp.rs verbatim from
 /// `workflows[].unique_key`, so the dir name and the key agree.
-fn worker_class_keys(worker: &snapshot_protocol::compute_desired::WorkerDesired) -> Vec<String> {
+pub(crate) fn worker_class_keys(
+    worker: &snapshot_protocol::compute_desired::WorkerDesired,
+) -> Vec<String> {
     worker
         .durable_object_classes
         .iter()
