@@ -1,6 +1,8 @@
 //! QueueBackend (T37, section 8/10 landed): one independent of-sql database per queue,
-//! reusing all SqlEngine invariants (lease/fencing/tombstone/pre-ack persistence,
-//! committed as a single transaction via `exec_internal`, **never bypassing persistence**).
+//! reusing all SqlEngine invariants (lease/fencing/tombstone/pre-ack persistence;
+//! mutating ops commit as a single transaction via `exec_internal`, **never bypassing
+//! persistence**). The dispatcher's read-only backlog hint is the deliberate
+//! exception: it uses `read_internal` and commits nothing.
 //!
 //! Limit values follow section 8 + miniflare broker measurements -- **decimal** bytes:
 //! single message <=128_000B, batch <=100 messages, batch total <=288_000B, delay 0..=86_400s.
@@ -433,8 +435,9 @@ fn gen_id() -> String {
 
 /// QueueBackend -- finalized in section 10 (signature revised relative to the draft: queue by reference,
 /// ack/retry carry a lease_id settlement guard, now injected for testability and dispatcher
-/// clock consistency; semantics unchanged). All ops commit in a single transaction and go through exec_internal
-/// persistence.
+/// clock consistency; semantics unchanged). Every mutating op commits in a single transaction
+/// and goes through exec_internal persistence; `backlog` is the one explicit
+/// non-committing read used as a dispatch hint.
 #[async_trait::async_trait]
 pub trait QueueBackend: Send + Sync {
     /// Enqueue a batch in a single transaction; `(queue_id, msg_id)` is idempotent -- a duplicate id is deduplicated and
