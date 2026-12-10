@@ -4,6 +4,7 @@
 //! `of.rs` does not accumulate unrelated resource clients and formatters.
 
 pub mod args;
+pub mod hyperdrive;
 pub mod output;
 pub mod pg;
 pub mod plane;
