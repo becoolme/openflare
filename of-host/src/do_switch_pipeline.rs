@@ -690,6 +690,24 @@ fn phase_one(
             });
             match res {
                 Ok(restored) => {
+                    // #413-r4 (B3): the dir is a restore product NOW —
+                    // record the current lease epoch beside it BEFORE
+                    // the replay mutates it. The late marker write at
+                    // the end of the unit is not enough on its own: if
+                    // it fails (or the process dies between placement
+                    // and the write), the marker stays at E-1 beside a
+                    // dir that already holds the replayed baseline, and
+                    // every retry sees `allow_replace` on healthy but
+                    // Newer-than-snapshot data → `AmbiguousLocal` → the
+                    // class could never launch again without an
+                    // operator. With the marker written here, a retry
+                    // sees the current epoch (dir `Intact` → replay via
+                    // the pending marker) and converges by itself.
+                    if restored {
+                        if let Err(f) = mark_epoch_before_launch(tenant, scope, epoch) {
+                            return fail_out(out, abort, f);
+                        }
+                    }
                     // Replay due iff this attempt restored the dir, or
                     // an interrupted attempt's marker binds the dir to
                     // THIS baseline + writer epoch.
@@ -2768,6 +2786,63 @@ mod tests {
                     .to_string_lossy()
                     .contains(".replaced-bak")),
             "no replace happened, so no backup was created"
+        );
+    }
+
+    /// #413-r4 (B3): the lease-epoch marker write can fail — or the
+    /// process can die — AFTER the snapshot was placed but BEFORE the
+    /// new marker lands. The pre-fix ordering (replay, clear the
+    /// pending marker, then write the epoch marker) left a stale marker
+    /// (E-1) beside a dir that already holds the replayed baseline:
+    /// every retry classified it `AmbiguousLocal` and the class could
+    /// never launch again, even once the write failure disappeared.
+    /// The marker must name the restore product BEFORE the replay
+    /// mutates it, so the retry converges by itself.
+    #[test]
+    fn blocked_epoch_marker_after_restore_recovers_on_retry_with_replayed_tail() {
+        let fx = b1_fixture_mode("stale-mark-block", B1End::ClosedNewer);
+        let db = fx.scope.class_dir.join("obj1.sqlite");
+        let len = std::fs::metadata(&db).unwrap().len() as usize;
+        std::fs::write(&db, vec![0xa5u8; len]).unwrap(); // damaged dir
+        crate::do_snapshot::mark_local_dir_epoch(&fx.scope, fx.epoch.0 - 1).unwrap();
+        assert_eq!(
+            crate::do_snapshot::local_dir_epoch(&fx.scope),
+            Some(fx.epoch.0 - 1),
+            "precondition: stale provenance marker"
+        );
+        let ins = vec![PipeIn {
+            scope: fx.scope.clone(),
+            carry: Carry::Lease(fx.epoch),
+            transfer_src: None,
+        }];
+
+        let guard = crate::do_snapshot::epoch_marker_faults::block(
+            &crate::do_snapshot::sibling_epoch_file(&fx.scope),
+        );
+        let out = run(&b1_deps(&fx, cfg(4)), &ins);
+        assert!(
+            matches!(out[0].result, Err(PipeFail::Restore(_))),
+            "blocked marker write is a typed retryable failure: {:?}",
+            out[0].result
+        );
+        drop(guard);
+
+        let retry = run(&b1_deps(&fx, cfg(4)), &ins);
+        assert!(
+            retry[0].result.is_ok(),
+            "retry after the blocked write must launch: {:?}",
+            retry[0].result
+        );
+        assert_eq!(get_val(&db, "a").as_deref(), Some("1"), "baseline restored");
+        assert_eq!(
+            get_val(&db, "b").as_deref(),
+            Some("2"),
+            "shipped WAL tail replayed on the retry"
+        );
+        assert_eq!(
+            crate::do_snapshot::local_dir_epoch(&fx.scope),
+            Some(fx.epoch.0),
+            "retry records the current lease epoch"
         );
     }
 

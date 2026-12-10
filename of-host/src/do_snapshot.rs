@@ -716,13 +716,62 @@ pub fn local_dir_epoch(scope: &PlacementScope) -> Option<u64> {
 /// returned to the caller, which must fail the launch closed: a stale
 /// marker is indistinguishable from stale data provenance on the next
 /// switch, and both serving and replacing become unsafe.
+///
+/// Callers must also write it as soon as the dir becomes a restore
+/// product — BEFORE the WAL tail replay mutates it. A marker that is
+/// only written at the end of the restore+replay unit leaves a stale
+/// (E-1) marker beside an already-replayed, newer-than-snapshot dir
+/// when that write fails: the next attempt then classifies the dir
+/// `AmbiguousLocal` and the class can never launch again.
 pub fn mark_local_dir_epoch(scope: &PlacementScope, epoch: u64) -> std::io::Result<()> {
     let p = sibling_epoch_file(scope);
+    #[cfg(test)]
+    if epoch_marker_faults::is_blocked(&p) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "injected lease-epoch marker write failure",
+        ));
+    }
     if let Some(parent) = p.parent() {
         std::fs::create_dir_all(parent)?;
     }
     let body = format!("{{\"epoch\":{epoch}}}");
     of_securefs::atomic_write(&p, body.as_bytes(), 0o600)
+}
+
+/// Test seam (cfg-gated — no production surface): block the durable
+/// lease-epoch marker write for one class dir, so a test can leave the
+/// exact post-restore shape of a marker write that failed after the dir
+/// was already placed. Keyed by marker path, so concurrently running
+/// tests in the same process never see each other's block.
+#[cfg(test)]
+pub(crate) mod epoch_marker_faults {
+    use std::collections::HashSet;
+    use std::path::{Path, PathBuf};
+    use std::sync::{Mutex, OnceLock};
+
+    fn blocked() -> &'static Mutex<HashSet<PathBuf>> {
+        static BLOCKED: OnceLock<Mutex<HashSet<PathBuf>>> = OnceLock::new();
+        BLOCKED.get_or_init(|| Mutex::new(HashSet::new()))
+    }
+
+    pub(crate) fn is_blocked(path: &Path) -> bool {
+        blocked().lock().unwrap().contains(path)
+    }
+
+    /// Blocks writes to `path` until the guard is dropped.
+    pub(crate) struct BlockGuard(PathBuf);
+
+    impl Drop for BlockGuard {
+        fn drop(&mut self) {
+            blocked().lock().unwrap().remove(&self.0);
+        }
+    }
+
+    pub(crate) fn block(path: &Path) -> BlockGuard {
+        blocked().lock().unwrap().insert(path.to_path_buf());
+        BlockGuard(path.to_path_buf())
+    }
 }
 
 /// MIG-17-r2 (B1): `<uniqueKey>.wal-replay-pending` beside `class_dir`
