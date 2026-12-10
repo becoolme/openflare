@@ -68,6 +68,11 @@ let queueCreates = 0
 const hyperdriveCredentialPuts = []
 const pgCredentialPuts = []
 const containers = new Map()
+const containerBuildEnvs = new Map()
+const containerBuildEnvPuts = []
+const containerBuildEnvDeletes = []
+let containerBuildEnvConflictOnce = false
+let containerBuildEnvRevision = 0
 const secretsStoreRows = new Map()
 const secretsStorePuts = []
 const doClasses = new Map()
@@ -82,6 +87,27 @@ let revision = 0
 const json = (res, status, data) => {
   res.writeHead(status, { 'content-type': 'application/json' })
   res.end(JSON.stringify(status >= 400 ? { error: { code: 'E2E', message: data } } : { data }))
+}
+const publicBuildEnv = (state) => ({
+  revision: state.revision,
+  variables: state.variables.map((entry) => entry.secret
+    ? { name: entry.name, secret: true }
+    : { name: entry.name, secret: false, value: entry.value }),
+})
+const stepUpRequired = (res, action, label, resource) => {
+  res.writeHead(403, { 'content-type': 'application/json' })
+  res.end(JSON.stringify({
+    data: null,
+    error: {
+      code: 'OF_STEP_UP_REQUIRED',
+      message: 'Confirm it is you to continue.',
+      action,
+      label,
+      methods: ['totp'],
+      mode: 'always',
+      resource,
+    },
+  }))
 }
 const wid = (team, name) => `${team}:${name}`
 const workerOf = (parts) => {
@@ -101,7 +127,7 @@ const apiKeyDetails = new Map()
 // Flip off to simulate planes that predate key introspection: scoped keys
 // are then authenticated at `/api/v1/identity` and refused with 403.
 let identityIntrospection = true
-const KEY_RESOURCES = ['workers', 'kv', 'd1', 'r2', 'queues', 'hyperdrive', 'workflows', 'durable-objects', 'domains', 'cells', 'teams', 'backups', 'edge', 'git-deploy', 'assets']
+const KEY_RESOURCES = ['workers', 'kv', 'd1', 'r2', 'queues', 'hyperdrive', 'workflows', 'durable-objects', 'domains', 'cells', 'teams', 'backups', 'edge', 'git-deploy', 'assets', 'containers']
 const opScope = (opId) => {
   if (d1Ops.has(opId)) return 'd1:write'
   const kv = kvOps.get(opId)
@@ -869,13 +895,66 @@ const server = http.createServer((req, res) => {
           createdAt: new Date().toISOString(),
         }
         containers.set(`${team}/${b.name}`, row)
+        containerBuildEnvs.set(`${team}/${b.name}`, { revision: `build-env-rev-${++containerBuildEnvRevision}`, variables: [] })
         return json(res, 201, { container: row, deployment: { deploymentId: row.activeDeploymentId, cause: 'CREATE' }, revision: 42 })
       }
       const row = containers.get(`${team}/${name}`)
       if (!row) return json(res, 404, 'Container not found')
+      if (sub === 'build-environment') {
+        const key = `${team}/${name}`
+        const state = containerBuildEnvs.get(key) ?? { revision: `build-env-rev-${++containerBuildEnvRevision}`, variables: [] }
+        containerBuildEnvs.set(key, state)
+        const variableName = parts[9] ? decodeURIComponent(parts[9]) : null
+        const writeStepUp = (req.method === 'PUT' || req.method === 'DELETE') && name === 'stepapp'
+        if (writeStepUp) {
+          const action = req.method === 'DELETE' ? 'containers.build_environment.delete' : 'containers.build_environment.set'
+          return stepUpRequired(res, action, `Update build environment for ${name}`, u.pathname)
+        }
+        const raced = containerBuildEnvConflictOnce && name === 'web' && (req.method === 'PUT' || req.method === 'DELETE')
+        if (raced) {
+          containerBuildEnvConflictOnce = false
+          state.revision = `build-env-rev-${++containerBuildEnvRevision}`
+          return json(res, 412, 'Build environment changed. Reload before saving.')
+        }
+        const expectMatch = `"${state.revision}"`
+        if ((req.method === 'PUT' || req.method === 'DELETE') && req.headers['if-match'] !== expectMatch) {
+          return json(res, 412, 'Build environment changed. Reload before saving.')
+        }
+        if (!variableName && req.method === 'GET') {
+          return json(res, 200, publicBuildEnv(state))
+        }
+        if (!variableName && req.method === 'PUT') {
+          if (!Array.isArray(b.variables)) return json(res, 400, 'Invalid request: variables')
+          const previous = new Map(state.variables.map((entry) => [entry.name, entry]))
+          const resolved = []
+          for (const entry of b.variables) {
+            if (!entry || typeof entry.name !== 'string' || typeof entry.secret !== 'boolean') return json(res, 400, 'Invalid request: variables')
+            let value = entry.value
+            if (entry.secret && value === undefined) value = previous.get(entry.name)?.value
+            if (typeof value !== 'string') return json(res, 400, 'Invalid request: value')
+            resolved.push({ name: entry.name, secret: entry.secret, value })
+          }
+          resolved.sort((a, z) => a.name.localeCompare(z.name))
+          containerBuildEnvPuts.push({ name, ifMatch: req.headers['if-match'], variables: structuredClone(b.variables) })
+          state.variables = resolved
+          state.revision = `build-env-rev-${++containerBuildEnvRevision}`
+          return json(res, 200, publicBuildEnv(state))
+        }
+        if (variableName && req.method === 'DELETE') {
+          if (parts.length !== 10) return json(res, 404, 'not found')
+          const before = state.variables.length
+          state.variables = state.variables.filter((entry) => entry.name !== variableName)
+          if (state.variables.length === before) return json(res, 404, 'Build variable not found')
+          containerBuildEnvDeletes.push({ name, variableName, ifMatch: req.headers['if-match'] })
+          state.revision = `build-env-rev-${++containerBuildEnvRevision}`
+          return json(res, 200, { ...publicBuildEnv(state), name: variableName, deleted: true })
+        }
+        return json(res, 404, 'not found')
+      }
       if (!sub && req.method === 'GET') return json(res, 200, { container: row })
       if (!sub && req.method === 'DELETE') {
         containers.delete(`${team}/${name}`)
+        containerBuildEnvs.delete(`${team}/${name}`)
         return json(res, 200, { deleted: true, revision: 43, purgedVolumes: u.searchParams.get('purgeVolumes') === '1' })
       }
       if (sub === 'restart' && req.method === 'POST') {
@@ -1243,6 +1322,7 @@ const spawnOf = (args, input = '', cwd, extraEnv = {}) => new Promise((resolve, 
 // commands are exercised explicitly by the Rust cli_contract test, so the
 // helper supplies the non-interactive --yes confirmation here.
 const DESTRUCTIVE_PREFIXES = [
+  'containers build-env delete',
   'containers delete',
   'd1 delete',
   'd1 import',
@@ -2338,6 +2418,55 @@ new_classes=["KvCounter"]
     assert.match(logs.logs[0].message, /q=hello/)
     const templates = JSON.parse(await run(['containers', 'templates', '--profile', 'e2e']))
     assert.equal(templates.templates.length, 2)
+
+    const initialBuildEnv = JSON.parse(await run(['containers', 'build-env', 'list', 'web', '--profile', 'e2e']))
+    assert.deepEqual(initialBuildEnv.variables, [])
+    assert.equal(typeof initialBuildEnv.revision, 'string')
+    assert.match(await runErr(['containers', 'build-env', 'list', 'web', '--wat', 'x', '--profile', 'e2e']), /unknown of containers build-env option/)
+    assert.match(await runErr(['containers', 'build-env', 'set', 'web', 'OPENFLARE_BAD=1', '--profile', 'e2e']), /reserved build variable name/)
+    assert.match(await runErr(['containers', 'build-env', 'set', 'web', 'NPM_TOKEN=inline', '--secret', '--profile', 'e2e']), /must not be passed in argv/)
+    assert.equal(containerBuildEnvPuts.length, 0)
+
+    const publicBuildEnv = JSON.parse(await run(['containers', 'build-env', 'set', 'web', 'RELEASE_CHANNEL=stable', '--profile', 'e2e']))
+    assert.deepEqual(publicBuildEnv.variables, [{ name: 'RELEASE_CHANNEL', secret: false, value: 'stable' }])
+    assert.equal(containerBuildEnvPuts.at(-1).ifMatch, `"${initialBuildEnv.revision}"`)
+    assert.deepEqual(containerBuildEnvPuts.at(-1).variables, [{ name: 'RELEASE_CHANNEL', secret: false, value: 'stable' }])
+
+    const buildSecret = 'build-secret-value-9f3e'
+    const buildEnvPutsBeforeEmptySecret = containerBuildEnvPuts.length
+    assert.match(await runErr(['containers', 'build-env', 'set', 'web', 'NPM_TOKEN', '--secret', '--profile', 'e2e']), /build secret value is empty/)
+    assert.equal(containerBuildEnvPuts.length, buildEnvPutsBeforeEmptySecret)
+    const secretBuildEnv = JSON.parse(await run(['containers', 'build-env', 'set', 'web', 'NPM_TOKEN', '--secret', '--profile', 'e2e'], `${buildSecret}\n`))
+    assert.deepEqual(secretBuildEnv.variables.find((x) => x.name === 'NPM_TOKEN'), { name: 'NPM_TOKEN', secret: true })
+    const secretPut = containerBuildEnvPuts.at(-1)
+    assert.deepEqual(secretPut.variables.find((x) => x.name === 'NPM_TOKEN'), { name: 'NPM_TOKEN', secret: true, value: buildSecret })
+    assert.equal(JSON.stringify(secretBuildEnv).includes(buildSecret), false)
+
+    JSON.parse(await run(['containers', 'build-env', 'set', 'web', 'RELEASE_CHANNEL=beta', '--profile', 'e2e']))
+    const updatePut = containerBuildEnvPuts.at(-1)
+    assert.deepEqual(updatePut.variables.find((x) => x.name === 'NPM_TOKEN'), { name: 'NPM_TOKEN', secret: true })
+    const storedBuildEnv = containerBuildEnvs.get('e2e/web')
+    assert.equal(storedBuildEnv.variables.find((x) => x.name === 'NPM_TOKEN').value, buildSecret)
+    const listedBuildEnv = JSON.parse(await run(['containers', 'build-env', 'list', 'web', '--profile', 'e2e']))
+    assert.deepEqual(listedBuildEnv.variables.find((x) => x.name === 'NPM_TOKEN'), { name: 'NPM_TOKEN', secret: true })
+    assert.equal(JSON.stringify(listedBuildEnv).includes(buildSecret), false)
+
+    const beforeBuildEnvDelete = JSON.parse(await run(['containers', 'build-env', 'list', 'web', '--profile', 'e2e']))
+    const afterBuildEnvDelete = JSON.parse(await run(['containers', 'build-env', 'delete', 'web', 'RELEASE_CHANNEL', '--profile', 'e2e']))
+    assert.deepEqual(afterBuildEnvDelete.variables, [{ name: 'NPM_TOKEN', secret: true }])
+    assert.equal(containerBuildEnvDeletes.at(-1).ifMatch, `"${beforeBuildEnvDelete.revision}"`)
+    assert.match(await runErr(['containers', 'build-env', 'delete', 'web', 'MISSING', '--profile', 'e2e']), /Build variable not found/)
+
+    containerBuildEnvConflictOnce = true
+    const conflict = await runErr(['containers', 'build-env', 'set', 'web', 'RELEASE_CHANNEL=raced', '--profile', 'e2e'])
+    assert.match(conflict, /changed concurrently/)
+    assert.match(conflict, /no change was made/)
+
+    JSON.parse(await run(['containers', 'create', 'stepapp', '--image', 'nginx:latest', '--port', 'http:80', '--profile', 'e2e']))
+    const stepUpError = await runErr(['containers', 'build-env', 'set', 'stepapp', 'KEY=value', '--profile', 'e2e'])
+    assert.match(stepUpError, /cannot perform a console second-factor step-up/)
+    assert.match(stepUpError, /scoped API key/)
+
     const deleted = JSON.parse(await run(['containers', 'delete', 'cache', '--purge-volumes', '--profile', 'e2e']))
     assert.equal(deleted.deleted, true)
     assert.equal(deleted.purgedVolumes, true)
@@ -2889,6 +3018,7 @@ deleted_classes=["OldDO"]
     assert(!allCliOutput.includes(credential), 'CLI output must not echo a credential')
   }
   assert(!allCliOutput.includes('super-secret-value'), 'CLI output must not echo secret values')
+  assert(!allCliOutput.includes('build-secret-value-9f3e'), 'CLI output must not echo build secret values')
   console.log(`control-plane CLI contract e2e ok (${requests.length} requests)`)
 } finally {
   server.close()

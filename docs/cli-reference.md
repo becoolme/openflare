@@ -47,6 +47,9 @@ _`cargo run -p of-local --bin of -- __catalog --markdown` and replace this block
 | `of artifact verify` | `--json` |
 | `of build` | `--config-sandbox <node\|worker>` (default: `node`) `--env <value>` `--format <openflare-artifact>` `--json` `--name <value>` `--output <value>` `--tag <value>` `--var <value>` |
 | `of check` | `--config-sandbox <node\|worker>` (default: `node`) `--env <value>` `--json` `--tag <value>` `--var <value>` |
+| `of containers build-env delete` (destructive) | `--profile <value>` `--yes` |
+| `of containers build-env list` | `--profile <value>` |
+| `of containers build-env set` | `--profile <value>` `--secret` |
 | `of containers create` | `--auto-domain` `--credential <value>` `--env <value>` `--environment <value>` `--image <value>` `--instance <value>` (default: `basic`) `--port <value>` `--profile <value>` `--project <value>` `--replicas <value>` `--restart-policy <always\|onFailure>` `--secret <value>` `--var <value>` `--volume <value>` |
 | `of containers delete` (destructive) | `--profile <value>` `--purge-volumes` `--yes` |
 | `of containers deployments` | `--profile <value>` |
@@ -796,6 +799,19 @@ replayed by deploy because the plane's class rows are worker-scoped mutable
 lifecycle state; those configurations fail explicitly rather than being dropped
 or partially applied. Removing a migration from config never deletes the class
 row. Deploy output reports `durableObjectClassesDeclared`.
+
+Control-plane container build variables and build secrets are managed with
+`of containers build-env list|set|delete`. `list` prints public values and
+secret entries as names only. `set` writes the whole variable set with the
+plane revision as a compare-and-swap precondition; unchanged secrets are sent
+back without values so the plane preserves them. A 412 conflict fails the
+command instead of overwriting another writer; list the environment again and
+retry. `delete` uses the plane's single-variable delete route under the same
+precondition. Secret values are read only from the hidden prompt or piped
+stdin with `KEY --secret`, never from argv, and are redacted from command
+output. Plane step-up challenges are reported as actionable CLI errors:
+step-up is specific to console sessions, so use a scoped API key for CLI
+access or confirm the action in the console.
 
 Control-plane Secrets Store deploys bind existing team-level plane rows by
 `storeId`/`secretName`; values never enter the version body or CLI output.
