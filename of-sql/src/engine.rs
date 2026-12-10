@@ -2191,6 +2191,59 @@ impl RusqliteEngine {
         result
     }
 
+    /// Engine-internal read transaction -- the same gate/lease/deadline handling as
+    /// [`Self::exec_internal`], but the transaction is never committed and no LSN
+    /// advances. Any write the closure performs is rolled back when the transaction
+    /// is dropped, so callers may only use it for bounded read-only probes.
+    ///
+    /// This exists for polling paths such as the queue dispatcher's backlog hint:
+    /// a durable commit on every idle poll would upload a WAL segment and eventually
+    /// a snapshot for a queue that has no traffic.
+    pub(crate) fn read_internal<T>(
+        &self,
+        ctx: &TxnCtx,
+        f: impl FnOnce(&rusqlite::Transaction<'_>) -> Result<T, EngineError>,
+    ) -> Result<T, EngineError> {
+        if self.dropped.load(Ordering::SeqCst) {
+            return Err(EngineError::Dropped);
+        }
+        if self.fenced.load(Ordering::SeqCst) {
+            return Err(EngineError::Fenced(self.lease_epoch.load(Ordering::SeqCst)));
+        }
+        let mut inner = self.lock_inner(ctx.deadline)?;
+        self.ensure_lease(&mut inner, ctx.deadline)?;
+        let internal = inner.internal.clone();
+
+        let result = {
+            let tx = inner.conn.transaction().map_err(EngineError::Sqlite)?;
+            security::arm_deadline(&tx, ctx.deadline);
+            // Drop guard: the bypass flag is reset whether f returns, Errs or panics.
+            struct FlagReset(security::InternalFlag);
+            impl Drop for FlagReset {
+                fn drop(&mut self) {
+                    self.0.set(false);
+                }
+            }
+            internal.set(true);
+            let _guard = FlagReset(internal);
+            let out = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(&tx)));
+            match out {
+                Err(_panic) => Err(EngineError::Message("internal read panicked".into())),
+                Ok(Err(e)) => Err(e),
+                Ok(Ok(v)) => {
+                    if self.dropped.load(Ordering::SeqCst) {
+                        Err(EngineError::Dropped)
+                    } else {
+                        Ok(v)
+                    }
+                }
+            }
+            // `tx` is dropped here: an intentionally uncommitted read transaction.
+        };
+        security::disarm_deadline(&inner.conn);
+        result
+    }
+
     /// Current commit position (the source of the bookmark's lsn).
     pub fn commit_lsn(&self) -> u64 {
         self.commit_lsn.load(Ordering::SeqCst)

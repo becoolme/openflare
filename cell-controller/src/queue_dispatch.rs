@@ -59,8 +59,9 @@ use tokio::sync::Mutex;
 pub const GLOBAL_INFLIGHT_MAX: usize = 32;
 /// Margin between delivery and settlement (msg lease must be > delivery timeout + this margin).
 const SETTLE_MARGIN: Duration = Duration::from_secs(15);
-/// Default dispatch holder TTL is 15s (claim renews it every tick; takeover
-/// delay after a crash is <= TTL).
+/// Default dispatch holder TTL is 15s. Claim renews it; an idle lane with no
+/// visible messages does not claim, so the lease simply lapses and the
+/// takeover delay after a crash is <= TTL once messages appear.
 pub const DISPATCH_TTL_DEFAULT_MS: i64 = 15_000;
 /// Default message lease is 90s (> delivery timeout 60s + margin 15s).
 pub const MSG_LEASE_DEFAULT_MS: i64 = 90_000;
@@ -326,6 +327,19 @@ impl QueueSqlClient {
             req["maxBytes"] = b.into();
         }
         self.call(queue_id, "claim", &req).await
+    }
+
+    /// Read-only "is there anything to claim?" probe: no dispatch lease is
+    /// taken or renewed and of-sql does not commit, so an idle queue costs one
+    /// cheap read per tick instead of a durable write.
+    async fn backlog(&self, queue_id: &str) -> Result<u64, SqlCallError> {
+        let doc = self
+            .call(queue_id, "backlog", &serde_json::json!({}))
+            .await?;
+        Ok(doc
+            .get("visibleCount")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0))
     }
 
     async fn ack(
@@ -701,6 +715,10 @@ struct Lane {
     platform_streak: u32,
     /// Dispatch epoch of the most recent claim (observability).
     dispatch_epoch: u64,
+    /// Expiry of the dispatch lease this dispatcher last acquired (0 = none
+    /// known). Used to renew only near TTL/3 while work is outstanding instead
+    /// of committing a lease write on every idle tick.
+    lease_expires_at_ms: i64,
     /// Earliest retry time after the previous batch's settlement failed (settlement failure backoff).
     settle_not_before_ms: i64,
     /// Consecutive backend settlement failures; advances the bounded claim backoff.
@@ -709,12 +727,49 @@ struct Lane {
     settle_generation: u64,
 }
 
+impl Lane {
+    fn new(tenant_id: String, worker_id: String, pod_id: String, cfg: ResolvedConsumer) -> Self {
+        Self {
+            tenant_id,
+            worker_id,
+            pod_id,
+            cfg,
+            pending: Vec::new(),
+            pending_since_ms: None,
+            pending_bytes: 0,
+            inflight: 0,
+            not_before_ms: 0,
+            platform_not_before_ms: 0,
+            platform_streak: 0,
+            release_retry: Vec::new(),
+            dispatch_epoch: 0,
+            lease_expires_at_ms: 0,
+            settle_not_before_ms: 0,
+            settle_streak: 0,
+            settle_generation: 0,
+        }
+    }
+}
+
+/// A lane plus the desired-state spec to apply under its own lock at tick time.
+struct LaneEntry {
+    qid: String,
+    lane: Arc<Mutex<Lane>>,
+    tenant_id: String,
+    worker_id: String,
+    pod_id: String,
+    cfg: ResolvedConsumer,
+}
+
 /// Queue dispatcher -- `tick` is driven by the controller loop about every ~1s.
 pub struct QueueDispatcher {
     sql: Arc<QueueSqlClient>,
     invoker: Arc<dyn QueueInvoker>,
     cfg: DispatchConfig,
-    lanes: Arc<Mutex<BTreeMap<String, Lane>>>,
+    /// One mutex per lane: a slow claim (or settle) for one queue never blocks
+    /// the other queues' ticks or their settle paths. The map mutex is only
+    /// held for lookup/insert, never across I/O.
+    lanes: Arc<Mutex<BTreeMap<String, Arc<Mutex<Lane>>>>>,
     global_sem: Arc<tokio::sync::Semaphore>,
     /// T37b-r4: rate limiting of claim/deliver/settle error logs -- "at most one per key per
     /// 10s", so repeated failures do not flood the log but are never silent (in the field there was once a
@@ -756,6 +811,12 @@ impl LogThrottle {
 /// Interval for rate limiting warn logs -- persistent failures log once per 10s; after recovery the next one is normal.
 const LOG_WARN_INTERVAL: Duration = Duration::from_secs(10);
 
+/// Bound on concurrent per-lane tick work. A cell can have hundreds of queues;
+/// serializing one remote call per queue would make a tick longer than the 1s
+/// cadence and stall every other lane. The bound keeps the in-flight of-sql
+/// request count predictable while allowing independent lanes to progress.
+const LANE_TICK_CONCURRENCY: usize = 32;
+
 /// Observable summary of one tick (aggregated by controller/metrics).
 #[derive(Debug, Default)]
 pub struct DispatchTickOutcome {
@@ -768,6 +829,37 @@ pub struct DispatchTickOutcome {
     /// Number of queues where this side holds the lease (claim succeeded, including empty batches) -- basis for the T37b-r leader-election log /
     /// `of_queue_dispatcher_lease`.
     pub lease_held: usize,
+}
+
+/// Per-lane contribution, merged after all lanes finish.
+#[derive(Debug, Default, Clone, Copy)]
+struct LaneTick {
+    claimed: usize,
+    dispatched: usize,
+    lease_lost: usize,
+    claim_errors: usize,
+    lease_held: usize,
+}
+
+impl LaneTick {
+    fn merge_into(self, out: &mut DispatchTickOutcome) {
+        out.claimed += self.claimed;
+        out.dispatched += self.dispatched;
+        out.lease_lost += self.lease_lost;
+        out.claim_errors += self.claim_errors;
+        out.lease_held += self.lease_held;
+    }
+}
+
+/// Look up a lane without holding the map mutex while waiting for (or using)
+/// the lane itself. The returned handle is cloned so the map can be refreshed
+/// or the lane removed concurrently; a detached lane simply stops being used.
+async fn lane_handle(
+    lanes: &Mutex<BTreeMap<String, Arc<Mutex<Lane>>>>,
+    qid: &str,
+) -> Option<Arc<Mutex<Lane>>> {
+    let map = lanes.lock().await;
+    map.get(qid).cloned()
 }
 
 impl QueueDispatcher {
@@ -846,199 +938,272 @@ impl QueueDispatcher {
         }
         // Remove lanes that are not in desired -- their pending messages stay leased
         // (they become visible and are re-delivered after the lease expires), and a removed consumer is never dispatched to.
+        //
+        // The map mutex is held only for insert/lookup; per-lane work then runs
+        // behind that lane's own mutex. One slow of-sql call can therefore delay
+        // only its own queue, not the tick or another queue's settlement.
+        let mut lane_refs: Vec<LaneEntry> = Vec::with_capacity(wanted.len());
         {
             let mut lanes = self.lanes.lock().await;
             lanes.retain(|qid, _| wanted.contains_key(qid));
             for (qid, (tenant, worker, pod, cfg)) in wanted {
-                let lane = lanes.entry(qid.clone()).or_insert_with(|| Lane {
-                    tenant_id: tenant.clone(),
-                    worker_id: worker.clone(),
-                    pod_id: pod.clone(),
-                    cfg: cfg.clone(),
-                    pending: Vec::new(),
-                    pending_since_ms: None,
-                    pending_bytes: 0,
-                    inflight: 0,
-                    not_before_ms: 0,
-                    platform_not_before_ms: 0,
-                    platform_streak: 0,
-                    release_retry: Vec::new(),
-                    dispatch_epoch: 0,
-                    settle_not_before_ms: 0,
-                    settle_streak: 0,
-                    settle_generation: 0,
+                let lane = lanes.entry(qid.clone()).or_insert_with(|| {
+                    Arc::new(Mutex::new(Lane::new(
+                        tenant.clone(),
+                        worker.clone(),
+                        pod.clone(),
+                        cfg.clone(),
+                    )))
                 });
+                lane_refs.push(LaneEntry {
+                    qid,
+                    lane: lane.clone(),
+                    tenant_id: tenant,
+                    worker_id: worker,
+                    pod_id: pod,
+                    cfg,
+                });
+            }
+        }
+
+        let sem = Arc::new(tokio::sync::Semaphore::new(LANE_TICK_CONCURRENCY));
+        let futs = lane_refs.into_iter().map(|entry| {
+            let sem = sem.clone();
+            async move {
+                let Ok(_permit) = sem.acquire().await else {
+                    return LaneTick::default();
+                };
+                let mut lane = entry.lane.lock().await;
                 // Refresh in place when desired changes (pod migration / config update) -- inflight
                 // batches keep settling against the old pod (lease semantics guarantee correctness).
-                lane.tenant_id = tenant;
-                lane.worker_id = worker;
-                lane.pod_id = pod;
-                lane.cfg = cfg;
+                lane.tenant_id = entry.tenant_id;
+                lane.worker_id = entry.worker_id;
+                lane.pod_id = entry.pod_id;
+                lane.cfg = entry.cfg;
+                self.process_lane(&entry.qid, &mut lane, now_ms).await
             }
-            // claim/dispatch decisions are made within the same lane lock (ticks are driven serially).
-            for (qid, lane) in lanes.iter_mut() {
-                // T37b-r6 release retry: groups whose backend call failed on the previous tick are retried once
-                // per group per tick (delay=0 -- the lane backoff has passed, make visible again immediately);
-                // if the lease expired -> LeaseLost clears itself (messages were taken over by a successor).
-                if !lane.release_retry.is_empty() {
-                    let groups = std::mem::take(&mut lane.release_retry);
-                    for (lease, msgs) in groups {
-                        let items: Vec<(String, u32)> =
-                            msgs.iter().map(|m| (m.id.clone(), 0)).collect();
-                        let n = items.len();
-                        match self.sql.release(qid, &lease, &items).await {
-                            Ok(()) => {
-                                crate::metrics::queue_released(n);
-                                tracing::debug!(queue = %qid, n,
-                                    "queue release retry succeeded");
-                            }
-                            Err(SqlCallError::LeaseLost) => {
-                                crate::metrics::queue_settle_blocked("lease_lost", n);
-                                if self
-                                    .log_throttle
-                                    .allow(&format!("settle:{qid}"), LOG_WARN_INTERVAL)
-                                {
-                                    tracing::info!(queue = %qid, op = "release_retry", n,
-                                        "queue release retry dropped — lease lost");
-                                }
-                            }
-                            Err(e) => {
-                                crate::metrics::queue_settle_blocked("backend", n);
-                                if self
-                                    .log_throttle
-                                    .allow(&format!("settle:{qid}"), LOG_WARN_INTERVAL)
-                                {
-                                    tracing::warn!(queue = %qid, op = "release_retry", n,
-                                        error = ?e,
-                                        "queue release retry failed — next tick");
-                                }
-                                lane.release_retry.push((lease, msgs));
-                            }
+        });
+        for lane_out in futures::future::join_all(futs).await {
+            lane_out.merge_into(&mut out);
+        }
+        crate::metrics::queue_lease(out.lease_held > 0, 0);
+        if out.claimed > 0 || out.dispatched > 0 {
+            tracing::info!(
+                claimed = out.claimed,
+                dispatched = out.dispatched,
+                lease_held = out.lease_held,
+                "queue dispatch tick"
+            );
+        }
+        out
+    }
+
+    /// One lane's share of a tick. The caller already holds this lane's mutex;
+    /// other lanes run independently.
+    async fn process_lane(&self, qid: &str, lane: &mut Lane, now_ms: i64) -> LaneTick {
+        let mut out = LaneTick::default();
+        // T37b-r6 release retry: groups whose backend call failed on the previous tick are retried once
+        // per group per tick (delay=0 -- the lane backoff has passed, make visible again immediately);
+        // if the lease expired -> LeaseLost clears itself (messages were taken over by a successor).
+        if !lane.release_retry.is_empty() {
+            let groups = std::mem::take(&mut lane.release_retry);
+            for (lease, msgs) in groups {
+                let items: Vec<(String, u32)> = msgs.iter().map(|m| (m.id.clone(), 0)).collect();
+                let n = items.len();
+                match self.sql.release(qid, &lease, &items).await {
+                    Ok(()) => {
+                        crate::metrics::queue_released(n);
+                        tracing::debug!(queue = %qid, n,
+                            "queue release retry succeeded");
+                    }
+                    Err(SqlCallError::LeaseLost) => {
+                        crate::metrics::queue_settle_blocked("lease_lost", n);
+                        if self
+                            .log_throttle
+                            .allow(&format!("settle:{qid}"), LOG_WARN_INTERVAL)
+                        {
+                            tracing::info!(queue = %qid, op = "release_retry", n,
+                                "queue release retry dropped — lease lost");
                         }
                     }
+                    Err(e) => {
+                        crate::metrics::queue_settle_blocked("backend", n);
+                        if self
+                            .log_throttle
+                            .allow(&format!("settle:{qid}"), LOG_WARN_INTERVAL)
+                        {
+                            tracing::warn!(queue = %qid, op = "release_retry", n,
+                                error = ?e,
+                                "queue release retry failed — next tick");
+                        }
+                        lane.release_retry.push((lease, msgs));
+                    }
                 }
-                if now_ms < lane.not_before_ms {
-                    continue;
-                }
-                // T37b-r5: during platform-side backoff the whole lane sleeps -- released
-                // messages become visible again after the delay, new messages wait in order; letting the dispatch lease
-                // expire is harmless (the same holder takes it over via CAS on the next tick).
-                if now_ms < lane.platform_not_before_ms {
-                    continue;
-                }
-                // 1) claim to top up pending (every claim also renews the dispatch lease).
-                //    T37b-r: the byte budget deducts the existing amount -- once pending has filled the budget,
-                //    do not claim more (bytes>=budget in the batching condition dispatches immediately).
-                let byte_room = self.cfg.claim_max_bytes.saturating_sub(lane.pending_bytes);
-                if lane.pending.len() < lane.cfg.batch_size as usize
-                    && lane.inflight < lane.cfg.max_concurrency as usize
-                    && now_ms >= lane.settle_not_before_ms
-                    && byte_room > 0
-                {
-                    let want = lane.cfg.batch_size - lane.pending.len() as u32;
-                    let pending_before = lane.pending.len();
-                    match self
-                        .sql
-                        .claim(
-                            qid,
-                            &self.cfg.holder_id,
-                            self.cfg.dispatch_ttl_ms,
-                            want,
-                            Some(byte_room),
-                            self.cfg.msg_lease_ms,
-                        )
-                        .await
-                    {
-                        Ok(doc) => {
-                            out.lease_held += 1;
-                            lane.dispatch_epoch = doc
-                                .get("dispatchEpoch")
-                                .and_then(|v| v.as_u64())
-                                .unwrap_or(0);
-                            if let Some(msgs) = doc.get("messages").and_then(|v| v.as_array()) {
-                                for m in msgs {
-                                    if let Some(pm) = parse_claimed(m) {
-                                        lane.pending_bytes += pm.body_hex.len() as u64 / 2;
-                                        lane.pending.push(pm);
-                                    }
-                                }
-                            }
-                            let got = lane.pending.len() - pending_before;
-                            out.claimed += got;
-                            // T37b-r4: every claim round must leave a trace (debug) --
-                            // "lease held but completely silent" must not happen again.
-                            tracing::debug!(
+            }
+        }
+        if now_ms < lane.not_before_ms {
+            return out;
+        }
+        // T37b-r5: during platform-side backoff the whole lane sleeps -- released
+        // messages become visible again after the delay, new messages wait in order; letting the dispatch lease
+        // expire is harmless (the same holder takes it over via CAS on the next tick).
+        if now_ms < lane.platform_not_before_ms {
+            return out;
+        }
+        // 1) Claim to top up pending (every claim also renews the dispatch lease).
+        //    T37b-r: the byte budget deducts the existing amount -- once pending has filled the budget,
+        //    do not claim more (bytes>=budget in the batching condition dispatches immediately).
+        //
+        //    An idle lane (nothing pending, nothing in flight) first asks for a
+        //    cheap read-only backlog hint. With no visible messages there is
+        //    nothing to claim, so it neither commits a lease renewal nor uploads
+        //    a WAL segment. While work is outstanding the lease is still renewed,
+        //    but only within TTL/3 of expiry, not on every tick.
+        let byte_room = self.cfg.claim_max_bytes.saturating_sub(lane.pending_bytes);
+        let claim_window = now_ms >= lane.settle_not_before_ms;
+        let can_top_up = claim_window
+            && lane.pending.len() < lane.cfg.batch_size as usize
+            && lane.inflight < lane.cfg.max_concurrency as usize
+            && byte_room > 0;
+        let outstanding = !lane.pending.is_empty() || lane.inflight > 0;
+        let lease_due = lane.lease_expires_at_ms == 0
+            || now_ms.saturating_add(self.cfg.dispatch_ttl_ms / 3) >= lane.lease_expires_at_ms;
+        let renewal_due = claim_window && outstanding && lease_due;
+        let claim_max = if can_top_up {
+            if lane.pending.is_empty() {
+                let visible = match self.sql.backlog(qid).await {
+                    Ok(visible) => visible > 0,
+                    Err(e) => {
+                        if self
+                            .log_throttle
+                            .allow(&format!("backlog:{qid}"), LOG_WARN_INTERVAL)
+                        {
+                            tracing::warn!(
                                 queue = %qid,
-                                got,
-                                pending = lane.pending.len(),
-                                pending_bytes = lane.pending_bytes,
-                                inflight = lane.inflight,
-                                epoch = lane.dispatch_epoch,
-                                "queue claim round"
+                                error = ?e,
+                                "queue backlog probe failed — claiming anyway"
                             );
-                            if lane.pending_since_ms.is_none() && !lane.pending.is_empty() {
-                                lane.pending_since_ms = Some(now_ms);
-                            }
                         }
-                        Err(SqlCallError::DispatchHeld { expires_at_ms }) => {
-                            lane.not_before_ms = expires_at_ms;
-                            out.lease_lost += 1;
-                            crate::metrics::queue_lease(false, 0);
-                            if self
-                                .log_throttle
-                                .allow(&format!("held:{qid}"), LOG_WARN_INTERVAL)
-                            {
-                                tracing::info!(
-                                    queue = %qid,
-                                    not_before_ms = expires_at_ms,
-                                    "queue dispatch lease held by another holder"
-                                );
+                        // A probe failure must not stop dispatch: fall back to
+                        // the old unconditional claim rather than going idle.
+                        true
+                    }
+                };
+                if visible {
+                    Some(lane.cfg.batch_size)
+                } else if renewal_due {
+                    // Pure renewal: keep leadership while an in-flight batch
+                    // settles, but claim no new messages.
+                    Some(0)
+                } else {
+                    None
+                }
+            } else {
+                // Pending messages are not dispatched yet: renew the lease and
+                // top up so a batch does not over-expire while it is forming.
+                Some(lane.cfg.batch_size - lane.pending.len() as u32)
+            }
+        } else if renewal_due {
+            Some(0)
+        } else {
+            None
+        };
+        if let Some(want) = claim_max {
+            let pending_before = lane.pending.len();
+            let max_bytes = (want > 0).then_some(byte_room);
+            match self
+                .sql
+                .claim(
+                    qid,
+                    &self.cfg.holder_id,
+                    self.cfg.dispatch_ttl_ms,
+                    want,
+                    max_bytes,
+                    self.cfg.msg_lease_ms,
+                )
+                .await
+            {
+                Ok(doc) => {
+                    out.lease_held += 1;
+                    lane.lease_expires_at_ms = now_ms.saturating_add(self.cfg.dispatch_ttl_ms);
+                    lane.dispatch_epoch = doc
+                        .get("dispatchEpoch")
+                        .and_then(|v| v.as_u64())
+                        .unwrap_or(0);
+                    if let Some(msgs) = doc.get("messages").and_then(|v| v.as_array()) {
+                        for m in msgs {
+                            if let Some(pm) = parse_claimed(m) {
+                                lane.pending_bytes += pm.body_hex.len() as u64 / 2;
+                                lane.pending.push(pm);
                             }
-                            continue;
-                        }
-                        Err(e) => {
-                            out.claim_errors += 1;
-                            if self
-                                .log_throttle
-                                .allow(&format!("claim:{qid}"), LOG_WARN_INTERVAL)
-                            {
-                                tracing::warn!(
-                                    queue = %qid,
-                                    error = ?e,
-                                    "queue claim failed — bounded retry next tick"
-                                );
-                            }
-                            continue;
                         }
                     }
+                    let got = lane.pending.len() - pending_before;
+                    out.claimed += got;
+                    // T37b-r4: every claim round must leave a trace (debug) --
+                    // "lease held but completely silent" must not happen again.
+                    tracing::debug!(
+                        queue = %qid,
+                        got,
+                        pending = lane.pending.len(),
+                        pending_bytes = lane.pending_bytes,
+                        inflight = lane.inflight,
+                        epoch = lane.dispatch_epoch,
+                        "queue claim round"
+                    );
+                    if lane.pending_since_ms.is_none() && !lane.pending.is_empty() {
+                        lane.pending_since_ms = Some(now_ms);
+                    }
                 }
-                // 2) batch ready: full batch, timeout (batch timeout counts from the first pending)
-                //    or byte budget full (T37b-r -- a bytes batch does not idly wait for the timeout).
-                let ready = !lane.pending.is_empty()
-                    && lane.inflight < lane.cfg.max_concurrency as usize
-                    && (lane.pending.len() >= lane.cfg.batch_size as usize
-                        || lane.pending_bytes >= self.cfg.claim_max_bytes
-                        || lane
-                            .pending_since_ms
-                            .is_some_and(|s| now_ms - s >= lane.cfg.batch_timeout_ms));
-                if ready {
-                    let batch = std::mem::take(&mut lane.pending);
-                    lane.pending_bytes = 0;
-                    lane.pending_since_ms = None;
-                    lane.inflight += 1;
-                    self.spawn_deliver(qid.clone(), lane, batch, now_ms);
-                    out.dispatched += 1;
+                Err(SqlCallError::DispatchHeld { expires_at_ms }) => {
+                    lane.not_before_ms = expires_at_ms;
+                    lane.lease_expires_at_ms = 0;
+                    out.lease_lost += 1;
+                    crate::metrics::queue_lease(false, 0);
+                    if self
+                        .log_throttle
+                        .allow(&format!("held:{qid}"), LOG_WARN_INTERVAL)
+                    {
+                        tracing::info!(
+                            queue = %qid,
+                            not_before_ms = expires_at_ms,
+                            "queue dispatch lease held by another holder"
+                        );
+                    }
+                    return out;
+                }
+                Err(e) => {
+                    out.claim_errors += 1;
+                    if self
+                        .log_throttle
+                        .allow(&format!("claim:{qid}"), LOG_WARN_INTERVAL)
+                    {
+                        tracing::warn!(
+                            queue = %qid,
+                            error = ?e,
+                            "queue claim failed — bounded retry next tick"
+                        );
+                    }
+                    return out;
                 }
             }
-            crate::metrics::queue_lease(out.lease_held > 0, 0);
-            if out.claimed > 0 || out.dispatched > 0 {
-                tracing::info!(
-                    claimed = out.claimed,
-                    dispatched = out.dispatched,
-                    lease_held = out.lease_held,
-                    "queue dispatch tick"
-                );
-            }
+        }
+        // 2) batch ready: full batch, timeout (batch timeout counts from the first pending)
+        //    or byte budget full (T37b-r -- a bytes batch does not idly wait for the timeout).
+        let ready = !lane.pending.is_empty()
+            && lane.inflight < lane.cfg.max_concurrency as usize
+            && (lane.pending.len() >= lane.cfg.batch_size as usize
+                || lane.pending_bytes >= self.cfg.claim_max_bytes
+                || lane
+                    .pending_since_ms
+                    .is_some_and(|s| now_ms - s >= lane.cfg.batch_timeout_ms));
+        if ready {
+            let batch = std::mem::take(&mut lane.pending);
+            lane.pending_bytes = 0;
+            lane.pending_since_ms = None;
+            lane.inflight += 1;
+            self.spawn_deliver(qid.to_string(), lane, batch, now_ms);
+            out.dispatched += 1;
         }
         out
     }
@@ -1154,20 +1319,18 @@ impl QueueDispatcher {
                     // Give back the pending ones too -- the lease of a partial batch would expire during
                     // the backoff window, the backend would make it visible again, and a duplicate claim would burn
                     // attempts / cause double delivery; a platform failure always releases everything.
-                    let (delay_secs, rest) = {
-                        let mut lanes = lanes.lock().await;
-                        match lanes.get_mut(&qid2) {
-                            Some(l) => {
-                                l.platform_streak = l.platform_streak.saturating_add(1);
-                                let d = platform_backoff_secs(l.platform_streak, &qid2);
-                                l.platform_not_before_ms = unix_ms_now() + i64::from(d) * 1000;
-                                let rest = std::mem::take(&mut l.pending);
-                                l.pending_bytes = 0;
-                                l.pending_since_ms = None;
-                                (d, rest)
-                            }
-                            None => (platform_backoff_secs(1, &qid2), Vec::new()),
+                    let (delay_secs, rest) = match lane_handle(&lanes, &qid2).await {
+                        Some(lane) => {
+                            let mut l = lane.lock().await;
+                            l.platform_streak = l.platform_streak.saturating_add(1);
+                            let d = platform_backoff_secs(l.platform_streak, &qid2);
+                            l.platform_not_before_ms = unix_ms_now() + i64::from(d) * 1000;
+                            let rest = std::mem::take(&mut l.pending);
+                            l.pending_bytes = 0;
+                            l.pending_since_ms = None;
+                            (d, rest)
                         }
+                        None => (platform_backoff_secs(1, &qid2), Vec::new()),
                     };
                     let mut all = rest;
                     all.extend_from_slice(&batch);
@@ -1183,8 +1346,8 @@ impl QueueDispatcher {
                         );
                     }
                     let failed = settle_release(&sql, &throttle, &queue_id, &all, delay_secs).await;
-                    let mut lanes = lanes.lock().await;
-                    if let Some(l) = lanes.get_mut(&qid2) {
+                    if let Some(lane) = lane_handle(&lanes, &qid2).await {
+                        let mut l = lane.lock().await;
                         l.inflight = l.inflight.saturating_sub(1);
                         if !failed.is_empty() {
                             l.release_retry.extend(failed);
@@ -1218,8 +1381,8 @@ impl QueueDispatcher {
                     });
                     let settle_failure =
                         settle(&sql, &throttle, &queue_id, &cfg, &batch, &result).await;
-                    let mut lanes = lanes.lock().await;
-                    if let Some(l) = lanes.get_mut(&qid2) {
+                    if let Some(lane) = lane_handle(&lanes, &qid2).await {
+                        let mut l = lane.lock().await;
                         l.inflight = l.inflight.saturating_sub(1);
                         if settle_failure.backs_off_source_lane() {
                             l.settle_generation = l.settle_generation.wrapping_add(1);
@@ -1633,6 +1796,10 @@ mod tests {
         /// Forward attempts that actually failed -- lets a test wait for the
         /// failed `dlq_send` before inspecting the lane.
         failed_sends: u64,
+        /// Durable `claim` calls (dispatch-lease writes) across all queues.
+        claims: u64,
+        /// Read-only `backlog` probes across all queues.
+        backlog_reads: u64,
     }
 
     type Shared = Arc<StdMutex<FakeWorld>>;
@@ -1664,6 +1831,12 @@ mod tests {
                     "retryable": true
                 })),
             );
+        }
+        if op == "backlog" {
+            world.backlog_reads += 1;
+        }
+        if op == "claim" {
+            world.claims += 1;
         }
         let q = world.queues.entry(qid.clone()).or_default();
         match op.as_str() {
@@ -1697,6 +1870,19 @@ mod tests {
                 (
                     axum::http::StatusCode::OK,
                     Json(json!({"success": true, "enqueued": enq, "duplicates": dups})),
+                )
+            }
+            "backlog" => {
+                let visible = q
+                    .msgs
+                    .values()
+                    .filter(|m| {
+                        m.visible_at <= now && (m.lease_id.is_none() || m.lease_expiry <= now)
+                    })
+                    .count();
+                (
+                    axum::http::StatusCode::OK,
+                    Json(json!({"success": true, "visibleCount": visible})),
                 )
             }
             "claim" => {
@@ -1862,6 +2048,7 @@ mod tests {
     }
 
     const QID: &str = "qqqqqqqqqqqqqqqqqqqqqqqqqq";
+    const QID2: &str = "rrrrrrrrrrrrrrrrrrrrrrrrrr";
     const DLQID: &str = "dddddddddddddddddddddddddd";
 
     fn desired_with(consumers: Value) -> ComputeDesired {
@@ -2112,6 +2299,132 @@ mod tests {
         assert!(bad.validate().is_err());
     }
 
+    /// The issue's core regression: an idle queue used to CAS/renew its
+    /// dispatch lease on every 1s tick, committing a WAL segment and
+    /// eventually a snapshot forever. The cheap backlog probe must stay
+    /// read-only and no claim may be issued.
+    #[tokio::test]
+    async fn idle_tick_probes_backlog_without_claiming() {
+        let (addr, world) = spawn_fake_sql().await;
+        let inv = Arc::new(AlwaysOk {
+            calls: AtomicU64::new(0),
+        });
+        let d = dispatcher(&addr, inv, cfg("h1"));
+        let desired = desired_with(json!([{"queueId": QID, "queueName": "q"}]));
+        let exp = chrono::Utc::now() + chrono::Duration::minutes(5);
+        let assigns = assignments();
+        for _ in 0..3 {
+            let out = d
+                .tick(Some(&desired), Some(exp), &assigns, chrono::Utc::now())
+                .await;
+            assert_eq!(out.claimed, 0);
+            assert_eq!(out.lease_held, 0);
+            assert_eq!(out.dispatched, 0);
+        }
+        let w = world.lock().unwrap();
+        assert_eq!(
+            w.claims, 0,
+            "an idle queue must not commit a dispatch-lease renewal"
+        );
+        assert_eq!(w.backlog_reads, 3, "one cheap probe per tick");
+        assert!(
+            w.queues[QID].holder.is_none(),
+            "no dispatch lease should be taken while idle"
+        );
+    }
+
+    /// The hint only suppresses claims when there is nothing to take.
+    #[tokio::test]
+    async fn visible_backlog_still_claims() {
+        let (addr, world) = spawn_fake_sql().await;
+        {
+            let mut w = world.lock().unwrap();
+            w.queues.entry(QID.into()).or_default().msgs.insert(
+                "m1".into(),
+                FakeMsg {
+                    body_hex: "aa".into(),
+                    ..Default::default()
+                },
+            );
+        }
+        let inv = Arc::new(AlwaysOk {
+            calls: AtomicU64::new(0),
+        });
+        let d = dispatcher(&addr, inv, cfg("h1"));
+        let desired = desired_with(json!([{"queueId": QID, "queueName": "q"}]));
+        let exp = chrono::Utc::now() + chrono::Duration::minutes(5);
+        let out = d
+            .tick(
+                Some(&desired),
+                Some(exp),
+                &assignments(),
+                chrono::Utc::now(),
+            )
+            .await;
+        assert_eq!(out.claimed, 1);
+        assert_eq!(out.lease_held, 1);
+        let w = world.lock().unwrap();
+        assert_eq!(w.backlog_reads, 1);
+        assert_eq!(w.claims, 1);
+        assert!(w.queues[QID].holder.is_some());
+    }
+
+    /// A slow/locked lane must not delay dispatch for the other lanes: the
+    /// old single map-wide mutex froze every queue behind one of-sql call.
+    #[tokio::test]
+    async fn a_locked_lane_does_not_block_other_lanes() {
+        let (addr, world) = spawn_fake_sql().await;
+        let inv = Arc::new(AlwaysOk {
+            calls: AtomicU64::new(0),
+        });
+        let d = Arc::new(dispatcher(&addr, inv, cfg("h1")));
+        let desired = Arc::new(desired_with(json!([
+            {"queueId": QID, "queueName": "a", "maxBatchSize": 1},
+            {"queueId": QID2, "queueName": "b", "maxBatchSize": 1}
+        ])));
+        let exp = chrono::Utc::now() + chrono::Duration::minutes(5);
+        let assigns = Arc::new(assignments());
+        // Materialise both lanes first.
+        d.tick(Some(&desired), Some(exp), &assigns, chrono::Utc::now())
+            .await;
+
+        let lane_a = lane_handle(&d.lanes, QID).await.expect("lane a exists");
+        // Stand in for a slow claim/settle on queue A.
+        let guard = lane_a.lock().await;
+
+        {
+            let mut w = world.lock().unwrap();
+            w.queues.entry(QID2.into()).or_default().msgs.insert(
+                "m-b".into(),
+                FakeMsg {
+                    body_hex: "bb".into(),
+                    ..Default::default()
+                },
+            );
+        }
+
+        let handle = {
+            let d = d.clone();
+            let desired = desired.clone();
+            let assigns = assigns.clone();
+            tokio::spawn(async move {
+                d.tick(Some(&desired), Some(exp), &assigns, chrono::Utc::now())
+                    .await
+            })
+        };
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while world.lock().unwrap().queues.get(QID2).map_or(0, |q| q.seq) == 0 {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "queue B was blocked behind queue A's lock"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        drop(guard);
+        let out = handle.await.expect("tick task");
+        assert_eq!(out.claimed, 1, "queue B must still be claimed");
+    }
+
     #[tokio::test]
     async fn tick_without_desired_dispatches_nothing() {
         let (addr, world) = spawn_fake_sql().await;
@@ -2231,8 +2544,9 @@ mod tests {
         assert_eq!(out.dispatched, 0);
         assert_eq!(out.claimed, 0);
         {
-            let lanes = d.lanes.lock().await;
-            assert_eq!(lanes.get(QID).unwrap().inflight, 2);
+            let lane = lane_handle(&d.lanes, QID).await.unwrap();
+            let lane = lane.lock().await;
+            assert_eq!(lane.inflight, 2);
         }
         for _ in 0..100 {
             if inv.active.load(Ordering::SeqCst) == 2 {
@@ -2293,12 +2607,10 @@ mod tests {
 
         let deadline = tokio::time::timeout(Duration::from_secs(2), async {
             loop {
-                {
-                    let lanes = d.lanes.lock().await;
-                    if let Some(lane) = lanes.get(QID) {
-                        if lane.inflight == 0 && lane.settle_streak == 1 {
-                            return lane.settle_not_before_ms;
-                        }
+                if let Some(lane) = lane_handle(&d.lanes, QID).await {
+                    let lane = lane.lock().await;
+                    if lane.inflight == 0 && lane.settle_streak == 1 {
+                        return lane.settle_not_before_ms;
                     }
                 }
                 tokio::time::sleep(Duration::from_millis(10)).await;
@@ -2750,13 +3062,10 @@ mod tests {
         let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
         loop {
             let failed_send = world.lock().unwrap().failed_sends >= 1;
-            let inflight = d
-                .lanes
-                .lock()
-                .await
-                .get(QID)
-                .map(|l| l.inflight)
-                .unwrap_or(0);
+            let inflight = match lane_handle(&d.lanes, QID).await {
+                Some(lane) => lane.lock().await.inflight,
+                None => 0,
+            };
             if failed_send && inflight == 0 {
                 break;
             }
@@ -2767,8 +3076,8 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
         {
-            let lanes = d.lanes.lock().await;
-            let lane = lanes.get(QID).expect("lane exists");
+            let lane = lane_handle(&d.lanes, QID).await.expect("lane exists");
+            let lane = lane.lock().await;
             assert_eq!(
                 lane.settle_streak, 0,
                 "a DLQ-only failure must not advance the settlement streak"
@@ -2807,16 +3116,30 @@ mod tests {
 
     #[tokio::test]
     async fn dispatch_lease_excludes_second_holder() {
-        let (addr, _world) = spawn_fake_sql().await;
-        let inv = Arc::new(FakeInvoker {
-            result: StdMutex::new(Ok(outcome(json!({"outcome":"ok"})))),
+        let (addr, world) = spawn_fake_sql().await;
+        {
+            let mut w = world.lock().unwrap();
+            let q = w.queues.entry(QID.into()).or_default();
+            for id in ["m1", "m2"] {
+                q.msgs.insert(
+                    id.into(),
+                    FakeMsg {
+                        body_hex: "aa".into(),
+                        ..Default::default()
+                    },
+                );
+            }
+        }
+        let inv = Arc::new(AlwaysOk {
             calls: AtomicU64::new(0),
-            delay: None,
-            last: StdMutex::new(vec![]),
         });
         let a = dispatcher(&addr, inv.clone(), cfg("holder-a"));
         let b = dispatcher(&addr, inv.clone(), cfg("holder-b"));
-        let desired = desired_with(json!([{"queueId": QID, "queueName": "q"}]));
+        // One message per claim leaves a visible message for the second holder
+        // to attempt, so the exclusion is exercised rather than the empty probe.
+        let desired = desired_with(json!([{
+            "queueId": QID, "queueName": "q", "maxBatchSize": 1
+        }]));
         let exp = chrono::Utc::now() + chrono::Duration::minutes(5);
         let assigns = assignments();
         let outa = a

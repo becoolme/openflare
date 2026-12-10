@@ -2881,6 +2881,12 @@ async fn queue_handler(State(state): State<AppState>, request: axum::extract::Re
                 Ok(json!({"success": true, "leaseId": batch.lease_id,
                           "dispatchEpoch": batch.dispatch_epoch, "messages": msgs}))
             }
+            "backlog" => {
+                // Cheap read-only dispatch hint (no commit): the dispatcher polls
+                // this instead of renewing a dispatch lease for an idle queue.
+                let visible = backend.backlog(&queue, now).await?;
+                Ok(json!({"success": true, "visibleCount": visible}))
+            }
             "ack" => {
                 let req: crate::queue::SettleRequest =
                     serde_json::from_slice(&body).map_err(|e| {
