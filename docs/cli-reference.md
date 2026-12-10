@@ -50,6 +50,8 @@ _`cargo run -p of-local --bin of -- __catalog --markdown` and replace this block
 | `of containers build-env delete` (destructive) | `--profile <value>` `--yes` |
 | `of containers build-env list` | `--profile <value>` |
 | `of containers build-env set` | `--profile <value>` `--secret` |
+| `of containers builds` | `--limit <value>` `--profile <value>` |
+| `of containers builds logs` | `--follow` `--profile <value>` |
 | `of containers create` | `--auto-domain` `--credential <value>` `--env <value>` `--environment <value>` `--image <value>` `--instance <value>` (default: `basic`) `--port <value>` `--profile <value>` `--project <value>` `--replicas <value>` `--restart-policy <always\|onFailure>` `--secret <value>` `--var <value>` `--volume <value>` |
 | `of containers delete` (destructive) | `--profile <value>` `--purge-volumes` `--yes` |
 | `of containers deployments` | `--profile <value>` |

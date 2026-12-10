@@ -185,6 +185,8 @@ fn catalog_documents_resource_and_control_plane_flags() {
             ],
         ),
         ("containers templates", &["--profile"]),
+        ("containers builds", &["--limit", "--profile"]),
+        ("containers builds logs", &["--follow", "--profile"]),
         ("containers build-env list", &["--profile"]),
         ("containers build-env set", &["--profile", "--secret"]),
         ("containers build-env delete", &["--profile", "--yes"]),
