@@ -430,8 +430,9 @@ fn is_internal_table(name: &str) -> bool {
         || name.to_ascii_lowercase().starts_with("_of_k2_")
 }
 
-/// Full set of expected actions for internal statements: init PRAGMA, _of_dedup table creation,
-/// SELECT/INSERT on _of_dedup, pragma_page_* size statistics. Everything else is rejected.
+/// Full set of expected actions for internal statements: init PRAGMA, _of_dedup table/index creation,
+/// SELECT/INSERT/DELETE on _of_dedup (the retention prune), pragma_page_* size statistics.
+/// Everything else is rejected.
 fn authorize_internal(ctx: AuthContext) -> Authorization {
     match ctx.action {
         AuthAction::Pragma { pragma_name, .. } => {
@@ -473,8 +474,11 @@ fn authorize_internal(ctx: AuthContext) -> Authorization {
         }
         // T37: when CREATE INDEX creates an index it emits a further Reindex
         // action on the index itself (observed on 3.53.2) -- allow the internal index names, reject others.
+        // The prefixed-name check also covers engine indexes that are not
+        // named after their table (e.g. `_of_dedup_committed_at_idx`).
         AuthAction::Reindex { index_name } => {
-            if is_internal_table(index_name) {
+            if is_internal_table(index_name) || index_name.to_ascii_lowercase().starts_with("_of_")
+            {
                 Authorization::Allow
             } else {
                 Authorization::Deny
