@@ -570,6 +570,77 @@ mod tests {
         assert!(out.contains("of_c_total{worker_id=\"w1\"} 8000"), "{out}");
     }
 
+    /// Soak scale: `OF_SOAK_OPS` overrides the default iteration count
+    /// (clamped by each caller to its meaningful minimum).
+    fn soak_ops(default: usize) -> usize {
+        std::env::var("OF_SOAK_OPS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(default)
+    }
+
+    /// Growth soak (#402, metrics series bound): churn far more distinct
+    /// worker ids than the per-metric cap across a counter, a gauge and a
+    /// histogram family. Each family must stop growing at the cap plus the
+    /// single folded `_overflow` series, and a second churn pass over the
+    /// same ids must not grow any family at all.
+    #[test]
+    #[ignore = "soak growth test; run with --ignored via scripts/soak.sh"]
+    fn growth_soak_metrics_series_stay_bounded_under_churn() {
+        let distinct = soak_ops(20_000).max(MAX_SERIES_PER_METRIC + 1_024);
+        let r = Registry::new("of_soak_overflow_total");
+        r.declare_counter("of_soak_requests_total", "requests");
+        r.declare_gauge("of_soak_inflight", "inflight");
+        r.declare_histogram("of_soak_latency_seconds", "latency", &[0.1, 1.0]);
+        let churn = |round: u32| {
+            for i in 0..distinct {
+                let worker = format!("w{i}");
+                r.inc("of_soak_requests_total", &[("worker_id", &worker)], 1.0);
+                r.set("of_soak_inflight", &[("worker_id", &worker)], i as f64);
+                r.observe("of_soak_latency_seconds", &[("worker_id", &worker)], 0.05);
+            }
+            let out = r.render();
+            // One rendered line per series (histograms: one `_count` line
+            // per series), so line counts are the series counts.
+            let count = |prefix: &str| out.lines().filter(|l| l.starts_with(prefix)).count();
+            let counter = count("of_soak_requests_total{");
+            let gauge = count("of_soak_inflight{");
+            let histogram = count("of_soak_latency_seconds_count{");
+            assert!(
+                counter <= MAX_SERIES_PER_METRIC + 1,
+                "counter series {counter}"
+            );
+            assert!(gauge <= MAX_SERIES_PER_METRIC + 1, "gauge series {gauge}");
+            assert!(
+                histogram <= MAX_SERIES_PER_METRIC + 1,
+                "histogram series {histogram}"
+            );
+            assert!(
+                // One folded series is created per family (counter,
+                // gauge, histogram); repeat churn reuses it.
+                out.contains("of_soak_overflow_total 3"),
+                "exactly one folded series per family expected: {}",
+                out.lines()
+                    .find(|l| l.starts_with("of_soak_overflow_total"))
+                    .unwrap_or("<missing>")
+            );
+            for (metric, value) in [
+                ("of_metrics_counter_series", counter),
+                ("of_metrics_gauge_series", gauge),
+                ("of_metrics_histogram_series", histogram),
+            ] {
+                println!(
+                    "OF_SOAK_SAMPLE {{\"metric\":\"{metric}\",\"value\":{value},\"max\":{},\"round\":{round},\"constant\":true,\"max_growth\":0}}",
+                    MAX_SERIES_PER_METRIC + 1
+                );
+            }
+            (counter, gauge, histogram)
+        };
+        let first = churn(0);
+        let second = churn(1);
+        assert_eq!(first, second, "second churn pass must not grow any family");
+    }
+
     #[test]
     fn gauge_set_and_add() {
         let r = Registry::new("of_test_overflow_total");
