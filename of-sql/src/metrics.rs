@@ -59,6 +59,30 @@ fn reg() -> &'static Registry {
             "of_sql_tombstone_gc_failures_total",
             "Per-database tombstone-GC failures (isolated, retried next round).",
         );
+        r.declare_gauge(
+            "of_sql_orphan_objects",
+            "Objects still classified as orphan garbage after a database's latest GC pass (issue #394).",
+        );
+        r.declare_gauge(
+            "of_sql_orphan_bytes",
+            "Bytes still classified as orphan garbage after a database's latest GC pass (issue #394).",
+        );
+        r.declare_counter(
+            "of_sql_orphan_gc_rounds_total",
+            "Background orphan-GC rounds run by the periodic sweeper (issue #394).",
+        );
+        r.declare_counter(
+            "of_sql_orphan_gc_deleted_total",
+            "Objects deleted by background orphan GC (issue #394).",
+        );
+        r.declare_counter(
+            "of_sql_orphan_gc_failures_total",
+            "Per-database orphan-GC deletion failures (isolated, retried next round).",
+        );
+        r.declare_counter(
+            "of_sql_orphan_gc_requeued_total",
+            "Databases left queued for a later orphan-GC round because the per-round bound was reached (issue #394).",
+        );
         r
     })
 }
@@ -142,6 +166,30 @@ pub fn tombstone_gc_round(reclaimed: usize, objects_freed: u64, failures: usize)
     }
     if failures > 0 {
         r.inc("of_sql_tombstone_gc_failures_total", &[], failures as f64);
+    }
+}
+
+/// Issue #394: orphan objects/bytes left after a database's latest GC pass.
+/// `kind` is the fixed object-prefix enum (`db|q|s`); `db` is a bounded id.
+pub fn orphan_objects(kind: &'static str, db: &str, objects: usize, bytes: u64) {
+    let r = reg();
+    let labels = &[("kind", kind), ("database_id", db)];
+    r.set("of_sql_orphan_objects", labels, objects as f64);
+    r.set("of_sql_orphan_bytes", labels, bytes as f64);
+}
+
+/// Issue #394: one background orphan-GC round's counters.
+pub fn orphan_gc_round(deleted: usize, failed: usize, requeued: usize) {
+    let r = reg();
+    r.inc("of_sql_orphan_gc_rounds_total", &[], 1.0);
+    if deleted > 0 {
+        r.inc("of_sql_orphan_gc_deleted_total", &[], deleted as f64);
+    }
+    if failed > 0 {
+        r.inc("of_sql_orphan_gc_failures_total", &[], failed as f64);
+    }
+    if requeued > 0 {
+        r.inc("of_sql_orphan_gc_requeued_total", &[], requeued as f64);
     }
 }
 

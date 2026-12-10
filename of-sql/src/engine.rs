@@ -1107,7 +1107,9 @@ impl RusqliteEngine {
         if inner.timeline.len() >= crate::timeline::FLUSH_COMMITS {
             self.flush_timeline(inner);
         }
-        // Periodic checkpoint: TRUNCATE wal + upload snapshot + GC old segments.
+        // Periodic checkpoint: TRUNCATE wal + upload snapshot. Superseded segments and
+        // snapshots are not touched here; a successful checkpoint queues the database for
+        // the background orphan-GC sweep, which runs off the writer lock.
         // T36b: trigger on the dynamic `ckpt_gap` (exponential backoff on failure) rather than the fixed
         // `every` -- over-limit/flapping dbs do not retry a whole-db upload on every commit.
         let every = p.config().checkpoint_every_commits;
@@ -1185,6 +1187,13 @@ impl RusqliteEngine {
         ) {
             Ok(()) => {
                 self.flush_timeline(inner);
+                // Issue #394: the manifest now covers the segments/snapshots the
+                // previous checkpoint published. Queue the bounded sweep for the
+                // background task; this only records the id, so the writer lock
+                // is not held across listing/deleting store calls.
+                if let Some(slot) = inner.persist.as_ref() {
+                    slot.persister.schedule_orphan_gc(&self.database_id);
+                }
                 Ok(())
             }
             Err(crate::persist::PersistError::Fenced) => Err(self.fence(epoch)),
@@ -2925,6 +2934,11 @@ pub const GC_TOMBSTONED_MAX_PER_ROUND: usize = 32;
 /// retention bound that matters is already configured per Persister).
 pub const GC_SWEEP_INTERVAL: std::time::Duration = std::time::Duration::from_secs(300);
 
+/// Issue #394: how often queued post-checkpoint orphan GC runs. Shorter than
+/// the tombstone sweep so a busy writer's superseded segments and snapshots
+/// are reclaimed continuously instead of accumulating for the process lifetime.
+pub const ORPHAN_GC_INTERVAL: std::time::Duration = std::time::Duration::from_secs(30);
+
 /// RV-R53.3: counters from one bounded GC pass.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct TombstoneGcReport {
@@ -3563,6 +3577,31 @@ impl EngineRegistry {
             }
         }
         crate::metrics::tombstone_gc_round(out.reclaimed, out.objects_freed, out.failures);
+        out
+    }
+
+    /// Issue #394: drain the queued post-checkpoint orphan GC of every kind.
+    ///
+    /// Checkpoints only queue database ids; this round reads each current manifest
+    /// and runs the bounded, rate-limited pass loop off the writer lock. Work left
+    /// after a round's bound stays queued for the next one.
+    pub fn gc_orphans_round(&self) -> crate::persist::OrphanGcRoundReport {
+        let mut out = crate::persist::OrphanGcRoundReport::default();
+        let Some(pair) = &self.persist else {
+            return out;
+        };
+        for kind in [
+            crate::paths::ResourceKind::D1,
+            crate::paths::ResourceKind::Queue,
+            crate::paths::ResourceKind::K2,
+        ] {
+            let rep = pair.for_kind(kind).gc_pending_orphans();
+            out.databases += rep.databases;
+            out.deleted += rep.deleted;
+            out.failed += rep.failed;
+            out.requeued += rep.requeued;
+        }
+        crate::metrics::orphan_gc_round(out.deleted, out.failed, out.requeued);
         out
     }
 
