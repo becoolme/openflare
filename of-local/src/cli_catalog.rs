@@ -48,6 +48,7 @@ pub struct Catalog {
 /// `versions prune --dry-run` and `d1 time-travel --dry-run` are read-only and
 /// bypass the guard.
 const DESTRUCTIVE: &[&str] = &[
+    "containers build-env delete",
     "containers delete",
     "d1 delete",
     "d1 import",
