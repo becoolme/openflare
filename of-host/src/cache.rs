@@ -571,14 +571,14 @@ impl CacheService {
     pub fn remove_tenant(&self, tenant_id: &str) {
         let mut store = lock(&self.store);
         let Some(tc) = store.tenants.remove(tenant_id) else {
-            set_tenant_gauges(tenant_id, 0, 0);
+            remove_tenant_gauges(tenant_id);
             return;
         };
         for seq in tc.order.keys() {
             store.global_order.remove(seq);
         }
         store.global_bytes = store.global_bytes.saturating_sub(tc.bytes);
-        set_tenant_gauges(tenant_id, 0, 0);
+        remove_tenant_gauges(tenant_id);
     }
 }
 
@@ -637,6 +637,16 @@ fn set_tenant_gauges(tenant: &str, bytes: usize, entries: usize) {
         &[("tenant", tenant)],
         entries as f64,
     );
+}
+
+/// Remove (not zero) the tenant's cache gauges on teardown: a zeroed
+/// series would leak forever and pin a per-metric cap slot, and
+/// setting gauges for a tenant that was never present would create
+/// series out of nothing.
+fn remove_tenant_gauges(tenant: &str) {
+    let r = registry();
+    r.remove_series("of_host_cache_bytes", &[("tenant", tenant)]);
+    r.remove_series("of_host_cache_entries", &[("tenant", tenant)]);
 }
 
 fn inc(tenant: &str, name: &'static str, reason: Option<&'static str>) {

@@ -9310,6 +9310,37 @@ pub trait TenantAssembler: Send + Sync {
         self.params_fingerprint()
     }
 
+    /// Load the hot render inputs ONCE per converge. `Ok(None)` means
+    /// this assembler has no per-tick inputs (test/stub assemblers) and
+    /// converge keeps using the per-tenant methods below.
+    fn load_render_inputs(
+        &self,
+    ) -> Result<Option<crate::render_inputs::RenderInputs>, crate::assemble::AssembleError> {
+        Ok(None)
+    }
+
+    /// Fingerprint this tenant against the inputs already loaded for
+    /// this converge. The default re-reads (no snapshot to use).
+    fn tenant_params_fingerprint_with(
+        &self,
+        tenant_id: &str,
+        _inputs: &crate::render_inputs::RenderInputs,
+    ) -> Result<String, crate::assemble::AssembleError> {
+        self.tenant_params_fingerprint(tenant_id)
+    }
+
+    /// Render + materialize one generation against the converge's
+    /// loaded inputs. The default re-reads (no snapshot to use).
+    fn assemble_with_inputs(
+        &self,
+        tenant: &snapshot_protocol::compute_desired::TenantDesired,
+        revision: u64,
+        generation: u64,
+        _inputs: &crate::render_inputs::RenderInputs,
+    ) -> Result<TenantLaunchSpec, crate::assemble::AssembleError> {
+        self.assemble(tenant, revision, generation)
+    }
+
     /// RV-R53.5: bounded asset-store mark-and-sweep. `keep` maps
     /// tenant → manifest digests still referenced by desired state.
     /// Default no-op (None) for assemblers without an asset store.
@@ -9419,11 +9450,25 @@ impl SupervisorHost {
                 .map(|t| t.tenant_id.clone())
                 .collect::<Vec<_>>(),
         );
+        // T17/F1: load the hot render inputs ONCE for the whole tick.
+        // Both the per-tenant fingerprint and any assembly below reuse
+        // this snapshot, so a tick costs one file read instead of one
+        // read per tenant (issue #396).
+        let loaded_inputs = assembler.load_render_inputs();
+        if loaded_inputs.is_err() {
+            crate::metrics::registry().inc("of_host_render_inputs_unavailable", &[], 1.0);
+        }
         for tenant in &desired.tenants {
-            let inputs_ok = assembler.tenant_params_fingerprint(&tenant.tenant_id);
-            let params_fp = match &inputs_ok {
-                Ok(fp) => fp.clone(),
-                Err(_) => "render-inputs-unavailable".to_string(),
+            let fingerprint = match &loaded_inputs {
+                Ok(Some(inputs)) => {
+                    Some(assembler.tenant_params_fingerprint_with(&tenant.tenant_id, inputs))
+                }
+                Ok(None) => Some(assembler.tenant_params_fingerprint(&tenant.tenant_id)),
+                Err(_) => None,
+            };
+            let params_fp = match &fingerprint {
+                Some(Ok(fp)) => fp.clone(),
+                _ => "render-inputs-unavailable".to_string(),
             };
             seen.insert(tenant.tenant_id.clone());
             // T15/R2: the expected fingerprint derives from the adopted
@@ -9432,7 +9477,7 @@ impl SupervisorHost {
             // `expected != serving` and readyz never lies.
             let runtime = self.registry.get_or_create(&tenant.tenant_id);
             runtime.set_expected_digest(crate::assemble::spec_fingerprint(tenant, &params_fp));
-            if inputs_ok.is_err() {
+            if fingerprint.as_ref().is_none_or(|fp| fp.is_err()) {
                 // Fresh vars/secrets could not be loaded — no tenant
                 // may assemble against unknown inputs. Old generations
                 // keep serving; readyz reports the typed reason.
@@ -9444,7 +9489,7 @@ impl SupervisorHost {
             // state — the provider still binds its listener (bindings
             // only), host launches nothing. Not an assemble error.
             if tenant.workers.is_empty() {
-                if let Some(handle) = self.supervisors.remove(&tenant.tenant_id) {
+                let stopped = if let Some(handle) = self.supervisors.remove(&tenant.tenant_id) {
                     // RV-R53: an empty worker list is "not serving",
                     // NOT "deleted" — only a signed tenant tombstone
                     // authorizes the destructive Undeploy lifecycle;
@@ -9454,13 +9499,28 @@ impl SupervisorHost {
                     } else {
                         let _ = handle.try_send(SupervisorCmd::Stop);
                     }
-                }
+                    true
+                } else {
+                    false
+                };
                 runtime.set_assemble_error(None);
+                // Only report the empty state when it actually changed:
+                // re-reporting it every tick logged `converged` forever
+                // and drowned out real convergence events (issue #396).
+                let unchanged = !stopped
+                    && self
+                        .applied
+                        .get(&tenant.tenant_id)
+                        .is_some_and(|(old, fp)| old == tenant && *fp == params_fp);
                 self.applied.insert(
                     tenant.tenant_id.clone(),
                     (tenant.clone(), params_fp.clone()),
                 );
-                outcome.applied.push(tenant.tenant_id.clone());
+                if unchanged {
+                    outcome.unchanged.push(tenant.tenant_id.clone());
+                } else {
+                    outcome.applied.push(tenant.tenant_id.clone());
+                }
                 continue;
             }
             if self
@@ -9473,7 +9533,13 @@ impl SupervisorHost {
                 continue;
             }
             let gen = self.next_gen(&tenant.tenant_id);
-            match assembler.assemble(tenant, desired.revision, gen) {
+            let assembled = match &loaded_inputs {
+                Ok(Some(inputs)) => {
+                    assembler.assemble_with_inputs(tenant, desired.revision, gen, inputs)
+                }
+                _ => assembler.assemble(tenant, desired.revision, gen),
+            };
+            match assembled {
                 Ok(spec) => {
                     let mut spec = spec;
                     // T13/H2: the actor re-assembles retries from this —
@@ -9909,6 +9975,7 @@ impl SupervisorHost {
                         &[("kind", "tenant")],
                         1.0,
                     );
+                    crate::metrics::forget_tenant(tenant_id);
                     tracing::info!(tenant = %tenant_id, "do storage tenant dir removed (deletion tombstone)");
                 }
                 Err(e) => {
@@ -9934,6 +10001,7 @@ impl SupervisorHost {
                         &[("kind", "worker")],
                         1.0,
                     );
+                    crate::metrics::forget_worker(worker_id);
                     tracing::info!(
                         tenant = %tenant_id,
                         worker = worker_id,

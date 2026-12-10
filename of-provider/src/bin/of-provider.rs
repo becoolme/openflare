@@ -408,8 +408,9 @@ async fn run() -> ExitCode {
         let mut gc_shutdown = shutdown_rx.clone();
         tokio::spawn(async move {
             // P2: pairs seen last round but gone now (tenant/bucket
-            // removed or fully drained) must be zeroed — a set-only
-            // gauge leaks stale bytes forever.
+            // removed or fully drained) must be removed — a set-only
+            // gauge leaks stale bytes forever, and zeroing would
+            // keep the series (and its cap slot) alive forever.
             let mut last_pairs: std::collections::HashSet<(String, String)> =
                 std::collections::HashSet::new();
             loop {
@@ -453,10 +454,9 @@ async fn run() -> ExitCode {
                     for (tenant, bucket) in
                         of_provider::metrics::vanished_series(&last_pairs, &current)
                     {
-                        of_provider::metrics::registry().set(
+                        of_provider::metrics::registry().remove_series(
                             "of_provider_r2_staging_bytes",
                             &[("tenant", &tenant), ("bucket", &bucket)],
-                            0.0,
                         );
                     }
                     last_pairs = current;
@@ -643,7 +643,8 @@ async fn run() -> ExitCode {
     };
     let tenants = filter_unregistered(&tenants);
     let (added, _removed, failed) = listeners.reconcile(&tenants, &spawn_listener, |t| {
-        of_provider::listeners::cleanup_socket(&listener_dir, t)
+        of_provider::listeners::cleanup_socket(&listener_dir, t);
+        of_provider::metrics::forget_tenant(t);
     });
     for t in &added {
         tracing::info!(tenant = %t, "tenant listener bound");
@@ -683,7 +684,10 @@ async fn run() -> ExitCode {
                 let (added, removed, failed) = listeners.reconcile(
                     &wanted,
                     &spawn_listener,
-                    |t| of_provider::listeners::cleanup_socket(&listener_dir, t),
+                    |t| {
+                        of_provider::listeners::cleanup_socket(&listener_dir, t);
+                        of_provider::metrics::forget_tenant(t);
+                    },
                 );
                 for t in &added {
                     tracing::info!(tenant = %t, "tenant listener bound (reload)");
