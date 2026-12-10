@@ -7,6 +7,12 @@
 //! serializes against a running serve). Secret values come from stdin
 //! only — never argv (shell history / ps).
 
+use of_local::cli::args::{arg, num_flag, positional, positional_with_bare};
+use of_local::cli::output::print_json;
+use of_local::cli::pg::cmd_pg;
+use of_local::cli::plane::{
+    load_plane_config, plane_config_path, plane_context, resource_list, selected_plane_profile,
+};
 use of_local::{InitParams, LocalError, OfLocal};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -267,70 +273,6 @@ async fn main() -> ExitCode {
     code
 }
 
-fn arg<'a>(args: &'a [String], name: &str) -> Option<&'a str> {
-    if let Some(value) = args
-        .iter()
-        .position(|a| a == name)
-        .and_then(|i| args.get(i + 1))
-        .map(String::as_str)
-    {
-        return Some(value);
-    }
-    let prefix = format!("{name}=");
-    args.iter().find_map(|a| a.strip_prefix(prefix.as_str()))
-}
-
-/// Numeric `--flag <n>` / `--flag=<n>` value, typed and parse-checked.
-/// A malformed value is a hard error (never "fall back to the policy
-/// default", which would prune with unexpected limits).
-fn num_flag<T>(args: &[String], name: &str) -> Result<Option<T>, String>
-where
-    T: std::str::FromStr,
-    T::Err: std::fmt::Display,
-{
-    let prefix = format!("{name}=");
-    let raw = args
-        .iter()
-        .find_map(|a| a.strip_prefix(prefix.as_str()))
-        .or_else(|| arg(args, name));
-    match raw {
-        Some(value) => value
-            .parse::<T>()
-            .map(Some)
-            .map_err(|e| format!("{name}: {e}")),
-        None => Ok(None),
-    }
-}
-
-/// Flags that take NO value — `positional` must not consume the arg
-/// after one (a `--no-watch dir` bug would silently drop `dir`).
-const BARE_FLAGS: &[&str] = &[
-    "--browser",
-    "--supervise",
-    "--no-watch",
-    "--no-color",
-    "--no-logs",
-    "--stub",
-    "--allow-unpinned-workerd",
-    "--dry-run",
-    "--null-empty",
-    "--json",
-    "--yes",
-    "--pipe",
-    "--follow",
-    "--strict",
-    "--preview",
-    "--auto",
-    "--no-auto",
-    "--no-caching",
-    "--read-only",
-    "--read-write",
-    "--auto-domain",
-    "--purge-volumes",
-];
-
-/// Positional args (everything not consumed as a `--flag value` pair
-/// or listed as a bare flag).
 /// The Worker directory for check/build/deploy: the first positional, or
 /// the current directory (like `of dev` and `wrangler`). Fails early with
 /// a wrangler-style explanation when the directory holds no Worker config.
@@ -344,35 +286,6 @@ fn worker_dir_arg(pos: &[String], cmd: &str) -> Result<String, String> {
         return Err(of_local::missing_config_message(p, Some(cmd)));
     }
     Ok(dir)
-}
-
-fn positional(args: &[String]) -> Vec<String> {
-    positional_with_bare(args, &[])
-}
-
-fn positional_with_bare(args: &[String], extra_bare: &[&str]) -> Vec<String> {
-    let mut out = Vec::new();
-    let mut i = 0;
-    while i < args.len() {
-        if args[i] == "--" {
-            // POSIX end-of-options: resource keys and values may themselves
-            // start with hyphens, and everything after the marker is positional.
-            out.extend(args[i + 1..].iter().cloned());
-            break;
-        }
-        if BARE_FLAGS.contains(&args[i].as_str()) || extra_bare.contains(&args[i].as_str()) {
-            i += 1;
-            continue;
-        }
-        if args[i].starts_with("--") {
-            // `--flag=value` is one token; `--flag value` consumes both.
-            i += if args[i].contains('=') { 1 } else { 2 };
-            continue;
-        }
-        out.push(args[i].clone());
-        i += 1;
-    }
-    out
 }
 
 fn root_of(args: &[String]) -> Result<PathBuf, String> {
@@ -2170,22 +2083,6 @@ fn cmd_artifact_verify(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
-fn plane_config_path() -> Result<PathBuf, String> {
-    of_local::plane::config_path()
-}
-
-fn load_plane_config() -> Result<of_local::plane::PlaneConfig, String> {
-    of_local::plane::load_config(&plane_config_path()?)
-}
-
-fn selected_plane_profile(
-    args: &[String],
-) -> Result<(String, of_local::plane::PlaneProfile), String> {
-    let cfg = load_plane_config()?;
-    let (name, profile) = of_local::plane::resolve_profile(&cfg, arg(args, "--profile"))?;
-    Ok((name, profile.clone()))
-}
-
 /// Deploy has one additional dimension over ordinary plane commands: the
 /// credential itself may be overridden for this invocation through
 /// `--token-file`. Read it here (never log it) and merge it with the
@@ -3036,38 +2933,6 @@ async fn cmd_whoami(args: &[String]) -> Result<(), String> {
         ),
         Some(true) => Ok(()),
     }
-}
-
-async fn plane_context(
-    args: &[String],
-) -> Result<(of_local::plane::PlaneClient, String, String), String> {
-    let (_, profile) = selected_plane_profile(args)?;
-    let cell = profile
-        .cell_id
-        .clone()
-        .ok_or("selected profile has no cellId; run `of login` again")?;
-    let team = profile
-        .team_id
-        .clone()
-        .ok_or("selected profile has no teamId; run `of login` again")?;
-    of_local::plane::valid_plane_id("cell id", &cell)?;
-    of_local::plane::valid_plane_id("team id", &team)?;
-    let client = of_local::plane::PlaneClient::new(&profile)?;
-    Ok((client, cell, team))
-}
-
-fn print_json(value: &serde_json::Value) {
-    println!(
-        "{}",
-        serde_json::to_string_pretty(value).unwrap_or_default()
-    );
-}
-
-async fn resource_list(
-    client: &of_local::plane::PlaneClient,
-    path: &str,
-) -> Result<serde_json::Value, String> {
-    client.get(path).await
 }
 
 fn read_flagship_config_input(path: &str, app_id: &str) -> Result<serde_json::Value, String> {
@@ -7402,177 +7267,6 @@ async fn cmd_hyperdrive(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
-fn valid_pg_endpoint(endpoint: &str) -> Result<(), String> {
-    if endpoint.is_empty() || endpoint.len() > 512 || endpoint.bytes().any(|b| b == 0) {
-        return Err("PG endpoint must be 1-512 bytes with no NUL".into());
-    }
-    if endpoint.chars().any(char::is_whitespace) {
-        return Err("PG endpoint must not contain whitespace".into());
-    }
-    let url = reqwest::Url::parse(endpoint).map_err(|e| format!("invalid PG endpoint: {e}"))?;
-    if !matches!(url.scheme(), "http" | "https") || url.host_str().is_none_or(|h| h.is_empty()) {
-        return Err("PG endpoint must be an http(s) URL".into());
-    }
-    if !url.username().is_empty() || url.password().is_some() {
-        return Err("PG endpoint must not embed credentials; pass the token on stdin".into());
-    }
-    if url.query().is_some() || url.fragment().is_some() {
-        return Err("PG endpoint must not contain a query or fragment".into());
-    }
-    Ok(())
-}
-
-fn valid_pg_tenant_slug(value: &str) -> Result<(), String> {
-    if !value.is_empty()
-        && value.len() <= 100
-        && value
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
-    {
-        Ok(())
-    } else {
-        Err("PG tenant slug must be 1-100 ASCII alphanumeric/underscore/dash characters".into())
-    }
-}
-
-fn valid_pg_token(token: &str) -> Result<(), String> {
-    if !token.is_empty() && token.encode_utf16().count() <= 4096 {
-        Ok(())
-    } else {
-        Err("PG token must be 1-4096 UTF-16 code units".into())
-    }
-}
-
-fn read_pg_token() -> Result<String, String> {
-    let mut token = String::new();
-    std::io::stdin()
-        .read_to_string(&mut token)
-        .map_err(|e| format!("read PG token from stdin: {e}"))?;
-    let token = token.trim_end_matches(['\n', '\r']).to_string();
-    valid_pg_token(&token)?;
-    Ok(token)
-}
-
-async fn pg_resource_id(
-    client: &of_local::plane::PlaneClient,
-    base: &str,
-    team: &str,
-    wanted: &str,
-) -> Result<String, String> {
-    let list = resource_list(client, &format!("{base}?teamId={team}")).await?;
-    of_local::plane::resolve_named_resource(&list, "pgTenants", "pg_id", "name", wanted)
-}
-
-async fn cmd_pg(args: &[String]) -> Result<(), String> {
-    let pos = positional(args);
-    let action = pos.first().map(String::as_str).unwrap_or("");
-    let arity_ok = match action {
-        "list" | "ls" => pos.len() == 1,
-        "create" | "get" | "update" | "delete" | "rm" | "credential" => pos.len() == 2,
-        _ => false,
-    };
-    if !arity_ok {
-        return Err("usage: of pg list|create <name> --endpoint <http(s)-url> --tenant-slug <slug> [--read-only]|get <name|id>|update <name|id> [--endpoint <url>] [--tenant-slug <slug>] [--read-only|--read-write]|delete <name|id>|credential <name|id> [--profile <name>] (tokens are read from stdin)".into());
-    }
-    let (client, cell, team) = plane_context(args).await?;
-    let base = format!("/api/v1/cells/{cell}/pg");
-    match action {
-        "list" | "ls" => {
-            print_json(&resource_list(&client, &format!("{base}?teamId={team}")).await?)
-        }
-        "create" => {
-            let name = pos.get(1).expect("arity checked");
-            of_local::plane::valid_plane_id("PG tenant name", name)?;
-            let endpoint =
-                arg(args, "--endpoint").ok_or("pg create requires --endpoint <http(s)-url>")?;
-            valid_pg_endpoint(endpoint)?;
-            let tenant_slug =
-                arg(args, "--tenant-slug").ok_or("pg create requires --tenant-slug <slug>")?;
-            valid_pg_tenant_slug(tenant_slug)?;
-            let token = read_pg_token()?;
-            print_json(
-                &client
-                    .post(
-                        &base,
-                        serde_json::json!({
-                            "teamId": team,
-                            "name": name,
-                            "endpoint": endpoint,
-                            "tenantSlug": tenant_slug,
-                            "readOnly": args.iter().any(|a| a == "--read-only"),
-                            "token": token,
-                        }),
-                    )
-                    .await?,
-            );
-        }
-        "get" => {
-            let wanted = pos.get(1).expect("arity checked");
-            let id = pg_resource_id(&client, &base, &team, wanted).await?;
-            let segment = of_local::plane::id_segment(&id)?;
-            print_json(&client.get(&format!("{base}/{segment}")).await?);
-        }
-        "update" => {
-            let wanted = pos.get(1).expect("arity checked");
-            let mut body = serde_json::Map::new();
-            if let Some(endpoint) = arg(args, "--endpoint") {
-                valid_pg_endpoint(endpoint)?;
-                body.insert("endpoint".into(), serde_json::json!(endpoint));
-            }
-            if let Some(tenant_slug) = arg(args, "--tenant-slug") {
-                valid_pg_tenant_slug(tenant_slug)?;
-                body.insert("tenantSlug".into(), serde_json::json!(tenant_slug));
-            }
-            let read_only = args.iter().any(|a| a == "--read-only");
-            let read_write = args.iter().any(|a| a == "--read-write");
-            if read_only && read_write {
-                return Err("pg update accepts only one of --read-only or --read-write".into());
-            }
-            if read_only {
-                body.insert("readOnly".into(), serde_json::json!(true));
-            }
-            if read_write {
-                body.insert("readOnly".into(), serde_json::json!(false));
-            }
-            if body.is_empty() {
-                return Err("pg update requires at least one of --endpoint, --tenant-slug, --read-only, or --read-write".into());
-            }
-            let id = pg_resource_id(&client, &base, &team, wanted).await?;
-            let segment = of_local::plane::id_segment(&id)?;
-            print_json(
-                &client
-                    .patch(
-                        &format!("{base}/{segment}"),
-                        serde_json::Value::Object(body),
-                    )
-                    .await?,
-            );
-        }
-        "delete" | "rm" => {
-            let wanted = pos.get(1).expect("arity checked");
-            let id = pg_resource_id(&client, &base, &team, wanted).await?;
-            let segment = of_local::plane::id_segment(&id)?;
-            print_json(&client.delete(&format!("{base}/{segment}")).await?);
-        }
-        "credential" => {
-            let wanted = pos.get(1).expect("arity checked");
-            let token = read_pg_token()?;
-            let id = pg_resource_id(&client, &base, &team, wanted).await?;
-            let segment = of_local::plane::id_segment(&id)?;
-            print_json(
-                &client
-                    .put(
-                        &format!("{base}/{segment}/credential"),
-                        serde_json::json!({"token": token}),
-                    )
-                    .await?,
-            );
-        }
-        _ => unreachable!("pg arity validation rejects unknown actions"),
-    }
-    Ok(())
-}
-
 async fn k2_stream_id(
     client: &of_local::plane::PlaneClient,
     base: &str,
@@ -10504,23 +10198,6 @@ mod tests {
             "ci",
         ]))
         .is_ok());
-    }
-
-    #[test]
-    fn positional_honors_end_of_options() {
-        let args = argv(&[
-            "key",
-            "put",
-            "--namespace",
-            "cache",
-            "--",
-            "--dash-key",
-            "--dash-value",
-        ]);
-        assert_eq!(
-            positional(&args),
-            vec!["key", "put", "--dash-key", "--dash-value"]
-        );
     }
 
     #[test]
