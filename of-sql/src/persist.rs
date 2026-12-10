@@ -295,7 +295,7 @@ pub struct PromotedWriter {
 /// RV-R66: max number of objects a single `gc_orphans` pass deletes (including failed attempts).
 pub const MAX_GC_DELETES_PER_PASS: usize = 256;
 
-/// Issue #394: how many bounded passes one background/restore GC round runs before
+/// Issue #394: how many bounded passes one background GC round runs before
 /// leaving the remainder to the next round. A round therefore deletes at most
 /// `MAX_GC_PASSES_PER_ROUND * MAX_GC_DELETES_PER_PASS` objects for one database.
 pub const MAX_GC_PASSES_PER_ROUND: usize = 64;
@@ -1412,17 +1412,17 @@ impl Persister {
             handle.lsn >= plan.up_to_lsn,
             "restore target never exceeds the committed head"
         );
-        let gc = self.gc_orphans_until_clean(
+        // Restore stays on the open path, so it runs a single bounded pass (as
+        // before) instead of a full multi-pass round: a large backlog must not
+        // delay opening the database. Issue #394: whatever that pass leaves is
+        // handed to the background sweeper instead of waiting for the next
+        // restart.
+        let gc = self.gc_orphans(
             database_id,
             handle.lsn,
             &handle.chain,
             handle.snapshot.as_ref().map(|s| s.lsn).unwrap_or(0),
-            false,
         );
-        // Issue #394: a restore used to stop after one 256-object pass. The round
-        // above loops while it keeps making progress; if the per-round bound is
-        // reached, leave the rest to the background sweeper instead of waiting
-        // for the next restart.
         if gc.has_more_work() {
             self.schedule_orphan_gc(database_id);
         }
@@ -1752,20 +1752,19 @@ impl Persister {
     ) -> GcReport {
         let mut total = GcReport::default();
         for pass in 0..MAX_GC_PASSES_PER_ROUND {
-            total.merge_pass(self.gc_orphans_pass(
-                database_id,
-                committed_lsn,
-                chain,
-                baseline_lsn,
-                live,
-            ));
+            let this_pass =
+                self.gc_orphans_pass(database_id, committed_lsn, chain, baseline_lsn, live);
+            // Decide from this pass alone: a truncated listing is only worth
+            // re-listing when this pass deleted something.
+            let keep_going = this_pass.continues_passes();
+            total.merge_pass(this_pass);
             crate::metrics::orphan_objects(
                 self.kind.object_prefix(),
                 database_id,
                 total.orphan_objects,
                 total.orphan_bytes,
             );
-            if !total.continues_passes() {
+            if !keep_going {
                 break;
             }
             if pass + 1 < MAX_GC_PASSES_PER_ROUND {
