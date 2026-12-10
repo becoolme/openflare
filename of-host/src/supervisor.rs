@@ -9625,6 +9625,7 @@ impl SupervisorHost {
                         &[("kind", "tenant")],
                         1.0,
                     );
+                    crate::metrics::forget_tenant(tenant_id);
                     tracing::info!(tenant = %tenant_id, "do storage tenant dir removed (deletion tombstone)");
                 }
                 Err(e) => {
@@ -9650,6 +9651,7 @@ impl SupervisorHost {
                         &[("kind", "worker")],
                         1.0,
                     );
+                    crate::metrics::forget_worker(worker_id);
                     tracing::info!(
                         tenant = %tenant_id,
                         worker = worker_id,

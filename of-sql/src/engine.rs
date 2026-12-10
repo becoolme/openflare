@@ -3502,6 +3502,10 @@ impl EngineRegistry {
                 }
             }
         }
+        // The tombstone is permanent from here on: drop the database's
+        // metric series (in-flight holders may recreate them once by
+        // emitting after this point; the cap bounds that residue).
+        crate::metrics::forget_database(database_id);
         Ok(existed)
     }
 
@@ -3533,6 +3537,7 @@ impl EngineRegistry {
                     Ok(crate::persist::GcTombstonedOutcome::Reclaimed(freed)) => {
                         out.reclaimed += 1;
                         out.objects_freed += freed;
+                        crate::metrics::forget_database(&id);
                         // best-effort sentinel; a failed write only means one more rescan next round,
                         // idempotent and cheap.
                         let _ = crate::paths::write_gc_done(root, &id);
@@ -3545,6 +3550,7 @@ impl EngineRegistry {
                     }
                     Ok(crate::persist::GcTombstonedOutcome::Empty) => {
                         out.reclaimed += 1;
+                        crate::metrics::forget_database(&id);
                         let _ = crate::paths::write_gc_done(root, &id);
                     }
                     Ok(crate::persist::GcTombstonedOutcome::Retained) => {
