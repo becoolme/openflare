@@ -64,11 +64,44 @@ impl std::fmt::Debug for S3Store {
     }
 }
 
-// RV-R8 #7: the cap on the pagination bound is only a DoS guardrail -- when hit, the caller is told explicitly via
-// `ListPage.truncated`, and tail keys are never silently dropped.
-// 64 pages x 1000 keys covers a reasonable size for a single class/db.
+// RV-R8 #7: the cap on the bounded listing (`list`, `list_after`, `list_children`) is only a resource guardrail --
+// when hit, the caller is told explicitly via `ListPage.truncated`, and tail keys are never silently dropped.
+// 64 pages x 1000 keys covers a reasonable size for a single class/db. Callers that need the whole set use
+// `list_children_complete`, which keeps paging up to its own caller-chosen limit and errors past it.
 const LIST_FETCH_BOUND: usize = 64;
 const LIST_KEY_BOUND: usize = 65_536;
+/// Items requested per ListObjectsV2 page.
+const LIST_PAGE_KEYS: usize = 1000;
+
+/// Pagination bounds for one `list_v2` walk.
+#[derive(Clone, Copy)]
+struct ListBounds {
+    /// Maximum ListObjectsV2 requests.
+    fetches: usize,
+    /// Stop once this many items (entries + common prefixes) were collected.
+    items: usize,
+}
+
+impl ListBounds {
+    /// The historical bounded listing (reports `truncated` when hit).
+    const BOUNDED: Self = Self {
+        fetches: LIST_FETCH_BOUND,
+        items: LIST_KEY_BOUND,
+    };
+
+    /// Bounds for a complete listing of at most `max_items` items. The item
+    /// bound is one past the limit so that "exactly `max_items` and done" is
+    /// distinguishable from "more than `max_items`". Every non-final page
+    /// makes progress of at least one item in practice, so the fetch bound
+    /// only exists to stop a backend that keeps answering empty truncated
+    /// pages.
+    fn complete(max_items: usize) -> Self {
+        Self {
+            fetches: max_items.saturating_add(LIST_FETCH_BOUND),
+            items: max_items.saturating_add(1),
+        }
+    }
+}
 const MAX_OBJECT_BYTES: usize = 256 * 1024 * 1024;
 
 impl S3Store {
@@ -230,13 +263,15 @@ fn status_err(status: u16) -> StoreError {
 impl S3Store {
     /// Shared ListObjectsV2 walk (RV-R28 #3): `start_after` maps to
     /// the S3 `start-after` param (exclusive resume cursor) and
-    /// `delimiter` folds deeper keys into `CommonPrefixes`. Both are
-    /// bounded by the same LIST_* guards and report `truncated`.
+    /// `delimiter` folds deeper keys into `CommonPrefixes`. Pages are
+    /// followed through `NextContinuationToken` until the backend reports
+    /// the end or `bounds` is hit; hitting a bound reports `truncated`.
     async fn list_v2(
         &self,
         prefix: &str,
         start_after: Option<&str>,
         delimiter: Option<&str>,
+        bounds: ListBounds,
     ) -> Result<super::ListChildrenPage, StoreError> {
         #[derive(Deserialize)]
         struct ListBucketResult {
@@ -286,19 +321,21 @@ impl S3Store {
             }
         });
         let mut out: Vec<ListEntry> = Vec::new();
-        let mut commons: Vec<String> = Vec::new();
+        // A set, not a Vec: complete listings can collect many prefixes and
+        // a linear `contains` per prefix would be quadratic.
+        let mut commons: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
         let mut token: Option<String> = None;
         let mut fetches = 0usize;
         // Assume truncation by default: only clear it when a page declares "no more" and we did not hit the bound
         // -- any path that hits the bound keeps truncated=true and hands it to the
         // caller to fail closed (RV-R8 #7).
         let mut truncated = true;
-        while fetches < LIST_FETCH_BOUND && out.len() + commons.len() < LIST_KEY_BOUND {
+        while fetches < bounds.fetches && out.len() + commons.len() < bounds.items {
             fetches += 1;
             let mut query = vec![
                 ("list-type".to_string(), "2".to_string()),
                 ("prefix".to_string(), full_prefix.clone()),
-                ("max-keys".to_string(), "1000".to_string()),
+                ("max-keys".to_string(), LIST_PAGE_KEYS.to_string()),
             ];
             if let Some(d) = delimiter {
                 query.push(("delimiter".to_string(), d.to_string()));
@@ -339,34 +376,38 @@ impl S3Store {
                         size: c.size,
                     });
                 }
-                if out.len() + commons.len() >= LIST_KEY_BOUND {
+                if out.len() + commons.len() >= bounds.items {
                     break;
                 }
             }
             for cp in page.common_prefixes {
                 if let Some(logical) = strip_logical(cp.prefix) {
-                    if logical.starts_with(prefix) && !commons.contains(&logical) {
-                        commons.push(logical);
+                    if logical.starts_with(prefix) {
+                        commons.insert(logical);
                     }
                 }
-                if out.len() + commons.len() >= LIST_KEY_BOUND {
+                if out.len() + commons.len() >= bounds.items {
                     break;
                 }
             }
-            if out.len() + commons.len() >= LIST_KEY_BOUND {
+            if out.len() + commons.len() >= bounds.items {
                 break;
             }
-            token = page.next_token;
-            if !page.truncated || token.is_none() {
+            if !page.truncated || page.next_token.is_none() {
                 truncated = false;
                 break;
             }
+            // A backend that hands back the token it was just given would
+            // replay the same page forever; stop and report truncation.
+            if page.next_token == token {
+                break;
+            }
+            token = page.next_token;
         }
         out.sort_by(|a, b| a.key.cmp(&b.key));
-        commons.sort();
         Ok(super::ListChildrenPage {
             entries: out,
-            common_prefixes: commons,
+            common_prefixes: commons.into_iter().collect(),
             truncated,
         })
     }
@@ -579,7 +620,9 @@ impl ObjectStore for S3Store {
     }
 
     async fn list(&self, prefix: &str) -> Result<ListPage, StoreError> {
-        let page = self.list_v2(prefix, None, None).await?;
+        let page = self
+            .list_v2(prefix, None, None, ListBounds::BOUNDED)
+            .await?;
         Ok(ListPage {
             entries: page.entries,
             truncated: page.truncated,
@@ -593,7 +636,9 @@ impl ObjectStore for S3Store {
         prefix: &str,
         start_after: Option<&str>,
     ) -> Result<ListPage, StoreError> {
-        let page = self.list_v2(prefix, start_after, None).await?;
+        let page = self
+            .list_v2(prefix, start_after, None, ListBounds::BOUNDED)
+            .await?;
         Ok(ListPage {
             entries: page.entries,
             truncated: page.truncated,
@@ -608,7 +653,29 @@ impl ObjectStore for S3Store {
         prefix: &str,
         delimiter: &str,
     ) -> Result<super::ListChildrenPage, StoreError> {
-        self.list_v2(prefix, None, Some(delimiter)).await
+        self.list_v2(prefix, None, Some(delimiter), ListBounds::BOUNDED)
+            .await
+    }
+
+    /// Complete delimiter listing: follows continuation tokens past the
+    /// bounded-listing cap and errors (never returns a partial view) when the
+    /// listing holds more than `max_items` items or cannot be finished.
+    async fn list_children_complete(
+        &self,
+        prefix: &str,
+        delimiter: &str,
+        max_items: usize,
+    ) -> Result<super::ListChildrenPage, StoreError> {
+        let page = self
+            .list_v2(
+                prefix,
+                None,
+                Some(delimiter),
+                ListBounds::complete(max_items),
+            )
+            .await?;
+        super::ensure_complete_listing(prefix, &page, max_items)?;
+        Ok(page)
     }
 
     async fn delete(&self, key: &str) -> Result<(), StoreError> {

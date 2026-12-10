@@ -787,10 +787,21 @@ group is allowed only when all of the following hold:
 - the placement record holder equals the configured local holder identity;
 - the lease is still within `expires_at_ms + clock_skew_margin`.
 
-Missing records, foreign holders, expired leases, malformed mappings, truncated
-lease listings, and object-store read failures all fail closed: the running
-session-scoped container group is stopped. This is deliberately conservative;
-an unverifiable lease is not evidence of ownership.
+Missing records, foreign holders, expired leases, and malformed mappings all
+fail closed: the running session-scoped container group is stopped. This is
+deliberately conservative; an unverifiable lease is not evidence of ownership.
+
+A stop needs positive, complete evidence, so the lease view is built once per
+reaper pass before anything is stopped. The watcher enumerates lease classes
+with a delimiter listing of `do/` (one entry per class, independent of how many
+snapshot or WAL objects each class holds), paging through continuation tokens
+until the listing is complete, and then reads each `do/<uniqueKey>/placement`.
+A listing that cannot be completed within its item bound, an object-store list
+or read failure, an invalid placement record, or a lease view that does not
+finish within 30 seconds makes the reaper skip the whole pass: nothing is
+stopped (including inactivity stops), a warning with a running
+`skipped_passes` count is logged, and the next pass retries. A partial view is
+never treated as "no lease".
 
 The watcher uses JavaScript/workerd URI-component encoding when comparing class
 keys with Docker object names. Stop enforcement reuses the reaper's ID-based
@@ -1140,6 +1151,13 @@ control-plane container deploys fail closed instead of rendering an inert
 declaration on a host without its data plane.
 
 ## Changelog
+- 2026-12-10: paginate object listings and make placement-lease reaping require
+  a complete lease view. `ObjectStore::list_children_complete` pages through S3
+  continuation tokens (bounded by an explicit item limit that errors instead of
+  truncating). The lease watcher enumerates classes by delimiter listing and
+  reads each placement record, and the reaper skips a pass, stopping nothing,
+  when the lease view errors, is incomplete, or times out, instead of stopping
+  every running group.
 - 2026-12-05: add production runtime packaging and narrow the runsc boundary
   after live nested-runtime evidence. `Dockerfile.container-runtime` bundles
   dockerd with a sha512-pinned gVisor release (including `gvisor-bin/`) and
