@@ -1203,6 +1203,12 @@ pub struct DoDeletion {
     pub worker_id: String,
     /// `Some` → exactly that class; `None` → the whole worker dir.
     pub class_key: Option<String>,
+    /// The `compute.desired` revision in which the control plane
+    /// confirmed the deletion (issue #415). A tombstone whose
+    /// revision is at or before the last revision at which the
+    /// scoped worker/class was observed in desired state was
+    /// superseded by a re-created worker and must not purge.
+    pub revision: u64,
 }
 
 /// Commands into the supervisor actor.
@@ -1935,6 +1941,11 @@ pub fn spawn_supervisor(
         tenant_dir: d.tenant_dir.clone(),
         worker_classes: d.worker_classes.clone(),
     }));
+    // Issue #415: seed the last-observed-presence revisions from the
+    // first-boot spec so a stale tombstone replayed to this fresh
+    // actor can still be recognised as superseded.
+    let mut do_presence_rev = std::collections::BTreeMap::new();
+    Actor::record_presence(&mut do_presence_rev, &spec);
     let actor = Actor {
         tenant_id: runtime.tenant_id.clone(),
         runtime: runtime.clone(),
@@ -1986,6 +1997,7 @@ pub fn spawn_supervisor(
         live_no_signal_warned: false,
         do_class_keys: std::collections::BTreeSet::new(),
         do_deletions: std::collections::BTreeMap::new(),
+        do_presence_rev,
         departing_snap_pending: std::collections::BTreeMap::new(),
         held_departing: Vec::new(),
         carried_leases: Vec::new(),
@@ -2200,6 +2212,14 @@ struct Actor {
     /// WHOLE worker dir. The sweep destroys only tombstoned entries;
     /// everything else is retained (exclusion/eviction ≠ deletion).
     do_deletions: std::collections::BTreeMap<String, std::collections::BTreeSet<String>>,
+    /// Issue #415: `(worker_id, class_key_or_empty)` → the highest
+    /// desired revision at which that scope was last observed
+    /// declared (empty key = the worker itself declared). Lets the
+    /// actor recognise a deletion tombstone confirmed at or before
+    /// that revision as superseded by a re-created worker — the
+    /// plane keeps re-sending the `(worker, "")` tombstone until its
+    /// cutoff, long after the new incarnation is serving.
+    do_presence_rev: std::collections::BTreeMap<(String, String), u64>,
     /// DO1: departing-class final snapshots that FAILED after the
     /// writer exited — retried with exponential backoff until the
     /// baseline commits; the sweep keeps those dirs so the source
@@ -2638,37 +2658,254 @@ impl Actor {
         }
     }
 
-    /// RV-R53: merge the signed tombstone set, queue object-store
-    /// purges for named class keys, then let the sweep do the local
-    /// work. Tombstones are monotonically unioned — a later revision
-    /// that drops a tombstone entry (already consumed by the control
-    /// plane) must not resurrect deleted state, and a not-yet-acked
-    /// revision always re-carries it.
+    // ---- issue #415: re-created-worker tombstone guard ----
+
+    /// Whether `spec` declares `worker_id` (an endpoint, or a DO
+    /// worker-classes entry — test specs may carry either alone).
+    fn spec_declares_worker(spec: &TenantLaunchSpec, worker_id: &str) -> bool {
+        spec.worker_endpoints.contains_key(worker_id)
+            || spec
+                .do_storage
+                .as_ref()
+                .is_some_and(|d| d.worker_classes.contains_key(worker_id))
+    }
+
+    /// Whether `spec` declares class `key` for `worker_id`.
+    fn spec_declares_class(spec: &TenantLaunchSpec, worker_id: &str, key: &str) -> bool {
+        spec.do_storage
+            .as_ref()
+            .and_then(|d| d.worker_classes.get(worker_id))
+            .is_some_and(|keys| keys.iter().any(|k| k == key))
+    }
+
+    /// The desired and serving specs, in that order — the union is
+    /// the keep set a tombstone must never purge: desired alone
+    /// would orphan a class a failed switch still serves from, and
+    /// serving alone would purge a class the pending generation has
+    /// just declared (its dirs are assembled before it installs).
+    fn keep_specs(&self) -> [Option<&TenantLaunchSpec>; 2] {
+        [
+            self.desired_spec.as_deref(),
+            self.active.as_ref().map(|g| g.spec.as_ref()),
+        ]
+    }
+
+    fn worker_declared(&self, worker_id: &str) -> bool {
+        self.keep_specs()
+            .into_iter()
+            .flatten()
+            .any(|s| Self::spec_declares_worker(s, worker_id))
+    }
+
+    fn class_declared(&self, worker_id: &str, key: &str) -> bool {
+        self.keep_specs()
+            .into_iter()
+            .flatten()
+            .any(|s| Self::spec_declares_class(s, worker_id, key))
+    }
+
+    fn declared_classes(&self, worker_id: &str) -> std::collections::BTreeSet<String> {
+        let mut out = std::collections::BTreeSet::new();
+        for spec in self.keep_specs().into_iter().flatten() {
+            if let Some(keys) = spec
+                .do_storage
+                .as_ref()
+                .and_then(|d| d.worker_classes.get(worker_id))
+            {
+                out.extend(keys.iter().cloned());
+            }
+        }
+        out
+    }
+
+    /// Record the highest observed desired revision per declared
+    /// scope from `spec` (its relaunch context carries the revision;
+    /// specs without one — direct test fixtures — simply do not
+    /// extend the map, and the keep-set checks still apply).
+    fn record_presence(
+        map: &mut std::collections::BTreeMap<(String, String), u64>,
+        spec: &TenantLaunchSpec,
+    ) {
+        let Some(revision) = spec.relaunch.as_ref().map(|r| r.revision) else {
+            return;
+        };
+        if revision == 0 {
+            return;
+        }
+        let bump = |map: &mut std::collections::BTreeMap<(String, String), u64>,
+                    key: (String, String)| {
+            let entry = map.entry(key).or_insert(0);
+            *entry = (*entry).max(revision);
+        };
+        let mut workers: std::collections::BTreeSet<&str> =
+            spec.worker_endpoints.keys().map(|s| s.as_str()).collect();
+        if let Some(d) = &spec.do_storage {
+            workers.extend(d.worker_classes.keys().map(|s| s.as_str()));
+            for (worker, keys) in &d.worker_classes {
+                for key in keys {
+                    bump(map, (worker.clone(), key.clone()));
+                }
+            }
+        }
+        for worker in workers {
+            bump(map, (worker.to_string(), String::new()));
+        }
+    }
+
+    /// A tombstone confirmed at or before the last revision at
+    /// which its scope was observed declared predates the current
+    /// incarnation of that worker/class — superseded.
+    fn deletion_superseded(&self, worker_id: &str, key: &str, revision: u64) -> bool {
+        self.do_presence_rev
+            .get(&(worker_id.to_string(), key.to_string()))
+            .is_some_and(|present| revision <= *present)
+    }
+
+    /// Prune recorded tombstones a re-declared worker/class has
+    /// superseded: the blanket `""` licence for any currently
+    /// declared worker, and any class key currently declared. A
+    /// worker that merely left the spec keeps its recorded
+    /// entries — pruning must never resurrect a genuine deletion
+    /// recorded while the worker was absent.
+    fn prune_superseded_deletions(&mut self) {
+        if self.do_deletions.is_empty() {
+            return;
+        }
+        let mut workers = std::collections::BTreeSet::new();
+        for spec in self.keep_specs().into_iter().flatten() {
+            workers.extend(spec.worker_endpoints.keys().cloned());
+            if let Some(d) = &spec.do_storage {
+                workers.extend(d.worker_classes.keys().cloned());
+            }
+        }
+        for worker in &workers {
+            let keep = self.declared_classes(worker);
+            if let Some(set) = self.do_deletions.get_mut(worker) {
+                set.remove("");
+                for key in &keep {
+                    set.remove(key);
+                }
+            }
+        }
+        self.do_deletions.retain(|_, set| !set.is_empty());
+    }
+
+    /// Every 64-hex class-dir name currently under the worker's
+    /// DO dir (empty when the tenant dir is unknown or unreadable).
+    fn worker_class_dirs(&self, worker_id: &str) -> Vec<String> {
+        let Some(dir) = &self.do_tenant_dir else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        if let Ok(entries) = std::fs::read_dir(dir.join(worker_id)) {
+            for e in entries.flatten() {
+                let n = e.file_name();
+                if let Some(k) = n.to_str() {
+                    if k.len() == 64 && k.bytes().all(|b| b.is_ascii_hexdigit()) {
+                        out.push(k.to_string());
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// RV-R53 + issue #415: merge the signed tombstone set and
+    /// queue object-store purges — except for scopes a re-created
+    /// worker has superseded. `workerId` is `team:name`, reused
+    /// when a worker is deleted and created again, and the plane
+    /// keeps re-sending the `(worker, "")` tombstone until its
+    /// cutoff; without the keep-set/revision guard the new
+    /// incarnation's class would lose its snapshots, WAL and
+    /// placement record to the durable purge. Tombstones for
+    /// scopes NOT currently declared keep the RV-R53 union
+    /// semantics (a later revision dropping an entry must not
+    /// resurrect already-confirmed-deleted state).
     fn on_deletions(&mut self, list: Vec<DoDeletion>) {
         for d in list {
-            let key = d.class_key.clone().unwrap_or_default();
-            self.do_deletions
-                .entry(d.worker_id.clone())
-                .or_default()
-                .insert(key.clone());
-            if key.is_empty() {
-                // Whole-worker tombstone: enumerate its class dirs so
-                // object cleanup is queued for every class key.
-                if let (Some(purge), Some(dir)) = (&self.deps.purge, &self.do_tenant_dir) {
-                    let worker_dir = dir.join(&d.worker_id);
-                    if let Ok(entries) = std::fs::read_dir(&worker_dir) {
-                        for e in entries.flatten() {
-                            let n = e.file_name();
-                            if let Some(k) = n.to_str() {
-                                if k.len() == 64 && k.bytes().all(|b| b.is_ascii_hexdigit()) {
-                                    purge.queue(&self.tenant_id, &d.worker_id, k);
-                                }
+            match &d.class_key {
+                Some(key) => {
+                    if self.class_declared(&d.worker_id, key)
+                        || self.deletion_superseded(&d.worker_id, key, d.revision)
+                    {
+                        tracing::info!(
+                            tenant = %self.tenant_id,
+                            worker = %d.worker_id,
+                            class = %key,
+                            revision = d.revision,
+                            "ignoring superseded class tombstone — scope declared again"
+                        );
+                        if let Some(set) = self.do_deletions.get_mut(&d.worker_id) {
+                            set.remove(key);
+                        }
+                        if self
+                            .do_deletions
+                            .get(&d.worker_id)
+                            .is_some_and(|s| s.is_empty())
+                        {
+                            self.do_deletions.remove(&d.worker_id);
+                        }
+                        continue;
+                    }
+                    self.do_deletions
+                        .entry(d.worker_id.clone())
+                        .or_default()
+                        .insert(key.clone());
+                    if let Some(purge) = &self.deps.purge {
+                        purge.queue(&self.tenant_id, &d.worker_id, key);
+                    }
+                }
+                None => {
+                    if self.worker_declared(&d.worker_id) {
+                        // Stale whole-worker tombstone for the
+                        // re-created worker: expand it to the
+                        // concrete class dirs present NOW, minus
+                        // the keep set — the previous incarnation's
+                        // classes are still purged, the current
+                        // ones never are, and no blanket `""`
+                        // licence is retained for a later spec drop
+                        // to (mis)use.
+                        tracing::info!(
+                            tenant = %self.tenant_id,
+                            worker = %d.worker_id,
+                            revision = d.revision,
+                            "whole-worker tombstone for a declared worker — purging only non-declared class dirs"
+                        );
+                        for k in self.worker_class_dirs(&d.worker_id) {
+                            if self.class_declared(&d.worker_id, &k) {
+                                continue;
+                            }
+                            self.do_deletions
+                                .entry(d.worker_id.clone())
+                                .or_default()
+                                .insert(k.clone());
+                            if let Some(purge) = &self.deps.purge {
+                                purge.queue(&self.tenant_id, &d.worker_id, &k);
+                            }
+                        }
+                        self.prune_superseded_deletions();
+                    } else if self.deletion_superseded(&d.worker_id, "", d.revision) {
+                        tracing::info!(
+                            tenant = %self.tenant_id,
+                            worker = %d.worker_id,
+                            revision = d.revision,
+                            "ignoring superseded whole-worker tombstone — worker declared again after it"
+                        );
+                    } else {
+                        // Genuine whole-worker deletion: retain the
+                        // blanket licence and queue object cleanup
+                        // for every class dir present now.
+                        self.do_deletions
+                            .entry(d.worker_id.clone())
+                            .or_default()
+                            .insert(String::new());
+                        if let Some(purge) = &self.deps.purge {
+                            for k in self.worker_class_dirs(&d.worker_id) {
+                                purge.queue(&self.tenant_id, &d.worker_id, &k);
                             }
                         }
                     }
                 }
-            } else if let Some(purge) = &self.deps.purge {
-                purge.queue(&self.tenant_id, &d.worker_id, &key);
             }
         }
         self.maybe_sweep_do_dirs();
@@ -2712,7 +2949,14 @@ impl Actor {
         if let Some(d) = &spec.do_storage {
             self.do_tenant_dir = Some(d.tenant_dir.clone());
         }
+        // Issue #415: note this desired revision's declared scopes
+        // BEFORE the switch, then prune tombstones the new desired
+        // supersedes — a worker/class declared again after its
+        // deletion was confirmed is a new incarnation, and the old
+        // tombstone must not authorise purging it later.
+        Self::record_presence(&mut self.do_presence_rev, &spec);
         self.desired_spec = Some(Box::new(spec));
+        self.prune_superseded_deletions();
         // Scale-to-zero: a redeploy cancels a hibernation in progress
         // (the Ready logic below then switches normally) and re-arms
         // the idle evaluation — structural blocks are per-content.
@@ -4165,11 +4409,16 @@ impl Actor {
     /// a failed switch never orphans the live classes' data. Entries
     /// named `<uniqueKey>.epoch` are the P3c-2 placement leases —
     /// kept iff their class survives. Idempotent; failures are
-    /// metric'd and retried every monitor tick.
+    /// metric'd and retried every monitor tick. Issue #415: on top
+    /// of the serving keep-set, a tombstone NEVER destroys a worker
+    /// or class the desired spec currently declares — the plane
+    /// re-sends the old incarnation's tombstone after re-creation,
+    /// and superseded entries are pruned before sweeping.
     fn maybe_sweep_do_dirs(&mut self) {
         if self.state != TenantState::Ready || self.draining.iter().any(|g| g.had_do_storage) {
             return;
         }
+        self.prune_superseded_deletions();
         let Some(dir) = self.do_tenant_dir.clone() else {
             return;
         };
@@ -4205,6 +4454,20 @@ impl Actor {
                 continue;
             }
             if !live_workers.contains(worker_id) {
+                // Issue #415: a worker the DESIRED spec declares is
+                // a re-created incarnation (the serving generation
+                // may not have caught up yet) — a stale whole-worker
+                // tombstone must never wipe its dir. (Pruning above
+                // already dropped its `""` licence; this is the
+                // explicit fail-closed form of the same rule.)
+                if self.worker_declared(worker_id) {
+                    crate::metrics::registry().inc(
+                        "of_host_do_sweep_retained_total",
+                        &[("kind", "worker")],
+                        1.0,
+                    );
+                    continue;
+                }
                 // RV-R53: a worker that left the spec is destroyed ONLY
                 // when the control plane signed a tombstone for it —
                 // capacity eviction, exclusion, poisoning and stale
@@ -4390,7 +4653,12 @@ impl Actor {
                 // class is still declared — the suffix table is the
                 // single source shared with both writers.
                 let key = crate::do_placement::lease_entry_class_key(cname);
-                if keep_keys.iter().any(|k| k == key) {
+                // Serving keep-set first (a failed switch never
+                // orphans live classes), then issue #415: a class
+                // the desired spec declares is never tombstone-
+                // purged either (re-created worker whose switch
+                // has not installed yet).
+                if keep_keys.iter().any(|k| k == key) || self.class_declared(worker_id, key) {
                     continue;
                 }
                 // DO1: a departing class whose final snapshot is still
@@ -8764,6 +9032,16 @@ pub struct SupervisorHost {
         String,
         (snapshot_protocol::compute_desired::TenantDesired, String),
     >,
+    /// Issue #415: `(tenant_id, worker_id, class_key_or_empty)` →
+    /// the highest snapshot revision at which that scope was last
+    /// observed in desired state (empty worker = the tenant itself;
+    /// empty class = the worker itself). A tombstone confirmed at
+    /// or before that revision predates the current incarnation
+    /// (the workerId `team:name` is reused on re-creation, and the
+    /// plane re-sends the tombstone until its cutoff) and must not
+    /// purge. Updated from every snapshot seen by
+    /// `process_deletions`.
+    deletion_presence_rev: std::collections::BTreeMap<(String, String, String), u64>,
 }
 
 /// Outcome of one converge pass.
@@ -8795,6 +9073,7 @@ impl SupervisorHost {
             registry,
             supervisors: std::collections::HashMap::new(),
             applied: std::collections::HashMap::new(),
+            deletion_presence_rev: std::collections::BTreeMap::new(),
         }
     }
 
@@ -9073,11 +9352,99 @@ impl SupervisorHost {
     /// worker/class entries to the live actor of their tenant, or to
     /// the host-level purge when no actor owns the tenant (tenant
     /// absent or actor already stopped).
+    ///
+    /// Issue #415: a tombstone is SUPERSEDED — and must purge
+    /// nothing — when its scope is declared by the current snapshot
+    /// (the workerId `team:name` was re-created) or was declared at
+    /// any revision at or after the tombstone's own revision
+    /// (`DeletionDesired.revision` was previously ignored here; the
+    /// plane re-sends the tombstone until its cutoff, so a stale
+    /// copy arriving after the worker later drops out must not
+    /// purge either). A live actor still receives whole-worker
+    /// tombstones for a declared worker so it can expand them to
+    /// the previous incarnation's non-declared class dirs only;
+    /// the host-level purge (no actor) fails closed and retains.
     fn process_deletions(
         &mut self,
         desired: &snapshot_protocol::compute_desired::ComputeDesired,
         seen: &std::collections::HashSet<String>,
     ) {
+        // Refresh last-observed-presence from THIS snapshot first.
+        if desired.revision > 0 {
+            for tenant in &desired.tenants {
+                let bump = |map: &mut std::collections::BTreeMap<(String, String, String), u64>,
+                            tenant_id: &str,
+                            worker_id: &str,
+                            class_key: &str,
+                            revision: u64| {
+                    let entry = map
+                        .entry((
+                            tenant_id.to_string(),
+                            worker_id.to_string(),
+                            class_key.to_string(),
+                        ))
+                        .or_insert(0);
+                    *entry = (*entry).max(revision);
+                };
+                bump(
+                    &mut self.deletion_presence_rev,
+                    &tenant.tenant_id,
+                    "",
+                    "",
+                    desired.revision,
+                );
+                for worker in &tenant.workers {
+                    bump(
+                        &mut self.deletion_presence_rev,
+                        &tenant.tenant_id,
+                        &worker.worker_id,
+                        "",
+                        desired.revision,
+                    );
+                    for key in crate::assemble::worker_class_keys(worker) {
+                        bump(
+                            &mut self.deletion_presence_rev,
+                            &tenant.tenant_id,
+                            &worker.worker_id,
+                            &key,
+                            desired.revision,
+                        );
+                    }
+                }
+            }
+        }
+        fn superseded(
+            map: &std::collections::BTreeMap<(String, String, String), u64>,
+            tenant_id: &str,
+            worker_id: &str,
+            class_key: &str,
+            revision: u64,
+        ) -> bool {
+            map.get(&(
+                tenant_id.to_string(),
+                worker_id.to_string(),
+                class_key.to_string(),
+            ))
+            .is_some_and(|present| revision <= *present)
+        }
+        // Current-snapshot keep set: `(tenant, worker)` declared,
+        // and `(tenant, worker, class)` declared.
+        let mut workers_present: std::collections::BTreeSet<(String, String)> =
+            std::collections::BTreeSet::new();
+        let mut classes_present: std::collections::BTreeSet<(String, String, String)> =
+            std::collections::BTreeSet::new();
+        for tenant in &desired.tenants {
+            for worker in &tenant.workers {
+                workers_present.insert((tenant.tenant_id.clone(), worker.worker_id.clone()));
+                for key in crate::assemble::worker_class_keys(worker) {
+                    classes_present.insert((
+                        tenant.tenant_id.clone(),
+                        worker.worker_id.clone(),
+                        key,
+                    ));
+                }
+            }
+        }
         let mut per_tenant: std::collections::BTreeMap<String, Vec<DoDeletion>> =
             std::collections::BTreeMap::new();
         for d in &desired.deletions {
@@ -9085,20 +9452,87 @@ impl SupervisorHost {
                 None => {
                     // Tenant-scope tombstone — actionable only while the
                     // tenant is absent and no actor owns it (an active
-                    // actor gets `Undeploy` in the removed-tenants path).
-                    if !seen.contains(&d.tenant_id) && !self.supervisors.contains_key(&d.tenant_id)
+                    // actor gets `Undeploy` in the removed-tenants path),
+                    // and never when a re-created tenant superseded it.
+                    if !seen.contains(&d.tenant_id)
+                        && !self.supervisors.contains_key(&d.tenant_id)
+                        && !superseded(
+                            &self.deletion_presence_rev,
+                            &d.tenant_id,
+                            "",
+                            "",
+                            d.revision,
+                        )
                     {
                         self.purge_absent_tenant(&d.tenant_id);
                     }
                 }
                 Some(wid) => {
-                    if self.supervisors.contains_key(&d.tenant_id) {
+                    let class_scope = d.class_key.as_deref().unwrap_or("");
+                    let class_declared = d.class_key.as_ref().is_some_and(|key| {
+                        classes_present.contains(&(d.tenant_id.clone(), wid.clone(), key.clone()))
+                    });
+                    let worker_declared =
+                        workers_present.contains(&(d.tenant_id.clone(), wid.clone()));
+                    if class_declared {
+                        tracing::info!(
+                            tenant = %d.tenant_id,
+                            worker = %wid,
+                            class = class_scope,
+                            revision = d.revision,
+                            "ignoring tombstone for a class declared in desired — superseded by re-creation"
+                        );
+                        continue;
+                    }
+                    let has_actor = self.supervisors.contains_key(&d.tenant_id);
+                    if d.class_key.is_none() && worker_declared {
+                        // Forward to the live actor for per-class
+                        // expansion; with no actor, fail closed
+                        // (retain) rather than purge_absent_worker
+                        // wiping the re-created worker's classes.
+                        if has_actor {
+                            per_tenant
+                                .entry(d.tenant_id.clone())
+                                .or_default()
+                                .push(DoDeletion {
+                                    worker_id: wid.clone(),
+                                    class_key: None,
+                                    revision: d.revision,
+                                });
+                        } else {
+                            tracing::info!(
+                                tenant = %d.tenant_id,
+                                worker = %wid,
+                                revision = d.revision,
+                                "retaining declared worker dir — stale whole-worker tombstone superseded"
+                            );
+                        }
+                        continue;
+                    }
+                    if superseded(
+                        &self.deletion_presence_rev,
+                        &d.tenant_id,
+                        wid,
+                        class_scope,
+                        d.revision,
+                    ) {
+                        tracing::info!(
+                            tenant = %d.tenant_id,
+                            worker = %wid,
+                            class = class_scope,
+                            revision = d.revision,
+                            "ignoring superseded tombstone — scope declared again after it"
+                        );
+                        continue;
+                    }
+                    if has_actor {
                         per_tenant
                             .entry(d.tenant_id.clone())
                             .or_default()
                             .push(DoDeletion {
                                 worker_id: wid.clone(),
                                 class_key: d.class_key.clone(),
+                                revision: d.revision,
                             });
                     } else {
                         match &d.class_key {
@@ -9816,6 +10250,7 @@ mod tests {
             live_no_signal_warned: false,
             do_class_keys: Default::default(),
             do_deletions: Default::default(),
+            do_presence_rev: Default::default(),
             departing_snap_pending: Default::default(),
             held_departing: Vec::new(),
             carried_leases: Vec::new(),
@@ -12506,12 +12941,198 @@ sleep 10
         actor.on_deletions(vec![super::DoDeletion {
             worker_id: "w1".into(),
             class_key: Some(key.clone()),
+            revision: 1,
         }]);
         assert!(actor
             .do_deletions
             .get("w1")
             .is_some_and(|s| s.contains(&key)));
         assert_eq!(actor.deps.purge.as_ref().unwrap().pending(), 1);
+    }
+
+    /// Issue #415 fixture: an actor whose desired AND serving specs
+    /// both declare worker `w` with the single class `keep_key`
+    /// (the re-created worker), plus a purge ledger.
+    async fn recreated_worker_actor(dir: &Path, tenant_dir: &Path, keep_key: &str) -> Actor {
+        let store = Arc::new(of_objstore::MemoryStore::new());
+        let plc = Arc::new(crate::do_placement_store::ManifestDoPlacement::new(
+            store.clone(),
+            "cell-test",
+            60_000,
+            30_000,
+        ));
+        let mut deps = SupervisorDeps::default();
+        deps.placement = plc.clone();
+        deps.purge = Some(Arc::new(crate::do_purge::DoPurge::open(
+            &dir.join("ledger"),
+            store,
+            plc,
+        )));
+        std::fs::create_dir_all(dir.join("ledger")).unwrap();
+        let mut actor = test_actor(deps);
+        let mut gen = fake_live_gen(dir, u64::MAX / 2).await;
+        gen.spec.worker_endpoints.insert(
+            "w".to_string(),
+            crate::endpoint::WorkerEndpoint::Tcp("127.0.0.1:1".parse().unwrap()),
+        );
+        gen.spec.do_storage = Some(crate::spec::DoStorageSpec {
+            tenant_dir: tenant_dir.to_path_buf(),
+            worker_classes: std::collections::BTreeMap::from([(
+                "w".to_string(),
+                vec![keep_key.to_string()],
+            )]),
+            transfer_sources: Default::default(),
+        });
+        actor.desired_spec = Some(gen.spec.clone());
+        actor.active = Some(gen);
+        actor.do_tenant_dir = Some(tenant_dir.to_path_buf());
+        actor
+    }
+
+    /// Issue #415: a stale whole-worker `(w, "")` tombstone arriving
+    /// after `w` was re-created (same `team:name`, class K2 in the
+    /// desired spec) must not queue a purge for K2 — and must not be
+    /// retained as a blanket licence. A class dir from the PREVIOUS
+    /// incarnation (not in the keep set) is still purged.
+    #[tokio::test]
+    async fn stale_whole_worker_tombstone_does_not_purge_recreated_class() {
+        let dir = tmpdir("415-stale-whole");
+        let tenant_dir = dir.join("do-t");
+        let k2 = "c2".repeat(32);
+        let k_old = "01".repeat(32);
+        for k in [&k2, &k_old] {
+            let class_dir = tenant_dir.join("w").join(k);
+            std::fs::create_dir_all(&class_dir).unwrap();
+            std::fs::write(class_dir.join("payload.bin"), b"live").unwrap();
+        }
+        let mut actor = recreated_worker_actor(&dir, &tenant_dir, &k2).await;
+        actor.on_deletions(vec![super::DoDeletion {
+            worker_id: "w".into(),
+            class_key: None,
+            revision: 1,
+        }]);
+        assert_eq!(
+            actor.deps.purge.as_ref().unwrap().pending(),
+            1,
+            "only the previous incarnation's class is queued — never K2"
+        );
+        let recorded = actor.do_deletions.get("w").cloned().unwrap_or_default();
+        assert!(!recorded.contains(""), "no blanket whole-worker licence");
+        assert!(!recorded.contains(&k2), "K2 tombstone pruned as superseded");
+        assert!(recorded.contains(&k_old));
+        actor.maybe_sweep_do_dirs();
+        assert!(
+            tenant_dir.join("w").join(&k2).join("payload.bin").exists(),
+            "K2 dir survives the sweep"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Issue #415 variant: dropping `w` from the spec later must not
+    /// let the earlier stale tombstone wipe the re-created worker's
+    /// dir — absence alone is never deletion authority.
+    #[tokio::test]
+    async fn stale_tombstone_alone_does_not_wipe_worker_after_spec_drop() {
+        let dir = tmpdir("415-stale-drop");
+        let tenant_dir = dir.join("do-t");
+        let k2 = "c2".repeat(32);
+        let class_dir = tenant_dir.join("w").join(&k2);
+        std::fs::create_dir_all(&class_dir).unwrap();
+        std::fs::write(class_dir.join("payload.bin"), b"live").unwrap();
+        let mut actor = recreated_worker_actor(&dir, &tenant_dir, &k2).await;
+        actor.on_deletions(vec![super::DoDeletion {
+            worker_id: "w".into(),
+            class_key: None,
+            revision: 1,
+        }]);
+        actor.maybe_sweep_do_dirs();
+        assert!(class_dir.join("payload.bin").exists());
+        // w leaves the spec (eviction, not a new deletion).
+        actor.active = Some(fake_live_gen(&dir, u64::MAX / 2).await);
+        actor.desired_spec = Some(Box::new(test_spec(&dir)));
+        actor.maybe_sweep_do_dirs();
+        assert!(
+            class_dir.join("payload.bin").exists(),
+            "the earlier stale tombstone alone must not authorise the wipe"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Issue #415 at host level: `process_deletions` with no live
+    /// actor must skip the host purge for a worker/class that the
+    /// SAME snapshot declares (re-created worker) — and still skip a
+    /// re-sent stale tombstone after the worker drops out, while a
+    /// genuinely NEW tombstone (revision past the last observed
+    /// presence) purges exactly its scope.
+    #[test]
+    fn process_deletions_stale_tombstone_skips_recreated_worker() {
+        let dir = tmpdir("415-host-stale");
+        let k2 = "d4".repeat(32);
+        let wdir = dir.join("t").join("w");
+        let class_dir = wdir.join(&k2);
+        std::fs::create_dir_all(&class_dir).unwrap();
+        std::fs::write(class_dir.join("sqlite.db"), b"live").unwrap();
+        let (mut host, store) = purge_host(&dir);
+        of_objstore::block_on_store(store.put(&format!("do/{k2}/obj"), b"x")).unwrap();
+        let mut worker = taint_worker("w", vec![], true);
+        worker.durable_object_classes[0].unique_key = k2.clone();
+        let tenant = snapshot_protocol::compute_desired::TenantDesired {
+            networks: Vec::new(),
+            standalone_containers: Vec::new(),
+            tenant_id: "t".into(),
+            workers: vec![worker],
+            flagship_apps: vec![],
+        };
+        let pending = |h: &SupervisorHost| h.deps.purge.as_ref().unwrap().pending();
+        // Snapshot rev 5: w/K2 declared again; stale tombstone rev 1.
+        let desired = snapshot_protocol::compute_desired::ComputeDesired {
+            container_deletions: Vec::new(),
+            schema_version: 1,
+            cell_id: "cell".into(),
+            revision: 5,
+            tenants: vec![tenant],
+            deletions: vec![tombstone("t", Some("w"), None)],
+        };
+        let seen: std::collections::HashSet<String> = ["t".to_string()].into_iter().collect();
+        host.process_deletions(&desired, &seen);
+        assert!(
+            class_dir.join("sqlite.db").exists(),
+            "re-created class kept"
+        );
+        assert_eq!(pending(&host), 0, "no purge queued for the live class");
+        // Snapshot rev 6: w dropped (eviction); the SAME stale
+        // tombstone (rev 1) is re-sent — still not authority.
+        let dropped = snapshot_protocol::compute_desired::ComputeDesired {
+            container_deletions: Vec::new(),
+            schema_version: 1,
+            cell_id: "cell".into(),
+            revision: 6,
+            tenants: vec![],
+            deletions: vec![tombstone("t", Some("w"), None)],
+        };
+        let unseen: std::collections::HashSet<String> = std::collections::HashSet::new();
+        host.process_deletions(&dropped, &unseen);
+        assert!(class_dir.join("sqlite.db").exists(), "stale re-send kept");
+        assert_eq!(pending(&host), 0);
+        // A NEW class tombstone (rev 9, past the last presence at
+        // rev 5) is genuine: exactly that class is purged.
+        let genuine = snapshot_protocol::compute_desired::ComputeDesired {
+            container_deletions: Vec::new(),
+            schema_version: 1,
+            cell_id: "cell".into(),
+            revision: 9,
+            tenants: vec![],
+            deletions: vec![snapshot_protocol::compute_desired::DeletionDesired {
+                tenant_id: "t".into(),
+                worker_id: Some("w".into()),
+                class_key: Some(k2.clone()),
+                revision: 9,
+            }],
+        };
+        host.process_deletions(&genuine, &unseen);
+        assert!(!class_dir.exists(), "genuine tombstone purges the class");
+        assert_eq!(pending(&host), 1);
+        let _ = std::fs::remove_dir_all(&dir);
     }
     // ---------- MIG-12: waitUntil drain ----------
 
