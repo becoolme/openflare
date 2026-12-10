@@ -30,7 +30,12 @@ resolved to a worker id at pack time, fail closed on a miss).
 - Storage is `localDisk` SQLite under the host's `doStorageDir`:
   `<dir>/<tenant>/<workerId>/<uniqueKey>/`. `uniqueKey` is server-minted
   at deploy (HMAC over tenant + worker + class under the deployment
-  signing key material) — never client input.
+  signing key material) — never client input. That plain derivation is
+  only a class name's first generation: after a rename or delete frees
+  the name, a re-added class mints a fresh generation-salted key, so it
+  can never collide with the rename target's directory or resurrect a
+  deleted class's data. The signed desired document also rejects two
+  classes of one worker sharing a `uniqueKey`.
 - `of-host` owns DO lifecycle: placement leases and snapshots
   (`[placement]`, `[doSnapshots]` in `of-host.toml`), WAL machinery
   (`of-host/src/do_wal.rs`), and admin endpoints `of do-snapshot` /
@@ -179,7 +184,13 @@ Sizing guidance:
   tenant**; anything else fails closed at pack time.
 - `migrations` are evaluated at deploy into the version's class set;
   `renamed_classes` carries the storage identity (`uniqueKey`) over so
-  data survives the rename, `deleted_classes` removes the declaration.
+  data survives the rename, `deleted_classes` removes the declaration
+  and publishes a signed deletion tombstone for the retired key, so
+  the host purges that storage directory instead of retaining it
+  forever. Re-adding the same class name afterwards mints a fresh
+  `uniqueKey` (see above); a rollback to a version that still declares
+  the tombstoned key suppresses the tombstone while the class is live
+  again.
 
 ## Unsupported keys and error shape
 
@@ -214,6 +225,11 @@ Sizing guidance:
 
 ## Changelog
 
+- 2026-12-10: Fixed standalone DO storage identity reuse after
+  rename-then-re-add and delete-then-re-add (fresh generation keys),
+  duplicate-`uniqueKey` rejection in desired validation, and missing
+  deletion tombstones for `deleted_classes`. Behavior change; existing
+  first-generation class keys are unchanged.
 - 2026-12-10: Documented the serialized redeploy switch for DO tenants and
   how to configure the request hold (`ingress.switchHoldMs`,
   `switchHoldMaxReqs`, `switchHoldMaxBytes`,
