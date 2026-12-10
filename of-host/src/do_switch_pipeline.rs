@@ -239,6 +239,26 @@ fn timed<R>(tenant: &str, op: &'static str, f: impl FnOnce() -> R) -> (R, Durati
     (r, e)
 }
 
+/// Persist local-dir provenance before the writer claim. This marker
+/// is a launch credential, not informational bookkeeping: when it is
+/// absent or stale a later switch cannot tell a fenced stale dir from
+/// newer data written after a failed marker update.
+fn mark_epoch_before_launch(
+    tenant: &str,
+    scope: &PlacementScope,
+    epoch: u64,
+) -> Result<(), PipeFail> {
+    crate::do_snapshot::mark_local_dir_epoch(scope, epoch).map_err(|e| {
+        tracing::error!(
+            tenant = %tenant,
+            class = %scope.class_key,
+            %e,
+            "do lease-epoch marker write failed; refusing to launch (fail closed)"
+        );
+        PipeFail::Restore(format!("lease epoch marker write: {e}"))
+    })
+}
+
 /// Total-budget gate run BEFORE an op — past `total_budget` nothing
 /// new starts (fail closed; the class never launches).
 fn budget_gate(deps: &PipeDeps<'_>, op: &'static str) -> Result<(), PipeFail> {
@@ -605,9 +625,12 @@ fn phase_one(
                     PipeFail::Restore("transfer baseline not provable".into()),
                 );
             }
-            // Stale-dir guard (unchanged): a dir written under an
-            // epoch OLDER than the committed snapshot's epoch is
-            // fenced-away provenance — replace it.
+            // Stale-dir guard: a dir whose marker is OLDER than the
+            // committed snapshot's epoch has suspicious provenance.
+            // Pass that only as a hint — restore still classifies the
+            // bytes. Healthy divergent data is ambiguous (the marker
+            // write may have failed) and fails closed rather than being
+            // served or destroyed.
             let local_epoch = crate::do_snapshot::local_dir_epoch(scope);
             let allow_replace = local_epoch.is_some_and(|e| e < r.epoch);
             // MIG-17-r2 (B1): restore + epoch mark + WAL replay are
@@ -789,7 +812,9 @@ fn phase_one(
                         // dead writer epoch.
                         crate::do_snapshot::clear_replay_pending(scope);
                     }
-                    crate::do_snapshot::mark_local_dir_epoch(scope, epoch);
+                    if let Err(f) = mark_epoch_before_launch(tenant, scope, epoch) {
+                        return fail_out(out, abort, f);
+                    }
                     // The ONE verdict for the whole unit, judged only
                     // now — an overrun still fails the attempt but the
                     // retry converges fast (dir Intact, marker clear).
@@ -946,7 +971,9 @@ fn phase_one(
                     crate::do_snapshot::clear_replay_pending(scope);
                 }
             }
-            crate::do_snapshot::mark_local_dir_epoch(scope, epoch);
+            if let Err(f) = mark_epoch_before_launch(tenant, scope, epoch) {
+                return fail_out(out, abort, f);
+            }
         }
     }
     out
@@ -2583,6 +2610,25 @@ mod tests {
             .with_extension(suffix.trim_start_matches('.'))
     }
 
+    fn backup_dirs(fx: &B1Fx) -> Vec<std::path::PathBuf> {
+        let base = format!(
+            "{}{}",
+            fx.scope.class_key,
+            crate::do_placement::REPLACED_BAK_SUFFIX
+        );
+        let mut out: Vec<std::path::PathBuf> =
+            std::fs::read_dir(fx.scope.class_dir.parent().unwrap())
+                .unwrap()
+                .map(|e| e.unwrap().path())
+                .filter(|p| {
+                    let name = p.file_name().unwrap().to_string_lossy();
+                    name == base || name.starts_with(&format!("{base}."))
+                })
+                .collect();
+        out.sort();
+        out
+    }
+
     /// The production rollback, through the REAL redeploy path: the
     /// same worker is redeployed (lease carried, `Carry::Lease`), the
     /// old workerd closed its DBs cleanly after the last snapshot, and
@@ -2623,10 +2669,7 @@ mod tests {
                     "{tag}#{round}: post-snapshot commit rolled back"
                 );
             }
-            assert!(
-                !sib(&fx, ".replaced-bak").exists(),
-                "{tag}: nothing replaced"
-            );
+            assert!(backup_dirs(&fx).is_empty(), "{tag}: nothing replaced");
             assert!(!sib(&fx, ".restore-tmp").exists(), "{tag}: stage cleaned");
             assert!(
                 !crate::do_snapshot::sibling_replay_pending_file(&fx.scope).exists(),
@@ -2635,10 +2678,103 @@ mod tests {
         }
     }
 
+    /// A lease-epoch marker that cannot be durably written is a
+    /// retryable launch failure, not a silent best-effort miss. The
+    /// marker path pre-created as a DIRECTORY makes `atomic_write`'s
+    /// rename fail; the live newer dir must remain byte-for-byte
+    /// untouched, and removing the obstacle must let the retry write
+    /// the provenance marker before launch.
+    #[test]
+    fn lease_epoch_marker_write_failure_fails_closed_and_retry_converges() {
+        let fx = b1_fixture_mode("epoch-markfail", B1End::ClosedNewer);
+        let db = fx.scope.class_dir.join("obj1.sqlite");
+        let before = std::fs::read(&db).unwrap();
+        let marker = crate::do_snapshot::sibling_epoch_file(&fx.scope);
+        std::fs::create_dir(&marker).unwrap(); // rename-over-dir → io error
+        let ins = vec![PipeIn {
+            scope: fx.scope.clone(),
+            carry: Carry::Lease(fx.epoch),
+            transfer_src: None,
+        }];
+
+        let out = run(&b1_deps(&fx, cfg(4)), &ins);
+        assert!(
+            matches!(out[0].result, Err(PipeFail::Restore(_))),
+            "lease epoch marker write failure = typed retryable failure: {:?}",
+            out[0].result
+        );
+        assert_eq!(
+            std::fs::read(&db).unwrap(),
+            before,
+            "class dir modified even though the switch failed closed"
+        );
+        assert!(marker.is_dir(), "the injected obstacle remains");
+
+        std::fs::remove_dir(&marker).unwrap();
+        let retry = run(&b1_deps(&fx, cfg(4)), &ins);
+        assert!(retry[0].result.is_ok(), "retry: {:?}", retry[0].result);
+        assert_eq!(
+            crate::do_snapshot::local_dir_epoch(&fx.scope),
+            Some(fx.epoch.0),
+            "retry writes the current lease-epoch marker"
+        );
+        assert_eq!(std::fs::read(&db).unwrap(), before);
+    }
+
+    /// A stale marker is only a hint, never proof that divergent local
+    /// data may be destroyed. Here the marker says epoch E-1 while the
+    /// committed snapshot is at E, but the dir also holds clean
+    /// post-snapshot writes — exactly the shape left by a marker-write
+    /// failure. The switch must refuse ambiguous provenance and leave
+    /// every byte in place rather than replacing it with the baseline.
+    #[test]
+    fn stale_epoch_marker_with_newer_dir_fails_closed_without_replacing() {
+        let fx = b1_fixture_mode("stale-marker", B1End::ClosedNewer);
+        let db = fx.scope.class_dir.join("obj1.sqlite");
+        let before = std::fs::read(&db).unwrap();
+        crate::do_snapshot::mark_local_dir_epoch(&fx.scope, fx.epoch.0 - 1).unwrap();
+        assert_eq!(
+            crate::do_snapshot::local_dir_epoch(&fx.scope),
+            Some(fx.epoch.0 - 1),
+            "precondition: stale provenance marker"
+        );
+        let ins = vec![PipeIn {
+            scope: fx.scope.clone(),
+            carry: Carry::Lease(fx.epoch),
+            transfer_src: None,
+        }];
+
+        let out = run(&b1_deps(&fx, cfg(4)), &ins);
+        assert!(
+            matches!(out[0].result, Err(PipeFail::Restore(_))),
+            "ambiguous stale-epoch/newer-data state must fail closed: {:?}",
+            out[0].result
+        );
+        assert_eq!(
+            std::fs::read(&db).unwrap(),
+            before,
+            "stale marker must never destroy newer local data"
+        );
+        assert!(
+            !fx.scope
+                .class_dir
+                .parent()
+                .unwrap()
+                .read_dir()
+                .unwrap()
+                .any(|e| e
+                    .unwrap()
+                    .file_name()
+                    .to_string_lossy()
+                    .contains(".replaced-bak")),
+            "no replace happened, so no backup was created"
+        );
+    }
+
     /// Same redeploy, but the DB really is damaged (garbage of the
     /// same size): the switch restores the baseline, replays the
     /// shipped tail ('b') on top, and keeps the damaged dir as
-    /// `.replaced-bak`. The launch proceeds — damage never wedges a
+    /// a rotated backup generation. The launch proceeds — damage never wedges a
     /// deploy.
     #[test]
     fn redeploy_switch_restores_damaged_dir_and_keeps_backup() {
@@ -2659,9 +2795,10 @@ mod tests {
             Some("2"),
             "shipped tail replayed"
         );
-        let bak = sib(&fx, ".replaced-bak").join("obj1.sqlite");
+        let backups = backup_dirs(&fx);
+        assert_eq!(backups.len(), 1, "damaged dir kept as one generation");
         assert_eq!(
-            std::fs::read(&bak).unwrap(),
+            std::fs::read(backups[0].join("obj1.sqlite")).unwrap(),
             vec![0xa5u8; len],
             "damaged dir kept verbatim"
         );

@@ -171,7 +171,7 @@ fn zero_byte_local_sqlite_triggers_restore() {
     );
     assert_eq!(read_sqlite(&class_dir), 42);
     assert!(
-        tmp.join("class.replaced-bak").join("o1.sqlite").exists(),
+        only_backup(&class_dir).join("o1.sqlite").exists(),
         "the zero-byte dir is kept for recovery"
     );
     let _ = std::fs::remove_dir_all(&tmp);
@@ -464,6 +464,38 @@ fn sibling(class_dir: &std::path::Path, suffix: &str) -> PathBuf {
     PathBuf::from(s)
 }
 
+fn backup_dirs(class_dir: &std::path::Path) -> Vec<PathBuf> {
+    // Every fixture uses a fresh parent with exactly one class, while a
+    // few legacy tests deliberately use a shorter dir basename than the
+    // synthetic uniqueKey. Match the backup infix rather than assuming
+    // the basename here.
+    let mut out: Vec<PathBuf> = std::fs::read_dir(class_dir.parent().unwrap())
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .filter(|p| {
+            p.file_name()
+                .unwrap()
+                .to_string_lossy()
+                .contains(of_host::do_placement::REPLACED_BAK_SUFFIX)
+        })
+        .collect();
+    out.sort();
+    out
+}
+
+fn only_backup(class_dir: &std::path::Path) -> PathBuf {
+    let backups = backup_dirs(class_dir);
+    assert_eq!(backups.len(), 1, "expected exactly one backup generation");
+    backups.into_iter().next().unwrap()
+}
+
+fn assert_no_backup(class_dir: &std::path::Path) {
+    assert!(
+        backup_dirs(class_dir).is_empty(),
+        "no replace happened, so no backup generation exists"
+    );
+}
+
 fn assert_no_restore_tmp(class_dir: &std::path::Path) {
     assert!(
         !sibling(class_dir, ".restore-tmp").exists(),
@@ -498,7 +530,7 @@ fn clean_closed_newer_local_dir_is_not_rolled_back() {
         2,
         "post-snapshot write lost"
     );
-    assert!(!sibling(&class_dir, ".replaced-bak").exists());
+    assert_no_backup(&class_dir);
     assert_no_restore_tmp(&class_dir);
     // Idempotent across repeated switches.
     assert!(!restore_snapshot(&store, &r, &sc, false, None).unwrap());
@@ -562,13 +594,13 @@ fn identical_local_dir_is_noop() {
     let before = std::fs::read(class_dir.join("o1.sqlite")).unwrap();
     assert!(!restore_snapshot(&store, &r, &sc, false, None).unwrap());
     assert_eq!(std::fs::read(class_dir.join("o1.sqlite")).unwrap(), before);
-    assert!(!sibling(&class_dir, ".replaced-bak").exists());
+    assert_no_backup(&class_dir);
     assert_no_restore_tmp(&class_dir);
     let _ = std::fs::remove_dir_all(&tmp);
 }
 
 /// A DB whose pages are scrambled (same size, fails integrity_check)
-/// is damaged: restore, and keep the damaged dir as `.replaced-bak`.
+/// is damaged: restore, and keep the damaged dir as a rotated backup generation.
 #[test]
 fn integrity_failure_restores_and_keeps_backup() {
     let (tmp, class_dir, store, plc, sc) = snap_fixture("integ");
@@ -607,7 +639,7 @@ fn integrity_failure_restores_and_keeps_backup() {
 
     assert!(restore_snapshot(&store, &r, &sc, false, None).unwrap());
     assert_eq!(read_val(&class_dir, "o1.sqlite"), 7);
-    let bak = sibling(&class_dir, ".replaced-bak");
+    let bak = only_backup(&class_dir);
     assert_eq!(
         std::fs::read(bak.join("o1.sqlite")).unwrap(),
         bytes,
@@ -630,9 +662,7 @@ fn not_a_database_restores() {
     std::fs::write(class_dir.join("o1.sqlite"), vec![0xffu8; len]).unwrap();
     assert!(restore_snapshot(&store, &r, &sc, false, None).unwrap());
     assert_eq!(read_val(&class_dir, "o1.sqlite"), 3);
-    assert!(sibling(&class_dir, ".replaced-bak")
-        .join("o1.sqlite")
-        .exists());
+    assert!(only_backup(&class_dir).join("o1.sqlite").exists());
     let _ = std::fs::remove_dir_all(&tmp);
 }
 
@@ -648,9 +678,7 @@ fn missing_manifest_file_restores_and_keeps_backup() {
     std::fs::remove_file(class_dir.join("o2.sqlite")).unwrap();
     assert!(restore_snapshot(&store, &r, &sc, false, None).unwrap());
     assert_eq!(read_val(&class_dir, "o2.sqlite"), 2);
-    assert!(sibling(&class_dir, ".replaced-bak")
-        .join("o1.sqlite")
-        .exists());
+    assert!(only_backup(&class_dir).join("o1.sqlite").exists());
     let _ = std::fs::remove_dir_all(&tmp);
 }
 
@@ -670,33 +698,65 @@ fn damaged_plus_newer_restores_and_backup_holds_newer_data() {
     assert!(restore_snapshot(&store, &r, &sc, false, None).unwrap());
     assert_eq!(read_val(&class_dir, "o1.sqlite"), 1);
     assert_eq!(read_val(&class_dir, "o2.sqlite"), 2);
-    let bak = sibling(&class_dir, ".replaced-bak");
+    let bak = only_backup(&class_dir);
     assert_eq!(read_val(&bak, "o1.sqlite"), 9);
     let _ = std::fs::remove_dir_all(&tmp);
 }
 
-/// One backup generation per class: a second replace overwrites the
-/// first backup instead of piling up copies.
+/// A second replace must not delete the first swapped-out dir: the
+/// backups rotate as generation-suffixed directories, so the original
+/// data remains recoverable after back-to-back restores.
 #[test]
-fn replaced_bak_keeps_one_generation() {
+fn replaced_bak_rotates_generations_across_back_to_back_replaces() {
     let (tmp, class_dir, store, plc, sc) = snap_fixture("onegen");
     std::fs::create_dir_all(&class_dir).unwrap();
     write_and_close(&class_dir, "o1.sqlite", 1);
     let r = take_snapshot(&tmp, &store, &plc, &sc);
+    let backup_prefix = format!(
+        "{}{}.",
+        class_dir.file_name().unwrap().to_string_lossy(),
+        of_host::do_placement::REPLACED_BAK_SUFFIX
+    );
+    let backup_dbs = |tmp: &std::path::Path| -> Vec<Vec<u8>> {
+        let mut entries: Vec<PathBuf> = std::fs::read_dir(tmp)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .filter(|p| {
+                p.file_name()
+                    .unwrap()
+                    .to_string_lossy()
+                    .starts_with(&backup_prefix)
+            })
+            .collect();
+        entries.sort();
+        entries
+            .into_iter()
+            .map(|p| std::fs::read(p.join("o1.sqlite")).unwrap())
+            .collect()
+    };
+    let db_len = std::fs::metadata(class_dir.join("o1.sqlite"))
+        .unwrap()
+        .len() as usize;
     for marker in [b"first".as_slice(), b"second".as_slice()] {
-        std::fs::write(class_dir.join("o1.sqlite"), b"").unwrap();
-        std::fs::write(class_dir.join("note"), marker).unwrap();
-        // `note` is outside the manifest → Live; force via allow_replace
-        // (the stale-epoch path shares the same swap + backup code).
+        // Same length as the manifest DB but not a SQLite file: Corrupt
+        // even though no file outside the manifest exists. `allow_replace`
+        // is still passed, matching the stale-epoch caller path.
+        let mut damaged = vec![0xa5u8; db_len];
+        damaged[..marker.len()].copy_from_slice(marker);
+        std::fs::write(class_dir.join("o1.sqlite"), &damaged).unwrap();
         assert!(restore_snapshot(&store, &r, &sc, true, None).unwrap());
-        let bak = sibling(&class_dir, ".replaced-bak");
-        assert_eq!(std::fs::read(bak.join("note")).unwrap(), marker);
     }
-    let entries: Vec<_> = listing(&tmp)
-        .into_iter()
-        .filter(|n| n.contains("replaced-bak"))
-        .collect();
-    assert_eq!(entries.len(), 1);
+    let backups = backup_dbs(&tmp);
+    assert_eq!(backups.len(), 2, "two newest generations are retained");
+    assert_eq!(&backups[0][..5], b"first", "first original dir lost");
+    assert_eq!(&backups[1][..6], b"second");
+    assert!(
+        listing(&tmp)
+            .iter()
+            .filter(|n| n.starts_with(&backup_prefix))
+            .all(|n| n[backup_prefix.len()..].contains('-')),
+        "new backups carry the .replaced-bak.<epoch>-<ms> generation suffix"
+    );
     let _ = std::fs::remove_dir_all(&tmp);
 }
 
@@ -730,7 +790,7 @@ fn failed_restore_cleans_stage_and_preserves_local() {
     std::fs::write(class_dir.join("o1.sqlite"), b"").unwrap();
     assert!(restore_snapshot(&store, &r, &sc, false, None).is_err());
     assert_eq!(std::fs::read(class_dir.join("o1.sqlite")).unwrap(), b"");
-    assert!(!sibling(&class_dir, ".replaced-bak").exists());
+    assert_no_backup(&class_dir);
     assert_no_restore_tmp(&class_dir);
     let _ = std::fs::remove_dir_all(&tmp);
 }

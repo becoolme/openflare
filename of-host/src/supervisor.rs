@@ -12952,8 +12952,10 @@ sleep 10
         std::fs::create_dir_all(wdir.join(&key)).unwrap();
         std::fs::create_dir_all(wdir.join(&keep)).unwrap();
         std::fs::write(wdir.join(&key).join("sqlite.db"), b"data").unwrap();
-        // Lease + quarantine siblings naming the class are removed too.
+        // Lease + quarantine siblings naming the class are removed too,
+        // including a rotated recovery-backup generation.
         std::fs::write(wdir.join(format!("{key}.lease-epoch")), b"1").unwrap();
+        std::fs::create_dir_all(wdir.join(format!("{key}.replaced-bak.1-1700000000000"))).unwrap();
         let (mut host, store) = purge_host(&dir);
         for k in [&key, &keep] {
             of_objstore::block_on_store(store.put(&format!("do/{k}/obj"), b"x")).unwrap();
@@ -12970,6 +12972,12 @@ sleep 10
         host.converge(&desired, &asm);
         assert!(!wdir.join(&key).exists(), "class dir removed");
         assert!(!wdir.join(format!("{key}.lease-epoch")).exists());
+        assert!(
+            !wdir
+                .join(format!("{key}.replaced-bak.1-1700000000000"))
+                .exists(),
+            "rotated recovery backup purges with its class"
+        );
         assert!(wdir.join(&keep).exists(), "sibling class retained");
         assert_eq!(store.len(), 1);
     }
