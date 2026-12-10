@@ -1,5 +1,8 @@
 //! S3-compatible object store: shares the [`crate::sigv4`] signing, path-style addressing,
 //! If-Match / If-None-Match conditional writes, ListObjectsV2 with bounded pagination.
+//! `put_file` streams files above a small threshold through CreateMultipartUpload /
+//! UploadPart / CompleteMultipartUpload (conditional completion for CAS), so a snapshot
+//! upload never buffers the whole object.
 //!
 //! Compatibility (section 12 unproven item): S3 conditional-write semantics differ across backends (R2/MinIO/newer AWS);
 //! when `conditional_writes=false`, CAS calls return
@@ -103,6 +106,24 @@ impl ListBounds {
     }
 }
 const MAX_OBJECT_BYTES: usize = 256 * 1024 * 1024;
+/// Files at or below this size are uploaded with one buffered PUT (a single
+/// round trip, at most this much memory). Larger files stream through the
+/// multipart API in bounded part-sized chunks, so the memory ceiling does not
+/// scale with the object size -- snapshots may be as large as a database grows.
+const MULTIPART_THRESHOLD_BYTES: u64 = 8 * 1024 * 1024;
+/// Part size for multipart uploads. S3 requires at least 5 MiB for every part
+/// except the last; the size also grows with the object so that a single
+/// upload never exceeds the 10,000-part limit.
+const MULTIPART_PART_BYTES: u64 = 16 * 1024 * 1024;
+/// S3 caps one multipart upload at 10,000 parts.
+const MULTIPART_MAX_PARTS: u64 = 10_000;
+
+/// Part size that keeps `len` within the S3 part-count limit while never going
+/// below [`MULTIPART_PART_BYTES`]. Rounded up to whole MiB.
+fn multipart_part_size(len: u64) -> u64 {
+    let by_cap = len.div_ceil(MULTIPART_MAX_PARTS).max(MULTIPART_PART_BYTES);
+    by_cap.div_ceil(1024 * 1024) * 1024 * 1024
+}
 
 impl S3Store {
     /// Build (timeout is enforced at the client level).
@@ -249,6 +270,245 @@ impl S3Store {
             404 | 412 => Err(StoreError::PreconditionFailed),
             s => Err(status_err(s)),
         }
+    }
+}
+
+/// Multipart XML responses: `InitiateMultipartUpload` returns the upload id,
+/// `CompleteMultipartUpload` returns the final ETag. Several S3-compatible
+/// backends answer a failed complete with HTTP 200 and an `<Error>` body, so
+/// the same struct captures the error code as well.
+#[derive(Deserialize)]
+struct InitiateMultipartUploadResult {
+    #[serde(rename = "UploadId")]
+    upload_id: String,
+}
+
+#[derive(Deserialize, Default)]
+struct CompleteMultipartUploadResult {
+    #[serde(rename = "ETag")]
+    etag: Option<String>,
+    #[serde(rename = "Code")]
+    code: Option<String>,
+    #[serde(rename = "Message")]
+    message: Option<String>,
+}
+
+impl S3Store {
+    /// Start a multipart upload (`POST ?uploads`) and return its upload id.
+    async fn create_multipart(&self, key: &str) -> Result<String, StoreError> {
+        let path = self.object_path(key)?;
+        let req = SignedRequest {
+            method: reqwest::Method::POST,
+            path,
+            // Canonical form of the valueless `?uploads` flag is `uploads=`.
+            query: vec![("uploads".to_string(), String::new())],
+            headers: Vec::new(),
+            body: Vec::new(),
+        };
+        let resp = self.send(req).await?;
+        let status = resp.status().as_u16();
+        if !(200..300).contains(&status) {
+            return Err(status_err(status));
+        }
+        let bytes = resp
+            .bytes()
+            .await
+            .map_err(|e| StoreError::unavailable(true, format!("create multipart body: {e}")))?;
+        let parsed: InitiateMultipartUploadResult = xml_from_str(
+            std::str::from_utf8(&bytes)
+                .map_err(|_| StoreError::Corrupt("create multipart xml not utf8".into()))?,
+        )
+        .map_err(|_| StoreError::Corrupt("create multipart xml parse".into()))?;
+        if parsed.upload_id.is_empty() {
+            return Err(StoreError::Corrupt("create multipart xml has no id".into()));
+        }
+        Ok(parsed.upload_id)
+    }
+
+    /// Upload one part (`PUT ?partNumber=N&uploadId=...`); returns the part
+    /// ETag exactly as the backend sent it (quotes included) for the complete
+    /// request.
+    async fn upload_part(
+        &self,
+        key: &str,
+        upload_id: &str,
+        part_number: u32,
+        body: Vec<u8>,
+    ) -> Result<String, StoreError> {
+        let path = self.object_path(key)?;
+        let req = SignedRequest {
+            method: reqwest::Method::PUT,
+            path,
+            query: vec![
+                ("partNumber".to_string(), part_number.to_string()),
+                ("uploadId".to_string(), upload_id.to_string()),
+            ],
+            headers: Vec::new(),
+            body,
+        };
+        let resp = self.send(req).await?;
+        let status = resp.status().as_u16();
+        if !(200..300).contains(&status) {
+            return Err(status_err(status));
+        }
+        resp.headers()
+            .get("etag")
+            .and_then(|v| v.to_str().ok())
+            .map(|s| s.to_string())
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| StoreError::Corrupt("upload part has no etag".into()))
+    }
+
+    /// Complete the upload (`POST ?uploadId=...`). With `if_none_match` the
+    /// completion is conditional (`If-None-Match: *`), so a racing writer can
+    /// never be silently overwritten. A precondition miss returns
+    /// [`StoreError::PreconditionFailed`]; callers abort the upload.
+    async fn complete_multipart(
+        &self,
+        key: &str,
+        upload_id: &str,
+        parts: &[(u32, String)],
+        if_none_match: bool,
+    ) -> Result<String, StoreError> {
+        let mut xml = String::from("<CompleteMultipartUpload>");
+        for (number, etag) in parts {
+            // Part numbers and ETags are backend-issued ASCII tokens.
+            xml.push_str(&format!(
+                "<Part><PartNumber>{number}</PartNumber><ETag>{etag}</ETag></Part>"
+            ));
+        }
+        xml.push_str("</CompleteMultipartUpload>");
+        let path = self.object_path(key)?;
+        let headers = if if_none_match {
+            vec![("if-none-match".to_string(), "*".to_string())]
+        } else {
+            Vec::new()
+        };
+        let req = SignedRequest {
+            method: reqwest::Method::POST,
+            path,
+            query: vec![("uploadId".to_string(), upload_id.to_string())],
+            headers,
+            body: xml.into_bytes(),
+        };
+        let resp = self.send(req).await?;
+        let status = resp.status().as_u16();
+        if status == 412 {
+            return Err(StoreError::PreconditionFailed);
+        }
+        if !(200..300).contains(&status) {
+            return Err(status_err(status));
+        }
+        let header_etag = resp
+            .headers()
+            .get("etag")
+            .and_then(|v| v.to_str().ok())
+            .map(|s| s.trim_matches('"').to_string());
+        let bytes = resp
+            .bytes()
+            .await
+            .map_err(|e| StoreError::unavailable(true, format!("complete multipart body: {e}")))?;
+        let parsed: CompleteMultipartUploadResult = xml_from_str(
+            std::str::from_utf8(&bytes)
+                .map_err(|_| StoreError::Corrupt("complete multipart xml not utf8".into()))?,
+        )
+        .unwrap_or_default();
+        if let Some(code) = parsed.code {
+            let reason = format!(
+                "complete multipart: {code} {}",
+                parsed.message.unwrap_or_default()
+            );
+            return match code.as_str() {
+                "PreconditionFailed" => Err(StoreError::PreconditionFailed),
+                _ => Err(StoreError::unavailable(false, reason)),
+            };
+        }
+        Ok(header_etag
+            .or_else(|| parsed.etag.map(|e| e.trim_matches('"').to_string()))
+            .unwrap_or_default())
+    }
+
+    /// Abort an upload (`DELETE ?uploadId=...`), best effort: it only releases
+    /// unfinished parts, so a failure must not mask the original error.
+    async fn abort_multipart(&self, key: &str, upload_id: &str) {
+        let Ok(path) = self.object_path(key) else {
+            return;
+        };
+        let req = SignedRequest {
+            method: reqwest::Method::DELETE,
+            path,
+            query: vec![("uploadId".to_string(), upload_id.to_string())],
+            headers: Vec::new(),
+            body: Vec::new(),
+        };
+        if let Ok(resp) = self.send(req).await {
+            let _ = resp.bytes().await;
+        }
+    }
+
+    /// Stream `src` through the multipart API: at most one part (plus the
+    /// final ETag list) is held in memory at a time.
+    async fn put_file_multipart(
+        &self,
+        key: &str,
+        src: &std::path::Path,
+        len: u64,
+        if_none_match: bool,
+    ) -> Result<super::FilePutOutcome, StoreError> {
+        if if_none_match && !self.cfg.conditional_writes {
+            return Err(StoreError::unavailable(
+                false,
+                "s3 conditional writes unsupported",
+            ));
+        }
+        let upload_id = self.create_multipart(key).await?;
+        match self
+            .upload_parts_and_complete(key, &upload_id, src, len, if_none_match)
+            .await
+        {
+            Ok(outcome) => Ok(outcome),
+            Err(e) => {
+                self.abort_multipart(key, &upload_id).await;
+                Err(e)
+            }
+        }
+    }
+
+    async fn upload_parts_and_complete(
+        &self,
+        key: &str,
+        upload_id: &str,
+        src: &std::path::Path,
+        len: u64,
+        if_none_match: bool,
+    ) -> Result<super::FilePutOutcome, StoreError> {
+        use sha2::Digest;
+        use std::io::Read;
+        let mut file = std::fs::File::open(src)
+            .map_err(|e| StoreError::unavailable(false, format!("put_file src: {e}")))?;
+        let part_size = multipart_part_size(len);
+        let mut hasher = sha2::Sha256::new();
+        let mut parts: Vec<(u32, String)> = Vec::new();
+        let mut offset = 0u64;
+        while offset < len {
+            let want = part_size.min(len - offset) as usize;
+            let mut buf = vec![0u8; want];
+            file.read_exact(&mut buf)
+                .map_err(|e| StoreError::unavailable(false, format!("put_file read: {e}")))?;
+            hasher.update(&buf);
+            let number = parts.len() as u32 + 1;
+            let etag = self.upload_part(key, upload_id, number, buf).await?;
+            parts.push((number, etag));
+            offset += want as u64;
+        }
+        let etag = self
+            .complete_multipart(key, upload_id, &parts, if_none_match)
+            .await?;
+        Ok(super::FilePutOutcome {
+            etag,
+            sha256: hex::encode(hasher.finalize()),
+            len,
+        })
     }
 }
 
@@ -581,6 +841,38 @@ impl ObjectStore for S3Store {
             }))
         })
         .await
+    }
+
+    /// T36b/RV-R8 #7: stream a local file into the store. Small files take the
+    /// single buffered PUT; large files (snapshot images) go through multipart
+    /// upload, so memory stays bounded by the part size no matter how large the
+    /// database grows. `if_none_match` is enforced on the final completion, which
+    /// keeps the write a real CAS.
+    async fn put_file(
+        &self,
+        key: &str,
+        src: &std::path::Path,
+        if_none_match: bool,
+    ) -> Result<super::FilePutOutcome, StoreError> {
+        let len = std::fs::metadata(src)
+            .map_err(|e| StoreError::unavailable(false, format!("put_file stat: {e}")))?
+            .len();
+        if len > MULTIPART_THRESHOLD_BYTES {
+            return self.put_file_multipart(key, src, len, if_none_match).await;
+        }
+        let body = std::fs::read(src)
+            .map_err(|e| StoreError::unavailable(false, format!("put_file read: {e}")))?;
+        let sha256 = sha256_hex(&body);
+        let etag = if if_none_match {
+            self.put_if_none_match(key, &body).await?
+        } else {
+            self.put(key, &body).await?
+        };
+        Ok(super::FilePutOutcome {
+            etag,
+            sha256,
+            len: body.len() as u64,
+        })
     }
 
     async fn put_if_none_match(&self, key: &str, body: &[u8]) -> Result<String, StoreError> {

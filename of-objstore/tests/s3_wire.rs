@@ -20,6 +20,13 @@ fn block<T: Send>(f: impl std::future::Future<Output = T> + Send) -> T {
 struct MockState {
     /// key -> stored bytes (the key part of the path-style `/{bucket}/{key}`).
     objects: BTreeMap<String, Vec<u8>>,
+    /// upload id -> (part number -> bytes) for in-flight multipart uploads.
+    uploads: BTreeMap<String, BTreeMap<u32, Vec<u8>>>,
+    /// Upload ids that received an abort request.
+    aborted_uploads: Vec<String>,
+    /// When set, complete-multipart answers HTTP 200 with an `<Error>` body
+    /// (some S3-compatible backends report failures that way).
+    complete_error: bool,
     /// Full record of (method, path+query, headers, body).
     requests: Vec<(String, String, Vec<(String, String)>, Vec<u8>)>,
     /// list behavior: true -> always IsTruncated+token (probes truncation reporting).
@@ -28,6 +35,19 @@ struct MockState {
     /// When set, list responses are paginated at this many items (contents
     /// plus common prefixes) with a continuation token, like real S3.
     list_page_size: Option<usize>,
+}
+
+/// One query parameter from the raw request target, percent-decoded for the
+/// characters the mock cares about (`%2F` in prefixes).
+fn query_param(query: &str, name: &str) -> Option<String> {
+    for part in query.split('&') {
+        if let Some((k, v)) = part.split_once('=') {
+            if k == name {
+                return Some(v.replace("%2F", "/").replace("%2f", "/"));
+            }
+        }
+    }
+    None
 }
 
 fn read_request(
@@ -91,7 +111,75 @@ fn serve(state: Arc<Mutex<MockState>>, listener: TcpListener) {
             .trim_start_matches("/b/")
             .to_string();
         let is_list = path.split('?').nth(1).unwrap_or("").contains("list-type=2");
-        if method == "PUT" {
+        let query = path.split('?').nth(1).unwrap_or("").to_string();
+        if method == "POST" && query_param(&query, "uploads").is_some() {
+            let id = format!("u{}", st.uploads.len() + 1);
+            st.uploads.insert(id.clone(), BTreeMap::new());
+            drop(st);
+            let xml = format!(
+                "<?xml version=\"1.0\"?><InitiateMultipartUploadResult><UploadId>{id}</UploadId></InitiateMultipartUploadResult>"
+            );
+            respond(
+                &mut stream,
+                "200 OK",
+                &[("content-type", "application/xml")],
+                xml.as_bytes(),
+            );
+        } else if method == "POST" && query_param(&query, "uploadId").is_some() {
+            let id = query_param(&query, "uploadId").unwrap();
+            let conditional = headers
+                .iter()
+                .any(|(k, v)| k == "if-none-match" && v == "*");
+            let parts = st.uploads.remove(&id).unwrap_or_default();
+            let complete_error = st.complete_error;
+            if complete_error {
+                drop(st);
+                let xml = "<?xml version=\"1.0\"?><Error><Code>PreconditionFailed</Code><Message>conditional write conflict</Message></Error>";
+                respond(
+                    &mut stream,
+                    "200 OK",
+                    &[("content-type", "application/xml")],
+                    xml.as_bytes(),
+                );
+            } else if conditional && st.objects.contains_key(&key) {
+                drop(st);
+                respond(&mut stream, "412 Precondition Failed", &[], b"");
+            } else {
+                let mut assembled = Vec::new();
+                for (_, part) in parts {
+                    assembled.extend_from_slice(&part);
+                }
+                st.objects.insert(key, assembled);
+                drop(st);
+                let xml = format!(
+                    "<?xml version=\"1.0\"?><CompleteMultipartUploadResult><ETag>\"final-{id}\"</ETag></CompleteMultipartUploadResult>"
+                );
+                respond(
+                    &mut stream,
+                    "200 OK",
+                    &[("etag", "\"final\""), ("content-type", "application/xml")],
+                    xml.as_bytes(),
+                );
+            }
+        } else if method == "DELETE" && query_param(&query, "uploadId").is_some() {
+            let id = query_param(&query, "uploadId").unwrap();
+            st.uploads.remove(&id);
+            st.aborted_uploads.push(id);
+            drop(st);
+            respond(&mut stream, "204 No Content", &[], b"");
+        } else if method == "PUT" && query_param(&query, "uploadId").is_some() {
+            let id = query_param(&query, "uploadId").unwrap();
+            let number: u32 = query_param(&query, "partNumber")
+                .and_then(|n| n.parse().ok())
+                .expect("upload part must carry partNumber");
+            st.uploads
+                .entry(id)
+                .or_default()
+                .insert(number, body.clone());
+            drop(st);
+            let etag = format!("\"part-{number}\"");
+            respond(&mut stream, "200 OK", &[("etag", etag.as_str())], b"");
+        } else if method == "PUT" {
             st.objects.insert(key, body);
             drop(st);
             respond(&mut stream, "200 OK", &[("etag", "\"deadbeef\"")], b"");
@@ -587,5 +675,105 @@ fn get_to_file_sha256_matches_content_and_put_file_report() {
     assert_eq!(
         got.sha256, put.sha256,
         "put_file and get_to_file must agree"
+    );
+}
+
+/// A snapshot larger than the in-memory PUT bound is streamed through the
+/// multipart API: parts arrive in order, the completed object holds exactly the
+/// source bytes, and the reported sha256 covers the whole content once.
+#[test]
+fn put_file_streams_large_sources_through_multipart() {
+    let (store, state) = spawn_mock(false);
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("big.snap");
+    // One full 16 MiB part plus a 3-byte tail.
+    let payload: Vec<u8> = (0u8..=255).cycle().take(16 * 1024 * 1024 + 3).collect();
+    std::fs::write(&src, &payload).unwrap();
+
+    let put = block(store.put_file("w/snap-big.snap", &src, true)).unwrap();
+    assert_eq!(put.len, payload.len() as u64);
+    assert_eq!(put.sha256, sha256_hex(&payload));
+
+    let st = state.lock().unwrap();
+    // One create, two parts, one complete.
+    let creates = st
+        .requests
+        .iter()
+        .filter(|(m, p, _, _)| m == "POST" && p.contains("uploads"))
+        .count();
+    assert_eq!(creates, 1);
+    let part_numbers: Vec<String> = st
+        .requests
+        .iter()
+        .filter(|(m, _, _, _)| m == "PUT")
+        .filter_map(|(_, p, _, _)| query_param(p.split('?').nth(1).unwrap_or(""), "partNumber"))
+        .collect();
+    assert_eq!(part_numbers, vec!["1", "2"]);
+    assert_eq!(
+        st.objects.get("w/snap-big.snap"),
+        Some(&payload),
+        "completed object must hold every byte"
+    );
+    assert!(
+        st.aborted_uploads.is_empty(),
+        "successful upload is not aborted"
+    );
+}
+
+/// Some S3-compatible backends report a failed complete as HTTP 200 with an
+/// `<Error>` body; that must map to its semantic error, not a stored object.
+#[test]
+fn put_file_multipart_maps_error_body_on_complete() {
+    let (store, state) = spawn_mock_with(MockState {
+        complete_error: true,
+        ..Default::default()
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("big.snap");
+    std::fs::write(&src, vec![7u8; 9 * 1024 * 1024]).unwrap();
+
+    let err = block(store.put_file("w/snap-big.snap", &src, true)).unwrap_err();
+    assert!(
+        matches!(err, of_objstore::StoreError::PreconditionFailed),
+        "error body must map by code: {err:?}"
+    );
+    let st = state.lock().unwrap();
+    assert_eq!(st.aborted_uploads, vec!["u1".to_string()]);
+    assert!(st.objects.is_empty(), "a failed complete stores nothing");
+}
+
+#[test]
+fn put_file_multipart_enforces_if_none_match_on_complete() {
+    let (store, state) = spawn_mock(false);
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("big.snap");
+    let payload: Vec<u8> = (0u8..=255).cycle().take(9 * 1024 * 1024).collect();
+    std::fs::write(&src, &payload).unwrap();
+    block(store.put("w/snap-big.snap", b"existing")).unwrap();
+
+    let err = block(store.put_file("w/snap-big.snap", &src, true)).unwrap_err();
+    assert!(
+        matches!(err, of_objstore::StoreError::PreconditionFailed),
+        "conditional completion mismatch must surface as PreconditionFailed: {err:?}"
+    );
+
+    let st = state.lock().unwrap();
+    let (_, complete_path, complete_headers, _) = st
+        .requests
+        .iter()
+        .find(|(m, p, _, _)| m == "POST" && p.contains("uploadId="))
+        .expect("complete must be attempted");
+    assert!(complete_path.contains("uploadId="));
+    assert!(
+        complete_headers
+            .iter()
+            .any(|(k, v)| k == "if-none-match" && v == "*"),
+        "complete must be conditional"
+    );
+    assert_eq!(st.aborted_uploads, vec!["u1".to_string()]);
+    assert_eq!(
+        st.objects.get("w/snap-big.snap").map(|v| v.as_slice()),
+        Some(b"existing".as_slice()),
+        "the losing upload must not replace the existing object"
     );
 }
