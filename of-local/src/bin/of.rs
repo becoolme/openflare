@@ -16,6 +16,7 @@ use of_local::cli::plane::{
     cell_op_wait_ms, load_plane_config, plane_config_path, plane_context, resource_list,
     selected_plane_profile, wait_plane_op,
 };
+use of_local::cli::vectorize::cmd_vectorize;
 use of_local::{InitParams, LocalError, OfLocal};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -7048,95 +7049,6 @@ async fn cmd_workflows_plane(args: &[String]) -> Result<(), String> {
             print_json(&client.delete(&format!("{base}/{segment}")).await?);
         }
         _ => unreachable!("workflow arity validation rejects unknown actions"),
-    }
-    Ok(())
-}
-
-fn valid_vectorize_index_name(name: &str) -> bool {
-    !name.is_empty()
-        && name.len() <= 64
-        && name
-            .bytes()
-            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
-        && !name.starts_with('-')
-        && !name.ends_with('-')
-}
-
-async fn vectorize_index_id(
-    client: &of_local::plane::PlaneClient,
-    base: &str,
-    team: &str,
-    wanted: &str,
-) -> Result<String, String> {
-    let list = resource_list(client, &format!("{base}?teamId={team}")).await?;
-    of_local::plane::resolve_named_resource(&list, "indexes", "index_id", "name", wanted)
-}
-
-async fn cmd_vectorize(args: &[String]) -> Result<(), String> {
-    let pos = positional(args);
-    let action = pos.first().map(String::as_str).unwrap_or("");
-    let arity_ok = match action {
-        "list" | "ls" => pos.len() == 1,
-        "create" => pos.len() == 2,
-        "delete" | "rm" => pos.len() == 2,
-        _ => false,
-    };
-    if !arity_ok {
-        return Err("usage: of vectorize list|create <name> --dimensions <n> --metric <cosine|euclidean|dot-product>|delete <name|index-id> [--wait-ms <n>] [--profile <name>]".into());
-    }
-    let (client, cell, team) = plane_context(args).await?;
-    let base = format!("/api/v1/cells/{cell}/vectorize/indexes");
-    match action {
-        "list" | "ls" => {
-            print_json(&resource_list(&client, &format!("{base}?teamId={team}")).await?)
-        }
-        "create" => {
-            let name = pos.get(1).expect("arity checked");
-            if !valid_vectorize_index_name(name) {
-                return Err(
-                    "Vectorize index name must be 1-64 lowercase kebab-case characters".into(),
-                );
-            }
-            let dimensions = num_flag::<u32>(args, "--dimensions")?
-                .ok_or("vectorize create requires --dimensions <n>")?;
-            if !(1..=1536).contains(&dimensions) {
-                return Err("--dimensions must be within 1..=1536".into());
-            }
-            let metric = arg(args, "--metric")
-                .ok_or("vectorize create requires --metric <cosine|euclidean|dot-product>")?;
-            if !matches!(metric, "cosine" | "euclidean" | "dot-product") {
-                return Err("--metric must be cosine, euclidean, or dot-product".into());
-            }
-            print_json(
-                &client
-                    .post(
-                        &base,
-                        serde_json::json!({
-                            "teamId": team,
-                            "name": name,
-                            "dimensions": dimensions,
-                            "metric": metric,
-                        }),
-                    )
-                    .await?,
-            );
-        }
-        "delete" | "rm" => {
-            let wanted = pos.get(1).expect("arity checked");
-            let index_id = vectorize_index_id(&client, &base, &team, wanted).await?;
-            let segment = of_local::plane::id_segment(&index_id)?;
-            let submitted = client.delete(&format!("{base}/{segment}")).await?;
-            if let Some(op_id) = submitted.get("opId").and_then(|v| v.as_str()) {
-                let wait_ms = cell_op_wait_ms(args)?;
-                print_json(
-                    &wait_plane_op(&client, &cell, op_id, wait_ms, "vectorize", "STORAGE_PURGE")
-                        .await?,
-                );
-            } else {
-                print_json(&submitted);
-            }
-        }
-        _ => unreachable!("vectorize arity validation rejects unknown actions"),
     }
     Ok(())
 }
