@@ -1054,11 +1054,11 @@ impl QueueDispatcher {
         //    T37b-r: the byte budget deducts the existing amount -- once pending has filled the budget,
         //    do not claim more (bytes>=budget in the batching condition dispatches immediately).
         //
-        //    An idle lane (nothing pending, nothing in flight) first asks for a
-        //    cheap read-only backlog hint. With no visible messages there is
-        //    nothing to claim, so it neither commits a lease renewal nor uploads
-        //    a WAL segment. While work is outstanding the lease is still renewed,
-        //    but only within TTL/3 of expiry, not on every tick.
+        //    A lane that can top up first asks for a cheap read-only backlog
+        //    hint. With no visible messages there is nothing to claim, so it
+        //    neither commits a lease renewal nor uploads a WAL segment. While
+        //    work is outstanding the lease is still renewed, but only within
+        //    TTL/3 of expiry, not on every tick.
         let byte_room = self.cfg.claim_max_bytes.saturating_sub(lane.pending_bytes);
         let claim_window = now_ms >= lane.settle_not_before_ms;
         let can_top_up = claim_window
@@ -1070,38 +1070,34 @@ impl QueueDispatcher {
             || now_ms.saturating_add(self.cfg.dispatch_ttl_ms / 3) >= lane.lease_expires_at_ms;
         let renewal_due = claim_window && outstanding && lease_due;
         let claim_max = if can_top_up {
-            if lane.pending.is_empty() {
-                let visible = match self.sql.backlog(qid).await {
-                    Ok(visible) => visible > 0,
-                    Err(e) => {
-                        if self
-                            .log_throttle
-                            .allow(&format!("backlog:{qid}"), LOG_WARN_INTERVAL)
-                        {
-                            tracing::warn!(
-                                queue = %qid,
-                                error = ?e,
-                                "queue backlog probe failed — claiming anyway"
-                            );
-                        }
-                        // A probe failure must not stop dispatch: fall back to
-                        // the old unconditional claim rather than going idle.
-                        true
+            let visible = match self.sql.backlog(qid).await {
+                Ok(visible) => visible > 0,
+                Err(e) => {
+                    if self
+                        .log_throttle
+                        .allow(&format!("backlog:{qid}"), LOG_WARN_INTERVAL)
+                    {
+                        tracing::warn!(
+                            queue = %qid,
+                            error = ?e,
+                            "queue backlog probe failed — claiming anyway"
+                        );
                     }
-                };
-                if visible {
-                    Some(lane.cfg.batch_size)
-                } else if renewal_due {
-                    // Pure renewal: keep leadership while an in-flight batch
-                    // settles, but claim no new messages.
-                    Some(0)
-                } else {
-                    None
+                    // A probe failure must not stop dispatch: fall back to
+                    // the old unconditional claim rather than going idle.
+                    true
                 }
-            } else {
-                // Pending messages are not dispatched yet: renew the lease and
-                // top up so a batch does not over-expire while it is forming.
+            };
+            if visible {
+                // Top up the forming batch. If nothing is pending this is a
+                // full batch request; otherwise only the remaining room.
                 Some(lane.cfg.batch_size - lane.pending.len() as u32)
+            } else if renewal_due {
+                // Pure renewal: keep leadership while work is outstanding,
+                // but claim no new messages.
+                Some(0)
+            } else {
+                None
             }
         } else if renewal_due {
             Some(0)
