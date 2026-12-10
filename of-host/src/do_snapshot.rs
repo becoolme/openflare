@@ -110,24 +110,36 @@ pub fn upload_snapshot(
 }
 
 /// Restore the manifest-referenced snapshot into `class_dir` — ONLY
-/// when the local dir is missing or empty (a live local dir is
-/// at-least-as-fresh as the last snapshot: it was written under a
-/// held lease; overwriting it would LOSE post-snapshot commits —
-/// fail closed instead of clobbering).
+/// when the local dir is missing, empty, or provably damaged. A
+/// healthy local dir is at-least-as-fresh as the last snapshot: it
+/// was written under a held lease, so overwriting it would LOSE
+/// every post-snapshot commit — fail closed instead of clobbering.
 ///
-/// RV-R31 #4: when the local dir is non-empty and `allow_replace=false` it is not passed unconditionally --
-/// first use the snapshot meta to decide whether the local directory is "exactly the product of a past restore": local
-/// file set is a subset of meta.files with no sha256/size/integrity mismatch -> pass
-/// (the local data is that snapshot); any missing/mismatching file -> power-loss ghost, must re-pull
-/// (structured warn + `of_host_do_restore_local_corrupt_total`);
-/// files outside the snapshot (-wal/-shm/foreign writes, directory cannot be enumerated) -> live directory
-/// -> local-wins, left untouched. A directory that fails verification is never deleted -- restore only takes
-/// the atomic path of "swap in a verified stage as a whole" (r24 sweep semantics unchanged:
-/// this makes no orphan determination, only a "local incomplete" determination).
+/// When the local dir is non-empty and `allow_replace=false`,
+/// [`local_restore_state`] classifies it against the snapshot meta:
+///
+/// - **Live** — files outside the manifest (a `-wal` holding frames,
+///   objects created after the snapshot, unenumerable dir) → local
+///   wins. A `-shm` or header-only `-wal` beside a manifest database
+///   carries no data and is not evidence either way.
+/// - **Intact** — byte-identical to the snapshot → nothing to do.
+/// - **Newer** — same file set, but at least one database differs
+///   from the snapshot and passes `PRAGMA integrity_check` (and none
+///   is damaged). This is the normal state of a dir whose writer
+///   closed cleanly after the snapshot — SQLite checkpoints and
+///   deletes `-wal`/`-shm` on close — so it is NOT corruption:
+///   local wins.
+/// - **Corrupt** — a manifest file is missing, a database is
+///   truncated to zero bytes, or a database fails the integrity
+///   check (a power-loss ghost) → restore. The swapped-out dir is
+///   KEPT as `<class_dir>.replaced-bak` for operator recovery.
+///
+/// A sha256 mismatch alone is never evidence of damage.
 ///
 /// Stages into `<class_dir>.restore-tmp`, verifies sha256 + size +
-/// `PRAGMA integrity_check`, then atomically renames into place.
-/// Any failure leaves existing local data untouched.
+/// `PRAGMA integrity_check`, then atomically places it. The stage is
+/// removed after every attempt. Any failure leaves existing local
+/// data untouched.
 /// `allow_replace` permits replacing a non-empty local dir (used by
 /// the supervisor ONLY when the dir's recorded lease-epoch is older
 /// than the snapshot's epoch — see `sibling_epoch_file`: a fenced-
@@ -135,8 +147,8 @@ pub fn upload_snapshot(
 /// baseline, never silently serve it).
 /// MIG-17-r3 (B1a): `pre_place` is invoked ONCE, only when the
 /// local dir will actually be replaced (missing/corrupt/stale-epoch
-/// paths) — never on the Intact/Live early return. Callers use it to
-/// arm the `wal-replay-pending` marker so it exists ONLY beside
+/// paths) — never on the Intact/Live/Newer early return. Callers use
+/// it to arm the `wal-replay-pending` marker so it exists ONLY beside
 /// restore products; a transient manifest failure or a crash before
 /// this point can never leave one bound to a live dir.
 pub fn restore_snapshot(
@@ -164,6 +176,22 @@ pub fn restore_snapshot(
             LocalDirState::Intact | LocalDirState::Live => {
                 return Ok(false); // local data wins — nothing to restore
             }
+            LocalDirState::Newer(changed) => {
+                crate::metrics::registry().inc(
+                    "of_host_do_restore_local_newer_total",
+                    &[("tenant", &scope.tenant)],
+                    1.0,
+                );
+                tracing::info!(
+                    tenant = %scope.tenant,
+                    class_key = %scope.class_key,
+                    snapshot_epoch = meta.epoch,
+                    snapshot_seq = meta.seq,
+                    changed = %changed.join(","),
+                    "do local dir is newer than the committed snapshot; keeping local data"
+                );
+                return Ok(false);
+            }
             LocalDirState::Corrupt(detail) => {
                 crate::metrics::registry().inc(
                     "of_host_do_restore_local_corrupt_total",
@@ -174,7 +202,7 @@ pub fn restore_snapshot(
                     tenant = %scope.tenant,
                     class_key = %scope.class_key,
                     detail = %detail,
-                    "do local dir failed snapshot-meta verification; restoring"
+                    "do local dir is damaged; restoring from snapshot (old dir kept as .replaced-bak)"
                 );
                 // fall through: take the same stage ->
                 // verify -> backup-rename -> place atomic swap-in path as allow_replace.
@@ -182,12 +210,29 @@ pub fn restore_snapshot(
         }
     }
     // 2. stage files: download → verify → atomic place.
-    let stage = scope.class_dir.with_extension("restore-tmp");
+    let stage = scope
+        .class_dir
+        .with_extension(crate::do_placement::RESTORE_STAGE_SUFFIX.trim_start_matches('.'));
     let _ = std::fs::remove_dir_all(&stage);
     std::fs::create_dir_all(&stage).map_err(DoSnapOp::Io)?;
+    let res = stage_and_place(store, snap, scope, &meta, &stage, local_nonempty, pre_place);
+    // The stage is a scratch copy — `place_verified` copies out of it
+    // — so it never outlives the attempt, success or failure.
+    let _ = std::fs::remove_dir_all(&stage);
+    res
+}
+
+fn stage_and_place(
+    store: &Arc<dyn ObjectStore>,
+    snap: &SnapRef,
+    scope: &PlacementScope,
+    meta: &SnapshotMeta,
+    stage: &Path,
+    local_nonempty: bool,
+    pre_place: Option<&dyn Fn() -> std::io::Result<()>>,
+) -> Result<bool, DoSnapOp> {
     for f in &meta.files {
         if !of_sql::do_snap::valid_relpath_pub(&f.path) {
-            let _ = std::fs::remove_dir_all(&stage);
             return Err(DoSnapOp::Corrupt(format!("unsafe path {}", f.path)));
         }
         let key = snap_file_key(&scope.class_key, snap.epoch, snap.seq, &f.path);
@@ -200,11 +245,8 @@ pub fn restore_snapshot(
         }
         std::fs::write(&dst, &obj.body).map_err(DoSnapOp::Io)?;
     }
-    if let Err(e) = do_snap::verify_snapshot_files(&meta, &stage) {
-        let _ = std::fs::remove_dir_all(&stage);
-        return Err(DoSnapOp::Snap(e));
-    }
-    // 3. atomic install: place_verified renames stage → class_dir.
+    do_snap::verify_snapshot_files(meta, stage).map_err(DoSnapOp::Snap)?;
+    // 3. atomic install: place_verified copies stage → class_dir.
     //    Replacing keeps the old dir until the verified one lands —
     //    a post-verify failure restores the backup, never an empty
     //    hole. `pre_place` arms durable state (the replay-pending
@@ -215,33 +257,47 @@ pub fn restore_snapshot(
         h().map_err(DoSnapOp::Io)?;
     }
     if local_nonempty {
-        let backup = scope.class_dir.with_extension("replaced-bak");
+        // The swapped-out dir is the only copy of whatever it held —
+        // keep it (one generation per class) so a wrong verdict is
+        // recoverable by an operator. The sweep retains/removes it
+        // with its class (`REPLACED_BAK_SUFFIX`).
+        let backup = scope
+            .class_dir
+            .with_extension(crate::do_placement::REPLACED_BAK_SUFFIX.trim_start_matches('.'));
         let _ = std::fs::remove_dir_all(&backup);
         std::fs::rename(&scope.class_dir, &backup).map_err(DoSnapOp::Io)?;
-        if let Err(e) = do_snap::place_verified(&stage, &scope.class_dir) {
+        if let Err(e) = do_snap::place_verified(stage, &scope.class_dir) {
             let _ = std::fs::remove_dir_all(&scope.class_dir);
             let _ = std::fs::rename(&backup, &scope.class_dir);
-            let _ = std::fs::remove_dir_all(&stage);
             return Err(DoSnapOp::Snap(e));
         }
-        let _ = std::fs::remove_dir_all(&backup);
-    } else if let Err(e) = do_snap::place_verified(&stage, &scope.class_dir) {
-        let _ = std::fs::remove_dir_all(&stage);
-        return Err(DoSnapOp::Snap(e));
+        tracing::warn!(
+            tenant = %scope.tenant,
+            class_key = %scope.class_key,
+            backup = %backup.display(),
+            "do local dir replaced by snapshot; previous dir kept"
+        );
+    } else {
+        do_snap::place_verified(stage, &scope.class_dir).map_err(DoSnapOp::Snap)?;
     }
     Ok(true)
 }
 
-/// Determination of a local directory relative to a snapshot (RV-R31 #4).
+/// Determination of a local directory relative to a snapshot.
+#[derive(Debug, PartialEq, Eq)]
 enum LocalDirState {
-    /// Local file set is a subset of the snapshot manifest and sha256/size/integrity all match --
-    /// the directory is the product of a past restore; pass, no pull.
+    /// Byte-identical to the snapshot (a past restore product) — pass.
     Intact,
-    /// Contains files outside the snapshot manifest (-wal/-shm/foreign files/symlink/enumeration failure)
-    /// -- a live directory, local-wins, never overwritten.
+    /// Contains files outside the snapshot manifest (-wal/-shm/new
+    /// objects/symlink/enumeration failure) or cannot be judged —
+    /// a live directory, local-wins, never overwritten.
     Live,
-    /// A subset of the manifest but verification fails (missing file / size / sha / integrity mismatch) -- power-loss
-    /// ghost, must be restored.
+    /// Same file set; the listed databases hold healthy content that
+    /// differs from the snapshot (post-snapshot commits from a writer
+    /// that closed cleanly). Local-wins.
+    Newer(Vec<String>),
+    /// Provably damaged (missing file / zero-length database /
+    /// integrity failure) — restore.
     Corrupt(String),
 }
 
@@ -253,18 +309,129 @@ fn local_restore_state(dir: &Path, meta: &SnapshotMeta) -> LocalDirState {
     let meta_paths: std::collections::HashSet<&str> =
         meta.files.iter().map(|f| f.path.as_str()).collect();
     for rel in &files {
-        if !meta_paths.contains(rel.as_str()) {
+        if !meta_paths.contains(rel.as_str()) && !is_inert_sidecar(dir, rel, &meta_paths) {
             return LocalDirState::Live;
         }
     }
-    match of_sql::do_snap::verify_snapshot_files(meta, dir) {
-        Ok(()) => LocalDirState::Intact,
-        Err(e) => LocalDirState::Corrupt(e.to_string()),
+    let mut damaged: Vec<String> = Vec::new();
+    let mut changed: Vec<String> = Vec::new();
+    for f in &meta.files {
+        if !of_sql::do_snap::valid_relpath_pub(&f.path) {
+            return LocalDirState::Live; // hostile manifest — never act on it
+        }
+        let p = dir.join(&f.path);
+        let len = match std::fs::symlink_metadata(&p) {
+            Ok(m) if m.is_file() => m.len(),
+            Ok(_) => return LocalDirState::Live,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                damaged.push(format!("missing {}", f.path));
+                continue;
+            }
+            Err(_) => return LocalDirState::Live,
+        };
+        if len == f.size {
+            match sha256_hex(&p) {
+                Ok(h) if h == f.sha256 => continue, // identical to the snapshot
+                Ok(_) => {}
+                Err(_) => return LocalDirState::Live,
+            }
+        }
+        if !f.sqlite {
+            // Non-database content changed — nothing proves damage.
+            changed.push(f.path.clone());
+            continue;
+        }
+        if len == 0 {
+            damaged.push(format!("zero-length {}", f.path));
+            continue;
+        }
+        match sqlite_health(&p) {
+            SqliteHealth::Ok => changed.push(f.path.clone()),
+            SqliteHealth::Damaged(why) => damaged.push(format!("{} {}", why, f.path)),
+            SqliteHealth::Unknown => return LocalDirState::Live,
+        }
     }
+    if !damaged.is_empty() {
+        let mut detail = damaged.join("; ");
+        if !changed.is_empty() {
+            detail.push_str(&format!("; newer-but-replaced {}", changed.join(",")));
+        }
+        return LocalDirState::Corrupt(detail);
+    }
+    if changed.is_empty() {
+        LocalDirState::Intact
+    } else {
+        LocalDirState::Newer(changed)
+    }
+}
+
+enum SqliteHealth {
+    Ok,
+    Damaged(&'static str),
+    /// Could not be judged (busy, permissions, …) — never a reason
+    /// to destroy data.
+    Unknown,
+}
+
+fn sqlite_health(p: &Path) -> SqliteHealth {
+    use rusqlite::{ffi::ErrorCode, Connection, OpenFlags};
+    fn classify(e: rusqlite::Error) -> SqliteHealth {
+        match e.sqlite_error_code() {
+            Some(ErrorCode::NotADatabase) | Some(ErrorCode::DatabaseCorrupt) => {
+                SqliteHealth::Damaged("not-a-database")
+            }
+            _ => SqliteHealth::Unknown,
+        }
+    }
+    let conn = match Connection::open_with_flags(
+        p,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    ) {
+        Ok(c) => c,
+        Err(e) => return classify(e),
+    };
+    match conn.query_row("PRAGMA integrity_check", [], |r| r.get::<_, String>(0)) {
+        Ok(ok) if ok == "ok" => SqliteHealth::Ok,
+        Ok(_) => SqliteHealth::Damaged("integrity"),
+        Err(e) => classify(e),
+    }
+}
+
+fn sha256_hex(p: &Path) -> std::io::Result<String> {
+    use sha2::{Digest, Sha256};
+    let mut f = std::fs::File::open(p)?;
+    let mut h = Sha256::new();
+    std::io::copy(&mut f, &mut h)?;
+    Ok(h.finalize().iter().map(|b| format!("{b:02x}")).collect())
 }
 
 /// Collect the relative paths (`/`-separated) of all non-directory entries under a directory -- symlink,
 /// socket, fifo all count as "files" (not in the meta manifest -> live).
+/// A `-shm`, or a `-wal` holding no frames (≤ 32-byte header), next
+/// to a manifest database carries no data: any connection — the
+/// snapshot uploader, our own `integrity_check` — materializes them,
+/// and a clean close leaves them empty. Same evidence rule as
+/// [`has_live_wal_frames`]. Anything else outside the manifest
+/// (frames in `-wal`, a new object) is live data.
+fn is_inert_sidecar(dir: &Path, rel: &str, meta_paths: &std::collections::HashSet<&str>) -> bool {
+    let (base, wal) = if let Some(b) = rel.strip_suffix("-shm") {
+        (b, false)
+    } else if let Some(b) = rel.strip_suffix("-wal") {
+        (b, true)
+    } else {
+        return false;
+    };
+    if !meta_paths.contains(base) {
+        return false;
+    }
+    if !wal {
+        return true;
+    }
+    std::fs::symlink_metadata(dir.join(rel))
+        .map(|m| m.is_file() && m.len() <= 32)
+        .unwrap_or(false)
+}
+
 fn collect_local_files(root: &Path, dir: &Path, out: &mut Vec<String>) -> std::io::Result<()> {
     for entry in std::fs::read_dir(dir)? {
         let entry = entry?;

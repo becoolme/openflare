@@ -510,7 +510,11 @@ fn declare_all(r: &Registry) {
     );
     r.declare_counter(
         "of_host_do_restore_local_corrupt_total",
-        "Local DO class dirs failing snapshot-meta verification (power-loss ghosts) — replaced by restore.",
+        "Local DO class dirs proven damaged (missing file, zero-length or integrity-failed database) — replaced by restore, old dir kept as .replaced-bak.",
+    );
+    r.declare_counter(
+        "of_host_do_restore_local_newer_total",
+        "Local DO class dirs that differ from the committed snapshot but are healthy (post-snapshot writes) — kept, restore skipped.",
     );
     r.declare_counter(
         "of_host_do_transfer_total",

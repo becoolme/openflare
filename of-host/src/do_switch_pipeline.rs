@@ -1681,13 +1681,28 @@ mod tests {
     }
 
     fn b1_fixture(tag: &str) -> B1Fx {
-        b1_fixture_mode(tag, false)
+        b1_fixture_mode(tag, B1End::Gone)
     }
 
-    /// `keep_live`: the dir stays LIVE — writer conn leaked so
+    /// How the writer's class dir is left after the fixture's commits.
+    #[derive(Clone, Copy, PartialEq)]
+    enum B1End {
+        /// Dir removed — a fresh cell that must restore + replay.
+        Gone,
+        /// Writer conn leaked — `-wal` with frames stays (Live).
+        Live,
+        /// One more commit ('c') the WAL chain never saw, then a
+        /// CLEAN close: SQLite checkpoints and deletes `-wal`/`-shm`,
+        /// so the dir has exactly the manifest's file set with newer
+        /// bytes — the shape a redeploy switch sees after workerd
+        /// stopped cleanly.
+        ClosedNewer,
+    }
+
+    /// `B1End::Live`: the dir stays LIVE — writer conn leaked so
     /// `obj1.sqlite-wal` persists, one post-baseline commit ('b')
     /// plus one never-uploaded live commit ('live') sit in it.
-    fn b1_fixture_mode(tag: &str, keep_live: bool) -> B1Fx {
+    fn b1_fixture_mode(tag: &str, end: B1End) -> B1Fx {
         let dir = pipe_dir(tag);
         let tenant_dir = dir.join("do-t");
         let ck = "f".repeat(64);
@@ -1741,16 +1756,27 @@ mod tests {
         wal.tick(&ck);
         wal.tick(&ck);
         placement.claim_writer(&scope, epoch).unwrap();
-        if keep_live {
-            // A live commit the chain NEVER saw — replaying over this
-            // dir would fold it away (the B1a regression shape).
-            put(&conn, "live", "3");
-            std::mem::forget(conn); // keep -wal/-shm alive — dir stays Live
-        } else {
-            conn.close().ok();
-            // The "new cell" starts empty — the pipeline restores the
-            // baseline and must replay the committed tail on top of it.
-            std::fs::remove_dir_all(&class_dir).unwrap();
+        match end {
+            B1End::Live => {
+                // A live commit the chain NEVER saw — replaying over this
+                // dir would fold it away (the B1a regression shape).
+                put(&conn, "live", "3");
+                std::mem::forget(conn); // keep -wal/-shm alive — dir stays Live
+            }
+            B1End::Gone => {
+                conn.close().ok();
+                // The "new cell" starts empty — the pipeline restores the
+                // baseline and must replay the committed tail on top of it.
+                std::fs::remove_dir_all(&class_dir).unwrap();
+            }
+            B1End::ClosedNewer => {
+                // The old generation commits one more row, then exits
+                // cleanly: its tail is dropped (releasing the reader
+                // pin) so the last close checkpoints and removes -wal.
+                put(&conn, "c", "3");
+                wal.stop(&ck);
+                conn.close().ok();
+            }
         }
         B1Fx {
             tenant_dir,
@@ -1941,7 +1967,7 @@ mod tests {
     /// leftover) is cleared without replay either.
     #[test]
     fn mig17r3_residual_marker_on_live_dir_never_replays() {
-        let fx = b1_fixture_mode("b1-live", true);
+        let fx = b1_fixture_mode("b1-live", B1End::Live);
         let want = crate::do_snapshot::ReplayPending {
             snap_epoch: fx.epoch.0,
             snap_seq: 42,
@@ -2536,5 +2562,113 @@ mod tests {
         // And the baseline+tail both landed on disk.
         let db = fx.scope.class_dir.join("obj1.sqlite");
         assert_eq!(get_val(&db, "b").as_deref(), Some("2"));
+    }
+
+    /// No-WAL deps over the same fixture — the shape of a host that
+    /// runs periodic snapshots only.
+    fn b1_deps_no_wal(fx: &B1Fx, cfg: PipeCfg) -> PipeDeps<'_> {
+        PipeDeps {
+            snap: Some(SnapView {
+                store: &fx.dyn_store,
+                placement: &fx.placement,
+                wal: None,
+            }),
+            ..b1_deps(fx, cfg)
+        }
+    }
+
+    fn sib(fx: &B1Fx, suffix: &str) -> std::path::PathBuf {
+        fx.scope
+            .class_dir
+            .with_extension(suffix.trim_start_matches('.'))
+    }
+
+    /// The production rollback, through the REAL redeploy path: the
+    /// same worker is redeployed (lease carried, `Carry::Lease`), the
+    /// old workerd closed its DBs cleanly after the last snapshot, and
+    /// the switch runs the restore stage. Every commit — the one the
+    /// WAL chain shipped ('b') AND the one it never saw ('c') — must
+    /// survive, with no backup, no stage and no replay marker left.
+    /// Pre-fix: the sha mismatch read as Corrupt, the snapshot (only
+    /// 'a') replaced the dir, the replay brought back 'b', and 'c'
+    /// was lost for good.
+    #[test]
+    fn redeploy_switch_keeps_clean_closed_newer_dir() {
+        for (tag, with_wal) in [("rd-wal", true), ("rd-nowal", false)] {
+            let fx = b1_fixture_mode(tag, B1End::ClosedNewer);
+            let db = fx.scope.class_dir.join("obj1.sqlite");
+            assert!(
+                !fx.scope.class_dir.join("obj1.sqlite-wal").exists(),
+                "precondition: clean close removed -wal"
+            );
+            let ins = vec![PipeIn {
+                scope: fx.scope.clone(),
+                carry: Carry::Lease(fx.epoch),
+                transfer_src: None,
+            }];
+            // Two consecutive deploys — the second must be a no-op too.
+            for round in 0..2 {
+                let deps = if with_wal {
+                    b1_deps(&fx, cfg(4))
+                } else {
+                    b1_deps_no_wal(&fx, cfg(4))
+                };
+                let out = run(&deps, &ins);
+                assert!(out[0].result.is_ok(), "{tag}#{round}: {:?}", out[0].result);
+                assert_eq!(get_val(&db, "a").as_deref(), Some("1"));
+                assert_eq!(get_val(&db, "b").as_deref(), Some("2"));
+                assert_eq!(
+                    get_val(&db, "c").as_deref(),
+                    Some("3"),
+                    "{tag}#{round}: post-snapshot commit rolled back"
+                );
+            }
+            assert!(
+                !sib(&fx, ".replaced-bak").exists(),
+                "{tag}: nothing replaced"
+            );
+            assert!(!sib(&fx, ".restore-tmp").exists(), "{tag}: stage cleaned");
+            assert!(
+                !crate::do_snapshot::sibling_replay_pending_file(&fx.scope).exists(),
+                "{tag}: no replay marker beside live data"
+            );
+        }
+    }
+
+    /// Same redeploy, but the DB really is damaged (garbage of the
+    /// same size): the switch restores the baseline, replays the
+    /// shipped tail ('b') on top, and keeps the damaged dir as
+    /// `.replaced-bak`. The launch proceeds — damage never wedges a
+    /// deploy.
+    #[test]
+    fn redeploy_switch_restores_damaged_dir_and_keeps_backup() {
+        let fx = b1_fixture_mode("rd-dmg", B1End::ClosedNewer);
+        let db = fx.scope.class_dir.join("obj1.sqlite");
+        let len = std::fs::metadata(&db).unwrap().len() as usize;
+        std::fs::write(&db, vec![0xa5u8; len]).unwrap();
+        let ins = vec![PipeIn {
+            scope: fx.scope.clone(),
+            carry: Carry::Lease(fx.epoch),
+            transfer_src: None,
+        }];
+        let out = run(&b1_deps(&fx, cfg(4)), &ins);
+        assert!(out[0].result.is_ok(), "damaged: {:?}", out[0].result);
+        assert_eq!(get_val(&db, "a").as_deref(), Some("1"), "baseline restored");
+        assert_eq!(
+            get_val(&db, "b").as_deref(),
+            Some("2"),
+            "shipped tail replayed"
+        );
+        let bak = sib(&fx, ".replaced-bak").join("obj1.sqlite");
+        assert_eq!(
+            std::fs::read(&bak).unwrap(),
+            vec![0xa5u8; len],
+            "damaged dir kept verbatim"
+        );
+        assert!(!sib(&fx, ".restore-tmp").exists());
+        assert!(
+            !crate::do_snapshot::sibling_replay_pending_file(&fx.scope).exists(),
+            "replay finished, marker cleared"
+        );
     }
 }

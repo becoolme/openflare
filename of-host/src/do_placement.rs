@@ -189,6 +189,14 @@ pub const LEASE_EPOCH_SUFFIX: &str = ".lease-epoch";
 /// `<uniqueKey>.wal-replay-pending` — the MIG-17 restore+WAL-replay
 /// pending marker (`do_snapshot::sibling_replay_pending_file`).
 pub const REPLAY_PENDING_SUFFIX: &str = ".wal-replay-pending";
+/// `<uniqueKey>.restore-tmp` — `do_snapshot::restore_snapshot`'s
+/// download stage. Removed after every attempt; listed here so a
+/// crash leftover sweeps (or is retained) with its class.
+pub const RESTORE_STAGE_SUFFIX: &str = ".restore-tmp";
+/// `<uniqueKey>.replaced-bak` — the local dir a restore swapped out,
+/// kept for operator recovery until the next restore replaces it or
+/// the class itself is swept.
+pub const REPLACED_BAK_SUFFIX: &str = ".replaced-bak";
 /// Every sibling-file suffix that belongs to a class's lease/epoch
 /// bookkeeping. Longest-first so `.lease-epoch` never degrades to
 /// `<key>.lease`. The sweep maps an entry name back to its class key
@@ -200,6 +208,8 @@ pub const REPLAY_PENDING_SUFFIX: &str = ".wal-replay-pending";
 /// foreign entry.
 pub const LEASE_FILE_SUFFIXES: &[&str] = &[
     REPLAY_PENDING_SUFFIX,
+    RESTORE_STAGE_SUFFIX,
+    REPLACED_BAK_SUFFIX,
     LEASE_EPOCH_SUFFIX,
     PLACEMENT_EPOCH_SUFFIX,
 ];
@@ -303,6 +313,8 @@ mod tests {
         // bookkeeping too — it maps back to its class so the sweep
         // retains/removes it WITH the class.
         assert_eq!(lease_entry_class_key(&format!("{k}.wal-replay-pending")), k);
+        assert_eq!(lease_entry_class_key(&format!("{k}.restore-tmp")), k);
+        assert_eq!(lease_entry_class_key(&format!("{k}.replaced-bak")), k);
         // `.lease-epoch` must never degrade to `<k>.lease` — longest-
         // suffix-first ordering is load-bearing here.
         assert_eq!(
