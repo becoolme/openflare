@@ -6510,10 +6510,20 @@ impl Actor {
                     self.do_snap_due.insert(l.scope.class_key.clone(), 0);
                 }
             }
+            // A class seen for the first time (fresh lease, or any
+            // lease after a host/supervisor restart — the map starts
+            // empty) is scheduled one regular jittered interval from
+            // now. Without this seed the class would never be due
+            // unless WAL asked for a baseline, and the last committed
+            // snapshot could stay arbitrarily old. Not "due now": that
+            // would stampede the store on every host restart and
+            // immediately supersede a just-restored/Final baseline.
             let due = *self
                 .do_snap_due
-                .get(&l.scope.class_key)
-                .unwrap_or(&u64::MAX);
+                .entry(l.scope.class_key.clone())
+                .or_insert_with(|| {
+                    now_ms + snap.interval_ms + (self.deps.jitter)(snap.jitter_ms.max(1))
+                });
             if now_ms < due {
                 continue;
             }
@@ -11701,6 +11711,91 @@ sleep 10
             })
             .map(|l| l.rsplit(' ').next().unwrap().parse::<f64>().unwrap())
             .sum()
+    }
+
+    /// Periodic snapshots must run for a class the scheduler has never
+    /// seen — the state of EVERY class right after a host/supervisor
+    /// restart (`do_snap_due` starts empty) when WAL replication is off
+    /// and so never asks for a baseline. Pre-fix the missing entry read
+    /// as "due at u64::MAX": no snapshot was ever taken again, the last
+    /// committed one aged for hours, and a later restore rolled the
+    /// class back to it.
+    #[tokio::test]
+    async fn periodic_snapshot_scheduled_for_unseen_class_after_restart() {
+        let dir = tmpdir("snap-unseen-class");
+        let class_dir = dir.join("do-t").join("w").join("ab".repeat(32));
+        std::fs::create_dir_all(&class_dir).unwrap();
+        {
+            let c = rusqlite::Connection::open(class_dir.join("o1.sqlite")).unwrap();
+            c.execute_batch(
+                "PRAGMA journal_mode=WAL; CREATE TABLE t(v); INSERT INTO t VALUES (1);",
+            )
+            .unwrap();
+        }
+        let store: Arc<dyn of_objstore::ObjectStore> = Arc::new(of_objstore::MemoryStore::new());
+        let plc = Arc::new(crate::do_placement_store::ManifestDoPlacement::new(
+            store.clone(),
+            "cell-test",
+            60_000,
+            30_000,
+        ));
+        let scope = crate::do_placement::PlacementScope {
+            tenant: "t".into(),
+            worker: "w".into(),
+            class_key: "ab".repeat(32),
+            class_dir: class_dir.clone(),
+        };
+        let lease = plc.acquire(&scope).unwrap();
+        let mut actor = test_actor(snap_deps(&dir, store, plc.clone()));
+        assert!(
+            actor.do_snap_due.is_empty(),
+            "fresh supervisor: empty schedule"
+        );
+        let mut gen = fake_live_gen(&dir, u64::MAX / 8).await;
+        gen.leases = vec![DoLeaseEntry {
+            scope: scope.clone(),
+            epoch: lease.epoch,
+            expires_at_ms: wall_now_ms() + 60_000,
+        }];
+        actor.active = Some(gen);
+
+        // First tick after "restart": the class is seeded one regular
+        // interval out — scheduled, but no stampede of uploads.
+        assert!(plc.snapshot_ref(&scope).unwrap().is_none());
+        actor.service_do_snapshots();
+        let due = *actor
+            .do_snap_due
+            .get(&scope.class_key)
+            .expect("unseen class must be scheduled on its first tick");
+        assert!(
+            due >= wall_now_ms() + 3_000_000,
+            "first due ≈ now + interval"
+        );
+        assert!(plc.snapshot_ref(&scope).unwrap().is_none());
+
+        // Once the beat arrives, the periodic snapshot is taken under
+        // the held epoch (pre-fix: never — the class was not in the
+        // map, so it was treated as due at u64::MAX forever).
+        actor.do_snap_due.insert(scope.class_key.clone(), 0);
+        actor.service_do_snapshots();
+        let first = plc
+            .snapshot_ref(&scope)
+            .unwrap()
+            .expect("periodic snapshot after the first interval");
+        assert_eq!(first.epoch, lease.epoch.0);
+
+        // Next beat one interval out — an immediate tick must not
+        // hot-loop another upload.
+        let due = *actor.do_snap_due.get(&scope.class_key).unwrap();
+        assert!(due >= wall_now_ms() + 3_000_000);
+        actor.service_do_snapshots();
+        assert_eq!(plc.snapshot_ref(&scope).unwrap().unwrap().seq, first.seq);
+
+        actor.do_snap_due.insert(scope.class_key.clone(), 0);
+        std::thread::sleep(Duration::from_millis(2));
+        actor.service_do_snapshots();
+        assert!(plc.snapshot_ref(&scope).unwrap().unwrap().seq > first.seq);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// A worker removed from the spec whose class still has a pending
