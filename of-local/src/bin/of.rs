@@ -9,10 +9,12 @@
 
 use of_local::cli::args::{arg, num_flag, positional, positional_with_bare};
 use of_local::cli::hyperdrive::cmd_hyperdrive;
+use of_local::cli::k2::cmd_k2;
 use of_local::cli::output::print_json;
 use of_local::cli::pg::cmd_pg;
 use of_local::cli::plane::{
-    load_plane_config, plane_config_path, plane_context, resource_list, selected_plane_profile,
+    cell_op_wait_ms, load_plane_config, plane_config_path, plane_context, resource_list,
+    selected_plane_profile, wait_plane_op,
 };
 use of_local::{InitParams, LocalError, OfLocal};
 use std::io::{Read, Write};
@@ -3301,14 +3303,6 @@ fn validate_kv_key(key: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn cell_op_wait_ms(args: &[String]) -> Result<u64, String> {
-    let wait = num_flag::<u64>(args, "--wait-ms")?.unwrap_or(10_000);
-    if wait > 30_000 {
-        return Err("--wait-ms must be at most 30000 (the plane's long-poll limit)".into());
-    }
-    Ok(wait)
-}
-
 async fn kv_namespace_id(
     args: &[String],
     client: &of_local::plane::PlaneClient,
@@ -3419,62 +3413,6 @@ async fn scoped_cell_op(
         false,
     )
     .await
-}
-
-/// Wait for one already-submitted plane op through the unified lookup.
-/// The caller owns the submit endpoint shape; this helper owns the terminal
-/// status semantics shared by D1, KV, R2 and workflow-style async ops.
-async fn wait_plane_op(
-    client: &of_local::plane::PlaneClient,
-    cell: &str,
-    op_id: &str,
-    wait_ms: u64,
-    label: &str,
-    kind: &str,
-) -> Result<serde_json::Value, String> {
-    let op_seg = of_local::plane::id_segment(op_id)?;
-    let found = client
-        .get(&format!(
-            "/api/v1/cells/{cell}/ops/{op_seg}?waitMs={wait_ms}"
-        ))
-        .await?;
-    let op = found
-        .get("op")
-        .ok_or("plane op response has no op object")?;
-    let status = op
-        .get("status")
-        .and_then(|v| v.as_str())
-        .unwrap_or("UNKNOWN");
-    match status {
-        "DONE" => Ok(op.get("result").cloned().unwrap_or(serde_json::Value::Null)),
-        "FAILED" | "EXPIRED" => {
-            let detail = op
-                .get("error")
-                .and_then(|v| v.as_str())
-                .unwrap_or("no error detail");
-            let mut message = format!("{label} {kind} op {op_id} {status}: {detail}");
-            if kind == "MIGRATIONS_APPLY" {
-                if let Some(applied) = op
-                    .get("result")
-                    .and_then(|v| v.get("applied"))
-                    .and_then(|v| v.as_array())
-                {
-                    let prefix = serde_json::to_string(applied)
-                        .unwrap_or_else(|_| "<unrepresentable>".to_string());
-                    message.push_str(&format!(
-                        "; committed migration prefix before failure: {prefix}"
-                    ));
-                }
-            }
-            Err(message)
-        }
-        "PENDING" => Err(format!(
-            "{label} {kind} op {op_id} is still PENDING after {wait_ms}ms; the cell may be offline or lack the storage backend (the operation may still complete later)"
-        )),
-        other => Err(format!(
-            "{label} {kind} op {op_id} returned unknown status {other}"
-        )),
-    }
 }
 
 async fn cmd_analytics(args: &[String]) -> Result<(), String> {
@@ -7132,67 +7070,6 @@ async fn vectorize_index_id(
 ) -> Result<String, String> {
     let list = resource_list(client, &format!("{base}?teamId={team}")).await?;
     of_local::plane::resolve_named_resource(&list, "indexes", "index_id", "name", wanted)
-}
-
-async fn k2_stream_id(
-    client: &of_local::plane::PlaneClient,
-    base: &str,
-    team: &str,
-    wanted: &str,
-) -> Result<String, String> {
-    let list = resource_list(client, &format!("{base}?teamId={team}")).await?;
-    of_local::plane::resolve_named_resource(&list, "streams", "stream_id", "name", wanted)
-}
-
-async fn cmd_k2(args: &[String]) -> Result<(), String> {
-    let pos = positional(args);
-    let action = pos.first().map(String::as_str).unwrap_or("");
-    let arity_ok = match action {
-        "list" | "ls" => pos.len() == 1,
-        "create" | "get" | "delete" | "rm" => pos.len() == 2,
-        _ => false,
-    };
-    if !arity_ok {
-        return Err("usage: of k2 list|create <stream>|get <name|stream-id>|delete <name|stream-id> [--wait-ms <n>] [--profile <name>]".into());
-    }
-    let (client, cell, team) = plane_context(args).await?;
-    let base = format!("/api/v1/cells/{cell}/k2/streams");
-    match action {
-        "list" | "ls" => {
-            print_json(&resource_list(&client, &format!("{base}?teamId={team}")).await?)
-        }
-        "create" => {
-            let name = pos.get(1).expect("arity checked");
-            if !of_local::plane::valid_plane_k2_stream_name(name) {
-                return Err("K2 stream name must match [A-Za-z0-9_-]{1,256}".into());
-            }
-            print_json(
-                &client
-                    .post(&base, serde_json::json!({"teamId": team, "name": name}))
-                    .await?,
-            );
-        }
-        "get" => {
-            let wanted = pos.get(1).expect("arity checked");
-            let id = k2_stream_id(&client, &base, &team, wanted).await?;
-            let segment = of_local::plane::id_segment(&id)?;
-            print_json(&client.get(&format!("{base}/{segment}")).await?);
-        }
-        "delete" | "rm" => {
-            let wanted = pos.get(1).expect("arity checked");
-            let id = k2_stream_id(&client, &base, &team, wanted).await?;
-            let segment = of_local::plane::id_segment(&id)?;
-            let submitted = client.delete(&format!("{base}/{segment}")).await?;
-            if let Some(op_id) = submitted.get("opId").and_then(|v| v.as_str()) {
-                let wait_ms = cell_op_wait_ms(args)?;
-                print_json(&wait_plane_op(&client, &cell, op_id, wait_ms, "k2", "DROP").await?);
-            } else {
-                print_json(&submitted);
-            }
-        }
-        _ => unreachable!("k2 arity validation rejects unknown actions"),
-    }
-    Ok(())
 }
 
 async fn cmd_vectorize(args: &[String]) -> Result<(), String> {

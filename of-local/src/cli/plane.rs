@@ -2,7 +2,7 @@
 
 use std::path::PathBuf;
 
-use super::args::arg;
+use super::args::{arg, num_flag};
 
 pub fn plane_config_path() -> Result<PathBuf, String> {
     crate::plane::config_path()
@@ -43,4 +43,68 @@ pub async fn resource_list(
     path: &str,
 ) -> Result<serde_json::Value, String> {
     client.get(path).await
+}
+
+pub fn cell_op_wait_ms(args: &[String]) -> Result<u64, String> {
+    let wait = num_flag::<u64>(args, "--wait-ms")?.unwrap_or(10_000);
+    if wait > 30_000 {
+        return Err("--wait-ms must be at most 30000 (the plane's long-poll limit)".into());
+    }
+    Ok(wait)
+}
+
+/// Wait for one already-submitted plane op through the unified lookup.
+/// The caller owns the submit endpoint shape; this helper owns the terminal
+/// status semantics shared by D1, KV, R2 and workflow-style async ops.
+pub async fn wait_plane_op(
+    client: &crate::plane::PlaneClient,
+    cell: &str,
+    op_id: &str,
+    wait_ms: u64,
+    label: &str,
+    kind: &str,
+) -> Result<serde_json::Value, String> {
+    let op_seg = crate::plane::id_segment(op_id)?;
+    let found = client
+        .get(&format!(
+            "/api/v1/cells/{cell}/ops/{op_seg}?waitMs={wait_ms}"
+        ))
+        .await?;
+    let op = found
+        .get("op")
+        .ok_or("plane op response has no op object")?;
+    let status = op
+        .get("status")
+        .and_then(|v| v.as_str())
+        .unwrap_or("UNKNOWN");
+    match status {
+        "DONE" => Ok(op.get("result").cloned().unwrap_or(serde_json::Value::Null)),
+        "FAILED" | "EXPIRED" => {
+            let detail = op
+                .get("error")
+                .and_then(|v| v.as_str())
+                .unwrap_or("no error detail");
+            let mut message = format!("{label} {kind} op {op_id} {status}: {detail}");
+            if kind == "MIGRATIONS_APPLY" {
+                if let Some(applied) = op
+                    .get("result")
+                    .and_then(|v| v.get("applied"))
+                    .and_then(|v| v.as_array())
+                {
+                    let prefix = serde_json::to_string(applied)
+                        .unwrap_or_else(|_| "<unrepresentable>".to_string());
+                    message.push_str(&format!(
+                        "; committed migration prefix before failure: {prefix}"
+                    ));
+                }
+            }
+            Err(message)
+        }
+        "PENDING" => Err(format!(
+            "{label} {kind} op {op_id} is still PENDING after {wait_ms}ms; the cell may be offline or lack the storage backend (the operation may still complete later)"
+        )),
+        other => Err(format!(
+            "{label} {kind} op {op_id} returned unknown status {other}"
+        )),
+    }
 }
