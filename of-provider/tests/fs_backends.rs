@@ -564,3 +564,90 @@ async fn kv_list_rebuilds_missing_index_and_drops_dead_rows() {
         );
     }
 }
+
+/// #399: `delete` and `put` of the same key must serialize on the index
+/// lock. An unlink outside the lock could land before a concurrent put's
+/// write while the row delete landed after its commit, leaving an entry
+/// `get` returns but `list` never shows again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn kv_delete_racing_put_keeps_get_and_list_consistent() {
+    let dir = root();
+    let p = std::sync::Arc::new(FsKvProvider::new(dir.path().join("kv")).unwrap());
+    let c = ctx(TENANT, NS_ID);
+    // Create the index first so every delete takes the indexed path.
+    p.put(&c, b"seed", b"v", &KvPutOptions::default())
+        .await
+        .unwrap();
+    for i in 0..200u32 {
+        let (pp, pd) = (p.clone(), p.clone());
+        let (cp, cd) = (ctx(TENANT, NS_ID), ctx(TENANT, NS_ID));
+        let put = tokio::spawn(async move {
+            pp.put(&cp, b"race", b"v", &KvPutOptions::default())
+                .await
+                .unwrap()
+        });
+        let del = tokio::spawn(async move { pd.delete(&cd, b"race").await.unwrap() });
+        put.await.unwrap();
+        del.await.unwrap();
+        let present = p.get(&c, b"race").await.unwrap().is_some();
+        let listed = p
+            .list(&c, "race", None, 10)
+            .await
+            .unwrap()
+            .rows
+            .iter()
+            .any(|r| r.key == b"race");
+        assert_eq!(present, listed, "iteration {i}: get/list disagree");
+    }
+}
+
+/// #399: one corrupt entry file must neither make the namespace
+/// unindexable (failing every later `put`/`list`) nor pin the head of
+/// the expired range so the sweep stalls on it forever.
+#[tokio::test]
+async fn kv_corrupt_entry_does_not_break_rebuild_or_sweep() {
+    use sha2::Digest;
+    let dir = root();
+    let kv_root = dir.path().join("kv");
+    let p = FsKvProvider::new(kv_root.clone()).unwrap();
+    let c = ctx(TENANT, NS_ID);
+    let past = KvPutOptions {
+        expires_at_ms: Some(chrono::Utc::now().timestamp_millis() - 1_000),
+        metadata_json: None,
+    };
+    p.put(&c, b"live", b"v", &KvPutOptions::default())
+        .await
+        .unwrap();
+    p.put(&c, b"stale/bad", b"x", &past).await.unwrap();
+    p.put(&c, b"stale/ok", b"x", &past).await.unwrap();
+    let ns_dir = kv_ns_dir(&kv_root);
+    let bad = ns_dir.join(hex::encode(sha2::Sha256::digest(b"stale/bad")));
+    let ok = ns_dir.join(hex::encode(sha2::Sha256::digest(b"stale/ok")));
+    // Truncated header: unreadable, whatever the sweep order.
+    std::fs::write(&bad, b"\x01").unwrap();
+
+    // One-entry passes: the corrupt row must not be retried forever
+    // ahead of the healthy expired entry.
+    for _ in 0..2 {
+        let report = p.sweep_expired(1).unwrap();
+        assert_eq!(report.failed, 0);
+    }
+    assert!(!ok.exists(), "healthy expired entry reclaimed");
+    assert_eq!(p.sweep_expired(1_000).unwrap().failed, 0);
+
+    // A rebuild over the corrupt file still indexes everything else,
+    // and writes keep working.
+    std::fs::remove_file(ns_dir.join(".index")).unwrap();
+    p.put(&c, b"after", b"v", &KvPutOptions::default())
+        .await
+        .unwrap();
+    let page = p.list(&c, "", None, 10).await.unwrap();
+    assert_eq!(
+        page.rows
+            .iter()
+            .map(|r| String::from_utf8(r.key.clone()).unwrap())
+            .collect::<Vec<_>>(),
+        ["after", "live"]
+    );
+    assert!(page.complete);
+}

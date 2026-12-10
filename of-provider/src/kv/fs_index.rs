@@ -28,8 +28,8 @@
 //! - Rows whose entry file vanished are dropped by `list`; expired rows
 //!   are deleted by the sweep and opportunistically by `get`.
 //!
-//! Writes that also touch the entry file (`put`, expiry reclaim) run
-//! inside one `BEGIN IMMEDIATE` transaction, so file replacement and
+//! Writes that also touch the entry file (`put`, `delete`, expiry
+//! reclaim) run inside one `BEGIN IMMEDIATE` transaction, so file replacement and
 //! index mutation are serialized per namespace: the sweeper can never
 //! unlink a value a concurrent `put` just renamed into place.
 //!
@@ -174,19 +174,32 @@ impl Index {
         tx.commit().map_err(sqlite_io)
     }
 
+    /// Unlink the entry file and drop its row under the namespace write
+    /// lock. `delete` must serialize with `put` exactly like the sweep
+    /// does: an unlink outside the lock can land before a concurrent
+    /// put's write while the row delete lands after its commit, leaving
+    /// a live entry file with no index row — readable by `get` but
+    /// missing from every `list`, and never re-added because the index
+    /// is only rebuilt when absent.
+    pub(crate) fn remove_with<F>(&mut self, key: &[u8], unlink: F) -> io::Result<()>
+    where
+        F: FnOnce() -> io::Result<()>,
+    {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(sqlite_io)?;
+        unlink()?;
+        tx.execute("DELETE FROM entries WHERE key = ?1", params![key])
+            .map_err(sqlite_io)?;
+        tx.commit().map_err(sqlite_io)
+    }
+
     /// Shorten the lock wait for the best-effort cleanup methods below.
     pub(crate) fn fail_fast_locks(&self) -> io::Result<()> {
         self.conn
             .busy_timeout(RECLAIM_BUSY_TIMEOUT)
             .map_err(sqlite_io)
-    }
-
-    /// Drop the row for `key` (idempotent).
-    pub(crate) fn remove(&self, key: &[u8]) -> io::Result<()> {
-        self.conn
-            .execute("DELETE FROM entries WHERE key = ?1", params![key])
-            .map_err(sqlite_io)?;
-        Ok(())
     }
 
     /// Drop the row for `key` only while it still carries the expiry a
@@ -260,6 +273,12 @@ impl Index {
     /// this transaction holds the namespace write lock, so a concurrent
     /// put cannot replace the file mid-reclaim. Rows are dropped only
     /// while the index still says they are expired.
+    ///
+    /// An entry whose header is corrupt (unreadable by `get` too) has
+    /// its expired row dropped and its file left in place, so one bad
+    /// file cannot pin the head of the expired range and stall every
+    /// later pass. Any other per-entry failure stops the pass after
+    /// committing the reclaims already done, and is returned.
     pub(crate) fn sweep_expired<F>(
         &mut self,
         now_ms: i64,
@@ -282,9 +301,16 @@ impl Index {
         // between the probe and here.
         let keys = expired_keys(&tx, now_ms, limit)?;
         let mut removed = 0u64;
+        let mut failure = None;
         for key in keys {
-            if reclaim(&key)? {
-                removed += 1;
+            match reclaim(&key) {
+                Ok(true) => removed += 1,
+                Ok(false) => {}
+                Err(e) if is_corrupt_entry(&e) => {}
+                Err(e) => {
+                    failure = Some(e);
+                    break;
+                }
             }
             tx.execute(
                 "DELETE FROM entries \
@@ -294,7 +320,10 @@ impl Index {
             .map_err(sqlite_io)?;
         }
         tx.commit().map_err(sqlite_io)?;
-        Ok(removed)
+        match failure {
+            Some(e) => Err(e),
+            None => Ok(removed),
+        }
     }
 
     /// Reclaim one known-expired entry under the namespace write lock
@@ -371,9 +400,16 @@ fn build(conn: &mut Connection, dir: &Path) -> io::Result<()> {
                 if !super::fs::is_entry_file_name(&entry.file_name()) {
                     continue;
                 }
-                let Some((key, expires_at_ms)) = super::fs::read_entry_key_expiry(&entry.path())?
-                else {
-                    continue;
+                // A corrupt entry file must not make the whole
+                // namespace unindexable (and with it every `put` and
+                // `list`): it stays unreadable to `get` as before and
+                // is simply not listed. Other IO errors abort the build
+                // so the next open retries it.
+                let (key, expires_at_ms) = match super::fs::read_entry_key_expiry(&entry.path()) {
+                    Ok(Some(row)) => row,
+                    Ok(None) => continue,
+                    Err(e) if is_corrupt_entry(&e) => continue,
+                    Err(e) => return Err(e),
                 };
                 insert
                     .execute(params![key, expires_at_ms])
@@ -384,6 +420,15 @@ fn build(conn: &mut Connection, dir: &Path) -> io::Result<()> {
             .map_err(sqlite_io)?;
     }
     tx.commit().map_err(sqlite_io)
+}
+
+/// An entry file whose header cannot be parsed (truncated, or not the
+/// entry format). Retrying cannot fix it, unlike a transient IO error.
+pub(crate) fn is_corrupt_entry(e: &io::Error) -> bool {
+    matches!(
+        e.kind(),
+        io::ErrorKind::InvalidData | io::ErrorKind::UnexpectedEof
+    )
 }
 
 /// A namespace index written by a newer build has a layout this build

@@ -484,6 +484,12 @@ async fn run() -> ExitCode {
                     let p = fs_provider.clone();
                     match tokio::task::spawn_blocking(move || p.sweep_expired(batch)).await {
                         Ok(Ok(report)) => {
+                            if report.failed > 0 {
+                                tracing::warn!(
+                                    failed = report.failed,
+                                    "kv expiry sweep skipped failing namespaces"
+                                );
+                            }
                             if report.entries > 0 {
                                 of_provider::metrics::registry().inc(
                                     "of_provider_kv_expiry_swept_total",

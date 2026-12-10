@@ -347,17 +347,21 @@ fn put_blocking(
 
 fn delete_blocking(dir: &Path, key: &[u8]) -> Result<(), ProviderError> {
     let path = entry_path(dir, key);
-    match std::fs::remove_file(&path) {
-        Ok(()) => {}
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        Err(_) => return Err(ProviderError::KvUnavailable),
+    let unlink = || match std::fs::remove_file(&path) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e),
+    };
+    // With an index, the unlink and the row delete share its write lock
+    // (see `Index::remove_with`) so a concurrent put of the same key is
+    // either fully before or fully after this delete. Without one there
+    // is no row to keep consistent: the first index build scans files.
+    match Index::open(dir, OpenMode::Existing) {
+        Ok(Some(mut index)) => index.remove_with(key, unlink),
+        Ok(None) => unlink(),
+        Err(e) => Err(e),
     }
-    // A failed row delete is not fatal: `list` drops index rows whose
-    // entry file vanished, and the next rebuild drops them too.
-    if let Ok(Some(index)) = Index::open(dir, OpenMode::Existing) {
-        let _ = index.remove(key);
-    }
-    Ok(())
+    .map_err(|_| ProviderError::KvUnavailable)
 }
 
 fn list_blocking(
@@ -495,6 +499,9 @@ pub struct KvSweepReport {
     pub namespaces: u64,
     /// Expired entry files removed (and their index rows dropped).
     pub entries: u64,
+    /// Namespaces (or tenant directories) whose pass failed. One
+    /// failing namespace never stops the rest; it is retried next pass.
+    pub failed: u64,
 }
 
 impl FsKvProvider {
@@ -503,8 +510,10 @@ impl FsKvProvider {
     /// Each namespace reclaims at most `max_per_namespace` expired
     /// entries per call, so a namespace full of expired keys drains
     /// across several passes instead of blocking one pass for minutes.
-    /// Failures are returned, never swallowed into a partial-looking
-    /// "complete" result: the next pass retries.
+    /// A namespace (or tenant directory) that fails is counted in
+    /// [`KvSweepReport::failed`] and skipped, so one broken namespace
+    /// cannot starve every namespace listed after it; the next pass
+    /// retries it. Only an unreadable root is returned as an error.
     ///
     /// Blocking filesystem IO — callers run it on a blocking thread.
     pub fn sweep_expired(&self, max_per_namespace: usize) -> std::io::Result<KvSweepReport> {
@@ -515,22 +524,44 @@ impl FsKvProvider {
             Err(e) => return Err(e),
         };
         for tenant in tenants {
-            let tenant = tenant?;
-            if !tenant.file_type()?.is_dir() {
+            let Ok(tenant) = tenant else {
+                report.failed += 1;
                 continue;
+            };
+            match tenant.file_type() {
+                Ok(t) if t.is_dir() => {}
+                Ok(_) => continue,
+                Err(_) => {
+                    report.failed += 1;
+                    continue;
+                }
             }
             let namespaces = match std::fs::read_dir(tenant.path()) {
                 Ok(rd) => rd,
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
-                Err(e) => return Err(e),
-            };
-            for namespace in namespaces {
-                let namespace = namespace?;
-                if !namespace.file_type()?.is_dir() {
+                Err(_) => {
+                    report.failed += 1;
                     continue;
                 }
+            };
+            for namespace in namespaces {
+                let Ok(namespace) = namespace else {
+                    report.failed += 1;
+                    continue;
+                };
+                match namespace.file_type() {
+                    Ok(t) if t.is_dir() => {}
+                    Ok(_) => continue,
+                    Err(_) => {
+                        report.failed += 1;
+                        continue;
+                    }
+                }
                 report.namespaces += 1;
-                report.entries += sweep_namespace(&namespace.path(), max_per_namespace)?;
+                match sweep_namespace(&namespace.path(), max_per_namespace) {
+                    Ok(n) => report.entries += n,
+                    Err(_) => report.failed += 1,
+                }
             }
         }
         Ok(report)
