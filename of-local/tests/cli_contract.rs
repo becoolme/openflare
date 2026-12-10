@@ -187,6 +187,9 @@ fn catalog_documents_resource_and_control_plane_flags() {
         ("containers templates", &["--profile"]),
         ("containers builds", &["--limit", "--profile"]),
         ("containers builds logs", &["--follow", "--profile"]),
+        ("containers build-env list", &["--profile"]),
+        ("containers build-env set", &["--profile", "--secret"]),
+        ("containers build-env delete", &["--profile", "--yes"]),
         (
             "containers source connect",
             &[
@@ -220,6 +223,24 @@ fn catalog_documents_resource_and_control_plane_flags() {
                 "{command} does not document {flag}: {names:?}"
             );
         }
+    }
+}
+
+#[test]
+fn containers_help_lists_build_env_commands() {
+    let out = run(
+        &["containers".into(), "--help".into()],
+        &[("OF_CONFIG_HOME", Path::new(""))],
+    );
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    let help = text(&out.stdout);
+    for line in [
+        "of containers build-env list <name>",
+        "of containers build-env set <name> KEY=VALUE",
+        "of containers build-env set <name> KEY --secret",
+        "of containers build-env delete <name> KEY",
+    ] {
+        assert!(help.contains(line), "missing {line} in:\n{help}");
     }
 }
 
