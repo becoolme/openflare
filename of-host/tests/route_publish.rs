@@ -193,7 +193,16 @@ async fn generation_install_fires_the_route_wake() {
     tokio::time::timeout(Duration::from_secs(8), wake.notified())
         .await
         .expect("an install must fire the route-republish wake");
-    wait_state(&runtime, TenantState::Ready, Duration::from_secs(8)).await;
+    // The converge loop runs `routes_ready` as soon as it wakes, which
+    // requires `Ready` plus a serving generation. A wake fired earlier
+    // in the install is consumed while the state is still `Starting`
+    // and the held routes stay unpublished.
+    assert_eq!(
+        runtime.state(),
+        TenantState::Ready,
+        "the route wake must fire only once the tenant is Ready"
+    );
+    assert!(runtime.serving(), "the route wake must fire after serving");
     handle.send(of_host::supervisor::SupervisorCmd::Stop).await;
     wait_state(&runtime, TenantState::Stopped, Duration::from_secs(8)).await;
     handle.join().await;

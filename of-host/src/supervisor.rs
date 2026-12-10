@@ -3494,9 +3494,6 @@ impl Actor {
         self.runtime
             .set_serving_digest(live.spec.config_digest.clone());
         self.runtime.mark_served();
-        // Issue #411: a generation that was switching is now the serving
-        // one — let the converge loop publish the routes it held back.
-        self.runtime.notify_route_wake();
         self.runtime.set_active_pid(live.pid);
         // MIG-4: publish which desired workers this generation does
         // NOT serve (empty for a full generation) — readyz reports
@@ -3580,6 +3577,13 @@ impl Actor {
         if self.state != TenantState::Ready {
             self.transit(Transition::Ready);
         }
+        // Issue #411: a generation that was switching is now the serving
+        // one — let the converge loop publish the routes it held back.
+        // Only after the Ready transition: `routes_ready` requires
+        // `Ready`, and a wake consumed while the state is still `Starting`
+        // would leave a cold-start tenant's routes withheld until the
+        // next reload tick.
+        self.runtime.notify_route_wake();
         // Scale-to-zero: residency anchor for the idle policy, and the
         // wake (if this install ended one) resolves only now — routes
         // are published and the state is Ready, so a waiter that
