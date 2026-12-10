@@ -109,6 +109,12 @@ pub struct ProdConfig {
     /// capability false and CACHE_PURGE ops are never dispatched here.
     #[serde(default)]
     pub cache_purge: Option<crate::cachepurge::CachePurgeConfig>,
+    /// `[traffic_analytics]` — per-hostname traffic collector (token env,
+    /// interval, timeout; pod bases come from `[[pods]]`). Absent ⇒ pods
+    /// keep their bounded minute rings and the control plane's analytics
+    /// views stay empty for this cell.
+    #[serde(default)]
+    pub traffic_analytics: Option<crate::traffic::TrafficConfig>,
     /// `[browser_run]` — tenant-ingress runner bridge for control-plane
     /// Browser Run quick actions. Absent ⇒ `browserRun` capability false.
     #[serde(default)]

@@ -988,6 +988,60 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
         }
     }
+    // Per-hostname traffic analytics: drain every pod's completed minutes
+    // (read-and-delete), merge them per host-minute, push snapshots to the
+    // control plane. Exactly one collector per cell must run — a second
+    // replica would split the drained minutes between two partial
+    // snapshots that overwrite each other upstream.
+    if let Some(traffic_cfg) = config.traffic_analytics.as_ref() {
+        let pod_bases: Vec<(String, String)> = config
+            .pods
+            .iter()
+            .map(|p| (p.id.clone(), p.readyz.clone()))
+            .collect();
+        let token = std::fs::read_to_string(&config.token_file)
+            .expect("token_file unreadable")
+            .trim()
+            .to_string();
+        let timeout = std::time::Duration::from_millis(traffic_cfg.timeout_ms);
+        let tick_every = std::time::Duration::from_secs(traffic_cfg.interval_secs.max(5));
+        match (
+            cell_controller::traffic::HttpTrafficSource::connect(traffic_cfg, &pod_bases),
+            cell_controller::traffic::HttpTrafficSink::new(
+                &config.control_plane_url,
+                &config.cell_id,
+                token,
+                timeout,
+            ),
+        ) {
+            (Ok(src), Ok(sink)) => {
+                let ids = src.pod_ids();
+                let cell = config.cell_id.clone();
+                tokio::spawn(async move {
+                    let mut shipper =
+                        cell_controller::traffic::TrafficShipper::new(src, sink, ids, cell);
+                    let mut tick = tokio::time::interval(tick_every);
+                    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                    loop {
+                        tick.tick().await;
+                        let now = chrono::Utc::now().timestamp_millis().max(0) as u64;
+                        let r = shipper.tick(now).await;
+                        if r.windows_pushed > 0 {
+                            tracing::debug!(
+                                windows = r.windows_pushed,
+                                pending = shipper.pending(),
+                                "traffic analytics pushed"
+                            );
+                        }
+                    }
+                });
+                tracing::info!("traffic analytics collector enabled");
+            }
+            (Err(e), _) | (_, Err(e)) => {
+                tracing::error!(%e, "traffic analytics collector init failed — analytics off");
+            }
+        }
+    }
     // Standalone containers status: relay the runner's `status.json` from
     // the `[standalone]` delivery dir to the control plane (design §4.7).
     // Observational only — decoupled from the desired/ack channel.

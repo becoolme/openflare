@@ -62,6 +62,16 @@ enabled = true
 interval_secs = 30       # 5..=3600
 timeout_secs = 10        # 1..=60 per network call
 
+# Per-hostname traffic analytics collector (docs/traffic-analytics.md).
+# Drains every pod's POST /internal/traffic/collect and pushes merged
+# host-minute snapshots to /api/internal/clusters/<cell>/of/traffic.
+# Requires OF_TRAFFIC_ANALYTICS_TOKEN in both of-host and cell-controller.
+# Run exactly one collector per cell. Omit the section to keep analytics off.
+[traffic_analytics]
+tokenEnv = "OF_TRAFFIC_ANALYTICS_TOKEN"
+intervalSecs = 30
+timeoutMs = 10000
+
 # One delivery directory per pod + readyz probe (T14/B1 FileEnvelopePodChannel)
 [[pods]]
 id = "pod-0"

@@ -61,6 +61,7 @@ pub mod retry;
 pub mod source;
 pub mod standalone;
 pub mod storagepurge;
+pub mod traffic;
 pub mod verify;
 pub mod volume_backup;
 pub mod wfops;
