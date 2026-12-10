@@ -15,7 +15,11 @@ use tokio::sync::watch;
 
 use crate::control_auth::ControlAuthConfig;
 use crate::docker_control::{ContainerSummary, DockerControl};
-use crate::lease::{now_unix_ms, LeaseWatchConfig, LeaseWatcher};
+use crate::lease::{now_unix_ms, LeaseSnapshot, LeaseWatchConfig, LeaseWatcher};
+
+/// Upper bound on building one placement lease view. A store that is slow
+/// enough to exceed it gives no usable view for this pass.
+const LEASE_VIEW_TIMEOUT: Duration = Duration::from_secs(30);
 
 #[derive(Clone, Debug)]
 pub struct ReaperControlConfig {
@@ -191,6 +195,9 @@ pub struct SweepReport {
     pub stopped: usize,
     pub expired_groups: usize,
     pub stop_errors: usize,
+    /// The placement lease view could not be fully established, so the pass
+    /// was skipped and nothing was stopped.
+    pub skipped_incomplete_lease_view: bool,
 }
 
 pub struct Reaper<D> {
@@ -202,6 +209,10 @@ pub struct Reaper<D> {
     startup_quarantine: HashSet<String>,
     startup_swept: bool,
     lease_watcher: Option<Box<dyn LeaseWatcher>>,
+    lease_view_timeout: Duration,
+    /// Passes skipped because the lease view was incomplete, since start.
+    /// Reported on every skip's log line as a running count.
+    skipped_passes: u64,
 }
 
 impl<D: DockerReaperControl> Reaper<D> {
@@ -215,7 +226,34 @@ impl<D: DockerReaperControl> Reaper<D> {
             startup_quarantine: HashSet::new(),
             startup_swept: false,
             lease_watcher: None,
+            lease_view_timeout: LEASE_VIEW_TIMEOUT,
+            skipped_passes: 0,
         }
+    }
+
+    /// Build the placement lease view for one pass: `Ok(None)` when lease
+    /// watching is disabled, `Ok(Some(..))` only for a complete snapshot plus
+    /// the local holder identity. Any listing/read error, truncation, invalid
+    /// record, unreadable holder identity or timeout is an error.
+    async fn lease_view(&mut self) -> io::Result<Option<(LeaseSnapshot, String)>> {
+        let Some(watcher) = self.lease_watcher.as_mut() else {
+            return Ok(None);
+        };
+        let snapshot = tokio::time::timeout(self.lease_view_timeout, watcher.snapshot())
+            .await
+            .map_err(|_| {
+                io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "placement lease snapshot timed out",
+                )
+            })??;
+        let holder = self
+            .config
+            .lease_watch
+            .as_ref()
+            .ok_or_else(|| io::Error::other("lease watcher configured without lease config"))?
+            .holder_identity()?;
+        Ok(Some((snapshot, holder)))
     }
 
     pub fn with_lease_watcher(mut self, watcher: Box<dyn LeaseWatcher>) -> Self {
@@ -282,23 +320,25 @@ impl<D: DockerReaperControl> Reaper<D> {
             self.baselines.insert(base, instant);
         }
         let groups = groups_by_base(containers);
-        let lease_snapshot = if let Some(watcher) = &mut self.lease_watcher {
-            let result = match watcher.snapshot().await {
-                Ok(snapshot) => self
-                    .config
-                    .lease_watch
-                    .as_ref()
-                    .expect("lease watcher implies lease config")
-                    .holder_identity()
-                    .map(|holder| (snapshot, holder)),
-                Err(error) => Err(error),
-            };
-            if let Err(error) = &result {
-                tracing::warn!(error = %error, "placement lease verification unavailable; failing closed");
+        // A group is stopped for lease reasons only on positive evidence from
+        // a complete view: the record is absent, expired or held elsewhere.
+        // When the view cannot be established (store error, truncated or
+        // oversized listing, invalid record, timeout), absence of a record
+        // proves nothing, so the whole pass is skipped and nothing is stopped.
+        let lease_view = match self.lease_view().await {
+            Ok(view) => view,
+            Err(error) => {
+                self.skipped_passes += 1;
+                tracing::warn!(
+                    error = %error,
+                    skipped_passes = self.skipped_passes,
+                    "placement lease view incomplete; skipping reaper pass without stopping anything"
+                );
+                return Ok(SweepReport {
+                    skipped_incomplete_lease_view: true,
+                    ..SweepReport::default()
+                });
             }
-            Some(result)
-        } else {
-            None
         };
         let now = Instant::now();
         // Baselines for absent groups are useful only as a short pre-creation
@@ -330,23 +370,18 @@ impl<D: DockerReaperControl> Reaper<D> {
                 continue;
             }
 
-            if let Some(lease_result) = &lease_snapshot {
-                let allowed = lease_result
-                    .as_ref()
-                    .ok()
-                    .is_some_and(|(snapshot, holder)| {
-                        snapshot.allows_container(
-                            &base,
-                            &self.config.session_id,
-                            holder,
-                            now_unix_ms(),
-                            self.config
-                                .lease_watch
-                                .as_ref()
-                                .map(|config| config.clock_skew_margin_ms)
-                                .unwrap_or_default(),
-                        )
-                    });
+            if let Some((snapshot, holder)) = &lease_view {
+                let allowed = snapshot.allows_container(
+                    &base,
+                    &self.config.session_id,
+                    holder,
+                    now_unix_ms(),
+                    self.config
+                        .lease_watch
+                        .as_ref()
+                        .map(|config| config.clock_skew_margin_ms)
+                        .unwrap_or_default(),
+                );
                 if !allowed {
                     tracing::warn!(base = %base, "placement lease missing or not local; stopping container group");
                     let stop_report = self.stop_members(&members).await;
@@ -486,7 +521,7 @@ pub fn valid_activity_base(name: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::lease::{LeaseRecordState, LeaseSnapshot};
+    use crate::lease::{LeaseRecordState, ObjectLeaseWatcher};
 
     struct FakeDocker {
         containers: Vec<ContainerSummary>,
@@ -689,11 +724,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn lease_store_failure_fails_closed() {
+    async fn lease_store_failure_skips_pass_without_stopping() {
         let actor = "a".repeat(64);
         let base = format!("workerd-session-class-{actor}");
         let docker = FakeDocker::new(Vec::new());
-        let mut cfg = config(60_000);
+        let mut cfg = config(1_000);
         cfg.lease_watch = Some(lease_config());
         let mut reaper = Reaper::new(docker, cfg, ActivityTracker::default()).with_lease_watcher(
             Box::new(StaticLeaseWatcher {
@@ -702,11 +737,146 @@ mod tests {
             }),
         );
         reaper.initialize().await.unwrap();
+        reaper.docker.containers = vec![
+            container(&base, "running"),
+            container(&format!("{base}-proxy"), "running"),
+            container("app", "running"),
+        ];
+        // Even a group whose inactivity timeout has expired is left alone:
+        // the pass is skipped as a whole.
+        reaper
+            .baselines
+            .insert("app".to_string(), Instant::now() - Duration::from_secs(2));
+
+        let report = reaper.sweep().await.unwrap();
+        assert_eq!(
+            report,
+            SweepReport {
+                skipped_incomplete_lease_view: true,
+                ..SweepReport::default()
+            }
+        );
+        assert!(reaper.docker.stop_calls.is_empty());
+        assert_eq!(reaper.skipped_passes, 1);
+        let report = reaper.sweep().await.unwrap();
+        assert!(report.skipped_incomplete_lease_view);
+        assert!(reaper.docker.stop_calls.is_empty());
+        assert_eq!(reaper.skipped_passes, 2);
+
+        // Once a complete view shows the lease held elsewhere, the group is
+        // stopped on that positive evidence.
+        reaper.lease_watcher = Some(Box::new(StaticLeaseWatcher {
+            snapshot: Some(lease_snapshot("class", "remote")),
+            fail: false,
+        }));
+        let report = reaper.sweep().await.unwrap();
+        assert!(!report.skipped_incomplete_lease_view);
+        assert_eq!(report.stopped, 3);
+        assert_eq!(reaper.skipped_passes, 2);
+    }
+
+    #[tokio::test]
+    async fn object_store_list_error_stops_nothing() {
+        let actor = "a".repeat(64);
+        let base = format!("workerd-session-class-{actor}");
+        let store = Arc::new(of_objstore::MemoryStore::new());
+        store.inject_list_failures(vec![of_objstore::StoreError::unavailable(
+            true,
+            "injected list failure",
+        )]);
+        let docker = FakeDocker::new(Vec::new());
+        let mut cfg = config(60_000);
+        cfg.control = None;
+        cfg.lease_watch = Some(lease_config());
+        let mut reaper = Reaper::new(docker, cfg, ActivityTracker::default())
+            .with_lease_watcher(Box::new(ObjectLeaseWatcher::new(store)));
+        reaper.initialize().await.unwrap();
+        reaper.docker.containers = vec![
+            container(&base, "running"),
+            container(&format!("{base}-proxy"), "running"),
+        ];
+
+        let report = reaper.sweep().await.unwrap();
+        assert!(report.skipped_incomplete_lease_view);
+        assert_eq!(report.stopped, 0);
+        assert!(reaper.docker.stop_calls.is_empty());
+
+        // The injected failure is consumed: the next listing is complete and
+        // shows no placement record for the class, so the group is reaped.
+        let report = reaper.sweep().await.unwrap();
+        assert!(!report.skipped_incomplete_lease_view);
+        assert_eq!(report.stopped, 2);
+    }
+
+    #[tokio::test]
+    async fn lease_view_timeout_skips_pass() {
+        struct HangingLeaseWatcher;
+
+        #[async_trait::async_trait]
+        impl LeaseWatcher for HangingLeaseWatcher {
+            async fn snapshot(&mut self) -> io::Result<LeaseSnapshot> {
+                std::future::pending().await
+            }
+        }
+
+        let actor = "a".repeat(64);
+        let base = format!("workerd-session-class-{actor}");
+        let docker = FakeDocker::new(Vec::new());
+        let mut cfg = config(60_000);
+        cfg.lease_watch = Some(lease_config());
+        let mut reaper = Reaper::new(docker, cfg, ActivityTracker::default())
+            .with_lease_watcher(Box::new(HangingLeaseWatcher));
+        reaper.lease_view_timeout = Duration::from_millis(20);
+        reaper.initialize().await.unwrap();
         reaper.docker.containers = vec![container(&base, "running")];
 
         let report = reaper.sweep().await.unwrap();
-        assert_eq!(report.stopped, 1);
-        assert_eq!(reaper.docker.stop_calls, vec![format!("id-{base}")]);
+        assert!(report.skipped_incomplete_lease_view);
+        assert!(reaper.docker.stop_calls.is_empty());
+        assert_eq!(reaper.skipped_passes, 1);
+    }
+
+    #[tokio::test]
+    async fn complete_view_reaps_expired_and_missing_leases_only() {
+        let actor = "a".repeat(64);
+        let kept = format!("workerd-session-kept-{actor}");
+        let expired = format!("workerd-session-expired-{actor}");
+        let missing = format!("workerd-session-missing-{actor}");
+        let store = Arc::new(of_objstore::MemoryStore::new());
+        let far = u64::MAX / 2;
+        for (class, holder, expires_at_ms) in [("kept", "local", far), ("expired", "local", 1)] {
+            of_objstore::ObjectStore::put(
+                store.as_ref(),
+                &format!("do/{class}/placement"),
+                format!(r#"{{"holder":"{holder}","expires_at_ms":{expires_at_ms}}}"#).as_bytes(),
+            )
+            .await
+            .unwrap();
+        }
+        // Data objects for a class whose lease record is gone.
+        of_objstore::ObjectStore::put(store.as_ref(), "do/missing/3/snap-1.json", b"x")
+            .await
+            .unwrap();
+        let docker = FakeDocker::new(Vec::new());
+        let mut cfg = config(60_000);
+        cfg.control = None;
+        cfg.lease_watch = Some(lease_config());
+        let mut reaper = Reaper::new(docker, cfg, ActivityTracker::default())
+            .with_lease_watcher(Box::new(ObjectLeaseWatcher::new(store)));
+        reaper.initialize().await.unwrap();
+        reaper.docker.containers = vec![
+            container(&kept, "running"),
+            container(&expired, "running"),
+            container(&missing, "running"),
+        ];
+
+        let report = reaper.sweep().await.unwrap();
+        assert!(!report.skipped_incomplete_lease_view);
+        assert_eq!(report.stopped, 2);
+        assert_eq!(
+            reaper.docker.stop_calls,
+            vec![format!("id-{expired}"), format!("id-{missing}")]
+        );
     }
 
     #[tokio::test]

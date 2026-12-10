@@ -216,6 +216,25 @@ pub trait ObjectStore: Send + Sync {
         out.common_prefixes.sort();
         Ok(out)
     }
+    /// Complete delimiter listing for callers that act on the absence of a
+    /// key and therefore need the whole set, never a prefix of it. Returns
+    /// every entry and common prefix under `prefix` with `truncated == false`,
+    /// or an error when the listing holds more than `max_items` items (entries
+    /// plus common prefixes) or the backend could not be paged to the end.
+    /// The default implementation is `list_children` plus that check, which is
+    /// exact for backends whose listing is never truncated (memory, fs);
+    /// paginated backends (S3) override it to keep following continuation
+    /// tokens past their bounded-listing cap.
+    async fn list_children_complete(
+        &self,
+        prefix: &str,
+        delimiter: &str,
+        max_items: usize,
+    ) -> Result<ListChildrenPage, StoreError> {
+        let page = self.list_children(prefix, delimiter).await?;
+        ensure_complete_listing(prefix, &page, max_items)?;
+        Ok(page)
+    }
     /// Delete; a missing object counts as success (idempotent).
     async fn delete(&self, key: &str) -> Result<(), StoreError>;
     /// RV-R31 #5: stream an object to a local file (without holding it all in memory), returning
@@ -277,6 +296,23 @@ pub trait ObjectStore: Send + Sync {
             len: body.len() as u64,
         })
     }
+}
+
+/// Shared check behind [`ObjectStore::list_children_complete`]: a truncated
+/// page or one over `max_items` is an error, never a partial result.
+pub(crate) fn ensure_complete_listing(
+    prefix: &str,
+    page: &ListChildrenPage,
+    max_items: usize,
+) -> Result<(), StoreError> {
+    let items = page.entries.len() + page.common_prefixes.len();
+    if page.truncated || items > max_items {
+        return Err(StoreError::unavailable(
+            false,
+            format!("listing under {prefix:?} is incomplete: more than {max_items} items"),
+        ));
+    }
+    Ok(())
 }
 
 /// Key validity: reject empty, absolute, traversal, control characters (shared by all implementations).
@@ -353,6 +389,27 @@ mod tests {
             assert_eq!(page.entries.len(), 1);
             assert_eq!(page.entries[0].key, "w/top");
             assert!(!page.truncated);
+            Ok::<(), StoreError>(())
+        })
+        .unwrap();
+    }
+
+    /// The default complete listing returns the whole set when it fits and
+    /// errors, rather than returning a partial set, when it does not.
+    #[test]
+    fn default_list_children_complete_is_exact_or_errors() {
+        let store = mem();
+        block_on_store(async {
+            for k in ["d/a/p", "d/b/p", "d/b/q", "d/c/p", "d/top"] {
+                store.put(k, b"x").await?;
+            }
+            let page = store.list_children_complete("d/", "/", 4).await?;
+            assert_eq!(page.common_prefixes, vec!["d/a/", "d/b/", "d/c/"]);
+            assert_eq!(page.entries.len(), 1);
+            assert!(!page.truncated);
+            assert!(store.list_children_complete("d/", "/", 3).await.is_err());
+            store.inject_list_failures(vec![StoreError::unavailable(true, "injected")]);
+            assert!(store.list_children_complete("d/", "/", 4).await.is_err());
             Ok::<(), StoreError>(())
         })
         .unwrap();

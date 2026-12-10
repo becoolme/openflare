@@ -25,6 +25,9 @@ struct MockState {
     /// list behavior: true -> always IsTruncated+token (probes truncation reporting).
     list_forever_truncated: bool,
     list_pages: usize,
+    /// When set, list responses are paginated at this many items (contents
+    /// plus common prefixes) with a continuation token, like real S3.
+    list_page_size: Option<usize>,
 }
 
 fn read_request(
@@ -126,9 +129,15 @@ fn serve(state: Arc<Mutex<MockState>>, listener: TcpListener) {
                      </ListBucketResult>"
                 ));
             } else {
-                xml.push_str("false</IsTruncated>");
-                let mut cps = Vec::new();
-                for (k, v) in st.objects.range(pfx.clone()..) {
+                // (key, Some(size)) for an object, (prefix, None) for a
+                // folded common prefix, in key order like S3. The mock's
+                // continuation token is the last item it returned; keys
+                // folded into a returned prefix are skipped on resume.
+                let resume = qp("continuation-token");
+                let limit = st.list_page_size.unwrap_or(usize::MAX);
+                let start = resume.clone().unwrap_or_else(|| pfx.clone());
+                let mut items: Vec<(String, Option<usize>)> = Vec::new();
+                for (k, v) in st.objects.range(start..) {
                     if !k.starts_with(pfx.as_str()) {
                         break;
                     }
@@ -137,25 +146,50 @@ fn serve(state: Arc<Mutex<MockState>>, listener: TcpListener) {
                             continue;
                         }
                     }
-                    let rest = &k[pfx.len()..];
-                    if let Some(d) = &delim {
-                        if let Some(i) = rest.find(d.as_str()) {
-                            cps.push(format!("{}{}", pfx, &rest[..i + d.len()]));
+                    if let Some(r) = &resume {
+                        if k.as_str() <= r.as_str() || k.starts_with(r.as_str()) {
                             continue;
                         }
                     }
-                    xml.push_str(&format!(
-                        "<Contents><Key>{k}</Key><Size>{}</Size></Contents>",
-                        v.len()
-                    ));
+                    let rest = &k[pfx.len()..];
+                    let item = match delim
+                        .as_ref()
+                        .and_then(|d| rest.find(d.as_str()).map(|i| (d, i)))
+                    {
+                        Some((d, i)) => (format!("{}{}", pfx, &rest[..i + d.len()]), None),
+                        None => (k.clone(), Some(v.len())),
+                    };
+                    // Keys under one folded prefix are contiguous.
+                    if items.last().map(|(last, _)| last) != Some(&item.0) {
+                        items.push(item);
+                    }
+                    // One extra item tells whether another page follows.
+                    if items.len() > limit {
+                        break;
+                    }
                 }
-                cps.sort();
-                cps.dedup();
-                for cp in cps {
-                    xml.push_str(&format!(
-                        "<CommonPrefixes><Prefix>{cp}</Prefix></CommonPrefixes>"
-                    ));
+                let more = items.len() > limit;
+                items.truncate(limit);
+                let mut body = String::new();
+                let mut last = None;
+                for (k, size) in items {
+                    match size {
+                        Some(size) => body.push_str(&format!(
+                            "<Contents><Key>{k}</Key><Size>{size}</Size></Contents>"
+                        )),
+                        None => body.push_str(&format!(
+                            "<CommonPrefixes><Prefix>{k}</Prefix></CommonPrefixes>"
+                        )),
+                    }
+                    last = Some(k);
                 }
+                match (more, last) {
+                    (true, Some(last)) => xml.push_str(&format!(
+                        "true</IsTruncated><NextContinuationToken>{last}</NextContinuationToken>"
+                    )),
+                    _ => xml.push_str("false</IsTruncated>"),
+                }
+                xml.push_str(&body);
                 xml.push_str("</ListBucketResult>");
             }
             drop(st);
@@ -200,12 +234,16 @@ fn store_at(addr: std::net::SocketAddr) -> S3Store {
 }
 
 fn spawn_mock(list_forever_truncated: bool) -> (S3Store, Arc<Mutex<MockState>>) {
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let addr = listener.local_addr().unwrap();
-    let state = Arc::new(Mutex::new(MockState {
+    spawn_mock_with(MockState {
         list_forever_truncated,
         ..Default::default()
-    }));
+    })
+}
+
+fn spawn_mock_with(state: MockState) -> (S3Store, Arc<Mutex<MockState>>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let state = Arc::new(Mutex::new(state));
     let st = state.clone();
     std::thread::spawn(move || serve(st, listener));
     (store_at(addr), state)
@@ -394,6 +432,73 @@ fn list_after_sends_start_after_cursor() {
         path.contains("start-after="),
         "start-after must be on the wire: {path}"
     );
+}
+
+/// Seeds `n` classes as `do/c{i:06}/placement` plus one data object each, so a
+/// delimiter listing of `do/` yields exactly `n` common prefixes.
+fn seed_classes(state: &Arc<Mutex<MockState>>, n: usize) {
+    let mut st = state.lock().unwrap();
+    for i in 0..n {
+        st.objects
+            .insert(format!("do/c{i:06}/placement"), b"{}".to_vec());
+        st.objects
+            .insert(format!("do/c{i:06}/1/snap-1.json"), b"x".to_vec());
+    }
+}
+
+/// A complete listing keeps following continuation tokens past the bounded
+/// listing's 64-page / 65,536-item cap and returns every item, where the
+/// bounded `list_children` reports truncation at that cap.
+#[test]
+fn list_children_complete_pages_past_the_bounded_cap() {
+    const CLASSES: usize = 70_000;
+    let (store, state) = spawn_mock_with(MockState {
+        list_page_size: Some(1000),
+        ..Default::default()
+    });
+    seed_classes(&state, CLASSES);
+
+    let bounded = block(store.list_children("do/", "/")).unwrap();
+    assert!(bounded.truncated, "bounded listing must surface truncation");
+    assert_eq!(bounded.common_prefixes.len(), 64 * 1000);
+
+    state.lock().unwrap().list_pages = 0;
+    let page = block(store.list_children_complete("do/", "/", 100_000)).unwrap();
+    assert!(!page.truncated);
+    assert_eq!(page.common_prefixes.len(), CLASSES);
+    assert_eq!(page.common_prefixes[0], "do/c000000/");
+    assert_eq!(
+        page.common_prefixes[CLASSES - 1],
+        format!("do/c{:06}/", CLASSES - 1)
+    );
+    assert!(page.entries.is_empty());
+    assert_eq!(state.lock().unwrap().list_pages, CLASSES / 1000);
+}
+
+/// More than one page, exactly at the limit: complete. One past it: an
+/// error, never a partial set.
+#[test]
+fn list_children_complete_errors_past_its_limit() {
+    let (store, state) = spawn_mock_with(MockState {
+        list_page_size: Some(2),
+        ..Default::default()
+    });
+    seed_classes(&state, 5);
+
+    let page = block(store.list_children_complete("do/", "/", 5)).unwrap();
+    assert!(!page.truncated);
+    assert_eq!(page.common_prefixes.len(), 5);
+    assert_eq!(state.lock().unwrap().list_pages, 3);
+
+    assert!(block(store.list_children_complete("do/", "/", 4)).is_err());
+}
+
+/// A backend that never stops answering "truncated" yields an error from the
+/// complete listing instead of the items seen so far.
+#[test]
+fn list_children_complete_errors_on_endless_truncation() {
+    let (store, _state) = spawn_mock(true);
+    assert!(block(store.list_children_complete("k-", "/", 10)).is_err());
 }
 
 /// RV-R71: an S3 that always returns 503; returns the request counter.
