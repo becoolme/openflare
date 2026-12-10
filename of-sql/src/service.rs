@@ -9,8 +9,11 @@
 //! `x-of-epoch`/`x-of-seq` are never read before the signature verifies -- these two values are only
 //! trusted after authentication (wire.rs `trusted_ctx_from_headers`).
 //!
-//! Replay: writes replayed with the same signature inside the window are caught by `_of_dedup`(epoch,seq); read
-//! replays are acceptable (documented). Body length is checked before reading, and oversize is rejected outright -- guards against
+//! Replay: writes replayed with the same signature inside the window are caught by `_of_dedup`(epoch,seq).
+//! Read-only batches are not recorded in the ledger at all (the engine
+//! skips the ledger row, the commit and the persist for them), so a read
+//! replay simply re-executes against current data. Body length is checked
+//! before reading, and oversize is rejected outright -- guards against
 //! unauthenticated large bodies eating memory; auth failures count as `outcome="unauthorized"`.
 
 use axum::http::{HeaderMap, Method};

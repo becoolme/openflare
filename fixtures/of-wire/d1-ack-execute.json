@@ -10,7 +10,7 @@
           "rows_read": 0,
           "rows_written": 0,
           "served_by": "of-sql",
-          "size_after": 16384
+          "size_after": 20480
         },
         "results": [],
         "success": true
