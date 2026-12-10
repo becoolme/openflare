@@ -2621,6 +2621,10 @@ pub fn app(state: AppState) -> Router {
         // T37b-r6: the release handler/op matcher was already in place (r5),
         // only the route was never mounted -> axum 404 -> client Transport -- fixed here.
         .route("/queues/{id}/release", post(queue_handler))
+        // The dispatcher's idle probe (read-only, no commit). Without this
+        // mount the client gets an axum 404 and falls back to claiming every
+        // tick, which reintroduces idle lease writes.
+        .route("/queues/{id}/backlog", post(queue_handler))
         .route("/queues/{id}/dead-letter", post(queue_handler))
         .route(
             "/queues/{id}/metrics",
@@ -2726,6 +2730,7 @@ async fn queue_handler(State(state): State<AppState>, request: axum::extract::Re
         Some("ack") => "ack",
         Some("retry") => "retry",
         Some("release") => "release",
+        Some("backlog") => "backlog",
         Some("dead-letter") => "dead-letter",
         _ => "bad_op",
     };

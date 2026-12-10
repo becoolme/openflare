@@ -3608,10 +3608,38 @@ mod tests {
         let exp = chrono::Utc::now() + chrono::Duration::minutes(10);
 
         // 1) dispatcher claim -> dispatch lease CAS persisted to disk (production wire+auth).
+        //    Hold the lease with real work: an idle queue deliberately probes
+        //    the backlog and takes no lease, so seed one message before the
+        //    first tick.
+        client
+            .call(
+                QID,
+                "send",
+                &json!({"messages":[
+                    {"id": "boot-1", "body": "626f6f74", "contentType": "text"}
+                ]}),
+            )
+            .await
+            .expect("seed boot-1");
         let out = d
             .tick(Some(&desired), Some(exp), &assigns, chrono::Utc::now())
             .await;
         assert_eq!(out.lease_held, 1, "first claim must acquire dispatch lease");
+        // Let the boot delivery dispatch and settle before the restart so it
+        // cannot be counted again in step 4. The batch waits for the batch
+        // timeout, so keep ticking until the invoker runs.
+        let settle_deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while inv.calls.load(Ordering::Relaxed) == 0 {
+            assert!(
+                std::time::Instant::now() < settle_deadline,
+                "boot message was never dispatched"
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            d.tick(Some(&desired), Some(exp), &assigns, chrono::Utc::now())
+                .await;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let delivered_before_restart = inv.calls.load(Ordering::Relaxed);
 
         // 2) SIGTERM (e2e `restart of-sql`) -- ticks within the shutdown window may
         //    fail, but after the process recovers the dispatcher must continue and not hang.
@@ -3649,7 +3677,7 @@ mod tests {
                 .tick(Some(&desired), Some(exp), &assigns, chrono::Utc::now())
                 .await;
             claimed += out.claimed;
-            if inv.calls.load(Ordering::Relaxed) >= 1 {
+            if inv.calls.load(Ordering::Relaxed) > delivered_before_restart {
                 break;
             }
             assert!(
