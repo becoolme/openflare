@@ -24,7 +24,9 @@
 
 use crate::artifact::{sha256_hex, ArtifactError, BundleCache, BundleSource};
 use crate::endpoint::WorkerEndpoint;
-use crate::render_inputs::{inputs_material, RenderInputsProvider};
+use crate::render_inputs::{
+    inputs_material_for, tenant_render_inputs, RenderInputs, RenderInputsProvider,
+};
 use crate::spec::{ResourceLimits, TenantLaunchSpec};
 use crate::supervisor::TenantAssembler;
 use of_config::{render_tenant_config, EmbedKind, RuntimeParams, TenantRenderInput, VersionBundle};
@@ -106,7 +108,7 @@ pub struct Assembler {
     /// synced and `Some(Err)` = the registry failed: with isolation
     /// configured either way every tenant fails closed.
     tenant_uids: std::sync::Mutex<Option<Result<of_securefs::UidAllocation, String>>>,
-    /// T17/F1: hot render inputs (vars + secrets), re-read per
+    /// T17/F1: hot render inputs (vars + secrets), loaded once per
     /// converge — never a startup snapshot.
     inputs: Arc<dyn RenderInputsProvider>,
     /// T21: assets materializer — absent means ASSETS bindings fail
@@ -354,7 +356,7 @@ impl Assembler {
         };
         match &verdict {
             Ok(allocation) if !allocation.exhausted.is_empty() => {
-                crate::metrics::registry().inc(
+                crate::metrics::registry().set(
                     "of_host_isolation_uid_refusals",
                     &[],
                     allocation.exhausted.len() as f64,
@@ -364,9 +366,14 @@ impl Assembler {
                     "isolation uid range full — refusing tenants that hold no uid"
                 );
             }
-            Ok(_) => {}
+            Ok(_) => {
+                // Gauge, not an ever-growing counter: report the
+                // CURRENT refusal count on every converge so an alert
+                // reflects the desired set, not process uptime.
+                crate::metrics::registry().set("of_host_isolation_uid_refusals", &[], 0.0);
+            }
             Err(error) => {
-                crate::metrics::registry().inc(
+                crate::metrics::registry().set(
                     "of_host_isolation_uid_refusals",
                     &[],
                     tenant_ids.len() as f64,
@@ -420,26 +427,29 @@ impl Assembler {
     /// failure makes the fingerprint uncomputable and converge fails
     /// closed (`render-inputs-unavailable`), never a stale digest.
     fn fingerprint(&self, tenant_id: Option<&str>) -> Result<String, AssembleError> {
-        let mut inputs = self.inputs.load().inspect_err(|_| {
+        let inputs = self.inputs.load().inspect_err(|_| {
             crate::metrics::registry().inc("of_host_render_inputs_unavailable", &[], 1.0);
         })?;
-        if let Some(tenant_id) = tenant_id {
-            inputs.vars.retain(|id, _| id == tenant_id);
-            inputs.secrets.retain(|id, _| id == tenant_id);
-        }
-        Ok(match &self.mode {
+        Ok(self.fingerprint_from(&inputs, tenant_id))
+    }
+
+    /// Fingerprint over an already loaded snapshot — the converge
+    /// loads the union once per tick and reuses it for every tenant
+    /// (and for the one tenant that actually assembles).
+    fn fingerprint_from(&self, inputs: &RenderInputs, tenant_id: Option<&str>) -> String {
+        match &self.mode {
             #[cfg(feature = "dev-stub")]
             EmitMode::StubJson => {
                 // The stub has no config text — but its injected env
                 // comes from the same inputs, so the fingerprint must
                 // still turn over on any var/secret change.
                 let mut material = b"stub-v1".to_vec();
-                inputs_material(&inputs, &self.secret_pepper, &mut material);
+                inputs_material_for(inputs, tenant_id, &self.secret_pepper, &mut material);
                 sha256_hex(&material)
             }
             EmitMode::Capnp { params } => {
                 let mut material = b"v1".to_vec();
-                inputs_material(&inputs, &self.secret_pepper, &mut material);
+                inputs_material_for(inputs, tenant_id, &self.secret_pepper, &mut material);
                 let mut system: Vec<_> = params
                     .system_workers
                     .iter()
@@ -515,7 +525,7 @@ impl Assembler {
                 }
                 sha256_hex(&material)
             }
-        })
+        }
     }
 
     fn fetch_bundle(&self, digest: &str) -> Result<VersionBundle, AssembleError> {
@@ -538,6 +548,18 @@ impl TenantAssembler for Assembler {
         self.fingerprint(Some(tenant_id))
     }
 
+    fn load_render_inputs(&self) -> Result<Option<RenderInputs>, AssembleError> {
+        Ok(Some(self.inputs.load()?))
+    }
+
+    fn tenant_params_fingerprint_with(
+        &self,
+        tenant_id: &str,
+        inputs: &RenderInputs,
+    ) -> Result<String, AssembleError> {
+        Ok(self.fingerprint_from(inputs, Some(tenant_id)))
+    }
+
     fn sweep_assets(
         &self,
         keep: &std::collections::BTreeMap<String, std::collections::BTreeSet<String>>,
@@ -551,17 +573,47 @@ impl TenantAssembler for Assembler {
         revision: u64,
         generation: u64,
     ) -> Result<TenantLaunchSpec, AssembleError> {
+        let inputs = self.inputs.load().inspect_err(|_| {
+            crate::metrics::registry().inc("of_host_render_inputs_unavailable", &[], 1.0);
+        })?;
+        self.assemble_with_loaded_inputs(tenant, revision, generation, &inputs)
+    }
+
+    fn assemble_with_inputs(
+        &self,
+        tenant: &TenantDesired,
+        revision: u64,
+        generation: u64,
+        inputs: &RenderInputs,
+    ) -> Result<TenantLaunchSpec, AssembleError> {
+        self.assemble_with_loaded_inputs(tenant, revision, generation, inputs)
+    }
+}
+
+impl Assembler {
+    /// Assemble one generation from a render-input snapshot already
+    /// loaded by the converge. Only this tenant's slice reaches the
+    /// renderer, so assembling N tenants does not clone N copies of
+    /// every other tenant's vars and secrets.
+    fn assemble_with_loaded_inputs(
+        &self,
+        tenant: &TenantDesired,
+        revision: u64,
+        generation: u64,
+        inputs: &RenderInputs,
+    ) -> Result<TenantLaunchSpec, AssembleError> {
         if tenant.workers.is_empty() {
             return Err(AssembleError::Io(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "tenant has no workers",
             )));
         }
+        let inputs = tenant_render_inputs(inputs, &tenant.tenant_id);
         let seg = of_securefs::segment_encode(&tenant.tenant_id);
         let gen_dir = self.work_root.join(&seg).join(format!("gen-{generation}"));
         of_securefs::ensure_secure_dir(&gen_dir).map_err(AssembleError::Io)?;
 
-        let built = self.assemble_after_dir(tenant, revision, generation, &gen_dir);
+        let built = self.assemble_after_dir(tenant, revision, generation, &gen_dir, &inputs);
         match built {
             Ok(spec) => Ok(spec),
             Err(error) => {
@@ -573,9 +625,7 @@ impl TenantAssembler for Assembler {
             }
         }
     }
-}
 
-impl Assembler {
     /// Assemble body once `gen_dir` exists — kept on the inherent
     /// impl (trait impls cannot carry extra methods).
     fn assemble_after_dir(
@@ -584,6 +634,7 @@ impl Assembler {
         revision: u64,
         generation: u64,
         gen_dir: &std::path::Path,
+        inputs: &RenderInputs,
     ) -> Result<TenantLaunchSpec, AssembleError> {
         // Per-worker quotas: a cell whose workerd has no `limits`
         // enforcement must never host a tenant that declared one. The
@@ -616,14 +667,15 @@ impl Assembler {
 
         let mut spec = match &self.mode {
             #[cfg(feature = "dev-stub")]
-            EmitMode::StubJson => self.assemble_stub(tenant, generation, gen_dir)?,
+            EmitMode::StubJson => self.assemble_stub(tenant, generation, gen_dir, inputs)?,
             EmitMode::Capnp { params } => {
-                self.assemble_capnp(tenant, revision, params, generation, gen_dir)?
+                self.assemble_capnp(tenant, revision, params, generation, gen_dir, inputs)?
             }
         };
         // Spec digest: semantic fingerprint of the tenant fragment +
-        // params + FRESH inputs, generation-path independent.
-        spec.config_digest = spec_fingerprint(tenant, &self.fingerprint(Some(&tenant.tenant_id))?);
+        // params + FRESH inputs, generation-path independent. `inputs`
+        // is this tenant's slice, so no further filtering is needed.
+        spec.config_digest = spec_fingerprint(tenant, &self.fingerprint_from(inputs, None));
         Ok(spec)
     }
 
@@ -740,6 +792,7 @@ impl Assembler {
         tenant: &TenantDesired,
         generation: u64,
         gen_dir: &std::path::Path,
+        inputs: &RenderInputs,
     ) -> Result<TenantLaunchSpec, AssembleError> {
         // T15/B2: the stub path honors the same artifact contract as
         // capnp — every declared `artifactDigest` must be fetched and
@@ -789,9 +842,6 @@ impl Assembler {
         // `spec.env` (env-only, identical `OF_S_*` names), and vars
         // are injected as `OF_VAR_<binding>` so dev/smoke tests can
         // observe them (values never enter the stub config file).
-        let inputs = self.inputs.load().inspect_err(|_| {
-            crate::metrics::registry().inc("of_host_render_inputs_unavailable", &[], 1.0);
-        })?;
         let env = of_config::resolve_tenant_env(tenant, &inputs.vars, &inputs.secrets)
             .map_err(AssembleError::Render)?;
         let mut spec_env = std::collections::BTreeMap::new();
@@ -876,6 +926,7 @@ impl Assembler {
         params: &RuntimeParams,
         generation: u64,
         gen_dir: &std::path::Path,
+        inputs: &RenderInputs,
     ) -> Result<TenantLaunchSpec, AssembleError> {
         let socket_dir = gen_dir.join("sock");
         of_securefs::ensure_secure_dir(&socket_dir).map_err(AssembleError::Io)?;
@@ -905,11 +956,8 @@ impl Assembler {
 
         // T17/F1: vars/secrets come from the provider's FRESH load —
         // the startup snapshot is never consulted at render time.
-        let inputs = self.inputs.load().inspect_err(|_| {
-            crate::metrics::registry().inc("of_host_render_inputs_unavailable", &[], 1.0);
-        })?;
         let mut params = params.clone();
-        params.vars = inputs.vars;
+        params.vars = inputs.vars.clone();
         // Worker logs: register this tenant's workers (the hub only
         // accepts known workers) and its secret VALUES for redaction
         // before anything is stored. Re-run on every assemble so a
@@ -928,7 +976,7 @@ impl Assembler {
                 pepper: hub.pepper().to_string(),
             };
         }
-        params.secrets = inputs.secrets;
+        params.secrets = inputs.secrets.clone();
         params.socket_dir = socket_dir
             .to_str()
             .ok_or_else(|| {

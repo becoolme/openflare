@@ -235,6 +235,10 @@ fn declare_all(r: &Registry) {
         "of_host_render_inputs_unavailable",
         "Assembles failed on render-inputs load.",
     );
+    r.declare_gauge(
+        "of_host_isolation_uid_refusals",
+        "Desired tenants the uid registry could not assign a uid to on the last converge (range full or registry unusable).",
+    );
     r.declare_gauge("of_host_build_info", "Build info.");
     r.declare_counter(
         "process_cpu_seconds_total",
@@ -1022,6 +1026,17 @@ pub fn router(reg: Arc<TenantRegistry>) -> axum::Router {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn isolation_refusal_metric_is_an_exported_gauge() {
+        // Issue #396: the refusal series is a current-state gauge, and
+        // an undeclared metric never reaches the exposition at all.
+        let text = super::registry().render();
+        assert!(
+            text.contains("# TYPE of_host_isolation_uid_refusals gauge"),
+            "isolation refusal guard missing/wrong type"
+        );
+    }
+
     #[test]
     fn geoip_series_are_exported() {
         // The sync/reload path records these names — undeclared they
