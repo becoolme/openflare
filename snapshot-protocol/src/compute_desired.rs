@@ -3257,12 +3257,15 @@ impl WorkerDesired {
 
     /// P3c-1: DO class declaration -- class_name is a JS identifier and unique within a worker,
     /// `uniqueKey` is exactly 64 lowercase hex chars (a shape constraint of the server-side HMAC derivation,
-    /// the derivation itself happens in the control plane / standalone pack), bounded capacity.
+    /// the derivation itself happens in the control plane / standalone pack) and unique within
+    /// the worker too: two classes sharing one `uniqueKey` would share one storage directory
+    /// (cross-class data exposure), bounded capacity.
     fn validate_do_classes(&self) -> Result<(), DesiredError> {
         if self.durable_object_classes.len() > MAX_DO_CLASSES_PER_WORKER {
             return Err(DesiredError::Capacity("durableObjectClasses"));
         }
         let mut seen = HashSet::new();
+        let mut seen_keys = HashSet::new();
         for class in &self.durable_object_classes {
             if !valid_binding_name(&class.class_name) {
                 return Err(DesiredError::Identifier("durableObjectClasses.className"));
@@ -3272,6 +3275,9 @@ impl WorkerDesired {
             }
             if !is_lower_hex(&class.unique_key, 64) {
                 return Err(DesiredError::Digest("durableObjectClasses.uniqueKey"));
+            }
+            if !seen_keys.insert(&class.unique_key) {
+                return Err(DesiredError::Duplicate("durableObjectClasses.uniqueKey"));
             }
             if let Some(src) = &class.from_worker_id {
                 if !valid_identifier(src, MAX_IDENTIFIER_LEN) {
@@ -4872,7 +4878,21 @@ mod tests {
             );
         }
 
-        // 8. binding className malformed.
+        // 8. duplicate uniqueKeys under distinct class names — two
+        // classes would share one storage directory (cross-class data
+        // exposure), so the key must be unique per worker just like
+        // the class name.
+        let mut v = valid_payload();
+        v["tenants"][0]["workers"][0]["durableObjectClasses"] = json!([
+            {"className":"C","uniqueKey":key64,"enableSql":true},
+            {"className":"D","uniqueKey":key64,"enableSql":false}
+        ]);
+        assert_eq!(
+            desired(&v).unwrap().validate(),
+            Err(DesiredError::Duplicate("durableObjectClasses.uniqueKey"))
+        );
+
+        // 9. binding className malformed.
         let mut v = valid_payload();
         declare(&mut v, 0, "Counter");
         bind(

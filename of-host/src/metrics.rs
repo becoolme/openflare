@@ -3,10 +3,13 @@
 //! cron trigger) — never from worker-reported data.
 //!
 //! Label discipline (enforced by construction):
-//! - `worker_id`/`tenant_id`: platform ids from the signed desired —
-//!   never worker names, Host headers or request data. Series are
-//!   capped per metric by [`of_metrics::MAX_SERIES_PER_METRIC`] and
-//!   fold into `worker_id="_overflow"` beyond the cap.
+//! - `worker_id`/`tenant_id` (and their `worker`/`tenant` aliases):
+//!   platform ids from the signed desired — never worker names, Host
+//!   headers or request data. Series are capped per metric by
+//!   [`of_metrics::MAX_SERIES_PER_METRIC`] and every identity label
+//!   folds into `_overflow` beyond the cap. Series belonging to a
+//!   deleted tenant/worker are removed ([`forget_tenant`]/
+//!   [`forget_worker`]) rather than leaking for the process lifetime.
 //! - `status_class`/`outcome`/`reason`/`binding_type`: fixed enums.
 //! - No path, hostname, method or body labels anywhere.
 
@@ -30,6 +33,26 @@ pub fn registry() -> Arc<Registry> {
             Arc::new(r)
         })
         .clone()
+}
+
+/// Forget every series labelled with this tenant (both the `tenant`
+/// and `tenant_id` spellings, all metrics). Called on
+/// tombstone-authorized tenant deletion; a tenant id that later
+/// returns recreates its series from zero (a normal Prometheus
+/// counter reset).
+pub fn forget_tenant(tenant_id: &str) {
+    let r = registry();
+    r.remove_label_value("tenant", tenant_id);
+    r.remove_label_value("tenant_id", tenant_id);
+}
+
+/// Forget every series labelled with this worker (both `worker_id`
+/// and `worker` spellings, all metrics). Called on
+/// tombstone-authorized worker deletion.
+pub fn forget_worker(worker_id: &str) {
+    let r = registry();
+    r.remove_label_value("worker_id", worker_id);
+    r.remove_label_value("worker", worker_id);
 }
 
 fn declare_all(r: &Registry) {
@@ -234,6 +257,10 @@ fn declare_all(r: &Registry) {
     r.declare_counter(
         "of_host_render_inputs_unavailable",
         "Assembles failed on render-inputs load.",
+    );
+    r.declare_gauge(
+        "of_host_isolation_uid_refusals",
+        "Desired tenants the uid registry could not assign a uid to on the last converge (range full or registry unusable).",
     );
     r.declare_gauge("of_host_build_info", "Build info.");
     r.declare_counter(
@@ -858,10 +885,46 @@ impl<B: http_body::Body + Unpin> http_body::Body for CountedBody<B> {
 
 // ================= scrape-time collectors =================
 
+/// Per-tenant gauges owned by [`collect_state`] (label `tenant_id`).
+/// When a tenant disappears from the registry its series are removed
+/// outright so they cannot leak stale values or pin cap slots.
+const TENANT_STATE_GAUGES: &[&str] = &[
+    "of_host_ready",
+    "of_tenant_cpu_seconds_total",
+    "of_tenant_memory_rss_bytes",
+    "of_tenant_runaway_last_verdict",
+    "of_host_tenant_hibernated_seconds",
+    "of_host_tenant_last_wake_seconds",
+    "of_host_tenant_idle_window_seconds",
+    "of_host_tenant_wake_budget",
+];
+
+/// Tenant ids seen by the previous [`collect_state`] scrape — the
+/// diff against the current set identifies vanished tenants.
+static PREVIOUS_TENANTS: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<String>>> =
+    std::sync::OnceLock::new();
+
 /// Refresh the gauge-shaped metrics that must be sampled at scrape
 /// time: tenant readiness, process count, per-tenant CPU/RSS.
 pub fn collect_state(reg: &Arc<TenantRegistry>) {
     let r = registry();
+    // Vanished tenants: remove their state gauges (counters are
+    // untouched — a stopped-but-retained tenant may return, and its
+    // tombstone purge forgets those explicitly).
+    let current: std::collections::HashSet<String> = reg.tenant_ids().into_iter().collect();
+    let vanished: Vec<String> = {
+        let prev = PREVIOUS_TENANTS
+            .get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()));
+        let mut prev = prev.lock().unwrap_or_else(|e| e.into_inner());
+        let gone: Vec<String> = prev.difference(&current).cloned().collect();
+        *prev = current;
+        gone
+    };
+    for id in &vanished {
+        for name in TENANT_STATE_GAUGES {
+            r.remove_matching(name, "tenant_id", id);
+        }
+    }
     let mut running = 0f64;
     for id in reg.tenant_ids() {
         let Some(rt) = reg.get(&id) else { continue };
@@ -1022,6 +1085,17 @@ pub fn router(reg: Arc<TenantRegistry>) -> axum::Router {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn isolation_refusal_metric_is_an_exported_gauge() {
+        // Issue #396: the refusal series is a current-state gauge, and
+        // an undeclared metric never reaches the exposition at all.
+        let text = super::registry().render();
+        assert!(
+            text.contains("# TYPE of_host_isolation_uid_refusals gauge"),
+            "isolation refusal guard missing/wrong type"
+        );
+    }
+
     #[test]
     fn geoip_series_are_exported() {
         // The sync/reload path records these names — undeclared they

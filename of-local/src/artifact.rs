@@ -557,6 +557,7 @@ fn build_artifact_bytes(
     let validation_do_ctx = worker_pkg::DoPackCtx {
         pepper: [0x5a; 32],
         prior_classes: &[],
+        deleted_unique_keys: &[],
     };
     let packed = worker_pkg::assemble(
         g,

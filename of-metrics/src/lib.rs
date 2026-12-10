@@ -4,10 +4,21 @@
 //! Design rules enforced here:
 //! - **Bounded cardinality**: label *names* are compile-time string
 //!   literals at call sites; each metric name caps at
-//!   [`MAX_SERIES_PER_METRIC`] distinct label sets — beyond that the
-//!   series folds into `worker_id="_overflow"` (or `tenant_id`/`_other`
-//!   when the name lacks a worker label) and the process overflow
-//!   counter increments once per folded series creation.
+//!   [`MAX_SERIES_PER_METRIC`] distinct label sets — beyond that every
+//!   identity label ([`IDENTITY_LABELS`]: `tenant`, `worker_id`,
+//!   `queue`, ...) in the label set folds to `_overflow` while bounded
+//!   enum labels (e.g. `reason`) are preserved, so the overflow series
+//!   stay bounded by the enum product. A label set with no identity
+//!   label folds *every* value to `_overflow`, so no label name can
+//!   bypass the cap. The process overflow counter increments once per
+//!   folded series creation. Folding is a pure function of the label
+//!   set, so repeated overflow calls resolve their folded series under
+//!   the read lock (per-metric counts are maintained incrementally —
+//!   no registry-wide scan, no write lock, no unbounded alias cache).
+//! - **Series removal**: [`Registry::remove_series`],
+//!   [`Registry::remove_matching`] and
+//!   [`Registry::remove_label_value`] delete stale series (deleted
+//!   tenants/workers/queues/databases) and free their cap slots.
 //! - **Fixed buckets** — no summaries.
 //! - Label values are escaped on encode (`\`, `"`, newline).
 //!
@@ -24,6 +35,36 @@ use std::sync::{RwLock, RwLockReadGuard};
 /// Distinct series allowed per metric name before folding to
 /// `_overflow` (per B12 cardinality budget).
 pub const MAX_SERIES_PER_METRIC: usize = 1024;
+
+/// Label value every identity label folds to once a metric hits
+/// [`MAX_SERIES_PER_METRIC`].
+pub const OVERFLOW_LABEL_VALUE: &str = "_overflow";
+
+/// Label names whose values identify one tenant/worker/queue/
+/// database/... and therefore fold to [`OVERFLOW_LABEL_VALUE`] when
+/// the per-metric cap is hit. All identity labels present in a label
+/// set fold together (e.g. `{tenant, worker_id}` folds both), while
+/// bounded enum labels (`reason`, `outcome`, ...) are preserved.
+/// Callers must only use names from this list for unbounded identity
+/// values; a label set with none of these names folds every value, so
+/// an unlisted identity name still cannot bypass the cap.
+pub const IDENTITY_LABELS: &[&str] = &[
+    "tenant",
+    "tenant_id",
+    "worker",
+    "worker_id",
+    "queue",
+    "bucket",
+    "database",
+    "database_id",
+    "dataset",
+    "container_id",
+    "class",
+];
+
+fn is_identity_label(name: &str) -> bool {
+    IDENTITY_LABELS.contains(&name)
+}
 
 pub mod sys;
 
@@ -164,13 +205,54 @@ struct MetricMeta {
     buckets: Option<&'static [f64]>,
 }
 
+/// Live series plus the per-metric series count, under one lock so
+/// the cap check is O(1) (no scan of every key) and removal keeps the
+/// count exact.
+struct SeriesState {
+    /// Live series keyed by (metric, sorted labels).
+    series: HashMap<Key, Series>,
+    /// Series per metric name; mirrors `series` grouped by metric.
+    counts: HashMap<&'static str, usize>,
+}
+
+impl SeriesState {
+    fn insert(&mut self, key: Key, series: Series) {
+        if self.series.insert(key.clone(), series).is_none() {
+            *self.counts.entry(key.metric).or_insert(0) += 1;
+        }
+    }
+
+    fn remove_key(&mut self, key: &Key) -> bool {
+        if self.series.remove(key).is_none() {
+            return false;
+        }
+        match self.counts.get_mut(&key.metric) {
+            Some(c) if *c > 1 => *c -= 1,
+            _ => {
+                self.counts.remove(&key.metric);
+            }
+        }
+        true
+    }
+
+    /// Remove every series matching `pred`; returns how many went.
+    fn remove_matching_keys<F: Fn(&Key) -> bool>(&mut self, pred: F) -> usize {
+        let keys: Vec<Key> = self.series.keys().filter(|k| pred(k)).cloned().collect();
+        let n = keys.len();
+        for k in &keys {
+            self.remove_key(k);
+        }
+        n
+    }
+}
+
 /// The process-wide metric store. One `Registry` per process; share
 /// via `Arc` or a `static`.
 pub struct Registry {
     /// `# HELP`/`# TYPE` declarations by metric name.
     decls: RwLock<HashMap<&'static str, MetricMeta>>,
-    /// Live series keyed by (metric, sorted labels).
-    series: RwLock<HashMap<Key, Series>>,
+    /// Live series keyed by (metric, sorted labels), with counts.
+    series: RwLock<SeriesState>,
     /// `<overflow_metric>` count — folded series creations.
     overflow: AtomicU64,
     /// Name of the overflow counter metric (e.g.
@@ -187,7 +269,10 @@ impl Registry {
     pub fn new(overflow_metric: &'static str) -> Self {
         Self {
             decls: RwLock::new(HashMap::new()),
-            series: RwLock::new(HashMap::new()),
+            series: RwLock::new(SeriesState {
+                series: HashMap::new(),
+                counts: HashMap::new(),
+            }),
             overflow: AtomicU64::new(0),
             overflow_metric,
             const_labels: RwLock::new(Vec::new()),
@@ -270,19 +355,21 @@ impl Registry {
         Key { metric, labels: ls }
     }
 
-    /// Fold `labels` when the metric's series cap is hit: collapse the
-    /// identity label to `_overflow`.
-    fn folded(key: Key) -> Key {
-        let mut folded = false;
+    /// Fold `key` when the metric's series cap is hit: every identity
+    /// label collapses to `_overflow` (bounded enum labels keep their
+    /// values). With no identity label at all, every value folds, so
+    /// the result is never the original key unless the label set is
+    /// empty (only one such series can exist anyway).
+    fn folded(key: &Key) -> Key {
+        let has_identity = key.labels.iter().any(|(k, _)| is_identity_label(k));
         let labels = key
             .labels
-            .into_iter()
+            .iter()
             .map(|(k, v)| {
-                if !folded && (k == "worker_id" || k == "tenant_id") {
-                    folded = true;
-                    (k, "_overflow".to_string())
+                if has_identity && !is_identity_label(k) {
+                    (k.clone(), v.clone())
                 } else {
-                    (k, v)
+                    (k.clone(), OVERFLOW_LABEL_VALUE.to_string())
                 }
             })
             .collect();
@@ -294,34 +381,77 @@ impl Registry {
 
     /// Fetch-or-create a series; enforces the per-name cap.
     fn series_or<F: FnOnce() -> Series>(&self, key: Key, make: F) -> SeriesRef<'_> {
-        // Fast path: read lock.
+        // Fast path: read lock. A hit on the original key — or, once
+        // the metric is at cap, on its folded key — returns here, so
+        // steady-state overflow traffic never takes the write lock
+        // and never scans the registry (the per-metric count is O(1)).
         {
-            let map = self.series.read().unwrap_or_else(|e| e.into_inner());
-            if map.contains_key(&key) {
-                drop(map);
-                return SeriesRef::Read(self.series.read().unwrap_or_else(|e| e.into_inner()), key);
+            let state = self.series.read().unwrap_or_else(|e| e.into_inner());
+            if state.series.contains_key(&key) {
+                return SeriesRef::Read(state, key);
+            }
+            if state.counts.get(&key.metric).copied().unwrap_or(0) >= MAX_SERIES_PER_METRIC {
+                let folded = Self::folded(&key);
+                if folded != key && state.series.contains_key(&folded) {
+                    return SeriesRef::Read(state, folded);
+                }
             }
         }
-        let mut map = self.series.write().unwrap_or_else(|e| e.into_inner());
-        if !map.contains_key(&key) {
-            let count = map.keys().filter(|k| k.metric == key.metric).count();
+        let mut state = self.series.write().unwrap_or_else(|e| e.into_inner());
+        if !state.series.contains_key(&key) {
+            let count = state.counts.get(&key.metric).copied().unwrap_or(0);
             let key = if count >= MAX_SERIES_PER_METRIC {
-                let folded = Self::folded(key);
-                if !map.contains_key(&folded) {
-                    map.insert(folded.clone(), make());
+                let folded = Self::folded(&key);
+                if !state.series.contains_key(&folded) {
+                    state.insert(folded.clone(), make());
                     self.overflow.fetch_add(1, Ordering::Relaxed);
                 }
                 folded
             } else {
-                map.insert(key.clone(), make());
+                state.insert(key.clone(), make());
                 key
             };
-            drop(map);
-            let map = self.series.read().unwrap_or_else(|e| e.into_inner());
-            return SeriesRef::Read(map, key);
+            drop(state);
+            let state = self.series.read().unwrap_or_else(|e| e.into_inner());
+            return SeriesRef::Read(state, key);
         }
-        drop(map);
+        drop(state);
         SeriesRef::Read(self.series.read().unwrap_or_else(|e| e.into_inner()), key)
+    }
+
+    /// Number of live series for `metric` (including any `_overflow`
+    /// series). O(1).
+    pub fn series_count(&self, metric: &'static str) -> usize {
+        let state = self.series.read().unwrap_or_else(|e| e.into_inner());
+        state.counts.get(&metric).copied().unwrap_or(0)
+    }
+
+    /// Remove every series of `metric` whose label `label` equals
+    /// `value` (e.g. all `of_queue_backlog_messages{queue="q1"}` after
+    /// queue q1 is deleted). Freed cap slots let later label sets
+    /// create real series again. Returns how many series were removed.
+    pub fn remove_matching(&self, metric: &'static str, label: &str, value: &str) -> usize {
+        let mut state = self.series.write().unwrap_or_else(|e| e.into_inner());
+        state.remove_matching_keys(|k| {
+            k.metric == metric && k.labels.iter().any(|(n, v)| n == label && v == value)
+        })
+    }
+
+    /// Remove every series (any metric) whose label `label` equals
+    /// `value` — the tenant/worker/database-gone sweep when the
+    /// caller does not want to enumerate metric names. Returns how
+    /// many series were removed.
+    pub fn remove_label_value(&self, label: &str, value: &str) -> usize {
+        let mut state = self.series.write().unwrap_or_else(|e| e.into_inner());
+        state.remove_matching_keys(|k| k.labels.iter().any(|(n, v)| n == label && v == value))
+    }
+
+    /// Remove the exact series `metric` + `labels`, if present.
+    /// Returns whether a series was removed.
+    pub fn remove_series(&self, metric: &'static str, labels: LabelSet<'_>) -> bool {
+        let key = self.key(metric, labels);
+        let mut state = self.series.write().unwrap_or_else(|e| e.into_inner());
+        state.remove_key(&key)
     }
 
     /// Increment counter `name` by `n` with `labels`.
@@ -366,7 +496,8 @@ impl Registry {
     /// Render the whole registry in Prometheus text exposition format.
     pub fn render(&self) -> String {
         let decls = self.decls.read().unwrap_or_else(|e| e.into_inner());
-        let map = self.series.read().unwrap_or_else(|e| e.into_inner());
+        let state = self.series.read().unwrap_or_else(|e| e.into_inner());
+        let map = &state.series;
         let mut names: Vec<&&'static str> = decls.keys().collect();
         names.sort();
         let mut out = String::with_capacity(4096);
@@ -439,12 +570,12 @@ impl Registry {
 
 /// Read guard wrapper exposing the series for a key.
 enum SeriesRef<'a> {
-    Read(RwLockReadGuard<'a, HashMap<Key, Series>>, Key),
+    Read(RwLockReadGuard<'a, SeriesState>, Key),
 }
 impl<'a> SeriesRef<'a> {
     fn get(&'a self, key: &Key) -> Option<&'a Series> {
         match self {
-            SeriesRef::Read(map, _) => map.get(key),
+            SeriesRef::Read(state, _) => state.series.get(key),
         }
     }
 }
@@ -548,6 +679,187 @@ mod tests {
         let out = r.render();
         assert!(out.contains("worker_id=\"_overflow\"} 12"), "{out}");
         assert!(out.contains("of_test_overflow_total 1"), "{out}");
+    }
+
+    #[test]
+    fn series_cap_folds_tenant_label_and_bounds_total() {
+        // Issue repro shape: of_provider_quota_exceeded_total{tenant,reason}
+        // with 5,000 distinct tenants must stay at cap + 1 series.
+        let r = Registry::new("of_test_overflow_total");
+        r.declare_counter("of_provider_quota_exceeded_total", "q");
+        for i in 0..5_000 {
+            r.inc(
+                "of_provider_quota_exceeded_total",
+                &[("tenant", &format!("t{i}")), ("reason", "qps")],
+                1.0,
+            );
+        }
+        assert_eq!(
+            r.series_count("of_provider_quota_exceeded_total"),
+            MAX_SERIES_PER_METRIC + 1
+        );
+        let out = r.render();
+        // Bounded enum label survives folding; overflow holds the rest.
+        let overflowed = 5_000 - MAX_SERIES_PER_METRIC as u64;
+        assert!(
+            out.contains(&format!(
+                "of_provider_quota_exceeded_total{{reason=\"qps\",tenant=\"_overflow\"}} {overflowed}"
+            )),
+            "{out}"
+        );
+        assert!(!out.contains("tenant=\"t4999\""), "{out}");
+        assert!(out.contains("of_test_overflow_total 1"), "{out}");
+        // Re-emitting an already-overflowed label set still sums exactly
+        // (and, by construction, resolves under the read lock).
+        r.inc(
+            "of_provider_quota_exceeded_total",
+            &[("tenant", "t4999"), ("reason", "qps")],
+            2.0,
+        );
+        assert!(
+            r.render()
+                .contains(&format!("tenant=\"_overflow\"}} {}", overflowed + 2)),
+            "{}",
+            r.render()
+        );
+    }
+
+    #[test]
+    fn series_cap_folds_every_identity_label_together() {
+        let r = Registry::new("of_test_overflow_total");
+        r.declare_counter("of_queue_messages_sent_total", "q");
+        r.declare_gauge("of_queue_backlog_messages", "b");
+        for i in 0..MAX_SERIES_PER_METRIC {
+            r.inc(
+                "of_queue_messages_sent_total",
+                &[
+                    ("tenant", &format!("t{i}")),
+                    ("worker_id", &format!("w{i}")),
+                ],
+                1.0,
+            );
+            r.set(
+                "of_queue_backlog_messages",
+                &[("tenant", &format!("t{i}")), ("queue", &format!("q{i}"))],
+                1.0,
+            );
+        }
+        // Beyond the cap both identity labels fold: distinct overflow
+        // pairs share ONE series instead of scaling with tenants.
+        r.inc(
+            "of_queue_messages_sent_total",
+            &[("tenant", "t-extra"), ("worker_id", "w-extra")],
+            3.0,
+        );
+        r.inc(
+            "of_queue_messages_sent_total",
+            &[("tenant", "t-extra2"), ("worker_id", "w-extra2")],
+            4.0,
+        );
+        r.set(
+            "of_queue_backlog_messages",
+            &[("tenant", "t-extra"), ("queue", "q-extra")],
+            9.0,
+        );
+        r.set(
+            "of_queue_backlog_messages",
+            &[("tenant", "t-extra2"), ("queue", "q-extra2")],
+            9.0,
+        );
+        assert_eq!(
+            r.series_count("of_queue_messages_sent_total"),
+            MAX_SERIES_PER_METRIC + 1
+        );
+        assert_eq!(
+            r.series_count("of_queue_backlog_messages"),
+            MAX_SERIES_PER_METRIC + 1
+        );
+        let out = r.render();
+        assert!(
+            out.contains(
+                "of_queue_messages_sent_total{tenant=\"_overflow\",worker_id=\"_overflow\"} 7"
+            ),
+            "{out}"
+        );
+        assert!(
+            out.contains("of_queue_backlog_messages{queue=\"_overflow\",tenant=\"_overflow\"} 9"),
+            "{out}"
+        );
+        assert!(!out.contains("t-extra"), "{out}");
+    }
+
+    #[test]
+    fn series_cap_bounds_unknown_label_names_too() {
+        // No identity label: every value folds, so an unlisted label
+        // name cannot bypass the cap either.
+        let r = Registry::new("of_test_overflow_total");
+        r.declare_counter("mystery_total", "m");
+        for i in 0..MAX_SERIES_PER_METRIC + 50 {
+            r.inc("mystery_total", &[("mystery", &format!("v{i}"))], 1.0);
+        }
+        assert_eq!(r.series_count("mystery_total"), MAX_SERIES_PER_METRIC + 1);
+        assert!(r
+            .render()
+            .contains("mystery_total{mystery=\"_overflow\"} 50"));
+    }
+
+    #[test]
+    fn remove_matching_and_remove_series_free_cap_slots() {
+        let r = Registry::new("of_test_overflow_total");
+        r.declare_counter("quota_total", "q");
+        r.declare_gauge("backlog", "b");
+        for i in 0..MAX_SERIES_PER_METRIC {
+            r.inc(
+                "quota_total",
+                &[("tenant", &format!("t{i}")), ("reason", "qps")],
+                1.0,
+            );
+        }
+        // Overflow first, then remove tenants: freed slots (below the
+        // cap again, overflow series included) are reusable.
+        r.inc(
+            "quota_total",
+            &[("tenant", "t-extra"), ("reason", "qps")],
+            5.0,
+        );
+        assert_eq!(r.series_count("quota_total"), MAX_SERIES_PER_METRIC + 1);
+        assert_eq!(r.remove_matching("quota_total", "tenant", "t0"), 1);
+        assert_eq!(r.remove_matching("quota_total", "tenant", "t1"), 1);
+        assert_eq!(r.series_count("quota_total"), MAX_SERIES_PER_METRIC - 1);
+        r.inc(
+            "quota_total",
+            &[("tenant", "t-new"), ("reason", "qps")],
+            2.0,
+        );
+        let out = r.render();
+        assert!(
+            out.contains("quota_total{reason=\"qps\",tenant=\"t-new\"} 2"),
+            "{out}"
+        );
+        assert!(
+            out.contains("quota_total{reason=\"qps\",tenant=\"_overflow\"} 5"),
+            "{out}"
+        );
+        assert!(!out.contains("tenant=\"t0\""), "{out}");
+
+        // remove_matching spans every series of the metric for a value;
+        // remove_label_value spans every metric; misses are no-ops.
+        r.set("backlog", &[("tenant", "t-new"), ("queue", "q1")], 3.0);
+        r.set("backlog", &[("tenant", "t-new"), ("queue", "q2")], 4.0);
+        assert_eq!(r.remove_matching("backlog", "tenant", "t-new"), 2);
+        assert_eq!(r.remove_matching("backlog", "tenant", "t-new"), 0);
+        assert!(r.remove_series("quota_total", &[("tenant", "t-new"), ("reason", "qps")]));
+        assert!(!r.remove_series("quota_total", &[("tenant", "t-new"), ("reason", "qps")]));
+        assert_eq!(r.remove_label_value("tenant", "t2"), 1);
+        let out = r.render();
+        assert!(!out.contains("tenant=\"t2\""), "{out}");
+        assert!(!out.contains("tenant=\"t-new\""), "{out}");
+        // Exact series_count cross-check against the exposition.
+        let rendered = out
+            .lines()
+            .filter(|l| l.starts_with("quota_total{"))
+            .count();
+        assert_eq!(rendered, r.series_count("quota_total"));
     }
 
     #[test]
