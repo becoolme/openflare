@@ -73,6 +73,8 @@ const containerBuildEnvPuts = []
 const containerBuildEnvDeletes = []
 let containerBuildEnvConflictOnce = false
 let containerBuildEnvRevision = 0
+const containerGitBindings = new Map()
+const containerGitBindingPuts = []
 const secretsStoreRows = new Map()
 const secretsStorePuts = []
 const doClasses = new Map()
@@ -84,9 +86,9 @@ const secretPuts = []
 const deployBodies = []
 const cliOutput = []
 let revision = 0
-const json = (res, status, data) => {
+const json = (res, status, data, code = 'E2E') => {
   res.writeHead(status, { 'content-type': 'application/json' })
-  res.end(JSON.stringify(status >= 400 ? { error: { code: 'E2E', message: data } } : { data }))
+  res.end(JSON.stringify(status >= 400 ? { error: { code, message: data } } : { data }))
 }
 const publicBuildEnv = (state) => ({
   revision: state.revision,
@@ -153,6 +155,9 @@ const requiredScope = (method, pathname, body = {}) => {
   if (method === 'POST' && segments.length === 8 && segments[2] === 'cells' && segments[7] === 'ops') {
     if (segments[4] === 'kv') return ['KV_GET', 'KV_LIST'].includes(body.kind) ? 'kv:read' : 'kv:write'
     if (segments[4] === 'r2') return ['R2_LIST', 'R2_HEAD', 'R2_GET', 'R2_STATS'].includes(body.kind) ? 'r2:read' : 'r2:write'
+  }
+  if (segments[2] === 'cells' && segments[4] === 'teams' && segments[6] === 'containers' && segments[8] === 'git-deploy') {
+    return `containers:${method === 'GET' || method === 'HEAD' ? 'read' : 'write'}`
   }
   const resource = [...segments].reverse().find((s) => KEY_RESOURCES.includes(s))
   if (!resource) return null
@@ -950,6 +955,74 @@ const server = http.createServer((req, res) => {
           return json(res, 200, { ...publicBuildEnv(state), name: variableName, deleted: true })
         }
         return json(res, 404, 'not found')
+        }
+      if (sub === 'git-deploy' && parts[9] === 'binding') {
+        const key = `${team}/${name}`
+        if (req.method === 'GET') {
+          const binding = containerGitBindings.get(key)
+          if (!binding) return json(res, 404, 'Git repository binding not found', 'OF_GIT_BINDING_NOT_FOUND')
+          return json(res, 200, { binding })
+        }
+        if (req.method === 'PUT') {
+          if (!b.installationId || !b.repository || !b.branch) return json(res, 400, 'Invalid request: installationId, repository and branch are required')
+          if (b.installationId === '111111111') {
+            return json(res, 403, 'GitHub installation is not owned by this team', 'OF_GIT_INSTALLATION_NOT_OWNED')
+          }
+          if (b.installationId === '222222222') {
+            return json(res, 409, 'Image builds are disabled on this control plane', 'OF_IMAGE_BUILDS_DISABLED')
+          }
+          const [repositoryOwner, repositoryName] = String(b.repository).split('/')
+          if (repositoryOwner !== 'OpenFlare-Test') {
+            return json(res, 403, 'GitHub repository is outside the installation account', 'OF_GIT_REPOSITORY_NOT_OWNED')
+          }
+          if (Object.hasOwn(b.buildArgs ?? {}, 'BUILD_TOKEN')) {
+            return json(res, 400, 'Build argument BUILD_TOKEN collides with a sealed build secret name', 'OF_BUILD_ARG_SECRET_COLLISION')
+          }
+          const existing = containerGitBindings.get(key)
+          const rootDirectory = b.rootDirectory ?? '.'
+          const dockerfilePath = b.dockerfilePath ?? `${rootDirectory === '.' ? '' : `${rootDirectory}/`}Dockerfile`
+          const now = new Date().toISOString()
+          const binding = {
+            bindingId: existing?.bindingId ?? `gb${String(containerGitBindings.size + 1).padStart(24, '0')}`,
+            provider: 'github',
+            installationId: b.installationId,
+            connectionId: null,
+            teamId: team,
+            cellId: 'local',
+            targetType: 'app',
+            target: { type: 'app', id: `ctr-${name}`, name },
+            workerId: null,
+            workerName: null,
+            containerId: `ctr-${name}`,
+            containerName: name,
+            repositoryOwner,
+            repositoryName,
+            repository: b.repository,
+            branch: b.branch,
+            rootDirectory,
+            watchPaths: b.watchPaths ?? [],
+            strategy: b.strategy ?? 'auto',
+            dockerfilePath,
+            buildTarget: b.buildTarget ?? null,
+            buildArgs: b.buildArgs ?? {},
+            overrides: b.overrides ?? {},
+            installCommand: null,
+            buildCommand: null,
+            status: 'ACTIVE',
+            createdAt: existing?.createdAt ?? now,
+            updatedAt: now,
+          }
+          containerGitBindings.set(key, binding)
+          containerGitBindingPuts.push(JSON.parse(JSON.stringify(b)))
+          return json(res, existing ? 200 : 201, { binding })
+        }
+        if (req.method === 'DELETE') {
+          const binding = containerGitBindings.get(key)
+          if (!binding) return json(res, 404, 'Git repository binding not found', 'OF_GIT_BINDING_NOT_FOUND')
+          binding.status = 'DISABLED'
+          binding.updatedAt = new Date().toISOString()
+          return json(res, 200, { binding })
+        }
       }
       if (!sub && req.method === 'GET') return json(res, 200, { container: row })
       if (!sub && req.method === 'DELETE') {
@@ -2466,6 +2539,58 @@ new_classes=["KvCounter"]
     const stepUpError = await runErr(['containers', 'build-env', 'set', 'stepapp', 'KEY=value', '--profile', 'e2e'])
     assert.match(stepUpError, /cannot perform a console second-factor step-up/)
     assert.match(stepUpError, /scoped API key/)
+
+    const containersHelp = await run(['containers', '--help'])
+    assert.match(containersHelp, /of containers source show/)
+    assert.match(containersHelp, /of containers source connect/)
+    assert.match(containersHelp, /of containers source disconnect/)
+    assert.match(await runErr(['containers', 'source', 'connect', 'web', '--repo', 'OpenFlare-Test/app-source', '--branch', 'main', '--profile', 'e2e']), /requires --installation/)
+    assert.match(await runErr(['containers', 'source', 'connect', 'web', '--installation', '123456789', '--repo', 'bad', '--branch', 'main', '--profile', 'e2e']), /owner\/name/)
+    assert.match(await runErr(['containers', 'source', 'connect', 'web', '--installation', '123456789', '--repo', 'OpenFlare-Test/app-source', '--branch', 'main', '--build-arg', '1BAD=x', '--profile', 'e2e']), /must match/)
+    assert.match(await runErr(['containers', 'source', 'connect', 'web', '--installation', '123456789', '--repo', 'OpenFlare-Test/app-source', '--branch', 'main', '--target', 'bad target', '--profile', 'e2e']), /--target must match/)
+
+    const connected = JSON.parse(await run(['containers', 'source', 'connect', 'web', '--installation', '123456789', '--repo', 'OpenFlare-Test/app-source', '--branch', 'main', '--root', 'apps/web', '--dockerfile', 'apps/web/Dockerfile', '--target', 'production', '--build-arg', 'NODE_ENV=production', '--build-arg=PUBLIC_HINT=yes', '--profile', 'e2e']))
+    assert.equal(connected.binding.status, 'ACTIVE')
+    assert.equal(connected.binding.repository, 'OpenFlare-Test/app-source')
+    assert.equal(connected.binding.rootDirectory, 'apps/web')
+    assert.equal(connected.binding.dockerfilePath, 'apps/web/Dockerfile')
+    assert.equal(connected.binding.buildTarget, 'production')
+    assert.deepEqual(connected.binding.buildArgs, { NODE_ENV: 'production', PUBLIC_HINT: 'yes' })
+    assert.deepEqual(containerGitBindingPuts.at(-1), {
+      installationId: '123456789',
+      repository: 'OpenFlare-Test/app-source',
+      branch: 'main',
+      rootDirectory: 'apps/web',
+      dockerfilePath: 'apps/web/Dockerfile',
+      buildTarget: 'production',
+      buildArgs: { NODE_ENV: 'production', PUBLIC_HINT: 'yes' },
+    })
+
+    const shown = JSON.parse(await run(['containers', 'source', 'show', 'web', '--profile', 'e2e']))
+    assert.equal(shown.binding.bindingId, connected.binding.bindingId)
+    assert.equal(shown.binding.strategy, 'auto')
+    const bindingPath = '/api/v1/cells/local/teams/e2e/containers/web/git-deploy/binding'
+    assert.equal(requests.filter((x) => x === `PUT ${bindingPath}`).length, 1)
+    assert.equal(requests.filter((x) => x === `GET ${bindingPath}`).length, 1)
+    const replaced = JSON.parse(await run(['containers', 'source', 'connect', 'web', '--installation', '123456789', '--repo', 'OpenFlare-Test/app-source', '--branch', 'release', '--profile', 'e2e']))
+    assert.equal(replaced.binding.bindingId, connected.binding.bindingId)
+    assert.equal(replaced.binding.branch, 'release')
+    assert.equal(replaced.binding.dockerfilePath, 'Dockerfile')
+    assert.equal(replaced.binding.buildTarget, null)
+
+    assert.match(await runErr(['containers', 'source', 'connect', 'web', '--installation', '111111111', '--repo', 'OpenFlare-Test/app-source', '--branch', 'main', '--profile', 'e2e']), /installation is owned by another team/)
+    assert.match(await runErr(['containers', 'source', 'connect', 'web', '--installation', '123456789', '--repo', 'another-owner/app-source', '--branch', 'main', '--profile', 'e2e']), /outside the GitHub installation account/)
+    assert.match(await runErr(['containers', 'source', 'connect', 'web', '--installation', '222222222', '--repo', 'OpenFlare-Test/app-source', '--branch', 'main', '--profile', 'e2e']), /image builds are disabled/)
+    assert.match(await runErr(['containers', 'source', 'connect', 'web', '--installation', '123456789', '--repo', 'OpenFlare-Test/app-source', '--branch', 'main', '--build-arg', 'BUILD_TOKEN=leak', '--profile', 'e2e']), /sealed build secret/)
+
+    const disconnected = JSON.parse(await run(['containers', 'source', 'disconnect', 'web', '--profile', 'e2e']))
+    assert.equal(disconnected.binding.status, 'DISABLED')
+    assert.equal(disconnected.binding.repository, 'OpenFlare-Test/app-source')
+    const disconnectedAgain = JSON.parse(await run(['containers', 'source', 'disconnect', 'web', '--profile', 'e2e']))
+    assert.equal(disconnectedAgain.binding.status, 'DISABLED')
+    assert.equal(containerGitBindingPuts.length, 2)
+    assert.equal(requests.filter((x) => x === `DELETE ${bindingPath}`).length, 2)
+    assert.match(await runErr(['containers', 'source', 'show', 'web', '--wat', 'x', '--profile', 'e2e']), /unknown of containers option/)
 
     const deleted = JSON.parse(await run(['containers', 'delete', 'cache', '--purge-volumes', '--profile', 'e2e']))
     assert.equal(deleted.deleted, true)

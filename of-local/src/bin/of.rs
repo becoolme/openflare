@@ -135,6 +135,10 @@ USAGE:
   of containers rollback <name> --deployment <id> [--profile <name>]
   of containers deployments <name> [--profile <name>]
   of containers logs <name> [--limit <n>] [--level <lvl>] [--q <text>] [--profile <name>]
+  of containers source show <name> [--profile <name>]
+  of containers source connect <name> --installation <id> --repo <owner/name> --branch <b>
+           [--root <dir>] [--dockerfile <path>] [--target <t>] [--build-arg K=V]... [--profile <name>]
+  of containers source disconnect <name> [--profile <name>]
   of analytics query <dataset> [--sql <sql>|--file <f|->] [--wait-ms <n>] [--profile <name>]
   of check [--env <name>] [--var K:V]… [--tag <t>] [--config-sandbox node|worker] [--json] [<worker_dir>]
   of build [--env <name>] [--var K:V]… [--tag <t>] [--config-sandbox node|worker] [--json] [<worker_dir>]
@@ -5734,7 +5738,22 @@ fn valid_secrets_store_identifier(value: &str) -> bool {
 // Standalone container verbs over the plane REST API. The plane owns every
 // mutation as a signed publish transaction, so these verbs are thin,
 // strictly-validated client calls: no local state, no op waiting.
-const CONTAINERS_USAGE: &str = "usage: of containers list|info <name>|templates|build-env list <name>|build-env set <name> KEY=VALUE|build-env set <name> KEY --secret|build-env delete <name> KEY|create <name> --image <ref> --port <name:port[:http|tcp]>... [--env K=V]... [--secret K=V]... [--instance <preset>] [--replicas <n>] [--volume <name:mount:sizeGb[:ro]>]... [--project <slug>] [--environment <slug>] [--restart-policy always|onFailure] [--auto-domain] [--credential <ref>]|create <name> --file <json|->|delete <name> [--purge-volumes]|restart <name>|rollback <name> --deployment <id>|deployments <name>|logs <name> [--limit <n>] [--level <lvl>] [--q <text>] [--profile <name>]";
+const CONTAINERS_USAGE: &str = concat!(
+    "usage: of containers list|info <name>|templates|",
+    "build-env list <name>|build-env set <name> KEY=VALUE|build-env set <name> KEY --secret|",
+    "build-env delete <name> KEY|",
+    "create <name> --image <ref> --port <name:port[:http|tcp]>... [--env K=V]... ",
+    "[--secret K=V]... [--instance <preset>] [--replicas <n>] ",
+    "[--volume <name:mount:sizeGb[:ro]>]... [--project <slug>] [--environment <slug>] ",
+    "[--restart-policy always|onFailure] [--auto-domain] [--credential <ref>]|",
+    "create <name> --file <json|->|delete <name> [--purge-volumes]|restart <name>|",
+    "rollback <name> --deployment <id>|deployments <name>|",
+    "logs <name> [--limit <n>] [--level <lvl>] [--q <text>]|",
+    "source show <name>|",
+    "source connect <name> --installation <id> --repo <owner/name> --branch <b> ",
+    "[--root <dir>] [--dockerfile <path>] [--target <t>] [--build-arg K=V]...|",
+    "source disconnect <name> [--profile <name>]"
+);
 
 /// repeatable `--port name:containerPort[:http|tcp]`; protocol defaults to http.
 fn parse_container_port(spec: &str) -> Result<serde_json::Value, String> {
@@ -5782,6 +5801,203 @@ fn parse_container_env(spec: &str, flag: &str) -> Result<serde_json::Value, Stri
         return Err(format!("{flag} '{spec}' has an empty key"));
     }
     Ok(serde_json::json!({ "name": name, "value": value }))
+}
+
+fn parse_container_build_arg(spec: &str) -> Result<(String, String), String> {
+    let Some((name, value)) = spec.split_once('=') else {
+        return Err(format!("--build-arg '{spec}' must be KEY=VALUE"));
+    };
+    let valid_name = !name.is_empty()
+        && name
+            .bytes()
+            .next()
+            .is_some_and(|b| b.is_ascii_uppercase() || b.is_ascii_lowercase() || b == b'_')
+        && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_');
+    if !valid_name {
+        return Err(format!(
+            "--build-arg '{spec}' key must match [A-Za-z_][A-Za-z0-9_]*"
+        ));
+    }
+    if value.len() > 4096 || value.contains('\0') {
+        return Err(format!(
+            "--build-arg '{name}' value must be at most 4096 bytes without NUL"
+        ));
+    }
+    Ok((name.to_string(), value.to_string()))
+}
+
+fn valid_container_git_installation(value: &str) -> bool {
+    !value.is_empty() && value.len() <= 39 && value.bytes().all(|b| b.is_ascii_digit())
+}
+
+fn valid_github_repository(value: &str) -> bool {
+    let Some((owner, name)) = value.split_once('/') else {
+        return false;
+    };
+    let valid_owner = !owner.is_empty()
+        && owner.len() <= 39
+        && owner
+            .bytes()
+            .next()
+            .is_some_and(|b| b.is_ascii_alphanumeric())
+        && owner
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        && !owner.ends_with('-');
+    let valid_name = !name.is_empty()
+        && name.len() <= 100
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+        && name != "."
+        && name != "..";
+    valid_owner && valid_name && !name.contains('/')
+}
+
+fn valid_container_git_branch(value: &str) -> bool {
+    if value.is_empty()
+        || value.encode_utf16().count() > 255
+        || value.chars().any(|c| c.is_whitespace() || c.is_control())
+        || value
+            .chars()
+            .any(|c| matches!(c, '~' | '^' | ':' | '?' | '*' | '[' | ']' | '\\'))
+        || value.starts_with('/')
+        || value.ends_with('/')
+        || value.contains("//")
+        || value.contains("..")
+        || value.contains("@{")
+        || value == "@"
+    {
+        return false;
+    }
+    value
+        .split('/')
+        .all(|part| !part.is_empty() && !part.starts_with('.') && !part.ends_with(".lock"))
+}
+
+fn valid_container_root_directory(value: &str) -> bool {
+    if value == "." {
+        return true;
+    }
+    if value.is_empty()
+        || value.encode_utf16().count() > 1024
+        || value.starts_with('/')
+        || value.ends_with('/')
+        || value.contains('\\')
+        || value.chars().any(char::is_control)
+    {
+        return false;
+    }
+    value
+        .split('/')
+        .all(|part| !part.is_empty() && part != "." && part != "..")
+}
+
+fn valid_container_dockerfile_path(value: &str) -> bool {
+    let windows_drive = value.len() >= 2
+        && value.as_bytes()[0].is_ascii_alphabetic()
+        && value.as_bytes()[1] == b':';
+    !value.is_empty()
+        && value.encode_utf16().count() <= 256
+        && !value.contains('\0')
+        && !value.starts_with('/')
+        && !windows_drive
+        && !value.split('/').any(|part| part == "..")
+}
+
+fn valid_container_build_target(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 128
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-'))
+}
+
+fn container_source_connect_body(args: &[String]) -> Result<serde_json::Value, String> {
+    let installation = arg(args, "--installation")
+        .ok_or("containers source connect requires --installation <id>")?;
+    if !valid_container_git_installation(installation) {
+        return Err("--installation must be a numeric GitHub installation id".into());
+    }
+    let repository =
+        arg(args, "--repo").ok_or("containers source connect requires --repo <owner/name>")?;
+    if !valid_github_repository(repository) {
+        return Err("--repo must be a GitHub repository in owner/name form".into());
+    }
+    let branch = arg(args, "--branch").ok_or("containers source connect requires --branch <b>")?;
+    if !valid_container_git_branch(branch) {
+        return Err("--branch is not a valid managed git branch name".into());
+    }
+
+    let mut body = serde_json::json!({
+        "installationId": installation,
+        "repository": repository,
+        "branch": branch,
+    });
+    let object = body.as_object_mut().expect("json object literal");
+    if let Some(root) = arg(args, "--root") {
+        if !valid_container_root_directory(root) {
+            return Err("--root must be a relative POSIX directory inside the repository".into());
+        }
+        object.insert("rootDirectory".into(), serde_json::json!(root));
+    }
+    if let Some(dockerfile) = arg(args, "--dockerfile") {
+        if !valid_container_dockerfile_path(dockerfile) {
+            return Err("--dockerfile must be a relative path inside the build context".into());
+        }
+        object.insert("dockerfilePath".into(), serde_json::json!(dockerfile));
+    }
+    if let Some(target) = arg(args, "--target") {
+        if !valid_container_build_target(target) {
+            return Err("--target must match [A-Za-z0-9_.-]{1,128}".into());
+        }
+        object.insert("buildTarget".into(), serde_json::json!(target));
+    }
+
+    let mut build_args = std::collections::BTreeMap::new();
+    for spec in repeated_flags(args, "--build-arg") {
+        let (name, value) = parse_container_build_arg(spec)?;
+        if build_args.insert(name.clone(), value).is_some() {
+            return Err(format!("duplicate --build-arg key '{name}'"));
+        }
+    }
+    if build_args.len() > 32 {
+        return Err("at most 32 --build-arg flags are allowed".into());
+    }
+    if !build_args.is_empty() {
+        let encoded = serde_json::to_string(&build_args).map_err(|e| e.to_string())?;
+        if encoded.len() > 65_536 {
+            return Err("--build-arg values are too large in aggregate".into());
+        }
+        object.insert("buildArgs".into(), serde_json::json!(build_args));
+    }
+    Ok(body)
+}
+
+fn map_container_source_error(err: String, action: &str) -> String {
+    let guidance = if err.contains("OF_GIT_INSTALLATION_NOT_OWNED") {
+        Some(
+            "the GitHub installation is owned by another team; choose an installation already bound to this team",
+        )
+    } else if err.contains("OF_GIT_REPOSITORY_NOT_OWNED") {
+        Some(
+            "the repository is outside the GitHub installation account; choose a repository owned by that account",
+        )
+    } else if err.contains("OF_IMAGE_BUILDS_DISABLED") {
+        Some(
+            "image builds are disabled on this control plane; enable image builds before connecting a source",
+        )
+    } else if err.contains("OF_BUILD_ARG_SECRET_COLLISION") {
+        Some(
+            "a build argument has the same name as a sealed build secret; rename the build argument or the secret",
+        )
+    } else {
+        None
+    };
+    match guidance {
+        Some(guidance) => format!("cannot {action} the app's GitHub source: {guidance} ({err})"),
+        None => err,
+    }
 }
 
 /// repeatable `--volume name:mountPath:sizeGb[:ro]`.
@@ -6158,6 +6374,12 @@ async fn cmd_containers(args: &[String]) -> Result<(), String> {
         "info" | "delete" | "rm" | "restart" | "deployments" | "logs" => pos.len() == 2,
         "rollback" => pos.len() == 2,
         "create" => pos.len() == 2,
+        "source" => {
+            matches!(
+                pos.get(1).map(String::as_str),
+                Some("show" | "connect" | "disconnect")
+            ) && pos.len() == 3
+        }
         _ => false,
     };
     if !arity_ok {
@@ -6187,6 +6409,19 @@ async fn cmd_containers(args: &[String]) -> Result<(), String> {
         "delete" | "rm" => (&["--profile"], &["--purge-volumes"]),
         "rollback" => (&["--profile", "--deployment"], &[]),
         "logs" => (&["--profile", "--limit", "--level", "--q"], &[]),
+        "source" if pos.get(1).map(String::as_str) == Some("connect") => (
+            &[
+                "--profile",
+                "--installation",
+                "--repo",
+                "--branch",
+                "--root",
+                "--dockerfile",
+                "--target",
+                "--build-arg",
+            ],
+            &[],
+        ),
         _ => (&["--profile"], &[]),
     };
     validate_resource_option_syntax_repeatable(
@@ -6194,7 +6429,14 @@ async fn cmd_containers(args: &[String]) -> Result<(), String> {
         value_options,
         bare_options,
         "of containers",
-        &["--port", "--env", "--var", "--secret", "--volume"],
+        &[
+            "--port",
+            "--env",
+            "--var",
+            "--secret",
+            "--volume",
+            "--build-arg",
+        ],
     )?;
     let (client, cell, team) = plane_context(args).await?;
     let base = format!("/api/v1/cells/{cell}/teams/{team}/containers");
@@ -6351,6 +6593,35 @@ async fn cmd_containers(args: &[String]) -> Result<(), String> {
                 body
             };
             print_json(&client.post(&base, body).await?)
+        }
+        "source" => {
+            let subaction = pos.get(1).expect("arity checked").as_str();
+            let name = of_local::plane::id_segment(pos.get(2).expect("arity checked"))?;
+            let binding = format!("{base}/{name}/git-deploy/binding");
+            match subaction {
+                "show" => print_json(
+                    &client
+                        .get(&binding)
+                        .await
+                        .map_err(|e| map_container_source_error(e, "show"))?,
+                ),
+                "connect" => {
+                    let body = container_source_connect_body(args)?;
+                    print_json(
+                        &client
+                            .put(&binding, body)
+                            .await
+                            .map_err(|e| map_container_source_error(e, "connect"))?,
+                    )
+                }
+                "disconnect" => print_json(
+                    &client
+                        .delete(&binding)
+                        .await
+                        .map_err(|e| map_container_source_error(e, "disconnect"))?,
+                ),
+                _ => unreachable!("containers source arity validation rejects unknown actions"),
+            }
         }
         "delete" | "rm" => {
             let name = of_local::plane::id_segment(pos.get(1).expect("arity checked"))?;
@@ -9273,6 +9544,196 @@ mod tests {
 
     fn argv(parts: &[&str]) -> Vec<String> {
         parts.iter().map(|part| part.to_string()).collect()
+    }
+
+    #[test]
+    fn container_source_connect_body_shape_and_validation() {
+        let body = container_source_connect_body(&argv(&[
+            "source",
+            "connect",
+            "web",
+            "--installation",
+            "123456789",
+            "--repo",
+            "OpenFlare-Test/app-source",
+            "--branch",
+            "main",
+            "--root",
+            "apps/web",
+            "--dockerfile",
+            "apps/web/Dockerfile",
+            "--target",
+            "production",
+            "--build-arg",
+            "NODE_ENV=production",
+            "--build-arg=PUBLIC_HINT=yes",
+        ]))
+        .unwrap();
+        assert_eq!(
+            body,
+            serde_json::json!({
+                "installationId": "123456789",
+                "repository": "OpenFlare-Test/app-source",
+                "branch": "main",
+                "rootDirectory": "apps/web",
+                "dockerfilePath": "apps/web/Dockerfile",
+                "buildTarget": "production",
+                "buildArgs": {
+                    "NODE_ENV": "production",
+                    "PUBLIC_HINT": "yes",
+                },
+            })
+        );
+
+        let minimal = container_source_connect_body(&argv(&[
+            "source",
+            "connect",
+            "web",
+            "--installation",
+            "123456789",
+            "--repo",
+            "OpenFlare-Test/app-source",
+            "--branch",
+            "release/2026-12",
+        ]))
+        .unwrap();
+        assert_eq!(
+            minimal,
+            serde_json::json!({
+                "installationId": "123456789",
+                "repository": "OpenFlare-Test/app-source",
+                "branch": "release/2026-12",
+            })
+        );
+
+        for (args, needle) in [
+            (
+                argv(&[
+                    "source", "connect", "web", "--repo", "o/r", "--branch", "main",
+                ]),
+                "--installation",
+            ),
+            (
+                argv(&[
+                    "source",
+                    "connect",
+                    "web",
+                    "--installation",
+                    "abc",
+                    "--repo",
+                    "o/r",
+                    "--branch",
+                    "main",
+                ]),
+                "numeric",
+            ),
+            (
+                argv(&[
+                    "source",
+                    "connect",
+                    "web",
+                    "--installation",
+                    "1",
+                    "--repo",
+                    "owner/repo/extra",
+                    "--branch",
+                    "main",
+                ]),
+                "owner/name",
+            ),
+            (
+                argv(&[
+                    "source",
+                    "connect",
+                    "web",
+                    "--installation",
+                    "1",
+                    "--repo",
+                    "owner/repo",
+                    "--branch",
+                    "bad..branch",
+                ]),
+                "branch",
+            ),
+            (
+                argv(&[
+                    "source",
+                    "connect",
+                    "web",
+                    "--installation",
+                    "1",
+                    "--repo",
+                    "owner/repo",
+                    "--branch",
+                    "main",
+                    "--root",
+                    "../outside",
+                ]),
+                "--root",
+            ),
+            (
+                argv(&[
+                    "source",
+                    "connect",
+                    "web",
+                    "--installation",
+                    "1",
+                    "--repo",
+                    "owner/repo",
+                    "--branch",
+                    "main",
+                    "--build-arg",
+                    "1BAD=x",
+                ]),
+                "[A-Za-z_]",
+            ),
+        ] {
+            let err = container_source_connect_body(&args).unwrap_err();
+            assert!(err.contains(needle), "{err} does not contain {needle}");
+        }
+
+        let duplicate = container_source_connect_body(&argv(&[
+            "source",
+            "connect",
+            "web",
+            "--installation",
+            "1",
+            "--repo",
+            "owner/repo",
+            "--branch",
+            "main",
+            "--build-arg",
+            "A=one",
+            "--build-arg",
+            "A=two",
+        ]))
+        .unwrap_err();
+        assert!(
+            duplicate.contains("duplicate --build-arg key"),
+            "{duplicate}"
+        );
+    }
+
+    #[test]
+    fn container_source_error_mapping_is_actionable() {
+        let err = map_container_source_error(
+            "plane API HTTP 403 [OF_GIT_INSTALLATION_NOT_OWNED]: GitHub installation is not owned by this team".to_string(),
+            "connect",
+        );
+        assert!(
+            err.contains("cannot connect the app's GitHub source"),
+            "{err}"
+        );
+        assert!(err.contains("owned by another team"), "{err}");
+        assert!(err.contains("choose an installation"), "{err}");
+        let collision = map_container_source_error(
+            "plane API HTTP 400 [OF_BUILD_ARG_SECRET_COLLISION]: Build argument TOKEN collides"
+                .to_string(),
+            "connect",
+        );
+        assert!(collision.contains("sealed build secret"), "{collision}");
+        let unknown = "plane API HTTP 404 [OF_GIT_BINDING_NOT_FOUND]: missing".to_string();
+        assert_eq!(map_container_source_error(unknown.clone(), "show"), unknown);
     }
 
     struct RedirectRig {

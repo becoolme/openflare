@@ -58,6 +58,9 @@ _`cargo run -p of-local --bin of -- __catalog --markdown` and replace this block
 | `of containers logs` | `--level <value>` `--limit <value>` `--profile <value>` `--q <value>` |
 | `of containers restart` | `--profile <value>` |
 | `of containers rollback` | `--deployment <value>` `--profile <value>` |
+| `of containers source connect` | `--branch <value>` `--build-arg <value>` `--dockerfile <value>` `--installation <value>` `--profile <value>` `--repo <value>` `--root <value>` `--target <value>` |
+| `of containers source disconnect` | `--profile <value>` |
+| `of containers source show` | `--profile <value>` |
 | `of containers templates` | `--profile <value>` |
 | `of d1 create` | `--profile <value>` |
 | `of d1 delete` (destructive) | `--profile <value>` `--wait-ms <value>` (default: `10000`) `--yes` |

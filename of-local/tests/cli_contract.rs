@@ -188,6 +188,21 @@ fn catalog_documents_resource_and_control_plane_flags() {
         ("containers build-env list", &["--profile"]),
         ("containers build-env set", &["--profile", "--secret"]),
         ("containers build-env delete", &["--profile", "--yes"]),
+        (
+            "containers source connect",
+            &[
+                "--installation",
+                "--repo",
+                "--branch",
+                "--root",
+                "--dockerfile",
+                "--target",
+                "--build-arg",
+                "--profile",
+            ],
+        ),
+        ("containers source show", &["--profile"]),
+        ("containers source disconnect", &["--profile"]),
     ];
     for (command, flags) in expected {
         let spec = commands
