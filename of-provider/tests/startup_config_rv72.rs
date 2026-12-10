@@ -92,6 +92,17 @@ fn ttls_must_be_positive_and_bounded() {
 }
 
 #[test]
+fn fs_kv_sweep_batch_must_be_positive_and_bounded() {
+    let kv = |batch: usize| format!("[kv]\ndir = \"/tmp/kv\"\nsweepBatch = {batch}");
+    assert!(err("", &kv(0)).contains("kv.sweepBatch"));
+    assert!(err("", &kv(100_001)).contains("kv.sweepBatch"));
+    parse("", &kv(1_024)).validate().unwrap();
+    // Older configs without the sweep keys still parse: both have
+    // documented defaults.
+    parse("", "[kv]\ndir = \"/tmp/kv\"").validate().unwrap();
+}
+
+#[test]
 fn s3_endpoint_requires_https_unless_loopback_or_dev_switch() {
     let s3 = |ep: &str| format!("[s3]\nendpoint = \"{ep}\"\n{S3}");
     parse("", &s3("https://s3.example.com")).validate().unwrap();

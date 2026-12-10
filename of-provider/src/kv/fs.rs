@@ -1,6 +1,6 @@
 //! Filesystem [`KvProvider`] — the standalone-mode backend (T17).
 //!
-//! Layout: `<root>/<enc(tenant)>/<enc(namespace)>/<sha256(key).hex>`
+//! Layout: `<root>/<enc(tenant)>/<enc(namespace)>/<sha256(key)>`
 //! where `enc` is `of_securefs::segment_encode` and the filename is a
 //! raw sha256 — path traversal is impossible by construction, and
 //! tenant/namespace isolation is a directory boundary.
@@ -9,17 +9,37 @@
 //! `{key_b64, metadata_b64?, expiresAtMs?}` — written via
 //! `of_securefs::atomic_write` (0600). List reads headers only and
 //! applies the SAME keyset ordering as `MemoryKvProvider`.
+//!
+//! Each namespace also holds an ordered key index (`.index`, see
+//! [`super::fs_index`]) so `list` seeks to `prefix`/`after` instead of
+//! reading every entry header per page. The index is derived from the
+//! entry files and rebuilt when absent, so a namespace written by an
+//! older release keeps working.
+//!
+//! Expired entries are removed opportunistically by `get` and by a
+//! bounded background sweep (`sweep_expired`), which is also how a
+//! namespace that only ever received TTL writes stops growing on disk.
+//!
+//! All entry-file and index IO runs on the blocking threadpool
+//! (`spawn_blocking`); nothing here blocks a tokio worker.
 
 use crate::context::BindingContext;
 use crate::error::ProviderError;
-use crate::limits::{KV_MAX_KEY_BYTES, KV_MAX_VALUE_BYTES};
+use crate::limits::{KV_MAX_KEY_BYTES, KV_MAX_LIST_LIMIT, KV_MAX_VALUE_BYTES};
 use async_trait::async_trait;
+use std::ffi::OsStr;
 use std::io::{Read, Seek};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
+use super::fs_index::{Index, OpenMode};
 use super::{KvEntry, KvListPage, KvListRow, KvProvider, KvPutOptions};
 
 const MAX_HEADER_BYTES: u64 = 64 * 1024;
+
+/// One index range-scan chunk. A page needs at most `limit + 1` live
+/// rows and stale rows are rare, so this bounds the SQL work per step
+/// while keeping the usual single-page case to one query.
+const LIST_CHUNK: usize = 128;
 
 fn now_ms() -> i64 {
     chrono::Utc::now().timestamp_millis()
@@ -44,6 +64,13 @@ fn ns_dir_for(root: &std::path::Path, tenant_id: &str, namespace_id: &str) -> Pa
 fn entry_path(dir: &std::path::Path, key: &[u8]) -> PathBuf {
     use sha2::Digest;
     dir.join(hex::encode(sha2::Sha256::digest(key)))
+}
+
+/// Entry files are named by the 64-character hex sha256 of the key.
+/// The index (`.index`), its journal and atomic-write temp files never
+/// collide with that shape, so header scans skip them by name alone.
+pub(crate) fn is_entry_file_name(name: &OsStr) -> bool {
+    name.to_str().is_some_and(|n| n.len() == 64)
 }
 
 fn write_entry_for(path: &std::path::Path, key: &[u8], entry: &KvEntry) -> std::io::Result<()> {
@@ -116,6 +143,14 @@ fn read_entry(
     Ok(Some((key, metadata, expires, value)))
 }
 
+/// Key + expiry from an entry header — the index rebuild path (no
+/// value bytes, no metadata).
+pub(crate) fn read_entry_key_expiry(
+    path: &std::path::Path,
+) -> std::io::Result<Option<(Vec<u8>, Option<i64>)>> {
+    Ok(read_entry(path, false)?.map(|(key, _, expires, _)| (key, expires)))
+}
+
 /// RV-R8 #4: open an entry for the `get_many` two-phase read — parses
 /// the header and returns the file (positioned at the value) plus the
 /// DECLARED value length, so the aggregate budget can trip before a
@@ -151,6 +186,17 @@ fn live(expires: Option<i64>, now: i64) -> bool {
     expires.is_none_or(|e| e > now)
 }
 
+/// Run one blocking backend operation off the tokio worker.
+async fn blocking<T, F>(f: F) -> Result<T, ProviderError>
+where
+    F: FnOnce() -> Result<T, ProviderError> + Send + 'static,
+    T: Send + 'static,
+{
+    tokio::task::spawn_blocking(f)
+        .await
+        .map_err(|_| ProviderError::KvUnavailable)?
+}
+
 #[async_trait]
 impl KvProvider for FsKvProvider {
     async fn get(
@@ -159,7 +205,8 @@ impl KvProvider for FsKvProvider {
         key: &[u8],
     ) -> Result<Option<KvEntry>, ProviderError> {
         let dir = ns_dir(&self.root, ctx);
-        self.get_scoped(&dir, key).await
+        let key = key.to_vec();
+        blocking(move || get_blocking(&dir, &key)).await
     }
 
     async fn get_many(
@@ -168,7 +215,8 @@ impl KvProvider for FsKvProvider {
         keys: &[Vec<u8>],
     ) -> Result<Vec<Option<KvEntry>>, ProviderError> {
         let dir = ns_dir(&self.root, ctx);
-        self.get_many_scoped(&dir, keys).await
+        let keys = keys.to_vec();
+        blocking(move || get_many_blocking(&dir, &keys)).await
     }
 
     async fn put(
@@ -179,12 +227,16 @@ impl KvProvider for FsKvProvider {
         options: &KvPutOptions,
     ) -> Result<(), ProviderError> {
         let dir = ns_dir(&self.root, ctx);
-        self.put_scoped(&dir, key, value, options).await
+        let key = key.to_vec();
+        let value = value.to_vec();
+        let options = options.clone();
+        blocking(move || put_blocking(&dir, &key, &value, &options)).await
     }
 
     async fn delete(&self, ctx: &BindingContext, key: &[u8]) -> Result<(), ProviderError> {
         let dir = ns_dir(&self.root, ctx);
-        self.delete_scoped(&dir, key).await
+        let key = key.to_vec();
+        blocking(move || delete_blocking(&dir, &key)).await
     }
 
     async fn list(
@@ -195,175 +247,293 @@ impl KvProvider for FsKvProvider {
         limit: u16,
     ) -> Result<KvListPage, ProviderError> {
         let dir = ns_dir(&self.root, ctx);
-        self.list_scoped(&dir, prefix, after, limit, ctx.deadline())
-            .await
+        let prefix = prefix.as_bytes().to_vec();
+        let after = after.map(<[u8]>::to_vec);
+        let deadline = ctx.deadline();
+        blocking(move || list_blocking(&dir, &prefix, after.as_deref(), limit, deadline)).await
     }
 }
-impl FsKvProvider {
-    async fn get_scoped(
-        &self,
-        dir: &std::path::Path,
-        key: &[u8],
-    ) -> Result<Option<KvEntry>, ProviderError> {
-        let path = entry_path(&dir.to_path_buf(), key);
-        let Some((_k, metadata, expires, value)) =
-            read_entry(&path, true).map_err(|_| ProviderError::KvUnavailable)?
+
+fn get_blocking(dir: &Path, key: &[u8]) -> Result<Option<KvEntry>, ProviderError> {
+    let path = entry_path(dir, key);
+    let Some((_k, metadata, expires, value)) =
+        read_entry(&path, true).map_err(|_| ProviderError::KvUnavailable)?
+    else {
+        return Ok(None);
+    };
+    let now = now_ms();
+    if !live(expires, now) {
+        discard_expired(dir, key, now);
+        return Ok(None);
+    }
+    Ok(Some(KvEntry {
+        value: value.unwrap_or_default(),
+        metadata_json: metadata,
+        expires_at_ms: expires,
+    }))
+}
+
+fn get_many_blocking(dir: &Path, keys: &[Vec<u8>]) -> Result<Vec<Option<KvEntry>>, ProviderError> {
+    let now = now_ms();
+    let mut aggregate = 0usize;
+    let mut entries = Vec::with_capacity(keys.len());
+    for key in keys {
+        // RV-R8 #4: header + declared size first — an over-budget
+        // entry aborts on its header alone, before its value bytes
+        // are read from the same open handle.
+        let Some((f, _k, metadata, expires, declared)) =
+            open_entry_head(&entry_path(dir, key)).map_err(|_| ProviderError::KvUnavailable)?
         else {
-            return Ok(None);
+            entries.push(None);
+            continue;
         };
-        if !live(expires, now_ms()) {
-            return Ok(None);
+        if !live(expires, now) {
+            discard_expired(dir, key, now);
+            entries.push(None);
+            continue;
         }
-        Ok(Some(KvEntry {
-            value: value.unwrap_or_default(),
+        let meta_len = metadata.as_ref().map_or(0, Vec::len);
+        aggregate = super::multi_get_budget_add(aggregate, declared as usize, meta_len)?;
+        // Value read is bounded by the charge: take(declared+1)
+        // can never pull more than the accounted size — a file
+        // rewritten mid-read fails closed instead of slipping past
+        // the budget.
+        let mut value = Vec::new();
+        f.take(declared + 1)
+            .read_to_end(&mut value)
+            .map_err(|_| ProviderError::KvUnavailable)?;
+        if value.len() as u64 != declared {
+            return Err(ProviderError::KvUnavailable);
+        }
+        entries.push(Some(KvEntry {
+            value,
             metadata_json: metadata,
             expires_at_ms: expires,
-        }))
+        }));
     }
+    Ok(entries)
+}
 
-    async fn get_many_scoped(
-        &self,
-        dir: &std::path::Path,
-        keys: &[Vec<u8>],
-    ) -> Result<Vec<Option<KvEntry>>, ProviderError> {
-        let dir = dir.to_path_buf();
-        let now = now_ms();
-        let mut aggregate = 0usize;
-        let mut entries = Vec::with_capacity(keys.len());
-        for key in keys {
-            // RV-R8 #4: header + declared size first — an over-budget
-            // entry aborts on its header alone, before its value bytes
-            // are read from the same open handle.
-            let Some((f, _k, metadata, expires, declared)) =
-                open_entry_head(&entry_path(&dir, key))
-                    .map_err(|_| ProviderError::KvUnavailable)?
-            else {
-                entries.push(None);
-                continue;
-            };
-            if !live(expires, now) {
-                entries.push(None);
-                continue;
-            }
-            let meta_len = metadata.as_ref().map_or(0, Vec::len);
-            aggregate = super::multi_get_budget_add(aggregate, declared as usize, meta_len)?;
-            // Value read is bounded by the charge: take(declared+1)
-            // can never pull more than the accounted size — a file
-            // rewritten mid-read fails closed instead of slipping past
-            // the budget.
-            let mut value = Vec::new();
-            f.take(declared + 1)
-                .read_to_end(&mut value)
-                .map_err(|_| ProviderError::KvUnavailable)?;
-            if value.len() as u64 != declared {
-                return Err(ProviderError::KvUnavailable);
-            }
-            entries.push(Some(KvEntry {
-                value,
-                metadata_json: metadata,
-                expires_at_ms: expires,
-            }));
-        }
-        Ok(entries)
+fn put_blocking(
+    dir: &Path,
+    key: &[u8],
+    value: &[u8],
+    options: &KvPutOptions,
+) -> Result<(), ProviderError> {
+    if value.len() > KV_MAX_VALUE_BYTES {
+        return Err(ProviderError::KvValueTooLarge);
     }
-
-    async fn put_scoped(
-        &self,
-        dir: &std::path::Path,
-        key: &[u8],
-        value: &[u8],
-        options: &KvPutOptions,
-    ) -> Result<(), ProviderError> {
-        if value.len() > KV_MAX_VALUE_BYTES {
-            return Err(ProviderError::KvValueTooLarge);
-        }
-        let dir = dir.to_path_buf();
-        of_securefs::ensure_secure_dir(&dir).map_err(|_| ProviderError::KvUnavailable)?;
-        write_entry_for(
-            &entry_path(&dir, key),
-            key,
-            &KvEntry {
-                value: value.to_vec(),
-                metadata_json: options.metadata_json.clone(),
-                expires_at_ms: options.expires_at_ms,
-            },
-        )
+    of_securefs::ensure_secure_dir(dir).map_err(|_| ProviderError::KvUnavailable)?;
+    let path = entry_path(dir, key);
+    let entry = KvEntry {
+        value: value.to_vec(),
+        metadata_json: options.metadata_json.clone(),
+        expires_at_ms: options.expires_at_ms,
+    };
+    // The file write and the index row update share the index write
+    // lock, so the expiry sweep (which re-checks the file under the same
+    // lock before unlinking) can never delete a value this put just
+    // wrote. The index is created here when absent, so every namespace
+    // that took a write is indexed from then on.
+    let mut index = Index::open(dir, OpenMode::Rebuild)
+        .map_err(|_| ProviderError::KvUnavailable)?
+        .ok_or(ProviderError::KvUnavailable)?;
+    index
+        .upsert_with(key, entry.expires_at_ms, || {
+            write_entry_for(&path, key, &entry)
+        })
         .map_err(|_| ProviderError::KvUnavailable)
-    }
+}
 
-    async fn delete_scoped(&self, dir: &std::path::Path, key: &[u8]) -> Result<(), ProviderError> {
-        let path = entry_path(&dir.to_path_buf(), key);
-        match std::fs::remove_file(&path) {
-            Ok(()) => Ok(()),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-            Err(_) => Err(ProviderError::KvUnavailable),
+fn delete_blocking(dir: &Path, key: &[u8]) -> Result<(), ProviderError> {
+    let path = entry_path(dir, key);
+    match std::fs::remove_file(&path) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(_) => return Err(ProviderError::KvUnavailable),
+    }
+    // A failed row delete is not fatal: `list` drops index rows whose
+    // entry file vanished, and the next rebuild drops them too.
+    if let Ok(Some(index)) = Index::open(dir, OpenMode::Existing) {
+        let _ = index.remove(key);
+    }
+    Ok(())
+}
+
+fn list_blocking(
+    dir: &Path,
+    prefix: &[u8],
+    after: Option<&[u8]>,
+    limit: u16,
+    deadline: tokio::time::Instant,
+) -> Result<KvListPage, ProviderError> {
+    if limit == 0 || limit > KV_MAX_LIST_LIMIT {
+        return Err(ProviderError::KvInvalidOptions);
+    }
+    if prefix.len() > KV_MAX_KEY_BYTES {
+        return Err(ProviderError::KvKeyTooLarge);
+    }
+    if let Some(after) = after {
+        if after.len() > KV_MAX_KEY_BYTES || std::str::from_utf8(after).is_err() {
+            return Err(ProviderError::KvCursorInvalid);
         }
     }
-
-    async fn list_scoped(
-        &self,
-        dir: &std::path::Path,
-        prefix: &str,
-        after: Option<&[u8]>,
-        limit: u16,
-        deadline: tokio::time::Instant,
-    ) -> Result<KvListPage, ProviderError> {
-        if prefix.len() > KV_MAX_KEY_BYTES {
-            return Err(ProviderError::KvKeyTooLarge);
-        }
-        let dir = dir.to_path_buf();
-        let now = now_ms();
-        let mut rows = Vec::new();
-        if let Ok(entries) = std::fs::read_dir(&dir) {
-            // Collect (key, meta) pairs, sort by raw key bytes — the
-            // on-disk digest order is unrelated, so we order in memory.
-            let mut keyed: Vec<(Vec<u8>, Option<Vec<u8>>, Option<i64>)> = Vec::new();
-            for e in entries.flatten() {
-                if e.file_name().to_str().is_some_and(|n| n.len() != 64) {
-                    continue;
-                }
-                let Some((key, metadata, expires, _)) =
-                    read_entry(&e.path(), false).map_err(|_| ProviderError::KvUnavailable)?
-                else {
-                    continue;
-                };
-                if live(expires, now) {
-                    keyed.push((key, metadata, expires));
-                }
-                if deadline <= tokio::time::Instant::now() {
-                    return Err(ProviderError::KvBusy);
-                }
-            }
-            keyed.sort();
-            for (key, metadata, expires) in keyed {
-                if !key.starts_with(prefix.as_bytes()) {
-                    continue;
-                }
-                if let Some(after) = after {
-                    if key.as_slice() <= after {
-                        continue;
+    let now = now_ms();
+    let wanted = usize::from(limit) + 1;
+    let Some(index) =
+        Index::open(dir, OpenMode::Rebuild).map_err(|_| ProviderError::KvUnavailable)?
+    else {
+        // No namespace directory yet: an empty page is complete.
+        return Ok(KvListPage {
+            rows: Vec::new(),
+            complete: true,
+        });
+    };
+    let mut rows: Vec<KvListRow> = Vec::with_capacity(wanted);
+    let mut cursor: Option<Vec<u8>> = after.map(<[u8]>::to_vec);
+    // Index rows whose entry file is gone or already expired. They are
+    // hidden immediately and dropped from the index after the scan
+    // (bounded: only rows this page looked at).
+    let mut dead: Vec<(Vec<u8>, Option<i64>)> = Vec::new();
+    loop {
+        let chunk = index
+            .range_keys(prefix, cursor.as_deref(), now, LIST_CHUNK)
+            .map_err(|_| ProviderError::KvUnavailable)?;
+        let exhausted = chunk.len() < LIST_CHUNK;
+        for (key, indexed_expiry) in chunk {
+            cursor = Some(key.clone());
+            // The entry file is the source of truth for metadata and
+            // expiry; at most `limit + 1` headers are read per page.
+            match read_entry(&entry_path(dir, &key), false) {
+                Ok(Some((_k, metadata, expires, _))) if live(expires, now) => {
+                    rows.push(KvListRow {
+                        key,
+                        metadata_json: metadata,
+                        expires_at_ms: expires,
+                    });
+                    if rows.len() >= wanted {
+                        break;
                     }
                 }
-                if rows.len() == usize::from(limit) {
-                    return Ok(KvListPage {
-                        rows,
-                        complete: false,
-                    });
-                }
-                rows.push(KvListRow {
-                    key,
-                    metadata_json: metadata,
-                    expires_at_ms: expires,
-                });
-                if deadline <= tokio::time::Instant::now() {
-                    return Err(ProviderError::KvBusy);
-                }
+                // Expired or vanished under an index row that claimed it
+                // was live: hide it and collect the stale row. The
+                // conditional delete leaves a concurrently rewritten
+                // (live) row alone.
+                Ok(Some(_)) | Ok(None) => dead.push((key, indexed_expiry)),
+                Err(_) => return Err(ProviderError::KvUnavailable),
+            }
+            if deadline <= tokio::time::Instant::now() {
+                return Err(ProviderError::KvBusy);
             }
         }
-        Ok(KvListPage {
-            rows,
-            complete: true,
-        })
+        if rows.len() >= wanted || exhausted {
+            break;
+        }
+    }
+    // Dropping stale rows is best-effort: a short lock wait keeps a
+    // served page from stalling behind a writer, and the sweep retries.
+    if !dead.is_empty() {
+        let _ = index.fail_fast_locks();
+    }
+    for (key, indexed_expiry) in dead {
+        let _ = index.remove_if_expiry(&key, indexed_expiry);
+    }
+    let complete = rows.len() <= usize::from(limit);
+    rows.truncate(usize::from(limit));
+    Ok(KvListPage { rows, complete })
+}
+
+/// Opportunistic reclaim of one expired entry. Best-effort: a failed
+/// unlink or row delete is retried by the sweep and must never turn a
+/// read that found an expired entry into an error.
+///
+/// Only runs when the index exists — the index write lock is what
+/// excludes a concurrent put from replacing the file between the
+/// expiry re-check and the unlink. Without an index the entry is left
+/// for the sweep.
+fn discard_expired(dir: &Path, key: &[u8], now: i64) {
+    let Ok(Some(mut index)) = Index::open(dir, OpenMode::Existing) else {
+        return;
+    };
+    let _ = index.expire_one(key, now, || unlink_if_expired(dir, key, now));
+}
+
+/// Remove the entry file if its header still says expired. Callers hold
+/// the namespace index write lock, so a put cannot be between its
+/// rename and its row update.
+fn unlink_if_expired(dir: &Path, key: &[u8], now: i64) -> std::io::Result<bool> {
+    let path = entry_path(dir, key);
+    match read_entry(&path, false) {
+        Ok(Some((_k, _metadata, expires, _))) if !live(expires, now) => {
+            match std::fs::remove_file(&path) {
+                Ok(()) => Ok(true),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+                Err(e) => Err(e),
+            }
+        }
+        // Rewritten live since the index row was read, or already gone.
+        Ok(_) => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
+fn sweep_namespace(dir: &Path, max_entries: usize) -> std::io::Result<u64> {
+    if max_entries == 0 {
+        return Ok(0);
+    }
+    let Some(mut index) = Index::open(dir, OpenMode::Rebuild)? else {
+        return Ok(0);
+    };
+    let now = now_ms();
+    index.sweep_expired(now, max_entries, |key| unlink_if_expired(dir, key, now))
+}
+
+/// Outcome of one [`FsKvProvider::sweep_expired`] pass.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct KvSweepReport {
+    /// Namespace directories visited.
+    pub namespaces: u64,
+    /// Expired entry files removed (and their index rows dropped).
+    pub entries: u64,
+}
+
+impl FsKvProvider {
+    /// Bounded expired-entry sweep over every namespace under the root.
+    ///
+    /// Each namespace reclaims at most `max_per_namespace` expired
+    /// entries per call, so a namespace full of expired keys drains
+    /// across several passes instead of blocking one pass for minutes.
+    /// Failures are returned, never swallowed into a partial-looking
+    /// "complete" result: the next pass retries.
+    ///
+    /// Blocking filesystem IO — callers run it on a blocking thread.
+    pub fn sweep_expired(&self, max_per_namespace: usize) -> std::io::Result<KvSweepReport> {
+        let mut report = KvSweepReport::default();
+        let tenants = match std::fs::read_dir(&self.root) {
+            Ok(rd) => rd,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(report),
+            Err(e) => return Err(e),
+        };
+        for tenant in tenants {
+            let tenant = tenant?;
+            if !tenant.file_type()?.is_dir() {
+                continue;
+            }
+            let namespaces = match std::fs::read_dir(tenant.path()) {
+                Ok(rd) => rd,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(e),
+            };
+            for namespace in namespaces {
+                let namespace = namespace?;
+                if !namespace.file_type()?.is_dir() {
+                    continue;
+                }
+                report.namespaces += 1;
+                report.entries += sweep_namespace(&namespace.path(), max_per_namespace)?;
+            }
+        }
+        Ok(report)
     }
 }
 
@@ -375,8 +545,9 @@ impl super::KvDataBackend for FsKvProvider {
         namespace_id: &str,
         key: &[u8],
     ) -> Result<Option<KvEntry>, ProviderError> {
-        self.get_scoped(&ns_dir_for(&self.root, tenant_id, namespace_id), key)
-            .await
+        let dir = ns_dir_for(&self.root, tenant_id, namespace_id);
+        let key = key.to_vec();
+        blocking(move || get_blocking(&dir, &key)).await
     }
 
     async fn data_put(
@@ -387,13 +558,11 @@ impl super::KvDataBackend for FsKvProvider {
         value: &[u8],
         options: &KvPutOptions,
     ) -> Result<(), ProviderError> {
-        self.put_scoped(
-            &ns_dir_for(&self.root, tenant_id, namespace_id),
-            key,
-            value,
-            options,
-        )
-        .await
+        let dir = ns_dir_for(&self.root, tenant_id, namespace_id);
+        let key = key.to_vec();
+        let value = value.to_vec();
+        let options = options.clone();
+        blocking(move || put_blocking(&dir, &key, &value, &options)).await
     }
 
     async fn data_delete(
@@ -402,8 +571,9 @@ impl super::KvDataBackend for FsKvProvider {
         namespace_id: &str,
         key: &[u8],
     ) -> Result<(), ProviderError> {
-        self.delete_scoped(&ns_dir_for(&self.root, tenant_id, namespace_id), key)
-            .await
+        let dir = ns_dir_for(&self.root, tenant_id, namespace_id);
+        let key = key.to_vec();
+        blocking(move || delete_blocking(&dir, &key)).await
     }
 
     async fn data_list(
@@ -414,16 +584,13 @@ impl super::KvDataBackend for FsKvProvider {
         after: Option<&[u8]>,
         limit: u16,
     ) -> Result<KvListPage, ProviderError> {
+        let dir = ns_dir_for(&self.root, tenant_id, namespace_id);
+        let prefix = prefix.as_bytes().to_vec();
+        let after = after.map(<[u8]>::to_vec);
         // No binding deadline on the op path — the cell bounds the op
         // end-to-end instead; far-future keeps list semantics identical.
-        self.list_scoped(
-            &ns_dir_for(&self.root, tenant_id, namespace_id),
-            prefix,
-            after,
-            limit,
-            tokio::time::Instant::now() + std::time::Duration::from_secs(30),
-        )
-        .await
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
+        blocking(move || list_blocking(&dir, &prefix, after.as_deref(), limit, deadline)).await
     }
 }
 

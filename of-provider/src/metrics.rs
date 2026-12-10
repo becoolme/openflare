@@ -59,6 +59,10 @@ pub(crate) fn reg() -> &'static Registry {
             "of_provider_r2_staging_gc_bytes_freed_total",
             "Staging bytes freed by the fs GC sweep.",
         );
+        r.declare_counter(
+            "of_provider_kv_expiry_swept_total",
+            "Expired filesystem-KV entries reclaimed by the background sweep.",
+        );
         r.declare_counter("process_cpu_seconds_total", "Self process CPU seconds.");
         // MIG-15: pg-wire proxy accounting. Fixed labels only —
         // `reason` is the typed Deny enum, `binding`/`dir` bounded.
