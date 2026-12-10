@@ -134,8 +134,9 @@ pub struct PersistenceConfig {
     #[serde(default = "default_retention_ms")]
     pub retention_ms: u64,
     /// Snapshot byte cap (T36b): databases over it recover via the segment chain (cost grows linearly with chain length).
-    /// Defaults to 256MiB -- covers typical D1 database sizes; the s3 backend uploads in memory,
-    /// validation forces <=256MiB (fail closed); fs streams and is not memory-bound.
+    /// Defaults to the D1 per-database ceiling (10 GiB, `maxPageCount` at 4096-byte pages), so a database
+    /// that is legal for D1 can always checkpoint. Both backends stream the upload (fs copy, S3 multipart),
+    /// so the cap bounds time and stored bytes, not process memory.
     #[serde(default = "default_snapshot_max_bytes")]
     pub snapshot_max_bytes: u64,
     /// MIG-9: total startup self-check retry budget (ms). A transiently not-ready peer (R2/DNS/
@@ -189,10 +190,9 @@ impl PersistenceConfig {
                 {
                     return Err("persistence.s3.endpoint must be https (http only loopback, <svc>.<ns>.svc:port, or allowDevBackend)");
                 }
-                // T36b: s3 snapshot upload is an in-memory path -- over the cap fails closed.
-                if self.snapshot_max_bytes > S3_SNAPSHOT_MAX_BYTES {
-                    return Err("persistence.snapshotMaxBytes exceeds s3 in-memory cap (256MiB)");
-                }
+                // T36b: S3 uploads stream through multipart with bounded memory
+                // (see of-objstore), so there is no backend-specific byte cap here;
+                // `snapshotMaxBytes` alone bounds what is checkpointed.
             }
             _ => return Err("persistence.backend must be fs|s3|none"),
         }
@@ -404,12 +404,13 @@ fn default_lease_ms() -> u64 {
 fn default_margin_ms() -> u64 {
     500
 }
-/// T36b snapshot cap default: 256MiB (hard ceiling for s3 in-memory upload; fs streaming may relax it).
+/// T36b snapshot cap default: the D1 per-database ceiling (10 GiB at 4096-byte
+/// pages). Both backends stream snapshot uploads, so the cap is a policy limit
+/// rather than a memory bound; a cap below a database's real size would silently
+/// stop it from ever checkpointing.
 fn default_snapshot_max_bytes() -> u64 {
-    256 * 1024 * 1024
+    10 * 1024 * 1024 * 1024
 }
-/// Hard cap on s3 backend snapshot bytes -- the upload path reads the object into memory to sign it.
-const S3_SNAPSHOT_MAX_BYTES: u64 = 256 * 1024 * 1024;
 fn default_ckpt_commits() -> u64 {
     64
 }
@@ -634,5 +635,43 @@ impl DbLabels {
             return database_id.to_string();
         }
         "_overflow".to_string()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn s3_config(extra: &str) -> PersistenceConfig {
+        serde_json::from_str(&format!(
+            r#"{{
+                "backend": "s3",
+                "s3": {{
+                    "endpoint": "https://s3.example.com",
+                    "region": "auto",
+                    "bucket": "of",
+                    "accessKeyFile": "/etc/of/ak",
+                    "secretKeyFile": "/etc/of/sk"
+                }}{extra}
+            }}"#
+        ))
+        .unwrap()
+    }
+
+    /// The S3 snapshot path streams through multipart, so the cap is no longer
+    /// bound to the old 256 MiB in-memory limit: the default covers the whole
+    /// 10 GiB D1 database ceiling and larger explicit caps are accepted.
+    #[test]
+    fn s3_snapshot_cap_is_not_memory_bound() {
+        let default_cfg = s3_config("");
+        assert_eq!(default_cfg.snapshot_max_bytes, 10 * 1024 * 1024 * 1024);
+        assert!(default_cfg.validate().is_ok());
+
+        let larger = s3_config(r#", "snapshotMaxBytes": 21474836480"#);
+        assert_eq!(larger.snapshot_max_bytes, 20 * 1024 * 1024 * 1024);
+        assert!(
+            larger.validate().is_ok(),
+            "caps above the old 256 MiB ceiling must validate"
+        );
     }
 }

@@ -42,7 +42,7 @@ impl Default for PersistConfig {
             holder: String::new(),
             checkpoint_every_commits: 64,
             retention_ms: 86_400_000,
-            snapshot_max_bytes: 8 * 1024 * 1024 * 1024,
+            snapshot_max_bytes: 10 * 1024 * 1024 * 1024,
         }
     }
 }
@@ -1111,7 +1111,8 @@ impl Persister {
         require_meta: bool,
     ) -> Result<SnapshotRef, PersistError> {
         // T36b: stat first to judge the cap -- over the cap the file is not read (the pitfall of pathologically re-reading the whole db,
-        // section 4.5); the fs backend's put_file streams the copy and does not materialize either.
+        // section 4.5); both backends stream the upload (fs copy, S3 multipart), so an
+        // under-cap snapshot never materializes the whole database in memory.
         let len = std::fs::metadata(db_file)
             .map_err(|e| PersistError::Corrupt(format!("snapshot stat: {e}")))?
             .len();
