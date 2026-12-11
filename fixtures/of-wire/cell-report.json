@@ -178,7 +178,23 @@
           "instanceCount": 1,
           "storageBytes": 8192,
           "truncated": false,
-          "sampledAtMs": 1760000000000
+          "sampledAtMs": 1760000000000,
+          "usage": {
+            "rowsRead": 812,
+            "rowsWritten": 26,
+            "kvRowsReadEstimated": 120,
+            "kvRowsWrittenEstimated": 40,
+            "deleteAllCalls": 1,
+            "requests": {
+              "http": 40,
+              "rpc": 12,
+              "alarm": 2,
+              "wsUpgrade": 1,
+              "wsMessagesIn": 3
+            },
+            "activeSeconds": 12.5,
+            "complete": true
+          }
         }
       }
     },

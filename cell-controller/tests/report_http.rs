@@ -41,7 +41,31 @@ async fn instances(Json(q): Json<Value>) -> Json<Value> {
         "instances": [{"id": "a".repeat(64), "bytes": 4096}],
         "storageBytes": 4096,
         "truncated": false,
-        "sampledAtMs": 1000
+        "sampledAtMs": 1000,
+        "usage": {
+            "processStartedAtMs": 1000,
+            "workers": {
+                "team:w": {
+                    "Counter": {
+                        "sqlRowsRead": 7,
+                        "sqlRowsWritten": 2,
+                        "kvRowsReadEstimated": 3,
+                        "kvRowsWrittenEstimated": 1,
+                        "deleteAllCalls": 1,
+                        "alarmRowsWritten": 1,
+                        "requests": {
+                            "http": 4,
+                            "rpc": 2,
+                            "alarm": 1,
+                            "wsUpgrade": 1,
+                            "wsMessagesIn": 6
+                        },
+                        "activeSeconds": 1.5,
+                        "complete": true
+                    }
+                }
+            }
+        }
     }))
 }
 
@@ -172,4 +196,17 @@ async fn reporter_pushes_real_http_metrics_and_instances() {
         resources["durableObjects"]["team:w"]["Counter"]["instances"][0]["id"],
         "a".repeat(64)
     );
+    let usage = &captured[0]["resources"]["durableObjects"]["team:w"]["Counter"]["usage"];
+    assert_eq!(usage["rowsRead"], 7, "{usage}");
+    assert_eq!(usage["rowsWritten"], 3, "SQL + setAlarm rows: {usage}");
+    assert_eq!(usage["kvRowsReadEstimated"], 3, "{usage}");
+    assert_eq!(usage["deleteAllCalls"], 1, "{usage}");
+    assert_eq!(usage["requests"]["wsMessagesIn"], 6, "{usage}");
+    assert_eq!(usage["activeSeconds"], 1.5, "{usage}");
+    assert_eq!(usage["complete"], true, "{usage}");
+    // The second tick sees the same cumulative counters: a zero window.
+    let second_usage = &captured[1]["resources"]["durableObjects"]["team:w"]["Counter"]["usage"];
+    assert_eq!(second_usage["rowsRead"], 0, "{second_usage}");
+    assert_eq!(second_usage["rowsWritten"], 0, "{second_usage}");
+    assert_eq!(second_usage["activeSeconds"], 0.0, "{second_usage}");
 }

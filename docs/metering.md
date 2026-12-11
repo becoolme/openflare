@@ -158,9 +158,24 @@ Object counters the platform wrapper reports per generation (#462) at
 Limits: counts accrued after the last successful poll are lost when
 a generation crashes or is SIGKILLed at its drain deadline;
 `deleteAllCalls` has no known row count and is reported only on the
-introspect view; no active-seconds (duration) counter exists yet --
-the probe carries no per-class activity signal. The cell controller
-does not consume `InstancesView.usage` yet.
+introspect view; no active-seconds (duration) counter is folded into
+the host's cumulative counters yet (#508) -- the probe reports
+`activeSeconds` and `complete`, but the host currently drops them, so
+the cell report carries the zero/complete defaults until that lands.
+
+The cell controller consumes `InstancesView.usage` on every report tick
+and republishes it per DO class as `resources.durableObjects[workerId][className].usage`:
+
+- Counters are differenced against the previous tick, so a report always
+  carries a window delta. A first sighting contributes the current
+  cumulative value exactly once (the host starts every class at zero); a
+  host restart (`processStartedAtMs` changes) re-baselines every class; a
+  counter that goes backwards contributes its new value, never a negative.
+- `rowsWritten` folds in one row per `setAlarm()`; KV row estimates stay
+  separate (`kvRowsReadEstimated`, `kvRowsWrittenEstimated`) so a consumer
+  can tell exact SQL from estimates. `deleteAllCalls` has no row count.
+- `activeSeconds` and `complete` pass through when the host publishes them
+  and default to `0` / `true` otherwise.
 
 ## Delivery semantics
 
