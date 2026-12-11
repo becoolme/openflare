@@ -142,6 +142,39 @@ async fn concurrent_requests_cause_one_wake() {
     stop(&rt, h).await;
 }
 
+/// Issue #434: if the generation goes back to sleep after this request's
+/// first wake, the request must fail fast rather than paying for a second
+/// wake. The ingress test hook models the exact post-wake pre-resolve race;
+/// `test_uninstall` gives the resolver the same shape a real hibernation
+/// commit leaves behind.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn second_sleep_after_initial_http_wake_fails_fast() {
+    let mut fx = Fixture::new();
+    let spec = fx.stub_spec("t1", &["w1"], &[]);
+    let rt = TenantRuntime::new("t1");
+    let h = spawn_s2z(&rt, spec, Some(s2z(300)));
+    wait_state(&rt, TenantState::Hibernated, Duration::from_secs(12)).await;
+
+    let state = race_ingress(&rt, Duration::from_secs(5));
+    let hook_rt = rt.clone();
+    state.set_pre_resolve_hook_for_tests(Arc::new(move || {
+        hook_rt.test_uninstall();
+        hook_rt.test_set_state(TenantState::Hibernated);
+    }));
+    let ig = start_ingress(&state).await;
+    let (status, _, body) = tokio::time::timeout(
+        Duration::from_secs(8),
+        http_get(ig.addr, "app.example.com", "/", &[]),
+    )
+    .await
+    .expect("request must fail fast after the second sleep");
+    assert_eq!(status, 503, "second sleep must not start a second wake: {body}");
+    assert_eq!(rt.stats().wakes.load(Ordering::Relaxed), 1);
+    assert_eq!(rt.wake.flights_started(), 1);
+    ig.stop().await;
+    stop(&rt, h).await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn wake_failure_returns_503() {
     let mut fx = Fixture::new();

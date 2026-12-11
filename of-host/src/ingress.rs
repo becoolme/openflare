@@ -636,6 +636,9 @@ pub struct IngressState {
     /// Standalone containers: runner socket root. Unset =
     /// [`DEFAULT_CONTAINER_RUNTIME_DIR`].
     container_runtime_dir: std::sync::OnceLock<std::path::PathBuf>,
+    /// Test seam: runs after the wake/state checks and immediately before
+    /// route resolution. Never set in production.
+    pre_resolve_hook: std::sync::OnceLock<Arc<dyn Fn() + Send + Sync>>,
 }
 
 impl IngressState {
@@ -687,6 +690,7 @@ impl IngressState {
             flights: crate::wc::Flights::default(),
             traffic: crate::traffic::TrafficAnalytics::new(Default::default()),
             container_runtime_dir: std::sync::OnceLock::new(),
+            pre_resolve_hook: std::sync::OnceLock::new(),
         })
     }
 
@@ -709,6 +713,12 @@ impl IngressState {
     /// calls are ignored).
     pub fn set_container_runtime_dir(&self, dir: std::path::PathBuf) {
         let _ = self.container_runtime_dir.set(dir);
+    }
+
+    /// Install the pre-resolve test hook (tests only; later calls are ignored).
+    #[doc(hidden)]
+    pub fn set_pre_resolve_hook_for_tests(&self, hook: Arc<dyn Fn() + Send + Sync>) {
+        let _ = self.pre_resolve_hook.set(hook);
     }
 
     /// Runner socket path for one container port:
@@ -780,6 +790,7 @@ impl IngressState {
             flights: self.flights.clone(),
             traffic: self.traffic.clone(),
             container_runtime_dir: copy_once_lock(&self.container_runtime_dir),
+            pre_resolve_hook: copy_once_lock(&self.pre_resolve_hook),
         })
     }
 
@@ -820,6 +831,7 @@ impl IngressState {
             flights: self.flights.clone(),
             traffic: self.traffic.clone(),
             container_runtime_dir: copy_once_lock(&self.container_runtime_dir),
+            pre_resolve_hook: copy_once_lock(&self.pre_resolve_hook),
         })
     }
 
@@ -860,6 +872,7 @@ impl IngressState {
             flights: self.flights.clone(),
             traffic: self.traffic.clone(),
             container_runtime_dir: copy_once_lock(&self.container_runtime_dir),
+            pre_resolve_hook: copy_once_lock(&self.pre_resolve_hook),
         })
     }
 
@@ -901,6 +914,7 @@ impl IngressState {
             flights: self.flights.clone(),
             traffic: self.traffic.clone(),
             container_runtime_dir: copy_once_lock(&self.container_runtime_dir),
+            pre_resolve_hook: copy_once_lock(&self.pre_resolve_hook),
         })
     }
 
@@ -948,6 +962,7 @@ impl IngressState {
             flights: self.flights.clone(),
             traffic: self.traffic.clone(),
             container_runtime_dir: copy_once_lock(&self.container_runtime_dir),
+            pre_resolve_hook: copy_once_lock(&self.pre_resolve_hook),
         })
     }
 
@@ -1901,6 +1916,29 @@ async fn wake_if_asleep(
         .map_err(wake_error_to_ingress)
 }
 
+/// One routed request may pay for at most one wake. A generation that goes
+/// back to sleep after that wake fails fast instead of multiplying the
+/// worst-case wait by the resolve retry count.
+async fn wake_once(
+    state: &IngressState,
+    runtime: &Arc<crate::supervisor::TenantRuntime>,
+    hold_bytes: usize,
+    used: &mut bool,
+) -> Result<bool, IngressError> {
+    if *used {
+        return Ok(false);
+    }
+    let woke = wake_if_asleep(state, runtime, hold_bytes).await?;
+    if woke {
+        *used = true;
+    }
+    Ok(woke)
+}
+
+fn self_pre_resolve_hook(state: &IngressState) -> Option<Arc<dyn Fn() + Send + Sync>> {
+    state.pre_resolve_hook.get().cloned()
+}
+
 /// Header carrying the container caller on the internal network path.
 pub const INTERNAL_CALLER_HEADER: &str = "x-openflare-caller";
 
@@ -1984,7 +2022,8 @@ async fn handle_routed(
         .and_then(|v| v.to_str().ok())
         .and_then(|v| v.parse::<usize>().ok())
         .unwrap_or(0);
-    if wake_if_asleep(&state, &runtime, hold_bytes).await? {
+    let mut wake_used = wake_if_asleep(&state, &runtime, hold_bytes).await?;
+    if wake_used {
         // Woken (or the hibernation attempt was aborted): fall through.
     }
     match runtime.state() {
@@ -2025,6 +2064,9 @@ async fn handle_routed(
     // `slot`+`guard` are acquired but BEFORE the body is streamed — so
     // a held request frees its slot exactly once on every path,
     // including a future dropped mid-await (W4-r3 P0-1).
+    if let Some(hook) = self_pre_resolve_hook(&state) {
+        hook();
+    }
     // MIG-11-r2: ONE deadline shared by the initial resolve AND the
     // post-`acquire()`-failure re-lookup — a fresh budget per pass
     // would double the worst-case hold under a switch storm.
@@ -2072,7 +2114,7 @@ async fn handle_routed(
                     // The tenant may have gone to sleep between the
                     // state check and the resolve: wake, then retry.
                     attempt += 1;
-                    if attempt < 3 && wake_if_asleep(&state, &runtime, hold_bytes).await? {
+                    if attempt < 3 && wake_once(&state, &runtime, hold_bytes, &mut wake_used).await? {
                         continue;
                     }
                     return Err(IngressError::WorkerUnavailable);
@@ -2084,7 +2126,7 @@ async fn handle_routed(
                     attempt += 1;
                     // A slot closed by a hibernation attempt: wake
                     // (aborts the attempt / relaunches) and retry.
-                    if attempt < 3 && wake_if_asleep(&state, &runtime, hold_bytes).await? {
+                    if attempt < 3 && wake_once(&state, &runtime, hold_bytes, &mut wake_used).await? {
                         continue;
                     }
                     if attempt >= 2 {
