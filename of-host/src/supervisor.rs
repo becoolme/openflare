@@ -4717,25 +4717,20 @@ impl Actor {
         let Some(dir) = self.do_tenant_dir.clone() else {
             return;
         };
+        // #432: snapshot the sweep's keep sets up front — the marker
+        // cleanup below needs `&mut self`, which cannot coexist with a
+        // borrow of `self.active` across the read_dir loop.
         let Some(active) = &self.active else {
             return;
         };
-        let live_workers: std::collections::BTreeSet<&str> = active
-            .spec
-            .worker_endpoints
-            .keys()
-            .map(|s| s.as_str())
-            .collect();
-        let keep: &std::collections::BTreeMap<String, Vec<String>> = active
+        let live_workers: std::collections::BTreeSet<String> =
+            active.spec.worker_endpoints.keys().cloned().collect();
+        let keep: std::collections::BTreeMap<String, Vec<String>> = active
             .spec
             .do_storage
             .as_ref()
-            .map(|d| &d.worker_classes)
-            .unwrap_or_else(|| {
-                static EMPTY: std::sync::OnceLock<std::collections::BTreeMap<String, Vec<String>>> =
-                    std::sync::OnceLock::new();
-                EMPTY.get_or_init(std::collections::BTreeMap::new)
-            });
+            .map(|d| d.worker_classes.clone())
+            .unwrap_or_default();
         let Ok(workers) = std::fs::read_dir(&dir) else {
             return;
         };
@@ -4756,6 +4751,11 @@ impl Actor {
                 // already dropped its `""` licence; this is the
                 // explicit fail-closed form of the same rule.)
                 if self.worker_declared(worker_id) {
+                    // #432: the worker is declared again (a re-created
+                    // incarnation) — stale Stop-episode Final markers
+                    // for classes it still declares are not departures;
+                    // clear them instead of leaving a retry behind.
+                    self.clear_stale_final_pending_markers(worker_id, &worker_dir);
                     crate::metrics::registry().inc(
                         "of_host_do_sweep_retained_total",
                         &[("kind", "worker")],
@@ -4935,7 +4935,20 @@ impl Actor {
                 // DO1-r2: `.final-snap-pending` markers re-seed the
                 // retry set after a restart AND keep themselves — the
                 // marker is cleared only when the baseline commits.
+                // #432: EXCEPT when the class is still desired under
+                // this worker (a stale Stop-episode marker): stand the
+                // retry down at the sweep, before any service pass can
+                // upload `Final` from the live dir.
                 if let Some(key) = cname.strip_suffix(FINAL_PENDING_SUFFIX) {
+                    let scope = crate::do_placement::PlacementScope {
+                        tenant: self.tenant_id.clone(),
+                        worker: worker_id.to_string(),
+                        class_key: key.to_string(),
+                        class_dir: worker_dir.join(key),
+                    };
+                    if self.stand_down_still_desired(&scope) {
+                        continue;
+                    }
                     Self::reseed_final_pending(
                         &mut self.departing_snap_pending,
                         &self.tenant_id,
@@ -7416,33 +7429,16 @@ impl Actor {
             let Some(entry) = self.departing_snap_pending.get(&pair).cloned() else {
                 continue;
             };
-            // #409: departing is computed from the CURRENT desired
-            // spec, not from the Stop episode that created the
-            // marker. A class still desired under the SAME worker
-            // (or under a live same-worker generation) is home
-            // again: uploading `Final` now would snapshot the live
-            // writer's dir mid-write, and releasing the held lease
-            // would fence the live generation. Stand down — drop
-            // the entry, the marker, and the held copy WITHOUT
-            // fencing (the live lease stays exactly as acquired).
-            if self.desired_still_wants(&entry.scope)
-                || self.do_class_same_worker_live(&entry.scope)
-            {
-                self.departing_snap_pending.remove(&pair);
-                clear_final_pending(&entry.scope);
-                self.held_departing
-                    .retain(|l| !(l.scope.worker == pair.0 && l.scope.class_key == pair.1));
-                crate::metrics::registry().inc(
-                    "of_host_do_snapshots_total",
-                    &[("tenant", &self.tenant_id), ("outcome", "final-superseded")],
-                    1.0,
-                );
-                tracing::info!(
-                    tenant = %self.tenant_id,
-                    worker = %entry.scope.worker,
-                    class = %entry.scope.class_key,
-                    "do departing-class final snapshot stood down — class still desired under this worker"
-                );
+            // #409/#432: departing is computed from the CURRENT
+            // desired spec, not from the Stop episode that created the
+            // marker. A class still desired under the SAME worker (or
+            // under a live same-worker generation) is home again:
+            // uploading `Final` now would snapshot the live writer's
+            // dir mid-write, and releasing the held lease would fence
+            // the live generation. Stand down — drop the entry, the
+            // marker, and the held copy WITHOUT fencing (the live
+            // lease stays exactly as acquired).
+            if self.stand_down_still_desired(&entry.scope) {
                 continue;
             }
             if now < entry.next_retry_at {
@@ -7887,6 +7883,64 @@ impl Actor {
             .and_then(|s| s.do_storage.as_ref())
             .and_then(|d| d.worker_classes.get(&scope.worker))
             .is_some_and(|keys| keys.iter().any(|k| k == &scope.class_key))
+    }
+
+    /// #432: stand a stale departing-Final retry (entry, on-disk
+    /// `.final-snap-pending` marker, and held lease copy) down when
+    /// the class is STILL desired under the same worker — a Stop
+    /// episode that treated every class as departing left it behind,
+    /// and a restart re-seeds it. Uploading `Final` from the live
+    /// class dir would fence that writer's later WAL adoption, and
+    /// releasing the held lease would fence the live generation, so
+    /// the held copy is dropped WITHOUT fencing. Returns true when a
+    /// retry was stood down.
+    fn stand_down_still_desired(&mut self, scope: &crate::do_placement::PlacementScope) -> bool {
+        if !self.desired_still_wants(scope) && !self.do_class_same_worker_live(scope) {
+            return false;
+        }
+        let pair = (scope.worker.clone(), scope.class_key.clone());
+        self.departing_snap_pending.remove(&pair);
+        clear_final_pending(scope);
+        self.held_departing
+            .retain(|l| !(l.scope.worker == pair.0 && l.scope.class_key == pair.1));
+        crate::metrics::registry().inc(
+            "of_host_do_snapshots_total",
+            &[("tenant", &self.tenant_id), ("outcome", "final-superseded")],
+            1.0,
+        );
+        tracing::info!(
+            tenant = %self.tenant_id,
+            worker = %scope.worker,
+            class = %scope.class_key,
+            "do departing-class final snapshot stood down — class still desired under this worker"
+        );
+        true
+    }
+
+    /// #432: clear stale `.final-snap-pending` markers in `worker_dir`
+    /// whose class the current desired spec still declares under
+    /// `worker_id` (see [`Self::stand_down_still_desired`]); markers
+    /// for classes that really left the spec are left to re-seed.
+    fn clear_stale_final_pending_markers(&mut self, worker_id: &str, worker_dir: &Path) {
+        let Ok(entries) = std::fs::read_dir(worker_dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let Some(name) = name.to_str() else {
+                continue;
+            };
+            let Some(key) = name.strip_suffix(FINAL_PENDING_SUFFIX) else {
+                continue;
+            };
+            let scope = crate::do_placement::PlacementScope {
+                tenant: self.tenant_id.clone(),
+                worker: worker_id.to_string(),
+                class_key: key.to_string(),
+                class_dir: worker_dir.join(key),
+            };
+            let _ = self.stand_down_still_desired(&scope);
+        }
     }
 
     /// MIG-17-r2 (H2): drain the serialized-switch carry through the
@@ -13638,12 +13692,11 @@ sleep 10
         );
     }
 
-    /// #409: a `.final-snap-pending` marker left by a Stop episode
-    /// reseeds a departing-Final retry after a restart — but when the
-    /// class is STILL in the desired spec (same worker), the retry
-    /// must stand down: no `Final` upload from the now-live class
-    /// dir, and no lease release for the still-desired class.
-    /// Sequence per the issue: sweep, then `install_gen`, then
+    /// #409/#432: a `.final-snap-pending` marker left by a Stop
+    /// episode must stand down after a restart when the class is STILL
+    /// in the desired spec (same worker): no `Final` upload from the
+    /// now-live class dir, and no lease release for the still-desired
+    /// class. Sequence per the issue: sweep, then `install_gen`, then
     /// `service_departing_snapshots`.
     #[tokio::test]
     async fn departing_final_stands_down_for_still_desired_class_after_restart() {
@@ -13691,7 +13744,7 @@ sleep 10
         actor.desired_spec = Some(Box::new(desired.clone()));
         actor.held_departing.push(entry.clone());
         // A prior serving generation so the sweep's live-worker
-        // branch reseeds the retry from the marker.
+        // branch sees the marker at all.
         let mut old = fake_live_gen(&dir, wall_now_ms() + 60_000).await;
         old.pid = DEAD_PID;
         old.spec.worker_endpoints.insert(
@@ -13702,8 +13755,13 @@ sleep 10
         actor.maybe_sweep_do_dirs();
         let pair = ("w1".to_string(), key.clone());
         assert!(
-            actor.departing_snap_pending.contains_key(&pair),
-            "marker must reseed the pending retry in the sweep"
+            !actor.departing_snap_pending.contains_key(&pair),
+            "the sweep must not seed a departing-Final retry for a still-desired class"
+        );
+        assert!(!marker.exists(), "the sweep clears the stale marker");
+        assert!(
+            plc.snapshot_ref(&scope).unwrap().is_none(),
+            "no Final upload may happen before the restart finishes"
         );
 
         // The new generation installs, still owning the class.
@@ -13718,7 +13776,7 @@ sleep 10
             !actor.departing_snap_pending.contains_key(&pair),
             "stale departing entry must stand down for a still-desired class"
         );
-        assert!(!marker.exists(), "stand-down clears the stale marker");
+        assert!(!marker.exists(), "the stale marker stays cleared");
         // The scope-level absence is the witness that no retry landed.
         // `of_host_do_snapshots_total` is process-global and other tests
         // in this binary commit departing retries for the same tenant,
@@ -13734,6 +13792,215 @@ sleep 10
         let rec = plc.record(&scope).unwrap().unwrap();
         assert_eq!(rec.holder, "cell-test", "lease must not be released");
         assert_eq!(rec.epoch, 1, "lease epoch must be untouched");
+        if let Some(g) = actor.active.take() {
+            g.watcher.abort();
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #432: a retry entry that was already re-seeded (the marker was
+    /// seen before the restarted desired spec landed) must stand down
+    /// on the service pass itself — not only in the sweep. No `Final`
+    /// from the live class dir, no lease release, no held copy.
+    #[tokio::test]
+    async fn departing_service_stands_down_for_still_desired_class() {
+        let dir = tmpdir("departing-service-still-desired");
+        let tenant_dir = dir.join("do-t");
+        let key = "e4".repeat(32);
+        let wdir = tenant_dir.join("w1");
+        let class_dir = wdir.join(&key);
+        std::fs::create_dir_all(&class_dir).unwrap();
+        std::fs::write(class_dir.join("payload.bin"), b"sqlite-payload").unwrap();
+        let marker = wdir.join(format!("{key}{FINAL_PENDING_SUFFIX}"));
+        std::fs::write(&marker, "1 transfer").unwrap();
+
+        let store: Arc<dyn of_objstore::ObjectStore> = Arc::new(of_objstore::MemoryStore::new());
+        let plc = Arc::new(crate::do_placement_store::ManifestDoPlacement::new(
+            store.clone(),
+            "cell-test",
+            60_000,
+            30_000,
+        ));
+        let scope = crate::do_placement::PlacementScope {
+            tenant: "t".into(),
+            worker: "w1".into(),
+            class_key: key.clone(),
+            class_dir: class_dir.clone(),
+        };
+        let lease = plc.acquire(&scope).unwrap();
+
+        let mut actor = test_actor(snap_deps(&dir, store, plc.clone()));
+        actor.do_tenant_dir = Some(tenant_dir.clone());
+        let mut desired = test_spec(&dir);
+        desired.do_storage = Some(crate::spec::DoStorageSpec {
+            tenant_dir: tenant_dir.clone(),
+            worker_classes: BTreeMap::from([("w1".to_string(), vec![key.clone()])]),
+            transfer_sources: Default::default(),
+        });
+        actor.desired_spec = Some(Box::new(desired));
+        let pair = ("w1".to_string(), key.clone());
+        actor.departing_snap_pending.insert(
+            pair.clone(),
+            DepartingPending {
+                scope: scope.clone(),
+                epoch: lease.epoch.0,
+                first_failed_ms: wall_now_ms(),
+                next_retry_at: Instant::now(),
+                attempts: 0,
+                exhausted: false,
+                is_transfer: true,
+                dir_missing: false,
+            },
+        );
+        actor.held_departing.push(DoLeaseEntry {
+            scope: scope.clone(),
+            epoch: lease.epoch,
+            expires_at_ms: wall_now_ms() + 60_000,
+        });
+
+        let superseded_pre = snap_outcome("final-superseded");
+        actor.service_departing_snapshots();
+        assert!(
+            !actor.departing_snap_pending.contains_key(&pair),
+            "still-desired class must stand down on the service pass"
+        );
+        assert!(!marker.exists(), "stand-down clears the stale marker");
+        assert!(actor.held_departing.is_empty(), "held copy dropped");
+        assert!(
+            snap_outcome("final-superseded") > superseded_pre,
+            "a final-superseded outcome must be recorded"
+        );
+        assert!(
+            plc.snapshot_ref(&scope).unwrap().is_none(),
+            "no Final snapshot may be uploaded for a still-desired class"
+        );
+        let rec = plc.record(&scope).unwrap().unwrap();
+        assert_eq!(rec.holder, "cell-test", "live lease must not be released");
+        assert_eq!(rec.epoch, lease.epoch.0, "lease epoch must be untouched");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #432: the SWEEP itself must clear `.final-snap-pending` markers
+    /// for classes the current desired spec still declares under the
+    /// same worker — they are stale Stop-episode leftovers, not a
+    /// departing lifecycle. No retry entry may be seeded for them, so
+    /// a `Final` can never be uploaded from the live class dir (which
+    /// would fence later WAL adoption) and a marker whose source dir
+    /// is already gone cannot linger across restarts forever. A marker
+    /// for a class that really left the spec still re-seeds its retry.
+    #[tokio::test]
+    async fn sweep_clears_stale_final_pending_for_still_desired_class() {
+        let dir = tmpdir("sweep-stale-marker-desired");
+        let tenant_dir = dir.join("do-t");
+        let wdir = tenant_dir.join("w1");
+        let desired_key = "d1".repeat(32);
+        let desired_no_dir_key = "d2".repeat(32);
+        let departing_key = "d3".repeat(32);
+        let desired_dir = wdir.join(&desired_key);
+        let departing_dir = wdir.join(&departing_key);
+        std::fs::create_dir_all(&desired_dir).unwrap();
+        std::fs::write(desired_dir.join("payload.bin"), b"sqlite-payload").unwrap();
+        std::fs::create_dir_all(&departing_dir).unwrap();
+        std::fs::write(departing_dir.join("payload.bin"), b"sqlite-payload").unwrap();
+        let desired_marker = wdir.join(format!("{desired_key}{FINAL_PENDING_SUFFIX}"));
+        let no_dir_marker = wdir.join(format!("{desired_no_dir_key}{FINAL_PENDING_SUFFIX}"));
+        let departing_marker = wdir.join(format!("{departing_key}{FINAL_PENDING_SUFFIX}"));
+        std::fs::write(&desired_marker, "1 transfer").unwrap();
+        std::fs::write(&no_dir_marker, "1 transfer").unwrap();
+        std::fs::write(&departing_marker, "1 delete").unwrap();
+
+        let store: Arc<dyn of_objstore::ObjectStore> = Arc::new(of_objstore::MemoryStore::new());
+        let plc = Arc::new(crate::do_placement_store::ManifestDoPlacement::new(
+            store.clone(),
+            "cell-test",
+            60_000,
+            30_000,
+        ));
+        let desired_scope = crate::do_placement::PlacementScope {
+            tenant: "t".into(),
+            worker: "w1".into(),
+            class_key: desired_key.clone(),
+            class_dir: desired_dir.clone(),
+        };
+        let departing_scope = crate::do_placement::PlacementScope {
+            tenant: "t".into(),
+            worker: "w1".into(),
+            class_key: departing_key.clone(),
+            class_dir: departing_dir.clone(),
+        };
+        let lease = plc.acquire(&desired_scope).unwrap();
+        assert_eq!(lease.epoch.0, 1);
+        // The genuinely departing class still holds its lease (the
+        // Stop episode's marker records that epoch).
+        plc.acquire(&departing_scope).unwrap();
+        let live_entry = DoLeaseEntry {
+            scope: desired_scope.clone(),
+            epoch: lease.epoch,
+            expires_at_ms: wall_now_ms() + 60_000,
+        };
+
+        let mut actor = test_actor(snap_deps(&dir, store, plc.clone()));
+        actor.do_tenant_dir = Some(tenant_dir.clone());
+        let mut desired = test_spec(&dir);
+        desired.do_storage = Some(crate::spec::DoStorageSpec {
+            tenant_dir: tenant_dir.clone(),
+            worker_classes: BTreeMap::from([(
+                "w1".to_string(),
+                vec![desired_key.clone(), desired_no_dir_key.clone()],
+            )]),
+            transfer_sources: Default::default(),
+        });
+        actor.desired_spec = Some(Box::new(desired));
+        // The restarted generation is live and holds the class again.
+        let mut old = fake_live_gen(&dir, wall_now_ms() + 60_000).await;
+        old.pid = DEAD_PID;
+        old.leases = vec![live_entry];
+        old.spec.worker_endpoints.insert(
+            "w1".to_string(),
+            crate::endpoint::WorkerEndpoint::Tcp("127.0.0.1:1".parse().unwrap()),
+        );
+        actor.active = Some(old);
+
+        actor.maybe_sweep_do_dirs();
+        for (key, label) in [
+            (&desired_key, "still-desired class"),
+            (&desired_no_dir_key, "still-desired class whose dir is gone"),
+        ] {
+            let pair = ("w1".to_string(), key.clone());
+            assert!(
+                !actor.departing_snap_pending.contains_key(&pair),
+                "sweep must not seed a departing-Final retry for a {label}"
+            );
+        }
+        assert!(
+            !desired_marker.exists(),
+            "stale marker cleared by the sweep"
+        );
+        assert!(
+            !no_dir_marker.exists(),
+            "stale marker cleared without a dir"
+        );
+        let departing_pair = ("w1".to_string(), departing_key.clone());
+        assert!(
+            actor.departing_snap_pending.contains_key(&departing_pair),
+            "a marker for a class that left the spec still reseeds its retry"
+        );
+        assert!(departing_marker.exists());
+
+        // Even if the retry service runs before another install, the
+        // desired class must never upload from its live dir.
+        actor.service_departing_snapshots();
+        assert!(
+            plc.snapshot_ref(&desired_scope).unwrap().is_none(),
+            "no Final snapshot may be uploaded for a still-desired class"
+        );
+        let rec = plc.record(&desired_scope).unwrap().unwrap();
+        assert_eq!(rec.holder, "cell-test", "live lease must not be released");
+        assert_eq!(rec.epoch, 1, "live lease epoch must be untouched");
+        // The genuinely departing class still completes its Final.
+        assert!(!departing_marker.exists());
+        assert!(plc.snapshot_ref(&departing_scope).unwrap().is_some());
         if let Some(g) = actor.active.take() {
             g.watcher.abort();
         }
