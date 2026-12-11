@@ -83,12 +83,21 @@ accounting, and the guard is released when the session ends for any reason.
 If either side fails to complete its upgrade, a metric is recorded and the
 connection is closed; the guard and the session slot are still released.
 
+One exception: on a serialized Durable Object redeploy the old generation's
+upgraded sessions do not count as blocking in-flight work. The drain
+force-closes them immediately with a WebSocket close frame (`1001` "going
+away", counted by `of_host_ws_force_closed_total`) so clients reconnect to
+the new generation; the switch itself is bounded by
+`switchHoldMs - doSwitchWaitUntilGraceMs` (see
+[`docs/bindings/durable-objects.md`](bindings/durable-objects.md)).
+
 ## Metrics
 
 | Metric | Labels | Meaning |
 | --- | --- | --- |
 | `of_host_ws_sessions_total` | `worker_id`, `outcome` | Handshake outcomes: `upgraded`, `rejected_capacity` (ingress-wide cap), `rejected_tenant_capacity` (per-tenant cap), `rejected_upstream`, `client_upgrade_failed`, `upstream_upgrade_failed`. |
-| `of_host_ws_session_end_total` | `worker_id`, `reason` | Why an upgraded session ended: `closed`, `error`, `idle_timeout`, `max_duration`. An abrupt peer reset is reported as `error`. |
+| `of_host_ws_session_end_total` | `worker_id`, `reason` | Why an upgraded session ended: `closed`, `error`, `idle_timeout`, `max_duration`, `going_away` (force-closed `1001` by a DO redeploy switch). An abrupt peer reset is reported as `error`. |
+| `of_host_ws_force_closed_total` | none | Upgraded sessions force-closed with `1001` by a serialized DO switch drain. |
 | `of_host_ws_active_sessions` | none | Gauge of sessions currently open. |
 | `of_host_ws_bytes_total` | `worker_id`, `dir` | Bytes relayed, `dir` is `client_to_worker` or `worker_to_client`. |
 
@@ -115,7 +124,9 @@ the handshake completes, not when the session ends.
   `docs/do-hibernation.md`.
 - When a deployment switches generations, the old generation is drained for a
   grace period. A session still open when the grace period expires is cut.
-  Clients are expected to reconnect.
+  Clients are expected to reconnect. On a serialized Durable Object switch
+  the session is instead closed promptly with `1001` "going away" (it does
+  not count toward the switch drain — see above).
 - Only HTTP/1.1 upgrades are supported.
 - The per-tenant cap counts sessions on this ingress only. It is not shared
   across hosts.

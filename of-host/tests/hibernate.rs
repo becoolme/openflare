@@ -4,16 +4,23 @@
 mod common;
 
 use common::*;
+use of_host::do_placement::{
+    DoPlacement, PlacementEpoch, PlacementError, PlacementLease, PlacementScope,
+};
+use of_host::do_placement_store::ManifestDoPlacement;
+use of_host::endpoint::WorkerEndpoint;
 use of_host::hibernate::{BlockerChain, FixedWindowPolicy, ScaleToZero, WakeCoordinator};
 use of_host::ingress::IngressState;
 use of_host::route::RouteTable;
-use of_host::spec::TenantLaunchSpec;
+use of_host::spec::{DoStorageSpec, TenantLaunchSpec};
 use of_host::state::TenantState;
 use of_host::supervisor::{
     SupervisorCmd, SupervisorDeps, SupervisorHandle, TenantRegistry, TenantRuntime,
 };
+use of_objstore::{MemoryStore, ObjectStore};
+use std::collections::BTreeMap;
 use std::sync::atomic::Ordering;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 fn s2z(idle_ms: u64) -> ScaleToZero {
@@ -131,6 +138,39 @@ async fn concurrent_requests_cause_one_wake() {
         1,
         "exactly one launch"
     );
+    ig.stop().await;
+    stop(&rt, h).await;
+}
+
+/// Issue #434: if the generation goes back to sleep after this request's
+/// first wake, the request must fail fast rather than paying for a second
+/// wake. The ingress test hook models the exact post-wake pre-resolve race;
+/// `test_uninstall` gives the resolver the same shape a real hibernation
+/// commit leaves behind.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn second_sleep_after_initial_http_wake_fails_fast() {
+    let mut fx = Fixture::new();
+    let spec = fx.stub_spec("t1", &["w1"], &[]);
+    let rt = TenantRuntime::new("t1");
+    let h = spawn_s2z(&rt, spec, Some(s2z(300)));
+    wait_state(&rt, TenantState::Hibernated, Duration::from_secs(12)).await;
+
+    let state = race_ingress(&rt, Duration::from_secs(5));
+    let hook_rt = rt.clone();
+    state.set_pre_resolve_hook_for_tests(Arc::new(move || {
+        hook_rt.test_uninstall();
+        hook_rt.test_set_state(TenantState::Hibernated);
+    }));
+    let ig = start_ingress(&state).await;
+    let (status, _, body) = tokio::time::timeout(
+        Duration::from_secs(8),
+        http_get(ig.addr, "app.example.com", "/", &[]),
+    )
+    .await
+    .expect("request must fail fast after the second sleep");
+    assert_eq!(status, 503, "second sleep must not start a second wake: {body}");
+    assert_eq!(rt.stats().wakes.load(Ordering::Relaxed), 1);
+    assert_eq!(rt.wake.flights_started(), 1);
     ig.stop().await;
     stop(&rt, h).await;
 }
@@ -382,6 +422,477 @@ async fn bad_apply_during_waking_fails_closed() {
         "tenant recovers after a fixed Apply"
     );
     assert_eq!(rt.serving_digest().as_deref(), Some(digest_d.as_str()));
+    ig.stop().await;
+    stop(&rt, h).await;
+}
+
+// ---- Hibernation/wake ordering with DO leases (issue #453) ----
+
+/// `DoPlacement` wrapper over a real `ManifestDoPlacement` that records
+/// every granted class lease. While one epoch is live for a class, a
+/// second DISTINCT epoch may never be granted: that would be two
+/// generations opening the same class dirs. `fence` is the supervisor's
+/// release path and clears the live entry; a carried switch lease is
+/// revalidated at the SAME epoch, which is not a second writer.
+struct SingleWriterPlacement {
+    inner: Arc<ManifestDoPlacement>,
+    live: Mutex<BTreeMap<String, PlacementEpoch>>,
+    violations: Mutex<Vec<String>>,
+}
+
+impl SingleWriterPlacement {
+    fn new(inner: Arc<ManifestDoPlacement>) -> Self {
+        Self {
+            inner,
+            live: Mutex::new(BTreeMap::new()),
+            violations: Mutex::new(Vec::new()),
+        }
+    }
+
+    fn grant(&self, scope: &PlacementScope, epoch: PlacementEpoch) {
+        let mut live = self.live.lock().unwrap();
+        if let Some(prev) = live.get(&scope.class_key) {
+            if *prev != epoch {
+                self.violations.lock().unwrap().push(format!(
+                    "class {}: epoch {} granted while epoch {} is still live",
+                    scope.class_key, epoch.0, prev.0
+                ));
+            }
+        }
+        live.insert(scope.class_key.clone(), epoch);
+    }
+
+    fn release(&self, scope: &PlacementScope, epoch: PlacementEpoch) {
+        let mut live = self.live.lock().unwrap();
+        if live.get(&scope.class_key) == Some(&epoch) {
+            live.remove(&scope.class_key);
+        }
+    }
+}
+
+impl DoPlacement for SingleWriterPlacement {
+    fn authoritative(&self) -> bool {
+        self.inner.authoritative()
+    }
+
+    fn renew_margin_ms(&self) -> u64 {
+        self.inner.renew_margin_ms()
+    }
+
+    fn kill_margin_ms(&self) -> u64 {
+        self.inner.kill_margin_ms()
+    }
+
+    fn acquire(&self, scope: &PlacementScope) -> Result<PlacementLease, PlacementError> {
+        let lease = self.inner.acquire(scope)?;
+        self.grant(scope, lease.epoch);
+        Ok(lease)
+    }
+
+    fn reaffirm(
+        &self,
+        scope: &PlacementScope,
+        expected: PlacementEpoch,
+    ) -> Result<PlacementLease, PlacementError> {
+        let lease = self.inner.reaffirm(scope, expected)?;
+        self.grant(scope, lease.epoch);
+        Ok(lease)
+    }
+
+    fn renew(&self, scope: &PlacementScope, epoch: PlacementEpoch) -> Result<u64, PlacementError> {
+        self.inner.renew(scope, epoch)
+    }
+
+    fn fence(&self, scope: &PlacementScope, epoch: PlacementEpoch) -> Result<(), PlacementError> {
+        let result = self.inner.fence(scope, epoch);
+        if result.is_ok() {
+            self.release(scope, epoch);
+        }
+        result
+    }
+
+    fn claim_writer(
+        &self,
+        scope: &PlacementScope,
+        epoch: PlacementEpoch,
+    ) -> Result<(), PlacementError> {
+        self.inner.claim_writer(scope, epoch)
+    }
+}
+
+fn tracker_pair() -> (Arc<ManifestDoPlacement>, Arc<SingleWriterPlacement>) {
+    let store: Arc<dyn ObjectStore> = Arc::new(MemoryStore::new());
+    let inner = Arc::new(ManifestDoPlacement::new(store, "cell-test", 60_000, 5_000));
+    let tracker = Arc::new(SingleWriterPlacement::new(inner.clone()));
+    (inner, tracker)
+}
+
+fn race_scope(tenant_dir: &std::path::Path, key: &str) -> PlacementScope {
+    PlacementScope {
+        tenant: "t1".into(),
+        worker: "w1".into(),
+        class_key: key.into(),
+        class_dir: tenant_dir.join("w1").join(key),
+    }
+}
+
+fn race_spec(
+    fx: &mut Fixture,
+    tenant_dir: &std::path::Path,
+    key: &str,
+    env: &[(&str, &str)],
+) -> TenantLaunchSpec {
+    let mut spec = fx.stub_spec("t1", &["w1"], env);
+    spec.do_storage = Some(DoStorageSpec {
+        tenant_dir: tenant_dir.to_path_buf(),
+        worker_classes: BTreeMap::from([("w1".to_string(), vec![key.to_string()])]),
+        transfer_sources: BTreeMap::new(),
+    });
+    spec
+}
+
+fn spawn_s2z_deps(
+    runtime: &Arc<TenantRuntime>,
+    spec: TenantLaunchSpec,
+    placement: Arc<dyn DoPlacement>,
+) -> SupervisorHandle {
+    let mut p = test_params();
+    p.scale_to_zero = Some(s2z(250));
+    let deps = SupervisorDeps {
+        placement,
+        ..Default::default()
+    };
+    of_host::supervisor::spawn_supervisor(runtime.clone(), spec, deps, p)
+}
+
+/// Ingress with a 15 s request timeout (longer than the wake/hold
+/// deadlines under test) and an explicit hold budget, so a request
+/// that waits past the budget is a real failure rather than a test
+/// timeout.
+fn race_ingress(rt: &Arc<TenantRuntime>, hold: Duration) -> Arc<IngressState> {
+    let registry = TenantRegistry::new();
+    registry.insert("t1".to_string(), rt.clone());
+    let state = IngressState::new(
+        registry,
+        Duration::from_secs(15),
+        Duration::from_millis(500),
+        1024,
+    );
+    let state = state.with_switch_hold(hold, 256, 32 * 1024 * 1024);
+    state.set_routes(RouteTable::from_desired(&desired()));
+    state
+}
+
+async fn wait_lease_free(plc: &ManifestDoPlacement, scope: &PlacementScope) {
+    wait_for(
+        || {
+            plc.record(scope)
+                .unwrap()
+                .is_none_or(|r| r.holder.is_empty())
+        },
+        Duration::from_secs(5),
+        "DO lease released by the hibernated generation",
+    )
+    .await;
+}
+
+fn assert_single_writer(
+    plc: &ManifestDoPlacement,
+    tracker: &SingleWriterPlacement,
+    scope: &PlacementScope,
+) {
+    let violations = tracker.violations.lock().unwrap();
+    assert!(violations.is_empty(), "{violations:?}");
+    let rec = plc.record(scope).unwrap().expect("placement record");
+    assert_eq!(rec.holder, "cell-test", "the host still owns the class");
+    assert_eq!(
+        rec.writer_epoch, rec.epoch,
+        "the live epoch is the one that launched the writer"
+    );
+    let live = tracker.live.lock().unwrap();
+    assert_eq!(
+        live.len(),
+        1,
+        "exactly one class lease is live, got {live:?}"
+    );
+    assert_eq!(
+        live.get(&scope.class_key).copied(),
+        Some(PlacementEpoch(rec.epoch)),
+        "the live lease is the placement record's epoch"
+    );
+}
+
+/// A waitUntil probe endpoint that answers `pending: 0` only after
+/// `delay`: long enough to observe the actor's `Hibernating` state
+/// (probe in flight) and race an Apply against it.
+struct SlowWuProbe {
+    addr: std::net::SocketAddr,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for SlowWuProbe {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+async fn slow_wu_probe(delay: Duration) -> SlowWuProbe {
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .unwrap();
+    let addr = listener.local_addr().unwrap();
+    let task = tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                break;
+            };
+            tokio::spawn(async move {
+                use tokio::io::{AsyncReadExt, AsyncWriteExt};
+                let mut buf = [0u8; 2048];
+                let _ = sock.read(&mut buf).await;
+                tokio::time::sleep(delay).await;
+                let body = "{\"pending\":0,\"failed\":0}";
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = sock.write_all(head.as_bytes()).await;
+                let _ = sock.write_all(body.as_bytes()).await;
+                let _ = sock.shutdown().await;
+            });
+        }
+    });
+    SlowWuProbe { addr, task }
+}
+
+/// Apply while `Hibernated`, then a request wakes the tenant: the wake
+/// must launch the newest desired exactly once, the held requests must
+/// finish inside the hold budget, and the class keeps a single writer
+/// lease.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn do_apply_while_hibernated_then_wake_keeps_one_writer() {
+    let mut fx = Fixture::new();
+    let key = "a1".repeat(32);
+    let tenant_dir = fx.dir.path().join("do").join("t1");
+    std::fs::create_dir_all(tenant_dir.join("w1").join(&key)).unwrap();
+    let scope = race_scope(&tenant_dir, &key);
+    let (plc, tracker) = tracker_pair();
+    let spec_a = race_spec(&mut fx, &tenant_dir, &key, &[("REV_A", "1")]);
+    let rt = TenantRuntime::new("t1");
+    let h = spawn_s2z_deps(&rt, spec_a, tracker.clone());
+    rt.set_alarm_gate(true, Duration::from_secs(3_600));
+    wait_state(&rt, TenantState::Ready, Duration::from_secs(8)).await;
+    wait_state(&rt, TenantState::Hibernated, Duration::from_secs(10)).await;
+    wait_lease_free(&plc, &scope).await;
+    let readies = rt.stats().readies.load(Ordering::Relaxed);
+
+    let spec_b = race_spec(&mut fx, &tenant_dir, &key, &[("REV_B", "1")]);
+    let digest_b = spec_b.config_digest.clone();
+    h.send(SupervisorCmd::Apply(Box::new(spec_b))).await;
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    assert_eq!(
+        rt.state(),
+        TenantState::Hibernated,
+        "an Apply while hibernated is lazy"
+    );
+    assert_eq!(
+        rt.stats().readies.load(Ordering::Relaxed),
+        readies,
+        "no generation launches for a lazy Apply"
+    );
+
+    let state = race_ingress(&rt, Duration::from_secs(5));
+    let ig = start_ingress(&state).await;
+    let addr = ig.addr;
+    let started = tokio::time::Instant::now();
+    let mut joins = Vec::new();
+    for _ in 0..3 {
+        joins.push(tokio::spawn(async move { get_rev(addr).await }));
+    }
+    for j in joins {
+        let (status, rev, hdrs) = tokio::time::timeout(Duration::from_secs(12), j)
+            .await
+            .expect("held wake requests must finish inside the hold budget")
+            .unwrap();
+        assert_eq!(status, 200, "{hdrs:?}");
+        assert_eq!(rev, "rev_b", "{hdrs:?}");
+    }
+    assert!(
+        started.elapsed() < Duration::from_secs(10),
+        "held requests stayed past the wake budget: {:?}",
+        started.elapsed()
+    );
+
+    assert_eq!(rt.state(), TenantState::Ready);
+    assert_eq!(
+        rt.stats().readies.load(Ordering::Relaxed) - readies,
+        1,
+        "exactly one generation serves the new config"
+    );
+    assert_eq!(rt.serving_digest().as_deref(), Some(digest_b.as_str()));
+    assert_eq!(rt.stats().crashes.load(Ordering::Relaxed), 0);
+    assert_single_writer(&plc, &tracker, &scope);
+    let (s, rev, _) = get_rev(ig.addr).await;
+    assert_eq!((s, rev.as_str()), (200, "rev_b"));
+    ig.stop().await;
+    stop(&rt, h).await;
+}
+
+/// A request starts the wake, then an Apply arrives mid-wake with a
+/// slower rewrite. The launch restarts against the newest desired; the
+/// held request is answered by it within the budget, and only one
+/// generation installs (one writer lease).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn do_wake_then_apply_mid_waking_keeps_one_writer() {
+    let mut fx = Fixture::new();
+    let key = "b2".repeat(32);
+    let tenant_dir = fx.dir.path().join("do").join("t1");
+    std::fs::create_dir_all(tenant_dir.join("w1").join(&key)).unwrap();
+    let scope = race_scope(&tenant_dir, &key);
+    let (plc, tracker) = tracker_pair();
+    let spec_a = race_spec(&mut fx, &tenant_dir, &key, &[("REV_A", "1")]);
+    let rt = TenantRuntime::new("t1");
+    let h = spawn_s2z_deps(&rt, spec_a, tracker.clone());
+    rt.set_alarm_gate(true, Duration::from_secs(3_600));
+    wait_state(&rt, TenantState::Ready, Duration::from_secs(8)).await;
+    wait_state(&rt, TenantState::Hibernated, Duration::from_secs(10)).await;
+    wait_lease_free(&plc, &scope).await;
+    let readies = rt.stats().readies.load(Ordering::Relaxed);
+
+    let spec_b = race_spec(
+        &mut fx,
+        &tenant_dir,
+        &key,
+        &[("REV_B", "1"), ("OF_STUB_READY_DELAY_MS", "1500")],
+    );
+    h.send(SupervisorCmd::Apply(Box::new(spec_b))).await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    let state = race_ingress(&rt, Duration::from_secs(5));
+    let ig = start_ingress(&state).await;
+    let addr = ig.addr;
+    let started = tokio::time::Instant::now();
+    let req = tokio::spawn(async move { get_rev(addr).await });
+    wait_state(&rt, TenantState::Waking, Duration::from_secs(5)).await;
+
+    let spec_c = race_spec(&mut fx, &tenant_dir, &key, &[("REV_C", "1")]);
+    let digest_c = spec_c.config_digest.clone();
+    h.send(SupervisorCmd::Apply(Box::new(spec_c))).await;
+
+    let (status, rev, hdrs) = tokio::time::timeout(Duration::from_secs(12), req)
+        .await
+        .expect("held wake request must finish inside the hold budget")
+        .unwrap();
+    assert_eq!(status, 200, "{hdrs:?}");
+    assert_eq!(rev, "rev_c", "the newest desired serves: {hdrs:?}");
+    assert!(
+        started.elapsed() < Duration::from_secs(10),
+        "held request stayed past the wake budget: {:?}",
+        started.elapsed()
+    );
+
+    wait_state(&rt, TenantState::Ready, Duration::from_secs(5)).await;
+    assert_eq!(
+        rt.stats().readies.load(Ordering::Relaxed) - readies,
+        1,
+        "exactly one generation installs (the aborted launch never serves)"
+    );
+    assert_eq!(rt.serving_digest().as_deref(), Some(digest_c.as_str()));
+    assert_eq!(rt.stats().crashes.load(Ordering::Relaxed), 0);
+    assert_single_writer(&plc, &tracker, &scope);
+    let (s, rev, _) = get_rev(ig.addr).await;
+    assert_eq!((s, rev.as_str()), (200, "rev_c"));
+    ig.stop().await;
+    stop(&rt, h).await;
+}
+
+/// Apply while the hibernation attempt is still STARTING (waitUntil
+/// probe in flight, not yet committed). The Apply aborts the attempt
+/// and switches; requests held by the serialized DO switch are served
+/// by the new generation inside the hold budget, and the carried lease
+/// keeps one writer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn do_hibernate_start_then_apply_keeps_one_writer() {
+    let mut fx = Fixture::new();
+    let key = "c3".repeat(32);
+    let tenant_dir = fx.dir.path().join("do").join("t1");
+    std::fs::create_dir_all(tenant_dir.join("w1").join(&key)).unwrap();
+    let scope = race_scope(&tenant_dir, &key);
+    let (plc, tracker) = tracker_pair();
+    let wu = slow_wu_probe(Duration::from_millis(1_200)).await;
+    let mut spec_a = race_spec(&mut fx, &tenant_dir, &key, &[("REV_A", "1")]);
+    spec_a.waituntil_endpoint = Some(WorkerEndpoint::Tcp(wu.addr));
+    let rt = TenantRuntime::new("t1");
+    let h = spawn_s2z_deps(&rt, spec_a, tracker.clone());
+    rt.set_alarm_gate(true, Duration::from_secs(3_600));
+    wait_state(&rt, TenantState::Ready, Duration::from_secs(8)).await;
+    let readies = rt.stats().readies.load(Ordering::Relaxed);
+    wait_state(&rt, TenantState::Hibernating, Duration::from_secs(5)).await;
+    assert_eq!(
+        rt.stats().hibernations.load(Ordering::Relaxed),
+        0,
+        "the race lands during the attempt, before the commit"
+    );
+
+    let spec_b = race_spec(
+        &mut fx,
+        &tenant_dir,
+        &key,
+        &[("REV_B", "1"), ("OF_STUB_READY_DELAY_MS", "600")],
+    );
+    let digest_b = spec_b.config_digest.clone();
+    h.send(SupervisorCmd::Apply(Box::new(spec_b))).await;
+    wait_for(
+        || rt.switch_gate.active(),
+        Duration::from_secs(5),
+        "serialized DO switch hold",
+    )
+    .await;
+
+    // Requests that arrive inside the hold wait for the new generation
+    // (the old one is draining), then resolve to it.
+    let state = race_ingress(&rt, Duration::from_secs(5));
+    let ig = start_ingress(&state).await;
+    let addr = ig.addr;
+    let started = tokio::time::Instant::now();
+    let mut joins = Vec::new();
+    for _ in 0..4 {
+        joins.push(tokio::spawn(async move { get_rev(addr).await }));
+    }
+    for j in joins {
+        let (status, rev, hdrs) = tokio::time::timeout(Duration::from_secs(12), j)
+            .await
+            .expect("held switch requests must finish inside the hold budget")
+            .unwrap();
+        assert_eq!(status, 200, "{hdrs:?}");
+        assert_eq!(rev, "rev_b", "the switch must resolve onto rev_b: {hdrs:?}");
+    }
+    assert!(
+        started.elapsed() < Duration::from_secs(7),
+        "held requests stayed past the 5s switch hold budget: {:?}",
+        started.elapsed()
+    );
+
+    wait_state(&rt, TenantState::Ready, Duration::from_secs(5)).await;
+    assert_eq!(
+        rt.stats().readies.load(Ordering::Relaxed) - readies,
+        1,
+        "exactly one generation installs for the new config"
+    );
+    assert_eq!(rt.serving_digest().as_deref(), Some(digest_b.as_str()));
+    assert_eq!(rt.stats().crashes.load(Ordering::Relaxed), 0);
+    assert_eq!(
+        rt.stats().hibernations.load(Ordering::Relaxed),
+        0,
+        "the Apply aborted the hibernation attempt before the commit"
+    );
+    assert!(
+        rt.stats().hibernate_aborts.load(Ordering::Relaxed) >= 1,
+        "the attempted sleep must be accounted as aborted"
+    );
+    assert_single_writer(&plc, &tracker, &scope);
+    let (s, rev, _) = get_rev(ig.addr).await;
+    assert_eq!((s, rev.as_str()), (200, "rev_b"));
     ig.stop().await;
     stop(&rt, h).await;
 }

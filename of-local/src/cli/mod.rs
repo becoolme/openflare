@@ -4,6 +4,7 @@
 //! `of.rs` does not accumulate unrelated resource clients and formatters.
 
 pub mod args;
+pub mod durable_objects;
 pub mod hyperdrive;
 pub mod k2;
 pub mod output;
@@ -11,3 +12,4 @@ pub mod pg;
 pub mod plane;
 pub mod secrets_store;
 pub mod vectorize;
+pub mod workflows;

@@ -2053,6 +2053,21 @@ fn read_at(p: &Path, off: u64, len: usize) -> std::io::Result<Vec<u8>> {
     Ok(buf)
 }
 
+/// Removes the wal-replay staging dir on drop (#418). The staging
+/// block has early `?` returns (stage creation, baseline copy,
+/// swap rename) and a `continue` (unfoldable image journal) that
+/// bypass end-of-iteration cleanup; the guard makes removal happen
+/// on every exit path. A host crash cannot run `Drop` — that
+/// leftover is the sweep's job, through the stage suffix in
+/// `crate::do_placement::LEASE_FILE_SUFFIXES`.
+struct ReplayStageGuard(PathBuf);
+
+impl Drop for ReplayStageGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
 /// Restore-time replay: apply `writer_epoch` segments on top of the
 /// restored baseline in `class_dir`.
 ///
@@ -2442,8 +2457,16 @@ pub fn replay_for_restore(
         // Stage: copy existing db (or start empty), apply, verify,
         // swap — baseline stays intact on any failure.
         let dst = class_dir.join(format!("{stem}.sqlite"));
-        let stage = class_dir.with_extension(format!("wal-replay-{stem}-tmp"));
+        // Fixed per-class stage name (#418): the suffix the sweep,
+        // tombstone purge and transfer sibling contract map through
+        // `WAL_REPLAY_STAGE_SUFFIX`. Stems replay sequentially, so
+        // one stage dir per class needs no stem in the name. The
+        // guard removes the stage on every exit path below — the
+        // fold-journal `continue` and the `?` returns included.
+        let stage = class_dir
+            .with_extension(crate::do_placement::WAL_REPLAY_STAGE_SUFFIX.trim_start_matches('.'));
         let _ = std::fs::remove_dir_all(&stage);
+        let _stage_guard = ReplayStageGuard(stage.clone());
         std::fs::create_dir_all(&stage).map_err(WalErr::Io)?;
         let staged = stage.join(format!("{stem}.sqlite"));
         if dst.exists() {
@@ -2528,7 +2551,8 @@ pub fn replay_for_restore(
                 );
             }
         }
-        let _ = std::fs::remove_dir_all(&stage);
+        // `_stage_guard` drops here (and on every `?`/`continue`
+        // above), removing the now-empty stage dir.
     }
     Ok(report)
 }
@@ -2688,6 +2712,49 @@ mod r5_tests {
             replay_for_restore(&store, CK, &dst, Some(&snapref(42)), 5, 1 << 30, "team").unwrap();
         assert_eq!(r.segs_applied, 0);
         assert_eq!(get_val(&dst.join("obj1.sqlite"), "a").as_deref(), Some("1"));
+        conn.close().ok();
+    }
+
+    /// #418: a failure copying the baseline image into the replay
+    /// stage (the early `?` before apply) must still remove the stage
+    /// dir — neither the fixed nor the legacy per-stem stage shape
+    /// may leak beside the class dir. The dst image is a directory,
+    /// so `fs::copy` into the stage deterministically fails.
+    #[test]
+    fn r5_wal_replay_copy_failure_cleans_stage_dir() {
+        let dir = tmpdir("418-copyfail");
+        let cls = dir.join("cls");
+        std::fs::create_dir_all(&cls).unwrap();
+        let conn = mk_db(&cls, "obj1");
+        put(&conn, "a", "1");
+        let store: Arc<dyn ObjectStore> = Arc::new(MemoryStore::new());
+        let (_t, ck) = clock();
+        let rep = DoWalReplicator::new(cfg(), store.clone(), dir.join("tmp"), ck);
+        let sc = scope(cls.clone());
+        rep.start(&sc, 5, 0);
+        rep.tick(&sc.class_key);
+        rep.on_snapshot_begin(&sc.class_key, 42);
+        let img = dir.join("img42");
+        img_copy(&cls, &img, "obj1");
+        rep.on_snapshot_image_taken(&sc.class_key, 42);
+        rep.on_snapshot_committed(&sc.class_key, 42);
+        put(&conn, "b", "2");
+        rep.tick(&sc.class_key);
+        drop(rep);
+        // The restored image db is a directory: the stage copy of it
+        // must fail with an IO error.
+        let dst = dir.join("takeover");
+        std::fs::create_dir_all(dst.join("obj1.sqlite")).unwrap();
+        let err = replay_for_restore(&store, CK, &dst, Some(&snapref(42)), 5, 1 << 30, "team");
+        assert!(err.is_err(), "copy of a directory image must fail: {err:?}");
+        assert!(
+            !dir.join("takeover.wal-replay-tmp").exists(),
+            "fixed wal-replay stage dir must be cleaned up after a copy failure"
+        );
+        assert!(
+            !dir.join("takeover.wal-replay-obj1-tmp").exists(),
+            "legacy per-stem wal-replay stage dir must be cleaned up after a copy failure"
+        );
         conn.close().ok();
     }
 

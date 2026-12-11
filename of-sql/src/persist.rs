@@ -14,7 +14,7 @@ use sha2::{Digest, Sha256};
 use std::collections::HashSet;
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 /// Persistence config (the runtime form of `[persistence]`).
 #[derive(Debug, Clone)]
@@ -42,7 +42,7 @@ impl Default for PersistConfig {
             holder: String::new(),
             checkpoint_every_commits: 64,
             retention_ms: 86_400_000,
-            snapshot_max_bytes: 8 * 1024 * 1024 * 1024,
+            snapshot_max_bytes: 10 * 1024 * 1024 * 1024,
         }
     }
 }
@@ -292,22 +292,79 @@ pub struct PromotedWriter {
     pub handle: ManifestHandle,
 }
 
-/// RV-R66: max number of objects a single `gc_orphans` deletes (including failed attempts).
+/// RV-R66: max number of objects a single `gc_orphans` pass deletes (including failed attempts).
 pub const MAX_GC_DELETES_PER_PASS: usize = 256;
+
+/// Issue #394: how many bounded passes one background GC round runs before
+/// leaving the remainder to the next round. A round therefore deletes at most
+/// `MAX_GC_PASSES_PER_ROUND * MAX_GC_DELETES_PER_PASS` objects for one database.
+pub const MAX_GC_PASSES_PER_ROUND: usize = 64;
+
+/// Issue #394: pause between passes of one round so draining a large backlog does
+/// not saturate the object store with listing/deleting calls.
+pub const GC_PASS_PAUSE: std::time::Duration = std::time::Duration::from_millis(25);
 
 /// How many baseline snapshots GC keeps (the newest N). More than one lets a reader/follower that
 /// is one checkpoint behind continue with the segment chain instead of a full re-bootstrap.
 /// This is bounded retention, not PITR: GC still deletes everything older than the window.
 pub const SNAP_RETENTION: usize = 2;
 
-/// RV-R66: result of one GC (observable, errors not swallowed).
+/// RV-R66: result of one GC pass (observable, errors not swallowed).
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct GcReport {
     pub deleted: usize,
     pub failed: usize,
-    /// Number of objects to delete that exceeded the per-run cap and are left for the next round.
+    /// Number of objects to delete that exceeded the per-pass cap and are left for the next pass.
     pub deferred: usize,
     pub list_failed: bool,
+    /// The listing hit the backend pagination bound: this pass saw only part of the prefix.
+    pub list_truncated: bool,
+    /// Number of passes run by this report (1 for a single `gc_orphans` pass).
+    pub passes: usize,
+    /// Objects still classified as orphan garbage after this pass (deferred + failed).
+    pub orphan_objects: usize,
+    /// Bytes still classified as orphan garbage after this pass (deferred + failed).
+    pub orphan_bytes: u64,
+}
+
+impl GcReport {
+    fn merge_pass(&mut self, pass: GcReport) {
+        self.deleted += pass.deleted;
+        self.failed += pass.failed;
+        self.passes += pass.passes;
+        self.list_failed |= pass.list_failed;
+        self.list_truncated = pass.list_truncated;
+        self.deferred = pass.deferred;
+        self.orphan_objects = pass.orphan_objects;
+        self.orphan_bytes = pass.orphan_bytes;
+    }
+
+    /// Whether the round should keep running passes.
+    fn continues_passes(&self) -> bool {
+        if self.list_failed {
+            return false;
+        }
+        // A truncated listing only helps when this pass deleted something: deleting
+        // exposes entries beyond the backend's list bound. Otherwise re-listing the
+        // same truncated page would spin without progress.
+        self.deferred > 0 || (self.list_truncated && self.deleted > 0)
+    }
+
+    /// Whether work is left for a later round (including a failed listing).
+    fn has_more_work(&self) -> bool {
+        self.list_failed || self.continues_passes()
+    }
+}
+
+/// Issue #394: result of draining one Persister's queued orphan-GC work.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct OrphanGcRoundReport {
+    /// Databases whose queued GC work was examined.
+    pub databases: usize,
+    pub deleted: usize,
+    pub failed: usize,
+    /// Databases with work left that were put back in the queue for a later round.
+    pub requeued: usize,
 }
 
 /// MIG-9/MIG-10: the self-check retry policy and URL sanitization now live in the shared crate
@@ -340,6 +397,10 @@ pub struct Persister {
     kind: crate::paths::ResourceKind,
     /// Time Travel retention window (ms). 0 = disabled (bounded two-snapshot GC only).
     time_travel_retention_ms: u64,
+    /// Issue #394: databases whose post-checkpoint orphan GC is queued for the
+    /// periodic sweeper. Checkpoints run under the writer lock, so they only
+    /// record the id here; listing/deleting happens off that lock.
+    pending_orphan_gc: Mutex<HashSet<String>>,
 }
 
 impl std::fmt::Debug for Persister {
@@ -395,6 +456,7 @@ impl Persister {
             db_root,
             kind,
             time_travel_retention_ms: 0,
+            pending_orphan_gc: Mutex::new(HashSet::new()),
         }
     }
 
@@ -1028,10 +1090,12 @@ impl Persister {
     }
 
     /// checkpoint: after TRUNCATE the caller passes the db image path; upload snapshot +
-    /// CAS manifest.snapshot. **This function does no GC** (RV-R66 corrects the old comment):
-    /// segments / old snapshots covered by the new snapshot are cleaned by `gc_orphans` (lazily, in bounded
-    /// fashion at the end of recovery), otherwise retained. No PITR; for the retention policy see the sql-storage doc.
-    /// Failure only returns Err (data is still protected by the segment chain) -- the caller just warns.
+    /// CAS manifest.snapshot. **This function does no GC itself** (RV-R66): after a
+    /// successful CAS the caller queues the database for the background orphan GC
+    /// ([`Self::schedule_orphan_gc`]); that sweep runs off the writer lock and drains
+    /// segments / old snapshots covered by the newest snapshots. No PITR; for the
+    /// retention policy see the sql-storage doc. Failure only returns Err (data is still
+    /// protected by the segment chain) -- the caller just warns.
     pub fn checkpoint(
         &self,
         database_id: &str,
@@ -1111,7 +1175,8 @@ impl Persister {
         require_meta: bool,
     ) -> Result<SnapshotRef, PersistError> {
         // T36b: stat first to judge the cap -- over the cap the file is not read (the pitfall of pathologically re-reading the whole db,
-        // section 4.5); the fs backend's put_file streams the copy and does not materialize either.
+        // section 4.5); both backends stream the upload (fs copy, S3 multipart), so an
+        // under-cap snapshot never materializes the whole database in memory.
         let len = std::fs::metadata(db_file)
             .map_err(|e| PersistError::Corrupt(format!("snapshot stat: {e}")))?
             .len();
@@ -1348,12 +1413,20 @@ impl Persister {
             handle.lsn >= plan.up_to_lsn,
             "restore target never exceeds the committed head"
         );
-        self.gc_orphans(
+        // Restore stays on the open path, so it runs a single bounded pass (as
+        // before) instead of a full multi-pass round: a large backlog must not
+        // delay opening the database. Issue #394: whatever that pass leaves is
+        // handed to the background sweeper instead of waiting for the next
+        // restart.
+        let gc = self.gc_orphans(
             database_id,
             handle.lsn,
             &handle.chain,
             handle.snapshot.as_ref().map(|s| s.lsn).unwrap_or(0),
         );
+        if gc.has_more_work() {
+            self.schedule_orphan_gc(database_id);
+        }
         Ok(())
     }
 
@@ -1604,17 +1677,118 @@ impl Persister {
         Ok(db_file)
     }
 
+    /// Issue #394: queue this database for a bounded background orphan-GC sweep.
+    ///
+    /// Called after a successful checkpoint manifest CAS (and safe to call
+    /// repeatedly): the set coalesces requests, and the sweeper re-reads the
+    /// current manifest before each round, so a queued request never pins a
+    /// stale committed head.
+    pub fn schedule_orphan_gc(&self, database_id: &str) {
+        let mut pending = self
+            .pending_orphan_gc
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        pending.insert(database_id.to_string());
+    }
+
+    /// Drain this Persister's queued orphan-GC work (issue #394).
+    ///
+    /// Runs off the writer lock. Each database is GC'd against a freshly read
+    /// manifest; passes loop until the per-round bound or until no deleteable
+    /// object remains. Work left over is queued again for the next sweep.
+    pub fn gc_pending_orphans(&self) -> OrphanGcRoundReport {
+        let pending: Vec<String> = {
+            let mut pending = self
+                .pending_orphan_gc
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            pending.drain().collect()
+        };
+        let mut out = OrphanGcRoundReport::default();
+        for database_id in pending {
+            let manifest = match self.read_manifest_doc(&database_id) {
+                Ok(Some(m)) => m,
+                // No manifest left (dropped/reclaimed): nothing to collect.
+                Ok(None) => continue,
+                Err(e) => {
+                    tracing::warn!(
+                        db = %database_id,
+                        error = %e,
+                        "orphan gc manifest read failed; retry next round"
+                    );
+                    self.schedule_orphan_gc(&database_id);
+                    out.requeued += 1;
+                    continue;
+                }
+            };
+            if manifest.tombstone {
+                continue;
+            }
+            out.databases += 1;
+            let baseline_lsn = manifest.snapshot.as_ref().map(|s| s.lsn).unwrap_or(0);
+            let rep = self.gc_orphans_until_clean(
+                &database_id,
+                manifest.lsn,
+                &manifest.chain,
+                baseline_lsn,
+                true,
+            );
+            out.deleted += rep.deleted;
+            out.failed += rep.failed;
+            if rep.has_more_work() {
+                self.schedule_orphan_gc(&database_id);
+                out.requeued += 1;
+            }
+        }
+        out
+    }
+
+    fn gc_orphans_until_clean(
+        &self,
+        database_id: &str,
+        committed_lsn: u64,
+        chain: &[EpochSpan],
+        baseline_lsn: u64,
+        live: bool,
+    ) -> GcReport {
+        let mut total = GcReport::default();
+        for pass in 0..MAX_GC_PASSES_PER_ROUND {
+            let this_pass =
+                self.gc_orphans_pass(database_id, committed_lsn, chain, baseline_lsn, live);
+            // Decide from this pass alone: a truncated listing is only worth
+            // re-listing when this pass deleted something.
+            let keep_going = this_pass.continues_passes();
+            total.merge_pass(this_pass);
+            crate::metrics::orphan_objects(
+                self.kind.object_prefix(),
+                database_id,
+                total.orphan_objects,
+                total.orphan_bytes,
+            );
+            if !keep_going {
+                break;
+            }
+            if pass + 1 < MAX_GC_PASSES_PER_ROUND {
+                std::thread::sleep(GC_PASS_PAUSE);
+            }
+        }
+        total
+    }
+
     /// Orphan object GC: list `db/{id}/`.
     /// - `.seg`: not on the chain / beyond committed / already covered by the baseline snapshot (`lsn <=
     ///   baseline_lsn`, snapshot semantics equivalent) -> delete.
     /// - `.snap`: only delete old baseline snapshots with `lsn < baseline_lsn` -- the baseline itself
     ///   and an in-flight snapshot (lsn >= baseline) are never touched (an in-flight uploader is finalized by the manifest CAS;
     ///   deleting it would leave restore without a baseline).
-    /// RV-R66: per-run deletion cap (bounded); the remainder is left for the next round (deletion is idempotent).
+    /// RV-R66: per-pass deletion cap (bounded); the remainder is left for the next pass (deletion is idempotent).
     /// Deletion failures are no longer silent -- counted in `GcReport.failed` with a warn, retried next round.
     /// Note: this GC keeps only a bounded window (the newest [`SNAP_RETENTION`] snapshots and the
     /// segments above the older one). It is not a time-window PITR and does not retain history for
     /// an arbitrarily lagging follower; beyond the window recovery is a fresh bootstrap.
+    ///
+    /// This is the single-pass, offline form used by tests and callers that already
+    /// stopped the writer; it treats segments beyond `committed_lsn` as orphans.
     pub fn gc_orphans(
         &self,
         database_id: &str,
@@ -1622,7 +1796,35 @@ impl Persister {
         chain: &[EpochSpan],
         baseline_lsn: u64,
     ) -> GcReport {
-        let mut rep = GcReport::default();
+        self.gc_orphans_pass(database_id, committed_lsn, chain, baseline_lsn, false)
+    }
+
+    /// Live orphan GC: like [`Self::gc_orphans`], but a segment newer than
+    /// `committed_lsn` is kept. A writer that stays up uploads a segment before
+    /// its manifest CAS, so deleting above the committed head would race that
+    /// publish and leave an acknowledged commit without its segment.
+    pub fn gc_orphans_live(
+        &self,
+        database_id: &str,
+        committed_lsn: u64,
+        chain: &[EpochSpan],
+        baseline_lsn: u64,
+    ) -> GcReport {
+        self.gc_orphans_pass(database_id, committed_lsn, chain, baseline_lsn, true)
+    }
+
+    fn gc_orphans_pass(
+        &self,
+        database_id: &str,
+        committed_lsn: u64,
+        chain: &[EpochSpan],
+        baseline_lsn: u64,
+        live: bool,
+    ) -> GcReport {
+        let mut rep = GcReport {
+            passes: 1,
+            ..GcReport::default()
+        };
         let prefix = format!("{}/{database_id}/", self.kind.object_prefix());
         // best-effort GC: work with whatever page was obtained, a truncated page is used as normal too
         // (unlisted objects are collected next round; deleting a missing key is idempotent anyway).
@@ -1634,6 +1836,7 @@ impl Persister {
                 return rep;
             }
         };
+        rep.list_truncated = page.truncated;
         // Keep the newest SNAP_RETENTION snapshots and every segment above the oldest kept
         // snapshot. A follower that is one checkpoint behind can then continue with the segment
         // chain instead of re-downloading the whole database. `baseline_lsn` remains the upper
@@ -1699,7 +1902,11 @@ impl Persister {
                 match parse_seg_name(&e.key) {
                     Some((ep, lsn)) => {
                         let covered = epoch_for_lsn(chain, lsn) == Some(ep) && lsn <= committed_lsn;
-                        !covered || lsn <= protected_lsn
+                        // A live writer uploads a segment before its manifest CAS. Above the
+                        // committed head the object may be that in-flight publish, so live GC
+                        // never deletes it (the next round sees the advanced manifest).
+                        let beyond_committed = live && lsn > committed_lsn;
+                        !beyond_committed && (!covered || lsn <= protected_lsn)
                     }
                     None => false,
                 }
@@ -1727,12 +1934,16 @@ impl Persister {
             }
             if rep.deleted + rep.failed >= MAX_GC_DELETES_PER_PASS {
                 rep.deferred += 1;
+                rep.orphan_objects += 1;
+                rep.orphan_bytes += e.size;
                 continue;
             }
             match self.store_delete(&e.key) {
                 Ok(_) => rep.deleted += 1,
                 Err(err) => {
                     rep.failed += 1;
+                    rep.orphan_objects += 1;
+                    rep.orphan_bytes += e.size;
                     tracing::warn!(db = %database_id, error = %err, "gc_orphans delete failed; retry next pass");
                 }
             }

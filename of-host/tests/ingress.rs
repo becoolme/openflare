@@ -1682,6 +1682,50 @@ async fn ws_upgrade_echo_and_in_flight_lifecycle() {
     ig.stop().await;
 }
 
+/// #410: a serialized DO-switch drain force-closes upgraded
+/// sessions on the old generation. The client must receive a
+/// WebSocket close frame with status 1001 ("going away") — not an
+/// abrupt TCP drop — and the slot guard must release with the
+/// session.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ws_force_close_sends_1001_going_away() {
+    let (up, _seen) = fake_ws_upstream(FakeMode::Echo).await;
+    let (rt, _state, ig) = ws_state("wws-force", up, Duration::from_secs(30), 16).await;
+
+    let (mut s, head) = ws_handshake(ig.addr).await;
+    assert!(head.starts_with("HTTP/1.1 101"), "head: {head}");
+    assert_eq!(rt.in_flight(), 1, "session must hold the slot");
+
+    // The do_switch drain's signal: counted once, latched after.
+    let slot = rt.endpoint_slot("wws-force").unwrap();
+    assert_eq!(slot.force_close_upgraded(), 1);
+    assert_eq!(slot.force_close_upgraded(), 0, "signal latches");
+
+    let mut frame = [0u8; 14];
+    tokio::time::timeout(Duration::from_secs(5), s.read_exact(&mut frame))
+        .await
+        .expect("going-away frame timed out")
+        .unwrap();
+    assert_eq!(
+        &frame, b"\x88\x0c\x03\xe9going away",
+        "client must see close 1001 going away"
+    );
+    // Then the tunnel drops upstream → EOF, guard released.
+    let mut c = [0u8; 16];
+    let n = tokio::time::timeout(Duration::from_secs(5), s.read(&mut c))
+        .await
+        .expect("session never ended after going away")
+        .unwrap();
+    assert_eq!(n, 0, "expected EOF after going away");
+    wait_for(
+        || rt.in_flight() == 0,
+        Duration::from_secs(5),
+        "in_flight to return to 0 after force-close",
+    )
+    .await;
+    ig.stop().await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn ws_idle_timeout_closes_session() {
     let (up, _seen) = fake_ws_upstream(FakeMode::Echo).await;
