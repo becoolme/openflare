@@ -3347,10 +3347,11 @@ fn wf_targets<'a>(
 /// WORKFLOWS_PLUGIN wiring: vendored `binding.worker.js` as
 /// `workflows.mjs`, an `Engine` DO namespace (`enableSql`,
 /// `preventEviction`, server-minted uniqueKey), and the five engine
-/// bindings. `durableObjectStorage` reuses the DECLARING worker's
-/// `do-storage-<workerId>` disk service → engine SQLite lands in the
-/// tenant DO dir under that worker's class set (placement, fencing
-/// and snapshots all apply — no parallel storage path).
+/// bindings. `durableObjectStorage` reuses the DEFINING worker's
+/// `do-storage-<workerId>` disk service (`service_worker_id`, else
+/// the declarer — W7) → engine SQLite lands in the tenant DO dir
+/// under that worker's class set (placement, fencing and snapshots
+/// all apply — no parallel storage path).
 fn emit_workflow_engine(
     out: &mut String,
     worker: &WorkerDesired,

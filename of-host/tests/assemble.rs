@@ -235,6 +235,100 @@ fn stub_do_storage_classes_cover_workflows_and_dos() {
     );
 }
 
+fn workflow_decl(
+    service_worker_id: Option<&str>,
+    name: &str,
+    ukey: &str,
+) -> snapshot_protocol::compute_desired::WorkflowDesired {
+    snapshot_protocol::compute_desired::WorkflowDesired {
+        service_worker_id: service_worker_id.map(|s| s.to_string()),
+        name: name.into(),
+        binding: "WF".into(),
+        class_name: "Pipe".into(),
+        unique_key: ukey.to_string(),
+        limits_steps: Some(0),
+        success_retention_ms: None,
+        error_retention_ms: None,
+        concurrency_limit: None,
+    }
+}
+
+/// Issue #452: a workflow declared with `service_worker_id` (wrangler
+/// `script_name`) renders its Engine namespace on the DEFINING
+/// worker's `localDisk` (of-config `wf_defining_id` in capnp.rs), so
+/// of-host must attribute the ukey to the defining worker — the
+/// worker whose dir physically holds `<ukey>/`. Attributing it to
+/// the declarer instead sends placement, snapshot/restore, stats
+/// and the sweep keep-set to a directory workerd never writes, and
+/// leaves the defining worker's real dir outside every keep-set.
+#[test]
+fn stub_do_storage_attributes_cross_worker_workflow_to_defining_worker() {
+    let fx = Fixture::new();
+    let (source, digest) = seeded_bundle();
+    let assembler = Assembler::new(
+        stub_binary(),
+        fx.work_root(),
+        Arc::new(BundleCache::new(fx.dir.path().join("cache"))),
+        source,
+        EmitMode::StubJson,
+        Default::default(),
+        Default::default(),
+        vec![],
+        std::sync::Arc::new(of_host::render_inputs::StaticRenderInputs(
+            Default::default(),
+        )),
+    );
+    let wf_ukey = "e".repeat(64);
+    let own_ukey = "d".repeat(64);
+    // wdecl declares the workflow; its engine lives on wdef.
+    let mut declarer = worker("wdecl", "a.test", &digest);
+    declarer.workflows = vec![workflow_decl(Some("wdef"), "pipe", &wf_ukey)];
+    // wdef declares no workflow of its own, only a user DO class.
+    let mut defining = worker("wdef", "b.test", &digest);
+    defining.durable_object_classes = vec![snapshot_protocol::compute_desired::DoClassDesired {
+        class_name: "Counter".into(),
+        unique_key: own_ukey.clone(),
+        enable_sql: true,
+        from_worker_id: None,
+    }];
+    let spec = assembler
+        .assemble(&tenant("t1", vec![declarer, defining]), 1, 1)
+        .unwrap();
+    let do_spec = spec.do_storage.expect("stub spec must carry do_storage");
+    let defining_keys = do_spec.worker_classes.get("wdef").unwrap_or_else(|| {
+        panic!(
+            "defining worker must appear in the class map: {:?}",
+            do_spec.worker_classes
+        )
+    });
+    assert!(
+        defining_keys.contains(&wf_ukey),
+        "cross-worker workflow ukey must be kept under the defining worker: {defining_keys:?}"
+    );
+    assert!(
+        defining_keys.contains(&own_ukey),
+        "defining worker's own DO ukey missing: {defining_keys:?}"
+    );
+    assert!(
+        !do_spec
+            .worker_classes
+            .get("wdecl")
+            .is_some_and(|keys| keys.contains(&wf_ukey)),
+        "workflow ukey must not be attributed to the declarer: {:?}",
+        do_spec.worker_classes
+    );
+    // Exactly one owner: `wf_delete` resolution fails closed on a
+    // ukey claimed by two workers, and placement would lease a
+    // phantom second dir.
+    let owners: Vec<&str> = do_spec
+        .worker_classes
+        .iter()
+        .filter(|(_, keys)| keys.contains(&wf_ukey))
+        .map(|(wid, _)| wid.as_str())
+        .collect();
+    assert_eq!(owners, vec!["wdef"], "single storage owner");
+}
+
 /// Minimal capnp `RuntimeParams` for assembly tests: one system service
 /// (`sys`) that every facade/egress hook points at.
 fn assemble_test_params(sys_digest: String) -> of_config::RuntimeParams {
@@ -339,6 +433,102 @@ fn assemble_test_params(sys_digest: String) -> of_config::RuntimeParams {
         container_runtime_dir: String::new(),
         log_tail: of_config::LogTailParams::default(),
     }
+}
+
+/// Issue #452 (capnp mode): the rendered `do-storage-<defining>`
+/// disk service must point at a directory `prepare_do_storage`
+/// actually created, `worker_classes` (the sweep/placement keep-set
+/// source) must key the workflow ukey by that same defining
+/// worker, and the wfops endpoint must follow the defining worker
+/// too (capnp binds `sock-wfops-<defining>`). The defining worker
+/// declares nothing of its own here, so pre-fix assembly created
+/// only the declarer's (unused) dir and workerd would fail closed
+/// on the missing disk path.
+#[test]
+fn capnp_cross_worker_workflow_storage_dir_is_the_defining_workers() {
+    let fx = Fixture::new();
+    let source = Arc::new(MemoryBundleSource::default());
+    let cache = Arc::new(BundleCache::new(fx.dir.path().join("cache")));
+    let bundle = of_config::VersionBundle::from_pack(&serde_json::json!({
+        "mainModule": "main.js",
+        "modules": { "main.js": "export default { fetch() { return new Response('ok') } }" },
+        "compatibilityDate": "2024-04-03",
+    }))
+    .unwrap();
+    source.insert_aliased(bundle.digest(), bundle.stored_document());
+    let sys_digest =
+        source.insert(b"export default class { fetch() { return new Response('sys') } }");
+    let params = assemble_test_params(sys_digest);
+    let do_root = fx.dir.path().join("do");
+    mkdir700(&do_root);
+    let assembler = Assembler::new(
+        PathBuf::from("/bin/true"), // not launched — materialization only
+        fx.work_root(),
+        cache,
+        source,
+        EmitMode::Capnp { params },
+        Default::default(),
+        Default::default(),
+        vec![],
+        std::sync::Arc::new(of_host::render_inputs::StaticRenderInputs(
+            Default::default(),
+        )),
+    )
+    .with_do_storage(do_root);
+
+    let wf_ukey = "e".repeat(64);
+    let mut declarer = worker("wdecl", "a.test", bundle.digest());
+    declarer.active_version.compatibility_date = "2024-04-03".to_string();
+    declarer.workflows = vec![workflow_decl(Some("wdef"), "pipe", &wf_ukey)];
+    let defining = worker("wdef", "b.test", bundle.digest());
+    let spec = assembler
+        .assemble(&tenant("t1", vec![declarer, defining]), 7, 3)
+        .unwrap();
+    let do_spec = spec.do_storage.expect("capnp spec must carry do_storage");
+    assert_eq!(
+        do_spec.worker_classes,
+        std::collections::BTreeMap::from([("wdef".to_string(), vec![wf_ukey.clone()])]),
+        "keep-set must key the workflow ukey by the defining worker"
+    );
+    // The dir workerd opens (the `do-storage-wdef` disk path) exists;
+    // the declarer — which declares no storage of its own — got none.
+    assert!(
+        do_spec.tenant_dir.join("wdef").is_dir(),
+        "defining worker storage dir must be created: {:?}",
+        do_spec.tenant_dir
+    );
+    assert!(
+        !do_spec.tenant_dir.join("wdecl").exists(),
+        "declarer must not get a storage dir for a foreign workflow"
+    );
+    let capnp = std::fs::read_to_string(&spec.config_path).unwrap();
+    assert!(
+        capnp.contains("durableObjectStorage = (localDisk = \"do-storage-wdef\")"),
+        "engine storage must point at the defining worker: {capnp}"
+    );
+    assert!(
+        capnp.contains(&format!(
+            "name = \"do-storage-wdef\", disk = (path = \"{}/wdef\"",
+            do_spec.tenant_dir.display()
+        )),
+        "disk service path must be the created defining dir: {capnp}"
+    );
+    assert!(
+        !capnp.contains("do-storage-wdecl"),
+        "declarer must have no do-storage service: {capnp}"
+    );
+    // Wfops follows the same defining-worker attribution: capnp
+    // binds `wdef-wfops.sock` and keys tokens by `wdef`.
+    assert_eq!(
+        spec.wfops_endpoints.keys().cloned().collect::<Vec<_>>(),
+        vec!["wdef".to_string()],
+        "wfops endpoint must be keyed by the defining worker"
+    );
+    assert!(
+        spec.wfop_tokens.contains_key("wdef") && !spec.wfop_tokens.contains_key("wdecl"),
+        "wfop tokens must be keyed by the defining worker: {:?}",
+        spec.wfop_tokens.keys().collect::<Vec<_>>()
+    );
 }
 
 #[test]
