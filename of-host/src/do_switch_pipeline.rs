@@ -3063,6 +3063,131 @@ mod tests {
         }
     }
 
+    /// #450: interrupt a replay halfway — the first stem's frames are
+    /// already installed, the second stem's chain is rejected — and
+    /// retry. The partially replayed dir now classifies `Newer`
+    /// against the baseline (healthy bytes, same file set), the
+    /// replay-pending marker that survived the failed attempt still
+    /// matches this baseline + writer epoch, and no live `-wal`
+    /// frames sit beside it. The retry must therefore run the replay
+    /// again over frames `obj1` has already applied, not restore over
+    /// them. Full-page frame writes must make that re-apply
+    /// idempotent: every DB passes `integrity_check` with each
+    /// committed row present exactly once — nothing duplicated,
+    /// nothing lost.
+    #[test]
+    fn newer_dir_with_matching_marker_replays_applied_frames_idempotently() {
+        let fx = b1_two_stem_fixture("b1-newer-marker");
+        let ins = vec![PipeIn {
+            scope: fx.scope.clone(),
+            carry: Carry::Lease(fx.epoch),
+            transfer_src: None,
+        }];
+        // Interrupt the replay after obj1: corrupt only obj2's
+        // post-baseline chain (the same injection as the two-stem
+        // partial-failure test above).
+        let seg_key = fx
+            .store
+            .keys()
+            .into_iter()
+            .find(|k| {
+                k.contains("/wal/obj2/") && k.contains("/000000000000002a/") && k.ends_with(".seg")
+            })
+            .expect("fixture emitted an obj2 chain seg");
+        let orig = of_objstore::block_on_store(fx.store.get(&seg_key))
+            .unwrap()
+            .unwrap()
+            .body;
+        let mut seg = of_sql::seg::decode(&orig).unwrap();
+        assert!(!seg.frames.is_empty());
+        for f in &mut seg.frames {
+            for b in f.data.iter_mut().take(64) {
+                *b = 0xAA;
+            }
+        }
+        fx.store.corrupt(&seg_key, of_sql::seg::encode(&seg));
+
+        let out1 = run(&b1_deps(&fx, cfg(4)), &ins);
+        assert!(
+            matches!(out1[0].result, Err(PipeFail::Restore(_))),
+            "rejected stem => restore failure, not a clean restore: {:?}",
+            out1[0].result
+        );
+        let db1 = fx.scope.class_dir.join("obj1.sqlite");
+        let db2 = fx.scope.class_dir.join("obj2.sqlite");
+        assert_eq!(
+            get_val(&db1, "b").as_deref(),
+            Some("2"),
+            "halfway state: obj1's frames already applied"
+        );
+        assert_eq!(get_val(&db2, "b"), None, "halfway state: obj2 not applied");
+
+        // Pin the #450 preconditions for the retry: a `Newer` verdict
+        // against the seq-42 baseline, a still-matching
+        // replay-pending marker, and no live WAL frames.
+        assert!(
+            !crate::do_snapshot::has_live_wal_frames(&fx.scope.class_dir).unwrap(),
+            "no live WAL frames beside the partially replayed dir"
+        );
+        let want = crate::do_snapshot::ReplayPending {
+            snap_epoch: fx.epoch.0,
+            snap_seq: 42,
+            writer_epoch: fx.epoch.0,
+        };
+        assert_eq!(
+            crate::do_snapshot::replay_pending(&fx.scope),
+            Some(want),
+            "replay-pending marker survived and still matches this baseline + writer epoch"
+        );
+        let manifest_key =
+            crate::do_placement_store::snap_manifest_key(&fx.scope.class_key, fx.epoch.0, 42);
+        let manifest = of_objstore::block_on_store(fx.store.get(&manifest_key))
+            .unwrap()
+            .expect("baseline manifest");
+        let meta: of_sql::do_snap::SnapshotMeta = serde_json::from_slice(&manifest.body).unwrap();
+        assert_eq!(
+            crate::do_snapshot::local_restore_state(&fx.scope.class_dir, &meta),
+            crate::do_snapshot::LocalDirState::Newer(vec!["obj1.sqlite".to_string()]),
+            "already-applied obj1 frames make the dir Newer, not Intact/Corrupt/Live"
+        );
+
+        // Repair obj2's chain and retry: replay re-applies obj1's
+        // frames over the already-applied pages, then adopts obj2's.
+        fx.store.corrupt(&seg_key, orig);
+        let out2 = run(&b1_deps(&fx, cfg(4)), &ins);
+        assert!(out2[0].result.is_ok(), "retry: {:?}", out2[0].result);
+        assert!(
+            !crate::do_snapshot::sibling_replay_pending_file(&fx.scope).exists(),
+            "marker cleared after the successful retry replay"
+        );
+        for db in [&db1, &db2] {
+            assert_eq!(get_val(db, "a").as_deref(), Some("1"), "{}", db.display());
+            assert_eq!(
+                get_val(db, "b").as_deref(),
+                Some("2"),
+                "{}: committed tail present, not lost",
+                db.display()
+            );
+            let c = rusqlite::Connection::open(db).unwrap();
+            let rows: i64 = c
+                .query_row("SELECT COUNT(*) FROM t", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(
+                rows,
+                2,
+                "{}: exactly the two committed rows, no duplicates",
+                db.display()
+            );
+            assert_eq!(
+                c.query_row("PRAGMA integrity_check", [], |r| r.get::<_, String>(0))
+                    .unwrap(),
+                "ok",
+                "{}: integrity_check passes after re-apply",
+                db.display()
+            );
+        }
+    }
+
     /// Store wrapper: forwards to `MemoryStore`; `get` panics once the
     /// per-key call count reaches `panic_at` — used to fault the
     /// record read AFTER acquire/reaffirm (B2 panic-leak path).
