@@ -199,6 +199,10 @@ pub fn test_params() -> SupervisorParams {
         drain_timeout: Duration::from_millis(600),
         wait_until_grace: Duration::from_millis(600),
         do_switch_wait_until_grace: Duration::from_millis(600),
+        // #410: unbounded by default here — integration tests keep
+        // their existing drain timings; supervisor unit tests set
+        // the budget on the actor directly.
+        switch_hold_budget: None,
         monitor_interval: Duration::from_millis(50),
         max_switch_failures: 3,
         preflight_timeout: Duration::from_secs(5),

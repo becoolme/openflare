@@ -160,14 +160,23 @@ comes back first, nothing is lost.
      failure). Unreachable pods contribute nothing (status stays unknown).
      The status is per owning tenant, not per instance.
    - of-host stale-dir guarantee (test
-     `returning_pod_with_older_epoch_dir_is_replaced_from_store`): a pod
-     whose local class dir is stamped (`<uniqueKey>.lease-epoch`) with an epoch
-     older than the committed snapshot's epoch replaces the dir from the store
-     (`allow_replace`). A dir with no epoch marker (pre-marker or unknown
-     origin) is NOT force-replaced: it is kept only if it is exactly a past
-     restore product or a live dir, and a corrupt one is re-pulled. Every
-     holder of this build stamps the marker on acquire, so a marker-less dir
-     only arises from legacy data.
+     `returning_pod_with_older_epoch_dir_fails_closed_without_touching_data`):
+     a pod whose local class dir is stamped (`<uniqueKey>.lease-epoch`) with an
+     epoch older than the committed snapshot's epoch treats that marker as a
+     stale-provenance hint, never as permission to destroy the bytes. A damaged
+     or byte-identical baseline-shaped dir is restored from the store; a
+     healthy divergent dir is ambiguous (the marker write itself may have
+     failed) and the switch fails closed with the dir untouched rather than
+     serving possibly stale data or replacing possibly newer data. A dir with
+     no epoch marker (pre-marker or unknown origin) is NOT force-replaced: it
+     is kept only if it is exactly a past restore product or a live dir, and a
+     corrupt one is re-pulled. Every holder of this build must write the marker
+     before launch; a marker write failure is a retryable launch failure.
+     Replaced dirs are retained as rotated
+     `<uniqueKey>.replaced-bak.<epoch>-<ms>` generations for operator recovery.
+     Rotation keeps the newest two generations; older generations are pruned
+     when total backup bytes exceed 2 GiB, but the generation just swapped
+     out is never deleted by the byte cap.
 3. **Automatic in-cell failover (opt-in per cell).** Done, default OFF.
    - Config `[pod_auto_failover]` in the controller TOML (module
      `cell-controller/src/pod_auto.rs`, same shape as `[d1sql].auto_failover`).

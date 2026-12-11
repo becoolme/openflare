@@ -955,6 +955,48 @@ impl IngressState {
     pub fn set_routes(&self, table: RouteTable) {
         self.routes.store(Arc::new(table));
     }
+
+    /// Converge-time publication (issue #411).
+    ///
+    /// `served`/`verified` are the snapshot pair [`RouteTable::from_snapshot`]
+    /// takes. `routes_ready` answers whether a tenant's currently
+    /// expected generation is live: when it is not, that tenant's
+    /// PREVIOUS worker routes stay published — a new hostname never
+    /// goes live before the generation that serves it, and a switch
+    /// that latches `SwitchFailed` leaves the old table in place.
+    /// Container routes and tenants without workers are published as
+    /// they converge (no worker readiness applies).
+    pub fn publish_converged_routes(
+        &self,
+        served: &snapshot_protocol::compute_desired::ComputeDesired,
+        verified: &snapshot_protocol::compute_desired::ComputeDesired,
+        preview_domain: Option<&str>,
+        routes_ready: impl Fn(&str) -> bool,
+    ) {
+        let next = RouteTable::from_snapshot(served, verified, preview_domain);
+        self.publish_routes(next, |tenant_id| {
+            served
+                .tenants
+                .iter()
+                .find(|t| t.tenant_id == tenant_id)
+                .is_some_and(|t| !t.workers.is_empty() && !routes_ready(tenant_id))
+        });
+    }
+
+    /// Publish `next`, holding back the worker routes of every tenant
+    /// `hold_back` names (see [`RouteTable::publish_when_ready`]). The
+    /// swap itself is atomic: a request sees either the previous table
+    /// or the merged one, never a half-written map.
+    pub fn publish_routes(&self, next: RouteTable, hold_back: impl Fn(&str) -> bool) {
+        let previous = self.routes.load_full();
+        let merged = RouteTable::publish_when_ready(&previous, next, hold_back);
+        self.routes.store(Arc::new(merged));
+    }
+
+    /// Currently published route table — diagnostics and tests.
+    pub fn route_table(&self) -> Arc<RouteTable> {
+        self.routes.load_full()
+    }
 }
 
 /// Copy a set-once value into a rebuilt [`IngressState`] (the
@@ -2634,7 +2676,7 @@ fn finish_ws_upgrade(
     state: &IngressState,
     mut response: hyper::Response<hyper::body::Incoming>,
     client_upgrade: Option<hyper::upgrade::OnUpgrade>,
-    guard: InFlightGuard,
+    mut guard: InFlightGuard,
     permit: Option<WsPermit>,
     worker_id: &str,
     metric: &mut crate::metrics::RequestMetric,
@@ -2657,6 +2699,10 @@ fn finish_ws_upgrade(
     scrub_upgrade_response_headers(&mut headers);
 
     permit.activate();
+    // #410: the guard now represents an upgraded session, not a
+    // request in flight — a serialized DO switch force-closes it
+    // (1001) instead of draining behind it.
+    guard.mark_upgraded();
     ws_outcome(worker_id, "upgraded");
     metric.finish(Some(StatusCode::SWITCHING_PROTOCOLS), None);
     let tunnel = WsTunnel {
@@ -2753,6 +2799,24 @@ async fn wait_idle(started: Instant, last_ms: Arc<AtomicU64>, idle_ms: u64) {
     }
 }
 
+/// #410: server→client WebSocket close frame for a serialized DO
+/// switch: FIN + opcode 8, unmasked (server frames are unmasked),
+/// status 1001 ("going away") + reason "going away" — clients
+/// reconnect to the new generation on this code.
+fn ws_going_away_frame() -> &'static [u8] {
+    b"\x88\x0c\x03\xe9going away"
+}
+
+/// #410: the force-close arm for [`pump_relay`] — resolves when the
+/// slot's latched signal fires (`going_away`); never for tunnels
+/// without a slot signal.
+async fn wait_upgraded_close(signal: Option<Arc<crate::supervisor::UpgradedCloseSignal>>) {
+    match signal {
+        Some(s) => s.wait_closed().await,
+        None => std::future::pending::<()>().await,
+    }
+}
+
 /// One duplex relay pass over the upstream half of a session. Terminal on
 /// a close or error in either direction -- crucially, unlike
 /// `copy_bidirectional`, an upstream EOF ends the pump outright instead
@@ -2772,6 +2836,7 @@ async fn pump_relay<T, U>(
     last_ms: Arc<AtomicU64>,
     idle_ms: u64,
     max_at: tokio::time::Instant,
+    upgraded_close: Option<Arc<crate::supervisor::UpgradedCloseSignal>>,
 ) -> &'static str
 where
     T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
@@ -2802,6 +2867,11 @@ where
             },
             _ = wait_idle(started, last_ms.clone(), idle_ms) => return "idle_timeout",
             _ = tokio::time::sleep_until(max_at) => return "max_duration",
+            // #410: serialized-DO-switch drain force-close — the
+            // caller answers with a 1001 going-away frame. The
+            // signal is latched in the slot, so a close that fired
+            // before this pump started still resolves immediately.
+            _ = wait_upgraded_close(upgraded_close.clone()) => return "going_away",
         }
     }
 }
@@ -2858,6 +2928,9 @@ impl WsTunnel {
 
         let idle_ms = self.idle_timeout.as_millis() as u64;
         let max_at = tokio::time::Instant::now() + self.max_duration;
+        // #410: only an upgraded guard carries the signal; a plain
+        // guard on this path (defensive) never force-closes.
+        let upgraded_close = guard.is_upgraded().then(|| guard.upgraded_close_signal());
         let reason = pump_relay(
             &mut client,
             &mut upstream,
@@ -2865,8 +2938,20 @@ impl WsTunnel {
             last_ms.clone(),
             idle_ms,
             max_at,
+            upgraded_close,
         )
         .await;
+        if reason == "going_away" {
+            // Best-effort 1001 before the drop: the frame is tiny,
+            // but a client that stopped reading must not pin the
+            // tunnel (or its guard) past the upgrade wait bound.
+            use tokio::io::AsyncWriteExt;
+            let _ = tokio::time::timeout(self.upgrade_wait, async {
+                let _ = client.write_all(ws_going_away_frame()).await;
+                let _ = client.flush().await;
+            })
+            .await;
+        }
         // Dropping both halves closes the sockets.
         drop(client);
         drop(upstream);
@@ -3727,6 +3812,18 @@ mod ws_tests {
         ));
     }
 
+    /// #410: the force-close frame is a FIN close (opcode 8),
+    /// unmasked server frame, status 1001 + "going away".
+    #[test]
+    fn going_away_frame_is_close_1001() {
+        let f = ws_going_away_frame();
+        assert_eq!(f[0], 0x88, "FIN + close opcode: {f:02x?}");
+        assert_eq!(f[1] as usize, f.len() - 2, "short-form payload length");
+        assert_eq!(f[1] & 0x80, 0, "server frames are unmasked");
+        assert_eq!(&f[2..4], &[0x03, 0xe9], "status 1001 going away");
+        assert_eq!(&f[4..], b"going away");
+    }
+
     fn scrub(inbound: &HeaderMap, ws: bool) -> HeaderMap {
         let target = crate::route::WorkerRoute {
             tenant_id: "t".into(),
@@ -4080,6 +4177,7 @@ mod ws_tests {
             last_ms,
             30_000,
             tokio::time::Instant::now() + Duration::from_secs(30),
+            None,
         );
         // The client never writes and never closes; only the upstream EOF
         // may end the pump.

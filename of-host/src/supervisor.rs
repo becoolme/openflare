@@ -62,6 +62,17 @@ pub struct SupervisorParams {
     /// `min(wait_until_grace, do_switch_wait_until_grace)`; `0`
     /// disables the wait there (idle → same-turn SIGTERM).
     pub do_switch_wait_until_grace: Duration,
+    /// #410: per-request switch-hold budget (`ingress.switchHoldMs`,
+    /// wired in the binary; `None` = holding disabled, so do_switch
+    /// drains keep the plain `drain_timeout`). A do_switch drain's
+    /// deadline is capped at `budget - effective do-switch grace`
+    /// (and at `drain_timeout`): held requests 503 at the budget, so
+    /// an old generation still busy when its capped deadline passes
+    /// is force-killed inside the hold window instead of stretching
+    /// the gate by the full drain timeout. Upgraded (WebSocket)
+    /// guards never count toward this idle wait on the do_switch
+    /// path at all — they are force-closed with 1001 by the slot.
+    pub switch_hold_budget: Option<Duration>,
     /// Resource sampling interval (default 5 s).
     pub monitor_interval: Duration,
     /// T13/M4: consecutive switch-launch failures allowed before the
@@ -135,6 +146,7 @@ impl Default for SupervisorParams {
             drain_timeout: Duration::from_secs(30),
             wait_until_grace: Duration::from_secs(30),
             do_switch_wait_until_grace: Duration::from_secs(2),
+            switch_hold_budget: Some(Duration::from_secs(10)),
             monitor_interval: Duration::from_secs(5),
             max_switch_failures: 5,
             preflight_timeout: Duration::from_secs(15),
@@ -146,13 +158,71 @@ impl Default for SupervisorParams {
     }
 }
 
+/// #410: latched force-close signal for upgraded (WebSocket)
+/// sessions on one slot. Set once, by the serialized-DO-switch drain
+/// only; ingress tunnels waiting on it close the client side with
+/// WebSocket 1001 ("going away") so clients reconnect to the new
+/// generation instead of pinning the old one for their whole life.
+/// The latch (not just `notify_waiters`, which stores no permit)
+/// makes a tunnel that starts pumping after the signal still close.
+pub struct UpgradedCloseSignal {
+    closed: AtomicBool,
+    notify: Notify,
+}
+
+impl UpgradedCloseSignal {
+    fn new() -> Self {
+        Self {
+            closed: AtomicBool::new(false),
+            notify: Notify::new(),
+        }
+    }
+
+    /// Whether the force-close has fired.
+    pub fn is_closed(&self) -> bool {
+        self.closed.load(Ordering::Acquire)
+    }
+
+    /// Latch the signal; `true` only on the first call.
+    fn close(&self) -> bool {
+        let first = !self.closed.swap(true, Ordering::AcqRel);
+        self.notify.notify_waiters();
+        first
+    }
+
+    /// Wait until the signal fires. The wake is registered+enabled
+    /// before the latch is re-checked, so a close racing this wait
+    /// can never be lost.
+    pub async fn wait_closed(&self) {
+        loop {
+            let notified = self.notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if self.is_closed() {
+                return;
+            }
+            notified.await;
+        }
+    }
+}
+
 /// One worker's routable slot inside a generation. Requests hold an
 /// [`InFlightGuard`] so a draining generation knows when its last request
 /// finished. `closed` is set when the generation starts draining so new
 /// acquisitions fail fast instead of landing on a dying process.
+///
+/// #410: in-flight work splits in two — ordinary requests
+/// (`regular_in_flight`) and upgraded WebSocket sessions
+/// (`upgraded_in_flight`, via [`InFlightGuard::mark_upgraded`]). A
+/// serialized-DO-switch drain does not wait for upgraded sessions:
+/// it force-closes them (1001, see [`Self::force_close_upgraded`])
+/// and judges idleness on regular work alone. Every other drain
+/// (plain switch, undeploy, hibernate) still counts both.
 pub struct EndpointSlot {
     endpoint: WorkerEndpoint,
-    in_flight: AtomicUsize,
+    regular_in_flight: AtomicUsize,
+    upgraded_in_flight: AtomicUsize,
+    upgraded_close: Arc<UpgradedCloseSignal>,
     closed: AtomicBool,
     drain_notify: Arc<Notify>,
 }
@@ -170,18 +240,64 @@ impl EndpointSlot {
         if self.closed.load(Ordering::Acquire) {
             return None;
         }
-        self.in_flight.fetch_add(1, Ordering::SeqCst);
+        self.regular_in_flight.fetch_add(1, Ordering::SeqCst);
         if self.closed.load(Ordering::Acquire) {
-            self.release();
+            self.release(false);
             return None;
         }
-        Some(InFlightGuard { slot: self.clone() })
+        Some(InFlightGuard {
+            slot: self.clone(),
+            upgraded: false,
+        })
     }
 
-    fn release(&self) {
-        if self.in_flight.fetch_sub(1, Ordering::SeqCst) == 1 {
+    fn release(&self, upgraded: bool) {
+        if upgraded {
+            self.upgraded_in_flight.fetch_sub(1, Ordering::SeqCst);
+            // Wake the drain service when no regular work remains
+            // (a do_switch drain is idle then) — covers the
+            // all-work-gone transition for plain drains too.
+            if self.regular_in_flight.load(Ordering::SeqCst) == 0 {
+                self.drain_notify.notify_waiters();
+            }
+        } else if self.regular_in_flight.fetch_sub(1, Ordering::SeqCst) == 1 {
             self.drain_notify.notify_waiters();
         }
+    }
+
+    /// #410: reclassify this guard's hold as an upgraded session.
+    /// Increment-first so the combined count never dips through
+    /// zero mid-promotion (a plain drain must not see a false idle).
+    fn promote_upgraded(&self) {
+        self.upgraded_in_flight.fetch_add(1, Ordering::SeqCst);
+        self.regular_in_flight.fetch_sub(1, Ordering::SeqCst);
+    }
+
+    /// #410: force-close every upgraded session on this slot.
+    /// Latches the shared signal (ingress tunnels answer with a
+    /// 1001 close frame) and counts the sessions caught by this
+    /// first signal in `of_host_ws_force_closed_total`. Returns how
+    /// many upgraded guards were live at signal time.
+    pub fn force_close_upgraded(&self) -> usize {
+        if !self.upgraded_close.close() {
+            return 0;
+        }
+        let n = self.upgraded_in_flight.load(Ordering::SeqCst);
+        if n > 0 {
+            crate::metrics::registry().inc("of_host_ws_force_closed_total", &[], n as f64);
+        }
+        n
+    }
+
+    /// The slot's upgraded-session force-close signal (ingress
+    /// tunnels await it for their whole session).
+    pub fn upgraded_close_signal(&self) -> Arc<UpgradedCloseSignal> {
+        self.upgraded_close.clone()
+    }
+
+    /// Whether upgraded sessions on this slot were force-closed.
+    pub fn upgraded_force_closed(&self) -> bool {
+        self.upgraded_close.is_closed()
     }
 
     /// Whether the slot still accepts new requests (T14 readyz).
@@ -202,9 +318,19 @@ impl EndpointSlot {
         self.closed.store(false, Ordering::Release);
     }
 
-    /// Requests currently holding this slot.
-    pub(crate) fn in_flight(&self) -> usize {
-        self.in_flight.load(Ordering::SeqCst)
+    /// Ordinary (non-upgraded) requests currently holding this slot.
+    pub(crate) fn regular_in_flight(&self) -> usize {
+        self.regular_in_flight.load(Ordering::SeqCst)
+    }
+
+    /// Upgraded (WebSocket) sessions currently holding this slot.
+    pub(crate) fn upgraded_in_flight(&self) -> usize {
+        self.upgraded_in_flight.load(Ordering::SeqCst)
+    }
+
+    /// All work currently holding this slot, upgraded included.
+    pub(crate) fn total_in_flight(&self) -> usize {
+        self.regular_in_flight() + self.upgraded_in_flight()
     }
 }
 
@@ -390,11 +516,35 @@ impl Drop for HoldPermit {
 /// count reaches zero.
 pub struct InFlightGuard {
     slot: Arc<EndpointSlot>,
+    upgraded: bool,
+}
+
+impl InFlightGuard {
+    /// #410: the request behind this guard completed a WebSocket
+    /// upgrade (ingress 101) — reclassify the hold so a serialized
+    /// DO-switch drain force-closes the session (1001) instead of
+    /// waiting for it. Idempotent.
+    pub fn mark_upgraded(&mut self) {
+        if !self.upgraded {
+            self.upgraded = true;
+            self.slot.promote_upgraded();
+        }
+    }
+
+    /// Whether this guard has been promoted to an upgraded session.
+    pub fn is_upgraded(&self) -> bool {
+        self.upgraded
+    }
+
+    /// The slot's upgraded-session force-close signal.
+    pub fn upgraded_close_signal(&self) -> Arc<UpgradedCloseSignal> {
+        self.slot.upgraded_close_signal()
+    }
 }
 
 impl Drop for InFlightGuard {
     fn drop(&mut self) {
-        self.slot.release();
+        self.slot.release(self.upgraded);
     }
 }
 
@@ -577,6 +727,12 @@ pub struct TenantRuntime {
     /// Wakes the actor when the gate changes so a structural backoff does
     /// not delay the re-evaluation.
     pub gate_notify: Notify,
+    /// Issue #411: converge-loop wake for hostname-route publication.
+    /// The actor fires it once a generation installs, so routes held
+    /// back while the switch was in flight publish at readiness
+    /// instead of on the next reload tick. Unset in unit tests / any
+    /// host that does not publish routes.
+    route_wake: std::sync::OnceLock<Arc<Notify>>,
 }
 
 impl TenantRuntime {
@@ -613,7 +769,22 @@ impl TenantRuntime {
             alarm_gate: std::sync::Mutex::new(None),
             alarm_wake_grace_ms: AtomicU64::new(60_000),
             gate_notify: Notify::new(),
+            route_wake: std::sync::OnceLock::new(),
         })
+    }
+
+    /// Issue #411: register the converge loop's route-republish wake.
+    /// Set once; later registrations are ignored.
+    pub fn set_route_wake(&self, wake: Arc<Notify>) {
+        let _ = self.route_wake.set(wake);
+    }
+
+    /// Actor write side: a generation install may have made routes the
+    /// converger held back publishable.
+    pub(crate) fn notify_route_wake(&self) {
+        if let Some(wake) = self.route_wake.get() {
+            wake.notify_one();
+        }
     }
 
     /// Scale-to-zero: record a request arrival (ingress, before slot
@@ -1052,7 +1223,9 @@ impl TenantRuntime {
                     worker,
                     Arc::new(EndpointSlot {
                         endpoint,
-                        in_flight: AtomicUsize::new(0),
+                        regular_in_flight: AtomicUsize::new(0),
+                        upgraded_in_flight: AtomicUsize::new(0),
+                        upgraded_close: Arc::new(UpgradedCloseSignal::new()),
                         closed: AtomicBool::new(false),
                         drain_notify: self.drain_notify.clone(),
                     }),
@@ -1076,7 +1249,9 @@ impl TenantRuntime {
                     worker,
                     Arc::new(EndpointSlot {
                         endpoint,
-                        in_flight: AtomicUsize::new(0),
+                        regular_in_flight: AtomicUsize::new(0),
+                        upgraded_in_flight: AtomicUsize::new(0),
+                        upgraded_close: Arc::new(UpgradedCloseSignal::new()),
                         closed: AtomicBool::new(false),
                         drain_notify: self.drain_notify.clone(),
                     }),
@@ -1109,7 +1284,9 @@ impl TenantRuntime {
                     worker,
                     Arc::new(EndpointSlot {
                         endpoint,
-                        in_flight: AtomicUsize::new(0),
+                        regular_in_flight: AtomicUsize::new(0),
+                        upgraded_in_flight: AtomicUsize::new(0),
+                        upgraded_close: Arc::new(UpgradedCloseSignal::new()),
                         closed: AtomicBool::new(false),
                         drain_notify: self.drain_notify.clone(),
                     }),
@@ -1135,7 +1312,9 @@ impl TenantRuntime {
                     worker,
                     Arc::new(EndpointSlot {
                         endpoint,
-                        in_flight: AtomicUsize::new(0),
+                        regular_in_flight: AtomicUsize::new(0),
+                        upgraded_in_flight: AtomicUsize::new(0),
+                        upgraded_close: Arc::new(UpgradedCloseSignal::new()),
                         closed: AtomicBool::new(false),
                         drain_notify: self.drain_notify.clone(),
                     }),
@@ -1179,12 +1358,13 @@ impl TenantRuntime {
         self.cron_routing.store(Arc::new(BTreeMap::new()));
     }
 
-    /// Total in-flight requests across current slots (diagnostics).
+    /// Total in-flight requests across current slots, upgraded
+    /// (WebSocket) sessions included (diagnostics).
     pub fn in_flight(&self) -> usize {
         self.routing
             .load()
             .values()
-            .map(|s| s.in_flight.load(Ordering::SeqCst))
+            .map(|s| s.total_in_flight())
             .sum()
     }
 
@@ -2052,6 +2232,7 @@ pub fn spawn_supervisor(
         probe_seq: 0,
         wait_until_grace: params.wait_until_grace,
         do_switch_wait_until_grace: params.do_switch_wait_until_grace,
+        switch_hold_budget: params.switch_hold_budget,
         wu_probe_seq: 0,
         runaway_window: FailureWindow::new(params.fail_window, params.fail_threshold),
         runaway_breaker_pending: false,
@@ -2177,6 +2358,9 @@ struct Actor {
     /// MIG-12-r2: do-switch-bounded waitUntil grace, from
     /// `SupervisorParams::do_switch_wait_until_grace`.
     do_switch_wait_until_grace: Duration,
+    /// #410: switch-hold budget bounding do_switch drain deadlines,
+    /// from `SupervisorParams::switch_hold_budget` (`None` = off).
+    switch_hold_budget: Option<Duration>,
     /// MIG-12: monotonically increasing waitUntil-probe id —
     /// separates a stale `Ev::WuProbeResult` from the in-flight probe
     /// registered on the draining generation.
@@ -3370,7 +3554,9 @@ impl Actor {
                             id.clone(),
                             Arc::new(EndpointSlot {
                                 endpoint: ep.clone(),
-                                in_flight: AtomicUsize::new(0),
+                                regular_in_flight: AtomicUsize::new(0),
+                                upgraded_in_flight: AtomicUsize::new(0),
+                                upgraded_close: Arc::new(UpgradedCloseSignal::new()),
                                 closed: AtomicBool::new(false),
                                 drain_notify: notify.clone(),
                             }),
@@ -3416,7 +3602,9 @@ impl Actor {
                             worker.clone(),
                             Arc::new(EndpointSlot {
                                 endpoint: endpoint.clone(),
-                                in_flight: AtomicUsize::new(0),
+                                regular_in_flight: AtomicUsize::new(0),
+                                upgraded_in_flight: AtomicUsize::new(0),
+                                upgraded_close: Arc::new(UpgradedCloseSignal::new()),
                                 closed: AtomicBool::new(false),
                                 drain_notify: notify.clone(),
                             }),
@@ -3556,6 +3744,13 @@ impl Actor {
         if self.state != TenantState::Ready {
             self.transit(Transition::Ready);
         }
+        // Issue #411: a generation that was switching is now the serving
+        // one — let the converge loop publish the routes it held back.
+        // Only after the Ready transition: `routes_ready` requires
+        // `Ready`, and a wake consumed while the state is still `Starting`
+        // would leave a cold-start tenant's routes withheld until the
+        // next reload tick.
+        self.runtime.notify_route_wake();
         // Scale-to-zero: residency anchor for the idle policy, and the
         // wake (if this install ended one) resolves only now — routes
         // are published and the state is Ready, so a waiter that
@@ -3893,6 +4088,14 @@ impl Actor {
             }
             let gen = self.active.take().expect("checked above");
             gen.watcher.abort();
+            // #431: the exit watcher reports `Ev::Exited` only after
+            // `wait()` reaped the crashed child, so the writer is
+            // provably dead by now. Fence its DO leases here — leaving
+            // them to lapse made every crash restart wait out the
+            // lease TTL before the relaunch could acquire. Crash /
+            // restart keeps the classic release-everything order (no
+            // switch carry: `do_wait_since` is not open).
+            Self::release_leases(&*self.deps.placement, &self.tenant_id, &gen.leases);
             let now = Instant::now();
             // PT1: per-process detector state dies with the gen; a
             // watchdog-ordered exit takes the immediate retry (its
@@ -5067,7 +5270,13 @@ impl Actor {
                             .expect("waituntil checked non-empty above"),
                     ));
                 }
-            } else if now >= gen.sigterm_at.expect("checked") + self.kill_grace {
+            } else if now >= gen.sigterm_at.expect("checked") + self.kill_grace
+                // #410: a do_switch generation that ignored SIGTERM
+                // is force-killed at its hold-capped deadline too,
+                // not one kill-grace past it — the deadline already
+                // reserves the launch remainder inside the hold.
+                || (gen.do_switch && now >= gen.deadline)
+            {
                 signal_process_group(gen.pid, libc::SIGKILL);
                 gen.killed = true;
             }
@@ -5088,6 +5297,28 @@ impl Actor {
             self.wait_until_grace.min(self.do_switch_wait_until_grace)
         } else {
             self.wait_until_grace
+        }
+    }
+
+    /// #410: the drain deadline budget for a generation entering
+    /// draining. Non-switch drains keep the full `drain_timeout`.
+    /// A do_switch drain sits inside the switch-hold window (held
+    /// requests 503 at `switch_hold_budget`), so its total idle
+    /// wait is capped at `budget - effective do-switch grace` —
+    /// leaving the grace-sized remainder for the new generation's
+    /// launch before held requests time out — and never above
+    /// `drain_timeout`. `None`/zero budget (holding disabled)
+    /// leaves the deadline unbounded by the hold.
+    fn effective_drain_timeout(&self, do_switch: bool) -> Duration {
+        if !do_switch {
+            return self.drain_timeout;
+        }
+        match self.switch_hold_budget {
+            Some(budget) if !budget.is_zero() => {
+                let grace = self.wait_until_grace.min(self.do_switch_wait_until_grace);
+                self.drain_timeout.min(budget.saturating_sub(grace))
+            }
+            _ => self.drain_timeout,
         }
     }
 
@@ -7862,6 +8093,17 @@ impl Actor {
                 slot.close();
             }
         }
+        // #410: on the serialized-DO-switch path, upgraded sessions
+        // must not hold the drain: force-close them now (ingress
+        // tunnels answer 1001 "going away"; clients reconnect to the
+        // new generation). Other drains keep counting them (below).
+        if do_switch {
+            for m in Self::gen_slot_maps(&gen) {
+                for slot in m.values() {
+                    slot.force_close_upgraded();
+                }
+            }
+        }
         // DO1-r2 P0-1: NO final snapshot here — closing the slots only
         // stops NEW requests; in-flight handlers and workerd's alarm
         // scheduler can still write until the process actually exits.
@@ -7875,7 +8117,7 @@ impl Actor {
             wfops_slots: gen.wfops_slots,
             cron_slots: gen.cron_slots,
             entered_at: now,
-            deadline: now + self.drain_timeout,
+            deadline: now + self.effective_drain_timeout(do_switch),
             sigterm_at: None,
             killed: false,
             watcher: gen.watcher,
@@ -7919,7 +8161,9 @@ impl Actor {
         ]
         .iter()
         .flat_map(|m| m.values())
-        .map(|s| s.in_flight())
+        // #410: hibernate/idle accounting still counts upgraded
+        // sessions — only the do_switch drain ignores them.
+        .map(|s| s.total_in_flight())
         .sum()
     }
 
@@ -7944,11 +8188,21 @@ impl Actor {
         ]
     }
 
+    /// #410: a do_switch drain judges idleness on regular work only
+    /// — upgraded (WebSocket) sessions were force-closed at
+    /// `push_draining` and must not stretch the switch-hold window
+    /// toward `drain_timeout`. Every other drain counts them.
     fn draining_idle(gen: &DrainingGen) -> bool {
         Self::draining_slot_maps(gen)
             .iter()
             .flat_map(|m| m.values())
-            .all(|s| s.in_flight() == 0)
+            .all(|s| {
+                if gen.do_switch {
+                    s.regular_in_flight() == 0
+                } else {
+                    s.total_in_flight() == 0
+                }
+            })
     }
 
     fn structural_facts(&self, gen: &LiveGen) -> crate::hibernate::StructuralFacts {
@@ -8693,11 +8947,7 @@ async fn swap_finalize(
     // inside the ingress hold budget.
     let settle_cap = wu_grace.min(Duration::from_millis(300));
     let settle_end = Instant::now() + settle_cap;
-    while early_slots
-        .iter()
-        .any(|s| s.in_flight.load(Ordering::Relaxed) > 0)
-        && Instant::now() < settle_end
-    {
+    while early_slots.iter().any(|s| s.total_in_flight() > 0) && Instant::now() < settle_end {
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
     // M2-r2: bounded waitUntil drain on the warm generation — the
@@ -9406,6 +9656,49 @@ impl SupervisorHost {
             supervisors: std::collections::HashMap::new(),
             applied: std::collections::HashMap::new(),
             deletion_presence_rev: std::collections::BTreeMap::new(),
+        }
+    }
+
+    /// Issue #411: may this tenant's routes for the CURRENT expected
+    /// spec go live? True only once the generation serving it is live:
+    ///
+    /// - `Ready` with a live generation whose serving digest equals the
+    ///   digest the converger last enqueued. During a switch the state
+    ///   stays `Ready` (the old generation keeps serving), so the
+    ///   digest comparison is what holds new routes back; a latched
+    ///   `SwitchFailed` never matches either.
+    /// - `Hibernated`/`Waking` have no old generation to misroute to:
+    ///   the wake path launches the newest desired, and withholding the
+    ///   routes would make the tenant unreachable (nothing would ever
+    ///   wake it).
+    ///
+    /// Every other state (starting, crashed, circuit open, draining)
+    /// answers `false` — the previous route table stays published.
+    pub fn routes_ready(&self, tenant_id: &str) -> bool {
+        let Some(runtime) = self.registry.get(tenant_id) else {
+            return false;
+        };
+        match runtime.state() {
+            TenantState::Hibernated | TenantState::Waking => true,
+            TenantState::Ready => {
+                runtime.serving()
+                    && matches!(
+                        (runtime.serving_digest(), runtime.expected_digest()),
+                        (Some(serving), Some(expected)) if serving == expected
+                    )
+            }
+            _ => false,
+        }
+    }
+
+    /// Issue #411: attach the converge loop's route-republish wake to
+    /// every tenant runtime that exists now. Called after each converge
+    /// so runtimes created by that converge are covered too.
+    pub fn attach_route_wake(&self, wake: Arc<tokio::sync::Notify>) {
+        for tenant_id in self.registry.tenant_ids() {
+            if let Some(runtime) = self.registry.get(&tenant_id) {
+                runtime.set_route_wake(wake.clone());
+            }
         }
     }
 
@@ -10598,6 +10891,7 @@ mod tests {
             probe_seq: 0,
             wait_until_grace: params.wait_until_grace,
             do_switch_wait_until_grace: params.do_switch_wait_until_grace,
+            switch_hold_budget: params.switch_hold_budget,
             wu_probe_seq: 0,
             runaway_window: FailureWindow::new(params.fail_window, params.fail_threshold),
             runaway_breaker_pending: false,
@@ -11812,7 +12106,9 @@ sleep 10
     fn busy_slot(runtime: &TenantRuntime) -> Arc<EndpointSlot> {
         Arc::new(EndpointSlot {
             endpoint: crate::endpoint::WorkerEndpoint::Tcp("127.0.0.1:1".parse().unwrap()),
-            in_flight: AtomicUsize::new(0),
+            regular_in_flight: AtomicUsize::new(0),
+            upgraded_in_flight: AtomicUsize::new(0),
+            upgraded_close: Arc::new(UpgradedCloseSignal::new()),
             closed: AtomicBool::new(false),
             drain_notify: runtime.drain_notify.clone(),
         })
@@ -11993,6 +12289,168 @@ sleep 10
         assert!(actor.draining[0].sigterm_at.is_none());
         actor.service_draining(now + actor.drain_timeout + Duration::from_secs(1));
         assert!(actor.draining[0].killed, "still-busy at deadline → SIGKILL");
+    }
+
+    /// #410: an open WebSocket (upgraded guard) on the old generation
+    /// must NOT stretch a serialized DO-switch drain toward
+    /// `drain_timeout` (30 s) while held requests 503 at the 10 s
+    /// switch hold. The drain force-closes the upgraded session,
+    /// SIGTERMs in the same turn, caps its deadline at
+    /// `switchHoldMs - doSwitchWaitUntilGraceMs`, and a request held
+    /// through the switch resolves to the NEW generation's slot.
+    #[tokio::test]
+    async fn do_switch_force_closes_upgraded_and_serves_held_request() {
+        let dir = tmpdir("410-ws-switch");
+        let mut actor = test_actor(SupervisorDeps::default());
+        actor.switch_hold_budget = Some(Duration::from_secs(10));
+        actor.do_switch_wait_until_grace = Duration::from_secs(2);
+        actor.wait_until_grace = Duration::from_secs(30);
+        actor.drain_timeout = Duration::from_secs(30);
+        let mut gen = fake_live_gen(&dir, wall_now_ms() + 120_000).await;
+        gen.pid = DEAD_PID;
+        let slot = busy_slot(&actor.runtime);
+        let mut ws_guard = slot.acquire().unwrap();
+        ws_guard.mark_upgraded();
+        assert!(ws_guard.is_upgraded());
+        assert_eq!(slot.regular_in_flight(), 0);
+        assert_eq!(slot.upgraded_in_flight(), 1);
+        assert_eq!(slot.total_in_flight(), 1);
+        gen.slots = Arc::new(BTreeMap::from([("w1".to_string(), slot.clone())]));
+
+        // Serialized switch: gate opens first, a request arriving
+        // mid-switch is HELD (not 503'd), then the old gen drains.
+        actor.runtime.switch_gate.begin();
+        let rt = actor.runtime.clone();
+        let held = tokio::spawn(async move {
+            rt.resolve_through_switch(0, Duration::from_secs(10), 256, 1 << 20, |rt| {
+                rt.endpoint_slot("w1")
+            })
+            .await
+        });
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert!(!held.is_finished(), "held request must wait out the switch");
+
+        let now = Instant::now();
+        actor.enter_draining(gen, now, true);
+        assert!(
+            slot.upgraded_force_closed(),
+            "do_switch drain must force-close upgraded sessions (1001)"
+        );
+        let g = &actor.draining[0];
+        assert!(g.do_switch);
+        assert_eq!(
+            g.deadline.duration_since(g.entered_at),
+            Duration::from_secs(10) - Duration::from_secs(2),
+            "do_switch deadline caps at switchHoldMs - doSwitchWaitUntilGraceMs"
+        );
+        assert!(
+            g.sigterm_at.is_some(),
+            "upgraded-only gen must SIGTERM same-turn, not wait out drain_timeout"
+        );
+        let rendered = crate::metrics::registry().render();
+        assert!(
+            rendered.contains("of_host_ws_force_closed_total"),
+            "force-closed sockets must be counted: {rendered}"
+        );
+
+        // New generation installs → gate clears → the held request
+        // is served by the new slot, never a 503 timeout.
+        actor.runtime.test_install(BTreeMap::from([(
+            "w1".to_string(),
+            crate::endpoint::WorkerEndpoint::Tcp("127.0.0.1:1".parse().unwrap()),
+        )]));
+        actor.runtime.switch_gate.end();
+        let resolved = tokio::time::timeout(Duration::from_secs(5), held)
+            .await
+            .expect("held request never resolved")
+            .unwrap()
+            .expect("held request must not time out into a 503");
+        let new_slot = match resolved {
+            SwitchResolve::Hit(s) => s,
+            SwitchResolve::NotDeclared => panic!("held request must hit, not NotDeclared"),
+            SwitchResolve::NoServing => panic!("held request must hit, not NoServing"),
+        };
+        assert!(
+            new_slot.acquire().is_some(),
+            "new generation must accept the held request"
+        );
+    }
+
+    /// #410: the deadline cap is not WebSocket-only — a regular
+    /// long-running request on a do_switch generation is
+    /// force-killed at `switchHoldMs - doSwitchWaitUntilGraceMs`,
+    /// well inside the plain 30 s drain timeout (which a
+    /// non-do_switch drain keeps).
+    #[tokio::test]
+    async fn do_switch_busy_regular_force_killed_at_hold_bound() {
+        let dir = tmpdir("410-busy-bound");
+        let mut actor = test_actor(SupervisorDeps::default());
+        actor.switch_hold_budget = Some(Duration::from_secs(10));
+        actor.do_switch_wait_until_grace = Duration::from_secs(2);
+        actor.wait_until_grace = Duration::from_secs(30);
+        actor.drain_timeout = Duration::from_secs(30);
+        let mut gen = fake_live_gen(&dir, wall_now_ms() + 120_000).await;
+        gen.pid = DEAD_PID;
+        let slot = busy_slot(&actor.runtime);
+        let _guard = slot.acquire().unwrap();
+        gen.slots = Arc::new(BTreeMap::from([("w1".to_string(), slot)]));
+        let now = Instant::now();
+        actor.enter_draining(gen, now, true);
+        let g = &actor.draining[0];
+        assert_eq!(
+            g.deadline.duration_since(g.entered_at),
+            Duration::from_secs(8),
+            "busy do_switch drain caps at hold - grace, not drain_timeout"
+        );
+        assert!(g.sigterm_at.is_none(), "regular work still blocks SIGTERM");
+        actor.service_draining(now + Duration::from_secs(7));
+        assert!(
+            !actor.draining[0].killed,
+            "inside the bound: still draining"
+        );
+        actor.service_draining(now + Duration::from_secs(8));
+        assert!(
+            actor.draining[0].killed,
+            "at the bound: force-killed inside the hold window"
+        );
+    }
+
+    /// #410 scope guard: a NON-do_switch drain still waits for an
+    /// upgraded session (and never force-closes it) — only the
+    /// serialized-switch path trades the socket for the hold budget.
+    #[tokio::test]
+    async fn non_do_switch_drain_still_waits_for_upgraded() {
+        let dir = tmpdir("410-nondo-ws");
+        let mut actor = test_actor(SupervisorDeps::default());
+        actor.switch_hold_budget = Some(Duration::from_secs(10));
+        let mut gen = fake_live_gen(&dir, wall_now_ms() + 120_000).await;
+        gen.pid = DEAD_PID;
+        let slot = busy_slot(&actor.runtime);
+        let mut ws_guard = slot.acquire().unwrap();
+        ws_guard.mark_upgraded();
+        gen.slots = Arc::new(BTreeMap::from([("w1".to_string(), slot.clone())]));
+        let now = Instant::now();
+        actor.enter_draining(gen, now, false);
+        assert!(
+            !slot.upgraded_force_closed(),
+            "plain drains must not force-close upgraded sessions"
+        );
+        let g = &actor.draining[0];
+        assert_eq!(
+            g.deadline.duration_since(g.entered_at),
+            actor.drain_timeout,
+            "plain drains keep the full drain timeout"
+        );
+        assert!(
+            g.sigterm_at.is_none(),
+            "plain drain still waits for the upgraded session"
+        );
+        drop(ws_guard);
+        actor.service_draining(Instant::now());
+        assert!(
+            actor.draining[0].sigterm_at.is_some(),
+            "session end idles the plain drain → SIGTERM"
+        );
     }
 
     /// MIG-11: `next_wake` must not leave an idle unsignalled draining
@@ -13251,21 +13709,19 @@ sleep 10
         actor.install_gen(gen, "d");
         assert!(actor.active.is_some(), "new generation installed");
 
-        let retried_pre = snap_outcome("final-retried-ok");
         actor.service_departing_snapshots();
         assert!(
             !actor.departing_snap_pending.contains_key(&pair),
             "stale departing entry must stand down for a still-desired class"
         );
         assert!(!marker.exists(), "stand-down clears the stale marker");
+        // The scope-level absence is the witness that no retry landed.
+        // `of_host_do_snapshots_total` is process-global and other tests
+        // in this binary commit departing retries for the same tenant,
+        // so a before/after counter delta here races them.
         assert!(
             plc.snapshot_ref(&scope).unwrap().is_none(),
             "no Final snapshot may be uploaded for a still-desired class"
-        );
-        assert_eq!(
-            snap_outcome("final-retried-ok"),
-            retried_pre,
-            "no departing-Final retry may commit for a still-desired class"
         );
         assert!(
             actor.held_departing.is_empty(),
@@ -13413,8 +13869,10 @@ sleep 10
         std::fs::create_dir_all(wdir.join(&key)).unwrap();
         std::fs::create_dir_all(wdir.join(&keep)).unwrap();
         std::fs::write(wdir.join(&key).join("sqlite.db"), b"data").unwrap();
-        // Lease + quarantine siblings naming the class are removed too.
+        // Lease + quarantine siblings naming the class are removed too,
+        // including a rotated recovery-backup generation.
         std::fs::write(wdir.join(format!("{key}.lease-epoch")), b"1").unwrap();
+        std::fs::create_dir_all(wdir.join(format!("{key}.replaced-bak.1-1700000000000"))).unwrap();
         let (mut host, store) = purge_host(&dir);
         for k in [&key, &keep] {
             of_objstore::block_on_store(store.put(&format!("do/{k}/obj"), b"x")).unwrap();
@@ -13431,6 +13889,12 @@ sleep 10
         host.converge(&desired, &asm);
         assert!(!wdir.join(&key).exists(), "class dir removed");
         assert!(!wdir.join(format!("{key}.lease-epoch")).exists());
+        assert!(
+            !wdir
+                .join(format!("{key}.replaced-bak.1-1700000000000"))
+                .exists(),
+            "rotated recovery backup purges with its class"
+        );
         assert!(wdir.join(&keep).exists(), "sibling class retained");
         assert_eq!(store.len(), 1);
     }
@@ -14752,7 +15216,9 @@ sleep 10
             "w0".to_string(),
             Arc::new(EndpointSlot {
                 endpoint: WorkerEndpoint::Unix(PathBuf::from("/nonexistent/w0.sock")),
-                in_flight: AtomicUsize::new(0),
+                regular_in_flight: AtomicUsize::new(0),
+                upgraded_in_flight: AtomicUsize::new(0),
+                upgraded_close: Arc::new(UpgradedCloseSignal::new()),
                 closed: AtomicBool::new(false),
                 drain_notify: actor.runtime.drain_notify.clone(),
             }),
@@ -14942,7 +15408,9 @@ sleep 10
         actor.runtime.switch_gate.begin();
         let slot = Arc::new(EndpointSlot {
             endpoint: WorkerEndpoint::Unix(dir.join("w0.sock")),
-            in_flight: AtomicUsize::new(0),
+            regular_in_flight: AtomicUsize::new(0),
+            upgraded_in_flight: AtomicUsize::new(0),
+            upgraded_close: Arc::new(UpgradedCloseSignal::new()),
             closed: AtomicBool::new(false),
             drain_notify: actor.runtime.drain_notify.clone(),
         });
@@ -15061,7 +15529,9 @@ sleep 10
         // re-probe inside swap_finalize must fail closed.
         let slot = Arc::new(EndpointSlot {
             endpoint: WorkerEndpoint::Unix(dir.join("early.sock")),
-            in_flight: AtomicUsize::new(0),
+            regular_in_flight: AtomicUsize::new(0),
+            upgraded_in_flight: AtomicUsize::new(0),
+            upgraded_close: Arc::new(UpgradedCloseSignal::new()),
             closed: AtomicBool::new(false),
             drain_notify: actor.runtime.drain_notify.clone(),
         });
@@ -15147,7 +15617,9 @@ sleep 10
         let mut warm = fake_warm_gen(&dir, true).await;
         let slot = Arc::new(EndpointSlot {
             endpoint: WorkerEndpoint::Unix(dir.join("early.sock")),
-            in_flight: AtomicUsize::new(0),
+            regular_in_flight: AtomicUsize::new(0),
+            upgraded_in_flight: AtomicUsize::new(0),
+            upgraded_close: Arc::new(UpgradedCloseSignal::new()),
             closed: AtomicBool::new(false),
             drain_notify: actor.runtime.drain_notify.clone(),
         });
@@ -15568,6 +16040,106 @@ sleep 10
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// #431: a serving generation's crash must fence its DO leases
+    /// once the exit watcher has reaped it. The watcher only reports
+    /// `Ev::Exited` after `wait()` returned, so the writer is
+    /// provably dead; releasing at that point lets the relaunch
+    /// acquire immediately instead of waiting out the lease TTL.
+    #[tokio::test]
+    async fn active_crash_releases_leases_after_reap() {
+        let dir = tmpdir("active-crash-lease");
+        let key = "e4".repeat(32);
+        let class_dir = dir.join("do-t").join("w1").join(&key);
+        std::fs::create_dir_all(&class_dir).unwrap();
+        let store: Arc<dyn of_objstore::ObjectStore> = Arc::new(of_objstore::MemoryStore::new());
+        let plc = Arc::new(crate::do_placement_store::ManifestDoPlacement::new(
+            store,
+            "cell-test",
+            60_000,
+            30_000,
+        ));
+        let scope = crate::do_placement::PlacementScope {
+            tenant: "t".into(),
+            worker: "w1".into(),
+            class_key: key.clone(),
+            class_dir: class_dir.clone(),
+        };
+        let lease = plc.acquire(&scope).unwrap();
+        let mut deps = SupervisorDeps::default();
+        deps.placement = plc.clone();
+        let mut actor = test_actor(deps);
+        actor.runtime.test_set_state(TenantState::Ready);
+        // A real child that exits at once, like workerd crashing with
+        // DO classes open. Its exit watcher reaps it before reporting.
+        let child = {
+            let mut cmd = tokio::process::Command::new("sh");
+            cmd.args(["-c", "exit 1"]).process_group(0);
+            cmd.spawn().unwrap()
+        };
+        let pid = child.id().expect("fresh spawn has pid");
+        let (_a, control) = tokio::net::UnixStream::pair().unwrap();
+        let watcher = spawn_exit_watcher(
+            1,
+            crate::launch::GroupChild::wrap(child, pid),
+            actor.ev_tx.clone(),
+        );
+        actor.active = Some(LiveGen {
+            id: 1,
+            pid,
+            spec: Box::new(test_spec(&dir)),
+            slots: Arc::new(BTreeMap::new()),
+            qconsumer_slots: Arc::new(BTreeMap::new()),
+            wfops_slots: Arc::new(BTreeMap::new()),
+            cron_slots: Arc::new(BTreeMap::new()),
+            watcher,
+            _control: control,
+            work_dir: dir.clone(),
+            leases: vec![DoLeaseEntry {
+                scope: scope.clone(),
+                epoch: lease.epoch,
+                expires_at_ms: wall_now_ms() + 60_000,
+            }],
+        });
+        // The watcher reports the exit only after the child was
+        // reaped; until that report the lease stays held by the
+        // crashed generation.
+        let ev = tokio::time::timeout(Duration::from_secs(10), actor.ev_rx.recv())
+            .await
+            .expect("exit watcher reports the crash")
+            .expect("event received");
+        assert!(
+            !crate::launch::pid_alive(pid),
+            "the exit report must follow the reap"
+        );
+        assert_eq!(
+            plc.record(&scope).unwrap().unwrap().holder,
+            "cell-test",
+            "the exit report alone must not release before on_ev runs"
+        );
+        actor.on_ev(ev);
+        assert!(actor.active.is_none(), "the crashed generation is gone");
+        assert_eq!(actor.state, TenantState::Crashed);
+        let rec = plc.record(&scope).unwrap().unwrap();
+        assert!(
+            rec.holder.is_empty(),
+            "the crashed generation's leases must be fenced at the exit reap"
+        );
+        // #431: the next launch must not sit out the 60 s lease TTL —
+        // a fresh acquire takes epoch+1 right away, and the armed
+        // retry is the normal crash backoff.
+        let next = plc
+            .acquire(&scope)
+            .expect("a released crash lease is acquirable immediately");
+        assert_eq!(next.epoch, PlacementEpoch(lease.epoch.0 + 1));
+        let retry = actor.retry_at.expect("crash arms the relaunch");
+        let wait = retry.saturating_duration_since(Instant::now());
+        assert!(
+            wait < Duration::from_secs(10),
+            "relaunch must wait for backoff, not the lease TTL (wait={wait:?})"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// r3: `abort_pending` also tears down a parked prewarm episode —
     /// warm process killed, early routes revoked through the shared
     /// helper (slot closed, gate released), gen dir removed.
@@ -15581,7 +16153,9 @@ sleep 10
         actor.runtime.switch_gate.begin();
         let slot = Arc::new(EndpointSlot {
             endpoint: WorkerEndpoint::Unix(dir.join("w0.sock")),
-            in_flight: AtomicUsize::new(0),
+            regular_in_flight: AtomicUsize::new(0),
+            upgraded_in_flight: AtomicUsize::new(0),
+            upgraded_close: Arc::new(UpgradedCloseSignal::new()),
             closed: AtomicBool::new(false),
             drain_notify: actor.runtime.drain_notify.clone(),
         });
@@ -15904,7 +16478,9 @@ sleep 10
         let mut warm = fake_warm_gen(&dir, true).await;
         let slot = Arc::new(EndpointSlot {
             endpoint: WorkerEndpoint::Unix(sock_dir.join("early.sock")),
-            in_flight: AtomicUsize::new(0),
+            regular_in_flight: AtomicUsize::new(0),
+            upgraded_in_flight: AtomicUsize::new(0),
+            upgraded_close: Arc::new(UpgradedCloseSignal::new()),
             closed: AtomicBool::new(false),
             drain_notify: actor.runtime.drain_notify.clone(),
         });
