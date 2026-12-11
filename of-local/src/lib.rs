@@ -612,16 +612,20 @@ impl OfLocal {
             // of THIS worker stay burnt -- a re-added class name must
             // mint a fresh generation, never resurrect a deleted
             // class's storage directory.
-            let deleted_keys: Vec<String> = record
-                .map(|w| {
-                    st_probe
-                        .do_deletions
-                        .iter()
-                        .filter(|d| d.worker_id.as_deref() == Some(w.worker_id.as_str()))
-                        .filter_map(|d| d.class_key.clone())
-                        .collect()
-                })
-                .unwrap_or_default();
+            // The worker id is derived from the name, so a worker that
+            // was deleted and is now re-created under the same name (no
+            // record any more) still sees the keys its delete
+            // tombstoned -- otherwise it would re-mint them and inherit
+            // the purged storage.
+            let worker_id = record
+                .map(|w| w.worker_id.clone())
+                .unwrap_or_else(|| worker_pkg::worker_id_for_name(&name));
+            let deleted_keys: Vec<String> = st_probe
+                .do_deletions
+                .iter()
+                .filter(|d| d.worker_id.as_deref() == Some(worker_id.as_str()))
+                .filter_map(|d| d.class_key.clone())
+                .collect();
             (prior, deleted_keys)
         };
         let do_ctx = worker_pkg::DoPackCtx {
@@ -708,16 +712,20 @@ impl OfLocal {
                 .map(|v| v.durable_object_classes.as_slice())
                 .unwrap_or(&[]);
             // #416: retired keys stay burnt across upload deploys too.
-            let deleted_keys: Vec<String> = record
-                .map(|w| {
-                    st_probe
-                        .do_deletions
-                        .iter()
-                        .filter(|d| d.worker_id.as_deref() == Some(w.worker_id.as_str()))
-                        .filter_map(|d| d.class_key.clone())
-                        .collect()
-                })
-                .unwrap_or_default();
+            // The worker id is derived from the name, so a worker that
+            // was deleted and is now re-created under the same name (no
+            // record any more) still sees the keys its delete
+            // tombstoned -- otherwise it would re-mint them and inherit
+            // the purged storage.
+            let worker_id = record
+                .map(|w| w.worker_id.clone())
+                .unwrap_or_else(|| worker_pkg::worker_id_for_name(&name));
+            let deleted_keys: Vec<String> = st_probe
+                .do_deletions
+                .iter()
+                .filter(|d| d.worker_id.as_deref() == Some(worker_id.as_str()))
+                .filter_map(|d| d.class_key.clone())
+                .collect();
             (prior, deleted_keys)
         };
         let do_ctx = worker_pkg::DoPackCtx {

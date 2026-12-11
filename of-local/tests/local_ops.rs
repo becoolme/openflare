@@ -1471,6 +1471,61 @@ fn do_worker_rename_then_delete_old_name_tombstones_old_dirs() {
     );
 }
 
+/// #438: deleting a worker and re-creating the SAME name must not
+/// resurrect the purged storage. The worker id is name-derived, so the
+/// re-created worker would otherwise re-mint the tombstoned key and the
+/// tombstone would be suppressed as "still served". The re-deploy must
+/// mint a fresh key and leave the deletion tombstone published.
+#[test]
+fn do_worker_delete_then_recreate_same_name_mints_fresh_key() {
+    let root = root();
+    let local = init(&root);
+    let dir = root.join("worker-recreate");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("main.js"), "export default {}\n").unwrap();
+    std::fs::write(
+        dir.join("wrangler.toml"),
+        "name = \"do-recreate\"\nmain = \"main.js\"\ncompatibility_date = \"2025-01-01\"\n\
+         [durable_objects]\nbindings = [{name=\"C\", class_name=\"Counter\"}]\n\
+         [[migrations]]\ntag = \"v1\"\nnew_sqlite_classes = [\"Counter\"]\n",
+    )
+    .unwrap();
+    let payload = || -> serde_json::Value {
+        let raw = std::fs::read(root.join("desired").join("envelope.json")).unwrap();
+        serde_json::from_slice::<serde_json::Value>(&raw).unwrap()["payload"].clone()
+    };
+    let class_key = |p: &serde_json::Value| -> (String, String) {
+        let w = &p["tenants"][0]["workers"][0];
+        (
+            w["workerId"].as_str().unwrap().to_string(),
+            w["durableObjectClasses"][0]["uniqueKey"]
+                .as_str()
+                .unwrap()
+                .to_string(),
+        )
+    };
+
+    local.deploy(&dir, &DeployOverrides::default()).unwrap();
+    let (id1, k1) = class_key(&payload());
+
+    local.delete_worker("do-recreate").unwrap();
+    let deletions = payload()["deletions"].clone();
+    assert_eq!(deletions[0]["classKey"], k1, "delete tombstones the key");
+
+    local.deploy(&dir, &DeployOverrides::default()).unwrap();
+    let p = payload();
+    let (id2, k2) = class_key(&p);
+    assert_eq!(id2, id1, "same name keeps its worker id");
+    assert_ne!(k2, k1, "re-created worker mints a fresh DO key");
+    let deletions = p["deletions"]
+        .as_array()
+        .expect("tombstone still published");
+    assert!(
+        deletions.iter().any(|d| d["classKey"] == k1.as_str()),
+        "the purged key stays tombstoned"
+    );
+}
+
 #[test]
 fn do_script_name_resolves_same_tenant_only() {
     let root = root();
