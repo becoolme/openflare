@@ -45,11 +45,13 @@ billable active duration:
   intervals) and idle time between requests counts nothing.
   Cloudflare bills duration as GB-s at a fixed 128 MB while active,
   so `activeSeconds` times 128 MB is the duration estimate.
-- `complete`: `true` unless the instance cap below overflowed.
+- `complete`: `true` unless the busy-instance cap below overflowed.
 
-At most 256 instances per class are tracked per generation. When a
-257th distinct instance appears, the class is marked
-`complete=false` and later instances contribute no active time.
+Only instances that are busy right now are tracked, so the number of
+distinct instances, or how often an instance is evicted and woken,
+does not matter. At most 256 instances per class may be busy at once;
+a busy span that starts while 256 others are busy is not counted and
+marks the class `complete=false` for the rest of the generation.
 
 Known divergences from Cloudflare billing:
 

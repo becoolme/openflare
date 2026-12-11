@@ -169,7 +169,8 @@ export default {
 
 /// #463 tenant worker: overlapping RPC delays on one instance,
 /// a `waitUntil` promise that outlives its handler, an idle gap,
-/// and enough distinct instances to overflow the 256 cap.
+/// many short-lived instances (which must not exhaust the cap), and
+/// enough concurrently busy instances to overflow the 256 cap.
 const MOD_ACTIVE: &str = r#"
 import { DurableObject } from "cloudflare:workers";
 
@@ -212,7 +213,7 @@ export default {
       const r = await one.delay(200);
       return Response.json({ r });
     }
-    if (u.pathname === "/overflow") {
+    if (u.pathname === "/many") {
       for (let base = 0; base < 260; base += 52) {
         await Promise.all(
           Array.from({ length: 52 }, async (_, k) => {
@@ -221,6 +222,20 @@ export default {
           })
         );
       }
+      return new Response("many-ok");
+    }
+    if (u.pathname === "/late") {
+      const late = env.COUNTER.get(env.COUNTER.idFromName("late"));
+      const r = await late.delay(200);
+      return Response.json({ r });
+    }
+    if (u.pathname === "/overflow") {
+      await Promise.all(
+        Array.from({ length: 260 }, async (_, k) => {
+          const st = env.COUNTER.get(env.COUNTER.idFromName("busy-" + k));
+          await st.delay(400);
+        })
+      );
       return new Response("overflow-ok");
     }
     return new Response("active-ok");
@@ -712,9 +727,9 @@ async fn do_usage_counts_sql_kv_alarm_and_requests_by_kind() {
 
 /// #463 gate: overlapping requests on one instance count their
 /// union once, a `waitUntil` promise extends the active interval
-/// past its handler, idle time between requests is excluded, and
-/// overflow past 256 tracked instances per class sets
-/// `complete=false`. `activeSeconds` and `complete` ride the same
+/// past its handler, idle time between requests is excluded, more
+/// than 256 distinct instances over time still count, and more than
+/// 256 concurrently busy instances per class set `complete=false`. `activeSeconds` and `complete` ride the same
 /// `/of/do-usage` probe counters as #462.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires OF_WORKERD_BIN"]
@@ -789,14 +804,34 @@ async fn do_active_seconds_union_waituntil_idle_and_overflow() {
         "still complete below the instance cap: {after_gap}"
     );
 
-    // 260 further distinct instances overflow the 256 cap.
+    // 260 distinct instances, at most 52 busy at a time, stay within
+    // the cap: only concurrently busy instances are tracked.
+    let (st, body) = get(p_w1, "/many").await.expect("many reply");
+    assert_eq!(st, 200, "many case must succeed: {body}");
+    let after_many = poll_usage(p_wu, "after many").await;
+    assert_eq!(
+        after_many["complete"],
+        json!(true),
+        "many short-lived instances must not exhaust the cap: {after_many}"
+    );
+    // A new instance after those 260 still contributes active time.
+    let (st, body) = get(p_w1, "/late").await.expect("late reply");
+    assert_eq!(st, 200, "late case must succeed: {body}");
+    let after_late = poll_usage(p_wu, "after late").await;
+    let late_delta = active(&after_late) - active(&after_many);
+    assert!(
+        (0.12..0.50).contains(&late_delta),
+        "an instance created after 260 others must still count (delta={late_delta}): {after_late}"
+    );
+
+    // 260 instances busy at once overflow the 256 cap.
     let (st, body) = get(p_w1, "/overflow").await.expect("overflow reply");
     assert_eq!(st, 200, "overflow case must succeed: {body}");
     let after_overflow = poll_usage(p_wu, "after overflow").await;
     assert_eq!(
         after_overflow["complete"],
         json!(false),
-        "overflow past 256 instances must set complete=false: {after_overflow}"
+        "overflow past 256 busy instances must set complete=false: {after_overflow}"
     );
 
     h.send(SupervisorCmd::Stop).await;

@@ -60,9 +60,11 @@
 //! DO active seconds (#463): the same prelude keeps a per-instance
 //! busy counter (fetch/RPC/alarm/webSocketMessage/Close/Error and
 //! `ctx.waitUntil` registrations) and accumulates the union of
-//! busy wall-clock intervals into a per-class `activeSeconds`. At
-//! most 256 instances per class are tracked per generation; past
-//! that the class reports `complete=false`. Known divergences from
+//! busy wall-clock intervals into a per-class `activeSeconds`. Only
+//! instances that are busy right now are held in the per-class set
+//! (an idle or re-created instance costs nothing); at most 256 may
+//! be busy at once per class, and a busy span past that is not
+//! counted and reports `complete=false`. Known divergences from
 //! Cloudflare billing (also in `docs/metering.md`): workerd's clock
 //! only advances on I/O, timers/I/O outside a tracked handler are
 //! missed, and a non-hibernatable `ws.accept()` socket billed for
@@ -224,9 +226,13 @@ export function __doUsage(t) {
 // ctx.waitUntil promise is registered, and decremented when each
 // settles. Wall-clock time while the counter is > 0 is accumulated
 // into the per-class activeSeconds (union of intervals per
-// instance, never double-counted). At most 256 instances per class
-// are tracked per generation; beyond that the class is marked
-// complete=false and later instances contribute no active time.
+// instance, never double-counted). Only currently busy instances
+// sit in the per-class set (added on 0->1, removed on 1->0), so an
+// idle instance, or a ctx workerd re-creates on every wake or for
+// every new id, costs nothing and never exhausts a budget. At most
+// 256 instances per class may be busy at once; a busy span that
+// starts past that is not counted and marks the class
+// complete=false.
 // Known divergences from Cloudflare billing: workerd's clock only
 // advances on I/O, so CPU-bound spans without I/O can under-report;
 // timers/I/O outside a tracked handler are missed; and a
@@ -234,23 +240,38 @@ export function __doUsage(t) {
 // its whole lifetime but here only its message/close/error handlers
 // count (follow-up). Keys are the per-instance ctx / instance
 // objects in a WeakMap; only per-class aggregates leave the prelude.
-const __DO_MAX_TRACKED_INSTANCES = 256;
+const __DO_MAX_BUSY_INSTANCES = 256;
 const __doBusyByKey = new WeakMap();
-const __doActiveStates = new Map();
-const __doTrackedCount = new Map();
+const __doBusyStates = new Map();
 function __doNowMs() { try { return Date.now(); } catch (e) { return 0; } }
 function __doBusyInc(st) {
-  if (!st || !st.tracked) return;
-  if (st.busy === 0) st.since = __doNowMs();
+  if (!st) return;
+  if (st.busy === 0) {
+    let set = __doBusyStates.get(st.cls);
+    if (!set) { set = new Set(); __doBusyStates.set(st.cls, set); }
+    if (set.size >= __DO_MAX_BUSY_INSTANCES) {
+      st.counted = false;
+      __doFor(st.cls).complete = false;
+    } else {
+      st.counted = true;
+      st.since = __doNowMs();
+      set.add(st);
+    }
+  }
   st.busy += 1;
 }
 function __doBusyDec(st) {
-  if (!st || !st.tracked) return;
+  if (!st) return;
   if (st.busy <= 0) return;
   st.busy -= 1;
   if (st.busy === 0) {
-    const d = __doNowMs() - st.since;
-    if (d > 0) __doFor(st.cls).activeSeconds += d / 1000;
+    if (st.counted) {
+      const d = __doNowMs() - st.since;
+      if (d > 0) __doFor(st.cls).activeSeconds += d / 1000;
+      const set = __doBusyStates.get(st.cls);
+      if (set) set.delete(st);
+    }
+    st.counted = false;
     st.since = 0;
   }
 }
@@ -259,22 +280,9 @@ function __doStateForKey(key, cls) {
   let st = null;
   try { st = __doBusyByKey.get(key); } catch (e) {}
   if (st) return st;
-  const c = __doFor(cls);
-  const n = __doTrackedCount.get(cls) || 0;
-  let tracked = true;
-  if (n >= __DO_MAX_TRACKED_INSTANCES) {
-    tracked = false;
-    c.complete = false;
-  } else {
-    __doTrackedCount.set(cls, n + 1);
-  }
-  st = { cls: cls, busy: 0, since: 0, tracked: tracked };
+  __doFor(cls);
+  st = { cls: cls, busy: 0, since: 0, counted: false };
   try { __doBusyByKey.set(key, st); } catch (e) { return null; }
-  if (tracked) {
-    let set = __doActiveStates.get(cls);
-    if (!set) { set = new Set(); __doActiveStates.set(cls, set); }
-    set.add(st);
-  }
   return st;
 }
 function __doKeyOf(self) {
@@ -304,7 +312,7 @@ function __doStateForSelf(cls, self) {
   return __doStateForKey(__doKeyOf(self), cls);
 }
 function __doLiveActiveSeconds(cls) {
-  const set = __doActiveStates.get(cls);
+  const set = __doBusyStates.get(cls);
   if (!set || set.size === 0) return 0;
   const now = __doNowMs();
   let extra = 0;
@@ -1058,8 +1066,8 @@ mod tests {
     #[test]
     fn prelude_contains_do_active_seconds_hooks() {
         // #463: per-instance busy counter feeding a per-class union
-        // `activeSeconds`, capped at 256 tracked instances per class
-        // with `complete=false` on overflow.
+        // `activeSeconds`, capped at 256 concurrently busy instances
+        // per class with `complete=false` on overflow.
         for needle in [
             "activeSeconds",
             "complete",
