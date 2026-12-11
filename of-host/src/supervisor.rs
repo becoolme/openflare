@@ -1245,13 +1245,20 @@ impl TenantRuntime {
         if deltas.is_empty() {
             return;
         }
-        {
+        let complete: Vec<((String, String), bool)> = {
             let mut cumulative = self.do_usage.lock().unwrap_or_else(|e| e.into_inner());
+            let mut complete = Vec::with_capacity(deltas.len());
             for (key, delta) in deltas {
-                cumulative.entry(key.clone()).or_default().add(delta);
+                let entry = cumulative.entry(key.clone()).or_default();
+                entry.add(delta);
+                complete.push((key.clone(), entry.complete));
             }
-        }
+            complete
+        };
         crate::do_usage::publish_deltas(&self.tenant_id, deltas);
+        for (key, complete) in complete {
+            crate::do_usage::publish_complete(&self.tenant_id, &key, complete);
+        }
     }
 
     /// #464 read side: cumulative counters for one worker, keyed by
@@ -16733,6 +16740,82 @@ sleep 10
             rendered_counter("of_host_do_requests_total", needle),
             5.0 + 4.0 + 1.0 + 2.0 + 3.0,
             "request kinds sum into the one counter family"
+        );
+    }
+
+    /// `activeSeconds` folds as a delta and `complete=false` is
+    /// sticky on both the cumulative view and its gauge; a later
+    /// complete snapshot cannot restore it.
+    #[tokio::test]
+    async fn do_usage_active_seconds_and_complete_are_folded() {
+        let dir = tmpdir("do-usage-active");
+        let body = Arc::new(std::sync::Mutex::new(
+            "{\"w1\":{\"ActiveCounter\":{\"activeSeconds\":1.5,\"complete\":true}}}".to_string(),
+        ));
+        let addr = do_usage_tcp_stub(body.clone()).await;
+        let mut actor = test_actor(SupervisorDeps::default());
+        let mut gen = fake_live_gen(&dir, wall_now_ms() + 120_000).await;
+        gen.pid = DEAD_PID;
+        gen.spec = Box::new(do_usage_spec(
+            &dir,
+            crate::endpoint::WorkerEndpoint::Tcp(addr),
+        ));
+        actor.active = Some(gen);
+
+        actor.next_do_usage_poll = Instant::now();
+        actor.on_tick();
+        let ev = next_do_usage_ev(&mut actor).await;
+        actor.on_ev(ev);
+        let c = metered(&actor, "ActiveCounter");
+        assert_eq!(c.active_seconds, 1.5, "{c:?}");
+        assert!(c.complete, "{c:?}");
+        let needle = "class=\"ActiveCounter\"";
+        assert_eq!(
+            rendered_counter("of_host_do_active_seconds_total", needle),
+            1.5,
+            "first snapshot folds the whole duration"
+        );
+        assert_eq!(rendered_counter("of_host_do_usage_complete", needle), 1.0);
+
+        // Second snapshot adds only the 0.5 s growth and overflows
+        // the busy-instance cap.
+        *body.lock().unwrap() =
+            "{\"w1\":{\"ActiveCounter\":{\"activeSeconds\":2.0,\"complete\":false}}}".to_string();
+        actor.next_do_usage_poll = Instant::now();
+        actor.on_tick();
+        let ev = next_do_usage_ev(&mut actor).await;
+        actor.on_ev(ev);
+        let c = metered(&actor, "ActiveCounter");
+        assert_eq!(c.active_seconds, 2.0, "delta only, not the total twice");
+        assert!(!c.complete, "{c:?}");
+        assert_eq!(
+            rendered_counter("of_host_do_active_seconds_total", needle),
+            2.0
+        );
+        assert_eq!(
+            rendered_counter("of_host_do_usage_complete", needle),
+            0.0,
+            "overflowed class is reported partial"
+        );
+
+        // A later complete snapshot (or generation) cannot undo it.
+        *body.lock().unwrap() =
+            "{\"w1\":{\"ActiveCounter\":{\"activeSeconds\":3.0,\"complete\":true}}}".to_string();
+        actor.next_do_usage_poll = Instant::now();
+        actor.on_tick();
+        let ev = next_do_usage_ev(&mut actor).await;
+        actor.on_ev(ev);
+        let c = metered(&actor, "ActiveCounter");
+        assert_eq!(c.active_seconds, 3.0, "{c:?}");
+        assert!(!c.complete, "complete=false is sticky: {c:?}");
+        assert_eq!(
+            rendered_counter("of_host_do_active_seconds_total", needle),
+            3.0
+        );
+        assert_eq!(
+            rendered_counter("of_host_do_usage_complete", needle),
+            0.0,
+            "a complete flag cannot restore a partial class"
         );
     }
 

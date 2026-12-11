@@ -208,6 +208,14 @@ fn declare_all(r: &Registry) {
         "DO requests by kind (http, rpc, alarm, wsUpgrade, wsMessagesIn) per tenant/worker/class.",
     );
     r.declare_counter(
+        "of_host_do_active_seconds_total",
+        "DO active seconds (union of busy intervals) per tenant/worker/class.",
+    );
+    r.declare_gauge(
+        "of_host_do_usage_complete",
+        "1 when every folded DO usage snapshot for this tenant/worker/class was complete, 0 after an active-instance overflow.",
+    );
+    r.declare_counter(
         "of_host_do_usage_probe_failures_total",
         "DO usage probe failures by kind (poll, final) — last-known totals are kept.",
     );
