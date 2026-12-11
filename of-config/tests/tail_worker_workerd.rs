@@ -335,6 +335,10 @@ fn tail_worker_enriches_real_workerd_trace_items() {
         &[
             ("cf-connecting-ip", "203.0.113.9"),
             ("user-agent", "probe-agent"),
+            (
+                "referer",
+                "https://alice:hunter2@app.example/p?sid=refsecret&a=1#frag-secret",
+            ),
             ("authorization", "Bearer must-not-ship"),
         ],
     );
@@ -379,6 +383,11 @@ fn tail_worker_enriches_real_workerd_trace_items() {
     assert_eq!(fetch_record["meta"]["clientIp"], "203.0.113.9");
     // Only the fixed header allowlist is forwarded.
     assert_eq!(fetch_record["meta"]["headers"]["user-agent"], "probe-agent");
+    // Referer is a URL too: query values, userinfo and fragment are gone.
+    assert_eq!(
+        fetch_record["meta"]["headers"]["referer"],
+        "https://app.example/p?sid=[REDACTED]&a=[REDACTED]"
+    );
     assert!(
         fetch_record["meta"]["headers"]
             .get("authorization")

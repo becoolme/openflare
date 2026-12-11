@@ -201,12 +201,23 @@ function requestGeo(cf) {
   }
   return present ? out : null;
 }
+// A Referer is a full URL from another page: drop its fragment and any
+// userinfo, then redact query values the same way as the request URL.
+function redactReferer(raw) {
+  let s = String(raw);
+  const h = s.indexOf("#");
+  if (h >= 0) s = s.slice(0, h);
+  s = s.replace(/^([A-Za-z][A-Za-z0-9+.-]*:\/\/)[^\/?]*@/, "$1");
+  return redactQuery(s);
+}
 function requestHeaders(headers) {
   const out = {};
   if (!headers) return out;
   for (const name of HEADER_ALLOWLIST) {
     const v = headerValue(headers, name);
-    if (v !== null) out[name] = cutBytes(v, MAX_META_STRING_BYTES);
+    if (v === null) continue;
+    const safe = name === "referer" ? redactReferer(v) : v;
+    out[name] = cutBytes(safe, MAX_META_STRING_BYTES);
   }
   return out;
 }

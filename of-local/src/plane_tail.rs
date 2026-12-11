@@ -184,6 +184,23 @@ pub fn render_event(event: &SseEvent, format: TailFormat) -> String {
 /// Run the live tail until the stream/process ends. Reconnects are
 /// bounded in frequency but not count: live tail is a foreground command
 /// whose explicit termination is Ctrl+C.
+/// Transport drops, 5xx, 408 and 429 are worth retrying. Any other open
+/// failure (bad credentials, unknown worker, invalid filter) is permanent.
+fn sse_open_error_is_retryable(e: &str) -> bool {
+    if e.starts_with("plane SSE request failed") {
+        return true;
+    }
+    match e
+        .split("HTTP ")
+        .nth(1)
+        .and_then(|rest| rest.get(..3))
+        .and_then(|code| code.parse::<u16>().ok())
+    {
+        Some(status) => status >= 500 || status == 408 || status == 429,
+        None => false,
+    }
+}
+
 pub async fn tail_run(
     out: &mut dyn Write,
     client: &PlaneClient,
@@ -196,11 +213,12 @@ pub async fn tail_run(
         let mut res = match client.open_sse(path, last_id.as_deref()).await {
             Ok(res) => res,
             Err(e) => {
-                // Credential/authorization and validation failures are not
+                // Credential, authorization and validation failures are not
                 // transient transport drops; surface them immediately.
-                if e.contains("HTTP 401") || e.contains("HTTP 403") || e.contains("HTTP 404") {
+                if !sse_open_error_is_retryable(&e) {
                     return Err(e);
                 }
+                eprintln!("of tail: {e}; retrying in {}ms", backoff.as_millis());
                 tokio::time::sleep(backoff).await;
                 backoff = (backoff * 2).min(Duration::from_secs(5));
                 continue;
@@ -249,6 +267,28 @@ pub async fn tail_run(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_transient_open_errors_are_retried() {
+        assert!(sse_open_error_is_retryable(
+            "plane SSE request failed: connection refused"
+        ));
+        for code in [500, 502, 503, 408, 429] {
+            assert!(
+                sse_open_error_is_retryable(&format!("plane SSE failed: HTTP {code}: x")),
+                "{code}"
+            );
+        }
+        for code in [400, 401, 403, 404, 409, 422] {
+            assert!(
+                !sse_open_error_is_retryable(&format!("plane SSE failed: HTTP {code}: x")),
+                "{code}"
+            );
+        }
+        assert!(!sse_open_error_is_retryable(
+            "internal error: plane client path must stay under /api/v1/"
+        ));
+    }
 
     #[test]
     fn parser_handles_multiline_data_comments_crlf_and_eof() {
