@@ -1,0 +1,57 @@
+{
+  "schemaVersion": 1,
+  "id": "runtime.logs.enrichedRecord",
+  "version": 1,
+  "owner": "cell-controller",
+  "basis": {
+    "kind": "pinned-protocol",
+    "ref": "cell-controller/src/logs.rs#LogRecord"
+  },
+  "adapter": "runtime-log-record-serde",
+  "evidenceTest": "cell-controller/tests/wire_fixtures.rs#runtime_log_enriched_record_fixture",
+  "cases": [
+    {
+      "id": "outcome-with-meta",
+      "input": {
+        "kind": "outcome",
+        "invocationId": "inv-1",
+        "meta": {
+          "trigger": "fetch",
+          "method": "GET",
+          "url": "https://example.com/?token=[REDACTED]",
+          "status": 200,
+          "outcome": "ok",
+          "cpuMs": 3,
+          "wallMs": 8,
+          "scriptVersion": "version-1",
+          "entrypoint": "default",
+          "colo": "cell-a",
+          "clientIp": "203.0.113.7",
+          "geo": {
+            "country": "US"
+          },
+          "headers": {
+            "user-agent": "ua"
+          },
+          "cron": null,
+          "queue": null,
+          "batchSize": null
+        },
+        "fields": null
+      },
+      "expectFixture": "runtime-log-record-enriched.json"
+    },
+    {
+      "id": "log-with-fields",
+      "input": {
+        "kind": "log",
+        "invocationId": "inv-1",
+        "fields": {
+          "userId": "u1",
+          "nested.depth2": "v"
+        }
+      },
+      "expect": "optional fields use camelCase and absent optional fields are omitted"
+    }
+  ]
+}

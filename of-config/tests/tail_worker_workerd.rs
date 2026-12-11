@@ -1,0 +1,454 @@
+//! The platform tail worker against the real pinned workerd.
+//!
+//! The collector is generated JavaScript, so the wire shapes it reads are
+//! owned by workerd (`TraceItem` / `EventInfo`), not by this repository.
+//! This test boots the pinned binary, tails a producer that performs a
+//! fetch, a cron-style scheduled RPC, and a Durable Object alarm, and
+//! asserts the enriched records match what the runtime actually reports.
+//!
+//! Skips (with a printed reason) unless `OF_WORKERD_BIN` points at a
+//! binary whose directory also holds `workerd.capnp`:
+//!
+//!   OF_WORKERD_BIN=/path/to/workerd cargo test -p of-config \
+//!       --test tail_worker_workerd -- --nocapture
+
+use serde_json::Value;
+use std::io::{Read, Write};
+use std::net::TcpListener;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::time::{Duration, Instant};
+
+fn workerd() -> Option<PathBuf> {
+    let bin = PathBuf::from(std::env::var_os("OF_WORKERD_BIN")?);
+    if !bin.is_file() {
+        eprintln!("skip: OF_WORKERD_BIN is not a file");
+        return None;
+    }
+    if !bin
+        .parent()
+        .map(|dir| dir.join("workerd.capnp").is_file())
+        .unwrap_or(false)
+    {
+        eprintln!("skip: workerd.capnp is not next to OF_WORKERD_BIN");
+        return None;
+    }
+    Some(bin)
+}
+
+fn free_port() -> u16 {
+    TcpListener::bind(("127.0.0.1", 0))
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port()
+}
+
+/// Escape a module source for a capnp text literal.
+fn capnp_text(source: &str) -> String {
+    let mut out = String::with_capacity(source.len() + 16);
+    for byte in source.bytes() {
+        match byte {
+            b'\\' => out.push_str("\\\\"),
+            b'"' => out.push_str("\\\""),
+            b'\n' => out.push_str("\\x0a"),
+            b'\r' => out.push_str("\\x0d"),
+            b'\t' => out.push_str("\\x09"),
+            0x20..=0x7e => out.push(byte as char),
+            _ => out.push_str(&format!("\\x{byte:02x}")),
+        }
+    }
+    out
+}
+
+struct Workerd {
+    child: Child,
+    dir: PathBuf,
+    log: PathBuf,
+}
+
+impl Drop for Workerd {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        if std::env::var_os("TAIL_KEEP_DIR").is_none() {
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+}
+
+impl Workerd {
+    fn start(bin: &Path, config: &str) -> Self {
+        let dir = std::env::temp_dir().join(format!(
+            "of-tail-workerd-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("main.capnp"), config).unwrap();
+        let log = dir.join("workerd.log");
+        let out = std::fs::File::create(&log).unwrap();
+        let err = out.try_clone().unwrap();
+        let child = Command::new(bin)
+            .arg("serve")
+            .arg("main.capnp")
+            .current_dir(&dir)
+            .stdout(Stdio::from(out))
+            .stderr(Stdio::from(err))
+            .spawn()
+            .expect("spawn workerd");
+        Self { child, dir, log }
+    }
+
+    fn output(&self) -> String {
+        std::fs::read_to_string(&self.log).unwrap_or_default()
+    }
+}
+
+fn http_once(port: u16, path: &str, headers: &[(&str, &str)]) -> std::io::Result<(u16, String)> {
+    let mut stream = std::net::TcpStream::connect(("127.0.0.1", port))?;
+    stream.set_read_timeout(Some(Duration::from_secs(5)))?;
+    let mut req = format!("GET {path} HTTP/1.1\r\nhost: probe.local\r\nconnection: close\r\n");
+    for (name, value) in headers {
+        req.push_str(&format!("{name}: {value}\r\n"));
+    }
+    req.push_str("\r\n");
+    stream.write_all(req.as_bytes())?;
+    let mut buf = Vec::new();
+    let mut tmp = [0u8; 8192];
+    loop {
+        match stream.read(&mut tmp) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => buf.extend_from_slice(&tmp[..n]),
+        }
+    }
+    let text = String::from_utf8_lossy(&buf).to_string();
+    let status = text
+        .split_whitespace()
+        .nth(1)
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0);
+    let body = text.split("\r\n\r\n").nth(1).unwrap_or("").to_string();
+    Ok((status, body))
+}
+
+fn http(port: u16, path: &str, headers: &[(&str, &str)]) -> String {
+    let (status, body) = http_status(port, path, headers);
+    assert_eq!(status, 200, "http {path} on port {port}: {body}");
+    body
+}
+
+/// Wait for the first complete HTTP response (any status), so a status
+/// assertion sees the real status instead of a connection race.
+fn http_status(port: u16, path: &str, headers: &[(&str, &str)]) -> (u16, String) {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        if let Ok((status, body)) = http_once(port, path, headers) {
+            if status != 0 {
+                return (status, body);
+            }
+        }
+        assert!(
+            Instant::now() < deadline,
+            "http {path} never answered on port {port}"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// The sink service accumulates every ingest body; `/records` returns them.
+const SINK: &str = r#"
+const bodies = [];
+export default {
+  async fetch(req) {
+    if (new URL(req.url).pathname === "/records") {
+      return Response.json(bodies);
+    }
+    bodies.push(JSON.parse(await req.text()));
+    return new Response("ok");
+  },
+};
+"#;
+
+const PRODUCER: &str = r#"
+export class AlarmObject {
+  constructor(state) {
+    this.state = state;
+  }
+  async fetch() {
+    await this.state.storage.setAlarm(Date.now() + 100);
+    return new Response("armed");
+  }
+  async alarm() {
+    console.log("alarm-fired");
+  }
+}
+export default {
+  async fetch(req, env) {
+    const url = new URL(req.url);
+    if (url.pathname === "/scheduled") {
+      const result = await env.TARGET.scheduled({
+        cron: "*/5 * * * *",
+        scheduledTime: 1700000000000,
+      });
+      return new Response(String(result));
+    }
+    if (url.pathname === "/alarm") {
+      const obj = env.OBJ.get(env.OBJ.idFromName("probe"));
+      return new Response(await obj.fetch("http://probe.local/"));
+    }
+    console.log({ userId: "u1", nested: { depth2: "v", depth3: { x: 1 } } });
+    return new Response("ok", { status: 201 });
+  },
+};
+"#;
+
+const TARGET: &str = r#"
+export default {
+  async scheduled(controller) {
+    console.log("scheduled-run");
+    return { outcome: "ok", cron: controller.cron };
+  },
+  async fetch() {
+    return new Response("target");
+  },
+};
+"#;
+
+fn config(producer_port: u16, sink_port: u16) -> String {
+    format!(
+        r#"using Workerd = import "/workerd/workerd.capnp";
+
+const config :Workerd.Config = (
+  services = [
+    (name = "producer", worker = (
+      compatibilityDate = "2026-09-08",
+      modules = [
+        (name = "producer.mjs", esModule = "{producer}"),
+      ],
+      durableObjectNamespaces = [(className = "AlarmObject", uniqueKey = "of-tail-probe")],
+      durableObjectStorage = (inMemory = void),
+      bindings = [
+        (name = "TARGET", service = "target"),
+        (name = "OBJ", durableObjectNamespace = "AlarmObject"),
+      ],
+      tails = [(name = "tailer")],
+    )),
+    (name = "target", worker = (
+      compatibilityDate = "2026-09-08",
+      modules = [
+        (name = "target.mjs", esModule = "{target}"),
+      ],
+      tails = [(name = "tailer")],
+    )),
+    (name = "tailer", worker = (
+      compatibilityDate = "2026-09-08",
+      modules = [
+        (name = "of-tail.mjs", esModule = "{tail}"),
+      ],
+      bindings = [
+        (name = "SINK", service = "sink"),
+        (name = "WORKER_ID", text = "team:producer"),
+        (name = "TOKEN", text = "probe-token"),
+        (name = "CELL_ID", text = "cell-a"),
+        (name = "OBS", text = "{{}}"),
+      ],
+    )),
+    (name = "sink", worker = (
+      compatibilityDate = "2026-09-08",
+      modules = [
+        (name = "sink.mjs", esModule = "{sink}"),
+      ],
+    )),
+  ],
+  sockets = [
+    (name = "producer-http", address = "127.0.0.1:{producer_port}", http = (), service = "producer"),
+    (name = "sink-http", address = "127.0.0.1:{sink_port}", http = (), service = "sink"),
+  ],
+);
+"#,
+        producer = capnp_text(PRODUCER),
+        target = capnp_text(TARGET),
+        tail = capnp_text(of_config::logs::TAIL_WORKER_JS),
+        sink = capnp_text(SINK),
+    )
+}
+
+/// Every record from every ingest call the sink has seen.
+fn records(sink_port: u16) -> Vec<Value> {
+    let body = http(sink_port, "/records", &[]);
+    let bodies: Vec<Value> = serde_json::from_str(&body).unwrap_or_default();
+    let mut out = Vec::new();
+    for body in bodies {
+        if let Some(records) = body.get("records").and_then(Value::as_array) {
+            out.extend(records.iter().cloned());
+        }
+    }
+    out
+}
+
+fn wait_for(sink_port: u16, what: &str, pred: impl Fn(&[Value]) -> bool) -> Vec<Value> {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        let records = records(sink_port);
+        if pred(&records) {
+            return records;
+        }
+        assert!(Instant::now() < deadline, "timed out waiting for {what}");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+fn by_trigger<'a>(records: &'a [Value], trigger: &str) -> Vec<&'a Value> {
+    records
+        .iter()
+        .filter(|r| {
+            r.get("meta").and_then(|m| m.get("trigger")) == Some(&Value::String(trigger.into()))
+        })
+        .collect()
+}
+
+fn by_kind<'a>(records: &'a [Value], kind: &str) -> Vec<&'a Value> {
+    records
+        .iter()
+        .filter(|r| r.get("kind").and_then(Value::as_str) == Some(kind))
+        .collect()
+}
+
+#[test]
+fn tail_worker_enriches_real_workerd_trace_items() {
+    let Some(bin) = workerd() else {
+        return;
+    };
+    let producer_port = free_port();
+    let sink_port = free_port();
+    let world = Workerd::start(&bin, &config(producer_port, sink_port));
+
+    // Top-level fetch: a console.log plain object, a query string with a
+    // secret, an injected client IP, and a disallowed header.
+    let (status, body) = http_status(
+        producer_port,
+        "/hello?token=supersecret&x=1",
+        &[
+            ("cf-connecting-ip", "203.0.113.9"),
+            ("user-agent", "probe-agent"),
+            (
+                "referer",
+                "https://alice:hunter2@app.example/p?sid=refsecret&a=1#frag-secret",
+            ),
+            ("authorization", "Bearer must-not-ship"),
+        ],
+    );
+    assert_eq!(
+        status,
+        201,
+        "body: {body}\nworkerd log:\n{}",
+        world.output()
+    );
+
+    let seen = wait_for(sink_port, "the fetch invocation", |records| {
+        !by_trigger(records, "fetch").is_empty() && !by_kind(records, "log").is_empty()
+    });
+
+    // The runtime's fetch event: fields come from the request, status
+    // from the response, identity from the worker config.
+    let fetch_record = by_trigger(&seen, "fetch")
+        .into_iter()
+        .find(|r| {
+            r["meta"]["url"]
+                .as_str()
+                .map(|u| u.contains("/hello"))
+                .unwrap_or(false)
+        })
+        .expect("fetch outcome record");
+    assert_eq!(fetch_record["kind"], "outcome");
+    assert_eq!(fetch_record["meta"]["method"], "GET");
+    assert_eq!(fetch_record["meta"]["status"], 201);
+    assert_eq!(fetch_record["meta"]["outcome"], "ok");
+    assert_eq!(fetch_record["meta"]["colo"], "cell-a");
+    let url = fetch_record["meta"]["url"].as_str().unwrap();
+    assert!(url.contains("token=[REDACTED]"), "{url}");
+    assert!(!url.contains("supersecret"), "query value leaked: {url}");
+    assert!(
+        !fetch_record["message"]
+            .as_str()
+            .unwrap()
+            .contains("supersecret"),
+        "message leaked the query value"
+    );
+    // clientIp is the injected header only.
+    assert_eq!(fetch_record["meta"]["clientIp"], "203.0.113.9");
+    // Only the fixed header allowlist is forwarded.
+    assert_eq!(fetch_record["meta"]["headers"]["user-agent"], "probe-agent");
+    // Referer is a URL too: query values, userinfo and fragment are gone.
+    assert_eq!(
+        fetch_record["meta"]["headers"]["referer"],
+        "https://app.example/p?sid=[REDACTED]&a=[REDACTED]"
+    );
+    assert!(
+        fetch_record["meta"]["headers"]
+            .get("authorization")
+            .is_none(),
+        "non-allowlisted header forwarded"
+    );
+    // cpuTime/wallTime exist on every TraceItem; a zero is the real
+    // value for sub-millisecond standalone work.
+    assert!(fetch_record["meta"]["cpuMs"].is_number());
+    assert!(fetch_record["meta"]["wallMs"].is_number());
+    // Standalone workerd reports no script version and no entrypoint for
+    // a top-level fetch: null, never invented.
+    assert_eq!(fetch_record["meta"]["scriptVersion"], Value::Null);
+    assert_eq!(fetch_record["meta"]["entrypoint"], Value::Null);
+
+    // Every record of one invocation shares invocationId; the log line
+    // and the outcome of this fetch are one invocation.
+    let log_record = by_kind(&seen, "log").first().copied().expect("log");
+    assert_eq!(log_record["invocationId"], fetch_record["invocationId"]);
+    assert_eq!(log_record["fields"]["userId"], "u1");
+    assert_eq!(log_record["fields"]["nested.depth2"], "v");
+    assert_eq!(log_record["fields"]["nested.depth3"], "{\"x\":1}");
+
+    // Cron dispatch: the pinned runtime calls the scheduled handler over
+    // a service binding, so the tail sees a JsRpcEventInfo with no cron
+    // spec. Classified as a cron invocation, but no run line is invented.
+    http(producer_port, "/scheduled", &[]);
+    let seen = wait_for(sink_port, "the scheduled invocation", |records| {
+        !by_trigger(records, "cron").is_empty()
+    });
+    let cron_record = by_trigger(&seen, "cron")
+        .into_iter()
+        .find(|r| r["kind"] == "outcome")
+        .expect("scheduled outcome record");
+    assert_eq!(cron_record["meta"]["cron"], Value::Null);
+    assert!(
+        by_kind(&seen, "cron").is_empty(),
+        "no cron run line without a spec"
+    );
+
+    // Durable Object alarm: workerd reports `scheduledTime` as an ISO
+    // string and the object entrypoint.
+    http(producer_port, "/alarm", &[]);
+    let seen = wait_for(sink_port, "the alarm invocation", |records| {
+        !by_trigger(records, "alarm").is_empty()
+    });
+    let alarm_record = by_trigger(&seen, "alarm")[0];
+    assert_eq!(alarm_record["meta"]["method"], Value::Null);
+    assert_eq!(alarm_record["meta"]["status"], Value::Null);
+    assert_eq!(alarm_record["meta"]["clientIp"], Value::Null);
+    assert_eq!(alarm_record["meta"]["entrypoint"], "AlarmObject");
+
+    // Invocation ids are per invocation, not per batch.
+    let mut ids: Vec<&str> = seen
+        .iter()
+        .filter_map(|r| r["invocationId"].as_str())
+        .collect();
+    ids.sort_unstable();
+    ids.dedup();
+    assert!(
+        ids.len() >= 3,
+        "expected one id per invocation, got {ids:?}"
+    );
+}

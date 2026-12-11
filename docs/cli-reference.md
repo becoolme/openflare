@@ -167,6 +167,7 @@ _`cargo run -p of-local --bin of -- __catalog --markdown` and replace this block
 | `of secrets-store put` | `--profile <value>` |
 | `of serve` | `--mgmt-tcp-listen <value>` `--mgmt-tcp-token-file <value>` `--of-host-bin <value>` `--of-provider-bin <value>` `--of-sql-bin <value>` `--root <value>` `--supervise` |
 | `of status` | `--profile <value>` `--root <value>` `--worker <value>` |
+| `of tail` | `--format <json\|pretty>` `--level <value>` `--profile <value>` `--search <value>` `--status <value>` |
 | `of upgrade` | `--check` `--force` |
 | `of vectorize create` | `--dimensions <value>` `--metric <cosine\|euclidean\|dot-product>` `--profile <value>` |
 | `of vectorize delete` (destructive) | `--profile <value>` `--wait-ms <value>` (default: `10000`) `--yes` |
