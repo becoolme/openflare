@@ -830,6 +830,25 @@ fn phase_one(
                         // dead writer epoch.
                         crate::do_snapshot::clear_replay_pending(scope);
                     }
+                    // An undeploy that purged the worker dir while this
+                    // unit restored or replayed leaves no restore product
+                    // to launch: a replay over the purged prefix finds no
+                    // segments and reports success. Fail closed as a typed
+                    // restore failure, and do not write the lease-epoch
+                    // marker, which would recreate the purged worker dir
+                    // as a stray leftover.
+                    if (restored || needs_replay) && !scope.class_dir.is_dir() {
+                        tracing::error!(
+                            tenant = %tenant,
+                            class = %scope.class_key,
+                            "do restored class dir vanished before launch; refusing to launch (fail closed)"
+                        );
+                        return fail_out(
+                            out,
+                            abort,
+                            PipeFail::Restore("restored class dir vanished before launch".into()),
+                        );
+                    }
                     if let Err(f) = mark_epoch_before_launch(tenant, scope, epoch) {
                         return fail_out(out, abort, f);
                     }
@@ -3194,12 +3213,7 @@ mod tests {
             pipeline.join().expect("pipeline must not panic")
         });
         let err = outcomes[0].result.as_ref().expect_err("fail closed");
-        eprintln!("REPLAY ERR: {err:?} stage={:?}", err.stage());
-        eprintln!(
-            "LEFT: {:?}",
-            std::fs::read_dir(fx.tenant_dir.join("w"))
-                .map(|d| d.flatten().map(|e| e.file_name()).collect::<Vec<_>>())
-        );
+        assert_eq!(err.stage(), FailStage::Restore, "typed restore failure");
         let worker_dir = fx.tenant_dir.join(fx.scope.worker.as_str());
         assert!(
             !fx.scope.class_dir.exists(),
