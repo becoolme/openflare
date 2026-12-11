@@ -7,8 +7,19 @@
 //! serializes against a running serve). Secret values come from stdin
 //! only — never argv (shell history / ps).
 
+use of_local::cli::args::{arg, num_flag, positional, positional_with_bare};
+use of_local::cli::hyperdrive::cmd_hyperdrive;
+use of_local::cli::k2::cmd_k2;
+use of_local::cli::output::print_json;
+use of_local::cli::pg::cmd_pg;
+use of_local::cli::plane::{
+    cell_op_wait_ms, load_plane_config, plane_config_path, plane_context, resource_list,
+    selected_plane_profile, wait_plane_op,
+};
+use of_local::cli::secrets_store::cmd_secrets_store;
+use of_local::cli::vectorize::cmd_vectorize;
 use of_local::{InitParams, LocalError, OfLocal};
-use std::io::Read;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
@@ -45,61 +56,102 @@ USAGE:
   of login [--site|--url <http://127.0.0.1:8787|https://plane>] [--profile <name>]
            [--token-file <p>] [--cell <id>] [--team <id>]      (token file, stdin, or paste)
   of login --browser --console-url <https://console> [--url <plane api>] [...]
-           (approve in the browser, like `wrangler login`; admin only; OF_CONSOLE_URL works too)
+           (approve in the browser, like `wrangler login`; admin only; OF_CONSOLE_URL works too;
+            the plane API defaults to the console origin unless --url or OF_PLANE_URL is set)
   of logout [--profile <name>]
   of profiles
   of whoami [--profile <name>]
   of delete [--profile <name>] --worker <name>                 (control plane)
-  of kv namespace list|create|delete [args] [--profile <name>]
-  of kv key list (--namespace-id <id> | --namespace <title|id>) [--prefix <p>] [--cursor <c>] [--limit <n>]
-  of kv key get|delete <key> (--namespace-id <id> | --namespace <title|id>)
+  of kv namespace list [--profile <name>]
+  of kv namespace create <title> [--profile <name>]
+  of kv namespace delete <title|namespace-id> [--profile <name>]
+  of kv key list (--namespace-id <id> | --namespace <title|id>) [--prefix <p>] [--cursor <c>] [--limit <n>] [--wait-ms <n>] [--profile <name>]
+  of kv key get|delete <key> (--namespace-id <id> | --namespace <title|id>) [--wait-ms <n>] [--profile <name>]
   of kv key put <key> [value] (--namespace-id <id> | --namespace <title|id>) [--path <f|->]
                                   [--expiration <unix-s>] [--expiration-ttl|--ttl <s>] [--metadata <json>]
-  of kv bulk put|delete [json-file|-] (--namespace-id <id> | --namespace <title|id>)
-  (all kv key/bulk commands accept [--wait-ms <n>] [--profile <name>])
-  of r2 bucket list|create|delete [args] [--profile <name>]   (delete accepts [--wait-ms <n>])
-  of r2 object list --bucket <name> [--prefix <p>] [--cursor <c>] [--limit <n>] [--delimiter <d>]
-  of r2 object head (<key> --bucket <name>|<bucket>/<key>)
-  of r2 object get (<key> --bucket <name>|<bucket>/<key>) [--output <f|->|--file <f|->|--pipe]
+                                  [--wait-ms <n>] [--profile <name>]
+  of kv bulk put|delete [json-file|-] (--namespace-id <id> | --namespace <title|id>) [--wait-ms <n>] [--profile <name>]
+  of r2 bucket list|create <name> [--profile <name>]
+  of r2 bucket delete <name> [--wait-ms <n>] [--profile <name>]
+  of r2 object list --bucket <name> [--prefix <p>] [--cursor <c>] [--limit <n>] [--delimiter <d>] [--wait-ms <n>] [--profile <name>]
+  of r2 object head (<key> --bucket <name>|<bucket>/<key>) [--wait-ms <n>] [--profile <name>]
+  of r2 object get (<key> --bucket <name>|<bucket>/<key>) [--output <f|->|--file <f|->|--pipe] [--wait-ms <n>] [--profile <name>]
   of r2 object put (<key> --bucket <name>|<bucket>/<key>) [body] [--file <f|->|--pipe]
-                                   [--content-type <type>] [--metadata <json>]
-  of r2 object delete (<key> [key...] --bucket <name>|<bucket>/<key>)
-  (all r2 object commands accept [--wait-ms <n>] [--profile <name>])
-  of d1 list|create|delete [args] [--profile <name>]
-  of d1 query|execute (<name|database-id> | --database-id <id>) [--sql <sql>|--command <sql>|--file <f|->] [--params <json-array>]
-  of d1 migrations list|status (<name|database-id> | --database-id <id>)
+                                   [--content-type <type>] [--metadata <json>] [--wait-ms <n>] [--profile <name>]
+  of r2 object delete (<key> [key...] --bucket <name>|<bucket>/<key>) [--wait-ms <n>] [--profile <name>]
+  of d1 list [--profile <name>]
+  of d1 create <name> [--profile <name>]
+  of d1 delete <name|database-id> [--wait-ms <n>] [--profile <name>]
+  of d1 query|execute (<name|database-id> | --database-id <id>) [--sql <sql>|--command <sql>|--file <f|->] [--params <json-array>] [--wait-ms <n>] [--profile <name>]
+  of d1 migrations list|status (<name|database-id> | --database-id <id>) [--profile <name>]
   of d1 migrations apply (<name|database-id> | --database-id <id>)
                               [--file <json|->] [--migration <name=path>]... [--config <wrangler-file>] [--env <name>]
-  of d1 migrations create <name|binding> <message> [--config <wrangler-file>] [--env <name>]
+                              [--wait-ms <n>] [--profile <name>]
+  of d1 migrations create <name|binding> <message> [--config <wrangler-file>] [--env <name>] [--profile <name>]
   of d1 promote (<name|database-id> | --database-id <id>) [--expected-epoch <n> --expected-lsn <n>]
                [--generation <gen-hex.sqlite>] [--writer-addr <url>] [--reason <text>]
-  of d1 time-travel (<name|database-id> | --database-id <id>) (--at <unix-ms> | --timestamp <unix-s|rfc3339> | --bookmark <bm>) [--dry-run] [--wait-ms <n>]
-  of d1 promotions|stats (<name|database-id> | --database-id <id>)
-  of d1 info (<name|database-id> | --database-id <id>)           (metadata + live stats)
-  of d1 export (<name|database-id> | --database-id <id>) [--mode full|schema|data] [--table <t>]... [--output <path|->] [--wait-ms <n>]
-  of d1 import (<name|database-id> | --database-id <id>) --file <path|-> [--format sql|csv] [--table <t>] [--null-value <s>|--null-empty] [--wait-ms <n>]
-  (d1 query/migrations apply/promote/time-travel accept [--wait-ms <n>] [--profile <name>])
-  of queues list|create|delete [args] [--profile <name>]   (create accepts [--delivery-delay-seconds|--delivery-delay-secs <n>]; delete accepts [--wait-ms <n>])
-  of queues update <name|queue-id> (--delivery-delay-seconds|--delivery-delay-secs) <n>
-  of queues send <name|queue-id> [body] [--file <f|->] [--content-type text|json|bytes] [--delay-secs <n>] [--wait-ms <n>]
-  of queues stats <name|queue-id>
-  of flagship list|get|put|delete|publish [args] [--profile <name>]   (control plane)
-  of vectorize list|create|delete [args] [--profile <name>]            (control plane)
-  of hyperdrive list|create|get|delete|credential [args] [--profile <name>] (control plane)
-  of pg list|create|get|update|delete|credential [args] [--profile <name>] (control plane)
-  of k2 list|create|get|delete [args] [--wait-ms <n>] [--profile <name>]      (control plane)
-  of secrets-store list|put|delete|publish [args] [--profile <name>]     (control plane)
-  of containers list|info|templates [args] [--profile <name>]            (control plane)
+               [--wait-ms <n>] [--profile <name>]
+  of d1 time-travel (<name|database-id> | --database-id <id>) (--at <unix-ms> | --timestamp <unix-s|rfc3339> | --bookmark <bm>) [--dry-run] [--wait-ms <n>] [--profile <name>]
+  of d1 promotions|stats (<name|database-id> | --database-id <id>) [--profile <name>]
+  of d1 info (<name|database-id> | --database-id <id>) [--profile <name>]   (metadata + live stats)
+  of d1 export (<name|database-id> | --database-id <id>) [--mode full|schema|data] [--table <t>]... [--output <path|->] [--wait-ms <n>] [--profile <name>]
+  of d1 import (<name|database-id> | --database-id <id>) --file <path|-> [--format sql|csv] [--table <t>] [--null-value <s>|--null-empty] [--wait-ms <n>] [--profile <name>]
+  of queues list [--profile <name>]
+  of queues create <name> [--delivery-delay-seconds|--delivery-delay-secs <n>] [--profile <name>]
+  of queues delete <name|queue-id> [--wait-ms <n>] [--profile <name>]
+  of queues update <name|queue-id> (--delivery-delay-seconds|--delivery-delay-secs) <n> [--profile <name>]
+  of queues send <name|queue-id> [body] [--file <f|->] [--content-type text|json|bytes] [--delay-secs <n>] [--wait-ms <n>] [--profile <name>]
+  of queues stats <name|queue-id> [--profile <name>]
+  of flagship list [--profile <name>]
+  of flagship get <app-id> [--profile <name>]
+  of flagship put <app-id> <config-file|-> [--profile <name>]
+  of flagship delete <app-id> [--profile <name>]
+  of flagship publish [--profile <name>]
+  of vectorize list [--profile <name>]
+  of vectorize create <name> --dimensions <n> --metric cosine|euclidean|dot-product [--profile <name>]
+  of vectorize delete <name|index-id> [--wait-ms <n>] [--profile <name>]
+  of hyperdrive list [--profile <name>]
+  of hyperdrive create <name> --origin <url> --user <user> [--no-caching] [--profile <name>]
+  of hyperdrive get <name|id> [--profile <name>]
+  of hyperdrive delete <name|id> [--profile <name>]
+  of hyperdrive credential <name|id> --user <user> [--profile <name>]
+  of pg list [--profile <name>]
+  of pg create <name> --endpoint <url> --tenant-slug <slug> [--read-only] [--profile <name>]
+  of pg get <name|id> [--profile <name>]
+  of pg update <name|id> [--endpoint <url>] [--tenant-slug <slug>] [--read-only|--read-write] [--profile <name>]
+  of pg delete <name|id> [--profile <name>]
+  of pg credential <name|id> [--profile <name>]
+  of k2 list [--profile <name>]
+  of k2 create <stream> [--profile <name>]
+  of k2 get <name|stream-id> [--profile <name>]
+  of k2 delete <name|stream-id> [--wait-ms <n>] [--profile <name>]
+  of secrets-store list [--profile <name>]
+  of secrets-store put <store-id> <secret-name> [--profile <name>]
+  of secrets-store delete <store-id> <secret-name> [--profile <name>]
+  of secrets-store publish [--profile <name>]
+  of containers list [--profile <name>]
+  of containers info <name> [--profile <name>]
+  of containers templates [--profile <name>]
+  of containers build-env list <name> [--profile <name>]
+  of containers build-env set <name> KEY=VALUE [--profile <name>]
+  of containers build-env set <name> KEY --secret [--profile <name>]   (secret value on stdin)
+  of containers build-env delete <name> KEY [--profile <name>]
   of containers create <name> --image <ref> --port <name:port[:http|tcp]>...
-           [--env K=V]... [--secret K=V]... [--instance <preset>] [--replicas <n>]
+           [--env K=V]... [--var K=V]... [--secret K=V]... [--instance <preset>] [--replicas <n>]
            [--volume <name:mount:sizeGb[:ro]>]... [--project <slug>] [--environment <slug>]
-           [--restart-policy always|onFailure] [--auto-domain] [--credential <ref>]
-           (or: of containers create <name> --file <json|->)             (control plane)
+           [--restart-policy always|onFailure] [--auto-domain] [--credential <ref>] [--profile <name>]
+           (or: of containers create <name> --file <json|-> [--profile <name>])   (control plane)
   of containers delete <name> [--purge-volumes] [--profile <name>]
   of containers restart <name> [--profile <name>]
   of containers rollback <name> --deployment <id> [--profile <name>]
   of containers deployments <name> [--profile <name>]
   of containers logs <name> [--limit <n>] [--level <lvl>] [--q <text>] [--profile <name>]
+  of containers builds <name> [--limit <n>] [--profile <name>]
+  of containers builds logs <name> <build-id> [--follow] [--profile <name>]
+  of containers source show <name> [--profile <name>]
+  of containers source connect <name> --installation <id> --repo <owner/name> --branch <b>
+           [--root <dir>] [--dockerfile <path>] [--target <t>] [--build-arg K=V]... [--profile <name>]
+  of containers source disconnect <name> [--profile <name>]
   of analytics query <dataset> [--sql <sql>|--file <f|->] [--wait-ms <n>] [--profile <name>]
   of check [--env <name>] [--var K:V]… [--tag <t>] [--config-sandbox node|worker] [--json] [<worker_dir>]
   of build [--env <name>] [--var K:V]… [--tag <t>] [--config-sandbox node|worker] [--json] [<worker_dir>]
@@ -144,12 +196,24 @@ USAGE:
   of worker-id --root <dir> <name|workerId>      (print workerId, one line)
   of do-key    --root <dir> <name|workerId> <className>  (print class uniqueKey)
   of workflows --root <dir> <name|workerId>      (print declared workflows JSON)
-  of workflows list|upsert|delete|stats|instances [args] [--profile <name>]   (control plane)
-  of durable-objects list|transfer|rename|delete|stats|instances [args] [--profile <name>]   (control plane)
+  of workflows list --worker <name> [--profile <name>]
+  of workflows upsert <workflow> --worker <name> --class-name <class> --binding <env>
+                   [--limits-steps <n>] [--script-name <worker>] [--profile <name>]
+  of workflows delete <workflow> --worker <name> [--profile <name>]
+  of workflows stats <workflow> --worker <name> [--profile <name>]
+  of workflows instances <workflow> [--profile <name>]
+  of durable-objects list --worker <name> [--profile <name>]
+  of durable-objects transfer --worker <name> --from-script <worker> --from <class> --to <class> [--profile <name>]
+  of durable-objects rename --worker <name> --from <class> --to <class> [--profile <name>]
+  of durable-objects delete --worker <name> --class <class> [--profile <name>]
+  of durable-objects stats <class> [--profile <name>]
+  of durable-objects instances <class> [--profile <name>]
   of wfop --root <dir> --worker <name|id> --workflow <name> --op <create|get|action|delete|sendEvent>
             [--instance <id>] [--action <pause|resume|restart|terminate>]
             [--params <json>] [--event-type <t>] [--payload <json>] [--tenant <id>]
   of wfop [--profile <p>] --worker <name> --workflow <name> --op <create|get|action|delete|sendEvent>  (control plane)
+  of metrics --root <dir>                        (Prometheus text off the mgmt socket)
+  of queue-metrics --root <dir> (--queue-id <26 chars> | --queue-name <name> [--tenant <id>])
 ";
 
 /// `of` / `of --help`: the everyday commands only. The full reference
@@ -217,69 +281,6 @@ async fn main() -> ExitCode {
     code
 }
 
-fn arg<'a>(args: &'a [String], name: &str) -> Option<&'a str> {
-    if let Some(value) = args
-        .iter()
-        .position(|a| a == name)
-        .and_then(|i| args.get(i + 1))
-        .map(String::as_str)
-    {
-        return Some(value);
-    }
-    let prefix = format!("{name}=");
-    args.iter().find_map(|a| a.strip_prefix(prefix.as_str()))
-}
-
-/// Numeric `--flag <n>` / `--flag=<n>` value, typed and parse-checked.
-/// A malformed value is a hard error (never "fall back to the policy
-/// default", which would prune with unexpected limits).
-fn num_flag<T>(args: &[String], name: &str) -> Result<Option<T>, String>
-where
-    T: std::str::FromStr,
-    T::Err: std::fmt::Display,
-{
-    let prefix = format!("{name}=");
-    let raw = args
-        .iter()
-        .find_map(|a| a.strip_prefix(prefix.as_str()))
-        .or_else(|| arg(args, name));
-    match raw {
-        Some(value) => value
-            .parse::<T>()
-            .map(Some)
-            .map_err(|e| format!("{name}: {e}")),
-        None => Ok(None),
-    }
-}
-
-/// Flags that take NO value — `positional` must not consume the arg
-/// after one (a `--no-watch dir` bug would silently drop `dir`).
-const BARE_FLAGS: &[&str] = &[
-    "--browser",
-    "--supervise",
-    "--no-watch",
-    "--no-color",
-    "--no-logs",
-    "--stub",
-    "--allow-unpinned-workerd",
-    "--dry-run",
-    "--null-empty",
-    "--json",
-    "--pipe",
-    "--follow",
-    "--strict",
-    "--preview",
-    "--auto",
-    "--no-auto",
-    "--no-caching",
-    "--read-only",
-    "--read-write",
-    "--auto-domain",
-    "--purge-volumes",
-];
-
-/// Positional args (everything not consumed as a `--flag value` pair
-/// or listed as a bare flag).
 /// The Worker directory for check/build/deploy: the first positional, or
 /// the current directory (like `of dev` and `wrangler`). Fails early with
 /// a wrangler-style explanation when the directory holds no Worker config.
@@ -293,31 +294,6 @@ fn worker_dir_arg(pos: &[String], cmd: &str) -> Result<String, String> {
         return Err(of_local::missing_config_message(p, Some(cmd)));
     }
     Ok(dir)
-}
-
-fn positional(args: &[String]) -> Vec<String> {
-    let mut out = Vec::new();
-    let mut i = 0;
-    while i < args.len() {
-        if args[i] == "--" {
-            // POSIX end-of-options: resource keys and values may themselves
-            // start with hyphens, and everything after the marker is positional.
-            out.extend(args[i + 1..].iter().cloned());
-            break;
-        }
-        if BARE_FLAGS.contains(&args[i].as_str()) {
-            i += 1;
-            continue;
-        }
-        if args[i].starts_with("--") {
-            // `--flag=value` is one token; `--flag value` consumes both.
-            i += if args[i].contains('=') { 1 } else { 2 };
-            continue;
-        }
-        out.push(args[i].clone());
-        i += 1;
-    }
-    out
 }
 
 fn root_of(args: &[String]) -> Result<PathBuf, String> {
@@ -374,6 +350,7 @@ async fn run(args: Vec<String>) -> Result<(), String> {
     if matches!(args.get(1).map(String::as_str), Some("--help" | "-h")) {
         return print_command_help(cmd);
     }
+    confirm_destructive(&args)?;
     match cmd {
         "--version" | "-V" | "version" => {
             // `OF_RELEASE_TAG` is stamped at release-build time by
@@ -532,10 +509,15 @@ async fn run(args: Vec<String>) -> Result<(), String> {
                 }
                 // Stored policy: print it, or apply a partial update.
                 Some("retention") => {
+                    let auto = args.iter().any(|a| a == "--auto");
+                    let no_auto = args.iter().any(|a| a == "--no-auto");
+                    if auto && no_auto {
+                        return Err("use either --auto or --no-auto, not both".into());
+                    }
                     let update = of_local::RetentionUpdate {
-                        enabled: if args.iter().any(|a| a == "--no-auto") {
+                        enabled: if no_auto {
                             Some(false)
-                        } else if args.iter().any(|a| a == "--auto") {
+                        } else if auto {
                             Some(true)
                         } else {
                             None
@@ -671,6 +653,10 @@ async fn run(args: Vec<String>) -> Result<(), String> {
         "do-snapshot" => cmd_do_admin(&args[1..], "snapshot"),
         "do-migrate" => cmd_do_admin(&args[1..], "migrate"),
         "do-failover-fence" => cmd_do_admin(&args[1..], "failover-fence"),
+        // Hidden machine-readable command tree. Kept out of HELP/USAGE so it
+        // does not become part of the user-facing surface; the docs drift test
+        // reads it through `--markdown`.
+        "__catalog" => cmd_catalog(&args[1..]),
         "key" => {
             let root = root_of(&args[1..])?;
             let l = OfLocal::open(&root).map_err(|e| e.to_string())?;
@@ -686,6 +672,67 @@ async fn run(args: Vec<String>) -> Result<(), String> {
         }
         _ => Err(unknown_command(cmd)),
     }
+}
+
+/// Hidden `of __catalog`: publish the parsed command tree for docs drift and
+/// tooling. `--markdown` emits the block embedded in `docs/cli-reference.md`.
+fn cmd_catalog(args: &[String]) -> Result<(), String> {
+    let json = args.iter().any(|a| a == "--json");
+    let markdown = args.iter().any(|a| a == "--markdown");
+    if args.iter().any(|a| a != "--json" && a != "--markdown") || (json && markdown) {
+        return Err("usage: of __catalog --json|--markdown".into());
+    }
+    if markdown {
+        print!("{}", of_local::cli_catalog::to_markdown(USAGE));
+        return Ok(());
+    }
+    if json {
+        let out = of_local::cli_catalog::to_json(USAGE).map_err(|e| e.to_string())?;
+        println!("{out}");
+        return Ok(());
+    }
+    Err("usage: of __catalog --json|--markdown".into())
+}
+
+/// Destructive commands must be confirmed with `--yes` unless a person
+/// answers an interactive prompt. Non-TTY stdin and `--json` never imply
+/// consent. A read-only `--dry-run` of prune/time-travel stays allowed.
+fn confirm_destructive(args: &[String]) -> Result<(), String> {
+    let Some(command) = of_local::cli_catalog::destructive_command(args) else {
+        if args.iter().any(|a| a == "--yes")
+            && args
+                .first()
+                .is_some_and(|cmd| usage_commands().contains(&cmd.as_str()))
+        {
+            return Err("--yes only applies to destructive commands".into());
+        }
+        return Ok(());
+    };
+    if args.iter().any(|a| a == "--yes") {
+        return Ok(());
+    }
+    if args.iter().any(|a| a == "--dry-run")
+        && matches!(command.as_str(), "versions prune" | "d1 time-travel")
+    {
+        return Ok(());
+    }
+    if !args.iter().any(|a| a == "--json") && std::io::IsTerminal::is_terminal(&std::io::stdin()) {
+        use std::io::Write;
+        eprint!("of {command} is destructive; type 'yes' to continue: ");
+        let _ = std::io::stderr().flush();
+        let mut answer = String::new();
+        std::io::stdin()
+            .read_line(&mut answer)
+            .map_err(|e| format!("read confirmation: {e}"))?;
+        if answer.trim() == "yes" {
+            return Ok(());
+        }
+        return Err(format!("of {command} aborted"));
+    }
+    Err(format!(
+        "of {command} is destructive; pass --yes to confirm \
+         (stdin is not a terminal or --json is set)"
+    ))
 }
 
 /// Top-level command names, as they appear in USAGE (`  of <name> ...`).
@@ -727,6 +774,12 @@ fn print_command_help(cmd: &str) -> Result<(), String> {
     match command_usage(cmd) {
         Some(u) => {
             print!("USAGE:\n{u}");
+            if of_local::cli_catalog::is_destructive(cmd) {
+                print!(
+                    "  --yes  confirm this destructive command (required when stdin is not a \
+                     terminal or --json is set)\n"
+                );
+            }
             Ok(())
         }
         None => Err(unknown_command(cmd)),
@@ -2039,22 +2092,6 @@ fn cmd_artifact_verify(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
-fn plane_config_path() -> Result<PathBuf, String> {
-    of_local::plane::config_path()
-}
-
-fn load_plane_config() -> Result<of_local::plane::PlaneConfig, String> {
-    of_local::plane::load_config(&plane_config_path()?)
-}
-
-fn selected_plane_profile(
-    args: &[String],
-) -> Result<(String, of_local::plane::PlaneProfile), String> {
-    let cfg = load_plane_config()?;
-    let (name, profile) = of_local::plane::resolve_profile(&cfg, arg(args, "--profile"))?;
-    Ok((name, profile.clone()))
-}
-
 /// Deploy has one additional dimension over ordinary plane commands: the
 /// credential itself may be overridden for this invocation through
 /// `--token-file`. Read it here (never log it) and merge it with the
@@ -2202,14 +2239,193 @@ fn json_ids(data: &serde_json::Value, list_key: &str, id_key: &str) -> Vec<Strin
 /// page; on approval the browser is redirected to 127.0.0.1 with a one-time
 /// code that only this process (holder of the PKCE verifier) can redeem.
 async fn browser_login(args: &[String], plane_url: &str) -> Result<String, String> {
+    browser_login_with_opener(args, plane_url, |auth_url| {
+        let opener = if cfg!(target_os = "macos") {
+            "open"
+        } else {
+            "xdg-open"
+        };
+        let _ = std::process::Command::new(opener)
+            .arg(auth_url.as_str())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn();
+    })
+    .await
+}
+
+/// Which page the loopback listener shows the browser after the console
+/// redirects back to `of login --browser`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CallbackPage {
+    /// The console approved; the CLI is redeeming the one-time code.
+    Approved,
+    /// The user pressed Deny in the console.
+    Denied,
+    /// The callback did not carry this login's state nonce.
+    Mismatch,
+}
+
+fn html_escape(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for c in raw.chars() {
+        match c {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#39;"),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// Self-contained page (inline CSS and SVG, no external assets) for the
+/// browser-login callback. Colors, type and radii follow the console's
+/// design tokens (`apps/console/app/assets/css/shell.css` in
+/// openflare-control) so approval and callback read as one flow: dark by
+/// default like the console, light under `prefers-color-scheme: light`.
+fn callback_page_html(page: CallbackPage, console_host: &str, profile: &str) -> String {
+    let host = html_escape(console_host);
+    let profile = html_escape(profile);
+    let (title, tone, icon, heading, detail) = match page {
+        CallbackPage::Approved => (
+            "Signed in",
+            "ok",
+            r#"<path d="M7 12.5l3.2 3.2L17 9" />"#,
+            "You're signed in".to_string(),
+            format!(
+                "Approved <code>of</code> for <strong>{host}</strong> as profile \
+                 <code>{profile}</code>. Your terminal is finishing up; \
+                 you can close this tab."
+            ),
+        ),
+        CallbackPage::Denied => (
+            "Sign-in denied",
+            "err",
+            r#"<path d="M8.5 8.5l7 7M15.5 8.5l-7 7" />"#,
+            "Sign-in denied".to_string(),
+            format!(
+                "No key was created for <strong>{host}</strong>. \
+                 You can close this tab; run <code>of login --browser</code> again to retry."
+            ),
+        ),
+        CallbackPage::Mismatch => (
+            "Sign-in not completed",
+            "err",
+            r#"<path d="M12 7.5v5.5M12 16.5v.01" />"#,
+            "Sign-in not completed".to_string(),
+            "This approval does not match the <code>of login</code> waiting in your \
+             terminal. Return to your terminal and run <code>of login --browser</code> again."
+                .to_string(),
+        ),
+    };
+    format!(
+        r##"<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="dark light">
+<title>{title} · OpenFlare</title>
+<style>
+:root {{
+  --bg: #09090b; --s1: #111113; --b1: #232327; --t1: #fafafa; --t2: #c9c9cf;
+  --t3: #8a8a93; --t4: #6b6b73; --ok: #3dd68c; --err: #ff5c57;
+  --logo-ring: #fafaf8; --logo-flame: #ff7a45;
+}}
+@media (prefers-color-scheme: light) {{
+  :root {{
+    --bg: #fafaf8; --s1: #ffffff; --b1: #e3e3de; --t1: #0e0e10; --t2: #3a3a40;
+    --t3: #66666e; --t4: #8a8a92; --ok: #138a50; --err: #d3302b;
+    --logo-ring: #0e0e10; --logo-flame: #f6501e;
+  }}
+}}
+* {{ box-sizing: border-box; }}
+html, body {{ margin: 0; min-height: 100%; }}
+body {{
+  background: var(--bg); color: var(--t1);
+  font: 14px/1.55 Geist, Inter, system-ui, -apple-system, "Segoe UI", sans-serif;
+  display: flex; align-items: center; justify-content: center;
+  min-height: 100vh; padding: 24px 16px;
+  -webkit-font-smoothing: antialiased;
+}}
+main {{ width: 100%; max-width: 440px; display: flex; flex-direction: column; gap: 18px; }}
+.brand {{ display: flex; align-items: center; gap: 10px; font-weight: 600; letter-spacing: -0.01em; }}
+.gl {{
+  font-family: "Geist Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 10.5px; letter-spacing: 0.06em; text-transform: uppercase; color: var(--t4);
+}}
+.card {{
+  background: var(--s1); border: 1px solid var(--b1); border-radius: 12px;
+  padding: 22px 22px 20px; display: flex; flex-direction: column; gap: 12px;
+}}
+.icon {{
+  width: 36px; height: 36px; border-radius: 999px; display: grid; place-items: center;
+  border: 1px solid currentColor;
+}}
+.icon svg {{ width: 20px; height: 20px; fill: none; stroke: currentColor; stroke-width: 2;
+  stroke-linecap: round; stroke-linejoin: round; }}
+.ok {{ color: var(--ok); }}
+.err {{ color: var(--err); }}
+h1 {{ margin: 0; font-size: 22px; font-weight: 600; letter-spacing: -0.03em; color: var(--t1); }}
+p {{ margin: 0; color: var(--t2); overflow-wrap: anywhere; }}
+strong {{ color: var(--t1); font-weight: 500; }}
+code {{
+  font-family: "Geist Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 12.5px; color: var(--t1);
+}}
+.foot {{ font-size: 12.5px; color: var(--t3); }}
+</style>
+</head>
+<body>
+<main>
+  <div class="brand">
+    <svg width="26" height="26" viewBox="0 0 64 64" aria-hidden="true">
+      <path d="M44.62 17.98A22 22 0 1 1 19.38 17.98" fill="none" style="stroke: var(--logo-ring)" stroke-width="7" stroke-linecap="round"/>
+      <path d="M34 4C35.5 15 43 22 43 36A11 11 0 0 1 21 36C21 27.5 25.5 22 28 16C29 20.5 30.6 22.6 32 23.6C32.4 17 33 10.5 34 4Z" style="fill: var(--logo-flame)"/>
+    </svg>
+    <span>OpenFlare</span>
+  </div>
+  <section class="card" role="status">
+    <div class="icon {tone}"><svg viewBox="0 0 24 24" aria-hidden="true">{icon}</svg></div>
+    <div class="gl">CLI login</div>
+    <h1>{heading}</h1>
+    <p>{detail}</p>
+  </section>
+  <div class="foot">Return to your terminal to continue.</div>
+</main>
+</body>
+</html>
+"##
+    )
+}
+
+/// Browser-login implementation with the opener seam separated so tests
+/// can drive the loopback callback without starting a desktop browser.
+async fn browser_login_with_opener<F>(
+    args: &[String],
+    plane_url: &str,
+    open_auth_url: F,
+) -> Result<String, String>
+where
+    F: FnOnce(&reqwest::Url),
+{
     use base64::Engine;
     use sha2::{Digest, Sha256};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    let console_raw = arg(args, "--console-url")
-        .map(str::to_string)
-        .or_else(|| std::env::var("OF_CONSOLE_URL").ok())
+    let console_raw = login_console_url(args)
         .ok_or("--browser needs --console-url <console origin> (or OF_CONSOLE_URL)")?;
     let console = of_local::plane::validate_plane_url(&console_raw)?;
+    let console_host = reqwest::Url::parse(&console)
+        .ok()
+        .and_then(|u| {
+            u.host_str()
+                .map(|h| u.port().map_or(h.to_string(), |p| format!("{h}:{p}")))
+        })
+        .unwrap_or_else(|| console.clone());
+    let profile_name = arg(args, "--profile").unwrap_or("default");
     let b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD;
     let rand = ring::rand::SystemRandom::new();
     let mut raw = [0u8; 48];
@@ -2239,16 +2455,7 @@ async fn browser_login(args: &[String], plane_url: &str) -> Result<String, Strin
     eprintln!(
         "Opening your browser to authorize the CLI.\nIf it does not open, visit:\n  {auth_url}\n"
     );
-    let opener = if cfg!(target_os = "macos") {
-        "open"
-    } else {
-        "xdg-open"
-    };
-    let _ = std::process::Command::new(opener)
-        .arg(auth_url.as_str())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .spawn();
+    open_auth_url(&auth_url);
 
     let code = tokio::time::timeout(std::time::Duration::from_secs(300), async {
         loop {
@@ -2266,24 +2473,20 @@ async fn browser_login(args: &[String], plane_url: &str) -> Result<String, Strin
                 continue;
             }
             let q: std::collections::HashMap<_, _> = u.query_pairs().into_owned().collect();
-            let respond = |ok: bool| {
-                let body = if ok {
-                    "<h3>openflare: signed in. You can close this tab and return to your terminal.</h3>"
-                } else {
-                    "<h3>openflare: login was not completed. Return to your terminal.</h3>"
-                };
-                format!("HTTP/1.1 200 OK\r\ncontent-type: text/html; charset=utf-8\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len())
+            let respond = |page: CallbackPage| {
+                let body = callback_page_html(page, &console_host, profile_name);
+                format!("HTTP/1.1 200 OK\r\ncontent-type: text/html; charset=utf-8\r\ncontent-length: {}\r\ncache-control: no-store\r\nconnection: close\r\n\r\n{body}", body.len())
             };
             if q.get("state").map(String::as_str) != Some(state.as_str()) {
-                let _ = sock.write_all(respond(false).as_bytes()).await;
+                let _ = sock.write_all(respond(CallbackPage::Mismatch).as_bytes()).await;
                 continue; // wrong/forged state: keep waiting for the real callback
             }
             if let Some(err) = q.get("error") {
-                let _ = sock.write_all(respond(false).as_bytes()).await;
+                let _ = sock.write_all(respond(CallbackPage::Denied).as_bytes()).await;
                 return Err(format!("login denied in browser ({err})"));
             }
             if let Some(code) = q.get("code") {
-                let _ = sock.write_all(respond(true).as_bytes()).await;
+                let _ = sock.write_all(respond(CallbackPage::Approved).as_bytes()).await;
                 return Ok::<String, String>(code.clone());
             }
         }
@@ -2291,27 +2494,7 @@ async fn browser_login(args: &[String], plane_url: &str) -> Result<String, Strin
     .await
     .map_err(|_| "timed out waiting for browser approval (5 minutes)".to_string())??;
 
-    let http = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(30))
-        .build()
-        .map_err(|e| e.to_string())?;
-    let resp = http
-        .post(format!("{plane_url}/api/v1/cli-auth/exchange"))
-        .json(&serde_json::json!({"code": code, "verifier": verifier}))
-        .send()
-        .await
-        .map_err(|e| format!("exchange request: {e}"))?;
-    let status = resp.status();
-    let body: serde_json::Value = resp
-        .json()
-        .await
-        .map_err(|e| format!("exchange response: {e}"))?;
-    if !status.is_success() {
-        return Err(format!(
-            "exchange failed ({status}): {}",
-            body["error"]["message"].as_str().unwrap_or("unknown error")
-        ));
-    }
+    let body = cli_auth_exchange(plane_url, &code, &verifier).await?;
     let token = body["data"]["token"]
         .as_str()
         .ok_or("exchange returned no token")?
@@ -2324,17 +2507,63 @@ async fn browser_login(args: &[String], plane_url: &str) -> Result<String, Strin
     Ok(token)
 }
 
+/// Redeem the browser login's one-time code. Redirects are never
+/// followed: a 307/308 would otherwise replay the code and PKCE
+/// verifier to a different origin.
+async fn cli_auth_exchange(
+    plane_url: &str,
+    code: &str,
+    verifier: &str,
+) -> Result<serde_json::Value, String> {
+    let http = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(std::time::Duration::from_secs(30))
+        .build()
+        .map_err(|e| e.to_string())?;
+    let resp = http
+        .post(format!("{plane_url}/api/v1/cli-auth/exchange"))
+        .json(&serde_json::json!({"code": code, "verifier": verifier}))
+        .send()
+        .await
+        .map_err(|e| format!("exchange request: {e}"))?;
+    let status = resp.status();
+    if status.is_redirection() {
+        return Err(format!(
+            "exchange endpoint returned {status}; refusing to follow redirects"
+        ));
+    }
+    let body: serde_json::Value = resp
+        .json()
+        .await
+        .map_err(|e| format!("exchange response: {e}"))?;
+    if !status.is_success() {
+        return Err(format!(
+            "exchange failed ({status}): {}",
+            body["error"]["message"].as_str().unwrap_or("unknown error")
+        ));
+    }
+    Ok(body)
+}
+
 /// Reachability probe for the plane before a browser login starts.
 async fn plane_preflight(plane_url: &str) -> Result<(), String> {
     let http = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
         .timeout(std::time::Duration::from_secs(10))
         .build()
         .map_err(|e| e.to_string())?;
-    http.get(format!("{plane_url}/healthz"))
+    let resp = http
+        .get(format!("{plane_url}/healthz"))
         .send()
         .await
-        .map_err(|e| format!("cannot reach plane at {plane_url}: {e} (check --url)"))?
-        .error_for_status()
+        .map_err(|e| format!("cannot reach plane at {plane_url}: {e} (check --url)"))?;
+    if resp.status().is_redirection() {
+        return Err(format!(
+            "plane at {plane_url} returned {}; refusing to follow redirects (check --url)",
+            resp.status()
+        ));
+    }
+    resp.error_for_status()
         .map_err(|e| format!("plane at {plane_url} is not healthy: {e} (check --url)"))?;
     Ok(())
 }
@@ -2366,6 +2595,30 @@ async fn discovery_ids(
     }
 }
 
+/// Console origin for `of login --browser`: `--console-url`, then
+/// `OF_CONSOLE_URL`.
+fn login_console_url(args: &[String]) -> Option<String> {
+    arg(args, "--console-url")
+        .map(str::to_string)
+        .or_else(|| std::env::var("OF_CONSOLE_URL").ok())
+}
+
+/// Plane API target for `of login`: an explicit `--url`/`--site`, then
+/// `OF_PLANE_URL`, then (browser login only) the console origin, then the
+/// local all-in-one. Explicit targets always win so a console hosted apart
+/// from its plane API still works.
+fn resolve_login_plane_url(
+    url_flag: Option<&str>,
+    env_plane: Option<String>,
+    browser_console: Option<&str>,
+) -> String {
+    url_flag
+        .map(str::to_string)
+        .or(env_plane)
+        .or_else(|| browser_console.map(str::to_string))
+        .unwrap_or_else(|| "http://127.0.0.1:8787".to_string())
+}
+
 async fn cmd_login(args: &[String]) -> Result<(), String> {
     if !positional(args).is_empty() {
         return Err("of login takes no positional arguments".into());
@@ -2381,13 +2634,34 @@ async fn cmd_login(args: &[String]) -> Result<(), String> {
         (Some(u), _) => Some(u),
         (None, s) => s,
     };
-    let raw_url = url_flag
-        .map(str::to_string)
-        .or_else(|| std::env::var("OF_PLANE_URL").ok())
-        .unwrap_or_else(|| "http://127.0.0.1:8787".to_string());
-    let url = of_local::plane::validate_plane_url(&raw_url)?;
     let browser = args.iter().any(|a| a == "--browser");
+    // Browser login: the console and the plane API usually share one
+    // origin, so a console URL with no explicit plane target means "sign
+    // in to that site", not the local all-in-one.
+    let console = if browser {
+        login_console_url(args)
+            .map(|raw| of_local::plane::validate_plane_url(&raw))
+            .transpose()?
+    } else {
+        None
+    };
+    let url_source = if url_flag.is_some() {
+        "--url"
+    } else if std::env::var("OF_PLANE_URL").is_ok() {
+        "OF_PLANE_URL"
+    } else if console.is_some() {
+        "console origin"
+    } else {
+        "default"
+    };
+    let raw_url = resolve_login_plane_url(
+        url_flag,
+        std::env::var("OF_PLANE_URL").ok(),
+        console.as_deref(),
+    );
+    let url = of_local::plane::validate_plane_url(&raw_url)?;
     let token = if browser {
+        eprintln!("Plane API: {url} (from {url_source})");
         // Fail fast on a wrong --url before the user approves anything;
         // approval mints a 90-day key that would otherwise be wasted.
         plane_preflight(&url).await?;
@@ -2670,38 +2944,6 @@ async fn cmd_whoami(args: &[String]) -> Result<(), String> {
     }
 }
 
-async fn plane_context(
-    args: &[String],
-) -> Result<(of_local::plane::PlaneClient, String, String), String> {
-    let (_, profile) = selected_plane_profile(args)?;
-    let cell = profile
-        .cell_id
-        .clone()
-        .ok_or("selected profile has no cellId; run `of login` again")?;
-    let team = profile
-        .team_id
-        .clone()
-        .ok_or("selected profile has no teamId; run `of login` again")?;
-    of_local::plane::valid_plane_id("cell id", &cell)?;
-    of_local::plane::valid_plane_id("team id", &team)?;
-    let client = of_local::plane::PlaneClient::new(&profile)?;
-    Ok((client, cell, team))
-}
-
-fn print_json(value: &serde_json::Value) {
-    println!(
-        "{}",
-        serde_json::to_string_pretty(value).unwrap_or_default()
-    );
-}
-
-async fn resource_list(
-    client: &of_local::plane::PlaneClient,
-    path: &str,
-) -> Result<serde_json::Value, String> {
-    client.get(path).await
-}
-
 fn read_flagship_config_input(path: &str, app_id: &str) -> Result<serde_json::Value, String> {
     let raw = if path == "-" {
         let mut bytes = Vec::new();
@@ -2850,7 +3092,7 @@ const KV_VALUE_OPTIONS: &[&str] = &[
     "--ttl",
     "--metadata",
 ];
-const KV_BARE_OPTIONS: &[&str] = &["--json"];
+const KV_BARE_OPTIONS: &[&str] = &["--json", "--yes"];
 
 fn split_resource_option(token: &str) -> (&str, bool) {
     match token.split_once('=') {
@@ -2908,6 +3150,11 @@ fn validate_resource_option_syntax_repeatable(
             continue;
         }
         let (name, has_inline_value) = split_resource_option(token);
+        // Destructive commands are confirmed once at dispatch; individual
+        // resource parsers must not reject the confirmation flag.
+        if name == "--yes" {
+            continue;
+        }
         if bare_options.contains(&name) {
             if has_inline_value {
                 return Err(format!("{name} does not take a value"));
@@ -2952,7 +3199,7 @@ fn validate_resource_action_options(
             continue;
         }
         let (name, _) = split_resource_option(token);
-        if matches!(name, "--profile" | "--json") || allowed.contains(&name) {
+        if matches!(name, "--profile" | "--json" | "--yes") || allowed.contains(&name) {
             continue;
         }
         return Err(format!("{name} is not valid for {usage}"));
@@ -3060,14 +3307,6 @@ fn validate_kv_key(key: &str) -> Result<(), String> {
         return Err("kv key must be at most 512 bytes".into());
     }
     Ok(())
-}
-
-fn cell_op_wait_ms(args: &[String]) -> Result<u64, String> {
-    let wait = num_flag::<u64>(args, "--wait-ms")?.unwrap_or(10_000);
-    if wait > 30_000 {
-        return Err("--wait-ms must be at most 30000 (the plane's long-poll limit)".into());
-    }
-    Ok(wait)
 }
 
 async fn kv_namespace_id(
@@ -3180,62 +3419,6 @@ async fn scoped_cell_op(
         false,
     )
     .await
-}
-
-/// Wait for one already-submitted plane op through the unified lookup.
-/// The caller owns the submit endpoint shape; this helper owns the terminal
-/// status semantics shared by D1, KV, R2 and workflow-style async ops.
-async fn wait_plane_op(
-    client: &of_local::plane::PlaneClient,
-    cell: &str,
-    op_id: &str,
-    wait_ms: u64,
-    label: &str,
-    kind: &str,
-) -> Result<serde_json::Value, String> {
-    let op_seg = of_local::plane::id_segment(op_id)?;
-    let found = client
-        .get(&format!(
-            "/api/v1/cells/{cell}/ops/{op_seg}?waitMs={wait_ms}"
-        ))
-        .await?;
-    let op = found
-        .get("op")
-        .ok_or("plane op response has no op object")?;
-    let status = op
-        .get("status")
-        .and_then(|v| v.as_str())
-        .unwrap_or("UNKNOWN");
-    match status {
-        "DONE" => Ok(op.get("result").cloned().unwrap_or(serde_json::Value::Null)),
-        "FAILED" | "EXPIRED" => {
-            let detail = op
-                .get("error")
-                .and_then(|v| v.as_str())
-                .unwrap_or("no error detail");
-            let mut message = format!("{label} {kind} op {op_id} {status}: {detail}");
-            if kind == "MIGRATIONS_APPLY" {
-                if let Some(applied) = op
-                    .get("result")
-                    .and_then(|v| v.get("applied"))
-                    .and_then(|v| v.as_array())
-                {
-                    let prefix = serde_json::to_string(applied)
-                        .unwrap_or_else(|_| "<unrepresentable>".to_string());
-                    message.push_str(&format!(
-                        "; committed migration prefix before failure: {prefix}"
-                    ));
-                }
-            }
-            Err(message)
-        }
-        "PENDING" => Err(format!(
-            "{label} {kind} op {op_id} is still PENDING after {wait_ms}ms; the cell may be offline or lack the storage backend (the operation may still complete later)"
-        )),
-        other => Err(format!(
-            "{label} {kind} op {op_id} returned unknown status {other}"
-        )),
-    }
 }
 
 async fn cmd_analytics(args: &[String]) -> Result<(), String> {
@@ -3756,7 +3939,7 @@ const R2_VALUE_OPTIONS: &[&str] = &[
     "--metadata",
     "--wait-ms",
 ];
-const R2_BARE_OPTIONS: &[&str] = &["--json", "--pipe"];
+const R2_BARE_OPTIONS: &[&str] = &["--json", "--yes", "--pipe"];
 
 fn r2_option_args(args: &[String]) -> &[String] {
     resource_option_args(args)
@@ -4181,7 +4364,7 @@ const D1_VALUE_OPTIONS: &[&str] = &[
     "--format",
     "--null-value",
 ];
-const D1_BARE_OPTIONS: &[&str] = &["--json", "--dry-run", "--null-empty"];
+const D1_BARE_OPTIONS: &[&str] = &["--json", "--yes", "--dry-run", "--null-empty"];
 const D1_REPEATABLE_OPTIONS: &[&str] = &["--migration", "--table"];
 
 fn d1_option_args(args: &[String]) -> &[String] {
@@ -5337,37 +5520,29 @@ async fn cmd_d1_data(args: &[String], pos: &[String]) -> Result<(), String> {
     Ok(())
 }
 
-async fn publish_secrets_store_change(
-    client: &of_local::plane::PlaneClient,
-    cell: &str,
-) -> Result<serde_json::Value, String> {
-    client
-        .post(
-            &format!("/api/v1/cells/{cell}/publish"),
-            serde_json::json!({"cause": "SECRETS_STORE"}),
-        )
-        .await
-        .map_err(|e| {
-            format!(
-                "Secrets Store changed, but publishing the cell failed: {e}; retry the command or run `of secrets-store publish` before relying on the change"
-            )
-        })
-}
-
-fn valid_secrets_store_identifier(value: &str) -> bool {
-    !value.is_empty()
-        && value.len() <= 100
-        && value
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-'))
-}
-
 // ------------------------------------------------------------- containers
 //
 // Standalone container verbs over the plane REST API. The plane owns every
 // mutation as a signed publish transaction, so these verbs are thin,
 // strictly-validated client calls: no local state, no op waiting.
-const CONTAINERS_USAGE: &str = "usage: of containers list|info <name>|templates|create <name> --image <ref> --port <name:port[:http|tcp]>... [--env K=V]... [--secret K=V]... [--instance <preset>] [--replicas <n>] [--volume <name:mount:sizeGb[:ro]>]... [--project <slug>] [--environment <slug>] [--restart-policy always|onFailure] [--auto-domain] [--credential <ref>]|create <name> --file <json|->|delete <name> [--purge-volumes]|restart <name>|rollback <name> --deployment <id>|deployments <name>|logs <name> [--limit <n>] [--level <lvl>] [--q <text>] [--profile <name>]";
+const CONTAINERS_USAGE: &str = concat!(
+    "usage: of containers list|info <name>|templates|",
+    "build-env list <name>|build-env set <name> KEY=VALUE|build-env set <name> KEY --secret|",
+    "build-env delete <name> KEY|",
+    "create <name> --image <ref> --port <name:port[:http|tcp]>... [--env K=V]... ",
+    "[--secret K=V]... [--instance <preset>] [--replicas <n>] ",
+    "[--volume <name:mount:sizeGb[:ro]>]... [--project <slug>] [--environment <slug>] ",
+    "[--restart-policy always|onFailure] [--auto-domain] [--credential <ref>]|",
+    "create <name> --file <json|->|delete <name> [--purge-volumes]|restart <name>|",
+    "rollback <name> --deployment <id>|deployments <name>|",
+    "logs <name> [--limit <n>] [--level <lvl>] [--q <text>]|",
+    "builds <name> [--limit <n>]|",
+    "builds logs <name> <build-id> [--follow]|",
+    "source show <name>|",
+    "source connect <name> --installation <id> --repo <owner/name> --branch <b> ",
+    "[--root <dir>] [--dockerfile <path>] [--target <t>] [--build-arg K=V]...|",
+    "source disconnect <name> [--profile <name>]"
+);
 
 /// repeatable `--port name:containerPort[:http|tcp]`; protocol defaults to http.
 fn parse_container_port(spec: &str) -> Result<serde_json::Value, String> {
@@ -5415,6 +5590,462 @@ fn parse_container_env(spec: &str, flag: &str) -> Result<serde_json::Value, Stri
         return Err(format!("{flag} '{spec}' has an empty key"));
     }
     Ok(serde_json::json!({ "name": name, "value": value }))
+}
+
+fn parse_container_build_arg(spec: &str) -> Result<(String, String), String> {
+    let Some((name, value)) = spec.split_once('=') else {
+        return Err(format!("--build-arg '{spec}' must be KEY=VALUE"));
+    };
+    let valid_name = !name.is_empty()
+        && name
+            .bytes()
+            .next()
+            .is_some_and(|b| b.is_ascii_uppercase() || b.is_ascii_lowercase() || b == b'_')
+        && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_');
+    if !valid_name {
+        return Err(format!(
+            "--build-arg '{spec}' key must match [A-Za-z_][A-Za-z0-9_]*"
+        ));
+    }
+    if value.len() > 4096 || value.contains('\0') {
+        return Err(format!(
+            "--build-arg '{name}' value must be at most 4096 bytes without NUL"
+        ));
+    }
+    Ok((name.to_string(), value.to_string()))
+}
+
+fn valid_container_git_installation(value: &str) -> bool {
+    !value.is_empty() && value.len() <= 39 && value.bytes().all(|b| b.is_ascii_digit())
+}
+
+fn valid_github_repository(value: &str) -> bool {
+    let Some((owner, name)) = value.split_once('/') else {
+        return false;
+    };
+    let valid_owner = !owner.is_empty()
+        && owner.len() <= 39
+        && owner
+            .bytes()
+            .next()
+            .is_some_and(|b| b.is_ascii_alphanumeric())
+        && owner
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        && !owner.ends_with('-');
+    let valid_name = !name.is_empty()
+        && name.len() <= 100
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+        && name != "."
+        && name != "..";
+    valid_owner && valid_name && !name.contains('/')
+}
+
+fn valid_container_git_branch(value: &str) -> bool {
+    if value.is_empty()
+        || value.encode_utf16().count() > 255
+        || value.chars().any(|c| c.is_whitespace() || c.is_control())
+        || value
+            .chars()
+            .any(|c| matches!(c, '~' | '^' | ':' | '?' | '*' | '[' | ']' | '\\'))
+        || value.starts_with('/')
+        || value.ends_with('/')
+        || value.contains("//")
+        || value.contains("..")
+        || value.contains("@{")
+        || value == "@"
+    {
+        return false;
+    }
+    value
+        .split('/')
+        .all(|part| !part.is_empty() && !part.starts_with('.') && !part.ends_with(".lock"))
+}
+
+fn valid_container_root_directory(value: &str) -> bool {
+    if value == "." {
+        return true;
+    }
+    if value.is_empty()
+        || value.encode_utf16().count() > 1024
+        || value.starts_with('/')
+        || value.ends_with('/')
+        || value.contains('\\')
+        || value.chars().any(char::is_control)
+    {
+        return false;
+    }
+    value
+        .split('/')
+        .all(|part| !part.is_empty() && part != "." && part != "..")
+}
+
+fn valid_container_dockerfile_path(value: &str) -> bool {
+    let windows_drive = value.len() >= 2
+        && value.as_bytes()[0].is_ascii_alphabetic()
+        && value.as_bytes()[1] == b':';
+    !value.is_empty()
+        && value.encode_utf16().count() <= 256
+        && !value.contains('\0')
+        && !value.starts_with('/')
+        && !windows_drive
+        && !value.split('/').any(|part| part == "..")
+}
+
+fn valid_container_build_target(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 128
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-'))
+}
+
+fn container_source_connect_body(args: &[String]) -> Result<serde_json::Value, String> {
+    let installation = arg(args, "--installation")
+        .ok_or("containers source connect requires --installation <id>")?;
+    if !valid_container_git_installation(installation) {
+        return Err("--installation must be a numeric GitHub installation id".into());
+    }
+    let repository =
+        arg(args, "--repo").ok_or("containers source connect requires --repo <owner/name>")?;
+    if !valid_github_repository(repository) {
+        return Err("--repo must be a GitHub repository in owner/name form".into());
+    }
+    let branch = arg(args, "--branch").ok_or("containers source connect requires --branch <b>")?;
+    if !valid_container_git_branch(branch) {
+        return Err("--branch is not a valid managed git branch name".into());
+    }
+
+    let mut body = serde_json::json!({
+        "installationId": installation,
+        "repository": repository,
+        "branch": branch,
+    });
+    let object = body.as_object_mut().expect("json object literal");
+    if let Some(root) = arg(args, "--root") {
+        if !valid_container_root_directory(root) {
+            return Err("--root must be a relative POSIX directory inside the repository".into());
+        }
+        object.insert("rootDirectory".into(), serde_json::json!(root));
+    }
+    if let Some(dockerfile) = arg(args, "--dockerfile") {
+        if !valid_container_dockerfile_path(dockerfile) {
+            return Err("--dockerfile must be a relative path inside the build context".into());
+        }
+        object.insert("dockerfilePath".into(), serde_json::json!(dockerfile));
+    }
+    if let Some(target) = arg(args, "--target") {
+        if !valid_container_build_target(target) {
+            return Err("--target must match [A-Za-z0-9_.-]{1,128}".into());
+        }
+        object.insert("buildTarget".into(), serde_json::json!(target));
+    }
+
+    let mut build_args = std::collections::BTreeMap::new();
+    for spec in repeated_flags(args, "--build-arg") {
+        let (name, value) = parse_container_build_arg(spec)?;
+        if build_args.insert(name.clone(), value).is_some() {
+            return Err(format!("duplicate --build-arg key '{name}'"));
+        }
+    }
+    if build_args.len() > 32 {
+        return Err("at most 32 --build-arg flags are allowed".into());
+    }
+    if !build_args.is_empty() {
+        let encoded = serde_json::to_string(&build_args).map_err(|e| e.to_string())?;
+        if encoded.len() > 65_536 {
+            return Err("--build-arg values are too large in aggregate".into());
+        }
+        object.insert("buildArgs".into(), serde_json::json!(build_args));
+    }
+    Ok(body)
+}
+
+fn map_container_source_error(err: String, action: &str) -> String {
+    let guidance = if err.contains("OF_GIT_INSTALLATION_NOT_OWNED") {
+        Some(
+            "the GitHub installation is owned by another team; choose an installation already bound to this team",
+        )
+    } else if err.contains("OF_GIT_REPOSITORY_NOT_OWNED") {
+        Some(
+            "the repository is outside the GitHub installation account; choose a repository owned by that account",
+        )
+    } else if err.contains("OF_IMAGE_BUILDS_DISABLED") {
+        Some(
+            "image builds are disabled on this control plane; enable image builds before connecting a source",
+        )
+    } else if err.contains("OF_BUILD_ARG_SECRET_COLLISION") {
+        Some(
+            "a build argument has the same name as a sealed build secret; rename the build argument or the secret",
+        )
+    } else {
+        None
+    };
+    match guidance {
+        Some(guidance) => format!("cannot {action} the app's GitHub source: {guidance} ({err})"),
+        None => err,
+    }
+}
+
+/// Build rows are deployment rows with a linked image build (image build
+/// pipeline section 9.5). Image-only deployments are not builds and are
+/// omitted, so `builds` never repeats the deployment history for them.
+fn container_build_projection(deployment: &serde_json::Value) -> Option<serde_json::Value> {
+    let build = deployment.get("build").filter(|value| !value.is_null())?;
+    let build_id = build.get("buildId").and_then(serde_json::Value::as_str)?;
+    let field = |object: &serde_json::Value, key: &str| {
+        object.get(key).cloned().unwrap_or(serde_json::Value::Null)
+    };
+    Some(serde_json::json!({
+        "buildId": build_id,
+        "deploymentId": field(deployment, "deploymentId"),
+        "status": build
+            .get("status")
+            .or_else(|| deployment.get("status"))
+            .cloned()
+            .unwrap_or(serde_json::Value::Null),
+        "active": deployment
+            .get("active")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false),
+        "sourceKind": field(build, "sourceKind"),
+        "sourceRef": field(build, "sourceRef"),
+        "sourceCommit": field(build, "sourceCommit"),
+        "createdAt": deployment
+            .get("createdAt")
+            .or_else(|| build.get("createdAt"))
+            .cloned()
+            .unwrap_or(serde_json::Value::Null),
+        "imageDigest": field(deployment, "imageDigest"),
+        "error": field(deployment, "error"),
+    }))
+}
+
+fn container_builds(
+    deployments: &serde_json::Value,
+    limit: Option<usize>,
+) -> Vec<serde_json::Value> {
+    let mut builds: Vec<serde_json::Value> = deployments
+        .get("deployments")
+        .and_then(serde_json::Value::as_array)
+        .map(|rows| rows.iter().filter_map(container_build_projection).collect())
+        .unwrap_or_default();
+    if let Some(limit) = limit {
+        builds.truncate(limit);
+    }
+    builds
+}
+
+fn container_build_deployment<'a>(
+    deployments: &'a serde_json::Value,
+    build_id: &str,
+) -> Option<&'a serde_json::Value> {
+    deployments
+        .get("deployments")?
+        .as_array()?
+        .iter()
+        .find(|deployment| {
+            deployment
+                .pointer("/build/buildId")
+                .and_then(serde_json::Value::as_str)
+                == Some(build_id)
+        })
+}
+
+fn container_build_status(deployment: &serde_json::Value) -> Option<&str> {
+    deployment
+        .pointer("/build/status")
+        .and_then(serde_json::Value::as_str)
+        .or_else(|| deployment.get("status").and_then(serde_json::Value::as_str))
+}
+
+fn container_build_status_is_terminal(status: &str) -> bool {
+    matches!(
+        status,
+        "SUCCEEDED" | "ACTIVE" | "FAILED" | "CANCELED" | "SUPERSEDED"
+    )
+}
+
+fn valid_container_build_id(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 64
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+}
+
+fn map_container_build_error(err: String, action: &str) -> String {
+    let guidance = if err.contains("OF_IMAGE_BUILDS_DISABLED") {
+        Some(
+            "image builds are disabled on this control plane; enable image builds before using build history or logs",
+        )
+    } else if err.contains("OF_CONTAINER_NOT_FOUND") {
+        Some("the container is not on this control plane; check `of containers list`")
+    } else if err.contains("OF_BUILD_NOT_FOUND") {
+        Some("the deployment has no linked image build; only build-backed deployments have logs")
+    } else if err.contains("OF_DEPLOYMENT_NOT_FOUND") {
+        Some(
+            "the build deployment is no longer retained; run `of containers builds <name>` to list recent builds",
+        )
+    } else if err.contains("OF_BUILD_STAGE_LOG_NOT_FOUND") {
+        Some("the stage log is no longer retained")
+    } else {
+        None
+    };
+    match guidance {
+        Some(guidance) => format!("cannot {action}: {guidance} ({err})"),
+        None => err,
+    }
+}
+
+fn container_build_stage_fields(stage: &serde_json::Value) -> Result<(u32, String), String> {
+    let attempt = stage
+        .get("attempt")
+        .and_then(serde_json::Value::as_u64)
+        .and_then(|value| u32::try_from(value).ok())
+        .filter(|value| *value > 0)
+        .ok_or("plane build stage has no valid attempt number")?;
+    let name = stage
+        .get("stage")
+        .and_then(serde_json::Value::as_str)
+        .ok_or("plane build stage has no stage name")?;
+    if !matches!(name, "prepare" | "build" | "push") {
+        return Err(format!("plane build stage '{name}' is not supported"));
+    }
+    Ok((attempt, name.to_string()))
+}
+
+fn container_build_stage_sort_key(stage: &serde_json::Value) -> (u64, String, u8) {
+    let attempt = stage
+        .get("attempt")
+        .and_then(serde_json::Value::as_u64)
+        .unwrap_or(0);
+    let created = stage
+        .get("createdAt")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let order = match stage.get("stage").and_then(serde_json::Value::as_str) {
+        Some("prepare") => 0,
+        Some("build") => 1,
+        Some("push") => 2,
+        _ => 3,
+    };
+    (attempt, created, order)
+}
+
+fn print_container_build_stage(stage: &serde_json::Value) -> Result<(), String> {
+    let (attempt, name) = container_build_stage_fields(stage)?;
+    let truncated = stage
+        .get("truncated")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false);
+    let stdout = stage
+        .get("stdout")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("");
+    let stderr = stage
+        .get("stderr")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("");
+    let mut out = std::io::stdout().lock();
+    write!(out, "==> attempt {attempt} {name}").map_err(|e| format!("write build log: {e}"))?;
+    if truncated {
+        write!(out, " (truncated)").map_err(|e| format!("write build log: {e}"))?;
+    }
+    writeln!(out).map_err(|e| format!("write build log: {e}"))?;
+    for text in [stdout, stderr] {
+        if text.is_empty() {
+            continue;
+        }
+        out.write_all(text.as_bytes())
+            .map_err(|e| format!("write build log: {e}"))?;
+        if !text.ends_with('\n') {
+            writeln!(out).map_err(|e| format!("write build log: {e}"))?;
+        }
+    }
+    out.flush().map_err(|e| format!("write build log: {e}"))
+}
+
+async fn print_new_container_build_stages(
+    client: &of_local::plane::PlaneClient,
+    logs_path: &str,
+    printed: &mut Vec<(u32, String)>,
+) -> Result<(), String> {
+    let summaries = client
+        .get(logs_path)
+        .await
+        .map_err(|e| map_container_build_error(e, "read the image build log"))?;
+    let rows = summaries
+        .get("logs")
+        .and_then(serde_json::Value::as_array)
+        .ok_or("plane build log response has no logs array")?;
+    let mut stages: Vec<&serde_json::Value> = rows.iter().collect();
+    stages.sort_by_key(|stage| container_build_stage_sort_key(stage));
+    for summary in stages {
+        let (attempt, name) = container_build_stage_fields(summary)?;
+        let key = (attempt, name.clone());
+        if printed.contains(&key) {
+            continue;
+        }
+        let path = format!("{logs_path}/{attempt}/{name}");
+        match client.get(&path).await {
+            Ok(value) => {
+                let stage = value
+                    .get("log")
+                    .ok_or("plane build stage response has no log object")?;
+                print_container_build_stage(stage)?;
+                printed.push(key);
+            }
+            // A summary can land before its capture. Follow mode retries on
+            // the next poll; a single read simply omits the missing stage.
+            Err(err) if err.contains("OF_BUILD_STAGE_LOG_NOT_FOUND") => continue,
+            Err(err) => return Err(map_container_build_error(err, "read the image build log")),
+        }
+    }
+    Ok(())
+}
+
+async fn print_container_build_logs(
+    client: &of_local::plane::PlaneClient,
+    base: &str,
+    name: &str,
+    build_id: &str,
+    follow: bool,
+) -> Result<(), String> {
+    let deployments_path = format!("{base}/{name}/deployments");
+    let mut printed = Vec::new();
+    loop {
+        let deployments = client
+            .get(&deployments_path)
+            .await
+            .map_err(|e| map_container_build_error(e, "read the image build log"))?;
+        let deployment = container_build_deployment(&deployments, build_id).ok_or_else(|| {
+            format!(
+                "image build '{build_id}' was not found under container '{name}'; run `of containers builds {name}` to list recent builds"
+            )
+        })?;
+        let status = container_build_status(deployment).ok_or(
+            "plane build deployment has no status; image build history may be unavailable",
+        )?;
+        let terminal = container_build_status_is_terminal(status);
+        let deployment_id = deployment
+            .get("deploymentId")
+            .and_then(serde_json::Value::as_str)
+            .ok_or("plane build deployment has no deploymentId")?;
+        let logs_path = format!(
+            "{base}/{name}/deployments/{}/logs",
+            urlencoding_encode(deployment_id)
+        );
+        print_new_container_build_stages(client, &logs_path, &mut printed).await?;
+        if !follow || terminal {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+    }
+    Ok(())
 }
 
 /// repeatable `--volume name:mountPath:sizeGb[:ro]`.
@@ -5479,14 +6110,327 @@ fn read_json_file_or_stdin(path: &str, label: &str) -> Result<serde_json::Value,
     serde_json::from_str(&raw).map_err(|e| format!("{label} is not valid JSON: {e}"))
 }
 
+fn valid_container_build_env_name(name: &str) -> Result<(), String> {
+    let valid = !name.is_empty()
+        && name.len() <= 128
+        && name
+            .bytes()
+            .next()
+            .is_some_and(|b| b.is_ascii_alphabetic() || b == b'_')
+        && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_');
+    if !valid {
+        return Err("build variable names must match [A-Za-z_][A-Za-z0-9_]{0,127}".into());
+    }
+    let reserved = matches!(
+        name,
+        "CI" | "HOME" | "PATH" | "IFS" | "ENV" | "BASH_ENV" | "SHELLOPTS" | "BASHOPTS" | "PS4"
+    ) || name.starts_with("OPENFLARE_")
+        || name.starts_with("PLANE_")
+        || name.starts_with("GIT_RUNNER_")
+        || name.starts_with("DOCKER_");
+    if reserved {
+        return Err("reserved build variable name".into());
+    }
+    Ok(())
+}
+
+fn valid_container_build_env_value(value: &str) -> Result<(), String> {
+    if utf16_units(value) > 8192 {
+        return Err("build variable values must be at most 8192 UTF-16 code units".into());
+    }
+    if value.contains('\0') {
+        return Err("build variable values must not contain NUL".into());
+    }
+    Ok(())
+}
+
+fn parse_container_build_env_spec(
+    spec: &str,
+    secret: bool,
+) -> Result<(String, Option<String>), String> {
+    if secret {
+        if spec.contains('=') {
+            return Err(
+                "build secret values must not be passed in argv; use KEY --secret and provide the value on stdin"
+                    .into(),
+            );
+        }
+        valid_container_build_env_name(spec)?;
+        return Ok((spec.to_string(), None));
+    }
+    let Some((name, value)) = spec.split_once('=') else {
+        return Err("containers build-env set requires KEY=VALUE (or KEY --secret)".into());
+    };
+    valid_container_build_env_name(name)?;
+    valid_container_build_env_value(value)?;
+    Ok((name.to_string(), Some(value.to_string())))
+}
+
+fn read_container_build_env_secret(key: &str) -> Result<String, String> {
+    let mut value = if std::io::IsTerminal::is_terminal(&std::io::stdin()) {
+        prompt_hidden_line(&format!("Build secret value for {key} (input hidden): "))?
+    } else {
+        let mut value = String::new();
+        std::io::stdin()
+            .read_to_string(&mut value)
+            .map_err(|e| format!("read build secret value from stdin: {e}"))?;
+        value
+    };
+    while value.ends_with('\n') || value.ends_with('\r') {
+        value.pop();
+    }
+    if value.is_empty() {
+        return Err("build secret value is empty".into());
+    }
+    valid_container_build_env_value(&value)?;
+    Ok(value)
+}
+
+fn redact_container_build_env_error(error: String, secret: Option<&str>) -> String {
+    match secret.filter(|value| !value.is_empty()) {
+        Some(value) => error.replace(value, "<redacted>"),
+        None => error,
+    }
+}
+
+fn container_build_env_updated_variables(
+    current: &serde_json::Value,
+    key: &str,
+    secret: bool,
+    value: &str,
+) -> Result<Vec<serde_json::Value>, String> {
+    let rows = current
+        .get("variables")
+        .and_then(|v| v.as_array())
+        .ok_or("plane build-environment response has no variables array")?;
+    let replacement = if secret {
+        serde_json::json!({"name": key, "secret": true, "value": value})
+    } else {
+        serde_json::json!({"name": key, "secret": false, "value": value})
+    };
+    let mut out = Vec::new();
+    let mut replaced = false;
+    for row in rows {
+        let object = row
+            .as_object()
+            .ok_or("plane build-environment response has a malformed variable entry")?;
+        let name = object
+            .get("name")
+            .and_then(|v| v.as_str())
+            .ok_or("plane build-environment response has a variable without a name")?;
+        let row_secret = object
+            .get("secret")
+            .and_then(|v| v.as_bool())
+            .ok_or("plane build-environment response has a variable without a secret flag")?;
+        if name == key {
+            out.push(replacement.clone());
+            replaced = true;
+        } else if row_secret {
+            out.push(serde_json::json!({"name": name, "secret": true}));
+        } else {
+            let existing = object
+                .get("value")
+                .and_then(|v| v.as_str())
+                .ok_or("plane build-environment response has a public variable without a value")?;
+            out.push(serde_json::json!({
+                "name": name,
+                "secret": false,
+                "value": existing,
+            }));
+        }
+    }
+    if !replaced {
+        out.push(replacement);
+    }
+    if out.len() > 64 {
+        return Err("build environment accepts at most 64 variables".into());
+    }
+    out.sort_by(|a, b| {
+        a.get("name")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .cmp(b.get("name").and_then(|v| v.as_str()).unwrap_or(""))
+    });
+    Ok(out)
+}
+
+fn redact_container_build_env_response(value: &serde_json::Value) -> serde_json::Value {
+    let mut redacted = value.clone();
+    if let Some(rows) = redacted.get_mut("variables").and_then(|v| v.as_array_mut()) {
+        for row in rows {
+            if row.get("secret").and_then(|v| v.as_bool()) == Some(true) {
+                if let Some(object) = row.as_object_mut() {
+                    object.remove("value");
+                }
+            }
+        }
+    }
+    redacted
+}
+
+fn container_build_env_revision(current: &serde_json::Value) -> Result<&str, String> {
+    let revision = current
+        .get("revision")
+        .and_then(|v| v.as_str())
+        .ok_or("plane build-environment response has no revision")?;
+    if revision.is_empty() {
+        return Err("plane build-environment response has an empty revision".into());
+    }
+    Ok(revision)
+}
+
+fn container_build_env_step_up_error(value: &serde_json::Value) -> Option<String> {
+    let error = value.get("error")?;
+    if error.get("code").and_then(|v| v.as_str()) != Some("OF_STEP_UP_REQUIRED") {
+        return None;
+    }
+    let message = error
+        .get("message")
+        .and_then(|v| v.as_str())
+        .unwrap_or("Confirm it is you to continue.")
+        .trim_end_matches('.');
+    Some(format!(
+        "{message}. of cannot perform a console second-factor step-up; use a scoped API key for CLI access, or confirm this action in the console."
+    ))
+}
+
+fn plane_response_data(value: &serde_json::Value) -> serde_json::Value {
+    value.get("data").cloned().unwrap_or_else(|| value.clone())
+}
+
+async fn container_build_env_write(
+    client: &of_local::plane::PlaneClient,
+    method: reqwest::Method,
+    path: &str,
+    body: Option<serde_json::Value>,
+    revision: &str,
+    build_secret: Option<&str>,
+) -> Result<serde_json::Value, String> {
+    let mut if_match = String::with_capacity(revision.len() + 2);
+    if_match.push('"');
+    if_match.push_str(revision);
+    if_match.push('"');
+    let headers = [("if-match", if_match.as_str())];
+    let (status, json, raw) = client
+        .request_raw(method, path, body, &headers)
+        .await
+        .map_err(|e| redact_container_build_env_error(e, build_secret))?;
+
+    if status == 403 {
+        if let Some(error) = container_build_env_step_up_error(&json) {
+            return Err(redact_container_build_env_error(error, build_secret));
+        }
+    }
+
+    if (200..300).contains(&status) {
+        return Ok(plane_response_data(&json));
+    }
+    let error = of_local::plane::plane_error_str(status, &json, &raw);
+    let error = if status == 412 {
+        format!(
+            "{error}; the build environment changed concurrently, so no change was made; list it again and retry the command"
+        )
+    } else {
+        error
+    };
+    Err(redact_container_build_env_error(error, build_secret))
+}
+
+async fn cmd_containers_build_env(args: &[String]) -> Result<(), String> {
+    let pos = positional_with_bare(args, &["--secret"]);
+    let action = pos.get(1).map(String::as_str).unwrap_or("");
+    let arity_ok = match action {
+        "list" | "ls" => pos.len() == 3,
+        "set" | "delete" | "rm" => pos.len() == 4,
+        _ => false,
+    };
+    if !arity_ok {
+        return Err("usage: of containers build-env list <name>|set <name> KEY=VALUE|set <name> KEY --secret|delete <name> KEY [--profile <name>]".into());
+    }
+    let bare: &[&str] = if action == "set" { &["--secret"] } else { &[] };
+    validate_resource_option_syntax_repeatable(
+        resource_option_args(args),
+        &["--profile"],
+        bare,
+        "of containers build-env",
+        &[],
+    )?;
+    let (client, cell, team) = plane_context(args).await?;
+    let name = pos.get(2).expect("arity checked");
+    let name_segment = of_local::plane::id_segment(name)?;
+    let path =
+        format!("/api/v1/cells/{cell}/teams/{team}/containers/{name_segment}/build-environment");
+    match action {
+        "list" | "ls" => {
+            let current = client.get(&path).await?;
+            print_json(&redact_container_build_env_response(&current));
+        }
+        "set" => {
+            let secret = args.iter().any(|a| a == "--secret");
+            let spec = pos.get(3).expect("arity checked");
+            let (key, inline_value) = parse_container_build_env_spec(spec, secret)?;
+            let value = if secret {
+                read_container_build_env_secret(&key)?
+            } else {
+                inline_value.expect("non-secret parse carries a value")
+            };
+            let current = client.get(&path).await?;
+            let revision = container_build_env_revision(&current)?.to_string();
+            let variables = container_build_env_updated_variables(&current, &key, secret, &value)?;
+            let secret_value = secret.then_some(value.as_str());
+            let out = container_build_env_write(
+                &client,
+                reqwest::Method::PUT,
+                &path,
+                Some(serde_json::json!({"variables": variables})),
+                &revision,
+                secret_value,
+            )
+            .await?;
+            print_json(&redact_container_build_env_response(&out));
+        }
+        "delete" | "rm" => {
+            let key = pos.get(3).expect("arity checked");
+            valid_container_build_env_name(key)?;
+            let current = client.get(&path).await?;
+            let revision = container_build_env_revision(&current)?.to_string();
+            let key_segment = of_local::plane::id_segment(key)?;
+            let out = container_build_env_write(
+                &client,
+                reqwest::Method::DELETE,
+                &format!("{path}/{key_segment}"),
+                None,
+                &revision,
+                None,
+            )
+            .await?;
+            print_json(&redact_container_build_env_response(&out));
+        }
+        _ => unreachable!("build-env arity validation rejects unknown actions"),
+    }
+    Ok(())
+}
+
 async fn cmd_containers(args: &[String]) -> Result<(), String> {
     let pos = positional(args);
     let action = pos.first().map(String::as_str).unwrap_or("");
+    if action == "build-env" {
+        return cmd_containers_build_env(args).await;
+    }
     let arity_ok = match action {
         "list" | "ls" | "templates" => pos.len() == 1,
         "info" | "delete" | "rm" | "restart" | "deployments" | "logs" => pos.len() == 2,
         "rollback" => pos.len() == 2,
         "create" => pos.len() == 2,
+        "builds" => {
+            (pos.len() == 2) || (pos.get(1).map(String::as_str) == Some("logs") && pos.len() == 4)
+        }
+        "source" => {
+            matches!(
+                pos.get(1).map(String::as_str),
+                Some("show" | "connect" | "disconnect")
+            ) && pos.len() == 3
+        }
         _ => false,
     };
     if !arity_ok {
@@ -5516,6 +6460,23 @@ async fn cmd_containers(args: &[String]) -> Result<(), String> {
         "delete" | "rm" => (&["--profile"], &["--purge-volumes"]),
         "rollback" => (&["--profile", "--deployment"], &[]),
         "logs" => (&["--profile", "--limit", "--level", "--q"], &[]),
+        "builds" if pos.get(1).map(String::as_str) == Some("logs") => {
+            (&["--profile"], &["--follow"])
+        }
+        "builds" => (&["--profile", "--limit"], &[]),
+        "source" if pos.get(1).map(String::as_str) == Some("connect") => (
+            &[
+                "--profile",
+                "--installation",
+                "--repo",
+                "--branch",
+                "--root",
+                "--dockerfile",
+                "--target",
+                "--build-arg",
+            ],
+            &[],
+        ),
         _ => (&["--profile"], &[]),
     };
     validate_resource_option_syntax_repeatable(
@@ -5523,7 +6484,14 @@ async fn cmd_containers(args: &[String]) -> Result<(), String> {
         value_options,
         bare_options,
         "of containers",
-        &["--port", "--env", "--var", "--secret", "--volume"],
+        &[
+            "--port",
+            "--env",
+            "--var",
+            "--secret",
+            "--volume",
+            "--build-arg",
+        ],
     )?;
     let (client, cell, team) = plane_context(args).await?;
     let base = format!("/api/v1/cells/{cell}/teams/{team}/containers");
@@ -5543,6 +6511,34 @@ async fn cmd_containers(args: &[String]) -> Result<(), String> {
         "deployments" => {
             let name = of_local::plane::id_segment(pos.get(1).expect("arity checked"))?;
             print_json(&client.get(&format!("{base}/{name}/deployments")).await?)
+        }
+        "builds" => {
+            if pos.get(1).map(String::as_str) == Some("logs") {
+                let name = of_local::plane::id_segment(pos.get(2).expect("arity checked"))?;
+                let build_id = pos.get(3).expect("arity checked");
+                if !valid_container_build_id(build_id) {
+                    return Err(
+                        "containers builds logs requires a build id of 1-64 letters, digits, '_' or '-'"
+                            .into(),
+                    );
+                }
+                let follow = args.iter().any(|a| a == "--follow");
+                print_container_build_logs(&client, &base, &name, build_id, follow).await?;
+                return Ok(());
+            }
+            let name = of_local::plane::id_segment(pos.get(1).expect("arity checked"))?;
+            let limit = num_flag::<u32>(args, "--limit")?;
+            if let Some(limit) = limit {
+                if !(1..=100).contains(&limit) {
+                    return Err("--limit must be within 1..=100 for container builds".into());
+                }
+            }
+            let deployments = client
+                .get(&format!("{base}/{name}/deployments"))
+                .await
+                .map_err(|e| map_container_build_error(e, "list image builds for the app"))?;
+            let builds = container_builds(&deployments, limit.map(|value| value as usize));
+            print_json(&serde_json::json!({ "builds": builds }));
         }
         "logs" => {
             let name = of_local::plane::id_segment(pos.get(1).expect("arity checked"))?;
@@ -5681,6 +6677,35 @@ async fn cmd_containers(args: &[String]) -> Result<(), String> {
             };
             print_json(&client.post(&base, body).await?)
         }
+        "source" => {
+            let subaction = pos.get(1).expect("arity checked").as_str();
+            let name = of_local::plane::id_segment(pos.get(2).expect("arity checked"))?;
+            let binding = format!("{base}/{name}/git-deploy/binding");
+            match subaction {
+                "show" => print_json(
+                    &client
+                        .get(&binding)
+                        .await
+                        .map_err(|e| map_container_source_error(e, "show"))?,
+                ),
+                "connect" => {
+                    let body = container_source_connect_body(args)?;
+                    print_json(
+                        &client
+                            .put(&binding, body)
+                            .await
+                            .map_err(|e| map_container_source_error(e, "connect"))?,
+                    )
+                }
+                "disconnect" => print_json(
+                    &client
+                        .delete(&binding)
+                        .await
+                        .map_err(|e| map_container_source_error(e, "disconnect"))?,
+                ),
+                _ => unreachable!("containers source arity validation rejects unknown actions"),
+            }
+        }
         "delete" | "rm" => {
             let name = of_local::plane::id_segment(pos.get(1).expect("arity checked"))?;
             let suffix = if args.iter().any(|a| a == "--purge-volumes") {
@@ -5726,98 +6751,6 @@ fn urlencoding_encode(value: &str) -> String {
             _ => format!("%{b:02X}"),
         })
         .collect()
-}
-
-async fn cmd_secrets_store(args: &[String]) -> Result<(), String> {
-    let pos = positional(args);
-    let action = pos.first().map(String::as_str).unwrap_or("");
-    let arity_ok = match action {
-        "list" | "ls" | "publish" => pos.len() == 1,
-        "put" | "delete" | "rm" => pos.len() == 3,
-        _ => false,
-    };
-    if !arity_ok {
-        return Err("usage: of secrets-store list|put <store-id> <secret-name>|delete <store-id> <secret-name>|publish [--profile <name>] (put reads the value from stdin)".into());
-    }
-    let (client, cell, team) = plane_context(args).await?;
-    let base = format!("/api/v1/cells/{cell}/teams/{team}/secrets-store");
-    match action {
-        "list" | "ls" => print_json(&client.get(&base).await?),
-        "publish" => {
-            let published = client
-                .post(
-                    &format!("/api/v1/cells/{cell}/publish"),
-                    serde_json::json!({"cause": "SECRETS_STORE"}),
-                )
-                .await?;
-            print_json(&serde_json::json!({
-                "published": true,
-                "revision": published.get("revision"),
-            }));
-        }
-        "put" => {
-            let store_id = pos.get(1).expect("arity checked");
-            let secret_name = pos.get(2).expect("arity checked");
-            if !valid_secrets_store_identifier(store_id)
-                || !valid_secrets_store_identifier(secret_name)
-            {
-                return Err(
-                    "Secrets Store store-id and secret-name must match [A-Za-z0-9_.-]{1,100}"
-                        .into(),
-                );
-            }
-            let mut value = String::new();
-            std::io::stdin()
-                .read_to_string(&mut value)
-                .map_err(|e| format!("read secret value from stdin: {e}"))?;
-            let value = value.trim_end_matches(['\n', '\r']).to_string();
-            if value.is_empty() || value.len() > 64 * 1024 {
-                return Err("Secrets Store value must be UTF-8 text of 1 byte to 64 KiB".into());
-            }
-            let store_seg = of_local::plane::id_segment(store_id)?;
-            let secret_seg = of_local::plane::id_segment(secret_name)?;
-            client
-                .put(
-                    &format!("{base}/{store_seg}/{secret_seg}"),
-                    serde_json::json!({"value": value}),
-                )
-                .await?;
-            let published = publish_secrets_store_change(&client, &cell).await?;
-            print_json(&serde_json::json!({
-                "storeId": store_id,
-                "secretName": secret_name,
-                "published": true,
-                "revision": published.get("revision"),
-            }));
-        }
-        "delete" | "rm" => {
-            let store_id = pos.get(1).expect("arity checked");
-            let secret_name = pos.get(2).expect("arity checked");
-            if !valid_secrets_store_identifier(store_id)
-                || !valid_secrets_store_identifier(secret_name)
-            {
-                return Err(
-                    "Secrets Store store-id and secret-name must match [A-Za-z0-9_.-]{1,100}"
-                        .into(),
-                );
-            }
-            let store_seg = of_local::plane::id_segment(store_id)?;
-            let secret_seg = of_local::plane::id_segment(secret_name)?;
-            client
-                .delete(&format!("{base}/{store_seg}/{secret_seg}"))
-                .await?;
-            let published = publish_secrets_store_change(&client, &cell).await?;
-            print_json(&serde_json::json!({
-                "storeId": store_id,
-                "secretName": secret_name,
-                "deleted": true,
-                "published": true,
-                "revision": published.get("revision"),
-            }));
-        }
-        _ => unreachable!("secrets-store arity validation rejects unknown actions"),
-    }
-    Ok(())
 }
 
 async fn cmd_durable_objects_plane(args: &[String]) -> Result<(), String> {
@@ -6008,461 +6941,6 @@ async fn cmd_workflows_plane(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
-fn valid_vectorize_index_name(name: &str) -> bool {
-    !name.is_empty()
-        && name.len() <= 64
-        && name
-            .bytes()
-            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
-        && !name.starts_with('-')
-        && !name.ends_with('-')
-}
-
-async fn vectorize_index_id(
-    client: &of_local::plane::PlaneClient,
-    base: &str,
-    team: &str,
-    wanted: &str,
-) -> Result<String, String> {
-    let list = resource_list(client, &format!("{base}?teamId={team}")).await?;
-    of_local::plane::resolve_named_resource(&list, "indexes", "index_id", "name", wanted)
-}
-
-fn valid_plane_hyperdrive_origin(origin: &str) -> Result<(), String> {
-    if origin.is_empty() || origin.len() > 512 || origin.bytes().any(|b| b == 0) {
-        return Err("hyperdrive origin must be 1-512 bytes with no NUL".into());
-    }
-    if origin.chars().any(char::is_whitespace) {
-        return Err("hyperdrive origin must not contain whitespace".into());
-    }
-    let url = reqwest::Url::parse(origin).map_err(|e| format!("invalid hyperdrive origin: {e}"))?;
-    if !matches!(url.scheme(), "postgres" | "postgresql")
-        || url.host_str().is_none_or(|h| h.is_empty())
-        || url.path().len() <= 1
-        || url.query().is_some()
-        || url.fragment().is_some()
-    {
-        return Err(
-            "hyperdrive origin must be postgres://host[:port]/database without query or fragment"
-                .into(),
-        );
-    }
-    if !url.username().is_empty() || url.password().is_some() {
-        return Err("hyperdrive origin must not embed credentials; use --user and stdin".into());
-    }
-    Ok(())
-}
-
-fn valid_hyperdrive_credential_part(
-    kind: &str,
-    value: &str,
-    max_units: usize,
-) -> Result<(), String> {
-    if !value.is_empty() && value.encode_utf16().count() <= max_units {
-        Ok(())
-    } else {
-        Err(format!(
-            "hyperdrive credential {kind} must be 1-{max_units} UTF-16 code units"
-        ))
-    }
-}
-
-fn read_hyperdrive_password() -> Result<String, String> {
-    let mut password = String::new();
-    std::io::stdin()
-        .read_to_string(&mut password)
-        .map_err(|e| format!("read hyperdrive credential password from stdin: {e}"))?;
-    let password = password.trim_end_matches(['\n', '\r']).to_string();
-    valid_hyperdrive_credential_part("password", &password, 1024)?;
-    Ok(password)
-}
-
-async fn hyperdrive_resource_id(
-    client: &of_local::plane::PlaneClient,
-    base: &str,
-    team: &str,
-    wanted: &str,
-) -> Result<String, String> {
-    let list = resource_list(client, &format!("{base}?teamId={team}")).await?;
-    of_local::plane::resolve_named_resource(&list, "hyperdrives", "hyperdrive_id", "name", wanted)
-}
-
-async fn cmd_hyperdrive(args: &[String]) -> Result<(), String> {
-    let pos = positional(args);
-    let action = pos.first().map(String::as_str).unwrap_or("");
-    let arity_ok = match action {
-        "list" | "ls" => pos.len() == 1,
-        "create" | "get" | "delete" | "rm" | "credential" => pos.len() == 2,
-        _ => false,
-    };
-    if !arity_ok {
-        return Err("usage: of hyperdrive list|create <name> --origin <postgres://host[:port]/db> --user <user> [--no-caching]|get <name|id>|delete <name|id>|credential <name|id> --user <user> [--profile <name>] (passwords are read from stdin)".into());
-    }
-    let (client, cell, team) = plane_context(args).await?;
-    let base = format!("/api/v1/cells/{cell}/hyperdrive");
-    match action {
-        "list" | "ls" => {
-            print_json(&resource_list(&client, &format!("{base}?teamId={team}")).await?)
-        }
-        "create" => {
-            let name = pos.get(1).expect("arity checked");
-            of_local::plane::valid_plane_id("hyperdrive name", name)?;
-            let origin = arg(args, "--origin")
-                .ok_or("hyperdrive create requires --origin <postgres://host[:port]/db>")?;
-            valid_plane_hyperdrive_origin(origin)?;
-            let user = arg(args, "--user")
-                .ok_or("hyperdrive create requires --user <user>; password is read from stdin")?;
-            valid_hyperdrive_credential_part("user", user, 128)?;
-            let password = read_hyperdrive_password()?;
-            print_json(
-                &client
-                    .post(
-                        &base,
-                        serde_json::json!({
-                            "teamId": team,
-                            "name": name,
-                            "origin": origin,
-                            "caching": !args.iter().any(|a| a == "--no-caching"),
-                            "credentials": {"user": user, "password": password},
-                        }),
-                    )
-                    .await?,
-            );
-        }
-        "get" => {
-            let wanted = pos.get(1).expect("arity checked");
-            let id = hyperdrive_resource_id(&client, &base, &team, wanted).await?;
-            let segment = of_local::plane::id_segment(&id)?;
-            print_json(&client.get(&format!("{base}/{segment}")).await?);
-        }
-        "delete" | "rm" => {
-            let wanted = pos.get(1).expect("arity checked");
-            let id = hyperdrive_resource_id(&client, &base, &team, wanted).await?;
-            let segment = of_local::plane::id_segment(&id)?;
-            print_json(&client.delete(&format!("{base}/{segment}")).await?);
-        }
-        "credential" => {
-            let wanted = pos.get(1).expect("arity checked");
-            let user = arg(args, "--user").ok_or("hyperdrive credential requires --user <user>")?;
-            valid_hyperdrive_credential_part("user", user, 128)?;
-            let password = read_hyperdrive_password()?;
-            let id = hyperdrive_resource_id(&client, &base, &team, wanted).await?;
-            let segment = of_local::plane::id_segment(&id)?;
-            print_json(
-                &client
-                    .put(
-                        &format!("{base}/{segment}/credential"),
-                        serde_json::json!({"user": user, "password": password}),
-                    )
-                    .await?,
-            );
-        }
-        _ => unreachable!("hyperdrive arity validation rejects unknown actions"),
-    }
-    Ok(())
-}
-
-fn valid_pg_endpoint(endpoint: &str) -> Result<(), String> {
-    if endpoint.is_empty() || endpoint.len() > 512 || endpoint.bytes().any(|b| b == 0) {
-        return Err("PG endpoint must be 1-512 bytes with no NUL".into());
-    }
-    if endpoint.chars().any(char::is_whitespace) {
-        return Err("PG endpoint must not contain whitespace".into());
-    }
-    let url = reqwest::Url::parse(endpoint).map_err(|e| format!("invalid PG endpoint: {e}"))?;
-    if !matches!(url.scheme(), "http" | "https") || url.host_str().is_none_or(|h| h.is_empty()) {
-        return Err("PG endpoint must be an http(s) URL".into());
-    }
-    if !url.username().is_empty() || url.password().is_some() {
-        return Err("PG endpoint must not embed credentials; pass the token on stdin".into());
-    }
-    if url.query().is_some() || url.fragment().is_some() {
-        return Err("PG endpoint must not contain a query or fragment".into());
-    }
-    Ok(())
-}
-
-fn valid_pg_tenant_slug(value: &str) -> Result<(), String> {
-    if !value.is_empty()
-        && value.len() <= 100
-        && value
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
-    {
-        Ok(())
-    } else {
-        Err("PG tenant slug must be 1-100 ASCII alphanumeric/underscore/dash characters".into())
-    }
-}
-
-fn valid_pg_token(token: &str) -> Result<(), String> {
-    if !token.is_empty() && token.encode_utf16().count() <= 4096 {
-        Ok(())
-    } else {
-        Err("PG token must be 1-4096 UTF-16 code units".into())
-    }
-}
-
-fn read_pg_token() -> Result<String, String> {
-    let mut token = String::new();
-    std::io::stdin()
-        .read_to_string(&mut token)
-        .map_err(|e| format!("read PG token from stdin: {e}"))?;
-    let token = token.trim_end_matches(['\n', '\r']).to_string();
-    valid_pg_token(&token)?;
-    Ok(token)
-}
-
-async fn pg_resource_id(
-    client: &of_local::plane::PlaneClient,
-    base: &str,
-    team: &str,
-    wanted: &str,
-) -> Result<String, String> {
-    let list = resource_list(client, &format!("{base}?teamId={team}")).await?;
-    of_local::plane::resolve_named_resource(&list, "pgTenants", "pg_id", "name", wanted)
-}
-
-async fn cmd_pg(args: &[String]) -> Result<(), String> {
-    let pos = positional(args);
-    let action = pos.first().map(String::as_str).unwrap_or("");
-    let arity_ok = match action {
-        "list" | "ls" => pos.len() == 1,
-        "create" | "get" | "update" | "delete" | "rm" | "credential" => pos.len() == 2,
-        _ => false,
-    };
-    if !arity_ok {
-        return Err("usage: of pg list|create <name> --endpoint <http(s)-url> --tenant-slug <slug> [--read-only]|get <name|id>|update <name|id> [--endpoint <url>] [--tenant-slug <slug>] [--read-only|--read-write]|delete <name|id>|credential <name|id> [--profile <name>] (tokens are read from stdin)".into());
-    }
-    let (client, cell, team) = plane_context(args).await?;
-    let base = format!("/api/v1/cells/{cell}/pg");
-    match action {
-        "list" | "ls" => {
-            print_json(&resource_list(&client, &format!("{base}?teamId={team}")).await?)
-        }
-        "create" => {
-            let name = pos.get(1).expect("arity checked");
-            of_local::plane::valid_plane_id("PG tenant name", name)?;
-            let endpoint =
-                arg(args, "--endpoint").ok_or("pg create requires --endpoint <http(s)-url>")?;
-            valid_pg_endpoint(endpoint)?;
-            let tenant_slug =
-                arg(args, "--tenant-slug").ok_or("pg create requires --tenant-slug <slug>")?;
-            valid_pg_tenant_slug(tenant_slug)?;
-            let token = read_pg_token()?;
-            print_json(
-                &client
-                    .post(
-                        &base,
-                        serde_json::json!({
-                            "teamId": team,
-                            "name": name,
-                            "endpoint": endpoint,
-                            "tenantSlug": tenant_slug,
-                            "readOnly": args.iter().any(|a| a == "--read-only"),
-                            "token": token,
-                        }),
-                    )
-                    .await?,
-            );
-        }
-        "get" => {
-            let wanted = pos.get(1).expect("arity checked");
-            let id = pg_resource_id(&client, &base, &team, wanted).await?;
-            let segment = of_local::plane::id_segment(&id)?;
-            print_json(&client.get(&format!("{base}/{segment}")).await?);
-        }
-        "update" => {
-            let wanted = pos.get(1).expect("arity checked");
-            let mut body = serde_json::Map::new();
-            if let Some(endpoint) = arg(args, "--endpoint") {
-                valid_pg_endpoint(endpoint)?;
-                body.insert("endpoint".into(), serde_json::json!(endpoint));
-            }
-            if let Some(tenant_slug) = arg(args, "--tenant-slug") {
-                valid_pg_tenant_slug(tenant_slug)?;
-                body.insert("tenantSlug".into(), serde_json::json!(tenant_slug));
-            }
-            let read_only = args.iter().any(|a| a == "--read-only");
-            let read_write = args.iter().any(|a| a == "--read-write");
-            if read_only && read_write {
-                return Err("pg update accepts only one of --read-only or --read-write".into());
-            }
-            if read_only {
-                body.insert("readOnly".into(), serde_json::json!(true));
-            }
-            if read_write {
-                body.insert("readOnly".into(), serde_json::json!(false));
-            }
-            if body.is_empty() {
-                return Err("pg update requires at least one of --endpoint, --tenant-slug, --read-only, or --read-write".into());
-            }
-            let id = pg_resource_id(&client, &base, &team, wanted).await?;
-            let segment = of_local::plane::id_segment(&id)?;
-            print_json(
-                &client
-                    .patch(
-                        &format!("{base}/{segment}"),
-                        serde_json::Value::Object(body),
-                    )
-                    .await?,
-            );
-        }
-        "delete" | "rm" => {
-            let wanted = pos.get(1).expect("arity checked");
-            let id = pg_resource_id(&client, &base, &team, wanted).await?;
-            let segment = of_local::plane::id_segment(&id)?;
-            print_json(&client.delete(&format!("{base}/{segment}")).await?);
-        }
-        "credential" => {
-            let wanted = pos.get(1).expect("arity checked");
-            let token = read_pg_token()?;
-            let id = pg_resource_id(&client, &base, &team, wanted).await?;
-            let segment = of_local::plane::id_segment(&id)?;
-            print_json(
-                &client
-                    .put(
-                        &format!("{base}/{segment}/credential"),
-                        serde_json::json!({"token": token}),
-                    )
-                    .await?,
-            );
-        }
-        _ => unreachable!("pg arity validation rejects unknown actions"),
-    }
-    Ok(())
-}
-
-async fn k2_stream_id(
-    client: &of_local::plane::PlaneClient,
-    base: &str,
-    team: &str,
-    wanted: &str,
-) -> Result<String, String> {
-    let list = resource_list(client, &format!("{base}?teamId={team}")).await?;
-    of_local::plane::resolve_named_resource(&list, "streams", "stream_id", "name", wanted)
-}
-
-async fn cmd_k2(args: &[String]) -> Result<(), String> {
-    let pos = positional(args);
-    let action = pos.first().map(String::as_str).unwrap_or("");
-    let arity_ok = match action {
-        "list" | "ls" => pos.len() == 1,
-        "create" | "get" | "delete" | "rm" => pos.len() == 2,
-        _ => false,
-    };
-    if !arity_ok {
-        return Err("usage: of k2 list|create <stream>|get <name|stream-id>|delete <name|stream-id> [--wait-ms <n>] [--profile <name>]".into());
-    }
-    let (client, cell, team) = plane_context(args).await?;
-    let base = format!("/api/v1/cells/{cell}/k2/streams");
-    match action {
-        "list" | "ls" => {
-            print_json(&resource_list(&client, &format!("{base}?teamId={team}")).await?)
-        }
-        "create" => {
-            let name = pos.get(1).expect("arity checked");
-            if !of_local::plane::valid_plane_k2_stream_name(name) {
-                return Err("K2 stream name must match [A-Za-z0-9_-]{1,256}".into());
-            }
-            print_json(
-                &client
-                    .post(&base, serde_json::json!({"teamId": team, "name": name}))
-                    .await?,
-            );
-        }
-        "get" => {
-            let wanted = pos.get(1).expect("arity checked");
-            let id = k2_stream_id(&client, &base, &team, wanted).await?;
-            let segment = of_local::plane::id_segment(&id)?;
-            print_json(&client.get(&format!("{base}/{segment}")).await?);
-        }
-        "delete" | "rm" => {
-            let wanted = pos.get(1).expect("arity checked");
-            let id = k2_stream_id(&client, &base, &team, wanted).await?;
-            let segment = of_local::plane::id_segment(&id)?;
-            let submitted = client.delete(&format!("{base}/{segment}")).await?;
-            if let Some(op_id) = submitted.get("opId").and_then(|v| v.as_str()) {
-                let wait_ms = cell_op_wait_ms(args)?;
-                print_json(&wait_plane_op(&client, &cell, op_id, wait_ms, "k2", "DROP").await?);
-            } else {
-                print_json(&submitted);
-            }
-        }
-        _ => unreachable!("k2 arity validation rejects unknown actions"),
-    }
-    Ok(())
-}
-
-async fn cmd_vectorize(args: &[String]) -> Result<(), String> {
-    let pos = positional(args);
-    let action = pos.first().map(String::as_str).unwrap_or("");
-    let arity_ok = match action {
-        "list" | "ls" => pos.len() == 1,
-        "create" => pos.len() == 2,
-        "delete" | "rm" => pos.len() == 2,
-        _ => false,
-    };
-    if !arity_ok {
-        return Err("usage: of vectorize list|create <name> --dimensions <n> --metric <cosine|euclidean|dot-product>|delete <name|index-id> [--wait-ms <n>] [--profile <name>]".into());
-    }
-    let (client, cell, team) = plane_context(args).await?;
-    let base = format!("/api/v1/cells/{cell}/vectorize/indexes");
-    match action {
-        "list" | "ls" => {
-            print_json(&resource_list(&client, &format!("{base}?teamId={team}")).await?)
-        }
-        "create" => {
-            let name = pos.get(1).expect("arity checked");
-            if !valid_vectorize_index_name(name) {
-                return Err(
-                    "Vectorize index name must be 1-64 lowercase kebab-case characters".into(),
-                );
-            }
-            let dimensions = num_flag::<u32>(args, "--dimensions")?
-                .ok_or("vectorize create requires --dimensions <n>")?;
-            if !(1..=1536).contains(&dimensions) {
-                return Err("--dimensions must be within 1..=1536".into());
-            }
-            let metric = arg(args, "--metric")
-                .ok_or("vectorize create requires --metric <cosine|euclidean|dot-product>")?;
-            if !matches!(metric, "cosine" | "euclidean" | "dot-product") {
-                return Err("--metric must be cosine, euclidean, or dot-product".into());
-            }
-            print_json(
-                &client
-                    .post(
-                        &base,
-                        serde_json::json!({
-                            "teamId": team,
-                            "name": name,
-                            "dimensions": dimensions,
-                            "metric": metric,
-                        }),
-                    )
-                    .await?,
-            );
-        }
-        "delete" | "rm" => {
-            let wanted = pos.get(1).expect("arity checked");
-            let index_id = vectorize_index_id(&client, &base, &team, wanted).await?;
-            let segment = of_local::plane::id_segment(&index_id)?;
-            let submitted = client.delete(&format!("{base}/{segment}")).await?;
-            if let Some(op_id) = submitted.get("opId").and_then(|v| v.as_str()) {
-                let wait_ms = cell_op_wait_ms(args)?;
-                print_json(
-                    &wait_plane_op(&client, &cell, op_id, wait_ms, "vectorize", "STORAGE_PURGE")
-                        .await?,
-                );
-            } else {
-                print_json(&submitted);
-            }
-        }
-        _ => unreachable!("vectorize arity validation rejects unknown actions"),
-    }
-    Ok(())
-}
-
 // The dispatch decision that routes a d1 action into the data-plane path.
 // Kept as a pure function so the regression test can prove export/import
 // stay reachable -- when they were missing here the commands silently fell
@@ -6571,7 +7049,7 @@ const QUEUE_VALUE_OPTIONS: &[&str] = &[
     "--batch-size",
     "--visibility-timeout-ms",
 ];
-const QUEUE_BARE_OPTIONS: &[&str] = &["--json"];
+const QUEUE_BARE_OPTIONS: &[&str] = &["--json", "--yes"];
 const QUEUE_MESSAGE_MAX_BYTES: usize = 128_000;
 const QUEUE_MAX_DELAY_SECS: u32 = 86_400;
 const QUEUE_MAX_BATCH_SIZE: u32 = 100;
@@ -7486,17 +7964,22 @@ async fn cmd_deploy_plane_inner(
             ));
         }
     }
-    client
-        .post(
-            &format!("/api/v1/cells/{cell}/workers"),
-            serde_json::json!({
-                "teamId": team,
-                "name": name,
-                "entrypoint": main_module,
-                "compatibilityDate": body["compatibilityDate"],
-            }),
-        )
-        .await?;
+    // The plane answers a repeat create with 409 OF_WORKER_CONFLICT, so only
+    // create a worker the lookup above did not find; a redeploy goes straight
+    // to deploy-source, which uploads and activates a new version.
+    if !worker_exists {
+        client
+            .post(
+                &format!("/api/v1/cells/{cell}/workers"),
+                serde_json::json!({
+                    "teamId": team,
+                    "name": name,
+                    "entrypoint": main_module,
+                    "compatibilityDate": body["compatibilityDate"],
+                }),
+            )
+            .await?;
+    }
     let mut hostnames_attached = 0usize;
     let mut hostnames_pending: Vec<&String> = hostnames_to_claim.iter().collect();
     // With no active version there is no old deployment that could start
@@ -8614,12 +9097,557 @@ mod tests {
         assert!(u.contains("--facade-dist"), "continuation lines kept");
         assert!(!u.contains("of deploy"));
         let kv = command_usage("kv").unwrap();
-        assert!(kv.contains("--wait-ms"), "trailing (…) note kept");
+        assert!(kv.contains("--wait-ms"), "kv options kept");
         assert!(command_usage("nope").is_none());
+    }
+
+    #[test]
+    fn usage_banner_spells_out_every_option() {
+        // The generated catalog only knows flags named in the banner. A group
+        // written as `[args]` or behind an "(all ... accept ...)" note hides
+        // its real options from the docs drift check, so require every line
+        // to be explicit.
+        assert!(
+            !USAGE.contains("[args]"),
+            "replace [args] with the command's real flags"
+        );
+        assert!(
+            !USAGE.contains("commands accept"),
+            "list shared flags on every command line instead of a note"
+        );
     }
 
     fn argv(parts: &[&str]) -> Vec<String> {
         parts.iter().map(|part| part.to_string()).collect()
+    }
+
+    #[test]
+    fn container_source_connect_body_shape_and_validation() {
+        let body = container_source_connect_body(&argv(&[
+            "source",
+            "connect",
+            "web",
+            "--installation",
+            "123456789",
+            "--repo",
+            "OpenFlare-Test/app-source",
+            "--branch",
+            "main",
+            "--root",
+            "apps/web",
+            "--dockerfile",
+            "apps/web/Dockerfile",
+            "--target",
+            "production",
+            "--build-arg",
+            "NODE_ENV=production",
+            "--build-arg=PUBLIC_HINT=yes",
+        ]))
+        .unwrap();
+        assert_eq!(
+            body,
+            serde_json::json!({
+                "installationId": "123456789",
+                "repository": "OpenFlare-Test/app-source",
+                "branch": "main",
+                "rootDirectory": "apps/web",
+                "dockerfilePath": "apps/web/Dockerfile",
+                "buildTarget": "production",
+                "buildArgs": {
+                    "NODE_ENV": "production",
+                    "PUBLIC_HINT": "yes",
+                },
+            })
+        );
+
+        let minimal = container_source_connect_body(&argv(&[
+            "source",
+            "connect",
+            "web",
+            "--installation",
+            "123456789",
+            "--repo",
+            "OpenFlare-Test/app-source",
+            "--branch",
+            "release/2026-12",
+        ]))
+        .unwrap();
+        assert_eq!(
+            minimal,
+            serde_json::json!({
+                "installationId": "123456789",
+                "repository": "OpenFlare-Test/app-source",
+                "branch": "release/2026-12",
+            })
+        );
+
+        for (args, needle) in [
+            (
+                argv(&[
+                    "source", "connect", "web", "--repo", "o/r", "--branch", "main",
+                ]),
+                "--installation",
+            ),
+            (
+                argv(&[
+                    "source",
+                    "connect",
+                    "web",
+                    "--installation",
+                    "abc",
+                    "--repo",
+                    "o/r",
+                    "--branch",
+                    "main",
+                ]),
+                "numeric",
+            ),
+            (
+                argv(&[
+                    "source",
+                    "connect",
+                    "web",
+                    "--installation",
+                    "1",
+                    "--repo",
+                    "owner/repo/extra",
+                    "--branch",
+                    "main",
+                ]),
+                "owner/name",
+            ),
+            (
+                argv(&[
+                    "source",
+                    "connect",
+                    "web",
+                    "--installation",
+                    "1",
+                    "--repo",
+                    "owner/repo",
+                    "--branch",
+                    "bad..branch",
+                ]),
+                "branch",
+            ),
+            (
+                argv(&[
+                    "source",
+                    "connect",
+                    "web",
+                    "--installation",
+                    "1",
+                    "--repo",
+                    "owner/repo",
+                    "--branch",
+                    "main",
+                    "--root",
+                    "../outside",
+                ]),
+                "--root",
+            ),
+            (
+                argv(&[
+                    "source",
+                    "connect",
+                    "web",
+                    "--installation",
+                    "1",
+                    "--repo",
+                    "owner/repo",
+                    "--branch",
+                    "main",
+                    "--build-arg",
+                    "1BAD=x",
+                ]),
+                "[A-Za-z_]",
+            ),
+        ] {
+            let err = container_source_connect_body(&args).unwrap_err();
+            assert!(err.contains(needle), "{err} does not contain {needle}");
+        }
+
+        let duplicate = container_source_connect_body(&argv(&[
+            "source",
+            "connect",
+            "web",
+            "--installation",
+            "1",
+            "--repo",
+            "owner/repo",
+            "--branch",
+            "main",
+            "--build-arg",
+            "A=one",
+            "--build-arg",
+            "A=two",
+        ]))
+        .unwrap_err();
+        assert!(
+            duplicate.contains("duplicate --build-arg key"),
+            "{duplicate}"
+        );
+    }
+
+    #[test]
+    fn container_source_error_mapping_is_actionable() {
+        let err = map_container_source_error(
+            "plane API HTTP 403 [OF_GIT_INSTALLATION_NOT_OWNED]: GitHub installation is not owned by this team".to_string(),
+            "connect",
+        );
+        assert!(
+            err.contains("cannot connect the app's GitHub source"),
+            "{err}"
+        );
+        assert!(err.contains("owned by another team"), "{err}");
+        assert!(err.contains("choose an installation"), "{err}");
+        let collision = map_container_source_error(
+            "plane API HTTP 400 [OF_BUILD_ARG_SECRET_COLLISION]: Build argument TOKEN collides"
+                .to_string(),
+            "connect",
+        );
+        assert!(collision.contains("sealed build secret"), "{collision}");
+        let unknown = "plane API HTTP 404 [OF_GIT_BINDING_NOT_FOUND]: missing".to_string();
+        assert_eq!(map_container_source_error(unknown.clone(), "show"), unknown);
+    }
+
+    #[test]
+    fn container_builds_project_build_deployments_and_honor_limit() {
+        let deployments = serde_json::json!({
+            "deployments": [
+                {
+                    "deploymentId": "dep-new",
+                    "active": true,
+                    "createdAt": "2026-12-10T03:00:00.000Z",
+                    "status": "ACTIVE",
+                    "imageDigest": "sha256:new",
+                    "build": {
+                        "buildId": "bld_aaaaaaaaaaaaaaaaaaaaaaaa",
+                        "status": "SUCCEEDED",
+                        "sourceKind": "github",
+                        "sourceRef": "sha256:ref",
+                        "sourceCommit": "0123456789abcdef0123456789abcdef01234567",
+                    },
+                },
+                {
+                    "deploymentId": "dep-old",
+                    "active": false,
+                    "createdAt": "2026-12-09T03:00:00.000Z",
+                    "status": "ACTIVE",
+                    "imageDigest": "sha256:old",
+                    "build": null,
+                },
+            ],
+        });
+        let builds = container_builds(&deployments, None);
+        assert_eq!(builds.len(), 1);
+        assert_eq!(
+            builds[0]["buildId"].as_str(),
+            Some("bld_aaaaaaaaaaaaaaaaaaaaaaaa")
+        );
+        assert_eq!(builds[0]["deploymentId"].as_str(), Some("dep-new"));
+        assert_eq!(builds[0]["status"].as_str(), Some("SUCCEEDED"));
+        assert_eq!(builds[0]["active"].as_bool(), Some(true));
+        assert_eq!(builds[0]["sourceKind"].as_str(), Some("github"));
+        assert_eq!(builds[0]["sourceCommit"].as_str().map(str::len), Some(40));
+        assert_eq!(
+            builds[0]["createdAt"].as_str(),
+            Some("2026-12-10T03:00:00.000Z")
+        );
+        assert_eq!(builds[0]["imageDigest"].as_str(), Some("sha256:new"));
+        assert_eq!(
+            container_builds(&deployments, Some(0)).len(),
+            0,
+            "an explicit limit truncates after filtering"
+        );
+    }
+
+    #[test]
+    fn container_build_lookup_and_terminal_statuses_are_build_specific() {
+        let deployments = serde_json::json!({
+            "deployments": [
+                {
+                    "deploymentId": "dep-image",
+                    "status": "ACTIVE",
+                    "build": null,
+                },
+                {
+                    "deploymentId": "dep-building",
+                    "status": "BUILDING",
+                    "build": {"buildId": "bld_b", "status": "BUILDING"},
+                },
+                {
+                    "deploymentId": "dep-failed",
+                    "status": "FAILED",
+                    "build": {"buildId": "bld_f", "status": "FAILED"},
+                },
+            ],
+        });
+        assert_eq!(
+            container_build_status(container_build_deployment(&deployments, "bld_b").unwrap()),
+            Some("BUILDING")
+        );
+        assert_eq!(
+            container_build_status(container_build_deployment(&deployments, "bld_f").unwrap()),
+            Some("FAILED")
+        );
+        assert!(container_build_deployment(&deployments, "missing").is_none());
+        for status in ["SUCCEEDED", "ACTIVE", "FAILED", "CANCELED", "SUPERSEDED"] {
+            assert!(container_build_status_is_terminal(status), "{status}");
+        }
+        for status in ["QUEUED", "PREPARING", "BUILDING", "PUSHING"] {
+            assert!(!container_build_status_is_terminal(status), "{status}");
+        }
+        assert!(valid_container_build_id("bld_aaaaaaaaaaaaaaaaaaaaaaaa"));
+        assert!(!valid_container_build_id(""));
+        assert!(!valid_container_build_id("bld/other"));
+    }
+
+    #[test]
+    fn container_build_errors_are_actionable() {
+        let disabled = map_container_build_error(
+            "plane API HTTP 409 [OF_IMAGE_BUILDS_DISABLED]: Image builds are disabled".into(),
+            "list image builds for the app",
+        );
+        assert!(disabled.contains("cannot list image builds"), "{disabled}");
+        assert!(disabled.contains("image builds are disabled"), "{disabled}");
+        let missing = map_container_build_error(
+            "plane API HTTP 404 [OF_CONTAINER_NOT_FOUND]: Container not found".into(),
+            "read the image build log",
+        );
+        assert!(missing.contains("of containers list"), "{missing}");
+        let no_build = map_container_build_error(
+            "plane API HTTP 404 [OF_BUILD_NOT_FOUND]: missing".into(),
+            "read the image build log",
+        );
+        assert!(no_build.contains("no linked image build"), "{no_build}");
+        let unknown = "plane API HTTP 500 [E2E]: boom".to_string();
+        assert_eq!(
+            map_container_build_error(unknown.clone(), "list image builds for the app"),
+            unknown
+        );
+    }
+
+    #[test]
+    fn container_build_stage_order_is_attempt_then_time_then_stage() {
+        let stages = serde_json::json!([
+            {"attempt": 2, "stage": "prepare", "createdAt": "2026-12-10T03:00:00.000Z"},
+            {"attempt": 1, "stage": "push", "createdAt": "2026-12-10T02:00:02.000Z"},
+            {"attempt": 1, "stage": "build", "createdAt": "2026-12-10T02:00:01.000Z"},
+            {"attempt": 1, "stage": "prepare", "createdAt": "2026-12-10T02:00:00.000Z"},
+        ]);
+        let mut rows: Vec<&serde_json::Value> = stages.as_array().unwrap().iter().collect();
+        rows.sort_by_key(|stage| container_build_stage_sort_key(stage));
+        let order: Vec<(u64, String)> = rows
+            .iter()
+            .map(|stage| container_build_stage_fields(stage).unwrap())
+            .map(|(attempt, stage)| (attempt as u64, stage))
+            .collect();
+        assert_eq!(
+            order,
+            vec![
+                (1, "prepare".to_string()),
+                (1, "build".to_string()),
+                (1, "push".to_string()),
+                (2, "prepare".to_string()),
+            ]
+        );
+    }
+
+    struct RedirectRig {
+        plane_url: String,
+        target_hits: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    /// One origin that always redirects and one redirect target that
+    /// counts requests. The raw loopback servers keep this test focused
+    /// on reqwest's redirect behavior rather than on another framework.
+    async fn redirect_rig(status: &str) -> RedirectRig {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        async fn read_request(socket: &mut tokio::net::TcpStream) {
+            let mut buf = [0u8; 8192];
+            let mut used = 0;
+            let mut header_end = None;
+            let mut content_length = 0usize;
+            while used < buf.len() {
+                let read = tokio::time::timeout(
+                    std::time::Duration::from_secs(2),
+                    socket.read(&mut buf[used..]),
+                )
+                .await;
+                let n = match read {
+                    Ok(Ok(n)) => n,
+                    _ => break,
+                };
+                if n == 0 {
+                    break;
+                }
+                used += n;
+                if header_end.is_none() {
+                    if let Some(pos) = buf[..used].windows(4).position(|w| w == b"\r\n\r\n") {
+                        let head = String::from_utf8_lossy(&buf[..pos]).to_ascii_lowercase();
+                        content_length = head
+                            .lines()
+                            .find_map(|line| line.strip_prefix("content-length:"))
+                            .and_then(|value| value.trim().parse().ok())
+                            .unwrap_or(0);
+                        header_end = Some(pos + 4);
+                    }
+                }
+                if header_end.is_some_and(|end| used >= end + content_length) {
+                    break;
+                }
+            }
+        }
+
+        let target_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let target_addr = target_listener.local_addr().unwrap();
+        let target_hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let hits = target_hits.clone();
+        tokio::spawn(async move {
+            if let Ok((mut socket, _)) = target_listener.accept().await {
+                hits.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                read_request(&mut socket).await;
+                let _ = socket
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: 2\r\nconnection: close\r\n\r\n{}",
+                    )
+                    .await;
+            }
+        });
+
+        let origin_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin_addr = origin_listener.local_addr().unwrap();
+        let location = format!("http://{target_addr}/redirected");
+        let response = format!(
+            "HTTP/1.1 {status}\r\nlocation: {location}\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
+        );
+        tokio::spawn(async move {
+            if let Ok((mut socket, _)) = origin_listener.accept().await {
+                read_request(&mut socket).await;
+                let _ = socket.write_all(response.as_bytes()).await;
+            }
+        });
+        RedirectRig {
+            plane_url: format!("http://{origin_addr}"),
+            target_hits,
+        }
+    }
+
+    /// Drive the real browser-login state machine: capture the console
+    /// URL instead of opening a browser, then complete the loopback
+    /// callback. The plane exchange answers 307 elsewhere; login must
+    /// fail and the credential-bearing POST must never be replayed.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn browser_login_rejects_exchange_redirect_without_replaying_body() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let rig = redirect_rig("307 Temporary Redirect").await;
+        let args = argv(&["--console-url", "http://127.0.0.1:9"]);
+        let (auth_tx, mut auth_rx) = tokio::sync::mpsc::unbounded_channel();
+        let login = browser_login_with_opener(&args, &rig.plane_url, move |url| {
+            auth_tx.send(url.clone()).unwrap();
+        });
+        let callback = async move {
+            let auth_url = auth_rx.recv().await.unwrap();
+            let query: std::collections::HashMap<_, _> =
+                auth_url.query_pairs().into_owned().collect();
+            let port = query["port"].parse::<u16>().unwrap();
+            let state = &query["state"];
+            let mut socket = tokio::net::TcpStream::connect(("127.0.0.1", port))
+                .await
+                .unwrap();
+            let request = format!(
+                "GET /callback?state={state}&code=one-time-code HTTP/1.1\r\nhost: 127.0.0.1\r\nconnection: close\r\n\r\n"
+            );
+            socket.write_all(request.as_bytes()).await.unwrap();
+            let mut response = Vec::new();
+            socket.read_to_end(&mut response).await.unwrap();
+            assert!(String::from_utf8_lossy(&response).contains("200 OK"));
+        };
+        let (login_result, ()) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            tokio::join!(login, callback)
+        })
+        .await
+        .expect("browser-login redirect test timed out");
+        let err = login_result.unwrap_err();
+        assert!(err.contains("refusing to follow redirects"), "{err}");
+        assert_eq!(
+            rig.target_hits.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "redirect target received the credential-bearing exchange"
+        );
+    }
+
+    #[test]
+    fn callback_pages_escape_and_mark_their_state() {
+        let ok = callback_page_html(CallbackPage::Approved, "dash.example.com", "prod");
+        assert!(ok.starts_with("<!doctype html>"));
+        assert!(ok.contains("You're signed in"));
+        assert!(ok.contains("<strong>dash.example.com</strong>"));
+        assert!(ok.contains("<code>prod</code>"));
+        assert!(ok.contains("prefers-color-scheme: light"));
+        // Self-contained: no external stylesheets, scripts, images or fonts.
+        for needle in ["<link", "<script", "src=", "@import", "url("] {
+            assert!(!ok.contains(needle), "callback page references {needle}");
+        }
+
+        let hostile =
+            callback_page_html(CallbackPage::Denied, "<script>alert(1)</script>", "a\"b'&");
+        assert!(!hostile.contains("<script>alert"));
+        assert!(hostile.contains("&lt;script&gt;alert(1)&lt;/script&gt;"));
+        assert!(hostile.contains("Sign-in denied"));
+
+        let mismatch = callback_page_html(CallbackPage::Mismatch, "h", "p");
+        assert!(mismatch.contains("Sign-in not completed"));
+        assert!(mismatch.contains("class=\"icon err\""));
+        assert!(html_escape("a\"b'&<>") == "a&quot;b&#39;&amp;&lt;&gt;");
+    }
+
+    #[test]
+    fn login_plane_url_resolution_order() {
+        let console = Some("https://dash.example.com");
+        // Browser login with only a console URL: plane = console origin.
+        assert_eq!(
+            resolve_login_plane_url(None, None, console),
+            "https://dash.example.com"
+        );
+        // An explicit --url always wins over the console origin.
+        assert_eq!(
+            resolve_login_plane_url(Some("https://api.example.com"), None, console),
+            "https://api.example.com"
+        );
+        // So does OF_PLANE_URL.
+        assert_eq!(
+            resolve_login_plane_url(None, Some("https://env.example.com".into()), console),
+            "https://env.example.com"
+        );
+        assert_eq!(
+            resolve_login_plane_url(
+                Some("https://api.example.com"),
+                Some("https://env.example.com".into()),
+                console
+            ),
+            "https://api.example.com"
+        );
+        // No console (non-browser login): the local all-in-one default.
+        assert_eq!(
+            resolve_login_plane_url(None, None, None),
+            "http://127.0.0.1:8787"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn plane_preflight_rejects_redirect_without_following_it() {
+        let rig = redirect_rig("308 Permanent Redirect").await;
+        let err = plane_preflight(&rig.plane_url).await.unwrap_err();
+        assert!(err.contains("refusing to follow redirects"), "{err}");
+        assert_eq!(
+            rig.target_hits.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "redirect target received the preflight request"
+        );
     }
 
     #[test]
@@ -8753,23 +9781,6 @@ mod tests {
             "ci",
         ]))
         .is_ok());
-    }
-
-    #[test]
-    fn positional_honors_end_of_options() {
-        let args = argv(&[
-            "key",
-            "put",
-            "--namespace",
-            "cache",
-            "--",
-            "--dash-key",
-            "--dash-value",
-        ]);
-        assert_eq!(
-            positional(&args),
-            vec!["key", "put", "--dash-key", "--dash-value"]
-        );
     }
 
     #[test]
@@ -9201,6 +10212,115 @@ mod tests {
             "registry.example/proxy:latest".to_string(),
         ];
         assert!(write_configs(&out, root.path(), &test_key(), "capnp", &mutable).is_err());
+    }
+
+    #[test]
+    fn container_build_env_secret_is_an_action_local_bare_flag() {
+        let create = argv(&["create", "web", "--secret", "TOKEN=value"]);
+        assert_eq!(positional(&create), vec!["create", "web"]);
+        let build_env = argv(&["build-env", "set", "web", "NPM_TOKEN", "--secret"]);
+        assert_eq!(
+            positional_with_bare(&build_env, &["--secret"]),
+            vec!["build-env", "set", "web", "NPM_TOKEN"]
+        );
+    }
+
+    #[test]
+    fn container_build_env_spec_validation_and_secret_shape() {
+        let (name, value) = parse_container_build_env_spec("PUBLIC=value", false).unwrap();
+        assert_eq!(name, "PUBLIC");
+        assert_eq!(value.as_deref(), Some("value"));
+        let (secret_name, secret_value) =
+            parse_container_build_env_spec("NPM_TOKEN", true).unwrap();
+        assert_eq!(secret_name, "NPM_TOKEN");
+        assert_eq!(secret_value, None);
+        assert!(parse_container_build_env_spec("NPM_TOKEN=inline", true)
+            .unwrap_err()
+            .contains("must not be passed in argv"));
+        assert!(parse_container_build_env_spec("NO_EQUALS", false)
+            .unwrap_err()
+            .contains("KEY=VALUE"));
+        for reserved in [
+            "CI",
+            "PATH",
+            "OPENFLARE_X",
+            "PLANE_X",
+            "GIT_RUNNER_X",
+            "DOCKER_X",
+        ] {
+            assert!(
+                valid_container_build_env_name(reserved).is_err(),
+                "{reserved}"
+            );
+        }
+        assert!(valid_container_build_env_name("VALID_NAME_123").is_ok());
+        assert!(valid_container_build_env_name("1BAD").is_err());
+    }
+
+    #[test]
+    fn container_build_env_whole_set_preserves_stored_secrets_by_omission() {
+        let current = serde_json::json!({
+            "revision": "rev-1",
+            "variables": [
+                {"name": "NPM_TOKEN", "secret": true},
+                {"name": "RELEASE_CHANNEL", "secret": false, "value": "stable"},
+            ],
+        });
+        let updated =
+            container_build_env_updated_variables(&current, "RELEASE_CHANNEL", false, "beta")
+                .unwrap();
+        assert_eq!(
+            updated,
+            vec![
+                serde_json::json!({"name": "NPM_TOKEN", "secret": true}),
+                serde_json::json!({"name": "RELEASE_CHANNEL", "secret": false, "value": "beta"}),
+            ]
+        );
+        let new_secret =
+            container_build_env_updated_variables(&current, "NEW_SECRET", true, "shh").unwrap();
+        assert!(new_secret.iter().any(|row| {
+            row.get("name").and_then(|v| v.as_str()) == Some("NEW_SECRET")
+                && row.get("value").and_then(|v| v.as_str()) == Some("shh")
+        }));
+    }
+
+    #[test]
+    fn container_build_env_response_redacts_secret_values_even_when_malformed() {
+        let response = serde_json::json!({
+            "revision": "rev-1",
+            "variables": [
+                {"name": "NPM_TOKEN", "secret": true, "value": "must-not-print"},
+                {"name": "PUBLIC", "secret": false, "value": "visible"},
+            ],
+        });
+        let redacted = redact_container_build_env_response(&response);
+        assert!(!serde_json::to_string(&redacted)
+            .unwrap()
+            .contains("must-not-print"));
+        assert_eq!(redacted["variables"][1]["value"].as_str(), Some("visible"));
+    }
+
+    #[test]
+    fn step_up_challenge_is_an_actionable_cli_error() {
+        let envelope = serde_json::json!({
+            "data": null,
+            "error": {
+                "code": "OF_STEP_UP_REQUIRED",
+                "message": "Confirm it is you to continue.",
+                "action": "containers.build_environment.set",
+                "label": "Set the sealed container build environment",
+                "methods": ["totp"],
+                "mode": "always",
+                "resource": "/api/v1/cells/local/teams/e2e/containers/web/build-environment",
+            },
+        });
+        let error = container_build_env_step_up_error(&envelope).unwrap();
+        assert!(error.contains("cannot perform a console second-factor step-up"));
+        assert!(error.contains("scoped API key"));
+        assert!(container_build_env_step_up_error(&serde_json::json!({
+            "error": {"code": "E2E", "message": "plain"}
+        }))
+        .is_none());
     }
 
     #[test]

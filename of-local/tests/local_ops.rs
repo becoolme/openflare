@@ -967,6 +967,7 @@ fn do_ctx<'a>(
     of_local::DoPackCtx {
         pepper: [0xAB; 32],
         prior_classes: prior,
+        deleted_unique_keys: &[],
     }
 }
 
@@ -1182,6 +1183,184 @@ fn do_deleted_class_removed_and_redeclare_mints_new() {
         .find(|c| c.class_name == "Old")
         .expect("redeclared");
     assert_ne!(class.unique_key, "f".repeat(64));
+}
+
+/// #416: `[v1 new A] [v2 rename A->B] [v3 new A]` — B inherits A's
+/// key, so the second A must NOT mint the plain name-derived key
+/// again: two live classes sharing one storage directory would mean
+/// cross-class data exposure.
+#[test]
+fn do_rename_then_readd_same_name_mints_distinct_keys() {
+    let root = root();
+    let dir = mk_do_worker(
+        &root,
+        "[[migrations]]\ntag = \"v1\"\nnew_sqlite_classes = [\"A\"]\n\
+         [[migrations]]\ntag = \"v2\"\nrenamed_classes = [{from=\"A\", to=\"B\"}]\n\
+         [[migrations]]\ntag = \"v3\"\nnew_sqlite_classes = [\"A\"]\n",
+    );
+    let ctx = do_ctx(&[]);
+    let pkg = of_local::pack_with_ctx(
+        &dir,
+        &DeployOverrides::default(),
+        "local",
+        &|_| None,
+        Some(&ctx),
+    )
+    .unwrap();
+    let by_name = |n: &str| -> String {
+        pkg.durable_object_classes
+            .iter()
+            .find(|c| c.class_name == n)
+            .unwrap_or_else(|| panic!("class {n} declared"))
+            .unique_key
+            .clone()
+    };
+    let legacy_a = of_local::derive_do_unique_key(
+        &[0xAB; 32],
+        "local",
+        &format!("w_{}", pkg.first_deploy_id),
+        "A",
+    );
+    // The rename lineage keeps the original key (data survives)...
+    assert_eq!(by_name("B"), legacy_a, "rename inherits the original key");
+    // ...and the re-added A is a NEW class with a fresh key.
+    assert_ne!(by_name("A"), legacy_a, "re-added A must not reuse B's key");
+    assert_ne!(by_name("A"), by_name("B"));
+}
+
+/// #416: `[v1 new A] [v2 deleted A] [v3 new A]` — delete retires the
+/// old storage identity; the re-added A must mint a fresh key so the
+/// deleted class's data does not resurrect under the same name.
+#[test]
+fn do_delete_then_readd_same_name_mints_fresh_key() {
+    let root = root();
+    let dir = mk_do_worker(
+        &root,
+        "[[migrations]]\ntag = \"v1\"\nnew_sqlite_classes = [\"A\"]\n\
+         [[migrations]]\ntag = \"v2\"\ndeleted_classes = [\"A\"]\n\
+         [[migrations]]\ntag = \"v3\"\nnew_sqlite_classes = [\"A\"]\n",
+    );
+    let ctx = do_ctx(&[]);
+    let pkg = of_local::pack_with_ctx(
+        &dir,
+        &DeployOverrides::default(),
+        "local",
+        &|_| None,
+        Some(&ctx),
+    )
+    .unwrap();
+    let class = pkg
+        .durable_object_classes
+        .iter()
+        .find(|c| c.class_name == "A")
+        .expect("re-added class");
+    let legacy_a = of_local::derive_do_unique_key(
+        &[0xAB; 32],
+        "local",
+        &format!("w_{}", pkg.first_deploy_id),
+        "A",
+    );
+    assert_ne!(
+        class.unique_key, legacy_a,
+        "delete then re-add must mint a fresh key, not resurrect the deleted identity"
+    );
+}
+
+/// #416 end-to-end (standalone deploy): a `deleted_classes` migration
+/// must publish a signed deletion tombstone for the old key so the
+/// host purges that storage directory, and a later re-add of the same
+/// class name must mint a fresh key — across separate deploys, with
+/// the cumulative migration list growing v1 -> v2 -> v3.
+#[test]
+fn do_delete_publishes_tombstone_and_readd_mints_fresh_key() {
+    let root = root();
+    let local = init(&root);
+    let dir = root.join("worker-do-lifecycle");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("main.js"), "export default {}\n").unwrap();
+    let write_cfg = |migrations: &str, bind: bool| {
+        let binding = if bind {
+            "[durable_objects]\nbindings = [{name=\"C\", class_name=\"Counter\"}]\n"
+        } else {
+            ""
+        };
+        std::fs::write(
+            dir.join("wrangler.toml"),
+            format!(
+                "name = \"do-worker\"\nmain = \"main.js\"\ncompatibility_date = \"2025-01-01\"\n{binding}{migrations}"
+            ),
+        )
+        .unwrap();
+    };
+    let payload = || -> serde_json::Value {
+        let raw = std::fs::read(root.join("desired").join("envelope.json")).unwrap();
+        serde_json::from_slice::<serde_json::Value>(&raw).unwrap()["payload"].clone()
+    };
+    let class_key = |p: &serde_json::Value| -> String {
+        p["tenants"][0]["workers"][0]["durableObjectClasses"][0]["uniqueKey"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    };
+
+    // v1: declare Counter.
+    write_cfg(
+        "[[migrations]]\ntag = \"v1\"\nnew_sqlite_classes = [\"Counter\"]\n",
+        true,
+    );
+    local.deploy(&dir, &DeployOverrides::default()).unwrap();
+    let p1 = payload();
+    let k_a = class_key(&p1);
+    let worker_id = p1["tenants"][0]["workers"][0]["workerId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(
+        p1.get("deletions").is_none(),
+        "no tombstone before any delete"
+    );
+
+    // v2: delete Counter (cumulative list keeps v1).
+    write_cfg(
+        "[[migrations]]\ntag = \"v1\"\nnew_sqlite_classes = [\"Counter\"]\n\
+         [[migrations]]\ntag = \"v2\"\ndeleted_classes = [\"Counter\"]\n",
+        false,
+    );
+    local.deploy(&dir, &DeployOverrides::default()).unwrap();
+    let p2 = payload();
+    let deletions = p2["deletions"].as_array().expect("tombstone published");
+    assert_eq!(deletions.len(), 1, "exactly the deleted class tombstone");
+    assert_eq!(deletions[0]["tenantId"], "local");
+    assert_eq!(deletions[0]["workerId"], worker_id);
+    assert_eq!(
+        deletions[0]["classKey"], k_a,
+        "tombstone names the deleted key"
+    );
+    assert_eq!(
+        deletions[0]["revision"], p2["revision"],
+        "tombstone confirmed at this revision"
+    );
+
+    // v3: re-add Counter — a fresh identity; the old tombstone stays
+    // published (its key is dead, the new class lives under a new key).
+    write_cfg(
+        "[[migrations]]\ntag = \"v1\"\nnew_sqlite_classes = [\"Counter\"]\n\
+         [[migrations]]\ntag = \"v2\"\ndeleted_classes = [\"Counter\"]\n\
+         [[migrations]]\ntag = \"v3\"\nnew_sqlite_classes = [\"Counter\"]\n",
+        true,
+    );
+    local.deploy(&dir, &DeployOverrides::default()).unwrap();
+    let p3 = payload();
+    let k_new = class_key(&p3);
+    assert_ne!(
+        k_new, k_a,
+        "re-added class mints a fresh key across deploys"
+    );
+    let deletions3 = p3["deletions"].as_array().expect("tombstone retained");
+    assert!(
+        deletions3.iter().any(|d| d["classKey"] == k_a),
+        "old key tombstone retained after re-add: {deletions3:?}"
+    );
 }
 
 #[test]

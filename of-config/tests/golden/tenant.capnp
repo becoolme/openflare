@@ -28,6 +28,7 @@ const config :Workerd.Config = (
         (name = "JOBS", queue = (name = "facade-queue", entrypoint = "QueueFacade", props = (json = "{\"bindingId\":\"w-alpha-1~JOBS\",\"descriptorSha256\":\"daa8eaa80a45398cae9a6f07666c0bda8c4e2a8c4288e732e0a36e083aa9f6a4\",\"instanceId\":\"team-alpha\",\"namespaceResourceId\":\"qqqqqqqqqqqqqqqqqqqqqqqqqq\",\"permissions\":{\"read\":true,\"write\":true},\"queueName\":\"jobs\",\"resourceSpecGeneration\":7,\"versionId\":\"v-2026-11-08-1\",\"workerId\":\"w-alpha-1\"}"))),
         (name = "RATE_LIMITER", service = (name = "facade-ratelimit", entrypoint = "RateLimiter", props = (json = "{\"instanceId\":\"team-alpha\",\"limit\":40,\"namespaceId\":\"1001\",\"period\":60,\"workerId\":\"w-alpha-1\"}"))),
         (name = "ASSETS", service = (name = "facade-assets", entrypoint = "AssetTransport", props = (json = "{\"bindingId\":\"w-alpha-1~ASSETS\",\"descriptorSha256\":\"daa8eaa80a45398cae9a6f07666c0bda8c4e2a8c4288e732e0a36e083aa9f6a4\",\"instanceId\":\"team-alpha\",\"namespaceResourceId\":\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\",\"permissions\":{\"read\":true,\"write\":false},\"resourceSpecGeneration\":7,\"versionId\":\"v-2026-11-08-1\",\"workerId\":\"w-alpha-1\"}"))),
+        (name = "N", json = "42"),
       ],
       globalOutbound = (name = "of-egress", entrypoint = "EgressProxy"),
     )),
@@ -108,8 +109,8 @@ const config :Workerd.Config = (
       compatibilityFlags = ["experimental", "service_binding_extra_handlers"],
       limits = (cpuMs = 1000, memoryMb = 128, subRequests = 8),
       modules = [
-        (name = "facade/facade-browser.js", esModule = embed "sys/d1eda24ba80c399a0cb3073669ce018987e6c75013df0d49ace0413895b0bad4"),
-        (name = "facade/browser-core.js", esModule = embed "sys/ff1d55dc716a496682f99efeabd63f6b2b6093ee0354d490066fde4f3f4dea20"),
+        (name = "facade/facade-browser.js", esModule = embed "sys/369156f55b81613f62e510e2ec3da5884078672e535aaf4754752db559c250dc"),
+        (name = "facade/browser-core.js", esModule = embed "sys/feec7c536455383409fc6c12c16a4e57e9cdd73aa93e5cd7bebc917f002c8855"),
         (name = "facade/props.js", esModule = embed "sys/f89460a2990c7f42849f017de9e45e996b166a436ddc2916c6bb5f2e9f73e92c"),
         (name = "third_party/open-compute/facade/bindings/json-body.js", esModule = embed "sys/d1386702d201992e704b8218a5b37327d2ae27abd056076c1c942376be0e226c"),
         (name = "third_party/open-compute/facade/loader/python-snapshot.js", esModule = embed "sys/97154655cb68c44d37f225a18d0bf995387da9b48f0c27356eb3239553951d55"),
@@ -248,6 +249,7 @@ const config :Workerd.Config = (
         (name = "WEB_BOT_AUTH_SIGNATURE_AGENT", text = ""),
         (name = "WEB_BOT_AUTH_JWK", text = ""),
       ],
+      globalOutbound = "outbound-network",
     )),
     (name = "facade-kitesurf-front", worker = (
       compatibilityDate = "2026-09-11",

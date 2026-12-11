@@ -40,6 +40,8 @@ pub mod artifact;
 mod bundle;
 mod bundle_spec;
 pub mod check;
+pub mod cli;
+pub mod cli_catalog;
 pub mod custombuild;
 mod desired;
 pub mod dev;
@@ -84,8 +86,8 @@ pub mod worker_pkg;
 pub mod workerd_fetch;
 
 pub use worker_pkg::{
-    derive_do_unique_key, pack, pack_with_ctx, pack_with_resolver, DeployOverrides, DoPackCtx,
-    PackedWorker,
+    derive_do_unique_key, derive_do_unique_key_fresh, pack, pack_with_ctx, pack_with_resolver,
+    DeployOverrides, DoPackCtx, PackedWorker,
 };
 
 use snapshot_protocol::compute_desired::BindingDesired;
@@ -585,8 +587,8 @@ impl OfLocal {
         // active version (empty on first deploy -- `renamed_classes`/`deleted_
         // classes` pointing at a nonexistent class -> fail closed). The worker name
         // is first resolved through the same meta load path (consistent with the decision inside pack).
-        let do_ctx = {
-            let pepper = keys::load_signing_seed(&self.root)?;
+        let pepper = keys::load_signing_seed(&self.root)?;
+        let (prior, deleted_keys) = {
             // Same preview branch as the pack below — a name that only
             // exists in the preview branch must resolve consistently.
             let mut dev_skipped = Vec::new();
@@ -598,9 +600,8 @@ impl OfLocal {
                 overrides.local_dev.then_some(&mut dev_skipped),
             )?;
             let name = overrides.name.clone().unwrap_or(meta.name);
-            let prior = st_probe
-                .workers
-                .get(&name)
+            let record = st_probe.workers.get(&name);
+            let prior = record
                 .and_then(|w| {
                     w.active_version_id
                         .as_ref()
@@ -608,10 +609,26 @@ impl OfLocal {
                 })
                 .map(|v| v.durable_object_classes.as_slice())
                 .unwrap_or(&[]);
-            worker_pkg::DoPackCtx {
-                pepper,
-                prior_classes: prior,
-            }
+            // #416: keys retired by earlier `deleted_classes` deploys
+            // of THIS worker stay burnt -- a re-added class name must
+            // mint a fresh generation, never resurrect a deleted
+            // class's storage directory.
+            let deleted_keys: Vec<String> = record
+                .map(|w| {
+                    st_probe
+                        .do_deletions
+                        .iter()
+                        .filter(|d| d.worker_id.as_deref() == Some(w.worker_id.as_str()))
+                        .filter_map(|d| d.class_key.clone())
+                        .collect()
+                })
+                .unwrap_or_default();
+            (prior, deleted_keys)
+        };
+        let do_ctx = worker_pkg::DoPackCtx {
+            pepper,
+            prior_classes: prior,
+            deleted_unique_keys: &deleted_keys,
         };
         let pkg = worker_pkg::pack_with_ctx(
             worker_dir,
@@ -676,15 +693,14 @@ impl OfLocal {
         if secrets_dirty {
             state::write_secrets(&self.root, &secrets)?;
         }
-        let do_ctx = {
-            let pepper = keys::load_signing_seed(&self.root)?;
+        let pepper = keys::load_signing_seed(&self.root)?;
+        let (prior, deleted_keys) = {
             let name = upload
                 .name
                 .clone()
                 .unwrap_or_else(|| upload.meta.name.clone());
-            let prior = st_probe
-                .workers
-                .get(&name)
+            let record = st_probe.workers.get(&name);
+            let prior = record
                 .and_then(|w| {
                     w.active_version_id
                         .as_ref()
@@ -692,10 +708,23 @@ impl OfLocal {
                 })
                 .map(|v| v.durable_object_classes.as_slice())
                 .unwrap_or(&[]);
-            worker_pkg::DoPackCtx {
-                pepper,
-                prior_classes: prior,
-            }
+            // #416: retired keys stay burnt across upload deploys too.
+            let deleted_keys: Vec<String> = record
+                .map(|w| {
+                    st_probe
+                        .do_deletions
+                        .iter()
+                        .filter(|d| d.worker_id.as_deref() == Some(w.worker_id.as_str()))
+                        .filter_map(|d| d.class_key.clone())
+                        .collect()
+                })
+                .unwrap_or_default();
+            (prior, deleted_keys)
+        };
+        let do_ctx = worker_pkg::DoPackCtx {
+            pepper,
+            prior_classes: prior,
+            deleted_unique_keys: &deleted_keys,
         };
         let gathered = worker_pkg::gathered_from_upload(upload)?;
         let pkg = worker_pkg::assemble(

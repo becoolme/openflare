@@ -25,6 +25,9 @@ fn reg() -> &'static Registry {
         r.declare_counter("of_cell_meter_push_total", "Usage meter pushes by outcome (pushed|scrape_failed|push_failed).");
         r.declare_counter("of_cell_meter_entries_total", "Worker usage entries accepted by the control plane.");
         r.declare_counter("of_cell_meter_overflow_dropped_total", "Meter samples skipped because of-metrics folded their worker id to _overflow.");
+        r.declare_counter("of_cell_traffic_push_total", "Traffic analytics collector events by outcome (pushed|push_failed|collect_failed|dropped).");
+        r.declare_counter("of_cell_traffic_windows_total", "Traffic analytics host-minute windows by outcome (pushed|dropped).");
+        r.declare_counter("of_cell_traffic_skipped_total", "Traffic analytics windows skipped before push (invalid hostname or stale minute).");
         r.declare_counter("of_cell_poll_errors_total", "Pull/fetch errors by source (desired|render_inputs).");
         r.declare_counter("of_cell_d1_promote_total", "D1 promotion outcomes (ok|failed).");
         r.declare_counter("of_cell_d1_auto_total", "D1 automatic-failover outcomes (probe_failed|promoted|promote_failed|cooling).");
@@ -260,6 +263,23 @@ pub fn meter_event(outcome: &'static str, entries: usize) {
     reg().inc("of_cell_meter_push_total", &[("outcome", outcome)], 1.0);
     if entries > 0 {
         reg().inc("of_cell_meter_entries_total", &[], entries as f64);
+    }
+}
+
+pub fn traffic_event(outcome: &'static str, windows: usize) {
+    reg().inc("of_cell_traffic_push_total", &[("outcome", outcome)], 1.0);
+    if windows > 0 {
+        reg().inc(
+            "of_cell_traffic_windows_total",
+            &[("outcome", outcome)],
+            windows as f64,
+        );
+    }
+}
+
+pub fn traffic_skipped(windows: usize) {
+    if windows > 0 {
+        reg().inc("of_cell_traffic_skipped_total", &[], windows as f64);
     }
 }
 

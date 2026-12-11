@@ -24,7 +24,9 @@
 
 use crate::artifact::{sha256_hex, ArtifactError, BundleCache, BundleSource};
 use crate::endpoint::WorkerEndpoint;
-use crate::render_inputs::{inputs_material, RenderInputsProvider};
+use crate::render_inputs::{
+    inputs_material_for, tenant_render_inputs, RenderInputs, RenderInputsProvider,
+};
 use crate::spec::{ResourceLimits, TenantLaunchSpec};
 use crate::supervisor::TenantAssembler;
 use of_config::{render_tenant_config, EmbedKind, RuntimeParams, TenantRenderInput, VersionBundle};
@@ -67,9 +69,9 @@ pub enum AssembleError {
     /// typed `render-inputs-unavailable` on readyz/ACK.
     #[error("render inputs: {0}")]
     Inputs(#[from] crate::render_inputs::RenderInputsError),
-    /// H5-r2: the tenant's derived isolation uid collides with another
-    /// desired tenant (or the collision set was never synced) — typed
-    /// `isolation-uid-collision` on readyz/ACK.
+    /// The tenant holds no isolation uid: the uid range is full, the
+    /// uid registry is unusable, or the desired set was never synced —
+    /// typed `isolation-uid-collision` on readyz/ACK.
     #[error("isolation: {0}")]
     Isolation(String),
     /// T31g/G1.4: launch-time flag consistency — the rendered config
@@ -96,16 +98,17 @@ pub struct Assembler {
     /// — restart rotates every rendered token; the op channel never
     /// carries token material.
     wfop_pepper: [u8; 32],
-    /// T13/M2: per-tenant uid/gid isolation policy (`None` = dev mode,
-    /// children run with host ids — production must configure a range).
-    isolation: Option<IsolationPolicy>,
-    /// H5-r2: tenants whose derived uid is claimed by ≥2 tenants in
-    /// the CURRENT desired set — recomputed every converge via
-    /// [`Self::sync_desired_tenants`]. `None` = never synced: with an
-    /// isolation policy configured, a collision verdict that was never
-    /// computed cannot be trusted — every tenant fails closed.
-    collided_tenants: std::sync::Mutex<Option<std::collections::BTreeSet<String>>>,
-    /// T17/F1: hot render inputs (vars + secrets), re-read per
+    /// T13/M2: per-tenant uid/gid isolation (`None` = dev mode,
+    /// children run with host ids — production must configure a
+    /// range). `Err` = the configured registry could not be opened;
+    /// every tenant then fails closed.
+    uid_registry: Option<Result<of_securefs::UidRegistry, String>>,
+    /// The uid of every desired tenant, allocated from the registry by
+    /// [`Self::sync_desired_tenants`] once per converge. `None` = never
+    /// synced and `Some(Err)` = the registry failed: with isolation
+    /// configured either way every tenant fails closed.
+    tenant_uids: std::sync::Mutex<Option<Result<of_securefs::UidAllocation, String>>>,
+    /// T17/F1: hot render inputs (vars + secrets), loaded once per
     /// converge — never a startup snapshot.
     inputs: Arc<dyn RenderInputsProvider>,
     /// T21: assets materializer — absent means ASSETS bindings fail
@@ -164,26 +167,21 @@ pub struct Assembler {
     quotas: bool,
 }
 
-/// T13/M2: deterministic per-tenant uid/gid assignment from a
-/// configured range. `uid = base + fnv(tenant) % span`, gid = uid.
-/// Two tenants hashing to the same uid fail closed at assemble
-/// (collision), never silently sharing an identity.
-#[derive(Clone, Copy, Debug)]
+/// T13/M2: per-tenant uid/gid assignment from a configured range,
+/// gid = uid. Uids come from the persistent registry at
+/// `uid_registry` ([`of_securefs::UidRegistry`]): a tenant keeps the
+/// uid it was first given, and two distinct tenants never hold the
+/// same uid. The host is the registry's only writer; the provider and
+/// the container agent read the same file.
+#[derive(Clone, Debug)]
 pub struct IsolationPolicy {
     /// First allocatable uid/gid.
     pub base: u32,
     /// Range size — the uid space is `[base, base + span)`.
     pub span: u32,
-}
-
-impl IsolationPolicy {
-    /// Deterministic uid for `tenant` inside the range — delegates to
-    /// `of_securefs::tenant_uid` so the provider's socket peer gate
-    /// derives the SAME uid for the same tenant (one derivation, or
-    /// the two sides silently disagree).
-    fn uid_for(&self, tenant: &str) -> u32 {
-        of_securefs::tenant_uid(self.base, self.span, tenant)
-    }
+    /// Registry file (tenant -> uid), shared read-only with the
+    /// provider and the container agent.
+    pub uid_registry: std::path::PathBuf,
 }
 
 impl Assembler {
@@ -239,8 +237,8 @@ impl Assembler {
             extra_args,
             inputs,
             asset_sync,
-            isolation: None,
-            collided_tenants: std::sync::Mutex::new(None),
+            uid_registry: None,
+            tenant_uids: std::sync::Mutex::new(None),
             // T13/L3: per-process keyed pepper — secret values are
             // hashed `pepper || tenant || ref || value`, so a leaked
             // digest can never be used to dictionary-check secret
@@ -341,74 +339,94 @@ impl Assembler {
     /// T13/M2: enable per-tenant uid/gid isolation. Must be called
     /// before the first `assemble` — production startup requires it.
     pub fn with_isolation(mut self, policy: IsolationPolicy) -> Self {
-        self.isolation = Some(policy);
+        self.uid_registry = Some(
+            of_securefs::UidRegistry::new(policy.uid_registry, policy.base, policy.span)
+                .map_err(|e| e.to_string()),
+        );
         self
     }
 
-    /// H5-r2: recompute the colliding-tenant set from the CURRENT
-    /// desired set — called once per converge (and in tests). The
-    /// verdict is order-independent and identical to the provider's:
-    /// both sides run the same `of_securefs::colliding_tenants` over
-    /// the same tenant ids. Removal frees the uid automatically —
-    /// next converge's set no longer contains the deleted tenant.
+    /// Allocate (or look up) the uid of every tenant in the CURRENT
+    /// desired set — called once per converge, before any assembly.
+    /// New tenants are registered under the registry lock; registered
+    /// tenants keep their uid whatever else is in the set, so a newly
+    /// added tenant can never take an existing tenant's uid or make it
+    /// unavailable. Tenants that leave the set keep their uid reserved.
     pub fn sync_desired_tenants(&self, tenant_ids: &[String]) {
-        let Some(policy) = self.isolation else {
+        let Some(registry) = &self.uid_registry else {
             return;
         };
-        let collided = of_securefs::colliding_tenants(policy.base, policy.span, tenant_ids);
-        if !collided.is_empty() {
-            crate::metrics::registry().inc(
-                "of_host_isolation_uid_collisions",
-                &[],
-                collided.len() as f64,
-            );
-            let mut by_uid: std::collections::BTreeMap<u32, Vec<&String>> =
-                std::collections::BTreeMap::new();
-            for t in &collided {
-                by_uid.entry(policy.uid_for(t)).or_default().push(t);
-            }
-            for (uid, group) in &by_uid {
-                tracing::warn!(
-                    uid,
-                    tenants = ?group,
-                    "isolation uid collision — refusing ALL tenants in the group (order-independent)"
+        let verdict = match registry {
+            Err(e) => Err(format!("uid registry unusable: {e}")),
+            Ok(registry) => registry
+                .allocate(tenant_ids)
+                .map_err(|e| format!("uid registry {}: {e}", registry.path().display())),
+        };
+        match &verdict {
+            Ok(allocation) if !allocation.exhausted.is_empty() => {
+                crate::metrics::registry().set(
+                    "of_host_isolation_uid_refusals",
+                    &[],
+                    allocation.exhausted.len() as f64,
+                );
+                tracing::error!(
+                    tenants = ?allocation.exhausted,
+                    "isolation uid range full — refusing tenants that hold no uid"
                 );
             }
+            Ok(_) => {
+                // Gauge, not an ever-growing counter: report the
+                // CURRENT refusal count on every converge so an alert
+                // reflects the desired set, not process uptime.
+                crate::metrics::registry().set("of_host_isolation_uid_refusals", &[], 0.0);
+            }
+            Err(error) => {
+                crate::metrics::registry().set(
+                    "of_host_isolation_uid_refusals",
+                    &[],
+                    tenant_ids.len() as f64,
+                );
+                tracing::error!(%error, "isolation uid registry failed — refusing every tenant");
+            }
         }
-        if let Ok(mut slot) = self.collided_tenants.lock() {
-            *slot = Some(collided);
+        if let Ok(mut slot) = self.tenant_uids.lock() {
+            *slot = Some(verdict);
         }
     }
 
-    /// Resolve the per-tenant uid for `tenant`; fails closed when the
-    /// tenant's uid is claimed by another desired tenant (collision
-    /// set is derived per converge — never first-come-first-served) or
-    /// when the desired set was never synced under an isolation policy
-    /// (a verdict that was never computed cannot be trusted).
+    /// Resolve the per-tenant uid for `tenant` from the allocation of
+    /// the last [`Self::sync_desired_tenants`]; fails closed when the
+    /// tenant holds no uid (range full, registry failed) or when the
+    /// desired set was never synced under an isolation policy.
     fn isolation_for(
         &self,
         tenant: &str,
     ) -> Result<Option<crate::spec::TenantIsolation>, AssembleError> {
-        let Some(policy) = self.isolation else {
+        if self.uid_registry.is_none() {
             return Ok(None);
-        };
-        let uid = policy.uid_for(tenant);
-        let collided = self.collided_tenants.lock().map_err(|_| {
-            AssembleError::Io(std::io::Error::new(
-                std::io::ErrorKind::Other,
-                "isolation collision set",
-            ))
-        })?;
-        let Some(collided) = &*collided else {
-            return Err(AssembleError::Isolation(format!(
-                "isolation desired set never synced — refusing {tenant}"
-            )));
-        };
-        if collided.contains(tenant) {
-            return Err(AssembleError::Isolation(format!(
-                "isolation uid {uid} collision: {tenant} shares uid with other desired tenants"
-            )));
         }
+        let uids = self
+            .tenant_uids
+            .lock()
+            .map_err(|_| AssembleError::Io(std::io::Error::other("isolation uid allocation")))?;
+        let allocation = match &*uids {
+            None => {
+                return Err(AssembleError::Isolation(format!(
+                    "isolation desired set never synced — refusing {tenant}"
+                )));
+            }
+            Some(Err(error)) => {
+                return Err(AssembleError::Isolation(format!(
+                    "{error} — refusing {tenant}"
+                )));
+            }
+            Some(Ok(allocation)) => allocation,
+        };
+        let Some(&uid) = allocation.uids.get(tenant) else {
+            return Err(AssembleError::Isolation(format!(
+                "isolation uid range full: {tenant} holds no uid"
+            )));
+        };
         Ok(Some(crate::spec::TenantIsolation { uid, gid: uid }))
     }
 
@@ -417,26 +435,29 @@ impl Assembler {
     /// failure makes the fingerprint uncomputable and converge fails
     /// closed (`render-inputs-unavailable`), never a stale digest.
     fn fingerprint(&self, tenant_id: Option<&str>) -> Result<String, AssembleError> {
-        let mut inputs = self.inputs.load().inspect_err(|_| {
+        let inputs = self.inputs.load().inspect_err(|_| {
             crate::metrics::registry().inc("of_host_render_inputs_unavailable", &[], 1.0);
         })?;
-        if let Some(tenant_id) = tenant_id {
-            inputs.vars.retain(|id, _| id == tenant_id);
-            inputs.secrets.retain(|id, _| id == tenant_id);
-        }
-        Ok(match &self.mode {
+        Ok(self.fingerprint_from(&inputs, tenant_id))
+    }
+
+    /// Fingerprint over an already loaded snapshot — the converge
+    /// loads the union once per tick and reuses it for every tenant
+    /// (and for the one tenant that actually assembles).
+    fn fingerprint_from(&self, inputs: &RenderInputs, tenant_id: Option<&str>) -> String {
+        match &self.mode {
             #[cfg(feature = "dev-stub")]
             EmitMode::StubJson => {
                 // The stub has no config text — but its injected env
                 // comes from the same inputs, so the fingerprint must
                 // still turn over on any var/secret change.
                 let mut material = b"stub-v1".to_vec();
-                inputs_material(&inputs, &self.secret_pepper, &mut material);
+                inputs_material_for(inputs, tenant_id, &self.secret_pepper, &mut material);
                 sha256_hex(&material)
             }
             EmitMode::Capnp { params } => {
                 let mut material = b"v1".to_vec();
-                inputs_material(&inputs, &self.secret_pepper, &mut material);
+                inputs_material_for(inputs, tenant_id, &self.secret_pepper, &mut material);
                 let mut system: Vec<_> = params
                     .system_workers
                     .iter()
@@ -512,7 +533,7 @@ impl Assembler {
                 }
                 sha256_hex(&material)
             }
-        })
+        }
     }
 
     fn fetch_bundle(&self, digest: &str) -> Result<VersionBundle, AssembleError> {
@@ -535,6 +556,18 @@ impl TenantAssembler for Assembler {
         self.fingerprint(Some(tenant_id))
     }
 
+    fn load_render_inputs(&self) -> Result<Option<RenderInputs>, AssembleError> {
+        Ok(Some(self.inputs.load()?))
+    }
+
+    fn tenant_params_fingerprint_with(
+        &self,
+        tenant_id: &str,
+        inputs: &RenderInputs,
+    ) -> Result<String, AssembleError> {
+        Ok(self.fingerprint_from(inputs, Some(tenant_id)))
+    }
+
     fn sweep_assets(
         &self,
         keep: &std::collections::BTreeMap<String, std::collections::BTreeSet<String>>,
@@ -548,17 +581,47 @@ impl TenantAssembler for Assembler {
         revision: u64,
         generation: u64,
     ) -> Result<TenantLaunchSpec, AssembleError> {
+        let inputs = self.inputs.load().inspect_err(|_| {
+            crate::metrics::registry().inc("of_host_render_inputs_unavailable", &[], 1.0);
+        })?;
+        self.assemble_with_loaded_inputs(tenant, revision, generation, &inputs)
+    }
+
+    fn assemble_with_inputs(
+        &self,
+        tenant: &TenantDesired,
+        revision: u64,
+        generation: u64,
+        inputs: &RenderInputs,
+    ) -> Result<TenantLaunchSpec, AssembleError> {
+        self.assemble_with_loaded_inputs(tenant, revision, generation, inputs)
+    }
+}
+
+impl Assembler {
+    /// Assemble one generation from a render-input snapshot already
+    /// loaded by the converge. Only this tenant's slice reaches the
+    /// renderer, so assembling N tenants does not clone N copies of
+    /// every other tenant's vars and secrets.
+    fn assemble_with_loaded_inputs(
+        &self,
+        tenant: &TenantDesired,
+        revision: u64,
+        generation: u64,
+        inputs: &RenderInputs,
+    ) -> Result<TenantLaunchSpec, AssembleError> {
         if tenant.workers.is_empty() {
             return Err(AssembleError::Io(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "tenant has no workers",
             )));
         }
+        let inputs = tenant_render_inputs(inputs, &tenant.tenant_id);
         let seg = of_securefs::segment_encode(&tenant.tenant_id);
         let gen_dir = self.work_root.join(&seg).join(format!("gen-{generation}"));
         of_securefs::ensure_secure_dir(&gen_dir).map_err(AssembleError::Io)?;
 
-        let built = self.assemble_after_dir(tenant, revision, generation, &gen_dir);
+        let built = self.assemble_after_dir(tenant, revision, generation, &gen_dir, &inputs);
         match built {
             Ok(spec) => Ok(spec),
             Err(error) => {
@@ -570,9 +633,7 @@ impl TenantAssembler for Assembler {
             }
         }
     }
-}
 
-impl Assembler {
     /// Assemble body once `gen_dir` exists — kept on the inherent
     /// impl (trait impls cannot carry extra methods).
     fn assemble_after_dir(
@@ -581,6 +642,7 @@ impl Assembler {
         revision: u64,
         generation: u64,
         gen_dir: &std::path::Path,
+        inputs: &RenderInputs,
     ) -> Result<TenantLaunchSpec, AssembleError> {
         // Per-worker quotas: a cell whose workerd has no `limits`
         // enforcement must never host a tenant that declared one. The
@@ -613,14 +675,15 @@ impl Assembler {
 
         let mut spec = match &self.mode {
             #[cfg(feature = "dev-stub")]
-            EmitMode::StubJson => self.assemble_stub(tenant, generation, gen_dir)?,
+            EmitMode::StubJson => self.assemble_stub(tenant, generation, gen_dir, inputs)?,
             EmitMode::Capnp { params } => {
-                self.assemble_capnp(tenant, revision, params, generation, gen_dir)?
+                self.assemble_capnp(tenant, revision, params, generation, gen_dir, inputs)?
             }
         };
         // Spec digest: semantic fingerprint of the tenant fragment +
-        // params + FRESH inputs, generation-path independent.
-        spec.config_digest = spec_fingerprint(tenant, &self.fingerprint(Some(&tenant.tenant_id))?);
+        // params + FRESH inputs, generation-path independent. `inputs`
+        // is this tenant's slice, so no further filtering is needed.
+        spec.config_digest = spec_fingerprint(tenant, &self.fingerprint_from(inputs, None));
         Ok(spec)
     }
 
@@ -737,6 +800,7 @@ impl Assembler {
         tenant: &TenantDesired,
         generation: u64,
         gen_dir: &std::path::Path,
+        inputs: &RenderInputs,
     ) -> Result<TenantLaunchSpec, AssembleError> {
         // T15/B2: the stub path honors the same artifact contract as
         // capnp — every declared `artifactDigest` must be fetched and
@@ -786,9 +850,6 @@ impl Assembler {
         // `spec.env` (env-only, identical `OF_S_*` names), and vars
         // are injected as `OF_VAR_<binding>` so dev/smoke tests can
         // observe them (values never enter the stub config file).
-        let inputs = self.inputs.load().inspect_err(|_| {
-            crate::metrics::registry().inc("of_host_render_inputs_unavailable", &[], 1.0);
-        })?;
         let env = of_config::resolve_tenant_env(tenant, &inputs.vars, &inputs.secrets)
             .map_err(AssembleError::Render)?;
         let mut spec_env = std::collections::BTreeMap::new();
@@ -873,6 +934,7 @@ impl Assembler {
         params: &RuntimeParams,
         generation: u64,
         gen_dir: &std::path::Path,
+        inputs: &RenderInputs,
     ) -> Result<TenantLaunchSpec, AssembleError> {
         let socket_dir = gen_dir.join("sock");
         of_securefs::ensure_secure_dir(&socket_dir).map_err(AssembleError::Io)?;
@@ -902,11 +964,8 @@ impl Assembler {
 
         // T17/F1: vars/secrets come from the provider's FRESH load —
         // the startup snapshot is never consulted at render time.
-        let inputs = self.inputs.load().inspect_err(|_| {
-            crate::metrics::registry().inc("of_host_render_inputs_unavailable", &[], 1.0);
-        })?;
         let mut params = params.clone();
-        params.vars = inputs.vars;
+        params.vars = inputs.vars.clone();
         // Worker logs: register this tenant's workers (the hub only
         // accepts known workers) and its secret VALUES for redaction
         // before anything is stored. Re-run on every assemble so a
@@ -926,7 +985,7 @@ impl Assembler {
                 cell_id: self.log_tail_cell_id.clone().unwrap_or_default(),
             };
         }
-        params.secrets = inputs.secrets;
+        params.secrets = inputs.secrets.clone();
         params.socket_dir = socket_dir
             .to_str()
             .ok_or_else(|| {
@@ -1370,7 +1429,9 @@ impl Assembler {
 /// no consumer can drift into its own subset. Engine namespace
 /// `uniqueKey`s are emitted by capnp.rs verbatim from
 /// `workflows[].unique_key`, so the dir name and the key agree.
-fn worker_class_keys(worker: &snapshot_protocol::compute_desired::WorkerDesired) -> Vec<String> {
+pub(crate) fn worker_class_keys(
+    worker: &snapshot_protocol::compute_desired::WorkerDesired,
+) -> Vec<String> {
     worker
         .durable_object_classes
         .iter()

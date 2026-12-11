@@ -77,6 +77,21 @@ pub fn parse_stats(value: &Value) -> RawStats {
     stats
 }
 
+/// Bounded output of one non-interactive Docker exec.
+///
+/// Bytes beyond the per-stream cap are not retained; the truncated flag is
+/// the honest signal that the stream did not fit the mediated-op result.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ExecOutput {
+    pub exit_code: i64,
+    pub stdout: Vec<u8>,
+    pub stderr: Vec<u8>,
+    pub stdout_bytes: u64,
+    pub stderr_bytes: u64,
+    pub stdout_truncated: bool,
+    pub stderr_truncated: bool,
+}
+
 #[async_trait]
 pub trait DockerApi: Send {
     async fn ensure_image(&mut self, reference: &str, auth: Option<&str>) -> io::Result<()>;
@@ -146,6 +161,23 @@ pub trait DockerApi: Send {
             "archive get not supported",
         ))
     }
+    /// Run one already-validated argv in a container and capture bounded
+    /// stdout/stderr. `Ok(None)` means no such container. The argv is never
+    /// shell-expanded; implementations must keep it exactly as passed.
+    async fn exec_readonly(
+        &mut self,
+        name: &str,
+        argv: &[String],
+        timeout: Duration,
+        stdout_cap: usize,
+        stderr_cap: usize,
+    ) -> io::Result<Option<ExecOutput>> {
+        let _ = (name, argv, timeout, stdout_cap, stderr_cap);
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "exec not supported",
+        ))
+    }
 }
 
 #[derive(Clone)]
@@ -201,6 +233,80 @@ fn parse(body: &[u8], operation: &str) -> io::Result<Value> {
 
 fn enc(value: &str) -> String {
     percent_encode(value.as_bytes())
+}
+
+fn append_capped(dst: &mut Vec<u8>, seen: &mut u64, cap: usize, chunk: &[u8]) -> bool {
+    *seen += chunk.len() as u64;
+    let room = cap.saturating_sub(dst.len());
+    let take = chunk.len().min(room);
+    if take > 0 {
+        dst.extend_from_slice(&chunk[..take]);
+    }
+    take < chunk.len()
+}
+
+/// Docker's non-TTY exec stream framing: one 8-byte header per frame
+/// (`stream type`, three zero bytes, big-endian payload length).
+pub struct ParsedExecOutput {
+    pub stdout: Vec<u8>,
+    pub stderr: Vec<u8>,
+    pub stdout_bytes: u64,
+    pub stderr_bytes: u64,
+    pub stdout_truncated: bool,
+    pub stderr_truncated: bool,
+}
+
+pub fn parse_exec_frames(
+    body: &[u8],
+    stdout_cap: usize,
+    stderr_cap: usize,
+) -> io::Result<ParsedExecOutput> {
+    let mut pos = 0usize;
+    let mut stdout = Vec::new();
+    let mut stderr = Vec::new();
+    let mut stdout_bytes = 0u64;
+    let mut stderr_bytes = 0u64;
+    let mut stdout_truncated = false;
+    let mut stderr_truncated = false;
+    while pos < body.len() {
+        if body.len() - pos < 8 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "short Docker exec frame header",
+            ));
+        }
+        let kind = body[pos];
+        let len = u32::from_be_bytes([body[pos + 4], body[pos + 5], body[pos + 6], body[pos + 7]])
+            as usize;
+        pos += 8;
+        if body.len() - pos < len {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "short Docker exec frame payload",
+            ));
+        }
+        let payload = &body[pos..pos + len];
+        pos += len;
+        match kind {
+            1 => {
+                stdout_truncated |=
+                    append_capped(&mut stdout, &mut stdout_bytes, stdout_cap, payload)
+            }
+            2 => {
+                stderr_truncated |=
+                    append_capped(&mut stderr, &mut stderr_bytes, stderr_cap, payload)
+            }
+            _ => {}
+        }
+    }
+    Ok(ParsedExecOutput {
+        stdout,
+        stderr,
+        stdout_bytes,
+        stderr_bytes,
+        stdout_truncated,
+        stderr_truncated,
+    })
 }
 
 #[async_trait]
@@ -578,6 +684,95 @@ impl DockerApi for RealDocker {
         Ok(())
     }
 
+    async fn exec_readonly(
+        &mut self,
+        name: &str,
+        argv: &[String],
+        timeout: Duration,
+        stdout_cap: usize,
+        stderr_cap: usize,
+    ) -> io::Result<Option<ExecOutput>> {
+        if argv.is_empty()
+            || argv.len() > 32
+            || argv
+                .iter()
+                .any(|part| part.is_empty() || part.len() > 1024 || part.contains('\0'))
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid exec argv",
+            ));
+        }
+        let create = json!({
+            "AttachStdout": true,
+            "AttachStderr": true,
+            "Tty": false,
+            "Cmd": argv,
+        });
+        let (status, body) = self
+            .call(
+                "POST",
+                &format!("/containers/{}/exec", enc(name)),
+                Some(&create),
+            )
+            .await?;
+        if status == 404 {
+            return Ok(None);
+        }
+        if status != 201 {
+            return Err(status_error("exec create", status));
+        }
+        let created = parse(&body, "exec create")?;
+        let exec_id = created
+            .get("Id")
+            .and_then(Value::as_str)
+            .filter(|id| id.len() <= 128 && id.bytes().all(|b| b.is_ascii_alphanumeric()))
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "Docker exec id invalid"))?;
+        let start = json!({ "Detach": false, "Tty": false });
+        let bytes = serde_json::to_vec(&start).map_err(io::Error::other)?;
+        let (status, body) = self
+            .control
+            .call(
+                "POST",
+                &format!("/exec/{}/start", enc(exec_id)),
+                "application/json",
+                &bytes,
+                timeout,
+            )
+            .await?;
+        if status != 200 {
+            return Err(status_error("exec start", status));
+        }
+        let parsed = parse_exec_frames(&body, stdout_cap, stderr_cap)?;
+        let (inspect_status, inspect_body) = self
+            .call("GET", &format!("/exec/{}/json", enc(exec_id)), None)
+            .await?;
+        if inspect_status != 200 {
+            return Err(status_error("exec inspect", inspect_status));
+        }
+        let inspected = parse(&inspect_body, "exec inspect")?;
+        if inspected.get("Running").and_then(Value::as_bool) == Some(true) {
+            return Err(io::Error::other(
+                "Docker exec still running after start completed",
+            ));
+        }
+        let exit_code = inspected
+            .get("ExitCode")
+            .and_then(Value::as_i64)
+            .ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidData, "Docker exec exit code missing")
+            })?;
+        Ok(Some(ExecOutput {
+            exit_code,
+            stdout: parsed.stdout,
+            stderr: parsed.stderr,
+            stdout_bytes: parsed.stdout_bytes,
+            stderr_bytes: parsed.stderr_bytes,
+            stdout_truncated: parsed.stdout_truncated,
+            stderr_truncated: parsed.stderr_truncated,
+        }))
+    }
+
     async fn stats(&mut self, name: &str) -> io::Result<Option<RawStats>> {
         let (status, body) = self
             .call(
@@ -609,9 +804,30 @@ pub mod mock {
         pub archives: Vec<(String, Vec<u8>)>,
     }
 
+    /// Called on every stop with the stopping container still running, so a
+    /// test can observe external state (such as proxy backends) mid-retire.
+    #[derive(Default)]
+    pub struct StopProbe(pub Option<Box<dyn Fn() -> usize + Send>>);
+
+    impl std::fmt::Debug for StopProbe {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str(if self.0.is_some() {
+                "StopProbe(set)"
+            } else {
+                "StopProbe(none)"
+            })
+        }
+    }
+
     #[derive(Default, Debug)]
     pub struct MockState {
         pub calls: Vec<String>,
+        /// `(container, grace)` for every stop call, including containers
+        /// that no longer exist.
+        pub stops: Vec<(String, Duration)>,
+        pub stop_probe: StopProbe,
+        /// `(container, probe result)` for every stop while `stop_probe` is set.
+        pub backends_at_stop: Vec<(String, usize)>,
         pub containers: BTreeMap<String, MockContainer>,
         pub networks: BTreeMap<String, String>,
         pub volumes: BTreeMap<String, BTreeMap<String, String>>,
@@ -623,6 +839,12 @@ pub mod mock {
         /// Raw logs body per container (returned whatever `since` is, as
         /// Docker's inclusive `since` may repeat entries).
         pub logs: BTreeMap<String, Vec<u8>>,
+        /// Exec invocations `(container, argv)`, for assertions.
+        pub execs: Vec<(String, Vec<String>)>,
+        /// Response for every exec; absent means success with empty output.
+        pub exec_result: Option<ExecOutput>,
+        /// Error message for every exec.
+        pub exec_error: Option<String>,
         /// Tar body served by `archive_to`, per (container, path).
         pub archive_out: BTreeMap<(String, String), Vec<u8>>,
         /// `archive_to` fails after sending its first chunk.
@@ -724,8 +946,14 @@ pub mod mock {
             container.running = true;
             Ok(())
         }
-        async fn stop(&mut self, name: &str, _grace: Duration) -> io::Result<()> {
+        async fn stop(&mut self, name: &str, grace: Duration) -> io::Result<()> {
             self.log(format!("stop {name}"));
+            let mut state = self.state();
+            state.stops.push((name.to_string(), grace));
+            if let Some(count) = state.stop_probe.0.as_ref().map(|probe| probe()) {
+                state.backends_at_stop.push((name.to_string(), count));
+            }
+            drop(state);
             if let Some(container) = self.state().containers.get_mut(name) {
                 container.running = false;
             }
@@ -836,6 +1064,34 @@ pub mod mock {
             }
             Ok(())
         }
+        async fn exec_readonly(
+            &mut self,
+            name: &str,
+            argv: &[String],
+            _timeout: Duration,
+            _stdout_cap: usize,
+            _stderr_cap: usize,
+        ) -> io::Result<Option<ExecOutput>> {
+            self.log(format!("exec {name} {}", argv.join(" ")));
+            let mut state = self.state();
+            if !state.containers.contains_key(name) {
+                return Ok(None);
+            }
+            state.execs.push((name.to_string(), argv.to_vec()));
+            if let Some(error) = state.exec_error.clone() {
+                return Err(io::Error::other(error));
+            }
+            Ok(Some(state.exec_result.clone().unwrap_or(ExecOutput {
+                exit_code: 0,
+                stdout: Vec::new(),
+                stderr: Vec::new(),
+                stdout_bytes: 0,
+                stderr_bytes: 0,
+                stdout_truncated: false,
+                stderr_truncated: false,
+            })))
+        }
+
         async fn logs(
             &mut self,
             name: &str,
@@ -848,5 +1104,39 @@ pub mod mock {
             }
             Ok(Some(state.logs.get(name).cloned().unwrap_or_default()))
         }
+    }
+}
+
+#[cfg(test)]
+mod exec_frame_tests {
+    use super::parse_exec_frames;
+
+    fn frame(kind: u8, payload: &[u8]) -> Vec<u8> {
+        let mut out = vec![kind, 0, 0, 0];
+        out.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+        out.extend_from_slice(payload);
+        out
+    }
+
+    #[test]
+    fn parses_and_caps_multiplexed_output() {
+        let mut body = frame(1, b"abcdef");
+        body.extend(frame(2, b"err"));
+        let parsed = parse_exec_frames(&body, 4, 2).unwrap();
+        assert_eq!(parsed.stdout, b"abcd");
+        assert_eq!(parsed.stderr, b"er");
+        assert_eq!(parsed.stdout_bytes, 6);
+        assert_eq!(parsed.stderr_bytes, 3);
+        assert!(parsed.stdout_truncated);
+        assert!(parsed.stderr_truncated);
+    }
+
+    #[test]
+    fn exact_fit_is_not_truncated_and_short_frame_fails() {
+        let body = frame(1, b"abc");
+        let parsed = parse_exec_frames(&body, 3, 0).unwrap();
+        assert_eq!(parsed.stdout, b"abc");
+        assert!(!parsed.stdout_truncated);
+        assert!(parse_exec_frames(&body[..body.len() - 1], 3, 0).is_err());
     }
 }

@@ -8,7 +8,11 @@
 //! - the Docker create body for every instance ([`create`]), asserted by
 //!   [`crate::policy::assert_standalone_create`] before it reaches Docker,
 //! - incremental, start-before-stop reconcile keyed by `deploymentId`
-//!   ([`reconcile`]),
+//!   ([`reconcile`]). Host-level runtime/quota changes roll through apps in
+//!   throttled waves instead. A recreate never removes or recreates a data
+//!   volume; only the per-instance secret volume is released. The container's
+//!   own writable layer is discarded on every recreate, exactly as on a
+//!   redeploy, so persistent state must live in a declared volume.
 //! - per container×port unix sockets forwarding to ready replicas
 //!   ([`proxy`]),
 //! - `status.json` ([`status`]),
@@ -18,6 +22,7 @@
 
 pub mod create;
 pub mod docker;
+pub mod exec;
 pub mod gateway;
 pub mod health;
 pub mod inputs;
@@ -76,6 +81,14 @@ pub struct RunnerConfig {
     pub reconcile_interval: Duration,
     pub pull_timeout: Duration,
     pub stop_grace: Duration,
+    /// Stop grace for a container with volumes when it is recreated only
+    /// because host-level runtime/quota settings changed. Docker still uses
+    /// the image's own StopSignal; this only extends how long it may shut down.
+    pub volume_stop_grace: Duration,
+    /// Stateless host-setting migrations allowed in flight at once. Host
+    /// migrations of volume containers are always serialized (one at a time):
+    /// their old writer is already down while the replacement starts.
+    pub host_rollout_concurrency: usize,
     /// Apply host firewall rules. Disabled only for local development.
     pub manage_firewall: bool,
     /// Resolvers handed to containers (empty = Docker's embedded DNS).
@@ -101,6 +114,9 @@ impl RunnerConfig {
     pub fn validate(&self) -> Result<(), String> {
         if !ALLOWED_RUNTIMES.contains(&self.runtime.as_str()) {
             return Err(format!("unsupported runtime {}", self.runtime));
+        }
+        if self.host_rollout_concurrency == 0 {
+            return Err("host rollout concurrency must be non-zero".into());
         }
         if self.mode == Mode::MultiTenant && self.runtime != "runsc" {
             return Err("multi-tenant mode requires the runsc runtime".into());
@@ -190,11 +206,15 @@ async fn serve<F: FirewallApi>(
     if let Err(error) = volume_backup::write_marker(&config.standalone_dir) {
         tracing::warn!(%error, "volume backup support marker not written");
     }
+    if let Err(error) = exec::write_marker(&config.standalone_dir) {
+        tracing::warn!(%error, "container exec support marker not written");
+    }
     let mut runner = reconcile::Runner::new(config, docker, firewall, health::NetProber)?;
     tokio::pin!(shutdown);
     loop {
         runner.tick(Instant::now()).await;
         runner.tick_backups(Instant::now()).await;
+        runner.tick_execs(Instant::now()).await;
         tokio::select! {
             _ = &mut shutdown => return Ok(()),
             _ = tokio::time::sleep(interval) => {}
@@ -220,6 +240,8 @@ pub mod tests {
             reconcile_interval: Duration::from_secs(2),
             pull_timeout: Duration::from_secs(600),
             stop_grace: Duration::from_secs(10),
+            volume_stop_grace: Duration::from_secs(60),
+            host_rollout_concurrency: 4,
             manage_firewall: true,
             dns: vec![],
             gateway_map_dir: None,

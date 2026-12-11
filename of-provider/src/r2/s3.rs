@@ -32,7 +32,7 @@ use quick_xml::de::from_str as xml_from_str;
 use reqwest::header::HeaderMap;
 use reqwest::Client;
 use serde::Deserialize;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -121,7 +121,153 @@ pub struct S3R2Provider {
     /// key on `complete()`, so the backend remembers the key supplied at
     /// create (same model as workerd/R2, where the upload session owns
     /// it). Keys are never written to object metadata.
-    multipart_ssec: Arc<Mutex<BTreeMap<String, R2SsecKey>>>,
+    upload_keys: Arc<SsecUploadKeys>,
+}
+
+/// Default number of SSE-C multipart keys remembered per bucket owner.
+pub const DEFAULT_SSEC_UPLOADS_PER_OWNER: usize = 1024;
+
+/// How often a remember call also drops expired keys of every owner,
+/// so owners that stop sending requests do not keep stale entries.
+const SSEC_SWEEP_INTERVAL_MS: i64 = 60_000;
+
+/// Remembered SSE-C keys for unfinished multipart uploads, partitioned
+/// by bucket owner (tenant id).
+///
+/// Each owner has its own cap; when an owner is at the cap, its own
+/// oldest upload key is dropped, never another owner's. A key is
+/// released when its upload completes or is aborted, and is dropped
+/// once the upload's multipart horizon has passed (the backend
+/// lifecycle rule reaps the upload itself at that point). The store is
+/// independent of any one client, so a cached client can be replaced
+/// or dropped without losing keys for uploads still in flight.
+pub struct SsecUploadKeys {
+    per_owner_cap: usize,
+    state: Mutex<SsecUploadKeysState>,
+}
+
+#[derive(Default)]
+struct SsecUploadKeysState {
+    /// owner -> (bucket, upload id) -> key.
+    owners: HashMap<String, BTreeMap<(String, String), RememberedKey>>,
+    next_sweep_ms: i64,
+}
+
+struct RememberedKey {
+    key: R2SsecKey,
+    expires_at_ms: i64,
+}
+
+impl fmt::Debug for SsecUploadKeys {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SsecUploadKeys")
+            .field("per_owner_cap", &self.per_owner_cap)
+            .field("len", &self.len())
+            .finish()
+    }
+}
+
+impl Default for SsecUploadKeys {
+    fn default() -> Self {
+        Self::new(DEFAULT_SSEC_UPLOADS_PER_OWNER)
+    }
+}
+
+impl SsecUploadKeys {
+    /// Store that remembers at most `per_owner_cap` keys per owner.
+    pub fn new(per_owner_cap: usize) -> Self {
+        Self {
+            per_owner_cap: per_owner_cap.max(1),
+            state: Mutex::default(),
+        }
+    }
+
+    fn state(&self) -> std::sync::MutexGuard<'_, SsecUploadKeysState> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Remember `key` for `upload_id` until `expires_at_ms`.
+    pub fn remember(
+        &self,
+        owner: &str,
+        bucket: &str,
+        upload_id: &str,
+        key: R2SsecKey,
+        expires_at_ms: i64,
+        now_ms: i64,
+    ) {
+        let mut state = self.state();
+        if now_ms >= state.next_sweep_ms {
+            state.owners.retain(|_, uploads| {
+                uploads.retain(|_, k| k.expires_at_ms > now_ms);
+                !uploads.is_empty()
+            });
+            state.next_sweep_ms = now_ms.saturating_add(SSEC_SWEEP_INTERVAL_MS);
+        }
+        let uploads = state.owners.entry(owner.to_string()).or_default();
+        uploads.retain(|_, k| k.expires_at_ms > now_ms);
+        let id = (bucket.to_string(), upload_id.to_string());
+        while uploads.len() >= self.per_owner_cap && !uploads.contains_key(&id) {
+            let oldest = uploads
+                .iter()
+                .min_by_key(|(_, k)| k.expires_at_ms)
+                .map(|(id, _)| id.clone());
+            match oldest {
+                Some(oldest) => uploads.remove(&oldest),
+                None => break,
+            };
+        }
+        uploads.insert(id, RememberedKey { key, expires_at_ms });
+    }
+
+    /// The key remembered for `upload_id`, unless it has expired.
+    pub fn get(
+        &self,
+        owner: &str,
+        bucket: &str,
+        upload_id: &str,
+        now_ms: i64,
+    ) -> Option<R2SsecKey> {
+        let mut state = self.state();
+        let uploads = state.owners.get_mut(owner)?;
+        let id = (bucket.to_string(), upload_id.to_string());
+        let remembered = uploads.get(&id)?;
+        if remembered.expires_at_ms > now_ms {
+            return Some(remembered.key.clone());
+        }
+        uploads.remove(&id);
+        if uploads.is_empty() {
+            state.owners.remove(owner);
+        }
+        None
+    }
+
+    /// Release the key for a completed or aborted upload.
+    pub fn forget(&self, owner: &str, bucket: &str, upload_id: &str) {
+        let mut state = self.state();
+        let Some(uploads) = state.owners.get_mut(owner) else {
+            return;
+        };
+        uploads.remove(&(bucket.to_string(), upload_id.to_string()));
+        if uploads.is_empty() {
+            state.owners.remove(owner);
+        }
+    }
+
+    /// Number of remembered keys across all owners.
+    pub fn len(&self) -> usize {
+        self.state().owners.values().map(BTreeMap::len).sum()
+    }
+
+    /// Number of remembered keys for one owner.
+    pub fn owner_len(&self, owner: &str) -> usize {
+        self.state().owners.get(owner).map_or(0, BTreeMap::len)
+    }
+
+    /// True when no key is remembered.
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
 }
 
 /// S3 SSE-C headers for a request that must present the customer key.
@@ -187,7 +333,7 @@ impl S3R2Provider {
             client,
             config,
             signer,
-            multipart_ssec: Arc::default(),
+            upload_keys: Arc::default(),
         }
     }
 
@@ -228,23 +374,27 @@ impl S3R2Provider {
         self.config.max_object_bytes
     }
 
-    pub(crate) fn retain_uploads_from(&mut self, previous: &Self) {
-        self.multipart_ssec = previous.multipart_ssec.clone();
+    /// Share one SSE-C upload key store between providers (mounted
+    /// buckets use one store for every cached client).
+    pub fn with_upload_keys(mut self, upload_keys: Arc<SsecUploadKeys>) -> Self {
+        self.upload_keys = upload_keys;
+        self
     }
-    pub(crate) fn has_encrypted_uploads(&self) -> bool {
-        !self
-            .multipart_ssec
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .is_empty()
+
+    /// SSE-C upload key store this provider uses.
+    pub fn upload_keys(&self) -> &Arc<SsecUploadKeys> {
+        &self.upload_keys
+    }
+
+    /// Owner and bucket an upload key is filed under.
+    fn upload_scope(ctx: &BindingContext) -> (&str, &str) {
+        (ctx.tenant_id(), ctx.resource().resource_id())
     }
 
     /// Drop the remembered SSE-C key for a consumed/aborted upload.
-    fn forget_upload_key(&self, upload_id: &str) {
-        self.multipart_ssec
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(upload_id);
+    fn forget_upload_key(&self, ctx: &BindingContext, upload_id: &str) {
+        let (owner, bucket) = Self::upload_scope(ctx);
+        self.upload_keys.forget(owner, bucket, upload_id);
     }
 
     fn physical_key(&self, ctx: &BindingContext, logical: &str) -> String {
@@ -1401,15 +1551,22 @@ impl R2Provider for S3R2Provider {
         if parsed.upload_id.is_empty() {
             return Err(ProviderError::R2ProviderUnavailable(None));
         }
+        let now = now_ms();
+        let expires_at_ms = now + self.config.multipart_ttl_ms;
         if let Some(ssec) = &options.ssec_key {
-            self.multipart_ssec
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .insert(parsed.upload_id.clone(), ssec.clone());
+            let (owner, bucket) = Self::upload_scope(ctx);
+            self.upload_keys.remember(
+                owner,
+                bucket,
+                &parsed.upload_id,
+                ssec.clone(),
+                expires_at_ms,
+                now,
+            );
         }
         Ok(MultipartCreateResult {
             upload_id: parsed.upload_id,
-            expires_at_ms: now_ms() + self.config.multipart_ttl_ms,
+            expires_at_ms,
         })
     }
 
@@ -1499,12 +1656,10 @@ impl R2Provider for S3R2Provider {
         let physical = self.checked_physical_key(ctx, key)?;
         // The Workers API supplies no key on complete(); reuse the key
         // remembered at create for this upload session.
-        let ssec = self
-            .multipart_ssec
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(upload_id)
-            .cloned();
+        let ssec = {
+            let (owner, bucket) = Self::upload_scope(ctx);
+            self.upload_keys.get(owner, bucket, upload_id, now_ms())
+        };
         let ssec = ssec.as_ref();
         // Upstream parity: every listed part must EXIST and its etag
         // must match the etag S3 recorded at UploadPart (S3 itself does
@@ -1523,7 +1678,7 @@ impl R2Provider for S3R2Provider {
                 let out = self
                     .confirm_committed_retry(ctx, &physical, key, &expected_etag, ssec)
                     .await;
-                self.forget_upload_key(upload_id);
+                self.forget_upload_key(ctx, upload_id);
                 return out;
             }
             Err(e) => return Err(e),
@@ -1638,7 +1793,7 @@ impl R2Provider for S3R2Provider {
                 let out = self
                     .confirm_committed_retry(ctx, &physical, key, &expected_etag, ssec)
                     .await;
-                self.forget_upload_key(upload_id);
+                self.forget_upload_key(ctx, upload_id);
                 out
             } else if matches!(classified, ProviderError::R2MultipartInvalid) {
                 Err(ProviderError::R2MultipartInvalid)
@@ -1684,7 +1839,7 @@ impl R2Provider for S3R2Provider {
                     return Err(ProviderError::R2ResultUnknown(None));
                 }
                 let committed = self.decode_head(key, &headers, None)?.completed_multipart();
-                self.forget_upload_key(upload_id);
+                self.forget_upload_key(ctx, upload_id);
                 Ok(Some(committed))
             }
             None => Err(ProviderError::R2ResultUnknown(None)),
@@ -1711,14 +1866,14 @@ impl R2Provider for S3R2Provider {
         };
         let response = self.send(req, ctx.remaining()).await?;
         if response.status().as_u16() == 204 {
-            self.forget_upload_key(upload_id);
+            self.forget_upload_key(ctx, upload_id);
             return Ok(());
         }
         // 404 is `NoSuchUpload` (typed invalid) OR `NoSuchBucket`
         // (auth/binding) — the body's `<Code>` decides inside s3_error.
         let err = self.s3_error(response, ctx.remaining()).await;
         if matches!(err, ProviderError::R2MultipartInvalid) {
-            self.forget_upload_key(upload_id);
+            self.forget_upload_key(ctx, upload_id);
         }
         Err(err)
     }
@@ -1757,8 +1912,14 @@ impl S3R2Provider {
         // Abort unfinished multipart uploads under the prefix — they
         // hold real storage bytes and are keyed under the same physical
         // prefix (ListMultipartUploads prefix filter).
-        self.purge_multipart_uploads(&physical_prefix, max_objects, deadline)
-            .await?;
+        self.purge_multipart_uploads(
+            tenant_id,
+            bucket_name,
+            &physical_prefix,
+            max_objects,
+            deadline,
+        )
+        .await?;
 
         #[derive(Deserialize)]
         struct ListBucketResult {
@@ -1923,6 +2084,8 @@ impl S3R2Provider {
     /// prefix — bounded by `cap`; a leftover upload means incomplete.
     async fn purge_multipart_uploads(
         &self,
+        tenant_id: &str,
+        bucket_name: &str,
         physical_prefix: &str,
         cap: usize,
         deadline: Duration,
@@ -2000,7 +2163,8 @@ impl S3R2Provider {
                 if !(response.status().is_success() || response.status().as_u16() == 404) {
                     return Err(self.s3_error(response, deadline).await);
                 }
-                self.forget_upload_key(&upload.upload_id);
+                self.upload_keys
+                    .forget(tenant_id, bucket_name, &upload.upload_id);
                 aborted += 1;
             }
             if !page.truncated {
@@ -2060,5 +2224,60 @@ mod ssec_tests {
         );
         assert_eq!(classify_ssec_failure(500, Some(&key)), None);
         assert_eq!(classify_ssec_failure(400, None), None);
+    }
+
+    fn key(byte: u8) -> R2SsecKey {
+        R2SsecKey::parse(&format!("{byte:02x}").repeat(32)).unwrap()
+    }
+
+    #[test]
+    fn many_upload_keys_from_one_owner_leave_other_owners_alone() {
+        let store = SsecUploadKeys::new(16);
+        store.remember("owner-b", "bucket", "up-b", key(0xbb), 10_000, 0);
+        for i in 0..5_000u32 {
+            let k = key((i % 200) as u8);
+            store.remember("owner-a", "bucket", &format!("up-{i}"), k, 10_000, 0);
+        }
+        assert_eq!(store.owner_len("owner-a"), 16);
+        assert_eq!(store.owner_len("owner-b"), 1);
+        assert_eq!(store.get("owner-b", "bucket", "up-b", 1), Some(key(0xbb)));
+        // The owner's own newest uploads are the ones kept.
+        assert!(store.get("owner-a", "bucket", "up-4999", 1).is_some());
+        assert!(store.get("owner-a", "bucket", "up-0", 1).is_none());
+    }
+
+    #[test]
+    fn upload_keys_are_scoped_by_owner_and_bucket() {
+        let store = SsecUploadKeys::new(16);
+        store.remember("owner-a", "bucket", "up", key(1), 10_000, 0);
+        assert!(store.get("owner-b", "bucket", "up", 1).is_none());
+        assert!(store.get("owner-a", "other", "up", 1).is_none());
+        assert_eq!(store.get("owner-a", "bucket", "up", 1), Some(key(1)));
+    }
+
+    #[test]
+    fn upload_keys_are_released_on_forget_and_after_expiry() {
+        let store = SsecUploadKeys::new(16);
+        store.remember("owner-a", "bucket", "done", key(1), 10_000, 0);
+        store.forget("owner-a", "bucket", "done");
+        assert!(store.is_empty());
+
+        store.remember("owner-a", "bucket", "stale", key(2), 100, 0);
+        assert!(store.get("owner-a", "bucket", "stale", 100).is_none());
+        assert!(store.is_empty());
+
+        // Expired keys of an owner that went quiet are swept by later
+        // activity from anyone.
+        store.remember("owner-a", "bucket", "quiet", key(3), 100, 0);
+        store.remember(
+            "owner-b",
+            "bucket",
+            "fresh",
+            key(4),
+            SSEC_SWEEP_INTERVAL_MS * 3,
+            SSEC_SWEEP_INTERVAL_MS * 2,
+        );
+        assert_eq!(store.owner_len("owner-a"), 0);
+        assert_eq!(store.len(), 1);
     }
 }

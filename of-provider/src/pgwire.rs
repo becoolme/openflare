@@ -122,31 +122,74 @@ pub struct Ready {
     pub errored: bool,
 }
 
+fn allow_private_pg_origin() -> bool {
+    std::env::var("OF_ALLOW_PRIVATE_PG_ORIGIN")
+        .ok()
+        .as_deref()
+        == Some("1")
+}
+
+async fn dial_tcp(host: &str, port: u16, enforce_public: bool) -> Result<TcpStream, WireError> {
+    if enforce_public && !allow_private_pg_origin() {
+        let addrs = crate::egress_guard::resolve_public_tcp(host, port)
+            .await
+            .map_err(|_| WireError::Connect)?;
+        let mut last_err = None;
+        for addr in addrs {
+            match TcpStream::connect(addr).await {
+                Ok(sock) => return Ok(sock),
+                Err(e) => last_err = Some(e),
+            }
+        }
+        let _ = last_err;
+        return Err(WireError::Connect);
+    }
+    TcpStream::connect((host, port))
+        .await
+        .map_err(|_| WireError::Connect)
+}
+
 /// Connect + authenticate, bounded by `timeout` for the whole
 /// connect→`ReadyForQuery` phase. The deadline is what keeps a stalled or
 /// silent upstream from pinning a session slot forever.
 pub async fn connect(tcp: &PgTcpCredential, timeout: Duration) -> Result<PgConn, WireError> {
-    match tokio::time::timeout(timeout, connect_inner(tcp)).await {
+    connect_with_policy(tcp, timeout, true).await
+}
+
+#[cfg(test)]
+pub(crate) async fn connect_unrestricted_for_test(
+    tcp: &PgTcpCredential,
+    timeout: Duration,
+) -> Result<PgConn, WireError> {
+    connect_with_policy(tcp, timeout, false).await
+}
+
+async fn connect_with_policy(
+    tcp: &PgTcpCredential,
+    timeout: Duration,
+    enforce_public: bool,
+) -> Result<PgConn, WireError> {
+    match tokio::time::timeout(timeout, connect_inner(tcp, enforce_public)).await {
         Ok(result) => result,
         Err(_) => Err(WireError::Connect),
     }
 }
 
-async fn connect_inner(tcp: &PgTcpCredential) -> Result<PgConn, WireError> {
+async fn connect_inner(tcp: &PgTcpCredential, enforce_public: bool) -> Result<PgConn, WireError> {
     match tcp.sslmode.unwrap_or(SslMode::Prefer) {
-        SslMode::Disable => connect_plain(tcp).await,
-        SslMode::Allow => match connect_plain(tcp).await {
+        SslMode::Disable => connect_plain(tcp, enforce_public).await,
+        SslMode::Allow => match connect_plain(tcp, enforce_public).await {
             Ok(conn) => Ok(conn),
             // libpq `allow`: a failed plaintext attempt falls back to
             // SSL. The retry is encryption-only — libpq's rootcert
             // upgrade applies to `require` alone.
-            Err(_) => connect_ssl(tcp, Verify::EncryptionOnly, true)
+            Err(_) => connect_ssl(tcp, Verify::EncryptionOnly, true, enforce_public)
                 .await
                 .map_err(|f| f.error),
         },
-        SslMode::Prefer => match connect_ssl(tcp, Verify::EncryptionOnly, false).await {
+        SslMode::Prefer => match connect_ssl(tcp, Verify::EncryptionOnly, false, enforce_public).await {
             Ok(conn) => Ok(conn),
-            Err(f) if f.retry_plaintext => connect_plain(tcp).await,
+            Err(f) if f.retry_plaintext => connect_plain(tcp, enforce_public).await,
             Err(f) => Err(f.error),
         },
         SslMode::Require => {
@@ -160,12 +203,14 @@ async fn connect_inner(tcp: &PgTcpCredential) -> Result<PgConn, WireError> {
             } else {
                 Verify::EncryptionOnly
             };
-            connect_ssl(tcp, verify, true).await.map_err(|f| f.error)
+            connect_ssl(tcp, verify, true, enforce_public)
+                .await
+                .map_err(|f| f.error)
         }
-        SslMode::VerifyCa => connect_ssl(tcp, Verify::CaChain, true)
+        SslMode::VerifyCa => connect_ssl(tcp, Verify::CaChain, true, enforce_public)
             .await
             .map_err(|f| f.error),
-        SslMode::VerifyFull => connect_ssl(tcp, Verify::CaChainHostname, true)
+        SslMode::VerifyFull => connect_ssl(tcp, Verify::CaChainHostname, true, enforce_public)
             .await
             .map_err(|f| f.error),
     }
@@ -173,10 +218,8 @@ async fn connect_inner(tcp: &PgTcpCredential) -> Result<PgConn, WireError> {
 
 /// Plaintext startup — no SSLRequest is ever sent (`sslmode=disable`,
 /// or the documented fallbacks of `prefer`/`allow`).
-async fn connect_plain(tcp: &PgTcpCredential) -> Result<PgConn, WireError> {
-    let sock = TcpStream::connect((tcp.host.as_str(), tcp.port))
-        .await
-        .map_err(|_| WireError::Connect)?;
+async fn connect_plain(tcp: &PgTcpCredential, enforce_public: bool) -> Result<PgConn, WireError> {
+    let sock = dial_tcp(tcp.host.as_str(), tcp.port, enforce_public).await?;
     let _ = sock.set_nodelay(true);
     finish_handshake(UpstreamStream::Plain(sock), tcp).await
 }
@@ -235,12 +278,13 @@ async fn connect_ssl(
     tcp: &PgTcpCredential,
     verify: Verify,
     tls_required: bool,
+    enforce_public: bool,
 ) -> Result<PgConn, NegFail> {
     // A TCP dial failure is terminal for both postures — the plaintext
     // retry of `prefer` cannot out-dial it either.
-    let mut sock = TcpStream::connect((tcp.host.as_str(), tcp.port))
+    let mut sock = dial_tcp(tcp.host.as_str(), tcp.port, enforce_public)
         .await
-        .map_err(|_| NegFail::terminal(WireError::Connect))?;
+        .map_err(NegFail::terminal)?;
     let _ = sock.set_nodelay(true);
     let mut frame = Vec::with_capacity(8);
     frame.extend_from_slice(&8u32.to_be_bytes());
@@ -1452,7 +1496,7 @@ mod tests {
     }
 
     async fn try_connect(tcp: &PgTcpCredential) -> Result<PgConn, WireError> {
-        connect(tcp, Duration::from_secs(5)).await
+        connect_with_policy(tcp, Duration::from_secs(5), false).await
     }
 
     /// `unwrap_err` without a `Debug` bound on the connection.
@@ -1719,5 +1763,36 @@ mod tests {
             .expect("query over TLS");
         assert_eq!(ready.status, b'I');
         assert!(!ready.errored);
+    }
+
+    #[tokio::test]
+    async fn connect_rejects_loopback_imds_and_private_hosts_before_dial() {
+        let canary = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = canary.local_addr().unwrap().port();
+        let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let hits_bg = Arc::clone(&hits);
+        let bg = tokio::spawn(async move {
+            while let Ok((_sock, _)) = canary.accept().await {
+                hits_bg.fetch_add(1, Ordering::SeqCst);
+            }
+        });
+
+        for host in ["127.0.0.1", "localhost", "::1", "169.254.169.254", "10.0.0.1"] {
+            let mut c = cred(port, Some(SslMode::Disable), None);
+            c.host = host.to_string();
+            let err = connect(&c, Duration::from_millis(500)).await.err();
+            assert_eq!(
+                err,
+                Some(WireError::Connect),
+                "expected egress denial for {host}"
+            );
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        bg.abort();
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            0,
+            "loopback canary must receive zero TCP connections"
+        );
     }
 }

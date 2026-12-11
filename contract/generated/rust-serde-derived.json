@@ -1,7 +1,7 @@
 {
   "schemaVersion": 1,
   "source": "snapshot-protocol/src/compute_desired.rs",
-  "sourceSha256": "2d7c259491ec23c85e413f522e4911c19d3dd6c62b42f994ce386668ccd9aecf",
+  "sourceSha256": "d0239bc5fcc620548d9670a88bac3d5c75bdf850a3e42928e7e189e3502fc67d",
   "structs": [
     {
       "name": "AiBinding",
@@ -1431,6 +1431,37 @@
       ]
     },
     {
+      "name": "JsonBinding",
+      "fields": [
+        {
+          "name": "name",
+          "wireName": "name",
+          "type": "String",
+          "optional": false,
+          "serde": {
+            "renames": [],
+            "defaults": false,
+            "skipSerializingIf": [],
+            "denyUnknownFields": false,
+            "tag": null
+          }
+        },
+        {
+          "name": "value",
+          "wireName": "value",
+          "type": "String",
+          "optional": false,
+          "serde": {
+            "renames": [],
+            "defaults": false,
+            "skipSerializingIf": [],
+            "denyUnknownFields": false,
+            "tag": null
+          }
+        }
+      ]
+    },
+    {
       "name": "K2Binding",
       "fields": [
         {
@@ -1600,6 +1631,21 @@
             "renames": [],
             "defaults": false,
             "skipSerializingIf": [],
+            "denyUnknownFields": false,
+            "tag": null
+          }
+        },
+        {
+          "name": "traffic_analytics",
+          "wireName": "trafficAnalytics",
+          "type": "Option<TrafficAnalyticsDesired>",
+          "optional": true,
+          "serde": {
+            "renames": [],
+            "defaults": true,
+            "skipSerializingIf": [
+              "Option::is_none"
+            ],
             "denyUnknownFields": false,
             "tag": null
           }
@@ -2569,6 +2615,24 @@
       ]
     },
     {
+      "name": "TrafficAnalyticsDesired",
+      "fields": [
+        {
+          "name": "collect_paths",
+          "wireName": "collectPaths",
+          "type": "bool",
+          "optional": false,
+          "serde": {
+            "renames": [],
+            "defaults": true,
+            "skipSerializingIf": [],
+            "denyUnknownFields": false,
+            "tag": null
+          }
+        }
+      ]
+    },
+    {
       "name": "UnsafeEvalBinding",
       "fields": [
         {
@@ -3272,6 +3336,7 @@
           "Option::is_none",
           "Option::is_none",
           "Option::is_none",
+          "Option::is_none",
           "String::is_empty",
           "String::is_empty"
         ],
@@ -3281,6 +3346,7 @@
       "name": "BindingDesired",
       "variants": [
         "Var",
+        "Json",
         "Secret",
         "Kv",
         "R2",
@@ -3409,6 +3475,7 @@
         "Identifier",
         "WorkerName",
         "BindingName",
+        "JsonBinding",
         "Hostname",
         "Duplicate",
         "Digest",

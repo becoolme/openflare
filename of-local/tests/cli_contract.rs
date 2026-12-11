@@ -1,0 +1,847 @@
+//! CLI contract tests: the generated docs catalog and the cross-command
+//! behaviour rules from the CLI audit (issue #328).
+
+use of_local::plane::{save_config, PlaneConfig, PlaneProfile};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output, Stdio};
+
+use of_local::{InitParams, OfLocal};
+
+fn of() -> &'static str {
+    env!("CARGO_BIN_EXE_of")
+}
+
+struct Sandbox {
+    dir: tempfile::TempDir,
+}
+
+impl Sandbox {
+    fn new() -> Self {
+        Self {
+            dir: tempfile::tempdir().expect("tempdir"),
+        }
+    }
+
+    fn path(&self) -> &Path {
+        self.dir.path()
+    }
+
+    fn config_home(&self) -> PathBuf {
+        self.path().join("config")
+    }
+
+    fn worker(&self, name: &str, main: &str, main_body: &str) -> PathBuf {
+        let dir = self.path().join(name);
+        std::fs::create_dir_all(&dir).expect("worker dir");
+        std::fs::write(
+            dir.join("of.toml"),
+            format!(
+                "name = \"{name}\"\nmainModule = \"{main}\"\ncompatibilityDate = \"2024-09-25\"\n"
+            ),
+        )
+        .expect("of.toml");
+        if !main_body.is_empty() {
+            std::fs::write(dir.join(main), main_body).expect("main module");
+        }
+        dir
+    }
+}
+
+fn run(args: &[String], envs: &[(&str, &Path)]) -> Output {
+    let mut command = Command::new(of());
+    command.args(args).stdin(Stdio::null());
+    command.env(
+        "OF_CONFIG_HOME",
+        envs.first().map(|(_, p)| *p).unwrap_or(Path::new("")),
+    );
+    for (key, value) in envs {
+        command.env(key, value);
+    }
+    command.output().expect("run of")
+}
+
+fn run_with_config(sandbox: &Sandbox, args: &[String], stdin: &[u8]) -> Output {
+    use std::io::Write;
+    let mut child = Command::new(of())
+        .args(args)
+        .env("OF_CONFIG_HOME", sandbox.config_home())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn of");
+    child
+        .stdin
+        .as_mut()
+        .expect("stdin")
+        .write_all(stdin)
+        .expect("write stdin");
+    child.wait_with_output().expect("wait of")
+}
+
+fn text(bytes: &[u8]) -> String {
+    String::from_utf8_lossy(bytes).into_owned()
+}
+
+fn catalog_json(sandbox: &Sandbox) -> serde_json::Value {
+    let out = run(
+        &["__catalog".into(), "--json".into()],
+        &[("OF_CONFIG_HOME", sandbox.path())],
+    );
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    serde_json::from_slice(&out.stdout).expect("catalog JSON")
+}
+
+const BEGIN: &str = "<!-- BEGIN OF CLI CATALOG -->";
+const END: &str = "<!-- END OF CLI CATALOG -->";
+
+#[test]
+fn catalog_is_a_single_json_document() {
+    let sandbox = Sandbox::new();
+    let catalog = catalog_json(&sandbox);
+    assert_eq!(catalog["schemaVersion"], 1);
+    let commands = catalog["commands"].as_array().expect("commands");
+    assert!(commands.len() > 100, "catalog is suspiciously small");
+    for command in commands {
+        assert!(command["command"].as_str().is_some());
+        assert!(command["path"]
+            .as_array()
+            .is_some_and(|path| !path.is_empty()));
+        assert!(command["flags"].is_array());
+    }
+}
+
+#[test]
+fn docs_catalog_matches_the_binary() {
+    let out = run(
+        &["__catalog".into(), "--markdown".into()],
+        &[("OF_CONFIG_HOME", Path::new(""))],
+    );
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    let generated = text(&out.stdout);
+    let docs = include_str!("../../docs/cli-reference.md");
+    let start = docs.find(BEGIN).expect("begin marker in docs");
+    let end = docs.find(END).expect("end marker in docs") + END.len();
+    assert_eq!(
+        &docs[start..end],
+        generated.trim_end(),
+        "docs/cli-reference.md is stale; regenerate the catalog with \
+         `cargo run -p of-local --bin of -- __catalog --markdown`"
+    );
+}
+
+#[test]
+fn catalog_documents_resource_and_control_plane_flags() {
+    let sandbox = Sandbox::new();
+    let catalog = catalog_json(&sandbox);
+    let commands = catalog["commands"].as_array().expect("commands");
+    let expected: &[(&str, &[&str])] = &[
+        ("kv namespace delete", &["--profile", "--yes"]),
+        ("r2 bucket delete", &["--wait-ms", "--profile", "--yes"]),
+        ("d1 delete", &["--wait-ms", "--profile", "--yes"]),
+        (
+            "queues create",
+            &[
+                "--delivery-delay-seconds",
+                "--delivery-delay-secs",
+                "--profile",
+            ],
+        ),
+        ("vectorize delete", &["--wait-ms", "--profile", "--yes"]),
+        (
+            "workflows upsert",
+            &[
+                "--worker",
+                "--class-name",
+                "--binding",
+                "--limits-steps",
+                "--script-name",
+                "--profile",
+            ],
+        ),
+        (
+            "durable-objects transfer",
+            &[
+                "--worker",
+                "--from-script",
+                "--from",
+                "--to",
+                "--profile",
+                "--yes",
+            ],
+        ),
+        (
+            "hyperdrive create",
+            &["--origin", "--user", "--no-caching", "--profile"],
+        ),
+        (
+            "pg update",
+            &[
+                "--endpoint",
+                "--tenant-slug",
+                "--read-only",
+                "--read-write",
+                "--profile",
+            ],
+        ),
+        ("containers templates", &["--profile"]),
+        ("containers builds", &["--limit", "--profile"]),
+        ("containers builds logs", &["--follow", "--profile"]),
+        ("containers build-env list", &["--profile"]),
+        ("containers build-env set", &["--profile", "--secret"]),
+        ("containers build-env delete", &["--profile", "--yes"]),
+        (
+            "containers source connect",
+            &[
+                "--installation",
+                "--repo",
+                "--branch",
+                "--root",
+                "--dockerfile",
+                "--target",
+                "--build-arg",
+                "--profile",
+            ],
+        ),
+        ("containers source show", &["--profile"]),
+        ("containers source disconnect", &["--profile"]),
+    ];
+    for (command, flags) in expected {
+        let spec = commands
+            .iter()
+            .find(|entry| entry["command"] == *command)
+            .unwrap_or_else(|| panic!("{command} missing from catalog"));
+        let names: Vec<&str> = spec["flags"]
+            .as_array()
+            .expect("flags")
+            .iter()
+            .filter_map(|flag| flag["name"].as_str())
+            .collect();
+        for flag in *flags {
+            assert!(
+                names.contains(flag),
+                "{command} does not document {flag}: {names:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn containers_help_lists_build_env_commands() {
+    let out = run(
+        &["containers".into(), "--help".into()],
+        &[("OF_CONFIG_HOME", Path::new(""))],
+    );
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    let help = text(&out.stdout);
+    for line in [
+        "of containers build-env list <name>",
+        "of containers build-env set <name> KEY=VALUE",
+        "of containers build-env set <name> KEY --secret",
+        "of containers build-env delete <name> KEY",
+    ] {
+        assert!(help.contains(line), "missing {line} in:\n{help}");
+    }
+}
+
+#[test]
+fn catalog_is_hidden_from_user_help() {
+    for args in [vec!["--help"], vec!["help", "--all"]] {
+        let out = run(
+            &args.into_iter().map(str::to_string).collect::<Vec<_>>(),
+            &[("OF_CONFIG_HOME", Path::new(""))],
+        );
+        assert!(out.status.success());
+        assert!(!text(&out.stdout).contains("__catalog"));
+    }
+}
+
+#[test]
+fn invalid_enum_values_fail_with_the_accepted_set() {
+    let sandbox = Sandbox::new();
+    let good = sandbox.worker("good", "main.js", "export default {}\n");
+    let missing_root = sandbox.path().join("missing-root");
+    let cases: Vec<(Vec<String>, &str)> = vec![
+        (
+            vec![
+                "init".into(),
+                "--root".into(),
+                sandbox.path().join("root").display().to_string(),
+                "--mode".into(),
+                "bogus".into(),
+            ],
+            "capnp|stub",
+        ),
+        (
+            vec![
+                "build".into(),
+                "--format".into(),
+                "bogus".into(),
+                good.display().to_string(),
+            ],
+            "openflare-artifact",
+        ),
+        (
+            vec![
+                "check".into(),
+                "--config-sandbox".into(),
+                "bogus".into(),
+                good.display().to_string(),
+            ],
+            "node|worker",
+        ),
+        (
+            vec![
+                "deploy".into(),
+                "--root".into(),
+                sandbox.path().join("root").display().to_string(),
+                "--config-sandbox".into(),
+                "bogus".into(),
+                good.display().to_string(),
+            ],
+            "node|worker",
+        ),
+        (
+            vec![
+                "logs".into(),
+                "--root".into(),
+                missing_root.display().to_string(),
+                "worker".into(),
+                "--level".into(),
+                "bogus".into(),
+            ],
+            "debug|info|log|warn|error|platform",
+        ),
+        (
+            vec![
+                "wfop".into(),
+                "--root".into(),
+                missing_root.display().to_string(),
+                "--worker".into(),
+                "w".into(),
+                "--workflow".into(),
+                "wf".into(),
+                "--op".into(),
+                "bogus".into(),
+            ],
+            "create|get|action|delete|sendEvent",
+        ),
+        (
+            vec![
+                "versions".into(),
+                "retention".into(),
+                "--root".into(),
+                missing_root.display().to_string(),
+                "--auto".into(),
+                "--no-auto".into(),
+            ],
+            "either --auto or --no-auto",
+        ),
+    ];
+    for (args, accepted) in cases {
+        let out = run_with_config(&sandbox, &args, b"");
+        assert!(
+            !out.status.success(),
+            "of {} unexpectedly succeeded",
+            args.join(" ")
+        );
+        let stderr = text(&out.stderr);
+        assert!(
+            stderr.contains(accepted),
+            "of {} did not list accepted values ({accepted}): {stderr}",
+            args.join(" ")
+        );
+    }
+}
+
+#[test]
+fn verification_commands_exit_non_zero_on_failure() {
+    let sandbox = Sandbox::new();
+    let bad_worker = sandbox.worker("bad", "missing.js", "");
+    let empty_file = sandbox.path().join("empty");
+    std::fs::write(&empty_file, b"").expect("empty file");
+    let empty_dir = sandbox.path().join("empty-artifact");
+    std::fs::create_dir_all(&empty_dir).expect("empty dir");
+    let missing_root = sandbox.path().join("missing-root");
+    let cases: Vec<Vec<String>> = vec![
+        vec!["check".into(), bad_worker.display().to_string()],
+        vec![
+            "artifact".into(),
+            "verify".into(),
+            empty_dir.display().to_string(),
+        ],
+        vec![
+            "doctor".into(),
+            "--root".into(),
+            missing_root.display().to_string(),
+        ],
+        vec![
+            "health".into(),
+            "--root".into(),
+            missing_root.display().to_string(),
+        ],
+        vec![
+            "probe".into(),
+            "--file".into(),
+            empty_file.display().to_string(),
+        ],
+        vec!["whoami".into()],
+    ];
+    for args in cases {
+        let out = run_with_config(&sandbox, &args, b"");
+        assert!(
+            !out.status.success(),
+            "verification command `of {}` unexpectedly succeeded",
+            args.join(" ")
+        );
+    }
+}
+
+#[test]
+fn json_mode_writes_one_json_document_to_stdout() {
+    let sandbox = Sandbox::new();
+    let missing_root = sandbox.path().join("missing-root");
+    let doctor = run_with_config(
+        &sandbox,
+        &[
+            "doctor".into(),
+            "--root".into(),
+            missing_root.display().to_string(),
+            "--json".into(),
+        ],
+        b"",
+    );
+    assert!(!doctor.status.success());
+    let report: serde_json::Value =
+        serde_json::from_slice(&doctor.stdout).expect("doctor stdout is one JSON document");
+    assert!(report.get("checks").is_some());
+    assert!(text(&doctor.stderr).contains("of: "));
+
+    let root = sandbox.path().join("root");
+    OfLocal::init(
+        &root,
+        &InitParams {
+            cell_id: "local".into(),
+            tenant_id: "local".into(),
+            facade_manifest: None,
+            facade_dist_root: None,
+            max_versions_per_worker: None,
+        },
+    )
+    .expect("init root");
+    for args in [
+        vec![
+            "versions".into(),
+            "prune".into(),
+            "--root".into(),
+            root.display().to_string(),
+            "--dry-run".into(),
+        ],
+        vec!["status".into(), "--root".into(), root.display().to_string()],
+        vec!["key".into(), "--root".into(), root.display().to_string()],
+    ] {
+        let out = run_with_config(&sandbox, &args, b"");
+        assert!(out.status.success(), "{}", text(&out.stderr));
+        let stdout = text(&out.stdout);
+        serde_json::from_str::<serde_json::Value>(&stdout).unwrap_or_else(|e| {
+            panic!(
+                "of {} stdout is not one JSON document: {e}\n{stdout}",
+                args.join(" ")
+            )
+        });
+    }
+}
+
+#[test]
+fn credentials_resolve_to_the_selected_profile_for_the_whole_invocation() {
+    let sandbox = Sandbox::new();
+    let config_home = sandbox.config_home();
+    let path = config_home.join("config.json");
+    let mut config = PlaneConfig {
+        current_profile: Some("alpha".into()),
+        ..PlaneConfig::default()
+    };
+    for (name, port) in [("alpha", 1u16), ("beta", 2)] {
+        config.profiles.insert(
+            name.into(),
+            PlaneProfile {
+                url: format!("http://127.0.0.1:{port}"),
+                token: format!("{name:0<32}"),
+                cell_id: Some("local".into()),
+                team_id: Some("local".into()),
+            },
+        );
+    }
+    save_config(&path, &config).expect("save profile config");
+    for (extra, expected, unexpected) in [
+        (vec!["--profile", "beta"], "127.0.0.1:2", "127.0.0.1:1"),
+        (vec![], "127.0.0.1:1", "127.0.0.1:2"),
+    ] {
+        let mut args = vec!["whoami".to_string()];
+        args.extend(extra.into_iter().map(str::to_string));
+        let out = run_with_config(&sandbox, &args, b"");
+        assert!(
+            !out.status.success(),
+            "whoami should not reach a closed port"
+        );
+        let stderr = text(&out.stderr);
+        assert!(
+            stderr.contains(expected) && !stderr.contains(unexpected),
+            "of {} selected the wrong profile: {stderr}",
+            args.join(" ")
+        );
+    }
+}
+
+#[test]
+fn destructive_commands_require_explicit_confirmation() {
+    let sandbox = Sandbox::new();
+    let catalog = catalog_json(&sandbox);
+    let commands: Vec<String> = catalog["commands"]
+        .as_array()
+        .expect("commands")
+        .iter()
+        .filter(|command| command["destructive"] == true)
+        .map(|command| command["command"].as_str().expect("command").to_string())
+        .collect();
+    assert!(
+        commands.len() >= 20,
+        "destructive catalog shrank unexpectedly"
+    );
+    for command in &commands {
+        let spec = catalog["commands"]
+            .as_array()
+            .expect("commands")
+            .iter()
+            .find(|entry| entry["command"] == command.as_str())
+            .expect("entry");
+        assert!(
+            spec["flags"]
+                .as_array()
+                .expect("flags")
+                .iter()
+                .any(|flag| flag["name"] == "--yes"),
+            "{command} does not advertise --yes"
+        );
+
+        let mut args: Vec<String> = command.split_whitespace().map(str::to_string).collect();
+        args.extend(["--profile".into(), "missing".into()]);
+        let out = run_with_config(&sandbox, &args, b"");
+        assert!(
+            !out.status.success(),
+            "destructive command `of {command}` succeeded without --yes"
+        );
+        let stderr = text(&out.stderr);
+        assert!(
+            stderr.contains("--yes") && stderr.contains(command),
+            "`of {command}` did not fail with a --yes hint: {stderr}"
+        );
+    }
+
+    let bypass: Vec<Vec<String>> = vec![
+        vec![
+            "delete".into(),
+            "--profile".into(),
+            "missing".into(),
+            "--worker".into(),
+            "w".into(),
+            "--yes".into(),
+        ],
+        vec![
+            "kv".into(),
+            "namespace".into(),
+            "delete".into(),
+            "n".into(),
+            "--profile".into(),
+            "missing".into(),
+            "--yes".into(),
+        ],
+        vec![
+            "versions".into(),
+            "prune".into(),
+            "--root".into(),
+            sandbox.path().join("missing-root").display().to_string(),
+            "--yes".into(),
+        ],
+        vec![
+            "secret".into(),
+            "rm".into(),
+            "--root".into(),
+            sandbox.path().join("missing-root").display().to_string(),
+            "ref".into(),
+            "--yes".into(),
+        ],
+        vec![
+            "d1".into(),
+            "time-travel".into(),
+            "db".into(),
+            "--at".into(),
+            "1".into(),
+            "--yes".into(),
+        ],
+    ];
+    for args in bypass {
+        let out = run_with_config(&sandbox, &args, b"");
+        assert!(
+            !out.status.success(),
+            "of {} should fail after confirmation",
+            args.join(" ")
+        );
+        assert!(
+            !text(&out.stderr).contains("is destructive; pass --yes"),
+            "of {} was still blocked after --yes: {}",
+            args.join(" "),
+            text(&out.stderr)
+        );
+    }
+
+    for args in [
+        vec![
+            "versions".into(),
+            "prune".into(),
+            "--root".into(),
+            sandbox.path().join("missing-root").display().to_string(),
+            "--dry-run".into(),
+        ],
+        vec![
+            "d1".into(),
+            "time-travel".into(),
+            "db".into(),
+            "--at".into(),
+            "1".into(),
+            "--dry-run".into(),
+        ],
+    ] {
+        let out = run_with_config(&sandbox, &args, b"");
+        assert!(
+            !text(&out.stderr).contains("is destructive; pass --yes"),
+            "dry-run `of {}` must not require --yes: {}",
+            args.join(" "),
+            text(&out.stderr)
+        );
+    }
+
+    let out = run_with_config(
+        &sandbox,
+        &[
+            "status".into(),
+            "--root".into(),
+            sandbox.path().join("missing-root").display().to_string(),
+            "--yes".into(),
+        ],
+        b"",
+    );
+    assert!(!out.status.success());
+    assert!(text(&out.stderr).contains("--yes only applies to destructive commands"));
+}
+
+/// Minimal plane stand-in: answers every request with 503 and records the
+/// request lines, so `of login --browser` stops at the health preflight
+/// (before any browser opens) and the test can see which origin it probed.
+fn unhealthy_plane() -> (String, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+    use std::io::{BufRead, BufReader, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+    let origin = format!("http://{}", listener.local_addr().expect("addr"));
+    let hits = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let seen = hits.clone();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { continue };
+            let mut line = String::new();
+            let _ = BufReader::new(&stream).read_line(&mut line);
+            seen.lock().unwrap().push(line.trim().to_string());
+            let _ = stream.write_all(
+                b"HTTP/1.1 503 Service Unavailable\r\ncontent-length: 0\r\nconnection: close\r\n\r\n",
+            );
+        }
+    });
+    (origin, hits)
+}
+
+fn browser_login(sandbox: &Sandbox, args: &[&str]) -> Output {
+    let mut command = Command::new(of());
+    command
+        .arg("login")
+        .arg("--browser")
+        .args(args)
+        .stdin(Stdio::null())
+        .env("OF_CONFIG_HOME", sandbox.config_home())
+        .env_remove("OF_PLANE_URL")
+        .env_remove("OF_CONSOLE_URL");
+    command.output().expect("run of login")
+}
+
+#[test]
+fn browser_login_defaults_the_plane_to_the_console_origin() {
+    let sandbox = Sandbox::new();
+    let (console, hits) = unhealthy_plane();
+    let output = browser_login(&sandbox, &["--console-url", &console]);
+    let stderr = text(&output.stderr);
+    assert!(!output.status.success(), "{stderr}");
+    assert!(
+        stderr.contains(&format!("Plane API: {console} (from console origin)")),
+        "{stderr}"
+    );
+    assert!(stderr.contains(&format!("plane at {console}")), "{stderr}");
+    assert!(
+        hits.lock()
+            .unwrap()
+            .iter()
+            .any(|l| l.starts_with("GET /healthz ")),
+        "preflight did not reach the console origin: {:?}",
+        hits.lock().unwrap()
+    );
+}
+
+#[test]
+fn browser_login_explicit_url_beats_the_console_origin() {
+    let sandbox = Sandbox::new();
+    let (console, console_hits) = unhealthy_plane();
+    let (plane, plane_hits) = unhealthy_plane();
+    let output = browser_login(&sandbox, &["--console-url", &console, "--url", &plane]);
+    let stderr = text(&output.stderr);
+    assert!(!output.status.success(), "{stderr}");
+    assert!(
+        stderr.contains(&format!("Plane API: {plane} (from --url)")),
+        "{stderr}"
+    );
+    assert!(
+        plane_hits
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|l| l.starts_with("GET /healthz ")),
+        "{stderr}"
+    );
+    assert!(
+        console_hits.lock().unwrap().is_empty(),
+        "console origin was probed despite --url"
+    );
+}
+
+/// Plane stand-in for `of deploy` against a worker that already exists.
+/// The worker lookup succeeds, and a create POST gets the real plane's
+/// answer for a duplicate (409 OF_WORKER_CONFLICT); everything else is a
+/// minimal success. Records `METHOD path` for every request.
+fn existing_worker_plane(
+    worker: &'static str,
+) -> (String, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+    use std::io::{BufRead, BufReader, Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+    let origin = format!("http://{}", listener.local_addr().expect("addr"));
+    let hits = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let seen = hits.clone();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { continue };
+            let mut reader = BufReader::new(stream.try_clone().expect("clone"));
+            let mut request_line = String::new();
+            if reader.read_line(&mut request_line).is_err() {
+                continue;
+            }
+            let mut content_length = 0usize;
+            loop {
+                let mut header = String::new();
+                if reader.read_line(&mut header).unwrap_or(0) == 0 || header.trim().is_empty() {
+                    break;
+                }
+                if let Some((k, v)) = header.split_once(':') {
+                    if k.eq_ignore_ascii_case("content-length") {
+                        content_length = v.trim().parse().unwrap_or(0);
+                    }
+                }
+            }
+            let mut body = vec![0u8; content_length];
+            let _ = reader.read_exact(&mut body);
+            let mut parts = request_line.split_whitespace();
+            let method = parts.next().unwrap_or("").to_string();
+            let path = parts
+                .next()
+                .unwrap_or("")
+                .split('?')
+                .next()
+                .unwrap_or("")
+                .to_string();
+            seen.lock().unwrap().push(format!("{method} {path}"));
+            let worker_path = format!("/api/v1/cells/local/teams/default/workers/{worker}");
+            let (status, payload) = if method == "GET" && path == worker_path {
+                (
+                    "200 OK",
+                    format!(
+                        r#"{{"data":{{"worker":{{"name":"{worker}","status":"ACTIVE","activeVersionId":null}},"hostnames":[],"versions":[]}}}}"#
+                    ),
+                )
+            } else if method == "POST" && path == "/api/v1/cells/local/workers" {
+                (
+                    "409 Conflict",
+                    r#"{"error":{"code":"OF_WORKER_CONFLICT","message":"Worker already exists"}}"#
+                        .to_string(),
+                )
+            } else if path.ends_with("/deploy-source") {
+                (
+                    "200 OK",
+                    r#"{"data":{"version":{"versionId":"v-redeploy"},"activated":true,"revision":2}}"#
+                        .to_string(),
+                )
+            } else {
+                ("200 OK", r#"{"data":{}}"#.to_string())
+            };
+            let _ = stream.write_all(
+                format!(
+                    "HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{payload}",
+                    payload.len()
+                )
+                .as_bytes(),
+            );
+        }
+    });
+    (origin, hits)
+}
+
+#[test]
+fn plane_deploy_redeploys_an_existing_worker_without_recreating_it() {
+    let sandbox = Sandbox::new();
+    let dir = sandbox.worker(
+        "redeploy-me",
+        "index.js",
+        "export default { fetch() { return new Response('ok') } }\n",
+    );
+    let token = sandbox.path().join("token");
+    std::fs::write(&token, "a".repeat(64)).expect("token");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&token, std::fs::Permissions::from_mode(0o600)).expect("chmod");
+    }
+    let (plane, hits) = existing_worker_plane("redeploy-me");
+    let output = Command::new(of())
+        .arg("deploy")
+        .args(["--site", &plane, "--cell", "local", "--team", "default"])
+        .arg("--token-file")
+        .arg(&token)
+        .arg(&dir)
+        .stdin(Stdio::null())
+        .env("OF_CONFIG_HOME", sandbox.config_home())
+        .env_remove("OF_PROFILE")
+        .env_remove("OF_PLANE_URL")
+        .output()
+        .expect("run of deploy");
+    let stderr = text(&output.stderr);
+    let requests = hits.lock().unwrap().clone();
+    assert!(
+        output.status.success(),
+        "redeploy failed: {stderr}\nrequests: {requests:?}"
+    );
+    assert!(
+        !requests
+            .iter()
+            .any(|r| r == "POST /api/v1/cells/local/workers"),
+        "redeploy tried to create the existing worker: {requests:?}"
+    );
+    assert!(
+        requests.iter().any(
+            |r| r == "POST /api/v1/cells/local/teams/default/workers/redeploy-me/deploy-source"
+        ),
+        "redeploy never uploaded a version: {requests:?}"
+    );
+}

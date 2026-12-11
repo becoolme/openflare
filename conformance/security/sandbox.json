@@ -1,0 +1,19 @@
+{
+  "schemaVersion": 1,
+  "network": {
+    "service": "outbound-network",
+    "allow": ["public"],
+    "deny": ["private", "local", "unix", "unix-abstract"],
+    "trustBrowserCas": true
+  },
+  "worker": {
+    "compatibilityDate": "2026-09-08",
+    "compatibilityFlags": [],
+    "quotas": {
+      "cpuMs": 5000,
+      "memoryMb": 256,
+      "subrequests": 0,
+      "outboundConnections": 0
+    }
+  }
+}

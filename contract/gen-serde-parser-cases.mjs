@@ -15,6 +15,7 @@ const variantTypes = {
   FlagshipBinding: 'flagship',
   HyperdriveBinding: 'hyperdrive',
   ImagesBinding: 'images',
+  JsonBinding: 'json',
   K2Binding: 'k2',
   KvBinding: 'kv',
   PgBinding: 'pg',

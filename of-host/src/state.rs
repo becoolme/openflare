@@ -164,9 +164,23 @@ impl TenantState {
             (Self::SwitchFailed, Transition::Ready) => Self::Ready,
             (Self::SwitchFailed, Transition::LaunchFailed) => Self::SwitchFailed,
             (Self::SwitchFailed, Transition::RetryBegin) => Self::Starting,
+            // The serving generation died (crash / lease-loss kill)
+            // while switch retries were latched — `on_tick` never
+            // retries from SwitchFailed, so the crash must land in
+            // Crashed (whose retry path relaunches the tenant).
+            (Self::SwitchFailed, Transition::Crash) => Self::Crashed,
             (Self::Crashed, Transition::LaunchFailed) => Self::Crashed,
             (Self::Crashed, Transition::RetryBegin) => Self::Starting,
             (Self::Crashed, Transition::CircuitTrip) => Self::CircuitOpen,
+            // A pending launch that completes AFTER the active
+            // generation crashed (or tripped the circuit) installed
+            // a proved-ready generation — Ready is the honest state.
+            // Without these edges the install's Ready transit was
+            // rejected and the tenant stuck in Crashed/CircuitOpen
+            // serving traffic (in the CircuitOpen variant with the
+            // cooldown already cleared, so it never fired again).
+            (Self::Crashed, Transition::Ready) => Self::Ready,
+            (Self::CircuitOpen, Transition::Ready) => Self::Ready,
             (Self::Waking, Transition::CircuitTrip) => Self::CircuitOpen,
             (Self::CircuitOpen, Transition::CooldownEnd) => Self::Starting,
             (Self::CircuitOpen, Transition::LaunchFailed) => Self::CircuitOpen,
@@ -235,8 +249,14 @@ mod tests {
             // W1-r2: Ready + drained-active + circuit trip = honest
             // outage, not a masked "Ready".
             (TenantState::Ready, CircuitTrip, CircuitOpen),
+            // A crash out of the latched switch-failed state relaunches.
+            (TenantState::SwitchFailed, Crash, Crashed),
             (Crashed, RetryBegin, Starting),
             (Crashed, CircuitTrip, CircuitOpen),
+            // A pending launch completing after a crash / circuit
+            // trip of the old generation installs — Ready is honest.
+            (Crashed, Transition::Ready, TenantState::Ready),
+            (CircuitOpen, Transition::Ready, TenantState::Ready),
             (CircuitOpen, CooldownEnd, Starting),
             (CircuitOpen, LaunchFailed, CircuitOpen),
             (TenantState::Ready, BeginDrain, Draining),
@@ -272,8 +292,9 @@ mod tests {
         assert!(TenantState::Ready.transition(Transition::Drained).is_err());
         assert!(TenantState::Ready.transition(ready).is_err());
         assert!(Starting.transition(Crash).is_err());
-        assert!(TenantState::Crashed.transition(ready).is_err());
-        assert!(TenantState::CircuitOpen.transition(ready).is_err());
+        // A second crash event with nothing serving is not a path.
+        assert!(TenantState::Crashed.transition(Crash).is_err());
+        assert!(TenantState::CircuitOpen.transition(Crash).is_err());
         assert!(Draining.transition(ready).is_err());
         assert!(Draining.transition(BeginDrain).is_err());
     }

@@ -1,0 +1,92 @@
+name: Soak growth harness
+
+# Nightly (and manual) long-run guard against unbounded resource growth:
+# runs the #[ignore]d `growth_soak` tests in of-metrics, of-sql,
+# of-provider and of-host, checks their sampled bounds (metrics series
+# per family, _of_dedup ledger, object-store segment/snapshot counts and
+# segment chain length, KV entry-file churn, relaunch spread), and
+# uploads the sample series as an artifact. See docs/soak.md.
+#
+# This is deliberately not part of ci.yml and is not a required check:
+# it only runs on the nightly schedule, on manual dispatch, and (in
+# quick mode) on pull requests that touch the harness itself, mirroring
+# runtime-bench.yml. A red nightly means a growth bound regressed; it
+# does not block merges.
+
+on:
+  schedule:
+    # Nightly 03:17 UTC, offset from the hourly workflows.
+    - cron: "17 3 * * *"
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "quick (small ops) or full (default scales)"
+        type: choice
+        options:
+          - full
+          - quick
+        default: full
+      ops:
+        description: "OF_SOAK_OPS override (blank = mode default)"
+        type: string
+        default: ""
+  pull_request:
+    paths:
+      - "scripts/soak/**"
+      - "scripts/soak.sh"
+      - "scripts/test/soak.test.mjs"
+      - ".github/workflows/soak.yml"
+      - "xtask/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: soak-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  soak:
+    name: Soak growth checks
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    env:
+      CARGO_INCREMENTAL: "0"
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-node@v5
+        with:
+          node-version: "24.22.1"
+
+      - name: Harness unit tests
+        run: node --test scripts/test/soak.test.mjs
+
+      - name: Run soak harness
+        env:
+          MODE: ${{ github.event_name == 'workflow_dispatch' && inputs.mode || (github.event_name == 'pull_request' && 'quick' || 'full') }}
+          OPS: ${{ github.event_name == 'workflow_dispatch' && inputs.ops || '' }}
+        run: |
+          set -euo pipefail
+          args=(--out soak-results)
+          if [ "$MODE" = "quick" ]; then
+            args+=(--quick)
+          fi
+          if [ -n "$OPS" ]; then
+            args+=(--ops "$OPS")
+          fi
+          scripts/soak.sh "${args[@]}"
+
+      - name: Upload soak report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: soak-growth-${{ github.run_id }}
+          path: soak-results/
+          if-no-files-found: ignore
+          retention-days: 30

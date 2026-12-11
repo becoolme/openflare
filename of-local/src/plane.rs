@@ -653,15 +653,37 @@ impl PlaneClient {
     /// authorized for this surface), and 404 (an older plane without the
     /// endpoint) that the error string only half preserves.
     pub async fn get_raw(&self, path: &str) -> Result<(u16, serde_json::Value, String), String> {
+        self.request_raw(reqwest::Method::GET, path, None, &[])
+            .await
+    }
+
+    pub async fn request_raw(
+        &self,
+        method: reqwest::Method,
+        path: &str,
+        body: Option<serde_json::Value>,
+        headers: &[(&str, &str)],
+    ) -> Result<(u16, serde_json::Value, String), String> {
         if !path.starts_with("/api/v1/") && path != "/healthz" {
             return Err("internal error: plane client path must stay under /api/v1/".into());
         }
         let url = format!("{}{path}", self.base);
-        let res = self
+        let mut req = self
             .http
-            .request(reqwest::Method::GET, &url)
+            .request(method, &url)
             .bearer_auth(&self.token)
-            .header("accept", "application/json")
+            .header("accept", "application/json");
+        for (name, value) in headers {
+            let name = reqwest::header::HeaderName::from_bytes(name.as_bytes())
+                .map_err(|_| "internal error: invalid plane request header name".to_string())?;
+            let value = reqwest::header::HeaderValue::from_str(value)
+                .map_err(|_| "plane revision header is not valid HTTP header text".to_string())?;
+            req = req.header(name, value);
+        }
+        if let Some(body) = body {
+            req = req.json(&body);
+        }
+        let res = req
             .send()
             .await
             .map_err(|e| format!("plane request failed: {e}"))?;

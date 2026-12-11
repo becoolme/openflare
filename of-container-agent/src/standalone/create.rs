@@ -34,8 +34,13 @@ pub struct InstancePlan<'a> {
     pub enforce_disk_quota: bool,
     pub dns: &'a [Ipv4Addr],
     /// Hash of the inputs that require a replacement when they change
-    /// (spec + resolved secret values), recorded as a label.
+    /// (spec + resolved secret values + host settings), recorded as a label.
     pub spec_hash: &'a str,
+    /// The same inputs with runtime/quota excluded; used after a restart to
+    /// distinguish a host-settings migration from a user deploy.
+    pub app_hash: &'a str,
+    /// Runtime/quota fingerprint used to create this instance.
+    pub host_hash: &'a str,
 }
 
 pub struct BuiltCreate {
@@ -91,6 +96,8 @@ pub fn build(plan: &InstancePlan<'_>, inputs: &Inputs) -> Result<BuiltCreate, St
         (naming::LABEL_DEPLOYMENT, spec.deployment_id.clone()),
         (naming::LABEL_REPLICA, plan.replica.to_string()),
         (naming::LABEL_SPEC, plan.spec_hash.to_string()),
+        (naming::LABEL_APP_SPEC, plan.app_hash.to_string()),
+        (naming::LABEL_HOST_SPEC, plan.host_hash.to_string()),
         (naming::LABEL_IP, plan.ip.to_string()),
         (naming::LABEL_PORTS, naming::encode_ports(&spec.ports)),
     ] {
@@ -233,6 +240,8 @@ mod tests {
             enforce_disk_quota: false,
             dns: &[],
             spec_hash: "h",
+            app_hash: "a",
+            host_hash: "host",
         }
     }
 

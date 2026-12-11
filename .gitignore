@@ -14,6 +14,10 @@ deploy/docker/workerd
 .cargo-home/
 node_modules/
 
+# Python bytecode (written when scripts/check-no-cjk.py is imported)
+__pycache__/
+*.pyc
+
 # Generated conformance reports (conformance/run.mjs output)
 conformance/results/
 docs/backlog.md
@@ -23,3 +27,10 @@ contract/*-report.json
 
 # Per-run contract matrix execution evidence
 contract/reports/
+
+# Runtime comparison harness output (scripts/bench/runtime-compare.sh)
+bench-results/
+
+# Soak harness output (scripts/soak.sh, cargo xtask soak)
+soak-results/
+soak-results-*/

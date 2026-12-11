@@ -59,14 +59,31 @@ pub fn quarantine_age_ms(worker_dir: &Path, quarantine_name: &str, now_ms: u64) 
     Some(now_ms.saturating_sub(at))
 }
 
-/// Sibling lease/epoch bookkeeping files that must move WITH the
-/// class dir — `crate::do_placement::LEASE_FILE_SUFFIXES` is the
-/// single name contract the sweep maps through.
+/// Class-owned sibling entries that must move WITH the class dir —
+/// `crate::do_placement::LEASE_FILE_SUFFIXES` is the fixed-suffix part
+/// of the name contract the sweep maps through. Rotated backup
+/// generations have variable file names, so they are discovered by
+/// their exact `<key>.replaced-bak.` prefix as well.
 pub fn sibling_paths(worker_dir: &Path, class_key: &str) -> Vec<PathBuf> {
-    crate::do_placement::LEASE_FILE_SUFFIXES
+    let mut out: Vec<PathBuf> = crate::do_placement::LEASE_FILE_SUFFIXES
         .iter()
         .map(|s| worker_dir.join(format!("{class_key}{s}")))
-        .collect()
+        .collect();
+    let rotated_prefix = format!("{class_key}{}.", crate::do_placement::REPLACED_BAK_SUFFIX);
+    if let Ok(entries) = std::fs::read_dir(worker_dir) {
+        let mut rotated: Vec<PathBuf> = entries
+            .flatten()
+            .filter(|e| {
+                e.file_name()
+                    .to_str()
+                    .is_some_and(|name| name.starts_with(&rotated_prefix))
+            })
+            .map(|e| e.path())
+            .collect();
+        rotated.sort();
+        out.extend(rotated);
+    }
+    out
 }
 
 /// Non-empty-dir probe shared with the launch handoff gate.

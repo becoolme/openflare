@@ -68,6 +68,14 @@ let queueCreates = 0
 const hyperdriveCredentialPuts = []
 const pgCredentialPuts = []
 const containers = new Map()
+const containerBuildDeployments = new Map()
+const containerBuildEnvs = new Map()
+const containerBuildEnvPuts = []
+const containerBuildEnvDeletes = []
+let containerBuildEnvConflictOnce = false
+let containerBuildEnvRevision = 0
+const containerGitBindings = new Map()
+const containerGitBindingPuts = []
 const secretsStoreRows = new Map()
 const secretsStorePuts = []
 const doClasses = new Map()
@@ -79,9 +87,30 @@ const secretPuts = []
 const deployBodies = []
 const cliOutput = []
 let revision = 0
-const json = (res, status, data) => {
+const json = (res, status, data, code = 'E2E') => {
   res.writeHead(status, { 'content-type': 'application/json' })
-  res.end(JSON.stringify(status >= 400 ? { error: { code: 'E2E', message: data } } : { data }))
+  res.end(JSON.stringify(status >= 400 ? { error: { code, message: data } } : { data }))
+}
+const publicBuildEnv = (state) => ({
+  revision: state.revision,
+  variables: state.variables.map((entry) => entry.secret
+    ? { name: entry.name, secret: true }
+    : { name: entry.name, secret: false, value: entry.value }),
+})
+const stepUpRequired = (res, action, label, resource) => {
+  res.writeHead(403, { 'content-type': 'application/json' })
+  res.end(JSON.stringify({
+    data: null,
+    error: {
+      code: 'OF_STEP_UP_REQUIRED',
+      message: 'Confirm it is you to continue.',
+      action,
+      label,
+      methods: ['totp'],
+      mode: 'always',
+      resource,
+    },
+  }))
 }
 const wid = (team, name) => `${team}:${name}`
 const workerOf = (parts) => {
@@ -101,7 +130,7 @@ const apiKeyDetails = new Map()
 // Flip off to simulate planes that predate key introspection: scoped keys
 // are then authenticated at `/api/v1/identity` and refused with 403.
 let identityIntrospection = true
-const KEY_RESOURCES = ['workers', 'kv', 'd1', 'r2', 'queues', 'hyperdrive', 'workflows', 'durable-objects', 'domains', 'cells', 'teams', 'backups', 'edge', 'git-deploy', 'assets']
+const KEY_RESOURCES = ['workers', 'kv', 'd1', 'r2', 'queues', 'hyperdrive', 'workflows', 'durable-objects', 'domains', 'cells', 'teams', 'backups', 'edge', 'git-deploy', 'assets', 'containers']
 const opScope = (opId) => {
   if (d1Ops.has(opId)) return 'd1:write'
   const kv = kvOps.get(opId)
@@ -127,6 +156,9 @@ const requiredScope = (method, pathname, body = {}) => {
   if (method === 'POST' && segments.length === 8 && segments[2] === 'cells' && segments[7] === 'ops') {
     if (segments[4] === 'kv') return ['KV_GET', 'KV_LIST'].includes(body.kind) ? 'kv:read' : 'kv:write'
     if (segments[4] === 'r2') return ['R2_LIST', 'R2_HEAD', 'R2_GET', 'R2_STATS'].includes(body.kind) ? 'r2:read' : 'r2:write'
+  }
+  if (segments[2] === 'cells' && segments[4] === 'teams' && segments[6] === 'containers' && segments[8] === 'git-deploy') {
+    return `containers:${method === 'GET' || method === 'HEAD' ? 'read' : 'write'}`
   }
   const resource = [...segments].reverse().find((s) => KEY_RESOURCES.includes(s))
   if (!resource) return null
@@ -869,13 +901,134 @@ const server = http.createServer((req, res) => {
           createdAt: new Date().toISOString(),
         }
         containers.set(`${team}/${b.name}`, row)
+        containerBuildEnvs.set(`${team}/${b.name}`, { revision: `build-env-rev-${++containerBuildEnvRevision}`, variables: [] })
         return json(res, 201, { container: row, deployment: { deploymentId: row.activeDeploymentId, cause: 'CREATE' }, revision: 42 })
       }
       const row = containers.get(`${team}/${name}`)
-      if (!row) return json(res, 404, 'Container not found')
+      if (!row) return json(res, 404, 'Container not found', 'OF_CONTAINER_NOT_FOUND')
+      if (sub === 'build-environment') {
+        const key = `${team}/${name}`
+        const state = containerBuildEnvs.get(key) ?? { revision: `build-env-rev-${++containerBuildEnvRevision}`, variables: [] }
+        containerBuildEnvs.set(key, state)
+        const variableName = parts[9] ? decodeURIComponent(parts[9]) : null
+        const writeStepUp = (req.method === 'PUT' || req.method === 'DELETE') && name === 'stepapp'
+        if (writeStepUp) {
+          const action = req.method === 'DELETE' ? 'containers.build_environment.delete' : 'containers.build_environment.set'
+          return stepUpRequired(res, action, `Update build environment for ${name}`, u.pathname)
+        }
+        const raced = containerBuildEnvConflictOnce && name === 'web' && (req.method === 'PUT' || req.method === 'DELETE')
+        if (raced) {
+          containerBuildEnvConflictOnce = false
+          state.revision = `build-env-rev-${++containerBuildEnvRevision}`
+          return json(res, 412, 'Build environment changed. Reload before saving.')
+        }
+        const expectMatch = `"${state.revision}"`
+        if ((req.method === 'PUT' || req.method === 'DELETE') && req.headers['if-match'] !== expectMatch) {
+          return json(res, 412, 'Build environment changed. Reload before saving.')
+        }
+        if (!variableName && req.method === 'GET') {
+          return json(res, 200, publicBuildEnv(state))
+        }
+        if (!variableName && req.method === 'PUT') {
+          if (!Array.isArray(b.variables)) return json(res, 400, 'Invalid request: variables')
+          const previous = new Map(state.variables.map((entry) => [entry.name, entry]))
+          const resolved = []
+          for (const entry of b.variables) {
+            if (!entry || typeof entry.name !== 'string' || typeof entry.secret !== 'boolean') return json(res, 400, 'Invalid request: variables')
+            let value = entry.value
+            if (entry.secret && value === undefined) value = previous.get(entry.name)?.value
+            if (typeof value !== 'string') return json(res, 400, 'Invalid request: value')
+            resolved.push({ name: entry.name, secret: entry.secret, value })
+          }
+          resolved.sort((a, z) => a.name.localeCompare(z.name))
+          containerBuildEnvPuts.push({ name, ifMatch: req.headers['if-match'], variables: structuredClone(b.variables) })
+          state.variables = resolved
+          state.revision = `build-env-rev-${++containerBuildEnvRevision}`
+          return json(res, 200, publicBuildEnv(state))
+        }
+        if (variableName && req.method === 'DELETE') {
+          if (parts.length !== 10) return json(res, 404, 'not found')
+          const before = state.variables.length
+          state.variables = state.variables.filter((entry) => entry.name !== variableName)
+          if (state.variables.length === before) return json(res, 404, 'Build variable not found')
+          containerBuildEnvDeletes.push({ name, variableName, ifMatch: req.headers['if-match'] })
+          state.revision = `build-env-rev-${++containerBuildEnvRevision}`
+          return json(res, 200, { ...publicBuildEnv(state), name: variableName, deleted: true })
+        }
+        return json(res, 404, 'not found')
+        }
+      if (sub === 'git-deploy' && parts[9] === 'binding') {
+        const key = `${team}/${name}`
+        if (req.method === 'GET') {
+          const binding = containerGitBindings.get(key)
+          if (!binding) return json(res, 404, 'Git repository binding not found', 'OF_GIT_BINDING_NOT_FOUND')
+          return json(res, 200, { binding })
+        }
+        if (req.method === 'PUT') {
+          if (!b.installationId || !b.repository || !b.branch) return json(res, 400, 'Invalid request: installationId, repository and branch are required')
+          if (b.installationId === '111111111') {
+            return json(res, 403, 'GitHub installation is not owned by this team', 'OF_GIT_INSTALLATION_NOT_OWNED')
+          }
+          if (b.installationId === '222222222') {
+            return json(res, 409, 'Image builds are disabled on this control plane', 'OF_IMAGE_BUILDS_DISABLED')
+          }
+          const [repositoryOwner, repositoryName] = String(b.repository).split('/')
+          if (repositoryOwner !== 'OpenFlare-Test') {
+            return json(res, 403, 'GitHub repository is outside the installation account', 'OF_GIT_REPOSITORY_NOT_OWNED')
+          }
+          if (Object.hasOwn(b.buildArgs ?? {}, 'BUILD_TOKEN')) {
+            return json(res, 400, 'Build argument BUILD_TOKEN collides with a sealed build secret name', 'OF_BUILD_ARG_SECRET_COLLISION')
+          }
+          const existing = containerGitBindings.get(key)
+          const rootDirectory = b.rootDirectory ?? '.'
+          const dockerfilePath = b.dockerfilePath ?? `${rootDirectory === '.' ? '' : `${rootDirectory}/`}Dockerfile`
+          const now = new Date().toISOString()
+          const binding = {
+            bindingId: existing?.bindingId ?? `gb${String(containerGitBindings.size + 1).padStart(24, '0')}`,
+            provider: 'github',
+            installationId: b.installationId,
+            connectionId: null,
+            teamId: team,
+            cellId: 'local',
+            targetType: 'app',
+            target: { type: 'app', id: `ctr-${name}`, name },
+            workerId: null,
+            workerName: null,
+            containerId: `ctr-${name}`,
+            containerName: name,
+            repositoryOwner,
+            repositoryName,
+            repository: b.repository,
+            branch: b.branch,
+            rootDirectory,
+            watchPaths: b.watchPaths ?? [],
+            strategy: b.strategy ?? 'auto',
+            dockerfilePath,
+            buildTarget: b.buildTarget ?? null,
+            buildArgs: b.buildArgs ?? {},
+            overrides: b.overrides ?? {},
+            installCommand: null,
+            buildCommand: null,
+            status: 'ACTIVE',
+            createdAt: existing?.createdAt ?? now,
+            updatedAt: now,
+          }
+          containerGitBindings.set(key, binding)
+          containerGitBindingPuts.push(JSON.parse(JSON.stringify(b)))
+          return json(res, existing ? 200 : 201, { binding })
+        }
+        if (req.method === 'DELETE') {
+          const binding = containerGitBindings.get(key)
+          if (!binding) return json(res, 404, 'Git repository binding not found', 'OF_GIT_BINDING_NOT_FOUND')
+          binding.status = 'DISABLED'
+          binding.updatedAt = new Date().toISOString()
+          return json(res, 200, { binding })
+        }
+      }
       if (!sub && req.method === 'GET') return json(res, 200, { container: row })
       if (!sub && req.method === 'DELETE') {
         containers.delete(`${team}/${name}`)
+        containerBuildEnvs.delete(`${team}/${name}`)
         return json(res, 200, { deleted: true, revision: 43, purgedVolumes: u.searchParams.get('purgeVolumes') === '1' })
       }
       if (sub === 'restart' && req.method === 'POST') {
@@ -887,12 +1040,53 @@ const server = http.createServer((req, res) => {
         return json(res, 200, { container: row, deployment: { deploymentId: b.deploymentId, cause: 'ROLLBACK' }, revision: 45 })
       }
       if (sub === 'deployments' && req.method === 'GET') {
-        return json(res, 200, {
-          deployments: [
-            { deploymentId: row.activeDeploymentId, cause: 'CREATE', active: true, createdAt: row.createdAt },
-            { deploymentId: 'dep-older', cause: 'CREATE', active: false, createdAt: row.createdAt },
-          ],
-        })
+        const deployments = containerBuildDeployments.get(`${team}/${name}`) ?? [
+          { deploymentId: row.activeDeploymentId, cause: 'CREATE', active: true, createdAt: row.createdAt },
+          { deploymentId: 'dep-older', cause: 'CREATE', active: false, createdAt: row.createdAt },
+        ]
+        const deploymentId = parts[9] ? decodeURIComponent(parts[9]) : null
+        // A follow fixture turns terminal on the second deployment poll, so the
+        // CLI has to keep polling and only print stages that exist by then.
+        if (!deploymentId) {
+          for (const deployment of deployments) {
+            if (!deployment.followBuildId) continue
+            deployment.followPolls = (deployment.followPolls ?? 0) + 1
+            if (deployment.followPolls >= 2) {
+              deployment.status = 'ACTIVE'
+              deployment.imageDigest = `sha256:${'f'.repeat(64)}`
+              deployment.build.status = 'SUCCEEDED'
+              deployment.stageLogs = deployment.followStageLogs ?? []
+            }
+          }
+        }
+        if (deploymentId && parts[10] === 'logs') {
+          const deployment = deployments.find((entry) => entry.deploymentId === deploymentId)
+          if (!deployment) return json(res, 404, 'Deployment not found', 'OF_DEPLOYMENT_NOT_FOUND')
+          if (!deployment.build) return json(res, 404, 'Image build not found for this deployment', 'OF_BUILD_NOT_FOUND')
+          const stages = deployment.stageLogs ?? []
+          if (!parts[11]) {
+            return json(res, 200, {
+              logs: stages.map((stage) => ({
+                attempt: stage.attempt,
+                stage: stage.stage,
+                truncated: stage.truncated,
+                bytes: Buffer.byteLength(stage.stdout ?? '') + Buffer.byteLength(stage.stderr ?? ''),
+                createdAt: stage.createdAt,
+              })),
+            })
+          }
+          const attempt = Number(parts[11])
+          const stage = parts[12]
+          const log = stages.find((entry) => entry.attempt === attempt && entry.stage === stage)
+          if (!log) return json(res, 404, 'Stage log not available', 'OF_BUILD_STAGE_LOG_NOT_FOUND')
+          return json(res, 200, {
+            log: {
+              ...log,
+              bytes: Buffer.byteLength(log.stdout ?? '') + Buffer.byteLength(log.stderr ?? ''),
+            },
+          })
+        }
+        return json(res, 200, { deployments })
       }
       if (sub === 'logs' && req.method === 'GET') {
         return json(res, 200, {
@@ -1239,7 +1433,53 @@ const spawnOf = (args, input = '', cwd, extraEnv = {}) => new Promise((resolve, 
   })
   child.stdin.end(input)
 })
+// Keep the contract fixtures focused on plane behaviour: destructive
+// commands are exercised explicitly by the Rust cli_contract test, so the
+// helper supplies the non-interactive --yes confirmation here.
+const DESTRUCTIVE_PREFIXES = [
+  'containers build-env delete',
+  'containers delete',
+  'd1 delete',
+  'd1 import',
+  'd1 migrations apply',
+  'd1 time-travel',
+  'delete',
+  'durable-objects delete',
+  'durable-objects rename',
+  'durable-objects transfer',
+  'flagship delete',
+  'hostnames rm',
+  'hyperdrive delete',
+  'k2 delete',
+  'kv bulk delete',
+  'kv key delete',
+  'kv namespace delete',
+  'pg delete',
+  'queues delete',
+  'r2 bucket delete',
+  'r2 object delete',
+  'secret rm',
+  'secrets-store delete',
+  'vectorize delete',
+  'versions prune',
+  'workflows delete',
+]
+const withConfirmation = (args) => {
+  let prefix = ''
+  let destructive = false
+  for (const arg of args) {
+    if (arg === '--' || arg.startsWith('-')) break
+    prefix = prefix ? `${prefix} ${arg}` : arg
+    if (DESTRUCTIVE_PREFIXES.includes(prefix)) destructive = true
+  }
+  if (!destructive || args.includes('--yes')) return args
+  const endOfOptions = args.indexOf('--')
+  return endOfOptions === -1
+    ? [...args, '--yes']
+    : [...args.slice(0, endOfOptions), '--yes', ...args.slice(endOfOptions)]
+}
 const run = async (args, input = '', cwd, extraEnv) => {
+  args = withConfirmation(args)
   const r = await spawnOf(args, input, cwd, extraEnv)
   if (r.status !== 0) {
     throw new Error(`of ${args.join(' ')} failed\nstdout:${r.stdout}\nstderr:${r.stderr}`)
@@ -1247,6 +1487,7 @@ const run = async (args, input = '', cwd, extraEnv) => {
   return r.stdout
 }
 const runErr = async (args, input = '', cwd, extraEnv) => {
+  args = withConfirmation(args)
   const r = await spawnOf(args, input, cwd, extraEnv)
   if (r.status === 0) throw new Error(`of ${args.join(' ')} unexpectedly succeeded\nstdout:${r.stdout}`)
   return r.stderr || r.stdout
@@ -2266,6 +2507,49 @@ new_classes=["KvCounter"]
     containers.delete('e2e/plain')
     assert.match(await runErr(['containers', 'create', 'web', '--image', 'nginx:latest', '--port', 'http:8080', '--profile', 'e2e']), /already exists/)
 
+    const succeededBuildId = `bld_${'a'.repeat(24)}`
+    const failedBuildId = `bld_${'b'.repeat(24)}`
+    const sourceRef = 'c'.repeat(64)
+    const sourceCommit = '0123456789abcdef0123456789abcdef01234567'
+    containerBuildDeployments.set('e2e/web', [
+      {
+        deploymentId: 'dep-web-succeeded', cause: 'DEPLOY', active: true,
+        createdAt: '2026-12-10T03:00:00.000Z', status: 'ACTIVE', source: 'github',
+        sourceRef, buildId: succeededBuildId, imageDigest: `sha256:${'d'.repeat(64)}`,
+        sourceCommit, error: null,
+        build: {
+          buildId: succeededBuildId, status: 'SUCCEEDED', strategy: 'dockerfile',
+          strategyVersion: 'dockerfile-v1', strategyPreference: 'dockerfile',
+          sourceKind: 'github', sourceRef, sourceCommit, sourceBytes: 2048,
+        },
+        stageLogs: [
+          { attempt: 1, stage: 'prepare', truncated: false, createdAt: '2026-12-10T03:00:01.000Z', stdout: 'prepared context\n', stderr: '' },
+          { attempt: 1, stage: 'build', truncated: true, createdAt: '2026-12-10T03:00:02.000Z', stdout: 'installing dependencies\nAuthorization: [redacted]\n', stderr: 'warning: cache miss\n' },
+          { attempt: 1, stage: 'push', truncated: false, createdAt: '2026-12-10T03:00:03.000Z', stdout: 'pushed image\n', stderr: '' },
+        ],
+      },
+      {
+        deploymentId: 'dep-web-failed', cause: 'DEPLOY', active: false,
+        createdAt: '2026-12-09T03:00:00.000Z', status: 'FAILED', source: 'github',
+        sourceRef, buildId: failedBuildId, imageDigest: null, sourceCommit,
+        error: { code: 'OF_BUILD_FAILED', message: 'build failed' },
+        build: {
+          buildId: failedBuildId, status: 'FAILED', strategy: 'dockerfile',
+          strategyVersion: 'dockerfile-v1', strategyPreference: 'dockerfile',
+          sourceKind: 'github', sourceRef, sourceCommit, sourceBytes: 2048,
+        },
+        stageLogs: [
+          { attempt: 1, stage: 'build', truncated: false, createdAt: '2026-12-09T03:00:02.000Z', stdout: '', stderr: 'compiler exited with status 1\n' },
+        ],
+      },
+      {
+        deploymentId: 'dep-older', cause: 'CREATE', active: false,
+        createdAt: '2026-12-08T03:00:00.000Z', status: 'ACTIVE', source: 'image',
+        sourceRef: null, buildId: null, imageDigest: `sha256:${'e'.repeat(64)}`,
+        error: null, build: null,
+      },
+    ])
+
     const list = JSON.parse(await run(['containers', 'list', '--profile', 'e2e']))
     assert.equal(list.containers.length, 1)
     const info = JSON.parse(await run(['containers', 'info', 'web', '--profile', 'e2e']))
@@ -2287,11 +2571,177 @@ new_classes=["KvCounter"]
     assert.match(await runErr(['containers', 'rollback', 'web', '--profile', 'e2e']), /requires --deployment/)
     assert.match(await runErr(['containers', 'rollback', 'web', '--deployment', 'missing-dep', '--profile', 'e2e']), /Deployment not found/)
     const deployments = JSON.parse(await run(['containers', 'deployments', 'web', '--profile', 'e2e']))
-    assert.equal(deployments.deployments.length, 2)
+    assert.equal(deployments.deployments.length, 3)
     const logs = JSON.parse(await run(['containers', 'logs', 'web', '--limit', '5', '--q', 'hello', '--profile', 'e2e']))
     assert.match(logs.logs[0].message, /q=hello/)
+
+    const builds = JSON.parse(await run(['containers', 'builds', 'web', '--profile', 'e2e']))
+    assert.equal(builds.builds.length, 2)
+    assert.equal(builds.builds[0].buildId, succeededBuildId)
+    assert.equal(builds.builds[0].deploymentId, 'dep-web-succeeded')
+    assert.equal(builds.builds[0].status, 'SUCCEEDED')
+    assert.equal(builds.builds[0].active, true)
+    assert.equal(builds.builds[0].sourceKind, 'github')
+    assert.equal(builds.builds[0].sourceRef, sourceRef)
+    assert.equal(builds.builds[0].sourceCommit, sourceCommit)
+    assert.equal(builds.builds[0].createdAt, '2026-12-10T03:00:00.000Z')
+    assert.equal(builds.builds[0].imageDigest, `sha256:${'d'.repeat(64)}`)
+    assert.equal(builds.builds[1].buildId, failedBuildId)
+    assert.equal(builds.builds[1].status, 'FAILED')
+    assert.equal(builds.builds[1].error.code, 'OF_BUILD_FAILED')
+    const limitedBuilds = JSON.parse(await run(['containers', 'builds', 'web', '--limit', '1', '--profile', 'e2e']))
+    assert.equal(limitedBuilds.builds.length, 1)
+    assert.equal(limitedBuilds.builds[0].buildId, succeededBuildId)
+    assert.match(await runErr(['containers', 'builds', 'web', '--limit', '0', '--profile', 'e2e']), /--limit must be within 1..=100/)
+    assert.match(await runErr(['containers', 'builds', 'ghost', '--profile', 'e2e']), /not on this control plane/)
+
+    const buildLog = await run(['containers', 'builds', 'logs', 'web', succeededBuildId, '--profile', 'e2e'])
+    assert.match(buildLog, /==> attempt 1 prepare/)
+    assert.match(buildLog, /prepared context/)
+    assert.match(buildLog, /==> attempt 1 build \(truncated\)/)
+    assert.match(buildLog, /installing dependencies/)
+    assert.match(buildLog, /warning: cache miss/)
+    assert.match(buildLog, /==> attempt 1 push/)
+    assert.match(buildLog, /pushed image/)
+    const followedLog = await run(['containers', 'builds', 'logs', 'web', succeededBuildId, '--follow', '--profile', 'e2e'])
+    assert.match(followedLog, /==> attempt 1 build \(truncated\)/)
+    assert.match(await runErr(['containers', 'builds', 'logs', 'web', 'bld_missing', '--profile', 'e2e']), /was not found under container 'web'/)
+    assert.match(await runErr(['containers', 'builds', 'logs', 'web', succeededBuildId, '--limit', '1', '--profile', 'e2e']), /unknown of containers option/)
+    assert.match(await runErr(['containers', 'builds', 'logs', 'web', 'bad/id', '--profile', 'e2e']), /build id/)
+    const failedLog = await run(['containers', 'builds', 'logs', 'web', failedBuildId, '--profile', 'e2e'])
+    assert.match(failedLog, /compiler exited with status 1/)
+
+    // --follow keeps polling a non-terminal build and prints the stages that
+    // appear before the build turns SUCCEEDED.
+    JSON.parse(await run(['containers', 'create', 'slow', '--image', 'nginx:latest', '--port', 'http:80', '--profile', 'e2e']))
+    const followBuildId = `bld_${'f'.repeat(24)}`
+    const followStart = Date.now()
+    containerBuildDeployments.set('e2e/slow', [{
+      deploymentId: 'dep-slow', cause: 'DEPLOY', active: false,
+      createdAt: '2026-12-10T04:00:00.000Z', status: 'BUILDING', source: 'github',
+      sourceRef, buildId: followBuildId, imageDigest: null, sourceCommit, error: null,
+      build: {
+        buildId: followBuildId, status: 'BUILDING', strategy: 'dockerfile',
+        strategyVersion: 'dockerfile-v1', strategyPreference: 'dockerfile',
+        sourceKind: 'github', sourceRef, sourceCommit, sourceBytes: 2048,
+      },
+      followBuildId,
+      followStageLogs: [
+        { attempt: 1, stage: 'prepare', truncated: false, createdAt: '2026-12-10T04:00:01.000Z', stdout: 'followed prepare\n', stderr: '' },
+        { attempt: 1, stage: 'build', truncated: false, createdAt: '2026-12-10T04:00:02.000Z', stdout: 'followed build output\n', stderr: '' },
+      ],
+      stageLogs: [],
+    }])
+    const followedSlow = await run(['containers', 'builds', 'logs', 'slow', followBuildId, '--follow', '--profile', 'e2e'])
+    assert.match(followedSlow, /followed prepare/)
+    assert.match(followedSlow, /followed build output/)
+    assert.ok(Date.now() - followStart >= 900, '--follow should wait for the terminal state')
+    const slowBuilds = JSON.parse(await run(['containers', 'builds', 'slow', '--profile', 'e2e']))
+    assert.equal(slowBuilds.builds[0].status, 'SUCCEEDED')
+    assert.equal(slowBuilds.builds[0].imageDigest, `sha256:${'f'.repeat(64)}`)
     const templates = JSON.parse(await run(['containers', 'templates', '--profile', 'e2e']))
     assert.equal(templates.templates.length, 2)
+
+    const initialBuildEnv = JSON.parse(await run(['containers', 'build-env', 'list', 'web', '--profile', 'e2e']))
+    assert.deepEqual(initialBuildEnv.variables, [])
+    assert.equal(typeof initialBuildEnv.revision, 'string')
+    assert.match(await runErr(['containers', 'build-env', 'list', 'web', '--wat', 'x', '--profile', 'e2e']), /unknown of containers build-env option/)
+    assert.match(await runErr(['containers', 'build-env', 'set', 'web', 'OPENFLARE_BAD=1', '--profile', 'e2e']), /reserved build variable name/)
+    assert.match(await runErr(['containers', 'build-env', 'set', 'web', 'NPM_TOKEN=inline', '--secret', '--profile', 'e2e']), /must not be passed in argv/)
+    assert.equal(containerBuildEnvPuts.length, 0)
+
+    const publicBuildEnv = JSON.parse(await run(['containers', 'build-env', 'set', 'web', 'RELEASE_CHANNEL=stable', '--profile', 'e2e']))
+    assert.deepEqual(publicBuildEnv.variables, [{ name: 'RELEASE_CHANNEL', secret: false, value: 'stable' }])
+    assert.equal(containerBuildEnvPuts.at(-1).ifMatch, `"${initialBuildEnv.revision}"`)
+    assert.deepEqual(containerBuildEnvPuts.at(-1).variables, [{ name: 'RELEASE_CHANNEL', secret: false, value: 'stable' }])
+
+    const buildSecret = 'build-secret-value-9f3e'
+    const buildEnvPutsBeforeEmptySecret = containerBuildEnvPuts.length
+    assert.match(await runErr(['containers', 'build-env', 'set', 'web', 'NPM_TOKEN', '--secret', '--profile', 'e2e']), /build secret value is empty/)
+    assert.equal(containerBuildEnvPuts.length, buildEnvPutsBeforeEmptySecret)
+    const secretBuildEnv = JSON.parse(await run(['containers', 'build-env', 'set', 'web', 'NPM_TOKEN', '--secret', '--profile', 'e2e'], `${buildSecret}\n`))
+    assert.deepEqual(secretBuildEnv.variables.find((x) => x.name === 'NPM_TOKEN'), { name: 'NPM_TOKEN', secret: true })
+    const secretPut = containerBuildEnvPuts.at(-1)
+    assert.deepEqual(secretPut.variables.find((x) => x.name === 'NPM_TOKEN'), { name: 'NPM_TOKEN', secret: true, value: buildSecret })
+    assert.equal(JSON.stringify(secretBuildEnv).includes(buildSecret), false)
+
+    JSON.parse(await run(['containers', 'build-env', 'set', 'web', 'RELEASE_CHANNEL=beta', '--profile', 'e2e']))
+    const updatePut = containerBuildEnvPuts.at(-1)
+    assert.deepEqual(updatePut.variables.find((x) => x.name === 'NPM_TOKEN'), { name: 'NPM_TOKEN', secret: true })
+    const storedBuildEnv = containerBuildEnvs.get('e2e/web')
+    assert.equal(storedBuildEnv.variables.find((x) => x.name === 'NPM_TOKEN').value, buildSecret)
+    const listedBuildEnv = JSON.parse(await run(['containers', 'build-env', 'list', 'web', '--profile', 'e2e']))
+    assert.deepEqual(listedBuildEnv.variables.find((x) => x.name === 'NPM_TOKEN'), { name: 'NPM_TOKEN', secret: true })
+    assert.equal(JSON.stringify(listedBuildEnv).includes(buildSecret), false)
+
+    const beforeBuildEnvDelete = JSON.parse(await run(['containers', 'build-env', 'list', 'web', '--profile', 'e2e']))
+    const afterBuildEnvDelete = JSON.parse(await run(['containers', 'build-env', 'delete', 'web', 'RELEASE_CHANNEL', '--profile', 'e2e']))
+    assert.deepEqual(afterBuildEnvDelete.variables, [{ name: 'NPM_TOKEN', secret: true }])
+    assert.equal(containerBuildEnvDeletes.at(-1).ifMatch, `"${beforeBuildEnvDelete.revision}"`)
+    assert.match(await runErr(['containers', 'build-env', 'delete', 'web', 'MISSING', '--profile', 'e2e']), /Build variable not found/)
+
+    containerBuildEnvConflictOnce = true
+    const conflict = await runErr(['containers', 'build-env', 'set', 'web', 'RELEASE_CHANNEL=raced', '--profile', 'e2e'])
+    assert.match(conflict, /changed concurrently/)
+    assert.match(conflict, /no change was made/)
+
+    JSON.parse(await run(['containers', 'create', 'stepapp', '--image', 'nginx:latest', '--port', 'http:80', '--profile', 'e2e']))
+    const stepUpError = await runErr(['containers', 'build-env', 'set', 'stepapp', 'KEY=value', '--profile', 'e2e'])
+    assert.match(stepUpError, /cannot perform a console second-factor step-up/)
+    assert.match(stepUpError, /scoped API key/)
+
+    const containersHelp = await run(['containers', '--help'])
+    assert.match(containersHelp, /of containers source show/)
+    assert.match(containersHelp, /of containers source connect/)
+    assert.match(containersHelp, /of containers source disconnect/)
+    assert.match(await runErr(['containers', 'source', 'connect', 'web', '--repo', 'OpenFlare-Test/app-source', '--branch', 'main', '--profile', 'e2e']), /requires --installation/)
+    assert.match(await runErr(['containers', 'source', 'connect', 'web', '--installation', '123456789', '--repo', 'bad', '--branch', 'main', '--profile', 'e2e']), /owner\/name/)
+    assert.match(await runErr(['containers', 'source', 'connect', 'web', '--installation', '123456789', '--repo', 'OpenFlare-Test/app-source', '--branch', 'main', '--build-arg', '1BAD=x', '--profile', 'e2e']), /must match/)
+    assert.match(await runErr(['containers', 'source', 'connect', 'web', '--installation', '123456789', '--repo', 'OpenFlare-Test/app-source', '--branch', 'main', '--target', 'bad target', '--profile', 'e2e']), /--target must match/)
+
+    const connected = JSON.parse(await run(['containers', 'source', 'connect', 'web', '--installation', '123456789', '--repo', 'OpenFlare-Test/app-source', '--branch', 'main', '--root', 'apps/web', '--dockerfile', 'apps/web/Dockerfile', '--target', 'production', '--build-arg', 'NODE_ENV=production', '--build-arg=PUBLIC_HINT=yes', '--profile', 'e2e']))
+    assert.equal(connected.binding.status, 'ACTIVE')
+    assert.equal(connected.binding.repository, 'OpenFlare-Test/app-source')
+    assert.equal(connected.binding.rootDirectory, 'apps/web')
+    assert.equal(connected.binding.dockerfilePath, 'apps/web/Dockerfile')
+    assert.equal(connected.binding.buildTarget, 'production')
+    assert.deepEqual(connected.binding.buildArgs, { NODE_ENV: 'production', PUBLIC_HINT: 'yes' })
+    assert.deepEqual(containerGitBindingPuts.at(-1), {
+      installationId: '123456789',
+      repository: 'OpenFlare-Test/app-source',
+      branch: 'main',
+      rootDirectory: 'apps/web',
+      dockerfilePath: 'apps/web/Dockerfile',
+      buildTarget: 'production',
+      buildArgs: { NODE_ENV: 'production', PUBLIC_HINT: 'yes' },
+    })
+
+    const shown = JSON.parse(await run(['containers', 'source', 'show', 'web', '--profile', 'e2e']))
+    assert.equal(shown.binding.bindingId, connected.binding.bindingId)
+    assert.equal(shown.binding.strategy, 'auto')
+    const bindingPath = '/api/v1/cells/local/teams/e2e/containers/web/git-deploy/binding'
+    assert.equal(requests.filter((x) => x === `PUT ${bindingPath}`).length, 1)
+    assert.equal(requests.filter((x) => x === `GET ${bindingPath}`).length, 1)
+    const replaced = JSON.parse(await run(['containers', 'source', 'connect', 'web', '--installation', '123456789', '--repo', 'OpenFlare-Test/app-source', '--branch', 'release', '--profile', 'e2e']))
+    assert.equal(replaced.binding.bindingId, connected.binding.bindingId)
+    assert.equal(replaced.binding.branch, 'release')
+    assert.equal(replaced.binding.dockerfilePath, 'Dockerfile')
+    assert.equal(replaced.binding.buildTarget, null)
+
+    assert.match(await runErr(['containers', 'source', 'connect', 'web', '--installation', '111111111', '--repo', 'OpenFlare-Test/app-source', '--branch', 'main', '--profile', 'e2e']), /installation is owned by another team/)
+    assert.match(await runErr(['containers', 'source', 'connect', 'web', '--installation', '123456789', '--repo', 'another-owner/app-source', '--branch', 'main', '--profile', 'e2e']), /outside the GitHub installation account/)
+    assert.match(await runErr(['containers', 'source', 'connect', 'web', '--installation', '222222222', '--repo', 'OpenFlare-Test/app-source', '--branch', 'main', '--profile', 'e2e']), /image builds are disabled/)
+    assert.match(await runErr(['containers', 'source', 'connect', 'web', '--installation', '123456789', '--repo', 'OpenFlare-Test/app-source', '--branch', 'main', '--build-arg', 'BUILD_TOKEN=leak', '--profile', 'e2e']), /sealed build secret/)
+
+    const disconnected = JSON.parse(await run(['containers', 'source', 'disconnect', 'web', '--profile', 'e2e']))
+    assert.equal(disconnected.binding.status, 'DISABLED')
+    assert.equal(disconnected.binding.repository, 'OpenFlare-Test/app-source')
+    const disconnectedAgain = JSON.parse(await run(['containers', 'source', 'disconnect', 'web', '--profile', 'e2e']))
+    assert.equal(disconnectedAgain.binding.status, 'DISABLED')
+    assert.equal(containerGitBindingPuts.length, 2)
+    assert.equal(requests.filter((x) => x === `DELETE ${bindingPath}`).length, 2)
+    assert.match(await runErr(['containers', 'source', 'show', 'web', '--wat', 'x', '--profile', 'e2e']), /unknown of containers option/)
+
     const deleted = JSON.parse(await run(['containers', 'delete', 'cache', '--purge-volumes', '--profile', 'e2e']))
     assert.equal(deleted.deleted, true)
     assert.equal(deleted.purgedVolumes, true)
@@ -2843,6 +3293,7 @@ deleted_classes=["OldDO"]
     assert(!allCliOutput.includes(credential), 'CLI output must not echo a credential')
   }
   assert(!allCliOutput.includes('super-secret-value'), 'CLI output must not echo secret values')
+  assert(!allCliOutput.includes('build-secret-value-9f3e'), 'CLI output must not echo build secret values')
   console.log(`control-plane CLI contract e2e ok (${requests.length} requests)`)
 } finally {
   server.close()

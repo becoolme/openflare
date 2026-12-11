@@ -495,6 +495,10 @@ fn enforce_dangerous_host_config(
             "tenant-controlled CapAdd is forbidden",
         ))
     })?;
+    // Drop all default Linux capabilities; Docker evaluates CapDrop before
+    // CapAdd so the platform sidecar still retains its single NET_ADMIN cap.
+    set_ci(host_config, "CapDrop", serde_json::json!(["ALL"]));
+
     enforce_string_list_field(host_config, "SecurityOpt", |values| {
         if values.is_empty() {
             Ok(())
@@ -504,8 +508,18 @@ fn enforce_dangerous_host_config(
             ))
         }
     })?;
+    set_ci(
+        host_config,
+        "SecurityOpt",
+        serde_json::json!(["no-new-privileges"]),
+    );
 
-    for field in ["Devices", "DeviceRequests"] {
+    for field in [
+        "Devices",
+        "DeviceRequests",
+        "VolumesFrom",
+        "GroupAdd",
+    ] {
         if let Some(value) = get_ci(host_config, field) {
             let empty = value.as_array().is_some_and(Vec::is_empty) || value.is_null();
             if !empty {
@@ -515,8 +529,32 @@ fn enforce_dangerous_host_config(
             }
         }
     }
+    if let Some(value) = get_ci(host_config, "Sysctls") {
+        let empty = value.as_object().is_some_and(Map::is_empty) || value.is_null();
+        if !empty {
+            return Err(PolicyError::rejected(
+                "tenant-controlled Sysctls is forbidden",
+            ));
+        }
+    }
+    if bool_field(host_config, "OomKillDisable") {
+        return Err(PolicyError::rejected("OomKillDisable is forbidden"));
+    }
+    if let Some(value) = get_ci(host_config, "ShmSize") {
+        if !value.is_null() {
+            let size = value
+                .as_i64()
+                .ok_or_else(|| PolicyError::rejected("ShmSize must be an integer"))?;
+            if size < 0 || size as u64 > 64 * 1024 * 1024 {
+                return Err(PolicyError::rejected(
+                    "ShmSize exceeds the agent limit",
+                ));
+            }
+        }
+    }
 
     reject_host_path_binds(host_config)?;
+    reject_tenant_volume_mounts(host_config)?;
     Ok(())
 }
 
@@ -569,6 +607,41 @@ fn enforce_resources(
         });
     enforce_numeric_clamp(host_config, "NanoCpus", ceiling.nano_cpus)?;
     enforce_numeric_clamp(host_config, "Memory", ceiling.memory_bytes)?;
+    let effective_memory = get_ci(host_config, "Memory")
+        .and_then(Value::as_u64)
+        .unwrap_or(ceiling.memory_bytes);
+    if let Some(swap) = get_ci(host_config, "MemorySwap") {
+        if !swap.is_null() {
+            let swap_val = swap
+                .as_i64()
+                .ok_or_else(|| PolicyError::rejected("MemorySwap must be an integer"))?;
+            if swap_val != 0 && swap_val as u64 != effective_memory {
+                return Err(PolicyError::rejected(
+                    "tenant-controlled MemorySwap is forbidden",
+                ));
+            }
+        }
+    }
+    set_ci(host_config, "MemorySwap", Value::from(effective_memory));
+    enforce_numeric_clamp(host_config, "PidsLimit", 1024)?;
+    set_ci(
+        host_config,
+        "LogConfig",
+        serde_json::json!({
+            "Type": "json-file",
+            "Config": {
+                "max-size": "10m",
+                "max-file": "3"
+            }
+        }),
+    );
+    set_ci(
+        host_config,
+        "Ulimits",
+        serde_json::json!([
+            { "Name": "nofile", "Soft": 65536, "Hard": 65536 }
+        ]),
+    );
     // Relative or host-pinning CPU controls are deliberately not tenant
     // controls. NanoCpus is the single hard CPU clamp at this layer.
     for field in [
@@ -609,6 +682,24 @@ fn enforce_numeric_clamp(
                     "{field} exceeds the agent resource clamp"
                 )));
             }
+        }
+    }
+    Ok(())
+}
+
+fn reject_tenant_volume_mounts(host_config: &Map<String, Value>) -> Result<(), PolicyError> {
+    if let Some(binds) = get_ci(host_config, "Binds").and_then(Value::as_array) {
+        if !binds.is_empty() {
+            return Err(PolicyError::rejected(
+                "tenant-controlled volume binds are forbidden",
+            ));
+        }
+    }
+    if let Some(mounts) = get_ci(host_config, "Mounts").and_then(Value::as_array) {
+        if !mounts.is_empty() {
+            return Err(PolicyError::rejected(
+                "tenant-controlled volume mounts are forbidden",
+            ));
         }
     }
     Ok(())
@@ -878,6 +969,48 @@ mod tests {
         );
         let error = enforce_create_policy(&sidecar, Some("app-proxy"), &policy()).unwrap_err();
         assert!(error.reason.contains("host port bindings"));
+    }
+
+    #[test]
+    fn enforces_host_isolation_hardening_and_rejects_dangerous_host_config_fields() {
+        let app = create(&digest('a'), "{}");
+        let rewritten = enforce_create_policy(&app, Some("app"), &policy()).unwrap();
+        let json: Value = serde_json::from_slice(&rewritten).unwrap();
+        assert_eq!(json["HostConfig"]["CapDrop"], serde_json::json!(["ALL"]));
+        assert_eq!(
+            json["HostConfig"]["SecurityOpt"],
+            serde_json::json!(["no-new-privileges"])
+        );
+        assert_eq!(json["HostConfig"]["PidsLimit"], 1024);
+        assert_eq!(
+            json["HostConfig"]["MemorySwap"],
+            json["HostConfig"]["Memory"]
+        );
+        assert_eq!(json["HostConfig"]["LogConfig"]["Type"], "json-file");
+
+        // Named volume mounts (e.g. plane-db or another tenant's ofv-*) must be rejected.
+        let named_bind = create(&digest('a'), r#"{"Binds":["plane-db:/data"]}"#);
+        assert!(enforce_create_policy(&named_bind, Some("app"), &policy()).is_err());
+
+        let named_mount = create(
+            &digest('a'),
+            r#"{"Mounts":[{"Type":"volume","Source":"plane-db","Target":"/data"}]}"#,
+        );
+        assert!(enforce_create_policy(&named_mount, Some("app"), &policy()).is_err());
+
+        for forbidden in [
+            r#"{"VolumesFrom":["other"]}"#,
+            r#"{"Sysctls":{"net.ipv4.ip_forward":"1"}}"#,
+            r#"{"GroupAdd":["0"]}"#,
+            r#"{"OomKillDisable":true}"#,
+            r#"{"MemorySwap":-1}"#,
+        ] {
+            let body = create(&digest('a'), forbidden);
+            assert!(
+                enforce_create_policy(&body, Some("app"), &policy()).is_err(),
+                "expected {forbidden} to be rejected"
+            );
+        }
     }
 }
 

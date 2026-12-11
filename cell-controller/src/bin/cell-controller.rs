@@ -291,6 +291,27 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             );
         }
     }
+    // Mediated read-only container exec: opt-in per cell because the runner
+    // must advertise the fixed-template command support. No plane network
+    // channel is needed — the bounded result rides the normal cell-op ack.
+    let container_exec_exec: Option<
+        std::sync::Arc<cell_controller::container_exec::ContainerExecExecutor>,
+    > = config
+        .standalone
+        .as_ref()
+        .filter(|s| s.exec)
+        .map(|standalone| {
+            std::sync::Arc::new(cell_controller::container_exec::ContainerExecExecutor::new(
+                &standalone.dir,
+            ))
+        });
+    if let Some(exec) = &container_exec_exec {
+        if !exec.runner_ready() {
+            tracing::warn!(
+                "container exec enabled but the runner has not advertised support yet; ops wait for it"
+            );
+        }
+    }
     let capabilities = cell_controller::ack::AckCapabilities {
         cron: cron_capability,
         assets: true,
@@ -349,6 +370,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         // strict schema knows it; until then declared quota overrides
         // are refused by the control plane (409, fail closed).
         quotas: config.quotas,
+        // Outbound-connection limits ride the same operator opt-in: this
+        // cell generation's pinned workerd renders and enforces
+        // `limits.outboundConnections` whenever quota rendering is on. An
+        // older quotas-capable cell never carries this key, which is how
+        // the control plane tells the two fork generations apart.
+        quotas_outbound_connections: config.quotas,
         // `analyticsEngine` bindings render AND of-host's AeService
         // ships in this release -- unconditionally on (same reasoning
         // as `worker_loader`).
@@ -405,6 +432,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         // pinned binary — upstream, no fork shim) -- unconditionally on.
         secrets_store: true,
         version_metadata: true,
+        // `json` bindings decode/render with this generation — the
+        // workerd `json` binding kind is native upstream and needs no
+        // operator-provided backend.
+        json_bindings: true,
         // `vectorize` bindings render with this generation (the pinned
         // workerd ships `cloudflare-internal:vectorize-api` and the
         // sysmanifest requires `facade-vectorize`) -- unconditionally on.
@@ -413,8 +444,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         // sysmanifest requires `facade-browser` and the kitesurf engine
         // payload ships in every pinned image) -- unconditionally on.
         browser: true,
+        // The facade chain ships in this generation, but AI serving also
+        // needs the provider upstream relay; the operator opt-in is the
+        // cell-level attestation that both halves are configured.
+        ai: config.ai,
         browser_run: browser_run_exec.is_some(),
         container_volume_backup: volume_backup_exec.is_some(),
+        container_exec: container_exec_exec.is_some(),
     };
     let mut controller = cell_controller::prod::build_controller(
         &config,
@@ -641,6 +677,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         || storage_purge_exec.is_some()
         || browser_run_exec.is_some()
         || volume_backup_exec.is_some()
+        || container_exec_exec.is_some()
     {
         let cp = config.control_plane_url.clone();
         let cell = config.cell_id.clone();
@@ -786,6 +823,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 && r2_exec.is_none()
                 && browser_run_exec.is_none()
                 && volume_backup_exec.is_none()
+                && container_exec_exec.is_none()
             {
                 tracing::error!("no executor wired — cell-ops channel disabled");
                 return;
@@ -838,6 +876,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     cronrun_exec.as_ref(),
                     browser_run_exec.as_deref(),
                     volume_backup_exec.as_deref(),
+                    container_exec_exec.as_deref(),
                     &mut seen,
                     &mut executed,
                     desired.as_ref(),
@@ -957,6 +996,60 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
             (Err(e), _) | (_, Err(e)) => {
                 tracing::error!(%e, "usage meter shipper init failed — metering disabled");
+            }
+        }
+    }
+    // Per-hostname traffic analytics: drain every pod's completed minutes
+    // (read-and-delete), merge them per host-minute, push snapshots to the
+    // control plane. Exactly one collector per cell must run — a second
+    // replica would split the drained minutes between two partial
+    // snapshots that overwrite each other upstream.
+    if let Some(traffic_cfg) = config.traffic_analytics.as_ref() {
+        let pod_bases: Vec<(String, String)> = config
+            .pods
+            .iter()
+            .map(|p| (p.id.clone(), p.readyz.clone()))
+            .collect();
+        let token = std::fs::read_to_string(&config.token_file)
+            .expect("token_file unreadable")
+            .trim()
+            .to_string();
+        let timeout = std::time::Duration::from_millis(traffic_cfg.timeout_ms);
+        let tick_every = std::time::Duration::from_secs(traffic_cfg.interval_secs.max(5));
+        match (
+            cell_controller::traffic::HttpTrafficSource::connect(traffic_cfg, &pod_bases),
+            cell_controller::traffic::HttpTrafficSink::new(
+                &config.control_plane_url,
+                &config.cell_id,
+                token,
+                timeout,
+            ),
+        ) {
+            (Ok(src), Ok(sink)) => {
+                let ids = src.pod_ids();
+                let cell = config.cell_id.clone();
+                tokio::spawn(async move {
+                    let mut shipper =
+                        cell_controller::traffic::TrafficShipper::new(src, sink, ids, cell);
+                    let mut tick = tokio::time::interval(tick_every);
+                    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                    loop {
+                        tick.tick().await;
+                        let now = chrono::Utc::now().timestamp_millis().max(0) as u64;
+                        let r = shipper.tick(now).await;
+                        if r.windows_pushed > 0 {
+                            tracing::debug!(
+                                windows = r.windows_pushed,
+                                pending = shipper.pending(),
+                                "traffic analytics pushed"
+                            );
+                        }
+                    }
+                });
+                tracing::info!("traffic analytics collector enabled");
+            }
+            (Err(e), _) | (_, Err(e)) => {
+                tracing::error!(%e, "traffic analytics collector init failed — analytics off");
             }
         }
     }

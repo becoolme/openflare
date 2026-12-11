@@ -4,10 +4,11 @@
 //! wire layer only enforces shape, body cap, token and timeout.
 //!
 //! An OPTIONAL TCP listener (`--mgmt-tcp-listen`) shares the same
-//! router under a SEPARATE bearer token and a per-source-IP rate
-//! limit — it exists for remote `of deploy --url` and is off by
-//! default. The unix socket's security level is never lowered to
-//! accommodate it.
+//! management API under a SEPARATE bearer token and a per-source-IP
+//! rate limit, except that server-local-path deploys stay unix-only;
+//! remote deploys ship bytes to `/v1/deploy/upload`. The listener is
+//! off by default, and the unix socket's security level is never
+//! lowered to accommodate it.
 
 use crate::{keys, worker_pkg, LocalError, OfLocal};
 use axum::{
@@ -78,27 +79,30 @@ pub fn router(root: PathBuf) -> Result<(Router, Arc<Api>), LocalError> {
         renewal: std::sync::RwLock::new(RenewalView::default()),
     });
     Ok((
-        routes(api.clone()).layer(middleware::from_fn_with_state(token, auth)),
+        routes(api.clone(), true).layer(middleware::from_fn_with_state(token, auth)),
         api,
     ))
 }
 
-/// The TCP management listener's router — the same routes on the
-/// SHARED [`Api`] (so /healthz reports the real renewal view), under
-/// a different bearer token plus a per-source-IP rate limit. Never
-/// mounted unless `serve` was explicitly told to listen on TCP.
+/// The TCP management listener's router: the shared routes on the
+/// SHARED [`Api`] (so /healthz reports the real renewal view), except
+/// local-path deploys, under a different bearer token plus a
+/// per-source-IP rate limit. Never mounted unless `serve` was
+/// explicitly told to listen on TCP.
 pub fn tcp_router(api: Arc<Api>, token: Vec<u8>, limiter: Arc<RateLimit>) -> Router {
-    routes(api)
+    routes(api, false)
         .layer(middleware::from_fn_with_state(token, auth))
         .layer(middleware::from_fn_with_state(limiter, rate_limit))
 }
 
-/// Route table shared by both listeners — body caps included.
-fn routes(api: Arc<Api>) -> Router {
-    Router::new()
+/// Route table shared by both listeners, body caps included. The
+/// unix socket alone exposes `/v1/deploy`: it names a server-local
+/// directory, while remote callers must ship their bytes through
+/// `/v1/deploy/upload`.
+fn routes(api: Arc<Api>, local_path_deploy: bool) -> Router {
+    let mut router = Router::new()
         .route("/v1/status", get(status))
         .route("/v1/versions", get(versions))
-        .route("/v1/deploy", post(deploy))
         // A2: remote deploy — the packed bundle + meta + secrets
         // travel in one body; the route-level body limit overrides
         // the global 64KiB below (innermost DefaultBodyLimit wins).
@@ -120,7 +124,11 @@ fn routes(api: Arc<Api>) -> Router {
         // T37b-r: dispatcher metrics live in THIS process's
         // cell-controller registry (standalone runs the
         // dispatcher in-process) — host /metrics can't see them.
-        .route("/v1/metrics", get(metrics_text))
+        .route("/v1/metrics", get(metrics_text));
+    if local_path_deploy {
+        router = router.route("/v1/deploy", post(deploy));
+    }
+    router
         .layer(DefaultBodyLimit::max(MAX_BODY))
         .with_state(api)
 }
@@ -163,7 +171,10 @@ async fn content_length_gate(req: Request, next: Next) -> Result<Response, Statu
 }
 
 /// Per-source-IP rate limiting for the TCP listener only — a fixed
-/// 60s window; the unix socket is owner-only and needs none.
+/// 60s window; the unix socket is owner-only and needs none. Windows
+/// are pruned as new requests arrive, IPv6 peers share one counter per
+/// /64 (the usual host allocation), and the table is capped so pre-auth
+/// address diversity cannot grow memory without bound.
 pub struct RateLimit {
     inner:
         std::sync::Mutex<std::collections::BTreeMap<std::net::IpAddr, (std::time::Instant, u32)>>,
@@ -172,19 +183,47 @@ pub struct RateLimit {
 impl RateLimit {
     /// Requests per source IP per 60s window.
     pub const MAX_PER_MIN: u32 = 60;
+    /// Maximum distinct source keys retained at once. A new source
+    /// beyond the cap is itself rate-limited rather than evicting an
+    /// existing entry, so rotation cannot launder a blocked source.
+    pub const MAX_TRACKED_SOURCES: usize = 4096;
+    const WINDOW: std::time::Duration = std::time::Duration::from_secs(60);
+
     /// New empty limiter.
     pub fn new() -> Arc<Self> {
         Arc::new(Self {
             inner: std::sync::Mutex::new(std::collections::BTreeMap::new()),
         })
     }
-    fn check(&self, ip: std::net::IpAddr) -> bool {
-        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let now = std::time::Instant::now();
-        let entry = g.entry(ip).or_insert((now, 0));
-        if now.duration_since(entry.0) >= std::time::Duration::from_secs(60) {
-            *entry = (now, 0);
+
+    /// The rate-limit identity of one peer. IPv6 uses its /64 prefix:
+    /// privacy-address rotation inside one host allocation must not
+    /// multiply either the request budget or the memory footprint.
+    fn source_key(ip: std::net::IpAddr) -> std::net::IpAddr {
+        match ip {
+            std::net::IpAddr::V4(_) => ip,
+            std::net::IpAddr::V6(v6) => {
+                let prefix = u128::from(v6) & (u128::MAX << 64);
+                std::net::IpAddr::V6(std::net::Ipv6Addr::from(prefix))
+            }
         }
+    }
+
+    fn check(&self, ip: std::net::IpAddr) -> bool {
+        self.check_at(ip, std::time::Instant::now())
+    }
+
+    fn check_at(&self, ip: std::net::IpAddr, now: std::time::Instant) -> bool {
+        let key = Self::source_key(ip);
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        g.retain(|_, (window_start, _)| {
+            now.checked_duration_since(*window_start)
+                .is_some_and(|elapsed| elapsed < Self::WINDOW)
+        });
+        if !g.contains_key(&key) && g.len() >= Self::MAX_TRACKED_SOURCES {
+            return false;
+        }
+        let entry = g.entry(key).or_insert((now, 0));
         entry.1 += 1;
         entry.1 <= Self::MAX_PER_MIN
     }
@@ -570,4 +609,63 @@ async fn metrics_text() -> Response {
         cell_controller::metrics::registry().render(),
     )
         .into_response()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn rate_limit_prunes_stale_windows_on_insert() {
+        let limiter = RateLimit::new();
+        let now = Instant::now();
+        let first = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1));
+        let second = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 2));
+        assert!(limiter.check_at(first, now));
+        assert_eq!(limiter.inner.lock().unwrap().len(), 1);
+
+        assert!(limiter.check_at(second, now + Duration::from_secs(61)));
+        let g = limiter.inner.lock().unwrap();
+        assert_eq!(g.len(), 1);
+        assert!(!g.contains_key(&first));
+        assert!(g.contains_key(&second));
+    }
+
+    #[test]
+    fn rate_limit_never_exceeds_source_cap() {
+        let limiter = RateLimit::new();
+        let now = Instant::now();
+        for n in 0..RateLimit::MAX_TRACKED_SOURCES {
+            let ip = IpAddr::V4(Ipv4Addr::new(198, 51, (n / 256) as u8, (n % 256) as u8));
+            assert!(limiter.check_at(ip, now));
+        }
+        assert_eq!(
+            limiter.inner.lock().unwrap().len(),
+            RateLimit::MAX_TRACKED_SOURCES
+        );
+
+        let new_source = IpAddr::V4(Ipv4Addr::new(203, 0, 113, 1));
+        assert!(!limiter.check_at(new_source, now + Duration::from_secs(1)));
+        assert_eq!(
+            limiter.inner.lock().unwrap().len(),
+            RateLimit::MAX_TRACKED_SOURCES
+        );
+    }
+
+    #[test]
+    fn ipv6_peers_share_one_counter_per_64() {
+        let limiter = RateLimit::new();
+        let now = Instant::now();
+        let first: IpAddr = "2001:db8::1".parse::<Ipv6Addr>().unwrap().into();
+        let same_prefix: IpAddr = "2001:db8::ffff".parse::<Ipv6Addr>().unwrap().into();
+        let other_prefix: IpAddr = "2001:db8:0:1::1".parse::<Ipv6Addr>().unwrap().into();
+        for _ in 0..RateLimit::MAX_PER_MIN {
+            assert!(limiter.check_at(first, now));
+        }
+        assert!(!limiter.check_at(same_prefix, now));
+        assert!(limiter.check_at(other_prefix, now));
+        assert_eq!(limiter.inner.lock().unwrap().len(), 2);
+    }
 }

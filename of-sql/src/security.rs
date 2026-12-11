@@ -430,8 +430,9 @@ fn is_internal_table(name: &str) -> bool {
         || name.to_ascii_lowercase().starts_with("_of_k2_")
 }
 
-/// Full set of expected actions for internal statements: init PRAGMA, _of_dedup table creation,
-/// SELECT/INSERT on _of_dedup, pragma_page_* size statistics. Everything else is rejected.
+/// Full set of expected actions for internal statements: init PRAGMA, _of_dedup table/index creation,
+/// SELECT/INSERT/DELETE on _of_dedup (the retention prune), pragma_page_* size statistics.
+/// Everything else is rejected.
 fn authorize_internal(ctx: AuthContext) -> Authorization {
     match ctx.action {
         AuthAction::Pragma { pragma_name, .. } => {
@@ -446,6 +447,8 @@ fn authorize_internal(ctx: AuthContext) -> Authorization {
                     | "synchronous"
                     | "page_count"
                     | "page_size"
+                    | "max_page_count"
+                    | "temp_store"
                     | "user_version"
                     | "wal_checkpoint"
                     | "wal_autocheckpoint"
@@ -471,8 +474,11 @@ fn authorize_internal(ctx: AuthContext) -> Authorization {
         }
         // T37: when CREATE INDEX creates an index it emits a further Reindex
         // action on the index itself (observed on 3.53.2) -- allow the internal index names, reject others.
+        // The prefixed-name check also covers engine indexes that are not
+        // named after their table (e.g. `_of_dedup_committed_at_idx`).
         AuthAction::Reindex { index_name } => {
-            if is_internal_table(index_name) {
+            if is_internal_table(index_name) || index_name.to_ascii_lowercase().starts_with("_of_")
+            {
                 Authorization::Allow
             } else {
                 Authorization::Deny
@@ -505,29 +511,17 @@ fn authorize_internal(ctx: AuthContext) -> Authorization {
     }
 }
 
-/// `VACUUM` statement-text precheck: strip line comments + collapse whitespace, then match in lowercase.
+/// `VACUUM` statement-text precheck: only the statement's first keyword is
+/// inspected, so string literals and identifiers that merely contain the word
+/// ("Robot Vacuum", `vacuum_log`) stay legal. Leading whitespace and comments
+/// are skipped by the tokenizer, so `/*c*/ VACUUM` is still caught.
 /// T33 decided to [ban VACUUM entirely] (deviating from section 3, which allowed bare VACUUM): bundled 3.53.2's
 /// authorizer has no VACUUM action code; a bare VACUUM was observed to go internally through
 /// `Attach{filename:""}`, indistinguishable at the authorizer layer from the user's `ATTACH ''`,
 /// and ATTACH must be rejected wholesale -- so both VACUUM forms are banned, to be refined once replication lands.
 pub fn looks_like_vacuum(sql: &str) -> bool {
-    let normalized: String = sql
-        .lines()
-        .map(|l| {
-            let t = l.trim_start();
-            if t.starts_with("--") {
-                ""
-            } else {
-                t
-            }
-        })
-        .collect::<Vec<_>>()
-        .join(" ")
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
-        .to_ascii_lowercase();
-    normalized.contains("vacuum")
+    crate::engine::first_sql_keyword(sql)
+        .is_some_and(|keyword| keyword.eq_ignore_ascii_case("vacuum"))
 }
 
 /// Deadline-aware progress handler: checks every ~10k VDBE ops,

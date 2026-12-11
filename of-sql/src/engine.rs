@@ -121,6 +121,14 @@ pub const D1_RESULT_TOO_LARGE: &str =
 pub const D1_DUMP_MAX_BYTES: usize = 64 * 1024 * 1024;
 const D1_DUMP_TOO_LARGE: &str = "D1 dump exceeded the local 64 MiB export limit";
 
+/// Default `PRAGMA max_page_count` for every opened database: 10 GiB at
+/// SQLite's default 4096-byte page, matching Cloudflare D1's documented
+/// per-database size limit. `OF_SQL_MAX_PAGE_COUNT` overrides it (values
+/// below 16 or unparsable fall back to this default); the value is read
+/// when a database is opened, so a change takes effect after `of-sql`
+/// restarts.
+pub const D1_DEFAULT_MAX_PAGE_COUNT: u32 = 2_621_440;
+
 #[derive(Debug, Serialize, Deserialize)]
 pub struct Meta {
     pub served_by: String,
@@ -315,7 +323,68 @@ const DEDUP_DDL: &str = "CREATE TABLE IF NOT EXISTS _of_dedup(
     req_sha TEXT NOT NULL DEFAULT '',
     committed_at INTEGER NOT NULL,
     PRIMARY KEY (epoch, seq)
-)";
+);
+CREATE INDEX IF NOT EXISTS _of_dedup_committed_at_idx ON _of_dedup(committed_at);";
+
+/// How long a committed `_of_dedup` row is kept for replay (wall-clock
+/// seconds). The window only has to cover every in-repo retry horizon:
+/// the signed-request replay window (+-30s, `service::AUTH_SKEW_SECS`),
+/// provider request deadlines (30s budget), the legacy cell-op dispatch
+/// window (120s), and transfer-import polling (capped at 20 min). 24h
+/// leaves an order of magnitude of margin over the longest of those
+/// while bounding the ledger by roughly one day of *write* traffic
+/// instead of one day of all traffic (read-only batches are no longer
+/// recorded at all).
+pub const DEDUP_RETENTION_SECS: i64 = 24 * 60 * 60;
+
+/// Maximum expired dedup rows deleted inside one write transaction.
+/// Pruning runs on every committing write (after the current batch's
+/// ledger row is inserted), so a backlog left by a quiet period drains
+/// at this rate per commit instead of in one unbounded DELETE.
+pub const DEDUP_PRUNE_BATCH_PER_COMMIT: i64 = 256;
+
+/// Largest serialized result stored in the dedup ledger. A write batch
+/// whose full result exceeds this (possible with large
+/// `INSERT ... RETURNING` output) still commits its writes exactly
+/// once, but the ledger keeps [`DEDUP_RESULT_OVERSIZE_MARKER`] instead
+/// of the megabytes; replaying that seq then fails closed instead of
+/// resurrecting (or re-executing) the result.
+pub const DEDUP_RESULT_MAX_BYTES: usize = 1024 * 1024;
+
+/// Sentinel stored in `result_json` when the real result exceeded
+/// [`DEDUP_RESULT_MAX_BYTES`]. Deliberately not a valid `Vec<QueryResult>`
+/// or `ImportOutcome`, so it must be checked before deserialization.
+const DEDUP_RESULT_OVERSIZE_MARKER: &str = "{\"ofDedupResult\":\"oversize\"}";
+
+fn dedup_now_secs() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs() as i64
+}
+
+/// Delete dedup rows older than [`DEDUP_RETENTION_SECS`], oldest first,
+/// at most [`DEDUP_PRUNE_BATCH_PER_COMMIT`] per call. Runs inside the
+/// committing write transaction (under the internal authorizer bypass),
+/// so the prune commits or rolls back with the batch it rides along
+/// with and never needs a second durable publish. The
+/// `committed_at` index keeps the subquery a bounded range scan.
+fn prune_dedup(
+    tx: &rusqlite::Transaction<'_>,
+    internal: &security::InternalFlag,
+) -> Result<(), EngineError> {
+    let cutoff = dedup_now_secs().saturating_sub(DEDUP_RETENTION_SECS);
+    internal.set(true);
+    let r = tx.execute(
+        "DELETE FROM _of_dedup WHERE (epoch, seq) IN \
+         (SELECT epoch, seq FROM _of_dedup WHERE committed_at < ?1 \
+          ORDER BY committed_at ASC LIMIT ?2)",
+        (cutoff, DEDUP_PRUNE_BATCH_PER_COMMIT),
+    );
+    internal.set(false);
+    r.map_err(EngineError::Sqlite)?;
+    Ok(())
+}
 
 /// The same non-empty check as miniflare: `sql.replace(/^\s+--.*/gm, "").trim().len() > 0`
 /// (database.worker.js:175-176). Note `\s+` can swallow newlines: "blank line + comment line"
@@ -365,7 +434,7 @@ fn strip_comment_lines(sql: &str) -> Vec<u8> {
 /// and comments. Transaction control is deliberately rejected on the user path:
 /// the engine owns the surrounding transaction and a user COMMIT/ROLLBACK would
 /// otherwise end it early and defeat whole-batch atomicity.
-fn first_sql_keyword(sql: &str) -> Option<&str> {
+pub(crate) fn first_sql_keyword(sql: &str) -> Option<&str> {
     let bytes = sql.as_bytes();
     let mut i = 0usize;
     loop {
@@ -602,13 +671,24 @@ impl RusqliteEngine {
         // WAL tail is lost while the marker remains -> at claim time the missing data is trusted (fail
         // closed: switched to FULL; the cost is one fsync per commit, far below the object-store RTT of
         // synchronously uploading a segment). Dbs without persistence make no such promise and are untouched.
+        // Bound database growth and keep temporary B-trees in memory so a
+        // malicious query (e.g. zeroblob/recursive CTE) cannot exhaust host disk.
+        let max_pages: u32 = std::env::var("OF_SQL_MAX_PAGE_COUNT")
+            .ok()
+            .and_then(|v| v.parse::<u32>().ok())
+            .filter(|&n| n >= 16)
+            .unwrap_or(D1_DEFAULT_MAX_PAGE_COUNT);
         let init_sql = if wal_capture {
-            "PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0; PRAGMA synchronous=FULL;"
+            format!(
+                "PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0; PRAGMA synchronous=FULL; PRAGMA temp_store=MEMORY; PRAGMA max_page_count={max_pages};"
+            )
         } else {
-            "PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;"
+            format!(
+                "PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA temp_store=MEMORY; PRAGMA max_page_count={max_pages};"
+            )
         };
         let init = conn
-            .execute_batch(init_sql)
+            .execute_batch(&init_sql)
             .and_then(|_| conn.execute_batch(DEDUP_DDL));
         let page_size = conn
             .query_row("PRAGMA page_size", [], |r| r.get::<_, u32>(0))
@@ -1176,7 +1256,8 @@ impl RusqliteEngine {
             };
             let index_count: i64 = inner.conn.query_row(
                 "select count(*) from sqlite_master
-                  where type='index' and name not like 'sqlite_%'",
+                  where type='index' and name not like 'sqlite_%'
+                         and name not like '\\_of\\_%' escape '\\'",
                 [],
                 |r| r.get(0),
             )?;
@@ -1271,6 +1352,16 @@ impl RusqliteEngine {
                         "dedup key collision: (epoch,seq) reused with different payload".into(),
                     ));
                 }
+                if json == DEDUP_RESULT_OVERSIZE_MARKER {
+                    // The write committed exactly once but its result was
+                    // too large to keep: fail closed rather than
+                    // re-executing it or fabricating a result.
+                    return Err(EngineError::Message(
+                        "dedup result oversize: stored result unavailable for replay \
+                         (the write was applied exactly once under this seq)"
+                            .into(),
+                    ));
+                }
                 return serde_json::from_str::<Vec<QueryResult>>(&json)
                     .map_err(|e| EngineError::Message(e.to_string()));
             }
@@ -1285,9 +1376,13 @@ impl RusqliteEngine {
         let mut out = Vec::with_capacity(stmts.len());
         let mut failed: Option<EngineError> = None;
 
+        // Returns the result plus SQLite's own readonly verdict for the
+        // statement (`sqlite3_stmt_readonly`): the batch-level commit
+        // decision (dedup ledger, persist, lsn) keys off whether any
+        // statement was NOT readonly, never off the endpoint used.
         let run_statement = |sql: &str,
                              params_input: Option<&[SqlValue]>|
-         -> Result<QueryResult, EngineError> {
+         -> Result<(QueryResult, bool), EngineError> {
             if is_transaction_control_statement(sql) {
                 // Engine policy rejection before execution: counted as an
                 // errored statement of class `other` (the client did send a
@@ -1391,23 +1486,31 @@ impl RusqliteEngine {
                 changes.max(0) as u64,
                 elapsed_secs,
             );
-            Ok(QueryResult {
-                success: true,
-                results,
-                meta: Meta {
-                    served_by: self.served_by.clone(),
-                    duration: elapsed_secs * 1000.0,
-                    changes,
-                    last_row_id: after_rowid,
-                    changed_db: changes != 0
-                        || after_rowid != before_rowid
-                        || after_size != before_size,
-                    size_after: after_size,
-                    rows_read: nrows,
-                    rows_written: changes,
+            Ok((
+                QueryResult {
+                    success: true,
+                    results,
+                    meta: Meta {
+                        served_by: self.served_by.clone(),
+                        duration: elapsed_secs * 1000.0,
+                        changes,
+                        last_row_id: after_rowid,
+                        changed_db: changes != 0
+                            || after_rowid != before_rowid
+                            || after_size != before_size,
+                        size_after: after_size,
+                        rows_read: nrows,
+                        rows_written: changes,
+                    },
                 },
-            })
+                readonly,
+            ))
         };
+
+        // Flips on the first statement SQLite reports as non-readonly.
+        // A batch that never flips wrote nothing: it gets no dedup row,
+        // no commit and no persist (see the `None` arm below).
+        let mut batch_wrote = false;
 
         // The migration contract keeps one file in one `sql` field all the way
         // from the CLI through the cell. This execution layer is the only layer
@@ -1466,6 +1569,18 @@ impl RusqliteEngine {
                 if !has_statement {
                     continue;
                 }
+                if security::looks_like_vacuum(statement_sql) {
+                    crate::qstats::record_error_sourced(
+                        &self.database_id,
+                        statement_sql,
+                        ctx.query_source,
+                        crate::qstats::ErrorClass::Other,
+                    );
+                    failed = Some(EngineError::Message(
+                        "not authorized: VACUUM is disabled".into(),
+                    ));
+                    break 'batch;
+                }
                 if statement_count > 0
                     && q.params.as_deref().is_some_and(|params| !params.is_empty())
                 {
@@ -1475,7 +1590,12 @@ impl RusqliteEngine {
                     break 'batch;
                 }
                 match run_statement(statement_sql, q.params.as_deref()) {
-                    Ok(result) => out.push(result),
+                    Ok((result, readonly)) => {
+                        if !readonly {
+                            batch_wrote = true;
+                        }
+                        out.push(result);
+                    }
                     Err(e) => {
                         failed = Some(self.normalize_error(e));
                         break 'batch;
@@ -1506,60 +1626,91 @@ impl RusqliteEngine {
                 Err(e)
             }
             None => {
-                // The dedup ledger commits in the same transaction as the business writes
-                if let Some((depoch, dseq)) = ctx.dedup {
-                    let result_json = serde_json::to_string(&out)
-                        .map_err(|e| EngineError::Message(e.to_string()))?;
-                    internal.set(true);
-                    let r = tx.execute(
-                        "INSERT INTO _of_dedup(epoch,seq,result_json,req_sha,committed_at) VALUES(?,?,?,?,?)",
-                        (
-                            depoch as i64,
-                            dseq as i64,
-                            result_json,
-                            req_sha.clone().unwrap_or_default(),
-                            std::time::SystemTime::now()
-                                .duration_since(std::time::UNIX_EPOCH)
-                                .unwrap_or_default()
-                                .as_secs() as i64,
-                        ),
-                    );
-                    internal.set(false);
-                    r.map_err(EngineError::Sqlite)?;
-                }
-                // T35c: final check before commit -- if dropped during batch execution, roll back and report an error,
-                // so writes never land on a file already renamed into .trash and still return success.
-                if self.dropped.load(Ordering::SeqCst) {
-                    drop(tx);
-                    return Err(EngineError::Dropped);
-                }
-                // T36: write the intent lsn before commit (prevents "committed locally but not acked
-                // being trusted" -- an unpersisted commit in the crash window would leave the sidecar ahead of
-                // manifest.lsn; claim forces recovery to clear it).
-                if let Some((p, lsn)) = &persist_intent {
-                    if p.mark_intent(&self.database_id, *lsn).is_err() {
-                        // RV-R31 #2: if the intent marker cannot be written to disk = the local persistence layer
-                        // is untrustworthy -- roll back this batch and refuse to ack (fail closed).
+                if !batch_wrote {
+                    // Every statement was readonly (SQLite's own verdict),
+                    // so the transaction wrote nothing. Retrying such a
+                    // batch is always safe, hence no dedup row; and with
+                    // nothing to commit there is no commit, no persist
+                    // (no WAL segment, no snapshot share) and no lsn
+                    // advance -- which also keeps the reply a pure read
+                    // for the caller's deadline handling. Rollback of a
+                    // read transaction changes nothing.
+                    if self.dropped.load(Ordering::SeqCst) {
                         drop(tx);
-                        return Err(EngineError::Unavailable("local intent marker write failed"));
+                        return Err(EngineError::Dropped);
                     }
-                }
-                tx.commit().map_err(EngineError::Sqlite)?;
-                mark_committed();
-                // T36 section 4.2: with persistence -> segment upload + manifest CAS before ack
-                // (serial under the lock; failure fences and does not ack); without persistence the old semantics are kept.
-                if inner.persist.is_some() {
-                    // the conn borrow was released along with tx -- call directly on inner.
-                    match self.persist_commit(&mut inner, ctx.deadline) {
-                        Ok(_) => Ok(out),
-                        Err(e) => Err(e),
-                    }
-                } else if self.read_only {
-                    // A read transaction commits as a no-op; the replica watermark does not move.
+                    drop(tx);
                     Ok(out)
                 } else {
-                    self.commit_lsn.fetch_add(1, Ordering::SeqCst);
-                    Ok(out)
+                    // The dedup ledger commits in the same transaction as the business writes
+                    if let Some((depoch, dseq)) = ctx.dedup {
+                        let result_json = serde_json::to_string(&out)
+                            .map_err(|e| EngineError::Message(e.to_string()))?;
+                        // Oversize results commit the writes exactly
+                        // once but keep only the marker: replaying the
+                        // seq then fails closed (see the lookup above)
+                        // instead of storing megabytes per ledger row.
+                        let result_json = if result_json.len() > DEDUP_RESULT_MAX_BYTES {
+                            DEDUP_RESULT_OVERSIZE_MARKER.to_string()
+                        } else {
+                            result_json
+                        };
+                        internal.set(true);
+                        let r = tx.execute(
+                            "INSERT INTO _of_dedup(epoch,seq,result_json,req_sha,committed_at) VALUES(?,?,?,?,?)",
+                            (
+                                depoch as i64,
+                                dseq as i64,
+                                result_json,
+                                req_sha.clone().unwrap_or_default(),
+                                dedup_now_secs(),
+                            ),
+                        );
+                        internal.set(false);
+                        r.map_err(EngineError::Sqlite)?;
+                    }
+                    // Bound the ledger oldest-first in this same
+                    // transaction (bounded per commit; see
+                    // `DEDUP_RETENTION_SECS`). Runs even when this batch
+                    // carries no dedup key, so the ledger drains on any
+                    // committing write.
+                    prune_dedup(&tx, &internal)?;
+                    // T35c: final check before commit -- if dropped during batch execution, roll back and report an error,
+                    // so writes never land on a file already renamed into .trash and still return success.
+                    if self.dropped.load(Ordering::SeqCst) {
+                        drop(tx);
+                        return Err(EngineError::Dropped);
+                    }
+                    // T36: write the intent lsn before commit (prevents "committed locally but not acked
+                    // being trusted" -- an unpersisted commit in the crash window would leave the sidecar ahead of
+                    // manifest.lsn; claim forces recovery to clear it).
+                    if let Some((p, lsn)) = &persist_intent {
+                        if p.mark_intent(&self.database_id, *lsn).is_err() {
+                            // RV-R31 #2: if the intent marker cannot be written to disk = the local persistence layer
+                            // is untrustworthy -- roll back this batch and refuse to ack (fail closed).
+                            drop(tx);
+                            return Err(EngineError::Unavailable(
+                                "local intent marker write failed",
+                            ));
+                        }
+                    }
+                    tx.commit().map_err(EngineError::Sqlite)?;
+                    mark_committed();
+                    // T36 section 4.2: with persistence -> segment upload + manifest CAS before ack
+                    // (serial under the lock; failure fences and does not ack); without persistence the old semantics are kept.
+                    if inner.persist.is_some() {
+                        // the conn borrow was released along with tx -- call directly on inner.
+                        match self.persist_commit(&mut inner, ctx.deadline) {
+                            Ok(_) => Ok(out),
+                            Err(e) => Err(e),
+                        }
+                    } else if self.read_only {
+                        // A read transaction commits as a no-op; the replica watermark does not move.
+                        Ok(out)
+                    } else {
+                        self.commit_lsn.fetch_add(1, Ordering::SeqCst);
+                        Ok(out)
+                    }
                 }
             }
         };
@@ -1686,6 +1837,16 @@ impl RusqliteEngine {
                         "dedup key collision: (epoch,seq) reused with different payload".into(),
                     ));
                 }
+                if json == DEDUP_RESULT_OVERSIZE_MARKER {
+                    // Same fail-closed replay rule as the query path: an
+                    // oversize marker can only be here via a colliding
+                    // query-batch seq (import outcomes are compact).
+                    return Err(EngineError::Message(
+                        "dedup result oversize: stored result unavailable for replay \
+                         (the write was applied exactly once under this seq)"
+                            .into(),
+                    ));
+                }
                 return serde_json::from_str::<ImportOutcome>(&json)
                     .map_err(|e: serde_json::Error| EngineError::Message(e.to_string()));
             }
@@ -1800,10 +1961,7 @@ impl RusqliteEngine {
                             dseq as i64,
                             result_json,
                             req_sha.clone().unwrap_or_default(),
-                            std::time::SystemTime::now()
-                                .duration_since(std::time::UNIX_EPOCH)
-                                .unwrap_or_default()
-                                .as_secs() as i64,
+                            dedup_now_secs(),
                         ),
                     );
                     internal.set(false);
@@ -1812,6 +1970,9 @@ impl RusqliteEngine {
                         return Err(EngineError::Sqlite(e));
                     }
                 }
+                // Same bounded-ledger prune as the query path, in this
+                // transaction (see `DEDUP_RETENTION_SECS`).
+                prune_dedup(&tx, &internal)?;
                 if self.dropped.load(Ordering::SeqCst) {
                     drop(tx);
                     return Err(EngineError::Dropped);
@@ -2030,6 +2191,59 @@ impl RusqliteEngine {
         result
     }
 
+    /// Engine-internal read transaction -- the same gate/lease/deadline handling as
+    /// [`Self::exec_internal`], but the transaction is never committed and no LSN
+    /// advances. Any write the closure performs is rolled back when the transaction
+    /// is dropped, so callers may only use it for bounded read-only probes.
+    ///
+    /// This exists for polling paths such as the queue dispatcher's backlog hint:
+    /// a durable commit on every idle poll would upload a WAL segment and eventually
+    /// a snapshot for a queue that has no traffic.
+    pub(crate) fn read_internal<T>(
+        &self,
+        ctx: &TxnCtx,
+        f: impl FnOnce(&rusqlite::Transaction<'_>) -> Result<T, EngineError>,
+    ) -> Result<T, EngineError> {
+        if self.dropped.load(Ordering::SeqCst) {
+            return Err(EngineError::Dropped);
+        }
+        if self.fenced.load(Ordering::SeqCst) {
+            return Err(EngineError::Fenced(self.lease_epoch.load(Ordering::SeqCst)));
+        }
+        let mut inner = self.lock_inner(ctx.deadline)?;
+        self.ensure_lease(&mut inner, ctx.deadline)?;
+        let internal = inner.internal.clone();
+
+        let result = {
+            let tx = inner.conn.transaction().map_err(EngineError::Sqlite)?;
+            security::arm_deadline(&tx, ctx.deadline);
+            // Drop guard: the bypass flag is reset whether f returns, Errs or panics.
+            struct FlagReset(security::InternalFlag);
+            impl Drop for FlagReset {
+                fn drop(&mut self) {
+                    self.0.set(false);
+                }
+            }
+            internal.set(true);
+            let _guard = FlagReset(internal);
+            let out = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(&tx)));
+            match out {
+                Err(_panic) => Err(EngineError::Message("internal read panicked".into())),
+                Ok(Err(e)) => Err(e),
+                Ok(Ok(v)) => {
+                    if self.dropped.load(Ordering::SeqCst) {
+                        Err(EngineError::Dropped)
+                    } else {
+                        Ok(v)
+                    }
+                }
+            }
+            // `tx` is dropped here: an intentionally uncommitted read transaction.
+        };
+        security::disarm_deadline(&inner.conn);
+        result
+    }
+
     /// Current commit position (the source of the bookmark's lsn).
     pub fn commit_lsn(&self) -> u64 {
         self.commit_lsn.load(Ordering::SeqCst)
@@ -2119,8 +2333,10 @@ pub enum DumpMode {
     Data,
 }
 
-/// Optional shaping of a dump. The default (Full, no table filter) is
-/// exactly the workerd `dumpSql` byte shape pinned by the golden vectors.
+/// Optional shaping of a dump. The default (Full, no table filter) keeps
+/// the workerd `dumpSql` statement shape pinned by the golden vectors;
+/// control characters in TEXT are emitted as round-trip-safe `char()`
+/// concatenation (see `dump_quote`).
 #[derive(Debug, Clone, Copy)]
 pub struct DumpOptions<'a> {
     pub mode: DumpMode,
@@ -2379,6 +2595,12 @@ pub fn dump_sql_into(
                     continue;
                 }
             }
+            // Engine-internal objects (the dedup ledger and its
+            // `committed_at` index) are never part of a user dump: the
+            // receiving engine recreates them at open.
+            if tbl_name.starts_with("_of_") {
+                continue;
+            }
             sink.emit(format!("{sql};").as_bytes())?;
         }
     }
@@ -2464,10 +2686,10 @@ fn dump_cell(v: rusqlite::types::ValueRef<'_>) -> String {
         ValueRef::Null => "NULL".into(),
         ValueRef::Integer(i) => i.to_string(),
         ValueRef::Real(f) => dump_real(f),
-        // shell.c.in output_quoted_escaped_string: a literal newline/CR
-        // cannot be embedded in a dump line, so they are written as
-        // `\n`/`\r` and restored with replace(...,char(10|13)).
-        ValueRef::Text(t) => dump_quote(&String::from_utf8_lossy(t)),
+        // Text may hold invalid UTF-8 (SQLite stores TEXT bytes verbatim);
+        // those values are emitted as a byte-exact CAST instead of being
+        // lossy-decoded.
+        ValueRef::Text(t) => dump_text(t),
         ValueRef::Blob(b) => {
             let mut s = String::with_capacity(3 + b.len() * 2);
             s.push_str("X'");
@@ -2490,33 +2712,48 @@ fn dump_real(f: f64) -> String {
     }
 }
 
-fn dump_quote(text: &str) -> String {
-    let mut lf = false;
-    let mut cr = false;
-    let mut quoted = String::with_capacity(text.len() + 2);
-    quoted.push('\'');
-    for ch in text.chars() {
-        match ch {
-            '\'' => quoted.push_str("''"),
-            '\n' => {
-                lf = true;
-                quoted.push_str("\\n");
+fn dump_text(bytes: &[u8]) -> String {
+    match std::str::from_utf8(bytes) {
+        Ok(text) => dump_quote(text),
+        Err(_) => {
+            let mut s = String::with_capacity(17 + bytes.len() * 2);
+            s.push_str("CAST(X'");
+            for byte in bytes {
+                s.push_str(&format!("{byte:02x}"));
             }
-            '\r' => {
-                cr = true;
-                quoted.push_str("\\r");
-            }
-            _ => quoted.push(ch),
+            s.push_str("' AS TEXT)");
+            s
         }
     }
-    quoted.push('\'');
-    if cr {
-        quoted = format!("replace({quoted},'\\r',char(13))");
+}
+
+/// Quote a TEXT value so the dump re-imports it byte-for-byte.
+///
+/// Newline, carriage return and NUL cannot be embedded in a dump line as
+/// literal bytes (NUL also ends SQLite's tokenizer), so they are emitted as
+/// `char(10)`, `char(13)` and `char(0)` joined with `||`. Unlike shell.c's
+/// `\n`/`\r` escape + `replace()` form, concatenation has no escape sequence
+/// to collide with: a value that already contains the literal two-character
+/// text `\n` stays that text on re-import.
+fn dump_quote(text: &str) -> String {
+    let mut segments: Vec<String> = Vec::new();
+    let mut literal = String::new();
+    for ch in text.chars() {
+        match ch {
+            '\'' => literal.push_str("''"),
+            '\n' | '\r' | '\0' => {
+                if !literal.is_empty() {
+                    segments.push(format!("'{}'", std::mem::take(&mut literal)));
+                }
+                segments.push(format!("char({})", ch as u32));
+            }
+            _ => literal.push(ch),
+        }
     }
-    if lf {
-        quoted = format!("replace({quoted},'\\n',char(10))");
+    if !literal.is_empty() || segments.is_empty() {
+        segments.push(format!("'{literal}'"));
     }
-    quoted
+    segments.join("||")
 }
 
 fn value_to_json(v: rusqlite::types::ValueRef) -> Result<serde_json::Value, EngineError> {
@@ -3318,6 +3555,10 @@ impl EngineRegistry {
                 }
             }
         }
+        // The tombstone is permanent from here on: drop the database's
+        // metric series (in-flight holders may recreate them once by
+        // emitting after this point; the cap bounds that residue).
+        crate::metrics::forget_database(database_id);
         Ok(existed)
     }
 
@@ -3349,6 +3590,7 @@ impl EngineRegistry {
                     Ok(crate::persist::GcTombstonedOutcome::Reclaimed(freed)) => {
                         out.reclaimed += 1;
                         out.objects_freed += freed;
+                        crate::metrics::forget_database(&id);
                         // best-effort sentinel; a failed write only means one more rescan next round,
                         // idempotent and cheap.
                         let _ = crate::paths::write_gc_done(root, &id);
@@ -3361,6 +3603,7 @@ impl EngineRegistry {
                     }
                     Ok(crate::persist::GcTombstonedOutcome::Empty) => {
                         out.reclaimed += 1;
+                        crate::metrics::forget_database(&id);
                         let _ = crate::paths::write_gc_done(root, &id);
                     }
                     Ok(crate::persist::GcTombstonedOutcome::Retained) => {

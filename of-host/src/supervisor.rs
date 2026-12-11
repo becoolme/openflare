@@ -22,7 +22,7 @@ use crate::state::{TenantState, Transition};
 use arc_swap::ArcSwap;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, Notify};
@@ -1167,9 +1167,8 @@ impl TenantRuntime {
     /// Test hook (MIG-11-r2): model "deployed but NOTHING serving" —
     /// every route map empties and the serving marker drops, exactly
     /// the state a failed serialized-switch launch / crash leaves
-    /// behind (state may still read `Ready`: the transition table
-    /// keeps `Ready` for a failed switch). `resolve_through_switch`
-    /// must answer `NoServing`, never `NotDeclared`.
+    /// behind. `resolve_through_switch` must answer `NoServing`,
+    /// never `NotDeclared`.
     #[doc(hidden)]
     pub fn test_uninstall(&self) {
         self.set_serving(false);
@@ -1203,6 +1202,12 @@ pub struct DoDeletion {
     pub worker_id: String,
     /// `Some` → exactly that class; `None` → the whole worker dir.
     pub class_key: Option<String>,
+    /// The `compute.desired` revision in which the control plane
+    /// confirmed the deletion (issue #415). A tombstone whose
+    /// revision is at or before the last revision at which the
+    /// scoped worker/class was observed in desired state was
+    /// superseded by a re-created worker and must not purge.
+    pub revision: u64,
 }
 
 /// Commands into the supervisor actor.
@@ -1320,6 +1325,38 @@ struct PendingLaunch {
     /// counts `prewarm_total{outcome="failed"}` and retires the spent
     /// gen dir; a success installs the warm process itself.
     prewarm_swap: bool,
+    /// #409: pid of the child this attempt spawned, once known (`0`
+    /// before spawn). `launch_one` stores it right after spawn; the
+    /// swap path presets the warm generation's pid. `abort_pending`
+    /// hands the sink to the dying entry so the leases release only
+    /// after the pid is actually reaped — merely aborting the task
+    /// only *schedules* the kill.
+    child_pid: Arc<AtomicU32>,
+}
+
+/// #409: an aborted pending/prewarm attempt whose child may still be
+/// alive. Its DO leases stay held — and no later launch may acquire —
+/// until the child is reaped: fencing early let the next generation
+/// acquire and restore/replace the class dirs under the still-writing
+/// aborted child (two writers).
+struct DyingPending {
+    /// Aborted launch/prewarm task, when the child lives inside one.
+    task: Option<JoinHandle<()>>,
+    /// Known child pid (parked warm generation), when it never
+    /// lived inside a task.
+    pid: Option<u32>,
+    /// Pid sink shared with the launch task (see
+    /// `PendingLaunch::child_pid`) when the pid is not yet known.
+    child_pid: Option<Arc<AtomicU32>>,
+    /// Leases held for the aborted attempt — fenced only at reap.
+    leases: Vec<DoLeaseEntry>,
+    /// The attempt's work dir — kept referenced (never swept under
+    /// the dying child) and retired at reap when `retire_dir`.
+    work_dir: PathBuf,
+    /// Retire `work_dir` through the prewarm teardown at reap.
+    retire_dir: bool,
+    /// When the abort landed — anchors the bounded reap wait.
+    aborted_at: Instant,
 }
 
 /// MIG-9: an off-actor `workerd test` preflight in flight. `attempt`
@@ -1358,6 +1395,10 @@ struct PrewarmCtx {
     live_config: PathBuf,
     /// The attempt's own work dir — `dir_referenced` covers it.
     work_dir: PathBuf,
+    /// #409: pid sink for the in-flight spawn task (see
+    /// `PendingLaunch::child_pid`) — `abort_pending` moves it to the
+    /// dying entry when the episode is abandoned mid-spawn.
+    child_pid: Arc<AtomicU32>,
     /// Prewarm start — `of_host_prewarm_seconds` anchor.
     started_at: Instant,
     /// MIG-13-r2/L2: end of the episode's lifetime — the swap must
@@ -1449,6 +1490,13 @@ struct DrainingGen {
     id: u64,
     pid: u32,
     slots: Arc<BTreeMap<String, Arc<EndpointSlot>>>,
+    /// #407: the non-HTTP slot maps ride along into draining so the
+    /// drain waits for in-flight cron / queue / workflow work before
+    /// SIGTERM, exactly as it already did for HTTP requests. Dropping
+    /// them here made that work invisible to the idle check.
+    qconsumer_slots: Arc<BTreeMap<String, Arc<EndpointSlot>>>,
+    wfops_slots: Arc<BTreeMap<String, Arc<EndpointSlot>>>,
+    cron_slots: Arc<BTreeMap<String, Arc<EndpointSlot>>>,
     /// MIG-11: when the generation entered draining — the
     /// `drain → SIGTERM` stage anchor for the switch histogram.
     entered_at: Instant,
@@ -1471,9 +1519,9 @@ struct DrainingGen {
     leases: Vec<DoLeaseEntry>,
     /// MIG-12: this generation's `of-wu-probe` endpoint (from its
     /// launch spec) — `None` = no waitUntil accounting, the drain
-    /// SIGTERMs at HTTP idle exactly as before.
+    /// SIGTERMs at all-slot idle exactly as before.
     waituntil: Option<WorkerEndpoint>,
-    /// First tick HTTP idle was observed — anchors `wait_until_grace`
+    /// First tick all-slot idle was observed — anchors `wait_until_grace`
     /// (cleared if the gen goes busy again, though slots stay closed
     /// so this can only flap through in-flight stragglers).
     wu_idle_since: Option<Instant>,
@@ -1928,6 +1976,11 @@ pub fn spawn_supervisor(
         tenant_dir: d.tenant_dir.clone(),
         worker_classes: d.worker_classes.clone(),
     }));
+    // Issue #415: seed the last-observed-presence revisions from the
+    // first-boot spec so a stale tombstone replayed to this fresh
+    // actor can still be recognised as superseded.
+    let mut do_presence_rev = std::collections::BTreeMap::new();
+    Actor::record_presence(&mut do_presence_rev, &spec);
     let actor = Actor {
         tenant_id: runtime.tenant_id.clone(),
         runtime: runtime.clone(),
@@ -1951,6 +2004,8 @@ pub fn spawn_supervisor(
         active: None,
         draining: Vec::new(),
         pending: None,
+        dying_pending: Vec::new(),
+        launch_deferred: false,
         seq: 0,
         cooldown_until: None,
         half_open: false,
@@ -1979,6 +2034,7 @@ pub fn spawn_supervisor(
         live_no_signal_warned: false,
         do_class_keys: std::collections::BTreeSet::new(),
         do_deletions: std::collections::BTreeMap::new(),
+        do_presence_rev,
         departing_snap_pending: std::collections::BTreeMap::new(),
         held_departing: Vec::new(),
         carried_leases: Vec::new(),
@@ -2056,6 +2112,15 @@ struct Actor {
     active: Option<LiveGen>,
     draining: Vec<DrainingGen>,
     pending: Option<PendingLaunch>,
+    /// #409: aborted attempts whose children are not yet reaped.
+    /// Their leases stay held (unfenced) and every launch waits
+    /// (see `launch_deferred`) until `service_dying_pending` proves
+    /// each child dead — releasing earlier allowed two writers.
+    dying_pending: Vec<DyingPending>,
+    /// #409: a launch was requested while `dying_pending` was
+    /// non-empty and deferred; the reap service re-drives it once
+    /// the last dying child is reaped.
+    launch_deferred: bool,
     seq: u64,
     cooldown_until: Option<Instant>,
     half_open: bool,
@@ -2193,6 +2258,14 @@ struct Actor {
     /// WHOLE worker dir. The sweep destroys only tombstoned entries;
     /// everything else is retained (exclusion/eviction ≠ deletion).
     do_deletions: std::collections::BTreeMap<String, std::collections::BTreeSet<String>>,
+    /// Issue #415: `(worker_id, class_key_or_empty)` → the highest
+    /// desired revision at which that scope was last observed
+    /// declared (empty key = the worker itself declared). Lets the
+    /// actor recognise a deletion tombstone confirmed at or before
+    /// that revision as superseded by a re-created worker — the
+    /// plane keeps re-sending the `(worker, "")` tombstone until its
+    /// cutoff, long after the new incarnation is serving.
+    do_presence_rev: std::collections::BTreeMap<(String, String), u64>,
     /// DO1: departing-class final snapshots that FAILED after the
     /// writer exited — retried with exponential backoff until the
     /// baseline commits; the sweep keeps those dirs so the source
@@ -2348,6 +2421,15 @@ impl Drop for Actor {
                 t.abort();
             }
         }
+        // #409: dying entries' tasks were already aborted when the
+        // entry was parked; abort again as a belt-and-braces (the
+        // actor itself is going away, so the bounded fence below
+        // is the shutdown path — TTL semantics for the rest).
+        for d in &self.dying_pending {
+            if let Some(t) = &d.task {
+                t.abort();
+            }
+        }
         if let Some(live) = &self.active {
             live.watcher.abort();
         }
@@ -2374,6 +2456,9 @@ impl Drop for Actor {
             leases.extend(g.leases.iter().cloned());
         }
         leases.extend(self.pending_do_leases.iter().cloned());
+        for d in &self.dying_pending {
+            leases.extend(d.leases.iter().cloned());
+        }
         // DO1-r2: a held departing lease becomes a dead-marker here —
         // the on-disk `.final-snap-pending` marker re-seeds the retry
         // on the next host, which then commits via the fenced path.
@@ -2631,37 +2716,254 @@ impl Actor {
         }
     }
 
-    /// RV-R53: merge the signed tombstone set, queue object-store
-    /// purges for named class keys, then let the sweep do the local
-    /// work. Tombstones are monotonically unioned — a later revision
-    /// that drops a tombstone entry (already consumed by the control
-    /// plane) must not resurrect deleted state, and a not-yet-acked
-    /// revision always re-carries it.
+    // ---- issue #415: re-created-worker tombstone guard ----
+
+    /// Whether `spec` declares `worker_id` (an endpoint, or a DO
+    /// worker-classes entry — test specs may carry either alone).
+    fn spec_declares_worker(spec: &TenantLaunchSpec, worker_id: &str) -> bool {
+        spec.worker_endpoints.contains_key(worker_id)
+            || spec
+                .do_storage
+                .as_ref()
+                .is_some_and(|d| d.worker_classes.contains_key(worker_id))
+    }
+
+    /// Whether `spec` declares class `key` for `worker_id`.
+    fn spec_declares_class(spec: &TenantLaunchSpec, worker_id: &str, key: &str) -> bool {
+        spec.do_storage
+            .as_ref()
+            .and_then(|d| d.worker_classes.get(worker_id))
+            .is_some_and(|keys| keys.iter().any(|k| k == key))
+    }
+
+    /// The desired and serving specs, in that order — the union is
+    /// the keep set a tombstone must never purge: desired alone
+    /// would orphan a class a failed switch still serves from, and
+    /// serving alone would purge a class the pending generation has
+    /// just declared (its dirs are assembled before it installs).
+    fn keep_specs(&self) -> [Option<&TenantLaunchSpec>; 2] {
+        [
+            self.desired_spec.as_deref(),
+            self.active.as_ref().map(|g| g.spec.as_ref()),
+        ]
+    }
+
+    fn worker_declared(&self, worker_id: &str) -> bool {
+        self.keep_specs()
+            .into_iter()
+            .flatten()
+            .any(|s| Self::spec_declares_worker(s, worker_id))
+    }
+
+    fn class_declared(&self, worker_id: &str, key: &str) -> bool {
+        self.keep_specs()
+            .into_iter()
+            .flatten()
+            .any(|s| Self::spec_declares_class(s, worker_id, key))
+    }
+
+    fn declared_classes(&self, worker_id: &str) -> std::collections::BTreeSet<String> {
+        let mut out = std::collections::BTreeSet::new();
+        for spec in self.keep_specs().into_iter().flatten() {
+            if let Some(keys) = spec
+                .do_storage
+                .as_ref()
+                .and_then(|d| d.worker_classes.get(worker_id))
+            {
+                out.extend(keys.iter().cloned());
+            }
+        }
+        out
+    }
+
+    /// Record the highest observed desired revision per declared
+    /// scope from `spec` (its relaunch context carries the revision;
+    /// specs without one — direct test fixtures — simply do not
+    /// extend the map, and the keep-set checks still apply).
+    fn record_presence(
+        map: &mut std::collections::BTreeMap<(String, String), u64>,
+        spec: &TenantLaunchSpec,
+    ) {
+        let Some(revision) = spec.relaunch.as_ref().map(|r| r.revision) else {
+            return;
+        };
+        if revision == 0 {
+            return;
+        }
+        let bump = |map: &mut std::collections::BTreeMap<(String, String), u64>,
+                    key: (String, String)| {
+            let entry = map.entry(key).or_insert(0);
+            *entry = (*entry).max(revision);
+        };
+        let mut workers: std::collections::BTreeSet<&str> =
+            spec.worker_endpoints.keys().map(|s| s.as_str()).collect();
+        if let Some(d) = &spec.do_storage {
+            workers.extend(d.worker_classes.keys().map(|s| s.as_str()));
+            for (worker, keys) in &d.worker_classes {
+                for key in keys {
+                    bump(map, (worker.clone(), key.clone()));
+                }
+            }
+        }
+        for worker in workers {
+            bump(map, (worker.to_string(), String::new()));
+        }
+    }
+
+    /// A tombstone confirmed at or before the last revision at
+    /// which its scope was observed declared predates the current
+    /// incarnation of that worker/class — superseded.
+    fn deletion_superseded(&self, worker_id: &str, key: &str, revision: u64) -> bool {
+        self.do_presence_rev
+            .get(&(worker_id.to_string(), key.to_string()))
+            .is_some_and(|present| revision <= *present)
+    }
+
+    /// Prune recorded tombstones a re-declared worker/class has
+    /// superseded: the blanket `""` licence for any currently
+    /// declared worker, and any class key currently declared. A
+    /// worker that merely left the spec keeps its recorded
+    /// entries — pruning must never resurrect a genuine deletion
+    /// recorded while the worker was absent.
+    fn prune_superseded_deletions(&mut self) {
+        if self.do_deletions.is_empty() {
+            return;
+        }
+        let mut workers = std::collections::BTreeSet::new();
+        for spec in self.keep_specs().into_iter().flatten() {
+            workers.extend(spec.worker_endpoints.keys().cloned());
+            if let Some(d) = &spec.do_storage {
+                workers.extend(d.worker_classes.keys().cloned());
+            }
+        }
+        for worker in &workers {
+            let keep = self.declared_classes(worker);
+            if let Some(set) = self.do_deletions.get_mut(worker) {
+                set.remove("");
+                for key in &keep {
+                    set.remove(key);
+                }
+            }
+        }
+        self.do_deletions.retain(|_, set| !set.is_empty());
+    }
+
+    /// Every 64-hex class-dir name currently under the worker's
+    /// DO dir (empty when the tenant dir is unknown or unreadable).
+    fn worker_class_dirs(&self, worker_id: &str) -> Vec<String> {
+        let Some(dir) = &self.do_tenant_dir else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        if let Ok(entries) = std::fs::read_dir(dir.join(worker_id)) {
+            for e in entries.flatten() {
+                let n = e.file_name();
+                if let Some(k) = n.to_str() {
+                    if k.len() == 64 && k.bytes().all(|b| b.is_ascii_hexdigit()) {
+                        out.push(k.to_string());
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// RV-R53 + issue #415: merge the signed tombstone set and
+    /// queue object-store purges — except for scopes a re-created
+    /// worker has superseded. `workerId` is `team:name`, reused
+    /// when a worker is deleted and created again, and the plane
+    /// keeps re-sending the `(worker, "")` tombstone until its
+    /// cutoff; without the keep-set/revision guard the new
+    /// incarnation's class would lose its snapshots, WAL and
+    /// placement record to the durable purge. Tombstones for
+    /// scopes NOT currently declared keep the RV-R53 union
+    /// semantics (a later revision dropping an entry must not
+    /// resurrect already-confirmed-deleted state).
     fn on_deletions(&mut self, list: Vec<DoDeletion>) {
         for d in list {
-            let key = d.class_key.clone().unwrap_or_default();
-            self.do_deletions
-                .entry(d.worker_id.clone())
-                .or_default()
-                .insert(key.clone());
-            if key.is_empty() {
-                // Whole-worker tombstone: enumerate its class dirs so
-                // object cleanup is queued for every class key.
-                if let (Some(purge), Some(dir)) = (&self.deps.purge, &self.do_tenant_dir) {
-                    let worker_dir = dir.join(&d.worker_id);
-                    if let Ok(entries) = std::fs::read_dir(&worker_dir) {
-                        for e in entries.flatten() {
-                            let n = e.file_name();
-                            if let Some(k) = n.to_str() {
-                                if k.len() == 64 && k.bytes().all(|b| b.is_ascii_hexdigit()) {
-                                    purge.queue(&self.tenant_id, &d.worker_id, k);
-                                }
+            match &d.class_key {
+                Some(key) => {
+                    if self.class_declared(&d.worker_id, key)
+                        || self.deletion_superseded(&d.worker_id, key, d.revision)
+                    {
+                        tracing::info!(
+                            tenant = %self.tenant_id,
+                            worker = %d.worker_id,
+                            class = %key,
+                            revision = d.revision,
+                            "ignoring superseded class tombstone — scope declared again"
+                        );
+                        if let Some(set) = self.do_deletions.get_mut(&d.worker_id) {
+                            set.remove(key);
+                        }
+                        if self
+                            .do_deletions
+                            .get(&d.worker_id)
+                            .is_some_and(|s| s.is_empty())
+                        {
+                            self.do_deletions.remove(&d.worker_id);
+                        }
+                        continue;
+                    }
+                    self.do_deletions
+                        .entry(d.worker_id.clone())
+                        .or_default()
+                        .insert(key.clone());
+                    if let Some(purge) = &self.deps.purge {
+                        purge.queue(&self.tenant_id, &d.worker_id, key);
+                    }
+                }
+                None => {
+                    if self.worker_declared(&d.worker_id) {
+                        // Stale whole-worker tombstone for the
+                        // re-created worker: expand it to the
+                        // concrete class dirs present NOW, minus
+                        // the keep set — the previous incarnation's
+                        // classes are still purged, the current
+                        // ones never are, and no blanket `""`
+                        // licence is retained for a later spec drop
+                        // to (mis)use.
+                        tracing::info!(
+                            tenant = %self.tenant_id,
+                            worker = %d.worker_id,
+                            revision = d.revision,
+                            "whole-worker tombstone for a declared worker — purging only non-declared class dirs"
+                        );
+                        for k in self.worker_class_dirs(&d.worker_id) {
+                            if self.class_declared(&d.worker_id, &k) {
+                                continue;
+                            }
+                            self.do_deletions
+                                .entry(d.worker_id.clone())
+                                .or_default()
+                                .insert(k.clone());
+                            if let Some(purge) = &self.deps.purge {
+                                purge.queue(&self.tenant_id, &d.worker_id, &k);
+                            }
+                        }
+                        self.prune_superseded_deletions();
+                    } else if self.deletion_superseded(&d.worker_id, "", d.revision) {
+                        tracing::info!(
+                            tenant = %self.tenant_id,
+                            worker = %d.worker_id,
+                            revision = d.revision,
+                            "ignoring superseded whole-worker tombstone — worker declared again after it"
+                        );
+                    } else {
+                        // Genuine whole-worker deletion: retain the
+                        // blanket licence and queue object cleanup
+                        // for every class dir present now.
+                        self.do_deletions
+                            .entry(d.worker_id.clone())
+                            .or_default()
+                            .insert(String::new());
+                        if let Some(purge) = &self.deps.purge {
+                            for k in self.worker_class_dirs(&d.worker_id) {
+                                purge.queue(&self.tenant_id, &d.worker_id, &k);
                             }
                         }
                     }
                 }
-            } else if let Some(purge) = &self.deps.purge {
-                purge.queue(&self.tenant_id, &d.worker_id, &key);
             }
         }
         self.maybe_sweep_do_dirs();
@@ -2705,7 +3007,14 @@ impl Actor {
         if let Some(d) = &spec.do_storage {
             self.do_tenant_dir = Some(d.tenant_dir.clone());
         }
+        // Issue #415: note this desired revision's declared scopes
+        // BEFORE the switch, then prune tombstones the new desired
+        // supersedes — a worker/class declared again after its
+        // deletion was confirmed is a new incarnation, and the old
+        // tombstone must not authorise purging it later.
+        Self::record_presence(&mut self.do_presence_rev, &spec);
         self.desired_spec = Some(Box::new(spec));
+        self.prune_superseded_deletions();
         // Scale-to-zero: a redeploy cancels a hibernation in progress
         // (the Ready logic below then switches normally) and re-arms
         // the idle evaluation — structural blocks are per-content.
@@ -2914,6 +3223,8 @@ impl Actor {
         let probe_timeout = self.probe_timeout;
         let kill_grace = self.kill_grace;
         let work_dir = spec.work_dir.clone();
+        let child_pid = Arc::new(AtomicU32::new(0));
+        let task_pid = child_pid.clone();
         let task = tokio::spawn(async move {
             let result = launch_one(
                 seq,
@@ -2923,6 +3234,7 @@ impl Actor {
                 ready_timeout,
                 probe_timeout,
                 kill_grace,
+                task_pid,
             )
             .await;
             let _ = ev_tx.send(Ev::PrewarmDone { seq, result }).await;
@@ -2935,6 +3247,7 @@ impl Actor {
             warm: None,
             live_config,
             work_dir,
+            child_pid,
             started_at: Instant::now(),
             expires_at: Instant::now() + self.prewarm_ttl,
         });
@@ -3262,14 +3575,20 @@ impl Actor {
     /// Terminate a generation that never got installed (stale apply or
     /// drain during launch).
     fn kill_uninstalled(&mut self, mut gen: PendingGen) {
-        // Any leases this gen acquired die with it — the writer is
-        // being killed, never installed.
-        Self::release_leases(&*self.deps.placement, &self.tenant_id, &gen.leases);
+        // #409: the leases this gen acquired fence only AFTER the
+        // terminate below reaps the child (`terminate_child` waits
+        // the SIGKILL reaping) — fencing up front let a successor
+        // acquire the class dirs while this writer was still dying
+        // through its SIGTERM grace (two writers).
+        let leases = std::mem::take(&mut gen.leases);
+        let placement = self.deps.placement.clone();
+        let tenant = self.tenant_id.clone();
         let pid = gen.pid;
         let work_dir = gen.spec.work_dir.clone();
         let kill_grace = self.kill_grace;
         tokio::spawn(async move {
             terminate_child(&mut gen.child.inner, pid, kill_grace).await;
+            Self::release_leases(&*placement, &tenant, &leases);
             let _ = std::fs::remove_dir_all(&work_dir);
         });
     }
@@ -3288,6 +3607,9 @@ impl Actor {
             || self.active.as_ref().is_some_and(|g| g.work_dir == dir)
             || self.pending.as_ref().is_some_and(|p| p.work_dir == dir)
             || self.prewarm.as_ref().is_some_and(|p| p.work_dir == dir)
+            // #409: an aborted-but-unreaped child's dir stays put
+            // until the reap service retires it.
+            || self.dying_pending.iter().any(|d| d.work_dir == dir)
             || self.draining.iter().any(|g| g.work_dir == dir)
     }
 
@@ -3527,6 +3849,15 @@ impl Actor {
                 .stats
                 .circuit_opens
                 .fetch_add(1, Ordering::Relaxed);
+            // Ready/SwitchFailed with no active generation means
+            // the old generation is already gone (post-drain
+            // switch) — pass through Crashed, the same
+            // Crash -> CircuitTrip sequence `on_exited` uses, so a
+            // latched SwitchFailed opens the circuit instead of
+            // ignoring the trip and stranding the tenant.
+            if matches!(self.state, TenantState::Ready | TenantState::SwitchFailed) {
+                self.transit(Transition::Crash);
+            }
             self.transit(Transition::CircuitTrip);
             tracing::warn!(
                 tenant = %self.tenant_id,
@@ -3534,6 +3865,15 @@ impl Actor {
                 reason = failure.reason,
                 "failure threshold reached; circuit open"
             );
+        } else if matches!(self.state, TenantState::Ready | TenantState::SwitchFailed) {
+            // Post-drain failure: the old generation was already
+            // drained for this switch, so nothing is serving.
+            // Staying Ready would report a serving tenant with no
+            // generation (and SwitchFailed never retries at all) —
+            // land in Crashed with the same backoff retry, which
+            // `on_tick` relaunches from.
+            self.transit(Transition::Crash);
+            self.retry_at = Some(now + self.backoff.next_delay(self.jitter()));
         } else {
             self.transit(Transition::LaunchFailed);
             self.retry_at = Some(now + self.backoff.next_delay(self.jitter()));
@@ -3703,6 +4043,9 @@ impl Actor {
 
     fn on_tick(&mut self) {
         let now = Instant::now();
+        // #409: aborted attempts release their leases (and any
+        // deferred launch resumes) only once the reap proof lands.
+        self.service_dying_pending();
         // Scale-to-zero hooks (all inert while `s2z` is None).
         if self.hib.is_some() {
             self.service_hibernate(now);
@@ -4158,11 +4501,16 @@ impl Actor {
     /// a failed switch never orphans the live classes' data. Entries
     /// named `<uniqueKey>.epoch` are the P3c-2 placement leases —
     /// kept iff their class survives. Idempotent; failures are
-    /// metric'd and retried every monitor tick.
+    /// metric'd and retried every monitor tick. Issue #415: on top
+    /// of the serving keep-set, a tombstone NEVER destroys a worker
+    /// or class the desired spec currently declares — the plane
+    /// re-sends the old incarnation's tombstone after re-creation,
+    /// and superseded entries are pruned before sweeping.
     fn maybe_sweep_do_dirs(&mut self) {
         if self.state != TenantState::Ready || self.draining.iter().any(|g| g.had_do_storage) {
             return;
         }
+        self.prune_superseded_deletions();
         let Some(dir) = self.do_tenant_dir.clone() else {
             return;
         };
@@ -4198,6 +4546,20 @@ impl Actor {
                 continue;
             }
             if !live_workers.contains(worker_id) {
+                // Issue #415: a worker the DESIRED spec declares is
+                // a re-created incarnation (the serving generation
+                // may not have caught up yet) — a stale whole-worker
+                // tombstone must never wipe its dir. (Pruning above
+                // already dropped its `""` licence; this is the
+                // explicit fail-closed form of the same rule.)
+                if self.worker_declared(worker_id) {
+                    crate::metrics::registry().inc(
+                        "of_host_do_sweep_retained_total",
+                        &[("kind", "worker")],
+                        1.0,
+                    );
+                    continue;
+                }
                 // RV-R53: a worker that left the spec is destroyed ONLY
                 // when the control plane signed a tombstone for it —
                 // capacity eviction, exclusion, poisoning and stale
@@ -4383,7 +4745,12 @@ impl Actor {
                 // class is still declared — the suffix table is the
                 // single source shared with both writers.
                 let key = crate::do_placement::lease_entry_class_key(cname);
-                if keep_keys.iter().any(|k| k == key) {
+                // Serving keep-set first (a failed switch never
+                // orphans live classes), then issue #415: a class
+                // the desired spec declares is never tombstone-
+                // purged either (re-created worker whose switch
+                // has not installed yet).
+                if keep_keys.iter().any(|k| k == key) || self.class_declared(worker_id, key) {
                     continue;
                 }
                 // DO1: a departing class whose final snapshot is still
@@ -4570,10 +4937,10 @@ impl Actor {
                 continue;
             }
             if gen.sigterm_at.is_none() {
-                let idle = gen
-                    .slots
-                    .values()
-                    .all(|s| s.in_flight.load(Ordering::SeqCst) == 0);
+                // #407: idle means EVERY slot map is quiet — a busy
+                // cron / qconsumer / wfops slot holds the drain open
+                // (until the deadline SIGKILLs) just like HTTP does.
+                let idle = Self::draining_idle(gen);
                 if !idle {
                     gen.wu_idle_since = None;
                     if now >= gen.deadline {
@@ -4594,7 +4961,7 @@ impl Actor {
                     }
                     continue;
                 }
-                // HTTP idle. Without a probe surface (or with the
+                // All-slot idle. Without a probe surface (or with the
                 // grace disabled) the generation SIGTERMs exactly as
                 // before — same-turn, zero added latency (MIG-11).
                 // MIG-12-r2: a serialized-DO-switch generation's wait
@@ -4800,6 +5167,11 @@ impl Actor {
             && self.active.is_none()
             && self.draining.is_empty()
             && self.pending.is_none()
+            // #409: the actor stays alive until an aborted child is
+            // reaped and its leases fenced by the reap service —
+            // Stopped would drop the actor (and fence from Drop)
+            // while the child may still write.
+            && self.dying_pending.is_empty()
             && self.preflight.is_none()
             && self.prewarm.is_none()
         {
@@ -4815,6 +5187,12 @@ impl Actor {
             }
         };
         consider(self.next_monitor);
+        // #409: poll the reap proof at the warm-watch cadence while
+        // an aborted child is still dying (bounded by the reap
+        // service's own timeout, so this never spins forever).
+        if !self.dying_pending.is_empty() {
+            consider(Instant::now() + WARM_WATCH_INTERVAL);
+        }
         if let Some(cfg) = &self.s2z {
             if self.state == TenantState::Ready && self.hib.is_none() {
                 consider(self.hib_next_eval);
@@ -4858,10 +5236,10 @@ impl Actor {
             match gen.sigterm_at {
                 Some(t) => consider(t + self.kill_grace),
                 None => {
-                    let idle = gen
-                        .slots
-                        .values()
-                        .all(|s| s.in_flight.load(Ordering::SeqCst) == 0);
+                    // #407: same all-slot idle accounting as
+                    // `service_draining` — a cron/queue/workflow-busy
+                    // gen must not spin this wake immediate.
+                    let idle = Self::draining_idle(gen);
                     if !idle {
                         continue;
                     }
@@ -4944,27 +5322,58 @@ impl Actor {
         }
         if let Some(pending) = self.pending.take() {
             pending.task.abort();
-            // Aborted mid-flight the future drops its `LaunchedWorkerd`
-            // or `PendingGen`; kill-on-drop SIGKILLs and tokio's orphan
-            // collector reaps. The generation was never routed.
-            // P3c-2: kill-on-drop already fired → the pre-spawn leases
-            // are releasable (fence now, not at TTL).
-            Self::release_leases(&*self.deps.placement, &self.tenant_id, &pending.leases);
-            // MIG-13-r3: an aborted swap leaves the warm gen's dir
-            // spent — retire it deterministically.
-            if pending.prewarm_swap {
-                self.retire_prewarm_dir(&pending.work_dir);
-            }
+            // #409: `abort()` only SCHEDULES cancellation — the
+            // future (and its kill-on-drop child guard) drops when
+            // the task next runs, and the orphan collector reaps
+            // after that. Fencing the leases now let generation C
+            // acquire and restore/replace the class dirs while B
+            // was still writing them. Park the attempt in
+            // `dying_pending` instead: `service_dying_pending`
+            // fences strictly after the child is reaped, and every
+            // launch in between is deferred.
+            self.dying_pending.push(DyingPending {
+                task: Some(pending.task),
+                pid: None,
+                child_pid: Some(pending.child_pid),
+                leases: pending.leases,
+                work_dir: pending.work_dir.clone(),
+                // MIG-13-r3: an aborted swap leaves the warm gen's
+                // dir spent — retired at reap, not under the child.
+                retire_dir: pending.prewarm_swap,
+                aborted_at: Instant::now(),
+            });
         }
         if let Some(mut ctx) = self.prewarm.take() {
-            if let Some(t) = ctx.task.take() {
+            let task = ctx.task.take();
+            if let Some(t) = &task {
                 t.abort();
             }
-            // A spawned warm generation dies on its own kill-on-drop
-            // guard — it was never installed or routed.
+            let (pid, leases) = match &ctx.warm {
+                Some(w) => (Some(w.gen.pid), w.gen.leases.clone()),
+                None => (None, Vec::new()),
+            };
+            // Parked warm: the pid is known. Spawn in flight: the
+            // pid arrives through the sink `launch_one` publishes.
+            let child_pid = if pid.is_some() {
+                None
+            } else {
+                Some(ctx.child_pid.clone())
+            };
             let work_dir = ctx.work_dir.clone();
+            // A spawned warm generation dies on its own kill-on-drop
+            // guard when the ctx drops — it was never installed or
+            // routed. The dir retire waits for the reap (#409),
+            // like the pending path above.
             drop(ctx);
-            self.retire_prewarm_dir(&work_dir);
+            self.dying_pending.push(DyingPending {
+                task,
+                pid,
+                child_pid,
+                leases,
+                work_dir,
+                retire_dir: true,
+                aborted_at: Instant::now(),
+            });
         }
         // MIG-13: with NO live generation, any still-published route
         // map can only be early-flip slots of a prewarmed generation
@@ -4973,6 +5382,10 @@ impl Actor {
         // resolve to a killed socket. When `active` is alive the maps
         // belong to it and stay untouched.
         self.revoke_early_routes();
+        // Pre-spawn leases only: no child exists for this set yet
+        // (the spawn task that would own it is the dying entry
+        // above, already holding its own moved leases), so fencing
+        // now cannot race a writer.
         if !self.pending_do_leases.is_empty() {
             Self::release_leases(
                 &*self.deps.placement,
@@ -4988,6 +5401,79 @@ impl Actor {
         self.drain_carried();
     }
 
+    /// #409: reap service for aborted attempts. An entry completes
+    /// only when its task has finished (the future — and its
+    /// kill-on-drop child guard — actually dropped) AND its child
+    /// pid is gone (reaped by tokio's orphan collector, not merely
+    /// signalled). Only then are its leases fenced and its spent
+    /// gen dir retired — the same writer-dead proof the draining
+    /// exit path (`on_exited`) waits for. The pid proof is bounded:
+    /// past `kill_grace` + 10 s with the task finished (SIGKILL was
+    /// delivered at the drop; the remaining state can only be an
+    /// unreaped zombie) the entry completes with a warning instead
+    /// of gating the tenant forever. A task that has NOT finished
+    /// never completes — its child is still owned by live code.
+    /// Polled from `on_tick` (woken every `WARM_WATCH_INTERVAL`
+    /// while dying entries exist, like the parked-warm death poll).
+    fn service_dying_pending(&mut self) {
+        if self.dying_pending.is_empty() {
+            return;
+        }
+        let bound = self.kill_grace + Duration::from_secs(10);
+        let mut completed_any = false;
+        let mut i = 0;
+        while i < self.dying_pending.len() {
+            let (reaped, timed_out) = {
+                let d = &self.dying_pending[i];
+                let task_done = d.task.as_ref().is_none_or(|t| t.is_finished());
+                let pid = d.pid.or_else(|| {
+                    d.child_pid.as_ref().and_then(|s| {
+                        let v = s.load(Ordering::SeqCst);
+                        (v != 0).then_some(v)
+                    })
+                });
+                let pid_dead = pid.is_none_or(|p| !crate::launch::pid_alive(p));
+                let timed_out = task_done && d.aborted_at.elapsed() > bound;
+                (task_done && (pid_dead || timed_out), timed_out && !pid_dead)
+            };
+            if !reaped {
+                i += 1;
+                continue;
+            }
+            let d = self.dying_pending.remove(i);
+            if timed_out {
+                tracing::warn!(
+                    tenant = %self.tenant_id,
+                    classes = d.leases.len(),
+                    "aborted pending child not reaped within bound after task drop (SIGKILL already delivered at the drop, so the pid cannot run); releasing leases anyway"
+                );
+            }
+            Self::release_leases(&*self.deps.placement, &self.tenant_id, &d.leases);
+            if d.retire_dir {
+                self.retire_prewarm_dir(&d.work_dir);
+            }
+            completed_any = true;
+        }
+        if completed_any {
+            self.check_stopped();
+            if self.dying_pending.is_empty() && self.launch_deferred {
+                self.launch_deferred = false;
+                // Only states whose launch drives were already
+                // admitted resume here — a hibernating/hibernated or
+                // draining tenant must not be launched by a reap.
+                if matches!(
+                    self.state,
+                    TenantState::Starting
+                        | TenantState::Ready
+                        | TenantState::SwitchFailed
+                        | TenantState::Waking
+                ) {
+                    self.start_pending_launch(false);
+                }
+            }
+        }
+    }
+
     /// Start a launch attempt for `desired_spec`.
     ///
     /// MIG-9: this is now only the attempt prelude — pick the full
@@ -5000,6 +5486,15 @@ impl Actor {
     /// switch-retry budget still applies — only the actor thread is
     /// no longer pinned while the check runs.
     fn start_pending_launch(&mut self, _boot: bool) {
+        // #409: never launch over an aborted-but-unreaped child —
+        // its leases are still held, and this attempt's pipeline
+        // could re-acquire and open the class dirs while the dying
+        // child still writes them. Defer; the reap service
+        // re-drives the launch when the last dying child lands.
+        if !self.dying_pending.is_empty() {
+            self.launch_deferred = true;
+            return;
+        }
         if self.pending.is_some()
             || self.preflight.is_some()
             // MIG-13-r2/M3: a prewarm SPAWN in flight is already a
@@ -5400,6 +5895,15 @@ impl Actor {
         mut desired: Box<TenantLaunchSpec>,
         full_desired: &TenantLaunchSpec,
     ) {
+        // #409: same gate as `start_pending_launch` — a preflight
+        // verdict that lands while an aborted child is still dying
+        // must not reach the placement pipeline (it would acquire
+        // and open the class dirs under the dying writer). The
+        // reap service re-drives from the desired spec.
+        if !self.dying_pending.is_empty() {
+            self.launch_deferred = true;
+            return;
+        }
         if !self.excluded.is_empty() {
             // The reduced generation serves the SAME desired — stamp
             // the full fingerprint so `expected == serving` holds for
@@ -5958,6 +6462,9 @@ impl Actor {
                         .store(Arc::new(BTreeMap::new()));
                     self.runtime.cron_routing.store(Arc::new(BTreeMap::new()));
                 }
+                // #409: preset the warm pid so an aborted swap's
+                // leases release only after that pid is reaped.
+                let child_pid = Arc::new(AtomicU32::new(warm.gen.pid));
                 let task = tokio::spawn(async move {
                     let result = swap_finalize(
                         warm,
@@ -5981,6 +6488,7 @@ impl Actor {
                     desired_digest,
                     leases: std::mem::take(&mut self.pending_do_leases),
                     prewarm_swap: true,
+                    child_pid,
                 });
                 return;
             }
@@ -6054,6 +6562,8 @@ impl Actor {
         let ready_timeout = self.ready_timeout;
         let probe_timeout = self.probe_timeout;
         let kill_grace = self.kill_grace;
+        let child_pid = Arc::new(AtomicU32::new(0));
+        let task_pid = child_pid.clone();
         let task = tokio::spawn(async move {
             let result = launch_one(
                 seq,
@@ -6063,6 +6573,7 @@ impl Actor {
                 ready_timeout,
                 probe_timeout,
                 kill_grace,
+                task_pid,
             )
             .await;
             let _ = ev_tx.send(Ev::Launched { seq, result }).await;
@@ -6074,6 +6585,7 @@ impl Actor {
             desired_digest,
             leases: std::mem::take(&mut self.pending_do_leases),
             prewarm_swap: false,
+            child_pid,
         });
     }
 
@@ -6510,10 +7022,20 @@ impl Actor {
                     self.do_snap_due.insert(l.scope.class_key.clone(), 0);
                 }
             }
+            // A class seen for the first time (fresh lease, or any
+            // lease after a host/supervisor restart — the map starts
+            // empty) is scheduled one regular jittered interval from
+            // now. Without this seed the class would never be due
+            // unless WAL asked for a baseline, and the last committed
+            // snapshot could stay arbitrarily old. Not "due now": that
+            // would stampede the store on every host restart and
+            // immediately supersede a just-restored/Final baseline.
             let due = *self
                 .do_snap_due
-                .get(&l.scope.class_key)
-                .unwrap_or(&u64::MAX);
+                .entry(l.scope.class_key.clone())
+                .or_insert_with(|| {
+                    now_ms + snap.interval_ms + (self.deps.jitter)(snap.jitter_ms.max(1))
+                });
             if now_ms < due {
                 continue;
             }
@@ -6659,6 +7181,35 @@ impl Actor {
             let Some(entry) = self.departing_snap_pending.get(&pair).cloned() else {
                 continue;
             };
+            // #409: departing is computed from the CURRENT desired
+            // spec, not from the Stop episode that created the
+            // marker. A class still desired under the SAME worker
+            // (or under a live same-worker generation) is home
+            // again: uploading `Final` now would snapshot the live
+            // writer's dir mid-write, and releasing the held lease
+            // would fence the live generation. Stand down — drop
+            // the entry, the marker, and the held copy WITHOUT
+            // fencing (the live lease stays exactly as acquired).
+            if self.desired_still_wants(&entry.scope)
+                || self.do_class_same_worker_live(&entry.scope)
+            {
+                self.departing_snap_pending.remove(&pair);
+                clear_final_pending(&entry.scope);
+                self.held_departing
+                    .retain(|l| !(l.scope.worker == pair.0 && l.scope.class_key == pair.1));
+                crate::metrics::registry().inc(
+                    "of_host_do_snapshots_total",
+                    &[("tenant", &self.tenant_id), ("outcome", "final-superseded")],
+                    1.0,
+                );
+                tracing::info!(
+                    tenant = %self.tenant_id,
+                    worker = %entry.scope.worker,
+                    class = %entry.scope.class_key,
+                    "do departing-class final snapshot stood down — class still desired under this worker"
+                );
+                continue;
+            }
             if now < entry.next_retry_at {
                 continue;
             }
@@ -6878,6 +7429,35 @@ impl Actor {
                 .draining
                 .iter()
                 .any(|g| g.leases.iter().any(|x| x.scope.class_key == class_key))
+            // #409: an aborted-but-unreaped attempt still owns its
+            // dirs until the reap service fences it.
+            || self
+                .dying_pending
+                .iter()
+                .any(|d| d.leases.iter().any(|x| x.scope.class_key == class_key))
+    }
+
+    /// #409: true when a live local generation (active, launching,
+    /// pre-spawn leases, draining, or dying-unreaped) holds the
+    /// class under the SAME worker — the dir at `scope` is that
+    /// writer's live storage, so a stale departing-Final retry must
+    /// stand down instead of snapshotting/releasing under it. The
+    /// same-worker pin matters: a transfer destination under a
+    /// DIFFERENT worker keeps the normal departing-Final retry.
+    fn do_class_same_worker_live(&self, scope: &crate::do_placement::PlacementScope) -> bool {
+        let hit = |l: &DoLeaseEntry| {
+            l.scope.worker == scope.worker && l.scope.class_key == scope.class_key
+        };
+        self.active
+            .as_ref()
+            .is_some_and(|g| g.leases.iter().any(hit))
+            || self
+                .pending
+                .as_ref()
+                .is_some_and(|p| p.leases.iter().any(hit))
+            || self.pending_do_leases.iter().any(hit)
+            || self.draining.iter().any(|g| g.leases.iter().any(hit))
+            || self.dying_pending.iter().any(|d| d.leases.iter().any(hit))
     }
 
     /// Release a held departing lease after its `Final` baseline
@@ -7273,8 +7853,14 @@ impl Actor {
     }
 
     fn push_draining(&mut self, gen: LiveGen, now: Instant, do_switch: bool) {
-        for slot in gen.slots.values() {
-            slot.close();
+        // #407: close EVERY slot map (cron / qconsumer / wfops too) so
+        // no new scheduled work lands on the dying generation, and
+        // keep the maps in the DrainingGen so `service_draining` can
+        // wait for that in-flight work to finish.
+        for m in Self::gen_slot_maps(&gen) {
+            for slot in m.values() {
+                slot.close();
+            }
         }
         // DO1-r2 P0-1: NO final snapshot here — closing the slots only
         // stops NEW requests; in-flight handlers and workerd's alarm
@@ -7285,6 +7871,9 @@ impl Actor {
             id: gen.id,
             pid: gen.pid,
             slots: gen.slots,
+            qconsumer_slots: gen.qconsumer_slots,
+            wfops_slots: gen.wfops_slots,
+            cron_slots: gen.cron_slots,
             entered_at: now,
             deadline: now + self.drain_timeout,
             sigterm_at: None,
@@ -7341,6 +7930,25 @@ impl Actor {
             &gen.wfops_slots,
             &gen.cron_slots,
         ]
+    }
+
+    /// #407: the draining counterpart of `gen_slot_maps` — the drain
+    /// is only idle when HTTP, cron, queue-consumer and workflow-op
+    /// slots are ALL quiet.
+    fn draining_slot_maps(gen: &DrainingGen) -> [&Arc<BTreeMap<String, Arc<EndpointSlot>>>; 4] {
+        [
+            &gen.slots,
+            &gen.qconsumer_slots,
+            &gen.wfops_slots,
+            &gen.cron_slots,
+        ]
+    }
+
+    fn draining_idle(gen: &DrainingGen) -> bool {
+        Self::draining_slot_maps(gen)
+            .iter()
+            .flat_map(|m| m.values())
+            .all(|s| s.in_flight() == 0)
     }
 
     fn structural_facts(&self, gen: &LiveGen) -> crate::hibernate::StructuralFacts {
@@ -7973,6 +8581,7 @@ async fn launch_one(
     ready_timeout: Duration,
     probe_timeout: Duration,
     kill_grace: Duration,
+    child_pid: Arc<AtomicU32>,
 ) -> Result<PendingGen, SpawnFailure> {
     // T34f2/R1: NO orphan reaping here — at launch time a live
     // previous generation has the exact orphan shape (pidfile +
@@ -7989,6 +8598,11 @@ async fn launch_one(
         .launch(&spec)
         .await
         .map_err(|e| SpawnFailure::launch(&e))?;
+    // #409: publish the pid before the first await after spawn, so
+    // an aborted attempt's dying entry can prove the reap by pid
+    // (abort delivery can only land at an await point — never
+    // between the spawn returning and this store).
+    child_pid.store(live.pid, Ordering::SeqCst);
     let endpoints = match launch_until_ready(
         &mut live,
         &spec,
@@ -8666,9 +9280,10 @@ impl TenantRegistry {
 /// Per-tenant assembly abstraction — turns a desired tenant fragment into
 /// a launch spec (the concrete implementation is [`crate::assemble`]).
 pub trait TenantAssembler: Send + Sync {
-    /// H5-r2: refresh the per-desired-set uid collision verdict.
-    /// Called once per converge BEFORE any tenant assembly — default
-    /// no-op so non-isolating assemblers need no state.
+    /// Allocate the isolation uid of every desired tenant (see
+    /// `of_securefs::UidRegistry`). Called once per converge BEFORE any
+    /// tenant assembly — default no-op so non-isolating assemblers
+    /// need no state.
     fn sync_desired_tenants(&self, _tenant_ids: &[String]) {}
 
     /// Render + materialize one generation for `tenant`.
@@ -8695,6 +9310,37 @@ pub trait TenantAssembler: Send + Sync {
         self.params_fingerprint()
     }
 
+    /// Load the hot render inputs ONCE per converge. `Ok(None)` means
+    /// this assembler has no per-tick inputs (test/stub assemblers) and
+    /// converge keeps using the per-tenant methods below.
+    fn load_render_inputs(
+        &self,
+    ) -> Result<Option<crate::render_inputs::RenderInputs>, crate::assemble::AssembleError> {
+        Ok(None)
+    }
+
+    /// Fingerprint this tenant against the inputs already loaded for
+    /// this converge. The default re-reads (no snapshot to use).
+    fn tenant_params_fingerprint_with(
+        &self,
+        tenant_id: &str,
+        _inputs: &crate::render_inputs::RenderInputs,
+    ) -> Result<String, crate::assemble::AssembleError> {
+        self.tenant_params_fingerprint(tenant_id)
+    }
+
+    /// Render + materialize one generation against the converge's
+    /// loaded inputs. The default re-reads (no snapshot to use).
+    fn assemble_with_inputs(
+        &self,
+        tenant: &snapshot_protocol::compute_desired::TenantDesired,
+        revision: u64,
+        generation: u64,
+        _inputs: &crate::render_inputs::RenderInputs,
+    ) -> Result<TenantLaunchSpec, crate::assemble::AssembleError> {
+        self.assemble(tenant, revision, generation)
+    }
+
     /// RV-R53.5: bounded asset-store mark-and-sweep. `keep` maps
     /// tenant → manifest digests still referenced by desired state.
     /// Default no-op (None) for assemblers without an asset store.
@@ -8718,6 +9364,16 @@ pub struct SupervisorHost {
         String,
         (snapshot_protocol::compute_desired::TenantDesired, String),
     >,
+    /// Issue #415: `(tenant_id, worker_id, class_key_or_empty)` →
+    /// the highest snapshot revision at which that scope was last
+    /// observed in desired state (empty worker = the tenant itself;
+    /// empty class = the worker itself). A tombstone confirmed at
+    /// or before that revision predates the current incarnation
+    /// (the workerId `team:name` is reused on re-creation, and the
+    /// plane re-sends the tombstone until its cutoff) and must not
+    /// purge. Updated from every snapshot seen by
+    /// `process_deletions`.
+    deletion_presence_rev: std::collections::BTreeMap<(String, String, String), u64>,
 }
 
 /// Outcome of one converge pass.
@@ -8749,6 +9405,7 @@ impl SupervisorHost {
             registry,
             supervisors: std::collections::HashMap::new(),
             applied: std::collections::HashMap::new(),
+            deletion_presence_rev: std::collections::BTreeMap::new(),
         }
     }
 
@@ -8783,9 +9440,9 @@ impl SupervisorHost {
         // while secrets are broken (a second "received ≠ loaded" lie).
         // Instead every tenant's expected spec is bound to a sentinel
         // it can never match, with the typed reason surfaced.
-        // H5-r2: uid-collision verdict is a SET property — recomputed
-        // every converge so a deleted tenant frees its uid and the
-        // refusal set matches the provider's exactly.
+        // Register every desired tenant's isolation uid before any
+        // assembly, so new tenants are in the registry the provider
+        // and container agent read before they are launched.
         assembler.sync_desired_tenants(
             &desired
                 .tenants
@@ -8793,11 +9450,25 @@ impl SupervisorHost {
                 .map(|t| t.tenant_id.clone())
                 .collect::<Vec<_>>(),
         );
+        // T17/F1: load the hot render inputs ONCE for the whole tick.
+        // Both the per-tenant fingerprint and any assembly below reuse
+        // this snapshot, so a tick costs one file read instead of one
+        // read per tenant (issue #396).
+        let loaded_inputs = assembler.load_render_inputs();
+        if loaded_inputs.is_err() {
+            crate::metrics::registry().inc("of_host_render_inputs_unavailable", &[], 1.0);
+        }
         for tenant in &desired.tenants {
-            let inputs_ok = assembler.tenant_params_fingerprint(&tenant.tenant_id);
-            let params_fp = match &inputs_ok {
-                Ok(fp) => fp.clone(),
-                Err(_) => "render-inputs-unavailable".to_string(),
+            let fingerprint = match &loaded_inputs {
+                Ok(Some(inputs)) => {
+                    Some(assembler.tenant_params_fingerprint_with(&tenant.tenant_id, inputs))
+                }
+                Ok(None) => Some(assembler.tenant_params_fingerprint(&tenant.tenant_id)),
+                Err(_) => None,
+            };
+            let params_fp = match &fingerprint {
+                Some(Ok(fp)) => fp.clone(),
+                _ => "render-inputs-unavailable".to_string(),
             };
             seen.insert(tenant.tenant_id.clone());
             // T15/R2: the expected fingerprint derives from the adopted
@@ -8806,7 +9477,7 @@ impl SupervisorHost {
             // `expected != serving` and readyz never lies.
             let runtime = self.registry.get_or_create(&tenant.tenant_id);
             runtime.set_expected_digest(crate::assemble::spec_fingerprint(tenant, &params_fp));
-            if inputs_ok.is_err() {
+            if fingerprint.as_ref().is_none_or(|fp| fp.is_err()) {
                 // Fresh vars/secrets could not be loaded — no tenant
                 // may assemble against unknown inputs. Old generations
                 // keep serving; readyz reports the typed reason.
@@ -8818,7 +9489,7 @@ impl SupervisorHost {
             // state — the provider still binds its listener (bindings
             // only), host launches nothing. Not an assemble error.
             if tenant.workers.is_empty() {
-                if let Some(handle) = self.supervisors.remove(&tenant.tenant_id) {
+                let stopped = if let Some(handle) = self.supervisors.remove(&tenant.tenant_id) {
                     // RV-R53: an empty worker list is "not serving",
                     // NOT "deleted" — only a signed tenant tombstone
                     // authorizes the destructive Undeploy lifecycle;
@@ -8828,13 +9499,28 @@ impl SupervisorHost {
                     } else {
                         let _ = handle.try_send(SupervisorCmd::Stop);
                     }
-                }
+                    true
+                } else {
+                    false
+                };
                 runtime.set_assemble_error(None);
+                // Only report the empty state when it actually changed:
+                // re-reporting it every tick logged `converged` forever
+                // and drowned out real convergence events (issue #396).
+                let unchanged = !stopped
+                    && self
+                        .applied
+                        .get(&tenant.tenant_id)
+                        .is_some_and(|(old, fp)| old == tenant && *fp == params_fp);
                 self.applied.insert(
                     tenant.tenant_id.clone(),
                     (tenant.clone(), params_fp.clone()),
                 );
-                outcome.applied.push(tenant.tenant_id.clone());
+                if unchanged {
+                    outcome.unchanged.push(tenant.tenant_id.clone());
+                } else {
+                    outcome.applied.push(tenant.tenant_id.clone());
+                }
                 continue;
             }
             if self
@@ -8847,7 +9533,13 @@ impl SupervisorHost {
                 continue;
             }
             let gen = self.next_gen(&tenant.tenant_id);
-            match assembler.assemble(tenant, desired.revision, gen) {
+            let assembled = match &loaded_inputs {
+                Ok(Some(inputs)) => {
+                    assembler.assemble_with_inputs(tenant, desired.revision, gen, inputs)
+                }
+                _ => assembler.assemble(tenant, desired.revision, gen),
+            };
+            match assembled {
                 Ok(spec) => {
                     let mut spec = spec;
                     // T13/H2: the actor re-assembles retries from this —
@@ -9027,11 +9719,99 @@ impl SupervisorHost {
     /// worker/class entries to the live actor of their tenant, or to
     /// the host-level purge when no actor owns the tenant (tenant
     /// absent or actor already stopped).
+    ///
+    /// Issue #415: a tombstone is SUPERSEDED — and must purge
+    /// nothing — when its scope is declared by the current snapshot
+    /// (the workerId `team:name` was re-created) or was declared at
+    /// any revision at or after the tombstone's own revision
+    /// (`DeletionDesired.revision` was previously ignored here; the
+    /// plane re-sends the tombstone until its cutoff, so a stale
+    /// copy arriving after the worker later drops out must not
+    /// purge either). A live actor still receives whole-worker
+    /// tombstones for a declared worker so it can expand them to
+    /// the previous incarnation's non-declared class dirs only;
+    /// the host-level purge (no actor) fails closed and retains.
     fn process_deletions(
         &mut self,
         desired: &snapshot_protocol::compute_desired::ComputeDesired,
         seen: &std::collections::HashSet<String>,
     ) {
+        // Refresh last-observed-presence from THIS snapshot first.
+        if desired.revision > 0 {
+            for tenant in &desired.tenants {
+                let bump = |map: &mut std::collections::BTreeMap<(String, String, String), u64>,
+                            tenant_id: &str,
+                            worker_id: &str,
+                            class_key: &str,
+                            revision: u64| {
+                    let entry = map
+                        .entry((
+                            tenant_id.to_string(),
+                            worker_id.to_string(),
+                            class_key.to_string(),
+                        ))
+                        .or_insert(0);
+                    *entry = (*entry).max(revision);
+                };
+                bump(
+                    &mut self.deletion_presence_rev,
+                    &tenant.tenant_id,
+                    "",
+                    "",
+                    desired.revision,
+                );
+                for worker in &tenant.workers {
+                    bump(
+                        &mut self.deletion_presence_rev,
+                        &tenant.tenant_id,
+                        &worker.worker_id,
+                        "",
+                        desired.revision,
+                    );
+                    for key in crate::assemble::worker_class_keys(worker) {
+                        bump(
+                            &mut self.deletion_presence_rev,
+                            &tenant.tenant_id,
+                            &worker.worker_id,
+                            &key,
+                            desired.revision,
+                        );
+                    }
+                }
+            }
+        }
+        fn superseded(
+            map: &std::collections::BTreeMap<(String, String, String), u64>,
+            tenant_id: &str,
+            worker_id: &str,
+            class_key: &str,
+            revision: u64,
+        ) -> bool {
+            map.get(&(
+                tenant_id.to_string(),
+                worker_id.to_string(),
+                class_key.to_string(),
+            ))
+            .is_some_and(|present| revision <= *present)
+        }
+        // Current-snapshot keep set: `(tenant, worker)` declared,
+        // and `(tenant, worker, class)` declared.
+        let mut workers_present: std::collections::BTreeSet<(String, String)> =
+            std::collections::BTreeSet::new();
+        let mut classes_present: std::collections::BTreeSet<(String, String, String)> =
+            std::collections::BTreeSet::new();
+        for tenant in &desired.tenants {
+            for worker in &tenant.workers {
+                workers_present.insert((tenant.tenant_id.clone(), worker.worker_id.clone()));
+                for key in crate::assemble::worker_class_keys(worker) {
+                    classes_present.insert((
+                        tenant.tenant_id.clone(),
+                        worker.worker_id.clone(),
+                        key,
+                    ));
+                }
+            }
+        }
         let mut per_tenant: std::collections::BTreeMap<String, Vec<DoDeletion>> =
             std::collections::BTreeMap::new();
         for d in &desired.deletions {
@@ -9039,20 +9819,87 @@ impl SupervisorHost {
                 None => {
                     // Tenant-scope tombstone — actionable only while the
                     // tenant is absent and no actor owns it (an active
-                    // actor gets `Undeploy` in the removed-tenants path).
-                    if !seen.contains(&d.tenant_id) && !self.supervisors.contains_key(&d.tenant_id)
+                    // actor gets `Undeploy` in the removed-tenants path),
+                    // and never when a re-created tenant superseded it.
+                    if !seen.contains(&d.tenant_id)
+                        && !self.supervisors.contains_key(&d.tenant_id)
+                        && !superseded(
+                            &self.deletion_presence_rev,
+                            &d.tenant_id,
+                            "",
+                            "",
+                            d.revision,
+                        )
                     {
                         self.purge_absent_tenant(&d.tenant_id);
                     }
                 }
                 Some(wid) => {
-                    if self.supervisors.contains_key(&d.tenant_id) {
+                    let class_scope = d.class_key.as_deref().unwrap_or("");
+                    let class_declared = d.class_key.as_ref().is_some_and(|key| {
+                        classes_present.contains(&(d.tenant_id.clone(), wid.clone(), key.clone()))
+                    });
+                    let worker_declared =
+                        workers_present.contains(&(d.tenant_id.clone(), wid.clone()));
+                    if class_declared {
+                        tracing::info!(
+                            tenant = %d.tenant_id,
+                            worker = %wid,
+                            class = class_scope,
+                            revision = d.revision,
+                            "ignoring tombstone for a class declared in desired — superseded by re-creation"
+                        );
+                        continue;
+                    }
+                    let has_actor = self.supervisors.contains_key(&d.tenant_id);
+                    if d.class_key.is_none() && worker_declared {
+                        // Forward to the live actor for per-class
+                        // expansion; with no actor, fail closed
+                        // (retain) rather than purge_absent_worker
+                        // wiping the re-created worker's classes.
+                        if has_actor {
+                            per_tenant
+                                .entry(d.tenant_id.clone())
+                                .or_default()
+                                .push(DoDeletion {
+                                    worker_id: wid.clone(),
+                                    class_key: None,
+                                    revision: d.revision,
+                                });
+                        } else {
+                            tracing::info!(
+                                tenant = %d.tenant_id,
+                                worker = %wid,
+                                revision = d.revision,
+                                "retaining declared worker dir — stale whole-worker tombstone superseded"
+                            );
+                        }
+                        continue;
+                    }
+                    if superseded(
+                        &self.deletion_presence_rev,
+                        &d.tenant_id,
+                        wid,
+                        class_scope,
+                        d.revision,
+                    ) {
+                        tracing::info!(
+                            tenant = %d.tenant_id,
+                            worker = %wid,
+                            class = class_scope,
+                            revision = d.revision,
+                            "ignoring superseded tombstone — scope declared again after it"
+                        );
+                        continue;
+                    }
+                    if has_actor {
                         per_tenant
                             .entry(d.tenant_id.clone())
                             .or_default()
                             .push(DoDeletion {
                                 worker_id: wid.clone(),
                                 class_key: d.class_key.clone(),
+                                revision: d.revision,
                             });
                     } else {
                         match &d.class_key {
@@ -9128,6 +9975,7 @@ impl SupervisorHost {
                         &[("kind", "tenant")],
                         1.0,
                     );
+                    crate::metrics::forget_tenant(tenant_id);
                     tracing::info!(tenant = %tenant_id, "do storage tenant dir removed (deletion tombstone)");
                 }
                 Err(e) => {
@@ -9153,6 +10001,7 @@ impl SupervisorHost {
                         &[("kind", "worker")],
                         1.0,
                     );
+                    crate::metrics::forget_worker(worker_id);
                     tracing::info!(
                         tenant = %tenant_id,
                         worker = worker_id,
@@ -9729,6 +10578,8 @@ mod tests {
             active: None,
             draining: Vec::new(),
             pending: None,
+            dying_pending: Vec::new(),
+            launch_deferred: false,
             seq: 0,
             cooldown_until: None,
             half_open: false,
@@ -9770,6 +10621,7 @@ mod tests {
             live_no_signal_warned: false,
             do_class_keys: Default::default(),
             do_deletions: Default::default(),
+            do_presence_rev: Default::default(),
             departing_snap_pending: Default::default(),
             held_departing: Vec::new(),
             carried_leases: Vec::new(),
@@ -10253,6 +11105,9 @@ mod tests {
             id: live.id,
             pid: live.pid,
             slots: live.slots.clone(),
+            qconsumer_slots: live.qconsumer_slots.clone(),
+            wfops_slots: live.wfops_slots.clone(),
+            cron_slots: live.cron_slots.clone(),
             entered_at: Instant::now(),
             deadline: Instant::now() + Duration::from_secs(60),
             sigterm_at: None,
@@ -10362,6 +11217,7 @@ mod tests {
                 epoch: PlacementEpoch(1),
                 expires_at_ms: expiry,
             }],
+            child_pid: Arc::new(AtomicU32::new(0)),
         });
         actor.runtime.request_do_freeze("a".repeat(64));
         actor.service_do_freeze();
@@ -11013,6 +11869,114 @@ sleep 10
         );
     }
 
+    /// #407: a busy cron slot must hold the drain open exactly like a
+    /// busy HTTP slot — closing only `slots` would SIGTERM the old
+    /// generation mid-cron-tick (the minute's dedupe key is already
+    /// spent, so the work is lost, not retried).
+    #[tokio::test]
+    async fn enter_draining_busy_cron_generation_waits_for_idle() {
+        let dir = tmpdir("mig11-busy-cron-wait");
+        let mut actor = test_actor(SupervisorDeps::default());
+        // Push the monitor wake out so the wake assertion measures the
+        // draining generation alone.
+        actor.next_monitor = Instant::now() + Duration::from_secs(3600);
+        let mut gen = fake_live_gen(&dir, wall_now_ms() + 120_000).await;
+        gen.pid = DEAD_PID;
+        let slot = busy_slot(&actor.runtime);
+        let guard = slot.acquire().unwrap();
+        gen.cron_slots = Arc::new(BTreeMap::from([("w1".to_string(), slot.clone())]));
+        actor.enter_draining(gen, Instant::now(), false);
+        assert!(slot.is_closed(), "draining must refuse new cron work");
+        assert!(
+            slot.acquire().is_none(),
+            "closed cron slot must not acquire"
+        );
+        assert!(
+            actor.draining[0].sigterm_at.is_none(),
+            "busy cron gen must NOT be SIGTERMed while in-flight"
+        );
+        assert!(
+            actor.next_wake().duration_since(Instant::now()) >= Duration::from_secs(1),
+            "busy cron gen must not spin the actor wake"
+        );
+        drop(guard);
+        actor.service_draining(Instant::now());
+        assert!(
+            actor.draining[0].sigterm_at.is_some(),
+            "idle-again gen gets SIGTERM on service"
+        );
+    }
+
+    /// #407: a busy qconsumer slot must hold the drain open — batches
+    /// in flight on the old generation must finish (or hit the drain
+    /// deadline) instead of being SIGTERMed mid-batch.
+    #[tokio::test]
+    async fn enter_draining_busy_qconsumer_generation_waits_for_idle() {
+        let dir = tmpdir("mig11-busy-qconsumer-wait");
+        let mut actor = test_actor(SupervisorDeps::default());
+        actor.next_monitor = Instant::now() + Duration::from_secs(3600);
+        let mut gen = fake_live_gen(&dir, wall_now_ms() + 120_000).await;
+        gen.pid = DEAD_PID;
+        let slot = busy_slot(&actor.runtime);
+        let guard = slot.acquire().unwrap();
+        gen.qconsumer_slots = Arc::new(BTreeMap::from([("w1".to_string(), slot.clone())]));
+        actor.enter_draining(gen, Instant::now(), false);
+        assert!(slot.is_closed(), "draining must refuse new queue work");
+        assert!(
+            slot.acquire().is_none(),
+            "closed qconsumer slot must not acquire"
+        );
+        assert!(
+            actor.draining[0].sigterm_at.is_none(),
+            "busy qconsumer gen must NOT be SIGTERMed while in-flight"
+        );
+        assert!(
+            actor.next_wake().duration_since(Instant::now()) >= Duration::from_secs(1),
+            "busy qconsumer gen must not spin the actor wake"
+        );
+        drop(guard);
+        actor.service_draining(Instant::now());
+        assert!(
+            actor.draining[0].sigterm_at.is_some(),
+            "idle-again gen gets SIGTERM on service"
+        );
+    }
+
+    /// #407: a busy wfops slot must hold the drain open — workflow
+    /// steps in flight on the old generation must not be interrupted
+    /// by a SIGTERM that only looked at HTTP slots.
+    #[tokio::test]
+    async fn enter_draining_busy_wfops_generation_waits_for_idle() {
+        let dir = tmpdir("mig11-busy-wfops-wait");
+        let mut actor = test_actor(SupervisorDeps::default());
+        actor.next_monitor = Instant::now() + Duration::from_secs(3600);
+        let mut gen = fake_live_gen(&dir, wall_now_ms() + 120_000).await;
+        gen.pid = DEAD_PID;
+        let slot = busy_slot(&actor.runtime);
+        let guard = slot.acquire().unwrap();
+        gen.wfops_slots = Arc::new(BTreeMap::from([("w1".to_string(), slot.clone())]));
+        actor.enter_draining(gen, Instant::now(), false);
+        assert!(slot.is_closed(), "draining must refuse new workflow work");
+        assert!(
+            slot.acquire().is_none(),
+            "closed wfops slot must not acquire"
+        );
+        assert!(
+            actor.draining[0].sigterm_at.is_none(),
+            "busy wfops gen must NOT be SIGTERMed while in-flight"
+        );
+        assert!(
+            actor.next_wake().duration_since(Instant::now()) >= Duration::from_secs(1),
+            "busy wfops gen must not spin the actor wake"
+        );
+        drop(guard);
+        actor.service_draining(Instant::now());
+        assert!(
+            actor.draining[0].sigterm_at.is_some(),
+            "idle-again gen gets SIGTERM on service"
+        );
+    }
+
     /// MIG-11: deadline breach on a still-busy draining generation
     /// escalates to SIGKILL (unchanged drain semantics).
     #[tokio::test]
@@ -11140,6 +12104,231 @@ sleep 10
             !actor.runtime.switch_gate.active(),
             "launch failure must release the switch gate"
         );
+    }
+
+    // ---- #408: the supervisor must never stick in a dead state ----
+
+    /// Register a pending launch the test completes by feeding its
+    /// `Ev::Launched` verdict back — the shape of a launch dispatched
+    /// before a crash whose result lands after it.
+    fn register_pending_launch(actor: &mut Actor, dir: &Path) {
+        actor.seq = 41;
+        actor.pending = Some(PendingLaunch {
+            seq: 41,
+            task: tokio::spawn(std::future::pending::<()>()),
+            work_dir: dir.to_path_buf(),
+            desired_digest: "d".into(),
+            leases: vec![],
+            prewarm_swap: false,
+            child_pid: Arc::new(AtomicU32::new(0)),
+        });
+    }
+
+    fn drop_pending_task(actor: &mut Actor) {
+        if let Some(p) = actor.pending.take() {
+            p.task.abort();
+        }
+    }
+
+    /// Drive an actor with a serving generation into SwitchFailed
+    /// through the real bounded switch-failure path (budget 1).
+    async fn switch_failed_actor(tag: &str) -> Actor {
+        let dir = tmpdir(tag);
+        let mut actor = test_actor(SupervisorDeps::default());
+        actor.runtime.test_set_state(TenantState::Ready);
+        actor.active = Some(fake_live_gen(&dir, wall_now_ms() + 120_000).await);
+        actor.max_switch_failures = 1;
+        actor.preflight_ok_digest = Some("d".into());
+        actor.on_launch_failed(SpawnFailure {
+            reason: "ready-timeout",
+            detail: None,
+        });
+        assert_eq!(actor.state, TenantState::SwitchFailed);
+        actor
+    }
+
+    /// #408: an active-generation crash while latched SwitchFailed
+    /// must move the tenant to Crashed so `on_tick` relaunches it —
+    /// SwitchFailed alone never retries, so the tenant stayed down.
+    #[tokio::test]
+    async fn switch_failed_crash_relaunches_on_tick() {
+        let mut actor = switch_failed_actor("408-sf-crash").await;
+        actor.on_exited(1);
+        assert_eq!(
+            actor.state,
+            TenantState::Crashed,
+            "active crash must leave SwitchFailed"
+        );
+        assert_eq!(actor.runtime.state(), TenantState::Crashed);
+        assert!(actor.active.is_none());
+        actor.retry_at = Some(Instant::now() - Duration::from_millis(1));
+        actor.on_tick();
+        assert_eq!(
+            actor.state,
+            TenantState::Starting,
+            "tick must begin the retry"
+        );
+        assert!(actor.pending.is_some(), "tick must dispatch the relaunch");
+        drop_pending_task(&mut actor);
+    }
+
+    /// #408: the lease-loss kill of the active generation has the
+    /// same SwitchFailed gap as the crash path — it must land in
+    /// Crashed with the retry armed, never latched SwitchFailed.
+    #[tokio::test]
+    async fn switch_failed_lease_loss_relaunches_on_tick() {
+        let mut actor = switch_failed_actor("408-sf-lease").await;
+        actor.lease_lost_kill_active();
+        assert_eq!(
+            actor.state,
+            TenantState::Crashed,
+            "lease-loss kill must leave SwitchFailed"
+        );
+        assert_eq!(actor.runtime.state(), TenantState::Crashed);
+        assert!(actor.active.is_none());
+        assert!(actor.retry_at.is_some(), "retry armed");
+        actor.retry_at = Some(Instant::now() - Duration::from_millis(1));
+        actor.on_tick();
+        assert!(actor.pending.is_some(), "tick must dispatch the relaunch");
+        drop_pending_task(&mut actor);
+    }
+
+    /// Serving gen (id 1) + a pending launch in flight; the active
+    /// generation then crashes (plain, or tripping the circuit) and
+    /// the pending launch completes afterwards. Returns the actor
+    /// after the install.
+    async fn install_after_active_loss(tag: &str, circuit: bool) -> Actor {
+        let old_dir = tmpdir(tag);
+        let new_dir = tmpdir(tag);
+        let mut actor = test_actor(SupervisorDeps::default());
+        actor.runtime.test_set_state(TenantState::Ready);
+        actor.active = Some(fake_live_gen(&old_dir, wall_now_ms() + 120_000).await);
+        actor.hib_next_eval = Instant::now() + Duration::from_secs(3600);
+        register_pending_launch(&mut actor, &new_dir);
+        if circuit {
+            actor.fail_threshold = 1;
+        }
+        actor.on_exited(1);
+        if circuit {
+            assert_eq!(actor.state, TenantState::CircuitOpen);
+            assert!(
+                actor.cooldown_until.is_some(),
+                "circuit trip arms the cooldown"
+            );
+        } else {
+            assert_eq!(actor.state, TenantState::Crashed);
+        }
+        actor.on_ev(Ev::Launched {
+            seq: 41,
+            result: Ok(fake_pending_gen(&new_dir).await),
+        });
+        actor
+    }
+
+    fn assert_installed_ready(actor: &Actor) {
+        assert_eq!(actor.state, TenantState::Ready);
+        assert_eq!(actor.runtime.state(), TenantState::Ready);
+        assert!(actor.active.is_some(), "new generation serving");
+        assert!(actor.runtime.serving());
+        assert!(actor.retry_at.is_none(), "install clears the crash retry");
+        assert!(
+            actor.cooldown_until.is_none(),
+            "install clears the circuit cooldown"
+        );
+        assert!(
+            actor.hib_next_eval <= Instant::now(),
+            "install re-arms hibernation evaluation"
+        );
+    }
+
+    /// A later Apply with new content must dispatch a switch launch
+    /// (in Crashed/CircuitOpen an Apply is only recorded).
+    fn assert_apply_dispatches(actor: &mut Actor, tag: &str) {
+        let dir = tmpdir(tag);
+        let mut spec = test_spec(&dir);
+        spec.config_digest = "d2".into();
+        actor.preflight_ok_digest = Some("d2".into());
+        actor.on_apply(spec);
+        assert!(
+            actor.pending.is_some(),
+            "later Apply must dispatch a launch"
+        );
+        drop_pending_task(actor);
+    }
+
+    /// #408: a pending launch completing after the active generation
+    /// crashed installs a serving generation — the state must land
+    /// Ready (watchdog, hibernation and later Applies all gate on
+    /// it), not stay Crashed forever.
+    #[tokio::test]
+    async fn install_after_crash_lands_ready() {
+        let mut actor = install_after_active_loss("408-install-crashed", false).await;
+        assert_installed_ready(&actor);
+        assert_apply_dispatches(&mut actor, "408-install-crashed-apply");
+    }
+
+    /// #408: the CircuitOpen variant — install cleared
+    /// `cooldown_until` before the (illegal) Ready transit, so the
+    /// tenant stuck in CircuitOpen with no cooldown ever firing.
+    /// The install must land Ready instead.
+    #[tokio::test]
+    async fn install_after_circuit_open_lands_ready() {
+        let mut actor = install_after_active_loss("408-install-circuit", true).await;
+        assert_installed_ready(&actor);
+        assert_apply_dispatches(&mut actor, "408-install-circuit-apply");
+    }
+
+    /// #408: a serialized DO switch whose new generation fails
+    /// readiness after the old one drained must not report Ready
+    /// with nothing serving — it lands in Crashed, which `on_tick`
+    /// retries with the same backoff.
+    #[tokio::test]
+    async fn post_drain_do_switch_failure_reports_crashed_not_ready() {
+        let dir = tmpdir("408-postdrain");
+        let mut actor = test_actor(SupervisorDeps::default());
+        let mut gen = fake_live_gen(&dir, wall_now_ms() + 120_000).await;
+        gen.pid = DEAD_PID;
+        actor.active = Some(gen);
+        actor.runtime.test_install(BTreeMap::from([(
+            "w1".to_string(),
+            crate::endpoint::WorkerEndpoint::Tcp("127.0.0.1:1".parse().unwrap()),
+        )]));
+        let spec = Box::new(do_spec(&dir));
+        actor.launch_after_preflight(spec.clone(), &spec);
+        assert_eq!(actor.draining.len(), 1, "old generation draining");
+        assert!(actor.active.is_none());
+        assert_eq!(actor.state, TenantState::Ready);
+        // Drain completes; the post-drain launch is now in flight.
+        // (`do_wait_since` cleared so `on_exited` does not dispatch
+        // that launch itself — the test feeds its verdict directly.)
+        actor.do_wait_since = None;
+        actor.on_exited(1);
+        assert!(actor.draining.is_empty());
+        actor.on_launch_failed(SpawnFailure {
+            reason: "ready-timeout",
+            detail: None,
+        });
+        assert_eq!(
+            actor.state,
+            TenantState::Crashed,
+            "post-drain failure must not stay Ready with nothing serving"
+        );
+        assert_eq!(actor.runtime.state(), TenantState::Crashed);
+        assert!(actor.active.is_none());
+        assert!(actor.retry_at.is_some(), "backoff retry armed");
+        assert!(
+            !actor.runtime.switch_gate.active(),
+            "gate released on failure"
+        );
+        // The tick retries the launch from Crashed.
+        actor.preflight_ok_digest = Some("d".into());
+        actor.retry_at = Some(Instant::now() - Duration::from_millis(1));
+        actor.on_tick();
+        assert!(
+            actor.pending.is_some(),
+            "on_tick must relaunch after a post-drain failure"
+        );
+        drop_pending_task(&mut actor);
     }
 
     /// MIG-11: bounded wait semantics — with an empty map + active
@@ -11703,6 +12892,91 @@ sleep 10
             .sum()
     }
 
+    /// Periodic snapshots must run for a class the scheduler has never
+    /// seen — the state of EVERY class right after a host/supervisor
+    /// restart (`do_snap_due` starts empty) when WAL replication is off
+    /// and so never asks for a baseline. Pre-fix the missing entry read
+    /// as "due at u64::MAX": no snapshot was ever taken again, the last
+    /// committed one aged for hours, and a later restore rolled the
+    /// class back to it.
+    #[tokio::test]
+    async fn periodic_snapshot_scheduled_for_unseen_class_after_restart() {
+        let dir = tmpdir("snap-unseen-class");
+        let class_dir = dir.join("do-t").join("w").join("ab".repeat(32));
+        std::fs::create_dir_all(&class_dir).unwrap();
+        {
+            let c = rusqlite::Connection::open(class_dir.join("o1.sqlite")).unwrap();
+            c.execute_batch(
+                "PRAGMA journal_mode=WAL; CREATE TABLE t(v); INSERT INTO t VALUES (1);",
+            )
+            .unwrap();
+        }
+        let store: Arc<dyn of_objstore::ObjectStore> = Arc::new(of_objstore::MemoryStore::new());
+        let plc = Arc::new(crate::do_placement_store::ManifestDoPlacement::new(
+            store.clone(),
+            "cell-test",
+            60_000,
+            30_000,
+        ));
+        let scope = crate::do_placement::PlacementScope {
+            tenant: "t".into(),
+            worker: "w".into(),
+            class_key: "ab".repeat(32),
+            class_dir: class_dir.clone(),
+        };
+        let lease = plc.acquire(&scope).unwrap();
+        let mut actor = test_actor(snap_deps(&dir, store, plc.clone()));
+        assert!(
+            actor.do_snap_due.is_empty(),
+            "fresh supervisor: empty schedule"
+        );
+        let mut gen = fake_live_gen(&dir, u64::MAX / 8).await;
+        gen.leases = vec![DoLeaseEntry {
+            scope: scope.clone(),
+            epoch: lease.epoch,
+            expires_at_ms: wall_now_ms() + 60_000,
+        }];
+        actor.active = Some(gen);
+
+        // First tick after "restart": the class is seeded one regular
+        // interval out — scheduled, but no stampede of uploads.
+        assert!(plc.snapshot_ref(&scope).unwrap().is_none());
+        actor.service_do_snapshots();
+        let due = *actor
+            .do_snap_due
+            .get(&scope.class_key)
+            .expect("unseen class must be scheduled on its first tick");
+        assert!(
+            due >= wall_now_ms() + 3_000_000,
+            "first due ≈ now + interval"
+        );
+        assert!(plc.snapshot_ref(&scope).unwrap().is_none());
+
+        // Once the beat arrives, the periodic snapshot is taken under
+        // the held epoch (pre-fix: never — the class was not in the
+        // map, so it was treated as due at u64::MAX forever).
+        actor.do_snap_due.insert(scope.class_key.clone(), 0);
+        actor.service_do_snapshots();
+        let first = plc
+            .snapshot_ref(&scope)
+            .unwrap()
+            .expect("periodic snapshot after the first interval");
+        assert_eq!(first.epoch, lease.epoch.0);
+
+        // Next beat one interval out — an immediate tick must not
+        // hot-loop another upload.
+        let due = *actor.do_snap_due.get(&scope.class_key).unwrap();
+        assert!(due >= wall_now_ms() + 3_000_000);
+        actor.service_do_snapshots();
+        assert_eq!(plc.snapshot_ref(&scope).unwrap().unwrap().seq, first.seq);
+
+        actor.do_snap_due.insert(scope.class_key.clone(), 0);
+        std::thread::sleep(Duration::from_millis(2));
+        actor.service_do_snapshots();
+        assert!(plc.snapshot_ref(&scope).unwrap().unwrap().seq > first.seq);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// A worker removed from the spec whose class still has a pending
     /// `Final` must keep its WHOLE storage dir — the source is the
     /// only remaining copy until the baseline lands. Covers both
@@ -11902,6 +13176,109 @@ sleep 10
         );
     }
 
+    /// #409: a `.final-snap-pending` marker left by a Stop episode
+    /// reseeds a departing-Final retry after a restart — but when the
+    /// class is STILL in the desired spec (same worker), the retry
+    /// must stand down: no `Final` upload from the now-live class
+    /// dir, and no lease release for the still-desired class.
+    /// Sequence per the issue: sweep, then `install_gen`, then
+    /// `service_departing_snapshots`.
+    #[tokio::test]
+    async fn departing_final_stands_down_for_still_desired_class_after_restart() {
+        let dir = tmpdir("departing-still-desired");
+        let tenant_dir = dir.join("do-t");
+        let key = "b7".repeat(32);
+        let wdir = tenant_dir.join("w1");
+        let class_dir = wdir.join(&key);
+        std::fs::create_dir_all(&class_dir).unwrap();
+        std::fs::write(class_dir.join("payload.bin"), b"sqlite-payload").unwrap();
+        let marker = wdir.join(format!("{key}{FINAL_PENDING_SUFFIX}"));
+        std::fs::write(&marker, "1 transfer").unwrap();
+
+        let store: Arc<dyn of_objstore::ObjectStore> = Arc::new(of_objstore::MemoryStore::new());
+        let plc = Arc::new(crate::do_placement_store::ManifestDoPlacement::new(
+            store.clone(),
+            "cell-test",
+            60_000,
+            30_000,
+        ));
+        let scope = crate::do_placement::PlacementScope {
+            tenant: "t".into(),
+            worker: "w1".into(),
+            class_key: key.clone(),
+            class_dir: class_dir.clone(),
+        };
+        let lease = plc.acquire(&scope).unwrap();
+        assert_eq!(lease.epoch.0, 1);
+        let entry = DoLeaseEntry {
+            scope: scope.clone(),
+            epoch: lease.epoch,
+            expires_at_ms: wall_now_ms() + 60_000,
+        };
+
+        let mut actor = test_actor(snap_deps(&dir, store, plc.clone()));
+        actor.do_tenant_dir = Some(tenant_dir.clone());
+        // The post-restart desired still declares the class under the
+        // SAME worker.
+        let mut desired = test_spec(&dir);
+        desired.do_storage = Some(crate::spec::DoStorageSpec {
+            tenant_dir: tenant_dir.clone(),
+            worker_classes: BTreeMap::from([("w1".to_string(), vec![key.clone()])]),
+            transfer_sources: Default::default(),
+        });
+        actor.desired_spec = Some(Box::new(desired.clone()));
+        actor.held_departing.push(entry.clone());
+        // A prior serving generation so the sweep's live-worker
+        // branch reseeds the retry from the marker.
+        let mut old = fake_live_gen(&dir, wall_now_ms() + 60_000).await;
+        old.pid = DEAD_PID;
+        old.spec.worker_endpoints.insert(
+            "w1".to_string(),
+            crate::endpoint::WorkerEndpoint::Tcp("127.0.0.1:1".parse().unwrap()),
+        );
+        actor.active = Some(old);
+        actor.maybe_sweep_do_dirs();
+        let pair = ("w1".to_string(), key.clone());
+        assert!(
+            actor.departing_snap_pending.contains_key(&pair),
+            "marker must reseed the pending retry in the sweep"
+        );
+
+        // The new generation installs, still owning the class.
+        let mut gen = fake_pending_gen(&dir).await;
+        gen.leases = vec![entry];
+        gen.spec = Box::new(desired);
+        actor.install_gen(gen, "d");
+        assert!(actor.active.is_some(), "new generation installed");
+
+        actor.service_departing_snapshots();
+        assert!(
+            !actor.departing_snap_pending.contains_key(&pair),
+            "stale departing entry must stand down for a still-desired class"
+        );
+        assert!(!marker.exists(), "stand-down clears the stale marker");
+        // The scope-level absence is the witness that no retry landed.
+        // `of_host_do_snapshots_total` is process-global and other tests
+        // in this binary commit departing retries for the same tenant,
+        // so a before/after counter delta here races them.
+        assert!(
+            plc.snapshot_ref(&scope).unwrap().is_none(),
+            "no Final snapshot may be uploaded for a still-desired class"
+        );
+        assert!(
+            actor.held_departing.is_empty(),
+            "held copy dropped without fencing the live lease"
+        );
+        let rec = plc.record(&scope).unwrap().unwrap();
+        assert_eq!(rec.holder, "cell-test", "lease must not be released");
+        assert_eq!(rec.epoch, 1, "lease epoch must be untouched");
+        if let Some(g) = actor.active.take() {
+            g.watcher.abort();
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     // ---- RV-R53.1/4: tombstone-gated destruction ----
 
     /// Stub assembler — never actually called in these tests (they
@@ -12034,8 +13411,10 @@ sleep 10
         std::fs::create_dir_all(wdir.join(&key)).unwrap();
         std::fs::create_dir_all(wdir.join(&keep)).unwrap();
         std::fs::write(wdir.join(&key).join("sqlite.db"), b"data").unwrap();
-        // Lease + quarantine siblings naming the class are removed too.
+        // Lease + quarantine siblings naming the class are removed too,
+        // including a rotated recovery-backup generation.
         std::fs::write(wdir.join(format!("{key}.lease-epoch")), b"1").unwrap();
+        std::fs::create_dir_all(wdir.join(format!("{key}.replaced-bak.1-1700000000000"))).unwrap();
         let (mut host, store) = purge_host(&dir);
         for k in [&key, &keep] {
             of_objstore::block_on_store(store.put(&format!("do/{k}/obj"), b"x")).unwrap();
@@ -12052,6 +13431,12 @@ sleep 10
         host.converge(&desired, &asm);
         assert!(!wdir.join(&key).exists(), "class dir removed");
         assert!(!wdir.join(format!("{key}.lease-epoch")).exists());
+        assert!(
+            !wdir
+                .join(format!("{key}.replaced-bak.1-1700000000000"))
+                .exists(),
+            "rotated recovery backup purges with its class"
+        );
         assert!(wdir.join(&keep).exists(), "sibling class retained");
         assert_eq!(store.len(), 1);
     }
@@ -12264,12 +13649,198 @@ sleep 10
         actor.on_deletions(vec![super::DoDeletion {
             worker_id: "w1".into(),
             class_key: Some(key.clone()),
+            revision: 1,
         }]);
         assert!(actor
             .do_deletions
             .get("w1")
             .is_some_and(|s| s.contains(&key)));
         assert_eq!(actor.deps.purge.as_ref().unwrap().pending(), 1);
+    }
+
+    /// Issue #415 fixture: an actor whose desired AND serving specs
+    /// both declare worker `w` with the single class `keep_key`
+    /// (the re-created worker), plus a purge ledger.
+    async fn recreated_worker_actor(dir: &Path, tenant_dir: &Path, keep_key: &str) -> Actor {
+        let store = Arc::new(of_objstore::MemoryStore::new());
+        let plc = Arc::new(crate::do_placement_store::ManifestDoPlacement::new(
+            store.clone(),
+            "cell-test",
+            60_000,
+            30_000,
+        ));
+        let mut deps = SupervisorDeps::default();
+        deps.placement = plc.clone();
+        deps.purge = Some(Arc::new(crate::do_purge::DoPurge::open(
+            &dir.join("ledger"),
+            store,
+            plc,
+        )));
+        std::fs::create_dir_all(dir.join("ledger")).unwrap();
+        let mut actor = test_actor(deps);
+        let mut gen = fake_live_gen(dir, u64::MAX / 2).await;
+        gen.spec.worker_endpoints.insert(
+            "w".to_string(),
+            crate::endpoint::WorkerEndpoint::Tcp("127.0.0.1:1".parse().unwrap()),
+        );
+        gen.spec.do_storage = Some(crate::spec::DoStorageSpec {
+            tenant_dir: tenant_dir.to_path_buf(),
+            worker_classes: std::collections::BTreeMap::from([(
+                "w".to_string(),
+                vec![keep_key.to_string()],
+            )]),
+            transfer_sources: Default::default(),
+        });
+        actor.desired_spec = Some(gen.spec.clone());
+        actor.active = Some(gen);
+        actor.do_tenant_dir = Some(tenant_dir.to_path_buf());
+        actor
+    }
+
+    /// Issue #415: a stale whole-worker `(w, "")` tombstone arriving
+    /// after `w` was re-created (same `team:name`, class K2 in the
+    /// desired spec) must not queue a purge for K2 — and must not be
+    /// retained as a blanket licence. A class dir from the PREVIOUS
+    /// incarnation (not in the keep set) is still purged.
+    #[tokio::test]
+    async fn stale_whole_worker_tombstone_does_not_purge_recreated_class() {
+        let dir = tmpdir("415-stale-whole");
+        let tenant_dir = dir.join("do-t");
+        let k2 = "c2".repeat(32);
+        let k_old = "01".repeat(32);
+        for k in [&k2, &k_old] {
+            let class_dir = tenant_dir.join("w").join(k);
+            std::fs::create_dir_all(&class_dir).unwrap();
+            std::fs::write(class_dir.join("payload.bin"), b"live").unwrap();
+        }
+        let mut actor = recreated_worker_actor(&dir, &tenant_dir, &k2).await;
+        actor.on_deletions(vec![super::DoDeletion {
+            worker_id: "w".into(),
+            class_key: None,
+            revision: 1,
+        }]);
+        assert_eq!(
+            actor.deps.purge.as_ref().unwrap().pending(),
+            1,
+            "only the previous incarnation's class is queued — never K2"
+        );
+        let recorded = actor.do_deletions.get("w").cloned().unwrap_or_default();
+        assert!(!recorded.contains(""), "no blanket whole-worker licence");
+        assert!(!recorded.contains(&k2), "K2 tombstone pruned as superseded");
+        assert!(recorded.contains(&k_old));
+        actor.maybe_sweep_do_dirs();
+        assert!(
+            tenant_dir.join("w").join(&k2).join("payload.bin").exists(),
+            "K2 dir survives the sweep"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Issue #415 variant: dropping `w` from the spec later must not
+    /// let the earlier stale tombstone wipe the re-created worker's
+    /// dir — absence alone is never deletion authority.
+    #[tokio::test]
+    async fn stale_tombstone_alone_does_not_wipe_worker_after_spec_drop() {
+        let dir = tmpdir("415-stale-drop");
+        let tenant_dir = dir.join("do-t");
+        let k2 = "c2".repeat(32);
+        let class_dir = tenant_dir.join("w").join(&k2);
+        std::fs::create_dir_all(&class_dir).unwrap();
+        std::fs::write(class_dir.join("payload.bin"), b"live").unwrap();
+        let mut actor = recreated_worker_actor(&dir, &tenant_dir, &k2).await;
+        actor.on_deletions(vec![super::DoDeletion {
+            worker_id: "w".into(),
+            class_key: None,
+            revision: 1,
+        }]);
+        actor.maybe_sweep_do_dirs();
+        assert!(class_dir.join("payload.bin").exists());
+        // w leaves the spec (eviction, not a new deletion).
+        actor.active = Some(fake_live_gen(&dir, u64::MAX / 2).await);
+        actor.desired_spec = Some(Box::new(test_spec(&dir)));
+        actor.maybe_sweep_do_dirs();
+        assert!(
+            class_dir.join("payload.bin").exists(),
+            "the earlier stale tombstone alone must not authorise the wipe"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Issue #415 at host level: `process_deletions` with no live
+    /// actor must skip the host purge for a worker/class that the
+    /// SAME snapshot declares (re-created worker) — and still skip a
+    /// re-sent stale tombstone after the worker drops out, while a
+    /// genuinely NEW tombstone (revision past the last observed
+    /// presence) purges exactly its scope.
+    #[test]
+    fn process_deletions_stale_tombstone_skips_recreated_worker() {
+        let dir = tmpdir("415-host-stale");
+        let k2 = "d4".repeat(32);
+        let wdir = dir.join("t").join("w");
+        let class_dir = wdir.join(&k2);
+        std::fs::create_dir_all(&class_dir).unwrap();
+        std::fs::write(class_dir.join("sqlite.db"), b"live").unwrap();
+        let (mut host, store) = purge_host(&dir);
+        of_objstore::block_on_store(store.put(&format!("do/{k2}/obj"), b"x")).unwrap();
+        let mut worker = taint_worker("w", vec![], true);
+        worker.durable_object_classes[0].unique_key = k2.clone();
+        let tenant = snapshot_protocol::compute_desired::TenantDesired {
+            networks: Vec::new(),
+            standalone_containers: Vec::new(),
+            tenant_id: "t".into(),
+            workers: vec![worker],
+            flagship_apps: vec![],
+        };
+        let pending = |h: &SupervisorHost| h.deps.purge.as_ref().unwrap().pending();
+        // Snapshot rev 5: w/K2 declared again; stale tombstone rev 1.
+        let desired = snapshot_protocol::compute_desired::ComputeDesired {
+            container_deletions: Vec::new(),
+            schema_version: 1,
+            cell_id: "cell".into(),
+            revision: 5,
+            tenants: vec![tenant],
+            deletions: vec![tombstone("t", Some("w"), None)],
+        };
+        let seen: std::collections::HashSet<String> = ["t".to_string()].into_iter().collect();
+        host.process_deletions(&desired, &seen);
+        assert!(
+            class_dir.join("sqlite.db").exists(),
+            "re-created class kept"
+        );
+        assert_eq!(pending(&host), 0, "no purge queued for the live class");
+        // Snapshot rev 6: w dropped (eviction); the SAME stale
+        // tombstone (rev 1) is re-sent — still not authority.
+        let dropped = snapshot_protocol::compute_desired::ComputeDesired {
+            container_deletions: Vec::new(),
+            schema_version: 1,
+            cell_id: "cell".into(),
+            revision: 6,
+            tenants: vec![],
+            deletions: vec![tombstone("t", Some("w"), None)],
+        };
+        let unseen: std::collections::HashSet<String> = std::collections::HashSet::new();
+        host.process_deletions(&dropped, &unseen);
+        assert!(class_dir.join("sqlite.db").exists(), "stale re-send kept");
+        assert_eq!(pending(&host), 0);
+        // A NEW class tombstone (rev 9, past the last presence at
+        // rev 5) is genuine: exactly that class is purged.
+        let genuine = snapshot_protocol::compute_desired::ComputeDesired {
+            container_deletions: Vec::new(),
+            schema_version: 1,
+            cell_id: "cell".into(),
+            revision: 9,
+            tenants: vec![],
+            deletions: vec![snapshot_protocol::compute_desired::DeletionDesired {
+                tenant_id: "t".into(),
+                worker_id: Some("w".into()),
+                class_key: Some(k2.clone()),
+                revision: 9,
+            }],
+        };
+        host.process_deletions(&genuine, &unseen);
+        assert!(!class_dir.exists(), "genuine tombstone purges the class");
+        assert_eq!(pending(&host), 1);
+        let _ = std::fs::remove_dir_all(&dir);
     }
     // ---------- MIG-12: waitUntil drain ----------
 
@@ -12955,6 +14526,7 @@ sleep 10
             warm,
             live_config: dir.join("config.live.capnp"),
             work_dir: dir.to_path_buf(),
+            child_pid: Arc::new(AtomicU32::new(0)),
             started_at: Instant::now(),
             expires_at: Instant::now() + Duration::from_secs(60),
         }
@@ -13825,6 +15397,7 @@ sleep 10
             desired_digest: "d".into(),
             leases: vec![],
             prewarm_swap: true,
+            child_pid: Arc::new(AtomicU32::new(warm_pid)),
         });
         tokio::time::sleep(Duration::from_millis(50)).await;
         actor.abort_pending();
@@ -13837,7 +15410,168 @@ sleep 10
             !crate::launch::pid_alive(warm_pid),
             "aborted swap must SIGKILL the warm process"
         );
+        // #409: the dir retire now lands with the reap service, not
+        // in the abort turn.
+        actor.on_tick();
         assert!(!dir.exists(), "aborted swap retires the spent warm dir");
+    }
+
+    /// #409: aborting a pending launch must NOT fence its DO leases
+    /// while the pending child is still alive — generation C could
+    /// then acquire the fenced leases and restore/replace the class
+    /// dirs under generation B, which is still writing them (two
+    /// writers). The leases release only after the child is reaped,
+    /// and a relaunch attempted in between is deferred until then.
+    #[tokio::test]
+    async fn abort_pending_releases_leases_only_after_child_reaped() {
+        let dir = tmpdir("abort-lease-reap");
+        let key = "cd".repeat(32);
+        let class_dir = dir.join("do-t").join("w1").join(&key);
+        std::fs::create_dir_all(&class_dir).unwrap();
+        let store: Arc<dyn of_objstore::ObjectStore> = Arc::new(of_objstore::MemoryStore::new());
+        let plc = Arc::new(crate::do_placement_store::ManifestDoPlacement::new(
+            store,
+            "cell-test",
+            60_000,
+            30_000,
+        ));
+        let scope = crate::do_placement::PlacementScope {
+            tenant: "t".into(),
+            worker: "w1".into(),
+            class_key: key.clone(),
+            class_dir: class_dir.clone(),
+        };
+        let lease = plc.acquire(&scope).unwrap();
+        let entry = DoLeaseEntry {
+            scope: scope.clone(),
+            epoch: lease.epoch,
+            expires_at_ms: wall_now_ms() + 60_000,
+        };
+        let mut deps = SupervisorDeps::default();
+        deps.placement = plc.clone();
+        let mut actor = test_actor(deps);
+        actor.preflight_ok_digest = Some("d".into());
+        // A fake pending generation: a real `sleep` child (exits only
+        // on signal) owned by the pending launch task, like a workerd
+        // parked in its readiness wait.
+        let mut gen = fake_pending_gen(&dir).await;
+        let pid = gen.pid;
+        gen.leases = vec![entry.clone()];
+        let task = tokio::spawn(async move {
+            let _gen = gen;
+            std::future::pending::<()>().await;
+        });
+        actor.pending = Some(PendingLaunch {
+            seq: 1,
+            task,
+            work_dir: dir.clone(),
+            desired_digest: "d".into(),
+            leases: vec![entry],
+            prewarm_swap: false,
+            child_pid: Arc::new(AtomicU32::new(pid)),
+        });
+        actor.abort_pending();
+        // Same actor turn: the abort is only scheduled — the child
+        // has not exited, so the lease must still be held.
+        assert!(
+            crate::launch::pid_alive(pid),
+            "pending child exits only on signal; abort must not have run yet"
+        );
+        let rec = plc.record(&scope).unwrap().unwrap();
+        assert_eq!(
+            rec.holder, "cell-test",
+            "lease must not be fenced before the pending child is reaped"
+        );
+        assert_eq!(rec.epoch, lease.epoch.0);
+        // A relaunch attempted now (generation C) must be deferred —
+        // it would re-acquire/replace the class dirs under B.
+        actor.start_pending_launch(false);
+        assert!(
+            actor.pending.is_none(),
+            "relaunch must wait for the aborted child to be reaped"
+        );
+        // Drive ticks until the lease flips to fenced; at the moment
+        // it flips, the child must already be reaped.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            actor.on_tick();
+            let rec = plc.record(&scope).unwrap().unwrap();
+            if rec.holder.is_empty() {
+                assert!(
+                    !crate::launch::pid_alive(pid),
+                    "lease released while the pending child was still alive"
+                );
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "lease never released after the pending child died"
+            );
+        }
+        // The deferred relaunch resumes once the reap lands.
+        let pending = actor.pending.take().expect("deferred relaunch dispatched");
+        pending.task.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #409: the same ordering on the kill-uninstalled path — a
+    /// superseded generation that completed its launch is terminated
+    /// asynchronously, so its leases must fence only after the
+    /// terminate-and-reap completes, never up front.
+    #[tokio::test]
+    async fn kill_uninstalled_releases_leases_only_after_child_reaped() {
+        let dir = tmpdir("kill-uninstalled-lease");
+        let key = "d9".repeat(32);
+        let class_dir = dir.join("do-t").join("w1").join(&key);
+        std::fs::create_dir_all(&class_dir).unwrap();
+        let store: Arc<dyn of_objstore::ObjectStore> = Arc::new(of_objstore::MemoryStore::new());
+        let plc = Arc::new(crate::do_placement_store::ManifestDoPlacement::new(
+            store,
+            "cell-test",
+            60_000,
+            30_000,
+        ));
+        let scope = crate::do_placement::PlacementScope {
+            tenant: "t".into(),
+            worker: "w1".into(),
+            class_key: key.clone(),
+            class_dir: class_dir.clone(),
+        };
+        let lease = plc.acquire(&scope).unwrap();
+        let mut deps = SupervisorDeps::default();
+        deps.placement = plc.clone();
+        let mut actor = test_actor(deps);
+        let mut gen = fake_pending_gen(&dir).await;
+        let pid = gen.pid;
+        gen.leases = vec![DoLeaseEntry {
+            scope: scope.clone(),
+            epoch: lease.epoch,
+            expires_at_ms: wall_now_ms() + 60_000,
+        }];
+        actor.kill_uninstalled(gen);
+        let rec = plc.record(&scope).unwrap().unwrap();
+        assert_eq!(
+            rec.holder, "cell-test",
+            "lease must not be fenced before the killed child is reaped"
+        );
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            let rec = plc.record(&scope).unwrap().unwrap();
+            if rec.holder.is_empty() {
+                assert!(
+                    !crate::launch::pid_alive(pid),
+                    "lease released while the killed child was still alive"
+                );
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "lease never released after the killed child died"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// r3: `abort_pending` also tears down a parked prewarm episode —
@@ -13878,6 +15612,9 @@ sleep 10
             !crate::launch::pid_alive(warm_pid),
             "aborted episode SIGKILLs the parked process group"
         );
+        // #409: the dir retire now lands with the reap service, not
+        // in the abort turn.
+        actor.on_tick();
         assert!(!dir.exists(), "aborted episode retires the warm dir");
     }
 
@@ -14335,6 +16072,9 @@ sleep 10
             id: live.id,
             pid: live.pid,
             slots: live.slots.clone(),
+            qconsumer_slots: live.qconsumer_slots.clone(),
+            wfops_slots: live.wfops_slots.clone(),
+            cron_slots: live.cron_slots.clone(),
             entered_at: Instant::now(),
             deadline: Instant::now() + Duration::from_secs(60),
             sigterm_at: Some(Instant::now()),

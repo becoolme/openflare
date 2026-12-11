@@ -13,7 +13,28 @@ pub struct StatusFile {
     pub revision: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub assignment_error: Option<String>,
+    /// Present while host-level runtime/quota migrations are rolling or
+    /// halted. Absent during ordinary user deploys and idle operation.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub host_rollout: Option<HostRolloutStatus>,
     pub containers: Vec<ContainerStatus>,
+}
+
+/// Operator-facing host rollout state. `halted` means no further host-setting
+/// migrations are started; already admitted migrations may still be retried.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HostRolloutStatus {
+    pub state: &'static str,
+    pub runtime: String,
+    pub enforce_disk_quota: bool,
+    pub in_flight: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub failing_tenant_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub failing_container_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -96,6 +117,7 @@ mod tests {
         let status = StatusFile {
             revision: 3,
             assignment_error: None,
+            host_rollout: None,
             containers: vec![ContainerStatus {
                 tenant_id: "t1".into(),
                 container_id: "c1".into(),

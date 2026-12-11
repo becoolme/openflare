@@ -105,11 +105,11 @@ pub struct ProviderConfig {
     /// of-host's `[isolation]`. When set, each tenant socket is
     /// bound world-connectable (`0666`) inside a traverse-only
     /// (`0711`) `listenerDir`, and every accepted connection is
-    /// gated by SO_PEERCRED: the peer uid must equal
-    /// `of_securefs::tenant_uid(base, span, tenant)` — the SAME
-    /// derivation the host uses to setuid the tenant's workerd.
-    /// base/span MUST equal the host's values — a mismatch rejects
-    /// every tenant connection (fail closed, loud). Absent → the
+    /// gated by SO_PEERCRED: the peer uid must equal the tenant's uid
+    /// in the `uidRegistry` file the host allocates into — the SAME
+    /// uid the host setuids the tenant's workerd to. base/span and
+    /// the registry path MUST equal the host's values; a tenant not
+    /// yet in the registry gets no listener (fail closed). Absent → the
     /// shared-uid model: `0700` dir + `0600` sockets, peer uid must
     /// equal the provider's own euid.
     #[serde(default)]
@@ -147,8 +147,9 @@ pub struct AiConfig {
     /// when unset (local inference servers).
     #[serde(default = "default_ai_api_key_env")]
     pub api_key_env: String,
-    /// Upstream time-to-response-headers bound. Streaming bodies then
-    /// run under `sseIdleTimeoutMs` per read.
+    /// Overall bound for a buffered upstream exchange: time-to-response-
+    /// headers plus the body read. Streaming bodies are exempt from the
+    /// body half and run under `sseIdleTimeoutMs` per read.
     #[serde(default = "default_ai_timeout_ms")]
     pub timeout_ms: u64,
     /// Idle bound for one upstream SSE read — a stalled stream ends
@@ -226,15 +227,18 @@ fn default_email_timeout_ms() -> u64 {
 }
 
 /// T13/M2: `[isolation]` — uid/gid assignment range (mirrors
-/// `of-host::config::IsolationConfig`; both derive tenant uids via
-/// `of_securefs::tenant_uid`).
-#[derive(Clone, Copy, Debug, Deserialize)]
+/// `of-host::config::IsolationConfig`; tenant uids are read from the
+/// registry the host writes, `of_securefs::UidRegistry`).
+#[derive(Clone, Debug, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct IsolationConfig {
     /// First allocatable tenant uid/gid.
     pub base: u32,
     /// Range size — uids are `[base, base + span)`.
     pub span: u32,
+    /// Absolute path of the host's tenant -> uid registry file (the
+    /// host's `isolation.uidRegistry`). Read only.
+    pub uid_registry: std::path::PathBuf,
 }
 
 fn default_cursor_secret_env() -> String {
@@ -470,6 +474,23 @@ pub struct FsKvConfig {
     /// Data root (`0700`, created if absent). Layout:
     /// `<dir>/<tenant>/<namespace>/<sha256(key)>`.
     pub dir: PathBuf,
+    /// Background expired-entry sweep interval. `0` disables the
+    /// sweeper (expired entries are then only reclaimed when a `get`
+    /// encounters them). Default 60 s.
+    #[serde(default = "default_kv_sweep_interval_ms")]
+    pub sweep_interval_ms: u64,
+    /// Expired entries reclaimed per namespace per sweep pass. Larger
+    /// values drain a namespace with many expired keys faster at the
+    /// cost of a longer pass. Default 1024.
+    #[serde(default = "default_kv_sweep_batch")]
+    pub sweep_batch: usize,
+}
+
+fn default_kv_sweep_interval_ms() -> u64 {
+    60_000
+}
+fn default_kv_sweep_batch() -> usize {
+    1024
 }
 
 /// Local-filesystem Vectorize index store. One sqlite DB per index:
@@ -662,6 +683,9 @@ impl ProviderConfig {
             if iso.base == 0 || iso.span == 0 || iso.base.checked_add(iso.span).is_none() {
                 return Err(ConfigError::Invalid("isolation.base/span"));
             }
+            if !iso.uid_registry.is_absolute() {
+                return Err(ConfigError::Invalid("isolation.uidRegistry"));
+            }
         }
         Ok(())
     }
@@ -720,6 +744,11 @@ impl ProviderConfig {
                     "s3.endpoint must be https (http only loopback, <svc>.<ns>.svc:port, or allowDevBackend)",
                 ));
             }
+        }
+        if let Some(fs) = &self.kv {
+            // A zero batch would make the background sweep a no-op that
+            // still costs a pass per namespace per interval.
+            ensure_range!(fs.sweep_batch, "kv.sweepBatch", 1, 100_000, err);
         }
         if let Some(k) = &self.kvrocks {
             ensure_timeout_ms!(k.timeout_ms, "kvrocks.timeoutMs", err);

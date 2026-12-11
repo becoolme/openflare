@@ -77,8 +77,17 @@ The overlay also puts `of-host` on Docker host networking. This is not a
 cosmetic simplification: workerd discovers the sidecar's published ingress port
 but dials it as `127.0.0.1:<port>`, so workerd must share the Docker host
 network namespace for `getTcpPort()` to be truthful. Compose port publishing is
-disabled in the overlay and the ingress binds directly on `OF_PORT` (default
-8080; the e2e uses 18089 to avoid collisions). Production already runs of-host
+disabled in the overlay and the ingress binds directly on
+`${OF_BIND:-127.0.0.1}:${OF_PORT}` (default 8080; the e2e uses 18089 to avoid
+collisions). Host networking makes every listen address a real host interface,
+so the ingress and the three unauthenticated metrics listeners (`9494`, `9493`
+and `9492`) default to loopback instead of the base file's bridge-internal
+`0.0.0.0` binds. Set `OF_BIND=0.0.0.0` to expose the ingress, or
+`OF_METRICS_BIND=0.0.0.0` to expose the metrics ports, only when that is
+deliberate. The optional `monitoring` profile runs on the compose bridge
+network, so it cannot scrape loopback-bound listeners from this overlay: using
+it needs that metrics opt-in plus scrape targets that point at the host rather
+than the usual `of-host:9494` service name. Production already runs of-host
 on the host network; do not treat the bridge-network base compose topology as a
 valid containers topology.
 
@@ -139,6 +148,33 @@ production must use runsc or fail closed. On Linux set
 Orbstack/Desktop root-group default. The interceptor image must be pinned by
 digest; the supervisor derives the bare policy digest from the same full
 reference at process start so the two authorities cannot diverge.
+
+## Container persistence during recreation
+
+`of-container-runner` recreates long-lived container instances for ordinary
+deploys and for host-level runtime or disk-quota rollouts. Every recreate
+discards the container's writable layer. Declared data volumes are preserved
+and reattached to the replacement; they are not removed or recreated during a
+rollout. Only the runner-owned per-instance secret volume is replaced. Store
+persistent application state in declared data volumes, never in the writable
+container filesystem.
+
+## Third-party image pins
+
+The optional TLS and monitoring profiles pin third-party images as
+`tag@sha256:<digest>`. The digest is the registry manifest-list/index digest,
+not a local image ID. Resolve it without pulling the image:
+
+```sh
+docker buildx imagetools inspect traefik:v3.3 --format '{{.Manifest.Digest}}'
+```
+
+When refreshing one of these dependencies, update the compose reference and
+`scripts/test/image-pinning.test.mjs` in the same commit, then run
+`npm run test:pin`. Operator-supplied `TRAEFIK_IMAGE`, `VM_IMAGE`,
+`ALERTMANAGER_IMAGE`, or `VMALERT_IMAGE` overrides must be digest-pinned to
+preserve the same supply-chain property; the regression test covers the
+shipped defaults.
 
 ## Monitoring and alerting (`--profile monitoring`)
 
@@ -324,6 +360,35 @@ init` exits non-zero and names the differing config fields — apply
 the change with `--reconfigure` (rewrites `config/` only; keys and
 state are never regenerated). `of-init` compose service: edit its
 `command:` to add `--reconfigure`, or exec it manually.
+
+### Per-database SQL size cap
+
+`of-sql` caps every D1 database at 10 GiB by default (`PRAGMA
+max_page_count` of 2,621,440 pages at 4 KiB), matching Cloudflare D1's
+per-database limit. To change it, set `OF_SQL_MAX_PAGE_COUNT` (in pages,
+at least 16; invalid values fall back to the default) on the `of-sql`
+service. The base compose file sets no environment for `of-sql`; the
+`docker-compose.sql-cap.yml` overlay passes the variable through (unset,
+it keeps the 10 GiB default):
+
+```sh
+export OF_SQL_MAX_PAGE_COUNT=5242880 # 20 GiB at 4 KiB pages
+docker compose -f deploy/standalone/docker-compose.yml \
+  -f deploy/standalone/docker-compose.sql-cap.yml up -d of-sql
+# or: COMPOSE_EXTRA="-f deploy/standalone/docker-compose.sql-cap.yml" deploy/standalone/up.sh
+```
+
+- The value is read when a database is opened, so it only applies after
+  the `of-sql` container is recreated. `docker compose restart` keeps the
+  old environment; use `up -d` as above. Keep passing the overlay and
+  the variable on every later `up` (a `.env` file next to the compose
+  files works), or the next recreate drops the setting.
+- Recreating `of-sql` is a short D1 outage: queries fail until the
+  container is healthy again. Plan it like an `of-sql` upgrade.
+- Raising the cap is safe. Lowering it below a database's current size
+  makes every write to that database fail with `database or disk is
+  full` (reads keep working) until the cap is raised again or the data
+  shrinks. Check sizes before lowering it.
 
 ## Remote deploy over TCP
 

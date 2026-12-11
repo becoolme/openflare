@@ -189,7 +189,16 @@ pub const LEASE_EPOCH_SUFFIX: &str = ".lease-epoch";
 /// `<uniqueKey>.wal-replay-pending` — the MIG-17 restore+WAL-replay
 /// pending marker (`do_snapshot::sibling_replay_pending_file`).
 pub const REPLAY_PENDING_SUFFIX: &str = ".wal-replay-pending";
-/// Every sibling-file suffix that belongs to a class's lease/epoch
+/// `<uniqueKey>.restore-tmp` — `do_snapshot::restore_snapshot`'s
+/// download stage. Removed after every attempt; listed here so a
+/// crash leftover sweeps (or is retained) with its class.
+pub const RESTORE_STAGE_SUFFIX: &str = ".restore-tmp";
+/// `<uniqueKey>.replaced-bak` — the legacy single-generation name for
+/// a local dir a restore swapped out. Current restores write rotated
+/// `<uniqueKey>.replaced-bak.<epoch>-<ms>` generations; both shapes
+/// belong to the class for sweep, purge and transfer purposes.
+pub const REPLACED_BAK_SUFFIX: &str = ".replaced-bak";
+/// Every fixed sibling-file suffix that belongs to a class's lease/epoch
 /// bookkeeping. Longest-first so `.lease-epoch` never degrades to
 /// `<key>.lease`. The sweep maps an entry name back to its class key
 /// through [`lease_entry_class_key`] — the ONLY place the
@@ -200,13 +209,23 @@ pub const REPLAY_PENDING_SUFFIX: &str = ".wal-replay-pending";
 /// foreign entry.
 pub const LEASE_FILE_SUFFIXES: &[&str] = &[
     REPLAY_PENDING_SUFFIX,
+    RESTORE_STAGE_SUFFIX,
+    REPLACED_BAK_SUFFIX,
     LEASE_EPOCH_SUFFIX,
     PLACEMENT_EPOCH_SUFFIX,
 ];
 
 /// The class key an entry name belongs to after removing any
-/// lease-file suffix. A bare `<uniqueKey>` maps to itself.
+/// lease-file suffix. A bare `<uniqueKey>` maps to itself. Rotated
+/// backups end in a variable `.<epoch>-<ms>` generation label, so they
+/// cannot be represented in the fixed suffix table; their ownership is
+/// resolved here, keeping this function the single name contract.
 pub fn lease_entry_class_key(name: &str) -> &str {
+    if let Some((base, backup_tail)) = name.split_once(REPLACED_BAK_SUFFIX) {
+        if backup_tail.is_empty() || backup_tail.starts_with('.') {
+            return base;
+        }
+    }
     LEASE_FILE_SUFFIXES
         .iter()
         .find_map(|s| name.strip_suffix(s))
@@ -303,6 +322,13 @@ mod tests {
         // bookkeeping too — it maps back to its class so the sweep
         // retains/removes it WITH the class.
         assert_eq!(lease_entry_class_key(&format!("{k}.wal-replay-pending")), k);
+        assert_eq!(lease_entry_class_key(&format!("{k}.restore-tmp")), k);
+        assert_eq!(lease_entry_class_key(&format!("{k}.replaced-bak")), k);
+        assert_eq!(
+            lease_entry_class_key(&format!("{k}.replaced-bak.2-1700000000000")),
+            k,
+            "rotated backup generations map to their class"
+        );
         // `.lease-epoch` must never degrade to `<k>.lease` — longest-
         // suffix-first ordering is load-bearing here.
         assert_eq!(

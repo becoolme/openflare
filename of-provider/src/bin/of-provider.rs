@@ -163,7 +163,7 @@ async fn run() -> ExitCode {
         );
     }
 
-    let kv_backend = match build_kv(&config).await {
+    let (kv_backend, fs_kv) = match build_kv(&config).await {
         Ok(backend) => backend,
         Err(code) => return code,
     };
@@ -408,8 +408,9 @@ async fn run() -> ExitCode {
         let mut gc_shutdown = shutdown_rx.clone();
         tokio::spawn(async move {
             // P2: pairs seen last round but gone now (tenant/bucket
-            // removed or fully drained) must be zeroed — a set-only
-            // gauge leaks stale bytes forever.
+            // removed or fully drained) must be removed — a set-only
+            // gauge leaks stale bytes forever, and zeroing would
+            // keep the series (and its cap slot) alive forever.
             let mut last_pairs: std::collections::HashSet<(String, String)> =
                 std::collections::HashSet::new();
             loop {
@@ -453,10 +454,9 @@ async fn run() -> ExitCode {
                     for (tenant, bucket) in
                         of_provider::metrics::vanished_series(&last_pairs, &current)
                     {
-                        of_provider::metrics::registry().set(
+                        of_provider::metrics::registry().remove_series(
                             "of_provider_r2_staging_bytes",
                             &[("tenant", &tenant), ("bucket", &bucket)],
-                            0.0,
                         );
                     }
                     last_pairs = current;
@@ -468,38 +468,81 @@ async fn run() -> ExitCode {
             }
         });
     }
+    // #399: bounded background expiry sweep for the fs KV backend.
+    // Entries written with `expirationTtl` (sessions, caches, rate-limit
+    // buckets) otherwise stay on disk forever once they expire. Each
+    // pass reclaims a bounded batch per namespace, so a namespace with
+    // many expired keys drains over several passes without one pass
+    // monopolizing the blocking pool; `0` disables the sweeper.
+    if let (Some(fs_provider), Some(fs)) = (fs_kv, config.kv.as_ref()) {
+        let interval = std::time::Duration::from_millis(fs.sweep_interval_ms);
+        let batch = fs.sweep_batch;
+        if !interval.is_zero() {
+            let mut gc_shutdown = shutdown_rx.clone();
+            tokio::spawn(async move {
+                loop {
+                    let p = fs_provider.clone();
+                    match tokio::task::spawn_blocking(move || p.sweep_expired(batch)).await {
+                        Ok(Ok(report)) => {
+                            if report.failed > 0 {
+                                tracing::warn!(
+                                    failed = report.failed,
+                                    "kv expiry sweep skipped failing namespaces"
+                                );
+                            }
+                            if report.entries > 0 {
+                                of_provider::metrics::registry().inc(
+                                    "of_provider_kv_expiry_swept_total",
+                                    &[],
+                                    report.entries as f64,
+                                );
+                            }
+                        }
+                        Ok(Err(_)) | Err(_) => tracing::warn!("kv expiry sweep failed"),
+                    }
+                    tokio::select! {
+                        _ = tokio::time::sleep(interval) => {}
+                        _ = gc_shutdown.changed() => break,
+                    }
+                }
+            });
+        }
+    }
     // T13/M5: listeners follow the desired tenant SET — reload diffs
-    // H5-r2: uid-collision verdict — a SET property of the current
-    // desired set, derived through the same `of_securefs::colliding_tenants`
-    // the host uses. Colliding tenants never reach `spawn_listener`
-    // (no listener → no reachable socket); a tenant that becomes
-    // colliding later is drained + unlinked by reconcile. `None`
-    // isolation ⇒ no uid semantics, nothing collides.
-    let iso_range = config.isolation.map(|iso| (iso.base, iso.span));
-    let filter_colliding = |wanted: &[String]| -> Vec<String> {
-        let (serveable, collided) = of_provider::listeners::partition_colliding(iso_range, wanted);
-        if !collided.is_empty() {
+    // Under `[isolation]` each tenant's peer uid comes from the
+    // registry the host allocates into. It is re-read before every
+    // reconcile; a tenant the host has not registered yet is withheld
+    // (no listener → no reachable socket) until a later tick finds it.
+    let tenant_uids = match &config.isolation {
+        None => None,
+        Some(iso) => {
+            match of_securefs::UidRegistry::new(iso.uid_registry.clone(), iso.base, iso.span) {
+                Ok(registry) => Some(Arc::new(of_provider::listeners::TenantUids::new(registry))),
+                Err(error) => {
+                    tracing::error!(%error, "isolation uid registry config invalid");
+                    return ExitCode::FAILURE;
+                }
+            }
+        }
+    };
+    let filter_unregistered = |wanted: &[String]| -> Vec<String> {
+        if let Some(uids) = &tenant_uids {
+            if let Err(error) = uids.refresh() {
+                tracing::error!(%error, "isolation uid registry unreadable — keeping last read");
+            }
+        }
+        let (serveable, unregistered) =
+            of_provider::listeners::partition_registered(tenant_uids.as_deref(), wanted);
+        if !unregistered.is_empty() {
             of_provider::metrics::registry().inc(
-                "of_provider_isolation_uid_collisions",
+                "of_provider_isolation_uid_unregistered",
                 &[],
-                collided.len() as f64,
+                unregistered.len() as f64,
             );
-            let (base, span) = iso_range.expect("collided implies isolation");
-            let mut by_uid: std::collections::BTreeMap<u32, Vec<&String>> =
-                std::collections::BTreeMap::new();
-            for t in &collided {
-                by_uid
-                    .entry(of_securefs::tenant_uid(base, span, t))
-                    .or_default()
-                    .push(t);
-            }
-            for (uid, group) in &by_uid {
-                tracing::error!(
-                    uid,
-                    tenants = ?group,
-                    "isolation uid collision — tenant listeners not bound (order-independent)"
-                );
-            }
+            tracing::warn!(
+                tenants = ?unregistered,
+                "tenant holds no isolation uid yet — listener not bound"
+            );
         }
         serveable
     };
@@ -526,14 +569,21 @@ async fn run() -> ExitCode {
         let global_permits = global_permits.clone();
         let body_read_timeout = std::time::Duration::from_millis(config.body_read_timeout_ms);
         let dir = listener_dir.clone();
-        // T13/M2: `[isolation]` derives each tenant's expected peer
-        // uid via the SAME `of_securefs::tenant_uid` the host uses
-        // to setuid the tenant's workerd — socket-name identity plus
-        // kernel-verified peer uid closes the cross-tenant dial path.
-        let isolation = config.isolation;
+        // T13/M2: `[isolation]` expects each tenant's peer uid to be
+        // the uid the host registered for it (and setuids the
+        // tenant's workerd to) — socket-name identity plus
+        // kernel-verified peer uid.
+        let tenant_uids = tenant_uids.clone();
         move |tenant_id: &str| {
-            let expected_uid =
-                isolation.map(|iso| of_securefs::tenant_uid(iso.base, iso.span, tenant_id));
+            let expected_uid = match &tenant_uids {
+                None => None,
+                Some(uids) => Some(uids.uid(tenant_id).ok_or_else(|| {
+                    std::io::Error::new(
+                        std::io::ErrorKind::NotFound,
+                        format!("tenant {tenant_id} holds no isolation uid"),
+                    )
+                })?),
+            };
             let listener =
                 unixsock::bind_listener_guarded(&dir, tenant_id, expected_uid).map_err(|e| {
                     // T34e: the reconcile only carries the tenant id — the
@@ -591,9 +641,10 @@ async fn run() -> ExitCode {
             Ok((tx, task))
         }
     };
-    let tenants = filter_colliding(&tenants);
+    let tenants = filter_unregistered(&tenants);
     let (added, _removed, failed) = listeners.reconcile(&tenants, &spawn_listener, |t| {
-        of_provider::listeners::cleanup_socket(&listener_dir, t)
+        of_provider::listeners::cleanup_socket(&listener_dir, t);
+        of_provider::metrics::forget_tenant(t);
     });
     for t in &added {
         tracing::info!(tenant = %t, "tenant listener bound");
@@ -629,11 +680,14 @@ async fn run() -> ExitCode {
             _ = sigterm.recv() => break,
             _ = tick.tick() => {
                 let wanted = desired.tenant_ids().unwrap_or_default();
-                let wanted = filter_colliding(&wanted);
+                let wanted = filter_unregistered(&wanted);
                 let (added, removed, failed) = listeners.reconcile(
                     &wanted,
                     &spawn_listener,
-                    |t| of_provider::listeners::cleanup_socket(&listener_dir, t),
+                    |t| {
+                        of_provider::listeners::cleanup_socket(&listener_dir, t);
+                        of_provider::metrics::forget_tenant(t);
+                    },
                 );
                 for t in &added {
                     tracing::info!(tenant = %t, "tenant listener bound (reload)");
@@ -666,17 +720,25 @@ async fn run() -> ExitCode {
 
 async fn build_kv(
     config: &ProviderConfig,
-) -> Result<Option<Arc<dyn of_provider::kv::KvProvider>>, ExitCode> {
+) -> Result<
+    (
+        Option<Arc<dyn of_provider::kv::KvProvider>>,
+        Option<Arc<of_provider::kv::fs::FsKvProvider>>,
+    ),
+    ExitCode,
+> {
     if let Some(fs) = &config.kv {
         let provider = of_provider::kv::fs::FsKvProvider::new(fs.dir.clone()).map_err(|_| {
             tracing::error!("kv.dir is not a usable 0700 directory");
             ExitCode::FAILURE
         })?;
-        return Ok(Some(Arc::new(provider)));
+        let provider = Arc::new(provider);
+        let dyn_provider: Arc<dyn of_provider::kv::KvProvider> = provider.clone();
+        return Ok((Some(dyn_provider), Some(provider)));
     }
     let Some(kv) = &config.kvrocks else {
         tracing::warn!("no kv backend configured; KV ops will fail closed");
-        return Ok(None);
+        return Ok((None, None));
     };
     let url = match kv
         .url_env
@@ -710,7 +772,7 @@ async fn build_kv(
         tracing::warn!("kvrocks not reachable at startup; KV ops fail closed until it recovers");
     }
     KVROCKS_PROBE.get_or_init(|| provider.clone());
-    Ok(Some(provider))
+    Ok((Some(provider), None))
 }
 
 /// RV-R71: dependency readiness for KV only. `/readyz` stays a liveness-

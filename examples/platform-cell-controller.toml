@@ -12,6 +12,13 @@ fence_file = "__OF_ROOT__/state/fence.json"          # persisted revision fence 
 # false). Then: quotas = true. Deploys declaring a non-default quota are 409
 # until then (the host renders `limits` by default with the pinned workerd).
 # quotas = true
+# The same `quotas` opt-in also reports `quotasOutboundConnections` in this
+# runtime generation: the pinned fork renders and enforces
+# `limits.outboundConnections` whenever quota rendering is on.
+# Workers AI: enable only when this cell's of-provider has a working [ai]
+# upstream adapter; otherwise admitted workers would render but inference
+# calls would fail closed.
+# ai = true
 
 # egress_required = true is the default and must stay true in production: tenants are not delivered until the
 # NetworkPolicy apply + read-back is confirmed. Only set it to false explicitly for local development (it emits a
@@ -54,6 +61,16 @@ publicKey = "MCowBQYDK2VwAyEAO4cbNjsO7FQzisOvZshKKMa67lIim3ikig7RdntOAZM="
 enabled = true
 interval_secs = 30       # 5..=3600
 timeout_secs = 10        # 1..=60 per network call
+
+# Per-hostname traffic analytics collector (docs/traffic-analytics.md).
+# Drains every pod's POST /internal/traffic/collect and pushes merged
+# host-minute snapshots to /api/internal/clusters/<cell>/of/traffic.
+# Requires OF_TRAFFIC_ANALYTICS_TOKEN in both of-host and cell-controller.
+# Run exactly one collector per cell. Omit the section to keep analytics off.
+[traffic_analytics]
+tokenEnv = "OF_TRAFFIC_ANALYTICS_TOKEN"
+intervalSecs = 30
+timeoutMs = 10000
 
 # One delivery directory per pod + readyz probe (T14/B1 FileEnvelopePodChannel)
 [[pods]]

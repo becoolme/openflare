@@ -371,10 +371,11 @@ async fn run_async(
     );
     // T13/M2: `[isolation]` — per-tenant uid/gid; requires euid 0 at
     // launch (the launcher fails closed otherwise — see launch.rs).
-    if let Some(iso) = config.isolation {
+    if let Some(iso) = &config.isolation {
         assembler = assembler.with_isolation(of_host::assemble::IsolationPolicy {
             base: iso.base,
             span: iso.span,
+            uid_registry: iso.uid_registry.clone(),
         });
     }
     // W6: workflow-storage deletion endpoint lives on this same
@@ -832,6 +833,20 @@ async fn run_async(
                     store: ingress_state.cache_store().clone(),
                     token: std::sync::Arc::from(token.as_str()),
                 }));
+            }
+        }
+        // Per-host traffic analytics collection (control-plane cell
+        // collector → cell). Same fail-closed control-listener model,
+        // with a distinct token so cache purge access does not imply
+        // analytics access.
+        if let Ok(token) = std::env::var("OF_TRAFFIC_ANALYTICS_TOKEN") {
+            if !token.is_empty() {
+                router = router.merge(of_host::traffic_admin::router(
+                    of_host::traffic_admin::TrafficAdminState {
+                        analytics: ingress_state.traffic(),
+                        token: std::sync::Arc::from(token.as_str()),
+                    },
+                ));
             }
         }
         tokio::spawn(async move {

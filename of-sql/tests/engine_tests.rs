@@ -314,7 +314,38 @@ fn vacuum_all_forms_denied() {
     // T33: VACUUM entirely banned (internal Attach{''} is indistinguishable from the user's ATTACH)
     assert!(batch(&e, &["VACUUM INTO '/tmp/escape.db'"]).is_err());
     assert!(batch(&e, &["VACUUM"]).is_err());
+    assert!(batch(&e, &["vacuum;"]).is_err());
     assert!(batch(&e, &["vacuum main"]).is_err());
+    assert!(batch(&e, &["  VACUUM INTO 'x'"]).is_err());
+    assert!(batch(&e, &["/*c*/ VACUUM"]).is_err());
+    assert!(batch(&e, &["-- c\nVACUUM"]).is_err());
+    // Every statement of a multi-statement entry is checked, not only the first.
+    let err = batch(&e, &["SELECT 1; VACUUM"]).unwrap_err();
+    assert!(err.to_string().contains("VACUUM is disabled"), "{err}");
+    let err = batch(&e, &["SELECT 1;\n/*c*/ vacuum INTO 'x'"]).unwrap_err();
+    assert!(err.to_string().contains("VACUUM is disabled"), "{err}");
+}
+
+#[test]
+fn vacuum_word_in_values_and_identifiers_is_not_the_statement() {
+    let tmp = tempfile::tempdir().unwrap();
+    let e = open(&tmp);
+    assert!(batch(&e, &["SELECT 'vacuum'"]).is_ok());
+    assert!(batch(
+        &e,
+        &["CREATE TABLE vacuum_log (id INTEGER PRIMARY KEY, name TEXT)"]
+    )
+    .is_ok());
+    assert!(batch(
+        &e,
+        &["INSERT INTO vacuum_log (name) VALUES ('Dyson Vacuum')"]
+    )
+    .is_ok());
+    assert!(batch(
+        &e,
+        &["SELECT name FROM vacuum_log WHERE name LIKE '%vacuum%'"]
+    )
+    .is_ok());
 }
 
 // ---------- limits and timeout ----------
@@ -486,6 +517,280 @@ fn dedup_not_committed_on_business_failure() {
     assert!(e
         .query_batch_sync(&stmts, &c2, ResultsFormat::ArrayOfObjects)
         .is_err());
+}
+
+/// Raw `_of_dedup` contents (epoch, seq, result_json, committed_at),
+/// read with a plain connection after the engine is dropped: the
+/// authorizer makes the ledger unreachable through the engine itself.
+fn raw_dedup_rows(tmp: &TempDir) -> Vec<(i64, i64, String, i64)> {
+    let conn = rusqlite::Connection::open(tmp.path().join("db.sqlite")).unwrap();
+    let mut st = conn
+        .prepare("SELECT epoch, seq, result_json, committed_at FROM _of_dedup ORDER BY seq ASC")
+        .unwrap();
+    let rows = st
+        .query_map([], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, i64>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, i64>(3)?,
+            ))
+        })
+        .unwrap();
+    rows.collect::<Result<Vec<_>, _>>().unwrap()
+}
+
+fn dedup_ctx(seq: u64) -> TxnCtx {
+    TxnCtx {
+        epoch: 1,
+        deadline: Instant::now() + Duration::from_secs(30),
+        dedup: Some((1, seq)),
+        query_source: of_sql::qstats::QuerySource::Worker,
+    }
+}
+
+#[test]
+fn readonly_batches_skip_dedup_ledger_and_commit_position() {
+    let tmp = tempfile::tempdir().unwrap();
+    let e = open(&tmp);
+    batch(&e, &["CREATE TABLE t(a)"]).unwrap();
+    batch(&e, &["INSERT INTO t VALUES(1)"]).unwrap();
+    let lsn0 = e.commit_lsn();
+
+    // A read-only batch under a dedup seq executes, but records no
+    // ledger row and does not move the commit position.
+    let read_stmts = vec![stmt("SELECT COUNT(*) c FROM t")];
+    let c = dedup_ctx(100);
+    let r1 = e
+        .query_batch_sync(&read_stmts, &c, ResultsFormat::ArrayOfObjects)
+        .unwrap();
+    assert_eq!(r1[0].results[0]["c"], serde_json::json!(1));
+    assert_eq!(e.commit_lsn(), lsn0);
+
+    // The same read replayed after the data changed returns fresh
+    // data (no stored result to replay), still without ledger/lsn moved.
+    batch(&e, &["INSERT INTO t VALUES(2)"]).unwrap();
+    assert_eq!(e.commit_lsn(), lsn0 + 1);
+    let r2 = e
+        .query_batch_sync(&read_stmts, &c, ResultsFormat::ArrayOfObjects)
+        .unwrap();
+    assert_eq!(r2[0].results[0]["c"], serde_json::json!(2));
+    assert_eq!(e.commit_lsn(), lsn0 + 1);
+
+    // A mixed read+write batch under a dedup seq still dedups: the
+    // replay returns the stored outcome without re-executing.
+    let mixed = vec![
+        stmt("SELECT COUNT(*) c FROM t"),
+        stmt("INSERT INTO t VALUES(3)"),
+    ];
+    let cm = dedup_ctx(101);
+    e.query_batch_sync(&mixed, &cm, ResultsFormat::ArrayOfObjects)
+        .unwrap();
+    e.query_batch_sync(&mixed, &cm, ResultsFormat::ArrayOfObjects)
+        .unwrap();
+    let cnt = batch(&e, &["SELECT COUNT(*) c FROM t"]).unwrap();
+    assert_eq!(cnt[0].results[0]["c"], serde_json::json!(3));
+
+    // Only the mixed batch reached the ledger.
+    drop(e);
+    let rows = raw_dedup_rows(&tmp);
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0].1, 101);
+}
+
+#[test]
+fn dedup_prune_removes_expired_rows_in_bounded_batches() {
+    use of_sql::engine::DEDUP_PRUNE_BATCH_PER_COMMIT;
+    let tmp = tempfile::tempdir().unwrap();
+    let e = open(&tmp);
+    batch(&e, &["CREATE TABLE t(a)"]).unwrap();
+    e.query_batch_sync(
+        &[stmt("INSERT INTO t VALUES(1)")],
+        &dedup_ctx(200),
+        ResultsFormat::ArrayOfObjects,
+    )
+    .unwrap();
+    drop(e);
+
+    // Seed a backlog of expired rows plus one fresh old-seq row
+    // directly (the authorizer blocks this through the engine).
+    let expired_total = DEDUP_PRUNE_BATCH_PER_COMMIT + 44;
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64;
+    {
+        let mut conn = rusqlite::Connection::open(tmp.path().join("db.sqlite")).unwrap();
+        let tx = conn.transaction().unwrap();
+        for i in 0..expired_total {
+            tx.execute(
+                "INSERT INTO _of_dedup(epoch,seq,result_json,req_sha,committed_at) VALUES(1,?1,'[]','',0)",
+                (1000 + i,),
+            )
+            .unwrap();
+        }
+        tx.execute(
+            "INSERT INTO _of_dedup(epoch,seq,result_json,req_sha,committed_at) VALUES(1,999,'[]','',?1)",
+            (now,),
+        )
+        .unwrap();
+        tx.commit().unwrap();
+    }
+
+    // One committing write prunes at most one bounded batch.
+    let e = open(&tmp);
+    e.query_batch_sync(
+        &[stmt("INSERT INTO t VALUES(2)")],
+        &dedup_ctx(201),
+        ResultsFormat::ArrayOfObjects,
+    )
+    .unwrap();
+    drop(e);
+    let rows = raw_dedup_rows(&tmp);
+    let expired_left = rows.iter().filter(|r| r.3 == 0).count() as i64;
+    assert_eq!(expired_left, 44, "one batch pruned: {rows:?}");
+    for present in [200, 201, 999] {
+        assert!(
+            rows.iter().any(|r| r.1 == present),
+            "fresh row seq {present} kept: {rows:?}"
+        );
+    }
+
+    // The next committing write drains the rest of the backlog.
+    let e = open(&tmp);
+    e.query_batch_sync(
+        &[stmt("INSERT INTO t VALUES(3)")],
+        &dedup_ctx(202),
+        ResultsFormat::ArrayOfObjects,
+    )
+    .unwrap();
+    drop(e);
+    let rows = raw_dedup_rows(&tmp);
+    assert_eq!(rows.iter().filter(|r| r.3 == 0).count(), 0, "{rows:?}");
+}
+
+/// Soak scale: `OF_SOAK_OPS` overrides the default iteration count
+/// (clamped by the caller to its meaningful minimum).
+fn soak_ops(default: i64) -> i64 {
+    std::env::var("OF_SOAK_OPS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(default)
+}
+
+/// Growth soak (#402, `_of_dedup` bound): a long stream of read-only
+/// deduped batches records no ledger rows and moves no commit position,
+/// and a seeded backlog of expired ledger rows drains to zero under
+/// subsequent committing writes (at the bounded per-commit prune rate),
+/// leaving exactly the fresh rows written since. The ledger therefore
+/// stays bounded by write traffic inside the retention window instead of
+/// growing with all traffic forever.
+#[test]
+#[ignore = "soak growth test; run with --ignored via scripts/soak.sh"]
+fn growth_soak_dedup_ledger_stays_bounded() {
+    let ops = soak_ops(1_500).clamp(300, 20_000);
+    let tmp = tempfile::tempdir().unwrap();
+    let e = open(&tmp);
+    batch(&e, &["CREATE TABLE t(a)"]).unwrap();
+    batch(&e, &["INSERT INTO t VALUES(1)"]).unwrap();
+    let lsn0 = e.commit_lsn();
+
+    // Read-only stream under dedup seqs: no ledger growth, no lsn drift.
+    let read_stmts = vec![stmt("SELECT COUNT(*) c FROM t")];
+    for seq in 0..ops {
+        let c = dedup_ctx(10_000 + seq as u64);
+        e.query_batch_sync(&read_stmts, &c, ResultsFormat::ArrayOfObjects)
+            .unwrap();
+    }
+    assert_eq!(
+        e.commit_lsn(),
+        lsn0,
+        "read-only batches moved the commit position"
+    );
+    println!(
+        "OF_SOAK_SAMPLE {{\"metric\":\"of_sql_dedup_readonly_lsn_delta\",\"value\":{},\"max\":0,\"round\":0}}",
+        e.commit_lsn() - lsn0
+    );
+    drop(e);
+    assert_eq!(
+        raw_dedup_rows(&tmp).len(),
+        0,
+        "read-only batches wrote ledger rows"
+    );
+
+    // Seed an expired backlog directly (the authorizer blocks this
+    // through the engine), then commit fresh writes until it drains.
+    let expired_total = ops;
+    {
+        let mut conn = rusqlite::Connection::open(tmp.path().join("db.sqlite")).unwrap();
+        let tx = conn.transaction().unwrap();
+        for i in 0..expired_total {
+            tx.execute(
+                "INSERT INTO _of_dedup(epoch,seq,result_json,req_sha,committed_at) VALUES(1,?1,'[]','',0)",
+                (900_000 + i,),
+            )
+            .unwrap();
+        }
+        tx.commit().unwrap();
+    }
+    let e = open(&tmp);
+    // One fresh committing write per seeded row is far more than the
+    // bounded prune needs (256/commit) to drain the whole backlog.
+    for seq in 0..ops {
+        e.query_batch_sync(
+            &[stmt("INSERT INTO t VALUES(2)")],
+            &dedup_ctx(20_000 + seq as u64),
+            ResultsFormat::ArrayOfObjects,
+        )
+        .unwrap();
+    }
+    drop(e);
+    let rows = raw_dedup_rows(&tmp);
+    let expired_left = rows.iter().filter(|r| r.3 == 0).count();
+    assert_eq!(expired_left, 0, "expired backlog did not drain: {rows:?}");
+    assert_eq!(
+        rows.len() as i64,
+        ops,
+        "ledger must hold exactly the fresh writes inside the retention window"
+    );
+    println!(
+        "OF_SOAK_SAMPLE {{\"metric\":\"of_sql_dedup_expired_rows\",\"value\":{expired_left},\"max\":0,\"round\":1}}"
+    );
+    println!(
+        "OF_SOAK_SAMPLE {{\"metric\":\"of_sql_dedup_rows_after_drain\",\"value\":{},\"max\":{ops},\"round\":1}}",
+        rows.len()
+    );
+}
+
+#[test]
+fn oversize_dedup_result_replays_fail_closed() {
+    let tmp = tempfile::tempdir().unwrap();
+    let e = open(&tmp);
+    batch(&e, &["CREATE TABLE t(n)"]).unwrap();
+    // One write batch whose RETURNING output serializes past the
+    // stored-result cap: the write itself must succeed exactly once.
+    let sql = "WITH RECURSIVE c(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM c WHERE n < 200000) \
+               INSERT INTO t(n) SELECT n FROM c RETURNING n";
+    let stmts = vec![stmt(sql)];
+    let c = dedup_ctx(300);
+    let r1 = e
+        .query_batch_sync(&stmts, &c, ResultsFormat::ArrayOfObjects)
+        .unwrap();
+    assert_eq!(r1[0].results.as_array().unwrap().len(), 200_000);
+
+    // Replay fails closed instead of re-executing or fabricating.
+    let err = e
+        .query_batch_sync(&stmts, &c, ResultsFormat::ArrayOfObjects)
+        .unwrap_err();
+    assert!(err.to_string().contains("oversize"), "{err}");
+    let cnt = batch(&e, &["SELECT COUNT(*) c FROM t"]).unwrap();
+    assert_eq!(cnt[0].results[0]["c"], serde_json::json!(200_000));
+
+    // The ledger holds only the marker, not the megabyte result.
+    drop(e);
+    let rows = raw_dedup_rows(&tmp);
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0].2, "{\"ofDedupResult\":\"oversize\"}");
 }
 
 #[test]
@@ -1033,4 +1338,24 @@ fn registry_new_sweeps_stale_trash() {
     std::fs::write(stale.join("db.sqlite"), b"x").unwrap();
     let _reg = EngineRegistry::new(root.clone());
     assert!(!stale.exists());
+}
+
+#[test]
+fn db_enforces_max_page_count_against_zeroblob_disk_amplification() {
+    let tmp = tempfile::tempdir().unwrap();
+    // SAFETY: unit test sets an isolated env var read only by RusqliteEngine::open.
+    unsafe {
+        std::env::set_var("OF_SQL_MAX_PAGE_COUNT", "64");
+    }
+    let e = open(&tmp);
+    // SAFETY: unit test restores the isolated env var immediately after open().
+    unsafe {
+        std::env::remove_var("OF_SQL_MAX_PAGE_COUNT");
+    }
+    batch(&e, &["CREATE TABLE blob_bomb(b BLOB)"]).unwrap();
+    let res = batch(&e, &["INSERT INTO blob_bomb VALUES (zeroblob(512 * 1024))"]);
+    assert!(
+        res.is_err(),
+        "zeroblob exceeding max_page_count must fail with database full, got: {res:?}"
+    );
 }

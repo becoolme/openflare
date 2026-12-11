@@ -488,3 +488,57 @@ async fn policy_rejects_case_confusion_and_dangerous_hostconfig_shapes() {
     }
     harness.stop().await;
 }
+
+#[tokio::test]
+async fn keep_alive_cannot_smuggle_privileged_create_after_benign_request() {
+    let harness = Harness::start_with_policy(8, Some(test_policy())).await;
+    let upstream_listener = Arc::clone(&harness.upstream_listener);
+    let upstream_task = tokio::spawn(async move {
+        let (mut stream, _) = upstream_listener.accept().await.unwrap();
+        let mut buf = Vec::new();
+        let _ = tokio::time::timeout(Duration::from_millis(300), stream.read_to_end(&mut buf)).await;
+        let _ = stream
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nOK")
+            .await;
+        String::from_utf8_lossy(&buf).to_string()
+    });
+
+    let mut client = UnixStream::connect(&harness.listen_path).await.unwrap();
+    let smuggled = concat!(
+        "GET /_ping HTTP/1.1\r\nHost: localhost\r\nConnection: keep-alive\r\n\r\n",
+        "POST /containers/create HTTP/1.1\r\nHost: localhost\r\nContent-Length: 43\r\n\r\n",
+        "{\"Image\":\"evil\",\"HostConfig\":{\"Privileged\":true}}"
+    );
+    client.write_all(smuggled.as_bytes()).await.unwrap();
+    let _ = client.shutdown().await;
+    let mut response = Vec::new();
+    let _ = client.read_to_end(&mut response).await;
+    let forwarded = upstream_task.await.unwrap();
+    assert!(
+        !forwarded.contains("Privileged"),
+        "keep-alive smuggled request must never reach Docker socket: {forwarded}"
+    );
+    harness.stop().await;
+}
+
+#[tokio::test]
+async fn double_slash_and_percent_encoded_create_paths_are_policed() {
+    let harness = Harness::start_with_policy(8, Some(test_policy())).await;
+    let body = "{\"Image\":\"evil\",\"HostConfig\":{\"Privileged\":true}}";
+    for path in ["//containers/create", "/containers/%63reate"] {
+        let mut client = UnixStream::connect(&harness.listen_path).await.unwrap();
+        let req = format!(
+            "POST {path} HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        );
+        client.write_all(req.as_bytes()).await.unwrap();
+        let mut response = Vec::new();
+        client.read_to_end(&mut response).await.unwrap();
+        let response = String::from_utf8_lossy(&response);
+        assert!(
+            response.starts_with("HTTP/1.1 403 Forbidden"),
+            "expected 403 for {path}, got: {response}"
+        );
+    }
+    harness.stop().await;
+}

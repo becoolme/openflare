@@ -119,6 +119,10 @@ pub const MAX_WORKER_NAME_LEN: usize = 63;
 pub const MAX_BINDING_NAME_LEN: usize = 64;
 /// Maximum compact-JSON size of a service binding's `props` object.
 pub const MAX_SERVICE_PROPS_BYTES: usize = 8 * 1024;
+/// Maximum byte size of one `{"type":"json"}` binding value. Matches
+/// the control plane's `OF_MAX_JSON_BINDING_BYTES` bound for typed
+/// `[vars]`.
+pub const MAX_JSON_BINDING_BYTES: usize = 16 * 1024;
 
 /// Flagship apps one tenant may publish — CF allows many apps per
 /// account; 64 bounds the signed payload while leaving headroom.
@@ -784,6 +788,21 @@ pub struct ObservabilityDesired {
     /// drops only the `outcome` (invocation) record; console and
     /// exception records still collect.
     pub invocation_logs: bool,
+    /// Per-host traffic analytics gates. Absent keeps every gate at its
+    /// privacy-preserving default and snapshots byte-identical.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub traffic_analytics: Option<TrafficAnalyticsDesired>,
+}
+
+/// Traffic analytics collection gates for one worker. All dimensions
+/// that can reconstruct browsing behaviour are opt-in.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct TrafficAnalyticsDesired {
+    /// Include normalized paths (`:id` folding, no query string) in
+    /// per-host traffic analytics. Absent/false disables that dimension.
+    #[serde(default)]
+    pub collect_paths: bool,
 }
 
 /// An immutable, content-addressed worker version.
@@ -820,14 +839,20 @@ pub struct VersionDesired {
 
 /// A worker binding. Internally tagged on `type`
 /// (`{"type":"kv",...}`); each variant carries the JS binding `name` plus
-/// exactly the resource reference for its kind. Only references appear
-/// here — never secret material.
+/// exactly the resource reference for its kind, except `json`, which is
+/// the signed plaintext value of a typed variable. Secret material never
+/// appears here.
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(tag = "type", rename_all = "camelCase")]
 pub enum BindingDesired {
     /// Plaintext variable: reference into the per-version var store; the
     /// value itself is delivered out-of-band, never inside the snapshot.
     Var(VarBinding),
+    /// `{"type":"json"}` — typed JSON variable (wrangler non-string
+    /// `[vars]`): `env.<name>` is the parsed JSON value. The value is
+    /// compact JSON text carried inside the signed snapshot so rollback
+    /// restores the serving version's own value.
+    Json(JsonBinding),
     /// Secret variable: reference into encrypted storage; the snapshot
     /// never carries the secret value.
     Secret(SecretBinding),
@@ -999,6 +1024,21 @@ pub struct VarBinding {
     pub name: String,
     /// Reference into the per-version var store.
     pub var_ref: String,
+}
+
+/// `{"type":"json"}` — see [`BindingDesired::Json`]. `value` is compact
+/// JSON text (for example `42`, `true`, `null`, or an object/array).
+/// Text rather than a nested `serde_json::Value` keeps fractional and
+/// large JSON numbers outside the canonical-wire safe-integer constraint
+/// and preserves the exact signed bytes for rendering.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct JsonBinding {
+    /// Binding name (`env.<name>`), JS identifier.
+    pub name: String,
+    /// JSON text rendered as a workerd `json` binding, at most
+    /// [`MAX_JSON_BINDING_BYTES`] bytes.
+    pub value: String,
 }
 
 /// `{"type":"secret"}` — reference only, never the value.
@@ -1866,6 +1906,11 @@ pub enum DesiredError {
     #[error("invalid binding name")]
     BindingName,
 
+    /// A `json` binding value is not valid JSON text or exceeds
+    /// [`MAX_JSON_BINDING_BYTES`]; payload is the failed check.
+    #[error("invalid json binding value: {0}")]
+    JsonBinding(&'static str),
+
     /// A route hostname is malformed; payload is the field name.
     #[error("invalid hostname: {0}")]
     Hostname(&'static str),
@@ -2016,6 +2061,7 @@ impl DesiredError {
             Self::Identifier(_) => "DESIRED_INVALID_IDENTIFIER",
             Self::WorkerName => "DESIRED_INVALID_WORKER_NAME",
             Self::BindingName => "DESIRED_INVALID_BINDING_NAME",
+            Self::JsonBinding(_) => "DESIRED_JSON_BINDING",
             Self::Hostname(_) => "DESIRED_INVALID_HOSTNAME",
             Self::Duplicate(_) => "DESIRED_DUPLICATE",
             Self::Digest(_) => "DESIRED_INVALID_DIGEST",
@@ -2859,6 +2905,14 @@ impl WorkerDesired {
                         return Err(DesiredError::Identifier("bindings.varRef"));
                     }
                 }
+                BindingDesired::Json(json) => {
+                    if json.value.len() > MAX_JSON_BINDING_BYTES {
+                        return Err(DesiredError::JsonBinding("valueBytes"));
+                    }
+                    if serde_json::from_str::<serde_json::Value>(&json.value).is_err() {
+                        return Err(DesiredError::JsonBinding("valueJson"));
+                    }
+                }
                 BindingDesired::Secret(secret) => {
                     if !valid_identifier(&secret.secret_ref, MAX_REF_LEN) {
                         return Err(DesiredError::Identifier("bindings.secretRef"));
@@ -3203,12 +3257,15 @@ impl WorkerDesired {
 
     /// P3c-1: DO class declaration -- class_name is a JS identifier and unique within a worker,
     /// `uniqueKey` is exactly 64 lowercase hex chars (a shape constraint of the server-side HMAC derivation,
-    /// the derivation itself happens in the control plane / standalone pack), bounded capacity.
+    /// the derivation itself happens in the control plane / standalone pack) and unique within
+    /// the worker too: two classes sharing one `uniqueKey` would share one storage directory
+    /// (cross-class data exposure), bounded capacity.
     fn validate_do_classes(&self) -> Result<(), DesiredError> {
         if self.durable_object_classes.len() > MAX_DO_CLASSES_PER_WORKER {
             return Err(DesiredError::Capacity("durableObjectClasses"));
         }
         let mut seen = HashSet::new();
+        let mut seen_keys = HashSet::new();
         for class in &self.durable_object_classes {
             if !valid_binding_name(&class.class_name) {
                 return Err(DesiredError::Identifier("durableObjectClasses.className"));
@@ -3218,6 +3275,9 @@ impl WorkerDesired {
             }
             if !is_lower_hex(&class.unique_key, 64) {
                 return Err(DesiredError::Digest("durableObjectClasses.uniqueKey"));
+            }
+            if !seen_keys.insert(&class.unique_key) {
+                return Err(DesiredError::Duplicate("durableObjectClasses.uniqueKey"));
             }
             if let Some(src) = &class.from_worker_id {
                 if !valid_identifier(src, MAX_IDENTIFIER_LEN) {
@@ -3409,6 +3469,7 @@ impl BindingDesired {
     pub fn name(&self) -> &str {
         match self {
             Self::Var(b) => &b.name,
+            Self::Json(b) => &b.name,
             Self::Secret(b) => &b.name,
             Self::Kv(b) => &b.name,
             Self::R2(b) => &b.name,
@@ -3453,6 +3514,7 @@ impl BindingDesired {
             Self::Vectorize(b) => Some(&b.permissions),
             Self::Ai(b) => Some(&b.permissions),
             Self::Var(_)
+            | Self::Json(_)
             | Self::Secret(_)
             | Self::Service(_)
             | Self::DurableObject(_)
@@ -4816,7 +4878,21 @@ mod tests {
             );
         }
 
-        // 8. binding className malformed.
+        // 8. duplicate uniqueKeys under distinct class names — two
+        // classes would share one storage directory (cross-class data
+        // exposure), so the key must be unique per worker just like
+        // the class name.
+        let mut v = valid_payload();
+        v["tenants"][0]["workers"][0]["durableObjectClasses"] = json!([
+            {"className":"C","uniqueKey":key64,"enableSql":true},
+            {"className":"D","uniqueKey":key64,"enableSql":false}
+        ]);
+        assert_eq!(
+            desired(&v).unwrap().validate(),
+            Err(DesiredError::Duplicate("durableObjectClasses.uniqueKey"))
+        );
+
+        // 9. binding className malformed.
         let mut v = valid_payload();
         declare(&mut v, 0, "Counter");
         bind(
@@ -5434,6 +5510,74 @@ mod tests {
         }))
         .unwrap();
         assert_eq!(serde_json::to_value(&b).unwrap()["basePath"], json!("/x/"));
+    }
+
+    #[test]
+    fn json_binding_wire_shape_and_validation() {
+        // `{"type":"json","name":"N","value":"42"}` is the signed shape
+        // the control plane emits for typed non-string wrangler `[vars]`.
+        let doc = serde_json::json!({"type": "json", "name": "N", "value": "42"});
+        let b: BindingDesired = serde_json::from_value(doc.clone()).unwrap();
+        let BindingDesired::Json(j) = &b else {
+            panic!()
+        };
+        assert_eq!(j.name, "N");
+        assert_eq!(j.value, "42");
+        assert_eq!(serde_json::to_value(&b).unwrap(), doc);
+        assert!(desired(&payload_with_binding(doc))
+            .unwrap()
+            .validate()
+            .is_ok());
+
+        // Objects, arrays, booleans and null are valid JSON values too.
+        for value in ["true", "null", "[1,2]", "{\"nested\":1.5}"] {
+            let p = payload_with_binding(serde_json::json!({
+                "type": "json", "name": "N", "value": value
+            }));
+            assert!(desired(&p).unwrap().validate().is_ok(), "{value}");
+        }
+
+        // Unknown fields fail closed at typed decode.
+        let with_extra = serde_json::json!({
+            "type": "json", "name": "N", "value": "42", "varRef": "var:x"
+        });
+        assert!(serde_json::from_value::<BindingDesired>(with_extra).is_err());
+
+        // The value must be valid JSON text within the 16 KiB contract
+        // bound. Bounds are byte lengths; the closing quote accounts for
+        // two bytes of a JSON string literal.
+        let malformed = payload_with_binding(serde_json::json!({
+            "type": "json", "name": "N", "value": "{"
+        }));
+        assert_eq!(
+            desired(&malformed).unwrap().validate(),
+            Err(DesiredError::JsonBinding("valueJson"))
+        );
+        let at_limit = format!("\"{}\"", "x".repeat(MAX_JSON_BINDING_BYTES - 2));
+        assert_eq!(at_limit.len(), MAX_JSON_BINDING_BYTES);
+        let over_limit = format!("\"{}x\"", "x".repeat(MAX_JSON_BINDING_BYTES - 2));
+        assert_eq!(over_limit.len(), MAX_JSON_BINDING_BYTES + 1);
+        for (value, expected) in [
+            (at_limit, Ok(())),
+            (over_limit, Err(DesiredError::JsonBinding("valueBytes"))),
+        ] {
+            let p = payload_with_binding(serde_json::json!({
+                "type": "json", "name": "N", "value": value
+            }));
+            assert_eq!(desired(&p).unwrap().validate(), expected);
+        }
+
+        // JSON vars share the single env namespace with text vars and
+        // every other binding type.
+        let mut dup = valid_payload();
+        dup["tenants"][0]["workers"][0]["bindings"] = serde_json::json!([
+            {"type": "var", "name": "N", "varRef": "var:w-alpha-1:n"},
+            {"type": "json", "name": "N", "value": "42"},
+        ]);
+        assert_eq!(
+            desired(&dup).unwrap().validate(),
+            Err(DesiredError::Duplicate("bindingName"))
+        );
     }
 
     #[test]

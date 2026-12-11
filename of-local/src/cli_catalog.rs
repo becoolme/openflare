@@ -1,0 +1,578 @@
+//! Machine-readable catalog of the `of` command tree.
+//!
+//! The CLI is parsed by hand in `src/bin/of.rs`; the `USAGE` banner is the
+//! single place that lists commands and their options. This module turns that
+//! banner into a stable catalog so `of __catalog --json` can publish it and a
+//! test can compare the published catalog with `docs/cli-reference.md`.
+//!
+//! The parser is deliberately conservative: it only accepts the shapes used
+//! by the banner (command tokens, `[--flag <value>]`, enum alternatives) and
+//! ignores prose notes. A malformed new usage line therefore fails the drift
+//! test instead of silently inventing a command.
+
+use serde::Serialize;
+
+/// One option accepted by a command.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FlagSpec {
+    pub name: String,
+    pub takes_value: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub enum_values: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default: Option<String>,
+}
+
+/// One leaf command in the catalog. `command` is the space-separated path
+/// without the leading `of`, matching the way the CLI dispatches.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CommandSpec {
+    pub command: String,
+    pub path: Vec<String>,
+    pub flags: Vec<FlagSpec>,
+    pub destructive: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Catalog {
+    pub schema_version: u32,
+    pub commands: Vec<CommandSpec>,
+}
+
+/// Commands that destroy or overwrite durable state. They require `--yes`
+/// outside an interactive terminal, and `--json` never counts as consent.
+///
+/// `versions prune --dry-run` and `d1 time-travel --dry-run` are read-only and
+/// bypass the guard.
+const DESTRUCTIVE: &[&str] = &[
+    "containers build-env delete",
+    "containers delete",
+    "d1 delete",
+    "d1 import",
+    "d1 migrations apply",
+    "d1 time-travel",
+    "delete",
+    "durable-objects delete",
+    "durable-objects rename",
+    "durable-objects transfer",
+    "flagship delete",
+    "hostnames rm",
+    "hyperdrive delete",
+    "k2 delete",
+    "kv bulk delete",
+    "kv key delete",
+    "kv namespace delete",
+    "pg delete",
+    "queues delete",
+    "r2 bucket delete",
+    "r2 object delete",
+    "secret rm",
+    "secrets-store delete",
+    "vectorize delete",
+    "versions prune",
+    "workflows delete",
+];
+
+pub fn is_destructive(command: &str) -> bool {
+    DESTRUCTIVE.binary_search(&command).is_ok()
+}
+
+/// The destructive command named by `args`, if any. This scans only the
+/// positional prefix (up to the first option) and keeps the longest known
+/// destructive path, so a worker literally named `delete` cannot turn an
+/// unrelated command into a destructive one.
+pub fn destructive_command(args: &[String]) -> Option<String> {
+    let mut candidate: Option<String> = None;
+    let mut prefix = String::new();
+    for arg in args {
+        if arg == "--" || arg.starts_with('-') || arg.is_empty() {
+            break;
+        }
+        if prefix.is_empty() {
+            prefix = arg.clone();
+        } else {
+            prefix.push(' ');
+            prefix.push_str(arg);
+        }
+        if is_destructive(&prefix) {
+            candidate = Some(prefix.clone());
+        }
+    }
+    candidate
+}
+
+/// Parse the usage banner into a deterministic command catalog.
+pub fn parse(usage: &str) -> Catalog {
+    let mut commands: Vec<CommandSpec> = Vec::new();
+    for line in logical_lines(usage) {
+        parse_line(&line, &mut commands);
+    }
+    commands.sort_by(|a, b| a.command.cmp(&b.command));
+    for command in &mut commands {
+        if is_destructive(&command.command)
+            && !command.flags.iter().any(|flag| flag.name == "--yes")
+        {
+            command.flags.push(FlagSpec {
+                name: "--yes".to_string(),
+                takes_value: false,
+                enum_values: Vec::new(),
+                default: None,
+            });
+        }
+        for flag in &mut command.flags {
+            flag.default = default_for(&command.command, &flag.name).map(str::to_string);
+        }
+        command.flags.sort_by(|a, b| a.name.cmp(&b.name));
+    }
+    Catalog {
+        schema_version: 1,
+        commands,
+    }
+}
+
+pub fn to_json(usage: &str) -> Result<String, serde_json::Error> {
+    serde_json::to_string_pretty(&parse(usage))
+}
+
+/// Markdown block embedded in `docs/cli-reference.md`. The markers let the
+/// drift test compare the block exactly without touching the surrounding
+/// hand-written prose.
+pub const BEGIN_MARKER: &str = "<!-- BEGIN OF CLI CATALOG -->";
+pub const END_MARKER: &str = "<!-- END OF CLI CATALOG -->";
+
+pub fn to_markdown(usage: &str) -> String {
+    let catalog = parse(usage);
+    let mut out = String::new();
+    out.push_str(BEGIN_MARKER);
+    out.push('\n');
+    out.push_str(
+        "_Generated from the `of` usage table. Do not edit by hand; run_\n\
+         _`cargo run -p of-local --bin of -- __catalog --markdown` and replace this block._\n\n",
+    );
+    out.push_str("| Command | Flags |\n| --- | --- |\n");
+    for command in &catalog.commands {
+        let flags = if command.flags.is_empty() {
+            "-".to_string()
+        } else {
+            command
+                .flags
+                .iter()
+                .map(render_flag)
+                .collect::<Vec<_>>()
+                .join(" ")
+        };
+        let destructive = if command.destructive {
+            " (destructive)"
+        } else {
+            ""
+        };
+        out.push_str(&format!(
+            "| `of {}`{} | {} |\n",
+            command.command, destructive, flags
+        ));
+    }
+    out.push_str(END_MARKER);
+    out.push('\n');
+    out
+}
+
+fn render_flag(flag: &FlagSpec) -> String {
+    let mut token = flag.name.clone();
+    if flag.takes_value {
+        if flag.enum_values.is_empty() {
+            token.push_str(" <value>");
+        } else {
+            token.push_str(&format!(" <{}>", flag.enum_values.join("|")));
+        }
+    }
+    let mut out = format!("`{}`", token.replace('|', "\\|"));
+    if let Some(default) = &flag.default {
+        out.push_str(&format!(" (default: `{default}`)"));
+    }
+    out
+}
+
+/// Known defaults, keyed by the command path where the default is defined.
+/// Numeric defaults reflect the current CLI constants; keep this table in
+/// sync with the handlers when a default changes.
+fn default_for(command: &str, flag: &str) -> Option<&'static str> {
+    match (command, flag) {
+        (_, "--wait-ms") => Some("10000"),
+        ("build" | "check" | "deploy", "--config-sandbox") => Some("node"),
+        ("containers create", "--instance") => Some("basic"),
+        ("d1 export", "--mode") => Some("full"),
+        ("d1 import", "--format") => Some("sql"),
+        ("logs", "--limit") => Some("100"),
+        ("queues consumer http add", "--max-retries") => Some("3"),
+        ("queues pull", "--batch-size") => Some("5"),
+        ("queues pull", "--visibility-timeout-ms") => Some("30000"),
+        ("queues send", "--content-type") => Some("text"),
+        ("versions share", "--ttl-seconds") => Some("86400"),
+        _ => None,
+    }
+}
+
+/// Join continuation lines (indented `[--flag` / `--flag` / `<value>`) with
+/// the preceding `  of ...` line, and expand the `(or: of ...)` forms used by
+/// a few commands. Parenthetical prose notes are dropped.
+fn logical_lines(usage: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut current: Option<String> = None;
+    for raw in usage.lines() {
+        if let Some(rest) = raw.strip_prefix("  of ") {
+            if let Some(previous) = current.take() {
+                push_logical(&mut out, &previous);
+            }
+            current = Some(rest.trim().to_string());
+            continue;
+        }
+        let Some(line) = current.as_mut() else {
+            continue;
+        };
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || trimmed.starts_with('(') {
+            continue;
+        }
+        let start = raw.trim_start();
+        if start.starts_with('[') || start.starts_with("--") || start.starts_with('<') {
+            line.push(' ');
+            line.push_str(trimmed);
+        } else {
+            let previous = current.take().unwrap_or_default();
+            push_logical(&mut out, &previous);
+        }
+    }
+    if let Some(previous) = current {
+        push_logical(&mut out, &previous);
+    }
+    out
+}
+
+fn push_logical(out: &mut Vec<String>, line: &str) {
+    // `(or: of ... )` is a real alternative spelling. Keep the inner command
+    // and drop only the remaining prose notes.
+    let mut rest = line;
+    while let Some(index) = rest.find("(or: of ") {
+        let inner = &rest[index + "(or: ".len()..];
+        let end = inner.find(')').unwrap_or(inner.len());
+        let command = strip_note(&inner[..end]);
+        if !command.is_empty() {
+            out.push(expand_value_alias(command));
+        }
+        rest = &inner[end..];
+    }
+    let command = strip_note(line);
+    if !command.is_empty() {
+        out.push(expand_value_alias(command));
+    }
+}
+
+/// Drop a trailing prose note such as `   (control plane)` or
+/// `   (alias: of update; ...)`. Three spaces are the banner's separator.
+fn strip_note(line: &str) -> String {
+    let mut result = line;
+    if let Some(index) = result.find("   (") {
+        result = &result[..index];
+    }
+    result.trim().to_string()
+}
+
+/// `--max-retries <n>|--message-retries <n>` is one flag alias with an inline
+/// value. Split the value placeholder from the following alias so both names
+/// are visible to the catalog parser.
+fn expand_value_alias(line: String) -> String {
+    line.replace(">|--", "> --")
+}
+
+fn parse_line(line: &str, commands: &mut Vec<CommandSpec>) {
+    let tokens: Vec<&str> = line.split_whitespace().collect();
+    let mut paths: Vec<Vec<String>> = vec![Vec::new()];
+    let mut index = 0;
+    while index < tokens.len() {
+        let raw = tokens[index];
+        if original_starts_value(raw) {
+            break;
+        }
+        let token = strip_token(raw);
+        if token.is_empty() || stops_path(&token) {
+            break;
+        }
+        if token.contains('|') {
+            let alternatives: Vec<&str> =
+                token.split('|').filter(|part| !part.is_empty()).collect();
+            if alternatives.is_empty() || !alternatives.iter().all(|part| is_command_token(part)) {
+                break;
+            }
+            let mut expanded = Vec::with_capacity(paths.len() * alternatives.len());
+            for path in &paths {
+                for alternative in &alternatives {
+                    let mut next = path.clone();
+                    next.push((*alternative).to_string());
+                    expanded.push(next);
+                }
+            }
+            paths = expanded;
+        } else {
+            for path in &mut paths {
+                path.push(token.clone());
+            }
+        }
+        index += 1;
+    }
+    if paths.is_empty() || paths.iter().all(Vec::is_empty) {
+        return;
+    }
+
+    let flags = parse_flags(&tokens[index..]);
+    for path in paths {
+        let command = path.join(" ");
+        if let Some(existing) = commands.iter_mut().find(|item| item.command == command) {
+            merge_flags(&mut existing.flags, &flags);
+        } else {
+            commands.push(CommandSpec {
+                command: command.clone(),
+                path,
+                flags: flags.clone(),
+                destructive: is_destructive(&command),
+            });
+        }
+    }
+}
+
+fn parse_flags(tokens: &[&str]) -> Vec<FlagSpec> {
+    let mut flags: Vec<FlagSpec> = Vec::new();
+    let mut index = 0;
+    while index < tokens.len() {
+        let raw = tokens[index];
+        let base = raw
+            .trim_start_matches(['[', '('])
+            .trim_end_matches([']', ')', ',']);
+        if !base.starts_with("--") {
+            index += 1;
+            continue;
+        }
+        let closed = raw.trim_end_matches(',').ends_with(']');
+        let (names, inline_value) = match base.split_once('=') {
+            Some((name, _)) => (name, true),
+            None => (base, false),
+        };
+        let names: Vec<&str> = names
+            .split('|')
+            .filter(|name| name.starts_with("--"))
+            .collect();
+
+        let mut takes_value = inline_value;
+        let mut enum_values: Vec<String> = Vec::new();
+        let mut consumed_next = false;
+        if !takes_value && !closed {
+            if let Some(next_raw) = tokens.get(index + 1) {
+                let next = strip_token(next_raw);
+                if next.starts_with('<') {
+                    takes_value = true;
+                    consumed_next = true;
+                } else if !original_starts_value(next_raw)
+                    && next_raw != &"--"
+                    && !next.is_empty()
+                    && next != "]"
+                {
+                    takes_value = true;
+                    consumed_next = true;
+                    enum_values = enum_values_of(&next);
+                }
+            }
+        }
+
+        for name in names {
+            let flag = match flags.iter_mut().find(|flag| flag.name == name) {
+                Some(flag) => flag,
+                None => {
+                    flags.push(FlagSpec {
+                        name: name.to_string(),
+                        takes_value: false,
+                        enum_values: Vec::new(),
+                        default: None,
+                    });
+                    flags.last_mut().expect("just pushed")
+                }
+            };
+            flag.takes_value |= takes_value;
+            for value in &enum_values {
+                if !flag.enum_values.contains(value) {
+                    flag.enum_values.push(value.clone());
+                }
+            }
+        }
+        index += if consumed_next { 2 } else { 1 };
+    }
+    flags
+}
+
+fn merge_flags(existing: &mut Vec<FlagSpec>, incoming: &[FlagSpec]) {
+    for flag in incoming {
+        match existing.iter_mut().find(|item| item.name == flag.name) {
+            Some(item) => {
+                item.takes_value |= flag.takes_value;
+                for value in &flag.enum_values {
+                    if !item.enum_values.contains(value) {
+                        item.enum_values.push(value.clone());
+                    }
+                }
+            }
+            None => existing.push(flag.clone()),
+        }
+    }
+}
+
+fn original_starts_value(raw: &str) -> bool {
+    raw.starts_with('[')
+        || raw.starts_with("--")
+        || raw.starts_with('(')
+        || raw.starts_with('{')
+        || raw.starts_with('"')
+}
+
+fn strip_token(token: &str) -> String {
+    token
+        .trim_matches(|c: char| matches!(c, '[' | ']' | '(' | ')' | ',' | '.' | '`'))
+        .to_string()
+}
+
+fn stops_path(token: &str) -> bool {
+    token.starts_with('<')
+        || token.starts_with("--")
+        || token.starts_with('{')
+        || token.starts_with('"')
+        || token.chars().next().is_some_and(char::is_uppercase)
+        || token.contains(':')
+        || token == "..."
+        || token == "\u{2026}"
+}
+
+fn is_command_token(token: &str) -> bool {
+    !token.is_empty()
+        && token
+            .bytes()
+            .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-')
+}
+
+fn enum_values_of(token: &str) -> Vec<String> {
+    if token.contains('|') {
+        let values: Vec<String> = token
+            .split('|')
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_string)
+            .collect();
+        if values.len() > 1 && values.iter().all(|value| is_enum_value(value)) {
+            return values;
+        }
+        return Vec::new();
+    }
+    if is_enum_value(token) && token.len() >= 3 && token.chars().all(|c| !c.is_ascii_uppercase()) {
+        return vec![token.to_string()];
+    }
+    Vec::new()
+}
+
+fn is_enum_value(value: &str) -> bool {
+    !value.is_empty()
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const SAMPLE: &str = "\
+USAGE:
+  of init --root <dir> --cell <id> [--mode capnp|stub]
+  of kv namespace list|create|delete [args] [--profile <name>]
+  of kv bulk put|delete [json-file|-] [--wait-ms <n>]
+  (all kv key/bulk commands accept [--wait-ms <n>] [--profile <name>])
+  of delete [--profile <p>] --worker <name>
+";
+
+    #[test]
+    fn expands_alternatives_and_flags() {
+        let catalog = parse(SAMPLE);
+        let names: Vec<&str> = catalog
+            .commands
+            .iter()
+            .map(|command| command.command.as_str())
+            .collect();
+        assert_eq!(
+            names,
+            [
+                "delete",
+                "init",
+                "kv bulk delete",
+                "kv bulk put",
+                "kv namespace create",
+                "kv namespace delete",
+                "kv namespace list",
+            ]
+        );
+        let init = catalog
+            .commands
+            .iter()
+            .find(|command| command.command == "init")
+            .unwrap();
+        let mode = init
+            .flags
+            .iter()
+            .find(|flag| flag.name == "--mode")
+            .unwrap();
+        assert_eq!(mode.enum_values, ["capnp", "stub"]);
+        assert!(mode.takes_value);
+    }
+
+    #[test]
+    fn destructive_table_is_sorted_for_binary_search() {
+        assert!(DESTRUCTIVE.windows(2).all(|pair| pair[0] < pair[1]));
+    }
+
+    #[test]
+    fn destructive_commands_expose_yes() {
+        let catalog = parse(SAMPLE);
+        let delete = catalog
+            .commands
+            .iter()
+            .find(|command| command.command == "delete")
+            .unwrap();
+        assert!(delete.destructive);
+        assert!(delete.flags.iter().any(|flag| flag.name == "--yes"));
+    }
+
+    #[test]
+    fn destructive_prefix_does_not_match_worker_named_delete() {
+        let args = vec!["status", "delete", "--worker", "x"]
+            .into_iter()
+            .map(str::to_string)
+            .collect::<Vec<_>>();
+        assert_eq!(destructive_command(&args), None);
+    }
+
+    #[test]
+    fn dry_run_defaults_are_kept() {
+        let catalog =
+            parse("USAGE:\n  of d1 export <db> [--mode full|schema|data] [--wait-ms <n>]\n");
+        let command = &catalog.commands[0];
+        let mode = command
+            .flags
+            .iter()
+            .find(|flag| flag.name == "--mode")
+            .unwrap();
+        assert_eq!(mode.default.as_deref(), Some("full"));
+        let wait = command
+            .flags
+            .iter()
+            .find(|flag| flag.name == "--wait-ms")
+            .unwrap();
+        assert_eq!(wait.default.as_deref(), Some("10000"));
+    }
+}

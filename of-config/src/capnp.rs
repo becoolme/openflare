@@ -1885,6 +1885,16 @@ fn emit_binding(
                 capnp_text(value),
             ));
         }
+        BindingDesired::Json(json) => {
+            // Typed wrangler var: the signed value is JSON text already
+            // validated and bounded by compute.desired; workerd parses it
+            // once and exposes the real JS value on `env`.
+            out.push_str(&format!(
+                "        (name = {}, json = {}),\n",
+                capnp_text(&json.name),
+                capnp_text(&json.value),
+            ));
+        }
         BindingDesired::Secret(secret) => {
             // T13/M6: resolve ONLY inside this tenant's namespace —
             // another tenant's ref never resolves (fail closed).
@@ -2882,12 +2892,15 @@ fn emit_system_worker(
             capnp_text(OUTBOUND_NETWORK_SERVICE),
         ));
     } else if system.outbound == SystemOutbound::PublicOnly {
-        // Fetch engines (facade-kitesurf): NO globalOutbound line —
-        // workerd's `internet` default applies. The manifest parser
-        // only admits this together with `global_fetch_strictly_public`,
-        // so the unrestricted channel is still constrained to public
-        // addresses by the runtime flag.
-        out.push_str("    )),\n");
+        // Fetch engines (facade-kitesurf): bind explicitly to
+        // `outbound-network` (allow = ["public"], deny = ["private",
+        // "local", "unix", "unix-abstract"]) rather than omitting
+        // globalOutbound and relying on `global_fetch_strictly_public`
+        // (which is documented as a no-op in workerd).
+        out.push_str(&format!(
+            "      globalOutbound = {},\n    )),\n",
+            capnp_text(OUTBOUND_NETWORK_SERVICE),
+        ));
     } else {
         out.push_str(&format!(
             "      globalOutbound = (name = {}, entrypoint = {}),\n    )),\n",

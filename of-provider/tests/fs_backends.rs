@@ -183,6 +183,127 @@ async fn kv_filesystem_failure_maps_typed() {
     std::fs::set_permissions(&kv_root, std::fs::Permissions::from_mode(0o700)).unwrap();
 }
 
+/// Soak scale: `OF_SOAK_OPS` overrides the default iteration count
+/// (clamped by the caller to its meaningful range).
+fn soak_ops(default: usize) -> usize {
+    std::env::var("OF_SOAK_OPS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(default)
+}
+
+/// Count entry files under the KV root (one file per key, flat layout).
+fn kv_entry_file_count(root: &std::path::Path) -> usize {
+    let mut count = 0;
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                stack.push(path);
+            } else {
+                count += 1;
+            }
+        }
+    }
+    count
+}
+
+/// Growth soak (#402, KV churn bound): repeated put/overwrite/delete
+/// rounds over the same key set must return the on-disk entry-file count
+/// to baseline after every round -- churn must not accumulate files.
+/// Expired entries are sampled separately: they already read and list as
+/// absent, but reclaiming their files is not yet bounded (tracked in
+/// docs/soak.md), so the expired file count is reported, not asserted.
+#[tokio::test]
+#[ignore = "soak growth test; run with --ignored via scripts/soak.sh"]
+async fn growth_soak_kv_fs_churn_returns_to_baseline() {
+    let keys_per_round = soak_ops(200).clamp(50, 5_000);
+    let dir = root();
+    let kv_root = dir.path().join("kv");
+    let p = FsKvProvider::new(kv_root.clone()).unwrap();
+    let c = ctx(TENANT, NS_ID);
+    let opt = KvPutOptions {
+        expires_at_ms: None,
+        metadata_json: None,
+    };
+    let key = |i: usize| format!("soak-key-{i:05}");
+
+    for round in 0..3u32 {
+        for i in 0..keys_per_round {
+            p.put(&c, key(i).as_bytes(), b"v1", &opt).await.unwrap();
+        }
+        // Overwriting the same set replaces files, never adds new ones.
+        for i in 0..keys_per_round {
+            p.put(&c, key(i).as_bytes(), b"v2-longer", &opt)
+                .await
+                .unwrap();
+        }
+        assert_eq!(
+            kv_entry_file_count(&kv_root),
+            keys_per_round,
+            "round {round}: overwrite grew the file count"
+        );
+        let page = p.list(&c, "", None, 1_000).await.unwrap();
+        // keys_per_round may exceed one page at large soak scales; the
+        // first page must still be full and complete only at the end.
+        assert_eq!(page.rows.len(), keys_per_round.min(1_000));
+        for i in 0..keys_per_round {
+            p.delete(&c, key(i).as_bytes()).await.unwrap();
+        }
+        let files = kv_entry_file_count(&kv_root);
+        assert_eq!(
+            files, 0,
+            "round {round}: delete churn left {files} files behind"
+        );
+        println!(
+            "OF_SOAK_SAMPLE {{\"metric\":\"of_provider_kv_files_after_delete_churn\",\"value\":{files},\"max\":0,\"round\":{round},\"constant\":true,\"max_growth\":0}}"
+        );
+    }
+
+    // Expired entries: reads and lists already treat them as absent.
+    let expired = KvPutOptions {
+        expires_at_ms: Some(chrono::Utc::now().timestamp_millis() - 1_000),
+        metadata_json: None,
+    };
+    let expired_count = keys_per_round / 2;
+    for i in 0..expired_count {
+        p.put(
+            &c,
+            format!("soak-expired-{i:05}").as_bytes(),
+            b"x",
+            &expired,
+        )
+        .await
+        .unwrap();
+    }
+    assert!(
+        p.get(&c, b"soak-expired-00000").await.unwrap().is_none(),
+        "expired entry must read as absent"
+    );
+    let page = p.list(&c, "", None, 1_000).await.unwrap();
+    assert!(page.rows.is_empty(), "expired entries must not list");
+    assert!(page.complete);
+    let files_after_expiry = kv_entry_file_count(&kv_root);
+    println!(
+        "OF_SOAK_SAMPLE {{\"metric\":\"of_provider_kv_live_rows_after_expiry\",\"value\":{},\"max\":0,\"round\":3}}",
+        page.rows.len()
+    );
+    println!(
+        "OF_SOAK_SAMPLE {{\"metric\":\"of_provider_kv_expired_files_on_disk\",\"value\":{files_after_expiry},\"max\":{expired_count},\"round\":3}}"
+    );
+    // Explicit deletes still reclaim expired files.
+    for i in 0..expired_count {
+        p.delete(&c, format!("soak-expired-{i:05}").as_bytes())
+            .await
+            .unwrap();
+    }
+    assert_eq!(kv_entry_file_count(&kv_root), 0);
+}
+
 #[tokio::test]
 async fn r2_put_head_get_range_list_and_isolation() {
     let dir = root();
@@ -334,4 +455,320 @@ async fn r2_ssec_fails_closed_on_fs() {
         .await
         .unwrap()
         .is_some());
+}
+
+fn kv_ns_dir(kv_root: &std::path::Path) -> std::path::PathBuf {
+    kv_root
+        .join(of_securefs::segment_encode(TENANT))
+        .join(of_securefs::segment_encode(NS_ID))
+}
+
+fn entry_file_count(dir: &std::path::Path) -> usize {
+    std::fs::read_dir(dir)
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .filter(|e| e.file_name().to_str().is_some_and(|n| n.len() == 64))
+        .count()
+}
+
+/// #399: list pages must follow keyset order across the whole key space
+/// (not just a prefix), report `complete` exactly when no further live
+/// row exists, and keep working past the index chunk size.
+#[tokio::test]
+async fn kv_list_keyset_pages_and_completeness() {
+    let dir = root();
+    let p = FsKvProvider::new(dir.path().join("kv")).unwrap();
+    let c = ctx(TENANT, NS_ID);
+    for key in ["a/1", "a/2", "a/3", "b/1", "c"] {
+        p.put(&c, key.as_bytes(), b"v", &KvPutOptions::default())
+            .await
+            .unwrap();
+    }
+    let keys = |page: of_provider::kv::KvListPage| {
+        page.rows
+            .into_iter()
+            .map(|r| String::from_utf8(r.key).unwrap())
+            .collect::<Vec<_>>()
+    };
+    // Prefix filter, complete.
+    let page = p.list(&c, "a/", None, 10).await.unwrap();
+    assert_eq!(keys(page), ["a/1", "a/2", "a/3"]);
+    // Keyset resume.
+    let page = p.list(&c, "a/", Some(b"a/2"), 10).await.unwrap();
+    assert_eq!(keys(page), ["a/3"]);
+    // Exactly `limit` live rows is a complete page.
+    let page = p.list(&c, "a/", None, 3).await.unwrap();
+    assert_eq!(page.rows.len(), 3);
+    assert!(page.complete);
+    // One live row past `limit` makes the page incomplete.
+    let page = p.list(&c, "", None, 4).await.unwrap();
+    assert!(!page.complete);
+    assert_eq!(keys(page), ["a/1", "a/2", "a/3", "b/1"]);
+    // Invalid cursors/limits are typed, matching the memory backend.
+    assert!(matches!(
+        p.list(&c, "", Some(&[0xffu8][..]), 10).await,
+        Err(ProviderError::KvCursorInvalid)
+    ));
+    assert!(matches!(
+        p.list(&c, "", None, 0).await,
+        Err(ProviderError::KvInvalidOptions)
+    ));
+}
+
+/// #399: a full pagination larger than one index scan chunk still sees
+/// every key once, in ascending order, and the last page is complete.
+#[tokio::test]
+async fn kv_list_pagination_across_scan_chunks() {
+    let dir = root();
+    let p = FsKvProvider::new(dir.path().join("kv")).unwrap();
+    let c = ctx(TENANT, NS_ID);
+    for i in 0..300u32 {
+        let key = format!("k/{i:04}");
+        p.put(&c, key.as_bytes(), b"v", &KvPutOptions::default())
+            .await
+            .unwrap();
+    }
+    let mut seen = Vec::new();
+    let mut after: Option<Vec<u8>> = None;
+    loop {
+        let page = p.list(&c, "k/", after.as_deref(), 100).await.unwrap();
+        assert!(!page.rows.is_empty());
+        seen.extend(page.rows.iter().map(|r| r.key.clone()));
+        if page.complete {
+            break;
+        }
+        after = page.rows.last().map(|r| r.key.clone());
+    }
+    assert_eq!(seen.len(), 300);
+    let expected: Vec<Vec<u8>> = (0..300u32)
+        .map(|i| format!("k/{i:04}").into_bytes())
+        .collect();
+    assert_eq!(seen, expected);
+}
+
+/// #399: expired entries are hidden by `list` (bounded pages never scan
+/// their headers), reclaimed by `get` when it touches one, and drained
+/// in bounded batches by the sweep so disk usage stops growing.
+#[tokio::test]
+async fn kv_expired_entries_are_hidden_and_reclaimed() {
+    let dir = root();
+    let kv_root = dir.path().join("kv");
+    let p = FsKvProvider::new(kv_root.clone()).unwrap();
+    let c = ctx(TENANT, NS_ID);
+    let past = KvPutOptions {
+        expires_at_ms: Some(chrono::Utc::now().timestamp_millis() - 1_000),
+        metadata_json: None,
+    };
+    for i in 0..40u32 {
+        let key = format!("stale/{i:03}");
+        p.put(&c, key.as_bytes(), b"x", &past).await.unwrap();
+    }
+    for i in 0..3u32 {
+        let key = format!("live/{i}");
+        p.put(&c, key.as_bytes(), b"v", &KvPutOptions::default())
+            .await
+            .unwrap();
+    }
+    let ns_dir = kv_ns_dir(&kv_root);
+    assert_eq!(entry_file_count(&ns_dir), 43);
+
+    // Expired rows are filtered by the index, so a small page is
+    // complete and only live keys are returned.
+    let page = p.list(&c, "", None, 10).await.unwrap();
+    assert_eq!(
+        page.rows
+            .iter()
+            .map(|r| String::from_utf8(r.key.clone()).unwrap())
+            .collect::<Vec<_>>(),
+        ["live/0", "live/1", "live/2"]
+    );
+    assert!(page.complete);
+
+    // A `get` that finds an expired entry reclaims it in place.
+    assert!(p.get(&c, b"stale/000").await.unwrap().is_none());
+    assert_eq!(entry_file_count(&ns_dir), 42);
+
+    // The sweep is bounded per namespace per pass.
+    let report = p.sweep_expired(10).unwrap();
+    assert_eq!(report.entries, 10);
+    assert_eq!(entry_file_count(&ns_dir), 32);
+
+    // Draining the rest reclaims exactly the remaining 29 entries.
+    let mut total = 10;
+    loop {
+        let report = p.sweep_expired(1_000).unwrap();
+        if report.entries == 0 {
+            break;
+        }
+        total += report.entries;
+    }
+    assert_eq!(total, 39);
+    assert_eq!(entry_file_count(&ns_dir), 3);
+    // Live keys are untouched.
+    let page = p.list(&c, "", None, 10).await.unwrap();
+    assert_eq!(page.rows.len(), 3);
+    assert!(page.complete);
+}
+
+/// #399: an overwrite must replace the index expiry too, or a key
+/// updated from a TTL to persistent would disappear from `list` (and be
+/// swept) at the old deadline.
+#[tokio::test]
+async fn kv_overwrite_replaces_index_expiry() {
+    let dir = root();
+    let p = FsKvProvider::new(dir.path().join("kv")).unwrap();
+    let c = ctx(TENANT, NS_ID);
+    let past = KvPutOptions {
+        expires_at_ms: Some(chrono::Utc::now().timestamp_millis() - 1_000),
+        metadata_json: None,
+    };
+    p.put(&c, b"k", b"old", &past).await.unwrap();
+    p.put(&c, b"k", b"new", &KvPutOptions::default())
+        .await
+        .unwrap();
+    let page = p.list(&c, "", None, 10).await.unwrap();
+    assert_eq!(page.rows.len(), 1);
+    assert!(page.complete);
+    assert_eq!(p.sweep_expired(1_000).unwrap().entries, 0);
+    assert_eq!(p.get(&c, b"k").await.unwrap().unwrap().value, b"new");
+}
+
+/// #399: a namespace written by an older release has entry files but no
+/// index; the first list rebuilds the index, and a row whose entry file
+/// vanished is hidden and dropped instead of resurfacing forever.
+#[tokio::test]
+async fn kv_list_rebuilds_missing_index_and_drops_dead_rows() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = root();
+    let kv_root = dir.path().join("kv");
+    let p = FsKvProvider::new(kv_root.clone()).unwrap();
+    let c = ctx(TENANT, NS_ID);
+    for key in ["k1", "k2", "k3"] {
+        p.put(&c, key.as_bytes(), b"v", &KvPutOptions::default())
+            .await
+            .unwrap();
+    }
+    let ns_dir = kv_ns_dir(&kv_root);
+    let index_path = ns_dir.join(".index");
+    assert_eq!(
+        std::fs::metadata(&index_path).unwrap().permissions().mode() & 0o777,
+        0o600,
+        "the index holds keys and must stay owner-only"
+    );
+
+    // Pre-index namespace: files remain, the index is gone.
+    std::fs::remove_file(&index_path).unwrap();
+    let page = p.list(&c, "", None, 10).await.unwrap();
+    assert_eq!(
+        page.rows
+            .iter()
+            .map(|r| String::from_utf8(r.key.clone()).unwrap())
+            .collect::<Vec<_>>(),
+        ["k1", "k2", "k3"]
+    );
+    assert!(page.complete);
+    assert!(index_path.exists(), "list must rebuild the index");
+
+    // An entry removed behind the backend's back is hidden, and its
+    // stale index row is dropped (no phantom on the next page).
+    use sha2::Digest;
+    let entry = ns_dir.join(hex::encode(sha2::Sha256::digest(b"k2")));
+    std::fs::remove_file(&entry).unwrap();
+    for _ in 0..2 {
+        let page = p.list(&c, "", None, 10).await.unwrap();
+        assert_eq!(
+            page.rows
+                .iter()
+                .map(|r| String::from_utf8(r.key.clone()).unwrap())
+                .collect::<Vec<_>>(),
+            ["k1", "k3"]
+        );
+    }
+}
+
+/// #399: `delete` and `put` of the same key must serialize on the index
+/// lock. An unlink outside the lock could land before a concurrent put's
+/// write while the row delete landed after its commit, leaving an entry
+/// `get` returns but `list` never shows again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn kv_delete_racing_put_keeps_get_and_list_consistent() {
+    let dir = root();
+    let p = std::sync::Arc::new(FsKvProvider::new(dir.path().join("kv")).unwrap());
+    let c = ctx(TENANT, NS_ID);
+    // Create the index first so every delete takes the indexed path.
+    p.put(&c, b"seed", b"v", &KvPutOptions::default())
+        .await
+        .unwrap();
+    for i in 0..200u32 {
+        let (pp, pd) = (p.clone(), p.clone());
+        let (cp, cd) = (ctx(TENANT, NS_ID), ctx(TENANT, NS_ID));
+        let put = tokio::spawn(async move {
+            pp.put(&cp, b"race", b"v", &KvPutOptions::default())
+                .await
+                .unwrap()
+        });
+        let del = tokio::spawn(async move { pd.delete(&cd, b"race").await.unwrap() });
+        put.await.unwrap();
+        del.await.unwrap();
+        let present = p.get(&c, b"race").await.unwrap().is_some();
+        let listed = p
+            .list(&c, "race", None, 10)
+            .await
+            .unwrap()
+            .rows
+            .iter()
+            .any(|r| r.key == b"race");
+        assert_eq!(present, listed, "iteration {i}: get/list disagree");
+    }
+}
+
+/// #399: one corrupt entry file must neither make the namespace
+/// unindexable (failing every later `put`/`list`) nor pin the head of
+/// the expired range so the sweep stalls on it forever.
+#[tokio::test]
+async fn kv_corrupt_entry_does_not_break_rebuild_or_sweep() {
+    use sha2::Digest;
+    let dir = root();
+    let kv_root = dir.path().join("kv");
+    let p = FsKvProvider::new(kv_root.clone()).unwrap();
+    let c = ctx(TENANT, NS_ID);
+    let past = KvPutOptions {
+        expires_at_ms: Some(chrono::Utc::now().timestamp_millis() - 1_000),
+        metadata_json: None,
+    };
+    p.put(&c, b"live", b"v", &KvPutOptions::default())
+        .await
+        .unwrap();
+    p.put(&c, b"stale/bad", b"x", &past).await.unwrap();
+    p.put(&c, b"stale/ok", b"x", &past).await.unwrap();
+    let ns_dir = kv_ns_dir(&kv_root);
+    let bad = ns_dir.join(hex::encode(sha2::Sha256::digest(b"stale/bad")));
+    let ok = ns_dir.join(hex::encode(sha2::Sha256::digest(b"stale/ok")));
+    // Truncated header: unreadable, whatever the sweep order.
+    std::fs::write(&bad, b"\x01").unwrap();
+
+    // One-entry passes: the corrupt row must not be retried forever
+    // ahead of the healthy expired entry.
+    for _ in 0..2 {
+        let report = p.sweep_expired(1).unwrap();
+        assert_eq!(report.failed, 0);
+    }
+    assert!(!ok.exists(), "healthy expired entry reclaimed");
+    assert_eq!(p.sweep_expired(1_000).unwrap().failed, 0);
+
+    // A rebuild over the corrupt file still indexes everything else,
+    // and writes keep working.
+    std::fs::remove_file(ns_dir.join(".index")).unwrap();
+    p.put(&c, b"after", b"v", &KvPutOptions::default())
+        .await
+        .unwrap();
+    let page = p.list(&c, "", None, 10).await.unwrap();
+    assert_eq!(
+        page.rows
+            .iter()
+            .map(|r| String::from_utf8(r.key.clone()).unwrap())
+            .collect::<Vec<_>>(),
+        ["after", "live"]
+    );
+    assert!(page.complete);
 }

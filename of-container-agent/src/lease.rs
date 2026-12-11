@@ -425,6 +425,10 @@ impl LeaseStoreArgs {
     }
 }
 
+/// Upper bound on DO classes in one lease view. Past it the snapshot is an
+/// error (the reaper then skips the pass), never a truncated view.
+const MAX_LEASE_CLASSES: usize = 100_000;
+
 #[derive(Debug, Deserialize)]
 struct PlacementRecordWire {
     holder: String,
@@ -434,31 +438,36 @@ struct PlacementRecordWire {
 #[async_trait::async_trait]
 impl LeaseWatcher for ObjectLeaseWatcher {
     async fn snapshot(&mut self) -> io::Result<LeaseSnapshot> {
-        let page = self.store.list("do/").await.map_err(store_io)?;
-        if page.truncated {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "placement lease list was truncated",
-            ));
-        }
+        // Enumerate classes by their first-level `do/<class>/` prefix rather
+        // than listing every object below `do/`: snapshot and WAL objects
+        // live under the same prefix and grow with usage, while the class
+        // count is what the lease view actually needs. The listing is
+        // complete or an error -- the caller treats a missing class as a lost
+        // lease, so a partial list must never be returned as a snapshot.
+        let page = self
+            .store
+            .list_children_complete("do/", "/", MAX_LEASE_CLASSES)
+            .await
+            .map_err(store_io)?;
         let mut records = BTreeMap::new();
-        for entry in page.entries {
-            let Some(rest) = entry.key.strip_prefix("do/") else {
+        for class_prefix in page.common_prefixes {
+            let Some(class_key) = class_prefix
+                .strip_prefix("do/")
+                .and_then(|rest| rest.strip_suffix('/'))
+            else {
                 continue;
             };
-            let Some(class_key) = rest.strip_suffix("/placement") else {
-                continue;
-            };
-            // Snapshot objects live below do/<class>/<epoch>/... and never end
-            // in exactly /placement. A nested class key would make the mapping
-            // ambiguous, so reject it rather than guessing.
+            // Delimiter folding guarantees no `/` inside the class key. A key
+            // the store would reject cannot hold a placement record written
+            // through the same store, so it is not a class.
             if class_key.is_empty() || class_key.contains('/') {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "placement lease key had invalid class shape",
-                ));
+                continue;
             }
-            let object = self.store.get(&entry.key).await.map_err(store_io)?;
+            let placement_key = format!("do/{class_key}/placement");
+            if of_objstore::validate_key(&placement_key).is_err() {
+                continue;
+            }
+            let object = self.store.get(&placement_key).await.map_err(store_io)?;
             // A delete between list and get means the class is not locally
             // leased. Omit it; allows_container treats omission as fail closed.
             let Some(object) = object else {
@@ -657,8 +666,17 @@ mod tests {
         of_objstore::ObjectStore::put(store.as_ref(), "do/worker-class/7/1.seg", b"x")
             .await
             .unwrap();
+        // A class with only data objects (lease record gone) and non-class
+        // keys directly below do/ are not leases.
+        of_objstore::ObjectStore::put(store.as_ref(), "do/gone-class/3/snap-1.json", b"x")
+            .await
+            .unwrap();
+        of_objstore::ObjectStore::put(store.as_ref(), "do/stray", b"x")
+            .await
+            .unwrap();
         let mut watcher = ObjectLeaseWatcher::new(store);
         let snapshot = watcher.snapshot().await.unwrap();
+        assert_eq!(snapshot.records.len(), 1);
         assert_eq!(
             snapshot.records.get("worker-class"),
             Some(&LeaseRecordState {
@@ -666,6 +684,32 @@ mod tests {
                 expires_at_ms: 1000,
             })
         );
+    }
+
+    #[tokio::test]
+    async fn object_store_projection_errors_instead_of_partial_view() {
+        let store = std::sync::Arc::new(of_objstore::MemoryStore::new());
+        of_objstore::ObjectStore::put(
+            store.as_ref(),
+            "do/worker-class/placement",
+            br#"{"holder":"cell-a","expires_at_ms":1000}"#,
+        )
+        .await
+        .unwrap();
+        store.inject_list_failures(vec![of_objstore::StoreError::unavailable(
+            true,
+            "injected list failure",
+        )]);
+        let mut watcher = ObjectLeaseWatcher::new(store.clone());
+        assert!(watcher.snapshot().await.is_err());
+
+        store.inject_get_failures(vec![of_objstore::StoreError::unavailable(
+            true,
+            "injected get failure",
+        )]);
+        assert!(watcher.snapshot().await.is_err());
+
+        assert_eq!(watcher.snapshot().await.unwrap().records.len(), 1);
     }
 
     #[test]
@@ -771,11 +815,15 @@ mod tests {
                 let mut body = vec![0; content_length];
                 reader.read_exact(&mut body).unwrap();
                 if line.contains("list-type=2") {
+                    // Classes are enumerated by delimiter, not by a flat
+                    // listing of every object below do/.
+                    assert!(line.contains("delimiter=%2F"), "{line}");
                     respond(
                         &mut stream,
-                        br#"<?xml version="1.0"?><ListBucketResult><IsTruncated>false</IsTruncated><Contents><Key>do/worker-class/placement</Key><Size>46</Size></Contents></ListBucketResult>"#,
+                        br#"<?xml version="1.0"?><ListBucketResult><IsTruncated>false</IsTruncated><CommonPrefixes><Prefix>do/worker-class/</Prefix></CommonPrefixes></ListBucketResult>"#,
                     );
                 } else {
+                    assert!(line.contains("/b/do/worker-class/placement"), "{line}");
                     respond(&mut stream, br#"{"holder":"cell-a","expires_at_ms":1000}"#);
                 }
             }

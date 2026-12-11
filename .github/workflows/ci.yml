@@ -12,6 +12,10 @@ name: CI
 # skipped, which satisfies a required check. `changes` is itself required, so
 # a failure there blocks the merge instead of silently skipping everything.
 # Pushes to main keep the paths filter: nothing waits on them.
+#
+# main merges through a merge queue, which needs every required check to run
+# on `merge_group` too. `changes` treats it like a push to main and runs
+# everything, so the queue tests the combined result before it lands.
 on:
   push:
     branches: [main]
@@ -23,6 +27,7 @@ on:
       - "deploy/**"
       - "examples/**"
   pull_request:
+  merge_group:
   workflow_dispatch:
 
 permissions:
@@ -92,6 +97,16 @@ jobs:
       - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
+      # Upstream email error codes must stay borrowed or owned, never
+      # leaked; the adapter is on a failure path an untrusted sender can
+      # drive repeatedly.
+      - name: No Box::leak in of-provider/src
+        run: |
+          set -euo pipefail
+          if grep -rn --include='*.rs' 'Box::leak' of-provider/src; then
+            echo "::error::Box::leak is not allowed in of-provider/src"
+            exit 1
+          fi
       # of-config/tests/workerd_schema.rs checks generated configs against
       # the workerd.capnp of the pinned workerd version. The lock knows where
       # that schema lives for either pin source (npm, or a GitHub release of
@@ -300,6 +315,27 @@ jobs:
           scripts/ci-real-workerd.sh \
             "$GITHUB_WORKSPACE/.ci/workerd/workerd" \
             "$GITHUB_WORKSPACE/.ci/workerd/workerd.capnp"
+      # Published workerd/V8/Brotli vulnerability reproductions. Each case is
+      # its own workerd process under the tenant sandbox policy (egress deny
+      # private/local, quota limits) with CPU-time/wall-clock/fd bounds; a
+      # crash, hang or unexpected outcome fails this required check, so a
+      # pin-bump PR cannot merge with a runtime regression.
+      - name: Runtime CVE regression suite
+        timeout-minutes: 10
+        run: |
+          node conformance/security/run.mjs \
+            --workerd "$GITHUB_WORKSPACE/.ci/workerd/workerd" \
+            --fail-on-skip
+      - name: Upload runtime CVE report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: security-regression-report
+          path: |
+            conformance/results/security.json
+            conformance/results/security.md
+          if-no-files-found: ignore
+          retention-days: 14
       # The config sandbox is Node + workerd + the of-bundler helper. It
       # runs the two production helpers (Node baseline and the workerd
       # dynamic-worker path) against parity and hostile-config cases.

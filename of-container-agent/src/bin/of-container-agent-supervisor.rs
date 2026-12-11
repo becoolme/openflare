@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::Duration;
 
-use of_container_agent::supervisor::{run_supervisor, SupervisorConfig};
+use of_container_agent::supervisor::{run_supervisor, IsolationConfig, SupervisorConfig};
 use of_container_agent::LeaseStoreArgs;
 
 fn main() -> ExitCode {
@@ -65,6 +65,7 @@ fn parse_args(args: &[String]) -> Result<ParseOutcome, String> {
     let mut upstream: Option<PathBuf> = None;
     let mut isolation_uid_base: Option<u32> = None;
     let mut isolation_uid_span: Option<u32> = None;
+    let mut isolation_uid_registry: Option<PathBuf> = None;
     let mut scan_interval_ms = 1_000u64;
     let mut max_tenants = 512usize;
     let mut max_connections_per_tenant = 256usize;
@@ -120,6 +121,9 @@ fn parse_args(args: &[String]) -> Result<ParseOutcome, String> {
                     Some(value(flag)?.parse().map_err(|_| {
                         "--isolation-uid-span must be a positive integer".to_string()
                     })?);
+            }
+            "--isolation-uid-registry" => {
+                isolation_uid_registry = Some(PathBuf::from(value(flag)?));
             }
             "--scan-interval-ms" => {
                 scan_interval_ms = value(flag)?
@@ -206,12 +210,20 @@ fn parse_args(args: &[String]) -> Result<ParseOutcome, String> {
         lease_clock_skew_margin_ms,
     )?;
 
-    let isolation = match (isolation_uid_base, isolation_uid_span) {
-        (Some(base), Some(span)) => Some((base, span)),
-        (None, None) => None,
+    let isolation = match (
+        isolation_uid_base,
+        isolation_uid_span,
+        isolation_uid_registry,
+    ) {
+        (Some(base), Some(span), Some(uid_registry)) => Some(IsolationConfig {
+            base,
+            span,
+            uid_registry,
+        }),
+        (None, None, None) => None,
         _ => {
             return Err(
-                "--isolation-uid-base and --isolation-uid-span must be provided together"
+                "--isolation-uid-base, --isolation-uid-span and --isolation-uid-registry must be provided together"
                     .to_string(),
             );
         }
@@ -288,6 +300,9 @@ fn print_usage() {
            --reaper-sweep-interval-ms <n>        reaper sweep interval (default 5000)\n\
            --reaper-stop-grace-seconds <n>       Docker stop SIGTERM grace (default 10)\n\
            --registry-credential-dir <path>      optional image pull credential directory\n\
+           --isolation-uid-base <uid>            per-tenant uid range start (with span + registry)\n\
+           --isolation-uid-span <n>              per-tenant uid range size\n\
+           --isolation-uid-registry <path>       of-host's tenant uid registry file (read only)\n\
            --image-pull-timeout-ms <n>           per-image pull timeout (default 600000)\n\
            --max-concurrent-image-pulls <n>      node-wide pull concurrency (default 2)\n\
            --lease-store-fs-root <path>          placement object-store fs root; requires holder id\n\

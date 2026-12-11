@@ -106,7 +106,7 @@ let deleteAttempted = false
 async function cleanup() {
   if (!deleteAttempted) {
     deleteAttempted = true
-    await spawnOf(['delete', '--profile', 'runtime-e2e', '--worker', worker]).catch(() => {})
+    await spawnOf(['delete', '--profile', 'runtime-e2e', '--worker', worker, '--yes']).catch(() => {})
   }
   if (process.env.OF_E2E_KEEP !== '1') rmSync(tmp, { recursive: true, force: true })
 }
@@ -119,14 +119,15 @@ try {
   const digest = new Uint8Array(await crypto.subtle.digest('SHA-256', bytes))
   const hex = [...digest].map((b) => b.toString(16).padStart(2, '0')).join('')
   const secretOk = hex === '${secretSha256}'
-  return new Response('of-runtime:' + env.E2E_VAR + ':secret-' + (secretOk ? 'ok' : 'missing'))
+  const numberOk = typeof env.E2E_NUMBER === 'number' && env.E2E_NUMBER === 42
+  return new Response('of-runtime:' + env.E2E_VAR + ':secret-' + (secretOk ? 'ok' : 'missing') + ':number-' + (numberOk ? 'ok' : 'bad'))
 } }\n`
   )
   writeFileSync(
-    join(workerDir, 'of.toml'),
-    `name=${JSON.stringify(worker)}\nmainModule="main.js"\ncompatibilityDate="2024-09-25"\n\n[vars]\nE2E_VAR="present"\n\n[secrets]\nE2E_SECRET="E2E_SECRET_REF"\n`
+    join(workerDir, 'wrangler.toml'),
+    `name=${JSON.stringify(worker)}\nmain="main.js"\ncompatibility_date="2024-09-25"\n\n[vars]\nE2E_VAR="present"\nE2E_NUMBER=42\n`
   )
-  writeFileSync(join(tmp, 'secrets.env'), `E2E_SECRET_REF=${secretValue}\n`)
+  writeFileSync(join(tmp, 'secrets.env'), `E2E_SECRET=${secretValue}\n`)
 
   await waitFor(async () => (await fetch(`${PLANE_URL}/healthz`)).ok, 'plane healthz', 30_000, 200)
   await run(
@@ -142,12 +143,12 @@ try {
   const ready = await waitFor(
     async () => {
       const r = await ingress()
-      return r.status === 200 && r.body === 'of-runtime:present:secret-ok' ? r : false
+      return r.status === 200 && r.body === 'of-runtime:present:secret-ok:number-ok' ? r : false
     },
     'worker ingress response',
     180_000
   )
-  assert.equal(ready.body, 'of-runtime:present:secret-ok')
+  assert.equal(ready.body, 'of-runtime:present:secret-ok:number-ok')
 
   const status = JSON.parse(await run(['status', '--profile', 'runtime-e2e', '--worker', worker]))
   assert.equal(status.worker.name, worker)

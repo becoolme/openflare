@@ -557,6 +557,7 @@ fn isolation_uid_is_deterministic_per_tenant() {
     .with_isolation(of_host::assemble::IsolationPolicy {
         base: 60_000,
         span: 2_000,
+        uid_registry: fx.dir.path().join("uids/registry"),
     });
     // H5-r2: converge syncs the desired set before any assembly —
     // assembly under a policy that was never synced fails closed.
@@ -586,45 +587,58 @@ fn iso_assembler(fx: &Fixture, source: Arc<MemoryBundleSource>, base: u32, span:
             Default::default(),
         )),
     )
-    .with_isolation(of_host::assemble::IsolationPolicy { base, span })
+    .with_isolation(of_host::assemble::IsolationPolicy {
+        base,
+        span,
+        uid_registry: fx.dir.path().join("uids/registry"),
+    })
+}
+
+fn assembled_uid(
+    assembler: &Assembler,
+    spec: &snapshot_protocol::compute_desired::TenantDesired,
+    generation: u64,
+) -> u32 {
+    assembler
+        .assemble(spec, 1, generation)
+        .unwrap()
+        .isolation
+        .expect("isolation must be populated")
+        .uid
 }
 
 #[test]
-fn isolation_uid_collision_fails_closed() {
-    // H5-r2: span=1 forces every tenant onto the same uid — ALL tenants
-    // in the group are refused, never a first-come winner. The verdict
-    // is set-derived: order-independent, and a deleted tenant frees
-    // its uid on the next sync.
+fn isolation_full_uid_range_fails_closed() {
+    // span=1 holds exactly one uid: the first tenant registered keeps
+    // it, every later tenant is refused (never handed a shared uid) —
+    // and a tenant leaving the set does NOT free its uid for another.
     let fx = Fixture::new();
     let (source, digest) = seeded_bundle();
     let assembler = iso_assembler(&fx, source, 60_000, 1);
     let ta = tenant("ta", vec![worker("w1", "a.test", &digest)]);
     let tb = tenant("tb", vec![worker("w1", "b.test", &digest)]);
 
-    // Forward order: both refused.
-    assembler.sync_desired_tenants(&["ta".to_string(), "tb".to_string()]);
-    let err = assembler.assemble(&ta, 1, 1).unwrap_err();
-    assert!(format!("{err}").contains("collision"), "{err}");
-    let err = assembler.assemble(&tb, 1, 1).unwrap_err();
-    assert!(format!("{err}").contains("collision"), "{err}");
-
-    // Reverse order: identical verdict (set property, not a map).
-    assembler.sync_desired_tenants(&["tb".to_string(), "ta".to_string()]);
-    assert!(assembler.assemble(&ta, 1, 2).is_err());
-    assert!(assembler.assemble(&tb, 1, 2).is_err());
-
-    // tb leaves the desired set → ta's uid is free; ta assembles again.
     assembler.sync_desired_tenants(&["ta".to_string()]);
-    assembler.assemble(&ta, 1, 3).unwrap();
+    assert_eq!(assembled_uid(&assembler, &ta, 1), 60_000);
+
+    assembler.sync_desired_tenants(&["ta".to_string(), "tb".to_string()]);
+    assert_eq!(assembled_uid(&assembler, &ta, 2), 60_000);
+    let err = assembler.assemble(&tb, 1, 1).unwrap_err();
+    assert!(format!("{err}").contains("range full"), "{err}");
+
+    // ta leaves: its uid stays reserved, tb is still refused.
+    assembler.sync_desired_tenants(&["tb".to_string()]);
+    assert!(assembler.assemble(&tb, 1, 2).is_err());
 }
 
 #[test]
-fn isolation_uid_collision_real_pair_only_group_refused() {
-    // A real FNV collision pair in a production-sized range: ONLY the
-    // colliding tenants are refused — bystanders still launch.
+fn isolation_colliding_tenant_ids_get_distinct_uids() {
+    // A real FNV collision pair in a production-sized range: both
+    // tenants launch, each under its own uid; the incumbent keeps the
+    // uid it already held and bystanders are unaffected.
     let fx = Fixture::new();
     let (source, digest) = seeded_bundle();
-    let assembler = iso_assembler(&fx, source, 60_000, 2_000);
+    let assembler = iso_assembler(&fx, source.clone(), 60_000, 2_000);
     let (a, b) = {
         let mut seen = std::collections::HashMap::new();
         let mut hit = None;
@@ -638,17 +652,35 @@ fn isolation_uid_collision_real_pair_only_group_refused() {
         }
         hit.expect("a collision inside span 2000 must exist")
     };
+    let hashed = of_securefs::tenant_uid(60_000, 2_000, &a);
     let bystander = tenant("bystander", vec![worker("w1", "c.test", &digest)]);
     let ta = tenant(&a, vec![worker("w1", "a.test", &digest)]);
     let tb = tenant(&b, vec![worker("w1", "b.test", &digest)]);
 
+    // b is the incumbent: it already runs under the hashed uid.
+    assembler.sync_desired_tenants(&[b.clone(), "bystander".to_string()]);
+    assert_eq!(assembled_uid(&assembler, &tb, 1), hashed);
+    let bystander_uid = assembled_uid(&assembler, &bystander, 1);
+    assert_eq!(
+        bystander_uid,
+        of_securefs::tenant_uid(60_000, 2_000, "bystander")
+    );
+
+    // a arrives with the same hashed uid: it is given another one.
     assembler.sync_desired_tenants(&[a.clone(), "bystander".to_string(), b.clone()]);
-    assert!(assembler.assemble(&ta, 1, 1).is_err());
-    assert!(assembler.assemble(&tb, 1, 1).is_err());
-    assembler.assemble(&bystander, 1, 1).unwrap();
-    // One collider leaves → survivor recovers, bystander unaffected.
-    assembler.sync_desired_tenants(&[a.clone(), "bystander".to_string()]);
-    assembler.assemble(&ta, 1, 2).unwrap();
+    let a_uid = assembled_uid(&assembler, &ta, 1);
+    assert_ne!(a_uid, hashed);
+    assert_ne!(a_uid, bystander_uid);
+    assert_eq!(assembled_uid(&assembler, &tb, 2), hashed);
+    assert_eq!(assembled_uid(&assembler, &bystander, 2), bystander_uid);
+
+    // A restarted host (fresh assembler, same registry file) hands
+    // every tenant the same uid again.
+    let restarted = iso_assembler(&fx, source, 60_000, 2_000);
+    restarted.sync_desired_tenants(&[b.clone(), a.clone(), "bystander".to_string()]);
+    assert_eq!(assembled_uid(&restarted, &ta, 3), a_uid);
+    assert_eq!(assembled_uid(&restarted, &tb, 3), hashed);
+    assert_eq!(assembled_uid(&restarted, &bystander, 3), bystander_uid);
 }
 
 #[cfg(unix)]

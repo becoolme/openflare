@@ -787,10 +787,21 @@ group is allowed only when all of the following hold:
 - the placement record holder equals the configured local holder identity;
 - the lease is still within `expires_at_ms + clock_skew_margin`.
 
-Missing records, foreign holders, expired leases, malformed mappings, truncated
-lease listings, and object-store read failures all fail closed: the running
-session-scoped container group is stopped. This is deliberately conservative;
-an unverifiable lease is not evidence of ownership.
+Missing records, foreign holders, expired leases, and malformed mappings all
+fail closed: the running session-scoped container group is stopped. This is
+deliberately conservative; an unverifiable lease is not evidence of ownership.
+
+A stop needs positive, complete evidence, so the lease view is built once per
+reaper pass before anything is stopped. The watcher enumerates lease classes
+with a delimiter listing of `do/` (one entry per class, independent of how many
+snapshot or WAL objects each class holds), paging through continuation tokens
+until the listing is complete, and then reads each `do/<uniqueKey>/placement`.
+A listing that cannot be completed within its item bound, an object-store list
+or read failure, an invalid placement record, or a lease view that does not
+finish within 30 seconds makes the reaper skip the whole pass: nothing is
+stopped (including inactivity stops), a warning with a running
+`skipped_passes` count is logged, and the next pass retries. A partial view is
+never treated as "no lease".
 
 The watcher uses JavaScript/workerd URI-component encoding when comparing class
 keys with Docker object names. Stop enforcement reuses the reaper's ID-based
@@ -1027,16 +1038,20 @@ accounting, and platform-cache air-gap support remain open.
 
 Provisioning is fail closed. Malformed descriptors, descriptor/file-name
 mismatch, invalid digest shape, capacity overflow, invalid or missing control
-secrets, and per-tenant uid collisions remove or refuse the affected tenant
+secrets, and tenants without a registered isolation uid remove or refuse the affected tenant
 instead of keeping a stale authority boundary. Descriptor digest changes and
 control-secret content rotation rekey the tenant agent. Descriptor removal
 stops it and removes both sockets. Tenant tasks that exit are restarted on the
 bounded scan cadence; a hung shutdown is aborted after the configured grace.
 
 When of-host per-tenant uid isolation is enabled, the supervisor must be
-configured with the same uid base/span. The workerd-facing socket root is
-`0711` (traversable but not listable), and each socket is chowned to exactly
-that tenant's derived uid/gid while remaining mode `0600`. Control sockets and
+configured with the same uid base/span and the same uid registry file
+(`--isolation-uid-registry`, of-host's `isolation.uidRegistry`). of-host
+allocates every tenant's uid into that registry before launching it; the
+supervisor only reads it and does not provision a tenant that holds no uid
+yet. The workerd-facing socket root is `0711` (traversable but not listable),
+and each socket is chowned to exactly that tenant's registered uid/gid while
+remaining mode `0600`. Control sockets and
 secret/descriptor directories stay owner-only. The current contract therefore
 requires the descriptor writer, secret writer, control reporter, and supervisor
 to share the runtime user or an explicitly provisioned equivalent; cross-user
@@ -1092,7 +1107,12 @@ The standalone compose overlay `deploy/standalone/docker-compose.containers.yml`
 is the reference development wiring. `of init --enable-containers` renders the
 three directories and digest-pinned interceptor image into `of-host.toml`; only
 the supervisor service mounts the real `/var/run/docker.sock`, while of-host
-and workerd see only derived per-tenant sockets. The overlay defaults to `runc`
+and workerd see only derived per-tenant sockets. Because the overlay uses host
+networking, the ingress and the three unauthenticated metrics listeners bind
+loopback by default (`OF_BIND` and `OF_METRICS_BIND` opt in to broader binds);
+the optional monitoring profile needs such an explicit metrics bind and a
+host-facing scrape target because its bridge containers cannot reach host
+loopback. The overlay defaults to `runc`
 because local Docker Desktop/Orbstack lacks runsc; that is an explicit development
 exception guarded by `--allow-runc-dev`, not the production isolation posture. Secret rotation remains the
 already implemented content-rekey mechanism: replacing a valid secret file causes
@@ -1135,6 +1155,13 @@ control-plane container deploys fail closed instead of rendering an inert
 declaration on a host without its data plane.
 
 ## Changelog
+- 2026-12-10: paginate object listings and make placement-lease reaping require
+  a complete lease view. `ObjectStore::list_children_complete` pages through S3
+  continuation tokens (bounded by an explicit item limit that errors instead of
+  truncating). The lease watcher enumerates classes by delimiter listing and
+  reads each placement record, and the reaper skips a pass, stopping nothing,
+  when the lease view errors, is incomplete, or times out, instead of stopping
+  every running group.
 - 2026-12-05: add production runtime packaging and narrow the runsc boundary
   after live nested-runtime evidence. `Dockerfile.container-runtime` bundles
   dockerd with a sha512-pinned gVisor release (including `gvisor-bin/`) and
