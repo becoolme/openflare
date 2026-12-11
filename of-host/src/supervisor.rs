@@ -4060,6 +4060,14 @@ impl Actor {
             }
             let gen = self.active.take().expect("checked above");
             gen.watcher.abort();
+            // #431: the exit watcher reports `Ev::Exited` only after
+            // `wait()` reaped the crashed child, so the writer is
+            // provably dead by now. Fence its DO leases here — leaving
+            // them to lapse made every crash restart wait out the
+            // lease TTL before the relaunch could acquire. Crash /
+            // restart keeps the classic release-everything order (no
+            // switch carry: `do_wait_since` is not open).
+            Self::release_leases(&*self.deps.placement, &self.tenant_id, &gen.leases);
             let now = Instant::now();
             // PT1: per-process detector state dies with the gen; a
             // watchdog-ordered exit takes the immediate retry (its
@@ -15958,6 +15966,106 @@ sleep 10
                 "lease never released after the killed child died"
             );
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #431: a serving generation's crash must fence its DO leases
+    /// once the exit watcher has reaped it. The watcher only reports
+    /// `Ev::Exited` after `wait()` returned, so the writer is
+    /// provably dead; releasing at that point lets the relaunch
+    /// acquire immediately instead of waiting out the lease TTL.
+    #[tokio::test]
+    async fn active_crash_releases_leases_after_reap() {
+        let dir = tmpdir("active-crash-lease");
+        let key = "e4".repeat(32);
+        let class_dir = dir.join("do-t").join("w1").join(&key);
+        std::fs::create_dir_all(&class_dir).unwrap();
+        let store: Arc<dyn of_objstore::ObjectStore> = Arc::new(of_objstore::MemoryStore::new());
+        let plc = Arc::new(crate::do_placement_store::ManifestDoPlacement::new(
+            store,
+            "cell-test",
+            60_000,
+            30_000,
+        ));
+        let scope = crate::do_placement::PlacementScope {
+            tenant: "t".into(),
+            worker: "w1".into(),
+            class_key: key.clone(),
+            class_dir: class_dir.clone(),
+        };
+        let lease = plc.acquire(&scope).unwrap();
+        let mut deps = SupervisorDeps::default();
+        deps.placement = plc.clone();
+        let mut actor = test_actor(deps);
+        actor.runtime.test_set_state(TenantState::Ready);
+        // A real child that exits at once, like workerd crashing with
+        // DO classes open. Its exit watcher reaps it before reporting.
+        let child = {
+            let mut cmd = tokio::process::Command::new("sh");
+            cmd.args(["-c", "exit 1"]).process_group(0);
+            cmd.spawn().unwrap()
+        };
+        let pid = child.id().expect("fresh spawn has pid");
+        let (_a, control) = tokio::net::UnixStream::pair().unwrap();
+        let watcher = spawn_exit_watcher(
+            1,
+            crate::launch::GroupChild::wrap(child, pid),
+            actor.ev_tx.clone(),
+        );
+        actor.active = Some(LiveGen {
+            id: 1,
+            pid,
+            spec: Box::new(test_spec(&dir)),
+            slots: Arc::new(BTreeMap::new()),
+            qconsumer_slots: Arc::new(BTreeMap::new()),
+            wfops_slots: Arc::new(BTreeMap::new()),
+            cron_slots: Arc::new(BTreeMap::new()),
+            watcher,
+            _control: control,
+            work_dir: dir.clone(),
+            leases: vec![DoLeaseEntry {
+                scope: scope.clone(),
+                epoch: lease.epoch,
+                expires_at_ms: wall_now_ms() + 60_000,
+            }],
+        });
+        // The watcher reports the exit only after the child was
+        // reaped; until that report the lease stays held by the
+        // crashed generation.
+        let ev = tokio::time::timeout(Duration::from_secs(10), actor.ev_rx.recv())
+            .await
+            .expect("exit watcher reports the crash")
+            .expect("event received");
+        assert!(
+            !crate::launch::pid_alive(pid),
+            "the exit report must follow the reap"
+        );
+        assert_eq!(
+            plc.record(&scope).unwrap().unwrap().holder,
+            "cell-test",
+            "the exit report alone must not release before on_ev runs"
+        );
+        actor.on_ev(ev);
+        assert!(actor.active.is_none(), "the crashed generation is gone");
+        assert_eq!(actor.state, TenantState::Crashed);
+        let rec = plc.record(&scope).unwrap().unwrap();
+        assert!(
+            rec.holder.is_empty(),
+            "the crashed generation's leases must be fenced at the exit reap"
+        );
+        // #431: the next launch must not sit out the 60 s lease TTL —
+        // a fresh acquire takes epoch+1 right away, and the armed
+        // retry is the normal crash backoff.
+        let next = plc
+            .acquire(&scope)
+            .expect("a released crash lease is acquirable immediately");
+        assert_eq!(next.epoch, PlacementEpoch(lease.epoch.0 + 1));
+        let retry = actor.retry_at.expect("crash arms the relaunch");
+        let wait = retry.saturating_duration_since(Instant::now());
+        assert!(
+            wait < Duration::from_secs(10),
+            "relaunch must wait for backoff, not the lease TTL (wait={wait:?})"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
