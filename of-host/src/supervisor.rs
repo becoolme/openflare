@@ -14232,6 +14232,18 @@ sleep 10
         store: Arc<dyn of_objstore::ObjectStore>,
         plc: Arc<crate::do_placement_store::ManifestDoPlacement>,
     ) -> SupervisorDeps {
+        snap_deps_with_wal(dir, store, plc, None)
+    }
+
+    /// `snap_deps` with WAL replication enabled — the snapshot
+    /// service drives the replicator's baseline requests, so a
+    /// takeover test needs both halves wired exactly as production.
+    fn snap_deps_with_wal(
+        dir: &Path,
+        store: Arc<dyn of_objstore::ObjectStore>,
+        plc: Arc<crate::do_placement_store::ManifestDoPlacement>,
+        wal: Option<Arc<crate::do_wal::DoWalReplicator>>,
+    ) -> SupervisorDeps {
         let mut deps = SupervisorDeps::default();
         deps.placement = plc.clone();
         deps.do_snap = Some(Arc::new(DoSnapCtx {
@@ -14244,7 +14256,7 @@ sleep 10
             xfer_quarantine_ms: 3_600_000,
             departing_retry_base_ms: 10,
             departing_retry_cap_ms: 100,
-            wal: None,
+            wal,
         }));
         deps
     }
@@ -14368,6 +14380,145 @@ sleep 10
         actor.service_do_snapshots();
         flush_do_snap_done(&mut actor).await;
         assert!(plc.snapshot_ref(&scope).unwrap().unwrap().seq > first.seq);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Issue #451: a new-epoch DO takeover must commit its first
+    /// baseline within one replicator tick. The old epoch's
+    /// unsnapshotted WAL chain is unadoptable at the new epoch by
+    /// design (I1), so the only bound on the loss window is how fast
+    /// the new epoch commits a baseline of its own. `wal.start` sets
+    /// the immediate baseline request; the very next snapshot tick
+    /// must therefore act on it instead of waiting out the periodic
+    /// interval.
+    #[test]
+    fn new_epoch_takeover_commits_first_baseline_within_one_tick() {
+        let dir = tmpdir("wal-new-epoch-one-tick");
+        let class_dir = dir.join("do-t").join("w").join("a7".repeat(32));
+        std::fs::create_dir_all(&class_dir).unwrap();
+        {
+            let c = rusqlite::Connection::open(class_dir.join("o1.sqlite")).unwrap();
+            c.execute_batch(
+                "PRAGMA journal_mode=WAL; CREATE TABLE t(v); INSERT INTO t VALUES (1);",
+            )
+            .unwrap();
+        }
+        let store: Arc<dyn of_objstore::ObjectStore> = Arc::new(of_objstore::MemoryStore::new());
+        let plc = Arc::new(crate::do_placement_store::ManifestDoPlacement::new(
+            store.clone(),
+            "cell-test",
+            60_000,
+            30_000,
+        ));
+        let wal = Arc::new(crate::do_wal::DoWalReplicator::new(
+            crate::do_wal::WalCfg {
+                enabled: true,
+                tick_ms: 0,
+                max_dbs: 8,
+                max_pending_bytes: 1 << 20,
+                max_segment_bytes: 1 << 20,
+                upload_attempts: 1,
+                tick_upload_budget_ms: 500,
+                idle_stop_ms: u64::MAX,
+                flush_max_ms: 1_000,
+                gc_max_per_tick: 64,
+                replay_max_bytes: 1 << 30,
+                rebaseline_chain_bytes: 1 << 29,
+                baseline_backoff_max_ms: 300_000,
+            },
+            store.clone(),
+            dir.join("wal-tmp"),
+            Arc::new(|| 0),
+        ));
+        let mut actor = test_actor(snap_deps_with_wal(
+            &dir,
+            store,
+            plc.clone(),
+            Some(wal.clone()),
+        ));
+        let scope = crate::do_placement::PlacementScope {
+            tenant: "t".into(),
+            worker: "w".into(),
+            class_key: "a7".repeat(32),
+            class_dir: class_dir.clone(),
+        };
+        let lease1 = plc.acquire(&scope).unwrap();
+        assert_eq!(lease1.epoch.0, 1);
+        // Mirror the launch path: acquire, then `wal.start` for the
+        // acquired epoch. The generation harness is async-only, but
+        // this test stays synchronous so the snapshot service takes
+        // its inline fallback: ONE tick must also COMMIT the baseline,
+        // not merely dispatch it off-actor.
+        wal.start(&scope, lease1.epoch.0, 0);
+        let mut gen = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(fake_live_gen(&dir, u64::MAX / 8));
+        gen.leases = vec![DoLeaseEntry {
+            scope: scope.clone(),
+            epoch: lease1.epoch,
+            expires_at_ms: wall_now_ms() + 60_000,
+        }];
+        actor.active = Some(gen);
+
+        // The first epoch commits its own baseline (not the assertion
+        // under test — it provides the committed label a takeover
+        // restores from).
+        actor.service_do_snapshots();
+        let base1 = plc
+            .snapshot_ref(&scope)
+            .unwrap()
+            .expect("epoch-1 baseline committed");
+        assert_eq!(base1.epoch, 1);
+        assert!(
+            !wal.take_needs_baseline(&scope.class_key),
+            "epoch-1 baseline covers every tracked db"
+        );
+        // The periodic beat is one interval out; only a takeover
+        // request can force the next baseline sooner.
+        let periodic_due = *actor.do_snap_due.get(&scope.class_key).unwrap();
+        assert!(periodic_due >= wall_now_ms() + 3_000_000);
+
+        // New-epoch takeover: fence the old lease, acquire N+1, and
+        // hand the class to the new epoch's tail the way the launch
+        // path does. The old epoch's uncommitted tail is never
+        // adoptable at the new epoch.
+        plc.fence(&scope, lease1.epoch).unwrap();
+        let lease2 = plc.acquire(&scope).unwrap();
+        assert_eq!(lease2.epoch.0, 2, "takeover must mint a new epoch");
+        wal.start(&scope, lease2.epoch.0, base1.seq);
+        actor
+            .active
+            .as_mut()
+            .unwrap()
+            .leases
+            .first_mut()
+            .unwrap()
+            .epoch = lease2.epoch;
+
+        // ONE replicator tick after the takeover. The immediate
+        // request must force this tick to commit a fresh baseline
+        // under the new epoch; a regression would leave the periodic
+        // beat an hour out and no baseline would be committed here.
+        actor.service_do_snapshots();
+        assert!(
+            actor.do_snap_in_flight.is_none(),
+            "synchronous test context commits inline"
+        );
+        let base2 = plc
+            .snapshot_ref(&scope)
+            .unwrap()
+            .expect("takeover baseline committed within one tick");
+        assert_eq!(base2.epoch, 2, "baseline belongs to the new epoch");
+        assert!(
+            base2.seq >= base1.seq,
+            "new baseline must not regress the committed label"
+        );
+        assert!(
+            !wal.take_needs_baseline(&scope.class_key),
+            "the takeover baseline covers the new epoch's tail"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
