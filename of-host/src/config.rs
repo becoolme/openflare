@@ -1276,9 +1276,16 @@ pub struct SupervisorConfig {
     /// Restart backoff base.
     #[serde(default = "default_backoff_base_ms")]
     pub backoff_base_ms: u64,
-    /// Restart backoff cap.
+    /// Restart backoff cap. Delays are full-jitter draws in
+    /// `[0, min(backoffMaxMs, backoffBaseMs * 2^n)]` (issue #401), so
+    /// the cap is the widest relaunch spread a crash loop reaches.
     #[serde(default = "default_backoff_max_ms")]
     pub backoff_max_ms: u64,
+    /// Issue #401: host-wide cap on concurrent generation launches
+    /// (initial boots, crash restarts, generation switches). Wake
+    /// launches keep the `[scaleToZero] maxConcurrentWakes` cap.
+    #[serde(default = "default_max_concurrent_launches")]
+    pub max_concurrent_launches: usize,
     /// Rolling failure window.
     #[serde(default = "default_fail_window_ms")]
     pub fail_window_ms: u64,
@@ -1370,12 +1377,18 @@ fn default_backoff_base_ms() -> u64 {
     100
 }
 fn default_backoff_max_ms() -> u64 {
-    5_000
+    // Issue #401: repeated crashes back off to a 30 s ceiling (from
+    // 5 s) so correlated-failure relaunch waves spread over seconds
+    // instead of landing within one 5 s window round after round.
+    30_000
+}
+fn default_max_concurrent_launches() -> usize {
+    8
 }
 fn default_fail_window_ms() -> u64 {
     // T27/N0: must satisfy failThreshold*(readyTimeout+backoffMax)
-    // — 5×(10s+5s)=75s → 90s default keeps the stock config valid.
-    90_000
+    // — 5×(10s+30s)=200s → 240s default keeps the stock config valid.
+    240_000
 }
 fn default_fail_threshold() -> usize {
     5
@@ -1422,6 +1435,7 @@ impl Default for SupervisorConfig {
             kill_grace_ms: default_kill_grace_ms(),
             backoff_base_ms: default_backoff_base_ms(),
             backoff_max_ms: default_backoff_max_ms(),
+            max_concurrent_launches: default_max_concurrent_launches(),
             fail_window_ms: default_fail_window_ms(),
             fail_threshold: default_fail_threshold(),
             circuit_cooldown_ms: default_cooldown_ms(),
@@ -1464,6 +1478,14 @@ impl SupervisorConfig {
         if self.do_switch_wait_until_grace_ms > 30_000 {
             return Err(ConfigError::Invalid(
                 "supervisor.doSwitchWaitUntilGraceMs must be <= 30000",
+            ));
+        }
+        // Issue #401: the host-wide launch cap mirrors the wake cap
+        // bounds — 0 would silently uncap every launch cause, >256
+        // concurrent workerd spawns is never a sane host bound.
+        if self.max_concurrent_launches == 0 || self.max_concurrent_launches > 256 {
+            return Err(ConfigError::Invalid(
+                "supervisor.maxConcurrentLaunches must be in 1..=256",
             ));
         }
         // MIG-17: bounded fan-out — 0 would serialize nothing (it is
@@ -1542,6 +1564,14 @@ impl SupervisorConfig {
                     + Duration::from_secs(5),
             ),
             scale_to_zero: None,
+            // Issue #401: ONE shared launch coordinator for the whole
+            // host. The queue bound is effectively unbounded (one
+            // entry per tenant actor); queued launches poll rather
+            // than fail, unlike wakes which deadline out.
+            launch_coordinator: Some(crate::hibernate::LaunchCoordinator::new(
+                self.max_concurrent_launches,
+                usize::MAX,
+            )),
             do_liveness: self
                 .do_liveness_max_stall_ms
                 .map(|ms| crate::supervisor::DoLiveness {
@@ -4360,6 +4390,48 @@ mod tests {
                 "{grace}/{hold}: {e}"
             );
         }
+    }
+
+    /// Issue #401: the stock supervisor defaults carry the wider
+    /// restart envelope — 30 s backoff cap, a failure window that
+    /// still satisfies the T27/N0 circuit bound, and a host-wide
+    /// launch cap of 8 built into `params()`. Out-of-range launch
+    /// caps fail validation closed.
+    #[test]
+    fn supervisor_launch_and_backoff_defaults() {
+        let d = SupervisorConfig::default();
+        assert_eq!(d.backoff_base_ms, 100);
+        assert_eq!(d.backoff_max_ms, 30_000, "wider crash-retry ceiling");
+        assert_eq!(d.max_concurrent_launches, 8);
+        // T27/N0 invariant at the defaults:
+        // failThreshold*(readyTimeout+backoffMax) <= failWindowMs.
+        let need = d.fail_threshold as u64 * (d.ready_timeout_ms + d.backoff_max_ms);
+        assert!(need <= d.fail_window_ms, "defaults must validate: {need}");
+        d.validate().unwrap();
+        let params = d.params();
+        assert_eq!(
+            params.backoff,
+            (Duration::from_millis(100), Duration::from_secs(30))
+        );
+        let coord = params.launch_coordinator.expect("params build the cap");
+        assert_eq!(coord.active(), 0);
+        // The params-level default (tests/embedders) stays uncapped.
+        assert!(crate::supervisor::SupervisorParams::default()
+            .launch_coordinator
+            .is_none());
+
+        for bad in [
+            "maxConcurrentLaunches = 0\n",
+            "maxConcurrentLaunches = 257\n",
+        ] {
+            let parsed: SupervisorConfig = toml::from_str(bad).unwrap();
+            let e = parsed.validate().unwrap_err().to_string();
+            assert!(e.contains("maxConcurrentLaunches"), "{bad}: {e}");
+        }
+        let parsed: SupervisorConfig = toml::from_str("maxConcurrentLaunches = 1\n").unwrap();
+        parsed.validate().unwrap();
+        // snake_case is rejected, not ignored.
+        assert!(toml::from_str::<SupervisorConfig>("max_concurrent_launches = 4\n").is_err());
     }
 
     /// MIG-14: the operator surface can never carry `internalTcpAllow` —

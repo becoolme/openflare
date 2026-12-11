@@ -79,8 +79,8 @@ jitterMs = 30000
 [supervisor]
 readyTimeoutMs = 10000
 # T27/N0: must satisfy failThreshold*(readyTimeoutMs+backoffMaxMs)
-# — defaults 5×(10s+5s)=75s → 90s window.
-failWindowMs = 90000
+# — defaults 5×(10s+30s)=200s → 240s window.
+failWindowMs = 240000
 
 # C1: per-tenant Cache API — every tenant worker gets
 # `cacheApiOutbound` bound to `<workDir>/cache/<seg(tenant)>.sock`

@@ -327,20 +327,20 @@ fn circuit_bounds_are_validated_at_load() {
             1,
         )
         .replacen(
-            "failWindowMs = 90000",
+            "failWindowMs = 240000",
             &format!("failWindowMs = {window_ms}"),
             1,
         )
     };
 
-    // 90s window satisfies the bound: 5×(10s+5s)=75s ≤ 90s.
-    let ok = write(&root, "ok.toml", &with_bounds(10_000, 90_000));
+    // 240s window satisfies the bound at the default 30s backoff cap:
+    // 5×(10s+30s)=200s ≤ 240s.
+    let ok = write(&root, "ok.toml", &with_bounds(10_000, 240_000));
     HostConfig::load(&ok).expect("default-comparable bounds validate");
 
-    // readyTimeoutMs ≥ ~13s: 5×(13s+5s)=90s… use 15s → 5×20s=100s
-    // > 90s — the circuit can never trip (T26 self-check: launch
-    // cycles exceed the window).
-    let bad = write(&root, "bad.toml", &with_bounds(15_000, 90_000));
+    // readyTimeoutMs = 20s → 5×(20s+30s)=250s > 240s — the circuit
+    // can never trip (T26 self-check: launch cycles exceed the window).
+    let bad = write(&root, "bad.toml", &with_bounds(20_000, 240_000));
     let err = HostConfig::load(&bad).unwrap_err().to_string();
     assert!(err.contains("failThreshold"), "{err}");
     assert!(err.contains("failWindowMs"), "{err}");

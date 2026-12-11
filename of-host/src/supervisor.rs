@@ -37,9 +37,11 @@ pub struct SupervisorParams {
     pub probe_timeout: Duration,
     /// SIGTERM→SIGKILL escalation grace (default 5 s).
     pub kill_grace: Duration,
-    /// Restart backoff bounds `(base, max)` (default 100 ms–5 s).
+    /// Restart backoff bounds `(base, max)` (default 100 ms–30 s);
+    /// delays are full-jitter draws in `[0, min(max, base * 2^n)]`.
     pub backoff: (Duration, Duration),
-    /// Rolling failure window (default 60 s).
+    /// Rolling failure window (default 240 s, sized so
+    /// `fail_threshold * (ready_timeout + backoff_max)` fits inside).
     pub fail_window: Duration,
     /// Failures inside the window that open the circuit (default 5).
     pub fail_threshold: usize,
@@ -102,6 +104,14 @@ pub struct SupervisorParams {
     /// snapshot / desired spec). `None` (default) = feature OFF — the
     /// supervisor behaves byte-for-byte as before.
     pub scale_to_zero: Option<crate::hibernate::ScaleToZero>,
+    /// Issue #401: host-wide cap on concurrent generation LAUNCHES
+    /// (initial boots, crash restarts, generation switches), shared
+    /// by every tenant actor on the host. `None` (default) = uncapped
+    /// (tests/embedders); the production binary always builds one
+    /// from `supervisor.maxConcurrentLaunches`. Scale-to-zero wakes
+    /// keep their own `scale_to_zero.coordinator` cap and are exempt
+    /// here (already admitted there).
+    pub launch_coordinator: Option<Arc<crate::hibernate::LaunchCoordinator>>,
     /// DO failover stage 4a: liveness watchdog for placement leases.
     /// `None` (default) = OFF, the renew path is unchanged. See
     /// [`DoLiveness`].
@@ -139,8 +149,8 @@ impl Default for SupervisorParams {
             ready_timeout: Duration::from_secs(10),
             probe_timeout: Duration::from_secs(2),
             kill_grace: Duration::from_secs(5),
-            backoff: (Duration::from_millis(100), Duration::from_secs(5)),
-            fail_window: Duration::from_secs(60),
+            backoff: (Duration::from_millis(100), Duration::from_secs(30)),
+            fail_window: Duration::from_secs(240),
             fail_threshold: 5,
             circuit_cooldown: Duration::from_secs(30),
             drain_timeout: Duration::from_secs(30),
@@ -153,6 +163,7 @@ impl Default for SupervisorParams {
             prewarm_ttl: Duration::from_secs(20),
             do_pipeline: crate::do_switch_pipeline::PipeCfg::default(),
             scale_to_zero: None,
+            launch_coordinator: None,
             do_liveness: None,
         }
     }
@@ -1809,6 +1820,9 @@ const WARM_WATCH_INTERVAL: Duration = Duration::from_millis(200);
 /// long instead of each starting another launch (bounds relaunch
 /// storms against a tenant that cannot start).
 const WAKE_FAIL_COOLDOWN: Duration = Duration::from_secs(5);
+/// Issue #401: bounded re-check cadence for a launch queued behind
+/// the host-wide launch cap (backstop to the coordinator notify).
+const LAUNCH_ADMISSION_POLL: Duration = Duration::from_millis(100);
 
 /// MIG-12: cap on the bytes the waitUntil probe will buffer.
 const WU_PROBE_MAX_BYTES: usize = 16384;
@@ -2129,18 +2143,10 @@ impl Default for SupervisorDeps {
             gen_counter: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             placement: Arc::new(crate::do_placement::LocalPlacement),
             do_snap: None,
-            jitter: Arc::new(|max| {
-                if max == 0 {
-                    return 0;
-                }
-                // Time-derived jitter — enough to decohere restart storms
-                // across tenants without a crypto RNG dependency.
-                let nanos = std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map(|d| d.subsec_nanos() as u64)
-                    .unwrap_or(0);
-                nanos % (max + 1)
-            }),
+            // Kernel RNG (`/dev/urandom` + decorrelated fallback, see
+            // `backoff::random_below`) — the previous clock-derived
+            // source correlated tenants retrying in the same instant.
+            jitter: Arc::new(crate::backoff::random_below),
             wf_tomb_dir: std::path::PathBuf::new(),
             cache: None,
             ae: None,
@@ -2251,6 +2257,10 @@ pub fn spawn_supervisor(
         runaway_breaker_pending: false,
         fenced_log: (None, Duration::from_secs(5)),
         s2z: params.scale_to_zero.clone(),
+        launch_coordinator: params.launch_coordinator.clone(),
+        launch_permit: None,
+        launch_waiting: false,
+        launch_notify: Arc::new(Notify::new()),
         ready_since: Instant::now(),
         hib_next_eval: Instant::now(),
         hib_backoff: Default::default(),
@@ -2315,6 +2325,19 @@ struct Actor {
     /// non-empty and deferred; the reap service re-drives it once
     /// the last dying child is reaped.
     launch_deferred: bool,
+    /// Issue #401: host-wide launch admission (shared across actors
+    /// on one host). `None` = uncapped.
+    launch_coordinator: Option<Arc<crate::hibernate::LaunchCoordinator>>,
+    /// Permit for the in-flight launch attempt, held from admission
+    /// (`start_pending_launch`) until the attempt resolves (install,
+    /// launch failure, or abort) — released in exactly those three
+    /// places (`install_gen`, `on_launch_failed`, `abort_pending`).
+    launch_permit: Option<crate::hibernate::LaunchPermit>,
+    /// The attempt is queued behind the host launch cap; `on_tick`
+    /// (poll cadence in `next_wake`) and `launch_notify` re-drive it.
+    launch_waiting: bool,
+    /// Per-actor notify registered with the launch coordinator queue.
+    launch_notify: Arc<Notify>,
     seq: u64,
     cooldown_until: Option<Instant>,
     half_open: bool,
@@ -2607,6 +2630,11 @@ impl Drop for Actor {
                 .wake
                 .complete_current(Err(crate::hibernate::WakeError::Failed("tenant-gone")));
         }
+        // Issue #401: withdraw a queued launch-admission slot (the
+        // held permit, if any, frees with the field drop below).
+        if let Some(c) = &self.launch_coordinator {
+            c.cancel(&self.tenant_id);
+        }
         if let Some(ctx) = &self.preflight {
             ctx.cancel.store(true, Ordering::SeqCst);
         }
@@ -2709,6 +2737,12 @@ impl Actor {
                 }
                 _ = self.runtime.wake.notify.notified() => {
                     self.service_wake();
+                }
+                // Issue #401: a launch slot may have freed — re-drive
+                // a queued launch (the tick poll in `next_wake` is the
+                // backstop if this notification races the select).
+                _ = self.launch_notify.notified() => {
+                    self.drive_queued_launch();
                 }
                 _ = self.runtime.do_freeze_notify.notified() => {
                     self.service_do_freeze();
@@ -2898,8 +2932,103 @@ impl Actor {
         }
     }
 
-    fn jitter(&self) -> u64 {
-        (self.deps.jitter)(1_000)
+    /// Issue #401: next restart delay with FULL jitter proportional
+    /// to the current ceiling — the draw bound is this attempt's
+    /// ceiling (`[0, min(max, base * 2^n)]` ms), not a fixed 1 s
+    /// additive window. The injected source answers `0..=max`.
+    fn next_backoff_delay(&mut self) -> Duration {
+        let ceiling_ms = self.backoff.ceiling().as_millis().min(u64::MAX as u128) as u64;
+        let draw = (self.deps.jitter)(ceiling_ms);
+        self.backoff.next_delay(draw)
+    }
+
+    /// Issue #401: host-wide launch admission. `true` = the caller
+    /// may proceed with the launch attempt (permit held in
+    /// `launch_permit`, or already admitted via a wake permit, or no
+    /// coordinator configured). `false` = queued behind the cap; the
+    /// attempt retries from `on_tick`/`launch_notify`.
+    fn admit_launch(&mut self) -> bool {
+        use crate::hibernate::LaunchAdmission;
+        if self.launch_permit.is_some()
+            || self.wake_run.as_ref().is_some_and(|w| w.permit.is_some())
+        {
+            self.launch_waiting = false;
+            return true;
+        }
+        let Some(coord) = self.launch_coordinator.clone() else {
+            return true;
+        };
+        match coord.request(&self.tenant_id, &self.launch_notify) {
+            LaunchAdmission::Granted(permit) => {
+                self.launch_permit = Some(permit);
+                self.launch_waiting = false;
+                crate::metrics::registry().inc(
+                    "of_host_launch_admission_total",
+                    &[("outcome", "granted")],
+                    1.0,
+                );
+                true
+            }
+            // Rejected (finite queue full) waits exactly like Queued:
+            // a launch has no caller deadline to fail — only wakes do.
+            LaunchAdmission::Queued | LaunchAdmission::Rejected => {
+                if !self.launch_waiting {
+                    crate::metrics::registry().inc(
+                        "of_host_launch_admission_total",
+                        &[("outcome", "queued")],
+                        1.0,
+                    );
+                    tracing::info!(
+                        tenant = %self.tenant_id,
+                        active = coord.active(),
+                        queued = coord.queued(),
+                        "launch queued behind host-wide launch cap"
+                    );
+                }
+                self.launch_waiting = true;
+                false
+            }
+        }
+    }
+
+    /// Release the launch permit (attempt resolved: installed,
+    /// failed, or aborted). Dropping notifies the queue head.
+    fn release_launch_permit(&mut self) {
+        self.launch_permit = None;
+    }
+
+    /// Issue #401: re-drive a launch queued behind the host cap ONLY
+    /// from states that own a launch, and only once no backoff retry
+    /// is still counting down (a crash while a switch was queued
+    /// arms `retry_at`; the tick retry branch owns that relaunch).
+    /// `CircuitOpen` keeps its queue slot for the cooldown-end
+    /// driver; asleep/draining states abandon it — their owning
+    /// drivers (wake, drain) never launch from this path.
+    fn drive_queued_launch(&mut self) {
+        if !self.launch_waiting {
+            return;
+        }
+        match self.state {
+            TenantState::Starting
+            | TenantState::Ready
+            | TenantState::SwitchFailed
+            | TenantState::Waking => {
+                let now = Instant::now();
+                if self.retry_at.is_none_or(|t| now >= t) {
+                    self.start_pending_launch(false);
+                }
+            }
+            TenantState::CircuitOpen | TenantState::Crashed => {}
+            TenantState::Hibernating
+            | TenantState::Hibernated
+            | TenantState::Draining
+            | TenantState::Stopped => {
+                self.launch_waiting = false;
+                if let Some(c) = &self.launch_coordinator {
+                    c.cancel(&self.tenant_id);
+                }
+            }
+        }
     }
 
     // ---- commands ----
@@ -3594,6 +3723,9 @@ impl Actor {
     }
 
     fn install_gen(&mut self, gen: PendingGen, launched_for: &str) {
+        // Issue #401: the attempt resolved (installed below, or
+        // killed as unwanted) — free its launch slot either way.
+        self.release_launch_permit();
         // Wanted iff the CURRENT desired still equals the desired this
         // attempt was launched for — a retry's reassembled spec may
         // carry a different stamp than `desired_spec` (T13/H2).
@@ -3909,6 +4041,10 @@ impl Actor {
     }
 
     fn on_launch_failed(&mut self, failure: SpawnFailure) {
+        // Issue #401: the attempt resolved — free its launch slot
+        // before any retry/cooldown wait so backing-off tenants do
+        // not hog the host launch cap.
+        self.release_launch_permit();
         let now = Instant::now();
         self.runtime
             .stats
@@ -4046,7 +4182,7 @@ impl Actor {
                 }
                 return;
             }
-            self.retry_at = Some(now + self.backoff.next_delay(self.jitter()));
+            self.retry_at = Some(now + self.next_backoff_delay());
             self.transit(Transition::LaunchFailed);
             match &failure.detail {
                 Some(detail) => tracing::warn!(
@@ -4098,10 +4234,10 @@ impl Actor {
             // land in Crashed with the same backoff retry, which
             // `on_tick` relaunches from.
             self.transit(Transition::Crash);
-            self.retry_at = Some(now + self.backoff.next_delay(self.jitter()));
+            self.retry_at = Some(now + self.next_backoff_delay());
         } else {
             self.transit(Transition::LaunchFailed);
-            self.retry_at = Some(now + self.backoff.next_delay(self.jitter()));
+            self.retry_at = Some(now + self.next_backoff_delay());
         }
     }
 
@@ -4177,7 +4313,7 @@ impl Actor {
                 self.retry_at = Some(if runaway_exit {
                     now
                 } else {
-                    now + self.backoff.next_delay(self.jitter())
+                    now + self.next_backoff_delay()
                 });
                 tracing::warn!(tenant = %self.tenant_id, gen = id, runaway = runaway_exit, "serving generation crashed");
             }
@@ -4279,6 +4415,10 @@ impl Actor {
         // #409: aborted attempts release their leases (and any
         // deferred launch resumes) only once the reap proof lands.
         self.service_dying_pending();
+        // Issue #401: re-drive a launch queued behind the host cap
+        // (poll cadence from `next_wake`; `launch_notify` usually
+        // wins the race, this is the backstop).
+        self.drive_queued_launch();
         // Scale-to-zero hooks (all inert while `s2z` is None).
         if self.hib.is_some() {
             self.service_hibernate(now);
@@ -5465,6 +5605,12 @@ impl Actor {
             }
         };
         consider(self.next_monitor);
+        // Issue #401: while queued behind the host launch cap, poll
+        // admission at a bounded cadence (the coordinator notify is
+        // the fast path; this guarantees progress if it races).
+        if self.launch_waiting {
+            consider(Instant::now() + LAUNCH_ADMISSION_POLL);
+        }
         // #409: poll the reap proof at the warm-watch cadence while
         // an aborted child is still dying (bounded by the reap
         // service's own timeout, so this never spins forever).
@@ -5568,6 +5714,12 @@ impl Actor {
         if let Some(s) = &self.s2z {
             s.coordinator.cancel(&self.tenant_id);
         }
+        // Issue #401: a draining tenant never launches again — leave
+        // the admission queue (the held permit frees via abort below).
+        self.launch_waiting = false;
+        if let Some(c) = &self.launch_coordinator {
+            c.cancel(&self.tenant_id);
+        }
         self.finish_wake_err(crate::hibernate::WakeError::Failed("tenant-draining"));
         self.desired_spec = None;
         self.retry_at = None;
@@ -5590,6 +5742,9 @@ impl Actor {
     }
 
     fn abort_pending(&mut self) {
+        // Issue #401: the aborted attempt frees its launch slot now;
+        // a superseding launch re-admits through `admit_launch`.
+        self.release_launch_permit();
         // MIG-9: an in-flight preflight is NOT a JoinHandle abort —
         // spawn_blocking ignores it once running. Flip the cancel flag
         // instead: the check's wait loop group-kills + reaps the child
@@ -5787,6 +5942,15 @@ impl Actor {
         let Some(desired_spec) = self.desired_spec.clone() else {
             return;
         };
+        // Issue #401: every launch cause (initial boot, crash
+        // restart, switch, half-open retry) passes the host-wide
+        // launch cap here — before preflight, DO placement and spawn.
+        // Queued attempts re-drive from `on_tick`/`launch_notify`.
+        // Wake launches already hold a wake-coordinator permit and
+        // are exempt inside `admit_launch`.
+        if !self.admit_launch() {
+            return;
+        }
         // MIG-4/MIG-9: initial attempt = the full desired, or the
         // reduced re-assembly when exclusions are already recorded
         // (identical to the old launch_attempt_spec prelude).
@@ -11015,6 +11179,10 @@ mod tests {
             ae_listener: None,
             fenced_log: (None, Duration::from_secs(5)),
             s2z: None,
+            launch_coordinator: params.launch_coordinator.clone(),
+            launch_permit: None,
+            launch_waiting: false,
+            launch_notify: Arc::new(Notify::new()),
             ready_since: Instant::now(),
             hib_next_eval: Instant::now(),
             hib_backoff: Default::default(),
@@ -11028,6 +11196,165 @@ mod tests {
                 .map(crate::hibernate::AutoState::new),
             sleep_until: None,
         }
+    }
+
+    /// Issue #401: the crash/initial launch path is bounded
+    /// host-wide — with a cap of 1, the first tenant's attempt holds
+    /// the only slot, the second tenant queues without spawning, and
+    /// releasing the first attempt (launch failure) admits it. The
+    /// abort path frees the slot the same way.
+    #[tokio::test]
+    async fn launch_admission_caps_concurrent_launches_host_wide() {
+        use crate::hibernate::LaunchCoordinator;
+        let coord = LaunchCoordinator::new(1, usize::MAX);
+        let mk = |tag: &str| {
+            let mut actor = test_actor(SupervisorDeps::default());
+            actor.tenant_id = tag.to_string();
+            actor.launch_coordinator = Some(coord.clone());
+            // Non-capnp config path: no preflight gate, the spawn is
+            // dispatched synchronously into `pending`.
+            let work_dir = actor.desired_spec.as_ref().unwrap().work_dir.clone();
+            actor.desired_spec.as_mut().unwrap().config_path = work_dir.join("config.txt");
+            actor
+        };
+        let mut a = mk("adm-a");
+        let mut b = mk("adm-b");
+
+        a.start_pending_launch(false);
+        assert!(a.launch_permit.is_some(), "first launch admitted");
+        assert!(a.pending.is_some(), "first launch spawned its attempt");
+        assert_eq!(coord.active(), 1);
+
+        b.start_pending_launch(false);
+        assert!(b.launch_permit.is_none(), "second launch not admitted");
+        assert!(b.launch_waiting, "second launch queued behind the cap");
+        assert!(b.pending.is_none(), "queued launch must not spawn");
+        assert_eq!(coord.queued(), 1);
+
+        // The first attempt resolves as failed: slot frees, the
+        // queued tenant is admitted on its next drive.
+        a.on_launch_failed(SpawnFailure {
+            reason: "test",
+            detail: None,
+        });
+        assert!(a.launch_permit.is_none(), "failure releases the slot");
+        assert_eq!(coord.active(), 0);
+        b.start_pending_launch(false);
+        assert!(!b.launch_waiting, "queued launch admitted after release");
+        assert!(b.launch_permit.is_some());
+        assert!(b.pending.is_some(), "admitted launch spawned its attempt");
+        assert_eq!(coord.active(), 1);
+
+        // Abort releases the same slot.
+        b.abort_pending();
+        assert!(b.launch_permit.is_none(), "abort releases the slot");
+        assert_eq!(coord.active(), 0);
+    }
+
+    /// Issue #401: a queued launch must not re-drive once the
+    /// tenant's state has moved on — a crash arming a backoff retry
+    /// or an opened circuit owns the next launch, and an asleep
+    /// tenant abandons its queue slot instead of polling forever.
+    #[tokio::test]
+    async fn queued_launch_redrive_respects_state_and_retry() {
+        use crate::hibernate::LaunchCoordinator;
+        let coord = LaunchCoordinator::new(1, usize::MAX);
+        // Saturate the cap so admission genuinely queues.
+        let _holder = coord.request("other", &Arc::new(Notify::new()));
+        let mut actor = test_actor(SupervisorDeps::default());
+        actor.launch_coordinator = Some(coord.clone());
+        let work_dir = actor.desired_spec.as_ref().unwrap().work_dir.clone();
+        actor.desired_spec.as_mut().unwrap().config_path = work_dir.join("config.txt");
+        actor.start_pending_launch(false);
+        assert!(actor.launch_waiting, "queued behind the cap");
+        assert_eq!(coord.queued(), 1);
+
+        // Backoff retry armed (crash while queued): no early launch.
+        actor.state = TenantState::Crashed;
+        actor.retry_at = Some(Instant::now() + Duration::from_secs(30));
+        actor.drive_queued_launch();
+        assert!(actor.pending.is_none(), "retry countdown must be honored");
+        assert!(actor.launch_waiting, "still queued for the retry driver");
+
+        // Circuit open: slot retained for the cooldown-end driver,
+        // still no launch.
+        actor.state = TenantState::CircuitOpen;
+        actor.retry_at = None;
+        actor.cooldown_until = Some(Instant::now() + Duration::from_secs(30));
+        actor.drive_queued_launch();
+        assert!(
+            actor.pending.is_none(),
+            "circuit-open tenant must not launch"
+        );
+        assert!(actor.launch_waiting, "slot retained across the cooldown");
+
+        // Asleep: abandon the slot (the wake driver re-admits later).
+        actor.state = TenantState::Hibernated;
+        actor.drive_queued_launch();
+        assert!(!actor.launch_waiting, "asleep tenant leaves the queue");
+        assert_eq!(coord.queued(), 0);
+        assert!(actor.pending.is_none());
+    }
+
+    /// Issue #401: a wake launch already admitted by the wake
+    /// coordinator is exempt from the launch coordinator (counted
+    /// there, never double-queued).
+    #[tokio::test]
+    async fn wake_permitted_launch_skips_launch_admission() {
+        use crate::hibernate::{LaunchCoordinator, WakeCoordinator};
+        let coord = LaunchCoordinator::new(1, usize::MAX);
+        let wakes = WakeCoordinator::new(1, 4);
+        let mut actor = test_actor(SupervisorDeps::default());
+        actor.launch_coordinator = Some(coord.clone());
+        // Saturate the launch cap with a foreign permit.
+        let foreign = coord.request("other", &Arc::new(Notify::new()));
+        assert!(matches!(
+            foreign,
+            crate::hibernate::LaunchAdmission::Granted(_)
+        ));
+        let wake_permit = match wakes.request("t", &actor.runtime.wake.notify) {
+            crate::hibernate::WakeAdmission::Granted(p) => p,
+            other => panic!(
+                "wake must be granted: {}",
+                match other {
+                    crate::hibernate::WakeAdmission::Queued => "queued",
+                    crate::hibernate::WakeAdmission::Rejected => "rejected",
+                    crate::hibernate::WakeAdmission::Granted(_) => "granted",
+                }
+            ),
+        };
+        actor.wake_run = Some(WakeRun {
+            flight: 1,
+            source: crate::hibernate::WakeSourceKind::Http,
+            started: Instant::now(),
+            deadline: Instant::now() + Duration::from_secs(30),
+            attempt: 1,
+            permit: Some(wake_permit),
+        });
+        assert!(actor.admit_launch(), "wake-admitted launch proceeds");
+        assert!(actor.launch_permit.is_none(), "no second permit taken");
+        assert_eq!(coord.active(), 1, "only the foreign permit counts");
+    }
+
+    /// Issue #401: the jitter draw bound is the CURRENT backoff
+    /// ceiling (full jitter), not a fixed 1 s window.
+    #[test]
+    fn next_backoff_delay_draws_against_the_current_ceiling() {
+        let seen: Arc<std::sync::Mutex<Vec<u64>>> = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen2 = seen.clone();
+        let deps = SupervisorDeps {
+            jitter: Arc::new(move |max| {
+                seen2.lock().unwrap().push(max);
+                max / 2
+            }),
+            ..Default::default()
+        };
+        let mut actor = test_actor(deps);
+        actor.backoff = RestartBackoff::new(Duration::from_millis(100), Duration::from_secs(30));
+        assert_eq!(actor.next_backoff_delay(), Duration::from_millis(50));
+        assert_eq!(actor.next_backoff_delay(), Duration::from_millis(100));
+        assert_eq!(actor.next_backoff_delay(), Duration::from_millis(200));
+        assert_eq!(*seen.lock().unwrap(), vec![100, 200, 400]);
     }
 
     async fn fake_live_gen(dir: &Path, lease_expiry_ms: u64) -> LiveGen {
