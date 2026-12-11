@@ -14539,6 +14539,78 @@ sleep 10
         assert!(w.join(format!("{keep_key}.wal-replay-pending")).exists());
     }
 
+    /// #418: the wal-replay staging dir (`<key>.wal-replay-tmp`, and
+    /// the legacy per-stem `<key>.wal-replay-{stem}-tmp` shape) is
+    /// class bookkeeping — retained with a declared class, swept with
+    /// a tombstoned one. Before the stage name joined the placement
+    /// name contract it was an unnamed foreign entry the sweep kept
+    /// forever.
+    #[tokio::test]
+    async fn sweep_removes_wal_replay_stage_dir_with_tombstoned_class() {
+        let dir = tmpdir("418-sweep-wal-stage");
+        let tenant_dir = dir.join("do-t");
+        let keep_key = "34".repeat(32);
+        let dead_key = "56".repeat(32);
+        let w = tenant_dir.join("w-live");
+        for key in [&keep_key, &dead_key] {
+            std::fs::create_dir_all(w.join(key)).unwrap();
+            for stage in [
+                format!("{key}.wal-replay-tmp"),
+                format!("{key}.wal-replay-obj1-tmp"),
+            ] {
+                std::fs::create_dir_all(w.join(&stage)).unwrap();
+                std::fs::write(w.join(&stage).join("obj1.sqlite"), b"staged").unwrap();
+            }
+        }
+
+        let mut actor = test_actor(SupervisorDeps::default());
+        let mut live = fake_live_gen(&dir, u64::MAX / 2).await;
+        live.spec.worker_endpoints.insert(
+            "w-live".to_string(),
+            crate::endpoint::WorkerEndpoint::Tcp("127.0.0.1:1".parse().unwrap()),
+        );
+        live.spec.do_storage = Some(crate::spec::DoStorageSpec {
+            tenant_dir: tenant_dir.clone(),
+            worker_classes: std::collections::BTreeMap::from([(
+                "w-live".to_string(),
+                vec![keep_key.clone()],
+            )]),
+            transfer_sources: Default::default(),
+        });
+        actor.active = Some(live);
+        actor.do_tenant_dir = Some(tenant_dir.clone());
+
+        // No tombstone for the undeclared class: its stage dirs are
+        // retained WITH the class dir, as is the declared class's.
+        actor.maybe_sweep_do_dirs();
+        assert!(w.join(format!("{dead_key}.wal-replay-tmp")).exists());
+        assert!(
+            w.join(format!("{dead_key}.wal-replay-obj1-tmp")).exists(),
+            "untombstoned legacy stage is retained with its class"
+        );
+
+        // Tombstone the undeclared class: class dir and both stage
+        // shapes sweep away together; the declared class's stages stay.
+        actor
+            .do_deletions
+            .entry("w-live".to_string())
+            .or_default()
+            .insert(dead_key.clone());
+        actor.maybe_sweep_do_dirs();
+        assert!(!w.join(&dead_key).exists());
+        assert!(
+            !w.join(format!("{dead_key}.wal-replay-tmp")).exists(),
+            "tombstoned class's wal-replay stage dir sweeps with it"
+        );
+        assert!(
+            !w.join(format!("{dead_key}.wal-replay-obj1-tmp")).exists(),
+            "tombstoned class's legacy per-stem stage dir sweeps with it"
+        );
+        assert!(w.join(&keep_key).exists());
+        assert!(w.join(format!("{keep_key}.wal-replay-tmp")).exists());
+        assert!(w.join(format!("{keep_key}.wal-replay-obj1-tmp")).exists());
+    }
+
     /// `on_deletions` merges the tombstone set AND queues the object
     /// prefix into the durable ledger — the tombstone drives BOTH the
     /// local sweep and the object-store purge.

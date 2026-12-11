@@ -193,6 +193,22 @@ pub const REPLAY_PENDING_SUFFIX: &str = ".wal-replay-pending";
 /// download stage. Removed after every attempt; listed here so a
 /// crash leftover sweeps (or is retained) with its class.
 pub const RESTORE_STAGE_SUFFIX: &str = ".restore-tmp";
+/// `<uniqueKey>.wal-replay-tmp` — `do_wal::replay_for_restore`'s
+/// staging dir. Removed after every attempt; listed here so a
+/// crash leftover sweeps (or is retained/moved) with its class
+/// (#418).
+pub const WAL_REPLAY_STAGE_SUFFIX: &str = ".wal-replay-tmp";
+/// Legacy per-stem wal-replay stage infix — stage dirs written
+/// before the stage name became the fixed
+/// [`WAL_REPLAY_STAGE_SUFFIX`] were `<uniqueKey>.wal-replay-{stem}-tmp`.
+/// The stem is variable, so the legacy shape cannot be a fixed
+/// suffix-table entry; [`lease_entry_class_key`] and transfer
+/// sibling discovery recognize it through these constants so
+/// crash leftovers from before the fix still belong to their class.
+pub const WAL_REPLAY_STAGE_LEGACY_INFIX: &str = ".wal-replay-";
+/// Trailing marker of a legacy per-stem wal-replay stage name
+/// (`<uniqueKey>.wal-replay-{stem}-tmp`).
+pub const WAL_REPLAY_STAGE_LEGACY_SUFFIX: &str = "-tmp";
 /// `<uniqueKey>.replaced-bak` — the legacy single-generation name for
 /// a local dir a restore swapped out. Current restores write rotated
 /// `<uniqueKey>.replaced-bak.<epoch>-<ms>` generations; both shapes
@@ -206,9 +222,12 @@ pub const REPLACED_BAK_SUFFIX: &str = ".replaced-bak";
 /// their names from these same constants so naming cannot desync.
 /// MIG-17c: `REPLAY_PENDING_SUFFIX` joined so a marker left behind
 /// sweeps (or is retained) WITH its class instead of orphaning as a
-/// foreign entry.
+/// foreign entry. #418: `WAL_REPLAY_STAGE_SUFFIX` joined for the
+/// same reason — a replay stage dir is class scratch, not a foreign
+/// entry.
 pub const LEASE_FILE_SUFFIXES: &[&str] = &[
     REPLAY_PENDING_SUFFIX,
+    WAL_REPLAY_STAGE_SUFFIX,
     RESTORE_STAGE_SUFFIX,
     REPLACED_BAK_SUFFIX,
     LEASE_EPOCH_SUFFIX,
@@ -220,10 +239,21 @@ pub const LEASE_FILE_SUFFIXES: &[&str] = &[
 /// backups end in a variable `.<epoch>-<ms>` generation label, so they
 /// cannot be represented in the fixed suffix table; their ownership is
 /// resolved here, keeping this function the single name contract.
+/// Legacy per-stem wal-replay stage dirs
+/// (`<uniqueKey>.wal-replay-{stem}-tmp`, #418) are likewise variable;
+/// they are resolved here too. The current fixed stage suffix and
+/// the replay-pending marker fall through to the suffix table.
 pub fn lease_entry_class_key(name: &str) -> &str {
     if let Some((base, backup_tail)) = name.split_once(REPLACED_BAK_SUFFIX) {
         if backup_tail.is_empty() || backup_tail.starts_with('.') {
             return base;
+        }
+    }
+    if let Some((base, stem_tail)) = name.split_once(WAL_REPLAY_STAGE_LEGACY_INFIX) {
+        if let Some(stem) = stem_tail.strip_suffix(WAL_REPLAY_STAGE_LEGACY_SUFFIX) {
+            if !stem.is_empty() {
+                return base;
+            }
         }
     }
     LEASE_FILE_SUFFIXES
@@ -323,6 +353,26 @@ mod tests {
         // retains/removes it WITH the class.
         assert_eq!(lease_entry_class_key(&format!("{k}.wal-replay-pending")), k);
         assert_eq!(lease_entry_class_key(&format!("{k}.restore-tmp")), k);
+        // #418: the wal-replay staging dir maps back to its class so a
+        // crash leftover sweeps / transfers with the class instead of
+        // leaking as a foreign entry. The fixed stage name is a plain
+        // suffix; pre-fix per-stem stage names are legacy variable
+        // names resolved by the same single name contract.
+        assert_eq!(lease_entry_class_key(&format!("{k}.wal-replay-tmp")), k);
+        assert_eq!(
+            lease_entry_class_key(&format!("{k}.wal-replay-main-tmp")),
+            k,
+            "legacy per-stem wal-replay stage maps to its class"
+        );
+        assert_eq!(
+            lease_entry_class_key(&format!("{k}.wal-replay-other-stem-tmp")),
+            k
+        );
+        assert_eq!(
+            lease_entry_class_key(&format!("{k}.wal-replay--tmp")),
+            format!("{k}.wal-replay--tmp"),
+            "an empty-stem stage-like name is not a stage dir"
+        );
         assert_eq!(lease_entry_class_key(&format!("{k}.replaced-bak")), k);
         assert_eq!(
             lease_entry_class_key(&format!("{k}.replaced-bak.2-1700000000000")),
