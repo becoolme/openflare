@@ -86,6 +86,43 @@ Tenant and version attribution are done **by the control plane** from the
 worker row; the cell neither sends nor knows team ids. `cpuMs` is omitted
 (per-worker CPU needs a workerd-side export, see limitations).
 
+## Durable Object usage (host-collected)
+
+Separately from the meter batch above, `of-host` collects the Durable
+Object counters the platform wrapper reports per generation (#462) at
+`GET /of/do-usage` on the private `of-wu-probe` socket:
+
+- The supervisor polls the active generation every 30 s (first poll
+  right after install) and folds one final snapshot before SIGTERM:
+  bundled into the waitUntil drain probe verdicts, or a standalone
+  probe when the waitUntil grace is disabled. Hibernation commits go
+  through the same drain path.
+- Folding is per generation: only the delta since that process's
+  previous snapshot is added to the tenant's cumulative totals, so a
+  generation switch neither loses the old generation's final counts
+  nor counts them twice. Values are monotonic within one host
+  process; a host restart resets them.
+- Published on the introspect endpoint as `InstancesView.usage`:
+  `{processStartedAtMs, workers: {workerId: {className: counters}}}`
+  for the queried worker, counters in the probe's shape (SQL rows
+  exact, KV rows estimated, `alarmRowsWritten`, requests by kind).
+  Consumers detect a host restart by `processStartedAtMs` changing;
+  a generation switch changes neither it nor the totals.
+- Prometheus (labels `tenant`, `worker`, `class`):
+  `of_host_do_rows_read_total` (SQL read + KV read estimate),
+  `of_host_do_rows_written_total` (SQL written + KV write estimate +
+  `setAlarm` rows), `of_host_do_requests_total{kind}` (`http`, `rpc`,
+  `alarm`, `wsUpgrade`, `wsMessagesIn`), and
+  `of_host_do_usage_probe_failures_total{kind}` (`poll`, `final`) for
+  probes that failed while last-known totals were kept.
+
+Limits: counts accrued after the last successful poll are lost when
+a generation crashes or is SIGKILLed at its drain deadline;
+`deleteAllCalls` has no known row count and is reported only on the
+introspect view; no active-seconds (duration) counter exists yet --
+the probe carries no per-class activity signal. The cell controller
+does not consume `InstancesView.usage` yet.
+
 ## Delivery semantics
 
 - **Commit-on-push**: the previous sample and `seq` advance only after the
