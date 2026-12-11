@@ -405,6 +405,11 @@ pub fn public_tcp_plan(assignment: &Assignment) -> (Vec<PublicTcpEntry>, Vec<Pub
     let mut host_ports = BTreeSet::new();
     for tenant in &assignment.tenants {
         for c in &tenant.standalone_containers {
+            // A stopped container keeps its exposures configured but
+            // renders no active listeners while it is stopped.
+            if c.stopped {
+                continue;
+            }
             let mut exposed = BTreeSet::new();
             for e in &c.public_tcp {
                 let reason = if let Some(reason) = e.entry_error(&c.ports) {
@@ -474,6 +479,7 @@ pub(crate) mod tests {
             volumes: vec![],
             restart_policy: RestartPolicy::Always,
             readonly_rootfs: false,
+            stopped: false,
         }
     }
 

@@ -18,6 +18,9 @@
 //! - a tenant absent from the assignment, or a container absent from its
 //!   tenant, has its instances and sockets removed; its volumes are retained.
 //!   Only a `containerDeletions` entry with a `volumeId` purges a volume.
+//! - a container present with `stopped: true` has every replica retired
+//!   and none restarted, but stays in desired state (volumes retained)
+//!   until a later spec without `stopped` starts the same deployment.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::{Ipv4Addr, SocketAddrV4};
@@ -514,9 +517,14 @@ impl<D: DockerApi, F: FirewallApi, P: Prober> Runner<D, F, P> {
         }
 
         // 3. Supervise existing instances (exits, restarts, health).
+        //    Stopped containers are skipped: supervision must never
+        //    restart an instance the stopped desired state is retiring.
         let keys: Vec<Key> = self.containers.keys().cloned().collect();
         for key in &keys {
             if self.held(key) {
+                continue;
+            }
+            if desired.get(key).is_some_and(|spec| spec.stopped) {
                 continue;
             }
             self.supervise(key, now).await;
@@ -1274,6 +1282,23 @@ impl<D: DockerApi, F: FirewallApi, P: Prober> Runner<D, F, P> {
     ) {
         let _ = net_egress;
         let mut state = self.containers.remove(key).unwrap_or_default();
+        if spec.stopped {
+            // Stopped desired state: converge to zero instances and
+            // keep the spec (volumes retained) until it is started
+            // again. Unlike disappearance this is not teardown — the
+            // state entry stays so status keeps reporting the
+            // container. No fingerprint, image pull or secret is
+            // needed to stay stopped.
+            self.proxy
+                .retain_container(&key.0, &key.1, &BTreeSet::new());
+            for instance in std::mem::take(&mut state.instances) {
+                self.retire(&instance).await;
+            }
+            state.host_migration = None;
+            state.error = None;
+            self.containers.insert(key.clone(), state);
+            return;
+        }
         let target = match self.target_fingerprint(&key.0, spec) {
             Ok(target) => target,
             Err(error) => {
@@ -1882,6 +1907,7 @@ impl<D: DockerApi, F: FirewallApi, P: Prober> Runner<D, F, P> {
                     deployment_id: spec.deployment_id.clone(),
                     desired_replicas: spec.replicas,
                     ready_replicas: ready,
+                    stopped: spec.stopped,
                     error: state.and_then(|s| s.error.clone()),
                     instances,
                     public_tcp: exposures.remove(key).unwrap_or_default(),
@@ -2953,6 +2979,94 @@ mod tests {
         h.tick(Duration::ZERO).await;
         let bytes = std::fs::read(map_dir.path().join(PUBLIC_TCP_MAP_FILE)).unwrap();
         assert!(PublicTcpMap::parse(&bytes).unwrap().entries.is_empty());
+    }
+
+    #[tokio::test]
+    async fn stopped_container_retires_instances_and_start_restores_same_deployment() {
+        let mut h = Harness::new();
+        let mut spec = with_volume(container("c1", "d1"));
+        h.runner
+            .set_assignment(assignment(vec![spec.clone()]), Inputs::default());
+        h.tick(Duration::ZERO).await;
+        assert_eq!(live_containers(&h, "c1").len(), 1);
+        let volumes_before: Vec<String> = h.docker.state().volumes.keys().cloned().collect();
+        assert!(
+            !volumes_before.is_empty(),
+            "volume container created its volume"
+        );
+
+        spec.stopped = true;
+        h.runner
+            .set_assignment(assignment(vec![spec.clone()]), Inputs::default());
+        h.tick(Duration::ZERO).await;
+        assert!(
+            live_containers(&h, "c1").is_empty(),
+            "stopped replicas are retired"
+        );
+        assert!(h.backends("c1").is_empty(), "no backend while stopped");
+        let volumes_after: Vec<String> = h.docker.state().volumes.keys().cloned().collect();
+        assert_eq!(volumes_after, volumes_before, "volumes are retained");
+        let status = status_json(&h);
+        let entry = &status["containers"][0];
+        assert_eq!(entry["containerId"], "c1");
+        assert_eq!(entry["deploymentId"], "d1");
+        assert_eq!(entry["stopped"], true);
+        assert_eq!(entry["readyReplicas"], 0);
+        assert_eq!(entry["desiredReplicas"], 1);
+        assert!(entry["instances"].as_array().unwrap().is_empty());
+
+        // Staying stopped never starts a replacement.
+        let calls = h.tick(Duration::from_secs(30)).await;
+        assert_eq!(count_calls(&calls, "create ofc-"), 0, "{calls:?}");
+        assert!(live_containers(&h, "c1").is_empty());
+
+        // Starting again restores the same deployment.
+        spec.stopped = false;
+        h.runner
+            .set_assignment(assignment(vec![spec]), Inputs::default());
+        h.tick(Duration::ZERO).await;
+        assert_eq!(live_containers(&h, "c1").len(), 1);
+        let status = status_json(&h);
+        assert!(status["containers"][0].get("stopped").is_none());
+    }
+
+    #[tokio::test]
+    async fn stopped_container_renders_no_public_tcp_listeners() {
+        use crate::standalone::model::{PortDesired, PortProtocol, PublicTcpDesired};
+        use crate::standalone::public_tcp::PUBLIC_TCP_MAP_FILE;
+        let map_dir = tempfile::tempdir().unwrap();
+        let (dir, file) = {
+            let status_file = map_dir.path().join("ingress-status.json");
+            (map_dir.path().to_path_buf(), status_file)
+        };
+        let mut h = Harness::with_config(|config| {
+            config.public_tcp_dir = Some(dir);
+            config.public_tcp_status_file = Some(file);
+        });
+        let mut pg = container("c1", "d1");
+        pg.ports.push(PortDesired {
+            name: "pg".into(),
+            container_port: 5432,
+            protocol: PortProtocol::Tcp,
+        });
+        pg.public_tcp = vec![PublicTcpDesired {
+            port_name: "pg".into(),
+            host_port: 20000,
+            allow_cidrs: vec!["0.0.0.0/0".into()],
+        }];
+        pg.stopped = true;
+        h.runner
+            .set_assignment(assignment(vec![pg]), Inputs::default());
+        h.tick(Duration::ZERO).await;
+
+        let bytes = std::fs::read(map_dir.path().join(PUBLIC_TCP_MAP_FILE)).unwrap();
+        assert!(
+            PublicTcpMap::parse(&bytes).unwrap().entries.is_empty(),
+            "stopped containers render no public TCP listeners"
+        );
+        let status = status_json(&h);
+        assert!(status["containers"][0].get("publicTcp").is_none());
+        assert!(live_containers(&h, "c1").is_empty());
     }
 
     #[tokio::test]

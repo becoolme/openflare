@@ -1,7 +1,7 @@
 {
   "schemaVersion": 1,
   "source": "snapshot-protocol/src/compute_desired.rs",
-  "sourceSha256": "a3db38edad77c2f8a00bd28bf985dc0a1cdddc5d6d83188fd9566a12e753c647",
+  "sourceSha256": "5d422f2c16364f5a77c02c37f50230ec23556ed30595c1428914d4598a38bf24",
   "structs": [
     {
       "name": "AiBinding",
@@ -2562,6 +2562,21 @@
             "denyUnknownFields": false,
             "tag": null
           }
+        },
+        {
+          "name": "stopped",
+          "wireName": "stopped",
+          "type": "bool",
+          "optional": false,
+          "serde": {
+            "renames": [],
+            "defaults": true,
+            "skipSerializingIf": [
+              "is_false"
+            ],
+            "denyUnknownFields": false,
+            "tag": null
+          }
         }
       ]
     },
@@ -3448,6 +3463,7 @@
           "Vec::is_empty",
           "Option::is_none",
           "Vec::is_empty",
+          "is_false",
           "is_false",
           "Option::is_none",
           "Option::is_none",

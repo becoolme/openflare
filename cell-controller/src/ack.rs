@@ -386,6 +386,12 @@ pub struct AckCapabilities {
     /// generation advertises the fixed command templates. Omitted while false.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub container_exec: bool,
+    /// `StandaloneContainerDesired.stopped` is understood: the runner
+    /// converges stopped containers to zero instances without removing
+    /// them from desired state. Rides with `standaloneContainers` in
+    /// this generation. Omitted while false (rolling upgrade).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub container_stopped_state: bool,
 }
 
 /// `standaloneContainersPublicTcp` capability body.
@@ -708,7 +714,7 @@ mod tests {
             address: "203.0.113.10".into(),
             port_range: [20000, 20999],
         });
-        report.capabilities = Some(capabilities);
+        report.capabilities = Some(capabilities.clone());
         let wire = serde_json::to_value(&report).unwrap();
         assert_eq!(
             wire["capabilities"]["containerTcpPorts"],
@@ -717,6 +723,15 @@ mod tests {
         assert_eq!(
             wire["capabilities"]["standaloneContainersPublicTcp"],
             serde_json::json!({"address": "203.0.113.10", "portRange": [20000, 20999]})
+        );
+        assert!(wire["capabilities"].get("containerStoppedState").is_none());
+
+        capabilities.container_stopped_state = true;
+        report.capabilities = Some(capabilities);
+        let wire = serde_json::to_value(&report).unwrap();
+        assert_eq!(
+            wire["capabilities"]["containerStoppedState"],
+            serde_json::json!(true)
         );
     }
 
