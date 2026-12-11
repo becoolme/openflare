@@ -179,6 +179,28 @@ pub trait DoPlacement: Send + Sync {
     ) -> Result<(), PlacementError> {
         Ok(())
     }
+
+    /// #417: undo a `claim_writer` stamped by an attempt that will
+    /// not launch. The phase-2 fan-out claims classes concurrently,
+    /// so a sibling's refusal can leave several classes already
+    /// stamped; the launch as a whole is then refused and every
+    /// landed claim must be restored to `previous` — the epoch of
+    /// the last holder that actually wrote — or `writer_epoch` would
+    /// name an epoch that never opened the class dir (breaking the
+    /// `transfer_baseline_ok` identity `snap.epoch == writer_epoch`).
+    /// Impls must only roll back a record still naming this holder at
+    /// `epoch` and still carrying `epoch` as `writer_epoch`; anything
+    /// else (a later writer, an already-rolled-back record) is left
+    /// untouched. Idempotent. Default no-op: non-authoritative
+    /// placements keep no durable record.
+    fn rollback_writer_claim(
+        &self,
+        _scope: &PlacementScope,
+        _epoch: PlacementEpoch,
+        _previous: u64,
+    ) -> Result<(), PlacementError> {
+        Ok(())
+    }
 }
 
 /// `<uniqueKey>.epoch` — `LocalPlacement`'s durable epoch file.

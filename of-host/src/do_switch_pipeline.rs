@@ -20,7 +20,10 @@
 //! - phase 2 (writer-epoch `claim` + WAL seq-label read) starts ONLY
 //!   after every phase-1 result is in — a failed launch never
 //!   advances `writer_epoch` (WAL1 rule), and `wal.start` still runs
-//!   after all claims;
+//!   after all claims. The claim fan-out is per class, so it is not
+//!   atomic on its own: a claim refused part-way through rolls the
+//!   stamps that already landed back to their pre-claim value
+//!   (issue #417) before the attempt is released;
 //! - any failure releases every lease the pipeline took (the
 //!   "partial set") — never a partial launch;
 //! - per-op soft timeout + whole-pipeline wall budget fail the class
@@ -337,6 +340,10 @@ struct Phase1Out {
     carried: bool,
     /// See `PipeOutcome::stale_tail_epoch`.
     stale_tail_epoch: Option<u64>,
+    /// #417: the record's `writer_epoch` as read BEFORE phase 2 —
+    /// the value a refused claim set must be rolled back to. `None`
+    /// when no record was read (nothing to restore).
+    writer_epoch_before_claim: Option<u64>,
     result: Result<(), PipeFail>,
 }
 
@@ -346,6 +353,7 @@ impl Phase1Out {
             acquired: None,
             carried: false,
             stale_tail_epoch: None,
+            writer_epoch_before_claim: None,
             result: Err(f),
         }
     }
@@ -413,6 +421,7 @@ fn phase_one(
         acquired: None,
         carried: false,
         stale_tail_epoch: None,
+        writer_epoch_before_claim: None,
         result: Ok(()),
     };
     match acq {
@@ -514,6 +523,9 @@ fn phase_one(
                     rec_snapshot = rec.snapshot;
                     rec_accepted = rec.accepted_baseline;
                     rec_writer_epoch = rec.writer_epoch;
+                    // #417: remember the pre-claim value so a later
+                    // refused claim set can be restored exactly.
+                    out.writer_epoch_before_claim = Some(rec_writer_epoch);
                 }
             }
             Err(e) => {
@@ -1016,27 +1028,60 @@ fn phase_one(
     out
 }
 
+/// Phase-2 result for one class.
+///
+/// `claimed` is tracked separately from `result` on purpose (#417): a
+/// claim can land and a LATER step of the same class — the WAL label
+/// read, its op bound, a sibling's abort — can still fail, so the
+/// caller must know the stamp needs rolling back even though this
+/// class reports an error.
+struct Phase2Out {
+    claimed: bool,
+    result: Result<u64, PipeFail>,
+}
+
+impl Phase2Out {
+    fn plain(seq_label: u64) -> Self {
+        Self {
+            claimed: false,
+            result: Ok(seq_label),
+        }
+    }
+
+    fn fail(f: PipeFail) -> Self {
+        Self {
+            claimed: false,
+            result: Err(f),
+        }
+    }
+}
+
 /// Phase 2 for one class: writer-epoch claim → WAL seq-label read.
 /// Runs only once EVERY class's phase 1 succeeded (WAL1 invariant).
-fn phase_two(
-    deps: &PipeDeps<'_>,
-    input: &PipeIn,
-    p1: &Phase1Out,
-    abort: &Abort,
-) -> Result<u64, PipeFail> {
+fn phase_two(deps: &PipeDeps<'_>, input: &PipeIn, p1: &Phase1Out, abort: &Abort) -> Phase2Out {
     let Some(lease) = &p1.acquired else {
-        return Ok(0);
+        return Phase2Out::plain(0);
     };
-    gate(deps, abort, "claim")?;
+    if let Err(f) = gate(deps, abort, "claim") {
+        return Phase2Out::fail(f);
+    }
+    let mut claimed = false;
     if deps.placement.authoritative() {
         let (res, el) = timed(deps.tenant, "claim", || {
             deps.placement.claim_writer(&input.scope, lease.epoch)
         });
         match res {
             Ok(()) => {
+                // #417: the stamp LANDED — from here on any failure
+                // of this class must roll it back before the launch
+                // attempt is released.
+                claimed = true;
                 if let Err(f) = op_gate(deps, "claim", el) {
                     abort.store(true, Ordering::SeqCst);
-                    return Err(f);
+                    return Phase2Out {
+                        claimed,
+                        result: Err(f),
+                    };
                 }
             }
             Err(e) => {
@@ -1053,7 +1098,7 @@ fn phase_two(
                     "do writer-epoch claim failed; refusing to launch (fail closed)"
                 );
                 abort.store(true, Ordering::SeqCst);
-                return Err(PipeFail::Claim(e));
+                return Phase2Out::fail(PipeFail::Claim(e));
             }
         }
     }
@@ -1062,20 +1107,36 @@ fn phase_two(
     // identically tolerant); a slow read still hits the op bound.
     if let Some(snap) = &deps.snap {
         if snap.wal.is_some() {
-            gate(deps, abort, "record_read")?;
+            if let Err(f) = gate(deps, abort, "record_read") {
+                return Phase2Out {
+                    claimed,
+                    result: Err(f),
+                };
+            }
             let (rec, el) = timed(deps.tenant, "record_read", || {
                 snap.placement.record(&input.scope)
             });
-            op_gate(deps, "record_read", el)?;
-            return Ok(rec
-                .ok()
-                .flatten()
-                .and_then(|x| x.snapshot)
-                .map(|x| x.seq)
-                .unwrap_or(0));
+            if let Err(f) = op_gate(deps, "record_read", el) {
+                return Phase2Out {
+                    claimed,
+                    result: Err(f),
+                };
+            }
+            return Phase2Out {
+                claimed,
+                result: Ok(rec
+                    .ok()
+                    .flatten()
+                    .and_then(|x| x.snapshot)
+                    .map(|x| x.seq)
+                    .unwrap_or(0)),
+            };
         }
     }
-    Ok(0)
+    Phase2Out {
+        claimed,
+        result: Ok(0),
+    }
 }
 
 fn phase_one_guard(deps: &PipeDeps<'_>, input: &PipeIn, abort: &Abort) -> Phase1Out {
@@ -1110,6 +1171,7 @@ fn phase_one_guard(deps: &PipeDeps<'_>, input: &PipeIn, abort: &Abort) -> Phase1
                 acquired,
                 carried,
                 stale_tail_epoch,
+                writer_epoch_before_claim: None,
                 result: Err(PipeFail::Restore("pipeline panic".into())),
             }
         }
@@ -1121,14 +1183,21 @@ fn phase_two_guard(
     input: &PipeIn,
     p1: &Phase1Out,
     abort: &Abort,
-) -> Result<u64, PipeFail> {
+) -> Phase2Out {
     match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         phase_two(deps, input, p1, abort)
     })) {
         Ok(r) => r,
         Err(_) => {
             abort.store(true, Ordering::SeqCst);
-            Err(PipeFail::Restore("pipeline panic".into()))
+            // The panic may have hit before, inside or after the
+            // claim CAS, so the stamp is unknown. Reporting it as
+            // claimed is safe: the rollback CAS only touches a
+            // record whose `writer_epoch` still equals this epoch.
+            Phase2Out {
+                claimed: true,
+                result: Err(PipeFail::Restore("pipeline panic".into())),
+            }
         }
     }
 }
@@ -1140,6 +1209,69 @@ impl Carry {
     /// carried lease).
     fn matches_lease(&self, lease: &PlacementLease) -> bool {
         matches!(self, Carry::Lease(e) if *e == lease.epoch)
+    }
+}
+
+/// #417: undo the writer-epoch stamps of a phase-2 set that will not
+/// launch. Called only after the claim fan-out joined and only when
+/// at least one claim failed; every class whose stamp landed is
+/// restored to the `writer_epoch` its phase 1 read. A rollback error
+/// cannot be repaired here — it is counted and logged so the stale
+/// stamp is at least observable; the record still fails closed for
+/// the next attempt.
+fn rollback_partial_claims(
+    deps: &PipeDeps<'_>,
+    inputs: &[PipeIn],
+    p1: &[Phase1Out],
+    p2: &[Phase2Out],
+) {
+    for ((input, o1), o2) in inputs.iter().zip(p1).zip(p2) {
+        if !o2.claimed {
+            continue;
+        }
+        let (Some(lease), Some(previous)) = (o1.acquired.as_ref(), o1.writer_epoch_before_claim)
+        else {
+            continue;
+        };
+        let (res, _el) = timed(deps.tenant, "claim_rollback", || {
+            deps.placement
+                .rollback_writer_claim(&input.scope, lease.epoch, previous)
+        });
+        match res {
+            Ok(()) if lease.epoch.0 > previous => {
+                crate::metrics::registry().inc(
+                    "of_host_do_writer_claim_total",
+                    &[("tenant", deps.tenant), ("outcome", "rolled-back")],
+                    1.0,
+                );
+                tracing::info!(
+                    tenant = %deps.tenant,
+                    worker = %input.scope.worker,
+                    class = %input.scope.class_key,
+                    epoch = lease.epoch.0,
+                    previous,
+                    "do writer-epoch claim rolled back after a sibling claim failure"
+                );
+            }
+            // Idempotent claim (`previous == epoch`) — no change.
+            Ok(()) => {}
+            Err(e) => {
+                crate::metrics::registry().inc(
+                    "of_host_do_writer_claim_total",
+                    &[("tenant", deps.tenant), ("outcome", "rollback-failed")],
+                    1.0,
+                );
+                tracing::error!(
+                    tenant = %deps.tenant,
+                    worker = %input.scope.worker,
+                    class = %input.scope.class_key,
+                    epoch = lease.epoch.0,
+                    previous,
+                    %e,
+                    "do writer-epoch claim rollback failed; the stamp may name an epoch that never launched"
+                );
+            }
+        }
     }
 }
 
@@ -1163,11 +1295,23 @@ pub fn run(deps: &PipeDeps<'_>, inputs: &[PipeIn]) -> Vec<PipeOutcome> {
     // acquire+handoff+restore succeeded — a failed launch never
     // advances `writer_epoch`. Phase 2 is skipped wholesale on any
     // phase-1 failure.
-    let p2: Vec<Result<u64, PipeFail>> = if all_ok {
+    let p2: Vec<Phase2Out> = if all_ok {
         fan_out(n, k, |i| phase_two_guard(deps, &inputs[i], &p1[i], &abort))
     } else {
         Vec::new()
     };
+    // #417: the claim fan-out is not atomic across classes — a class
+    // whose claim landed can sit beside a sibling whose claim was
+    // refused, and this launch attempt is then thrown away wholesale.
+    // Restore every landed stamp so `writer_epoch` keeps naming the
+    // last epoch that actually opened a writer (the
+    // `transfer_baseline_ok` identity `snap.epoch == writer_epoch`).
+    // The rollback runs after the fan-out joins, so no claim of this
+    // attempt is still in flight, and it must complete BEFORE the
+    // caller fences the leases (it CASes on `holder == self`).
+    if p2.iter().any(|o| o.result.is_err()) {
+        rollback_partial_claims(deps, inputs, &p1, &p2);
+    }
     let mut p2 = p2.into_iter();
     inputs
         .iter()
@@ -1175,7 +1319,7 @@ pub fn run(deps: &PipeDeps<'_>, inputs: &[PipeIn]) -> Vec<PipeOutcome> {
         .map(|(input, o1)| {
             let result = match (o1.result, all_ok) {
                 (Err(e), _) => Err(e),
-                (Ok(()), true) => match p2.next().expect("phase2 slot") {
+                (Ok(()), true) => match p2.next().expect("phase2 slot").result {
                     Ok(seq_label) => Ok(PipeOk { seq_label }),
                     Err(e) => Err(e),
                 },
@@ -1552,6 +1696,246 @@ mod tests {
             rel.len(),
             "partial set fully fenced"
         );
+    }
+
+    /// #417: production `ManifestDoPlacement` behind a per-class claim
+    /// refusal. Every other op delegates, so the records under test are
+    /// the real CAS-backed ones.
+    struct ClaimFailPlacement {
+        inner: ManifestDoPlacement,
+        fail_claim: Mutex<std::collections::BTreeSet<String>>,
+        rollbacks: AtomicUsize,
+    }
+
+    impl ClaimFailPlacement {
+        fn new(store: Arc<dyn ObjectStore>) -> Self {
+            Self {
+                inner: ManifestDoPlacement::new(store, "cell-a", 10_000, 1_000),
+                fail_claim: Mutex::new(Default::default()),
+                rollbacks: AtomicUsize::new(0),
+            }
+        }
+
+        fn fail_claim(&self, class_key: &str) {
+            self.fail_claim
+                .lock()
+                .unwrap()
+                .insert(class_key.to_string());
+        }
+
+        fn allow_claims(&self) {
+            self.fail_claim.lock().unwrap().clear();
+        }
+
+        /// `(record epoch, writer_epoch)` for one class key.
+        fn epochs(&self, class_key: &str) -> (u64, u64) {
+            let rec = self
+                .inner
+                .record(&scope("w", class_key))
+                .unwrap()
+                .expect("placement record");
+            (rec.epoch, rec.writer_epoch)
+        }
+    }
+
+    impl DoPlacement for ClaimFailPlacement {
+        fn authoritative(&self) -> bool {
+            true
+        }
+        fn acquire(&self, s: &PlacementScope) -> Result<PlacementLease, PlacementError> {
+            self.inner.acquire(s)
+        }
+        fn reaffirm(
+            &self,
+            s: &PlacementScope,
+            expected: PlacementEpoch,
+        ) -> Result<PlacementLease, PlacementError> {
+            self.inner.reaffirm(s, expected)
+        }
+        fn renew(&self, s: &PlacementScope, e: PlacementEpoch) -> Result<u64, PlacementError> {
+            self.inner.renew(s, e)
+        }
+        fn fence(&self, s: &PlacementScope, e: PlacementEpoch) -> Result<(), PlacementError> {
+            self.inner.fence(s, e)
+        }
+        fn claim_writer(
+            &self,
+            s: &PlacementScope,
+            e: PlacementEpoch,
+        ) -> Result<(), PlacementError> {
+            if self.fail_claim.lock().unwrap().contains(&s.class_key) {
+                return Err(PlacementError::Store(std::io::Error::new(
+                    std::io::ErrorKind::ConnectionRefused,
+                    "injected claim failure",
+                )));
+            }
+            self.inner.claim_writer(s, e)
+        }
+        fn rollback_writer_claim(
+            &self,
+            s: &PlacementScope,
+            e: PlacementEpoch,
+            previous: u64,
+        ) -> Result<(), PlacementError> {
+            self.rollbacks.fetch_add(1, AOrd::SeqCst);
+            self.inner.rollback_writer_claim(s, e, previous)
+        }
+    }
+
+    /// Two real classes on temp dirs, both freshly acquired at epoch 1
+    /// with `writer_epoch == 0` (no writer has launched yet).
+    fn claim_fail_fixture(
+        tag: &str,
+    ) -> (
+        std::path::PathBuf,
+        Vec<PipeIn>,
+        Arc<dyn ObjectStore>,
+        ClaimFailPlacement,
+    ) {
+        let dir = pipe_dir(tag);
+        let tenant_dir = dir.join("do-t");
+        let store: Arc<dyn ObjectStore> = Arc::new(of_objstore::MemoryStore::new());
+        let placement = ClaimFailPlacement::new(store.clone());
+        let ins: Vec<PipeIn> = ["ck00", "ck01"]
+            .into_iter()
+            .map(|key| {
+                let sc = PlacementScope {
+                    tenant: "t".into(),
+                    worker: "w".into(),
+                    class_key: key.into(),
+                    class_dir: tenant_dir.join("w").join(key),
+                };
+                PipeIn {
+                    scope: sc,
+                    carry: Carry::None,
+                    transfer_src: None,
+                }
+            })
+            .collect();
+        (tenant_dir, ins, store, placement)
+    }
+
+    /// #417 THE regression: phase-2 claims run per class, so a claim
+    /// refusal on the second class used to leave the first class's
+    /// `writer_epoch` advanced to an epoch that never opened a writer.
+    /// Concurrency 1 makes the order deterministic: ck00 claims, then
+    /// ck01 refuses. The landed stamp must be rolled back, so a later
+    /// retry still matches the last REAL writer's Final baseline.
+    #[test]
+    fn claim_failure_on_second_class_rolls_back_first_writer_epoch() {
+        let (tenant_dir, ins, store, placement) = claim_fail_fixture("claim-rb");
+        // ck00's last REAL writer was epoch 1: claim it, then fence so
+        // this attempt acquires epoch 2. ck01 has no writer yet.
+        let source = placement
+            .inner
+            .acquire(&scope("w", "ck00"))
+            .expect("source lease");
+        placement
+            .inner
+            .claim_writer(&scope("w", "ck00"), source.epoch)
+            .expect("source writer claim");
+        placement
+            .inner
+            .fence(&scope("w", "ck00"), source.epoch)
+            .expect("source fence");
+        placement.fail_claim("ck01");
+        let deps = PipeDeps {
+            tenant: "t",
+            tenant_dir: &tenant_dir,
+            placement: &placement,
+            snap: Some(SnapView {
+                store: &store,
+                placement: &placement.inner,
+                wal: None,
+            }),
+            cfg: cfg(1),
+            t0: Instant::now(),
+        };
+        let outcomes = run(&deps, &ins);
+        assert!(
+            matches!(outcomes[0].result, Ok(PipeOk { seq_label: 0 })),
+            "first class's own claim landed: {:?}",
+            outcomes[0].result
+        );
+        assert!(
+            matches!(outcomes[1].result, Err(PipeFail::Claim(_))),
+            "second class refused: {:?}",
+            outcomes[1].result
+        );
+        assert_eq!(
+            placement.rollbacks.load(AOrd::SeqCst),
+            1,
+            "exactly the landed claim is undone"
+        );
+        assert_eq!(
+            placement.epochs("ck00"),
+            (2, 1),
+            "ck00: the epoch-2 stamp is rolled back to the real writer (1)"
+        );
+        assert_eq!(
+            placement.epochs("ck01"),
+            (1, 0),
+            "ck01: the refused claim never stamped anything"
+        );
+        // The rollback is what keeps the transfer gate live: a Final
+        // committed by the source at epoch 1 still satisfies a retry
+        // that acquires a later epoch. Had the unlaunched epoch-2
+        // stamp stayed, `snap.epoch == writer_epoch` would be false
+        // (1 != 2) and the class would be stranded without operator
+        // acceptance.
+        let fin = crate::do_placement_store::SnapRef {
+            manifest_key: crate::do_placement_store::snap_manifest_key("ck00", 1, 7),
+            epoch: 1,
+            seq: 7,
+            files: 1,
+            bytes: 1,
+            at_ms: 0,
+            kind: crate::do_placement_store::SnapKind::Final,
+        };
+        let (_, writer) = placement.epochs("ck00");
+        assert!(
+            crate::do_transfer::transfer_baseline_ok(&fin, None, 3, writer),
+            "retry at epoch 3 accepts the last real writer's Final"
+        );
+    }
+
+    /// #417 follow-up: after the rollback, the supervisor fences the
+    /// released set and retries; the retry acquires epoch 2, claims it
+    /// for both classes, and no stale epoch survives.
+    #[test]
+    fn claim_failure_retry_converges_to_fresh_writer_epochs() {
+        let (tenant_dir, ins, store, placement) = claim_fail_fixture("claim-retry");
+        placement.fail_claim("ck01");
+        let deps = PipeDeps {
+            tenant: "t",
+            tenant_dir: &tenant_dir,
+            placement: &placement,
+            snap: Some(SnapView {
+                store: &store,
+                placement: &placement.inner,
+                wal: None,
+            }),
+            cfg: cfg(1),
+            t0: Instant::now(),
+        };
+        let out1 = run(&deps, &ins);
+        assert!(out1[1].result.is_err());
+        for o in &out1 {
+            let lease = o.acquired.as_ref().expect("phase-1 lease");
+            placement.fence(&o.scope, lease.epoch).unwrap();
+        }
+        placement.allow_claims();
+        let out2 = run(&deps, &ins);
+        assert!(
+            out2.iter().all(|o| o.result.is_ok()),
+            "retry launches every class: {:?}",
+            out2.iter().map(|o| &o.result).collect::<Vec<_>>()
+        );
+        for key in ["ck00", "ck01"] {
+            let (epoch, writer) = placement.epochs(key);
+            assert_eq!(epoch, 2, "{key}: retry took the next epoch");
+            assert_eq!(writer, 2, "{key}: the retry's writer epoch is stamped");
+        }
     }
 
     /// A carried lease voided during the carry window must NOT
