@@ -1420,6 +1420,78 @@ async fn switch_hold_permit_releases_on_cancellation() {
     handle.join().await;
 }
 
+/// #412: an oversized declared body must be rejected with 413 BEFORE
+/// it charges the serialized-switch hold. Otherwise an upload that can
+/// never be forwarded either consumes hold capacity (starving real
+/// requests) or answers 503 `capacity` instead of the honest 413.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn oversized_body_rejected_before_switch_hold_charge() {
+    /// POST with a declared Content-Length far above the body cap and
+    /// no body bytes: only the fast reject can answer.
+    async fn post_declared_oversize(addr: std::net::SocketAddr, declared: usize) -> String {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let mut stream = tokio::net::TcpStream::connect(addr).await.expect("connect");
+        let req = format!(
+            "POST / HTTP/1.1\r\nhost: app.example.com\r\ncontent-length: {declared}\r\nconnection: close\r\n\r\n"
+        );
+        stream.write_all(req.as_bytes()).await.unwrap();
+        let mut buf = Vec::new();
+        let _ = stream.read_to_end(&mut buf).await;
+        String::from_utf8_lossy(&buf).to_string()
+    }
+
+    let registry = TenantRegistry::new();
+    let rt = TenantRuntime::new("t1");
+    registry.insert("t1".to_string(), rt.clone());
+    let mut fx = Fixture::new();
+    let spec = fx.stub_spec("t1", &["w1"], &[]);
+    let handle = spawn(&rt, spec);
+    wait_state(&rt, TenantState::Ready, Duration::from_secs(8)).await;
+
+    let state = IngressState::new(
+        registry.clone(),
+        Duration::from_secs(5),
+        Duration::from_millis(500),
+        64,
+    );
+    state.set_routes(RouteTable::from_desired(&desired_with_routes()));
+    let ig = start_ingress(&state).await;
+
+    // Open the serialized-switch window: gate active, routes emptied.
+    // The hold ceilings are generous, so the buggy path HOLDS the
+    // request (instead of a capacity reject) and only answers once the
+    // budget expires.
+    rt.switch_gate.begin();
+    rt.test_install(BTreeMap::new());
+
+    let text = tokio::time::timeout(
+        Duration::from_secs(2),
+        post_declared_oversize(ig.addr, 4096),
+    )
+    .await
+    .expect("oversized request was held instead of rejected");
+    assert!(
+        text.starts_with("HTTP/1.1 413"),
+        "expected an immediate 413, got: {text}"
+    );
+    assert!(text.contains("payload_too_large"), "response: {text}");
+    assert_eq!(
+        rt.switch_gate.held(),
+        0,
+        "hold request slot charged for a rejected body"
+    );
+    assert_eq!(
+        rt.switch_gate.held_bytes(),
+        0,
+        "hold bytes charged for a rejected body"
+    );
+
+    rt.switch_gate.end();
+    handle.send(SupervisorCmd::Stop).await;
+    wait_state(&rt, TenantState::Stopped, Duration::from_secs(8)).await;
+    handle.join().await;
+}
+
 /// W4-r3 P0-2: `end()` landing between the gate's `active()` check
 /// and the notified await must STILL wake the held request — the
 /// reservation was `enable()`d before `active()` was read, so the
