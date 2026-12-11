@@ -13,4 +13,5 @@ pub mod plane;
 pub mod secrets_store;
 pub mod vectorize;
 pub mod wfop;
+pub mod worker_lifecycle;
 pub mod workflows;
