@@ -1,4 +1,4 @@
-//! #462 - DO metering on REAL workerd.
+//! #462/#463 - DO metering on REAL workerd.
 //!
 //! In one Durable Object: SQL insert 3 rows + select returning 5
 //! rows, KV put/get/delete/list estimates, one `setAlarm`, RPC
@@ -167,6 +167,82 @@ export default {
 };
 "#;
 
+/// #463 tenant worker: overlapping RPC delays on one instance,
+/// a `waitUntil` promise that outlives its handler, an idle gap,
+/// many short-lived instances (which must not exhaust the cap), and
+/// enough concurrently busy instances to overflow the 256 cap.
+const MOD_ACTIVE: &str = r#"
+import { DurableObject } from "cloudflare:workers";
+
+export class Counter extends DurableObject {
+  async ping() { return "pong"; }
+
+  async delay(ms) {
+    await new Promise((r) => setTimeout(r, Number(ms) || 0));
+    return "delayed";
+  }
+
+  async waitWork(ms) {
+    this.ctx.waitUntil(new Promise((r) => setTimeout(r, Number(ms) || 0)));
+    return "wait-registered";
+  }
+
+  async fetch(req) { return new Response("fetch-ok"); }
+
+  async webSocketMessage(ws, message) { ws.send("echo:" + message); }
+  async webSocketClose(ws) {}
+  async webSocketError(ws, err) {}
+  async alarm() {}
+}
+
+export default {
+  async fetch(req, env, ctx) {
+    const u = new URL(req.url);
+    const one = env.COUNTER.get(env.COUNTER.idFromName("one"));
+    if (u.pathname === "/overlap") {
+      const r = await Promise.all([one.delay(350), one.delay(350)]);
+      return Response.json({ r });
+    }
+    if (u.pathname === "/waituntilcase") {
+      const r = await one.waitWork(350);
+      // Stay in the worker (not the DO) until the DO waitUntil settles.
+      await new Promise((r2) => setTimeout(r2, 600));
+      return Response.json({ r });
+    }
+    if (u.pathname === "/idlecase") {
+      const r = await one.delay(200);
+      return Response.json({ r });
+    }
+    if (u.pathname === "/many") {
+      for (let base = 0; base < 260; base += 52) {
+        await Promise.all(
+          Array.from({ length: 52 }, async (_, k) => {
+            const st = env.COUNTER.get(env.COUNTER.idFromName("inst-" + (base + k)));
+            await st.ping();
+          })
+        );
+      }
+      return new Response("many-ok");
+    }
+    if (u.pathname === "/late") {
+      const late = env.COUNTER.get(env.COUNTER.idFromName("late"));
+      const r = await late.delay(200);
+      return Response.json({ r });
+    }
+    if (u.pathname === "/overflow") {
+      await Promise.all(
+        Array.from({ length: 260 }, async (_, k) => {
+          const st = env.COUNTER.get(env.COUNTER.idFromName("busy-" + k));
+          await st.delay(400);
+        })
+      );
+      return new Response("overflow-ok");
+    }
+    return new Response("active-ok");
+  },
+};
+"#;
+
 struct Rendered {
     spec: TenantLaunchSpec,
 }
@@ -213,6 +289,17 @@ fn params(dir: &Path) -> RuntimeParams {
 }
 
 fn render_spec(fx: &Fixture, p_w1: u16, p_wu: u16, gen: u64) -> Rendered {
+    render_spec_with(fx, p_w1, p_wu, gen, MOD_DO, 50)
+}
+
+fn render_spec_with(
+    fx: &Fixture,
+    p_w1: u16,
+    p_wu: u16,
+    gen: u64,
+    module_src: &str,
+    cpu_ms: u64,
+) -> Rendered {
     assert_eq!(DO_UKEY.len(), 64, "DO uniqueKey must be 64 hex chars");
     let work_dir = fx
         .dir
@@ -224,7 +311,7 @@ fn render_spec(fx: &Fixture, p_w1: u16, p_wu: u16, gen: u64) -> Rendered {
     let bundle = VersionBundle::build(
         DeployManifest::from_pack(&json!({
             "mainModule": "main.js",
-            "modules": { "main.js": MOD_DO },
+            "modules": { "main.js": module_src },
             "compatibilityDate": "2026-09-08",
             "compatibilityFlags": []
         }))
@@ -254,7 +341,7 @@ fn render_spec(fx: &Fixture, p_w1: u16, p_wu: u16, gen: u64) -> Rendered {
                 "uniqueKey": DO_UKEY,
                 "enableSql": true
             }],
-            "quotas": {"cpuMs": 50, "memoryMb": 128,
+            "quotas": {"cpuMs": cpu_ms, "memoryMb": 128,
                        "subrequests": 100, "outboundConnections": 16}
         }]
     }))
@@ -302,7 +389,7 @@ fn render_spec(fx: &Fixture, p_w1: u16, p_wu: u16, gen: u64) -> Rendered {
             }
             EmbedKind::BundleModule { module_name, .. } => {
                 assert_eq!(module_name, "main.js");
-                std::fs::write(&dst, MOD_DO).unwrap();
+                std::fs::write(&dst, module_src).unwrap();
             }
             EmbedKind::VendoredModule { name } => {
                 let bytes = of_config::workflows::vendored_bytes(name)
@@ -472,6 +559,12 @@ fn num(v: &serde_json::Value, field: &str) -> i64 {
     v.get(field)
         .and_then(|x| x.as_i64())
         .unwrap_or_else(|| panic!("missing/non-integer {field} in {v}"))
+}
+
+fn fnum(v: &serde_json::Value, field: &str) -> f64 {
+    v.get(field)
+        .and_then(|x| x.as_f64())
+        .unwrap_or_else(|| panic!("missing/non-numeric {field} in {v}"))
 }
 
 fn req_num(v: &serde_json::Value, kind: &str) -> i64 {
@@ -776,6 +869,120 @@ async fn do_usage_cumulative_survives_generation_switch() {
         rt.do_usage_view(W1).process_started_at_ms,
         started_before,
         "a generation switch is not a process restart"
+    );
+
+    h.send(SupervisorCmd::Stop).await;
+    wait_state(&rt, TenantState::Stopped, Duration::from_secs(20)).await;
+    h.join().await;
+}
+
+/// #463 gate: overlapping requests on one instance count their
+/// union once, a `waitUntil` promise extends the active interval
+/// past its handler, idle time between requests is excluded, more
+/// than 256 distinct instances over time still count, and more than
+/// 256 concurrently busy instances per class set `complete=false`. `activeSeconds` and `complete` ride the same
+/// `/of/do-usage` probe counters as #462.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires OF_WORKERD_BIN"]
+async fn do_active_seconds_union_waituntil_idle_and_overflow() {
+    init_logs();
+    workerd_bin_or_skip();
+    let _guard = WORKERD_TEST_LOCK.lock().await;
+
+    let fx = Fixture::new();
+    std::fs::create_dir_all(fx.dir.path().join("do").join(W1)).unwrap();
+    let (p_w1, p_wu) = (free_port(), free_port());
+    let r = render_spec_with(&fx, p_w1, p_wu, 1, MOD_ACTIVE, 10_000);
+    let rt = TenantRuntime::new("t1");
+    let h = spawn_supervisor(
+        rt.clone(),
+        r.spec,
+        SupervisorDeps::default(),
+        usage_params(),
+    );
+    wait_state(&rt, TenantState::Ready, Duration::from_secs(20)).await;
+
+    let active = |c: &serde_json::Value| fnum(c, "activeSeconds");
+    let baseline = poll_usage(p_wu, "active baseline").await;
+    assert_eq!(
+        baseline["complete"],
+        json!(true),
+        "class starts complete: {baseline}"
+    );
+
+    // Two overlapping 350 ms RPC delays on one instance: the union
+    // is ~0.35 s, not the ~0.7 s a per-request sum would give.
+    let (st, body) = get(p_w1, "/overlap").await.expect("overlap reply");
+    assert_eq!(st, 200, "overlap must succeed: {body}");
+    let after_overlap = poll_usage(p_wu, "after overlap").await;
+    let overlap_delta = active(&after_overlap) - active(&baseline);
+    assert!(
+        (0.20..0.60).contains(&overlap_delta),
+        "overlapping requests must not double-count (delta={overlap_delta}): {after_overlap}"
+    );
+
+    // waitWork returns at once but registers a 350 ms waitUntil:
+    // the active interval extends to cover it.
+    let before_wait = poll_usage(p_wu, "before waituntil").await;
+    let (st, body) = get(p_w1, "/waituntilcase").await.expect("waituntil reply");
+    assert_eq!(st, 200, "waituntil case must succeed: {body}");
+    let after_wait = poll_usage(p_wu, "after waituntil").await;
+    let wait_delta = active(&after_wait) - active(&before_wait);
+    assert!(
+        (0.25..0.65).contains(&wait_delta),
+        "waitUntil promise must extend the active interval (delta={wait_delta}): {after_wait}"
+    );
+
+    // A 200 ms delay counts; the idle gap after it does not.
+    let (st, body) = get(p_w1, "/idlecase").await.expect("idle reply");
+    assert_eq!(st, 200, "idle case must succeed: {body}");
+    let after_idle = poll_usage(p_wu, "after idle work").await;
+    let idle_work = active(&after_idle) - active(&after_wait);
+    assert!(
+        (0.12..0.50).contains(&idle_work),
+        "the 200 ms delay itself must count (delta={idle_work}): {after_idle}"
+    );
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let after_gap = poll_usage(p_wu, "after idle gap").await;
+    let gap_delta = active(&after_gap) - active(&after_idle);
+    assert!(
+        gap_delta.abs() < 0.05,
+        "idle time between requests must not count (delta={gap_delta}): {after_gap}"
+    );
+    assert_eq!(
+        after_gap["complete"],
+        json!(true),
+        "still complete below the instance cap: {after_gap}"
+    );
+
+    // 260 distinct instances, at most 52 busy at a time, stay within
+    // the cap: only concurrently busy instances are tracked.
+    let (st, body) = get(p_w1, "/many").await.expect("many reply");
+    assert_eq!(st, 200, "many case must succeed: {body}");
+    let after_many = poll_usage(p_wu, "after many").await;
+    assert_eq!(
+        after_many["complete"],
+        json!(true),
+        "many short-lived instances must not exhaust the cap: {after_many}"
+    );
+    // A new instance after those 260 still contributes active time.
+    let (st, body) = get(p_w1, "/late").await.expect("late reply");
+    assert_eq!(st, 200, "late case must succeed: {body}");
+    let after_late = poll_usage(p_wu, "after late").await;
+    let late_delta = active(&after_late) - active(&after_many);
+    assert!(
+        (0.12..0.50).contains(&late_delta),
+        "an instance created after 260 others must still count (delta={late_delta}): {after_late}"
+    );
+
+    // 260 instances busy at once overflow the 256 cap.
+    let (st, body) = get(p_w1, "/overflow").await.expect("overflow reply");
+    assert_eq!(st, 200, "overflow case must succeed: {body}");
+    let after_overflow = poll_usage(p_wu, "after overflow").await;
+    assert_eq!(
+        after_overflow["complete"],
+        json!(false),
+        "overflow past 256 busy instances must set complete=false: {after_overflow}"
     );
 
     h.send(SupervisorCmd::Stop).await;

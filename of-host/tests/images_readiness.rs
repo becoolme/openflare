@@ -1,11 +1,11 @@
 mod common;
 use common::*;
-use std::time::Duration;
 use of_host::{
     endpoint::WorkerEndpoint,
     state::TenantState,
     supervisor::{SupervisorCmd, TenantRuntime},
 };
+use std::time::Duration;
 
 async fn image_socket_case(declared: bool, emitted: bool, correct_address: bool, ready: bool) {
     let mut fx = Fixture::new();

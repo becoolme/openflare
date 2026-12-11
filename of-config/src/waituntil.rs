@@ -56,6 +56,20 @@
 //! host pepper (`do_usage_token`); tenant code importing the
 //! prelude by a computed specifier still cannot read, reset, or
 //! inflate the counters without it.
+//!
+//! DO active seconds (#463): the same prelude keeps a per-instance
+//! busy counter (fetch/RPC/alarm/webSocketMessage/Close/Error and
+//! `ctx.waitUntil` registrations) and accumulates the union of
+//! busy wall-clock intervals into a per-class `activeSeconds`. Only
+//! instances that are busy right now are held in the per-class set
+//! (an idle or re-created instance costs nothing); at most 256 may
+//! be busy at once per class, and a busy span past that is not
+//! counted and reports `complete=false`. Known divergences from
+//! Cloudflare billing (also in `docs/metering.md`): workerd's clock
+//! only advances on I/O, timers/I/O outside a tracked handler are
+//! missed, and a non-hibernatable `ws.accept()` socket billed for
+//! its whole lifetime by Cloudflare is not counted here beyond its
+//! handlers (follow-up).
 
 /// Service name of the per-generation aggregate probe worker.
 pub const PROBE_SERVICE: &str = "of-wu-probe";
@@ -157,6 +171,8 @@ function __doFor(name) {
       kvRowsWrittenEstimated: 0,
       deleteAllCalls: 0,
       alarmRowsWritten: 0,
+      activeSeconds: 0,
+      complete: true,
       requests: { http: 0, rpc: 0, alarm: 0, wsUpgrade: 0, wsMessagesIn: 0 },
     };
     __doCounters.set(name, c);
@@ -191,6 +207,8 @@ export function __doUsage(t) {
       kvRowsWrittenEstimated: c.kvRowsWrittenEstimated,
       deleteAllCalls: c.deleteAllCalls,
       alarmRowsWritten: c.alarmRowsWritten,
+      activeSeconds: c.activeSeconds + __doLiveActiveSeconds(name),
+      complete: c.complete !== false,
       requests: {
         http: c.requests.http,
         rpc: c.requests.rpc,
@@ -201,6 +219,143 @@ export function __doUsage(t) {
     };
   }
   return out;
+}
+// DO active seconds (#463): approximate billable active duration.
+// Per instance a busy counter is incremented when fetch, an RPC
+// method, alarm, webSocketMessage/Close/Error starts or a
+// ctx.waitUntil promise is registered, and decremented when each
+// settles. Wall-clock time while the counter is > 0 is accumulated
+// into the per-class activeSeconds (union of intervals per
+// instance, never double-counted). Only currently busy instances
+// sit in the per-class set (added on 0->1, removed on 1->0), so an
+// idle instance, or a ctx workerd re-creates on every wake or for
+// every new id, costs nothing and never exhausts a budget. At most
+// 256 instances per class may be busy at once; a busy span that
+// starts past that is not counted and marks the class
+// complete=false.
+// Known divergences from Cloudflare billing: workerd's clock only
+// advances on I/O, so CPU-bound spans without I/O can under-report;
+// timers/I/O outside a tracked handler are missed; and a
+// non-hibernatable ws.accept() socket is billed by Cloudflare for
+// its whole lifetime but here only its message/close/error handlers
+// count (follow-up). Keys are the per-instance ctx / instance
+// objects in a WeakMap; only per-class aggregates leave the prelude.
+const __DO_MAX_BUSY_INSTANCES = 256;
+const __doBusyByKey = new WeakMap();
+const __doBusyStates = new Map();
+function __doNowMs() { try { return Date.now(); } catch (e) { return 0; } }
+function __doBusyInc(st) {
+  if (!st) return;
+  if (st.busy === 0) {
+    let set = __doBusyStates.get(st.cls);
+    if (!set) { set = new Set(); __doBusyStates.set(st.cls, set); }
+    if (set.size >= __DO_MAX_BUSY_INSTANCES) {
+      st.counted = false;
+      __doFor(st.cls).complete = false;
+    } else {
+      st.counted = true;
+      st.since = __doNowMs();
+      set.add(st);
+    }
+  }
+  st.busy += 1;
+}
+function __doBusyDec(st) {
+  if (!st) return;
+  if (st.busy <= 0) return;
+  st.busy -= 1;
+  if (st.busy === 0) {
+    if (st.counted) {
+      const d = __doNowMs() - st.since;
+      if (d > 0) __doFor(st.cls).activeSeconds += d / 1000;
+      const set = __doBusyStates.get(st.cls);
+      if (set) set.delete(st);
+    }
+    st.counted = false;
+    st.since = 0;
+  }
+}
+function __doStateForKey(key, cls) {
+  if (!key || (typeof key !== "object" && typeof key !== "function")) return null;
+  let st = null;
+  try { st = __doBusyByKey.get(key); } catch (e) {}
+  if (st) return st;
+  __doFor(cls);
+  st = { cls: cls, busy: 0, since: 0, counted: false };
+  try { __doBusyByKey.set(key, st); } catch (e) { return null; }
+  return st;
+}
+function __doKeyOf(self) {
+  try {
+    if (self && (typeof self === "object" || typeof self === "function")) {
+      const c = self.ctx;
+      if (c && (typeof c === "object" || typeof c === "function")) return c;
+    }
+  } catch (e) {}
+  return self;
+}
+function __doLookupState(self) {
+  if (!self || (typeof self !== "object" && typeof self !== "function")) return null;
+  let st = null;
+  try { st = __doBusyByKey.get(self); } catch (e) {}
+  if (st) return st;
+  const k = __doKeyOf(self);
+  if (k !== self) {
+    try { st = __doBusyByKey.get(k); } catch (e) {}
+    if (st) { try { __doBusyByKey.set(self, st); } catch (e) {} return st; }
+  }
+  return null;
+}
+function __doStateForSelf(cls, self) {
+  const found = __doLookupState(self);
+  if (found) return found;
+  return __doStateForKey(__doKeyOf(self), cls);
+}
+function __doLiveActiveSeconds(cls) {
+  const set = __doBusyStates.get(cls);
+  if (!set || set.size === 0) return 0;
+  const now = __doNowMs();
+  let extra = 0;
+  for (const st of set) {
+    if (st.busy > 0) {
+      const d = now - st.since;
+      if (d > 0) extra += d / 1000;
+    }
+  }
+  return extra;
+}
+export function __doBind(t, cls, self, ctx) {
+  if (!__doOk(t) || typeof cls !== "string" || !cls) return;
+  let st = null;
+  try { st = __doBusyByKey.get(ctx); } catch (e) {}
+  if (!st) st = __doStateForKey(ctx, cls);
+  if (st && self && (typeof self === "object" || typeof self === "function")) {
+    try { __doBusyByKey.set(self, st); } catch (e) {}
+  }
+}
+export function __doActiveStart(t, cls, self) {
+  if (!__doOk(t) || typeof cls !== "string" || !cls) return;
+  __doBusyInc(__doStateForSelf(cls, self));
+}
+export function __doActiveEnd(t, cls, self) {
+  if (!__doOk(t) || typeof cls !== "string" || !cls) return;
+  const st = __doLookupState(self);
+  if (st) __doBusyDec(st);
+}
+export function __doActiveCall(t, cls, self, fn) {
+  if (!__doOk(t)) return fn();
+  const st = __doStateForSelf(cls, self);
+  __doBusyInc(st);
+  let r;
+  try { r = fn(); } catch (e) { __doBusyDec(st); throw e; }
+  if (r && (typeof r === "object" || typeof r === "function") && typeof r.then === "function") {
+    return Promise.resolve(r).then(
+      (v) => { __doBusyDec(st); return v; },
+      (e) => { __doBusyDec(st); throw e; }
+    );
+  }
+  __doBusyDec(st);
+  return r;
 }
 function __doReplace(obj, name, wrapped) {
   try {
@@ -423,8 +578,12 @@ export function __wrapCtx(ctx, env, className, token) {
   // before the waitUntil early-return so a ctx without waitUntil
   // still gets its storage wrapped, and before the tenant
   // constructor body sees ctx (the subclass passes the real ctx).
+  let __doActiveCtxState = null;
   if (typeof className === "string" && className && __doOk(token)) {
     const __c = __doFor(className);
+    // #463: per-instance busy state keyed by this ctx; the wrapped
+    // waitUntil below increments it until the promise settles.
+    __doActiveCtxState = __doStateForKey(ctx, className);
     try {
       const __st = ctx.storage;
       if (__st) __doWrapStorage(__st, __c);
@@ -456,7 +615,19 @@ export function __wrapCtx(ctx, env, className, token) {
   }
   if (ctx.waitUntil[__WRAPPED] === true) return ctx;
   const orig = ctx.waitUntil;
-  const w = function (p) { __track(p); return orig.call(ctx, p); };
+  const w = function (p) {
+    __track(p);
+    if (__doActiveCtxState) {
+      __doBusyInc(__doActiveCtxState);
+      try {
+        Promise.resolve(p).then(
+          () => __doBusyDec(__doActiveCtxState),
+          () => __doBusyDec(__doActiveCtxState)
+        );
+      } catch (e) { __doBusyDec(__doActiveCtxState); }
+    }
+    return orig.call(ctx, p);
+  };
   w[__WRAPPED] = true;
   try {
     Object.defineProperty(ctx, "waitUntil", {
@@ -550,7 +721,7 @@ pub fn entry_js_do(
     let mut out = String::with_capacity(PRELUDE_JS.len() + 1024);
     out.push_str("// of platform waitUntil wrapper (MIG-12) — modules[0] entry.\n");
     out.push_str(&format!(
-        "import {{ __track, __pending, __alarmStart, __alarmEnd, __alarmsPending, __wrapCtx, __wrapFailed, __listenersOf, __doEnsure, __doRequest, __doWsUpgrades, __doUsage, __doRpcNames }} from {};\n",
+        "import {{ __track, __pending, __alarmStart, __alarmEnd, __alarmsPending, __wrapCtx, __wrapFailed, __listenersOf, __doEnsure, __doRequest, __doWsUpgrades, __doUsage, __doRpcNames, __doBind, __doActiveStart, __doActiveEnd, __doActiveCall }} from {};\n",
         js_str(&format!("./{PRELUDE_MODULE}"))
     ));
     out.push_str("import { WorkerEntrypoint, DurableObject } from \"cloudflare:workers\";\n");
@@ -642,7 +813,10 @@ fn do_class_js(i: usize, class: &str, token_js: &str) -> String {
     let key = js_str(class);
     const TMPL: &str = r#"const __WU__IDX__ = typeof __user[__KEY__] === "function"
   ? class extends __user[__KEY__] {
-      constructor(ctx, env, ...rest) { super(__wrapCtx(ctx, env, __KEY__, __TOKEN__), env, ...rest); }
+      constructor(ctx, env, ...rest) {
+        super(__wrapCtx(ctx, env, __KEY__, __TOKEN__), env, ...rest);
+        __doBind(__TOKEN__, __KEY__, this, ctx);
+      }
     }
   : __user[__KEY__];
 if (typeof __WU__IDX__ === "function" && __WU__IDX__ !== __user[__KEY__]) {
@@ -652,32 +826,48 @@ if (typeof __WU__IDX__ === "function" && __WU__IDX__ !== __user[__KEY__]) {
     const __origFetch__IDX__ = __t__IDX__.fetch;
     __WU__IDX__.prototype.fetch = async function (...a) {
       __doRequest(__TOKEN__, __KEY__, "http");
-      const __wsBefore__IDX__ = __doWsUpgrades(__TOKEN__, __KEY__);
-      const __r__IDX__ = await __origFetch__IDX__.apply(this, a);
-      if (__r__IDX__ && __r__IDX__.status === 101 && __doWsUpgrades(__TOKEN__, __KEY__) === __wsBefore__IDX__) __doRequest(__TOKEN__, __KEY__, "wsUpgrade");
-      return __r__IDX__;
+      __doActiveStart(__TOKEN__, __KEY__, this);
+      try {
+        const __wsBefore__IDX__ = __doWsUpgrades(__TOKEN__, __KEY__);
+        const __r__IDX__ = await __origFetch__IDX__.apply(this, a);
+        if (__r__IDX__ && __r__IDX__.status === 101 && __doWsUpgrades(__TOKEN__, __KEY__) === __wsBefore__IDX__) __doRequest(__TOKEN__, __KEY__, "wsUpgrade");
+        return __r__IDX__;
+      } finally { __doActiveEnd(__TOKEN__, __KEY__, this); }
     };
   }
   if (typeof __t__IDX__.alarm === "function") {
     const __origAlarm__IDX__ = __t__IDX__.alarm;
     __WU__IDX__.prototype.alarm = async function (...a) {
       __doRequest(__TOKEN__, __KEY__, "alarm");
+      __doActiveStart(__TOKEN__, __KEY__, this);
       __alarmStart();
-      try { return await __origAlarm__IDX__.apply(this, a); } finally { __alarmEnd(); }
+      try { return await __origAlarm__IDX__.apply(this, a); } finally { __alarmEnd(); __doActiveEnd(__TOKEN__, __KEY__, this); }
     };
   }
   if (typeof __t__IDX__.webSocketMessage === "function") {
     const __origWsMsg__IDX__ = __t__IDX__.webSocketMessage;
     __WU__IDX__.prototype.webSocketMessage = function (...a) {
       __doRequest(__TOKEN__, __KEY__, "wsMessagesIn");
-      return __origWsMsg__IDX__.apply(this, a);
+      return __doActiveCall(__TOKEN__, __KEY__, this, () => __origWsMsg__IDX__.apply(this, a));
+    };
+  }
+  if (typeof __t__IDX__.webSocketClose === "function") {
+    const __origWsClose__IDX__ = __t__IDX__.webSocketClose;
+    __WU__IDX__.prototype.webSocketClose = function (...a) {
+      return __doActiveCall(__TOKEN__, __KEY__, this, () => __origWsClose__IDX__.apply(this, a));
+    };
+  }
+  if (typeof __t__IDX__.webSocketError === "function") {
+    const __origWsError__IDX__ = __t__IDX__.webSocketError;
+    __WU__IDX__.prototype.webSocketError = function (...a) {
+      return __doActiveCall(__TOKEN__, __KEY__, this, () => __origWsError__IDX__.apply(this, a));
     };
   }
   for (const __m__IDX__ of __doRpcNames(__user[__KEY__], DurableObject.prototype)) {
     const __orig__IDX__ = __t__IDX__[__m__IDX__];
     __WU__IDX__.prototype[__m__IDX__] = function (...a) {
       __doRequest(__TOKEN__, __KEY__, "rpc");
-      return __orig__IDX__.apply(this, a);
+      return __doActiveCall(__TOKEN__, __KEY__, this, () => __orig__IDX__.apply(this, a));
     };
   }
 }
@@ -871,6 +1061,39 @@ mod tests {
         // The per-worker probe entrypoint serves the DO usage path.
         assert!(js.contains(DO_USAGE_PATH), "{js}");
         assert!(js.contains("__doUsage("), "{js}");
+    }
+
+    #[test]
+    fn prelude_contains_do_active_seconds_hooks() {
+        // #463: per-instance busy counter feeding a per-class union
+        // `activeSeconds`, capped at 256 concurrently busy instances
+        // per class with `complete=false` on overflow.
+        for needle in [
+            "activeSeconds",
+            "complete",
+            "__doActiveStart",
+            "__doActiveEnd",
+            "__doActiveCall",
+            "256",
+            "webSocketClose",
+            "webSocketError",
+        ] {
+            assert!(PRELUDE_JS.contains(needle), "prelude missing {needle}");
+        }
+    }
+
+    #[test]
+    fn entry_js_wraps_do_active_lifecycle() {
+        let js = entry_js("index.js", &["Counter".to_string()]);
+        for needle in [
+            "__doActiveStart(",
+            "__doActiveEnd(",
+            "__doActiveCall(",
+            ".prototype.webSocketClose",
+            ".prototype.webSocketError",
+        ] {
+            assert!(js.contains(needle), "entry missing {needle}:\n{js}");
+        }
     }
 
     #[test]

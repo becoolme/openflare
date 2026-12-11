@@ -497,11 +497,7 @@ async fn drain_pipe_tailed<R: tokio::io::AsyncRead + Unpin>(
             while end > 0 && !trimmed.is_char_boundary(end) {
                 end -= 1;
             }
-            format!(
-                "{}…(+{}B)",
-                &trimmed[..end],
-                trimmed.len() - end
-            )
+            format!("{}…(+{}B)", &trimmed[..end], trimmed.len() - end)
         } else {
             trimmed.to_string()
         };

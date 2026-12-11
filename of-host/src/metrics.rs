@@ -442,11 +442,11 @@ fn declare_all(r: &Registry) {
     );
     // MIG-17: per-op placement/restore latency inside the launch
     // pipeline — {op} is acquire | release | renew | claim |
-    // restore_read | record_read. Covers both the pipeline threads
-    // and the actor-side renew/release paths.
+    // claim_rollback | restore_read | record_read. Covers both the
+    // pipeline threads and the actor-side renew/release paths.
     r.declare_histogram(
         "of_host_do_placement_op_seconds",
-        "DO placement pipeline operation duration (acquire|release|renew|claim|restore_read|record_read).",
+        "DO placement pipeline operation duration (acquire|release|renew|claim|claim_rollback|restore_read|record_read).",
         DURATION_BUCKETS,
     );
     r.declare_counter(
@@ -576,7 +576,7 @@ fn declare_all(r: &Registry) {
     );
     r.declare_counter(
         "of_host_do_writer_claim_total",
-        "DO writer-epoch claims by outcome.",
+        "DO writer-epoch claims by outcome (ok|failed, plus rolled-back|rollback-failed for a refused phase-2 set).",
     );
     r.declare_counter(
         "of_host_do_cleanup_failures_total",
