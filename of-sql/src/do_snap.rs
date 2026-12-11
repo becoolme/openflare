@@ -510,6 +510,58 @@ mod tests {
         ));
     }
 
+    /// #449: a hot rollback journal next to a DELETE-mode database must
+    /// never be copied into the snapshot. If it were restored beside the
+    /// image, opening the database could roll it back.
+    #[test]
+    fn snapshot_skips_hot_journal_sidecars() {
+        let dir = std::env::temp_dir().join(format!("of-dosnap-journal-{}", std::process::id()));
+        let _g = Scopeguard(dir.clone());
+        let src = dir.join("src");
+        std::fs::create_dir_all(&src).unwrap();
+        let db = src.join("obj.sqlite");
+        let conn = Connection::open(&db).unwrap();
+        conn.execute_batch(
+            "PRAGMA journal_mode=DELETE; \
+             CREATE TABLE t(v INTEGER); \
+             INSERT INTO t VALUES (1);",
+        )
+        .unwrap();
+        // Leave a real hot rollback journal behind: copy the database and its
+        // journal while an uncommitted transaction is open, then roll the
+        // writer back. Opening the copy recovers the journal; the backup API
+        // then captures only the committed row.
+        conn.execute_batch("BEGIN IMMEDIATE; INSERT INTO t VALUES (2);")
+            .unwrap();
+        let hot = dir.join("hot");
+        std::fs::create_dir_all(&hot).unwrap();
+        std::fs::copy(&db, hot.join("obj.sqlite")).unwrap();
+        std::fs::copy(
+            src.join("obj.sqlite-journal"),
+            hot.join("obj.sqlite-journal"),
+        )
+        .unwrap();
+        conn.execute_batch("ROLLBACK").unwrap();
+        drop(conn);
+
+        let out = dir.join("snap");
+        let meta = snapshot_dir(&hot, &out, 1, 1).unwrap();
+        assert!(
+            !meta.files.iter().any(|f| f.path.ends_with("-journal")),
+            "journal sidecar must not be in the snapshot manifest"
+        );
+        assert!(!out.join("obj.sqlite-journal").exists());
+
+        let dst = dir.join("restored");
+        place_verified(&out, &dst).unwrap();
+        assert!(!dst.join("obj.sqlite-journal").exists());
+        let conn = Connection::open(dst.join("obj.sqlite")).unwrap();
+        let n: i64 = conn
+            .query_row("SELECT COUNT(*) FROM t", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(n, 1);
+    }
+
     #[test]
     fn verify_rejects_tamper_and_traversal() {
         let dir = std::env::temp_dir().join(format!("of-dosnap-t-{}", std::process::id()));
