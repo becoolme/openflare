@@ -4970,8 +4970,11 @@ impl Actor {
                 // `.since` retention marker — the dir stays until the
                 // configured window lapses (operator recovery), and a
                 // missing/corrupt marker RESTARTS the window rather
-                // than deleting evidence early.
-                if let Some(qbase) = cname.strip_suffix(crate::do_transfer::QUARANTINE_SUFFIX) {
+                // than deleting evidence early. #444: a later
+                // quarantine of the same key is a separate generation
+                // `<key>.xfer-quarantine.<n>` with its own marker, so
+                // each copy expires on its own clock.
+                if crate::do_transfer::is_quarantine_dir_name(cname) {
                     let retention = self
                         .deps
                         .do_snap
@@ -4981,7 +4984,6 @@ impl Actor {
                     let age = crate::do_transfer::quarantine_age_ms(&worker_dir, cname, now_ms);
                     match age {
                         Some(a) if a >= retention => {
-                            let _ = qbase;
                             match crate::do_transfer::expire_quarantine(&worker_dir, cname) {
                                 Ok(()) => {
                                     crate::metrics::registry().inc(
@@ -10777,7 +10779,7 @@ impl SupervisorHost {
     /// Host-level purge of one class — object prefix via the ledger,
     /// then the local dir + every sibling marker/lease file naming
     /// that key (`.epoch`, `.lease-epoch`, `.final-snap-pending`,
-    /// `.xfer-quarantine[.since]`, `-sib-*`).
+    /// `.xfer-quarantine[.<generation>][.since]`, `-sib-*`).
     fn purge_absent_class(&mut self, tenant_id: &str, worker_id: &str, class_key: &str) {
         if let Some(purge) = &self.deps.purge {
             purge.queue(tenant_id, worker_id, class_key);
@@ -10799,7 +10801,9 @@ impl SupervisorHost {
                     .unwrap_or(name)
                     .strip_suffix(FINAL_PENDING_SUFFIX)
                     .unwrap_or(name);
-                let owned = crate::do_placement::lease_entry_class_key(base) == class_key
+                let owned = crate::do_transfer::quarantine_entry_class_key(name)
+                    .is_some_and(|k| k == class_key)
+                    || crate::do_placement::lease_entry_class_key(base) == class_key
                     || name.starts_with(&format!("{class_key}-sib-"));
                 if !owned {
                     continue;
@@ -14894,9 +14898,19 @@ sleep 10
         std::fs::create_dir_all(wdir.join(&keep)).unwrap();
         std::fs::write(wdir.join(&key).join("sqlite.db"), b"data").unwrap();
         // Lease + quarantine siblings naming the class are removed too,
-        // including a rotated recovery-backup generation.
+        // including a rotated recovery-backup generation and a later
+        // transfer-quarantine generation with its marker and sibling.
         std::fs::write(wdir.join(format!("{key}.lease-epoch")), b"1").unwrap();
         std::fs::create_dir_all(wdir.join(format!("{key}.replaced-bak.1-1700000000000"))).unwrap();
+        let qgen = wdir.join(format!("{key}.xfer-quarantine.1"));
+        std::fs::create_dir_all(&qgen).unwrap();
+        std::fs::write(qgen.join("sqlite.db"), b"fenced").unwrap();
+        std::fs::write(wdir.join(format!("{key}.xfer-quarantine.1.since")), b"1").unwrap();
+        std::fs::write(
+            wdir.join(format!("{key}.xfer-quarantine.1-sib-{key}.lease-epoch")),
+            b"1",
+        )
+        .unwrap();
         let (mut host, store) = purge_host(&dir);
         for k in [&key, &keep] {
             of_objstore::block_on_store(store.put(&format!("do/{k}/obj"), b"x")).unwrap();
@@ -14918,6 +14932,14 @@ sleep 10
                 .join(format!("{key}.replaced-bak.1-1700000000000"))
                 .exists(),
             "rotated recovery backup purges with its class"
+        );
+        assert!(
+            !qgen.exists()
+                && !wdir.join(format!("{key}.xfer-quarantine.1.since")).exists()
+                && !wdir
+                    .join(format!("{key}.xfer-quarantine.1-sib-{key}.lease-epoch"))
+                    .exists(),
+            "every transfer-quarantine generation purges with its class"
         );
         assert!(wdir.join(&keep).exists(), "sibling class retained");
         assert_eq!(store.len(), 1);
@@ -15043,15 +15065,24 @@ sleep 10
             "directory sibling follows the quarantine rename"
         );
 
-        // Backdate the retention marker past the configured window.
-        std::fs::write(
-            wdir.join(format!(
-                "{qname}{}",
-                crate::do_transfer::QUARANTINE_SINCE_SUFFIX
-            )),
-            (wall_now_ms() - 60_000).to_string(),
-        )
-        .unwrap();
+        // #444: an earlier quarantine of the same key may already
+        // exist; each generation must expire on its own marker.
+        let qgen = format!("{qname}.1");
+        let gen_dir = wdir.join(&qgen);
+        std::fs::create_dir_all(&gen_dir).unwrap();
+        std::fs::write(gen_dir.join("o1.sqlite"), b"older").unwrap();
+
+        // Backdate the retention markers past the configured window.
+        for name in [&qname, &qgen] {
+            std::fs::write(
+                wdir.join(format!(
+                    "{name}{}",
+                    crate::do_transfer::QUARANTINE_SINCE_SUFFIX
+                )),
+                (wall_now_ms() - 60_000).to_string(),
+            )
+            .unwrap();
+        }
 
         let store: Arc<dyn of_objstore::ObjectStore> = Arc::new(of_objstore::MemoryStore::new());
         let plc = Arc::new(crate::do_placement_store::ManifestDoPlacement::new(
@@ -15081,6 +15112,7 @@ sleep 10
         actor.maybe_sweep_do_dirs();
 
         assert!(!wdir.join(&qname).exists(), "expired quarantine removed");
+        assert!(!wdir.join(&qgen).exists(), "expired generation removed");
         let leftovers: Vec<String> = std::fs::read_dir(&wdir)
             .unwrap()
             .flatten()
