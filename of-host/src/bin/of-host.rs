@@ -584,6 +584,19 @@ async fn run_async(
             .prewarm_ttl
             .max(Duration::from_millis(config.ingress.switch_hold_ms) * 2);
     }
+    // #410: the counterpart to the prewarm raise above — a
+    // serialized-DO-switch drain must fit INSIDE one hold window.
+    // Hand the supervisor the same budget the ingress holds
+    // requests against, so its do_switch drain deadline caps at
+    // `switchHoldMs - doSwitchWaitUntilGraceMs` (upgraded sockets
+    // are force-closed 1001 and never count toward that wait).
+    // Holding disabled (`0`) → no cap: requests already fail fast
+    // and the plain drain timeout owns the switch.
+    sup_params.switch_hold_budget = if config.ingress.switch_hold_ms > 0 {
+        Some(Duration::from_millis(config.ingress.switch_hold_ms))
+    } else {
+        None
+    };
     let mut host = SupervisorHost::new(registry.clone(), deps, sup_params);
     // [geoip] (default on): open the MMDB if one is already on disk;
     // the sync task below fills/refreshes it. A missing or unreadable

@@ -536,6 +536,20 @@ impl ReportPlan {
             do_classes,
         }
     }
+
+    /// Every class whose alarms this cell is authoritative for: declared DO
+    /// classes plus workflow engines (which are themselves DO-backed).
+    pub fn alarm_classes(&self) -> BTreeSet<AlarmClass> {
+        self.workflows
+            .iter()
+            .chain(self.do_classes.iter())
+            .map(|target| AlarmClass {
+                tenant_id: target.tenant_id.clone(),
+                worker_id: target.worker_id.clone(),
+                class_key: target.class_key.clone(),
+            })
+            .collect()
+    }
 }
 
 // ======================= delta builder =======================
@@ -1373,6 +1387,13 @@ impl<T: ReportIo> Reporter<T> {
         now_ms: i64,
     ) -> Result<TickReport, String> {
         let plan = ReportPlan::from_desired(desired);
+        if let Some(index) = &self.alarm_index {
+            match index.apply_plan(&plan.alarm_classes()) {
+                Ok(0) => {}
+                Ok(pruned) => tracing::info!(pruned, "do alarm index pruned stale classes"),
+                Err(e) => tracing::warn!(error = %e, "do alarm index plan prune failed"),
+            }
+        }
         let mut report = TickReport::default();
         let mut pods = Vec::new();
         for pod_id in assignments.keys() {
@@ -2104,6 +2125,15 @@ of_tenant_memory_rss_bytes{{tenant_id="team"}} 1024
             .any(|d| d.class_name == "Shared" && d.worker_id == "worker-b"));
         assert!(plan.d1.is_empty());
         assert!(plan.queues.is_empty());
+        let alarm_classes = plan.alarm_classes();
+        assert_eq!(alarm_classes.len(), 4);
+        for target in plan.workflows.iter().chain(plan.do_classes.iter()) {
+            assert!(alarm_classes.contains(&AlarmClass {
+                tenant_id: target.tenant_id.clone(),
+                worker_id: target.worker_id.clone(),
+                class_key: target.class_key.clone(),
+            }));
+        }
 
         // D1 Query Insights is per-database signed desired state: only the
         // explicitly marked database id is passed to the stats collector's
@@ -2378,6 +2408,58 @@ of_tenant_memory_rss_bytes{{tenant_id="team"}} 1024
             .all(|s| s.takeover.as_deref() == Some("waiting-for-lease")));
         let v = serde_json::to_value(sets[0]).unwrap();
         assert_eq!(v["takeover"], "waiting-for-lease");
+    }
+
+    #[tokio::test]
+    async fn reporter_prunes_alarm_entries_for_classes_missing_from_the_plan() {
+        let mut desired = {
+            let fixture: serde_json::Value = serde_json::from_str(include_str!(
+                "../../snapshot-protocol/fixtures/ts_compute_desired.json"
+            ))
+            .unwrap();
+            let envelope: serde_json::Value =
+                serde_json::from_str(fixture["envelope"].as_str().unwrap()).unwrap();
+            serde_json::from_value::<ComputeDesired>(envelope["payload"].clone()).unwrap()
+        };
+        desired.tenants.clear();
+        let tmp = tempfile::tempdir().unwrap();
+        let index = std::sync::Arc::new(AlarmIndex::open(Some(crate::alarm_index::index_path(
+            tmp.path(),
+        ))));
+        let stale = AlarmClass {
+            tenant_id: "team-001".into(),
+            worker_id: "worker-a".into(),
+            class_key: "f".repeat(64),
+        };
+        index
+            .observe_class(
+                &stale,
+                &[AlarmObservation {
+                    object_id: "c".repeat(64),
+                    at_ms: Some(42),
+                    known: true,
+                }],
+                0,
+            )
+            .unwrap();
+        assert_eq!(index.due(42).len(), 1);
+
+        let pushes = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mut reporter = Reporter::new(
+            MemoryIo {
+                pushes: pushes.clone(),
+                gates: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+            },
+            "cell-001",
+        )
+        .with_alarm_index(index.clone());
+        reporter
+            .tick(&desired, &BTreeMap::new(), 1_060_000)
+            .await
+            .unwrap();
+
+        assert!(index.due(42).is_empty());
+        assert_eq!(index.snapshot().len(), 0);
     }
 
     #[tokio::test]
