@@ -11,15 +11,34 @@ use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpListener;
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 fn block<T: Send>(f: impl std::future::Future<Output = T> + Send) -> T {
     of_objstore::block_on_store(async move { Ok::<T, ()>(f.await) }).unwrap()
 }
 
+/// Per-request timeout for the complete-timeout tests: small enough that the
+/// client gives up on a stalled complete, large enough that streaming a
+/// multipart object to the mock is never cut off while tests run in parallel.
+const COMPLETE_TIMEOUT_TEST: Duration = Duration::from_millis(500);
+
+/// How long the mock keeps a complete response open after committing the
+/// object. The client's complete timeout is six times the request timeout
+/// (3 s here), so this must be comfortably longer; the test itself finishes at
+/// the client timeout, not when the mock finally answers.
+const SLOW_COMPLETE: Duration = Duration::from_secs(5);
+
 #[derive(Default)]
 struct MockState {
     /// key -> stored bytes (the key part of the path-style `/{bucket}/{key}`).
     objects: BTreeMap<String, Vec<u8>>,
+    /// upload id -> (part number -> bytes) for in-flight multipart uploads.
+    uploads: BTreeMap<String, BTreeMap<u32, Vec<u8>>>,
+    /// Upload ids that received an abort request.
+    aborted_uploads: Vec<String>,
+    /// When set, complete-multipart answers HTTP 200 with an `<Error>` body
+    /// (some S3-compatible backends report failures that way).
+    complete_error: bool,
     /// Full record of (method, path+query, headers, body).
     requests: Vec<(String, String, Vec<(String, String)>, Vec<u8>)>,
     /// list behavior: true -> always IsTruncated+token (probes truncation reporting).
@@ -28,6 +47,46 @@ struct MockState {
     /// When set, list responses are paginated at this many items (contents
     /// plus common prefixes) with a continuation token, like real S3.
     list_page_size: Option<usize>,
+    /// When set, a GET body is written in eight chunks with this delay between
+    /// them, so the whole download takes longer than the client timeout while
+    /// no single read stalls for that long.
+    slow_body_chunk_delay: Option<Duration>,
+    /// When set, CompleteMultipartUpload commits the object and then waits this
+    /// long before answering (simulating an S3 keeping the connection alive
+    /// while it finalizes a large upload).
+    slow_complete: Option<Duration>,
+    /// When true, part uploads answer with the MD5 of the part body and a
+    /// complete stores the S3 composite multipart ETag, so a HEAD can prove
+    /// which upload produced the object. Otherwise part ETags are opaque
+    /// (`part-N`), which cannot be used to prove ownership.
+    md5_etags: bool,
+    /// key -> ETag of the object written by a completed multipart upload.
+    object_etags: BTreeMap<String, String>,
+    /// When set, HEAD reports this ETag instead of the stored one (a competing
+    /// writer that committed a same-sized object under the same key).
+    head_etag_override: Option<String>,
+}
+
+/// S3 composite multipart ETag: `hex(md5(concat(raw part md5s)))-N`.
+fn composite_etag(part_md5s: &[String]) -> String {
+    let mut concat = Vec::with_capacity(part_md5s.len() * 16);
+    for md5_hex in part_md5s {
+        concat.extend_from_slice(&hex::decode(md5_hex).unwrap());
+    }
+    format!("{:x}-{}", md5::compute(&concat), part_md5s.len())
+}
+
+/// One query parameter from the raw request target, percent-decoded for the
+/// characters the mock cares about (`%2F` in prefixes).
+fn query_param(query: &str, name: &str) -> Option<String> {
+    for part in query.split('&') {
+        if let Some((k, v)) = part.split_once('=') {
+            if k == name {
+                return Some(v.replace("%2F", "/").replace("%2f", "/"));
+            }
+        }
+    }
+    None
 }
 
 fn read_request(
@@ -59,173 +118,343 @@ fn read_request(
     (method, path, headers, body)
 }
 
-fn respond(stream: &mut impl Write, status: &str, headers: &[(&str, &str)], body: &[u8]) {
-    let mut out = format!(
-        "HTTP/1.1 {status}\r\ncontent-length: {}\r\nconnection: close\r\n",
-        body.len()
-    );
+fn try_respond(
+    stream: &mut impl Write,
+    status: &str,
+    headers: &[(&str, &str)],
+    body: &[u8],
+) -> std::io::Result<()> {
+    respond_with_length(stream, status, headers, body.len(), body)
+}
+
+fn respond_with_length(
+    stream: &mut impl Write,
+    status: &str,
+    headers: &[(&str, &str)],
+    length: usize,
+    body: &[u8],
+) -> std::io::Result<()> {
+    let mut out = format!("HTTP/1.1 {status}\r\ncontent-length: {length}\r\nconnection: close\r\n");
     for (k, v) in headers {
         out.push_str(&format!("{k}: {v}\r\n"));
     }
     out.push_str("\r\n");
-    stream.write_all(out.as_bytes()).unwrap();
-    stream.write_all(body).unwrap();
+    stream.write_all(out.as_bytes())?;
+    stream.write_all(body)?;
+    stream.flush()
+}
+
+fn respond(stream: &mut impl Write, status: &str, headers: &[(&str, &str)], body: &[u8]) {
+    try_respond(stream, status, headers, body).unwrap();
 }
 
 fn serve(state: Arc<Mutex<MockState>>, listener: TcpListener) {
     for stream in listener.incoming() {
-        let mut stream = match stream {
+        let stream = match stream {
             Ok(s) => s,
             Err(_) => continue,
         };
-        let mut reader = BufReader::new(stream.try_clone().unwrap());
-        let (method, path, headers, body) = read_request(&mut reader);
-        let mut st = state.lock().unwrap();
-        st.requests
-            .push((method.clone(), path.clone(), headers.clone(), body.clone()));
-        // path-style: /{bucket}/{key}
-        let key = path
-            .split('?')
-            .next()
-            .unwrap()
-            .trim_start_matches("/b/")
-            .to_string();
-        let is_list = path.split('?').nth(1).unwrap_or("").contains("list-type=2");
-        if method == "PUT" {
-            st.objects.insert(key, body);
-            drop(st);
-            respond(&mut stream, "200 OK", &[("etag", "\"deadbeef\"")], b"");
-        } else if method == "GET" && is_list {
-            st.list_pages += 1;
-            let page = st.list_pages;
-            let forever = st.list_forever_truncated;
-            // RV-R28 #3: functional list mock — honors prefix /
-            // start-after / delimiter like real S3 so wire tests
-            // can observe the signed query params and the response
-            // shape the store parses (Contents + CommonPrefixes).
-            let query = path.split('?').nth(1).unwrap_or("").to_string();
-            let qp = |name: &str| -> Option<String> {
-                for part in query.split('&') {
-                    if let Some((k, v)) = part.split_once('=') {
-                        if k == name {
-                            return Some(v.replace("%2F", "/").replace("%2f", "/"));
-                        }
-                    }
-                }
-                None
-            };
-            let (pfx, after, delim) = (
-                qp("prefix").unwrap_or_default(),
-                qp("start-after"),
-                qp("delimiter"),
+        // One thread per connection: a slow complete must not block the HEAD
+        // that verifies whether it actually committed the object.
+        let state = state.clone();
+        std::thread::spawn(move || handle_connection(state, stream));
+    }
+}
+
+fn handle_connection(state: Arc<Mutex<MockState>>, mut stream: std::net::TcpStream) {
+    let mut reader = BufReader::new(stream.try_clone().unwrap());
+    let (method, path, headers, body) = read_request(&mut reader);
+    let mut st = state.lock().unwrap();
+    st.requests
+        .push((method.clone(), path.clone(), headers.clone(), body.clone()));
+    // path-style: /{bucket}/{key}
+    let key = path
+        .split('?')
+        .next()
+        .unwrap()
+        .trim_start_matches("/b/")
+        .to_string();
+    let is_list = path.split('?').nth(1).unwrap_or("").contains("list-type=2");
+    let query = path.split('?').nth(1).unwrap_or("").to_string();
+    if method == "POST" && query_param(&query, "uploads").is_some() {
+        let id = format!("u{}", st.uploads.len() + 1);
+        st.uploads.insert(id.clone(), BTreeMap::new());
+        drop(st);
+        let xml = format!(
+                "<?xml version=\"1.0\"?><InitiateMultipartUploadResult><UploadId>{id}</UploadId></InitiateMultipartUploadResult>"
             );
-            let mut xml = String::from("<?xml version=\"1.0\"?><ListBucketResult><IsTruncated>");
-            if forever {
-                xml.push_str(&format!(
-                    "true</IsTruncated>\
-                     <NextContinuationToken>tok-{page}</NextContinuationToken>\
-                     <Contents><Key>k-{page}-a</Key><Size>1</Size></Contents>\
-                     <Contents><Key>k-{page}-b</Key><Size>2</Size></Contents>\
-                     </ListBucketResult>"
-                ));
-            } else {
-                // (key, Some(size)) for an object, (prefix, None) for a
-                // folded common prefix, in key order like S3. The mock's
-                // continuation token is the last item it returned; keys
-                // folded into a returned prefix are skipped on resume.
-                let resume = qp("continuation-token");
-                let limit = st.list_page_size.unwrap_or(usize::MAX);
-                let start = resume.clone().unwrap_or_else(|| pfx.clone());
-                let mut items: Vec<(String, Option<usize>)> = Vec::new();
-                for (k, v) in st.objects.range(start..) {
-                    if !k.starts_with(pfx.as_str()) {
-                        break;
-                    }
-                    if let Some(a) = &after {
-                        if k.as_str() <= a.as_str() {
-                            continue;
-                        }
-                    }
-                    if let Some(r) = &resume {
-                        if k.as_str() <= r.as_str() || k.starts_with(r.as_str()) {
-                            continue;
-                        }
-                    }
-                    let rest = &k[pfx.len()..];
-                    let item = match delim
-                        .as_ref()
-                        .and_then(|d| rest.find(d.as_str()).map(|i| (d, i)))
-                    {
-                        Some((d, i)) => (format!("{}{}", pfx, &rest[..i + d.len()]), None),
-                        None => (k.clone(), Some(v.len())),
-                    };
-                    // Keys under one folded prefix are contiguous.
-                    if items.last().map(|(last, _)| last) != Some(&item.0) {
-                        items.push(item);
-                    }
-                    // One extra item tells whether another page follows.
-                    if items.len() > limit {
-                        break;
-                    }
-                }
-                let more = items.len() > limit;
-                items.truncate(limit);
-                let mut body = String::new();
-                let mut last = None;
-                for (k, size) in items {
-                    match size {
-                        Some(size) => body.push_str(&format!(
-                            "<Contents><Key>{k}</Key><Size>{size}</Size></Contents>"
-                        )),
-                        None => body.push_str(&format!(
-                            "<CommonPrefixes><Prefix>{k}</Prefix></CommonPrefixes>"
-                        )),
-                    }
-                    last = Some(k);
-                }
-                match (more, last) {
-                    (true, Some(last)) => xml.push_str(&format!(
-                        "true</IsTruncated><NextContinuationToken>{last}</NextContinuationToken>"
-                    )),
-                    _ => xml.push_str("false</IsTruncated>"),
-                }
-                xml.push_str(&body);
-                xml.push_str("</ListBucketResult>");
-            }
+        respond(
+            &mut stream,
+            "200 OK",
+            &[("content-type", "application/xml")],
+            xml.as_bytes(),
+        );
+    } else if method == "POST" && query_param(&query, "uploadId").is_some() {
+        let id = query_param(&query, "uploadId").unwrap();
+        let conditional = headers
+            .iter()
+            .any(|(k, v)| k == "if-none-match" && v == "*");
+        let parts = st.uploads.remove(&id).unwrap_or_default();
+        let complete_error = st.complete_error;
+        if complete_error {
             drop(st);
+            let xml = "<?xml version=\"1.0\"?><Error><Code>PreconditionFailed</Code><Message>conditional write conflict</Message></Error>";
             respond(
                 &mut stream,
                 "200 OK",
                 &[("content-type", "application/xml")],
                 xml.as_bytes(),
             );
-        } else if method == "GET" {
-            match st.objects.get(&key) {
-                Some(bytes) => {
-                    let bytes = bytes.clone();
-                    drop(st);
-                    respond(&mut stream, "200 OK", &[("etag", "\"deadbeef\"")], &bytes);
+        } else if conditional && st.objects.contains_key(&key) {
+            drop(st);
+            respond(&mut stream, "412 Precondition Failed", &[], b"");
+        } else {
+            let mut assembled = Vec::new();
+            let mut part_md5s: Vec<String> = Vec::new();
+            let md5_etags = st.md5_etags;
+            for (_, part) in parts {
+                if md5_etags {
+                    part_md5s.push(format!("{:x}", md5::compute(&part)));
                 }
-                None => {
-                    drop(st);
-                    respond(&mut stream, "404 Not Found", &[], b"");
+                assembled.extend_from_slice(&part);
+            }
+            let etag = if md5_etags {
+                composite_etag(&part_md5s)
+            } else {
+                format!("final-{id}")
+            };
+            st.objects.insert(key.clone(), assembled);
+            st.object_etags.insert(key, etag.clone());
+            let slow = st.slow_complete;
+            drop(st);
+            // A slow backend commits the object and only then holds the
+            // connection open while finalizing; the client may time out
+            // even though the object is already there.
+            if let Some(delay) = slow {
+                std::thread::sleep(delay);
+            }
+            let quoted = format!("\"{etag}\"");
+            let xml = format!(
+                    "<?xml version=\"1.0\"?><CompleteMultipartUploadResult><ETag>\"{etag}\"</ETag></CompleteMultipartUploadResult>"
+                );
+            let _ = try_respond(
+                &mut stream,
+                "200 OK",
+                &[
+                    ("etag", quoted.as_str()),
+                    ("content-type", "application/xml"),
+                ],
+                xml.as_bytes(),
+            );
+        }
+    } else if method == "DELETE" && query_param(&query, "uploadId").is_some() {
+        let id = query_param(&query, "uploadId").unwrap();
+        st.uploads.remove(&id);
+        st.aborted_uploads.push(id);
+        drop(st);
+        respond(&mut stream, "204 No Content", &[], b"");
+    } else if method == "PUT" && query_param(&query, "uploadId").is_some() {
+        let id = query_param(&query, "uploadId").unwrap();
+        let number: u32 = query_param(&query, "partNumber")
+            .and_then(|n| n.parse().ok())
+            .expect("upload part must carry partNumber");
+        st.uploads
+            .entry(id)
+            .or_default()
+            .insert(number, body.clone());
+        let md5_etags = st.md5_etags;
+        drop(st);
+        let etag = if md5_etags {
+            format!("\"{:x}\"", md5::compute(&body))
+        } else {
+            format!("\"part-{number}\"")
+        };
+        respond(&mut stream, "200 OK", &[("etag", etag.as_str())], b"");
+    } else if method == "PUT" {
+        st.objects.insert(key, body);
+        drop(st);
+        respond(&mut stream, "200 OK", &[("etag", "\"deadbeef\"")], b"");
+    } else if method == "GET" && is_list {
+        st.list_pages += 1;
+        let page = st.list_pages;
+        let forever = st.list_forever_truncated;
+        // RV-R28 #3: functional list mock — honors prefix /
+        // start-after / delimiter like real S3 so wire tests
+        // can observe the signed query params and the response
+        // shape the store parses (Contents + CommonPrefixes).
+        let query = path.split('?').nth(1).unwrap_or("").to_string();
+        let qp = |name: &str| -> Option<String> {
+            for part in query.split('&') {
+                if let Some((k, v)) = part.split_once('=') {
+                    if k == name {
+                        return Some(v.replace("%2F", "/").replace("%2f", "/"));
+                    }
                 }
             }
+            None
+        };
+        let (pfx, after, delim) = (
+            qp("prefix").unwrap_or_default(),
+            qp("start-after"),
+            qp("delimiter"),
+        );
+        let mut xml = String::from("<?xml version=\"1.0\"?><ListBucketResult><IsTruncated>");
+        if forever {
+            xml.push_str(&format!(
+                "true</IsTruncated>\
+                     <NextContinuationToken>tok-{page}</NextContinuationToken>\
+                     <Contents><Key>k-{page}-a</Key><Size>1</Size></Contents>\
+                     <Contents><Key>k-{page}-b</Key><Size>2</Size></Contents>\
+                     </ListBucketResult>"
+            ));
         } else {
-            drop(st);
-            respond(&mut stream, "400 Bad Request", &[], b"");
+            // (key, Some(size)) for an object, (prefix, None) for a
+            // folded common prefix, in key order like S3. The mock's
+            // continuation token is the last item it returned; keys
+            // folded into a returned prefix are skipped on resume.
+            let resume = qp("continuation-token");
+            let limit = st.list_page_size.unwrap_or(usize::MAX);
+            let start = resume.clone().unwrap_or_else(|| pfx.clone());
+            let mut items: Vec<(String, Option<usize>)> = Vec::new();
+            for (k, v) in st.objects.range(start..) {
+                if !k.starts_with(pfx.as_str()) {
+                    break;
+                }
+                if let Some(a) = &after {
+                    if k.as_str() <= a.as_str() {
+                        continue;
+                    }
+                }
+                if let Some(r) = &resume {
+                    if k.as_str() <= r.as_str() || k.starts_with(r.as_str()) {
+                        continue;
+                    }
+                }
+                let rest = &k[pfx.len()..];
+                let item = match delim
+                    .as_ref()
+                    .and_then(|d| rest.find(d.as_str()).map(|i| (d, i)))
+                {
+                    Some((d, i)) => (format!("{}{}", pfx, &rest[..i + d.len()]), None),
+                    None => (k.clone(), Some(v.len())),
+                };
+                // Keys under one folded prefix are contiguous.
+                if items.last().map(|(last, _)| last) != Some(&item.0) {
+                    items.push(item);
+                }
+                // One extra item tells whether another page follows.
+                if items.len() > limit {
+                    break;
+                }
+            }
+            let more = items.len() > limit;
+            items.truncate(limit);
+            let mut body = String::new();
+            let mut last = None;
+            for (k, size) in items {
+                match size {
+                    Some(size) => body.push_str(&format!(
+                        "<Contents><Key>{k}</Key><Size>{size}</Size></Contents>"
+                    )),
+                    None => body.push_str(&format!(
+                        "<CommonPrefixes><Prefix>{k}</Prefix></CommonPrefixes>"
+                    )),
+                }
+                last = Some(k);
+            }
+            match (more, last) {
+                (true, Some(last)) => xml.push_str(&format!(
+                    "true</IsTruncated><NextContinuationToken>{last}</NextContinuationToken>"
+                )),
+                _ => xml.push_str("false</IsTruncated>"),
+            }
+            xml.push_str(&body);
+            xml.push_str("</ListBucketResult>");
         }
+        drop(st);
+        respond(
+            &mut stream,
+            "200 OK",
+            &[("content-type", "application/xml")],
+            xml.as_bytes(),
+        );
+    } else if method == "HEAD" {
+        match st.objects.get(&key) {
+            Some(bytes) => {
+                let len = bytes.len();
+                let etag = st
+                    .head_etag_override
+                    .clone()
+                    .or_else(|| st.object_etags.get(&key).cloned())
+                    .unwrap_or_else(|| "deadbeef".to_string());
+                drop(st);
+                let _ = respond_with_length(
+                    &mut stream,
+                    "200 OK",
+                    &[("etag", format!("\"{etag}\"").as_str())],
+                    len,
+                    b"",
+                );
+            }
+            None => {
+                drop(st);
+                respond(&mut stream, "404 Not Found", &[], b"");
+            }
+        }
+    } else if method == "GET" {
+        match st.objects.get(&key) {
+            Some(bytes) => {
+                let bytes = bytes.clone();
+                let slow = st.slow_body_chunk_delay;
+                drop(st);
+                if let Some(delay) = slow {
+                    // Eight writes with pauses: the whole body takes
+                    // 8*delay, well past the client's per-request timeout,
+                    // but no single read stalls for that long.
+                    respond_with_length(
+                        &mut stream,
+                        "200 OK",
+                        &[("etag", "\"deadbeef\"")],
+                        bytes.len(),
+                        b"",
+                    )
+                    .unwrap();
+                    let chunk = bytes.len().div_ceil(8).max(1);
+                    for part in bytes.chunks(chunk) {
+                        // The client may give up (and close) during the slow
+                        // body; that is the case under test, not a failure.
+                        if stream
+                            .write_all(part)
+                            .and_then(|()| stream.flush())
+                            .is_err()
+                        {
+                            break;
+                        }
+                        std::thread::sleep(delay);
+                    }
+                } else {
+                    respond(&mut stream, "200 OK", &[("etag", "\"deadbeef\"")], &bytes);
+                }
+            }
+            None => {
+                drop(st);
+                respond(&mut stream, "404 Not Found", &[], b"");
+            }
+        }
+    } else {
+        drop(st);
+        respond(&mut stream, "400 Bad Request", &[], b"");
     }
 }
 
-fn store_at(addr: std::net::SocketAddr) -> S3Store {
+fn store_at_with_timeout(addr: std::net::SocketAddr, timeout: Duration) -> S3Store {
     S3Store::new(S3StoreConfig {
         endpoint: format!("http://{addr}"),
         region: "auto".into(),
         bucket: "b".into(),
         access_key: "ak".into(),
         secret_key: SecretString::new("sk"),
-        timeout: std::time::Duration::from_secs(5),
+        timeout,
         conditional_writes: true,
         retries: 1,
         prefix: String::new(),
@@ -241,12 +470,19 @@ fn spawn_mock(list_forever_truncated: bool) -> (S3Store, Arc<Mutex<MockState>>) 
 }
 
 fn spawn_mock_with(state: MockState) -> (S3Store, Arc<Mutex<MockState>>) {
+    spawn_mock_with_timeout(state, Duration::from_secs(5))
+}
+
+fn spawn_mock_with_timeout(
+    state: MockState,
+    timeout: Duration,
+) -> (S3Store, Arc<Mutex<MockState>>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
     let state = Arc::new(Mutex::new(state));
     let st = state.clone();
     std::thread::spawn(move || serve(st, listener));
-    (store_at(addr), state)
+    (store_at_with_timeout(addr, timeout), state)
 }
 
 #[test]
@@ -587,5 +823,305 @@ fn get_to_file_sha256_matches_content_and_put_file_report() {
     assert_eq!(
         got.sha256, put.sha256,
         "put_file and get_to_file must agree"
+    );
+}
+
+/// A snapshot larger than the in-memory PUT bound is streamed through the
+/// multipart API: parts arrive in order, the completed object holds exactly the
+/// source bytes, and the reported sha256 covers the whole content once.
+#[test]
+fn put_file_streams_large_sources_through_multipart() {
+    let (store, state) = spawn_mock(false);
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("big.snap");
+    // One full 16 MiB part plus a 3-byte tail.
+    let payload: Vec<u8> = (0u8..=255).cycle().take(16 * 1024 * 1024 + 3).collect();
+    std::fs::write(&src, &payload).unwrap();
+
+    let put = block(store.put_file("w/snap-big.snap", &src, true)).unwrap();
+    assert_eq!(put.len, payload.len() as u64);
+    assert_eq!(put.sha256, sha256_hex(&payload));
+
+    let st = state.lock().unwrap();
+    // One create, two parts, one complete.
+    let creates = st
+        .requests
+        .iter()
+        .filter(|(m, p, _, _)| m == "POST" && p.contains("uploads"))
+        .count();
+    assert_eq!(creates, 1);
+    let part_numbers: Vec<String> = st
+        .requests
+        .iter()
+        .filter(|(m, _, _, _)| m == "PUT")
+        .filter_map(|(_, p, _, _)| query_param(p.split('?').nth(1).unwrap_or(""), "partNumber"))
+        .collect();
+    assert_eq!(part_numbers, vec!["1", "2"]);
+    assert_eq!(
+        st.objects.get("w/snap-big.snap"),
+        Some(&payload),
+        "completed object must hold every byte"
+    );
+    assert!(
+        st.aborted_uploads.is_empty(),
+        "successful upload is not aborted"
+    );
+}
+
+/// Some S3-compatible backends report a failed complete as HTTP 200 with an
+/// `<Error>` body; that must map to its semantic error, not a stored object.
+#[test]
+fn put_file_multipart_maps_error_body_on_complete() {
+    let (store, state) = spawn_mock_with(MockState {
+        complete_error: true,
+        ..Default::default()
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("big.snap");
+    std::fs::write(&src, vec![7u8; 9 * 1024 * 1024]).unwrap();
+
+    let err = block(store.put_file("w/snap-big.snap", &src, true)).unwrap_err();
+    assert!(
+        matches!(err, of_objstore::StoreError::PreconditionFailed),
+        "error body must map by code: {err:?}"
+    );
+    let st = state.lock().unwrap();
+    assert_eq!(st.aborted_uploads, vec!["u1".to_string()]);
+    assert!(st.objects.is_empty(), "a failed complete stores nothing");
+}
+
+#[test]
+fn put_file_multipart_enforces_if_none_match_on_complete() {
+    let (store, state) = spawn_mock(false);
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("big.snap");
+    let payload: Vec<u8> = (0u8..=255).cycle().take(9 * 1024 * 1024).collect();
+    std::fs::write(&src, &payload).unwrap();
+    block(store.put("w/snap-big.snap", b"existing")).unwrap();
+
+    let err = block(store.put_file("w/snap-big.snap", &src, true)).unwrap_err();
+    assert!(
+        matches!(err, of_objstore::StoreError::PreconditionFailed),
+        "conditional completion mismatch must surface as PreconditionFailed: {err:?}"
+    );
+
+    let st = state.lock().unwrap();
+    let (_, complete_path, complete_headers, _) = st
+        .requests
+        .iter()
+        .find(|(m, p, _, _)| m == "POST" && p.contains("uploadId="))
+        .expect("complete must be attempted");
+    assert!(complete_path.contains("uploadId="));
+    assert!(
+        complete_headers
+            .iter()
+            .any(|(k, v)| k == "if-none-match" && v == "*"),
+        "complete must be conditional"
+    );
+    assert_eq!(st.aborted_uploads, vec!["u1".to_string()]);
+    assert_eq!(
+        st.objects.get("w/snap-big.snap").map(|v| v.as_slice()),
+        Some(b"existing".as_slice()),
+        "the losing upload must not replace the existing object"
+    );
+}
+
+/// A snapshot download may legitimately take far longer than one HTTP request
+/// timeout: the configured timeout has to bound an idle read, not the whole
+/// body. With a total-request timeout a multi-GiB restore fails once the body
+/// takes longer than `timeout`, even while bytes keep arriving.
+#[test]
+fn get_to_file_completes_when_download_exceeds_request_timeout() {
+    let timeout = Duration::from_millis(500);
+    let (store, _state) = spawn_mock_with_timeout(
+        MockState {
+            slow_body_chunk_delay: Some(Duration::from_millis(150)),
+            ..Default::default()
+        },
+        timeout,
+    );
+    let payload: Vec<u8> = (0u8..=255).cycle().take(8_000).collect();
+    block(store.put("w/slow.bin", &payload)).unwrap();
+
+    let dir = tempfile::tempdir().unwrap();
+    let dst = dir.path().join("dst.bin");
+    let started = Instant::now();
+    let got = block(store.get_to_file("w/slow.bin", &dst))
+        .unwrap()
+        .expect("object exists");
+    assert!(
+        started.elapsed() > timeout * 2,
+        "the download must really outlast the request timeout, took {:?}",
+        started.elapsed()
+    );
+    assert_eq!(std::fs::read(&dst).unwrap(), payload);
+    assert_eq!(got.len, payload.len() as u64);
+    assert_eq!(got.sha256, sha256_hex(&payload));
+}
+
+/// CompleteMultipartUpload can outlive the regular request timeout while the
+/// backend finalizes a large object. When the client times out after the
+/// backend already committed the object, `put_file` must HEAD the key and
+/// report success instead of aborting a completed upload.
+#[test]
+fn put_file_multipart_heads_object_after_complete_timeout() {
+    let timeout = COMPLETE_TIMEOUT_TEST;
+    let (store, state) = spawn_mock_with_timeout(
+        MockState {
+            md5_etags: true,
+            slow_complete: Some(SLOW_COMPLETE),
+            ..Default::default()
+        },
+        timeout,
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("big.snap");
+    let payload: Vec<u8> = (0u8..=255).cycle().take(9 * 1024 * 1024).collect();
+    std::fs::write(&src, &payload).unwrap();
+
+    let out = block(store.put_file("w/snap-big.snap", &src, true)).unwrap();
+    assert_eq!(out.len, payload.len() as u64);
+    assert_eq!(out.sha256, sha256_hex(&payload));
+
+    let st = state.lock().unwrap();
+    assert!(
+        st.aborted_uploads.is_empty(),
+        "a completed upload must not be aborted after the client timed out"
+    );
+    assert_eq!(
+        st.objects.get("w/snap-big.snap"),
+        Some(&payload),
+        "the committed object must survive"
+    );
+    assert!(
+        st.requests
+            .iter()
+            .any(|(m, p, _, _)| m == "HEAD" && p.starts_with("/b/w/snap-big.snap")),
+        "a timed-out complete must be verified with HEAD"
+    );
+}
+
+/// After a complete timeout, HEAD only proves the object is ours when it has
+/// the same size AND the composite ETag of the part ETags we uploaded. A
+/// backend that answers HEAD with that proof lets the upload report success.
+#[test]
+fn put_file_multipart_accepts_head_proving_composite_etag() {
+    let timeout = COMPLETE_TIMEOUT_TEST;
+    let (store, state) = spawn_mock_with_timeout(
+        MockState {
+            md5_etags: true,
+            slow_complete: Some(SLOW_COMPLETE),
+            ..Default::default()
+        },
+        timeout,
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("big.snap");
+    let payload: Vec<u8> = (0u8..=255).cycle().take(9 * 1024 * 1024).collect();
+    std::fs::write(&src, &payload).unwrap();
+
+    let out = block(store.put_file("w/snap-big.snap", &src, true)).unwrap();
+    assert_eq!(out.len, payload.len() as u64);
+    assert_eq!(out.sha256, sha256_hex(&payload));
+
+    // One 9 MiB part: etag = md5(md5(part)) "-1".
+    let part_md5 = format!("{:x}", md5::compute(&payload));
+    let expected = format!("{:x}-1", md5::compute(hex::decode(&part_md5).unwrap()));
+    assert_eq!(
+        out.etag, expected,
+        "the reported etag must be the one proven by HEAD"
+    );
+
+    let st = state.lock().unwrap();
+    assert!(
+        st.aborted_uploads.is_empty(),
+        "a proven upload must not be aborted"
+    );
+    assert_eq!(st.objects.get("w/snap-big.snap"), Some(&payload));
+}
+
+/// A same-sized object at the key is not proof that our conditional create
+/// won: another writer's identical-length object has a different ETag, and
+/// reporting `Ok` would let a CAS caller believe it won the create.
+#[test]
+fn put_file_multipart_rejects_head_with_foreign_etag() {
+    let timeout = COMPLETE_TIMEOUT_TEST;
+    let (store, state) = spawn_mock_with_timeout(
+        MockState {
+            md5_etags: true,
+            slow_complete: Some(SLOW_COMPLETE),
+            // A competing writer's same-sized object now sits at the key.
+            head_etag_override: Some(format!("{:x}-1", md5::compute(b"someone else"))),
+            ..Default::default()
+        },
+        timeout,
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("big.snap");
+    let payload: Vec<u8> = (0u8..=255).cycle().take(9 * 1024 * 1024).collect();
+    std::fs::write(&src, &payload).unwrap();
+
+    let err = block(store.put_file("w/snap-big.snap", &src, true)).unwrap_err();
+    assert!(
+        matches!(
+            err,
+            of_objstore::StoreError::Unavailable {
+                retryable: true,
+                ..
+            }
+        ),
+        "a foreign same-sized object must fail closed, not report success: {err:?}"
+    );
+    let st = state.lock().unwrap();
+    assert!(
+        st.requests
+            .iter()
+            .any(|(m, p, _, _)| m == "HEAD" && p.starts_with("/b/w/snap-big.snap")),
+        "the timeout recovery must consult HEAD before failing"
+    );
+}
+
+/// Part ETags that are not plain MD5s cannot be folded into the composite
+/// ETag, so ownership of a same-sized object cannot be proven: fail closed.
+#[test]
+fn put_file_multipart_rejects_unprovable_part_etags() {
+    let timeout = COMPLETE_TIMEOUT_TEST;
+    let (store, state) = spawn_mock_with_timeout(
+        MockState {
+            // Opaque `part-N` ETags, and HEAD reports the etag the complete
+            // would have returned, so only the missing proof can fail this.
+            md5_etags: false,
+            slow_complete: Some(SLOW_COMPLETE),
+            ..Default::default()
+        },
+        timeout,
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("big.snap");
+    let payload: Vec<u8> = (0u8..=255).cycle().take(9 * 1024 * 1024).collect();
+    std::fs::write(&src, &payload).unwrap();
+
+    let err = block(store.put_file("w/snap-big.snap", &src, true)).unwrap_err();
+    assert!(
+        matches!(
+            err,
+            of_objstore::StoreError::Unavailable {
+                retryable: true,
+                ..
+            }
+        ),
+        "unprovable part ETags must fail closed: {err:?}"
+    );
+    let st = state.lock().unwrap();
+    assert!(
+        st.requests
+            .iter()
+            .any(|(m, p, _, _)| m == "HEAD" && p.starts_with("/b/w/snap-big.snap")),
+        "the timeout recovery must consult HEAD before failing"
+    );
+    assert_eq!(
+        st.objects.get("w/snap-big.snap"),
+        Some(&payload),
+        "the mock committed the bytes; the client still must not claim them"
     );
 }
