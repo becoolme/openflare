@@ -13251,21 +13251,19 @@ sleep 10
         actor.install_gen(gen, "d");
         assert!(actor.active.is_some(), "new generation installed");
 
-        let retried_pre = snap_outcome("final-retried-ok");
         actor.service_departing_snapshots();
         assert!(
             !actor.departing_snap_pending.contains_key(&pair),
             "stale departing entry must stand down for a still-desired class"
         );
         assert!(!marker.exists(), "stand-down clears the stale marker");
+        // The scope-level absence is the witness that no retry landed.
+        // `of_host_do_snapshots_total` is process-global and other tests
+        // in this binary commit departing retries for the same tenant,
+        // so a before/after counter delta here races them.
         assert!(
             plc.snapshot_ref(&scope).unwrap().is_none(),
             "no Final snapshot may be uploaded for a still-desired class"
-        );
-        assert_eq!(
-            snap_outcome("final-retried-ok"),
-            retried_pre,
-            "no departing-Final retry may commit for a still-desired class"
         );
         assert!(
             actor.held_departing.is_empty(),
