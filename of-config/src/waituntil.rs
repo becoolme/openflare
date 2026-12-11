@@ -37,9 +37,25 @@
 //!   name, import, or shadow it;
 //! * a tenant `export class OfWaituntilProbe` or a bundle module
 //!   named `of-wu-entry.mjs`/`of-wu-prelude.mjs` is a render-time
-//!   `ConfigError`, never a silent shadow;
+//!   `ConfigError`, never a silent shadow; a tenant module that
+//!   literally references either reserved module name is rejected
+//!   the same way (#462);
 //! * the probe socket is a host-private unix path; tenants get no
 //!   binding to `of-wu-probe` and no route onto its socket.
+//!
+//! DO metering (#462): the same prelude carries per-class
+//! cumulative counters (module-private; snapshot copies only, no
+//! reset export). SQL rows are exact cursor `rowsRead`/`rowsWritten`
+//! deltas, KV storage rows are per-key estimates, each `setAlarm`
+//! counts one row written, and requests are counted by kind
+//! (`http`/`rpc`/`alarm`/`wsUpgrade`/`wsMessagesIn`). The counters
+//! are keyed by DO class name only — never by DO instance. The
+//! aggregate probe serves them at `GET /of/do-usage` as
+//! `{workerId: {className: counters}}` for the current generation.
+//! Counter accessors require a per-tenant token derived from the
+//! host pepper (`do_usage_token`); tenant code importing the
+//! prelude by a computed specifier still cannot read, reset, or
+//! inflate the counters without it.
 
 /// Service name of the per-generation aggregate probe worker.
 pub const PROBE_SERVICE: &str = "of-wu-probe";
@@ -55,6 +71,14 @@ pub const PRELUDE_MODULE: &str = "of-wu-prelude.mjs";
 pub const PROBE_MODULE: &str = "of-wu-probe.mjs";
 /// Request path the supervisor probes (`GET` on the probe socket).
 pub const PROBE_PATH: &str = "/of/waituntil";
+/// Request path for per-worker DO usage counters (#462), served by
+/// the aggregate probe on the same private socket.
+pub const DO_USAGE_PATH: &str = "/of/do-usage";
+/// Header carrying the DO-usage token from the aggregate probe to
+/// each worker's `OfWaituntilProbe` entrypoint (#462). Tenant code
+/// cannot reach the probe socket and does not know the token, so a
+/// tenant-constructed probe instance cannot read the counters.
+pub const DO_USAGE_HEADER: &str = "x-of-do-usage";
 /// Service-binding names on the probe worker, one per wrapped worker.
 pub const PROBE_BINDING_PREFIX: &str = "OF_WU_";
 
@@ -108,9 +132,315 @@ export function __makeCache(env) {
     },
   });
 }
-export function __wrapCtx(ctx, env) {
+// DO metering (#462): per-class cumulative counters in module
+// scope. Never exported as a mutable object — entry code gets a
+// deep-copied snapshot via __doUsage(token) and there is no reset.
+// Accessors require the per-tenant token baked into the prelude by
+// `prelude_js` (placeholder = unarmed, legacy renders).
+const __DO_TOKEN = "__OF_DO_TOKEN__";
+const __DO_TOKEN_UNARMED = "__OF_DO_TOKEN_UNARMED__";
+const __doCounters = new Map();
+const __doStorageSeen = new WeakSet();
+const __doSqlSeen = new WeakSet();
+const __doCursorSeen = new WeakSet();
+const __doCursorLast = new WeakMap();
+const __doIterSeen = new WeakSet();
+const __doAcceptSeen = new WeakSet();
+function __doOk(t) { return __DO_TOKEN === __DO_TOKEN_UNARMED || t === __DO_TOKEN; }
+function __doFor(name) {
+  let c = __doCounters.get(name);
+  if (!c) {
+    c = {
+      sqlRowsRead: 0,
+      sqlRowsWritten: 0,
+      kvRowsReadEstimated: 0,
+      kvRowsWrittenEstimated: 0,
+      deleteAllCalls: 0,
+      alarmRowsWritten: 0,
+      requests: { http: 0, rpc: 0, alarm: 0, wsUpgrade: 0, wsMessagesIn: 0 },
+    };
+    __doCounters.set(name, c);
+  }
+  return c;
+}
+export function __doEnsure(t, name) {
+  if (!__doOk(t) || typeof name !== "string" || !name) return;
+  __doFor(name);
+}
+export function __doRequest(t, name, kind) {
+  if (!__doOk(t) || typeof name !== "string" || !name) return;
+  const c = __doFor(name);
+  if (kind === "http") c.requests.http += 1;
+  else if (kind === "rpc") c.requests.rpc += 1;
+  else if (kind === "alarm") c.requests.alarm += 1;
+  else if (kind === "wsUpgrade") c.requests.wsUpgrade += 1;
+  else if (kind === "wsMessagesIn") c.requests.wsMessagesIn += 1;
+}
+export function __doWsUpgrades(t, name) {
+  if (!__doOk(t) || typeof name !== "string") return 0;
+  return __doFor(name).requests.wsUpgrade;
+}
+export function __doUsage(t) {
+  if (!__doOk(t)) return {};
+  const out = {};
+  for (const [name, c] of __doCounters) {
+    out[name] = {
+      sqlRowsRead: c.sqlRowsRead,
+      sqlRowsWritten: c.sqlRowsWritten,
+      kvRowsReadEstimated: c.kvRowsReadEstimated,
+      kvRowsWrittenEstimated: c.kvRowsWrittenEstimated,
+      deleteAllCalls: c.deleteAllCalls,
+      alarmRowsWritten: c.alarmRowsWritten,
+      requests: {
+        http: c.requests.http,
+        rpc: c.requests.rpc,
+        alarm: c.requests.alarm,
+        wsUpgrade: c.requests.wsUpgrade,
+        wsMessagesIn: c.requests.wsMessagesIn,
+      },
+    };
+  }
+  return out;
+}
+function __doReplace(obj, name, wrapped) {
+  try {
+    obj[name] = wrapped;
+    if (obj[name] === wrapped) return true;
+  } catch (e) {}
+  try {
+    Object.defineProperty(obj, name, { value: wrapped, configurable: true, writable: true });
+    return obj[name] === wrapped;
+  } catch (e) {
+    return false;
+  }
+}
+function __doPutCount(a0, a1) {
+  if (Array.isArray(a0)) return a0.length || 1;
+  if (a0 && typeof a0 === "object" && a1 === undefined) {
+    try { return Object.keys(a0).length; } catch (e) { return 1; }
+  }
+  return 1;
+}
+function __doListCount(v) {
+  try {
+    if (!v) return 0;
+    if (typeof v.size === "number") return v.size;
+    if (Array.isArray(v)) return v.length;
+    if (typeof v.keys === "function") {
+      let n = 0;
+      for (const _k of v.keys()) n += 1;
+      return n;
+    }
+  } catch (e) {}
+  return 0;
+}
+function __doSampleCursor(c, cursor) {
+  try {
+    const last = __doCursorLast.get(cursor) || { r: 0, w: 0 };
+    const r = Number(cursor.rowsRead) || 0;
+    const w = Number(cursor.rowsWritten) || 0;
+    if (r > last.r) c.sqlRowsRead += r - last.r;
+    if (w > last.w) c.sqlRowsWritten += w - last.w;
+    __doCursorLast.set(cursor, { r: Math.max(last.r, r), w: Math.max(last.w, w) });
+  } catch (e) {}
+}
+function __doWrapIter(c, cursor, iter) {
+  if (!iter || (typeof iter !== "object" && typeof iter !== "function") || iter === cursor) return iter;
+  if (__doIterSeen.has(iter)) return iter;
+  __doIterSeen.add(iter);
+  const origNext = iter.next;
+  if (typeof origNext === "function") {
+    __doReplace(iter, "next", function (...a) {
+      try { return origNext.apply(iter, a); } finally { __doSampleCursor(c, cursor); }
+    });
+  }
+  return iter;
+}
+function __doWrapCursor(c, cursor) {
+  if (!cursor || (typeof cursor !== "object" && typeof cursor !== "function")) return cursor;
+  if (__doCursorSeen.has(cursor)) return cursor;
+  __doCursorSeen.add(cursor);
+  __doSampleCursor(c, cursor);
+  let ok = true;
+  for (const name of ["next", "one", "toArray", "raw"]) {
+    let orig;
+    try { orig = cursor[name]; } catch (e) { continue; }
+    if (typeof orig !== "function") continue;
+    const wrapped = function (...a) {
+      try {
+        const r = orig.apply(cursor, a);
+        if (name === "raw") __doWrapIter(c, cursor, r);
+        return r;
+      } finally { __doSampleCursor(c, cursor); }
+    };
+    if (!__doReplace(cursor, name, wrapped)) ok = false;
+  }
+  try {
+    const origIt = cursor[Symbol.iterator];
+    if (typeof origIt === "function") {
+      const wrappedIt = function (...a) {
+        const it = origIt.apply(cursor, a);
+        if (it !== cursor) __doWrapIter(c, cursor, it);
+        return it;
+      };
+      if (!__doReplace(cursor, Symbol.iterator, wrappedIt)) ok = false;
+    }
+  } catch (e) { ok = false; }
+  if (!ok) {
+    const proxy = new Proxy(cursor, {
+      get(t, prop) {
+        if (prop === Symbol.iterator) {
+          return function (...a) {
+            const it = t[Symbol.iterator](...a);
+            if (it === t) return proxy;
+            __doWrapIter(c, t, it);
+            return it;
+          };
+        }
+        const v = Reflect.get(t, prop, t);
+        if (typeof v === "function" && (prop === "next" || prop === "one" || prop === "toArray" || prop === "raw")) {
+          return function (...a) {
+            try {
+              const r = v.apply(t, a);
+              if (prop === "raw") __doWrapIter(c, t, r);
+              return r;
+            } finally { __doSampleCursor(c, t); }
+          };
+        }
+        return v;
+      },
+    });
+    return proxy;
+  }
+  return cursor;
+}
+function __doWrapSql(sql, c) {
+  if (!sql || __doSqlSeen.has(sql)) return sql;
+  __doSqlSeen.add(sql);
+  const origExec = sql.exec;
+  if (typeof origExec !== "function") return sql;
+  __doReplace(sql, "exec", function (...a) {
+    const cur = origExec.apply(sql, a);
+    return __doWrapCursor(c, cur);
+  });
+  return sql;
+}
+function __doWrapStorage(storage, c) {
+  if (!storage || (typeof storage !== "object" && typeof storage !== "function")) return;
+  if (__doStorageSeen.has(storage)) return;
+  __doStorageSeen.add(storage);
+  const origGet = storage.get;
+  if (typeof origGet === "function") {
+    __doReplace(storage, "get", function (...a) {
+      c.kvRowsReadEstimated += Array.isArray(a[0]) ? a[0].length : 1;
+      return origGet.apply(storage, a);
+    });
+  }
+  const origPut = storage.put;
+  if (typeof origPut === "function") {
+    __doReplace(storage, "put", function (...a) {
+      c.kvRowsWrittenEstimated += __doPutCount(a[0], a[1]);
+      return origPut.apply(storage, a);
+    });
+  }
+  const origDelete = storage.delete;
+  if (typeof origDelete === "function") {
+    __doReplace(storage, "delete", function (...a) {
+      c.kvRowsWrittenEstimated += Array.isArray(a[0]) ? a[0].length : 1;
+      return origDelete.apply(storage, a);
+    });
+  }
+  const origList = storage.list;
+  if (typeof origList === "function") {
+    __doReplace(storage, "list", function (...a) {
+      const r = origList.apply(storage, a);
+      return Promise.resolve(r).then((v) => {
+        c.kvRowsReadEstimated += __doListCount(v);
+        return v;
+      });
+    });
+  }
+  const origDeleteAll = storage.deleteAll;
+  if (typeof origDeleteAll === "function") {
+    __doReplace(storage, "deleteAll", function (...a) {
+      c.deleteAllCalls += 1;
+      return origDeleteAll.apply(storage, a);
+    });
+  }
+  const origSetAlarm = storage.setAlarm;
+  if (typeof origSetAlarm === "function") {
+    __doReplace(storage, "setAlarm", function (...a) {
+      c.alarmRowsWritten += 1;
+      return origSetAlarm.apply(storage, a);
+    });
+  }
+  for (const txnName of ["transaction", "transactionSync"]) {
+    const origTxn = storage[txnName];
+    if (typeof origTxn !== "function") continue;
+    __doReplace(storage, txnName, function (...a) {
+      const fn = a[0];
+      if (typeof fn === "function") {
+        a[0] = (tx) => { __doWrapStorage(tx, c); return fn(tx); };
+      }
+      return origTxn.apply(storage, a);
+    });
+  }
+  try {
+    const sqlObj = storage.sql;
+    if (sqlObj) {
+      __doWrapSql(sqlObj, c);
+      __doReplace(storage, "sql", sqlObj);
+    }
+  } catch (e) {}
+}
+const __DO_LIFECYCLE = new Set(["constructor", "fetch", "alarm", "webSocketMessage", "webSocketClose", "webSocketError"]);
+// RPC method names of a tenant DO class: own + intermediate custom
+// prototype methods, stopping at the DurableObject base prototype
+// (passed by the entry module) and excluding lifecycle handlers
+// counted separately (fetch/alarm/webSocket*).
+export function __doRpcNames(Cls, baseProto) {
+  const out = [];
+  const seen = new Set();
+  const skip = __DO_LIFECYCLE;
+  let p = Cls && Cls.prototype;
+  while (p && p !== Object.prototype && p !== baseProto) {
+    for (const name of Object.getOwnPropertyNames(p)) {
+      if (seen.has(name) || skip.has(name)) continue;
+      seen.add(name);
+      let d;
+      try { d = Object.getOwnPropertyDescriptor(p, name); } catch (e) { continue; }
+      if (d && typeof d.value === "function") out.push(name);
+    }
+    p = Object.getPrototypeOf(p);
+  }
+  return out;
+}
+export function __wrapCtx(ctx, env, className, token) {
   if (ctx === null || ctx === undefined) {
     return ctx;
+  }
+  // #462: DO storage/request metering for a known DO class. Runs
+  // before the waitUntil early-return so a ctx without waitUntil
+  // still gets its storage wrapped, and before the tenant
+  // constructor body sees ctx (the subclass passes the real ctx).
+  if (typeof className === "string" && className && __doOk(token)) {
+    const __c = __doFor(className);
+    try {
+      const __st = ctx.storage;
+      if (__st) __doWrapStorage(__st, __c);
+    } catch (e) {}
+    try {
+      if (!__doAcceptSeen.has(ctx)) {
+        __doAcceptSeen.add(ctx);
+        const __origAccept = ctx.acceptWebSocket;
+        if (typeof __origAccept === "function") {
+          __doReplace(ctx, "acceptWebSocket", function (...a) {
+            __c.requests.wsUpgrade += Array.isArray(a[0]) ? (a[0].length || 1) : 1;
+            return __origAccept.apply(ctx, a);
+          });
+        }
+      }
+    } catch (e) {}
   }
   if (env && env.OF_CACHE_CTL && (ctx.cache === undefined || ctx.cache === null)) {
     try {
@@ -169,19 +499,61 @@ fn js_str(s: &str) -> String {
     serde_json::to_string(s).unwrap_or_else(|_| "\"\"".into())
 }
 
+/// Per-tenant DO-usage capability token (#462): hex SHA-256 of the
+/// host pepper and tenant id. The pepper is host-process secret
+/// material (never handed to tenant code), so a tenant importing
+/// the prelude cannot derive the token. Deterministic for a given
+/// pepper + tenant, so renders stay reproducible.
+pub fn do_usage_token(pepper: &str, tenant_id: &str) -> String {
+    use sha2::{Digest, Sha256};
+    hex::encode(Sha256::digest(
+        format!("of-do-usage-v1:{pepper}:{tenant_id}").as_bytes(),
+    ))
+}
+
+/// The prelude with the per-tenant DO-usage token baked in. An
+/// empty token leaves the `__OF_DO_TOKEN__` placeholder, which the
+/// prelude treats as unarmed (legacy/direct `entry_js` renders).
+pub fn prelude_js(token: &str) -> String {
+    if token.is_empty() {
+        return PRELUDE_JS.to_string();
+    }
+    PRELUDE_JS.replace("\"__OF_DO_TOKEN__\"", &js_str(token))
+}
+
 /// The per-worker wrapper entry module. `main` is the tenant's
 /// mainModule name (module specifier `./<main>`); `classes` are the
 /// locally-defined DO + workflow entrypoint class names that need a
-/// ctx-wrapping subclass re-exported under the same name.
+/// ctx-wrapping subclass re-exported under the same name. Every
+/// listed class is treated as a DO class for #462 metering and the
+/// DO-usage token is empty (prelude unarmed) — production renders
+/// use [`entry_js_do`] with the per-tenant token.
 pub fn entry_js(main: &str, classes: &[String]) -> String {
+    entry_js_do(main, classes, &[], "")
+}
+
+/// [`entry_js`] split by class kind: `do_classes` get DO metering
+/// (storage wrapping in `__wrapCtx`, fetch/alarm/webSocketMessage
+/// and RPC counting on the subclass prototype); `other_classes`
+/// (workflow entrypoints defined on this worker) keep the legacy
+/// ctx/alarm wrapping only, so workflow-engine storage traffic is
+/// not attributed to a DO class. `token` is the per-tenant
+/// DO-usage token from [`do_usage_token`].
+pub fn entry_js_do(
+    main: &str,
+    do_classes: &[String],
+    other_classes: &[String],
+    token: &str,
+) -> String {
+    let token_js = js_str(token);
     let spec = format!("./{main}");
     let mut out = String::with_capacity(PRELUDE_JS.len() + 1024);
     out.push_str("// of platform waitUntil wrapper (MIG-12) — modules[0] entry.\n");
     out.push_str(&format!(
-        "import {{ __track, __pending, __alarmStart, __alarmEnd, __alarmsPending, __wrapCtx, __wrapFailed, __listenersOf }} from {};\n",
+        "import {{ __track, __pending, __alarmStart, __alarmEnd, __alarmsPending, __wrapCtx, __wrapFailed, __listenersOf, __doEnsure, __doRequest, __doWsUpgrades, __doUsage, __doRpcNames }} from {};\n",
         js_str(&format!("./{PRELUDE_MODULE}"))
     ));
-    out.push_str("import { WorkerEntrypoint } from \"cloudflare:workers\";\n");
+    out.push_str("import { WorkerEntrypoint, DurableObject } from \"cloudflare:workers\";\n");
     out.push_str(&format!("import * as __user from {};\n", js_str(&spec)));
     out.push_str(
         r#"let __wrapped = true;
@@ -242,9 +614,17 @@ export default __wrapDefault(__user.default);
     );
     out.push_str(&format!("export * from {};\n", js_str(&spec)));
     out.push_str(&format!(
-        "export class {PROBE_ENTRYPOINT} extends WorkerEntrypoint {{\n  fetch() {{\n    return Response.json({{ pending: __pending(), alarms: __alarmsPending(), wrapped: __wrapped && !__wrapFailed() }});\n  }}\n}}\n"
+        "export class {PROBE_ENTRYPOINT} extends WorkerEntrypoint {{\n  fetch(req) {{\n    let __path = \"\";\n    let __tok = \"\";\n    try {{ __path = new URL(req && req.url || \"\").pathname; }} catch (e) {{}}\n    try {{ __tok = (req && req.headers && req.headers.get(\"{DO_USAGE_HEADER}\")) || \"\"; }} catch (e) {{}}\n    if (__path === \"{DO_USAGE_PATH}\") {{\n      const __want = {token_js};\n      if (__want !== \"\" && __tok !== __want) return Response.json({{ usage: {{}} }});\n      return Response.json({{ usage: __doUsage({token_js}) }});\n    }}\n    return Response.json({{ pending: __pending(), alarms: __alarmsPending(), wrapped: __wrapped && !__wrapFailed() }});\n  }}\n}}\n"
     ));
-    for (i, class) in classes.iter().enumerate() {
+    let mut idx = 0usize;
+    for class in do_classes {
+        let i = idx;
+        idx += 1;
+        out.push_str(&do_class_js(i, class, &token_js));
+    }
+    for class in other_classes {
+        let i = idx;
+        idx += 1;
         let key = js_str(class);
         out.push_str(&format!(
             "const __WU{i} = typeof __user[{key}] === \"function\"\n  ? (typeof __user[{key}].prototype.alarm === \"function\"\n    ? class extends __user[{key}] {{\n        constructor(ctx, env, ...rest) {{ super(__wrapCtx(ctx, env), env, ...rest); }}\n        async alarm(...a) {{\n          __alarmStart();\n          try {{ return await super.alarm(...a); }} finally {{ __alarmEnd(); }}\n        }}\n      }}\n    : class extends __user[{key}] {{\n        constructor(ctx, env, ...rest) {{ super(__wrapCtx(ctx, env), env, ...rest); }}\n      }})\n  : __user[{key}];\nexport {{ __WU{i} as {class} }};\n"
@@ -253,22 +633,103 @@ export default __wrapDefault(__user.default);
     out
 }
 
+/// Generated subclass + prototype metering installs for one DO
+/// class (#462). `token_js` is the already-quoted token literal.
+/// Lifecycle/RPC wrappers are assigned on the subclass prototype
+/// before the export, so workerd's RPC/alarm/WebSocket dispatch
+/// (which resolves methods on the exported class) hits them.
+fn do_class_js(i: usize, class: &str, token_js: &str) -> String {
+    let key = js_str(class);
+    const TMPL: &str = r#"const __WU__IDX__ = typeof __user[__KEY__] === "function"
+  ? class extends __user[__KEY__] {
+      constructor(ctx, env, ...rest) { super(__wrapCtx(ctx, env, __KEY__, __TOKEN__), env, ...rest); }
+    }
+  : __user[__KEY__];
+if (typeof __WU__IDX__ === "function" && __WU__IDX__ !== __user[__KEY__]) {
+  __doEnsure(__TOKEN__, __KEY__);
+  const __t__IDX__ = __user[__KEY__].prototype;
+  if (typeof __t__IDX__.fetch === "function") {
+    const __origFetch__IDX__ = __t__IDX__.fetch;
+    __WU__IDX__.prototype.fetch = async function (...a) {
+      __doRequest(__TOKEN__, __KEY__, "http");
+      const __wsBefore__IDX__ = __doWsUpgrades(__TOKEN__, __KEY__);
+      const __r__IDX__ = await __origFetch__IDX__.apply(this, a);
+      if (__r__IDX__ && __r__IDX__.status === 101 && __doWsUpgrades(__TOKEN__, __KEY__) === __wsBefore__IDX__) __doRequest(__TOKEN__, __KEY__, "wsUpgrade");
+      return __r__IDX__;
+    };
+  }
+  if (typeof __t__IDX__.alarm === "function") {
+    const __origAlarm__IDX__ = __t__IDX__.alarm;
+    __WU__IDX__.prototype.alarm = async function (...a) {
+      __doRequest(__TOKEN__, __KEY__, "alarm");
+      __alarmStart();
+      try { return await __origAlarm__IDX__.apply(this, a); } finally { __alarmEnd(); }
+    };
+  }
+  if (typeof __t__IDX__.webSocketMessage === "function") {
+    const __origWsMsg__IDX__ = __t__IDX__.webSocketMessage;
+    __WU__IDX__.prototype.webSocketMessage = function (...a) {
+      __doRequest(__TOKEN__, __KEY__, "wsMessagesIn");
+      return __origWsMsg__IDX__.apply(this, a);
+    };
+  }
+  for (const __m__IDX__ of __doRpcNames(__user[__KEY__], DurableObject.prototype)) {
+    const __orig__IDX__ = __t__IDX__[__m__IDX__];
+    __WU__IDX__.prototype[__m__IDX__] = function (...a) {
+      __doRequest(__TOKEN__, __KEY__, "rpc");
+      return __orig__IDX__.apply(this, a);
+    };
+  }
+}
+export { __WU__IDX__ as __CLASSNAME__ };
+"#;
+    TMPL.replace("__IDX__", &i.to_string())
+        .replace("__TOKEN__", token_js)
+        .replace("__KEY__", &key)
+        .replace("__CLASSNAME__", class)
+}
+
 /// The `of-wu-probe` service worker — aggregates one bounded fan-out
 /// across every wrapped worker's `OfWaituntilProbe` entrypoint. Any
 /// worker whose entrypoint is unreachable or reports `wrapped:false`
 /// counts as `failed` (the supervisor treats that as probe_failed and
 /// stops waiting — fail closed, never a hang).
 pub fn probe_js(binding_names: &[String]) -> String {
+    let pairs: Vec<(String, String)> = binding_names
+        .iter()
+        .map(|b| (b.clone(), b.clone()))
+        .collect();
+    probe_js_for(&pairs, "")
+}
+
+/// [`probe_js`] with real worker ids: `bindings` are
+/// `(service-binding name, workerId)` pairs in fan-out order. The
+/// `/of/do-usage` path (#462) merges each worker's counters keyed
+/// by workerId; the waitUntil path is unchanged. `token` is the
+/// per-tenant DO-usage token forwarded to each worker entrypoint.
+pub fn probe_js_for(bindings: &[(String, String)], token: &str) -> String {
     let mut targets = String::from("[");
-    for (i, b) in binding_names.iter().enumerate() {
+    let mut workers = String::from("[");
+    for (i, (b, w)) in bindings.iter().enumerate() {
         if i > 0 {
             targets.push_str(", ");
+            workers.push_str(", ");
         }
         targets.push_str(&js_str(b));
+        workers.push_str(&js_str(w));
     }
     targets.push(']');
+    workers.push(']');
+    let usage_init = if token.is_empty() {
+        String::from("signal: AbortSignal.timeout(1500)")
+    } else {
+        format!(
+            "signal: AbortSignal.timeout(1500), headers: {{ \"{DO_USAGE_HEADER}\": {} }}",
+            js_str(token)
+        )
+    };
     format!(
-        "// of platform waitUntil aggregate probe (MIG-12). No tenant\n// bindings, deny-all globalOutbound — platform-only by construction.\nconst __TARGETS = {targets};\nexport default {{\n  async fetch(req, env) {{\n    const out = {{ pending: 0, alarms: 0, failed: 0 }};\n    await Promise.all(__TARGETS.map(async (k) => {{\n      try {{\n        const r = await env[k].fetch(\"http://of-wu{PROBE_PATH}\", {{\n          signal: AbortSignal.timeout(1500),\n        }});\n        const j = await r.json();\n        if (!r.ok || typeof j.pending !== \"number\" || j.wrapped === false) {{\n          out.failed += 1;\n          return;\n        }}\n        out.pending += j.pending;\n        out.alarms += typeof j.alarms === \"number\" ? j.alarms : 0;\n      }} catch {{\n        out.failed += 1;\n      }}\n    }}));\n    return Response.json(out);\n  }},\n}};\n"
+        "// of platform waitUntil aggregate probe (MIG-12). No tenant\n// bindings, deny-all globalOutbound — platform-only by construction.\nconst __TARGETS = {targets};\nconst __WORKERS = {workers};\nexport default {{\n  async fetch(req, env) {{\n    let __path = \"\";\n    try {{ __path = new URL(req.url).pathname; }} catch (e) {{}}\n    if (__path === \"{DO_USAGE_PATH}\") {{\n      const uout = {{}};\n      await Promise.all(__TARGETS.map(async (k, i) => {{\n        const worker = __WORKERS[i] || k;\n        try {{\n          const r = await env[k].fetch(\"http://of-wu{DO_USAGE_PATH}\", {{ {usage_init} }});\n          const j = await r.json();\n          if (!r.ok || j === null || typeof j !== \"object\" || j.usage === null || typeof j.usage !== \"object\") {{ uout[worker] = {{}}; return; }}\n          uout[worker] = j.usage;\n        }} catch (e) {{ uout[worker] = {{}}; }}\n      }}));\n      return Response.json(uout);\n    }}\n    const out = {{ pending: 0, alarms: 0, failed: 0 }};\n    await Promise.all(__TARGETS.map(async (k) => {{\n      try {{\n        const r = await env[k].fetch(\"http://of-wu{PROBE_PATH}\", {{\n          signal: AbortSignal.timeout(1500),\n        }});\n        const j = await r.json();\n        if (!r.ok || typeof j.pending !== \"number\" || j.wrapped === false) {{\n          out.failed += 1;\n          return;\n        }}\n        out.pending += j.pending;\n        out.alarms += typeof j.alarms === \"number\" ? j.alarms : 0;\n      }} catch {{\n        out.failed += 1;\n      }}\n    }}));\n    return Response.json(out);\n  }},\n}};\n"
     )
 }
 
@@ -288,7 +749,7 @@ mod tests {
         assert!(js.contains("export { __WU1 as OrderFlow };"));
         assert!(js.contains("typeof __user[\"Counter\"] === \"function\""));
         assert!(js.contains("__alarmStart()"));
-        assert!(js.contains("typeof __user[\"Counter\"].prototype.alarm === \"function\""));
+        assert!(js.contains("typeof __t0.alarm === \"function\""));
     }
 
     #[test]
@@ -341,12 +802,83 @@ mod tests {
         let js = entry_js("index.js", &["Counter".to_string()]);
         assert!(!js.contains("new Proxy(ctx"));
         assert!(js.contains("wrapped: __wrapped && !__wrapFailed()"));
-        assert!(js.contains("super(__wrapCtx(ctx, env), env, ...rest)"));
+        assert!(js.contains("super(__wrapCtx(ctx, env, \"Counter\", \"\"), env, ...rest)"));
         // Workers Cache façade: attached in place when the worker carries
         // the platform cache-control binding.
         assert!(PRELUDE_JS.contains("export function __makeCache"));
         assert!(PRELUDE_JS.contains("env.OF_CACHE_CTL"));
         assert!(PRELUDE_JS.contains("Object.defineProperty(ctx, \"cache\""));
         assert!(js.contains("__wrapCtx(a[2], a[1])"));
+    }
+
+    #[test]
+    fn prelude_contains_do_usage_metering_hooks() {
+        // SQL exactness: cursor rowsRead/rowsWritten sampling with a
+        // WeakMap of last-seen values (delta-only accounting).
+        for needle in [
+            "rowsRead",
+            "rowsWritten",
+            "WeakMap",
+            "__doWrapCursor",
+            "__doSampleCursor",
+            "sqlRowsRead",
+            "sqlRowsWritten",
+            "kvRowsReadEstimated",
+            "kvRowsWrittenEstimated",
+            "deleteAllCalls",
+            "alarmRowsWritten",
+            "\"wsMessagesIn\"",
+            "export function __doUsage",
+            "export function __doRequest",
+            "export function __doEnsure",
+        ] {
+            assert!(PRELUDE_JS.contains(needle), "prelude missing {needle}");
+        }
+        // Storage API estimates are counted per key in the wrappers.
+        for needle in [
+            "storage.get",
+            "\"get\"",
+            "\"put\"",
+            "\"delete\"",
+            "\"list\"",
+        ] {
+            assert!(PRELUDE_JS.contains(needle), "prelude storage hook {needle}");
+        }
+        assert!(PRELUDE_JS.contains("setAlarm"));
+        assert!(PRELUDE_JS.contains("acceptWebSocket"));
+    }
+
+    #[test]
+    fn entry_js_wraps_do_class_lifecycle_and_rpc() {
+        let js = entry_js("index.js", &["Counter".to_string()]);
+        // DO subclass ctx carries the class name so storage metering
+        // is attributed per class.
+        assert!(js.contains("__wrapCtx(ctx, env, \"Counter\""), "{js}");
+        // Request counting by kind is wired in the generated subclass.
+        for needle in [
+            "__doRequest(",
+            "\"http\"",
+            "\"rpc\"",
+            "\"alarm\"",
+            "\"wsUpgrade\"",
+            "\"wsMessagesIn\"",
+            "__doRpcNames",
+            "DurableObject.prototype",
+            "status === 101",
+        ] {
+            assert!(js.contains(needle), "entry missing {needle}:\n{js}");
+        }
+        // The per-worker probe entrypoint serves the DO usage path.
+        assert!(js.contains(DO_USAGE_PATH), "{js}");
+        assert!(js.contains("__doUsage("), "{js}");
+    }
+
+    #[test]
+    fn probe_js_serves_do_usage_path() {
+        let js = probe_js(&["OF_WU_0".into()]);
+        assert!(js.contains(DO_USAGE_PATH), "{js}");
+        // The aggregate merges per-worker usage keyed by worker.
+        assert!(js.contains("__WORKERS"), "{js}");
+        assert!(js.contains("usage"), "{js}");
     }
 }
