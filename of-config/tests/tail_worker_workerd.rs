@@ -361,6 +361,33 @@ fn http_post(port: u16, path: &str, body: &str) -> (u16, String) {
     (status, text)
 }
 
+/// One raw chunked POST that sends `first`, pauses for `pause`, then
+/// sends `rest`; returns the raw response text. Models a slow upload.
+fn http_post_stalled(port: u16, path: &str, first: &str, rest: &str, pause: Duration) -> String {
+    let mut stream = std::net::TcpStream::connect(("127.0.0.1", port)).expect("connect");
+    stream
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+    let head = format!(
+        "POST {path} HTTP/1.1\r\nhost: probe.local\r\ncontent-type: text/plain\r\ntransfer-encoding: chunked\r\nconnection: close\r\n\r\n{:x}\r\n{first}\r\n",
+        first.len()
+    );
+    stream.write_all(head.as_bytes()).expect("write head");
+    stream.flush().expect("flush head");
+    std::thread::sleep(pause);
+    let tail = format!("{:x}\r\n{rest}\r\n0\r\n\r\n", rest.len());
+    stream.write_all(tail.as_bytes()).expect("write tail");
+    let mut buf = Vec::new();
+    let mut tmp = [0u8; 8192];
+    loop {
+        match stream.read(&mut tmp) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => buf.extend_from_slice(&tmp[..n]),
+        }
+    }
+    String::from_utf8_lossy(&buf).to_string()
+}
+
 fn by_trigger<'a>(records: &'a [Value], trigger: &str) -> Vec<&'a Value> {
     records
         .iter()
@@ -557,5 +584,42 @@ fn tail_worker_enriches_real_workerd_trace_items() {
     assert!(
         !everything.contains("__ofRequestBody"),
         "carrier token leaked into sink records: {everything}"
+    );
+
+    // A stalled upload: the capture gives up after its read budget
+    // (read_timeout, no body), the tenant handler still runs and reads
+    // the full body once the client resumes, and nothing raw ships.
+    let response = http_post_stalled(
+        producer_port,
+        "/echo",
+        "stall-first password=stall-secret ",
+        "stall-rest",
+        Duration::from_millis(1200),
+    );
+    assert!(
+        response.contains("stall-first password=stall-secret stall-rest"),
+        "tenant must read the full stalled body; response: {response}\nworkerd log:\n{}",
+        world.output()
+    );
+    let seen = wait_for(sink_port, "the stalled capture record", |records| {
+        records
+            .iter()
+            .any(|r| r["meta"]["requestBody"]["reason"] == "read_timeout")
+    });
+    let stalled = seen
+        .iter()
+        .find(|r| r["meta"]["requestBody"]["reason"] == "read_timeout")
+        .unwrap();
+    let rb = &stalled["meta"]["requestBody"];
+    assert_eq!(rb["captured"], false);
+    assert_eq!(rb["contentType"], "text/plain");
+    assert!(
+        rb.get("body").is_none(),
+        "read_timeout must not ship a body: {rb}"
+    );
+    let everything = serde_json::to_string(&seen).unwrap();
+    assert!(
+        !everything.contains("stall-secret"),
+        "raw stalled body reached the sink: {everything}"
     );
 }

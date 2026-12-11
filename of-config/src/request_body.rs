@@ -87,6 +87,8 @@ const __RB_MASK_CONTACT = __OF_REQBODY_MASK_CONTACT__;
 const __RB_TOKEN = "__OF_REQBODY_TOKEN__";
 const __RB_METHODS = new Set(["POST", "PUT", "PATCH", "DELETE"]);
 const __RB_BUDGET_MS = 250;
+// Wall-clock bound on reading the clone (the same budget as masking).
+const __RB_READ_MS = __RB_BUDGET_MS;
 const __RB_MAX_DEPTH = 64;
 // Key-name matching is case/separator-insensitive: a key matches when
 // any alphanumeric segment (camelCase split, non-alphanumerics
@@ -154,7 +156,13 @@ function __rbReplaceAll(out, re, kind, counts, start, make) {
 function __rbMaskText(text, counts, start) {
   let out = text;
   out = __rbReplaceAll(out, /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----/g, "pem", counts, start, null);
+  // A block cut by the capture bound has no END line: everything from
+  // its BEGIN line to the end of the text is key material.
+  out = __rbReplaceAll(out, /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*$/g, "pem", counts, start, null);
   out = __rbReplaceAll(out, /(?<![A-Za-z0-9_-])eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+(?![A-Za-z0-9_-])/g, "jwt", counts, start, null);
+  // A JWT cut by the capture bound (header plus a partial payload or
+  // signature at the very end of the text).
+  out = __rbReplaceAll(out, /(?<![A-Za-z0-9_-])eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]*(?:\.[A-Za-z0-9_-]*)?$/g, "jwt", counts, start, null);
   out = __rbReplaceAll(out, /(?<![A-Za-z0-9])Bearer[ \t]+[A-Za-z0-9._~+\-/]+=*/gi, "bearer", counts, start, null);
   out = __rbReplaceAll(out, /(?<![A-Za-z0-9])(?:AKIA|ASIA)[0-9A-Z]{16}(?![A-Za-z0-9])/g, "aws_key", counts, start, null);
   out = __rbReplaceAll(out, /(?<![A-Za-z0-9_])(?:gh[pousr]_[A-Za-z0-9]{36,}|github_pat_[A-Za-z0-9_]{22,})(?![A-Za-z0-9_])/g, "github_key", counts, start, null);
@@ -204,7 +212,118 @@ function __rbMaskText(text, counts, start) {
     const threshold = hexOnly ? 3.7 : 4.3;
     return __rbEntropy(tok) >= threshold ? "[REDACTED:high_entropy]" : m;
   });
+  // Key names in text that was not parsed structurally (JSON cut by the
+  // capture bound or otherwise unparseable, text/* bodies, string
+  // values that embed pairs): the same predicate as the structured
+  // path, so a sensitive key's value never ships just because the body
+  // did not parse.
+  out = __rbMaskJsonKeys(out, counts, start);
+  out = __rbMaskPairs(out, counts, start);
   return out;
+}
+// A value that is only redaction markers (an earlier pattern already
+// replaced it) is left alone so its kind stays visible.
+function __rbAlreadyMasked(v) {
+  return v.replace(/\[REDACTED(?::[a-z_]+)?\]/g, "").replace(/["'\s]/g, "") === "";
+}
+// End index of the value starting at i: a quoted string up to its
+// closing unescaped quote, a {...} / [...] group up to its balanced
+// close (strings inside skipped), or a bare scalar up to the first
+// stop character. Anything cut by the end of the text runs to the end.
+function __rbValueEnd(text, i, stop) {
+  const n = text.length;
+  const c = text.charAt(i);
+  if (c === '"' || c === "'") {
+    let j = i + 1;
+    while (j < n) {
+      const d = text.charAt(j);
+      if (d === "\\") { j += 2; continue; }
+      if (d === c) return j + 1;
+      j += 1;
+    }
+    return n;
+  }
+  if (c === "{" || c === "[") {
+    let depth = 0;
+    let j = i;
+    while (j < n) {
+      const d = text.charAt(j);
+      if (d === '"') {
+        j += 1;
+        while (j < n && text.charAt(j) !== '"') j += text.charAt(j) === "\\" ? 2 : 1;
+      } else if (d === "{" || d === "[") {
+        depth += 1;
+      } else if (d === "}" || d === "]") {
+        depth -= 1;
+        if (depth === 0) return j + 1;
+      }
+      j += 1;
+    }
+    return n;
+  }
+  let j = i;
+  while (j < n && !stop.test(text.charAt(j))) j += 1;
+  return j;
+}
+function __rbRedactAt(text, valueStart, valueEnd, counts) {
+  const v = text.slice(valueStart, valueEnd);
+  if (v === "" || __rbAlreadyMasked(v)) return null;
+  __rbBump(counts, "key");
+  const q = v.charAt(0);
+  return q === '"' || q === "'" ? q + "[REDACTED]" + q : "[REDACTED]";
+}
+// JSON-shaped `"key": value` pairs, found by walking string literals
+// in order (so a string value is never mistaken for a key). Handles
+// escaped keys, nested values, and a value cut by the end of the text.
+function __rbMaskJsonKeys(text, counts, start) {
+  const strRe = /"((?:[^"\\]|\\[\s\S])*)("?)/g;
+  const colonRe = /\s*:\s*/y;
+  let out = "";
+  let last = 0;
+  let m;
+  while ((m = strRe.exec(text)) !== null) {
+    __rbDeadline(start);
+    if (m[2] !== '"') break;
+    colonRe.lastIndex = strRe.lastIndex;
+    const c = colonRe.exec(text);
+    if (!c) continue;
+    let key = m[1];
+    try { key = JSON.parse('"' + m[1] + '"'); } catch (_) {}
+    if (!__ofIsSensitiveKey(key)) continue;
+    const valueStart = colonRe.lastIndex;
+    const valueEnd = __rbValueEnd(text, valueStart, /[,}\]\r\n]/);
+    const r = __rbRedactAt(text, valueStart, valueEnd, counts);
+    strRe.lastIndex = Math.max(valueEnd, valueStart);
+    if (r === null) continue;
+    out += text.slice(last, valueStart) + r;
+    last = valueEnd;
+  }
+  return last === 0 ? text : out + text.slice(last);
+}
+// Free-text `key=value` and `key: value` pairs (query strings, form
+// text, headers, YAML-ish lines, JSON whose quoting is off). An
+// unquoted `=` value stops at `&`, whitespace, `;` or `,`; an unquoted
+// `:` value runs to the end of the line (or `,` / `}` / `]`, or a `"`
+// closing the JSON string the pair sits in).
+function __rbMaskPairs(text, counts, start) {
+  const re = /(?<![A-Za-z0-9_])["']?([A-Za-z0-9_.\-]{1,128})["']?[ \t]*([:=])[ \t]*/g;
+  let out = "";
+  let last = 0;
+  let m;
+  while ((m = re.exec(text)) !== null) {
+    __rbDeadline(start);
+    if (!__ofIsSensitiveKey(m[1])) continue;
+    const valueStart = re.lastIndex;
+    // An apostrophe never ends an unquoted value ("it's" stays whole).
+    const stop = m[2] === "=" ? /[&\s;,"}\]]/ : /[\r\n,}\]"]/;
+    const valueEnd = __rbValueEnd(text, valueStart, stop);
+    const r = __rbRedactAt(text, valueStart, valueEnd, counts);
+    re.lastIndex = Math.max(valueEnd, valueStart);
+    if (r === null) continue;
+    out += text.slice(last, valueStart) + r;
+    last = valueEnd;
+  }
+  return last === 0 ? text : out + text.slice(last);
 }
 function __rbMaskValue(v, counts, start, depth) {
   if (depth > __RB_MAX_DEPTH) throw new Error("mask depth exceeded");
@@ -240,7 +359,7 @@ function __rbMaskBody(text, contentType) {
     let parsed;
     let ok = false;
     try {
-      parsed = JSON.parse(text);
+      parsed = JSON.parse(text.charCodeAt(0) === 0xfeff ? text.slice(1) : text);
       ok = true;
     } catch (_) {
       ok = false;
@@ -286,7 +405,8 @@ function __rbHeader(req, name) {
 }
 // Reads at most the cap (plus one detection byte for unknown-length
 // bodies, so an exactly-cap body is not misreported as truncated; an
-// oversized body is never drained past that). Returns null when no
+// oversized body is never drained past that), and waits at most
+// __RB_READ_MS for it (read_timeout otherwise). Returns null when no
 // record should be attached (ineligible method, no body). Never
 // throws: every failure is a captured:false record with no body.
 export async function __ofCaptureRequestBody(req) {
@@ -334,29 +454,53 @@ export async function __ofCaptureRequestBody(req) {
     const chunks = [];
     let total = 0;
     let done = false;
-    try {
-      for (;;) {
-        const step = await reader.read();
-        if (step.done) {
-          done = true;
-          break;
+    let stopped = false;
+    // The whole read is bounded in time as well as size: the tenant
+    // handler waits on this capture, so a slow or stalled upload must
+    // not hold it. The read loop never rejects (it resolves "error").
+    const readAll = (async () => {
+      try {
+        for (;;) {
+          const step = await reader.read();
+          if (stopped) return "stopped";
+          if (step.done) {
+            done = true;
+            return "ok";
+          }
+          const chunk = step.value;
+          if (!chunk || !chunk.length) continue;
+          const room = __RB_MAX + 1 - total;
+          if (room <= 0) return "ok";
+          if (chunk.length <= room) {
+            chunks.push(chunk);
+            total += chunk.length;
+          } else {
+            chunks.push(chunk.subarray(0, room));
+            total += room;
+          }
+          if (total > __RB_MAX) return "ok";
         }
-        const chunk = step.value;
-        if (!chunk || !chunk.length) continue;
-        const room = __RB_MAX + 1 - total;
-        if (room <= 0) break;
-        if (chunk.length <= room) {
-          chunks.push(chunk);
-          total += chunk.length;
-        } else {
-          chunks.push(chunk.subarray(0, room));
-          total += room;
-        }
-        if (total > __RB_MAX) break;
+      } catch (_) {
+        return "error";
       }
-    } catch (_) {
-      try { reader.cancel().catch(() => {}); } catch (__) {}
-      return { contentType, size, truncated: false, captured: false, reason: "read_error" };
+    })();
+    let timer = null;
+    const timeout = new Promise((resolve) => {
+      timer = setTimeout(() => resolve("timeout"), __RB_READ_MS);
+    });
+    let outcome;
+    try {
+      outcome = await Promise.race([readAll, timeout]);
+    } finally {
+      if (timer !== null) clearTimeout(timer);
+    }
+    if (outcome !== "ok") {
+      stopped = true;
+      // Cancelling the clone's tee branch only detaches that branch;
+      // the original body keeps streaming to the tenant. Not awaited.
+      try { reader.cancel().catch(() => {}); } catch (_) {}
+      const reason = outcome === "timeout" ? "read_timeout" : "read_error";
+      return { contentType, size, truncated: false, captured: false, reason };
     }
     // Fire-and-forget: awaiting cancel of one tee branch can stall on
     // runtimes where the other branch is unread; the capture result

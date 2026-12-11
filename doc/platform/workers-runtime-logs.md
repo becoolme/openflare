@@ -139,7 +139,11 @@ Eligibility: methods POST/PUT/PATCH/DELETE only, content types
 and `text/*` only. A declared `content-length` over the bound is
 never read. A chunked/unknown-length body is read at most the bound
 (plus one detection byte) and marked `truncated` when more data
-remains. Multipart, binary, and oversized bodies record only
+remains. The whole read is also bounded in time (250 ms): a slow or
+stalled upload does not hold the tenant handler; the capture gives up,
+cancels only its cloned copy of the stream (the tenant still reads the
+full original body), and records `captured: false, reason:
+"read_timeout"`. Multipart, binary, and oversized bodies record only
 `{contentType, size, captured: false, reason}`.
 
 Masking is deterministic:
@@ -162,7 +166,14 @@ Masking is deterministic:
   `email`, `phone`.
 - Email/phone partial masking (when enabled): `j***@example.com`;
   phone digits are masked except the final two.
-- Text that fails JSON parsing gets the value-pattern pass only.
+- Text that is not parsed structurally (JSON cut by the bound or
+  otherwise invalid, `text/*` bodies, and string values) gets the
+  value-pattern pass plus a key-name pass with the same sensitive-key
+  rule: JSON-shaped `"key": value` pairs (string, scalar, or nested
+  value, including a value cut at the end of the text) and
+  `key=value` / `key: value` pairs have the value replaced by
+  `[REDACTED]`. A PEM private key block or a JWT cut by the bound is
+  redacted through to the end of the text.
 - Any masking failure (budget exceeded, depth exceeded, exception)
   fails closed: the body is dropped and the record is
   `captured: false, reason: "mask_error"`.
@@ -172,7 +183,8 @@ Record shape on the outcome record:
 for captures, and `{contentType, size, truncated, captured: false, reason}`
 otherwise (`size` is the declared content-length when known, else
 the bytes read, or null for a truncated unknown-length body). Reasons:
-`too_large`, `unsupported_content_type`, `read_error`, `mask_error`.
+`too_large`, `unsupported_content_type`, `read_error`, `read_timeout`,
+`mask_error`.
 
 Transport: the entry wrapper emits one structured console log
 carrying a per-worker token (derived from the host log pepper, so

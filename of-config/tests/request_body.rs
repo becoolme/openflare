@@ -122,9 +122,10 @@ if (!r.body.includes("password=[REDACTED]")) fail("form password not redacted: "
 if (!r.body.includes("note=%5BREDACTED%3Abearer%5D") && !r.body.includes("[REDACTED:bearer]") && !r.body.includes("note=hello")) fail("form note pass broken: " + r.body);
 eq(r.masked.key, 1, "form key count");
 
-// Non-JSON text (and broken JSON) gets the value-pattern pass only.
+// Broken JSON gets the value-pattern pass plus key-name masking.
 r = mask("{{password: hunter2, note: Bearer abcdefghij-klm}}", "application/json");
 if (!r.body.includes("[REDACTED:bearer]")) fail("broken json bearer: " + r.body);
+if (r.body.includes("hunter2")) fail("broken json password leaked: " + r.body);
 r = mask("hello john.doe@example.com", "text/csv");
 if (!r.body.includes("j***@example.com")) fail("text email: " + r.body);
 
@@ -271,6 +272,154 @@ for (const m of ["GET","HEAD","OPTIONS"]) {{
   eq(__ofEmitRequestBody(null), false, "null record not emitted");
 }}
 console.log("capture ok");
+"#
+        ),
+    );
+}
+
+#[test]
+fn reqbody_unparsed_bodies_mask_sensitive_keys() {
+    run_reqbody(
+        "unparsed",
+        RequestBodyCapture {
+            max_bytes: 8192,
+            mask_contact: true,
+        },
+        &format!(
+            r#"{HEAD}
+function noLeak(out, secrets, what) {{
+  for (const s of secrets) if (out.body.includes(s)) fail(what + " leaked " + s + ": " + out.body);
+}}
+// JSON cut by the capture bound: JSON.parse fails, keys still masked.
+let r = mask('{{"user":"john","password":"hunter2","pin":1234,"auth":{{"user":"u","pass":"p-inner"}},"pad":"' + "x".repeat(200), "application/json");
+noLeak(r, ["hunter2", "1234", "p-inner"], "truncated json");
+if (!r.body.includes('"user":"john"')) fail("truncated json non-sensitive key lost: " + r.body);
+if (!r.body.includes('"password":"[REDACTED]"')) fail("truncated json password shape: " + r.body);
+eq(r.masked.key, 3, "truncated json key count");
+// Cut inside the sensitive value itself.
+r = mask('{{"note":"a","refresh_token":"abc12', "application/json");
+noLeak(r, ["abc12"], "cut value");
+// Escaped key name and a string value that looks like a key.
+r = mask('{{"pass\\u0077ord":"s3cret-1","x":"password","y":1,', "application/json");
+noLeak(r, ["s3cret-1"], "escaped key");
+if (!r.body.includes('"x":"password"')) fail("string value mistaken for key: " + r.body);
+// BOM-prefixed JSON still parses structurally.
+r = mask("﻿" + JSON.stringify({{password:"bom-secret", ok:1}}), "application/json");
+eq(r.body, JSON.stringify({{password:"[REDACTED]", ok:1}}), "bom json parsed");
+
+// text/* bodies: key=value and key: value pairs.
+r = mask("user=john&password=hunter2&count=5", "text/plain");
+eq(r.body, "user=john&password=[REDACTED]&count=5", "text pair =");
+eq(r.masked.key, 1, "text pair = count");
+r = mask("Password: hunter2 two words\nnote: hello\nclient_secret = 'quoted value' tail", "text/plain");
+noLeak(r, ["hunter2", "two words", "quoted value"], "text pair :");
+if (!r.body.includes("note: hello")) fail("text non-sensitive line lost: " + r.body);
+if (!r.body.includes("tail")) fail("text quoted value overran: " + r.body);
+r = mask("pin: it's 4321 really", "text/plain");
+noLeak(r, ["4321", "really"], "apostrophe in value");
+r = mask('he said "password": "hunter2" ok', "text/plain");
+noLeak(r, ["hunter2"], "quoted pair in text");
+r = mask("GET /cb?code=1&token=abc123&state=x", "text/plain");
+noLeak(r, ["abc123"], "query token");
+if (!r.body.includes("state=x")) fail("query state lost: " + r.body);
+// Pairs embedded in a parsed JSON string value are masked too.
+r = mask(JSON.stringify({{q:"password=hunter2"}}), "application/json");
+noLeak(r, ["hunter2"], "pair in json string");
+// Negatives: no sensitive key, nothing changes.
+for (const neg of ["user=john&count=5", "note: hello world", "time 12:30 ok", "see https://example.com/a?b=c"]) {{
+  const out = mask(neg, "text/plain");
+  eq(out.body, neg, "pair negative: " + neg);
+  eq(Object.keys(out.masked).length, 0, "pair negative counts: " + neg);
+}}
+// An already-redacted value keeps its kind and is not double counted.
+r = mask("Authorization: Bearer abcDEF1234567890xyz", "text/plain");
+eq(r.body, "Authorization: [REDACTED:bearer]", "bearer kept");
+eq(r.masked.key, undefined, "bearer not double counted");
+
+// PEM block and JWT cut by the capture bound.
+r = mask("k -----BEGIN RSA PRIVATE KEY-----\nMIIEowIBAAKCAQEAabc", "text/plain");
+noLeak(r, ["MIIEowIBAAKCAQEAabc"], "cut pem");
+eq(r.masked.pem, 1, "cut pem count");
+r = mask("t eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIx", "text/plain");
+noLeak(r, ["eyJzdWIiOiIx"], "cut jwt");
+eq(r.masked.jwt, 1, "cut jwt count");
+console.log("unparsed ok");
+"#
+        ),
+    );
+}
+
+#[test]
+fn reqbody_truncated_capture_and_read_timeout() {
+    run_reqbody(
+        "timeout",
+        RequestBodyCapture {
+            max_bytes: 8192,
+            mask_contact: true,
+        },
+        &format!(
+            r#"{HEAD}
+const enc = new TextEncoder();
+function reqOf(stream, ct) {{
+  const hdrs = new Headers({{"content-type": ct}});
+  const req = {{ method: "POST", headers: hdrs, body: stream,
+    clone() {{ const b = stream.tee(); req.body = b[1]; return {{ method: "POST", headers: hdrs, body: b[0] }}; }} }};
+  return req;
+}}
+// A ~9 KiB JSON body with an unknown length is cut at 8 KiB: the
+// prefix does not parse, the password is still masked.
+{{
+  const original = JSON.stringify({{password: "hunter2-cut", pad: "x".repeat(9000)}});
+  let pos = 0;
+  const stream = new ReadableStream({{ pull(c) {{
+    if (pos >= original.length) {{ c.close(); return; }}
+    c.enqueue(enc.encode(original.slice(pos, pos + 1024)));
+    pos += 1024;
+  }} }});
+  const req = reqOf(stream, "application/json");
+  const rec = await __ofCaptureRequestBody(req);
+  eq(rec.captured, true, "cut json captured");
+  eq(rec.truncated, true, "cut json truncated");
+  if (rec.body.includes("hunter2-cut")) fail("cut json leaked password: " + rec.body.slice(0, 80));
+  eq(rec.masked.key, 1, "cut json key count");
+  eq(await new Response(req.body).text(), original, "tenant reads full cut body");
+}}
+// A stalled upload: the capture gives up after the read budget with
+// read_timeout and no body, and the tenant still reads everything once
+// the client resumes.
+{{
+  let release;
+  const gate = new Promise((r) => (release = r));
+  let step = 0;
+  const stream = new ReadableStream({{ async pull(c) {{
+    if (step === 0) {{ step = 1; c.enqueue(enc.encode("password=hunter2&a=")); return; }}
+    if (step === 1) {{ step = 2; await gate; c.enqueue(enc.encode("rest")); return; }}
+    c.close();
+  }} }});
+  const req = reqOf(stream, "text/plain");
+  const t0 = Date.now();
+  const rec = await __ofCaptureRequestBody(req);
+  const took = Date.now() - t0;
+  eq(rec.captured, false, "stalled captured");
+  eq(rec.reason, "read_timeout", "stalled reason");
+  if ("body" in rec) fail("read_timeout must not carry a body");
+  if (took < 200 || took > 2000) fail("read budget not applied: " + took + "ms");
+  const tenant = new Response(req.body).text();
+  setTimeout(() => release(), 50);
+  eq(await tenant, "password=hunter2&a=rest", "tenant reads full stalled body");
+}}
+// A stream that errors mid-read stays read_error.
+{{
+  let step = 0;
+  const stream = new ReadableStream({{ pull(c) {{
+    if (step === 0) {{ step = 1; c.enqueue(enc.encode("abc")); return; }}
+    c.error(new Error("boom"));
+  }} }});
+  const rec = await __ofCaptureRequestBody(reqOf(stream, "text/plain"));
+  eq(rec.captured, false, "errored captured");
+  eq(rec.reason, "read_error", "errored reason");
+}}
+console.log("timeout ok");
 "#
         ),
     );
