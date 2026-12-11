@@ -1407,6 +1407,50 @@ impl OfLocal {
         Ok(st.revision)
     }
 
+    /// Delete one standalone worker: drop its record, stop serving it,
+    /// and publish signed tombstones for every DO class key any of its
+    /// versions ever served, so the host sweep purges exactly those
+    /// storage directories. This is the purge path after a worker
+    /// rename (the renamed project deploys under a new name with a new
+    /// worker id and fresh keys; without this the old worker and its
+    /// dirs were orphaned forever -- #438).
+    ///
+    /// Fails closed with nothing persisted when the worker does not
+    /// exist, or when another worker still references it (tail
+    /// consumer, service/DO/workflow target): the post-removal desired
+    /// document no longer validates, so the removal is refused before
+    /// any file is written. The worker's bundles become unreferenced
+    /// and are GC'd after publish, like a deploy.
+    pub fn delete_worker(&self, worker: &str) -> Result<u64, LocalError> {
+        let _lock = lock::StateLock::acquire(&self.root)?;
+        let key = keys::load_signing_key(&self.root)?;
+        let mut st = state::read(&self.root)?;
+        st.revision = st
+            .revision
+            .checked_add(1)
+            .ok_or(LocalError::State("revision"))?;
+        let worker_id = st.remove_worker(worker)?;
+        Self::validate_desired(&st)?;
+        state::write(&self.root, &st)?;
+        self.publish(&st, &key)?;
+        // The deleted worker's bundles/vars are unreferenced now.
+        // Both run after publish (a crash before them leaves only
+        // harmless orphans: unreferenced objects and dead var refs in
+        // the union file), mirroring the deploy tail's GC.
+        self.gc_objects(&st);
+        let _ = state::write_vars(&self.root, st.tenant_id(), &st.vars_union());
+        oplog::append(
+            &self.root,
+            &oplog::entry(
+                "deleteWorker",
+                serde_json::json!({
+                    "worker": worker, "workerId": worker_id, "revision": st.revision,
+                }),
+            ),
+        )?;
+        Ok(st.revision)
+    }
+
     /// Store a secret value under the local tenant namespace (T13/M6
     /// shape `{tenant:{ref:value}}`). Cross-tenant writes fail closed.
     pub fn put_secret(

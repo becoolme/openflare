@@ -191,6 +191,13 @@ Sizing guidance:
   `uniqueKey` (see above); a rollback to a version that still declares
   the tombstoned key suppresses the tombstone while the class is live
   again.
+- Standalone worker deletion (`of delete --root <dir> --worker <name>`
+  or `DELETE /v1/workers/{worker}` on the management API) removes the
+  worker and tombstones every class key any of its versions ever
+  served, so the host purges those directories. Renaming a standalone
+  worker (deploying under a new name) mints a new worker id and fresh
+  keys and does not carry data over; delete the old name to reclaim
+  its storage.
 
 ## Unsupported keys and error shape
 
@@ -225,6 +232,11 @@ Sizing guidance:
 
 ## Changelog
 
+- 2026-12-10: Added standalone worker deletion (`of delete --root` /
+  management `DELETE /v1/workers/{worker}`): the worker stops being
+  served and every DO key it ever served is tombstoned for host-side
+  purge, closing the orphaned-directory gap after a worker rename.
+  New feature; no existing behavior changes.
 - 2026-12-10: Fixed standalone DO storage identity reuse after
   rename-then-re-add and delete-then-re-add (fresh generation keys),
   duplicate-`uniqueKey` rejection in desired validation, and missing

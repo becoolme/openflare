@@ -1363,6 +1363,114 @@ fn do_delete_publishes_tombstone_and_readd_mints_fresh_key() {
     );
 }
 
+/// #438 end-to-end (standalone): renaming a worker -- deploying the
+/// same project under a new `name` -- produces a new worker id and
+/// therefore new DO keys, orphaning the old worker's storage dirs.
+/// Deleting the old name is the purge path: the worker stops being
+/// served and every key it ever served is published as a signed
+/// deletion tombstone, so the host sweep removes exactly those dirs.
+/// The renamed worker (its fresh key) is untouched.
+#[test]
+fn do_worker_rename_then_delete_old_name_tombstones_old_dirs() {
+    let root = root();
+    let local = init(&root);
+    let dir = root.join("worker-rename");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("main.js"), "export default {}\n").unwrap();
+    let write_cfg = |name: &str| {
+        std::fs::write(
+            dir.join("wrangler.toml"),
+            format!(
+                "name = \"{name}\"\nmain = \"main.js\"\ncompatibility_date = \"2025-01-01\"\n\
+                 [durable_objects]\nbindings = [{{name=\"C\", class_name=\"Counter\"}}]\n\
+                 [[migrations]]\ntag = \"v1\"\nnew_sqlite_classes = [\"Counter\"]\n"
+            ),
+        )
+        .unwrap();
+    };
+    let payload = || -> serde_json::Value {
+        let raw = std::fs::read(root.join("desired").join("envelope.json")).unwrap();
+        serde_json::from_slice::<serde_json::Value>(&raw).unwrap()["payload"].clone()
+    };
+    let worker = |p: &serde_json::Value, name: &str| -> serde_json::Value {
+        p["tenants"][0]["workers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|w| w["name"] == name)
+            .unwrap_or_else(|| panic!("worker {name} served"))
+            .clone()
+    };
+
+    // v1: deploy as do-worker.
+    write_cfg("do-worker");
+    local.deploy(&dir, &DeployOverrides::default()).unwrap();
+    let p1 = payload();
+    let old = worker(&p1, "do-worker");
+    let old_id = old["workerId"].as_str().unwrap().to_string();
+    let k_old = old["durableObjectClasses"][0]["uniqueKey"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(p1.get("deletions").is_none(), "no tombstone before rename");
+
+    // The rename: same project, new name -- new worker id, new key.
+    // (The class's data does not carry over; that is what makes the old
+    // dirs orphans needing a purge path.)
+    write_cfg("do-worker-renamed");
+    local.deploy(&dir, &DeployOverrides::default()).unwrap();
+    let p2 = payload();
+    assert_eq!(p2["tenants"][0]["workers"].as_array().unwrap().len(), 2);
+    let renamed = worker(&p2, "do-worker-renamed");
+    let new_id = renamed["workerId"].as_str().unwrap().to_string();
+    let k_new = renamed["durableObjectClasses"][0]["uniqueKey"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_ne!(new_id, old_id, "rename mints a new worker id");
+    assert_ne!(k_new, k_old, "rename mints fresh DO keys");
+    assert!(
+        p2.get("deletions").is_none(),
+        "rename alone tombstones nothing"
+    );
+
+    // Delete the old name: it stops being served, its key is
+    // tombstoned under the OLD worker id, and the renamed worker's
+    // live class is untouched.
+    let revision = local.delete_worker("do-worker").unwrap();
+    let p3 = payload();
+    assert_eq!(p3["revision"], revision);
+    let served: Vec<&str> = p3["tenants"][0]["workers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|w| w["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(served, vec!["do-worker-renamed"]);
+    assert_eq!(
+        worker(&p3, "do-worker-renamed")["durableObjectClasses"][0]["uniqueKey"],
+        k_new,
+        "renamed worker keeps serving its class"
+    );
+    let deletions = p3["deletions"].as_array().expect("tombstone published");
+    assert_eq!(deletions.len(), 1, "exactly the old worker's key");
+    assert_eq!(deletions[0]["tenantId"], "local");
+    assert_eq!(deletions[0]["workerId"], old_id);
+    assert_eq!(deletions[0]["classKey"], k_old);
+    assert_eq!(deletions[0]["revision"], revision);
+
+    // Deleting again fails closed; status agrees the worker is gone.
+    assert!(matches!(
+        local.delete_worker("do-worker"),
+        Err(of_local::LocalError::NotFound("worker"))
+    ));
+    let status = local.status().unwrap();
+    assert!(
+        status.workers.iter().all(|w| w.name != "do-worker"),
+        "deleted worker leaves status"
+    );
+}
+
 #[test]
 fn do_script_name_resolves_same_tenant_only() {
     let root = root();
