@@ -476,6 +476,10 @@ impl std::fmt::Debug for TenantRuntime {
     }
 }
 
+/// #433 test seam: callback invoked by `install_gen` between publishing
+/// the new routes and draining the old generation.
+pub type InstallSwapHook = dyn Fn(&TenantRuntime) + Send + Sync;
+
 /// Shared read-side tenant state for the ingress and the converger.
 pub struct TenantRuntime {
     tenant_id: String,
@@ -577,6 +581,14 @@ pub struct TenantRuntime {
     /// Wakes the actor when the gate changes so a structural backoff does
     /// not delay the re-evaluation.
     pub gate_notify: Notify,
+    /// #433 test seam: fires inside `install_gen` at the handoff
+    /// between publishing a new generation's routes and closing the
+    /// draining generation's slots. A resolver running here must find
+    /// a live slot (the new generation) or hold through an active
+    /// switch gate — never a `Hit` on a closed old slot. Never set
+    /// outside tests.
+    #[doc(hidden)]
+    pub install_swap_hook: std::sync::Mutex<Option<Arc<InstallSwapHook>>>,
 }
 
 impl TenantRuntime {
@@ -613,6 +625,7 @@ impl TenantRuntime {
             alarm_gate: std::sync::Mutex::new(None),
             alarm_wake_grace_ms: AtomicU64::new(60_000),
             gate_notify: Notify::new(),
+            install_swap_hook: std::sync::Mutex::new(None),
         })
     }
 
@@ -3445,9 +3458,11 @@ impl Actor {
             leases: gen.leases,
         };
         let had_old = self.active.is_some();
-        if let Some(old) = self.active.take() {
-            self.enter_draining(old, Instant::now(), false);
-        }
+        // #433: publish the new routes BEFORE the old generation's slots
+        // close. The pre-fix order drained first, leaving a window where
+        // ingest resolved the still-published old map to a closed slot
+        // (`Hit(closed)`) and answered 503 after two attempts.
+        let old = self.active.take();
         // Atomic route swap AFTER the new generation proved ready — no
         // gap where requests hit a dead process.
         self.runtime.routing.store(live.slots.clone());
@@ -3482,6 +3497,21 @@ impl Actor {
             .set_excluded_workers(self.excluded.iter().cloned().collect());
         self.attributed.clear();
         self.runtime.set_attributed_workers(Vec::new());
+        // #433 test seam: the new maps are live and the gate is closed,
+        // but the old generation has not drained yet. A resolver here
+        // must hit the new generation, never a closed old slot.
+        if let Some(hook) = self
+            .runtime
+            .install_swap_hook
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+        {
+            hook(&self.runtime);
+        }
+        if let Some(old) = old {
+            self.enter_draining(old, Instant::now(), false);
+        }
         self.active = Some(live);
         // PT1: new process, new detector — cpu_prev and failure
         // streaks never carry across generation switches. PT1-r2: a
@@ -12077,6 +12107,81 @@ sleep 10
             "idle old gen SIGTERMed in the same turn — not on a monitor tick"
         );
         assert!(actor.do_wait_since.is_some(), "switch wait armed");
+    }
+
+    /// #433: a generation switch must publish the new routes BEFORE the
+    /// old slot map is closed. The hook runs at that handoff; with the
+    /// pre-fix order it resolved against the old (already closed) map —
+    /// exactly the `Hit(closed)` that ingress answers with a 503 after
+    /// two attempts.
+    #[tokio::test]
+    async fn install_swaps_routes_before_closing_old_slots() {
+        let dir = tmpdir("433-swap");
+        let mut actor = test_actor(SupervisorDeps::default());
+        let old_ep = crate::endpoint::WorkerEndpoint::Unix(dir.join("old.sock"));
+        let new_ep = crate::endpoint::WorkerEndpoint::Unix(dir.join("new.sock"));
+        let old_slot = Arc::new(EndpointSlot {
+            endpoint: old_ep,
+            in_flight: AtomicUsize::new(0),
+            closed: AtomicBool::new(false),
+            drain_notify: actor.runtime.drain_notify.clone(),
+        });
+        let old_slots = Arc::new(BTreeMap::from([("w1".to_string(), old_slot.clone())]));
+        let mut old = fake_live_gen(&dir, wall_now_ms() + 120_000).await;
+        old.pid = DEAD_PID;
+        old.slots = old_slots.clone();
+        actor.active = Some(old);
+        actor.runtime.routing.store(old_slots);
+        actor.runtime.set_serving(true);
+        actor.runtime.test_set_state(TenantState::Ready);
+
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen_hook = seen.clone();
+        *actor
+            .runtime
+            .install_swap_hook
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(Arc::new(move |rt: &TenantRuntime| {
+            // The ingress hit path at the switch handoff: resolve the
+            // route, then acquire the slot. A closed slot here becomes
+            // a 503 after the second failed attempt.
+            let hit = rt.endpoint_slot("w1").and_then(|slot| {
+                slot.acquire().map(|guard| {
+                    let ep = slot.endpoint().clone();
+                    drop(guard);
+                    ep
+                })
+            });
+            seen_hook.lock().unwrap().push(hit);
+        }));
+
+        let mut pending = fake_pending_gen(&dir).await;
+        pending.endpoints = BTreeMap::from([("w1".to_string(), new_ep.clone())]);
+        actor.install_gen(pending, "d");
+
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 1, "hook runs once at the switch handoff");
+        assert_eq!(
+            seen[0].as_ref(),
+            Some(&new_ep),
+            "request at the handoff must be served by the new generation, not a closed old slot"
+        );
+        assert!(old_slot.is_closed(), "old slots close after the route swap");
+        assert_eq!(
+            actor
+                .runtime
+                .endpoint_slot("w1")
+                .map(|s| s.endpoint().clone()),
+            Some(new_ep),
+            "published routing is the new generation"
+        );
+        assert!(
+            actor
+                .active
+                .as_ref()
+                .is_some_and(|g| g.pid == actor.runtime.active_pid()),
+            "new generation is active"
+        );
     }
 
     /// MIG-11: a failed serialized-switch launch MUST release the
