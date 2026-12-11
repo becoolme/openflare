@@ -36,7 +36,7 @@ object store.
 | Object-store CAS placement lease per class | `of-host/src/do_placement_store.rs` | `do/{uniqueKey}/placement` holds `{epoch, holder, expires_at_ms, snapshot}`; `acquire` takes `epoch+1` only after `expires + margin` |
 | Renew-or-die | `of-host/src/do_placement_store.rs`, supervisor | A holder that cannot renew kills its workerd at `expires - margin`: no lease, no writes |
 | Fence and frozen migration | `of-host/src/do_migration.rs` | Planned handoff: fence, wait writer dead, final snapshot, commit ref, target acquires `N+1` |
-| Per-class switch pipeline | `of-host/src/do_switch_pipeline.rs` | acquire → handoff → restore → claim → record, bounded concurrency |
+| Per-class switch pipeline | `of-host/src/do_switch_pipeline.rs` | acquire → handoff → restore → claim → record, bounded concurrency; one in-flight run per scope — an overlapping run is refused whole before any placement or restore work (`of_host_do_switch_scope_busy_total`) |
 | Snapshots | `of-host/src/do_snapshot.rs` | Baseline referenced by the placement record |
 | Continuous WAL replication and replay | `of-host/src/do_wal.rs` | Shrinks RPO to the tail interval; `replay_for_restore` applies the post-baseline chain, fail closed |
 | Central alarm index and wake | `cell-controller/src/alarm_index.rs`, `of-host/src/do_alarm.rs` | Alarms are not tied to a Pod; a wake reaches whichever Pod now holds the tenant |

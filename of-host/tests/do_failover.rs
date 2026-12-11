@@ -200,6 +200,153 @@ fn takeover_restore(
     .unwrap()
 }
 
+/// Store whose conditional write APPLIES and then reports failure —
+/// the shape of a dropped response / timeout after the CAS landed.
+/// `fail_put_if_match` gates the fault so earlier commits behave.
+struct ApplyThenFail {
+    inner: Arc<dyn ObjectStore>,
+    fail_put_if_match: Arc<AtomicBool>,
+}
+
+#[async_trait::async_trait]
+impl ObjectStore for ApplyThenFail {
+    async fn get(&self, k: &str) -> Result<Option<of_objstore::StoredObject>, StoreError> {
+        self.inner.get(k).await
+    }
+    async fn head(&self, k: &str) -> Result<Option<of_objstore::ObjectMeta>, StoreError> {
+        self.inner.head(k).await
+    }
+    async fn put_if_none_match(&self, k: &str, b: &[u8]) -> Result<String, StoreError> {
+        self.inner.put_if_none_match(k, b).await
+    }
+    async fn put_if_match(&self, k: &str, e: &str, b: &[u8]) -> Result<String, StoreError> {
+        let applied = self.inner.put_if_match(k, e, b).await;
+        if self.fail_put_if_match.load(Ordering::SeqCst) {
+            return Err(StoreError::unavailable(true, "commit response lost"));
+        }
+        applied
+    }
+    async fn put(&self, k: &str, b: &[u8]) -> Result<String, StoreError> {
+        self.inner.put(k, b).await
+    }
+    async fn list(&self, p: &str) -> Result<of_objstore::ListPage, StoreError> {
+        self.inner.list(p).await
+    }
+    async fn delete(&self, k: &str) -> Result<(), StoreError> {
+        self.inner.delete(k).await
+    }
+}
+
+/// #423: a snapshot commit whose CAS APPLIED but whose response was
+/// lost must not be treated as failed. The record already references
+/// the new baseline, so `on_snapshot_failed` would roll the WAL
+/// labels back and every later commit would land under a label the
+/// committed baseline can never adopt — silent RPO loss until the
+/// next baseline. The commit is confirmed from the record, the label
+/// stays forward, and a restore from that record replays the later
+/// frames.
+#[test]
+fn ambiguous_snapshot_commit_keeps_wal_labels_forward() {
+    let tmp = tmpdir("ambiguous-commit");
+    let (_now, clk) = clock();
+    let raw: Arc<dyn ObjectStore> = Arc::new(MemoryStore::new());
+    let fail_put_if_match = Arc::new(AtomicBool::new(false));
+    let store: Arc<dyn ObjectStore> = Arc::new(ApplyThenFail {
+        inner: raw.clone(),
+        fail_put_if_match: fail_put_if_match.clone(),
+    });
+    let a = ManifestDoPlacement::new(store.clone(), "pod-a", LEASE_MS, MARGIN_MS)
+        .with_clock(clk.clone());
+    let dir_a = tmp.join("a");
+    std::fs::create_dir_all(&dir_a).unwrap();
+    let sc_a = scope(dir_a);
+    let lease = a.acquire(&sc_a).unwrap();
+    a.claim_writer(&sc_a, lease.epoch).unwrap();
+    let conn = mk_db(&sc_a.class_dir);
+    put(&conn, "a", "1");
+    let rep = DoWalReplicator::new(wal_cfg(), store.clone(), tmp.join("walstage"), clk.clone());
+    rep.start(&sc_a, lease.epoch.0, 0);
+    rep.tick(&sc_a.class_key);
+
+    // Baseline 42 commits normally; b is a post-baseline commit and
+    // will be inside the NEXT image.
+    rep.on_snapshot_begin(&sc_a.class_key, 42);
+    upload_snapshot(
+        &store,
+        &a,
+        &sc_a,
+        lease.epoch,
+        42,
+        &tmp.join("snapstage"),
+        SnapKind::Periodic,
+        Some(&|| rep.on_snapshot_image_taken(&sc_a.class_key, 42)),
+    )
+    .expect("baseline 42");
+    rep.on_snapshot_committed(&sc_a.class_key, 42);
+    put(&conn, "b", "2");
+    rep.tick(&sc_a.class_key);
+
+    // Baseline 100: the placement CAS lands, then the call fails.
+    fail_put_if_match.store(true, Ordering::SeqCst);
+    rep.on_snapshot_begin(&sc_a.class_key, 100);
+    let committed = upload_snapshot(
+        &store,
+        &a,
+        &sc_a,
+        lease.epoch,
+        100,
+        &tmp.join("snapstage2"),
+        SnapKind::Periodic,
+        Some(&|| rep.on_snapshot_image_taken(&sc_a.class_key, 100)),
+    );
+    fail_put_if_match.store(false, Ordering::SeqCst);
+    // Exactly the supervisor's branch on the upload result.
+    match committed {
+        Ok(r) => rep.on_snapshot_committed(&sc_a.class_key, r.seq),
+        Err(_) => rep.on_snapshot_failed(&sc_a.class_key),
+    }
+
+    // c commits after the image and must remain covered by the
+    // stream under the committed baseline's label.
+    put(&conn, "c", "3");
+    rep.tick(&sc_a.class_key);
+
+    // Restore from the record exactly as a takeover would.
+    let rec = a.record(&sc_a).unwrap().expect("record");
+    let snap = rec.snapshot.clone().expect("committed baseline");
+    assert_eq!(
+        (snap.epoch, snap.seq),
+        (lease.epoch.0, 100),
+        "the applied commit is the recorded baseline"
+    );
+    let sc_b = scope(tmp.join("b"));
+    assert!(restore_snapshot(&raw, &snap, &sc_b, false, None).unwrap());
+    let report = replay_for_restore(
+        &raw,
+        CK,
+        &sc_b.class_dir,
+        Some(&snap),
+        rec.writer_epoch,
+        1 << 30,
+        "team",
+    )
+    .unwrap();
+    assert!(!report.epoch_mismatch && !report.truncated, "{report:?}");
+    assert_eq!(get_val(&sc_b.class_dir, "a").as_deref(), Some("1"));
+    assert_eq!(
+        get_val(&sc_b.class_dir, "b").as_deref(),
+        Some("2"),
+        "pre-image commit is in the baseline"
+    );
+    assert_eq!(
+        get_val(&sc_b.class_dir, "c").as_deref(),
+        Some("3"),
+        "post-image commit must replay under the committed baseline"
+    );
+    conn.close().ok();
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
 #[test]
 fn expired_lease_takeover_restores_snapshot_plus_wal_chain() {
     let tmp = tmpdir("expired");

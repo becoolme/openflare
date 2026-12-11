@@ -17,6 +17,12 @@
 //! that class's dir — so per-class fan-out preserves semantics.
 //!
 //! Invariants kept identical to the serial implementation:
+//! - one in-flight `run` per scope: a run try-locks every scope it
+//!   touches (destination class dir, plus the transfer source dir)
+//!   up front and holds the locks to the end; an overlapping run on
+//!   any of those scopes is refused whole (`PipeFail::ScopeBusy`)
+//!   before any placement or restore work, so two runs can never
+//!   restore the same class dir concurrently (#439);
 //! - phase 2 (writer-epoch `claim` + WAL seq-label read) starts ONLY
 //!   after every phase-1 result is in — a failed launch never
 //!   advances `writer_epoch` (WAL1 rule), and `wal.start` still runs
@@ -34,8 +40,9 @@
 //! revalidated by `DoPlacement::reaffirm` (one read, a renew CAS only
 //! when already due) instead of release+re-acquire.
 
+use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard, TryLockError, Weak};
 use std::time::{Duration, Instant};
 
 use crate::do_placement::{
@@ -117,6 +124,9 @@ pub enum FailStage {
     Handoff,
     Restore,
     Claim,
+    /// #439: another `run` already holds this scope — the whole run
+    /// was refused before any work started.
+    Busy,
     /// MIG-17-r2 (H3): skipped before an op because a sibling class
     /// already failed — never the `first_fail` winner when a real
     /// failure exists (it sorts last).
@@ -147,6 +157,11 @@ pub enum PipeFail {
     /// never started (fail-fast: no new acquire/download after the
     /// first failure). Carries the skipped op name.
     Aborted(&'static str),
+    /// #439: a concurrent `run` already holds this scope. The whole
+    /// overlapping run fails with this before acquiring any lease or
+    /// touching any class dir; the caller's normal retry (the
+    /// supervisor's +5 s backoff) re-runs it once the holder finishes.
+    ScopeBusy,
 }
 
 impl PipeFail {
@@ -156,6 +171,7 @@ impl PipeFail {
             Self::Handoff(_) => FailStage::Handoff,
             Self::Restore(_) => FailStage::Restore,
             Self::Claim(_) => FailStage::Claim,
+            Self::ScopeBusy => FailStage::Busy,
             Self::Aborted(_) => FailStage::Aborted,
         }
     }
@@ -168,6 +184,7 @@ impl PipeFail {
             Self::Budget(op) => format!("placement pipeline budget exceeded at {op}"),
             Self::CarryLost => "carried lease lost during switch window".into(),
             Self::Aborted(op) => format!("pipeline aborted by sibling failure before {op}"),
+            Self::ScopeBusy => "concurrent switch pipeline run already holds this scope".into(),
         }
     }
 }
@@ -688,6 +705,43 @@ fn phase_one(
                     e
                 })
             };
+            // #436: on a carried (same-epoch) switch the replace
+            // below must not strand the carried tail's unshipped
+            // frames (last-tick-window commits + queued backlog —
+            // the replay adopts only chains already uploaded; only
+            // the departing-Final path flushed first). `pre_place`
+            // runs inside `restore_snapshot` only when a replace is
+            // actually imminent, so a Live/Newer dir that wins pays
+            // no flush. Flush BEFORE the marker: an undrainable tail
+            // fails the restore closed with the dir untouched, and
+            // a marker failure after a successful flush leaves the
+            // shipped segments harmlessly adoptable on the retry.
+            let carried = out.carried;
+            let wal = snap.wal;
+            let pre_place = move || -> std::io::Result<()> {
+                if carried {
+                    if let Some(wal) = wal {
+                        if !wal.flush_before_replace(scope) {
+                            crate::metrics::registry().inc(
+                                "of_host_do_wal_carried_flush_incomplete_total",
+                                &[("tenant", tenant)],
+                                1.0,
+                            );
+                            tracing::error!(
+                                tenant = %tenant,
+                                class = %scope.class_key,
+                                "do carried wal tail flush incomplete before dir replace; \
+                                 refusing to replace (fail closed)"
+                            );
+                            return Err(std::io::Error::new(
+                                std::io::ErrorKind::InvalidData,
+                                "carried wal tail flush incomplete before replace",
+                            ));
+                        }
+                    }
+                }
+                mark()
+            };
             let unit_t0 = Instant::now();
             let (res, _el) = timed(tenant, "restore_read", || {
                 crate::do_snapshot::restore_snapshot(
@@ -697,7 +751,7 @@ fn phase_one(
                     allow_replace,
                     snap.wal
                         .is_some()
-                        .then_some(&mark as &dyn Fn() -> std::io::Result<()>),
+                        .then_some(&pre_place as &dyn Fn() -> std::io::Result<()>),
                 )
             });
             match res {
@@ -1257,6 +1311,81 @@ impl Carry {
     }
 }
 
+/// Identity of the physical resource a scope guard serializes: the
+/// placement identity (tenant, worker, class key) AND the class dir
+/// the restore writes. A transferred class also guards its source
+/// dir — the handoff renames it — keyed the same way under the
+/// source worker.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct ScopeKey {
+    tenant: String,
+    worker: String,
+    class_key: String,
+    class_dir: std::path::PathBuf,
+}
+
+/// Process-wide per-scope locks (#439). The supervisor's actor turn
+/// serializes its own switches, but nothing in the type of `run`
+/// stopped a second caller (an abort racing a retry) from restoring
+/// the same class dir concurrently — the guard lives here so the
+/// invariant holds for every caller. Values are `Weak` so the map
+/// does not grow without bound: an entry is pruned once no in-flight
+/// run holds the `Arc`, and a later run for that scope mints a fresh
+/// lock. Pruning only ever drops dead weaks, so two runs that both
+/// cloned the same `Arc` keep excluding each other.
+static SCOPE_LOCKS: Mutex<BTreeMap<ScopeKey, Weak<Mutex<()>>>> = Mutex::new(BTreeMap::new());
+
+fn scope_keys(deps: &PipeDeps<'_>, inputs: &[PipeIn]) -> Vec<ScopeKey> {
+    let mut keys = Vec::with_capacity(inputs.len());
+    for input in inputs {
+        let s = &input.scope;
+        keys.push(ScopeKey {
+            tenant: s.tenant.clone(),
+            worker: s.worker.clone(),
+            class_key: s.class_key.clone(),
+            class_dir: s.class_dir.clone(),
+        });
+        if let Some(src) = &input.transfer_src {
+            keys.push(ScopeKey {
+                tenant: s.tenant.clone(),
+                worker: src.clone(),
+                class_key: s.class_key.clone(),
+                class_dir: deps.tenant_dir.join(src).join(&s.class_key),
+            });
+        }
+    }
+    // Sorted + deduped: deterministic lock order (and busy report),
+    // and a run whose inputs repeat a scope takes its lock once.
+    keys.sort();
+    keys.dedup();
+    keys
+}
+
+/// The lock `Arc` for each key, minting fresh ones under the registry
+/// lock. The registry lock is released before any scope lock is
+/// taken, so the only lock order is registry → (dropped) and then
+/// scope locks in sorted key order — no cycle is possible.
+fn scope_lock_arcs(keys: &[ScopeKey]) -> Vec<Arc<Mutex<()>>> {
+    let mut registry = SCOPE_LOCKS.lock().unwrap_or_else(|e| e.into_inner());
+    registry.retain(|_, weak| weak.upgrade().is_some());
+    keys.iter()
+        .map(|key| {
+            let weak = registry.entry(key.clone()).or_default();
+            // A holder on another thread may drop the last `Arc`
+            // (killing the weak) after the prune above but before
+            // this upgrade — mint a fresh lock and repoint the entry.
+            match weak.upgrade() {
+                Some(arc) => arc,
+                None => {
+                    let arc = Arc::new(Mutex::new(()));
+                    *weak = Arc::downgrade(&arc);
+                    arc
+                }
+            }
+        })
+        .collect()
+}
+
 /// #417: undo the writer-epoch stamps of a phase-2 set that will not
 /// launch. Called only after the claim fan-out joined and only when
 /// at least one claim failed; every class whose stamp landed is
@@ -1324,11 +1453,67 @@ fn rollback_partial_claims(
 /// restore) for every class under `cfg.concurrency` fan-out; then —
 /// only when every phase-1 result is `Ok` — phase 2 (claim →
 /// seq-label) under the same bound. Outcomes arrive in input order.
+///
+/// #439 scope guard: before any work, the run try-locks every scope
+/// it touches (sorted, deduped) and holds them until it returns. If
+/// any scope is already held by a concurrent run, the whole run is
+/// refused — every outcome is `PipeFail::ScopeBusy`, no lease is
+/// taken and no class dir is touched — mirroring the pipeline's
+/// all-or-nothing launch semantics (the supervisor releases the
+/// partial set, which is empty here, and retries after its backoff).
+/// Try-lock (never blocking) keeps a re-entrant or racing call from
+/// deadlocking or extending the switch hold behind another run.
 pub fn run(deps: &PipeDeps<'_>, inputs: &[PipeIn]) -> Vec<PipeOutcome> {
     let n = inputs.len();
     if n == 0 {
         return Vec::new();
     }
+    let keys = scope_keys(deps, inputs);
+    let lock_arcs = scope_lock_arcs(&keys);
+    let mut held: Vec<MutexGuard<'_, ()>> = Vec::with_capacity(lock_arcs.len());
+    let mut busy: Option<&ScopeKey> = None;
+    for (key, arc) in keys.iter().zip(&lock_arcs) {
+        match arc.try_lock() {
+            Ok(guard) => held.push(guard),
+            // A holder panicked while holding: the mutex is free and
+            // recovering it preserves exclusivity — the panic is
+            // already surfaced as that run's typed failure.
+            Err(TryLockError::Poisoned(poisoned)) => held.push(poisoned.into_inner()),
+            Err(TryLockError::WouldBlock) => {
+                busy = Some(key);
+                break;
+            }
+        }
+    }
+    if let Some(key) = &busy {
+        crate::metrics::registry().inc(
+            "of_host_do_switch_scope_busy_total",
+            &[("tenant", deps.tenant)],
+            1.0,
+        );
+        tracing::error!(
+            tenant = %deps.tenant,
+            worker = %key.worker,
+            class = %key.class_key,
+            class_dir = %key.class_dir.display(),
+            "do switch pipeline run refused: a concurrent run already holds this scope (fail closed, retry after the holder finishes)"
+        );
+        // `held` drops here, releasing the partial lock set; no
+        // placement or restore work has run in this call.
+        return inputs
+            .iter()
+            .map(|input| PipeOutcome {
+                scope: input.scope.clone(),
+                acquired: None,
+                carried: false,
+                stale_tail_epoch: None,
+                result: Err(PipeFail::ScopeBusy),
+            })
+            .collect();
+    }
+    // `held` stays in scope until this function returns, covering
+    // both phases (phase 2's claim is already CAS-fenced by the
+    // lease, but the dir/seq-label reads share the same run).
     let k = deps.cfg.concurrency.clamp(1, MAX_CONCURRENCY).min(n);
     // MIG-17-r2 (H3): one failure kills the attempt — siblings check
     // the flag before every op and skip instead of starting new
@@ -1419,11 +1604,18 @@ mod tests {
     use std::time::Duration;
 
     fn scope(worker: &str, key: &str) -> PlacementScope {
+        // Unique placeholder dir per call: `run` locks by class_dir
+        // (#439), and these tests run in parallel in one process, so
+        // a shared placeholder would make unrelated tests refuse
+        // each other. A test that means "same scope" clones one
+        // scope (see the concurrent-run tests at the end).
+        static NEXT_DIR: AtomicUsize = AtomicUsize::new(0);
+        let n = NEXT_DIR.fetch_add(1, AOrd::SeqCst);
         PlacementScope {
             tenant: "t".into(),
             worker: worker.into(),
             class_key: key.into(),
-            class_dir: std::path::PathBuf::from("/x"),
+            class_dir: std::path::PathBuf::from(format!("/x-{n}")),
         }
     }
 
@@ -3623,6 +3815,184 @@ mod tests {
         );
     }
 
+    /// #436 fixture: baseline 'a' (seq 42) + shipped tail 'b', then a
+    /// last commit 'c' whose segment is CUT but never uploaded — store
+    /// puts are held back for that tick, so the segment sits in the
+    /// carried tail's queue (the only surviving copy once the writer
+    /// exits). The writer then exits cleanly (the `-wal` is folded
+    /// away) and the main db file is damaged, so the switch's restore
+    /// classifies the dir Corrupt and replaces it from the baseline.
+    fn b1_fixture_backlog(tag: &str) -> B1Fx {
+        let dir = pipe_dir(tag);
+        let tenant_dir = dir.join("do-t");
+        let ck = "f".repeat(64);
+        let class_dir = tenant_dir.join("w").join(&ck);
+        std::fs::create_dir_all(&class_dir).unwrap();
+        let conn = mk_db(&class_dir, "obj1");
+        put(&conn, "a", "1");
+        let store = std::sync::Arc::new(of_objstore::MemoryStore::new());
+        let dyn_store: std::sync::Arc<dyn ObjectStore> = store.clone();
+        let placement = crate::do_placement_store::ManifestDoPlacement::new(
+            dyn_store.clone(),
+            "cell-a",
+            60_000,
+            1_000,
+        );
+        let wal = crate::do_wal::DoWalReplicator::new(
+            wal_cfg(),
+            dyn_store.clone(),
+            dir.join("wtmp"),
+            std::sync::Arc::new(|| 1_000_000u64),
+        );
+        let scope = PlacementScope {
+            tenant: "t".into(),
+            worker: "w".into(),
+            class_key: ck.clone(),
+            class_dir: class_dir.clone(),
+        };
+        let epoch = placement.acquire(&scope).unwrap().epoch;
+        wal.start(&scope, epoch.0, 0);
+        wal.tick(&ck);
+        wal.on_snapshot_begin(&ck, 42);
+        crate::do_snapshot::upload_snapshot(
+            &dyn_store,
+            &placement,
+            &scope,
+            epoch,
+            42,
+            &dir.join("snap-tmp"),
+            crate::do_placement_store::SnapKind::Periodic,
+            Some(&|| wal.on_snapshot_image_taken(&ck, 42)),
+        )
+        .unwrap();
+        wal.on_snapshot_committed(&ck, 42);
+        put(&conn, "b", "2");
+        wal.tick(&ck);
+        wal.tick(&ck);
+        placement.claim_writer(&scope, epoch).unwrap();
+        // Hold store puts back: the 'c' commit is parsed and cut by
+        // the tick, but its segment upload fails and stays queued in
+        // the carried tail.
+        store.inject_put_failures(
+            (0..8)
+                .map(|_| of_objstore::StoreError::unavailable(true, "held"))
+                .collect(),
+        );
+        put(&conn, "c", "3");
+        wal.tick(&ck);
+        // Writer exits: clean close folds the `-wal` away (the
+        // surviving copy of 'c' is the tail queue), then the main db
+        // is damaged — the Corrupt verdict the switch must survive.
+        conn.close().ok();
+        let _ = std::fs::remove_file(class_dir.join("obj1.sqlite-wal"));
+        let _ = std::fs::remove_file(class_dir.join("obj1.sqlite-shm"));
+        let db = class_dir.join("obj1.sqlite");
+        let len = std::fs::metadata(&db).unwrap().len() as usize;
+        std::fs::write(&db, vec![0xa5u8; len]).unwrap();
+        B1Fx {
+            tenant_dir,
+            scope,
+            epoch,
+            store,
+            dyn_store,
+            placement,
+            wal,
+        }
+    }
+
+    fn shipped_segs(fx: &B1Fx) -> usize {
+        // Segments under the seq-42 label only (a seq-0 pre-anchor
+        // segment also exists and is never adoptable).
+        fx.store
+            .keys()
+            .into_iter()
+            .filter(|k| {
+                k.contains("/wal/obj1/") && k.contains("/000000000000002a/") && k.ends_with(".seg")
+            })
+            .count()
+    }
+
+    /// #436: on a carried (same-epoch) switch, replacing a Corrupt dir
+    /// must not strand the carried tail's queued backlog — the tail
+    /// flushes (bounded) BEFORE the replace, so the replay adopts the
+    /// last committed row. Pre-fix: the replace + replay shipped
+    /// chains only, and 'c' was silently lost.
+    #[test]
+    fn carried_switch_flushes_queued_tail_before_corrupt_replace() {
+        let fx = b1_fixture_backlog("436-flush");
+        assert_eq!(
+            shipped_segs(&fx),
+            1,
+            "precondition: only 'b' shipped; 'c' is queued in the tail"
+        );
+        // The store recovers before the switch runs.
+        fx.store.inject_put_failures(vec![]);
+        let ins = vec![PipeIn {
+            scope: fx.scope.clone(),
+            carry: Carry::Lease(fx.epoch),
+            transfer_src: None,
+        }];
+        let out = run(&b1_deps(&fx, cfg(4)), &ins);
+        assert!(out[0].result.is_ok(), "carried switch: {:?}", out[0].result);
+        let db = fx.scope.class_dir.join("obj1.sqlite");
+        assert_eq!(get_val(&db, "a").as_deref(), Some("1"), "baseline restored");
+        assert_eq!(
+            get_val(&db, "b").as_deref(),
+            Some("2"),
+            "shipped tail replayed"
+        );
+        assert_eq!(
+            get_val(&db, "c").as_deref(),
+            Some("3"),
+            "queued tail flushed before the replace — last committed row present"
+        );
+        assert_eq!(backup_dirs(&fx).len(), 1, "the Corrupt replace happened");
+    }
+
+    /// #436 fail-closed arm: if the carried tail cannot drain before
+    /// the replace (puts still held), the switch must refuse BEFORE
+    /// touching the dir — never replace-then-lose. Once the store
+    /// recovers, the retry flushes and converges with 'c' present.
+    #[test]
+    fn carried_switch_fails_closed_when_queued_tail_cannot_drain() {
+        let fx = b1_fixture_backlog("436-held");
+        let db = fx.scope.class_dir.join("obj1.sqlite");
+        let damaged = std::fs::read(&db).unwrap();
+        // Keep the puts held through the switch attempt.
+        fx.store.inject_put_failures(
+            (0..16)
+                .map(|_| of_objstore::StoreError::unavailable(true, "held"))
+                .collect(),
+        );
+        let ins = vec![PipeIn {
+            scope: fx.scope.clone(),
+            carry: Carry::Lease(fx.epoch),
+            transfer_src: None,
+        }];
+        let out1 = run(&b1_deps(&fx, cfg(4)), &ins);
+        assert!(
+            matches!(out1[0].result, Err(PipeFail::Restore(_))),
+            "undrainable carried tail must fail the replace closed: {:?}",
+            out1[0].result
+        );
+        assert_eq!(
+            std::fs::read(&db).unwrap(),
+            damaged,
+            "fail closed: the local dir is untouched (no replace)"
+        );
+        assert!(backup_dirs(&fx).is_empty(), "no replace happened");
+        assert!(!sib(&fx, ".restore-tmp").exists(), "stage cleaned");
+
+        fx.store.inject_put_failures(vec![]);
+        let out2 = run(&b1_deps(&fx, cfg(4)), &ins);
+        assert!(out2[0].result.is_ok(), "retry: {:?}", out2[0].result);
+        assert_eq!(
+            get_val(&db, "c").as_deref(),
+            Some("3"),
+            "retry flushes the queue and replays it — no silent loss"
+        );
+    }
+
     // ============ issue #454: undeploy during the switch pipeline ============
 
     #[derive(Default)]
@@ -3969,5 +4339,247 @@ mod tests {
             "caller fences the partial set after the pipeline ends"
         );
         let _ = std::fs::remove_dir_all(fx.tenant_dir.parent().unwrap());
+    }
+
+    /// #439: two concurrent `run`s on the SAME scope must not both
+    /// restore the same class dir. The first run is pinned inside its
+    /// (sleeping) reaffirm; the second run starts while the first is
+    /// still in flight and must be refused without touching placement
+    /// or the dir. The first run then completes the restore+replay
+    /// exactly once, and a sequential retry after it finishes succeeds
+    /// (the guard is released, not leaked).
+    #[test]
+    fn concurrent_run_on_same_scope_is_refused_and_dir_stays_consistent() {
+        let fx = b1_fixture("439-same");
+        let spy = SpyPlacement::new(Duration::from_millis(500));
+        let ins = vec![PipeIn {
+            scope: fx.scope.clone(),
+            carry: Carry::Lease(fx.epoch),
+            transfer_src: None,
+        }];
+        let ins2 = vec![PipeIn {
+            scope: fx.scope.clone(),
+            carry: Carry::Lease(fx.epoch),
+            transfer_src: None,
+        }];
+        let deps1 = PipeDeps {
+            tenant: "t",
+            tenant_dir: &fx.tenant_dir,
+            placement: &spy,
+            snap: Some(SnapView {
+                store: &fx.dyn_store,
+                placement: &fx.placement,
+                wal: Some(&fx.wal),
+            }),
+            cfg: cfg(1),
+            t0: Instant::now(),
+        };
+        let deps2 = PipeDeps {
+            tenant: "t",
+            tenant_dir: &fx.tenant_dir,
+            placement: &spy,
+            snap: Some(SnapView {
+                store: &fx.dyn_store,
+                placement: &fx.placement,
+                wal: Some(&fx.wal),
+            }),
+            cfg: cfg(1),
+            t0: Instant::now(),
+        };
+        let (out1, out2) = std::thread::scope(|s| {
+            let first = s.spawn(|| run(&deps1, &ins));
+            // Pin the first run inside its reaffirm before starting
+            // the second — the overlap is then certain, not timed.
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while spy.inflight.load(AOrd::SeqCst) == 0 {
+                assert!(
+                    Instant::now() < deadline,
+                    "first run never entered reaffirm"
+                );
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            let second = run(&deps2, &ins2);
+            let first = first.join().unwrap();
+            (first, second)
+        });
+        assert!(
+            out1[0].result.is_ok(),
+            "first run completes: {:?}",
+            out1[0].result
+        );
+        assert!(
+            matches!(out2[0].result, Err(PipeFail::ScopeBusy))
+                && out2[0]
+                    .result
+                    .as_ref()
+                    .err()
+                    .unwrap()
+                    .stage()
+                    == FailStage::Busy
+                && out2[0].acquired.is_none(),
+            "second concurrent run on the same scope must be refused as ScopeBusy, got {:?} acquired={:?}",
+            out2[0].result,
+            out2[0].acquired
+        );
+        assert_eq!(
+            spy.reaffirms.load(AOrd::SeqCst),
+            1,
+            "refused run never touched placement"
+        );
+        assert_eq!(
+            spy.claims.load(AOrd::SeqCst),
+            1,
+            "only the first run claimed"
+        );
+        let db = fx.scope.class_dir.join("obj1.sqlite");
+        assert_eq!(
+            get_val(&db, "a").as_deref(),
+            Some("1"),
+            "baseline restored once"
+        );
+        assert_eq!(
+            get_val(&db, "b").as_deref(),
+            Some("2"),
+            "post-baseline tail replayed exactly once"
+        );
+        assert!(
+            !crate::do_snapshot::sibling_replay_pending_file(&fx.scope).exists(),
+            "no replay marker left behind"
+        );
+        assert!(!sib(&fx, ".restore-tmp").exists(), "no restore stage left");
+        // The guard is released when the first run ends: a sequential
+        // retry (the supervisor's +5 s retry shape) succeeds.
+        let retry = run(&deps2, &ins2);
+        assert!(retry[0].result.is_ok(), "retry: {:?}", retry[0].result);
+        assert_eq!(spy.reaffirms.load(AOrd::SeqCst), 2);
+    }
+
+    /// #439: the guard is per-scope, not global — a concurrent run on
+    /// a DISJOINT scope proceeds in parallel and succeeds.
+    #[test]
+    fn concurrent_run_on_disjoint_scope_is_not_refused() {
+        let spy = SpyPlacement::new(Duration::from_millis(300));
+        let dir = pipe_dir("439-disjoint");
+        let deps_a = mk_deps(&spy, &dir, cfg(1));
+        let deps_b = mk_deps(&spy, &dir, cfg(1));
+        let ins_a = inputs(1, Carry::None);
+        let mut ins_b = inputs(1, Carry::None);
+        ins_b[0].scope = scope("w", "ck99");
+        let (out_a, out_b) = std::thread::scope(|s| {
+            let first = s.spawn(|| run(&deps_a, &ins_a));
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while spy.inflight.load(AOrd::SeqCst) == 0 {
+                assert!(Instant::now() < deadline, "first run never entered acquire");
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            let second = run(&deps_b, &ins_b);
+            let first = first.join().unwrap();
+            (first, second)
+        });
+        assert!(out_a[0].result.is_ok(), "run A: {:?}", out_a[0].result);
+        assert!(
+            out_b[0].result.is_ok(),
+            "disjoint run B must not be refused: {:?}",
+            out_b[0].result
+        );
+        assert_eq!(spy.acquires.load(AOrd::SeqCst), 2);
+        assert_eq!(
+            spy.max_inflight.load(AOrd::SeqCst),
+            2,
+            "the two runs really overlapped"
+        );
+    }
+
+    /// #439: refusal is whole-run — a second run that overlaps the
+    /// holder on ONE scope and adds a disjoint scope still refuses
+    /// every class, and the disjoint class is never acquired. This
+    /// mirrors the pipeline's all-or-nothing launch semantics (any
+    /// class failure already fails the whole switch and retries it).
+    #[test]
+    fn concurrent_run_with_partial_overlap_is_refused_wholly() {
+        let spy = SpyPlacement::new(Duration::from_millis(400));
+        let dir = pipe_dir("439-partial");
+        let deps_a = mk_deps(&spy, &dir, cfg(2));
+        let deps_b = mk_deps(&spy, &dir, cfg(2));
+        let held_scope = scope("w", "ck50");
+        let ins_a = vec![PipeIn {
+            scope: held_scope.clone(),
+            carry: Carry::None,
+            transfer_src: None,
+        }];
+        let ins_b = vec![
+            PipeIn {
+                scope: held_scope,
+                carry: Carry::None,
+                transfer_src: None,
+            },
+            PipeIn {
+                scope: scope("w", "ck51"),
+                carry: Carry::None,
+                transfer_src: None,
+            },
+        ];
+        let (out_a, out_b) = std::thread::scope(|s| {
+            let first = s.spawn(|| run(&deps_a, &ins_a));
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while spy.inflight.load(AOrd::SeqCst) == 0 {
+                assert!(Instant::now() < deadline, "first run never entered acquire");
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            let second = run(&deps_b, &ins_b);
+            // Still inside the first run's acquire sleep (400 ms vs
+            // the refused run's immediate return): the disjoint
+            // second class of run B must not have been acquired.
+            assert_eq!(
+                spy.acquires.load(AOrd::SeqCst),
+                1,
+                "refused run acquired nothing, disjoint class included"
+            );
+            let first = first.join().unwrap();
+            (first, second)
+        });
+        assert!(out_a[0].result.is_ok(), "holder run: {:?}", out_a[0].result);
+        assert!(
+            out_b
+                .iter()
+                .all(|o| matches!(o.result, Err(PipeFail::ScopeBusy)) && o.acquired.is_none()),
+            "every refused-run outcome is ScopeBusy with no lease: {:?}",
+            out_b.iter().map(|o| &o.result).collect::<Vec<_>>()
+        );
+        assert_eq!(spy.acquires.load(AOrd::SeqCst), 1);
+    }
+
+    /// #439: a transfer handoff touches TWO dirs — the destination
+    /// class dir and the source worker's dir it renames from — so
+    /// both are guard keys (a plain run for the same class under the
+    /// source worker overlaps the transfer run and is refused).
+    #[test]
+    fn scope_keys_include_transfer_source_dir() {
+        let p = SpyPlacement::new(Duration::ZERO);
+        let dir = pipe_dir("439-xfer");
+        let deps = mk_deps(&p, &dir, cfg(4));
+        let ins = vec![PipeIn {
+            scope: PlacementScope {
+                tenant: "t".into(),
+                worker: "w-new".into(),
+                class_key: "ckx".into(),
+                class_dir: dir.join("w-new").join("ckx"),
+            },
+            carry: Carry::None,
+            transfer_src: Some("w-old".into()),
+        }];
+        let keys = scope_keys(&deps, &ins);
+        assert!(
+            keys.iter().any(|k| k.worker == "w-new"
+                && k.class_key == "ckx"
+                && k.class_dir == dir.join("w-new").join("ckx")),
+            "destination key present: {keys:?}"
+        );
+        assert!(
+            keys.iter().any(|k| k.worker == "w-old"
+                && k.class_key == "ckx"
+                && k.class_dir == dir.join("w-old").join("ckx")),
+            "transfer source key present: {keys:?}"
+        );
     }
 }

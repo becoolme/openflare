@@ -211,6 +211,7 @@ pub fn test_params() -> SupervisorParams {
         scale_to_zero: None,
         launch_coordinator: None,
         do_liveness: None,
+        do_usage_poll_interval: Duration::from_millis(50),
     }
 }
 

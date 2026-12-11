@@ -188,6 +188,29 @@ fn declare_all(r: &Registry) {
         "of_host_waituntil_dropped_total",
         "MIG-12: generations signalled with pending or unknown ctx.waitUntil work, by reason (grace_expired, do_switch_grace_expired, probe_failed, drain_deadline).",
     );
+    // #464: DO usage folded from the wrapper's per-generation probe
+    // counters — cumulative per {tenant, worker, class} for the life
+    // of this process (a host restart resets them; the introspect
+    // view's processStartedAtMs marks the restart). Rows follow
+    // Cloudflare billing semantics: read = SQL rows read + estimated
+    // KV reads; written = SQL rows written + estimated KV writes +
+    // one per setAlarm().
+    r.declare_counter(
+        "of_host_do_rows_read_total",
+        "DO rows read (exact SQL + estimated KV) per tenant/worker/class.",
+    );
+    r.declare_counter(
+        "of_host_do_rows_written_total",
+        "DO rows written (exact SQL + estimated KV + setAlarm rows) per tenant/worker/class.",
+    );
+    r.declare_counter(
+        "of_host_do_requests_total",
+        "DO requests by kind (http, rpc, alarm, wsUpgrade, wsMessagesIn) per tenant/worker/class.",
+    );
+    r.declare_counter(
+        "of_host_do_usage_probe_failures_total",
+        "DO usage probe failures by kind (poll, final) — last-known totals are kept.",
+    );
     r.declare_counter(
         "of_host_runaway_cpu_unavailable_total",
         "Monitor ticks where cpu_seconds was unreadable (signal 1 unprovable, never zero).",
@@ -308,6 +331,10 @@ fn declare_all(r: &Registry) {
         "Restore+replay pending-marker write failures — the restore was       refused before touching the dir (fail closed, retryable).",
     );
     r.declare_counter(
+        "of_host_do_wal_carried_flush_incomplete_total",
+        "Carried-switch dir replaces refused because the carried WAL tail       could not fully ship within the flush bound (fail closed, retryable).",
+    );
+    r.declare_counter(
         "of_host_do_wal_replay_marker_stale_total",
         "Replay-pending markers cleared as stale — matched a live dir or       a superseded baseline/writer epoch; never replayed.",
     );
@@ -402,6 +429,10 @@ fn declare_all(r: &Registry) {
     r.declare_counter(
         "of_host_do_switch_waits_total",
         "Serialized DO storage switches that waited for the old             generation to drain.",
+    );
+    r.declare_counter(
+        "of_host_do_switch_scope_busy_total",
+        "DO switch pipeline runs refused because a concurrent run             already holds the same scope (tenant/worker/class/dir) —             the refused run fails closed before any placement or             restore work and is retried later.",
     );
     // MIG-11: serialized-switch phase split of the
     // `of_host_do_switch_wait_seconds` total — {stage} is one of

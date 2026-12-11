@@ -257,3 +257,107 @@ async fn a_blocked_scan_does_not_stall_readyz() {
 
     drop(locks);
 }
+
+/// #464: the introspect view carries the host-process-cumulative DO
+/// usage for the queried worker (keyed by class name) plus the
+/// process start instant consumers use to detect host restarts.
+#[tokio::test]
+async fn introspect_publishes_cumulative_do_usage_with_process_start() {
+    use of_host::do_usage::{DoRequestCounters, DoUsageCounters};
+    let tmp = tempfile::tempdir().unwrap();
+    let key = "a".repeat(64);
+    let dir = tmp.path().join("team:w").join(&key);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let registry = TenantRegistry::new();
+    let rt = TenantRuntime::new("team");
+    rt.set_do_storage_view(Some(DoStorageView {
+        tenant_dir: tmp.path().to_path_buf(),
+        worker_classes: BTreeMap::from([("team:w".to_string(), vec![key.clone()])]),
+    }));
+    // Fold two generations' worth of deltas for this worker, plus a
+    // counter for a different worker (never published on this
+    // worker's view).
+    let mut deltas: BTreeMap<(String, String), DoUsageCounters> = BTreeMap::new();
+    deltas.insert(
+        ("team:w".to_string(), "Counter".to_string()),
+        DoUsageCounters {
+            sql_rows_read: 5,
+            sql_rows_written: 3,
+            requests: DoRequestCounters {
+                http: 2,
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    );
+    deltas.insert(
+        ("team:other".to_string(), "Counter".to_string()),
+        DoUsageCounters {
+            sql_rows_read: 99,
+            ..Default::default()
+        },
+    );
+    rt.record_do_usage_deltas(&deltas);
+    registry.insert("team".into(), rt);
+
+    let app = introspect::router(registry);
+    let get = |app: axum::Router, class_key: String| {
+        let app = app.clone();
+        async move {
+            app.oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/introspect/instances")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "tenantId": "team",
+                            "workerId": "team:w",
+                            "classKey": class_key,
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap()
+        }
+    };
+
+    let res = get(app.clone(), key.clone()).await;
+    assert_eq!(res.status(), StatusCode::OK);
+    let body: serde_json::Value =
+        serde_json::from_slice(&res.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(body["declared"], true, "{body}");
+    let started = body["usage"]["processStartedAtMs"]
+        .as_i64()
+        .expect("processStartedAtMs present");
+    assert!(started > 0, "{body}");
+    let counter = &body["usage"]["workers"]["team:w"]["Counter"];
+    assert_eq!(counter["sqlRowsRead"], 5, "{body}");
+    assert_eq!(counter["sqlRowsWritten"], 3, "{body}");
+    assert_eq!(counter["requests"]["http"], 2, "{body}");
+    assert!(
+        body["usage"]["workers"]["team:other"].is_null(),
+        "usage is filtered to the queried worker: {body}"
+    );
+
+    // An undeclared class keeps the same process start (usage is
+    // process-scoped, not class-scoped).
+    let res = get(app.clone(), "d".repeat(64)).await;
+    let body2: serde_json::Value =
+        serde_json::from_slice(&res.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(body2["declared"], false, "{body2}");
+    assert_eq!(
+        body2["usage"]["processStartedAtMs"], started,
+        "same process, same start: {body2}"
+    );
+
+    // A different runtime in the SAME process shares the start
+    // instant (only a host restart resets it) but starts with empty
+    // cumulative counters.
+    let rt2 = TenantRuntime::new("team2");
+    assert_eq!(rt2.do_usage_view("team:w").process_started_at_ms, started);
+    assert!(rt2.do_usage_view("team:w").workers.is_empty());
+}
