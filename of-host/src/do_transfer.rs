@@ -99,12 +99,12 @@ pub fn sibling_paths(worker_dir: &Path, class_key: &str) -> Vec<PathBuf> {
 /// Non-empty-dir probe shared with the launch handoff gate. A dir
 /// holding ONLY inert sidecars (see
 /// `crate::do_snapshot::is_inert_sidecar_file` — a lone `-shm`
-/// remnant or a header-only `-wal`) counts as empty: those files
-/// carry no committed data, so they must neither win over a real
-/// source dir (dst-wins quarantine) nor gate out a restore/replay
-/// retry. Only top-level entries are judged — a subdirectory is
-/// always data (conservative). An unenumerable dir is non-empty
-/// (fail closed).
+/// remnant or a `-wal` holding no complete frame) counts as empty:
+/// those files carry no committed data, so they must neither win over
+/// a real source dir (dst-wins quarantine) nor gate out a
+/// restore/replay retry. Only top-level entries are judged — a
+/// subdirectory is always data (conservative). An unenumerable dir is
+/// non-empty (fail closed).
 pub fn dir_nonempty(dir: &Path) -> bool {
     if !dir.is_dir() {
         return false;

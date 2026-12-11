@@ -83,12 +83,8 @@ impl HostFirewall {
         let one = BTreeSet::from([interface.to_string()]);
         self.ensure_chain(&self.program, CHAIN, &desired_rule_specs(&one))
             .await?;
-        self.ensure_chain_ordered(
-            &self.program,
-            INPUT_CHAIN,
-            &desired_input_rule_specs(&one),
-        )
-        .await?;
+        self.ensure_chain_ordered(&self.program, INPUT_CHAIN, &desired_input_rule_specs(&one))
+            .await?;
         let ipv6_specs = desired_ipv6_rule_specs(&one);
         self.ensure_chain(&self.ip6_program, INPUT_CHAIN, &ipv6_specs)
             .await?;
@@ -165,9 +161,16 @@ impl HostFirewall {
         Ok(())
     }
 
-    async fn owned_rules(&self, program: &PathBuf, chain: &str) -> io::Result<BTreeSet<Vec<String>>> {
+    async fn owned_rules(
+        &self,
+        program: &PathBuf,
+        chain: &str,
+    ) -> io::Result<BTreeSet<Vec<String>>> {
         let output = self
-            .run(program, &["-w".to_string(), "-S".to_string(), chain.to_string()])
+            .run(
+                program,
+                &["-w".to_string(), "-S".to_string(), chain.to_string()],
+            )
             .await?;
         if !output.status.success() {
             return Err(command_error(&format!("iptables list {chain}"), &output));
@@ -469,11 +472,15 @@ mod tests {
         assert!(specs.contains(&rule_spec("br-0123456789ab", "docker0")));
         assert!(specs.contains(&rule_spec("br-0123456789ab", "ofn+")));
         assert!(
-            specs.iter().any(|spec| spec.iter().any(|s| s == "169.254.0.0/16")),
+            specs
+                .iter()
+                .any(|spec| spec.iter().any(|s| s == "169.254.0.0/16")),
             "DOCKER-USER rules must block cloud IMDS 169.254.0.0/16"
         );
         assert!(
-            specs.iter().any(|spec| spec.iter().any(|s| s == "10.0.0.0/8")),
+            specs
+                .iter()
+                .any(|spec| spec.iter().any(|s| s == "10.0.0.0/8")),
             "DOCKER-USER rules must block RFC1918 10.0.0.0/8"
         );
     }

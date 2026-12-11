@@ -76,9 +76,17 @@ pub fn upload_snapshot(
     // BEFORE objects upload / placement commits — the WAL tailer
     // records its {B,E} anchor here so E provably ≥ the image's
     // mxFrame. `None` for snapshots that adopt no chain (Final).
-    image_hook: Option<&dyn Fn()>,
+    // `Send + Sync` so callers may run the whole upload on a
+    // blocking thread (issue #422 periodic snapshots).
+    image_hook: Option<&(dyn Fn() + Send + Sync)>,
 ) -> Result<SnapRef, DoSnapOp> {
-    let stage = tmp_root.join(format!("snap-{}-{seq}", scope.class_key));
+    // Process-unique suffix: uploads may run concurrently now
+    // (off-actor periodic flights vs. departing/manual snapshots)
+    // and two attempts for one class in the same millisecond
+    // share a `seq` — their staging dirs must not collide.
+    static STAGE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let stage_n = STAGE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let stage = tmp_root.join(format!("snap-{}-{seq}-{stage_n}", scope.class_key));
     let _ = std::fs::remove_dir_all(&stage);
     let res = upload_staged(
         store, placement, scope, epoch, seq, &stage, kind, image_hook,
@@ -101,7 +109,7 @@ fn upload_staged(
     seq: u64,
     stage: &Path,
     kind: crate::do_placement_store::SnapKind,
-    image_hook: Option<&dyn Fn()>,
+    image_hook: Option<&(dyn Fn() + Send + Sync)>,
 ) -> Result<SnapRef, DoSnapOp> {
     let meta =
         do_snap::snapshot_dir(&scope.class_dir, stage, epoch.0, seq).map_err(DoSnapOp::Snap)?;
@@ -149,9 +157,9 @@ fn upload_staged(
 ///
 /// - **Live** — files outside the manifest (a `-wal` holding frames,
 ///   objects created after the snapshot, unenumerable dir) → local
-///   wins when provenance is not suspicious. A `-shm` or header-only
-///   `-wal` beside a manifest database carries no data and is not
-///   evidence either way.
+///   wins when provenance is not suspicious. A `-shm` or a `-wal`
+///   holding no complete frame beside a manifest database carries no
+///   data and is not evidence either way.
 /// - **Intact** — byte-identical to the snapshot → nothing to do when
 ///   provenance is not suspicious.
 /// - **Newer** — same file set, but at least one database differs
@@ -714,10 +722,10 @@ fn sha256_hex(p: &Path) -> std::io::Result<String> {
 
 /// Collect the relative paths (`/`-separated) of all non-directory entries under a directory -- symlink,
 /// socket, fifo all count as "files" (not in the meta manifest -> live).
-/// A `-shm`, or a `-wal` holding no frames (≤ 32-byte header), next
-/// to a manifest database carries no data: any connection — the
-/// snapshot uploader, our own `integrity_check` — materializes them,
-/// and a clean close leaves them empty. Same evidence rule as
+/// A `-shm`, or a `-wal` holding no complete frame, next to a
+/// manifest database carries no data: any connection — the snapshot
+/// uploader, our own `integrity_check` — materializes them, and a
+/// clean close leaves them empty. Same evidence rule as
 /// [`has_live_wal_frames`]. Anything else outside the manifest
 /// (frames in `-wal`, a new object) is live data.
 fn is_inert_sidecar(dir: &Path, rel: &str, meta_paths: &std::collections::HashSet<&str>) -> bool {
@@ -735,7 +743,8 @@ fn is_inert_sidecar(dir: &Path, rel: &str, meta_paths: &std::collections::HashSe
 /// handoff's emptiness probe ([`crate::do_transfer::dir_nonempty`]):
 /// a regular `-shm` file (a transient WAL index any connection
 /// materializes — carries no committed frames by itself) or a
-/// header-only `-wal` (≤ 32 bytes, no frames). The snapshot
+/// `-wal` whose file content proves it holds no complete frame
+/// (header-only, truncated, or a torn first frame). The snapshot
 /// caller additionally gates on the base file being a manifest
 /// member ([`is_inert_sidecar`]); the handoff has no manifest, so
 /// a lone remnant sidecar is simply not data.
@@ -747,9 +756,15 @@ pub(crate) fn is_inert_sidecar_file(dir: &Path, rel: &str) -> bool {
     } else {
         return false;
     };
-    std::fs::symlink_metadata(dir.join(rel))
-        .map(|m| m.is_file() && (!wal || m.len() <= 32))
-        .unwrap_or(false)
+    let p = dir.join(rel);
+    match std::fs::symlink_metadata(&p) {
+        Ok(m) if m.is_file() => {
+            // An unreadable `-wal` is NOT inert: the caller must
+            // treat a dir holding one as populated/live (fail closed).
+            !wal || matches!(probe_wal_frames(&p), Ok(WalFrames::Inert))
+        }
+        _ => false,
+    }
 }
 
 fn collect_local_files(root: &Path, dir: &Path, out: &mut Vec<String>) -> std::io::Result<()> {
@@ -922,22 +937,111 @@ pub fn clear_replay_pending(scope: &PlacementScope) {
     let _ = std::fs::remove_file(sibling_replay_pending_file(scope));
 }
 
-/// MIG-17-r3 (B1a): does `dir` hold live WAL frames — a `*-wal`
-/// file with content beyond the 32-byte header? Snapshots never
-/// carry `-wal`, so frames there mean live writer commits beyond any
-/// baseline — replaying onto such a dir would regress state, and a
-/// stray replay-pending marker there is stale by definition.
-/// (`-shm` is NOT evidence: any connection — including our own
-/// `integrity_check`/verify — materializes it; a header-only or
-/// empty `-wal` holds no frames and folds harmlessly.)
-pub fn has_live_wal_frames(dir: &std::path::Path) -> bool {
-    let Ok(rd) = std::fs::read_dir(dir) else {
-        return false;
+/// What one `-wal` file's content proves about its frame area,
+/// judged by parsing the file rather than by its length.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum WalFrames {
+    /// No complete, checksum-verified frame: an empty/header-only
+    /// file, a truncated header, or a torn first frame. SQLite's own
+    /// recovery stops at the first bad frame, so such a file carries
+    /// no committed pages and folds harmlessly.
+    Inert,
+    /// At least one complete, checksum-verified frame.
+    Live,
+}
+
+/// Parse `path` (a `-wal`) far enough to prove whether it holds a
+/// complete frame. Errors are reserved for a file that cannot be read
+/// or that is long enough to hold frames but whose header does not
+/// parse: callers must treat those as "cannot tell" and fail closed
+/// instead of guessing either way.
+pub(crate) fn probe_wal_frames(path: &Path) -> std::io::Result<WalFrames> {
+    use std::io::Read;
+    /// Smallest legal SQLite page size, hence the smallest complete
+    /// frame (`WAL_FRAME_HDR` + page).
+    const MIN_WAL_PAGE: u64 = 512;
+    let len = std::fs::metadata(path)?.len();
+    let hdr_len = of_sql::wal::WAL_HDR as u64;
+    if len < hdr_len {
+        return Ok(WalFrames::Inert);
+    }
+    let mut f = std::fs::File::open(path)?;
+    let mut hdr_bytes = [0u8; of_sql::wal::WAL_HDR];
+    f.read_exact(&mut hdr_bytes)?;
+    let Some(hdr) = of_sql::wal::wal_header(&hdr_bytes) else {
+        // An unparseable header is harmless while the file is too
+        // short to hold even one frame: no frame boundary is needed
+        // to prove there is no frame. Past that point we cannot tell
+        // what the file holds -> the caller fails closed.
+        let min_frame = of_sql::wal::WAL_FRAME_HDR as u64 + MIN_WAL_PAGE;
+        if len < hdr_len + min_frame {
+            return Ok(WalFrames::Inert);
+        }
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "unparseable -wal header",
+        ));
     };
-    rd.flatten().any(|e| {
-        e.file_name().to_string_lossy().ends_with("-wal")
-            && e.metadata().map(|m| m.len() > 32).unwrap_or(true)
+    let frame_len = of_sql::wal::WAL_FRAME_HDR + hdr.page_size() as usize;
+    if len < hdr_len + frame_len as u64 {
+        return Ok(WalFrames::Inert);
+    }
+    // Verify the FIRST frame the same way the tailer does: salt
+    // continuity plus the cumulative checksum. A torn first frame is
+    // where SQLite recovery stops, so nothing after it is committed.
+    let mut frame = vec![0u8; frame_len];
+    f.read_exact(&mut frame)?;
+    let seed = (
+        u32::from_be_bytes(hdr_bytes[24..28].try_into().unwrap()),
+        u32::from_be_bytes(hdr_bytes[28..32].try_into().unwrap()),
+    );
+    let (_end, heads, _ck) = of_sql::wal::scan_frames(
+        &frame,
+        0,
+        hdr.page_size(),
+        hdr.cksum_be(),
+        (hdr.salt1, hdr.salt2),
+        seed,
+    );
+    Ok(if heads.is_empty() {
+        WalFrames::Inert
+    } else {
+        WalFrames::Live
     })
+}
+
+/// MIG-17-r3 (B1a): does `dir` hold live WAL frames — a `*-wal`
+/// with at least one complete, checksum-verified frame? Snapshots
+/// never carry `-wal`, so frames there mean live writer commits
+/// beyond any baseline — replaying onto such a dir would regress
+/// state, and a stray replay-pending marker there is stale by
+/// definition. (`-shm` is NOT evidence: any connection — including
+/// our own `integrity_check`/verify — materializes it. A `-wal` with
+/// no complete frame — header-only, truncated, torn first frame —
+/// holds no data and folds harmlessly; its LENGTH is not evidence.)
+///
+/// An unreadable or unparseable `-wal` is an `Err`, never a silent
+/// "live": treating it live would drop a matching replay-pending
+/// marker and lose the owed replay (#437), while treating it inert
+/// could fold away live commits. Callers must fail closed and retry.
+pub fn has_live_wal_frames(dir: &Path) -> std::io::Result<bool> {
+    let rd = match std::fs::read_dir(dir) {
+        Ok(rd) => rd,
+        // A missing dir has no wal — the genesis arm probes before
+        // its first replay may have created one.
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(e),
+    };
+    for entry in rd {
+        let entry = entry?;
+        if !entry.file_name().to_string_lossy().ends_with("-wal") {
+            continue;
+        }
+        if probe_wal_frames(&entry.path())? == WalFrames::Live {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// RV-R53.4: typed outcome of a prefix cleanup. `complete == false`
@@ -1118,6 +1222,152 @@ mod tests {
         assert!(
             oversized_current.exists(),
             "the generation just swapped out is never cap-deleted"
+        );
+    }
+
+    /// A syntactically valid 32-byte SQLite WAL header (LE checksum
+    /// magic, 512-byte pages).
+    fn wal_header_bytes() -> [u8; 32] {
+        let mut h = [0u8; 32];
+        h[0..4].copy_from_slice(&0x377f_0682u32.to_be_bytes());
+        h[4..8].copy_from_slice(&3007000u32.to_be_bytes()); // WAL format version
+        h[8..12].copy_from_slice(&512u32.to_be_bytes());
+        h[12..16].copy_from_slice(&1u32.to_be_bytes());
+        h[16..20].copy_from_slice(&7u32.to_be_bytes());
+        h[20..24].copy_from_slice(&9u32.to_be_bytes());
+        let (c1, c2) = of_sql::wal::wal_cksum(false, (0, 0), &h[..24]);
+        h[24..28].copy_from_slice(&c1.to_be_bytes());
+        h[28..32].copy_from_slice(&c2.to_be_bytes());
+        h
+    }
+
+    /// A `-wal` holding ONE complete, checksum-verified frame.
+    fn live_wal_bytes() -> Vec<u8> {
+        let h = wal_header_bytes();
+        let mut frame = vec![0u8; of_sql::wal::WAL_FRAME_HDR + 512];
+        frame[0..4].copy_from_slice(&1u32.to_be_bytes()); // page 1
+        frame[4..8].copy_from_slice(&1u32.to_be_bytes()); // commit
+        frame[8..12].copy_from_slice(&7u32.to_be_bytes()); // salt 1
+        frame[12..16].copy_from_slice(&9u32.to_be_bytes()); // salt 2
+        for (i, b) in frame[of_sql::wal::WAL_FRAME_HDR..].iter_mut().enumerate() {
+            *b = i as u8;
+        }
+        let seed = (
+            u32::from_be_bytes(h[24..28].try_into().unwrap()),
+            u32::from_be_bytes(h[28..32].try_into().unwrap()),
+        );
+        let ck = of_sql::wal::wal_cksum(false, seed, &frame[..8]);
+        let (c1, c2) = of_sql::wal::wal_cksum(false, ck, &frame[of_sql::wal::WAL_FRAME_HDR..]);
+        frame[16..20].copy_from_slice(&c1.to_be_bytes());
+        frame[20..24].copy_from_slice(&c2.to_be_bytes());
+        let mut out = h.to_vec();
+        out.extend_from_slice(&frame);
+        out
+    }
+
+    #[test]
+    fn wal_frame_probe_judges_frames_not_file_length() {
+        let tmp = tempfile::tempdir().unwrap();
+        let p = tmp.path().join("obj1.sqlite-wal");
+        let h = wal_header_bytes();
+
+        // Header-only (32) and header+stray byte (33): no frame.
+        std::fs::write(&p, h).unwrap();
+        assert_eq!(probe_wal_frames(&p).unwrap(), WalFrames::Inert);
+        let mut h33 = h.to_vec();
+        h33.push(0);
+        std::fs::write(&p, &h33).unwrap();
+        assert_eq!(
+            probe_wal_frames(&p).unwrap(),
+            WalFrames::Inert,
+            "33 bytes cannot hold a frame header, let alone a frame"
+        );
+
+        // Garbage shorter than one minimum frame is provably inert,
+        // even though its header does not parse.
+        std::fs::write(&p, vec![0xAAu8; 100]).unwrap();
+        assert_eq!(probe_wal_frames(&p).unwrap(), WalFrames::Inert);
+
+        // A real frame is live.
+        std::fs::write(&p, live_wal_bytes()).unwrap();
+        assert_eq!(probe_wal_frames(&p).unwrap(), WalFrames::Live);
+
+        // A torn first frame (bad page checksum) is where SQLite
+        // recovery stops: nothing after it is committed.
+        let mut torn = live_wal_bytes();
+        let last = torn.len() - 1;
+        torn[last] ^= 0xFF;
+        std::fs::write(&p, &torn).unwrap();
+        assert_eq!(probe_wal_frames(&p).unwrap(), WalFrames::Inert);
+
+        // Long enough to hold frames, header does not parse: cannot
+        // tell -> the caller must fail closed.
+        std::fs::write(&p, vec![0xAAu8; 1024]).unwrap();
+        assert_eq!(
+            probe_wal_frames(&p).unwrap_err().kind(),
+            std::io::ErrorKind::InvalidData
+        );
+
+        // An unreadable file is an error, not "live".
+        let p2 = tmp.path().join("obj2.sqlite-wal");
+        std::os::unix::fs::symlink(tmp.path().join("gone"), &p2).unwrap();
+        assert!(probe_wal_frames(&p2).is_err());
+    }
+
+    #[test]
+    fn has_live_wal_frames_fails_closed_and_ignores_frame_less_wals() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        assert!(!has_live_wal_frames(dir).unwrap(), "empty dir");
+        assert!(
+            !has_live_wal_frames(&dir.join("missing")).unwrap(),
+            "a missing dir has no wal"
+        );
+
+        let mut h33 = wal_header_bytes().to_vec();
+        h33.push(0);
+        std::fs::write(dir.join("a.sqlite-wal"), &h33).unwrap();
+        assert!(
+            !has_live_wal_frames(dir).unwrap(),
+            "a 33-byte header+byte wal holds no frame"
+        );
+        std::fs::write(dir.join("b.sqlite-wal"), live_wal_bytes()).unwrap();
+        assert!(
+            has_live_wal_frames(dir).unwrap(),
+            "one complete frame beside an inert one is live"
+        );
+
+        let bad = tmp.path().join("bad");
+        std::fs::create_dir(&bad).unwrap();
+        std::os::unix::fs::symlink(tmp.path().join("gone"), bad.join("x.sqlite-wal")).unwrap();
+        assert!(
+            has_live_wal_frames(&bad).is_err(),
+            "an unreadable wal is an explicit error, never a silent verdict"
+        );
+    }
+
+    #[test]
+    fn inert_sidecar_uses_the_frame_probe_for_wals() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let mut h33 = wal_header_bytes().to_vec();
+        h33.push(0);
+        std::fs::write(dir.join("a.sqlite-wal"), &h33).unwrap();
+        assert!(
+            is_inert_sidecar_file(dir, "a.sqlite-wal"),
+            "no complete frame -> inert"
+        );
+
+        std::fs::write(dir.join("a.sqlite-wal"), live_wal_bytes()).unwrap();
+        assert!(
+            !is_inert_sidecar_file(dir, "a.sqlite-wal"),
+            "a complete frame is data"
+        );
+
+        std::os::unix::fs::symlink(tmp.path().join("gone"), dir.join("b.sqlite-wal")).unwrap();
+        assert!(
+            !is_inert_sidecar_file(dir, "b.sqlite-wal"),
+            "an unreadable wal is never inert"
         );
     }
 }

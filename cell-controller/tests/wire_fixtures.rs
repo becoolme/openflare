@@ -47,6 +47,29 @@ fn check(name: &str, actual: Value) {
     assert_eq!(committed, actual, "wire fixture {name} drifted");
 }
 
+fn contract_fixture_dir() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../contract/fixtures")
+}
+
+fn check_contract(name: &str, actual: Value) {
+    let path = contract_fixture_dir().join(name);
+    if std::env::var("UPDATE_FIXTURES").is_ok() {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(
+            &path,
+            format!("{}\n", serde_json::to_string_pretty(&actual).unwrap()),
+        )
+        .unwrap();
+        return;
+    }
+    let committed: Value = serde_json::from_str(
+        &std::fs::read_to_string(&path)
+            .unwrap_or_else(|_| panic!("contract fixture {name} missing - run UPDATE_FIXTURES=1")),
+    )
+    .unwrap();
+    assert_eq!(committed, actual, "contract fixture {name} drifted");
+}
+
 fn read_committed(name: &str) -> Value {
     serde_json::from_str(
         &std::fs::read_to_string(fixture_dir().join(name)).unwrap_or_else(|_| {
@@ -699,4 +722,75 @@ async fn definition_driven_meter_sources() {
             );
         }
     }
+}
+
+/// Observability P0: the enriched worker-log record as serialized by the
+/// cell's real `LogRecord` type. Camel-case names are the plane contract;
+/// absent optional fields stay absent for legacy compatibility.
+#[test]
+fn runtime_log_enriched_record_fixture() {
+    let record = cell_controller::logs::LogRecord {
+        seq: 7,
+        worker_id: "team:worker".into(),
+        ts_ms: 1_700_000_000_123,
+        level: "info".into(),
+        kind: "outcome".into(),
+        message: "GET https://example.com/?token=[REDACTED]".into(),
+        invocation_id: Some("inv-1".into()),
+        meta: Some(json!({
+            "trigger":"fetch",
+            "method":"GET",
+            "url":"https://example.com/?token=[REDACTED]",
+            "status":200,
+            "outcome":"ok",
+            "cpuMs":3,
+            "wallMs":8,
+            "scriptVersion":"version-1",
+            "entrypoint":"default",
+            "colo":"cell-a",
+            "clientIp":"203.0.113.7",
+            "geo":{"country":"US"},
+            "headers":{"user-agent":"ua"},
+            "cron":null,
+            "queue":null,
+            "batchSize":null
+        })),
+        fields: None,
+        outcome: Some("ok".into()),
+        status: Some(200),
+        code: None,
+        truncated: false,
+    };
+    check_contract(
+        "runtime-log-record-enriched.json",
+        serde_json::to_value(record).unwrap(),
+    );
+}
+
+/// The plane's optional fast-drain response field. The fixture is the
+/// direct response body; the parser also accepts the plane's data envelope
+/// and treats absent/malformed advisory metadata as no fast-drain signal.
+#[test]
+fn runtime_log_fast_drain_fixture() {
+    let body = json!({"fastDrain":["team:worker"]});
+    check_contract("runtime-log-push-fast-drain.json", body.clone());
+    let encoded = serde_json::to_vec(&body).unwrap();
+    assert_eq!(
+        cell_controller::logs::parse_fast_drain_response(&encoded),
+        Some(vec!["team:worker".into()])
+    );
+    assert_eq!(
+        cell_controller::logs::parse_fast_drain_response(
+            br#"{"data":{"fastDrain":["team:worker"]}}"#
+        ),
+        Some(vec!["team:worker".into()])
+    );
+    assert_eq!(
+        cell_controller::logs::parse_fast_drain_response(br#"{"data":{}}"#),
+        None
+    );
+    assert_eq!(
+        cell_controller::logs::parse_fast_drain_response(br#"{"fastDrain":"team:worker"}"#),
+        None
+    );
 }

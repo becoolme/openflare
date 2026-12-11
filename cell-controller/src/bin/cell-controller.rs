@@ -924,11 +924,22 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     let mut shipper =
                         cell_controller::logs::LogShipper::new(src, sink, ids, tick_every);
                     let mut tick = tokio::time::interval(tick_every);
+                    let fast_every = std::time::Duration::from_millis(500);
+                    let mut fast_tick = tokio::time::interval(fast_every);
                     loop {
-                        tick.tick().await;
-                        let r = shipper.tick().await;
-                        if r.shipped > 0 {
-                            tracing::debug!(shipped = r.shipped, "worker logs shipped");
+                        tokio::select! {
+                            _ = tick.tick() => {
+                                let r = shipper.tick().await;
+                                if r.shipped > 0 {
+                                    tracing::debug!(shipped = r.shipped, "worker logs shipped");
+                                }
+                            }
+                            _ = fast_tick.tick() => {
+                                let r = shipper.tick_fast().await;
+                                if r.shipped > 0 {
+                                    tracing::debug!(shipped = r.shipped, "worker logs fast-drained");
+                                }
+                            }
                         }
                     }
                 });

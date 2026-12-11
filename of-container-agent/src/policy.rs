@@ -21,6 +21,17 @@ pub(crate) use standalone::{
 /// this exception applies only to an exact platform image digest in the exact
 /// workerd sidecar shape below.
 const PLATFORM_SIDECAR_RUNTIME: &str = "runc";
+/// Capabilities re-added to tenant containers after `CapDrop: ["ALL"]`.
+const TENANT_BASELINE_CAPABILITIES: [&str; 8] = [
+    "CHOWN",
+    "DAC_OVERRIDE",
+    "FOWNER",
+    "FSETID",
+    "KILL",
+    "NET_BIND_SERVICE",
+    "SETGID",
+    "SETUID",
+];
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct ImageResourceCeiling {
@@ -498,6 +509,21 @@ fn enforce_dangerous_host_config(
     // Drop all default Linux capabilities; Docker evaluates CapDrop before
     // CapAdd so the platform sidecar still retains its single NET_ADMIN cap.
     set_ci(host_config, "CapDrop", serde_json::json!(["ALL"]));
+    // Everything else gets back a minimal baseline. Common images (nginx,
+    // postgres, anything that drops to an unprivileged user or chowns its
+    // cache dirs at start) exit immediately without CHOWN/SETUID/SETGID. The
+    // baseline is Docker's default set minus NET_RAW, MKNOD, AUDIT_WRITE,
+    // SETFCAP, SETPCAP and SYS_CHROOT.
+    let has_cap_add = get_ci(host_config, "CapAdd")
+        .and_then(Value::as_array)
+        .is_some_and(|values| !values.is_empty());
+    if !has_cap_add {
+        set_ci(
+            host_config,
+            "CapAdd",
+            serde_json::json!(TENANT_BASELINE_CAPABILITIES),
+        );
+    }
 
     enforce_string_list_field(host_config, "SecurityOpt", |values| {
         if values.is_empty() {
@@ -514,12 +540,7 @@ fn enforce_dangerous_host_config(
         serde_json::json!(["no-new-privileges"]),
     );
 
-    for field in [
-        "Devices",
-        "DeviceRequests",
-        "VolumesFrom",
-        "GroupAdd",
-    ] {
+    for field in ["Devices", "DeviceRequests", "VolumesFrom", "GroupAdd"] {
         if let Some(value) = get_ci(host_config, field) {
             let empty = value.as_array().is_some_and(Vec::is_empty) || value.is_null();
             if !empty {
@@ -546,9 +567,7 @@ fn enforce_dangerous_host_config(
                 .as_i64()
                 .ok_or_else(|| PolicyError::rejected("ShmSize must be an integer"))?;
             if size < 0 || size as u64 > 64 * 1024 * 1024 {
-                return Err(PolicyError::rejected(
-                    "ShmSize exceeds the agent limit",
-                ));
+                return Err(PolicyError::rejected("ShmSize exceeds the agent limit"));
             }
         }
     }
@@ -972,11 +991,30 @@ mod tests {
     }
 
     #[test]
+    fn platform_sidecar_keeps_only_its_net_admin_capability() {
+        let sidecar = create(
+            &digest('f'),
+            r#"{"NetworkMode":"bridge","PublishAllPorts":true,"CapAdd":["NET_ADMIN"]}"#,
+        );
+        let rewritten = enforce_create_policy(&sidecar, Some("app-proxy"), &policy()).unwrap();
+        let json: Value = serde_json::from_slice(&rewritten).unwrap();
+        assert_eq!(json["HostConfig"]["CapDrop"], serde_json::json!(["ALL"]));
+        assert_eq!(
+            json["HostConfig"]["CapAdd"],
+            serde_json::json!(["NET_ADMIN"])
+        );
+    }
+
+    #[test]
     fn enforces_host_isolation_hardening_and_rejects_dangerous_host_config_fields() {
         let app = create(&digest('a'), "{}");
         let rewritten = enforce_create_policy(&app, Some("app"), &policy()).unwrap();
         let json: Value = serde_json::from_slice(&rewritten).unwrap();
         assert_eq!(json["HostConfig"]["CapDrop"], serde_json::json!(["ALL"]));
+        assert_eq!(
+            json["HostConfig"]["CapAdd"],
+            serde_json::json!(TENANT_BASELINE_CAPABILITIES)
+        );
         assert_eq!(
             json["HostConfig"]["SecurityOpt"],
             serde_json::json!(["no-new-privileges"])

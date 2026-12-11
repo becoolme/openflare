@@ -119,6 +119,7 @@ fn golden_tail_consumers_match_byte_for_byte() {
     params.log_tail = of_config::LogTailParams {
         sink_addr: "127.0.0.1:9494".into(),
         pepper: "golden-tails-pepper".into(),
+        cell_id: String::new(),
     };
     let rendered = render_tenant_config(&input(&tenant, &bundles, &params)).unwrap();
 

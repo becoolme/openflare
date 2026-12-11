@@ -391,7 +391,7 @@ async fn run_async(
     if let Some(control) = &config.control_listen {
         assembler = assembler.with_wf_delete_addr(control.clone());
         if let Some(hub) = &log_hub {
-            assembler = assembler.with_log_hub(hub.clone());
+            assembler = assembler.with_log_hub(hub.clone(), config.effective_cell_id());
         }
     }
     // C1: `[cache]` — per-tenant Cache API unix sockets under
@@ -460,6 +460,9 @@ async fn run_async(
     let mut deps = SupervisorDeps::default();
     deps.cache = cache_service;
     deps.ae = ae_service.clone();
+    // Issue #400: same hub the assembler registers workers into —
+    // the supervisor host unregisters them from it at reap.
+    deps.log_hub = log_hub.clone();
     deps.placement = placement.clone();
     // P3c-2: snapshot surface (same store + concrete manifest impl)
     // + migration coordinator shared with the control listener.

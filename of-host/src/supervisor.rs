@@ -1901,6 +1901,14 @@ const WARM_WATCH_INTERVAL: Duration = Duration::from_millis(200);
 /// long instead of each starting another launch (bounds relaunch
 /// storms against a tenant that cannot start).
 const WAKE_FAIL_COOLDOWN: Duration = Duration::from_secs(5);
+/// Issue #422: an off-actor periodic snapshot flight older than
+/// this is reported as stuck (`outcome="stuck"` metric + warning).
+/// It is not reaped: the blocking upload cannot be cancelled and
+/// may still commit, so only its own result frees the slot.
+/// Generous vs. the per-file backup deadlines in
+/// `of_sql::do_snap`: a legitimate multi-GB snapshot plus object
+/// upload can take minutes, a wedged one must not take forever.
+const DO_SNAP_FLIGHT_TIMEOUT: Duration = Duration::from_secs(600);
 
 /// MIG-12: cap on the bytes the waitUntil probe will buffer. The
 /// framed-request plumbing itself lives in `crate::do_usage`
@@ -2005,6 +2013,30 @@ enum Ev {
         verdict: WuVerdict,
         usage: Option<crate::do_usage::DoUsageSnapshot>,
     },
+    /// Issue #422: a periodic DO snapshot finished OFF the actor
+    /// (`spawn_blocking` around `upload_snapshot`). `seq` binds the
+    /// result to the in-flight flight — a stale seq (flight already
+    /// expired) is dropped without touching WAL labels twice. The
+    /// error is stringified at the flight boundary: the actor only
+    /// needs it for the failure metric/log and the WAL rollback.
+    DoSnapDone {
+        seq: u64,
+        class_key: String,
+        result: Result<crate::do_placement_store::SnapRef, String>,
+    },
+}
+
+/// Issue #422: one periodic snapshot running off the actor. At
+/// most one flight per actor (like the probe slots): additional
+/// due classes stay due and dispatch when the flight lands.
+struct DoSnapFlight {
+    seq: u64,
+    class_key: String,
+    started_at: Instant,
+    task: Option<tokio::task::JoinHandle<()>>,
+    /// Set once the flight outlived `DO_SNAP_FLIGHT_TIMEOUT` and the
+    /// stuck warning was emitted (warn once, not every tick).
+    stuck_warned: bool,
 }
 
 /// Injectable dependencies (tests provide fakes).
@@ -2075,6 +2107,13 @@ pub struct SupervisorDeps {
     /// falls back to the serialized path, `prewarm_total{skipped}`);
     /// `None` ⇒ prewarm is never admission-gated.
     pub prewarm_admission: Option<Arc<dyn PrewarmAdmission>>,
+    /// Issue #400: shared worker-log hub — the host unregisters a
+    /// tenant's workers from it once their supervisor actor has
+    /// been reaped (Stop/Undeploy drain complete), so per-worker
+    /// log state (ring + retained redaction values) does not live
+    /// for the life of the process. `None` ⇒ no log collection
+    /// (the assembler is likewise hub-less then).
+    pub log_hub: Option<Arc<crate::logs::LogHub>>,
 }
 
 /// MIG-13-r2/L3: see [`SupervisorDeps::prewarm_admission`].
@@ -2146,6 +2185,7 @@ impl Default for SupervisorDeps {
             do_storage_root: None,
             purge: None,
             prewarm_admission: None,
+            log_hub: None,
         }
     }
 }
@@ -2233,6 +2273,8 @@ pub fn spawn_supervisor(
         do_pipeline: params.do_pipeline,
         do_snap_due: std::collections::BTreeMap::new(),
         do_snap_ok_at: std::collections::BTreeMap::new(),
+        do_snap_in_flight: None,
+        do_snap_seq: 0,
         do_tenant_dir,
         undeploy: false,
         cache_listener: None,
@@ -2506,6 +2548,12 @@ struct Actor {
     /// P3c-2: `class_key → last successful snapshot (unix ms)` — the
     /// age gauge's numerator.
     do_snap_ok_at: std::collections::BTreeMap<String, u64>,
+    /// Issue #422: the periodic snapshot currently running off the
+    /// actor (`None` = idle). Lease renewal and every other actor
+    /// duty keep ticking while it runs.
+    do_snap_in_flight: Option<DoSnapFlight>,
+    /// Issue #422: monotone flight id binding `Ev::DoSnapDone`.
+    do_snap_seq: u64,
     /// C1: this tenant's Cache API unix listener — bound once per
     /// ACTOR (data and socket survive generation switches; the cache
     /// is keyed by listener scope, so identity cannot leak). Dropped
@@ -2626,6 +2674,15 @@ impl Drop for Actor {
         }
         if let Some(p) = &self.prewarm {
             if let Some(t) = &p.task {
+                t.abort();
+            }
+        }
+        // Issue #422: abort the flight's wrapper with the actor. The
+        // blocking upload itself cannot be cancelled: it runs to its
+        // own end (epoch-fenced commit) and its result is dropped
+        // with the closed event channel.
+        if let Some(f) = &self.do_snap_in_flight {
+            if let Some(t) = &f.task {
                 t.abort();
             }
         }
@@ -3327,6 +3384,11 @@ impl Actor {
                 verdict,
                 usage,
             } => self.on_hib_probe_result(gen, seq, verdict, usage),
+            Ev::DoSnapDone {
+                seq,
+                class_key,
+                result,
+            } => self.on_do_snap_done(seq, &class_key, result),
         }
         self.check_stopped();
     }
@@ -5793,6 +5855,12 @@ impl Actor {
         if let Some(t) = self.do_lease_wake {
             consider(t);
         }
+        // Issue #422: wake at the snapshot flight's timeout so a
+        // stuck flight is reported on time even when no other actor
+        // deadline lands first (once — it is not reaped).
+        if let Some(f) = self.do_snap_in_flight.as_ref().filter(|f| !f.stuck_warned) {
+            consider(f.started_at + DO_SNAP_FLIGHT_TIMEOUT);
+        }
         if let Some(t) = self.retry_at {
             consider(t);
         }
@@ -7591,16 +7659,38 @@ impl Actor {
     /// Upload + manifest commit are CAS-gated on the CURRENT epoch —
     /// a fenced/stale writer's upload can never be referenced (it
     /// becomes GC-eligible orphans). Interval + jitter come from
-    /// `DoSnapCtx`; failures are metric'd and retried next tick —
-    /// never block request serving on the snapshot path.
+    /// `DoSnapCtx`; failures are metric'd and retried next tick.
+    ///
+    /// Issue #422: the snapshot itself (online backup of possibly
+    /// tens of MB from a hot writer, plus the object upload) runs
+    /// OFF the actor on `spawn_blocking` — previously it ran
+    /// synchronously in this tick, so a backup that restarted on
+    /// every writer commit blocked lease renewal until the lease
+    /// lapsed and the DO lost its placement. At most one flight
+    /// runs at a time; other due classes stay due and dispatch
+    /// when it lands. The outcome returns as `Ev::DoSnapDone` and
+    /// `on_do_snap_done` folds it into WAL labels / metrics /
+    /// `do_snap_ok_at` exactly as the inline path used to. A flight
+    /// older than `DO_SNAP_FLIGHT_TIMEOUT` is reported as stuck
+    /// but kept (see `warn_stuck_do_snap_flight`). With no Tokio runtime current
+    /// (synchronous unit-test contexts only) the upload runs inline
+    /// through the same completion handling.
     fn service_do_snapshots(&mut self) {
         let Some(snap) = self.deps.do_snap.clone() else {
             return;
         };
+        self.warn_stuck_do_snap_flight();
         let now_ms = wall_now_ms();
         let Some(active) = &mut self.active else {
             return;
         };
+        // Inline-fallback completions, folded after the lease loop
+        // (the `active` borrow is live during the loop).
+        let mut inline_done: Vec<(
+            String,
+            Result<crate::do_placement_store::SnapRef, String>,
+            Instant,
+        )> = Vec::new();
         for l in active.leases.iter_mut() {
             if l.expires_at_ms >= u64::MAX / 4 {
                 continue;
@@ -7630,6 +7720,12 @@ impl Actor {
             if now_ms < due {
                 continue;
             }
+            // One flight at a time: the class stays due (its due
+            // time is NOT advanced) and dispatches on a later tick
+            // once the in-flight snapshot lands.
+            if self.do_snap_in_flight.is_some() {
+                continue;
+            }
             // Next due BEFORE the work — a slow/failed upload can't
             // hot-loop; jitter decoheres tenants sharing the store.
             let jitter = (self.deps.jitter)(snap.jitter_ms.max(1));
@@ -7646,37 +7742,153 @@ impl Actor {
             }
             // WAL1-r3 P0-B: {B,E} anchor recorded at image-taken —
             // after the backup's read txn closed, before commit.
-            let wal_img_hook = snap.wal.as_ref().map(|w| {
+            // Owned (`Arc`) so the blocking closure can carry it.
+            let wal_img_hook: Option<Arc<dyn Fn() + Send + Sync>> = snap.wal.as_ref().map(|w| {
                 let k = l.scope.class_key.clone();
                 let w = w.clone();
-                move || w.on_snapshot_image_taken(&k, seq)
+                Arc::new(move || w.on_snapshot_image_taken(&k, seq)) as Arc<dyn Fn() + Send + Sync>
             });
-            match crate::do_snapshot::upload_snapshot(
-                &snap.store,
-                &snap.placement,
-                &l.scope,
-                l.epoch,
-                seq,
-                &snap.tmp_root,
-                crate::do_placement_store::SnapKind::Periodic,
-                wal_img_hook.as_ref().map(|f| f as &dyn Fn()),
-            ) {
-                Ok(r) => {
-                    // WAL1: confirm baseline + bounded GC of covered
-                    // segments (seq < committed) and stale epochs.
-                    if let Some(wal) = &snap.wal {
-                        wal.on_snapshot_committed(&l.scope.class_key, r.seq);
-                        // RV-R24: GC deletes objects — run it only
-                        // while THIS host still provably holds the
-                        // lease at this epoch. The just-committed
-                        // manifest is CAS-checked, but the window
-                        // between commit and delete is exactly where a
-                        // fence could land; a stale holder must never
-                        // garbage-collect a successor's stream.
-                        let placement = snap.placement.clone();
-                        let scope = l.scope.clone();
-                        let epoch = l.epoch.0;
-                        wal.gc_segments(&l.scope.class_key, epoch, r.seq, move || {
+            let scope = l.scope.clone();
+            let epoch = l.epoch;
+            let class_key = l.scope.class_key.clone();
+            self.do_snap_seq += 1;
+            let flight_seq = self.do_snap_seq;
+            if tokio::runtime::Handle::try_current().is_ok() {
+                let store = snap.store.clone();
+                let placement = snap.placement.clone();
+                let tmp_root = snap.tmp_root.clone();
+                let hook = wal_img_hook.clone();
+                let tx = self.ev_tx.clone();
+                let ck = class_key.clone();
+                let task = tokio::spawn(async move {
+                    let joined = tokio::task::spawn_blocking(move || {
+                        crate::do_snapshot::upload_snapshot(
+                            &store,
+                            &placement,
+                            &scope,
+                            epoch,
+                            seq,
+                            &tmp_root,
+                            crate::do_placement_store::SnapKind::Periodic,
+                            hook.as_deref(),
+                        )
+                    })
+                    .await;
+                    let result = match joined {
+                        Ok(Ok(r)) => Ok(r),
+                        Ok(Err(e)) => Err(e.to_string()),
+                        Err(e) => Err(format!("snapshot task failed: {e}")),
+                    };
+                    // `send().await`, never `try_send`: dropping this
+                    // event on a full channel would leave a committed
+                    // snapshot unacknowledged and its WAL label in
+                    // limbo. The send only fails once the actor is
+                    // gone, and then nothing is left to update.
+                    let _ = tx
+                        .send(Ev::DoSnapDone {
+                            seq: flight_seq,
+                            class_key: ck,
+                            result,
+                        })
+                        .await;
+                });
+                self.do_snap_in_flight = Some(DoSnapFlight {
+                    seq: flight_seq,
+                    class_key,
+                    started_at: t0,
+                    task: Some(task),
+                    stuck_warned: false,
+                });
+            } else {
+                // No runtime to offload to (synchronous test
+                // context): run inline, fold the completion below.
+                let result = crate::do_snapshot::upload_snapshot(
+                    &snap.store,
+                    &snap.placement,
+                    &scope,
+                    epoch,
+                    seq,
+                    &snap.tmp_root,
+                    crate::do_placement_store::SnapKind::Periodic,
+                    wal_img_hook
+                        .as_ref()
+                        .map(|f| f.as_ref() as &(dyn Fn() + Send + Sync)),
+                )
+                .map_err(|e| e.to_string());
+                inline_done.push((class_key, result, t0));
+            }
+        }
+        for (class_key, result, t0) in inline_done {
+            self.finish_do_snap(&snap, &class_key, result, t0);
+        }
+        self.update_do_snap_age_gauge(now_ms);
+    }
+
+    /// Issue #422: report a snapshot flight that has run longer than
+    /// `DO_SNAP_FLIGHT_TIMEOUT`. The slot is deliberately NOT freed
+    /// and the WAL label NOT rolled back: the blocking upload cannot
+    /// be cancelled and may still commit its manifest at this seq,
+    /// so treating it as failed would roll the label back under a
+    /// committed baseline (frames emitted after that would never be
+    /// adopted on replay) and could start a second, overlapping
+    /// upload for the class. The flight is folded only by its own
+    /// `Ev::DoSnapDone`, which is delivered losslessly.
+    fn warn_stuck_do_snap_flight(&mut self) {
+        let Some(f) = self.do_snap_in_flight.as_mut() else {
+            return;
+        };
+        if f.stuck_warned || f.started_at.elapsed() < DO_SNAP_FLIGHT_TIMEOUT {
+            return;
+        }
+        f.stuck_warned = true;
+        crate::metrics::registry().inc(
+            "of_host_do_snapshots_total",
+            &[("tenant", &self.tenant_id), ("outcome", "stuck")],
+            1.0,
+        );
+        tracing::warn!(
+            tenant = %self.tenant_id,
+            class = %f.class_key,
+            elapsed_s = f.started_at.elapsed().as_secs(),
+            "do periodic snapshot flight still running past its timeout; waiting for its result"
+        );
+    }
+
+    /// Issue #422: fold one periodic-snapshot outcome into WAL
+    /// labels, metrics and the ok-at schedule — the shared tail of
+    /// the off-actor (`Ev::DoSnapDone`), inline-fallback and
+    /// flight-expiry paths.
+    fn finish_do_snap(
+        &mut self,
+        snap: &DoSnapCtx,
+        class_key: &str,
+        result: Result<crate::do_placement_store::SnapRef, String>,
+        started_at: Instant,
+    ) {
+        match result {
+            Ok(r) => {
+                // WAL1: confirm baseline + bounded GC of covered
+                // segments (seq < committed) and stale epochs.
+                if let Some(wal) = &snap.wal {
+                    wal.on_snapshot_committed(class_key, r.seq);
+                    // RV-R24: GC deletes objects — run it only
+                    // while THIS host still provably holds the
+                    // lease at this epoch. The just-committed
+                    // manifest is CAS-checked, but the window
+                    // between commit and delete is exactly where a
+                    // fence could land; a stale holder must never
+                    // garbage-collect a successor's stream. The
+                    // scope is rebuilt from the live leases: the
+                    // flight's own scope is gone by landing time.
+                    let placement = snap.placement.clone();
+                    let epoch = r.epoch;
+                    let scope = self
+                        .active
+                        .as_ref()
+                        .and_then(|a| a.leases.iter().find(|l| l.scope.class_key == class_key))
+                        .map(|l| l.scope.clone());
+                    if let Some(scope) = scope {
+                        wal.gc_segments(class_key, epoch, r.seq, move || {
                             matches!(
                                 placement.record(&scope),
                                 Ok(Some(rec))
@@ -7685,47 +7897,75 @@ impl Actor {
                             )
                         });
                     }
-                    self.do_snap_ok_at.insert(l.scope.class_key.clone(), now_ms);
-                    let r_m = crate::metrics::registry();
-                    r_m.inc(
-                        "of_host_do_snapshots_total",
-                        &[("tenant", &self.tenant_id), ("outcome", "ok")],
-                        1.0,
-                    );
-                    r_m.observe(
-                        "of_host_do_snapshot_bytes",
-                        &[("tenant", &self.tenant_id)],
-                        r.bytes as f64,
-                    );
-                    r_m.observe(
-                        "of_host_do_snapshot_seconds",
-                        &[("tenant", &self.tenant_id)],
-                        t0.elapsed().as_secs_f64(),
-                    );
                 }
-                Err(e) => {
-                    // WAL1-r2 P1-1: roll seg labels back to the still-
-                    // committed baseline — frames emitted under the
-                    // orphan label are never adopted, and a fresh
-                    // baseline is requested immediately.
-                    if let Some(wal) = &snap.wal {
-                        wal.on_snapshot_failed(&l.scope.class_key);
-                    }
-                    crate::metrics::registry().inc(
-                        "of_host_do_snapshots_total",
-                        &[("tenant", &self.tenant_id), ("outcome", "failed")],
-                        1.0,
-                    );
-                    tracing::warn!(
-                        tenant = %self.tenant_id,
-                        class = %l.scope.class_key,
-                        %e,
-                        "do periodic snapshot failed"
-                    );
+                self.do_snap_ok_at
+                    .insert(class_key.to_string(), wall_now_ms());
+                let r_m = crate::metrics::registry();
+                r_m.inc(
+                    "of_host_do_snapshots_total",
+                    &[("tenant", &self.tenant_id), ("outcome", "ok")],
+                    1.0,
+                );
+                r_m.observe(
+                    "of_host_do_snapshot_bytes",
+                    &[("tenant", &self.tenant_id)],
+                    r.bytes as f64,
+                );
+                r_m.observe(
+                    "of_host_do_snapshot_seconds",
+                    &[("tenant", &self.tenant_id)],
+                    started_at.elapsed().as_secs_f64(),
+                );
+            }
+            Err(e) => {
+                // WAL1-r2 P1-1: roll seg labels back to the still-
+                // committed baseline — frames emitted under the
+                // orphan label are never adopted, and a fresh
+                // baseline is requested immediately.
+                if let Some(wal) = &snap.wal {
+                    wal.on_snapshot_failed(class_key);
                 }
+                crate::metrics::registry().inc(
+                    "of_host_do_snapshots_total",
+                    &[("tenant", &self.tenant_id), ("outcome", "failed")],
+                    1.0,
+                );
+                tracing::warn!(
+                    tenant = %self.tenant_id,
+                    class = %class_key,
+                    %e,
+                    "do periodic snapshot failed"
+                );
             }
         }
-        // Snapshot-age gauge (min across classes → worst-case staleness).
+    }
+
+    /// Issue #422: land an off-actor snapshot result. A result
+    /// whose seq does not match the registered flight (from a
+    /// superseded dispatch) is dropped.
+    fn on_do_snap_done(
+        &mut self,
+        seq: u64,
+        _class_key: &str,
+        result: Result<crate::do_placement_store::SnapRef, String>,
+    ) {
+        if !self
+            .do_snap_in_flight
+            .as_ref()
+            .is_some_and(|f| f.seq == seq)
+        {
+            return;
+        }
+        let flight = self.do_snap_in_flight.take().expect("seq matched");
+        let Some(snap) = self.deps.do_snap.clone() else {
+            return;
+        };
+        self.finish_do_snap(&snap, &flight.class_key, result, flight.started_at);
+    }
+
+    /// Snapshot-age gauge (min across classes → worst-case
+    /// staleness), refreshed on every snapshot service tick.
+    fn update_do_snap_age_gauge(&self, now_ms: u64) {
         let mut worst = u64::MAX;
         for (k, ok_at) in &self.do_snap_ok_at {
             if self
@@ -10063,6 +10303,14 @@ pub struct SupervisorHost {
     /// purge. Updated from every snapshot seen by
     /// `process_deletions`.
     deletion_presence_rev: std::collections::BTreeMap<(String, String, String), u64>,
+    /// Issue #400: worker ids whose log-hub state must be dropped
+    /// when their tenant's actor is reaped — queued when converge
+    /// sends Stop/Undeploy (the actor's drain keeps collecting
+    /// late logs in the meantime; dropping at reap preserves that
+    /// drain window). Bounded by tenants removed-but-not-yet-
+    /// reaped; a tenant that reappears cancels its ids that are
+    /// desired again (see `converge`).
+    log_cleanup_pending: std::collections::HashMap<String, Vec<String>>,
 }
 
 /// Outcome of one converge pass.
@@ -10095,6 +10343,57 @@ impl SupervisorHost {
             supervisors: std::collections::HashMap::new(),
             applied: std::collections::HashMap::new(),
             deletion_presence_rev: std::collections::BTreeMap::new(),
+            log_cleanup_pending: std::collections::HashMap::new(),
+        }
+    }
+
+    /// Issue #400: queue `worker_ids` for log-hub unregister when
+    /// `tenant_id`'s actor is reaped. Duplicates are dropped so
+    /// repeated converge ticks idempotently re-queue one entry.
+    fn queue_log_cleanup(&mut self, tenant_id: &str, worker_ids: &[String]) {
+        if worker_ids.is_empty() {
+            return;
+        }
+        let pending = self
+            .log_cleanup_pending
+            .entry(tenant_id.to_string())
+            .or_default();
+        for id in worker_ids {
+            if !pending.contains(id) {
+                pending.push(id.clone());
+            }
+        }
+    }
+
+    /// Drop `tenant_id`'s queued log-hub state now (actor reaped,
+    /// or no actor ever owned it). No-op without a configured hub.
+    fn flush_log_cleanup(&mut self, tenant_id: &str) {
+        if let Some(ids) = self.log_cleanup_pending.remove(tenant_id) {
+            self.unregister_log_workers_now(&ids);
+        }
+    }
+
+    /// Unregister `worker_ids` from the log hub immediately.
+    fn unregister_log_workers_now(&self, worker_ids: &[String]) {
+        if let Some(hub) = &self.deps.log_hub {
+            hub.unregister_workers(worker_ids);
+        }
+    }
+
+    /// A tenant that is desired again cancels its queued cleanup
+    /// for the workers it still declares (assembly re-registered
+    /// them); ids it no longer declares stay queued until the old
+    /// actor reaps.
+    fn cancel_log_cleanup_for_present(&mut self, tenant_id: &str, present: &[String]) {
+        let drained = match self.log_cleanup_pending.get_mut(tenant_id) {
+            Some(pending) => {
+                pending.retain(|id| !present.contains(id));
+                pending.is_empty()
+            }
+            None => return,
+        };
+        if drained {
+            self.log_cleanup_pending.remove(tenant_id);
         }
     }
 
@@ -10221,18 +10520,46 @@ impl SupervisorHost {
             // state — the provider still binds its listener (bindings
             // only), host launches nothing. Not an assemble error.
             if tenant.workers.is_empty() {
-                let stopped = if let Some(handle) = self.supervisors.remove(&tenant.tenant_id) {
-                    // RV-R53: an empty worker list is "not serving",
-                    // NOT "deleted" — only a signed tenant tombstone
-                    // authorizes the destructive Undeploy lifecycle;
-                    // otherwise Stop (drain, retain all DO data).
-                    if tomb_tenants.contains(tenant.tenant_id.as_str()) {
-                        let _ = handle.try_send(SupervisorCmd::Undeploy);
+                // Issue #400: the previously applied workers' log
+                // state is queued for unregister at reap (when the
+                // drained actor exits — the handle stays in the map
+                // until then, exactly like the removed-tenant path,
+                // so a reappearing tenant can cancel the cleanup).
+                // With no live actor there is no drain window to
+                // preserve: unregister immediately.
+                let previous_ids: Vec<String> = self
+                    .applied
+                    .get(&tenant.tenant_id)
+                    .map(|(old, _)| old.workers.iter().map(|w| w.worker_id.clone()).collect())
+                    .unwrap_or_default();
+                // Already-applied zero-worker desired: a later tick
+                // stays quiet. Anything else (previous workers in
+                // `applied`, or no applied entry at all beside a
+                // live handle) sends Stop/Undeploy exactly once.
+                let already_zero = self
+                    .applied
+                    .get(&tenant.tenant_id)
+                    .is_some_and(|(old, _)| old.workers.is_empty());
+                let stopped = if let Some(handle) = self.supervisors.get(&tenant.tenant_id) {
+                    if !already_zero {
+                        // RV-R53: an empty worker list is "not serving",
+                        // NOT "deleted" — only a signed tenant tombstone
+                        // authorizes the destructive Undeploy lifecycle;
+                        // otherwise Stop (drain, retain all DO data).
+                        if tomb_tenants.contains(tenant.tenant_id.as_str()) {
+                            let _ = handle.try_send(SupervisorCmd::Undeploy);
+                        } else {
+                            let _ = handle.try_send(SupervisorCmd::Stop);
+                        }
+                        self.queue_log_cleanup(&tenant.tenant_id, &previous_ids);
+                        true
                     } else {
-                        let _ = handle.try_send(SupervisorCmd::Stop);
+                        false
                     }
-                    true
                 } else {
+                    if !previous_ids.is_empty() {
+                        self.unregister_log_workers_now(&previous_ids);
+                    }
                     false
                 };
                 runtime.set_assemble_error(None);
@@ -10318,6 +10645,7 @@ impl SupervisorHost {
                                     do_storage_root: self.deps.do_storage_root.clone(),
                                     purge: self.deps.purge.clone(),
                                     prewarm_admission: self.deps.prewarm_admission.clone(),
+                                    log_hub: self.deps.log_hub.clone(),
                                 },
                                 self.params.clone(),
                             );
@@ -10327,6 +10655,16 @@ impl SupervisorHost {
                     };
                     if enqueued {
                         runtime.set_assemble_error(None);
+                        // Issue #400: the tenant is serving again —
+                        // assembly re-registered its workers in the
+                        // log hub, so cancel any cleanup queued by
+                        // an earlier Stop/Undeploy for the workers
+                        // it still declares. Workers it dropped
+                        // stay queued and flush when the old actor
+                        // reaps (bounded by this tenant's lifetime).
+                        let present: Vec<String> =
+                            tenant.workers.iter().map(|w| w.worker_id.clone()).collect();
+                        self.cancel_log_cleanup_for_present(&tenant.tenant_id, &present);
                         self.applied.insert(
                             tenant.tenant_id.clone(),
                             (tenant.clone(), params_fp.clone()),
@@ -10389,6 +10727,14 @@ impl SupervisorHost {
                     );
                     let _ = handle.try_send(SupervisorCmd::Stop);
                 }
+            }
+            // Issue #400: queue the previously applied workers for
+            // log-hub unregister at reap (the Stop/Undeploy drain
+            // above keeps collecting late logs until the actor
+            // exits). `applied` held the last desired workers.
+            if let Some((old, _)) = self.applied.get(&tenant_id) {
+                let ids: Vec<String> = old.workers.iter().map(|w| w.worker_id.clone()).collect();
+                self.queue_log_cleanup(&tenant_id, &ids);
             }
             self.applied.remove(&tenant_id);
             outcome.removed.push(tenant_id);
@@ -10688,6 +11034,7 @@ impl SupervisorHost {
         let Some(dir) = self.do_tenant_dir(tenant_id) else {
             return;
         };
+        let mut worker_ids: Vec<String> = Vec::new();
         if let Ok(workers) = std::fs::read_dir(&dir) {
             for w in workers.flatten() {
                 if !w.file_type().is_ok_and(|t| t.is_dir()) {
@@ -10695,10 +11042,17 @@ impl SupervisorHost {
                 }
                 let name = w.file_name();
                 if let Some(wid) = name.to_str() {
+                    worker_ids.push(wid.to_string());
                     self.queue_class_dirs(tenant_id, wid, &w.path());
                 }
             }
         }
+        // Issue #400: no actor owns this tenant (call-site guard),
+        // so its workers' log state drops with the tombstone purge
+        // — best-effort by DO-dir names (workers without a DO dir
+        // were queued at reap when their actor last exited).
+        self.unregister_log_workers_now(&worker_ids);
+        self.flush_log_cleanup(tenant_id);
         if dir.exists() {
             match std::fs::remove_dir_all(&dir) {
                 Ok(()) => {
@@ -10720,6 +11074,10 @@ impl SupervisorHost {
 
     /// Host-level purge of one worker's DO dir (tombstone-authorized).
     fn purge_absent_worker(&mut self, tenant_id: &str, worker_id: &str) {
+        // Issue #400: no actor owns this worker (call-site guard) —
+        // its log state drops with the tombstone, even when no DO
+        // storage root is configured to purge.
+        self.unregister_log_workers_now(&[worker_id.to_string()]);
         let Some(tdir) = self.do_tenant_dir(tenant_id) else {
             return;
         };
@@ -10819,6 +11177,9 @@ impl SupervisorHost {
         for tenant_id in finished {
             if let Some(handle) = self.supervisors.remove(&tenant_id) {
                 self.registry.remove(&tenant_id);
+                // Issue #400: the actor exited (Stop/Undeploy drain
+                // complete) — its workers' log state drops now.
+                self.flush_log_cleanup(&tenant_id);
                 tokio::spawn(handle.join());
             }
         }
@@ -10856,6 +11217,7 @@ impl SupervisorHost {
                 let _ = tokio::time::timeout(Duration::from_millis(500), &mut handle.task).await;
             }
             self.registry.remove(&tenant_id);
+            self.flush_log_cleanup(&tenant_id);
         }
         self.applied.clear();
     }
@@ -11366,6 +11728,8 @@ mod tests {
             do_pipeline: params.do_pipeline,
             do_snap_due: Default::default(),
             do_snap_ok_at: Default::default(),
+            do_snap_in_flight: None,
+            do_snap_seq: 0,
             cache_listener: None,
             ae_listener: None,
             fenced_log: (None, Duration::from_secs(5)),
@@ -13862,6 +14226,24 @@ sleep 10
         deps
     }
 
+    /// Drive one off-actor snapshot flight to landing: await its
+    /// `Ev::DoSnapDone` (bounded) and fold it into the actor, the
+    /// way the actor loop would. Other events are fed through too.
+    async fn flush_do_snap_done(a: &mut Actor) {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+        loop {
+            let ev = tokio::time::timeout_at(deadline, a.ev_rx.recv())
+                .await
+                .expect("snapshot flight must land within the bound")
+                .expect("ev channel open");
+            let landing = matches!(ev, Ev::DoSnapDone { .. });
+            a.on_ev(ev);
+            if landing {
+                return;
+            }
+        }
+    }
+
     fn snap_outcome(outcome: &str) -> f64 {
         crate::metrics::registry()
             .render()
@@ -13939,6 +14321,12 @@ sleep 10
         // map, so it was treated as due at u64::MAX forever).
         actor.do_snap_due.insert(scope.class_key.clone(), 0);
         actor.service_do_snapshots();
+        // Issue #422: the snapshot runs off-actor; land its result.
+        flush_do_snap_done(&mut actor).await;
+        assert!(
+            actor.do_snap_in_flight.is_none(),
+            "flight slot freed by its own result"
+        );
         let first = plc
             .snapshot_ref(&scope)
             .unwrap()
@@ -13955,8 +14343,176 @@ sleep 10
         actor.do_snap_due.insert(scope.class_key.clone(), 0);
         std::thread::sleep(Duration::from_millis(2));
         actor.service_do_snapshots();
+        flush_do_snap_done(&mut actor).await;
         assert!(plc.snapshot_ref(&scope).unwrap().unwrap().seq > first.seq);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Issue #422 regression: a periodic snapshot of a hot ~20 MB
+    /// database must not block the supervisor actor. Pre-fix the
+    /// backup ran synchronously inside the tick (and, on a writer
+    /// committing every 2 ms, effectively forever), stalling lease
+    /// renewal past expiry. Now dispatch returns immediately, the
+    /// flight runs on `spawn_blocking`, and a lease renewal forced
+    /// due right after dispatch still lands while the flight is in
+    /// the air; the snapshot then completes via `Ev::DoSnapDone`
+    /// (deadline + single-step fallback in `of_sql::do_snap`).
+    #[tokio::test]
+    async fn periodic_snapshot_hot_writer_does_not_block_actor() {
+        let dir = tmpdir("snap-hot-writer");
+        let class_dir = dir.join("do-t").join("w").join("cd".repeat(32));
+        std::fs::create_dir_all(&class_dir).unwrap();
+        let db_path = class_dir.join("o1.sqlite");
+        {
+            let c = rusqlite::Connection::open(&db_path).unwrap();
+            c.busy_timeout(Duration::from_secs(10)).unwrap();
+            c.execute_batch(
+                "PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; \
+                 CREATE TABLE t(id INTEGER PRIMARY KEY, v INTEGER, payload BLOB);",
+            )
+            .unwrap();
+            let blob = vec![0x5au8; 4096];
+            let tx = c.unchecked_transaction().unwrap();
+            for i in 1..=5120 {
+                tx.execute("INSERT INTO t VALUES (?, 0, ?)", rusqlite::params![i, blob])
+                    .unwrap();
+            }
+            tx.commit().unwrap();
+        }
+        // Hot writer on a separate connection, every 2 ms.
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop_w = stop.clone();
+        let db_w = db_path.clone();
+        let writer = std::thread::spawn(move || {
+            let c = rusqlite::Connection::open(&db_w).unwrap();
+            c.busy_timeout(Duration::from_secs(10)).unwrap();
+            let _ = c.execute_batch("PRAGMA synchronous=NORMAL");
+            while !stop_w.load(Ordering::Relaxed) {
+                let _ = c.execute("UPDATE t SET v = v + 1 WHERE id = 1", []);
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        });
+        std::thread::sleep(Duration::from_millis(50));
+
+        let store: Arc<dyn of_objstore::ObjectStore> = Arc::new(of_objstore::MemoryStore::new());
+        let plc = Arc::new(crate::do_placement_store::ManifestDoPlacement::new(
+            store.clone(),
+            "cell-test",
+            60_000,
+            30_000,
+        ));
+        let scope = crate::do_placement::PlacementScope {
+            tenant: "t".into(),
+            worker: "w".into(),
+            class_key: "cd".repeat(32),
+            class_dir: class_dir.clone(),
+        };
+        let lease = plc.acquire(&scope).unwrap();
+        let mut actor = test_actor(snap_deps(&dir, store, plc.clone()));
+        let mut gen = fake_live_gen(&dir, u64::MAX / 8).await;
+        let expiry_before = wall_now_ms() + 1_000;
+        gen.leases = vec![DoLeaseEntry {
+            scope: scope.clone(),
+            epoch: lease.epoch,
+            expires_at_ms: expiry_before,
+        }];
+        actor.active = Some(gen);
+        actor.do_snap_due.insert(scope.class_key.clone(), 0);
+
+        // Dispatch: returns at once even though the backup cannot
+        // finish for seconds (hot writer + backup deadline).
+        let t0 = Instant::now();
+        actor.service_do_snapshots();
+        let dispatch_elapsed = t0.elapsed();
+        let flight_in_air = actor.do_snap_in_flight.is_some();
+
+        // Renewal forced due (expiry inside the renew margin)
+        // lands while the flight is still running.
+        actor.service_do_leases(Instant::now());
+        let expiry_after = actor
+            .active
+            .as_ref()
+            .and_then(|g| g.leases.first())
+            .map(|l| l.expires_at_ms)
+            .unwrap_or(0);
+
+        // Land the flight, then stop the writer before asserting.
+        let landed = {
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+            let mut ok = false;
+            while let Ok(Some(ev)) = tokio::time::timeout_at(deadline, actor.ev_rx.recv()).await {
+                let done = matches!(ev, Ev::DoSnapDone { .. });
+                actor.on_ev(ev);
+                if done {
+                    ok = true;
+                    break;
+                }
+            }
+            ok
+        };
+        stop.store(true, Ordering::Relaxed);
+        let _ = writer.join();
+
+        assert!(
+            dispatch_elapsed < Duration::from_secs(2),
+            "snapshot dispatch must not block the actor, took {dispatch_elapsed:?}"
+        );
+        assert!(flight_in_air, "snapshot must be in flight off-actor");
+        assert!(
+            expiry_after > expiry_before,
+            "lease renewal must happen while the snapshot runs ({expiry_before} -> {expiry_after})"
+        );
+        assert!(landed, "snapshot flight must land via Ev::DoSnapDone");
+        assert!(actor.do_snap_in_flight.is_none());
+        let snap = plc
+            .snapshot_ref(&scope)
+            .unwrap()
+            .expect("hot-writer snapshot must commit within its deadline");
+        assert_eq!(snap.epoch, lease.epoch.0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Issue #422: a flight running past `DO_SNAP_FLIGHT_TIMEOUT` is
+    /// reported once but never reaped. The blocking upload cannot be
+    /// cancelled and may still commit, so freeing the slot (and
+    /// rolling the WAL label back) on a timer would desync the label
+    /// from a committed baseline. Only the flight's own result frees
+    /// the slot.
+    #[tokio::test]
+    async fn stuck_do_snap_flight_is_reported_not_reaped() {
+        let mut actor = test_actor(SupervisorDeps::default());
+        let Some(started_at) =
+            Instant::now().checked_sub(DO_SNAP_FLIGHT_TIMEOUT + Duration::from_secs(1))
+        else {
+            return; // monotonic clock too young to backdate
+        };
+        actor.do_snap_seq = 7;
+        actor.do_snap_in_flight = Some(DoSnapFlight {
+            seq: 7,
+            class_key: "k".into(),
+            started_at,
+            task: None,
+            stuck_warned: false,
+        });
+        let stuck_pre = snap_outcome("stuck");
+        actor.warn_stuck_do_snap_flight();
+        actor.warn_stuck_do_snap_flight();
+        let f = actor
+            .do_snap_in_flight
+            .as_ref()
+            .expect("a stuck flight keeps its slot");
+        assert!(f.stuck_warned, "stuck flight is flagged");
+        assert_eq!(
+            snap_outcome("stuck"),
+            stuck_pre + 1.0,
+            "stuck flight is reported exactly once"
+        );
+        // A result for another flight does not free the slot.
+        actor.on_do_snap_done(6, "k", Err("superseded".into()));
+        assert!(actor.do_snap_in_flight.is_some());
+        // The flight's own (late) result does.
+        actor.on_do_snap_done(7, "k", Err("late failure".into()));
+        assert!(actor.do_snap_in_flight.is_none());
     }
 
     /// A worker removed from the spec whose class still has a pending
@@ -14593,6 +15149,77 @@ sleep 10
                 .unwrap()
                 .is_some()
         );
+    }
+
+    /// Issue #400: a worker tombstone for an absent worker also
+    /// drops its log-hub state (ring + redaction), while sibling
+    /// workers of the same tenant keep theirs.
+    #[test]
+    fn converge_worker_tombstone_unregisters_worker_logs() {
+        let dir = tmpdir("r53-worker-logs");
+        let key = "cd".repeat(32);
+        let wdir = dir.join("t").join("w1");
+        std::fs::create_dir_all(wdir.join(&key)).unwrap();
+        std::fs::create_dir_all(dir.join("t").join("w2")).unwrap();
+        let (mut host, _store) = purge_host(&dir);
+        let hub = crate::logs::LogHub::with_pepper(crate::logs::HubLimits::default(), "pep");
+        hub.register_tenant(&["w1".into(), "w2".into()], &["s3cr3t-value".into()]);
+        host.deps.log_hub = Some(hub.clone());
+        let desired = snapshot_protocol::compute_desired::ComputeDesired {
+            container_deletions: Vec::new(),
+            schema_version: 1,
+            cell_id: "cell".into(),
+            revision: 1,
+            tenants: vec![],
+            deletions: vec![tombstone("t", Some("w1"), None)],
+        };
+        let asm: Arc<dyn TenantAssembler> = Arc::new(NullAssembler);
+        host.converge(&desired, &asm);
+        assert!(!wdir.exists(), "worker tombstone removes the worker dir");
+        assert!(
+            hub.tail("w1", None, 0, 10).is_none(),
+            "w1 log state dropped"
+        );
+        assert!(hub.tail("w2", None, 0, 10).is_some(), "w2 untouched");
+        let tok = of_config::log_token("pep", "w1");
+        assert_eq!(
+            hub.ingest("w1", &tok, br#"{"records":[{"message":"x"}]}"#),
+            Err(crate::logs::IngestError::UnknownWorker)
+        );
+    }
+
+    /// Issue #400: queued log cleanup survives until reap-flush,
+    /// and a tenant that reappears cancels cleanup only for the
+    /// workers it still declares.
+    #[test]
+    fn log_cleanup_pending_flush_and_cancel() {
+        let hub = crate::logs::LogHub::with_pepper(crate::logs::HubLimits::default(), "pep");
+        hub.register_tenant(&["w1".into(), "w2".into(), "w3".into()], &[]);
+        let mut deps = SupervisorDeps::default();
+        deps.log_hub = Some(hub.clone());
+        let mut host =
+            SupervisorHost::new(TenantRegistry::new(), deps, SupervisorParams::default());
+        // Stop queues; nothing drops while the actor drains.
+        host.queue_log_cleanup("t", &["w1".into(), "w2".into()]);
+        host.queue_log_cleanup("t", &["w2".into(), "w3".into()]);
+        assert!(hub.tail("w1", None, 0, 10).is_some());
+        // Tenant reappears declaring w2 + w3 (w1 dropped): w2/w3
+        // cancel, w1 stays queued.
+        host.cancel_log_cleanup_for_present("t", &["w2".into(), "w3".into()]);
+        assert_eq!(
+            host.log_cleanup_pending.get("t").map(|v| v.len()),
+            Some(1),
+            "only the dropped worker stays queued"
+        );
+        // Reap flushes exactly the queued remainder.
+        host.flush_log_cleanup("t");
+        assert!(hub.tail("w1", None, 0, 10).is_none());
+        assert!(hub.tail("w2", None, 0, 10).is_some());
+        assert!(hub.tail("w3", None, 0, 10).is_some());
+        assert!(host.log_cleanup_pending.is_empty());
+        // Flushing again is a no-op.
+        host.flush_log_cleanup("t");
+        assert!(hub.tail("w2", None, 0, 10).is_some());
     }
 
     /// A class-scope tombstone removes exactly that class dir + prefix;

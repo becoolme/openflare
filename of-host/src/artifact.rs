@@ -193,6 +193,49 @@ impl BundleCache {
         Ok(bytes)
     }
 
+    /// Per-key lock for `key`, creating the map entry on first use.
+    /// The caller receives its own `Arc` clone; the map keeps one more.
+    fn digest_lock(&self, key: &str) -> std::sync::Arc<Mutex<()>> {
+        let mut locks = self.locks.lock().unwrap_or_else(|e| e.into_inner());
+        locks
+            .entry(key.to_string())
+            .or_insert_with(|| std::sync::Arc::new(Mutex::new(())))
+            .clone()
+    }
+
+    /// Drop the map entry for `key` iff nobody else still holds the
+    /// lock: the map's `Arc` plus the caller's own clone are the only
+    /// two references (`strong_count == 2`), and the map lock is held
+    /// across the check so no new clone can slip in between the check
+    /// and the removal. A thread that already cloned a waiter counted
+    /// in `strong_count`, keeps the entry alive, and the last finisher
+    /// removes it. Entries therefore never outlive their last user,
+    /// no matter how many distinct digests a long-running host sees.
+    fn drop_digest_lock(&self, key: &str, lock: &std::sync::Arc<Mutex<()>>) {
+        let mut locks = self.locks.lock().unwrap_or_else(|e| e.into_inner());
+        if locks.get(key).is_some_and(|held| {
+            std::sync::Arc::ptr_eq(held, lock) && std::sync::Arc::strong_count(lock) == 2
+        }) {
+            locks.remove(key);
+        }
+    }
+
+    /// Run `f` under the per-key lock, then drop the lock entry when
+    /// this caller was its last user. The entry is dropped after `f`
+    /// (and its lock guard) has finished, so removal can never split
+    /// mutual exclusion: a latecomer either cloned the old `Arc`
+    /// before removal and serializes on it, or creates a fresh entry
+    /// after the previous holder fully finished.
+    fn with_digest_lock<T>(&self, key: &str, f: impl FnOnce() -> T) -> T {
+        let lock = self.digest_lock(key);
+        let result = {
+            let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+            f()
+        };
+        self.drop_digest_lock(key, &lock);
+        result
+    }
+
     fn write_verified(
         &self,
         kind: &str,
@@ -207,23 +250,17 @@ impl BundleCache {
             return Err(ArtifactError::DigestMismatch);
         }
         self.ensure_kind_dir(kind)?;
-        let lock = {
-            let mut locks = self.locks.lock().unwrap_or_else(|e| e.into_inner());
-            locks
-                .entry(format!("{kind}/{digest}"))
-                .or_insert_with(|| std::sync::Arc::new(Mutex::new(())))
-                .clone()
-        };
-        let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
         let path = self.kind_dir(kind).join(digest);
-        // Content-addressed: an existing object with identical bytes is
-        // already the durable copy. Skipping the rewrite avoids an fsync
-        // pair per object (F_FULLFSYNC on macOS) — boot-time seeding
-        // re-puts every system module, so this dominated warm boot.
-        if std::fs::read(&path).is_ok_and(|existing| existing == bytes) {
-            return Ok(());
-        }
-        of_securefs::atomic_write(&path, bytes, 0o600).map_err(ArtifactError::Io)
+        self.with_digest_lock(&format!("{kind}/{digest}"), || {
+            // Content-addressed: an existing object with identical bytes is
+            // already the durable copy. Skipping the rewrite avoids an fsync
+            // pair per object (F_FULLFSYNC on macOS) — boot-time seeding
+            // re-puts every system module, so this dominated warm boot.
+            if std::fs::read(&path).is_ok_and(|existing| existing == bytes) {
+                return Ok(());
+            }
+            of_securefs::atomic_write(&path, bytes, 0o600).map_err(ArtifactError::Io)
+        })
     }
 
     fn fetch_or_cached(
@@ -236,34 +273,26 @@ impl BundleCache {
         // T15/B2 single-flight: hold the per-digest lock across the
         // read+fetch+write so concurrent same-digest pulls serialize —
         // the second caller hits the cache the first one populated
-        // instead of issuing a duplicate remote fetch.
-        let lock = {
-            let mut locks = self.locks.lock().unwrap_or_else(|e| e.into_inner());
-            locks
-                .entry(format!("{kind}/{digest}"))
-                .or_insert_with(|| std::sync::Arc::new(Mutex::new(())))
-                .clone()
-        };
-        let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
-        match self.read_verified(kind, digest, &verify) {
-            Ok(bytes) => return Ok(bytes),
-            Err(ArtifactError::Missing) | Err(ArtifactError::DigestMismatch) => {}
-            Err(e) => return Err(e),
-        }
-        let bytes = source.fetch(digest)?;
-        // Reuse the same lock for the write — drop the outer guard is
-        // unnecessary since write_verified takes its own lock; keep the
-        // guard held so the whole miss→fill stays atomic.
-        let _ = self.ensure_kind_dir(kind)?;
-        if !verify(&bytes) {
-            return Err(ArtifactError::DigestMismatch);
-        }
-        if !valid_digest(digest) {
-            return Err(ArtifactError::BadDigest);
-        }
-        of_securefs::atomic_write(&self.kind_dir(kind).join(digest), &bytes, 0o600)
-            .map_err(ArtifactError::Io)?;
-        Ok(bytes)
+        // instead of issuing a duplicate remote fetch. The whole
+        // miss→fill stays under this one lock (no nested acquisition).
+        self.with_digest_lock(&format!("{kind}/{digest}"), || {
+            match self.read_verified(kind, digest, &verify) {
+                Ok(bytes) => return Ok(bytes),
+                Err(ArtifactError::Missing) | Err(ArtifactError::DigestMismatch) => {}
+                Err(e) => return Err(e),
+            }
+            let bytes = source.fetch(digest)?;
+            self.ensure_kind_dir(kind)?;
+            if !verify(&bytes) {
+                return Err(ArtifactError::DigestMismatch);
+            }
+            if !valid_digest(digest) {
+                return Err(ArtifactError::BadDigest);
+            }
+            of_securefs::atomic_write(&self.kind_dir(kind).join(digest), &bytes, 0o600)
+                .map_err(ArtifactError::Io)?;
+            Ok(bytes)
+        })
     }
 
     /// Cached raw object (`objects/`), verified by `sha256 == digest`.
@@ -314,4 +343,90 @@ fn bundle_matches(digest: &str, bytes: &[u8]) -> bool {
     VersionBundle::parse_stored(bytes)
         .map(|b| b.digest() == digest)
         .unwrap_or(false)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    fn lock_count(cache: &BundleCache) -> usize {
+        cache.locks.lock().unwrap_or_else(|e| e.into_inner()).len()
+    }
+
+    /// Counting source: proves concurrent same-digest callers still
+    /// single-flight (one fetch) after lock-entry cleanup was added.
+    struct CountingSource {
+        fetches: AtomicUsize,
+        objects: MemoryBundleSource,
+    }
+
+    impl BundleSource for CountingSource {
+        fn fetch(&self, digest: &str) -> Result<Vec<u8>, ArtifactError> {
+            self.fetches.fetch_add(1, Ordering::SeqCst);
+            self.objects.fetch(digest)
+        }
+    }
+
+    #[test]
+    fn locks_do_not_grow_with_distinct_digests() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = BundleCache::new(dir.path().join("cache"));
+        // Issue #400: one lock entry per digest ever seen must not
+        // accumulate — after 1,000 distinct writes the map is empty.
+        for i in 0..1_000u64 {
+            let bytes = format!("artifact-{i}").into_bytes();
+            let digest = sha256_hex(&bytes);
+            cache.put_raw(&digest, &bytes).unwrap();
+        }
+        assert_eq!(lock_count(&cache), 0);
+        // The fetch path cleans up too (cache hits included).
+        let source = MemoryBundleSource::default();
+        for i in 0..1_000u64 {
+            let bytes = format!("fetched-{i}").into_bytes();
+            let digest = source.insert(&bytes);
+            assert_eq!(cache.get_or_fetch_raw(&digest, &source).unwrap(), bytes);
+            assert_eq!(cache.get_or_fetch_raw(&digest, &source).unwrap(), bytes);
+        }
+        assert_eq!(lock_count(&cache), 0);
+        // Failed fetches (missing digest) leave no entry either.
+        let missing = sha256_hex(b"never-stored");
+        assert!(matches!(
+            cache.get_or_fetch_raw(&missing, &source),
+            Err(ArtifactError::Missing)
+        ));
+        assert_eq!(lock_count(&cache), 0);
+    }
+
+    #[test]
+    fn concurrent_same_digest_still_single_flights_and_cleans_up() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = Arc::new(BundleCache::new(dir.path().join("cache")));
+        let objects = MemoryBundleSource::default();
+        let bytes = b"shared-artifact".to_vec();
+        let digest = objects.insert(&bytes);
+        let source = Arc::new(CountingSource {
+            fetches: AtomicUsize::new(0),
+            objects,
+        });
+        let mut handles = Vec::new();
+        for _ in 0..8 {
+            let cache = cache.clone();
+            let source = source.clone();
+            let digest = digest.clone();
+            handles.push(std::thread::spawn(move || {
+                cache.get_or_fetch_raw(&digest, source.as_ref()).unwrap()
+            }));
+        }
+        for h in handles {
+            assert_eq!(h.join().unwrap(), bytes);
+        }
+        assert_eq!(
+            source.fetches.load(Ordering::SeqCst),
+            1,
+            "concurrent same-digest pulls must fetch exactly once"
+        );
+        assert_eq!(lock_count(&cache), 0);
+    }
 }

@@ -126,6 +126,8 @@ pub struct Assembler {
     /// Worker-log hub + control address: tail workers are rendered
     /// only when BOTH are set (fail closed otherwise).
     log_hub: Option<Arc<crate::logs::LogHub>>,
+    /// Effective cell identity for log outcome metadata (`colo`).
+    log_tail_cell_id: Option<String>,
     /// C1: unix-socket root for the per-tenant Cache API service —
     /// `<root>/<seg(tenant)>.sock` drives BOTH the emitted
     /// `params.cache_addr` (`--external-addr`) and the supervisor's
@@ -246,6 +248,7 @@ impl Assembler {
             do_storage_root: None,
             wf_delete_addr: None,
             log_hub: None,
+            log_tail_cell_id: None,
             cache_root: None,
             ae_root: None,
             binding_backend_dir: None,
@@ -310,8 +313,13 @@ impl Assembler {
 
     /// Enable worker log collection (needs `with_wf_delete_addr` — the
     /// sink shares the control listener).
-    pub fn with_log_hub(mut self, hub: Arc<crate::logs::LogHub>) -> Self {
+    pub fn with_log_hub(
+        mut self,
+        hub: Arc<crate::logs::LogHub>,
+        cell_id: impl Into<String>,
+    ) -> Self {
         self.log_hub = Some(hub);
+        self.log_tail_cell_id = Some(cell_id.into());
         self
     }
 
@@ -974,6 +982,7 @@ impl Assembler {
             params.log_tail = of_config::LogTailParams {
                 sink_addr: addr.clone(),
                 pepper: hub.pepper().to_string(),
+                cell_id: self.log_tail_cell_id.clone().unwrap_or_default(),
             };
         }
         params.secrets = inputs.secrets.clone();
