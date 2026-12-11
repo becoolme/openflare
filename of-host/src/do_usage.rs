@@ -13,6 +13,13 @@
 //! new generation from a zero baseline -- no loss, no double count,
 //! regardless of overlap timing. A failed probe folds nothing and the
 //! last-known totals stand.
+//!
+//! The #463 `activeSeconds` union accumulates the same way: only the
+//! growth since that generation's previous snapshot is added, so its
+//! duration survives a generation switch exactly once. `complete` is
+//! a flag rather than a magnitude: the cumulative view is complete
+//! only while every folded generation was complete, and one overflow
+//! keeps it partial for the rest of the host process.
 
 use std::collections::BTreeMap;
 use std::sync::OnceLock;
@@ -73,8 +80,10 @@ impl DoRequestCounters {
 /// #462 aggregate probe returns (and the introspect endpoint
 /// republishes). SQL rows are exact; KV rows are the wrapper's
 /// per-key estimates; `alarmRowsWritten` counts one row per
-/// `setAlarm()` call.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+/// `setAlarm()` call. `activeSeconds` is the #463 union of busy
+/// intervals and `complete` is false when that generation overflowed
+/// its busy-instance cap.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct DoUsageCounters {
     pub sql_rows_read: u64,
@@ -83,11 +92,32 @@ pub struct DoUsageCounters {
     pub kv_rows_written_estimated: u64,
     pub delete_all_calls: u64,
     pub alarm_rows_written: u64,
+    pub active_seconds: f64,
     pub requests: DoRequestCounters,
+    pub complete: bool,
+}
+
+impl Default for DoUsageCounters {
+    fn default() -> Self {
+        Self {
+            sql_rows_read: 0,
+            sql_rows_written: 0,
+            kv_rows_read_estimated: 0,
+            kv_rows_written_estimated: 0,
+            delete_all_calls: 0,
+            alarm_rows_written: 0,
+            active_seconds: 0.0,
+            requests: DoRequestCounters::default(),
+            // A class that has not overflowed is complete; an absent
+            // flag in an older probe body means the same.
+            complete: true,
+        }
+    }
 }
 
 impl DoUsageCounters {
-    /// Whether every field is zero.
+    /// Whether every magnitude is zero (`complete` is a flag, not a
+    /// magnitude, and does not make a counter set nonzero).
     pub fn is_zero(&self) -> bool {
         self.sql_rows_read == 0
             && self.sql_rows_written == 0
@@ -95,10 +125,14 @@ impl DoUsageCounters {
             && self.kv_rows_written_estimated == 0
             && self.delete_all_calls == 0
             && self.alarm_rows_written == 0
+            && self.active_seconds == 0.0
             && self.requests.is_zero()
     }
 
-    /// Saturating add of `other` into `self`.
+    /// Saturating add of `other` into `self`. `complete` is sticky:
+    /// a class is complete only while every folded generation was
+    /// complete, so one partial generation keeps the cumulative view
+    /// partial.
     pub fn add(&mut self, other: &Self) {
         self.sql_rows_read = self.sql_rows_read.saturating_add(other.sql_rows_read);
         self.sql_rows_written = self.sql_rows_written.saturating_add(other.sql_rows_written);
@@ -112,12 +146,16 @@ impl DoUsageCounters {
         self.alarm_rows_written = self
             .alarm_rows_written
             .saturating_add(other.alarm_rows_written);
+        self.active_seconds += other.active_seconds;
         self.requests.add(&other.requests);
+        self.complete = self.complete && other.complete;
     }
 
     /// Per-field saturating `self - prev` (a field that went backwards
     /// contributes zero -- isolate counters never decrease in practice;
-    /// this only guards against a misbehaving probe).
+    /// this only guards against a misbehaving probe). `complete` is
+    /// carried as the snapshot's current flag so a generation that
+    /// turns partial mid-life marks the cumulative view partial.
     fn delta_since(&self, prev: &Self) -> Self {
         Self {
             sql_rows_read: self.sql_rows_read.saturating_sub(prev.sql_rows_read),
@@ -132,7 +170,9 @@ impl DoUsageCounters {
             alarm_rows_written: self
                 .alarm_rows_written
                 .saturating_sub(prev.alarm_rows_written),
+            active_seconds: (self.active_seconds - prev.active_seconds).max(0.0),
             requests: self.requests.delta_since(&prev.requests),
+            complete: self.complete,
         }
     }
 
@@ -147,7 +187,9 @@ impl DoUsageCounters {
             .max(other.kv_rows_written_estimated);
         self.delete_all_calls = self.delete_all_calls.max(other.delete_all_calls);
         self.alarm_rows_written = self.alarm_rows_written.max(other.alarm_rows_written);
+        self.active_seconds = self.active_seconds.max(other.active_seconds);
         self.requests.observe_max(&other.requests);
+        self.complete = self.complete && other.complete;
     }
 }
 
@@ -163,7 +205,7 @@ pub type DoUsageKey = (String, String);
 /// restart resets it (and the cumulative values, which live in the
 /// process), so consumers can tell a restart apart from a generation
 /// switch (which keeps both the start time and the totals).
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DoUsageView {
     pub process_started_at_ms: i64,
@@ -244,7 +286,8 @@ impl DoUsageTracker {
 /// SQL rows written + estimated KV writes + one per `setAlarm()`
 /// (already inside `alarm_rows_written`). `deleteAllCalls` has an
 /// unknown row count and is not folded into either total (it stays
-/// visible on the introspect view). Zero deltas emit no series.
+/// visible on the introspect view). `activeSeconds` accumulates into
+/// its own counter. Zero deltas emit no series.
 pub(crate) fn publish_deltas(tenant: &str, deltas: &BTreeMap<DoUsageKey, DoUsageCounters>) {
     let r = crate::metrics::registry();
     for ((worker, class), d) in deltas {
@@ -263,6 +306,9 @@ pub(crate) fn publish_deltas(tenant: &str, deltas: &BTreeMap<DoUsageKey, DoUsage
                 &labels,
                 rows_written as f64,
             );
+        }
+        if d.active_seconds > 0.0 {
+            r.inc("of_host_do_active_seconds_total", &labels, d.active_seconds);
         }
         for (kind, value) in [
             ("http", d.requests.http),
@@ -285,6 +331,22 @@ pub(crate) fn publish_deltas(tenant: &str, deltas: &BTreeMap<DoUsageKey, DoUsage
             }
         }
     }
+}
+
+/// Publish the cumulative `complete` flag as a 1/0 gauge. It is set
+/// from the accumulated value, not from the delta, so a partial
+/// generation cannot be undone by a later complete one.
+pub(crate) fn publish_complete(tenant: &str, key: &DoUsageKey, complete: bool) {
+    let r = crate::metrics::registry();
+    r.set(
+        "of_host_do_usage_complete",
+        &[
+            ("tenant", tenant),
+            ("worker", key.0.as_str()),
+            ("class", key.1.as_str()),
+        ],
+        if complete { 1.0 } else { 0.0 },
+    );
 }
 
 /// Cap on the bytes a DO-usage probe will buffer. The waitUntil probe
@@ -512,6 +574,7 @@ mod tests {
             DoUsageCounters {
                 sql_rows_read: 12,
                 sql_rows_written: 7,
+                active_seconds: 1.25,
                 requests: DoRequestCounters {
                     http: 1,
                     rpc: 2,
@@ -532,6 +595,7 @@ mod tests {
             DoUsageCounters {
                 sql_rows_read: 2,
                 sql_rows_written: 1,
+                active_seconds: 0.5,
                 requests: DoRequestCounters {
                     http: 1,
                     ..Default::default()
@@ -547,12 +611,102 @@ mod tests {
         assert_eq!(total.requests.rpc, 2);
         assert_eq!(total.requests.http, 2, "gen1 http 1 + gen2 http 1");
         assert_eq!(total.requests.alarm, 1);
+        assert!(
+            (total.active_seconds - 1.75).abs() < 1e-9,
+            "gen1 1.25 + gen2 0.5 active seconds survive the switch: {total:?}"
+        );
+        assert!(total.complete, "both generations completed: {total:?}");
 
         // A late re-delivery of gen1's final snapshot into gen1's
         // tracker folds zero -- the switch cannot double-count.
         let mut extra = BTreeMap::new();
         apply(&mut extra, &gen1.fold(&gen1_final));
         assert!(extra.values().all(|c| c.is_zero()), "{extra:?}");
+        assert!(
+            (cumulative[&("w1".into(), "Counter".into())].active_seconds - 1.75).abs() < 1e-9,
+            "re-delivery must not grow active seconds"
+        );
+    }
+
+    #[test]
+    fn active_seconds_fold_deltas_only_and_complete_is_sticky() {
+        let mut tracker = DoUsageTracker::default();
+        let mut cumulative: BTreeMap<DoUsageKey, DoUsageCounters> = BTreeMap::new();
+        let key = ("w1".to_string(), "Counter".to_string());
+
+        let first = snapshot(&[(
+            "w1",
+            "Counter",
+            DoUsageCounters {
+                active_seconds: 1.5,
+                ..Default::default()
+            },
+        )]);
+        apply(&mut cumulative, &tracker.fold(&first));
+        assert!((cumulative[&key].active_seconds - 1.5).abs() < 1e-9);
+        assert!(cumulative[&key].complete);
+
+        // Growth within one generation folds as a delta, not a total.
+        let grown = snapshot(&[(
+            "w1",
+            "Counter",
+            DoUsageCounters {
+                active_seconds: 2.25,
+                ..Default::default()
+            },
+        )]);
+        apply(&mut cumulative, &tracker.fold(&grown));
+        assert!(
+            (cumulative[&key].active_seconds - 2.25).abs() < 1e-9,
+            "second snapshot adds only the 0.75 s delta: {:?}",
+            cumulative[&key]
+        );
+
+        // An open busy interval that shrinks (probe restarted mid
+        // generation) folds zero, never a negative duration.
+        let shrunk = snapshot(&[(
+            "w1",
+            "Counter",
+            DoUsageCounters {
+                active_seconds: 1.0,
+                ..Default::default()
+            },
+        )]);
+        apply(&mut cumulative, &tracker.fold(&shrunk));
+        assert!(
+            (cumulative[&key].active_seconds - 2.25).abs() < 1e-9,
+            "a backwards activeSeconds contributes zero: {:?}",
+            cumulative[&key]
+        );
+
+        // One partial generation keeps the cumulative view partial,
+        // even when a later snapshot reports complete again.
+        let partial = snapshot(&[(
+            "w1",
+            "Counter",
+            DoUsageCounters {
+                active_seconds: 3.0,
+                complete: false,
+                ..Default::default()
+            },
+        )]);
+        apply(&mut cumulative, &tracker.fold(&partial));
+        assert!(!cumulative[&key].complete);
+        let complete_again = snapshot(&[(
+            "w1",
+            "Counter",
+            DoUsageCounters {
+                active_seconds: 3.5,
+                complete: true,
+                ..Default::default()
+            },
+        )]);
+        apply(&mut cumulative, &tracker.fold(&complete_again));
+        assert!(
+            !cumulative[&key].complete,
+            "complete=false is sticky across snapshots and generations"
+        );
+        assert!((cumulative[&key].active_seconds - 3.5).abs() < 1e-9);
     }
 
     #[test]
@@ -596,8 +750,9 @@ mod tests {
 
     #[test]
     fn counters_round_trip_the_probe_wire_shape() {
-        // The exact JSON the #462 aggregate probe emits.
-        let wire = r#"{"w1":{"Counter":{"sqlRowsRead":5,"sqlRowsWritten":3,"kvRowsReadEstimated":4,"kvRowsWrittenEstimated":3,"deleteAllCalls":1,"alarmRowsWritten":1,"requests":{"http":1,"rpc":2,"alarm":1,"wsUpgrade":1,"wsMessagesIn":2}}}}"#;
+        // The exact JSON the #462 aggregate probe emits, including
+        // the #463 active duration and completeness flag.
+        let wire = r#"{"w1":{"Counter":{"sqlRowsRead":5,"sqlRowsWritten":3,"kvRowsReadEstimated":4,"kvRowsWrittenEstimated":3,"deleteAllCalls":1,"alarmRowsWritten":1,"activeSeconds":2.5,"complete":true,"requests":{"http":1,"rpc":2,"alarm":1,"wsUpgrade":1,"wsMessagesIn":2}}}}"#;
         let snap: DoUsageSnapshot = serde_json::from_str(wire).unwrap();
         let c = snap["w1"]["Counter"];
         assert_eq!(c.sql_rows_read, 5);
@@ -606,8 +761,17 @@ mod tests {
         assert_eq!(c.kv_rows_written_estimated, 3);
         assert_eq!(c.delete_all_calls, 1);
         assert_eq!(c.alarm_rows_written, 1);
+        assert_eq!(c.active_seconds, 2.5);
+        assert!(c.complete);
         assert_eq!(c.requests.ws_upgrade, 1);
         assert_eq!(c.requests.ws_messages_in, 2);
+        // An older probe body without the two fields means "no active
+        // time yet, complete".
+        let old: DoUsageSnapshot =
+            serde_json::from_str(r#"{"w1":{"Counter":{"sqlRowsRead":1,"requests":{"http":1}}}}"#)
+                .unwrap();
+        assert_eq!(old["w1"]["Counter"].active_seconds, 0.0);
+        assert!(old["w1"]["Counter"].complete);
         // Serializing a view uses the same field names.
         let view = DoUsageView {
             process_started_at_ms: 42,
@@ -616,6 +780,8 @@ mod tests {
         let text = serde_json::to_string(&view).unwrap();
         assert!(text.contains("\"processStartedAtMs\":42"), "{text}");
         assert!(text.contains("\"sqlRowsRead\":5"), "{text}");
+        assert!(text.contains("\"activeSeconds\":2.5"), "{text}");
+        assert!(text.contains("\"complete\":true"), "{text}");
         assert!(text.contains("\"wsMessagesIn\":2"), "{text}");
     }
 

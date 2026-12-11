@@ -84,6 +84,8 @@ is never invented.
   names, and the tail worker never forwards anything outside this list.
 - `cron`, `queue`, `batchSize`: trigger-specific values when present,
   otherwise null.
+- `requestBody`: opt-in masked request body capture (next section);
+  absent unless capture produced a record for this invocation.
 
 ### Cron runs on the pinned runtime
 
@@ -109,6 +111,94 @@ Query keys remain visible in `url`, but every query value is replaced by
 `[REDACTED]` before the record leaves the tail worker. The legacy
 human-readable outcome `message` uses the same redacted URL. This textual
 redaction is deliberate: a malformed URL must not bypass it.
+
+### Request body capture (opt-in)
+
+`TraceItem` carries no request body, so capture happens in the
+platform entry wrapper (`of-config/src/waituntil.rs` plus the
+`of-reqbody.mjs` module rendered only for opted-in workers). It reads
+`request.clone()` only, before the tenant handler runs, so the
+original request stream is unaffected and the tenant still reads the
+full original body. Masking runs in the worker isolate: a raw body
+never leaves the worker unmasked.
+
+Settings (all under `[observability.logs]` in wrangler config):
+
+- `request_body_capture` (default false): enable capture for this
+  worker. Effective only when log collection is on for the host and
+  the instance-wide kill switch (`requestBodyCaptureKillSwitch` in
+  the host config) is off; the kill switch renders no capture module
+  at all.
+- `request_body_max_bytes` (default 8192, hard max 16384, validated
+  1..=16384): capture bound.
+- `request_body_mask_contact` (default true): partially mask email
+  addresses and phone numbers inside captured bodies.
+
+Eligibility: methods POST/PUT/PATCH/DELETE only, content types
+`application/json` (including `+json`), `application/x-www-form-urlencoded`,
+and `text/*` only. A declared `content-length` over the bound is
+never read. A chunked/unknown-length body is read at most the bound
+(plus one detection byte) and marked `truncated` when more data
+remains. The whole read is also bounded in time (250 ms): a slow or
+stalled upload does not hold the tenant handler; the capture gives up,
+cancels only its cloned copy of the stream (the tenant still reads the
+full original body), and records `captured: false, reason:
+"read_timeout"`. Multipart, binary, and oversized bodies record only
+`{contentType, size, captured: false, reason}`.
+
+Masking is deterministic:
+
+- Sensitive key names (case/separator-insensitive, matched per
+  camelCase/non-alphanumeric segment or joined form, at any JSON
+  depth and for form fields): password/passwd/pwd, secret, token and
+  its access/refresh/id forms, authorization/auth, api-key forms,
+  client-secret and private-key forms, cookie, session/session-id,
+  csrf, otp, pin, card/card-number/cc, cvv/cvc, ssn, iban. The whole
+  value becomes `[REDACTED]` whatever its JSON type.
+- Value patterns anywhere in text: JWTs, `Bearer` credentials, PEM
+  private key blocks, AWS/GitHub/Stripe-live/Slack/`sk-` prefixed
+  keys, credit card numbers passing the Luhn check, and long
+  (>= 32 chars) high-entropy tokens. Each becomes
+  `[REDACTED:<kind>]`. A normal UUID is not flagged as high-entropy,
+  and Luhn-invalid digit strings are not cards. Kinds counted in
+  `masked`: `key`, `jwt`, `bearer`, `pem`, `aws_key`, `github_key`,
+  `stripe_key`, `slack_key`, `sk_key`, `card`, `high_entropy`,
+  `email`, `phone`.
+- Email/phone partial masking (when enabled): `j***@example.com`;
+  phone digits are masked except the final two.
+- Text that is not parsed structurally (JSON cut by the bound or
+  otherwise invalid, `text/*` bodies, and string values) gets the
+  value-pattern pass plus a key-name pass with the same sensitive-key
+  rule: JSON-shaped `"key": value` pairs (string, scalar, or nested
+  value, including a value cut at the end of the text) and
+  `key=value` / `key: value` pairs have the value replaced by
+  `[REDACTED]`. A PEM private key block or a JWT cut by the bound is
+  redacted through to the end of the text.
+- Any masking failure (budget exceeded, depth exceeded, exception)
+  fails closed: the body is dropped and the record is
+  `captured: false, reason: "mask_error"`.
+
+Record shape on the outcome record:
+`meta.requestBody = {contentType, size, truncated, captured, masked, body}`
+for captures, and `{contentType, size, truncated, captured: false, reason}`
+otherwise (`size` is the declared content-length when known, else
+the bytes read, or null for a truncated unknown-length body). Reasons:
+`too_large`, `unsupported_content_type`, `read_error`, `read_timeout`,
+`mask_error`.
+
+Transport: the entry wrapper emits one structured console log
+carrying a per-worker token (derived from the host log pepper, so
+tenant code cannot forge it). The tail worker verifies the token,
+attaches the sanitized record to the outcome `meta`, and drops the
+carrier line itself. Head sampling and `invocationLogs=false` apply
+as usual: a dropped invocation or outcome record takes its captured
+body with it. The host hub bounds `meta.requestBody.body` at the
+16 KiB hard max and strips body/masked fields from any record that
+is not `captured: true` (defense in depth behind the tail worker).
+
+Capture covers the default entrypoint's `fetch` handlers (object,
+WorkerEntrypoint class, and service-worker-syntax fallback).
+Durable Object `fetch` invocations are not captured.
 
 ## Structured console fields
 

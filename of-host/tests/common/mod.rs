@@ -209,6 +209,7 @@ pub fn test_params() -> SupervisorParams {
         prewarm_ttl: Duration::from_secs(10),
         do_pipeline: of_host::do_switch_pipeline::PipeCfg::default(),
         scale_to_zero: None,
+        launch_coordinator: None,
         do_liveness: None,
         do_usage_poll_interval: Duration::from_millis(50),
     }

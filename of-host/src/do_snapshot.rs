@@ -190,7 +190,11 @@ fn upload_staged(
 /// pruned above a 2 GiB total-backup safety cap).
 /// `allow_replace` is only a stale-provenance HINT (used by the
 /// supervisor when the dir's recorded lease-epoch is older than the
-/// snapshot's epoch). It never bypasses classification: Corrupt and
+/// snapshot's epoch, or older than the placement record's last
+/// writer epoch — lineage X->Y->X, where the snapshot epoch alone
+/// equals the returning dir's stamp while a later writer Y, who
+/// never committed a snapshot, owns the newest commits; see the
+/// switch pipeline). It never bypasses classification: Corrupt and
 /// byte-identical Intact dirs may be replaced, but Live/Newer data is
 /// ambiguous — the marker may itself be stale because an earlier
 /// marker write failed — so restore returns [`DoSnapOp::AmbiguousLocal`]
@@ -560,7 +564,7 @@ fn stage_and_place(
 
 /// Determination of a local directory relative to a snapshot.
 #[derive(Debug, PartialEq, Eq)]
-enum LocalDirState {
+pub(crate) enum LocalDirState {
     /// Byte-identical to the snapshot (a past restore product) — pass.
     Intact,
     /// Contains files outside the snapshot manifest (-wal/-shm/new
@@ -591,7 +595,7 @@ fn sqlite_sidecar_base(rel: &str) -> Option<&str> {
         .or_else(|| rel.strip_suffix("-shm"))
 }
 
-fn local_restore_state(dir: &Path, meta: &SnapshotMeta) -> LocalDirState {
+pub(crate) fn local_restore_state(dir: &Path, meta: &SnapshotMeta) -> LocalDirState {
     let mut files = Vec::new();
     if collect_local_files(dir, dir, &mut files).is_err() {
         return LocalDirState::Live; // cannot enumerate -> cannot determine -> conservatively treat as live

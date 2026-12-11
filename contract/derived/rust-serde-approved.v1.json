@@ -1,7 +1,7 @@
 {
   "schemaVersion": 1,
   "source": "snapshot-protocol/src/compute_desired.rs",
-  "sourceSha256": "d0239bc5fcc620548d9670a88bac3d5c75bdf850a3e42928e7e189e3502fc67d",
+  "sourceSha256": "a3db38edad77c2f8a00bd28bf985dc0a1cdddc5d6d83188fd9566a12e753c647",
   "structs": [
     {
       "name": "AiBinding",
@@ -1631,6 +1631,51 @@
             "renames": [],
             "defaults": false,
             "skipSerializingIf": [],
+            "denyUnknownFields": false,
+            "tag": null
+          }
+        },
+        {
+          "name": "request_body_capture",
+          "wireName": "requestBodyCapture",
+          "type": "bool",
+          "optional": false,
+          "serde": {
+            "renames": [],
+            "defaults": true,
+            "skipSerializingIf": [
+              "is_false"
+            ],
+            "denyUnknownFields": false,
+            "tag": null
+          }
+        },
+        {
+          "name": "request_body_max_bytes",
+          "wireName": "requestBodyMaxBytes",
+          "type": "Option<u32>",
+          "optional": true,
+          "serde": {
+            "renames": [],
+            "defaults": true,
+            "skipSerializingIf": [
+              "Option::is_none"
+            ],
+            "denyUnknownFields": false,
+            "tag": null
+          }
+        },
+        {
+          "name": "request_body_mask_contact",
+          "wireName": "requestBodyMaskContact",
+          "type": "bool",
+          "optional": false,
+          "serde": {
+            "renames": [],
+            "defaults": true,
+            "skipSerializingIf": [
+              "is_true"
+            ],
             "denyUnknownFields": false,
             "tag": null
           }
@@ -3336,6 +3381,9 @@
           "Option::is_none",
           "Option::is_none",
           "Option::is_none",
+          "is_false",
+          "Option::is_none",
+          "is_true",
           "Option::is_none",
           "String::is_empty",
           "String::is_empty"

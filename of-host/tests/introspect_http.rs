@@ -284,6 +284,7 @@ async fn introspect_publishes_cumulative_do_usage_with_process_start() {
         DoUsageCounters {
             sql_rows_read: 5,
             sql_rows_written: 3,
+            active_seconds: 1.25,
             requests: DoRequestCounters {
                 http: 2,
                 ..Default::default()
@@ -337,6 +338,8 @@ async fn introspect_publishes_cumulative_do_usage_with_process_start() {
     let counter = &body["usage"]["workers"]["team:w"]["Counter"];
     assert_eq!(counter["sqlRowsRead"], 5, "{body}");
     assert_eq!(counter["sqlRowsWritten"], 3, "{body}");
+    assert_eq!(counter["activeSeconds"], 1.25, "{body}");
+    assert_eq!(counter["complete"], true, "{body}");
     assert_eq!(counter["requests"]["http"], 2, "{body}");
     assert!(
         body["usage"]["workers"]["team:other"].is_null(),

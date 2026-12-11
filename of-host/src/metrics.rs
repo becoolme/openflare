@@ -208,6 +208,14 @@ fn declare_all(r: &Registry) {
         "DO requests by kind (http, rpc, alarm, wsUpgrade, wsMessagesIn) per tenant/worker/class.",
     );
     r.declare_counter(
+        "of_host_do_active_seconds_total",
+        "DO active seconds (union of busy intervals) per tenant/worker/class.",
+    );
+    r.declare_gauge(
+        "of_host_do_usage_complete",
+        "1 when every folded DO usage snapshot for this tenant/worker/class was complete, 0 after an active-instance overflow.",
+    );
+    r.declare_counter(
         "of_host_do_usage_probe_failures_total",
         "DO usage probe failures by kind (poll, final) — last-known totals are kept.",
     );
@@ -372,7 +380,11 @@ fn declare_all(r: &Registry) {
     );
     r.declare_counter(
         "of_host_do_wal_uncovered_dbs",
-        "Dbs discovered after the current baseline's anchor — absent          from the image, unadoptable; pulls the next baseline forward.",
+        "Dbs absent from the current image or not tailed at all (nested, non-.sqlite,  over max_dbs) — their RPO is the snapshot interval; pulls the next baseline forward.",
+    );
+    r.declare_counter(
+        "of_host_do_wal_label_read_failures_total",
+        "Phase-2 WAL seq-label record reads that failed — the class fails closed instead of starting a genesis label-0 stream.",
     );
     r.declare_counter(
         "of_host_do_wal_retired_total",

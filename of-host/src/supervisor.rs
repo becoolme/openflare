@@ -37,9 +37,11 @@ pub struct SupervisorParams {
     pub probe_timeout: Duration,
     /// SIGTERM→SIGKILL escalation grace (default 5 s).
     pub kill_grace: Duration,
-    /// Restart backoff bounds `(base, max)` (default 100 ms–5 s).
+    /// Restart backoff bounds `(base, max)` (default 100 ms–30 s);
+    /// delays are full-jitter draws in `[0, min(max, base * 2^n)]`.
     pub backoff: (Duration, Duration),
-    /// Rolling failure window (default 60 s).
+    /// Rolling failure window (default 240 s, sized so
+    /// `fail_threshold * (ready_timeout + backoff_max)` fits inside).
     pub fail_window: Duration,
     /// Failures inside the window that open the circuit (default 5).
     pub fail_threshold: usize,
@@ -102,6 +104,14 @@ pub struct SupervisorParams {
     /// snapshot / desired spec). `None` (default) = feature OFF — the
     /// supervisor behaves byte-for-byte as before.
     pub scale_to_zero: Option<crate::hibernate::ScaleToZero>,
+    /// Issue #401: host-wide cap on concurrent generation LAUNCHES
+    /// (initial boots, crash restarts, generation switches), shared
+    /// by every tenant actor on the host. `None` (default) = uncapped
+    /// (tests/embedders); the production binary always builds one
+    /// from `supervisor.maxConcurrentLaunches`. Scale-to-zero wakes
+    /// keep their own `scale_to_zero.coordinator` cap and are exempt
+    /// here (already admitted there).
+    pub launch_coordinator: Option<Arc<crate::hibernate::LaunchCoordinator>>,
     /// DO failover stage 4a: liveness watchdog for placement leases.
     /// `None` (default) = OFF, the renew path is unchanged. See
     /// [`DoLiveness`].
@@ -144,8 +154,8 @@ impl Default for SupervisorParams {
             ready_timeout: Duration::from_secs(10),
             probe_timeout: Duration::from_secs(2),
             kill_grace: Duration::from_secs(5),
-            backoff: (Duration::from_millis(100), Duration::from_secs(5)),
-            fail_window: Duration::from_secs(60),
+            backoff: (Duration::from_millis(100), Duration::from_secs(30)),
+            fail_window: Duration::from_secs(240),
             fail_threshold: 5,
             circuit_cooldown: Duration::from_secs(30),
             drain_timeout: Duration::from_secs(30),
@@ -158,6 +168,7 @@ impl Default for SupervisorParams {
             prewarm_ttl: Duration::from_secs(20),
             do_pipeline: crate::do_switch_pipeline::PipeCfg::default(),
             scale_to_zero: None,
+            launch_coordinator: None,
             do_liveness: None,
             do_usage_poll_interval: Duration::from_secs(30),
         }
@@ -1234,13 +1245,20 @@ impl TenantRuntime {
         if deltas.is_empty() {
             return;
         }
-        {
+        let complete: Vec<((String, String), bool)> = {
             let mut cumulative = self.do_usage.lock().unwrap_or_else(|e| e.into_inner());
+            let mut complete = Vec::with_capacity(deltas.len());
             for (key, delta) in deltas {
-                cumulative.entry(key.clone()).or_default().add(delta);
+                let entry = cumulative.entry(key.clone()).or_default();
+                entry.add(delta);
+                complete.push((key.clone(), entry.complete));
             }
-        }
+            complete
+        };
         crate::do_usage::publish_deltas(&self.tenant_id, deltas);
+        for (key, complete) in complete {
+            crate::do_usage::publish_complete(&self.tenant_id, &key, complete);
+        }
     }
 
     /// #464 read side: cumulative counters for one worker, keyed by
@@ -1905,6 +1923,9 @@ const WARM_WATCH_INTERVAL: Duration = Duration::from_millis(200);
 /// long instead of each starting another launch (bounds relaunch
 /// storms against a tenant that cannot start).
 const WAKE_FAIL_COOLDOWN: Duration = Duration::from_secs(5);
+/// Issue #401: bounded re-check cadence for a launch queued behind
+/// the host-wide launch cap (backstop to the coordinator notify).
+const LAUNCH_ADMISSION_POLL: Duration = Duration::from_millis(100);
 /// Issue #422: an off-actor periodic snapshot flight older than
 /// this is reported as stuck (`outcome="stuck"` metric + warning).
 /// It is not reaped: the blocking upload cannot be cancelled and
@@ -2170,18 +2191,10 @@ impl Default for SupervisorDeps {
             gen_counter: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             placement: Arc::new(crate::do_placement::LocalPlacement),
             do_snap: None,
-            jitter: Arc::new(|max| {
-                if max == 0 {
-                    return 0;
-                }
-                // Time-derived jitter — enough to decohere restart storms
-                // across tenants without a crypto RNG dependency.
-                let nanos = std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map(|d| d.subsec_nanos() as u64)
-                    .unwrap_or(0);
-                nanos % (max + 1)
-            }),
+            // Kernel RNG (`/dev/urandom` + decorrelated fallback, see
+            // `backoff::random_below`) — the previous clock-derived
+            // source correlated tenants retrying in the same instant.
+            jitter: Arc::new(crate::backoff::random_below),
             wf_tomb_dir: std::path::PathBuf::new(),
             cache: None,
             ae: None,
@@ -2299,6 +2312,10 @@ pub fn spawn_supervisor(
         runaway_breaker_pending: false,
         fenced_log: (None, Duration::from_secs(5)),
         s2z: params.scale_to_zero.clone(),
+        launch_coordinator: params.launch_coordinator.clone(),
+        launch_permit: None,
+        launch_waiting: false,
+        launch_notify: Arc::new(Notify::new()),
         ready_since: Instant::now(),
         hib_next_eval: Instant::now(),
         hib_backoff: Default::default(),
@@ -2363,6 +2380,19 @@ struct Actor {
     /// non-empty and deferred; the reap service re-drives it once
     /// the last dying child is reaped.
     launch_deferred: bool,
+    /// Issue #401: host-wide launch admission (shared across actors
+    /// on one host). `None` = uncapped.
+    launch_coordinator: Option<Arc<crate::hibernate::LaunchCoordinator>>,
+    /// Permit for the in-flight launch attempt, held from admission
+    /// (`start_pending_launch`) until the attempt resolves (install,
+    /// launch failure, or abort) — released in exactly those three
+    /// places (`install_gen`, `on_launch_failed`, `abort_pending`).
+    launch_permit: Option<crate::hibernate::LaunchPermit>,
+    /// The attempt is queued behind the host launch cap; `on_tick`
+    /// (poll cadence in `next_wake`) and `launch_notify` re-drive it.
+    launch_waiting: bool,
+    /// Per-actor notify registered with the launch coordinator queue.
+    launch_notify: Arc<Notify>,
     seq: u64,
     cooldown_until: Option<Instant>,
     half_open: bool,
@@ -2670,6 +2700,11 @@ impl Drop for Actor {
                 .wake
                 .complete_current(Err(crate::hibernate::WakeError::Failed("tenant-gone")));
         }
+        // Issue #401: withdraw a queued launch-admission slot (the
+        // held permit, if any, frees with the field drop below).
+        if let Some(c) = &self.launch_coordinator {
+            c.cancel(&self.tenant_id);
+        }
         if let Some(ctx) = &self.preflight {
             ctx.cancel.store(true, Ordering::SeqCst);
         }
@@ -2781,6 +2816,12 @@ impl Actor {
                 }
                 _ = self.runtime.wake.notify.notified() => {
                     self.service_wake();
+                }
+                // Issue #401: a launch slot may have freed — re-drive
+                // a queued launch (the tick poll in `next_wake` is the
+                // backstop if this notification races the select).
+                _ = self.launch_notify.notified() => {
+                    self.drive_queued_launch();
                 }
                 _ = self.runtime.do_freeze_notify.notified() => {
                     self.service_do_freeze();
@@ -2947,6 +2988,13 @@ impl Actor {
                     }
                 }
             }
+            // #446: workflow delete tombstones are this tenant's
+            // local state under `wf-del/<tenant>` — undeploy is the
+            // terminal delete lifecycle, so they go with the tenant
+            // (a plain `Stop` above keeps them for restart reclaim).
+            // If the DO dir removal failed, the host-level signed
+            // tenant purge retries it on a later converge.
+            crate::wf_delete::remove_tenant_tombstones(&self.deps.wf_tomb_dir, &self.tenant_id);
         }
         tracing::info!(tenant = %self.tenant_id, "tenant supervisor stopped");
     }
@@ -2970,8 +3018,103 @@ impl Actor {
         }
     }
 
-    fn jitter(&self) -> u64 {
-        (self.deps.jitter)(1_000)
+    /// Issue #401: next restart delay with FULL jitter proportional
+    /// to the current ceiling — the draw bound is this attempt's
+    /// ceiling (`[0, min(max, base * 2^n)]` ms), not a fixed 1 s
+    /// additive window. The injected source answers `0..=max`.
+    fn next_backoff_delay(&mut self) -> Duration {
+        let ceiling_ms = self.backoff.ceiling().as_millis().min(u64::MAX as u128) as u64;
+        let draw = (self.deps.jitter)(ceiling_ms);
+        self.backoff.next_delay(draw)
+    }
+
+    /// Issue #401: host-wide launch admission. `true` = the caller
+    /// may proceed with the launch attempt (permit held in
+    /// `launch_permit`, or already admitted via a wake permit, or no
+    /// coordinator configured). `false` = queued behind the cap; the
+    /// attempt retries from `on_tick`/`launch_notify`.
+    fn admit_launch(&mut self) -> bool {
+        use crate::hibernate::LaunchAdmission;
+        if self.launch_permit.is_some()
+            || self.wake_run.as_ref().is_some_and(|w| w.permit.is_some())
+        {
+            self.launch_waiting = false;
+            return true;
+        }
+        let Some(coord) = self.launch_coordinator.clone() else {
+            return true;
+        };
+        match coord.request(&self.tenant_id, &self.launch_notify) {
+            LaunchAdmission::Granted(permit) => {
+                self.launch_permit = Some(permit);
+                self.launch_waiting = false;
+                crate::metrics::registry().inc(
+                    "of_host_launch_admission_total",
+                    &[("outcome", "granted")],
+                    1.0,
+                );
+                true
+            }
+            // Rejected (finite queue full) waits exactly like Queued:
+            // a launch has no caller deadline to fail — only wakes do.
+            LaunchAdmission::Queued | LaunchAdmission::Rejected => {
+                if !self.launch_waiting {
+                    crate::metrics::registry().inc(
+                        "of_host_launch_admission_total",
+                        &[("outcome", "queued")],
+                        1.0,
+                    );
+                    tracing::info!(
+                        tenant = %self.tenant_id,
+                        active = coord.active(),
+                        queued = coord.queued(),
+                        "launch queued behind host-wide launch cap"
+                    );
+                }
+                self.launch_waiting = true;
+                false
+            }
+        }
+    }
+
+    /// Release the launch permit (attempt resolved: installed,
+    /// failed, or aborted). Dropping notifies the queue head.
+    fn release_launch_permit(&mut self) {
+        self.launch_permit = None;
+    }
+
+    /// Issue #401: re-drive a launch queued behind the host cap ONLY
+    /// from states that own a launch, and only once no backoff retry
+    /// is still counting down (a crash while a switch was queued
+    /// arms `retry_at`; the tick retry branch owns that relaunch).
+    /// `CircuitOpen` keeps its queue slot for the cooldown-end
+    /// driver; asleep/draining states abandon it — their owning
+    /// drivers (wake, drain) never launch from this path.
+    fn drive_queued_launch(&mut self) {
+        if !self.launch_waiting {
+            return;
+        }
+        match self.state {
+            TenantState::Starting
+            | TenantState::Ready
+            | TenantState::SwitchFailed
+            | TenantState::Waking => {
+                let now = Instant::now();
+                if self.retry_at.is_none_or(|t| now >= t) {
+                    self.start_pending_launch(false);
+                }
+            }
+            TenantState::CircuitOpen | TenantState::Crashed => {}
+            TenantState::Hibernating
+            | TenantState::Hibernated
+            | TenantState::Draining
+            | TenantState::Stopped => {
+                self.launch_waiting = false;
+                if let Some(c) = &self.launch_coordinator {
+                    c.cancel(&self.tenant_id);
+                }
+            }
+        }
     }
 
     // ---- commands ----
@@ -3687,6 +3830,9 @@ impl Actor {
     }
 
     fn install_gen(&mut self, gen: PendingGen, launched_for: &str) {
+        // Issue #401: the attempt resolved (installed below, or
+        // killed as unwanted) — free its launch slot either way.
+        self.release_launch_permit();
         // Wanted iff the CURRENT desired still equals the desired this
         // attempt was launched for — a retry's reassembled spec may
         // carry a different stamp than `desired_spec` (T13/H2).
@@ -4014,6 +4160,10 @@ impl Actor {
     }
 
     fn on_launch_failed(&mut self, failure: SpawnFailure) {
+        // Issue #401: the attempt resolved — free its launch slot
+        // before any retry/cooldown wait so backing-off tenants do
+        // not hog the host launch cap.
+        self.release_launch_permit();
         let now = Instant::now();
         self.runtime
             .stats
@@ -4151,7 +4301,7 @@ impl Actor {
                 }
                 return;
             }
-            self.retry_at = Some(now + self.backoff.next_delay(self.jitter()));
+            self.retry_at = Some(now + self.next_backoff_delay());
             self.transit(Transition::LaunchFailed);
             match &failure.detail {
                 Some(detail) => tracing::warn!(
@@ -4203,10 +4353,10 @@ impl Actor {
             // land in Crashed with the same backoff retry, which
             // `on_tick` relaunches from.
             self.transit(Transition::Crash);
-            self.retry_at = Some(now + self.backoff.next_delay(self.jitter()));
+            self.retry_at = Some(now + self.next_backoff_delay());
         } else {
             self.transit(Transition::LaunchFailed);
-            self.retry_at = Some(now + self.backoff.next_delay(self.jitter()));
+            self.retry_at = Some(now + self.next_backoff_delay());
         }
     }
 
@@ -4282,7 +4432,7 @@ impl Actor {
                 self.retry_at = Some(if runaway_exit {
                     now
                 } else {
-                    now + self.backoff.next_delay(self.jitter())
+                    now + self.next_backoff_delay()
                 });
                 tracing::warn!(tenant = %self.tenant_id, gen = id, runaway = runaway_exit, "serving generation crashed");
             }
@@ -4384,6 +4534,10 @@ impl Actor {
         // #409: aborted attempts release their leases (and any
         // deferred launch resumes) only once the reap proof lands.
         self.service_dying_pending();
+        // Issue #401: re-drive a launch queued behind the host cap
+        // (poll cadence from `next_wake`; `launch_notify` usually
+        // wins the race, this is the backstop).
+        self.drive_queued_launch();
         // #464: periodic DO-usage poll of the active generation.
         self.drive_do_usage_poll(now);
         // Scale-to-zero hooks (all inert while `s2z` is None).
@@ -4972,6 +5126,21 @@ impl Actor {
                     );
                     continue;
                 }
+                // #446: remember the class dirs so their workflow
+                // tombstone dirs are removed with the worker dir.
+                let mut wf_keys: Vec<String> = Vec::new();
+                if let Ok(entries) = std::fs::read_dir(&worker_dir) {
+                    for e in entries.flatten() {
+                        if !e.file_type().is_ok_and(|t| t.is_dir()) {
+                            continue;
+                        }
+                        if let Some(k) = e.file_name().to_str() {
+                            if k.len() == 64 && k.bytes().all(|b| b.is_ascii_hexdigit()) {
+                                wf_keys.push(k.to_string());
+                            }
+                        }
+                    }
+                }
                 match std::fs::remove_dir_all(&worker_dir) {
                     Ok(()) => {
                         crate::metrics::registry().inc(
@@ -4984,6 +5153,13 @@ impl Actor {
                             worker = worker_id,
                             "do storage worker dir removed (worker undeployed)"
                         );
+                        for k in &wf_keys {
+                            crate::wf_delete::remove_class_tombstones(
+                                &self.deps.wf_tomb_dir,
+                                &self.tenant_id,
+                                k,
+                            );
+                        }
                     }
                     Err(e) => {
                         crate::metrics::registry().inc("of_host_do_sweep_failures_total", &[], 1.0);
@@ -5167,6 +5343,16 @@ impl Actor {
                             entry = cname,
                             "do storage stale class entry removed"
                         );
+                        // #446: the class dir itself (not a sibling
+                        // marker) takes its workflow tombstone dir
+                        // with it.
+                        if cname == key {
+                            crate::wf_delete::remove_class_tombstones(
+                                &self.deps.wf_tomb_dir,
+                                &self.tenant_id,
+                                key,
+                            );
+                        }
                     }
                     Err(e) => {
                         crate::metrics::registry().inc("of_host_do_sweep_failures_total", &[], 1.0);
@@ -5826,6 +6012,12 @@ impl Actor {
             }
         };
         consider(self.next_monitor);
+        // Issue #401: while queued behind the host launch cap, poll
+        // admission at a bounded cadence (the coordinator notify is
+        // the fast path; this guarantees progress if it races).
+        if self.launch_waiting {
+            consider(Instant::now() + LAUNCH_ADMISSION_POLL);
+        }
         // #464: the periodic DO-usage poll must wake the actor on
         // its own cadence (the monitor interval can be larger);
         // an in-flight poll's expiry wake frees a wedged slot.
@@ -5955,6 +6147,12 @@ impl Actor {
         if let Some(s) = &self.s2z {
             s.coordinator.cancel(&self.tenant_id);
         }
+        // Issue #401: a draining tenant never launches again — leave
+        // the admission queue (the held permit frees via abort below).
+        self.launch_waiting = false;
+        if let Some(c) = &self.launch_coordinator {
+            c.cancel(&self.tenant_id);
+        }
         self.finish_wake_err(crate::hibernate::WakeError::Failed("tenant-draining"));
         self.desired_spec = None;
         self.retry_at = None;
@@ -5977,6 +6175,9 @@ impl Actor {
     }
 
     fn abort_pending(&mut self) {
+        // Issue #401: the aborted attempt frees its launch slot now;
+        // a superseding launch re-admits through `admit_launch`.
+        self.release_launch_permit();
         // MIG-9: an in-flight preflight is NOT a JoinHandle abort —
         // spawn_blocking ignores it once running. Flip the cancel flag
         // instead: the check's wait loop group-kills + reaps the child
@@ -6174,6 +6375,15 @@ impl Actor {
         let Some(desired_spec) = self.desired_spec.clone() else {
             return;
         };
+        // Issue #401: every launch cause (initial boot, crash
+        // restart, switch, half-open retry) passes the host-wide
+        // launch cap here — before preflight, DO placement and spawn.
+        // Queued attempts re-drive from `on_tick`/`launch_notify`.
+        // Wake launches already hold a wake-coordinator permit and
+        // are exempt inside `admit_launch`.
+        if !self.admit_launch() {
+            return;
+        }
         // MIG-4/MIG-9: initial attempt = the full desired, or the
         // reduced re-assembly when exclusions are already recorded
         // (identical to the old launch_attempt_spec prelude).
@@ -7057,8 +7267,9 @@ impl Actor {
                 //    still holds — the serialized gate above ran in the
                 //    same synchronous pass; `retire_db` inside reclaim
                 //    drops the WalPin before each unlink.
-                // Unleased classes' tombstones stay untouched; a spec
-                // without do_storage reclaims nothing.
+                // Unleased classes are never unlinked — only their
+                // already-gone tombstones drop (#446); a spec without
+                // do_storage reclaims nothing.
                 if self.active.is_none() && self.draining.is_empty() {
                     let leased: std::collections::BTreeSet<String> =
                         leases.iter().map(|l| l.scope.class_key.clone()).collect();
@@ -10867,12 +11078,18 @@ impl SupervisorHost {
                         "",
                         desired.revision,
                     );
-                    for key in crate::assemble::worker_class_keys(worker) {
+                }
+                // Issue #452: class presence is keyed by the STORAGE
+                // (defining) worker — a cross-worker workflow's ukey
+                // is present under its defining worker, matching the
+                // dir tombstones purge and the spec keep-set.
+                for (wid, keys) in crate::assemble::tenant_worker_classes(tenant) {
+                    for key in &keys {
                         bump(
                             &mut self.deletion_presence_rev,
                             &tenant.tenant_id,
-                            &worker.worker_id,
-                            &key,
+                            &wid,
+                            key,
                             desired.revision,
                         );
                     }
@@ -10902,12 +11119,12 @@ impl SupervisorHost {
         for tenant in &desired.tenants {
             for worker in &tenant.workers {
                 workers_present.insert((tenant.tenant_id.clone(), worker.worker_id.clone()));
-                for key in crate::assemble::worker_class_keys(worker) {
-                    classes_present.insert((
-                        tenant.tenant_id.clone(),
-                        worker.worker_id.clone(),
-                        key,
-                    ));
+            }
+            // Issue #452: keep-set classes keyed by storage
+            // (defining) worker, as in the presence bump above.
+            for (wid, keys) in crate::assemble::tenant_worker_classes(tenant) {
+                for key in keys {
+                    classes_present.insert((tenant.tenant_id.clone(), wid.clone(), key));
                 }
             }
         }
@@ -11053,6 +11270,9 @@ impl SupervisorHost {
     /// Tombstone-authorized only — call sites verify `deletions` first.
     fn purge_absent_tenant(&mut self, tenant_id: &str) {
         let Some(dir) = self.do_tenant_dir(tenant_id) else {
+            // #446: no DO storage root to purge, but the tenant's
+            // workflow tombstones are independent local state.
+            crate::wf_delete::remove_tenant_tombstones(&self.deps.wf_tomb_dir, tenant_id);
             return;
         };
         let mut worker_ids: Vec<String> = Vec::new();
@@ -11091,6 +11311,12 @@ impl SupervisorHost {
                 }
             }
         }
+        // #446: only once the DO tenant dir is actually gone (a
+        // failed removal retries on the next converge and keeps its
+        // tombstone evidence with the data).
+        if !dir.exists() {
+            crate::wf_delete::remove_tenant_tombstones(&self.deps.wf_tomb_dir, tenant_id);
+        }
     }
 
     /// Host-level purge of one worker's DO dir (tombstone-authorized).
@@ -11104,6 +11330,22 @@ impl SupervisorHost {
         };
         let wdir = tdir.join(worker_id);
         self.queue_class_dirs(tenant_id, worker_id, &wdir);
+        // #446: class keys whose workflow tombstone dirs go with the
+        // worker dir (collected before removal; the gone-check below
+        // decides).
+        let mut wf_keys: Vec<String> = Vec::new();
+        if let Ok(entries) = std::fs::read_dir(&wdir) {
+            for e in entries.flatten() {
+                if !e.file_type().is_ok_and(|t| t.is_dir()) {
+                    continue;
+                }
+                if let Some(k) = e.file_name().to_str() {
+                    if k.len() == 64 && k.bytes().all(|b| b.is_ascii_hexdigit()) {
+                        wf_keys.push(k.to_string());
+                    }
+                }
+            }
+        }
         if wdir.exists() {
             match std::fs::remove_dir_all(&wdir) {
                 Ok(()) => {
@@ -11125,6 +11367,11 @@ impl SupervisorHost {
                 }
             }
         }
+        if !wdir.exists() {
+            for k in &wf_keys {
+                crate::wf_delete::remove_class_tombstones(&self.deps.wf_tomb_dir, tenant_id, k);
+            }
+        }
     }
 
     /// Host-level purge of one class — object prefix via the ledger,
@@ -11136,6 +11383,7 @@ impl SupervisorHost {
             purge.queue(tenant_id, worker_id, class_key);
         }
         let Some(tdir) = self.do_tenant_dir(tenant_id) else {
+            crate::wf_delete::remove_class_tombstones(&self.deps.wf_tomb_dir, tenant_id, class_key);
             return;
         };
         let wdir = tdir.join(worker_id);
@@ -11185,6 +11433,11 @@ impl SupervisorHost {
                     }
                 }
             }
+        }
+        // #446: once the local class dir is actually gone, its
+        // workflow tombstone dir goes too.
+        if !wdir.join(class_key).exists() {
+            crate::wf_delete::remove_class_tombstones(&self.deps.wf_tomb_dir, tenant_id, class_key);
         }
     }
 
@@ -11310,6 +11563,42 @@ mod tests {
         c.id()
     }
 
+    /// Poll until `pid`'s cmdline references `dir` - i.e. until the
+    /// just-spawned stand-in has exec'd. `spawn` returns at fork, and
+    /// until exec the child still shows the test binary's cmdline, so
+    /// the reaper's single-shot cmdline check can spuriously spare a
+    /// valid orphan on a loaded runner (#519). A visible cmdline also
+    /// proves the pre-exec `setpgid` ran, so the child's process
+    /// group exists by the time the reaper signals it.
+    fn wait_cmdline_visible(pid: u32, dir: &Path) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !cmdline_contains(pid, dir) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "fake orphan pid {pid} cmdline never became visible in {}",
+                dir.display()
+            );
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+
+    /// Kill the spawned stand-ins and remove the test root when the
+    /// scope exits - including on assert unwind, where the explicit
+    /// cleanup at the end of a test never runs and a leaked
+    /// `tail -f` would outlive the test run.
+    struct OrphanCleanup {
+        root: PathBuf,
+        pids: Vec<u32>,
+    }
+    impl Drop for OrphanCleanup {
+        fn drop(&mut self) {
+            for pid in &self.pids {
+                crate::launch::signal_process_group(*pid, libc::SIGKILL);
+            }
+            let _ = std::fs::remove_dir_all(&self.root);
+        }
+    }
+
     /// R1 pure-function coverage — the kill decision without ps/proc.
     #[test]
     fn classify_pidfile_only_verifies_dead_owner_live_worker() {
@@ -11382,7 +11671,7 @@ mod tests {
             eprintln!("SKIP: ps unavailable — sandboxed run");
             return;
         }
-        let root = std::env::temp_dir().join(format!("of-reap-{}", std::process::id()));
+        let root = tmpdir("reap");
         let seg = root.join("t1");
         let gen_own = seg.join("gen-1");
         let gen_foreign = seg.join("gen-2");
@@ -11390,29 +11679,48 @@ mod tests {
         for d in [&gen_own, &gen_foreign, &other] {
             std::fs::create_dir_all(d).unwrap();
         }
-        // Verified orphan: dead owner + live worker + cmdline match.
+        // Spawn both stand-ins first, then wait for exec: the reaper
+        // verifies the cmdline exactly once (#519). The verified
+        // orphan runs from gen_own; the foreign one from `other`, so
+        // its cmdline lacks the gen_foreign dir in its pidfile.
         let keep = gen_own.join("keep");
         std::fs::write(&keep, "x").unwrap();
         let mut own = fake_orphan(&keep);
-        std::fs::write(
-            gen_own.join("workerd.pid"),
-            format!("{} {}\n", own.id(), dead_pid()),
-        )
-        .unwrap();
-        // Foreign: dead owner + live worker but cmdline lacks gen dir.
         let keep2 = other.join("keep");
         std::fs::write(&keep2, "x").unwrap();
         let mut foreign = fake_orphan(&keep2);
+        let _cleanup = OrphanCleanup {
+            root: root.clone(),
+            pids: vec![own.id(), foreign.id()],
+        };
+        wait_cmdline_visible(own.id(), &gen_own);
+        wait_cmdline_visible(foreign.id(), &other);
+        // Dead owners are minted just-in-time so the window in which
+        // the pid could be recycled (full pid wraparound) before the
+        // reaper's liveness check is as small as possible.
+        let dead_owner = dead_pid();
+        let dead_owner_foreign = dead_pid();
+        assert!(!crate::launch::pid_alive(dead_owner));
+        assert!(!crate::launch::pid_alive(dead_owner_foreign));
+        std::fs::write(
+            gen_own.join("workerd.pid"),
+            format!("{} {}\n", own.id(), dead_owner),
+        )
+        .unwrap();
         std::fs::write(
             gen_foreign.join("workerd.pid"),
-            format!("{} {}\n", foreign.id(), dead_pid()),
+            format!("{} {}\n", foreign.id(), dead_owner_foreign),
         )
         .unwrap();
         // Dead-worker pidfile → cleaned. Garbage → skipped. Non-gen
         // dir pidfile → untouched.
         let gen_dead = seg.join("gen-3");
         std::fs::create_dir_all(&gen_dead).unwrap();
-        std::fs::write(gen_dead.join("workerd.pid"), "999999 888888\n").unwrap();
+        std::fs::write(
+            gen_dead.join("workerd.pid"),
+            format!("{} {}\n", dead_pid(), dead_pid()),
+        )
+        .unwrap();
         let gen_garbage = seg.join("gen-4");
         std::fs::create_dir_all(&gen_garbage).unwrap();
         std::fs::write(gen_garbage.join("workerd.pid"), "not-a-pid").unwrap();
@@ -11424,7 +11732,10 @@ mod tests {
 
         reap_orphaned_children(&root);
 
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        // SIGKILL is delivered synchronously by the reaper above; the
+        // generous deadline only absorbs scheduling latency on a
+        // loaded runner (the poll exits as soon as the child dies).
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
         let exited = loop {
             match own.try_wait() {
                 Ok(Some(_)) => break true,
@@ -11444,7 +11755,7 @@ mod tests {
         assert!(other.join("workerd.pid").exists());
         let _ = foreign.kill();
         let _ = foreign.wait();
-        let _ = std::fs::remove_dir_all(&root);
+        // `_cleanup` removes the root on scope exit (also on unwind).
     }
 
     // ---- L15: stale-socket cleanup ----
@@ -11757,6 +12068,10 @@ mod tests {
             ae_listener: None,
             fenced_log: (None, Duration::from_secs(5)),
             s2z: None,
+            launch_coordinator: params.launch_coordinator.clone(),
+            launch_permit: None,
+            launch_waiting: false,
+            launch_notify: Arc::new(Notify::new()),
             ready_since: Instant::now(),
             hib_next_eval: Instant::now(),
             hib_backoff: Default::default(),
@@ -11770,6 +12085,165 @@ mod tests {
                 .map(crate::hibernate::AutoState::new),
             sleep_until: None,
         }
+    }
+
+    /// Issue #401: the crash/initial launch path is bounded
+    /// host-wide — with a cap of 1, the first tenant's attempt holds
+    /// the only slot, the second tenant queues without spawning, and
+    /// releasing the first attempt (launch failure) admits it. The
+    /// abort path frees the slot the same way.
+    #[tokio::test]
+    async fn launch_admission_caps_concurrent_launches_host_wide() {
+        use crate::hibernate::LaunchCoordinator;
+        let coord = LaunchCoordinator::new(1, usize::MAX);
+        let mk = |tag: &str| {
+            let mut actor = test_actor(SupervisorDeps::default());
+            actor.tenant_id = tag.to_string();
+            actor.launch_coordinator = Some(coord.clone());
+            // Non-capnp config path: no preflight gate, the spawn is
+            // dispatched synchronously into `pending`.
+            let work_dir = actor.desired_spec.as_ref().unwrap().work_dir.clone();
+            actor.desired_spec.as_mut().unwrap().config_path = work_dir.join("config.txt");
+            actor
+        };
+        let mut a = mk("adm-a");
+        let mut b = mk("adm-b");
+
+        a.start_pending_launch(false);
+        assert!(a.launch_permit.is_some(), "first launch admitted");
+        assert!(a.pending.is_some(), "first launch spawned its attempt");
+        assert_eq!(coord.active(), 1);
+
+        b.start_pending_launch(false);
+        assert!(b.launch_permit.is_none(), "second launch not admitted");
+        assert!(b.launch_waiting, "second launch queued behind the cap");
+        assert!(b.pending.is_none(), "queued launch must not spawn");
+        assert_eq!(coord.queued(), 1);
+
+        // The first attempt resolves as failed: slot frees, the
+        // queued tenant is admitted on its next drive.
+        a.on_launch_failed(SpawnFailure {
+            reason: "test",
+            detail: None,
+        });
+        assert!(a.launch_permit.is_none(), "failure releases the slot");
+        assert_eq!(coord.active(), 0);
+        b.start_pending_launch(false);
+        assert!(!b.launch_waiting, "queued launch admitted after release");
+        assert!(b.launch_permit.is_some());
+        assert!(b.pending.is_some(), "admitted launch spawned its attempt");
+        assert_eq!(coord.active(), 1);
+
+        // Abort releases the same slot.
+        b.abort_pending();
+        assert!(b.launch_permit.is_none(), "abort releases the slot");
+        assert_eq!(coord.active(), 0);
+    }
+
+    /// Issue #401: a queued launch must not re-drive once the
+    /// tenant's state has moved on — a crash arming a backoff retry
+    /// or an opened circuit owns the next launch, and an asleep
+    /// tenant abandons its queue slot instead of polling forever.
+    #[tokio::test]
+    async fn queued_launch_redrive_respects_state_and_retry() {
+        use crate::hibernate::LaunchCoordinator;
+        let coord = LaunchCoordinator::new(1, usize::MAX);
+        // Saturate the cap so admission genuinely queues.
+        let _holder = coord.request("other", &Arc::new(Notify::new()));
+        let mut actor = test_actor(SupervisorDeps::default());
+        actor.launch_coordinator = Some(coord.clone());
+        let work_dir = actor.desired_spec.as_ref().unwrap().work_dir.clone();
+        actor.desired_spec.as_mut().unwrap().config_path = work_dir.join("config.txt");
+        actor.start_pending_launch(false);
+        assert!(actor.launch_waiting, "queued behind the cap");
+        assert_eq!(coord.queued(), 1);
+
+        // Backoff retry armed (crash while queued): no early launch.
+        actor.state = TenantState::Crashed;
+        actor.retry_at = Some(Instant::now() + Duration::from_secs(30));
+        actor.drive_queued_launch();
+        assert!(actor.pending.is_none(), "retry countdown must be honored");
+        assert!(actor.launch_waiting, "still queued for the retry driver");
+
+        // Circuit open: slot retained for the cooldown-end driver,
+        // still no launch.
+        actor.state = TenantState::CircuitOpen;
+        actor.retry_at = None;
+        actor.cooldown_until = Some(Instant::now() + Duration::from_secs(30));
+        actor.drive_queued_launch();
+        assert!(
+            actor.pending.is_none(),
+            "circuit-open tenant must not launch"
+        );
+        assert!(actor.launch_waiting, "slot retained across the cooldown");
+
+        // Asleep: abandon the slot (the wake driver re-admits later).
+        actor.state = TenantState::Hibernated;
+        actor.drive_queued_launch();
+        assert!(!actor.launch_waiting, "asleep tenant leaves the queue");
+        assert_eq!(coord.queued(), 0);
+        assert!(actor.pending.is_none());
+    }
+
+    /// Issue #401: a wake launch already admitted by the wake
+    /// coordinator is exempt from the launch coordinator (counted
+    /// there, never double-queued).
+    #[tokio::test]
+    async fn wake_permitted_launch_skips_launch_admission() {
+        use crate::hibernate::{LaunchCoordinator, WakeCoordinator};
+        let coord = LaunchCoordinator::new(1, usize::MAX);
+        let wakes = WakeCoordinator::new(1, 4);
+        let mut actor = test_actor(SupervisorDeps::default());
+        actor.launch_coordinator = Some(coord.clone());
+        // Saturate the launch cap with a foreign permit.
+        let foreign = coord.request("other", &Arc::new(Notify::new()));
+        assert!(matches!(
+            foreign,
+            crate::hibernate::LaunchAdmission::Granted(_)
+        ));
+        let wake_permit = match wakes.request("t", &actor.runtime.wake.notify) {
+            crate::hibernate::WakeAdmission::Granted(p) => p,
+            other => panic!(
+                "wake must be granted: {}",
+                match other {
+                    crate::hibernate::WakeAdmission::Queued => "queued",
+                    crate::hibernate::WakeAdmission::Rejected => "rejected",
+                    crate::hibernate::WakeAdmission::Granted(_) => "granted",
+                }
+            ),
+        };
+        actor.wake_run = Some(WakeRun {
+            flight: 1,
+            source: crate::hibernate::WakeSourceKind::Http,
+            started: Instant::now(),
+            deadline: Instant::now() + Duration::from_secs(30),
+            attempt: 1,
+            permit: Some(wake_permit),
+        });
+        assert!(actor.admit_launch(), "wake-admitted launch proceeds");
+        assert!(actor.launch_permit.is_none(), "no second permit taken");
+        assert_eq!(coord.active(), 1, "only the foreign permit counts");
+    }
+
+    /// Issue #401: the jitter draw bound is the CURRENT backoff
+    /// ceiling (full jitter), not a fixed 1 s window.
+    #[test]
+    fn next_backoff_delay_draws_against_the_current_ceiling() {
+        let seen: Arc<std::sync::Mutex<Vec<u64>>> = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen2 = seen.clone();
+        let deps = SupervisorDeps {
+            jitter: Arc::new(move |max| {
+                seen2.lock().unwrap().push(max);
+                max / 2
+            }),
+            ..Default::default()
+        };
+        let mut actor = test_actor(deps);
+        actor.backoff = RestartBackoff::new(Duration::from_millis(100), Duration::from_secs(30));
+        assert_eq!(actor.next_backoff_delay(), Duration::from_millis(50));
+        assert_eq!(actor.next_backoff_delay(), Duration::from_millis(100));
+        assert_eq!(actor.next_backoff_delay(), Duration::from_millis(200));
+        assert_eq!(*seen.lock().unwrap(), vec![100, 200, 400]);
     }
 
     async fn fake_live_gen(dir: &Path, lease_expiry_ms: u64) -> LiveGen {
@@ -14232,6 +14706,18 @@ sleep 10
         store: Arc<dyn of_objstore::ObjectStore>,
         plc: Arc<crate::do_placement_store::ManifestDoPlacement>,
     ) -> SupervisorDeps {
+        snap_deps_with_wal(dir, store, plc, None)
+    }
+
+    /// `snap_deps` with WAL replication enabled — the snapshot
+    /// service drives the replicator's baseline requests, so a
+    /// takeover test needs both halves wired exactly as production.
+    fn snap_deps_with_wal(
+        dir: &Path,
+        store: Arc<dyn of_objstore::ObjectStore>,
+        plc: Arc<crate::do_placement_store::ManifestDoPlacement>,
+        wal: Option<Arc<crate::do_wal::DoWalReplicator>>,
+    ) -> SupervisorDeps {
         let mut deps = SupervisorDeps::default();
         deps.placement = plc.clone();
         deps.do_snap = Some(Arc::new(DoSnapCtx {
@@ -14244,7 +14730,7 @@ sleep 10
             xfer_quarantine_ms: 3_600_000,
             departing_retry_base_ms: 10,
             departing_retry_cap_ms: 100,
-            wal: None,
+            wal,
         }));
         deps
     }
@@ -14368,6 +14854,145 @@ sleep 10
         actor.service_do_snapshots();
         flush_do_snap_done(&mut actor).await;
         assert!(plc.snapshot_ref(&scope).unwrap().unwrap().seq > first.seq);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Issue #451: a new-epoch DO takeover must commit its first
+    /// baseline within one replicator tick. The old epoch's
+    /// unsnapshotted WAL chain is unadoptable at the new epoch by
+    /// design (I1), so the only bound on the loss window is how fast
+    /// the new epoch commits a baseline of its own. `wal.start` sets
+    /// the immediate baseline request; the very next snapshot tick
+    /// must therefore act on it instead of waiting out the periodic
+    /// interval.
+    #[test]
+    fn new_epoch_takeover_commits_first_baseline_within_one_tick() {
+        let dir = tmpdir("wal-new-epoch-one-tick");
+        let class_dir = dir.join("do-t").join("w").join("a7".repeat(32));
+        std::fs::create_dir_all(&class_dir).unwrap();
+        {
+            let c = rusqlite::Connection::open(class_dir.join("o1.sqlite")).unwrap();
+            c.execute_batch(
+                "PRAGMA journal_mode=WAL; CREATE TABLE t(v); INSERT INTO t VALUES (1);",
+            )
+            .unwrap();
+        }
+        let store: Arc<dyn of_objstore::ObjectStore> = Arc::new(of_objstore::MemoryStore::new());
+        let plc = Arc::new(crate::do_placement_store::ManifestDoPlacement::new(
+            store.clone(),
+            "cell-test",
+            60_000,
+            30_000,
+        ));
+        let wal = Arc::new(crate::do_wal::DoWalReplicator::new(
+            crate::do_wal::WalCfg {
+                enabled: true,
+                tick_ms: 0,
+                max_dbs: 8,
+                max_pending_bytes: 1 << 20,
+                max_segment_bytes: 1 << 20,
+                upload_attempts: 1,
+                tick_upload_budget_ms: 500,
+                idle_stop_ms: u64::MAX,
+                flush_max_ms: 1_000,
+                gc_max_per_tick: 64,
+                replay_max_bytes: 1 << 30,
+                rebaseline_chain_bytes: 1 << 29,
+                baseline_backoff_max_ms: 300_000,
+            },
+            store.clone(),
+            dir.join("wal-tmp"),
+            Arc::new(|| 0),
+        ));
+        let mut actor = test_actor(snap_deps_with_wal(
+            &dir,
+            store,
+            plc.clone(),
+            Some(wal.clone()),
+        ));
+        let scope = crate::do_placement::PlacementScope {
+            tenant: "t".into(),
+            worker: "w".into(),
+            class_key: "a7".repeat(32),
+            class_dir: class_dir.clone(),
+        };
+        let lease1 = plc.acquire(&scope).unwrap();
+        assert_eq!(lease1.epoch.0, 1);
+        // Mirror the launch path: acquire, then `wal.start` for the
+        // acquired epoch. The generation harness is async-only, but
+        // this test stays synchronous so the snapshot service takes
+        // its inline fallback: ONE tick must also COMMIT the baseline,
+        // not merely dispatch it off-actor.
+        wal.start(&scope, lease1.epoch.0, 0);
+        let mut gen = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(fake_live_gen(&dir, u64::MAX / 8));
+        gen.leases = vec![DoLeaseEntry {
+            scope: scope.clone(),
+            epoch: lease1.epoch,
+            expires_at_ms: wall_now_ms() + 60_000,
+        }];
+        actor.active = Some(gen);
+
+        // The first epoch commits its own baseline (not the assertion
+        // under test — it provides the committed label a takeover
+        // restores from).
+        actor.service_do_snapshots();
+        let base1 = plc
+            .snapshot_ref(&scope)
+            .unwrap()
+            .expect("epoch-1 baseline committed");
+        assert_eq!(base1.epoch, 1);
+        assert!(
+            !wal.take_needs_baseline(&scope.class_key),
+            "epoch-1 baseline covers every tracked db"
+        );
+        // The periodic beat is one interval out; only a takeover
+        // request can force the next baseline sooner.
+        let periodic_due = *actor.do_snap_due.get(&scope.class_key).unwrap();
+        assert!(periodic_due >= wall_now_ms() + 3_000_000);
+
+        // New-epoch takeover: fence the old lease, acquire N+1, and
+        // hand the class to the new epoch's tail the way the launch
+        // path does. The old epoch's uncommitted tail is never
+        // adoptable at the new epoch.
+        plc.fence(&scope, lease1.epoch).unwrap();
+        let lease2 = plc.acquire(&scope).unwrap();
+        assert_eq!(lease2.epoch.0, 2, "takeover must mint a new epoch");
+        wal.start(&scope, lease2.epoch.0, base1.seq);
+        actor
+            .active
+            .as_mut()
+            .unwrap()
+            .leases
+            .first_mut()
+            .unwrap()
+            .epoch = lease2.epoch;
+
+        // ONE replicator tick after the takeover. The immediate
+        // request must force this tick to commit a fresh baseline
+        // under the new epoch; a regression would leave the periodic
+        // beat an hour out and no baseline would be committed here.
+        actor.service_do_snapshots();
+        assert!(
+            actor.do_snap_in_flight.is_none(),
+            "synchronous test context commits inline"
+        );
+        let base2 = plc
+            .snapshot_ref(&scope)
+            .unwrap()
+            .expect("takeover baseline committed within one tick");
+        assert_eq!(base2.epoch, 2, "baseline belongs to the new epoch");
+        assert!(
+            base2.seq >= base1.seq,
+            "new baseline must not regress the committed label"
+        );
+        assert!(
+            !wal.take_needs_baseline(&scope.class_key),
+            "the takeover baseline covers the new epoch's tail"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -15148,7 +15773,15 @@ sleep 10
         std::fs::create_dir_all(wdir.join(&key)).unwrap();
         std::fs::create_dir_all(dir.join("t").join("w2").join(&keep)).unwrap();
         std::fs::write(wdir.join(&key).join("sqlite.db"), b"data").unwrap();
+        // #446: the deleted worker's class wf tombstones go with it;
+        // the sibling worker's stay.
+        for k in [&key, &keep] {
+            let wf_dir = dir.join("wf-del").join("t").join(k);
+            std::fs::create_dir_all(&wf_dir).unwrap();
+            std::fs::write(wf_dir.join(format!("{}.json", "c".repeat(64))), b"{}").unwrap();
+        }
         let (mut host, store) = purge_host(&dir);
+        host.deps.wf_tomb_dir = dir.join("wf-del");
         for k in [&key, &keep] {
             of_objstore::block_on_store(store.put(&format!("do/{k}/obj"), b"x")).unwrap();
         }
@@ -15163,6 +15796,14 @@ sleep 10
         let asm: Arc<dyn TenantAssembler> = Arc::new(NullAssembler);
         host.converge(&desired, &asm);
         assert!(!wdir.exists(), "worker tombstone removes the worker dir");
+        assert!(
+            !dir.join("wf-del").join("t").join(&key).exists(),
+            "deleted worker's class wf dir removed (#446)"
+        );
+        assert!(
+            dir.join("wf-del").join("t").join(&keep).exists(),
+            "sibling worker's class wf dir retained"
+        );
         // The tombstoned class prefix is drained; the other worker's
         // (not-tombstoned) class is untouched.
         assert_eq!(store.len(), 1);
@@ -15261,6 +15902,13 @@ sleep 10
         // transfer-quarantine generation with its marker and sibling.
         std::fs::write(wdir.join(format!("{key}.lease-epoch")), b"1").unwrap();
         std::fs::create_dir_all(wdir.join(format!("{key}.replaced-bak.1-1700000000000"))).unwrap();
+        // #446: the tombstoned class's wf dir goes with the class;
+        // the sibling's stays.
+        for k in [&key, &keep] {
+            let wf_dir = dir.join("wf-del").join("t").join(k);
+            std::fs::create_dir_all(&wf_dir).unwrap();
+            std::fs::write(wf_dir.join(format!("{}.json", "c".repeat(64))), b"{}").unwrap();
+        }
         let qgen = wdir.join(format!("{key}.xfer-quarantine.1"));
         std::fs::create_dir_all(&qgen).unwrap();
         std::fs::write(qgen.join("sqlite.db"), b"fenced").unwrap();
@@ -15271,6 +15919,7 @@ sleep 10
         )
         .unwrap();
         let (mut host, store) = purge_host(&dir);
+        host.deps.wf_tomb_dir = dir.join("wf-del");
         for k in [&key, &keep] {
             of_objstore::block_on_store(store.put(&format!("do/{k}/obj"), b"x")).unwrap();
         }
@@ -15301,6 +15950,14 @@ sleep 10
             "every transfer-quarantine generation purges with its class"
         );
         assert!(wdir.join(&keep).exists(), "sibling class retained");
+        assert!(
+            !dir.join("wf-del").join("t").join(&key).exists(),
+            "tombstoned class wf dir removed (#446)"
+        );
+        assert!(
+            dir.join("wf-del").join("t").join(&keep).exists(),
+            "sibling class wf dir retained"
+        );
         assert_eq!(store.len(), 1);
     }
 
@@ -15313,7 +15970,12 @@ sleep 10
         let k2 = "bb".repeat(32);
         std::fs::create_dir_all(dir.join("t").join("w1").join(&k1)).unwrap();
         std::fs::create_dir_all(dir.join("t").join("w2").join(&k2)).unwrap();
+        // #446: the tenant's whole wf tombstone tree goes with it.
+        let wf_dir = dir.join("wf-del").join("t").join(&k1);
+        std::fs::create_dir_all(&wf_dir).unwrap();
+        std::fs::write(wf_dir.join(format!("{}.json", "c".repeat(64))), b"{}").unwrap();
         let (mut host, store) = purge_host(&dir);
+        host.deps.wf_tomb_dir = dir.join("wf-del");
         for k in [&k1, &k2] {
             of_objstore::block_on_store(store.put(&format!("do/{k}/obj"), b"x")).unwrap();
         }
@@ -15328,7 +15990,82 @@ sleep 10
         let asm: Arc<dyn TenantAssembler> = Arc::new(NullAssembler);
         host.converge(&desired, &asm);
         assert!(!dir.join("t").exists(), "tenant dir removed");
+        assert!(
+            !dir.join("wf-del").join("t").exists(),
+            "tenant wf tombstone tree removed (#446)"
+        );
         assert_eq!(store.len(), 0, "all class prefixes drained");
+    }
+
+    /// #446: when the sweep reaps a tombstoned class (or a whole
+    /// tombstoned worker), the class's workflow tombstone dir
+    /// `wf-del/<tenant>/<key>` is removed with it — otherwise the
+    /// unleased reclaim gate skips it forever. A retained class's
+    /// tombstone dir stays.
+    #[tokio::test]
+    async fn sweep_removes_wf_tombstones_with_tombstoned_class_and_worker() {
+        let dir = tmpdir("446-sweep-wf");
+        let tenant_dir = dir.join("do-t");
+        let tomb_root = dir.join("wf-del");
+        let keep_key = "56".repeat(32);
+        let dead_key = "78".repeat(32);
+        let gone_key = "9a".repeat(32);
+        std::fs::create_dir_all(tenant_dir.join("w-live").join(&keep_key)).unwrap();
+        std::fs::create_dir_all(tenant_dir.join("w-live").join(&dead_key)).unwrap();
+        std::fs::create_dir_all(tenant_dir.join("w-gone").join(&gone_key)).unwrap();
+        for k in [&keep_key, &dead_key, &gone_key] {
+            let wf_dir = tomb_root.join("t").join(k);
+            std::fs::create_dir_all(&wf_dir).unwrap();
+            std::fs::write(wf_dir.join(format!("{}.json", "c".repeat(64))), b"{}").unwrap();
+        }
+
+        let mut deps = SupervisorDeps::default();
+        deps.wf_tomb_dir = tomb_root.clone();
+        let mut actor = test_actor(deps);
+        let mut live = fake_live_gen(&dir, u64::MAX / 2).await;
+        live.spec.worker_endpoints.insert(
+            "w-live".to_string(),
+            crate::endpoint::WorkerEndpoint::Tcp("127.0.0.1:1".parse().unwrap()),
+        );
+        live.spec.do_storage = Some(crate::spec::DoStorageSpec {
+            tenant_dir: tenant_dir.clone(),
+            worker_classes: std::collections::BTreeMap::from([(
+                "w-live".to_string(),
+                vec![keep_key.clone()],
+            )]),
+            transfer_sources: Default::default(),
+        });
+        actor.active = Some(live);
+        actor.do_tenant_dir = Some(tenant_dir.clone());
+        actor
+            .do_deletions
+            .entry("w-live".to_string())
+            .or_default()
+            .insert(dead_key.clone());
+        actor
+            .do_deletions
+            .entry("w-gone".to_string())
+            .or_default()
+            .insert(String::new());
+
+        actor.maybe_sweep_do_dirs();
+
+        assert!(!tenant_dir.join("w-live").join(&dead_key).exists());
+        assert!(!tenant_dir.join("w-gone").exists());
+        assert!(
+            !tomb_root.join("t").join(&dead_key).exists(),
+            "tombstoned class wf dir removed with the class (#446)"
+        );
+        assert!(
+            !tomb_root.join("t").join(&gone_key).exists(),
+            "removed worker's class wf dir removed with the worker (#446)"
+        );
+        assert!(
+            tomb_root.join("t").join(&keep_key).exists(),
+            "retained class wf dir untouched"
+        );
+        assert!(tenant_dir.join("w-live").join(&keep_key).exists());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// Actor sweep: worker gone from the serving spec is retained
@@ -15867,6 +16604,83 @@ sleep 10
         assert_eq!(pending(&host), 1);
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    /// Issue #452 at host level: a workflow declared on `wdecl` with
+    /// `service_worker_id = wdef` stores under `wdef` (of-config
+    /// renders the Engine on the defining worker's localDisk), so a
+    /// stale class tombstone scoped to `(wdef, ukey)` while the same
+    /// snapshot still declares that workflow must be recognised as
+    /// superseded — the presence/keep sets are keyed by the defining
+    /// worker, not the declarer. A genuine new tombstone past the
+    /// last presence still purges exactly that defining scope.
+    #[test]
+    fn process_deletions_cross_worker_workflow_tombstone_skips_defining_class() {
+        let dir = tmpdir("452-host-cross-wf");
+        let ukey = "c9".repeat(32);
+        let class_dir = dir.join("t").join("wdef").join(&ukey);
+        std::fs::create_dir_all(&class_dir).unwrap();
+        std::fs::write(class_dir.join("sqlite.db"), b"live").unwrap();
+        let (mut host, store) = purge_host(&dir);
+        of_objstore::block_on_store(store.put(&format!("do/{ukey}/obj"), b"x")).unwrap();
+        let mut declarer = taint_worker("wdecl", vec![], false);
+        declarer.workflows = vec![snapshot_protocol::compute_desired::WorkflowDesired {
+            service_worker_id: Some("wdef".to_string()),
+            name: "pipe".to_string(),
+            binding: "PIPE".to_string(),
+            class_name: "Pipe".to_string(),
+            unique_key: ukey.clone(),
+            limits_steps: Some(0),
+            success_retention_ms: None,
+            error_retention_ms: None,
+            concurrency_limit: None,
+        }];
+        let defining = taint_worker("wdef", vec![], false);
+        let tenant = snapshot_protocol::compute_desired::TenantDesired {
+            networks: Vec::new(),
+            standalone_containers: Vec::new(),
+            tenant_id: "t".into(),
+            workers: vec![declarer, defining],
+            flagship_apps: vec![],
+        };
+        let pending = |h: &SupervisorHost| h.deps.purge.as_ref().unwrap().pending();
+        // Snapshot rev 5 declares the workflow (via wdecl, defining
+        // on wdef); the (wdef, ukey) tombstone is stale at rev 1.
+        let desired = snapshot_protocol::compute_desired::ComputeDesired {
+            container_deletions: Vec::new(),
+            schema_version: 1,
+            cell_id: "cell".into(),
+            revision: 5,
+            tenants: vec![tenant],
+            deletions: vec![tombstone("t", Some("wdef"), Some(&ukey))],
+        };
+        let seen: std::collections::HashSet<String> = ["t".to_string()].into_iter().collect();
+        host.process_deletions(&desired, &seen);
+        assert!(
+            class_dir.join("sqlite.db").exists(),
+            "stale cross-worker tombstone must not purge the defining worker's class"
+        );
+        assert_eq!(pending(&host), 0, "no purge queued for the live class");
+        // A NEW class tombstone (rev 9, past presence at rev 5) is
+        // genuine and purges exactly the defining scope.
+        let genuine = snapshot_protocol::compute_desired::ComputeDesired {
+            container_deletions: Vec::new(),
+            schema_version: 1,
+            cell_id: "cell".into(),
+            revision: 9,
+            tenants: vec![],
+            deletions: vec![snapshot_protocol::compute_desired::DeletionDesired {
+                tenant_id: "t".into(),
+                worker_id: Some("wdef".into()),
+                class_key: Some(ukey.clone()),
+                revision: 9,
+            }],
+        };
+        let unseen: std::collections::HashSet<String> = std::collections::HashSet::new();
+        host.process_deletions(&genuine, &unseen);
+        assert!(!class_dir.exists(), "genuine tombstone purges the class");
+        assert_eq!(pending(&host), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
     // ---------- MIG-12: waitUntil drain ----------
 
     /// TCP aggregate-probe stub: one canned 200 reply per connection.
@@ -16114,6 +16928,82 @@ sleep 10
             rendered_counter("of_host_do_requests_total", needle),
             5.0 + 4.0 + 1.0 + 2.0 + 3.0,
             "request kinds sum into the one counter family"
+        );
+    }
+
+    /// `activeSeconds` folds as a delta and `complete=false` is
+    /// sticky on both the cumulative view and its gauge; a later
+    /// complete snapshot cannot restore it.
+    #[tokio::test]
+    async fn do_usage_active_seconds_and_complete_are_folded() {
+        let dir = tmpdir("do-usage-active");
+        let body = Arc::new(std::sync::Mutex::new(
+            "{\"w1\":{\"ActiveCounter\":{\"activeSeconds\":1.5,\"complete\":true}}}".to_string(),
+        ));
+        let addr = do_usage_tcp_stub(body.clone()).await;
+        let mut actor = test_actor(SupervisorDeps::default());
+        let mut gen = fake_live_gen(&dir, wall_now_ms() + 120_000).await;
+        gen.pid = DEAD_PID;
+        gen.spec = Box::new(do_usage_spec(
+            &dir,
+            crate::endpoint::WorkerEndpoint::Tcp(addr),
+        ));
+        actor.active = Some(gen);
+
+        actor.next_do_usage_poll = Instant::now();
+        actor.on_tick();
+        let ev = next_do_usage_ev(&mut actor).await;
+        actor.on_ev(ev);
+        let c = metered(&actor, "ActiveCounter");
+        assert_eq!(c.active_seconds, 1.5, "{c:?}");
+        assert!(c.complete, "{c:?}");
+        let needle = "class=\"ActiveCounter\"";
+        assert_eq!(
+            rendered_counter("of_host_do_active_seconds_total", needle),
+            1.5,
+            "first snapshot folds the whole duration"
+        );
+        assert_eq!(rendered_counter("of_host_do_usage_complete", needle), 1.0);
+
+        // Second snapshot adds only the 0.5 s growth and overflows
+        // the busy-instance cap.
+        *body.lock().unwrap() =
+            "{\"w1\":{\"ActiveCounter\":{\"activeSeconds\":2.0,\"complete\":false}}}".to_string();
+        actor.next_do_usage_poll = Instant::now();
+        actor.on_tick();
+        let ev = next_do_usage_ev(&mut actor).await;
+        actor.on_ev(ev);
+        let c = metered(&actor, "ActiveCounter");
+        assert_eq!(c.active_seconds, 2.0, "delta only, not the total twice");
+        assert!(!c.complete, "{c:?}");
+        assert_eq!(
+            rendered_counter("of_host_do_active_seconds_total", needle),
+            2.0
+        );
+        assert_eq!(
+            rendered_counter("of_host_do_usage_complete", needle),
+            0.0,
+            "overflowed class is reported partial"
+        );
+
+        // A later complete snapshot (or generation) cannot undo it.
+        *body.lock().unwrap() =
+            "{\"w1\":{\"ActiveCounter\":{\"activeSeconds\":3.0,\"complete\":true}}}".to_string();
+        actor.next_do_usage_poll = Instant::now();
+        actor.on_tick();
+        let ev = next_do_usage_ev(&mut actor).await;
+        actor.on_ev(ev);
+        let c = metered(&actor, "ActiveCounter");
+        assert_eq!(c.active_seconds, 3.0, "{c:?}");
+        assert!(!c.complete, "complete=false is sticky: {c:?}");
+        assert_eq!(
+            rendered_counter("of_host_do_active_seconds_total", needle),
+            3.0
+        );
+        assert_eq!(
+            rendered_counter("of_host_do_usage_complete", needle),
+            0.0,
+            "a complete flag cannot restore a partial class"
         );
     }
 
@@ -19267,6 +20157,14 @@ sleep 10
         let class_dir = tenant_dir.join("w").join(&key);
         std::fs::create_dir_all(&class_dir).unwrap();
         std::fs::write(class_dir.join("obj1.sqlite"), b"committed").unwrap();
+        // #446: workflow tombstones for this tenant (one leased class,
+        // one other) — undeploy must remove `wf-del/<tenant>`
+        // wholesale; a plain stop must retain it.
+        for k in [&key, &"9e".repeat(32)] {
+            let wf_dir = tomb_dir.join("t").join(k);
+            std::fs::create_dir_all(&wf_dir).unwrap();
+            std::fs::write(wf_dir.join(format!("{}.json", "c".repeat(64))), b"{}").unwrap();
+        }
         let spy = Arc::new(PipeSpy::default());
         let (mut actor, _wal) = launch_actor(spy.clone(), &dir, &tenant_dir, &tomb_dir, &key);
         actor.do_tenant_dir = Some(tenant_dir.clone());
@@ -19340,7 +20238,15 @@ sleep 10
                 "undeploy purges the class object prefix"
             );
             assert_eq!(purge.pending(), 0, "purge ledger drained");
+            assert!(
+                !tomb_dir.join("t").exists(),
+                "undeploy removes wf-del/<tenant> (#446)"
+            );
         } else {
+            assert!(
+                tomb_dir.join("t").exists(),
+                "tenant stop retains wf tombstones (#446)"
+            );
             assert!(
                 class_dir.join("obj1.sqlite").exists(),
                 "tenant stop retains DO storage"

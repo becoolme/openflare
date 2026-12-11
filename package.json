@@ -11,6 +11,7 @@
     "dotenv": "16.4.7",
     "esbuild": "0.25.12",
     "glob-to-regexp": "0.4.1",
+    "miniflare": "5.20261207.1",
     "minimatch": "9.0.5",
     "pg": "8.16.3",
     "pg-cloudflare": "1.4.0"

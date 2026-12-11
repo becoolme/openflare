@@ -14,8 +14,9 @@
 //! - [`WakeFlight`] is the per-tenant single-flight: N concurrent
 //!   requests share ONE launch, cancel-safe (the actor owns the work, a
 //!   disconnecting client only drops its receiver);
-//! - [`WakeCoordinator`] is the host-wide wake cap with a fair FIFO
-//!   queue.
+//! - [`LaunchCoordinator`] is the host-wide launch cap (wakes and,
+//!   via the supervisor's sibling instance, initial/crash launches)
+//!   with a fair FIFO queue.
 //!
 //! Nothing here touches processes or sockets; every type is unit-testable
 //! without a supervisor. No untyped JSON, no string events.
@@ -916,32 +917,47 @@ struct CoordInner {
     queue: VecDeque<(String, Arc<Notify>)>,
 }
 
-/// Host-wide cap on concurrent wakes with a fair FIFO queue. Process
-/// spawns are expensive; a burst of cold tenants must not starve the
-/// host or the already-awake tenants.
-pub struct WakeCoordinator {
+/// Host-wide cap on concurrent launches with a fair FIFO queue.
+/// Process spawns are expensive; a burst of cold tenants must not
+/// starve the host or the already-awake tenants. One instance gates
+/// scale-to-zero wakes (the historical [`WakeCoordinator`] name is
+/// kept as an alias); the supervisor builds a sibling instance for
+/// initial launches and crash restarts so those are bounded too
+/// (issue #401).
+pub struct LaunchCoordinator {
     max_concurrent: usize,
     max_queue: usize,
     inner: Mutex<CoordInner>,
 }
 
+/// Wake-flavored alias: wakes historically named this coordinator.
+pub type WakeCoordinator = LaunchCoordinator;
+
 /// Admission result.
-pub enum WakeAdmission {
+pub enum LaunchAdmission {
     /// Run the launch now; the permit frees the slot on drop.
-    Granted(WakePermit),
-    /// Queued behind earlier wakes — the tenant's notify fires when a
-    /// slot may be free; call `request` again then.
+    Granted(LaunchPermit),
+    /// Queued behind earlier launches — the tenant's notify fires when
+    /// a slot may be free; call `request` again then.
     Queued,
-    /// Queue full — fail with `wake_capacity`.
+    /// Queue full — wakes fail with `wake_capacity`; launch callers
+    /// treat this as queued and keep polling (their queue is bounded
+    /// by the tenant count, one entry per actor).
     Rejected,
 }
 
+/// Wake-flavored alias for [`LaunchAdmission`].
+pub type WakeAdmission = LaunchAdmission;
+
 /// RAII slot in the coordinator.
-pub struct WakePermit {
-    coord: Arc<WakeCoordinator>,
+pub struct LaunchPermit {
+    coord: Arc<LaunchCoordinator>,
 }
 
-impl Drop for WakePermit {
+/// Wake-flavored alias for [`LaunchPermit`].
+pub type WakePermit = LaunchPermit;
+
+impl Drop for LaunchPermit {
     fn drop(&mut self) {
         let wake: Vec<Arc<Notify>> = {
             let mut g = self.coord.lock();
@@ -955,7 +971,18 @@ impl Drop for WakePermit {
     }
 }
 
-impl WakeCoordinator {
+impl fmt::Debug for LaunchCoordinator {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("LaunchCoordinator")
+            .field("max_concurrent", &self.max_concurrent)
+            .field("max_queue", &self.max_queue)
+            .field("active", &self.active())
+            .field("queued", &self.queued())
+            .finish()
+    }
+}
+
+impl LaunchCoordinator {
     /// New coordinator; `max_concurrent >= 1`, `max_queue` bounds the
     /// waiting line.
     pub fn new(max_concurrent: usize, max_queue: usize) -> Arc<Self> {
@@ -973,31 +1000,31 @@ impl WakeCoordinator {
         self.inner.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// Ask to run `tenant`'s wake. Idempotent per tenant (a tenant is
-    /// queued at most once). Fair: a free slot goes to the queue head.
-    pub fn request(self: &Arc<Self>, tenant: &str, notify: &Arc<Notify>) -> WakeAdmission {
+    /// Ask to run `tenant`'s launch. Idempotent per tenant (a tenant
+    /// is queued at most once). Fair: a free slot goes to the queue head.
+    pub fn request(self: &Arc<Self>, tenant: &str, notify: &Arc<Notify>) -> LaunchAdmission {
         let mut g = self.lock();
         let free = self.max_concurrent.saturating_sub(g.active);
         match g.queue.iter().position(|(t, _)| t == tenant) {
             Some(p) if p < free => {
                 g.queue.remove(p);
                 g.active += 1;
-                WakeAdmission::Granted(WakePermit {
+                LaunchAdmission::Granted(LaunchPermit {
                     coord: self.clone(),
                 })
             }
-            Some(_) => WakeAdmission::Queued,
+            Some(_) => LaunchAdmission::Queued,
             None => {
                 if g.queue.len() < free {
                     g.active += 1;
-                    WakeAdmission::Granted(WakePermit {
+                    LaunchAdmission::Granted(LaunchPermit {
                         coord: self.clone(),
                     })
                 } else if g.queue.len() >= self.max_queue {
-                    WakeAdmission::Rejected
+                    LaunchAdmission::Rejected
                 } else {
                     g.queue.push_back((tenant.to_string(), notify.clone()));
-                    WakeAdmission::Queued
+                    LaunchAdmission::Queued
                 }
             }
         }
@@ -1008,7 +1035,7 @@ impl WakeCoordinator {
         self.lock().queue.retain(|(t, _)| t != tenant);
     }
 
-    /// Wakes currently holding a permit.
+    /// Launches currently holding a permit.
     pub fn active(&self) -> usize {
         self.lock().active
     }
