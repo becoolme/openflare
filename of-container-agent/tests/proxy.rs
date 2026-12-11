@@ -505,20 +505,26 @@ async fn keep_alive_cannot_smuggle_privileged_create_after_benign_request() {
     });
 
     let mut client = UnixStream::connect(&harness.listen_path).await.unwrap();
-    let smuggled = concat!(
-        "GET /_ping HTTP/1.1\r\nHost: localhost\r\nConnection: keep-alive\r\n\r\n",
-        "POST /containers/create HTTP/1.1\r\nHost: localhost\r\nContent-Length: 43\r\n\r\n",
-        "{\"Image\":\"evil\",\"HostConfig\":{\"Privileged\":true}}"
+    let body = "{\"Image\":\"evil\",\"HostConfig\":{\"Privileged\":true}}";
+    let smuggled = format!(
+        "GET /_ping HTTP/1.1\r\nHost: localhost\r\nConnection: keep-alive\r\n\r\nPOST /containers/create HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\n\r\n{body}",
+        body.len()
     );
     client.write_all(smuggled.as_bytes()).await.unwrap();
     let _ = client.shutdown().await;
     let mut response = Vec::new();
     let _ = client.read_to_end(&mut response).await;
     let forwarded = upstream_task.await.unwrap();
+    // The pipelined create is parsed as its own request and policy-checked; it
+    // is never relayed as unparsed bytes behind the benign request.
     assert!(
         !forwarded.contains("Privileged"),
         "keep-alive smuggled request must never reach Docker socket: {forwarded}"
     );
+    assert_eq!(forwarded.matches("HTTP/1.1\r\n").count(), 1, "{forwarded}");
+    let response = String::from_utf8_lossy(&response);
+    assert!(response.starts_with("HTTP/1.1 200 OK\r\n"), "{response}");
+    assert!(response.contains("HTTP/1.1 403 Forbidden"), "{response}");
     harness.stop().await;
 }
 
@@ -541,5 +547,352 @@ async fn double_slash_and_percent_encoded_create_paths_are_policed() {
             "expected 403 for {path}, got: {response}"
         );
     }
+    harness.stop().await;
+}
+
+/// Requests recorded by the fake Docker daemon, one entry per upstream connection.
+type Records = Arc<std::sync::Mutex<Vec<Vec<u8>>>>;
+
+/// Fake Docker daemon: every accepted connection reads exactly one framed
+/// request, records it together with any extra bytes that arrive shortly after,
+/// and answers with a `Content-Length` response whose body is the request
+/// target, then closes (as Docker does for `Connection: close`).
+fn spawn_recording_docker(listener: Arc<UnixListener>) -> (Records, JoinHandle<()>) {
+    let records = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let task = tokio::spawn({
+        let records = Arc::clone(&records);
+        async move {
+            loop {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut data = read_one_framed_request(&mut stream).await;
+                let mut extra = [0u8; 1024];
+                if let Ok(Ok(read)) =
+                    tokio::time::timeout(Duration::from_millis(100), stream.read(&mut extra)).await
+                {
+                    data.extend_from_slice(&extra[..read]);
+                }
+                let text = String::from_utf8_lossy(&data).to_string();
+                let target = text.split(' ').nth(1).unwrap_or_default().to_string();
+                records.lock().unwrap().push(data);
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{target}",
+                    target.len()
+                );
+                let _ = stream.write_all(response.as_bytes()).await;
+            }
+        }
+    });
+    (records, task)
+}
+
+async fn read_one_framed_request(stream: &mut UnixStream) -> Vec<u8> {
+    let mut data = Vec::new();
+    let mut byte = [0u8; 1];
+    while !data.ends_with(b"\r\n\r\n") {
+        stream.read_exact(&mut byte).await.unwrap();
+        data.push(byte[0]);
+    }
+    let head = String::from_utf8_lossy(&data).to_ascii_lowercase();
+    if head.contains("transfer-encoding: chunked") {
+        while !data.ends_with(b"\r\n0\r\n\r\n") {
+            stream.read_exact(&mut byte).await.unwrap();
+            data.push(byte[0]);
+        }
+    } else if let Some(length) = head.split("\r\n").find_map(|line| {
+        line.strip_prefix("content-length:")
+            .map(|value| value.trim().parse::<usize>().unwrap())
+    }) {
+        let mut body = vec![0u8; length];
+        stream.read_exact(&mut body).await.unwrap();
+        data.extend_from_slice(&body);
+    }
+    data
+}
+
+/// Read one `Content-Length`-framed response from `stream`, keeping any bytes
+/// after it in `buf`. Returns `(head, body)`.
+async fn read_framed_response(stream: &mut UnixStream, buf: &mut Vec<u8>) -> (String, Vec<u8>) {
+    let mut chunk = [0u8; 4096];
+    let head_end = loop {
+        if let Some(pos) = buf.windows(4).position(|window| window == b"\r\n\r\n") {
+            break pos + 4;
+        }
+        let read = tokio::time::timeout(Duration::from_secs(5), stream.read(&mut chunk))
+            .await
+            .expect("timed out waiting for response")
+            .unwrap();
+        assert!(read > 0, "connection closed before response head: {buf:?}");
+        buf.extend_from_slice(&chunk[..read]);
+    };
+    let head = String::from_utf8(buf.drain(..head_end).collect()).unwrap();
+    let length = head
+        .split("\r\n")
+        .find_map(|line| {
+            let (name, value) = line.split_once(':')?;
+            name.eq_ignore_ascii_case("content-length")
+                .then(|| value.trim().parse::<usize>().unwrap())
+        })
+        .expect("response without content-length");
+    while buf.len() < length {
+        let read = stream.read(&mut chunk).await.unwrap();
+        assert!(read > 0, "connection closed inside response body");
+        buf.extend_from_slice(&chunk[..read]);
+    }
+    let body = buf.drain(..length).collect();
+    (head, body)
+}
+
+fn request_count(record: &[u8]) -> usize {
+    String::from_utf8_lossy(record)
+        .matches(" HTTP/1.1\r\n")
+        .count()
+}
+
+fn body_of(record: &[u8]) -> Vec<u8> {
+    let start = record
+        .windows(4)
+        .position(|window| window == b"\r\n\r\n")
+        .unwrap()
+        + 4;
+    record[start..].to_vec()
+}
+
+#[tokio::test]
+async fn pipelined_requests_are_served_in_order_on_separate_upstream_connections() {
+    let harness = Harness::start_with_policy(8, Some(test_policy())).await;
+    let (records, docker) = spawn_recording_docker(Arc::clone(&harness.upstream_listener));
+
+    let mut client = UnixStream::connect(&harness.listen_path).await.unwrap();
+    // workerd reuses one connection and pipelines: both requests in one write.
+    client
+        .write_all(
+            b"GET /_ping HTTP/1.1\r\nHost: localhost\r\n\r\nGET /v1.43/version HTTP/1.1\r\nHost: localhost\r\n\r\n",
+        )
+        .await
+        .unwrap();
+    let mut buf = Vec::new();
+    let (head, body) = read_framed_response(&mut client, &mut buf).await;
+    assert!(head.starts_with("HTTP/1.1 200 OK\r\n"), "{head}");
+    assert!(
+        !head.to_ascii_lowercase().contains("connection: close"),
+        "keep-alive response must not announce close: {head}"
+    );
+    assert_eq!(body, b"/_ping");
+    let (_, body) = read_framed_response(&mut client, &mut buf).await;
+    assert_eq!(body, b"/v1.43/version");
+
+    // The same connection keeps working for a later, non-pipelined request.
+    client
+        .write_all(b"GET /containers/json HTTP/1.1\r\nHost: localhost\r\n\r\n")
+        .await
+        .unwrap();
+    let (_, body) = read_framed_response(&mut client, &mut buf).await;
+    assert_eq!(body, b"/containers/json");
+    assert!(buf.is_empty());
+
+    let records = records.lock().unwrap().clone();
+    assert_eq!(records.len(), 3, "one upstream connection per request");
+    for (record, target) in records
+        .iter()
+        .zip(["/_ping", "/v1.43/version", "/containers/json"])
+    {
+        let text = String::from_utf8_lossy(record);
+        assert!(
+            text.starts_with(&format!("GET {target} HTTP/1.1\r\n")),
+            "{text}"
+        );
+        assert!(text.contains("Connection: close\r\n"), "{text}");
+        assert_eq!(request_count(record), 1, "{text}");
+    }
+    drop(client);
+    docker.abort();
+    harness.stop().await;
+}
+
+#[tokio::test]
+async fn pipelined_create_is_policed_and_following_request_is_answered() {
+    let harness = Harness::start_with_policy(8, Some(test_policy())).await;
+    let (records, docker) = spawn_recording_docker(Arc::clone(&harness.upstream_listener));
+    let body = format!(
+        "{{\"Image\":\"registry.example/app@sha256:{}\",\"HostConfig\":{{\"NetworkMode\":\"container:app-proxy\",\"NanoCpus\":0,\"Memory\":0}}}}",
+        "a".repeat(64)
+    );
+    let mut pipelined = fixed_create_request(&body);
+    pipelined.extend_from_slice(b"GET /containers/app/json HTTP/1.1\r\nHost: localhost\r\n\r\n");
+
+    let mut client = UnixStream::connect(&harness.listen_path).await.unwrap();
+    client.write_all(&pipelined).await.unwrap();
+    let mut buf = Vec::new();
+    let (head, response_body) = read_framed_response(&mut client, &mut buf).await;
+    assert!(head.starts_with("HTTP/1.1 200 OK\r\n"), "{head}");
+    assert_eq!(response_body, b"/containers/create?name=app");
+    let (_, response_body) = read_framed_response(&mut client, &mut buf).await;
+    assert_eq!(response_body, b"/containers/app/json");
+
+    let seen = records.lock().unwrap().clone();
+    assert_eq!(seen.len(), 2);
+    assert_eq!(request_count(&seen[0]), 1);
+    let json: serde_json::Value = serde_json::from_slice(&body_of(&seen[0])).unwrap();
+    assert_eq!(json["HostConfig"]["Runtime"], "runsc");
+    let get = String::from_utf8_lossy(&seen[1]);
+    assert!(
+        get.starts_with("GET /containers/app/json HTTP/1.1\r\n"),
+        "{get}"
+    );
+    assert_eq!(request_count(&seen[1]), 1);
+    drop(client);
+
+    // A pipelined create that violates policy is rejected, not forwarded.
+    let privileged = format!(
+        "{{\"Image\":\"registry.example/app@sha256:{}\",\"HostConfig\":{{\"Privileged\":true}}}}",
+        "a".repeat(64)
+    );
+    let mut pipelined = b"GET /_ping HTTP/1.1\r\nHost: localhost\r\n\r\n".to_vec();
+    pipelined.extend_from_slice(&fixed_create_request(&privileged));
+    let mut client = UnixStream::connect(&harness.listen_path).await.unwrap();
+    client.write_all(&pipelined).await.unwrap();
+    let mut response = Vec::new();
+    client.read_to_end(&mut response).await.unwrap();
+    let response = String::from_utf8_lossy(&response);
+    assert!(response.starts_with("HTTP/1.1 200 OK\r\n"), "{response}");
+    assert!(response.contains("HTTP/1.1 403 Forbidden"), "{response}");
+    let records = records.lock().unwrap().clone();
+    assert_eq!(records.len(), 3);
+    assert!(!String::from_utf8_lossy(&records[2]).contains("Privileged"));
+
+    docker.abort();
+    harness.stop().await;
+}
+
+#[tokio::test]
+async fn malformed_pipelined_request_is_rejected_and_never_forwarded() {
+    let harness = Harness::start_with_policy(8, Some(test_policy())).await;
+    let (records, docker) = spawn_recording_docker(Arc::clone(&harness.upstream_listener));
+
+    let cases: [&[u8]; 3] = [
+        b"GARBAGE\r\nnot http at all\r\n\r\n",
+        // Classic CL.TE desync attempt: conflicting body framing.
+        b"POST /containers/app/start HTTP/1.1\r\nHost: localhost\r\nContent-Length: 4\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\nGET /smuggled HTTP/1.1\r\n\r\n",
+        // Bare-LF head that another parser could split differently.
+        b"GET /smuggled HTTP/1.1\nHost: localhost\n\nGET /smuggled2 HTTP/1.1\r\n\r\n",
+    ];
+    for second in cases {
+        let mut pipelined = b"GET /_ping HTTP/1.1\r\nHost: localhost\r\n\r\n".to_vec();
+        pipelined.extend_from_slice(second);
+        let mut client = UnixStream::connect(&harness.listen_path).await.unwrap();
+        client.write_all(&pipelined).await.unwrap();
+        let mut response = Vec::new();
+        tokio::time::timeout(Duration::from_secs(5), client.read_to_end(&mut response))
+            .await
+            .expect("connection must close after the malformed request")
+            .unwrap();
+        let response = String::from_utf8_lossy(&response);
+        assert!(response.starts_with("HTTP/1.1 200 OK\r\n"), "{response}");
+        assert!(response.contains("HTTP/1.1 400 Bad Request"), "{response}");
+    }
+
+    let records = records.lock().unwrap().clone();
+    assert_eq!(records.len(), cases.len());
+    for record in &records {
+        let text = String::from_utf8_lossy(record);
+        assert!(text.starts_with("GET /_ping HTTP/1.1\r\n"), "{text}");
+        assert_eq!(request_count(record), 1, "{text}");
+        assert!(
+            !text.contains("GARBAGE") && !text.contains("smuggled"),
+            "{text}"
+        );
+    }
+    docker.abort();
+    harness.stop().await;
+}
+
+#[tokio::test]
+async fn content_length_and_chunked_bodies_are_forwarded_exactly() {
+    let harness = Harness::start_with_policy(8, Some(test_policy())).await;
+    let (records, docker) = spawn_recording_docker(Arc::clone(&harness.upstream_listener));
+    let fixed = b"PUT /containers/app/archive?path=/tmp HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/x-tar\r\nContent-Length: 5\r\n\r\nhello";
+    let chunked_body = b"3;ext=1\r\nabc\r\nA\r\n0123456789\r\n0\r\n\r\n";
+    let mut pipelined = fixed.to_vec();
+    pipelined.extend_from_slice(
+        b"POST /exec/abc/resize?h=1&w=1 HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n",
+    );
+    pipelined.extend_from_slice(chunked_body);
+    pipelined.extend_from_slice(b"GET /_ping HTTP/1.1\r\nHost: localhost\r\n\r\n");
+
+    let mut client = UnixStream::connect(&harness.listen_path).await.unwrap();
+    // Split the writes across framing boundaries to exercise partial reads.
+    for part in pipelined.chunks(7) {
+        client.write_all(part).await.unwrap();
+    }
+    let mut buf = Vec::new();
+    for expected in [
+        b"/containers/app/archive?path=/tmp".as_slice(),
+        b"/exec/abc/resize?h=1&w=1",
+        b"/_ping",
+    ] {
+        let (_, body) = read_framed_response(&mut client, &mut buf).await;
+        assert_eq!(body, expected);
+    }
+
+    let records = records.lock().unwrap().clone();
+    assert_eq!(records.len(), 3);
+    assert_eq!(body_of(&records[0]), b"hello");
+    assert!(String::from_utf8_lossy(&records[0]).contains("Content-Length: 5\r\n"));
+    assert_eq!(body_of(&records[1]), chunked_body);
+    assert_eq!(body_of(&records[2]), b"");
+    for record in &records {
+        assert_eq!(request_count(record), 1);
+    }
+    drop(client);
+    docker.abort();
+    harness.stop().await;
+}
+
+#[tokio::test]
+async fn policy_upgrade_holds_pipelined_bytes_until_docker_switches_protocols() {
+    let harness = Harness::start_with_policy(8, Some(test_policy())).await;
+    let request: &[u8] = b"POST /exec/abc/start HTTP/1.1\r\nHost: localhost\r\nConnection: Upgrade\r\nUpgrade: tcp\r\nContent-Type: application/json\r\nContent-Length: 28\r\n\r\n{\"Detach\":false,\"Tty\":false}";
+    let early_stream_bytes: &[u8] = b"stdin-before-101";
+    let upstream_listener = Arc::clone(&harness.upstream_listener);
+    let upstream_task = tokio::spawn(async move {
+        let (mut upstream, _) = upstream_listener.accept().await.unwrap();
+        let got = read_one_framed_request(&mut upstream).await;
+        assert_eq!(got, request);
+        // Nothing beyond the framed request may reach Docker before the 101.
+        let mut probe = [0u8; 64];
+        let early =
+            tokio::time::timeout(Duration::from_millis(100), upstream.read(&mut probe)).await;
+        assert!(early.is_err(), "bytes reached Docker before 101: {early:?}");
+        upstream
+            .write_all(b"HTTP/1.1 101 UPGRADED\r\nConnection: Upgrade\r\nUpgrade: tcp\r\n\r\n")
+            .await
+            .unwrap();
+        let mut got_stream = vec![0u8; early_stream_bytes.len()];
+        upstream.read_exact(&mut got_stream).await.unwrap();
+        assert_eq!(got_stream, early_stream_bytes);
+        upstream.write_all(b"stdout").await.unwrap();
+    });
+
+    let mut client = UnixStream::connect(&harness.listen_path).await.unwrap();
+    let mut first = request.to_vec();
+    first.extend_from_slice(early_stream_bytes);
+    client.write_all(&first).await.unwrap();
+    let mut response = Vec::new();
+    let mut chunk = [0u8; 256];
+    while !response.ends_with(b"stdout") {
+        let read = tokio::time::timeout(Duration::from_secs(5), client.read(&mut chunk))
+            .await
+            .expect("timed out waiting for upgraded stream")
+            .unwrap();
+        assert!(read > 0, "closed early: {response:?}");
+        response.extend_from_slice(&chunk[..read]);
+    }
+    let response = String::from_utf8_lossy(&response);
+    assert!(
+        response.starts_with("HTTP/1.1 101 UPGRADED\r\n"),
+        "{response}"
+    );
+    upstream_task.await.unwrap();
+    drop(client);
     harness.stop().await;
 }
