@@ -329,6 +329,72 @@ fn move_class_dir_dst_with_live_wal_frames_still_quarantines() {
     );
 }
 
+/// #444: quarantine is evidence, so a SECOND quarantine of the same
+/// key must never destroy the first copy. Transfer K away, back and
+/// away again inside the retention window: both fenced copies stay
+/// on disk (the second under a generation-suffixed name) until the
+/// sweep reclaims each after its own window.
+#[test]
+fn quarantine_src_twice_keeps_both_copies() {
+    let tmp = tempfile::tempdir().unwrap();
+    let tenant = tmp.path().join("t1");
+    let key = key64(b'a');
+    let wdir = tenant.join("w1");
+
+    seed_class_dir(&tenant, "w1", &key);
+    std::fs::write(wdir.join(&key).join("payload.bin"), b"first").unwrap();
+    of_host::do_transfer::quarantine_src(&tenant, "w1", &key).unwrap();
+
+    // The class came back (restored at the same key) and departs
+    // again inside the retention window.
+    seed_class_dir(&tenant, "w1", &key);
+    std::fs::write(wdir.join(&key).join("payload.bin"), b"second").unwrap();
+    of_host::do_transfer::quarantine_src(&tenant, "w1", &key).unwrap();
+
+    // A third round picks the next generation, not a reused one.
+    seed_class_dir(&tenant, "w1", &key);
+    std::fs::write(wdir.join(&key).join("payload.bin"), b"third").unwrap();
+    of_host::do_transfer::quarantine_src(&tenant, "w1", &key).unwrap();
+
+    let first = wdir.join(format!("{key}.xfer-quarantine"));
+    let second = wdir.join(format!("{key}.xfer-quarantine.1"));
+    let third = wdir.join(format!("{key}.xfer-quarantine.2"));
+    assert_eq!(
+        std::fs::read(first.join("payload.bin")).unwrap(),
+        b"first",
+        "the first quarantined copy must survive the second quarantine"
+    );
+    assert_eq!(
+        std::fs::read(second.join("payload.bin")).unwrap(),
+        b"second",
+        "the second copy gets its own generation"
+    );
+    assert_eq!(
+        std::fs::read(third.join("payload.bin")).unwrap(),
+        b"third",
+        "a third copy advances the generation"
+    );
+    // Each generation carries its own retention marker.
+    for name in [
+        format!("{key}.xfer-quarantine"),
+        format!("{key}.xfer-quarantine.1"),
+        format!("{key}.xfer-quarantine.2"),
+    ] {
+        assert!(
+            wdir.join(format!("{name}.since")).is_file(),
+            "{name} has its own retention marker"
+        );
+    }
+
+    // A call with nothing left to move must be a no-op: no fresh
+    // generation stamped, no earlier copy removed.
+    of_host::do_transfer::quarantine_src(&tenant, "w1", &key).unwrap();
+    assert!(!wdir.join(format!("{key}.xfer-quarantine.3")).exists());
+    assert!(first.join("payload.bin").exists());
+    assert!(second.join("payload.bin").exists());
+    assert!(third.join("payload.bin").exists());
+}
+
 #[test]
 fn move_class_dir_no_local_source() {
     let tmp = tempfile::tempdir().unwrap();

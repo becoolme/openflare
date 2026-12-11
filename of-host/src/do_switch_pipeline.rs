@@ -193,8 +193,8 @@ impl PipeFail {
 #[derive(Debug)]
 pub struct PipeOk {
     /// WAL stream label (committed snapshot seq) for `wal.start`.
-    /// 0 = genesis/no-snapshot (or a tolerated label-read failure —
-    /// the serial `.ok()` path degraded identically).
+    /// 0 = genesis/no-snapshot. A failed label read is NOT tolerated:
+    /// the class fails closed rather than starting a genesis stream.
     pub seq_label: u64,
 }
 
@@ -655,13 +655,27 @@ fn phase_one(
                 );
             }
             // Stale-dir guard: a dir whose marker is OLDER than the
-            // committed snapshot's epoch has suspicious provenance.
-            // Pass that only as a hint — restore still classifies the
-            // bytes. Healthy divergent data is ambiguous (the marker
-            // write may have failed) and fails closed rather than being
-            // served or destroyed.
+            // committed snapshot's epoch — or older than the record's
+            // last claimed writer epoch — has suspicious provenance.
+            // The writer comparison covers lineage X->Y->X (issue
+            // #441) that the snapshot comparison alone misses: X
+            // committed the snapshot, Y claimed `writer_epoch` and
+            // wrote without ever committing a snapshot, and X's dir
+            // returns stamped with X's epoch (equal to the snapshot
+            // epoch, older than Y). Its healthy divergent bytes
+            // predate Y's commits, so serving them as "local wins"
+            // would silently roll back to a pre-Y state — and WAL
+            // replay cannot rescue them, because I1 vetoes every
+            // chain when snapshot epoch != writer epoch. Pass the
+            // suspicion only as a hint — restore still classifies
+            // the bytes and never bypasses that classification:
+            // healthy divergent data (Newer/Live) fails closed as
+            // ambiguous rather than being served or destroyed,
+            // while Intact/Corrupt dirs take the restore path. A dir
+            // stamped AT `writer_epoch` (written by the last writer
+            // on this disk) is trusted and kept, unchanged.
             let local_epoch = crate::do_snapshot::local_dir_epoch(scope);
-            let allow_replace = local_epoch.is_some_and(|e| e < r.epoch);
+            let allow_replace = local_epoch.is_some_and(|e| e < r.epoch || e < rec_writer_epoch);
             // MIG-17-r2 (B1): restore + epoch mark + WAL replay are
             // ONE atomic preparation step — no budget/op verdict may
             // split them (a timeout between restore and replay used
@@ -893,6 +907,7 @@ fn phase_one(
                                     last_commit_frame = rep.last_commit_frame,
                                     segs_skipped = rep.segs_skipped,
                                     truncated = rep.truncated,
+                                    epoch_mismatch = rep.epoch_mismatch,
                                     "do wal replay applied post-baseline chain"
                                 );
                             }
@@ -1202,8 +1217,11 @@ fn phase_two(deps: &PipeDeps<'_>, input: &PipeIn, p1: &Phase1Out, abort: &Abort)
         }
     }
     // WAL stream label — the committed snapshot seq AFTER the claim.
-    // A read failure degrades to label 0 (the serial `.ok()` path was
-    // identically tolerant); a slow read still hits the op bound.
+    // A read failure MUST fail closed: silently degrading to label 0
+    // would start a genesis stream that can never adopt the class's
+    // committed chain (its anchor lives at the real seq), turning a
+    // transient store error into a permanent RPO regression. A slow
+    // read still hits the op bound.
     if let Some(snap) = &deps.snap {
         if snap.wal.is_some() {
             if let Err(f) = gate(deps, abort, "record_read") {
@@ -1221,14 +1239,30 @@ fn phase_two(deps: &PipeDeps<'_>, input: &PipeIn, p1: &Phase1Out, abort: &Abort)
                     result: Err(f),
                 };
             }
+            let rec = match rec {
+                Ok(rec) => rec,
+                Err(e) => {
+                    crate::metrics::registry().inc(
+                        "of_host_do_wal_label_read_failures_total",
+                        &[("tenant", deps.tenant)],
+                        1.0,
+                    );
+                    tracing::error!(
+                        tenant = %deps.tenant,
+                        class = %input.scope.class_key,
+                        %e,
+                        "do wal seq-label read failed; refusing to launch (fail closed — label 0 would be genesis)"
+                    );
+                    abort.store(true, Ordering::SeqCst);
+                    return Phase2Out {
+                        claimed,
+                        result: Err(PipeFail::Restore(e.to_string())),
+                    };
+                }
+            };
             return Phase2Out {
                 claimed,
-                result: Ok(rec
-                    .ok()
-                    .flatten()
-                    .and_then(|x| x.snapshot)
-                    .map(|x| x.seq)
-                    .unwrap_or(0)),
+                result: Ok(rec.and_then(|x| x.snapshot).map(|x| x.seq).unwrap_or(0)),
             };
         }
     }
@@ -3029,6 +3063,131 @@ mod tests {
         }
     }
 
+    /// #450: interrupt a replay halfway — the first stem's frames are
+    /// already installed, the second stem's chain is rejected — and
+    /// retry. The partially replayed dir now classifies `Newer`
+    /// against the baseline (healthy bytes, same file set), the
+    /// replay-pending marker that survived the failed attempt still
+    /// matches this baseline + writer epoch, and no live `-wal`
+    /// frames sit beside it. The retry must therefore run the replay
+    /// again over frames `obj1` has already applied, not restore over
+    /// them. Full-page frame writes must make that re-apply
+    /// idempotent: every DB passes `integrity_check` with each
+    /// committed row present exactly once — nothing duplicated,
+    /// nothing lost.
+    #[test]
+    fn newer_dir_with_matching_marker_replays_applied_frames_idempotently() {
+        let fx = b1_two_stem_fixture("b1-newer-marker");
+        let ins = vec![PipeIn {
+            scope: fx.scope.clone(),
+            carry: Carry::Lease(fx.epoch),
+            transfer_src: None,
+        }];
+        // Interrupt the replay after obj1: corrupt only obj2's
+        // post-baseline chain (the same injection as the two-stem
+        // partial-failure test above).
+        let seg_key = fx
+            .store
+            .keys()
+            .into_iter()
+            .find(|k| {
+                k.contains("/wal/obj2/") && k.contains("/000000000000002a/") && k.ends_with(".seg")
+            })
+            .expect("fixture emitted an obj2 chain seg");
+        let orig = of_objstore::block_on_store(fx.store.get(&seg_key))
+            .unwrap()
+            .unwrap()
+            .body;
+        let mut seg = of_sql::seg::decode(&orig).unwrap();
+        assert!(!seg.frames.is_empty());
+        for f in &mut seg.frames {
+            for b in f.data.iter_mut().take(64) {
+                *b = 0xAA;
+            }
+        }
+        fx.store.corrupt(&seg_key, of_sql::seg::encode(&seg));
+
+        let out1 = run(&b1_deps(&fx, cfg(4)), &ins);
+        assert!(
+            matches!(out1[0].result, Err(PipeFail::Restore(_))),
+            "rejected stem => restore failure, not a clean restore: {:?}",
+            out1[0].result
+        );
+        let db1 = fx.scope.class_dir.join("obj1.sqlite");
+        let db2 = fx.scope.class_dir.join("obj2.sqlite");
+        assert_eq!(
+            get_val(&db1, "b").as_deref(),
+            Some("2"),
+            "halfway state: obj1's frames already applied"
+        );
+        assert_eq!(get_val(&db2, "b"), None, "halfway state: obj2 not applied");
+
+        // Pin the #450 preconditions for the retry: a `Newer` verdict
+        // against the seq-42 baseline, a still-matching
+        // replay-pending marker, and no live WAL frames.
+        assert!(
+            !crate::do_snapshot::has_live_wal_frames(&fx.scope.class_dir).unwrap(),
+            "no live WAL frames beside the partially replayed dir"
+        );
+        let want = crate::do_snapshot::ReplayPending {
+            snap_epoch: fx.epoch.0,
+            snap_seq: 42,
+            writer_epoch: fx.epoch.0,
+        };
+        assert_eq!(
+            crate::do_snapshot::replay_pending(&fx.scope),
+            Some(want),
+            "replay-pending marker survived and still matches this baseline + writer epoch"
+        );
+        let manifest_key =
+            crate::do_placement_store::snap_manifest_key(&fx.scope.class_key, fx.epoch.0, 42);
+        let manifest = of_objstore::block_on_store(fx.store.get(&manifest_key))
+            .unwrap()
+            .expect("baseline manifest");
+        let meta: of_sql::do_snap::SnapshotMeta = serde_json::from_slice(&manifest.body).unwrap();
+        assert_eq!(
+            crate::do_snapshot::local_restore_state(&fx.scope.class_dir, &meta),
+            crate::do_snapshot::LocalDirState::Newer(vec!["obj1.sqlite".to_string()]),
+            "already-applied obj1 frames make the dir Newer, not Intact/Corrupt/Live"
+        );
+
+        // Repair obj2's chain and retry: replay re-applies obj1's
+        // frames over the already-applied pages, then adopts obj2's.
+        fx.store.corrupt(&seg_key, orig);
+        let out2 = run(&b1_deps(&fx, cfg(4)), &ins);
+        assert!(out2[0].result.is_ok(), "retry: {:?}", out2[0].result);
+        assert!(
+            !crate::do_snapshot::sibling_replay_pending_file(&fx.scope).exists(),
+            "marker cleared after the successful retry replay"
+        );
+        for db in [&db1, &db2] {
+            assert_eq!(get_val(db, "a").as_deref(), Some("1"), "{}", db.display());
+            assert_eq!(
+                get_val(db, "b").as_deref(),
+                Some("2"),
+                "{}: committed tail present, not lost",
+                db.display()
+            );
+            let c = rusqlite::Connection::open(db).unwrap();
+            let rows: i64 = c
+                .query_row("SELECT COUNT(*) FROM t", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(
+                rows,
+                2,
+                "{}: exactly the two committed rows, no duplicates",
+                db.display()
+            );
+            assert_eq!(
+                c.query_row("PRAGMA integrity_check", [], |r| r.get::<_, String>(0))
+                    .unwrap(),
+                "ok",
+                "{}: integrity_check passes after re-apply",
+                db.display()
+            );
+        }
+    }
+
     /// Store wrapper: forwards to `MemoryStore`; `get` panics once the
     /// per-key call count reaches `panic_at` — used to fault the
     /// record read AFTER acquire/reaffirm (B2 panic-leak path).
@@ -3540,6 +3699,80 @@ mod tests {
         assert_eq!(get_val(&db, "b").as_deref(), Some("2"));
     }
 
+    /// #447: the phase-2 seq-label read is not decoration — label 0
+    /// means "genesis", whose segments are never adoptable. A failed
+    /// read must fail the class closed (rolling the claim back) rather
+    /// than silently starting a genesis stream that loses the class's
+    /// committed chain.
+    #[test]
+    fn issue447_phase2_label_read_failure_fails_closed() {
+        let dir = pipe_dir("p2-label-fail");
+        let tenant_dir = dir.join("do-t");
+        let class_key = "a".repeat(64);
+        let class_dir = tenant_dir.join("w").join(&class_key);
+        std::fs::create_dir_all(&class_dir).unwrap();
+        let base: std::sync::Arc<dyn ObjectStore> =
+            std::sync::Arc::new(of_objstore::MemoryStore::new());
+        let placement = ManifestDoPlacement::new(base.clone(), "cell-a", 60_000, 1_000);
+        let scope = PlacementScope {
+            tenant: "t".into(),
+            worker: "w".into(),
+            class_key: class_key.clone(),
+            class_dir,
+        };
+        let epoch = placement.acquire(&scope).unwrap().epoch;
+        let store: std::sync::Arc<dyn ObjectStore> = std::sync::Arc::new(FailingGetStore {
+            inner: base,
+            needle: crate::do_placement_store::placement_key(&class_key),
+        });
+        let snap_placement = ManifestDoPlacement::new(store.clone(), "cell-a", 60_000, 1_000);
+        let wal = DoWalReplicator::new(
+            wal_cfg(),
+            store.clone(),
+            dir.join("wtmp"),
+            std::sync::Arc::new(|| 1_000_000u64),
+        );
+        let deps = PipeDeps {
+            tenant: "t",
+            tenant_dir: &tenant_dir,
+            placement: &placement,
+            snap: Some(SnapView {
+                store: &store,
+                placement: &snap_placement,
+                wal: Some(&wal),
+            }),
+            cfg: cfg(1),
+            t0: Instant::now(),
+        };
+        let p1 = Phase1Out {
+            acquired: Some(PlacementLease {
+                epoch,
+                expires_at_ms: u64::MAX / 2,
+            }),
+            carried: false,
+            stale_tail_epoch: None,
+            writer_epoch_before_claim: None,
+            result: Ok(()),
+        };
+        let abort = AtomicBool::new(false);
+        let input = PipeIn {
+            scope,
+            carry: Carry::None,
+            transfer_src: None,
+        };
+        let out = phase_two(&deps, &input, &p1, &abort);
+        assert!(out.claimed, "the claim landed before the label read");
+        assert!(
+            matches!(out.result, Err(PipeFail::Restore(_))),
+            "label read failure must fail closed, not report label 0: {:?}",
+            out.result
+        );
+        assert!(
+            abort.load(AOrd::SeqCst),
+            "sibling classes must stop starting work"
+        );
+    }
+
     /// No-WAL deps over the same fixture — the shape of a host that
     /// runs periodic snapshots only.
     fn b1_deps_no_wal(fx: &B1Fx, cfg: PipeCfg) -> PipeDeps<'_> {
@@ -3717,6 +3950,189 @@ mod tests {
                     .to_string_lossy()
                     .contains(".replaced-bak")),
             "no replace happened, so no backup was created"
+        );
+    }
+
+    /// Issue #441 lineage builder: writer X (epoch 1) commits the
+    /// snapshot (seq 42) and keeps post-snapshot commits ('b', 'c') in
+    /// its cleanly-closed local dir, stamped epoch 1. Writer Y then
+    /// takes epoch 2, claims `writer_epoch`, restores the X snapshot
+    /// into its own dir and commits 'y' there — but NEVER commits a
+    /// snapshot of its own, then releases. The record is left at
+    /// snapshot `{epoch: 1, seq: 42}` with `writer_epoch: 2`; the
+    /// fixture's scope is X's returning local dir.
+    fn xyx_lineage_fixture(tag: &str) -> B1Fx {
+        let fx = b1_fixture_mode(tag, B1End::ClosedNewer);
+        assert_eq!(fx.epoch.0, 1, "precondition: X is epoch 1");
+        crate::do_snapshot::mark_local_dir_epoch(&fx.scope, 1).unwrap();
+        let rec = fx.placement.record(&fx.scope).unwrap().unwrap();
+        let snap = rec.snapshot.clone().expect("X baseline");
+        assert_eq!((snap.epoch, snap.seq), (1, 42));
+        assert_eq!(rec.writer_epoch, 1);
+
+        // X releases; Y acquires epoch 2 and claims the writer role.
+        fx.placement.fence(&fx.scope, fx.epoch).unwrap();
+        let dir_b = fx.tenant_dir.join("w-b").join(&fx.scope.class_key);
+        let scope_b = PlacementScope {
+            tenant: "t".into(),
+            worker: "w".into(),
+            class_key: fx.scope.class_key.clone(),
+            class_dir: dir_b.clone(),
+        };
+        let lease_b = fx.placement.acquire(&scope_b).unwrap();
+        assert_eq!(lease_b.epoch.0, 2);
+        fx.placement.claim_writer(&scope_b, lease_b.epoch).unwrap();
+        assert!(
+            crate::do_snapshot::restore_snapshot(&fx.dyn_store, &snap, &scope_b, false, None)
+                .unwrap(),
+            "Y restores the X baseline into its own dir"
+        );
+        let conn_b = mk_db(&dir_b, "obj1");
+        put(&conn_b, "y", "99");
+        conn_b.close().ok();
+        crate::do_snapshot::mark_local_dir_epoch(&scope_b, 2).unwrap();
+        // Y releases WITHOUT committing a snapshot: the record still
+        // names X's baseline, but `writer_epoch` is now Y.
+        fx.placement.fence(&scope_b, lease_b.epoch).unwrap();
+        let rec = fx.placement.record(&fx.scope).unwrap().unwrap();
+        assert_eq!(rec.writer_epoch, 2, "precondition: Y is the last writer");
+        assert_eq!(
+            (
+                rec.snapshot.as_ref().unwrap().epoch,
+                rec.snapshot.as_ref().unwrap().seq
+            ),
+            (1, 42),
+            "precondition: Y never committed a snapshot"
+        );
+        fx
+    }
+
+    /// Issue #441: X->Y->X. Holder X returns with its cleanly-closed
+    /// dir, which is NEWER than the X snapshot (post-snapshot commits
+    /// 'b'/'c') but stamped epoch 1, while the record's last writer is
+    /// Y (epoch 2). The `local_epoch < snapshot_epoch` hint alone
+    /// misses this (1 == 1), so pre-fix the switch kept X's divergent
+    /// dir as "local wins" and silently served a pre-Y state — Y's
+    /// acknowledged commit is absent and nothing says so. The switch
+    /// must instead fail closed on the ambiguous provenance (healthy
+    /// divergent bytes stamped before the last writer cannot be
+    /// proven to include that writer's commits), leaving every byte
+    /// and the writer stamp untouched for operator recovery. Note
+    /// the dir is NOT replaced by the snapshot either: that would
+    /// destroy X's post-snapshot commits and still drop Y (I1).
+    #[test]
+    fn writer_lineage_x_y_x_newer_returning_dir_fails_closed() {
+        let fx = xyx_lineage_fixture("xyx-returning");
+        let db = fx.scope.class_dir.join("obj1.sqlite");
+        let before = std::fs::read(&db).unwrap();
+        assert_eq!(
+            crate::do_snapshot::local_dir_epoch(&fx.scope),
+            Some(1),
+            "precondition: returning dir is stamped X (epoch 1), before writer Y (epoch 2)"
+        );
+        assert_eq!(
+            get_val(&db, "c").as_deref(),
+            Some("3"),
+            "X-era dir is Newer"
+        );
+
+        let ins = vec![PipeIn {
+            scope: fx.scope.clone(),
+            carry: Carry::None,
+            transfer_src: None,
+        }];
+        let out = run(&b1_deps(&fx, cfg(4)), &ins);
+        match &out[0].result {
+            Err(PipeFail::Restore(detail)) => assert!(
+                detail.contains("ambiguous local data"),
+                "must fail closed as ambiguous local data, not launch: {detail}"
+            ),
+            other => panic!("X->Y->X returning Newer dir must fail closed: {other:?}"),
+        }
+        assert_eq!(
+            std::fs::read(&db).unwrap(),
+            before,
+            "ambiguous dir is never replaced or served-modified"
+        );
+        assert_eq!(get_val(&db, "a").as_deref(), Some("1"));
+        assert_eq!(get_val(&db, "b").as_deref(), Some("2"));
+        assert_eq!(get_val(&db, "c").as_deref(), Some("3"));
+        assert_eq!(get_val(&db, "y"), None, "Y's commit is not in X's dir");
+        assert_eq!(
+            crate::do_snapshot::local_dir_epoch(&fx.scope),
+            Some(1),
+            "failed attempt does not restamp provenance"
+        );
+        let rec = fx.placement.record(&fx.scope).unwrap().unwrap();
+        assert_eq!(
+            rec.writer_epoch, 2,
+            "phase 2 never claims on a failed launch"
+        );
+        assert!(backup_dirs(&fx).is_empty(), "nothing was replaced");
+        assert!(
+            !crate::do_snapshot::sibling_replay_pending_file(&fx.scope).exists(),
+            "no replay marker beside ambiguous data"
+        );
+    }
+
+    /// Issue #441 pinned outcome for a FRESH dir (the documented I1
+    /// drop): with no local dir, the takeover restores X's snapshot
+    /// and `replay_for_restore` vetoes every chain because the
+    /// snapshot epoch (1) != `writer_epoch` (2) — even though X's own
+    /// post-snapshot segment for 'b' sits in the store. Y's commits
+    /// (never anchored by a Y baseline) and that X tail are both
+    /// absent from the served snapshot; this loss is the snapshot
+    /// RPO of an unsnapshotted writer epoch (see
+    /// docs/bindings/durable-objects.md), distinct from the
+    /// returning-divergent-dir case above, which fails closed.
+    #[test]
+    fn writer_lineage_x_y_x_fresh_restore_serves_snapshot_only() {
+        let fx = xyx_lineage_fixture("xyx-fresh");
+        assert!(
+            fx.store.keys().iter().any(|k| {
+                k.contains("/wal/obj1/0000000000000001/000000000000002a/") && k.ends_with(".seg")
+            }),
+            "precondition: X's post-snapshot WAL segment exists in the store"
+        );
+        let dir_c = fx.tenant_dir.join("w-fresh").join(&fx.scope.class_key);
+        std::fs::create_dir_all(dir_c.parent().unwrap()).unwrap();
+        let scope_c = PlacementScope {
+            tenant: "t".into(),
+            worker: "w".into(),
+            class_key: fx.scope.class_key.clone(),
+            class_dir: dir_c,
+        };
+        let ins = vec![PipeIn {
+            scope: scope_c.clone(),
+            carry: Carry::None,
+            transfer_src: None,
+        }];
+        let out = run(&b1_deps(&fx, cfg(4)), &ins);
+        assert!(
+            out[0].result.is_ok(),
+            "fresh restore launches: {:?}",
+            out[0].result
+        );
+        let db = scope_c.class_dir.join("obj1.sqlite");
+        assert_eq!(
+            get_val(&db, "a").as_deref(),
+            Some("1"),
+            "X snapshot row served"
+        );
+        assert_eq!(
+            get_val(&db, "b"),
+            None,
+            "I1 veto (snap epoch 1 != writer epoch 2) drops the X WAL tail too"
+        );
+        assert_eq!(
+            get_val(&db, "c"),
+            None,
+            "X-era local-only commit not in snapshot"
+        );
+        assert_eq!(
+            get_val(&db, "y"),
+            None,
+            "unsnapshotted Y commit dropped (documented)"
         );
     }
 
@@ -4000,6 +4416,63 @@ mod tests {
         armed: bool,
         hit: bool,
         released: bool,
+    }
+
+    /// `ObjectStore` decorator that fails any `get` whose key contains
+    /// `needle` — injects one stage's read failure without touching
+    /// the rest of the store surface.
+    struct FailingGetStore {
+        inner: std::sync::Arc<dyn ObjectStore>,
+        needle: String,
+    }
+
+    #[async_trait::async_trait]
+    impl ObjectStore for FailingGetStore {
+        async fn get(
+            &self,
+            key: &str,
+        ) -> Result<Option<of_objstore::StoredObject>, of_objstore::StoreError> {
+            if key.contains(&self.needle) {
+                return Err(of_objstore::StoreError::unavailable(
+                    true,
+                    "injected get failure",
+                ));
+            }
+            self.inner.get(key).await
+        }
+        async fn head(
+            &self,
+            key: &str,
+        ) -> Result<Option<of_objstore::ObjectMeta>, of_objstore::StoreError> {
+            self.inner.head(key).await
+        }
+        async fn put_if_none_match(
+            &self,
+            key: &str,
+            body: &[u8],
+        ) -> Result<String, of_objstore::StoreError> {
+            self.inner.put_if_none_match(key, body).await
+        }
+        async fn put_if_match(
+            &self,
+            key: &str,
+            expected: &str,
+            body: &[u8],
+        ) -> Result<String, of_objstore::StoreError> {
+            self.inner.put_if_match(key, expected, body).await
+        }
+        async fn put(&self, key: &str, body: &[u8]) -> Result<String, of_objstore::StoreError> {
+            self.inner.put(key, body).await
+        }
+        async fn list(
+            &self,
+            prefix: &str,
+        ) -> Result<of_objstore::ListPage, of_objstore::StoreError> {
+            self.inner.list(prefix).await
+        }
+        async fn delete(&self, key: &str) -> Result<(), of_objstore::StoreError> {
+            self.inner.delete(key).await
+        }
     }
 
     /// `ObjectStore` decorator that pauses ONE read whose key contains

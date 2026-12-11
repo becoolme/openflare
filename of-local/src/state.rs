@@ -954,6 +954,9 @@ mod tests {
             logs_enabled: true,
             head_sampling_rate_ppm: rate_ppm,
             invocation_logs: true,
+            request_body_capture: false,
+            request_body_max_bytes: None,
+            request_body_mask_contact: true,
             traffic_analytics: None,
         }
     }

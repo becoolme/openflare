@@ -11,6 +11,11 @@
 //! `/v1/queue/dispatch`; identity is resolved through the serving tenant's
 //! `DoStorageView`, never from a path in the request. A class that is not
 //! declared for that worker answers `declared:false` (not a filesystem probe).
+//!
+//! #464: every view also carries `usage` — the host-process-cumulative
+//! DO counters for the queried worker, keyed by DO class name, plus
+//! `processStartedAtMs` so consumers can detect a host restart (which
+//! resets the counters) apart from a generation switch (which does not).
 
 use axum::extract::{Query, State};
 use axum::http::StatusCode;
@@ -67,6 +72,12 @@ pub struct InstancesView {
     /// per-instance SQLite read finished.
     pub truncated: bool,
     pub sampled_at_ms: i64,
+    /// #464: cumulative DO usage for this worker in this host process
+    /// (per class name), with the process start instant. Always
+    /// present; `workers` is empty until the tenant's DO classes
+    /// have been metered.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage: Option<crate::do_usage::DoUsageView>,
 }
 
 /// Request from the cell controller. Shapes are validated before any path is
@@ -225,13 +236,23 @@ fn scan_response(
             .into_response();
     }
     let Some(runtime) = registry.get(&query.tenant_id) else {
-        return Json(empty(&query, false)).into_response();
+        return Json(empty(&query, false, crate::do_usage::DoUsageView::empty())).into_response();
     };
     let Some(view) = runtime.do_storage_view() else {
-        return Json(empty(&query, false)).into_response();
+        return Json(empty(
+            &query,
+            false,
+            runtime.do_usage_view(&query.worker_id),
+        ))
+        .into_response();
     };
     let Some(dir) = view.class_dir(&query.worker_id, &query.class_key) else {
-        return Json(empty(&query, false)).into_response();
+        return Json(empty(
+            &query,
+            false,
+            runtime.do_usage_view(&query.worker_id),
+        ))
+        .into_response();
     };
     // The class dir is assembled from trusted parts, but a filesystem symlink
     // could still point outside the tenant root. Canonicalize both and refuse
@@ -239,7 +260,7 @@ fn scan_response(
     let root = match std::fs::canonicalize(&view.tenant_dir) {
         Ok(root) => root,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            let mut view = empty(&query, true);
+            let mut view = empty(&query, true, runtime.do_usage_view(&query.worker_id));
             if with_workflows {
                 view.workflow_states = Some(Default::default());
                 view.active_instances = None;
@@ -255,7 +276,7 @@ fn scan_response(
     let dir = match std::fs::canonicalize(&dir) {
         Ok(dir) => dir,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            let mut view = empty(&query, true);
+            let mut view = empty(&query, true, runtime.do_usage_view(&query.worker_id));
             if with_workflows {
                 view.workflow_states = Some(Default::default());
                 view.active_instances = None;
@@ -334,6 +355,7 @@ fn scan_response(
             } else {
                 None
             };
+            let usage = runtime.do_usage_view(&query.worker_id);
             Json(InstancesView {
                 active_instances,
                 workflow_states,
@@ -345,6 +367,7 @@ fn scan_response(
                 storage_bytes,
                 truncated,
                 sampled_at_ms: now_ms(),
+                usage: Some(usage),
             })
             .into_response()
         }
@@ -356,7 +379,11 @@ fn scan_response(
     }
 }
 
-fn empty(query: &InstancesQuery, declared: bool) -> InstancesView {
+fn empty(
+    query: &InstancesQuery,
+    declared: bool,
+    usage: crate::do_usage::DoUsageView,
+) -> InstancesView {
     InstancesView {
         active_instances: Some(0),
         workflow_states: None,
@@ -368,6 +395,7 @@ fn empty(query: &InstancesQuery, declared: bool) -> InstancesView {
         storage_bytes: 0,
         truncated: false,
         sampled_at_ms: now_ms(),
+        usage: Some(usage),
     }
 }
 

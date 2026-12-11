@@ -702,6 +702,63 @@ async fn wal_replay_on_baseline_recovers_post_snapshot_commits() {
     conn.close().ok();
 }
 
+/// #450: retrying a replay over frames that were already applied must be
+/// idempotent. SQLite full-page writes make the second apply harmless, but
+/// nothing used to test it; a retry after a partial replay could duplicate or
+/// lose rows if that assumption broke.
+#[tokio::test(flavor = "current_thread")]
+async fn wal_replay_retry_is_idempotent() {
+    let dir = tmpdir("replay-retry");
+    let class_dir = dir.join("cls");
+    std::fs::create_dir_all(&class_dir).unwrap();
+    let conn = mk_db(&class_dir, "obj1");
+    put(&conn, "a", "1");
+    let store: Arc<dyn ObjectStore> = Arc::new(MemoryStore::new());
+    let (_t, clock) = now_cell();
+    let rep = DoWalReplicator::new(cfg(), store.clone(), dir.join("tmp"), clock);
+    let sc = scope(class_dir.clone());
+    rep.start(&sc, 5, 0);
+    rep.tick(&sc.class_key);
+    rep.on_snapshot_begin(&sc.class_key, 42);
+    let baseline_dir = dir.join("baseline-img");
+    img_copy(&class_dir, &baseline_dir, "obj1");
+    rep.on_snapshot_image_taken(&sc.class_key, 42);
+    put(&conn, "b", "2");
+    rep.tick(&sc.class_key);
+    rep.on_snapshot_committed(&sc.class_key, 42);
+    drop(rep);
+
+    let dst = dir.join("takeover");
+    std::fs::create_dir_all(&dst).unwrap();
+    img_restore(&baseline_dir, &dst, "obj1");
+    let snapref = of_host::do_placement_store::SnapRef {
+        manifest_key: "m".into(),
+        epoch: 5,
+        seq: 42,
+        files: 1,
+        bytes: 0,
+        at_ms: 0,
+        kind: of_host::do_placement_store::SnapKind::Periodic,
+    };
+    let first = replay_for_restore(&store, CK, &dst, Some(&snapref), 5, 1 << 30, "team").unwrap();
+    assert!(!first.truncated && !first.epoch_mismatch);
+    assert_eq!(get_val(&dst.join("obj1.sqlite"), "a").as_deref(), Some("1"));
+    assert_eq!(get_val(&dst.join("obj1.sqlite"), "b").as_deref(), Some("2"));
+
+    // A retry may see the same replay-pending marker and no live frames; it
+    // must not duplicate the row or leave a damaged database.
+    let second = replay_for_restore(&store, CK, &dst, Some(&snapref), 5, 1 << 30, "team").unwrap();
+    assert!(!second.truncated && !second.epoch_mismatch);
+    assert_eq!(get_val(&dst.join("obj1.sqlite"), "a").as_deref(), Some("1"));
+    assert_eq!(get_val(&dst.join("obj1.sqlite"), "b").as_deref(), Some("2"));
+    let check = rusqlite::Connection::open(dst.join("obj1.sqlite")).unwrap();
+    let ok: String = check
+        .query_row("PRAGMA integrity_check", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(ok, "ok");
+    conn.close().ok();
+}
+
 // ---------- WAL1-r2 ----------
 
 #[tokio::test(flavor = "current_thread")]

@@ -188,6 +188,29 @@ fn declare_all(r: &Registry) {
         "of_host_waituntil_dropped_total",
         "MIG-12: generations signalled with pending or unknown ctx.waitUntil work, by reason (grace_expired, do_switch_grace_expired, probe_failed, drain_deadline).",
     );
+    // #464: DO usage folded from the wrapper's per-generation probe
+    // counters — cumulative per {tenant, worker, class} for the life
+    // of this process (a host restart resets them; the introspect
+    // view's processStartedAtMs marks the restart). Rows follow
+    // Cloudflare billing semantics: read = SQL rows read + estimated
+    // KV reads; written = SQL rows written + estimated KV writes +
+    // one per setAlarm().
+    r.declare_counter(
+        "of_host_do_rows_read_total",
+        "DO rows read (exact SQL + estimated KV) per tenant/worker/class.",
+    );
+    r.declare_counter(
+        "of_host_do_rows_written_total",
+        "DO rows written (exact SQL + estimated KV + setAlarm rows) per tenant/worker/class.",
+    );
+    r.declare_counter(
+        "of_host_do_requests_total",
+        "DO requests by kind (http, rpc, alarm, wsUpgrade, wsMessagesIn) per tenant/worker/class.",
+    );
+    r.declare_counter(
+        "of_host_do_usage_probe_failures_total",
+        "DO usage probe failures by kind (poll, final) — last-known totals are kept.",
+    );
     r.declare_counter(
         "of_host_runaway_cpu_unavailable_total",
         "Monitor ticks where cpu_seconds was unreadable (signal 1 unprovable, never zero).",
@@ -349,7 +372,11 @@ fn declare_all(r: &Registry) {
     );
     r.declare_counter(
         "of_host_do_wal_uncovered_dbs",
-        "Dbs discovered after the current baseline's anchor — absent          from the image, unadoptable; pulls the next baseline forward.",
+        "Dbs absent from the current image or not tailed at all (nested, non-.sqlite,  over max_dbs) — their RPO is the snapshot interval; pulls the next baseline forward.",
+    );
+    r.declare_counter(
+        "of_host_do_wal_label_read_failures_total",
+        "Phase-2 WAL seq-label record reads that failed — the class fails closed instead of starting a genesis label-0 stream.",
     );
     r.declare_counter(
         "of_host_do_wal_retired_total",

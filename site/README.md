@@ -33,6 +33,10 @@ Cloudflare dashboard do not affect them.
 ## Layout
 
 - `src/pages/index.astro` assembles the page from section components.
+- `src/pages/benchmark.astro` renders the recorded platform benchmark. Its
+  data comes from `src/data/benchmark.json`, which is written by
+  `scripts/bench/platform-bench.sh --publish-site`; do not edit those numbers
+  by hand. The method lives in `docs/benchmark.md`.
 - `src/components/*.astro` hold one section each (hero, request path,
   compatibility, quick start, …). The diagrams are inline SVG.
 - `src/data/content.ts` holds the copy that repeats: request steps, binding

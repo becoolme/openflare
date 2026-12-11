@@ -189,7 +189,9 @@ pub enum HandoffMove {
     Moved,
     /// Destination already has data — the source dir was fenced
     /// provenance; it is renamed aside as `<key>.xfer-quarantine`
-    /// for the stale-sweep to reclaim (never silently dual-served).
+    /// (or the next `<key>.xfer-quarantine.<n>` generation when an
+    /// earlier quarantine of the key is still retained) for the
+    /// stale-sweep to reclaim (never silently dual-served).
     Quarantined,
     /// No local source dir — cross-cell path; the snapshot restore
     /// owns the decision.
@@ -341,11 +343,104 @@ pub fn transfer_baseline_ok(
     }
 }
 
+/// Split `<class_key>.xfer-quarantine<tail>` into its class key and
+/// the tail after the quarantine marker; `None` when the name does
+/// not name a quarantine-related entry at all.
+fn quarantine_prefix_tail(name: &str) -> Option<(&str, &str)> {
+    let (class_key, tail) = name.split_once(QUARANTINE_SUFFIX)?;
+    if class_key.is_empty() {
+        return None;
+    }
+    Some((class_key, tail))
+}
+
+/// `Some((class_key, None))` for the base quarantine name
+/// `<key>.xfer-quarantine`, `Some((class_key, Some(n)))` for a
+/// generation `<key>.xfer-quarantine.<n>`, `None` for anything else
+/// (a `.since` marker, a `-sib-` sibling, an unrelated entry).
+fn quarantine_dir_parts(name: &str) -> Option<(&str, Option<u64>)> {
+    let (class_key, tail) = quarantine_prefix_tail(name)?;
+    if tail.is_empty() {
+        return Some((class_key, None));
+    }
+    let generation = tail.strip_prefix('.')?;
+    if generation.is_empty() || !generation.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    Some((class_key, Some(generation.parse().ok()?)))
+}
+
+/// True for the name of a quarantined class dir: the base
+/// `<key>.xfer-quarantine` or a later generation
+/// `<key>.xfer-quarantine.<n>`. Its `.since` marker and `-sib-`
+/// siblings deliberately do not match; they belong to the parent
+/// entry and are reclaimed with it.
+pub fn is_quarantine_dir_name(name: &str) -> bool {
+    quarantine_dir_parts(name).is_some()
+}
+
+/// The class key a quarantine-related entry name belongs to: the
+/// quarantined dir itself (any generation), its `.since` retention
+/// marker, or one of its `-sib-` siblings. `None` for anything else.
+pub fn quarantine_entry_class_key(name: &str) -> Option<&str> {
+    let name = name.strip_suffix(QUARANTINE_SINCE_SUFFIX).unwrap_or(name);
+    let (class_key, tail) = quarantine_prefix_tail(name)?;
+    if is_quarantine_dir_name(name) {
+        return Some(class_key);
+    }
+    // `<qname>-sib-<sibling>` or `<qname>.<n>-sib-<sibling>`.
+    let after_generation = match tail.strip_prefix('.') {
+        Some(after_dot) => {
+            let digits = after_dot.bytes().take_while(|b| b.is_ascii_digit()).count();
+            if digits == 0 {
+                return None;
+            }
+            &after_dot[digits..]
+        }
+        None => tail,
+    };
+    let sibling = after_generation.strip_prefix("-sib-")?;
+    if sibling.is_empty() {
+        return None;
+    }
+    Some(class_key)
+}
+
+/// Pick the quarantine name for `class_key` in `worker_dir`. The
+/// first quarantine keeps the base `<key>.xfer-quarantine`; once it
+/// exists, each later copy gets `<key>.xfer-quarantine.<n>` with the
+/// smallest free generation, so an earlier quarantine is never
+/// overwritten before its retention window lapses (#444).
+fn next_quarantine_name(worker_dir: &Path, class_key: &str) -> std::io::Result<String> {
+    let base = format!("{class_key}{QUARANTINE_SUFFIX}");
+    let mut base_used = false;
+    let mut max_generation: u64 = 0;
+    for entry in std::fs::read_dir(worker_dir)?.flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        match quarantine_dir_parts(name) {
+            Some((key, generation)) if key == class_key => match generation {
+                None => base_used = true,
+                Some(generation) => max_generation = max_generation.max(generation),
+            },
+            _ => {}
+        }
+    }
+    if !base_used {
+        return Ok(base);
+    }
+    Ok(format!("{base}.{}", max_generation.saturating_add(1)))
+}
+
 /// Move `<tenant>/<src_worker>/<key>` (+ siblings) aside as
-/// `<key>.xfer-quarantine` and stamp the retention marker. Shared by
-/// the dst-wins handoff path AND the supervisor's terminal-fenced
-/// pending path — both mean "this copy is fenced provenance, keep it
-/// for operator recovery, never silently delete".
+/// `<key>.xfer-quarantine` (or `<key>.xfer-quarantine.<n>` when an
+/// earlier quarantine of the same key is still inside its retention
+/// window) and stamp the retention marker. Shared by the dst-wins
+/// handoff path AND the supervisor's terminal-fenced pending path —
+/// both mean "this copy is fenced provenance, keep it for operator
+/// recovery, never silently delete".
 pub fn quarantine_src(
     tenant_dir: &Path,
     src_worker: &str,
@@ -353,22 +448,28 @@ pub fn quarantine_src(
 ) -> Result<(), std::io::Error> {
     let src_dir = tenant_dir.join(src_worker).join(class_key);
     let src_worker_dir = tenant_dir.join(src_worker);
-    let qname = format!("{class_key}{QUARANTINE_SUFFIX}");
+    let siblings: Vec<PathBuf> = sibling_paths(&src_worker_dir, class_key)
+        .into_iter()
+        .filter(|p| p.exists())
+        .collect();
+    if !src_dir.is_dir() && siblings.is_empty() {
+        // Nothing to preserve; do not stamp a phantom generation for
+        // the sweep to carry until retention.
+        return Ok(());
+    }
+    let qname = next_quarantine_name(&src_worker_dir, class_key)?;
     let quarantine = src_worker_dir.join(&qname);
-    let _ = std::fs::remove_dir_all(&quarantine);
     if src_dir.is_dir() {
         std::fs::rename(&src_dir, &quarantine)?;
     }
-    for sib in sibling_paths(&src_worker_dir, class_key) {
-        if sib.exists() {
-            let _ = std::fs::rename(
-                &sib,
-                src_worker_dir.join(format!(
-                    "{qname}-sib-{}",
-                    sib.file_name().and_then(|n| n.to_str()).unwrap_or("x")
-                )),
-            );
-        }
+    for sib in siblings {
+        let _ = std::fs::rename(
+            &sib,
+            src_worker_dir.join(format!(
+                "{qname}-sib-{}",
+                sib.file_name().and_then(|n| n.to_str()).unwrap_or("x")
+            )),
+        );
     }
     mark_quarantine(&src_worker_dir, &qname);
     Ok(())
@@ -416,5 +517,82 @@ fn remove_entry(path: &Path) -> std::io::Result<()> {
         Ok(_) => std::fs::remove_file(path),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Err(e) => Err(e),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const KEY: &str = "a";
+
+    /// The quarantine name contract: the base entry, every later
+    /// generation, and each entry's `.since` marker / `-sib-`
+    /// siblings map to the class key, while unrelated names do not.
+    #[test]
+    fn quarantine_names_map_to_their_class() {
+        let base = format!("{KEY}{QUARANTINE_SUFFIX}");
+        let generation = format!("{base}.2");
+        for dir in [&base, &generation] {
+            assert!(is_quarantine_dir_name(dir), "{dir} is a quarantine dir");
+            assert_eq!(quarantine_entry_class_key(dir), Some(KEY));
+        }
+        for owned in [
+            format!("{base}{QUARANTINE_SINCE_SUFFIX}"),
+            format!("{generation}{QUARANTINE_SINCE_SUFFIX}"),
+            format!("{base}-sib-{KEY}.replaced-bak"),
+            format!("{generation}-sib-{KEY}.replaced-bak.1-1700000000000"),
+        ] {
+            assert!(!is_quarantine_dir_name(&owned), "{owned} is no dir entry");
+            assert_eq!(quarantine_entry_class_key(&owned), Some(KEY));
+        }
+        for unrelated in [
+            format!("{KEY}.replaced-bak"),
+            format!("{KEY}.replaced-bak.1-1700000000000"),
+            format!("{KEY}.lease-epoch"),
+            format!("{KEY}{QUARANTINE_SUFFIX}-sib-"),
+            KEY.to_string(),
+        ] {
+            assert!(!is_quarantine_dir_name(&unrelated));
+            assert_eq!(
+                quarantine_entry_class_key(&unrelated),
+                None,
+                "{unrelated} has no quarantine class key"
+            );
+        }
+    }
+
+    /// The next name is the base until it is taken, then the smallest
+    /// free generation above every existing one. Marker and sibling
+    /// entries never make a generation look occupied.
+    #[test]
+    fn next_quarantine_name_skips_existing_generations() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = format!("{KEY}{QUARANTINE_SUFFIX}");
+        assert_eq!(next_quarantine_name(dir.path(), KEY).unwrap(), base);
+
+        std::fs::create_dir_all(dir.path().join(&base)).unwrap();
+        std::fs::write(
+            dir.path().join(format!("{base}{QUARANTINE_SINCE_SUFFIX}")),
+            b"1",
+        )
+        .unwrap();
+        assert_eq!(
+            next_quarantine_name(dir.path(), KEY).unwrap(),
+            format!("{base}.1")
+        );
+
+        std::fs::create_dir_all(dir.path().join(format!("{base}.1"))).unwrap();
+        std::fs::create_dir_all(dir.path().join(format!("{base}.1-sib-{KEY}.epoch"))).unwrap();
+        assert_eq!(
+            next_quarantine_name(dir.path(), KEY).unwrap(),
+            format!("{base}.2")
+        );
+
+        std::fs::create_dir_all(dir.path().join(format!("{base}.3"))).unwrap();
+        assert_eq!(
+            next_quarantine_name(dir.path(), KEY).unwrap(),
+            format!("{base}.4")
+        );
     }
 }

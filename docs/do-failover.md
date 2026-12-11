@@ -118,8 +118,15 @@ term dominates for small tenants; snapshot size and WAL replay dominate for
 large ones.
 
 RPO = commits newer than the last uploaded WAL segment (about `[doWal]
-tickMs` plus upload time) when A's disk is lost. If A's disk survives and A
-comes back first, nothing is lost.
+tickMs` plus upload time) when A's disk is lost. If the last writer's
+disk survives and that pod comes back first (local stamp ==
+`writer_epoch`), nothing is lost. A pod returning with an older stamp
+and divergent bytes fails closed instead of serving its pre-takeover
+copy (stage 2 stale-dir guarantee). An epoch that never commits a
+snapshot extends the RPO to all of its commits on disk loss, because
+I1 then vetoes WAL replay against the older snapshot epoch (see
+`docs/bindings/durable-objects.md`, "Snapshot, WAL and writer
+lineage").
 
 ## Stages
 
@@ -159,10 +166,14 @@ comes back first, nothing is lost.
      `serving` (assigned pod ready, no failure), `failed` (any other tenant
      failure). Unreachable pods contribute nothing (status stays unknown).
      The status is per owning tenant, not per instance.
-   - of-host stale-dir guarantee (test
-     `returning_pod_with_older_epoch_dir_fails_closed_without_touching_data`):
+   - of-host stale-dir guarantee (tests
+     `returning_pod_with_older_epoch_dir_fails_closed_without_touching_data`
+     and `writer_lineage_x_y_x_newer_returning_dir_fails_closed`):
      a pod whose local class dir is stamped (`<uniqueKey>.lease-epoch`) with an
-     epoch older than the committed snapshot's epoch treats that marker as a
+     epoch older than the committed snapshot's epoch, or older than the
+     record's last writer epoch (lineage X->Y->X where Y never committed a
+     snapshot, so the snapshot comparison alone misses the returning dir),
+     treats that marker as a
      stale-provenance hint, never as permission to destroy the bytes. A damaged
      or byte-identical baseline-shaped dir is restored from the store; a
      healthy divergent dir is ambiguous (the marker write itself may have
@@ -354,6 +365,11 @@ right default. A zero-RPO mode, if added, should be opt-in per class.
   op executor round trip (`cell-controller/src/pod_exclusion.rs` unit tests).
 - Returning pod with an older-epoch local dir is replaced from the store
   (stage 2, `of-host/tests/do_failover.rs`).
+- Writer lineage X->Y->X with Y never committing a snapshot (issue
+  #441, `do_switch_pipeline::tests::writer_lineage_x_y_x_*`): a
+  returning dir stamped before `writer_epoch` with healthy divergent
+  bytes fails closed untouched; a fresh-disk restore serves only the
+  X snapshot (I1 vetoes replay when snapshot epoch != `writer_epoch`).
 - Flapping Pod: cooldown prevents assignment churn (stage 3,
   `pod_auto::tests::flapping_is_bounded_by_cooldown`).
 - `max_excluded` stops a controller partition from excluding the whole cell

@@ -1,0 +1,92 @@
+name: Platform benchmark
+
+# Reproducible one-machine comparison of raw workerd, OpenFlare ingress and
+# Miniflare. The harness and the method live in scripts/bench/platform and
+# docs/benchmark.md. This is deliberately not part of ci.yml and not a
+# required check: benchmarks are noisy and a slow run must not block a merge.
+#
+# Scheduled runs are the record of the platform path over time. Hosted runners
+# are shared virtual machines, so numbers are a baseline, not a capacity plan.
+
+on:
+  schedule:
+    # Weekly, Monday 04:17 UTC, offset from the nightly soak job.
+    - cron: "17 4 * * 1"
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "quick (short smoke) or full (default sample lengths)"
+        type: choice
+        options:
+          - quick
+          - full
+        default: full
+  pull_request:
+    paths:
+      - "scripts/bench/platform/**"
+      - "scripts/bench/platform-bench.sh"
+      - "scripts/test/platform-bench.test.mjs"
+      - "docs/benchmark.md"
+      - "site/src/pages/benchmark.astro"
+      - ".github/workflows/platform-bench.yml"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: platform-bench-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  benchmark:
+    name: workerd, OpenFlare and Miniflare
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    env:
+      CARGO_INCREMENTAL: "0"
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 9.15.3
+      - uses: actions/setup-node@v5
+        with:
+          node-version: "24.22.1"
+
+      - name: Install JavaScript dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Fetch the pinned workerd
+        run: scripts/fetch-workerd.sh --out .ci/workerd
+
+      - name: Build the source runtime binaries
+        run: |
+          cargo build --locked --release \
+            -p of-local -p of-host -p of-provider -p of-sql --bins
+
+      - name: Harness unit tests
+        run: node --test scripts/test/platform-bench.test.mjs
+
+      - name: Run benchmark
+        env:
+          MODE: ${{ github.event_name == 'workflow_dispatch' && inputs.mode || (github.event_name == 'pull_request' && 'quick' || 'full') }}
+        run: |
+          set -euo pipefail
+          args=(--workerd .ci/workerd/workerd --of target/release/of --out bench-results/platform)
+          if [ "$MODE" = "quick" ]; then
+            args+=(--quick)
+          fi
+          scripts/bench/platform-bench.sh "${args[@]}"
+
+      - name: Upload benchmark results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: platform-bench-${{ github.run_id }}
+          path: bench-results/platform/
+          if-no-files-found: ignore
+          retention-days: 90

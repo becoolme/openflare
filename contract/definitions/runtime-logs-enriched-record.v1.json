@@ -42,6 +42,28 @@
       "expectFixture": "runtime-log-record-enriched.json"
     },
     {
+      "id": "outcome-with-request-body",
+      "input": {
+        "kind": "outcome",
+        "invocationId": "inv-2",
+        "meta": {
+          "trigger": "fetch",
+          "method": "POST",
+          "requestBody": {
+            "contentType": "application/json",
+            "size": 33,
+            "truncated": false,
+            "captured": true,
+            "masked": {
+              "key": 1
+            },
+            "body": "{\"password\":\"[REDACTED]\"}"
+          }
+        }
+      },
+      "expect": "meta.requestBody carries the masked capture record; an uncaptured record (captured:false) carries no body or masked fields"
+    },
+    {
       "id": "log-with-fields",
       "input": {
         "kind": "log",

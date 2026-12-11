@@ -37,9 +37,11 @@ pub struct SupervisorParams {
     pub probe_timeout: Duration,
     /// SIGTERM→SIGKILL escalation grace (default 5 s).
     pub kill_grace: Duration,
-    /// Restart backoff bounds `(base, max)` (default 100 ms–5 s).
+    /// Restart backoff bounds `(base, max)` (default 100 ms–30 s);
+    /// delays are full-jitter draws in `[0, min(max, base * 2^n)]`.
     pub backoff: (Duration, Duration),
-    /// Rolling failure window (default 60 s).
+    /// Rolling failure window (default 240 s, sized so
+    /// `fail_threshold * (ready_timeout + backoff_max)` fits inside).
     pub fail_window: Duration,
     /// Failures inside the window that open the circuit (default 5).
     pub fail_threshold: usize,
@@ -102,10 +104,23 @@ pub struct SupervisorParams {
     /// snapshot / desired spec). `None` (default) = feature OFF — the
     /// supervisor behaves byte-for-byte as before.
     pub scale_to_zero: Option<crate::hibernate::ScaleToZero>,
+    /// Issue #401: host-wide cap on concurrent generation LAUNCHES
+    /// (initial boots, crash restarts, generation switches), shared
+    /// by every tenant actor on the host. `None` (default) = uncapped
+    /// (tests/embedders); the production binary always builds one
+    /// from `supervisor.maxConcurrentLaunches`. Scale-to-zero wakes
+    /// keep their own `scale_to_zero.coordinator` cap and are exempt
+    /// here (already admitted there).
+    pub launch_coordinator: Option<Arc<crate::hibernate::LaunchCoordinator>>,
     /// DO failover stage 4a: liveness watchdog for placement leases.
     /// `None` (default) = OFF, the renew path is unchanged. See
     /// [`DoLiveness`].
     pub do_liveness: Option<DoLiveness>,
+    /// #464: interval for polling the active generation's
+    /// `/of/do-usage` aggregate probe and folding the deltas into
+    /// the tenant's cumulative counters (default 30 s). `0` disables
+    /// periodic polling (the final pre-SIGTERM fold still runs).
+    pub do_usage_poll_interval: Duration,
 }
 
 /// DO failover stage 4a (docs/do-failover.md): stop renewing the ACTIVE
@@ -139,8 +154,8 @@ impl Default for SupervisorParams {
             ready_timeout: Duration::from_secs(10),
             probe_timeout: Duration::from_secs(2),
             kill_grace: Duration::from_secs(5),
-            backoff: (Duration::from_millis(100), Duration::from_secs(5)),
-            fail_window: Duration::from_secs(60),
+            backoff: (Duration::from_millis(100), Duration::from_secs(30)),
+            fail_window: Duration::from_secs(240),
             fail_threshold: 5,
             circuit_cooldown: Duration::from_secs(30),
             drain_timeout: Duration::from_secs(30),
@@ -153,7 +168,9 @@ impl Default for SupervisorParams {
             prewarm_ttl: Duration::from_secs(20),
             do_pipeline: crate::do_switch_pipeline::PipeCfg::default(),
             scale_to_zero: None,
+            launch_coordinator: None,
             do_liveness: None,
+            do_usage_poll_interval: Duration::from_secs(30),
         }
     }
 }
@@ -693,6 +710,14 @@ pub struct TenantRuntime {
     /// endpoints may resolve class dirs from (requests are lookup
     /// keys, never path segments).
     do_storage_view: arc_swap::ArcSwapOption<DoStorageView>,
+    /// #464: host-lifetime cumulative DO usage per `{worker, class}`,
+    /// folded from per-generation probe snapshots by the actor
+    /// (deltas only — monotonic within this process; a host restart
+    /// builds a fresh runtime and resets to zero, which consumers
+    /// detect via `DoUsageView::process_started_at_ms`). Survives
+    /// generation switches and hibernation; keyed by worker x class
+    /// name only, never per instance.
+    do_usage: std::sync::Mutex<BTreeMap<(String, String), crate::do_usage::DoUsageCounters>>,
     /// P3c-2-r1: freeze requests from the local migration admin path —
     /// the actor services them on the next loop turn and kills the
     /// writer immediately (a fence without an immediate stop is the
@@ -772,6 +797,7 @@ impl TenantRuntime {
             serving: AtomicBool::new(false),
             last_error: arc_swap::ArcSwapOption::from(None),
             do_storage_view: arc_swap::ArcSwapOption::from(None),
+            do_usage: std::sync::Mutex::new(BTreeMap::new()),
             do_freeze_requests: std::sync::Mutex::new(Vec::new()),
             do_freeze_notify: Notify::new(),
             switch_gate: SwitchGate::default(),
@@ -1205,6 +1231,61 @@ impl TenantRuntime {
     /// (desired-derived, never request-constructed).
     pub fn do_storage_view(&self) -> Option<std::sync::Arc<DoStorageView>> {
         self.do_storage_view.load().clone()
+    }
+
+    /// #464 actor write side: add folded per-generation deltas to
+    /// this tenant's cumulative DO usage and publish the matching
+    /// Prometheus increments. Deltas come from the acting
+    /// generation's [`crate::do_usage::DoUsageTracker`], so every
+    /// counted row/request is added exactly once per process.
+    pub fn record_do_usage_deltas(
+        &self,
+        deltas: &BTreeMap<(String, String), crate::do_usage::DoUsageCounters>,
+    ) {
+        if deltas.is_empty() {
+            return;
+        }
+        {
+            let mut cumulative = self.do_usage.lock().unwrap_or_else(|e| e.into_inner());
+            for (key, delta) in deltas {
+                cumulative.entry(key.clone()).or_default().add(delta);
+            }
+        }
+        crate::do_usage::publish_deltas(&self.tenant_id, deltas);
+    }
+
+    /// #464 read side: cumulative counters for one worker, keyed by
+    /// DO class name (the introspect `usage` view). Empty when the
+    /// worker has not been metered in this process.
+    pub fn do_usage_view(&self, worker_id: &str) -> crate::do_usage::DoUsageView {
+        let cumulative = self.do_usage.lock().unwrap_or_else(|e| e.into_inner());
+        let mut workers: BTreeMap<String, BTreeMap<String, crate::do_usage::DoUsageCounters>> =
+            BTreeMap::new();
+        for ((worker, class), counters) in cumulative.iter() {
+            if worker == worker_id {
+                workers
+                    .entry(worker.clone())
+                    .or_default()
+                    .insert(class.clone(), *counters);
+            }
+        }
+        crate::do_usage::DoUsageView {
+            process_started_at_ms: crate::do_usage::process_started_at_ms(),
+            workers,
+        }
+    }
+
+    /// #464: cumulative counters for one `{worker, class}` (`None`
+    /// when never metered in this process).
+    pub fn do_usage_counters(
+        &self,
+        worker_id: &str,
+        class_name: &str,
+    ) -> Option<crate::do_usage::DoUsageCounters> {
+        let cumulative = self.do_usage.lock().unwrap_or_else(|e| e.into_inner());
+        cumulative
+            .get(&(worker_id.to_string(), class_name.to_string()))
+            .copied()
     }
 
     /// P3c-2-r1: request an immediate writer freeze for `class_key`
@@ -1648,6 +1729,11 @@ struct PendingGen {
     /// P3c-2: leases acquired pre-spawn for this attempt; released if
     /// the launch never installs.
     leases: Vec<DoLeaseEntry>,
+    /// #464: this (pending) generation's DO-usage fold baseline —
+    /// rides the PendingGen -> LiveGen chain (including the prewarm
+    /// swap) so counts accrued before install (early-flip traffic)
+    /// fold exactly once after install.
+    do_usage: crate::do_usage::DoUsageTracker,
 }
 
 struct LiveGen {
@@ -1668,6 +1754,10 @@ struct LiveGen {
     work_dir: PathBuf,
     /// P3c-2: this generation's held DO placement leases.
     leases: Vec<DoLeaseEntry>,
+    /// #464: last DO-usage snapshot folded from THIS process —
+    /// moves with the generation into draining so the final
+    /// pre-SIGTERM fold continues the same delta chain.
+    do_usage: crate::do_usage::DoUsageTracker,
 }
 
 /// MIG-12: verdict of one aggregate `of-wu-probe` request — the
@@ -1732,6 +1822,19 @@ struct DrainingGen {
     /// Earliest next probe time — bounds probe rate so the drain
     /// never busy-polls a busy worker.
     wu_next_at: Instant,
+    /// #464: this generation's DO-usage fold baseline (moved from
+    /// the LiveGen at drain entry).
+    do_usage: crate::do_usage::DoUsageTracker,
+    /// #464: the final pre-SIGTERM usage fold has landed (or was
+    /// attempted and failed — last-known totals stand). Seeded
+    /// `true` for generations with no DO storage (nothing to fold);
+    /// the waitUntil probe bundles a usage fetch, so drain waits
+    /// mark this on every verdict.
+    usage_final_done: bool,
+    /// #464: in-flight standalone final usage probe `(seq, sent)` —
+    /// used only on paths that SIGTERM without a waitUntil wait
+    /// (grace disabled). SIGTERM defers until it lands or times out.
+    usage_final_probe: Option<(u64, Instant)>,
 }
 
 /// P3c-2: one held DO placement lease, owned by the generation that
@@ -1813,6 +1916,9 @@ const WARM_WATCH_INTERVAL: Duration = Duration::from_millis(200);
 /// long instead of each starting another launch (bounds relaunch
 /// storms against a tenant that cannot start).
 const WAKE_FAIL_COOLDOWN: Duration = Duration::from_secs(5);
+/// Issue #401: bounded re-check cadence for a launch queued behind
+/// the host-wide launch cap (backstop to the coordinator notify).
+const LAUNCH_ADMISSION_POLL: Duration = Duration::from_millis(100);
 /// Issue #422: an off-actor periodic snapshot flight older than
 /// this is reported as stuck (`outcome="stuck"` metric + warning).
 /// It is not reaped: the blocking upload cannot be cancelled and
@@ -1822,63 +1928,11 @@ const WAKE_FAIL_COOLDOWN: Duration = Duration::from_secs(5);
 /// upload can take minutes, a wedged one must not take forever.
 const DO_SNAP_FLIGHT_TIMEOUT: Duration = Duration::from_secs(600);
 
-/// MIG-12: cap on the bytes the waitUntil probe will buffer.
+/// MIG-12: cap on the bytes the waitUntil probe will buffer. The
+/// framed-request plumbing itself lives in `crate::do_usage`
+/// (`probe_http_get`), shared with the #464 DO-usage probe (which
+/// carries the larger `DO_USAGE_MAX_BYTES` cap).
 const WU_PROBE_MAX_BYTES: usize = 16384;
-
-/// MIG-12: framing state of the (possibly partial) probe response.
-#[derive(Debug, PartialEq, Eq)]
-enum WuProgress {
-    /// Header not complete yet, or no Content-Length (EOF delimits).
-    NeedMore,
-    /// Header + Content-Length body are all buffered; the value is the
-    /// total byte length of the response (trailing bytes ignored).
-    Complete(usize),
-    /// Unsupported / invalid framing — fail closed.
-    Reject,
-}
-
-/// Pure framing check over the bytes read so far. `Transfer-Encoding`
-/// (chunked) is deliberately unsupported — the private probe endpoint
-/// only ever answers with Content-Length — so it is `Reject`, fail
-/// closed. An unparsable, conflicting or over-cap Content-Length is
-/// `Reject` too.
-fn wu_response_progress(buf: &[u8]) -> WuProgress {
-    let Some(head_end) = buf.windows(4).position(|w| w == b"\r\n\r\n") else {
-        return WuProgress::NeedMore;
-    };
-    let head = String::from_utf8_lossy(&buf[..head_end]);
-    let mut content_length: Option<usize> = None;
-    for line in head.lines().skip(1) {
-        let Some((name, value)) = line.split_once(':') else {
-            continue;
-        };
-        let name = name.trim();
-        if name.eq_ignore_ascii_case("transfer-encoding") {
-            return WuProgress::Reject;
-        }
-        if name.eq_ignore_ascii_case("content-length") {
-            let Ok(n) = value.trim().parse::<usize>() else {
-                return WuProgress::Reject;
-            };
-            if content_length.is_some_and(|prev| prev != n) {
-                return WuProgress::Reject;
-            }
-            content_length = Some(n);
-        }
-    }
-    let Some(cl) = content_length else {
-        return WuProgress::NeedMore;
-    };
-    if cl > WU_PROBE_MAX_BYTES {
-        return WuProgress::Reject;
-    }
-    let total = head_end + 4 + cl;
-    if buf.len() >= total {
-        WuProgress::Complete(total)
-    } else {
-        WuProgress::NeedMore
-    }
-}
 
 /// MIG-12: one bounded HTTP GET on the generation's private
 /// `of-wu` socket → `of-wu-probe` aggregate `pending`.
@@ -1887,69 +1941,12 @@ fn wu_response_progress(buf: &[u8]) -> WuProgress {
 /// `spawn_blocking` — the per-call socket timeouts keep it inside
 /// `timeout`.
 fn wu_pending_probe(endpoint: &WorkerEndpoint, timeout: Duration) -> Option<u64> {
-    use std::io::{Read, Write};
-    trait Rw: Read + Write {}
-    impl<T: Read + Write> Rw for T {}
-    let mut s: Box<dyn Rw> = match endpoint {
-        WorkerEndpoint::Unix(path) => {
-            let st = std::os::unix::net::UnixStream::connect(path).ok()?;
-            st.set_read_timeout(Some(timeout)).ok()?;
-            st.set_write_timeout(Some(timeout)).ok()?;
-            Box::new(st)
-        }
-        #[cfg(feature = "dev-stub")]
-        WorkerEndpoint::Tcp(addr) => {
-            let st = std::net::TcpStream::connect_timeout(addr, timeout).ok()?;
-            st.set_read_timeout(Some(timeout)).ok()?;
-            st.set_write_timeout(Some(timeout)).ok()?;
-            Box::new(st)
-        }
-    };
-    s.write_all(
-        format!(
-            "GET {} HTTP/1.1\r\nhost: of-wu-probe\r\nconnection: close\r\n\r\n",
-            of_config::waituntil::PROBE_PATH
-        )
-        .as_bytes(),
-    )
-    .ok()?;
-    // Bounded read. workerd answers with a complete Content-Length
-    // response but does NOT close on `connection: close`, so once the
-    // header + Content-Length bytes are in we stop (never wait for
-    // EOF / the read timeout). Without Content-Length, EOF delimits.
-    // A pathological peer can never grow this past the cap.
-    let mut buf = Vec::with_capacity(4096);
-    let mut chunk = [0u8; 4096];
-    while buf.len() <= WU_PROBE_MAX_BYTES {
-        match wu_response_progress(&buf) {
-            WuProgress::Complete(total) => {
-                buf.truncate(total);
-                break;
-            }
-            WuProgress::Reject => return None,
-            WuProgress::NeedMore => {}
-        }
-        match s.read(&mut chunk) {
-            Ok(0) => break,
-            Ok(n) => buf.extend_from_slice(&chunk[..n]),
-            Err(_) => return None,
-        }
-    }
-    // The last read may have completed (or invalidated) the framing.
-    match wu_response_progress(&buf) {
-        WuProgress::Complete(total) => buf.truncate(total),
-        WuProgress::Reject => return None,
-        WuProgress::NeedMore => {}
-    }
-    let text = String::from_utf8_lossy(&buf);
-    let (head, body) = text.split_once("\r\n\r\n")?;
-    if !head
-        .lines()
-        .next()
-        .is_some_and(|l| l.split_whitespace().nth(1) == Some("200"))
-    {
-        return None;
-    }
+    let body = crate::do_usage::probe_http_get(
+        endpoint,
+        of_config::waituntil::PROBE_PATH,
+        timeout,
+        WU_PROBE_MAX_BYTES,
+    )?;
     #[derive(serde::Deserialize)]
     struct WuReply {
         pending: u64,
@@ -1989,11 +1986,24 @@ enum Ev {
     /// MIG-12: an aggregate waitUntil probe landed off-actor. `seq`
     /// binds the result to the in-flight `wu_probe` slot — a stale
     /// seq (probe re-issued, or the generation already reaped) is
-    /// dropped.
+    /// dropped. #464: `usage` is the same probe round's bundled
+    /// `/of/do-usage` snapshot (`None` when the fetch was skipped or
+    /// failed — last-known totals stand).
     WuProbeResult {
         gen: u64,
         seq: u64,
         verdict: WuVerdict,
+        usage: Option<crate::do_usage::DoUsageSnapshot>,
+    },
+    /// #464: a DO-usage probe landed off-actor. `final_probe` marks
+    /// the pre-SIGTERM fold of a draining generation (bound to its
+    /// `usage_final_probe` slot); otherwise it is the periodic poll
+    /// of the active generation (bound to `do_usage_poll_in_flight`).
+    DoUsageResult {
+        gen: u64,
+        seq: u64,
+        snapshot: Option<crate::do_usage::DoUsageSnapshot>,
+        final_probe: bool,
     },
     /// MIG-9: the bounded `workerd test` preflight finished OFF the
     /// actor thread (spawn_blocking). `seq` binds the verdict to the
@@ -2013,11 +2023,13 @@ enum Ev {
     },
     /// Scale-to-zero: the pre-commit aggregate waitUntil probe of the
     /// serving generation landed off-actor. `seq` binds it to the
-    /// current `HibAttempt` — a stale result is dropped.
+    /// current `HibAttempt` — a stale result is dropped. #464:
+    /// `usage` is the bundled DO-usage snapshot from the same round.
     HibProbeResult {
         gen: u64,
         seq: u64,
         verdict: WuVerdict,
+        usage: Option<crate::do_usage::DoUsageSnapshot>,
     },
     /// Issue #422: a periodic DO snapshot finished OFF the actor
     /// (`spawn_blocking` around `upload_snapshot`). `seq` binds the
@@ -2172,18 +2184,10 @@ impl Default for SupervisorDeps {
             gen_counter: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             placement: Arc::new(crate::do_placement::LocalPlacement),
             do_snap: None,
-            jitter: Arc::new(|max| {
-                if max == 0 {
-                    return 0;
-                }
-                // Time-derived jitter — enough to decohere restart storms
-                // across tenants without a crypto RNG dependency.
-                let nanos = std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map(|d| d.subsec_nanos() as u64)
-                    .unwrap_or(0);
-                nanos % (max + 1)
-            }),
+            // Kernel RNG (`/dev/urandom` + decorrelated fallback, see
+            // `backoff::random_below`) — the previous clock-derived
+            // source correlated tenants retrying in the same instant.
+            jitter: Arc::new(crate::backoff::random_below),
             wf_tomb_dir: std::path::PathBuf::new(),
             cache: None,
             ae: None,
@@ -2293,10 +2297,18 @@ pub fn spawn_supervisor(
         do_switch_wait_until_grace: params.do_switch_wait_until_grace,
         switch_hold_budget: params.switch_hold_budget,
         wu_probe_seq: 0,
+        do_usage_poll_interval: params.do_usage_poll_interval,
+        next_do_usage_poll: Instant::now() + params.do_usage_poll_interval,
+        do_usage_seq: 0,
+        do_usage_poll_in_flight: None,
         runaway_window: FailureWindow::new(params.fail_window, params.fail_threshold),
         runaway_breaker_pending: false,
         fenced_log: (None, Duration::from_secs(5)),
         s2z: params.scale_to_zero.clone(),
+        launch_coordinator: params.launch_coordinator.clone(),
+        launch_permit: None,
+        launch_waiting: false,
+        launch_notify: Arc::new(Notify::new()),
         ready_since: Instant::now(),
         hib_next_eval: Instant::now(),
         hib_backoff: Default::default(),
@@ -2361,6 +2373,19 @@ struct Actor {
     /// non-empty and deferred; the reap service re-drives it once
     /// the last dying child is reaped.
     launch_deferred: bool,
+    /// Issue #401: host-wide launch admission (shared across actors
+    /// on one host). `None` = uncapped.
+    launch_coordinator: Option<Arc<crate::hibernate::LaunchCoordinator>>,
+    /// Permit for the in-flight launch attempt, held from admission
+    /// (`start_pending_launch`) until the attempt resolves (install,
+    /// launch failure, or abort) — released in exactly those three
+    /// places (`install_gen`, `on_launch_failed`, `abort_pending`).
+    launch_permit: Option<crate::hibernate::LaunchPermit>,
+    /// The attempt is queued behind the host launch cap; `on_tick`
+    /// (poll cadence in `next_wake`) and `launch_notify` re-drive it.
+    launch_waiting: bool,
+    /// Per-actor notify registered with the launch coordinator queue.
+    launch_notify: Arc<Notify>,
     seq: u64,
     cooldown_until: Option<Instant>,
     half_open: bool,
@@ -2424,6 +2449,15 @@ struct Actor {
     /// separates a stale `Ev::WuProbeResult` from the in-flight probe
     /// registered on the draining generation.
     wu_probe_seq: u64,
+    /// #464: DO-usage polling cadence + scheduling state (see
+    /// `SupervisorParams::do_usage_poll_interval`). The in-flight
+    /// slot binds one periodic poll of the ACTIVE generation; final
+    /// pre-SIGTERM probes bind per-draining-generation slots and
+    /// share the seq counter.
+    do_usage_poll_interval: Duration,
+    next_do_usage_poll: Instant,
+    do_usage_seq: u64,
+    do_usage_poll_in_flight: Option<(u64, u64, Instant)>,
     /// PT1: runaway-kill streak in `fail_window` — a SECOND window,
     /// because `window` resets on every successful Ready and a
     /// kill→reinstall→serve cycle would otherwise never trip the
@@ -2659,6 +2693,11 @@ impl Drop for Actor {
                 .wake
                 .complete_current(Err(crate::hibernate::WakeError::Failed("tenant-gone")));
         }
+        // Issue #401: withdraw a queued launch-admission slot (the
+        // held permit, if any, frees with the field drop below).
+        if let Some(c) = &self.launch_coordinator {
+            c.cancel(&self.tenant_id);
+        }
         if let Some(ctx) = &self.preflight {
             ctx.cancel.store(true, Ordering::SeqCst);
         }
@@ -2770,6 +2809,12 @@ impl Actor {
                 }
                 _ = self.runtime.wake.notify.notified() => {
                     self.service_wake();
+                }
+                // Issue #401: a launch slot may have freed — re-drive
+                // a queued launch (the tick poll in `next_wake` is the
+                // backstop if this notification races the select).
+                _ = self.launch_notify.notified() => {
+                    self.drive_queued_launch();
                 }
                 _ = self.runtime.do_freeze_notify.notified() => {
                     self.service_do_freeze();
@@ -2966,8 +3011,103 @@ impl Actor {
         }
     }
 
-    fn jitter(&self) -> u64 {
-        (self.deps.jitter)(1_000)
+    /// Issue #401: next restart delay with FULL jitter proportional
+    /// to the current ceiling — the draw bound is this attempt's
+    /// ceiling (`[0, min(max, base * 2^n)]` ms), not a fixed 1 s
+    /// additive window. The injected source answers `0..=max`.
+    fn next_backoff_delay(&mut self) -> Duration {
+        let ceiling_ms = self.backoff.ceiling().as_millis().min(u64::MAX as u128) as u64;
+        let draw = (self.deps.jitter)(ceiling_ms);
+        self.backoff.next_delay(draw)
+    }
+
+    /// Issue #401: host-wide launch admission. `true` = the caller
+    /// may proceed with the launch attempt (permit held in
+    /// `launch_permit`, or already admitted via a wake permit, or no
+    /// coordinator configured). `false` = queued behind the cap; the
+    /// attempt retries from `on_tick`/`launch_notify`.
+    fn admit_launch(&mut self) -> bool {
+        use crate::hibernate::LaunchAdmission;
+        if self.launch_permit.is_some()
+            || self.wake_run.as_ref().is_some_and(|w| w.permit.is_some())
+        {
+            self.launch_waiting = false;
+            return true;
+        }
+        let Some(coord) = self.launch_coordinator.clone() else {
+            return true;
+        };
+        match coord.request(&self.tenant_id, &self.launch_notify) {
+            LaunchAdmission::Granted(permit) => {
+                self.launch_permit = Some(permit);
+                self.launch_waiting = false;
+                crate::metrics::registry().inc(
+                    "of_host_launch_admission_total",
+                    &[("outcome", "granted")],
+                    1.0,
+                );
+                true
+            }
+            // Rejected (finite queue full) waits exactly like Queued:
+            // a launch has no caller deadline to fail — only wakes do.
+            LaunchAdmission::Queued | LaunchAdmission::Rejected => {
+                if !self.launch_waiting {
+                    crate::metrics::registry().inc(
+                        "of_host_launch_admission_total",
+                        &[("outcome", "queued")],
+                        1.0,
+                    );
+                    tracing::info!(
+                        tenant = %self.tenant_id,
+                        active = coord.active(),
+                        queued = coord.queued(),
+                        "launch queued behind host-wide launch cap"
+                    );
+                }
+                self.launch_waiting = true;
+                false
+            }
+        }
+    }
+
+    /// Release the launch permit (attempt resolved: installed,
+    /// failed, or aborted). Dropping notifies the queue head.
+    fn release_launch_permit(&mut self) {
+        self.launch_permit = None;
+    }
+
+    /// Issue #401: re-drive a launch queued behind the host cap ONLY
+    /// from states that own a launch, and only once no backoff retry
+    /// is still counting down (a crash while a switch was queued
+    /// arms `retry_at`; the tick retry branch owns that relaunch).
+    /// `CircuitOpen` keeps its queue slot for the cooldown-end
+    /// driver; asleep/draining states abandon it — their owning
+    /// drivers (wake, drain) never launch from this path.
+    fn drive_queued_launch(&mut self) {
+        if !self.launch_waiting {
+            return;
+        }
+        match self.state {
+            TenantState::Starting
+            | TenantState::Ready
+            | TenantState::SwitchFailed
+            | TenantState::Waking => {
+                let now = Instant::now();
+                if self.retry_at.is_none_or(|t| now >= t) {
+                    self.start_pending_launch(false);
+                }
+            }
+            TenantState::CircuitOpen | TenantState::Crashed => {}
+            TenantState::Hibernating
+            | TenantState::Hibernated
+            | TenantState::Draining
+            | TenantState::Stopped => {
+                self.launch_waiting = false;
+                if let Some(c) = &self.launch_coordinator {
+                    c.cancel(&self.tenant_id);
+                }
+            }
+        }
     }
 
     // ---- commands ----
@@ -3360,14 +3500,30 @@ impl Actor {
             Ev::Exited { id } => self.on_exited(id),
             Ev::ProbeResult { gen, seq, ok } => self.on_probe_result(gen, seq, ok),
             Ev::LiveProbeResult { gen, seq, ok } => self.on_live_probe_result(gen, seq, ok),
-            Ev::WuProbeResult { gen, seq, verdict } => self.on_wu_probe_result(gen, seq, verdict),
+            Ev::WuProbeResult {
+                gen,
+                seq,
+                verdict,
+                usage,
+            } => self.on_wu_probe_result(gen, seq, verdict, usage),
+            Ev::DoUsageResult {
+                gen,
+                seq,
+                snapshot,
+                final_probe,
+            } => self.on_do_usage_result(gen, seq, snapshot, final_probe),
             Ev::PreflightDone {
                 seq,
                 result,
                 elapsed_ms,
             } => self.on_preflight_done(seq, result, elapsed_ms),
             Ev::PrewarmDone { seq, result } => self.on_prewarm_done(seq, result),
-            Ev::HibProbeResult { gen, seq, verdict } => self.on_hib_probe_result(gen, seq, verdict),
+            Ev::HibProbeResult {
+                gen,
+                seq,
+                verdict,
+                usage,
+            } => self.on_hib_probe_result(gen, seq, verdict, usage),
             Ev::DoSnapDone {
                 seq,
                 class_key,
@@ -3667,6 +3823,9 @@ impl Actor {
     }
 
     fn install_gen(&mut self, gen: PendingGen, launched_for: &str) {
+        // Issue #401: the attempt resolved (installed below, or
+        // killed as unwanted) — free its launch slot either way.
+        self.release_launch_permit();
         // Wanted iff the CURRENT desired still equals the desired this
         // attempt was launched for — a retry's reassembled spec may
         // carry a different stamp than `desired_spec` (T13/H2).
@@ -3717,6 +3876,7 @@ impl Actor {
             _control: gen.control,
             work_dir,
             leases: gen.leases,
+            do_usage: gen.do_usage,
         };
         let had_old = self.active.is_some();
         // #433: publish the new routes BEFORE the old generation's slots
@@ -3861,6 +4021,17 @@ impl Actor {
         self.ready_since = Instant::now();
         self.hib_next_eval = Instant::now();
         self.hib_backoff.reset();
+        // #464: fold this generation's probe counters on the next
+        // tick (the tracker baseline is zero, so counts accrued
+        // pre-install — early-flip warm traffic — fold in full),
+        // then on the periodic poll cadence.
+        if self
+            .active
+            .as_ref()
+            .is_some_and(|g| g.spec.waituntil_endpoint.is_some() && g.spec.do_storage.is_some())
+        {
+            self.next_do_usage_poll = Instant::now();
+        }
         self.finish_wake_ok();
         tracing::info!(
             tenant = %self.tenant_id,
@@ -3982,6 +4153,10 @@ impl Actor {
     }
 
     fn on_launch_failed(&mut self, failure: SpawnFailure) {
+        // Issue #401: the attempt resolved — free its launch slot
+        // before any retry/cooldown wait so backing-off tenants do
+        // not hog the host launch cap.
+        self.release_launch_permit();
         let now = Instant::now();
         self.runtime
             .stats
@@ -4119,7 +4294,7 @@ impl Actor {
                 }
                 return;
             }
-            self.retry_at = Some(now + self.backoff.next_delay(self.jitter()));
+            self.retry_at = Some(now + self.next_backoff_delay());
             self.transit(Transition::LaunchFailed);
             match &failure.detail {
                 Some(detail) => tracing::warn!(
@@ -4171,10 +4346,10 @@ impl Actor {
             // land in Crashed with the same backoff retry, which
             // `on_tick` relaunches from.
             self.transit(Transition::Crash);
-            self.retry_at = Some(now + self.backoff.next_delay(self.jitter()));
+            self.retry_at = Some(now + self.next_backoff_delay());
         } else {
             self.transit(Transition::LaunchFailed);
-            self.retry_at = Some(now + self.backoff.next_delay(self.jitter()));
+            self.retry_at = Some(now + self.next_backoff_delay());
         }
     }
 
@@ -4250,7 +4425,7 @@ impl Actor {
                 self.retry_at = Some(if runaway_exit {
                     now
                 } else {
-                    now + self.backoff.next_delay(self.jitter())
+                    now + self.next_backoff_delay()
                 });
                 tracing::warn!(tenant = %self.tenant_id, gen = id, runaway = runaway_exit, "serving generation crashed");
             }
@@ -4352,6 +4527,12 @@ impl Actor {
         // #409: aborted attempts release their leases (and any
         // deferred launch resumes) only once the reap proof lands.
         self.service_dying_pending();
+        // Issue #401: re-drive a launch queued behind the host cap
+        // (poll cadence from `next_wake`; `launch_notify` usually
+        // wins the race, this is the backstop).
+        self.drive_queued_launch();
+        // #464: periodic DO-usage poll of the active generation.
+        self.drive_do_usage_poll(now);
         // Scale-to-zero hooks (all inert while `s2z` is None).
         if self.hib.is_some() {
             self.service_hibernate(now);
@@ -4999,8 +5180,11 @@ impl Actor {
                 // `.since` retention marker — the dir stays until the
                 // configured window lapses (operator recovery), and a
                 // missing/corrupt marker RESTARTS the window rather
-                // than deleting evidence early.
-                if let Some(qbase) = cname.strip_suffix(crate::do_transfer::QUARANTINE_SUFFIX) {
+                // than deleting evidence early. #444: a later
+                // quarantine of the same key is a separate generation
+                // `<key>.xfer-quarantine.<n>` with its own marker, so
+                // each copy expires on its own clock.
+                if crate::do_transfer::is_quarantine_dir_name(cname) {
                     let retention = self
                         .deps
                         .do_snap
@@ -5010,7 +5194,6 @@ impl Actor {
                     let age = crate::do_transfer::quarantine_age_ms(&worker_dir, cname, now_ms);
                     match age {
                         Some(a) if a >= retention => {
-                            let _ = qbase;
                             match crate::do_transfer::expire_quarantine(&worker_dir, cname) {
                                 Ok(()) => {
                                     crate::metrics::registry().inc(
@@ -5281,7 +5464,10 @@ impl Actor {
     fn service_draining(&mut self, now: Instant) {
         // Probes to fire after the loop — `spawn_wu_probe` borrows
         // `self`, which the `&mut self.draining` iteration forbids.
-        let mut probes: Vec<(u64, u64, WorkerEndpoint)> = Vec::new();
+        let mut probes: Vec<(u64, u64, WorkerEndpoint, bool)> = Vec::new();
+        // #464: standalone final usage probes (paths that SIGTERM
+        // without a waitUntil wait), fired after the loop likewise.
+        let mut usage_final_probes: Vec<(u64, u64, WorkerEndpoint)> = Vec::new();
         // MIG-12-r2: hoisted out of the loop — a do_switch
         // generation's waitUntil wait is capped at the smaller
         // do-switch budget (see `effective_wu_grace`); `self` can't be
@@ -5330,6 +5516,38 @@ impl Actor {
                     self.wait_until_grace
                 };
                 if gen.waituntil.is_none() || wu_grace.is_zero() {
+                    // #464: with the waitUntil wait disabled there is
+                    // no bundled usage fetch — fold the final counts
+                    // with one standalone probe before SIGTERM
+                    // (bounded by `probe_timeout`; a failed/timed-out
+                    // probe keeps last-known totals and SIGTERMs).
+                    // Generations without DO storage seeded
+                    // `usage_final_done`, and generations without a
+                    // probe endpoint have nothing to fold — both keep
+                    // the same-turn SIGTERM exactly as before.
+                    if !gen.usage_final_done && gen.waituntil.is_some() {
+                        if let Some((_, sent)) = gen.usage_final_probe {
+                            if now.duration_since(sent) >= self.probe_timeout {
+                                gen.usage_final_done = true;
+                                gen.usage_final_probe = None;
+                            } else {
+                                continue;
+                            }
+                        }
+                        if !gen.usage_final_done {
+                            self.do_usage_seq += 1;
+                            let seq = self.do_usage_seq;
+                            gen.usage_final_probe = Some((seq, now));
+                            usage_final_probes.push((
+                                gen.id,
+                                seq,
+                                gen.waituntil
+                                    .clone()
+                                    .expect("waituntil checked non-empty above"),
+                            ));
+                            continue;
+                        }
+                    }
                     signal_process_group(gen.pid, libc::SIGTERM);
                     if gen.do_switch {
                         crate::metrics::registry().observe(
@@ -5374,6 +5592,37 @@ impl Actor {
                 let grace_deadline = (idle_since + wu_grace).min(gen.deadline);
                 let grace_expired = now >= grace_deadline;
                 if sigterm_clean || probe_failed || grace_expired {
+                    // #464: the verdict that brought us here normally
+                    // carries the bundled final fold
+                    // (`on_wu_probe_result` set `usage_final_done`).
+                    // The exceptions — grace expiring before the
+                    // first verdict lands, or a locally-expired probe
+                    // — SIGTERM through one standalone final probe
+                    // (bounded by `probe_timeout`; the drain deadline
+                    // above still hard-caps the wait).
+                    if !gen.usage_final_done {
+                        if let Some((_, sent)) = gen.usage_final_probe {
+                            if now.duration_since(sent) >= self.probe_timeout {
+                                gen.usage_final_done = true;
+                                gen.usage_final_probe = None;
+                            } else {
+                                continue;
+                            }
+                        }
+                        if !gen.usage_final_done {
+                            self.do_usage_seq += 1;
+                            let seq = self.do_usage_seq;
+                            gen.usage_final_probe = Some((seq, now));
+                            usage_final_probes.push((
+                                gen.id,
+                                seq,
+                                gen.waituntil
+                                    .clone()
+                                    .expect("waituntil checked non-empty above"),
+                            ));
+                            continue;
+                        }
+                    }
                     if probe_failed {
                         Self::note_waituntil_dropped(&self.tenant_id, gen, "probe_failed");
                     } else if grace_expired && !sigterm_clean {
@@ -5420,6 +5669,7 @@ impl Actor {
                         gen.waituntil
                             .clone()
                             .expect("waituntil checked non-empty above"),
+                        gen.had_do_storage,
                     ));
                 }
             } else if now >= gen.sigterm_at.expect("checked") + self.kill_grace
@@ -5433,8 +5683,11 @@ impl Actor {
                 gen.killed = true;
             }
         }
-        for (gen, seq, endpoint) in probes {
-            self.spawn_wu_probe(gen, seq, endpoint);
+        for (gen, seq, endpoint, fetch_usage) in probes {
+            self.spawn_wu_probe(gen, seq, endpoint, fetch_usage);
+        }
+        for (gen, seq, endpoint) in usage_final_probes {
+            self.spawn_do_usage_probe(gen, seq, endpoint, true);
         }
     }
 
@@ -5503,24 +5756,42 @@ impl Actor {
 
     /// MIG-12: fire the bounded aggregate probe off-actor (same model
     /// as the heartbeat probe — spawn_blocking on a fixed timeout,
-    /// result through `Ev::WuProbeResult`).
-    fn spawn_wu_probe(&mut self, gen: u64, seq: u64, endpoint: WorkerEndpoint) {
+    /// result through `Ev::WuProbeResult`). #464: when `fetch_usage`
+    /// is set (the draining generation declares DO storage), the same
+    /// blocking round also fetches `/of/do-usage`, so the verdict
+    /// that SIGTERMs the generation carries the final counters —
+    /// folding them needs no extra drain latency beyond this probe.
+    fn spawn_wu_probe(&mut self, gen: u64, seq: u64, endpoint: WorkerEndpoint, fetch_usage: bool) {
         let tx = self.ev_tx.clone();
         let budget = self.probe_timeout;
         tokio::spawn(async move {
-            let verdict = match tokio::time::timeout(
+            let (verdict, usage) = match tokio::time::timeout(
                 budget,
-                tokio::task::spawn_blocking(move || wu_pending_probe(&endpoint, budget)),
+                tokio::task::spawn_blocking(move || {
+                    let pending = wu_pending_probe(&endpoint, budget);
+                    let usage = if fetch_usage {
+                        crate::do_usage::do_usage_probe(&endpoint, budget)
+                    } else {
+                        None
+                    };
+                    (pending, usage)
+                }),
             )
             .await
             {
-                Ok(Ok(Some(pending))) => WuVerdict::Pending(pending),
+                Ok(Ok((Some(pending), usage))) => (WuVerdict::Pending(pending), usage),
+                Ok(Ok((None, usage))) => (WuVerdict::Failed, usage),
                 // Join error, probe panic, IO error, bad reply —
                 // everything non-Pending is a failed probe (fail
                 // closed, never a hang).
-                _ => WuVerdict::Failed,
+                _ => (WuVerdict::Failed, None),
             };
-            let _ = tx.try_send(Ev::WuProbeResult { gen, seq, verdict });
+            let _ = tx.try_send(Ev::WuProbeResult {
+                gen,
+                seq,
+                verdict,
+                usage,
+            });
         });
     }
 
@@ -5528,7 +5799,17 @@ impl Actor {
     /// accepts it; a stale result never moves a newer generation.
     /// Then re-service draining so `Pending(0)` SIGTERMs in the same
     /// turn rather than waiting out `WU_PROBE_INTERVAL`.
-    fn on_wu_probe_result(&mut self, gen: u64, seq: u64, verdict: WuVerdict) {
+    /// #464: the bundled usage snapshot folds into this generation's
+    /// tracker BEFORE the drain re-services, so a SIGTERM decided
+    /// off this verdict already carries the final counts; failed
+    /// usage fetches keep the last-known totals.
+    fn on_wu_probe_result(
+        &mut self,
+        gen: u64,
+        seq: u64,
+        verdict: WuVerdict,
+        usage: Option<crate::do_usage::DoUsageSnapshot>,
+    ) {
         let now = Instant::now();
         let found = self
             .draining
@@ -5537,12 +5818,166 @@ impl Actor {
         if !found {
             return;
         }
+        let mut deltas: Option<BTreeMap<(String, String), crate::do_usage::DoUsageCounters>> = None;
         if let Some(g) = self.draining.iter_mut().find(|g| g.id == gen) {
             g.wu_probe = None;
             g.wu_last = Some(verdict);
             g.wu_next_at = now + WU_PROBE_INTERVAL;
+            if g.had_do_storage {
+                // Every wu probe round attempts the bundled usage
+                // fetch (see `spawn_wu_probe`), success or failure —
+                // the final pre-SIGTERM fold has landed either way.
+                g.usage_final_done = true;
+                if let Some(snapshot) = &usage {
+                    deltas = Some(g.do_usage.fold(snapshot));
+                }
+            }
+        }
+        if let Some(deltas) = deltas {
+            self.runtime.record_do_usage_deltas(&deltas);
         }
         self.service_draining(now);
+    }
+
+    /// #464: fire one bounded DO-usage probe off-actor (same model
+    /// as `spawn_wu_probe` — `spawn_blocking` on a fixed timeout,
+    /// result through `Ev::DoUsageResult`). `final_probe` marks the
+    /// pre-SIGTERM fold of a draining generation.
+    fn spawn_do_usage_probe(
+        &mut self,
+        gen: u64,
+        seq: u64,
+        endpoint: WorkerEndpoint,
+        final_probe: bool,
+    ) {
+        let tx = self.ev_tx.clone();
+        let budget = self.probe_timeout;
+        tokio::spawn(async move {
+            let snapshot = match tokio::time::timeout(
+                budget,
+                tokio::task::spawn_blocking(move || {
+                    crate::do_usage::do_usage_probe(&endpoint, budget)
+                }),
+            )
+            .await
+            {
+                Ok(Ok(snapshot)) => snapshot,
+                _ => None,
+            };
+            let _ = tx.try_send(Ev::DoUsageResult {
+                gen,
+                seq,
+                snapshot,
+                final_probe,
+            });
+        });
+    }
+
+    /// #464: a usage probe landed. Final probes fold into their
+    /// draining generation and re-service draining so a deferred
+    /// SIGTERM fires in the same turn; periodic polls fold into the
+    /// active generation (or its draining successor — the tracker
+    /// moved with it). A failed probe (`snapshot: None`) keeps
+    /// last-known totals and is counted, never panicked on.
+    fn on_do_usage_result(
+        &mut self,
+        gen: u64,
+        seq: u64,
+        snapshot: Option<crate::do_usage::DoUsageSnapshot>,
+        final_probe: bool,
+    ) {
+        if final_probe {
+            let mut deltas: Option<BTreeMap<(String, String), crate::do_usage::DoUsageCounters>> =
+                None;
+            let found = self.draining.iter_mut().any(|g| {
+                if g.id == gen && matches!(g.usage_final_probe, Some((s, _)) if s == seq) {
+                    g.usage_final_probe = None;
+                    g.usage_final_done = true;
+                    if let Some(snapshot) = &snapshot {
+                        deltas = Some(g.do_usage.fold(snapshot));
+                    }
+                    true
+                } else {
+                    false
+                }
+            });
+            if snapshot.is_none() && found {
+                crate::metrics::registry().inc(
+                    "of_host_do_usage_probe_failures_total",
+                    &[("tenant", &self.tenant_id), ("kind", "final")],
+                    1.0,
+                );
+            }
+            if let Some(deltas) = deltas {
+                self.runtime.record_do_usage_deltas(&deltas);
+            }
+            self.service_draining(Instant::now());
+            return;
+        }
+        let bound = matches!(
+            self.do_usage_poll_in_flight,
+            Some((g, s, _)) if g == gen && s == seq
+        );
+        if !bound {
+            return; // stale poll (superseded or expired) — dropped
+        }
+        self.do_usage_poll_in_flight = None;
+        let Some(snapshot) = &snapshot else {
+            crate::metrics::registry().inc(
+                "of_host_do_usage_probe_failures_total",
+                &[("tenant", &self.tenant_id), ("kind", "poll")],
+                1.0,
+            );
+            return;
+        };
+        let mut deltas: Option<BTreeMap<(String, String), crate::do_usage::DoUsageCounters>> = None;
+        if let Some(active) = self.active.as_mut().filter(|g| g.id == gen) {
+            deltas = Some(active.do_usage.fold(snapshot));
+        } else if let Some(g) = self.draining.iter_mut().find(|g| g.id == gen) {
+            // The generation entered draining while the poll was in
+            // flight; its tracker moved with it, so the fold is the
+            // same delta chain (the final fold will refetch anyway).
+            deltas = Some(g.do_usage.fold(snapshot));
+        }
+        if let Some(deltas) = deltas {
+            self.runtime.record_do_usage_deltas(&deltas);
+        }
+    }
+
+    /// #464: periodic DO-usage poll of the ACTIVE generation —
+    /// driven from `on_tick`, gated on the poll interval, one probe
+    /// in flight at a time (an expired slot frees without a result:
+    /// the stale result is dropped by seq). Generations without DO
+    /// storage have no counters and are never polled.
+    fn drive_do_usage_poll(&mut self, now: Instant) {
+        if self.do_usage_poll_interval.is_zero() {
+            return;
+        }
+        if let Some((_, _, sent)) = self.do_usage_poll_in_flight {
+            // The spawn wrapper always answers within `probe_timeout`
+            // unless its `try_send` was dropped on a full channel;
+            // expire the slot so polling never wedges shut.
+            let expiry = self.probe_timeout * 2 + Duration::from_secs(1);
+            if now.duration_since(sent) >= expiry {
+                self.do_usage_poll_in_flight = None;
+            }
+        }
+        if self.do_usage_poll_in_flight.is_some() || now < self.next_do_usage_poll {
+            return;
+        }
+        let Some(active) = &self.active else { return };
+        if active.spec.do_storage.is_none() {
+            return;
+        }
+        let Some(endpoint) = active.spec.waituntil_endpoint.clone() else {
+            return;
+        };
+        let gen = active.id;
+        self.do_usage_seq += 1;
+        let seq = self.do_usage_seq;
+        self.do_usage_poll_in_flight = Some((gen, seq, now));
+        self.next_do_usage_poll = now + self.do_usage_poll_interval;
+        self.spawn_do_usage_probe(gen, seq, endpoint, false);
     }
 
     fn check_stopped(&mut self) {
@@ -5570,6 +6005,26 @@ impl Actor {
             }
         };
         consider(self.next_monitor);
+        // Issue #401: while queued behind the host launch cap, poll
+        // admission at a bounded cadence (the coordinator notify is
+        // the fast path; this guarantees progress if it races).
+        if self.launch_waiting {
+            consider(Instant::now() + LAUNCH_ADMISSION_POLL);
+        }
+        // #464: the periodic DO-usage poll must wake the actor on
+        // its own cadence (the monitor interval can be larger);
+        // an in-flight poll's expiry wake frees a wedged slot.
+        if !self.do_usage_poll_interval.is_zero()
+            && self
+                .active
+                .as_ref()
+                .is_some_and(|g| g.spec.waituntil_endpoint.is_some() && g.spec.do_storage.is_some())
+        {
+            consider(self.next_do_usage_poll);
+        }
+        if let Some((_, _, sent)) = self.do_usage_poll_in_flight {
+            consider(sent + self.probe_timeout * 2 + Duration::from_secs(1));
+        }
         // #409: poll the reap proof at the warm-watch cadence while
         // an aborted child is still dying (bounded by the reap
         // service's own timeout, so this never spins forever).
@@ -5622,6 +6077,12 @@ impl Actor {
                 continue;
             }
             consider(gen.deadline);
+            // #464: a deferred SIGTERM waits on the final usage
+            // probe — wake at its timeout so the drain resolves to
+            // SIGTERM (last-known totals) instead of hanging.
+            if let Some((_, sent)) = gen.usage_final_probe {
+                consider(sent + self.probe_timeout);
+            }
             match gen.sigterm_at {
                 Some(t) => consider(t + self.kill_grace),
                 None => {
@@ -5679,6 +6140,12 @@ impl Actor {
         if let Some(s) = &self.s2z {
             s.coordinator.cancel(&self.tenant_id);
         }
+        // Issue #401: a draining tenant never launches again — leave
+        // the admission queue (the held permit frees via abort below).
+        self.launch_waiting = false;
+        if let Some(c) = &self.launch_coordinator {
+            c.cancel(&self.tenant_id);
+        }
         self.finish_wake_err(crate::hibernate::WakeError::Failed("tenant-draining"));
         self.desired_spec = None;
         self.retry_at = None;
@@ -5701,6 +6168,9 @@ impl Actor {
     }
 
     fn abort_pending(&mut self) {
+        // Issue #401: the aborted attempt frees its launch slot now;
+        // a superseding launch re-admits through `admit_launch`.
+        self.release_launch_permit();
         // MIG-9: an in-flight preflight is NOT a JoinHandle abort —
         // spawn_blocking ignores it once running. Flip the cancel flag
         // instead: the check's wait loop group-kills + reaps the child
@@ -5898,6 +6368,15 @@ impl Actor {
         let Some(desired_spec) = self.desired_spec.clone() else {
             return;
         };
+        // Issue #401: every launch cause (initial boot, crash
+        // restart, switch, half-open retry) passes the host-wide
+        // launch cap here — before preflight, DO placement and spawn.
+        // Queued attempts re-drive from `on_tick`/`launch_notify`.
+        // Wake launches already hold a wake-coordinator permit and
+        // are exempt inside `admit_launch`.
+        if !self.admit_launch() {
+            return;
+        }
         // MIG-4/MIG-9: initial attempt = the full desired, or the
         // reduced re-assembly when exclusions are already recorded
         // (identical to the old launch_attempt_spec prelude).
@@ -8517,6 +8996,9 @@ impl Actor {
             wu_probe: None,
             wu_last: None,
             wu_next_at: now,
+            do_usage: gen.do_usage,
+            usage_final_done: gen.spec.do_storage.is_none(),
+            usage_final_probe: None,
         });
     }
 
@@ -8783,7 +9265,8 @@ impl Actor {
                 if let Some(a) = self.hib.as_mut() {
                     a.wu = HibWu::InFlight { seq };
                 }
-                self.spawn_hib_probe(gen_id, seq, endpoint);
+                let fetch_usage = gen.spec.do_storage.is_some();
+                self.spawn_hib_probe(gen_id, seq, endpoint, fetch_usage);
             }
             HibWu::InFlight { .. } => {
                 if now >= deadline {
@@ -8908,30 +9391,63 @@ impl Actor {
         }
     }
 
-    fn spawn_hib_probe(&mut self, gen: u64, seq: u64, endpoint: WorkerEndpoint) {
+    fn spawn_hib_probe(&mut self, gen: u64, seq: u64, endpoint: WorkerEndpoint, fetch_usage: bool) {
         let tx = self.ev_tx.clone();
         let budget = self.probe_timeout;
         tokio::spawn(async move {
-            let verdict = match tokio::time::timeout(
+            let (verdict, usage) = match tokio::time::timeout(
                 budget,
-                tokio::task::spawn_blocking(move || wu_pending_probe(&endpoint, budget)),
+                tokio::task::spawn_blocking(move || {
+                    let pending = wu_pending_probe(&endpoint, budget);
+                    let usage = if fetch_usage {
+                        crate::do_usage::do_usage_probe(&endpoint, budget)
+                    } else {
+                        None
+                    };
+                    (pending, usage)
+                }),
             )
             .await
             {
-                Ok(Ok(Some(pending))) => WuVerdict::Pending(pending),
-                _ => WuVerdict::Failed,
+                Ok(Ok((Some(pending), usage))) => (WuVerdict::Pending(pending), usage),
+                Ok(Ok((None, usage))) => (WuVerdict::Failed, usage),
+                _ => (WuVerdict::Failed, None),
             };
-            let _ = tx.try_send(Ev::HibProbeResult { gen, seq, verdict });
+            let _ = tx.try_send(Ev::HibProbeResult {
+                gen,
+                seq,
+                verdict,
+                usage,
+            });
         });
     }
 
-    fn on_hib_probe_result(&mut self, gen: u64, seq: u64, verdict: WuVerdict) {
+    fn on_hib_probe_result(
+        &mut self,
+        gen: u64,
+        seq: u64,
+        verdict: WuVerdict,
+        usage: Option<crate::do_usage::DoUsageSnapshot>,
+    ) {
         let ok = matches!(
             &self.hib,
             Some(a) if a.gen_id == gen && matches!(a.wu, HibWu::InFlight { seq: s } if s == seq)
         );
         if !ok {
             return;
+        }
+        // #464: fold the bundled snapshot into the serving
+        // generation's tracker before the attempt advances — the
+        // commit path SIGTERMs through `enter_draining`, whose own
+        // probe rounds continue the same delta chain.
+        let mut deltas: Option<BTreeMap<(String, String), crate::do_usage::DoUsageCounters>> = None;
+        if let Some(snapshot) = &usage {
+            if let Some(active) = self.active.as_mut().filter(|g| g.id == gen) {
+                deltas = Some(active.do_usage.fold(snapshot));
+            }
+        }
+        if let Some(deltas) = deltas {
+            self.runtime.record_do_usage_deltas(&deltas);
         }
         if let Some(a) = self.hib.as_mut() {
             a.wu = HibWu::Done(verdict);
@@ -9276,6 +9792,7 @@ async fn launch_one(
         wfops_endpoints: endpoints.wfops,
         cron_endpoints: endpoints.cron,
         leases: Vec::new(),
+        do_usage: Default::default(),
     })
 }
 
@@ -10847,7 +11364,7 @@ impl SupervisorHost {
     /// Host-level purge of one class — object prefix via the ledger,
     /// then the local dir + every sibling marker/lease file naming
     /// that key (`.epoch`, `.lease-epoch`, `.final-snap-pending`,
-    /// `.xfer-quarantine[.since]`, `-sib-*`).
+    /// `.xfer-quarantine[.<generation>][.since]`, `-sib-*`).
     fn purge_absent_class(&mut self, tenant_id: &str, worker_id: &str, class_key: &str) {
         if let Some(purge) = &self.deps.purge {
             purge.queue(tenant_id, worker_id, class_key);
@@ -10870,7 +11387,9 @@ impl SupervisorHost {
                     .unwrap_or(name)
                     .strip_suffix(FINAL_PENDING_SUFFIX)
                     .unwrap_or(name);
-                let owned = crate::do_placement::lease_entry_class_key(base) == class_key
+                let owned = crate::do_transfer::quarantine_entry_class_key(name)
+                    .is_some_and(|k| k == class_key)
+                    || crate::do_placement::lease_entry_class_key(base) == class_key
                     || name.starts_with(&format!("{class_key}-sib-"));
                 if !owned {
                     continue;
@@ -11438,6 +11957,10 @@ mod tests {
             do_switch_wait_until_grace: params.do_switch_wait_until_grace,
             switch_hold_budget: params.switch_hold_budget,
             wu_probe_seq: 0,
+            do_usage_poll_interval: params.do_usage_poll_interval,
+            next_do_usage_poll: Instant::now(),
+            do_usage_seq: 0,
+            do_usage_poll_in_flight: None,
             runaway_window: FailureWindow::new(params.fail_window, params.fail_threshold),
             runaway_breaker_pending: false,
             do_wait_since: None,
@@ -11474,6 +11997,10 @@ mod tests {
             ae_listener: None,
             fenced_log: (None, Duration::from_secs(5)),
             s2z: None,
+            launch_coordinator: params.launch_coordinator.clone(),
+            launch_permit: None,
+            launch_waiting: false,
+            launch_notify: Arc::new(Notify::new()),
             ready_since: Instant::now(),
             hib_next_eval: Instant::now(),
             hib_backoff: Default::default(),
@@ -11487,6 +12014,165 @@ mod tests {
                 .map(crate::hibernate::AutoState::new),
             sleep_until: None,
         }
+    }
+
+    /// Issue #401: the crash/initial launch path is bounded
+    /// host-wide — with a cap of 1, the first tenant's attempt holds
+    /// the only slot, the second tenant queues without spawning, and
+    /// releasing the first attempt (launch failure) admits it. The
+    /// abort path frees the slot the same way.
+    #[tokio::test]
+    async fn launch_admission_caps_concurrent_launches_host_wide() {
+        use crate::hibernate::LaunchCoordinator;
+        let coord = LaunchCoordinator::new(1, usize::MAX);
+        let mk = |tag: &str| {
+            let mut actor = test_actor(SupervisorDeps::default());
+            actor.tenant_id = tag.to_string();
+            actor.launch_coordinator = Some(coord.clone());
+            // Non-capnp config path: no preflight gate, the spawn is
+            // dispatched synchronously into `pending`.
+            let work_dir = actor.desired_spec.as_ref().unwrap().work_dir.clone();
+            actor.desired_spec.as_mut().unwrap().config_path = work_dir.join("config.txt");
+            actor
+        };
+        let mut a = mk("adm-a");
+        let mut b = mk("adm-b");
+
+        a.start_pending_launch(false);
+        assert!(a.launch_permit.is_some(), "first launch admitted");
+        assert!(a.pending.is_some(), "first launch spawned its attempt");
+        assert_eq!(coord.active(), 1);
+
+        b.start_pending_launch(false);
+        assert!(b.launch_permit.is_none(), "second launch not admitted");
+        assert!(b.launch_waiting, "second launch queued behind the cap");
+        assert!(b.pending.is_none(), "queued launch must not spawn");
+        assert_eq!(coord.queued(), 1);
+
+        // The first attempt resolves as failed: slot frees, the
+        // queued tenant is admitted on its next drive.
+        a.on_launch_failed(SpawnFailure {
+            reason: "test",
+            detail: None,
+        });
+        assert!(a.launch_permit.is_none(), "failure releases the slot");
+        assert_eq!(coord.active(), 0);
+        b.start_pending_launch(false);
+        assert!(!b.launch_waiting, "queued launch admitted after release");
+        assert!(b.launch_permit.is_some());
+        assert!(b.pending.is_some(), "admitted launch spawned its attempt");
+        assert_eq!(coord.active(), 1);
+
+        // Abort releases the same slot.
+        b.abort_pending();
+        assert!(b.launch_permit.is_none(), "abort releases the slot");
+        assert_eq!(coord.active(), 0);
+    }
+
+    /// Issue #401: a queued launch must not re-drive once the
+    /// tenant's state has moved on — a crash arming a backoff retry
+    /// or an opened circuit owns the next launch, and an asleep
+    /// tenant abandons its queue slot instead of polling forever.
+    #[tokio::test]
+    async fn queued_launch_redrive_respects_state_and_retry() {
+        use crate::hibernate::LaunchCoordinator;
+        let coord = LaunchCoordinator::new(1, usize::MAX);
+        // Saturate the cap so admission genuinely queues.
+        let _holder = coord.request("other", &Arc::new(Notify::new()));
+        let mut actor = test_actor(SupervisorDeps::default());
+        actor.launch_coordinator = Some(coord.clone());
+        let work_dir = actor.desired_spec.as_ref().unwrap().work_dir.clone();
+        actor.desired_spec.as_mut().unwrap().config_path = work_dir.join("config.txt");
+        actor.start_pending_launch(false);
+        assert!(actor.launch_waiting, "queued behind the cap");
+        assert_eq!(coord.queued(), 1);
+
+        // Backoff retry armed (crash while queued): no early launch.
+        actor.state = TenantState::Crashed;
+        actor.retry_at = Some(Instant::now() + Duration::from_secs(30));
+        actor.drive_queued_launch();
+        assert!(actor.pending.is_none(), "retry countdown must be honored");
+        assert!(actor.launch_waiting, "still queued for the retry driver");
+
+        // Circuit open: slot retained for the cooldown-end driver,
+        // still no launch.
+        actor.state = TenantState::CircuitOpen;
+        actor.retry_at = None;
+        actor.cooldown_until = Some(Instant::now() + Duration::from_secs(30));
+        actor.drive_queued_launch();
+        assert!(
+            actor.pending.is_none(),
+            "circuit-open tenant must not launch"
+        );
+        assert!(actor.launch_waiting, "slot retained across the cooldown");
+
+        // Asleep: abandon the slot (the wake driver re-admits later).
+        actor.state = TenantState::Hibernated;
+        actor.drive_queued_launch();
+        assert!(!actor.launch_waiting, "asleep tenant leaves the queue");
+        assert_eq!(coord.queued(), 0);
+        assert!(actor.pending.is_none());
+    }
+
+    /// Issue #401: a wake launch already admitted by the wake
+    /// coordinator is exempt from the launch coordinator (counted
+    /// there, never double-queued).
+    #[tokio::test]
+    async fn wake_permitted_launch_skips_launch_admission() {
+        use crate::hibernate::{LaunchCoordinator, WakeCoordinator};
+        let coord = LaunchCoordinator::new(1, usize::MAX);
+        let wakes = WakeCoordinator::new(1, 4);
+        let mut actor = test_actor(SupervisorDeps::default());
+        actor.launch_coordinator = Some(coord.clone());
+        // Saturate the launch cap with a foreign permit.
+        let foreign = coord.request("other", &Arc::new(Notify::new()));
+        assert!(matches!(
+            foreign,
+            crate::hibernate::LaunchAdmission::Granted(_)
+        ));
+        let wake_permit = match wakes.request("t", &actor.runtime.wake.notify) {
+            crate::hibernate::WakeAdmission::Granted(p) => p,
+            other => panic!(
+                "wake must be granted: {}",
+                match other {
+                    crate::hibernate::WakeAdmission::Queued => "queued",
+                    crate::hibernate::WakeAdmission::Rejected => "rejected",
+                    crate::hibernate::WakeAdmission::Granted(_) => "granted",
+                }
+            ),
+        };
+        actor.wake_run = Some(WakeRun {
+            flight: 1,
+            source: crate::hibernate::WakeSourceKind::Http,
+            started: Instant::now(),
+            deadline: Instant::now() + Duration::from_secs(30),
+            attempt: 1,
+            permit: Some(wake_permit),
+        });
+        assert!(actor.admit_launch(), "wake-admitted launch proceeds");
+        assert!(actor.launch_permit.is_none(), "no second permit taken");
+        assert_eq!(coord.active(), 1, "only the foreign permit counts");
+    }
+
+    /// Issue #401: the jitter draw bound is the CURRENT backoff
+    /// ceiling (full jitter), not a fixed 1 s window.
+    #[test]
+    fn next_backoff_delay_draws_against_the_current_ceiling() {
+        let seen: Arc<std::sync::Mutex<Vec<u64>>> = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen2 = seen.clone();
+        let deps = SupervisorDeps {
+            jitter: Arc::new(move |max| {
+                seen2.lock().unwrap().push(max);
+                max / 2
+            }),
+            ..Default::default()
+        };
+        let mut actor = test_actor(deps);
+        actor.backoff = RestartBackoff::new(Duration::from_millis(100), Duration::from_secs(30));
+        assert_eq!(actor.next_backoff_delay(), Duration::from_millis(50));
+        assert_eq!(actor.next_backoff_delay(), Duration::from_millis(100));
+        assert_eq!(actor.next_backoff_delay(), Duration::from_millis(200));
+        assert_eq!(*seen.lock().unwrap(), vec![100, 200, 400]);
     }
 
     async fn fake_live_gen(dir: &Path, lease_expiry_ms: u64) -> LiveGen {
@@ -11507,6 +12193,7 @@ mod tests {
                 epoch: PlacementEpoch(1),
                 expires_at_ms: lease_expiry_ms,
             }],
+            do_usage: Default::default(),
         }
     }
 
@@ -11963,6 +12650,9 @@ mod tests {
             wu_last: None,
             wu_probe: None,
             wu_next_at: Instant::now(),
+            do_usage: Default::default(),
+            usage_final_done: false,
+            usage_final_probe: None,
         });
         actor.service_do_leases(Instant::now());
         assert!(
@@ -14986,7 +15676,8 @@ sleep 10
         std::fs::create_dir_all(wdir.join(&keep)).unwrap();
         std::fs::write(wdir.join(&key).join("sqlite.db"), b"data").unwrap();
         // Lease + quarantine siblings naming the class are removed too,
-        // including a rotated recovery-backup generation.
+        // including a rotated recovery-backup generation and a later
+        // transfer-quarantine generation with its marker and sibling.
         std::fs::write(wdir.join(format!("{key}.lease-epoch")), b"1").unwrap();
         std::fs::create_dir_all(wdir.join(format!("{key}.replaced-bak.1-1700000000000"))).unwrap();
         // #446: the tombstoned class's wf dir goes with the class;
@@ -14996,6 +15687,15 @@ sleep 10
             std::fs::create_dir_all(&wf_dir).unwrap();
             std::fs::write(wf_dir.join(format!("{}.json", "c".repeat(64))), b"{}").unwrap();
         }
+        let qgen = wdir.join(format!("{key}.xfer-quarantine.1"));
+        std::fs::create_dir_all(&qgen).unwrap();
+        std::fs::write(qgen.join("sqlite.db"), b"fenced").unwrap();
+        std::fs::write(wdir.join(format!("{key}.xfer-quarantine.1.since")), b"1").unwrap();
+        std::fs::write(
+            wdir.join(format!("{key}.xfer-quarantine.1-sib-{key}.lease-epoch")),
+            b"1",
+        )
+        .unwrap();
         let (mut host, store) = purge_host(&dir);
         host.deps.wf_tomb_dir = dir.join("wf-del");
         for k in [&key, &keep] {
@@ -15018,6 +15718,14 @@ sleep 10
                 .join(format!("{key}.replaced-bak.1-1700000000000"))
                 .exists(),
             "rotated recovery backup purges with its class"
+        );
+        assert!(
+            !qgen.exists()
+                && !wdir.join(format!("{key}.xfer-quarantine.1.since")).exists()
+                && !wdir
+                    .join(format!("{key}.xfer-quarantine.1-sib-{key}.lease-epoch"))
+                    .exists(),
+            "every transfer-quarantine generation purges with its class"
         );
         assert!(wdir.join(&keep).exists(), "sibling class retained");
         assert!(
@@ -15231,15 +15939,24 @@ sleep 10
             "directory sibling follows the quarantine rename"
         );
 
-        // Backdate the retention marker past the configured window.
-        std::fs::write(
-            wdir.join(format!(
-                "{qname}{}",
-                crate::do_transfer::QUARANTINE_SINCE_SUFFIX
-            )),
-            (wall_now_ms() - 60_000).to_string(),
-        )
-        .unwrap();
+        // #444: an earlier quarantine of the same key may already
+        // exist; each generation must expire on its own marker.
+        let qgen = format!("{qname}.1");
+        let gen_dir = wdir.join(&qgen);
+        std::fs::create_dir_all(&gen_dir).unwrap();
+        std::fs::write(gen_dir.join("o1.sqlite"), b"older").unwrap();
+
+        // Backdate the retention markers past the configured window.
+        for name in [&qname, &qgen] {
+            std::fs::write(
+                wdir.join(format!(
+                    "{name}{}",
+                    crate::do_transfer::QUARANTINE_SINCE_SUFFIX
+                )),
+                (wall_now_ms() - 60_000).to_string(),
+            )
+            .unwrap();
+        }
 
         let store: Arc<dyn of_objstore::ObjectStore> = Arc::new(of_objstore::MemoryStore::new());
         let plc = Arc::new(crate::do_placement_store::ManifestDoPlacement::new(
@@ -15269,6 +15986,7 @@ sleep 10
         actor.maybe_sweep_do_dirs();
 
         assert!(!wdir.join(&qname).exists(), "expired quarantine removed");
+        assert!(!wdir.join(&qgen).exists(), "expired generation removed");
         let leftovers: Vec<String> = std::fs::read_dir(&wdir)
             .unwrap()
             .flatten()
@@ -15704,6 +16422,385 @@ sleep 10
         }
     }
 
+    // ---------- #464: DO usage collection ----------
+
+    /// Path-aware aggregate-probe stub: `/of/do-usage` answers the
+    /// mutable usage body, every other path the pending-0 reply.
+    async fn do_usage_tcp_stub(usage_body: Arc<std::sync::Mutex<String>>) -> std::net::SocketAddr {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = l.accept().await {
+                let mut buf = [0u8; 8192];
+                let n = s.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                let body = if req.contains(of_config::waituntil::DO_USAGE_PATH) {
+                    usage_body.lock().unwrap().clone()
+                } else {
+                    "{\"pending\":0,\"failed\":0}".to_string()
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = s.write_all(resp.as_bytes()).await;
+            }
+        });
+        addr
+    }
+
+    /// A spec with a probe endpoint AND declared DO storage (the
+    /// #464 polling gate), for worker `w1`.
+    fn do_usage_spec(dir: &Path, ep: crate::endpoint::WorkerEndpoint) -> TenantLaunchSpec {
+        let mut spec = wu_spec(dir, ep);
+        spec.do_storage = Some(crate::spec::DoStorageSpec {
+            tenant_dir: dir.to_path_buf(),
+            worker_classes: BTreeMap::from([("w1".to_string(), vec!["a".repeat(64)])]),
+            transfer_sources: BTreeMap::new(),
+        });
+        spec
+    }
+
+    /// One `{w1: {class: counters}}` probe body.
+    #[allow(clippy::too_many_arguments)]
+    fn do_usage_body(
+        class: &str,
+        sql_read: u64,
+        sql_written: u64,
+        kv_read: u64,
+        kv_written: u64,
+        delete_all: u64,
+        alarm_rows: u64,
+        http: u64,
+        rpc: u64,
+        alarm: u64,
+        ws_upgrade: u64,
+        ws_messages: u64,
+    ) -> String {
+        format!(
+            "{{\"w1\":{{\"{class}\":{{\"sqlRowsRead\":{sql_read},\"sqlRowsWritten\":{sql_written},\"kvRowsReadEstimated\":{kv_read},\"kvRowsWrittenEstimated\":{kv_written},\"deleteAllCalls\":{delete_all},\"alarmRowsWritten\":{alarm_rows},\"requests\":{{\"http\":{http},\"rpc\":{rpc},\"alarm\":{alarm},\"wsUpgrade\":{ws_upgrade},\"wsMessagesIn\":{ws_messages}}}}}}}}}"
+        )
+    }
+
+    /// Pull the next DoUsageResult the spawned probe delivers (bounded).
+    async fn next_do_usage_ev(actor: &mut Actor) -> Ev {
+        match tokio::time::timeout(Duration::from_secs(5), actor.ev_rx.recv())
+            .await
+            .expect("usage probe event must land")
+            .expect("ev channel open")
+        {
+            ev @ Ev::DoUsageResult { .. } => ev,
+            _ => panic!("expected DoUsageResult"),
+        }
+    }
+
+    fn metered(actor: &Actor, class: &str) -> crate::do_usage::DoUsageCounters {
+        actor
+            .runtime
+            .do_usage_counters("w1", class)
+            .expect("class must be metered")
+    }
+
+    /// End to end at the actor: periodic polls fold deltas, the
+    /// bundled fetch on the SIGTERM-deciding waitUntil verdict folds
+    /// the old generation's final tail, and the new generation folds
+    /// from its own zero baseline — cumulative equals gen1-final +
+    /// gen2, with Prometheus rows following billing composition.
+    #[tokio::test]
+    async fn do_usage_poll_switch_and_final_fold_without_double_count() {
+        let dir = tmpdir("do-usage-poll");
+        let body = Arc::new(std::sync::Mutex::new(do_usage_body(
+            "PollCounter",
+            5,
+            3,
+            4,
+            2,
+            1,
+            1,
+            1,
+            2,
+            0,
+            1,
+            2,
+        )));
+        let addr = do_usage_tcp_stub(body.clone()).await;
+        let mut actor = test_actor(SupervisorDeps::default());
+        let mut gen = fake_live_gen(&dir, wall_now_ms() + 120_000).await;
+        gen.pid = DEAD_PID;
+        gen.spec = Box::new(do_usage_spec(
+            &dir,
+            crate::endpoint::WorkerEndpoint::Tcp(addr),
+        ));
+        actor.active = Some(gen);
+
+        // Poll 1: first snapshot of the generation folds in full.
+        actor.next_do_usage_poll = Instant::now();
+        actor.on_tick();
+        let ev = next_do_usage_ev(&mut actor).await;
+        actor.on_ev(ev);
+        let c = metered(&actor, "PollCounter");
+        assert_eq!((c.sql_rows_read, c.sql_rows_written), (5, 3), "{c:?}");
+
+        // Poll 2: only the delta folds (read 5→9, written 3→6).
+        *body.lock().unwrap() = do_usage_body("PollCounter", 9, 6, 4, 5, 1, 1, 3, 2, 1, 1, 2);
+        actor.next_do_usage_poll = Instant::now();
+        actor.on_tick();
+        let ev = next_do_usage_ev(&mut actor).await;
+        actor.on_ev(ev);
+        let c = metered(&actor, "PollCounter");
+        assert_eq!(
+            (
+                c.sql_rows_read,
+                c.kv_rows_written_estimated,
+                c.requests.http
+            ),
+            (9, 5, 3),
+            "delta fold, not a second full add: {c:?}"
+        );
+
+        // Drain: the waitUntil verdict that SIGTERMs carries the
+        // final tail (read 9→12 …) folded in the same round.
+        *body.lock().unwrap() = do_usage_body("PollCounter", 12, 7, 6, 5, 1, 2, 4, 4, 1, 2, 3);
+        let gen = actor.active.take().expect("gen1 live");
+        actor.enter_draining(gen, Instant::now(), false);
+        assert!(
+            actor.draining[0].sigterm_at.is_none(),
+            "unprobed gen must not SIGTERM yet"
+        );
+        let ev = next_wu_ev(&mut actor).await;
+        actor.on_ev(ev);
+        assert!(
+            actor.draining[0].sigterm_at.is_some(),
+            "pending-0 verdict SIGTERMs"
+        );
+        let c = metered(&actor, "PollCounter");
+        assert_eq!(
+            (c.sql_rows_read, c.sql_rows_written, c.alarm_rows_written),
+            (12, 7, 2),
+            "old generation's final counts survive the drain: {c:?}"
+        );
+
+        // Generation 2 (fresh process counters from zero) folds its
+        // own snapshot on top — no reset, no double count.
+        *body.lock().unwrap() = do_usage_body("PollCounter", 2, 1, 1, 1, 0, 0, 1, 0, 0, 0, 0);
+        let mut gen2 = fake_live_gen(&dir, wall_now_ms() + 120_000).await;
+        gen2.id = 2;
+        gen2.pid = DEAD_PID;
+        gen2.spec = Box::new(do_usage_spec(
+            &dir,
+            crate::endpoint::WorkerEndpoint::Tcp(addr),
+        ));
+        actor.active = Some(gen2);
+        actor.next_do_usage_poll = Instant::now();
+        actor.on_tick();
+        let ev = next_do_usage_ev(&mut actor).await;
+        actor.on_ev(ev);
+        let c = metered(&actor, "PollCounter");
+        assert_eq!(
+            (
+                c.sql_rows_read,
+                c.sql_rows_written,
+                c.kv_rows_read_estimated,
+                c.kv_rows_written_estimated,
+                c.delete_all_calls,
+                c.alarm_rows_written,
+                c.requests.http,
+                c.requests.rpc,
+                c.requests.alarm,
+                c.requests.ws_upgrade,
+                c.requests.ws_messages_in,
+            ),
+            (14, 8, 7, 6, 1, 2, 5, 4, 1, 2, 3),
+            "cumulative = gen1 final + gen2: {c:?}"
+        );
+
+        // Prometheus rows follow billing composition over the whole
+        // sequence: read = (12+6) + (2+1) = 21;
+        // written = (7+5+2) + (1+1+0) = 16.
+        let needle = "class=\"PollCounter\"";
+        assert_eq!(rendered_counter("of_host_do_rows_read_total", needle), 21.0);
+        assert_eq!(
+            rendered_counter("of_host_do_rows_written_total", needle),
+            16.0
+        );
+        assert_eq!(
+            rendered_counter("of_host_do_requests_total", needle),
+            5.0 + 4.0 + 1.0 + 2.0 + 3.0,
+            "request kinds sum into the one counter family"
+        );
+    }
+
+    /// With the waitUntil grace disabled there is no bundled fetch,
+    /// so SIGTERM defers for one standalone final probe — and only
+    /// for generations that declare DO storage.
+    #[tokio::test]
+    async fn do_usage_final_probe_defers_sigterm_when_grace_zero() {
+        let dir = tmpdir("do-usage-final");
+        let body = Arc::new(std::sync::Mutex::new(do_usage_body(
+            "FinalCounter",
+            5,
+            3,
+            0,
+            0,
+            0,
+            0,
+            1,
+            0,
+            0,
+            0,
+            0,
+        )));
+        let addr = do_usage_tcp_stub(body.clone()).await;
+        let mut actor = test_actor(SupervisorDeps::default());
+        actor.wait_until_grace = Duration::ZERO;
+        let mut gen = fake_live_gen(&dir, wall_now_ms() + 120_000).await;
+        gen.pid = DEAD_PID;
+        gen.spec = Box::new(do_usage_spec(
+            &dir,
+            crate::endpoint::WorkerEndpoint::Tcp(addr),
+        ));
+        actor.enter_draining(gen, Instant::now(), false);
+        assert!(
+            actor.draining[0].sigterm_at.is_none(),
+            "SIGTERM must wait for the final usage fold"
+        );
+        let ev = next_do_usage_ev(&mut actor).await;
+        assert!(
+            matches!(
+                ev,
+                Ev::DoUsageResult {
+                    final_probe: true,
+                    ..
+                }
+            ),
+            "expected the final probe result"
+        );
+        actor.on_ev(ev);
+        assert!(
+            actor.draining[0].sigterm_at.is_some(),
+            "SIGTERM follows the final fold in the same turn"
+        );
+        let c = metered(&actor, "FinalCounter");
+        assert_eq!((c.sql_rows_read, c.sql_rows_written), (5, 3), "{c:?}");
+    }
+
+    /// A generation with DO storage but NO probe endpoint has no
+    /// usage surface to fold — the grace-zero drain SIGTERMs in the
+    /// same turn (regression: the final-fold guard must not fire
+    /// without an endpoint).
+    #[tokio::test]
+    async fn do_usage_final_probe_skipped_without_endpoint() {
+        let dir = tmpdir("do-usage-noendpoint");
+        let mut actor = test_actor(SupervisorDeps::default());
+        actor.wait_until_grace = Duration::ZERO;
+        let mut gen = fake_live_gen(&dir, wall_now_ms() + 120_000).await;
+        gen.pid = DEAD_PID;
+        let mut spec = test_spec(&dir);
+        spec.do_storage = Some(crate::spec::DoStorageSpec {
+            tenant_dir: dir.to_path_buf(),
+            worker_classes: BTreeMap::from([("w1".to_string(), vec!["a".repeat(64)])]),
+            transfer_sources: BTreeMap::new(),
+        });
+        gen.spec = Box::new(spec);
+        actor.enter_draining(gen, Instant::now(), false);
+        assert!(
+            actor.draining[0].sigterm_at.is_some(),
+            "no endpoint → same-turn SIGTERM, no final probe"
+        );
+        assert!(
+            actor.draining[0].usage_final_probe.is_none(),
+            "no final probe may be armed without an endpoint"
+        );
+    }
+
+    /// Probe failure at poll time and at final-fold time keeps the
+    /// last-known totals, counts the failure, and never stalls the
+    /// drain.
+    #[tokio::test]
+    async fn do_usage_probe_failure_keeps_last_known_totals() {
+        let dir = tmpdir("do-usage-fail");
+        let body = Arc::new(std::sync::Mutex::new(do_usage_body(
+            "FailCounter",
+            5,
+            3,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+        )));
+        let addr = do_usage_tcp_stub(body.clone()).await;
+        let mut actor = test_actor(SupervisorDeps::default());
+        let mut gen = fake_live_gen(&dir, wall_now_ms() + 120_000).await;
+        gen.pid = DEAD_PID;
+        gen.spec = Box::new(do_usage_spec(
+            &dir,
+            crate::endpoint::WorkerEndpoint::Tcp(addr),
+        ));
+        actor.active = Some(gen);
+        actor.next_do_usage_poll = Instant::now();
+        actor.on_tick();
+        let ev = next_do_usage_ev(&mut actor).await;
+        actor.on_ev(ev);
+        assert_eq!(metered(&actor, "FailCounter").sql_rows_read, 5);
+
+        // Poll failure: garbage body → totals unchanged.
+        *body.lock().unwrap() = "not json".to_string();
+        actor.next_do_usage_poll = Instant::now();
+        actor.on_tick();
+        let ev = next_do_usage_ev(&mut actor).await;
+        actor.on_ev(ev);
+        let c = metered(&actor, "FailCounter");
+        assert_eq!(
+            (c.sql_rows_read, c.sql_rows_written),
+            (5, 3),
+            "failed poll keeps last-known totals: {c:?}"
+        );
+        assert!(
+            crate::metrics::registry()
+                .render()
+                .contains("of_host_do_usage_probe_failures_total{kind=\"poll\""),
+            "poll failure must be counted"
+        );
+
+        // Final-fold failure on the grace-zero path: SIGTERM still
+        // follows the failed probe, totals unchanged.
+        actor.wait_until_grace = Duration::ZERO;
+        let gen = actor.active.take().expect("gen live");
+        actor.enter_draining(gen, Instant::now(), false);
+        assert!(actor.draining[0].sigterm_at.is_none());
+        let ev = next_do_usage_ev(&mut actor).await;
+        assert!(
+            matches!(
+                ev,
+                Ev::DoUsageResult {
+                    final_probe: true,
+                    ..
+                }
+            ),
+            "expected the final probe result"
+        );
+        actor.on_ev(ev);
+        assert!(
+            actor.draining[0].sigterm_at.is_some(),
+            "failed final probe SIGTERMs, never stalls"
+        );
+        let c = metered(&actor, "FailCounter");
+        assert_eq!((c.sql_rows_read, c.sql_rows_written), (5, 3), "{c:?}");
+        assert!(
+            crate::metrics::registry()
+                .render()
+                .contains("of_host_do_usage_probe_failures_total{kind=\"final\""),
+            "final probe failure must be counted"
+        );
+    }
+
     /// A draining generation whose probe reports pending>0 must NOT be
     /// SIGTERMed — the SIGTERM waits for a Pending(0) verdict or grace.
     #[tokio::test]
@@ -16026,28 +17123,9 @@ sleep 10
         assert_eq!(n, Some(7));
     }
 
-    #[test]
-    fn wu_response_progress_framing() {
-        let head = "HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\n";
-        assert_eq!(
-            wu_response_progress(b"HTTP/1.1 200 OK\r\nContent-Le"),
-            WuProgress::NeedMore
-        );
-        assert_eq!(
-            wu_response_progress(format!("{head}ab").as_bytes()),
-            WuProgress::NeedMore
-        );
-        assert_eq!(
-            wu_response_progress(format!("{head}abcdXX").as_bytes()),
-            WuProgress::Complete(head.len() + 4)
-        );
-        assert_eq!(
-            wu_response_progress(
-                b"HTTP/1.1 200 OK\r\nContent-Length: 1\r\nContent-Length: 2\r\n\r\nab"
-            ),
-            WuProgress::Reject
-        );
-    }
+    // The probe-response framing itself is unit-tested in
+    // `crate::do_usage::tests::response_progress_framing` (the logic
+    // moved there with the shared `probe_http_get`).
 
     /// No waitUntil endpoint on the spec (legacy launch) → the drain is
     /// byte-identical to before: idle → SIGTERM in the same turn.
@@ -16377,6 +17455,7 @@ sleep 10
                 wfops_endpoints: Default::default(),
                 cron_endpoints: Default::default(),
                 leases: vec![],
+                do_usage: Default::default(),
             },
             early: EarlyFlip::default(),
             warmed_at: Instant::now(),
@@ -16743,6 +17822,7 @@ sleep 10
             wfops_endpoints: Default::default(),
             cron_endpoints: Default::default(),
             leases: vec![],
+            do_usage: Default::default(),
         }
     }
 
@@ -17463,6 +18543,7 @@ sleep 10
                 epoch: lease.epoch,
                 expires_at_ms: wall_now_ms() + 60_000,
             }],
+            do_usage: Default::default(),
         });
         // The watcher reports the exit only after the child was
         // reaped; until that report the lease stays held by the
@@ -17724,6 +18805,7 @@ sleep 10
                 wfops_endpoints: Default::default(),
                 cron_endpoints: Default::default(),
                 leases: vec![],
+                do_usage: Default::default(),
             },
             early: EarlyFlip::default(),
             warmed_at: Instant::now(),
@@ -18023,6 +19105,9 @@ sleep 10
             wu_last: None,
             wu_probe: None,
             wu_next_at: Instant::now(),
+            do_usage: Default::default(),
+            usage_final_done: false,
+            usage_final_probe: None,
         });
     }
 

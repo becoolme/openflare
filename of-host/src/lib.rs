@@ -65,6 +65,7 @@ pub mod do_purge;
 pub mod do_snapshot;
 pub mod do_switch_pipeline;
 pub mod do_transfer;
+pub mod do_usage;
 pub mod do_wal;
 pub mod endpoint;
 pub mod error_page;
