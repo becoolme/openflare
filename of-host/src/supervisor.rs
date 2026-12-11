@@ -2077,6 +2077,13 @@ pub struct SupervisorDeps {
     /// falls back to the serialized path, `prewarm_total{skipped}`);
     /// `None` ⇒ prewarm is never admission-gated.
     pub prewarm_admission: Option<Arc<dyn PrewarmAdmission>>,
+    /// Issue #400: shared worker-log hub — the host unregisters a
+    /// tenant's workers from it once their supervisor actor has
+    /// been reaped (Stop/Undeploy drain complete), so per-worker
+    /// log state (ring + retained redaction values) does not live
+    /// for the life of the process. `None` ⇒ no log collection
+    /// (the assembler is likewise hub-less then).
+    pub log_hub: Option<Arc<crate::logs::LogHub>>,
 }
 
 /// MIG-13-r2/L3: see [`SupervisorDeps::prewarm_admission`].
@@ -2148,6 +2155,7 @@ impl Default for SupervisorDeps {
             do_storage_root: None,
             purge: None,
             prewarm_admission: None,
+            log_hub: None,
         }
     }
 }
@@ -9712,6 +9720,14 @@ pub struct SupervisorHost {
     /// purge. Updated from every snapshot seen by
     /// `process_deletions`.
     deletion_presence_rev: std::collections::BTreeMap<(String, String, String), u64>,
+    /// Issue #400: worker ids whose log-hub state must be dropped
+    /// when their tenant's actor is reaped — queued when converge
+    /// sends Stop/Undeploy (the actor's drain keeps collecting
+    /// late logs in the meantime; dropping at reap preserves that
+    /// drain window). Bounded by tenants removed-but-not-yet-
+    /// reaped; a tenant that reappears cancels its ids that are
+    /// desired again (see `converge`).
+    log_cleanup_pending: std::collections::HashMap<String, Vec<String>>,
 }
 
 /// Outcome of one converge pass.
@@ -9744,6 +9760,57 @@ impl SupervisorHost {
             supervisors: std::collections::HashMap::new(),
             applied: std::collections::HashMap::new(),
             deletion_presence_rev: std::collections::BTreeMap::new(),
+            log_cleanup_pending: std::collections::HashMap::new(),
+        }
+    }
+
+    /// Issue #400: queue `worker_ids` for log-hub unregister when
+    /// `tenant_id`'s actor is reaped. Duplicates are dropped so
+    /// repeated converge ticks idempotently re-queue one entry.
+    fn queue_log_cleanup(&mut self, tenant_id: &str, worker_ids: &[String]) {
+        if worker_ids.is_empty() {
+            return;
+        }
+        let pending = self
+            .log_cleanup_pending
+            .entry(tenant_id.to_string())
+            .or_default();
+        for id in worker_ids {
+            if !pending.contains(id) {
+                pending.push(id.clone());
+            }
+        }
+    }
+
+    /// Drop `tenant_id`'s queued log-hub state now (actor reaped,
+    /// or no actor ever owned it). No-op without a configured hub.
+    fn flush_log_cleanup(&mut self, tenant_id: &str) {
+        if let Some(ids) = self.log_cleanup_pending.remove(tenant_id) {
+            self.unregister_log_workers_now(&ids);
+        }
+    }
+
+    /// Unregister `worker_ids` from the log hub immediately.
+    fn unregister_log_workers_now(&self, worker_ids: &[String]) {
+        if let Some(hub) = &self.deps.log_hub {
+            hub.unregister_workers(worker_ids);
+        }
+    }
+
+    /// A tenant that is desired again cancels its queued cleanup
+    /// for the workers it still declares (assembly re-registered
+    /// them); ids it no longer declares stay queued until the old
+    /// actor reaps.
+    fn cancel_log_cleanup_for_present(&mut self, tenant_id: &str, present: &[String]) {
+        let drained = match self.log_cleanup_pending.get_mut(tenant_id) {
+            Some(pending) => {
+                pending.retain(|id| !present.contains(id));
+                pending.is_empty()
+            }
+            None => return,
+        };
+        if drained {
+            self.log_cleanup_pending.remove(tenant_id);
         }
     }
 
@@ -9870,18 +9937,46 @@ impl SupervisorHost {
             // state — the provider still binds its listener (bindings
             // only), host launches nothing. Not an assemble error.
             if tenant.workers.is_empty() {
-                let stopped = if let Some(handle) = self.supervisors.remove(&tenant.tenant_id) {
-                    // RV-R53: an empty worker list is "not serving",
-                    // NOT "deleted" — only a signed tenant tombstone
-                    // authorizes the destructive Undeploy lifecycle;
-                    // otherwise Stop (drain, retain all DO data).
-                    if tomb_tenants.contains(tenant.tenant_id.as_str()) {
-                        let _ = handle.try_send(SupervisorCmd::Undeploy);
+                // Issue #400: the previously applied workers' log
+                // state is queued for unregister at reap (when the
+                // drained actor exits — the handle stays in the map
+                // until then, exactly like the removed-tenant path,
+                // so a reappearing tenant can cancel the cleanup).
+                // With no live actor there is no drain window to
+                // preserve: unregister immediately.
+                let previous_ids: Vec<String> = self
+                    .applied
+                    .get(&tenant.tenant_id)
+                    .map(|(old, _)| old.workers.iter().map(|w| w.worker_id.clone()).collect())
+                    .unwrap_or_default();
+                // Already-applied zero-worker desired: a later tick
+                // stays quiet. Anything else (previous workers in
+                // `applied`, or no applied entry at all beside a
+                // live handle) sends Stop/Undeploy exactly once.
+                let already_zero = self
+                    .applied
+                    .get(&tenant.tenant_id)
+                    .is_some_and(|(old, _)| old.workers.is_empty());
+                let stopped = if let Some(handle) = self.supervisors.get(&tenant.tenant_id) {
+                    if !already_zero {
+                        // RV-R53: an empty worker list is "not serving",
+                        // NOT "deleted" — only a signed tenant tombstone
+                        // authorizes the destructive Undeploy lifecycle;
+                        // otherwise Stop (drain, retain all DO data).
+                        if tomb_tenants.contains(tenant.tenant_id.as_str()) {
+                            let _ = handle.try_send(SupervisorCmd::Undeploy);
+                        } else {
+                            let _ = handle.try_send(SupervisorCmd::Stop);
+                        }
+                        self.queue_log_cleanup(&tenant.tenant_id, &previous_ids);
+                        true
                     } else {
-                        let _ = handle.try_send(SupervisorCmd::Stop);
+                        false
                     }
-                    true
                 } else {
+                    if !previous_ids.is_empty() {
+                        self.unregister_log_workers_now(&previous_ids);
+                    }
                     false
                 };
                 runtime.set_assemble_error(None);
@@ -9967,6 +10062,7 @@ impl SupervisorHost {
                                     do_storage_root: self.deps.do_storage_root.clone(),
                                     purge: self.deps.purge.clone(),
                                     prewarm_admission: self.deps.prewarm_admission.clone(),
+                                    log_hub: self.deps.log_hub.clone(),
                                 },
                                 self.params.clone(),
                             );
@@ -9976,6 +10072,16 @@ impl SupervisorHost {
                     };
                     if enqueued {
                         runtime.set_assemble_error(None);
+                        // Issue #400: the tenant is serving again —
+                        // assembly re-registered its workers in the
+                        // log hub, so cancel any cleanup queued by
+                        // an earlier Stop/Undeploy for the workers
+                        // it still declares. Workers it dropped
+                        // stay queued and flush when the old actor
+                        // reaps (bounded by this tenant's lifetime).
+                        let present: Vec<String> =
+                            tenant.workers.iter().map(|w| w.worker_id.clone()).collect();
+                        self.cancel_log_cleanup_for_present(&tenant.tenant_id, &present);
                         self.applied.insert(
                             tenant.tenant_id.clone(),
                             (tenant.clone(), params_fp.clone()),
@@ -10038,6 +10144,14 @@ impl SupervisorHost {
                     );
                     let _ = handle.try_send(SupervisorCmd::Stop);
                 }
+            }
+            // Issue #400: queue the previously applied workers for
+            // log-hub unregister at reap (the Stop/Undeploy drain
+            // above keeps collecting late logs until the actor
+            // exits). `applied` held the last desired workers.
+            if let Some((old, _)) = self.applied.get(&tenant_id) {
+                let ids: Vec<String> = old.workers.iter().map(|w| w.worker_id.clone()).collect();
+                self.queue_log_cleanup(&tenant_id, &ids);
             }
             self.applied.remove(&tenant_id);
             outcome.removed.push(tenant_id);
@@ -10337,6 +10451,7 @@ impl SupervisorHost {
         let Some(dir) = self.do_tenant_dir(tenant_id) else {
             return;
         };
+        let mut worker_ids: Vec<String> = Vec::new();
         if let Ok(workers) = std::fs::read_dir(&dir) {
             for w in workers.flatten() {
                 if !w.file_type().is_ok_and(|t| t.is_dir()) {
@@ -10344,10 +10459,17 @@ impl SupervisorHost {
                 }
                 let name = w.file_name();
                 if let Some(wid) = name.to_str() {
+                    worker_ids.push(wid.to_string());
                     self.queue_class_dirs(tenant_id, wid, &w.path());
                 }
             }
         }
+        // Issue #400: no actor owns this tenant (call-site guard),
+        // so its workers' log state drops with the tombstone purge
+        // — best-effort by DO-dir names (workers without a DO dir
+        // were queued at reap when their actor last exited).
+        self.unregister_log_workers_now(&worker_ids);
+        self.flush_log_cleanup(tenant_id);
         if dir.exists() {
             match std::fs::remove_dir_all(&dir) {
                 Ok(()) => {
@@ -10369,6 +10491,10 @@ impl SupervisorHost {
 
     /// Host-level purge of one worker's DO dir (tombstone-authorized).
     fn purge_absent_worker(&mut self, tenant_id: &str, worker_id: &str) {
+        // Issue #400: no actor owns this worker (call-site guard) —
+        // its log state drops with the tombstone, even when no DO
+        // storage root is configured to purge.
+        self.unregister_log_workers_now(&[worker_id.to_string()]);
         let Some(tdir) = self.do_tenant_dir(tenant_id) else {
             return;
         };
@@ -10468,6 +10594,9 @@ impl SupervisorHost {
         for tenant_id in finished {
             if let Some(handle) = self.supervisors.remove(&tenant_id) {
                 self.registry.remove(&tenant_id);
+                // Issue #400: the actor exited (Stop/Undeploy drain
+                // complete) — its workers' log state drops now.
+                self.flush_log_cleanup(&tenant_id);
                 tokio::spawn(handle.join());
             }
         }
@@ -10505,6 +10634,7 @@ impl SupervisorHost {
                 let _ = tokio::time::timeout(Duration::from_millis(500), &mut handle.task).await;
             }
             self.registry.remove(&tenant_id);
+            self.flush_log_cleanup(&tenant_id);
         }
         self.applied.clear();
     }
@@ -14234,6 +14364,77 @@ sleep 10
                 .unwrap()
                 .is_some()
         );
+    }
+
+    /// Issue #400: a worker tombstone for an absent worker also
+    /// drops its log-hub state (ring + redaction), while sibling
+    /// workers of the same tenant keep theirs.
+    #[test]
+    fn converge_worker_tombstone_unregisters_worker_logs() {
+        let dir = tmpdir("r53-worker-logs");
+        let key = "cd".repeat(32);
+        let wdir = dir.join("t").join("w1");
+        std::fs::create_dir_all(wdir.join(&key)).unwrap();
+        std::fs::create_dir_all(dir.join("t").join("w2")).unwrap();
+        let (mut host, _store) = purge_host(&dir);
+        let hub = crate::logs::LogHub::with_pepper(crate::logs::HubLimits::default(), "pep");
+        hub.register_tenant(&["w1".into(), "w2".into()], &["s3cr3t-value".into()]);
+        host.deps.log_hub = Some(hub.clone());
+        let desired = snapshot_protocol::compute_desired::ComputeDesired {
+            container_deletions: Vec::new(),
+            schema_version: 1,
+            cell_id: "cell".into(),
+            revision: 1,
+            tenants: vec![],
+            deletions: vec![tombstone("t", Some("w1"), None)],
+        };
+        let asm: Arc<dyn TenantAssembler> = Arc::new(NullAssembler);
+        host.converge(&desired, &asm);
+        assert!(!wdir.exists(), "worker tombstone removes the worker dir");
+        assert!(
+            hub.tail("w1", None, 0, 10).is_none(),
+            "w1 log state dropped"
+        );
+        assert!(hub.tail("w2", None, 0, 10).is_some(), "w2 untouched");
+        let tok = of_config::log_token("pep", "w1");
+        assert_eq!(
+            hub.ingest("w1", &tok, br#"{"records":[{"message":"x"}]}"#),
+            Err(crate::logs::IngestError::UnknownWorker)
+        );
+    }
+
+    /// Issue #400: queued log cleanup survives until reap-flush,
+    /// and a tenant that reappears cancels cleanup only for the
+    /// workers it still declares.
+    #[test]
+    fn log_cleanup_pending_flush_and_cancel() {
+        let hub = crate::logs::LogHub::with_pepper(crate::logs::HubLimits::default(), "pep");
+        hub.register_tenant(&["w1".into(), "w2".into(), "w3".into()], &[]);
+        let mut deps = SupervisorDeps::default();
+        deps.log_hub = Some(hub.clone());
+        let mut host =
+            SupervisorHost::new(TenantRegistry::new(), deps, SupervisorParams::default());
+        // Stop queues; nothing drops while the actor drains.
+        host.queue_log_cleanup("t", &["w1".into(), "w2".into()]);
+        host.queue_log_cleanup("t", &["w2".into(), "w3".into()]);
+        assert!(hub.tail("w1", None, 0, 10).is_some());
+        // Tenant reappears declaring w2 + w3 (w1 dropped): w2/w3
+        // cancel, w1 stays queued.
+        host.cancel_log_cleanup_for_present("t", &["w2".into(), "w3".into()]);
+        assert_eq!(
+            host.log_cleanup_pending.get("t").map(|v| v.len()),
+            Some(1),
+            "only the dropped worker stays queued"
+        );
+        // Reap flushes exactly the queued remainder.
+        host.flush_log_cleanup("t");
+        assert!(hub.tail("w1", None, 0, 10).is_none());
+        assert!(hub.tail("w2", None, 0, 10).is_some());
+        assert!(hub.tail("w3", None, 0, 10).is_some());
+        assert!(host.log_cleanup_pending.is_empty());
+        // Flushing again is a no-op.
+        host.flush_log_cleanup("t");
+        assert!(hub.tail("w2", None, 0, 10).is_some());
     }
 
     /// A class-scope tombstone removes exactly that class dir + prefix;
