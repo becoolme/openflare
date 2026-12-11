@@ -830,6 +830,25 @@ fn phase_one(
                         // dead writer epoch.
                         crate::do_snapshot::clear_replay_pending(scope);
                     }
+                    // An undeploy that purged the worker dir while this
+                    // unit restored or replayed leaves no restore product
+                    // to launch: a replay over the purged prefix finds no
+                    // segments and reports success. Fail closed as a typed
+                    // restore failure, and do not write the lease-epoch
+                    // marker, which would recreate the purged worker dir
+                    // as a stray leftover.
+                    if (restored || needs_replay) && !scope.class_dir.is_dir() {
+                        tracing::error!(
+                            tenant = %tenant,
+                            class = %scope.class_key,
+                            "do restored class dir vanished before launch; refusing to launch (fail closed)"
+                        );
+                        return fail_out(
+                            out,
+                            abort,
+                            PipeFail::Restore("restored class dir vanished before launch".into()),
+                        );
+                    }
                     if let Err(f) = mark_epoch_before_launch(tenant, scope, epoch) {
                         return fail_out(out, abort, f);
                     }
@@ -2882,5 +2901,353 @@ mod tests {
             !crate::do_snapshot::sibling_replay_pending_file(&fx.scope).exists(),
             "replay finished, marker cleared"
         );
+    }
+
+    // ============ issue #454: undeploy during the switch pipeline ============
+
+    #[derive(Default)]
+    struct GateState {
+        armed: bool,
+        hit: bool,
+        released: bool,
+    }
+
+    /// `ObjectStore` decorator that pauses ONE read whose key contains
+    /// `needle`, so a test can land an undeploy (worker/tenant dir +
+    /// object-prefix delete) at that exact pipeline stage. The gate
+    /// fires BEFORE the read is delegated: the stage's next store
+    /// round trip is the first to observe the purge, the interleaving
+    /// an external delete produces while a stage is running.
+    struct GateStore {
+        inner: std::sync::Arc<dyn ObjectStore>,
+        needle: &'static str,
+        state: Mutex<GateState>,
+        cvar: std::sync::Condvar,
+    }
+
+    impl GateStore {
+        fn new(inner: std::sync::Arc<dyn ObjectStore>, needle: &'static str) -> Self {
+            Self {
+                inner,
+                needle,
+                state: Mutex::new(GateState {
+                    armed: true,
+                    ..Default::default()
+                }),
+                cvar: std::sync::Condvar::new(),
+            }
+        }
+
+        fn gate(&self, key: &str) {
+            if !key.contains(self.needle) {
+                return;
+            }
+            let mut st = self.state.lock().unwrap();
+            if !st.armed {
+                return;
+            }
+            st.armed = false;
+            st.hit = true;
+            self.cvar.notify_all();
+            while !st.released {
+                st = self.cvar.wait(st).unwrap();
+            }
+        }
+
+        fn wait_hit(&self) {
+            let mut st = self.state.lock().unwrap();
+            while !st.hit {
+                st = self.cvar.wait(st).unwrap();
+            }
+        }
+
+        fn release(&self) {
+            self.state.lock().unwrap().released = true;
+            self.cvar.notify_all();
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl ObjectStore for GateStore {
+        async fn get(
+            &self,
+            key: &str,
+        ) -> Result<Option<of_objstore::StoredObject>, of_objstore::StoreError> {
+            self.gate(key);
+            self.inner.get(key).await
+        }
+        async fn head(
+            &self,
+            key: &str,
+        ) -> Result<Option<of_objstore::ObjectMeta>, of_objstore::StoreError> {
+            self.inner.head(key).await
+        }
+        async fn put_if_none_match(
+            &self,
+            key: &str,
+            body: &[u8],
+        ) -> Result<String, of_objstore::StoreError> {
+            self.inner.put_if_none_match(key, body).await
+        }
+        async fn put_if_match(
+            &self,
+            key: &str,
+            expected: &str,
+            body: &[u8],
+        ) -> Result<String, of_objstore::StoreError> {
+            self.inner.put_if_match(key, expected, body).await
+        }
+        async fn put(&self, key: &str, body: &[u8]) -> Result<String, of_objstore::StoreError> {
+            self.inner.put(key, body).await
+        }
+        async fn list(
+            &self,
+            prefix: &str,
+        ) -> Result<of_objstore::ListPage, of_objstore::StoreError> {
+            self.inner.list(prefix).await
+        }
+        async fn delete(&self, key: &str) -> Result<(), of_objstore::StoreError> {
+            self.inner.delete(key).await
+        }
+    }
+
+    /// A whole-worker undeploy as the host/actor cleanup performs it:
+    /// the worker's DO dir (class dirs + stage/backup/replay/lease
+    /// siblings) is purged, and every object under the class prefix is
+    /// deleted. The placement record lives under that same prefix, so
+    /// the purge removes it too — exactly what `cleanup_class_objects`
+    /// (behind the ledger's foreign/reserved-holder guard) does.
+    fn simulate_worker_undeploy(fx: &B1Fx) {
+        let worker_dir = fx.tenant_dir.join(fx.scope.worker.as_str());
+        let _ = std::fs::remove_dir_all(&worker_dir);
+        crate::do_snapshot::cleanup_class_objects(&fx.dyn_store, &fx.scope.class_key, 10_000)
+            .expect("object purge");
+        assert!(
+            fx.store
+                .keys()
+                .iter()
+                .all(|k| !k.starts_with(&format!("do/{}/", fx.scope.class_key))),
+            "object prefix fully purged"
+        );
+    }
+
+    /// Placement delegate that counts fences — the lease-ordering
+    /// observation port ("the purge never fences; the caller releases
+    /// the partial set only after the pipeline returned").
+    struct CountingPlacement<'a> {
+        inner: &'a crate::do_placement_store::ManifestDoPlacement,
+        fences: AtomicUsize,
+    }
+
+    impl DoPlacement for CountingPlacement<'_> {
+        fn authoritative(&self) -> bool {
+            true
+        }
+        fn acquire(&self, s: &PlacementScope) -> Result<PlacementLease, PlacementError> {
+            self.inner.acquire(s)
+        }
+        fn reaffirm(
+            &self,
+            s: &PlacementScope,
+            expected: PlacementEpoch,
+        ) -> Result<PlacementLease, PlacementError> {
+            self.inner.reaffirm(s, expected)
+        }
+        fn renew(&self, s: &PlacementScope, e: PlacementEpoch) -> Result<u64, PlacementError> {
+            self.inner.renew(s, e)
+        }
+        fn fence(&self, s: &PlacementScope, e: PlacementEpoch) -> Result<(), PlacementError> {
+            self.fences.fetch_add(1, Ordering::SeqCst);
+            self.inner.fence(s, e)
+        }
+        fn claim_writer(
+            &self,
+            s: &PlacementScope,
+            e: PlacementEpoch,
+        ) -> Result<(), PlacementError> {
+            self.inner.claim_writer(s, e)
+        }
+    }
+
+    fn lease_entries(outcomes: &[PipeOutcome]) -> Vec<DoLeaseEntry> {
+        outcomes
+            .iter()
+            .filter_map(|o| {
+                o.acquired.as_ref().map(|l| DoLeaseEntry {
+                    scope: o.scope.clone(),
+                    epoch: l.epoch,
+                    expires_at_ms: l.expires_at_ms,
+                })
+            })
+            .collect()
+    }
+
+    /// Undeploy landing in the RESTORE stage: the worker dir and every
+    /// snapshot object disappear while the pipeline is downloading the
+    /// baseline. The class fails closed with a typed restore error,
+    /// never placing a dir after the purge, and leaves no stage,
+    /// backup, epoch or replay-marker sibling behind. The placement
+    /// record is purged with the class objects; the pipeline still
+    /// reports the lease it took, so the caller's partial release set
+    /// stays complete and fences only after the pipeline returned.
+    #[test]
+    fn undeploy_during_restore_aborts_without_recreating_the_dir() {
+        let fx = b1_fixture("ud-restore");
+        assert!(!fx.scope.class_dir.exists(), "new-cell shape: dir gone");
+        let gate = std::sync::Arc::new(GateStore::new(fx.dyn_store.clone(), "/files/"));
+        let gate_store: std::sync::Arc<dyn ObjectStore> = gate.clone();
+        let tenant_dir = &fx.tenant_dir;
+        let placement = CountingPlacement {
+            inner: &fx.placement,
+            fences: AtomicUsize::new(0),
+        };
+        let wal = &fx.wal;
+        let ins = vec![PipeIn {
+            scope: fx.scope.clone(),
+            carry: Carry::Lease(fx.epoch),
+            transfer_src: None,
+        }];
+        let outcomes = std::thread::scope(|s| {
+            let pipeline = s.spawn(|| {
+                let deps = PipeDeps {
+                    tenant: "t",
+                    tenant_dir,
+                    placement: &placement,
+                    snap: Some(SnapView {
+                        store: &gate_store,
+                        placement: &fx.placement,
+                        wal: Some(wal),
+                    }),
+                    cfg: cfg(4),
+                    t0: Instant::now(),
+                };
+                run(&deps, &ins)
+            });
+            gate.wait_hit();
+            // Undeploy arrives while the restore stage is downloading
+            // the baseline: dirs and objects are purged under it.
+            simulate_worker_undeploy(&fx);
+            gate.release();
+            pipeline.join().expect("pipeline must not panic")
+        });
+        let err = outcomes[0].result.as_ref().expect_err("fail closed");
+        assert_eq!(err.stage(), FailStage::Restore, "typed restore failure");
+        // No restore product was placed into the purged dir, and none
+        // of the stage/backup/epoch/replay-marker siblings survived.
+        let worker_dir = fx.tenant_dir.join(fx.scope.worker.as_str());
+        assert!(
+            !fx.scope.class_dir.exists(),
+            "restore must not recreate a purged class dir"
+        );
+        assert!(
+            !worker_dir.exists(),
+            "no worker-dir leftovers: {worker_dir:?}"
+        );
+        assert!(!sib(&fx, ".restore-tmp").exists());
+        assert!(!sib(&fx, ".replaced-bak").exists());
+        assert!(!sib(&fx, ".epoch").exists());
+        assert!(!crate::do_snapshot::sibling_replay_pending_file(&fx.scope).exists());
+        // The purge never fences a lease: the release stays with the
+        // caller and lands only AFTER the pipeline (the "process")
+        // returned.
+        assert_eq!(
+            placement.fences.load(Ordering::SeqCst),
+            0,
+            "undeploy itself never fences the lease"
+        );
+        release_all(
+            &placement,
+            "t",
+            &lease_entries(&outcomes),
+            cfg(4).concurrency,
+        );
+        assert_eq!(
+            placement.fences.load(Ordering::SeqCst),
+            1,
+            "caller fences the partial set after the pipeline ends"
+        );
+        let _ = std::fs::remove_dir_all(fx.tenant_dir.parent().unwrap());
+    }
+
+    /// Undeploy landing in the REPLAY stage: the baseline already
+    /// restored, the WAL tail is being fetched when the worker dir and
+    /// every object are purged. The replay fails closed (typed restore
+    /// error), the restored dir is NOT written back into a purged
+    /// worker, and no stage/backup/epoch/replay-marker sibling is left.
+    #[test]
+    fn undeploy_during_replay_aborts_without_leftovers() {
+        let fx = b1_fixture("ud-replay");
+        assert!(!fx.scope.class_dir.exists(), "new-cell shape: dir gone");
+        let gate = std::sync::Arc::new(GateStore::new(fx.dyn_store.clone(), "/wal/"));
+        let gate_store: std::sync::Arc<dyn ObjectStore> = gate.clone();
+        let tenant_dir = &fx.tenant_dir;
+        let placement = CountingPlacement {
+            inner: &fx.placement,
+            fences: AtomicUsize::new(0),
+        };
+        let wal = &fx.wal;
+        let ins = vec![PipeIn {
+            scope: fx.scope.clone(),
+            carry: Carry::Lease(fx.epoch),
+            transfer_src: None,
+        }];
+        let outcomes = std::thread::scope(|s| {
+            let pipeline = s.spawn(|| {
+                let deps = PipeDeps {
+                    tenant: "t",
+                    tenant_dir,
+                    placement: &placement,
+                    snap: Some(SnapView {
+                        store: &gate_store,
+                        placement: &fx.placement,
+                        wal: Some(wal),
+                    }),
+                    cfg: cfg(4),
+                    t0: Instant::now(),
+                };
+                run(&deps, &ins)
+            });
+            gate.wait_hit();
+            simulate_worker_undeploy(&fx);
+            gate.release();
+            pipeline.join().expect("pipeline must not panic")
+        });
+        let err = outcomes[0].result.as_ref().expect_err("fail closed");
+        assert_eq!(err.stage(), FailStage::Restore, "typed restore failure");
+        let worker_dir = fx.tenant_dir.join(fx.scope.worker.as_str());
+        assert!(
+            !fx.scope.class_dir.exists(),
+            "replay must not recreate a purged class dir"
+        );
+        assert!(
+            !worker_dir.exists(),
+            "no worker-dir leftovers: {worker_dir:?}"
+        );
+        assert!(
+            !crate::do_snapshot::sibling_replay_pending_file(&fx.scope).exists(),
+            "no replay-pending marker left behind"
+        );
+        assert!(!sib(&fx, ".restore-tmp").exists());
+        assert!(!sib(&fx, ".replaced-bak").exists());
+        assert!(!sib(&fx, ".epoch").exists());
+        // Same lease ordering as the restore case: the purge never
+        // fences; the caller releases after the pipeline returned.
+        assert_eq!(
+            placement.fences.load(Ordering::SeqCst),
+            0,
+            "undeploy itself never fences the lease"
+        );
+        release_all(
+            &placement,
+            "t",
+            &lease_entries(&outcomes),
+            cfg(4).concurrency,
+        );
+        assert_eq!(
+            placement.fences.load(Ordering::SeqCst),
+            1,
+            "caller fences the partial set after the pipeline ends"
+        );
+        let _ = std::fs::remove_dir_all(fx.tenant_dir.parent().unwrap());
     }
 }
