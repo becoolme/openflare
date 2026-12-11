@@ -452,6 +452,94 @@ fn json_mode_writes_one_json_document_to_stdout() {
     }
 }
 
+/// #438: standalone `of delete --root ... --worker <name>` is the
+/// purge path after a worker rename: it prints the plane-shaped
+/// `{"deleted":true,...}` document, stops serving the worker, and
+/// publishes a tombstone for the DO key it served. A repeat delete
+/// fails closed.
+#[test]
+fn standalone_delete_removes_worker_and_publishes_tombstone() {
+    let sandbox = Sandbox::new();
+    let root = sandbox.path().join("root");
+    OfLocal::init(
+        &root,
+        &InitParams {
+            cell_id: "local".into(),
+            tenant_id: "local".into(),
+            facade_manifest: None,
+            facade_dist_root: None,
+            max_versions_per_worker: None,
+        },
+    )
+    .expect("init root");
+    let dir = sandbox.path().join("do-worker");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("main.js"), "export default {}\n").unwrap();
+    std::fs::write(
+        dir.join("wrangler.toml"),
+        "name = \"do-worker\"\nmain = \"main.js\"\ncompatibility_date = \"2025-01-01\"\n\
+         [durable_objects]\nbindings = [{name=\"C\", class_name=\"Counter\"}]\n\
+         [[migrations]]\ntag = \"v1\"\nnew_sqlite_classes = [\"Counter\"]\n",
+    )
+    .unwrap();
+    let local = OfLocal::open(&root).expect("open root");
+    local
+        .deploy(&dir, &of_local::DeployOverrides::default())
+        .expect("deploy do-worker");
+    let payload = || -> serde_json::Value {
+        let raw = std::fs::read(root.join("desired").join("envelope.json")).unwrap();
+        serde_json::from_slice::<serde_json::Value>(&raw).unwrap()["payload"].clone()
+    };
+    let p1 = payload();
+    let k_a = p1["tenants"][0]["workers"][0]["durableObjectClasses"][0]["uniqueKey"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let out = run_with_config(
+        &sandbox,
+        &[
+            "delete".into(),
+            "--root".into(),
+            root.display().to_string(),
+            "--worker".into(),
+            "do-worker".into(),
+            "--yes".into(),
+        ],
+        b"",
+    );
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    let report: serde_json::Value =
+        serde_json::from_slice(&out.stdout).expect("delete stdout is one JSON document");
+    assert_eq!(report["deleted"], true);
+    assert_eq!(report["worker"], "do-worker");
+
+    let p2 = payload();
+    assert!(
+        p2["tenants"][0]["workers"].as_array().unwrap().is_empty(),
+        "deleted worker no longer served"
+    );
+    let deletions = p2["deletions"].as_array().expect("tombstone published");
+    assert_eq!(deletions.len(), 1, "exactly the served class key");
+    assert_eq!(deletions[0]["classKey"], k_a);
+    assert_eq!(deletions[0]["revision"], p2["revision"]);
+
+    // Repeating the delete fails closed (unknown worker now).
+    let again = run_with_config(
+        &sandbox,
+        &[
+            "delete".into(),
+            "--root".into(),
+            root.display().to_string(),
+            "--worker".into(),
+            "do-worker".into(),
+            "--yes".into(),
+        ],
+        b"",
+    );
+    assert!(!again.status.success(), "repeat delete must fail");
+}
+
 #[test]
 fn credentials_resolve_to_the_selected_profile_for_the_whole_invocation() {
     let sandbox = Sandbox::new();

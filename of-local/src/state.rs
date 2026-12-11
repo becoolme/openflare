@@ -507,20 +507,7 @@ impl LocalState {
         if activate && !pkg.deleted_do_unique_keys.is_empty() {
             if let Some(worker_id) = self.workers.get(&pkg.name).map(|w| w.worker_id.clone()) {
                 for key in &pkg.deleted_do_unique_keys {
-                    let tombstone = snapshot_protocol::compute_desired::DeletionDesired {
-                        tenant_id: self.tenant_id.clone(),
-                        worker_id: Some(worker_id.clone()),
-                        class_key: Some(key.clone()),
-                        revision: self.revision,
-                    };
-                    let retained = self.do_deletions.iter().any(|d| {
-                        d.tenant_id == tombstone.tenant_id
-                            && d.worker_id == tombstone.worker_id
-                            && d.class_key == tombstone.class_key
-                    });
-                    if !retained {
-                        self.do_deletions.push(tombstone);
-                    }
+                    self.record_do_tombstone(&worker_id, key);
                 }
             }
         }
@@ -584,6 +571,64 @@ impl LocalState {
     /// semantics to promote.
     pub fn rollback(&mut self, worker: &str, version_id: &str) -> Result<(), LocalError> {
         self.promote(worker, version_id).map(|_| ())
+    }
+
+    /// Record one signed DO deletion tombstone (deduped by
+    /// tenant+worker+key). Shared by `deleted_classes` deploys (#416)
+    /// and whole-worker removal (#438): a key already tombstoned keeps
+    /// its first confirming revision.
+    fn record_do_tombstone(&mut self, worker_id: &str, class_key: &str) {
+        let retained = self.do_deletions.iter().any(|d| {
+            d.tenant_id == self.tenant_id
+                && d.worker_id.as_deref() == Some(worker_id)
+                && d.class_key.as_deref() == Some(class_key)
+        });
+        if !retained {
+            self.do_deletions
+                .push(snapshot_protocol::compute_desired::DeletionDesired {
+                    tenant_id: self.tenant_id.clone(),
+                    worker_id: Some(worker_id.to_string()),
+                    class_key: Some(class_key.to_string()),
+                    revision: self.revision,
+                });
+        }
+    }
+
+    /// Remove one worker record entirely and tombstone every DO class
+    /// key any of its stored versions ever declared. Returns the
+    /// removed worker's id.
+    ///
+    /// This is the purge path for a standalone worker rename: the
+    /// renamed project deploys under a new name (new worker id, new
+    /// DO keys), and without this the old worker kept serving forever
+    /// with its storage dirs never reclaimable (#438). The union
+    /// across ALL stored versions matters: a class an archived version
+    /// served may already have a directory on the host even when the
+    /// active version no longer declares it. Tombstones are per-key
+    /// (not one whole-worker tombstone) so the `to_desired`
+    /// suppression rule still applies if the name is later
+    /// re-deployed: a key it serves again is never purged, while
+    /// genuinely dead keys stay tombstoned.
+    ///
+    /// Callers must validate the resulting desired document before
+    /// persisting (the `OfLocal` ops do): a worker still referenced
+    /// by another worker leaves dangling targets the validator
+    /// rejects, failing the removal closed with nothing persisted.
+    pub fn remove_worker(&mut self, worker: &str) -> Result<String, LocalError> {
+        let record = self
+            .workers
+            .remove(worker)
+            .ok_or(LocalError::NotFound("worker"))?;
+        let mut served_keys: BTreeSet<String> = BTreeSet::new();
+        for version in &record.versions {
+            for class in &version.durable_object_classes {
+                served_keys.insert(class.unique_key.clone());
+            }
+        }
+        for key in &served_keys {
+            self.record_do_tombstone(&record.worker_id, key);
+        }
+        Ok(record.worker_id)
     }
 
     pub fn set_hostname(
@@ -1368,6 +1413,137 @@ mod tests {
         assert!(
             st.to_desired().unwrap().deletions.is_empty(),
             "live key must not be tombstoned"
+        );
+    }
+
+    /// #438: renaming a standalone worker (deploying the same project
+    /// under a new name) mints a new worker id and therefore new DO
+    /// keys; the old worker's storage dirs were orphaned with no purge
+    /// path -- standalone had no worker removal at all, and no
+    /// tombstones were emitted for the old keys. Removing the old
+    /// worker record tombstones every key any of its stored versions
+    /// ever served (an archived version's class may already have a
+    /// directory on the host), and stops serving the worker.
+    #[test]
+    fn worker_removal_tombstones_every_served_key() {
+        let key_a = "a".repeat(64);
+        let key_b = "b".repeat(64);
+        let key_new = "c".repeat(64);
+        let mut st = LocalState::new("local", "local");
+        st.revision = 1;
+
+        // svc v1 serves Counter(kA) + Other(kB); v2 drops Other. Both
+        // keys may already have storage directories on the host.
+        let mut v1 = pkg();
+        v1.durable_object_classes = vec![do_class("Counter", &key_a), do_class("Other", &key_b)];
+        st.apply_deploy(&v1, 1).unwrap();
+        let svc_id = st.workers["svc"].worker_id.clone();
+        let mut v2 = pkg();
+        v2.durable_object_classes = vec![do_class("Counter", &key_a)];
+        v2.compatibility_flags = vec!["changed".into()];
+        st.revision = 2;
+        st.apply_deploy(&v2, 2).unwrap();
+
+        // The rename: the same project deployed as svc2 -- a new
+        // worker id, hence a fresh key for the same class name.
+        let mut renamed = pkg();
+        renamed.name = "svc2".into();
+        renamed.first_deploy_id = "fedcba9876543210".into();
+        renamed.durable_object_classes = vec![do_class("Counter", &key_new)];
+        st.revision = 3;
+        st.apply_deploy(&renamed, 3).unwrap();
+        let renamed_id = st.workers["svc2"].worker_id.clone();
+        assert_ne!(renamed_id, svc_id, "rename mints a new worker id");
+
+        // Remove the old name: exactly its served keys are tombstoned,
+        // under the OLD worker id, confirmed at this revision.
+        st.revision = 4;
+        assert_eq!(st.remove_worker("svc").unwrap(), svc_id);
+        let desired = st.to_desired().unwrap();
+        desired.validate().unwrap();
+        let served: Vec<&str> = desired.tenants[0]
+            .workers
+            .iter()
+            .map(|w| w.name.as_str())
+            .collect();
+        assert_eq!(served, vec!["svc2"], "old worker no longer served");
+        let mut tombstoned: Vec<&str> = desired
+            .deletions
+            .iter()
+            .filter_map(|d| d.class_key.as_deref())
+            .collect();
+        tombstoned.sort_unstable();
+        assert_eq!(
+            tombstoned,
+            vec![key_a.as_str(), key_b.as_str()],
+            "every key the old worker ever served is tombstoned"
+        );
+        assert!(
+            desired
+                .deletions
+                .iter()
+                .all(|d| d.worker_id.as_deref() == Some(svc_id.as_str())),
+            "tombstones name the removed worker id, not the rename target"
+        );
+        assert!(desired.deletions.iter().all(|d| d.revision == 4));
+
+        // Removing again (or an unknown name) fails closed.
+        assert!(
+            matches!(st.remove_worker("svc"), Err(LocalError::NotFound("worker"))),
+            "already removed"
+        );
+        assert!(
+            matches!(
+                st.remove_worker("missing"),
+                Err(LocalError::NotFound("worker"))
+            ),
+            "unknown worker"
+        );
+
+        // Re-deploying the old name re-incarnates the same worker id
+        // (it is name-derived). While it serves kA again that key's
+        // tombstone is suppressed; the dead key's tombstone stays.
+        st.revision = 5;
+        let mut back = pkg();
+        back.durable_object_classes = vec![do_class("Counter", &key_a)];
+        back.compatibility_flags = vec!["back".into()];
+        st.apply_deploy(&back, 5).unwrap();
+        let desired = st.to_desired().unwrap();
+        desired.validate().unwrap();
+        let keys: Vec<&str> = desired
+            .deletions
+            .iter()
+            .filter_map(|d| d.class_key.as_deref())
+            .collect();
+        assert_eq!(keys, vec![key_b.as_str()], "live-again key suppressed");
+    }
+
+    /// #438 guard: the removal itself is recorded unconditionally, but
+    /// the publish path validates the resulting desired document before
+    /// persisting -- a worker still referenced by another worker's
+    /// tail-consumer list leaves a dangling target that validation
+    /// rejects, so the delete fails closed and nothing is persisted.
+    #[test]
+    fn worker_removal_leaving_dangling_tail_target_fails_validation() {
+        let mut st = LocalState::new("local", "local");
+        st.revision = 1;
+        st.apply_deploy(&pkg(), 1).unwrap();
+        let target_id = st.workers["svc"].worker_id.clone();
+
+        let mut consumer = pkg();
+        consumer.name = "consumer".into();
+        consumer.first_deploy_id = "fedcba9876543210".into();
+        consumer.tail_consumers = vec![tail(&target_id)];
+        st.revision = 2;
+        st.apply_deploy(&consumer, 2).unwrap();
+        st.to_desired().unwrap().validate().unwrap();
+
+        st.revision = 3;
+        st.remove_worker("svc").unwrap();
+        let desired = st.to_desired().unwrap();
+        assert!(
+            desired.validate().is_err(),
+            "dangling tail target must reject the document"
         );
     }
 

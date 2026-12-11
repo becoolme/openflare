@@ -172,6 +172,103 @@ fn switch_marker_shares_probe_dir() {
     );
 }
 
+/// #462: the platform wrapper (DO usage metering + waitUntil
+/// accounting) is emitted for any worker declaring DO classes, even
+/// when no waitUntil probe socket is configured (empty
+/// `waituntil_socket`, no cache). A worker with no DO classes and no
+/// probe/cache keeps the byte-identical legacy (unwrapped) render.
+#[test]
+fn wrapper_emitted_for_do_classes_without_probe_socket() {
+    let tenant_do = tenant_with_do();
+    let params = runtime_params();
+    assert!(params.waituntil_socket.is_empty());
+    let out = render_tenant_config(&input(&tenant_do, &bs(), &params))
+        .unwrap()
+        .text;
+    assert!(out.contains("of-wu-entry.mjs"), "{out}");
+    assert!(out.contains("of-wu-prelude.mjs"), "{out}");
+    // DO usage metering hooks ride along in the prelude/entry.
+    assert!(out.contains("sqlRowsRead"), "{out}");
+    assert!(out.contains("kvRowsReadEstimated"), "{out}");
+    assert!(out.contains("__doUsage"), "{out}");
+    assert!(out.contains("__doRpcNames"), "{out}");
+
+    // No DO classes, no probe socket, no cache => no wrapper modules.
+    let plain = tenant();
+    let out = render_tenant_config(&input(&plain, &bs(), &params))
+        .unwrap()
+        .text;
+    assert!(!out.contains("of-wu-entry.mjs"), "{out}");
+    assert!(!out.contains("of-wu-prelude.mjs"), "{out}");
+}
+
+/// #462: with a probe socket the aggregate `of-wu-probe` worker
+/// serves `/of/do-usage`, keyed by the real worker ids.
+#[test]
+fn do_usage_probe_path_in_aggregate() {
+    let tenant = tenant_with_do();
+    let mut params = runtime_params();
+    params.waituntil_socket = "sock/of-wu.sock".into();
+    let out = render_tenant_config(&input(&tenant, &bs(), &params))
+        .unwrap()
+        .text;
+    assert!(out.contains("/of/do-usage"), "{out}");
+    assert!(out.contains("w-alpha-1"), "{out}");
+    assert!(out.contains("w-alpha-2"), "{out}");
+}
+
+/// #463: the rendered wrapper carries the per-class
+/// `activeSeconds` / `complete` metering hooks.
+#[test]
+fn do_active_seconds_hooks_in_render() {
+    let tenant = tenant_with_do();
+    let params = runtime_params();
+    let out = render_tenant_config(&input(&tenant, &bs(), &params))
+        .unwrap()
+        .text;
+    assert!(out.contains("activeSeconds"), "{out}");
+    assert!(out.contains("__doActiveStart"), "{out}");
+    assert!(out.contains("webSocketClose"), "{out}");
+}
+
+/// #462: tenant code that literally imports the reserved platform
+/// wrapper modules is excluded fail-closed (per-worker fault
+/// isolation: the offending worker is skipped, siblings serve) —
+/// the prelude counters must not be reachable from tenant code
+/// by name.
+#[test]
+fn tenant_import_of_platform_prelude_excludes_worker() {
+    let manifest = DeployManifest::from_pack(&json!({
+        "mainModule": "index.js",
+        "modules": {
+            "index.js": "import { __doUsage } from \"./of-wu-prelude.mjs\";\nexport default { fetch() { return Response.json(__doUsage()); } }"
+        },
+        "compatibilityDate": "2026-11-01",
+        "compatibilityFlags": ["nodejs_compat"]
+    }))
+    .unwrap();
+    let evil = VersionBundle::build(manifest).unwrap();
+    let mut value = serde_json::to_value(tenant_with_do()).unwrap();
+    value["workers"][0]["activeVersion"]["artifactDigest"] = json!(evil.digest());
+    let tenant_evil: TenantDesired = serde_json::from_value(value).unwrap();
+    let params = runtime_params();
+    let bundles = vec![evil, bundle_aux()];
+    let rendered = render_tenant_config(&input(&tenant_evil, &bundles, &params)).unwrap();
+    assert_eq!(
+        rendered.skipped_workers,
+        vec!["w-alpha-1".to_string()],
+        "literal prelude import must exclude the worker fail-closed: {}",
+        rendered.text
+    );
+    assert!(
+        !rendered.embeds.iter().any(|e| matches!(
+            &e.kind,
+            EmbedKind::BundleModule { worker_id, .. } if worker_id == "w-alpha-1"
+        )),
+        "excluded worker must embed nothing"
+    );
+}
+
 /// MIG-13-r4: the marker file name must never be longer than the
 /// probe socket file name — both live in the same private dir, so
 /// "probe fits the AF_UNIX sun_path budget ⇒ marker fits" holds by

@@ -73,8 +73,8 @@ pub struct ListChildrenPage {
 
 /// Upper bound of the default `put_file` implementation (whole-file buffering) -- larger files must first be
 /// rejected by the caller's own `snapshot_max_bytes` limit; this fails closed here
-/// as a backstop, to avoid reading a whole file into memory (RV-R8 #7). Streaming backends (fs) override
-/// that method and are not subject to this bound.
+/// as a backstop, to avoid reading a whole file into memory (RV-R8 #7). Streaming backends (fs, S3
+/// multipart) override that method and are not subject to this bound.
 pub const MAX_PUT_FILE_BYTES: u64 = 256 * 1024 * 1024;
 
 /// Storage error classification (the basis for section 4 decisions).
@@ -264,8 +264,8 @@ pub trait ObjectStore: Send + Sync {
 
     /// T36b: write from a local file as the source (large objects such as snapshots -- avoids putting the whole file
     /// into memory). With `if_none_match=true` it is equivalent to `put_if_none_match`.
-    /// Default implementation: `fs::read` + `put*` (memory/S3 path -- large objects are backstopped by the
-    /// caller's `snapshot_max_bytes` cap; fs overrides with a streaming copy).
+    /// Default implementation: `fs::read` + `put*`. fs and s3 override it with streaming
+    /// paths (a copy, and multipart with a conditional complete, respectively).
     async fn put_file(
         &self,
         key: &str,

@@ -474,6 +474,23 @@ pub struct FsKvConfig {
     /// Data root (`0700`, created if absent). Layout:
     /// `<dir>/<tenant>/<namespace>/<sha256(key)>`.
     pub dir: PathBuf,
+    /// Background expired-entry sweep interval. `0` disables the
+    /// sweeper (expired entries are then only reclaimed when a `get`
+    /// encounters them). Default 60 s.
+    #[serde(default = "default_kv_sweep_interval_ms")]
+    pub sweep_interval_ms: u64,
+    /// Expired entries reclaimed per namespace per sweep pass. Larger
+    /// values drain a namespace with many expired keys faster at the
+    /// cost of a longer pass. Default 1024.
+    #[serde(default = "default_kv_sweep_batch")]
+    pub sweep_batch: usize,
+}
+
+fn default_kv_sweep_interval_ms() -> u64 {
+    60_000
+}
+fn default_kv_sweep_batch() -> usize {
+    1024
 }
 
 /// Local-filesystem Vectorize index store. One sqlite DB per index:
@@ -727,6 +744,11 @@ impl ProviderConfig {
                     "s3.endpoint must be https (http only loopback, <svc>.<ns>.svc:port, or allowDevBackend)",
                 ));
             }
+        }
+        if let Some(fs) = &self.kv {
+            // A zero batch would make the background sweep a no-op that
+            // still costs a pass per namespace per interval.
+            ensure_range!(fs.sweep_batch, "kv.sweepBatch", 1, 100_000, err);
         }
         if let Some(k) = &self.kvrocks {
             ensure_timeout_ms!(k.timeout_ms, "kvrocks.timeoutMs", err);

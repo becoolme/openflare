@@ -252,6 +252,92 @@ impl AlarmIndex {
         self.persist(&doc)
     }
 
+    /// Apply the cell's authoritative class set. Classes absent from the plan
+    /// are removed completely: pending entries no longer wake or consume the
+    /// entry cap, and stale health/observation state is not exported for them.
+    /// Returns the number of alarm entries pruned.
+    pub fn apply_plan(&self, classes: &BTreeSet<AlarmClass>) -> Result<usize, String> {
+        let planned: BTreeSet<(&str, &str, &str)> = classes
+            .iter()
+            .map(|class| {
+                (
+                    class.tenant_id.as_str(),
+                    class.worker_id.as_str(),
+                    class.class_key.as_str(),
+                )
+            })
+            .collect();
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let entries_before = state.entries.len();
+        let unknown_before = state.unknown.len();
+        let truncated_before = state.truncated.len();
+        state.entries.retain(|(tenant, worker, key, _), _| {
+            planned.contains(&(tenant.as_str(), worker.as_str(), key.as_str()))
+        });
+        state.unknown.retain(|class| {
+            planned.contains(&(
+                class.tenant_id.as_str(),
+                class.worker_id.as_str(),
+                class.class_key.as_str(),
+            ))
+        });
+        state.truncated.retain(|class| {
+            planned.contains(&(
+                class.tenant_id.as_str(),
+                class.worker_id.as_str(),
+                class.class_key.as_str(),
+            ))
+        });
+        state.observed.retain(|class, _| {
+            planned.contains(&(
+                class.tenant_id.as_str(),
+                class.worker_id.as_str(),
+                class.class_key.as_str(),
+            ))
+        });
+        let removed = entries_before - state.entries.len();
+        if state.entries.len() == entries_before
+            && state.unknown.len() == unknown_before
+            && state.truncated.len() == truncated_before
+        {
+            return Ok(removed);
+        }
+        let doc = IndexDoc {
+            v: INDEX_VERSION,
+            entries: state.entries.values().cloned().collect(),
+            unknown: state.unknown.iter().cloned().collect(),
+            truncated_classes: state.truncated.iter().cloned().collect(),
+        };
+        drop(state);
+        self.persist(&doc).map(|_| removed)
+    }
+
+    /// Remove one entry only when it is still the exact index generation that
+    /// produced the wake attempt. The equality check keeps a late terminal
+    /// response from deleting an alarm re-observed while the request was in
+    /// flight.
+    pub fn remove_entry_if_current(&self, expected: &AlarmEntry) -> Result<bool, String> {
+        let key = (
+            expected.tenant_id.clone(),
+            expected.worker_id.clone(),
+            expected.class_key.clone(),
+            expected.object_id.clone(),
+        );
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if state.entries.get(&key) != Some(expected) {
+            return Ok(false);
+        }
+        state.entries.remove(&key);
+        let doc = IndexDoc {
+            v: INDEX_VERSION,
+            entries: state.entries.values().cloned().collect(),
+            unknown: state.unknown.iter().cloned().collect(),
+            truncated_classes: state.truncated.iter().cloned().collect(),
+        };
+        drop(state);
+        self.persist(&doc).map(|_| true)
+    }
+
     /// Mark a class unreadable without replacing its known entries. Used when
     /// the host scan failed, was truncated, or the class was not declared:
     /// consumers must not let the class sleep until a complete scan clears it.
@@ -492,6 +578,82 @@ mod tests {
         assert!(index.snapshot().is_empty());
         assert!(index.is_safe_to_sleep(&class()));
         assert_eq!(index.earliest_for_class(&class()), None);
+    }
+
+    #[test]
+    fn applying_a_plan_prunes_classes_that_left_it() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = index_path(tmp.path());
+        let index = AlarmIndex::open(Some(path.clone()));
+        index
+            .observe_class(&class(), &[obs("01", Some(100))], 0)
+            .unwrap();
+        assert_eq!(index.due(100).len(), 1);
+
+        let removed = index.apply_plan(&BTreeSet::new()).unwrap();
+        assert_eq!(removed, 1);
+        assert!(index.due(100).is_empty());
+        assert_eq!(index.snapshot().len(), 0);
+        assert!(!index.observed(&class()));
+
+        let reopened = AlarmIndex::open(Some(path));
+        assert_eq!(reopened.snapshot().len(), 0);
+    }
+
+    #[test]
+    fn applying_a_plan_keeps_planned_classes_and_prunes_stale_health() {
+        let tmp = tempfile::tempdir().unwrap();
+        let index = AlarmIndex::open(Some(index_path(tmp.path())));
+        index
+            .observe_class(&class(), &[obs("01", Some(100))], 0)
+            .unwrap();
+        index
+            .observe_class(&other_class(), &[obs("02", Some(200))], 0)
+            .unwrap();
+        index.mark_unknown(&class(), 1).unwrap();
+
+        let removed = index.apply_plan(&BTreeSet::from([other_class()])).unwrap();
+        assert_eq!(removed, 1);
+        assert_eq!(index.snapshot().len(), 1);
+        assert_eq!(index.earliest().unwrap().object_id, "02");
+        assert!(index.unknown_classes().is_empty());
+        assert!(index.observed(&other_class()));
+    }
+
+    #[test]
+    fn pruning_a_stale_class_frees_the_global_entry_budget() {
+        let index = AlarmIndex::open(None).with_max_entries(1);
+        index
+            .observe_class(&class(), &[obs("01", Some(100))], 0)
+            .unwrap();
+        assert_eq!(index.apply_plan(&BTreeSet::new()).unwrap(), 1);
+
+        index
+            .observe_class(&other_class(), &[obs("02", Some(200))], 1)
+            .unwrap();
+        assert!(!index.truncated());
+        assert_eq!(index.earliest().unwrap().object_id, "02");
+    }
+
+    #[test]
+    fn remove_entry_if_current_drops_only_the_exact_generation() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = index_path(tmp.path());
+        let index = AlarmIndex::open(Some(path.clone()));
+        index
+            .observe_class(&class(), &[obs("01", Some(100))], 0)
+            .unwrap();
+        let original = index.snapshot()[0].clone();
+        index
+            .observe_class(&class(), &[obs("01", Some(100))], 10)
+            .unwrap();
+
+        assert!(!index.remove_entry_if_current(&original).unwrap());
+        assert_eq!(index.snapshot().len(), 1);
+        let current = index.snapshot()[0].clone();
+        assert!(index.remove_entry_if_current(&current).unwrap());
+        assert!(index.snapshot().is_empty());
+        assert!(AlarmIndex::open(Some(path)).snapshot().is_empty());
     }
 
     #[test]

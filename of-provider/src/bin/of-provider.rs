@@ -163,7 +163,7 @@ async fn run() -> ExitCode {
         );
     }
 
-    let kv_backend = match build_kv(&config).await {
+    let (kv_backend, fs_kv) = match build_kv(&config).await {
         Ok(backend) => backend,
         Err(code) => return code,
     };
@@ -468,6 +468,46 @@ async fn run() -> ExitCode {
             }
         });
     }
+    // #399: bounded background expiry sweep for the fs KV backend.
+    // Entries written with `expirationTtl` (sessions, caches, rate-limit
+    // buckets) otherwise stay on disk forever once they expire. Each
+    // pass reclaims a bounded batch per namespace, so a namespace with
+    // many expired keys drains over several passes without one pass
+    // monopolizing the blocking pool; `0` disables the sweeper.
+    if let (Some(fs_provider), Some(fs)) = (fs_kv, config.kv.as_ref()) {
+        let interval = std::time::Duration::from_millis(fs.sweep_interval_ms);
+        let batch = fs.sweep_batch;
+        if !interval.is_zero() {
+            let mut gc_shutdown = shutdown_rx.clone();
+            tokio::spawn(async move {
+                loop {
+                    let p = fs_provider.clone();
+                    match tokio::task::spawn_blocking(move || p.sweep_expired(batch)).await {
+                        Ok(Ok(report)) => {
+                            if report.failed > 0 {
+                                tracing::warn!(
+                                    failed = report.failed,
+                                    "kv expiry sweep skipped failing namespaces"
+                                );
+                            }
+                            if report.entries > 0 {
+                                of_provider::metrics::registry().inc(
+                                    "of_provider_kv_expiry_swept_total",
+                                    &[],
+                                    report.entries as f64,
+                                );
+                            }
+                        }
+                        Ok(Err(_)) | Err(_) => tracing::warn!("kv expiry sweep failed"),
+                    }
+                    tokio::select! {
+                        _ = tokio::time::sleep(interval) => {}
+                        _ = gc_shutdown.changed() => break,
+                    }
+                }
+            });
+        }
+    }
     // T13/M5: listeners follow the desired tenant SET — reload diffs
     // Under `[isolation]` each tenant's peer uid comes from the
     // registry the host allocates into. It is re-read before every
@@ -680,17 +720,25 @@ async fn run() -> ExitCode {
 
 async fn build_kv(
     config: &ProviderConfig,
-) -> Result<Option<Arc<dyn of_provider::kv::KvProvider>>, ExitCode> {
+) -> Result<
+    (
+        Option<Arc<dyn of_provider::kv::KvProvider>>,
+        Option<Arc<of_provider::kv::fs::FsKvProvider>>,
+    ),
+    ExitCode,
+> {
     if let Some(fs) = &config.kv {
         let provider = of_provider::kv::fs::FsKvProvider::new(fs.dir.clone()).map_err(|_| {
             tracing::error!("kv.dir is not a usable 0700 directory");
             ExitCode::FAILURE
         })?;
-        return Ok(Some(Arc::new(provider)));
+        let provider = Arc::new(provider);
+        let dyn_provider: Arc<dyn of_provider::kv::KvProvider> = provider.clone();
+        return Ok((Some(dyn_provider), Some(provider)));
     }
     let Some(kv) = &config.kvrocks else {
         tracing::warn!("no kv backend configured; KV ops will fail closed");
-        return Ok(None);
+        return Ok((None, None));
     };
     let url = match kv
         .url_env
@@ -724,7 +772,7 @@ async fn build_kv(
         tracing::warn!("kvrocks not reachable at startup; KV ops fail closed until it recovers");
     }
     KVROCKS_PROBE.get_or_init(|| provider.clone());
-    Ok(Some(provider))
+    Ok((Some(provider), None))
 }
 
 /// RV-R71: dependency readiness for KV only. `/readyz` stays a liveness-

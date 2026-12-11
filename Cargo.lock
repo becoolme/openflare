@@ -3147,6 +3147,7 @@ dependencies = [
  "hex",
  "hmac",
  "libc",
+ "md5",
  "quick-xml",
  "reqwest",
  "serde",

@@ -64,7 +64,7 @@ USAGE:
   of logout [--profile <name>]
   of profiles
   of whoami [--profile <name>]
-  of delete [--profile <name>] --worker <name>                 (control plane)
+  of delete [--profile <name> | --root <dir>] --worker <name>  (control plane or standalone root)
   of kv namespace list [--profile <name>]
   of kv namespace create <title> [--profile <name>]
   of kv namespace delete <title|namespace-id> [--profile <name>]
@@ -384,7 +384,17 @@ async fn run(args: Vec<String>) -> Result<(), String> {
         "containers" | "container" => cmd_containers(&args[1..]).await,
         "durable-objects" => cmd_durable_objects_plane(&args[1..]).await,
         "deploy" => cmd_deploy(&args[1..]).await,
-        "delete" => cmd_delete_plane(&args[1..]).await,
+        "delete" => {
+            // `--root` selects the standalone root (same dispatch rule
+            // as rollback/versions/status): delete the worker locally,
+            // publishing DO tombstones for its keys (#438). Without it
+            // the command deletes through the control plane.
+            if arg(&args[1..], "--root").is_some() {
+                let root = root_of(&args[1..])?;
+                return cmd_delete_local(&root, &args[1..]);
+            }
+            cmd_delete_plane(&args[1..]).await
+        }
         "check" => cmd_check(&args[1..]),
         "build" => cmd_build(&args[1..]),
         "artifact" => cmd_artifact(&args[1..]),
@@ -8132,6 +8142,25 @@ async fn cmd_delete_plane(args: &[String]) -> Result<(), String> {
     }
     let (client, base) = plane_worker_base(args).await?;
     print_json(&client.delete(&base).await?);
+    Ok(())
+}
+
+/// Standalone `of delete --root <dir> --worker <name>`: remove the
+/// worker from local state and publish signed tombstones for every
+/// DO class key it ever served, so the host sweep purges those
+/// storage directories (#438 -- the purge path after a worker
+/// rename). Same shape as the plane response (`deleted: true`).
+fn cmd_delete_local(root: &Path, args: &[String]) -> Result<(), String> {
+    if !positional(args).is_empty() {
+        return Err("of delete uses --worker <name> and takes no positional arguments".into());
+    }
+    let worker = arg(args, "--worker").ok_or("--worker required")?;
+    let revision = direct(root, |l| l.delete_worker(worker))?;
+    print_json(&serde_json::json!({
+        "deleted": true,
+        "worker": worker,
+        "revision": revision,
+    }));
     Ok(())
 }
 

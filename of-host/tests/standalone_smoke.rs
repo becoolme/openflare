@@ -16,7 +16,6 @@ use of_host::assemble::{Assembler, EmitMode};
 use of_host::desired::{DesiredSource, HostDesiredStore};
 use of_host::ingress::IngressState;
 use of_host::render_inputs::FileRenderInputs;
-use of_host::route::RouteTable;
 use of_host::status::new_status;
 use of_host::supervisor::{SupervisorDeps, SupervisorHost, TenantRegistry};
 use of_local::{serve::ServeOptions, InitParams, OfLocal};
@@ -109,7 +108,12 @@ impl Standalone {
             return;
         };
         self.host.converge(&desired, &self.assembler);
-        self.ingress.set_routes(RouteTable::from_desired(&desired));
+        // Same publication contract as the bin (issue #411): a tenant's
+        // new routes go live only once its generation is ready.
+        self.ingress
+            .publish_converged_routes(&desired, &desired, None, |tenant_id| {
+                self.host.routes_ready(tenant_id)
+            });
         {
             let mut st = self.status.write().unwrap_or_else(|e| e.into_inner());
             st.revision = Some(desired.revision);
