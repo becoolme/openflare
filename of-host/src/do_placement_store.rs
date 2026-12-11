@@ -309,6 +309,22 @@ impl ManifestDoPlacement {
         Ok(())
     }
 
+    /// Whether a `put_if_match` reported as failed had in fact
+    /// applied. A conditional write can land and still return an
+    /// error (dropped response / timeout after the CAS), so treating
+    /// every store error as "not committed" is wrong: the DO WAL
+    /// replicator rolls its segment labels back on a failed snapshot,
+    /// and frames written after an applied-but-unconfirmed commit
+    /// then land under a label the committed baseline can never adopt
+    /// (issue #423). Re-read the record and accept the commit when it
+    /// already names this exact `{epoch, seq, manifest}`.
+    fn commit_already_applied(&self, scope: &PlacementScope, snap: &SnapRef, fenced: bool) -> bool {
+        matches!(
+            self.get(scope),
+            Ok(Some((rec, _))) if Self::rec_names_commit(&rec, &self.holder, snap, fenced)
+        )
+    }
+
     /// The snapshot ref a writer may commit under `epoch` — checked
     /// CAS-side: returns the record+etag if the caller still owns the
     /// epoch, else `Fenced`.
@@ -370,7 +386,14 @@ impl ManifestDoPlacement {
                     return Ok(());
                 }
                 Err(StoreError::PreconditionFailed) => continue,
-                Err(e) => return Err(PlacementError::Store(io(e))),
+                Err(e) => {
+                    // The CAS may have applied despite the error.
+                    if self.commit_already_applied(scope, &snap, false) {
+                        self.gc_superseded_snapshots(scope, &snap, prev.as_ref(), false);
+                        return Ok(());
+                    }
+                    return Err(PlacementError::Store(io(e)));
+                }
             }
         }
         Err(PlacementError::Fenced {
@@ -472,7 +495,14 @@ impl ManifestDoPlacement {
                     return Ok(());
                 }
                 Err(StoreError::PreconditionFailed) => continue,
-                Err(e) => return Err(PlacementError::Store(io(e))),
+                Err(e) => {
+                    // The CAS may have applied despite the error.
+                    if self.commit_already_applied(scope, &snap, true) {
+                        self.gc_superseded_snapshots(scope, &snap, prev.as_ref(), true);
+                        return Ok(());
+                    }
+                    return Err(PlacementError::Store(io(e)));
+                }
             }
         }
         Err(PlacementError::Fenced {
