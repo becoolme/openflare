@@ -413,6 +413,10 @@ impl SwitchGate {
     pub fn held(&self) -> usize {
         self.held_reqs.load(Ordering::Acquire)
     }
+    /// Sum of declared Content-Length across held requests.
+    pub fn held_bytes(&self) -> usize {
+        self.held_bytes.load(Ordering::Acquire)
+    }
     #[doc(hidden)] // tests drive the window without a full supervisor
     pub fn begin(&self) {
         self.active.store(true, Ordering::Release);

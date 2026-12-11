@@ -2002,6 +2002,21 @@ async fn handle_routed(
     // when the feature is off), and a sleeping tenant is woken through
     // the single-flight wake path before the normal resolve.
     runtime.touch();
+    // #412: reject an oversized declared body BEFORE it is charged to
+    // the wake/hold budgets. A request that can never be forwarded must
+    // not consume serialized-switch hold bytes (starving peers) and must
+    // get the honest 413 instead of a hold-budget `capacity` 503.
+    // Chunked bodies declare no length and stay covered by `Limited`.
+    let declared_len = req
+        .headers()
+        .get(header::CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.parse::<usize>().ok());
+    if let Some(len) = declared_len {
+        if len > state.max_body_bytes {
+            return Err(IngressError::PayloadTooLarge);
+        }
+    }
     // WebSocket: decide once, up front. The permit is reserved BEFORE any
     // wake / upstream work so an over-limit client cannot wake a sleeping
     // tenant or open an upstream connection.
@@ -2016,12 +2031,9 @@ async fn handle_routed(
             }
         }
     }
-    let hold_bytes = req
-        .headers()
-        .get(header::CONTENT_LENGTH)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.parse::<usize>().ok())
-        .unwrap_or(0);
+    // Chunked/no-length requests charge 0 bytes (the body is never read
+    // while held).
+    let hold_bytes = declared_len.unwrap_or(0);
     let mut wake_used = wake_if_asleep(&state, &runtime, hold_bytes).await?;
     if wake_used {
         // Woken (or the hibernation attempt was aborted): fall through.
@@ -2137,18 +2149,6 @@ async fn handle_routed(
             }
         }
     };
-
-    // Content-length fast reject before streaming.
-    if let Some(len) = req
-        .headers()
-        .get(header::CONTENT_LENGTH)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.parse::<usize>().ok())
-    {
-        if len > state.max_body_bytes {
-            return Err(IngressError::PayloadTooLarge);
-        }
-    }
 
     let mut req = req;
     let client_upgrade = if is_ws {
