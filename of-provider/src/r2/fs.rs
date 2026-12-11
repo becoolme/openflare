@@ -218,6 +218,25 @@ impl FsR2Inner {
             .clone()
     }
 
+    /// Drop the tenant-lock entry iff it is idle: the map's `Arc`
+    /// is the only reference (`strong_count == 1`, checked under
+    /// the map lock so no clone can slip in between check and
+    /// removal). An in-flight op holding the lock keeps its entry;
+    /// a later op re-creates a fresh one. Called on tenant purge
+    /// so locks do not accumulate per tenant ever seen (issue
+    /// #400) — removing an idle entry can never split mutual
+    /// exclusion because no holder exists at removal time.
+    fn drop_tenant_lock_if_idle(&self, tdir: &std::path::Path) {
+        let mut map = self.tenant_locks.lock().unwrap_or_else(|e| e.into_inner());
+        let key = format!("{}", tdir.display());
+        if map
+            .get(&key)
+            .is_some_and(|held| Arc::strong_count(held) == 1)
+        {
+            map.remove(&key);
+        }
+    }
+
     /// Staged bytes for the whole tenant across every bucket —
     /// disk truth, same ledger as the part/quota checks.
     fn tenant_staging_bytes(&self, tdir: &std::path::Path) -> u64 {
@@ -1210,6 +1229,53 @@ mod tests {
         );
         let _ = std::fs::remove_dir_all(&base);
     }
+
+    /// Issue #400: a completed tenant purge drops the idle
+    /// tenant-lock entry; a lock with an in-flight holder is kept
+    /// (removing it could split mutual exclusion) and drops on a
+    /// later purge once idle.
+    #[tokio::test]
+    async fn purge_drops_idle_tenant_lock_only() {
+        let base = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../target/tmp-issue400-r2lock")
+            .join(uuid::Uuid::now_v7().hyphenated().to_string());
+        std::fs::create_dir_all(&base).unwrap();
+        let root = base.join("r2");
+        let provider = FsR2Provider::new(root.clone(), 64 * 1024 * 1024).unwrap();
+        let inner = &provider.inner;
+        // A valid purge target id (`of-...`) and tenant.
+        let bucket = "of-0123456789abcdef";
+        let tdir = root.join(of_securefs::segment_encode("t1"));
+        let bdir = tdir.join(of_securefs::segment_encode(bucket));
+
+        // Stage a tenant lock via a real multipart create.
+        inner
+            .create_multipart_block(&tdir, &bdir, "k", &Default::default())
+            .unwrap();
+        assert_eq!(inner.tenant_locks.lock().unwrap().len(), 1);
+
+        // Held lock: purge completes but the entry stays.
+        let held = inner.tenant_lock(&tdir);
+        let _guard = held.lock().unwrap();
+        let outcome = provider.purge_prefix("t1", bucket, 100).await.unwrap();
+        assert!(outcome.complete);
+        assert_eq!(
+            inner.tenant_locks.lock().unwrap().len(),
+            1,
+            "in-flight tenant lock must survive purge"
+        );
+        drop(_guard);
+        drop(held);
+
+        // Once idle, the next completed purge drops the entry.
+        let outcome = provider.purge_prefix("t1", bucket, 100).await.unwrap();
+        assert!(outcome.complete);
+        assert!(
+            inner.tenant_locks.lock().unwrap().is_empty(),
+            "idle tenant lock dropped on purge"
+        );
+        let _ = std::fs::remove_dir_all(&base);
+    }
 }
 
 impl FsR2Provider {
@@ -1235,6 +1301,14 @@ impl FsR2Provider {
             .root
             .join(of_securefs::segment_encode(tenant_id))
             .join(of_securefs::segment_encode(bucket_name));
-        crate::purge::purge_dir_bounded(&dir, max_files).await
+        let outcome = crate::purge::purge_dir_bounded(&dir, max_files).await?;
+        if outcome.complete {
+            // Issue #400: the tenant's bucket is gone — drop its
+            // (now idle) tenant lock so the map does not grow by
+            // one entry per tenant ever seen.
+            let tdir = self.inner.root.join(of_securefs::segment_encode(tenant_id));
+            self.inner.drop_tenant_lock_if_idle(&tdir);
+        }
+        Ok(outcome)
     }
 }

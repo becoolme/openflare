@@ -460,6 +460,9 @@ async fn run_async(
     let mut deps = SupervisorDeps::default();
     deps.cache = cache_service;
     deps.ae = ae_service.clone();
+    // Issue #400: same hub the assembler registers workers into —
+    // the supervisor host unregisters them from it at reap.
+    deps.log_hub = log_hub.clone();
     deps.placement = placement.clone();
     // P3c-2: snapshot surface (same store + concrete manifest impl)
     // + migration coordinator shared with the control listener.
