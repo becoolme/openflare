@@ -4,8 +4,11 @@
 //! same header the [`crate::authorize::Authorizer`] verifies against
 //! the signed `compute.desired` snapshot before the binding executes.
 //! Malformed/absent headers fold to `_unknown`; cardinality is capped
-//! per metric and folds into `worker_id="_overflow"`. Fixed enum
-//! labels only — never paths, methods or tenant data.
+//! per metric and folds every identity label (`tenant`, `worker_id`,
+//! `queue`, `bucket`) into `_overflow` past the cap. Fixed enum
+//! labels only — never paths, methods or tenant data. Series for a
+//! tenant that leaves the desired set are removed via
+//! [`forget_tenant`] instead of leaking for the process lifetime.
 
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
@@ -330,10 +333,20 @@ pub fn router() -> axum::Router {
         .route("/readyz", get(health_probe))
 }
 
+/// Forget every series labelled with tenant `tenant` (all metrics):
+/// called when a tenant leaves the provider's desired set, so its
+/// series do not leak for the process lifetime. A tenant that later
+/// returns recreates its series from zero (a normal Prometheus
+/// counter reset).
+pub fn forget_tenant(tenant: &str) {
+    reg().remove_label_value("tenant", tenant);
+}
+
 /// Label pairs present in `previous` but absent from `current` —
-/// these stale gauge series must be explicitly zeroed each sweep (a
+/// these stale gauge series must be explicitly removed each sweep (a
 /// set-only gauge leaks the last value forever once a tenant/bucket
-/// drains or disappears). Extracted pure so the zeroing discipline is
+/// drains or disappears, and zeroing would keep the series alive
+/// forever). Extracted pure so the removal discipline is
 /// unit-testable.
 pub fn vanished_series(
     previous: &std::collections::HashSet<(String, String)>,
@@ -348,7 +361,7 @@ mod tests {
     use std::collections::HashSet;
 
     #[test]
-    fn vanished_series_zeroes_only_disappeared_pairs() {
+    fn vanished_series_identifies_only_disappeared_pairs() {
         let prev: HashSet<(String, String)> = [
             ("t1".to_string(), "b1".to_string()),
             ("t1".to_string(), "b2".to_string()),
@@ -362,9 +375,9 @@ mod tests {
         assert_eq!(gone.len(), 2);
         assert!(gone.contains(&("t1".to_string(), "b1".to_string())));
         assert!(gone.contains(&("t2".to_string(), "b1".to_string())));
-        // Empty previous round → nothing to zero.
+        // Empty previous round → nothing to remove.
         assert!(vanished_series(&HashSet::new(), &current).is_empty());
-        // Identical rounds → nothing to zero.
+        // Identical rounds → nothing to remove.
         assert!(vanished_series(&prev, &prev).is_empty());
     }
 }

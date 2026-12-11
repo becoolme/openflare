@@ -97,9 +97,3 @@ pub async fn cmd_workflows_plane(args: &[String]) -> Result<(), String> {
     }
     Ok(())
 }
-
-// The dispatch decision that routes a d1 action into the data-plane path.
-// Kept as a pure function so the regression test can prove export/import
-// stay reachable -- when they were missing here the commands silently fell
-// through to the management usage error even though cmd_d1_data implemented
-// them.

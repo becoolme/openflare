@@ -24,4 +24,5 @@ members = [
     "of-sql",
     "of-container-agent",
     "of-container-gateway",
+    "xtask",
 ]

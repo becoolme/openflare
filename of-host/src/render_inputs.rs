@@ -48,9 +48,12 @@ pub enum RenderInputsError {
     TooLarge,
 }
 
-/// Typed provider for hot-render inputs. `load` is called once per
-/// converge (cheap: two small JSON files) and again inside assemble —
-/// implementations must return the freshest committed state each call.
+/// Typed provider for hot-render inputs. `load` is called ONCE per
+/// converge: the converger freezes that snapshot and uses it for every
+/// tenant's fingerprint and any assembly in the same tick. Outside
+/// converge (actor retry-reassembly) `load` is called again, so a
+/// rotated secret is picked up without a restart. Implementations must
+/// return the freshest committed state each call.
 pub trait RenderInputsProvider: Send + Sync + Debug {
     /// Freshly load vars + secrets; any failure fails closed.
     fn load(&self) -> Result<RenderInputs, RenderInputsError>;
@@ -171,8 +174,22 @@ impl RenderInputsProvider for FileRenderInputs {
 /// Secret values enter only via a keyed hash (`pepper`): the digest
 /// changes with the value but can never reveal it.
 pub fn inputs_material(inputs: &RenderInputs, pepper: &[u8; 32], material: &mut Vec<u8>) {
+    inputs_material_for(inputs, None, pepper, material)
+}
+
+/// Same material as [`inputs_material`], optionally restricted to one
+/// tenant. The converge loads the union ONCE and fingerprints each
+/// tenant from that shared snapshot — filtering here costs a map walk
+/// instead of cloning and dropping every other tenant's entries.
+pub fn inputs_material_for(
+    inputs: &RenderInputs,
+    tenant_id: Option<&str>,
+    pepper: &[u8; 32],
+    material: &mut Vec<u8>,
+) {
     use sha2::Digest;
-    for (t, map) in &inputs.vars {
+    let wanted = |t: &String| tenant_id.is_none_or(|id| id == t);
+    for (t, map) in inputs.vars.iter().filter(|(t, _)| wanted(t)) {
         for (k, v) in map {
             material.push(0);
             material.extend_from_slice(t.as_bytes());
@@ -182,7 +199,7 @@ pub fn inputs_material(inputs: &RenderInputs, pepper: &[u8; 32], material: &mut 
             material.extend_from_slice(v.as_bytes());
         }
     }
-    for (t, map) in &inputs.secrets {
+    for (t, map) in inputs.secrets.iter().filter(|(t, _)| wanted(t)) {
         for (k, v) in map {
             let mut h = sha2::Sha256::new();
             h.update(pepper);
@@ -194,6 +211,29 @@ pub fn inputs_material(inputs: &RenderInputs, pepper: &[u8; 32], material: &mut 
             material.push(1);
             material.extend_from_slice(&h.finalize());
         }
+    }
+}
+
+/// One tenant's slice of a loaded union, in the same shape
+/// `of_config` expects. Rendering only ever resolves refs inside the
+/// owning tenant's maps, so carrying the other tenants there would
+/// only re-validate (and clone) the whole file per assemble.
+pub fn tenant_render_inputs(inputs: &RenderInputs, tenant_id: &str) -> RenderInputs {
+    RenderInputs {
+        vars: inputs
+            .vars
+            .get(tenant_id)
+            .cloned()
+            .map(|map| (tenant_id.to_string(), map))
+            .into_iter()
+            .collect(),
+        secrets: inputs
+            .secrets
+            .get(tenant_id)
+            .cloned()
+            .map(|map| (tenant_id.to_string(), map))
+            .into_iter()
+            .collect(),
     }
 }
 
