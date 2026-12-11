@@ -8,8 +8,11 @@ mod common;
 use common::*;
 use of_host::artifact::BundleCache;
 use of_host::assemble::{AssembleError, Assembler, EmitMode};
-use of_host::render_inputs::{FileRenderInputs, RenderInputsError, RenderInputsProvider};
+use of_host::render_inputs::{
+    FileRenderInputs, RenderInputs, RenderInputsError, RenderInputsProvider,
+};
 use of_host::supervisor::TenantAssembler;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
 fn write_mode(path: &std::path::Path, bytes: &[u8], mode: u32) {
@@ -275,4 +278,104 @@ fn tenant_fingerprint_ignores_other_tenants_inputs() {
 
     write_mode(&secrets, b"invalid", 0o600);
     assert!(asm.tenant_params_fingerprint("t1").is_err());
+}
+
+/// Provider that counts `load` calls — issue #396: a converge tick
+/// must read the render-inputs file once, not once per tenant.
+#[derive(Debug)]
+struct CountingInputs {
+    inner: FileRenderInputs,
+    loads: AtomicUsize,
+}
+
+impl CountingInputs {
+    fn new(inner: FileRenderInputs) -> Self {
+        Self {
+            inner,
+            loads: AtomicUsize::new(0),
+        }
+    }
+
+    fn loads(&self) -> usize {
+        self.loads.load(Ordering::SeqCst)
+    }
+
+    fn reset(&self) {
+        self.loads.store(0, Ordering::SeqCst);
+    }
+}
+
+impl RenderInputsProvider for CountingInputs {
+    fn load(&self) -> Result<RenderInputs, RenderInputsError> {
+        self.loads.fetch_add(1, Ordering::SeqCst);
+        self.inner.load()
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn converge_loads_render_inputs_once_per_tick() {
+    use of_host::supervisor::{SupervisorHost, TenantRegistry};
+
+    let dir = tempfile::tempdir().unwrap();
+    let vars = tmpfile(&dir, "vars.json", br#"{"t1":{"key":"one"}}"#);
+    let provider = Arc::new(CountingInputs::new(FileRenderInputs::new(
+        Some(vars.clone()),
+        None,
+    )));
+    let fx = common::Fixture::new();
+    let (source, digest) = seeded_bundle();
+    let asm: Arc<dyn TenantAssembler> = Arc::new(Assembler::new(
+        stub_binary(),
+        fx.work_root(),
+        Arc::new(BundleCache::new(fx.dir.path().join("cache"))),
+        source,
+        EmitMode::StubJson,
+        Default::default(),
+        Default::default(),
+        vec![],
+        provider.clone(),
+    ));
+    let registry = TenantRegistry::new();
+    let mut host = SupervisorHost::new(
+        registry,
+        of_host::supervisor::SupervisorDeps::default(),
+        test_params(),
+    );
+    let desired = snapshot_protocol::compute_desired::ComputeDesired {
+        container_deletions: Vec::new(),
+        schema_version: 1,
+        cell_id: "cell".into(),
+        revision: 1,
+        tenants: vec![
+            tenant("t1", vec![worker("w1", "a.test", &digest)]),
+            tenant("t2", vec![worker("w2", "b.test", &digest)]),
+        ],
+        deletions: vec![],
+    };
+
+    // First tick: one load serves both fingerprints AND the assemble.
+    let first = host.converge(&desired, &asm);
+    assert_eq!(
+        first.applied,
+        vec!["t1".to_string(), "t2".to_string()],
+        "both tenants assembled"
+    );
+    assert_eq!(
+        provider.loads(),
+        1,
+        "one render-inputs read for the whole converge"
+    );
+
+    // Steady tick: still one load, no assembly.
+    provider.reset();
+    let second = host.converge(&desired, &asm);
+    assert!(second.applied.is_empty());
+    assert_eq!(second.unchanged, vec!["t1".to_string(), "t2".to_string()]);
+    assert_eq!(
+        provider.loads(),
+        1,
+        "a steady tick reads the file once regardless of tenant count"
+    );
+
+    host.shutdown_all(std::time::Duration::from_secs(15)).await;
 }

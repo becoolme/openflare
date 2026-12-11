@@ -30,3 +30,7 @@ contract/reports/
 
 # Runtime comparison harness output (scripts/bench/runtime-compare.sh)
 bench-results/
+
+# Soak harness output (scripts/soak.sh, cargo xtask soak)
+soak-results/
+soak-results-*/

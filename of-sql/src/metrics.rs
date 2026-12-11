@@ -106,6 +106,16 @@ pub fn set_open_databases(n: usize) {
     reg().set("of_sql_open_databases", &[], n as f64);
 }
 
+/// Forget every series labelled with this database id (`database_id`
+/// label): called when a database is dropped or its tombstone GC
+/// reclaim finishes, so per-database series do not leak. Ids that
+/// [`crate::service::DbLabels`] folded to `_overflow`/`_unknown` have
+/// no series under their raw id, so this is a no-op for them (the
+/// aggregate overflow series is intentionally retained).
+pub fn forget_database(database_id: &str) {
+    reg().remove_label_value("database_id", database_id);
+}
+
 /// `reason` ∈ `publish|checkpoint|claim|restore|tombstone|gc`.
 pub fn persistence_failure(reason: &'static str) {
     reg().inc(

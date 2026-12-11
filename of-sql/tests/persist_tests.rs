@@ -838,6 +838,137 @@ fn snapshot_over_cap_backs_off_and_reports() {
     assert!(d.chain_len >= 6, "chain_len grows: {d:?}");
 }
 
+/// Soak scale: `OF_SOAK_OPS` overrides the default iteration count
+/// (clamped by the caller to its meaningful range).
+fn soak_ops(default: u64) -> u64 {
+    std::env::var("OF_SOAK_OPS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(default)
+}
+
+/// Growth soak (#402, object count + segment chain bound): sustained
+/// commits with periodic checkpointing, across repeated lease-takeover
+/// restarts (each restore runs the orphan GC). After every restart the
+/// segment-object count, snapshot-object count and live segment chain
+/// length must stay within the retained window -- independent of how
+/// many commits came before -- instead of growing with total history.
+/// Timeline chunk objects are sampled without a bound: they are an
+/// append-only Time Travel index whose retention tightening is tracked
+/// separately (see docs/soak.md).
+#[test]
+#[ignore = "soak growth test; run with --ignored via scripts/soak.sh"]
+fn growth_soak_persist_objects_and_chain_stay_bounded() {
+    use of_sql::persist::SNAP_RETENTION;
+    const EVERY: u64 = 8;
+    // Per-restart writes stay below one GC pass budget
+    // (MAX_GC_DELETES_PER_PASS), so one restore can drain the backlog.
+    let writes_per_round = (soak_ops(160).clamp(64, 200) / EVERY) * EVERY;
+    let seg_max = 2 * EVERY + 8;
+    let tmp = tempfile::tempdir().unwrap();
+    let mem = Arc::new(MemoryStore::new());
+    let store: Arc<dyn ObjectStore> = mem.clone();
+    let clock = Arc::new(TestClock::new(1_000_000));
+
+    let engine_holder = |round: u32| {
+        let root = tmp.path().join(format!("r{round}"));
+        let p = Arc::new(Persister::new(
+            store.clone(),
+            PersistConfig {
+                lease_ms: 10_000,
+                clock_skew_margin_ms: 500,
+                holder: format!("H{round}"),
+                checkpoint_every_commits: EVERY,
+                retention_ms: 60_000,
+                snapshot_max_bytes: 1 << 30,
+            },
+            clock.clone(),
+            root.clone(),
+            D1,
+        ));
+        registry(root, p)
+    };
+
+    let sample_objects = |round: u32| {
+        let prefix = format!("db/{DB}/");
+        let keys = mem.keys();
+        let seg_objects = keys
+            .iter()
+            .filter(|k| k.starts_with(&prefix) && k.ends_with(".seg"))
+            .count();
+        let snap_objects = keys
+            .iter()
+            .filter(|k| k.starts_with(&prefix) && k.ends_with(".snap"))
+            .count();
+        let timeline_chunks = keys
+            .iter()
+            .filter(|k| k.starts_with(&prefix) && k.contains("/timeline/"))
+            .count();
+        assert!(
+            seg_objects as u64 <= seg_max,
+            "round {round}: {seg_objects} segment objects over bound {seg_max}"
+        );
+        assert!(
+            snap_objects <= SNAP_RETENTION + 1,
+            "round {round}: {snap_objects} snapshot objects over retention bound"
+        );
+        println!(
+            "OF_SOAK_SAMPLE {{\"metric\":\"of_sql_persist_segment_objects\",\"value\":{seg_objects},\"max\":{seg_max},\"round\":{round},\"constant\":true,\"max_growth\":8}}"
+        );
+        println!(
+            "OF_SOAK_SAMPLE {{\"metric\":\"of_sql_persist_snapshot_objects\",\"value\":{snap_objects},\"max\":{},\"round\":{round},\"constant\":true,\"max_growth\":0}}",
+            SNAP_RETENTION + 1
+        );
+        println!(
+            "OF_SOAK_SAMPLE {{\"metric\":\"of_sql_persist_timeline_chunks\",\"value\":{timeline_chunks},\"round\":{round}}}"
+        );
+        println!(
+            "OF_SOAK_SAMPLE {{\"metric\":\"of_sql_persist_total_objects\",\"value\":{},\"round\":{round}}}",
+            keys.iter().filter(|k| k.starts_with(&prefix)).count()
+        );
+    };
+
+    // Round 0 runs on the first lease; rounds 1..=3 each start with a
+    // takeover restore (which runs gc_orphans) on a fresh local root.
+    for round in 0..4u32 {
+        let reg = engine_holder(round);
+        let e = reg.get(D1, DB).unwrap();
+        if round > 0 {
+            sample_objects(round);
+        }
+        if round == 0 {
+            write(&e, "CREATE TABLE t(v INTEGER)").unwrap();
+        }
+        for i in 0..writes_per_round {
+            write(
+                &e,
+                &format!("INSERT INTO t VALUES ({})", round as u64 * 1000 + i),
+            )
+            .unwrap();
+        }
+        let chain_len = e.chain_len().unwrap_or(0);
+        assert!(
+            chain_len <= EVERY,
+            "round {round}: chain_len {chain_len} over checkpoint bound {EVERY}"
+        );
+        println!(
+            "OF_SOAK_SAMPLE {{\"metric\":\"of_sql_persist_chain_len\",\"value\":{chain_len},\"max\":{EVERY},\"round\":{round},\"constant\":true,\"max_growth\":{EVERY}}}"
+        );
+        drop(e);
+        drop(reg);
+        // Expire the lease so the next round takes over at a new epoch.
+        clock.advance(20_000);
+    }
+    // One last takeover purely to sample the post-GC object counts.
+    let reg = engine_holder(4);
+    let e = reg.get(D1, DB).unwrap();
+    sample_objects(4);
+    assert_eq!(
+        read_i64(&e, "SELECT count(*) AS count FROM t"),
+        (4 * writes_per_round) as i64
+    );
+}
+
 /// ---------- drop tombstone: manifest CAS fences first, then local cleanup ----------
 
 #[test]

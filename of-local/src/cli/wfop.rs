@@ -1,6 +1,6 @@
 //! `of wfop` control-plane command implementation.
 
-use super::args::{arg, num_flag};
+use super::args::arg;
 use super::output::print_json;
 use super::plane::{cell_op_wait_ms, plane_context, wait_plane_op};
 
