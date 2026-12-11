@@ -407,6 +407,10 @@ fn declare_all(r: &Registry) {
         "of_host_do_switch_waits_total",
         "Serialized DO storage switches that waited for the old             generation to drain.",
     );
+    r.declare_counter(
+        "of_host_do_switch_scope_busy_total",
+        "DO switch pipeline runs refused because a concurrent run             already holds the same scope (tenant/worker/class/dir) —             the refused run fails closed before any placement or             restore work and is retried later.",
+    );
     // MIG-11: serialized-switch phase split of the
     // `of_host_do_switch_wait_seconds` total — {stage} is one of
     // drain_to_sigterm | waituntil_wait | sigterm_to_exit | placement
