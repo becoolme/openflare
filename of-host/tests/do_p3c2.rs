@@ -94,6 +94,55 @@ fn snapshot_upload_restore_roundtrip() {
     let _ = std::fs::remove_dir_all(&tmp);
 }
 
+/// A failed upload must not leak the staged full copy of the class.
+/// `seq` is `now_ms`, so every failed attempt stages under a fresh
+/// `snap-{class}-{seq}` name — without unconditional cleanup each
+/// failure leaves one more copy behind, fastest exactly when the disk
+/// is already filling up.
+#[test]
+fn failed_upload_leaves_no_staged_copy() {
+    let tmp = tmpdir("uploadfail");
+    let class_dir = tmp.join("class");
+    mk_sqlite(&class_dir, 11);
+    let mem = Arc::new(MemoryStore::new());
+    let store: Arc<dyn ObjectStore> = mem.clone();
+    let plc = Arc::new(ManifestDoPlacement::new(store.clone(), "c", 60_000, 5_000));
+    let sc = scope(class_dir.clone());
+    let lease = plc.acquire(&sc).unwrap();
+    let tmp_root = tmp.join("stage");
+    std::fs::create_dir_all(&tmp_root).unwrap();
+
+    for seq in 1..=2 {
+        // The store's next put fails — the payload upload aborts before
+        // the manifest/commit, mirroring a full or unreachable backend.
+        mem.inject_put_failures(vec![of_objstore::StoreError::unavailable(
+            false,
+            "injected put failure",
+        )]);
+        let r = upload_snapshot(
+            &store,
+            &plc,
+            &sc,
+            lease.epoch,
+            seq,
+            &tmp_root,
+            of_host::do_placement_store::SnapKind::Periodic,
+            None,
+        );
+        assert!(r.is_err(), "injected put failure must surface (seq {seq})");
+    }
+
+    let left: Vec<String> = std::fs::read_dir(&tmp_root)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    assert!(
+        left.is_empty(),
+        "failed uploads leaked staged copies: {left:?}"
+    );
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
 /// Corrupted snapshot object → restore fails closed, local data
 /// untouched (fail closed at integrity, never halfway).
 #[test]
