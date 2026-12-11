@@ -957,9 +957,17 @@ fn phase_one(
                         return fail_out(out, abort, f);
                     }
                     // The ONE verdict for the whole unit, judged only
-                    // now — an overrun still fails the attempt but the
-                    // retry converges fast (dir Intact, marker clear).
-                    if unit_t0.elapsed() > deps.cfg.restore_timeout {
+                    // now. When a restore or replay ran, an overrun still
+                    // fails the attempt; the retry skips the completed
+                    // unit rather than splitting it. When local data won
+                    // and no replay is owed, there is no restore unit to
+                    // bound: the scan has already finished, so failing
+                    // cannot shorten the hold and every retry would repeat
+                    // the same integrity checks without making progress
+                    // (#448).
+                    if (restored || needs_replay)
+                        && unit_t0.elapsed() > deps.cfg.restore_timeout
+                    {
                         tracing::error!(
                             tenant = %tenant,
                             class = %scope.class_key,
@@ -2422,6 +2430,20 @@ mod tests {
     /// `obj1.sqlite-wal` persists, one post-baseline commit ('b')
     /// plus one never-uploaded live commit ('live') sit in it.
     fn b1_fixture_mode(tag: &str, end: B1End) -> B1Fx {
+        b1_fixture_mode_extra_dbs(tag, end, 0, 0, 0)
+    }
+
+    /// `b1_fixture_mode` plus `extra_dbs` additional manifest databases
+    /// that grow once after the snapshot (and after the WAL tail stops).
+    /// The snapshot and the WAL chain stay small; only the cleanly closed
+    /// local files carry the extra pages the health scan has to read.
+    fn b1_fixture_mode_extra_dbs(
+        tag: &str,
+        end: B1End,
+        extra_dbs: usize,
+        extra_rows: usize,
+        extra_row_bytes: usize,
+    ) -> B1Fx {
         let dir = pipe_dir(tag);
         let tenant_dir = dir.join("do-t");
         let ck = "f".repeat(64);
@@ -2429,6 +2451,12 @@ mod tests {
         std::fs::create_dir_all(&class_dir).unwrap();
         let conn = mk_db(&class_dir, "obj1");
         put(&conn, "a", "1");
+        let mut extra_conns = Vec::new();
+        for i in 0..extra_dbs {
+            let c = mk_db(&class_dir, &format!("extra{i}"));
+            put(&c, "a", "1");
+            extra_conns.push(c);
+        }
         let store = std::sync::Arc::new(of_objstore::MemoryStore::new());
         let dyn_store: std::sync::Arc<dyn ObjectStore> = store.clone();
         let placement = crate::do_placement_store::ManifestDoPlacement::new(
@@ -2475,6 +2503,10 @@ mod tests {
         wal.tick(&ck);
         wal.tick(&ck);
         placement.claim_writer(&scope, epoch).unwrap();
+        assert!(
+            extra_dbs == 0 || end == B1End::ClosedNewer,
+            "post-snapshot extra-db growth is modelled only for a clean close"
+        );
         match end {
             B1End::Live => {
                 // A live commit the chain NEVER saw — replaying over this
@@ -2495,6 +2527,25 @@ mod tests {
                 put(&conn, "c", "3");
                 wal.stop(&ck);
                 conn.close().ok();
+                for mut c in extra_conns {
+                    put(&c, "c", "3");
+                    if extra_rows > 0 {
+                        // One transaction per database: these rows exist only
+                        // to give integrity_check pages to scan, not to model
+                        // a write workload, so per-row commits would needlessly
+                        // slow the test.
+                        let tx = c.transaction().unwrap();
+                        for row in 0..extra_rows {
+                            tx.execute(
+                                "INSERT OR REPLACE INTO t VALUES (?1, zeroblob(?2))",
+                                (format!("bulk{row}"), extra_row_bytes as i64),
+                            )
+                            .unwrap();
+                        }
+                        tx.commit().unwrap();
+                    }
+                    c.close().ok();
+                }
             }
         }
         B1Fx {
@@ -3640,6 +3691,47 @@ mod tests {
                 "{tag}: no replay marker beside live data"
             );
         }
+    }
+
+    /// #448: a clean Newer dir performs no restore and owes no WAL
+    /// replay, so its local health classification must not be charged to
+    /// `restore_timeout`. The extra databases give the scan real work;
+    /// the 1 ms bound is far below it. Pre-fix every attempt finished the
+    /// scan, then failed `Budget("restore_read")` and the +5 s retry paid
+    /// the same scan again forever. The switch must instead launch the
+    /// healthy local data it has already proven.
+    #[test]
+    fn newer_local_dir_health_scan_is_not_charged_to_restore_timeout() {
+        const EXTRA_DBS: usize = 16;
+        let fx = b1_fixture_mode_extra_dbs(
+            "rd-many-newer",
+            B1End::ClosedNewer,
+            EXTRA_DBS,
+            64,
+            16 * 1024,
+        );
+        let db = fx.scope.class_dir.join("obj1.sqlite");
+        let ins = vec![PipeIn {
+            scope: fx.scope.clone(),
+            carry: Carry::Lease(fx.epoch),
+            transfer_src: None,
+        }];
+        let small = PipeCfg {
+            restore_timeout: Duration::from_millis(1),
+            ..cfg(4)
+        };
+        let out = run(&b1_deps_no_wal(&fx, small), &ins);
+        assert!(
+            out[0].result.is_ok(),
+            "a local-wins classification must not loop on restore_timeout: {:?}",
+            out[0].result
+        );
+        assert_eq!(get_val(&db, "c").as_deref(), Some("3"));
+        for i in 0..EXTRA_DBS {
+            let extra = fx.scope.class_dir.join(format!("extra{i}.sqlite"));
+            assert_eq!(get_val(&extra, "c").as_deref(), Some("3"));
+        }
+        assert!(backup_dirs(&fx).is_empty(), "nothing was replaced");
     }
 
     /// A lease-epoch marker that cannot be durably written is a
