@@ -17,6 +17,17 @@ fn block<T: Send>(f: impl std::future::Future<Output = T> + Send) -> T {
     of_objstore::block_on_store(async move { Ok::<T, ()>(f.await) }).unwrap()
 }
 
+/// Per-request timeout for the complete-timeout tests: small enough that the
+/// client gives up on a stalled complete, large enough that streaming a
+/// multipart object to the mock is never cut off while tests run in parallel.
+const COMPLETE_TIMEOUT_TEST: Duration = Duration::from_millis(500);
+
+/// How long the mock keeps a complete response open after committing the
+/// object. The client's complete timeout is six times the request timeout
+/// (3 s here), so this must be comfortably longer; the test itself finishes at
+/// the client timeout, not when the mock finally answers.
+const SLOW_COMPLETE: Duration = Duration::from_secs(5);
+
 #[derive(Default)]
 struct MockState {
     /// key -> stored bytes (the key part of the path-style `/{bucket}/{key}`).
@@ -44,6 +55,25 @@ struct MockState {
     /// long before answering (simulating an S3 keeping the connection alive
     /// while it finalizes a large upload).
     slow_complete: Option<Duration>,
+    /// When true, part uploads answer with the MD5 of the part body and a
+    /// complete stores the S3 composite multipart ETag, so a HEAD can prove
+    /// which upload produced the object. Otherwise part ETags are opaque
+    /// (`part-N`), which cannot be used to prove ownership.
+    md5_etags: bool,
+    /// key -> ETag of the object written by a completed multipart upload.
+    object_etags: BTreeMap<String, String>,
+    /// When set, HEAD reports this ETag instead of the stored one (a competing
+    /// writer that committed a same-sized object under the same key).
+    head_etag_override: Option<String>,
+}
+
+/// S3 composite multipart ETag: `hex(md5(concat(raw part md5s)))-N`.
+fn composite_etag(part_md5s: &[String]) -> String {
+    let mut concat = Vec::with_capacity(part_md5s.len() * 16);
+    for md5_hex in part_md5s {
+        concat.extend_from_slice(&hex::decode(md5_hex).unwrap());
+    }
+    format!("{:x}-{}", md5::compute(&concat), part_md5s.len())
 }
 
 /// One query parameter from the raw request target, percent-decoded for the
@@ -180,10 +210,21 @@ fn handle_connection(state: Arc<Mutex<MockState>>, mut stream: std::net::TcpStre
             respond(&mut stream, "412 Precondition Failed", &[], b"");
         } else {
             let mut assembled = Vec::new();
+            let mut part_md5s: Vec<String> = Vec::new();
+            let md5_etags = st.md5_etags;
             for (_, part) in parts {
+                if md5_etags {
+                    part_md5s.push(format!("{:x}", md5::compute(&part)));
+                }
                 assembled.extend_from_slice(&part);
             }
-            st.objects.insert(key, assembled);
+            let etag = if md5_etags {
+                composite_etag(&part_md5s)
+            } else {
+                format!("final-{id}")
+            };
+            st.objects.insert(key.clone(), assembled);
+            st.object_etags.insert(key, etag.clone());
             let slow = st.slow_complete;
             drop(st);
             // A slow backend commits the object and only then holds the
@@ -192,13 +233,17 @@ fn handle_connection(state: Arc<Mutex<MockState>>, mut stream: std::net::TcpStre
             if let Some(delay) = slow {
                 std::thread::sleep(delay);
             }
+            let quoted = format!("\"{etag}\"");
             let xml = format!(
-                    "<?xml version=\"1.0\"?><CompleteMultipartUploadResult><ETag>\"final-{id}\"</ETag></CompleteMultipartUploadResult>"
+                    "<?xml version=\"1.0\"?><CompleteMultipartUploadResult><ETag>\"{etag}\"</ETag></CompleteMultipartUploadResult>"
                 );
             let _ = try_respond(
                 &mut stream,
                 "200 OK",
-                &[("etag", "\"final\""), ("content-type", "application/xml")],
+                &[
+                    ("etag", quoted.as_str()),
+                    ("content-type", "application/xml"),
+                ],
                 xml.as_bytes(),
             );
         }
@@ -217,8 +262,13 @@ fn handle_connection(state: Arc<Mutex<MockState>>, mut stream: std::net::TcpStre
             .entry(id)
             .or_default()
             .insert(number, body.clone());
+        let md5_etags = st.md5_etags;
         drop(st);
-        let etag = format!("\"part-{number}\"");
+        let etag = if md5_etags {
+            format!("\"{:x}\"", md5::compute(&body))
+        } else {
+            format!("\"part-{number}\"")
+        };
         respond(&mut stream, "200 OK", &[("etag", etag.as_str())], b"");
     } else if method == "PUT" {
         st.objects.insert(key, body);
@@ -332,11 +382,16 @@ fn handle_connection(state: Arc<Mutex<MockState>>, mut stream: std::net::TcpStre
         match st.objects.get(&key) {
             Some(bytes) => {
                 let len = bytes.len();
+                let etag = st
+                    .head_etag_override
+                    .clone()
+                    .or_else(|| st.object_etags.get(&key).cloned())
+                    .unwrap_or_else(|| "deadbeef".to_string());
                 drop(st);
                 let _ = respond_with_length(
                     &mut stream,
                     "200 OK",
-                    &[("etag", "\"deadbeef\"")],
+                    &[("etag", format!("\"{etag}\"").as_str())],
                     len,
                     b"",
                 );
@@ -910,10 +965,11 @@ fn get_to_file_completes_when_download_exceeds_request_timeout() {
 /// report success instead of aborting a completed upload.
 #[test]
 fn put_file_multipart_heads_object_after_complete_timeout() {
-    let timeout = Duration::from_millis(250);
+    let timeout = COMPLETE_TIMEOUT_TEST;
     let (store, state) = spawn_mock_with_timeout(
         MockState {
-            slow_complete: Some(Duration::from_millis(2_000)),
+            md5_etags: true,
+            slow_complete: Some(SLOW_COMPLETE),
             ..Default::default()
         },
         timeout,
@@ -942,5 +998,130 @@ fn put_file_multipart_heads_object_after_complete_timeout() {
             .iter()
             .any(|(m, p, _, _)| m == "HEAD" && p.starts_with("/b/w/snap-big.snap")),
         "a timed-out complete must be verified with HEAD"
+    );
+}
+
+/// After a complete timeout, HEAD only proves the object is ours when it has
+/// the same size AND the composite ETag of the part ETags we uploaded. A
+/// backend that answers HEAD with that proof lets the upload report success.
+#[test]
+fn put_file_multipart_accepts_head_proving_composite_etag() {
+    let timeout = COMPLETE_TIMEOUT_TEST;
+    let (store, state) = spawn_mock_with_timeout(
+        MockState {
+            md5_etags: true,
+            slow_complete: Some(SLOW_COMPLETE),
+            ..Default::default()
+        },
+        timeout,
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("big.snap");
+    let payload: Vec<u8> = (0u8..=255).cycle().take(9 * 1024 * 1024).collect();
+    std::fs::write(&src, &payload).unwrap();
+
+    let out = block(store.put_file("w/snap-big.snap", &src, true)).unwrap();
+    assert_eq!(out.len, payload.len() as u64);
+    assert_eq!(out.sha256, sha256_hex(&payload));
+
+    // One 9 MiB part: etag = md5(md5(part)) "-1".
+    let part_md5 = format!("{:x}", md5::compute(&payload));
+    let expected = format!("{:x}-1", md5::compute(hex::decode(&part_md5).unwrap()));
+    assert_eq!(
+        out.etag, expected,
+        "the reported etag must be the one proven by HEAD"
+    );
+
+    let st = state.lock().unwrap();
+    assert!(
+        st.aborted_uploads.is_empty(),
+        "a proven upload must not be aborted"
+    );
+    assert_eq!(st.objects.get("w/snap-big.snap"), Some(&payload));
+}
+
+/// A same-sized object at the key is not proof that our conditional create
+/// won: another writer's identical-length object has a different ETag, and
+/// reporting `Ok` would let a CAS caller believe it won the create.
+#[test]
+fn put_file_multipart_rejects_head_with_foreign_etag() {
+    let timeout = COMPLETE_TIMEOUT_TEST;
+    let (store, state) = spawn_mock_with_timeout(
+        MockState {
+            md5_etags: true,
+            slow_complete: Some(SLOW_COMPLETE),
+            // A competing writer's same-sized object now sits at the key.
+            head_etag_override: Some(format!("{:x}-1", md5::compute(b"someone else"))),
+            ..Default::default()
+        },
+        timeout,
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("big.snap");
+    let payload: Vec<u8> = (0u8..=255).cycle().take(9 * 1024 * 1024).collect();
+    std::fs::write(&src, &payload).unwrap();
+
+    let err = block(store.put_file("w/snap-big.snap", &src, true)).unwrap_err();
+    assert!(
+        matches!(
+            err,
+            of_objstore::StoreError::Unavailable {
+                retryable: true,
+                ..
+            }
+        ),
+        "a foreign same-sized object must fail closed, not report success: {err:?}"
+    );
+    let st = state.lock().unwrap();
+    assert!(
+        st.requests
+            .iter()
+            .any(|(m, p, _, _)| m == "HEAD" && p.starts_with("/b/w/snap-big.snap")),
+        "the timeout recovery must consult HEAD before failing"
+    );
+}
+
+/// Part ETags that are not plain MD5s cannot be folded into the composite
+/// ETag, so ownership of a same-sized object cannot be proven: fail closed.
+#[test]
+fn put_file_multipart_rejects_unprovable_part_etags() {
+    let timeout = COMPLETE_TIMEOUT_TEST;
+    let (store, state) = spawn_mock_with_timeout(
+        MockState {
+            // Opaque `part-N` ETags, and HEAD reports the etag the complete
+            // would have returned, so only the missing proof can fail this.
+            md5_etags: false,
+            slow_complete: Some(SLOW_COMPLETE),
+            ..Default::default()
+        },
+        timeout,
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("big.snap");
+    let payload: Vec<u8> = (0u8..=255).cycle().take(9 * 1024 * 1024).collect();
+    std::fs::write(&src, &payload).unwrap();
+
+    let err = block(store.put_file("w/snap-big.snap", &src, true)).unwrap_err();
+    assert!(
+        matches!(
+            err,
+            of_objstore::StoreError::Unavailable {
+                retryable: true,
+                ..
+            }
+        ),
+        "unprovable part ETags must fail closed: {err:?}"
+    );
+    let st = state.lock().unwrap();
+    assert!(
+        st.requests
+            .iter()
+            .any(|(m, p, _, _)| m == "HEAD" && p.starts_with("/b/w/snap-big.snap")),
+        "the timeout recovery must consult HEAD before failing"
+    );
+    assert_eq!(
+        st.objects.get("w/snap-big.snap"),
+        Some(&payload),
+        "the mock committed the bytes; the client still must not claim them"
     );
 }

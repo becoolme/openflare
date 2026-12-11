@@ -132,6 +132,29 @@ fn multipart_part_size(len: u64) -> u64 {
     by_cap.div_ceil(1024 * 1024) * 1024 * 1024
 }
 
+/// Composite multipart ETag of an upload, computed from the part ETags the
+/// backend returned: `hex(md5(concat(raw part md5))) + "-" + part count`. This
+/// is what S3/R2 report as the object's ETag after a multipart complete, so a
+/// HEAD can prove which upload produced an object.
+///
+/// `None` when any part ETag is not a plain 32-hex MD5: such an ETag cannot be
+/// folded into the composite form, so ownership of the object cannot be proven
+/// and the caller must fail closed rather than guess.
+fn proven_multipart_etag(parts: &[(u32, String)]) -> Option<String> {
+    if parts.is_empty() {
+        return None;
+    }
+    let mut concat = Vec::with_capacity(parts.len() * 16);
+    for (_, etag) in parts {
+        let raw = hex::decode(etag.trim_matches('"')).ok()?;
+        if raw.len() != 16 {
+            return None;
+        }
+        concat.extend_from_slice(&raw);
+    }
+    Some(format!("{:x}-{}", md5::compute(&concat), parts.len()))
+}
+
 impl S3Store {
     /// Build (timeout is enforced at the client level).
     pub fn new(cfg: S3StoreConfig) -> Result<Self, StoreError> {
@@ -496,6 +519,9 @@ impl S3Store {
                 return Err(e);
             }
         };
+        // Fold the part ETags into the composite ETag the backend would report
+        // for our upload before `parts` is consumed by the complete request.
+        let expected_etag = proven_multipart_etag(&parts);
         match self
             .complete_multipart(key, &upload_id, &parts, if_none_match)
             .await
@@ -505,7 +531,10 @@ impl S3Store {
                 // A timeout or 5xx can arrive after the backend already
                 // committed the object (S3 keeps the connection open while it
                 // finalizes). HEAD before declaring failure and aborting, so a
-                // completed upload is not reported as an error.
+                // completed upload is not reported as an error -- but only
+                // when HEAD proves the object is the one we uploaded. A
+                // same-sized object can be a competing writer's, which for a
+                // conditional create must not be reported as our success.
                 if matches!(
                     e,
                     StoreError::Unavailable {
@@ -514,7 +543,10 @@ impl S3Store {
                     }
                 ) {
                     if let Ok(Some(meta)) = self.head(key).await {
-                        if meta.size == len {
+                        let proven = expected_etag.as_deref().is_some_and(|expected| {
+                            meta.etag.eq_ignore_ascii_case(expected) && meta.size == len
+                        });
+                        if proven {
                             return Ok(super::FilePutOutcome {
                                 etag: meta.etag,
                                 sha256,
