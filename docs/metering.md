@@ -25,6 +25,43 @@ same scoped cell token as the log shipper. See
 Counters are incremented on the platform-trusted path (host ingress proxy and
 provider dispatch); worker code cannot write them.
 
+## Durable Object metering
+
+The platform wrapper inside each tenant worker keeps per-class
+cumulative counters (keyed by worker and Durable Object class only,
+never by instance) and the aggregate probe serves them at
+`GET /of/do-usage` as `{workerId: {className: counters}}` with the
+exact SQL row deltas, KV estimates, alarm rows, and request counts
+by kind from the row/request metering. Two further fields estimate
+billable active duration:
+
+- `activeSeconds`: approximate wall-clock seconds the class's
+  instances were active. Per instance a busy counter is incremented
+  when `fetch`, an RPC method, `alarm`,
+  `webSocketMessage`/`webSocketClose`/`webSocketError` starts or a
+  `ctx.waitUntil` promise is registered, and decremented when each
+  settles; time while the counter is above zero is accumulated, so
+  overlapping work on one instance counts once (the union of
+  intervals) and idle time between requests counts nothing.
+  Cloudflare bills duration as GB-s at a fixed 128 MB while active,
+  so `activeSeconds` times 128 MB is the duration estimate.
+- `complete`: `true` unless the instance cap below overflowed.
+
+At most 256 instances per class are tracked per generation. When a
+257th distinct instance appears, the class is marked
+`complete=false` and later instances contribute no active time.
+
+Known divergences from Cloudflare billing:
+
+- workerd's clock only advances on I/O, so CPU-bound spans with no
+  I/O can under-report.
+- Timers and I/O outside a tracked handler (for example a bare
+  `setTimeout` callback, or a promise nobody registered with
+  `waitUntil`) are missed.
+- A non-hibernatable `ws.accept()` socket is billed by Cloudflare
+  for its whole lifetime, but here only its
+  message/close/error handlers count (follow-up).
+
 ## Provider subrequest counters
 
 Provider binding calls are counted by the provider process, separately from
