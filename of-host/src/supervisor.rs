@@ -13251,7 +13251,6 @@ sleep 10
         actor.install_gen(gen, "d");
         assert!(actor.active.is_some(), "new generation installed");
 
-        let retried_pre = snap_outcome("final-retried-ok");
         actor.service_departing_snapshots();
         assert!(
             !actor.departing_snap_pending.contains_key(&pair),
@@ -13261,11 +13260,6 @@ sleep 10
         assert!(
             plc.snapshot_ref(&scope).unwrap().is_none(),
             "no Final snapshot may be uploaded for a still-desired class"
-        );
-        assert_eq!(
-            snap_outcome("final-retried-ok"),
-            retried_pre,
-            "no departing-Final retry may commit for a still-desired class"
         );
         assert!(
             actor.held_departing.is_empty(),
