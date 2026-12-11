@@ -19,7 +19,10 @@
 //!   the next acquirer takes `epoch+1` with a fresh lease.
 //! - `commit_snapshot`: CAS the manifest's `snapshot` ref ONLY while
 //!   `manifest.epoch == caller_epoch` — uploads committed under a
-//!   fenced epoch can never be referenced (orphan objects GC later).
+//!   fenced epoch can never be referenced. After every successful
+//!   commit (issue #421) the superseded snapshot objects are GC'd:
+//!   only the just-committed snapshot and the previously committed
+//!   one are retained (see `gc_superseded_snapshots`).
 
 use crate::do_placement::{
     DoPlacement, PlacementEpoch, PlacementError, PlacementLease, PlacementScope,
@@ -43,6 +46,36 @@ pub fn snap_manifest_key(class_key: &str, epoch: u64, seq: u64) -> String {
 /// Data-object key for one snapshot file.
 pub fn snap_file_key(class_key: &str, epoch: u64, seq: u64, rel: &str) -> String {
     format!("{}-{seq}/files/{rel}", snap_prefix(class_key, epoch))
+}
+
+/// Issue #421: max snapshot objects a single post-commit GC pass
+/// deletes (including failed attempts). The remainder is deleted by
+/// the next successful commit — same bounded, idempotent shape as
+/// the WAL segment GC (`do_wal::gc_segments`).
+pub const SNAP_GC_MAX_DELETES_PER_PASS: usize = 256;
+
+/// Parse a snapshot object key back to its `(epoch, seq)` identity:
+/// `do/{key}/{epoch}/snap-{seq}.json` (manifest) or
+/// `do/{key}/{epoch}/snap-{seq}/files/...` (payload). Any other
+/// layout returns `None` and is never GC'd on a guess.
+fn parse_snap_key(class_key: &str, key: &str) -> Option<(u64, u64)> {
+    let rest = key.strip_prefix(&format!("do/{class_key}/"))?;
+    let (epoch_str, tail) = rest.split_once('/')?;
+    let epoch: u64 = epoch_str.parse().ok()?;
+    let tail = tail.strip_prefix("snap-")?;
+    let digits: String = tail.chars().take_while(|c| c.is_ascii_digit()).collect();
+    if digits.is_empty() {
+        return None;
+    }
+    // The seq must be terminated by the exact manifest suffix or
+    // the payload directory — a longer lookalike name is not a
+    // snapshot object this code owns.
+    let term = &tail[digits.len()..];
+    if term != ".json" && !term.starts_with("/files/") {
+        return None;
+    }
+    let seq: u64 = digits.parse().ok()?;
+    Some((epoch, seq))
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -304,6 +337,10 @@ impl ManifestDoPlacement {
             // to the record's snapshot, and an explicit field clear
             // documents that stale acceptances cannot ride forward.
             rec.accepted_baseline = None;
+            // Issue #421: remember the snapshot this commit replaces
+            // — it is the one previous snapshot the post-commit GC
+            // keeps (when this CAS wins; retries re-read it).
+            let prev = rec.snapshot.clone();
             rec.snapshot = Some(snap.clone());
             let body = serde_json::to_vec(&rec).map_err(|e| {
                 PlacementError::Store(std::io::Error::new(std::io::ErrorKind::Other, e))
@@ -313,7 +350,10 @@ impl ManifestDoPlacement {
                 &etag,
                 &body,
             )) {
-                Ok(_) => return Ok(()),
+                Ok(_) => {
+                    self.gc_superseded_snapshots(scope, &snap, prev.as_ref(), false);
+                    return Ok(());
+                }
                 Err(StoreError::PreconditionFailed) => continue,
                 Err(e) => return Err(PlacementError::Store(io(e))),
             }
@@ -387,6 +427,10 @@ impl ManifestDoPlacement {
                 });
             }
             rec.accepted_baseline = None;
+            // Issue #421: same post-commit GC as `commit_snapshot`
+            // (the fenced epoch's just-committed Final plus the
+            // previous committed snapshot are retained).
+            let prev = rec.snapshot.clone();
             rec.snapshot = Some(snap.clone());
             let body = serde_json::to_vec(&rec).map_err(|e| {
                 PlacementError::Store(std::io::Error::new(std::io::ErrorKind::Other, e))
@@ -396,7 +440,10 @@ impl ManifestDoPlacement {
                 &etag,
                 &body,
             )) {
-                Ok(_) => return Ok(()),
+                Ok(_) => {
+                    self.gc_superseded_snapshots(scope, &snap, prev.as_ref(), true);
+                    return Ok(());
+                }
                 Err(StoreError::PreconditionFailed) => continue,
                 Err(e) => return Err(PlacementError::Store(io(e))),
             }
@@ -405,6 +452,179 @@ impl ManifestDoPlacement {
             current: at_epoch,
             until_ms: 0,
         })
+    }
+
+    /// Whether `rec` still names `cur` as its committed snapshot
+    /// at the expected epoch/holder shape.
+    fn rec_names_commit(rec: &PlacementRecord, holder: &str, cur: &SnapRef, fenced: bool) -> bool {
+        let holder_ok = if fenced {
+            rec.holder.is_empty()
+        } else {
+            rec.holder == holder
+        };
+        holder_ok
+            && rec.epoch == cur.epoch
+            && rec.snapshot.as_ref().is_some_and(|s| {
+                s.epoch == cur.epoch && s.seq == cur.seq && s.manifest_key == cur.manifest_key
+            })
+    }
+
+    /// The per-delete guard for `gc_superseded_snapshots` (the same
+    /// re-check shape as `do_wal::gc_segments`' `holds_lease`).
+    fn snap_gc_still_current(&self, scope: &PlacementScope, cur: &SnapRef, fenced: bool) -> bool {
+        match self.get(scope) {
+            Ok(Some((rec, _))) => Self::rec_names_commit(&rec, &self.holder, cur, fenced),
+            _ => false,
+        }
+    }
+
+    /// Issue #421: bounded GC of superseded DO snapshot objects,
+    /// run after a successful snapshot commit.
+    ///
+    /// Retention: the just-committed snapshot, the previously
+    /// committed snapshot (a reader one commit behind stays
+    /// readable, and it is the WAL replay anchor generation before
+    /// the current baseline), and any operator-accepted baseline
+    /// pinned on the current record. Everything strictly older —
+    /// same epoch or prior epochs, including uploads whose commit
+    /// failed — is deleted. Never deleted:
+    /// - objects of a NEWER epoch (a successor that fenced us out;
+    ///   the `do_wal::gc_segments` rule),
+    /// - objects with `(epoch, seq)` newer than the just-committed
+    ///   snapshot under our epoch (an in-flight upload whose commit
+    ///   has not landed yet; a failed same-epoch upload is reaped
+    ///   once a later commit passes its seq),
+    /// - keys that do not parse as snapshot objects of this class.
+    ///
+    /// `(epoch, seq)` compares epoch-first, so a successor on a
+    /// slower clock (seq below its predecessor's) is still newer.
+    /// The record is re-read before every delete: if it no longer
+    /// names this commit, the pass aborts and the newer commit's GC
+    /// owns the sweep. Best-effort by design — the commit already
+    /// landed, so GC failures never fail it; leftovers are retried
+    /// on the next successful commit, at most
+    /// [`SNAP_GC_MAX_DELETES_PER_PASS`] deletes per pass.
+    fn gc_superseded_snapshots(
+        &self,
+        scope: &PlacementScope,
+        cur: &SnapRef,
+        prev: Option<&SnapRef>,
+        fenced: bool,
+    ) {
+        // Fresh read: confirm the record still names this commit
+        // and fold any accepted baseline into the keep set.
+        let Some((rec, _)) = (match self.get(scope) {
+            Ok(v) => v,
+            Err(e) => {
+                tracing::warn!(
+                    class_key = %scope.class_key, error = %e,
+                    "do snapshot gc: record re-read failed; skipping pass"
+                );
+                return;
+            }
+        }) else {
+            return;
+        };
+        let accepted = rec.accepted_baseline;
+        if !Self::rec_names_commit(&rec, &self.holder, cur, fenced) {
+            return; // superseded already — the newer commit GCs
+        }
+        let cur_id = (cur.epoch, cur.seq);
+        let mut keep: Vec<(u64, u64)> = vec![cur_id];
+        if let Some(p) = prev {
+            keep.push((p.epoch, p.seq));
+        }
+        if let Some(acc) = accepted {
+            keep.push((acc.epoch, acc.seq));
+        }
+        let class_prefix = format!("do/{}/", scope.class_key);
+        let children =
+            match of_objstore::block_on_store(self.store.list_children(&class_prefix, "/")) {
+                Ok(c) => c,
+                Err(e) => {
+                    tracing::warn!(
+                        class_key = %scope.class_key, error = %e,
+                        "do snapshot gc: epoch listing failed; retry next commit"
+                    );
+                    return;
+                }
+            };
+        // A truncated child listing only defers unseen epoch dirs to
+        // the next pass — every delete below is decided from the
+        // known keep set, never from listing completeness.
+        let mut attempts = 0usize;
+        let mut deleted = 0usize;
+        for cp in &children.common_prefixes {
+            if attempts >= SNAP_GC_MAX_DELETES_PER_PASS {
+                break;
+            }
+            let Some(rest) = cp.strip_prefix(&class_prefix) else {
+                continue;
+            };
+            let Ok(epoch) = rest.trim_end_matches('/').parse::<u64>() else {
+                continue; // wal/ and any non-epoch directory
+            };
+            if epoch > cur.epoch {
+                continue; // successor epoch — never touched
+            }
+            let page = match of_objstore::block_on_store(self.store.list(cp)) {
+                Ok(p) => p,
+                Err(e) => {
+                    tracing::warn!(
+                        class_key = %scope.class_key, error = %e,
+                        "do snapshot gc: epoch listing failed; retry next commit"
+                    );
+                    continue;
+                }
+            };
+            for entry in page.entries {
+                if attempts >= SNAP_GC_MAX_DELETES_PER_PASS {
+                    break;
+                }
+                if entry.key == cur.manifest_key
+                    || prev.is_some_and(|p| entry.key == p.manifest_key)
+                {
+                    continue;
+                }
+                let Some(id) = parse_snap_key(&scope.class_key, &entry.key) else {
+                    continue;
+                };
+                if id >= cur_id || keep.contains(&id) {
+                    continue;
+                }
+                // Re-check before every delete: a fence or a newer
+                // commit landing mid-pass aborts the sweep — a
+                // stale holder must never delete a successor's
+                // snapshot stream (RV-R24, as in `gc_segments`).
+                if !self.snap_gc_still_current(scope, cur, fenced) {
+                    if deleted > 0 {
+                        tracing::info!(
+                            class_key = %scope.class_key,
+                            epoch = cur.epoch, seq = cur.seq, deleted,
+                            "do snapshot gc aborted mid-pass (record moved)"
+                        );
+                    }
+                    return;
+                }
+                attempts += 1;
+                match of_objstore::block_on_store(self.store.delete(&entry.key)) {
+                    Ok(()) => deleted += 1,
+                    Err(e) => {
+                        tracing::warn!(
+                            class_key = %scope.class_key, key = %entry.key, error = %e,
+                            "do snapshot gc delete failed; retry next commit"
+                        );
+                    }
+                }
+            }
+        }
+        if deleted > 0 {
+            tracing::info!(
+                class_key = %scope.class_key,
+                epoch = cur.epoch, seq = cur.seq, deleted,
+                "do snapshot gc removed superseded snapshot objects"
+            );
+        }
     }
 
     /// DO1-r3: operator-accepted stale baseline for a transferred
@@ -1298,5 +1518,188 @@ mod tests {
         a.fence(&sc, lease.epoch).unwrap();
         let re = DoPlacement::reaffirm(&a, &sc, lease.epoch).unwrap();
         assert_eq!(re.epoch.0, 2);
+    }
+
+    // ---- Issue #421: post-commit snapshot GC ----
+
+    #[test]
+    fn parse_snap_key_shapes() {
+        let ck = "a".repeat(64);
+        assert_eq!(
+            parse_snap_key(&ck, &snap_manifest_key(&ck, 3, 42)),
+            Some((3, 42))
+        );
+        assert_eq!(
+            parse_snap_key(&ck, &snap_file_key(&ck, 3, 42, "dir/o1.sqlite")),
+            Some((3, 42))
+        );
+        // Other classes, WAL keys, the placement record and
+        // lookalike names never parse (never GC'd on a guess).
+        assert_eq!(parse_snap_key(&ck, &snap_manifest_key("b", 3, 42)), None);
+        assert_eq!(
+            parse_snap_key(&ck, &format!("do/{ck}/wal/stem/0001/0002/anchor")),
+            None
+        );
+        assert_eq!(parse_snap_key(&ck, &placement_key(&ck)), None);
+        assert_eq!(
+            parse_snap_key(&ck, &format!("do/{ck}/3/snap-42extra.json")),
+            None
+        );
+        assert_eq!(
+            parse_snap_key(&ck, &format!("do/{ck}/3/snap-42/other/o1.sqlite")),
+            None
+        );
+        assert_eq!(
+            parse_snap_key(&ck, &format!("do/{ck}/x/snap-42.json")),
+            None
+        );
+    }
+
+    fn put_snap_objects(store: &Arc<dyn ObjectStore>, class_key: &str, epoch: u64, seq: u64) {
+        of_objstore::block_on_store(store.put(&snap_manifest_key(class_key, epoch, seq), b"{}"))
+            .unwrap();
+        of_objstore::block_on_store(
+            store.put(&snap_file_key(class_key, epoch, seq, "o1.sqlite"), b"x"),
+        )
+        .unwrap();
+    }
+
+    fn snap_ref(class_key: &str, epoch: u64, seq: u64) -> SnapRef {
+        SnapRef {
+            manifest_key: snap_manifest_key(class_key, epoch, seq),
+            epoch,
+            seq,
+            files: 1,
+            bytes: 1,
+            at_ms: 0,
+            kind: SnapKind::Periodic,
+        }
+    }
+
+    fn snap_key_list(store: &Arc<dyn ObjectStore>, class_key: &str) -> Vec<String> {
+        let page = of_objstore::block_on_store(store.list(&format!("do/{class_key}/"))).unwrap();
+        let mut keys: Vec<String> = page
+            .entries
+            .into_iter()
+            .map(|e| e.key)
+            .filter(|k| k.contains("/snap-"))
+            .collect();
+        keys.sort();
+        keys
+    }
+
+    /// Direct `commit_snapshot` GC: older objects go, the committed
+    /// and previous snapshots stay, and neither a successor epoch's
+    /// objects nor a higher-seq in-flight upload under our epoch is
+    /// ever touched (the `gc_segments` rules).
+    #[test]
+    fn commit_gc_keeps_latest_previous_newer_epoch_and_in_flight() {
+        let s = store();
+        let a = ManifestDoPlacement::new(s.clone(), "cell-a", 10_000, 1_000);
+        let sc = scope();
+        let lease = a.acquire(&sc).unwrap();
+        put_snap_objects(&s, &sc.class_key, 1, 9); // orphan older than first commit
+        put_snap_objects(&s, &sc.class_key, 1, 10);
+        put_snap_objects(&s, &sc.class_key, 1, 999); // in-flight (seq > committed)
+        put_snap_objects(&s, &sc.class_key, 2, 5); // successor epoch (does not exist yet)
+        a.commit_snapshot(&sc, lease.epoch, snap_ref(&sc.class_key, 1, 10))
+            .unwrap();
+        let keys = snap_key_list(&s, &sc.class_key);
+        assert!(
+            keys.iter()
+                .all(|k| !k.contains("/snap-9.") && !k.contains("/snap-9/")),
+            "older orphan GC'd: {keys:?}"
+        );
+        assert!(keys.iter().any(|k| k.contains("/1/snap-10")));
+        assert!(
+            keys.iter().any(|k| k.contains("/1/snap-999")),
+            "in-flight higher seq untouched: {keys:?}"
+        );
+        assert!(
+            keys.iter().any(|k| k.contains("/2/snap-5")),
+            "newer epoch untouched: {keys:?}"
+        );
+
+        // Second commit: 10 becomes the retained previous, a fresh
+        // older orphan (11, never committed) is removed, the
+        // in-flight and successor objects still survive.
+        put_snap_objects(&s, &sc.class_key, 1, 11);
+        put_snap_objects(&s, &sc.class_key, 1, 12);
+        a.commit_snapshot(&sc, lease.epoch, snap_ref(&sc.class_key, 1, 12))
+            .unwrap();
+        let keys = snap_key_list(&s, &sc.class_key);
+        assert!(
+            keys.iter()
+                .all(|k| !k.contains("/snap-11.") && !k.contains("/snap-11/")),
+            "failed-upload orphan GC'd on next commit: {keys:?}"
+        );
+        assert!(keys.iter().any(|k| k.contains("/1/snap-10")));
+        assert!(keys.iter().any(|k| k.contains("/1/snap-12")));
+        assert!(keys.iter().any(|k| k.contains("/1/snap-999")));
+        assert!(keys.iter().any(|k| k.contains("/2/snap-5")));
+        assert_eq!(a.snapshot_ref(&sc).unwrap().unwrap().seq, 12);
+    }
+
+    /// The fenced-commit path (migration Final) GCs the same way.
+    #[test]
+    fn fenced_commit_gc_keeps_latest_and_previous() {
+        let s = store();
+        let a = ManifestDoPlacement::new(s.clone(), "cell-a", 10_000, 1_000);
+        let sc = scope();
+        let lease = a.acquire(&sc).unwrap();
+        put_snap_objects(&s, &sc.class_key, 1, 20);
+        a.commit_snapshot(&sc, lease.epoch, snap_ref(&sc.class_key, 1, 20))
+            .unwrap();
+        a.fence(&sc, lease.epoch).unwrap();
+        put_snap_objects(&s, &sc.class_key, 1, 21); // never committed
+        put_snap_objects(&s, &sc.class_key, 1, 22);
+        a.commit_snapshot_fenced(&sc, 1, snap_ref(&sc.class_key, 1, 22))
+            .unwrap();
+        let keys = snap_key_list(&s, &sc.class_key);
+        assert!(
+            keys.iter().all(|k| !k.contains("snap-21")),
+            "orphan GC'd on fenced commit: {keys:?}"
+        );
+        assert!(keys.iter().any(|k| k.contains("/1/snap-20")));
+        assert!(keys.iter().any(|k| k.contains("/1/snap-22")));
+    }
+
+    /// GC is best-effort: a failing listing must not fail a commit
+    /// that already landed.
+    #[test]
+    fn commit_gc_failure_does_not_fail_commit() {
+        let mem = Arc::new(of_objstore::MemoryStore::new());
+        let s: Arc<dyn ObjectStore> = mem.clone();
+        let a = ManifestDoPlacement::new(s.clone(), "cell-a", 10_000, 1_000);
+        let sc = scope();
+        let lease = a.acquire(&sc).unwrap();
+        put_snap_objects(&s, &sc.class_key, 1, 30);
+        mem.inject_list_failures(vec![StoreError::unavailable(true, "boom")]);
+        a.commit_snapshot(&sc, lease.epoch, snap_ref(&sc.class_key, 1, 30))
+            .unwrap();
+        assert_eq!(a.snapshot_ref(&sc).unwrap().unwrap().seq, 30);
+    }
+
+    /// The per-pass delete bound: a pass deletes at most
+    /// SNAP_GC_MAX_DELETES_PER_PASS objects and defers the rest to
+    /// the next successful commit.
+    #[test]
+    fn commit_gc_delete_bound_defers_remainder() {
+        let s = store();
+        let a = ManifestDoPlacement::new(s.clone(), "cell-a", 10_000, 1_000);
+        let sc = scope();
+        let lease = a.acquire(&sc).unwrap();
+        for seq in 100..400u64 {
+            of_objstore::block_on_store(s.put(&snap_manifest_key(&sc.class_key, 1, seq), b"{}"))
+                .unwrap();
+        }
+        put_snap_objects(&s, &sc.class_key, 1, 500);
+        a.commit_snapshot(&sc, lease.epoch, snap_ref(&sc.class_key, 1, 500))
+            .unwrap();
+        let keys = snap_key_list(&s, &sc.class_key);
+        // 300 orphans + committed manifest+file = 302 keys; one
+        // bounded pass deletes exactly the cap, deferring the rest.
+        assert_eq!(keys.len(), 302 - SNAP_GC_MAX_DELETES_PER_PASS);
+        assert!(keys.iter().any(|k| k.ends_with("snap-500.json")));
     }
 }
