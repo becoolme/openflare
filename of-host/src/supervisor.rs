@@ -6448,6 +6448,9 @@ impl Actor {
                     crate::do_switch_pipeline::FailStage::Handoff,
                     crate::do_switch_pipeline::FailStage::Restore,
                     crate::do_switch_pipeline::FailStage::Claim,
+                    // #439: a concurrent run holds a scope — every
+                    // outcome of the refused run carries this stage.
+                    crate::do_switch_pipeline::FailStage::Busy,
                     // H3: sibling-skipped classes sort LAST — a real
                     // failure always exists beside an `Aborted` and
                     // must own `last_error`.
@@ -6532,6 +6535,18 @@ impl Actor {
                         }
                         crate::do_switch_pipeline::FailStage::Claim => {
                             self.runtime.set_last_error(Some("do-writer-claim".into()));
+                        }
+                        // #439: the pipeline run was refused whole
+                        // because a concurrent run holds a scope —
+                        // it took no leases and touched no class
+                        // dir, so the partial-set release below is
+                        // empty and the +5 s retry re-runs the whole
+                        // switch once the holder finishes. Same
+                        // waiting-for-lease label as an acquire
+                        // refusal: the next attempt simply retries.
+                        crate::do_switch_pipeline::FailStage::Busy => {
+                            self.runtime
+                                .set_last_error(Some("do-placement-unavailable".into()));
                         }
                         // Unreachable in practice — a real failure
                         // always precedes an Aborted in the want
