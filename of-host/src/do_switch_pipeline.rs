@@ -728,9 +728,32 @@ fn phase_one(
                     // journal files is STALE — live commits are newer
                     // than the baseline; replaying would regress them.
                     let marker_match = pending_ctx == Some(want_ctx);
-                    let live_dir = marker_match
-                        && !restored
-                        && crate::do_snapshot::has_live_wal_frames(&scope.class_dir);
+                    let live_dir = if marker_match && !restored {
+                        match crate::do_snapshot::has_live_wal_frames(&scope.class_dir) {
+                            Ok(live) => live,
+                            Err(e) => {
+                                // Fail closed: a `-wal` we cannot read
+                                // is neither proof of a live dir (that
+                                // would drop the owed replay, #437)
+                                // nor proof of an inert one (replay
+                                // could fold live commits). The marker
+                                // stays for the retry.
+                                tracing::error!(
+                                    tenant = %tenant,
+                                    class = %scope.class_key,
+                                    %e,
+                                    "do -wal beside the class dir is unreadable; refusing to launch (fail closed)"
+                                );
+                                return fail_out(
+                                    out,
+                                    abort,
+                                    PipeFail::Restore(format!("wal frame probe: {e}")),
+                                );
+                            }
+                        }
+                    } else {
+                        false
+                    };
                     let needs_replay =
                         snap.wal.is_some() && (restored || (marker_match && !live_dir));
                     if live_dir {
@@ -943,8 +966,30 @@ fn phase_one(
                 // B1a parity: a genesis marker on a dir holding live
                 // journal files is stale — never replay genesis frames
                 // over live commits.
-                let live_dir =
-                    pending_match && crate::do_snapshot::has_live_wal_frames(&scope.class_dir);
+                let live_dir = if pending_match {
+                    match crate::do_snapshot::has_live_wal_frames(&scope.class_dir) {
+                        Ok(live) => live,
+                        Err(e) => {
+                            // Same fail-closed contract as the baseline
+                            // arm: an unreadable `-wal` proves neither
+                            // liveness nor inertness, so keep the
+                            // marker and retry.
+                            tracing::error!(
+                                tenant = %tenant,
+                                class = %scope.class_key,
+                                %e,
+                                "do -wal beside the genesis dir is unreadable; refusing to launch (fail closed)"
+                            );
+                            return fail_out(
+                                out,
+                                abort,
+                                PipeFail::Restore(format!("wal frame probe: {e}")),
+                            );
+                        }
+                    }
+                } else {
+                    false
+                };
                 if !crate::do_transfer::dir_nonempty(&scope.class_dir)
                     || (pending_match && !live_dir)
                 {
@@ -2114,6 +2159,25 @@ mod tests {
             .ok()
     }
 
+    /// A syntactically valid 32-byte SQLite WAL header plus one stray
+    /// byte: 33 bytes total, not even a whole frame header, so the
+    /// file holds no frame at all (an "inert" `-wal`).
+    fn write_inert_wal(path: &std::path::Path) {
+        let mut h = [0u8; 32];
+        h[0..4].copy_from_slice(&0x377f_0682u32.to_be_bytes()); // magic (LE cksum)
+        h[4..8].copy_from_slice(&3007000u32.to_be_bytes()); // WAL format version
+        h[8..12].copy_from_slice(&4096u32.to_be_bytes()); // page size
+        h[12..16].copy_from_slice(&1u32.to_be_bytes()); // checkpoint seq
+        h[16..20].copy_from_slice(&7u32.to_be_bytes()); // salt 1
+        h[20..24].copy_from_slice(&9u32.to_be_bytes()); // salt 2
+        let (c1, c2) = of_sql::wal::wal_cksum(false, (0, 0), &h[..24]);
+        h[24..28].copy_from_slice(&c1.to_be_bytes());
+        h[28..32].copy_from_slice(&c2.to_be_bytes());
+        let mut body = h.to_vec();
+        body.push(0);
+        std::fs::write(path, body).unwrap();
+    }
+
     /// A real `ManifestDoPlacement` + `MemoryStore` + committed
     /// snapshot (seq 42, baseline row 'a') + ONE post-baseline WAL
     /// segment chain (row 'b') under `{E}/42` — the exact shape a
@@ -2425,7 +2489,7 @@ mod tests {
         let marker = crate::do_snapshot::sibling_replay_pending_file(&fx.scope);
         assert!(marker.exists(), "residual marker planted");
         assert!(
-            crate::do_snapshot::has_live_wal_frames(&fx.scope.class_dir),
+            crate::do_snapshot::has_live_wal_frames(&fx.scope.class_dir).unwrap(),
             "fixture must be live — -wal present"
         );
         let ins = vec![PipeIn {
@@ -2462,6 +2526,106 @@ mod tests {
             !marker.exists(),
             "mismatched marker cleared — no extra replay"
         );
+    }
+
+    /// #437: a `-wal` with no complete frame is NOT a live dir. The
+    /// old length test (`> 32 bytes`) counted a 33-byte header+stray-
+    /// byte file as live, so a matching replay-pending marker on an
+    /// otherwise unrestored baseline was dropped and the owed replay
+    /// silently lost. The probe must parse the frame area instead:
+    /// the marker survives the failed attempt and is cleared only by
+    /// a successful replay.
+    #[test]
+    fn inert_wal_beside_matching_marker_still_replays() {
+        let fx = b1_fixture("b1-inert-wal");
+        let ins = vec![PipeIn {
+            scope: fx.scope.clone(),
+            carry: Carry::Lease(fx.epoch),
+            transfer_src: None,
+        }];
+        let marker = crate::do_snapshot::sibling_replay_pending_file(&fx.scope);
+        let db = fx.scope.class_dir.join("obj1.sqlite");
+
+        // Attempt 1: fail the replay after the restore placed the
+        // baseline — the exact interrupted-restore shape (Intact dir
+        // + matching marker, nothing replayed yet).
+        fx.store
+            .inject_list_failures(vec![of_objstore::StoreError::unavailable(true, "injected")]);
+        let out1 = run(&b1_deps(&fx, cfg(4)), &ins);
+        assert!(
+            matches!(out1[0].result, Err(PipeFail::Restore(_))),
+            "attempt 1 fails at the replay: {:?}",
+            out1[0].result
+        );
+        assert!(marker.exists(), "marker survives the failed unit");
+        assert_eq!(get_val(&db, "a").as_deref(), Some("1"), "baseline restored");
+        assert_eq!(get_val(&db, "b"), None, "the owed replay is pending");
+
+        // An inert 33-byte `-wal`: a valid header plus one byte, no
+        // frame. It materializes beside any WAL-mode database.
+        let wal = fx.scope.class_dir.join("obj1.sqlite-wal");
+        write_inert_wal(&wal);
+        assert_eq!(std::fs::metadata(&wal).unwrap().len(), 33);
+        assert!(
+            !crate::do_snapshot::has_live_wal_frames(&fx.scope.class_dir).unwrap(),
+            "33-byte header+byte `-wal` holds no frame"
+        );
+
+        // Retry: no restore (the dir is intact), but the matching
+        // marker still owes the replay — the inert `-wal` must not
+        // make the pipeline treat the dir as live.
+        let out2 = run(&b1_deps(&fx, cfg(4)), &ins);
+        assert!(out2[0].result.is_ok(), "retry: {:?}", out2[0].result);
+        assert_eq!(
+            get_val(&db, "b").as_deref(),
+            Some("2"),
+            "replay ran over the inert `-wal` — owed commit not lost"
+        );
+        assert!(
+            !marker.exists(),
+            "marker cleared only after the successful replay"
+        );
+    }
+
+    /// #437: an unreadable `-wal` is explicitly "cannot tell", not
+    /// "live". Treating it live would drop the matching marker and
+    /// lose the owed replay, so the pipeline must fail closed and
+    /// keep the marker for a retry.
+    #[test]
+    fn unreadable_wal_beside_matching_marker_fails_closed() {
+        let fx = b1_fixture_mode("b1-unreadable-wal", B1End::ClosedNewer);
+        let ins = vec![PipeIn {
+            scope: fx.scope.clone(),
+            carry: Carry::Lease(fx.epoch),
+            transfer_src: None,
+        }];
+        let marker = crate::do_snapshot::sibling_replay_pending_file(&fx.scope);
+        crate::do_snapshot::mark_replay_pending(
+            &fx.scope,
+            crate::do_snapshot::ReplayPending {
+                snap_epoch: fx.epoch.0,
+                snap_seq: 42,
+                writer_epoch: fx.epoch.0,
+            },
+        )
+        .unwrap();
+        // A dangling symlink named `*-wal`: opening it fails, so the
+        // frame probe cannot decide whether the dir is live.
+        std::os::unix::fs::symlink(
+            fx.scope.class_dir.join("missing-wal-target"),
+            fx.scope.class_dir.join("obj1.sqlite-wal"),
+        )
+        .unwrap();
+
+        let out = run(&b1_deps(&fx, cfg(4)), &ins);
+        match &out[0].result {
+            Err(PipeFail::Restore(detail)) => assert!(
+                detail.contains("wal frame probe"),
+                "must fail at the frame probe, not elsewhere: {detail}"
+            ),
+            other => panic!("unreadable -wal must fail closed: {other:?}"),
+        }
+        assert!(marker.exists(), "marker kept for the retry");
     }
 
     /// MIG-17-r3 (B1b): a marker that cannot be durably written is a
