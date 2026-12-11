@@ -716,6 +716,24 @@ pub fn entry_js_do(
     other_classes: &[String],
     token: &str,
 ) -> String {
+    entry_js_do_body(main, do_classes, other_classes, token, false)
+}
+
+/// [`entry_js_do`] with opt-in request body capture (#478): when
+/// `reqbody` is true the generated entry imports the platform
+/// capture module and captures (from `request.clone()`) before the
+/// tenant fetch handler runs, for every default-export shape
+/// (object, WorkerEntrypoint class, service-worker fallback). The
+/// masked record is emitted as one token-carrying structured console
+/// log that the platform tail worker attaches to the outcome record.
+/// When false the output is byte-identical to [`entry_js_do`].
+pub fn entry_js_do_body(
+    main: &str,
+    do_classes: &[String],
+    other_classes: &[String],
+    token: &str,
+    reqbody: bool,
+) -> String {
     let token_js = js_str(token);
     let spec = format!("./{main}");
     let mut out = String::with_capacity(PRELUDE_JS.len() + 1024);
@@ -725,23 +743,53 @@ pub fn entry_js_do(
         js_str(&format!("./{PRELUDE_MODULE}"))
     ));
     out.push_str("import { WorkerEntrypoint, DurableObject } from \"cloudflare:workers\";\n");
+    if reqbody {
+        out.push_str(&format!(
+            "import {{ __ofCaptureRequestBody, __ofEmitRequestBody }} from {};\n",
+            js_str(&format!("./{}", crate::request_body::REQUEST_BODY_MODULE))
+        ));
+    }
     out.push_str(&format!("import * as __user from {};\n", js_str(&spec)));
+    let capture_helpers = if reqbody {
+        "async function __captureFetch(a) {\n  try { __ofEmitRequestBody(await __ofCaptureRequestBody(a[0])); } catch (_) {}\n}\nfunction __wrapFetchHandler(fn, t) {\n  return async function (...a) {\n    if (a.length >= 3) a[2] = __wrapCtx(a[2], a[1]);\n    await __captureFetch(a);\n    return fn.apply(t, a);\n  };\n}\n"
+    } else {
+        ""
+    };
+    let capture_fb = if reqbody {
+        "      if (evName === \"fetch\") { try { const __rq = a[0] && a[0].request ? a[0].request : a[0]; __ofEmitRequestBody(await __ofCaptureRequestBody(__rq)); } catch (_) {} }\n"
+    } else {
+        ""
+    };
+    let capture_class_fetch = if reqbody {
+        "      async fetch(...a) { try { __ofEmitRequestBody(await __ofCaptureRequestBody(a[0])); } catch (_) {} return super.fetch(...a); }\n"
+    } else {
+        ""
+    };
+    let fetch_wrapper = if reqbody {
+        "(k === \"fetch\" ? __wrapFetchHandler(v, t) : __wrapHandler(v, t))"
+    } else {
+        "__wrapHandler(v, t)"
+    };
     out.push_str(
-        r#"let __wrapped = true;
+        &r#"let __wrapped = true;
 function __wrapHandler(fn, t) {
   return function (...a) {
     if (a.length >= 3) a[2] = __wrapCtx(a[2], a[1]);
     return fn.apply(t, a);
   };
 }
-function __fallback() {
+__CAPTURE_HELPERS__"#
+            .replace("__CAPTURE_HELPERS__", capture_helpers),
+    );
+    out.push_str(
+        &r#"function __fallback() {
   // The tenant registered no default export — dispatch to its
   // recorded addEventListener handlers with a synthesized event.
   const fb = {};
   for (const evName of ["fetch", "scheduled", "queue"]) {
     fb[evName] = async function (...a) {
       const ctx = __wrapCtx(a[a.length - 1], a[1]);
-      const hs = __listenersOf(evName);
+__CAPTURE_FB__      const hs = __listenersOf(evName);
       if (!hs.length) {
         return evName === "fetch" ? new Response("no handler", { status: 503 }) : undefined;
       }
@@ -767,13 +815,13 @@ function __wrapDefault(d) {
   if (typeof d === "function") {
     return class extends d {
       constructor(ctx, env, ...rest) { super(__wrapCtx(ctx, env), env, ...rest); }
-    };
+__CAPTURE_CLASS_FETCH__    };
   }
   if (typeof d === "object") {
     return new Proxy(d, {
       get(t, k) {
         const v = t[k];
-        return typeof v === "function" ? __wrapHandler(v, t) : v;
+        return typeof v === "function" ? __FETCH_WRAPPER__ : v;
       },
     });
   }
@@ -781,7 +829,10 @@ function __wrapDefault(d) {
   return d;
 }
 export default __wrapDefault(__user.default);
-"#,
+"#
+        .replace("__CAPTURE_FB__", capture_fb)
+        .replace("__CAPTURE_CLASS_FETCH__", capture_class_fetch)
+        .replace("__FETCH_WRAPPER__", fetch_wrapper),
     );
     out.push_str(&format!("export * from {};\n", js_str(&spec)));
     out.push_str(&format!(
@@ -1094,6 +1145,23 @@ mod tests {
         ] {
             assert!(js.contains(needle), "entry missing {needle}:\n{js}");
         }
+    }
+
+    #[test]
+    fn entry_js_reqbody_wraps_fetch_handlers_only_when_enabled() {
+        let plain = entry_js("index.js", &[]);
+        assert!(!plain.contains("__ofCaptureRequestBody"), "{plain}");
+        let js = entry_js_do_body("index.js", &[], &[], "", true);
+        // The capture module is imported and every default-export
+        // shape captures before the tenant handler runs.
+        assert!(js.contains("from \"./of-reqbody.mjs\""), "{js}");
+        assert!(js.contains("__wrapFetchHandler"), "{js}");
+        assert!(js.contains("k === \"fetch\""), "{js}");
+        assert!(js.contains("__captureFetch(a)"), "{js}");
+        assert!(js.contains("super.fetch(...a)"), "{js}");
+        assert!(js.contains("a[0].request ? a[0].request : a[0]"), "{js}");
+        // Scheduled/queue handlers keep the synchronous wrapper.
+        assert!(js.contains("__wrapHandler(v, t)"), "{js}");
     }
 
     #[test]

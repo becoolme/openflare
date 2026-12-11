@@ -416,6 +416,14 @@ fn is_false(value: &bool) -> bool {
     !*value
 }
 
+fn is_true(value: &bool) -> bool {
+    *value
+}
+
+fn default_true() -> bool {
+    true
+}
+
 /// One container env entry: exactly one of `value` / `secretRef`.
 /// `asFile` (secret only) mounts the secret at `/run/secrets/<NAME>`
 /// (tmpfs, 0400) instead of exporting it as a variable.
@@ -788,6 +796,23 @@ pub struct ObservabilityDesired {
     /// drops only the `outcome` (invocation) record; console and
     /// exception records still collect.
     pub invocation_logs: bool,
+    /// Opt-in request body capture (#478): record a masked copy of
+    /// POST/PUT/PATCH/DELETE bodies on the outcome record
+    /// (`meta.requestBody`). Default false; skipped on the wire when
+    /// false so snapshots stay byte-identical (old cells reject the
+    /// field via `deny_unknown_fields` — fail closed).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub request_body_capture: bool,
+    /// Request body capture size bound in bytes (1..=16384, hard max;
+    /// validation rejects anything outside). Absent means the
+    /// render-side default (8 KiB). Skipped when absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_body_max_bytes: Option<u32>,
+    /// Partial masking of email addresses and phone numbers inside
+    /// captured bodies (default true — `j***@example.com`). Skipped
+    /// on the wire when true so snapshots stay byte-identical.
+    #[serde(default = "default_true", skip_serializing_if = "is_true")]
+    pub request_body_mask_contact: bool,
     /// Per-host traffic analytics gates. Absent keeps every gate at its
     /// privacy-preserving default and snapshots byte-identical.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2353,6 +2378,12 @@ impl ComputeDesired {
                 }
                 if let Some(obs) = &worker.observability {
                     if obs.head_sampling_rate_ppm > 1_000_000 {
+                        return Err(DesiredError::ObservabilityBounds);
+                    }
+                    // #478: capture bound is 1..=16384 (hard max);
+                    // anything else (including 0) is a config error,
+                    // never a silent clamp at this layer.
+                    if matches!(obs.request_body_max_bytes, Some(0) | Some(16385..)) {
                         return Err(DesiredError::ObservabilityBounds);
                     }
                 }
@@ -4598,6 +4629,49 @@ mod tests {
                 "DESIRED_OBSERVABILITY_BOUNDS",
             ),
             (
+                "observability-reqbody-ok",
+                Box::new(|v| {
+                    v["tenants"][0]["workers"][0]["observability"] = json!({
+                        "enabled": true,
+                        "logsEnabled": true,
+                        "invocationLogs": true,
+                        "headSamplingRatePpm": 1000000,
+                        "requestBodyCapture": true,
+                        "requestBodyMaxBytes": 16384,
+                        "requestBodyMaskContact": false
+                    })
+                }),
+                "",
+            ),
+            (
+                "observability-reqbody-max-zero",
+                Box::new(|v| {
+                    v["tenants"][0]["workers"][0]["observability"] = json!({
+                        "enabled": true,
+                        "logsEnabled": true,
+                        "invocationLogs": true,
+                        "headSamplingRatePpm": 1000000,
+                        "requestBodyCapture": true,
+                        "requestBodyMaxBytes": 0
+                    })
+                }),
+                "DESIRED_OBSERVABILITY_BOUNDS",
+            ),
+            (
+                "observability-reqbody-max-over-hard",
+                Box::new(|v| {
+                    v["tenants"][0]["workers"][0]["observability"] = json!({
+                        "enabled": true,
+                        "logsEnabled": true,
+                        "invocationLogs": true,
+                        "headSamplingRatePpm": 1000000,
+                        "requestBodyCapture": true,
+                        "requestBodyMaxBytes": 16385
+                    })
+                }),
+                "DESIRED_OBSERVABILITY_BOUNDS",
+            ),
+            (
                 "service-entrypoint-reserved-probe",
                 Box::new(|v| {
                     v["tenants"][0]["workers"][0]["bindings"][5]["entrypoint"] =
@@ -6055,5 +6129,41 @@ mod tests {
         let worker =
             serde_json::to_value(valid_payload()["tenants"][0]["workers"][0].clone()).unwrap();
         assert!(worker.get("containers").is_none());
+    }
+
+    #[test]
+    fn observability_reqbody_defaults_are_byte_identical_and_opt_in_round_trips() {
+        // #478: defaults (capture off, no bound, contact masking on)
+        // emit no requestBody keys, so pre-#478 snapshots stay
+        // byte-identical; an explicit opt-in round-trips.
+        let base = ObservabilityDesired {
+            enabled: true,
+            logs_enabled: true,
+            head_sampling_rate_ppm: 1_000_000,
+            invocation_logs: true,
+            request_body_capture: false,
+            request_body_max_bytes: None,
+            request_body_mask_contact: true,
+            traffic_analytics: None,
+        };
+        let v = serde_json::to_value(&base).unwrap();
+        assert!(v.get("requestBodyCapture").is_none(), "{v}");
+        assert!(v.get("requestBodyMaxBytes").is_none(), "{v}");
+        assert!(v.get("requestBodyMaskContact").is_none(), "{v}");
+        let back: ObservabilityDesired = serde_json::from_value(v).unwrap();
+        assert_eq!(back, base);
+
+        let on = ObservabilityDesired {
+            request_body_capture: true,
+            request_body_max_bytes: Some(4096),
+            request_body_mask_contact: false,
+            ..base
+        };
+        let v = serde_json::to_value(&on).unwrap();
+        assert_eq!(v["requestBodyCapture"], true);
+        assert_eq!(v["requestBodyMaxBytes"], 4096);
+        assert_eq!(v["requestBodyMaskContact"], false);
+        let back: ObservabilityDesired = serde_json::from_value(v).unwrap();
+        assert_eq!(back, on);
     }
 }

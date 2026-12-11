@@ -655,13 +655,27 @@ fn phase_one(
                 );
             }
             // Stale-dir guard: a dir whose marker is OLDER than the
-            // committed snapshot's epoch has suspicious provenance.
-            // Pass that only as a hint — restore still classifies the
-            // bytes. Healthy divergent data is ambiguous (the marker
-            // write may have failed) and fails closed rather than being
-            // served or destroyed.
+            // committed snapshot's epoch — or older than the record's
+            // last claimed writer epoch — has suspicious provenance.
+            // The writer comparison covers lineage X->Y->X (issue
+            // #441) that the snapshot comparison alone misses: X
+            // committed the snapshot, Y claimed `writer_epoch` and
+            // wrote without ever committing a snapshot, and X's dir
+            // returns stamped with X's epoch (equal to the snapshot
+            // epoch, older than Y). Its healthy divergent bytes
+            // predate Y's commits, so serving them as "local wins"
+            // would silently roll back to a pre-Y state — and WAL
+            // replay cannot rescue them, because I1 vetoes every
+            // chain when snapshot epoch != writer epoch. Pass the
+            // suspicion only as a hint — restore still classifies
+            // the bytes and never bypasses that classification:
+            // healthy divergent data (Newer/Live) fails closed as
+            // ambiguous rather than being served or destroyed,
+            // while Intact/Corrupt dirs take the restore path. A dir
+            // stamped AT `writer_epoch` (written by the last writer
+            // on this disk) is trusted and kept, unchanged.
             let local_epoch = crate::do_snapshot::local_dir_epoch(scope);
-            let allow_replace = local_epoch.is_some_and(|e| e < r.epoch);
+            let allow_replace = local_epoch.is_some_and(|e| e < r.epoch || e < rec_writer_epoch);
             // MIG-17-r2 (B1): restore + epoch mark + WAL replay are
             // ONE atomic preparation step — no budget/op verdict may
             // split them (a timeout between restore and replay used
@@ -893,6 +907,7 @@ fn phase_one(
                                     last_commit_frame = rep.last_commit_frame,
                                     segs_skipped = rep.segs_skipped,
                                     truncated = rep.truncated,
+                                    epoch_mismatch = rep.epoch_mismatch,
                                     "do wal replay applied post-baseline chain"
                                 );
                             }
@@ -3717,6 +3732,189 @@ mod tests {
                     .to_string_lossy()
                     .contains(".replaced-bak")),
             "no replace happened, so no backup was created"
+        );
+    }
+
+    /// Issue #441 lineage builder: writer X (epoch 1) commits the
+    /// snapshot (seq 42) and keeps post-snapshot commits ('b', 'c') in
+    /// its cleanly-closed local dir, stamped epoch 1. Writer Y then
+    /// takes epoch 2, claims `writer_epoch`, restores the X snapshot
+    /// into its own dir and commits 'y' there — but NEVER commits a
+    /// snapshot of its own, then releases. The record is left at
+    /// snapshot `{epoch: 1, seq: 42}` with `writer_epoch: 2`; the
+    /// fixture's scope is X's returning local dir.
+    fn xyx_lineage_fixture(tag: &str) -> B1Fx {
+        let fx = b1_fixture_mode(tag, B1End::ClosedNewer);
+        assert_eq!(fx.epoch.0, 1, "precondition: X is epoch 1");
+        crate::do_snapshot::mark_local_dir_epoch(&fx.scope, 1).unwrap();
+        let rec = fx.placement.record(&fx.scope).unwrap().unwrap();
+        let snap = rec.snapshot.clone().expect("X baseline");
+        assert_eq!((snap.epoch, snap.seq), (1, 42));
+        assert_eq!(rec.writer_epoch, 1);
+
+        // X releases; Y acquires epoch 2 and claims the writer role.
+        fx.placement.fence(&fx.scope, fx.epoch).unwrap();
+        let dir_b = fx.tenant_dir.join("w-b").join(&fx.scope.class_key);
+        let scope_b = PlacementScope {
+            tenant: "t".into(),
+            worker: "w".into(),
+            class_key: fx.scope.class_key.clone(),
+            class_dir: dir_b.clone(),
+        };
+        let lease_b = fx.placement.acquire(&scope_b).unwrap();
+        assert_eq!(lease_b.epoch.0, 2);
+        fx.placement.claim_writer(&scope_b, lease_b.epoch).unwrap();
+        assert!(
+            crate::do_snapshot::restore_snapshot(&fx.dyn_store, &snap, &scope_b, false, None)
+                .unwrap(),
+            "Y restores the X baseline into its own dir"
+        );
+        let conn_b = mk_db(&dir_b, "obj1");
+        put(&conn_b, "y", "99");
+        conn_b.close().ok();
+        crate::do_snapshot::mark_local_dir_epoch(&scope_b, 2).unwrap();
+        // Y releases WITHOUT committing a snapshot: the record still
+        // names X's baseline, but `writer_epoch` is now Y.
+        fx.placement.fence(&scope_b, lease_b.epoch).unwrap();
+        let rec = fx.placement.record(&fx.scope).unwrap().unwrap();
+        assert_eq!(rec.writer_epoch, 2, "precondition: Y is the last writer");
+        assert_eq!(
+            (
+                rec.snapshot.as_ref().unwrap().epoch,
+                rec.snapshot.as_ref().unwrap().seq
+            ),
+            (1, 42),
+            "precondition: Y never committed a snapshot"
+        );
+        fx
+    }
+
+    /// Issue #441: X->Y->X. Holder X returns with its cleanly-closed
+    /// dir, which is NEWER than the X snapshot (post-snapshot commits
+    /// 'b'/'c') but stamped epoch 1, while the record's last writer is
+    /// Y (epoch 2). The `local_epoch < snapshot_epoch` hint alone
+    /// misses this (1 == 1), so pre-fix the switch kept X's divergent
+    /// dir as "local wins" and silently served a pre-Y state — Y's
+    /// acknowledged commit is absent and nothing says so. The switch
+    /// must instead fail closed on the ambiguous provenance (healthy
+    /// divergent bytes stamped before the last writer cannot be
+    /// proven to include that writer's commits), leaving every byte
+    /// and the writer stamp untouched for operator recovery. Note
+    /// the dir is NOT replaced by the snapshot either: that would
+    /// destroy X's post-snapshot commits and still drop Y (I1).
+    #[test]
+    fn writer_lineage_x_y_x_newer_returning_dir_fails_closed() {
+        let fx = xyx_lineage_fixture("xyx-returning");
+        let db = fx.scope.class_dir.join("obj1.sqlite");
+        let before = std::fs::read(&db).unwrap();
+        assert_eq!(
+            crate::do_snapshot::local_dir_epoch(&fx.scope),
+            Some(1),
+            "precondition: returning dir is stamped X (epoch 1), before writer Y (epoch 2)"
+        );
+        assert_eq!(
+            get_val(&db, "c").as_deref(),
+            Some("3"),
+            "X-era dir is Newer"
+        );
+
+        let ins = vec![PipeIn {
+            scope: fx.scope.clone(),
+            carry: Carry::None,
+            transfer_src: None,
+        }];
+        let out = run(&b1_deps(&fx, cfg(4)), &ins);
+        match &out[0].result {
+            Err(PipeFail::Restore(detail)) => assert!(
+                detail.contains("ambiguous local data"),
+                "must fail closed as ambiguous local data, not launch: {detail}"
+            ),
+            other => panic!("X->Y->X returning Newer dir must fail closed: {other:?}"),
+        }
+        assert_eq!(
+            std::fs::read(&db).unwrap(),
+            before,
+            "ambiguous dir is never replaced or served-modified"
+        );
+        assert_eq!(get_val(&db, "a").as_deref(), Some("1"));
+        assert_eq!(get_val(&db, "b").as_deref(), Some("2"));
+        assert_eq!(get_val(&db, "c").as_deref(), Some("3"));
+        assert_eq!(get_val(&db, "y"), None, "Y's commit is not in X's dir");
+        assert_eq!(
+            crate::do_snapshot::local_dir_epoch(&fx.scope),
+            Some(1),
+            "failed attempt does not restamp provenance"
+        );
+        let rec = fx.placement.record(&fx.scope).unwrap().unwrap();
+        assert_eq!(
+            rec.writer_epoch, 2,
+            "phase 2 never claims on a failed launch"
+        );
+        assert!(backup_dirs(&fx).is_empty(), "nothing was replaced");
+        assert!(
+            !crate::do_snapshot::sibling_replay_pending_file(&fx.scope).exists(),
+            "no replay marker beside ambiguous data"
+        );
+    }
+
+    /// Issue #441 pinned outcome for a FRESH dir (the documented I1
+    /// drop): with no local dir, the takeover restores X's snapshot
+    /// and `replay_for_restore` vetoes every chain because the
+    /// snapshot epoch (1) != `writer_epoch` (2) — even though X's own
+    /// post-snapshot segment for 'b' sits in the store. Y's commits
+    /// (never anchored by a Y baseline) and that X tail are both
+    /// absent from the served snapshot; this loss is the snapshot
+    /// RPO of an unsnapshotted writer epoch (see
+    /// docs/bindings/durable-objects.md), distinct from the
+    /// returning-divergent-dir case above, which fails closed.
+    #[test]
+    fn writer_lineage_x_y_x_fresh_restore_serves_snapshot_only() {
+        let fx = xyx_lineage_fixture("xyx-fresh");
+        assert!(
+            fx.store.keys().iter().any(|k| {
+                k.contains("/wal/obj1/0000000000000001/000000000000002a/") && k.ends_with(".seg")
+            }),
+            "precondition: X's post-snapshot WAL segment exists in the store"
+        );
+        let dir_c = fx.tenant_dir.join("w-fresh").join(&fx.scope.class_key);
+        std::fs::create_dir_all(dir_c.parent().unwrap()).unwrap();
+        let scope_c = PlacementScope {
+            tenant: "t".into(),
+            worker: "w".into(),
+            class_key: fx.scope.class_key.clone(),
+            class_dir: dir_c,
+        };
+        let ins = vec![PipeIn {
+            scope: scope_c.clone(),
+            carry: Carry::None,
+            transfer_src: None,
+        }];
+        let out = run(&b1_deps(&fx, cfg(4)), &ins);
+        assert!(
+            out[0].result.is_ok(),
+            "fresh restore launches: {:?}",
+            out[0].result
+        );
+        let db = scope_c.class_dir.join("obj1.sqlite");
+        assert_eq!(
+            get_val(&db, "a").as_deref(),
+            Some("1"),
+            "X snapshot row served"
+        );
+        assert_eq!(
+            get_val(&db, "b"),
+            None,
+            "I1 veto (snap epoch 1 != writer epoch 2) drops the X WAL tail too"
+        );
+        assert_eq!(
+            get_val(&db, "c"),
+            None,
+            "X-era local-only commit not in snapshot"
+        );
+        assert_eq!(
+            get_val(&db, "y"),
+            None,
+            "unsnapshotted Y commit dropped (documented)"
         );
     }
 

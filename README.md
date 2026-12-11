@@ -106,7 +106,9 @@ Also partially supported: [Browser Rendering](docs/bindings/browser.md),
 are experimental and still closed for plain wrangler deploys — see
 [`docs/container-agent.md`](docs/container-agent.md). The runtime-comparison
 benchmark and its methodology are in
-[`docs/container-runtime-performance.md`](docs/container-runtime-performance.md).
+[`docs/container-runtime-performance.md`](docs/container-runtime-performance.md). The
+platform benchmark for raw workerd, OpenFlare ingress and Miniflare is in
+[`docs/benchmark.md`](docs/benchmark.md).
 
 Platform-wide differences (no edge network, server-minted resource ids,
 structural scale-to-zero, a whitelisted `request.cf`, WebSocket session

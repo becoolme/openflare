@@ -2671,6 +2671,9 @@ pub fn normalize_wrangler_config(cfg: &Value, file: &str) -> Result<Value, Proje
                 let mut rate_logs = None;
                 let mut logs_enabled = None;
                 let mut invocation_logs = None;
+                let mut reqbody_capture = None;
+                let mut reqbody_max_bytes = None;
+                let mut reqbody_mask_contact = None;
                 let mut traffic_collect_paths = None;
                 for (k, v) in t {
                     match k.as_str() {
@@ -2721,6 +2724,35 @@ pub fn normalize_wrangler_config(cfg: &Value, file: &str) -> Result<Value, Proje
                                             "observability.logs.invocation_logs",
                                         )?
                                     }
+                                    // #478: opt-in masked request body
+                                    // capture (default off).
+                                    "request_body_capture" => {
+                                        reqbody_capture = opt_bool(
+                                            Some(lv),
+                                            "observability.logs.request_body_capture",
+                                        )?
+                                    }
+                                    "request_body_max_bytes" => {
+                                        let n = lv.as_u64().ok_or_else(|| {
+                                            invalid(
+                                                "observability.logs.request_body_max_bytes",
+                                                "must be an integer in [1,16384]",
+                                            )
+                                        })?;
+                                        if !(1..=16384).contains(&n) {
+                                            return Err(invalid(
+                                                "observability.logs.request_body_max_bytes",
+                                                "must be an integer in [1,16384]",
+                                            ));
+                                        }
+                                        reqbody_max_bytes = Some(n);
+                                    }
+                                    "request_body_mask_contact" => {
+                                        reqbody_mask_contact = opt_bool(
+                                            Some(lv),
+                                            "observability.logs.request_body_mask_contact",
+                                        )?
+                                    }
                                     _ => {
                                         return Err(unsupported(
                                             &format!("observability.logs.{lk}"),
@@ -2760,6 +2792,17 @@ pub fn normalize_wrangler_config(cfg: &Value, file: &str) -> Result<Value, Proje
                     Value::from(invocation_logs.unwrap_or(true)),
                 );
                 o.insert("headSamplingRatePpm".into(), Value::from(ppm));
+                // #478: only non-default capture keys ride the wire,
+                // keeping pre-#478 normalized documents unchanged.
+                if reqbody_capture == Some(true) {
+                    o.insert("requestBodyCapture".into(), Value::from(true));
+                }
+                if let Some(n) = reqbody_max_bytes {
+                    o.insert("requestBodyMaxBytes".into(), Value::from(n));
+                }
+                if reqbody_mask_contact == Some(false) {
+                    o.insert("requestBodyMaskContact".into(), Value::from(false));
+                }
                 if let Some(collect_paths) = traffic_collect_paths {
                     let mut traffic = Map::new();
                     traffic.insert("collectPaths".into(), Value::from(collect_paths));
@@ -6603,7 +6646,10 @@ console.log("after the payload");
         let b = meta.bindings.unwrap();
         assert!(b.kv.contains_key("KV"), "other bindings stay");
         assert!(b.analytics_engine.is_empty());
-        assert!(b.ai.iter().any(|n| n == "AI"), "ai has a local implementation");
+        assert!(
+            b.ai.iter().any(|n| n == "AI"),
+            "ai has a local implementation"
+        );
         assert_eq!(skipped.len(), 1, "{skipped:?}");
         assert!(
             skipped[0].starts_with("env.STATS (Analytics Engine)"),
@@ -6614,7 +6660,8 @@ console.log("after the payload");
 
         // An env block's `[ai]` resolves after env resolution too.
         let env = wrangler_loader_body("[env.staging.ai]\nbinding=\"AI\"\n");
-        let (meta, _, skipped) = load_worker_meta_for_local_dev(env.path(), Some("staging")).unwrap();
+        let (meta, _, skipped) =
+            load_worker_meta_for_local_dev(env.path(), Some("staging")).unwrap();
         assert!(skipped.is_empty(), "{skipped:?}");
         assert!(meta.bindings.unwrap().ai.iter().any(|n| n == "AI"));
     }
@@ -6736,6 +6783,10 @@ console.log("after the payload");
             .traffic_analytics
             .as_ref()
             .is_some_and(|traffic| traffic.collect_paths));
+        // #478 capture defaults off when the keys are absent.
+        assert!(!obs.request_body_capture);
+        assert_eq!(obs.request_body_max_bytes, None);
+        assert!(obs.request_body_mask_contact);
         // `logs.head_sampling_rate` is the modern slot; folded the same.
         let dir =
             wrangler_loader_body("[observability.logs]\nhead_sampling_rate=0.5\nenabled=false\n");
@@ -6743,6 +6794,15 @@ console.log("after the payload");
         let obs = meta.observability.unwrap();
         assert_eq!(obs.head_sampling_rate_ppm, 500_000);
         assert!(!obs.logs_enabled);
+        // #478: capture keys fold onto the same typed shape.
+        let dir = wrangler_loader_body(
+            "[observability.logs]\nrequest_body_capture=true\nrequest_body_max_bytes=4096\nrequest_body_mask_contact=false\n",
+        );
+        let (meta, _) = load_worker_meta(dir.path()).unwrap();
+        let obs = meta.observability.unwrap();
+        assert!(obs.request_body_capture);
+        assert_eq!(obs.request_body_max_bytes, Some(4096));
+        assert!(!obs.request_body_mask_contact);
     }
 
     #[test]
@@ -6782,6 +6842,10 @@ console.log("after the payload");
             "[observability.logs]\nhead_sampling_rate=1.5\n",
             "[observability]\nhead_sampling_rate=-0.1\n",
             "[observability]\nhead_sampling_rate=\"half\"\n",
+            "[observability.logs]\nrequest_body_max_bytes=0\n",
+            "[observability.logs]\nrequest_body_max_bytes=16385\n",
+            "[observability.logs]\nrequest_body_max_bytes=\"8k\"\n",
+            "[observability.logs]\nrequest_body_capture=\"yes\"\n",
         ] {
             let dir = wrangler_loader_body(toml);
             assert!(load_worker_meta(dir.path()).is_err(), "{toml}");

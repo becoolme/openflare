@@ -36,6 +36,11 @@ pub struct LogTailParams {
     /// Cell identity exposed as outcome metadata `colo`. Empty means
     /// unavailable and is rendered as no binding (the worker emits null).
     pub cell_id: String,
+    /// Instance-wide request body capture kill switch (#478): when
+    /// true, no worker captures bodies even if its per-worker setting
+    /// enables it (the entry wrapper renders without a capture module
+    /// and the tail worker gets no `BODY_TOKEN` binding).
+    pub request_body_kill_switch: bool,
 }
 
 impl LogTailParams {
@@ -51,6 +56,7 @@ impl std::fmt::Debug for LogTailParams {
             .field("sink_addr", &self.sink_addr)
             .field("pepper", &"<redacted>")
             .field("cell_id", &self.cell_id)
+            .field("request_body_kill_switch", &self.request_body_kill_switch)
             .finish()
     }
 }
@@ -79,6 +85,9 @@ const MAX_FIELD_KEYS = 64;
 const MAX_FIELD_VALUE_BYTES = 256;
 const MAX_META_STRING_BYTES = 1024;
 const HEADER_ALLOWLIST = ["user-agent", "content-type", "referer"];
+// Hard capture bound (#478), mirrored from of-config request_body:
+// a captured body is never forwarded longer than this.
+const REQBODY_MAX = 16384;
 function utf8Len(cp) {
   return cp < 0x80 ? 1 : cp < 0x800 ? 2 : cp < 0x10000 ? 3 : 4;
 }
@@ -296,6 +305,54 @@ function flattenFields(input) {
 function onePlainObjectMessage(message) {
   return Array.isArray(message) && message.length === 1 && isPlainObject(message[0]) ? message[0] : null;
 }
+// Request body capture (#478): the platform entry wrapper emits one
+// structured console log carrying the per-worker carrier token and an
+// already-masked record. The token is rendered only when capture is
+// effective for this worker, so tenant logs can never impersonate a
+// carrier (they cannot derive the token). A carrier line is dropped
+// as a log record either way -- fail closed: a malformed carrier must
+// never ship as a tenant log line.
+function sanitizeMasked(v) {
+  const out = {};
+  if (!isPlainObject(v)) return out;
+  let n = 0;
+  for (const k of Object.keys(v)) {
+    if (n >= 32) break;
+    const val = v[k];
+    if (typeof val === "number" && Number.isFinite(val) && val >= 0) {
+      out[cutBytes(k, 64)] = Math.floor(val);
+      n++;
+    }
+  }
+  return out;
+}
+function requestBodyRecord(v) {
+  if (!isPlainObject(v) || typeof v.captured !== "boolean") return null;
+  const out = {
+    contentType: typeof v.contentType === "string" ? cutBytes(v.contentType, 128) : null,
+    size: typeof v.size === "number" && Number.isFinite(v.size) && v.size >= 0 ? Math.floor(v.size) : null,
+    truncated: v.truncated === true,
+    captured: v.captured,
+  };
+  if (v.captured) {
+    if (typeof v.body !== "string") return null;
+    out.masked = sanitizeMasked(v.masked);
+    out.body = cutBytes(v.body, REQBODY_MAX);
+  } else {
+    out.reason = typeof v.reason === "string" ? cutBytes(v.reason, 64) : "mask_error";
+  }
+  return out;
+}
+function captureCarrier(message, token) {
+  if (!token) return null;
+  const obj = onePlainObjectMessage(message);
+  if (!obj || obj.__ofRequestBody !== token) return null;
+  return obj;
+}
+function requestBodyMeta(meta, rb) {
+  if (rb) meta.requestBody = rb;
+  return meta;
+}
 export default {
   async tail(events, env) {
     try {
@@ -308,6 +365,7 @@ export default {
       const rate = typeof obs.headSamplingRate === "number" ? obs.headSamplingRate : 1;
       const il = obs.invocationLogs !== false;
       const cellId = typeof env.CELL_ID === "string" && env.CELL_ID ? cutBytes(env.CELL_ID, 128) : null;
+      const bodyToken = typeof env.BODY_TOKEN === "string" && env.BODY_TOKEN ? env.BODY_TOKEN : null;
       const records = [];
       for (const ev of events || []) {
         if (!keep(ev, rate)) continue;
@@ -321,7 +379,16 @@ export default {
         // `meta.trigger` = "cron" and `meta.cron` = null instead of a
         // fabricated run line.
         const cronRun = trigger === "cron" && typeof info.cron === "string";
+        let pendingBody = null;
         for (const l of ev.logs || []) {
+          const carrier = captureCarrier(l.message, bodyToken);
+          if (carrier) {
+            if (pendingBody === null) {
+              const rb = requestBodyRecord(carrier.requestBody);
+              if (rb) pendingBody = rb;
+            }
+            continue;
+          }
           if (records.length >= MAX_RECORDS) break;
           const msg = Array.isArray(l.message) ? l.message.map(fmt).join(" ") : fmt(l.message);
           const rec = {
@@ -367,7 +434,7 @@ export default {
             outcome: String(ev.outcome || ""),
             status: res && typeof res.status === "number" ? res.status : null,
             invocationId,
-            meta: metaFor(ev, info, trigger, cellId),
+            meta: requestBodyMeta(metaFor(ev, info, trigger, cellId), pendingBody),
           });
         }
       }
@@ -413,6 +480,19 @@ mod tail_js_tests {
         assert!(TAIL_WORKER_JS.contains("if (info.rpcMethod === \"scheduled\") return \"cron\";"));
         assert!(TAIL_WORKER_JS
             .contains("const cronRun = trigger === \"cron\" && typeof info.cron === \"string\";"));
+    }
+
+    #[test]
+    fn tail_js_attaches_capture_carriers_fail_closed() {
+        // The carrier token gates attachment; a captured:false record
+        // never carries body/masked fields out of the tail worker.
+        assert!(TAIL_WORKER_JS.contains("env.BODY_TOKEN"));
+        assert!(TAIL_WORKER_JS.contains("obj.__ofRequestBody !== token"));
+        assert!(TAIL_WORKER_JS.contains("meta.requestBody = rb"));
+        assert!(TAIL_WORKER_JS.contains("cutBytes(v.body, REQBODY_MAX)"));
+        assert!(!TAIL_WORKER_JS.contains("out.body = cutBytes(v.reason"));
+        // A carrier line is consumed, never forwarded as a log record.
+        assert!(TAIL_WORKER_JS.contains("if (pendingBody === null)"));
     }
 
     #[test]

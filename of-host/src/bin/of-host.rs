@@ -393,6 +393,9 @@ async fn run_async(
         if let Some(hub) = &log_hub {
             assembler = assembler.with_log_hub(hub.clone(), config.effective_cell_id());
         }
+        // #478: instance-wide request body capture kill switch.
+        assembler = assembler
+            .with_request_body_capture_kill_switch(config.request_body_capture_kill_switch);
     }
     // C1: `[cache]` — per-tenant Cache API unix sockets under
     // `<workDir>/cache/`. `CacheService::new` validates the limits

@@ -18,6 +18,7 @@ fn enabled_params() -> RuntimeParams {
         sink_addr: "127.0.0.1:9494".into(),
         pepper: "pepper-1".into(),
         cell_id: String::new(),
+        request_body_kill_switch: false,
     };
     p
 }
@@ -97,6 +98,63 @@ fn logs_tail_workers_never_tail_themselves_or_system_workers() {
     // Number of `tails =` equals the tenant worker count: system
     // workers (facades, egress, router) carry none.
     assert_eq!(r.text.matches("tails = [").count(), t.workers.len());
+}
+
+fn obs_reqbody() -> snapshot_protocol::compute_desired::ObservabilityDesired {
+    snapshot_protocol::compute_desired::ObservabilityDesired {
+        enabled: true,
+        logs_enabled: true,
+        head_sampling_rate_ppm: 1_000_000,
+        invocation_logs: true,
+        request_body_capture: true,
+        request_body_max_bytes: Some(1024),
+        request_body_mask_contact: false,
+        traffic_analytics: None,
+    }
+}
+
+#[test]
+fn reqbody_capture_renders_module_and_tail_token_only_when_effective() {
+    let mut t = tenant();
+    t.workers[0].observability = Some(obs_reqbody());
+    let params = enabled_params();
+    let r = render_tenant_config(&input(&t, &bs(), &params)).unwrap();
+    let out = &r.text;
+    let wid = t.workers[0].worker_id.clone();
+    // Entry wrapper imports the capture module, configured bound and
+    // contact setting baked in; tail gets the matching carrier token.
+    assert!(out.contains("of-reqbody.mjs"), "{out}");
+    assert!(out.contains("const __RB_MAX = 1024;"), "{out}");
+    assert!(out.contains("const __RB_MASK_CONTACT = false;"), "{out}");
+    let token = of_config::request_body::capture_token("pepper-1", &wid);
+    assert!(
+        out.contains(&format!("(name = \"BODY_TOKEN\", text = \"{token}\")")),
+        "{out}"
+    );
+    // The second worker did not opt in: no token for it.
+    let other = of_config::request_body::capture_token("pepper-1", &t.workers[1].worker_id);
+    assert!(!out.contains(&other), "{out}");
+}
+
+#[test]
+fn reqbody_capture_off_by_default_and_kill_switch_overrides() {
+    // Default tenant (no observability opt-in): no capture module and
+    // no BODY_TOKEN anywhere.
+    let t = tenant();
+    let params = enabled_params();
+    let r = render_tenant_config(&input(&t, &bs(), &params)).unwrap();
+    assert!(!r.text.contains("of-reqbody.mjs"), "{}", r.text);
+    assert!(!r.text.contains("(name = \"BODY_TOKEN\""), "{}", r.text);
+
+    // Kill switch on: even an opted-in worker renders legacy config.
+    let mut t = tenant();
+    t.workers[0].observability = Some(obs_reqbody());
+    let mut params = enabled_params();
+    params.log_tail.request_body_kill_switch = true;
+    let r = render_tenant_config(&input(&t, &bs(), &params)).unwrap();
+    assert!(!r.text.contains("of-reqbody.mjs"), "{}", r.text);
+    assert!(!r.text.contains("(name = \"BODY_TOKEN\""), "{}", r.text);
+    assert!(!r.text.contains("__ofCaptureRequestBody"), "{}", r.text);
 }
 
 #[test]
@@ -372,6 +430,71 @@ await tailWorker.tail([invocation(1700000000003)], makeEnv('{{"invocationLogs":f
 const gated = recordsOf(calls[0]);
 if (gated.length !== 1 || gated[0].kind !== "log") fail("invocationLogs gate changed");
 console.log(JSON.stringify({{ sampled: true }}));
+"#
+        ),
+    );
+}
+
+#[test]
+fn tail_worker_attaches_request_body_carriers() {
+    run_tail_worker(
+        "reqbody",
+        &format!(
+            r#"{HARNESS_HEAD}
+function envWithToken(obs = "{{}}") {{
+  const env = makeEnv(obs);
+  env.BODY_TOKEN = "tok-body";
+  return env;
+}}
+function evWithLogs(logs) {{
+  return {{
+    eventTimestamp: 1700000000123,
+    outcome: "ok",
+    logs,
+    exceptions: [],
+    event: {{ request: {{ method: "POST", url: "https://e/x", headers: {{}} }}, response: {{ status: 200 }} }},
+  }};
+}}
+function carrier(token, requestBody) {{
+  return {{ level: "log", timestamp: 1, message: [{{ __ofRequestBody: token, requestBody }}] }};
+}}
+const masked = {{ contentType: "application/json", size: 33, truncated: false, captured: true, masked: {{ key: 1 }}, body: "{{\"password\":\"[REDACTED]\"}}" }};
+// Valid carrier: attaches to the outcome meta; the carrier line itself
+// never becomes a log record.
+await tailWorker.tail([evWithLogs([carrier("tok-body", masked), {{ level: "log", timestamp: 2, message: ["tenant line"] }}])], envWithToken());
+let recs = recordsOf(calls[0]);
+let outcome = recs.find((r) => r.kind === "outcome");
+if (!outcome) fail("missing outcome");
+if (!outcome.meta.requestBody || outcome.meta.requestBody.body !== masked.body) fail("requestBody not attached: " + JSON.stringify(outcome.meta));
+if (outcome.meta.requestBody.masked.key !== 1) fail("masked counts lost");
+if (recs.filter((r) => r.kind === "log").length !== 1) fail("carrier leaked as a log record: " + JSON.stringify(recs));
+if (JSON.stringify(recs).includes("__ofRequestBody")) fail("carrier token leaked into records");
+// Wrong token: an ordinary tenant log, no attachment (forgery path).
+calls.length = 0;
+await tailWorker.tail([evWithLogs([carrier("tok-WRONG", masked)])], envWithToken());
+recs = recordsOf(calls[0]);
+outcome = recs.find((r) => r.kind === "outcome");
+if (outcome.meta.requestBody) fail("wrong-token carrier attached");
+if (!recs.some((r) => r.kind === "log")) fail("wrong-token carrier must stay a tenant log");
+// captured:false carrier: body/masked are stripped even if smuggled in.
+calls.length = 0;
+await tailWorker.tail([evWithLogs([carrier("tok-body", {{ contentType: "application/json", size: 9, truncated: false, captured: false, reason: "mask_error", masked: {{ key: 1 }}, body: "must-not-ship" }})])], envWithToken());
+recs = recordsOf(calls[0]);
+outcome = recs.find((r) => r.kind === "outcome");
+if (!outcome.meta.requestBody || outcome.meta.requestBody.captured !== false) fail("mask_error record missing");
+if ("body" in outcome.meta.requestBody || "masked" in outcome.meta.requestBody) fail("uncaptured record carried a body");
+if (JSON.stringify(recs).includes("must-not-ship")) fail("smuggled body shipped");
+// No BODY_TOKEN binding (capture off): carrier is a plain tenant log.
+calls.length = 0;
+await tailWorker.tail([evWithLogs([carrier("tok-body", masked)])], makeEnv());
+recs = recordsOf(calls[0]);
+outcome = recs.find((r) => r.kind === "outcome");
+if (outcome.meta.requestBody) fail("capture attached without a token binding");
+// invocationLogs=false drops the outcome record -- and the body with it.
+calls.length = 0;
+await tailWorker.tail([evWithLogs([carrier("tok-body", masked)])], envWithToken('{{"invocationLogs":false}}'));
+if (calls.length !== 0) fail("gated invocation must not reach the sink (body included)");
+console.log(JSON.stringify({{ reqbody: true }}));
 "#
         ),
     );

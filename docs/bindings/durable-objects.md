@@ -175,6 +175,52 @@ Sizing guidance:
 - Set `switchHoldMs = 0` only if clients retry `503` themselves and you prefer
   fast failure over latency.
 
+## Snapshot, WAL and writer lineage
+
+The durable boundary for a class in the object store is the last
+**committed snapshot**, plus — when `[doWal]` replication is enabled — the
+WAL chain that snapshot's own writer epoch anchored to it. WAL replay is
+adoptable only on a baseline committed by the last writer itself
+(snapshot epoch == `writer_epoch`, invariant I1 in
+`of-host/src/do_wal.rs`); a `Final` image adopts no chain because the
+writer had already exited and the image is complete.
+
+That makes an intermediate writer epoch that never commits a snapshot a
+hard durability boundary. Example (epochs X then Y): X commits a
+snapshot and writes further commits; Y takes over, claims
+`writer_epoch`, writes and acknowledges commits, but exits without
+committing a snapshot of its own.
+
+- On a takeover that restores onto a fresh or other disk, only X's
+  snapshot is served. I1 vetoes replay (snapshot epoch X != writer
+  epoch Y), so Y's commits are dropped — and X's own post-snapshot WAL
+  tail is not consulted either; the chain is keyed by the last writer.
+  Y's commits were never part of a committed baseline or an anchored,
+  adoptable chain, so they are inside the same snapshot RPO as any
+  commit that reached only the writer's local disk.
+- Y's commits do survive when the next launch runs on Y's own disk: the
+  local dir is stamped with Y's epoch (`<uniqueKey>.lease-epoch`),
+  equal to `writer_epoch`, so a healthy dir that is newer than the
+  snapshot is kept as usual (same-host restart or redeploy).
+- If instead an older holder returns (X again) with a local dir stamped
+  before Y (`local_epoch < writer_epoch`) whose bytes diverge healthily
+  from the X snapshot (classified `Newer` or `Live`), the switch
+  **fails closed**: it neither serves that pre-Y copy (which would
+  silently roll the class back past Y's acknowledged commits) nor
+  replaces it with the snapshot (which would destroy X's
+  post-snapshot commits and still lose Y's). The dir is left untouched,
+  no writer is claimed, and the retry keeps failing until an operator
+  resolves the provenance — for example by recovering the last
+  writer's disk or snapshot into the store, or by deliberately
+  retiring the divergent dir. A returning dir that is byte-identical
+  to the snapshot (`Intact`), damaged (`Corrupt`, kept as a
+  `.replaced-bak` generation), or absent still restores from the
+  snapshot under the rule above.
+
+In short: a writer epoch buys durability beyond its own disk only by
+committing a snapshot (which anchors its WAL chain). Until then its
+commits live on that disk alone.
+
 ## Known differences from Cloudflare
 
 - Redeploying a tenant with Durable Object classes is not instantaneous:
@@ -255,6 +301,14 @@ Sizing guidance:
 
 ## Changelog
 
+- 2026-12-11: Pinned writer lineage X->Y->X where Y never commits a
+  snapshot: a fresh-disk takeover serves only X's snapshot (I1 vetoes
+  WAL replay when snapshot epoch != `writer_epoch`, dropping Y's
+  commits as snapshot RPO), and a returning older-stamped holder whose
+  local dir diverges healthily from the snapshot now fails closed
+  instead of silently serving the pre-Y copy. Behaviour change on
+  that returning-holder path only; the same-disk case (local stamp ==
+  `writer_epoch`) is unchanged.
 - 2026-12-10: Added standalone worker deletion (`of delete --root` /
   management `DELETE /v1/workers/{worker}`): the worker stops being
   served and every DO key it ever served is tombstoned for host-side
