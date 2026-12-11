@@ -271,6 +271,27 @@ mod tests {
             tail_path("team:worker", Some("error"), Some("5xx"), Some("hello world")),
             "/api/v1/observability/tail?workers=team%3Aworker&level=error&status=5xx&q=hello%20world"
         );
+        assert_eq!(
+            tail_path("team:worker", None, None, None),
+            "/api/v1/observability/tail?workers=team%3Aworker"
+        );
+        // Empty filters are omitted rather than sent as empty values.
+        assert_eq!(
+            tail_path("team:worker", Some(""), Some(""), Some("")),
+            "/api/v1/observability/tail?workers=team%3Aworker"
+        );
+    }
+
+    #[test]
+    fn format_parse_defaults_to_pretty_and_rejects_unknown_values() {
+        assert_eq!(TailFormat::parse(None).unwrap(), TailFormat::Pretty);
+        assert_eq!(
+            TailFormat::parse(Some("pretty")).unwrap(),
+            TailFormat::Pretty
+        );
+        assert_eq!(TailFormat::parse(Some("json")).unwrap(), TailFormat::Json);
+        let err = TailFormat::parse(Some("yaml")).unwrap_err();
+        assert!(err.contains("json|pretty"), "{err}");
     }
 
     #[test]
