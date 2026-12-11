@@ -76,9 +76,17 @@ pub fn upload_snapshot(
     // BEFORE objects upload / placement commits — the WAL tailer
     // records its {B,E} anchor here so E provably ≥ the image's
     // mxFrame. `None` for snapshots that adopt no chain (Final).
-    image_hook: Option<&dyn Fn()>,
+    // `Send + Sync` so callers may run the whole upload on a
+    // blocking thread (issue #422 periodic snapshots).
+    image_hook: Option<&(dyn Fn() + Send + Sync)>,
 ) -> Result<SnapRef, DoSnapOp> {
-    let stage = tmp_root.join(format!("snap-{}-{seq}", scope.class_key));
+    // Process-unique suffix: uploads may run concurrently now
+    // (off-actor periodic flights vs. departing/manual snapshots)
+    // and two attempts for one class in the same millisecond
+    // share a `seq` — their staging dirs must not collide.
+    static STAGE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let stage_n = STAGE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let stage = tmp_root.join(format!("snap-{}-{seq}-{stage_n}", scope.class_key));
     let _ = std::fs::remove_dir_all(&stage);
     let res = upload_staged(
         store, placement, scope, epoch, seq, &stage, kind, image_hook,
@@ -101,7 +109,7 @@ fn upload_staged(
     seq: u64,
     stage: &Path,
     kind: crate::do_placement_store::SnapKind,
-    image_hook: Option<&dyn Fn()>,
+    image_hook: Option<&(dyn Fn() + Send + Sync)>,
 ) -> Result<SnapRef, DoSnapOp> {
     let meta =
         do_snap::snapshot_dir(&scope.class_dir, stage, epoch.0, seq).map_err(DoSnapOp::Snap)?;

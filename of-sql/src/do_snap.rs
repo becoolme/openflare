@@ -12,8 +12,8 @@
 //! RPO = the snapshot interval (the backup captures the writer's
 //! committed state at copy time, including still-open `-wal` content
 //! — the API reads through the pager, so WAL bytes need no special
-//! handling; `-wal`/`-shm` sidecars are NOT copied, the restored file
-//! is already self-consistent).
+//! handling; `-wal`/`-shm`/`-journal` sidecars are NOT copied, the
+//! restored file is already self-consistent).
 //!
 //! Restore is atomic: files materialize under `<dst>.tmp-*` and the
 //! parent dir gets a single `rename` — a torn restore never leaves a
@@ -26,11 +26,12 @@
 //! failure the tmp dir is dropped and the caller keeps its previous
 //! on-disk state.
 
-use rusqlite::backup::Backup;
+use rusqlite::backup::{Backup, StepResult};
 use rusqlite::{Connection, OpenFlags};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 /// Bound on files inside one class dir (workerd writes one
 /// `<objectId>.sqlite` per object plus `metadata.sqlite`).
@@ -40,6 +41,33 @@ pub const SNAP_MAX_FILES: usize = 4096;
 pub const SNAP_MAX_FILE_BYTES: u64 = 8 * 1024 * 1024 * 1024;
 /// Bound on total snapshot bytes.
 pub const SNAP_MAX_TOTAL_BYTES: u64 = 16 * 1024 * 1024 * 1024;
+/// Default per-file deadline for the incremental online-backup
+/// phase. A writer committing frequently can make the paged backup
+/// restart from page one on every step and never finish; past this
+/// deadline the backup falls back to a single-step full copy (see
+/// `backup_sqlite`) and then fails with [`SnapError::Timeout`]
+/// instead of running unbounded. 5s stays well inside a DO
+/// placement lease window (30s lease / 5s margin in the shipped
+/// examples renew at expiry-2*margin), so even a synchronous caller
+/// cannot stall lease renewal past expiry on one file.
+pub const SNAP_BACKUP_DEADLINE: Duration = Duration::from_secs(5);
+/// Pause between incremental backup steps (existing pacing: yields
+/// the source to the writer between page batches).
+const BACKUP_PAGE_BATCH: i32 = 256;
+const BACKUP_STEP_PAUSE: Duration = Duration::from_millis(5);
+/// Pause between single-step fallback attempts.
+const BACKUP_FALLBACK_PAUSE: Duration = Duration::from_millis(10);
+/// Busy timeout while paging: short so a step blocked on the
+/// writer's lock returns `Busy`/`Locked` promptly and the deadline
+/// check between steps stays responsive; the loop retries, so the
+/// short wait costs nothing.
+const BACKUP_BUSY_TIMEOUT: Duration = Duration::from_millis(100);
+
+/// Grace window for the single-step fallback after the incremental
+/// deadline expires, clamped to [1s, 5s] of the requested deadline.
+fn backup_fallback_grace(deadline: Duration) -> Duration {
+    deadline.clamp(Duration::from_secs(1), Duration::from_secs(5))
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SnapFile {
@@ -77,6 +105,8 @@ pub enum SnapError {
     Corrupt(String),
     #[error("over cap: {0}")]
     OverCap(String),
+    #[error("timeout: {0}")]
+    Timeout(String),
     #[error("path unsafe: {0}")]
     Unsafe(String),
 }
@@ -110,6 +140,19 @@ fn collect_files(root: &Path) -> Result<Vec<(PathBuf, String, u64)>, SnapError> 
     while let Some(dir) = stack.pop() {
         for entry in std::fs::read_dir(&dir)? {
             let entry = entry?;
+            // Skip live sqlite sidecars BEFORE stat: the backup API
+            // reads through the pager and needs no wal/shm/journal
+            // copy — and a rollback journal exists only for the
+            // microseconds of a writer commit, so stat/copying it
+            // would race its deletion (and snapshot torn bytes).
+            let file_name = entry.file_name();
+            let file_name = file_name.to_string_lossy();
+            if file_name.ends_with("-wal")
+                || file_name.ends_with("-shm")
+                || file_name.ends_with("-journal")
+            {
+                continue;
+            }
             let meta = entry.metadata()?;
             let path = entry.path();
             if meta.is_dir() {
@@ -135,9 +178,9 @@ fn collect_files(root: &Path) -> Result<Vec<(PathBuf, String, u64)>, SnapError> 
             if !valid_relpath_pub(&rel) {
                 return Err(SnapError::Unsafe(rel));
             }
-            // Skip live sqlite sidecars — the backup API reads through
-            // the pager and needs no wal/shm copy.
-            if rel.ends_with("-wal") || rel.ends_with("-shm") {
+            // (Sidecars already skipped by filename above; this
+            // relpath check is belt-and-braces for nested dirs.)
+            if rel.ends_with("-wal") || rel.ends_with("-shm") || rel.ends_with("-journal") {
                 continue;
             }
             if meta.len() > SNAP_MAX_FILE_BYTES {
@@ -157,30 +200,140 @@ fn collect_files(root: &Path) -> Result<Vec<(PathBuf, String, u64)>, SnapError> 
 /// SOURCE is opened READ-ONLY so a schema mutation can never leak
 /// into the writer's file (and a source-side reader never upgrades
 /// locks against workerd's writer).
-fn backup_sqlite(src: &Path, dst: &Path) -> Result<(), SnapError> {
-    let mut src_conn = Connection::open_with_flags(
+///
+/// Bounded in two phases (issue #422): the paged backup restarts
+/// from page one whenever a concurrent writer commits between
+/// steps, so on a hot database it may never finish — it now runs
+/// only until `deadline`. Past the deadline a single-step full
+/// copy (`step(-1)`) retries until the fallback grace expires:
+/// one step holds the source read lock for the whole copy, so
+/// there is no between-steps window for the writer to invalidate
+/// (in WAL mode the writer keeps appending past the pinned
+/// snapshot; in rollback-journal mode its commit busy-waits until
+/// the copy lands). If the fallback also cannot land a consistent
+/// copy inside its grace window the snapshot fails with
+/// [`SnapError::Timeout`] — callers retry next interval rather
+/// than blocking indefinitely.
+fn backup_sqlite(src: &Path, dst: &Path, deadline: Duration) -> Result<(), SnapError> {
+    let src_conn = Connection::open_with_flags(
         src,
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
     )?;
-    // Bounded busy wait — a workerd writer holding RESERVED for a
-    // whole txn must not spin forever; exceeding it aborts THIS
-    // snapshot (retried next interval), never blocks the host.
-    src_conn.busy_timeout(std::time::Duration::from_secs(10))?;
+    // Short busy wait in the paged phase: a step that meets the
+    // writer's lock returns Busy/Locked promptly and the loop
+    // re-checks the deadline, instead of one step spinning up to
+    // the timeout past the deadline.
+    src_conn.busy_timeout(BACKUP_BUSY_TIMEOUT)?;
     let mut dst_conn = Connection::open(dst)?;
-    dst_conn.busy_timeout(std::time::Duration::from_secs(10))?;
-    let backup = Backup::new(&mut src_conn, &mut dst_conn)?;
-    backup.run_to_completion(256, std::time::Duration::from_millis(5), None)?;
-    Ok(())
+    dst_conn.busy_timeout(Duration::from_secs(10))?;
+    let incremental_deadline = Instant::now() + deadline;
+    let paged_done = {
+        let backup = Backup::new(&src_conn, &mut dst_conn)?;
+        loop {
+            match backup.step(BACKUP_PAGE_BATCH)? {
+                StepResult::Done => break true,
+                // `StepResult` is non-exhaustive; any future
+                // transient variant retries like Busy/Locked.
+                StepResult::More | StepResult::Busy | StepResult::Locked | _ => {
+                    let now = Instant::now();
+                    if now >= incremental_deadline {
+                        break false;
+                    }
+                    std::thread::sleep(BACKUP_STEP_PAUSE.min(incremental_deadline - now));
+                }
+            }
+        }
+    };
+    if paged_done {
+        return Ok(());
+    }
+    // Fallback: discard the partial destination and retry a
+    // single-step full copy. Each attempt starts from a fresh dst
+    // file so no torn pages from the paged phase can survive, and
+    // the source busy timeout is capped by the remaining grace so
+    // one `step(-1)` call cannot overshoot the fallback deadline
+    // by more than the copy itself takes.
+    drop(dst_conn);
+    let grace_deadline = Instant::now() + backup_fallback_grace(deadline);
+    loop {
+        remove_dst_sidecars(dst);
+        let remaining = grace_deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(SnapError::Timeout(format!(
+                "sqlite backup of {} did not finish within {:?} (incremental) + {:?} (single-step fallback)",
+                src.display(),
+                deadline,
+                backup_fallback_grace(deadline),
+            )));
+        }
+        src_conn.busy_timeout(remaining)?;
+        let mut dst_conn = Connection::open(dst)?;
+        dst_conn.busy_timeout(remaining)?;
+        let result = {
+            let backup = Backup::new(&src_conn, &mut dst_conn)?;
+            backup.step(-1)?
+        };
+        drop(dst_conn);
+        match result {
+            StepResult::Done => return Ok(()),
+            // No single step holds the lock across a writer commit,
+            // so Busy/Locked here is a writer that was mid-commit
+            // at capture instant — retry until the grace deadline.
+            // (`StepResult` is non-exhaustive; unknown transient
+            // variants retry the same way.)
+            StepResult::More | StepResult::Busy | StepResult::Locked | _ => {
+                let now = Instant::now();
+                if now >= grace_deadline {
+                    return Err(SnapError::Timeout(format!(
+                        "sqlite backup of {} did not finish within {:?} (incremental) + {:?} (single-step fallback)",
+                        src.display(),
+                        deadline,
+                        backup_fallback_grace(deadline),
+                    )));
+                }
+                std::thread::sleep(BACKUP_FALLBACK_PAUSE.min(grace_deadline - now));
+            }
+        }
+    }
+}
+
+/// Remove a (partial) backup destination and its sidecars before a
+/// fallback attempt starts over.
+fn remove_dst_sidecars(dst: &Path) {
+    let _ = std::fs::remove_file(dst);
+    for suffix in ["-wal", "-shm", "-journal"] {
+        let mut sidecar = dst.as_os_str().to_os_string();
+        sidecar.push(suffix);
+        let _ = std::fs::remove_file(PathBuf::from(sidecar));
+    }
 }
 
 /// Copy `src_dir` into `out_dir` as a consistent snapshot, returning
 /// the manifest describing every materialized file. `out_dir` must
-/// not already exist (atomic-rename callers stage it).
+/// not already exist (atomic-rename callers stage it). Each sqlite
+/// file's backup is bounded by [`SNAP_BACKUP_DEADLINE`] (see
+/// `backup_sqlite`); a hot-writer file that cannot land even via
+/// the single-step fallback fails the snapshot with
+/// [`SnapError::Timeout`] instead of blocking forever.
 pub fn snapshot_dir(
     src_dir: &Path,
     out_dir: &Path,
     epoch: u64,
     seq: u64,
+) -> Result<SnapshotMeta, SnapError> {
+    snapshot_dir_with_deadline(src_dir, out_dir, epoch, seq, SNAP_BACKUP_DEADLINE)
+}
+
+/// [`snapshot_dir`] with an explicit per-sqlite-file incremental
+/// backup deadline (the single-step fallback grace is derived
+/// from it — see `backup_fallback_grace`). Tests use a short
+/// deadline to exercise the hot-writer path quickly.
+pub fn snapshot_dir_with_deadline(
+    src_dir: &Path,
+    out_dir: &Path,
+    epoch: u64,
+    seq: u64,
+    backup_deadline: Duration,
 ) -> Result<SnapshotMeta, SnapError> {
     let files = collect_files(src_dir)?;
     std::fs::create_dir_all(out_dir)?;
@@ -199,7 +352,7 @@ pub fn snapshot_dir(
         }
         let sqlite = is_sqlite_name(&rel);
         if sqlite {
-            backup_sqlite(&abs, &dst)?;
+            backup_sqlite(&abs, &dst, backup_deadline)?;
             // An over-cap destination (grew vs stat) is still fine —
             // the cap bounds the SOURCE stat for preflight only.
         } else {
@@ -392,6 +545,152 @@ mod tests {
         std::fs::write(src.join("bad.sqlite"), b"not a database").unwrap();
         let out = dir.join("snap");
         assert!(snapshot_dir(&src, &out, 1, 1).is_err());
+    }
+
+    /// Build a ~20 MB database (5120 rows x 4 KiB payload) in
+    /// `dir/name` under the given journal mode, with one hot row
+    /// (`id = 1`) a writer thread can keep committing to.
+    fn mk_large_db(dir: &Path, name: &str, journal_mode: &str) -> PathBuf {
+        std::fs::create_dir_all(dir).unwrap();
+        let db = dir.join(name);
+        let conn = Connection::open(&db).unwrap();
+        conn.busy_timeout(Duration::from_secs(10)).unwrap();
+        conn.execute_batch(&format!(
+            "PRAGMA journal_mode={journal_mode}; \
+             PRAGMA synchronous=NORMAL; \
+             CREATE TABLE t(id INTEGER PRIMARY KEY, v INTEGER, payload BLOB);"
+        ))
+        .unwrap();
+        let blob = vec![0x5au8; 4096];
+        let tx = conn.unchecked_transaction().unwrap();
+        for i in 1..=5120 {
+            tx.execute("INSERT INTO t VALUES (?, 0, ?)", rusqlite::params![i, blob])
+                .unwrap();
+        }
+        tx.commit().unwrap();
+        db
+    }
+
+    /// Spawn the hot writer: a separate connection committing an
+    /// update to row 1 every 2 ms until `stop` is set. Returns the
+    /// stop flag and the thread handle (join yields commit count).
+    fn spawn_hot_writer(
+        db: &Path,
+    ) -> (
+        std::sync::Arc<std::sync::atomic::AtomicBool>,
+        std::thread::JoinHandle<u64>,
+    ) {
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop_w = stop.clone();
+        let db_w = db.to_path_buf();
+        let handle = std::thread::spawn(move || {
+            let conn = Connection::open(&db_w).unwrap();
+            conn.busy_timeout(Duration::from_secs(10)).unwrap();
+            let _ = conn.execute_batch("PRAGMA synchronous=NORMAL");
+            let mut commits = 0u64;
+            while !stop_w.load(std::sync::atomic::Ordering::Relaxed) {
+                if conn
+                    .execute("UPDATE t SET v = v + 1 WHERE id = 1", [])
+                    .is_ok()
+                {
+                    commits += 1;
+                }
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            commits
+        });
+        (stop, handle)
+    }
+
+    /// Issue #422 regression (failing before the fix: the paged
+    /// online backup restarts on every writer commit and never
+    /// finishes — probed >25s in both journal modes). With a
+    /// writer committing every 2 ms to a ~20 MB database,
+    /// `snapshot_dir_with_deadline` must return within a bounded
+    /// time: either a consistent snapshot (the single-step
+    /// fallback lands it) or a `Timeout` error.
+    #[test]
+    fn snapshot_hot_writer_db_is_bounded() {
+        for journal_mode in ["WAL", "DELETE"] {
+            let nanos = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .subsec_nanos();
+            let dir = std::env::temp_dir().join(format!(
+                "of-dosnap-hot-{}-{}-{}",
+                std::process::id(),
+                nanos,
+                journal_mode.to_lowercase()
+            ));
+            let src = dir.join("src");
+            let db = mk_large_db(&src, "obj.sqlite", journal_mode);
+            let size = std::fs::metadata(&db).unwrap().len();
+            assert!(
+                size >= 16 * 1024 * 1024,
+                "hot-writer fixture should be ~20 MB, got {size} bytes"
+            );
+            let (stop, writer) = spawn_hot_writer(&db);
+            std::thread::sleep(Duration::from_millis(50));
+            let out = dir.join("snap");
+            let t0 = Instant::now();
+            let result = snapshot_dir_with_deadline(&src, &out, 1, 1, Duration::from_millis(750));
+            let elapsed = t0.elapsed();
+            stop.store(true, std::sync::atomic::Ordering::Relaxed);
+            let commits = writer.join().unwrap();
+            assert!(commits > 0, "writer must have committed during setup");
+
+            assert!(
+                elapsed < Duration::from_secs(15),
+                "snapshot of hot {journal_mode} db must be bounded, took {elapsed:?}"
+            );
+            match result {
+                Ok(meta) => {
+                    // A landed snapshot must be a consistent copy:
+                    // manifest verification (sha256 + integrity)
+                    // passes and every row survived.
+                    verify_snapshot_files(&meta, &out).unwrap();
+                    let conn = Connection::open(out.join("obj.sqlite")).unwrap();
+                    let n: i64 = conn
+                        .query_row("SELECT COUNT(*) FROM t", [], |r| r.get(0))
+                        .unwrap();
+                    assert_eq!(n, 5120);
+                }
+                Err(SnapError::Timeout(_)) => {}
+                Err(e) => panic!("unexpected snapshot error for {journal_mode}: {e}"),
+            }
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    /// The fallback grace expiring surfaces a typed `Timeout`
+    /// (not an unbounded wait, not a corrupt copy): a second
+    /// connection holding BEGIN EXCLUSIVE can never let either
+    /// backup phase read a consistent page.
+    #[test]
+    fn snapshot_exclusively_locked_db_times_out() {
+        let dir = std::env::temp_dir().join(format!("of-dosnap-lock-{}", std::process::id()));
+        let _g = Scopeguard(dir.clone());
+        let src = dir.join("src");
+        let db = mk_large_db(&src, "obj.sqlite", "DELETE");
+        let holder = Connection::open(&db).unwrap();
+        holder.busy_timeout(Duration::from_secs(10)).unwrap();
+        holder
+            .execute_batch("BEGIN EXCLUSIVE; UPDATE t SET v = v + 1 WHERE id = 1;")
+            .unwrap();
+        let out = dir.join("snap");
+        let t0 = Instant::now();
+        let result = snapshot_dir_with_deadline(&src, &out, 1, 1, Duration::from_millis(50));
+        let elapsed = t0.elapsed();
+        let _ = holder.execute_batch("ROLLBACK");
+        drop(holder);
+        assert!(
+            elapsed < Duration::from_secs(10),
+            "exclusively locked snapshot must be bounded, took {elapsed:?}"
+        );
+        assert!(
+            matches!(result, Err(SnapError::Timeout(_))),
+            "expected SnapError::Timeout, got {result:?}"
+        );
     }
 
     struct Scopeguard(PathBuf);
