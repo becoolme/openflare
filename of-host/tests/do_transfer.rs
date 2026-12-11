@@ -115,6 +115,11 @@ fn move_class_dir_moves_dir_and_epoch_siblings() {
         b"{\"epoch\":7}".as_slice(),
     )
     .unwrap();
+    let backup = tenant
+        .join("w1")
+        .join(format!("{key}.replaced-bak.7-1700000000000"));
+    std::fs::create_dir_all(&backup).unwrap();
+    std::fs::write(backup.join("payload.bin"), b"backup-payload").unwrap();
     let dst = tenant.join("w2").join(&key);
     let r = of_host::do_transfer::move_class_dir(&tenant, "w1", &key, &dst).unwrap();
     assert_eq!(r, of_host::do_transfer::HandoffMove::Moved);
@@ -124,6 +129,17 @@ fn move_class_dir_moves_dir_and_epoch_siblings() {
         .join("w2")
         .join(format!("{key}.lease-epoch"))
         .exists());
+    assert_eq!(
+        std::fs::read(
+            tenant
+                .join("w2")
+                .join(format!("{key}.replaced-bak.7-1700000000000"))
+                .join("payload.bin")
+        )
+        .unwrap(),
+        b"backup-payload",
+        "rotated recovery backups move with the class"
+    );
     assert!(!tenant.join("w1").join(&key).exists());
 }
 

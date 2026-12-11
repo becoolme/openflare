@@ -537,7 +537,7 @@ fn declare_all(r: &Registry) {
     );
     r.declare_counter(
         "of_host_do_restore_local_corrupt_total",
-        "Local DO class dirs proven damaged (missing file, zero-length or integrity-failed database) — replaced by restore, old dir kept as .replaced-bak.",
+        "Local DO class dirs proven damaged (missing file, zero-length or integrity-failed database) — replaced by restore, old dir kept as a rotated .replaced-bak generation.",
     );
     r.declare_counter(
         "of_host_do_restore_local_newer_total",

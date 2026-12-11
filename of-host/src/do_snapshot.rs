@@ -25,7 +25,7 @@ use crate::do_placement::{PlacementEpoch, PlacementError, PlacementScope};
 use crate::do_placement_store::{snap_file_key, snap_manifest_key, SnapRef};
 use of_objstore::ObjectStore;
 use of_sql::do_snap::{self, SnapError, SnapshotMeta};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 #[derive(Debug)]
@@ -35,6 +35,9 @@ pub enum DoSnapOp {
     Snap(SnapError),
     Fenced,
     Corrupt(String),
+    /// A stale-provenance hint collides with local data that cannot be
+    /// proven stale. Neither serving nor replacing is provably safe.
+    AmbiguousLocal(String),
 }
 
 impl std::fmt::Display for DoSnapOp {
@@ -45,6 +48,7 @@ impl std::fmt::Display for DoSnapOp {
             Self::Snap(e) => write!(f, "snap: {e}"),
             Self::Fenced => write!(f, "placement fenced"),
             Self::Corrupt(e) => write!(f, "corrupt: {e}"),
+            Self::AmbiguousLocal(e) => write!(f, "ambiguous local data: {e}"),
         }
     }
 }
@@ -116,36 +120,43 @@ pub fn upload_snapshot(
 /// was written under a held lease, so overwriting it would LOSE
 /// every post-snapshot commit — fail closed instead of clobbering.
 ///
-/// When the local dir is non-empty and `allow_replace=false`,
-/// [`local_restore_state`] classifies it against the snapshot meta:
+/// When the local dir is non-empty, [`local_restore_state`] classifies
+/// it against the snapshot meta before any replacement:
 ///
 /// - **Live** — files outside the manifest (a `-wal` holding frames,
 ///   objects created after the snapshot, unenumerable dir) → local
-///   wins. A `-shm` or header-only `-wal` beside a manifest database
-///   carries no data and is not evidence either way.
-/// - **Intact** — byte-identical to the snapshot → nothing to do.
+///   wins when provenance is not suspicious. A `-shm` or header-only
+///   `-wal` beside a manifest database carries no data and is not
+///   evidence either way.
+/// - **Intact** — byte-identical to the snapshot → nothing to do when
+///   provenance is not suspicious.
 /// - **Newer** — same file set, but at least one database differs
 ///   from the snapshot and passes `PRAGMA integrity_check` (and none
 ///   is damaged). This is the normal state of a dir whose writer
 ///   closed cleanly after the snapshot — SQLite checkpoints and
 ///   deletes `-wal`/`-shm` on close — so it is NOT corruption:
-///   local wins.
+///   local wins when provenance is not suspicious.
 /// - **Corrupt** — a manifest file is missing, a database is
 ///   truncated to zero bytes, or a database fails the integrity
-///   check (a power-loss ghost) → restore. The swapped-out dir is
-///   KEPT as `<class_dir>.replaced-bak` for operator recovery.
+///   check (a power-loss ghost) → restore.
 ///
 /// A sha256 mismatch alone is never evidence of damage.
 ///
 /// Stages into `<class_dir>.restore-tmp`, verifies sha256 + size +
 /// `PRAGMA integrity_check`, then atomically places it. The stage is
-/// removed after every attempt. Any failure leaves existing local
-/// data untouched.
-/// `allow_replace` permits replacing a non-empty local dir (used by
-/// the supervisor ONLY when the dir's recorded lease-epoch is older
-/// than the snapshot's epoch — see `sibling_epoch_file`: a fenced-
-/// away writer's stale dir must yield to the newer committed
-/// baseline, never silently serve it).
+/// removed after every attempt. Any failure before the backup rename
+/// leaves existing local data untouched. A replaced dir is kept as a
+/// rotated `<uniqueKey>.replaced-bak.<epoch>-<ms>` generation for
+/// operator recovery (newest two generations, with older generations
+/// pruned above a 2 GiB total-backup safety cap).
+/// `allow_replace` is only a stale-provenance HINT (used by the
+/// supervisor when the dir's recorded lease-epoch is older than the
+/// snapshot's epoch). It never bypasses classification: Corrupt and
+/// byte-identical Intact dirs may be replaced, but Live/Newer data is
+/// ambiguous — the marker may itself be stale because an earlier
+/// marker write failed — so restore returns [`DoSnapOp::AmbiguousLocal`]
+/// without touching the dir. Neither serving nor destroying that data
+/// is provably safe without operator intervention.
 /// MIG-17-r3 (B1a): `pre_place` is invoked ONCE, only when the
 /// local dir will actually be replaced (missing/corrupt/stale-epoch
 /// paths) — never on the Intact/Live/Newer early return. Callers use
@@ -172,26 +183,65 @@ pub fn restore_snapshot(
     if meta.epoch != snap.epoch || meta.seq != snap.seq {
         return Err(DoSnapOp::Corrupt("manifest epoch/seq mismatch".into()));
     }
-    if local_nonempty && !allow_replace {
+    if local_nonempty {
         match local_restore_state(&scope.class_dir, &meta) {
-            LocalDirState::Intact | LocalDirState::Live => {
-                return Ok(false); // local data wins — nothing to restore
+            LocalDirState::Intact => {
+                if !allow_replace {
+                    return Ok(false); // already the snapshot product — nothing to restore
+                }
+                // Byte-identical replacement is harmless and preserves the
+                // restore-product/replay contract for a genuinely stale dir.
+            }
+            LocalDirState::Live => {
+                if !allow_replace {
+                    return Ok(false); // local data wins — nothing to restore
+                }
+                tracing::error!(
+                    tenant = %scope.tenant,
+                    class_key = %scope.class_key,
+                    snapshot_epoch = meta.epoch,
+                    snapshot_seq = meta.seq,
+                    "stale lease-epoch marker collides with live local state; refusing to serve or replace"
+                );
+                return Err(DoSnapOp::AmbiguousLocal(
+                    "stale lease-epoch marker but local dir contains live state outside the snapshot"
+                        .into(),
+                ));
             }
             LocalDirState::Newer(changed) => {
-                crate::metrics::registry().inc(
-                    "of_host_do_restore_local_newer_total",
-                    &[("tenant", &scope.tenant)],
-                    1.0,
-                );
-                tracing::info!(
+                if !allow_replace {
+                    crate::metrics::registry().inc(
+                        "of_host_do_restore_local_newer_total",
+                        &[("tenant", &scope.tenant)],
+                        1.0,
+                    );
+                    tracing::info!(
+                        tenant = %scope.tenant,
+                        class_key = %scope.class_key,
+                        snapshot_epoch = meta.epoch,
+                        snapshot_seq = meta.seq,
+                        changed = %changed.join(","),
+                        "do local dir is newer than the committed snapshot; keeping local data"
+                    );
+                    return Ok(false);
+                }
+                // A stale epoch marker is only a hint about provenance,
+                // never proof that the bytes on disk are the stale copy.
+                // When the hint collides with healthy divergent data,
+                // neither serving (it may really be stale) nor replacing
+                // (it may be newer data whose marker write failed) is safe.
+                tracing::error!(
                     tenant = %scope.tenant,
                     class_key = %scope.class_key,
                     snapshot_epoch = meta.epoch,
                     snapshot_seq = meta.seq,
                     changed = %changed.join(","),
-                    "do local dir is newer than the committed snapshot; keeping local data"
+                    "stale lease-epoch marker collides with healthy divergent local data; refusing to serve or replace"
                 );
-                return Ok(false);
+                return Err(DoSnapOp::AmbiguousLocal(format!(
+                    "stale lease-epoch marker but local dir has healthy post-snapshot content: {}",
+                    changed.join(",")
+                )));
             }
             LocalDirState::Corrupt(detail) => {
                 crate::metrics::registry().inc(
@@ -203,7 +253,7 @@ pub fn restore_snapshot(
                     tenant = %scope.tenant,
                     class_key = %scope.class_key,
                     detail = %detail,
-                    "do local dir is damaged; restoring from snapshot (old dir kept as .replaced-bak)"
+                    "do local dir is damaged; restoring from snapshot (old dir kept as a rotated .replaced-bak generation)"
                 );
                 // fall through: take the same stage ->
                 // verify -> backup-rename -> place atomic swap-in path as allow_replace.
@@ -221,6 +271,186 @@ pub fn restore_snapshot(
     // — so it never outlives the attempt, success or failure.
     let _ = std::fs::remove_dir_all(&stage);
     res
+}
+
+/// Backup rotation policy per class. Count is the primary bound; the
+/// byte cap is a safety valve for pathological classes. The newest
+/// generation is never deleted by the byte cap: deleting the only
+/// evidence of the dir just swapped out would defeat the backup.
+const REPLACED_BAK_KEEP: usize = 2;
+const REPLACED_BAK_MAX_TOTAL_BYTES: u64 = 2 * (1 << 30);
+
+fn unix_ms_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+/// `<uniqueKey>.replaced-bak.<epoch>-<ms>` beside the class dir. Two
+/// replaces in the same millisecond must still produce two names, so a
+/// collision advances the label deterministically until it is unique.
+fn fresh_replaced_backup_path(scope: &PlacementScope, epoch: u64) -> PathBuf {
+    let parent = scope.class_dir.parent().unwrap_or(&scope.class_dir);
+    // The millisecond label is the generation ordering. Keep it
+    // monotonic across clock regression so a later replace never sorts
+    // before the evidence of an earlier one.
+    let highest_ms = scan_replaced_backups(scope)
+        .iter()
+        .map(|(_, (_, ms))| *ms)
+        .max()
+        .map(|ms| ms.saturating_add(1))
+        .unwrap_or(0);
+    let base_ms = unix_ms_now().max(highest_ms);
+    let mut bump = 0u64;
+    loop {
+        let ms = base_ms.saturating_add(bump);
+        let path = parent.join(format!(
+            "{}{}.{}-{}",
+            scope.class_key,
+            crate::do_placement::REPLACED_BAK_SUFFIX,
+            epoch,
+            ms
+        ));
+        if !path.exists() {
+            return path;
+        }
+        bump = bump.saturating_add(1);
+    }
+}
+
+/// Parsed generation label for a backup name. The pre-rotation legacy
+/// `<key>.replaced-bak` shape is accepted as the oldest generation so
+/// upgrade cleanup cannot strand it. Malformed generation labels are
+/// not rotated here; they still map back to the class for retention
+/// and tombstone sweeps through `lease_entry_class_key`.
+fn replaced_backup_generation(name: &str, class_key: &str) -> Option<(u64, u64)> {
+    let legacy = format!("{class_key}{}", crate::do_placement::REPLACED_BAK_SUFFIX);
+    if name == legacy {
+        return Some((0, 0));
+    }
+    let generation = name.strip_prefix(&format!("{legacy}."))?;
+    let (epoch, ms) = generation.split_once('-')?;
+    if epoch.is_empty()
+        || ms.is_empty()
+        || !epoch.bytes().all(|b| b.is_ascii_digit())
+        || !ms.bytes().all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    Some((epoch.parse().ok()?, ms.parse().ok()?))
+}
+
+fn scan_replaced_backups(scope: &PlacementScope) -> Vec<(PathBuf, (u64, u64))> {
+    let parent = scope.class_dir.parent().unwrap_or(&scope.class_dir);
+    let Ok(entries) = std::fs::read_dir(parent) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for entry in entries.flatten() {
+        if !entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+            continue;
+        }
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        if let Some(generation) = replaced_backup_generation(name, &scope.class_key) {
+            out.push((entry.path(), generation));
+        }
+    }
+    out.sort_by_key(|(_, (epoch, ms))| (*ms, *epoch));
+    out
+}
+
+fn tree_size(path: &Path) -> std::io::Result<u64> {
+    let meta = std::fs::symlink_metadata(path)?;
+    if !meta.is_dir() {
+        return Ok(meta.len());
+    }
+    let mut total = 0u64;
+    for entry in std::fs::read_dir(path)? {
+        total = total.saturating_add(tree_size(&entry?.path())?);
+    }
+    Ok(total)
+}
+
+fn remove_replaced_backup(scope: &PlacementScope, path: &Path) -> bool {
+    match std::fs::remove_dir_all(path) {
+        Ok(()) => {
+            tracing::info!(
+                tenant = %scope.tenant,
+                class_key = %scope.class_key,
+                backup = %path.display(),
+                "do replaced-backup rotation removed an old generation"
+            );
+            true
+        }
+        Err(e) => {
+            tracing::warn!(
+                tenant = %scope.tenant,
+                class_key = %scope.class_key,
+                backup = %path.display(),
+                %e,
+                "do replaced-backup rotation could not remove an old generation"
+            );
+            false
+        }
+    }
+}
+
+/// Rotate backup generations after a successful install. `protect` is
+/// the generation just created and is never removed here. Removal is
+/// deliberately best-effort: the replacement is already serving the
+/// correct bytes, and a cleanup failure must not fail the launch.
+fn prune_replaced_backups(
+    scope: &PlacementScope,
+    protect: &Path,
+    keep: usize,
+    max_total_bytes: u64,
+) {
+    let mut entries = scan_replaced_backups(scope);
+    while entries.len() > keep {
+        let Some(pos) = entries.iter().position(|(path, _)| path != protect) else {
+            break;
+        };
+        let (path, _) = entries[pos].clone();
+        if !remove_replaced_backup(scope, &path) {
+            return;
+        }
+        entries.remove(pos);
+    }
+
+    let mut sized = Vec::with_capacity(entries.len());
+    for (path, generation) in entries {
+        match tree_size(&path) {
+            Ok(size) => sized.push((path, generation, size)),
+            Err(e) => {
+                tracing::warn!(
+                    tenant = %scope.tenant,
+                    class_key = %scope.class_key,
+                    backup = %path.display(),
+                    %e,
+                    "do replaced-backup size cap skipped: backup size unreadable"
+                );
+                return;
+            }
+        }
+    }
+    let mut total: u64 = sized
+        .iter()
+        .fold(0u64, |acc, (_, _, size)| acc.saturating_add(*size));
+    while sized.len() > 1 && total > max_total_bytes {
+        let Some(pos) = sized.iter().position(|(path, _, _)| path != protect) else {
+            break;
+        };
+        let (path, _, size) = sized[pos].clone();
+        if !remove_replaced_backup(scope, &path) {
+            return;
+        }
+        sized.remove(pos);
+        total = total.saturating_sub(size);
+    }
 }
 
 fn stage_and_place(
@@ -259,19 +489,24 @@ fn stage_and_place(
     }
     if local_nonempty {
         // The swapped-out dir is the only copy of whatever it held —
-        // keep it (one generation per class) so a wrong verdict is
-        // recoverable by an operator. The sweep retains/removes it
-        // with its class (`REPLACED_BAK_SUFFIX`).
-        let backup = scope
-            .class_dir
-            .with_extension(crate::do_placement::REPLACED_BAK_SUFFIX.trim_start_matches('.'));
-        let _ = std::fs::remove_dir_all(&backup);
+        // keep it as a generation-suffixed backup so a second replace
+        // cannot delete the evidence of the first one. Rotation is
+        // best-effort and runs only after the verified replacement is
+        // in place; a pruning failure must never turn a successful
+        // restore into a launch failure.
+        let backup = fresh_replaced_backup_path(scope, snap.epoch);
         std::fs::rename(&scope.class_dir, &backup).map_err(DoSnapOp::Io)?;
         if let Err(e) = do_snap::place_verified(stage, &scope.class_dir) {
             let _ = std::fs::remove_dir_all(&scope.class_dir);
             let _ = std::fs::rename(&backup, &scope.class_dir);
             return Err(DoSnapOp::Snap(e));
         }
+        prune_replaced_backups(
+            scope,
+            &backup,
+            REPLACED_BAK_KEEP,
+            REPLACED_BAK_MAX_TOTAL_BYTES,
+        );
         tracing::warn!(
             tenant = %scope.tenant,
             class_key = %scope.class_key,
@@ -477,13 +712,67 @@ pub fn local_dir_epoch(scope: &PlacementScope) -> Option<u64> {
 }
 
 /// Persist the acquiring epoch beside `class_dir` (tmp -> fsync ->
-/// rename -> fsync directory; RV-R31 #4 -- the marker is the startup trust-decision credential and
-/// must be durable; still best-effort: when it cannot be written to disk it is treated as "unknown origin",
-/// and the fail-closed direction is unchanged).
-pub fn mark_local_dir_epoch(scope: &PlacementScope, epoch: u64) {
+/// rename -> fsync directory; RV-R31 #4 -- the marker is the startup
+/// trust-decision credential and must be durable). A write failure is
+/// returned to the caller, which must fail the launch closed: a stale
+/// marker is indistinguishable from stale data provenance on the next
+/// switch, and both serving and replacing become unsafe.
+///
+/// Callers must also write it as soon as the dir becomes a restore
+/// product — BEFORE the WAL tail replay mutates it. A marker that is
+/// only written at the end of the restore+replay unit leaves a stale
+/// (E-1) marker beside an already-replayed, newer-than-snapshot dir
+/// when that write fails: the next attempt then classifies the dir
+/// `AmbiguousLocal` and the class can never launch again.
+pub fn mark_local_dir_epoch(scope: &PlacementScope, epoch: u64) -> std::io::Result<()> {
     let p = sibling_epoch_file(scope);
+    #[cfg(test)]
+    if epoch_marker_faults::is_blocked(&p) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "injected lease-epoch marker write failure",
+        ));
+    }
+    if let Some(parent) = p.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
     let body = format!("{{\"epoch\":{epoch}}}");
-    let _ = of_securefs::atomic_write(&p, body.as_bytes(), 0o600);
+    of_securefs::atomic_write(&p, body.as_bytes(), 0o600)
+}
+
+/// Test seam (cfg-gated — no production surface): block the durable
+/// lease-epoch marker write for one class dir, so a test can leave the
+/// exact post-restore shape of a marker write that failed after the dir
+/// was already placed. Keyed by marker path, so concurrently running
+/// tests in the same process never see each other's block.
+#[cfg(test)]
+pub(crate) mod epoch_marker_faults {
+    use std::collections::HashSet;
+    use std::path::{Path, PathBuf};
+    use std::sync::{Mutex, OnceLock};
+
+    fn blocked() -> &'static Mutex<HashSet<PathBuf>> {
+        static BLOCKED: OnceLock<Mutex<HashSet<PathBuf>>> = OnceLock::new();
+        BLOCKED.get_or_init(|| Mutex::new(HashSet::new()))
+    }
+
+    pub(crate) fn is_blocked(path: &Path) -> bool {
+        blocked().lock().unwrap().contains(path)
+    }
+
+    /// Blocks writes to `path` until the guard is dropped.
+    pub(crate) struct BlockGuard(PathBuf);
+
+    impl Drop for BlockGuard {
+        fn drop(&mut self) {
+            blocked().lock().unwrap().remove(&self.0);
+        }
+    }
+
+    pub(crate) fn block(path: &Path) -> BlockGuard {
+        blocked().lock().unwrap().insert(path.to_path_buf());
+        BlockGuard(path.to_path_buf())
+    }
 }
 
 /// MIG-17-r2 (B1): `<uniqueKey>.wal-replay-pending` beside `class_dir`
@@ -518,7 +807,7 @@ pub struct ReplayPending {
 }
 
 /// Mark "replay incomplete" beside `class_dir` BEFORE the replay runs
-/// — MIG-17-r3 (B1b): fail-CLOSED durable, unlike `mark_local_dir_epoch`.
+/// — MIG-17-r3 (B1b): fail-CLOSED durable launch provenance.
 /// A marker that can't be written must not let the unit proceed — the
 /// caller converts `Err` into a retryable typed failure rather than
 /// risk an unmarked restore product.
@@ -624,5 +913,127 @@ pub fn cleanup_class_objects(
             of_objstore::block_on_store(store.delete(&entry.key)).map_err(serr)?;
             deleted += 1;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_scope(root: &Path, class_key: &str) -> PlacementScope {
+        PlacementScope {
+            tenant: "t".into(),
+            worker: "w".into(),
+            class_key: class_key.into(),
+            class_dir: root.join(class_key),
+        }
+    }
+
+    fn write_backup(root: &Path, class_key: &str, generation: &str, bytes: usize) -> PathBuf {
+        let dir = root.join(format!(
+            "{class_key}{}.{generation}",
+            crate::do_placement::REPLACED_BAK_SUFFIX
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("data"), vec![7u8; bytes]).unwrap();
+        dir
+    }
+
+    #[test]
+    fn replaced_backup_generation_parses_legacy_and_rotated_names() {
+        let key = "a".repeat(64);
+        assert_eq!(
+            replaced_backup_generation(&format!("{key}.replaced-bak"), &key),
+            Some((0, 0)),
+            "the pre-rotation shape rotates out as the oldest generation"
+        );
+        assert_eq!(
+            replaced_backup_generation(&format!("{key}.replaced-bak.2-1700000000000"), &key),
+            Some((2, 1700000000000))
+        );
+        assert_eq!(
+            replaced_backup_generation(&format!("{key}.replaced-bak.not-a-generation"), &key),
+            None,
+            "malformed labels are retained for the class sweep, not rotated blindly"
+        );
+    }
+
+    #[test]
+    fn replaced_backup_rotation_keeps_two_newest_generations() {
+        let tmp = tempfile::tempdir().unwrap();
+        let key = "a".repeat(64);
+        let scope = test_scope(tmp.path(), &key);
+        let legacy = tmp.path().join(format!("{key}.replaced-bak"));
+        std::fs::create_dir_all(&legacy).unwrap();
+        std::fs::write(legacy.join("data"), b"legacy").unwrap();
+        let first = write_backup(tmp.path(), &key, "1-1", 1);
+        let second = write_backup(tmp.path(), &key, "1-2", 1);
+
+        prune_replaced_backups(&scope, &second, 2, u64::MAX);
+
+        assert!(!legacy.exists(), "legacy single backup rotates out");
+        assert!(first.exists());
+        assert!(second.exists());
+    }
+
+    #[test]
+    fn replaced_backup_ordering_uses_creation_time_not_snapshot_epoch() {
+        let tmp = tempfile::tempdir().unwrap();
+        let key = "a".repeat(64);
+        let scope = test_scope(tmp.path(), &key);
+        let oldest = write_backup(tmp.path(), &key, "9-100", 1);
+        let middle = write_backup(tmp.path(), &key, "1-200", 1);
+        let newest = write_backup(tmp.path(), &key, "1-300", 1);
+
+        prune_replaced_backups(&scope, &newest, 2, u64::MAX);
+
+        assert!(!oldest.exists(), "oldest creation time pruned first");
+        assert!(middle.exists());
+        assert!(newest.exists());
+    }
+
+    #[test]
+    fn fresh_replaced_backup_label_stays_monotonic_across_clock_regression() {
+        let tmp = tempfile::tempdir().unwrap();
+        let key = "a".repeat(64);
+        let scope = test_scope(tmp.path(), &key);
+        let future_ms = unix_ms_now() + 60_000;
+        write_backup(tmp.path(), &key, &format!("1-{future_ms}"), 1);
+
+        let fresh = fresh_replaced_backup_path(&scope, 2);
+        let generation =
+            replaced_backup_generation(fresh.file_name().unwrap().to_str().unwrap(), &key).unwrap();
+
+        assert!(
+            generation.1 > future_ms,
+            "a later replace must never sort before an existing generation"
+        );
+    }
+
+    #[test]
+    fn replaced_backup_size_cap_prunes_oldest_but_never_the_new_generation() {
+        let tmp = tempfile::tempdir().unwrap();
+        let key = "a".repeat(64);
+        let scope = test_scope(tmp.path(), &key);
+        let old = write_backup(tmp.path(), &key, "1-1", 80);
+        let current = write_backup(tmp.path(), &key, "1-2", 80);
+
+        prune_replaced_backups(&scope, &current, 2, 100);
+
+        assert!(!old.exists(), "oldest generation pruned to fit the cap");
+        assert!(current.exists());
+
+        let tmp = tempfile::tempdir().unwrap();
+        let scope = test_scope(tmp.path(), &key);
+        let old = write_backup(tmp.path(), &key, "1-1", 10);
+        let oversized_current = write_backup(tmp.path(), &key, "1-2", 200);
+
+        prune_replaced_backups(&scope, &oversized_current, 2, 100);
+
+        assert!(!old.exists());
+        assert!(
+            oversized_current.exists(),
+            "the generation just swapped out is never cap-deleted"
+        );
     }
 }
