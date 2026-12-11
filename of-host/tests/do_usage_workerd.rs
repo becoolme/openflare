@@ -574,6 +574,27 @@ fn req_num(v: &serde_json::Value, kind: &str) -> i64 {
         .unwrap_or_else(|| panic!("missing requests.{kind} in {v}"))
 }
 
+/// Poll the host-collected cumulative counters until `pred` holds.
+async fn wait_cumulative(
+    rt: &TenantRuntime,
+    what: &str,
+    pred: impl Fn(&of_host::do_usage::DoUsageCounters) -> bool,
+) -> of_host::do_usage::DoUsageCounters {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        if let Some(c) = rt.do_usage_counters(W1, DO_CLASS) {
+            if pred(&c) {
+                return c;
+            }
+        }
+        assert!(
+            Instant::now() < deadline,
+            "{what}: cumulative DO usage never converged"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
 async fn poll_usage(p_wu: u16, what: &str) -> serde_json::Value {
     let deadline = Instant::now() + Duration::from_secs(10);
     let mut last = String::new();
@@ -718,6 +739,136 @@ async fn do_usage_counts_sql_kv_alarm_and_requests_by_kind() {
     assert_eq!(
         after_forge, final_c,
         "forgery must not move the counters (before={final_c}, after={after_forge})"
+    );
+
+    h.send(SupervisorCmd::Stop).await;
+    wait_state(&rt, TenantState::Stopped, Duration::from_secs(20)).await;
+    h.join().await;
+}
+
+/// #464: the host-collected cumulative counters survive a generation
+/// switch — the old generation's final counts (folded by the probe
+/// bundled into its drain verdict) are neither lost nor double
+/// counted when the new generation (fresh zero counters) takes over
+/// and serves the same DO traffic again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires OF_WORKERD_BIN"]
+async fn do_usage_cumulative_survives_generation_switch() {
+    init_logs();
+    workerd_bin_or_skip();
+    let _guard = WORKERD_TEST_LOCK.lock().await;
+
+    let fx = Fixture::new();
+    std::fs::create_dir_all(fx.dir.path().join("do").join(W1)).unwrap();
+    let mut params = usage_params();
+    params.do_usage_poll_interval = Duration::from_millis(250);
+    let (p_w1, p_wu) = (free_port(), free_port());
+    let r1 = render_spec(&fx, p_w1, p_wu, 1);
+    let rt = TenantRuntime::new("t1");
+    let h = spawn_supervisor(rt.clone(), r1.spec, SupervisorDeps::default(), params);
+    wait_state(&rt, TenantState::Ready, Duration::from_secs(20)).await;
+
+    let (st, body) = get(p_w1, "/setup").await.expect("setup reply");
+    assert_eq!((st, body.as_str()), (200, "setup-ok"));
+    let (st, body) = get(p_w1, "/run").await.expect("run reply");
+    assert_eq!(st, 200, "run must succeed: {body}");
+
+    // Wait until gen1's alarm fired, then snapshot its final probe
+    // counters and wait for the host's periodic poll to fold them.
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let gen1_final = loop {
+        let c = poll_usage(p_wu, "gen1 post-run").await;
+        if req_num(&c, "alarm") >= 1 {
+            break c;
+        }
+        assert!(Instant::now() < deadline, "gen1 alarm never counted");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    };
+    let gen1_counters: of_host::do_usage::DoUsageCounters =
+        serde_json::from_value(gen1_final.clone()).expect("gen1 counters parse");
+
+    let before = wait_cumulative(&rt, "gen1 fold", |c| c == &gen1_counters).await;
+    let started_before = rt.do_usage_view(W1).process_started_at_ms;
+
+    // Serialized DO switch to generation 2 (same DO data dir, fresh
+    // process counters). Gen1 drains — its final fold rides the
+    // drain's waitUntil probe — before gen2 launches.
+    let (p_w1b, p_wub) = (free_port(), free_port());
+    let r2 = render_spec(&fx, p_w1b, p_wub, 2);
+    let digest2 = r2.spec.config_digest.clone();
+    h.send(SupervisorCmd::Apply(Box::new(r2.spec))).await;
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        if rt.serving_digest().as_deref() == Some(digest2.as_str()) {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "generation 2 never installed (state={:?})",
+            rt.state()
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+
+    // Gen2 served nothing yet: the cumulative totals are still
+    // exactly gen1's final counts — nothing lost in the switch, and
+    // gen1's final snapshot was not folded twice.
+    let at_switch = wait_cumulative(&rt, "post-switch settle", |c| c == &before).await;
+    assert_eq!(at_switch, before, "switch must preserve gen1 totals");
+
+    // Gen2 serves the same exercise (re-seeded first: a fresh
+    // generation's DO namespace may not see gen1's table — the
+    // assertions below hold for both the persisted and a fresh
+    // table, since setup leaves exactly 2 rows either way).
+    let (st, body) = get(p_w1b, "/setup").await.expect("gen2 setup reply");
+    assert_eq!((st, body.as_str()), (200, "setup-ok"), "gen2 setup: {body}");
+    let (st, body) = get(p_w1b, "/run").await.expect("gen2 run reply");
+    assert_eq!(st, 200, "gen2 run must succeed: {body}");
+    // Setup RPC + exercise RPC + hello RPC; select over 2+3 rows.
+    let after = wait_cumulative(&rt, "gen2 fold", move |c| {
+        c.requests.alarm == before.requests.alarm + 1
+            && c.requests.ws_messages_in == before.requests.ws_messages_in + 2
+    })
+    .await;
+    assert!(
+        after.sql_rows_read > before.sql_rows_read + 4,
+        "gen2 setup + run select must grow read rows: {after:?} (before={before:?})"
+    );
+    assert!(
+        after.sql_rows_written > before.sql_rows_written + 3,
+        "setup inserts + run inserts must grow written rows: {after:?} (before={before:?})"
+    );
+    assert_eq!(
+        after.kv_rows_read_estimated,
+        before.kv_rows_read_estimated + 4,
+        "{after:?}"
+    );
+    assert_eq!(
+        after.kv_rows_written_estimated,
+        before.kv_rows_written_estimated + 3,
+        "{after:?}"
+    );
+    assert_eq!(
+        after.alarm_rows_written,
+        before.alarm_rows_written + 1,
+        "{after:?}"
+    );
+    assert_eq!(after.requests.rpc, before.requests.rpc + 3, "{after:?}");
+    assert_eq!(after.requests.http, before.requests.http + 1, "{after:?}");
+    assert_eq!(
+        after.requests.ws_upgrade,
+        before.requests.ws_upgrade + 1,
+        "{after:?}"
+    );
+    assert_eq!(
+        after.requests.ws_messages_in,
+        before.requests.ws_messages_in + 2,
+        "{after:?}"
+    );
+    assert_eq!(
+        rt.do_usage_view(W1).process_started_at_ms,
+        started_before,
+        "a generation switch is not a process restart"
     );
 
     h.send(SupervisorCmd::Stop).await;

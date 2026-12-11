@@ -210,6 +210,7 @@ pub fn test_params() -> SupervisorParams {
         do_pipeline: of_host::do_switch_pipeline::PipeCfg::default(),
         scale_to_zero: None,
         do_liveness: None,
+        do_usage_poll_interval: Duration::from_millis(50),
     }
 }
 

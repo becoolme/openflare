@@ -1553,6 +1553,7 @@ impl SupervisorConfig {
                 total_budget: Duration::from_millis(self.do_pipeline_budget_ms),
                 restore_timeout: Duration::from_millis(self.do_pipeline_restore_timeout_ms),
             },
+            do_usage_poll_interval: Duration::from_secs(30),
         }
     }
 }
