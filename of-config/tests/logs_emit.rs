@@ -17,6 +17,7 @@ fn enabled_params() -> RuntimeParams {
     p.log_tail = LogTailParams {
         sink_addr: "127.0.0.1:9494".into(),
         pepper: "pepper-1".into(),
+        cell_id: String::new(),
     };
     p
 }
@@ -121,4 +122,257 @@ fn logs_render_is_deterministic() {
     let a = render_tenant_config(&input(&t, &bs(), &params)).unwrap();
     let b = render_tenant_config(&input(&t, &bs(), &params)).unwrap();
     assert_eq!(a.digest, b.digest);
+}
+
+#[test]
+fn logs_cell_id_binding_is_emitted_only_when_available() {
+    let t = tenant();
+    let mut params = enabled_params();
+    params.log_tail.cell_id = "cell-1".into();
+    let r = render_tenant_config(&input(&t, &bs(), &params)).unwrap();
+    assert!(
+        r.text.contains("(name = \"CELL_ID\", text = \"cell-1\")"),
+        "{}",
+        r.text
+    );
+
+    let params = enabled_params();
+    let r = render_tenant_config(&input(&t, &bs(), &params)).unwrap();
+    assert!(!r.text.contains("(name = \"CELL_ID\","), "{}", r.text);
+}
+
+/// Execute the exact embedded worker module with node when a node binary is
+/// available. Tests are behavior tests of the shipped artifact, not string
+/// snapshots. A missing node prints a skip line instead of failing.
+fn run_tail_worker(name: &str, body: &str) {
+    let harness =
+        of_config::logs::TAIL_WORKER_JS.replacen("export default", "const tailWorker =", 1)
+            + "\n"
+            + body;
+    let path = std::env::temp_dir().join(format!(
+        "of-tail-worker-{name}-{}-{}.mjs",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::write(&path, harness).unwrap();
+    let out = std::process::Command::new("node").arg(&path).output();
+    let _ = std::fs::remove_file(&path);
+    let Ok(out) = out else {
+        eprintln!("node is unavailable; skipping embedded tail-worker behavior test");
+        return;
+    };
+    assert!(
+        out.status.success(),
+        "node harness failed\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+/// Shared preamble: one programmatic sink and a tiny assertion helper.
+const HARNESS_HEAD: &str = r#"
+const calls = [];
+function makeEnv(obs = "{}", cell = "cell-a") {
+  return {
+    OBS: obs,
+    CELL_ID: cell,
+    WORKER_ID: "team:w",
+    TOKEN: "tok",
+    SINK: { async fetch(url, init) { calls.push({ url, init }); return new Response("ok"); } },
+  };
+}
+function recordsOf(call) {
+  return JSON.parse(call.init.body).records;
+}
+function fail(msg) { throw new Error(msg); }
+"#;
+
+#[test]
+fn tail_worker_behavior_enriches_and_redacts_records() {
+    run_tail_worker(
+        "enrich",
+        &format!(
+            r#"{HARNESS_HEAD}
+const env = makeEnv();
+const fetchEvent = {{
+  eventTimestamp: 1700000000123,
+  outcome: "ok",
+  cpuTime: 3,
+  wallTime: 8,
+  scriptVersion: {{ id: "version-1" }},
+  entrypoint: "default",
+  scriptName: null,
+  logs: [{{
+    level: "log",
+    timestamp: 1700000000100,
+    message: [{{ userId: "u1", nested: {{ depth2: "v", depth3: {{ x: 1 }} }}, long: "x".repeat(300) }}],
+  }}],
+  exceptions: [],
+  event: {{
+    request: {{
+      method: "GET",
+      url: "https://example.com/path?token=secret&x=1&token=again#frag",
+      headers: {{
+        "cf-connecting-ip": "203.0.113.7",
+        "user-agent": "ua",
+        authorization: "REDACTED",
+        "x-secret": "must-not-ship",
+      }},
+      cf: {{ country: "US", city: "Austin", clientIp: "10.0.0.1" }},
+    }},
+    response: {{ status: 201 }},
+  }},
+}};
+const cronEvent = {{
+  eventTimestamp: 1700000000222,
+  outcome: "ok",
+  logs: [],
+  exceptions: [],
+  event: {{ cron: "*/5 * * * *", scheduledTime: 1700000000000 }},
+}};
+await tailWorker.tail([fetchEvent, cronEvent], env);
+if (calls.length !== 1) fail("expected one sink call");
+const body = recordsOf(calls[0]);
+const outcome = body.find((r) => r.kind === "outcome");
+const cron = body.find((r) => r.kind === "cron" && r.meta);
+const log = body.find((r) => r.kind === "log");
+if (!outcome || !cron || !log) fail("missing expected records");
+if (!outcome.invocationId || log.invocationId !== outcome.invocationId) fail("bad invocation correlation");
+if (cron.invocationId === outcome.invocationId) fail("invocation ids are not per invocation");
+if (outcome.meta.url.includes("secret") || outcome.meta.url.includes("again")) fail("query value leaked");
+if (!outcome.meta.url.includes("token=[REDACTED]") || outcome.message.includes("secret")) fail("query redaction missing");
+if (outcome.meta.method !== "GET" || outcome.meta.status !== 201 || outcome.meta.cpuMs !== 3 || outcome.meta.wallMs !== 8) fail("bad outcome metadata");
+if (outcome.meta.scriptVersion !== "version-1" || outcome.meta.entrypoint !== "default" || outcome.meta.colo !== "cell-a") fail("bad runtime identity metadata");
+if (outcome.meta.clientIp !== "203.0.113.7") fail("clientIp must come only from cf-connecting-ip");
+if (outcome.meta.geo.country !== "US" || outcome.meta.geo.clientIp !== undefined) fail("bad geo extraction");
+if (outcome.meta.headers["user-agent"] !== "ua" || outcome.meta.headers.authorization || outcome.meta.headers["x-secret"]) fail("header allowlist violated");
+if (log.fields.userId !== "u1" || log.fields["nested.depth2"] !== "v" || typeof log.fields["nested.depth3"] !== "string") fail("bad structured field flattening");
+if (log.fields.long.length >= 300) fail("structured field value was not bounded");
+if (cron.meta.trigger !== "cron" || cron.meta.cron !== "*/5 * * * *" || cron.meta.method !== null || cron.meta.scriptVersion !== null) fail("bad cron metadata/nulls");
+if (cron.message !== "cron */5 * * * * scheduled 2023-11-14T22:13:20.000Z") fail("bad cron message: " + cron.message);
+console.log(JSON.stringify({{ records: body.length }}));
+"#
+        ),
+    );
+}
+
+#[test]
+fn tail_worker_meta_never_fabricates_unavailable_values() {
+    run_tail_worker(
+        "nulls",
+        &format!(
+            r#"{HARNESS_HEAD}
+const env = makeEnv();
+const base = {{ eventTimestamp: 1700000000123, outcome: "ok", logs: [], exceptions: [], scriptName: null }};
+// A fetch request with no injected cf-connecting-ip: `request.cf.clientIp`
+// is not a substitute.
+const noIp = Object.assign({{}}, base, {{ event: {{ request: {{ method: "GET", url: "https://e/", headers: {{}}, cf: {{ clientIp: "10.0.0.1", country: "US" }} }} }} }});
+// Pinned-runtime cron dispatch: service-binding `scheduled()` shows up as
+// a JsRpcEventInfo with no cron spec.
+const scheduled = Object.assign({{}}, base, {{ event: {{ rpcMethod: "scheduled" }} }});
+// Pinned-runtime DO alarm: scheduledTime is an ISO string.
+const alarm = Object.assign({{}}, base, {{ event: {{ scheduledTime: "2026-12-11T01:39:33.490Z" }} }});
+const queue = Object.assign({{}}, base, {{ event: {{ queue: "q", batchSize: 7 }} }});
+const rpc = Object.assign({{}}, base, {{ event: {{ rpcMethod: "someMethod" }} }});
+const noResponse = Object.assign({{}}, base, {{ outcome: "exception", event: {{ request: {{ method: "POST", url: "https://e/x", headers: {{}} }} }} }});
+await tailWorker.tail([noIp, scheduled, alarm, queue, rpc, noResponse], env);
+const recs = recordsOf(calls[0]);
+const by = (t) => recs.filter((r) => r.meta && r.meta.trigger === t);
+const fetchRec = by("fetch")[0];
+if (!fetchRec) fail("missing fetch record");
+if (fetchRec.meta.clientIp !== null) fail("clientIp must be null without cf-connecting-ip");
+if (fetchRec.meta.geo.country !== "US") fail("geo must still come from request.cf");
+if (fetchRec.meta.status !== null) fail("status must be null without a response object");
+if (fetchRec.meta.cpuMs !== null || fetchRec.meta.wallMs !== null || fetchRec.meta.scriptVersion !== null || fetchRec.meta.entrypoint !== null) fail("absent runtime values must be null");
+const cron = by("cron");
+if (cron.length !== 1) fail("scheduled RPC must be classified as cron");
+if (cron[0].kind !== "outcome") fail("scheduled RPC has no spec: no cron run line may be fabricated");
+if (cron[0].meta.cron !== null || cron[0].meta.colo !== "cell-a") fail("bad scheduled RPC metadata");
+if (recs.some((r) => r.kind === "cron")) fail("no cron run record without a spec");
+const alarmRec = by("alarm")[0];
+if (!alarmRec || alarmRec.meta.method !== null || alarmRec.meta.cron !== null) fail("bad alarm metadata");
+const queueRec = by("queue")[0];
+if (!queueRec || queueRec.meta.queue !== "q" || queueRec.meta.batchSize !== 7) fail("bad queue metadata");
+if (by("rpc").length !== 1) fail("non-scheduled RPC must stay rpc");
+console.log(JSON.stringify({{ records: recs.length }}));
+"#
+        ),
+    );
+}
+
+#[test]
+fn tail_worker_fields_flattening_is_bounded() {
+    run_tail_worker(
+        "fields",
+        &format!(
+            r#"{HARNESS_HEAD}
+const env = makeEnv();
+const wide = {{}};
+for (let i = 0; i < 100; i++) wide["k" + i] = i;
+const deep = {{ a: {{ b: {{ c: "leaf" }} }}, arr: [1, 2], nil: null, big: "y".repeat(400) }};
+const ev = {{
+  eventTimestamp: 1700000000123,
+  outcome: "ok",
+  logs: [
+    {{ level: "log", timestamp: 1, message: [wide] }},
+    {{ level: "log", timestamp: 2, message: [deep] }},
+    {{ level: "log", timestamp: 3, message: ["plain", {{ not: "single-arg" }}] }},
+  ],
+  exceptions: [],
+  event: {{ request: {{ method: "GET", url: "https://e/", headers: {{}} }} }},
+}};
+await tailWorker.tail([ev], env);
+const recs = recordsOf(calls[0]);
+const logs = recs.filter((r) => r.kind === "log");
+if (logs.length !== 3) fail("expected three log records");
+if (Object.keys(logs[0].fields).length !== 64) fail("key cap is not 64: " + Object.keys(logs[0].fields).length);
+if (logs[1].fields["a.b"] !== '{{"c":"leaf"}}') fail("depth-2 objects must be JSON strings");
+if (logs[1].fields["a.b"].includes("leaf") === false) fail("depth-2 value lost");
+if (logs[1].fields["arr"] !== "[1,2]") fail("arrays must be JSON-formatted");
+if (logs[1].fields["nil"] !== null) fail("null must survive");
+if (logs[1].fields["big"].length !== 256) fail("value cap is not 256 bytes");
+if (logs[2].fields !== undefined) fail("multi-argument console.log carries no fields");
+console.log(JSON.stringify({{ fields: Object.keys(logs[0].fields).length }}));
+"#
+        ),
+    );
+}
+
+#[test]
+fn tail_worker_head_sampling_drops_the_whole_invocation() {
+    run_tail_worker(
+        "sampling",
+        &format!(
+            r#"{HARNESS_HEAD}
+function invocation(ts, extra) {{
+  return Object.assign({{
+    eventTimestamp: ts,
+    outcome: "ok",
+    logs: [{{ level: "log", timestamp: ts, message: ["line"] }}],
+    exceptions: [],
+    event: {{ request: {{ method: "GET", url: "https://e/", headers: {{}} }} }},
+  }}, extra);
+}}
+// rate 0: nothing is sent at all.
+await tailWorker.tail([invocation(1700000000001)], makeEnv('{{"headSamplingRate":0}}'));
+if (calls.length !== 0) fail("rate 0 must drop the invocation");
+// rate 1: both records of the invocation survive with one correlation id.
+await tailWorker.tail([invocation(1700000000002)], makeEnv('{{"headSamplingRate":1}}'));
+if (calls.length !== 1) fail("rate 1 must keep the invocation");
+const kept = recordsOf(calls[0]);
+if (kept.length !== 2) fail("expected log + outcome");
+if (kept[0].invocationId !== kept[1].invocationId) fail("records diverged");
+// An explicit invocation_logs=false keeps only the console lines: it
+// gates the outcome record, never the logs themselves.
+calls.length = 0;
+await tailWorker.tail([invocation(1700000000003)], makeEnv('{{"invocationLogs":false}}'));
+const gated = recordsOf(calls[0]);
+if (gated.length !== 1 || gated[0].kind !== "log") fail("invocationLogs gate changed");
+console.log(JSON.stringify({{ sampled: true }}));
+"#
+        ),
+    );
 }

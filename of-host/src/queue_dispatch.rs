@@ -65,22 +65,54 @@ pub struct QueueDispatchState {
     pub hold: SwitchHoldParams,
     /// T37b-r5: dispatch log rate limiting (at most one per key per 10s) --
     /// the dispatcher polling path would be flooded by unbounded info; rejection paths are counted separately.
-    log_throttle: std::sync::Mutex<std::collections::BTreeMap<String, std::time::Instant>>,
+    log_throttle: std::sync::Mutex<LogThrottle>,
+}
+
+/// Per-key last-emitted instants for [`QueueDispatchState::log_allow`],
+/// plus the last prune instant. Entries older than the 10 s window
+/// are inert (the key would be allowed again anyway), so they are
+/// pruned opportunistically: without pruning, the map grew by one
+/// entry per `(tenant, worker)` pair ever seen (issue #400).
+#[derive(Debug)]
+struct LogThrottle {
+    entries: std::collections::BTreeMap<String, std::time::Instant>,
+    last_prune: Option<std::time::Instant>,
+}
+
+/// Above this many entries, `log_allow` prunes expired entries (at
+/// most once per throttle window, so a legitimately large live set
+/// never pays a full scan per call).
+const LOG_THROTTLE_PRUNE_THRESHOLD: usize = 1024;
+
+impl LogThrottle {
+    fn prune_expired(&mut self, now: std::time::Instant) {
+        let iv = Duration::from_secs(10);
+        self.entries
+            .retain(|_, t| now.saturating_duration_since(*t) < iv);
+        self.last_prune = Some(now);
+    }
 }
 
 impl QueueDispatchState {
     fn log_allow(&self, key: &str) -> bool {
         const IV: Duration = Duration::from_secs(10);
         let now = std::time::Instant::now();
-        let mut m = self.log_throttle.lock().unwrap_or_else(|e| e.into_inner());
-        match m.get_mut(key) {
+        let mut throttle = self.log_throttle.lock().unwrap_or_else(|e| e.into_inner());
+        if throttle.entries.len() > LOG_THROTTLE_PRUNE_THRESHOLD
+            && throttle
+                .last_prune
+                .is_none_or(|t| now.saturating_duration_since(t) >= IV)
+        {
+            throttle.prune_expired(now);
+        }
+        match throttle.entries.get_mut(key) {
             Some(t) if now.duration_since(*t) < IV => false,
             Some(t) => {
                 *t = now;
                 true
             }
             None => {
-                m.insert(key.to_string(), now);
+                throttle.entries.insert(key.to_string(), now);
                 true
             }
         }
@@ -107,7 +139,10 @@ pub fn router_with_hold(registry: Arc<TenantRegistry>, hold: SwitchHoldParams) -
         .with_state(Arc::new(QueueDispatchState {
             registry,
             hold,
-            log_throttle: std::sync::Mutex::new(std::collections::BTreeMap::new()),
+            log_throttle: std::sync::Mutex::new(LogThrottle {
+                entries: std::collections::BTreeMap::new(),
+                last_prune: None,
+            }),
         }))
 }
 
@@ -542,5 +577,70 @@ async fn dispatch(State(state): State<Arc<QueueDispatchState>>, request: Request
                 "consumer facade dispatch deadline exceeded",
             )
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn state() -> QueueDispatchState {
+        QueueDispatchState {
+            registry: TenantRegistry::new(),
+            hold: SwitchHoldParams::default(),
+            log_throttle: std::sync::Mutex::new(LogThrottle {
+                entries: std::collections::BTreeMap::new(),
+                last_prune: None,
+            }),
+        }
+    }
+
+    #[test]
+    fn throttle_allows_once_per_window_per_key() {
+        let s = state();
+        assert!(s.log_allow("ok:t:w1"));
+        assert!(!s.log_allow("ok:t:w1"));
+        assert!(s.log_allow("ok:t:w2"));
+        // Simulate the window passing for w1 only.
+        let aged = std::time::Instant::now()
+            .checked_sub(Duration::from_secs(11))
+            .unwrap();
+        s.log_throttle
+            .lock()
+            .unwrap()
+            .entries
+            .insert("ok:t:w1".to_string(), aged);
+        assert!(s.log_allow("ok:t:w1"));
+        assert!(!s.log_allow("ok:t:w2"));
+    }
+
+    #[test]
+    fn throttle_prunes_expired_entries_past_threshold() {
+        let s = state();
+        let now = std::time::Instant::now();
+        let expired = now.checked_sub(Duration::from_secs(20)).unwrap();
+        {
+            let mut t = s.log_throttle.lock().unwrap();
+            for i in 0..(LOG_THROTTLE_PRUNE_THRESHOLD + 100) {
+                t.entries.insert(format!("ok:gone:{i}"), expired);
+            }
+            // One live entry inside the window must survive pruning
+            // and keep throttling.
+            t.entries.insert("ok:live:w".to_string(), now);
+            t.last_prune = None;
+        }
+        // A fresh key past the threshold triggers the prune.
+        assert!(s.log_allow("ok:new:w"));
+        let t = s.log_throttle.lock().unwrap();
+        assert_eq!(
+            t.entries.len(),
+            2,
+            "only the live entry and the new key remain: {:?}",
+            t.entries.keys().collect::<Vec<_>>()
+        );
+        assert!(t.entries.contains_key("ok:live:w"));
+        assert!(t.entries.contains_key("ok:new:w"));
+        drop(t);
+        assert!(!s.log_allow("ok:live:w"), "live entry still throttles");
     }
 }

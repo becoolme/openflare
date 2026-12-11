@@ -42,6 +42,12 @@ pub struct LogRecord {
     pub kind: String,
     pub message: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub invocation_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub meta: Option<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fields: Option<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub outcome: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub status: Option<u16>,
@@ -98,9 +104,46 @@ pub trait LogSource: Send + Sync {
     ) -> Result<DrainPage, String>;
 }
 
+/// Acknowledgement metadata returned by the control plane. `fast_drain`
+/// is `None` when the field is absent (old plane: behavior unchanged),
+/// `Some([])` when the plane explicitly clears active fast drains, and
+/// `Some(ids)` while at least one live tail wants a faster drain cadence.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PushAck {
+    pub fast_drain: Option<Vec<String>>,
+}
+
 #[async_trait]
 pub trait LogSink: Send + Sync {
-    async fn push(&self, batch: &PushBatch<'_>) -> Result<(), String>;
+    async fn push(&self, batch: &PushBatch<'_>) -> Result<PushAck, String>;
+}
+
+/// Best-effort parser for the optional fast-drain response field. The
+/// response body is advisory only: a success status already means the
+/// batch was accepted, so a missing/malformed body never turns into a
+/// redelivery. Both the direct internal shape and the plane's usual
+/// `{data: ...}` envelope are accepted.
+pub fn parse_fast_drain_response(body: &[u8]) -> Option<Vec<String>> {
+    if body.is_empty() {
+        return None;
+    }
+    let v: serde_json::Value = serde_json::from_slice(body).ok()?;
+    let v = v
+        .get("fastDrain")
+        .or_else(|| v.get("data")?.get("fastDrain"))?;
+    let arr = v.as_array()?;
+    if arr.len() > 512 {
+        return None;
+    }
+    let mut out = Vec::with_capacity(arr.len());
+    for item in arr {
+        let s = item.as_str()?;
+        if s.is_empty() || s.len() > 256 {
+            return None;
+        }
+        out.push(s.to_string());
+    }
+    Some(out)
 }
 
 /// Loopback-only HTTP source over the `[[pods]]` bases.
@@ -214,7 +257,7 @@ impl HttpLogSink {
 
 #[async_trait]
 impl LogSink for HttpLogSink {
-    async fn push(&self, batch: &PushBatch<'_>) -> Result<(), String> {
+    async fn push(&self, batch: &PushBatch<'_>) -> Result<PushAck, String> {
         let body = serde_json::to_vec(batch).map_err(|e| format!("logs encode: {e}"))?;
         if body.len() > MAX_BODY_BYTES {
             return Err("logs push body too large".into());
@@ -231,7 +274,23 @@ impl LogSink for HttpLogSink {
         if !resp.status().is_success() {
             return Err(format!("logs push status {}", resp.status()));
         }
-        Ok(())
+        if resp
+            .content_length()
+            .map(|n| n > 64 * 1024)
+            .unwrap_or(false)
+        {
+            return Ok(PushAck::default());
+        }
+        let body = resp
+            .bytes()
+            .await
+            .map_err(|e| format!("logs push body: {e}"))?;
+        if body.len() > 64 * 1024 {
+            return Ok(PushAck::default());
+        }
+        Ok(PushAck {
+            fast_drain: parse_fast_drain_response(&body),
+        })
     }
 }
 
@@ -242,6 +301,9 @@ struct PodCursor {
     failures: u32,
     /// Skip this pod until the tick count reaches this value.
     not_before_tick: u64,
+    /// While set, drain this pod on the 500 ms fast cadence. The TTL is
+    /// refreshed only by pushes that carry a non-empty fastDrain list.
+    fast_drain_until: Option<std::time::Instant>,
 }
 
 /// Drain+push state machine (one per cell).
@@ -282,10 +344,37 @@ impl<S: LogSource, K: LogSink> LogShipper<S, K> {
     }
 
     pub async fn tick(&mut self) -> TickReport {
-        self.tick_no += 1;
+        self.tick_inner(false).await
+    }
+
+    /// Fast-cadence drain. Only pods whose last accepted push carried a
+    /// matching non-empty fastDrain list inside its 60 second TTL are
+    /// drained; without that signal this is a cheap no-op and behavior is
+    /// exactly the legacy fixed cadence.
+    pub async fn tick_fast(&mut self) -> TickReport {
+        self.tick_inner(true).await
+    }
+
+    async fn tick_inner(&mut self, fast_only: bool) -> TickReport {
+        // Backoff is specified in normal-tick units. Fast ticks must not
+        // advance that clock: merely having a live tail elsewhere in the
+        // cell would otherwise shorten failure backoff even when the
+        // fastDrain field is absent.
+        if !fast_only {
+            self.tick_no += 1;
+        }
+        let now = std::time::Instant::now();
         let mut rep = TickReport::default();
         for pod in self.pods.clone() {
             let cur = self.cursors.entry(pod.clone()).or_default();
+            if fast_only
+                && cur
+                    .fast_drain_until
+                    .map(|until| until <= now)
+                    .unwrap_or(true)
+            {
+                continue;
+            }
             if cur.not_before_tick > self.tick_no {
                 rep.skipped_backoff += 1;
                 continue;
@@ -331,11 +420,31 @@ impl<S: LogSource, K: LogSink> LogShipper<S, K> {
                 dropped: &page.dropped,
             };
             match self.sink.push(&batch).await {
-                Ok(()) => {
+                Ok(push_ack) => {
                     // Ack is sent with the NEXT drain call.
                     cur.ack_seq = max_seq;
                     cur.failures = 0;
                     cur.not_before_tick = 0;
+                    if let Some(ids) = push_ack.fast_drain {
+                        if ids.is_empty() {
+                            cur.fast_drain_until = None;
+                        } else {
+                            // The drain API is pod-wide, so activate the
+                            // fast cadence only when one of the tailed
+                            // workers actually appeared in this pod's
+                            // batch. This keeps unrelated pods on the
+                            // normal cadence while preserving delivery.
+                            let relevant = page
+                                .records
+                                .iter()
+                                .any(|r| ids.iter().any(|id| id == &r.worker_id));
+                            cur.fast_drain_until = if relevant {
+                                Some(std::time::Instant::now() + Duration::from_secs(60))
+                            } else {
+                                None
+                            };
+                        }
+                    }
                     rep.shipped += page.records.len();
                     crate::metrics::logs_event("shipped", page.records.len());
                 }
@@ -392,6 +501,9 @@ mod tests {
             level: "log".into(),
             kind: "log".into(),
             message: "m".into(),
+            invocation_id: None,
+            meta: None,
+            fields: None,
             outcome: None,
             status: None,
             code: None,
@@ -438,11 +550,12 @@ mod tests {
     struct FakeSink {
         pushed: Arc<Mutex<Vec<(String, Vec<u64>)>>>,
         fail: Arc<Mutex<bool>>,
+        fast_drain: Arc<Mutex<Option<Vec<String>>>>,
     }
 
     #[async_trait]
     impl LogSink for FakeSink {
-        async fn push(&self, b: &PushBatch<'_>) -> Result<(), String> {
+        async fn push(&self, b: &PushBatch<'_>) -> Result<PushAck, String> {
             if *self.fail.lock().unwrap() {
                 return Err("cp down".into());
             }
@@ -450,7 +563,9 @@ mod tests {
                 b.boot_id.to_string(),
                 b.records.iter().map(|r| r.seq).collect(),
             ));
-            Ok(())
+            Ok(PushAck {
+                fast_drain: self.fast_drain.lock().unwrap().clone(),
+            })
         }
     }
 
@@ -540,6 +655,84 @@ mod tests {
         *src.state.lock().unwrap() = ("boot2".into(), vec![rec(1, "w")]);
         let r = sh.tick().await;
         assert_eq!(r.shipped, 1);
+    }
+
+    #[tokio::test]
+    async fn fast_drain_response_enables_fast_pod_drain_for_ttl() {
+        let (src, sink, mut sh) = setup();
+        *sink.fast_drain.lock().unwrap() = Some(vec!["w".into()]);
+        assert_eq!(sh.tick().await.shipped, 2);
+        // A fast tick drains this pod even though the normal two-second
+        // tick has not run again.
+        src.state.lock().unwrap().1.push(rec(3, "w"));
+        let r = sh.tick_fast().await;
+        assert_eq!(r.shipped, 1);
+        assert_eq!(sink.pushed.lock().unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn inactive_fast_ticks_do_not_shorten_failure_backoff() {
+        let (src, _sink, mut sh) = setup();
+        *src.fail.lock().unwrap() = true;
+        assert_eq!(sh.tick().await.failed_pods, 1);
+        // Inactive fast ticks are no-ops and do not advance the backoff
+        // clock; the next normal tick still skips exactly as before.
+        for _ in 0..10 {
+            assert_eq!(sh.tick_fast().await, TickReport::default());
+        }
+        assert_eq!(sh.tick().await.skipped_backoff, 1);
+    }
+
+    #[tokio::test]
+    async fn irrelevant_or_absent_fast_drain_keeps_legacy_cadence() {
+        let (src, sink, mut sh) = setup();
+        *sink.fast_drain.lock().unwrap() = Some(vec!["other-worker".into()]);
+        assert_eq!(sh.tick().await.shipped, 2);
+        src.state.lock().unwrap().1.push(rec(3, "w"));
+        assert_eq!(sh.tick_fast().await.shipped, 0);
+        assert_eq!(sink.pushed.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn fast_drain_response_parser_accepts_direct_and_envelope_shapes() {
+        assert_eq!(
+            parse_fast_drain_response(br#"{"fastDrain":["w1","w2"]}"#),
+            Some(vec!["w1".into(), "w2".into()])
+        );
+        assert_eq!(
+            parse_fast_drain_response(br#"{"data":{"fastDrain":["w1"]}}"#),
+            Some(vec!["w1".into()])
+        );
+        assert_eq!(parse_fast_drain_response(br#"{"data":{}}"#), None);
+        assert_eq!(parse_fast_drain_response(b"not json"), None);
+        assert_eq!(parse_fast_drain_response(br#"{"fastDrain":"w1"}"#), None);
+    }
+
+    #[test]
+    fn enriched_record_wire_shape_uses_camel_case_optional_fields() {
+        let r = LogRecord {
+            seq: 1,
+            worker_id: "w".into(),
+            ts_ms: 1,
+            level: "info".into(),
+            kind: "outcome".into(),
+            message: "GET /".into(),
+            invocation_id: Some("inv".into()),
+            meta: Some(serde_json::json!({"trigger":"fetch"})),
+            fields: Some(serde_json::json!({"userId":"u"})),
+            outcome: Some("ok".into()),
+            status: Some(200),
+            code: None,
+            truncated: false,
+        };
+        let encoded = serde_json::to_value(&r).unwrap();
+        assert_eq!(encoded["invocationId"], "inv");
+        assert_eq!(encoded["meta"]["trigger"], "fetch");
+        assert_eq!(encoded["fields"]["userId"], "u");
+        assert!(encoded.get("invocation_id").is_none());
+        let decoded: LogRecord = serde_json::from_value(encoded).unwrap();
+        assert_eq!(decoded.invocation_id.as_deref(), Some("inv"));
+        assert_eq!(decoded.meta.as_ref().unwrap()["trigger"], "fetch");
     }
 
     #[test]

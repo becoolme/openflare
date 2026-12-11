@@ -496,7 +496,8 @@ async fn keep_alive_cannot_smuggle_privileged_create_after_benign_request() {
     let upstream_task = tokio::spawn(async move {
         let (mut stream, _) = upstream_listener.accept().await.unwrap();
         let mut buf = Vec::new();
-        let _ = tokio::time::timeout(Duration::from_millis(300), stream.read_to_end(&mut buf)).await;
+        let _ =
+            tokio::time::timeout(Duration::from_millis(300), stream.read_to_end(&mut buf)).await;
         let _ = stream
             .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nOK")
             .await;

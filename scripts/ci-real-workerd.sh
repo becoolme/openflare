@@ -26,7 +26,8 @@
 #                r2_smoke wfops_smoke workerd_entry_smoke workflows_smoke
 #     of-local: preflight
 #                config_sandbox (cloudflare.config worker sandbox matrix)
-#     of-config: workerd_schema (WORKERD_CAPNP, optional arg $2)
+#     of-config: logs_emit tail_worker_workerd
+#                workerd_schema (WORKERD_CAPNP, optional arg $2)
 #
 #   Tier 2 — `#[ignore = "requires OF_WORKERD_BIN..."]`; run per-target
 #   with `-- --ignored`:
@@ -95,6 +96,12 @@ cargo test --locked -p of-host \
   -- --test-threads="$THREADS" --nocapture
 
 cargo test --locked -p of-local --test preflight \
+  -- --test-threads="$THREADS" --nocapture
+
+# Platform log collection: the shipped tail worker against the pinned
+# workerd (TraceItem shapes, enrichment, redaction, correlation ids) and
+# its node behavior harness.
+cargo test --locked -p of-config --test logs_emit --test tail_worker_workerd \
   -- --test-threads="$THREADS" --nocapture
 
 # `cloudflare.config.*` worker sandbox: parity, nested factories, env

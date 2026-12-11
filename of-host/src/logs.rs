@@ -31,7 +31,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::post;
 use axum::Router;
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -192,6 +192,15 @@ pub struct LogRecord {
     /// log | exception | outcome | cron | platform
     pub kind: String,
     pub message: String,
+    /// Per-invocation correlation id minted by the platform tail worker.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub invocation_id: Option<String>,
+    /// Structured invocation metadata (outcome/cron records only).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub meta: Option<serde_json::Value>,
+    /// Structured fields extracted from one plain-object console.log.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fields: Option<serde_json::Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub outcome: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -204,7 +213,17 @@ pub struct LogRecord {
 
 impl LogRecord {
     fn cost(&self) -> usize {
-        self.message.len() + RECORD_OVERHEAD
+        let attachment_len = |v: &Option<serde_json::Value>| {
+            v.as_ref()
+                .and_then(|v| serde_json::to_string(v).ok())
+                .map(|s| s.len())
+                .unwrap_or(0)
+        };
+        self.message.len()
+            + self.invocation_id.as_deref().map(str::len).unwrap_or(0)
+            + attachment_len(&self.meta)
+            + attachment_len(&self.fields)
+            + RECORD_OVERHEAD
     }
 }
 
@@ -247,6 +266,14 @@ impl WorkerState {
 struct Inner {
     workers: HashMap<String, WorkerState>,
     known: HashSet<String>,
+    /// Front record per non-empty worker, keyed by the front
+    /// record's global `seq` (unique per record): exactly one entry
+    /// per worker with a non-empty ring, maintained at every ring
+    /// mutation (`push`, `evict_front`, drain-ack, unregister). The
+    /// global byte-bound eviction takes the oldest front from here
+    /// in O(log workers) instead of scanning every worker ever
+    /// registered (issue #400).
+    fronts: BTreeMap<u64, String>,
     seq: u64,
     total_bytes: usize,
     drops: DropCounters,
@@ -354,6 +381,56 @@ pub fn redact(text: &str, secrets: &[String]) -> String {
     out
 }
 
+/// Recursively redact and bound every string VALUE in a structured log
+/// attachment. Object keys are field names, not log payloads; values are
+/// untrusted tenant text and get the same redaction-before-truncation rule
+/// as `message`.
+fn sanitize_json_attachment(
+    value: &serde_json::Value,
+    secrets: &[String],
+    string_bytes: usize,
+) -> (serde_json::Value, bool) {
+    use serde_json::Value;
+    match value {
+        Value::String(s) => {
+            let mut s = redact(&strip_control_nul(s), secrets);
+            let truncated = truncate_utf8(&mut s, string_bytes);
+            (Value::String(s), truncated)
+        }
+        Value::Array(items) => {
+            let mut truncated = false;
+            let items = items
+                .iter()
+                .take(256)
+                .map(|v| {
+                    let (v, t) = sanitize_json_attachment(v, secrets, string_bytes);
+                    truncated |= t;
+                    v
+                })
+                .collect();
+            (
+                Value::Array(items),
+                truncated || value.as_array().map(|a| a.len() > 256).unwrap_or(false),
+            )
+        }
+        Value::Object(map) => {
+            let mut truncated = false;
+            let mut out = serde_json::Map::new();
+            for (k, v) in map.iter().take(256) {
+                let (v, t) = sanitize_json_attachment(v, secrets, string_bytes);
+                truncated |= t;
+                out.insert(k.clone(), v);
+            }
+            (Value::Object(out), truncated || map.len() > 256)
+        }
+        _ => (value.clone(), false),
+    }
+}
+
+fn object_attachment(value: Option<serde_json::Value>) -> Option<serde_json::Value> {
+    value.filter(|v| v.is_object())
+}
+
 fn norm_level(level: &str) -> &'static str {
     match level {
         "debug" => "debug",
@@ -384,11 +461,15 @@ struct IngestBody {
 }
 
 #[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct InRecord {
     kind: Option<String>,
     level: Option<String>,
     ts: Option<f64>,
     message: Option<String>,
+    invocation_id: Option<String>,
+    meta: Option<serde_json::Value>,
+    fields: Option<serde_json::Value>,
     outcome: Option<String>,
     status: Option<f64>,
 }
@@ -406,6 +487,7 @@ impl LogHub {
             inner: Mutex::new(Inner {
                 workers: HashMap::new(),
                 known: HashSet::new(),
+                fronts: BTreeMap::new(),
                 seq: 0,
                 total_bytes: 0,
                 drops: DropCounters::default(),
@@ -422,6 +504,7 @@ impl LogHub {
             inner: Mutex::new(Inner {
                 workers: HashMap::new(),
                 known: HashSet::new(),
+                fronts: BTreeMap::new(),
                 seq: 0,
                 total_bytes: 0,
                 drops: DropCounters::default(),
@@ -484,6 +567,42 @@ impl LogHub {
         }
     }
 
+    /// Drop every trace of `worker_ids`: the `known` entry (ingest
+    /// then answers unknown-worker, platform events are ignored,
+    /// tail answers none), the whole [`WorkerState`] (ring buffer
+    /// plus the retained redaction values), and the global-eviction
+    /// front entry. Buffered records are discarded undrained — the
+    /// caller invokes this when the worker's tenant is undeployed
+    /// or stopped, so the state is reclaimed instead of living for
+    /// the life of the process (issue #400). Re-registering the
+    /// same id later (`register_tenant`) starts a fresh state.
+    /// Unknown ids are a no-op.
+    pub fn unregister_workers(&self, worker_ids: &[String]) {
+        if worker_ids.is_empty() {
+            return;
+        }
+        let total_bytes = {
+            let mut g = self.lock();
+            let mut freed = 0usize;
+            for id in worker_ids {
+                g.known.remove(id);
+                let front_seq = g
+                    .workers
+                    .get(id)
+                    .and_then(|w| w.ring.front().map(|r| r.seq));
+                if let Some(seq) = front_seq {
+                    g.fronts.remove(&seq);
+                }
+                if let Some(w) = g.workers.remove(id) {
+                    freed = freed.saturating_add(w.bytes);
+                }
+            }
+            g.total_bytes = g.total_bytes.saturating_sub(freed);
+            g.total_bytes
+        };
+        crate::metrics::registry().set("of_host_logs_buffer_bytes", &[], total_bytes as f64);
+    }
+
     fn token_ok(&self, worker_id: &str, token: &str) -> bool {
         ct_eq(&of_config::log_token(&self.pepper, worker_id), token)
     }
@@ -500,14 +619,12 @@ impl LogHub {
             }
             self.evict_front(g, worker_id);
         }
-        // Global bound: evict from the worker holding the oldest record.
+        // Global bound: evict from the worker holding the oldest
+        // record — the front index's first entry (`fronts` holds
+        // exactly one entry per non-empty ring, so this is the true
+        // global oldest, in O(log workers) instead of a full scan).
         while g.total_bytes > self.limits.total_bytes {
-            let victim = g
-                .workers
-                .iter()
-                .filter_map(|(id, w)| w.ring.front().map(|r| (r.seq, id.clone())))
-                .min()
-                .map(|(_, id)| id);
+            let victim = g.fronts.iter().next().map(|(_, id)| id.clone());
             match victim {
                 Some(id) => self.evict_front(g, &id),
                 None => break,
@@ -516,13 +633,24 @@ impl LogHub {
     }
 
     fn evict_front(&self, g: &mut Inner, worker_id: &str) {
+        let mut popped_seq = None;
+        let mut new_front_seq = None;
         if let Some(w) = g.workers.get_mut(worker_id) {
             if let Some(r) = w.ring.pop_front() {
                 let c = r.cost();
                 w.bytes = w.bytes.saturating_sub(c);
                 g.total_bytes = g.total_bytes.saturating_sub(c);
                 g.drops.evicted += 1;
+                popped_seq = Some(r.seq);
+                new_front_seq = w.ring.front().map(|f| f.seq);
                 counter("of_host_logs_dropped_total", &[("reason", "evicted")], 1.0);
+            }
+        }
+        // Keep the front index in lockstep with the ring mutation.
+        if let Some(seq) = popped_seq {
+            g.fronts.remove(&seq);
+            if let Some(front) = new_front_seq {
+                g.fronts.insert(front, worker_id.to_string());
             }
         }
     }
@@ -550,6 +678,9 @@ impl LogHub {
         level: &str,
         kind: &str,
         message: &str,
+        invocation_id: Option<String>,
+        meta: Option<serde_json::Value>,
+        fields: Option<serde_json::Value>,
         outcome: Option<String>,
         status: Option<u16>,
         code: Option<String>,
@@ -562,7 +693,17 @@ impl LogHub {
         // Redact BEFORE truncation so a secret straddling the cut
         // cannot leak as a prefix.
         let mut msg = redact(&strip_control_nul(message), &secrets);
-        let truncated = truncate_utf8(&mut msg, self.limits.message_bytes);
+        let mut truncated = truncate_utf8(&mut msg, self.limits.message_bytes);
+        let meta = meta.map(|v| {
+            let (v, t) = sanitize_json_attachment(&v, &secrets, 2048);
+            truncated |= t;
+            v
+        });
+        let fields = fields.map(|v| {
+            let (v, t) = sanitize_json_attachment(&v, &secrets, 256);
+            truncated |= t;
+            v
+        });
         if truncated {
             g.drops.truncated += 1;
             counter("of_host_logs_truncated_total", &[], 1.0);
@@ -575,6 +716,13 @@ impl LogHub {
             level: level.to_string(),
             kind: kind.to_string(),
             message: msg,
+            invocation_id: invocation_id.map(|id| {
+                let mut id = redact(&strip_control_nul(&id), &secrets);
+                truncate_utf8(&mut id, 128);
+                id
+            }),
+            meta,
+            fields,
             outcome: outcome.map(|o| {
                 let mut o = strip_control_nul(&o);
                 truncate_utf8(&mut o, 64);
@@ -585,9 +733,17 @@ impl LogHub {
             truncated,
         };
         let c = rec.cost();
-        let w = g.workers.get_mut(worker_id).unwrap();
-        w.bytes += c;
-        w.ring.push_back(rec);
+        let seq = rec.seq;
+        let was_empty = {
+            let w = g.workers.get_mut(worker_id).unwrap();
+            let was_empty = w.ring.is_empty();
+            w.bytes += c;
+            w.ring.push_back(rec);
+            was_empty
+        };
+        if was_empty {
+            g.fronts.insert(seq, worker_id.to_string());
+        }
         g.total_bytes += c;
         counter("of_host_logs_ingested_total", &[], 1.0);
         self.evict_to_fit(g, worker_id);
@@ -664,6 +820,9 @@ impl LogHub {
                         "log rate limit exceeded: records are being dropped",
                         None,
                         None,
+                        None,
+                        None,
+                        None,
                         Some(PlatformCode::LogsRateLimited.as_str().into()),
                     );
                 }
@@ -691,6 +850,9 @@ impl LogHub {
                 norm_level(rec.level.as_deref().unwrap_or("log")),
                 norm_kind(rec.kind.as_deref().unwrap_or("log")),
                 rec.message.as_deref().unwrap_or(""),
+                rec.invocation_id,
+                object_attachment(rec.meta),
+                object_attachment(rec.fields),
                 rec.outcome,
                 status,
                 None,
@@ -770,6 +932,9 @@ impl LogHub {
             "platform",
             &msg,
             None,
+            None,
+            None,
+            None,
             status,
             Some(code_str.to_string()),
         );
@@ -789,15 +954,29 @@ impl LogHub {
         let mut freed = 0usize;
         let ids: Vec<String> = g.workers.keys().cloned().collect();
         for id in &ids {
-            let w = g.workers.get_mut(id).unwrap();
-            while let Some(front) = w.ring.front() {
-                if front.seq <= ack {
-                    let c = front.cost();
-                    w.ring.pop_front();
-                    w.bytes = w.bytes.saturating_sub(c);
-                    freed += c;
-                } else {
-                    break;
+            // Ack frees a prefix of the ring; the front index must
+            // follow: drop the old front entry, insert the new front.
+            let (old_front, new_front) = {
+                let w = g.workers.get_mut(id).unwrap();
+                let old_front = w.ring.front().map(|f| f.seq);
+                while let Some(front) = w.ring.front() {
+                    if front.seq <= ack {
+                        let c = front.cost();
+                        w.ring.pop_front();
+                        w.bytes = w.bytes.saturating_sub(c);
+                        freed += c;
+                    } else {
+                        break;
+                    }
+                }
+                (old_front, w.ring.front().map(|f| f.seq))
+            };
+            if old_front != new_front {
+                if let Some(seq) = old_front {
+                    g.fronts.remove(&seq);
+                }
+                if let Some(seq) = new_front {
+                    g.fronts.insert(seq, id.clone());
                 }
             }
         }
@@ -1277,6 +1456,62 @@ mod tests {
     }
 
     #[test]
+    fn enriched_fields_roundtrip_and_are_redacted_before_truncation() {
+        let h = LogHub::with_pepper(small(), "pep");
+        h.register_tenant(&["w1".into()], &["s3cr3t-value".into()]);
+        let long = "x".repeat(2100);
+        let b = serde_json::to_vec(&serde_json::json!({"records":[{
+            "kind":"outcome",
+            "level":"info",
+            "message":"GET /",
+            "invocationId":"inv-1",
+            "outcome":"ok",
+            "status":200,
+            "meta":{
+                "trigger":"fetch",
+                "url":"https://e/?token=[REDACTED]",
+                "nested":{"secret":"s3cr3t-value"},
+                "long": long,
+            },
+            "fields":{"password":"s3cr3t-value","nested":{"secret":"s3cr3t-value"}}
+        }]}))
+        .unwrap();
+        h.ingest("w1", &tok("w1"), &b).unwrap();
+        let r = h.drain(None, 0, 10).records.remove(0);
+        assert_eq!(r.invocation_id.as_deref(), Some("inv-1"));
+        let meta = r.meta.as_ref().unwrap();
+        assert_eq!(meta["nested"]["secret"], REDACTED);
+        assert_eq!(meta["long"].as_str().unwrap().len(), 2048);
+        let fields = r.fields.as_ref().unwrap();
+        assert_eq!(fields["password"], REDACTED);
+        assert_eq!(fields["nested"]["secret"], REDACTED);
+        assert!(
+            r.truncated,
+            "long field string must mark the record truncated"
+        );
+        let encoded = serde_json::to_string(&r).unwrap();
+        assert!(encoded.contains("\"invocationId\":\"inv-1\""), "{encoded}");
+        assert!(encoded.contains("\"meta\""), "{encoded}");
+        assert!(encoded.contains("\"fields\""), "{encoded}");
+        let attachment_len = serde_json::to_string(meta).unwrap().len()
+            + serde_json::to_string(fields).unwrap().len();
+        assert!(r.cost() >= r.message.len() + attachment_len + RECORD_OVERHEAD);
+    }
+
+    #[test]
+    fn non_object_meta_and_fields_are_dropped_fail_closed() {
+        let h = hub(small());
+        let b = serde_json::to_vec(&serde_json::json!({"records":[{
+            "kind":"log","message":"m","meta":["not","object"],"fields":"bad"
+        }]}))
+        .unwrap();
+        h.ingest("w1", &tok("w1"), &b).unwrap();
+        let r = &h.drain(None, 0, 10).records[0];
+        assert!(r.meta.is_none());
+        assert!(r.fields.is_none());
+    }
+
+    #[test]
     fn platform_codes_are_unique_snake_case_and_documented() {
         let mut seen = std::collections::HashSet::new();
         let doc = include_str!("../../docs/log-codes.md");
@@ -1367,6 +1602,117 @@ mod tests {
         h.ingest("w1", &tok("w1"), &body(&["1", "2", "3"])).unwrap();
         assert_eq!(h.drain(None, 0, 1000).records.len(), 2);
         assert_eq!(h.drain(None, 0, 0).records.len(), 1);
+    }
+
+    #[test]
+    fn unregister_workers_returns_maps_to_baseline() {
+        // Issue #400: register + remove 1,000 workers — every map
+        // (workers, known, fronts) and the byte total return to the
+        // empty baseline, so nothing accumulates over uptime.
+        let h = LogHub::with_pepper(small(), "pep");
+        let ids: Vec<String> = (0..1_000).map(|i| format!("w{i}")).collect();
+        h.register_tenant(&ids, &["s3cr3t-value".to_string()]);
+        h.ingest("w0", &tok("w0"), &body(&["hello"])).unwrap();
+        h.ingest("w999", &tok("w999"), &body(&["world"])).unwrap();
+        {
+            let g = h.lock();
+            assert_eq!(g.workers.len(), 1_000);
+            assert_eq!(g.known.len(), 1_000);
+            assert_eq!(g.fronts.len(), 2);
+            assert!(g.total_bytes > 0);
+        }
+        h.unregister_workers(&ids);
+        {
+            let g = h.lock();
+            assert!(g.workers.is_empty());
+            assert!(g.known.is_empty());
+            assert!(g.fronts.is_empty());
+            assert_eq!(g.total_bytes, 0);
+        }
+        // Removed workers are indistinguishable from never-known:
+        // ingest rejects, tail answers none, platform events ignored.
+        assert_eq!(
+            h.ingest("w0", &tok("w0"), &body(&["x"])),
+            Err(IngestError::UnknownWorker)
+        );
+        assert!(h.tail("w0", None, 0, 10).is_none());
+        h.platform_event("w0", PlatformCode::Internal, Some(500), "x");
+        // Re-registration starts fresh (new tenant incarnation).
+        h.register_tenant(&["w0".into()], &[]);
+        h.ingest("w0", &tok("w0"), &body(&["back"])).unwrap();
+        assert_eq!(h.buffered("w0"), 1);
+    }
+
+    #[test]
+    fn unregister_workers_only_drops_named_workers() {
+        let h = LogHub::with_pepper(small(), "pep");
+        h.register_tenant(&["w1".into(), "w2".into()], &["s3cr3t-value".into()]);
+        h.ingest("w1", &tok("w1"), &body(&["a"])).unwrap();
+        h.ingest("w2", &tok("w2"), &body(&["s3cr3t-value"]))
+            .unwrap();
+        h.unregister_workers(&["w1".to_string()]);
+        assert_eq!(h.buffered("w1"), 0);
+        assert_eq!(h.buffered("w2"), 1);
+        // The survivor keeps its ring AND its redaction values.
+        let d = h.drain(None, 0, 10);
+        assert_eq!(d.records.len(), 1);
+        assert_eq!(d.records[0].worker_id, "w2");
+        assert!(!d.records[0].message.contains("s3cr3t-value"));
+        // Unknown ids are a no-op (idempotent cleanup calls).
+        h.unregister_workers(&["w1".into(), "ghost".into()]);
+        assert_eq!(h.buffered("w2"), 1);
+    }
+
+    #[test]
+    fn global_eviction_follows_front_after_drain_ack() {
+        // The front index must track drain-acked prefixes: after
+        // acking w1's oldest record, global eviction must pick w1's
+        // NEW front (still the global oldest), not skip to w2.
+        let mut l = small();
+        l.total_bytes = 4 * (RECORD_OVERHEAD + 1);
+        l.ring_bytes = 1_000_000;
+        l.ring_records = 1000;
+        let h = hub(l);
+        h.ingest("w1", &tok("w1"), &body(&["a", "b"])).unwrap();
+        h.ingest("w2", &tok("w2"), &body(&["c"])).unwrap();
+        let boot = h.boot_id().to_string();
+        let first = h.drain(None, 0, 1).records[0].seq;
+        let d = h.drain(Some(&boot), first, 100);
+        assert_eq!(d.records.len(), 2, "ack freed only 'a'");
+        // Refill past the global cap: total is b+c (2 records); two
+        // more fit (4), the fifth record evicts the oldest front.
+        h.ingest("w2", &tok("w2"), &body(&["d", "e"])).unwrap();
+        h.ingest("w2", &tok("w2"), &body(&["f"])).unwrap();
+        let d = h.drain(None, 0, 100);
+        let msgs: Vec<_> = d.records.iter().map(|r| r.message.as_str()).collect();
+        assert_eq!(
+            msgs,
+            vec!["c", "d", "e", "f"],
+            "'b' was the global oldest front"
+        );
+        assert_eq!(h.buffered("w1"), 0);
+    }
+
+    #[test]
+    fn global_eviction_ignores_unregistered_workers() {
+        let mut l = small();
+        l.total_bytes = 3 * (RECORD_OVERHEAD + 1);
+        l.ring_bytes = 1_000_000;
+        l.ring_records = 1000;
+        let h = hub(l);
+        h.ingest("w1", &tok("w1"), &body(&["a", "b"])).unwrap();
+        h.unregister_workers(&["w1".to_string()]);
+        // w1's bytes left a negative hole in the ledger if the
+        // unregister accounting were wrong: w2 can hold a full cap.
+        h.ingest("w2", &tok("w2"), &body(&["c", "d", "e"])).unwrap();
+        let d = h.drain(None, 0, 100);
+        let msgs: Vec<_> = d.records.iter().map(|r| r.message.as_str()).collect();
+        assert_eq!(msgs, vec!["c", "d", "e"]);
+        // One more evicts w2's own oldest front.
+        h.ingest("w2", &tok("w2"), &body(&["f"])).unwrap();
+        let d = h.drain(None, 0, 100);
+        let msgs: Vec<_> = d.records.iter().map(|r| r.message.as_str()).collect();
+        assert_eq!(msgs, vec!["d", "e", "f"]);
     }
 
     #[tokio::test]

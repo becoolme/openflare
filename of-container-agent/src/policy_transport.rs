@@ -84,7 +84,9 @@ pub async fn proxy_with_policy(
                     .await?;
                     return Ok((0, 0));
                 }
-                upstream.write_all(&reframe_request_head_close(&head)).await?;
+                upstream
+                    .write_all(&reframe_request_head_close(&head))
+                    .await?;
                 return copy_monitor_bidirectional(
                     &mut client,
                     &mut upstream,

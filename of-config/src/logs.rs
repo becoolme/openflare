@@ -33,6 +33,9 @@ pub struct LogTailParams {
     /// Host-process pepper for [`log_token`]. Required when
     /// `sink_addr` is set (validated at render).
     pub pepper: String,
+    /// Cell identity exposed as outcome metadata `colo`. Empty means
+    /// unavailable and is rendered as no binding (the worker emits null).
+    pub cell_id: String,
 }
 
 impl LogTailParams {
@@ -47,6 +50,7 @@ impl std::fmt::Debug for LogTailParams {
         f.debug_struct("LogTailParams")
             .field("sink_addr", &self.sink_addr)
             .field("pepper", &"<redacted>")
+            .field("cell_id", &self.cell_id)
             .finish()
     }
 }
@@ -69,11 +73,29 @@ pub fn log_token(pepper: &str, worker_id: &str) -> String {
 /// The tail handler. Never throws, bounds every string, and posts one
 /// batch per invocation group. Identity comes from the config-rendered
 /// `WORKER_ID` / `TOKEN` bindings only.
-pub const TAIL_WORKER_JS: &str = r#"const MAX = 8192;
+pub const TAIL_WORKER_JS: &str = r##"const MAX = 8192;
 const MAX_RECORDS = 100;
+const MAX_FIELD_KEYS = 64;
+const MAX_FIELD_VALUE_BYTES = 256;
+const MAX_META_STRING_BYTES = 1024;
+const HEADER_ALLOWLIST = ["user-agent", "content-type", "referer"];
+function utf8Len(cp) {
+  return cp < 0x80 ? 1 : cp < 0x800 ? 2 : cp < 0x10000 ? 3 : 4;
+}
+function cutBytes(v, max) {
+  const s = String(v);
+  let n = 0;
+  let out = "";
+  for (const ch of s) {
+    const len = utf8Len(ch.codePointAt(0));
+    if (n + len > max) break;
+    n += len;
+    out += ch;
+  }
+  return out;
+}
 function cut(s) {
-  s = String(s);
-  return s.length > MAX ? s.slice(0, MAX) : s;
+  return cutBytes(s, MAX);
 }
 function fmt(v) {
   if (typeof v === "string") return v;
@@ -93,13 +115,9 @@ function fnv1a(s) {
   return h;
 }
 // Head sampling, per invocation (one `ev` = one invocation): CF keeps
-// or drops the WHOLE invocation — deterministic over fields the
-// TraceItem actually carries (scriptName + eventTimestamp +
-// durableObjectId — the pinned workerd exposes no traceId/spanId on
-// tail() events; those exist only on TailStream), so a re-delivered
-// event gets the same verdict across collectors. Distinct invocations
-// sharing a timestamp+script share a fate — an accepted bias versus
-// losing reproducibility.
+// or drops the WHOLE invocation. The pinned workerd exposes no
+// traceId/spanId on tail() events, so the deterministic key is the
+// invocation identity the TraceItem actually carries.
 function keep(ev, rate) {
   if (rate >= 1) return true;
   if (rate <= 0) return false;
@@ -112,6 +130,172 @@ function keep(ev, rate) {
   const u = fnv1a(id) / 0x100000000;
   return u < rate;
 }
+function uuid() {
+  if (crypto.randomUUID) return crypto.randomUUID();
+  const b = crypto.getRandomValues(new Uint8Array(16));
+  b[6] = (b[6] & 0x0f) | 0x40;
+  b[8] = (b[8] & 0x3f) | 0x80;
+  const h = Array.from(b, (x) => x.toString(16).padStart(2, "0")).join("");
+  return h.slice(0, 8) + "-" + h.slice(8, 12) + "-" + h.slice(12, 16) + "-" + h.slice(16, 20) + "-" + h.slice(20);
+}
+function isPlainObject(v) {
+  if (!v || typeof v !== "object" || Array.isArray(v)) return false;
+  const p = Object.getPrototypeOf(v);
+  return p === Object.prototype || p === null;
+}
+function finiteNumber(v) {
+  return typeof v === "number" && Number.isFinite(v) ? v : null;
+}
+function stringOrNull(v, max) {
+  return typeof v === "string" ? cutBytes(v, max || MAX_META_STRING_BYTES) : null;
+}
+function scriptVersionId(v) {
+  if (typeof v === "string") return cutBytes(v, 256);
+  if (v && typeof v === "object" && typeof v.id === "string") return cutBytes(v.id, 256);
+  return null;
+}
+// D2: query keys survive, every query VALUE is replaced. This parser is
+// deliberately textual so a malformed URL cannot bypass redaction.
+function redactQuery(raw) {
+  if (typeof raw !== "string") return null;
+  const q = raw.indexOf("?");
+  if (q < 0) return cutBytes(raw, 2048);
+  const h = raw.indexOf("#", q + 1);
+  const end = h < 0 ? raw.length : h;
+  const query = raw.slice(q + 1, end);
+  const base = raw.slice(0, q);
+  const hash = h < 0 ? "" : raw.slice(h);
+  if (query.length === 0) return cutBytes(base + "?" + hash, 2048);
+  const redacted = query
+    .split("&")
+    .map((part) => part.split("=", 1)[0] + "=[REDACTED]")
+    .join("&");
+  return cutBytes(base + "?" + redacted + hash, 2048);
+}
+function headerValue(headers, name) {
+  if (!headers) return null;
+  try {
+    if (typeof headers.get === "function") {
+      const v = headers.get(name);
+      return typeof v === "string" ? v : null;
+    }
+    if (typeof headers === "object") {
+      const v = headers[name];
+      return typeof v === "string" ? v : null;
+    }
+  } catch (_) {
+    return null;
+  }
+  return null;
+}
+function requestGeo(cf) {
+  if (!cf || typeof cf !== "object") return null;
+  const out = {};
+  let present = false;
+  for (const k of ["country", "city", "region", "continent", "asn", "asOrganization", "timezone"]) {
+    const v = cf[k];
+    if (typeof v === "string" || typeof v === "number" || typeof v === "boolean") {
+      out[k] = typeof v === "string" ? cutBytes(v, 256) : v;
+      present = true;
+    }
+  }
+  return present ? out : null;
+}
+// A Referer is a full URL from another page: drop its fragment and any
+// userinfo, then redact query values the same way as the request URL.
+function redactReferer(raw) {
+  let s = String(raw);
+  const h = s.indexOf("#");
+  if (h >= 0) s = s.slice(0, h);
+  s = s.replace(/^([A-Za-z][A-Za-z0-9+.-]*:\/\/)[^\/?]*@/, "$1");
+  return redactQuery(s);
+}
+function requestHeaders(headers) {
+  const out = {};
+  if (!headers) return out;
+  for (const name of HEADER_ALLOWLIST) {
+    const v = headerValue(headers, name);
+    if (v === null) continue;
+    const safe = name === "referer" ? redactReferer(v) : v;
+    out[name] = cutBytes(safe, MAX_META_STRING_BYTES);
+  }
+  return out;
+}
+function triggerOf(info) {
+  if (!info || typeof info !== "object") return "other";
+  if (info.request) return "fetch";
+  if (typeof info.cron === "string") return "cron";
+  if (typeof info.queue === "string") return "queue";
+  if (info.scheduledTime !== undefined) return "alarm";
+  // The pinned runtime has no cron trigger of its own: the cron facade
+  // invokes `env.TARGET.scheduled()` over a service binding, so a cron
+  // run reaches the tail as a JsRpcEventInfo carrying only the method
+  // name. It is still a cron invocation; the spec is not on the wire.
+  if (info.rpcMethod === "scheduled") return "cron";
+  if (typeof info.rpcMethod === "string") return "rpc";
+  if (typeof info.mailFrom === "string" || typeof info.rcptTo === "string") return "email";
+  if (Array.isArray(info.consumedEvents)) return "tail";
+  return "other";
+}
+function isoTime(v) {
+  const d =
+    typeof v === "number"
+      ? new Date(v)
+      : typeof v === "string"
+        ? new Date(Date.parse(v))
+        : null;
+  return d && !Number.isNaN(d.getTime()) ? d.toISOString() : null;
+}
+function metaFor(ev, info, trigger, cellId) {
+  const req = info && info.request;
+  const res = info && info.response;
+  const hasReq = !!(req && typeof req === "object");
+  const headers = hasReq ? req.headers : null;
+  return {
+    trigger,
+    method: hasReq ? stringOrNull(req.method, 64) : null,
+    url: hasReq ? redactQuery(req.url) : null,
+    status: res && typeof res.status === "number" && Number.isFinite(res.status) ? res.status : null,
+    outcome: typeof ev.outcome === "string" ? cutBytes(ev.outcome, 64) : null,
+    cpuMs: finiteNumber(ev.cpuTime),
+    wallMs: finiteNumber(ev.wallTime),
+    scriptVersion: scriptVersionId(ev.scriptVersion),
+    entrypoint: stringOrNull(ev.entrypoint, 256),
+    colo: cellId,
+    clientIp: hasReq ? stringOrNull(headerValue(headers, "cf-connecting-ip"), 128) : null,
+    geo: hasReq ? requestGeo(req.cf) : null,
+    headers: hasReq ? requestHeaders(headers) : null,
+    cron: typeof info.cron === "string" ? cutBytes(info.cron, 128) : null,
+    queue: typeof info.queue === "string" ? cutBytes(info.queue, 256) : null,
+    batchSize: finiteNumber(info.batchSize),
+  };
+}
+function flattenFields(input) {
+  const out = {};
+  let count = 0;
+  function walk(obj, prefix, depth) {
+    if (count >= MAX_FIELD_KEYS) return;
+    for (const key of Object.keys(obj)) {
+      if (count >= MAX_FIELD_KEYS) break;
+      const name = prefix ? prefix + "." + key : key;
+      const v = obj[key];
+      if (isPlainObject(v) && depth < 2 && Object.keys(v).length > 0) {
+        walk(v, name, depth + 1);
+      } else {
+        out[name] = typeof v === "string" ? cutBytes(v, MAX_FIELD_VALUE_BYTES) : v === undefined ? null : v;
+        if (typeof out[name] !== "string" && out[name] !== null && typeof out[name] !== "number" && typeof out[name] !== "boolean") {
+          out[name] = cutBytes(fmt(out[name]), MAX_FIELD_VALUE_BYTES);
+        }
+        count++;
+      }
+    }
+  }
+  walk(input, "", 1);
+  return Object.keys(out).length ? out : null;
+}
+function onePlainObjectMessage(message) {
+  return Array.isArray(message) && message.length === 1 && isPlainObject(message[0]) ? message[0] : null;
+}
 export default {
   async tail(events, env) {
     try {
@@ -123,40 +307,67 @@ export default {
       }
       const rate = typeof obs.headSamplingRate === "number" ? obs.headSamplingRate : 1;
       const il = obs.invocationLogs !== false;
+      const cellId = typeof env.CELL_ID === "string" && env.CELL_ID ? cutBytes(env.CELL_ID, 128) : null;
       const records = [];
       for (const ev of events || []) {
         if (!keep(ev, rate)) continue;
+        const invocationId = uuid();
         const base = ev.eventTimestamp || Date.now();
-        // A Cron Trigger invocation carries `{scheduledTime, cron}` instead
-        // of a request. Every record of it is tagged kind "cron" so the
-        // console can list cron runs and group a run's lines.
-        const info = ev.event;
-        const sch = !!info && !info.request && typeof info.scheduledTime === "number";
+        const info = ev.event || {};
+        const trigger = triggerOf(info);
+        // A cron RUN record (the run history line) needs the schedule
+        // spec. The pinned runtime reaches the tail as a scheduled RPC
+        // without one, so that case becomes a normal outcome record with
+        // `meta.trigger` = "cron" and `meta.cron` = null instead of a
+        // fabricated run line.
+        const cronRun = trigger === "cron" && typeof info.cron === "string";
         for (const l of ev.logs || []) {
           if (records.length >= MAX_RECORDS) break;
           const msg = Array.isArray(l.message) ? l.message.map(fmt).join(" ") : fmt(l.message);
-          records.push({ kind: sch ? "cron" : "log", level: String(l.level || "log"), ts: l.timestamp || base, message: cut(msg) });
+          const rec = {
+            kind: cronRun ? "cron" : "log",
+            level: String(l.level || "log"),
+            ts: l.timestamp || base,
+            message: cut(msg),
+            invocationId,
+          };
+          const structured = onePlainObjectMessage(l.message);
+          if (structured) {
+            const fields = flattenFields(structured);
+            if (fields) rec.fields = fields;
+          }
+          records.push(rec);
         }
         for (const x of ev.exceptions || []) {
           if (records.length >= MAX_RECORDS) break;
           const stack = typeof x.stack === "string" ? "\n" + x.stack : "";
-          records.push({ kind: sch ? "cron" : "exception", level: "error", ts: x.timestamp || base, message: cut(String(x.name || "Error") + ": " + String(x.message || "") + stack) });
+          records.push({
+            kind: cronRun ? "cron" : "exception",
+            level: "error",
+            ts: x.timestamp || base,
+            message: cut(String(x.name || "Error") + ": " + String(x.message || "") + stack),
+            invocationId,
+          });
         }
         // The cron run record is always emitted (it is the run history);
-        // `invocationLogs` only gates request outcome records.
-        if ((il || sch) && records.length < MAX_RECORDS) {
+        // `invocationLogs` only gates the other invocation outcome records.
+        if ((il || cronRun) && records.length < MAX_RECORDS) {
           const req = info && info.request;
           const res = info && info.response;
-          const m = sch
-            ? "cron " + String(info.cron || "") + " scheduled " + new Date(info.scheduledTime).toISOString()
-            : req ? String(req.method || "") + " " + String(req.url || "") : "";
+          const safeUrl = req ? redactQuery(req.url) : null;
+          const runAt = cronRun ? isoTime(info.scheduledTime) : null;
+          const m = cronRun
+            ? "cron " + String(info.cron || "") + (runAt ? " scheduled " + runAt : "")
+            : req ? String(req.method || "") + " " + String(safeUrl || "") : "";
           records.push({
-            kind: sch ? "cron" : "outcome",
+            kind: cronRun ? "cron" : "outcome",
             level: ev.outcome === "ok" ? "info" : "error",
             ts: base,
             message: cut(m),
             outcome: String(ev.outcome || ""),
             status: res && typeof res.status === "number" ? res.status : null,
+            invocationId,
+            meta: metaFor(ev, info, trigger, cellId),
           });
         }
       }
@@ -171,7 +382,7 @@ export default {
     }
   },
 };
-"#;
+"##;
 
 #[cfg(test)]
 mod tail_js_tests {
@@ -181,30 +392,38 @@ mod tail_js_tests {
     fn missing_response_yields_null_status_never_a_fabricated_one() {
         // Uncaught exception / timeout / cancel: workerd gives no
         // `event.response`; the tail must report `status: null`.
-        assert!(TAIL_WORKER_JS
-            .contains("status: res && typeof res.status === \"number\" ? res.status : null"));
+        assert!(TAIL_WORKER_JS.contains(
+            "status: res && typeof res.status === \"number\" && Number.isFinite(res.status) ? res.status : null"
+        ));
         // The raw workerd outcome is forwarded, not remapped.
         assert!(TAIL_WORKER_JS.contains("outcome: String(ev.outcome || \"\")"));
     }
 
     #[test]
     fn tail_js_tags_cron_invocations() {
-        // Scheduled events have no request; they are detected by
-        // `scheduledTime` and every record of the run is kind "cron".
-        assert!(TAIL_WORKER_JS.contains("typeof info.scheduledTime === \"number\""));
-        assert!(TAIL_WORKER_JS.contains("kind: sch ? \"cron\" : \"outcome\""));
+        // Scheduled events are identified by their cron spec; every
+        // record of the run is kind "cron". Bare `scheduledTime` without
+        // a cron string is an alarm, not cron history.
+        assert!(TAIL_WORKER_JS.contains("typeof info.cron === \"string\""));
+        assert!(TAIL_WORKER_JS.contains("kind: cronRun ? \"cron\" : \"outcome\""));
         assert!(TAIL_WORKER_JS.contains("info.cron"));
+        // The pinned runtime dispatches cron over a service binding, so
+        // the event carries no spec: classify it as cron but never
+        // invent a run line for it.
+        assert!(TAIL_WORKER_JS.contains("if (info.rpcMethod === \"scheduled\") return \"cron\";"));
+        assert!(TAIL_WORKER_JS
+            .contains("const cronRun = trigger === \"cron\" && typeof info.cron === \"string\";"));
     }
 
     #[test]
     fn tail_js_enforces_observability() {
         // CF `[observability]` — head sampling is per-INVOCATION (`ev`
         // granularity): a dropped `ev` loses all of its records. The
-        // `invocation_logs` gate only suppresses the outcome record.
+        // `invocation_logs` gates non-cron outcome records.
         assert!(TAIL_WORKER_JS.contains("function keep(ev, rate)"));
         assert!(TAIL_WORKER_JS.contains("fnv1a"));
         assert!(TAIL_WORKER_JS.contains("JSON.parse(env.OBS || \"{}\")"));
         assert!(TAIL_WORKER_JS.contains("if (!keep(ev, rate)) continue;"));
-        assert!(TAIL_WORKER_JS.contains("if ((il || sch) && records.length < MAX_RECORDS)"));
+        assert!(TAIL_WORKER_JS.contains("if ((il || cronRun) && records.length < MAX_RECORDS)"));
     }
 }
