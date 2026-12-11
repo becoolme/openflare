@@ -944,6 +944,105 @@ fn replaced_bak_rotates_generations_across_back_to_back_replaces() {
     let _ = std::fs::remove_dir_all(&tmp);
 }
 
+/// A pre-rotation `<uniqueKey>.replaced-bak` dir is the only copy of
+/// the dir an older build swapped out. The first rotated replace must
+/// not delete it (the pre-fix `remove_dir_all(&backup)` shape), and an
+/// immediate `allow_replace` retry must not delete the first rotated
+/// generation either: after the first restore the dir is the
+/// byte-identical snapshot product, so the retry replaces an Intact
+/// dir. Keeping the newest two generations then rotates the legacy
+/// shape out as the oldest generation.
+#[test]
+fn allow_replace_retry_keeps_legacy_and_first_rotated_backup() {
+    let (tmp, class_dir, store, plc, sc) = snap_fixture("bak-retry");
+    std::fs::create_dir_all(&class_dir).unwrap();
+    write_and_close(&class_dir, "o1.sqlite", 1);
+    let r = take_snapshot(&tmp, &store, &plc, &sc);
+
+    // The single-generation backup an older build left behind.
+    let legacy = sibling(&class_dir, of_host::do_placement::REPLACED_BAK_SUFFIX);
+    std::fs::create_dir_all(&legacy).unwrap();
+    std::fs::write(legacy.join("o1.sqlite"), b"legacy-original").unwrap();
+    let db_len = std::fs::metadata(class_dir.join("o1.sqlite"))
+        .unwrap()
+        .len() as usize;
+    let assert_backup_names = |dirs: &[PathBuf]| {
+        for p in dirs {
+            let name = p.file_name().unwrap().to_string_lossy().into_owned();
+            assert_eq!(
+                of_host::do_placement::lease_entry_class_key(&name),
+                sc.class_key.as_str(),
+                "backup generation must map back to its class: {name}"
+            );
+            if p != &legacy {
+                let generation = name
+                    .strip_prefix(&format!(
+                        "{}{}.",
+                        sc.class_key,
+                        of_host::do_placement::REPLACED_BAK_SUFFIX
+                    ))
+                    .unwrap_or_else(|| panic!("rotated backup lacks generation prefix: {name}"));
+                let (epoch, ms) = generation
+                    .split_once('-')
+                    .unwrap_or_else(|| panic!("rotated backup lacks epoch-ms label: {name}"));
+                assert!(
+                    !epoch.is_empty()
+                        && epoch.bytes().all(|b| b.is_ascii_digit())
+                        && !ms.is_empty()
+                        && ms.bytes().all(|b| b.is_ascii_digit()),
+                    "rotated backup carries a numeric epoch-ms generation: {name}"
+                );
+            }
+        }
+    };
+
+    // First replace: the class dir is damaged (same length, not a
+    // SQLite file), so restore swaps it out under `allow_replace`.
+    let mut damaged = vec![0xa5u8; db_len];
+    damaged[..5].copy_from_slice(b"first");
+    std::fs::write(class_dir.join("o1.sqlite"), &damaged).unwrap();
+    assert!(restore_snapshot(&store, &r, &sc, true, None).unwrap());
+    assert_eq!(read_val(&class_dir, "o1.sqlite"), 1);
+    assert_eq!(
+        std::fs::read(legacy.join("o1.sqlite")).unwrap(),
+        b"legacy-original".as_slice(),
+        "first rotated replace deleted the legacy backup"
+    );
+    let backups = backup_dirs(&class_dir);
+    assert_eq!(backups.len(), 2, "legacy plus the first rotated generation");
+    assert_backup_names(&backups);
+
+    // Back-to-back retry with no further damage: the restored dir is
+    // Intact, and `allow_replace` replaces it again. The first
+    // swapped-out dir must survive this second replace.
+    assert!(restore_snapshot(&store, &r, &sc, true, None).unwrap());
+    assert_eq!(read_val(&class_dir, "o1.sqlite"), 1);
+    let backups = backup_dirs(&class_dir);
+    assert_eq!(backups.len(), 2, "only the newest two generations are kept");
+    assert_backup_names(&backups);
+    let first = backups
+        .iter()
+        .find(|p| {
+            std::fs::read(p.join("o1.sqlite"))
+                .map(|b| b.starts_with(b"first"))
+                .unwrap_or(false)
+        })
+        .expect("first swapped-out dir was deleted by the retry");
+    let first_bytes = std::fs::read(first.join("o1.sqlite")).unwrap();
+    assert_eq!(&first_bytes[..5], b"first");
+    let retained = backups.iter().find(|p| *p != first).unwrap();
+    assert_eq!(
+        read_val(retained, "o1.sqlite"),
+        1,
+        "the retry backup holds the intact snapshot product"
+    );
+    assert!(
+        !legacy.exists(),
+        "the legacy shape is the oldest generation and rotates out at keep=2"
+    );
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
 /// Files outside the manifest (live `-wal`, new object) keep winning
 /// even when a manifest DB is byte-different.
 #[test]
