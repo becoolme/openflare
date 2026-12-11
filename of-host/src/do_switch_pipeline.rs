@@ -688,6 +688,43 @@ fn phase_one(
                     e
                 })
             };
+            // #436: on a carried (same-epoch) switch the replace
+            // below must not strand the carried tail's unshipped
+            // frames (last-tick-window commits + queued backlog —
+            // the replay adopts only chains already uploaded; only
+            // the departing-Final path flushed first). `pre_place`
+            // runs inside `restore_snapshot` only when a replace is
+            // actually imminent, so a Live/Newer dir that wins pays
+            // no flush. Flush BEFORE the marker: an undrainable tail
+            // fails the restore closed with the dir untouched, and
+            // a marker failure after a successful flush leaves the
+            // shipped segments harmlessly adoptable on the retry.
+            let carried = out.carried;
+            let wal = snap.wal;
+            let pre_place = move || -> std::io::Result<()> {
+                if carried {
+                    if let Some(wal) = wal {
+                        if !wal.flush_before_replace(scope) {
+                            crate::metrics::registry().inc(
+                                "of_host_do_wal_carried_flush_incomplete_total",
+                                &[("tenant", tenant)],
+                                1.0,
+                            );
+                            tracing::error!(
+                                tenant = %tenant,
+                                class = %scope.class_key,
+                                "do carried wal tail flush incomplete before dir replace; \
+                                 refusing to replace (fail closed)"
+                            );
+                            return Err(std::io::Error::new(
+                                std::io::ErrorKind::InvalidData,
+                                "carried wal tail flush incomplete before replace",
+                            ));
+                        }
+                    }
+                }
+                mark()
+            };
             let unit_t0 = Instant::now();
             let (res, _el) = timed(tenant, "restore_read", || {
                 crate::do_snapshot::restore_snapshot(
@@ -697,7 +734,7 @@ fn phase_one(
                     allow_replace,
                     snap.wal
                         .is_some()
-                        .then_some(&mark as &dyn Fn() -> std::io::Result<()>),
+                        .then_some(&pre_place as &dyn Fn() -> std::io::Result<()>),
                 )
             });
             match res {
@@ -3620,6 +3657,184 @@ mod tests {
         assert!(
             !crate::do_snapshot::sibling_replay_pending_file(&fx.scope).exists(),
             "replay finished, marker cleared"
+        );
+    }
+
+    /// #436 fixture: baseline 'a' (seq 42) + shipped tail 'b', then a
+    /// last commit 'c' whose segment is CUT but never uploaded — store
+    /// puts are held back for that tick, so the segment sits in the
+    /// carried tail's queue (the only surviving copy once the writer
+    /// exits). The writer then exits cleanly (the `-wal` is folded
+    /// away) and the main db file is damaged, so the switch's restore
+    /// classifies the dir Corrupt and replaces it from the baseline.
+    fn b1_fixture_backlog(tag: &str) -> B1Fx {
+        let dir = pipe_dir(tag);
+        let tenant_dir = dir.join("do-t");
+        let ck = "f".repeat(64);
+        let class_dir = tenant_dir.join("w").join(&ck);
+        std::fs::create_dir_all(&class_dir).unwrap();
+        let conn = mk_db(&class_dir, "obj1");
+        put(&conn, "a", "1");
+        let store = std::sync::Arc::new(of_objstore::MemoryStore::new());
+        let dyn_store: std::sync::Arc<dyn ObjectStore> = store.clone();
+        let placement = crate::do_placement_store::ManifestDoPlacement::new(
+            dyn_store.clone(),
+            "cell-a",
+            60_000,
+            1_000,
+        );
+        let wal = crate::do_wal::DoWalReplicator::new(
+            wal_cfg(),
+            dyn_store.clone(),
+            dir.join("wtmp"),
+            std::sync::Arc::new(|| 1_000_000u64),
+        );
+        let scope = PlacementScope {
+            tenant: "t".into(),
+            worker: "w".into(),
+            class_key: ck.clone(),
+            class_dir: class_dir.clone(),
+        };
+        let epoch = placement.acquire(&scope).unwrap().epoch;
+        wal.start(&scope, epoch.0, 0);
+        wal.tick(&ck);
+        wal.on_snapshot_begin(&ck, 42);
+        crate::do_snapshot::upload_snapshot(
+            &dyn_store,
+            &placement,
+            &scope,
+            epoch,
+            42,
+            &dir.join("snap-tmp"),
+            crate::do_placement_store::SnapKind::Periodic,
+            Some(&|| wal.on_snapshot_image_taken(&ck, 42)),
+        )
+        .unwrap();
+        wal.on_snapshot_committed(&ck, 42);
+        put(&conn, "b", "2");
+        wal.tick(&ck);
+        wal.tick(&ck);
+        placement.claim_writer(&scope, epoch).unwrap();
+        // Hold store puts back: the 'c' commit is parsed and cut by
+        // the tick, but its segment upload fails and stays queued in
+        // the carried tail.
+        store.inject_put_failures(
+            (0..8)
+                .map(|_| of_objstore::StoreError::unavailable(true, "held"))
+                .collect(),
+        );
+        put(&conn, "c", "3");
+        wal.tick(&ck);
+        // Writer exits: clean close folds the `-wal` away (the
+        // surviving copy of 'c' is the tail queue), then the main db
+        // is damaged — the Corrupt verdict the switch must survive.
+        conn.close().ok();
+        let _ = std::fs::remove_file(class_dir.join("obj1.sqlite-wal"));
+        let _ = std::fs::remove_file(class_dir.join("obj1.sqlite-shm"));
+        let db = class_dir.join("obj1.sqlite");
+        let len = std::fs::metadata(&db).unwrap().len() as usize;
+        std::fs::write(&db, vec![0xa5u8; len]).unwrap();
+        B1Fx {
+            tenant_dir,
+            scope,
+            epoch,
+            store,
+            dyn_store,
+            placement,
+            wal,
+        }
+    }
+
+    fn shipped_segs(fx: &B1Fx) -> usize {
+        // Segments under the seq-42 label only (a seq-0 pre-anchor
+        // segment also exists and is never adoptable).
+        fx.store
+            .keys()
+            .into_iter()
+            .filter(|k| {
+                k.contains("/wal/obj1/") && k.contains("/000000000000002a/") && k.ends_with(".seg")
+            })
+            .count()
+    }
+
+    /// #436: on a carried (same-epoch) switch, replacing a Corrupt dir
+    /// must not strand the carried tail's queued backlog — the tail
+    /// flushes (bounded) BEFORE the replace, so the replay adopts the
+    /// last committed row. Pre-fix: the replace + replay shipped
+    /// chains only, and 'c' was silently lost.
+    #[test]
+    fn carried_switch_flushes_queued_tail_before_corrupt_replace() {
+        let fx = b1_fixture_backlog("436-flush");
+        assert_eq!(
+            shipped_segs(&fx),
+            1,
+            "precondition: only 'b' shipped; 'c' is queued in the tail"
+        );
+        // The store recovers before the switch runs.
+        fx.store.inject_put_failures(vec![]);
+        let ins = vec![PipeIn {
+            scope: fx.scope.clone(),
+            carry: Carry::Lease(fx.epoch),
+            transfer_src: None,
+        }];
+        let out = run(&b1_deps(&fx, cfg(4)), &ins);
+        assert!(out[0].result.is_ok(), "carried switch: {:?}", out[0].result);
+        let db = fx.scope.class_dir.join("obj1.sqlite");
+        assert_eq!(get_val(&db, "a").as_deref(), Some("1"), "baseline restored");
+        assert_eq!(
+            get_val(&db, "b").as_deref(),
+            Some("2"),
+            "shipped tail replayed"
+        );
+        assert_eq!(
+            get_val(&db, "c").as_deref(),
+            Some("3"),
+            "queued tail flushed before the replace — last committed row present"
+        );
+        assert_eq!(backup_dirs(&fx).len(), 1, "the Corrupt replace happened");
+    }
+
+    /// #436 fail-closed arm: if the carried tail cannot drain before
+    /// the replace (puts still held), the switch must refuse BEFORE
+    /// touching the dir — never replace-then-lose. Once the store
+    /// recovers, the retry flushes and converges with 'c' present.
+    #[test]
+    fn carried_switch_fails_closed_when_queued_tail_cannot_drain() {
+        let fx = b1_fixture_backlog("436-held");
+        let db = fx.scope.class_dir.join("obj1.sqlite");
+        let damaged = std::fs::read(&db).unwrap();
+        // Keep the puts held through the switch attempt.
+        fx.store.inject_put_failures(
+            (0..16)
+                .map(|_| of_objstore::StoreError::unavailable(true, "held"))
+                .collect(),
+        );
+        let ins = vec![PipeIn {
+            scope: fx.scope.clone(),
+            carry: Carry::Lease(fx.epoch),
+            transfer_src: None,
+        }];
+        let out1 = run(&b1_deps(&fx, cfg(4)), &ins);
+        assert!(
+            matches!(out1[0].result, Err(PipeFail::Restore(_))),
+            "undrainable carried tail must fail the replace closed: {:?}",
+            out1[0].result
+        );
+        assert_eq!(
+            std::fs::read(&db).unwrap(),
+            damaged,
+            "fail closed: the local dir is untouched (no replace)"
+        );
+        assert!(backup_dirs(&fx).is_empty(), "no replace happened");
+        assert!(!sib(&fx, ".restore-tmp").exists(), "stage cleaned");
+
+        fx.store.inject_put_failures(vec![]);
+        let out2 = run(&b1_deps(&fx, cfg(4)), &ins);
+        assert!(out2[0].result.is_ok(), "retry: {:?}", out2[0].result);
+        assert_eq!(
+            get_val(&db, "c").as_deref(),
+            Some("3"),
+            "retry flushes the queue and replays it — no silent loss"
         );
     }
 
