@@ -442,6 +442,7 @@ fn desired_ack_fixture() {
             browser_run: false,
             container_volume_backup: false,
             container_exec: false,
+            container_stopped_state: false,
         }),
     };
     check(

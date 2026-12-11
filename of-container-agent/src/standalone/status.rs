@@ -45,6 +45,11 @@ pub struct ContainerStatus {
     pub deployment_id: String,
     pub desired_replicas: u32,
     pub ready_replicas: u32,
+    /// True while the desired spec carries `stopped: true`: the runner
+    /// holds every replica stopped and reports no instances. Omitted
+    /// while false.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub stopped: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
     pub instances: Vec<InstanceStatus>,
@@ -124,6 +129,7 @@ mod tests {
                 deployment_id: "d1".into(),
                 desired_replicas: 1,
                 ready_replicas: 0,
+                stopped: false,
                 error: None,
                 instances: vec![],
                 public_tcp: vec![],

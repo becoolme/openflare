@@ -410,6 +410,18 @@ pub struct StandaloneContainerDesired {
     /// Mount the image root filesystem read-only.
     #[serde(default, skip_serializing_if = "is_false")]
     pub readonly_rootfs: bool,
+    /// Stopped desired state: the runner converges every replica to
+    /// stopped and starts no replacements, while the container (and
+    /// its volumes) stays present in desired state. This is distinct
+    /// from disappearance, which removes the instances as teardown.
+    /// Routes may remain configured but have no ready backend;
+    /// `publicTcp` exposures are not rendered as active listeners
+    /// while stopped. Omitted while false so snapshots stay
+    /// byte-identical; old cells reject the field
+    /// (`deny_unknown_fields`, fail closed), so the plane only
+    /// renders it onto cells claiming `containerStoppedState`.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub stopped: bool,
 }
 
 fn is_false(value: &bool) -> bool {
