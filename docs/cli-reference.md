@@ -80,7 +80,7 @@ _`cargo run -p of-local --bin of -- __catalog --markdown` and replace this block
 | `of d1 query` | `--command <value>` `--database-id <value>` `--file <value>` `--params <value>` `--profile <value>` `--sql <value>` `--wait-ms <value>` (default: `10000`) |
 | `of d1 stats` | `--database-id <value>` `--profile <value>` |
 | `of d1 time-travel` (destructive) | `--at <value>` `--bookmark <value>` `--database-id <value>` `--dry-run` `--profile <value>` `--timestamp <value>` `--wait-ms <value>` (default: `10000`) `--yes` |
-| `of delete` (destructive) | `--profile <value>` `--worker <value>` `--yes` |
+| `of delete` (destructive) | `--profile <value>` `--root <value>` `--worker <value>` `--yes` |
 | `of deploy` | `--cell <value>` `--config-sandbox <node\|worker>` (default: `node`) `--dry-run` `--env <value>` `--json` `--name <value>` `--preview` `--profile <value>` `--root <value>` `--secrets-file <value>` `--site <value>` `--tag <value>` `--team <value>` `--token-file <value>` `--url <value>` `--var <value>` |
 | `of dev` | `--allow-unpinned-workerd` `--env <value>` `--facade-dist <value>` `--listen <value>` `--no-color` `--no-logs` `--no-watch` `--of-host-bin <value>` `--of-provider-bin <value>` `--of-sql-bin <value>` `--stub` `--verbose` `--workerd <value>` |
 | `of do-failover-fence` | `--class <value>` `--expect-epoch <value>` `--reserved-for <value>` `--root <value>` `--tenant <value>` `--worker <value>` |
@@ -330,6 +330,8 @@ endpoint.
 Control-plane `status --worker` returns the plane worker detail document, including worker metadata, active version, versions, vars keys/values, secret keys, and hostnames. Secret values are never included.
 
 Control-plane `delete` deletes the worker through the plane and publishes the cell so traffic stops converging to it. The plane rejects deletion when the worker is still referenced as a tail consumer, workflow target, or Durable Object transfer source.
+
+Standalone `delete --root <dir> --worker <name>` deletes the worker from the local root: it stops being served and the signed desired document tombstones every Durable Object class key any of its versions ever served, so the host sweep purges exactly those storage directories. This is the purge path after renaming a standalone worker (deploying under a new name mints a new worker id and fresh class keys; the old name's directories are otherwise orphaned forever). It fails closed when the worker does not exist or another worker still references it.
 
 Control-plane `logs` returns the bounded plane log snapshot for one worker; `--follow`, `--since`, and `--level` are not supported yet because the plane exposes query snapshots rather than a streaming tail API.
 

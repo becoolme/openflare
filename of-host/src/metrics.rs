@@ -141,7 +141,11 @@ fn declare_all(r: &Registry) {
     );
     r.declare_counter(
         "of_host_ws_session_end_total",
-        "Ended WebSocket sessions by reason (closed, idle_timeout, max_duration, error).",
+        "Ended WebSocket sessions by reason (closed, idle_timeout, max_duration, going_away, error).",
+    );
+    r.declare_counter(
+        "of_host_ws_force_closed_total",
+        "WebSocket sessions force-closed with 1001 going away by a serialized DO switch drain (they never count toward that drain's idle wait).",
     );
     r.declare_gauge(
         "of_host_ws_active_sessions",
@@ -415,11 +419,11 @@ fn declare_all(r: &Registry) {
     );
     // MIG-17: per-op placement/restore latency inside the launch
     // pipeline — {op} is acquire | release | renew | claim |
-    // restore_read | record_read. Covers both the pipeline threads
-    // and the actor-side renew/release paths.
+    // claim_rollback | restore_read | record_read. Covers both the
+    // pipeline threads and the actor-side renew/release paths.
     r.declare_histogram(
         "of_host_do_placement_op_seconds",
-        "DO placement pipeline operation duration (acquire|release|renew|claim|restore_read|record_read).",
+        "DO placement pipeline operation duration (acquire|release|renew|claim|claim_rollback|restore_read|record_read).",
         DURATION_BUCKETS,
     );
     r.declare_counter(
@@ -537,7 +541,7 @@ fn declare_all(r: &Registry) {
     );
     r.declare_counter(
         "of_host_do_restore_local_corrupt_total",
-        "Local DO class dirs proven damaged (missing file, zero-length or integrity-failed database) — replaced by restore, old dir kept as .replaced-bak.",
+        "Local DO class dirs proven damaged (missing file, zero-length or integrity-failed database) — replaced by restore, old dir kept as a rotated .replaced-bak generation.",
     );
     r.declare_counter(
         "of_host_do_restore_local_newer_total",
@@ -549,7 +553,7 @@ fn declare_all(r: &Registry) {
     );
     r.declare_counter(
         "of_host_do_writer_claim_total",
-        "DO writer-epoch claims by outcome.",
+        "DO writer-epoch claims by outcome (ok|failed, plus rolled-back|rollback-failed for a refused phase-2 set).",
     );
     r.declare_counter(
         "of_host_do_cleanup_failures_total",

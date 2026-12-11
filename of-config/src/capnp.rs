@@ -979,8 +979,10 @@ pub fn render_tenant_config(input: &TenantRenderInput<'_>) -> Result<RenderedCon
                 capnp_text(&worker_service_name(&worker.worker_id)),
                 capnp_text(crate::waituntil::PROBE_ENTRYPOINT),
             ));
-            wu_names.push(bname);
+            wu_names.push((bname, worker.worker_id.clone()));
         }
+        let do_token =
+            crate::waituntil::do_usage_token(&input.params.wfop_pepper, &input.tenant.tenant_id);
         out.push_str(&format!(
             "    (name = {}, worker = (\n      compatibilityDate = {},\n{}      modules = [\n        (name = {}, esModule = {}),\n      ],\n      bindings = [\n{}      ],\n      globalOutbound = (name = {}, entrypoint = {}),\n    )),\n",
             capnp_text(crate::waituntil::PROBE_SERVICE),
@@ -995,7 +997,7 @@ pub fn render_tenant_config(input: &TenantRenderInput<'_>) -> Result<RenderedCon
                 (input.tenant.workers.len() as u32 * 2).max(16),
             ),
             capnp_text(crate::waituntil::PROBE_MODULE),
-            capnp_text(&crate::waituntil::probe_js(&wu_names)),
+            capnp_text(&crate::waituntil::probe_js_for(&wu_names, &do_token)),
             wu_bindings,
             capnp_text(&input.params.deny_outbound.service),
             capnp_text(&input.params.deny_outbound.entrypoint),
@@ -1538,8 +1540,12 @@ fn emit_tenant_worker(
     // a skipped worker, never a poisoned sibling).
     // The wrapper is also the `ctx.cache` injection point, so emit it when
     // any worker enables caching even if this host has no waitUntil probe.
-    let wu_wrap =
-        !input.params.waituntil_socket.is_empty() || input.tenant.workers.iter().any(cache_enabled);
+    // #462: a worker declaring DO classes always gets the wrapper —
+    // its DO storage/request counters live there even when this host
+    // did not configure the waitUntil probe socket.
+    let wu_wrap = !input.params.waituntil_socket.is_empty()
+        || input.tenant.workers.iter().any(cache_enabled)
+        || !worker.durable_object_classes.is_empty();
     if wu_wrap {
         for m in &modules {
             if m.name() == crate::waituntil::ENTRY_MODULE
@@ -1547,35 +1553,62 @@ fn emit_tenant_worker(
             {
                 return Err(ConfigError::Identifier("waitUntilModule"));
             }
+            // #462: tenant code may not import the platform wrapper
+            // modules by name (that would expose the counters).
+            // A literal reference to either reserved module name in
+            // any module body fails the render closed.
+            if let Ok(bytes) = m.content_bytes() {
+                let hits_reserved =
+                    |needle: &[u8]| bytes.windows(needle.len()).any(|w| w == needle);
+                if hits_reserved(crate::waituntil::ENTRY_MODULE.as_bytes())
+                    || hits_reserved(crate::waituntil::PRELUDE_MODULE.as_bytes())
+                {
+                    return Err(ConfigError::Identifier("waitUntilModule"));
+                }
+            }
         }
     }
     out.push_str("      modules = [\n");
     if wu_wrap {
         // Locally-defined entrypoint classes whose constructor ctx may
         // see ctx.waitUntil: this worker's DO classes + the workflow
-        // classes DEFINED on it (W7: script_name resolution).
-        let mut wu_classes: Vec<String> = worker
+        // classes DEFINED on it (W7: script_name resolution). DO
+        // classes additionally carry #462 metering; workflow classes
+        // keep the legacy wrapping only.
+        let mut do_classes: Vec<String> = worker
             .durable_object_classes
             .iter()
             .map(|c| c.class_name.clone())
             .collect();
-        for (_, wf) in wf_targets(input, &worker.worker_id) {
-            wu_classes.push(wf.class_name.clone());
-        }
-        wu_classes.sort();
-        wu_classes.dedup();
-        if wu_classes
+        do_classes.sort();
+        do_classes.dedup();
+        let mut other_classes: Vec<String> = wf_targets(input, &worker.worker_id)
             .iter()
+            .map(|(_, wf)| wf.class_name.clone())
+            .collect();
+        other_classes.sort();
+        other_classes.dedup();
+        other_classes.retain(|c| !do_classes.contains(c));
+        if do_classes
+            .iter()
+            .chain(other_classes.iter())
             .any(|c| c == crate::waituntil::PROBE_ENTRYPOINT)
         {
             return Err(ConfigError::Identifier("waitUntilEntrypoint"));
         }
+        let do_token =
+            crate::waituntil::do_usage_token(&input.params.wfop_pepper, &input.tenant.tenant_id);
         out.push_str(&format!(
             "        (name = {}, esModule = {}),\n        (name = {}, esModule = {}),\n",
             capnp_text(crate::waituntil::ENTRY_MODULE),
-            capnp_text(&crate::waituntil::entry_js(&main, &wu_classes)),
+            capnp_text(&crate::waituntil::entry_js_do(
+                &main,
+                &do_classes,
+                &other_classes,
+                &do_token,
+            )),
             capnp_text(crate::waituntil::PRELUDE_MODULE),
-            capnp_text(crate::waituntil::PRELUDE_JS),
+            capnp_text(&crate::waituntil::prelude_js(&do_token)),
         ));
     }
     for module in modules {

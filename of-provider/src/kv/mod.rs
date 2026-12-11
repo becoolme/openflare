@@ -5,9 +5,12 @@
 //! - [`memory`]: deterministic in-memory provider (tests, single-node dev).
 //! - [`kvrocks`]: Redis-protocol backend for Kvrocks (value + metadata
 //!   envelope + sorted index, atomic via MULTI).
+//! - [`fs_index`]: ordered per-namespace key index backing the
+//!   filesystem backend's `list` and expiry sweep.
 
 pub mod frame;
 pub mod fs;
+mod fs_index;
 pub mod kvrocks;
 pub mod memory;
 

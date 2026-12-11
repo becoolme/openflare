@@ -669,6 +669,99 @@ fn dedup_prune_removes_expired_rows_in_bounded_batches() {
     assert_eq!(rows.iter().filter(|r| r.3 == 0).count(), 0, "{rows:?}");
 }
 
+/// Soak scale: `OF_SOAK_OPS` overrides the default iteration count
+/// (clamped by the caller to its meaningful minimum).
+fn soak_ops(default: i64) -> i64 {
+    std::env::var("OF_SOAK_OPS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(default)
+}
+
+/// Growth soak (#402, `_of_dedup` bound): a long stream of read-only
+/// deduped batches records no ledger rows and moves no commit position,
+/// and a seeded backlog of expired ledger rows drains to zero under
+/// subsequent committing writes (at the bounded per-commit prune rate),
+/// leaving exactly the fresh rows written since. The ledger therefore
+/// stays bounded by write traffic inside the retention window instead of
+/// growing with all traffic forever.
+#[test]
+#[ignore = "soak growth test; run with --ignored via scripts/soak.sh"]
+fn growth_soak_dedup_ledger_stays_bounded() {
+    let ops = soak_ops(1_500).clamp(300, 20_000);
+    let tmp = tempfile::tempdir().unwrap();
+    let e = open(&tmp);
+    batch(&e, &["CREATE TABLE t(a)"]).unwrap();
+    batch(&e, &["INSERT INTO t VALUES(1)"]).unwrap();
+    let lsn0 = e.commit_lsn();
+
+    // Read-only stream under dedup seqs: no ledger growth, no lsn drift.
+    let read_stmts = vec![stmt("SELECT COUNT(*) c FROM t")];
+    for seq in 0..ops {
+        let c = dedup_ctx(10_000 + seq as u64);
+        e.query_batch_sync(&read_stmts, &c, ResultsFormat::ArrayOfObjects)
+            .unwrap();
+    }
+    assert_eq!(
+        e.commit_lsn(),
+        lsn0,
+        "read-only batches moved the commit position"
+    );
+    println!(
+        "OF_SOAK_SAMPLE {{\"metric\":\"of_sql_dedup_readonly_lsn_delta\",\"value\":{},\"max\":0,\"round\":0}}",
+        e.commit_lsn() - lsn0
+    );
+    drop(e);
+    assert_eq!(
+        raw_dedup_rows(&tmp).len(),
+        0,
+        "read-only batches wrote ledger rows"
+    );
+
+    // Seed an expired backlog directly (the authorizer blocks this
+    // through the engine), then commit fresh writes until it drains.
+    let expired_total = ops;
+    {
+        let mut conn = rusqlite::Connection::open(tmp.path().join("db.sqlite")).unwrap();
+        let tx = conn.transaction().unwrap();
+        for i in 0..expired_total {
+            tx.execute(
+                "INSERT INTO _of_dedup(epoch,seq,result_json,req_sha,committed_at) VALUES(1,?1,'[]','',0)",
+                (900_000 + i,),
+            )
+            .unwrap();
+        }
+        tx.commit().unwrap();
+    }
+    let e = open(&tmp);
+    // One fresh committing write per seeded row is far more than the
+    // bounded prune needs (256/commit) to drain the whole backlog.
+    for seq in 0..ops {
+        e.query_batch_sync(
+            &[stmt("INSERT INTO t VALUES(2)")],
+            &dedup_ctx(20_000 + seq as u64),
+            ResultsFormat::ArrayOfObjects,
+        )
+        .unwrap();
+    }
+    drop(e);
+    let rows = raw_dedup_rows(&tmp);
+    let expired_left = rows.iter().filter(|r| r.3 == 0).count();
+    assert_eq!(expired_left, 0, "expired backlog did not drain: {rows:?}");
+    assert_eq!(
+        rows.len() as i64,
+        ops,
+        "ledger must hold exactly the fresh writes inside the retention window"
+    );
+    println!(
+        "OF_SOAK_SAMPLE {{\"metric\":\"of_sql_dedup_expired_rows\",\"value\":{expired_left},\"max\":0,\"round\":1}}"
+    );
+    println!(
+        "OF_SOAK_SAMPLE {{\"metric\":\"of_sql_dedup_rows_after_drain\",\"value\":{},\"max\":{ops},\"round\":1}}",
+        rows.len()
+    );
+}
+
 #[test]
 fn oversize_dedup_result_replays_fail_closed() {
     let tmp = tempfile::tempdir().unwrap();

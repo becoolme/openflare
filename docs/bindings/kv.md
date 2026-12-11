@@ -44,8 +44,23 @@ startup. With neither configured, KV operations fail closed with
 
 | Backend | Config | Notes |
 | --- | --- | --- |
-| Filesystem | `[kv] dir = "…"` | Layout `<dir>/<tenant>/<namespace>/<sha256(key)>`; `0700` directories, atomic writes; same keyset ordering and pagination as the in-memory implementation. |
+| Filesystem | `[kv] dir = "…"` | Layout `<dir>/<tenant>/<namespace>/<sha256(key)>`; `0700` directories, atomic writes; same keyset ordering and pagination as the in-memory implementation. A per-namespace ordered key index (`.index`) makes `list` an index range scan instead of a full directory scan, and a background sweep removes expired entries. |
 | Kvrocks | `[kvrocks] url` or `urlEnv` | Any Redis-protocol store; per-command and connect timeouts, one bounded read retry. |
+
+The filesystem backend keeps `<namespace>/.index`, a small SQLite
+database mapping each key to its expiry so `list` can seek to the
+requested `prefix`/cursor and stop after `limit` rows. It is derived
+from the entry files: a namespace written before the index existed (or
+whose index was deleted) is re-indexed on the next `list`, and that
+rebuild cost is paid once. An index stamped by a newer release's schema
+is refused rather than misread; delete the `.index` file to have it
+rebuilt. Expired entries are reclaimed by a background sweep
+(`[kv] sweepIntervalMs`, default 60000; `0` disables it) that removes at
+most `sweepBatch` expired entries per namespace per pass (default
+1024), so a namespace full of expired keys drains over several passes
+instead of blocking one request.
+`of_provider_kv_expiry_swept_total` counts reclaimed entries on the
+internal metrics listener.
 
 An in-memory provider (`of-provider/src/kv/memory.rs`) exists for unit
 and integration tests only — it is not selectable from the daemon

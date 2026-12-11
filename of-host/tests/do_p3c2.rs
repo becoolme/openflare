@@ -94,6 +94,55 @@ fn snapshot_upload_restore_roundtrip() {
     let _ = std::fs::remove_dir_all(&tmp);
 }
 
+/// A failed upload must not leak the staged full copy of the class.
+/// `seq` is `now_ms`, so every failed attempt stages under a fresh
+/// `snap-{class}-{seq}` name — without unconditional cleanup each
+/// failure leaves one more copy behind, fastest exactly when the disk
+/// is already filling up.
+#[test]
+fn failed_upload_leaves_no_staged_copy() {
+    let tmp = tmpdir("uploadfail");
+    let class_dir = tmp.join("class");
+    mk_sqlite(&class_dir, 11);
+    let mem = Arc::new(MemoryStore::new());
+    let store: Arc<dyn ObjectStore> = mem.clone();
+    let plc = Arc::new(ManifestDoPlacement::new(store.clone(), "c", 60_000, 5_000));
+    let sc = scope(class_dir.clone());
+    let lease = plc.acquire(&sc).unwrap();
+    let tmp_root = tmp.join("stage");
+    std::fs::create_dir_all(&tmp_root).unwrap();
+
+    for seq in 1..=2 {
+        // The store's next put fails — the payload upload aborts before
+        // the manifest/commit, mirroring a full or unreachable backend.
+        mem.inject_put_failures(vec![of_objstore::StoreError::unavailable(
+            false,
+            "injected put failure",
+        )]);
+        let r = upload_snapshot(
+            &store,
+            &plc,
+            &sc,
+            lease.epoch,
+            seq,
+            &tmp_root,
+            of_host::do_placement_store::SnapKind::Periodic,
+            None,
+        );
+        assert!(r.is_err(), "injected put failure must surface (seq {seq})");
+    }
+
+    let left: Vec<String> = std::fs::read_dir(&tmp_root)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    assert!(
+        left.is_empty(),
+        "failed uploads leaked staged copies: {left:?}"
+    );
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
 /// Corrupted snapshot object → restore fails closed, local data
 /// untouched (fail closed at integrity, never halfway).
 #[test]
@@ -171,7 +220,7 @@ fn zero_byte_local_sqlite_triggers_restore() {
     );
     assert_eq!(read_sqlite(&class_dir), 42);
     assert!(
-        tmp.join("class.replaced-bak").join("o1.sqlite").exists(),
+        only_backup(&class_dir).join("o1.sqlite").exists(),
         "the zero-byte dir is kept for recovery"
     );
     let _ = std::fs::remove_dir_all(&tmp);
@@ -337,6 +386,190 @@ fn cleanup_is_scoped_to_class_prefix() {
     let _ = std::fs::remove_dir_all(&tmp);
 }
 
+/// Issue #421: snapshot keys under `do/{key}/` for one class.
+fn snap_keys(store: &Arc<dyn ObjectStore>, class_key: &str) -> Vec<String> {
+    let page = of_objstore::block_on_store(store.list(&format!("do/{class_key}/"))).unwrap();
+    let mut keys: Vec<String> = page
+        .entries
+        .into_iter()
+        .map(|e| e.key)
+        .filter(|k| k.contains("/snap-"))
+        .collect();
+    keys.sort();
+    keys
+}
+
+/// Issue #421: after successful commits, snapshot objects older than
+/// the retained set (latest committed + previous committed) are
+/// deleted — at the same epoch and on prior epochs.
+#[test]
+fn snapshot_gc_after_commit_keeps_latest_and_previous_only() {
+    let tmp = tmpdir("snapgc");
+    let class_dir = tmp.join("class");
+    mk_sqlite(&class_dir, 1);
+    let store: Arc<dyn ObjectStore> = Arc::new(MemoryStore::new());
+    let a = Arc::new(ManifestDoPlacement::new(
+        store.clone(),
+        "cell-a",
+        60_000,
+        5_000,
+    ));
+    let sc = scope(class_dir.clone());
+    let lease = a.acquire(&sc).unwrap();
+    for seq in [101u64, 102, 103] {
+        upload_snapshot(
+            &store,
+            &a,
+            &sc,
+            lease.epoch,
+            seq,
+            &tmp.join("s"),
+            of_host::do_placement_store::SnapKind::Periodic,
+            None,
+        )
+        .unwrap();
+    }
+    let keys = snap_keys(&store, &sc.class_key);
+    assert!(
+        keys.iter().all(|k| !k.contains("snap-101")),
+        "oldest snapshot must be GC'd after the third commit: {keys:?}"
+    );
+    assert!(
+        keys.iter()
+            .any(|k| k.ends_with("snap-102.json") && k.contains("/1/")),
+        "previous committed snapshot retained: {keys:?}"
+    );
+    assert!(
+        keys.iter()
+            .any(|k| k.ends_with("snap-103.json") && k.contains("/1/")),
+        "latest committed snapshot retained: {keys:?}"
+    );
+    // The retained latest snapshot still restores.
+    std::fs::remove_dir_all(&class_dir).unwrap();
+    let r = a.snapshot_ref(&sc).unwrap().unwrap();
+    assert!(restore_snapshot(&store, &r, &sc, false, None).unwrap());
+    assert_eq!(read_sqlite(&class_dir), 1);
+
+    // Prior-epoch GC: fence epoch 1, epoch 2 commits its first
+    // snapshot — the epoch-1 snapshot before the previous committed
+    // one (102) is deleted, 103 (previous) and 104 (latest) remain.
+    let b = Arc::new(ManifestDoPlacement::new(
+        store.clone(),
+        "cell-b",
+        60_000,
+        5_000,
+    ));
+    a.fence(&sc, lease.epoch).unwrap();
+    let lease2 = b.acquire(&sc).unwrap();
+    assert_eq!(lease2.epoch.0, 2);
+    upload_snapshot(
+        &store,
+        &b,
+        &sc,
+        lease2.epoch,
+        104,
+        &tmp.join("s"),
+        of_host::do_placement_store::SnapKind::Periodic,
+        None,
+    )
+    .unwrap();
+    let keys = snap_keys(&store, &sc.class_key);
+    assert!(
+        keys.iter().all(|k| !k.contains("snap-102")),
+        "prior-epoch snapshot older than previous must be GC'd: {keys:?}"
+    );
+    assert!(
+        keys.iter()
+            .any(|k| k.ends_with("snap-103.json") && k.contains("/1/")),
+        "previous committed snapshot (prior epoch) retained: {keys:?}"
+    );
+    assert!(
+        keys.iter()
+            .any(|k| k.ends_with("snap-104.json") && k.contains("/2/")),
+        "latest committed snapshot (new epoch) retained: {keys:?}"
+    );
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+/// Issue #421: an upload whose commit failed (fenced uploader) lands
+/// orphan objects; the next successful commit removes them.
+#[test]
+fn snapshot_gc_removes_failed_upload_orphans_on_next_commit() {
+    let tmp = tmpdir("snapgc-orphan");
+    let class_dir = tmp.join("class");
+    mk_sqlite(&class_dir, 7);
+    let store: Arc<dyn ObjectStore> = Arc::new(MemoryStore::new());
+    let a = Arc::new(ManifestDoPlacement::new(
+        store.clone(),
+        "cell-a",
+        60_000,
+        5_000,
+    ));
+    let b = Arc::new(ManifestDoPlacement::new(
+        store.clone(),
+        "cell-b",
+        60_000,
+        5_000,
+    ));
+    let sc = scope(class_dir.clone());
+    let lease = a.acquire(&sc).unwrap();
+    upload_snapshot(
+        &store,
+        &a,
+        &sc,
+        lease.epoch,
+        201,
+        &tmp.join("s"),
+        of_host::do_placement_store::SnapKind::Periodic,
+        None,
+    )
+    .unwrap();
+    // Failed upload: b is not the holder, so the commit is fenced —
+    // but payload + manifest objects have already landed.
+    let r = upload_snapshot(
+        &store,
+        &b,
+        &sc,
+        lease.epoch,
+        202,
+        &tmp.join("s"),
+        of_host::do_placement_store::SnapKind::Periodic,
+        None,
+    );
+    assert!(matches!(r, Err(of_host::do_snapshot::DoSnapOp::Fenced)));
+    let keys = snap_keys(&store, &sc.class_key);
+    assert!(
+        keys.iter().any(|k| k.contains("snap-202")),
+        "precondition: failed upload left orphan objects: {keys:?}"
+    );
+    // Next successful commit by the holder.
+    upload_snapshot(
+        &store,
+        &a,
+        &sc,
+        lease.epoch,
+        203,
+        &tmp.join("s"),
+        of_host::do_placement_store::SnapKind::Periodic,
+        None,
+    )
+    .unwrap();
+    let keys = snap_keys(&store, &sc.class_key);
+    assert!(
+        keys.iter().all(|k| !k.contains("snap-202")),
+        "failed-upload orphans must be removed on next commit: {keys:?}"
+    );
+    assert!(
+        keys.iter().any(|k| k.ends_with("snap-201.json")),
+        "previous committed snapshot retained: {keys:?}"
+    );
+    assert!(
+        keys.iter().any(|k| k.ends_with("snap-203.json")),
+        "latest committed snapshot retained: {keys:?}"
+    );
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
 /// An object store that fails every call — a configured-but-dead
 /// backend. `acquire` MUST error AND `authoritative()` MUST be true:
 /// together they are the supervisor's "no lease, no workerd" gate.
@@ -464,6 +697,38 @@ fn sibling(class_dir: &std::path::Path, suffix: &str) -> PathBuf {
     PathBuf::from(s)
 }
 
+fn backup_dirs(class_dir: &std::path::Path) -> Vec<PathBuf> {
+    // Every fixture uses a fresh parent with exactly one class, while a
+    // few legacy tests deliberately use a shorter dir basename than the
+    // synthetic uniqueKey. Match the backup infix rather than assuming
+    // the basename here.
+    let mut out: Vec<PathBuf> = std::fs::read_dir(class_dir.parent().unwrap())
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .filter(|p| {
+            p.file_name()
+                .unwrap()
+                .to_string_lossy()
+                .contains(of_host::do_placement::REPLACED_BAK_SUFFIX)
+        })
+        .collect();
+    out.sort();
+    out
+}
+
+fn only_backup(class_dir: &std::path::Path) -> PathBuf {
+    let backups = backup_dirs(class_dir);
+    assert_eq!(backups.len(), 1, "expected exactly one backup generation");
+    backups.into_iter().next().unwrap()
+}
+
+fn assert_no_backup(class_dir: &std::path::Path) {
+    assert!(
+        backup_dirs(class_dir).is_empty(),
+        "no replace happened, so no backup generation exists"
+    );
+}
+
 fn assert_no_restore_tmp(class_dir: &std::path::Path) {
     assert!(
         !sibling(class_dir, ".restore-tmp").exists(),
@@ -498,7 +763,7 @@ fn clean_closed_newer_local_dir_is_not_rolled_back() {
         2,
         "post-snapshot write lost"
     );
-    assert!(!sibling(&class_dir, ".replaced-bak").exists());
+    assert_no_backup(&class_dir);
     assert_no_restore_tmp(&class_dir);
     // Idempotent across repeated switches.
     assert!(!restore_snapshot(&store, &r, &sc, false, None).unwrap());
@@ -562,13 +827,13 @@ fn identical_local_dir_is_noop() {
     let before = std::fs::read(class_dir.join("o1.sqlite")).unwrap();
     assert!(!restore_snapshot(&store, &r, &sc, false, None).unwrap());
     assert_eq!(std::fs::read(class_dir.join("o1.sqlite")).unwrap(), before);
-    assert!(!sibling(&class_dir, ".replaced-bak").exists());
+    assert_no_backup(&class_dir);
     assert_no_restore_tmp(&class_dir);
     let _ = std::fs::remove_dir_all(&tmp);
 }
 
 /// A DB whose pages are scrambled (same size, fails integrity_check)
-/// is damaged: restore, and keep the damaged dir as `.replaced-bak`.
+/// is damaged: restore, and keep the damaged dir as a rotated backup generation.
 #[test]
 fn integrity_failure_restores_and_keeps_backup() {
     let (tmp, class_dir, store, plc, sc) = snap_fixture("integ");
@@ -607,7 +872,7 @@ fn integrity_failure_restores_and_keeps_backup() {
 
     assert!(restore_snapshot(&store, &r, &sc, false, None).unwrap());
     assert_eq!(read_val(&class_dir, "o1.sqlite"), 7);
-    let bak = sibling(&class_dir, ".replaced-bak");
+    let bak = only_backup(&class_dir);
     assert_eq!(
         std::fs::read(bak.join("o1.sqlite")).unwrap(),
         bytes,
@@ -630,27 +895,94 @@ fn not_a_database_restores() {
     std::fs::write(class_dir.join("o1.sqlite"), vec![0xffu8; len]).unwrap();
     assert!(restore_snapshot(&store, &r, &sc, false, None).unwrap());
     assert_eq!(read_val(&class_dir, "o1.sqlite"), 3);
-    assert!(sibling(&class_dir, ".replaced-bak")
-        .join("o1.sqlite")
-        .exists());
+    assert!(only_backup(&class_dir).join("o1.sqlite").exists());
     let _ = std::fs::remove_dir_all(&tmp);
 }
 
-/// A manifest file missing from an otherwise identical dir is a
-/// partial (ghost) dir: restore, keep the backup.
+/// `wf_delete::reclaim_tenant` retires a workflow instance by
+/// unlinking its DB and both sidecars. Snapshot, commit a newer row to
+/// another DB, then reclaim one instance: that is a deletion, not
+/// damage. Restoring the snapshot would resurrect the retired instance
+/// and roll back the newer row.
 #[test]
-fn missing_manifest_file_restores_and_keeps_backup() {
+fn reclaimed_manifest_db_is_deleted_not_corrupt() {
+    let (tmp, class_dir, store, plc, sc) = snap_fixture("reclaim");
+    std::fs::create_dir_all(&class_dir).unwrap();
+    write_and_close(&class_dir, "o1.sqlite", 1);
+    write_and_close(&class_dir, "o2.sqlite", 2);
+    let r = take_snapshot(&tmp, &store, &plc, &sc);
+    write_and_close(&class_dir, "o1.sqlite", 9);
+    // Reclaim unlinks the DB and both SQLite sidecars; a missing sidecar
+    // simply means it was not present.
+    for name in ["o2.sqlite", "o2.sqlite-wal", "o2.sqlite-shm"] {
+        match std::fs::remove_file(class_dir.join(name)) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => panic!("remove {name}: {e}"),
+        }
+    }
+    assert!(
+        !listing(&class_dir)
+            .iter()
+            .any(|n| n.starts_with("o2.sqlite")),
+        "precondition: every file of the retired instance is gone"
+    );
+
+    assert!(
+        !restore_snapshot(&store, &r, &sc, false, None).unwrap(),
+        "a reclaimed instance must not roll the class back to the snapshot"
+    );
+    assert_eq!(
+        read_val(&class_dir, "o1.sqlite"),
+        9,
+        "post-snapshot write lost"
+    );
+    assert!(
+        !class_dir.join("o2.sqlite").exists(),
+        "the retired instance must stay deleted"
+    );
+    assert_no_backup(&class_dir);
+    assert_no_restore_tmp(&class_dir);
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+/// A partially removed instance (the DB is gone but a sidecar remains,
+/// as an interrupted unlink leaves it) is still damage: restore and
+/// keep the backup.
+#[test]
+fn partially_removed_manifest_db_restores_and_keeps_backup() {
     let (tmp, class_dir, store, plc, sc) = snap_fixture("miss");
     std::fs::create_dir_all(&class_dir).unwrap();
     write_and_close(&class_dir, "o1.sqlite", 1);
     write_and_close(&class_dir, "o2.sqlite", 2);
     let r = take_snapshot(&tmp, &store, &plc, &sc);
     std::fs::remove_file(class_dir.join("o2.sqlite")).unwrap();
+    // A `-wal` holding frames cannot belong to a cleanly retired
+    // instance (reclaim removes it too), so the unlink was partial.
+    std::fs::write(class_dir.join("o2.sqlite-wal"), vec![0x5au8; 128]).unwrap();
     assert!(restore_snapshot(&store, &r, &sc, false, None).unwrap());
     assert_eq!(read_val(&class_dir, "o2.sqlite"), 2);
-    assert!(sibling(&class_dir, ".replaced-bak")
-        .join("o1.sqlite")
-        .exists());
+    assert!(only_backup(&class_dir).join("o1.sqlite").exists());
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+/// A non-database manifest file missing from an otherwise identical
+/// dir is a partial (ghost) dir: restore, keep the backup. Only a
+/// retired SQLite DB has a legitimate reason to disappear.
+#[test]
+fn missing_non_db_manifest_file_restores_and_keeps_backup() {
+    let (tmp, class_dir, store, plc, sc) = snap_fixture("missnb");
+    std::fs::create_dir_all(&class_dir).unwrap();
+    write_and_close(&class_dir, "o1.sqlite", 1);
+    std::fs::write(class_dir.join("meta.bin"), b"manifest payload").unwrap();
+    let r = take_snapshot(&tmp, &store, &plc, &sc);
+    std::fs::remove_file(class_dir.join("meta.bin")).unwrap();
+    assert!(restore_snapshot(&store, &r, &sc, false, None).unwrap());
+    assert_eq!(
+        std::fs::read(class_dir.join("meta.bin")).unwrap(),
+        b"manifest payload"
+    );
+    assert!(only_backup(&class_dir).join("o1.sqlite").exists());
     let _ = std::fs::remove_dir_all(&tmp);
 }
 
@@ -670,33 +1002,164 @@ fn damaged_plus_newer_restores_and_backup_holds_newer_data() {
     assert!(restore_snapshot(&store, &r, &sc, false, None).unwrap());
     assert_eq!(read_val(&class_dir, "o1.sqlite"), 1);
     assert_eq!(read_val(&class_dir, "o2.sqlite"), 2);
-    let bak = sibling(&class_dir, ".replaced-bak");
+    let bak = only_backup(&class_dir);
     assert_eq!(read_val(&bak, "o1.sqlite"), 9);
     let _ = std::fs::remove_dir_all(&tmp);
 }
 
-/// One backup generation per class: a second replace overwrites the
-/// first backup instead of piling up copies.
+/// A second replace must not delete the first swapped-out dir: the
+/// backups rotate as generation-suffixed directories, so the original
+/// data remains recoverable after back-to-back restores.
 #[test]
-fn replaced_bak_keeps_one_generation() {
+fn replaced_bak_rotates_generations_across_back_to_back_replaces() {
     let (tmp, class_dir, store, plc, sc) = snap_fixture("onegen");
     std::fs::create_dir_all(&class_dir).unwrap();
     write_and_close(&class_dir, "o1.sqlite", 1);
     let r = take_snapshot(&tmp, &store, &plc, &sc);
+    let backup_prefix = format!(
+        "{}{}.",
+        class_dir.file_name().unwrap().to_string_lossy(),
+        of_host::do_placement::REPLACED_BAK_SUFFIX
+    );
+    let backup_dbs = |tmp: &std::path::Path| -> Vec<Vec<u8>> {
+        let mut entries: Vec<PathBuf> = std::fs::read_dir(tmp)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .filter(|p| {
+                p.file_name()
+                    .unwrap()
+                    .to_string_lossy()
+                    .starts_with(&backup_prefix)
+            })
+            .collect();
+        entries.sort();
+        entries
+            .into_iter()
+            .map(|p| std::fs::read(p.join("o1.sqlite")).unwrap())
+            .collect()
+    };
+    let db_len = std::fs::metadata(class_dir.join("o1.sqlite"))
+        .unwrap()
+        .len() as usize;
     for marker in [b"first".as_slice(), b"second".as_slice()] {
-        std::fs::write(class_dir.join("o1.sqlite"), b"").unwrap();
-        std::fs::write(class_dir.join("note"), marker).unwrap();
-        // `note` is outside the manifest → Live; force via allow_replace
-        // (the stale-epoch path shares the same swap + backup code).
+        // Same length as the manifest DB but not a SQLite file: Corrupt
+        // even though no file outside the manifest exists. `allow_replace`
+        // is still passed, matching the stale-epoch caller path.
+        let mut damaged = vec![0xa5u8; db_len];
+        damaged[..marker.len()].copy_from_slice(marker);
+        std::fs::write(class_dir.join("o1.sqlite"), &damaged).unwrap();
         assert!(restore_snapshot(&store, &r, &sc, true, None).unwrap());
-        let bak = sibling(&class_dir, ".replaced-bak");
-        assert_eq!(std::fs::read(bak.join("note")).unwrap(), marker);
     }
-    let entries: Vec<_> = listing(&tmp)
-        .into_iter()
-        .filter(|n| n.contains("replaced-bak"))
-        .collect();
-    assert_eq!(entries.len(), 1);
+    let backups = backup_dbs(&tmp);
+    assert_eq!(backups.len(), 2, "two newest generations are retained");
+    assert_eq!(&backups[0][..5], b"first", "first original dir lost");
+    assert_eq!(&backups[1][..6], b"second");
+    assert!(
+        listing(&tmp)
+            .iter()
+            .filter(|n| n.starts_with(&backup_prefix))
+            .all(|n| n[backup_prefix.len()..].contains('-')),
+        "new backups carry the .replaced-bak.<epoch>-<ms> generation suffix"
+    );
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+/// A pre-rotation `<uniqueKey>.replaced-bak` dir is the only copy of
+/// the dir an older build swapped out. The first rotated replace must
+/// not delete it (the pre-fix `remove_dir_all(&backup)` shape), and an
+/// immediate `allow_replace` retry must not delete the first rotated
+/// generation either: after the first restore the dir is the
+/// byte-identical snapshot product, so the retry replaces an Intact
+/// dir. Keeping the newest two generations then rotates the legacy
+/// shape out as the oldest generation.
+#[test]
+fn allow_replace_retry_keeps_legacy_and_first_rotated_backup() {
+    let (tmp, class_dir, store, plc, sc) = snap_fixture("bak-retry");
+    std::fs::create_dir_all(&class_dir).unwrap();
+    write_and_close(&class_dir, "o1.sqlite", 1);
+    let r = take_snapshot(&tmp, &store, &plc, &sc);
+
+    // The single-generation backup an older build left behind.
+    let legacy = sibling(&class_dir, of_host::do_placement::REPLACED_BAK_SUFFIX);
+    std::fs::create_dir_all(&legacy).unwrap();
+    std::fs::write(legacy.join("o1.sqlite"), b"legacy-original").unwrap();
+    let db_len = std::fs::metadata(class_dir.join("o1.sqlite"))
+        .unwrap()
+        .len() as usize;
+    let assert_backup_names = |dirs: &[PathBuf]| {
+        for p in dirs {
+            let name = p.file_name().unwrap().to_string_lossy().into_owned();
+            assert_eq!(
+                of_host::do_placement::lease_entry_class_key(&name),
+                sc.class_key.as_str(),
+                "backup generation must map back to its class: {name}"
+            );
+            if p != &legacy {
+                let generation = name
+                    .strip_prefix(&format!(
+                        "{}{}.",
+                        sc.class_key,
+                        of_host::do_placement::REPLACED_BAK_SUFFIX
+                    ))
+                    .unwrap_or_else(|| panic!("rotated backup lacks generation prefix: {name}"));
+                let (epoch, ms) = generation
+                    .split_once('-')
+                    .unwrap_or_else(|| panic!("rotated backup lacks epoch-ms label: {name}"));
+                assert!(
+                    !epoch.is_empty()
+                        && epoch.bytes().all(|b| b.is_ascii_digit())
+                        && !ms.is_empty()
+                        && ms.bytes().all(|b| b.is_ascii_digit()),
+                    "rotated backup carries a numeric epoch-ms generation: {name}"
+                );
+            }
+        }
+    };
+
+    // First replace: the class dir is damaged (same length, not a
+    // SQLite file), so restore swaps it out under `allow_replace`.
+    let mut damaged = vec![0xa5u8; db_len];
+    damaged[..5].copy_from_slice(b"first");
+    std::fs::write(class_dir.join("o1.sqlite"), &damaged).unwrap();
+    assert!(restore_snapshot(&store, &r, &sc, true, None).unwrap());
+    assert_eq!(read_val(&class_dir, "o1.sqlite"), 1);
+    assert_eq!(
+        std::fs::read(legacy.join("o1.sqlite")).unwrap(),
+        b"legacy-original".as_slice(),
+        "first rotated replace deleted the legacy backup"
+    );
+    let backups = backup_dirs(&class_dir);
+    assert_eq!(backups.len(), 2, "legacy plus the first rotated generation");
+    assert_backup_names(&backups);
+
+    // Back-to-back retry with no further damage: the restored dir is
+    // Intact, and `allow_replace` replaces it again. The first
+    // swapped-out dir must survive this second replace.
+    assert!(restore_snapshot(&store, &r, &sc, true, None).unwrap());
+    assert_eq!(read_val(&class_dir, "o1.sqlite"), 1);
+    let backups = backup_dirs(&class_dir);
+    assert_eq!(backups.len(), 2, "only the newest two generations are kept");
+    assert_backup_names(&backups);
+    let first = backups
+        .iter()
+        .find(|p| {
+            std::fs::read(p.join("o1.sqlite"))
+                .map(|b| b.starts_with(b"first"))
+                .unwrap_or(false)
+        })
+        .expect("first swapped-out dir was deleted by the retry");
+    let first_bytes = std::fs::read(first.join("o1.sqlite")).unwrap();
+    assert_eq!(&first_bytes[..5], b"first");
+    let retained = backups.iter().find(|p| *p != first).unwrap();
+    assert_eq!(
+        read_val(retained, "o1.sqlite"),
+        1,
+        "the retry backup holds the intact snapshot product"
+    );
+    assert!(
+        !legacy.exists(),
+        "the legacy shape is the oldest generation and rotates out at keep=2"
+    );
     let _ = std::fs::remove_dir_all(&tmp);
 }
 
@@ -730,7 +1193,7 @@ fn failed_restore_cleans_stage_and_preserves_local() {
     std::fs::write(class_dir.join("o1.sqlite"), b"").unwrap();
     assert!(restore_snapshot(&store, &r, &sc, false, None).is_err());
     assert_eq!(std::fs::read(class_dir.join("o1.sqlite")).unwrap(), b"");
-    assert!(!sibling(&class_dir, ".replaced-bak").exists());
+    assert_no_backup(&class_dir);
     assert_no_restore_tmp(&class_dir);
     let _ = std::fs::remove_dir_all(&tmp);
 }
