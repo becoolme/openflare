@@ -369,6 +369,12 @@ fn rewrite_request_target(mut head: RequestHead, target: &str) -> io::Result<Req
     raw.extend_from_slice(&head.raw[..first_space + 1]);
     raw.extend_from_slice(target.as_bytes());
     raw.extend_from_slice(&head.raw[second_space..]);
+    // `head_len` marks where the header block ends in `raw`; the target
+    // replacement changes the request line length, so shift it by the same
+    // delta or a longer target would turn header bytes into "body/pipelined"
+    // bytes for the single-request forwarder.
+    let old_target_len = second_space - first_space - 1;
+    head.head_len = head.head_len + target.len() - old_target_len;
     head.path = target.to_string();
     head.raw = raw;
     Ok(head)
@@ -1015,10 +1021,56 @@ mod tests {
         };
         let network = format!("of-{}", "a".repeat(64));
         let rewritten = rewrite_request_target(head, &format!("/networks/{network}")).unwrap();
+        // The header block still ends exactly before the trailing bytes, so a
+        // probe with no body is not mistaken for a pipelined request.
+        assert_eq!(rewritten.raw.len() - rewritten.head_len, 8);
+        assert!(rewritten.raw[..rewritten.head_len].ends_with(b"\r\n\r\n"));
         let text = String::from_utf8(rewritten.raw).unwrap();
         assert!(text.starts_with(&format!("GET /networks/{network} HTTP/1.1\r\n")));
         assert!(text.contains("X-Test: keep"));
         assert!(text.ends_with("trailing"));
+    }
+
+    #[tokio::test]
+    async fn rewritten_bridge_probe_forwards_as_single_request() {
+        let raw = b"GET /networks/bridge HTTP/1.1\r\nHost: docker\r\n\r\n";
+        let head = RequestHead {
+            method: "GET".to_string(),
+            path: "/networks/bridge".to_string(),
+            version: 1,
+            headers: vec![("Host".to_string(), "docker".to_string())],
+            head_len: raw.len(),
+            raw: raw.to_vec(),
+        };
+        let network = format!("of-{}", "b".repeat(64));
+        let head = rewrite_request_target(head, &format!("/networks/{network}")).unwrap();
+        let (mut client, mut client_peer) = UnixStream::pair().unwrap();
+        let (mut upstream, mut upstream_peer) = UnixStream::pair().unwrap();
+        let docker = tokio::spawn(async move {
+            let mut seen = Vec::new();
+            upstream_peer.read_to_end(&mut seen).await.unwrap();
+            let _ = upstream_peer
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}")
+                .await;
+            let _ = upstream_peer.shutdown().await;
+            seen
+        });
+        let workerd = tokio::spawn(async move {
+            let mut response = Vec::new();
+            client_peer.read_to_end(&mut response).await.unwrap();
+            response
+        });
+        forward_single_non_create_request(&mut client, &mut upstream, &head)
+            .await
+            .unwrap();
+        // Release both proxy ends so a rejected probe cannot hang the fakes.
+        drop(client);
+        drop(upstream);
+        let seen = String::from_utf8(docker.await.unwrap()).unwrap();
+        assert!(seen.starts_with(&format!("GET /networks/{network} HTTP/1.1\r\n")));
+        let response = String::from_utf8(workerd.await.unwrap()).unwrap();
+        assert!(response.starts_with("HTTP/1.1 200 OK"), "{response}");
+        assert!(!response.contains("pipelined"), "{response}");
     }
 
     async fn fake_control_list(
