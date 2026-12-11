@@ -1654,7 +1654,13 @@ pub fn validate_plane_observability(value: &serde_json::Value) -> Result<(), Str
     for key in object.keys() {
         if !matches!(
             key.as_str(),
-            "enabled" | "logsEnabled" | "headSamplingRatePpm" | "invocationLogs"
+            "enabled"
+                | "logsEnabled"
+                | "headSamplingRatePpm"
+                | "invocationLogs"
+                | "requestBodyCapture"
+                | "requestBodyMaxBytes"
+                | "requestBodyMaskContact"
         ) {
             return Err(format!("observability has unknown field '{key}'"));
         }
@@ -1662,6 +1668,22 @@ pub fn validate_plane_observability(value: &serde_json::Value) -> Result<(), Str
     for key in ["enabled", "logsEnabled", "invocationLogs"] {
         if !object.get(key).is_some_and(|v| v.is_boolean()) {
             return Err(format!("observability.{key} must be a boolean"));
+        }
+    }
+    // #478 capture keys are optional; validate only when present.
+    for key in ["requestBodyCapture", "requestBodyMaskContact"] {
+        if let Some(v) = object.get(key) {
+            if !v.is_boolean() {
+                return Err(format!("observability.{key} must be a boolean"));
+            }
+        }
+    }
+    if let Some(v) = object.get("requestBodyMaxBytes") {
+        let n = v
+            .as_u64()
+            .ok_or("observability.requestBodyMaxBytes must be an integer")?;
+        if !(1..=16384).contains(&n) {
+            return Err("observability.requestBodyMaxBytes must be in [1,16384]".into());
         }
     }
     let ppm = object

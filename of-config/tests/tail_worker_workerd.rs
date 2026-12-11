@@ -189,6 +189,10 @@ export class AlarmObject {
 export default {
   async fetch(req, env) {
     const url = new URL(req.url);
+    if (url.pathname === "/echo") {
+      // Echo the body back: the response proves what the tenant read.
+      return new Response(await req.text(), { status: 200 });
+    }
     if (url.pathname === "/scheduled") {
       const result = await env.TARGET.scheduled({
         cron: "*/5 * * * *",
@@ -218,7 +222,30 @@ export default {
 };
 "#;
 
+/// #478 carrier token shared by the producer's capture module and
+/// the tail worker's BODY_TOKEN binding in `config`.
+const BODY_TOKEN: &str = "probe-body-token";
+
 fn config(producer_port: u16, sink_port: u16) -> String {
+    // The producer runs behind the platform entry wrapper with
+    // request body capture enabled, exactly as the capnp renderer
+    // emits it (entry module first, then prelude, then capture).
+    let entry = of_config::waituntil::entry_js_do_body("producer.mjs", &[], &[], "", true);
+    let prelude = of_config::waituntil::PRELUDE_JS;
+    let reqbody = of_config::request_body::module_js(
+        &of_config::request_body::RequestBodyCapture {
+            max_bytes: 8192,
+            mask_contact: true,
+        },
+        BODY_TOKEN,
+    );
+    let producer_modules = format!(
+        "        (name = \"of-wu-entry.mjs\", esModule = \"{}\"),\n        (name = \"of-wu-prelude.mjs\", esModule = \"{}\"),\n        (name = \"of-reqbody.mjs\", esModule = \"{}\"),\n        (name = \"producer.mjs\", esModule = \"{}\"),\n",
+        capnp_text(&entry),
+        capnp_text(prelude),
+        capnp_text(&reqbody),
+        capnp_text(PRODUCER),
+    );
     format!(
         r#"using Workerd = import "/workerd/workerd.capnp";
 
@@ -227,8 +254,7 @@ const config :Workerd.Config = (
     (name = "producer", worker = (
       compatibilityDate = "2026-09-08",
       modules = [
-        (name = "producer.mjs", esModule = "{producer}"),
-      ],
+{producer_modules}      ],
       durableObjectNamespaces = [(className = "AlarmObject", uniqueKey = "of-tail-probe")],
       durableObjectStorage = (inMemory = void),
       bindings = [
@@ -255,6 +281,7 @@ const config :Workerd.Config = (
         (name = "TOKEN", text = "probe-token"),
         (name = "CELL_ID", text = "cell-a"),
         (name = "OBS", text = "{{}}"),
+        (name = "BODY_TOKEN", text = "{body_token}"),
       ],
     )),
     (name = "sink", worker = (
@@ -270,8 +297,9 @@ const config :Workerd.Config = (
   ],
 );
 "#,
-        producer = capnp_text(PRODUCER),
         target = capnp_text(TARGET),
+        producer_modules = producer_modules,
+        body_token = BODY_TOKEN,
         tail = capnp_text(of_config::logs::TAIL_WORKER_JS),
         sink = capnp_text(SINK),
     )
@@ -300,6 +328,37 @@ fn wait_for(sink_port: u16, what: &str, pred: impl Fn(&[Value]) -> bool) -> Vec<
         assert!(Instant::now() < deadline, "timed out waiting for {what}");
         std::thread::sleep(Duration::from_millis(100));
     }
+}
+
+/// One raw POST with a JSON body; returns (status, response body).
+fn http_post(port: u16, path: &str, body: &str) -> (u16, String) {
+    let mut stream = std::net::TcpStream::connect(("127.0.0.1", port)).expect("connect");
+    stream
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+    let req = format!(
+        "POST {path} HTTP/1.1\r\nhost: probe.local\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    stream.write_all(req.as_bytes()).expect("write request");
+    let mut buf = Vec::new();
+    let mut tmp = [0u8; 8192];
+    loop {
+        match stream.read(&mut tmp) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => buf.extend_from_slice(&tmp[..n]),
+        }
+    }
+    let text = String::from_utf8_lossy(&buf).to_string();
+    let status = text
+        .split_whitespace()
+        .nth(1)
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0);
+    // The response may be chunked by workerd; the echo handler's body
+    // has no chunk-size ambiguity for the assertions below because we
+    // search the whole payload rather than parsing framing.
+    (status, text)
 }
 
 fn by_trigger<'a>(records: &'a [Value], trigger: &str) -> Vec<&'a Value> {
@@ -450,5 +509,53 @@ fn tail_worker_enriches_real_workerd_trace_items() {
     assert!(
         ids.len() >= 3,
         "expected one id per invocation, got {ids:?}"
+    );
+
+    // #478: POST echo behind the entry wrapper. The tenant reads the
+    // full original body (echoed back raw), while the log record
+    // carries only the masked capture; the carrier console line never
+    // becomes a tenant log record and the raw secret reaches no sink
+    // record.
+    let original = r#"{"user":"john","password":"hunter2-secret-value","note":"hello"}"#;
+    let (_status, response) = http_post(producer_port, "/echo", original);
+    assert!(
+        response.contains("hunter2-secret-value"),
+        "tenant must still read the full original body; response: {response}\nworkerd log:\n{}",
+        world.output()
+    );
+    let seen = wait_for(sink_port, "the captured echo invocation", |records| {
+        records
+            .iter()
+            .any(|r| r.get("meta").and_then(|m| m.get("requestBody")).is_some())
+    });
+    let captured = seen
+        .iter()
+        .find(|r| {
+            r["meta"]["requestBody"]["body"]
+                .as_str()
+                .map(|b| b.contains("[REDACTED]"))
+                .unwrap_or(false)
+        })
+        .expect("outcome record with masked requestBody");
+    let rb = &captured["meta"]["requestBody"];
+    assert_eq!(captured["kind"], "outcome");
+    assert_eq!(captured["meta"]["method"], "POST");
+    assert_eq!(rb["contentType"], "application/json");
+    assert_eq!(rb["size"], original.len());
+    assert_eq!(rb["truncated"], false);
+    assert_eq!(rb["captured"], true);
+    assert_eq!(rb["masked"]["key"], 1);
+    assert_eq!(
+        rb["body"],
+        r#"{"user":"john","password":"[REDACTED]","note":"hello"}"#
+    );
+    let everything = serde_json::to_string(&seen).unwrap();
+    assert!(
+        !everything.contains("hunter2-secret-value"),
+        "raw body reached the sink: {everything}"
+    );
+    assert!(
+        !everything.contains("__ofRequestBody"),
+        "carrier token leaked into sink records: {everything}"
     );
 }

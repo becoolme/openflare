@@ -427,6 +427,52 @@ fn sanitize_json_attachment(
     }
 }
 
+/// Meta sanitize with the #478 carve-out: `meta.requestBody.body`
+/// is a masked capture bounded by the capture hard max (16 KiB), not
+/// the generic 2048-byte meta string cap. The body still gets secret
+/// redaction before truncation, and a record that is not
+/// `captured: true` never carries a body (or masked counts) out of
+/// the hub -- defense in depth behind the tail worker's own check.
+fn sanitize_meta_attachment(
+    value: &serde_json::Value,
+    secrets: &[String],
+) -> (serde_json::Value, bool) {
+    use serde_json::Value;
+    let mut value = value.clone();
+    let mut body: Option<String> = None;
+    let mut captured = false;
+    if let Value::Object(map) = &mut value {
+        if let Some(rb) = map.get_mut("requestBody") {
+            if let Value::Object(rb) = rb {
+                captured = rb.get("captured") == Some(&Value::Bool(true));
+                if captured {
+                    if let Some(Value::String(s)) = rb.get_mut("body") {
+                        body = Some(std::mem::take(s));
+                    }
+                } else {
+                    rb.remove("body");
+                    rb.remove("masked");
+                }
+            }
+        }
+    }
+    let (mut out, mut truncated) = sanitize_json_attachment(&value, secrets, 2048);
+    if captured {
+        if let Some(b) = body {
+            let mut b = redact(&strip_control_nul(&b), secrets);
+            if truncate_utf8(&mut b, of_config::request_body::HARD_MAX_BYTES as usize) {
+                truncated = true;
+            }
+            if let Value::Object(map) = &mut out {
+                if let Some(Value::Object(rb)) = map.get_mut("requestBody") {
+                    rb.insert("body".into(), Value::String(b));
+                }
+            }
+        }
+    }
+    (out, truncated)
+}
+
 fn object_attachment(value: Option<serde_json::Value>) -> Option<serde_json::Value> {
     value.filter(|v| v.is_object())
 }
@@ -695,7 +741,7 @@ impl LogHub {
         let mut msg = redact(&strip_control_nul(message), &secrets);
         let mut truncated = truncate_utf8(&mut msg, self.limits.message_bytes);
         let meta = meta.map(|v| {
-            let (v, t) = sanitize_json_attachment(&v, &secrets, 2048);
+            let (v, t) = sanitize_meta_attachment(&v, &secrets);
             truncated |= t;
             v
         });
@@ -1496,6 +1542,38 @@ mod tests {
         let attachment_len = serde_json::to_string(meta).unwrap().len()
             + serde_json::to_string(fields).unwrap().len();
         assert!(r.cost() >= r.message.len() + attachment_len + RECORD_OVERHEAD);
+    }
+
+    #[test]
+    fn request_body_capture_carve_out_bounds_and_gates_body() {
+        let h = LogHub::with_pepper(small(), "pep");
+        h.register_tenant(&["w1".into()], &["s3cr3t-value".into()]);
+        // Captured body longer than the generic 2048 meta cap survives
+        // (up to the capture hard max) and still gets secret redaction.
+        let body = format!("{} s3cr3t-value {}", "x".repeat(3000), "y".repeat(100));
+        let b = serde_json::to_vec(&serde_json::json!({"records":[
+            {"kind":"outcome","level":"info","message":"POST /","invocationId":"i1",
+             "meta":{"trigger":"fetch","requestBody":{"contentType":"application/json","size":3104,"truncated":false,"captured":true,"masked":{"key":1},"body":body}}},
+            {"kind":"outcome","level":"info","message":"POST /","invocationId":"i2",
+             "meta":{"trigger":"fetch","requestBody":{"contentType":"application/json","size":9,"truncated":false,"captured":false,"reason":"mask_error","masked":{"key":1},"body":"must-not-ship"}}},
+        ]}))
+        .unwrap();
+        h.ingest("w1", &tok("w1"), &b).unwrap();
+        let d = h.drain(None, 0, 10);
+        let rb1 = &d.records[0].meta.as_ref().unwrap()["requestBody"];
+        let kept = rb1["body"].as_str().unwrap();
+        assert!(kept.len() > 2048, "captured body must survive the meta cap");
+        assert!(!kept.contains("s3cr3t"), "{kept}");
+        assert!(kept.contains(REDACTED));
+        assert_eq!(rb1["masked"]["key"], 1);
+        let rb2 = &d.records[1].meta.as_ref().unwrap()["requestBody"];
+        assert_eq!(rb2["captured"], false);
+        assert_eq!(rb2["reason"], "mask_error");
+        assert!(
+            rb2.get("body").is_none(),
+            "uncaptured body must be stripped: {rb2}"
+        );
+        assert!(rb2.get("masked").is_none(), "{rb2}");
     }
 
     #[test]

@@ -17,6 +17,11 @@ use std::time::Duration;
 pub struct HostConfig {
     /// Cell id the `compute.desired` snapshot must be scoped to.
     pub cell_id: String,
+    /// Instance-wide request body capture kill switch (#478): when
+    /// true, no worker on this host captures request bodies into log
+    /// records, even when the per-worker setting enables it.
+    #[serde(default)]
+    pub request_body_capture_kill_switch: bool,
     /// Absolute path of the workerd binary (no PATH lookup). In stub
     /// mode this points at `of-stub-workerd`.
     pub workerd_binary: PathBuf,
