@@ -144,23 +144,30 @@ Object counters the platform wrapper reports per generation (#462) at
 - Published on the introspect endpoint as `InstancesView.usage`:
   `{processStartedAtMs, workers: {workerId: {className: counters}}}`
   for the queried worker, counters in the probe's shape (SQL rows
-  exact, KV rows estimated, `alarmRowsWritten`, requests by kind).
+  exact, KV rows estimated, `alarmRowsWritten`, `activeSeconds`,
+  `complete`, requests by kind). `activeSeconds` is the cumulative
+  union of busy intervals across every generation of this host
+  process; `complete` stays `true` only while every folded snapshot
+  was complete, so a single busy-instance overflow keeps it `false`.
   Consumers detect a host restart by `processStartedAtMs` changing;
   a generation switch changes neither it nor the totals.
 - Prometheus (labels `tenant`, `worker`, `class`):
   `of_host_do_rows_read_total` (SQL read + KV read estimate),
   `of_host_do_rows_written_total` (SQL written + KV write estimate +
   `setAlarm` rows), `of_host_do_requests_total{kind}` (`http`, `rpc`,
-  `alarm`, `wsUpgrade`, `wsMessagesIn`), and
+  `alarm`, `wsUpgrade`, `wsMessagesIn`),
+  `of_host_do_active_seconds_total` (cumulative active duration),
+  `of_host_do_usage_complete` (1 complete, 0 after an overflow), and
   `of_host_do_usage_probe_failures_total{kind}` (`poll`, `final`) for
   probes that failed while last-known totals were kept.
 
 Limits: counts accrued after the last successful poll are lost when
 a generation crashes or is SIGKILLed at its drain deadline;
 `deleteAllCalls` has no known row count and is reported only on the
-introspect view; no active-seconds (duration) counter exists yet --
-the probe carries no per-class activity signal. The cell controller
-does not consume `InstancesView.usage` yet.
+introspect view. A class marked `complete=false` has a lower-bound
+`activeSeconds` total: busy spans past the 256-instance cap were not
+counted. The cell controller does not consume `InstancesView.usage`
+yet.
 
 ## Delivery semantics
 

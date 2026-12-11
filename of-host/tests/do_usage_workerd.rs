@@ -88,6 +88,13 @@ export class Counter extends DurableObject {
 
   async hello() { return "hi-rpc"; }
 
+  // A handler that stays busy for `ms`, guaranteeing measurable
+  // active duration for the cumulative cross-generation assertions.
+  async pace(ms) {
+    await new Promise((r) => setTimeout(r, Number(ms) || 0));
+    return "paced";
+  }
+
   async fetch(req) {
     const pair = new WebSocketPair();
     const [client, server] = Object.values(pair);
@@ -131,6 +138,9 @@ export default {
       await Promise.race([done, new Promise((r) => setTimeout(r, 3000))]);
       try { ws.close(); } catch (e) {}
       return Response.json({ ex, hello, status: resp.status, echoes });
+    }
+    if (u.pathname === "/pace") {
+      return new Response(await stub.pace(150));
     }
     if (u.pathname === "/forge") {
       // Tenant forgery attempts: reach the counters through the
@@ -574,6 +584,18 @@ fn req_num(v: &serde_json::Value, kind: &str) -> i64 {
         .unwrap_or_else(|| panic!("missing requests.{kind} in {v}"))
 }
 
+/// Compare every field except `active_seconds`, whose cross-poll
+/// accumulation is f64 (telescoped deltas can differ from the last
+/// probe by a rounding unit); callers bound that difference instead.
+fn counters_match(
+    a: &of_host::do_usage::DoUsageCounters,
+    b: &of_host::do_usage::DoUsageCounters,
+) -> bool {
+    let mut a = *a;
+    a.active_seconds = b.active_seconds;
+    a == *b
+}
+
 /// Poll the host-collected cumulative counters until `pred` holds.
 async fn wait_cumulative(
     rt: &TenantRuntime,
@@ -772,13 +794,18 @@ async fn do_usage_cumulative_survives_generation_switch() {
     assert_eq!((st, body.as_str()), (200, "setup-ok"));
     let (st, body) = get(p_w1, "/run").await.expect("run reply");
     assert_eq!(st, 200, "run must succeed: {body}");
+    // A 150 ms handler gives gen1 a measurable active duration that
+    // must survive the generation switch below.
+    let (st, body) = get(p_w1, "/pace").await.expect("pace reply");
+    assert_eq!((st, body.as_str()), (200, "paced"));
 
-    // Wait until gen1's alarm fired, then snapshot its final probe
-    // counters and wait for the host's periodic poll to fold them.
+    // Wait until gen1's alarm fired and its active duration is
+    // visible, then snapshot its final probe counters and wait for
+    // the host's periodic poll to fold them.
     let deadline = Instant::now() + Duration::from_secs(15);
     let gen1_final = loop {
         let c = poll_usage(p_wu, "gen1 post-run").await;
-        if req_num(&c, "alarm") >= 1 {
+        if req_num(&c, "alarm") >= 1 && fnum(&c, "activeSeconds") > 0.0 {
             break c;
         }
         assert!(Instant::now() < deadline, "gen1 alarm never counted");
@@ -786,8 +813,17 @@ async fn do_usage_cumulative_survives_generation_switch() {
     };
     let gen1_counters: of_host::do_usage::DoUsageCounters =
         serde_json::from_value(gen1_final.clone()).expect("gen1 counters parse");
+    assert!(
+        gen1_counters.active_seconds > 0.0,
+        "gen1 must have accumulated active duration: {gen1_counters:?}"
+    );
+    assert!(gen1_counters.complete, "{gen1_counters:?}");
 
-    let before = wait_cumulative(&rt, "gen1 fold", |c| c == &gen1_counters).await;
+    let before = wait_cumulative(&rt, "gen1 fold", |c| counters_match(c, &gen1_counters)).await;
+    assert!(
+        before.active_seconds + 1e-6 >= gen1_counters.active_seconds,
+        "folded active seconds never fall behind gen1's probe: {before:?}"
+    );
     let started_before = rt.do_usage_view(W1).process_started_at_ms;
 
     // Serialized DO switch to generation 2 (same DO data dir, fresh
@@ -810,11 +846,18 @@ async fn do_usage_cumulative_survives_generation_switch() {
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
 
-    // Gen2 served nothing yet: the cumulative totals are still
-    // exactly gen1's final counts — nothing lost in the switch, and
-    // gen1's final snapshot was not folded twice.
-    let at_switch = wait_cumulative(&rt, "post-switch settle", |c| c == &before).await;
-    assert_eq!(at_switch, before, "switch must preserve gen1 totals");
+    // Gen2 served nothing yet: the non-duration cumulative totals are
+    // still exactly gen1's final counts — nothing lost in the switch,
+    // and gen1's final snapshot was not folded twice. Active seconds
+    // may only grow (a handler settling after the last poll), never
+    // shrink or reset.
+    let at_switch =
+        wait_cumulative(&rt, "post-switch settle", |c| counters_match(c, &before)).await;
+    assert!(
+        at_switch.active_seconds + 1e-6 >= before.active_seconds,
+        "switch must not lose gen1 active seconds: {at_switch:?} (before={before:?})"
+    );
+    assert_eq!(at_switch.complete, before.complete, "{at_switch:?}");
 
     // Gen2 serves the same exercise (re-seeded first: a fresh
     // generation's DO namespace may not see gen1's table — the
@@ -864,6 +907,14 @@ async fn do_usage_cumulative_survives_generation_switch() {
         after.requests.ws_messages_in,
         before.requests.ws_messages_in + 2,
         "{after:?}"
+    );
+    assert!(
+        after.active_seconds > before.active_seconds,
+        "gen2 active time must accumulate on top of gen1: {after:?} (before={before:?})"
+    );
+    assert!(
+        after.complete,
+        "no overflow in either generation: {after:?}"
     );
     assert_eq!(
         rt.do_usage_view(W1).process_started_at_ms,

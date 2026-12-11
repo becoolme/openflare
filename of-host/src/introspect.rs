@@ -13,9 +13,10 @@
 //! declared for that worker answers `declared:false` (not a filesystem probe).
 //!
 //! #464: every view also carries `usage` — the host-process-cumulative
-//! DO counters for the queried worker, keyed by DO class name, plus
-//! `processStartedAtMs` so consumers can detect a host restart (which
-//! resets the counters) apart from a generation switch (which does not).
+//! DO counters (rows, requests, active seconds, completeness) for the
+//! queried worker, keyed by DO class name, plus `processStartedAtMs`
+//! so consumers can detect a host restart (which resets the counters)
+//! apart from a generation switch (which does not).
 
 use axum::extract::{Query, State};
 use axum::http::StatusCode;
@@ -52,7 +53,7 @@ fn is_false(value: &bool) -> bool {
     !*value
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct InstancesView {
     #[serde(default, skip_serializing_if = "Option::is_none")]
