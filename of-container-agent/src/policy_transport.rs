@@ -1,41 +1,170 @@
-//! Minimal HTTP/1 request-boundary handling for create policy enforcement.
+//! HTTP/1 request-boundary enforcement for the tenant Docker socket.
 //!
-//! This is not a general HTTP proxy. It reads one request head, fully buffers
-//! only `/containers/create` bodies (bounded), and then returns the connection
-//! to transparent byte forwarding. Response traffic, upgrades, pipelined
-//! trailing bytes, and non-create request bodies are never interpreted.
+//! This is not a general HTTP proxy. A client connection may carry several
+//! keep-alive or pipelined requests (workerd's container client reuses one
+//! socket and pipelines). Each request is parsed and policy-checked on its
+//! own, then forwarded on a fresh upstream Docker connection with
+//! `Connection: close`, carrying exactly the request head and its framed body
+//! and nothing else. Bytes the client sent after a request are the start of
+//! the next request and go through the same checks; they never reach Docker
+//! unparsed. Only `/containers/create` bodies are buffered (bounded) and
+//! rewritten; other bodies and responses are relayed by their HTTP framing.
+//! After a successful upgrade (101) the connection becomes a raw byte stream.
 
 use std::io;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use tokio::io::{copy_bidirectional, AsyncReadExt, AsyncWriteExt};
+use tokio::io::{copy_bidirectional, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::UnixStream;
+use tokio::sync::OwnedMutexGuard;
 
 use crate::docker_control::DockerControl;
 use crate::policy::{
     container_state_counts_toward_quota, create_body_image_digest, enforce_create_policy,
     quota_key_for_container_name, PolicyConfig, PolicyError,
 };
-use crate::reaper::{valid_activity_base, OwnershipTracker};
+use crate::reaper::{valid_activity_base, OwnershipGuard, OwnershipTracker};
 
 const MAX_HEAD_BYTES: usize = 64 * 1024;
+const MAX_CHUNK_LINE_BYTES: usize = 4 * 1024;
+/// Bound on client bytes buffered (pipelined requests) while a response is
+/// relayed. Past it the client is simply not read until the response is done.
+const PIPELINE_BUFFER_LIMIT: usize = 1024 * 1024;
 const READ_TIMEOUT: Duration = Duration::from_secs(5);
+/// How long an idle keep-alive client connection may wait for its next request.
+const IDLE_TIMEOUT: Duration = Duration::from_secs(120);
 const CREATE_RESPONSE_TIMEOUT: Duration = Duration::from_secs(15);
 
+/// Serve every request on one client connection, one at a time.
+///
+/// `upstream` is an already connected Docker socket used for the first
+/// forwarded request; every later request gets a fresh connection to
+/// `upstream_path`. Returns `(client_to_upstream, upstream_to_client)` bytes.
 pub async fn proxy_with_policy(
-    mut client: UnixStream,
-    mut upstream: UnixStream,
+    client: UnixStream,
+    upstream: UnixStream,
     policy: &PolicyConfig,
     ownership: &OwnershipTracker,
-    control_upstream_path: PathBuf,
-    control_connect_timeout: Duration,
+    upstream_path: PathBuf,
+    connect_timeout: Duration,
 ) -> io::Result<(u64, u64)> {
-    let head = match read_request_head(&mut client).await? {
-        Some(head) => head,
-        None => return Ok((0, 0)),
+    let mut client = Client {
+        stream: client,
+        buf: Vec::new(),
+        eof: false,
     };
+    let mut upstream = Upstream {
+        preconnected: Some(upstream),
+        path: upstream_path,
+        connect_timeout,
+    };
+    let mut totals = (0u64, 0u64);
+    let mut first = true;
+    loop {
+        let Some(head) = read_request_head(&mut client, first).await? else {
+            break;
+        };
+        first = false;
+        let served = serve_request(&mut client, head, policy, ownership, &mut upstream).await?;
+        totals.0 += served.sent;
+        totals.1 += served.received;
+        if !served.keep_alive {
+            break;
+        }
+    }
+    let _ = client.stream.shutdown().await;
+    Ok(totals)
+}
 
+struct Client {
+    stream: UnixStream,
+    /// Bytes read from the client but not consumed yet: the rest of the
+    /// current request or the start of the next pipelined one.
+    buf: Vec<u8>,
+    eof: bool,
+}
+
+impl Client {
+    async fn fill(&mut self, timeout: Option<Duration>, what: &'static str) -> io::Result<usize> {
+        let read = fill_buf(&mut self.stream, &mut self.buf, timeout, what).await?;
+        if read == 0 {
+            self.eof = true;
+        }
+        Ok(read)
+    }
+}
+
+struct Upstream {
+    preconnected: Option<UnixStream>,
+    path: PathBuf,
+    connect_timeout: Duration,
+}
+
+impl Upstream {
+    async fn connect(&mut self) -> io::Result<UnixStream> {
+        if let Some(stream) = self.preconnected.take() {
+            return Ok(stream);
+        }
+        connect_upstream(&self.path, self.connect_timeout).await
+    }
+}
+
+async fn connect_upstream(path: &Path, timeout: Duration) -> io::Result<UnixStream> {
+    match tokio::time::timeout(timeout, UnixStream::connect(path)).await {
+        Ok(result) => result,
+        Err(_) => Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            "timed out connecting to upstream Docker socket",
+        )),
+    }
+}
+
+struct Served {
+    sent: u64,
+    received: u64,
+    keep_alive: bool,
+}
+
+impl Served {
+    fn closed() -> Self {
+        Self {
+            sent: 0,
+            received: 0,
+            keep_alive: false,
+        }
+    }
+}
+
+struct RequestHead {
+    method: String,
+    path: String,
+    version: u8,
+    headers: Vec<(String, String)>,
+    /// Exactly the request head bytes (request line through the blank line).
+    raw: Vec<u8>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BodyFraming {
+    Length(u64),
+    Chunked,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ResponseFraming {
+    Length(u64),
+    Chunked,
+    CloseDelimited,
+}
+
+async fn serve_request(
+    client: &mut Client,
+    head: RequestHead,
+    policy: &PolicyConfig,
+    ownership: &OwnershipTracker,
+    upstream: &mut Upstream,
+) -> io::Result<Served> {
     let bridge_probe = head.method == "GET" && head.path == "/networks/bridge";
     let head = if bridge_probe {
         match &policy.tenant_network {
@@ -51,8 +180,13 @@ pub async fn proxy_with_policy(
     // labels are predictable and therefore cannot be the authority that keeps
     // one tenant from pre-creating or altering another tenant's bridge.
     if network_api_path(&head.path) && !bridge_probe {
-        write_simple_error(&mut client, 403, "Docker network management is not allowed").await?;
-        return Ok((0, 0));
+        write_simple_error(
+            &mut client.stream,
+            403,
+            "Docker network management is not allowed",
+        )
+        .await?;
+        return Ok(Served::closed());
     }
 
     // Images are node-local shared state prepared by the supervisor before the
@@ -60,73 +194,81 @@ pub async fn proxy_with_policy(
     // prune would bypass credential authority, cross-tenant availability, and
     // disk accounting, so the entire mutation surface is outside the tenant API.
     if image_mutation_api_path(&head.method, &head.path) {
-        write_simple_error(&mut client, 403, "Docker image mutation is not allowed").await?;
-        return Ok((0, 0));
-    }
-
-    let Some(create_name) = create_name_from_path(&head.path) else {
-        if is_upgrade_request(&head) {
-            upstream.write_all(&head.raw).await?;
-            return copy_bidirectional(&mut client, &mut upstream).await;
-        }
-        // An application may open one long-lived monitor RPC after a
-        // successful start/adoption. Ownership of that exact connection is a
-        // truthful lifecycle signal; `/wait?condition=removed` cleanup probes
-        // and malformed/alias names are deliberately not ownership.
-        if head.method == "POST" {
-            if let Some(container_name) = monitor_wait_name(&head.path) {
-                if head.raw.len() > head.head_len {
-                    write_simple_error(
-                        &mut client,
-                        400,
-                        "pipelined requests on Docker proxy connection are not allowed",
-                    )
-                    .await?;
-                    return Ok((0, 0));
-                }
-                upstream
-                    .write_all(&reframe_request_head_close(&head))
-                    .await?;
-                return copy_monitor_bidirectional(
-                    &mut client,
-                    &mut upstream,
-                    ownership,
-                    &container_name,
-                )
-                .await;
-            }
-        }
-        return forward_single_non_create_request(&mut client, &mut upstream, &head).await;
-    };
-
-    let framed = read_create_body(&mut client, head, policy.max_create_body_bytes).await?;
-    if !framed.trailing.is_empty() {
         write_simple_error(
-            &mut client,
-            400,
-            "pipelined requests on create connection are not allowed",
+            &mut client.stream,
+            403,
+            "Docker image mutation is not allowed",
         )
         .await?;
-        return Ok((0, 0));
+        return Ok(Served::closed());
     }
-    let rewritten = match enforce_create_policy(&framed.body, create_name.as_deref(), policy) {
+
+    let framing = match request_body_framing(&head) {
+        Ok(framing) => framing,
+        Err(reason) => {
+            write_simple_error(&mut client.stream, 400, reason).await?;
+            return Ok(Served::closed());
+        }
+    };
+
+    if let Some(create_name) = create_name_from_path(&head.path) {
+        return serve_create(client, head, framing, create_name, policy, upstream).await;
+    }
+
+    if is_upgrade_request(&head) {
+        return serve_upgrade(client, head, framing, upstream).await;
+    }
+
+    // An application may open one long-lived monitor RPC after a successful
+    // start/adoption. Ownership of that exact request is a truthful lifecycle
+    // signal while the client stays connected; `/wait?condition=removed`
+    // cleanup probes and malformed/alias names are deliberately not ownership.
+    let monitor_guard = if head.method == "POST" {
+        monitor_wait_name(&head.path).map(|name| ownership.acquire(&name))
+    } else {
+        None
+    };
+
+    let mut upstream = upstream.connect().await?;
+    let wire_head = reframe_request_head_close(&head);
+    upstream.write_all(&wire_head).await?;
+    let mut sent = wire_head.len() as u64;
+    sent += forward_body(client, &mut upstream, framing).await?;
+    let relayed = relay_response(client, upstream, &head, None, None, monitor_guard).await?;
+    Ok(Served {
+        sent,
+        received: relayed.bytes,
+        keep_alive: relayed.keep_alive,
+    })
+}
+
+async fn serve_create(
+    client: &mut Client,
+    head: RequestHead,
+    framing: BodyFraming,
+    create_name: Option<String>,
+    policy: &PolicyConfig,
+    upstream: &mut Upstream,
+) -> io::Result<Served> {
+    let body = read_create_body(client, &head, framing, policy.max_create_body_bytes).await?;
+    let rewritten = match enforce_create_policy(&body, create_name.as_deref(), policy) {
         Ok(body) => body,
         Err(error) => {
             tracing::warn!(reason = %error.reason, "container create rejected by policy");
-            write_policy_error(&mut client, &error).await?;
-            return Ok((0, 0));
+            write_policy_error(&mut client.stream, &error).await?;
+            return Ok(Served::closed());
         }
     };
 
-    let quota_key = match quota_key_for_create(&framed.body, create_name.as_deref(), policy) {
+    let quota_key = match quota_key_for_create(&body, create_name.as_deref(), policy) {
         Ok(key) => key,
         Err(reason) => {
             tracing::warn!(reason, "container create rejected by quota identity policy");
-            write_simple_error(&mut client, 400, &reason).await?;
-            return Ok((0, 0));
+            write_simple_error(&mut client.stream, 400, &reason).await?;
+            return Ok(Served::closed());
         }
     };
-    let _quota_guard = if let Some(key) = &quota_key {
+    let quota_guard: Option<OwnedMutexGuard<()>> = if let Some(key) = &quota_key {
         let lock = policy.container_quota_locks.lock_for(key);
         let guard = lock.lock_owned().await;
         let session_id = policy
@@ -137,18 +279,18 @@ pub async fn proxy_with_policy(
             .container_instance_quotas
             .get(key)
             .ok_or_else(|| io::Error::other("container quota missing"))?;
-        let mut control = DockerControl::new(control_upstream_path, control_connect_timeout);
+        let mut control = DockerControl::new(upstream.path.clone(), upstream.connect_timeout);
         let containers = match control.list_session_containers(session_id).await {
             Ok(containers) => containers,
             Err(error) => {
                 tracing::warn!(%error, "container quota admission could not list Docker containers");
                 write_simple_error(
-                    &mut client,
+                    &mut client.stream,
                     503,
                     "container concurrency quota admission unavailable",
                 )
                 .await?;
-                return Ok((0, 0));
+                return Ok(Served::closed());
             }
         };
         let active = containers
@@ -174,89 +316,765 @@ pub async fn proxy_with_policy(
                 "container concurrency quota exceeded"
             );
             write_simple_error(
-                &mut client,
+                &mut client.stream,
                 429,
                 "container concurrency quota exceeded for this application",
             )
             .await?;
-            return Ok((0, 0));
+            return Ok(Served::closed());
         }
         Some(guard)
     } else {
         None
     };
 
-    let wire = reframe_request(&framed.head, &rewritten);
+    let mut upstream = upstream.connect().await?;
+    let wire = reframe_request(&head, &rewritten);
     upstream.write_all(&wire).await?;
-    upstream.shutdown().await?;
-    let mut response_bytes = 0u64;
-    if quota_key.is_some() {
-        // Admission must cover acceptance by Docker, not merely the pre-create
-        // list. Read the first bounded response head while still holding the
-        // per-key mutex; subsequent bytes (including error bodies) are opaque.
-        let response_head = read_response_head(&mut upstream).await?;
-        client.write_all(&response_head).await?;
-        response_bytes += response_head.len() as u64;
+    // Admission must cover acceptance by Docker, not merely the pre-create
+    // list: the per-key mutex is held until Docker's response head arrives.
+    let head_timeout = quota_guard.as_ref().map(|_| CREATE_RESPONSE_TIMEOUT);
+    let relayed = relay_response(client, upstream, &head, head_timeout, quota_guard, None).await?;
+    Ok(Served {
+        sent: wire.len() as u64,
+        received: relayed.bytes,
+        keep_alive: relayed.keep_alive,
+    })
+}
+
+/// Forward an upgrade request (exec start / attach). The request head and its
+/// framed body are sent; nothing else from the client reaches Docker until
+/// Docker answers `101 Switching Protocols`, after which the connection is a
+/// raw stream that Docker no longer parses as HTTP. If Docker declines the
+/// upgrade, its response is relayed and the connection is closed.
+async fn serve_upgrade(
+    client: &mut Client,
+    head: RequestHead,
+    framing: BodyFraming,
+    upstream: &mut Upstream,
+) -> io::Result<Served> {
+    let mut upstream = upstream.connect().await?;
+    upstream.write_all(&head.raw).await?;
+    let mut sent = head.raw.len() as u64;
+    sent += forward_body(client, &mut upstream, framing).await?;
+
+    let mut upstream_buf = Vec::new();
+    let Some(response) = read_response_head(
+        &mut upstream,
+        &mut upstream_buf,
+        None,
+        "Docker upgrade response",
+    )
+    .await?
+    else {
+        return Ok(Served {
+            sent,
+            received: 0,
+            keep_alive: false,
+        });
+    };
+    let mut received = 0u64;
+    if response.status == 101 {
+        client.stream.write_all(&response.raw).await?;
+        client.stream.write_all(&upstream_buf).await?;
+        received += (response.raw.len() + upstream_buf.len()) as u64;
+        if !client.buf.is_empty() {
+            upstream.write_all(&client.buf).await?;
+            sent += client.buf.len() as u64;
+            client.buf.clear();
+        }
+        if client.eof {
+            let _ = upstream.shutdown().await;
+        }
+        let (to_upstream, to_client) =
+            copy_bidirectional(&mut client.stream, &mut upstream).await?;
+        return Ok(Served {
+            sent: sent + to_upstream,
+            received: received + to_client,
+            keep_alive: false,
+        });
     }
-    response_bytes += tokio::io::copy(&mut upstream, &mut client).await?;
-    let _ = client.shutdown().await;
-    Ok((wire.len() as u64, response_bytes))
+
+    // The upgrade request carried no `Connection: close`, so Docker could keep
+    // reading this connection. Half-close it so Docker finishes this response
+    // and closes; no further client byte is ever written to it.
+    let _ = upstream.shutdown().await;
+    let out_head = rewrite_response_head(&response.raw, false);
+    client.stream.write_all(&out_head).await?;
+    client.stream.write_all(&upstream_buf).await?;
+    received += (out_head.len() + upstream_buf.len()) as u64;
+    received += tokio::io::copy(&mut upstream, &mut client.stream).await?;
+    Ok(Served {
+        sent,
+        received,
+        keep_alive: false,
+    })
 }
 
-struct RequestHead {
-    method: String,
-    path: String,
-    version: u8,
-    headers: Vec<(String, String)>,
-    head_len: usize,
-    raw: Vec<u8>,
+struct Relayed {
+    bytes: u64,
+    keep_alive: bool,
 }
 
-/// Copy a monitor wait connection while making ownership follow the client
-/// side of the connection, not Docker's willingness to cancel the upstream
-/// `/wait` response. `copy_bidirectional` only returns after both directions
-/// finish; if workerd dies but Docker keeps the wait open, retaining the guard
-/// for the whole copy would suppress the inactivity backstop forever.
-async fn copy_monitor_bidirectional(
-    client: &mut UnixStream,
-    upstream: &mut UnixStream,
-    ownership: &OwnershipTracker,
-    container_name: &str,
-) -> io::Result<(u64, u64)> {
-    let (mut client_read, mut client_write) = client.split();
+/// Relay exactly one framed response from `upstream` to the client.
+///
+/// While the response is relayed the client is still read, so pipelined
+/// requests are buffered (bounded) for the next loop iteration and a client
+/// disconnect is noticed. `ownership`, when present, is released as soon as
+/// the client reaches EOF (and the upstream request is then half-closed so
+/// Docker cancels it), or once the response completes. `release_after_head`
+/// is dropped as soon as the first response head has been read.
+async fn relay_response(
+    client: &mut Client,
+    mut upstream: UnixStream,
+    request: &RequestHead,
+    head_timeout: Option<Duration>,
+    release_after_head: Option<OwnedMutexGuard<()>>,
+    ownership: Option<OwnershipGuard>,
+) -> io::Result<Relayed> {
+    let client_keep_alive = request_wants_keep_alive(request);
+    let propagate_eof = ownership.is_some();
+    let mut ownership = ownership;
+    let mut release_after_head = release_after_head;
+
     let (mut upstream_read, mut upstream_write) = upstream.split();
-    let client_to_upstream = async {
-        let _guard = ownership.acquire(container_name);
-        let mut probe = [0u8; 1];
-        // `/wait` carries no request body; never forward additional client bytes
-        // (which could smuggle a second HTTP/1.1 request) to Docker. Wait only
-        // for EOF to release container ownership when workerd disconnects.
-        let res = client_read.read(&mut probe).await;
-        let shutdown = upstream_write.shutdown().await;
-        match res {
-            Ok(0) => (Ok(0u64), shutdown),
-            Ok(_) => (
-                Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "unexpected trailing bytes on monitor wait connection",
-                )),
-                shutdown,
-            ),
-            Err(err) => (Err(err), shutdown),
+    let (mut client_read, mut client_write) = client.stream.split();
+    let client_buf = &mut client.buf;
+    let client_eof = &mut client.eof;
+
+    let watch_client = async {
+        let mut chunk = [0u8; 8192];
+        loop {
+            if *client_eof || client_buf.len() >= PIPELINE_BUFFER_LIMIT {
+                // The client is no longer observed (gone, or not read until
+                // this response is done): it cannot keep owning a container.
+                ownership.take();
+                if *client_eof && propagate_eof {
+                    let _ = upstream_write.shutdown().await;
+                }
+                return std::future::pending::<io::Error>().await;
+            }
+            match client_read.read(&mut chunk).await {
+                Ok(0) => *client_eof = true,
+                Ok(read) => client_buf.extend_from_slice(&chunk[..read]),
+                Err(error) => return error,
+            }
         }
     };
-    let upstream_to_client = async {
-        let copied = tokio::io::copy(&mut upstream_read, &mut client_write).await;
-        let shutdown = client_write.shutdown().await;
-        (copied, shutdown)
+
+    let relay = async {
+        let mut upstream_buf = Vec::new();
+        let mut written = 0u64;
+        loop {
+            let response = read_response_head(
+                &mut upstream_read,
+                &mut upstream_buf,
+                head_timeout,
+                "Docker response",
+            )
+            .await?;
+            release_after_head.take();
+            let Some(response) = response else {
+                // Docker closed without answering (for example a monitor wait
+                // cancelled after the client went away). Nothing to frame.
+                return Ok::<_, io::Error>(Relayed {
+                    bytes: written,
+                    keep_alive: false,
+                });
+            };
+            if (100..200).contains(&response.status) && response.status != 101 {
+                // Interim response (e.g. 100 Continue); the final one follows.
+                client_write.write_all(&response.raw).await?;
+                written += response.raw.len() as u64;
+                continue;
+            }
+            let framing = response_framing(request, &response);
+            let keep_alive = client_keep_alive
+                && response.version == 1
+                && framing != ResponseFraming::CloseDelimited;
+            let out_head = rewrite_response_head(&response.raw, keep_alive);
+            client_write.write_all(&out_head).await?;
+            written += out_head.len() as u64;
+            written += match framing {
+                ResponseFraming::Length(length) => {
+                    forward_exact(
+                        &mut upstream_read,
+                        &mut upstream_buf,
+                        &mut client_write,
+                        length,
+                        None,
+                    )
+                    .await?
+                }
+                ResponseFraming::Chunked => {
+                    forward_chunked(
+                        &mut upstream_read,
+                        &mut upstream_buf,
+                        &mut client_write,
+                        None,
+                    )
+                    .await?
+                }
+                ResponseFraming::CloseDelimited => {
+                    client_write.write_all(&upstream_buf).await?;
+                    let buffered = upstream_buf.len() as u64;
+                    upstream_buf.clear();
+                    buffered + tokio::io::copy(&mut upstream_read, &mut client_write).await?
+                }
+            };
+            return Ok(Relayed {
+                bytes: written,
+                keep_alive,
+            });
+        }
     };
-    let ((client_copied, client_shutdown), (upstream_copied, upstream_shutdown)) =
-        tokio::join!(client_to_upstream, upstream_to_client);
-    let client_copied = client_copied?;
-    client_shutdown?;
-    let upstream_copied = upstream_copied?;
-    upstream_shutdown?;
-    Ok((client_copied, upstream_copied))
+
+    tokio::pin!(watch_client);
+    tokio::pin!(relay);
+    tokio::select! {
+        relayed = &mut relay => relayed,
+        error = &mut watch_client => Err(error),
+    }
+}
+
+/// Read the next request head. `Ok(None)` means the connection should end
+/// (clean EOF, idle timeout, or an error response was already written).
+async fn read_request_head(client: &mut Client, first: bool) -> io::Result<Option<RequestHead>> {
+    let head_len = loop {
+        if let Some(pos) = find_head_end(&client.buf) {
+            if pos > MAX_HEAD_BYTES {
+                write_simple_error(&mut client.stream, 431, "request head too large").await?;
+                return Ok(None);
+            }
+            break pos;
+        }
+        if client.buf.len() >= MAX_HEAD_BYTES {
+            write_simple_error(&mut client.stream, 431, "request head too large").await?;
+            return Ok(None);
+        }
+        if client.eof {
+            return Ok(None);
+        }
+        let idle = !first && client.buf.is_empty();
+        let timeout = if idle { IDLE_TIMEOUT } else { READ_TIMEOUT };
+        match client
+            .fill(Some(timeout), "timed out reading request head")
+            .await
+        {
+            Ok(0) => return Ok(None),
+            Ok(_) => {}
+            Err(error) if idle && error.kind() == io::ErrorKind::TimedOut => return Ok(None),
+            Err(error) => return Err(error),
+        }
+    };
+
+    let raw: Vec<u8> = client.buf.drain(..head_len).collect();
+    match parse_request_head(raw) {
+        Ok(head) => Ok(Some(head)),
+        Err(error) => {
+            tracing::warn!(%error, "malformed request on Docker proxy connection");
+            write_simple_error(&mut client.stream, 400, "malformed HTTP request head").await?;
+            Ok(None)
+        }
+    }
+}
+
+fn parse_request_head(raw: Vec<u8>) -> io::Result<RequestHead> {
+    let invalid = |reason: &'static str| io::Error::new(io::ErrorKind::InvalidData, reason);
+    let mut parsed_headers = [httparse::EMPTY_HEADER; 128];
+    let mut request = httparse::Request::new(&mut parsed_headers);
+    let parsed = request
+        .parse(&raw)
+        .map_err(|_| invalid("malformed HTTP request head"))?;
+    // The parser must consume exactly the bytes up to the first CRLFCRLF. A
+    // shorter parse (for example bare-LF line endings) would leave bytes that
+    // a different parser could read as another request.
+    match parsed {
+        httparse::Status::Complete(len) if len == raw.len() => {}
+        _ => return Err(invalid("ambiguous HTTP request head")),
+    }
+    let version = request
+        .version
+        .ok_or_else(|| invalid("missing HTTP request version"))?;
+    let method = request
+        .method
+        .ok_or_else(|| invalid("missing HTTP method"))?
+        .to_string();
+    let path = request
+        .path
+        .ok_or_else(|| invalid("missing HTTP path"))?
+        .to_string();
+    let headers = request
+        .headers
+        .iter()
+        .map(|header| {
+            (
+                header.name.to_string(),
+                String::from_utf8_lossy(header.value).into_owned(),
+            )
+        })
+        .collect();
+    Ok(RequestHead {
+        method,
+        path,
+        version,
+        headers,
+        raw,
+    })
+}
+
+fn request_body_framing(head: &RequestHead) -> Result<BodyFraming, &'static str> {
+    let transfer_encodings = header_values(&head.headers, "transfer-encoding");
+    let content_lengths = header_values(&head.headers, "content-length");
+    if !transfer_encodings.is_empty() && !content_lengths.is_empty() {
+        return Err("conflicting transfer-encoding and content-length");
+    }
+    if transfer_encodings.len() > 1 || content_lengths.len() > 1 {
+        return Err("duplicate body framing headers");
+    }
+    if let Some(transfer_encoding) = transfer_encodings.first() {
+        if !transfer_encoding.trim().eq_ignore_ascii_case("chunked") {
+            return Err("unsupported transfer encoding");
+        }
+        return Ok(BodyFraming::Chunked);
+    }
+    match content_lengths.first() {
+        Some(value) => parse_content_length(value)
+            .map(BodyFraming::Length)
+            .ok_or("invalid content-length"),
+        None => Ok(BodyFraming::Length(0)),
+    }
+}
+
+fn parse_content_length(value: &str) -> Option<u64> {
+    let value = value.trim();
+    if value.is_empty() || !value.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    value.parse::<u64>().ok()
+}
+
+fn request_wants_keep_alive(head: &RequestHead) -> bool {
+    head.version == 1
+        && !header_values(&head.headers, "connection")
+            .iter()
+            .flat_map(|value| value.split(','))
+            .any(|token| token.trim().eq_ignore_ascii_case("close"))
+}
+
+async fn forward_body(
+    client: &mut Client,
+    upstream: &mut UnixStream,
+    framing: BodyFraming,
+) -> io::Result<u64> {
+    match framing {
+        BodyFraming::Length(length) => {
+            forward_exact(&mut client.stream, &mut client.buf, upstream, length, None).await
+        }
+        BodyFraming::Chunked => {
+            forward_chunked(&mut client.stream, &mut client.buf, upstream, None).await
+        }
+    }
+}
+
+async fn fill_buf<R: AsyncRead + Unpin>(
+    src: &mut R,
+    buf: &mut Vec<u8>,
+    timeout: Option<Duration>,
+    what: &'static str,
+) -> io::Result<usize> {
+    let mut chunk = [0u8; 8192];
+    let read = match timeout {
+        Some(timeout) => tokio::time::timeout(timeout, src.read(&mut chunk))
+            .await
+            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, what))??,
+        None => src.read(&mut chunk).await?,
+    };
+    buf.extend_from_slice(&chunk[..read]);
+    Ok(read)
+}
+
+/// Copy exactly `length` bytes, first from `buf` (already read from `src`),
+/// then from `src`. Bytes beyond `length` stay in `buf`.
+async fn forward_exact<R, W>(
+    src: &mut R,
+    buf: &mut Vec<u8>,
+    dst: &mut W,
+    length: u64,
+    timeout: Option<Duration>,
+) -> io::Result<u64>
+where
+    R: AsyncRead + Unpin,
+    W: AsyncWrite + Unpin,
+{
+    let mut remaining = length;
+    loop {
+        if remaining > 0 && !buf.is_empty() {
+            let take = remaining.min(buf.len() as u64) as usize;
+            dst.write_all(&buf[..take]).await?;
+            buf.drain(..take);
+            remaining -= take as u64;
+        }
+        if remaining == 0 {
+            return Ok(length);
+        }
+        if fill_buf(src, buf, timeout, "timed out reading message body").await? == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "peer closed inside message body",
+            ));
+        }
+    }
+}
+
+/// Copy one chunked body through its terminating chunk and trailer section,
+/// validating the framing. Bytes after the body stay in `buf`.
+async fn forward_chunked<R, W>(
+    src: &mut R,
+    buf: &mut Vec<u8>,
+    dst: &mut W,
+    timeout: Option<Duration>,
+) -> io::Result<u64>
+where
+    R: AsyncRead + Unpin,
+    W: AsyncWrite + Unpin,
+{
+    let mut sent = 0u64;
+    loop {
+        let line_end = read_framing_line(src, buf, timeout).await?;
+        let size = parse_chunk_size(&buf[..line_end])?;
+        dst.write_all(&buf[..line_end + 2]).await?;
+        sent += (line_end + 2) as u64;
+        buf.drain(..line_end + 2);
+        if size == 0 {
+            let mut trailer_bytes = 0usize;
+            loop {
+                let line_end = read_framing_line(src, buf, timeout).await?;
+                trailer_bytes += line_end + 2;
+                if trailer_bytes > MAX_HEAD_BYTES {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "chunked trailer section too large",
+                    ));
+                }
+                dst.write_all(&buf[..line_end + 2]).await?;
+                sent += (line_end + 2) as u64;
+                buf.drain(..line_end + 2);
+                if line_end == 0 {
+                    return Ok(sent);
+                }
+            }
+        }
+        sent += forward_exact(src, buf, dst, size, timeout).await?;
+        while buf.len() < 2 {
+            if fill_buf(src, buf, timeout, "timed out reading chunked body").await? == 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "peer closed inside chunked body",
+                ));
+            }
+        }
+        if &buf[..2] != b"\r\n" {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "chunk missing terminating CRLF",
+            ));
+        }
+        dst.write_all(b"\r\n").await?;
+        sent += 2;
+        buf.drain(..2);
+    }
+}
+
+/// Ensure `buf` starts with a complete CRLF-terminated line free of bare CR or
+/// LF bytes, and return the offset of its CRLF.
+async fn read_framing_line<R: AsyncRead + Unpin>(
+    src: &mut R,
+    buf: &mut Vec<u8>,
+    timeout: Option<Duration>,
+) -> io::Result<usize> {
+    loop {
+        if let Some(end) = find_crlf(buf, 0) {
+            if end > MAX_CHUNK_LINE_BYTES {
+                break;
+            }
+            if buf[..end].iter().any(|byte| matches!(byte, b'\r' | b'\n')) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "bare CR or LF in chunked framing",
+                ));
+            }
+            return Ok(end);
+        }
+        if buf.len() > MAX_CHUNK_LINE_BYTES {
+            break;
+        }
+        if fill_buf(src, buf, timeout, "timed out reading chunked body").await? == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "peer closed inside chunked body",
+            ));
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::InvalidData,
+        "chunked framing line too long",
+    ))
+}
+
+fn parse_chunk_size(line: &[u8]) -> io::Result<u64> {
+    let invalid = || io::Error::new(io::ErrorKind::InvalidData, "invalid chunk size");
+    let size = line.split(|byte| *byte == b';').next().unwrap_or_default();
+    let mut end = size.len();
+    while end > 0 && matches!(size[end - 1], b' ' | b'\t') {
+        end -= 1;
+    }
+    let size = &size[..end];
+    if size.is_empty() || size.len() > 16 || !size.iter().all(u8::is_ascii_hexdigit) {
+        return Err(invalid());
+    }
+    let text = std::str::from_utf8(size).map_err(|_| invalid())?;
+    u64::from_str_radix(text, 16).map_err(|_| invalid())
+}
+
+struct ResponseHead {
+    raw: Vec<u8>,
+    status: u16,
+    version: u8,
+    headers: Vec<(String, String)>,
+}
+
+/// Read one response head from `src` (bytes after it stay in `buf`).
+/// `Ok(None)` means Docker closed the connection before sending anything.
+async fn read_response_head<R: AsyncRead + Unpin>(
+    src: &mut R,
+    buf: &mut Vec<u8>,
+    timeout: Option<Duration>,
+    what: &'static str,
+) -> io::Result<Option<ResponseHead>> {
+    let head_len = loop {
+        if let Some(pos) = find_head_end(buf) {
+            break pos;
+        }
+        if buf.len() >= MAX_HEAD_BYTES {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "Docker response head too large",
+            ));
+        }
+        if fill_buf(src, buf, timeout, "timed out reading Docker response head").await? == 0 {
+            if buf.is_empty() {
+                return Ok(None);
+            }
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                format!("{what}: Docker closed inside response head"),
+            ));
+        }
+    };
+    if head_len > MAX_HEAD_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "Docker response head too large",
+        ));
+    }
+    let raw: Vec<u8> = buf.drain(..head_len).collect();
+    let mut parsed_headers = [httparse::EMPTY_HEADER; 128];
+    let mut response = httparse::Response::new(&mut parsed_headers);
+    let malformed = || io::Error::new(io::ErrorKind::InvalidData, "malformed Docker response head");
+    match response.parse(&raw).map_err(|_| malformed())? {
+        httparse::Status::Complete(len) if len == raw.len() => {}
+        _ => return Err(malformed()),
+    }
+    let status = response.code.ok_or_else(malformed)?;
+    let version = response.version.ok_or_else(malformed)?;
+    let headers = response
+        .headers
+        .iter()
+        .map(|header| {
+            (
+                header.name.to_string(),
+                String::from_utf8_lossy(header.value).into_owned(),
+            )
+        })
+        .collect();
+    Ok(Some(ResponseHead {
+        raw,
+        status,
+        version,
+        headers,
+    }))
+}
+
+fn response_framing(request: &RequestHead, response: &ResponseHead) -> ResponseFraming {
+    if response.status == 101 {
+        return ResponseFraming::CloseDelimited;
+    }
+    if request.method == "HEAD"
+        || response.status == 204
+        || response.status == 304
+        || (100..200).contains(&response.status)
+    {
+        return ResponseFraming::Length(0);
+    }
+    let transfer_encodings = header_values(&response.headers, "transfer-encoding");
+    if !transfer_encodings.is_empty() {
+        let last = transfer_encodings
+            .iter()
+            .flat_map(|value| value.split(','))
+            .map(str::trim)
+            .rfind(|token| !token.is_empty());
+        return if last.is_some_and(|token| token.eq_ignore_ascii_case("chunked")) {
+            ResponseFraming::Chunked
+        } else {
+            ResponseFraming::CloseDelimited
+        };
+    }
+    let content_lengths = header_values(&response.headers, "content-length");
+    match content_lengths.as_slice() {
+        [value] => parse_content_length(value)
+            .map(ResponseFraming::Length)
+            .unwrap_or(ResponseFraming::CloseDelimited),
+        _ => ResponseFraming::CloseDelimited,
+    }
+}
+
+/// Drop the hop-by-hop `Connection`/`Keep-Alive` headers Docker sent for its
+/// own single-request connection, and announce `Connection: close` to the
+/// client only when this client connection will actually be closed. All other
+/// header bytes are preserved exactly.
+fn rewrite_response_head(raw: &[u8], keep_alive: bool) -> Vec<u8> {
+    let mut out = Vec::with_capacity(raw.len() + 19);
+    let mut pos = 0usize;
+    let mut status_line = true;
+    while let Some(end) = find_crlf(raw, pos) {
+        if end == pos {
+            break;
+        }
+        let line = &raw[pos..end];
+        let hop_by_hop = !status_line && {
+            let name = line.split(|byte| *byte == b':').next().unwrap_or_default();
+            let name = name.trim_ascii();
+            name.eq_ignore_ascii_case(b"connection") || name.eq_ignore_ascii_case(b"keep-alive")
+        };
+        if !hop_by_hop {
+            out.extend_from_slice(line);
+            out.extend_from_slice(b"\r\n");
+        }
+        status_line = false;
+        pos = end + 2;
+    }
+    if !keep_alive {
+        out.extend_from_slice(b"Connection: close\r\n");
+    }
+    out.extend_from_slice(b"\r\n");
+    out
+}
+
+async fn read_create_body(
+    client: &mut Client,
+    head: &RequestHead,
+    framing: BodyFraming,
+    max_body: usize,
+) -> io::Result<Vec<u8>> {
+    if head.method != "POST" {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "container create must use POST",
+        ));
+    }
+    match framing {
+        BodyFraming::Chunked => {
+            let encoded_limit = max_body.saturating_mul(2).saturating_add(64 * 1024);
+            loop {
+                if let Some((body, consumed)) = decode_chunked(&client.buf, max_body)? {
+                    client.buf.drain(..consumed);
+                    return Ok(body);
+                }
+                if client.buf.len() > encoded_limit {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "chunked create body exceeds policy inspection limit",
+                    ));
+                }
+                if client
+                    .fill(Some(READ_TIMEOUT), "timed out reading chunked body")
+                    .await?
+                    == 0
+                {
+                    return Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "client EOF inside chunked body",
+                    ));
+                }
+            }
+        }
+        BodyFraming::Length(length) => {
+            if length > max_body as u64 {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "container create body exceeds policy inspection limit",
+                ));
+            }
+            let length = length as usize;
+            while client.buf.len() < length {
+                if client
+                    .fill(Some(READ_TIMEOUT), "timed out reading request body")
+                    .await?
+                    == 0
+                {
+                    return Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "client EOF inside request body",
+                    ));
+                }
+            }
+            Ok(client.buf.drain(..length).collect())
+        }
+    }
+}
+
+/// True for headers that only describe this hop and must not be forwarded on
+/// the single-request upstream connection.
+fn is_hop_by_hop_request_header(name: &str) -> bool {
+    name.eq_ignore_ascii_case("connection")
+        || name.eq_ignore_ascii_case("keep-alive")
+        || name.eq_ignore_ascii_case("upgrade")
+}
+
+fn reframe_request_head_close(head: &RequestHead) -> Vec<u8> {
+    let mut out = format!("{} {} HTTP/1.{}\r\n", head.method, head.path, head.version).into_bytes();
+    for (name, value) in &head.headers {
+        if is_hop_by_hop_request_header(name) {
+            continue;
+        }
+        out.extend_from_slice(name.as_bytes());
+        out.extend_from_slice(b": ");
+        out.extend_from_slice(value.as_bytes());
+        out.extend_from_slice(b"\r\n");
+    }
+    out.extend_from_slice(b"Connection: close\r\n\r\n");
+    out
+}
+
+fn reframe_request(head: &RequestHead, body: &[u8]) -> Vec<u8> {
+    let mut out = format!("{} {} HTTP/1.{}\r\n", head.method, head.path, head.version).into_bytes();
+    for (name, value) in &head.headers {
+        if name.eq_ignore_ascii_case("content-length")
+            || name.eq_ignore_ascii_case("transfer-encoding")
+            || is_hop_by_hop_request_header(name)
+        {
+            continue;
+        }
+        out.extend_from_slice(name.as_bytes());
+        out.extend_from_slice(b": ");
+        out.extend_from_slice(value.as_bytes());
+        out.extend_from_slice(b"\r\n");
+    }
+    out.extend_from_slice(b"Connection: close\r\n");
+    out.extend_from_slice(format!("Content-Length: {}\r\n\r\n", body.len()).as_bytes());
+    out.extend_from_slice(body);
+    out
 }
 
 fn quota_key_for_create(
@@ -303,51 +1121,6 @@ fn quota_key_for_create(
     Ok(Some(key.to_string()))
 }
 
-async fn read_response_head(upstream: &mut UnixStream) -> io::Result<Vec<u8>> {
-    let mut raw = Vec::new();
-    let mut chunk = [0u8; 8192];
-    loop {
-        if find_head_end(&raw).is_some() {
-            break;
-        }
-        if raw.len() >= MAX_HEAD_BYTES {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "Docker response head too large",
-            ));
-        }
-        let read = tokio::time::timeout(CREATE_RESPONSE_TIMEOUT, upstream.read(&mut chunk))
-            .await
-            .map_err(|_| {
-                io::Error::new(
-                    io::ErrorKind::TimedOut,
-                    "timed out reading Docker response head",
-                )
-            })??;
-        if read == 0 {
-            return Err(io::Error::new(
-                io::ErrorKind::UnexpectedEof,
-                "Docker closed before create response head",
-            ));
-        }
-        raw.extend_from_slice(&chunk[..read]);
-    }
-    let head_len = find_head_end(&raw).expect("checked");
-    let mut parsed_headers = [httparse::EMPTY_HEADER; 128];
-    let mut response = httparse::Response::new(&mut parsed_headers);
-    if !response
-        .parse(&raw[..head_len])
-        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "malformed Docker response head"))?
-        .is_complete()
-    {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "incomplete Docker response head",
-        ));
-    }
-    Ok(raw)
-}
-
 /// Rewrite only the request target in the first HTTP line, preserving the
 /// original header bytes and any already-read trailing bytes exactly. This is
 /// used for workerd's hard-coded `/networks/bridge` probe; the response shape
@@ -372,202 +1145,6 @@ fn rewrite_request_target(mut head: RequestHead, target: &str) -> io::Result<Req
     head.path = target.to_string();
     head.raw = raw;
     Ok(head)
-}
-
-struct FramedCreateRequest {
-    head: RequestHead,
-    body: Vec<u8>,
-    /// Bytes already read after the body (normally HTTP pipelining). Rejected
-    /// fail-closed so no second HTTP request can be smuggled over the socket.
-    trailing: Vec<u8>,
-}
-
-async fn read_request_head(client: &mut UnixStream) -> io::Result<Option<RequestHead>> {
-    let mut raw = Vec::new();
-    let mut chunk = [0u8; 8192];
-    let head_len = loop {
-        if let Some(pos) = find_head_end(&raw) {
-            break pos;
-        }
-        if raw.len() >= MAX_HEAD_BYTES {
-            write_simple_error(client, 431, "request head too large").await?;
-            return Ok(None);
-        }
-        let read = tokio::time::timeout(READ_TIMEOUT, client.read(&mut chunk))
-            .await
-            .map_err(|_| {
-                io::Error::new(io::ErrorKind::TimedOut, "timed out reading request head")
-            })??;
-        if read == 0 {
-            return Ok(None);
-        }
-        raw.extend_from_slice(&chunk[..read]);
-    };
-
-    let mut parsed_headers = [httparse::EMPTY_HEADER; 128];
-    let mut request = httparse::Request::new(&mut parsed_headers);
-    let parsed = request
-        .parse(&raw[..head_len])
-        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "malformed HTTP request head"))?;
-    if !parsed.is_complete() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "incomplete HTTP request head",
-        ));
-    }
-    let version = request.version.ok_or_else(|| {
-        io::Error::new(io::ErrorKind::InvalidData, "missing HTTP request version")
-    })?;
-    let method = request
-        .method
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "missing HTTP method"))?
-        .to_string();
-    let path = request
-        .path
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "missing HTTP path"))?
-        .to_string();
-    let headers = request
-        .headers
-        .iter()
-        .map(|header| {
-            (
-                header.name.to_string(),
-                String::from_utf8_lossy(header.value).into_owned(),
-            )
-        })
-        .collect();
-    Ok(Some(RequestHead {
-        method,
-        path,
-        version,
-        headers,
-        head_len,
-        raw,
-    }))
-}
-
-async fn read_create_body(
-    client: &mut UnixStream,
-    head: RequestHead,
-    max_body: usize,
-) -> io::Result<FramedCreateRequest> {
-    if head.method != "POST" {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "container create must use POST",
-        ));
-    }
-    let transfer_encodings = header_values(&head.headers, "transfer-encoding");
-    let content_lengths = header_values(&head.headers, "content-length");
-    if !transfer_encodings.is_empty() && !content_lengths.is_empty() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "conflicting transfer-encoding and content-length",
-        ));
-    }
-    if transfer_encodings.len() > 1 || content_lengths.len() > 1 {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "duplicate body framing headers",
-        ));
-    }
-
-    let rest = head.raw[head.head_len..].to_vec();
-    if let Some(transfer_encoding) = transfer_encodings.first() {
-        if !transfer_encoding.trim().eq_ignore_ascii_case("chunked") {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "unsupported transfer encoding",
-            ));
-        }
-        read_chunked_body(client, head, rest, max_body).await
-    } else {
-        let content_length = match content_lengths.first() {
-            Some(value) => value.trim().parse::<usize>().map_err(|_| {
-                io::Error::new(io::ErrorKind::InvalidData, "invalid content-length")
-            })?,
-            None => 0,
-        };
-        if content_length > max_body {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "container create body exceeds policy inspection limit",
-            ));
-        }
-        read_fixed_body(client, head, rest, content_length).await
-    }
-}
-
-async fn read_fixed_body(
-    client: &mut UnixStream,
-    head: RequestHead,
-    mut rest: Vec<u8>,
-    content_length: usize,
-) -> io::Result<FramedCreateRequest> {
-    while rest.len() < content_length {
-        let mut chunk = [0u8; 8192];
-        let read = tokio::time::timeout(READ_TIMEOUT, client.read(&mut chunk))
-            .await
-            .map_err(|_| {
-                io::Error::new(io::ErrorKind::TimedOut, "timed out reading request body")
-            })??;
-        if read == 0 {
-            return Err(io::Error::new(
-                io::ErrorKind::UnexpectedEof,
-                "client EOF inside request body",
-            ));
-        }
-        rest.extend_from_slice(&chunk[..read]);
-    }
-    let body = rest[..content_length].to_vec();
-    let trailing = rest[content_length..].to_vec();
-    Ok(FramedCreateRequest {
-        head,
-        body,
-        trailing,
-    })
-}
-
-async fn read_chunked_body(
-    client: &mut UnixStream,
-    head: RequestHead,
-    mut rest: Vec<u8>,
-    max_body: usize,
-) -> io::Result<FramedCreateRequest> {
-    let encoded_limit = max_body.saturating_mul(2).saturating_add(64 * 1024);
-    loop {
-        match decode_chunked(&rest, max_body) {
-            Ok(Some((body, consumed))) => {
-                let trailing = rest[consumed..].to_vec();
-                return Ok(FramedCreateRequest {
-                    head,
-                    body,
-                    trailing,
-                });
-            }
-            Ok(None) => {}
-            Err(error) => return Err(error),
-        }
-        if rest.len() > encoded_limit {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "chunked create body exceeds policy inspection limit",
-            ));
-        }
-        let mut chunk = [0u8; 8192];
-        let read = tokio::time::timeout(READ_TIMEOUT, client.read(&mut chunk))
-            .await
-            .map_err(|_| {
-                io::Error::new(io::ErrorKind::TimedOut, "timed out reading chunked body")
-            })??;
-        if read == 0 {
-            return Err(io::Error::new(
-                io::ErrorKind::UnexpectedEof,
-                "client EOF inside chunked body",
-            ));
-        }
-        rest.extend_from_slice(&chunk[..read]);
-    }
 }
 
 fn decode_chunked(input: &[u8], max_body: usize) -> io::Result<Option<(Vec<u8>, usize)>> {
@@ -619,123 +1196,6 @@ fn is_upgrade_request(head: &RequestHead) -> bool {
     head.headers
         .iter()
         .any(|(name, value)| name.eq_ignore_ascii_case("upgrade") && !value.trim().is_empty())
-}
-
-fn reframe_request_head_close(head: &RequestHead) -> Vec<u8> {
-    let mut out = format!("{} {} HTTP/1.{}\r\n", head.method, head.path, head.version).into_bytes();
-    for (name, value) in &head.headers {
-        if name.eq_ignore_ascii_case("connection") {
-            continue;
-        }
-        out.extend_from_slice(name.as_bytes());
-        out.extend_from_slice(b": ");
-        out.extend_from_slice(value.as_bytes());
-        out.extend_from_slice(b"\r\n");
-    }
-    out.extend_from_slice(b"Connection: close\r\n\r\n");
-    out
-}
-
-async fn forward_single_non_create_request(
-    client: &mut UnixStream,
-    upstream: &mut UnixStream,
-    head: &RequestHead,
-) -> io::Result<(u64, u64)> {
-    let chunked = head.headers.iter().any(|(name, value)| {
-        name.eq_ignore_ascii_case("transfer-encoding")
-            && value.to_ascii_lowercase().contains("chunked")
-    });
-    let content_length = head
-        .headers
-        .iter()
-        .find(|(name, _)| name.eq_ignore_ascii_case("content-length"))
-        .and_then(|(_, value)| value.trim().parse::<usize>().ok());
-
-    let buffered = &head.raw[head.head_len..];
-    let rewritten_head = reframe_request_head_close(head);
-
-    if chunked {
-        // Only one HTTP request is allowed per connection; reject pipelined
-        // bytes after the terminating zero-length chunk is forwarded.
-        upstream.write_all(&rewritten_head).await?;
-        let mut sent = rewritten_head.len() as u64;
-        if !buffered.is_empty() {
-            upstream.write_all(buffered).await?;
-            sent += buffered.len() as u64;
-        }
-        // Half-close once the client closes its write side; Connection: close
-        // instructs Docker to close after this single response.
-        let (mut c_rd, mut c_wr) = client.split();
-        let (mut u_rd, mut u_wr) = upstream.split();
-        let c2u = async {
-            let n = tokio::io::copy(&mut c_rd, &mut u_wr).await;
-            let _ = u_wr.shutdown().await;
-            n
-        };
-        let u2c = async {
-            let n = tokio::io::copy(&mut u_rd, &mut c_wr).await;
-            let _ = c_wr.shutdown().await;
-            n
-        };
-        let (c_res, u_res) = tokio::join!(c2u, u2c);
-        return Ok((sent + c_res.unwrap_or(0), u_res?));
-    }
-
-    let expected_body = content_length.unwrap_or(0);
-    if buffered.len() > expected_body {
-        write_simple_error(
-            client,
-            400,
-            "pipelined requests on Docker proxy connection are not allowed",
-        )
-        .await?;
-        return Ok((0, 0));
-    }
-
-    upstream.write_all(&rewritten_head).await?;
-    let mut sent = rewritten_head.len() as u64;
-    if !buffered.is_empty() {
-        upstream.write_all(buffered).await?;
-        sent += buffered.len() as u64;
-    }
-    let remaining = expected_body - buffered.len();
-    if remaining > 0 {
-        let mut limited = client.take(remaining as u64);
-        let copied = tokio::io::copy(&mut limited, upstream).await?;
-        sent += copied;
-        if copied < remaining as u64 {
-            return Err(io::Error::new(
-                io::ErrorKind::UnexpectedEof,
-                "truncated request body on Docker proxy connection",
-            ));
-        }
-    }
-    // Half-close write side to Docker so no second HTTP/1.1 keep-alive request
-    // can ever reach the Docker daemon on this connection.
-    upstream.shutdown().await?;
-    let received = tokio::io::copy(upstream, client).await?;
-    let _ = client.shutdown().await;
-    Ok((sent, received))
-}
-
-fn reframe_request(head: &RequestHead, body: &[u8]) -> Vec<u8> {
-    let mut out = format!("{} {} HTTP/1.{}\r\n", head.method, head.path, head.version).into_bytes();
-    for (name, value) in &head.headers {
-        if name.eq_ignore_ascii_case("content-length")
-            || name.eq_ignore_ascii_case("transfer-encoding")
-            || name.eq_ignore_ascii_case("connection")
-        {
-            continue;
-        }
-        out.extend_from_slice(name.as_bytes());
-        out.extend_from_slice(b": ");
-        out.extend_from_slice(value.as_bytes());
-        out.extend_from_slice(b"\r\n");
-    }
-    out.extend_from_slice(b"Connection: close\r\n");
-    out.extend_from_slice(format!("Content-Length: {}\r\n\r\n", body.len()).as_bytes());
-    out.extend_from_slice(body);
-    out
 }
 
 fn create_name_from_path(path: &str) -> Option<Option<String>> {
@@ -1010,7 +1470,6 @@ mod tests {
                 ("Host".to_string(), "docker".to_string()),
                 ("X-Test".to_string(), "keep".to_string()),
             ],
-            head_len: raw.len() - 8,
             raw: raw.to_vec(),
         };
         let network = format!("of-{}", "a".repeat(64));
