@@ -2,7 +2,8 @@
 //! If-Match / If-None-Match conditional writes, ListObjectsV2 with bounded pagination.
 //! `put_file` streams files above a small threshold through CreateMultipartUpload /
 //! UploadPart / CompleteMultipartUpload (conditional completion for CAS), so a snapshot
-//! upload never buffers the whole object.
+//! upload never buffers the whole object. `get_to_file` streams the body with a per-read
+//! idle timeout, so restoring a snapshot is not capped by the per-request timeout.
 //!
 //! Compatibility (section 12 unproven item): S3 conditional-write semantics differ across backends (R2/MinIO/newer AWS);
 //! when `conditional_writes=false`, CAS calls return
@@ -30,7 +31,9 @@ pub struct S3StoreConfig {
     pub access_key: String,
     /// Secret access key.
     pub secret_key: SecretString,
-    /// Per-request timeout.
+    /// Per-request timeout for ordinary (non-streaming) calls. A streaming
+    /// download applies it per read instead, so a large snapshot may take
+    /// longer than this overall as long as bytes keep arriving.
     pub timeout: Duration,
     /// The backend supports S3 conditional-write headers; `false` -> CAS fails closed.
     pub conditional_writes: bool,
@@ -117,6 +120,10 @@ const MULTIPART_THRESHOLD_BYTES: u64 = 8 * 1024 * 1024;
 const MULTIPART_PART_BYTES: u64 = 16 * 1024 * 1024;
 /// S3 caps one multipart upload at 10,000 parts.
 const MULTIPART_MAX_PARTS: u64 = 10_000;
+/// CompleteMultipartUpload is not bounded by the ordinary per-request timeout:
+/// a backend finalizing a multi-GiB object can legitimately keep the connection
+/// open longer than that. It gets this multiple of the configured timeout.
+const COMPLETE_TIMEOUT_FACTOR: u32 = 6;
 
 /// Part size that keeps `len` within the S3 part-count limit while never going
 /// below [`MULTIPART_PART_BYTES`]. Rounded up to whole MiB.
@@ -134,8 +141,10 @@ impl S3Store {
         if super::sigv4::host_of(&cfg.endpoint).is_err() {
             return Err(StoreError::unavailable(false, "s3 endpoint has no host"));
         }
+        // No client-wide total timeout: each request below applies one, except
+        // streaming downloads, which must be allowed to outlive it (a snapshot
+        // download is bounded by progress, not by wall-clock time).
         let client = Client::builder()
-            .timeout(cfg.timeout)
             .connect_timeout(cfg.timeout.min(Duration::from_secs(5)))
             .build()
             .map_err(|_| StoreError::unavailable(false, "reqwest client build"))?;
@@ -171,6 +180,17 @@ impl S3Store {
     }
 
     async fn send(&self, req: SignedRequest) -> Result<reqwest::Response, StoreError> {
+        self.send_with_timeout(req, Some(self.cfg.timeout)).await
+    }
+
+    /// Send one signed request with an optional total timeout. `None` is only
+    /// for streaming downloads, where the caller bounds each read instead so
+    /// the whole body is not capped at the per-request timeout.
+    async fn send_with_timeout(
+        &self,
+        req: SignedRequest,
+        timeout: Option<Duration>,
+    ) -> Result<reqwest::Response, StoreError> {
         let headers = self
             .signer
             .sign(&req)
@@ -185,6 +205,9 @@ impl S3Store {
             return Err(StoreError::unavailable(false, "signed path diverged"));
         }
         let mut b = self.client.request(req.method.clone(), url);
+        if let Some(timeout) = timeout {
+            b = b.timeout(timeout);
+        }
         for (name, value) in headers.iter() {
             b = b.header(name, value);
         }
@@ -391,7 +414,11 @@ impl S3Store {
             headers,
             body: xml.into_bytes(),
         };
-        let resp = self.send(req).await?;
+        // Finalizing a large object can take far longer than a normal request;
+        // timing it out at the regular per-request value used to abort uploads
+        // that had in fact completed (see the HEAD check in put_file_multipart).
+        let timeout = self.cfg.timeout.saturating_mul(COMPLETE_TIMEOUT_FACTOR);
+        let resp = self.send_with_timeout(req, Some(timeout)).await?;
         let status = resp.status().as_u16();
         if status == 412 {
             return Err(StoreError::PreconditionFailed);
@@ -462,26 +489,54 @@ impl S3Store {
             ));
         }
         let upload_id = self.create_multipart(key).await?;
+        let (parts, sha256) = match self.upload_parts(key, &upload_id, src, len).await {
+            Ok(uploaded) => uploaded,
+            Err(e) => {
+                self.abort_multipart(key, &upload_id).await;
+                return Err(e);
+            }
+        };
         match self
-            .upload_parts_and_complete(key, &upload_id, src, len, if_none_match)
+            .complete_multipart(key, &upload_id, &parts, if_none_match)
             .await
         {
-            Ok(outcome) => Ok(outcome),
+            Ok(etag) => Ok(super::FilePutOutcome { etag, sha256, len }),
             Err(e) => {
+                // A timeout or 5xx can arrive after the backend already
+                // committed the object (S3 keeps the connection open while it
+                // finalizes). HEAD before declaring failure and aborting, so a
+                // completed upload is not reported as an error.
+                if matches!(
+                    e,
+                    StoreError::Unavailable {
+                        retryable: true,
+                        ..
+                    }
+                ) {
+                    if let Ok(Some(meta)) = self.head(key).await {
+                        if meta.size == len {
+                            return Ok(super::FilePutOutcome {
+                                etag: meta.etag,
+                                sha256,
+                                len,
+                            });
+                        }
+                    }
+                }
                 self.abort_multipart(key, &upload_id).await;
                 Err(e)
             }
         }
     }
 
-    async fn upload_parts_and_complete(
+    /// Upload every part and return their ETags plus the content sha256.
+    async fn upload_parts(
         &self,
         key: &str,
         upload_id: &str,
         src: &std::path::Path,
         len: u64,
-        if_none_match: bool,
-    ) -> Result<super::FilePutOutcome, StoreError> {
+    ) -> Result<(Vec<(u32, String)>, String), StoreError> {
         use sha2::Digest;
         use std::io::Read;
         let mut file = std::fs::File::open(src)
@@ -501,14 +556,84 @@ impl S3Store {
             parts.push((number, etag));
             offset += want as u64;
         }
-        let etag = self
-            .complete_multipart(key, upload_id, &parts, if_none_match)
-            .await?;
-        Ok(super::FilePutOutcome {
+        Ok((parts, hex::encode(hasher.finalize())))
+    }
+}
+
+impl S3Store {
+    /// One streaming download attempt: the response headers and every read are
+    /// bounded by the configured timeout, but the body as a whole is not.
+    async fn get_to_file_once(
+        &self,
+        key: &str,
+        dest: &std::path::Path,
+    ) -> Result<Option<FileGetOutcome>, StoreError> {
+        let path = self.object_path(key)?;
+        let req = SignedRequest {
+            method: reqwest::Method::GET,
+            path,
+            query: Vec::new(),
+            headers: Vec::new(),
+            body: Vec::new(),
+        };
+        // No total timeout on the request: only the wait for the response head
+        // uses the configured timeout, the body below is timed per read.
+        let resp = tokio::time::timeout(self.cfg.timeout, self.send_with_timeout(req, None))
+            .await
+            .map_err(|_| StoreError::unavailable(true, "get_to_file headers timeout"))??;
+        let status = resp.status().as_u16();
+        if status == 404 {
+            return Ok(None);
+        }
+        if !(200..300).contains(&status) {
+            return Err(status_err(status));
+        }
+        let etag = resp
+            .headers()
+            .get("etag")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or_default()
+            .trim_matches('"')
+            .to_string();
+        use futures_util::StreamExt;
+        use sha2::Digest;
+        use std::io::Write;
+        let mut w = std::fs::File::create(dest)
+            .map_err(|e| StoreError::unavailable(true, format!("get_to_file dst: {e}")))?;
+        let mut hasher = sha2::Sha256::new();
+        let mut len = 0u64;
+        let mut stream = resp.bytes_stream();
+        loop {
+            let next = match tokio::time::timeout(self.cfg.timeout, stream.next()).await {
+                Ok(next) => next,
+                Err(_) => {
+                    return Err(StoreError::unavailable(
+                        true,
+                        "get_to_file body read timeout",
+                    ))
+                }
+            };
+            match next {
+                None => break,
+                Some(Err(e)) => {
+                    return Err(StoreError::unavailable(true, format!("body stream: {e}")))
+                }
+                Some(Ok(c)) => {
+                    hasher.update(&c);
+                    w.write_all(&c).map_err(|e| {
+                        StoreError::unavailable(true, format!("get_to_file write: {e}"))
+                    })?;
+                    len += c.len() as u64;
+                }
+            }
+        }
+        Ok(Some(FileGetOutcome {
             etag,
+            // 2026-11-15: finalize() is already a digest -- it must not go through sha256_hex again
+            // (that would compute sha256(sha256(x)), and restore would never match the sha).
             sha256: hex::encode(hasher.finalize()),
             len,
-        })
+        }))
     }
 }
 
@@ -791,56 +916,34 @@ impl ObjectStore for S3Store {
         key: &str,
         dest: &std::path::Path,
     ) -> Result<Option<FileGetOutcome>, StoreError> {
-        self.idempotent(|| async {
-            let path = self.object_path(key)?;
-            let req = SignedRequest {
-                method: reqwest::Method::GET,
-                path,
-                query: Vec::new(),
-                headers: Vec::new(),
-                body: Vec::new(),
-            };
-            let resp = self.send(req).await?;
-            let status = resp.status().as_u16();
-            if status == 404 {
-                return Ok(None);
+        // Downloads are not bounded by a total-request timeout: a multi-GiB
+        // snapshot cannot finish within one request timeout even on a healthy
+        // link, and failing it after `gc_orphans` removed older segments would
+        // lose the database. Each read is bounded by the configured timeout
+        // instead, so the download only fails when it stops making progress.
+        let plan = super::deadline::RetryPlan {
+            max_attempts: self.cfg.retries.max(1),
+            ..super::deadline::RetryPlan::default()
+        };
+        let mut last = StoreError::unavailable(true, "get_to_file failed");
+        for attempt in 0..plan.max_attempts {
+            match self.get_to_file_once(key, dest).await {
+                Ok(outcome) => return Ok(outcome),
+                Err(
+                    e @ StoreError::Unavailable {
+                        retryable: true, ..
+                    },
+                ) => {
+                    last = e;
+                    if attempt + 1 >= plan.max_attempts {
+                        break;
+                    }
+                    tokio::time::sleep(plan.delay_for(attempt + 1)).await;
+                }
+                Err(e) => return Err(e),
             }
-            if !(200..300).contains(&status) {
-                return Err(status_err(status));
-            }
-            let etag = resp
-                .headers()
-                .get("etag")
-                .and_then(|v| v.to_str().ok())
-                .unwrap_or_default()
-                .trim_matches('"')
-                .to_string();
-            use futures_util::StreamExt;
-            use sha2::Digest;
-            use std::io::Write;
-            let mut w = std::fs::File::create(dest)
-                .map_err(|e| StoreError::unavailable(true, format!("get_to_file dst: {e}")))?;
-            let mut hasher = sha2::Sha256::new();
-            let mut len = 0u64;
-            let mut stream = resp.bytes_stream();
-            while let Some(chunk) = stream.next().await {
-                let c = chunk
-                    .map_err(|e| StoreError::unavailable(true, format!("body stream: {e}")))?;
-                hasher.update(&c);
-                w.write_all(&c).map_err(|e| {
-                    StoreError::unavailable(true, format!("get_to_file write: {e}"))
-                })?;
-                len += c.len() as u64;
-            }
-            Ok(Some(FileGetOutcome {
-                etag,
-                // 2026-11-15: finalize() is already a digest -- it must not go through sha256_hex again
-                // (that would compute sha256(sha256(x)), and restore would never match the sha).
-                sha256: hex::encode(hasher.finalize()),
-                len,
-            }))
-        })
-        .await
+        }
+        Err(last)
     }
 
     /// T36b/RV-R8 #7: stream a local file into the store. Small files take the
