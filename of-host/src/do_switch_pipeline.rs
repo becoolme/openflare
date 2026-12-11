@@ -193,8 +193,8 @@ impl PipeFail {
 #[derive(Debug)]
 pub struct PipeOk {
     /// WAL stream label (committed snapshot seq) for `wal.start`.
-    /// 0 = genesis/no-snapshot (or a tolerated label-read failure —
-    /// the serial `.ok()` path degraded identically).
+    /// 0 = genesis/no-snapshot. A failed label read is NOT tolerated:
+    /// the class fails closed rather than starting a genesis stream.
     pub seq_label: u64,
 }
 
@@ -1217,8 +1217,11 @@ fn phase_two(deps: &PipeDeps<'_>, input: &PipeIn, p1: &Phase1Out, abort: &Abort)
         }
     }
     // WAL stream label — the committed snapshot seq AFTER the claim.
-    // A read failure degrades to label 0 (the serial `.ok()` path was
-    // identically tolerant); a slow read still hits the op bound.
+    // A read failure MUST fail closed: silently degrading to label 0
+    // would start a genesis stream that can never adopt the class's
+    // committed chain (its anchor lives at the real seq), turning a
+    // transient store error into a permanent RPO regression. A slow
+    // read still hits the op bound.
     if let Some(snap) = &deps.snap {
         if snap.wal.is_some() {
             if let Err(f) = gate(deps, abort, "record_read") {
@@ -1236,14 +1239,30 @@ fn phase_two(deps: &PipeDeps<'_>, input: &PipeIn, p1: &Phase1Out, abort: &Abort)
                     result: Err(f),
                 };
             }
+            let rec = match rec {
+                Ok(rec) => rec,
+                Err(e) => {
+                    crate::metrics::registry().inc(
+                        "of_host_do_wal_label_read_failures_total",
+                        &[("tenant", deps.tenant)],
+                        1.0,
+                    );
+                    tracing::error!(
+                        tenant = %deps.tenant,
+                        class = %input.scope.class_key,
+                        %e,
+                        "do wal seq-label read failed; refusing to launch (fail closed — label 0 would be genesis)"
+                    );
+                    abort.store(true, Ordering::SeqCst);
+                    return Phase2Out {
+                        claimed,
+                        result: Err(PipeFail::Restore(e.to_string())),
+                    };
+                }
+            };
             return Phase2Out {
                 claimed,
-                result: Ok(rec
-                    .ok()
-                    .flatten()
-                    .and_then(|x| x.snapshot)
-                    .map(|x| x.seq)
-                    .unwrap_or(0)),
+                result: Ok(rec.and_then(|x| x.snapshot).map(|x| x.seq).unwrap_or(0)),
             };
         }
     }
@@ -3555,6 +3574,80 @@ mod tests {
         assert_eq!(get_val(&db, "b").as_deref(), Some("2"));
     }
 
+    /// #447: the phase-2 seq-label read is not decoration — label 0
+    /// means "genesis", whose segments are never adoptable. A failed
+    /// read must fail the class closed (rolling the claim back) rather
+    /// than silently starting a genesis stream that loses the class's
+    /// committed chain.
+    #[test]
+    fn issue447_phase2_label_read_failure_fails_closed() {
+        let dir = pipe_dir("p2-label-fail");
+        let tenant_dir = dir.join("do-t");
+        let class_key = "a".repeat(64);
+        let class_dir = tenant_dir.join("w").join(&class_key);
+        std::fs::create_dir_all(&class_dir).unwrap();
+        let base: std::sync::Arc<dyn ObjectStore> =
+            std::sync::Arc::new(of_objstore::MemoryStore::new());
+        let placement = ManifestDoPlacement::new(base.clone(), "cell-a", 60_000, 1_000);
+        let scope = PlacementScope {
+            tenant: "t".into(),
+            worker: "w".into(),
+            class_key: class_key.clone(),
+            class_dir,
+        };
+        let epoch = placement.acquire(&scope).unwrap().epoch;
+        let store: std::sync::Arc<dyn ObjectStore> = std::sync::Arc::new(FailingGetStore {
+            inner: base,
+            needle: crate::do_placement_store::placement_key(&class_key),
+        });
+        let snap_placement = ManifestDoPlacement::new(store.clone(), "cell-a", 60_000, 1_000);
+        let wal = DoWalReplicator::new(
+            wal_cfg(),
+            store.clone(),
+            dir.join("wtmp"),
+            std::sync::Arc::new(|| 1_000_000u64),
+        );
+        let deps = PipeDeps {
+            tenant: "t",
+            tenant_dir: &tenant_dir,
+            placement: &placement,
+            snap: Some(SnapView {
+                store: &store,
+                placement: &snap_placement,
+                wal: Some(&wal),
+            }),
+            cfg: cfg(1),
+            t0: Instant::now(),
+        };
+        let p1 = Phase1Out {
+            acquired: Some(PlacementLease {
+                epoch,
+                expires_at_ms: u64::MAX / 2,
+            }),
+            carried: false,
+            stale_tail_epoch: None,
+            writer_epoch_before_claim: None,
+            result: Ok(()),
+        };
+        let abort = AtomicBool::new(false);
+        let input = PipeIn {
+            scope,
+            carry: Carry::None,
+            transfer_src: None,
+        };
+        let out = phase_two(&deps, &input, &p1, &abort);
+        assert!(out.claimed, "the claim landed before the label read");
+        assert!(
+            matches!(out.result, Err(PipeFail::Restore(_))),
+            "label read failure must fail closed, not report label 0: {:?}",
+            out.result
+        );
+        assert!(
+            abort.load(AOrd::SeqCst),
+            "sibling classes must stop starting work"
+        );
+    }
+
     /// No-WAL deps over the same fixture — the shape of a host that
     /// runs periodic snapshots only.
     fn b1_deps_no_wal(fx: &B1Fx, cfg: PipeCfg) -> PipeDeps<'_> {
@@ -4198,6 +4291,63 @@ mod tests {
         armed: bool,
         hit: bool,
         released: bool,
+    }
+
+    /// `ObjectStore` decorator that fails any `get` whose key contains
+    /// `needle` — injects one stage's read failure without touching
+    /// the rest of the store surface.
+    struct FailingGetStore {
+        inner: std::sync::Arc<dyn ObjectStore>,
+        needle: String,
+    }
+
+    #[async_trait::async_trait]
+    impl ObjectStore for FailingGetStore {
+        async fn get(
+            &self,
+            key: &str,
+        ) -> Result<Option<of_objstore::StoredObject>, of_objstore::StoreError> {
+            if key.contains(&self.needle) {
+                return Err(of_objstore::StoreError::unavailable(
+                    true,
+                    "injected get failure",
+                ));
+            }
+            self.inner.get(key).await
+        }
+        async fn head(
+            &self,
+            key: &str,
+        ) -> Result<Option<of_objstore::ObjectMeta>, of_objstore::StoreError> {
+            self.inner.head(key).await
+        }
+        async fn put_if_none_match(
+            &self,
+            key: &str,
+            body: &[u8],
+        ) -> Result<String, of_objstore::StoreError> {
+            self.inner.put_if_none_match(key, body).await
+        }
+        async fn put_if_match(
+            &self,
+            key: &str,
+            expected: &str,
+            body: &[u8],
+        ) -> Result<String, of_objstore::StoreError> {
+            self.inner.put_if_match(key, expected, body).await
+        }
+        async fn put(&self, key: &str, body: &[u8]) -> Result<String, of_objstore::StoreError> {
+            self.inner.put(key, body).await
+        }
+        async fn list(
+            &self,
+            prefix: &str,
+        ) -> Result<of_objstore::ListPage, of_objstore::StoreError> {
+            self.inner.list(prefix).await
+        }
+        async fn delete(&self, key: &str) -> Result<(), of_objstore::StoreError> {
+            self.inner.delete(key).await
+        }
     }
 
     /// `ObjectStore` decorator that pauses ONE read whose key contains
