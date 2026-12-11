@@ -1617,10 +1617,10 @@ const WARM_WATCH_INTERVAL: Duration = Duration::from_millis(200);
 /// storms against a tenant that cannot start).
 const WAKE_FAIL_COOLDOWN: Duration = Duration::from_secs(5);
 /// Issue #422: an off-actor periodic snapshot flight older than
-/// this is treated as lost (its task is aborted, the WAL label
-/// rolls back, the failure is metric'd) so a wedged blocking task
-/// or a dropped event can never gate snapshots for the tenant
-/// forever. Generous vs. the per-file backup deadlines in
+/// this is reported as stuck (`outcome="stuck"` metric + warning).
+/// It is not reaped: the blocking upload cannot be cancelled and
+/// may still commit, so only its own result frees the slot.
+/// Generous vs. the per-file backup deadlines in
 /// `of_sql::do_snap`: a legitimate multi-GB snapshot plus object
 /// upload can take minutes, a wedged one must not take forever.
 const DO_SNAP_FLIGHT_TIMEOUT: Duration = Duration::from_secs(600);
@@ -1843,6 +1843,9 @@ struct DoSnapFlight {
     class_key: String,
     started_at: Instant,
     task: Option<tokio::task::JoinHandle<()>>,
+    /// Set once the flight outlived `DO_SNAP_FLIGHT_TIMEOUT` and the
+    /// stuck warning was emitted (warn once, not every tick).
+    stuck_warned: bool,
 }
 
 /// Injectable dependencies (tests provide fakes).
@@ -2458,9 +2461,10 @@ impl Drop for Actor {
                 t.abort();
             }
         }
-        // Issue #422: an off-actor snapshot flight dies with the
-        // actor — its staging dir is reclaimed by the tmp sweep and
-        // the uncommitted objects stay unreachable orphans.
+        // Issue #422: abort the flight's wrapper with the actor. The
+        // blocking upload itself cannot be cancelled: it runs to its
+        // own end (epoch-fenced commit) and its result is dropped
+        // with the closed event channel.
         if let Some(f) = &self.do_snap_in_flight {
             if let Some(t) = &f.task {
                 t.abort();
@@ -5258,10 +5262,10 @@ impl Actor {
         if let Some(t) = self.do_lease_wake {
             consider(t);
         }
-        // Issue #422: wake at the snapshot flight's expiry so a
-        // lost result is reaped (and WAL rolled back) on time even
-        // when no other actor deadline lands first.
-        if let Some(f) = &self.do_snap_in_flight {
+        // Issue #422: wake at the snapshot flight's timeout so a
+        // stuck flight is reported on time even when no other actor
+        // deadline lands first (once — it is not reaped).
+        if let Some(f) = self.do_snap_in_flight.as_ref().filter(|f| !f.stuck_warned) {
             consider(f.started_at + DO_SNAP_FLIGHT_TIMEOUT);
         }
         if let Some(t) = self.retry_at {
@@ -7068,15 +7072,15 @@ impl Actor {
     /// when it lands. The outcome returns as `Ev::DoSnapDone` and
     /// `on_do_snap_done` folds it into WAL labels / metrics /
     /// `do_snap_ok_at` exactly as the inline path used to. A flight
-    /// older than `DO_SNAP_FLIGHT_TIMEOUT` is expired as a failure
-    /// (see `expire_do_snap_flight`). With no Tokio runtime current
+    /// older than `DO_SNAP_FLIGHT_TIMEOUT` is reported as stuck
+    /// but kept (see `warn_stuck_do_snap_flight`). With no Tokio runtime current
     /// (synchronous unit-test contexts only) the upload runs inline
     /// through the same completion handling.
     fn service_do_snapshots(&mut self) {
         let Some(snap) = self.deps.do_snap.clone() else {
             return;
         };
-        self.expire_do_snap_flight(&snap);
+        self.warn_stuck_do_snap_flight();
         let now_ms = wall_now_ms();
         let Some(active) = &mut self.active else {
             return;
@@ -7176,17 +7180,25 @@ impl Actor {
                         Ok(Err(e)) => Err(e.to_string()),
                         Err(e) => Err(format!("snapshot task failed: {e}")),
                     };
-                    let _ = tx.try_send(Ev::DoSnapDone {
-                        seq: flight_seq,
-                        class_key: ck,
-                        result,
-                    });
+                    // `send().await`, never `try_send`: dropping this
+                    // event on a full channel would leave a committed
+                    // snapshot unacknowledged and its WAL label in
+                    // limbo. The send only fails once the actor is
+                    // gone, and then nothing is left to update.
+                    let _ = tx
+                        .send(Ev::DoSnapDone {
+                            seq: flight_seq,
+                            class_key: ck,
+                            result,
+                        })
+                        .await;
                 });
                 self.do_snap_in_flight = Some(DoSnapFlight {
                     seq: flight_seq,
                     class_key,
                     started_at: t0,
                     task: Some(task),
+                    stuck_warned: false,
                 });
             } else {
                 // No runtime to offload to (synchronous test
@@ -7213,33 +7225,33 @@ impl Actor {
         self.update_do_snap_age_gauge(now_ms);
     }
 
-    /// Issue #422: reap a snapshot flight that never delivered its
-    /// `Ev::DoSnapDone` (wedged blocking task, full event channel):
-    /// abort the wrapper, roll the WAL label back via the shared
-    /// failure handling, and free the slot. A late result for the
-    /// expired flight is dropped by `on_do_snap_done`'s seq check.
-    fn expire_do_snap_flight(&mut self, snap: &DoSnapCtx) {
-        let expired = self
-            .do_snap_in_flight
-            .as_ref()
-            .is_some_and(|f| f.started_at.elapsed() >= DO_SNAP_FLIGHT_TIMEOUT);
-        if !expired {
+    /// Issue #422: report a snapshot flight that has run longer than
+    /// `DO_SNAP_FLIGHT_TIMEOUT`. The slot is deliberately NOT freed
+    /// and the WAL label NOT rolled back: the blocking upload cannot
+    /// be cancelled and may still commit its manifest at this seq,
+    /// so treating it as failed would roll the label back under a
+    /// committed baseline (frames emitted after that would never be
+    /// adopted on replay) and could start a second, overlapping
+    /// upload for the class. The flight is folded only by its own
+    /// `Ev::DoSnapDone`, which is delivered losslessly.
+    fn warn_stuck_do_snap_flight(&mut self) {
+        let Some(f) = self.do_snap_in_flight.as_mut() else {
+            return;
+        };
+        if f.stuck_warned || f.started_at.elapsed() < DO_SNAP_FLIGHT_TIMEOUT {
             return;
         }
-        let flight = self.do_snap_in_flight.take().expect("expiry checked");
-        if let Some(t) = &flight.task {
-            t.abort();
-        }
+        f.stuck_warned = true;
+        crate::metrics::registry().inc(
+            "of_host_do_snapshots_total",
+            &[("tenant", &self.tenant_id), ("outcome", "stuck")],
+            1.0,
+        );
         tracing::warn!(
             tenant = %self.tenant_id,
-            class = %flight.class_key,
-            "do periodic snapshot flight expired without a result; treating as failed"
-        );
-        self.finish_do_snap(
-            snap,
-            &flight.class_key,
-            Err("snapshot flight expired without a result".into()),
-            flight.started_at,
+            class = %f.class_key,
+            elapsed_s = f.started_at.elapsed().as_secs(),
+            "do periodic snapshot flight still running past its timeout; waiting for its result"
         );
     }
 
@@ -7330,9 +7342,8 @@ impl Actor {
     }
 
     /// Issue #422: land an off-actor snapshot result. A result
-    /// whose seq does not match the registered flight (expired, or
-    /// from a superseded dispatch) is dropped — expiry already
-    /// rolled the WAL label back exactly once.
+    /// whose seq does not match the registered flight (from a
+    /// superseded dispatch) is dropped.
     fn on_do_snap_done(
         &mut self,
         seq: u64,
@@ -13347,6 +13358,49 @@ sleep 10
             .expect("hot-writer snapshot must commit within its deadline");
         assert_eq!(snap.epoch, lease.epoch.0);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Issue #422: a flight running past `DO_SNAP_FLIGHT_TIMEOUT` is
+    /// reported once but never reaped. The blocking upload cannot be
+    /// cancelled and may still commit, so freeing the slot (and
+    /// rolling the WAL label back) on a timer would desync the label
+    /// from a committed baseline. Only the flight's own result frees
+    /// the slot.
+    #[tokio::test]
+    async fn stuck_do_snap_flight_is_reported_not_reaped() {
+        let mut actor = test_actor(SupervisorDeps::default());
+        let Some(started_at) =
+            Instant::now().checked_sub(DO_SNAP_FLIGHT_TIMEOUT + Duration::from_secs(1))
+        else {
+            return; // monotonic clock too young to backdate
+        };
+        actor.do_snap_seq = 7;
+        actor.do_snap_in_flight = Some(DoSnapFlight {
+            seq: 7,
+            class_key: "k".into(),
+            started_at,
+            task: None,
+            stuck_warned: false,
+        });
+        let stuck_pre = snap_outcome("stuck");
+        actor.warn_stuck_do_snap_flight();
+        actor.warn_stuck_do_snap_flight();
+        let f = actor
+            .do_snap_in_flight
+            .as_ref()
+            .expect("a stuck flight keeps its slot");
+        assert!(f.stuck_warned, "stuck flight is flagged");
+        assert_eq!(
+            snap_outcome("stuck"),
+            stuck_pre + 1.0,
+            "stuck flight is reported exactly once"
+        );
+        // A result for another flight does not free the slot.
+        actor.on_do_snap_done(6, "k", Err("superseded".into()));
+        assert!(actor.do_snap_in_flight.is_some());
+        // The flight's own (late) result does.
+        actor.on_do_snap_done(7, "k", Err("late failure".into()));
+        assert!(actor.do_snap_in_flight.is_none());
     }
 
     /// A worker removed from the spec whose class still has a pending
