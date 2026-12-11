@@ -251,3 +251,48 @@ pub fn quarantine_src(
     mark_quarantine(&src_worker_dir, &qname);
     Ok(())
 }
+
+/// Reclaim an expired quarantine: the `-sib-*` entries the quarantine
+/// moved aside, the quarantined dir itself, then the `.since` marker.
+///
+/// Siblings are renamed from `LEASE_FILE_SUFFIXES`, which mixes plain
+/// files with directories (`<key>.replaced-bak` is the swapped-out
+/// local class dir), so each entry is removed according to its own
+/// type. Siblings go FIRST: if one cannot be removed the parent dir
+/// and its marker stay in place, so the next expiry pass retries the
+/// whole set instead of stranding a sibling under the sweep's
+/// "decided with the parent" skip. Errors are returned, never ignored
+/// — a silent failure here leaks the entry forever.
+pub fn expire_quarantine(worker_dir: &Path, quarantine_name: &str) -> std::io::Result<()> {
+    let sibling_prefix = format!("{quarantine_name}-sib-");
+    for entry in std::fs::read_dir(worker_dir)?.flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        if name.starts_with(&sibling_prefix) {
+            remove_entry(&entry.path())?;
+        }
+    }
+    remove_entry(&worker_dir.join(quarantine_name))?;
+    match std::fs::remove_file(
+        worker_dir.join(format!("{quarantine_name}{QUARANTINE_SINCE_SUFFIX}")),
+    ) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e),
+    }
+}
+
+/// Remove one entry of either kind: directories recursively,
+/// everything else (files, symlinks — never followed) with
+/// `remove_file`. A missing path is a no-op, so a partially completed
+/// expiry resumes cleanly.
+fn remove_entry(path: &Path) -> std::io::Result<()> {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) if meta.is_dir() => std::fs::remove_dir_all(path),
+        Ok(_) => std::fs::remove_file(path),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e),
+    }
+}

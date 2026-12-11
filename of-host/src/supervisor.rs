@@ -4886,35 +4886,39 @@ impl Actor {
                     match age {
                         Some(a) if a >= retention => {
                             let _ = qbase;
-                            let path = class_entry.path();
-                            let _ = std::fs::remove_dir_all(&path);
-                            let _ = std::fs::remove_file(worker_dir.join(format!(
-                                "{cname}{}",
-                                crate::do_transfer::QUARANTINE_SINCE_SUFFIX
-                            )));
-                            for e in std::fs::read_dir(&worker_dir)
-                                .into_iter()
-                                .flatten()
-                                .flatten()
-                            {
-                                let n = e.file_name();
-                                if n.to_str()
-                                    .is_some_and(|n| n.starts_with(&format!("{cname}-sib-")))
-                                {
-                                    let _ = std::fs::remove_file(e.path());
+                            match crate::do_transfer::expire_quarantine(&worker_dir, cname) {
+                                Ok(()) => {
+                                    crate::metrics::registry().inc(
+                                        "of_host_do_dir_deletes_total",
+                                        &[("kind", "quarantine-expired")],
+                                        1.0,
+                                    );
+                                    tracing::warn!(
+                                        tenant = %self.tenant_id,
+                                        worker = worker_id,
+                                        entry = cname,
+                                        "do quarantine retention expired; fenced source removed"
+                                    );
+                                }
+                                Err(e) => {
+                                    // The parent and its marker are
+                                    // retained (siblings are removed
+                                    // first), so the next pass retries
+                                    // instead of skipping forever.
+                                    crate::metrics::registry().inc(
+                                        "of_host_do_sweep_failures_total",
+                                        &[],
+                                        1.0,
+                                    );
+                                    tracing::warn!(
+                                        tenant = %self.tenant_id,
+                                        worker = worker_id,
+                                        entry = cname,
+                                        %e,
+                                        "do quarantine expiry failed; retained for retry"
+                                    );
                                 }
                             }
-                            crate::metrics::registry().inc(
-                                "of_host_do_dir_deletes_total",
-                                &[("kind", "quarantine-expired")],
-                                1.0,
-                            );
-                            tracing::warn!(
-                                tenant = %self.tenant_id,
-                                worker = worker_id,
-                                entry = cname,
-                                "do quarantine retention expired; fenced source removed"
-                            );
                         }
                         Some(_) => {}
                         None => {
@@ -13987,6 +13991,86 @@ sleep 10
             .insert(String::new());
         actor.maybe_sweep_do_dirs();
         assert!(!tenant_dir.join("w-gone").exists());
+    }
+
+    /// Quarantine expiry must reclaim EVERY sibling `quarantine_src`
+    /// moved aside, including directory siblings: `<key>.replaced-bak`
+    /// is a swapped-out class dir, not a file. Before this guard the
+    /// sweep used `remove_file`, the directory survived, and the entry
+    /// then matched the "decided with the parent" skip forever.
+    #[tokio::test]
+    async fn quarantine_expiry_removes_directory_siblings() {
+        let dir = tmpdir("q-expiry-sib-dir");
+        let tenant_dir = dir.join("do-t");
+        let key = "ab".repeat(32);
+        let wdir = tenant_dir.join("w1");
+        let class_dir = wdir.join(&key);
+        std::fs::create_dir_all(&class_dir).unwrap();
+        std::fs::write(class_dir.join("o1.sqlite"), b"live").unwrap();
+        // A restore swapped this dir out and KEPT it for recovery — a
+        // non-empty DIRECTORY sibling of the class.
+        let bak = wdir.join(format!("{key}.replaced-bak"));
+        std::fs::create_dir_all(&bak).unwrap();
+        std::fs::write(bak.join("o1.sqlite"), b"damaged").unwrap();
+        std::fs::write(wdir.join(format!("{key}.lease-epoch")), b"1").unwrap();
+
+        crate::do_transfer::quarantine_src(&tenant_dir, "w1", &key).unwrap();
+        let qname = format!("{key}{}", crate::do_transfer::QUARANTINE_SUFFIX);
+        assert!(wdir.join(&qname).is_dir(), "class dir quarantined");
+        assert!(
+            wdir.join(format!("{qname}-sib-{key}.replaced-bak"))
+                .is_dir(),
+            "directory sibling follows the quarantine rename"
+        );
+
+        // Backdate the retention marker past the configured window.
+        std::fs::write(
+            wdir.join(format!(
+                "{qname}{}",
+                crate::do_transfer::QUARANTINE_SINCE_SUFFIX
+            )),
+            (wall_now_ms() - 60_000).to_string(),
+        )
+        .unwrap();
+
+        let store: Arc<dyn of_objstore::ObjectStore> = Arc::new(of_objstore::MemoryStore::new());
+        let plc = Arc::new(crate::do_placement_store::ManifestDoPlacement::new(
+            store.clone(),
+            "cell-test",
+            60_000,
+            30_000,
+        ));
+        let mut deps = snap_deps(&dir, store, plc);
+        Arc::get_mut(deps.do_snap.as_mut().unwrap())
+            .unwrap()
+            .xfer_quarantine_ms = 1_000;
+        let mut actor = test_actor(deps);
+        let mut live = fake_live_gen(&dir, u64::MAX / 2).await;
+        live.spec.worker_endpoints.insert(
+            "w1".to_string(),
+            crate::endpoint::WorkerEndpoint::Tcp("127.0.0.1:1".parse().unwrap()),
+        );
+        live.spec.do_storage = Some(crate::spec::DoStorageSpec {
+            tenant_dir: tenant_dir.clone(),
+            worker_classes: Default::default(),
+            transfer_sources: Default::default(),
+        });
+        actor.active = Some(live);
+        actor.do_tenant_dir = Some(tenant_dir.clone());
+
+        actor.maybe_sweep_do_dirs();
+
+        assert!(!wdir.join(&qname).exists(), "expired quarantine removed");
+        let leftovers: Vec<String> = std::fs::read_dir(&wdir)
+            .unwrap()
+            .flatten()
+            .filter_map(|e| e.file_name().to_str().map(str::to_owned))
+            .filter(|n| n.contains("-sib-"))
+            .collect();
+        assert!(
+            leftovers.is_empty(),
+            "quarantine siblings left behind: {leftovers:?}"
+        );
     }
 
     /// MIG-17c: `<uniqueKey>.wal-replay-pending` maps back to its
