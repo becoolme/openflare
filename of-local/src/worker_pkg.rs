@@ -1147,6 +1147,15 @@ pub fn pack_with_resolver(
     pack_inner(worker_dir, overrides, tenant_id, resolve_worker, None)
 }
 
+/// Deterministic standalone worker id for `name`: `w_` + the first 16
+/// hex chars of `sha256(name)`. Stable across deploys and across a
+/// delete + re-create, so per-worker state (DO tombstones) can be
+/// looked up by name even when no worker record exists.
+pub fn worker_id_for_name(name: &str) -> String {
+    let id_material = hex::encode(sha2::Sha256::digest(name.as_bytes()));
+    format!("w_{}", &id_material[..16])
+}
+
 /// [`pack_with_resolver`] + DO context -- the deploy entry point (the only caller that can supply
 /// keys/state for uniqueKey derivation and rename lineage).
 pub fn pack_with_ctx(
@@ -1936,7 +1945,7 @@ pub fn assemble(
     // set; uniqueKey = HMAC(pepper, "of-do:{tenant}:{worker}:{class}")
     // (ring hmac; pepper = deploy signing key material -- unpredictable to the worker,
     // stable server-side; rename inherits `from`'s key so the directory survives renames).
-    let worker_id = format!("w_{}", &id_material[..16]);
+    let worker_id = worker_id_for_name(&name);
     let mut durable_object_classes: Vec<DoClassDesired> = Vec::new();
     let mut deleted_do_unique_keys: Vec<String> = Vec::new();
     let has_do_cfg =

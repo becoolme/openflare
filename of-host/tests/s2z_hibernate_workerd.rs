@@ -922,7 +922,6 @@ fn dump_alarm_rows(do_dir: &Path, when: &str) {
     eprintln!("alarm probe {when}: {} rows {:?}", rows.len(), rows);
 }
 
-
 const MOD_DO_ALARM: &str = r#"
 import { DurableObject } from "cloudflare:workers";
 export class EventLog extends DurableObject {

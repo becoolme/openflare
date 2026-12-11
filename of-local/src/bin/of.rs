@@ -8,16 +8,18 @@
 //! only — never argv (shell history / ps).
 
 use of_local::cli::args::{arg, num_flag, positional, positional_with_bare};
+use of_local::cli::durable_objects::cmd_durable_objects_plane;
 use of_local::cli::hyperdrive::cmd_hyperdrive;
 use of_local::cli::k2::cmd_k2;
 use of_local::cli::output::print_json;
 use of_local::cli::pg::cmd_pg;
 use of_local::cli::plane::{
     cell_op_wait_ms, load_plane_config, plane_config_path, plane_context, resource_list,
-    selected_plane_profile, wait_plane_op,
+    selected_plane_profile, wait_plane_op, INVALID_CREDENTIAL_HINT,
 };
 use of_local::cli::secrets_store::cmd_secrets_store;
 use of_local::cli::vectorize::cmd_vectorize;
+use of_local::cli::workflows::cmd_workflows_plane;
 use of_local::{InitParams, LocalError, OfLocal};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -61,7 +63,7 @@ USAGE:
   of logout [--profile <name>]
   of profiles
   of whoami [--profile <name>]
-  of delete [--profile <name>] --worker <name>                 (control plane)
+  of delete [--profile <name> | --root <dir>] --worker <name>  (control plane or standalone root)
   of kv namespace list [--profile <name>]
   of kv namespace create <title> [--profile <name>]
   of kv namespace delete <title|namespace-id> [--profile <name>]
@@ -384,7 +386,17 @@ async fn run(args: Vec<String>) -> Result<(), String> {
         "containers" | "container" => cmd_containers(&args[1..]).await,
         "durable-objects" => cmd_durable_objects_plane(&args[1..]).await,
         "deploy" => cmd_deploy(&args[1..]).await,
-        "delete" => cmd_delete_plane(&args[1..]).await,
+        "delete" => {
+            // `--root` selects the standalone root (same dispatch rule
+            // as rollback/versions/status): delete the worker locally,
+            // publishing DO tombstones for its keys (#438). Without it
+            // the command deletes through the control plane.
+            if arg(&args[1..], "--root").is_some() {
+                let root = root_of(&args[1..])?;
+                return cmd_delete_local(&root, &args[1..]);
+            }
+            cmd_delete_plane(&args[1..]).await
+        }
         "check" => cmd_check(&args[1..]),
         "build" => cmd_build(&args[1..]),
         "artifact" => cmd_artifact(&args[1..]),
@@ -2570,7 +2582,6 @@ async fn plane_preflight(plane_url: &str) -> Result<(), String> {
 
 /// One honest sentence everywhere a credential fails verification: what
 /// went wrong plus how an operator mints a replacement key.
-const INVALID_CREDENTIAL_HINT: &str = "the plane rejected this credential; check the token, or mint a fresh API key (console, or POST /api/v1/api-keys with the master admin token)";
 
 /// GET one discovery collection during login. `Ok(None)` means the plane
 /// authenticated the credential but refused the listing — a scoped API
@@ -6753,194 +6764,6 @@ fn urlencoding_encode(value: &str) -> String {
         .collect()
 }
 
-async fn cmd_durable_objects_plane(args: &[String]) -> Result<(), String> {
-    let pos = positional(args);
-    let action = pos.first().map(String::as_str).unwrap_or("");
-    let arity_ok = match action {
-        "list" | "ls" | "transfer" | "rename" | "delete" | "rm" => pos.len() == 1,
-        "stats" | "instances" => pos.len() == 2,
-        _ => false,
-    };
-    if !arity_ok {
-        return Err("usage: of durable-objects list --worker <worker>|transfer --worker <worker> --from-script <worker> --from <class> --to <class>|rename --worker <worker> --from <class> --to <class>|delete --worker <worker> --class <class>|stats <class>|instances <class> [--profile <name>]".into());
-    }
-    let (client, cell, team) = plane_context(args).await?;
-    // `stats`/`instances` are cell-scoped observability reads keyed by the
-    // class name (the plane endpoints have no worker path segment); the
-    // lifecycle actions above are worker-scoped and require --worker.
-    if matches!(action, "stats" | "instances") {
-        let class = pos.get(1).expect("arity checked");
-        valid_plane_do_class_name(class)?;
-        let class_segment = of_local::plane::id_segment(class)?;
-        print_json(
-            &client
-                .get(&format!(
-                    "/api/v1/cells/{cell}/durable-objects/{class_segment}/{action}"
-                ))
-                .await?,
-        );
-        return Ok(());
-    }
-    let worker = arg(args, "--worker").ok_or("of durable-objects requires --worker <name>")?;
-    of_local::plane::valid_plane_id("worker name", worker)?;
-    let worker_segment = of_local::plane::id_segment(worker)?;
-    let base = format!(
-        "/api/v1/cells/{cell}/teams/{team}/workers/{worker_segment}/durable-object-classes"
-    );
-    match action {
-        "list" | "ls" => print_json(&client.get(&base).await?),
-        "rename" => {
-            let from =
-                arg(args, "--from").ok_or("durable-objects rename requires --from <class>")?;
-            valid_plane_do_class_name(from)?;
-            let to = arg(args, "--to").ok_or("durable-objects rename requires --to <class>")?;
-            valid_plane_do_class_name(to)?;
-            print_json(
-                &client
-                    .post(
-                        &format!("{base}/migrations"),
-                        serde_json::json!({
-                            "renamedClasses": [{ "from": from, "to": to }]
-                        }),
-                    )
-                    .await?,
-            );
-        }
-        "delete" | "rm" => {
-            let class =
-                arg(args, "--class").ok_or("durable-objects delete requires --class <class>")?;
-            valid_plane_do_class_name(class)?;
-            let class_segment = of_local::plane::id_segment(class)?;
-            print_json(&client.delete(&format!("{base}/{class_segment}")).await?);
-        }
-        "transfer" => {
-            let from_script = arg(args, "--from-script")
-                .ok_or("durable-objects transfer requires --from-script <worker>")?;
-            of_local::plane::valid_plane_id("from-script worker", from_script)?;
-            if from_script == worker {
-                return Err(
-                    "durable-objects transfer source and destination workers must differ".into(),
-                );
-            }
-            let from =
-                arg(args, "--from").ok_or("durable-objects transfer requires --from <class>")?;
-            valid_plane_do_class_name(from)?;
-            let to = arg(args, "--to").ok_or("durable-objects transfer requires --to <class>")?;
-            valid_plane_do_class_name(to)?;
-            print_json(
-                &client
-                    .post(
-                        &format!("{base}/migrations"),
-                        serde_json::json!({
-                            "transferredClasses": [{
-                                "from": from,
-                                "fromScript": from_script,
-                                "to": to,
-                            }]
-                        }),
-                    )
-                    .await?,
-            );
-        }
-        _ => unreachable!("durable-objects arity validation rejects unknown actions"),
-    }
-    Ok(())
-}
-
-async fn cmd_workflows_plane(args: &[String]) -> Result<(), String> {
-    let pos = positional(args);
-    let action = pos.first().map(String::as_str).unwrap_or("");
-    let arity_ok = match action {
-        "list" | "ls" => pos.len() == 1,
-        "upsert" | "create" | "delete" | "rm" | "stats" => pos.len() == 2,
-        "instances" => pos.len() == 2,
-        _ => false,
-    };
-    if !arity_ok {
-        return Err("usage: of workflows list --worker <worker>|upsert <workflow> --worker <worker> --class-name <class> --binding <env>|delete <workflow> --worker <worker>|stats <workflow> --worker <worker>|instances <workflow> [--profile <name>]".into());
-    }
-    let (client, cell, team) = plane_context(args).await?;
-    // `instances` is a cell-scoped observability read keyed by the workflow
-    // name alone (the plane endpoint has no worker path segment); every
-    // other action is worker-scoped and requires --worker.
-    if action == "instances" {
-        let workflow = pos.get(1).expect("arity checked");
-        if !of_local::plane::valid_plane_workflow_name(workflow) {
-            return Err("workflow name must match [A-Za-z0-9_-]{1,64}".into());
-        }
-        let segment = of_local::plane::id_segment(workflow)?;
-        print_json(
-            &client
-                .get(&format!(
-                    "/api/v1/cells/{cell}/workflows/{segment}/instances"
-                ))
-                .await?,
-        );
-        return Ok(());
-    }
-    let worker = arg(args, "--worker").ok_or("of workflows requires --worker <name>")?;
-    of_local::plane::valid_plane_id("worker name", worker)?;
-    let worker_segment = of_local::plane::id_segment(worker)?;
-    let base = format!("/api/v1/cells/{cell}/teams/{team}/workers/{worker_segment}/workflows");
-    match action {
-        "list" | "ls" => print_json(&client.get(&base).await?),
-        "stats" => {
-            let workflow = pos.get(1).expect("arity checked");
-            if !of_local::plane::valid_plane_workflow_name(workflow) {
-                return Err("workflow name must match [A-Za-z0-9_-]{1,64}".into());
-            }
-            let segment = of_local::plane::id_segment(workflow)?;
-            print_json(&client.get(&format!("{base}/{segment}/stats")).await?);
-        }
-        "upsert" | "create" => {
-            let workflow = pos.get(1).expect("arity checked");
-            if !of_local::plane::valid_plane_workflow_name(workflow) {
-                return Err("workflow name must match [A-Za-z0-9_-]{1,64}".into());
-            }
-            let class_name =
-                arg(args, "--class-name").ok_or("workflow upsert requires --class-name <class>")?;
-            of_local::plane::validate_binding_name(class_name)?;
-            let binding =
-                arg(args, "--binding").ok_or("workflow upsert requires --binding <env>")?;
-            of_local::plane::validate_binding_name(binding)?;
-            let limits_steps = num_flag::<u32>(args, "--limits-steps")?;
-            if let Some(steps) = limits_steps {
-                if !(1..=100_000).contains(&steps) {
-                    return Err("--limits-steps must be within 1..=100000".into());
-                }
-            }
-            let script_name = arg(args, "--script-name");
-            if let Some(script) = script_name {
-                of_local::plane::valid_plane_id("scriptName worker", script)?;
-            }
-            let mut body = serde_json::json!({
-                "name": workflow,
-                "className": class_name,
-                "binding": binding,
-            });
-            if let Some(steps) = limits_steps {
-                body["limitsSteps"] = serde_json::json!(steps);
-            }
-            if let Some(script) = script_name {
-                if script != worker {
-                    body["scriptName"] = serde_json::json!(script);
-                }
-            }
-            print_json(&client.post(&base, body).await?);
-        }
-        "delete" | "rm" => {
-            let workflow = pos.get(1).expect("arity checked");
-            if !of_local::plane::valid_plane_workflow_name(workflow) {
-                return Err("workflow name must match [A-Za-z0-9_-]{1,64}".into());
-            }
-            let segment = of_local::plane::id_segment(workflow)?;
-            print_json(&client.delete(&format!("{base}/{segment}")).await?);
-        }
-        _ => unreachable!("workflow arity validation rejects unknown actions"),
-    }
-    Ok(())
-}
-
 // The dispatch decision that routes a d1 action into the data-plane path.
 // Kept as a pure function so the regression test can prove export/import
 // stay reachable -- when they were missing here the commands silently fell
@@ -7404,20 +7227,6 @@ async fn cmd_queues(args: &[String]) -> Result<(), String> {
         _ => unreachable!("queue arity validation rejects unknown actions"),
     }
     Ok(())
-}
-
-fn valid_plane_do_class_name(name: &str) -> Result<(), String> {
-    let mut bytes = name.bytes();
-    let ok = matches!(bytes.next(), Some(b) if b.is_ascii_uppercase())
-        && name.len() <= 64
-        && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_');
-    if ok {
-        Ok(())
-    } else {
-        Err(format!(
-            "durable object class '{name}' must match [A-Z][A-Za-z0-9_]{{0,63}}"
-        ))
-    }
 }
 
 fn fresh_version_id() -> Result<String, String> {
@@ -8485,6 +8294,25 @@ async fn cmd_tail(args: &[String]) -> Result<(), String> {
     );
     let mut out = std::io::stdout().lock();
     of_local::plane_tail::tail_run(&mut out, &client, &path, format).await
+}
+
+/// Standalone `of delete --root <dir> --worker <name>`: remove the
+/// worker from local state and publish signed tombstones for every
+/// DO class key it ever served, so the host sweep purges those
+/// storage directories (#438 -- the purge path after a worker
+/// rename). Same shape as the plane response (`deleted: true`).
+fn cmd_delete_local(root: &Path, args: &[String]) -> Result<(), String> {
+    if !positional(args).is_empty() {
+        return Err("of delete uses --worker <name> and takes no positional arguments".into());
+    }
+    let worker = arg(args, "--worker").ok_or("--worker required")?;
+    let revision = direct(root, |l| l.delete_worker(worker))?;
+    print_json(&serde_json::json!({
+        "deleted": true,
+        "worker": worker,
+        "revision": revision,
+    }));
+    Ok(())
 }
 
 async fn cmd_logs_plane(args: &[String]) -> Result<(), String> {

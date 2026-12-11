@@ -1,5 +1,7 @@
 //! Shared control-plane profile resolution for CLI command modules.
 
+pub const INVALID_CREDENTIAL_HINT: &str = "the plane rejected this credential; check the token, or mint a fresh API key (console, or POST /api/v1/api-keys with the master admin token)";
+
 use std::path::PathBuf;
 
 use super::args::{arg, num_flag};

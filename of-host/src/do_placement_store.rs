@@ -737,6 +737,58 @@ impl ManifestDoPlacement {
         })
     }
 
+    /// #417: roll a just-stamped `writer_epoch` back to `previous`.
+    /// The supervisor's phase-2 claim fan-out can stamp several
+    /// classes before a sibling's claim fails; because the launch as
+    /// a whole is then refused, those epochs never wrote and must
+    /// not stay recorded. CAS only when the record still names this
+    /// holder at `epoch` and still carries `epoch` as `writer_epoch`:
+    /// a later writer's stamp, or an already-rolled-back record, is
+    /// never touched. Idempotent.
+    pub fn rollback_writer_claim(
+        &self,
+        scope: &PlacementScope,
+        epoch: PlacementEpoch,
+        previous: u64,
+    ) -> Result<(), PlacementError> {
+        if previous >= epoch.0 {
+            // Nothing to restore: `claim_writer` only ever advances
+            // the stamp, so a prior value at or beyond `epoch` means
+            // the claim was idempotent (or refused).
+            return Ok(());
+        }
+        for _ in 0..self.retries {
+            let Some((mut rec, etag)) = self.get(scope)? else {
+                return Ok(()); // no record — nothing to roll back
+            };
+            if rec.epoch != epoch.0 || rec.holder != self.holder {
+                // A later holder owns the record — its stamp wins.
+                return Ok(());
+            }
+            if rec.writer_epoch != epoch.0 {
+                // Already rolled back, or advanced by another claim.
+                return Ok(());
+            }
+            rec.writer_epoch = previous;
+            let body = serde_json::to_vec(&rec).map_err(|e| {
+                PlacementError::Store(std::io::Error::new(std::io::ErrorKind::Other, e))
+            })?;
+            match of_objstore::block_on_store(self.store.put_if_match(
+                &placement_key(&scope.class_key),
+                &etag,
+                &body,
+            )) {
+                Ok(_) => return Ok(()),
+                Err(StoreError::PreconditionFailed) => continue,
+                Err(e) => return Err(PlacementError::Store(io(e))),
+            }
+        }
+        Err(PlacementError::Store(std::io::Error::new(
+            std::io::ErrorKind::Other,
+            "writer claim rollback CAS retries exhausted",
+        )))
+    }
+
     /// P3c-2-r1: fence + migration reservation in ONE CAS — the
     /// dead-marker records `reserved_for`/`reserve_until_ms` so only
     /// the named target (or `release_reservation`) may take epoch+1.
@@ -1177,6 +1229,17 @@ impl DoPlacement for ManifestDoPlacement {
         ManifestDoPlacement::claim_writer(self, scope, epoch)
     }
 
+    // #417: delegate the compensating CAS — a partial phase-2 claim
+    // set must be restored before the launch attempt is released.
+    fn rollback_writer_claim(
+        &self,
+        scope: &PlacementScope,
+        epoch: PlacementEpoch,
+        previous: u64,
+    ) -> Result<(), PlacementError> {
+        ManifestDoPlacement::rollback_writer_claim(self, scope, epoch, previous)
+    }
+
     // MIG-17: delegate to the inherent carried-lease fast path —
     // without the override the trait default re-runs `acquire` and a
     // serialized switch would pay the full GET+CAS it just avoided.
@@ -1303,6 +1366,62 @@ mod tests {
         assert_eq!(b.acquire(&sc).unwrap().epoch.0, 2);
         // Snapshot ref carried across the fence — restore baseline.
         assert_eq!(b.snapshot_ref(&sc).unwrap().unwrap().seq, 1);
+    }
+
+    /// #417: a phase-2 claim set that must not launch restores the
+    /// previous `writer_epoch`, and the same epoch can be claimed
+    /// again afterwards (idempotent retry shape).
+    #[test]
+    fn rollback_writer_claim_restores_previous_epoch() {
+        let a = ManifestDoPlacement::new(store(), "cell-a", 10_000, 1_000);
+        let sc = scope();
+        let lease = a.acquire(&sc).unwrap();
+        assert_eq!(a.record(&sc).unwrap().unwrap().writer_epoch, 0);
+        a.claim_writer(&sc, lease.epoch).unwrap();
+        assert_eq!(a.record(&sc).unwrap().unwrap().writer_epoch, 1);
+        a.rollback_writer_claim(&sc, lease.epoch, 0).unwrap();
+        assert_eq!(
+            a.record(&sc).unwrap().unwrap().writer_epoch,
+            0,
+            "stamp of an epoch that never launched is undone"
+        );
+        // Idempotent: a second rollback (or a retry's rollback) is a
+        // no-op, not an error.
+        a.rollback_writer_claim(&sc, lease.epoch, 0).unwrap();
+        assert_eq!(a.record(&sc).unwrap().unwrap().writer_epoch, 0);
+        // The epoch is still claimable — the rollback only removed the
+        // promise, not the lease.
+        a.claim_writer(&sc, lease.epoch).unwrap();
+        assert_eq!(a.record(&sc).unwrap().unwrap().writer_epoch, 1);
+    }
+
+    /// #417: rollback is scoped to the caller's own stamp — a newer
+    /// holder at a later epoch, and an already-superseded value, are
+    /// never touched.
+    #[test]
+    fn rollback_writer_claim_never_overrides_a_newer_holder() {
+        let s = store();
+        let a = ManifestDoPlacement::new(s.clone(), "cell-a", 10_000, 1_000);
+        let b = ManifestDoPlacement::new(s, "cell-b", 10_000, 1_000);
+        let sc = scope();
+        let l1 = a.acquire(&sc).unwrap();
+        a.claim_writer(&sc, l1.epoch).unwrap();
+        a.fence(&sc, l1.epoch).unwrap();
+        let l2 = b.acquire(&sc).unwrap();
+        assert_eq!(l2.epoch.0, 2);
+        b.claim_writer(&sc, l2.epoch).unwrap();
+        // Cell A's stale rollback at its old epoch must not clear B's
+        // stamp (record epoch/holder no longer match A).
+        a.rollback_writer_claim(&sc, l1.epoch, 0).unwrap();
+        assert_eq!(
+            a.record(&sc).unwrap().unwrap().writer_epoch,
+            2,
+            "new holder's stamp survives a stale rollback"
+        );
+        // A non-advancing prior value (the claim was idempotent or
+        // refused) leaves the stamp alone.
+        b.rollback_writer_claim(&sc, l2.epoch, 2).unwrap();
+        assert_eq!(a.record(&sc).unwrap().unwrap().writer_epoch, 2);
     }
 
     /// MIG-10: graceful release — fencing A's epoch leaves a dead

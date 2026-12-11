@@ -116,6 +116,20 @@ that cannot be served returns `503` with `x-of-error: worker_unavailable` and
 `Retry-After: 1`, and increments
 `of_host_switch_hold_rejects_total{reason="timeout"|"capacity"}`.
 
+The drain inside that window is bounded by the hold itself. On the
+switch path the old generation's drain deadline is capped at
+`ingress.switchHoldMs - supervisor.doSwitchWaitUntilGraceMs` (and at
+`supervisor.drainTimeoutMs`): a generation still busy when the cap
+passes is force-killed, leaving the grace-sized remainder for the
+new generation to launch before held requests time out. Upgraded
+(WebSocket) sessions never count toward that wait at all — the slot
+force-closes them as soon as the switch begins, with WebSocket
+close code `1001` ("going away"), so clients reconnect to the new
+generation instead of pinning the old one until their session ends.
+Each force-closed socket increments
+`of_host_ws_force_closed_total`. Ordinary in-flight requests still
+drain normally up to the cap.
+
 The hold is configured in the `[ingress]` section of `of-host.toml`:
 
 ```toml
@@ -146,9 +160,15 @@ Sizing guidance:
   deploys and clients tolerate the extra latency. Keep it below your upstream
   proxy and client timeouts, or the client gives up before the host answers.
 - In-flight requests on the old generation drain for up to
-  `supervisor.drainTimeoutMs` (default `30000`). Long-running requests extend
-  the switch, and held requests are judged against `switchHoldMs`, not the
-  drain timeout.
+  `supervisor.drainTimeoutMs` (default `30000`) on ordinary drains.
+  On the serialized-switch path the wait is capped at
+  `switchHoldMs - doSwitchWaitUntilGraceMs` instead, so deploys
+  cannot stretch the hold window into a `503` storm: a request
+  still running at the cap is force-killed with its generation.
+  Upgraded (WebSocket) sessions are excluded from the wait
+  entirely — they are closed with `1001` at switch start (see
+  above) — so raise `switchHoldMs` for the remaining
+  request/launch work, not for open sockets.
 - Raise `switchHoldMaxReqs` / `switchHoldMaxBytes` if `reason="capacity"`
   rejects appear under deploy-time bursts. Held requests stay in host memory,
   so the byte cap is the memory bound.
@@ -179,7 +199,10 @@ Sizing guidance:
 - Cloudflare's WebSocket-hibernation eviction is not emulated: an open
   Durable Object WebSocket session holds the tenant's in-flight guard,
   keeping the tenant awake until it closes (see
-  [`docs/ingress-websocket.md`](../ingress-websocket.md)).
+  [`docs/ingress-websocket.md`](../ingress-websocket.md)). The one
+  exception is a redeploy: on the serialized switch the session is
+  force-closed with `1001` "going away" rather than holding the
+  switch open, and the client reconnects to the new generation.
 - `script_name` may only name an already-deployed worker **of the same
   tenant**; anything else fails closed at pack time.
 - `migrations` are evaluated at deploy into the version's class set;
@@ -191,6 +214,13 @@ Sizing guidance:
   `uniqueKey` (see above); a rollback to a version that still declares
   the tombstoned key suppresses the tombstone while the class is live
   again.
+- Standalone worker deletion (`of delete --root <dir> --worker <name>`
+  or `DELETE /v1/workers/{worker}` on the management API) removes the
+  worker and tombstones every class key any of its versions ever
+  served, so the host purges those directories. Renaming a standalone
+  worker (deploying under a new name) mints a new worker id and fresh
+  keys and does not carry data over; delete the old name to reclaim
+  its storage.
 
 ## Unsupported keys and error shape
 
@@ -225,6 +255,17 @@ Sizing guidance:
 
 ## Changelog
 
+- 2026-12-10: Added standalone worker deletion (`of delete --root` /
+  management `DELETE /v1/workers/{worker}`): the worker stops being
+  served and every DO key it ever served is tombstoned for host-side
+  purge, closing the orphaned-directory gap after a worker rename.
+  New feature; no existing behavior changes.
+- 2026-12-10: Serialized-switch drains are now bounded by the hold
+  budget (`switchHoldMs - doSwitchWaitUntilGraceMs`) and upgraded
+  (WebSocket) sessions are force-closed with `1001` "going away"
+  (`of_host_ws_force_closed_total`) instead of stretching the switch
+  toward `drainTimeoutMs` and 503ing held requests. Behavior change
+  on DO redeploys only; ordinary drains are unchanged.
 - 2026-12-10: Fixed standalone DO storage identity reuse after
   rename-then-re-add and delete-then-re-add (fresh generation keys),
   duplicate-`uniqueKey` rejection in desired validation, and missing

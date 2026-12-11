@@ -613,16 +613,20 @@ impl OfLocal {
             // of THIS worker stay burnt -- a re-added class name must
             // mint a fresh generation, never resurrect a deleted
             // class's storage directory.
-            let deleted_keys: Vec<String> = record
-                .map(|w| {
-                    st_probe
-                        .do_deletions
-                        .iter()
-                        .filter(|d| d.worker_id.as_deref() == Some(w.worker_id.as_str()))
-                        .filter_map(|d| d.class_key.clone())
-                        .collect()
-                })
-                .unwrap_or_default();
+            // The worker id is derived from the name, so a worker that
+            // was deleted and is now re-created under the same name (no
+            // record any more) still sees the keys its delete
+            // tombstoned -- otherwise it would re-mint them and inherit
+            // the purged storage.
+            let worker_id = record
+                .map(|w| w.worker_id.clone())
+                .unwrap_or_else(|| worker_pkg::worker_id_for_name(&name));
+            let deleted_keys: Vec<String> = st_probe
+                .do_deletions
+                .iter()
+                .filter(|d| d.worker_id.as_deref() == Some(worker_id.as_str()))
+                .filter_map(|d| d.class_key.clone())
+                .collect();
             (prior, deleted_keys)
         };
         let do_ctx = worker_pkg::DoPackCtx {
@@ -709,16 +713,20 @@ impl OfLocal {
                 .map(|v| v.durable_object_classes.as_slice())
                 .unwrap_or(&[]);
             // #416: retired keys stay burnt across upload deploys too.
-            let deleted_keys: Vec<String> = record
-                .map(|w| {
-                    st_probe
-                        .do_deletions
-                        .iter()
-                        .filter(|d| d.worker_id.as_deref() == Some(w.worker_id.as_str()))
-                        .filter_map(|d| d.class_key.clone())
-                        .collect()
-                })
-                .unwrap_or_default();
+            // The worker id is derived from the name, so a worker that
+            // was deleted and is now re-created under the same name (no
+            // record any more) still sees the keys its delete
+            // tombstoned -- otherwise it would re-mint them and inherit
+            // the purged storage.
+            let worker_id = record
+                .map(|w| w.worker_id.clone())
+                .unwrap_or_else(|| worker_pkg::worker_id_for_name(&name));
+            let deleted_keys: Vec<String> = st_probe
+                .do_deletions
+                .iter()
+                .filter(|d| d.worker_id.as_deref() == Some(worker_id.as_str()))
+                .filter_map(|d| d.class_key.clone())
+                .collect();
             (prior, deleted_keys)
         };
         let do_ctx = worker_pkg::DoPackCtx {
@@ -1402,6 +1410,50 @@ impl OfLocal {
                 "removeHostname",
                 serde_json::json!({
                     "worker": worker, "hostname": hostname, "revision": st.revision,
+                }),
+            ),
+        )?;
+        Ok(st.revision)
+    }
+
+    /// Delete one standalone worker: drop its record, stop serving it,
+    /// and publish signed tombstones for every DO class key any of its
+    /// versions ever served, so the host sweep purges exactly those
+    /// storage directories. This is the purge path after a worker
+    /// rename (the renamed project deploys under a new name with a new
+    /// worker id and fresh keys; without this the old worker and its
+    /// dirs were orphaned forever -- #438).
+    ///
+    /// Fails closed with nothing persisted when the worker does not
+    /// exist, or when another worker still references it (tail
+    /// consumer, service/DO/workflow target): the post-removal desired
+    /// document no longer validates, so the removal is refused before
+    /// any file is written. The worker's bundles become unreferenced
+    /// and are GC'd after publish, like a deploy.
+    pub fn delete_worker(&self, worker: &str) -> Result<u64, LocalError> {
+        let _lock = lock::StateLock::acquire(&self.root)?;
+        let key = keys::load_signing_key(&self.root)?;
+        let mut st = state::read(&self.root)?;
+        st.revision = st
+            .revision
+            .checked_add(1)
+            .ok_or(LocalError::State("revision"))?;
+        let worker_id = st.remove_worker(worker)?;
+        Self::validate_desired(&st)?;
+        state::write(&self.root, &st)?;
+        self.publish(&st, &key)?;
+        // The deleted worker's bundles/vars are unreferenced now.
+        // Both run after publish (a crash before them leaves only
+        // harmless orphans: unreferenced objects and dead var refs in
+        // the union file), mirroring the deploy tail's GC.
+        self.gc_objects(&st);
+        let _ = state::write_vars(&self.root, st.tenant_id(), &st.vars_union());
+        oplog::append(
+            &self.root,
+            &oplog::entry(
+                "deleteWorker",
+                serde_json::json!({
+                    "worker": worker, "workerId": worker_id, "revision": st.revision,
                 }),
             ),
         )?;

@@ -61,37 +61,126 @@ pub fn quarantine_age_ms(worker_dir: &Path, quarantine_name: &str, now_ms: u64) 
 
 /// Class-owned sibling entries that must move WITH the class dir —
 /// `crate::do_placement::LEASE_FILE_SUFFIXES` is the fixed-suffix part
-/// of the name contract the sweep maps through. Rotated backup
-/// generations have variable file names, so they are discovered by
-/// their exact `<key>.replaced-bak.` prefix as well.
+/// of the name contract the sweep maps through (including the fixed
+/// wal-replay stage suffix, #418). Rotated backup generations and
+/// legacy per-stem wal-replay stage dirs have variable file names, so
+/// they are discovered by their exact `<key>.replaced-bak.` /
+/// `<key>.wal-replay-{stem}-tmp` shapes as well.
 pub fn sibling_paths(worker_dir: &Path, class_key: &str) -> Vec<PathBuf> {
     let mut out: Vec<PathBuf> = crate::do_placement::LEASE_FILE_SUFFIXES
         .iter()
         .map(|s| worker_dir.join(format!("{class_key}{s}")))
         .collect();
     let rotated_prefix = format!("{class_key}{}.", crate::do_placement::REPLACED_BAK_SUFFIX);
+    let legacy_stage_prefix = format!(
+        "{class_key}{}",
+        crate::do_placement::WAL_REPLAY_STAGE_LEGACY_INFIX
+    );
+    let legacy_stage_suffix = crate::do_placement::WAL_REPLAY_STAGE_LEGACY_SUFFIX;
     if let Ok(entries) = std::fs::read_dir(worker_dir) {
-        let mut rotated: Vec<PathBuf> = entries
+        let mut discovered: Vec<PathBuf> = entries
             .flatten()
             .filter(|e| {
-                e.file_name()
-                    .to_str()
-                    .is_some_and(|name| name.starts_with(&rotated_prefix))
+                e.file_name().to_str().is_some_and(|name| {
+                    name.starts_with(&rotated_prefix)
+                        || (name.starts_with(&legacy_stage_prefix)
+                            && name.ends_with(legacy_stage_suffix)
+                            && name.len() > legacy_stage_prefix.len() + legacy_stage_suffix.len())
+                })
             })
             .map(|e| e.path())
             .collect();
-        rotated.sort();
-        out.extend(rotated);
+        discovered.sort();
+        out.extend(discovered);
     }
     out
 }
 
-/// Non-empty-dir probe shared with the launch handoff gate.
+/// Non-empty-dir probe shared with the launch handoff gate. A dir
+/// holding ONLY inert sidecars (see
+/// `crate::do_snapshot::is_inert_sidecar_file` — a lone `-shm`
+/// remnant or a header-only `-wal`) counts as empty: those files
+/// carry no committed data, so they must neither win over a real
+/// source dir (dst-wins quarantine) nor gate out a restore/replay
+/// retry. Only top-level entries are judged — a subdirectory is
+/// always data (conservative). An unenumerable dir is non-empty
+/// (fail closed).
 pub fn dir_nonempty(dir: &Path) -> bool {
-    dir.is_dir()
-        && std::fs::read_dir(dir)
-            .map(|mut d| d.next().is_some())
-            .unwrap_or(true)
+    if !dir.is_dir() {
+        return false;
+    }
+    match std::fs::read_dir(dir) {
+        Ok(mut rd) => rd.any(|e| match e {
+            Ok(e) => {
+                !crate::do_snapshot::is_inert_sidecar_file(dir, &e.file_name().to_string_lossy())
+            }
+            Err(_) => true,
+        }),
+        Err(_) => true,
+    }
+}
+
+/// Strict any-entry probe for the sibling preflight: `rename(2)`
+/// of a directory onto ANY non-empty directory fails, even when
+/// every entry inside is an inert sidecar — so the preflight
+/// cannot reuse the inert-filtered [`dir_nonempty`].
+fn dir_has_any_entry(dir: &Path) -> bool {
+    std::fs::read_dir(dir)
+        .map(|mut d| d.next().is_some())
+        .unwrap_or(true)
+}
+
+/// Remove the inert-only contents of an empty-stub destination
+/// dir so the class-dir rename lands cleanly. A non-inert entry
+/// (data that appeared after the emptiness check) is left in
+/// place — the trailing `remove_dir` then fails and the handoff
+/// errors fail-closed instead of deleting it.
+fn remove_inert_stub(dir: &Path) -> std::io::Result<()> {
+    let mut inert = Vec::new();
+    for entry in std::fs::read_dir(dir)? {
+        let entry = entry?;
+        if crate::do_snapshot::is_inert_sidecar_file(dir, &entry.file_name().to_string_lossy()) {
+            inert.push(entry.path());
+        }
+    }
+    for p in inert {
+        std::fs::remove_file(p)?;
+    }
+    std::fs::remove_dir(dir)
+}
+
+/// Preflight one sibling rename: error unless `rename(src, dst)`
+/// can land. POSIX `rename(2)` overwrites a destination file
+/// (epoch/marker siblings may legitimately replace a stale dst
+/// copy) and replaces an EMPTY destination directory, but fails
+/// over a non-empty directory or across a file/dir mismatch —
+/// exactly the cases a swallowed `let _ =` used to lose (the
+/// wal-replay-pending marker or the replaced-bak backup, or
+/// orphan them in the source worker).
+fn check_sibling_destination(src: &Path, dst: &Path) -> std::io::Result<()> {
+    let Ok(dst_meta) = std::fs::symlink_metadata(dst) else {
+        return Ok(()); // absent — the rename creates it
+    };
+    let src_is_dir = std::fs::symlink_metadata(src)
+        .map(|m| m.is_dir())
+        .unwrap_or(false);
+    let conflict = |what: &str| {
+        std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            format!("handoff sibling destination {}: {what}", dst.display()),
+        )
+    };
+    if dst_meta.is_dir() {
+        if !src_is_dir {
+            return Err(conflict("source sibling is not a directory"));
+        }
+        if dir_has_any_entry(dst) {
+            return Err(conflict("destination directory is non-empty"));
+        }
+    } else if src_is_dir {
+        return Err(conflict("source sibling is a directory"));
+    }
+    Ok(())
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -127,10 +216,12 @@ impl std::error::Error for HandoffError {}
 /// the acquire is what fenced the old owner, so after this rename the
 /// dst dir is the sole writable copy. Atomicity: each entry moves by
 /// one `rename(2)` on the same filesystem (both workers share the
-/// tenant root); a failure mid-sibling-move leaves the class dir
-/// itself already placed — the remaining siblings are bookkeeping,
-/// retried on the next attempt (the dir no longer exists at src so
-/// `NoLocalSource` and dst non-empty wins).
+/// tenant root). Sibling destinations are preflighted before
+/// anything moves, and a sibling rename that still fails rolls
+/// the already-moved siblings and the class dir back to the
+/// source worker — a failed handoff returns an error with the
+/// source intact, never a placed dir with a lost or orphaned
+/// replay marker / backup.
 pub fn move_class_dir(
     tenant_dir: &Path,
     src_worker: &str,
@@ -142,7 +233,8 @@ pub fn move_class_dir(
         return Ok(HandoffMove::NoLocalSource);
     }
     if dir_nonempty(dst_dir) {
-        // dst wins — it exists non-empty, meaning it was written
+        // dst wins — it exists non-empty (inert sidecars alone do
+        // not count, see `dir_nonempty`), meaning it was written
         // under a lease epoch ≥ the source's fenced one (or already
         // restored). Quarantine the stale source aside; the sweep
         // reclaims it only after the retention window (P1-1 — the
@@ -152,27 +244,57 @@ pub fn move_class_dir(
         return Ok(HandoffMove::Quarantined);
     }
     // dst missing or an empty stub (an interrupted earlier attempt /
-    // a rolled-back old cell that created the dir) — remove the empty
-    // stub so the rename lands cleanly. A NON-empty dst is handled
-    // above; an empty one carries no data.
-    if dst_dir.exists() {
-        std::fs::remove_dir(dst_dir).map_err(HandoffError::Io)?;
-    }
+    // a rolled-back old cell that created the dir) — remove the stub
+    // so the rename lands cleanly. A NON-empty dst is handled above;
+    // an empty (or inert-sidecar-only) one carries no data.
     let src_worker_dir = tenant_dir.join(src_worker);
     let dst_worker_dir = dst_dir.parent().unwrap_or(tenant_dir);
     std::fs::create_dir_all(dst_worker_dir).map_err(HandoffError::Io)?;
-    std::fs::rename(&src_dir, dst_dir).map_err(HandoffError::Io)?;
+    if dst_dir.is_dir() {
+        remove_inert_stub(dst_dir).map_err(HandoffError::Io)?;
+    } else if dst_dir.exists() {
+        // A non-dir stub can never be renamed over — fail closed.
+        std::fs::remove_dir(dst_dir).map_err(HandoffError::Io)?;
+    }
     // Sibling lease/epoch files follow the dir — `<key>.epoch`
-    // (LocalPlacement durable epoch) and `<key>.lease-epoch` (the
-    // provenance marker the stale-dir guard reads).
+    // (LocalPlacement durable epoch), `<key>.lease-epoch` (the
+    // provenance marker the stale-dir guard reads),
+    // `<key>.wal-replay-pending`, `<key>.replaced-bak`, .... Their
+    // destinations are validated BEFORE anything moves, so a
+    // rename that cannot land errors with the source fully intact
+    // instead of stranding the class dir at the dst while a
+    // sibling is lost or orphaned at the source.
+    let mut siblings: Vec<(PathBuf, PathBuf)> = Vec::new();
     for sib in sibling_paths(&src_worker_dir, class_key) {
         if !sib.exists() {
             continue;
         }
-        let Some(name) = sib.file_name() else {
+        let Some(name) = sib.file_name().map(|n| n.to_owned()) else {
             continue;
         };
-        let _ = std::fs::rename(&sib, dst_worker_dir.join(name));
+        siblings.push((sib, dst_worker_dir.join(name)));
+    }
+    for (src_sib, dst_sib) in &siblings {
+        check_sibling_destination(src_sib, dst_sib).map_err(HandoffError::Io)?;
+    }
+    std::fs::rename(&src_dir, dst_dir).map_err(HandoffError::Io)?;
+    let mut moved: Vec<&(PathBuf, PathBuf)> = Vec::new();
+    for pair in &siblings {
+        match std::fs::rename(&pair.0, &pair.1) {
+            Ok(()) => moved.push(pair),
+            Err(e) => {
+                // Roll back best-effort: siblings already moved and
+                // the class dir itself go back to the source worker
+                // so no sibling is stranded away from its dir, then
+                // surface the original error (fail closed — the
+                // caller retries / refuses to launch).
+                for (src_sib, dst_sib) in moved.iter().rev() {
+                    let _ = std::fs::rename(dst_sib, src_sib);
+                }
+                let _ = std::fs::rename(dst_dir, &src_dir);
+                return Err(HandoffError::Io(e));
+            }
+        }
     }
     Ok(HandoffMove::Moved)
 }
@@ -250,4 +372,49 @@ pub fn quarantine_src(
     }
     mark_quarantine(&src_worker_dir, &qname);
     Ok(())
+}
+
+/// Reclaim an expired quarantine: the `-sib-*` entries the quarantine
+/// moved aside, the quarantined dir itself, then the `.since` marker.
+///
+/// Siblings are renamed from `LEASE_FILE_SUFFIXES`, which mixes plain
+/// files with directories (`<key>.replaced-bak` is the swapped-out
+/// local class dir), so each entry is removed according to its own
+/// type. Siblings go FIRST: if one cannot be removed the parent dir
+/// and its marker stay in place, so the next expiry pass retries the
+/// whole set instead of stranding a sibling under the sweep's
+/// "decided with the parent" skip. Errors are returned, never ignored
+/// — a silent failure here leaks the entry forever.
+pub fn expire_quarantine(worker_dir: &Path, quarantine_name: &str) -> std::io::Result<()> {
+    let sibling_prefix = format!("{quarantine_name}-sib-");
+    for entry in std::fs::read_dir(worker_dir)?.flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        if name.starts_with(&sibling_prefix) {
+            remove_entry(&entry.path())?;
+        }
+    }
+    remove_entry(&worker_dir.join(quarantine_name))?;
+    match std::fs::remove_file(
+        worker_dir.join(format!("{quarantine_name}{QUARANTINE_SINCE_SUFFIX}")),
+    ) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e),
+    }
+}
+
+/// Remove one entry of either kind: directories recursively,
+/// everything else (files, symlinks — never followed) with
+/// `remove_file`. A missing path is a no-op, so a partially completed
+/// expiry resumes cleanly.
+fn remove_entry(path: &Path) -> std::io::Result<()> {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) if meta.is_dir() => std::fs::remove_dir_all(path),
+        Ok(_) => std::fs::remove_file(path),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e),
+    }
 }

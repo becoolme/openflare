@@ -119,6 +119,7 @@ fn routes(api: Arc<Api>, local_path_deploy: bool) -> Router {
         .route("/v1/hostnames", get(hostnames_list).post(hostname_set))
         .route("/v1/secrets", get(secrets_list).put(secret_put))
         .route("/v1/secrets/{secret_ref}", delete(secret_rm))
+        .route("/v1/workers/{worker}", delete(worker_rm))
         .route("/v1/renew", post(renew))
         .route("/healthz", get(healthz))
         // T37b-r: dispatcher metrics live in THIS process's
@@ -533,6 +534,27 @@ async fn secret_rm(
     .await
     .map_err(fail)?;
     Ok(StatusCode::NO_CONTENT)
+}
+
+/// Delete one standalone worker (#438): drops its record and publishes
+/// tombstones for every DO key it ever served, so the host sweep
+/// purges those storage dirs. This is the purge path after a worker
+/// rename. Fails closed (404 unknown worker; 400 when another worker
+/// still references it and the resulting desired would not validate).
+async fn worker_rm(
+    State(api): State<Arc<Api>>,
+    axum::extract::Path(worker): axum::extract::Path<String>,
+) -> Result<Json<serde_json::Value>, Response> {
+    let root = api.root.clone();
+    let name = worker.clone();
+    let revision = op(move || local(&root)?.delete_worker(&name))
+        .await
+        .map_err(fail)?;
+    Ok(Json(serde_json::json!({
+        "deleted": true,
+        "worker": worker,
+        "revision": revision,
+    })))
 }
 
 async fn secrets_list(State(api): State<Arc<Api>>) -> Result<Json<serde_json::Value>, Response> {
