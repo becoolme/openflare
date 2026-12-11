@@ -53,7 +53,7 @@ USAGE:
   of dev [<worker_dir>] [--env <name>] [--listen <addr>] [--no-watch] [--no-color] [--no-logs] [--verbose]
            [--workerd <p>] [--stub] [--allow-unpinned-workerd]
            [--of-host-bin <p>] [--of-provider-bin <p>] [--of-sql-bin <p>]
-           [--facade-dist <dir>]
+           [--facade-dist <dir>] [--var K:V]... [--test [--root <dir>]]
   of deploy --root <dir> [--env <name>] [--secrets-file <f|->] [--var K:V]… [--name <n>] [--tag <t>] [--preview] [--config-sandbox node|worker] [--dry-run] [<worker_dir>]
   of deploy --url <http://host:port> --token-file <p> [same options] [<worker_dir>]
   of deploy [--profile <name>] [--site <plane-api>] [--token-file <p>]
@@ -8092,6 +8092,33 @@ async fn cmd_dev(args: &[String]) -> Result<(), String> {
         .first()
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("."));
+    let test_mode = args.iter().any(|a| a == "--test");
+    let state_root = arg(args, "--root").map(PathBuf::from);
+    if state_root.is_some() && !test_mode {
+        return Err(
+            "--root requires --test (interactive `of dev` keeps state in <worker_dir>/.of)".into(),
+        );
+    }
+    // `--var K=V` / `--var=K:V` / `--var K:V`, repeatable.
+    let mut vars = std::collections::BTreeMap::new();
+    {
+        let mut i = 0;
+        while i < args.len() {
+            let value: Option<String> = if args[i] == "--var" {
+                args.get(i + 1).cloned()
+            } else {
+                args[i].strip_prefix("--var=").map(str::to_string)
+            };
+            if let Some(v) = value {
+                let (k, val) = of_local::dev::parse_var_flag(&v).map_err(|e| e.to_string())?;
+                vars.insert(k, val);
+                if args[i] == "--var" {
+                    i += 1;
+                }
+            }
+            i += 1;
+        }
+    }
     let opts = of_local::dev::DevOptions {
         worker_dir,
         env_name: arg(args, "--env").map(String::from),
@@ -8105,9 +8132,13 @@ async fn cmd_dev(args: &[String]) -> Result<(), String> {
         of_sql_bin: arg(args, "--of-sql-bin").map(PathBuf::from),
         facade_dist: arg(args, "--facade-dist").map(PathBuf::from),
         stop: None,
-        print_logs: !args.iter().any(|a| a == "--no-logs"),
+        // Test mode always streams JSON logs (see dev::start).
+        print_logs: test_mode || !args.iter().any(|a| a == "--no-logs"),
         no_color: args.iter().any(|a| a == "--no-color"),
         verbose: args.iter().any(|a| a == "--verbose" || a == "-v"),
+        test_mode,
+        state_root,
+        vars,
     };
     let gitignored = std::fs::read_to_string(opts.worker_dir.join(".gitignore")).is_ok_and(|g| {
         g.lines()
@@ -8115,6 +8146,14 @@ async fn cmd_dev(args: &[String]) -> Result<(), String> {
     });
     let session = of_local::dev::run(opts).await.map_err(|e| e.to_string())?;
     let s = &session.summary;
+    if test_mode {
+        // The one machine-readable stdout line; everything after it
+        // on stdout is a JSON worker-log record. Human status is on
+        // stderr (the dev banner below is skipped entirely).
+        println!("{}", of_local::dev::ready_line(s));
+        let _ = std::io::stdout().flush();
+        return session.wait().await.map_err(|e| e.to_string());
+    }
     println!("dev server ready in {:.1}s", s.ready_after.as_secs_f64());
     println!("  url:    {}", s.url);
     println!("  worker: {}", s.worker_name);
