@@ -144,6 +144,45 @@ fn move_class_dir_moves_dir_and_epoch_siblings() {
 }
 
 #[test]
+fn move_class_dir_moves_wal_replay_stage_dirs() {
+    // #418: the wal-replay staging dirs (fixed and legacy per-stem
+    // shapes) move WITH the class dir on transfer instead of being
+    // stranded in the source worker dir.
+    let tmp = tempfile::tempdir().unwrap();
+    let tenant = tmp.path().join("t1");
+    let key = key64(b'a');
+    seed_class_dir(&tenant, "w1", &key);
+    for stage in [
+        format!("{key}.wal-replay-tmp"),
+        format!("{key}.wal-replay-obj1-tmp"),
+    ] {
+        std::fs::create_dir_all(tenant.join("w1").join(&stage)).unwrap();
+        std::fs::write(
+            tenant.join("w1").join(&stage).join("obj1.sqlite"),
+            b"staged",
+        )
+        .unwrap();
+    }
+    let dst = tenant.join("w2").join(&key);
+    let r = of_host::do_transfer::move_class_dir(&tenant, "w1", &key, &dst).unwrap();
+    assert_eq!(r, of_host::do_transfer::HandoffMove::Moved);
+    assert!(dst.join("payload.bin").exists());
+    for stage in [
+        format!("{key}.wal-replay-tmp"),
+        format!("{key}.wal-replay-obj1-tmp"),
+    ] {
+        assert!(
+            tenant.join("w2").join(&stage).join("obj1.sqlite").exists(),
+            "wal-replay stage {stage} moves with the class"
+        );
+        assert!(
+            !tenant.join("w1").join(&stage).exists(),
+            "wal-replay stage {stage} is not stranded at the source"
+        );
+    }
+}
+
+#[test]
 fn move_class_dir_empty_dst_stub_is_removed() {
     let tmp = tempfile::tempdir().unwrap();
     let tenant = tmp.path().join("t1");
