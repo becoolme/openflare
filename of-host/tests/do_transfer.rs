@@ -115,6 +115,11 @@ fn move_class_dir_moves_dir_and_epoch_siblings() {
         b"{\"epoch\":7}".as_slice(),
     )
     .unwrap();
+    let backup = tenant
+        .join("w1")
+        .join(format!("{key}.replaced-bak.7-1700000000000"));
+    std::fs::create_dir_all(&backup).unwrap();
+    std::fs::write(backup.join("payload.bin"), b"backup-payload").unwrap();
     let dst = tenant.join("w2").join(&key);
     let r = of_host::do_transfer::move_class_dir(&tenant, "w1", &key, &dst).unwrap();
     assert_eq!(r, of_host::do_transfer::HandoffMove::Moved);
@@ -124,6 +129,17 @@ fn move_class_dir_moves_dir_and_epoch_siblings() {
         .join("w2")
         .join(format!("{key}.lease-epoch"))
         .exists());
+    assert_eq!(
+        std::fs::read(
+            tenant
+                .join("w2")
+                .join(format!("{key}.replaced-bak.7-1700000000000"))
+                .join("payload.bin")
+        )
+        .unwrap(),
+        b"backup-payload",
+        "rotated recovery backups move with the class"
+    );
     assert!(!tenant.join("w1").join(&key).exists());
 }
 
@@ -157,6 +173,121 @@ fn move_class_dir_dst_wins_quarantines_source() {
         .join("w1")
         .join(format!("{key}.xfer-quarantine"))
         .exists());
+}
+
+/// A sibling rename that cannot land (here: a pre-existing
+/// non-empty `<key>.replaced-bak` dir at the destination) must
+/// surface as an error and must not strand the source: the class
+/// dir and every sibling stay together at the source, and the
+/// destination keeps its own backup untouched.
+#[test]
+fn move_class_dir_sibling_failure_errors_without_orphaning_source() {
+    let tmp = tempfile::tempdir().unwrap();
+    let tenant = tmp.path().join("t1");
+    let key = key64(b'a');
+    seed_class_dir(&tenant, "w1", &key);
+    std::fs::write(
+        tenant.join("w1").join(format!("{key}.wal-replay-pending")),
+        b"pending",
+    )
+    .unwrap();
+    let src_bak = tenant.join("w1").join(format!("{key}.replaced-bak"));
+    std::fs::create_dir_all(&src_bak).unwrap();
+    std::fs::write(src_bak.join("old.bin"), b"src-backup").unwrap();
+    std::fs::write(tenant.join("w1").join(format!("{key}.epoch")), b"7").unwrap();
+    // Destination already holds a non-empty `.replaced-bak` — the
+    // source backup dir cannot rename over it.
+    let dst_bak = tenant.join("w2").join(format!("{key}.replaced-bak"));
+    std::fs::create_dir_all(&dst_bak).unwrap();
+    std::fs::write(dst_bak.join("keep.bin"), b"dst-backup").unwrap();
+
+    let dst = tenant.join("w2").join(&key);
+    let r = of_host::do_transfer::move_class_dir(&tenant, "w1", &key, &dst);
+    assert!(
+        r.is_err(),
+        "sibling rename failure must be returned, got {r:?}"
+    );
+    // Nothing moved: no source sibling is orphaned at the source
+    // (class dir gone, siblings stranded) or stranded at the dst.
+    assert!(tenant.join("w1").join(&key).join("payload.bin").exists());
+    assert!(tenant
+        .join("w1")
+        .join(format!("{key}.wal-replay-pending"))
+        .exists());
+    assert_eq!(
+        std::fs::read(src_bak.join("old.bin")).unwrap(),
+        b"src-backup"
+    );
+    assert!(tenant.join("w1").join(format!("{key}.epoch")).exists());
+    assert!(!tenant
+        .join("w2")
+        .join(format!("{key}.wal-replay-pending"))
+        .exists());
+    assert!(!tenant.join("w2").join(format!("{key}.epoch")).exists());
+    assert!(!dst.exists(), "class dir must not be placed on failure");
+    assert_eq!(
+        std::fs::read(dst_bak.join("keep.bin")).unwrap(),
+        b"dst-backup",
+        "destination backup must be untouched"
+    );
+}
+
+/// A destination holding only inert sidecars (a `-shm` remnant and
+/// a header-only `-wal`) carries no data — the real source must
+/// move in, not be quarantined as dst-wins residue.
+#[test]
+fn move_class_dir_dst_with_only_inert_sidecars_moves() {
+    let tmp = tempfile::tempdir().unwrap();
+    let tenant = tmp.path().join("t1");
+    let key = key64(b'a');
+    seed_class_dir(&tenant, "w1", &key);
+    std::fs::write(tenant.join("w1").join(format!("{key}.epoch")), b"7").unwrap();
+    let dst = tenant.join("w2").join(&key);
+    std::fs::create_dir_all(&dst).unwrap();
+    std::fs::write(dst.join("o1.sqlite-shm"), b"shm-remnant").unwrap();
+    std::fs::write(dst.join("o1.sqlite-wal"), b"").unwrap();
+
+    let r = of_host::do_transfer::move_class_dir(&tenant, "w1", &key, &dst).unwrap();
+    assert_eq!(r, of_host::do_transfer::HandoffMove::Moved);
+    assert!(dst.join("payload.bin").exists());
+    assert!(tenant.join("w2").join(format!("{key}.epoch")).exists());
+    assert!(!tenant.join("w1").join(&key).exists());
+    assert!(
+        !tenant
+            .join("w1")
+            .join(format!("{key}.xfer-quarantine"))
+            .exists(),
+        "inert-only destination must not quarantine the source"
+    );
+    assert!(
+        !dst.join("o1.sqlite-shm").exists(),
+        "inert stub contents are cleared before the rename lands"
+    );
+}
+
+/// Boundary guard for the inert filter: a `-wal` holding frames
+/// (more than the 32-byte header) IS live data — dst-wins
+/// quarantine still applies and the destination stays untouched.
+#[test]
+fn move_class_dir_dst_with_live_wal_frames_still_quarantines() {
+    let tmp = tempfile::tempdir().unwrap();
+    let tenant = tmp.path().join("t1");
+    let key = key64(b'a');
+    seed_class_dir(&tenant, "w1", &key);
+    let dst = tenant.join("w2").join(&key);
+    std::fs::create_dir_all(&dst).unwrap();
+    std::fs::write(dst.join("o1.sqlite-wal"), vec![1u8; 4096]).unwrap();
+
+    let r = of_host::do_transfer::move_class_dir(&tenant, "w1", &key, &dst).unwrap();
+    assert_eq!(r, of_host::do_transfer::HandoffMove::Quarantined);
+    assert!(tenant
+        .join("w1")
+        .join(format!("{key}.xfer-quarantine"))
+        .exists());
+    assert_eq!(
+        std::fs::metadata(dst.join("o1.sqlite-wal")).unwrap().len(),
+        4096
+    );
 }
 
 #[test]

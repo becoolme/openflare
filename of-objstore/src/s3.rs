@@ -1,5 +1,9 @@
 //! S3-compatible object store: shares the [`crate::sigv4`] signing, path-style addressing,
 //! If-Match / If-None-Match conditional writes, ListObjectsV2 with bounded pagination.
+//! `put_file` streams files above a small threshold through CreateMultipartUpload /
+//! UploadPart / CompleteMultipartUpload (conditional completion for CAS), so a snapshot
+//! upload never buffers the whole object. `get_to_file` streams the body with a per-read
+//! idle timeout, so restoring a snapshot is not capped by the per-request timeout.
 //!
 //! Compatibility (section 12 unproven item): S3 conditional-write semantics differ across backends (R2/MinIO/newer AWS);
 //! when `conditional_writes=false`, CAS calls return
@@ -27,7 +31,9 @@ pub struct S3StoreConfig {
     pub access_key: String,
     /// Secret access key.
     pub secret_key: SecretString,
-    /// Per-request timeout.
+    /// Per-request timeout for ordinary (non-streaming) calls. A streaming
+    /// download applies it per read instead, so a large snapshot may take
+    /// longer than this overall as long as bytes keep arriving.
     pub timeout: Duration,
     /// The backend supports S3 conditional-write headers; `false` -> CAS fails closed.
     pub conditional_writes: bool,
@@ -103,6 +109,51 @@ impl ListBounds {
     }
 }
 const MAX_OBJECT_BYTES: usize = 256 * 1024 * 1024;
+/// Files at or below this size are uploaded with one buffered PUT (a single
+/// round trip, at most this much memory). Larger files stream through the
+/// multipart API in bounded part-sized chunks, so the memory ceiling does not
+/// scale with the object size -- snapshots may be as large as a database grows.
+const MULTIPART_THRESHOLD_BYTES: u64 = 8 * 1024 * 1024;
+/// Part size for multipart uploads. S3 requires at least 5 MiB for every part
+/// except the last; the size also grows with the object so that a single
+/// upload never exceeds the 10,000-part limit.
+const MULTIPART_PART_BYTES: u64 = 16 * 1024 * 1024;
+/// S3 caps one multipart upload at 10,000 parts.
+const MULTIPART_MAX_PARTS: u64 = 10_000;
+/// CompleteMultipartUpload is not bounded by the ordinary per-request timeout:
+/// a backend finalizing a multi-GiB object can legitimately keep the connection
+/// open longer than that. It gets this multiple of the configured timeout.
+const COMPLETE_TIMEOUT_FACTOR: u32 = 6;
+
+/// Part size that keeps `len` within the S3 part-count limit while never going
+/// below [`MULTIPART_PART_BYTES`]. Rounded up to whole MiB.
+fn multipart_part_size(len: u64) -> u64 {
+    let by_cap = len.div_ceil(MULTIPART_MAX_PARTS).max(MULTIPART_PART_BYTES);
+    by_cap.div_ceil(1024 * 1024) * 1024 * 1024
+}
+
+/// Composite multipart ETag of an upload, computed from the part ETags the
+/// backend returned: `hex(md5(concat(raw part md5))) + "-" + part count`. This
+/// is what S3/R2 report as the object's ETag after a multipart complete, so a
+/// HEAD can prove which upload produced an object.
+///
+/// `None` when any part ETag is not a plain 32-hex MD5: such an ETag cannot be
+/// folded into the composite form, so ownership of the object cannot be proven
+/// and the caller must fail closed rather than guess.
+fn proven_multipart_etag(parts: &[(u32, String)]) -> Option<String> {
+    if parts.is_empty() {
+        return None;
+    }
+    let mut concat = Vec::with_capacity(parts.len() * 16);
+    for (_, etag) in parts {
+        let raw = hex::decode(etag.trim_matches('"')).ok()?;
+        if raw.len() != 16 {
+            return None;
+        }
+        concat.extend_from_slice(&raw);
+    }
+    Some(format!("{:x}-{}", md5::compute(&concat), parts.len()))
+}
 
 impl S3Store {
     /// Build (timeout is enforced at the client level).
@@ -113,8 +164,10 @@ impl S3Store {
         if super::sigv4::host_of(&cfg.endpoint).is_err() {
             return Err(StoreError::unavailable(false, "s3 endpoint has no host"));
         }
+        // No client-wide total timeout: each request below applies one, except
+        // streaming downloads, which must be allowed to outlive it (a snapshot
+        // download is bounded by progress, not by wall-clock time).
         let client = Client::builder()
-            .timeout(cfg.timeout)
             .connect_timeout(cfg.timeout.min(Duration::from_secs(5)))
             .build()
             .map_err(|_| StoreError::unavailable(false, "reqwest client build"))?;
@@ -150,6 +203,17 @@ impl S3Store {
     }
 
     async fn send(&self, req: SignedRequest) -> Result<reqwest::Response, StoreError> {
+        self.send_with_timeout(req, Some(self.cfg.timeout)).await
+    }
+
+    /// Send one signed request with an optional total timeout. `None` is only
+    /// for streaming downloads, where the caller bounds each read instead so
+    /// the whole body is not capped at the per-request timeout.
+    async fn send_with_timeout(
+        &self,
+        req: SignedRequest,
+        timeout: Option<Duration>,
+    ) -> Result<reqwest::Response, StoreError> {
         let headers = self
             .signer
             .sign(&req)
@@ -164,6 +228,9 @@ impl S3Store {
             return Err(StoreError::unavailable(false, "signed path diverged"));
         }
         let mut b = self.client.request(req.method.clone(), url);
+        if let Some(timeout) = timeout {
+            b = b.timeout(timeout);
+        }
         for (name, value) in headers.iter() {
             b = b.header(name, value);
         }
@@ -249,6 +316,356 @@ impl S3Store {
             404 | 412 => Err(StoreError::PreconditionFailed),
             s => Err(status_err(s)),
         }
+    }
+}
+
+/// Multipart XML responses: `InitiateMultipartUpload` returns the upload id,
+/// `CompleteMultipartUpload` returns the final ETag. Several S3-compatible
+/// backends answer a failed complete with HTTP 200 and an `<Error>` body, so
+/// the same struct captures the error code as well.
+#[derive(Deserialize)]
+struct InitiateMultipartUploadResult {
+    #[serde(rename = "UploadId")]
+    upload_id: String,
+}
+
+#[derive(Deserialize, Default)]
+struct CompleteMultipartUploadResult {
+    #[serde(rename = "ETag")]
+    etag: Option<String>,
+    #[serde(rename = "Code")]
+    code: Option<String>,
+    #[serde(rename = "Message")]
+    message: Option<String>,
+}
+
+impl S3Store {
+    /// Start a multipart upload (`POST ?uploads`) and return its upload id.
+    async fn create_multipart(&self, key: &str) -> Result<String, StoreError> {
+        let path = self.object_path(key)?;
+        let req = SignedRequest {
+            method: reqwest::Method::POST,
+            path,
+            // Canonical form of the valueless `?uploads` flag is `uploads=`.
+            query: vec![("uploads".to_string(), String::new())],
+            headers: Vec::new(),
+            body: Vec::new(),
+        };
+        let resp = self.send(req).await?;
+        let status = resp.status().as_u16();
+        if !(200..300).contains(&status) {
+            return Err(status_err(status));
+        }
+        let bytes = resp
+            .bytes()
+            .await
+            .map_err(|e| StoreError::unavailable(true, format!("create multipart body: {e}")))?;
+        let parsed: InitiateMultipartUploadResult = xml_from_str(
+            std::str::from_utf8(&bytes)
+                .map_err(|_| StoreError::Corrupt("create multipart xml not utf8".into()))?,
+        )
+        .map_err(|_| StoreError::Corrupt("create multipart xml parse".into()))?;
+        if parsed.upload_id.is_empty() {
+            return Err(StoreError::Corrupt("create multipart xml has no id".into()));
+        }
+        Ok(parsed.upload_id)
+    }
+
+    /// Upload one part (`PUT ?partNumber=N&uploadId=...`); returns the part
+    /// ETag exactly as the backend sent it (quotes included) for the complete
+    /// request.
+    async fn upload_part(
+        &self,
+        key: &str,
+        upload_id: &str,
+        part_number: u32,
+        body: Vec<u8>,
+    ) -> Result<String, StoreError> {
+        let path = self.object_path(key)?;
+        let req = SignedRequest {
+            method: reqwest::Method::PUT,
+            path,
+            query: vec![
+                ("partNumber".to_string(), part_number.to_string()),
+                ("uploadId".to_string(), upload_id.to_string()),
+            ],
+            headers: Vec::new(),
+            body,
+        };
+        let resp = self.send(req).await?;
+        let status = resp.status().as_u16();
+        if !(200..300).contains(&status) {
+            return Err(status_err(status));
+        }
+        resp.headers()
+            .get("etag")
+            .and_then(|v| v.to_str().ok())
+            .map(|s| s.to_string())
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| StoreError::Corrupt("upload part has no etag".into()))
+    }
+
+    /// Complete the upload (`POST ?uploadId=...`). With `if_none_match` the
+    /// completion is conditional (`If-None-Match: *`), so a racing writer can
+    /// never be silently overwritten. A precondition miss returns
+    /// [`StoreError::PreconditionFailed`]; callers abort the upload.
+    async fn complete_multipart(
+        &self,
+        key: &str,
+        upload_id: &str,
+        parts: &[(u32, String)],
+        if_none_match: bool,
+    ) -> Result<String, StoreError> {
+        let mut xml = String::from("<CompleteMultipartUpload>");
+        for (number, etag) in parts {
+            // Part numbers and ETags are backend-issued ASCII tokens.
+            xml.push_str(&format!(
+                "<Part><PartNumber>{number}</PartNumber><ETag>{etag}</ETag></Part>"
+            ));
+        }
+        xml.push_str("</CompleteMultipartUpload>");
+        let path = self.object_path(key)?;
+        let headers = if if_none_match {
+            vec![("if-none-match".to_string(), "*".to_string())]
+        } else {
+            Vec::new()
+        };
+        let req = SignedRequest {
+            method: reqwest::Method::POST,
+            path,
+            query: vec![("uploadId".to_string(), upload_id.to_string())],
+            headers,
+            body: xml.into_bytes(),
+        };
+        // Finalizing a large object can take far longer than a normal request;
+        // timing it out at the regular per-request value used to abort uploads
+        // that had in fact completed (see the HEAD check in put_file_multipart).
+        let timeout = self.cfg.timeout.saturating_mul(COMPLETE_TIMEOUT_FACTOR);
+        let resp = self.send_with_timeout(req, Some(timeout)).await?;
+        let status = resp.status().as_u16();
+        if status == 412 {
+            return Err(StoreError::PreconditionFailed);
+        }
+        if !(200..300).contains(&status) {
+            return Err(status_err(status));
+        }
+        let header_etag = resp
+            .headers()
+            .get("etag")
+            .and_then(|v| v.to_str().ok())
+            .map(|s| s.trim_matches('"').to_string());
+        let bytes = resp
+            .bytes()
+            .await
+            .map_err(|e| StoreError::unavailable(true, format!("complete multipart body: {e}")))?;
+        let parsed: CompleteMultipartUploadResult = xml_from_str(
+            std::str::from_utf8(&bytes)
+                .map_err(|_| StoreError::Corrupt("complete multipart xml not utf8".into()))?,
+        )
+        .unwrap_or_default();
+        if let Some(code) = parsed.code {
+            let reason = format!(
+                "complete multipart: {code} {}",
+                parsed.message.unwrap_or_default()
+            );
+            return match code.as_str() {
+                "PreconditionFailed" => Err(StoreError::PreconditionFailed),
+                _ => Err(StoreError::unavailable(false, reason)),
+            };
+        }
+        Ok(header_etag
+            .or_else(|| parsed.etag.map(|e| e.trim_matches('"').to_string()))
+            .unwrap_or_default())
+    }
+
+    /// Abort an upload (`DELETE ?uploadId=...`), best effort: it only releases
+    /// unfinished parts, so a failure must not mask the original error.
+    async fn abort_multipart(&self, key: &str, upload_id: &str) {
+        let Ok(path) = self.object_path(key) else {
+            return;
+        };
+        let req = SignedRequest {
+            method: reqwest::Method::DELETE,
+            path,
+            query: vec![("uploadId".to_string(), upload_id.to_string())],
+            headers: Vec::new(),
+            body: Vec::new(),
+        };
+        if let Ok(resp) = self.send(req).await {
+            let _ = resp.bytes().await;
+        }
+    }
+
+    /// Stream `src` through the multipart API: at most one part (plus the
+    /// final ETag list) is held in memory at a time.
+    async fn put_file_multipart(
+        &self,
+        key: &str,
+        src: &std::path::Path,
+        len: u64,
+        if_none_match: bool,
+    ) -> Result<super::FilePutOutcome, StoreError> {
+        if if_none_match && !self.cfg.conditional_writes {
+            return Err(StoreError::unavailable(
+                false,
+                "s3 conditional writes unsupported",
+            ));
+        }
+        let upload_id = self.create_multipart(key).await?;
+        let (parts, sha256) = match self.upload_parts(key, &upload_id, src, len).await {
+            Ok(uploaded) => uploaded,
+            Err(e) => {
+                self.abort_multipart(key, &upload_id).await;
+                return Err(e);
+            }
+        };
+        // Fold the part ETags into the composite ETag the backend would report
+        // for our upload before `parts` is consumed by the complete request.
+        let expected_etag = proven_multipart_etag(&parts);
+        match self
+            .complete_multipart(key, &upload_id, &parts, if_none_match)
+            .await
+        {
+            Ok(etag) => Ok(super::FilePutOutcome { etag, sha256, len }),
+            Err(e) => {
+                // A timeout or 5xx can arrive after the backend already
+                // committed the object (S3 keeps the connection open while it
+                // finalizes). HEAD before declaring failure and aborting, so a
+                // completed upload is not reported as an error -- but only
+                // when HEAD proves the object is the one we uploaded. A
+                // same-sized object can be a competing writer's, which for a
+                // conditional create must not be reported as our success.
+                if matches!(
+                    e,
+                    StoreError::Unavailable {
+                        retryable: true,
+                        ..
+                    }
+                ) {
+                    if let Ok(Some(meta)) = self.head(key).await {
+                        let proven = expected_etag.as_deref().is_some_and(|expected| {
+                            meta.etag.eq_ignore_ascii_case(expected) && meta.size == len
+                        });
+                        if proven {
+                            return Ok(super::FilePutOutcome {
+                                etag: meta.etag,
+                                sha256,
+                                len,
+                            });
+                        }
+                    }
+                }
+                self.abort_multipart(key, &upload_id).await;
+                Err(e)
+            }
+        }
+    }
+
+    /// Upload every part and return their ETags plus the content sha256.
+    async fn upload_parts(
+        &self,
+        key: &str,
+        upload_id: &str,
+        src: &std::path::Path,
+        len: u64,
+    ) -> Result<(Vec<(u32, String)>, String), StoreError> {
+        use sha2::Digest;
+        use std::io::Read;
+        let mut file = std::fs::File::open(src)
+            .map_err(|e| StoreError::unavailable(false, format!("put_file src: {e}")))?;
+        let part_size = multipart_part_size(len);
+        let mut hasher = sha2::Sha256::new();
+        let mut parts: Vec<(u32, String)> = Vec::new();
+        let mut offset = 0u64;
+        while offset < len {
+            let want = part_size.min(len - offset) as usize;
+            let mut buf = vec![0u8; want];
+            file.read_exact(&mut buf)
+                .map_err(|e| StoreError::unavailable(false, format!("put_file read: {e}")))?;
+            hasher.update(&buf);
+            let number = parts.len() as u32 + 1;
+            let etag = self.upload_part(key, upload_id, number, buf).await?;
+            parts.push((number, etag));
+            offset += want as u64;
+        }
+        Ok((parts, hex::encode(hasher.finalize())))
+    }
+}
+
+impl S3Store {
+    /// One streaming download attempt: the response headers and every read are
+    /// bounded by the configured timeout, but the body as a whole is not.
+    async fn get_to_file_once(
+        &self,
+        key: &str,
+        dest: &std::path::Path,
+    ) -> Result<Option<FileGetOutcome>, StoreError> {
+        let path = self.object_path(key)?;
+        let req = SignedRequest {
+            method: reqwest::Method::GET,
+            path,
+            query: Vec::new(),
+            headers: Vec::new(),
+            body: Vec::new(),
+        };
+        // No total timeout on the request: only the wait for the response head
+        // uses the configured timeout, the body below is timed per read.
+        let resp = tokio::time::timeout(self.cfg.timeout, self.send_with_timeout(req, None))
+            .await
+            .map_err(|_| StoreError::unavailable(true, "get_to_file headers timeout"))??;
+        let status = resp.status().as_u16();
+        if status == 404 {
+            return Ok(None);
+        }
+        if !(200..300).contains(&status) {
+            return Err(status_err(status));
+        }
+        let etag = resp
+            .headers()
+            .get("etag")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or_default()
+            .trim_matches('"')
+            .to_string();
+        use futures_util::StreamExt;
+        use sha2::Digest;
+        use std::io::Write;
+        let mut w = std::fs::File::create(dest)
+            .map_err(|e| StoreError::unavailable(true, format!("get_to_file dst: {e}")))?;
+        let mut hasher = sha2::Sha256::new();
+        let mut len = 0u64;
+        let mut stream = resp.bytes_stream();
+        loop {
+            let next = match tokio::time::timeout(self.cfg.timeout, stream.next()).await {
+                Ok(next) => next,
+                Err(_) => {
+                    return Err(StoreError::unavailable(
+                        true,
+                        "get_to_file body read timeout",
+                    ))
+                }
+            };
+            match next {
+                None => break,
+                Some(Err(e)) => {
+                    return Err(StoreError::unavailable(true, format!("body stream: {e}")))
+                }
+                Some(Ok(c)) => {
+                    hasher.update(&c);
+                    w.write_all(&c).map_err(|e| {
+                        StoreError::unavailable(true, format!("get_to_file write: {e}"))
+                    })?;
+                    len += c.len() as u64;
+                }
+            }
+        }
+        Ok(Some(FileGetOutcome {
+            etag,
+            // 2026-11-15: finalize() is already a digest -- it must not go through sha256_hex again
+            // (that would compute sha256(sha256(x)), and restore would never match the sha).
+            sha256: hex::encode(hasher.finalize()),
+            len,
+        }))
     }
 }
 
@@ -531,56 +948,66 @@ impl ObjectStore for S3Store {
         key: &str,
         dest: &std::path::Path,
     ) -> Result<Option<FileGetOutcome>, StoreError> {
-        self.idempotent(|| async {
-            let path = self.object_path(key)?;
-            let req = SignedRequest {
-                method: reqwest::Method::GET,
-                path,
-                query: Vec::new(),
-                headers: Vec::new(),
-                body: Vec::new(),
-            };
-            let resp = self.send(req).await?;
-            let status = resp.status().as_u16();
-            if status == 404 {
-                return Ok(None);
+        // Downloads are not bounded by a total-request timeout: a multi-GiB
+        // snapshot cannot finish within one request timeout even on a healthy
+        // link, and failing it after `gc_orphans` removed older segments would
+        // lose the database. Each read is bounded by the configured timeout
+        // instead, so the download only fails when it stops making progress.
+        let plan = super::deadline::RetryPlan {
+            max_attempts: self.cfg.retries.max(1),
+            ..super::deadline::RetryPlan::default()
+        };
+        let mut last = StoreError::unavailable(true, "get_to_file failed");
+        for attempt in 0..plan.max_attempts {
+            match self.get_to_file_once(key, dest).await {
+                Ok(outcome) => return Ok(outcome),
+                Err(
+                    e @ StoreError::Unavailable {
+                        retryable: true, ..
+                    },
+                ) => {
+                    last = e;
+                    if attempt + 1 >= plan.max_attempts {
+                        break;
+                    }
+                    tokio::time::sleep(plan.delay_for(attempt + 1)).await;
+                }
+                Err(e) => return Err(e),
             }
-            if !(200..300).contains(&status) {
-                return Err(status_err(status));
-            }
-            let etag = resp
-                .headers()
-                .get("etag")
-                .and_then(|v| v.to_str().ok())
-                .unwrap_or_default()
-                .trim_matches('"')
-                .to_string();
-            use futures_util::StreamExt;
-            use sha2::Digest;
-            use std::io::Write;
-            let mut w = std::fs::File::create(dest)
-                .map_err(|e| StoreError::unavailable(true, format!("get_to_file dst: {e}")))?;
-            let mut hasher = sha2::Sha256::new();
-            let mut len = 0u64;
-            let mut stream = resp.bytes_stream();
-            while let Some(chunk) = stream.next().await {
-                let c = chunk
-                    .map_err(|e| StoreError::unavailable(true, format!("body stream: {e}")))?;
-                hasher.update(&c);
-                w.write_all(&c).map_err(|e| {
-                    StoreError::unavailable(true, format!("get_to_file write: {e}"))
-                })?;
-                len += c.len() as u64;
-            }
-            Ok(Some(FileGetOutcome {
-                etag,
-                // 2026-11-15: finalize() is already a digest -- it must not go through sha256_hex again
-                // (that would compute sha256(sha256(x)), and restore would never match the sha).
-                sha256: hex::encode(hasher.finalize()),
-                len,
-            }))
+        }
+        Err(last)
+    }
+
+    /// T36b/RV-R8 #7: stream a local file into the store. Small files take the
+    /// single buffered PUT; large files (snapshot images) go through multipart
+    /// upload, so memory stays bounded by the part size no matter how large the
+    /// database grows. `if_none_match` is enforced on the final completion, which
+    /// keeps the write a real CAS.
+    async fn put_file(
+        &self,
+        key: &str,
+        src: &std::path::Path,
+        if_none_match: bool,
+    ) -> Result<super::FilePutOutcome, StoreError> {
+        let len = std::fs::metadata(src)
+            .map_err(|e| StoreError::unavailable(false, format!("put_file stat: {e}")))?
+            .len();
+        if len > MULTIPART_THRESHOLD_BYTES {
+            return self.put_file_multipart(key, src, len, if_none_match).await;
+        }
+        let body = std::fs::read(src)
+            .map_err(|e| StoreError::unavailable(false, format!("put_file read: {e}")))?;
+        let sha256 = sha256_hex(&body);
+        let etag = if if_none_match {
+            self.put_if_none_match(key, &body).await?
+        } else {
+            self.put(key, &body).await?
+        };
+        Ok(super::FilePutOutcome {
+            etag,
+            sha256,
+            len: body.len() as u64,
         })
-        .await
     }
 
     async fn put_if_none_match(&self, key: &str, body: &[u8]) -> Result<String, StoreError> {

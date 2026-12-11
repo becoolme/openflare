@@ -141,7 +141,11 @@ fn declare_all(r: &Registry) {
     );
     r.declare_counter(
         "of_host_ws_session_end_total",
-        "Ended WebSocket sessions by reason (closed, idle_timeout, max_duration, error).",
+        "Ended WebSocket sessions by reason (closed, idle_timeout, max_duration, going_away, error).",
+    );
+    r.declare_counter(
+        "of_host_ws_force_closed_total",
+        "WebSocket sessions force-closed with 1001 going away by a serialized DO switch drain (they never count toward that drain's idle wait).",
     );
     r.declare_gauge(
         "of_host_ws_active_sessions",
@@ -537,7 +541,7 @@ fn declare_all(r: &Registry) {
     );
     r.declare_counter(
         "of_host_do_restore_local_corrupt_total",
-        "Local DO class dirs proven damaged (missing file, zero-length or integrity-failed database) — replaced by restore, old dir kept as .replaced-bak.",
+        "Local DO class dirs proven damaged (missing file, zero-length or integrity-failed database) — replaced by restore, old dir kept as a rotated .replaced-bak generation.",
     );
     r.declare_counter(
         "of_host_do_restore_local_newer_total",

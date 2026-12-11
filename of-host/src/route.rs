@@ -93,7 +93,7 @@ pub struct PreviewBinding {
 
 /// Immutable host→target map. Swapped atomically (`ArcSwap`) on each
 /// converge — never mutated in place.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct RouteTable {
     map: Arc<HashMap<String, RouteTarget>>,
     /// Dev-only catch-all target — populated when the desired doc
@@ -289,6 +289,75 @@ impl RouteTable {
                 .then_some(only_target)
                 .flatten()
                 .map(RouteTarget::Worker),
+        }
+    }
+
+    /// Publish `next` without letting a tenant whose applied generation
+    /// is not ready yet take its routes live.
+    ///
+    /// `hold_back(tenant_id)` must answer `true` for tenants that are
+    /// part of the new snapshot but whose current generation cannot
+    /// serve it yet (still switching, or latched `SwitchFailed`); it
+    /// must answer `false` for tenants that left the snapshot, or that
+    /// have no workers to gate (container-only / explicitly empty).
+    ///
+    /// For a held-back tenant:
+    ///
+    /// - a hostname only `next` knows is NOT published — the old
+    ///   generation does not serve it;
+    /// - every hostname this table already routes keeps its previous
+    ///   target, including hostnames `next` dropped or moved.
+    ///
+    /// Every other route comes verbatim from `next`. Container routes
+    /// are never gated: the runner owns them, and worker readiness does
+    /// not describe them.
+    pub fn publish_when_ready(
+        previous: &RouteTable,
+        next: RouteTable,
+        hold_back: impl Fn(&str) -> bool,
+    ) -> RouteTable {
+        let mut map: HashMap<String, RouteTarget> = HashMap::new();
+        // `next` is authoritative except for a held-back tenant's
+        // worker routes: those resolve to the entry the previous
+        // generation published, if any.
+        for (host, target) in next.map.iter() {
+            let held = matches!(target, RouteTarget::Worker(_)) && hold_back(target.tenant_id());
+            if held {
+                if let Some(prev) = previous.map.get(host) {
+                    if matches!(prev, RouteTarget::Worker(_))
+                        && prev.tenant_id() == target.tenant_id()
+                    {
+                        map.insert(host.clone(), prev.clone());
+                    }
+                }
+            } else {
+                map.insert(host.clone(), target.clone());
+            }
+        }
+        // A held-back tenant's previous worker routes survive even when
+        // `next` dropped or renamed them: the old generation still
+        // answers those hostnames.
+        for (host, target) in previous.map.iter() {
+            if !matches!(target, RouteTarget::Worker(_)) || !hold_back(target.tenant_id()) {
+                continue;
+            }
+            map.entry(host.clone()).or_insert_with(|| target.clone());
+        }
+        let catch_all = match next.catch_all {
+            Some(ref target) if !hold_back(target.tenant_id()) => next.catch_all.clone(),
+            // The single worker `next` would make catch-all is held back:
+            // keep the previous single-worker fallback until it serves.
+            Some(_) => previous.catch_all.clone(),
+            // `next` has no single-worker shape; a held-back previous
+            // catch-all (dev only) stays until its generation serves.
+            None => match previous.catch_all {
+                Some(ref target) if hold_back(target.tenant_id()) => previous.catch_all.clone(),
+                _ => None,
+            },
+        };
+        Self {
+            map: Arc::new(map),
+            catch_all,
         }
     }
 
@@ -850,6 +919,96 @@ mod tests {
         assert_eq!(
             table.lookup_worker("web.example.com").unwrap().worker_id,
             "w1"
+        );
+    }
+
+    /// Two revisions of one tenant: `(worker_id, hostname)` per route.
+    fn desired_routes(revision: u64, routes: &[(&str, &str)]) -> ComputeDesired {
+        let workers: Vec<serde_json::Value> = routes
+            .iter()
+            .map(|(worker_id, hostname)| {
+                serde_json::json!({
+                    "workerId": worker_id, "name": worker_id,
+                    "activeVersion": {
+                        "versionId": format!("v-{worker_id}-r{revision}"),
+                        "artifactDigest": "a".repeat(64),
+                        "compatibilityDate": "2026-11-01", "compatibilityFlags": []
+                    },
+                    "bindings": [], "routes": [{"hostname": hostname}], "crons": [],
+                    "quotas": {"cpuMs": 10, "memoryMb": 64, "subrequests": 0,
+                        "outboundConnections": 0}
+                })
+            })
+            .collect();
+        serde_json::from_value(serde_json::json!({
+            "schemaVersion": 1, "cellId": "cell", "revision": revision,
+            "tenants": [{"tenantId": "t1", "workers": workers}]
+        }))
+        .expect("typed decode")
+    }
+
+    /// Issue #411: a route that only the NEW revision declares must not
+    /// be published while that revision's generation is not ready, and
+    /// the previously published target for an existing hostname must
+    /// survive (it is still what the old generation serves).
+    #[test]
+    fn publish_holds_back_new_routes_until_the_generation_is_ready() {
+        let previous = RouteTable::from_desired(&desired_routes(1, &[("w1", "old.example.com")]));
+        let next = RouteTable::from_desired(&desired_routes(
+            2,
+            &[("w1", "old.example.com"), ("w2", "new.example.com")],
+        ));
+        let held = RouteTable::publish_when_ready(&previous, next.clone(), |t| t == "t1");
+        assert_eq!(
+            held.lookup("old.example.com"),
+            previous.lookup("old.example.com"),
+            "the old generation's target stays live"
+        );
+        assert!(
+            held.lookup("new.example.com").is_none(),
+            "a new route must wait for its generation"
+        );
+        // A ready tenant takes the new table verbatim.
+        let ready = RouteTable::publish_when_ready(&previous, next.clone(), |_| false);
+        assert_eq!(ready, next);
+    }
+
+    /// A held-back tenant keeps hostnames the new revision DROPPED; a
+    /// tenant that left the snapshot is not held back (its routes go).
+    #[test]
+    fn publish_holds_back_dropped_hostnames_only_for_present_tenants() {
+        let previous = RouteTable::from_desired(&desired_routes(
+            1,
+            &[("w1", "old.example.com"), ("w1", "gone.example.com")],
+        ));
+        let next = RouteTable::from_desired(&desired_routes(2, &[("w1", "old.example.com")]));
+        let held = RouteTable::publish_when_ready(&previous, next.clone(), |t| t == "t1");
+        assert!(held.lookup("gone.example.com").is_some());
+        // The caller answers false for a tenant no longer in the
+        // snapshot — old entries must not be resurrected.
+        let removed = RouteTable::publish_when_ready(&previous, next.clone(), |_| false);
+        assert!(removed.lookup("gone.example.com").is_none());
+    }
+
+    /// Container routes are owned by the runner, not a worker
+    /// generation: holding a tenant's worker routes back must not keep
+    /// its container hostnames off the table.
+    #[test]
+    fn publish_never_holds_back_container_routes() {
+        let previous = RouteTable::from_desired(&desired_routes(1, &[("w1", "web.example.com")]));
+        let next = RouteTable::from_desired(&standalone_desired());
+        let held = RouteTable::publish_when_ready(&previous, next.clone(), |t| t == "t1");
+        assert!(
+            matches!(
+                held.lookup("api.example.com"),
+                Some(RouteTarget::Container(_))
+            ),
+            "container routes publish immediately"
+        );
+        assert_eq!(
+            held.lookup("web.example.com"),
+            previous.lookup("web.example.com"),
+            "the held-back worker keeps its previous target"
         );
     }
 

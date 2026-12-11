@@ -60,6 +60,17 @@
 //! prevents it); missing file → drop tombstone; I/O error → keep
 //! tombstone + `reclaim_failed_total` + structured log.
 //!
+//! Class transfer (`#420`): the recorded `class_dir` is the path at
+//! delete time (`<tenant_dir>/<src_worker>/<classKey>`). A same-cell
+//! transfer renames that dir to `<tenant_dir>/<dst_worker>/<classKey>`
+//! (`move_class_dir`), so the recorded path stops holding the file.
+//! When the recorded dir no longer holds the instance, reclaim scans
+//! the sibling worker segments under the same tenant dir: exactly
+//! one candidate still holding `<hexId>.sqlite` → the tombstone is
+//! retargeted (rewritten atomically) and reclaim proceeds there;
+//! none → missing, exactly as before; several → ambiguous, tombstone
+//! kept (fail closed — never guess which copy is authoritative).
+//!
 //! OF-hardened validation (fail closed, never silent) — unchanged:
 //!   - `uniqueKey` must be declared in the SERVING spec's
 //!     `DoStorageView` (signed desired);
@@ -170,9 +181,12 @@ fn resolve_class_dir(
 
 struct ResolvedInstance {
     tenant: String,
+    worker_id: String,
     class_key: String,
     /// The class dir AS RESOLVED AT DELETE TIME — recorded into the
-    /// tombstone so reclaim needs no registry.
+    /// tombstone so reclaim needs no registry. A later class
+    /// transfer moves this dir; reclaim re-derives the destination
+    /// from the tenant dir (see the module-level `#420` note).
     class_dir: PathBuf,
     /// `<class_dir>/<hexId>` — extension-less instance path
     /// (canonicalized inside the verified class dir).
@@ -189,7 +203,7 @@ fn resolve(state: &WfDelState, uk: &str, hex_id: &str) -> Result<ResolvedInstanc
     if !valid_hex64(hex_id) {
         return Err(err(StatusCode::BAD_REQUEST, "instance.id_invalid"));
     }
-    let (tenant, _wid, class_dir) = match resolve_class_dir(&state.registry, uk) {
+    let (tenant, wid, class_dir) = match resolve_class_dir(&state.registry, uk) {
         Ok(Some(r)) => r,
         Ok(None) => return Err(err(StatusCode::BAD_REQUEST, "workflow.undeclared")),
         Err(()) => return Err(err(StatusCode::INTERNAL_SERVER_ERROR, "workflow.ambiguous")),
@@ -208,6 +222,7 @@ fn resolve(state: &WfDelState, uk: &str, hex_id: &str) -> Result<ResolvedInstanc
     }
     Ok(ResolvedInstance {
         tenant,
+        worker_id: wid,
         class_key: uk.to_string(),
         class_dir,
         instance_path,
@@ -252,37 +267,54 @@ fn set_tomb_gauge(tomb_dir: &FsPath, tenant: &str) {
     );
 }
 
-/// Persist the tombstone: tmp-write + fsync + atomic rename + dir
-/// fsync. A tombstone surviving of-host crash is the WHOLE point —
-/// the pending physical delete must outlive this process.
-fn write_tombstone(state: &WfDelState, inst: &ResolvedInstance) -> std::io::Result<()> {
-    let target = tomb_json_path(&state.tomb_dir, &inst.tenant, &inst.class_key, &inst.hex_id);
-    let dir = target.parent().unwrap().to_path_buf();
-    std::fs::create_dir_all(&dir)?;
-    let body = serde_json::json!({
+fn tombstone_body(
+    tenant: &str,
+    class_key: &str,
+    hex_id: &str,
+    worker_id: &str,
+    class_dir: &FsPath,
+    instance_path: &FsPath,
+) -> String {
+    serde_json::json!({
         "v": 1,
-        "tenant": inst.tenant,
-        "class_key": inst.class_key,
-        "hex_id": inst.hex_id,
-        "class_dir": inst.class_dir,
+        "tenant": tenant,
+        "class_key": class_key,
+        "hex_id": hex_id,
+        "worker_id": worker_id,
+        "class_dir": class_dir,
         // Informational only — reclaim recomputes the target from
         // class_dir + hex_id so a tampered path can never redirect
         // the unlink.
-        "instance_path": inst.instance_path,
+        "instance_path": instance_path,
         "ts_ms": std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_millis() as u64)
             .unwrap_or(0),
     })
-    .to_string();
-    let tmp = dir.join(format!("{}.tmp", inst.hex_id));
+    .to_string()
+}
+
+/// Atomically persist a tombstone body at `target`: tmp-write +
+/// fsync + atomic rename + dir fsync. A tombstone surviving of-host
+/// crash is the WHOLE point — the pending physical delete must
+/// outlive this process.
+fn atomic_write_tombstone(
+    target: &FsPath,
+    body: &str,
+    tenant: &str,
+    class_key: &str,
+    hex_id: &str,
+) -> std::io::Result<()> {
+    let dir = target.parent().unwrap().to_path_buf();
+    std::fs::create_dir_all(&dir)?;
+    let tmp = dir.join(format!("{hex_id}.tmp"));
     {
         let mut f = std::fs::File::create(&tmp)?;
         use std::io::Write;
         f.write_all(body.as_bytes())?;
         f.sync_all()?;
     }
-    std::fs::rename(&tmp, &target)?;
+    std::fs::rename(&tmp, target)?;
     // Directory fsync so the rename itself is durable (unix semantics).
     // Best-effort: some filesystems reject dir fsync — the file fsync +
     // atomic rename already protects the record's content; a dropped
@@ -292,9 +324,9 @@ fn write_tombstone(state: &WfDelState, inst: &ResolvedInstance) -> std::io::Resu
         Ok(()) => {}
         Err(e) => {
             tracing::warn!(
-                tenant = %inst.tenant,
-                class = %inst.class_key,
-                instance = %inst.hex_id,
+                tenant = %tenant,
+                class = %class_key,
+                instance = %hex_id,
                 error = %e,
                 "tombstone dir fsync failed — record may not survive a host crash"
             );
@@ -303,9 +335,30 @@ fn write_tombstone(state: &WfDelState, inst: &ResolvedInstance) -> std::io::Resu
     Ok(())
 }
 
+/// Persist the tombstone: tmp-write + fsync + atomic rename + dir
+/// fsync. A tombstone surviving of-host crash is the WHOLE point —
+/// the pending physical delete must outlive this process.
+fn write_tombstone(state: &WfDelState, inst: &ResolvedInstance) -> std::io::Result<()> {
+    let target = tomb_json_path(&state.tomb_dir, &inst.tenant, &inst.class_key, &inst.hex_id);
+    let body = tombstone_body(
+        &inst.tenant,
+        &inst.class_key,
+        &inst.hex_id,
+        &inst.worker_id,
+        &inst.class_dir,
+        &inst.instance_path,
+    );
+    atomic_write_tombstone(&target, &body, &inst.tenant, &inst.class_key, &inst.hex_id)
+}
+
 #[derive(serde::Deserialize)]
 struct Tombstone {
     tenant: String,
+    /// Worker segment AS RECORDED AT DELETE TIME — informational
+    /// after a transfer (reclaim re-derives the worker from the
+    /// destination segment on retarget). Absent on pre-#420 records.
+    #[serde(default)]
+    worker_id: String,
     class_key: String,
     hex_id: String,
     class_dir: PathBuf,
@@ -508,6 +561,156 @@ pub fn reclaim_tenant(
     stats
 }
 
+/// The class dir reclaim should act on for one tombstone.
+enum EffectiveDir {
+    /// The recorded class dir still holds the instance file.
+    Recorded(PathBuf),
+    /// The class moved after the delete was recorded: canonical
+    /// destination dir, the destination path as walked (recorded
+    /// form for the retarget rewrite), and its worker segment.
+    Moved(PathBuf, PathBuf, String),
+    /// No class dir anywhere still holds the instance file.
+    Gone,
+    /// Several candidates hold the file (or the single candidate
+    /// vanished mid-scan) — cannot safely pick one; keep tombstone.
+    Ambiguous,
+}
+
+fn resolve_effective_class_dir(tomb: &Tombstone) -> EffectiveDir {
+    // Fast path: the recorded dir still holds the instance.
+    if let Ok(canon) = std::fs::canonicalize(&tomb.class_dir) {
+        let sqlite = canon.join(format!("{}.sqlite", tomb.hex_id));
+        if sqlite.exists() {
+            return EffectiveDir::Recorded(canon);
+        }
+    }
+    match find_moved_class_dir(tomb) {
+        MovedClassDir::Found(dst_dir, worker) => match std::fs::canonicalize(&dst_dir) {
+            Ok(canon) => EffectiveDir::Moved(canon, dst_dir, worker),
+            Err(_) => {
+                // Vanished between scan and canonicalize — a race the
+                // serialized safe point should never produce; keep
+                // the tombstone rather than guess.
+                tracing::warn!(
+                    tenant = %tomb.tenant,
+                    class = %tomb.class_key,
+                    instance = %tomb.hex_id,
+                    destination = %dst_dir.display(),
+                    "wf reclaim: moved class dir vanished before canonicalize — tombstone kept"
+                );
+                EffectiveDir::Ambiguous
+            }
+        },
+        MovedClassDir::Ambiguous => EffectiveDir::Ambiguous,
+        MovedClassDir::NotFound => EffectiveDir::Gone,
+    }
+}
+
+enum MovedClassDir {
+    Found(PathBuf, String),
+    Ambiguous,
+    NotFound,
+}
+
+/// `#420` relocation scan: find `<tenant_dir>/<worker>/<class_key>`
+/// holding `<hex_id>.sqlite` under any worker segment of the tenant
+/// dir the recorded class dir belonged to (`<tenant_dir>/<src>/
+/// <classKey>` → tenant dir is two levels up). This is the layout
+/// `move_class_dir` renames within. Bounded: one directory level,
+/// no recursion. Fails closed: a candidate whose canonical path is
+/// not at `<tenant_dir>/<worker>/<classKey>` (symlink escape) is
+/// ignored, and more than one holding candidate is `Ambiguous`.
+fn find_moved_class_dir(tomb: &Tombstone) -> MovedClassDir {
+    // class_key / hex_id become path components below — a tampered
+    // tombstone must not widen the scan outside the tenant dir.
+    if !is_single_component(&tomb.class_key) || !is_single_component(&tomb.hex_id) {
+        return MovedClassDir::NotFound;
+    }
+    // Only the canonical DO layout relocates; anything else (flat
+    // test dirs, corrupt records) keeps the pre-#420 behavior.
+    if tomb
+        .class_dir
+        .file_name()
+        .is_none_or(|n| n != tomb.class_key.as_str())
+    {
+        return MovedClassDir::NotFound;
+    }
+    let Some(tenant_root) = tomb
+        .class_dir
+        .parent()
+        .and_then(|worker_dir| worker_dir.parent())
+    else {
+        return MovedClassDir::NotFound;
+    };
+    let Ok(root_canon) = std::fs::canonicalize(tenant_root) else {
+        return MovedClassDir::NotFound;
+    };
+    let Ok(workers) = std::fs::read_dir(tenant_root) else {
+        return MovedClassDir::NotFound;
+    };
+    let mut found: Option<(PathBuf, String)> = None;
+    for entry in workers.flatten() {
+        let cand = entry.path().join(&tomb.class_key);
+        if !cand.is_dir() {
+            continue;
+        }
+        let Ok(cand_canon) = std::fs::canonicalize(&cand) else {
+            continue;
+        };
+        // The candidate must sit at `<tenant_dir>/<worker>/<class>`
+        // — its grandparent is the tenant dir. A symlinked worker
+        // segment pointing outside the tenant's DO storage fails
+        // this and is not a transfer destination.
+        let under_root = cand_canon.parent().and_then(|w| w.parent()) == Some(root_canon.as_path());
+        if !under_root
+            || cand_canon
+                .file_name()
+                .is_none_or(|n| n != tomb.class_key.as_str())
+        {
+            continue;
+        }
+        if !cand.join(format!("{}.sqlite", tomb.hex_id)).exists() {
+            continue;
+        }
+        if found.is_some() {
+            return MovedClassDir::Ambiguous;
+        }
+        let worker = entry.file_name().to_string_lossy().to_string();
+        found = Some((cand, worker));
+    }
+    match found {
+        Some((dst_dir, worker)) => MovedClassDir::Found(dst_dir, worker),
+        None => MovedClassDir::NotFound,
+    }
+}
+
+fn is_single_component(s: &str) -> bool {
+    let p = FsPath::new(s);
+    let mut comps = p.components();
+    matches!(comps.next(), Some(std::path::Component::Normal(_))) && comps.next().is_none()
+}
+
+/// Rewrite the tombstone at `tpath` to point at the moved class dir
+/// (same atomic write as the initial record, so a crash mid-rewrite
+/// leaves either the old or the new record intact).
+fn rewrite_tombstone(
+    tpath: &FsPath,
+    tomb: &Tombstone,
+    class_dir: &FsPath,
+    worker_id: &str,
+) -> std::io::Result<()> {
+    let instance_path = class_dir.join(&tomb.hex_id);
+    let body = tombstone_body(
+        &tomb.tenant,
+        &tomb.class_key,
+        &tomb.hex_id,
+        worker_id,
+        class_dir,
+        &instance_path,
+    );
+    atomic_write_tombstone(tpath, &body, &tomb.tenant, &tomb.class_key, &tomb.hex_id)
+}
+
 fn reclaim_one(
     tomb: &Tombstone,
     tpath: &FsPath,
@@ -518,12 +721,64 @@ fn reclaim_one(
     // Re-verify the recorded path: the recorded class_dir and the
     // resolved instance file must still sit inside it. A tombstone is
     // host-written, but defense-in-depth costs one canonicalize.
-    let canon_dir = match std::fs::canonicalize(&tomb.class_dir) {
-        Ok(d) => d,
-        Err(_) => {
-            // Class dir gone entirely — nothing left to unlink.
+    // #420: when the recorded dir no longer holds the instance (the
+    // class was transferred to another worker segment), resolve the
+    // moved destination instead of dropping the tombstone as missing.
+    let canon_dir = match resolve_effective_class_dir(tomb) {
+        EffectiveDir::Recorded(d) => d,
+        EffectiveDir::Moved(canon, dst_dir, worker) => {
+            // Persist the retarget BEFORE touching files so a failed
+            // reclaim keeps pointing at the destination. A failed
+            // rewrite only warns — the next pass re-derives the same
+            // destination from the tenant dir.
+            match rewrite_tombstone(tpath, tomb, &dst_dir, &worker) {
+                Ok(()) => {
+                    tracing::info!(
+                        tenant = %tomb.tenant,
+                        class = %tomb.class_key,
+                        instance = %tomb.hex_id,
+                        recorded = %tomb.class_dir.display(),
+                        recorded_worker = %tomb.worker_id,
+                        destination = %dst_dir.display(),
+                        worker = %worker,
+                        "wf reclaim: tombstone retargeted to moved class dir"
+                    );
+                }
+                Err(e) => {
+                    tracing::warn!(
+                        tenant = %tomb.tenant,
+                        class = %tomb.class_key,
+                        instance = %tomb.hex_id,
+                        error = %e,
+                        destination = %dst_dir.display(),
+                        "wf reclaim: tombstone retarget rewrite failed — proceeding at destination"
+                    );
+                }
+            }
+            canon
+        }
+        EffectiveDir::Gone => {
+            // No class dir anywhere still holds the instance —
+            // nothing left to unlink (recorded dir gone entirely, or
+            // the file already gone at the destination).
             let _ = std::fs::remove_file(tpath);
             stats.missing += 1;
+            return;
+        }
+        EffectiveDir::Ambiguous => {
+            stats.failed += 1;
+            r.inc(
+                "of_host_wf_storage_reclaim_failed_total",
+                &[("tenant", &tomb.tenant)],
+                1.0,
+            );
+            tracing::error!(
+                tenant = %tomb.tenant,
+                class = %tomb.class_key,
+                instance = %tomb.hex_id,
+                recorded = %tomb.class_dir.display(),
+                "wf reclaim: cannot pick a single moved class dir — tombstone kept"
+            );
             return;
         }
     };
@@ -766,6 +1021,37 @@ mod tests {
         tomb_json_path(&dir.join("wf-del"), "t1", UK, HEX)
     }
 
+    /// Tombstone via the real write path, recorded at the w1 segment.
+    fn write_tombstone_w1(dir: &FsPath) {
+        let st = WfDelState::new(TenantRegistry::new(), dir.join("wf-del"));
+        let inst = ResolvedInstance {
+            tenant: "t1".into(),
+            worker_id: "w1".into(),
+            class_key: UK.into(),
+            class_dir: class_dir(dir),
+            instance_path: class_dir(dir).join(HEX),
+            hex_id: HEX.into(),
+        };
+        write_tombstone(&st, &inst).unwrap();
+    }
+
+    fn dst_w2(dir: &FsPath) -> PathBuf {
+        dir.join("do").join("w2").join(UK)
+    }
+
+    /// Same-cell transfer of the w1 class dir to w2 (the real
+    /// `move_class_dir` handoff); returns the destination dir.
+    fn move_class_w1_to_w2(dir: &FsPath) -> PathBuf {
+        let dst = dst_w2(dir);
+        let moved = crate::do_transfer::move_class_dir(&dir.join("do"), "w1", UK, &dst).unwrap();
+        assert_eq!(moved, crate::do_transfer::HandoffMove::Moved);
+        dst
+    }
+
+    fn leased_uk() -> std::collections::BTreeSet<String> {
+        [UK.to_string()].into_iter().collect()
+    }
+
     #[tokio::test]
     async fn delete_writes_tombstone_and_keeps_files() {
         let dir = tmpdir("tomb");
@@ -884,6 +1170,7 @@ mod tests {
         let st = WfDelState::new(TenantRegistry::new(), dir.join("wf-del"));
         let inst = ResolvedInstance {
             tenant: "t1".into(),
+            worker_id: "w1".into(),
             class_key: UK.into(),
             class_dir: class_dir(&dir),
             instance_path: class_dir(&dir).join(HEX),
@@ -911,6 +1198,7 @@ mod tests {
         let st = WfDelState::new(TenantRegistry::new(), dir.join("wf-del"));
         let inst = ResolvedInstance {
             tenant: "t1".into(),
+            worker_id: "w1".into(),
             class_key: UK.into(),
             class_dir: class_dir(&dir),
             instance_path: class_dir(&dir).join(HEX),
@@ -931,6 +1219,7 @@ mod tests {
         let st = WfDelState::new(TenantRegistry::new(), dir.join("wf-del"));
         let inst = ResolvedInstance {
             tenant: "t1".into(),
+            worker_id: "w1".into(),
             class_key: UK.into(),
             class_dir: class_dir(&dir),
             instance_path: class_dir(&dir).join(HEX),
@@ -939,6 +1228,143 @@ mod tests {
         write_tombstone(&st, &inst).unwrap();
         let stats = reclaim_tenant("t1", &dir.join("wf-del"), &None, None);
         assert_eq!(stats.missing, 1, "{stats:?}");
+        assert!(!tomb_path(&dir).exists());
+    }
+
+    /// #420: a tombstone records the class dir at delete time. After
+    /// a same-cell class transfer (`move_class_dir`: w1 -> w2 under
+    /// the same tenant dir) that path is gone — reclaim must not
+    /// drop the tombstone as "missing" while the deleted instance
+    /// file survives at the destination. The tombstone here uses
+    /// the legacy shape (no `worker_id`) so pre-fix records relocate
+    /// too.
+    #[test]
+    fn reclaim_after_class_dir_transfer_reclaims_moved_instance() {
+        let dir = tmpdir("recl-xfer");
+        let (_app, _r) = setup(&dir);
+        write_empty_instance(&dir);
+        let tp = tomb_path(&dir);
+        std::fs::create_dir_all(tp.parent().unwrap()).unwrap();
+        std::fs::write(
+            &tp,
+            serde_json::json!({
+                "v": 1, "tenant": "t1", "class_key": UK,
+                "hex_id": HEX, "class_dir": class_dir(&dir),
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let tenant_dir = dir.join("do");
+        let dst = tenant_dir.join("w2").join(UK);
+        let moved = crate::do_transfer::move_class_dir(&tenant_dir, "w1", UK, &dst).unwrap();
+        assert_eq!(moved, crate::do_transfer::HandoffMove::Moved);
+        assert!(
+            dst.join(format!("{HEX}.sqlite")).exists(),
+            "instance file moved to the destination worker segment"
+        );
+
+        let stats = reclaim_tenant("t1", &dir.join("wf-del"), &None, Some(&leased_uk()));
+        assert_eq!(stats.reclaimed, 1, "{stats:?}");
+        assert!(
+            !dst.join(format!("{HEX}.sqlite")).exists(),
+            "moved instance must be reclaimed at the destination"
+        );
+        assert!(!tp.exists(), "tombstone dropped after reclaim");
+    }
+
+    /// `#420`: a LIVE instance (same-id recreate) at the transfer
+    /// destination must survive reclaim exactly as at the recorded
+    /// dir — relocation must not weaken the `INSTANCE_METADATA`
+    /// gate.
+    #[test]
+    fn reclaim_after_transfer_keeps_live_moved_instance() {
+        let dir = tmpdir("recl-xfer-live");
+        let (_app, _r) = setup(&dir);
+        write_live_instance(&dir);
+        write_tombstone_w1(&dir);
+        let dst = move_class_w1_to_w2(&dir);
+
+        let stats = reclaim_tenant("t1", &dir.join("wf-del"), &None, Some(&leased_uk()));
+        assert_eq!(stats.skipped_nonempty, 1, "{stats:?}");
+        assert_eq!(stats.reclaimed, 0, "{stats:?}");
+        assert!(
+            dst.join(format!("{HEX}.sqlite")).exists(),
+            "live instance at the destination MUST be kept"
+        );
+        assert!(!tomb_path(&dir).exists(), "tombstone dropped");
+    }
+
+    /// `#420`: when reclaim at the destination fails (here: the
+    /// moved file is not a database, so the empty-check errors),
+    /// the tombstone is KEPT and retargeted to the destination —
+    /// the next safe point acts there, not at the vanished w1 path.
+    #[test]
+    fn reclaim_after_transfer_retargets_tombstone_when_reclaim_fails() {
+        let dir = tmpdir("recl-xfer-retarget");
+        let (_app, _r) = setup(&dir);
+        std::fs::write(
+            class_dir(&dir).join(format!("{HEX}.sqlite")),
+            b"not a database",
+        )
+        .unwrap();
+        write_tombstone_w1(&dir);
+        let dst = move_class_w1_to_w2(&dir);
+
+        let stats = reclaim_tenant("t1", &dir.join("wf-del"), &None, Some(&leased_uk()));
+        assert_eq!(stats.failed, 1, "{stats:?}");
+        assert_eq!(stats.reclaimed, 0, "{stats:?}");
+        let tp = tomb_path(&dir);
+        assert!(tp.exists(), "tombstone kept after failed reclaim");
+        let body: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&tp).unwrap()).unwrap();
+        assert_eq!(body["class_dir"].as_str(), dst.to_str(), "{body}");
+        assert_eq!(body["worker_id"].as_str(), Some("w2"), "{body}");
+        assert!(
+            dst.join(format!("{HEX}.sqlite")).exists(),
+            "failed reclaim must not unlink"
+        );
+    }
+
+    /// `#420`: two worker segments holding `<hexId>.sqlite` with the
+    /// recorded dir gone is ambiguous — fail closed (keep the
+    /// tombstone, touch neither copy) rather than guessing.
+    #[test]
+    fn reclaim_after_transfer_ambiguous_candidates_keep_tombstone() {
+        let dir = tmpdir("recl-xfer-ambig");
+        let (_app, _r) = setup(&dir);
+        write_empty_instance(&dir);
+        write_tombstone_w1(&dir);
+        let dst = move_class_w1_to_w2(&dir);
+        // A second segment also holding the instance file.
+        let other = dir.join("do").join("w3").join(UK);
+        std::fs::create_dir_all(&other).unwrap();
+        std::fs::write(other.join(format!("{HEX}.sqlite")), b"x").unwrap();
+
+        let stats = reclaim_tenant("t1", &dir.join("wf-del"), &None, Some(&leased_uk()));
+        assert_eq!(stats.failed, 1, "{stats:?}");
+        assert_eq!(stats.missing, 0, "{stats:?}");
+        assert_eq!(stats.reclaimed, 0, "{stats:?}");
+        assert!(tomb_path(&dir).exists(), "ambiguous tombstone kept");
+        assert!(dst.join(format!("{HEX}.sqlite")).exists());
+        assert!(other.join(format!("{HEX}.sqlite")).exists());
+    }
+
+    /// `#420`: after a transfer, an instance file gone at the
+    /// destination (and everywhere else) still resolves as missing —
+    /// the tombstone is dropped, never kept forever.
+    #[test]
+    fn reclaim_after_transfer_missing_everywhere_drops_tombstone() {
+        let dir = tmpdir("recl-xfer-miss");
+        let (_app, _r) = setup(&dir);
+        write_empty_instance(&dir);
+        write_tombstone_w1(&dir);
+        let dst = move_class_w1_to_w2(&dir);
+        std::fs::remove_file(dst.join(format!("{HEX}.sqlite"))).unwrap();
+
+        let stats = reclaim_tenant("t1", &dir.join("wf-del"), &None, Some(&leased_uk()));
+        assert_eq!(stats.missing, 1, "{stats:?}");
+        assert_eq!(stats.failed, 0, "{stats:?}");
         assert!(!tomb_path(&dir).exists());
     }
 

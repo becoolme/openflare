@@ -116,6 +116,12 @@ async fn sweep_keeps_declared_classes_and_lease_markers() {
     std::fs::create_dir_all(tenant_dir.join("w1").join("stale-junk")).unwrap();
     std::fs::create_dir_all(tenant_dir.join("w1").join(format!("{uk1}.restore-tmp"))).unwrap();
     std::fs::create_dir_all(tenant_dir.join("w1").join(format!("{uk1}.replaced-bak"))).unwrap();
+    std::fs::create_dir_all(
+        tenant_dir
+            .join("w1")
+            .join(format!("{uk1}.replaced-bak.2-1700000000000")),
+    )
+    .unwrap();
 
     let (store, plc) = placement_pair("cell:test:holder-a");
     let deps = deps_with(store, plc, &fx.dir.path().join("snap-tmp"));
@@ -174,6 +180,9 @@ async fn sweep_keeps_declared_classes_and_lease_markers() {
         tenant_dir.join("w1").join("stale-junk"),
         tenant_dir.join("w1").join(format!("{uk1}.restore-tmp")),
         tenant_dir.join("w1").join(format!("{uk1}.replaced-bak")),
+        tenant_dir
+            .join("w1")
+            .join(format!("{uk1}.replaced-bak.2-1700000000000")),
     ] {
         assert!(
             retained.exists(),
