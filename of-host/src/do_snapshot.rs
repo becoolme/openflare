@@ -160,9 +160,16 @@ fn upload_staged(
 ///   closed cleanly after the snapshot — SQLite checkpoints and
 ///   deletes `-wal`/`-shm` on close — so it is NOT corruption:
 ///   local wins when provenance is not suspicious.
-/// - **Corrupt** — a manifest file is missing, a database is
-///   truncated to zero bytes, or a database fails the integrity
-///   check (a power-loss ghost) → restore.
+/// - **Corrupt** — a manifest file is missing (except a retired
+///   database whose sidecars are gone too), a database is truncated
+///   to zero bytes, or a database fails the integrity check (a
+///   power-loss ghost) → restore.
+///
+///   A manifest database that is missing together with all of its
+///   `-wal`/`-shm` sidecars is a retired workflow instance: the
+///   safe-point reclaim unlinks exactly that file set, so the local
+///   dir is newer, not damaged. A missing database with a sidecar
+///   left behind is a partial unlink and stays Corrupt.
 ///
 /// A sha256 mismatch alone is never evidence of damage.
 ///
@@ -552,13 +559,28 @@ enum LocalDirState {
     /// objects/symlink/enumeration failure) or cannot be judged —
     /// a live directory, local-wins, never overwritten.
     Live,
-    /// Same file set; the listed databases hold healthy content that
-    /// differs from the snapshot (post-snapshot commits from a writer
-    /// that closed cleanly). Local-wins.
+    /// Locally newer than the snapshot: a listed database holds healthy
+    /// content that differs (post-snapshot commits from a writer that
+    /// closed cleanly), or a listed database was deleted together with
+    /// all of its sidecars (a retired workflow instance). Local-wins.
     Newer(Vec<String>),
     /// Provably damaged (missing file / zero-length database /
     /// integrity failure) — restore.
     Corrupt(String),
+}
+
+/// A database file is legitimately deleted by the workflow reclaim,
+/// which unlinks `<hex>.sqlite{,-shm,-wal}` as one unit. A DB that is
+/// gone while a sidecar remains is a partial unlink — still damage.
+fn has_sqlite_sidecar(dir: &Path, rel: &str) -> bool {
+    ["-wal", "-shm"]
+        .iter()
+        .any(|suffix| std::fs::symlink_metadata(dir.join(format!("{rel}{suffix}"))).is_ok())
+}
+
+fn sqlite_sidecar_base(rel: &str) -> Option<&str> {
+    rel.strip_suffix("-wal")
+        .or_else(|| rel.strip_suffix("-shm"))
 }
 
 fn local_restore_state(dir: &Path, meta: &SnapshotMeta) -> LocalDirState {
@@ -568,10 +590,29 @@ fn local_restore_state(dir: &Path, meta: &SnapshotMeta) -> LocalDirState {
     }
     let meta_paths: std::collections::HashSet<&str> =
         meta.files.iter().map(|f| f.path.as_str()).collect();
+    // Manifest files that are genuinely absent (not a broken symlink,
+    // which is handled as Live below). Needed before judging extra
+    // files: a sidecar beside an absent DB is a partial unlink and
+    // must not turn a deleted instance into a local-wins Live dir.
+    let missing: std::collections::HashSet<&str> = meta
+        .files
+        .iter()
+        .filter(|f| {
+            matches!(
+                std::fs::symlink_metadata(dir.join(&f.path)),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound
+            )
+        })
+        .map(|f| f.path.as_str())
+        .collect();
     for rel in &files {
-        if !meta_paths.contains(rel.as_str()) && !is_inert_sidecar(dir, rel, &meta_paths) {
-            return LocalDirState::Live;
+        if meta_paths.contains(rel.as_str()) || is_inert_sidecar(dir, rel, &meta_paths) {
+            continue;
         }
+        if sqlite_sidecar_base(rel).is_some_and(|base| missing.contains(base)) {
+            continue; // reported as a partial unlink by the manifest loop
+        }
+        return LocalDirState::Live;
     }
     let mut damaged: Vec<String> = Vec::new();
     let mut changed: Vec<String> = Vec::new();
@@ -584,7 +625,13 @@ fn local_restore_state(dir: &Path, meta: &SnapshotMeta) -> LocalDirState {
             Ok(m) if m.is_file() => m.len(),
             Ok(_) => return LocalDirState::Live,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                damaged.push(format!("missing {}", f.path));
+                if f.sqlite && !has_sqlite_sidecar(dir, &f.path) {
+                    // Retired instance: the reclaim unlinked the DB and
+                    // both sidecars. Local-wins, never resurrect it.
+                    changed.push(f.path.clone());
+                } else {
+                    damaged.push(format!("missing {}", f.path));
+                }
                 continue;
             }
             Err(_) => return LocalDirState::Live,

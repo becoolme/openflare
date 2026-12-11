@@ -899,18 +899,89 @@ fn not_a_database_restores() {
     let _ = std::fs::remove_dir_all(&tmp);
 }
 
-/// A manifest file missing from an otherwise identical dir is a
-/// partial (ghost) dir: restore, keep the backup.
+/// `wf_delete::reclaim_tenant` retires a workflow instance by
+/// unlinking its DB and both sidecars. Snapshot, commit a newer row to
+/// another DB, then reclaim one instance: that is a deletion, not
+/// damage. Restoring the snapshot would resurrect the retired instance
+/// and roll back the newer row.
 #[test]
-fn missing_manifest_file_restores_and_keeps_backup() {
+fn reclaimed_manifest_db_is_deleted_not_corrupt() {
+    let (tmp, class_dir, store, plc, sc) = snap_fixture("reclaim");
+    std::fs::create_dir_all(&class_dir).unwrap();
+    write_and_close(&class_dir, "o1.sqlite", 1);
+    write_and_close(&class_dir, "o2.sqlite", 2);
+    let r = take_snapshot(&tmp, &store, &plc, &sc);
+    write_and_close(&class_dir, "o1.sqlite", 9);
+    // Reclaim unlinks the DB and both SQLite sidecars; a missing sidecar
+    // simply means it was not present.
+    for name in ["o2.sqlite", "o2.sqlite-wal", "o2.sqlite-shm"] {
+        match std::fs::remove_file(class_dir.join(name)) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => panic!("remove {name}: {e}"),
+        }
+    }
+    assert!(
+        !listing(&class_dir)
+            .iter()
+            .any(|n| n.starts_with("o2.sqlite")),
+        "precondition: every file of the retired instance is gone"
+    );
+
+    assert!(
+        !restore_snapshot(&store, &r, &sc, false, None).unwrap(),
+        "a reclaimed instance must not roll the class back to the snapshot"
+    );
+    assert_eq!(
+        read_val(&class_dir, "o1.sqlite"),
+        9,
+        "post-snapshot write lost"
+    );
+    assert!(
+        !class_dir.join("o2.sqlite").exists(),
+        "the retired instance must stay deleted"
+    );
+    assert_no_backup(&class_dir);
+    assert_no_restore_tmp(&class_dir);
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+/// A partially removed instance (the DB is gone but a sidecar remains,
+/// as an interrupted unlink leaves it) is still damage: restore and
+/// keep the backup.
+#[test]
+fn partially_removed_manifest_db_restores_and_keeps_backup() {
     let (tmp, class_dir, store, plc, sc) = snap_fixture("miss");
     std::fs::create_dir_all(&class_dir).unwrap();
     write_and_close(&class_dir, "o1.sqlite", 1);
     write_and_close(&class_dir, "o2.sqlite", 2);
     let r = take_snapshot(&tmp, &store, &plc, &sc);
     std::fs::remove_file(class_dir.join("o2.sqlite")).unwrap();
+    // A `-wal` holding frames cannot belong to a cleanly retired
+    // instance (reclaim removes it too), so the unlink was partial.
+    std::fs::write(class_dir.join("o2.sqlite-wal"), vec![0x5au8; 128]).unwrap();
     assert!(restore_snapshot(&store, &r, &sc, false, None).unwrap());
     assert_eq!(read_val(&class_dir, "o2.sqlite"), 2);
+    assert!(only_backup(&class_dir).join("o1.sqlite").exists());
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+/// A non-database manifest file missing from an otherwise identical
+/// dir is a partial (ghost) dir: restore, keep the backup. Only a
+/// retired SQLite DB has a legitimate reason to disappear.
+#[test]
+fn missing_non_db_manifest_file_restores_and_keeps_backup() {
+    let (tmp, class_dir, store, plc, sc) = snap_fixture("missnb");
+    std::fs::create_dir_all(&class_dir).unwrap();
+    write_and_close(&class_dir, "o1.sqlite", 1);
+    std::fs::write(class_dir.join("meta.bin"), b"manifest payload").unwrap();
+    let r = take_snapshot(&tmp, &store, &plc, &sc);
+    std::fs::remove_file(class_dir.join("meta.bin")).unwrap();
+    assert!(restore_snapshot(&store, &r, &sc, false, None).unwrap());
+    assert_eq!(
+        std::fs::read(class_dir.join("meta.bin")).unwrap(),
+        b"manifest payload"
+    );
     assert!(only_backup(&class_dir).join("o1.sqlite").exists());
     let _ = std::fs::remove_dir_all(&tmp);
 }
