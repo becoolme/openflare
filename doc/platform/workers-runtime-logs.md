@@ -52,6 +52,13 @@ is never invented.
 
 - `trigger`: `fetch`, `cron`, `queue`, `alarm`, `rpc`, `email`, `tail`,
   or `other`, derived by duck-typing the pinned `TraceItem.event` shape.
+  The pinned workerd exposes these event objects (verified against the
+  binary in `deploy/docker/workerd.lock`):
+  `{request, response}` for fetch, `{cron, scheduledTime}` for a real
+  scheduled event, `{rpcMethod}` for a service-binding call,
+  `{scheduledTime}` (an ISO string, not a number) for a Durable Object
+  alarm, `{queue, batchSize}`, `{mailFrom, rcptTo, rawSize}`,
+  `{consumedEvents}`, and empty objects for connect/hibernate events.
 - `method`, `url`, `status`, `outcome`: request/response facts. `status`
   is null when workerd reports no response (for example an uncaught
   exception).
@@ -59,7 +66,9 @@ is never invented.
   pinned standalone runtime often reports zero for sub-millisecond work;
   zero is the runtime value, not an interpolation.
 - `scriptVersion`, `entrypoint`: version id and entrypoint when workerd
-  exposes them, otherwise null.
+  exposes them, otherwise null. A standalone deployment usually has no
+  script version, and only Durable Object methods and named entrypoints
+  carry an `entrypoint`.
 - `colo`: the OpenFlare cell id when the host renders it into the tail
   worker, otherwise null. This is cell identity, not a Cloudflare edge
   colo.
@@ -69,10 +78,32 @@ is never invented.
 - `geo`: a sparse object copied from primitive `request.cf` values
   (`country`, `city`, `region`, `continent`, `asn`, `asOrganization`,
   `timezone`). Missing fields are omitted and no geo value is guessed.
+  `cf.colo` is not copied because `meta.colo` already names the cell.
 - `headers`: the fixed allowlist `user-agent`, `content-type`, and
-  `referer` only.
+  `referer` only. workerd additionally redacts credential-looking header
+  names, and the tail worker never forwards anything outside this list.
 - `cron`, `queue`, `batchSize`: trigger-specific values when present,
   otherwise null.
+
+### Cron runs on the pinned runtime
+
+The pinned workerd has no cron trigger of its own. The platform cron
+facade invokes the Worker's `scheduled()` handler through a service
+binding, so the tail event is `{rpcMethod: "scheduled"}` and carries no
+cron spec or scheduled time. Those invocations are reported with
+`meta.trigger` `cron` and `meta.cron` null, and they produce a normal
+outcome record: the collector never invents a `kind: "cron"` run line
+with a fabricated schedule. A `kind: "cron"` history line is emitted
+only when the runtime event itself carries `event.cron` and a usable
+`event.scheduledTime`.
+
+### Sampling and correlation
+
+Head sampling is evaluated once per invocation before any record is
+built. A sampled-out invocation contributes nothing; a sampled-in
+invocation gets one random `invocationId`, and every log, exception, and
+outcome/cron record of that invocation carries the same value, so the
+console can group a run without parsing messages.
 
 Query keys remain visible in `url`, but every query value is replaced by
 `[REDACTED]` before the record leaves the tail worker. The legacy

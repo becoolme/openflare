@@ -92,6 +92,14 @@ only the outcome record. The wire carries the rate as integer ppm
 (`headSamplingRatePpm`, 0..1_000_000) because the signed snapshot's
 canonical JSON accepts safe integers only.
 
+A sampled-in invocation also gets one `invocationId` shared by its log,
+exception, and outcome/cron records, and the outcome/cron record carries
+structured `meta` (trigger, request/response facts, CPU and wall time,
+version/entrypoint, cell, injected client IP, sparse geo, allowlisted
+headers). A `console.log` with one plain-object argument yields flattened
+`fields`. See `doc/platform/workers-runtime-logs.md` for the exact
+wire shapes and privacy rules.
+
 ## Known differences from Cloudflare
 
 - **Best effort only.** Tail events are not retried or persisted by the
