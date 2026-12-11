@@ -349,7 +349,11 @@ fn declare_all(r: &Registry) {
     );
     r.declare_counter(
         "of_host_do_wal_uncovered_dbs",
-        "Dbs discovered after the current baseline's anchor — absent          from the image, unadoptable; pulls the next baseline forward.",
+        "Dbs absent from the current image or not tailed at all (nested, non-.sqlite,  over max_dbs) — their RPO is the snapshot interval; pulls the next baseline forward.",
+    );
+    r.declare_counter(
+        "of_host_do_wal_label_read_failures_total",
+        "Phase-2 WAL seq-label record reads that failed — the class fails closed instead of starting a genesis label-0 stream.",
     );
     r.declare_counter(
         "of_host_do_wal_retired_total",

@@ -168,6 +168,67 @@ fn database_id(class_key: &str, stem: &str) -> String {
     h[..32].to_string()
 }
 
+/// #447: the sqlite-like file set `of_sql::do_snap::snapshot_dir`
+/// copies through the sqlite backup API. Keep the two predicates in
+/// sync — a file the snapshot covers but the tail does not must be
+/// reported as uncovered, never silently skipped.
+fn is_sqlite_artifact(name: &str) -> bool {
+    name.ends_with(".sqlite") || name.ends_with(".sqlite3") || name.ends_with(".db")
+}
+
+/// Collect `(absolute, class-relative)` sqlite-like files under
+/// `root`, recursively. Symlinks are never followed (the snapshot
+/// path treats one as unsafe, and discovery must not leave the class
+/// dir); live `-wal`/`-shm`/`-journal` sidecars are not artifacts.
+fn collect_sqlite_artifacts(root: &Path) -> Vec<(PathBuf, String)> {
+    let mut out = Vec::new();
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let Ok(rd) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for e in rd.flatten() {
+            let Ok(ft) = e.file_type() else {
+                continue;
+            };
+            let p = e.path();
+            if ft.is_symlink() {
+                continue;
+            }
+            if ft.is_dir() {
+                stack.push(p);
+                continue;
+            }
+            if !ft.is_file() {
+                continue;
+            }
+            let name = e.file_name().to_string_lossy().to_string();
+            if !is_sqlite_artifact(&name) {
+                continue;
+            }
+            if let Ok(rel) = p.strip_prefix(root) {
+                let rel = rel.to_string_lossy().replace('\\', "/");
+                out.push((p, rel));
+            }
+        }
+    }
+    // Deterministic order: the over-cap selection (which files get a
+    // tail) must not depend on `read_dir` iteration order.
+    out.sort_by(|a, b| a.1.cmp(&b.1));
+    out
+}
+
+/// The WAL key layout and replay destination only express a top-level
+/// `*.sqlite` file as `{stem}.sqlite`. Everything else is discoverable
+/// (and counted) but cannot be tailed without changing the key layout.
+fn wal_stem(rel: &str) -> Option<String> {
+    let name = rel.strip_suffix(".sqlite")?;
+    if name.is_empty() || name.contains('/') {
+        return None;
+    }
+    Some(name.to_string())
+}
+
 // ---------- errors ----------
 
 #[derive(Debug, thiserror::Error)]
@@ -333,6 +394,12 @@ struct ClassTail {
     /// target of `on_snapshot_failed` (P1-1).
     prev_seq_label: Option<u64>,
     dbs: BTreeMap<String, DbTail>,
+    /// #447: sqlite-like files the WAL tail cannot carry (nested,
+    /// non-`.sqlite`, or over `max_dbs`). Their RPO is the snapshot
+    /// interval; keep the class-relative paths so each newly observed
+    /// file is counted/warned once instead of every discovery pass.
+    /// Entries whose file vanished are pruned on the next pass.
+    untailed_dbs: HashSet<String>,
     next_tick_ms: u64,
     wants_baseline: bool,
     /// First request is immediate (takeover must baseline its OWN
@@ -541,6 +608,7 @@ impl DoWalReplicator {
                 seq_label,
                 prev_seq_label: None,
                 dbs: BTreeMap::new(),
+                untailed_dbs: HashSet::new(),
                 next_tick_ms: 0,
                 // P0-C: every takeover wants its own baseline.
                 wants_baseline: true,
@@ -573,6 +641,7 @@ impl DoWalReplicator {
                 seq_label,
                 prev_seq_label: None,
                 dbs: BTreeMap::new(),
+                untailed_dbs: HashSet::new(),
                 next_tick_ms: 0,
                 // P0-C: every takeover wants its own baseline.
                 wants_baseline: true,
@@ -1079,80 +1148,128 @@ impl DoWalReplicator {
         t.wants_baseline |= broke;
     }
 
-    /// Discover `*.sqlite` files (≤ max_dbs; skip when over).
+    /// Discover the class dir's sqlite-like artifacts (`*.sqlite`,
+    /// `*.sqlite3`, `*.db` — the same set `snapshot_dir` copies).
+    ///
+    /// #447: only top-level `*.sqlite` files can be carried by the WAL
+    /// key layout (`{stem}/{epoch}/{seq}/...`) and its replay
+    /// destination (`{stem}.sqlite`). Nested files, other extensions
+    /// and anything past `max_dbs` are still discovered here, but are
+    /// reported as uncovered (metric + warning) instead of silently
+    /// falling back to the snapshot interval.
     fn discover_dbs(&self, t: &mut ClassTail, now: u64) {
-        let Ok(rd) = std::fs::read_dir(&t.scope.class_dir) else {
-            return;
-        };
-        for e in rd.flatten() {
-            if t.dbs.len() >= self.cfg.max_dbs {
-                break;
-            }
-            let p = e.path();
-            let name = e.file_name().to_string_lossy().to_string();
-            if p.extension().map(|x| x == "sqlite").unwrap_or(false) {
-                let stem = name.trim_end_matches(".sqlite").to_string();
-                let seq = t.seq_label;
-                if let std::collections::btree_map::Entry::Vacant(e) = t.dbs.entry(stem) {
-                    let stem = e.key().clone();
-                    let mut d = DbTail::new(p.clone(), seq, now);
-                    // W6-r3: a retired stem rediscovered under the
-                    // still-current label must not emit under it —
-                    // the deleted incarnation's segments occupy that
-                    // key space. Inherit the lifted seals, seal the
-                    // current label too (this tail arrived after the
-                    // label's image point — it can never anchor under
-                    // it anyway), and demand a baseline: the next
-                    // begin rearms it under a fresh label instead of
-                    // the continuous old-label flush.
-                    if let Some(seals) = t.retired_stems.remove(&stem) {
-                        d.sealed.extend(seals);
-                        d.sealed.insert(seq);
-                        d.needs_baseline = true;
-                    } else if t.retired_stem_seal_ceiling.is_some_and(|c| seq <= c) {
-                        // W6-r4: this stem's mark may have been
-                        // cap-evicted — the seal set is lost but
-                        // every evicted label is ≤ the ceiling, and
-                        // the current label is still inside that
-                        // range. Treat it like a marked stem: seal
-                        // this label, demand a baseline, and keep the
-                        // suspect guard until `labeled_seq` outruns
-                        // every evicted mark.
-                        d.sealed.insert(seq);
-                        d.needs_baseline = true;
-                        d.evicted_suspect = true;
+        let artifacts = collect_sqlite_artifacts(&t.scope.class_dir);
+        let mut present = HashSet::with_capacity(artifacts.len());
+        let mut new_nested = 0usize;
+        let mut new_other = 0usize;
+        let mut new_over_cap = 0usize;
+        for (p, rel) in artifacts {
+            present.insert(rel.clone());
+            let Some(stem) = wal_stem(&rel) else {
+                if t.untailed_dbs.insert(rel.clone()) {
+                    if rel.contains('/') {
+                        new_nested += 1;
+                    } else {
+                        new_other += 1;
                     }
-                    e.insert(d);
-                    // A db discovered after the current baseline's
-                    // anchor landed can never be covered by it — its
-                    // segments under this label stay unadoptable
-                    // (no anchor → replay skips the stem). Count it
-                    // and pull the next baseline forward (bounded).
-                    t.wants_baseline = true;
-                    // P2-r6: during a backoff window the request is
-                    // BOUNDED (≤ baseline_backoff_ms ≤
-                    // baselineBackoffMaxMs), not immediate — log so
-                    // the delayed coverage is observable. A
-                    // per-db bypass was rejected: churning new stems
-                    // would defeat the class-level cap.
-                    if let Some(last) = t.baseline_requested_ms {
-                        if now.saturating_sub(last) < t.baseline_backoff_ms {
-                            tracing::info!(
-                                tenant = %t.scope.tenant,
-                                class = %t.scope.class_key,
-                                stem = %stem,
-                                backoff_ms = t.baseline_backoff_ms,
-                                "wal replication: new db uncovered — baseline request waits out current backoff"
-                            );
-                        }
-                    }
-                    crate::metrics::registry().inc(
-                        "of_host_do_wal_uncovered_dbs",
-                        &[("tenant", &t.scope.tenant)],
-                        1.0,
-                    );
                 }
+                continue;
+            };
+            if t.dbs.contains_key(&stem) {
+                // A file that was over the cap can become tailed once
+                // a lower-sorted db disappears.
+                t.untailed_dbs.remove(&rel);
+                continue;
             }
+            if t.dbs.len() >= self.cfg.max_dbs {
+                if t.untailed_dbs.insert(rel.clone()) {
+                    new_over_cap += 1;
+                }
+                continue;
+            }
+            let seq = t.seq_label;
+            if let std::collections::btree_map::Entry::Vacant(e) = t.dbs.entry(stem) {
+                let stem = e.key().clone();
+                let mut d = DbTail::new(p.clone(), seq, now);
+                // W6-r3: a retired stem rediscovered under the
+                // still-current label must not emit under it —
+                // the deleted incarnation's segments occupy that
+                // key space. Inherit the lifted seals, seal the
+                // current label too (this tail arrived after the
+                // label's image point — it can never anchor under
+                // it anyway), and demand a baseline: the next
+                // begin rearms it under a fresh label instead of
+                // the continuous old-label flush.
+                if let Some(seals) = t.retired_stems.remove(&stem) {
+                    d.sealed.extend(seals);
+                    d.sealed.insert(seq);
+                    d.needs_baseline = true;
+                } else if t.retired_stem_seal_ceiling.is_some_and(|c| seq <= c) {
+                    // W6-r4: this stem's mark may have been
+                    // cap-evicted — the seal set is lost but
+                    // every evicted label is ≤ the ceiling, and
+                    // the current label is still inside that
+                    // range. Treat it like a marked stem: seal
+                    // this label, demand a baseline, and keep the
+                    // suspect guard until `labeled_seq` outruns
+                    // every evicted mark.
+                    d.sealed.insert(seq);
+                    d.needs_baseline = true;
+                    d.evicted_suspect = true;
+                }
+                e.insert(d);
+                // A db discovered after the current baseline's
+                // anchor landed can never be covered by it — its
+                // segments under this label stay unadoptable
+                // (no anchor → replay skips the stem). Count it
+                // and pull the next baseline forward (bounded).
+                t.wants_baseline = true;
+                // P2-r6: during a backoff window the request is
+                // BOUNDED (≤ baseline_backoff_ms ≤
+                // baselineBackoffMaxMs), not immediate — log so
+                // the delayed coverage is observable. A
+                // per-db bypass was rejected: churning new stems
+                // would defeat the class-level cap.
+                if let Some(last) = t.baseline_requested_ms {
+                    if now.saturating_sub(last) < t.baseline_backoff_ms {
+                        tracing::info!(
+                            tenant = %t.scope.tenant,
+                            class = %t.scope.class_key,
+                            stem = %stem,
+                            backoff_ms = t.baseline_backoff_ms,
+                            "wal replication: new db uncovered — baseline request waits out current backoff"
+                        );
+                    }
+                }
+                crate::metrics::registry().inc(
+                    "of_host_do_wal_uncovered_dbs",
+                    &[("tenant", &t.scope.tenant)],
+                    1.0,
+                );
+            }
+            t.untailed_dbs.remove(&rel);
+        }
+        // Files that vanished stop being reported; a later
+        // reappearance is a fresh discovery event.
+        t.untailed_dbs.retain(|rel| present.contains(rel));
+        let newly = new_nested + new_other + new_over_cap;
+        if newly > 0 {
+            tracing::warn!(
+                tenant = %t.scope.tenant,
+                class = %t.scope.class_key,
+                nested = new_nested,
+                other_extension = new_other,
+                over_max_dbs = new_over_cap,
+                max_dbs = self.cfg.max_dbs,
+                tailed = t.dbs.len(),
+                untailed = t.untailed_dbs.len(),
+                "wal replication: sqlite dbs not tailed — their RPO is the snapshot interval"
+            );
+            crate::metrics::registry().inc(
+                "of_host_do_wal_uncovered_dbs",
+                &[("tenant", &t.scope.tenant)],
+                newly as f64,
+            );
         }
     }
 
@@ -4241,6 +4358,72 @@ mod r5_tests {
             keys,
             vec![mk("zlive1", 5, 200, 1), mk("zlive2", 6, 1, 1)],
             "cursor must converge over the whole prefix; live keys kept: {keys:?}"
+        );
+    }
+
+    /// #447: `snapshot_dir` covers nested and non-`.sqlite` DBs, but
+    /// the WAL key layout can only carry top-level `*.sqlite`. Those
+    /// extra files (plus anything past `max_dbs`) must be counted as
+    /// uncovered on discovery instead of vanishing silently, and the
+    /// count must not climb every tick.
+    #[test]
+    fn issue447_nested_and_over_cap_dbs_are_counted_uncovered() {
+        let dir = tmpdir("issue447-discover");
+        let cls = dir.join("cls");
+        std::fs::create_dir_all(&cls).unwrap();
+        // 32 fit under the cap, the 33rd does not.
+        for i in 0..33 {
+            std::fs::write(cls.join(format!("obj{i:02}.sqlite")), b"").unwrap();
+        }
+        // Shapes the snapshot covers but the tail cannot carry today.
+        std::fs::create_dir_all(cls.join("nested")).unwrap();
+        std::fs::write(cls.join("nested/inner.sqlite"), b"").unwrap();
+        std::fs::write(cls.join("extra.db"), b"").unwrap();
+        std::fs::write(cls.join("extra.sqlite3"), b"").unwrap();
+        // Sidecars are not dbs.
+        std::fs::write(cls.join("obj00.sqlite-wal"), b"").unwrap();
+
+        let uncovered = || {
+            crate::metrics::registry()
+                .render()
+                .lines()
+                .filter(|l| {
+                    l.starts_with("of_host_do_wal_uncovered_dbs")
+                        && l.contains("team-447-discovery")
+                })
+                .map(|l| l.rsplit(' ').next().unwrap().parse::<f64>().unwrap())
+                .sum::<f64>()
+        };
+
+        let store: Arc<dyn ObjectStore> = Arc::new(MemoryStore::new());
+        let (_t, ck) = clock();
+        let mut c = cfg();
+        c.max_dbs = 32;
+        let rep = DoWalReplicator::new(c, store, dir.join("tmp"), ck);
+        let sc = scope_as(cls, "team-447-discovery", CK);
+        let before = uncovered();
+        rep.start(&sc, 5, 0);
+        rep.tick(&sc.class_key);
+        let after = uncovered();
+        // 32 new tails (each reported uncovered until the next
+        // baseline anchors them) + 1 over-cap + 1 nested + .db +
+        // .sqlite3.
+        assert_eq!(
+            after - before,
+            36.0,
+            "every untailed sqlite artifact must be counted"
+        );
+        {
+            let g = rep.inner.lock().unwrap();
+            let t = &g[&sc.class_key];
+            assert_eq!(t.dbs.len(), 32, "the cap still bounds active tails");
+            assert_eq!(t.untailed_dbs.len(), 4);
+        }
+        rep.tick(&sc.class_key);
+        assert_eq!(
+            uncovered() - before,
+            36.0,
+            "a still-present file is warned/counted once, not per tick"
         );
     }
 }
