@@ -1,0 +1,252 @@
+{
+  "schema_version": 1,
+  "generated_at": "2026-12-11T05:55:23.646Z",
+  "environment": {
+    "os": "darwin 24.6.0",
+    "arch": "arm64",
+    "cpu_model": "Apple M4 Pro",
+    "cpu_count": 14,
+    "memory_mib": 24576,
+    "node_version": "v24.22.1",
+    "git_commit": "107db053",
+    "workerd": {
+      "version": "2026-11-23",
+      "sha256": "810c747347ec39eef7398eaad91465c24441bdc6bc523cc046bf5fcf9cabce84",
+      "pinned": true,
+      "lock_version": "vrt-20261125-31ed629"
+    }
+  },
+  "config": {
+    "quick": false,
+    "duration_ms": 5000,
+    "warmup_ms": 1000,
+    "connections": 32,
+    "repetitions": 3,
+    "payload_bytes": 19,
+    "scenarios": [
+      "plain",
+      "kv",
+      "d1"
+    ],
+    "targets": [
+      "workerd",
+      "openflare",
+      "miniflare"
+    ]
+  },
+  "targets": [
+    {
+      "id": "workerd",
+      "label": "raw workerd",
+      "kind": "workerd",
+      "runtime": "workerd 2026-11-23",
+      "runtime_version": "2026-11-23",
+      "cold_start_ms": 437.432458,
+      "scenarios": {
+        "plain": {
+          "status": "ok",
+          "requests": 153260,
+          "errors": 0,
+          "requests_per_second": 9628.942486085341,
+          "latency_ms": {
+            "p50": 2.4484169999996084,
+            "p95": 6.790658000000118,
+            "p99": 17.909251500000227,
+            "mean": 3.3155231192740415
+          },
+          "rss_mib": {
+            "workerd_median": 159.3671875,
+            "workerd_peak": 166.15625,
+            "tree_median": 159.3671875,
+            "tree_peak": 166.15625
+          },
+          "repetitions": 3
+        }
+      }
+    },
+    {
+      "id": "openflare",
+      "label": "OpenFlare ingress (one tenant)",
+      "kind": "openflare",
+      "runtime": "of 0.1.0",
+      "runtime_version": "of 0.1.0",
+      "cold_start_ms": 8809.340542000002,
+      "scenarios": {
+        "plain": {
+          "status": "ok",
+          "requests": 52958,
+          "errors": 0,
+          "requests_per_second": 3519.003734407057,
+          "latency_ms": {
+            "p50": 6.4878329999992275,
+            "p95": 17.58766074999984,
+            "p99": 68.01160017999919,
+            "mean": 9.080682259328658
+          },
+          "rss_mib": {
+            "workerd_median": 264.28125,
+            "workerd_peak": 306.34375,
+            "tree_median": 318.8125,
+            "tree_peak": 362.046875
+          },
+          "repetitions": 3
+        },
+        "kv": {
+          "status": "ok",
+          "requests": 26142,
+          "errors": 0,
+          "requests_per_second": 1745.5772706350895,
+          "latency_ms": {
+            "p50": 13.809000499997637,
+            "p95": 36.35271279999978,
+            "p99": 98.77427074999886,
+            "mean": 18.310201909860325
+          },
+          "rss_mib": {
+            "workerd_median": 362.0234375,
+            "workerd_peak": 373.3125,
+            "tree_median": 409.0078125,
+            "tree_peak": 431.921875
+          },
+          "repetitions": 3
+        },
+        "d1": {
+          "status": "ok",
+          "requests": 15747,
+          "errors": 0,
+          "requests_per_second": 1065.9624899488158,
+          "latency_ms": {
+            "p50": 23.344499999991967,
+            "p95": 75.33591639999939,
+            "p99": 157.41238799999758,
+            "mean": 29.93454538809045
+          },
+          "rss_mib": {
+            "workerd_median": 284.328125,
+            "workerd_peak": 315.96875,
+            "tree_median": 339.5625,
+            "tree_peak": 369.09375
+          },
+          "repetitions": 3
+        }
+      }
+    },
+    {
+      "id": "miniflare",
+      "label": "Miniflare (local)",
+      "kind": "miniflare",
+      "runtime": "miniflare 5.20261207.1 / workerd 1.20261207.1",
+      "runtime_version": "1.20261207.1",
+      "cold_start_ms": 399.4086249999964,
+      "scenarios": {
+        "plain": {
+          "status": "ok",
+          "requests": 108742,
+          "errors": 0,
+          "requests_per_second": 7693.914836349441,
+          "latency_ms": {
+            "p50": 3.3443130000086967,
+            "p95": 6.060137499996198,
+            "p99": 22.602223109999017,
+            "mean": 4.154901384053794
+          },
+          "rss_mib": {
+            "workerd_median": 292.25,
+            "workerd_peak": 328.703125,
+            "tree_median": null,
+            "tree_peak": null
+          },
+          "repetitions": 3
+        },
+        "kv": {
+          "status": "ok",
+          "requests": 17323,
+          "errors": 0,
+          "requests_per_second": 446.0860376937934,
+          "latency_ms": {
+            "p50": 40.904875000000175,
+            "p95": 226.23509325000487,
+            "p99": 337.52567674999517,
+            "mean": 71.58794091592141
+          },
+          "rss_mib": {
+            "workerd_median": 307.703125,
+            "workerd_peak": 372,
+            "tree_median": null,
+            "tree_peak": null
+          },
+          "repetitions": 3
+        },
+        "d1": {
+          "status": "ok",
+          "requests": 5927,
+          "errors": 0,
+          "requests_per_second": 374.5759414197655,
+          "latency_ms": {
+            "p50": 51.12314600000536,
+            "p95": 280.5233392500055,
+            "p99": 624.6157630000007,
+            "mean": 85.3035964846886
+          },
+          "rss_mib": {
+            "workerd_median": 239.4375,
+            "workerd_peak": 278.390625,
+            "tree_median": null,
+            "tree_peak": null
+          },
+          "repetitions": 3
+        }
+      }
+    }
+  ],
+  "skipped_targets": [],
+  "binding_overhead": [
+    {
+      "target": "openflare",
+      "target_label": "OpenFlare ingress (one tenant)",
+      "binding": "kv",
+      "baseline": "plain",
+      "added_p50_ms": 7.32116749999841,
+      "added_p95_ms": 18.765052049999937,
+      "requests_per_second_ratio": 0.49604302876058604
+    },
+    {
+      "target": "openflare",
+      "target_label": "OpenFlare ingress (one tenant)",
+      "binding": "d1",
+      "baseline": "plain",
+      "added_p50_ms": 16.85666699999274,
+      "added_p95_ms": 57.74825564999955,
+      "requests_per_second_ratio": 0.3029159871376004
+    },
+    {
+      "target": "miniflare",
+      "target_label": "Miniflare (local)",
+      "binding": "kv",
+      "baseline": "plain",
+      "added_p50_ms": 37.56056199999148,
+      "added_p95_ms": 220.17495575000868,
+      "requests_per_second_ratio": 0.05797907140670268
+    },
+    {
+      "target": "miniflare",
+      "target_label": "Miniflare (local)",
+      "binding": "d1",
+      "baseline": "plain",
+      "added_p50_ms": 47.778832999996666,
+      "added_p95_ms": 274.4632017500093,
+      "requests_per_second_ratio": 0.048684700752093565
+    }
+  ],
+  "caveats": [
+    "All targets run on one machine over loopback; the load generator shares the CPU with every server.",
+    "Responses are a 19-byte text body over keep-alive HTTP/1.1. This is not a static-asset, TLS, streaming or large-payload benchmark.",
+    "There is no global edge, anycast, volumetric DDoS absorption or multi-region failover in this measurement.",
+    "OpenFlare and Miniflare are single-host local processes here. A Cloudflare row, when present, comes from a user-supplied deployment and is not produced by CI.",
+    "Scale-to-zero wake latency is not measured. Recorded cold start is the time from starting the target process to its first HTTP 200 response.",
+    "Miniflare bundles its own workerd build, which can differ from the pin used by the raw and OpenFlare targets. Runtime versions are recorded per target.",
+    "Each repetition reports its own percentiles; the aggregate shown is the median of those per-repetition percentiles.",
+    "Numbers are environment-specific. Compare targets from the same run and treat this as a runtime sanity check, not a capacity plan."
+  ],
+  "method_url": "https://github.com/becoolme/openflare/blob/main/docs/benchmark.md"
+}
