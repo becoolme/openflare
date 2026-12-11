@@ -44,6 +44,7 @@ const BARE_FLAGS: &[&str] = &[
     "--no-color",
     "--no-logs",
     "--stub",
+    "--test",
     "--allow-unpinned-workerd",
     "--dry-run",
     "--null-empty",
