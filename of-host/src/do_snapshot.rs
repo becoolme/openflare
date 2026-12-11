@@ -414,21 +414,34 @@ fn sha256_hex(p: &Path) -> std::io::Result<String> {
 /// [`has_live_wal_frames`]. Anything else outside the manifest
 /// (frames in `-wal`, a new object) is live data.
 fn is_inert_sidecar(dir: &Path, rel: &str, meta_paths: &std::collections::HashSet<&str>) -> bool {
-    let (base, wal) = if let Some(b) = rel.strip_suffix("-shm") {
-        (b, false)
+    let base = if let Some(b) = rel.strip_suffix("-shm") {
+        b
     } else if let Some(b) = rel.strip_suffix("-wal") {
-        (b, true)
+        b
     } else {
         return false;
     };
-    if !meta_paths.contains(base) {
+    meta_paths.contains(base) && is_inert_sidecar_file(dir, rel)
+}
+
+/// Manifest-free inert-sidecar test shared with the transfer
+/// handoff's emptiness probe ([`crate::do_transfer::dir_nonempty`]):
+/// a regular `-shm` file (a transient WAL index any connection
+/// materializes — carries no committed frames by itself) or a
+/// header-only `-wal` (≤ 32 bytes, no frames). The snapshot
+/// caller additionally gates on the base file being a manifest
+/// member ([`is_inert_sidecar`]); the handoff has no manifest, so
+/// a lone remnant sidecar is simply not data.
+pub(crate) fn is_inert_sidecar_file(dir: &Path, rel: &str) -> bool {
+    let wal = if rel.ends_with("-shm") {
+        false
+    } else if rel.ends_with("-wal") {
+        true
+    } else {
         return false;
-    }
-    if !wal {
-        return true;
-    }
+    };
     std::fs::symlink_metadata(dir.join(rel))
-        .map(|m| m.is_file() && m.len() <= 32)
+        .map(|m| m.is_file() && (!wal || m.len() <= 32))
         .unwrap_or(false)
 }
 
