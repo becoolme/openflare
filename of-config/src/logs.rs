@@ -216,10 +216,24 @@ function triggerOf(info) {
   if (typeof info.cron === "string") return "cron";
   if (typeof info.queue === "string") return "queue";
   if (info.scheduledTime !== undefined) return "alarm";
+  // The pinned runtime has no cron trigger of its own: the cron facade
+  // invokes `env.TARGET.scheduled()` over a service binding, so a cron
+  // run reaches the tail as a JsRpcEventInfo carrying only the method
+  // name. It is still a cron invocation; the spec is not on the wire.
+  if (info.rpcMethod === "scheduled") return "cron";
   if (typeof info.rpcMethod === "string") return "rpc";
   if (typeof info.mailFrom === "string" || typeof info.rcptTo === "string") return "email";
   if (Array.isArray(info.consumedEvents)) return "tail";
   return "other";
+}
+function isoTime(v) {
+  const d =
+    typeof v === "number"
+      ? new Date(v)
+      : typeof v === "string"
+        ? new Date(Date.parse(v))
+        : null;
+  return d && !Number.isNaN(d.getTime()) ? d.toISOString() : null;
 }
 function metaFor(ev, info, trigger, cellId) {
   const req = info && info.request;
@@ -290,12 +304,17 @@ export default {
         const base = ev.eventTimestamp || Date.now();
         const info = ev.event || {};
         const trigger = triggerOf(info);
-        const sch = trigger === "cron";
+        // A cron RUN record (the run history line) needs the schedule
+        // spec. The pinned runtime reaches the tail as a scheduled RPC
+        // without one, so that case becomes a normal outcome record with
+        // `meta.trigger` = "cron" and `meta.cron` = null instead of a
+        // fabricated run line.
+        const cronRun = trigger === "cron" && typeof info.cron === "string";
         for (const l of ev.logs || []) {
           if (records.length >= MAX_RECORDS) break;
           const msg = Array.isArray(l.message) ? l.message.map(fmt).join(" ") : fmt(l.message);
           const rec = {
-            kind: sch ? "cron" : "log",
+            kind: cronRun ? "cron" : "log",
             level: String(l.level || "log"),
             ts: l.timestamp || base,
             message: cut(msg),
@@ -312,7 +331,7 @@ export default {
           if (records.length >= MAX_RECORDS) break;
           const stack = typeof x.stack === "string" ? "\n" + x.stack : "";
           records.push({
-            kind: sch ? "cron" : "exception",
+            kind: cronRun ? "cron" : "exception",
             level: "error",
             ts: x.timestamp || base,
             message: cut(String(x.name || "Error") + ": " + String(x.message || "") + stack),
@@ -321,15 +340,16 @@ export default {
         }
         // The cron run record is always emitted (it is the run history);
         // `invocationLogs` only gates the other invocation outcome records.
-        if ((il || sch) && records.length < MAX_RECORDS) {
+        if ((il || cronRun) && records.length < MAX_RECORDS) {
           const req = info && info.request;
           const res = info && info.response;
           const safeUrl = req ? redactQuery(req.url) : null;
-          const m = sch
-            ? "cron " + String(info.cron || "") + " scheduled " + new Date(info.scheduledTime).toISOString()
+          const runAt = cronRun ? isoTime(info.scheduledTime) : null;
+          const m = cronRun
+            ? "cron " + String(info.cron || "") + (runAt ? " scheduled " + runAt : "")
             : req ? String(req.method || "") + " " + String(safeUrl || "") : "";
           records.push({
-            kind: sch ? "cron" : "outcome",
+            kind: cronRun ? "cron" : "outcome",
             level: ev.outcome === "ok" ? "info" : "error",
             ts: base,
             message: cut(m),
@@ -374,8 +394,14 @@ mod tail_js_tests {
         // record of the run is kind "cron". Bare `scheduledTime` without
         // a cron string is an alarm, not cron history.
         assert!(TAIL_WORKER_JS.contains("typeof info.cron === \"string\""));
-        assert!(TAIL_WORKER_JS.contains("kind: sch ? \"cron\" : \"outcome\""));
+        assert!(TAIL_WORKER_JS.contains("kind: cronRun ? \"cron\" : \"outcome\""));
         assert!(TAIL_WORKER_JS.contains("info.cron"));
+        // The pinned runtime dispatches cron over a service binding, so
+        // the event carries no spec: classify it as cron but never
+        // invent a run line for it.
+        assert!(TAIL_WORKER_JS.contains("if (info.rpcMethod === \"scheduled\") return \"cron\";"));
+        assert!(TAIL_WORKER_JS
+            .contains("const cronRun = trigger === \"cron\" && typeof info.cron === \"string\";"));
     }
 
     #[test]
@@ -387,6 +413,6 @@ mod tail_js_tests {
         assert!(TAIL_WORKER_JS.contains("fnv1a"));
         assert!(TAIL_WORKER_JS.contains("JSON.parse(env.OBS || \"{}\")"));
         assert!(TAIL_WORKER_JS.contains("if (!keep(ev, rate)) continue;"));
-        assert!(TAIL_WORKER_JS.contains("if ((il || sch) && records.length < MAX_RECORDS)"));
+        assert!(TAIL_WORKER_JS.contains("if ((il || cronRun) && records.length < MAX_RECORDS)"));
     }
 }
