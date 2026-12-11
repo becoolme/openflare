@@ -299,6 +299,21 @@ impl ManifestDoPlacement {
                     until_ms: 0,
                 });
             }
+            // Issue #422: snapshots now upload off-actor (and the
+            // manual endpoint always did), so commits can LAND out
+            // of seq order — a periodic image dispatched before a
+            // departing `Final` must never overwrite the Final's
+            // newer baseline when it lands after it. Refuse a
+            // same-epoch commit strictly older than the committed
+            // ref; equal seq stays an idempotent overwrite.
+            if let Some(cur) = &rec.snapshot {
+                if cur.epoch == snap.epoch && cur.seq > snap.seq {
+                    return Err(PlacementError::Precondition(format!(
+                        "stale snapshot seq {} < committed {}",
+                        snap.seq, cur.seq
+                    )));
+                }
+            }
             // DO1-r3: a NEW baseline invalidates any prior admin
             // acceptance — the pinned {epoch,seq} no longer refers
             // to the record's snapshot, and an explicit field clear
@@ -385,6 +400,18 @@ impl ManifestDoPlacement {
                     current: rec.epoch,
                     until_ms: 0,
                 });
+            }
+            // Issue #422: same stale-seq refusal as
+            // `commit_snapshot` — a fenced `Final` landing after a
+            // newer committed baseline must not regress it (and a
+            // late periodic landing must not regress this Final).
+            if let Some(cur) = &rec.snapshot {
+                if cur.epoch == snap.epoch && cur.seq > snap.seq {
+                    return Err(PlacementError::Precondition(format!(
+                        "stale snapshot seq {} < committed {}",
+                        snap.seq, cur.seq
+                    )));
+                }
             }
             rec.accepted_baseline = None;
             rec.snapshot = Some(snap.clone());
@@ -1083,6 +1110,40 @@ mod tests {
         assert_eq!(b.acquire(&sc).unwrap().epoch.0, 2);
         // Snapshot ref carried across the fence — restore baseline.
         assert_eq!(b.snapshot_ref(&sc).unwrap().unwrap().seq, 1);
+    }
+
+    /// Issue #422: off-actor snapshot uploads can land out of seq
+    /// order. A same-epoch commit strictly older than the
+    /// committed ref is refused (a late periodic landing must not
+    /// regress a newer `Final` baseline); equal seq stays an
+    /// idempotent overwrite and newer seq advances the ref.
+    #[test]
+    fn stale_seq_commit_rejected_newer_and_equal_accepted() {
+        let s = store();
+        let a = ManifestDoPlacement::new(s, "cell-a", 10_000, 1_000);
+        let sc = scope();
+        let lease = a.acquire(&sc).unwrap();
+        let snap = |seq: u64| SnapRef {
+            manifest_key: snap_manifest_key(&sc.class_key, 1, seq),
+            epoch: 1,
+            seq,
+            files: 1,
+            bytes: 10,
+            at_ms: seq,
+            kind: SnapKind::Periodic,
+        };
+        a.commit_snapshot(&sc, lease.epoch, snap(7)).unwrap();
+        // Older seq landing late: refused, ref untouched.
+        assert!(matches!(
+            a.commit_snapshot(&sc, lease.epoch, snap(3)),
+            Err(PlacementError::Precondition(_))
+        ));
+        assert_eq!(a.snapshot_ref(&sc).unwrap().unwrap().seq, 7);
+        // Equal seq: idempotent overwrite still lands.
+        a.commit_snapshot(&sc, lease.epoch, snap(7)).unwrap();
+        // Newer seq advances the baseline.
+        a.commit_snapshot(&sc, lease.epoch, snap(9)).unwrap();
+        assert_eq!(a.snapshot_ref(&sc).unwrap().unwrap().seq, 9);
     }
 
     /// MIG-10: graceful release — fencing A's epoch leaves a dead
