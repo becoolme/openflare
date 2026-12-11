@@ -54,6 +54,18 @@ plane validates it with `apps/plane/src/cellReport.ts`).
   tenant's failover state derived from the pod probe (`last_error`
   `do-placement-unavailable` = waiting for the old holder's lease to lapse).
   Absent when unknown.
+- `resources.durableObjects[workerId][className].usage`: that class's DO usage
+  for this window, already differenced against the previous report (never a
+  process-lifetime value). Absent when the host does not meter the class.
+  `rowsRead`/`rowsWritten` are exact SQL rows, and `rowsWritten` includes one
+  row per `setAlarm()`; `kvRowsReadEstimated`/`kvRowsWrittenEstimated` are the
+  wrapper's per-key estimates and stay separate; `deleteAllCalls` has no known
+  row count. `requests` breaks HTTP, RPC, alarm, WebSocket upgrade and inbound
+  WebSocket message counts down by kind. `activeSeconds` is the class's
+  approximate billable active time (128 MB is billed while active) and
+  `complete` is `false` when that estimate missed a busy span. A host restart
+  re-baselines the counters; a counter that goes backwards contributes its new
+  value once, never a negative or wrapped spike.
 
 R2 bucket stats are **not** in the desired (the physical bucket id is
 control-plane knowledge), so the control plane requests them on demand with a

@@ -393,6 +393,56 @@ pub struct WorkflowStateCounts {
     pub errored: u64,
 }
 
+/// Request counts by kind for one DO class window.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct DoRequestUsage {
+    pub http: u64,
+    pub rpc: u64,
+    pub alarm: u64,
+    pub ws_upgrade: u64,
+    pub ws_messages_in: u64,
+}
+
+/// One DO class's usage for this report window, already differenced against
+/// the previous window. Never a process-lifetime value.
+///
+/// SQL rows are exact. `rows_written` also carries one row per `setAlarm()`
+/// (Cloudflare bills an alarm write as a row write), while
+/// `kv_rows_read_estimated` / `kv_rows_written_estimated` stay separate so a
+/// consumer can tell the exact SQL part from the wrapper's per-key KV
+/// estimates. `delete_all_calls` has no known row count and remains a
+/// separate counter. `active_seconds` is the class's billable active-time
+/// estimate (union of busy intervals, docs/metering.md); `complete` is
+/// `false` when that estimate missed a busy span.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct DoUsage {
+    pub rows_read: u64,
+    pub rows_written: u64,
+    pub kv_rows_read_estimated: u64,
+    pub kv_rows_written_estimated: u64,
+    pub delete_all_calls: u64,
+    pub requests: DoRequestUsage,
+    pub active_seconds: f64,
+    pub complete: bool,
+}
+
+impl Default for DoUsage {
+    fn default() -> Self {
+        Self {
+            rows_read: 0,
+            rows_written: 0,
+            kv_rows_read_estimated: 0,
+            kv_rows_written_estimated: 0,
+            delete_all_calls: 0,
+            requests: DoRequestUsage::default(),
+            active_seconds: 0.0,
+            complete: true,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct InstanceSet {
@@ -412,6 +462,11 @@ pub struct InstanceSet {
     /// `failed`). Absent while unknown (and for non-DO sets).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub takeover: Option<String>,
+    /// DO classes only: this window's per-`worker x class` usage counters.
+    /// Absent when the host did not meter the class (older host or no
+    /// counters yet), never zero-filled.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage: Option<DoUsage>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
@@ -965,6 +1020,120 @@ fn diff_query_counters(cur: &OfDbQueryCounters, prev: Option<&OfDbQueryCounters>
     }
 }
 
+// ======================= DO usage counter deltas =======================
+
+/// Per-`{tenant, worker, class}` DO usage baselines plus the host process
+/// identity each worker was last seen in.
+#[derive(Debug, Default)]
+struct DoUsageState {
+    /// One host process per worker: different pods have different process
+    /// start instants, so a single cell-wide value would mistake every
+    /// alternating worker for a restart.
+    processes: BTreeMap<(String, String), Option<i64>>,
+    last: BTreeMap<(String, String, String), OfDoUsageCounters>,
+}
+
+impl DoUsageState {
+    /// Difference one class's cumulative counters against its baseline and
+    /// commit the new baseline. A change in the worker's host process
+    /// identity re-baselines that worker's classes: post-restart counters can
+    /// exceed pre-restart ones inside one window, so a plain backwards check
+    /// is not enough.
+    fn diff_and_commit(
+        &mut self,
+        tenant_id: &str,
+        worker_id: &str,
+        class_name: &str,
+        cur: &OfDoUsageCounters,
+        process_started_at_ms: Option<i64>,
+    ) -> DoUsage {
+        let process_key = (tenant_id.to_string(), worker_id.to_string());
+        if self.processes.get(&process_key).copied() != Some(process_started_at_ms) {
+            self.last
+                .retain(|(tenant, worker, _), _| !(tenant == tenant_id && worker == worker_id));
+            self.processes.insert(process_key, process_started_at_ms);
+        }
+        let key = (
+            tenant_id.to_string(),
+            worker_id.to_string(),
+            class_name.to_string(),
+        );
+        let report = diff_do_usage(cur, self.last.get(&key));
+        self.last.insert(key, cur.clone());
+        report
+    }
+
+    /// Baselines track the plan, not the last successful scan: a class whose
+    /// scan failed keeps its baseline so the next good sample covers the gap,
+    /// while a class dropped from the desired state re-baselines if it is
+    /// bound again.
+    fn retain_plan(&mut self, targets: &[InstanceTarget]) {
+        let in_plan = |tenant: &str, worker: &str| {
+            targets
+                .iter()
+                .any(|t| t.tenant_id == tenant && t.worker_id == worker)
+        };
+        self.processes
+            .retain(|(tenant, worker), _| in_plan(tenant, worker));
+        self.last.retain(|(tenant, worker, class), _| {
+            in_plan(tenant, worker)
+                && targets.iter().any(|t| {
+                    t.tenant_id == *tenant && t.worker_id == *worker && t.class_name == *class
+                })
+        });
+    }
+}
+
+/// Window delta between two cumulative DO usage snapshots. No usable
+/// baseline (first sighting, host restart) contributes the current value:
+/// the host starts every class counter at zero, so that value is the honest
+/// window contribution. A backwards counter (manual reset/overflow)
+/// contributes the new value, bounded -- the same rule the D1 and pod
+/// counters use.
+fn diff_do_usage(cur: &OfDoUsageCounters, prev: Option<&OfDoUsageCounters>) -> DoUsage {
+    let scalar = |pick: fn(&OfDoUsageCounters) -> u64| {
+        let c = pick(cur);
+        match prev {
+            Some(p) if c >= pick(p) => c - pick(p),
+            Some(_) => c,
+            None => c,
+        }
+    };
+    let active_seconds = {
+        let c = cur.active_seconds;
+        let d = match prev {
+            Some(p) if c >= p.active_seconds => c - p.active_seconds,
+            _ => c,
+        };
+        if d.is_finite() && d >= 0.0 {
+            d
+        } else {
+            // A non-finite value cannot cross the wire (serde_json emits
+            // null, which the control plane rejects). Zero it instead.
+            0.0
+        }
+    };
+    DoUsage {
+        rows_read: scalar(|c| c.sql_rows_read),
+        // Cloudflare bills one row per `setAlarm()`; the host reports it
+        // separately, but the report shape has a single written-rows count.
+        rows_written: scalar(|c| c.sql_rows_written)
+            .saturating_add(scalar(|c| c.alarm_rows_written)),
+        kv_rows_read_estimated: scalar(|c| c.kv_rows_read_estimated),
+        kv_rows_written_estimated: scalar(|c| c.kv_rows_written_estimated),
+        delete_all_calls: scalar(|c| c.delete_all_calls),
+        requests: DoRequestUsage {
+            http: scalar(|c| c.requests.http),
+            rpc: scalar(|c| c.requests.rpc),
+            alarm: scalar(|c| c.requests.alarm),
+            ws_upgrade: scalar(|c| c.requests.ws_upgrade),
+            ws_messages_in: scalar(|c| c.requests.ws_messages_in),
+        },
+        active_seconds,
+        complete: cur.complete,
+    }
+}
+
 // ======================= collection IO =======================
 
 #[derive(Debug, Default, Deserialize)]
@@ -1063,6 +1232,83 @@ pub struct OfQueueMetrics {
     pub dead_count: i64,
 }
 
+/// The host's cumulative DO usage view (`InstancesView.usage`), keyed by
+/// worker then DO class name. `process_started_at_ms` is the HOST process
+/// start: a host restart resets the counters, a generation switch does not.
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DoUsageView {
+    /// Absent on hosts that predate process identity stamping.
+    #[serde(default)]
+    pub process_started_at_ms: Option<i64>,
+    #[serde(default)]
+    pub workers: BTreeMap<String, BTreeMap<String, OfDoUsageCounters>>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OfDoRequestCounters {
+    #[serde(default)]
+    pub http: u64,
+    #[serde(default)]
+    pub rpc: u64,
+    #[serde(default)]
+    pub alarm: u64,
+    #[serde(default)]
+    pub ws_upgrade: u64,
+    #[serde(default)]
+    pub ws_messages_in: u64,
+}
+
+fn do_usage_complete() -> bool {
+    // Older hosts omit the field, and an omitted completeness marker must
+    // not downgrade a class that never overflowed.
+    true
+}
+
+/// The host's cumulative per-`{worker, class}` counters, as served by
+/// `/v1/introspect/instances`. Every field defaults so a partial document
+/// still diffs; `complete` defaults to `true` because an absent flag means
+/// the host did not report an overflow.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OfDoUsageCounters {
+    #[serde(default)]
+    pub sql_rows_read: u64,
+    #[serde(default)]
+    pub sql_rows_written: u64,
+    #[serde(default)]
+    pub kv_rows_read_estimated: u64,
+    #[serde(default)]
+    pub kv_rows_written_estimated: u64,
+    #[serde(default)]
+    pub delete_all_calls: u64,
+    #[serde(default)]
+    pub alarm_rows_written: u64,
+    #[serde(default)]
+    pub requests: OfDoRequestCounters,
+    #[serde(default)]
+    pub active_seconds: f64,
+    #[serde(default = "do_usage_complete")]
+    pub complete: bool,
+}
+
+impl Default for OfDoUsageCounters {
+    fn default() -> Self {
+        Self {
+            sql_rows_read: 0,
+            sql_rows_written: 0,
+            kv_rows_read_estimated: 0,
+            kv_rows_written_estimated: 0,
+            delete_all_calls: 0,
+            alarm_rows_written: 0,
+            requests: OfDoRequestCounters::default(),
+            active_seconds: 0.0,
+            complete: true,
+        }
+    }
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct InstancesView {
@@ -1079,6 +1325,9 @@ pub struct InstancesView {
     pub truncated: bool,
     #[serde(default)]
     pub sampled_at_ms: i64,
+    /// #465: host-process-cumulative DO usage for the queried worker.
+    #[serde(default)]
+    pub usage: Option<DoUsageView>,
 }
 
 /// One object's alarm fields from the host alarm scan.
@@ -1172,6 +1421,7 @@ fn instance_set(mut view: InstancesView, budget: usize) -> InstanceSet {
         truncated: view.truncated,
         sampled_at_ms: view.sampled_at_ms,
         takeover: None,
+        usage: None,
     }
 }
 
@@ -1219,6 +1469,7 @@ pub struct Reporter<T: ReportIo> {
     cell_id: String,
     state: BTreeMap<String, PodDelta>,
     d1_queries: D1QueryState,
+    do_usage: DoUsageState,
     last_tick_ms: Option<i64>,
     /// Optional Durable Object alarm index fed by the same pod scans.
     alarm_index: Option<Arc<AlarmIndex>>,
@@ -1237,6 +1488,7 @@ impl<T: ReportIo> Reporter<T> {
             cell_id: cell_id.into(),
             state: BTreeMap::new(),
             d1_queries: D1QueryState::default(),
+            do_usage: DoUsageState::default(),
             last_tick_ms: None,
             alarm_index: None,
             takeover: None,
@@ -1273,6 +1525,29 @@ impl<T: ReportIo> Reporter<T> {
     pub fn with_alarm_index(mut self, index: Arc<AlarmIndex>) -> Self {
         self.alarm_index = Some(index);
         self
+    }
+
+    /// Fold one DO class's usage out of a host instances view into this
+    /// window's report. The view carries every metered class of the worker,
+    /// so only the queried class is differenced; classes not in the plan do
+    /// not advance a baseline here.
+    fn do_usage_for(
+        &mut self,
+        target: &InstanceTarget,
+        usage: Option<&DoUsageView>,
+    ) -> Option<DoUsage> {
+        let usage = usage?;
+        let cur = usage
+            .workers
+            .get(&target.worker_id)?
+            .get(&target.class_name)?;
+        Some(self.do_usage.diff_and_commit(
+            &target.tenant_id,
+            &target.worker_id,
+            &target.class_name,
+            cur,
+            usage.process_started_at_ms,
+        ))
     }
 
     /// Update the index from one pod's alarm view. A failed scan, undeclared
@@ -1551,7 +1826,9 @@ impl<T: ReportIo> Reporter<T> {
             };
             match self.io.instances(&pod, target).await {
                 Ok(view) => {
+                    let usage = self.do_usage_for(target, view.usage.as_ref());
                     let mut set = instance_set(view, instance_budget);
+                    set.usage = usage;
                     set.takeover = self
                         .takeover
                         .as_ref()
@@ -1569,6 +1846,7 @@ impl<T: ReportIo> Reporter<T> {
             }
             self.observe_alarms(&pod, target, now_ms).await;
         }
+        self.do_usage.retain_plan(&plan.do_classes);
         self.publish_alarm_gates(&plan, assignments, now_ms).await;
         if let Some(index) = &self.alarm_index {
             if let Err(e) = self.io.push_alarms(&index.export()).await {
@@ -2015,11 +2293,32 @@ of_tenant_memory_rss_bytes{{tenant_id="team"}} 1024
             storage_bytes: 6,
             truncated: false,
             sampled_at_ms: 1,
+            usage: None,
         };
         let set = instance_set(view, 2);
         assert_eq!(set.instance_count, 3);
         assert_eq!(set.instances.len(), 2);
         assert!(set.truncated);
+    }
+
+    #[test]
+    fn instance_set_omits_usage_when_the_host_does_not_meter_it() {
+        let view = InstancesView {
+            active_instances: None,
+            workflow_states: None,
+            declared: true,
+            instances: Vec::new(),
+            storage_bytes: 0,
+            truncated: false,
+            sampled_at_ms: 1,
+            usage: None,
+        };
+        let set = instance_set(view, 10);
+        let v = serde_json::to_value(&set).unwrap();
+        assert!(
+            !v.as_object().unwrap().contains_key("usage"),
+            "usage key absent rather than null: {v}"
+        );
     }
 
     #[test]
@@ -2055,6 +2354,75 @@ of_tenant_memory_rss_bytes{{tenant_id="team"}} 1024
         }
         for stats in resources.d1.values() {
             assert!(stats.tables.is_empty());
+        }
+    }
+
+    #[test]
+    fn usage_keeps_a_max_class_report_within_the_size_cap() {
+        // 64 is the signed desired's per-worker DO class limit.
+        const MAX_CLASSES: usize = 64;
+        let mut report: CellReport =
+            serde_json::from_str(include_str!("../../fixtures/of-wire/cell-report.json")).unwrap();
+        let usage = DoUsage {
+            rows_read: 812,
+            rows_written: 26,
+            kv_rows_read_estimated: 120,
+            kv_rows_written_estimated: 40,
+            delete_all_calls: 1,
+            requests: DoRequestUsage {
+                http: 40,
+                rpc: 12,
+                alarm: 2,
+                ws_upgrade: 1,
+                ws_messages_in: 3,
+            },
+            active_seconds: 12.5,
+            complete: true,
+        };
+        let mut workers = BTreeMap::new();
+        for worker in 0..2 {
+            let mut classes = BTreeMap::new();
+            for class in 0..MAX_CLASSES {
+                classes.insert(
+                    format!("Class{class}"),
+                    InstanceSet {
+                        declared: true,
+                        instances: (0..MAX_INSTANCES_PER_CLASS)
+                            .map(|i| Instance {
+                                id: format!("{i:064x}"),
+                                bytes: 4096,
+                            })
+                            .collect(),
+                        instance_count: MAX_INSTANCES_PER_CLASS as u64,
+                        storage_bytes: 4096 * MAX_INSTANCES_PER_CLASS as u64,
+                        sampled_at_ms: 1,
+                        usage: Some(usage.clone()),
+                        ..Default::default()
+                    },
+                );
+            }
+            workers.insert(format!("team-001:w{worker}"), classes);
+        }
+        report.resources.as_mut().unwrap().durable_objects = workers;
+        assert!(serde_json::to_vec(&report).unwrap().len() > MAX_REPORT_BYTES);
+
+        let shrunk = shrink_report(report);
+        let bytes = serde_json::to_vec(&shrunk).unwrap();
+        assert!(bytes.len() < MAX_REPORT_BYTES, "{} bytes", bytes.len());
+        for set in shrunk
+            .resources
+            .as_ref()
+            .unwrap()
+            .durable_objects
+            .values()
+            .flat_map(|classes| classes.values())
+        {
+            assert!(set.instances.is_empty(), "point-in-time list dropped");
+            assert_eq!(
+                set.usage.as_ref().map(|u| u.rows_read),
+                Some(812),
+                "usage is a metric and survives the shrink"
+            );
         }
     }
 
@@ -2188,6 +2556,7 @@ of_tenant_memory_rss_bytes{{tenant_id="team"}} 1024
                 storage_bytes: 4096,
                 truncated: false,
                 sampled_at_ms: 1,
+                usage: None,
             })
         }
         async fn alarms(
@@ -2685,6 +3054,140 @@ of_tenant_memory_rss_bytes{{tenant_id="team"}} 1024
         );
     }
 
+    fn do_counters(
+        rows_read: u64,
+        rows_written: u64,
+        alarm_rows: u64,
+        active_seconds: f64,
+    ) -> OfDoUsageCounters {
+        OfDoUsageCounters {
+            sql_rows_read: rows_read,
+            sql_rows_written: rows_written,
+            kv_rows_read_estimated: 6,
+            kv_rows_written_estimated: 2,
+            delete_all_calls: 1,
+            alarm_rows_written: alarm_rows,
+            requests: OfDoRequestCounters {
+                http: 3,
+                rpc: 2,
+                alarm: 1,
+                ws_upgrade: 1,
+                ws_messages_in: 4,
+            },
+            active_seconds,
+            complete: true,
+        }
+    }
+
+    #[test]
+    fn do_usage_diff_without_baseline_contributes_the_current_counters() {
+        let cur = do_counters(10, 3, 1, 2.5);
+        let report = diff_do_usage(&cur, None);
+        assert_eq!(report.rows_read, 10);
+        assert_eq!(report.rows_written, 4, "SQL rows + one setAlarm row");
+        assert_eq!(report.kv_rows_read_estimated, 6);
+        assert_eq!(report.kv_rows_written_estimated, 2);
+        assert_eq!(report.delete_all_calls, 1);
+        assert_eq!(
+            report.requests,
+            DoRequestUsage {
+                http: 3,
+                rpc: 2,
+                alarm: 1,
+                ws_upgrade: 1,
+                ws_messages_in: 4,
+            }
+        );
+        assert!((report.active_seconds - 2.5).abs() < 1e-9);
+        assert!(report.complete);
+    }
+
+    #[test]
+    fn do_usage_diff_against_baseline_is_the_window_delta() {
+        let prev = do_counters(10, 3, 1, 2.5);
+        let cur = do_counters(15, 5, 3, 4.0);
+        let report = diff_do_usage(&cur, Some(&prev));
+        assert_eq!(report.rows_read, 5);
+        assert_eq!(report.rows_written, 4, "2 SQL + 2 alarm rows");
+        assert_eq!(report.kv_rows_read_estimated, 0);
+        assert_eq!(report.delete_all_calls, 0);
+        assert_eq!(report.requests.rpc, 0);
+        assert!((report.active_seconds - 1.5).abs() < 1e-9);
+    }
+
+    #[test]
+    fn do_usage_diff_regression_contributes_current_and_never_negative() {
+        let prev = do_counters(100, 50, 10, 30.0);
+        let mut cur = do_counters(3, 1, 0, -1.0);
+        cur.active_seconds = f64::NAN;
+        let report = diff_do_usage(&cur, Some(&prev));
+        assert_eq!(report.rows_read, 3);
+        assert_eq!(report.rows_written, 1);
+        assert_eq!(report.active_seconds, 0.0);
+    }
+
+    #[test]
+    fn do_usage_state_rebaselines_when_the_host_process_changes() {
+        let mut state = DoUsageState::default();
+        let first =
+            state.diff_and_commit("t", "w", "Counter", &do_counters(4, 1, 0, 0.5), Some(1_000));
+        assert_eq!((first.rows_read, first.rows_written), (4, 1));
+        let second =
+            state.diff_and_commit("t", "w", "Counter", &do_counters(9, 3, 1, 1.5), Some(1_000));
+        assert_eq!((second.rows_read, second.rows_written), (5, 3));
+
+        // Host restart: the new process counters are smaller than the
+        // pre-restart cumulative values. Re-baseline instead of emitting a
+        // huge or negative delta.
+        let restarted = state.diff_and_commit(
+            "t",
+            "w",
+            "Counter",
+            &do_counters(2, 1, 0, 0.25),
+            Some(2_000),
+        );
+        assert_eq!((restarted.rows_read, restarted.rows_written), (2, 1));
+        let after = state.diff_and_commit(
+            "t",
+            "w",
+            "Counter",
+            &do_counters(5, 2, 1, 0.75),
+            Some(2_000),
+        );
+        assert_eq!((after.rows_read, after.rows_written), (3, 2));
+    }
+
+    #[test]
+    fn do_usage_state_tracks_process_identity_per_worker() {
+        // Two workers on two hosts have different process start instants; an
+        // alternating tick must not treat each as a restart and re-report
+        // its cumulative counters.
+        let mut state = DoUsageState::default();
+        let a = state.diff_and_commit("t", "a", "C", &do_counters(10, 1, 0, 1.0), Some(1_000));
+        let b = state.diff_and_commit("t", "b", "C", &do_counters(20, 2, 0, 2.0), Some(5_000));
+        assert_eq!(a.rows_read, 10);
+        assert_eq!(b.rows_read, 20);
+
+        let a = state.diff_and_commit("t", "a", "C", &do_counters(15, 1, 0, 1.5), Some(1_000));
+        let b = state.diff_and_commit("t", "b", "C", &do_counters(26, 2, 0, 2.5), Some(5_000));
+        assert_eq!(a.rows_read, 5, "same process on host A: window delta");
+        assert_eq!(b.rows_read, 6, "same process on host B: window delta");
+    }
+
+    #[test]
+    fn do_usage_view_defaults_missing_complete_to_true() {
+        // A pre-#508 host does not stamp `activeSeconds` or `complete`; the
+        // report must not claim an overflow it never observed.
+        let view: DoUsageView = serde_json::from_str(
+            r#"{"processStartedAtMs":42,"workers":{"w":{"C":{"sqlRowsRead":1}}}}"#,
+        )
+        .unwrap();
+        let counters = &view.workers["w"]["C"];
+        assert_eq!(counters.sql_rows_read, 1);
+        assert_eq!(counters.active_seconds, 0.0);
+        assert!(counters.complete);
+    }
+
     /// IO whose stats payload is re-scripted between ticks.
     struct ScriptedIo {
         pushes: std::sync::Arc<std::sync::Mutex<Vec<CellReport>>>,
@@ -2897,6 +3400,200 @@ of_tenant_memory_rss_bytes{{tenant_id="team"}} 1024
             !entry.as_object().unwrap().contains_key("queries"),
             "queries key absent rather than null: {entry}"
         );
+    }
+
+    /// IO whose DO usage snapshots are swapped between ticks, like a host
+    /// republishing its cumulative counters.
+    struct DoUsageIo {
+        pushes: std::sync::Arc<std::sync::Mutex<Vec<CellReport>>>,
+        usage: std::sync::Arc<std::sync::Mutex<DoUsageView>>,
+    }
+
+    #[async_trait::async_trait]
+    impl ReportIo for DoUsageIo {
+        async fn scrape(&self, _: &str) -> Result<String, String> {
+            Ok("process_start_time_seconds 1000".into())
+        }
+        async fn instances(&self, _: &str, _: &InstanceTarget) -> Result<InstancesView, String> {
+            Ok(InstancesView {
+                active_instances: None,
+                workflow_states: None,
+                declared: true,
+                instances: Vec::new(),
+                storage_bytes: 0,
+                truncated: false,
+                sampled_at_ms: 1,
+                usage: Some(self.usage.lock().unwrap().clone()),
+            })
+        }
+        async fn stats(
+            &self,
+            _: &[String],
+            _: &[String],
+            _: &[String],
+        ) -> Result<StatsPayload, String> {
+            Err("unused".into())
+        }
+        async fn push(&self, report: &CellReport) -> Result<(), String> {
+            self.pushes.lock().unwrap().push(report.clone());
+            Ok(())
+        }
+    }
+
+    fn do_usage_desired() -> ComputeDesired {
+        serde_json::from_value(serde_json::json!({
+            "schemaVersion": 1,
+            "cellId": "cell-001",
+            "revision": 1,
+            "tenants": [{
+                "tenantId": "team",
+                "workers": [{
+                    "workerId": "worker-a",
+                    "name": "a",
+                    "activeVersion": {
+                        "versionId": "v", "artifactDigest": "a".repeat(64),
+                        "compatibilityDate": "2024-09-25", "compatibilityFlags": []
+                    },
+                    "bindings": [],
+                    "routes": [], "crons": [], "quotas": {
+                        "cpuMs":50,"memoryMb":128,"outboundConnections":16,"subrequests":50
+                    },
+                    "durableObjectClasses": [
+                        {"className":"Counter","enableSql":true,"uniqueKey":"d".repeat(64)},
+                        {"className":"Shared","enableSql":false,"uniqueKey":"e".repeat(64)}
+                    ]
+                }]
+            }]
+        }))
+        .unwrap()
+    }
+
+    fn do_usage_assignment() -> BTreeMap<String, PodAssignment> {
+        BTreeMap::from([(
+            "pod-0".into(),
+            PodAssignment {
+                pod_id: "pod-0".into(),
+                revision: 1,
+                payload_digest: "a".repeat(64),
+                envelope_digest: String::new(),
+                generated_at: String::new(),
+                workers: vec![crate::assign::AssignedWorker {
+                    tenant_id: "team".into(),
+                    worker_id: "worker-a".into(),
+                }],
+            },
+        )])
+    }
+
+    fn usage_view(
+        process: i64,
+        counter: OfDoUsageCounters,
+        shared: OfDoUsageCounters,
+    ) -> DoUsageView {
+        DoUsageView {
+            process_started_at_ms: Some(process),
+            workers: BTreeMap::from([(
+                "worker-a".to_string(),
+                BTreeMap::from([
+                    ("Counter".to_string(), counter),
+                    ("Shared".to_string(), shared),
+                ]),
+            )]),
+        }
+    }
+
+    fn pushed_do_usage(
+        pushes: &std::sync::Arc<std::sync::Mutex<Vec<CellReport>>>,
+        index: usize,
+        class: &str,
+    ) -> DoUsage {
+        let guard = pushes.lock().unwrap();
+        guard[index].resources.as_ref().unwrap().durable_objects["worker-a"][class]
+            .usage
+            .clone()
+            .expect("metered class carries usage")
+    }
+
+    #[tokio::test]
+    async fn do_usage_is_window_deltas_and_survives_a_host_restart() {
+        let usage = std::sync::Arc::new(std::sync::Mutex::new(usage_view(
+            1_000,
+            do_counters(10, 3, 1, 2.5),
+            do_counters(20, 7, 2, 0.5),
+        )));
+        let pushes = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let io = DoUsageIo {
+            pushes: pushes.clone(),
+            usage: usage.clone(),
+        };
+        let mut reporter = Reporter::new(io, "cell-001");
+        let desired = do_usage_desired();
+        let assignments = do_usage_assignment();
+
+        reporter.tick(&desired, &assignments, 1_000).await.unwrap();
+        // First sighting: each class contributes its current cumulative
+        // counters exactly once, never the whole worker map per class.
+        let first_counter = pushed_do_usage(&pushes, 0, "Counter");
+        let first_shared = pushed_do_usage(&pushes, 0, "Shared");
+        assert_eq!(
+            (first_counter.rows_read, first_counter.rows_written),
+            (10, 4)
+        );
+        assert_eq!((first_shared.rows_read, first_shared.rows_written), (20, 9));
+        assert!((first_counter.active_seconds - 2.5).abs() < 1e-9);
+
+        *usage.lock().unwrap() = usage_view(
+            1_000,
+            do_counters(15, 5, 2, 4.0),
+            do_counters(26, 9, 3, 1.0),
+        );
+        reporter.tick(&desired, &assignments, 2_000).await.unwrap();
+        let second_counter = pushed_do_usage(&pushes, 1, "Counter");
+        let second_shared = pushed_do_usage(&pushes, 1, "Shared");
+        assert_eq!(
+            (second_counter.rows_read, second_counter.rows_written),
+            (5, 3)
+        );
+        assert_eq!(
+            (second_shared.rows_read, second_shared.rows_written),
+            (6, 3)
+        );
+        assert!((second_counter.active_seconds - 1.5).abs() < 1e-9);
+
+        // Host restart: process identity changes and every class
+        // re-baselines against its post-restart counters.
+        *usage.lock().unwrap() =
+            usage_view(2_000, do_counters(2, 1, 0, 0.25), do_counters(1, 0, 0, 0.0));
+        reporter.tick(&desired, &assignments, 3_000).await.unwrap();
+        let restarted_counter = pushed_do_usage(&pushes, 2, "Counter");
+        assert_eq!(
+            (restarted_counter.rows_read, restarted_counter.rows_written),
+            (2, 1)
+        );
+
+        *usage.lock().unwrap() =
+            usage_view(2_000, do_counters(5, 2, 1, 0.75), do_counters(4, 2, 1, 0.5));
+        reporter.tick(&desired, &assignments, 4_000).await.unwrap();
+        let after_counter = pushed_do_usage(&pushes, 3, "Counter");
+        let after_shared = pushed_do_usage(&pushes, 3, "Shared");
+        assert_eq!(
+            (after_counter.rows_read, after_counter.rows_written),
+            (3, 2)
+        );
+        assert_eq!((after_shared.rows_read, after_shared.rows_written), (3, 3));
+
+        // Window deltas sum to each process's cumulative total: before the
+        // restart 41 read / 19 written, after it 9 read / 6 written.
+        let sum = |pick: fn(&DoUsage) -> u64| -> u64 {
+            (0..4)
+                .map(|i| {
+                    pick(&pushed_do_usage(&pushes, i, "Counter"))
+                        + pick(&pushed_do_usage(&pushes, i, "Shared"))
+                })
+                .sum()
+        };
+        assert_eq!(sum(|u| u.rows_read), 50);
+        assert_eq!(sum(|u| u.rows_written), 25);
     }
 }
 
