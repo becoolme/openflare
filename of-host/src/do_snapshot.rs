@@ -61,6 +61,8 @@ fn serr(e: of_objstore::StoreError) -> DoSnapOp {
 /// Snapshot `class_dir` and commit it to the placement manifest under
 /// `epoch`/`seq` (CAS-checked: a fenced epoch can never commit).
 /// Returns the committed ref. Caller holds the lease.
+/// The staging copy under `tmp_root` is removed after EVERY attempt,
+/// success or failure.
 pub fn upload_snapshot(
     store: &Arc<dyn ObjectStore>,
     placement: &crate::do_placement_store::ManifestDoPlacement,
@@ -78,8 +80,31 @@ pub fn upload_snapshot(
 ) -> Result<SnapRef, DoSnapOp> {
     let stage = tmp_root.join(format!("snap-{}-{seq}", scope.class_key));
     let _ = std::fs::remove_dir_all(&stage);
+    let res = upload_staged(
+        store, placement, scope, epoch, seq, &stage, kind, image_hook,
+    );
+    // The stage is a full scratch copy of the class — it must never
+    // outlive the attempt, success OR failure. `seq = now_ms` mints a
+    // fresh name per attempt, so removing it only on success leaks one
+    // more copy per failed upload: fastest exactly when the disk is
+    // already filling up.
+    let _ = std::fs::remove_dir_all(&stage);
+    res
+}
+
+#[allow(clippy::too_many_arguments)]
+fn upload_staged(
+    store: &Arc<dyn ObjectStore>,
+    placement: &crate::do_placement_store::ManifestDoPlacement,
+    scope: &PlacementScope,
+    epoch: PlacementEpoch,
+    seq: u64,
+    stage: &Path,
+    kind: crate::do_placement_store::SnapKind,
+    image_hook: Option<&dyn Fn()>,
+) -> Result<SnapRef, DoSnapOp> {
     let meta =
-        do_snap::snapshot_dir(&scope.class_dir, &stage, epoch.0, seq).map_err(DoSnapOp::Snap)?;
+        do_snap::snapshot_dir(&scope.class_dir, stage, epoch.0, seq).map_err(DoSnapOp::Snap)?;
     if let Some(h) = image_hook {
         h();
     }
@@ -110,7 +135,6 @@ pub fn upload_snapshot(
             PlacementError::Fenced { .. } => DoSnapOp::Fenced,
             _ => DoSnapOp::Store(e.to_string()),
         })?;
-    let _ = std::fs::remove_dir_all(&stage);
     Ok(snap)
 }
 
