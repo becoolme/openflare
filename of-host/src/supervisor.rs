@@ -11031,12 +11031,18 @@ impl SupervisorHost {
                         "",
                         desired.revision,
                     );
-                    for key in crate::assemble::worker_class_keys(worker) {
+                }
+                // Issue #452: class presence is keyed by the STORAGE
+                // (defining) worker — a cross-worker workflow's ukey
+                // is present under its defining worker, matching the
+                // dir tombstones purge and the spec keep-set.
+                for (wid, keys) in crate::assemble::tenant_worker_classes(tenant) {
+                    for key in &keys {
                         bump(
                             &mut self.deletion_presence_rev,
                             &tenant.tenant_id,
-                            &worker.worker_id,
-                            &key,
+                            &wid,
+                            key,
                             desired.revision,
                         );
                     }
@@ -11066,12 +11072,12 @@ impl SupervisorHost {
         for tenant in &desired.tenants {
             for worker in &tenant.workers {
                 workers_present.insert((tenant.tenant_id.clone(), worker.worker_id.clone()));
-                for key in crate::assemble::worker_class_keys(worker) {
-                    classes_present.insert((
-                        tenant.tenant_id.clone(),
-                        worker.worker_id.clone(),
-                        key,
-                    ));
+            }
+            // Issue #452: keep-set classes keyed by storage
+            // (defining) worker, as in the presence bump above.
+            for (wid, keys) in crate::assemble::tenant_worker_classes(tenant) {
+                for key in keys {
+                    classes_present.insert((tenant.tenant_id.clone(), wid.clone(), key));
                 }
             }
         }
@@ -16340,6 +16346,83 @@ sleep 10
                 revision: 9,
             }],
         };
+        host.process_deletions(&genuine, &unseen);
+        assert!(!class_dir.exists(), "genuine tombstone purges the class");
+        assert_eq!(pending(&host), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Issue #452 at host level: a workflow declared on `wdecl` with
+    /// `service_worker_id = wdef` stores under `wdef` (of-config
+    /// renders the Engine on the defining worker's localDisk), so a
+    /// stale class tombstone scoped to `(wdef, ukey)` while the same
+    /// snapshot still declares that workflow must be recognised as
+    /// superseded — the presence/keep sets are keyed by the defining
+    /// worker, not the declarer. A genuine new tombstone past the
+    /// last presence still purges exactly that defining scope.
+    #[test]
+    fn process_deletions_cross_worker_workflow_tombstone_skips_defining_class() {
+        let dir = tmpdir("452-host-cross-wf");
+        let ukey = "c9".repeat(32);
+        let class_dir = dir.join("t").join("wdef").join(&ukey);
+        std::fs::create_dir_all(&class_dir).unwrap();
+        std::fs::write(class_dir.join("sqlite.db"), b"live").unwrap();
+        let (mut host, store) = purge_host(&dir);
+        of_objstore::block_on_store(store.put(&format!("do/{ukey}/obj"), b"x")).unwrap();
+        let mut declarer = taint_worker("wdecl", vec![], false);
+        declarer.workflows = vec![snapshot_protocol::compute_desired::WorkflowDesired {
+            service_worker_id: Some("wdef".to_string()),
+            name: "pipe".to_string(),
+            binding: "PIPE".to_string(),
+            class_name: "Pipe".to_string(),
+            unique_key: ukey.clone(),
+            limits_steps: Some(0),
+            success_retention_ms: None,
+            error_retention_ms: None,
+            concurrency_limit: None,
+        }];
+        let defining = taint_worker("wdef", vec![], false);
+        let tenant = snapshot_protocol::compute_desired::TenantDesired {
+            networks: Vec::new(),
+            standalone_containers: Vec::new(),
+            tenant_id: "t".into(),
+            workers: vec![declarer, defining],
+            flagship_apps: vec![],
+        };
+        let pending = |h: &SupervisorHost| h.deps.purge.as_ref().unwrap().pending();
+        // Snapshot rev 5 declares the workflow (via wdecl, defining
+        // on wdef); the (wdef, ukey) tombstone is stale at rev 1.
+        let desired = snapshot_protocol::compute_desired::ComputeDesired {
+            container_deletions: Vec::new(),
+            schema_version: 1,
+            cell_id: "cell".into(),
+            revision: 5,
+            tenants: vec![tenant],
+            deletions: vec![tombstone("t", Some("wdef"), Some(&ukey))],
+        };
+        let seen: std::collections::HashSet<String> = ["t".to_string()].into_iter().collect();
+        host.process_deletions(&desired, &seen);
+        assert!(
+            class_dir.join("sqlite.db").exists(),
+            "stale cross-worker tombstone must not purge the defining worker's class"
+        );
+        assert_eq!(pending(&host), 0, "no purge queued for the live class");
+        // A NEW class tombstone (rev 9, past presence at rev 5) is
+        // genuine and purges exactly the defining scope.
+        let genuine = snapshot_protocol::compute_desired::ComputeDesired {
+            container_deletions: Vec::new(),
+            schema_version: 1,
+            cell_id: "cell".into(),
+            revision: 9,
+            tenants: vec![],
+            deletions: vec![snapshot_protocol::compute_desired::DeletionDesired {
+                tenant_id: "t".into(),
+                worker_id: Some("wdef".into()),
+                class_key: Some(ukey.clone()),
+                revision: 9,
+            }],
+        };
+        let unseen: std::collections::HashSet<String> = std::collections::HashSet::new();
         host.process_deletions(&genuine, &unseen);
         assert!(!class_dir.exists(), "genuine tombstone purges the class");
         assert_eq!(pending(&host), 1);

@@ -1008,7 +1008,7 @@ impl Assembler {
             })?
             .to_string();
         // P3c-1: per-tenant DO storage root — `<doRoot>/<seg(tenant)>`;
-        // render joins `/<workerId>` per declaring worker. Empty when
+        // render joins `/<workerId>` per storage (defining) worker. Empty when
         // the tenant declares no DO classes (or, fail closed, when no
         // root is configured — render rejects it too).
         params.do_storage_dir = self
@@ -1315,8 +1315,18 @@ impl Assembler {
                     )),
                 );
             }
-            // W3: `sock-wfops-<id>` — capnp binds `<id>-wfops.sock`.
-            if !worker.workflows.is_empty() {
+            // W3/W7: `sock-wfops-<id>` — capnp binds `<id>-wfops.sock`
+            // on the DEFINING worker (ops belong to `script_name`'s
+            // worker), so the endpoint is expected iff some workflow
+            // in the tenant defines on THIS worker — not iff this
+            // worker declares a workflow (issue #452: same
+            // defining-worker attribution as DO storage).
+            let defines_workflow = tenant.workers.iter().any(|w| {
+                w.workflows
+                    .iter()
+                    .any(|wf| workflow_defining_id(w, wf) == worker.worker_id)
+            });
+            if defines_workflow {
                 wfops_endpoints.insert(
                     worker.worker_id.clone(),
                     WorkerEndpoint::Unix(of_securefs::socket_path(
@@ -1375,7 +1385,10 @@ impl Assembler {
 
     /// P3c-1: ensure `<doRoot>/<seg(tenant)>` + `<tenantDir>/<workerId>`
     /// exist (0700, tenant uid under isolation) and fill
-    /// `params.do_storage_dir`. Returns the spec fragment. `None`
+    /// `params.do_storage_dir`. The worker dirs are the STORAGE
+    /// workers from [`tenant_worker_classes`] — a cross-worker
+    /// workflow's dir belongs to its defining worker, which may
+    /// declare nothing itself. Returns the spec fragment. `None`
     /// when no worker declares DO classes; a DO tenant without a
     /// configured `doStorageDir` fails closed here (before render).
     fn prepare_do_storage(
@@ -1383,12 +1396,8 @@ impl Assembler {
         tenant: &TenantDesired,
         isolation: Option<crate::spec::TenantIsolation>,
     ) -> Result<Option<crate::spec::DoStorageSpec>, AssembleError> {
-        let declaring: Vec<&snapshot_protocol::compute_desired::WorkerDesired> = tenant
-            .workers
-            .iter()
-            .filter(|w| !w.durable_object_classes.is_empty() || !w.workflows.is_empty())
-            .collect();
-        if declaring.is_empty() {
+        let worker_classes = tenant_worker_classes(tenant);
+        if worker_classes.is_empty() {
             return Ok(None);
         }
         let root = self.do_storage_root.clone().ok_or_else(|| {
@@ -1398,23 +1407,23 @@ impl Assembler {
             ))
         })?;
         let tenant_dir = root.join(of_securefs::segment_encode(&tenant.tenant_id));
-        let mut worker_classes = std::collections::BTreeMap::new();
         let mut transfer_sources = std::collections::BTreeMap::new();
-        for worker in declaring {
+        for worker_id in worker_classes.keys() {
             // workerId is validated FS-safe in render (`workerId.doPath`
             // — not "." / ".." / containing `/`) before this runs.
-            let worker_dir = tenant_dir.join(&worker.worker_id);
+            let worker_dir = tenant_dir.join(worker_id);
             let created = !worker_dir.exists();
             of_securefs::ensure_secure_dir(&worker_dir).map_err(AssembleError::Io)?;
             chown_gen_dir(&worker_dir, isolation)?;
             if created {
                 tracing::info!(
                     tenant = tenant.tenant_id,
-                    worker = worker.worker_id,
+                    worker = worker_id,
                     "do storage dir created"
                 );
             }
-            worker_classes.insert(worker.worker_id.clone(), worker_class_keys(worker));
+        }
+        for worker in &tenant.workers {
             for c in &worker.durable_object_classes {
                 if let Some(src) = &c.from_worker_id {
                     transfer_sources.insert(
@@ -1432,24 +1441,71 @@ impl Assembler {
     }
 }
 
-/// W1-r4: EVERY DO namespace a worker declares — user classes AND
-/// system-generated workflow Engine namespaces — as one class-key
-/// list. This is the single typed source the whole storage layer
-/// keys on: the localDisk class dir, the placement `PlacementScope`,
-/// fencing, snapshots, `DoStorageView` resolution, storage stats and
-/// the stale-sweep keep-set all consume the map built from this, so
-/// no consumer can drift into its own subset. Engine namespace
-/// `uniqueKey`s are emitted by capnp.rs verbatim from
-/// `workflows[].unique_key`, so the dir name and the key agree.
-pub(crate) fn worker_class_keys(
-    worker: &snapshot_protocol::compute_desired::WorkerDesired,
-) -> Vec<String> {
-    worker
-        .durable_object_classes
+/// W1-r4 + issue #452: EVERY DO namespace's storage owner — user
+/// classes AND system-generated workflow Engine namespaces — as one
+/// `storage worker -> class keys` map. This is the single typed
+/// source the whole storage layer keys on: the localDisk class dir,
+/// the placement `PlacementScope`, fencing, snapshots,
+/// `DoStorageView` resolution, storage stats and the stale-sweep
+/// keep-set all consume this map, so no consumer can drift into its
+/// own subset.
+///
+/// Attribution follows the PHYSICAL dir capnp.rs renders:
+/// - a user DO class stores under the worker that declares it in
+///   `durable_object_classes` (a DO *binding*'s `service_worker_id`
+///   names the already-declaring target, never a second owner);
+/// - a workflow Engine stores under its DEFINING worker
+///   (`service_worker_id`, else the declarer) — capnp emits the
+///   engine's `durableObjectStorage` on `do-storage-<defining>` and
+///   the `do-storage-<wid>` disk service iff the worker owns DO
+///   classes or is the defining target of some workflow.
+///
+/// Exactly one owner per ukey: `wf_delete` resolution fails closed
+/// on ambiguity and placement would lease a phantom second dir, so
+/// the declarer of a cross-worker workflow never also claims the
+/// key. A workflow whose defining id is not a worker of this
+/// tenant renders no engine (capnp `wf_targets` never matches it;
+/// desired validation rejects it), so it contributes no key here.
+pub(crate) fn tenant_worker_classes(
+    tenant: &snapshot_protocol::compute_desired::TenantDesired,
+) -> std::collections::BTreeMap<String, Vec<String>> {
+    use std::collections::BTreeSet;
+    let worker_ids: BTreeSet<&str> = tenant
+        .workers
         .iter()
-        .map(|c| c.unique_key.clone())
-        .chain(worker.workflows.iter().map(|w| w.unique_key.clone()))
-        .collect()
+        .map(|w| w.worker_id.as_str())
+        .collect();
+    let mut map: std::collections::BTreeMap<String, Vec<String>> = Default::default();
+    for worker in &tenant.workers {
+        for c in &worker.durable_object_classes {
+            map.entry(worker.worker_id.clone())
+                .or_default()
+                .push(c.unique_key.clone());
+        }
+        for wf in &worker.workflows {
+            let defining = workflow_defining_id(worker, wf);
+            if worker_ids.contains(defining) {
+                map.entry(defining.to_string())
+                    .or_default()
+                    .push(wf.unique_key.clone());
+            }
+        }
+    }
+    map
+}
+
+/// W7: the DEFINING (storage-owning) worker of a workflow
+/// declaration — `service_worker_id` target, else the declarer.
+/// Mirrors `wf_defining_id` in of-config's capnp renderer; keep the
+/// two in lockstep (the renderer chooses the `localDisk` service,
+/// this chooses the host-side dir/keep-set).
+pub(crate) fn workflow_defining_id<'a>(
+    worker: &'a snapshot_protocol::compute_desired::WorkerDesired,
+    wf: &'a snapshot_protocol::compute_desired::WorkflowDesired,
+) -> &'a str {
+    wf.service_worker_id
+        .as_deref()
+        .unwrap_or(worker.worker_id.as_str())
 }
 
 /// T37b-r2: the `--experimental` argv fragment a generation needs, or
@@ -1472,13 +1528,7 @@ pub(crate) fn worker_class_keys(
 /// touched by workerd itself).
 #[cfg(feature = "dev-stub")]
 fn stub_do_storage(tenant: &TenantDesired) -> Option<crate::spec::DoStorageSpec> {
-    let mut worker_classes = std::collections::BTreeMap::new();
-    for worker in &tenant.workers {
-        if !worker.durable_object_classes.is_empty() || !worker.workflows.is_empty() {
-            let classes = worker_class_keys(worker);
-            worker_classes.insert(worker.worker_id.clone(), classes);
-        }
-    }
+    let worker_classes = tenant_worker_classes(tenant);
     if worker_classes.is_empty() {
         None
     } else {

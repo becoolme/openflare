@@ -1632,8 +1632,9 @@ pub struct WorkflowDesired {
     pub service_worker_id: Option<String>,
     /// Server-minted storage identity for the Engine DO namespace,
     /// `^[0-9a-f]{64}$` — HMAC over (tenant, worker, workflow name).
-    /// Determines the engine subdirectory under the declaring
-    /// worker's `localDisk` dir; stable across generations.
+    /// Determines the engine subdirectory under the defining
+    /// worker's `localDisk` dir (`service_worker_id` target, else
+    /// the declarer); stable across generations.
     pub unique_key: String,
     /// wrangler `limits.steps` — emitted as the engine's STEP_LIMIT
     /// json binding when present.
