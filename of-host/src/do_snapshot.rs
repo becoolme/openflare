@@ -10,8 +10,9 @@
 //! Fencing rule: a snapshot is only referenced by `commit_snapshot`
 //! while the placement manifest still records the uploading epoch —
 //! objects uploaded under a fenced epoch are unreachable orphans
-//! (the existing bounded object-store GC owns reclamation; a stale
-//! uploader can never resurrect them through the manifest).
+//! (the post-commit snapshot GC in `do_placement_store` reclaims
+//! them on the next successful commit, issue #421; a stale uploader
+//! can never resurrect them through the manifest).
 //!
 //! Consistency: `of_sql::do_snap::snapshot_dir` copies each
 //! `*.sqlite` through the rusqlite ONLINE BACKUP API — WAL-safe

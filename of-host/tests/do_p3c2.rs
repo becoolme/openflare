@@ -337,6 +337,190 @@ fn cleanup_is_scoped_to_class_prefix() {
     let _ = std::fs::remove_dir_all(&tmp);
 }
 
+/// Issue #421: snapshot keys under `do/{key}/` for one class.
+fn snap_keys(store: &Arc<dyn ObjectStore>, class_key: &str) -> Vec<String> {
+    let page = of_objstore::block_on_store(store.list(&format!("do/{class_key}/"))).unwrap();
+    let mut keys: Vec<String> = page
+        .entries
+        .into_iter()
+        .map(|e| e.key)
+        .filter(|k| k.contains("/snap-"))
+        .collect();
+    keys.sort();
+    keys
+}
+
+/// Issue #421: after successful commits, snapshot objects older than
+/// the retained set (latest committed + previous committed) are
+/// deleted — at the same epoch and on prior epochs.
+#[test]
+fn snapshot_gc_after_commit_keeps_latest_and_previous_only() {
+    let tmp = tmpdir("snapgc");
+    let class_dir = tmp.join("class");
+    mk_sqlite(&class_dir, 1);
+    let store: Arc<dyn ObjectStore> = Arc::new(MemoryStore::new());
+    let a = Arc::new(ManifestDoPlacement::new(
+        store.clone(),
+        "cell-a",
+        60_000,
+        5_000,
+    ));
+    let sc = scope(class_dir.clone());
+    let lease = a.acquire(&sc).unwrap();
+    for seq in [101u64, 102, 103] {
+        upload_snapshot(
+            &store,
+            &a,
+            &sc,
+            lease.epoch,
+            seq,
+            &tmp.join("s"),
+            of_host::do_placement_store::SnapKind::Periodic,
+            None,
+        )
+        .unwrap();
+    }
+    let keys = snap_keys(&store, &sc.class_key);
+    assert!(
+        keys.iter().all(|k| !k.contains("snap-101")),
+        "oldest snapshot must be GC'd after the third commit: {keys:?}"
+    );
+    assert!(
+        keys.iter()
+            .any(|k| k.ends_with("snap-102.json") && k.contains("/1/")),
+        "previous committed snapshot retained: {keys:?}"
+    );
+    assert!(
+        keys.iter()
+            .any(|k| k.ends_with("snap-103.json") && k.contains("/1/")),
+        "latest committed snapshot retained: {keys:?}"
+    );
+    // The retained latest snapshot still restores.
+    std::fs::remove_dir_all(&class_dir).unwrap();
+    let r = a.snapshot_ref(&sc).unwrap().unwrap();
+    assert!(restore_snapshot(&store, &r, &sc, false, None).unwrap());
+    assert_eq!(read_sqlite(&class_dir), 1);
+
+    // Prior-epoch GC: fence epoch 1, epoch 2 commits its first
+    // snapshot — the epoch-1 snapshot before the previous committed
+    // one (102) is deleted, 103 (previous) and 104 (latest) remain.
+    let b = Arc::new(ManifestDoPlacement::new(
+        store.clone(),
+        "cell-b",
+        60_000,
+        5_000,
+    ));
+    a.fence(&sc, lease.epoch).unwrap();
+    let lease2 = b.acquire(&sc).unwrap();
+    assert_eq!(lease2.epoch.0, 2);
+    upload_snapshot(
+        &store,
+        &b,
+        &sc,
+        lease2.epoch,
+        104,
+        &tmp.join("s"),
+        of_host::do_placement_store::SnapKind::Periodic,
+        None,
+    )
+    .unwrap();
+    let keys = snap_keys(&store, &sc.class_key);
+    assert!(
+        keys.iter().all(|k| !k.contains("snap-102")),
+        "prior-epoch snapshot older than previous must be GC'd: {keys:?}"
+    );
+    assert!(
+        keys.iter()
+            .any(|k| k.ends_with("snap-103.json") && k.contains("/1/")),
+        "previous committed snapshot (prior epoch) retained: {keys:?}"
+    );
+    assert!(
+        keys.iter()
+            .any(|k| k.ends_with("snap-104.json") && k.contains("/2/")),
+        "latest committed snapshot (new epoch) retained: {keys:?}"
+    );
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+/// Issue #421: an upload whose commit failed (fenced uploader) lands
+/// orphan objects; the next successful commit removes them.
+#[test]
+fn snapshot_gc_removes_failed_upload_orphans_on_next_commit() {
+    let tmp = tmpdir("snapgc-orphan");
+    let class_dir = tmp.join("class");
+    mk_sqlite(&class_dir, 7);
+    let store: Arc<dyn ObjectStore> = Arc::new(MemoryStore::new());
+    let a = Arc::new(ManifestDoPlacement::new(
+        store.clone(),
+        "cell-a",
+        60_000,
+        5_000,
+    ));
+    let b = Arc::new(ManifestDoPlacement::new(
+        store.clone(),
+        "cell-b",
+        60_000,
+        5_000,
+    ));
+    let sc = scope(class_dir.clone());
+    let lease = a.acquire(&sc).unwrap();
+    upload_snapshot(
+        &store,
+        &a,
+        &sc,
+        lease.epoch,
+        201,
+        &tmp.join("s"),
+        of_host::do_placement_store::SnapKind::Periodic,
+        None,
+    )
+    .unwrap();
+    // Failed upload: b is not the holder, so the commit is fenced —
+    // but payload + manifest objects have already landed.
+    let r = upload_snapshot(
+        &store,
+        &b,
+        &sc,
+        lease.epoch,
+        202,
+        &tmp.join("s"),
+        of_host::do_placement_store::SnapKind::Periodic,
+        None,
+    );
+    assert!(matches!(r, Err(of_host::do_snapshot::DoSnapOp::Fenced)));
+    let keys = snap_keys(&store, &sc.class_key);
+    assert!(
+        keys.iter().any(|k| k.contains("snap-202")),
+        "precondition: failed upload left orphan objects: {keys:?}"
+    );
+    // Next successful commit by the holder.
+    upload_snapshot(
+        &store,
+        &a,
+        &sc,
+        lease.epoch,
+        203,
+        &tmp.join("s"),
+        of_host::do_placement_store::SnapKind::Periodic,
+        None,
+    )
+    .unwrap();
+    let keys = snap_keys(&store, &sc.class_key);
+    assert!(
+        keys.iter().all(|k| !k.contains("snap-202")),
+        "failed-upload orphans must be removed on next commit: {keys:?}"
+    );
+    assert!(
+        keys.iter().any(|k| k.ends_with("snap-201.json")),
+        "previous committed snapshot retained: {keys:?}"
+    );
+    assert!(
+        keys.iter().any(|k| k.ends_with("snap-203.json")),
+        "latest committed snapshot retained: {keys:?}"
+    );
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
 /// An object store that fails every call — a configured-but-dead
 /// backend. `acquire` MUST error AND `authoritative()` MUST be true:
 /// together they are the supervisor's "no lease, no workerd" gate.
