@@ -11480,6 +11480,42 @@ mod tests {
         c.id()
     }
 
+    /// Poll until `pid`'s cmdline references `dir` - i.e. until the
+    /// just-spawned stand-in has exec'd. `spawn` returns at fork, and
+    /// until exec the child still shows the test binary's cmdline, so
+    /// the reaper's single-shot cmdline check can spuriously spare a
+    /// valid orphan on a loaded runner (#519). A visible cmdline also
+    /// proves the pre-exec `setpgid` ran, so the child's process
+    /// group exists by the time the reaper signals it.
+    fn wait_cmdline_visible(pid: u32, dir: &Path) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !cmdline_contains(pid, dir) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "fake orphan pid {pid} cmdline never became visible in {}",
+                dir.display()
+            );
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+
+    /// Kill the spawned stand-ins and remove the test root when the
+    /// scope exits - including on assert unwind, where the explicit
+    /// cleanup at the end of a test never runs and a leaked
+    /// `tail -f` would outlive the test run.
+    struct OrphanCleanup {
+        root: PathBuf,
+        pids: Vec<u32>,
+    }
+    impl Drop for OrphanCleanup {
+        fn drop(&mut self) {
+            for pid in &self.pids {
+                crate::launch::signal_process_group(*pid, libc::SIGKILL);
+            }
+            let _ = std::fs::remove_dir_all(&self.root);
+        }
+    }
+
     /// R1 pure-function coverage — the kill decision without ps/proc.
     #[test]
     fn classify_pidfile_only_verifies_dead_owner_live_worker() {
@@ -11552,7 +11588,7 @@ mod tests {
             eprintln!("SKIP: ps unavailable — sandboxed run");
             return;
         }
-        let root = std::env::temp_dir().join(format!("of-reap-{}", std::process::id()));
+        let root = tmpdir("reap");
         let seg = root.join("t1");
         let gen_own = seg.join("gen-1");
         let gen_foreign = seg.join("gen-2");
@@ -11560,29 +11596,48 @@ mod tests {
         for d in [&gen_own, &gen_foreign, &other] {
             std::fs::create_dir_all(d).unwrap();
         }
-        // Verified orphan: dead owner + live worker + cmdline match.
+        // Spawn both stand-ins first, then wait for exec: the reaper
+        // verifies the cmdline exactly once (#519). The verified
+        // orphan runs from gen_own; the foreign one from `other`, so
+        // its cmdline lacks the gen_foreign dir in its pidfile.
         let keep = gen_own.join("keep");
         std::fs::write(&keep, "x").unwrap();
         let mut own = fake_orphan(&keep);
-        std::fs::write(
-            gen_own.join("workerd.pid"),
-            format!("{} {}\n", own.id(), dead_pid()),
-        )
-        .unwrap();
-        // Foreign: dead owner + live worker but cmdline lacks gen dir.
         let keep2 = other.join("keep");
         std::fs::write(&keep2, "x").unwrap();
         let mut foreign = fake_orphan(&keep2);
+        let _cleanup = OrphanCleanup {
+            root: root.clone(),
+            pids: vec![own.id(), foreign.id()],
+        };
+        wait_cmdline_visible(own.id(), &gen_own);
+        wait_cmdline_visible(foreign.id(), &other);
+        // Dead owners are minted just-in-time so the window in which
+        // the pid could be recycled (full pid wraparound) before the
+        // reaper's liveness check is as small as possible.
+        let dead_owner = dead_pid();
+        let dead_owner_foreign = dead_pid();
+        assert!(!crate::launch::pid_alive(dead_owner));
+        assert!(!crate::launch::pid_alive(dead_owner_foreign));
+        std::fs::write(
+            gen_own.join("workerd.pid"),
+            format!("{} {}\n", own.id(), dead_owner),
+        )
+        .unwrap();
         std::fs::write(
             gen_foreign.join("workerd.pid"),
-            format!("{} {}\n", foreign.id(), dead_pid()),
+            format!("{} {}\n", foreign.id(), dead_owner_foreign),
         )
         .unwrap();
         // Dead-worker pidfile → cleaned. Garbage → skipped. Non-gen
         // dir pidfile → untouched.
         let gen_dead = seg.join("gen-3");
         std::fs::create_dir_all(&gen_dead).unwrap();
-        std::fs::write(gen_dead.join("workerd.pid"), "999999 888888\n").unwrap();
+        std::fs::write(
+            gen_dead.join("workerd.pid"),
+            format!("{} {}\n", dead_pid(), dead_pid()),
+        )
+        .unwrap();
         let gen_garbage = seg.join("gen-4");
         std::fs::create_dir_all(&gen_garbage).unwrap();
         std::fs::write(gen_garbage.join("workerd.pid"), "not-a-pid").unwrap();
@@ -11594,7 +11649,10 @@ mod tests {
 
         reap_orphaned_children(&root);
 
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        // SIGKILL is delivered synchronously by the reaper above; the
+        // generous deadline only absorbs scheduling latency on a
+        // loaded runner (the poll exits as soon as the child dies).
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
         let exited = loop {
             match own.try_wait() {
                 Ok(Some(_)) => break true,
@@ -11614,7 +11672,7 @@ mod tests {
         assert!(other.join("workerd.pid").exists());
         let _ = foreign.kill();
         let _ = foreign.wait();
-        let _ = std::fs::remove_dir_all(&root);
+        // `_cleanup` removes the root on scope exit (also on unwind).
     }
 
     // ---- L15: stale-socket cleanup ----
