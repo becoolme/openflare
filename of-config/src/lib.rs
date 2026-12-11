@@ -32,6 +32,7 @@ pub mod launch_args;
 pub mod logs;
 pub mod manifest;
 pub mod netpolicy;
+pub mod request_body;
 pub mod sysmanifest;
 pub mod waituntil;
 pub mod workflows;
@@ -63,6 +64,7 @@ pub use manifest::{
 pub use netpolicy::{
     render_network_policy, Cidr, EgressBackend, NetPort, Protocol, RuntimeNetPolicy, SelectorPeer,
 };
+pub use request_body::RequestBodyCapture;
 pub use sysmanifest::{
     parse_facade_manifest, resolve_disk_paths, FacadeManifest, FACADE_MANIFEST_SCHEMA_VERSION,
 };

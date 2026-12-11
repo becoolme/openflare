@@ -556,6 +556,28 @@
           "expectFixture": "runtime-log-record-enriched.json"
         },
         {
+          "id": "outcome-with-request-body",
+          "input": {
+            "kind": "outcome",
+            "invocationId": "inv-2",
+            "meta": {
+              "trigger": "fetch",
+              "method": "POST",
+              "requestBody": {
+                "contentType": "application/json",
+                "size": 33,
+                "truncated": false,
+                "captured": true,
+                "masked": {
+                  "key": 1
+                },
+                "body": "{\"password\":\"[REDACTED]\"}"
+              }
+            }
+          },
+          "expect": "meta.requestBody carries the masked capture record; an uncaptured record (captured:false) carries no body or masked fields"
+        },
+        {
           "id": "log-with-fields",
           "input": {
             "kind": "log",
@@ -5160,6 +5182,38 @@
       "status": "supported"
     },
     {
+      "id": "runtime.logs.enrichedRecord.outcome-with-request-body",
+      "input": {
+        "kind": "outcome",
+        "invocationId": "inv-2",
+        "meta": {
+          "trigger": "fetch",
+          "method": "POST",
+          "requestBody": {
+            "contentType": "application/json",
+            "size": 33,
+            "truncated": false,
+            "captured": true,
+            "masked": {
+              "key": 1
+            },
+            "body": "{\"password\":\"[REDACTED]\"}"
+          }
+        }
+      },
+      "expect": "meta.requestBody carries the masked capture record; an uncaptured record (captured:false) carries no body or masked fields",
+      "kind": "serde-wire-input",
+      "layer": "rust-unit",
+      "adapter": "runtime-log-record-serde",
+      "evidenceTest": "cell-controller/tests/wire_fixtures.rs#runtime_log_enriched_record_fixture",
+      "basis": {
+        "kind": "pinned-protocol",
+        "ref": "cell-controller/src/logs.rs#LogRecord"
+      },
+      "owner": "cell-controller",
+      "status": "supported"
+    },
+    {
       "id": "runtime.logs.fastDrain.absent",
       "input": {
         "data": {}
@@ -6108,5 +6162,5 @@
       "status": "supported"
     }
   ],
-  "planDigest": "d65f2bc7c8773f979c43086b6ee4566e77b402ee23e10f6eef57c5ea86b95431"
+  "planDigest": "e83451424b8aadbb0c1653b41c341d550a842866c911060686da149aacf9467e"
 }

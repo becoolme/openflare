@@ -15,6 +15,7 @@ fn enable_logs() -> RuntimeParams {
         sink_addr: "127.0.0.1:9494".into(),
         pepper: "pepper-tails".into(),
         cell_id: String::new(),
+        request_body_kill_switch: false,
     };
     p
 }

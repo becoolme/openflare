@@ -1543,25 +1543,33 @@ fn emit_tenant_worker(
     // #462: a worker declaring DO classes always gets the wrapper —
     // its DO storage/request counters live there even when this host
     // did not configure the waitUntil probe socket.
+    // #478: effective request body capture for this worker (per-worker
+    // setting AND log collection on AND no instance kill switch).
+    // Capture needs the entry wrapper even when no other feature does.
+    let reqbody = request_body_capture(worker, &input.params);
     let wu_wrap = !input.params.waituntil_socket.is_empty()
         || input.tenant.workers.iter().any(cache_enabled)
-        || !worker.durable_object_classes.is_empty();
+        || !worker.durable_object_classes.is_empty()
+        || reqbody.is_some();
     if wu_wrap {
         for m in &modules {
             if m.name() == crate::waituntil::ENTRY_MODULE
                 || m.name() == crate::waituntil::PRELUDE_MODULE
+                || m.name() == crate::request_body::REQUEST_BODY_MODULE
             {
                 return Err(ConfigError::Identifier("waitUntilModule"));
             }
             // #462: tenant code may not import the platform wrapper
             // modules by name (that would expose the counters).
             // A literal reference to either reserved module name in
-            // any module body fails the render closed.
+            // any module body fails the render closed. #478: the
+            // capture module name is reserved the same way.
             if let Ok(bytes) = m.content_bytes() {
                 let hits_reserved =
                     |needle: &[u8]| bytes.windows(needle.len()).any(|w| w == needle);
                 if hits_reserved(crate::waituntil::ENTRY_MODULE.as_bytes())
                     || hits_reserved(crate::waituntil::PRELUDE_MODULE.as_bytes())
+                    || hits_reserved(crate::request_body::REQUEST_BODY_MODULE.as_bytes())
                 {
                     return Err(ConfigError::Identifier("waitUntilModule"));
                 }
@@ -1601,15 +1609,30 @@ fn emit_tenant_worker(
         out.push_str(&format!(
             "        (name = {}, esModule = {}),\n        (name = {}, esModule = {}),\n",
             capnp_text(crate::waituntil::ENTRY_MODULE),
-            capnp_text(&crate::waituntil::entry_js_do(
+            capnp_text(&crate::waituntil::entry_js_do_body(
                 &main,
                 &do_classes,
                 &other_classes,
                 &do_token,
+                reqbody.is_some(),
             )),
             capnp_text(crate::waituntil::PRELUDE_MODULE),
             capnp_text(&crate::waituntil::prelude_js(&do_token)),
         ));
+        if let Some(cfg) = reqbody {
+            // #478: the capture module rides modules[2] only when
+            // capture is effective for this worker; its carrier token
+            // matches the tail worker's BODY_TOKEN binding.
+            let token = crate::request_body::capture_token(
+                &input.params.log_tail.pepper,
+                &worker.worker_id,
+            );
+            out.push_str(&format!(
+                "        (name = {}, esModule = {}),\n",
+                capnp_text(crate::request_body::REQUEST_BODY_MODULE),
+                capnp_text(&crate::request_body::module_js(&cfg, &token)),
+            ));
+        }
     }
     for module in modules {
         let path = format!("{BUNDLE_DIR_PREFIX}/{}/{}", bundle.digest(), module.name());
@@ -1822,6 +1845,31 @@ fn emit_tenant_worker(
 /// Whether this worker gets a `of-tail` collector: platform-wide log
 /// collection AND the worker's own `[observability]` gates
 /// (`enabled`/`logs.enabled` false => no collector, CF semantics).
+/// Effective request body capture (#478) for one worker: the
+/// per-worker setting, log collection actually on for this host
+/// (sink + pepper), the worker's observability gates open, and the
+/// instance-wide kill switch off. `None` renders exactly the legacy
+/// config (no capture module, no tail `BODY_TOKEN`).
+fn request_body_capture(
+    worker: &WorkerDesired,
+    params: &RuntimeParams,
+) -> Option<crate::request_body::RequestBodyCapture> {
+    let obs = worker.observability.as_ref()?;
+    if !obs.request_body_capture || !obs.enabled || !obs.logs_enabled {
+        return None;
+    }
+    if params.log_tail.request_body_kill_switch
+        || !params.log_tail.enabled()
+        || params.log_tail.pepper.is_empty()
+    {
+        return None;
+    }
+    Some(crate::request_body::RequestBodyCapture::effective(
+        obs.request_body_max_bytes,
+        obs.request_body_mask_contact,
+    ))
+}
+
 fn collects_logs(worker: &WorkerDesired, params: &RuntimeParams) -> bool {
     params.log_tail.enabled()
         && !worker
@@ -1877,6 +1925,18 @@ fn emit_tail_worker(
             )
         })
         .unwrap_or_default();
+    // #478: carrier token binding, present exactly when capture is
+    // effective for this worker (same predicate as the entry module).
+    let body_binding = match request_body_capture(worker, &input.params) {
+        Some(_) => format!(
+            "        (name = \"BODY_TOKEN\", text = {}),\n",
+            capnp_text(&crate::request_body::capture_token(
+                &input.params.log_tail.pepper,
+                &worker.worker_id,
+            ))
+        ),
+        None => String::new(),
+    };
     let cell_binding = if input.params.log_tail.cell_id.is_empty() {
         String::new()
     } else {
@@ -1886,7 +1946,7 @@ fn emit_tail_worker(
         )
     };
     out.push_str(&format!(
-        "    (name = {}, worker = (\n      compatibilityDate = {},\n      modules = [\n        (name = \"of-tail.mjs\", esModule = {}),\n      ],\n      bindings = [\n        (name = \"SINK\", service = {}),\n        (name = \"WORKER_ID\", text = {}),\n        (name = \"TOKEN\", text = {}),\n{}{}      ],\n      globalOutbound = (name = {}, entrypoint = {}),\n    )),\n",
+        "    (name = {}, worker = (\n      compatibilityDate = {},\n      modules = [\n        (name = \"of-tail.mjs\", esModule = {}),\n      ],\n      bindings = [\n        (name = \"SINK\", service = {}),\n        (name = \"WORKER_ID\", text = {}),\n        (name = \"TOKEN\", text = {}),\n{}{}{}      ],\n      globalOutbound = (name = {}, entrypoint = {}),\n    )),\n",
         capnp_text(&crate::logs::tail_service_name(&worker.worker_id)),
         capnp_text(&input.params.system_compat_date),
         capnp_text(crate::logs::TAIL_WORKER_JS),
@@ -1895,6 +1955,7 @@ fn emit_tail_worker(
         capnp_text(&token),
         cell_binding,
         obs_binding,
+        body_binding,
         capnp_text(&input.params.deny_outbound.service),
         capnp_text(&input.params.deny_outbound.entrypoint),
     ));

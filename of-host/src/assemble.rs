@@ -128,6 +128,8 @@ pub struct Assembler {
     log_hub: Option<Arc<crate::logs::LogHub>>,
     /// Effective cell identity for log outcome metadata (`colo`).
     log_tail_cell_id: Option<String>,
+    /// Instance-wide request body capture kill switch (#478).
+    request_body_kill_switch: bool,
     /// C1: unix-socket root for the per-tenant Cache API service —
     /// `<root>/<seg(tenant)>.sock` drives BOTH the emitted
     /// `params.cache_addr` (`--external-addr`) and the supervisor's
@@ -249,6 +251,7 @@ impl Assembler {
             wf_delete_addr: None,
             log_hub: None,
             log_tail_cell_id: None,
+            request_body_kill_switch: false,
             cache_root: None,
             ae_root: None,
             binding_backend_dir: None,
@@ -320,6 +323,14 @@ impl Assembler {
     ) -> Self {
         self.log_hub = Some(hub);
         self.log_tail_cell_id = Some(cell_id.into());
+        self
+    }
+
+    /// Instance-wide request body capture kill switch (#478): true
+    /// disables capture for every worker on this host, regardless of
+    /// per-worker settings.
+    pub fn with_request_body_capture_kill_switch(mut self, enabled: bool) -> Self {
+        self.request_body_kill_switch = enabled;
         self
     }
 
@@ -983,6 +994,7 @@ impl Assembler {
                 sink_addr: addr.clone(),
                 pepper: hub.pepper().to_string(),
                 cell_id: self.log_tail_cell_id.clone().unwrap_or_default(),
+                request_body_kill_switch: self.request_body_kill_switch,
             };
         }
         params.secrets = inputs.secrets.clone();
