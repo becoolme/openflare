@@ -1,6 +1,8 @@
 //! QueueBackend (T37, section 8/10 landed): one independent of-sql database per queue,
-//! reusing all SqlEngine invariants (lease/fencing/tombstone/pre-ack persistence,
-//! committed as a single transaction via `exec_internal`, **never bypassing persistence**).
+//! reusing all SqlEngine invariants (lease/fencing/tombstone/pre-ack persistence;
+//! mutating ops commit as a single transaction via `exec_internal`, **never bypassing
+//! persistence**). The dispatcher's read-only backlog hint is the deliberate
+//! exception: it uses `read_internal` and commits nothing.
 //!
 //! Limit values follow section 8 + miniflare broker measurements -- **decimal** bytes:
 //! single message <=128_000B, batch <=100 messages, batch total <=288_000B, delay 0..=86_400s.
@@ -294,6 +296,29 @@ where
     }
 }
 
+/// Same scheduling/timeout wrapper as [`run_internal`], but on the non-committing
+/// read path. Used by polling probes whose answer is a hint only.
+async fn run_internal_read<T, F>(
+    engine: Arc<RusqliteEngine>,
+    ctx: TxnCtx,
+    f: F,
+) -> Result<T, QueueError>
+where
+    T: Send + 'static,
+    F: FnOnce(&rusqlite::Transaction<'_>) -> Result<T, EngineError> + Send + 'static,
+{
+    let cutoff = tokio::time::Instant::from_std(ctx.deadline) + QUEUE_OUTER_GRACE;
+    let task = tokio::task::spawn_blocking(move || engine.read_internal(&ctx, f));
+    match tokio::time::timeout_at(cutoff, task).await {
+        Ok(Ok(r)) => r.map_err(map_engine_error),
+        Ok(Err(_)) => Err(QueueError::Unavailable {
+            retryable: true,
+            reason: "queue read task failed".into(),
+        }),
+        Err(_) => Err(map_engine_error(EngineError::DeadlineExceeded)),
+    }
+}
+
 /// exec_internal internal discriminant sentinel (Message payload -> typed QueueError).
 const KIND_MISMATCH: &str = "OF_QUEUE_KIND_MISMATCH";
 const LEASE_LOST: &str = "OF_QUEUE_LEASE_LOST";
@@ -410,8 +435,9 @@ fn gen_id() -> String {
 
 /// QueueBackend -- finalized in section 10 (signature revised relative to the draft: queue by reference,
 /// ack/retry carry a lease_id settlement guard, now injected for testability and dispatcher
-/// clock consistency; semantics unchanged). All ops commit in a single transaction and go through exec_internal
-/// persistence.
+/// clock consistency; semantics unchanged). Every mutating op commits in a single transaction
+/// and goes through exec_internal persistence; `backlog` is the one explicit
+/// non-committing read used as a dispatch hint.
 #[async_trait::async_trait]
 pub trait QueueBackend: Send + Sync {
     /// Enqueue a batch in a single transaction; `(queue_id, msg_id)` is idempotent -- a duplicate id is deduplicated and
@@ -483,6 +509,11 @@ pub trait QueueBackend: Send + Sync {
     /// visibleCount, inFlightCount, delayedCount, deadCount}` (T37b-r4
     /// visibility split; now is injected with the same clock semantics as other ops).
     async fn metrics(&self, queue: &QueueId, now_ms: i64) -> Result<QueueMetrics, QueueError>;
+    /// Cheap read-only probe for the dispatcher: number of messages the next
+    /// `claim` could take right now. It mirrors the claim selection predicate
+    /// (visible and unleased, retention window, HTTP-pull rows excluded) and
+    /// never commits, so idle polling does not create a WAL segment/snapshot.
+    async fn backlog(&self, queue: &QueueId, now_ms: i64) -> Result<u64, QueueError>;
 }
 
 /// SQLite implementation -- one independent db per queue, lazily claimed via the EngineRegistry
@@ -1089,6 +1120,55 @@ fn metrics_of(tx: &rusqlite::Transaction<'_>, now_ms: i64) -> Result<QueueMetric
     })
 }
 
+/// Read-only counterpart to the claim selection: exactly the rows a `claim`
+/// with a positive `max` could lease right now. Missing tables mean "queue has
+/// no messages yet" (the schema is created lazily by the first write), not an
+/// error -- a brand-new idle queue should poll as zero.
+fn backlog_of(tx: &rusqlite::Transaction<'_>, now_ms: i64) -> Result<u64, EngineError> {
+    let table_exists = |name: &str| -> Result<bool, EngineError> {
+        tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name=?1)",
+            [name],
+            |r| r.get(0),
+        )
+        .map_err(EngineError::Sqlite)
+    };
+    if !table_exists("_of_q_messages")? {
+        return Ok(0);
+    }
+    // HTTP pull consumers drain through /http-pull; claim rejects such a queue,
+    // so the dispatch hint must stay at zero.
+    let http_pull: bool = if table_exists("_of_q_meta")? {
+        tx.query_row(
+            "SELECT v='true' FROM _of_q_meta WHERE k='http_pull'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap_or(false)
+    } else {
+        false
+    };
+    if http_pull {
+        return Ok(0);
+    }
+    // Keep the predicate aligned with claim: retention cutoff, visibility,
+    // expired lease allowed, HTTP outbox rows excluded.
+    let sql = if table_exists("_of_q_http_outbox")? {
+        "SELECT COUNT(*) FROM _of_q_messages \
+         WHERE id NOT IN (SELECT message_id FROM _of_q_http_outbox) \
+           AND visible_at<=?1 AND created_at>?2 \
+           AND (lease_id IS NULL OR lease_expiry<=?1)"
+    } else {
+        "SELECT COUNT(*) FROM _of_q_messages \
+         WHERE visible_at<=?1 AND created_at>?2 \
+           AND (lease_id IS NULL OR lease_expiry<=?1)"
+    };
+    let n: i64 = tx
+        .query_row(sql, params![now_ms, retention_cutoff(now_ms)], |r| r.get(0))
+        .map_err(EngineError::Sqlite)?;
+    Ok(n.max(0) as u64)
+}
+
 #[async_trait::async_trait]
 impl QueueBackend for SqliteQueueBackend {
     async fn send(
@@ -1523,6 +1603,12 @@ impl QueueBackend for SqliteQueueBackend {
         })
         .await
     }
+
+    async fn backlog(&self, queue: &QueueId, now_ms: i64) -> Result<u64, QueueError> {
+        let engine = self.engine(queue).await?;
+        let ctx = self.ctx(&engine);
+        run_internal_read(engine, ctx, move |tx| backlog_of(tx, now_ms)).await
+    }
 }
 
 /// ---------- wire request/response types (provider -> of-sql internal channel) ----------
@@ -1748,6 +1834,106 @@ mod http_dlq_crash_tests {
         .unwrap();
         assert_eq!(be.metrics(&source, now + 4).await.unwrap().backlog_count, 0);
         assert_eq!(be.metrics(&target, now + 4).await.unwrap().backlog_count, 0);
+    }
+}
+
+#[cfg(test)]
+mod backlog_tests {
+    use super::*;
+    use crate::engine::EngineRegistry;
+
+    #[tokio::test]
+    async fn backlog_is_a_non_committing_claim_hint() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let reg = Arc::new(EngineRegistry::new(tmp.path().join("dbs")));
+        let be = SqliteQueueBackend::new(reg.clone());
+        let q = QueueId::parse(&"b".repeat(26)).unwrap();
+        let now = 1_800_000_000_000;
+
+        // A brand-new queue has no schema yet: the hint is zero and the probe
+        // must not create/commit anything.
+        let engine = reg
+            .get(crate::paths::ResourceKind::Queue, q.as_str())
+            .unwrap();
+        let before = engine.commit_lsn();
+        assert_eq!(be.backlog(&q, now).await.unwrap(), 0);
+        assert_eq!(engine.commit_lsn(), before, "backlog must not commit");
+
+        be.send(
+            &q,
+            &[IncomingMsg {
+                id: Some("m1".into()),
+                body: b"data".to_vec(),
+                content_type: "bytes".into(),
+                delay_secs: 0,
+                timestamp_ms: None,
+            }],
+            now,
+        )
+        .await
+        .unwrap();
+
+        let before = engine.commit_lsn();
+        assert_eq!(be.backlog(&q, now).await.unwrap(), 1);
+        assert_eq!(engine.commit_lsn(), before, "backlog must not commit");
+
+        // Leased rows are not claimable; the expired lease makes them visible
+        // again, matching the claim predicate.
+        let batch = be
+            .claim(&q, "h", 10_000, 1, None, 10_000, now + 1)
+            .await
+            .unwrap();
+        assert_eq!(be.backlog(&q, now + 1).await.unwrap(), 0);
+        assert_eq!(be.backlog(&q, now + 20_000).await.unwrap(), 1);
+        be.ack(
+            &q,
+            &batch.lease_id,
+            &[batch.messages[0].id.clone()],
+            now + 2,
+        )
+        .await
+        .unwrap();
+        assert_eq!(be.backlog(&q, now + 21_000).await.unwrap(), 0);
+    }
+
+    #[tokio::test]
+    async fn backlog_skips_http_pull_queues() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let reg = Arc::new(EngineRegistry::new(tmp.path().join("dbs")));
+        let be = SqliteQueueBackend::new(reg);
+        let q = QueueId::parse(&"c".repeat(26)).unwrap();
+        let now = 1_800_000_000_000;
+        be.send(
+            &q,
+            &[IncomingMsg {
+                id: Some("m1".into()),
+                body: b"data".to_vec(),
+                content_type: "bytes".into(),
+                delay_secs: 0,
+                timestamp_ms: None,
+            }],
+            now,
+        )
+        .await
+        .unwrap();
+        be.http_operation(
+            &q,
+            "http-config",
+            serde_json::json!({"requestId":"config","enabled":true,"max_retries":0}),
+            now,
+        )
+        .await
+        .unwrap();
+        be.http_operation(
+            &q,
+            "http-pull",
+            serde_json::json!({"requestId":"pull","visibility_timeout_ms":1000}),
+            now,
+        )
+        .await
+        .unwrap();
+        // The HTTP-pull outbox owns the row; the dispatcher must not be told to claim it.
+        assert_eq!(be.backlog(&q, now).await.unwrap(), 0);
     }
 }
 
