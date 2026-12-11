@@ -1708,6 +1708,129 @@ impl DoWalReplicator {
         self.drain_pending(t, now, deadline);
     }
 
+    /// #436: bounded flush gating a carried-switch dir REPLACE —
+    /// `true` only when every frame the tail has parsed is durably
+    /// shipped (queued segments uploaded, pending cut + drained, wal
+    /// parsed through its last commit), so the replay following the
+    /// replace adopts the complete chain. `false` means committed
+    /// frames may exist only in the tail queue or the dir about to
+    /// be replaced (last-tick-window commits, uploads held back) —
+    /// the caller MUST fail closed before replacing; the replay can
+    /// adopt only chains already uploaded. Complements `flush` (the
+    /// departing-Final best-effort drain, whose image is complete
+    /// truth regardless of what shipped).
+    pub fn flush_before_replace(&self, scope: &PlacementScope) -> bool {
+        if !self.cfg.enabled {
+            return true;
+        }
+        let deadline =
+            std::time::Instant::now() + std::time::Duration::from_millis(self.cfg.flush_max_ms);
+        let mut g = self.inner.lock().unwrap();
+        let Some(t) = g.get_mut(&scope.class_key) else {
+            return true; // no tail — nothing unshipped can exist
+        };
+        let now = self.now();
+        self.discover_dbs(t, now);
+        let info = TailInfo {
+            tenant: &t.scope.tenant,
+            class_key: &t.scope.class_key,
+            epoch: t.epoch,
+        };
+        let stems: Vec<String> = t.dbs.keys().cloned().collect();
+        for stem in stems {
+            if std::time::Instant::now() >= deadline {
+                return false;
+            }
+            let Some(d) = t.dbs.get_mut(&stem) else {
+                continue;
+            };
+            // A stream broken before this flush (or by an earlier
+            // flush attempt's fold break) skips the parse pass in
+            // step 3 — its already-cut queue still ships in step 1,
+            // and the final check fails closed if frames remain in
+            // the wal file it can no longer chain.
+            let was_broken = d.needs_baseline;
+            // 1. Ship segments already cut (the queued backlog)
+            //    FIRST — they are complete and ordered, and must
+            //    not depend on the wal file's later fate (a clean
+            //    writer exit folds it away).
+            if !d.queue.is_empty() {
+                self.drain_queue(&info, d, Some(deadline));
+                if !d.queue.is_empty() {
+                    return false;
+                }
+            }
+            // 2. Ship parsed-but-uncut pending frames.
+            if !d.pending.is_empty() {
+                if !d.can_emit() {
+                    return false;
+                }
+                self.cut_segments(&info, d, &stem, Cut::Tail);
+                self.drain_queue(&info, d, Some(deadline));
+                if !d.queue.is_empty() || !d.pending.is_empty() {
+                    return false;
+                }
+            }
+            // 3. Parse wal frames committed since the last tick
+            //    (the tick-window backlog), one bounded pass at a
+            //    time until the scan reaches the valid frontier.
+            let mut broke = false;
+            if !was_broken {
+                loop {
+                    let prev_pos = d.read_pos;
+                    broke = self.tail_db(&info, d, &stem, now, Some(deadline), false);
+                    if broke || d.caught_up || d.read_pos == prev_pos {
+                        break;
+                    }
+                    if std::time::Instant::now() >= deadline {
+                        return false;
+                    }
+                }
+            }
+            if broke {
+                // Tolerated only in the folded shape: queue+pending
+                // drained above and the wal carries no frames
+                // anymore (absent/header-only after a clean-exit
+                // fold), so the break (wal shrink/reset under an
+                // anchored tail) strands nothing the tail parsed.
+                // A break with frames still in the wal, or with
+                // anything outstanding, is unprovable — fail closed.
+                let wal_len = std::fs::metadata(&d.wal_path).map(|m| m.len()).unwrap_or(0);
+                if wal_len > wal::WAL_HDR as u64 || !d.queue.is_empty() || !d.pending.is_empty() {
+                    return false;
+                }
+                continue;
+            }
+            // 4. Ship whatever the parse left pending (mid-txn
+            //    remainder included — departing-flush semantics;
+            //    replay applies only through the last commit).
+            if !d.pending.is_empty() {
+                if !d.can_emit() {
+                    return false;
+                }
+                self.cut_segments(&info, d, &stem, Cut::Tail);
+                self.drain_queue(&info, d, Some(deadline));
+            }
+            if !d.queue.is_empty() || !d.pending.is_empty() {
+                return false;
+            }
+            // Unparsed wal bytes remain past the bounded passes (a
+            // scan that never caught up — pin backoff, read error,
+            // pass cap) — unshipped. A caught-up scan stops at the
+            // frontier/torn tail or file end by definition. A
+            // pre-broken stream never parses at all: any frames
+            // still in its wal are unprovable — fail closed (the
+            // folded shape, wal absent/header-only, is the only
+            // broken state a drained queue can complete).
+            let wal_len = std::fs::metadata(&d.wal_path).map(|m| m.len()).unwrap_or(0);
+            if wal_len > wal::WAL_HDR as u64 && wal_len > d.read_pos && (!d.caught_up || was_broken)
+            {
+                return false;
+            }
+        }
+        true
+    }
+
     /// Stop tailing a class entirely (undeploy / epoch loss).
     pub fn stop(&self, class_key: &str) {
         self.inner.lock().unwrap().remove(class_key);

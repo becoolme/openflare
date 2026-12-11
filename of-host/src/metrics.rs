@@ -304,6 +304,10 @@ fn declare_all(r: &Registry) {
         "Restore+replay pending-marker write failures — the restore was       refused before touching the dir (fail closed, retryable).",
     );
     r.declare_counter(
+        "of_host_do_wal_carried_flush_incomplete_total",
+        "Carried-switch dir replaces refused because the carried WAL tail       could not fully ship within the flush bound (fail closed, retryable).",
+    );
+    r.declare_counter(
         "of_host_do_wal_replay_marker_stale_total",
         "Replay-pending markers cleared as stale — matched a live dir or       a superseded baseline/writer epoch; never replayed.",
     );
