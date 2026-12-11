@@ -217,6 +217,20 @@ fn do_usage_probe_path_in_aggregate() {
     assert!(out.contains("w-alpha-2"), "{out}");
 }
 
+/// #463: the rendered wrapper carries the per-class
+/// `activeSeconds` / `complete` metering hooks.
+#[test]
+fn do_active_seconds_hooks_in_render() {
+    let tenant = tenant_with_do();
+    let params = runtime_params();
+    let out = render_tenant_config(&input(&tenant, &bs(), &params))
+        .unwrap()
+        .text;
+    assert!(out.contains("activeSeconds"), "{out}");
+    assert!(out.contains("__doActiveStart"), "{out}");
+    assert!(out.contains("webSocketClose"), "{out}");
+}
+
 /// #462: tenant code that literally imports the reserved platform
 /// wrapper modules is excluded fail-closed (per-worker fault
 /// isolation: the offending worker is skipped, siblings serve) —

@@ -26,7 +26,10 @@
 //! - phase 2 (writer-epoch `claim` + WAL seq-label read) starts ONLY
 //!   after every phase-1 result is in — a failed launch never
 //!   advances `writer_epoch` (WAL1 rule), and `wal.start` still runs
-//!   after all claims;
+//!   after all claims. The claim fan-out is per class, so it is not
+//!   atomic on its own: a claim refused part-way through rolls the
+//!   stamps that already landed back to their pre-claim value
+//!   (issue #417) before the attempt is released;
 //! - any failure releases every lease the pipeline took (the
 //!   "partial set") — never a partial launch;
 //! - per-op soft timeout + whole-pipeline wall budget fail the class
@@ -354,6 +357,10 @@ struct Phase1Out {
     carried: bool,
     /// See `PipeOutcome::stale_tail_epoch`.
     stale_tail_epoch: Option<u64>,
+    /// #417: the record's `writer_epoch` as read BEFORE phase 2 —
+    /// the value a refused claim set must be rolled back to. `None`
+    /// when no record was read (nothing to restore).
+    writer_epoch_before_claim: Option<u64>,
     result: Result<(), PipeFail>,
 }
 
@@ -363,6 +370,7 @@ impl Phase1Out {
             acquired: None,
             carried: false,
             stale_tail_epoch: None,
+            writer_epoch_before_claim: None,
             result: Err(f),
         }
     }
@@ -430,6 +438,7 @@ fn phase_one(
         acquired: None,
         carried: false,
         stale_tail_epoch: None,
+        writer_epoch_before_claim: None,
         result: Ok(()),
     };
     match acq {
@@ -531,6 +540,9 @@ fn phase_one(
                     rec_snapshot = rec.snapshot;
                     rec_accepted = rec.accepted_baseline;
                     rec_writer_epoch = rec.writer_epoch;
+                    // #417: remember the pre-claim value so a later
+                    // refused claim set can be restored exactly.
+                    out.writer_epoch_before_claim = Some(rec_writer_epoch);
                 }
             }
             Err(e) => {
@@ -733,9 +745,32 @@ fn phase_one(
                     // journal files is STALE — live commits are newer
                     // than the baseline; replaying would regress them.
                     let marker_match = pending_ctx == Some(want_ctx);
-                    let live_dir = marker_match
-                        && !restored
-                        && crate::do_snapshot::has_live_wal_frames(&scope.class_dir);
+                    let live_dir = if marker_match && !restored {
+                        match crate::do_snapshot::has_live_wal_frames(&scope.class_dir) {
+                            Ok(live) => live,
+                            Err(e) => {
+                                // Fail closed: a `-wal` we cannot read
+                                // is neither proof of a live dir (that
+                                // would drop the owed replay, #437)
+                                // nor proof of an inert one (replay
+                                // could fold live commits). The marker
+                                // stays for the retry.
+                                tracing::error!(
+                                    tenant = %tenant,
+                                    class = %scope.class_key,
+                                    %e,
+                                    "do -wal beside the class dir is unreadable; refusing to launch (fail closed)"
+                                );
+                                return fail_out(
+                                    out,
+                                    abort,
+                                    PipeFail::Restore(format!("wal frame probe: {e}")),
+                                );
+                            }
+                        }
+                    } else {
+                        false
+                    };
                     let needs_replay =
                         snap.wal.is_some() && (restored || (marker_match && !live_dir));
                     if live_dir {
@@ -847,6 +882,25 @@ fn phase_one(
                         // dead writer epoch.
                         crate::do_snapshot::clear_replay_pending(scope);
                     }
+                    // An undeploy that purged the worker dir while this
+                    // unit restored or replayed leaves no restore product
+                    // to launch: a replay over the purged prefix finds no
+                    // segments and reports success. Fail closed as a typed
+                    // restore failure, and do not write the lease-epoch
+                    // marker, which would recreate the purged worker dir
+                    // as a stray leftover.
+                    if (restored || needs_replay) && !scope.class_dir.is_dir() {
+                        tracing::error!(
+                            tenant = %tenant,
+                            class = %scope.class_key,
+                            "do restored class dir vanished before launch; refusing to launch (fail closed)"
+                        );
+                        return fail_out(
+                            out,
+                            abort,
+                            PipeFail::Restore("restored class dir vanished before launch".into()),
+                        );
+                    }
                     if let Err(f) = mark_epoch_before_launch(tenant, scope, epoch) {
                         return fail_out(out, abort, f);
                     }
@@ -929,8 +983,30 @@ fn phase_one(
                 // B1a parity: a genesis marker on a dir holding live
                 // journal files is stale — never replay genesis frames
                 // over live commits.
-                let live_dir =
-                    pending_match && crate::do_snapshot::has_live_wal_frames(&scope.class_dir);
+                let live_dir = if pending_match {
+                    match crate::do_snapshot::has_live_wal_frames(&scope.class_dir) {
+                        Ok(live) => live,
+                        Err(e) => {
+                            // Same fail-closed contract as the baseline
+                            // arm: an unreadable `-wal` proves neither
+                            // liveness nor inertness, so keep the
+                            // marker and retry.
+                            tracing::error!(
+                                tenant = %tenant,
+                                class = %scope.class_key,
+                                %e,
+                                "do -wal beside the genesis dir is unreadable; refusing to launch (fail closed)"
+                            );
+                            return fail_out(
+                                out,
+                                abort,
+                                PipeFail::Restore(format!("wal frame probe: {e}")),
+                            );
+                        }
+                    }
+                } else {
+                    false
+                };
                 if !crate::do_transfer::dir_nonempty(&scope.class_dir)
                     || (pending_match && !live_dir)
                 {
@@ -1014,27 +1090,60 @@ fn phase_one(
     out
 }
 
+/// Phase-2 result for one class.
+///
+/// `claimed` is tracked separately from `result` on purpose (#417): a
+/// claim can land and a LATER step of the same class — the WAL label
+/// read, its op bound, a sibling's abort — can still fail, so the
+/// caller must know the stamp needs rolling back even though this
+/// class reports an error.
+struct Phase2Out {
+    claimed: bool,
+    result: Result<u64, PipeFail>,
+}
+
+impl Phase2Out {
+    fn plain(seq_label: u64) -> Self {
+        Self {
+            claimed: false,
+            result: Ok(seq_label),
+        }
+    }
+
+    fn fail(f: PipeFail) -> Self {
+        Self {
+            claimed: false,
+            result: Err(f),
+        }
+    }
+}
+
 /// Phase 2 for one class: writer-epoch claim → WAL seq-label read.
 /// Runs only once EVERY class's phase 1 succeeded (WAL1 invariant).
-fn phase_two(
-    deps: &PipeDeps<'_>,
-    input: &PipeIn,
-    p1: &Phase1Out,
-    abort: &Abort,
-) -> Result<u64, PipeFail> {
+fn phase_two(deps: &PipeDeps<'_>, input: &PipeIn, p1: &Phase1Out, abort: &Abort) -> Phase2Out {
     let Some(lease) = &p1.acquired else {
-        return Ok(0);
+        return Phase2Out::plain(0);
     };
-    gate(deps, abort, "claim")?;
+    if let Err(f) = gate(deps, abort, "claim") {
+        return Phase2Out::fail(f);
+    }
+    let mut claimed = false;
     if deps.placement.authoritative() {
         let (res, el) = timed(deps.tenant, "claim", || {
             deps.placement.claim_writer(&input.scope, lease.epoch)
         });
         match res {
             Ok(()) => {
+                // #417: the stamp LANDED — from here on any failure
+                // of this class must roll it back before the launch
+                // attempt is released.
+                claimed = true;
                 if let Err(f) = op_gate(deps, "claim", el) {
                     abort.store(true, Ordering::SeqCst);
-                    return Err(f);
+                    return Phase2Out {
+                        claimed,
+                        result: Err(f),
+                    };
                 }
             }
             Err(e) => {
@@ -1051,7 +1160,7 @@ fn phase_two(
                     "do writer-epoch claim failed; refusing to launch (fail closed)"
                 );
                 abort.store(true, Ordering::SeqCst);
-                return Err(PipeFail::Claim(e));
+                return Phase2Out::fail(PipeFail::Claim(e));
             }
         }
     }
@@ -1060,20 +1169,36 @@ fn phase_two(
     // identically tolerant); a slow read still hits the op bound.
     if let Some(snap) = &deps.snap {
         if snap.wal.is_some() {
-            gate(deps, abort, "record_read")?;
+            if let Err(f) = gate(deps, abort, "record_read") {
+                return Phase2Out {
+                    claimed,
+                    result: Err(f),
+                };
+            }
             let (rec, el) = timed(deps.tenant, "record_read", || {
                 snap.placement.record(&input.scope)
             });
-            op_gate(deps, "record_read", el)?;
-            return Ok(rec
-                .ok()
-                .flatten()
-                .and_then(|x| x.snapshot)
-                .map(|x| x.seq)
-                .unwrap_or(0));
+            if let Err(f) = op_gate(deps, "record_read", el) {
+                return Phase2Out {
+                    claimed,
+                    result: Err(f),
+                };
+            }
+            return Phase2Out {
+                claimed,
+                result: Ok(rec
+                    .ok()
+                    .flatten()
+                    .and_then(|x| x.snapshot)
+                    .map(|x| x.seq)
+                    .unwrap_or(0)),
+            };
         }
     }
-    Ok(0)
+    Phase2Out {
+        claimed,
+        result: Ok(0),
+    }
 }
 
 fn phase_one_guard(deps: &PipeDeps<'_>, input: &PipeIn, abort: &Abort) -> Phase1Out {
@@ -1108,6 +1233,7 @@ fn phase_one_guard(deps: &PipeDeps<'_>, input: &PipeIn, abort: &Abort) -> Phase1
                 acquired,
                 carried,
                 stale_tail_epoch,
+                writer_epoch_before_claim: None,
                 result: Err(PipeFail::Restore("pipeline panic".into())),
             }
         }
@@ -1119,14 +1245,21 @@ fn phase_two_guard(
     input: &PipeIn,
     p1: &Phase1Out,
     abort: &Abort,
-) -> Result<u64, PipeFail> {
+) -> Phase2Out {
     match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         phase_two(deps, input, p1, abort)
     })) {
         Ok(r) => r,
         Err(_) => {
             abort.store(true, Ordering::SeqCst);
-            Err(PipeFail::Restore("pipeline panic".into()))
+            // The panic may have hit before, inside or after the
+            // claim CAS, so the stamp is unknown. Reporting it as
+            // claimed is safe: the rollback CAS only touches a
+            // record whose `writer_epoch` still equals this epoch.
+            Phase2Out {
+                claimed: true,
+                result: Err(PipeFail::Restore("pipeline panic".into())),
+            }
         }
     }
 }
@@ -1216,6 +1349,69 @@ fn scope_lock_arcs(keys: &[ScopeKey]) -> Vec<Arc<Mutex<()>>> {
         .collect()
 }
 
+/// #417: undo the writer-epoch stamps of a phase-2 set that will not
+/// launch. Called only after the claim fan-out joined and only when
+/// at least one claim failed; every class whose stamp landed is
+/// restored to the `writer_epoch` its phase 1 read. A rollback error
+/// cannot be repaired here — it is counted and logged so the stale
+/// stamp is at least observable; the record still fails closed for
+/// the next attempt.
+fn rollback_partial_claims(
+    deps: &PipeDeps<'_>,
+    inputs: &[PipeIn],
+    p1: &[Phase1Out],
+    p2: &[Phase2Out],
+) {
+    for ((input, o1), o2) in inputs.iter().zip(p1).zip(p2) {
+        if !o2.claimed {
+            continue;
+        }
+        let (Some(lease), Some(previous)) = (o1.acquired.as_ref(), o1.writer_epoch_before_claim)
+        else {
+            continue;
+        };
+        let (res, _el) = timed(deps.tenant, "claim_rollback", || {
+            deps.placement
+                .rollback_writer_claim(&input.scope, lease.epoch, previous)
+        });
+        match res {
+            Ok(()) if lease.epoch.0 > previous => {
+                crate::metrics::registry().inc(
+                    "of_host_do_writer_claim_total",
+                    &[("tenant", deps.tenant), ("outcome", "rolled-back")],
+                    1.0,
+                );
+                tracing::info!(
+                    tenant = %deps.tenant,
+                    worker = %input.scope.worker,
+                    class = %input.scope.class_key,
+                    epoch = lease.epoch.0,
+                    previous,
+                    "do writer-epoch claim rolled back after a sibling claim failure"
+                );
+            }
+            // Idempotent claim (`previous == epoch`) — no change.
+            Ok(()) => {}
+            Err(e) => {
+                crate::metrics::registry().inc(
+                    "of_host_do_writer_claim_total",
+                    &[("tenant", deps.tenant), ("outcome", "rollback-failed")],
+                    1.0,
+                );
+                tracing::error!(
+                    tenant = %deps.tenant,
+                    worker = %input.scope.worker,
+                    class = %input.scope.class_key,
+                    epoch = lease.epoch.0,
+                    previous,
+                    %e,
+                    "do writer-epoch claim rollback failed; the stamp may name an epoch that never launched"
+                );
+            }
+        }
+    }
+}
+
 /// Run the per-class pipeline: phase 1 (acquire → record → handoff →
 /// restore) for every class under `cfg.concurrency` fan-out; then —
 /// only when every phase-1 result is `Ok` — phase 2 (claim →
@@ -1292,11 +1488,23 @@ pub fn run(deps: &PipeDeps<'_>, inputs: &[PipeIn]) -> Vec<PipeOutcome> {
     // acquire+handoff+restore succeeded — a failed launch never
     // advances `writer_epoch`. Phase 2 is skipped wholesale on any
     // phase-1 failure.
-    let p2: Vec<Result<u64, PipeFail>> = if all_ok {
+    let p2: Vec<Phase2Out> = if all_ok {
         fan_out(n, k, |i| phase_two_guard(deps, &inputs[i], &p1[i], &abort))
     } else {
         Vec::new()
     };
+    // #417: the claim fan-out is not atomic across classes — a class
+    // whose claim landed can sit beside a sibling whose claim was
+    // refused, and this launch attempt is then thrown away wholesale.
+    // Restore every landed stamp so `writer_epoch` keeps naming the
+    // last epoch that actually opened a writer (the
+    // `transfer_baseline_ok` identity `snap.epoch == writer_epoch`).
+    // The rollback runs after the fan-out joins, so no claim of this
+    // attempt is still in flight, and it must complete BEFORE the
+    // caller fences the leases (it CASes on `holder == self`).
+    if p2.iter().any(|o| o.result.is_err()) {
+        rollback_partial_claims(deps, inputs, &p1, &p2);
+    }
     let mut p2 = p2.into_iter();
     inputs
         .iter()
@@ -1304,7 +1512,7 @@ pub fn run(deps: &PipeDeps<'_>, inputs: &[PipeIn]) -> Vec<PipeOutcome> {
         .map(|(input, o1)| {
             let result = match (o1.result, all_ok) {
                 (Err(e), _) => Err(e),
-                (Ok(()), true) => match p2.next().expect("phase2 slot") {
+                (Ok(()), true) => match p2.next().expect("phase2 slot").result {
                     Ok(seq_label) => Ok(PipeOk { seq_label }),
                     Err(e) => Err(e),
                 },
@@ -1690,6 +1898,246 @@ mod tests {
         );
     }
 
+    /// #417: production `ManifestDoPlacement` behind a per-class claim
+    /// refusal. Every other op delegates, so the records under test are
+    /// the real CAS-backed ones.
+    struct ClaimFailPlacement {
+        inner: ManifestDoPlacement,
+        fail_claim: Mutex<std::collections::BTreeSet<String>>,
+        rollbacks: AtomicUsize,
+    }
+
+    impl ClaimFailPlacement {
+        fn new(store: Arc<dyn ObjectStore>) -> Self {
+            Self {
+                inner: ManifestDoPlacement::new(store, "cell-a", 10_000, 1_000),
+                fail_claim: Mutex::new(Default::default()),
+                rollbacks: AtomicUsize::new(0),
+            }
+        }
+
+        fn fail_claim(&self, class_key: &str) {
+            self.fail_claim
+                .lock()
+                .unwrap()
+                .insert(class_key.to_string());
+        }
+
+        fn allow_claims(&self) {
+            self.fail_claim.lock().unwrap().clear();
+        }
+
+        /// `(record epoch, writer_epoch)` for one class key.
+        fn epochs(&self, class_key: &str) -> (u64, u64) {
+            let rec = self
+                .inner
+                .record(&scope("w", class_key))
+                .unwrap()
+                .expect("placement record");
+            (rec.epoch, rec.writer_epoch)
+        }
+    }
+
+    impl DoPlacement for ClaimFailPlacement {
+        fn authoritative(&self) -> bool {
+            true
+        }
+        fn acquire(&self, s: &PlacementScope) -> Result<PlacementLease, PlacementError> {
+            self.inner.acquire(s)
+        }
+        fn reaffirm(
+            &self,
+            s: &PlacementScope,
+            expected: PlacementEpoch,
+        ) -> Result<PlacementLease, PlacementError> {
+            self.inner.reaffirm(s, expected)
+        }
+        fn renew(&self, s: &PlacementScope, e: PlacementEpoch) -> Result<u64, PlacementError> {
+            self.inner.renew(s, e)
+        }
+        fn fence(&self, s: &PlacementScope, e: PlacementEpoch) -> Result<(), PlacementError> {
+            self.inner.fence(s, e)
+        }
+        fn claim_writer(
+            &self,
+            s: &PlacementScope,
+            e: PlacementEpoch,
+        ) -> Result<(), PlacementError> {
+            if self.fail_claim.lock().unwrap().contains(&s.class_key) {
+                return Err(PlacementError::Store(std::io::Error::new(
+                    std::io::ErrorKind::ConnectionRefused,
+                    "injected claim failure",
+                )));
+            }
+            self.inner.claim_writer(s, e)
+        }
+        fn rollback_writer_claim(
+            &self,
+            s: &PlacementScope,
+            e: PlacementEpoch,
+            previous: u64,
+        ) -> Result<(), PlacementError> {
+            self.rollbacks.fetch_add(1, AOrd::SeqCst);
+            self.inner.rollback_writer_claim(s, e, previous)
+        }
+    }
+
+    /// Two real classes on temp dirs, both freshly acquired at epoch 1
+    /// with `writer_epoch == 0` (no writer has launched yet).
+    fn claim_fail_fixture(
+        tag: &str,
+    ) -> (
+        std::path::PathBuf,
+        Vec<PipeIn>,
+        Arc<dyn ObjectStore>,
+        ClaimFailPlacement,
+    ) {
+        let dir = pipe_dir(tag);
+        let tenant_dir = dir.join("do-t");
+        let store: Arc<dyn ObjectStore> = Arc::new(of_objstore::MemoryStore::new());
+        let placement = ClaimFailPlacement::new(store.clone());
+        let ins: Vec<PipeIn> = ["ck00", "ck01"]
+            .into_iter()
+            .map(|key| {
+                let sc = PlacementScope {
+                    tenant: "t".into(),
+                    worker: "w".into(),
+                    class_key: key.into(),
+                    class_dir: tenant_dir.join("w").join(key),
+                };
+                PipeIn {
+                    scope: sc,
+                    carry: Carry::None,
+                    transfer_src: None,
+                }
+            })
+            .collect();
+        (tenant_dir, ins, store, placement)
+    }
+
+    /// #417 THE regression: phase-2 claims run per class, so a claim
+    /// refusal on the second class used to leave the first class's
+    /// `writer_epoch` advanced to an epoch that never opened a writer.
+    /// Concurrency 1 makes the order deterministic: ck00 claims, then
+    /// ck01 refuses. The landed stamp must be rolled back, so a later
+    /// retry still matches the last REAL writer's Final baseline.
+    #[test]
+    fn claim_failure_on_second_class_rolls_back_first_writer_epoch() {
+        let (tenant_dir, ins, store, placement) = claim_fail_fixture("claim-rb");
+        // ck00's last REAL writer was epoch 1: claim it, then fence so
+        // this attempt acquires epoch 2. ck01 has no writer yet.
+        let source = placement
+            .inner
+            .acquire(&scope("w", "ck00"))
+            .expect("source lease");
+        placement
+            .inner
+            .claim_writer(&scope("w", "ck00"), source.epoch)
+            .expect("source writer claim");
+        placement
+            .inner
+            .fence(&scope("w", "ck00"), source.epoch)
+            .expect("source fence");
+        placement.fail_claim("ck01");
+        let deps = PipeDeps {
+            tenant: "t",
+            tenant_dir: &tenant_dir,
+            placement: &placement,
+            snap: Some(SnapView {
+                store: &store,
+                placement: &placement.inner,
+                wal: None,
+            }),
+            cfg: cfg(1),
+            t0: Instant::now(),
+        };
+        let outcomes = run(&deps, &ins);
+        assert!(
+            matches!(outcomes[0].result, Ok(PipeOk { seq_label: 0 })),
+            "first class's own claim landed: {:?}",
+            outcomes[0].result
+        );
+        assert!(
+            matches!(outcomes[1].result, Err(PipeFail::Claim(_))),
+            "second class refused: {:?}",
+            outcomes[1].result
+        );
+        assert_eq!(
+            placement.rollbacks.load(AOrd::SeqCst),
+            1,
+            "exactly the landed claim is undone"
+        );
+        assert_eq!(
+            placement.epochs("ck00"),
+            (2, 1),
+            "ck00: the epoch-2 stamp is rolled back to the real writer (1)"
+        );
+        assert_eq!(
+            placement.epochs("ck01"),
+            (1, 0),
+            "ck01: the refused claim never stamped anything"
+        );
+        // The rollback is what keeps the transfer gate live: a Final
+        // committed by the source at epoch 1 still satisfies a retry
+        // that acquires a later epoch. Had the unlaunched epoch-2
+        // stamp stayed, `snap.epoch == writer_epoch` would be false
+        // (1 != 2) and the class would be stranded without operator
+        // acceptance.
+        let fin = crate::do_placement_store::SnapRef {
+            manifest_key: crate::do_placement_store::snap_manifest_key("ck00", 1, 7),
+            epoch: 1,
+            seq: 7,
+            files: 1,
+            bytes: 1,
+            at_ms: 0,
+            kind: crate::do_placement_store::SnapKind::Final,
+        };
+        let (_, writer) = placement.epochs("ck00");
+        assert!(
+            crate::do_transfer::transfer_baseline_ok(&fin, None, 3, writer),
+            "retry at epoch 3 accepts the last real writer's Final"
+        );
+    }
+
+    /// #417 follow-up: after the rollback, the supervisor fences the
+    /// released set and retries; the retry acquires epoch 2, claims it
+    /// for both classes, and no stale epoch survives.
+    #[test]
+    fn claim_failure_retry_converges_to_fresh_writer_epochs() {
+        let (tenant_dir, ins, store, placement) = claim_fail_fixture("claim-retry");
+        placement.fail_claim("ck01");
+        let deps = PipeDeps {
+            tenant: "t",
+            tenant_dir: &tenant_dir,
+            placement: &placement,
+            snap: Some(SnapView {
+                store: &store,
+                placement: &placement.inner,
+                wal: None,
+            }),
+            cfg: cfg(1),
+            t0: Instant::now(),
+        };
+        let out1 = run(&deps, &ins);
+        assert!(out1[1].result.is_err());
+        for o in &out1 {
+            let lease = o.acquired.as_ref().expect("phase-1 lease");
+            placement.fence(&o.scope, lease.epoch).unwrap();
+        }
+        placement.allow_claims();
+        let out2 = run(&deps, &ins);
+        assert!(
+            out2.iter().all(|o| o.result.is_ok()),
+            "retry launches every class: {:?}",
+            out2.iter().map(|o| &o.result).collect::<Vec<_>>()
+        );
+        for key in ["ck00", "ck01"] {
+            let (epoch, writer) = placement.epochs(key);
+            assert_eq!(epoch, 2, "{key}: retry took the next epoch");
+            assert_eq!(writer, 2, "{key}: the retry's writer epoch is stamped");
+        }
+    }
+
     /// A carried lease voided during the carry window must NOT
     /// launch — the consume fails at the acquire stage exactly like
     /// a fenced acquire.
@@ -1864,6 +2312,25 @@ mod tests {
         let c = rusqlite::Connection::open(db).unwrap();
         c.query_row("SELECT v FROM t WHERE k=?1", [k], |r| r.get(0))
             .ok()
+    }
+
+    /// A syntactically valid 32-byte SQLite WAL header plus one stray
+    /// byte: 33 bytes total, not even a whole frame header, so the
+    /// file holds no frame at all (an "inert" `-wal`).
+    fn write_inert_wal(path: &std::path::Path) {
+        let mut h = [0u8; 32];
+        h[0..4].copy_from_slice(&0x377f_0682u32.to_be_bytes()); // magic (LE cksum)
+        h[4..8].copy_from_slice(&3007000u32.to_be_bytes()); // WAL format version
+        h[8..12].copy_from_slice(&4096u32.to_be_bytes()); // page size
+        h[12..16].copy_from_slice(&1u32.to_be_bytes()); // checkpoint seq
+        h[16..20].copy_from_slice(&7u32.to_be_bytes()); // salt 1
+        h[20..24].copy_from_slice(&9u32.to_be_bytes()); // salt 2
+        let (c1, c2) = of_sql::wal::wal_cksum(false, (0, 0), &h[..24]);
+        h[24..28].copy_from_slice(&c1.to_be_bytes());
+        h[28..32].copy_from_slice(&c2.to_be_bytes());
+        let mut body = h.to_vec();
+        body.push(0);
+        std::fs::write(path, body).unwrap();
     }
 
     /// A real `ManifestDoPlacement` + `MemoryStore` + committed
@@ -2177,7 +2644,7 @@ mod tests {
         let marker = crate::do_snapshot::sibling_replay_pending_file(&fx.scope);
         assert!(marker.exists(), "residual marker planted");
         assert!(
-            crate::do_snapshot::has_live_wal_frames(&fx.scope.class_dir),
+            crate::do_snapshot::has_live_wal_frames(&fx.scope.class_dir).unwrap(),
             "fixture must be live — -wal present"
         );
         let ins = vec![PipeIn {
@@ -2216,6 +2683,106 @@ mod tests {
         );
     }
 
+    /// #437: a `-wal` with no complete frame is NOT a live dir. The
+    /// old length test (`> 32 bytes`) counted a 33-byte header+stray-
+    /// byte file as live, so a matching replay-pending marker on an
+    /// otherwise unrestored baseline was dropped and the owed replay
+    /// silently lost. The probe must parse the frame area instead:
+    /// the marker survives the failed attempt and is cleared only by
+    /// a successful replay.
+    #[test]
+    fn inert_wal_beside_matching_marker_still_replays() {
+        let fx = b1_fixture("b1-inert-wal");
+        let ins = vec![PipeIn {
+            scope: fx.scope.clone(),
+            carry: Carry::Lease(fx.epoch),
+            transfer_src: None,
+        }];
+        let marker = crate::do_snapshot::sibling_replay_pending_file(&fx.scope);
+        let db = fx.scope.class_dir.join("obj1.sqlite");
+
+        // Attempt 1: fail the replay after the restore placed the
+        // baseline — the exact interrupted-restore shape (Intact dir
+        // + matching marker, nothing replayed yet).
+        fx.store
+            .inject_list_failures(vec![of_objstore::StoreError::unavailable(true, "injected")]);
+        let out1 = run(&b1_deps(&fx, cfg(4)), &ins);
+        assert!(
+            matches!(out1[0].result, Err(PipeFail::Restore(_))),
+            "attempt 1 fails at the replay: {:?}",
+            out1[0].result
+        );
+        assert!(marker.exists(), "marker survives the failed unit");
+        assert_eq!(get_val(&db, "a").as_deref(), Some("1"), "baseline restored");
+        assert_eq!(get_val(&db, "b"), None, "the owed replay is pending");
+
+        // An inert 33-byte `-wal`: a valid header plus one byte, no
+        // frame. It materializes beside any WAL-mode database.
+        let wal = fx.scope.class_dir.join("obj1.sqlite-wal");
+        write_inert_wal(&wal);
+        assert_eq!(std::fs::metadata(&wal).unwrap().len(), 33);
+        assert!(
+            !crate::do_snapshot::has_live_wal_frames(&fx.scope.class_dir).unwrap(),
+            "33-byte header+byte `-wal` holds no frame"
+        );
+
+        // Retry: no restore (the dir is intact), but the matching
+        // marker still owes the replay — the inert `-wal` must not
+        // make the pipeline treat the dir as live.
+        let out2 = run(&b1_deps(&fx, cfg(4)), &ins);
+        assert!(out2[0].result.is_ok(), "retry: {:?}", out2[0].result);
+        assert_eq!(
+            get_val(&db, "b").as_deref(),
+            Some("2"),
+            "replay ran over the inert `-wal` — owed commit not lost"
+        );
+        assert!(
+            !marker.exists(),
+            "marker cleared only after the successful replay"
+        );
+    }
+
+    /// #437: an unreadable `-wal` is explicitly "cannot tell", not
+    /// "live". Treating it live would drop the matching marker and
+    /// lose the owed replay, so the pipeline must fail closed and
+    /// keep the marker for a retry.
+    #[test]
+    fn unreadable_wal_beside_matching_marker_fails_closed() {
+        let fx = b1_fixture_mode("b1-unreadable-wal", B1End::ClosedNewer);
+        let ins = vec![PipeIn {
+            scope: fx.scope.clone(),
+            carry: Carry::Lease(fx.epoch),
+            transfer_src: None,
+        }];
+        let marker = crate::do_snapshot::sibling_replay_pending_file(&fx.scope);
+        crate::do_snapshot::mark_replay_pending(
+            &fx.scope,
+            crate::do_snapshot::ReplayPending {
+                snap_epoch: fx.epoch.0,
+                snap_seq: 42,
+                writer_epoch: fx.epoch.0,
+            },
+        )
+        .unwrap();
+        // A dangling symlink named `*-wal`: opening it fails, so the
+        // frame probe cannot decide whether the dir is live.
+        std::os::unix::fs::symlink(
+            fx.scope.class_dir.join("missing-wal-target"),
+            fx.scope.class_dir.join("obj1.sqlite-wal"),
+        )
+        .unwrap();
+
+        let out = run(&b1_deps(&fx, cfg(4)), &ins);
+        match &out[0].result {
+            Err(PipeFail::Restore(detail)) => assert!(
+                detail.contains("wal frame probe"),
+                "must fail at the frame probe, not elsewhere: {detail}"
+            ),
+            other => panic!("unreadable -wal must fail closed: {other:?}"),
+        }
+        assert!(marker.exists(), "marker kept for the retry");
+    }
+
     /// MIG-17-r3 (B1b): a marker that cannot be durably written is a
     /// typed fail-closed error — the restore must NOT proceed into a
     /// product dir. The marker path pre-created as a DIRECTORY makes
@@ -2251,6 +2818,178 @@ mod tests {
         );
         let db = fx.scope.class_dir.join("obj1.sqlite");
         assert_eq!(get_val(&db, "b").as_deref(), Some("2"));
+    }
+
+    /// Two-stem variant of [`b1_fixture`]: the baseline image (seq 42)
+    /// holds row 'a' for `obj1` and `obj2`, and the post-baseline tail
+    /// holds row 'b' for each. The stems replay in `obj1`, `obj2`
+    /// order, so a failure on `obj2` leaves `obj1` already applied.
+    fn b1_two_stem_fixture(tag: &str) -> B1Fx {
+        let dir = pipe_dir(tag);
+        let tenant_dir = dir.join("do-t");
+        let ck = "f".repeat(64);
+        let class_dir = tenant_dir.join("w").join(&ck);
+        std::fs::create_dir_all(&class_dir).unwrap();
+        let conn1 = mk_db(&class_dir, "obj1");
+        put(&conn1, "a", "1");
+        let conn2 = mk_db(&class_dir, "obj2");
+        put(&conn2, "a", "1");
+        let store = std::sync::Arc::new(of_objstore::MemoryStore::new());
+        let dyn_store: std::sync::Arc<dyn ObjectStore> = store.clone();
+        let placement = crate::do_placement_store::ManifestDoPlacement::new(
+            dyn_store.clone(),
+            "cell-a",
+            60_000,
+            1_000,
+        );
+        let wal = crate::do_wal::DoWalReplicator::new(
+            wal_cfg(),
+            dyn_store.clone(),
+            dir.join("wtmp"),
+            std::sync::Arc::new(|| 1_000_000u64),
+        );
+        let scope = PlacementScope {
+            tenant: "t".into(),
+            worker: "w".into(),
+            class_key: ck.clone(),
+            class_dir: class_dir.clone(),
+        };
+        let epoch = placement.acquire(&scope).unwrap().epoch;
+        wal.start(&scope, epoch.0, 0);
+        wal.tick(&ck);
+        wal.on_snapshot_begin(&ck, 42);
+        crate::do_snapshot::upload_snapshot(
+            &dyn_store,
+            &placement,
+            &scope,
+            epoch,
+            42,
+            &dir.join("snap-tmp"),
+            crate::do_placement_store::SnapKind::Periodic,
+            Some(&|| wal.on_snapshot_image_taken(&ck, 42)),
+        )
+        .unwrap();
+        wal.on_snapshot_committed(&ck, 42);
+        put(&conn1, "b", "2");
+        put(&conn2, "b", "2");
+        wal.tick(&ck);
+        wal.tick(&ck);
+        placement.claim_writer(&scope, epoch).unwrap();
+        conn1.close().ok();
+        conn2.close().ok();
+        // The "new cell" starts empty — the pipeline restores the
+        // baseline and must replay BOTH committed tails on top of it.
+        std::fs::remove_dir_all(&class_dir).unwrap();
+        B1Fx {
+            tenant_dir,
+            scope,
+            epoch,
+            store,
+            dyn_store,
+            placement,
+            wal,
+        }
+    }
+
+    /// Multi-stem replay is applied stem by stem. A failure on the
+    /// SECOND stem (a corrupt chain) must leave the replay-pending
+    /// marker in place after the first stem has already been applied,
+    /// and the retry must converge to the complete state: every row
+    /// exactly once, every db `integrity_check`-clean, marker cleared.
+    #[test]
+    fn mig17_two_stem_replay_failure_keeps_marker_and_retry_converges() {
+        let fx = b1_two_stem_fixture("b1-two-stem");
+        let ins = vec![PipeIn {
+            scope: fx.scope.clone(),
+            carry: Carry::Lease(fx.epoch),
+            transfer_src: None,
+        }];
+        // Corrupt ONLY obj2's post-baseline chain: obj1 replays first
+        // and lands, object2's frame pages fail the post-apply check.
+        let seg_key = fx
+            .store
+            .keys()
+            .into_iter()
+            .find(|k| {
+                k.contains("/wal/obj2/") && k.contains("/000000000000002a/") && k.ends_with(".seg")
+            })
+            .expect("fixture emitted an obj2 chain seg");
+        let orig = of_objstore::block_on_store(fx.store.get(&seg_key))
+            .unwrap()
+            .unwrap()
+            .body;
+        let mut seg = of_sql::seg::decode(&orig).unwrap();
+        assert!(!seg.frames.is_empty());
+        for f in &mut seg.frames {
+            for b in f.data.iter_mut().take(64) {
+                *b = 0xAA;
+            }
+        }
+        fx.store.corrupt(&seg_key, of_sql::seg::encode(&seg));
+
+        let out1 = run(&b1_deps(&fx, cfg(4)), &ins);
+        assert!(
+            matches!(out1[0].result, Err(PipeFail::Restore(_))),
+            "rejected stem ⇒ restore failure, not a clean restore: {:?}",
+            out1[0].result
+        );
+        assert!(
+            crate::do_snapshot::sibling_replay_pending_file(&fx.scope).exists(),
+            "marker kept: the retry must replay the full multi-stem set"
+        );
+        let db1 = fx.scope.class_dir.join("obj1.sqlite");
+        let db2 = fx.scope.class_dir.join("obj2.sqlite");
+        // obj1 was applied before obj2 failed (stems replay in name
+        // order); obj2's rejected chain is never partially installed.
+        assert_eq!(get_val(&db1, "a").as_deref(), Some("1"));
+        assert_eq!(
+            get_val(&db1, "b").as_deref(),
+            Some("2"),
+            "the first stem's chain landed before the second failed"
+        );
+        assert_eq!(get_val(&db2, "a").as_deref(), Some("1"));
+        assert_eq!(
+            get_val(&db2, "b"),
+            None,
+            "the rejected stem is served from the baseline only"
+        );
+
+        // Repair the chain and retry: the marker forces replay over
+        // the partially-replayed dir, and re-applying obj1's frames
+        // must be idempotent (no duplicate rows) with healthy pages.
+        fx.store.corrupt(&seg_key, orig);
+        let out2 = run(&b1_deps(&fx, cfg(4)), &ins);
+        assert!(out2[0].result.is_ok(), "retry: {:?}", out2[0].result);
+        assert!(
+            !crate::do_snapshot::sibling_replay_pending_file(&fx.scope).exists(),
+            "marker cleared after the successful multi-stem replay"
+        );
+        for db in [&db1, &db2] {
+            assert_eq!(get_val(db, "a").as_deref(), Some("1"), "{}", db.display());
+            assert_eq!(
+                get_val(db, "b").as_deref(),
+                Some("2"),
+                "{}: repaired chain adopted",
+                db.display()
+            );
+            let c = rusqlite::Connection::open(db).unwrap();
+            let rows: i64 = c
+                .query_row("SELECT COUNT(*) FROM t", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(
+                rows,
+                2,
+                "{}: no duplicate rows after replay retry",
+                db.display()
+            );
+            assert_eq!(
+                c.query_row("PRAGMA integrity_check", [], |r| r.get::<_, String>(0))
+                    .unwrap(),
+                "ok",
+                "{}: integrity_check after replay retry",
+                db.display()
+            );
+        }
     }
 
     /// Store wrapper: forwards to `MemoryStore`; `get` panics once the
@@ -3037,6 +3776,354 @@ mod tests {
             !crate::do_snapshot::sibling_replay_pending_file(&fx.scope).exists(),
             "replay finished, marker cleared"
         );
+    }
+
+    // ============ issue #454: undeploy during the switch pipeline ============
+
+    #[derive(Default)]
+    struct GateState {
+        armed: bool,
+        hit: bool,
+        released: bool,
+    }
+
+    /// `ObjectStore` decorator that pauses ONE read whose key contains
+    /// `needle`, so a test can land an undeploy (worker/tenant dir +
+    /// object-prefix delete) at that exact pipeline stage. The gate
+    /// fires BEFORE the read is delegated: the stage's next store
+    /// round trip is the first to observe the purge, the interleaving
+    /// an external delete produces while a stage is running.
+    struct GateStore {
+        inner: std::sync::Arc<dyn ObjectStore>,
+        needle: &'static str,
+        state: Mutex<GateState>,
+        cvar: std::sync::Condvar,
+    }
+
+    impl GateStore {
+        fn new(inner: std::sync::Arc<dyn ObjectStore>, needle: &'static str) -> Self {
+            Self {
+                inner,
+                needle,
+                state: Mutex::new(GateState {
+                    armed: true,
+                    ..Default::default()
+                }),
+                cvar: std::sync::Condvar::new(),
+            }
+        }
+
+        fn gate(&self, key: &str) {
+            if !key.contains(self.needle) {
+                return;
+            }
+            let mut st = self.state.lock().unwrap();
+            if !st.armed {
+                return;
+            }
+            st.armed = false;
+            st.hit = true;
+            self.cvar.notify_all();
+            while !st.released {
+                st = self.cvar.wait(st).unwrap();
+            }
+        }
+
+        fn wait_hit(&self) {
+            let mut st = self.state.lock().unwrap();
+            while !st.hit {
+                st = self.cvar.wait(st).unwrap();
+            }
+        }
+
+        fn release(&self) {
+            self.state.lock().unwrap().released = true;
+            self.cvar.notify_all();
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl ObjectStore for GateStore {
+        async fn get(
+            &self,
+            key: &str,
+        ) -> Result<Option<of_objstore::StoredObject>, of_objstore::StoreError> {
+            self.gate(key);
+            self.inner.get(key).await
+        }
+        async fn head(
+            &self,
+            key: &str,
+        ) -> Result<Option<of_objstore::ObjectMeta>, of_objstore::StoreError> {
+            self.inner.head(key).await
+        }
+        async fn put_if_none_match(
+            &self,
+            key: &str,
+            body: &[u8],
+        ) -> Result<String, of_objstore::StoreError> {
+            self.inner.put_if_none_match(key, body).await
+        }
+        async fn put_if_match(
+            &self,
+            key: &str,
+            expected: &str,
+            body: &[u8],
+        ) -> Result<String, of_objstore::StoreError> {
+            self.inner.put_if_match(key, expected, body).await
+        }
+        async fn put(&self, key: &str, body: &[u8]) -> Result<String, of_objstore::StoreError> {
+            self.inner.put(key, body).await
+        }
+        async fn list(
+            &self,
+            prefix: &str,
+        ) -> Result<of_objstore::ListPage, of_objstore::StoreError> {
+            self.inner.list(prefix).await
+        }
+        async fn delete(&self, key: &str) -> Result<(), of_objstore::StoreError> {
+            self.inner.delete(key).await
+        }
+    }
+
+    /// A whole-worker undeploy as the host/actor cleanup performs it:
+    /// the worker's DO dir (class dirs + stage/backup/replay/lease
+    /// siblings) is purged, and every object under the class prefix is
+    /// deleted. The placement record lives under that same prefix, so
+    /// the purge removes it too — exactly what `cleanup_class_objects`
+    /// (behind the ledger's foreign/reserved-holder guard) does.
+    fn simulate_worker_undeploy(fx: &B1Fx) {
+        let worker_dir = fx.tenant_dir.join(fx.scope.worker.as_str());
+        let _ = std::fs::remove_dir_all(&worker_dir);
+        crate::do_snapshot::cleanup_class_objects(&fx.dyn_store, &fx.scope.class_key, 10_000)
+            .expect("object purge");
+        assert!(
+            fx.store
+                .keys()
+                .iter()
+                .all(|k| !k.starts_with(&format!("do/{}/", fx.scope.class_key))),
+            "object prefix fully purged"
+        );
+    }
+
+    /// Placement delegate that counts fences — the lease-ordering
+    /// observation port ("the purge never fences; the caller releases
+    /// the partial set only after the pipeline returned").
+    struct CountingPlacement<'a> {
+        inner: &'a crate::do_placement_store::ManifestDoPlacement,
+        fences: AtomicUsize,
+    }
+
+    impl DoPlacement for CountingPlacement<'_> {
+        fn authoritative(&self) -> bool {
+            true
+        }
+        fn acquire(&self, s: &PlacementScope) -> Result<PlacementLease, PlacementError> {
+            self.inner.acquire(s)
+        }
+        fn reaffirm(
+            &self,
+            s: &PlacementScope,
+            expected: PlacementEpoch,
+        ) -> Result<PlacementLease, PlacementError> {
+            self.inner.reaffirm(s, expected)
+        }
+        fn renew(&self, s: &PlacementScope, e: PlacementEpoch) -> Result<u64, PlacementError> {
+            self.inner.renew(s, e)
+        }
+        fn fence(&self, s: &PlacementScope, e: PlacementEpoch) -> Result<(), PlacementError> {
+            self.fences.fetch_add(1, Ordering::SeqCst);
+            self.inner.fence(s, e)
+        }
+        fn claim_writer(
+            &self,
+            s: &PlacementScope,
+            e: PlacementEpoch,
+        ) -> Result<(), PlacementError> {
+            self.inner.claim_writer(s, e)
+        }
+    }
+
+    fn lease_entries(outcomes: &[PipeOutcome]) -> Vec<DoLeaseEntry> {
+        outcomes
+            .iter()
+            .filter_map(|o| {
+                o.acquired.as_ref().map(|l| DoLeaseEntry {
+                    scope: o.scope.clone(),
+                    epoch: l.epoch,
+                    expires_at_ms: l.expires_at_ms,
+                })
+            })
+            .collect()
+    }
+
+    /// Undeploy landing in the RESTORE stage: the worker dir and every
+    /// snapshot object disappear while the pipeline is downloading the
+    /// baseline. The class fails closed with a typed restore error,
+    /// never placing a dir after the purge, and leaves no stage,
+    /// backup, epoch or replay-marker sibling behind. The placement
+    /// record is purged with the class objects; the pipeline still
+    /// reports the lease it took, so the caller's partial release set
+    /// stays complete and fences only after the pipeline returned.
+    #[test]
+    fn undeploy_during_restore_aborts_without_recreating_the_dir() {
+        let fx = b1_fixture("ud-restore");
+        assert!(!fx.scope.class_dir.exists(), "new-cell shape: dir gone");
+        let gate = std::sync::Arc::new(GateStore::new(fx.dyn_store.clone(), "/files/"));
+        let gate_store: std::sync::Arc<dyn ObjectStore> = gate.clone();
+        let tenant_dir = &fx.tenant_dir;
+        let placement = CountingPlacement {
+            inner: &fx.placement,
+            fences: AtomicUsize::new(0),
+        };
+        let wal = &fx.wal;
+        let ins = vec![PipeIn {
+            scope: fx.scope.clone(),
+            carry: Carry::Lease(fx.epoch),
+            transfer_src: None,
+        }];
+        let outcomes = std::thread::scope(|s| {
+            let pipeline = s.spawn(|| {
+                let deps = PipeDeps {
+                    tenant: "t",
+                    tenant_dir,
+                    placement: &placement,
+                    snap: Some(SnapView {
+                        store: &gate_store,
+                        placement: &fx.placement,
+                        wal: Some(wal),
+                    }),
+                    cfg: cfg(4),
+                    t0: Instant::now(),
+                };
+                run(&deps, &ins)
+            });
+            gate.wait_hit();
+            // Undeploy arrives while the restore stage is downloading
+            // the baseline: dirs and objects are purged under it.
+            simulate_worker_undeploy(&fx);
+            gate.release();
+            pipeline.join().expect("pipeline must not panic")
+        });
+        let err = outcomes[0].result.as_ref().expect_err("fail closed");
+        assert_eq!(err.stage(), FailStage::Restore, "typed restore failure");
+        // No restore product was placed into the purged dir, and none
+        // of the stage/backup/epoch/replay-marker siblings survived.
+        let worker_dir = fx.tenant_dir.join(fx.scope.worker.as_str());
+        assert!(
+            !fx.scope.class_dir.exists(),
+            "restore must not recreate a purged class dir"
+        );
+        assert!(
+            !worker_dir.exists(),
+            "no worker-dir leftovers: {worker_dir:?}"
+        );
+        assert!(!sib(&fx, ".restore-tmp").exists());
+        assert!(!sib(&fx, ".replaced-bak").exists());
+        assert!(!sib(&fx, ".epoch").exists());
+        assert!(!crate::do_snapshot::sibling_replay_pending_file(&fx.scope).exists());
+        // The purge never fences a lease: the release stays with the
+        // caller and lands only AFTER the pipeline (the "process")
+        // returned.
+        assert_eq!(
+            placement.fences.load(Ordering::SeqCst),
+            0,
+            "undeploy itself never fences the lease"
+        );
+        release_all(
+            &placement,
+            "t",
+            &lease_entries(&outcomes),
+            cfg(4).concurrency,
+        );
+        assert_eq!(
+            placement.fences.load(Ordering::SeqCst),
+            1,
+            "caller fences the partial set after the pipeline ends"
+        );
+        let _ = std::fs::remove_dir_all(fx.tenant_dir.parent().unwrap());
+    }
+
+    /// Undeploy landing in the REPLAY stage: the baseline already
+    /// restored, the WAL tail is being fetched when the worker dir and
+    /// every object are purged. The replay fails closed (typed restore
+    /// error), the restored dir is NOT written back into a purged
+    /// worker, and no stage/backup/epoch/replay-marker sibling is left.
+    #[test]
+    fn undeploy_during_replay_aborts_without_leftovers() {
+        let fx = b1_fixture("ud-replay");
+        assert!(!fx.scope.class_dir.exists(), "new-cell shape: dir gone");
+        let gate = std::sync::Arc::new(GateStore::new(fx.dyn_store.clone(), "/wal/"));
+        let gate_store: std::sync::Arc<dyn ObjectStore> = gate.clone();
+        let tenant_dir = &fx.tenant_dir;
+        let placement = CountingPlacement {
+            inner: &fx.placement,
+            fences: AtomicUsize::new(0),
+        };
+        let wal = &fx.wal;
+        let ins = vec![PipeIn {
+            scope: fx.scope.clone(),
+            carry: Carry::Lease(fx.epoch),
+            transfer_src: None,
+        }];
+        let outcomes = std::thread::scope(|s| {
+            let pipeline = s.spawn(|| {
+                let deps = PipeDeps {
+                    tenant: "t",
+                    tenant_dir,
+                    placement: &placement,
+                    snap: Some(SnapView {
+                        store: &gate_store,
+                        placement: &fx.placement,
+                        wal: Some(wal),
+                    }),
+                    cfg: cfg(4),
+                    t0: Instant::now(),
+                };
+                run(&deps, &ins)
+            });
+            gate.wait_hit();
+            simulate_worker_undeploy(&fx);
+            gate.release();
+            pipeline.join().expect("pipeline must not panic")
+        });
+        let err = outcomes[0].result.as_ref().expect_err("fail closed");
+        assert_eq!(err.stage(), FailStage::Restore, "typed restore failure");
+        let worker_dir = fx.tenant_dir.join(fx.scope.worker.as_str());
+        assert!(
+            !fx.scope.class_dir.exists(),
+            "replay must not recreate a purged class dir"
+        );
+        assert!(
+            !worker_dir.exists(),
+            "no worker-dir leftovers: {worker_dir:?}"
+        );
+        assert!(
+            !crate::do_snapshot::sibling_replay_pending_file(&fx.scope).exists(),
+            "no replay-pending marker left behind"
+        );
+        assert!(!sib(&fx, ".restore-tmp").exists());
+        assert!(!sib(&fx, ".replaced-bak").exists());
+        assert!(!sib(&fx, ".epoch").exists());
+        // Same lease ordering as the restore case: the purge never
+        // fences; the caller releases after the pipeline returned.
+        assert_eq!(
+            placement.fences.load(Ordering::SeqCst),
+            0,
+            "undeploy itself never fences the lease"
+        );
+        release_all(
+            &placement,
+            "t",
+            &lease_entries(&outcomes),
+            cfg(4).concurrency,
+        );
+        assert_eq!(
+            placement.fences.load(Ordering::SeqCst),
+            1,
+            "caller fences the partial set after the pipeline ends"
+        );
+        let _ = std::fs::remove_dir_all(fx.tenant_dir.parent().unwrap());
     }
 
     /// #439: two concurrent `run`s on the SAME scope must not both

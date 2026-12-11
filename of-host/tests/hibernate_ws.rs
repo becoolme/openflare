@@ -154,7 +154,7 @@ async fn ws_session_pins_tenant_resident() {
     assert_ne!(
         env.rt.state(),
         TenantState::Hibernated,
-"an open websocket session pins the tenant resident"
+        "an open websocket session pins the tenant resident"
     );
 
     // Once the client is gone the guard releases and the tenant may sleep.
@@ -163,4 +163,3 @@ async fn ws_session_pins_tenant_resident() {
 
     stop(env).await;
 }
-

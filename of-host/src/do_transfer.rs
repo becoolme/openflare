@@ -61,27 +61,37 @@ pub fn quarantine_age_ms(worker_dir: &Path, quarantine_name: &str, now_ms: u64) 
 
 /// Class-owned sibling entries that must move WITH the class dir —
 /// `crate::do_placement::LEASE_FILE_SUFFIXES` is the fixed-suffix part
-/// of the name contract the sweep maps through. Rotated backup
-/// generations have variable file names, so they are discovered by
-/// their exact `<key>.replaced-bak.` prefix as well.
+/// of the name contract the sweep maps through (including the fixed
+/// wal-replay stage suffix, #418). Rotated backup generations and
+/// legacy per-stem wal-replay stage dirs have variable file names, so
+/// they are discovered by their exact `<key>.replaced-bak.` /
+/// `<key>.wal-replay-{stem}-tmp` shapes as well.
 pub fn sibling_paths(worker_dir: &Path, class_key: &str) -> Vec<PathBuf> {
     let mut out: Vec<PathBuf> = crate::do_placement::LEASE_FILE_SUFFIXES
         .iter()
         .map(|s| worker_dir.join(format!("{class_key}{s}")))
         .collect();
     let rotated_prefix = format!("{class_key}{}.", crate::do_placement::REPLACED_BAK_SUFFIX);
+    let legacy_stage_prefix = format!(
+        "{class_key}{}",
+        crate::do_placement::WAL_REPLAY_STAGE_LEGACY_INFIX
+    );
+    let legacy_stage_suffix = crate::do_placement::WAL_REPLAY_STAGE_LEGACY_SUFFIX;
     if let Ok(entries) = std::fs::read_dir(worker_dir) {
-        let mut rotated: Vec<PathBuf> = entries
+        let mut discovered: Vec<PathBuf> = entries
             .flatten()
             .filter(|e| {
-                e.file_name()
-                    .to_str()
-                    .is_some_and(|name| name.starts_with(&rotated_prefix))
+                e.file_name().to_str().is_some_and(|name| {
+                    name.starts_with(&rotated_prefix)
+                        || (name.starts_with(&legacy_stage_prefix)
+                            && name.ends_with(legacy_stage_suffix)
+                            && name.len() > legacy_stage_prefix.len() + legacy_stage_suffix.len())
+                })
             })
             .map(|e| e.path())
             .collect();
-        rotated.sort();
-        out.extend(rotated);
+        discovered.sort();
+        out.extend(discovered);
     }
     out
 }
@@ -89,12 +99,12 @@ pub fn sibling_paths(worker_dir: &Path, class_key: &str) -> Vec<PathBuf> {
 /// Non-empty-dir probe shared with the launch handoff gate. A dir
 /// holding ONLY inert sidecars (see
 /// `crate::do_snapshot::is_inert_sidecar_file` — a lone `-shm`
-/// remnant or a header-only `-wal`) counts as empty: those files
-/// carry no committed data, so they must neither win over a real
-/// source dir (dst-wins quarantine) nor gate out a restore/replay
-/// retry. Only top-level entries are judged — a subdirectory is
-/// always data (conservative). An unenumerable dir is non-empty
-/// (fail closed).
+/// remnant or a `-wal` holding no complete frame) counts as empty:
+/// those files carry no committed data, so they must neither win over
+/// a real source dir (dst-wins quarantine) nor gate out a
+/// restore/replay retry. Only top-level entries are judged — a
+/// subdirectory is always data (conservative). An unenumerable dir is
+/// non-empty (fail closed).
 pub fn dir_nonempty(dir: &Path) -> bool {
     if !dir.is_dir() {
         return false;
