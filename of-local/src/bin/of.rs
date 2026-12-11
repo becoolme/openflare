@@ -14,12 +14,14 @@ use of_local::cli::k2::cmd_k2;
 use of_local::cli::output::print_json;
 use of_local::cli::pg::cmd_pg;
 use of_local::cli::plane::{
-    cell_op_wait_ms, load_plane_config, plane_config_path, plane_context, resource_list,
-    selected_plane_profile, wait_plane_op, INVALID_CREDENTIAL_HINT,
+    cell_op_wait_ms, load_plane_config, plane_config_path, plane_context, plane_worker_base,
+    plane_worker_name, resource_list, selected_plane_profile, wait_plane_op,
+    INVALID_CREDENTIAL_HINT,
 };
 use of_local::cli::secrets_store::cmd_secrets_store;
 use of_local::cli::vectorize::cmd_vectorize;
 use of_local::cli::wfop::cmd_wfop_plane;
+use of_local::cli::worker_lifecycle::{cmd_rollback_plane, cmd_versions_plane};
 use of_local::cli::workflows::cmd_workflows_plane;
 use of_local::{InitParams, LocalError, OfLocal};
 use std::io::{Read, Write};
@@ -8235,48 +8237,6 @@ async fn cmd_logs_plane(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
-async fn plane_worker_base(
-    args: &[String],
-) -> Result<(of_local::plane::PlaneClient, String), String> {
-    let worker = plane_worker_name(args)?;
-    let (client, cell, team) = plane_context(args).await?;
-    Ok((
-        client,
-        format!(
-            "/api/v1/cells/{cell}/teams/{team}/workers/{}",
-            of_local::plane::id_segment(&worker)?
-        ),
-    ))
-}
-
-async fn cmd_versions_plane(args: &[String]) -> Result<(), String> {
-    let (client, base) = plane_worker_base(args).await?;
-    print_json(&client.get(&format!("{base}/versions")).await?);
-    Ok(())
-}
-
-async fn cmd_rollback_plane(args: &[String]) -> Result<(), String> {
-    let pos = positional(args);
-    if pos.len() != 1 {
-        return Err(
-            "control-plane rollback requires exactly one version_id positional argument".into(),
-        );
-    }
-    let version = &pos[0];
-    let (client, base) = plane_worker_base(args).await?;
-    let out = client
-        .post(
-            &format!(
-                "{base}/versions/{}/activate",
-                of_local::plane::id_segment(version)?
-            ),
-            serde_json::json!({}),
-        )
-        .await?;
-    print_json(&out);
-    Ok(())
-}
-
 async fn cmd_hostnames_plane(args: &[String], sub: &str) -> Result<(), String> {
     let (client, base) = plane_worker_base(args).await?;
     let pos = positional(args);
@@ -8356,14 +8316,6 @@ async fn cmd_hostnames(args: &[String]) -> Result<(), String> {
         }
         _ => Err("hostnames add|rm|ls".into()),
     }
-}
-
-fn plane_worker_name(args: &[String]) -> Result<String, String> {
-    let worker = arg(args, "--worker")
-        .or_else(|| arg(args, "--name"))
-        .ok_or("control-plane secret commands require --worker <name> (or --name <name>)")?;
-    of_local::plane::valid_plane_id("worker name", worker)?;
-    Ok(worker.to_string())
 }
 
 fn plane_secret_key(args: &[String]) -> Result<String, String> {
