@@ -2098,6 +2098,178 @@ mod tests {
         assert_eq!(get_val(&db, "b").as_deref(), Some("2"));
     }
 
+    /// Two-stem variant of [`b1_fixture`]: the baseline image (seq 42)
+    /// holds row 'a' for `obj1` and `obj2`, and the post-baseline tail
+    /// holds row 'b' for each. The stems replay in `obj1`, `obj2`
+    /// order, so a failure on `obj2` leaves `obj1` already applied.
+    fn b1_two_stem_fixture(tag: &str) -> B1Fx {
+        let dir = pipe_dir(tag);
+        let tenant_dir = dir.join("do-t");
+        let ck = "f".repeat(64);
+        let class_dir = tenant_dir.join("w").join(&ck);
+        std::fs::create_dir_all(&class_dir).unwrap();
+        let conn1 = mk_db(&class_dir, "obj1");
+        put(&conn1, "a", "1");
+        let conn2 = mk_db(&class_dir, "obj2");
+        put(&conn2, "a", "1");
+        let store = std::sync::Arc::new(of_objstore::MemoryStore::new());
+        let dyn_store: std::sync::Arc<dyn ObjectStore> = store.clone();
+        let placement = crate::do_placement_store::ManifestDoPlacement::new(
+            dyn_store.clone(),
+            "cell-a",
+            60_000,
+            1_000,
+        );
+        let wal = crate::do_wal::DoWalReplicator::new(
+            wal_cfg(),
+            dyn_store.clone(),
+            dir.join("wtmp"),
+            std::sync::Arc::new(|| 1_000_000u64),
+        );
+        let scope = PlacementScope {
+            tenant: "t".into(),
+            worker: "w".into(),
+            class_key: ck.clone(),
+            class_dir: class_dir.clone(),
+        };
+        let epoch = placement.acquire(&scope).unwrap().epoch;
+        wal.start(&scope, epoch.0, 0);
+        wal.tick(&ck);
+        wal.on_snapshot_begin(&ck, 42);
+        crate::do_snapshot::upload_snapshot(
+            &dyn_store,
+            &placement,
+            &scope,
+            epoch,
+            42,
+            &dir.join("snap-tmp"),
+            crate::do_placement_store::SnapKind::Periodic,
+            Some(&|| wal.on_snapshot_image_taken(&ck, 42)),
+        )
+        .unwrap();
+        wal.on_snapshot_committed(&ck, 42);
+        put(&conn1, "b", "2");
+        put(&conn2, "b", "2");
+        wal.tick(&ck);
+        wal.tick(&ck);
+        placement.claim_writer(&scope, epoch).unwrap();
+        conn1.close().ok();
+        conn2.close().ok();
+        // The "new cell" starts empty — the pipeline restores the
+        // baseline and must replay BOTH committed tails on top of it.
+        std::fs::remove_dir_all(&class_dir).unwrap();
+        B1Fx {
+            tenant_dir,
+            scope,
+            epoch,
+            store,
+            dyn_store,
+            placement,
+            wal,
+        }
+    }
+
+    /// Multi-stem replay is applied stem by stem. A failure on the
+    /// SECOND stem (a corrupt chain) must leave the replay-pending
+    /// marker in place after the first stem has already been applied,
+    /// and the retry must converge to the complete state: every row
+    /// exactly once, every db `integrity_check`-clean, marker cleared.
+    #[test]
+    fn mig17_two_stem_replay_failure_keeps_marker_and_retry_converges() {
+        let fx = b1_two_stem_fixture("b1-two-stem");
+        let ins = vec![PipeIn {
+            scope: fx.scope.clone(),
+            carry: Carry::Lease(fx.epoch),
+            transfer_src: None,
+        }];
+        // Corrupt ONLY obj2's post-baseline chain: obj1 replays first
+        // and lands, object2's frame pages fail the post-apply check.
+        let seg_key = fx
+            .store
+            .keys()
+            .into_iter()
+            .find(|k| {
+                k.contains("/wal/obj2/") && k.contains("/000000000000002a/") && k.ends_with(".seg")
+            })
+            .expect("fixture emitted an obj2 chain seg");
+        let orig = of_objstore::block_on_store(fx.store.get(&seg_key))
+            .unwrap()
+            .unwrap()
+            .body;
+        let mut seg = of_sql::seg::decode(&orig).unwrap();
+        assert!(!seg.frames.is_empty());
+        for f in &mut seg.frames {
+            for b in f.data.iter_mut().take(64) {
+                *b = 0xAA;
+            }
+        }
+        fx.store.corrupt(&seg_key, of_sql::seg::encode(&seg));
+
+        let out1 = run(&b1_deps(&fx, cfg(4)), &ins);
+        assert!(
+            matches!(out1[0].result, Err(PipeFail::Restore(_))),
+            "rejected stem ⇒ restore failure, not a clean restore: {:?}",
+            out1[0].result
+        );
+        assert!(
+            crate::do_snapshot::sibling_replay_pending_file(&fx.scope).exists(),
+            "marker kept: the retry must replay the full multi-stem set"
+        );
+        let db1 = fx.scope.class_dir.join("obj1.sqlite");
+        let db2 = fx.scope.class_dir.join("obj2.sqlite");
+        // obj1 was applied before obj2 failed (stems replay in name
+        // order); obj2's rejected chain is never partially installed.
+        assert_eq!(get_val(&db1, "a").as_deref(), Some("1"));
+        assert_eq!(
+            get_val(&db1, "b").as_deref(),
+            Some("2"),
+            "the first stem's chain landed before the second failed"
+        );
+        assert_eq!(get_val(&db2, "a").as_deref(), Some("1"));
+        assert_eq!(
+            get_val(&db2, "b"),
+            None,
+            "the rejected stem is served from the baseline only"
+        );
+
+        // Repair the chain and retry: the marker forces replay over
+        // the partially-replayed dir, and re-applying obj1's frames
+        // must be idempotent (no duplicate rows) with healthy pages.
+        fx.store.corrupt(&seg_key, orig);
+        let out2 = run(&b1_deps(&fx, cfg(4)), &ins);
+        assert!(out2[0].result.is_ok(), "retry: {:?}", out2[0].result);
+        assert!(
+            !crate::do_snapshot::sibling_replay_pending_file(&fx.scope).exists(),
+            "marker cleared after the successful multi-stem replay"
+        );
+        for db in [&db1, &db2] {
+            assert_eq!(get_val(db, "a").as_deref(), Some("1"), "{}", db.display());
+            assert_eq!(
+                get_val(db, "b").as_deref(),
+                Some("2"),
+                "{}: repaired chain adopted",
+                db.display()
+            );
+            let c = rusqlite::Connection::open(db).unwrap();
+            let rows: i64 = c
+                .query_row("SELECT COUNT(*) FROM t", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(
+                rows,
+                2,
+                "{}: no duplicate rows after replay retry",
+                db.display()
+            );
+            assert_eq!(
+                c.query_row("PRAGMA integrity_check", [], |r| r.get::<_, String>(0))
+                    .unwrap(),
+                "ok",
+                "{}: integrity_check after replay retry",
+                db.display()
+            );
+        }
+    }
+
     /// Store wrapper: forwards to `MemoryStore`; `get` panics once the
     /// per-key call count reaches `panic_at` — used to fault the
     /// record read AFTER acquire/reaffirm (B2 panic-leak path).
