@@ -183,6 +183,127 @@ async fn kv_filesystem_failure_maps_typed() {
     std::fs::set_permissions(&kv_root, std::fs::Permissions::from_mode(0o700)).unwrap();
 }
 
+/// Soak scale: `OF_SOAK_OPS` overrides the default iteration count
+/// (clamped by the caller to its meaningful range).
+fn soak_ops(default: usize) -> usize {
+    std::env::var("OF_SOAK_OPS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(default)
+}
+
+/// Count entry files under the KV root (one file per key, flat layout).
+fn kv_entry_file_count(root: &std::path::Path) -> usize {
+    let mut count = 0;
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                stack.push(path);
+            } else {
+                count += 1;
+            }
+        }
+    }
+    count
+}
+
+/// Growth soak (#402, KV churn bound): repeated put/overwrite/delete
+/// rounds over the same key set must return the on-disk entry-file count
+/// to baseline after every round -- churn must not accumulate files.
+/// Expired entries are sampled separately: they already read and list as
+/// absent, but reclaiming their files is not yet bounded (tracked in
+/// docs/soak.md), so the expired file count is reported, not asserted.
+#[tokio::test]
+#[ignore = "soak growth test; run with --ignored via scripts/soak.sh"]
+async fn growth_soak_kv_fs_churn_returns_to_baseline() {
+    let keys_per_round = soak_ops(200).clamp(50, 5_000);
+    let dir = root();
+    let kv_root = dir.path().join("kv");
+    let p = FsKvProvider::new(kv_root.clone()).unwrap();
+    let c = ctx(TENANT, NS_ID);
+    let opt = KvPutOptions {
+        expires_at_ms: None,
+        metadata_json: None,
+    };
+    let key = |i: usize| format!("soak-key-{i:05}");
+
+    for round in 0..3u32 {
+        for i in 0..keys_per_round {
+            p.put(&c, key(i).as_bytes(), b"v1", &opt).await.unwrap();
+        }
+        // Overwriting the same set replaces files, never adds new ones.
+        for i in 0..keys_per_round {
+            p.put(&c, key(i).as_bytes(), b"v2-longer", &opt)
+                .await
+                .unwrap();
+        }
+        assert_eq!(
+            kv_entry_file_count(&kv_root),
+            keys_per_round,
+            "round {round}: overwrite grew the file count"
+        );
+        let page = p.list(&c, "", None, 1_000).await.unwrap();
+        // keys_per_round may exceed one page at large soak scales; the
+        // first page must still be full and complete only at the end.
+        assert_eq!(page.rows.len(), keys_per_round.min(1_000));
+        for i in 0..keys_per_round {
+            p.delete(&c, key(i).as_bytes()).await.unwrap();
+        }
+        let files = kv_entry_file_count(&kv_root);
+        assert_eq!(
+            files, 0,
+            "round {round}: delete churn left {files} files behind"
+        );
+        println!(
+            "OF_SOAK_SAMPLE {{\"metric\":\"of_provider_kv_files_after_delete_churn\",\"value\":{files},\"max\":0,\"round\":{round},\"constant\":true,\"max_growth\":0}}"
+        );
+    }
+
+    // Expired entries: reads and lists already treat them as absent.
+    let expired = KvPutOptions {
+        expires_at_ms: Some(chrono::Utc::now().timestamp_millis() - 1_000),
+        metadata_json: None,
+    };
+    let expired_count = keys_per_round / 2;
+    for i in 0..expired_count {
+        p.put(
+            &c,
+            format!("soak-expired-{i:05}").as_bytes(),
+            b"x",
+            &expired,
+        )
+        .await
+        .unwrap();
+    }
+    assert!(
+        p.get(&c, b"soak-expired-00000").await.unwrap().is_none(),
+        "expired entry must read as absent"
+    );
+    let page = p.list(&c, "", None, 1_000).await.unwrap();
+    assert!(page.rows.is_empty(), "expired entries must not list");
+    assert!(page.complete);
+    let files_after_expiry = kv_entry_file_count(&kv_root);
+    println!(
+        "OF_SOAK_SAMPLE {{\"metric\":\"of_provider_kv_live_rows_after_expiry\",\"value\":{},\"max\":0,\"round\":3}}",
+        page.rows.len()
+    );
+    println!(
+        "OF_SOAK_SAMPLE {{\"metric\":\"of_provider_kv_expired_files_on_disk\",\"value\":{files_after_expiry},\"max\":{expired_count},\"round\":3}}"
+    );
+    // Explicit deletes still reclaim expired files.
+    for i in 0..expired_count {
+        p.delete(&c, format!("soak-expired-{i:05}").as_bytes())
+            .await
+            .unwrap();
+    }
+    assert_eq!(kv_entry_file_count(&kv_root), 0);
+}
+
 #[tokio::test]
 async fn r2_put_head_get_range_list_and_isolation() {
     let dir = root();

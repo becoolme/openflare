@@ -8,14 +8,14 @@
 //! only — never argv (shell history / ps).
 
 use of_local::cli::args::{arg, num_flag, positional, positional_with_bare};
+use of_local::cli::durable_objects::cmd_durable_objects_plane;
 use of_local::cli::hyperdrive::cmd_hyperdrive;
 use of_local::cli::k2::cmd_k2;
 use of_local::cli::output::print_json;
 use of_local::cli::pg::cmd_pg;
-use of_local::cli::durable_objects::cmd_durable_objects_plane;
 use of_local::cli::plane::{
-    INVALID_CREDENTIAL_HINT, cell_op_wait_ms, load_plane_config, plane_config_path, plane_context, resource_list,
-    selected_plane_profile, wait_plane_op,
+    cell_op_wait_ms, load_plane_config, plane_config_path, plane_context, resource_list,
+    selected_plane_profile, wait_plane_op, INVALID_CREDENTIAL_HINT,
 };
 use of_local::cli::secrets_store::cmd_secrets_store;
 use of_local::cli::vectorize::cmd_vectorize;

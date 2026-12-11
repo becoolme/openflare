@@ -2,7 +2,7 @@
 
 use super::args::{arg, positional};
 use super::output::print_json;
-use super::plane::{INVALID_CREDENTIAL_HINT, plane_context};
+use super::plane::plane_context;
 
 pub async fn cmd_durable_objects_plane(args: &[String]) -> Result<(), String> {
     let pos = positional(args);

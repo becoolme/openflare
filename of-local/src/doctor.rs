@@ -804,12 +804,17 @@ mod tests {
 
     #[test]
     fn port_entry_reports_free_busy_and_live() {
-        // Free port → available.
-        let free = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = free.local_addr().unwrap().to_string();
-        drop(free);
-        let c = port_entry("x", &addr).unwrap();
-        assert_eq!(c.status, "ok");
+        // Free port → available. Releasing an ephemeral port and probing it
+        // again races with every other test binding 127.0.0.1:0 in parallel,
+        // so a single probe can land on a port another test just took. Retry
+        // with a fresh port; a genuine regression fails every attempt.
+        let free_ok = (0..20).any(|_| {
+            let free = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = free.local_addr().unwrap().to_string();
+            drop(free);
+            port_entry("x", &addr).unwrap().status == "ok"
+        });
+        assert!(free_ok, "a released port never reported as available");
         // Busy without /healthz → action.
         let held = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let busy = held.local_addr().unwrap().to_string();
